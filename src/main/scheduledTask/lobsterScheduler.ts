@@ -29,7 +29,9 @@ import type {
   ScheduledTaskRunWithName,
   TaskState,
 } from '../../scheduledTask/types';
+import { AgentAccessErrorCode, AgentId } from '../../shared/agent/constants';
 import type { RemoteOwner } from '../../shared/remote/constants';
+import { t } from '../i18n';
 import { type AutomationOwnershipPort, scheduledAutomationSourceId } from '../remote/automationOwnership';
 
 export interface LobsterSchedulerRunResult {
@@ -96,6 +98,7 @@ interface ParsedCronFields {
 
 interface TaskRow {
   id: string;
+  creation_guard_version: number;
   name: string;
   description: string;
   enabled: number;
@@ -582,6 +585,7 @@ export class LobsterScheduler extends EventEmitter {
       CREATE TABLE IF NOT EXISTS lobster_scheduled_tasks (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
+        creation_guard_version INTEGER NOT NULL DEFAULT 0,
         description TEXT NOT NULL DEFAULT '',
         enabled INTEGER NOT NULL DEFAULT 1,
         schedule_json TEXT NOT NULL,
@@ -616,6 +620,12 @@ export class LobsterScheduler extends EventEmitter {
       CREATE INDEX IF NOT EXISTS idx_lobster_scheduled_runs_task_started
         ON lobster_scheduled_task_runs(task_id, started_at DESC);
     `);
+    this.db.transaction(() => {
+      const columns = this.db.pragma('table_info(lobster_scheduled_tasks)') as { name: string }[];
+      if (!columns.some(column => column.name === 'creation_guard_version')) {
+        this.db.exec('ALTER TABLE lobster_scheduled_tasks ADD COLUMN creation_guard_version INTEGER NOT NULL DEFAULT 0');
+      }
+    })();
   }
 
   start(): void {
@@ -627,6 +637,10 @@ export class LobsterScheduler extends EventEmitter {
     this.timer = setInterval(() => {
       void this.tick();
     }, this.tickIntervalMs);
+  }
+
+  isRunning(): boolean {
+    return this.timer !== null;
   }
 
   hasRunningTasks(): boolean {
@@ -747,6 +761,12 @@ export class LobsterScheduler extends EventEmitter {
     return row ? this.rowToTask(row) : null;
   }
 
+  private assertAgentAccess(agentId: string | null | undefined): void {
+    if (this.ownership?.agentOwnership?.canView(agentId || AgentId.Main, this.actor) === false) {
+      throw new Error(t(AgentAccessErrorCode.Unavailable));
+    }
+  }
+
   createTask(input: ScheduledTaskInput, explicitId?: string): ScheduledTask {
     const nowMs = this.now();
     const nowIso = new Date(nowMs).toISOString();
@@ -757,12 +777,13 @@ export class LobsterScheduler extends EventEmitter {
 
     const bind = this.ownership?.remote?.prepareSourceBinding(this.actor, this.toolContext?.sessionId);
     this.db.transaction(() => {
+      this.assertAgentAccess(input.agentId);
       this.db
         .prepare(`
           INSERT INTO lobster_scheduled_tasks (
             id, name, description, enabled, schedule_json, session_target, wake_mode,
-            payload_json, delivery_json, agent_id, session_key, state_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            payload_json, delivery_json, agent_id, session_key, state_json, created_at, updated_at, creation_guard_version
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
         `)
         .run(
           id,
@@ -810,6 +831,8 @@ export class LobsterScheduler extends EventEmitter {
           }
         : rawPayload;
 
+    const agentId = patch.agentId !== undefined ? patch.agentId : existing.agentId;
+    this.assertAgentAccess(agentId);
     const nowIso = new Date(this.now()).toISOString();
     this.db
       .prepare(`
@@ -828,7 +851,7 @@ export class LobsterScheduler extends EventEmitter {
         patch.wakeMode ?? existing.wakeMode,
         JSON.stringify(nextPayload),
         JSON.stringify(patch.delivery ?? existing.delivery),
-        patch.agentId !== undefined ? patch.agentId : existing.agentId,
+        agentId,
         patch.sessionKey !== undefined ? patch.sessionKey : existing.sessionKey,
         JSON.stringify(nextState),
         nowIso,
@@ -1331,6 +1354,7 @@ export class LobsterScheduler extends EventEmitter {
   private rowToTask(row: TaskRow): ScheduledTask {
     return {
       id: row.id,
+      ...(row.creation_guard_version > 0 ? {} : { requiresOriginReview: true }),
       name: row.name,
       description: row.description,
       enabled: row.enabled === 1,

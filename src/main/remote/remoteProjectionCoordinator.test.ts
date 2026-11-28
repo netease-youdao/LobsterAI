@@ -104,6 +104,32 @@ describe('desktop core and remote projection isolation', () => {
     f.store.setReplyModelLabelSupported(false); await f.store.flushProjections();
     expect(f.store.snapshot('task').records.find(row => row.payload.message)?.payload.message).not.toHaveProperty('modelLabel');
   });
+  it('re-encodes old content references on the disk worker when a credential is only in the final chunk', async () => {
+    const f = fixture(); f.store.setReplyProjectionSupported(true);
+    const secret = 'legacy-chunk-private', raw = 'a'.repeat(40000) + `\npassword=${secret}`;
+    f.store.transaction(() => f.db.prepare("UPDATE cowork_messages SET content=? WHERE id='message'").run(raw));
+    await f.store.flushProjections();
+    const message = f.store.snapshot('task').records.find(record => record.payload.message)!.payload.message;
+    const block = message.blocks[0], format = block.contentRef.format;
+    const old = (f.store as any).replyContent('task', message.messageId, block.blockId, format, raw);
+    f.db.prepare(`UPDATE remote_projection SET hash='old',record_json=json_set(record_json,'$.payload.message.blocks[0].contentRef',json(?))
+      WHERE session_id='task' AND object_key='message:message'`).run(JSON.stringify(old));
+    f.db.prepare(`UPDATE remote_outbox SET event_json=json_set(event_json,'$.payload.message.blocks[0].contentRef',json(?))
+      WHERE session_id='task' AND json_extract(event_json,'$.payload.message.messageId')='message'`).run(JSON.stringify(old));
+    const original = f.store.pending('task');
+    expect(f.store.replyContentUploads('task', original)[0].chunks.at(-1)?.text).toContain(secret);
+    f.db.prepare("INSERT INTO remote_privacy_rebuilds(session_id) VALUES('task')").run();
+    f.store.schedulePrivacySnapshot('task');
+    expect(f.store.needsPrivacyRebuild('task')).toBe(true);
+    expect(f.store.sync('task')).toMatchObject({ ack_seq: 0, needs_snapshot: 1 });
+    await f.store.flushProjections();
+    expect(f.store.needsPrivacyRebuild('task')).toBe(false);
+    const fixed = f.store.replyContentUploads('task', f.store.snapshot('task').records)[0];
+    expect(Number(fixed.version)).toBeGreaterThan(Number(old.version));
+    expect(fixed.sha256).not.toBe(old.sha256);
+    expect(fixed.chunks.map(chunk => chunk.text).join('')).toBe(raw.replace(secret, '[redacted]'));
+    expect(f.store.pending('task').slice(0, original.length)).toEqual(original);
+  });
   it('commits local messages before any worker projection and publishes off-thread', async () => {
     const f = fixture();
     expect(f.store.sync('task')?.source_seq).toBe(0);

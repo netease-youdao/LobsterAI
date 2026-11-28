@@ -8,7 +8,16 @@ module.exports = {
   apply(runtimeRoot) {
     const file = path.join(runtimeRoot, 'node_modules/@deepseek-ai/dsh-api-gateway/lib/index.js');
     let source = fs.readFileSync(file, 'utf8');
-    if (source.includes('plugin:lobsterai/remote-decision')) return 'receipt endpoint already installed';
+    const oldReceipt = 'if (agent) appendPluginRecord(agent.session, "plugin:lobsterai/remote-decision", {eventId: result.eventId, outcomeHash});';
+    const durableReceipt = `if (!agent) throw new Error("Decision session unavailable");
+        appendPluginRecord(agent.session, "plugin:lobsterai/remote-decision", {eventId: result.eventId, outcomeHash});
+        if (!await this.ctx.get("sessions")?.flush(agent.session)) throw new Error("Decision receipt durability unavailable");`;
+    if (source.includes(durableReceipt)) return 'durable receipt endpoint already installed';
+    if (source.includes(oldReceipt)) {
+      replace(oldReceipt, durableReceipt);
+      fs.writeFileSync(file, source);
+      return 'upgraded decision receipt durability';
+    }
     function replace(from, to) {
       if (source.split(from).length !== 2) throw new Error('DSH waterfall receipt patch does not match pinned gateway');
       source = source.replace(from, () => to);
@@ -28,7 +37,7 @@ module.exports = {
         this.receiveRemoteEventResult(client, result);
         // The correlated affirmative receipt follows actual synchronous settlement.
         // Only a digest is recorded, never a question answer, credential or command.
-        if (agent) appendPluginRecord(agent.session, "plugin:lobsterai/remote-decision", {eventId: result.eventId, outcomeHash});
+        ${durableReceipt}
         return { ok: true, value: { eventId: result.eventId, applied: true } };
       }
       this.receiveRemoteEventResult(client, result);`);

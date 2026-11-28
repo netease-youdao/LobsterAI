@@ -27,6 +27,7 @@ export interface AgentSettingsContext {
 }
 export interface AgentSettingsAgent {
   id: string; enabled: boolean; model: string; thinkingLevel: string; identity: string;
+  modelSelectionMode?: import('../../../shared/agent/constants').AgentModelSelectionMode;
   subagentCollaborationMode?: import('../../../shared/agent/constants').SubagentCollaborationMode;
   subagentAllowAgentIds: string[]; updatedAt?: number;
 }

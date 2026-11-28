@@ -1,12 +1,19 @@
 import { expect, it } from 'vitest';
 
-import { assertImInstanceAccess, canManageImPlatform, mergeVisibleImConfig, newImInstances, visibleImConfig, visibleImStatus } from './imConfigOwnership';
+import { assertImConnectivityAccess, assertImInstanceAccess, canManageImPlatform, mergeVisibleImConfig, newImInstances, visibleImConfig, visibleImStatus } from './imConfigOwnership';
 import { DEFAULT_IM_CONFIG, DEFAULT_IM_STATUS, type IMGatewayConfig } from './types';
 
 const owned = { instanceId: 'current-1000000', instanceName: 'Current', token: 'mine' };
 const foreign = { instanceId: 'foreign-1000000', instanceName: 'Private', token: 'secret' };
 const legacy = { instanceId: 'old-1000000', instanceName: 'Legacy' };
 const allowed = (platform: string, id?: string) => platform !== 'weixin' && id !== foreign.instanceId;
+
+it('checks each requested connectivity instance without blocking a visible instance on a shared platform', () => {
+  expect(() => assertImConnectivityAccess('nim', { nim: { instances: [owned] } } as unknown as Partial<IMGatewayConfig>, allowed)).not.toThrow();
+  expect(() => assertImConnectivityAccess('nim', { nim: { instances: [owned, foreign] } } as unknown as Partial<IMGatewayConfig>, allowed)).toThrow();
+  expect(() => assertImConnectivityAccess('weixin', undefined, allowed)).toThrow();
+  expect(() => assertImConnectivityAccess('unsupported', undefined, allowed)).toThrow();
+});
 const current = {
   ...DEFAULT_IM_CONFIG,
   nim: { instances: [owned, foreign, legacy] }, email: { instances: [foreign, owned] },

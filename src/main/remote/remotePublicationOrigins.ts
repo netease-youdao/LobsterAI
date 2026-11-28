@@ -14,6 +14,7 @@ const normalize = (route: string): string => {
   if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('Invalid remote publication route');
   return `${url.origin}${url.pathname.replace(/\/+$/u, '')}`;
 };
+export { normalize as normalizePublicationRoute };
 export const remotePublicationTargetSpace = (db: Database.Database, targetId: string): string | null => {
   if (!exists(db, 'remote_sync_targets')) return null;
   const row = db.prepare('SELECT sync_target_json FROM remote_sync_targets WHERE target_id=?').get(targetId) as { sync_target_json: string | null } | undefined;

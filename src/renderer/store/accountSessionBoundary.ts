@@ -12,6 +12,11 @@ export const sameAccountContext = (before: AccountContext, after: AccountContext
   && before.accountGeneration === after.accountGeneration
 );
 
+export function captureAccountContext(read: () => AccountContext): () => boolean {
+  const { ownerAccountKey, accountGeneration } = read();
+  return () => sameAccountContext({ ownerAccountKey, accountGeneration }, read());
+}
+
 /** Clear account-owned views synchronously before an auth dispatch returns. */
 export const accountSessionBoundary: Middleware = api => next => action => {
   const before = (api.getState() as { auth: AccountContext }).auth;

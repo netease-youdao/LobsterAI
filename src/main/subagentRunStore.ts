@@ -1,7 +1,7 @@
 import Database from 'better-sqlite3';
 
 import type { RemoteOwner } from '../shared/remote/constants';
-import { sessionVisibilitySql } from './agentOwnership';
+import { scopedSessionVisibilitySql } from './agentOwnership';
 
 export type SubagentRunStatus = 'running' | 'done' | 'error';
 
@@ -137,7 +137,7 @@ export class SubagentRunStore {
       parent_updated_at: number | null;
     }
 
-    const access = sessionVisibilitySql(actor, 'cs');
+    const access = scopedSessionVisibilitySql(this.db, actor, 'cs');
     const rows = this.db
       .prepare(`
         SELECT
@@ -172,7 +172,7 @@ export class SubagentRunStore {
   }
 
   countSubagentRunsByAgent(agentId: string, actor?: RemoteOwner | null): number {
-    const access = sessionVisibilitySql(actor, 'cs');
+    const access = scopedSessionVisibilitySql(this.db, actor, 'cs');
     const row = this.db
       .prepare(`
         SELECT COUNT(*) AS count

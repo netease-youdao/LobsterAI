@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 
 import { MediaType } from '../../shared/media/defaultPolicy';
+import { TrustedWriteContext, withTrustedMigrationWrite } from '../migration/remoteWriteContext';
 import {
   compactMessageMetadataMedia,
   INLINE_MEDIA_SOURCE_KEY_PREFIX,
@@ -169,7 +170,9 @@ function migrateRow(
   const compacted = compactMessageMetadataMedia(next);
   if (compacted === metadata) return { kind: 'none' };
   const json = JSON.stringify(compacted);
-  db.prepare('UPDATE cowork_messages SET metadata = ? WHERE rowid = ?').run(json, rowId);
+  withTrustedMigrationWrite(db, TrustedWriteContext.Session, () => {
+    db.prepare('UPDATE cowork_messages SET metadata = ? WHERE rowid = ?').run(json, rowId);
+  });
   return { kind: 'compacted', images, videos, before: row.metadata.length, after: json.length };
 }
 

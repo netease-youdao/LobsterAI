@@ -34,8 +34,9 @@ export async function submitCoworkPermission(
     || !request.result || !['allow', 'deny'].includes(request.result.behavior)) {
     throw new Error('INVALID_PERMISSION_RESPONSE');
   }
-  const snapshot = deps.runtime.getPermissionState?.(request.requestId);
-  const question = deps.runtime.getQuestionState?.(request.requestId);
+  const localWaterfall = deps.runtime.isLocalOnlyInteraction?.(request.requestId) === true;
+  const snapshot = localWaterfall ? null : deps.runtime.getPermissionState?.(request.requestId);
+  const question = localWaterfall ? null : deps.runtime.getQuestionState?.(request.requestId);
   const sessionId = question?.sessionId ?? snapshot?.sessionId ?? deps.sessionForRequest(request.requestId);
   const accountKey = deps.accountKey();
   const legacyNativeQuestion = request.requestId.startsWith(OpenClawQuestion.RequestIdPrefix);

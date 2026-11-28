@@ -1,3 +1,4 @@
+import Database from 'better-sqlite3';
 import { EventEmitter } from 'events';
 import { describe, expect, test, vi } from 'vitest';
 
@@ -22,13 +23,17 @@ import { CoworkSteerStatus } from '../../../shared/cowork/steer';
 import {
   DSH_SESSION_ID_PREFIX,
   DshApprovalPermissionAction,
+  DshOpsAction,
   DshPermissionPreset,
   DshProgressiveCapability,
 } from '../../../shared/dshEngine/hostConstants';
 import { ImageEditOperation } from '../../../shared/imageEditing/types';
 import { ModelPresetId } from '../../../shared/modelPresets/constants';
 import type { CoworkMessage } from '../../coworkStore';
+import { t } from '../../i18n';
 import { MediaAttachmentKind } from '../../mediaGenerationReferences';
+import { RemoteStore } from '../../remote/remoteStore';
+import { inLocalGoalCommand } from '../dsh/dshGoalPrompt';
 import type { DshTypertClient, DshWaterfallEvent, DshWaterfallOutcome } from '../dsh/dshTypertClient';
 import { getLlmUsageHeaders, hasLlmUsageContext } from '../llmUsageContext';
 import { ContinuityCapsuleSource } from './coworkContinuityCapsule';
@@ -40,6 +45,7 @@ import {
   DshRuntimeAdapter,
   extractGoalFromDshPayload,
   extractGoalFromProjections,
+  formatStoredDshSessionId,
   isDshBackedSessionId,
   resolveOfficeAgentPromptForTurn,
   resolveUnlockedCapabilitiesForTurn,
@@ -57,6 +63,7 @@ function createInMemoryStore(initialSession: DshAdapterSessionRecord): {
   let msgSeq = 0;
 
   const store: DshCoworkStorePort = {
+    runSessionTransaction: operation => operation(),
     getSession: (id) => (id === session.id ? session : null),
     getLatestUserMessage: (id) => (
       id === session.id
@@ -406,7 +413,7 @@ describe('DshRuntimeAdapter', () => {
     expect(fakeClient.updateQueue).toHaveBeenCalled();
   });
 
-  test('applies Lazy Context Bridge once when continuing a legacy OpenClaw session', async () => {
+  test.each([false, true])('preserves original OpenClaw history on first DSH continuation (mobile model patch=%s)', async mobilePatch => {
     const { store, session } = createInMemoryStore({
       id: 'cw-legacy',
       cwd: '/tmp/work',
@@ -419,6 +426,7 @@ describe('DshRuntimeAdapter', () => {
 
     let sentText = '';
     const fakeClient = {
+      callOps: vi.fn(async (action: string) => action === DshOpsAction.Health ? { remoteModelReceiptVersion: 1 } : { matched: true }),
       createSession: vi.fn(async () => ({ sessionId: 'dsh-new-99' })),
       promptSession: vi.fn(async (params: { content: Array<{ type: string; text?: string }> }) => {
         sentText = params.content[0]?.text ?? '';
@@ -441,13 +449,32 @@ describe('DshRuntimeAdapter', () => {
       store,
     });
 
-    await adapter.continueSession('cw-legacy', 'Continue where we left off');
+    const db = new Database(':memory:');
+    try {
+      if (mobilePatch) {
+        db.exec(`CREATE TABLE cowork_sessions (id TEXT PRIMARY KEY, title TEXT, created_at INTEGER, updated_at INTEGER, status TEXT, agent_id TEXT);
+          CREATE TABLE cowork_messages (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, content TEXT, metadata TEXT, created_at INTEGER, sequence INTEGER)`);
+        store.remote = new RemoteStore(db);
+        store.remote.transaction(() => {
+          db.prepare('INSERT INTO cowork_sessions VALUES (?, ?, 1, 1, ?, ?)').run(session.id, 'Task', 'idle', 'main');
+          store.remote!.assignNew(session.id, { userId: 'owner', scopeKey: 'personal' }, 'local_create');
+          store.remote!.bindRemote(session.id, 'remote-session', 'device');
+        });
+        const before = vi.fn();
+        await adapter.patchRemoteSession(session.id, { model: 'provider/model' }, before, 'selection', () => {});
+        expect(session.claudeSessionId).toBe('agent:main:legacy-openclaw');
+        expect(before).toHaveBeenCalledOnce();
+        expect(await adapter.queryModelOperation(session.id, 'selection', before.mock.calls[0][0])).toBe(true);
+      }
+      await adapter.continueSession('cw-legacy', 'Continue where we left off');
 
-    expect(session.claudeSessionId).toBe(`${DSH_SESSION_ID_PREFIX}dsh-new-99`);
-    expect(sentText).toContain('<previous_conversation_context>');
-    expect(sentText).toContain('Migrate LobsterAI from OpenClaw to DSH');
-    expect(sentText).toContain('Old request');
-    expect(sentText).toContain('Continue where we left off');
+      expect(session.claudeSessionId).toBe(`${DSH_SESSION_ID_PREFIX}dsh-new-99`);
+      expect(sentText).toContain('<previous_conversation_context>');
+      expect(sentText).toContain('Migrate LobsterAI from OpenClaw to DSH');
+      expect(sentText).toContain('Old request');
+      expect(sentText).toContain('Continue where we left off');
+      expect(fakeClient.createSession).toHaveBeenCalledOnce();
+    } finally { db.close(); }
   });
 
   test('patchSession retries selectModel without reasoningEffort when model rejects effort level', async () => {
@@ -759,7 +786,7 @@ describe('DshRuntimeAdapter', () => {
       }),
     } as unknown as DshTypertClient;
 
-    const setPermissionPreset = vi.fn(async () => ({ ok: true }));
+    const setPermissionPreset = vi.fn(async (preset: DshPermissionPreset, sessionId?: string) => ({ preset, appliedSessions: [sessionId] }));
     const onPermissionPresetChanged = vi.fn();
 
     const adapter = new DshRuntimeAdapter({
@@ -968,6 +995,36 @@ describe('DshRuntimeAdapter', () => {
       expect.objectContaining({ requestId: 'edit-1', source, operation: ImageEditOperation.RemoveBackground }),
     ]);
     expect(emitted[2].metadata?.imageEdits).toEqual(messages[2].metadata?.imageEdits);
+  });
+
+  test('a stop during prompt admission settles only the original declined request', async () => {
+    const { store } = createInMemoryStore({ id: 'local', cwd: '/tmp/work', agentId: 'main' });
+    const reply = Promise.withResolvers<{ accepted: boolean }>();
+    const client = {
+      createSession: vi.fn(async () => ({ sessionId: 'native' })),
+      promptSession: vi.fn(() => reply.promise),
+      cancelSession: vi.fn(),
+      onWaterfall: vi.fn(() => () => undefined),
+      async *followSession(_input: unknown, signal: AbortSignal) {
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        yield* [];
+      },
+    };
+    const adapter = new DshRuntimeAdapter({
+      hostManager: { start: vi.fn(), isReady: () => true, getClient: () => client as unknown as DshTypertClient,
+        bindSessionContext: vi.fn(), deleteSessionFiles: vi.fn() },
+      store, getBaseInstructions: () => '',
+    });
+    const terminal = vi.fn();
+    adapter.on('runTermination', terminal);
+    const completion = adapter.startSession('local', 'hello', { requestId: 'original',
+      localTurnEvidence: { beforeDispatch: vi.fn(), onAccepted: vi.fn() } });
+    await vi.waitFor(() => expect(client.promptSession).toHaveBeenCalledOnce());
+    adapter.stopSession('local');
+    reply.resolve({ accepted: false });
+    await completion;
+    await vi.waitFor(() => expect(terminal).toHaveBeenCalledWith('local', 'original', 'failed'));
+    expect(client.cancelSession).not.toHaveBeenCalled();
   });
 
   test('stopSession finalizes streaming message, awaits cancelSession before next prompt, and ignores stale aborted turn/end', async () => {
@@ -1406,6 +1463,32 @@ describe('DshRuntimeAdapter', () => {
     expect(prefix).toContain('[in_progress] Verify E2E with real DSH');
   });
 
+  test.each(['create', 'bind', 'execute'] as const)('drops late Goal work after ownership changes during %s', async boundary => {
+    const { store, session, messages } = createInMemoryStore({ id: 'goal', cwd: '/project',
+      claudeSessionId: boundary === 'create' ? null : formatStoredDshSessionId('native') });
+    let authorized = true;
+    const check = () => { if (!authorized) throw new Error('account changed'); };
+    const client = {
+      createSession: vi.fn(async () => { authorized = false; return { sessionId: 'new-native' }; }),
+      getSessionProjections: vi.fn(async () => null),
+      onWaterfall: vi.fn(() => () => {}),
+      followSession: vi.fn(async function* () {
+        yield { type: 'event', event: { type: 'assistant/message', seq: 2, data: { content: 'late reply' } } };
+      }),
+      executeCommand: vi.fn(async () => { authorized = false; return { result: { kind: 'success' } }; }),
+    } as unknown as DshTypertClient;
+    const bind = vi.fn(async () => { if (boundary === 'bind') authorized = false; return { ok: true }; });
+    const adapter = new DshRuntimeAdapter({ store, hostManager: {
+      start: vi.fn(), getClient: () => client, isReady: () => true, bindSessionContext: bind, deleteSessionFiles: vi.fn(),
+    } });
+    await expect(adapter.runGoalCommand(session.id, '/goal write tests', check)).rejects.toThrow('account changed');
+    expect(client.executeCommand).toHaveBeenCalledTimes(boundary === 'execute' ? 1 : 0);
+    expect(bind).toHaveBeenCalledTimes(boundary === 'create' ? 0 : 1);
+    if (boundary === 'create') expect(session.claudeSessionId).toBeNull();
+    expect(session.goal).toBeUndefined();
+    expect(messages).toEqual([]);
+  });
+
   test('routes runGoalCommand and startSession(/goal ...) via executeCommand, handles multi-round goal/change, and supports legacy sessions', async () => {
     const { store, session, messages } = createInMemoryStore({
       id: 'cw-goal-legacy',
@@ -1700,6 +1783,11 @@ describe('DshRuntimeAdapter', () => {
       expect(messages.some((m) => m.type === 'assistant' && m.content === 'Before steer')).toBe(true);
     });
 
+    store.remote = { assertNoDeletionEffect: vi.fn(), activeDecisionRun: () => ({ runId: 'mobile' }),
+      get: () => 'phone-command' } as unknown as RemoteStore;
+    await expect(adapter.submitSteer('cw-steer', 'competing input', 'other')).rejects.toThrow(t('coworkSessionCommandBusy'));
+    expect(promptSession).toHaveBeenCalledTimes(1);
+    store.remote = undefined;
     const midSteer = await adapter.submitSteer('cw-steer', 'Change direction', 'steer-1');
     expect(midSteer).toEqual({
       success: true,
@@ -1722,6 +1810,10 @@ describe('DshRuntimeAdapter', () => {
 
     // Idle-turn race: turn already finished before steer arrives -> falls back cleanly to continueSession.
     expect(adapter.isSessionActive('cw-steer')).toBe(false);
+    const submitContinuation = vi.fn(async () => {});
+    expect(await adapter.submitSteer('cw-steer', 'Desktop continuation', 'shared', { submitContinuation, checkAccess: vi.fn() }))
+      .toMatchObject({ success: true, clientSteerId: 'shared' });
+    expect(submitContinuation).toHaveBeenCalledOnce();
     const lateSteer = await adapter.submitSteer('cw-steer', 'Late steer', 'steer-2');
     expect(lateSteer).toEqual({
       success: true,
@@ -1901,6 +1993,8 @@ describe('DshRuntimeAdapter', () => {
     const completed: string[] = [];
     adapter.on('complete', (sid) => completed.push(sid));
 
+    adapter.on('sessionStatus', (id, status) => { if (status === 'running') expect(inLocalGoalCommand(id)).toBe(true); });
+    adapter.on('complete', id => expect(inLocalGoalCommand(id)).toBe(true));
     await adapter.startSession('cw-start-goal', '/goal start Ship onboarding', {
       imageAttachments: [
         { name: 'mock.png', mimeType: 'image/png', base64Data: 'iVBORw0KGgo=', sizeBytes: 8 },
@@ -2242,6 +2336,7 @@ describe('DshRuntimeAdapter', () => {
       ],
     ]);
     const multiStore: DshCoworkStorePort = {
+      runSessionTransaction: operation => operation(),
       getSession: (id) => sessions.get(id) ?? null,
       addMessage: (_sid, msg) => ({
         id: 'm1',
@@ -2260,7 +2355,7 @@ describe('DshRuntimeAdapter', () => {
       },
     };
 
-    const setPermissionPreset = vi.fn(async () => ({ ok: true }));
+    const setPermissionPreset = vi.fn(async (preset: DshPermissionPreset, sessionId?: string) => ({ preset, appliedSessions: [sessionId] }));
     const bindSessionContext = vi.fn(async () => ({ ok: true }));
     const fakeClient = {
       selectModel: vi.fn(async () => ({ selected: {} })),
@@ -2287,7 +2382,7 @@ describe('DshRuntimeAdapter', () => {
 
     // Switch Session A to FullAccess — must ONLY update Session A and NOT bleed to Session B or global default.
     await adapter.setSessionPermissionPreset(DshPermissionPreset.FullAccess, 'sess-a');
-    expect(setPermissionPreset).toHaveBeenCalledWith(DshPermissionPreset.FullAccess, 'dsh-a');
+    expect(setPermissionPreset).toHaveBeenCalledWith(DshPermissionPreset.FullAccess, 'dsh-a', expect.any(Function));
     expect(sessions.get('sess-a')?.permissionPreset).toBe(DshPermissionPreset.FullAccess);
     expect(sessions.get('sess-b')?.permissionPreset).toBeNull();
     expect(adapter.getEffectivePermissionPreset('sess-a')).toBe(DshPermissionPreset.FullAccess);
@@ -2347,7 +2442,7 @@ describe('DshRuntimeAdapter', () => {
 
     let releaseHostPreset!: () => void;
     const hostPresetDeferred = new Promise<Record<string, unknown>>((resolve) => {
-      releaseHostPreset = () => resolve({ ok: true });
+      releaseHostPreset = () => resolve({ preset: DshPermissionPreset.FullAccess, appliedSessions: ['dsh-race-1'] });
     });
     const setPermissionPreset = vi.fn(() => hostPresetDeferred);
     const onPermissionPresetChanged = vi.fn();
@@ -2399,7 +2494,7 @@ describe('DshRuntimeAdapter', () => {
     // Yield microtasks: pending approval MUST NOT resolve while host setPermissionPreset is still in flight.
     await Promise.resolve();
     await Promise.resolve();
-    expect(setPermissionPreset).toHaveBeenCalledWith(DshPermissionPreset.FullAccess, 'dsh-race-1');
+    expect(setPermissionPreset).toHaveBeenCalledWith(DshPermissionPreset.FullAccess, 'dsh-race-1', expect.any(Function));
     expect(settledOutcome).toBeNull();
 
     // Once host preset RPC finishes, respondToPermission resolves the pending approval and persists session preset.

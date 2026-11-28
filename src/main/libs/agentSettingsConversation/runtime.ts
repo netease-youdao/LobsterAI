@@ -21,9 +21,25 @@ interface Dependencies {
 }
 const terminal = new Set(['succeeded', 'failed', 'cancelled', 'interrupted', 'reconciling']);
 const activeLocalWrites = new Set<string>();
+const activePresetUpgrades = new Set<string>();
 /** Called at existing synchronous local edit entry points, before changing an Agent or workspace. */
 export function assertAgentSettingsLocalWriteAllowed(agentId: string): void {
   if (activeLocalWrites.has(agentId)) throw new Error('SETTINGS_OPERATION_PENDING');
+}
+
+/** A synchronous profile edit can be merged with a preset update's rollback. */
+export function assertAgentProfileEditAllowed(agentId: string): void {
+  if (!activePresetUpgrades.has(agentId)) assertAgentSettingsLocalWriteAllowed(agentId);
+}
+
+export function acquirePresetUpgradeLease(agentId: string): () => void {
+  assertAgentSettingsLocalWriteAllowed(agentId);
+  activeLocalWrites.add(agentId);
+  activePresetUpgrades.add(agentId);
+  return () => {
+    activePresetUpgrades.delete(agentId);
+    activeLocalWrites.delete(agentId);
+  };
 }
 
 /** Serialize desktop, phone and settings-recovery writes to the same Agent. */

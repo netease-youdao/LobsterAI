@@ -10,8 +10,10 @@ import {
   DSH_PROFILE_DIR_NAME,
   DSH_PROFILE_NAME,
 } from '../../../shared/dshEngine/hostConstants';
+import { DB_FILENAME } from '../../appConstants';
 import { readInstalledProfilePlugins } from '../../ipcHandlers/dshHost/pluginOperations';
 import { TrustedWriteContext, withTrustedMigrationWrite } from '../../migration/remoteWriteContext';
+import { prepareRestoredRemoteHistory } from './remoteHistoryRestore';
 import { getSqliteTableColumns, sqliteTableExists } from './sqliteMigrationSnapshot';
 
 const DSH_CACHED_SHELL_PATH_KV_KEY = 'dsh_cached_shell_path_v1';
@@ -26,6 +28,8 @@ export interface PostRestoreSafeStoragePort {
 
 export interface SanitizeRestoredStateOptions {
   dbPath: string;
+  appDataPath?: string;
+  onRemoteHistoryDetached?: (namespace: string) => void;
   userDataPath: string;
   sourceUserDataPath?: string;
   sourcePlatform?: string;
@@ -78,11 +82,12 @@ const sanitizeBrowserCredentials = (
   db: Database.Database,
   safeStorage: PostRestoreSafeStoragePort | null | undefined,
   isCrossMachine: boolean,
+  table: 'browser_credentials' | 'browser_account_credentials',
 ): number => {
-  if (!sqliteTableExists(db, 'browser_credentials')) return 0;
+  if (!sqliteTableExists(db, table)) return 0;
 
   const rows = db
-    .prepare('SELECT id, encrypted_password FROM browser_credentials')
+    .prepare(`SELECT id, encrypted_password FROM ${table}`)
     .all() as Array<{ id: string; encrypted_password: Buffer }>;
   if (rows.length === 0) return 0;
 
@@ -105,7 +110,7 @@ const sanitizeBrowserCredentials = (
   }
 
   if (undecryptableIds.length > 0) {
-    const deleteStmt = db.prepare('DELETE FROM browser_credentials WHERE id = ?');
+    const deleteStmt = db.prepare(`DELETE FROM ${table} WHERE id = ?`);
     db.transaction((ids: string[]) => {
       for (const id of ids) {
         deleteStmt.run(id);
@@ -320,13 +325,14 @@ export const sanitizeRestoredStateSync = (
     let db: Database.Database | null = null;
     try {
       db = new Database(options.dbPath);
+      if (options.onRemoteHistoryDetached) {
+        const namespace = prepareRestoredRemoteHistory(db, path.join(options.userDataPath, DB_FILENAME), isCrossMachine, options.appDataPath, options.safeStorage);
+        if (namespace) options.onRemoteHistoryDetached(namespace);
+      }
       clearTransientStateInSqlite(db);
 
-      const clearedBrowserCredentialCount = sanitizeBrowserCredentials(
-        db,
-        options.safeStorage,
-        isCrossMachine,
-      );
+      const clearedBrowserCredentialCount = sanitizeBrowserCredentials(db, options.safeStorage, isCrossMachine, 'browser_credentials')
+        + sanitizeBrowserCredentials(db, options.safeStorage, isCrossMachine, 'browser_account_credentials');
       if (clearedBrowserCredentialCount > 0) {
         notices.clearedBrowserCredentialCount = clearedBrowserCredentialCount;
       }

@@ -62,7 +62,7 @@ export function readDshJournalMessage(runId: string, event: Record<string, unkno
     case DshChildEvent.ToolResult:
       return { id, timestamp, type: 'tool_result', content, metadata: {
         toolUseId: String(message.toolCallId ?? record(message.source).callId ?? data.callId),
-        isError: message.isError === true,
+        isError: message.isError === true || data.isError === true,
       } };
     default:
       return;

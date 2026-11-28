@@ -16,6 +16,7 @@ import type { CoworkContinueOptions } from '../../libs/agentEngine/types';
 interface CoworkMessageEditHandlerDeps extends PrepareMessageEditDeps {
   getStore: () => CoworkStore;
   canRead?(sessionId: string): boolean;
+  captureAccount?(): () => boolean;
   getRuntime: () => CoworkEngineRouter;
   isRemoteManaged: (sessionId: string) => boolean;
   hasPendingMedia: (sessionId: string) => boolean;
@@ -42,10 +43,12 @@ export function registerCoworkMessageEditHandlers(ipc: Pick<IpcMain, 'handle'>, 
 
   ipc.handle(CoworkIpcChannel.CheckMessageEdit, async (_event, request: { sessionId: string; messageId: string }) => {
     if (!validTarget(request)) return { success: false, error: t('coworkEditUnsupported') };
+    const current = deps.captureAccount?.() ?? (() => true);
     try {
       checkLocalSession(request.sessionId);
       const message = deps.getStore().getMessage(request.sessionId, request.messageId);
       await prepareMessageEdit(message, { ...request, prompt: message?.content ?? '' }, { ...deps, validateOnly: true });
+      if (!current()) throw new Error(t('authAccountChanged'));
       return { success: true };
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : t('coworkEditUnsupported') };
@@ -57,14 +60,17 @@ export function registerCoworkMessageEditHandlers(ipc: Pick<IpcMain, 'handle'>, 
       || (request.removedImageIndexes !== undefined && !Array.isArray(request.removedImageIndexes))) {
       return { success: false, error: t('coworkEditUnsupported') };
     }
+    const current = deps.captureAccount?.() ?? (() => true);
     try {
       checkLocalSession(request.sessionId);
       const prepared = await prepareMessageEdit(deps.getStore().getMessage(request.sessionId, request.messageId), request, deps);
       checkLocalSession(request.sessionId);
+      if (!current()) throw new Error(t('authAccountChanged'));
       const result = await deps.resend(event, request, prepared);
+      if (!current()) throw new Error(t('authAccountChanged'));
       return { ...result, pending: pending(request.sessionId) };
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : t('coworkEditFailed'), pending: pending(request.sessionId) };
+      return { success: false, error: error instanceof Error ? error.message : t('coworkEditFailed'), pending: current() ? pending(request.sessionId) : undefined };
     }
   });
 
@@ -72,9 +78,11 @@ export function registerCoworkMessageEditHandlers(ipc: Pick<IpcMain, 'handle'>, 
     if (!validTarget(request) || !Number.isInteger(request.targetIndex) || request.targetIndex < 1) {
       return { success: false, error: t('coworkEditUnsupported') };
     }
+    const current = deps.captureAccount?.() ?? (() => true);
     try {
       checkLocalSession(request.sessionId);
       const messageId = await deps.getRuntime().switchMessageVersion(request);
+      if (!current()) throw new Error(t('authAccountChanged'));
       return { success: true, messageId };
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : t('coworkVersionSwitchFailed') };
@@ -90,13 +98,15 @@ export function registerCoworkMessageEditHandlers(ipc: Pick<IpcMain, 'handle'>, 
     if (typeof request?.sessionId !== 'string' || typeof request.operationId !== 'string') {
       return { success: false, error: t('coworkEditUnsupported') };
     }
+    const current = deps.captureAccount?.() ?? (() => true);
     try {
       checkLocalSession(request.sessionId);
       await deps.getRuntime().recoverMessageEdit(request.sessionId, request.operationId);
+      if (!current()) throw new Error(t('authAccountChanged'));
       return { success: true };
     } catch (error) {
       console.warn('[CoworkEdit] Could not restore the prior projection:', error);
-      return { success: false, error: t('coworkEditRecoveryFailed'), pending: pending(request.sessionId) };
+      return { success: false, error: t('coworkEditRecoveryFailed'), pending: current() ? pending(request.sessionId) : undefined };
     }
   });
 }

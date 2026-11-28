@@ -116,6 +116,11 @@ export class RemoteSyncTargetStore {
     return row ? { targetId: String(row.target_id), owner: { ...owner }, deviceId: String(row.device_id),
       syncTarget: row.sync_target_json ? JSON.parse(String(row.sync_target_json)) : null, epoch: Number(row.epoch) } : null;
   }
+  revocationTarget(owner: RemoteOwner, targetId: string): Pick<StoredRemoteSyncTarget, 'deviceId' | 'syncTarget'> | null {
+    const row = this.store.db.prepare('SELECT device_id,sync_target_json FROM remote_sync_targets WHERE owner_user_id=? AND owner_scope_key=? AND target_id=?')
+      .get(owner.userId, owner.scopeKey, targetId) as { device_id: string; sync_target_json: string | null } | undefined;
+    return row ? { deviceId: row.device_id, syncTarget: row.sync_target_json ? JSON.parse(row.sync_target_json) : null } : null;
+  }
   matchesEnvironment(targetId: string, environment: string | null | undefined): boolean {
     return environment === targetId || typeof environment === 'string'
       && !!this.store.db.prepare('SELECT 1 FROM remote_sync_target_aliases WHERE target_id=? AND environment=?').get(targetId, environment);

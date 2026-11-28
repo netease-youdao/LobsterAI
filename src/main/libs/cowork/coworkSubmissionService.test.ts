@@ -25,13 +25,13 @@ function fixture() {
   const allowed = new Set(['main', 'worker']);
   const ids = ['main', 'worker', 'foreign'];
   const agent = (id: string) => ({
-    id, enabled: true, subagentCollaborationMode: SubagentCollaborationMode.All, subagentAllowAgentIds: [],
+    id, enabled: true, subagentCollaborationMode: SubagentCollaborationMode.All as SubagentCollaborationMode, subagentAllowAgentIds: [],
   });
   const store = {
     remote: {
       run: () => run, assertActor: vi.fn(), assertNoDeletionEffect: vi.fn(),
       get: (key: string) => binding.get(key), put: (key: string, value: unknown) => binding.set(key, value),
-      transaction: (write: () => void) => write(), markExecutionDispatch: vi.fn(), markRunDispatched: vi.fn(),
+      settleUndispatchedRun: vi.fn(), transaction: (write: () => void) => write(), markExecutionDispatch: vi.fn(), markRunDispatched: vi.fn(),
     },
     agentOwnership: { canPublish: (id: string) => allowed.has(id), get: () => ({ version: '1' }) },
     getSession: () => ({ id: 'local', agentId: 'main' }), getAgent: agent, listVisibleAgents: () => ids.map(agent),
@@ -74,6 +74,32 @@ describe('Cowork mobile dispatch', () => {
     expect(() => hooks.assertDelegate('worker')).toThrow();
     expect(() => hooks.assertDelegate('foreign')).toThrow();
     expect(remote.dispatched).toHaveBeenCalledOnce();
+  });
+
+  it('checks the intermediate agent again before each second-level delegation', () => {
+    const { make, allowed, store } = fixture();
+    allowed.add('foreign');
+    const hooks = make().options.remoteTurn!;
+    expect(() => hooks.assertDelegate('foreign', 'worker')).not.toThrow();
+    allowed.delete('worker');
+    expect(() => hooks.assertDelegate('foreign', 'worker')).toThrow();
+    allowed.add('worker');
+    const get = store.getAgent;
+    store.getAgent = id => ({ ...get(id), ...(id === 'worker' ? {
+      subagentCollaborationMode: SubagentCollaborationMode.Disabled,
+    } : {}) });
+    expect(() => hooks.assertDelegate('foreign', 'worker')).toThrow();
+  });
+
+  it('settles only the original desktop reservation before dispatch', () => {
+    const { make, store } = fixture();
+    remote.context.mockReturnValue(undefined);
+    const hooks = make().options.localTurnEvidence!;
+    hooks.notDispatched!();
+    expect(store.remote.settleUndispatchedRun).toHaveBeenCalledWith('local', 'run');
+    hooks.beforeDispatch('native', 'request');
+    hooks.notDispatched!();
+    expect(store.remote.settleUndispatchedRun).toHaveBeenCalledTimes(1);
   });
 
   it('leaves an unconfirmed phone submission unknown and preserves the immediate desktop response', async () => {

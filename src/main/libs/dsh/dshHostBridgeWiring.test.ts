@@ -323,6 +323,13 @@ describe('wireDshHostBridge', () => {
     const schedHandler = handlers.get(BUILTIN_SCHEDULE_TOOL_NAME)!;
     expect(schedHandler).toBeDefined();
 
+    for (const action of [LobsterScheduleAction.Create, LobsterScheduleAction.Update, LobsterScheduleAction.Toggle, LobsterScheduleAction.Delete]) {
+      const request = { toolName: BUILTIN_SCHEDULE_TOOL_NAME, agentId: 'main', coworkSessionId: 'phone-session',
+        remoteRequestId: 'phone-request', args: { action }, permissionPreset: DshPermissionPreset.FullAccess };
+      expect(evaluateDshToolApproval(request).kind).toBe('deny');
+      expect(() => schedHandler(request)).toThrow();
+    }
+    expect(scheduler.listTasks()).toHaveLength(0);
     // Empty list does not trigger mutation broadcast.
     const emptyList = await schedHandler({
       toolName: BUILTIN_SCHEDULE_TOOL_NAME,

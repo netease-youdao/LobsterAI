@@ -8,6 +8,8 @@ import { neteaseMailTranslations } from '../../shared/neteaseMail/copy';
 import { pptCreationTranslations } from '../../shared/pptCreation/copy';
 import { pptCoverTranslations } from '../../shared/pptCreation/coverCopy';
 import { modelContextWindowTranslations } from '../../shared/providers/contextWindowCopy';
+import { remoteAgentSettingsTranslations } from '../../shared/remote/agentSettingsCopy';
+import { remoteAnnotationTranslations } from '../../shared/remote/annotationCopy';
 import { configService } from './config';
 
 // 支持的语言类型
@@ -194,6 +196,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     remoteManageConnections: '管理连接',
     remoteRemovedHelp: '此电脑已暂停手机连接。重新连接后恢复同步。',
     remoteEnableConnection: '开启手机连接',
+    remoteDisableConnection: '关闭手机连接',
+    remoteLocalDisableUnsaved: '本次运行已关闭手机连接，设置尚未保存。请重试保存。',
     remoteReconnectSlotRetained: '重连中，暂时保留连接名额。',
     remoteConnectedComputers: '已连接电脑',
     remoteRefreshConnections: '刷新',
@@ -320,6 +324,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     ...mediaTranslations.zh,
     ...neteaseMailTranslations.zh,
     ...modelContextWindowTranslations.zh,
+    ...remoteAgentSettingsTranslations.zh,
+    ...remoteAnnotationTranslations.zh,
     ...imageEditingTranslations.zh,
     ...imageCreationTranslations.zh,
     ...pptCreationTranslations.zh,
@@ -3331,6 +3337,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkSteerRejected: '引导未送达',
     coworkSteerNoActiveTurn: '当前没有可引导的运行中任务。',
     coworkSteerUnavailable: '当前版本暂不可用引导功能，请重启或更新运行时后重试。',
+    coworkStopRequested: '正在停止任务…',
+    coworkStopAwaitingConfirmation: '已请求停止，正在等待本机引擎确认。',
     coworkBtwStopped: '已停止',
     coworkBtwWindowTitle: '侧边聊天',
     coworkBtwCloseWindow: '关闭侧边聊天',
@@ -3425,6 +3433,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
       '当前文件和工作树状态会保持不变，不会回滚到早期消息当时。如果后续轮次改过文件，新分支上下文可能与当前磁盘内容不一致。',
     coworkForkToLocal: '派生到本地',
     coworkForkFromMessage: '从此处分叉',
+    coworkHistoryRecoveryNotice: '原任务的执行结果尚待确认。可以将最近的对话文本复制到只读新任务，再输入下一步。',
+    coworkHistoryRecoveryButton: '从已有历史新建任务',
     coworkForkCreated: '已创建分叉会话',
     coworkForkFailed: '分叉会话失败',
     coworkForkRunningBlocked: '请先停止当前任务，再创建分叉。',
@@ -5243,6 +5253,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     scheduledTasksPageSubtitle: '按计划自动执行任务，让 AI 替你处理重复工作',
     scheduledTasksSearchPlaceholder: '搜索定时任务…',
     scheduledTasksSearchNoResults: '没有匹配的任务',
+    scheduledTasksLegacyOrigin: '创建来源待核对的旧任务',
     scheduledTasksClearSearch: '清空搜索',
     scheduledTasksMoreActions: '更多操作',
     scheduledTasksBlankCreate: '从空白创建',
@@ -5904,6 +5915,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     remoteManageConnections: 'Manage connections',
     remoteRemovedHelp: 'Phone access is paused on this computer. Reconnect to resume syncing.',
     remoteEnableConnection: 'Enable phone access',
+    remoteDisableConnection: 'Turn off phone access',
+    remoteLocalDisableUnsaved: 'Phone access is off for this run. Retry to save this setting.',
     remoteReconnectSlotRetained: 'Reconnecting. This computer’s connection slot is temporarily reserved.',
     remoteConnectedComputers: 'Connected computers',
     remoteRefreshConnections: 'Refresh',
@@ -6030,6 +6043,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     ...mediaTranslations.en,
     ...neteaseMailTranslations.en,
     ...modelContextWindowTranslations.en,
+    ...remoteAgentSettingsTranslations.en,
+    ...remoteAnnotationTranslations.en,
     ...imageEditingTranslations.en,
     ...imageCreationTranslations.en,
     ...pptCreationTranslations.en,
@@ -9159,6 +9174,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkSteerNoActiveTurn: 'There is no active task to steer.',
     coworkSteerUnavailable:
       'Steer is unavailable in this runtime. Restart or update the runtime and try again.',
+    coworkStopRequested: 'Stopping the task…',
+    coworkStopAwaitingConfirmation: 'Stop requested. Waiting for confirmation from the local engine.',
     coworkBtwStopped: 'Stopped',
     coworkBtwWindowTitle: 'Side chat',
     coworkBtwCloseWindow: 'Close side chat',
@@ -9259,6 +9276,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
       'Your current files and worktree stay unchanged. They will not roll back to an earlier message. If later turns changed files, the new branch context may not match what is currently on disk.',
     coworkForkToLocal: 'Fork locally',
     coworkForkFromMessage: 'Fork from here',
+    coworkHistoryRecoveryNotice: 'The original outcome is unconfirmed. Copy recent conversation text into a new read-only task, then enter your next request.',
+    coworkHistoryRecoveryButton: 'Create task from history',
     coworkForkCreated: 'Forked session created',
     coworkForkFailed: 'Failed to fork session',
     coworkForkRunningBlocked: 'Stop the current task before creating a fork.',
@@ -11173,6 +11192,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     scheduledTasksPageSubtitle: 'Run tasks on a schedule and let AI handle the routine work',
     scheduledTasksSearchPlaceholder: 'Search scheduled tasks...',
     scheduledTasksSearchNoResults: 'No matching tasks',
+    scheduledTasksLegacyOrigin: 'Older tasks with unverified creation source',
     scheduledTasksClearSearch: 'Clear search',
     scheduledTasksMoreActions: 'More actions',
     scheduledTasksBlankCreate: 'Start from scratch',

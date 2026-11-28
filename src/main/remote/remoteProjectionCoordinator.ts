@@ -31,13 +31,20 @@ export class RemoteProjectionCoordinator {
   private running: Promise<void> | null = null;
   private readonly encoder = new RemoteHistoryJob();
   private nextRecheck = 0;
+  private closed = false;
   constructor(private store: RemoteStore, private workerPath = remoteWorkerPath(RemoteWorkerFile.Projection)) {
     store.db.exec(`CREATE TABLE IF NOT EXISTS remote_projection_worker_budget(session_id TEXT PRIMARY KEY,
       fingerprint TEXT NOT NULL,attempts INTEGER NOT NULL,window_start INTEGER NOT NULL,next_retry INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS remote_projection_rechecks(session_id TEXT PRIMARY KEY,next_retry INTEGER NOT NULL);`);
   }
   settled(): Promise<void> { return this.running || Promise.resolve(); }
+  close(): Promise<void> {
+    this.closed = true;
+    this.encoder.cancel();
+    return this.settled();
+  }
   flush(): Promise<void> {
+    if (this.closed) return Promise.resolve();
     if (this.running) return this.running;
     const operation = this.once().finally(() => { if (this.running === operation) this.running = null; });
     this.running = operation; return operation;
@@ -45,7 +52,7 @@ export class RemoteProjectionCoordinator {
   private work(input: ProjectionWork, current: () => boolean): Promise<Materialization> {
     return this.encoder.run<Materialization>(this.workerPath, input, {
       timeoutMs: 125_000, memoryMb: 256, prefix: 'REMOTE_PROJECTION',
-      current,
+      current: () => !this.closed && current(),
     });
   }
   private async once(): Promise<void> {

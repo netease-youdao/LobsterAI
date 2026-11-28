@@ -63,8 +63,8 @@ export class BrowserCredentialApprovalService {
       BrowserCredentialTimeout.Approval,
       {
         sessionKey: request.sessionKey, signal: request.signal,
-        // Unbound requests and forms outside the remote option budget remain local.
-        localOnly: !request.sessionId?.trim() || !request.sessionKey?.trim() || question.options.length > 4,
+        // Account choices and saved-credential consent are private to the desktop.
+        localOnly: true,
       },
     );
     if (request.signal?.aborted || !response || response.behavior !== 'allow') {
@@ -84,6 +84,8 @@ export class BrowserCredentialApprovalService {
     }
     return { approved: true, credential: selected };
   }
+
+  clearAllGrants(): void { this.taskGrants.clear(); }
 
   clearSession(sessionId: string): void {
     const prefix = `${sessionId.trim()}\u0000`;

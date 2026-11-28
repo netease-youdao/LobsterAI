@@ -26,7 +26,7 @@ vi.mock('electron', () => ({
 import { DshBootstrap } from '../src/main/libs/dsh/dshBootstrap';
 import { DshHostManager, resolveBundledDshPaths } from '../src/main/libs/dsh/dshHostManager';
 import { runLegacyOpenClawMigration } from '../src/main/migration/legacyOpenClawMigrator';
-import { DSH_SESSION_ID_PREFIX } from '../src/shared/dshEngine/hostConstants';
+import { DSH_SESSION_ID_PREFIX, DshOpsAction } from '../src/shared/dshEngine/hostConstants';
 import { MigrationV2Status } from '../src/shared/migration/constants';
 import { OpenClawEnginePhase } from '../src/shared/openclawEngine/constants';
 
@@ -232,6 +232,7 @@ describe.skipIf(!hasBundledDshRuntime)('Real DSH Runtime E2E: Fresh Startup & Up
         db,
         skillsDir,
         coworkStore: {
+          runSessionTransaction: operation => operation(),
           getSession: () => null,
           addMessage: () => ({ id: 'm1', type: 'user', content: '', timestamp: Date.now() }),
           updateMessageContent: () => undefined,
@@ -292,11 +293,11 @@ describe.skipIf(!hasBundledDshRuntime)('Real DSH Runtime E2E: Fresh Startup & Up
       // Create a live session, select the synced provider/model, and execute a real turn.
       const client = bootstrap.hostManager.getClient();
       const created = await client.createSession({ cwd: projectDir });
-      await client.selectModel({
-        sessionId: created.sessionId,
-        provider: 'mock-openai',
-        model: 'mock-gpt',
-      });
+      const selection = { provider: 'mock-openai', model: 'mock-gpt' };
+      const operation = { sessionId: created.sessionId, operationId: randomUUID(), targetHash: 'a'.repeat(64) };
+      await expect(client.callOps(DshOpsAction.ApplyModelOperation, { ...operation, selection })).resolves.toMatchObject({ matched: true });
+      await expect(client.callOps(DshOpsAction.InspectModelOperation, operation)).resolves.toMatchObject({ matched: true });
+      await expect(client.callOps(DshOpsAction.InspectModelOperation, { ...operation, operationId: randomUUID() })).resolves.toMatchObject({ matched: false });
 
       const turnResult = await sendPromptAndCollectReply({
         client,

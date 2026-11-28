@@ -36,6 +36,7 @@ const sequence = (value: string): boolean => /^(?:0|[1-9][0-9]*)$/u.test(value);
 /** Only v3 history lives here. Core identity, execution facts and original v1/v2 evidence never move. */
 export class RemoteHistoryStore {
   private database: Database.Database | null = null;
+  private disposed = false;
   private unavailableUntil = 0;
   private lastFailure: string | null = null;
   private lastTaskFailure: string | null = null;
@@ -51,6 +52,7 @@ export class RemoteHistoryStore {
   }
   status(): { available: boolean; reason: string | null; retryAt: number } { return { available: !!this.database?.open && !this.lastFailure, reason: this.lastFailure || this.lastTaskFailure, retryAt: this.unavailableUntil }; }
   close(): void { this.database?.close(); this.database = null; }
+  dispose(): void { this.disposed = true; this.close(); }
   private fail(error: unknown): RemoteHistoryUnavailable {
     if (!this.lastFailure) remoteTelemetryEvent(SyncTelemetry.Event.Admission, { domain: 'history_storage', fromState: 'unknown',
       toState: 'blocked', reason: SyncTelemetry.Reason.StorageUnavailable });
@@ -59,6 +61,7 @@ export class RemoteHistoryStore {
     return new RemoteHistoryUnavailable(this.lastFailure);
   }
   private databaseForHistory(): Database.Database {
+    if (this.disposed) throw new Error('History storage is closed');
     if (this.database?.open) return this.database;
     if (Date.now() < this.unavailableUntil) throw new RemoteHistoryUnavailable(this.lastFailure || 'REMOTE_HISTORY_STORAGE_UNAVAILABLE');
     const core = this.store.db;

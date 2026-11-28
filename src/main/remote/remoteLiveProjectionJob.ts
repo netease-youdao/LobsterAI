@@ -9,6 +9,7 @@ export class RemoteLiveProjectionJob {
   private running = false;
   constructor(private readonly workerPath = remoteWorkerPath(RemoteWorkerFile.LiveProjection), private readonly timeoutMs = 2000) {}
   cancel(): void { this.encoder.cancel(); }
+  dispose(): Promise<void> { return this.encoder.dispose(); }
   async project(db: Database.Database, input: LiveProjectionInput): Promise<LiveProjection | null> {
     if (this.running) throw new Error('REMOTE_LIVE_ENCODER_BUSY');
     if (db.name === ':memory:') return projectLiveMessage(db, input);

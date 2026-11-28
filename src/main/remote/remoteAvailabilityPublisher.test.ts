@@ -73,6 +73,64 @@ function fixture() {
   return { db, store, owner, context: context!, setContext: (value: AvailabilityContext | null) => { context = value; }, request, publisher, controls, live };
 }
 
+describe('pre-upgrade publication privacy', () => {
+  it.each([[false, true], [true, true], [false, false]])('reconciles a sealed live object with resolution support=%s and attempted=%s', async (supported, attempted) => {
+    const f = fixture();
+    f.context.publicationResolutionSupported = supported;
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    const publicationId = 'old-private-publication', secret = 'old-private-value';
+    f.store.transaction(() => f.db.prepare('UPDATE cowork_messages SET content=? WHERE id=?').run(`password=${secret}`, 'message'));
+    const body = { publicationId, sessionId: state.sessionId, writerGeneration: state.writerGeneration,
+      objectKind: 'message', objectId: 'message', sourceObjectRevision: '1', payload: { preview: `password=${secret}` } };
+    f.publisher.ledger.saveRequest({ key: publicationId, scope: f.context.scope, localId: 'local', lane: 'live', body,
+      pathname: '/sync/live-projections', method: 'POST', version: 3, lookup: null, lookupVersion: 3, createdAt: 1, attempted });
+    const ordinary = f.request.getMockImplementation()!;
+    f.request.mockClear().mockImplementation(async (...args) => {
+      if (args[0].endsWith('/resolve')) {
+        expect(args[2].expectedOriginalRequestHash).toBe(payloadHash(body));
+        return { state: 'original_terminal', publicationId, sessionId: state.sessionId, writerGeneration: state.writerGeneration,
+          originalRequestHash: payloadHash(body), receipt: { state: 'accepted', publicationId } };
+      }
+      return ordinary(...args);
+    });
+    for (let i = 0; i < 4; i++) { (f.publisher as any).liveScan.clear(); await f.live(); }
+    if (attempted) expect(f.publisher.ledger.request(publicationId)?.body).toEqual(body);
+    else expect(f.publisher.ledger.operationReceipt(`step:${publicationId}`)?.receipt).toMatchObject({ neverAttempted: true, originalBodyHash: payloadHash(body) });
+    expect(f.publisher.ledger.hasPendingObject(f.context.scope, 'local', 'message', 'message')).toBe(!supported && attempted);
+    expect(JSON.stringify(f.request.mock.calls)).not.toContain(secret);
+    const replacement = f.request.mock.calls.find(([path]) => path === '/sync/live-projections')?.[2];
+    if (supported || !attempted) {
+      expect(replacement.publicationId).not.toBe(publicationId);
+      expect(replacement.payload.preview).toBe('password=[redacted]');
+    } else expect(replacement).toBeUndefined();
+  });
+
+  it('covers an old immutable preview batch with a verified checkpoint without replaying its body', async () => {
+    const f = fixture(); await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    const session = f.request.mock.calls.find(([path]) => path.endsWith('/parts/0'))![2].records[0].payload.session;
+    const secret = 'old-private-value', batchId = 'old-preview', factSeq = String(BigInt(state.factSeq) + 1n);
+    f.store.transaction(() => f.db.prepare('UPDATE cowork_messages SET content=? WHERE id=?').run(`secret: ${secret}`, 'message'));
+    const fact = { eventType: 'session.upsert', factSeq, eventId: 'immutable-event',
+      payload: { session: { ...session, preview: `secret: ${secret}` } } };
+    const body = { batchId, sessionId: state.sessionId, writerGeneration: state.writerGeneration,
+      controlEpoch: state.controlEpoch, firstFactSeq: factSeq, lastFactSeq: factSeq, facts: [fact] };
+    f.publisher.ledger.saveRequest({ key: batchId, scope: f.context.scope, localId: 'local', lane: 'control', body,
+      pathname: '/control/facts/batches', method: 'POST', version: 1, lookup: null, lookupVersion: 1, createdAt: 1, attempted: true });
+    f.request.mockClear();
+    await f.controls(); expect(f.publisher.ledger.request(batchId)?.body).toEqual(body);
+    await f.controls(); await f.controls();
+    expect(JSON.stringify(f.request.mock.calls)).not.toContain(secret);
+    expect(JSON.stringify(f.request.mock.calls)).toContain('[redacted]');
+    expect(f.publisher.ledger.request(batchId)).toBeNull();
+    const proof = f.publisher.ledger.operationReceipt(`step:${batchId}`)?.receipt;
+    expect(proof).toMatchObject({ batchId, originalBodyHash: payloadHash(body),
+      originalEvents: [{ eventId: fact.eventId, payloadHash: payloadHash(fact.payload) }] });
+    expect(f.publisher.ledger.operationReceipt(proof.coveredByCheckpoint)?.state).toBe('committed');
+  });
+});
+
 describe('task credits capability downgrade', () => {
   it('backfills user usage outside the newest 64 messages and removes it after capability downgrade', async () => {
     const f = fixture(); f.store.setEnabledOwner(f.owner); f.context.taskCreditsSupported = true;

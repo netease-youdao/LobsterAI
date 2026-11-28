@@ -54,24 +54,24 @@ function resolveSource(deps: ReadDependencies, ctx: ToolContext) {
 
 export function createDshRemoteAgentSettingsProvider(): HostToolProvider {
   return {
-    listDescriptors: () => [{
+    listDescriptors: () => active?.protocol()?.conversationAvailable() ? [{
       name: AgentSettingsPrivateTool, deferLoading: true, isConcurrencySafe: true,
       description: 'Read identity, memory, or user profile settings for the current Agent in a connected phone conversation.',
       inputSchema: { type: 'object', additionalProperties: false, required: ['action', 'section'], properties: {
         action: { type: 'string', enum: [RemoteAgentSettingsAction.Read] },
         section: { type: 'string', enum: [...sections] },
       } },
-    }],
+    }] : [],
     async execute(name, args, ctx) {
       if (name !== AgentSettingsPrivateTool || !args || args.action !== RemoteAgentSettingsAction.Read
         || typeof args.section !== 'string' || !sections.has(args.section)
         || Object.keys(args).some(key => key !== 'action' && key !== 'section')) throw new Error('SETTINGS_INVALID_REQUEST');
       const deps = active;
       const protocol = deps?.protocol();
-      if (!deps || !protocol) throw new Error('SETTINGS_UNAVAILABLE');
+      if (!deps || !protocol?.conversationAvailable()) throw new Error('SETTINGS_UNAVAILABLE');
       const source = resolveSource(deps, ctx);
       const assertCurrent = () => {
-        if (active !== deps || deps.protocol() !== protocol) throw new Error('CONVERSATION_SOURCE_INVALID');
+        if (active !== deps || deps.protocol() !== protocol || !protocol.conversationAvailable()) throw new Error('CONVERSATION_SOURCE_INVALID');
         const current = resolveSource(deps, ctx);
         if (current.epoch !== source.epoch || !sameOwner(current.owner, source.owner)
           || current.commandId !== source.commandId || current.runId !== source.runId) throw new Error('CONVERSATION_SOURCE_INVALID');

@@ -2,10 +2,12 @@ import fs from 'fs';
 import path from 'path';
 import { parentPort, workerData } from 'worker_threads';
 
+import { RemoteSecurityJournalFile } from '../../shared/remote/constants';
+
 const directory = workerData.directory as string;
 const MAX_BYTES = 64 * 1024;
-const current = path.join(directory, 'security-journal.json');
-const previous = path.join(directory, 'security-journal.previous.json');
+const current = path.join(directory, RemoteSecurityJournalFile.Current);
+const previous = path.join(directory, RemoteSecurityJournalFile.Previous);
 function read(filename: string): string | null {
   try {
     const fd = fs.openSync(filename, 'r');

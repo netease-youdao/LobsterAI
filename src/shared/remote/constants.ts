@@ -18,6 +18,8 @@ export const RemoteRunStatus = {
   Succeeded: 'succeeded', Failed: 'failed', Cancelled: 'cancelled', Interrupted: 'interrupted',
 } as const;
 export type RemoteRunStatusValue = typeof RemoteRunStatus[keyof typeof RemoteRunStatus];
+export const RemoteSecurityJournalFile = { Current: 'security-journal.json', Previous: 'security-journal.previous.json' } as const;
+export const RemoteHistoryRestore = { ReadOnly: 'restored_readonly', NamespaceKey: 'restoredHistoryNamespace' } as const;
 export interface RemoteOwner { userId: string; scopeKey: string }
 export interface RemoteWorkspace { workspaceId: string; name: string; available: boolean }
 export const RemoteCommandKind = {
@@ -87,6 +89,7 @@ export interface RemoteSyncHealth {
 export const RemoteSyncConflict = { RunMapping: 'Changing the current run must advance controlVersion' } as const;
 export interface RemoteSettingsState {
   syncHealth?: RemoteSyncHealth;
+  localDisableUnsaved?: boolean;
   deviceConnectionManagementSupported?: boolean; deviceConnectionManagementEnabled?: boolean; deviceConnectionManagementClusterReady?: boolean;
   screenLocked?: boolean; hostName?: string; stateRevision?: number; accountEpoch?: string;
   connectionStatus?: typeof RemoteConnectionStatus[keyof typeof RemoteConnectionStatus];
@@ -105,13 +108,13 @@ export interface RemoteConfigureRequest { expectedAccountEpoch?: string; reregis
 export interface RemoteSettingsApi {
   telemetry?(input: RemoteTelemetryUiInput): void;
   onChanged(listener: (state: RemoteSettingsState) => void): () => void;
-  state(): Promise<RemoteSettingsState>;
+  state(details?: boolean): Promise<RemoteSettingsState>;
   queryConnections(input: RemoteConnectionsRequest): Promise<RemoteConnectionsSnapshot>;
   removeConnection(input: RemoteConnectionRemoveRequest): Promise<RemoteConnectionOperation>;
   resumeCurrentConnection(input: RemoteConnectionResumeRequest): Promise<RemoteConnectionOperation>;
   queryConnectionOperation(input: RemoteConnectionOperationRequest): Promise<RemoteConnectionOperation>;
   configure(input: RemoteConfigureRequest): Promise<RemoteSettingsState>;
-  decide(requestId: string, decision: 'approve' | 'deny'): Promise<RemoteSettingsState>;
+  decide(requestId: string, decision: 'approve' | 'deny', expectedAccountEpoch: string): Promise<RemoteSettingsState>;
 }
 
 export const RemoteAgentIcon = { Capability: 'agent_icon_keys_v1' } as const;

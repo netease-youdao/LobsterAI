@@ -3,7 +3,9 @@ import path from 'node:path';
 
 import type { ApprovalDecisionOptions, ApprovalReconcileOptions, DualApprovalConfiguration } from '../../../shared/cowork/approval';
 import { DshOpsAction } from '../../../shared/dshEngine/hostConstants';
+import type { RemoteOwner } from '../../../shared/remote/constants';
 import { parseRemoteQuestionItems, type QuestionAnswers, type QuestionDecisionOptions, type QuestionStatus } from '../../../shared/remote/questions';
+import { sameOwner } from '../../remote/canonical';
 import { type QuestionRegistration, RemoteQuestionService } from '../../remote/remoteQuestionService';
 import type { RemoteStore } from '../../remote/remoteStore';
 import { ApprovalDecisionService } from '../agentEngine/approvalDecisionService';
@@ -14,7 +16,7 @@ import type { DshApprovalCallContext } from './dshHostManager';
 import type { DshRemoteTurnEvidence } from './dshRemoteTurnEvidence';
 import { type DshTypertClient, type DshWaterfallEvent, type DshWaterfallOutcome,DshWaterfallReceipt } from './dshTypertClient';
 
-type NativeReceipt = { eventId: string; sessionId: string; outcomeHash: string };
+type NativeReceipt = { owner: RemoteOwner; submissionId: string; eventId: string; sessionId: string; outcomeHash: string };
 type LiveDecision = {
   nativeApproval?: DshApprovalCallContext | null;
   event: DshWaterfallEvent; request: PermissionRequest; sessionId: string;
@@ -22,8 +24,10 @@ type LiveDecision = {
 };
 type Deps = {
   remote: RemoteStore;
+  currentOwner: () => RemoteOwner | null;
   getSession: (id: string) => DshAdapterSessionRecord | null | undefined;
   evidence: DshRemoteTurnEvidence;
+  isCurrentTurn: (sessionId: string, requestId: string) => boolean;
   client: () => DshTypertClient | null;
   ready: () => boolean;
   emit: <K extends keyof CoworkRuntimeEvents>(event: K, ...args: Parameters<CoworkRuntimeEvents[K]>) => void;
@@ -34,14 +38,15 @@ const receiptKey = (id: string) => `dshDecisionReceipt:${id}`;
 export class DshRemoteInteractions {
   readonly questions: RemoteQuestionService;
   readonly approvals: ApprovalDecisionService;
-  private readonly live = new Map<string, LiveDecision>();
+  private readonly live = new Map<string, LiveDecision & { rootRequestId: string; runId: string; owner: RemoteOwner; question: boolean }>();
   private configuration: DualApprovalConfiguration = { enabled: false, projectionSupported: false };
 
   constructor(private readonly deps: Deps) {
     const binding = (id: string) => {
       const turn = deps.evidence.binding(id), session = deps.getSession(id);
-      if (!turn || !session) return null;
-      return { runId: turn.remoteRunId, owner: deps.remote.owner(id), agentId: session.agentId ?? 'main', cwd: session.cwd };
+      const owner = deps.remote.owner(id);
+      if (!turn || !session || !deps.isCurrentTurn(id, turn.runId) || !sameOwner(owner, deps.currentOwner())) return null;
+      return { runId: turn.remoteRunId, owner, agentId: session.agentId ?? 'main', cwd: session.cwd };
     };
     this.questions = new RemoteQuestionService(deps.remote, binding);
     this.approvals = new ApprovalDecisionService({
@@ -49,8 +54,8 @@ export class DshRemoteInteractions {
       getBinding: id => { const identity = binding(id); return identity ? { runId: identity.runId, identity } : null; },
       native: {
         ready: deps.ready,
-        dispatch: (id, decision) => this.deliver(id, { kind: 'result', value: decision === 'deny' ? 'rejected' : 'allowed-once' }),
-        reconcile: id => this.reconcileReceipt(id),
+        dispatch: (id, decision, submissionId) => this.deliver(id, submissionId, { kind: 'result', value: decision === 'deny' ? 'rejected' : 'allowed-once' }),
+        reconcile: (id, submissionId) => this.reconcileReceipt(id, submissionId),
       },
       isPolicyCurrent: registration => {
         const pending = this.live.get(registration.pending.requestId);
@@ -74,20 +79,24 @@ export class DshRemoteInteractions {
     const session = this.deps.getSession(item.sessionId);
     const native = item.nativeApproval;
     const args = native?.args;
-    // bash resolves an absolute workdir unchanged. Relative/default workdirs depend on mutable
-    // DSH workingDirectory state, so those decisions stay on the desktop.
+    // Only the pinned Bash tool can attest a default directory for this exact call.
+    const workdir = args?.workdir === undefined ? native?.effectiveWorkdir : args.workdir;
     const trusted = native?.toolName === 'bash' && item.request.toolName === native.toolName
       && native.nativeSessionId === item.event.agentId && native.coworkSessionId === item.sessionId
       && args && typeof args.command === 'string' && Object.keys(args).every(key => ['command', 'workdir', 'description', 'timeoutMs'].includes(key))
-      && typeof args.workdir === 'string' && path.isAbsolute(args.workdir);
-    return describeExecApproval({ command: trusted ? String(args.command) : undefined, cwd: trusted ? String(args.workdir) : null },
+      && typeof workdir === 'string' && path.isAbsolute(workdir);
+    return describeExecApproval({ command: trusted ? String(args.command) : undefined, cwd: trusted ? workdir : null },
       session ? { cwd: session.cwd, name: path.basename(session.cwd) } : null);
   }
 
   register(item: LiveDecision, kind: 'approval' | 'user-questions', rootRequestId: string | undefined): boolean {
     const { event, request, sessionId } = item;
     if (!this.deps.ready() || !this.configuration.enabled || !rootRequestId || !event.confirmDelivery
-      || !this.deps.evidence.binding(sessionId, rootRequestId) || !this.deps.remote.owner(sessionId)) return false;
+      || event.signal.aborted || !request.toolUseId || !this.deps.isCurrentTurn(sessionId, rootRequestId)) return false;
+    const binding = this.deps.evidence.binding(sessionId, rootRequestId);
+    const owner = this.deps.remote.owner(sessionId);
+    if (!binding || !owner || !sameOwner(owner, this.deps.currentOwner())) return false;
+    const operation = { rootRequestId, nativeId: event.agentId, eventId: event.eventId, callId: request.toolUseId };
     const now = Date.now();
     if (kind === 'approval') {
       const description = this.describe(item);
@@ -95,7 +104,7 @@ export class DshRemoteInteractions {
       const state = this.approvals.register({
         pending: { requestId: request.requestId, sessionId, kind: 'exec', allowedDecisions: ['allow-once', 'deny'] },
         // The bound description is the complete validated operation; local raw args can contain credentials.
-        permission: { ...request, toolInput: {} }, description, rawRequest: { nativeId: event.agentId, callId: request.toolUseId ?? null },
+        permission: { ...request, toolInput: {} }, description, rawRequest: operation,
         createdAtMs: now, expiresAtMs: now + QUESTION_TTL_MS,
       });
       if (!state) return false;
@@ -109,8 +118,8 @@ export class DshRemoteInteractions {
         : null));
       if (!items) return false;
       const state = this.questions.register({
-        kind: 'native', requestId: request.requestId, sessionId, createdAt: now, expiresAt: now + QUESTION_TTL_MS, questions: items,
-        resolve: async response => {
+        kind: 'native', operation, requestId: request.requestId, sessionId, createdAt: now, expiresAt: now + QUESTION_TTL_MS, questions: items,
+        resolve: async (response, submissionId) => {
           const answers = items.map(q => {
             const values = response.answers[q.questionId] ?? [];
             const selected = values.filter(v => q.options.some(o => o.label === v));
@@ -121,34 +130,36 @@ export class DshRemoteInteractions {
           const outcome: DshWaterfallOutcome = cancel
             ? { kind: 'rejected', error: { name: 'UserQuestionError', message: 'The question was cancelled.', code: 'ASK_ABORTED' } }
             : { kind: 'result', value: { answers } };
-          const result = await this.deliver(request.requestId, outcome);
+          const result = await this.deliver(request.requestId, submissionId, outcome);
           if (result === DshWaterfallReceipt.Applied) return { kind: 'confirmed', status: cancel ? 'cancelled' : 'answered', answers: response.answers };
           return { kind: result === DshWaterfallReceipt.Stale ? 'known_not_applied' : 'unknown' };
         },
       });
-      if (!state) return false;
+      if (!state || state.requiresLocalAction && !state.remoteAllowed && state.resolution.phase === 'idle') return false;
     }
-    this.live.set(request.requestId, item);
+    this.live.set(request.requestId, { ...item, rootRequestId, runId: binding.remoteRunId, owner, question: kind === 'user-questions' });
     return true;
   }
 
-  private async deliver(id: string, outcome: DshWaterfallOutcome): Promise<DshWaterfallReceipt> {
+  private async deliver(id: string, submissionId: string | undefined, outcome: DshWaterfallOutcome): Promise<DshWaterfallReceipt> {
     const live = this.live.get(id);
-    if (!live?.event.confirmDelivery || live.event.signal.aborted) return DshWaterfallReceipt.Stale;
+    if (!submissionId || !live?.event.confirmDelivery || live.event.signal.aborted || !this.deps.isCurrentTurn(live.sessionId, live.rootRequestId)
+      || this.deps.evidence.binding(live.sessionId, live.rootRequestId)?.remoteRunId !== live.runId
+      || !sameOwner(live.owner, this.deps.currentOwner()) || !sameOwner(live.owner, this.deps.remote.owner(live.sessionId))) return DshWaterfallReceipt.Stale;
     const outcomeHash = createHash('sha256').update(JSON.stringify(outcome)).digest('hex');
-    this.deps.remote.put(receiptKey(id), { eventId: live.event.eventId, sessionId: live.event.agentId, outcomeHash } satisfies NativeReceipt);
+    this.deps.remote.put(receiptKey(id), { owner: live.owner, submissionId, eventId: live.event.eventId, sessionId: live.event.agentId, outcomeHash } satisfies NativeReceipt);
     const receipt = live.event.confirmDelivery();
     this.live.delete(id);
     live.resolve(outcome);
     return receipt;
   }
 
-  async reconcileReceipt(id: string): Promise<boolean> {
+  async reconcileReceipt(id: string, submissionId: string): Promise<boolean> {
     const receipt = this.deps.remote.get<NativeReceipt>(receiptKey(id));
     const client = this.deps.client();
-    if (!receipt || !client) return false;
-    const result = await client.callOps<{ matched: boolean }>(DshOpsAction.InspectDecisionReceipt, receipt, AbortSignal.timeout(4_000));
-    return result?.matched === true;
+    if (!receipt?.owner || !client || receipt.submissionId !== submissionId || !sameOwner(receipt.owner, this.deps.currentOwner())) return false;
+    const result = await client.callOps<{ matched: boolean }>(DshOpsAction.InspectDecisionReceipt, { eventId: receipt.eventId, sessionId: receipt.sessionId, outcomeHash: receipt.outcomeHash }, AbortSignal.timeout(4_000));
+    return result?.matched === true && sameOwner(receipt.owner, this.deps.currentOwner());
   }
 
   desktopQuestion(id: string, result: PermissionResult) {
@@ -165,14 +176,42 @@ export class DshRemoteInteractions {
   }
 
   submitQuestion(id: string, result: PermissionResult, options?: QuestionDecisionOptions) {
-    return this.questions.submit(id, options?.source === 'mobile' ? result : this.desktopQuestion(id, result), options);
+    if (options?.source !== 'mobile') return this.questions.submit(id, this.desktopQuestion(id, result), options);
+    const guard = options.beforeDispatch;
+    return this.questions.submit(id, result, !guard ? options : { ...options, beforeDispatch: async () => {
+      await guard();
+      if (!this.configuration.enabled || !this.deps.ready()) throw new Error('QUESTION_UNAVAILABLE');
+    } });
   }
   submitApproval(id: string, result: PermissionResult, options?: ApprovalDecisionOptions) {
     return this.approvals.submit(id, result.behavior === 'allow' ? 'allow-once' : 'deny', options);
   }
-  registerQuestion(input: QuestionRegistration) { return this.questions.register(input); }
+  registerQuestion(input: QuestionRegistration) { return this.deps.ready() ? this.questions.register(input) : null; }
   settleQuestion(id: string, result: { status: Exclude<QuestionStatus, 'pending'>; answers?: QuestionAnswers }) { this.questions.settle(id, result); }
   reconcileApproval(id: string, options?: ApprovalReconcileOptions) { return this.approvals.reconcileSubmission(id, options); }
   expire(now?: number) { this.approvals.expire(now); this.questions.expirePending(now); }
-  forget(id: string) { this.live.delete(id); }
+  closeTurn(id: string, requestId: string | undefined): void {
+    if (!requestId) return;
+    try {
+      const bound = this.deps.evidence.binding(id, requestId);
+      if (!bound) return;
+      this.approvals.closeSession(id, bound.remoteRunId);
+      this.questions.closeSession(id, bound.remoteRunId);
+    } catch {
+      console.warn('[DshRemoteInteractions] Could not persist the original turn closure');
+    }
+  }
+
+  cancel(id: string): void {
+    const item = this.live.get(id);
+    if (!item) return;
+    this.live.delete(id);
+    try {
+      if (item.question) this.questions.cancelRequest(id);
+      else this.approvals.cancelRequest(id);
+    } catch {
+      // The original dispatcher has been detached even if its durable projection is unavailable.
+      console.warn('[DshRemoteInteractions] Could not persist cancellation of a closed waterfall');
+    }
+  }
 }

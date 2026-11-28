@@ -317,13 +317,15 @@ export class DshSubagentSessions {
     );
   }
 
-  async deleteSubagentSession(parentId: string, runId: string): Promise<boolean> {
+  async deleteSubagentSession(parentId: string, runId: string, checkAccess?: () => void): Promise<boolean> {
+    checkAccess?.();
     const run = this.runs.getSubagentRun(runId);
     if (run?.parentSessionId !== parentId) return false;
     const native = run.id === run.sessionKey && run.id.startsWith(DSH_SESSION_ID_PREFIX);
     const childId = stripDshSessionPrefix(run.id);
     if (native) {
       await this.host.start();
+      checkAccess?.();
       const parent = this.parent(parentId);
       if (!parent?.storedId || !isDshBackedSessionId(parent.storedId)) return false;
       const directParentDshId = this.getDirectParentDshSessionId(
@@ -331,6 +333,7 @@ export class DshSubagentSessions {
         stripDshSessionPrefix(parent.storedId),
       );
       const parentProjection = await this.host.getClient().getSessionProjections(directParentDshId);
+      checkAccess?.();
       const catalog = record(parentProjection?.values).subagentCatalog;
       if (!Array.isArray(catalog) || !catalog.some(entry => record(entry).id === childId)) return false;
       // Only local runtime-created UUIDs are valid targets for the host filesystem operation.

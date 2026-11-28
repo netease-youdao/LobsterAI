@@ -16,6 +16,7 @@ import type { CoworkSteerResponse } from '../../../shared/cowork/steer';
 import type { LocalQuestionState, QuestionAnswers, QuestionDecisionOptions, QuestionDecisionOutcome, QuestionStatus } from '../../../shared/remote/questions';
 import { type QuestionRegistration, RemoteQuestionError } from '../../remote/remoteQuestionService';
 import type { TaskUsageAnalytics } from '../usageAnalytics';
+import type { CoworkSteerDispatch } from './types';
 import type {
   CoworkAgentEngine,
   CoworkContextUsage,
@@ -104,9 +105,10 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
   async forkDshSession(
     sessionId: string,
     atSeq?: number,
-  ): Promise<{ dshSessionId: string; storedSessionId: string } | null> {
+    assertCurrent?: () => void,
+  ): Promise<{ dshSessionId: string; storedSessionId: string; discard?: () => Promise<void> } | null> {
     if (!this.runtime.forkDshSession) return null;
-    return this.runtime.forkDshSession(sessionId, atSeq);
+    return this.runtime.forkDshSession(sessionId, atSeq, assertCurrent);
   }
 
   async updateQueuedMessage(
@@ -120,13 +122,13 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     return this.runtime.updateQueuedMessage(sessionId, itemId, action);
   }
 
-  async submitSteer(sessionId: string, text: string, clientSteerId: string): Promise<CoworkSteerResponse> {
+  async submitSteer(sessionId: string, text: string, clientSteerId: string, dispatch?: CoworkSteerDispatch): Promise<CoworkSteerResponse> {
     const engine = this.safeResolveEngine();
     this.sessionEngine.set(sessionId, engine);
     if (!this.runtime.submitSteer) {
       throw new Error(`Steer is not supported by engine: ${engine}`);
     }
-    return this.runtime.submitSteer(sessionId, text, clientSteerId);
+    return this.runtime.submitSteer(sessionId, text, clientSteerId, dispatch);
   }
 
   async editMessage(request: CoworkMessageEditRequest, options: CoworkContinueOptions): Promise<void> {
@@ -176,19 +178,26 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     return this.runtime.abortBtw(sessionId, runId);
   }
 
-  async runGoalCommand(sessionId: string, command: string): Promise<CoworkGoal | null> {
+  async runGoalCommand(sessionId: string, command: string, checkAccess?: () => void): Promise<CoworkGoal | null> {
     const engine = this.safeResolveEngine();
     this.sessionEngine.set(sessionId, engine);
     if (!this.runtime.runGoalCommand) {
       throw new Error(`Goal commands are not supported by engine: ${engine}`);
     }
-    return this.runtime.runGoalCommand(sessionId, command);
+    const assertAccess = () => { checkAccess?.(); this.assertSessionAccess(sessionId); };
+    assertAccess();
+    return this.runtime.runGoalCommand(sessionId, command, assertAccess);
   }
 
-  async patchRemoteSession(sessionId: string, patch: OpenClawSessionPatch, beforeDispatch: () => void) {
+  async patchRemoteSession(...[sessionId, patch, beforeDispatch, operationId, check, localWhenUnbound]: Parameters<NonNullable<CoworkRuntime['patchRemoteSession']>>) {
     this.assertSessionAccess(sessionId);
     if (!this.runtime.patchRemoteSession) throw new Error('Confirmed model selection is unavailable.');
-    return this.runtime.patchRemoteSession(sessionId, patch, beforeDispatch);
+    return this.runtime.patchRemoteSession(sessionId, patch, beforeDispatch, operationId, () => { this.assertSessionAccess(sessionId); check(); }, localWhenUnbound);
+  }
+
+  async queryModelOperation(...[sessionId, operationId, proof]: Parameters<NonNullable<CoworkRuntime['queryModelOperation']>>) {
+    this.assertSessionAccess(sessionId);
+    return this.runtime.queryModelOperation?.(sessionId, operationId, proof) ?? false;
   }
 
   async patchSession(sessionId: string, patch: OpenClawSessionPatch): Promise<CoworkSessionPatchResult | void> {
@@ -241,10 +250,11 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     return this.runtime.getForkCompactionSummary(sessionId, beforeCreatedAt);
   }
 
-  async cancelSessionConfirmed(sessionId: string, timeoutMs?: number): Promise<boolean> {
-    this.assertSessionAccess(sessionId);
+  async cancelSessionConfirmed(sessionId: string, timeoutMs?: number, checkAccess?: () => void): Promise<boolean> {
+    const check = () => { this.assertSessionAccess(sessionId); checkAccess?.(); };
+    check();
     if (!this.runtime.cancelSessionConfirmed) return false;
-    return this.runtime.cancelSessionConfirmed(sessionId, timeoutMs);
+    return this.runtime.cancelSessionConfirmed(sessionId, timeoutMs, check);
   }
 
   async respondToPermissionConfirmed(requestId: string, result: PermissionResult, options?: ApprovalDecisionOptions): Promise<ApprovalDecisionOutcome> {
@@ -290,6 +300,12 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
   closeSessionPermissions(id: string, runId: string | null, status?: 'cancelled' | 'expired' | 'superseded'): void { this.runtime.closeSessionPermissions?.(id, runId, status); }
   isLocalOnlyInteraction(id: string): boolean { return this.runtime.isLocalOnlyInteraction?.(id) === true; }
   listPendingPermissions(): Array<{ sessionId: string; request: PermissionRequest }> { return this.runtime.listPendingPermissions?.() ?? []; }
+
+  async stopDesktopSession(sessionId: string, checkAccess?: () => void): Promise<boolean> {
+    if (this.runtime.stopDesktopSession) return this.runtime.stopDesktopSession(sessionId, checkAccess);
+    this.stopSession(sessionId);
+    return !this.runtime.isSessionActive(sessionId);
+  }
 
   stopSession(sessionId: string): void {
     this.analytics?.end(sessionId, UsageOutcome.Cancelled);

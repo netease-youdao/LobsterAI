@@ -51,3 +51,13 @@ export class MobileRemoteAccountFence {
     this.attempts = 0;
   }
 }
+
+/** Every local turn waits for account isolation. Only a platform-backed model depends on its token refresh. */
+export async function waitForCoworkAccount(transition: RemoteAccountTransition,
+  usesPlatformToken: () => boolean, waitForToken: () => Promise<void>): Promise<void> {
+  await transition.wait();
+  if (usesPlatformToken()) {
+    await waitForToken();
+    await transition.wait();
+  }
+}

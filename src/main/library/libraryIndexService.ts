@@ -198,17 +198,19 @@ export class LibraryIndexService {
     return { recorded, ignored };
   }
 
-  async addLocalFiles(filePaths: string[], actor?: RemoteOwner | null, assertCurrentOwner?: () => void): Promise<LibraryAddLocalFilesData> {
+  async addLocalFiles(filePaths: string[], actor?: RemoteOwner | null, assertCurrentOwner?: () => void, authorize?: (filePath: string) => void): Promise<LibraryAddLocalFilesData> {
     const items: LocalArtifactItem[] = [];
     const ignoredPaths: string[] = [];
     for (const filePath of filePaths) {
       try {
+        authorize?.(filePath);
         const indexed = await this.resolveIndexedFile(filePath, LibraryOrigin.Manual);
         if (!indexed) {
           ignoredPaths.push(filePath);
           continue;
         }
         assertCurrentOwner?.();
+        authorize?.(filePath);
         const storedItem = this.store.upsertFile(indexed);
         this.addWatch(storedItem.itemId, storedItem.filePath);
         const visibleItem = this.store.getVisibleItem(storedItem.itemId, actor);

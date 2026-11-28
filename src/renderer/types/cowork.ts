@@ -183,6 +183,7 @@ export interface CoworkMessage {
 
 // Cowork session
 export interface CoworkSession {
+  historyRecoveryToken?: string;
   id: string;
   title: string;
   claudeSessionId: string | null;

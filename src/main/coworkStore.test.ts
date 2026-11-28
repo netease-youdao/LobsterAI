@@ -741,7 +741,8 @@ test('listFilteredSessions pinnedOnly returns pinned tasks across agents newest-
 
 test('reorderPinnedSessions persists manual order without mutating updated_at and keeps new pins on top', () => {
   insertSession('pin-a', 'main', 'Pin A', 1000);
-  insertSession('pin-b', 'writer', 'Pin B', 2000);
+  const writer = store.createAgent({ name: 'Writer' }, null);
+  insertSession('pin-b', writer.id, 'Pin B', 2000);
   insertSession('pin-c', 'main', 'Pin C', 3000);
   insertSession('pin-d', 'main', 'Pin D', 4000);
 

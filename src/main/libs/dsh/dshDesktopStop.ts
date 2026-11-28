@@ -1,0 +1,192 @@
+import { setTimeout as delay } from 'node:timers/promises';
+
+import { DshOpsAction } from '../../../shared/dshEngine/hostConstants';
+import { type RemoteOwner, RemoteRunStatus } from '../../../shared/remote/constants';
+import { sameOwner } from '../../remote/canonical';
+import type { RemoteStore } from '../../remote/remoteStore';
+import { type DshRemoteTurnEvidence, DshRemoteTurnStatus } from './dshRemoteTurnEvidence';
+import type { DshTypertClient } from './dshTypertClient';
+
+const prefix = 'desktopStop:';
+const terminal = [DshRemoteTurnStatus.Cancelled, DshRemoteTurnStatus.Succeeded, DshRemoteTurnStatus.Failed, DshRemoteTurnStatus.Interrupted] as const;
+type End = typeof terminal[number];
+type Intent = { requestId: string; runId: string; nativeId: string; owner: RemoteOwner | null; route: string };
+type Status = { status?: string; turn?: number; hasActiveRun?: boolean; canCancel?: boolean };
+
+export class DshDesktopStop {
+  private readonly pending = new Map<string, { requestId: string; work: Promise<boolean> }>();
+  private recovering?: Promise<void>;
+  private retry?: ReturnType<typeof setTimeout>;
+
+  constructor(private readonly deps: {
+    store(): RemoteStore | undefined;
+    owner(): RemoteOwner | null;
+    route(): string;
+    client(): DshTypertClient | null;
+    evidence: DshRemoteTurnEvidence;
+    settle(sessionId: string, requestId: string, status: End): void;
+  }) {}
+
+  request(id: string, requestId: string, checkAccess?: () => void): Promise<boolean> {
+    const binding = this.deps.evidence.binding(id, requestId);
+    if (!binding) return Promise.resolve(false);
+    const intent: Intent = { owner: this.deps.owner(), route: this.deps.route(), runId: binding.remoteRunId, nativeId: binding.sessionKey, requestId };
+    const store = this.deps.store();
+    if (!store) return Promise.resolve(false);
+    checkAccess?.();
+    this.check(id, intent, store);
+    store.transaction(() => {
+      store.put(prefix + id, intent);
+      store.updateRun(id, RemoteRunStatus.Cancelling);
+    });
+    return this.resume(id, intent, checkAccess).then(settled => {
+      if (!settled) this.scheduleRecovery(0);
+      return settled;
+    });
+  }
+
+  async stopLiveTurn(turn: { dshSessionId: string; traceId: string; requestId?: string; currentDshTurnNumber: number | null; goalArmed: boolean },
+    active: () => boolean, check: () => void): Promise<boolean> {
+    const client = this.deps.client();
+    if (!client) return false;
+    const signal = AbortSignal.timeout(5000);
+    const guard = () => {
+      signal.throwIfAborted();
+      check();
+      if (!active() || this.deps.client() !== client) throw new Error('Desktop turn changed');
+    };
+    try {
+      const params = { sessionId: turn.dshSessionId, requestId: turn.requestId };
+      let observed = turn.requestId
+        ? await client.callOps<Status>(DshOpsAction.CancelDesktopTurn, params, signal, guard)
+        : { status: DshRemoteTurnStatus.Unknown };
+      if (observed.status === DshRemoteTurnStatus.Unknown) {
+        if (!turn.goalArmed || turn.currentDshTurnNumber === null) return false;
+        const target = { sessionId: turn.dshSessionId, traceId: turn.traceId, turn: turn.currentDshTurnNumber };
+        const receipt = await client.callOps(DshOpsAction.CancelBoundDesktopTurn, target, signal, guard);
+        if (receipt.requested !== true) return false;
+        do {
+          await delay(100, undefined, { signal });
+          check();
+          observed = await client.callOps<Status>(DshOpsAction.InspectBoundDesktopTurn, target, signal);
+        } while (observed.status === DshRemoteTurnStatus.Running);
+      } else {
+        while (observed.status === DshRemoteTurnStatus.Running || observed.status === DshRemoteTurnStatus.Queued) {
+          await delay(100, undefined, { signal });
+          check();
+          observed = await client.callOps<Status>(DshOpsAction.InspectDesktopTurn, params, signal);
+        }
+      }
+      return terminal.includes(observed.status as End) && !observed.hasActiveRun;
+    } catch { return false; }
+  }
+
+  isPending(id: string): boolean {
+    const intent = this.deps.store()?.get<Intent>(prefix + id);
+    return !!intent && this.deps.evidence.binding(id, intent.requestId)?.remoteRunId === intent.runId
+      && !terminal.includes(this.deps.store()?.run(id)?.status as End);
+  }
+
+  private scheduleRecovery(attempt: number): void {
+    if (this.retry || attempt > 2) return;
+    this.retry = setTimeout(() => {
+      this.retry = undefined;
+      this.recover(attempt + 1);
+    }, [1000, 3000, 10000][attempt]);
+    this.retry.unref();
+  }
+
+  recover(attempt = 0): void {
+    const store = this.deps.store();
+    if (!store || this.recovering) return;
+    this.recovering = (async () => {
+      let after: string | undefined;
+      let unresolved = false;
+      do {
+        const page = store.scanEntries<Intent>(prefix, { after, limit: 32 });
+        for (const row of page.rows) {
+          if (row.state === 'valid' && row.value?.requestId) {
+            const id = row.key.slice(prefix.length);
+            const actor = this.deps.owner();
+            if (actor !== null ? !sameOwner(actor, row.value.owner) : row.value.owner !== null) continue;
+            if (this.deps.route() === row.value.route && this.isPending(id)) {
+              if (!(await this.resume(id, row.value))) unresolved = true;
+            }
+            else if (this.deps.route() === row.value.route) {
+              const history = store.get<{ status: string }>('runHistory:' + id + ':' + row.value.runId);
+              if (terminal.includes(history?.status as End)) store.remove(row.key);
+            }
+          }
+        }
+        after = page.nextCursor ?? undefined;
+        if (after) await new Promise<void>(resolve => setImmediate(resolve));
+      } while (after);
+      if (unresolved) this.scheduleRecovery(attempt);
+    })().catch((): void => undefined).finally(() => { this.recovering = undefined; });
+  }
+
+  private check(id: string, intent: Intent, store: RemoteStore): void {
+    const actor = this.deps.owner();
+    if (this.deps.route() !== intent.route) throw new Error('Desktop stop route changed');
+    if (actor !== null ? !sameOwner(actor, intent.owner) : intent.owner !== null) throw new Error('Desktop stop owner changed');
+    try { store.assertActor(id, actor); }
+    catch { store.assertQuarantinedStop(id, intent.runId, actor); }
+    const binding = this.deps.evidence.binding(id, intent.requestId);
+    if (binding?.remoteRunId !== intent.runId || binding.sessionKey !== intent.nativeId) throw new Error('Desktop stop binding changed');
+  }
+
+  private resume(id: string, intent: Intent, checkAccess?: () => void): Promise<boolean> {
+    const current = this.pending.get(id);
+    if (current) return current.requestId === intent.requestId ? current.work : Promise.resolve(false);
+    const work = this.apply(id, intent, checkAccess).catch(() => false).finally(() => {
+      if (this.pending.get(id)?.work === work) this.pending.delete(id);
+    });
+    this.pending.set(id, { requestId: intent.requestId, work });
+    return work;
+  }
+
+  private async apply(id: string, intent: Intent, checkAccess?: () => void): Promise<boolean> {
+    const client = this.deps.client();
+    const store = this.deps.store();
+    if (!client || !store) return false;
+    const signal = AbortSignal.timeout(5000);
+    const check = () => {
+      signal.throwIfAborted();
+      checkAccess?.();
+      if (this.deps.client() !== client) throw new Error('Desktop stop Host changed');
+      this.check(id, intent, store);
+      if (store.get<Intent>(prefix + id)?.requestId !== intent.requestId) throw new Error('Desktop stop replaced');
+    };
+    check();
+    const run = store.run(id);
+    if (run && terminal.includes(run.status as End)) {
+      store.remove(prefix + id);
+      return true;
+    }
+    const binding = this.deps.evidence.binding(id, intent.requestId)!;
+    const params = { sessionId: intent.nativeId, requestId: intent.requestId,
+      ...(store.get('runCommand:' + id) === null ? { localSteerIds: binding.localSteerIds } : {}) };
+    let observation = await client.callOps<Status>(DshOpsAction.CancelDesktopTurn, params, signal, check);
+    let attemptedTurn = observation.turn;
+    for (;;) {
+      check();
+      if (terminal.includes(observation.status as End)) {
+        // A successor visible in the native session owns its own status and controls.
+        if (observation.hasActiveRun === true) return false;
+        store.transaction(() => {
+          check();
+          this.deps.settle(id, intent.requestId, observation.status as End);
+          store.remove(prefix + id);
+        });
+        return true;
+      }
+      if (observation.status !== DshRemoteTurnStatus.Running && observation.status !== DshRemoteTurnStatus.Queued) return false;
+      await delay(200, undefined, { signal });
+      observation = await client.callOps<Status>(DshOpsAction.InspectDesktopTurn, params, signal, check);
+      if (observation.canCancel && observation.turn !== attemptedTurn) {
+        attemptedTurn = observation.turn;
+        observation = await client.callOps<Status>(DshOpsAction.CancelDesktopTurn, params, signal, check);
+      }
+    }
+  }
+}

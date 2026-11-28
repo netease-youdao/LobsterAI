@@ -30,10 +30,11 @@ export class DshAdmissionUnconfirmedError extends Error {}
 export async function admitDshPrompt(
   client: DshTypertClient, params: Parameters<DshTypertClient['promptSession']>[0],
   ready: ReadyClient, signal: AbortSignal, checkAccount?: () => void, beforeDispatch?: () => void,
-  confirmAcceptance?: (client: DshTypertClient) => Promise<boolean>,
+  confirmAcceptance?: (client: DshTypertClient) => Promise<boolean>, verifyFilesBeforeDispatch?: () => Promise<void>,
 ): ReturnType<DshTypertClient['promptSession']> {
   for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted();
+    if (verifyFilesBeforeDispatch) { await verifyFilesBeforeDispatch(); signal.throwIfAborted(); }
     checkAccount?.();
     beforeDispatch?.();
     try {

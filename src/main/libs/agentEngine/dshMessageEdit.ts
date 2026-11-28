@@ -75,6 +75,7 @@ export class DshMessageEditCoordinator {
         prefixEntryIds: [],
         dsh: { originalSessionId, forkedSessionId },
       };
+      options.checkAccount?.();
       edits.prepare(operation);
       edits.truncate(operation);
       this.deps.bindingChanged(sessionId);
@@ -100,6 +101,7 @@ export class DshMessageEditCoordinator {
         ...options,
         requestId: operation.runId,
         onAccepted: () => {
+          options.checkAccount?.();
           const head = this.deps.latestUser(sessionId);
           if (!head) throw new Error(t('coworkEditFailed'));
           this.deps.versions.recordDshEdit(operation, head.id);

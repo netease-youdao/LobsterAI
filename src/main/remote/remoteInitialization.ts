@@ -49,7 +49,7 @@ export class RemoteInitializationRecovery {
       clearTimeout(this.timer); this.timer = undefined;
       if (previous) this.report(null);
     } catch (error) {
-      this.currentFailure = error instanceof RemoteIdentityError ? error.failure : RemoteInitializationFailure.DependencyUnavailable;
+      this.currentFailure = error instanceof RemoteIdentityError || error instanceof RemoteInitializationError ? error.failure : RemoteInitializationFailure.DependencyUnavailable;
       // Do not forward raw exceptions, paths, decrypted JSON or native cipher messages.
       if (previous !== this.currentFailure) this.report(this.currentFailure);
       this.schedule();

@@ -9,7 +9,7 @@ import { RemoteInputCapability } from '../../shared/remote/input';
 import { RemoteQuestion } from '../../shared/remote/questions';
 import { RemoteReply } from '../../shared/remote/reply';
 import { OwnershipAssociationStore } from '../ownershipAssociationStore';
-import { payloadHash } from './canonical';
+import { payloadHash, stableJson } from './canonical';
 import { RemoteAgentError } from './remoteAgentCatalog';
 import { RemoteApprovalError } from './remoteApproval';
 import { type InboxEntry, RemoteApiError,RemoteBridge } from './remoteBridge';
@@ -83,6 +83,23 @@ function fixture() {
     disconnect: () => { disconnectOnReceipt = true; }, terminalReceipt: () => { receiptStatus = 'applied'; } };
 }
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
+
+it('discards a delayed filesystem verification if the account epoch changed before the preparation transaction', async () => {
+  const { bridge, store, execute } = fixture();
+  let resume!: () => void;
+  bridge.deps.verifyPreparation = async (_command: unknown, _owner: unknown, _workspace: string | null, check: () => void) => {
+    await new Promise<void>(done => { resume = done; });
+    return check;
+  };
+  const claim = bridge.claim();
+  await vi.waitFor(() => expect(resume).toBeTypeOf('function'));
+  bridge.accountGeneration++; resume();
+  await claim;
+  expect(store.get('inbox:command-1')).toBeNull();
+  expect(store.db.prepare('SELECT id FROM cowork_sessions').all()).toEqual([]);
+  expect(execute).not.toHaveBeenCalled();
+  bridge.stop();
+});
 
 describe('confirmed model catalog session refresh', () => {
   function modelFixture() {
@@ -194,6 +211,15 @@ describe('remote command task admission', () => {
     expect(f.requestApi).not.toHaveBeenCalled();
   });
 
+  it('rejects a fresh unsupported operation from a mixed claim without preparing or dispatching it', async () => {
+    const f = fixture();
+    f.bridge.deps.supportsCommand = (type: string) => type === 'send_message';
+    await f.bridge.claim();
+    expect(f.store.get('inbox:command-1')).toMatchObject({ state: 'rejected', result: { code: 47019 } });
+    expect(f.execute).not.toHaveBeenCalled();
+    f.bridge.stop();
+  });
+
   it('does not claim new commands while shared execution evidence is unverified', async () => {
     const f = fixture(); f.store.setControlAdmission(() => false);
     expect(await f.bridge.claim()).toBe(false);
@@ -303,6 +329,7 @@ describe('device synchronization health', () => {
       legacy: { pendingSessions: 9, oldest: 1, lastSuccess: '2026-10-01T00:00:00.000Z' } }));
     try {
       expect(bridge.state().syncHealth.statisticsUnavailable).toBe(true);
+      bridge.requestDisplaySnapshot();
       await vi.advanceTimersByTimeAsync(0);
       expect(bridge.state()).toMatchObject({ name: 'Desktop', deviceId: 'desktop', syncHealth: { pendingSessions: 9 } });
       const nextOwner = { userId: 'another-owner', scopeKey: 'personal' };
@@ -340,6 +367,7 @@ describe('device synchronization health', () => {
     try {
       await bridge.configure({ enabled: false });
       expect(bridge.state().settingsSyncStatus).toBe(RemoteSyncStatus.Pending);
+      bridge.requestDisplaySnapshot();
       await vi.advanceTimersByTimeAsync(0);
       expect(produce).toHaveBeenCalledOnce();
       expect(bridge.displayInput().availabilityScope).toBeNull();
@@ -353,8 +381,11 @@ describe('device synchronization health', () => {
       bridge.queueControl({ ...bridge.settings(), createSessionAvailable: false });
       expect(bridge.state().settingsSyncStatus).toBe(RemoteSyncStatus.Pending);
       produce.mockResolvedValue(knownDisplay({ settings: { enabled: false }, pendingSettings: true }));
+      bridge.requestDisplaySnapshot();
       await vi.advanceTimersByTimeAsync(0); expect(produce).toHaveBeenCalledTimes(2);
-      await vi.advanceTimersByTimeAsync(5000); expect(produce).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(5000); expect(produce).toHaveBeenCalledTimes(2);
+      bridge.requestDisplaySnapshot();
+      await vi.advanceTimersByTimeAsync(0); expect(produce).toHaveBeenCalledTimes(3);
       await bridge.configure({ enabled: true });
       expect(bridge.state().settingsSyncStatus).toBe(RemoteSyncStatus.Pending);
     } finally { bridge.stop(); vi.useRealTimers(); vi.restoreAllMocks(); }
@@ -571,6 +602,74 @@ describe('session synchronization recovery', () => {
     store.bindRemote('sync-task', row.session_id, 'desktop');
     store.acknowledge('sync-task', 'desktop', row.session_id, snapshot.baseSourceSeq, '1', true, snapshot.snapshotEpoch);
   }
+
+  it('replaces pre-upgrade plaintext with a new snapshot and preserves original event IDs and bytes until commit', async () => {
+    const { bridge, store, requestApi } = syncing();
+    acknowledgeSnapshot(store);
+    const secret = 'legacy-private-value';
+    store.transaction(() => store.db.prepare("INSERT INTO cowork_messages VALUES ('m','sync-task','user',?,NULL,2,2)").run(`password=${secret}`));
+    // Represent the bytes and hashes written by the previous desktop release.
+    store.db.prepare("UPDATE remote_outbox SET event_json=replace(event_json,'[redacted]',?) WHERE session_id='sync-task'").run(secret);
+    store.db.prepare("UPDATE remote_projection SET hash='legacy',record_json=replace(record_json,'[redacted]',?) WHERE session_id='sync-task'").run(secret);
+    store.db.exec('DROP TABLE remote_privacy_rebuilds');
+    new RemoteStore(store.db, { restoreRuns: false });
+    const originals = store.pending('sync-task'), oldAck = store.sync('sync-task')!.ack_seq;
+    expect(JSON.stringify(originals)).toContain(secret);
+    await bridge.syncSession(store.sync('sync-task'), () => true, bridge.taskContext(), false);
+    expect(requestApi).not.toHaveBeenCalled();
+    expect(store.sync('sync-task')).toMatchObject({ ack_seq: oldAck, needs_snapshot: 1 });
+    expect(store.pending('sync-task').slice(0, originals.length)).toEqual(originals);
+    const acceptedThrough = originals.at(-1)!.sourceSeq;
+    requestApi.mockImplementationOnce(async (_owner, pathname) => {
+      expect(pathname).toContain('/sync/state?');
+      return new Response(JSON.stringify({ code: 0, data: { localSessionId: 'sync-task', sessionId: store.sync('sync-task')!.session_id,
+        deviceId: 'desktop', lastSeq: '1', lastSourceSeq: acceptedThrough, syncProtocolVersion: 1 } }));
+    });
+    await bridge.syncSession(store.sync('sync-task'), () => true, bridge.taskContext(), false);
+    const calls = requestApi.mock.calls;
+    const begin = calls.find(([,path]) => path.endsWith('/sync/imports'))!;
+    expect(JSON.parse(String(begin[2].body)).expectedSourceSeq).toBe(acceptedThrough);
+    expect(calls.some(([,path]) => path.includes('/parts/'))).toBe(true);
+    expect(calls.some(([,path]) => path.endsWith('/sync/batches'))).toBe(false);
+    expect(JSON.stringify(calls)).not.toContain(secret);
+    expect(JSON.stringify(calls)).toContain('[redacted]');
+    expect(store.sync('sync-task')!.ack_seq).toBeGreaterThan(oldAck);
+    expect(store.pending('sync-task')).toEqual([]);
+  });
+
+  it('aborts an attempted pre-upgrade import by its original ID and manifest before creating any replacement', async () => {
+    const { bridge, store, requestApi } = syncing();
+    const sessionId = 'sync-task', row = store.sync(sessionId)!;
+    const snapshot = store.snapshot(sessionId), secret = 'old-import-private-value';
+    const record = snapshot.records.find(item => item.payload.session)!;
+    record.payload.session.preview = `cookie: ${secret}`;
+    const payload = { records: snapshot.records };
+    const descriptor = { partNo: 0, payloadHash: payloadHash(payload), byteSize: Buffer.byteLength(stableJson(payload)) };
+    const original = { sessionId: row.session_id, importId: 'old-private-import', expectedSourceSeq: '0', expectedServerSeq: '0',
+      baseSourceSeq: snapshot.baseSourceSeq, snapshotEpoch: snapshot.snapshotEpoch, beginAttempted: true, beginConfirmed: true,
+      manifest: { partCount: 1, recordCounts: { 'session.upsert': 1 }, manifestHash: payloadHash([descriptor]) }, parts: [{ ...descriptor, payload }] };
+    store.put(`import:${sessionId}`, original);
+    store.db.prepare('INSERT INTO remote_privacy_rebuilds(session_id) VALUES(?)').run(sessionId);
+    const receipt = { ...descriptor, importId: original.importId, sessionId: row.session_id, manifestHash: original.manifest.manifestHash,
+      expectedSourceSeq: '0', expectedServerSeq: '0', baseSourceSeq: original.baseSourceSeq, stateVersion: '7' };
+    let allowAbort = false;
+    requestApi.mockImplementation(async (_owner, pathname, init) => {
+      expect(store.get(`import:${sessionId}`)).toEqual(original);
+      expect(String(init.body || '')).not.toContain(secret);
+      if (pathname.endsWith('/abort')) {
+        expect(JSON.parse(String(init.body)).expectedStateVersion).toBe('7');
+        if (!allowAbort) throw new TypeError('offline');
+      } else expect(pathname.endsWith(`/sync/imports/${original.importId}`) && init.method === 'GET').toBe(true);
+      return new Response(JSON.stringify({ code: 0, data: { ...receipt, state: pathname.endsWith('/abort') ? 'aborted' : 'uploading' } }));
+    });
+    await expect(bridge.importSession(row, original)).rejects.toThrow('offline');
+    expect(store.get(`import:${sessionId}`)).toEqual(original);
+    allowAbort = true;
+    await bridge.importSession(row, original);
+    expect(store.get(`import:${sessionId}`)).toBeNull();
+    expect(store.sync(sessionId)).toMatchObject({ ack_seq: row.ack_seq, needs_snapshot: 1 });
+    expect(store.needsPrivacyRebuild(sessionId)).toBe(true);
+  });
 
   it('persists a dependency transition only after real current-context HTTP success', async () => {
     const { bridge, requestApi } = syncing(); const context = bridge.taskContext();
@@ -1031,7 +1130,7 @@ describe('Agent protocol negotiation and lost claim recovery', () => {
     expect(requestApi).not.toHaveBeenCalled();
     bridge.stop();
   });
-  it('declares selection before the first catalog is ready and preserves protocol support when admission flags close', async () => {
+  it('requires creation, a workspace and the current catalog contract to advertise selection', async () => {
     const { bridge, store, requestApi } = fixture();
     let capabilities = [RemoteCapability.SameAccountAccess, RemoteCapability.SessionAgent, RemoteCapability.AgentCatalog, RemoteCapability.AgentSelection];
     requestApi.mockImplementation(async () => new Response(JSON.stringify({ code: 0, data: {
@@ -1040,14 +1139,16 @@ describe('Agent protocol negotiation and lost claim recovery', () => {
     const extended: any = new RemoteBridge({ ...bridge.deps, agentOwnership: { subscribe: vi.fn() }, getAgentWorkspace: () => ({ path: '/private/tmp', name: 'Workspace' }) });
     extended.owner = owner; extended.registration = bridge.registration;
     await extended.refreshCapabilities();
-    expect(extended.advertisedCapabilities(false)).toEqual(expect.arrayContaining([RemoteCapability.CreateSession, RemoteCapability.AgentSelection]));
+    expect(extended.advertisedCapabilities()).toEqual(expect.arrayContaining([RemoteCapability.CreateSession, RemoteCapability.AgentSelection]));
+    expect(extended.advertisedCapabilities(false)).not.toContain(RemoteCapability.CreateSession);
+    expect(extended.advertisedCapabilities(false)).not.toContain(RemoteCapability.AgentSelection);
     expect(store.entries('agentCatalog:')).toHaveLength(0);
     store.put('controlQueue:10001:personal', []);
     capabilities = [RemoteCapability.SameAccountAccess];
     await extended.refreshCapabilities();
     expect(extended.agentCapabilities).toEqual([]);
-    expect(extended.advertisedCapabilities()).toContain(RemoteCapability.AgentSelection);
-    expect(store.get('controlQueue:10001:personal')).toEqual([]);
+    expect(extended.advertisedCapabilities()).not.toContain(RemoteCapability.AgentSelection);
+    expect(store.get('controlQueue:10001:personal')).toHaveLength(1);
     extended.stop(); bridge.stop();
   });
   it('configures icon projection after verified target identity without removing selection support', () => {
@@ -1180,9 +1281,9 @@ it('advertises verified dual approval support once and preserves projection/reco
   await bridge.refreshCapabilities();
   expect(store.get<any[]>('controlQueue:10001:personal')).toEqual([]);
   enabled = false; await bridge.refreshCapabilities();
-  expect(bridge.advertisedCapabilities()).toContain(RemoteCapability.DualApproval);
+  expect(bridge.advertisedCapabilities()).not.toContain(RemoteCapability.DualApproval);
   expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: false, projectionSupported: true });
-  expect(store.get<any[]>('controlQueue:10001:personal')).toEqual([]);
+  expect(store.get<any[]>('controlQueue:10001:personal')).toHaveLength(1);
   bridge.stop();
 });
 it('waits for verified Gateway readiness and discovers it automatically without an Agent catalog', async () => {
@@ -1203,10 +1304,10 @@ it('waits for verified Gateway readiness and discovers it automatically without 
   await bridge.tick();
   expect(bridge.advertisedCapabilities()).toContain(RemoteCapability.DualApproval);
   expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: true, projectionSupported: true });
-  // A lost Gateway can stop admission without falsely withdrawing implemented protocol support.
+  // Losing the Host closes new admission while existing approvals retain their projection.
   ready = false; bridge.lastCapabilityCheck = Date.now() - 45001;
   await bridge.tick();
-  expect(bridge.advertisedCapabilities()).toContain(RemoteCapability.DualApproval);
+  expect(bridge.advertisedCapabilities()).not.toContain(RemoteCapability.DualApproval);
   expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: false, projectionSupported: true });
   bridge.stop();
 });
@@ -1274,6 +1375,7 @@ describe('history and command lane isolation', () => {
 
 function questionFixture() {
   const result = fixture(), envelope: any = result.envelope;
+  result.bridge.questionsSupported = true;
   envelope.command.type = RemoteQuestion.Command;
   envelope.request = { ...envelope.request, type: RemoteQuestion.Command, sessionId: 'remote', payload: {
     runId: 'server-run', questionId: 'question', questionVersion: '1', operationDigest: 'digest', action: 'answer', answers: { q_0: ['Yes'] },
@@ -1330,9 +1432,13 @@ describe('question command receipts and capability negotiation', () => {
     await f.bridge.refreshCapabilities();
     expect(f.bridge.projectionVersion).toBe(5); expect(f.bridge.replySupported).toBe(true);
     expect(f.bridge.advertisedCapabilities()).toContain(RemoteQuestion.Capability);
+    const supportsCommand = f.bridge.deps.supportsCommand;
+    f.bridge.deps.supportsCommand = (type: string) => type !== RemoteQuestion.Command;
+    expect(f.bridge.advertisedCapabilities()).not.toContain(RemoteQuestion.Capability);
+    f.bridge.deps.supportsCommand = supportsCommand;
     enabled = false; await f.bridge.refreshCapabilities();
     expect(f.bridge.projectionVersion).toBe(4); expect(f.bridge.questionsSupported).toBe(false);
-    expect(f.bridge.advertisedCapabilities()).toContain(RemoteQuestion.Capability);
+    expect(f.bridge.advertisedCapabilities()).not.toContain(RemoteQuestion.Capability);
     f.bridge.stop();
   });
 });
@@ -1358,7 +1464,7 @@ describe('independent reply format inside question projection v5', () => {
     expect(store.get('import:switch')).toBeNull(); expect(store.sync('switch')?.needs_snapshot).toBe(1);
     bridge.stop();
   });
-  it('retains the device protocol declaration after server admission is switched off', async () => {
+  it('withdraws question admission after the server switches it off', async () => {
     const f = fixture(); f.bridge.deps.supportsQuestions = () => true;
     let admitted = true;
     f.requestApi.mockImplementation(async () => new Response(JSON.stringify({ code: 0, data: {
@@ -1367,8 +1473,8 @@ describe('independent reply format inside question projection v5', () => {
     } })));
     await f.bridge.refreshCapabilities(); expect(f.bridge.questionsSupported).toBe(true);
     admitted = false; await f.bridge.refreshCapabilities();
-    expect(f.bridge.questionsSupported).toBe(false); expect(f.bridge.advertisedCapabilities()).toContain(RemoteQuestion.Capability);
-    expect(f.store.get('questionCapability:10001:personal')).toBe(true); f.bridge.stop();
+    expect(f.bridge.questionsSupported).toBe(false); expect(f.bridge.advertisedCapabilities()).not.toContain(RemoteQuestion.Capability);
+    f.bridge.stop();
   });
   it('invalidates an in-flight sync context when only the inner reply format changes', () => {
     const { bridge } = fixture(); bridge.projectionVersion = 5; bridge.replySupported = true;

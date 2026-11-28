@@ -12,3 +12,10 @@ it('retains the signed-in default and requires a valid account and readable pref
   expect(mobileRemoteStartupEnabled(owner, { enabled: 'true' })).toBe(false);
   expect(mobileRemoteStartupEnabled(owner, undefined)).toBe(false);
 });
+
+it('requires a persisted explicit grant after a portable history restore', () => {
+  const owner = { userId: 'restored', scopeKey: 'personal' };
+  expect(mobileRemoteStartupEnabled(owner, null, true)).toBe(false);
+  expect(mobileRemoteStartupEnabled(owner, {}, true)).toBe(false);
+  expect(mobileRemoteStartupEnabled(owner, { enabled: true }, true)).toBe(true);
+});

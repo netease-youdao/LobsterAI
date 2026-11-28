@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 
 import { AgentAccessErrorCode, AgentId, AgentOwnerKind } from '../shared/agent/constants';
-import type { RemoteOwner } from '../shared/remote/constants';
+import { RemoteHistoryRestore, type RemoteOwner } from '../shared/remote/constants';
 import { t } from './i18n';
 import { RemotePublicationKind, RemotePublicationOrigins } from './remote/remotePublicationOrigins';
 
@@ -25,16 +25,44 @@ export class AgentAccessError extends Error {
 export const sameAgentOwner = (left: RemoteOwner | null, right: RemoteOwner | null): boolean =>
   left === null ? right === null : right !== null && left.userId === right.userId && left.scopeKey === right.scopeKey;
 
+type SqlFilter = { sql: string; parameters: string[] };
+
 /** Undefined is reserved for internal raw reads; null is a genuinely anonymous actor. */
-export function sessionVisibilitySql(actor: RemoteOwner | null | undefined, alias = 's'): {
-  sql: string; parameters: string[];
-} {
+export function sessionVisibilitySql(actor: RemoteOwner | null | undefined, alias = 's', includeRestoredHistory = false,
+  anonymousAgent?: SqlFilter): SqlFilter {
   if (actor === undefined) return { sql: '1=1', parameters: [] };
-  const anonymous = `NOT EXISTS (SELECT 1 FROM cowork_session_ownership o WHERE o.session_id=${alias}.id)`;
-  return actor === null ? { sql: anonymous, parameters: [] } : {
-    sql: `(${anonymous} OR EXISTS (SELECT 1 FROM cowork_session_ownership o WHERE o.session_id=${alias}.id AND o.ownership_status='confirmed' AND o.owner_user_id=? AND o.owner_scope_key=?))`,
-    parameters: [actor.userId, actor.scopeKey],
+  const unowned = `NOT EXISTS (SELECT 1 FROM cowork_session_ownership o WHERE o.session_id=${alias}.id)`;
+  const visibleAnonymous = anonymousAgent ? `(${unowned} AND (${anonymousAgent.sql}))` : unowned;
+  const parameters = anonymousAgent?.parameters ?? [];
+  if (!actor) return { sql: visibleAnonymous, parameters };
+  const status = includeRestoredHistory ? `o.ownership_status IN ('confirmed','${RemoteHistoryRestore.ReadOnly}')` : "o.ownership_status='confirmed'";
+  return {
+    sql: `(${visibleAnonymous} OR EXISTS (SELECT 1 FROM cowork_session_ownership o WHERE o.session_id=${alias}.id AND ${status} AND o.owner_user_id=? AND o.owner_scope_key=?))`,
+    parameters: [...parameters, actor.userId, actor.scopeKey],
   };
+}
+
+const databasesWithAgentOwners = new WeakSet<Database.Database>();
+
+/** Library and subagent queries can also read standalone pre-Agent databases. */
+export function scopedSessionVisibilitySql(db: Database.Database, actor: RemoteOwner | null | undefined, alias = 's', includeRestoredHistory = false): SqlFilter {
+  if (actor === undefined) return sessionVisibilitySql(actor, alias, includeRestoredHistory);
+  const agentId = `COALESCE(NULLIF(TRIM(${alias}.agent_id), ''), 'main')`;
+  if (!databasesWithAgentOwners.has(db)) {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_ownership'").get()) {
+      // If an old database has Agent references but no ownership records, only its built-in Agent is known.
+      const hasAgentColumn = db.prepare("SELECT 1 FROM pragma_table_info('cowork_sessions') WHERE name='agent_id'").get();
+      const legacy: SqlFilter | undefined = hasAgentColumn ? { sql: `${agentId}='main'`, parameters: [] } : undefined;
+      return sessionVisibilitySql(actor, alias, includeRestoredHistory, legacy);
+    }
+    databasesWithAgentOwners.add(db);
+  }
+  const owned = actor ? " OR (a.owner_kind='owned' AND a.owner_user_id=? AND a.owner_scope_key=?)" : '';
+  return sessionVisibilitySql(actor, alias, includeRestoredHistory, {
+    sql: `${agentId}='main' OR EXISTS (SELECT 1 FROM agent_ownership a WHERE a.agent_id=${agentId}
+      AND a.deleted_at IS NULL AND (a.owner_kind='anonymous'${owned}))`,
+    parameters: actor ? [actor.userId, actor.scopeKey] : [],
+  });
 }
 
 /** App-owned migrations and settings writes share the same atomic trust boundary. */

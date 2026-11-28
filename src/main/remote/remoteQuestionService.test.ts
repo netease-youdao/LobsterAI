@@ -10,6 +10,7 @@ const result = (answer = 'A') => ({ behavior: 'allow' as const, updatedInput: { 
 function fixture(anonymous = false) {
   const values = new Map<string, unknown>();
   const store = {
+    entries: (prefix: string) => [...values].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value })),
     get: vi.fn((key: string) => structuredClone(values.get(key) ?? null)),
     put: vi.fn((key: string, value: unknown) => { values.set(key, structuredClone(value)); }),
     transaction: vi.fn((action: () => unknown) => { const previous = new Map(values); try { return action(); } catch (error) { values.clear(); previous.forEach((v, k) => values.set(k, v)); throw error; } }),

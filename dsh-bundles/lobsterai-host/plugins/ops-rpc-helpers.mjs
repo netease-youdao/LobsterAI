@@ -77,6 +77,8 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
     context.contextWindowOverride = p.contextWindowOverride;
   }
 
+  // A partially populated or older remote binding cannot inherit local delegation privileges.
+  if (context.remoteRequestId && !Array.isArray(context.remoteAllowedAgentIds)) context.remoteAllowedAgentIds = [];
   return {
     nextPreset,
     context,

@@ -45,7 +45,7 @@ describe('remote settings power and state lifecycle', () => {
   test('defaults missing preference on only while logged in and preserves explicit false', () => {
     const fresh = fixture();
     fresh.controller.restoreKeepAwake();
-    expect(fresh.preference()).toBe(true);
+    expect(fresh.preference()).toBeUndefined();
     expect(fresh.controller.state()).toMatchObject({ enabled: false, owner: { userId: 'user-1' }, keepAwakeEnabled: true, keepAwakeActive: true });
     const existing = fixture(false);
     existing.controller.restoreKeepAwake();
@@ -65,16 +65,16 @@ describe('remote settings power and state lifecycle', () => {
 
     f.login();
     expect(f.controller.state()).toMatchObject({ keepAwakeEnabled: true, keepAwakeActive: true });
-    expect(f.saved).toEqual([true]);
+    expect(f.saved).toEqual([]);
   });
 
-  test('logout releases the blocker while login restores the saved enabled preference', () => {
+  test('keeps the explicit device preference across logout and login', () => {
     const f = fixture(true);
     f.controller.restoreKeepAwake();
     expect(f.active()).toBe(true);
 
     f.logout();
-    expect(f.controller.state()).toMatchObject({ owner: null, keepAwakeEnabled: false, keepAwakeActive: false });
+    expect(f.controller.state()).toMatchObject({ owner: null, keepAwakeEnabled: true, keepAwakeActive: true });
     expect(f.preference()).toBe(true);
     expect(f.saved).toEqual([]);
 
@@ -92,17 +92,15 @@ describe('remote settings power and state lifecycle', () => {
 
     expect(f.preference()).toBe(false);
     expect(f.controller.state()).toMatchObject({ keepAwakeEnabled: false, keepAwakeActive: false });
-    expect(f.saved).toEqual([true, false]);
+    expect(f.saved).toEqual([false]);
   });
 
-  test('rejects all logged-out manual changes before persistence or OS calls', () => {
-    const f = fixture(true, false);
-    expect(() => f.controller.setKeepAwake(true)).toThrow('Login required');
-    expect(() => f.controller.setKeepAwake(false)).toThrow('Login required');
-    expect(f.preference()).toBe(true);
-    expect(f.saved).toEqual([]);
-    expect(f.applied).toEqual([]);
-    expect(f.published).toEqual([]);
+  test('applies and persists a general settings change while logged out', () => {
+    const f = fixture(undefined, false);
+    expect(f.controller.setKeepAwake(true).keepAwakeActive).toBe(true);
+    expect(f.saved).toEqual([true]);
+    expect(f.controller.setKeepAwake(false).keepAwakeActive).toBe(false);
+    expect(f.saved).toEqual([true, false]);
   });
 
   test('reports failed activation separately from durable user intent and restores on retry', () => {
@@ -118,37 +116,17 @@ describe('remote settings power and state lifecycle', () => {
     expect(f.controller.state().keepAwakeError).toBeUndefined();
   });
 
-  test('retries a failed logout release without overwriting the enabled preference', () => {
-    const f = fixture(true);
+  test('releases the implicit signed-in default at logout and retries an OS failure', () => {
+    const f = fixture();
     f.controller.restoreKeepAwake();
     f.unavailable(true);
     f.logout();
-    expect(f.controller.state()).toMatchObject({ owner: null, keepAwakeEnabled: false, keepAwakeActive: true });
+    expect(f.controller.state()).toMatchObject({ keepAwakeEnabled: false, keepAwakeActive: true });
     expect(f.controller.state().keepAwakeError).toBeDefined();
-    expect(f.preference()).toBe(true);
-
     f.unavailable(false);
     f.controller.restoreKeepAwake();
-    expect(f.controller.state()).toMatchObject({ keepAwakeEnabled: false, keepAwakeActive: false });
-    expect(f.controller.state().keepAwakeError).toBeUndefined();
-    expect(f.preference()).toBe(true);
-    expect(f.saved).toEqual([]);
-  });
-
-  test('does not abort logged-in restore when saving the default fails and can retry', () => {
-    const f = fixture();
-    f.failSaving();
-    expect(() => f.controller.restoreKeepAwake()).not.toThrow();
     expect(f.active()).toBe(false);
-    expect(f.preference()).toBeUndefined();
-    expect(f.applied).toEqual([]);
-    expect(f.controller.state().keepAwakeError).toBeDefined();
-
-    f.failSaving(false);
-    f.controller.restoreKeepAwake();
-    expect(f.controller.state()).toMatchObject({ keepAwakeEnabled: true, keepAwakeActive: true });
-    expect(f.controller.state().keepAwakeError).toBeUndefined();
-    expect(f.saved).toEqual([true]);
+    expect(f.saved).toEqual([]);
   });
 
   test('does not change OS behavior when saving intent fails', () => {

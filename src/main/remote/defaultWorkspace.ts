@@ -10,3 +10,23 @@ export async function prepareDefaultWorkspace(candidate: string, applicationDefa
   await fs.access(resolved, constants.R_OK | constants.W_OK | constants.X_OK);
   return { path: resolved, name: path.basename(resolved) || path.parse(resolved).root };
 }
+
+/** Hold the slot until the OS call settles, even when a caller has already timed out on a network mount. */
+export class RemoteWorkspaceProbe {
+  private pending = 0;
+
+  async check<T>(probe: () => Promise<T> | T, timeoutMs = 2000): Promise<T> {
+    if (this.pending >= 2) throw new Error('Workspace check busy');
+    this.pending++;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const work = (async () => probe())().finally(() => { this.pending--; });
+    try {
+      return await Promise.race([work, new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('Workspace check timed out')), timeoutMs);
+        timer.unref?.();
+      })]);
+    } finally { clearTimeout(timer); }
+  }
+}
+
+export const remoteWorkspaceProbe = new RemoteWorkspaceProbe();

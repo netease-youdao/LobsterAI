@@ -466,6 +466,12 @@ describe('DshHostManager', () => {
       preset: DshPermissionPreset.ReadOnly,
       sessionId: 'dsh-sess-b',
     });
+
+    manager.clearAccountReplayState();
+    callOps.mockClear();
+    await manager['replayCachedSyncs']();
+    expect(callOps).not.toHaveBeenCalledWith(DshOpsAction.SetPermissionPreset, expect.objectContaining({ sessionId: expect.any(String) }));
+    expect(callOps).toHaveBeenCalledWith(DshOpsAction.SetPermissionPreset, { preset: DshPermissionPreset.WorkspaceWrite });
   });
 
   test('buildIsolatedDshChildEnv injects skill runtime vars, preserves TZ, and merges runtime PATH dirs without leaking DSH_*', () => {

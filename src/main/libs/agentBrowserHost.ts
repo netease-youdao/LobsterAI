@@ -23,7 +23,6 @@ import {
   AgentBrowserMcpToolPrefix,
   AgentBrowserNavigation,
   AgentBrowserPageUrl,
-  AgentBrowserPartition,
   type AgentBrowserToolEvent,
   AgentBrowserToolPhase,
   AgentBrowserZoom,
@@ -145,6 +144,7 @@ type BrowserPage = {
 };
 
 type AgentBrowserHostDeps = {
+  partition: string;
   getMainWindow: () => BrowserWindow | null;
   getBrowserConfig: () => Partial<BrowserWebAccessConfig> | null | undefined;
   useSystemProxy: () => boolean;
@@ -334,6 +334,7 @@ export function getDshBrowserToolStart(
 }
 
 export class AgentBrowserHost {
+  private readonly lifetime = new AbortController();
   private readonly pages = new Map<number, BrowserPage>();
   private readonly browserSession: Session;
   private readonly passkeys: BrowserPasskeyService;
@@ -361,7 +362,7 @@ export class AgentBrowserHost {
 
   constructor(private readonly deps: AgentBrowserHostDeps) {
     this.windowVisible = Boolean(this.deps.getMainWindow()?.isVisible());
-    this.browserSession = session.fromPartition(AgentBrowserPartition.Default, { cache: true });
+    this.browserSession = session.fromPartition(this.deps.partition, { cache: true });
     const chromeUserAgent = toChromeUserAgent(this.browserSession.getUserAgent());
     this.browserSession.webRequest.onBeforeSendHeaders(
       { urls: [...CHROME_USER_AGENT_URL_PATTERNS] },
@@ -632,7 +633,7 @@ export class AgentBrowserHost {
     };
   }
 
-  async handleToolRequest(request: BrowserToolRequest): Promise<BrowserToolResponse> {
+  async handleToolRequest(request: BrowserToolRequest, sourceSessionId?: string): Promise<BrowserToolResponse> {
     const config = normalizeBrowserWebAccessConfig(this.deps.getBrowserConfig());
     if (config.displayMode !== BrowserDisplayMode.InApp) {
       return errorResult('The LobsterAI in-app browser mode is not enabled.');
@@ -642,8 +643,14 @@ export class AgentBrowserHost {
     }
 
     try {
-      request.signal?.throwIfAborted();
-      return await this.dispatchTool(request.tool, request.args, request.signal);
+      if (request.tool === BrowserMcpTool.LoginWithSavedCredential && !sourceSessionId?.trim()) {
+        throw new Error('Saved-credential sign-in requires a calling desktop session.');
+      }
+      const signal = request.signal ? AbortSignal.any([request.signal, this.lifetime.signal]) : this.lifetime.signal;
+      signal.throwIfAborted();
+      const result = await this.dispatchTool(request.tool, request.args, signal, sourceSessionId);
+      signal.throwIfAborted();
+      return result;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       // Tool failures belong to the tool result, not the page's navigation state.
@@ -657,9 +664,10 @@ export class AgentBrowserHost {
   }
 
   async dispose(): Promise<void> {
+    this.lifetime.abort(new Error('Browser account context changed.'));
     this.desiredVisible = false;
     this.passkeys.dispose();
-    await this.credentialLogin.dispose();
+    const closingLogin = this.credentialLogin.dispose();
     this.manualCredentialCapture.dispose();
     this.detachCredentialLoginView();
     this.pendingScreenshots.clear();
@@ -680,11 +688,11 @@ export class AgentBrowserHost {
     // partition so recently issued login cookies and DOM storage survive an
     // immediate app restart.
     this.browserSession.flushStorageData();
-    await this.browserSession.cookies.flushStore();
+    await Promise.all([closingLogin, this.browserSession.cookies.flushStore()]);
     console.log('[AgentBrowserHost] Persistent browser storage flushed on quit.');
   }
 
-  private async dispatchTool(tool: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<BrowserToolResponse> {
+  private async dispatchTool(tool: string, args: Record<string, unknown>, signal?: AbortSignal, sourceSessionId?: string): Promise<BrowserToolResponse> {
     switch (tool) {
       case BrowserMcpTool.ListPages:
         await this.ensureBrowserToolPageBaseline();
@@ -771,7 +779,8 @@ export class AgentBrowserHost {
         const page = this.resolvePage(args.pageId);
         const result = await this.credentialLogin.login({
           url: page.view.webContents.getURL(),
-          sessionId: this.activeSessionId,
+          sessionId: sourceSessionId,
+          signal,
           accountHint: readString(args.accountHint) || undefined,
           reason: readString(args.reason) || undefined,
         });
@@ -786,7 +795,10 @@ export class AgentBrowserHost {
           page.view.webContents.reload();
         }
         return {
-          ...textResult(result.message, { ...result }),
+          // Only the outcome leaves the desktop. The selected account and native navigation
+          // errors may contain private data even when the actual password stayed in the vault.
+          ...textResult(result.outcome === BrowserCredentialLoginOutcome.Failed
+            ? 'Saved-credential sign-in failed.' : result.message, { outcome: result.outcome }),
           ...(result.outcome === BrowserCredentialLoginOutcome.Failed
             || result.outcome === BrowserCredentialLoginOutcome.Denied
             ? { isError: true }
@@ -816,7 +828,7 @@ export class AgentBrowserHost {
 
   private getPageWebPreferences(): Electron.WebPreferences {
     return {
-      partition: AgentBrowserPartition.Default,
+      partition: this.deps.partition,
       preload: this.manualCredentialPreloadPath,
       nodeIntegration: false,
       nodeIntegrationInSubFrames: false,
@@ -834,6 +846,7 @@ export class AgentBrowserHost {
     options: Electron.WebContentsViewConstructorOptions = { webPreferences: this.getPageWebPreferences() },
     openerPageId?: number,
   ): BrowserPage {
+    this.lifetime.signal.throwIfAborted();
     const pageId = this.nextPageId++;
     const view = new WebContentsView(options);
     view.setBackgroundColor('#ffffff');
@@ -1728,6 +1741,7 @@ export class AgentBrowserHost {
   }
 
   private emitState(sessionId = this.activeSessionId): void {
+    if (this.lifetime.signal.aborted) return;
     this.deps.emitState({
       ...(sessionId ? { sessionId } : {}),
       state: this.getState(),

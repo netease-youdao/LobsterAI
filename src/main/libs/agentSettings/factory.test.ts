@@ -5,7 +5,7 @@ import path from 'node:path';
 
 import { afterEach, expect, test, vi } from 'vitest';
 
-import { AgentSource } from '../../../shared/agent/constants';
+import { AgentModelSelectionMode, AgentSource, SubagentCollaborationMode } from '../../../shared/agent/constants';
 import { AgentManager } from '../../agentManager';
 import type { Agent } from '../../coworkStore';
 import { RemoteModelCatalog } from '../../remote/remoteModelCatalog';
@@ -179,4 +179,32 @@ test('a notification failure cannot turn a persisted settings write into an unre
     expect(f.store.updateAgent).toHaveBeenCalledOnce();
     expect(warn).toHaveBeenCalledOnce();
   } finally { warn.mockRestore(); }
+});
+
+test('explicit selection of a cached inherited model changes the mode used by the next DSH turn', async () => {
+  const f = setup();
+  const agent = f.rows.get('agent')!;
+  agent.model = 'private-provider/secret-model';
+  agent.modelSelectionMode = AgentModelSelectionMode.Inherit;
+  f.setDefault('unavailable/global');
+  const inherited = await f.core.service.read(f.context, AgentSettingsSection.Model);
+  expect(inherited.value).toMatchObject({ inherited: true, selectionState: 'unavailable' });
+  const model = f.models.refresh(f.context.owner, f.context.deviceId)[0];
+  await f.core.service.prepare(f.context, { operationId: 'select', section: AgentSettingsSection.Model, expectedRevision: inherited.revision,
+    value: { modelRef: model.modelRef, modelVersion: model.version, thinkingLevel: null } });
+  await f.core.service.apply(f.context, 'select', async () => ({ permitId: 'permit', startBefore: Date.now() + 5000 }));
+  expect(f.rows.get('agent')?.modelSelectionMode).toBe(AgentModelSelectionMode.Explicit);
+  expect((await f.core.service.read(f.context, AgentSettingsSection.Model)).value).toMatchObject({ inherited: false, selectionState: 'available' });
+});
+
+test.each([SubagentCollaborationMode.All, SubagentCollaborationMode.Disabled])('represents %s as healthy read-only collaboration', async mode => {
+  const f = setup();
+  f.rows.get('agent')!.subagentCollaborationMode = mode;
+  const snapshot = await f.core.service.read(f.context, AgentSettingsSection.Collaboration);
+  expect(snapshot.value).toMatchObject({ requiresLocalCleanup: false,
+    selected: mode === SubagentCollaborationMode.All ? [{ agentId: 'main', agentVersion: '1' }] : [] });
+  expect(f.core.listAgents().find(agent => agent.agentId === 'agent')).toMatchObject({ collaborationReadOnly: true });
+  await expect(f.core.service.prepare(f.context, { operationId: 'collab', section: AgentSettingsSection.Collaboration,
+    expectedRevision: snapshot.revision, value: { selected: [] },
+  })).rejects.toMatchObject({ reason: AgentSettingsReason.DirectEdit });
 });

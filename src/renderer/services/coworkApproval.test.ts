@@ -124,6 +124,19 @@ const nativeQuestion = (id: string): CoworkPermissionRequest => ({
   toolInput: {},
 });
 
+test('a confirmed DSH question clears the form without storing its answer in the approval cache', async () => {
+  const question = nativeQuestion('dual');
+  store.dispatch(enqueuePendingPermission(question));
+  const state = { requestId: question.requestId, sessionId: question.sessionId, questionVersion: '1',
+    status: 'answered', resolution: { phase: 'finished', answers: { choice: ['A'] } } };
+  vi.stubGlobal('window', { electron: { cowork: { respondToPermission: vi.fn().mockResolvedValue({
+    success: true, outcome: { kind: 'confirmed', state },
+  }) } } });
+  expect(await coworkService.respondToPermission(question.requestId, allow)).toBe(true);
+  expect(store.getState().cowork.pendingPermissions).toEqual([]);
+  expect(store.getState().cowork.permissionStates).toEqual({});
+});
+
 test.each([
   { source: 'bridge', requestId: 'question-1' },
   { source: 'native', requestId: `${OpenClawQuestion.RequestIdPrefix}question-1` },

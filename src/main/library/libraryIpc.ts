@@ -41,6 +41,7 @@ import { normalizeLibraryTaskGroupsOptions, normalizeLibraryTaskItemsOptions } f
 export interface LibraryIpcDependencies {
   getOwner: () => RemoteOwner | null;
   fileAccess?: LibraryFileAccessPolicy;
+  getFavoriteOwnerKey?: () => string | null;
   localStore: LibraryLocalStore;
   indexService: LibraryIndexService;
   getServerApiBaseUrl: () => string;
@@ -231,6 +232,7 @@ export const registerLibraryIpcHandlers = ({
   getServerApiBaseUrl,
   fetchWithAuth,
   getOwner = () => null,
+  getFavoriteOwnerKey,
   fileAccess,
 }: LibraryIpcDependencies): void => {
   const captureAccess = () => {
@@ -276,7 +278,7 @@ export const registerLibraryIpcHandlers = ({
   ipcMain.handle(LibraryIpc.ListCloud, async (_event, input: unknown) => {
     try {
       const options = normalizeCloudListOptions(input);
-      const ownerScope = normalizeCloudOwnerScope(options.favoriteOwnerScope);
+      const ownerScope = normalizeCloudOwnerScope(getFavoriteOwnerKey?.());
       if (!ownerScope) {
         return failure(LibraryErrorCode.NotAuthenticated, 'Sign in to view cloud library items.');
       }
@@ -367,7 +369,8 @@ export const registerLibraryIpcHandlers = ({
         return value.trim();
       });
       const access = captureAccess();
-      const result = await indexService.addLocalFiles(paths, access.actor, access.assertCurrentOwner);
+      const result = await indexService.addLocalFiles(paths, access.actor, access.assertCurrentOwner,
+        fileAccess ? filePath => fileAccess.capture(filePath).assertAllowed() : undefined);
       access.assertCurrentOwner();
       return success(result);
     } catch (error) {
@@ -390,7 +393,7 @@ export const registerLibraryIpcHandlers = ({
       const itemId = requireItemId(input.itemId);
       const ownerScope = input.itemKind === LibraryItemKind.LocalArtifact
         ? LibraryFavoriteScope.LocalDevice
-        : normalizeCloudOwnerScope(input.ownerScope);
+        : normalizeCloudOwnerScope(getFavoriteOwnerKey?.());
       if (!ownerScope) throw new Error('Cloud favorite requires an account scope.');
       if (input.itemKind === LibraryItemKind.LocalArtifact && !localStore.getVisibleItem(itemId, getOwner())) {
         return failure(LibraryErrorCode.NotFound, 'Library item was not found.');

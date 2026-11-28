@@ -198,6 +198,8 @@ export interface DshBootstrapOptions {
     sessionId: string,
     override?: string | null,
     thinkingLevelOverride?: string | null,
+    persistPresetBinding?: boolean | (() => void),
+    clearStoredModel?: boolean,
   ) => Promise<DshModelSelection | null> | DshModelSelection | null;
   resolveAllowedSkillIds?: (
     sessionId: string,
@@ -612,7 +614,13 @@ export class DshBootstrap {
 
     this.subagentSessions = new DshSubagentSessions(options.db, this.hostManager,
       id => options.coworkStore.getSession(id, Number.MAX_SAFE_INTEGER)?.messages ?? []);
-    this.hostManager.setRemoteToolGuard((sessionId, requestId, agentId) => this.runtimeAdapter.assertRemoteDelegation(sessionId, requestId, agentId));
+    this.hostManager.setRemoteToolGuard((sessionId, requestId, agentId, nativeId) => {
+      const child = nativeId ? this.subagentSessions.getRemoteBinding(nativeId) : undefined;
+      if (child && (child.targetAgentId !== agentId || child.remoteRequestId !== requestId || child.rootCoworkSessionId !== sessionId)) {
+        throw new Error('Delegated tool binding changed');
+      }
+      this.runtimeAdapter.assertRemoteDelegation(sessionId, requestId, agentId, child?.parentDshSessionId ?? nativeId);
+    });
     this.hostManager.setSubagentBindingHandler((request) => {
       if (request.action === 'delete') {
         this.subagentSessions.deleteAgentBinding(request.childSessionId);
@@ -620,7 +628,7 @@ export class DshBootstrap {
       }
       assertAgentSettingsLocalWriteAllowed(request.targetAgentId);
       if (request.remoteRequestId) this.runtimeAdapter.assertRemoteDelegation(
-        request.rootCoworkSessionId, request.remoteRequestId, request.targetAgentId,
+        request.rootCoworkSessionId, request.remoteRequestId, request.targetAgentId, request.parentDshSessionId,
       );
       this.subagentSessions.recordAgentBinding({
         remoteRequestId: request.remoteRequestId,
@@ -842,6 +850,7 @@ export class DshBootstrap {
   async setPermissionPreset(
     preset: DshPermissionPreset,
     sessionId?: string,
+    checkAccess?: () => void,
   ): Promise<{ preset: DshPermissionPreset; defaultPreset: DshPermissionPreset }> {
     const validated = parseDshPermissionPreset(preset);
     if (!validated) {
@@ -856,7 +865,7 @@ export class DshBootstrap {
       this.defaultPermissionPreset = validated;
       this.kvStorage.set(DSH_PERMISSION_PRESET_KV_KEY, validated);
     }
-    await this.runtimeAdapter.setSessionPermissionPreset(validated, normalizedSessionId);
+    await this.runtimeAdapter.setSessionPermissionPreset(validated, normalizedSessionId, checkAccess);
     return this.getPermissionPreset(normalizedSessionId);
   }
 

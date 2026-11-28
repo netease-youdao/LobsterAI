@@ -17,6 +17,7 @@ export interface AvailabilitySession {
   requiredRunIds?: string[];
   /** Original immutable fact batch awaiting coverage by a compatible checkpoint. */
   taskCreditsRecoveryBatchId?: string;
+  privacyRecoveryBatchId?: string;
   controlRevision: string; factSeq: string; records: Record<string, string>;
 }
 export interface AvailabilityRequest {
@@ -58,6 +59,7 @@ function decode(body: string): Record<string, any> {
 /** Immutable business requests survive a lost response. This WAL is independent of the history/outbox WAL. */
 export class RemoteAvailabilityStore {
   private database: Database.Database | null = null;
+  private disposed = false;
   private telemetryStorageBlocked = false;
   constructor(private readonly coreDatabase: string | Database.Database) {}
   private migrationReady = false;
@@ -75,6 +77,7 @@ export class RemoteAvailabilityStore {
     return database;
   }
   get db(): Database.Database {
+    if (this.disposed) throw new Error('Remote control storage is closed');
     if (this.database?.open) return this.ready(this.database);
     let core: Database.Database | null = null, database: Database.Database | null = null;
     try {
@@ -148,6 +151,7 @@ export class RemoteAvailabilityStore {
     const corrupt = this.db.prepare('SELECT 1 FROM availability_sessions WHERE scope=? AND NOT json_valid(body) LIMIT 1').get(scope);
     return { sessions: sessions.count, pendingSessions: pending.count, degraded: !!faults || !!corrupt };
   }
+  dispose(): void { this.disposed = true; this.close(); }
   close(): void {
     if (this.migrationResume) clearImmediate(this.migrationResume); this.migrationResume = null;
     this.database?.close(); this.database = null; this.migrationReady = false;
@@ -165,6 +169,7 @@ export class RemoteAvailabilityStore {
     const value = decode(row.body);
     if (value.scope !== scope || value.localId !== localId || !identifier(value.sessionId) || !identifier(value.writerGeneration)
       || !identifier(value.operationId) || !identifier(value.controlEpoch) || !['activating','bootstrap','active'].includes(value.phase)
+      || value.privacyRecoveryBatchId !== undefined && !identifier(value.privacyRecoveryBatchId)
       || value.taskCreditsRecoveryBatchId !== undefined && !identifier(value.taskCreditsRecoveryBatchId)
       || !/^\d{1,19}$/u.test(value.controlRevision) || !/^\d{1,19}$/u.test(value.factSeq) || !record(value.records)
       || !Array.isArray(value.pendingCommandIds) || !Array.isArray(value.pendingRunIds)

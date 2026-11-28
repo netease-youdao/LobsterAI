@@ -27,6 +27,20 @@ afterEach(async () => {
 });
 
 describe('display-only remote snapshots', () => {
+  it('samples on demand only while a visible reader requests fresh details', async () => {
+    const produce = vi.fn().mockResolvedValue('observed');
+    const cache = new RemoteDisplaySnapshot<string>({ onDemand: true, produce });
+    caches.push(cache);
+    cache.read('owner', false);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(produce).not.toHaveBeenCalled();
+    cache.read('owner', true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cache.read('owner', false)).toBe('observed');
+    cache.invalidate();
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(produce).toHaveBeenCalledOnce();
+  });
   it('retains quiescent state without polling or expiry until a write or scope change invalidates it', async () => {
     const produce = vi.fn().mockResolvedValue('disabled');
     const onChanged = vi.fn();

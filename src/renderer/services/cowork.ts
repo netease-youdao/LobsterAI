@@ -1749,11 +1749,14 @@ class CoworkService {
     if (!cowork) return false;
 
     this.logDiagnostic('info', `stop requested for session ${sessionId}.`);
+    window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('coworkStopRequested') }));
     const result = await accountBoundRequest(async () => cowork.stopSession(sessionId));
+    if (result.success && result.pending) {
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('coworkStopAwaitingConfirmation') }));
+      return false;
+    }
     if (result.success) {
-      this.setCurrentSessionStreaming(sessionId, false, 'stop_session_completed');
-      store.dispatch(updateSessionStatus({ sessionId, status: 'idle' }));
-      this.queuedFollowUpCoordinator.handleSessionIdle(sessionId);
+      // Main publishes the observed outcome, including natural completion racing a stop.
       this.logDiagnostic('info', `stop completed for session ${sessionId}.`);
       return true;
     }
@@ -1917,6 +1920,18 @@ class CoworkService {
       }));
     }
     return result;
+  }
+
+  async createFromHistory(id: string, token: string): Promise<void> {
+    try {
+      const result = await accountBoundRequest(() => window.electron.cowork.createFromHistory(id, token));
+      if (!result.success || !result.session) throw new Error(result.error || i18nService.t('coworkForkFailed'));
+      store.dispatch(addSession(result.session));
+    } catch (error) {
+      window.dispatchEvent(new CustomEvent('app:showToast', {
+        detail: error instanceof Error ? error.message : i18nService.t('coworkForkFailed'),
+      }));
+    }
   }
 
   async forkSession(options: CoworkForkSessionOptions): Promise<{ session: CoworkSession | null; error?: string }> {
@@ -2545,7 +2560,7 @@ class CoworkService {
     this.logDiagnostic('debug', `${diagnostic} submitting`);
     try {
       const response = await accountBoundRequest(() => cowork.respondToPermission({ requestId, result, ...metadata }));
-      if (response.outcome && 'state' in response.outcome && response.outcome.state) {
+      if (response.outcome && 'state' in response.outcome && response.outcome.state && 'approvalVersion' in response.outcome.state) {
         store.dispatch(updatePendingPermissionState(response.outcome.state));
       }
       if (response.success && (!approval || response.outcome?.kind === 'confirmed')) {

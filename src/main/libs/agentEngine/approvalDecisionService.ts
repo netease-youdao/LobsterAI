@@ -56,8 +56,8 @@ interface Options {
   /** A DSH waterfall resolves natively. Confirmed decisions never need a continuation prompt. */
   native?: {
     ready(): boolean;
-    dispatch(id: string, decision: ApprovalDecision): Promise<'applied' | 'stale' | 'unknown'>;
-    reconcile(id: string, decision: ApprovalDecision): Promise<boolean>;
+    dispatch(id: string, decision: ApprovalDecision, submissionId: string): Promise<'applied' | 'stale' | 'unknown'>;
+    reconcile(id: string, submissionId: string): Promise<boolean>;
   };
   getGateway: () => ApprovalGateway | null;
   getBinding: (sessionId: string) => ApprovalBinding | null;
@@ -303,7 +303,7 @@ export class ApprovalDecisionService {
         || (record.expiresAtMs !== null && record.expiresAtMs <= Date.now())) return this.notSent(record, options.submissionId, 'APPROVAL_STALE');
       const client = this.options.getGateway();
       if (!client && !this.options.native) return this.notSent(record, options.submissionId, 'GATEWAY_UNAVAILABLE');
-      if (options.source === 'mobile' && (!this.supportsDualApproval() || record.bootId !== (this.contract?.bootId ?? null) || this.options.isPolicyCurrent?.(record) === false)) return this.notSent(record, options.submissionId, 'GATEWAY_CHANGED');
+      if (options.source === 'mobile' && (!this.configuration.enabled || !this.configuration.projectionSupported || !this.supportsDualApproval() || record.bootId !== (this.contract?.bootId ?? null) || this.options.isPolicyCurrent?.(record) === false)) return this.notSent(record, options.submissionId, 'GATEWAY_CHANGED');
       options.onDispatch?.();
       this.options.persistence.transaction(() => {
         record = this.read(id)!;
@@ -312,7 +312,7 @@ export class ApprovalDecisionService {
       });
       sent = true;
       if (this.options.native) {
-        const receipt = await this.options.native.dispatch(id, sub.decision);
+        const receipt = await this.options.native.dispatch(id, sub.decision, sub.id);
         if (receipt === 'unknown') throw new Error('DSH did not confirm the decision.');
         this.options.persistence.transaction(() => {
           record = this.read(id)!;
@@ -392,7 +392,7 @@ export class ApprovalDecisionService {
     const record = this.read(index.requestId);
     if (!record) return existing;
     if (this.options.native && record.submission?.dispatchedAt) {
-      if (await this.options.native.reconcile(record.pending.requestId, record.submission.decision)) {
+      if (await this.options.native.reconcile(record.pending.requestId, submissionId)) {
         this.options.persistence.transaction(() => {
           const current = this.read(record.pending.requestId)!;
           if (current.submission?.id !== submissionId) return;
@@ -402,6 +402,13 @@ export class ApprovalDecisionService {
         });
       }
       return this.getSubmission(submissionId);
+    }
+    if (this.options.native) {
+      if (record.submission?.id === submissionId && record.submission.phase === 'reserved'
+        && options.canProveNeverDispatched && !this.inFlight.has(submissionId)) {
+        return this.notSent(record, submissionId, 'NEVER_DISPATCHED');
+      }
+      return existing;
     }
     if (record.submission?.phase === 'reserved' && options.canProveNeverDispatched && !this.reservedChecks.has(submissionId)) {
       this.reservedChecks.add(submissionId);
@@ -544,6 +551,11 @@ export class ApprovalDecisionService {
       if (record.state.status === 'pending' && record.expiresAtMs !== null && record.expiresAtMs <= now && !record.submission?.dispatchedAt) this.close(record, 'expired');
     }
   }
+  cancelRequest(id: string): void {
+    const record = this.read(id);
+    if (record && !record.submission?.dispatchedAt) this.close(record, 'cancelled');
+  }
+
   closeSession(sessionId: string, runId: string | null, status: 'cancelled' | 'expired' | 'superseded' = 'cancelled'): void {
     for (const record of this.records()) {
       if (record.pending.sessionId !== sessionId || (runId !== null && record.binding.runId !== runId)) continue;
@@ -551,6 +563,9 @@ export class ApprovalDecisionService {
         record.continuationCancelled = true;
         this.options.persistence.transaction(() => this.save(record, false));
       }
+      // A forwarded native response may already have taken effect. Its original receipt
+      // decides the winner even if the run stops before the receipt reaches the desktop.
+      if (this.options.native && record.submission?.dispatchedAt && record.submission.applied === null) continue;
       this.close(record, status);
     }
   }

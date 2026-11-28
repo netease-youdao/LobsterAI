@@ -7,7 +7,7 @@ import { ModelContextWindowIpc, type ModelContextWindowMetadata } from '../../sh
 import { ModelThinkingLevel } from '../../shared/providers/modelThinking';
 import type { CoworkSession, CoworkStore } from '../coworkStore';
 import type { SqliteStore } from '../sqliteStore';
-import type { CoworkRuntime } from './agentEngine/types';
+import type { CoworkModelConfigurationWriter, CoworkRuntime } from './agentEngine/types';
 import { registerModelContextWindowIpc, sessionContextWindowSelection } from './modelContextWindows';
 
 const { metadata } = vi.hoisted(() => ({ metadata: new Map<string, ModelContextWindowMetadata>() }));
@@ -24,7 +24,10 @@ const createHarness = () => {
     claudeSessionId: 'lobsterai:session', status: CoworkSessionStatusValue.Idle, contextWindowOverride: null,
     contextWindowOwnerKey: null } as CoworkSession;
   const sessions = { getSession: () => session, updateSession: vi.fn((_id: string, update: Partial<CoworkSession>) => Object.assign(session, update)) } as unknown as CoworkStore;
-  const patchSession = vi.fn(async () => ({}));
+  const patchSession = vi.fn<CoworkModelConfigurationWriter>(async (id, _patch, projection) => {
+    sessions.updateSession(id, projection, { touchUpdatedAt: false });
+    return {};
+  });
   const assertSessionAccess = vi.fn();
   const ensureModelsReady = vi.fn(async () => undefined);
   const runtime = { patchSession, isSessionActive: () => false } as unknown as CoworkRuntime;
@@ -89,7 +92,7 @@ describe('explicit context window intent', () => {
     expect(await harness.invoke(ModelContextWindowIpc.Set, undefined, tokens)).toMatchObject({
       success: true, data: { override: tokens },
     });
-    expect(harness.patchSession).toHaveBeenLastCalledWith('session', { contextWindow: `user-context:${tokens}` });
+    expect(harness.patchSession).toHaveBeenLastCalledWith('session', { contextWindow: `user-context:${tokens}` }, expect.objectContaining({ contextWindowOwnerKey: expect.anything() }));
     model.contextWindow = 1_000_000;
     expect(await harness.invoke(ModelContextWindowIpc.Get)).toMatchObject({
       data: { override: tokens, defaultWindow: 1_000_000 },
@@ -107,10 +110,10 @@ describe('explicit context window intent', () => {
     harness.session.thinkingLevel = ModelThinkingLevel.Max;
     await harness.invoke(ModelContextWindowIpc.Set, undefined, 1_000_000);
     expect(harness.session.thinkingLevel).toBe(ModelThinkingLevel.Max);
-    expect(harness.patchSession).toHaveBeenLastCalledWith('session', { contextWindow: 'user-context:1000000' });
+    expect(harness.patchSession).toHaveBeenLastCalledWith('session', { contextWindow: 'user-context:1000000' }, expect.objectContaining({ contextWindowOwnerKey: expect.anything() }));
     await harness.invoke(ModelContextWindowIpc.Set, undefined, null);
     expect(harness.session.thinkingLevel).toBe(ModelThinkingLevel.Max);
-    expect(harness.patchSession).toHaveBeenLastCalledWith('session', { contextWindow: null });
+    expect(harness.patchSession).toHaveBeenLastCalledWith('session', { contextWindow: null }, { contextWindowOverride: null, contextWindowOwnerKey: null });
   });
 
   test('reads follow server changes without persisting any preference', async () => {
@@ -125,7 +128,7 @@ describe('explicit context window intent', () => {
   test('saves only after a successful explicit patch, then restores on a new session', async () => {
     const harness = createHarness();
     expect(await harness.invoke(ModelContextWindowIpc.Set, undefined, 1_000_000)).toMatchObject({ success: true, data: { override: 1_000_000 } });
-    expect(harness.patchSession).toHaveBeenCalledWith('session', { contextWindow: 'user-context:1000000' });
+    expect(harness.patchSession).toHaveBeenCalledWith('session', { contextWindow: 'user-context:1000000' }, expect.objectContaining({ contextWindowOwnerKey: expect.anything() }));
     metadata.get('model-a')!.contextWindow = 500_000;
     expect(await harness.invoke(ModelContextWindowIpc.Get)).toMatchObject({ data: { override: 1_000_000, defaultWindow: 500_000 } });
     harness.session.contextWindowOverride = null;
@@ -188,13 +191,13 @@ describe('explicit context window intent', () => {
       });
       expect(harness.patchSession).toHaveBeenLastCalledWith(harness.session.id, {
         contextWindow: 'user-context:yd-fast:1000000',
-      });
+      }, expect.objectContaining({ contextWindowOwnerKey: expect.anything() }));
       expect(sessionContextWindowSelection(harness.session, model, harness.session.contextWindowOwnerKey!))
         .toBe('user-context:yd-fast:1000000');
       expect(await harness.invoke(ModelContextWindowIpc.Set, request, null)).toMatchObject({
         success: true, data: { defaultWindow: 450_000, override: null },
       });
-      expect(harness.patchSession).toHaveBeenLastCalledWith(harness.session.id, { contextWindow: 'yd-fast' });
+      expect(harness.patchSession).toHaveBeenLastCalledWith(harness.session.id, { contextWindow: 'yd-fast' }, { contextWindowOverride: null, contextWindowOwnerKey: null });
       expect(harness.session.modelOverride).toBe('lobsterai-server/model-a');
     },
   );

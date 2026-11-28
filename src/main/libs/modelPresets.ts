@@ -70,7 +70,7 @@ export function registerModelPresetIpc(dependencies: {
   getSessions: () => import('../coworkStore').CoworkStore;
   getRuntime: () => import('./agentEngine/types').CoworkRuntime;
   assertSessionAccess: (sessionId: string) => void;
-  patchSession: import('./agentEngine/types').CoworkRuntime['patchSession'];
+  patchSession: import('./agentEngine/types').CoworkModelConfigurationWriter;
   ownerAccountKey: () => string | null;
   contextWindowOwnerKey?: () => string | null;
   ensureModelsReady: () => Promise<unknown>;
@@ -127,13 +127,14 @@ export function registerModelPresetIpc(dependencies: {
       ? rememberedContextWindow(dependencies.getStore(), contextOwner, model.modelId, presetId,
         selectableContextWindows(contextModel, presetId))
       : null;
+    const projection = { modelPresetId: presetId, contextWindowOverride, contextWindowOwnerKey: contextWindowOverride ? contextOwner : null };
     if (!initial) {
       const patched = await dependencies.patchSession(sessionId, {
         model: modelRef,
         thinkingLevel: thinkingLevel || null,
         contextWindow: sessionContextWindowSelection({ modelPresetId: presetId, contextWindowOverride,
           contextWindowOwnerKey: contextOwner }, contextModel, contextOwner),
-      });
+      }, projection);
       if (!isCurrent()) throw new Error(t('modelPresetAccountChanged'));
       dependencies.assertSessionAccess(sessionId);
       if (!patched || patched.modelOverride !== modelRef || patched.resolvedModelRef !== modelRef) throw new Error(t('modelPresetModelMismatch'));
@@ -141,8 +142,7 @@ export function registerModelPresetIpc(dependencies: {
     if (!isCurrent()) throw new Error(t('modelPresetAccountChanged'));
     dependencies.assertSessionAccess(sessionId);
     if (selectionRevision.get(sessionId) !== revision) throw new Error(t('modelPresetModelMismatch'));
-    getSessions().updateSession(sessionId, { modelPresetId: presetId, modelOverride: modelRef, thinkingLevel,
-      contextWindowOverride, contextWindowOwnerKey: contextWindowOverride ? contextOwner : null }, { touchUpdatedAt: false });
+    if (initial) getSessions().updateSession(sessionId, { ...projection, modelOverride: modelRef, thinkingLevel }, { touchUpdatedAt: false });
     dependencies.onSelectionCommitted?.(sessionId);
     const updatedSession = getSessions().getSession(sessionId)!;
     return initial ? updatedSession : recordSessionModelChange(getSessions(), session, updatedSession);

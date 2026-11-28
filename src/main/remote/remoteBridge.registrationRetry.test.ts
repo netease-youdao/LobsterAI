@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { REMOTE_PROTOCOL_VERSION, RemoteCapability } from '../../shared/remote/constants';
 import { RemoteDeletion } from '../../shared/remote/deletions';
 import { RemoteBridge } from './remoteBridge';
+import { registrationLabels } from './remoteDeviceMetadata';
 import { RemoteStore } from './remoteStore';
 
 const dispose: Array<() => void> = [];
@@ -103,6 +104,28 @@ describe('remote registration retry backoff', () => {
     expect(bridge.error).toBeUndefined();
   });
 
+  it('retains a registered connection ticket deadline across data writes and deletion wakes', async () => {
+    const { bridge, store, request, poll } = fixture('/connection-tickets');
+    bridge.registration = { deviceId: 'pc', ...bridge.owner, metadataVersion: '1' };
+    bridge.targetId = 'verified-target';
+    bridge.sameAccountAccess = true;
+    bridge.connectionManagementKnown = true;
+    bridge.connectionPolicyCheckAt = Date.now() + 60000;
+    bridge.lastCapabilityCheck = Date.now();
+    await vi.advanceTimersByTimeAsync(1000);
+    const attempts = () => request.mock.calls.filter(([, path]) => path.endsWith('/connection-tickets')).length;
+    expect(attempts()).toBe(1);
+    for (let i = 0; i < 8; i++) {
+      store.transaction(() => store.put('pending-locally', i));
+      bridge.startDeletionSync();
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    expect(attempts()).toBe(1);
+    expect(poll).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(attempts()).toBe(2);
+  });
+
   it('keeps the registered deletion receipt lane available during an existing retry deadline', async () => {
     const { bridge, poll } = fixture();
     bridge.registration = { deviceId: 'pc', ...bridge.owner, metadataVersion: '1' };
@@ -112,4 +135,9 @@ describe('remote registration retry backoff', () => {
     expect(poll).toHaveBeenCalledWith(true, false);
     expect(bridge.deletions.retryDelay()).toBeGreaterThan(29000);
   });
+});
+
+it('keeps emoji on character boundaries within the existing registration field lengths', () => {
+  const result = registrationLabels('a'.repeat(99) + '😀', '机'.repeat(256), '😀'.repeat(33));
+  expect(result).toEqual({ name: 'a'.repeat(99), hostName: '机'.repeat(255), instanceLabel: '😀'.repeat(32) });
 });

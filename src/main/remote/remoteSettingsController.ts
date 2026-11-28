@@ -31,7 +31,7 @@ export class RemoteSettingsController {
         ...remote,
         ...(this.deps.getAccountEpoch ? { accountEpoch: this.deps.getAccountEpoch() } : {}),
         stateRevision: this.revision,
-        keepAwakeEnabled: Boolean(remote.owner) && (this.deps.getKeepAwakePreference() ?? true),
+        keepAwakeEnabled: this.deps.getKeepAwakePreference() ?? Boolean(remote.owner),
         keepAwakeActive: active,
         keepAwakeError: this.powerError,
         screenLocked: this.screenLocked,
@@ -51,26 +51,12 @@ export class RemoteSettingsController {
   }
 
   private restoreKeepAwakeOnce(): void {
-    if (!(this.deps.getOwner ? this.deps.getOwner() : this.deps.getRemoteState().owner)) {
-      // Logout releases the OS assertion without replacing the saved user preference.
-      this.applyKeepAwake(false);
-      return;
-    }
-    const saved = this.deps.getKeepAwakePreference();
-    if (saved == null) {
-      try { this.deps.saveKeepAwakePreference(true); }
-      catch {
-        this.powerError = 'KEEP_AWAKE_UNAVAILABLE';
-        this.notify();
-        return;
-      }
-    }
-    this.applyKeepAwake(saved ?? true);
+    const owner = this.deps.getOwner ? this.deps.getOwner() : this.deps.getRemoteState().owner;
+    this.applyKeepAwake(this.deps.getKeepAwakePreference() ?? Boolean(owner));
   }
 
   setKeepAwake(enabled: boolean): RemoteSettingsState {
     if (typeof enabled !== 'boolean') throw new Error('Invalid keep-awake preference');
-    if (!this.deps.getRemoteState().owner) throw new Error('Login required');
     // Persist intent even if the OS cannot currently honor it.
     this.deps.saveKeepAwakePreference(enabled);
     this.applyKeepAwake(enabled);

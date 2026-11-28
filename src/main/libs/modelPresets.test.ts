@@ -4,6 +4,7 @@ import { DSH_SESSION_ID_PREFIX } from '../../shared/dshEngine/hostConstants';
 import { ModelPresetId, ModelPresetIpc, modelPresetModelId } from '../../shared/modelPresets/constants';
 import { ApiFormat, ModelThinkingLevel, OpenClawProviderId, OpenClawThinkingLevel } from '../../shared/providers';
 import type { CoworkSession } from '../coworkStore';
+import type { CoworkModelConfigurationWriter } from './agentEngine/types';
 import { getServerModelMetadata } from './claudeSettings';
 import { createModelPresetClient, registerModelPresetIpc,type ResolvedPresetModel } from './modelPresets';
 
@@ -26,7 +27,10 @@ function fixture() {
   const getSession = vi.fn(() => session);
   const updateSession = vi.fn();
   const onSelectionCommitted = vi.fn();
-  const patchSession = vi.fn(async () => ({ modelOverride: modelRef, resolvedModelRef: modelRef }));
+  const patchSession = vi.fn<CoworkModelConfigurationWriter>(async (id, patch, projection) => {
+    updateSession(id, { ...projection, modelOverride: patch.model, thinkingLevel: patch.thinkingLevel ?? '' }, { touchUpdatedAt: false });
+    return { modelOverride: modelRef, resolvedModelRef: modelRef };
+  });
   const directPatch = vi.fn();
   const ensureModelsReady = vi.fn(async () => undefined);
   const resolve = vi.fn(async () => resolvedModel);
@@ -80,7 +84,7 @@ describe('model preset selection access', () => {
   test('routes existing-session changes through the authorized configuration lane', async () => {
     const f = fixture();
     await f.choose('session', ModelPresetId.Balanced, false);
-    expect(f.patchSession).toHaveBeenCalledWith('session', expect.objectContaining({ model: modelRef }));
+    expect(f.patchSession).toHaveBeenCalledWith('session', expect.objectContaining({ model: modelRef }), expect.objectContaining({ modelPresetId: ModelPresetId.Balanced }));
     expect(f.directPatch).not.toHaveBeenCalled();
     expect(f.updateSession).toHaveBeenCalledWith('session', expect.objectContaining({
       modelPresetId: ModelPresetId.Balanced, modelOverride: modelRef,
@@ -201,11 +205,10 @@ describe('registerModelPresetIpc thinkingLevel forwarding', () => {
     const updateSession = vi.fn((_sid: string, updates: Record<string, unknown>) => {
       Object.assign(sessionState, updates);
     });
-    const patchSession = vi.fn(async (_sid: string, patch: { model?: string; thinkingLevel?: string | null }) => ({
-      modelOverride: patch.model,
-      resolvedModelRef: patch.model,
-      thinkingLevel: patch.thinkingLevel ?? undefined,
-    }));
+    const patchSession = vi.fn<CoworkModelConfigurationWriter>(async (id, patch, projection) => {
+      updateSession(id, { ...projection, modelOverride: patch.model, thinkingLevel: patch.thinkingLevel ?? '' });
+      return { modelOverride: patch.model ?? '', resolvedModelRef: patch.model ?? '', thinkingLevel: patch.thinkingLevel ?? undefined };
+    });
 
     const client = {
       available: vi.fn(async () => []),
@@ -264,14 +267,14 @@ describe('registerModelPresetIpc thinkingLevel forwarding', () => {
     expect(patchSession).toHaveBeenCalledWith('sess-1', expect.objectContaining({
       model: 'lobsterai-server/glm-5.3',
       thinkingLevel: ModelThinkingLevel.Low,
-    }));
+    }), expect.objectContaining({ modelPresetId: ModelPresetId.Ultimate }));
     expect(sessionState.thinkingLevel).toBe(ModelThinkingLevel.Low);
 
     // 3. Unsupported level ('max' not in options) falls back to config.defaultLevel ('medium')
     await selectHandler({}, 'sess-1', ModelPresetId.Balanced, ModelThinkingLevel.Max);
     expect(patchSession).toHaveBeenLastCalledWith('sess-1', expect.objectContaining({
       thinkingLevel: ModelThinkingLevel.Medium,
-    }));
+    }), expect.objectContaining({ modelPresetId: ModelPresetId.Balanced }));
 
     // 4. DSH native desktop chat session allows switching to a preset
     sessionState.claudeSessionId = `${DSH_SESSION_ID_PREFIX}session-123`;
@@ -295,11 +298,7 @@ describe('registerModelPresetIpc thinkingLevel forwarding', () => {
       ['model_context_windows:owner-1', { [modelPresetModelId(ModelPresetId.Balanced)]: 1_000_000 }],
     ]);
     const imHandlers = new Map<string, (...args: unknown[]) => Promise<unknown>>();
-    const imPatchSession = vi.fn(async (_sid: string, patch: { model?: string; thinkingLevel?: string | null; contextWindow?: string | null }) => ({
-      modelOverride: patch.model,
-      resolvedModelRef: patch.model,
-      thinkingLevel: patch.thinkingLevel ?? undefined,
-    }));
+    const imPatchSession = vi.fn<CoworkModelConfigurationWriter>(patchSession.getMockImplementation()!);
     registerModelPresetIpc({
       ipcMain: {
         handle: vi.fn((channel: string, handler: (...args: unknown[]) => Promise<unknown>) => {
@@ -343,7 +342,7 @@ describe('registerModelPresetIpc thinkingLevel forwarding', () => {
     expect(imPatchSession).toHaveBeenLastCalledWith('sess-1', expect.objectContaining({
       model: 'lobsterai-server/glm-5.3',
       contextWindow: 'user-context:yd-fast:1000000',
-    }));
+    }), { modelPresetId: ModelPresetId.Balanced, contextWindowOverride: 1_000_000, contextWindowOwnerKey: 'owner-1' });
 
     // IM session switches to the preset, using only the preset default context window.
     sessionState.imPlatform = 'feishu';
@@ -361,6 +360,6 @@ describe('registerModelPresetIpc thinkingLevel forwarding', () => {
     expect(imPatchSession).toHaveBeenLastCalledWith('sess-1', expect.objectContaining({
       model: 'lobsterai-server/glm-5.3',
       contextWindow: modelPresetModelId(ModelPresetId.Balanced),
-    }));
+    }), { modelPresetId: ModelPresetId.Balanced, contextWindowOverride: null, contextWindowOwnerKey: null });
   });
 });

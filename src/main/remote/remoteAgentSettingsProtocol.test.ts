@@ -271,15 +271,18 @@ describe('Agent settings business error mapping', () => {
 });
 
 
-it('authorizes DSH conversation reads using the current phone grant while conversation writes are unavailable', async () => {
+it('keeps documents on the settings page until the service supports conversation bindings', async () => {
   const f = await fixture('owner', true, sameAccountAgentSettingsPermissions(false));
   f.deps.conversationReady = () => false;
   const source = { agentId: 'main', commandId: 'command-1', runId: 'run-1', callId: 'call-1', owner: f.connection.owner };
   const verify = vi.fn();
+  await expect(f.protocol.readConversationSection(source, 'memory', verify)).rejects.toThrow('CONVERSATION_SOURCE_INVALID');
+  await expect(f.protocol.accessForConversation(source)).rejects.toThrow('CONVERSATION_SOURCE_INVALID');
+  expect(f.service.read).not.toHaveBeenCalled();
+  f.deps.conversationReady = () => true;
   const value = await f.protocol.readConversationSection(source, 'memory', verify);
   expect(value.value).toMatchObject({ text: 'private' });
   expect(verify).toHaveBeenCalledTimes(3);
-  await expect(f.protocol.accessForConversation(source)).rejects.toThrow('CONVERSATION_SOURCE_INVALID');
   expect(f.service.prepare).not.toHaveBeenCalled();
   expect(f.service.apply).not.toHaveBeenCalled();
   f.service.read.mockImplementationOnce(async () => {

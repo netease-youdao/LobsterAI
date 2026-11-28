@@ -41,6 +41,26 @@ beforeEach(() => {
 });
 
 describe('migrateInlineMediaMetadata', () => {
+  test('compacts owned media without granting or revoking other sessions on a repeated upgrade', async () => {
+    db.exec(`CREATE TABLE remote_write_context(id INTEGER PRIMARY KEY, trusted INTEGER);
+      INSERT INTO remote_write_context VALUES(1,0);
+      CREATE TABLE cowork_session_ownership(session_id TEXT PRIMARY KEY, owner TEXT, ownership_status TEXT);
+      INSERT INTO cowork_session_ownership VALUES ('session','alice','confirmed'),('foreign','bob','confirmed'),('isolated','alice','quarantined');
+      CREATE TRIGGER owner_guard AFTER UPDATE ON cowork_messages WHEN (SELECT trusted FROM remote_write_context WHERE id=1)=0
+        BEGIN UPDATE cowork_session_ownership SET ownership_status='quarantined' WHERE session_id=NEW.session_id; END;`);
+    insert('ordinary', 'user', { model: 'sample' });
+    insert('owned-media', 'system', { toolResultDetails: { mediaType: 'image', assets: [{ type: 'image', url: dataUrl }] } });
+    const snapshot = () => db.prepare('SELECT * FROM cowork_session_ownership ORDER BY session_id').all();
+    const before = snapshot();
+    expect(await run()).toMatchObject({ compactedRows: 1 });
+    expect(await run()).toMatchObject({ compactedRows: 0 });
+    expect(snapshot()).toEqual(before);
+    expect(stored('ordinary')).toEqual({ model: 'sample' });
+    expect(db.prepare('SELECT trusted FROM remote_write_context').pluck().get()).toBe(0);
+    db.exec("UPDATE cowork_messages SET metadata=NULL WHERE id='ordinary'");
+    expect(snapshot()).not.toEqual(before);
+  });
+
   test('recovers a small inline-only image even when the previous size-limited scan finished', async () => {
     kvValues.set('cowork.mediaMetadataCompaction.v1', { done: true, lastRowId: 1 });
     const bytes = pngBytes.subarray(0, 128);

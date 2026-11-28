@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { statSync } from 'fs';
+import { promises as fs } from 'fs';
 import { resolve } from 'path';
 
 import { isRemoteExpertImageKey, parseAgentAvatarIcon, RemoteExpertAvatar } from '../../shared/agent/avatar';
@@ -8,6 +8,7 @@ import { usesManagedPresetAvatar } from '../../shared/agent/presetAvatar';
 import { REMOTE_AGENT_CATALOG_BYTES, REMOTE_AGENT_CATALOG_ITEMS, type RemoteAgentCatalogItem, RemoteAgentReason, RemoteAgentState, type RemoteAgentSummary, type RemoteOwner } from '../../shared/remote/constants';
 import type { AgentOwnerStore } from '../agentOwnership';
 import { payloadHash, sameOwner } from './canonical';
+import { remoteWorkspaceProbe } from './defaultWorkspace';
 import { remotePublicationAllowed,RemotePublicationKind } from './remotePublicationOrigins';
 import type { RemoteStore } from './remoteStore';
 import { SyncTelemetry } from './remoteSyncTelemetry';
@@ -172,13 +173,18 @@ export class RemoteAgentCatalog {
       if (!this.ownership.canPublish(identity.agentId, owner) || !this.canPublishHere(identity.agentId, owner) || !canPublishAgent(identity.agentId)) continue;
       const beforeVersion = this.ownership.get(identity.agentId)!.version;
       let workspace: AgentWorkspace | null = null;
-      try { workspace = await this.getWorkspace(identity.agentId); } catch { /* Publish unavailability, never substitute another Agent's path. */ }
+      let available = false;
+      try {
+        workspace = await remoteWorkspaceProbe.check(() => this.getWorkspace(identity.agentId));
+        if (workspace?.path) {
+          const directory = workspace.path;
+          available = workspace.available ?? await remoteWorkspaceProbe.check(async () => (await fs.stat(directory)).isDirectory());
+        }
+      } catch { /* Publish unavailability, never substitute another Agent's path. */ }
       if (!isCurrent()) throw new Error('Account changed');
       if (!canPublishAgent(identity.agentId)) throw new Error('Agent ownership synchronization is waiting for server support');
       if (!this.ownership.canPublish(identity.agentId, owner) || this.ownership.get(identity.agentId)!.version !== beforeVersion) throw new Error('Agent changed while resolving its workspace');
       const path: string | null = workspace?.path ? resolve(workspace.path) : null;
-      let available = false;
-      try { available = Boolean(path && workspace?.available !== false && statSync(path).isDirectory()); } catch { available = false; }
       const stateKey = `agentWorkspaceState:${this.getTargetId ? this.scope([identity.agentId]) : identity.agentId}`;
       const defaultInput = this.getDefaultInput?.(owner, deviceId, identity.agentId);
       const fingerprint = payloadHash({ path, available, defaultInput: defaultInput || null });
@@ -244,8 +250,7 @@ export class RemoteAgentCatalog {
     const bindings = this.store.get<WorkspaceBinding[]>(this.workspaceKey(owner, deviceId, agentId)) || [];
     const binding = bindings.find(item => item.workspaceId === workspaceId);
     if (!binding || binding.agentId !== agentId) throw remoteAgentFailure('BINDING_MISMATCH');
-    try { if (!binding.available || !statSync(binding.path).isDirectory()) throw remoteAgentFailure('WORKSPACE_UNAVAILABLE'); }
-    catch { throw remoteAgentFailure('WORKSPACE_UNAVAILABLE'); }
+    if (!binding.available) throw remoteAgentFailure('WORKSPACE_UNAVAILABLE');
     return binding.path;
   }
   isSynced(owner: RemoteOwner, deviceId: string, agentId: string): boolean {

@@ -10,7 +10,8 @@ import type { RemoteStore } from './remoteStore';
 
 export interface QuestionRegistration {
   requestId: string; sessionId: string; kind: 'legacy' | 'native'; createdAt: number; expiresAt: number; questions: RemoteQuestionItem[];
-  resolve(response: QuestionResponse): QuestionAdapterOutcome | Promise<QuestionAdapterOutcome>;
+  operation?: { rootRequestId: string; nativeId: string; eventId: string; callId: string };
+  resolve(response: QuestionResponse, submissionId?: string): QuestionAdapterOutcome | Promise<QuestionAdapterOutcome>;
   reconcile?(): Promise<QuestionAdapterOutcome>;
 }
 export interface QuestionBinding { runId: string; owner: RemoteOwner | null; agentId: string; cwd: string }
@@ -73,7 +74,7 @@ export class RemoteQuestionService {
     const questions = parseRemoteQuestionItems(input.questions), binding = this.getBinding(input.sessionId);
     if (!questions || !binding || !Number.isFinite(input.expiresAt) || input.expiresAt <= Date.now()) return null;
     const id = payloadHash({ requestId: input.requestId, sessionId: input.sessionId, runId: binding.runId });
-    const operationDigest = payloadHash({ kind: input.kind, questions, binding, expiresAt: input.expiresAt });
+    const operationDigest = payloadHash({ kind: input.kind, questions, binding, expiresAt: input.expiresAt, ...(input.operation && { operation: input.operation }) });
     let previous: Entry | null = null;
     try { previous = this.read<Entry>(this.key(id)); }
     catch { this.volatileOnly = true; }
@@ -165,7 +166,9 @@ export class RemoteQuestionService {
       this.transaction(() => { entry.submission!.phase = 'dispatched'; this.save(entry, false); });
       if (opts.source === RemoteQuestionSource.Mobile && this.volatileOnly) return this.finishSubmission(id, { kind: RemoteQuestionOutcome.KnownNotApplied, reason: 'QUESTION_STORAGE_UNAVAILABLE' });
       sent = true;
-      const outcome = await adapter.resolve(entry.submission!.response);
+      const outcome = adapter.operation
+        ? await adapter.resolve(entry.submission.response, entry.submission.id)
+        : await adapter.resolve(entry.submission.response);
       return this.finishSubmission(id, outcome);
     } catch {
       return this.finishSubmission(id, { kind: sent ? 'unknown' : 'known_not_applied', reason: sent ? 'QUESTION_RESULT_UNKNOWN' : 'QUESTION_NOT_DISPATCHED' });
@@ -244,21 +247,39 @@ export class RemoteQuestionService {
         && retired.has(record.questionId || record.state?.questionId || '')) this.cache.delete(key);
     }
   }
+  cancelRequest(id: string): void {
+    const entry = this.entry(id);
+    if (!entry || entry.state.status !== RemoteQuestionStatus.Pending) return;
+    if (entry.submission && ['dispatched', 'unknown'].includes(entry.submission.phase)) {
+      this.suspend(id);
+      return;
+    }
+    this.settle(id, { status: RemoteQuestionStatus.Unavailable });
+    this.adapters.delete(entry.state.questionId);
+  }
   closeSession(sessionId: string, runId: string | null): void {
-    for (const id of this.adapters.keys()) {
+    const ids = new Set(this.adapters.keys());
+    try {
+      for (const { value } of this.store.entries<LocalQuestionState>(`question:${sessionId}:`)) {
+        if (value?.status === RemoteQuestionStatus.Pending && typeof value.questionId === 'string') ids.add(value.questionId);
+      }
+    } catch {
+      // Close every live dispatcher even when its historical projection cannot be read.
+      console.warn('[RemoteQuestion] Could not read stored questions while closing the session');
+    }
+    for (const id of ids) {
       const entry = this.entry(id);
       if (!entry || entry.state.sessionId !== sessionId || runId && entry.state.runId !== runId || entry.state.status !== RemoteQuestionStatus.Pending) continue;
-      if (entry.submission && ['dispatched', 'unknown'].includes(entry.submission.phase)) this.suspend(id);
-      else this.settle(id, { status: RemoteQuestionStatus.Unavailable });
+      this.cancelRequest(id);
     }
   }
-  async reconcile(submissionId: string, proveNative?: (requestId: string) => Promise<boolean>): Promise<QuestionDecisionOutcome | null> {
+  async reconcile(submissionId: string, proveNative?: (requestId: string, submissionId: string) => Promise<boolean>): Promise<QuestionDecisionOutcome | null> {
     const index = this.read<Submission>(`questionSubmission:${submissionId}`);
     if (!index) return null;
     if (index.outcome && index.outcome.kind !== 'unknown') return index.outcome;
     const entry = this.entry(index.questionId);
     if (!entry?.submission || entry.submission.id !== submissionId) return { kind: 'unknown', reason: 'QUESTION_RESULT_UNKNOWN' };
-    if (proveNative && ['dispatched', 'unknown'].includes(entry.submission.phase) && await proveNative(entry.state.requestId)) {
+    if (entry.kind === 'native' && proveNative && ['dispatched', 'unknown'].includes(entry.submission.phase) && await proveNative(entry.state.requestId, submissionId)) {
       const response = entry.submission.response;
       return this.finishSubmission(index.questionId, {
         kind: RemoteQuestionOutcome.Confirmed, status: response.action === RemoteQuestionAction.Answer ? RemoteQuestionStatus.Answered : RemoteQuestionStatus.Cancelled,

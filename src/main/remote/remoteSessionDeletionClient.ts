@@ -11,7 +11,7 @@ import { matchesRemoteDeletionTargetScope, samePersistedRemoteEnvironment } from
 import { remoteFileTelemetryReason } from './remoteFileTelemetry';
 import { acknowledgeRemoteDeletionCompletion } from './remoteLocalGc';
 import type { RemoteStore } from './remoteStore';
-import { isSharedSyncFailure } from './remoteTaskSyncPolicy';
+import { classifyTaskSyncFailure, isSharedSyncFailure } from './remoteTaskSyncPolicy';
 import { captureRemoteTelemetry } from './remoteTelemetry';
 import type { SessionDeletionService } from './sessionDeletionService';
 
@@ -39,6 +39,8 @@ const Received = 'received';
 export class RemoteSessionDeletionClient {
   private busy = false;
   private nextPoll = 0;
+  private retryAt = 0;
+  private failureDelay = 2500;
   private cursor = '';
   private pollContext: Context | null = null;
   private lastContext: Context | null = null;
@@ -49,7 +51,7 @@ export class RemoteSessionDeletionClient {
       local_session_id: entry.target.localSessionId, session_id: entry.target.sessionId });
   }
   wake(): void { this.nextPoll = 0; }
-  retryDelay(): number { return Math.max(1000, this.nextPoll - Date.now()); }
+  retryDelay(): number { return Math.max(1000, Math.max(this.nextPoll, this.retryAt) - Date.now()); }
   private sameContext(left: Context | null, right: Context | null): boolean {
     return !!left && !!right && sameOwner(left.owner, right.owner) && left.environment === right.environment
       && left.deviceId === right.deviceId && left.generation === right.generation && left.enabled === right.enabled
@@ -116,10 +118,11 @@ export class RemoteSessionDeletionClient {
     if (this.busy || !supported) return;
     const next = this.deps.context(); if (!next) return;
     const context = { ...next, owner: { ...next.owner } };
-    if (!this.sameContext(this.lastContext, context)) { this.nextPoll = 0; this.cursor = ''; this.lastContext = context; }
-    if (Date.now() < this.nextPoll) return;
+    if (!this.sameContext(this.lastContext, context)) { this.retryAt = 0; this.failureDelay = 2500; this.nextPoll = 0; this.cursor = ''; this.lastContext = context; }
+    if (Date.now() < Math.max(this.nextPoll, this.retryAt)) return;
     this.pollContext = context;
     const telemetry = captureRemoteTelemetry({ lane: 'control', operation_kind: 'deletion', remote_owner_id: context.owner.userId, owner_scope_id: context.owner.scopeKey });
+    let failed = false;
     this.busy = true; this.nextPoll = Date.now() + 30000;
     try {
       // Page durable work so terminal history never starves an unresolved operation.
@@ -145,7 +148,7 @@ export class RemoteSessionDeletionClient {
           this.deps.store.remove(faultKey);
         } catch (error) {
           if (!this.current(context)) return;
-          if (isSharedSyncFailure(error) || /^SQLITE_/u.test(String((error as { code?: unknown } | null)?.code || ''))) throw error;
+          if (isSharedSyncFailure(error) || classifyTaskSyncFailure(error).scope === 'service' || /^SQLITE_/u.test(String((error as { code?: unknown } | null)?.code || ''))) throw error;
           // Preserve original pending/inbox bytes and fences. A failure grants no deletion permission.
           this.deps.store.put(faultKey, { retryAt: Date.now() + 30000, reason: 'DELETION_RECONCILE_DEFERRED' });
           telemetry.emit(TelemetryEvent.SyncStage, { stage: 'reconcile', outcome: 'deferred', reason: remoteFileTelemetryReason(error) });
@@ -193,8 +196,16 @@ export class RemoteSessionDeletionClient {
       if (!this.current(context)) return;
       telemetry.emit(TelemetryEvent.SyncStage, { stage: 'reconcile', outcome: 'deferred', reason: remoteFileTelemetryReason(error) });
       // Credentials/results remain in the private SQLite inbox; never log tokens or task bodies.
-      this.nextPoll = Date.now() + 5000;
-    } finally { if (!this.current(context)) this.nextPoll = 0; this.pollContext = null; this.busy = false; }
+      failed = true;
+      this.failureDelay = Math.min(this.failureDelay * 2, 60000);
+      const retryAfter = classifyTaskSyncFailure(error).retryAfterMs ?? 0;
+      this.retryAt = Date.now() + Math.max(this.failureDelay + Math.floor(Math.random() * 500), retryAfter);
+      this.nextPoll = this.retryAt;
+    } finally {
+      if (!failed) this.failureDelay = 2500;
+      if (!this.current(context)) this.nextPoll = 0;
+      this.pollContext = null; this.busy = false;
+    }
   }
   private async sendReport(entry: DeletionInbox, result?: Record<string, unknown>): Promise<void> {
     const telemetry = this.telemetry(entry);

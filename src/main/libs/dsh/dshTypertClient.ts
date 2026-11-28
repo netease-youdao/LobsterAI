@@ -616,13 +616,16 @@ export class DshTypertClient extends EventEmitter {
     return this.cookieHeader;
   }
 
-  private async postWithPeer(route: string, body: string, signal?: AbortSignal): Promise<DshHttpResponse> {
-    const post = (cookie: string) => this.requester(`${this.origin}${route}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json', cookie },
-      body,
-      signal,
-    });
+  private async postWithPeer(route: string, body: string, signal?: AbortSignal, beforeSend?: () => void): Promise<DshHttpResponse> {
+    const post = (cookie: string) => {
+      beforeSend?.();
+      return this.requester(`${this.origin}${route}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json', cookie },
+        body,
+        signal,
+      });
+    };
     const cookie = await this.getPeerCookie();
     const response = await post(cookie);
     if (response.status !== 401) return response;
@@ -691,8 +694,9 @@ export class DshTypertClient extends EventEmitter {
     action: DshOpsAction,
     payload?: unknown,
     signal?: AbortSignal,
+    beforeSend?: () => void,
   ): Promise<TResult> {
-    const res = await this.postWithPeer(DSH_OPS_ROUTE_PATH, JSON.stringify({ action, payload }), signal);
+    const res = await this.postWithPeer(DSH_OPS_ROUTE_PATH, JSON.stringify({ action, payload }), signal, beforeSend);
 
     let parsed: Record<string, unknown>;
     try {

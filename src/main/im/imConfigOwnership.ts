@@ -102,6 +102,19 @@ export function mergeVisibleImConfig(current: IMGatewayConfig, changes: Partial<
   return merged;
 }
 
+/** Stored connectivity defaults come from the manager's visible configuration. Validate any form-supplied IDs as well. */
+export function assertImConnectivityAccess(platform: string, override: Partial<IMGatewayConfig> | undefined, allowed: ImInstanceAccess): void {
+  if (singlePlatforms.some(channel => channel === platform)) {
+    if (!allowed(platform)) throw new Error('IM channel is unavailable');
+    return;
+  }
+  if (!multiPlatforms.includes(platform as MultiPlatform)) throw new Error('IM channel is unavailable');
+  const proposed = override?.[platform as MultiPlatform];
+  if (proposed === undefined) return;
+  if (!Array.isArray(proposed?.instances)) throw new Error('Invalid IM instance list');
+  for (const item of proposed.instances) assertImInstanceAccess(allowed, platform, item?.instanceId);
+}
+
 /** Legacy platform-wide pairing and switches have no per-instance proof. */
 export function canManageImPlatform(config: IMGatewayConfig, platform: string, allowed: ImInstanceAccess): boolean {
   const [channel, id, ...rest] = platform.split(':');

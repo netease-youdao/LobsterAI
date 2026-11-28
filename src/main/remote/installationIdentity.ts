@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
-import { RemoteInitializationFailure } from '../../shared/remote/constants';
+import { RemoteInitializationFailure, RemoteSecurityJournalFile } from '../../shared/remote/constants';
 
 export interface RemoteIdentity {
   installationId: string; deviceKey: string; databaseId: string;
@@ -22,7 +22,7 @@ export class RemoteIdentityError extends Error {
   }
 }
 
-function assertEncryptionAvailable(cipher: IdentityCipher): void {
+function assertEncryptionAvailable(cipher: Pick<IdentityCipher, 'isEncryptionAvailable'>): void {
   try {
     if (cipher.isEncryptionAvailable()) return;
   } catch { /* The native error can contain local account or credential details. */ }
@@ -61,7 +61,7 @@ function readFile(filename: string): Buffer | null {
   }
 }
 
-function decrypt(cipher: IdentityCipher, bytes: Buffer): string {
+function decrypt(cipher: Pick<IdentityCipher, 'decryptString'>, bytes: Buffer): string {
   try { return cipher.decryptString(bytes); }
   catch { throw new RemoteIdentityError(RemoteInitializationFailure.IdentityUnreadable); }
 }
@@ -146,6 +146,39 @@ export function loadRemoteIdentity(appData: string, userData: string, cipher: Id
   catch { throw new RemoteIdentityError(RemoteInitializationFailure.LocalStorageUnavailable); }
   writeFile(filename, encrypted, true);
   return value;
+}
+
+export function remoteIdentityRoot(appData: string, namespace: unknown): string {
+  if (namespace === null) return appData;
+  if (typeof namespace !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(namespace)) {
+    throw new RemoteIdentityError(RemoteInitializationFailure.IdentityInvalid);
+  }
+  return path.join(appData, 'LobsterAI-remote-restores', namespace);
+}
+
+/** A restore may inspect OS-bound evidence, but must never create or rotate an identity. */
+export function matchesRestoreIdentity(appData: string, userData: string, cipher: Pick<IdentityCipher, 'decryptString' | 'isEncryptionAvailable'>,
+  databaseId: unknown, checkpoint: unknown, migrated: boolean, head: unknown): boolean {
+  try {
+    assertEncryptionAvailable(cipher);
+    const dir = identityDirectory(appData, userData);
+    const identity = readFile(path.join(dir, 'identity.bin'));
+    const fence = readFile(path.join(dir, 'checkpoint.bin'));
+    const journalDirectory = path.join(dir, 'security-v1');
+    const current = readFile(path.join(journalDirectory, RemoteSecurityJournalFile.Current));
+    if (!current) {
+      if (migrated || head || readFile(path.join(journalDirectory, RemoteSecurityJournalFile.Previous))) return false;
+    } else {
+      const anchor = JSON.parse(current.toString('utf8')).anchor;
+      const core = head as { sequence?: unknown; recordDigest?: unknown } | null;
+      // The running journal verifies both MACs before admitting work. Never auto-reuse a predecessor or pending operation.
+      if (!anchor || anchor.pending !== null || anchor.committed?.sequence !== (core?.sequence ?? 0)
+        || anchor.committed?.recordDigest !== (core?.recordDigest ?? '0'.repeat(64))) return false;
+    }
+    return !!identity && parseIdentity(decrypt(cipher, identity)).databaseId === databaseId
+      && typeof checkpoint === 'number' && Number.isSafeInteger(checkpoint) && checkpoint >= 0
+      && (fence ? decrypt(cipher, fence) : '0') === String(checkpoint);
+  } catch { return false; }
 }
 
 /** Write-ahead external checkpoint detects restored/copied SQLite and downgrade writes. */

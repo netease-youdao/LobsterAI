@@ -7,11 +7,17 @@ import { captureRemoteTelemetry } from './remoteTelemetry';
 export class RemoteDatabaseHealth {
   private verifiedAt = 0;
   private healthy = false;
+  private closed = false;
   private pending: Promise<boolean> | null = null;
   constructor(private database: string) {}
   current(): boolean { return this.healthy && Date.now() - this.verifiedAt < 30_000; }
   invalidate(): void { this.healthy = false; this.verifiedAt = 0; }
+  async close(): Promise<void> {
+    this.closed = true;
+    await this.pending;
+  }
   verify(): Promise<boolean> {
+    if (this.closed) return Promise.resolve(false);
     if (this.current()) return Promise.resolve(true);
     if (this.pending) return this.pending;
     const telemetry = captureRemoteTelemetry({ domain: 'database_health' });
@@ -33,7 +39,7 @@ export class RemoteDatabaseHealth {
         const state = healthy ? 'ready' : 'blocked';
         if (state !== previous) telemetry.emit(SyncTelemetry.Event.Admission,
           { fromState: previous, toState: state, reason: healthy ? SyncTelemetry.Reason.None : SyncTelemetry.Reason.DatabaseUnknown });
-        void worker.terminate(); resolve(healthy);
+        void worker.terminate().then(() => resolve(healthy), () => resolve(false));
       };
       const timer = setTimeout(() => finish(false), 5000);
       worker.once('message', result => finish(result === true));

@@ -86,6 +86,7 @@ function createTestBootstrap(options: {
     db,
     skillsDir: path.join(userDataDir, 'SKILLs'),
     coworkStore: {
+      runSessionTransaction: operation => operation(),
       getSession: () => null,
       addMessage: () => ({ id: 'm1', type: 'user', content: '', timestamp: Date.now() }),
       updateMessageContent: () => undefined,
@@ -506,6 +507,7 @@ describe('DshBootstrap.syncAllConfig', () => {
       db,
       skillsDir: path.join(userDataDir, 'SKILLs'),
       coworkStore: {
+        runSessionTransaction: operation => operation(),
         getSession: () => null,
         addMessage: () => ({
           id: 'msg-1',
@@ -568,6 +570,7 @@ describe('DshBootstrap.syncAllConfig', () => {
       db,
       skillsDir: path.join(userDataDir, 'SKILLs'),
       coworkStore: {
+        runSessionTransaction: operation => operation(),
         getSession: () => null,
         addMessage: () => ({
           id: 'msg-1',

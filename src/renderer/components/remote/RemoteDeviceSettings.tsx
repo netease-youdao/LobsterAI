@@ -25,7 +25,7 @@ interface RemoteDeviceSettingsProps {
 }
 
 const t = (key: string) => i18nService.t(key);
-const DeviceAction = { Reregister: 'reregister', Rename: 'rename', Retry: 'retry', Enable: 'enable' } as const;
+const DeviceAction = { Reregister: 'reregister', Rename: 'rename', Retry: 'retry', Enable: 'enable', Disable: 'disable' } as const;
 const TASK_STATUS_KEYS = {
   [RemoteSyncTaskIssueStatus.Retrying]: 'remoteTaskSyncRetrying',
   [RemoteSyncTaskIssueStatus.Isolated]: 'remoteTaskSyncIsolated',
@@ -91,7 +91,7 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
   const [retryCooldown, setRetryCooldown] = useState(false);
   const retryTimer = useRef<ReturnType<typeof setTimeout>>();
   const namePending = !initializationFailed && (state?.nameSyncStatus === RemoteSyncStatus.Pending || state?.nameSyncStatus === RemoteSyncStatus.Error);
-  const settingsPending = !initializationFailed && (state?.settingsSyncStatus === RemoteSyncStatus.Pending || state?.settingsSyncStatus === RemoteSyncStatus.Error);
+  const settingsPending = (state?.settingsSyncStatus === RemoteSyncStatus.Pending || state?.settingsSyncStatus === RemoteSyncStatus.Error);
   const displayedError = error || actionError;
   const canRename = Boolean(!initializationFailed && state?.owner && state.accountEpoch && !busy && !signInRequired && !displayedError);
 
@@ -140,10 +140,10 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
 
   const submit = async (changes: RemoteConfigureRequest, action: DeviceAction): Promise<boolean> => {
     const snapshot = remoteSettingsService.getSnapshot();
-    if ((action === DeviceAction.Retry && retryCooldown) || busy || snapshot.busy || !state?.owner || !state.accountEpoch || signInRequired
-      || !snapshot.state?.owner || needsRemoteSignIn(snapshot.state) || state.accountEpoch !== snapshot.state.accountEpoch) return false;
-    if (snapshot.state?.initializationFailure && action !== DeviceAction.Retry) return false;
-    if (displayedError && !initializationFailed) { refresh(); return false; }
+    if ((action === DeviceAction.Retry && retryCooldown) || busy || snapshot.busy || !state?.owner || !state.accountEpoch
+      || !snapshot.state?.owner || (signInRequired || needsRemoteSignIn(snapshot.state)) && action !== DeviceAction.Disable || state.accountEpoch !== snapshot.state.accountEpoch) return false;
+    if (snapshot.state?.initializationFailure && action !== DeviceAction.Retry && action !== DeviceAction.Disable) return false;
+    if (displayedError && !initializationFailed && action !== DeviceAction.Disable) { refresh(); return false; }
     const generation = requestGeneration.current;
     const epoch = state.accountEpoch;
     setActiveAction(action); setFeedback(''); setActionError('');
@@ -236,6 +236,7 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
         <div className="flex shrink-0 items-center gap-2 text-xs">
           {quotaBlocked && showConnections && <button type="button" className={`${ACTION_CLASS} min-h-7`} onClick={() => { connectionsSection.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); connectionsSection.current?.focus(); }}>{t('remoteManageConnections')}</button>}
           {state && signInRequired && loginAllowed && <button type="button" disabled={busy} className={`${ACTION_CLASS} min-h-7`} onClick={() => { if (!busy) onLogin(); }}>{t('login')}</button>}
+          {state?.owner && (state.enabled || state.localDisableUnsaved) && <button type="button" disabled={busy} className={`${ACTION_CLASS} min-h-7`} onClick={() => { void submit({ enabled: false }, DeviceAction.Disable); }}>{t('remoteDisableConnection')}</button>}
           {!initializationFailed && state?.owner && !retired && !state.enabled && !signInRequired && <button type="button" disabled={busy} className={`${ACTION_CLASS} min-h-7`} onClick={() => { void submit({ enabled: true }, DeviceAction.Enable); }}>{t('remoteEnableConnection')}</button>}
           {removed && !signInRequired && currentConnection && <button type="button" disabled={state?.deviceConnectionManagementClusterReady === false || currentConnection.canResume === false || Boolean(management.operations[currentConnection.deviceId]?.busy)} className={`${ACTION_CLASS} min-h-7`} onClick={() => { void resume(); }}>{t('remoteReconnect')}</button>}
           <button ref={renameButton} type="button" title={t('remoteRenameDevice')} aria-label={t('remoteRenameDevice')} disabled={!canRename}
@@ -269,7 +270,8 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
         {online && state?.connectionReason === RemoteConnectionReason.WorkspaceUnavailable && <p className="text-secondary">{t('remoteWorkspaceUnavailable')}</p>}
         {online && state?.screenLocked && <p className="text-secondary">{t('remoteScreenLocked')}</p>}
         {namePending && <p className="text-secondary">{t('remoteNamePending')}</p>}
-        {settingsPending && <p className="text-secondary">{t(state?.enabled ? 'remoteSavedPending' : 'remoteDisabledPending')}</p>}
+        {state?.localDisableUnsaved && <p role="alert" className="text-destructive">{t('remoteLocalDisableUnsaved')}</p>}
+        {settingsPending && !state?.localDisableUnsaved && <p className="text-secondary">{t(state?.enabled ? 'remoteSavedPending' : 'remoteDisabledPending')}</p>}
         {feedback && <p role="status" className="text-secondary">{t(feedback)}</p>}
         {state && signInRequired && !loginAllowed && <p className="text-secondary">{t('remoteLoginUnavailable')}</p>}
         {removed && management.error && !showConnections && <p role="alert" className="text-amber-700 dark:text-amber-400">{t(management.error)}</p>}

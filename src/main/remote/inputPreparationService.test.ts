@@ -178,6 +178,16 @@ it('invalidates a new preparation after default context changes without rebindin
   const prepared = await service.prepare(owner, 'pc', claim, vi.fn(), () => true); changeVersion();
   expect(() => service.validate(prepared, owner, 'pc', false)).toThrow(RemoteInputReason.AgentChanged);
 });
+it('binds a filesystem check to the original durable attachment manifest and command', async () => {
+  const { service, claim, attach, values } = fixture(); attach('hello');
+  const prepared = await service.prepare(owner, 'pc', claim, async () => new Response('hello'), () => true);
+  expect(() => service.assertCurrentFiles(prepared, 'command')).not.toThrow();
+  service.bind(prepared, 'command');
+  expect(() => service.assertCurrentFiles(prepared, 'other-command')).toThrow(RemoteInputReason.Stale);
+  values.set('inputPreparation:prep', { ...prepared, files: [{ ...prepared.files[0], path: prepared.cwd }] });
+  expect(() => service.assertCurrentFiles(prepared, 'command')).toThrow(RemoteInputReason.Stale);
+});
+
 it('refuses altered local assets and wrong device or identity at execution', async () => {
   const { service, claim, attach } = fixture(); attach('hello');
   const prepared = await service.prepare(owner, 'pc', claim, async () => new Response('hello'), () => true);

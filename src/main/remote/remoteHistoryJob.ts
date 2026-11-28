@@ -8,16 +8,26 @@ interface HistoryReply<T> { jobId: string; result?: T; error?: string }
 /** Encoding has a separate OS process: native heap failure and cancellation cannot kill the control runtime. */
 export class RemoteHistoryJob {
   private child: ChildProcess | null = null;
+  private disposed = false;
   private cancelCurrent: (() => void) | null = null;
   constructor(private readonly guardPath = remoteWorkerPath(RemoteWorkerFile.HistoryGuard)) {}
   cancel(): void { this.cancelCurrent?.(); }
+
+  dispose(): Promise<void> {
+    this.disposed = true;
+    const child = this.child;
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+    const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+    this.cancel();
+    return closed;
+  }
 
   run<T>(workerPath: string, input: unknown, options: {
     timeoutMs: number; memoryMb: number; current: () => boolean; prefix: 'REMOTE_PROJECTION' | 'REMOTE_IMPORT' | 'REMOTE_LIVE_ENCODER' | 'REMOTE_DISPLAY_HEALTH';
     resultLimitBytes?: number;
   }): Promise<T> {
     const current = (): boolean => { try { return options.current(); } catch { return false; } };
-    if (this.child || !current()) return Promise.reject(new Error(`${options.prefix}_CONTEXT_CHANGED`));
+    if (this.disposed || this.child || !current()) return Promise.reject(new Error(`${options.prefix}_CONTEXT_CHANGED`));
     if (Buffer.byteLength(JSON.stringify(input)) > 64 * 1024) return Promise.reject(new Error(`${options.prefix}_BUDGET`));
     return new Promise((resolve, reject) => {
       const jobId = randomUUID();

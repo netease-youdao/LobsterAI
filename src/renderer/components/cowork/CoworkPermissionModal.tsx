@@ -21,6 +21,7 @@ import {
   type ApprovalDangerLevel,
   buildPermissionModalPresentation,
   buildSwitchFullAccessAction,
+  confirmFullAccessPreset,
   detectDangerFromCommand,
 } from './permissionModalPresentation';
 import { stripQuestionRecommendation } from './questionOptionLabel';
@@ -55,7 +56,7 @@ const NEGATIVE_CONFIRM_PATTERNS = [
 
 interface CoworkPermissionModalProps {
   permission: CoworkPermissionRequest;
-  onRespond: (result: CoworkPermissionResult) => void;
+  onRespond: (result: CoworkPermissionResult) => void | boolean | Promise<boolean>;
   onMinimize?: () => void;
   /** Keep the modal mounted (so in-progress answers survive) but visually hidden while minimized. */
   hidden?: boolean;
@@ -439,15 +440,11 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
     });
   };
 
-  const handleSwitchFullAccess = () => {
+  const handleSwitchFullAccess = async () => {
     if (decisionDisabled) return;
-    const { eventDetail, response } = buildSwitchFullAccessAction(permission.sessionId, toolInput);
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent(DSH_PERMISSION_PRESET_CHANGED_EVENT, {
-        detail: eventDetail,
-      }));
-    }
-    onRespond(response);
+    const action = buildSwitchFullAccessAction(permission.sessionId, toolInput);
+    const detail = await confirmFullAccessPreset(action, onRespond, id => window.electron.dshHost.getPermissionPreset(id));
+    if (detail) window.dispatchEvent(new CustomEvent(DSH_PERMISSION_PRESET_CHANGED_EVENT, { detail }));
   };
 
   const handleDeny = () => {
@@ -740,7 +737,7 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
         onCancel={() => setConfirmFullAccessOpen(false)}
         onConfirm={() => {
           setConfirmFullAccessOpen(false);
-          handleSwitchFullAccess();
+          void handleSwitchFullAccess();
         }}
       />
     </div>

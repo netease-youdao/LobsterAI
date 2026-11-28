@@ -5,7 +5,9 @@ import path from 'node:path';
 
 import { app, safeStorage } from 'electron';
 
-import { RemoteCommandKind, type RemoteOwner } from '../../shared/remote/constants';
+import { AgentId } from '../../shared/agent/constants';
+import { explicitAgentModelSelection } from '../../shared/agent/modelSelection';
+import { RemoteCommandKind, RemoteHistoryRestore, type RemoteOwner } from '../../shared/remote/constants';
 import type { AgentManager } from '../agentManager';
 import type { CoworkStore } from '../coworkStore';
 import type { LibraryFileAccessPolicy } from '../library/libraryFileAccess';
@@ -13,7 +15,7 @@ import type { LibraryIndexService } from '../library/libraryIndexService';
 import { sameOwner } from '../remote/canonical';
 import { prepareDefaultWorkspace } from '../remote/defaultWorkspace';
 import { InputPreparationService } from '../remote/inputPreparationService';
-import { createRemoteDatabaseFence,loadRemoteIdentity } from '../remote/installationIdentity';
+import { createRemoteDatabaseFence,loadRemoteIdentity, remoteIdentityRoot } from '../remote/installationIdentity';
 import { RemoteBridge } from '../remote/remoteBridge';
 import { RemoteImageDecoder } from '../remote/remoteImageDecoder';
 import { listRemoteInputModels } from '../remote/remoteInputModels';
@@ -71,10 +73,12 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
     const hasIdentityEvidence = Boolean(remoteStore.db.prepare(`SELECT 1 FROM remote_state WHERE key IN
       ('databaseInstance','databaseCheckpoint','securityJournalMigrated','securityJournalHead','securityJournalConflict')
       OR key LIKE 'ownershipProof:%' LIMIT 1`).get());
-    const identity = loadRemoteIdentity(app.getPath('appData'), app.getPath('userData'), safeStorage, !hasIdentityEvidence);
-    const fence = createRemoteDatabaseFence(app.getPath('appData'), app.getPath('userData'), safeStorage, identity);
+    const namespace = remoteStore.get<string>(RemoteHistoryRestore.NamespaceKey);
+    const identityRoot = remoteIdentityRoot(app.getPath('appData'), namespace);
+    const identity = loadRemoteIdentity(identityRoot, app.getPath('userData'), safeStorage, !hasIdentityEvidence);
+    const fence = createRemoteDatabaseFence(identityRoot, app.getPath('userData'), safeStorage, identity);
     const profile = crypto.createHash('sha256').update(fs.realpathSync(app.getPath('userData'))).digest('hex');
-    const journal = new RemoteSecurityJournal(identity, new RemoteSecurityJournalWorkerIo(path.join(app.getPath('appData'), 'LobsterAI-remote-identity', profile, 'security-v1')), deps.hasLock);
+    const journal = new RemoteSecurityJournal(identity, new RemoteSecurityJournalWorkerIo(path.join(identityRoot, 'LobsterAI-remote-identity', profile, 'security-v1')), deps.hasLock);
     cleanup.push(() => journal.close());
     const security = new RemoteSecurityCoordinator(getCoworkStore().remote, journal, identity, fence.checkpoint);
     cleanup.push(() => security.close());
@@ -98,10 +102,10 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
       createImagePreview: (filePath, context) => imageDecoder.preview(filePath, context!),
       convertImage: (filePath, _mimeType, targetPath, maximumBytes, context) => imageDecoder.convert(filePath, targetPath, maximumBytes, context!),
     });
-    commands.configureInput({ models, preparations, getDeviceId: () => remoteBridge?.state().deviceId,
+    commands.configureInput({ models, preparations, getDefaultModel: resolveDefaultAgentModelRef, getDeviceId: () => remoteBridge?.state().deviceId,
       getTargetId: () => remoteBridge?.getSyncTargetId() ?? null });
     remoteBridge = new RemoteBridge({
-      security,
+      security, requiresExplicitEnable: !!namespace,
       agentSettings: { ...agentSettings, conversationReady: () => false },
       createSocket: url => remoteNetworkTransport.socket(url),
       deletion: { service: deps.deletion(), runtime: deps.runtime(), reconcileStop: id => commands.reconcileSession(id) },
@@ -120,8 +124,9 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
       getAgentDefaultInput: (owner, deviceId, agentId) => {
         try {
           const agent = getCoworkStore().getVisibleAgent(agentId, owner);
-          const resolved = models.resolveRuntime(owner, deviceId, agent?.model || resolveDefaultAgentModelRef());
-          const thinking = agent?.thinkingLevel || resolved.item.thinking.default || null;
+          const explicit = explicitAgentModelSelection(agent);
+          const resolved = models.resolveRuntime(owner, deviceId, explicit?.model || resolveDefaultAgentModelRef());
+          const thinking = (explicit ? explicit.thinkingLevel : getCoworkStore().getVisibleAgent(AgentId.Main, owner)?.thinkingLevel) || resolved.item.thinking.default || null;
           return { modelRef: resolved.item.modelRef, modelVersion: resolved.item.version,
             thinkingLevel: thinking && resolved.item.thinking.options.includes(thinking) ? thinking : null };
         } catch { return { modelRef: null, modelVersion: null, thinkingLevel: null }; }
@@ -131,7 +136,7 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
         getEndpoint: deps.expertEndpoint,
         resolveIcon: url => deps.expertAvatar(url),
       },
-      registrationIdentities: new RemoteRegistrationIdentityStore(app.getPath('appData'), app.getPath('userData'), safeStorage, identity),
+      registrationIdentities: new RemoteRegistrationIdentityStore(identityRoot, app.getPath('userData'), safeStorage, identity),
       store: getCoworkStore().remote, identity, getOwner: getCurrentRemoteOwner, getDisplayOwner: deps.displayOwner, getApiBaseUrl: getServerApiBaseUrl,
       getRouteEpoch: deps.routeEpoch,
       metadata: { name: os.hostname(), hostName: os.hostname(), instanceLabel: path.basename(app.getPath('userData')),
@@ -163,6 +168,7 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
       },
       onStateChange: deps.changed,
       runSessionTransaction: operation => getCoworkStore().runSessionTransaction(operation),
+      verifyPreparation: (command, owner, workspace, check) => commands.verifyPreparation(command, owner, workspace, check),
       prepare: (command, owner, workspace) => commands.prepare(command, owner, workspace),
       execute: (entry, stillPermitted) => commands.execute(entry, stillPermitted),
       supportsCommand: deps.supportsCommand,

@@ -762,9 +762,12 @@ export function seedLegacySessionsToDsh(options: {
   }
 
   const hasClaudeSessionId = sessionCols.has('claude_session_id');
-  const legacyWhere = hasClaudeSessionId
-    ? "WHERE claude_session_id IS NULL OR (claude_session_id NOT LIKE 'dsh:%' AND claude_session_id NOT LIKE 'session-%')"
-    : '';
+  const filters: string[] = [];
+  if (hasClaudeSessionId) filters.push("(claude_session_id IS NULL OR (claude_session_id NOT LIKE 'dsh:%' AND claude_session_id NOT LIKE 'session-%'))");
+  if (tableExists(db, 'cowork_session_ownership')) {
+    filters.push("NOT EXISTS (SELECT 1 FROM cowork_session_ownership o WHERE o.session_id=cowork_sessions.id AND o.ownership_status!='confirmed')");
+  }
+  const legacyWhere = filters.length ? `WHERE ${filters.join(' AND ')}` : '';
 
   // If we cannot bind `claude_session_id` or `cowork_messages` doesn't exist,
   // count legacy sessions as preserved for lazy bridge and exit cleanly.

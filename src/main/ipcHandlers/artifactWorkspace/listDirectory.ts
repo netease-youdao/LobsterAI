@@ -44,6 +44,7 @@ export interface ListWorkspaceDirectoryOptions {
   targetPath?: string;
   includeHidden?: boolean;
   maxEntries?: number;
+  assertAllowed?: (filePath: string) => void;
 }
 
 export async function listWorkspaceDirectoryEntries(
@@ -70,6 +71,7 @@ export async function listWorkspaceDirectoryEntries(
 
   let targetStat;
   try {
+    options.assertAllowed?.(resolvedTarget);
     targetStat = await fs.stat(resolvedTarget);
   } catch (error) {
     return {
@@ -110,6 +112,7 @@ export async function listWorkspaceDirectoryEntries(
     if (!includeHidden && name.startsWith('.')) continue;
 
     const entryPath = path.join(resolvedTarget, name);
+    try { options.assertAllowed?.(entryPath); } catch { continue; }
     if (dirent.isDirectory()) {
       entries.push({ name, path: entryPath, kind: WorkspaceDirectoryEntryKind.Directory });
       continue;

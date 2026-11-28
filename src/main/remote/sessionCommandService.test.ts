@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import { EventEmitter } from 'events';
-import { mkdtempSync, rmSync } from 'fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -66,7 +66,7 @@ afterEach(() => {
   for (const db of databases.splice(0)) if (db.open) db.close();
   for (const directory of approvalDirectories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
-function fixture(agentId = 'main', explicit = false, workingPath = '/work') {
+function fixture(agentId = 'main', explicit = false, workingPath = tmpdir()) {
   let version = '1';
   let enabled = true;
   let persistedAgent = agentId;
@@ -237,6 +237,12 @@ it('uses exact persisted approval claim evidence even though its run is already 
   remote.put('inbox:cmd', original);
   await service.reconcileApproval(original);
   expect(runtime.reconcileApprovalSubmission).toHaveBeenLastCalledWith('cmd', { canProveNeverDispatched: true });
+  const scoped = { ...original, targetId: 'target-A' };
+  await service.reconcileApproval(scoped);
+  expect(runtime.reconcileApprovalSubmission).toHaveBeenLastCalledWith('cmd', { canProveNeverDispatched: false });
+  remote.put('inbox:target-A:cmd', scoped);
+  await service.reconcileApproval(scoped);
+  expect(runtime.reconcileApprovalSubmission).toHaveBeenLastCalledWith('cmd', { canProveNeverDispatched: true });
   await service.reconcileApproval({ ...original, command: { ...original.command, claimToken: 'wrong' } });
   expect(runtime.reconcileApprovalSubmission).toHaveBeenLastCalledWith('cmd', { canProveNeverDispatched: false });
 });
@@ -247,6 +253,21 @@ it('executes the persisted non-main Agent and workspace instead of the foregroun
   await expect(service.execute(entry, () => true)).resolves.toEqual({ outcome: 'started' });
   expect(start).toHaveBeenCalledWith({ prompt: 'hello', agentId: 'report-agent', cwd: '/private/tmp' });
 });
+it('detects a substituted workspace inode at the final command dispatch boundary', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'remote-cwd-switch-')); approvalDirectories.push(root);
+  const cwd = join(root, 'workspace'); mkdirSync(cwd);
+  const { service, entry } = fixture('report-agent', true, cwd);
+  const send = vi.fn();
+  service.configure(async () => {
+    renameSync(cwd, join(root, 'old')); mkdirSync(cwd);
+    await currentRemoteExecution()!.verifyFilesBeforeDispatch!();
+    send();
+    return { success: true };
+  }, vi.fn());
+  await expect(service.execute(entry, () => true)).rejects.toMatchObject({ reasonDetail: 'WORKSPACE_UNAVAILABLE' });
+  expect(send).not.toHaveBeenCalled();
+});
+
 it('rejects a changed Agent before starting and rechecks after asynchronous startup preparation', async () => {
   const first = fixture('report-agent', true, '/private/tmp');
   const start = vi.fn(async () => ({ success: true })); first.service.configure(start, vi.fn());
@@ -258,6 +279,7 @@ it('rejects a changed Agent before starting and rechecks after asynchronous star
   const sideEffect = vi.fn();
   next.service.configure(async () => { await new Promise<void>(done => { release = done; }); assertRemoteExecutionPermit(); sideEffect(); return { success: true }; }, vi.fn());
   const running = next.service.execute(next.entry, () => true);
+  await vi.waitFor(() => expect(release).toBeTypeOf('function'));
   next.changeAgent(); release();
   await expect(running).rejects.toThrow('AGENT_VERSION_CONFLICT');
   expect(sideEffect).not.toHaveBeenCalled();
@@ -477,6 +499,10 @@ it('reconciles question receipts without issuing answers and only proves exact p
   const f = fixture(), entry = questionCommand(f);
   const prepared = { ...entry, state: 'prepared' as const };
   f.remote.put('inbox:cmd', prepared);
+  const scoped = { ...prepared, targetId: 'target-A' };
+  await expect(f.service.reconcileQuestion(scoped)).resolves.toBeNull();
+  f.remote.put('inbox:target-A:cmd', scoped);
+  await expect(f.service.reconcileQuestion(scoped)).resolves.toMatchObject({ kind: 'known_not_applied' });
   await expect(f.service.reconcileQuestion(prepared)).resolves.toMatchObject({ kind: 'known_not_applied', reason: 'NEVER_DISPATCHED' });
   await expect(f.service.reconcileQuestion({ ...prepared, command: { ...prepared.command, claimToken: 'wrong' } })).resolves.toBeNull();
   f.remote.put('inbox:cmd', entry);

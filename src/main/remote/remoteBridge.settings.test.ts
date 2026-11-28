@@ -4,11 +4,14 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { REMOTE_PROTOCOL_VERSION, RemoteCapability, RemoteConnectionReason, RemoteConnectionStatus, RemoteSyncStatus } from '../../shared/remote/constants';
+import { REMOTE_PROTOCOL_VERSION, RemoteCapability, RemoteConnectionReason, RemoteConnectionStatus, RemoteHistoryRestore, RemoteSyncStatus } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteReplyCapability, RemoteReplyModelLabelCapability } from '../../shared/remote/reply';
+import { resumeMobileRemoteOnWake } from '../libs/mobileRemoteStartup';
 import { RemoteApiError, RemoteBridge } from './remoteBridge';
+import { disableIntentKey, disableRemoteBeforeInitialization, readRemoteDisableIntent } from './remoteDisableIntent';
 import { collectRemoteDisplayHealth, RemoteDisplayHealthStatus } from './remoteDisplayHealth';
+import { readRemoteStartupPreference } from './remoteStartupPreference';
 import { RemoteStore } from './remoteStore';
 
 const disposables: Array<() => void> = [];
@@ -45,7 +48,7 @@ function fixture(registered = true) {
     runSessionTransaction: <T>(operation: () => T) => store.transaction(operation),
     getOwner: () => owner, getEnvironment: () => RemoteEnvironment.Test, getApiBaseUrl: () => 'https://example.com', request,
     metadata: { name: 'host.local', hostName: 'host.local', instanceLabel: 'default', platform: 'macos', appVersion: '1' },
-    getDefaultWorkspace: undefined as undefined | (() => { path: string; name: string; available?: boolean }),
+    getDefaultWorkspace: undefined as undefined | (() => { path: string; name: string; available?: boolean } | Promise<{ path: string; name: string; available?: boolean }>),
     onStateChange: changed, onAccountChange: accountChanged, prepare: vi.fn(), execute: vi.fn(),
   };
   const bridge: any = new RemoteBridge(deps);
@@ -204,6 +207,150 @@ describe('remote settings persistence', () => {
 });
 
 describe('rollout and automatic workspace', () => {
+  it.each([false, true])('fences registration delayed on local I/O across stop (immediate restart: %s)', async restart => {
+    const { bridge, request, deps } = fixture(false);
+    let entered!: () => void;
+    let finish!: (directory: { path: string; name: string }) => void;
+    const scanning = new Promise<void>(resolve => { entered = resolve; });
+    const oldDirectory = new Promise<{ path: string; name: string }>(resolve => { finish = resolve; });
+    deps.getDefaultWorkspace = vi.fn().mockImplementationOnce(() => { entered(); return oldDirectory; })
+      .mockResolvedValue({ path: '/current', name: 'Current' });
+    const first = bridge.ensureRegistration();
+    await scanning;
+    if (restart) {
+      bridge.stop();
+      bridge.start();
+      await bridge.ensureRegistration();
+    } else {
+      // An unresponsive directory lookup cannot hold restore or app exit open.
+      await bridge.dispose();
+      bridge.start();
+    }
+    finish({ path: '/stale', name: 'Stale' });
+    await expect(first).rejects.toThrow();
+    expect(request.mock.calls.filter(([, url]) => url.endsWith('/devices/register'))).toHaveLength(restart ? 1 : 0);
+    expect(bridge.state().workspaces.some((workspace: { name: string }) => workspace.name === 'Stale')).toBe(false);
+  });
+
+  it('does not activate a registration that returned before a cancelled projection drain', async () => {
+    const { bridge, store } = fixture(false);
+    let entered!: () => void, release!: () => void;
+    const draining = new Promise<void>(resolve => { entered = resolve; });
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    vi.spyOn(store, 'pauseSyncTargetProjection').mockImplementationOnce(() => { entered(); return pending; });
+    const first = bridge.ensureRegistration();
+    await draining;
+    bridge.stop();
+    bridge.start();
+    release();
+    await expect(first).rejects.toThrow();
+    expect(bridge.getSyncTargetId()).toBeNull();
+    expect(bridge.targets.active(firstOwner)).toBeNull();
+    await bridge.ensureRegistration();
+    expect(bridge.targets.active(firstOwner)).not.toBeNull();
+  });
+
+  it('blocks access in memory and marks the disable unsaved until SQLite accepts the write', async () => {
+    const { bridge, store } = fixture();
+    const write = vi.spyOn(store, 'put').mockImplementationOnce(() => { throw new Error('DB busy'); });
+    await expect(bridge.configure({ enabled: false })).rejects.toThrow('DB busy');
+    expect(bridge.state()).toMatchObject({ enabled: false, connected: false, localDisableUnsaved: true });
+    write.mockRestore();
+    const saved = await bridge.configure({ enabled: false });
+    expect(saved.enabled).toBe(false);
+    expect(saved.localDisableUnsaved).toBeUndefined();
+  });
+  it('persists a local disable before secure storage opens without creating a device on a fresh profile', async () => {
+    const { bridge, store, request, deps } = fixture(false);
+    const route = deps.getApiBaseUrl();
+    disableRemoteBeforeInitialization(store, firstOwner, route);
+    expect(readRemoteStartupPreference(store, firstOwner, route)).toBe(false);
+    expect(readRemoteDisableIntent(store, firstOwner, route)).toBeNull();
+    expect(request).not.toHaveBeenCalled();
+    await bridge.configure({ enabled: true });
+    await bridge.ensureRegistration();
+    await bridge.writeSettings();
+    disableRemoteBeforeInitialization(store, firstOwner, route);
+    const key = disableIntentKey(firstOwner, route);
+    const intent = store.get(key);
+    disableRemoteBeforeInitialization(store, firstOwner, route);
+    expect(store.get(key)).toEqual(intent);
+    store.remove(key);
+    expect(readRemoteDisableIntent(store, firstOwner, route)?.targetId).toBe(bridge.getSyncTargetId());
+    expect(readRemoteDisableIntent(store, firstOwner, route + '/other')).toBeNull();
+  });
+  it('keeps a removed workspace unavailable while the directory remains accessible', async () => {
+    const { bridge, deps } = fixture();
+    const root = mkdtempSync(join(tmpdir(), 'remote-revoked-'));
+    disposables.push(() => rmSync(root, { recursive: true }));
+    deps.getDefaultWorkspace = () => ({ path: root, name: 'Revoked' });
+    await bridge.ensureDefaultWorkspace();
+    const [workspace] = bridge.state().workspaces;
+    await bridge.configure({ removeWorkspaceId: workspace.workspaceId });
+    await bridge.ensureDefaultWorkspace();
+    expect(bridge.state().workspaces[0]).toEqual({ ...workspace, available: false });
+    await bridge.configure({ workspace: { name: 'Revoked', path: root } });
+    await bridge.ensureDefaultWorkspace();
+    expect(bridge.state().workspaces[0]).toEqual({ ...workspace, available: true });
+  });
+  it('uses an old-server pending disable saved only under its verified target key', async () => {
+    const { bridge, deps, store, legacyServer } = fixture(false);
+    await bridge.ensureRegistration();
+    await bridge.writeSettings();
+    await bridge.configure({ enabled: false });
+    expect(readRemoteDisableIntent(store, firstOwner, deps.getApiBaseUrl())?.targetId).toBe(bridge.getSyncTargetId());
+    bridge.stop();
+    legacyServer();
+    deps.request.mockClear();
+    const restarted = new RemoteBridge(deps);
+    const runtime = restarted as unknown as { tick(): Promise<void>; schedule(): void };
+    vi.spyOn(runtime, 'schedule').mockImplementation(() => undefined);
+    try {
+      restarted.start();
+      await runtime.tick();
+      expect(settingsPatches(deps.request).map(change => change.remoteEnabled)).toEqual([false]);
+      expect(readRemoteDisableIntent(store, firstOwner, deps.getApiBaseUrl())).toBeNull();
+    } finally { await restarted.dispose(); }
+  });
+  it('keeps explicit startup consent across target registration, ACK, restart and route changes', async () => {
+    const { bridge, deps, store } = fixture(false);
+    const route = deps.getApiBaseUrl();
+    store.put(RemoteHistoryRestore.NamespaceKey, 'restored-installation');
+    expect(readRemoteStartupPreference(store, firstOwner, route)).toBe(false);
+    await bridge.configure({ enabled: true });
+    await bridge.ensureRegistration();
+    await bridge.writeSettings();
+    expect(readRemoteStartupPreference(store, firstOwner, route)).toBe(true);
+    expect(readRemoteStartupPreference(store, firstOwner, route + '/other')).toBe(false);
+    expect(readRemoteStartupPreference(store, { ...firstOwner, scopeKey: 'another' }, route)).toBe(false);
+    await bridge.configure({ enabled: false });
+    await bridge.writeSettings();
+    expect(readRemoteDisableIntent(store, firstOwner, route)).toBeNull();
+    expect(readRemoteStartupPreference(store, firstOwner, route)).toBe(false);
+    const restarted = new RemoteBridge(deps);
+    const runtime = restarted as unknown as { schedule(): void; tick(): Promise<void> };
+    vi.spyOn(runtime, 'schedule').mockImplementation(() => undefined);
+    deps.request.mockClear();
+    try {
+      restarted.start();
+      await runtime.tick();
+      expect(deps.request).not.toHaveBeenCalled();
+    } finally { await restarted.dispose(); }
+  });
+
+  it('reads an older preference only from an unambiguously bound target for this route', async () => {
+    const { bridge, deps, store } = fixture(false);
+    await bridge.ensureRegistration();
+    const route = deps.getApiBaseUrl();
+    const target = bridge.getSyncTargetId();
+    expect(target).toBeTruthy();
+    store.put('settings:10001:personal', { enabled: true });
+    store.put(`settings:${target}:10001:personal`, { enabled: false });
+    expect(readRemoteStartupPreference(store, firstOwner, route)).toBe(false);
+    store.put(`settings:${target}:10001:personal`, { enabled: true });
+    expect(readRemoteStartupPreference(store, firstOwner, route)).toBe(true);
+    expect(readRemoteStartupPreference(store, firstOwner, route + '/other')).toBe(false);
+  });
   it('probes support before registering automatic access', async () => {
     const { bridge, request } = fixture(false);
     await bridge.ensureRegistration();
@@ -219,9 +366,51 @@ describe('rollout and automatic workspace', () => {
     expect(request.mock.calls).toHaveLength(1);
     expect(bridge.suspended).toBe(false);
   });
+  it('boots a pending disable only for its owner and route, without accepting commands or publishing data', async () => {
+    const { bridge, store, request, deps, legacyServer } = fixture(false);
+    legacyServer();
+    store.put('settings:10001:personal', { enabled: true, name: 'Old device', workspaces: [], settingsVersion: '1' });
+    await bridge.configure({ enabled: false });
+    const route = deps.getApiBaseUrl();
+    const intent = readRemoteDisableIntent(store, firstOwner, route);
+    expect(intent).toEqual({ owner: firstOwner, route, targetId: null });
+    expect(readRemoteDisableIntent(store, { ...firstOwner, scopeKey: 'other' }, route)).toBeNull();
+    expect(readRemoteDisableIntent(store, firstOwner, route + '/other')).toBeNull();
+    bridge.stop();
+    const restarted = new RemoteBridge(deps);
+    const runtime = restarted as unknown as { tick(): Promise<void>; schedule(delay: number): void };
+    vi.spyOn(runtime, 'schedule').mockImplementation(() => undefined);
+    try {
+      restarted.start();
+      await runtime.tick();
+      expect(settingsPatches(request).map(body => body.remoteEnabled)).toEqual([false]);
+      expect(request.mock.calls.some(([, pathname]) => /commands|deletions|projections|connections/.test(pathname))).toBe(false);
+      expect(restarted.state().enabled).toBe(false);
+      expect(readRemoteDisableIntent(store, firstOwner, route)).toBeNull();
+    } finally { await restarted.dispose(); }
+  });
+
+  it('recognizes route-bound legacy pending changes and requires the disable to be the last durable control', async () => {
+    const { bridge, store, deps } = fixture(false);
+    store.put('settings:10001:personal', { enabled: true, name: 'Old device', workspaces: [], settingsVersion: '1' });
+    await bridge.configure({ enabled: false });
+    const route = deps.getApiBaseUrl();
+    store.remove(disableIntentKey(firstOwner, route));
+    expect(readRemoteDisableIntent(store, firstOwner, route)).toMatchObject({ owner: firstOwner, route });
+    expect(readRemoteDisableIntent(store, firstOwner, route + '/other')).toBeNull();
+    await bridge.configure({ enabled: true });
+    expect(readRemoteDisableIntent(store, firstOwner, route)).toBeNull();
+  });
+
   it('can still revoke old grants with a persisted disable on a legacy server', async () => {
-    const { bridge, request, legacyServer } = fixture(false); legacyServer();
-    await bridge.configure({ enabled: false }); await bridge.tick();
+    const { bridge, store, request, legacyServer } = fixture(false); legacyServer();
+    store.put('settings:10001:personal', { enabled: true, name: 'Old device', workspaces: [], settingsVersion: '1' });
+    await bridge.configure({ enabled: false });
+    bridge.stop();
+    const startEnabled = vi.fn();
+    resumeMobileRemoteOnWake(true, bridge, startEnabled);
+    expect(startEnabled).not.toHaveBeenCalled();
+    await bridge.tick();
     expect(settingsPatches(request)).toHaveLength(1);
     expect(settingsPatches(request)[0]).toMatchObject({ remoteEnabled: false });
     for (const [, , init] of request.mock.calls) if (init.body) expect(JSON.parse(String(init.body)).capabilities || []).not.toContain(RemoteCapability.SameAccountAccess);
@@ -253,6 +442,20 @@ describe('rollout and automatic workspace', () => {
     expect(advertised).toContain('session.read'); expect(advertised).toContain('session.continue');
     expect(bridge.state().connectionReason).toBe(RemoteConnectionReason.WorkspaceUnavailable);
   });
+  it('checks the saved workspace before registering a restarting desktop', async () => {
+    const { bridge, store, deps, request } = fixture(false);
+    const missing = join(tmpdir(), 'missing-workspace-' + Date.now());
+    store.put('settings:10001:personal', { enabled: true, name: 'Desktop', settingsVersion: '1',
+      workspaces: [{ workspaceId: 'old', path: missing, name: 'Old', available: true }] });
+    deps.getDefaultWorkspace = () => ({ path: missing, name: 'Old', available: false });
+    await bridge.ensureRegistration();
+    const registered = request.mock.calls.find(([, url]) => url.endsWith('/devices/register'));
+    expect(registered).toBeDefined();
+    const capabilities = JSON.parse(String(registered![2].body)).capabilities;
+    expect(capabilities).toContain('session.continue');
+    expect(capabilities).not.toContain(RemoteCapability.CreateSession);
+  });
+
   it('keeps usable historical mappings when the current default directory is unavailable', async () => {
     const { bridge, store, deps } = fixture();
     const old = mkdtempSync(join(tmpdir(), 'remote-workspace-old-'));
@@ -436,6 +639,7 @@ describe('truthful remote connection state', () => {
 
 describe('remote error recovery', () => {
   it('clears a transient REST error only after the failed endpoint recovers, without reconnecting WS', async () => {
+    vi.useFakeTimers();
     vi.stubGlobal('WebSocket', FakeSocket);
     const { bridge, request } = fixture();
     await bridge.connect();
@@ -447,6 +651,7 @@ describe('remote error recovery', () => {
     socket.frame({ type: 'pong' });
     await bridge.api('/devices/desktop/settings');
     expect(bridge.state().errorCode).toBe(502);
+    vi.setSystemTime(bridge.retryAfter);
     await bridge.tick();
     expect(bridge.state()).toMatchObject({ connected: true, error: undefined, errorCode: undefined, connectionReason: RemoteConnectionReason.Connecting });
     expect(socket.close).not.toHaveBeenCalled();

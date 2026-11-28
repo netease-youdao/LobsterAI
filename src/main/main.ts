@@ -35,6 +35,7 @@ import {
   AgentIpcChannel,
   AgentModelSelectionMode,
 } from '../shared/agent/constants';
+import { explicitAgentModelSelection } from '../shared/agent/modelSelection';
 import {
   LogReporterAction,
   LogReporterStoreKey,
@@ -67,6 +68,7 @@ import {
   AuthSessionChangeReason,
   AuthSessionStatus,
 } from '../shared/auth/constants';
+import { BrowserCredentialMcpServer, BrowserCredentialTimeout } from '../shared/browserCredentials/constants';
 import {
   type AgentBrowserCredentialSavePromptRequest,
   AgentBrowserHostMenuAction,
@@ -77,8 +79,11 @@ import {
   type AgentBrowserHostRequest,
   type AgentBrowserHostResponse,
   type AgentBrowserHostSetViewRequest,
+  type AgentBrowserHostState,
   type AgentBrowserHostZoomRequest,
+  AgentBrowserMcpBindingEnv,
   AgentBrowserMcpServerName,
+  AgentBrowserPartition,
   AgentBrowserZoom,
   BrowserDisplayMode,
   BrowserIpc,
@@ -237,7 +242,7 @@ import {
   selectableContextWindows,
   userContextWindowSelection,
 } from '../shared/providers/modelContextWindow';
-import { RemoteCommandKind, RemoteInitializationFailure, RemoteIpc, type RemoteOwner, type RemoteSettingsState } from '../shared/remote/constants';
+import { RemoteCommandKind, RemoteInitializationFailure, RemoteIpc, type RemoteOwner, type RemoteSettingsState, RemoteSyncStatus } from '../shared/remote/constants';
 import {
   ShareDeploymentCandidateSource,
   type ShareDeploymentCreateNodeInput,
@@ -299,7 +304,7 @@ import { registerFeedbackIpc } from './feedback/feedbackIpc';
 import { getLanguage, setLanguage, t } from './i18n';
 import { IMGatewayConfig, IMGatewayManager } from './im';
 import { DshImInboundHandler, parseDshImInboundEvent } from './im/dshImInboundHandler';
-import { assertImInstanceAccess, canManageImPlatform, visibleImStatus } from './im/imConfigOwnership';
+import { assertImConnectivityAccess, assertImInstanceAccess, canManageImPlatform, visibleImStatus } from './im/imConfigOwnership';
 import {
   approvePairingCode,
   listPairingRequests,
@@ -333,6 +338,8 @@ import {
   registerAsrIpcHandlers,
 } from './ipcHandlers/asr';
 import { registerBrowserCredentialHandlers } from './ipcHandlers/browserCredentials/handlers';
+import { registerCoworkHistoryRecoveryHandler } from './ipcHandlers/cowork/historyRecovery';
+import { registerCoworkMemoryHandlers } from './ipcHandlers/cowork/memory';
 import { registerCoworkPermissionHandlers } from './ipcHandlers/cowork/permissions';
 import { registerCoworkMessageEditHandlers } from './ipcHandlers/coworkMessageEdit/handlers';
 import { registerCoworkPinnedHandlers } from './ipcHandlers/coworkPinned';
@@ -380,6 +387,7 @@ import { generateAgentDraft } from './libs/agentDraftGenerator';
 import {
   type CoworkAgentEngine,
   CoworkEngineRouter,
+  CoworkRuntimeLifecycleEvent,
 } from './libs/agentEngine';
 import { prepareMessageEdit } from './libs/agentEngine/prepareMessageEdit';
 import { getRetryableUserMessage } from './libs/agentEngine/prepareUnsentRetry';
@@ -419,6 +427,7 @@ import {
   getAllServerModelMetadata,
   getServerModelMetadata,
   isKnownPackageKimiK3ModelId,
+  listProviderSourceEntries,
   resolveAllEnabledProviderConfigs,
   resolveRawApiConfig,
   type ServerModelMetadataInput,
@@ -445,7 +454,8 @@ import {
   refreshCopilotTokenNow,
   setCopilotTokenState,
 } from './libs/copilotTokenManager';
-import { prepareCoworkSubmission, reserveCoworkInput } from './libs/cowork/coworkSubmissionService';
+import { reserveCoworkInput } from './libs/cowork/coworkSubmissionService';
+import { historyRecoveryToken } from './libs/cowork/historyRecovery';
 import { CoworkImageOriginalStore } from './libs/coworkImageOriginalStore';
 import { normalizeCoworkSystemPrompt } from './libs/coworkSystemPrompt';
 import {
@@ -466,6 +476,7 @@ import {
   type CoworkWorkingDirectoryProblem,
   getDefaultCoworkProjectDirectory,
 } from './libs/coworkWorkingDirectory';
+import { hasUnrestoredRemoteSidecars } from './libs/dataMigration/archiveWhitelist';
 import { performPendingDataMigrationRestoreSync } from './libs/dataMigration/dataMigrationService';
 import { DesktopNotificationManager } from './libs/desktopNotificationManager';
 import { clearLegacyDevelopmentServerHttpCache } from './libs/developmentHttpCache';
@@ -483,12 +494,13 @@ import {
   type DshCompatEngineStatus,
   runPreBootLegacyOpenClawMigration,
 } from './libs/dsh/dshBootstrap';
+import { createDshBrowserCredentialProvider } from './libs/dsh/dshBrowserCredentialTool';
 import { createDshDecisionToolProvider } from './libs/dsh/dshDecisionTool';
 import { createDshHtmlRenderProvider } from './libs/dsh/dshHtmlRenderTool';
 import { buildDshImChannelInstances } from './libs/dsh/dshImConfigTranslator';
 import { createDshMediaGenerationProvider } from './libs/dsh/dshMediaGenerationTool';
 import { resolveEffectiveDshReasoningEffort } from './libs/dsh/dshModelSelection';
-import type { LobsterMcpServerRecord, LobsterProviderConfig } from './libs/dsh/dshProviderSync';
+import { type LobsterMcpServerRecord, type LobsterProviderConfig, usesLobsterPlanAuth } from './libs/dsh/dshProviderSync';
 import { createDshRemoteAgentSettingsProvider } from './libs/dsh/dshRemoteAgentSettingsTool';
 import { createDshSkillInstallProvider } from './libs/dsh/dshSkillInstallTool';
 import { DshUsageTelemetry } from './libs/dshUsageTelemetry';
@@ -581,9 +593,9 @@ import {
 } from './libs/mediaTaskStore';
 import { MediaUsageAnalytics } from './libs/mediaUsageAnalytics';
 import { MediaUsageStore } from './libs/mediaUsageStore';
-import { MobileRemoteAccountFence } from './libs/mobileRemoteAccountFence';
+import { MobileRemoteAccountFence, waitForCoworkAccount } from './libs/mobileRemoteAccountFence';
 import { buildMobileRemoteBridge } from './libs/mobileRemoteControl';
-import { mobileRemoteStartupEnabled } from './libs/mobileRemoteStartup';
+import { resumeMobileRemoteOnWake } from './libs/mobileRemoteStartup';
 import {
   getModelAuthProxyPort,
   getModelAuthProxyTraceStats,
@@ -706,21 +718,6 @@ import {
   summarizeMediaGenerationParamsForLog,
 } from './mediaGenerationReferences';
 import { MediaRunAccountScopes, MediaRunLifecycle } from './mediaRunAccountScopes';
-import {
-  createManagedMemoryEntry,
-  type CreateMemoryEntryOptions,
-  deleteManagedMemoryEntries,
-  deleteManagedMemoryEntry,
-  type DeleteMemoryEntriesOptions,
-  type DeleteMemoryEntryOptions,
-  getManagedMemoryStats,
-  listManagedMemoryEntries,
-  type ListMemoryEntriesOptions,
-  readManagedMemoryRaw,
-  updateManagedMemoryEntry,
-  type UpdateMemoryEntryOptions,
-  writeManagedMemoryRaw,
-} from './memory/memoryManagementService';
 import { MAIN_OFFICE_FORMATS } from './office/formats';
 import { OfficeEditing } from './office/officeEditing';
 import { OpenClawSessionIpc } from './openclawSession/constants';
@@ -737,14 +734,17 @@ import { payloadHash, sameOwner } from './remote/canonical';
 import { captureDesktopInput, desktopInputCaptureEnabled } from './remote/desktopInputMetadata';
 import { RemoteAccountTransition } from './remote/remoteAccountTransition';
 import { RemoteBridge } from './remote/remoteBridge';
+import { disableRemoteBeforeInitialization, readRemoteDisableIntent } from './remote/remoteDisableIntent';
 import { RemoteInitializationError, RemoteInitializationRecovery } from './remote/remoteInitialization';
 import { RemoteLocalGc } from './remote/remoteLocalGc';
 import { remoteNetworkBinaryDownload } from './remote/remoteNetworkProtocol';
 import { remoteNetworkTransport } from './remote/remoteNetworkTransport';
 import { remotePerformance, RemotePerformanceStage } from './remote/remotePerformanceLog';
+import { normalizePublicationRoute } from './remote/remotePublicationOrigins';
 import { stopOwnedSessionWithRecovery } from './remote/remoteQuarantineRecovery';
 import { PREVENT_SLEEP_STORE_KEY, RemoteSettingsController } from './remote/remoteSettingsController';
 import { logSettingsOpenFromRenderer } from './remote/remoteSettingsOpenLog';
+import { readRemoteStartupPreference } from './remote/remoteStartupPreference';
 import { remoteLogMessage } from './remote/remoteSyncLog';
 import { initializeRemoteTelemetry } from './remote/remoteTelemetryRuntime';
 import { assertRemoteExecutionPermit,currentRemoteExecution, SessionCommandService } from './remote/sessionCommandService';
@@ -2125,6 +2125,7 @@ configureUserDataPath();
 let startupDataMigrationRestoreResult: DataMigrationLastRestoreResult | null = null;
 try {
   startupDataMigrationRestoreResult = performPendingDataMigrationRestoreSync({
+    appDataPath: app.getPath('appData'), safeStorage,
     userDataPath: app.getPath('userData'),
     rollbackRootPath: path.join(app.getPath('appData'), `${APP_NAME}-migration-rollbacks`),
     defaultWorkingDirectory: getDefaultCoworkProjectDirectory(),
@@ -2272,7 +2273,7 @@ process.on('exit', code => {
 let store: SqliteStore | null = null;
 let coworkStore: CoworkStore | null = null;
 let resolveVirtualModelPresetForSession:
-  | ((sessionId: string, presetId: ModelPresetId) => Promise<string | null>)
+  | ((sessionId: string, presetId: ModelPresetId, persistBinding?: boolean | (() => void)) => Promise<string | null>)
   | null = null;
 let resolveVirtualModelPresetForSync:
   | ((presetId: ModelPresetId) => Promise<string | null>)
@@ -2370,6 +2371,11 @@ const getDshBootstrap = (): DshBootstrap => {
     dshBootstrap = new DshBootstrap({
       toolProviders: [
         createDshRemoteAgentSettingsProvider(),
+        createDshBrowserCredentialProvider({
+          session: id => canViewCoworkSession(id) ? getCoworkStore().getSession(id, 0) : null,
+          turnSignal: id => dshBootstrap?.runtimeAdapter.getActiveTurnSignal(id),
+          execute: (request, sessionId) => getAgentBrowserHost().handleToolRequest(request, sessionId),
+        }),
         neteaseMailDesktop.host,
         createDshMediaGenerationProvider(
           request => getMcpRuntime().executeMediaGeneration(request),
@@ -2420,15 +2426,18 @@ const getDshBootstrap = (): DshBootstrap => {
       db: getStore().getDatabase(),
       skillsDir: path.join(userDataDir, 'SKILLs'),
       coworkStore: {
+        runSessionTransaction: operation => storeInstance.runSessionTransaction(operation),
         remote: storeInstance.remote,
         remoteCreationOwner: () => storeInstance.remoteCreationOwner(),
+        desktopStopRoute: getServerApiBaseUrl,
         agentOwnership: storeInstance.agentOwnership,
         messageEdits: storeInstance.messageEdits,
         messageVersions: storeInstance.messageVersions,
         getSession: (sessionId, messageLimit) => storeInstance.getSession(sessionId, messageLimit),
         getLatestUserMessage: sessionId => storeInstance.getLatestUserMessage(sessionId),
+        getTranscriptPageRows: storeInstance.getTranscriptPageRows.bind(storeInstance),
         getMessage: (sessionId, messageId) => storeInstance.getMessage(sessionId, messageId),
-        addMessage: (sessionId, message) => storeInstance.addMessage(sessionId, message),
+        addMessage: (sessionId, message, timestamp) => storeInstance.addMessage(sessionId, message, timestamp),
         updateMessageContent: (sessionId, messageId, content, metadata) => {
           storeInstance.updateMessage(sessionId, messageId, { content, ...(metadata ? { metadata } : {}) });
         },
@@ -2460,13 +2469,12 @@ const getDshBootstrap = (): DshBootstrap => {
       },
       getDefaultCwd: (agentId?: string) => resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
       getMemoryEnabled: () => storeInstance.getConfig().memoryEnabled !== false,
-      resolveModelSelection: async (sessionId, override, thinkingLevelOverride) => {
+      resolveModelSelection: async (sessionId, override, thinkingLevelOverride, persistPresetBinding, clearStoredModel) => {
         const session = storeInstance.getSession(sessionId, 0);
         const agent = session?.agentId ? storeInstance.getAgent(session.agentId) : undefined;
-        const sessionModel = session?.modelOverride;
-        const agentModel = agent && agent.modelSelectionMode !== AgentModelSelectionMode.Inherit
-          ? agent.model
-          : undefined;
+        const sessionModel = clearStoredModel ? undefined : session?.modelOverride;
+        const explicit = explicitAgentModelSelection(agent);
+        const agentModel = explicit?.model;
         const ref = override?.trim() || sessionModel?.trim() || agentModel?.trim() || resolveDefaultAgentModelRef();
         const normalized = normalizeOpenClawModelRef(ref);
         const parsed = parsePrimaryModelRef(normalized);
@@ -2487,7 +2495,7 @@ const getDshBootstrap = (): DshBootstrap => {
         }
         if (!selection) return null;
 
-        let effectivePresetId: ModelPresetId | undefined = session?.modelPresetId ?? undefined;
+        let effectivePresetId: ModelPresetId | undefined = clearStoredModel ? undefined : session?.modelPresetId ?? undefined;
 
         // Resolve virtual LobsterAI Plan presets (yd-fast / yd-ultra) to their
         // concrete backing model via `/api/models/<id>/resolve`, matching
@@ -2499,7 +2507,7 @@ const getDshBootstrap = (): DshBootstrap => {
             effectivePresetId = presetId;
             if (resolveVirtualModelPresetForSession) {
               try {
-                const resolvedModelId = await resolveVirtualModelPresetForSession(sessionId, presetId);
+                const resolvedModelId = await resolveVirtualModelPresetForSession(sessionId, presetId, persistPresetBinding);
                 if (resolvedModelId) {
                   selection = { provider: OpenClawProviderId.LobsteraiServer, model: resolvedModelId };
                 }
@@ -2516,8 +2524,8 @@ const getDshBootstrap = (): DshBootstrap => {
         const normalizedAgentRef = agentModel?.trim() ? normalizeOpenClawModelRef(agentModel.trim()) : '';
         const inheritAgentThinkingLevel = !override?.trim()
           && (!sessionModel?.trim() || !normalizedAgentRef || normalized === normalizedAgentRef);
-        const effectiveAgentThinkingLevel = agent && agent.modelSelectionMode !== AgentModelSelectionMode.Inherit
-          ? agent.thinkingLevel
+        const effectiveAgentThinkingLevel = explicit
+          ? explicit.thinkingLevel
           : storeInstance.getAgent(AgentId.Main)?.thinkingLevel;
         const reasoningEffort = resolveEffectiveDshReasoningEffort({
           providerId: selection.provider,
@@ -2591,6 +2599,10 @@ const getOpenClawLoopbackState = (): OpenClawLoopbackState => {
   return openClawLoopbackState;
 };
 
+let browserBridgeGeneration = crypto.randomUUID();
+const currentBrowserBridgeBinding = (): string => `${browserBridgeGeneration}:${getBrowserWebAccessConfig().displayMode}`;
+const getBrowserAccountScope = (): string => payloadHash([normalizePublicationRoute(getServerApiBaseUrl()), getCoworkStore().remoteCreationOwner()]);
+
 const getBrowserCredentialService = (): BrowserCredentialService => {
   if (!browserCredentialService) {
     browserCredentialService = new BrowserCredentialService(
@@ -2598,6 +2610,7 @@ const getBrowserCredentialService = (): BrowserCredentialService => {
       safeStorage,
       process.platform,
       getStore(),
+      getBrowserAccountScope(),
     );
   }
   return browserCredentialService;
@@ -2620,6 +2633,7 @@ const getBrowserCredentialApprovalService = (): BrowserCredentialApprovalService
 const getAgentBrowserHost = (): AgentBrowserHost => {
   if (!agentBrowserHost) {
     agentBrowserHost = new AgentBrowserHost({
+      partition: `${AgentBrowserPartition.Default}-${getBrowserAccountScope()}`,
       getMainWindow: () => mainWindow,
       getBrowserConfig: () => getStore().get<AppConfigSettings>('app_config')?.browserWebAccess,
       useSystemProxy: () => getUseSystemProxyFromConfig(getStore().get<AppConfigSettings>('app_config')),
@@ -2801,8 +2815,13 @@ type CoworkEngineAdmission = {
 const ensureOpenClawRunningForCowork = async (
   admission: CoworkEngineAdmission = {},
 ): Promise<DshCompatEngineStatus> => {
-  await remoteAccountTransition.wait();
-  await waitForPendingTokenRefresh();
+  await waitForCoworkAccount(remoteAccountTransition, () => {
+    const model = admission.taskModelRef?.trim() || resolveDefaultAgentModelRef();
+    const provider = parsePrimaryModelRef(model)?.providerId;
+    if (!provider) return isLobsteraiServerModelRef(model);
+    const entry = listProviderSourceEntries().find(item => canonicalizeDshProviderId(item.providerName) === canonicalizeDshProviderId(provider));
+    return usesLobsterPlanAuth(provider, entry?.authType);
+  }, waitForPendingTokenRefresh);
   const bootstrap = getDshBootstrap();
   if (admission.queueDuringReconnect && bootstrap.canQueueTurnDuringReconnect()) {
     return bootstrap.getEngineStatus();
@@ -3080,9 +3099,10 @@ const syncOpenClawConfig = async (options: {
             name: AgentBrowserMcpServerName,
             enabled: true,
             transportType: "stdio",
+            requestTimeoutMs: BrowserCredentialTimeout.McpRequest,
             command: browserLaunch.command,
-            args: browserLaunch.args,
-            env: browserLaunch.env,
+            args: [...browserLaunch.args, BrowserCredentialMcpServer.WithoutCredentialsArgument],
+            env: { ...browserLaunch.env, [AgentBrowserMcpBindingEnv]: currentBrowserBridgeBinding() },
           });
         }
       }
@@ -3447,13 +3467,11 @@ const bindCoworkRuntimeForwarder = (): void => {
       coworkRuntimePermissionIds.add(state.requestId);
     }
     if (!canViewCoworkSession(sessionId)) return;
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (win.isDestroyed()) continue;
-      try {
-        win.webContents.send(CoworkIpcChannel.StreamPermissionState, { sessionId, state });
-      } catch (error) {
-        console.warn('[CoworkApproval] Failed to forward approval state:', error);
-      }
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return;
+    try {
+      mainWindow.webContents.send(CoworkIpcChannel.StreamPermissionState, { sessionId, state });
+    } catch (error) {
+      console.warn('[CoworkApproval] Failed to forward approval state:', error);
     }
   });
 
@@ -3682,11 +3700,14 @@ const getMcpRuntime = (): McpRuntime => {
 const startAskUserServer = async (): Promise<void> => {
   const runtime = getMcpRuntime();
   await runtime.startAskUserServer();
-  runtime.setBrowserToolHandler(request => (
-    getBrowserWebAccessConfig().displayMode === BrowserDisplayMode.External
-      ? getExternalBrowserHost()
-      : getAgentBrowserHost()
-  ).handleToolRequest(request));
+  runtime.setBrowserToolHandler(request => {
+    if (request.desktopBinding !== undefined && request.desktopBinding !== currentBrowserBridgeBinding()) {
+      throw new Error(t('authAccountChanged'));
+    }
+    const browser = getBrowserWebAccessConfig().displayMode === BrowserDisplayMode.External
+      ? getExternalBrowserHost() : getAgentBrowserHost();
+    return browser.handleToolRequest(request);
+  });
   // Clean up any stale legacy web-search bridge file left behind by older installs.
   try {
     fs.rmSync(path.join(app.getPath('userData'), 'web-search-bridge.json'), { force: true });
@@ -4907,13 +4928,15 @@ if (!gotTheLock) {
       const browserHostConfigChanged = hasBrowserHostConfigChanged(previousAppConfig, nextAppConfig);
       if (browserHostConfigChanged || previousAppConfig?.useSystemProxy !== nextAppConfig?.useSystemProxy) {
         agentBrowserHost?.refreshConfig();
+        if (browserHostConfigChanged && dshBootstrap?.hostManager.isReady()) {
+          void dshBootstrap.syncMcpServersOnly('browser-display-mode-changed');
+        }
         if (externalBrowserHost && getBrowserWebAccessConfig().displayMode !== BrowserDisplayMode.External) {
           await externalBrowserHost.dispose().catch(error => {
             console.warn('[ExternalBrowserHost] Could not close after changing browser mode:', error);
           });
         }
       }
-      refreshEndpointsTestMode(getStore());
       const proxyChanged = previousAppConfig?.useSystemProxy !== nextAppConfig?.useSystemProxy;
       if (proxyChanged && getDshBootstrap().getEngineStatus().phase === 'running') {
         console.log('[DSH] Deferred app_config sync to the system proxy watcher.');
@@ -5057,7 +5080,7 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(AppSettingsIpc.GetPreventSleep, () => {
-    const enabled = remoteSettingsController?.state().keepAwakeEnabled ?? false;
+    const enabled = remoteSettingsController?.state().keepAwakeEnabled ?? getStore().get<boolean>(PREVENT_SLEEP_STORE_KEY) ?? false;
     return { enabled };
   });
 
@@ -5066,8 +5089,11 @@ if (!gotTheLock) {
       return { success: false, error: 'Invalid parameter: enabled must be boolean' };
     }
     try {
-      if (!remoteSettingsController) throw new Error('Remote settings are not initialized');
-      if (!getCurrentRemoteOwner()) throw new Error('Sign in before configuring remote access');
+      if (!remoteSettingsController) {
+        getStore().set(PREVENT_SLEEP_STORE_KEY, enabled);
+        setPreventSleepBlockerEnabled(enabled);
+        return { success: true };
+      }
       const state = remoteSettingsController.setKeepAwake(enabled);
       return { success: !state.keepAwakeError, error: state.keepAwakeError };
     } catch (error) {
@@ -5621,7 +5647,8 @@ if (!gotTheLock) {
   // Remote transport must wait for startup recovery, provider setup and config synchronization.
   let remoteStartupReady = false;
   // Read persisted initialization intent only while initializing, never from a settings/diagnostic read.
-  let remoteInitializationIntent: { key: string; enabled: boolean } | null = null;
+  let unsavedRemoteDisableKey: string | null = null;
+  let remoteInitializationIntent: { key: string; enabled: boolean; revoke: boolean } | null = null;
   let remoteDisplayOwner: RemoteOwner | null = null;
   let remoteDisplayKeepAwake: boolean | undefined;
   const remoteIntentKey = (): string => JSON.stringify([remoteDisplayOwner, getServerApiBaseUrl()]);
@@ -5646,14 +5673,16 @@ if (!gotTheLock) {
   let disposeRemoteSecurity: (() => void) | undefined;
   const refreshRemoteIntent = (): boolean => {
     const owner = getCurrentRemoteOwner();
-    remoteInitializationIntent = { key: remoteIntentKey(), enabled: false };
+    remoteInitializationIntent = { key: remoteIntentKey(), enabled: false, revoke: false };
+    if (unsavedRemoteDisableKey === remoteIntentKey()) return false;
     try {
-      const saved = owner ? getCoworkStore().remote.get<unknown>(`settings:${owner.userId}:${owner.scopeKey}`) : null;
-      remoteInitializationIntent.enabled = mobileRemoteStartupEnabled(owner, saved);
+      remoteInitializationIntent.revoke = !!readRemoteDisableIntent(getCoworkStore().remote, owner, getServerApiBaseUrl());
+      remoteInitializationIntent.enabled = !remoteInitializationIntent.revoke && readRemoteStartupPreference(getCoworkStore().remote, owner, getServerApiBaseUrl());
     } catch { /* An unreadable preference does not authorize automatic startup. */ }
-    return remoteInitializationIntent.enabled;
+    return remoteInitializationIntent.enabled || remoteInitializationIntent.revoke;
   };
   const initializeRemoteBridgeOnce = (): RemoteBridge => {
+    if (unsavedRemoteDisableKey === remoteIntentKey() || hasUnrestoredRemoteSidecars(app.getPath('userData'))) throw new RemoteInitializationError(RemoteInitializationFailure.LocalStorageUnavailable);
     refreshRemoteIntent();
     if (!accountRuntimeReady || !getCurrentRemoteOwner()) throw new RemoteInitializationError(RemoteInitializationFailure.DependencyUnavailable);
     return remotePerformance.sync(RemotePerformanceStage.RemoteInitialize, () => remoteBridge = buildMobileRemoteBridge({
@@ -5673,7 +5702,8 @@ if (!gotTheLock) {
   };
   const remoteInitialization = new RemoteInitializationRecovery({
     initialize: initializeRemoteBridgeOnce,
-    canRetry: () => Boolean(getCurrentRemoteOwner()) && readRemoteState().enabled,
+    canRetry: () => Boolean(getCurrentRemoteOwner()) && (readRemoteState().enabled
+      || (remoteInitializationIntent?.key === remoteIntentKey() && remoteInitializationIntent.revoke)),
     changed: () => remoteSettingsController?.notify(),
     report: (failure, attempt) => {
       const fields = { event: 'desktop.remote_initialization', result: failure ? 'failed' : 'success',
@@ -5707,7 +5737,8 @@ if (!gotTheLock) {
         if (sameOwner(owner, state.owner)) return { ...state, accountEpoch: getRemoteAccountEpoch() };
       }
     } catch { /* A failed optional bridge must still expose a stable settings response. */ }
-    const enabled = Boolean(owner) && remoteInitializationIntent?.key === remoteIntentKey() && remoteInitializationIntent.enabled;
+    const unsaved = unsavedRemoteDisableKey === remoteIntentKey();
+    const enabled = !unsaved && Boolean(owner) && remoteInitializationIntent?.key === remoteIntentKey() && remoteInitializationIntent.enabled;
     const failure = owner ? remoteInitialization.failure : undefined;
     const failureMessages = {
       [RemoteInitializationFailure.SecureStorageUnavailable]: 'remoteSecureStorageUnavailable',
@@ -5717,11 +5748,24 @@ if (!gotTheLock) {
       [RemoteInitializationFailure.DependencyUnavailable]: 'remoteInitializationUnavailable',
     };
     return { accountEpoch: getRemoteAccountEpoch(), enabled, connected: false, name: os.hostname(), hostName: os.hostname(),
-      owner, workspaces: [], accessRequests: [], initializationFailure: failure,
+      owner, workspaces: [], accessRequests: [], initializationFailure: failure, ...(unsaved ? { localDisableUnsaved: true } : {}),
+      ...(remoteInitializationIntent?.key === remoteIntentKey() && remoteInitializationIntent.revoke ? { settingsSyncStatus: RemoteSyncStatus.Pending } : {}),
       ...(failure ? { deviceConnectionManagementSupported: false, error: t(failureMessages[failure]) } : {}) };
   };
   registerRemoteHandlers({ sender: () => mainWindow?.webContents, owner: getCurrentRemoteOwner, epoch: getRemoteAccountEpoch,
-    state: readRemoteState, controller: () => remoteSettingsController, bridge: initializeRemoteBridge, retryAccount: () => mobileAccountFence.retry() });
+    state: readRemoteState, sampleDisplay: () => remoteBridge?.requestDisplaySnapshot(),
+    disable: async () => {
+      if (remoteBridge && accountRuntimeReady) {
+        await remoteBridge.configure({ enabled: false });
+        return;
+      }
+      const owner = getCurrentRemoteOwner();
+      if (!owner) throw new Error('Account changed');
+      unsavedRemoteDisableKey = remoteIntentKey();
+      disableRemoteBeforeInitialization(getCoworkStore().remote, owner, getServerApiBaseUrl());
+      unsavedRemoteDisableKey = null;
+      if (refreshRemoteIntent()) startRemoteForCurrentAccount();
+    }, controller: () => remoteSettingsController, bridge: initializeRemoteBridge, retryAccount: () => mobileAccountFence.retry() });
   const initializeSessionExecutionCore = (): void => {
     // Store-backed services and listeners must wait for initApp's database initialization.
     getCoworkStore().remoteCreationOwner = getCurrentRemoteOwner;
@@ -5739,9 +5783,12 @@ if (!gotTheLock) {
         recoveryTarget: getServerApiBaseUrl,
         canRecover: () => !isQuitting && !isDataMigrationRestoreInProgress && remoteCredentialsAllowed && getDshBootstrap().isReadyForTurns() });
     remoteSessionCommands.configure(submitStart, submitContinue);
+    getCoworkEngineRouter().on(CoworkRuntimeLifecycleEvent.GatewayReady, () => remoteBridge?.runtimeCapabilitiesChanged());
     getDshBootstrap().hostManager.on('connectionChange', () => {
+      remoteBridge?.runtimeCapabilitiesChanged();
       if (getDshBootstrap().hostManager.isReady()) {
         void getCoworkEngineRouter().probeRemoteDecisions().then(() => {
+          remoteBridge?.runtimeCapabilitiesChanged();
           if (getDshBootstrap().isReadyForTurns()) {
             remoteStartupReady = true;
             startRemoteForCurrentAccount();
@@ -5788,11 +5835,27 @@ if (!gotTheLock) {
     let route = getServerApiBaseUrl();
     remoteDisplayOwner = actor;
     const key = 'remote_account_execution_fence';
-    const fence = () => {
+    let resumeHost = false;
+    let resumeScheduler = false;
+    const fence = (preserveCompanionLogin = false) => {
+      browserBridgeGeneration = crypto.randomUUID();
+      desktopCompanionManager?.resetForAccountChange(preserveCompanionLogin);
+      browserCredentialApprovalService?.clearAllGrants();
+      browserCredentialService = null;
+      if (agentBrowserHost) {
+        const previous = agentBrowserHost;
+        agentBrowserHost = null;
+        void previous.dispose().catch(error => console.warn('[AgentBrowserHost] Failed to flush previous account', error));
+        const state: AgentBrowserHostState = { tabs: [], visible: false, updatedAt: Date.now() };
+        for (const window of BrowserWindow.getAllWindows()) {
+          if (!window.isDestroyed()) window.webContents.send(BrowserIpc.HostState, { state });
+        }
+      }
       remoteCredentialsAllowed = false;
       accountRuntimeReady = false;
       const identity = payloadHash([actor, route]);
-      const resume = Boolean(dshBootstrap?.hostManager.hasLiveHost() || bootstrapEngineFlight.getInFlight() || remoteStartupReady);
+      resumeHost ||= Boolean(dshBootstrap?.hostManager.hasLiveHost() || bootstrapEngineFlight.getInFlight() || dshBootstrap?.isReadyForTurns());
+      resumeScheduler ||= dshBootstrap?.scheduler.isRunning() === true;
       // The transition is queued synchronously by the critical SQLite listener.
       mobileAccountFence.change(async current => {
         getStore().set(key, { phase: 'pending', identity });
@@ -5802,24 +5865,30 @@ if (!gotTheLock) {
           bootstrap.runtimeAdapter.stopAllSessions();
           await bootstrapEngineFlight.getInFlight()?.catch((): void => undefined);
           await bootstrap.hostManager.stop();
+          bootstrap.hostManager.clearAccountReplayState();
         }
         if (!current() || isQuitting) return;
         remoteCredentialsAllowed = true;
         try {
-          if (bootstrap && resume && !isDataMigrationRestoreInProgress) {
+          if (bootstrap && resumeHost && !isDataMigrationRestoreInProgress) {
             await bootstrapOpenClawEngine({ reason: 'remote-account-change' });
             if (!current()) return;
             const result = await bootstrap.runInitialConfigSync(
               () => syncOpenClawConfig({ reason: 'remote-account-change' }), { force: true });
             if (!current()) return;
             if (!result) throw new Error('Account configuration unavailable');
-            bootstrap.scheduler.start();
+            if (resumeScheduler) bootstrap.scheduler.start();
+            else bootstrap.scheduler.stop();
           }
           getStore().set(key, { phase: 'ready', identity });
           accountRuntimeReady = true;
-          remoteBridge?.accountChanged();
-          startRemoteForCurrentAccount();
-          remoteSettingsController?.notify();
+          resumeHost = false;
+          resumeScheduler = false;
+          try {
+            remoteBridge?.accountChanged();
+            startRemoteForCurrentAccount();
+            remoteSettingsController?.notify();
+          } catch (error) { console.warn('[RemoteAccount] Remote control startup deferred', error); }
         } catch (error) {
           if (current()) remoteCredentialsAllowed = false;
           throw error;
@@ -5831,19 +5900,26 @@ if (!gotTheLock) {
     else getStore().set(key, { phase: 'ready', identity: payloadHash([actor, route]) });
     for (const setting of ['auth_tokens', LogReporterStoreKey.AuthUser, 'enterprise_account_context', 'app_config', remoteScopePendingKey]) {
       getStore().onCriticalChange(setting, () => {
+        if (setting === 'app_config') refreshEndpointsTestMode(getStore());
         const next = getCurrentRemoteOwner();
         const nextRoute = getServerApiBaseUrl();
         if ((actor === null && next === null || sameOwner(actor, next)) && nextRoute === route) return;
         const before = actor;
+        const preserveCompanionLogin = !before && !!next && nextRoute === route;
         actor = next;
         route = nextRoute;
         remoteDisplayOwner = next;
         ownershipAccountEpoch++;
-        fence();
+        fence(preserveCompanionLogin);
         captureRemoteRouteContext();
         authSessionManager.invalidateContext();
         const refresh = [
           revalidateArtifactPreviews,
+          () => {
+            for (const window of BrowserWindow.getAllWindows()) artifactFileWatcher.releaseOwner(window.webContents);
+            officeEditing.accountChanged();
+            wordPanel.accountChanged();
+          },
           () => remoteSessionCommands?.accountChanged(before, next),
           () => remoteBridge?.accountChanged(),
           () => remoteSettingsController?.restoreKeepAwake(),
@@ -5895,8 +5971,8 @@ if (!gotTheLock) {
         isKeepAwakeActive: () => preventSleepBlockerId !== null && powerSaveBlocker.isStarted(preventSleepBlockerId),
         publish: state => {
           remoteTelemetryRuntime?.refresh(state);
-          for (const window of BrowserWindow.getAllWindows()) {
-            if (!window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send(RemoteIpc.Changed, state);
+          if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+            mainWindow.webContents.send(RemoteIpc.Changed, state);
           }
         },
       });
@@ -5982,12 +6058,14 @@ if (!gotTheLock) {
     },
   });
 
-  resolveVirtualModelPresetForSession = async (sessionId, presetId) => {
+  resolveVirtualModelPresetForSession = async (sessionId, presetId, persistBinding = true) => {
     const resolved = await modelPresetClient.resolve(sessionId, presetId, false);
     const modelId = resolved.modelId?.trim();
     if (!modelId || parseModelPresetModelId(modelId)) {
       return null;
     }
+    if (!persistBinding) return modelId;
+    if (typeof persistBinding === 'function') persistBinding();
     const modelRef = `${OpenClawProviderId.LobsteraiServer}/${modelId}`;
     try {
       getCoworkStore().updateSession(
@@ -7810,11 +7888,20 @@ if (!gotTheLock) {
   const mediaDownloads = new MediaDownloadCoordinator<PersistGeneratedImageAssetsResult | null>();
   const imageEditing = new ImageEditingService({
     directory: path.join(app.getPath('userData'), 'image-editing'),
+    captureFile: captureLibraryFileAccess,
+    captureSession: sessionId => {
+      const current = captureCoworkPermissionAccount();
+      const check = () => {
+        if (!current() || !canViewCoworkSession(sessionId)) throw new Error(t('authAccountChanged'));
+      };
+      check();
+      return check;
+    },
     getMessage: (sessionId, messageId) => getCoworkStore().getMessage(sessionId, messageId),
     saveMessageMetadata: (sessionId, messageId, metadata) => {
       getCoworkStore().updateMessage(sessionId, messageId, { metadata });
     },
-    getCwd: sessionId => getCoworkStore().getSession(sessionId)?.cwd,
+    getCwd: sessionId => canViewCoworkSession(sessionId) ? getCoworkStore().getSession(sessionId, 0)?.cwd : undefined,
     get: key => getStore().get(key), set: (key, value) => getStore().set(key, value),
     changed: version => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(ImageEditingIpc.Changed, version);
@@ -8776,7 +8863,7 @@ if (!gotTheLock) {
   const modelContextWindows = registerModelContextWindowIpc({
     ipcMain, getStore, getSessions: getCoworkStore, getRuntime: getCoworkEngineRouter,
     assertSessionAccess: sessionId => getCoworkStore().remote.assertActor(sessionId, currentRemoteExecution()?.owner ?? getCurrentRemoteOwner()),
-    patchSession: (sessionId, patch) => remoteSessionCommands!.patchConfiguration(sessionId, patch),
+    patchSession: (sessionId, patch, projection) => remoteSessionCommands!.patchConfiguration(sessionId, patch, projection),
     isAccountCurrent: () => {
       const epoch = getRemoteAccountEpoch();
       return () => epoch === getRemoteAccountEpoch();
@@ -8797,7 +8884,7 @@ if (!gotTheLock) {
     contextWindowOwnerKey: getContextWindowOwnerKey,
     getRuntime: getCoworkEngineRouter,
     assertSessionAccess: sessionId => getCoworkStore().remote.assertActor(sessionId, currentRemoteExecution()?.owner ?? getCurrentRemoteOwner()),
-    patchSession: (sessionId, patch) => remoteSessionCommands!.patchConfiguration(sessionId, patch),
+    patchSession: (sessionId, patch, projection) => remoteSessionCommands!.patchConfiguration(sessionId, patch, projection),
     ownerAccountKey: () => getCurrentMediaAccountScope()?.ownerAccountKey ?? null,
     ensureModelsReady: () => loadAvailableServerModels({ reason: 'chat-model-preset', awaitConfigSync: true }),
     onSelectionCommitted: sessionId => { remoteSessionCommands!.recordCurrentInputModel(sessionId); },
@@ -8888,11 +8975,13 @@ if (!gotTheLock) {
   ipcMain.handle(HtmlShareIpc.GetByHtmlFile, async (_event, input: unknown) => {
     try {
       const options = sanitizeGetByHtmlFileInput(input);
+      captureLibraryFileAccess(options.filePath);
+      const { scopedFetch } = capturePublishingRequest();
       const clientSourceKey = buildHtmlShareClientSourceKey(options.filePath);
       return await getHtmlShareBySource(
         getServerApiBaseUrl(),
         getHtmlSharePublicBaseUrl(),
-        fetchWithAuth,
+        scopedFetch,
         HtmlShareSourceType.HtmlFile,
         clientSourceKey,
       );
@@ -9010,11 +9099,14 @@ if (!gotTheLock) {
   ipcMain.handle(HtmlShareIpc.GetByArtifactFile, async (_event, input: unknown) => {
     try {
       const options = sanitizeGetByArtifactFileInput(input);
+      if (options.filePath) captureLibraryFileAccess(options.filePath);
+      if (options.sessionId && !canViewCoworkSession(options.sessionId)) throw new Error(t('authAccountChanged'));
       const clientSourceKey = buildArtifactShareClientSourceKey(options);
+      const { scopedFetch } = capturePublishingRequest();
       return await getHtmlShareBySource(
         getServerApiBaseUrl(),
         getHtmlSharePublicBaseUrl(),
-        fetchWithAuth,
+        scopedFetch,
         options.sourceType,
         clientSourceKey,
       );
@@ -9079,10 +9171,11 @@ if (!gotTheLock) {
   ipcMain.handle(HtmlShareIpc.GetBySource, async (_event, input: unknown) => {
     try {
       const options = sanitizeGetHtmlShareBySourceInput(input);
+      const { scopedFetch } = capturePublishingRequest();
       return await getHtmlShareBySource(
         getServerApiBaseUrl(),
         getHtmlSharePublicBaseUrl(),
-        fetchWithAuth,
+        scopedFetch,
         options.sourceType,
         options.clientSourceKey,
       );
@@ -9370,6 +9463,8 @@ if (!gotTheLock) {
     try {
       const { accountScope, scopedFetch } = capturePublishingRequest();
       const options = sanitizeShareDeploymentCreateNodeInput(input);
+      if (!canViewCoworkSession(options.sessionId)) throw new Error(t('authAccountChanged'));
+      const projectAccess = captureLibraryFileAccess(options.projectDirectory);
       const operationSourceKey = buildNodeDeploymentClientSourceKey({
         sessionId: options.sessionId,
         localServiceUrl: options.localServiceUrl,
@@ -9381,6 +9476,7 @@ if (!gotTheLock) {
       const accountOperationKey = `${accountScope.ownerAccountKey}:${operationSourceKey}`;
       return await shareDeploymentOperationCoordinator.run(accountOperationKey, async () => {
         const packaged = await packageNodeServiceDeployment({
+          assertFileAccess: projectAccess.assertAllowed,
           projectDirectory: options.projectDirectory,
           localServiceUrl: options.localServiceUrl,
           installCommand: options.installCommand,
@@ -9547,10 +9643,12 @@ if (!gotTheLock) {
   ipcMain.handle(ShareDeploymentIpc.GetByLocalService, async (_event, input: unknown) => {
     try {
       const options = sanitizeShareDeploymentGetByLocalServiceInput(input);
+      if (!canViewCoworkSession(options.sessionId)) throw new Error(t('authAccountChanged'));
+      const { scopedFetch } = capturePublishingRequest();
       return await getNodeDeploymentByLocalService(
         getServerApiBaseUrl(),
         getHtmlSharePublicBaseUrl(),
-        fetchWithAuth,
+        scopedFetch,
         options,
       );
     } catch (error) {
@@ -9836,11 +9934,14 @@ if (!gotTheLock) {
   const runBrowserHostAction = async (
     action: () => Promise<ReturnType<AgentBrowserHost['getState']>> | ReturnType<AgentBrowserHost['getState']>,
   ): Promise<AgentBrowserHostResponse> => {
+    const current = captureCoworkPermissionAccount();
     try {
-      return { success: true, state: await action() };
+      const state = await action();
+      if (!current()) throw new Error(t('authAccountChanged'));
+      return { success: true, state };
     } catch (error) {
       console.error('[AgentBrowserHost] In-app browser action failed:', error);
-      const message = error instanceof Error ? error.message : 'LobsterAI in-app browser action failed.';
+      const message = !current() ? t('authAccountChanged') : error instanceof Error ? error.message : 'LobsterAI in-app browser action failed.';
       return {
         success: false,
         state: {
@@ -10035,7 +10136,7 @@ if (!gotTheLock) {
 
   registerDshHostHandlers({
     getHostManager: () => getDshBootstrap().hostManager,
-    getRecoveryTask: id => getDshBootstrap().runtimeAdapter.getRecoveryTask(id),
+    getRecoveryTask: id => accountRuntimeReady && remoteCredentialsAllowed && canViewCoworkSession(id) ? getDshBootstrap().runtimeAdapter.getRecoveryTask(id) : null,
     getRuntimeDir: () => getDshBootstrap().runtimeDir,
     getExecutablePath: () => getDshBootstrap().executablePath,
     getNodeToolchain: () => getDshBootstrap().resolveNodeToolchain(),
@@ -10056,8 +10157,19 @@ if (!gotTheLock) {
     closeEcosystemWindow: () => {
       dshBootstrap?.closeEcosystemWindow();
     },
-    getPermissionPreset: (sessionId) => getDshBootstrap().getPermissionPreset(sessionId),
-    setPermissionPreset: (preset, sessionId) => getDshBootstrap().setPermissionPreset(preset, sessionId),
+    getPermissionPreset: sessionId => {
+      if (sessionId && (!accountRuntimeReady || !remoteCredentialsAllowed || !canViewCoworkSession(sessionId))) throw new Error(t('authAccountChanged'));
+      return getDshBootstrap().getPermissionPreset(sessionId);
+    },
+    setPermissionPreset: async (preset, sessionId) => {
+      if (sessionId && (!accountRuntimeReady || !remoteCredentialsAllowed || !canViewCoworkSession(sessionId))) throw new Error(t('authAccountChanged'));
+      const current = captureCoworkPermissionAccount();
+      const result = await getDshBootstrap().setPermissionPreset(preset, sessionId, () => {
+        if (sessionId && (!current() || !canViewCoworkSession(sessionId))) throw new Error(t('authAccountChanged'));
+      });
+      if (sessionId && (!current() || !canViewCoworkSession(sessionId))) throw new Error(t('authAccountChanged'));
+      return result;
+    },
   });
 
   registerMigrationV2Handlers({
@@ -10374,7 +10486,7 @@ if (!gotTheLock) {
             checkSubmissionAccount(requestAccountScope);
           },
         );
-        if (remoteBridge?.canCaptureRemoteFiles()) await prepareRemoteFileRun?.(session.id, taskWorkingDirectory);
+        if (reservation.tracksPrompt && remoteBridge?.canCaptureRemoteFiles()) await prepareRemoteFileRun?.(session.id, taskWorkingDirectory);
         assertDispatchCurrent();
         const imageAttachments = getCoworkImageOriginals().retain(session.id, options.imageAttachments);
         messageMetadata.imageAttachmentPreviews = buildCoworkImageAttachmentPreviews(imageAttachments);
@@ -10382,7 +10494,7 @@ if (!gotTheLock) {
         coworkStoreInstance.addMessage(session.id, {
           type: 'user',
           content: prompt,
-          metadata: { ...messageMetadata, ...imageEditMessageMetadata(options.mediaReferences), remoteRunId: coworkStoreInstance.remote.run(session.id)?.runId, remoteCommandId: execution?.commandId },
+          metadata: { ...messageMetadata, ...imageEditMessageMetadata(options.mediaReferences), remoteRunId: reservation.localReservation?.runId ?? execution?.runId, remoteCommandId: execution?.commandId },
         }, ipcStartedAtMs);
 
         coworkStoreInstance.updateSession(session.id, { status: 'running' });
@@ -10394,11 +10506,11 @@ if (!gotTheLock) {
           `Elapsed ${Date.now() - ipcStartedAtMs}ms.`,
         );
         assertRemoteExecutionPermit();
-        const submission = prepareCoworkSubmission(coworkStoreInstance, session.id, getCurrentRemoteOwner, options.submissionId ? `desktop-${options.submissionId}` : undefined, runtime.supportsRemoteTurns());
+        const submission = reservation.prepare(getCurrentRemoteOwner, options.submissionId ? `desktop-${options.submissionId}` : undefined, runtime.supportsRemoteTurns());
         const completion = runtime
           .startSession(session.id, prompt, {
             submissionOwner: submissionOwner(requestAccountScope),
-            checkAccount: () => checkSubmissionAccount(requestAccountScope),
+            checkAccount: reservation.tracksPrompt ? () => checkSubmissionAccount(requestAccountScope) : assertDispatchCurrent,
             ...submission.options,
             analytics: options.analytics,
             skipInitialUserMessage: true,
@@ -10605,7 +10717,7 @@ if (!gotTheLock) {
             error: imageAttachmentValidation.error,
           };
         }
-        if (existingSession?.cwd && remoteBridge?.canCaptureRemoteFiles()) await prepareRemoteFileRun?.(options.sessionId, existingSession.cwd);
+        if (reservation.tracksPrompt && existingSession?.cwd && remoteBridge?.canCaptureRemoteFiles()) await prepareRemoteFileRun?.(options.sessionId, existingSession.cwd);
         assertDispatchCurrent();
         const imageAttachments = getCoworkImageOriginals().retain(options.sessionId, options.imageAttachments);
 
@@ -10670,12 +10782,14 @@ if (!gotTheLock) {
           if ([...pendingMediaTasks.values()].some(task => task.sessionId === options.sessionId)) {
             throw new Error(t('coworkEditBusy'));
           }
-          if (localReservation) {
-            coworkStoreInstance.remote.markExecutionDispatch(options.sessionId, localReservation.runId);
-            coworkStoreInstance.remote.markRunDispatched(options.sessionId);
-          }
-          launched = true;
+          const submission = reservation.prepare(getCurrentRemoteOwner, undefined, runtime.supportsRemoteTurns());
           await runtime.editMessage(options.editRequest, {
+            ...submission.options,
+            submissionOwner: submissionOwner(requestAccountScope),
+            checkAccount: () => {
+              checkSubmissionAccount(requestAccountScope);
+              if (captureEpoch !== getRemoteAccountEpoch() || !canViewCoworkSession(options.sessionId)) throw new Error(t('authAccountChanged'));
+            },
             systemPrompt: continuationSystemPrompt,
             skillIds: options.runtimeSkillIds ?? options.activeSkillIds,
             messageSkillIds: options.activeSkillIds,
@@ -10690,6 +10804,7 @@ if (!gotTheLock) {
             selectedTextSnippets,
             browserAnnotations,
           });
+          launched = true;
           return { success: true };
         }
         const previousUsage = getTaskUsageAnalytics().context(options.sessionId);
@@ -10699,11 +10814,11 @@ if (!gotTheLock) {
           getRetryableUserMessage(coworkStoreInstance, options.sessionId, options.retryMessageId, submissionOwner(requestAccountScope));
         }
         assertRemoteExecutionPermit();
-        const submission = prepareCoworkSubmission(coworkStoreInstance, options.sessionId, getCurrentRemoteOwner, retryRequestId ?? (options.submissionId ? `desktop-${options.submissionId}` : undefined), runtime.supportsRemoteTurns());
+        const submission = reservation.prepare(getCurrentRemoteOwner, retryRequestId ?? (options.submissionId ? `desktop-${options.submissionId}` : undefined), runtime.supportsRemoteTurns());
         const completion = runtime
           .continueSession(options.sessionId, options.prompt, {
             submissionOwner: submissionOwner(requestAccountScope),
-            checkAccount: () => checkSubmissionAccount(requestAccountScope),
+            checkAccount: reservation.tracksPrompt ? () => checkSubmissionAccount(requestAccountScope) : assertDispatchCurrent,
             ...submission.options,
             skipInitialUserMessage: Boolean(retryRequestId),
             localMediaAttachments: options.localMediaAttachments,
@@ -10773,6 +10888,7 @@ if (!gotTheLock) {
 
 
   registerCoworkMessageEditHandlers(ipcMain, {
+    captureAccount: () => captureCoworkPermissionAccount(),
     canRead: canViewCoworkSession,
     getStore: getCoworkStore,
     getRuntime: getCoworkEngineRouter,
@@ -10950,8 +11066,6 @@ if (!gotTheLock) {
       ? options.clientSteerId.trim()
       : `steer-${Date.now()}`;
     try {
-      const checkAccess = () => getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
-      checkAccess();
       const requestAccountScope = getCurrentMediaAccountScope();
       const sessionId = typeof options?.sessionId === 'string' ? options.sessionId.trim() : '';
       const text = typeof options?.text === 'string' ? options.text.trim() : '';
@@ -10964,6 +11078,12 @@ if (!gotTheLock) {
           error: 'Session id and steer input are required.',
         };
       }
+      const epoch = getRemoteAccountEpoch();
+      const checkAccess = () => {
+        if (epoch !== getRemoteAccountEpoch()) throw new Error(t('authAccountChanged'));
+        getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
+      };
+      checkAccess();
       const requestTurnAccountScope = resolveMediaTurnAccountScopeForSession(sessionId);
       if (!isMediaAccountScopeSnapshotCurrent(
         requestAccountScope,
@@ -11024,7 +11144,14 @@ if (!gotTheLock) {
       }
 
       checkAccess();
-      const result = await runtime.submitSteer(sessionId, text, clientSteerId);
+      const result = await runtime.submitSteer(sessionId, text, clientSteerId, {
+        checkAccess,
+        submitContinuation: async () => {
+          const submission = await submitContinue({ sessionId, prompt: text, submissionId: clientSteerId }, _event.sender.id);
+          if (!submission.success) throw new Error(submission.error || t('remoteExecutionFailed'));
+        },
+      });
+      checkAccess();
       if (!isMediaAccountScopeSnapshotCurrent(
         requestAccountScope,
         getCurrentMediaAccountScope(),
@@ -11062,8 +11189,6 @@ if (!gotTheLock) {
     options: { sessionId: string; command: string },
   ) => {
     try {
-      const checkAccess = () => getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
-      checkAccess();
       const sessionId = typeof options?.sessionId === 'string' ? options.sessionId.trim() : '';
       const command = typeof options?.command === 'string' ? options.command.trim() : '';
       if (!sessionId || !command) {
@@ -11072,6 +11197,18 @@ if (!gotTheLock) {
           error: 'Session id and goal command are required.',
         };
       }
+      const epoch = getRemoteAccountEpoch();
+      const checkAccess = () => {
+        if (epoch !== getRemoteAccountEpoch()) throw new Error(t('authAccountChanged'));
+        const store = getCoworkStore().remote;
+        store.assertActor(sessionId, getCurrentRemoteOwner());
+        if (remoteSessionCommands) remoteSessionCommands.assertLocalGoalAvailable(sessionId);
+        else {
+          store.assertNoDeletionEffect(sessionId);
+          if (store.activeDecisionRun(sessionId) || store.get(`inputFence:${sessionId}`)) throw new Error(t('coworkSessionCommandBusy'));
+        }
+      };
+      checkAccess();
       // Starting or resuming a goal continues the session on its model.
       const engineStatus = await ensureOpenClawRunningForCowork({
         taskModelRef: resolveCoworkTurnModelRef({ sessionId }),
@@ -11093,7 +11230,8 @@ if (!gotTheLock) {
         `Action ${action}.`,
       );
       checkAccess();
-      const goal = await runtime.runGoalCommand(sessionId, command);
+      const goal = await runtime.runGoalCommand(sessionId, command, checkAccess);
+      checkAccess();
       const isRunning = runtime.isSessionActive(sessionId);
       return { success: true, goal, isRunning };
     } catch (error) {
@@ -11145,9 +11283,12 @@ if (!gotTheLock) {
 
   ipcMain.handle(CoworkIpcChannel.StopSession, async (_event, sessionId: string) => {
     try {
-      stopOwnedSessionWithRecovery(getCoworkStore().remote, getCoworkEngineRouter(), getCurrentRemoteOwner(), sessionId);
+      const epoch = getRemoteAccountEpoch();
+      const stopping = stopOwnedSessionWithRecovery(getCoworkStore().remote, getCoworkEngineRouter(), getCurrentRemoteOwner(), sessionId, () => {
+        if (getRemoteAccountEpoch() !== epoch) throw new Error(t('authAccountChanged'));
+      });
       preparingContinuations.get(sessionId)?.abort();
-      return { success: true };
+      return { success: true, pending: (await stopping) === false };
     } catch (error) {
       return {
         success: false,
@@ -11360,6 +11501,7 @@ if (!gotTheLock) {
       },
     ) => {
       let release: (() => void) | null = null;
+      let discardUnboundFork: (() => Promise<void>) | undefined;
       try {
         const sessionId = options?.sessionId?.trim();
         if (!sessionId) {
@@ -11375,6 +11517,10 @@ if (!gotTheLock) {
           return { success: false, error: 'Session not found' };
         }
         const generation = `${ownershipAccountEpoch}:${authAccountGeneration}`;
+        const assertCurrent = () => {
+          if (generation !== `${ownershipAccountEpoch}:${authAccountGeneration}`) throw new Error(t('authAccountChanged'));
+          coworkStoreInstance.remote.assertActor(sessionId, getCurrentRemoteOwner());
+        };
         release = ownershipOperationGate.beginOperation({ agentIds: [sourceSession.agentId || AgentId.Main], sessionIds: [sessionId] });
         if (!release) throw new Error(t('ownershipOperationBusy'));
         if (sourceSession.status === 'running' || runtime.isSessionActive(sessionId)) {
@@ -11391,8 +11537,7 @@ if (!gotTheLock) {
           sessionId,
           forkedFromTimestamp ?? undefined,
         );
-        if (generation !== `${ownershipAccountEpoch}:${authAccountGeneration}`) throw new Error(t('authAccountChanged'));
-        coworkStoreInstance.remote.assertActor(sessionId, getCurrentRemoteOwner());
+        assertCurrent();
         if (compactionSummary) {
           forkContextMessages.push({
             content: compactionSummary.summary,
@@ -11411,14 +11556,6 @@ if (!gotTheLock) {
           console.log(`[CoworkFork] attached a compaction summary bridge from source session ${sessionId}`);
         }
 
-        console.log(`[CoworkFork] creating a local conversation fork from session ${sessionId}`);
-        const session = coworkStoreInstance.forkSession({
-          sourceSessionId: sessionId,
-          forkMode: CoworkForkMode.Conversation,
-          forkedFromMessageId,
-          title: options?.title,
-          contextMessages: forkContextMessages,
-        });
         const selected = forkedFromMessageId
           ? coworkStoreInstance.getMessage(sessionId, forkedFromMessageId)?.metadata : undefined;
         const atSeq = selected?.dshSessionId && selected.dshSessionId === sourceSession.claudeSessionId
@@ -11426,14 +11563,27 @@ if (!gotTheLock) {
         // An omitted native boundary means the parent's latest turn. Old and inherited
         // messages without a position in this log must use the copied local prefix.
         const forkedDsh = (!forkedFromMessageId || atSeq !== undefined)
-          ? await runtime.forkDshSession(sessionId, atSeq).catch((error: unknown): null => {
+          ? await runtime.forkDshSession(sessionId, atSeq, assertCurrent).catch((error: unknown): null => {
             console.warn('[CoworkFork] Could not fork the native session at the selected boundary', error);
             return null;
           }) : null;
-        if (forkedDsh?.storedSessionId) {
-          coworkStoreInstance.updateSession(session.id, { claudeSessionId: forkedDsh.storedSessionId }, { touchUpdatedAt: false });
-          session.claudeSessionId = forkedDsh.storedSessionId;
-        }
+        discardUnboundFork = forkedDsh?.discard;
+        assertCurrent();
+        const session = coworkStoreInstance.runSessionTransaction(() => {
+          const fork = coworkStoreInstance.forkSession({
+            sourceSessionId: sessionId,
+            forkMode: CoworkForkMode.Conversation,
+            forkedFromMessageId,
+            title: options?.title,
+            contextMessages: forkContextMessages,
+          });
+          if (forkedDsh?.storedSessionId) {
+            coworkStoreInstance.updateSession(fork.id, { claudeSessionId: forkedDsh.storedSessionId }, { touchUpdatedAt: false });
+            fork.claudeSessionId = forkedDsh.storedSessionId;
+          }
+          return fork;
+        });
+        discardUnboundFork = undefined;
         console.log(`[CoworkFork] created local conversation fork ${session.id} successfully`);
         return { success: true, session };
       } catch (error) {
@@ -11442,16 +11592,22 @@ if (!gotTheLock) {
           success: false,
           error: error instanceof Error ? error.message : 'Failed to fork session',
         };
-      } finally { release?.(); }
+      } finally {
+        release?.();
+        void discardUnboundFork?.().catch(error => console.warn('[CoworkFork] Could not discard unbound native fork', error));
+      }
     },
   );
+
+  registerCoworkHistoryRecoveryHandler(getCoworkStore, getCurrentRemoteOwner, getRemoteAccountEpoch,
+    () => resolveSessionWorkingDirectory({ agentId: AgentId.Main }), () => mainWindow?.webContents);
 
   ipcMain.handle(CoworkIpcChannel.GetSession, async (_event, sessionId: string) => {
     try {
       const store = getCoworkStore();
-      store.remote.assertActor(sessionId, getCurrentRemoteOwner());
+      const readOnly = store.remote.assertHistoryReader(sessionId, getCurrentRemoteOwner());
       // Opening history must not wait for remote transport or even a degraded local Gateway.
-      if (!isQuitting && !isDataMigrationRestoreInProgress) void remoteSessionCommands?.reconcileSession(sessionId).catch((): void => undefined);
+      if (!readOnly && !isQuitting && !isDataMigrationRestoreInProgress) void remoteSessionCommands?.reconcileSession(sessionId).catch((): void => undefined);
       const session = store.getSession(sessionId);
       if (session) {
         console.log(
@@ -11460,7 +11616,7 @@ if (!gotTheLock) {
       } else {
         console.warn(`[CoworkIPC] session ${sessionId} was not found during load.`);
       }
-      return { success: true, session };
+      return { success: true, session: session && { ...session, historyRecoveryToken: historyRecoveryToken(store, session, getCurrentRemoteOwner(), getRemoteAccountEpoch()) } };
     } catch (error) {
       return {
         success: false,
@@ -11499,12 +11655,9 @@ if (!gotTheLock) {
         const pinnedFirst = options?.pinnedFirst;
         const store = getCoworkStore();
         const startedAt = searchQuery ? Date.now() : 0;
-        const sessions = searchQuery
-          ? store.searchSessions({ query: searchQuery, limit, offset, agentId })
-          : store.listSessions(limit, offset, agentId, { pinnedFirst });
-        const total = searchQuery
-          ? store.countSearchSessions({ query: searchQuery, agentId }, getCurrentRemoteOwner())
-          : store.countSessions(agentId, getCurrentRemoteOwner());
+        const { sessions, total } = store.listVisibleSessionPage(
+          { query: searchQuery, limit, offset, agentId }, getCurrentRemoteOwner(), searchQuery ? true : pinnedFirst,
+        );
         if (searchQuery) {
           console.debug(
             `[CoworkIPC] searched sessions; query length ${searchQuery.length}, returned ${sessions.length} of ${total} from offset ${offset} in ${Date.now() - startedAt}ms.`,
@@ -11529,7 +11682,7 @@ if (!gotTheLock) {
       offset?: number;
     }) => {
       try {
-        getCoworkStore().remote.assertActor(options.sessionId, getCurrentRemoteOwner());
+        getCoworkStore().remote.assertHistoryReader(options.sessionId, getCurrentRemoteOwner());
         const { sessionId, limit = COWORK_MESSAGE_PAGE_SIZE, offset = 0 } = options;
         const store = getCoworkStore();
         const total = store.countSessionMessages(sessionId);
@@ -11625,7 +11778,7 @@ if (!gotTheLock) {
       knownTotal?: number;
     }) => {
       try {
-        getCoworkStore().remote.assertActor(options.sessionId, getCurrentRemoteOwner());
+        getCoworkStore().remote.assertHistoryReader(options.sessionId, getCurrentRemoteOwner());
         const requestedLimit = options?.limit ?? COWORK_SEARCH_MESSAGE_PAGE_SIZE;
         const limit = Number.isFinite(requestedLimit)
           ? Math.max(1, Math.min(COWORK_SEARCH_MESSAGE_PAGE_MAX_SIZE, Math.floor(requestedLimit)))
@@ -11659,7 +11812,7 @@ if (!gotTheLock) {
 
   ipcMain.handle(CoworkIpcChannel.GetSessionMessageRailIndex, async (_event, sessionId: string) => {
     try {
-      getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
+      getCoworkStore().remote.assertHistoryReader(sessionId, getCurrentRemoteOwner());
       const store = getCoworkStore();
       const items = store.getSessionMessageRailIndex(sessionId);
       console.log(
@@ -11733,6 +11886,7 @@ if (!gotTheLock) {
   registerPptCreationHandlers(pptCreationStore);
   registerCoworkPinnedHandlers({ getCoworkStore });
   registerAgentHandlers({
+    captureAccount: () => captureCoworkPermissionAccount(),
     reportPresetPreparation: fields => { void getMainLogReporter().report({ action: LogReporterAction.ExpertJourney,
       schemaVersion: UsageAnalytics.SchemaVersion, stage: UsageStage.Prepare, ...fields }); },
     getAgentManager,
@@ -11907,8 +12061,10 @@ if (!gotTheLock) {
   // ── Subagent tracking IPC ──────────────────────────────────────────────
 
   registerCoworkSubagentHandlers({
+    captureAccount: () => captureCoworkPermissionAccount(),
     owner: getCurrentRemoteOwner,
     canRead: canViewCoworkSession,
+    canViewAgent: id => getCoworkStore().agentOwnership.canView(id, getCurrentRemoteOwner()),
     getSubagentSessions: () => getDshBootstrap().subagentSessions,
   });
 
@@ -12051,34 +12207,9 @@ if (!gotTheLock) {
       if (patch.model !== undefined) {
         patch.contextWindow = contextOverride ? userContextWindowSelection(contextOverride) : null;
       }
-      const patchResult = await remoteSessionCommands!.patchConfiguration(sessionId, patch);
+      await remoteSessionCommands!.patchConfiguration(sessionId, patch, patch.model !== undefined
+        ? { modelPresetId: null, contextWindowOverride: contextOverride, contextWindowOwnerKey: contextOverride ? contextOwner : null } : undefined);
       getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
-
-      if (patch.model !== undefined || patch.thinkingLevel !== undefined) {
-        const sessionUpdates: {
-          modelOverride?: string;
-          modelPresetId?: ModelPresetId | null;
-          contextWindowOverride?: number | null;
-          contextWindowOwnerKey?: string | null;
-          thinkingLevel?: ReturnType<typeof parseModelThinkingLevel> | '';
-        } = {};
-        if (patch.model !== undefined) {
-          sessionUpdates.modelPresetId = null;
-          sessionUpdates.contextWindowOverride = contextOverride;
-          sessionUpdates.contextWindowOwnerKey = contextOverride ? contextOwner : null;
-          sessionUpdates.modelOverride =
-            patchResult && typeof patchResult.modelOverride === 'string'
-              ? patchResult.modelOverride
-              : patch.model ?? '';
-        }
-        if (patch.thinkingLevel !== undefined) {
-          sessionUpdates.thinkingLevel = patch.thinkingLevel
-            ? parseModelThinkingLevel(patch.thinkingLevel) ?? ''
-            : '';
-        }
-        getCoworkStore().updateSession(sessionId, sessionUpdates, { touchUpdatedAt: false });
-        remoteSessionCommands!.recordCurrentInputModel(sessionId);
-      }
 
       const session = getCoworkStore().getSession(sessionId);
       if (!session) {
@@ -12100,151 +12231,13 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle(
-    CoworkIpcChannel.MemoryListEntries,
-    async (_event, input?: ListMemoryEntriesOptions) => {
-      try {
-        const entries = listManagedMemoryEntries(
-          getDshBootstrap().memoryService,
-          store ? store.getDatabase() : null,
-          input ?? {},
-        );
-        return { success: true, entries };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to list memory entries',
-        };
-      }
-    },
-  );
-  ipcMain.handle(
-    CoworkIpcChannel.MemoryCreateEntry,
-    async (_event, input: CreateMemoryEntryOptions) => {
-      try {
-        const entry = createManagedMemoryEntry(
-          getDshBootstrap().memoryService,
-          store ? store.getDatabase() : null,
-          input,
-        );
-        return { success: true, entry };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to create memory entry',
-        };
-      }
-    },
-  );
-  ipcMain.handle(
-    CoworkIpcChannel.MemoryUpdateEntry,
-    async (_event, input: UpdateMemoryEntryOptions) => {
-      try {
-        if (!input?.text) {
-          return { success: false, error: 'Memory text is required' };
-        }
-        const entry = updateManagedMemoryEntry(
-          getDshBootstrap().memoryService,
-          store ? store.getDatabase() : null,
-          input,
-        );
-        if (!entry) {
-          return { success: false, error: 'Memory entry not found' };
-        }
-        return { success: true, entry };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to update memory entry',
-        };
-      }
-    },
-  );
-  ipcMain.handle(
-    CoworkIpcChannel.MemoryDeleteEntry,
-    async (_event, input: DeleteMemoryEntryOptions) => {
-      try {
-        const success = deleteManagedMemoryEntry(
-          getDshBootstrap().memoryService,
-          store ? store.getDatabase() : null,
-          input,
-        );
-        return success ? { success: true } : { success: false, error: 'Memory entry not found' };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to delete memory entry',
-        };
-      }
-    },
-  );
-  ipcMain.handle(
-    CoworkIpcChannel.MemoryDeleteEntries,
-    async (_event, input: DeleteMemoryEntriesOptions) => {
-      try {
-        const deletedCount = deleteManagedMemoryEntries(
-          getDshBootstrap().memoryService,
-          store ? store.getDatabase() : null,
-          input,
-        );
-        return { success: true, deletedCount };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to delete memory entries',
-        };
-      }
-    },
-  );
-  ipcMain.handle(
-    CoworkIpcChannel.MemoryReadRaw,
-    async (_event, options?: { agentId?: string }) => {
-      try {
-        const content = readManagedMemoryRaw(getDshBootstrap().memoryService, options);
-        return { success: true, content };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to read memory file',
-        };
-      }
-    },
-  );
-  ipcMain.handle(
-    CoworkIpcChannel.MemoryWriteRaw,
-    async (_event, input: { content: string; agentId?: string }) => {
-      try {
-        if (typeof input?.content !== 'string') {
-          return { success: false, error: 'Memory content is required' };
-        }
-        writeManagedMemoryRaw(getDshBootstrap().memoryService, input);
-        return { success: true };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to write memory file',
-        };
-      }
-    },
-  );
-  ipcMain.handle(
-    CoworkIpcChannel.MemoryGetStats,
-    async (_event, options?: { agentId?: string }) => {
-      try {
-        const stats = getManagedMemoryStats(
-          getDshBootstrap().memoryService,
-          store ? store.getDatabase() : null,
-          options,
-        );
-        return { success: true, stats };
-      } catch (error) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : 'Failed to get memory stats',
-        };
-      }
-    },
-  );
+  registerCoworkMemoryHandlers({
+    getService: () => getDshBootstrap().memoryService,
+    getOwner: getCurrentRemoteOwner,
+    getDatabase: () => store?.getDatabase() ?? null,
+    assertAccess: agentId => getAgentManager().assertAgentAccess(agentId),
+    assertWriteAllowed: assertAgentSettingsLocalWriteAllowed,
+  });
 
   ipcMain.handle(CoworkIpcChannel.BootstrapRead, async (
     _event,
@@ -12739,7 +12732,13 @@ if (!gotTheLock) {
     ImIpcChannel.GatewayTest,
     async (_event, platform: Platform, configOverride?: Partial<IMGatewayConfig>) => {
       try {
-        const result = await getIMGatewayManager().testGateway(platform, configOverride);
+        const current = captureCoworkPermissionAccount();
+        const manager = getIMGatewayManager();
+        const selected = { [platform]: configOverride?.[platform] ?? manager.getConfig()[platform] };
+        assertImConnectivityAccess(platform, selected, manager.canUseInstance);
+        const result = await manager.testGateway(platform, selected);
+        if (!current()) throw new Error(t('authAccountChanged'));
+        assertImConnectivityAccess(platform, selected, manager.canUseInstance);
         return { success: true, result };
       } catch (error) {
         return {
@@ -14485,21 +14484,23 @@ if (!gotTheLock) {
     getServerApiBaseUrl,
   });
 
-  registerMarkdownEditingHandlers(() => mainWindow);
+  registerMarkdownEditingHandlers(() => mainWindow, captureLibraryFileAccess);
   registerArtifactWorkspaceHandlers({
-    getSessionCwd: sessionId => getCoworkStore().getSession(sessionId, 0)?.cwd,
+    getSessionCwd: sessionId => canViewCoworkSession(sessionId) ? getCoworkStore().getSession(sessionId, 0)?.cwd : undefined,
+    capture: captureLibraryFileAccess,
     getDefaultCwd: () => getCoworkStore().getConfig().workingDirectory.trim() || undefined,
   });
   const wordPanel = registerWordPanelHandlers({
-    getWindow: () => mainWindow, preload: path.join(__dirname, 'wordPanelPreload.js'),
+    getWindow: () => mainWindow, capture: captureLibraryFileAccess, preload: path.join(__dirname, 'wordPanelPreload.js'),
     pageUrl: isDev ? new URL('word-panel.html', DEV_SERVER_URL).href : pathToFileURL(path.join(__dirname, '../dist/word-panel.html')).href,
   });
-  officeEditing.register(() => mainWindow, wordPanel);
+  officeEditing.register(() => mainWindow, wordPanel, captureLibraryFileAccess);
 
   // ---- artifact file watching ----
   const artifactFileWatcher = new ArtifactFileWatcher<WebContents>({
     onChange: (filePath, owners) => {
       for (const owner of owners) {
+        try { captureLibraryFileAccess(filePath); } catch { continue; }
         if (!owner.isDestroyed()) owner.send(ArtifactPreviewIpc.FileChanged, { filePath });
       }
     },
@@ -14508,6 +14509,7 @@ if (!gotTheLock) {
 
   ipcMain.handle(ArtifactPreviewIpc.WatchFile, (event, filePath: unknown) => {
     if (typeof filePath !== 'string' || !path.isAbsolute(filePath)) return;
+    try { captureLibraryFileAccess(filePath); } catch { return; }
     const owner = event.sender;
     if (!artifactFileWatchOwners.has(owner)) {
       artifactFileWatchOwners.add(owner);
@@ -15450,21 +15452,39 @@ if (!gotTheLock) {
 
   const runAppCleanup = async (
     reason = 'quit',
-    _options: { requireGatewayStopped?: boolean } = {},
+    options: { requireGatewayStopped?: boolean } = {},
   ): Promise<void> => {
     const cleanupStartedAt = Date.now();
     console.log(`[Main] App cleanup started for ${reason}`);
+    remoteBridge?.beginShutdown();
     mobileAccountFence.dispose();
-    remoteSessionCommands?.recovery.dispose();
     remoteStartupReady = false;
     remoteInitialization.dispose();
     remoteSettingsController?.dispose();
-    remoteBridge?.stop();
-    disposeRemoteSecurity?.();
-    remoteLocalGc?.stop();
+    const quittingSessions = coworkEngineRouter?.getActiveSessionIds() ?? [];
+    const confirmStops = reason === 'quit' && !options.requireGatewayStopped;
+    if (confirmStops) {
+      for (const id of quittingSessions) {
+        try { remoteSessionCommands?.recovery.rememberStop(id); }
+        catch (error) { console.warn('[RemoteControl] Could not persist shutdown stop intent', error); }
+      }
+      remoteBridge?.prioritizeRunUpdates(quittingSessions);
+    }
+    const gcStopped = remoteLocalGc?.stop().catch(error => console.warn('[RemoteGc] Interrupted cleanup', error));
+    const finishRemoteShutdown = async () => {
+      try {
+        coworkEngineRouter?.stopAllSessions();
+        if (confirmStops && quittingSessions.length) await remoteSessionCommands?.recovery.finishShutdown(quittingSessions, 1500);
+      } finally {
+        remoteSessionCommands?.recovery.dispose();
+        const stopped = remoteBridge?.dispose();
+        disposeRemoteSecurity?.();
+        remoteNetworkTransport.dispose();
+        await stopped;
+        remotePerformance.stop();
+      }
+    };
     void remoteTelemetryRuntime?.dispose();
-    remoteNetworkTransport.dispose();
-    remotePerformance.stop();
     currentAppCleanupStep = 'sync-teardown';
     // Tear down companion windows, shortcut and monitors before the first await
     // so nothing re-shows a window that hideAppWindowsForQuit() just hid.
@@ -15485,12 +15505,12 @@ if (!gotTheLock) {
     mediaStatusPollCounts.clear();
     const browserHost = agentBrowserHost;
     agentBrowserHost = null;
+    await finishRemoteShutdown().catch(error => console.warn('[RemoteControl] Shutdown reconciliation deferred', error));
     // Stop the primary DSH host child process in parallel with local cleanup.
-    const dshStopped = dshBootstrap
-      ? dshBootstrap.stop().catch(error => {
-        console.error('[DSH] Failed to stop DSH host on quit:', error);
-      })
-      : Promise.resolve();
+    const dshStopped = dshBootstrap?.stop().then((): null => null, error => {
+      console.error('[DSH] Failed to stop DSH host:', error);
+      return { error };
+    });
 
     if (browserHost) {
       currentAppCleanupStep = 'agent-browser-storage';
@@ -15506,12 +15526,6 @@ if (!gotTheLock) {
       externalBrowserHost = null;
     }
 
-    // Stop Cowork sessions without blocking shutdown.
-    if (coworkEngineRouter) {
-      console.log('[Main] Stopping cowork sessions...');
-      coworkEngineRouter.stopAllSessions();
-    }
-
     // Dispose hidden in-app web search page.
     currentAppCleanupStep = 'web-search-host';
     webSearchHost?.dispose();
@@ -15525,7 +15539,8 @@ if (!gotTheLock) {
     }
 
     currentAppCleanupStep = 'dsh-runtime';
-    await dshStopped;
+    const stopFailure = await dshStopped;
+    if (stopFailure && options.requireGatewayStopped) throw stopFailure.error;
 
     currentAppCleanupStep = 'copilot-loopback-proxy';
     await stopCopilotLoopbackProxy().catch(error => {
@@ -15552,6 +15567,9 @@ if (!gotTheLock) {
     libraryIndexService?.stop();
     libraryThumbnailRenderer.dispose();
 
+    // A restored core must never share an open projection or history sidecar from the displaced profile.
+    await gcStopped;
+    await coworkStore?.remote.closeSynchronization();
     // Close the SQLite database to flush the WAL and release the file lock.
     try {
       getStore().close();
@@ -15746,6 +15764,7 @@ if (!gotTheLock) {
     profiler.mark('initStore');
     console.log('[Main] initApp: starting initStore()');
     store = await initStore();
+    refreshEndpointsTestMode(store);
     profiler.measure('initStore');
     console.log('[Main] initApp: store initialized');
     initializeSessionExecutionCore();
@@ -15772,6 +15791,7 @@ if (!gotTheLock) {
     registerLibraryIpcHandlers({
       localStore: libraryLocalStore,
       fileAccess: libraryFileAccess,
+      getFavoriteOwnerKey: () => getCurrentMediaAccountScope()?.ownerAccountKey ?? null,
       getOwner: getCurrentRemoteOwner,
       indexService: libraryIndexService,
       getServerApiBaseUrl,
@@ -15782,7 +15802,6 @@ if (!gotTheLock) {
     });
 
     initializeKeyfromAttribution(store);
-    refreshEndpointsTestMode(store);
 
     // Background persistence services require the initialized store and restored endpoints.
     const usageTitleSync = new UsageTitleSync({
@@ -16111,11 +16130,14 @@ if (!gotTheLock) {
 
     void proxyPreferenceReady
       .then(() => remoteAccountTransition.wait())
-      .then(() => bootstrapOpenClawEngine({ reason: 'startup' }))
+      .then(() => {
+        remoteStartupReady = true;
+        startRemoteForCurrentAccount();
+        return bootstrapOpenClawEngine({ reason: 'startup' });
+      })
       .then(async () => {
         await getCoworkEngineRouter().probeRemoteDecisions();
-        remoteStartupReady = getDshBootstrap().isReadyForTurns();
-        startRemoteForCurrentAccount();
+        remoteBridge?.runtimeCapabilitiesChanged();
         remoteSessionCommands?.recovery.gatewayReady();
         try {
           getCronJobService().startPolling();
@@ -16364,8 +16386,13 @@ if (!gotTheLock) {
     deferredStartupTimer.unref();
     app.once('before-quit', () => clearTimeout(deferredStartupTimer));
 
-    // Reconcile missed scheduled tasks after system wake from sleep/suspend
+    powerMonitor.on('suspend', () => remoteBridge?.stop());
+    powerMonitor.on('lock-screen', () => remoteSettingsController?.setScreenLocked(true));
+    powerMonitor.on('unlock-screen', () => remoteSettingsController?.setScreenLocked(false));
     powerMonitor.on('resume', () => {
+      if (isQuitting) return;
+      remoteSettingsController?.restoreKeepAwake();
+      resumeMobileRemoteOnWake(remoteStartupReady && accountRuntimeReady, remoteBridge, startRemoteForCurrentAccount);
       dshBootstrap?.scheduler.reconcileMissedJobs();
     });
 

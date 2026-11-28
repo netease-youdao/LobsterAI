@@ -1,5 +1,6 @@
 import type { OwnershipApi } from '@shared/ownership/types';
 import type { RemoteSettingsApi } from '@shared/remote/constants';
+import type { QuestionDecisionOutcome } from '@shared/remote/questions';
 
 import type { OpenClawSessionPatch } from '../../common/openclawSession';
 import type { GenerateSessionTitleRequest } from '../../common/sessionTitle';
@@ -274,6 +275,7 @@ interface ShellActionResponse {
 
 // Cowork types for IPC
 interface CoworkSession {
+  historyRecoveryToken?: string;
   id: string;
   title: string;
   claudeSessionId: string | null;
@@ -1156,7 +1158,7 @@ interface IElectronAPI {
       engineStatus?: OpenClawEngineStatus;
     }>;
     refreshTurnUsage?: (options: { sessionId: string; messageId: string }) => Promise<CoworkTurnUsage | null>;
-    stopSession: (sessionId: string) => Promise<{ success: boolean; error?: string }>;
+    stopSession: (sessionId: string) => Promise<{ success: boolean; pending?: boolean; error?: string }>;
     deleteSession: (sessionId: string) => Promise<{ success: boolean; error?: string }>;
     deleteSessions: (sessionIds: string[]) => Promise<{ success: boolean; error?: string }>;
     setSessionPinned: (options: {
@@ -1170,6 +1172,7 @@ interface IElectronAPI {
       sessionId: string;
       title: string;
     }) => Promise<{ success: boolean; error?: string }>;
+    createFromHistory: (id: string, token: string) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
     forkSession: (options: {
       sessionId: string;
       forkedFromMessageId?: string | null;
@@ -1371,7 +1374,7 @@ interface IElectronAPI {
       submissionId?: string;
       expectedVersion?: string;
       operationDigest?: string;
-    }) => Promise<{ success: boolean; outcome?: ApprovalDecisionOutcome | { kind: 'question_resolved' }; error?: string }>;
+    }) => Promise<{ success: boolean; outcome?: ApprovalDecisionOutcome | QuestionDecisionOutcome | { kind: 'question_resolved' }; error?: string }>;
     getConfig: () => Promise<{ success: boolean; config?: CoworkConfig; error?: string }>;
     setConfig: (config: CoworkConfigUpdate) => Promise<{ success: boolean; error?: string }>;
     getTempStorageUsage: () => Promise<CoworkTempStorageUsageResult>;

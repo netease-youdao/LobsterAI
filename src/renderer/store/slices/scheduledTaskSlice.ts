@@ -11,6 +11,7 @@ import type {
   ScheduledTaskViewMode,
   TaskState,
 } from '../../../scheduledTask/types';
+import { resetAccountSessionData } from '../accountSessionBoundary';
 
 interface ScheduledTaskState {
   tasks: ScheduledTask[];
@@ -45,6 +46,9 @@ const initialState: ScheduledTaskState = {
 const scheduledTaskSlice = createSlice({
   name: 'scheduledTask',
   initialState,
+  extraReducers: builder => {
+    builder.addCase(resetAccountSessionData, () => initialState);
+  },
   reducers: {
     setTaskListStatus(state, action: PayloadAction<ScheduledTaskDataStatusValue>) {
       state.taskListStatus = action.payload;

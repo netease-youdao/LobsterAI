@@ -7,11 +7,14 @@ import {
   AuthRefreshReason,
   AuthSessionStatus,
 } from '../../shared/auth/constants';
+import { RemoteAccountTransition } from '../remote/remoteAccountTransition';
 import {
   AuthSessionManager,
   AuthSessionRequestError,
   type AuthTokens,
 } from './authSessionManager';
+import { usesLobsterPlanAuth } from './dsh/dshProviderSync';
+import { waitForCoworkAccount } from './mobileRemoteAccountFence';
 import { ServerRouteContextTracker } from './serverRouteContext';
 
 type TestManagerOptions = {
@@ -568,4 +571,25 @@ describe('authenticated transport isolation', () => {
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
     expect(authFetch).not.toHaveBeenCalled();
   });
+});
+
+test('an active remote HTTP 401 refresh waits only on platform-backed Cowork turns', async () => {
+  const entered = deferred<void>();
+  const response = deferred<Response>();
+  const { manager } = createTestManager({ fetch: async () => { entered.resolve(); return response.promise; } });
+  const transport = vi.fn()
+    .mockResolvedValueOnce(new Response(null, { status: 401 }))
+    .mockResolvedValueOnce(new Response(null, { status: 200 }));
+  const poll = manager.fetchWithAuth('https://server.example/api/remote/poll', {}, transport);
+  await entered.promise;
+  const transition = new RemoteAccountTransition();
+  const ready = vi.fn();
+  const wait = () => manager.waitForPendingRefresh();
+  const plan = waitForCoworkAccount(transition, () => usesLobsterPlanAuth('lobsterai-server'), wait).then(ready);
+  await waitForCoworkAccount(transition, () => usesLobsterPlanAuth('local-provider'), wait);
+  expect(ready).not.toHaveBeenCalled();
+  response.resolve(new Response(JSON.stringify({ code: 0, data: { accessToken: 'new', refreshToken: 'new-refresh' } })));
+  await plan;
+  expect((await poll).status).toBe(200);
+  expect(ready).toHaveBeenCalledOnce();
 });

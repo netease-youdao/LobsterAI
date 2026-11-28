@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 
-import { SubagentCollaborationMode } from '../../../shared/agent/constants';
+import { AgentModelSelectionMode, SubagentCollaborationMode } from '../../../shared/agent/constants';
 import { readSettingsDocument, writeSettingsFile } from './storage';
 import {
   AgentSettingsAction, type AgentSettingsContext, type AgentSettingsDependencies, AgentSettingsError,
@@ -111,22 +111,27 @@ export class AgentSettingsService {
       const value = { ...await this.deps.readModel(context, agent) };
       assertAccess();
       const fresh = this.deps.getAgent(context)!;
-      if (fresh.model !== agent.model || fresh.thinkingLevel !== agent.thinkingLevel || fresh.updatedAt !== agent.updatedAt) return fail(AgentSettingsReason.Conflict);
-      const contentHash = digest({ model: agent.model, thinkingLevel: agent.thinkingLevel });
+      if (fresh.model !== agent.model || fresh.modelSelectionMode !== agent.modelSelectionMode || fresh.thinkingLevel !== agent.thinkingLevel || fresh.updatedAt !== agent.updatedAt) return fail(AgentSettingsReason.Conflict);
+      const contentHash = digest({ model: agent.model, thinkingLevel: agent.thinkingLevel,
+        ...(agent.modelSelectionMode === AgentModelSelectionMode.Inherit ? { mode: AgentModelSelectionMode.Inherit } : {}) });
       return { value, contentHash, fingerprint: digest({ value, contentHash, updatedAt: agent.updatedAt }) };
     }
     if (section === AgentSettingsSection.Collaboration) {
       const candidates = await this.deps.listCollaborators(context);
       assertAccess();
       const fresh = this.deps.getAgent(context)!;
-      if (canonical(fresh.subagentAllowAgentIds) !== canonical(agent.subagentAllowAgentIds) || fresh.updatedAt !== agent.updatedAt) return fail(AgentSettingsReason.Conflict);
+      if (fresh.subagentCollaborationMode !== agent.subagentCollaborationMode
+        || canonical(fresh.subagentAllowAgentIds) !== canonical(agent.subagentAllowAgentIds) || fresh.updatedAt !== agent.updatedAt) return fail(AgentSettingsReason.Conflict);
       if (candidates.length > 200 || new Set(candidates.map(item => item.agentId)).size !== candidates.length) return fail(AgentSettingsReason.LocalAction);
       const permitted = candidates.filter(item => item.agentId !== context.agentId);
-      const selected = agent.subagentAllowAgentIds.map(id => permitted.find(item => item.agentId === id));
-      const requiresLocalCleanup = (agent.subagentCollaborationMode !== undefined
-        && agent.subagentCollaborationMode !== SubagentCollaborationMode.Allowlist) || selected.some(item => !item);
+      const mode = agent.subagentCollaborationMode;
+      const selected = mode === SubagentCollaborationMode.All ? permitted : mode === SubagentCollaborationMode.Disabled ? []
+        : agent.subagentAllowAgentIds.map(id => permitted.find(item => item.agentId === id));
+      if (selected.length > 50) return fail(AgentSettingsReason.LocalAction);
+      const requiresLocalCleanup = selected.some(item => !item);
       const value = { candidates: permitted, selected: (requiresLocalCleanup ? [] : selected.filter(item => !!item)).map(item => ({ agentId: item!.agentId, agentVersion: item!.agentVersion })), requiresLocalCleanup };
-      const contentHash = digest(agent.subagentAllowAgentIds);
+      const contentHash = mode === SubagentCollaborationMode.All || mode === SubagentCollaborationMode.Disabled
+        ? digest({ mode }) : digest(agent.subagentAllowAgentIds);
       return { value, contentHash, fingerprint: digest({ value, contentHash, updatedAt: agent.updatedAt }) };
     }
     const projectionNewline = section === AgentSettingsSection.Identity && context.agentId !== 'main' ? 1 : 0;
@@ -166,6 +171,8 @@ export class AgentSettingsService {
     }
     if (proposal.section === AgentSettingsSection.Collaboration) {
       const value = record(proposal.value, ['selected']);
+      const mode = this.deps.getAgent(context)?.subagentCollaborationMode;
+      if (mode === SubagentCollaborationMode.All || mode === SubagentCollaborationMode.Disabled) return fail(AgentSettingsReason.DirectEdit);
       if (current.value.requiresLocalCleanup) return fail(AgentSettingsReason.Cleanup);
       if (!Array.isArray(value.selected) || value.selected.length > 50) return fail(AgentSettingsReason.Invalid);
       const candidates = current.value.candidates as Array<{ agentId: string; agentVersion: string }>;

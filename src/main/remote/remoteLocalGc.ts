@@ -111,7 +111,8 @@ interface Dependencies {
 /** Bounded best-effort maintenance. No safety ledger or user workspace file is a GC target. */
 export class RemoteLocalGc {
   private timer: ReturnType<typeof setInterval> | null = null;
-  private running = false;
+  private running: Promise<number> | null = null;
+  private stopped = false;
   private cursor = '';
   private fileCursor = '';
   private readonly invalidRecords = new Map<string, number>();
@@ -135,11 +136,17 @@ export class RemoteLocalGc {
     this.damaged(key); return true;
   }
   start(): void {
+    this.stopped = false;
     if (this.timer) return;
     this.timer = setInterval(() => { void this.sweep().catch(() => console.warn('[RemoteGc] Cache cleanup deferred')); }, 60_000);
     this.timer.unref?.();
   }
-  stop(): void { if (this.timer) clearInterval(this.timer); this.timer = null; }
+  async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    await this.running;
+  }
   private entries<T>(prefix: string, after = '', limit = PAGE): Array<{ key: string; value: T | null }> {
     return (this.deps.store.db.prepare('SELECT key,CASE WHEN length(CAST(value AS BLOB))<=1048576 THEN value END AS value FROM remote_state WHERE key>=? AND key<? AND key>? ORDER BY key LIMIT ?')
       .all(prefix, `${prefix}\uffff`, after, limit) as Array<{ key: string; value: string | null }>).map(row => {
@@ -152,6 +159,7 @@ export class RemoteLocalGc {
       });
   }
   private valid(tombstone: Tombstone): boolean {
+    if (this.stopped) return false;
     if (!record(tombstone) || !record(tombstone.owner) || typeof tombstone.localSessionId !== 'string'
       || typeof tombstone.sessionId !== 'string' || typeof tombstone.deviceId !== 'string'
       || !Number.isSafeInteger(tombstone.sourceHighWatermark) || !Number.isFinite(tombstone.deletedAt)) throw new GcRecordError();
@@ -337,10 +345,15 @@ export class RemoteLocalGc {
     if (tombstone.jobsBlocked) { tombstone.jobCursor = prefixes[0]; tombstone.jobsBlocked = false; return false; }
     return true;
   }
-  async sweep(now = Date.now()): Promise<number> {
-    if (this.running || this.deps.enabled?.() === false || this.deps.store.needsSecurityRecovery()
+  sweep(now = Date.now()): Promise<number> {
+    if (this.stopped || this.running) return Promise.resolve(0);
+    const work = this.sweepOnce(now).finally(() => { this.running = null; });
+    this.running = work;
+    return work;
+  }
+  private async sweepOnce(now: number): Promise<number> {
+    if (this.deps.enabled?.() === false || this.deps.store.needsSecurityRecovery()
       || !this.deps.store.areControlsAdmitted() || !this.deps.owner()) return 0;
-    this.running = true;
     const telemetry = captureRemoteTelemetry({ operationKind: SyncTelemetry.Kind.Cleanup, lane: 'background' });
     let removed = 0, skipped = 0, completed = false;
     try {
@@ -375,7 +388,6 @@ export class RemoteLocalGc {
       telemetry.emit(SyncTelemetry.Event.Stage, { stage: SyncTelemetry.Stage.Cleanup,
         outcome: completed ? SyncTelemetry.Outcome.Completed : SyncTelemetry.Outcome.Failed,
         count: removed, skippedCount: skipped, reason: completed ? SyncTelemetry.Reason.None : SyncTelemetry.Reason.StorageUnavailable });
-      this.running = false;
     }
   }
   private async referenced(filePath: string): Promise<boolean> {

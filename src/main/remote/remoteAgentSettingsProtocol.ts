@@ -12,7 +12,7 @@ export interface RemoteAgentSettingsDependencies {
   available(): boolean;
   refreshAvailability?(): Promise<boolean>;
   conversationReady(): boolean;
-  listAgents(): Array<{ agentId: string; name: string }>;
+  listAgents(): Array<{ agentId: string; name: string; collaborationReadOnly?: boolean; collaborationUnavailable?: boolean }>;
 }
 interface ProtocolDependencies extends RemoteAgentSettingsDependencies {
   connection(): RemoteAgentSettingsConnection | null;
@@ -180,13 +180,15 @@ export class RemoteAgentSettingsProtocol {
       || typeof item.grantVersion !== 'string' || !/^[1-9]\d{0,18}$/u.test(item.grantVersion))) throw new Error('SETTINGS_INVALID_RESPONSE');
     const agents = this.deps.listAgents(), count = candidates.length * agents.length;
     if (!count) return;
-    const sections = sameAccountAgentSettingsPermissions(this.deps.conversationReady());
     const bindings = this.access.bindings(current), awaiting = this.access.pending(current);
     let attempts = 0;
     // Bound writes and rotate after partial failures so one stale candidate cannot starve other Agents.
     for (let visited = 0; visited < count && attempts < budget; visited++) {
       const index = this.automaticAccessCursor % count; this.automaticAccessCursor = (index + 1) % count;
       const phone = candidates[Math.floor(index / agents.length)], agent = agents[index % agents.length];
+      const sections = sameAccountAgentSettingsPermissions(this.deps.conversationReady());
+      if (agent.collaborationReadOnly || agent.collaborationUnavailable) sections.collaboration.directUpdate = false;
+      if (agent.collaborationUnavailable) sections.collaboration.read = false;
       if (bindings.some(binding => binding.status === RemoteAgentSettingsStatus.Active && binding.mobileDeviceId === phone.mobileDeviceId
         && binding.agentId === agent.agentId && binding.grantId === phone.grantId && binding.grantVersion === phone.grantVersion
         && binding.accountEpoch === this.access.epoch()
@@ -225,15 +227,21 @@ export class RemoteAgentSettingsProtocol {
       this.assertConnection(current); this.access.confirm(pending, { bindingId: pending.bindingId!, bindingVersion: pending.bindingVersion! });
     }
   }
+  conversationAvailable(): boolean {
+    return this.available() && this.deps.conversationReady();
+  }
+
   async readConversationSection(
     source: { agentId: string; commandId: string; runId: string; callId: string; owner: AgentSettingsContext['owner'] },
     section: RemoteAgentSettingsSection, assertCurrent: () => void,
   ) {
     if (!textSection(section)) throw new Error('SETTINGS_INVALID_REQUEST');
+    if (!this.conversationAvailable()) throw new Error('CONVERSATION_SOURCE_INVALID');
     assertCurrent();
     const access = await this.resolveConversationAccess({ agentId: source.agentId, commandId: source.commandId, runId: source.runId }, source.owner);
     const context = { ...access.context, toolCallId: source.callId };
     const recheck = () => {
+      if (!this.conversationAvailable()) throw new Error('CONVERSATION_SOURCE_INVALID');
       assertCurrent();
       this.assertConnection(access.connection);
       this.assertAccess(context, section, RemoteAgentSettingsAction.Read);

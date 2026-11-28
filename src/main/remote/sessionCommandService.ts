@@ -1,9 +1,9 @@
 import { AsyncLocalStorage } from 'async_hooks';
 import { randomUUID } from 'crypto';
-import { statSync } from 'fs';
 import { resolve } from 'path';
 
 import { AgentId, AgentOwnerKind } from '../../shared/agent/constants';
+import { explicitAgentModelSelection } from '../../shared/agent/modelSelection';
 import type { ApprovalDecisionOutcome, ApprovalState } from '../../shared/cowork/approval';
 import { modelPresetModelId, parseModelPresetId, parseModelPresetModelId } from '../../shared/modelPresets/constants';
 import { OpenClawProviderId } from '../../shared/providers/constants';
@@ -14,7 +14,8 @@ import { type QuestionDecisionOutcome, RemoteQuestion } from '../../shared/remot
 import { RemoteTelemetryEvent } from '../../shared/remote/telemetry';
 import type { CoworkStore } from '../coworkStore';
 import { t } from '../i18n';
-import { type CoworkRuntime, CoworkRuntimeDiagnosticEvent, type PermissionRequest } from '../libs/agentEngine/types';
+import { type CoworkModelOperationProof, type CoworkModelProjection, type CoworkRuntime, CoworkRuntimeDiagnosticEvent, type PermissionRequest } from '../libs/agentEngine/types';
+import { inLocalGoalCommand, isGoalCommandPrompt, preparingLocalGoalCommand } from '../libs/dsh/dshGoalPrompt';
 import { DSH_REMOTE_BINDING_VERSION } from '../libs/dsh/dshRemoteTurnEvidence';
 import { type OwnershipOperationGate, ownershipOperationGate } from '../ownershipOperationGate';
 import { payloadHash, sameOwner } from './canonical';
@@ -23,6 +24,7 @@ import { RemoteAgentError, remoteAgentFailure } from './remoteAgentCatalog';
 import { RemoteApprovalError } from './remoteApproval';
 import type { InboxEntry, RemoteCommand } from './remoteBridge';
 import { remoteDiagnostics } from './remoteDiagnostics';
+import { inspectRemoteInputPath, remoteInputPathMatches } from './remoteInputFiles';
 import { RemoteInputError, type RemoteModelCatalog } from './remoteModelCatalog';
 import { remotePublicationAllowed,RemotePublicationKind } from './remotePublicationOrigins';
 import { RemoteQuestionError } from './remoteQuestionService';
@@ -30,7 +32,7 @@ import { RemoteRunRecovery } from './remoteRunRecovery';
 import { remoteDiagnosticLog } from './remoteSyncLog';
 import { captureRemoteTelemetry } from './remoteTelemetry';
 
-interface ExecutionContext { owner: RemoteOwner | null; preparedSessionId?: string; runId?: string; commandId?: string; commandType?: string; stillPermitted?: () => boolean; assertAgentBinding?: () => void }
+interface ExecutionContext { owner: RemoteOwner | null; preparedSessionId?: string; runId?: string; commandId?: string; commandType?: string; stillPermitted?: () => boolean; assertAgentBinding?: () => void; verifyFilesBeforeDispatch?: () => Promise<void> }
 const context = new AsyncLocalStorage<ExecutionContext>();
 const inputPreparationProcessId = randomUUID();
 export const currentRemoteExecution = (): ExecutionContext | undefined => context.getStore();
@@ -53,12 +55,14 @@ export const markRemoteExecutionDispatched = (): void => {
 };
 export { DSH_REMOTE_BINDING_VERSION } from '../libs/dsh/dshRemoteTurnEvidence';
 const terminal = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
-interface InputFence {
+interface InputFence extends CoworkModelProjection {
   schemaVersion?: number;
   preparedProcessId?: string;
   operationId: string;
   phase: string;
-  target?: { model?: string | null; thinkingLevel?: string | null };
+  target?: Parameters<CoworkRuntime['patchSession']>[1];
+  proof?: CoworkModelOperationProof;
+  beforeVersion?: string;
   gatewayBootId?: string;
   gatewayProcessPid?: number;
   remoteRunId?: string;
@@ -74,9 +78,10 @@ export class SessionCommandService {
   private readonly telemetryAcceptedRuns = new Set<string>();
   private readonly configurationLane = new Map<string, string>();
   private readonly recovering = new Map<string, Promise<boolean>>();
-  private readonly observedRuns = new Map<string, { runId: string; status: 'succeeded' | 'failed' | 'cancelled' | 'reconciling'; error?: string; gatewayRunId?: string }>();
+  private readonly observedRuns = new Map<string, { runId: string; status: 'succeeded' | 'failed' | 'cancelled' | 'interrupted' | 'reconciling'; error?: string; gatewayRunId?: string }>();
 
-  private observeRun(sessionId: string, status: 'succeeded' | 'failed' | 'cancelled' | 'reconciling', error?: string, gatewayRunId?: string): void {
+  private observeRun(sessionId: string, status: 'succeeded' | 'failed' | 'cancelled' | 'interrupted' | 'reconciling', error?: string, gatewayRunId?: string): void {
+    if (inLocalGoalCommand(sessionId)) return;
     try {
       const run = this.store.remote.run(sessionId);
       if (!run || terminal.has(run.status)) return;
@@ -136,7 +141,8 @@ export class SessionCommandService {
       return !run || terminal.has(run.status);
     }
     if (!fence && run?.status !== 'reconciling') return !run || terminal.has(run.status);
-    if (!this.runtime.querySessionRecovery || this.submitting.has(sessionId) || this.configurationLane.has(sessionId)) return false;
+    if (this.submitting.has(sessionId) || this.configurationLane.has(sessionId)) return false;
+    if (fence?.gatewayBootId === DSH_REMOTE_BINDING_VERSION ? !this.runtime.queryModelOperation : !this.runtime.querySessionRecovery) return false;
     const lane = randomUUID(); this.configurationLane.set(sessionId, lane);
     const mapping = this.store.remote.get<{ runId: string; remoteRunId: string; gatewayBootId?: string }>(`gatewayRun:${sessionId}`);
     const gatewayRunId = mapping?.remoteRunId === run?.runId ? mapping?.runId : undefined;
@@ -156,6 +162,46 @@ export class SessionCommandService {
     let timeout: ReturnType<typeof setTimeout> | undefined;
     let changed = false;
     try {
+      if (fence?.gatewayBootId === DSH_REMOTE_BINDING_VERSION) {
+        if (!fence.proof || !fence.target || !this.runtime.queryModelOperation || this.runtime.isSessionActive?.(sessionId)) return false;
+        const matched = await this.runtime.queryModelOperation(sessionId, fence.operationId, fence.proof).catch(() => false);
+        if (!matched || generation !== this.ownershipOptions.getGeneration?.()
+          || (actor ? !sameOwner(actor, this.getOwner()) : this.getOwner() !== null)
+          || this.store.remote.run(sessionId)?.runId !== run?.runId
+          || payloadHash(this.store.remote.get(`gatewayRun:${sessionId}`)) !== payloadHash(mapping)
+          || this.store.remote.get<InputFence>(`inputFence:${sessionId}`)?.operationId !== fence.operationId) return false;
+        const target = fence.target;
+        this.store.runSessionTransaction(() => {
+          assertQueryCurrent();
+          if (payloadHash(this.store.remote.get(`inputFence:${sessionId}`)) !== payloadHash(fence)
+            || this.runtime.isSessionActive?.(sessionId)) throw new Error('Model recovery authority changed');
+          if (matched === RemoteInputOperationPhase.KnownNotApplied) {
+            this.store.remote.put(inputOperationKey(fence.operationId, fence.syncTargetId), { phase: matched });
+            this.store.remote.remove(`inputFence:${sessionId}`);
+            if (!mapping && run && !terminal.has(run.status) && run.runId === fence.remoteRunId
+              && this.store.remote.get(`runCommand:${sessionId}`) === fence.operationId) this.store.remote.updateRun(sessionId, 'interrupted');
+            return;
+          }
+          this.store.updateSession(sessionId, {
+            ...(target.model !== undefined ? { modelOverride: target.model ?? '',
+              ...(fence.modelPresetId !== undefined ? { modelPresetId: fence.modelPresetId }
+                : this.store.getSession(sessionId, 0)?.modelOverride !== target.model ? { modelPresetId: null } : {}) } : {}),
+            ...(typeof matched === 'object' && matched.reasoningFallback ? { thinkingLevel: '' }
+              : target.thinkingLevel !== undefined ? { thinkingLevel: parseModelThinkingLevel(target.thinkingLevel) || '' } : {}),
+            ...(fence.contextWindowOverride !== undefined ? { contextWindowOverride: fence.contextWindowOverride,
+              contextWindowOwnerKey: fence.contextWindowOwnerKey ?? null } : {}),
+          }, { touchUpdatedAt: false });
+          if (!fence.syncTargetId || fence.syncTargetId === this.input?.getTargetId?.()) this.recordCurrentInputModel(sessionId);
+          this.store.remote.put(inputOperationKey(fence.operationId, fence.syncTargetId), { phase: 'reconciled',
+            ...(fence.beforeVersion ? { beforeVersion: fence.beforeVersion } : {}), afterVersion: this.store.remote.inputVersion(sessionId) });
+          this.store.remote.remove(`inputFence:${sessionId}`);
+          if (!mapping && run && !terminal.has(run.status) && run.runId === fence.remoteRunId
+            && this.store.remote.get(`runCommand:${sessionId}`) === fence.operationId) this.store.remote.updateRun(sessionId, 'interrupted');
+        });
+        try { this.ownershipOptions.onRecovered?.(sessionId); } catch { /* UI notification follows commit. */ }
+        const current = this.store.remote.run(sessionId);
+        return !current || terminal.has(current.status);
+      }
       const snapshot = await Promise.race([
         (isDsh ? this.runtime.querySessionRecovery(sessionId, gatewayRunId, fence?.gatewayProcessPid, assertQueryCurrent)
           : this.runtime.querySessionRecovery(sessionId, gatewayRunId, fence?.gatewayProcessPid)).catch((): null => null),
@@ -170,9 +216,10 @@ export class SessionCommandService {
       const locallyActive = this.runtime.isSessionActive?.(sessionId) === true;
       if (fence && !locallyActive && snapshot.hasActiveRun === false && snapshot.configuration) {
         const config = snapshot.configuration;
-        const oldWriterStopped = Boolean(fence.gatewayProcessPid && snapshot.previousWriterStopped === true);
+        const oldWriterStopped = Boolean(!isDsh && snapshot.gatewayBootId !== DSH_REMOTE_BINDING_VERSION
+          && fence.gatewayProcessPid && snapshot.previousWriterStopped === true);
         if (oldWriterStopped) {
-          this.store.remote.transaction(() => {
+          this.store.runSessionTransaction(() => {
             this.store.updateSession(sessionId, { modelOverride: config.modelOverride,
               ...(this.store.getSession(sessionId, 0)?.modelOverride !== config.modelOverride ? { modelPresetId: null } : {}),
               thinkingLevel: parseModelThinkingLevel(config.thinkingLevel) || '' }, { touchUpdatedAt: false });
@@ -192,8 +239,8 @@ export class SessionCommandService {
             : this.runtime.restoreSessionObservation?.(sessionId, run.runId, snapshot);
           if (observing) this.store.remote.updateRun(sessionId, 'running');
         } else if (!locallyActive && snapshot.hasActiveRun === false && terminal.has(snapshot.status)) {
-          this.store.remote.transaction(() => {
-            this.store.remote.updateRun(sessionId, snapshot.status as 'succeeded' | 'failed' | 'cancelled');
+          this.store.runSessionTransaction(() => {
+            this.store.remote.updateRun(sessionId, snapshot.status as 'succeeded' | 'failed' | 'cancelled' | 'interrupted');
             this.store.updateSession(sessionId, { status: snapshot.status === 'succeeded' ? 'completed' : snapshot.status === 'failed' ? 'error' : 'idle' }, { touchUpdatedAt: false });
             changed = true;
           });
@@ -225,7 +272,7 @@ export class SessionCommandService {
     return true;
   }
 
-  private input: { preparations: InputPreparationService; models: RemoteModelCatalog; getDeviceId(): string | undefined; getTargetId?(): string | null } | null = null;
+  private input: { preparations: InputPreparationService; models: RemoteModelCatalog; getDefaultModel?(): string; getDeviceId(): string | undefined; getTargetId?(): string | null } | null = null;
   configureInput(input: NonNullable<SessionCommandService['input']>): void { this.input = input; }
   recordCurrentInputModel(sessionId: string): Record<string, unknown> | null {
     const actor = this.getOwner(); const deviceId = this.input?.getDeviceId();
@@ -233,7 +280,8 @@ export class SessionCommandService {
     try {
       const session = this.store.getSession(sessionId, 0);
       if (!session) return null;
-      const runtimeRef = session.modelOverride || this.store.getAgent(session.agentId)?.model || '';
+      const agent = this.store.getAgent(session.agentId);
+      const runtimeRef = session.modelOverride || explicitAgentModelSelection(agent)?.model || this.input?.getDefaultModel?.() || '';
       const physical = this.input!.models.resolveRuntime(actor, deviceId, runtimeRef).item;
       const presetId = parseModelPresetId(session.modelPresetId);
       const item = presetId ? this.input!.models.resolveRuntime(actor, deviceId, `${OpenClawProviderId.LobsteraiServer}/${modelPresetModelId(presetId)}`).item : physical;
@@ -256,7 +304,16 @@ export class SessionCommandService {
     return { modelRef: item.modelRef, version: item.version, source: item.source, displayName: item.displayName, providerLabel: item.providerLabel,
       thinkingLevel: prepared.resolvedInput.options.thinkingLevel || null };
   }
-  async patchConfiguration(sessionId: string, patch: Parameters<CoworkRuntime['patchSession']>[1]): Promise<any> {
+  assertLocalGoalAvailable(sessionId: string): void {
+    this.store.remote.assertNoDeletionEffect(sessionId);
+    if (this.submitting.has(sessionId) || this.configurationLane.has(sessionId)
+      || preparingLocalGoalCommand(sessionId) && !inLocalGoalCommand(sessionId) && !this.runtime.isSessionActive?.(sessionId)
+      || this.store.remote.get(`inputFence:${sessionId}`) || this.store.remote.activeDecisionRun(sessionId)) {
+      throw new Error(t('coworkSessionCommandBusy'));
+    }
+  }
+  async patchConfiguration(sessionId: string, patch: Parameters<CoworkRuntime['patchSession']>[1],
+    projection?: CoworkModelProjection): Promise<any> {
     const actor = this.getOwner();
     const generation = this.ownershipOptions.getGeneration?.();
     this.store.remote.assertActor(sessionId, actor);
@@ -264,7 +321,7 @@ export class SessionCommandService {
     if (generation !== this.ownershipOptions.getGeneration?.() || (actor ? !sameOwner(actor, this.getOwner()) : this.getOwner() !== null)) throw new RemoteInputError(RemoteInputReason.Account);
     this.store.remote.assertActor(sessionId, actor);
     const run = this.store.remote.run(sessionId);
-    if (this.submitting.has(sessionId) || this.configurationLane.has(sessionId)) throw new RemoteInputError(RemoteInputReason.Busy);
+    if (this.submitting.has(sessionId) || this.configurationLane.has(sessionId) || preparingLocalGoalCommand(sessionId) || this.runtime.isSessionActive?.(sessionId)) throw new RemoteInputError(RemoteInputReason.Busy);
     if (this.store.remote.get(`inputFence:${sessionId}`) || run?.status === 'reconciling') {
       const error = new RemoteInputError(RemoteInputReason.Busy); error.message = t('remoteSessionRecoveryRequired'); throw error;
     }
@@ -275,15 +332,34 @@ export class SessionCommandService {
       this.store.remote.assertActor(sessionId, actor);
     };
     try {
-      check(); this.store.remote.inputVersion(sessionId);
-      this.store.remote.put(`inputFence:${sessionId}`, { schemaVersion: 2, preparedProcessId: inputPreparationProcessId, operationId: token, phase: RemoteInputOperationPhase.Prepared, target: patch, gatewayBootId: '', gatewayProcessPid: null });
-      const result = await this.runtime.patchSession(sessionId, patch);
       check();
-      this.store.updateSession(sessionId, {
-        ...(patch.model !== undefined ? { modelOverride: result && typeof result.modelOverride === 'string' ? result.modelOverride : patch.model ?? '' } : {}),
-        ...(patch.thinkingLevel !== undefined ? { thinkingLevel: parseModelThinkingLevel(patch.thinkingLevel) || '' } : {}),
-      }, { touchUpdatedAt: false });
-      this.store.remote.inputVersion(sessionId); this.recordCurrentInputModel(sessionId); this.store.remote.remove(`inputFence:${sessionId}`);
+      this.store.remote.put(`inputFence:${sessionId}`, { schemaVersion: 2, preparedProcessId: inputPreparationProcessId, operationId: token,
+        phase: RemoteInputOperationPhase.Prepared, beforeVersion: this.store.remote.inputVersion(sessionId), target: patch,
+        ...projection, gatewayBootId: '', gatewayProcessPid: null });
+      const result = this.runtime.queryModelOperation && this.runtime.patchRemoteSession && (patch.model !== undefined || patch.thinkingLevel !== undefined || patch.contextWindow !== undefined)
+        ? await this.runtime.patchRemoteSession(sessionId, patch, proof => {
+          check();
+          const fence = this.store.remote.get<InputFence>(`inputFence:${sessionId}`);
+          if (fence?.operationId !== token) throw new RemoteInputError(RemoteInputReason.Busy);
+          this.store.remote.put(`inputFence:${sessionId}`, { ...fence, phase: RemoteInputOperationPhase.Dispatched, gatewayBootId: DSH_REMOTE_BINDING_VERSION, ...(proof ? { proof } : {}) });
+        }, token, check, true)
+        : await this.runtime.patchSession(sessionId, patch);
+      check();
+      this.store.runSessionTransaction(() => {
+        this.store.updateSession(sessionId, {
+          ...(patch.model !== undefined ? { modelOverride: result && typeof result.modelOverride === 'string' ? result.modelOverride : patch.model ?? '' } : {}),
+          ...(patch.model !== undefined && result && result.thinkingLevel !== undefined ? { thinkingLevel: parseModelThinkingLevel(result.thinkingLevel) || '' }
+            : patch.thinkingLevel !== undefined ? { thinkingLevel: parseModelThinkingLevel(patch.thinkingLevel) || '' } : {}),
+          ...projection,
+        }, { touchUpdatedAt: false });
+        this.store.remote.inputVersion(sessionId); this.recordCurrentInputModel(sessionId);
+        const fence = this.store.remote.get<InputFence>(`inputFence:${sessionId}`);
+        if (fence?.operationId !== token) throw new RemoteInputError(RemoteInputReason.Busy);
+        if (fence.proof) this.store.remote.put(inputOperationKey(token, fence.syncTargetId), {
+          phase: 'model_applied', proof: fence.proof, beforeVersion: fence.beforeVersion!, afterVersion: this.store.remote.inputVersion(sessionId),
+        });
+        this.store.remote.remove(`inputFence:${sessionId}`);
+      });
       return result;
     } catch (error) {
       // Never infer rejection from a timeout. A dispatched/legacy fence retains the recovery barrier.
@@ -295,6 +371,7 @@ export class SessionCommandService {
     } finally { this.configurationLane.delete(sessionId); }
   }
   private observeControl(sessionId: string, persist: () => void): void {
+    if (inLocalGoalCommand(sessionId)) return;
     try { persist(); }
     catch (error) {
       // Do not interrupt the runtime's later listeners. An unpersisted control event is unknown, never completion.
@@ -365,7 +442,7 @@ export class SessionCommandService {
       this.store.remote.assertNoDeletionEffect(id);
       this.store.remote.assertActor(id, actor);
       if (!inherited) {
-        if (this.submitting.has(id) || this.configurationLane.has(id)) return { success: false, error: 'REMOTE_SESSION_BUSY' };
+        if (this.submitting.has(id) || this.configurationLane.has(id) || preparingLocalGoalCommand(id) || this.runtime.isSessionActive?.(id)) return { success: false, error: 'REMOTE_SESSION_BUSY' };
         await this.reconcileSession(id);
         if (generation !== this.ownershipOptions.getGeneration?.() || (actor ? !sameOwner(actor, this.getOwner()) : this.getOwner() !== null)) throw new RemoteInputError(RemoteInputReason.Account);
         this.store.remote.assertActor(id, actor);
@@ -422,14 +499,36 @@ export class SessionCommandService {
     if (!this.store.getAgent(agentId)?.enabled) throw remoteAgentFailure('DISABLED');
     if (expectedVersion !== undefined && identity.version !== expectedVersion) throw new RemoteAgentError(47029, 'AGENT_VERSION_CONFLICT', 'VERSION_CHANGED');
   }
-  private validateDirectory(path: string): void {
-    try { if (!statSync(path).isDirectory()) throw remoteAgentFailure('WORKSPACE_UNAVAILABLE'); }
-    catch { throw remoteAgentFailure('WORKSPACE_UNAVAILABLE'); }
+  async verifyPreparation(command: RemoteCommand, owner: RemoteOwner, workspace: string | null, check: () => void): Promise<() => void> {
+    check();
+    if (command.type !== 'create_session' && command.type !== 'send_message') return check;
+    const prepared = this.preparedInput(command, owner);
+    const sessionId = command.type === 'send_message' ? this.store.remote.localSessionId(command.request.sessionId || command.sessionId) : null;
+    if (sessionId) this.store.remote.assertActor(sessionId, owner);
+    const cwd = workspace || (sessionId ? this.store.getSession(sessionId, 0)?.cwd : null);
+    if (!cwd) throw remoteAgentFailure('WORKSPACE_UNAVAILABLE');
+    if (prepared) await this.input!.preparations.validatePaths(prepared, check);
+    else {
+      try { await inspectRemoteInputPath(cwd, true); } catch { check(); throw remoteAgentFailure('WORKSPACE_UNAVAILABLE'); }
+    }
+    const assertCurrent = (): void => {
+      check();
+      if (!sameOwner(owner, this.getOwner()) || sessionId && (this.store.remote.localSessionId(command.request.sessionId || command.sessionId) !== sessionId
+        || this.store.getSession(sessionId, 0)?.cwd !== cwd || !sameOwner(this.store.remote.owner(sessionId), owner))) throw remoteAgentFailure('BINDING_MISMATCH');
+      if (prepared) {
+        this.input!.preparations.assertCurrentFiles(prepared, command.commandId);
+        this.input!.preparations.validate(prepared, owner, prepared.deviceId, true);
+      }
+    };
+    assertCurrent();
+    return assertCurrent;
   }
   prepare(command: RemoteCommand, owner: RemoteOwner, workspace: string | null): { localSessionId: string; remoteSessionId: string; runId: string | null } {
     const request = command.request;
     const preparedInput = this.preparedInput(command, owner);
     const payload = preparedInput ? preparedInput.resolvedInput : request.payload;
+    if ((command.type === 'create_session' || command.type === 'send_message')
+      && typeof payload?.text === 'string' && isGoalCommandPrompt(payload.text)) throw new RemoteInputError(RemoteInputReason.Invalid);
     if (preparedInput) this.input!.preparations.validate(preparedInput, owner, preparedInput.deviceId, true);
     let localId: string;
     if (command.type === 'create_session') {
@@ -439,7 +538,6 @@ export class SessionCommandService {
         || !/^[1-9]\d*$/u.test(payload.expectedAgentVersion))) throw new RemoteAgentError(47019, 'COMMAND_INVALID', 'INVALID_AGENT_TARGET');
       const agentId = explicit ? payload.agentId : AgentId.Main;
       this.validateAgent(agentId, owner, explicit && !preparedInput ? payload.expectedAgentVersion : undefined, explicit);
-      if (explicit) this.validateDirectory(workspace);
       const config = this.store.getConfig();
       const session = this.store.createSession((payload.text.trim() || payload.attachments?.[0]?.fileName || t('coworkDefaultSessionTitle')).slice(0, 100), workspace, config.systemPrompt, 'local', [], agentId, preparedInput?.runtimeRef || '', { owner, ownershipSource: 'remote_command', ...(preparedInput ? { thinkingLevel: parseModelThinkingLevel(preparedThinkingLevel(preparedInput)) || '' } : {}) });
       localId = session.id;
@@ -459,10 +557,10 @@ export class SessionCommandService {
         const session = this.store.getSession(localId, 0);
         if (!session) throw remoteAgentFailure('DELETED');
         this.validateAgent(session.agentId || AgentId.Main, owner, undefined, false, localId);
-        this.validateDirectory(session.cwd);
       }
     }
     if (this.submitting.has(localId) || this.configurationLane.has(localId) || this.store.remote.get(`inputFence:${localId}`)) throw new Error('REMOTE_SESSION_BUSY');
+    if (command.type === 'send_message' && (preparingLocalGoalCommand(localId) || this.runtime.isSessionActive?.(localId))) throw new Error('REMOTE_SESSION_BUSY');
     if (command.type === 'send_message' && request.expectedControlVersion !== this.store.remote.controlVersion(localId)) throw new Error('REMOTE_CONTROL_CONFLICT');
     if (preparedInput) {
       if (command.type === 'send_message' && request.expectedInputVersion !== this.store.remote.inputVersion(localId)) throw new RemoteInputError(RemoteInputReason.Version);
@@ -507,19 +605,42 @@ export class SessionCommandService {
       }
       this.validateAgent(fixedAgentId, entry.owner, explicit && !preparedInput ? payload.expectedAgentVersion : undefined, explicit,
         entry.command.type === 'send_message' ? localId : undefined);
-      if (explicit || entry.command.type === 'send_message') this.validateDirectory(current.cwd);
     };
     let bindingFailure: RemoteAgentError | undefined;
     const assertAgentBinding = (): void => {
       try { assertBinding(); } catch (error) { if (error instanceof RemoteAgentError) bindingFailure = error; throw error; }
     };
+    // The path is a live OS resource. Recheck the same inode at native admission after
+    // model/auth preparation, then synchronously revalidate the account and command grant.
+    let executionDirectory: Awaited<ReturnType<typeof inspectRemoteInputPath>> | undefined;
+    const verifyFilesBeforeDispatch = async (): Promise<void> => {
+      if (!startsRun) return;
+      const check = (): void => {
+        if (!stillPermitted() || !sameOwner(entry.owner, this.getOwner())) throw new Error('Remote execution permit expired or was revoked');
+        assertAgentBinding();
+      };
+      check();
+      if (preparedInput) {
+        await this.input!.preparations.validatePaths(preparedInput, check);
+        this.input!.preparations.assertCurrentFiles(preparedInput, entry.command.commandId);
+      }
+      else if (fixedCwd && (explicit || entry.command.type === 'send_message' || binding)) {
+        try {
+          if (executionDirectory) {
+            if (!await remoteInputPathMatches(fixedCwd, executionDirectory, true)) throw remoteAgentFailure('WORKSPACE_UNAVAILABLE');
+          } else executionDirectory = await inspectRemoteInputPath(fixedCwd, true);
+        } catch { check(); throw remoteAgentFailure('WORKSPACE_UNAVAILABLE'); }
+      }
+      check();
+    };
     const release = (this.ownershipOptions.gate || ownershipOperationGate).beginOperation({ agentIds: [fixedAgentId], sessionIds: [localId] });
     if (!release) throw new Error('REMOTE_SESSION_BUSY');
     try {
-    const result = await context.run({ owner: entry.owner, preparedSessionId: localId, runId: entry.runId || undefined, commandId: entry.command.commandId, commandType: entry.command.type, stillPermitted, assertAgentBinding }, async () => {
+    const result = await context.run({ owner: entry.owner, preparedSessionId: localId, runId: entry.runId || undefined, commandId: entry.command.commandId, commandType: entry.command.type, stillPermitted, assertAgentBinding, verifyFilesBeforeDispatch }, async () => {
       assertRemoteExecutionPermit();
+      if (startsRun && !preparedInput) await verifyFilesBeforeDispatch();
       if (preparedInput) {
-        if (this.configurationLane.has(localId) || this.submitting.has(localId) || this.store.remote.get(`inputFence:${localId}`)) throw new RemoteInputError(RemoteInputReason.Busy);
+        if (this.configurationLane.has(localId) || this.submitting.has(localId) || preparingLocalGoalCommand(localId) || this.runtime.isSessionActive?.(localId) || this.store.remote.get(`inputFence:${localId}`)) throw new RemoteInputError(RemoteInputReason.Busy);
         const syncTargetId = entry.targetId ?? preparedInput.targetId ?? this.input!.getTargetId?.() ?? undefined;
         const sameInputTarget = (): boolean => this.input!.getDeviceId() === preparedInput.deviceId
           && (!this.input!.getTargetId || (this.input!.getTargetId() ?? undefined) === syncTargetId);
@@ -539,16 +660,19 @@ export class SessionCommandService {
               ...(modelChanged && previousSession?.modelPresetId ? { contextWindow: null } : {}) };
             this.store.remote.put(`inputFence:${localId}`, { schemaVersion: 2, preparedProcessId: inputPreparationProcessId, operationId: entry.command.commandId, phase: RemoteInputOperationPhase.Prepared, beforeVersion, remoteRunId: entry.runId,
               ...(syncTargetId ? { syncTargetId } : {}),
-              target: patch, gatewayBootId: '', gatewayProcessPid: null });
+              target: patch, ...(patch.contextWindow === null ? { contextWindowOverride: null, contextWindowOwnerKey: null } : {}), gatewayBootId: '', gatewayProcessPid: null });
             if (this.runtime.patchRemoteSession) {
-              await this.runtime.patchRemoteSession(localId, patch, () => {
+              await this.runtime.patchRemoteSession(localId, patch, proof => {
                 assertRemoteExecutionPermit();
                 if (!sameInputTarget()) throw new RemoteInputError(RemoteInputReason.Stale);
                 const fence = this.store.remote.get<InputFence>(`inputFence:${localId}`);
                 if (!fence || fence.operationId !== entry.command.commandId || fence.syncTargetId !== syncTargetId) {
                   throw new RemoteInputError(RemoteInputReason.Busy);
                 }
-                this.store.remote.put(`inputFence:${localId}`, { ...fence, phase: RemoteInputOperationPhase.Dispatched, gatewayBootId: DSH_REMOTE_BINDING_VERSION });
+                this.store.remote.put(`inputFence:${localId}`, { ...fence, phase: RemoteInputOperationPhase.Dispatched, gatewayBootId: DSH_REMOTE_BINDING_VERSION, ...(proof ? { proof } : {}) });
+              }, entry.command.commandId, () => {
+                assertRemoteExecutionPermit();
+                if (!sameInputTarget()) throw new RemoteInputError(RemoteInputReason.Stale);
               });
             } else {
               await this.runtime.patchSession(localId, patch);
@@ -714,11 +838,18 @@ export class SessionCommandService {
       expiresAt: state.expiresAt, status: state.status, resolvedAt: state.resolvedAt, resolution: state.resolution,
     });
   }
+  private decisionInbox(entry: InboxEntry): InboxEntry | null {
+    const commandId = entry.command.commandId;
+    const scoped = entry.targetId ? this.store.remote.get<InboxEntry>(`inbox:${entry.targetId}:${commandId}`) : null;
+    const saved = scoped ?? this.store.remote.get<InboxEntry>(`inbox:${commandId}`);
+    return saved && saved.targetId === entry.targetId && saved.command.commandId === commandId
+      && sameOwner(saved.owner, entry.owner) ? saved : null;
+  }
   async reconcileApproval(entry: InboxEntry): Promise<ApprovalDecisionOutcome | null> {
     if (entry.command.type !== 'approval_response' || !entry.localSessionId) return null;
     // Receipt proof belongs to this exact original request/claim. A running task proves
     // nothing about whether one of its approvals has already been sent to the Gateway.
-    const persisted = this.store.remote.get<InboxEntry>(`inbox:${entry.command.commandId}`);
+    const persisted = this.decisionInbox(entry);
     const canProveNeverDispatched = Boolean(persisted && entry.command.claimId && entry.command.claimToken
       && payloadHash(entry.command.request) === entry.command.requestHash
       && persisted.command.requestHash === entry.command.requestHash
@@ -738,7 +869,7 @@ export class SessionCommandService {
     if (entry.command.type !== RemoteQuestion.Command || !entry.localSessionId) return null;
     const outcome = await this.runtime.reconcileQuestionSubmission?.(entry.command.commandId) || null;
     if (outcome) return outcome;
-    const persisted = this.store.remote.get<InboxEntry>(`inbox:${entry.command.commandId}`);
+    const persisted = this.decisionInbox(entry);
     // Only this exact durable prepared inbox proves that the authority was never invoked.
     // An executing marker, lost claim token, or missing history must remain unknown.
     if (persisted?.state === 'prepared' && entry.command.claimId && entry.command.claimToken

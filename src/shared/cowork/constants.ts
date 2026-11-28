@@ -131,6 +131,7 @@ export const CoworkIpcChannel = {
   SetMediaPreference: 'media:setPreference',
   MediaStatusPollUpdate: 'cowork:media:statusPollUpdate',
   ForkSession: 'cowork:session:fork',
+  CreateFromHistory: 'cowork:session:createFromHistory',
   DeleteSession: 'cowork:session:delete',
   DeleteSessions: 'cowork:session:deleteBatch',
   StopSession: 'cowork:session:stop',

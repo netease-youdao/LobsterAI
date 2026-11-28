@@ -53,7 +53,7 @@ export function registerModelContextWindowIpc(dependencies: {
   getSessions: () => CoworkStore;
   getRuntime: () => CoworkRuntime;
   assertSessionAccess: (sessionId: string) => void;
-  patchSession: CoworkRuntime['patchSession'];
+  patchSession: import('./agentEngine/types').CoworkModelConfigurationWriter;
   isAccountCurrent: () => () => boolean;
   ownerKey: () => string | null;
   resolveSessionModel?: (session: CoworkSession) => string;
@@ -122,14 +122,17 @@ export function registerModelContextWindowIpc(dependencies: {
     }
     if (session) {
       if (session.status === CoworkSessionStatusValue.Running || getRuntime().isSessionActive(session.id)) throw new Error(t('modelPresetSessionBusy'));
+      const projection = { contextWindowOverride: tokens as number | null, contextWindowOwnerKey: tokens ? owner : null };
       await dependencies.patchSession(session.id, {
         contextWindow: tokens === null ? presetContextWindowSelection(model, presetId) : userContextWindowSelection(tokens as number, presetId),
-      });
+      }, projection);
       if (!isCurrent() || owner !== ownerKey()) throw new Error(t('authAccountChanged'));
       dependencies.assertSessionAccess(session.id);
       const latest = getSessions().getSession(session.id);
-      if (latest?.modelOverride !== session.modelOverride || latest.modelPresetId !== session.modelPresetId) throw new Error(t('modelContextWindowUnavailable'));
-      getSessions().updateSession(session.id, { contextWindowOverride: tokens as number | null, contextWindowOwnerKey: tokens ? owner : null }, { touchUpdatedAt: false });
+      if (!latest || latest.modelOverride !== session.modelOverride || latest.modelPresetId !== session.modelPresetId
+        || (latest.contextWindowOverride ?? null) !== projection.contextWindowOverride || (latest.contextWindowOwnerKey ?? null) !== projection.contextWindowOwnerKey) {
+        throw new Error(t('modelContextWindowUnavailable'));
+      }
     }
     const key = `${PREFERENCE_KEY_PREFIX}${owner}`;
     const saved = { ...getStore().get<Record<string, number>>(key) };

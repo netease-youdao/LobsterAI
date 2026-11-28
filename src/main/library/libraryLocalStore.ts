@@ -40,7 +40,7 @@ import type {
   LocalArtifactItem,
 } from '../../shared/library/types';
 import type { RemoteOwner } from '../../shared/remote/constants';
-import { sessionVisibilitySql } from '../agentOwnership';
+import { scopedSessionVisibilitySql } from '../agentOwnership';
 import { listLibraryLocalTaskGroups, listLibraryLocalTaskItems } from './libraryLocalTaskQuery';
 
 interface LocalArtifactRow {
@@ -115,8 +115,8 @@ export type LibraryStoredLocalArtifact = Omit<LocalArtifactItem, 'latestSession'
   latestSession?: LibrarySessionRef;
 };
 
-const visibleTaskRelation = (actor: RemoteOwner | null | undefined) => {
-  const access = sessionVisibilitySql(actor, 'visible_session');
+const visibleTaskRelation = (db: Database.Database, actor: RemoteOwner | null | undefined) => {
+  const access = scopedSessionVisibilitySql(db, actor, 'visible_session');
   return { sql: `EXISTS (
     SELECT 1 FROM library_artifact_sessions visible_relation
     JOIN cowork_sessions visible_session ON visible_session.id=visible_relation.session_id
@@ -190,8 +190,8 @@ export class LibraryLocalStore {
     if (options.cursor !== undefined && !cursor) {
       throw new LibraryLocalDataError(LibraryErrorCode.InvalidCursor, 'Invalid local library cursor.');
     }
-    const visible = visibleTaskRelation(actor);
-    const access = sessionVisibilitySql(actor);
+    const visible = visibleTaskRelation(this.db, actor);
+    const access = scopedSessionVisibilitySql(this.db, actor);
     const where: string[] = [visible.sql];
     const params: Array<string | number> = [...visible.parameters];
 
@@ -317,7 +317,7 @@ export class LibraryLocalStore {
     const pathKey = process.platform === 'win32'
       ? normalizedPath.replace(/\\/g, '/').toLowerCase()
       : normalizedPath;
-    const visible = visibleTaskRelation(actor);
+    const visible = visibleTaskRelation(this.db, actor);
     const row = this.db.prepare(`
       SELECT (a.availability <> ? AND ${visible.sql}) AS visible
       FROM library_local_artifacts a WHERE a.path_key = ?
@@ -326,7 +326,7 @@ export class LibraryLocalStore {
   }
 
   getDetail(itemId: string, actor?: RemoteOwner | null): LibraryLocalDetailData | null {
-    const visible = visibleTaskRelation(actor);
+    const visible = visibleTaskRelation(this.db, actor);
     requireIdentifier(itemId);
     const row = this.db.prepare(`
       SELECT a.*
@@ -343,7 +343,7 @@ export class LibraryLocalStore {
   }
 
   getVisibleItem(itemId: string, actor?: RemoteOwner | null): LocalArtifactItem | null {
-    const visible = visibleTaskRelation(actor);
+    const visible = visibleTaskRelation(this.db, actor);
     requireIdentifier(itemId);
     const row = this.db.prepare(`
       SELECT a.*
@@ -357,7 +357,7 @@ export class LibraryLocalStore {
   }
 
   getVisibleItems(itemIds: string[], actor?: RemoteOwner | null): LibraryGetLocalItemsData {
-    const visible = visibleTaskRelation(actor);
+    const visible = visibleTaskRelation(this.db, actor);
     if (itemIds.length === 0) return { items: [], unavailableItemIds: [] };
     itemIds.forEach(requireIdentifier);
     const placeholders = itemIds.map(() => '?').join(',');
@@ -390,7 +390,7 @@ export class LibraryLocalStore {
   }
 
   sessionExists(sessionId: string, actor?: RemoteOwner | null): boolean {
-    const access = sessionVisibilitySql(actor);
+    const access = scopedSessionVisibilitySql(this.db, actor);
     return Boolean(this.db.prepare(`SELECT 1 FROM cowork_sessions s WHERE s.id = ? AND (${access.sql})`).get(sessionId, ...access.parameters));
   }
 
@@ -421,7 +421,7 @@ export class LibraryLocalStore {
     clientSourceKey?: string,
     actor?: RemoteOwner | null,
   ): LibrarySessionRef | undefined {
-    const access = sessionVisibilitySql(actor);
+    const access = scopedSessionVisibilitySql(this.db, actor);
     if (sessionId) {
       const session = this.db.prepare(`
         SELECT id, title, agent_id, created_at, updated_at FROM cowork_sessions s WHERE id = ? AND (${access.sql})
@@ -926,7 +926,7 @@ export class LibraryLocalStore {
   }
 
   private readRelations(itemIds: string[], actor?: RemoteOwner | null): RelationRow[] {
-    const access = sessionVisibilitySql(actor);
+    const access = scopedSessionVisibilitySql(this.db, actor);
     if (itemIds.length === 0) return [];
     const placeholders = itemIds.map(() => '?').join(',');
     return this.db.prepare(`

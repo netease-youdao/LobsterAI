@@ -30,6 +30,28 @@ function reopen(store: RemoteStore): RemoteHistoryStore {
   const history = new RemoteHistoryStore(store); cleanup.push(() => history.close()); return history;
 }
 describe('v3 history isolation and migration', () => {
+  it('closes history and control WAL handles on final shutdown and fences delayed readers', async () => {
+    const { store, context, directory } = fixture();
+    store.history.prepare(context);
+    expect(store.history.status().available).toBe(true);
+    const control = new RemoteAvailabilityStore(store.db);
+    const handle = control.db;
+    expect(handle.open).toBe(true);
+    control.dispose();
+    await store.closeSynchronization();
+    expect(handle.open).toBe(false);
+    expect(() => control.db).toThrow('closed');
+    expect(store.history.status().available).toBe(false);
+    for (const name of ['remote-sync.sqlite', 'remote-control.sqlite']) {
+      fs.renameSync(path.join(directory, name), path.join(directory, name + '.old'));
+    }
+    await store.flushProjections();
+    store.history.prepare(context);
+    expect(store.history.status().available).toBe(false);
+    expect(fs.existsSync(path.join(directory, 'remote-sync.sqlite'))).toBe(false);
+    expect(fs.existsSync(path.join(directory, 'remote-control.sqlite'))).toBe(false);
+  });
+
   it('compacts only terminal payloads while retaining immutable replay proof across restart', () => {
     const { store,context } = fixture(); store.history.prepare(context);
     const request = { checkpointState: { operationId: 'checkpoint' }, snapshot: { records: ['x'.repeat(100_000)] },

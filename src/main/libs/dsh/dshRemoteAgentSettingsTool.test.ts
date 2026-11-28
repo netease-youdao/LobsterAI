@@ -10,7 +10,7 @@ import { DSH_REMOTE_BINDING_VERSION } from './dshRemoteTurnEvidence';
 let close = () => {};
 afterEach(() => { close(); });
 
-function fixture() {
+function fixture(conversationReady = true) {
   const ctx = { agentId: 'agent', coworkSessionId: 'local', sessionId: 'native', remoteRequestId: 'request', callId: 'call' };
   const args = { action: 'read', section: 'identity' };
   const owner = { userId: 'owner', scopeKey: 'personal' };
@@ -22,7 +22,7 @@ function fixture() {
     run: () => ({ runId: 'run', status: RemoteRunStatus.Running }), owner: () => owner, assertNoDeletionEffect: vi.fn(),
     assertActor: vi.fn(), isTaskAdmitted: () => true };
   const store = { getSession: () => row, assertAgentAccess: vi.fn(), remote } as unknown as CoworkStore;
-  const protocol = { readConversationSection: read } as unknown as RemoteAgentSettingsProtocol;
+  const protocol = { readConversationSection: read, conversationAvailable: () => conversationReady } as unknown as RemoteAgentSettingsProtocol;
   close = attachDshRemoteAgentSettingsReader({ store, owner: () => owner, protocol: () => protocol, routeEpoch: () => 1, assertActiveTurn: activeTurn });
   const provider = createDshRemoteAgentSettingsProvider();
   const invoke = () => provider.execute(AgentSettingsPrivateTool, args, ctx);
@@ -58,4 +58,12 @@ test('model supplied target, writes, ad hoc desktop calls and newly inaccessible
     return { revision: 'revision', value: { text: 'private' } };
   });
   await expect(f.invoke()).rejects.toThrow('CONVERSATION_SOURCE_INVALID');
+});
+
+test('a read-only phone settings page does not publish a conversation tool', async () => {
+  const f = fixture(false);
+  expect(f.provider.listDescriptors()).toEqual([]);
+  await expect(f.invoke()).rejects.toThrow('SETTINGS_UNAVAILABLE');
+  expect(f.activeTurn).not.toHaveBeenCalled();
+  expect(f.read).not.toHaveBeenCalled();
 });

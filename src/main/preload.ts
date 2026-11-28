@@ -167,7 +167,7 @@ import type { NeteaseMailAuthorizationOptions, NeteaseMailBridge, NeteaseMailCon
 import { OpenClawEngineIpc } from '../shared/openclawEngine/constants';
 import { OpenClawUserConfigIpc } from '../shared/openclawUserConfig/constants';
 import { OwnershipIpc } from '../shared/ownership/constants';
-import type { OwnershipCommitRequest, OwnershipTarget } from '../shared/ownership/types';
+import type { OwnershipCommitRequest, OwnershipPreviewRequest, OwnershipTarget } from '../shared/ownership/types';
 import { PermissionIpcChannel } from '../shared/permissions/constants';
 import type { Platform } from '../shared/platform';
 import { type PptAssetRequest, type PptCatalog, PptCreationIpc, type PptPreparedFile } from '../shared/pptCreation/constants';
@@ -308,7 +308,7 @@ contextBridge.exposeInMainWorld('electron', {
   } satisfies DesktopCompanionBridge,
   ownership: {
     getDetail: (target: OwnershipTarget) => ipcRenderer.invoke(OwnershipIpc.GetDetail, target),
-    preview: (target: OwnershipTarget) => ipcRenderer.invoke(OwnershipIpc.Preview, target),
+    preview: (target: OwnershipPreviewRequest) => ipcRenderer.invoke(OwnershipIpc.Preview, target),
     commit: (input: OwnershipCommitRequest) => ipcRenderer.invoke(OwnershipIpc.Commit, input),
     getResult: (input: { requestId: string }) => ipcRenderer.invoke(OwnershipIpc.GetResult, input),
     onChanged: (listener: () => void) => {
@@ -319,7 +319,7 @@ contextBridge.exposeInMainWorld('electron', {
   },
   remote: {
     telemetry: (input: RemoteTelemetryUiInput) => ipcRenderer.send(RemoteTelemetryIpc.Ui, input),
-    state: () => ipcRenderer.invoke(RemoteIpc.State),
+    state: (details?: boolean) => ipcRenderer.invoke(RemoteIpc.State, details),
     queryConnections: (input: RemoteConnectionsRequest) => ipcRenderer.invoke(RemoteIpc.Connections, input),
     removeConnection: (input: RemoteConnectionRemoveRequest) => ipcRenderer.invoke(RemoteIpc.RemoveConnection, input),
     resumeCurrentConnection: (input: RemoteConnectionResumeRequest) => ipcRenderer.invoke(RemoteIpc.ResumeConnection, input),
@@ -330,7 +330,7 @@ contextBridge.exposeInMainWorld('electron', {
       return () => ipcRenderer.removeListener(RemoteIpc.Changed, handler);
     },
     configure: (input: RemoteConfigureRequest) => ipcRenderer.invoke(RemoteIpc.Configure, input),
-    decide: (requestId: string, decision: 'approve' | 'deny') => ipcRenderer.invoke(RemoteIpc.Decide, requestId, decision),
+    decide: (requestId: string, decision: 'approve' | 'deny', expectedAccountEpoch: string) => ipcRenderer.invoke(RemoteIpc.Decide, requestId, decision, expectedAccountEpoch),
   },
   platform: process.platform,
   arch: process.arch,
@@ -890,6 +890,7 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.ReorderPinnedSessions, options),
     renameSession: (options: { sessionId: string; title: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.RenameSession, options),
+    createFromHistory: (id: string, token: string) => ipcRenderer.invoke(CoworkIpcChannel.CreateFromHistory, id, token),
     forkSession: (options: {
       sessionId: string;
       forkedFromMessageId?: string | null;
@@ -1112,8 +1113,8 @@ contextBridge.exposeInMainWorld('electron', {
     },
     onStreamPermission: (callback: (data: { sessionId: string; request: any }) => void) => {
       const handler = (_event: any, data: { sessionId: string; request: any }) => callback(data);
-      ipcRenderer.on('cowork:stream:permission', handler);
-      return () => ipcRenderer.removeListener('cowork:stream:permission', handler);
+      ipcRenderer.on(CoworkIpcChannel.StreamPermission, handler);
+      return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamPermission, handler);
     },
     onStreamPermissionState: (callback: (data: { sessionId: string; state: ApprovalState }) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, data: { sessionId: string; state: ApprovalState }) => callback(data);

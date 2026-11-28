@@ -9,6 +9,7 @@ import type {
   ScheduledTaskStatusEvent,
 } from '../../scheduledTask/types';
 import { store } from '../store';
+import { captureAccountContext } from '../store/accountSessionBoundary';
 import {
   addOrUpdateRun,
   addTask,
@@ -128,12 +129,13 @@ export class ScheduledTaskService {
     const api = window.electron?.scheduledTasks;
     if (!api) return;
 
+    const current = captureAccountContext(() => store.getState().auth);
     const requestId = this.taskListRequestId + 1;
     this.taskListRequestId = requestId;
     store.dispatch(setTaskListStatus(ScheduledTaskDataStatus.Loading));
     try {
       const result = await api.list();
-      if (this.taskListRequestId !== requestId) return;
+      if (!current() || this.taskListRequestId !== requestId) return;
       if (result.ready === false) {
         store.dispatch(setTaskListStatus(ScheduledTaskDataStatus.Starting));
         return;
@@ -146,7 +148,7 @@ export class ScheduledTaskService {
         store.dispatch(setTaskListError(message));
       }
     } catch (err: unknown) {
-      if (this.taskListRequestId !== requestId) return;
+      if (!current() || this.taskListRequestId !== requestId) return;
       const message = err instanceof Error ? err.message : String(err);
       store.dispatch(setTaskListError(message));
       store.dispatch(setError(message));
@@ -156,9 +158,11 @@ export class ScheduledTaskService {
   async createTask(input: ScheduledTaskInput): Promise<string | null> {
     const api = window.electron?.scheduledTasks;
     if (!api) return null;
+    const current = captureAccountContext(() => store.getState().auth);
 
     try {
       const result = await api.create(input);
+      if (!current()) return null;
       if (result.success && result.task) {
         if (hasTaskDataAnomaly(result.task)) {
           const msg = i18nService
@@ -172,6 +176,7 @@ export class ScheduledTaskService {
         throw new Error(result.error || 'Failed to create task');
       }
     } catch (err: unknown) {
+      if (!current()) return null;
       store.dispatch(setError(err instanceof Error ? err.message : String(err)));
       throw err;
     }
@@ -180,9 +185,11 @@ export class ScheduledTaskService {
   async updateTaskById(id: string, input: Partial<ScheduledTaskInput>): Promise<void> {
     const api = window.electron?.scheduledTasks;
     if (!api) return;
+    const current = captureAccountContext(() => store.getState().auth);
 
     try {
       const result = await api.update(id, input);
+      if (!current()) return;
       if (result.success && result.task) {
         store.dispatch(updateTask(result.task));
       } else if (!result.success) {
@@ -191,6 +198,7 @@ export class ScheduledTaskService {
         throw new Error(errorMsg);
       }
     } catch (err: unknown) {
+      if (!current()) return;
       store.dispatch(setError(err instanceof Error ? err.message : String(err)));
       throw err;
     }
@@ -199,14 +207,17 @@ export class ScheduledTaskService {
   async deleteTask(id: string): Promise<void> {
     const api = window.electron?.scheduledTasks;
     if (!api) return;
+    const current = captureAccountContext(() => store.getState().auth);
 
     try {
       const result = await api.delete(id);
+      if (!current()) return;
       if (!result?.success) {
         throw new Error(result?.error || 'Failed to delete task');
       }
       store.dispatch(removeTask(id));
     } catch (err: unknown) {
+      if (!current()) return;
       const message = err instanceof Error ? err.message : String(err);
       showToast(`${i18nService.t('scheduledTasksDeleteFailed')}: ${message}`);
       store.dispatch(setError(message));
@@ -217,6 +228,7 @@ export class ScheduledTaskService {
   async toggleTask(id: string, enabled: boolean): Promise<string | null> {
     const api = window.electron?.scheduledTasks;
     if (!api) return null;
+    const current = captureAccountContext(() => store.getState().auth);
 
     const previous = store.getState().scheduledTask.tasks.find(t => t.id === id);
     // Optimistic: flip the switch immediately so it reacts to the tap, then
@@ -226,6 +238,7 @@ export class ScheduledTaskService {
     }
     try {
       const result = await api.toggle(id, enabled);
+      if (!current()) return null;
       if (!result.success) {
         throw new Error(result.error || 'Failed to toggle task');
       }
@@ -234,6 +247,7 @@ export class ScheduledTaskService {
       }
       return result.warning ?? null;
     } catch (err: unknown) {
+      if (!current()) return null;
       if (previous) {
         store.dispatch(updateTask(previous));
       }
@@ -247,6 +261,7 @@ export class ScheduledTaskService {
   async runManually(id: string): Promise<void> {
     const api = window.electron?.scheduledTasks;
     if (!api) return;
+    const current = captureAccountContext(() => store.getState().auth);
 
     const task = store.getState().scheduledTask.tasks.find(t => t.id === id);
     // Optimistic: flip the task to "running" right away so the button/status
@@ -254,6 +269,7 @@ export class ScheduledTaskService {
     store.dispatch(markTaskRunning(id));
     try {
       const result = await api.runManually(id);
+      if (!current()) return;
       if (!result?.success) {
         throw new Error(result?.error || 'Failed to run task');
       }
@@ -264,6 +280,7 @@ export class ScheduledTaskService {
           : i18nService.t('scheduledTasksRunStartedToastGeneric'),
       );
     } catch (err: unknown) {
+      if (!current()) return;
       const message = err instanceof Error ? err.message : String(err);
       showToast(`${i18nService.t('scheduledTasksRunFailed')}: ${message}`);
       store.dispatch(setError(message));
@@ -276,10 +293,12 @@ export class ScheduledTaskService {
   async stopTask(id: string): Promise<void> {
     const api = window.electron?.scheduledTasks;
     if (!api) return;
+    const current = captureAccountContext(() => store.getState().auth);
 
     try {
       await api.stop(id);
     } catch (err: unknown) {
+      if (!current()) return;
       store.dispatch(setError(err instanceof Error ? err.message : String(err)));
       throw err;
     }
@@ -289,11 +308,12 @@ export class ScheduledTaskService {
     const api = window.electron?.scheduledTasks;
     if (!api) return;
 
+    const current = captureAccountContext(() => store.getState().auth);
     const requestId = (this.runRequestIds.get(taskId) ?? 0) + 1;
     this.runRequestIds.set(taskId, requestId);
     try {
       const result = await api.listRuns(taskId, limit, offset, filter);
-      if (this.runRequestIds.get(taskId) !== requestId) return;
+      if (!current() || this.runRequestIds.get(taskId) !== requestId) return;
       if (result.success && result.runs) {
         const hasMore = result.runs.length >= limit;
         if (offset && offset > 0) {
@@ -303,7 +323,7 @@ export class ScheduledTaskService {
         }
       }
     } catch (err: unknown) {
-      if (this.runRequestIds.get(taskId) !== requestId) return;
+      if (!current() || this.runRequestIds.get(taskId) !== requestId) return;
       store.dispatch(setError(err instanceof Error ? err.message : String(err)));
     }
   }
@@ -317,6 +337,7 @@ export class ScheduledTaskService {
       this.lastAllRunsRequest = { limit, filter };
       store.dispatch(setAllRunsStatus(ScheduledTaskDataStatus.Loading));
     }
+    const current = captureAccountContext(() => store.getState().auth);
     const requestId = this.allRunsRequestId + 1;
     this.allRunsRequestId = requestId;
     try {
@@ -327,7 +348,7 @@ export class ScheduledTaskService {
         filter: describeRunFilter(filter),
       });
       const result = await api.listAllRuns(limit, offset, filter);
-      if (this.allRunsRequestId !== requestId) return;
+      if (!current() || this.allRunsRequestId !== requestId) return;
       if (result.ready === false) {
         console.debug('[ScheduledTasks] all run history request deferred; gateway is not ready', {
           limit,
@@ -362,7 +383,7 @@ export class ScheduledTaskService {
         store.dispatch(setAllRunsError(message));
       }
     } catch (err: unknown) {
-      if (this.allRunsRequestId !== requestId) return;
+      if (!current() || this.allRunsRequestId !== requestId) return;
       const message = err instanceof Error ? err.message : String(err);
       console.warn('[ScheduledTasks] all run history request threw', {
         limit,

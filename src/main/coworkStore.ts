@@ -85,7 +85,7 @@ import {
 } from '../shared/providers/modelThinking';
 import type { RemoteOwner } from '../shared/remote/constants';
 import { RemoteTelemetryEvent } from '../shared/remote/telemetry';
-import { AgentAccessError, AgentOwnerStore, sessionVisibilitySql } from './agentOwnership';
+import { AgentAccessError, AgentOwnerStore, scopedSessionVisibilitySql } from './agentOwnership';
 import { t } from './i18n';
 import {
   buildCoworkContinuityCapsule,
@@ -96,6 +96,7 @@ import { VISIBLE_COWORK_SESSION_SQL } from './libs/agentEngine/subagent/sessionV
 import { deriveForkToolUseId } from './libs/coworkForkToolUseIds';
 import { CoworkMessageEditStore } from './libs/coworkMessageEditStore';
 import { CoworkMessageVersionStore } from './libs/coworkMessageVersionStore';
+import { readTranscriptPageRows } from './libs/dsh/dshTranscriptPageRows';
 import { compactMessageMetadataMedia } from './libs/mediaMetadataCompaction';
 import {
   type SessionProjection,
@@ -947,7 +948,10 @@ export class CoworkStore {
 
   constructor(db: Database.Database, options: { deferRemoteSynchronization?: boolean } = {}) {
     this.db = db;
-    this.remote = new RemoteStore(db, { deferredProjection: true, deferSynchronization: true });
+    this.remote = new RemoteStore(db, {
+      deferredProjection: true, deferSynchronization: true,
+      canReadAnonymousSession: (id, actor) => this.canReadSession(id, actor),
+    });
     this.agentOwnership = new AgentOwnerStore(db);
     if (!options.deferRemoteSynchronization) {
       try { this.remote.initializeSynchronization(); }
@@ -1894,10 +1898,11 @@ export class CoworkStore {
     });
   }
 
-  listSessionIdsByAgent(agentId: string): string[] {
+  listSessionIdsByAgent(agentId: string, actor?: RemoteOwner | null): string[] {
+    const access = scopedSessionVisibilitySql(this.db, actor);
     const rows = this.getAll<{ id: string }>(
-      'SELECT id FROM cowork_sessions WHERE agent_id = ?',
-      [agentId],
+      `SELECT s.id FROM cowork_sessions s WHERE s.agent_id = ? AND ${access.sql}`,
+      [agentId, ...access.parameters],
     );
     return rows.map(row => row.id);
   }
@@ -2066,7 +2071,7 @@ export class CoworkStore {
   private sessionListFilter(agentId: string | undefined, actor: RemoteOwner | null | undefined, query?: string): {
     sql: string; parameters: string[];
   } {
-    const access = sessionVisibilitySql(actor);
+    const access = scopedSessionVisibilitySql(this.db, actor, 's', true);
     const clauses = [access.sql, VISIBLE_COWORK_SESSION_SQL];
     const parameters = [...access.parameters];
     if (agentId) {
@@ -2081,9 +2086,17 @@ export class CoworkStore {
   }
 
   canReadSession(sessionId: string, actor: RemoteOwner | null): boolean {
-    const filter = sessionVisibilitySql(actor);
+    const filter = scopedSessionVisibilitySql(this.db, actor);
     return Boolean(this.db.prepare(`SELECT 1 FROM cowork_sessions s WHERE s.id=? AND (${filter.sql})`)
       .get(sessionId, ...filter.parameters));
+  }
+
+  listVisibleSessionPage(options: CoworkSessionSearchOptions, actor: RemoteOwner | null, pinnedFirst = true) {
+    if (actor === undefined) throw new Error('Session access context is required');
+    return this.db.transaction(() => ({
+      sessions: this.searchSessions(options, actor, pinnedFirst),
+      total: this.countSearchSessions(options, actor),
+    }))();
   }
 
   countSessions(agentId?: string, actor?: RemoteOwner | null): number {
@@ -2270,7 +2283,7 @@ export class CoworkStore {
   }
 
   listRecentCwds(limit: number = 8, actor?: RemoteOwner | null): string[] {
-    const filter = sessionVisibilitySql(actor);
+    const filter = scopedSessionVisibilitySql(this.db, actor);
     interface CwdRow {
       cwd: string;
       updated_at: number;
@@ -2309,6 +2322,10 @@ export class CoworkStore {
       .prepare('SELECT COUNT(*) as count FROM cowork_messages WHERE session_id = ?')
       .get(sessionId) as { count: number } | undefined;
     return row?.count || 0;
+  }
+
+  getTranscriptPageRows(sessionId: string, requestId: string, seqs: number[], linkedSteerCount: number, resultCallIds: string[]): CoworkMessage[] {
+    return readTranscriptPageRows(this.db, sessionId, requestId, seqs, linkedSteerCount, resultCallIds);
   }
 
   getPagedSessionMessages(sessionId: string, limit: number, offset: number): CoworkMessage[] {
@@ -4082,12 +4099,14 @@ export class CoworkStore {
     return this.getAgent(id);
   }
 
-  hasRunningExpertTask(agentId: string): boolean {
+  hasRunningExpertTask(agentId: string, actor?: RemoteOwner | null): boolean {
+    const access = scopedSessionVisibilitySql(this.db, actor);
     return Boolean(this.getOne(
-      'SELECT 1 FROM cowork_sessions WHERE agent_id = ? AND status = ? '
-      + 'UNION ALL SELECT 1 FROM subagent_runs WHERE status = ? '
-      + 'AND (agent_id = ? OR parent_session_id IN (SELECT id FROM cowork_sessions WHERE agent_id = ?)) LIMIT 1',
-      [agentId, CoworkSessionStatusValue.Running, CoworkSessionStatusValue.Running, agentId, agentId],
+      `SELECT 1 FROM cowork_sessions s WHERE s.agent_id = ? AND s.status = ? AND ${access.sql}
+       UNION ALL SELECT 1 FROM subagent_runs r JOIN cowork_sessions s ON s.id = r.parent_session_id
+       WHERE r.status = ? AND (r.agent_id = ? OR s.agent_id = ?) AND ${access.sql} LIMIT 1`,
+      [agentId, CoworkSessionStatusValue.Running, ...access.parameters,
+        CoworkSessionStatusValue.Running, agentId, agentId, ...access.parameters],
     ));
   }
 

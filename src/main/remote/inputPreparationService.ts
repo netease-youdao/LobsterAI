@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'crypto';
-import { constants, createReadStream, promises as fs, realpathSync, statSync } from 'fs';
+import { promises as fs } from 'fs';
 import path from 'path';
 
 import { AgentAccessErrorCode, AgentId } from '../../shared/agent/constants';
+import { explicitAgentModelSelection } from '../../shared/agent/modelSelection';
 import { COWORK_IMAGE_ATTACHMENT_PREVIEW_FALLBACK_MAX_BYTES, type CoworkImageAttachmentPayload, estimateBase64DecodedBytes } from '../../shared/cowork/imageAttachments';
 import { type ModelPresetId, modelPresetModelId, parseModelPresetId } from '../../shared/modelPresets/constants';
 import { OpenClawProviderId } from '../../shared/providers/constants';
@@ -15,6 +16,7 @@ import { payloadHash, sameOwner } from './canonical';
 import type { RemoteAgentCatalog } from './remoteAgentCatalog';
 import { captureRemoteFileTelemetry, remoteFileRequestFailure, remoteFileRequestFailureFields, RemoteFileTelemetry as Telemetry,remoteFileTelemetryReason } from './remoteFileTelemetry';
 import type { RemoteImageContext } from './remoteImageDecoder';
+import { type FileIdentity, inspectRemoteInputPath, readRemoteInputFile, remoteInputPathMatches } from './remoteInputFiles';
 import { RemoteInputError, type RemoteModelCatalog } from './remoteModelCatalog';
 import { remotePublicationAllowed,RemotePublicationKind } from './remotePublicationOrigins';
 import { remoteDiagnosticLog,RemoteInputDiagnostic } from './remoteSyncLog';
@@ -27,7 +29,6 @@ export class RemoteAttachmentError extends RemoteInputError {
 
 export const inputOperationKey = (operationId: string, targetId?: string): string => `inputOperation:${targetId ? `${targetId}:` : ''}${operationId}`;
 
-interface FileIdentity { realPath: string; dev: string; ino: string; size: number; mtimeMs: number }
 interface InputImagePreview { mimeType: string; base64Data: string }
 interface LocalAsset { preview?: InputImagePreview | null; assetId: string; version: string; path: string; identity: FileIdentity; imagePath?: string; imageIdentity?: FileIdentity; imageMime?: string }
 export interface LocalPreparedInput {
@@ -63,23 +64,6 @@ const imageMimes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'
 const maxFileBytes = 100 * 1024 * 1024;
 const maxTotalBytes = 256 * 1024 * 1024;
 const imageFrameBytes = 29_500_000 - 64 * 1024;
-const identity = (filePath: string): FileIdentity => {
-  const value = statSync(filePath);
-  return { realPath: realpathSync(filePath), dev: String(value.dev), ino: String(value.ino), size: value.size, mtimeMs: value.mtimeMs };
-};
-const sameFile = (filePath: string, expected: FileIdentity, directory = false): boolean => {
-  try {
-    const actual = identity(filePath);
-    return actual.realPath === expected.realPath && actual.dev === expected.dev && actual.ino === expected.ino
-      && (directory ? statSync(filePath).isDirectory() : statSync(filePath).isFile() && actual.size === expected.size && actual.mtimeMs === expected.mtimeMs);
-  } catch { return false; }
-};
-const hashFile = async (filePath: string, check: () => void): Promise<string> => {
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(filePath)) { check(); hash.update(chunk); }
-  check(); return hash.digest('hex');
-};
-
 /** No runtime mutation occurs here. An immutable local manifest is required again at dispatch. */
 export class InputPreparationService {
   private operationEpoch = 0;
@@ -205,7 +189,9 @@ export class InputPreparationService {
       if (previous) {
         if (previous.requestHash !== payloadHash(request) || previous.deviceId !== deviceId || !sameOwner(previous.owner, owner)) throw new RemoteInputError(RemoteInputReason.Stale);
         this.validate(previous, owner, deviceId, false);
+        await this.validatePaths(previous, check);
         await this.validateFiles(previous, check);
+        this.validate(previous, owner, deviceId, false);
         check();
         telemetry.emit(Telemetry.Input, { phase: Telemetry.LocalReady, outcome: Telemetry.Succeeded });
         diagnostic(Telemetry.LocalReady, 'success');
@@ -238,18 +224,22 @@ export class InputPreparationService {
         workspaceId = item.defaultWorkspaceId;
         cwd = catalog!.resolve(owner, deviceId, agentId, item.version, workspaceId);
       }
-      await fs.access(cwd, constants.R_OK | constants.W_OK); check();
-      if (!statSync(cwd).isDirectory()) throw new RemoteInputError(RemoteInputReason.Workspace);
-      const directoryIdentity = identity(cwd);
+      let directoryIdentity: FileIdentity;
+      try { directoryIdentity = await inspectRemoteInputPath(cwd, true, true); }
+      catch { check(); throw new RemoteInputError(RemoteInputReason.Workspace); }
+      check();
       const mode = request.input.model.mode;
       if ((!continuation && mode === RemoteInputMode.Session) || !Object.values(RemoteInputMode).includes(mode)) throw new RemoteInputError(RemoteInputReason.Invalid);
+      const explicit = explicitAgentModelSelection(agent);
+      const modelFromAgent = explicit?.model;
       const physical = mode === RemoteInputMode.Selected
         ? this.deps.models.resolve(owner, deviceId, request.input.model.modelRef || '', request.input.model.expectedVersion || '')
         : this.deps.models.resolveRuntime(owner, deviceId, mode === RemoteInputMode.Session
-          ? session?.modelOverride || agent.model || this.deps.getDefaultModel() : agent.model || this.deps.getDefaultModel());
+          ? session?.modelOverride || modelFromAgent || this.deps.getDefaultModel() : modelFromAgent || this.deps.getDefaultModel());
       const presetId = mode === RemoteInputMode.Session ? parseModelPresetId(session?.modelPresetId) : null;
       const model = presetId ? this.deps.models.resolveRuntime(owner, deviceId, `${OpenClawProviderId.LobsteraiServer}/${modelPresetModelId(presetId)}`) : physical;
-      const inheritedThinking = mode === RemoteInputMode.Session ? session?.thinkingLevel : mode === RemoteInputMode.Agent ? agent.thinkingLevel : undefined;
+      const inheritedThinking = mode === RemoteInputMode.Session ? session?.thinkingLevel : mode === RemoteInputMode.Agent
+        ? (explicit ? explicit.thinkingLevel : this.deps.store.getVisibleAgent(AgentId.Main, owner)?.thinkingLevel) : undefined;
       let thinkingLevel = request.input.options?.thinkingLevel ?? (inheritedThinking || model.item.thinking.default);
       // No advertised choices means no mobile override, not loss of the desktop's existing setting.
       const preserveInherited = !presetId && model.item.source === CustomModelSource && model.item.thinking.options.length === 0
@@ -347,7 +337,8 @@ export class InputPreparationService {
               await handle.sync();
             } finally { await handle.close(); }
             check(); await fs.rename(temporary, filePath); check();
-            const file: LocalAsset = { assetId: asset.assetId, version: asset.version, path: filePath, identity: identity(filePath) };
+            const file: LocalAsset = { assetId: asset.assetId, version: asset.version, path: filePath, identity: await inspectRemoteInputPath(filePath) };
+            check();
             if (asset.intent === RemoteInputIntent.Image) {
               decoding = true;
               let image = { path: filePath, mimeType: asset.mimeType };
@@ -363,7 +354,7 @@ export class InputPreparationService {
                 check();
               }
               if (!imageMimes.has(image.mimeType)) throw new RemoteAttachmentError();
-              file.imagePath = image.path; file.imageMime = image.mimeType; file.imageIdentity = identity(image.path);
+              file.imagePath = image.path; file.imageMime = image.mimeType; file.imageIdentity = await inspectRemoteInputPath(image.path); check();
               file.preview = await this.imagePreview(image.path, check) || null;
               frameBytes += 4 * Math.ceil(file.imageIdentity.size / 3);
               if (frameBytes > imageFrameBytes) throw new RemoteAttachmentError();
@@ -393,6 +384,7 @@ export class InputPreparationService {
           ...(localThinking ? { inheritedThinking: localThinking } : {}),
           sessionId: session?.id || null, expectedInputVersion: request.expectedInputVersion || null, expectedControlVersion: request.expectedControlVersion || null,
           files, cacheDirectory: folder, createdAt: Date.now(), expiresAt: Math.min(Date.now() + 15 * 60_000, claim.expiresAt ? Date.parse(claim.expiresAt) : Infinity), boundCommandId: null };
+        await this.validatePaths(prepared, check);
         this.validate(prepared, owner, deviceId, false);
         phase = Telemetry.LocalCommit;
         this.deps.store.remote.put(this.key(claim.preparationId), prepared);
@@ -468,8 +460,29 @@ export class InputPreparationService {
       if (!session || !sameOwner(this.deps.store.remote.owner(session.id), owner) || session.cwd !== prepared.cwd || session.agentId !== input.agentId) throw new RemoteInputError(RemoteInputReason.Stale);
       if (!bound && (this.sessionInputVersion(session.id) !== prepared.expectedInputVersion || this.deps.store.remote.controlVersion(session.id) !== prepared.expectedControlVersion)) throw new RemoteInputError(RemoteInputReason.Version);
     }
-    if (!sameFile(prepared.cwd, prepared.directoryIdentity, true)) throw new RemoteInputError(RemoteInputReason.Workspace);
-    for (const file of prepared.files) if (!sameFile(file.path, file.identity) || file.imagePath && !sameFile(file.imagePath, file.imageIdentity!)) throw new RemoteInputError(RemoteInputReason.Stale);
+  }
+  async validatePaths(prepared: LocalPreparedInput, check: () => void): Promise<void> {
+    check();
+    const directory = await remoteInputPathMatches(prepared.cwd, prepared.directoryIdentity, true);
+    check();
+    if (!directory) throw new RemoteInputError(RemoteInputReason.Workspace);
+    for (const file of prepared.files) {
+      const valid = await remoteInputPathMatches(file.path, file.identity);
+      check();
+      if (!valid) throw new RemoteInputError(RemoteInputReason.Stale);
+      if (file.imagePath) {
+        const image = file.imageIdentity && await remoteInputPathMatches(file.imagePath, file.imageIdentity);
+        check();
+        if (!image) throw new RemoteInputError(RemoteInputReason.Stale);
+      }
+    }
+  }
+  assertCurrentFiles(prepared: LocalPreparedInput, commandId: string): void {
+    const stored = this.read(prepared.preparationId, prepared.owner, prepared.deviceId);
+    const evidence = (input: LocalPreparedInput): unknown => [input.inputDigest, input.requestHash, input.cwd, input.directoryIdentity,
+      input.files.map(file => [file.assetId, file.version, file.path, file.identity, file.imagePath ?? null, file.imageIdentity ?? null, file.imageMime ?? null])];
+    if (stored.cacheCleanup || stored.boundCommandId && stored.boundCommandId !== commandId
+      || payloadHash(evidence(stored)) !== payloadHash(evidence(prepared))) throw new RemoteInputError(RemoteInputReason.Stale);
   }
   bind(prepared: LocalPreparedInput, commandId: string): void {
     this.assertTarget(prepared);
@@ -530,7 +543,20 @@ export class InputPreparationService {
   private async validateFiles(prepared: LocalPreparedInput, check: () => void): Promise<void> {
     for (const file of prepared.files) {
       const asset = prepared.resolvedInput.attachments.find(value => value.assetId === file.assetId && value.version === file.version)!;
-      if (!sameFile(file.path, file.identity) || await hashFile(file.path, check) !== asset.sha256 || !sameFile(file.path, file.identity)) throw new RemoteInputError(RemoteInputReason.Stale);
+      try {
+        const digest = await readRemoteInputFile(file.path, file.identity, check, async handle => {
+          const hash = createHash('sha256');
+          let bytes = 0;
+          for await (const chunk of handle.createReadStream({ autoClose: false })) {
+            check(); bytes += chunk.length;
+            if (bytes > file.identity.size || bytes > maxFileBytes) throw new RemoteInputError(RemoteInputReason.Stale);
+            hash.update(chunk);
+          }
+          if (bytes !== file.identity.size) throw new RemoteInputError(RemoteInputReason.Stale);
+          return hash.digest('hex');
+        });
+        if (digest !== asset.sha256) throw new RemoteInputError(RemoteInputReason.Stale);
+      } catch { check(); throw new RemoteInputError(RemoteInputReason.Stale); }
     }
   }
   async executionOptions(prepared: LocalPreparedInput, check: () => void): Promise<{ prompt: string; modelOverride: string; thinkingLevel?: string; imageAttachments: CoworkImageAttachmentPayload[] }> {
@@ -542,6 +568,7 @@ export class InputPreparationService {
       if (prepared.presetBinding || prepared.inheritedThinking !== undefined) this.validate(prepared, prepared.owner, prepared.deviceId, true);
     };
     check();
+    await this.validatePaths(prepared, check);
     await this.validateFiles(prepared, check);
     check();
     const imageAttachments: CoworkImageAttachmentPayload[] = [];
@@ -550,13 +577,29 @@ export class InputPreparationService {
       check();
       const asset = prepared.resolvedInput.attachments.find(value => value.assetId === file.assetId)!;
       if (asset.intent === RemoteInputIntent.Image) {
-        if (!sameFile(file.imagePath!, file.imageIdentity!)) throw new RemoteInputError(RemoteInputReason.Stale);
-        const data = await fs.readFile(file.imagePath!); check();
-        if (!sameFile(file.imagePath!, file.imageIdentity!)) throw new RemoteInputError(RemoteInputReason.Stale);
+        let data: Buffer;
+        try {
+          const size = file.imageIdentity!.size;
+          if (!Number.isSafeInteger(size) || size < 0 || size > imageFrameBytes) throw new RemoteInputError(RemoteInputReason.Stale);
+          data = await readRemoteInputFile(file.imagePath!, file.imageIdentity!, check, async handle => {
+            const image = Buffer.alloc(size);
+            let offset = 0;
+            while (offset < size) {
+              const result = await handle.read(image, offset, Math.min(64 * 1024, size - offset), offset);
+              check();
+              if (!result.bytesRead) throw new RemoteInputError(RemoteInputReason.Stale);
+              offset += result.bytesRead;
+            }
+            return image;
+          });
+        }
+        catch { check(); throw new RemoteInputError(RemoteInputReason.Stale); }
+        check();
         // Preparations saved before preview support can still produce a desktop thumbnail.
         const preview = file.preview === undefined ? await this.imagePreview(file.imagePath!, check) : file.preview;
         check();
-        if (!sameFile(file.imagePath!, file.imageIdentity!)) throw new RemoteInputError(RemoteInputReason.Stale);
+        if (!await remoteInputPathMatches(file.imagePath!, file.imageIdentity!)) throw new RemoteInputError(RemoteInputReason.Stale);
+        check();
         imageAttachments.push({ name: asset.fileName, mimeType: file.imageMime!, base64Data: data.toString('base64'), sizeBytes: data.length, localPath: file.path,
           ...(preview ? { previewBase64Data: preview.base64Data, previewMimeType: preview.mimeType } : {}) });
         // Large images without a thumbnail are omitted by the shared preview builder.

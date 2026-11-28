@@ -33,7 +33,7 @@ function fixture(create = false, initialTargetId: string | null = null, initialM
     remote.assignNew('local', owner, 'local_create'); remote.bindRemote('local', 'remote', 'pc'); return { id: 'local' };
   };
   if (!create) remote.transaction(() => insert(modelOverride, thinkingLevel));
-  const store = { remote, getConfig: () => ({ systemPrompt: '' }), assertAgentAccess: vi.fn(),
+  const store = { remote, runSessionTransaction: <T>(operation: () => T) => remote.transaction(operation), getConfig: () => ({ systemPrompt: '' }), assertAgentAccess: vi.fn(),
     getSession: () => ({ id: 'local', agentId: 'main', cwd, modelOverride, thinkingLevel, modelPresetId }),
     getAgent: () => ({ enabled: true, model: 'provider/new' }),
     agentOwnership: { get: () => ({ version: '1', ownerKind: 'default', deletedAt: null }), canView: () => true },
@@ -50,7 +50,7 @@ function fixture(create = false, initialTargetId: string | null = null, initialM
   const input: RemoteResolvedInput = { text: 'hello', agentId: 'main', expectedAgentVersion: '1', workspaceId: 'ws',
     model: { modelRef: 'new-model', version: '1' }, options: inheritedThinking ? {} : { thinkingLevel: 'high' }, attachments: [] };
   const manifest = { preparationId: 'prep', deviceId: 'pc', owner, targetId: targetId ?? undefined, resolvedInput: input, inputDigest: payloadHash(input), runtimeRef: 'provider/new', cwd, ...(inheritedThinking ? { inheritedThinking: 'high' } : {}) } as LocalPreparedInput;
-  const preparations = { read: () => manifest, validate: vi.fn(), bind: vi.fn(), executionOptions: async () => ({ prompt: 'hello', modelOverride: 'provider/new', thinkingLevel: 'high', imageAttachments: [] }) } as unknown as InputPreparationService;
+  const preparations = { read: () => manifest, validate: vi.fn(), validatePaths: vi.fn(async () => {}), assertCurrentFiles: vi.fn(), bind: vi.fn(), executionOptions: async () => ({ prompt: 'hello', modelOverride: 'provider/new', thinkingLevel: 'high', imageAttachments: [] }) } as unknown as InputPreparationService;
   const resolveModel = vi.fn(() => {
     if (targetId !== initialTargetId) throw new Error('Old model reference is unavailable on the current target');
     return { item: { modelRef: 'new-model', version: '1', source: 'custom', displayName: 'Chat', providerLabel: 'Custom', thinking: { options: ['low', 'high'], default: 'low' } } };
@@ -80,6 +80,29 @@ it('retains the dispatched DSH model fence when the native acknowledgement is lo
   expect(runtime.patchSession).not.toHaveBeenCalled();
   expect(send).not.toHaveBeenCalled();
   expect(remote.get('inputFence:local')).toMatchObject({ operationId: 'cmd', phase: RemoteInputOperationPhase.Dispatched });
+});
+
+it('settles a lost model response only from the original native operation and never resends the prompt', async () => {
+  const f = fixture();
+  const proof = { nativeId: 'native', targetHash: 'a'.repeat(64) };
+  let matched = false;
+  const inspect = vi.fn(async (_id: string, operationId: string, target: unknown) => matched && operationId === 'cmd' && JSON.stringify(target) === JSON.stringify(proof));
+  Object.assign(f.runtime, {
+    patchRemoteSession: async (_id: string, _patch: unknown, beforeDispatch: (receipt: typeof proof) => void) => {
+      beforeDispatch(proof); throw new Error('response lost');
+    },
+    queryModelOperation: inspect,
+  });
+  await expect(f.service.execute(f.entry, () => true)).rejects.toThrow('response lost');
+  expect(await f.service.reconcileSession('local')).toBe(false);
+  expect(f.store.getSession('local')?.modelOverride).toBe('provider/old');
+  matched = true;
+  expect(await f.service.reconcileSession('local')).toBe(true);
+  expect(await f.service.reconcileSession('local')).toBe(true);
+  expect(f.store.getSession('local')).toMatchObject({ modelOverride: 'provider/new', thinkingLevel: 'high' });
+  expect(f.remote.run('local')?.status).toBe('interrupted');
+  expect(f.remote.get('inputFence:local')).toBeNull();
+  expect(f.send).not.toHaveBeenCalled();
 });
 
 it('starts a v2 task with the frozen session model and thinking override', async () => {

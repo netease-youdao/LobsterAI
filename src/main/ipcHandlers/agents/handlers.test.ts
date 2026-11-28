@@ -70,6 +70,33 @@ function setup(
   };
 }
 
+test('a catalog update or pending upgrade from an earlier account epoch cannot be reused', async () => {
+  let epoch = 1;
+  let release!: () => void;
+  const catalog = new Promise<void>(resolve => { release = resolve; });
+  const manager = {
+    getAgent: () => ({ id: 'expert', presetId: 'preset' }),
+    captureOwner: () => null, assertCurrentOwner: vi.fn(), assertAgentAccess: vi.fn(),
+    getExpertCatalog: vi.fn(async () => { await catalog; return { experts: [{ id: 'preset', revision: 2 }] }; }),
+  };
+  const dismissPresetUpdate = vi.fn();
+  registerAgentHandlers({
+    captureAccount: () => { const original = epoch; return () => original === epoch; },
+    getAgentManager: () => manager, getCoworkStore: () => ({ dismissPresetUpdate }),
+  } as unknown as AgentHandlerDeps);
+  const invoke = (channel: string) => vi.mocked(ipcMain.handle).mock.calls.find(([name]) => name === channel)![1](
+    {} as Electron.IpcMainInvokeEvent, 'expert', 2);
+  const dismiss = invoke(AgentIpcChannel.DismissPresetUpdate);
+  const upgrade = invoke(AgentIpcChannel.UpgradePreset);
+  epoch++;
+  await expect(invoke(AgentIpcChannel.UpgradePreset)).rejects.toMatchObject({ code: AgentAccessErrorCode.AccountChanged });
+  release();
+  await expect(dismiss).rejects.toMatchObject({ code: AgentAccessErrorCode.AccountChanged });
+  await expect(upgrade).rejects.toMatchObject({ code: AgentAccessErrorCode.AccountChanged });
+  expect(dismissPresetUpdate).not.toHaveBeenCalled();
+  expect(manager.getExpertCatalog).toHaveBeenCalledTimes(2);
+});
+
 test('summon uses the renderer new-task selection instead of re-resolving a global custom model', async () => {
   const { invoke, addPresetAgent, resolveDefaultAgentModelRef } = setup(vi.fn().mockResolvedValue({ success: true }));
   expect(await invoke({ model: 'lobsterai-server/yd-fast', thinkingLevel: ModelThinkingLevel.High })).toMatchObject({ success: true });

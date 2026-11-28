@@ -48,7 +48,8 @@ async function fixture() {
   });
   bridge.owner = owner; bridge.registration = { deviceId: 'pc', ...owner, metadataVersion: '1' };
   bridge.sameAccountAccess = true; bridge.inputCapabilities = [RemoteInputCapability.Schema];
-  store.put('settings:poll-user:personal', { enabled: true, name: 'PC', settingsVersion: '1', workspaces: [] });
+  store.put('settings:poll-user:personal', { enabled: true, name: 'PC', settingsVersion: '1',
+    workspaces: [{ workspaceId: 'default', name: 'Default', path: '/tmp', available: true }] });
   bridge.writeSettings = vi.fn(async () => {});
   bridge.refreshCapabilities = vi.fn(async () => { bridge.lastCapabilityCheck = Date.now(); });
   bridge.lastCapabilityCheck = Date.now();

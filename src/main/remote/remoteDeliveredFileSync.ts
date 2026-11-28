@@ -33,7 +33,7 @@ interface PendingRun {
 interface DeliveryMessage { id: string; type: string; content: string | null; metadata: Record<string, unknown> }
 const terminal = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
 const writeTools = new Set(['write', 'edit', 'multiedit', 'write_file', 'edit_file', 'create_file']);
-const shellTools = new Set(['exec', 'bash']);
+const shellTools = new Set(['exec', 'bash', 'pwsh']);
 const MAX_PENDING_RUNS = 32;
 const MAX_FINAL_AGE_MS = 10 * 60_000;
 
@@ -125,6 +125,10 @@ export class RemoteDeliveredFileSync {
       const call = messages.find(message => message.type === 'tool_use' && message.metadata.toolUseId === result.metadata.toolUseId);
       const toolName = String(call?.metadata.toolName || '').toLowerCase();
       if (writeTools.has(toolName)) return true;
+      if (toolName === 'str_replace_editor') {
+        const input = call?.metadata.toolInput as { command?: string } | undefined;
+        return ['create', 'str_replace', 'insert'].includes(input?.command ?? '');
+      }
       const details = result.metadata.toolResultDetails as { exitCode?: unknown; status?: unknown } | undefined;
       return shellTools.has(toolName) && details?.exitCode === 0 && details.status !== 'running';
     });

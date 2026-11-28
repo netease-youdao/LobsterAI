@@ -27,7 +27,8 @@ describe('live encoder process lifecycle', () => {
   });
   it('kills a hung child on budget and retains only one child slot', async () => {
     const f = fixture("process.once('message',()=>{while(true){}});");
-    const job = new RemoteLiveProjectionJob(f.filename,100);
+    // The healthy replacement also has to start a real Node process within this budget.
+    const job = new RemoteLiveProjectionJob(f.filename);
     await expect(job.project(f.db,f.input)).rejects.toThrow('REMOTE_LIVE_ENCODER_BUDGET');
     fs.writeFileSync(f.filename,"process.once('message',r=>process.send({jobId:r.jobId,result:null}));");
     await expect(job.project(f.db,f.input)).resolves.toBeNull();

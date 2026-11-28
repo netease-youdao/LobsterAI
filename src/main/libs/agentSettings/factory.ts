@@ -1,4 +1,5 @@
-import { AgentId, AgentSource } from '../../../shared/agent/constants';
+import { SubagentCollaborationMode } from '../../../shared/agent/constants';
+import { AgentId, AgentModelSelectionMode, AgentSource } from '../../../shared/agent/constants';
 import { parseModelThinkingLevel } from '../../../shared/providers/modelThinking';
 import type { RemoteOwner } from '../../../shared/remote/constants';
 import { RemoteInputReason } from '../../../shared/remote/input';
@@ -82,7 +83,7 @@ export function createAgentSettingsService(options: AgentSettingsFactoryOptions)
       for (const id of patch.subagentAllowAgentIds ?? []) assertAgent({ ...context, agentId: id });
       // Local entry points own the local-writer guard; this call already holds the same runtime lease.
       const { thinkingLevel, ...fields } = patch;
-      const normalized: UpdateAgentRequest = { ...fields };
+      const normalized: UpdateAgentRequest = { ...fields, ...(fields.model ? { modelSelectionMode: AgentModelSelectionMode.Explicit } : {}) };
       if (thinkingLevel !== undefined) {
         const parsed = thinkingLevel === '' ? '' : parseModelThinkingLevel(thinkingLevel);
         if (parsed === undefined) throw new AgentSettingsError(AgentSettingsReason.Invalid);
@@ -94,13 +95,13 @@ export function createAgentSettingsService(options: AgentSettingsFactoryOptions)
       catch (error) { console.warn('[AgentSettings] Failed to notify desktop readers:', error); }
     },
     readModel(context, agent) {
-      const inherited = !agent.model;
-      const runtimeRef = agent.model || options.getDefaultModel();
+      const inherited = agent.modelSelectionMode === AgentModelSelectionMode.Inherit || !agent.model;
+      const runtimeRef = inherited ? options.getDefaultModel() : agent.model;
       if (!runtimeRef) return { modelRef: null, modelVersion: null, thinkingLevel: null, inherited,
         selectionState: 'unconfigured', unavailableReason: null };
       try {
         const { item } = options.models.resolveRuntime(context.owner, context.deviceId, runtimeRef);
-        const thinking = agent.thinkingLevel || item.thinking.default;
+        const thinking = (!inherited && agent.thinkingLevel) || item.thinking.default;
         if (thinking && !item.thinking.options.includes(thinking)) return { modelRef: item.modelRef, modelVersion: item.version,
           thinkingLevel: null, inherited, selectionState: 'unavailable', unavailableReason: RemoteInputReason.Invalid };
         return { modelRef: item.modelRef, modelVersion: item.version, thinkingLevel: thinking || null, inherited,
@@ -143,7 +144,14 @@ export function createAgentSettingsService(options: AgentSettingsFactoryOptions)
       runtimeReady = isSettingsEncryptionAvailable(options.protection) && await options.runtime.ready();
       return runtimeReady;
     },
-    listAgents: () => options.agents.listAgents().filter(agent => agent.enabled
-      && options.store.agentOwnership.canPublish(agent.id, options.agents.captureOwner())).map(agent => ({ agentId: agent.id, name: agent.name })),
+    listAgents: () => {
+      const owner = options.agents.captureOwner();
+      const agents = options.agents.listAgents().filter(agent => agent.enabled && options.store.agentOwnership.canPublish(agent.id, owner));
+      return agents.map(agent => ({
+        agentId: agent.id, name: agent.name,
+        collaborationReadOnly: agent.subagentCollaborationMode === SubagentCollaborationMode.All || agent.subagentCollaborationMode === SubagentCollaborationMode.Disabled,
+        collaborationUnavailable: agents.length - 1 > 200 || (agent.subagentCollaborationMode === SubagentCollaborationMode.All && agents.length - 1 > 50),
+      }));
+    },
   };
 }

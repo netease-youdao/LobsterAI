@@ -94,6 +94,18 @@ describe('LibraryLocalStore', () => {
     })();
   };
 
+  test('hides files attached to an anonymous conversation with a private Agent', () => {
+    insertSession('session-1', 'Private source title', 100);
+    db.exec(`CREATE TABLE IF NOT EXISTS cowork_session_ownership(session_id TEXT, owner_user_id TEXT, owner_scope_key TEXT, ownership_status TEXT);
+      CREATE TABLE agent_ownership(agent_id TEXT, owner_kind TEXT, owner_user_id TEXT, owner_scope_key TEXT, deleted_at INTEGER);
+      INSERT INTO agent_ownership VALUES('private','owned','a','personal',NULL);
+      UPDATE cowork_sessions SET agent_id='private' WHERE id='session-1'`);
+    const item = upsertLinkedFile();
+    expect(store.getVisibleItem(item.itemId, { userId: 'a', scopeKey: 'personal' })).toBeTruthy();
+    expect(store.getVisibleItem(item.itemId, { userId: 'b', scopeKey: 'personal' })).toBeNull();
+    expect(store.sessionExists('session-1', null)).toBe(false);
+  });
+
   test('keeps one artifact with many sessions and resolves the latest valid session', () => {
     insertSession('session-1', 'First session', 100);
     insertSession('session-2', 'Latest session', 200);

@@ -376,6 +376,8 @@ async function checkLiveBoot(env) {
       }
     }
     if (health.remoteTurnEvidenceVersion !== 1) throw new Error('Missing correlated session evidence operations');
+    if (health.desktopTurnStopVersion !== 1) throw new Error('Missing exact desktop stop support');
+    if (health.remoteModelReceiptVersion !== 1) throw new Error('Missing durable model receipts');
     const receiptEndpoint = '$events/lobster-capabilities';
     const receiptResponse = await httpRequest(`${origin}/api/${receiptEndpoint}`, {
       method: 'POST',

@@ -326,6 +326,30 @@ const recurringJob = {
   payload: { kind: 'agentTurn', message: 'Wait' },
 } as const;
 
+test('separates older and imported task origins without changing their schedule or enabled state', () => {
+  const db = createMemoryDb();
+  const seed = new LobsterScheduler({ db });
+  const old = seed.createTask({ ...recurringJob, enabled: true });
+  db.exec('ALTER TABLE lobster_scheduled_tasks DROP COLUMN creation_guard_version');
+  const upgraded = new LobsterScheduler({ db });
+  upgraded.importLegacyJobs([{ id: 'imported', input: recurringJob }]);
+  const current = upgraded.createTask(recurringJob);
+  const reopened = new LobsterScheduler({ db });
+  expect(reopened.getTask(old.id)).toMatchObject({ requiresOriginReview: true, enabled: true, schedule: old.schedule });
+  expect(reopened.getTask('imported')).toMatchObject({ requiresOriginReview: true, enabled: false });
+  expect(reopened.listTasks().find(task => task.id === current.id)?.requiresOriginReview).toBeUndefined();
+});
+
+test('checks the selected Agent on create and update before changing the task', () => {
+  const scheduler = new LobsterScheduler({ db: createMemoryDb(), ownership: {
+    agentOwnership: { canView: agentId => agentId === 'main' },
+  } });
+  expect(() => scheduler.createTask({ ...recurringJob, agentId: 'foreign' })).toThrow();
+  const task = scheduler.createTask(recurringJob);
+  expect(() => scheduler.updateTask(task.id, { agentId: 'foreign', name: 'denied' })).toThrow();
+  expect(scheduler.getTask(task.id)?.name).toBe(recurringJob.name);
+});
+
 test('isolates owner-bound DSH tasks and run history without claiming imported tasks', async () => {
   const db = createMemoryDb();
   db.exec(`CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,title TEXT,created_at INTEGER,updated_at INTEGER,status TEXT);

@@ -5,6 +5,9 @@ import { formatCoworkErrorDetailText, parseCoworkErrorDetail } from '../../share
 import { RemoteReply, type RemoteReplyBlock,RemoteReplyBlockType } from '../../shared/remote/reply';
 import { stableJson } from './canonical';
 import { buildRemoteAnnotationText } from './remoteAnnotationText';
+import { redactReplyText, redactReplyValue } from './remoteTextRedaction';
+
+export { redactReplyText, redactReplyValue } from './remoteTextRedaction';
 
 /** Match the renderer's hidden runtime notices rather than exposing internal compaction input. */
 export function isPublicReplyMessage(row: { type: string; content: string; metadata?: string | null }): boolean {
@@ -17,17 +20,6 @@ export function isPublicReplyMessage(row: { type: string; content: string; metad
     if (!row.content?.trim() && !metadata.error && metadata.kind !== CoworkSystemMessageKind.ContextCompaction) return false;
   }
   return true;
-}
-const secretField = /^(?:api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|proxy[_-]?authorization|password|passwd|secret|client[_-]?secret|cookie|set-cookie)$/i;
-/** Only recognizable credential fields are masked. Ordinary file paths remain visible text. */
-export function redactReplyText(text: string): string {
-  return text.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]').replace(/((?:["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|password|client[_-]?secret)["']?)\s*[:=]\s*)("[^"\n]*"|'[^'\n]*'|[^\s,;}]+)/gi, '$1[redacted]');
-}
-export function redactReplyValue(value: unknown): unknown {
-  if (typeof value === 'string') return redactReplyText(value);
-  if (Array.isArray(value)) return value.map(redactReplyValue);
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, secretField.test(key) ? '[redacted]' : redactReplyValue(item)]));
-  return value;
 }
 export const replyBlockId = (messageId: string, part: string): string => createHash('sha256').update(`${messageId}:${part}`).digest('hex').slice(0, 32);
 /** Preserve published IDs; normalize runtime-only nested IDs to the remote wire contract. */

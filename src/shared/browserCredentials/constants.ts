@@ -154,5 +154,6 @@ export const BrowserCredentialTimeout = {
 export const BrowserCredentialMcpServer = {
   Name: 'lobster-browser-credentials',
   ToolSetArgument: '--lobster-tool-set=credentials',
+  WithoutCredentialsArgument: '--lobster-tool-set=browser-only',
   ModelToolName: 'lobster-browser-credentials__login_with_saved_credential',
 } as const;

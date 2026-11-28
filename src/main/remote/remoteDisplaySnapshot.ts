@@ -11,6 +11,7 @@ interface SnapshotJob {
 interface Snapshot<T> { value: T; storedAt: number; retained: boolean }
 interface RemoteDisplaySnapshotOptions<T> {
   /** Owns the worker's five-second deadline and must settle only after cancellation/exit is confirmed. */
+  onDemand?: boolean;
   produce(contextKey: string, signal: AbortSignal): Promise<T | null>;
   /** Only for quiescent state whose writes explicitly invalidate this cache. */
   retainUntilInvalidated?(value: T): boolean;
@@ -30,14 +31,14 @@ export class RemoteDisplaySnapshot<T> {
 
   constructor(private readonly options: RemoteDisplaySnapshotOptions<T>) {}
 
-  read(contextKey: string | null): T | null {
+  read(contextKey: string | null, requested = true): T | null {
     if (this.stopped) return null;
     if (contextKey !== this.contextKey) {
       this.contextKey = contextKey;
       this.nextRefreshAt = 0;
       this.invalidate();
     }
-    this.schedule();
+    this.schedule(requested);
     return this.snapshot && (this.snapshot.retained || performance.now() - this.snapshot.storedAt < RemoteDisplaySnapshotTiming.ttlMs)
       ? this.snapshot.value : null;
   }
@@ -67,7 +68,9 @@ export class RemoteDisplaySnapshot<T> {
     this.invalidate();
   }
 
-  private schedule(): void {
+  private schedule(requested = false): void {
+    // Visible callers refresh periodically. Diagnostics and completion broadcasts only read cached data.
+    if (this.options.onDemand && (!requested || performance.now() < this.nextRefreshAt)) return;
     if (this.stopped || this.contextKey === null || this.job || this.refreshTimer || this.snapshot?.retained) return;
     this.refreshTimer = setTimeout(() => {
       this.refreshTimer = null;

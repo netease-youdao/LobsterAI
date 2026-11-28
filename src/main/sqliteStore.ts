@@ -22,6 +22,7 @@ import { withTrustedAgentWrite } from './agentOwnership';
 import { DB_FILENAME } from './appConstants';
 import { initializeLibraryTables } from './library/libraryMigrations';
 import { repairForkedSessionToolUseIds } from './libs/coworkForkToolUseIds';
+import { ensureTranscriptPageIndexes } from './libs/dsh/dshTranscriptPageRows';
 import { migrateAgentCollaboration } from './migration/agentCollaborationMigration';
 import { TrustedWriteContext, withTrustedMigrationWrite } from './migration/remoteWriteContext';
 
@@ -579,6 +580,7 @@ export class SqliteStore {
         CREATE INDEX IF NOT EXISTS idx_cowork_messages_session_order
         ON cowork_messages(session_id, COALESCE(sequence, created_at), created_at);
       `);
+      ensureTranscriptPageIndexes(this.db);
       if (!existingIndex) {
         this.didRunMigration = true;
         console.log('[SqliteStore] created cowork message pagination index');

@@ -4,13 +4,14 @@ import { createHash, randomUUID } from 'crypto';
 import { isConversationArtifactFileName } from '../../shared/artifactPreview/displayPolicy';
 import { parseModelPresetId } from '../../shared/modelPresets/constants';
 import { OWNERSHIP_MANUAL_SOURCE } from '../../shared/ownership/constants';
-import { REMOTE_MESSAGE_BYTES, type RemoteAgentSummary, type RemoteOwner, type RemoteRunStatusValue } from '../../shared/remote/constants';
+import { REMOTE_MESSAGE_BYTES, type RemoteAgentSummary, RemoteHistoryRestore, type RemoteOwner, type RemoteRunStatusValue } from '../../shared/remote/constants';
 import { type DeletionGuard, RemoteDeletion } from '../../shared/remote/deletions';
 import { RemoteFileReason } from '../../shared/remote/files';
 import { type LocalQuestionState, RemoteQuestion, type RemoteQuestionState } from '../../shared/remote/questions';
 import { RemoteReply, RemoteReplyBlockType, type RemoteReplyContentRef, type RemoteReplyFormat, type RemoteReplyUpload } from '../../shared/remote/reply';
 import { RemoteRetention } from '../../shared/remote/retention';
-import { getLanguage } from '../i18n';
+import { getLanguage, t } from '../i18n';
+import { inLocalGoalCommand } from '../libs/dsh/dshGoalPrompt';
 import { payloadHash, remoteError, sameOwner, stableJson } from './canonical';
 import type { DesktopInputRun } from './desktopInputMetadata';
 import { type RemoteArtifactProjection,remoteArtifactReasons } from './remoteArtifactProjection';
@@ -71,7 +72,7 @@ const publicMessage = (row: any): boolean => {
   try { return JSON.parse(row.metadata || '{}').isThinking !== true; } catch { return row.type === 'user'; }
 };
 const shortName = (value: unknown): string => String(value || '').slice(0, 128).replace(/[\uD800-\uDBFF]$/u, '');
-const publicText = (value: unknown): string => String(value || '').replace(/<think(?:ing)?>[\s\S]*?(<\/think(?:ing)?>|$)/gi, '').replace(/(?:file|lobster-artifact):\/\/[^\s)]+/gi, '[desktop file]');
+const publicText = (value: unknown): string => redactReplyText(String(value || '').replace(/<think(?:ing)?>[\s\S]*?(<\/think(?:ing)?>|$)/gi, '').replace(/(?:file|lobster-artifact):\/\/[^\s)]+/gi, '[desktop file]'));
 
 const desktopInputReason = (job: { reason?: unknown; snapshot?: unknown }, captureReason?: unknown): string => {
   for (const reason of [job.reason, captureReason]) {
@@ -205,7 +206,7 @@ export class RemoteStore {
   private readonly databaseHealth: RemoteDatabaseHealth | null;
   private projector: RemoteProjectionCoordinator | null = null;
   private readonly projectionTargetContexts = new WeakMap<ProjectionWork, string>();
-  constructor(readonly db: Database.Database, private readonly options: { deferredProjection?: boolean; restoreRuns?: boolean; projectionWorkerPath?: string; deferSynchronization?: boolean } = {}) {
+  constructor(readonly db: Database.Database, private readonly options: { deferredProjection?: boolean; restoreRuns?: boolean; projectionWorkerPath?: string; deferSynchronization?: boolean; canReadAnonymousSession?(id: string, actor: RemoteOwner | null): boolean } = {}) {
     this.publicationOrigins = new RemotePublicationOrigins(db);
     this.history = new RemoteHistoryStore(this);
     this.databaseHealth = options.deferredProjection && db.name !== ':memory:' && options.restoreRuns !== false ? new RemoteDatabaseHealth(db.name) : null;
@@ -326,6 +327,7 @@ export class RemoteStore {
     }
   }
   private synchronizationReady = false;
+  private synchronizationClosed = false;
   private approvalExpiryCursor: string | undefined;
   private readonly messageBindings = new Map<string, { runId: string; commandId: string | null; owner: RemoteOwner | null }>();
   initializeSynchronization(): void {
@@ -338,6 +340,12 @@ export class RemoteStore {
       this.questionProjectionSupported = this.get<boolean>('questionProjectionMode:default') === true;
       initializeAvailabilityProjectionSources(this.db);
       initializeRemoteProjectionSchema(this.db);
+      // Old reply chunks and immutable events can contain pre-redaction text. Record
+      // affected sessions without reading message bodies or changing assigned sequences.
+      if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_privacy_rebuilds'").get()) {
+        this.db.exec(`CREATE TABLE remote_privacy_rebuilds(session_id TEXT PRIMARY KEY, revision INTEGER);
+          INSERT INTO remote_privacy_rebuilds(session_id) SELECT local_id FROM remote_sync`);
+      }
       initializeProjectionFaults(this.db);
       this.db.exec('CREATE TABLE IF NOT EXISTS remote_projection_worker_budget(session_id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,attempts INTEGER NOT NULL,window_start INTEGER NOT NULL,next_retry INTEGER NOT NULL)');
       if ((this.db.prepare("SELECT type FROM sqlite_master WHERE name='remote_projection_worker_budget'").get() as { type: string } | undefined)?.type !== 'table') throw new Error('REMOTE_PROJECTION_SCHEMA_INVALID');
@@ -428,7 +436,17 @@ export class RemoteStore {
     this.afterCommit(() => this.wake(true));
     return { accepted: true };
   }
-  flushProjections(): Promise<void> { this.initializeSynchronization(); this.refreshProjectionHints(); return this.projector?.flush() || Promise.resolve(); }
+  async closeSynchronization(): Promise<void> {
+    this.synchronizationClosed = true;
+    this.enabledOwner = null;
+    try { await Promise.all([this.projector?.close(), this.databaseHealth?.close()]); }
+    finally { this.history.dispose(); }
+  }
+  flushProjections(): Promise<void> {
+    if (this.synchronizationClosed) return Promise.resolve();
+    this.initializeSynchronization(); this.refreshProjectionHints();
+    return this.projector?.flush() || Promise.resolve();
+  }
   /** A working set must not move while the worker is publishing it in bounded batches. */
   async pauseSyncTargetProjection(): Promise<void> {
     this.enabledOwner = null;
@@ -528,7 +546,7 @@ export class RemoteStore {
     return null;
   }
   projectionWorkCurrent(work: ProjectionWork): boolean {
-    return (!this.projectionFaultEpochs.has(work) || this.projectionFaultEpochs.get(work) === (projectionFault(this.db, work.sessionId)?.epoch ?? null))
+    return !this.synchronizationClosed && (!this.projectionFaultEpochs.has(work) || this.projectionFaultEpochs.get(work) === (projectionFault(this.db, work.sessionId)?.epoch ?? null))
       && (!this.projectionTargetContexts.has(work) || this.projectionTargetContexts.get(work) === stableJson(activeRemoteSyncTargetContext(this, work.owner)))
       && this.canProjectTask(work.sessionId) && !this.isSyncClosed(work.sessionId) && sameOwner(work.owner, this.enabledOwner) && sameOwner(this.owner(work.sessionId), work.owner)
       && (!work.annotationLanguage || work.annotationLanguage === getLanguage())
@@ -553,6 +571,7 @@ export class RemoteStore {
       ['REMOTE_PROJECTION_BUDGET', 'REMOTE_PROJECTION_PUBLICATION_INVALID'].includes(reason) ? Number.MAX_SAFE_INTEGER : Date.now() + 30_000);
   }
   finishProjection(work: ProjectionWork, revision: number): void {
+    this.db.prepare('DELETE FROM remote_privacy_rebuilds WHERE session_id=? AND revision<=?').run(work.sessionId, revision);
     finishProjectionFault(this.db, work.sessionId, revision, this.projectionFaultEpochs.get(work) ?? null);
   }
   retainObjectIdentity(sessionId: string, row: { object_key: string; revision: number; record_json: string }): void {
@@ -1023,9 +1042,23 @@ export class RemoteStore {
     this.db.prepare('INSERT INTO remote_sync(local_id,session_id) VALUES (?,?)').run(sessionId, randomUUID());
     this.markProjectionDirty(sessionId);
   }
+  /** Read-only restore records may only disclose local history to their original account and space. */
+  assertHistoryReader(sessionId: string, actor: RemoteOwner | null): boolean {
+    const row = this.ownershipRecord(sessionId);
+    if (row?.ownership_status === RemoteHistoryRestore.ReadOnly && actor
+      && row.owner_user_id === actor.userId && row.owner_scope_key === actor.scopeKey) return true;
+    this.assertActor(sessionId, actor);
+    return false;
+  }
   assertActor(sessionId: string, actor: RemoteOwner | null): void {
-    const row = this.db.prepare('SELECT ownership_status FROM cowork_session_ownership WHERE session_id=?').get(sessionId) as any;
-    if (row && (row.ownership_status !== 'confirmed' || !sameOwner(this.owner(sessionId), actor))) throw new Error('Session belongs to another account or requires local recovery');
+    const row = this.ownershipRecord(sessionId);
+    if (!row) {
+      if (this.options.canReadAnonymousSession?.(sessionId, actor) === false) throw new Error(t('agentAccessUnavailable'));
+      return;
+    }
+    const matches = actor && row.owner_user_id === actor.userId && row.owner_scope_key === actor.scopeKey;
+    if (matches && row.ownership_status === RemoteHistoryRestore.ReadOnly) throw new Error(t('remoteRestoredHistoryReadOnly'));
+    if (!matches || row.ownership_status !== 'confirmed') throw new Error('Session belongs to another account or requires local recovery');
   }
   /** Stop-only diagnostics from a dispatch witnessed in this process, never a recovery of ownership. */
   quarantinedStopCandidates(actor: RemoteOwner | null): Array<{ sessionId: string; runId: string }> {
@@ -1218,6 +1251,7 @@ export class RemoteStore {
     return run && !terminal.has(run.status) ? run : null;
   }
   messageRunBinding(sessionId: string): { runId: string; commandId: string | null } | null {
+    if (inLocalGoalCommand(sessionId)) return null;
     const binding = this.messageBindings.get(sessionId);
     if (binding) {
       const owner = this.owner(sessionId);
@@ -1456,6 +1490,24 @@ export class RemoteStore {
     this.db.prepare('UPDATE remote_sync SET needs_snapshot=1 WHERE local_id=?').run(sessionId);
     this.put(`snapshotEpoch:${sessionId}`, (this.get<number>(`snapshotEpoch:${sessionId}`) || 0) + 1);
   }
+  needsPrivacyRebuild(sessionId: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM remote_privacy_rebuilds WHERE session_id=?').get(sessionId);
+  }
+  /** Newly encoded contents and reply chunks are authoritative only after full projection. */
+  schedulePrivacySnapshot(sessionId: string): void {
+    this.transaction(() => {
+      const row = this.db.prepare('SELECT revision FROM remote_privacy_rebuilds WHERE session_id=?').get(sessionId) as { revision: number | null } | undefined;
+      if (!row || row.revision !== null) return;
+      this.requireSnapshot(sessionId, 'projection_changed');
+      const sync = this.sync(sessionId);
+      if (sync && sync.source_seq > sync.ack_seq) this.put(`privacySnapshotState:${sessionId}`, true);
+      this.bumpControl(sessionId);
+      this.markProjectionDirty(sessionId);
+      this.db.prepare('UPDATE remote_privacy_rebuilds SET revision=? WHERE session_id=?').run(this.projectionRevision(sessionId), sessionId);
+      this.db.prepare('INSERT OR IGNORE INTO remote_dirty VALUES(?)').run(sessionId);
+      this.db.prepare('INSERT OR IGNORE INTO remote_content_dirty VALUES(?)').run(sessionId);
+    });
+  }
   /** Repair old run-publication events without rewriting their assigned source sequences. */
   requireRunMappingSnapshot(sessionId: string): void {
     this.transaction(() => {
@@ -1492,7 +1544,10 @@ export class RemoteStore {
         const hasAgentChanges = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_ownership_dirty'").get();
         const summaryOnly = !contentDirty && Boolean(hasAgentChanges && this.db.prepare(`SELECT 1 FROM cowork_sessions s JOIN agent_ownership_dirty a ON a.agent_id=s.agent_id WHERE s.id=?`).get(id));
         const before = this.sync(id);
-        try { this.project(id, summaryOnly); }
+        try {
+          this.project(id, summaryOnly);
+          if (!summaryOnly) this.db.prepare('DELETE FROM remote_privacy_rebuilds WHERE session_id=? AND revision<=?').run(id, this.projectionRevision(id));
+        }
         catch (error) {
           remoteLogMessage('warn', '[RemoteSync] Local projection failed; transaction will roll back', { localSessionId: id, sessionId: before?.session_id ?? null,
             sourceSeq: before?.source_seq ?? null, ...remoteSyncErrorMetadata(error) });
@@ -1622,7 +1677,7 @@ export class RemoteStore {
     const recordState = (key: string, record: ProjectionRecord): void => { if (deferTerminal) deferred.push({ key, record }); else this.record(sessionId, key, record); };
     const summary = fitExpertSessionPreview({
       sessionId: this.sync(sessionId)?.session_id, title: shortName(publicText(s.title)), origin: this.get(`origin:${sessionId}`) || 'desktop',
-      workspaceId: this.get(`workspace:${sessionId}`), preview: summaryOnly ? JSON.parse(previous!.record_json).payload.session.preview : preview(publicText(latestText)), createdAt: iso(s.created_at), updatedAt: iso(s.updated_at),
+      workspaceId: this.get(`workspace:${sessionId}`), preview: summaryOnly ? redactReplyText(JSON.parse(previous!.record_json).payload.session.preview || '') : preview(publicText(latestText)), createdAt: iso(s.created_at), updatedAt: iso(s.updated_at),
       ...(this.deletionProjectionSupported ? { deletionGuard: this.deletionGuard(sessionId) } : {}),
       localStatus: s.status, controlVersion: this.controlVersion(sessionId), run,
       ...(this.currentTaskUsage(sessionId) ? { taskUsage: this.currentTaskUsage(sessionId) } : {}),
@@ -1829,8 +1884,10 @@ export class RemoteStore {
       const server = retentionSequence(committedSeq);
       if (row && server < retentionSequence(row.server_seq)) throw new Error('Remote server ACK regressed');
       if (!row || row.session_id !== remoteId || row.device_id !== deviceId || ack < BigInt(row.ack_seq) || ack > BigInt(row.source_seq)) throw new Error('Remote ACK outside durable local bounds');
+      const snapshotCurrent = snapshot && (snapshotEpoch === undefined || snapshotEpoch === (this.get<number>(`snapshotEpoch:${sessionId}`) || 0));
       this.db.prepare('UPDATE remote_sync SET ack_seq=?,server_seq=?,needs_snapshot=? WHERE local_id=?')
-        .run(Number(ack), committedSeq, snapshot && (snapshotEpoch === undefined || snapshotEpoch === (this.get<number>(`snapshotEpoch:${sessionId}`) || 0)) ? 0 : row.needs_snapshot, sessionId);
+        .run(Number(ack), committedSeq, snapshotCurrent ? 0 : row.needs_snapshot, sessionId);
+      if (snapshotCurrent) this.remove(`privacySnapshotState:${sessionId}`);
       this.db.prepare('DELETE FROM remote_outbox WHERE session_id=? AND source_seq<=?').run(sessionId, Number(ack));
       this.pruneReplyContents(sessionId);
       if (Number(ack) === row.source_seq && !this.db.prepare('SELECT 1 FROM remote_dirty WHERE session_id=?').get(sessionId)) this.db.prepare('UPDATE remote_session_revisions SET clean_revision=revision WHERE session_id=?').run(sessionId);

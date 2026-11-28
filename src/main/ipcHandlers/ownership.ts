@@ -1,7 +1,7 @@
 import type { WebContents } from 'electron';
 
 import { OwnershipErrorCode, OwnershipIpc } from '../../shared/ownership/constants';
-import type { OwnershipCommitRequest, OwnershipResponse, OwnershipTarget } from '../../shared/ownership/types';
+import type { OwnershipCommitRequest, OwnershipPreviewRequest, OwnershipResponse, OwnershipTarget } from '../../shared/ownership/types';
 import { OwnershipAssociationError, type OwnershipAssociationService } from '../ownershipAssociation';
 import { mainWindowHandler } from './mainWindowIpc';
 
@@ -18,7 +18,7 @@ export function registerOwnershipHandlers(service: () => OwnershipAssociationSer
     }
   };
   handle(OwnershipIpc.GetDetail, (_event, target: OwnershipTarget) => invoke(current => current.getDetail(target)));
-  handle(OwnershipIpc.Preview, (_event, target: OwnershipTarget) => invoke(current => current.preview(target)));
+  handle(OwnershipIpc.Preview, (_event, target: OwnershipPreviewRequest) => invoke(current => current.preview(target)));
   handle(OwnershipIpc.Commit, (_event, input: OwnershipCommitRequest) => invoke(current => current.commit(input)));
   handle(OwnershipIpc.GetResult, (_event, input: { requestId: string }) => invoke(current => current.getResult(input)));
 }

@@ -25,6 +25,12 @@ describe('public reply projection', () => {
     const output = replyBlocks({ ...row, type: 'system' }, { status: 25, progress: 'wrong', isMediaStatusPolling: 'true', kind: 'internal' })[0];
     expect(output.display).toBeUndefined();
   });
+  it('masks complete cookie headers and unfinished quoted fields in incremental snapshots', () => {
+    for (const text of ['Set-Cookie: key=PRIVATE; next=PRIVATE', 'Cookie: key=PRIVATE; next=PRIVATE',
+      'Proxy-Authorization: Basic PRIVATE', 'passwd: PRIVATE', '{"client_secret":"PRIVATE']) {
+      expect(redactReplyText(text)).not.toContain('PRIVATE');
+    }
+  });
   it('keeps valid tool IDs and maps invalid IDs stably without truncation collisions', () => {
     const block = (value: string, type = 'tool_use') => replyBlocks({ ...row, type }, { toolUseId: value })[0];
     for (const value of ['call_valid-1', 'x'.repeat(64)]) expect(block(value).toolCallId).toBe(value);

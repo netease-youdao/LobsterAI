@@ -1,14 +1,25 @@
 import Database from 'better-sqlite3';
 import { EventEmitter } from 'events';
+import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
+import { join } from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({ app: { getAppPath: () => '/mock' } }));
 
 import { AgentId } from '../../shared/agent/constants';
+import { DSH_SESSION_ID_PREFIX } from '../../shared/dshEngine/hostConstants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { CoworkStore } from '../coworkStore';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
+import { reserveCoworkInput } from '../libs/cowork/coworkSubmissionService';
+import { createSessionFromHistory, historyRecoveryToken } from '../libs/cowork/historyRecovery';
+import { DshDesktopStop } from '../libs/dsh/dshDesktopStop';
+import { withLocalGoalCommand } from '../libs/dsh/dshGoalPrompt';
+import { applyDshTranscriptPage } from '../libs/dsh/dshRemoteTranscript';
+import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence } from '../libs/dsh/dshRemoteTurnEvidence';
+import { ensureTranscriptPageIndexes } from '../libs/dsh/dshTranscriptPageRows';
+import type { DshTypertClient } from '../libs/dsh/dshTypertClient';
 import { OwnershipOperationGate } from '../ownershipOperationGate';
 import { payloadHash } from './canonical';
 import { type InboxEntry, RemoteBridge } from './remoteBridge';
@@ -21,14 +32,14 @@ const bridges: RemoteBridge[] = [];
 afterEach(() => {
   for (const bridge of bridges.splice(0)) bridge.stop();
   vi.restoreAllMocks();
-  for (const db of databases.splice(0)) db.close();
+  for (const db of databases.splice(0)) if (db.open) db.close();
 });
 
-function fixture() {
-  const db = new Database(':memory:');
+function fixture(file = ':memory:') {
+  const db = new Database(file);
   databases.push(db);
   // Keep session writes, ownership, run reservation and notification journals real.
-  db.exec(`
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'cowork_sessions'").get()) db.exec(`
     CREATE TABLE cowork_sessions (
       id TEXT PRIMARY KEY, title TEXT NOT NULL, claude_session_id TEXT, scheduled_task_id TEXT,
       status TEXT NOT NULL DEFAULT 'idle', pinned INTEGER NOT NULL DEFAULT 0, pin_order INTEGER,
@@ -120,10 +131,18 @@ function fixture() {
     enabled: true, name: 'Desktop', settingsVersion: '1',
     workspaces: [{ workspaceId: 'workspace', name: 'Folder', path: tmpdir(), available: true }],
   });
-  return { db, store, remote, bridge, start, createSession, committedObservations, executionObservations, requestApi };
+  return { db, store, remote, runtime, service, bridge, start, command, request, createSession, committedObservations, executionObservations, requestApi };
 }
 
 describe.each(['claim', 'reconcile'] as const)('mobile session creation through %s', path => {
+  it.each(['create_session', 'send_message'])('rejects a mobile goal before reserving %s', type => {
+    const f = fixture();
+    const request = { ...f.request, type, payload: { ...f.request.payload, text: ' /goal start task' } };
+    expect(() => f.service.prepare({ ...f.command, type, request, requestHash: payloadHash(request) }, owner, '/private/tmp')).toThrow();
+    expect(f.db.prepare('SELECT count(*) AS n FROM cowork_sessions').get()).toEqual({ n: 0 });
+    expect(f.start).not.toHaveBeenCalled();
+  });
+
   it('commits the real session, ownership, run and inbox before notifying or executing, without replay on retries', async () => {
     const { db, remote, bridge, start, createSession, committedObservations, executionObservations, requestApi } = fixture();
     await bridge[path]();
@@ -204,4 +223,240 @@ it.each([false, true])('classifies an explicit admission failure using the commi
   expect(entry?.state).toBe(sent ? 'unknown' : 'rejected');
   expect(start).toHaveBeenCalledOnce();
   if (!sent) expect(remote.run(entry!.localSessionId!)?.status).toBe('failed');
+});
+
+it('rolls back a failed transcript page and recovers it once after reopening the SQLite file', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lobster-recovery-'));
+  const file = join(dir, 'cowork.sqlite');
+  try {
+    const first = fixture(file);
+    await first.bridge.claim();
+    const id = first.remote.get<InboxEntry>('inbox:command-1')!.localSessionId!;
+    first.store.updateSession(id, { claudeSessionId: DSH_SESSION_ID_PREFIX + 'native' });
+    first.store.addMessage(id, { type: 'user', content: 'prompt', metadata: { requestId: 'request' } });
+    first.remote.put(`gatewayRun:${id}`, { gatewayBootId: DSH_REMOTE_BINDING_VERSION, runId: 'request', sessionKey: 'native', remoteRunId: 'server-run' });
+    first.remote.updateRun(id, 'reconciling');
+    const cursor = `dshReplayCursor:${id}:request`;
+    const records = [{ type: 'assistant/message', seq: 4, data: { content: 'completed reply' } }];
+    const client = { callOps: vi.fn(async (_action, input) => ({ status: 'succeeded', hasActiveRun: false,
+      records: input.afterSeq < 4 ? records : [], hasMore: false })) } as unknown as DshTypertClient;
+    function connect(f: ReturnType<typeof fixture>, fail: boolean) {
+      const evidence = new DshRemoteTurnEvidence(() => f.store, () => client, (localId, native, request, page) => {
+        applyDshTranscriptPage({ getSession: f.store.getSession.bind(f.store), getTranscriptPageRows: f.store.getTranscriptPageRows.bind(f.store), addMessage: f.store.addMessage.bind(f.store),
+          updateSession: f.store.updateSession.bind(f.store), runSessionTransaction: f.store.runSessionTransaction.bind(f.store),
+          updateMessageContent: (id, messageId, content, metadata) => { f.store.updateMessage(id, messageId, { content, metadata }); } },
+        localId, native, request, page, () => {});
+        if (fail) throw new Error('injected failure before committing the cursor');
+      });
+      f.runtime.querySessionRecovery = (localId, request, _pid, check) => evidence.query(localId, request, check);
+    }
+    connect(first, true);
+    expect(await first.service.reconcileSession(id)).toBe(false);
+    expect(first.remote.get(cursor)).toBeNull();
+    expect(first.store.getSession(id)?.messages.map(message => message.type)).toEqual(['user']);
+    expect(first.remote.run(id)?.status).toBe('reconciling');
+    connect(first, false);
+    first.db.exec("CREATE TEMP TRIGGER inject_terminal BEFORE UPDATE OF status ON cowork_sessions WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT,'terminal interrupted'); END");
+    await expect(first.service.reconcileSession(id)).rejects.toThrow('terminal interrupted');
+    expect(first.remote.get(cursor)).toBe(4);
+    expect(first.remote.run(id)?.status).toBe('reconciling');
+    first.bridge.stop();
+    first.db.close();
+
+    const next = fixture(file);
+    connect(next, false);
+    await expect(next.service.reconcileSession(id)).resolves.toBe(true);
+    await expect(next.service.reconcileSession(id)).resolves.toBe(true);
+    expect(next.remote.owner(id)).toEqual(owner);
+    expect(next.store.getSession(id)?.messages.map(message => message.content)).toEqual(['prompt', 'completed reply']);
+    expect(next.store.getSession(id)?.status).toBe('completed');
+    expect(next.remote.run(id)?.status).toBe('succeeded');
+    expect(next.remote.get(cursor)).toBe(4);
+    expect(first.start).toHaveBeenCalledOnce();
+    expect(next.start).not.toHaveBeenCalled();
+    next.bridge.stop();
+    next.db.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('isolates local goal messages and lifecycle from the previous run and preserves the next real prompt after reopening', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lobster-goal-'));
+  const file = join(dir, 'cowork.sqlite');
+  try {
+    const first = fixture(file);
+    await first.bridge.claim();
+    const id = first.remote.get<InboxEntry>('inbox:command-1')!.localSessionId!;
+    expect(() => first.service.assertLocalGoalAvailable(id)).toThrow();
+    first.remote.updateRun(id, 'succeeded');
+    const old = first.remote.run(id);
+    const reservation = reserveCoworkInput(first.store, id, '/goal status');
+    expect(reservation.localReservation).toBeUndefined();
+    const capture = vi.fn();
+    await reservation.captureInput(capture, () => true, () => first.remote.assertActor(id, owner));
+    expect(capture).not.toHaveBeenCalled();
+    expect(reservation.prepare(() => owner, 'goal', true).options).toEqual({ requestId: 'goal' });
+    await withLocalGoalCommand(id, '/goal status', async () => {
+      first.runtime.emit('sessionStatus', id, 'running');
+      const message = first.store.addMessage(id, { type: 'user', content: '/goal status' });
+      expect(message.metadata?.remoteCommandId).toBeUndefined();
+      expect(message.metadata?.remoteRunId).toBeUndefined();
+      first.runtime.emit('complete', id);
+    });
+    expect(first.remote.run(id)).toEqual(old);
+    first.bridge.stop();
+    first.db.close();
+    const next = fixture(file);
+    expect(next.remote.run(id)).toEqual(old);
+    const real = reserveCoworkInput(next.store, id, 'next prompt');
+    expect(real.localReservation?.runId).toBeTruthy();
+    expect(real.localReservation?.runId).not.toBe(old?.runId);
+    expect(() => next.service.assertLocalGoalAvailable(id)).toThrow();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('keeps a local steer attached to its original request across SQLite reopen and excludes it from control RPCs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lobster-steer-'));
+  const file = join(dir, 'cowork.sqlite');
+  try {
+    const first = fixture(file);
+    await first.bridge.claim();
+    const id = first.remote.get<InboxEntry>('inbox:command-1')!.localSessionId!;
+    first.store.updateSession(id, { claudeSessionId: DSH_SESSION_ID_PREFIX + 'native' });
+    const writeBinding = (sessionRun: string) => first.remote.put(`gatewayRun:${id}`, {
+      gatewayBootId: DSH_REMOTE_BINDING_VERSION, runId: 'original', remoteRunId: sessionRun, sessionKey: 'native',
+    });
+    const before = new DshRemoteTurnEvidence(() => first.store, () => null);
+    writeBinding('server-run');
+    expect(before.bindDesktopSteer(id, 'native', 'original', 'ui')).toBeUndefined();
+    first.remote.updateRun(id, 'succeeded');
+    const localRun = first.remote.beginRun(id);
+    writeBinding(localRun.runId);
+    first.store.addMessage(id, { type: 'user', content: 'original', metadata: { requestId: 'original' } });
+    const steer = before.bindDesktopSteer(id, 'native', 'original', 'ui');
+    expect(steer).toMatch(/^desktop-steer-/u);
+    expect(before.bindDesktopSteer(id, 'native', 'original', 'ui')).toBe(steer);
+    const ackLost = before.bindDesktopSteer(id, 'native', 'original', 'lost');
+    first.store.addMessage(id, { type: 'user', content: 'steer', metadata: { steer: true, parentRequestId: 'original', nativeSteerId: steer } });
+    first.bridge.stop();
+    first.db.close();
+    const next = fixture(file);
+    const callOps = vi.fn(async () => ({ status: 'succeeded', hasActiveRun: false, records: [
+      { type: 'user/message', seq: 2, data: { source: { kind: 'user', rpcId: steer }, content: 'steer' } },
+      { type: 'user/message', seq: 3, data: { source: { kind: 'user', rpcId: ackLost }, content: 'accepted before crash' } },
+      { type: 'assistant/message', seq: 4, data: { content: 'done' } },
+    ] }));
+    const recovered = new DshRemoteTurnEvidence(() => next.store, () => ({ callOps }) as unknown as DshTypertClient,
+      (_id, _native, request, page) => applyDshTranscriptPage({ remote: next.remote, getSession: next.store.getSession.bind(next.store), getTranscriptPageRows: next.store.getTranscriptPageRows.bind(next.store),
+        addMessage: next.store.addMessage.bind(next.store), updateSession: vi.fn(), runSessionTransaction: next.store.runSessionTransaction.bind(next.store),
+        updateMessageContent: vi.fn() }, id, 'dsh:native', request, page, () => {}));
+    expect(await recovered.query(id, 'original', () => {})).toMatchObject({ status: 'succeeded' });
+    expect(callOps).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ localSteerIds: [steer, ackLost] }), expect.anything());
+    expect(next.store.getSession(id)?.messages.map(row => row.content)).toEqual(['original', 'steer', 'accepted before crash', 'done']);
+    let steerActive = false;
+    const observe = vi.fn();
+    const lateCalls = vi.fn(async (_action: unknown, input: { requestId: string }) => ({
+      accepted: true, status: input.requestId === ackLost && steerActive ? 'running' : 'succeeded', hasActiveRun: steerActive, records: [],
+    }));
+    const late = new DshRemoteTurnEvidence(() => next.store, () => ({ callOps: lateCalls }) as unknown as DshTypertClient);
+    await late.reconcileDesktopSteer(id, 'original', ackLost!, () => {}, observe);
+    expect(observe).not.toHaveBeenCalled();
+    steerActive = true;
+    await late.reconcileDesktopSteer(id, 'original', ackLost!, () => {}, observe);
+    expect(observe).toHaveBeenCalledExactlyOnceWith(localRun.runId, expect.objectContaining({ runId: 'original', status: 'running' }));
+    expect(next.remote.run(id)?.runId).toBe(localRun.runId);
+    await late.reconcileDesktopSteer(id, 'original', 'foreign', () => {}, observe);
+    expect(observe).toHaveBeenCalledOnce();
+    await recovered.ownsInteraction(id, 'original', 'native', 'ask_user_question', 'call');
+    expect(callOps).toHaveBeenLastCalledWith(expect.anything(), expect.not.objectContaining({ localSteerIds: expect.anything() }), expect.anything());
+    await recovered.cancel(id);
+    expect(callOps).toHaveBeenLastCalledWith(expect.anything(), expect.not.objectContaining({ localSteerIds: expect.anything() }), expect.anything());
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('persists a desktop stop while the Host is offline and rechecks the original owner and route before recovery', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lobster-desktop-stop-'));
+  const file = join(dir, 'cowork.sqlite');
+  let open: ReturnType<typeof fixture> | undefined;
+  try {
+    open = fixture(file);
+    await open.bridge.claim();
+    const id = open.remote.get<InboxEntry>('inbox:command-1')!.localSessionId!;
+    open.store.updateSession(id, { claudeSessionId: DSH_SESSION_ID_PREFIX + 'native' });
+    open.remote.put(`gatewayRun:${id}`, { gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+      sessionKey: 'native', runId: 'original', remoteRunId: open.remote.run(id)!.runId });
+    const before = new DshDesktopStop({ store: () => open!.remote, owner: () => owner, route: () => 'old',
+      client: () => null, evidence: new DshRemoteTurnEvidence(() => open!.store, () => null), settle: vi.fn() });
+    expect(await before.request(id, 'original')).toBe(false);
+    expect(open.remote.run(id)?.status).toBe('cancelling');
+    open.bridge.stop(); open.db.close();
+
+    open = fixture(file);
+    let route = 'other';
+    const callOps = vi.fn(async () => ({ status: 'succeeded', hasActiveRun: false }));
+    const client = { callOps } as unknown as DshTypertClient;
+    const settle = vi.fn();
+    const after = new DshDesktopStop({ store: () => open!.remote, owner: () => owner, route: () => route,
+      client: () => client, evidence: new DshRemoteTurnEvidence(() => open!.store, () => client), settle });
+    after.recover();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(callOps).not.toHaveBeenCalled();
+    route = 'old'; after.recover();
+    await vi.waitFor(() => expect(settle).toHaveBeenCalledExactlyOnceWith(id, 'original', 'succeeded'));
+    expect(callOps).toHaveBeenCalledExactlyOnceWith('cancelDesktopTurn', { sessionId: 'native', requestId: 'original' }, expect.anything(), expect.any(Function));
+    expect(open.remote.get(`desktopStop:${id}`)).toBeNull();
+  } finally {
+    open?.bridge.stop();
+    if (open?.db.open) open.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('isolates search, totals, detail and history recovery across accounts in a file-backed database', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lobster-history-access-'));
+  try {
+    const fixtureOwner = fixture(join(dir, 'desktop.sqlite'));
+    const { store, remote, db } = fixtureOwner;
+    db.exec('CREATE TABLE IF NOT EXISTS subagent_runs(parent_session_id TEXT, child_cowork_session_id TEXT)');
+    const other = { ...owner, scopeKey: 'enterprise:12' };
+    const a = store.createSession('sample A', '/a', '', 'local', [], AgentId.Main, '', { owner });
+    const b = store.createSession('sample B', '/b', '', 'local', [], AgentId.Main, '', { owner: other });
+    const guest = store.createSession('sample guest', '/guest');
+    db.prepare("INSERT INTO agents(id,name,created_at,updated_at) VALUES('private','private',1,1)").run();
+    store.agentOwnership.transaction(() => store.agentOwnership.assignNew('private', owner));
+    const legacy = store.createSession('sample private', '/legacy', '', 'local', [], 'private');
+    const q = { query: 'sample', limit: 1, offset: 0 };
+    expect(store.listVisibleSessionPage(q, owner).total).toBe(3);
+    expect(store.listVisibleSessionPage(q, other).total).toBe(2);
+    expect(store.listVisibleSessionPage(q, null).sessions.map(row => row.id)).toEqual([guest.id]);
+    const page = (offset: number) => store.listVisibleSessionPage({ ...q, offset }, other).sessions.map(row => row.id);
+    expect(new Set([...page(0), ...page(1)])).toEqual(new Set([b.id, guest.id]));
+    expect(() => remote.assertHistoryReader(legacy.id, other)).toThrow();
+    expect(() => remote.assertHistoryReader(legacy.id, owner)).not.toThrow();
+
+    remote.put(`inputFence:${a.id}`, { gatewayBootId: 'legacy-host', operationId: 'old-change' });
+    const visible = store.addMessage(a.id, { type: 'user', content: 'Please help', metadata: { requestId: 'old' } });
+    store.addMessage(a.id, { type: 'assistant', content: 'Private reasoning', metadata: { isThinking: true } });
+    store.addMessage(a.id, { type: 'tool_result', content: 'Private tool output' });
+    store.addMessage(a.id, { type: 'assistant', content: 'Summary. Cookie: unusable-marker' });
+    ensureTranscriptPageIndexes(db);
+    store.addMessage(a.id, { type: 'user', content: 'ongoing', metadata: { requestId: 'page-request' } });
+    store.addMessage(a.id, { type: 'tool_use', content: 'settings', metadata: { toolName: 'LOBSTERAI_AGENT_SETTINGS', toolUseId: 'settings-call', seq: 1 } });
+    store.addMessage(a.id, { type: 'assistant', content: 'committed', metadata: { seq: 2 } });
+    store.addMessage(a.id, { type: 'assistant', content: 'unrelated seq', metadata: { seq: 3 } });
+    const rows = store.getTranscriptPageRows(a.id, 'page-request', [2], 0, ['settings-call']);
+    expect(rows.map(row => [row.type, row.metadata?.seq])).toEqual([['user', undefined], ['tool_use', 1], ['assistant', 2]]);
+    const token = historyRecoveryToken(store, a, owner, 'epoch-a')!;
+    expect(token).toEqual(expect.any(String));
+    expect(historyRecoveryToken(store, a, other, 'epoch-b')).toBeUndefined();
+    expect(() => createSessionFromHistory(store, a.id, token, owner, 'later', '/current')).toThrow();
+    const copy = createSessionFromHistory(store, a.id, token, owner, 'epoch-a', '/current');
+    expect(createSessionFromHistory(store, a.id, token, owner, 'epoch-a', '/current').id).toBe(copy.id);
+    expect(copy).toMatchObject({ cwd: '/current', status: 'idle', permissionPreset: 'read-only', claudeSessionId: null, activeSkillIds: [] });
+    expect(copy.messages.map(message => message.content)).toEqual(['Please help', 'Summary. Cookie: [redacted]', 'ongoing', 'committed', 'unrelated seq']);
+    expect(copy.messages[0].id).not.toBe(visible.id);
+    expect(copy.messages[0].metadata?.requestId).toBeUndefined();
+    expect(remote.run(copy.id)).toBeNull();
+    expect(remote.get(`inputFence:${a.id}`)).toMatchObject({ operationId: 'old-change' });
+    expect(fixtureOwner.start).not.toHaveBeenCalled();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

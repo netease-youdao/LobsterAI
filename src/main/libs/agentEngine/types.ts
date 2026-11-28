@@ -74,7 +74,7 @@ export interface CoworkRuntimeEvents {
   permissionRequest: (sessionId: string, request: PermissionRequest) => void;
   permissionResolved: (sessionId: string, requestId: string) => void;
   permissionState: (sessionId: string, state: ApprovalState) => void;
-  runTermination: (sessionId: string, requestId: string, status: 'succeeded' | 'failed' | 'cancelled') => void;
+  runTermination: (sessionId: string, requestId: string, status: 'succeeded' | 'failed' | 'cancelled' | 'interrupted') => void;
   complete: (sessionId: string, claudeSessionId: string | null) => void;
   error: (sessionId: string, error: string) => void;
   sessionStopped: (sessionId: string, turn?: CoworkStoppedTurn) => void;
@@ -130,17 +130,23 @@ export type CoworkMediaAttachmentRef = {
 
 export type CoworkMediaSelection = MediaSelection;
 
+export interface CoworkSteerDispatch {
+  checkAccess(): void;
+  submitContinuation(): Promise<void>;
+}
+
 /** Internal DSH dispatch hooks installed only by the desktop command service. */
 export interface CoworkRemoteTurnOptions {
+  readonly verifyFilesBeforeDispatch?: () => Promise<void>;
   readonly beforeDispatch: (nativeSessionId: string, requestId: string) => void;
   readonly onAccepted: (nativeSessionId: string, requestId: string) => void;
-  readonly assertDelegate: (targetAgentId: string) => void;
+  readonly assertDelegate: (targetAgentId: string, callerAgentId?: string) => void;
   readonly allowedAgentIds: readonly string[];
 }
 
 export type CoworkStartOptions = {
   remoteTurn?: CoworkRemoteTurnOptions;
-  localTurnEvidence?: Pick<CoworkRemoteTurnOptions, 'beforeDispatch' | 'onAccepted'>;
+  localTurnEvidence?: Pick<CoworkRemoteTurnOptions, 'beforeDispatch' | 'onAccepted'> & { notDispatched?: () => void };
   submissionOwner?: string;
   requestId?: string;
   checkAccount?: () => void;
@@ -169,7 +175,7 @@ export type CoworkStartOptions = {
 
 export type CoworkContinueOptions = {
   remoteTurn?: CoworkRemoteTurnOptions;
-  localTurnEvidence?: Pick<CoworkRemoteTurnOptions, 'beforeDispatch' | 'onAccepted'>;
+  localTurnEvidence?: Pick<CoworkRemoteTurnOptions, 'beforeDispatch' | 'onAccepted'> & { notDispatched?: () => void };
   submissionOwner?: string;
   checkAccount?: () => void;
   /** The edit operation and acceptance callback belong to the main process. */
@@ -208,9 +214,15 @@ export interface CoworkSessionRecoverySnapshot {
   sessionKey: string;
   runId?: string;
   hasActiveRun?: boolean;
-  status: 'unknown' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+  status: 'unknown' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
   configuration?: { modelOverride: string; thinkingLevel: string };
 }
+
+export type CoworkModelProjection = Partial<Pick<import('../../coworkStore').CoworkSession,
+  'modelPresetId' | 'contextWindowOverride' | 'contextWindowOwnerKey'>>;
+export type CoworkModelConfigurationWriter = (sessionId: string, patch: OpenClawSessionPatch,
+  projection: CoworkModelProjection) => Promise<CoworkSessionPatchResult | void>;
+export interface CoworkModelOperationProof { nativeId: string; targetHash: string }
 
 export interface CoworkRuntime {
   on<U extends keyof CoworkRuntimeEvents>(
@@ -223,7 +235,7 @@ export interface CoworkRuntime {
   ): this;
   startSession(sessionId: string, prompt: string, options?: CoworkStartOptions): Promise<void>;
   continueSession(sessionId: string, prompt: string, options?: CoworkContinueOptions): Promise<void>;
-  forkDshSession?(sessionId: string, atSeq?: number): Promise<{ dshSessionId: string; storedSessionId: string }>;
+  forkDshSession?(sessionId: string, atSeq?: number, assertCurrent?: () => void): Promise<{ dshSessionId: string; storedSessionId: string; discard?: () => Promise<void> }>;
   updateQueuedMessage?(
     sessionId: string,
     itemId: string,
@@ -236,9 +248,10 @@ export interface CoworkRuntime {
   reconcileMessageVersionSwitch?(sessionId: string): Promise<void>;
   submitBtw?(sessionId: string, question: string, runId: string): Promise<CoworkBtwSubmitResponse>;
   abortBtw?(sessionId: string, runId: string): Promise<CoworkBtwAbortResponse>;
-  submitSteer?(sessionId: string, text: string, clientSteerId: string): Promise<CoworkSteerResponse>;
-  runGoalCommand?(sessionId: string, command: string): Promise<CoworkGoal | null>;
-  patchRemoteSession?(sessionId: string, patch: OpenClawSessionPatch, beforeDispatch: () => void): Promise<CoworkSessionPatchResult>;
+  submitSteer?(sessionId: string, text: string, clientSteerId: string, dispatch?: CoworkSteerDispatch): Promise<CoworkSteerResponse>;
+  runGoalCommand?(sessionId: string, command: string, checkAccess?: () => void): Promise<CoworkGoal | null>;
+  patchRemoteSession?(sessionId: string, patch: OpenClawSessionPatch, beforeDispatch: (proof?: CoworkModelOperationProof) => void, operationId: string, check: () => void, localWhenUnbound?: boolean): Promise<CoworkSessionPatchResult | void>;
+  queryModelOperation?(sessionId: string, operationId: string, proof: CoworkModelOperationProof): Promise<boolean | { matched: true; reasoningFallback: true } | typeof import('../../../shared/remote/input').RemoteInputOperationPhase.KnownNotApplied>;
   patchSession?(sessionId: string, patch: OpenClawSessionPatch): Promise<CoworkSessionPatchResult | void>;
   getRecoveryGatewayBootId?(): string;
   getRecoveryGatewayProcessPid?(): number | undefined;
@@ -248,7 +261,8 @@ export interface CoworkRuntime {
   compactContext?(sessionId: string): Promise<{ compacted: boolean; reason?: string; usage?: CoworkContextUsage | null }>;
   getForkCompactionSummary?(sessionId: string, beforeCreatedAt?: number): Promise<CoworkForkCompactionSummary | null>;
   stopSession(sessionId: string): void;
-  cancelSessionConfirmed?(sessionId: string, timeoutMs?: number): Promise<boolean>;
+  stopDesktopSession?(sessionId: string, checkAccess?: () => void): Promise<boolean>;
+  cancelSessionConfirmed?(sessionId: string, timeoutMs?: number, checkAccess?: () => void): Promise<boolean>;
   respondToPermissionConfirmed?(requestId: string, result: PermissionResult, options?: ApprovalDecisionOptions): Promise<ApprovalDecisionOutcome>;
   getPermissionState?(requestId: string): ApprovalState | null;
   isLocalOnlyInteraction?(id: string): boolean;

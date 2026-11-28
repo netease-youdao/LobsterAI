@@ -2,9 +2,13 @@ import Database from 'better-sqlite3';
 import { EventEmitter } from 'events';
 import { afterEach, expect, it, vi } from 'vitest';
 
+import { DSH_SESSION_ID_PREFIX, DshOpsAction } from '../../shared/dshEngine/hostConstants';
 import type { RemoteOwner } from '../../shared/remote/constants';
+import { RemoteInputOperationPhase } from '../../shared/remote/input';
 import type { CoworkStore } from '../coworkStore';
-import type { CoworkRuntime, CoworkSessionRecoverySnapshot } from '../libs/agentEngine/types';
+import type { CoworkModelOperationProof, CoworkRuntime, CoworkSessionRecoverySnapshot } from '../libs/agentEngine/types';
+import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence } from '../libs/dsh/dshRemoteTurnEvidence';
+import type { DshTypertClient } from '../libs/dsh/dshTypertClient';
 import type { RemoteModelCatalog } from './remoteModelCatalog';
 import { RemoteStore } from './remoteStore';
 import { SessionCommandService } from './sessionCommandService';
@@ -25,7 +29,7 @@ function fixture() {
   });
   let actor: RemoteOwner | null = owner;
   let generation = 0;
-  const store = { remote, getSession: (id: string) => {
+  const store = { remote, runSessionTransaction: <T>(operation: () => T) => remote.transaction(operation), getSession: (id: string) => {
     const row = db.prepare('SELECT * FROM cowork_sessions WHERE id=?').get(id) as Record<string, string> | undefined;
     return row ? { id, agentId: 'main', cwd: '/tmp', modelOverride: row.model_override, thinkingLevel: row.thinking_level, status: row.status } : null;
   }, updateSession: (id: string, patch: Record<string, unknown>) => {
@@ -36,7 +40,7 @@ function fixture() {
     });
   }, getAgent: () => ({ enabled: true, model: 'provider/old' }), assertAgentAccess: vi.fn(),
   agentOwnership: { get: () => ({ version: '1' }), canView: () => true } } as unknown as CoworkStore;
-  const runtime = Object.assign(new EventEmitter(), { cancelSessionConfirmed: vi.fn(async () => true), isSessionActive: vi.fn(() => false),
+  const runtime = Object.assign(new EventEmitter(), { cancelSessionConfirmed: vi.fn<NonNullable<CoworkRuntime['cancelSessionConfirmed']>>(async () => true), isSessionActive: vi.fn(() => false),
     querySessionRecovery: vi.fn(async (): Promise<CoworkSessionRecoverySnapshot | null> => null),
     restoreSessionObservation: vi.fn(() => true), patchSession: vi.fn(async () => ({ modelOverride: 'provider/new' })),
     getRecoveryGatewayBootId: () => 'boot', getRecoveryGatewayProcessPid: () => 1234 });
@@ -269,6 +273,29 @@ it.each(['account', 'target', 'run'])('rejects a stop result after changing %s',
   expect(f.remote.run('task')?.status).toBe(change === 'run' ? 'starting' : 'reconciling');
 });
 
+it.each(['account', 'target', 'deletion'])('never sends a native cancel when %s changes during the read-only inspection', async change => {
+  const f = fixture();
+  f.setReady(false);
+  f.pendingRun();
+  f.remote.put('gatewayRun:task', { runId: 'request', remoteRunId: 'original-run', sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION });
+  const inspected = Promise.withResolvers<{ status: string; turn: number }>();
+  const callOps = vi.fn(() => inspected.promise);
+  const evidence = new DshRemoteTurnEvidence(() => ({ remote: f.remote,
+    getSession: () => ({ claudeSessionId: DSH_SESSION_ID_PREFIX + 'native' }),
+    runSessionTransaction: operation => f.remote.transaction(operation) }), () => ({ callOps }) as unknown as DshTypertClient);
+  f.runtime.cancelSessionConfirmed.mockImplementation((id, timeout, check) => evidence.cancel(id, timeout, undefined, check));
+  const stopping = f.service.recovery.requestStop('task');
+  expect(callOps).toHaveBeenCalledExactlyOnceWith(DshOpsAction.InspectRemoteTurn,
+    { sessionId: 'native', requestId: 'request' }, expect.anything());
+  if (change === 'account') f.switchAccount(owner); // The same account can sign out and sign back in.
+  else if (change === 'target') f.setTarget('other');
+  else f.remote.advanceDeletionGuard('task');
+  inspected.resolve({ status: 'running', turn: 1 });
+  await expect(stopping).resolves.toBe(false);
+  expect(callOps).toHaveBeenCalledOnce();
+  expect(f.remote.run('task')?.status).toBe('reconciling');
+});
+
 it('does not resume a stop intent from another service environment', async () => {
   vi.useFakeTimers(); const f = fixture(); f.pendingRun(); f.service.recovery.rememberStop('task');
   f.setTarget('other'); f.service.recovery.gatewayReady(); await vi.advanceTimersByTimeAsync(0);
@@ -318,4 +345,67 @@ it('yields between history pages and still reaches the pending stop', async () =
     expect(subsequentPageYields.every(Boolean)).toBe(true);
     expect(f.runtime.cancelSessionConfirmed).toHaveBeenCalledTimes(1);
   } finally { spy.mockRestore(); }
+});
+
+it('keeps a lost desktop model operation fenced across restart until its original Host receipt is available', async () => {
+  const f = fixture();
+  const proof = { nativeId: 'native', targetHash: 'a'.repeat(64) };
+  let actualOperation = '';
+  let canReadReceipt = false;
+  const queryModelOperation = vi.fn(async (_id: string, operation: string, evidence: CoworkModelOperationProof) =>
+    canReadReceipt && operation === actualOperation && evidence.targetHash === proof.targetHash && evidence.nativeId === proof.nativeId);
+  Object.assign(f.runtime, {
+    queryModelOperation,
+    patchRemoteSession: async (_id: string, _patch: unknown, before: (evidence: CoworkModelOperationProof) => void, operation: string) => {
+      before(proof); actualOperation = operation; throw new Error('lost model response');
+    },
+  });
+  await expect(f.service.patchConfiguration('task', { model: 'provider/new', thinkingLevel: 'high' })).rejects.toThrow('lost model response');
+  expect(f.remote.get('inputFence:task')).toMatchObject({ operationId: actualOperation, proof, phase: 'dispatched' });
+  const restarted = f.createService();
+  await expect(restarted.reconcileSession('task')).resolves.toBe(false);
+  expect(f.store.getSession('task')?.modelOverride).toBe('provider/old');
+  canReadReceipt = true;
+  await expect(restarted.reconcileSession('task')).resolves.toBe(true);
+  expect(f.store.getSession('task')).toMatchObject({ modelOverride: 'provider/new', thinkingLevel: 'high' });
+  expect(f.remote.get('inputFence:task')).toBeNull();
+  expect(f.runtime.querySessionRecovery).not.toHaveBeenCalled();
+});
+
+it.each([false, true])('clears an implicit effort rejected by the selected model (lost receipt=%s)', async lost => {
+  const f = fixture();
+  const proof = { nativeId: 'native', targetHash: 'c'.repeat(64) };
+  Object.assign(f.runtime, {
+    queryModelOperation: async () => ({ matched: true, reasoningFallback: true }),
+    patchRemoteSession: async (_id: string, _patch: unknown, before: (evidence: CoworkModelOperationProof) => void) => {
+      before(proof);
+      if (lost) throw new Error('reply lost');
+      return { modelOverride: 'provider/new', thinkingLevel: '' };
+    },
+  });
+  const change = f.service.patchConfiguration('task', { model: 'provider/new' });
+  if (lost) {
+    await expect(change).rejects.toThrow('reply lost');
+    await expect(f.createService().reconcileSession('task')).resolves.toBe(true);
+  } else await change;
+  expect(f.store.getSession('task')).toMatchObject({ modelOverride: 'provider/new', thinkingLevel: '' });
+  expect(f.remote.get('inputFence:task')).toBeNull();
+});
+
+it('settles only the original model refusal without changing the previous selection', async () => {
+  const f = fixture();
+  const proof: CoworkModelOperationProof = { nativeId: 'native', targetHash: 'b'.repeat(64) };
+  const previous = f.store.getSession('task')?.modelOverride;
+  let operationId = '';
+  Object.assign(f.runtime, {
+    queryModelOperation: async () => RemoteInputOperationPhase.KnownNotApplied,
+    patchRemoteSession: async (_id: string, _patch: unknown, before: (evidence: CoworkModelOperationProof) => void, operation: string) => {
+      before(proof); operationId = operation; throw new Error('reply lost');
+    },
+  });
+  await expect(f.service.patchConfiguration('task', { model: 'provider/new' })).rejects.toThrow('reply lost');
+  await expect(f.createService().reconcileSession('task')).resolves.toBe(true);
+  expect(f.store.getSession('task')?.modelOverride).toBe(previous);
+  expect(f.remote.get(`inputOperation:${operationId}`)).toEqual({ phase: RemoteInputOperationPhase.KnownNotApplied });
+  expect(f.remote.get('inputFence:task')).toBeNull();
 });

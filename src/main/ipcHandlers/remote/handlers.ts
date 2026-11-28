@@ -22,13 +22,18 @@ export function registerRemoteHandlers(deps: {
   owner(): RemoteOwner | null;
   epoch(): string;
   state(): RemoteSettingsState;
+  sampleDisplay(): void;
+  disable(): Promise<void>;
   controller(): RemoteSettingsController | null;
   bridge(retry?: boolean): RemoteBridge;
   retryAccount(): Promise<void>;
 }): void {
   const { owner: getCurrentRemoteOwner, epoch: getRemoteAccountEpoch, state: readRemoteState, bridge: initializeRemoteBridge } = deps;
   const handle = mainWindowHandler(deps.sender);
-  handle(RemoteIpc.State, () => deps.controller()?.state() ?? readRemoteState());
+  handle(RemoteIpc.State, (_event, details?: boolean) => {
+    if (details === true) deps.sampleDisplay();
+    return deps.controller()?.state() ?? readRemoteState();
+  });
   ipcMain.on(RemoteTelemetryIpc.Ui, (event, input: unknown) => {
     if (!isMainWindowRequest(deps.sender(), event) || !validRemoteTelemetryUi(input)
       || input.expectedAccountEpoch !== getRemoteAccountEpoch()) return;
@@ -52,9 +57,11 @@ export function registerRemoteHandlers(deps: {
     selectWorkspace: async () => {
       const selection = await dialog.showOpenDialog({ properties: ['openDirectory'] });
       return !selection.canceled && selection.filePaths[0]
-        ? { name: path.basename(selection.filePaths[0]), path: fs.realpathSync(selection.filePaths[0]) } : undefined;
+        ? { name: path.basename(selection.filePaths[0]), path: await fs.promises.realpath(selection.filePaths[0]) } : undefined;
     },
     configureRemote: async changes => {
+      if (changes.enabled === false && changes.name === undefined && !changes.retry && !changes.workspace
+        && !changes.removeWorkspaceId && !changes.reregister && !changes.retrySessionId) return deps.disable();
       try {
         if (changes.retry) {
           const epoch = getRemoteAccountEpoch();
@@ -72,7 +79,8 @@ export function registerRemoteHandlers(deps: {
       }
     },
   }));
-  handle(RemoteIpc.Decide, async (_event, requestId: string, decision: 'approve' | 'deny') => {
+  handle(RemoteIpc.Decide, async (_event, requestId: string, decision: 'approve' | 'deny', expectedAccountEpoch: string) => {
+    if (expectedAccountEpoch !== deps.epoch()) throw new Error('Account changed');
     if (typeof requestId !== 'string' || !['approve', 'deny'].includes(decision)) throw new Error('Invalid access decision');
     const owner = deps.owner();
     const epoch = deps.epoch();

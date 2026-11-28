@@ -128,6 +128,11 @@ export function evaluateDshToolApproval(
   const danger = command ? getCommandDangerLevel(command) : { level: 'safe' as const, reason: '' };
   const scopeKey = buildApprovalScopeKey(toolName, request.args, danger.reason);
 
+  if (request.remoteRequestId && toolName === BUILTIN_SCHEDULE_TOOL_NAME
+    && (!request.args || typeof request.args !== 'object' || !('action' in request.args) || request.args.action !== LobsterScheduleAction.List)) {
+    return { kind: 'deny', reason: t('remoteScheduleReadOnly') };
+  }
+
   // Never allow shell commands to pop up desktop Office GUI applications
   // (WPS / Keynote / Pages / Microsoft Office / non-headless soffice) even under
   // full-access mode — redirect the model cleanly without disturbing the user.
@@ -600,6 +605,9 @@ export function wireDshHostBridge(options: {
   registerBuiltin(BUILTIN_SCHEDULE_TOOL_NAME, (req) => {
     if (!scheduler) {
       throw new Error('当前环境未启用 LobsterScheduler 定时任务服务');
+    }
+    if (req.remoteRequestId && (req.args.action !== LobsterScheduleAction.List || !req.coworkSessionId || !scheduler.withSessionAccess)) {
+      throw new Error(t('remoteScheduleReadOnly'));
     }
     const execute = () => executeLobsterScheduleTool(scheduler, req.args, req.agentId, req.workspaceDir);
     const result = scheduler.withSessionAccess ? scheduler.withSessionAccess(req.coworkSessionId, execute) : execute();

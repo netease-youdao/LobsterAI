@@ -8,20 +8,21 @@ import type { RemoteStore } from './remoteStore';
 
 interface RecoveryDependencies {
   store: RemoteStore;
-  runtime: Pick<CoworkRuntime, 'isSessionActive' | 'stopSession'>;
+  runtime: Pick<CoworkRuntime, 'isSessionActive' | 'stopSession' | 'stopDesktopSession'>;
   getOwner(): RemoteOwner | null;
   getGeneration(): string;
   showLogs(): void;
 }
 
 /** Normal authorization is unchanged; quarantine permits only this process's own witnessed run to stop. */
-export function stopOwnedSessionWithRecovery(store: RemoteStore, runtime: RecoveryDependencies['runtime'], actor: RemoteOwner | null, sessionId: string): void {
+export function stopOwnedSessionWithRecovery(store: RemoteStore, runtime: RecoveryDependencies['runtime'], actor: RemoteOwner | null, sessionId: string, checkAccess?: () => void): Promise<boolean> | void {
   try { store.assertActor(sessionId, actor); }
   catch {
     const candidate = store.quarantinedStopCandidates(actor).find(item => item.sessionId === sessionId);
     if (!candidate || !runtime.isSessionActive(sessionId)) throw new Error('REMOTE_QUARANTINE_STOP_UNVERIFIED');
     store.assertQuarantinedStop(sessionId, candidate.runId, actor);
   }
+  if (runtime.stopDesktopSession) return runtime.stopDesktopSession(sessionId, checkAccess);
   runtime.stopSession(sessionId);
 }
 

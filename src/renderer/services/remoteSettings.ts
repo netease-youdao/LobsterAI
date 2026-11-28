@@ -23,6 +23,7 @@ const sameIdentity = (left: SettingsIdentity, right: SettingsIdentity): boolean 
 );
 
 const confirmsChanges = (state: RemoteSettingsState, changes: RemoteConfigureRequest): boolean => {
+  if (changes.enabled === false && state.localDisableUnsaved) return false;
   const fields = ['enabled', 'keepAwakeEnabled', 'name'] as const;
   const changedFields = fields.filter(field => changes[field] !== undefined);
   return changedFields.length > 0 && !changes.retry && !changes.retrySessionId && !changes.addWorkspace && !changes.removeWorkspaceId
@@ -99,7 +100,7 @@ export class RemoteSettingsService {
     const generation = this.generation;
     const sequence = ++this.readSequence;
     try {
-      const state = await this.getApi().state();
+      const state = await this.getApi().state(this.listeners.size > 0);
       if (generation !== this.generation || sequence !== this.readSequence) return;
       this.finishRefresh(state);
     } catch {

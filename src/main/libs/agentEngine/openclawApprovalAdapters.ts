@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import path from 'node:path';
 
 import { t } from '../../i18n';
@@ -13,39 +12,14 @@ const bounded = (description: ApprovalDescription): ApprovalDescription => (
   description.title.length <= 128 && Buffer.byteLength(description.summary) <= 4096 ? description : localOnly()
 );
 
-/** Only a literal rm invocation whose complete target set fits in the chosen workspace. */
+/** The Bash bridge can attest the working directory. Destructive operands have no execution-bound file identity. */
 export function describeExecApproval(request: ExecApprovalRequest, workspace: { cwd: string; name: string } | null): ApprovalDescription {
-  if (!workspace || typeof request.command !== 'string' || !readable(request.command)
+  if (!workspace || request.command !== '/bin/pwd' || !readable(workspace.name)
     || (request.host && request.host !== 'gateway') || request.env || request.systemRunPlan || request.commandArgv
-    || request.warningText || request.nodeId || (Array.isArray(request.unavailableDecisions) && request.unavailableDecisions.includes('allow-once')) || typeof request.cwd !== 'string'
-    || path.resolve(request.cwd) !== path.resolve(workspace.cwd)) return localOnly();
-  // Reject all shell interpretation, including quoting/globs/substitutions/redirects.
-  const parts = request.command.trim().split(/ +/u);
-  if (!['rm', '/bin/rm'].includes(parts[0]) || parts.length < 2) return localOnly();
-  let recursive = false;
-  const targets: string[] = [];
-  let operands = false;
-  for (const part of parts.slice(1)) {
-    if (!operands && part === '--') { operands = true; continue; }
-    if (!operands && /^-[rfv]+$/u.test(part)) { recursive ||= part.includes('r'); continue; }
-    operands = true;
-    if (!/^[\p{L}\p{N}_.\-/]+$/u.test(part) || part.startsWith('-') || path.isAbsolute(part)) return localOnly();
-    const normalized = path.normalize(part);
-    if (normalized === '.' || normalized === '..' || normalized.startsWith(`..${path.sep}`)) return localOnly();
-    // rm removes a final symlink itself, but a symlink in a parent could redirect
-    // deletion outside the named workspace. Verify parent containment again at dispatch.
-    try {
-      const root = fs.realpathSync(workspace.cwd);
-      const parent = fs.realpathSync(path.dirname(path.resolve(workspace.cwd, normalized)));
-      const relative = path.relative(root, parent);
-      if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return localOnly();
-    } catch { return localOnly(); }
-    targets.push(normalized);
-  }
-  if (!targets.length || targets.length > 32 || !readable(workspace.name)) return localOnly();
-  return bounded({ title: t('remoteDecisionDeletionTitle'), summary: t('remoteDecisionDeletionSummary', {
-    workspace: workspace.name, targets: targets.join(t('remoteDecisionTargetSeparator')), recursive: recursive ? t('remoteDecisionRecursiveWarning') : '',
-  }), remoteSafe: true });
+    || request.warningText || request.nodeId || (Array.isArray(request.unavailableDecisions) && request.unavailableDecisions.includes('allow-once'))
+    || typeof request.cwd !== 'string' || path.resolve(request.cwd) !== path.resolve(workspace.cwd)) return localOnly();
+  return bounded({ title: t('remoteDecisionReadDirectoryTitle'),
+    summary: t('remoteDecisionReadDirectorySummary', { workspace: workspace.name }), remoteSafe: true });
 }
 
 /** The pinned built-in Codex plugin's network approval producer emits this exact single-host format.

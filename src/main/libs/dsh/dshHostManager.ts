@@ -230,6 +230,7 @@ interface DshBridgeTool {
 }
 
 export interface DshBridgeApprovalEvaluateRequest {
+  remoteRequestId?: string;
   toolName: string;
   args: unknown;
   callId?: string;
@@ -241,6 +242,7 @@ export interface DshBridgeApprovalEvaluateRequest {
 }
 
 export interface DshApprovalCallContext {
+  effectiveWorkdir?: string;
   nativeSessionId?: string;
   coworkSessionId?: string;
   toolName: string;
@@ -716,9 +718,9 @@ export class DshHostManager extends EventEmitter {
     this.channelEventHandler = handler;
   }
 
-  private remoteToolGuard?: (sessionId: string, requestId: string, agentId: string) => void;
+  private remoteToolGuard?: (sessionId: string, requestId: string, agentId: string, nativeId?: string) => void;
 
-  setRemoteToolGuard(guard: (sessionId: string, requestId: string, agentId: string) => void): void {
+  setRemoteToolGuard(guard: (sessionId: string, requestId: string, agentId: string, nativeId?: string) => void): void {
     this.remoteToolGuard = guard;
   }
 
@@ -787,6 +789,20 @@ export class DshHostManager extends EventEmitter {
       this.setPhase(DshHostPhase.Stopped);
     })().finally(() => { this.stopPromise = null; });
     return this.stopPromise;
+  }
+
+  /** Account transitions rebuild these values from the new account after the host stops. */
+  clearAccountReplayState(): void {
+    this.lastProvidersPayload = null;
+    this.lastMcpServers = null;
+    this.lastSkillsPolicy = null;
+    this.lastMemoryPolicy = null;
+    this.lastWebAccessPolicy = null;
+    this.lastHostTools = null;
+    this.lastAgentSync = null;
+    this.lastSubagentBindings.clear();
+    this.lastSessionPermissionPresets.clear();
+    this.approvalCallContexts.clear();
   }
 
   // ── Live Host Sync Operations ──────────────────────────────────────────────
@@ -892,17 +908,19 @@ export class DshHostManager extends EventEmitter {
   async setPermissionPreset(
     preset: DshPermissionPreset,
     sessionId?: string,
+    checkAccess?: () => void,
   ): Promise<Record<string, unknown>> {
+    checkAccess?.();
     if (sessionId) {
       this.lastSessionPermissionPresets.set(sessionId, preset);
     } else {
       this.lastPermissionPreset = preset;
     }
-    if (!this.isReady()) return { deferred: true, preset };
+    if (!this.isReady() && !this.hasLiveHost()) return { deferred: true, preset };
     return this.getClient().callOps(DshOpsAction.SetPermissionPreset, {
       preset,
       ...(sessionId ? { sessionId } : {}),
-    });
+    }, AbortSignal.timeout(5000), checkAccess);
   }
 
   consumeApprovalCallContext(callId: string): DshApprovalCallContext | null {
@@ -1341,7 +1359,7 @@ export class DshHostManager extends EventEmitter {
     try {
       if (typeof body.remoteRequestId === 'string' && (pathname === '/dsh-bridge/tool-execute' || pathname === '/dsh-bridge/approval-evaluate')) {
         if (!this.remoteToolGuard || !body.coworkSessionId || !body.agentId) throw new Error('Remote tool authorization unavailable');
-        this.remoteToolGuard(String(body.coworkSessionId), body.remoteRequestId, String(body.agentId));
+        this.remoteToolGuard(String(body.coworkSessionId), body.remoteRequestId, String(body.agentId), typeof body.sessionId === 'string' ? body.sessionId : undefined);
       }
       if (pathname === '/dsh-bridge/tool-execute') {
         if (typeof body?.toolName !== 'string' || !body.toolName.trim()) {
@@ -1400,8 +1418,22 @@ export class DshHostManager extends EventEmitter {
           || rawPreset === DshPermissionPreset.FullAccess
             ? rawPreset
             : undefined;
+        // Children inherit the boundary from the original registered root.
+        let policySession = typeof body.sessionId === 'string' ? body.sessionId : undefined;
+        for (let depth = 0; policySession && depth < 2; depth++) {
+          const parent = this.lastSubagentBindings.get(policySession)?.parentDshSessionId;
+          if (!parent) break;
+          policySession = parent;
+        }
+        const desired = policySession ? this.lastSessionPermissionPresets.get(policySession) : undefined;
+        if (desired && desired !== permissionPreset) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ kind: 'deny', reason: 'Session permission update is pending.' }));
+          return;
+        }
         if (callId) {
           this.recordApprovalCallContext(callId, {
+            effectiveWorkdir: typeof body.effectiveWorkdir === 'string' ? body.effectiveWorkdir : undefined,
             nativeSessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
             coworkSessionId: typeof body.coworkSessionId === 'string' ? body.coworkSessionId : undefined,
             toolName,
@@ -1418,6 +1450,7 @@ export class DshHostManager extends EventEmitter {
           return;
         }
         const decision = await this.approvalEvaluator({
+          remoteRequestId: typeof body.remoteRequestId === 'string' ? body.remoteRequestId : undefined,
           toolName,
           args: body.args,
           callId,

@@ -32,7 +32,7 @@ import type {
   LocalArtifactItem,
 } from '../../shared/library/types';
 import type { RemoteOwner } from '../../shared/remote/constants';
-import { sessionVisibilitySql } from '../agentOwnership';
+import { scopedSessionVisibilitySql } from '../agentOwnership';
 
 interface TaskRow {
   session_id: string;
@@ -148,8 +148,8 @@ export const normalizeLibraryTaskItemsOptions = (value: unknown): LibraryLocalTa
   };
 };
 
-const createFilter = (filters: LibraryLocalTaskFilters, actor: RemoteOwner | null | undefined) => {
-  const access = sessionVisibilitySql(actor);
+const createFilter = (db: Database.Database, filters: LibraryLocalTaskFilters, actor: RemoteOwner | null | undefined) => {
+  const access = scopedSessionVisibilitySql(db, actor);
   const where = [`EXISTS (
     SELECT 1 FROM library_artifact_sessions r
     JOIN cowork_sessions s ON s.id = r.session_id WHERE r.artifact_id = a.id AND (${access.sql})
@@ -226,8 +226,8 @@ export const listLibraryLocalTaskGroups = (
   actor?: RemoteOwner | null,
 ): LibraryLocalTaskGroupsData => {
   const query = normalizeLibraryTaskGroupsOptions(options);
-  const filter = createFilter(query, actor);
-  const access = sessionVisibilitySql(actor);
+  const filter = createFilter(db, query, actor);
+  const access = scopedSessionVisibilitySql(db, actor);
   const cursor = query.taskCursor ? decodeLibraryGridTaskCursor(query.taskCursor, query) : undefined;
   const pageSize = query.taskPageSize!;
   return db.transaction(() => {
@@ -301,8 +301,8 @@ export const listLibraryLocalTaskItems = (
   actor?: RemoteOwner | null,
 ): LibraryLocalTaskItemsData => {
   const query = normalizeLibraryTaskItemsOptions(options);
-  const filter = createFilter(query, actor);
-  const access = sessionVisibilitySql(actor);
+  const filter = createFilter(db, query, actor);
+  const access = scopedSessionVisibilitySql(db, actor);
   const cursor = query.itemCursor ? decodeLibraryGridItemCursor(query.itemCursor, query, query.sessionId) : undefined;
   const pageSize = query.pageSize!;
   return db.transaction(() => {

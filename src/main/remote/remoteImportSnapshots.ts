@@ -25,6 +25,7 @@ export class RemoteImportSnapshots {
     return path.join(this.root, fileSet);
   }
   cancel(): void { this.encoder.cancel(); }
+  dispose(): Promise<void> { return this.encoder.dispose(); }
   private async work<T>(input: ImportSnapshotWork, current: () => boolean): Promise<T> {
     try {
       return await this.encoder.run<T>(this.workerPath, input, {

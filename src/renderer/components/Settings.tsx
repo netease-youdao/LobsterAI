@@ -1839,13 +1839,6 @@ const Settings: React.FC<SettingsProps> = ({
         console.error('Failed to load auto-launch setting:', err);
       });
 
-      // Load prevent-sleep setting
-      window.electron.preventSleep.get().then(({ enabled }) => {
-        setPreventSleepState(enabled);
-      }).catch(err => {
-        console.error('Failed to load prevent-sleep setting:', err);
-      });
-
       // Load quit-confirmation setting
       window.electron.quitConfirmation.get().then(({ enabled }) => {
         setQuitConfirmationState(enabled);
@@ -4284,6 +4277,20 @@ const Settings: React.FC<SettingsProps> = ({
       setIsUpdatingAutoLaunch(false);
     }
   };
+
+  useEffect(() => {
+    let current = true;
+    const unsubscribe = window.electron.remote.onChanged(state => {
+      if (typeof state.keepAwakeEnabled === 'boolean') {
+        current = false;
+        setPreventSleepState(state.keepAwakeEnabled);
+      }
+    });
+    void window.electron.preventSleep.get().then(({ enabled }) => {
+      if (current) setPreventSleepState(enabled);
+    }).catch(err => console.error('Failed to load prevent-sleep setting:', err));
+    return () => { current = false; unsubscribe(); };
+  }, []);
 
   const handleTogglePreventSleep = async () => {
     if (isUpdatingPreventSleep) return;

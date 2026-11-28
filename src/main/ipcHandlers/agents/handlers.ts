@@ -28,7 +28,7 @@ import type { CoworkEngineRouter } from '../../libs/agentEngine';
 import { pickChangedAgentPersona, writeAgentPersonaFiles } from '../../libs/agentPersonaFiles';
 import { cleanupLegacyAgentsMdIdentityBlockInWorkspace } from '../../libs/openclawAgentsMdIdentityMigration';
 import { ownershipOperationGate } from '../../ownershipOperationGate';
-import { isExpertBusy, upgradePreset } from './upgradePreset';
+import { captureExpertAccess, isExpertBusy, upgradePreset } from './upgradePreset';
 
 type SyncOpenClawConfig = (options: {
   reason: string;
@@ -40,6 +40,7 @@ type SyncOpenClawConfig = (options: {
 }>;
 
 export interface AgentHandlerDeps {
+  captureAccount?: () => () => boolean;
   reportPresetPreparation?: (fields: UsageParams) => void;
   getAgentManager: () => AgentManager;
   getCoworkStore: () => CoworkStore;
@@ -436,26 +437,40 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
     }
   });
 
-  ipcMain.handle(AgentIpcChannel.IsExpertBusy, (_event, agentId: string) => isExpertBusy(agentId, deps));
+  ipcMain.handle(AgentIpcChannel.IsExpertBusy, (_event, agentId: string) => {
+    if (!getAgentManager().getAgent(agentId)) return false;
+    return isExpertBusy(agentId, deps);
+  });
   ipcMain.handle(AgentIpcChannel.DismissPresetUpdate, async (event, agentId: string, revision: number) => {
     const manager = getAgentManager();
     const presetId = manager.getAgent(agentId)?.presetId;
     if (!presetId) return false;
+    const access = captureExpertAccess(agentId, deps);
     const preset = (await manager.getExpertCatalog()).experts.find(expert => expert.id === presetId);
-    if (!preset || preset.revision !== revision) return false;
+    access.check();
+    if (!preset || preset.revision !== revision || manager.getAgent(agentId)?.presetId !== presetId) return false;
     const saved = deps.getCoworkStore().dismissPresetUpdate(agentId, revision);
     if (saved) notifyAgentsChanged(event.sender);
     return saved;
   });
 
-  const upgrades = new Map<string, { revision: number; result: Promise<ExpertUpgradeStatus> }>();
+  const upgrades = new Map<string, { revision: number; check: () => void; result: Promise<ExpertUpgradeStatus> }>();
   ipcMain.handle(AgentIpcChannel.UpgradePreset, async (event, agentId: string, revision: number) => {
+    if (!getAgentManager().getAgent(agentId)) return ExpertUpgradeStatus.Unavailable;
+    const access = captureExpertAccess(agentId, deps);
     const pending = upgrades.get(agentId);
-    if (pending) return pending.revision === revision ? pending.result : ExpertUpgradeStatus.Unavailable;
-    const result = upgradePreset(agentId, revision, deps);
-    upgrades.set(agentId, { revision, result });
+    if (pending) {
+      pending.check();
+      if (pending.revision !== revision) return ExpertUpgradeStatus.Unavailable;
+      const status = await pending.result;
+      access.check();
+      return status;
+    }
+    const result = upgradePreset(agentId, revision, deps, access);
+    upgrades.set(agentId, { revision, check: access.check, result });
     try {
       const status = await result;
+      access.check();
       if (status === ExpertUpgradeStatus.Updated) notifyAgentsChanged(event.sender);
       return status;
     } finally {

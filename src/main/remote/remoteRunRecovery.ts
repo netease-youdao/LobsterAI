@@ -70,8 +70,12 @@ export class RemoteRunRecovery {
     remoteLogMessage('info', '[RemoteRunRecovery] Stop confirmation started', { sessionId: id, runId: intent.runId, timeoutMs: timeoutMs ?? 17000 });
     const operation = (async () => {
       try {
-        this.store.remote.assertActor(id, this.options.owner());
-        const confirmed = await this.runtime.cancelSessionConfirmed?.(id, timeoutMs);
+        const check = () => {
+          if (!current()) throw new Error('Stop authority changed');
+          this.store.remote.assertActor(id, intent.owner);
+        };
+        check();
+        const confirmed = await this.runtime.cancelSessionConfirmed?.(id, timeoutMs, check);
         // A terminal event can win while the RPC is in flight. Never overwrite it.
         const accepted = current();
         if (accepted) {

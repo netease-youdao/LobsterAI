@@ -102,6 +102,7 @@ export type MediaGenerationResponse = {
 };
 
 export type BrowserToolRequest = {
+  desktopBinding?: string;
   /** Lifetime of the authenticated local HTTP request, not tool arguments. */
   signal?: AbortSignal;
   tool: string;
@@ -618,10 +619,9 @@ export class McpBridgeServer {
         return;
       }
 
-      const controller = new AbortController();
-      res.once('close', () => { if (!res.writableEnded) controller.abort(); });
-      if (res.destroyed) return;
+      if (res.destroyed || controller.signal.aborted) return;
       const result = await this.onBrowserToolCallback({
+        ...(typeof request.desktopBinding === 'string' ? { desktopBinding: request.desktopBinding } : {}),
         signal: controller.signal,
         tool: request.tool,
         args: request.args && typeof request.args === 'object' && !Array.isArray(request.args)
