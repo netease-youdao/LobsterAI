@@ -17,29 +17,56 @@ const GENERIC_HTML_TITLES = new Set([
 const htmlTitleCache = new Map<string, string | null>();
 const pendingTitleReads = new Map<string, Promise<string | null>>();
 
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  nbsp: ' ',
+  middot: '·',
+  mdash: '—',
+  ndash: '–',
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: '\'',
+};
+
 function decodeHtmlEntities(raw: string): string {
-  return raw
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => {
-      const codePoint = Number.parseInt(hex, 16);
-      return Number.isFinite(codePoint) && codePoint > 0 && codePoint <= 0x10ffff
-        ? String.fromCodePoint(codePoint)
-        : '';
-    })
-    .replace(/&#(\d+);/g, (_, dec: string) => {
-      const codePoint = Number.parseInt(dec, 10);
-      return Number.isFinite(codePoint) && codePoint > 0 && codePoint <= 0x10ffff
-        ? String.fromCodePoint(codePoint)
-        : '';
-    })
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&middot;/gi, '·')
-    .replace(/&mdash;/gi, '—')
-    .replace(/&ndash;/gi, '–')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&apos;|&#39;/gi, '\'');
+  return raw.replace(
+    /&(?:#x([0-9a-f]+)|#(\d+)|(nbsp|middot|mdash|ndash|amp|lt|gt|quot|apos));/gi,
+    (match, hex: string | undefined, dec: string | undefined, named: string | undefined) => {
+      if (hex !== undefined) {
+        const codePoint = Number.parseInt(hex, 16);
+        return Number.isFinite(codePoint) && codePoint > 0 && codePoint <= 0x10ffff
+          ? String.fromCodePoint(codePoint)
+          : '';
+      }
+      if (dec !== undefined) {
+        const codePoint = Number.parseInt(dec, 10);
+        return Number.isFinite(codePoint) && codePoint > 0 && codePoint <= 0x10ffff
+          ? String.fromCodePoint(codePoint)
+          : '';
+      }
+      if (named !== undefined) {
+        return NAMED_HTML_ENTITIES[named.toLowerCase()] ?? match;
+      }
+      return match;
+    },
+  );
+}
+
+function stripHtmlTags(raw: string): string {
+  let result = '';
+  let insideTag = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === '<') {
+      insideTag = true;
+    } else if (ch === '>' && insideTag) {
+      insideTag = false;
+    } else if (!insideTag) {
+      result += ch;
+    }
+  }
+  return result;
 }
 
 export function extractHtmlDocumentTitle(html: string, fileName?: string): string | null {
@@ -50,7 +77,7 @@ export function extractHtmlDocumentTitle(html: string, fileName?: string): strin
   const match = headSlice.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
   if (!match) return null;
 
-  const stripped = match[1].replace(/<[^>]*>/g, '');
+  const stripped = stripHtmlTags(match[1]);
   const normalized = decodeHtmlEntities(stripped).replace(/\s+/g, ' ').trim();
   if (!normalized) return null;
 

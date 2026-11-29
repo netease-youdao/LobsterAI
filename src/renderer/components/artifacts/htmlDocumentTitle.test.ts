@@ -19,9 +19,14 @@ describe('extractHtmlDocumentTitle', () => {
     expect(extractHtmlDocumentTitle(html, 'index.html')).toBe('歸藏设计 · 作品集 & 演示');
   });
 
-  test('decodes numeric and named HTML entities', () => {
-    const html = '<title>AI &#8212; Q4 &quot;Launch&quot; &#x1F680;</title>';
-    expect(extractHtmlDocumentTitle(html)).toBe('AI — Q4 "Launch" 🚀');
+  test('decodes numeric and named HTML entities in a single pass without double unescaping', () => {
+    const html = '<title>AI &#8212; Q4 &quot;Launch&quot; &#x1F680; &amp;lt;tag&amp;gt;</title>';
+    expect(extractHtmlDocumentTitle(html)).toBe('AI — Q4 "Launch" 🚀 &lt;tag&gt;');
+  });
+
+  test('strips nested and unclosed HTML tags safely', () => {
+    const html = '<title><span>Report</span> <<script>alert(1)</script> Summary</title>';
+    expect(extractHtmlDocumentTitle(html)).toBe('Report alert(1) Summary');
   });
 
   test.each([
