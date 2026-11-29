@@ -254,6 +254,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   const isResizingRef = useRef(false);
   const resizeStartXRef = useRef(0);
   const resizeStartWidthRef = useRef(DEFAULT_SIDEBAR_WIDTH);
+  const previousBodyCursorRef = useRef('');
   const agentScrollContainerRef = useRef<HTMLDivElement>(null);
   const purchaseGuide = useSidebarPurchaseGuide();
   const canShowPurchaseGuide = !isCollapsed && !isBatchMode && !hideLogin;
@@ -673,17 +674,25 @@ const Sidebar: React.FC<SidebarProps> = ({
     setIsResizing(true);
     resizeStartXRef.current = event.clientX;
     resizeStartWidthRef.current = sidebarWidth;
+    previousBodyCursorRef.current = document.body.style.cursor;
+    document.body.style.cursor = 'col-resize';
     document.body.classList.add('select-none');
+
+    const stopResizing = () => {
+      if (!isResizingRef.current) return;
+      isResizingRef.current = false;
+      setIsResizing(false);
+      document.body.style.cursor = previousBodyCursorRef.current;
+      document.body.classList.remove('select-none');
+      document.removeEventListener('mousemove', handleMouseMove);
+      document.removeEventListener('mouseup', handleMouseUp);
+    };
 
     const handleMouseMove = (moveEvent: MouseEvent) => {
       if (!isResizingRef.current) return;
       const nextWidth = resizeStartWidthRef.current + moveEvent.clientX - resizeStartXRef.current;
       if (nextWidth < MIN_SIDEBAR_WIDTH) {
-        isResizingRef.current = false;
-        setIsResizing(false);
-        document.body.classList.remove('select-none');
-        document.removeEventListener('mousemove', handleMouseMove);
-        document.removeEventListener('mouseup', handleMouseUp);
+        stopResizing();
         onToggleCollapse();
         return;
       }
@@ -693,11 +702,7 @@ const Sidebar: React.FC<SidebarProps> = ({
     };
 
     const handleMouseUp = () => {
-      isResizingRef.current = false;
-      setIsResizing(false);
-      document.body.classList.remove('select-none');
-      document.removeEventListener('mousemove', handleMouseMove);
-      document.removeEventListener('mouseup', handleMouseUp);
+      stopResizing();
     };
 
     document.addEventListener('mousemove', handleMouseMove);
@@ -706,6 +711,9 @@ const Sidebar: React.FC<SidebarProps> = ({
 
   useEffect(() => {
     return () => {
+      if (isResizingRef.current) {
+        document.body.style.cursor = previousBodyCursorRef.current;
+      }
       document.body.classList.remove('select-none');
     };
   }, []);
@@ -732,11 +740,12 @@ const Sidebar: React.FC<SidebarProps> = ({
   return (
     <aside
       data-skin-sidebar="true"
-      className={`relative shrink-0 overflow-hidden bg-[var(--lobster-sidebar-bg)] ${
+      className={`relative h-full shrink-0 bg-[var(--lobster-sidebar-bg)] ${
         isCollapsed ? '' : 'border-r border-border'
       } ${isResizing ? '' : 'sidebar-transition'}`}
       style={{ width: isCollapsed ? 0 : sidebarWidth }}
     >
+      <div className="h-full w-full overflow-hidden">
       <div
         className={`flex h-full flex-col transition-opacity ease-out ${
           isCollapsed ? 'pointer-events-none opacity-0' : 'opacity-100'
@@ -985,12 +994,6 @@ const Sidebar: React.FC<SidebarProps> = ({
           }`}
         />
       </div>
-      {!isCollapsed && (
-        <div
-          className="non-draggable absolute right-0 top-0 h-full w-1 cursor-col-resize hover:bg-primary/30 active:bg-primary/50 transition-colors"
-          onMouseDown={handleResizeStart}
-        />
-      )}
       <CoworkSearchModal
         isOpen={isSearchOpen}
         onClose={() => setIsSearchOpen(false)}
@@ -1145,6 +1148,23 @@ const Sidebar: React.FC<SidebarProps> = ({
         </Modal>
       )}
       </div>
+      </div>
+      {!isCollapsed && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          className="group non-draggable absolute -right-[4px] top-0 z-[46] h-full w-2 cursor-col-resize select-none"
+          onMouseDown={handleResizeStart}
+        >
+          <div
+            className={`pointer-events-none mx-auto h-full w-[2px] transition-colors duration-150 ${
+              isResizing
+                ? 'bg-foreground/25 dark:bg-foreground/30'
+                : 'bg-transparent group-hover:bg-foreground/15 dark:group-hover:bg-foreground/20'
+            }`}
+          />
+        </div>
+      )}
     </aside>
   );
 };

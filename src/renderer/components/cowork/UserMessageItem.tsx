@@ -3,6 +3,7 @@ import type { CoworkBrowserAnnotationMessageBatch } from '@shared/cowork/browser
 import React, { useCallback, useMemo, useRef, useState } from 'react';
 
 import { hasGoalSettingMessageMetadata } from '../../../common/goalCommandDisplay';
+import { DshPersistedAttachmentKind } from '../../../shared/attachments/constants';
 import {
   type CoworkImageAttachmentPreview,
   isBrowserAnnotationTransportImage,
@@ -10,6 +11,7 @@ import {
 import { expandPastedTextBlocks, extractPastedTextBlocks } from '../../../shared/cowork/pastedText';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import type { InstalledKitRecord, KitReference } from '../../../shared/kit/constants';
+import { readDurableImageDataUrl } from '../../services/attachmentIntake';
 import { i18nService } from '../../services/i18n';
 import { useImageEditSnapshots } from '../../services/imageEditSnapshots';
 import { buildKitReferences } from '../../services/kitCapability';
@@ -56,6 +58,7 @@ import { useKitDetailCatalog } from './useKitDetailCatalog';
 import UserMessageCollapsible from './UserMessageCollapsible';
 import UserMessageContent from './UserMessageContent';
 import UserMessageFileAttachments from './UserMessageFileAttachments';
+import { resolveUserMessageImagePreviewSource } from './userMessageImagePreview';
 
 // ── CopyButton (local) ──────────────────────────────────────────────────────
 
@@ -260,7 +263,7 @@ const MessageImageThumbnail: React.FC<{
       <img
         src={src}
         alt={image.name}
-        className="max-h-48 max-w-[16rem] rounded-lg object-contain cursor-pointer border border-border hover:border-primary transition-colors"
+        className="max-h-48 max-w-[16rem] rounded-lg object-contain cursor-zoom-in border border-border hover:border-primary transition-colors"
         style={reservedSize ?? undefined}
         title={image.name}
         onClick={onOpen}
@@ -293,6 +296,8 @@ const UserMessageItem: React.FC<{
 }> = React.memo(({ message, delivery, skills, marketplaceKits = [], sessionId, onReEdit, reEditDisabled, onSwitchVersion, versionSwitchDisabled, onLocateSelectedText, onOpenAnnotation }) => {
   const [isHovered, setIsHovered] = useState(false);
   const [previewGallery, setPreviewGallery] = useState<ImagePreviewGalleryState | null>(null);
+  const [attachmentPreviewIndex, setAttachmentPreviewIndex] = useState<number | null>(null);
+  const [durablePreviewUrls, setDurablePreviewUrls] = useState<Record<string, string>>({});
   const contentContainerRef = useRef<HTMLDivElement>(null);
   const handleBlur = useCallback((event: React.FocusEvent<HTMLDivElement>) => {
     const nextTarget = event.relatedTarget;
@@ -309,7 +314,7 @@ const UserMessageItem: React.FC<{
   const metadata = message.metadata as CoworkMessageMetadata | undefined;
   const imageEdits = useImageEditSnapshots(message, sessionId);
   const isGoalSettingMessage = hasGoalSettingMessageMetadata(metadata);
-  const { text: displayContent, attachments: fileAttachments, pastedTexts } = useMemo(() => {
+  const { text: displayContent, attachments: extractedFileAttachments, pastedTexts } = useMemo(() => {
     // Pasted-text blocks are kept verbatim, so split them out before the
     // display parser normalizes IM metadata and blank lines.
     const { text, blocks } = extractPastedTextBlocks(message.content || '');
@@ -377,13 +382,38 @@ const UserMessageItem: React.FC<{
     ),
     [imageEdits, userImageAttachments],
   );
+  const fileAttachments = useMemo(() => {
+    const dshAttachments = Array.isArray(metadata?.dshAttachments) ? metadata.dshAttachments : [];
+    const managedFiles = dshAttachments
+      .filter((item): item is Extract<typeof item, { kind: typeof DshPersistedAttachmentKind.File }> => (
+        item.kind === DshPersistedAttachmentKind.File
+        && !(item.originalIsImage && displayImageAttachments.length > 0)
+      ))
+      .map(item => ({
+        path: `dsh:${item.attachmentId}`,
+        name: item.name,
+        isDirectory: false,
+      }));
+    return managedFiles.length > 0
+      ? [...extractedFileAttachments, ...managedFiles]
+      : extractedFileAttachments;
+  }, [displayImageAttachments.length, extractedFileAttachments, metadata?.dshAttachments]);
+
   const attachmentPreviewImages = useMemo<ImagePreviewSource[]>(
-    () => displayImageAttachments.map((image) => ({
-      src: `data:${image.mimeType};base64,${image.base64Data}`,
-      alt: image.name,
-      name: image.name,
-    })),
-    [displayImageAttachments],
+    () => displayImageAttachments.map((image) => {
+      const base = resolveUserMessageImagePreviewSource(image, message.timestamp);
+      const dshRef = 'dshAttachmentRef' in image ? image.dshAttachmentRef : undefined;
+      const upgradedSrc = dshRef ? durablePreviewUrls[dshRef.attachmentId] : undefined;
+      if (upgradedSrc && !base.localPath) {
+        return {
+          ...base,
+          src: upgradedSrc,
+          ...(base.src && base.src !== upgradedSrc ? { fallbackSrc: base.src, thumbSrc: base.src } : {}),
+        };
+      }
+      return base;
+    }),
+    [displayImageAttachments, durablePreviewUrls, message.timestamp],
   );
   const hasCapabilityBadges = messageKitReferences.length > 0 || messageSkills.length > 0;
   const capabilityChips = hasCapabilityBadges
@@ -398,24 +428,49 @@ const UserMessageItem: React.FC<{
     : null;
   const hasDisplayText = Boolean(displayContent?.trim());
   const hasPastedTexts = pastedTexts.length > 0;
+  const messageRef = useRef(message);
+  messageRef.current = message;
   const handleSingleImagePreviewOpen = useCallback((image: ImagePreviewSource) => {
+    setAttachmentPreviewIndex(null);
     setPreviewGallery({ images: [image], index: 0 });
   }, []);
   const handleMarkdownImagePreviewOpen = useCallback((image: ImagePreviewSource, element?: HTMLImageElement) => {
     reportConversationMessageAction({
       actionType: 'open_message_image',
-      message,
+      message: messageRef.current,
     });
+    setAttachmentPreviewIndex(null);
     setPreviewGallery(collectMarkdownPreviewGallery(contentContainerRef.current, element, image));
-  }, [message]);
+  }, []);
   const handleAttachmentImagePreviewOpen = useCallback((index: number) => {
     if (index < 0 || index >= attachmentPreviewImages.length) return;
     reportConversationMessageAction({
       actionType: 'open_message_image',
       message,
     });
-    setPreviewGallery({ images: attachmentPreviewImages, index });
-  }, [attachmentPreviewImages, message]);
+    setPreviewGallery(null);
+    setAttachmentPreviewIndex(index);
+    const target = displayImageAttachments[index];
+    const dshRef = target && 'dshAttachmentRef' in target ? target.dshAttachmentRef : undefined;
+    if (
+      sessionId
+      && dshRef
+      && !target.localPath
+      && !durablePreviewUrls[dshRef.attachmentId]
+    ) {
+      void readDurableImageDataUrl(sessionId, dshRef).then((fullDataUrl) => {
+        if (!fullDataUrl) return;
+        setDurablePreviewUrls(prev => (
+          prev[dshRef.attachmentId] === fullDataUrl
+            ? prev
+            : { ...prev, [dshRef.attachmentId]: fullDataUrl }
+        ));
+      });
+    }
+  }, [attachmentPreviewImages.length, displayImageAttachments, durablePreviewUrls, message, sessionId]);
+  const activePreviewGallery: ImagePreviewGalleryState | null = attachmentPreviewIndex !== null
+    ? { images: attachmentPreviewImages, index: attachmentPreviewIndex }
+    : previewGallery;
   const handleReEditClick = useCallback(() => {
     reportConversationMessageAction({
       actionType: 'reedit_user_message',
@@ -583,10 +638,19 @@ const UserMessageItem: React.FC<{
         </div>
       </div>
       <ImagePreviewModal
-        images={previewGallery?.images}
-        currentIndex={previewGallery?.index ?? null}
-        onIndexChange={(index) => setPreviewGallery((current) => (current ? { ...current, index } : null))}
-        onClose={() => setPreviewGallery(null)}
+        images={activePreviewGallery?.images}
+        currentIndex={activePreviewGallery?.index ?? null}
+        onIndexChange={(index) => {
+          if (attachmentPreviewIndex !== null) {
+            setAttachmentPreviewIndex(index);
+            return;
+          }
+          setPreviewGallery((current) => (current ? { ...current, index } : null));
+        }}
+        onClose={() => {
+          setAttachmentPreviewIndex(null);
+          setPreviewGallery(null);
+        }}
       />
     </div>
   );

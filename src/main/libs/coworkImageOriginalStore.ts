@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   type CoworkImageAttachmentPayload,
   isBrowserAnnotationTransportImage,
+  sniffImageMimeType,
   stripDataUrlPrefix,
 } from '../../shared/cowork/imageAttachments';
 
@@ -45,7 +46,10 @@ export class CoworkImageOriginalStore {
       try {
         const bytes = Buffer.from(attachment.base64Data, 'base64');
         const directory = this.sessionDir(sessionId);
-        const name = `${createHash('sha256').update(bytes).digest('hex').slice(0, 32)}.${resolveImageExtension(attachment.mimeType, 'img')}`;
+        const resolvedMime = resolveImageExtension(attachment.mimeType, '')
+          ? attachment.mimeType
+          : sniffImageMimeType(bytes);
+        const name = `${createHash('sha256').update(bytes).digest('hex').slice(0, 32)}.${resolveImageExtension(resolvedMime, 'img')}`;
         const filePath = path.join(directory, name);
         fs.mkdirSync(directory, { recursive: true });
         if (!fs.existsSync(filePath)) fs.writeFileSync(filePath, bytes);

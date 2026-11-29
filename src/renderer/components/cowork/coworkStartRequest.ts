@@ -1,3 +1,4 @@
+import type { CoworkStagedAttachmentInput } from '../../../shared/attachments/types';
 import type { CoworkBrowserAnnotationMessageBatch } from '../../../shared/cowork/browserAnnotations';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
@@ -76,6 +77,7 @@ export interface CoworkStartRequestInput {
   modelPresetId?: CoworkStartOptions['modelPresetId'];
   thinkingLevel?: CoworkStartOptions['thinkingLevel'];
   imageAttachments?: CoworkImageAttachment[];
+  stagedAttachments?: CoworkStagedAttachmentInput[];
   mediaSelection?: CoworkStartOptions['mediaSelection'];
   mediaReferences?: MediaAttachmentRef[];
   selectedTextSnippets?: CoworkSelectedTextSnippet[];
@@ -124,6 +126,7 @@ export function buildCoworkStartPlan(input: CoworkStartRequestInput): CoworkStar
       modelPresetId: input.modelPresetId,
       thinkingLevel: input.thinkingLevel,
       imageAttachments: input.imageAttachments,
+      stagedAttachments: input.stagedAttachments,
       mediaSelection: input.mediaSelection,
       mediaReferences: input.mediaReferences,
       selectedTextSnippets: input.selectedTextSnippets,

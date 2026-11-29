@@ -1,6 +1,8 @@
 import { i18nService } from '@/services/i18n';
 import { type Artifact, ArtifactTypeValue } from '@/types/artifact';
 
+import { extractHtmlDocumentTitle } from './htmlDocumentTitle';
+
 export const PreviewCardDisplayKind = {
   WebPage: 'web_page',
   LocalService: 'local_service',
@@ -39,6 +41,10 @@ export interface PreviewCardDescriptor {
   defaultOpenAction: PreviewCardOpenAction;
 }
 
+export interface PreviewCardDescriptorOptions {
+  resolvedHtmlTitle?: string | null;
+}
+
 const t = (key: string) => i18nService.t(key);
 
 const SPREADSHEET_EXTENSIONS = new Set(['xlsx', 'xls', 'csv', 'tsv']);
@@ -75,8 +81,12 @@ function getExtension(value: string | undefined): string {
   return baseName.slice(dotIndex + 1).toLowerCase();
 }
 
+function getExplicitFileName(artifact: Artifact): string {
+  return artifact.fileName || getBaseName(artifact.filePath) || getBaseName(artifact.url) || '';
+}
+
 function getPreferredFileName(artifact: Artifact): string {
-  return artifact.fileName || getBaseName(artifact.filePath) || getBaseName(artifact.url) || artifact.title || t('artifactFileKindFile');
+  return getExplicitFileName(artifact) || artifact.title || t('artifactFileKindFile');
 }
 
 function formatSubtitle(kindKey: string, extension: string): string {
@@ -94,10 +104,23 @@ function isHtmlFileTitle(title: string, fileName: string): boolean {
     normalizedTitle.includes('\\');
 }
 
-function getWebResourceTitle(artifact: Artifact, fileName: string, kindKey: string): string {
+function getWebResourceTitle(
+  artifact: Artifact,
+  fileName: string,
+  kindKey: string,
+  resolvedHtmlTitle?: string | null,
+): string {
   const title = artifact.title.trim();
   if (title && !isHtmlFileTitle(title, fileName)) {
     return title;
+  }
+  const externalTitle = resolvedHtmlTitle?.trim();
+  if (externalTitle && !isHtmlFileTitle(externalTitle, fileName)) {
+    return externalTitle;
+  }
+  if (artifact.type === ArtifactTypeValue.Html && artifact.content) {
+    const inlineTitle = extractHtmlDocumentTitle(artifact.content, fileName);
+    if (inlineTitle) return inlineTitle;
   }
   return fileName || title || t(kindKey);
 }
@@ -167,7 +190,11 @@ function getKindKey(displayKind: PreviewCardDisplayKind): string {
   }
 }
 
-export function getPreviewCardDescriptor(artifact: Artifact): PreviewCardDescriptor {
+export function getPreviewCardDescriptor(
+  artifact: Artifact,
+  options?: PreviewCardDescriptorOptions,
+): PreviewCardDescriptor {
+  const explicitFileName = getExplicitFileName(artifact);
   const fileName = getPreferredFileName(artifact);
   const extension = getExtension(fileName);
   const displayKind = getDisplayKind(artifact, extension);
@@ -175,10 +202,13 @@ export function getPreviewCardDescriptor(artifact: Artifact): PreviewCardDescrip
   const isBrowserResource = displayKind === PreviewCardDisplayKind.WebPage ||
     displayKind === PreviewCardDisplayKind.LocalService;
   const title = isBrowserResource
-    ? getWebResourceTitle(artifact, fileName, kindKey)
+    ? getWebResourceTitle(artifact, fileName, kindKey, options?.resolvedHtmlTitle)
     : fileName;
+  const showHtmlFileNameInSubtitle = displayKind === PreviewCardDisplayKind.WebPage &&
+    Boolean(explicitFileName) &&
+    title.trim().toLowerCase() !== explicitFileName.trim().toLowerCase();
   const subtitle = isBrowserResource
-    ? t(kindKey)
+    ? (showHtmlFileNameInSubtitle ? `${t(kindKey)} · ${explicitFileName}` : t(kindKey))
     : formatSubtitle(getKindKey(displayKind), extension);
   const defaultOpenAction = isBrowserResource
     ? PreviewCardOpenAction.Browser

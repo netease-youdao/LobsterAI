@@ -52,6 +52,12 @@ export interface DraftAttachment {
   dataUrl?: string;
   /** Full text of a large paste shown as a card; path is `pasted:<id>`. */
   pastedText?: string;
+  /** Main-process staged attachment ID awaiting/backed by DSH fileUploads. */
+  stageId?: string;
+  mimeType?: string;
+  byteSize?: number;
+  /** Original readable local path when staged from disk (display/media-edit metadata only). */
+  sourceLocalPath?: string;
 }
 
 export const PlanConfirmationState = {

@@ -540,6 +540,7 @@ export interface CoworkMessageMetadata {
   seq?: number;
   imageAttachments?: import('../shared/cowork/imageAttachments').CoworkImageAttachmentPayload[];
   imageAttachmentPreviews?: import('../shared/cowork/imageAttachments').CoworkImageAttachmentPreview[];
+  dshAttachments?: import('../shared/attachments/types').DshPersistedAttachmentRef[];
   historyImageReferences?: { name: string; path: string; previewOnly: boolean }[];
   browserAnnotations?: import('../shared/cowork/browserAnnotations').CoworkBrowserAnnotationMessageBatch[];
   turnOutcome?: import('../shared/cowork/turnOutcome').CoworkTurnOutcome;

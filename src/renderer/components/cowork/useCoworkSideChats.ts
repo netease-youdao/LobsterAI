@@ -15,6 +15,7 @@ import {
   CoworkSideChatStatus,
   type CoworkSideChatSummary,
 } from '../../../shared/cowork/sideChat';
+import { discardStagedAttachment } from '../../services/attachmentIntake';
 import {
   CoworkPromptPayloadFailureCode,
   prepareCoworkPromptPayload,
@@ -347,8 +348,10 @@ export function useCoworkSideChats({
 
   const removeActiveAttachment = useCallback((path: string) => {
     if (!activeSideChatId) return;
+    const attachment = activeAttachments.find(item => item.path === path);
+    discardStagedAttachment(attachment);
     dispatch(removeSideChatAttachment({ sideChatId: activeSideChatId, path }));
-  }, [activeSideChatId, dispatch]);
+  }, [activeAttachments, activeSideChatId, dispatch]);
 
   const setActiveModelSelection = useCallback((selection: SideChatModelSelection) => {
     if (!activeSideChatId) return;
@@ -402,6 +405,7 @@ export function useCoworkSideChats({
       displayPrompt: payload.finalPrompt,
       selectedTextSnippets: activeSelectedTextSnippets,
       imageAttachments: payload.imageAttachments,
+      stagedAttachments: payload.stagedAttachments,
       modelOverride: activeModelSelection?.modelOverride ?? undefined,
       thinkingLevel: activeModelSelection?.thinkingLevel,
     });

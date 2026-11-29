@@ -35,36 +35,28 @@ import {
 import { tags as t } from '@lezer/highlight';
 import { indentationMarkers } from '@replit/codemirror-indentation-markers';
 import CodeMirror from '@uiw/react-codemirror';
-import React, { useCallback, useEffect, useMemo,useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 
 import { copyTextToClipboard } from '../services/clipboard';
 import { i18nService } from '../services/i18n';
-import { registerVirtualSearchText } from '../utils/searchDomProjection';
+import {
+  canHighlightCode,
+  CODE_TOKEN_STYLES_DARK,
+  CODE_TOKEN_STYLES_LIGHT,
+  type CodeTokenKind,
+  DiffLineKind,
+  highlightCodeToSpans,
+  type HighlightedCodeSpan,
+  parseUnifiedDiffLines,
+  type UnifiedDiffLine,
+} from '../utils/codeHighlight';
 import {
   bucketLength,
   getMessageLineCount,
   reportConversationBlockAction,
 } from './cowork/conversationAnalytics';
 import Tooltip, { TooltipAlign, TooltipPosition } from './ui/Tooltip';
-
-const VirtualizedCodeSearchProjection: React.FC<{ text: string }> = ({ text }) => {
-  const markerRef = useRef<HTMLSpanElement>(null);
-
-  useEffect(() => {
-    const marker = markerRef.current;
-    if (!marker) return undefined;
-    return registerVirtualSearchText(marker, text);
-  }, [text]);
-
-  return (
-    <span
-      ref={markerRef}
-      data-cowork-search-virtual-text="true"
-      aria-hidden="true"
-    />
-  );
-};
 
 const CodeBlockIcon: React.FC<{
   className?: string;
@@ -204,21 +196,166 @@ const resolveLanguage = (lang: string): LanguageDescription | null => {
 };
 
 // ---------------------------------------------------------------------------
-// Hooks
+// Hooks (shared dark-mode store, viewport-lazy observer, streaming highlight)
 // ---------------------------------------------------------------------------
 
-function useIsDark() {
-  const [isDark, setIsDark] = useState(() =>
-    document.documentElement.classList.contains('dark'),
-  );
-  useEffect(() => {
-    const observer = new MutationObserver(() => {
-      setIsDark(document.documentElement.classList.contains('dark'));
+const darkModeListeners = new Set<() => void>();
+let darkModeObserver: MutationObserver | null = null;
+
+const getDarkModeSnapshot = (): boolean => (
+  typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
+);
+
+const getServerDarkModeSnapshot = (): boolean => false;
+
+const subscribeDarkMode = (listener: () => void): (() => void) => {
+  darkModeListeners.add(listener);
+  if (
+    !darkModeObserver
+    && typeof document !== 'undefined'
+    && typeof MutationObserver !== 'undefined'
+  ) {
+    darkModeObserver = new MutationObserver(() => {
+      for (const notify of darkModeListeners) notify();
     });
-    observer.observe(document.documentElement, { attributeFilter: ['class'] });
-    return () => observer.disconnect();
+    darkModeObserver.observe(document.documentElement, { attributeFilter: ['class'] });
+  }
+  return () => {
+    darkModeListeners.delete(listener);
+    if (darkModeListeners.size === 0 && darkModeObserver) {
+      darkModeObserver.disconnect();
+      darkModeObserver = null;
+    }
+  };
+};
+
+function useIsDark(): boolean {
+  return useSyncExternalStore(subscribeDarkMode, getDarkModeSnapshot, getServerDarkModeSnapshot);
+}
+
+const viewportCallbacks = new WeakMap<Element, () => void>();
+let sharedViewportObserver: IntersectionObserver | null = null;
+
+const getSharedViewportObserver = (): IntersectionObserver | null => {
+  if (typeof IntersectionObserver === 'undefined') return null;
+  if (!sharedViewportObserver) {
+    sharedViewportObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const callback = viewportCallbacks.get(entry.target);
+          if (callback) {
+            viewportCallbacks.delete(entry.target);
+            sharedViewportObserver?.unobserve(entry.target);
+            callback();
+          }
+        }
+      },
+      { rootMargin: '400px 0px 400px 0px' },
+    );
+  }
+  return sharedViewportObserver;
+};
+
+function useHasEnteredViewport(
+  ref: React.RefObject<HTMLElement | null>,
+  enabled: boolean,
+): boolean {
+  const [hasEntered, setHasEntered] = useState(false);
+
+  useEffect(() => {
+    if (!enabled || hasEntered) return undefined;
+    const element = ref.current;
+    if (!element) return undefined;
+    const observer = getSharedViewportObserver();
+    if (!observer) {
+      setHasEntered(true);
+      return undefined;
+    }
+    const onEnter = () => setHasEntered(true);
+    viewportCallbacks.set(element, onEnter);
+    observer.observe(element);
+    return () => {
+      viewportCallbacks.delete(element);
+      observer.unobserve(element);
+    };
+  }, [enabled, hasEntered, ref]);
+
+  return hasEntered;
+}
+
+const STREAMING_IMMEDIATE_HIGHLIGHT_CHAR_LIMIT = 1024;
+const STREAMING_HIGHLIGHT_THROTTLE_MS = 120;
+
+interface HighlightCacheEntry {
+  code: string;
+  parser: LanguageSupport['language']['parser'];
+  spans: HighlightedCodeSpan[];
+}
+
+function useStreamingHighlightedSpans(
+  code: string,
+  langSupport: LanguageSupport | null,
+  isStreaming: boolean,
+  enabled: boolean,
+): HighlightedCodeSpan[] | null {
+  const parser = langSupport?.language.parser ?? null;
+  const shouldHighlight = enabled && Boolean(parser) && canHighlightCode(code);
+  const shouldThrottle = shouldHighlight && isStreaming && code.length > STREAMING_IMMEDIATE_HIGHLIGHT_CHAR_LIMIT;
+  const [throttledTick, setThrottledTick] = useState(0);
+  const lastComputedRef = useRef<HighlightCacheEntry | null>(null);
+  const timerRef = useRef<number | null>(null);
+  const latestRef = useRef({ code, parser });
+  latestRef.current = { code, parser };
+
+  useEffect(() => {
+    if (!shouldThrottle || !parser) {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      return undefined;
+    }
+    if (timerRef.current !== null) return undefined;
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      const current = latestRef.current;
+      if (!current.parser || !canHighlightCode(current.code)) return;
+      lastComputedRef.current = {
+        code: current.code,
+        parser: current.parser,
+        spans: highlightCodeToSpans(current.code, current.parser),
+      };
+      setThrottledTick(tick => tick + 1);
+    }, STREAMING_HIGHLIGHT_THROTTLE_MS);
+    return undefined;
+  }, [code, parser, shouldThrottle]);
+
+  useEffect(() => () => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
   }, []);
-  return isDark;
+
+  return useMemo(() => {
+    void throttledTick;
+    if (!shouldHighlight || !parser) {
+      lastComputedRef.current = null;
+      return null;
+    }
+    const cached = lastComputedRef.current;
+    if (cached && cached.parser === parser && cached.code === code) {
+      return cached.spans;
+    }
+    if (shouldThrottle && cached && cached.parser === parser && code.startsWith(cached.code)) {
+      const tail = code.slice(cached.code.length);
+      return tail ? [...cached.spans, { text: tail }] : cached.spans;
+    }
+    const spans = highlightCodeToSpans(code, parser);
+    lastComputedRef.current = { code, parser, spans };
+    return spans;
+  }, [code, parser, shouldHighlight, shouldThrottle, throttledTick]);
 }
 
 function useLanguageSupport(languageName: string | null): LanguageSupport | null {
@@ -836,10 +973,9 @@ const lightThemeExt = EditorView.theme({
 // Constants
 // ---------------------------------------------------------------------------
 
-// CodeMirror is virtualized, so it comfortably handles documents of this size;
-// only truly huge blocks fall back to the plain <pre> rendering below.
-const CODE_BLOCK_LINE_LIMIT = 1000;
-const CODE_BLOCK_CHAR_LIMIT = 100000;
+// Limits for mounting the CodeMirror merge diff view inside the fullscreen modal.
+const FULLSCREEN_DIFF_LINE_LIMIT = 1000;
+const FULLSCREEN_DIFF_CHAR_LIMIT = 100000;
 
 /**
  * Maps language identifiers (as they appear in fenced code blocks) to their
@@ -936,18 +1072,40 @@ function inferFileExtension(lang: string | null): string {
 interface CodeFullscreenModalProps {
   code: string;
   lang: string | null;
+  isDiffBlock?: boolean;
+  diffInnerLang?: string | null;
   isDark: boolean;
   onAction?: (actionType: string, params?: Record<string, string | number | boolean>) => void;
   onClose: () => void;
 }
 
-const CodeFullscreenModal: React.FC<CodeFullscreenModalProps> = ({ code, lang, isDark, onAction, onClose }) => {
+const CodeFullscreenModal: React.FC<CodeFullscreenModalProps> = ({
+  code,
+  lang,
+  isDiffBlock = false,
+  diffInnerLang = null,
+  isDark,
+  onAction,
+  onClose,
+}) => {
   const [wrap, setWrap] = useState(true);
   const [searchOpen, setSearchOpen] = useState(false);
   const [isCopied, setIsCopied] = useState(false);
   const viewRef = useRef<EditorView | null>(null);
   const copyTimeoutRef = useRef<number | null>(null);
-  const langSupport = useLanguageSupport(lang);
+  const syntaxLang = isDiffBlock ? diffInnerLang : lang;
+  const langSupport = useLanguageSupport(syntaxLang);
+  const diffParsed = useMemo(() => {
+    if (
+      !isDiffBlock
+      || code.length > FULLSCREEN_DIFF_CHAR_LIMIT
+      || code.split('\n').length > FULLSCREEN_DIFF_LINE_LIMIT
+    ) {
+      return null;
+    }
+    return parseDiff(code);
+  }, [code, isDiffBlock]);
+  const showDiffView = Boolean(isDiffBlock && diffParsed);
 
   // Close on Escape
   useEffect(() => {
@@ -1022,15 +1180,17 @@ const CodeFullscreenModal: React.FC<CodeFullscreenModalProps> = ({ code, lang, i
         <div className="bg-surface-raised px-4 py-2 flex items-center justify-between border-b border-border flex-shrink-0">
           <span className="font-mono text-code text-secondary opacity-70">{lang ?? 'code'}</span>
           <div className="flex items-center gap-0.5">
-            <CodeBlockTooltip content={searchOpen ? t('codeBlockSearchClose') : t('codeBlockSearch')}>
-              <HeaderButton
-                onClick={handleToggleSearch}
-                ariaLabel={searchOpen ? t('codeBlockSearchClose') : t('codeBlockSearch')}
-                active={searchOpen}
-              >
-                <SearchIcon className="h-[18px] w-[18px]" />
-              </HeaderButton>
-            </CodeBlockTooltip>
+            {!showDiffView && (
+              <CodeBlockTooltip content={searchOpen ? t('codeBlockSearchClose') : t('codeBlockSearch')}>
+                <HeaderButton
+                  onClick={handleToggleSearch}
+                  ariaLabel={searchOpen ? t('codeBlockSearchClose') : t('codeBlockSearch')}
+                  active={searchOpen}
+                >
+                  <SearchIcon className="h-[18px] w-[18px]" />
+                </HeaderButton>
+              </CodeBlockTooltip>
+            )}
             <CodeBlockTooltip content={wrap ? t('codeBlockWordWrapOff') : t('codeBlockWordWrap')}>
               <HeaderButton
                 onClick={handleToggleWrap}
@@ -1059,14 +1219,24 @@ const CodeFullscreenModal: React.FC<CodeFullscreenModalProps> = ({ code, lang, i
         </div>
         {/* Modal body — scrollable editor */}
         <div className="flex-1 overflow-auto">
-          <CodeMirrorEditor
-            doc={code}
-            isDark={isDark}
-            wrap={wrap}
-            langSupport={langSupport}
-            onViewReady={handleViewReady}
-            onSearchOpenChange={setSearchOpen}
-          />
+          {showDiffView && diffParsed ? (
+            <DiffView
+              original={diffParsed.original}
+              modified={diffParsed.modified}
+              langSupport={langSupport}
+              isDark={isDark}
+              wrap={wrap}
+            />
+          ) : (
+            <CodeMirrorEditor
+              doc={code}
+              isDark={isDark}
+              wrap={wrap}
+              langSupport={langSupport}
+              onViewReady={handleViewReady}
+              onSearchOpenChange={setSearchOpen}
+            />
+          )}
         </div>
       </div>
     </div>,
@@ -1180,6 +1350,33 @@ const DiffView: React.FC<DiffViewProps> = ({ original, modified, langSupport, is
 // destroying the search panel state.
 // ---------------------------------------------------------------------------
 
+export interface CodeMirrorDocChange {
+  from: number;
+  to?: number;
+  insert: string;
+}
+
+export const buildCodeMirrorDocChange = (
+  previousDoc: string,
+  nextDoc: string,
+  currentDocLength: number,
+): CodeMirrorDocChange | null => {
+  if (nextDoc === previousDoc && currentDocLength === nextDoc.length) {
+    return null;
+  }
+  if (currentDocLength === previousDoc.length && nextDoc.startsWith(previousDoc)) {
+    return {
+      from: previousDoc.length,
+      insert: nextDoc.slice(previousDoc.length),
+    };
+  }
+  return {
+    from: 0,
+    to: currentDocLength,
+    insert: nextDoc,
+  };
+};
+
 interface UseCodeMirrorViewOptions {
   container: HTMLDivElement | null;
   doc: string;
@@ -1200,6 +1397,7 @@ function useCodeMirrorView({
   onSearchOpenChange,
 }: UseCodeMirrorViewOptions): EditorView | null {
   const viewRef = useRef<EditorView | null>(null);
+  const prevDocRef = useRef(doc);
 
   // Stable compartments (created once per CodeBlock instance)
   const themeCompartment = useRef(new Compartment());
@@ -1275,6 +1473,7 @@ function useCodeMirrorView({
 
     const view = new EditorView({ state, parent: container });
     viewRef.current = view;
+    prevDocRef.current = doc;
     forceUpdate((n) => n + 1); // tell consumers the view is ready
 
     return () => {
@@ -1314,16 +1513,15 @@ function useCodeMirrorView({
     });
   }, [langSupport]);
 
-  // Update document content if it changes (shouldn't happen for read-only
-  // chat messages, but guard anyway)
-  const prevDocRef = useRef(doc);
+  // Append streaming deltas incrementally so CodeMirror preserves selections
+  // and syntax trees instead of replacing the entire document on every frame.
   useEffect(() => {
     const view = viewRef.current;
-    if (!view || doc === prevDocRef.current) return;
+    if (!view) return;
+    const change = buildCodeMirrorDocChange(prevDocRef.current, doc, view.state.doc.length);
+    if (!change) return;
     prevDocRef.current = doc;
-    view.dispatch({
-      changes: { from: 0, to: view.state.doc.length, insert: doc },
-    });
+    view.dispatch({ changes: change });
   }, [doc]);
 
   return viewRef.current;
@@ -1376,6 +1574,67 @@ const CodeMirrorEditor: React.FC<CodeMirrorEditorProps> = ({
 };
 
 // ---------------------------------------------------------------------------
+// Lightweight static inline renderers (zero CodeMirror instances in chat)
+// ---------------------------------------------------------------------------
+
+const renderHighlightedSpans = (
+  spans: readonly HighlightedCodeSpan[],
+  palette: Record<CodeTokenKind, React.CSSProperties>,
+): React.ReactNode => spans.map((span, index) => (
+  span.kind
+    ? <span key={index} style={palette[span.kind]}>{span.text}</span>
+    : span.text
+));
+
+const DIFF_LINE_CLASS_NAMES: Record<DiffLineKind, string> = {
+  [DiffLineKind.Add]: 'bg-emerald-500/15',
+  [DiffLineKind.Del]: 'bg-red-500/15',
+  [DiffLineKind.Hunk]: 'bg-primary/[0.06] text-primary/80',
+  [DiffLineKind.Meta]: 'text-muted',
+  [DiffLineKind.Context]: '',
+};
+
+const renderDiffLines = (
+  lines: readonly UnifiedDiffLine[],
+  langSupport: LanguageSupport | null,
+  isDark: boolean,
+  canHighlight: boolean,
+): React.ReactNode => {
+  const parser = canHighlight ? (langSupport?.language.parser ?? null) : null;
+  const palette = isDark ? CODE_TOKEN_STYLES_DARK : CODE_TOKEN_STYLES_LIGHT;
+  return lines.map((line, index) => {
+    const lineClass = DIFF_LINE_CLASS_NAMES[line.kind];
+    const shouldHighlightBody = parser !== null
+      && (line.kind === DiffLineKind.Add || line.kind === DiffLineKind.Del || line.kind === DiffLineKind.Context)
+      && line.body.length > 0;
+    const bodyContent = shouldHighlightBody
+      ? renderHighlightedSpans(highlightCodeToSpans(line.body, parser), palette)
+      : line.body;
+
+    return (
+      <span
+        key={index}
+        className={`block px-3.5 ${lineClass}`}
+      >
+        {line.marker && (
+          <span className={
+            line.kind === DiffLineKind.Add
+              ? 'text-emerald-600 dark:text-emerald-400'
+              : line.kind === DiffLineKind.Del
+                ? 'text-red-600 dark:text-red-400'
+                : 'text-muted'
+          }>
+            {line.marker}
+          </span>
+        )}
+        {bodyContent}
+        {index < lines.length - 1 ? '\n' : null}
+      </span>
+    );
+  });
+};
+
+// ---------------------------------------------------------------------------
 // Main CodeBlock component
 // ---------------------------------------------------------------------------
 
@@ -1384,10 +1643,22 @@ interface CodeBlockProps {
   className?: string;
   children?: React.ReactNode;
   inline?: boolean;
+  isStreaming?: boolean;
   [key: string]: any;
 }
 
-const CodeBlock: React.FC<CodeBlockProps> = ({ node, className, children, inline, ...props }) => {
+const extractCodeChildrenText = (children: React.ReactNode): string => (
+  Array.isArray(children) ? children.join('') : String(children ?? '')
+);
+
+const CodeBlockImpl: React.FC<CodeBlockProps> = ({
+  node,
+  className,
+  children,
+  inline,
+  isStreaming = false,
+  ...props
+}) => {
   const normalizedClassName = Array.isArray(className)
     ? className.join(' ')
     : className || '';
@@ -1401,7 +1672,7 @@ const CodeBlock: React.FC<CodeBlockProps> = ({ node, className, children, inline
         ? node.position.start.line === node.position.end.line
         : !match;
 
-  const codeText = Array.isArray(children) ? children.join('') : String(children);
+  const codeText = extractCodeChildrenText(children);
   const trimmedCodeText = codeText.replace(/\n$/, '');
 
   const rawLang = match ? match[1].toLowerCase() : null;
@@ -1411,28 +1682,34 @@ const CodeBlock: React.FC<CodeBlockProps> = ({ node, className, children, inline
   const diffInnerLang =
     isDiffBlock && rawLang!.includes(':') ? rawLang!.split(':')[1] : null;
 
-  const shouldUseCodeMirror =
-    !isInline &&
-    trimmedCodeText.length <= CODE_BLOCK_CHAR_LIMIT &&
-    trimmedCodeText.split('\n').length <= CODE_BLOCK_LINE_LIMIT;
-
-  // For diff blocks, parse original vs modified
-  const diffParsed = useMemo(() => {
-    if (!isDiffBlock || !shouldUseCodeMirror) return null;
-    return parseDiff(trimmedCodeText);
-  }, [isDiffBlock, shouldUseCodeMirror, trimmedCodeText]);
-
-  // Resolve language for syntax highlight
-  const syntaxLangName = isDiffBlock ? diffInnerLang : rawLang;
-  const langSupport = useLanguageSupport(shouldUseCodeMirror ? syntaxLangName : null);
-
   const [isCopied, setIsCopied] = useState(false);
   const [isSaved, setIsSaved] = useState(false);
   const [wrap, setWrap] = useState(true);
   const [collapsed, setCollapsed] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const copyTimeoutRef = useRef<number | null>(null);
+  const blockContainerRef = useRef<HTMLDivElement>(null);
   const isDark = useIsDark();
+
+  const shouldLazyHighlight = !isInline && !collapsed;
+  const hasEnteredViewport = useHasEnteredViewport(blockContainerRef, shouldLazyHighlight);
+
+  const diffLines = useMemo(() => {
+    if (isInline || !isDiffBlock) return null;
+    return parseUnifiedDiffLines(trimmedCodeText);
+  }, [isDiffBlock, isInline, trimmedCodeText]);
+
+  // Only load the Lezer language grammar once the snippet approaches the viewport.
+  const syntaxLangName = isDiffBlock ? diffInnerLang : rawLang;
+  const shouldLoadLanguage = shouldLazyHighlight && hasEnteredViewport && Boolean(syntaxLangName) && canHighlightCode(trimmedCodeText);
+  const langSupport = useLanguageSupport(shouldLoadLanguage ? syntaxLangName : null);
+
+  const highlightedSpans = useStreamingHighlightedSpans(
+    trimmedCodeText,
+    langSupport,
+    isStreaming,
+    shouldLazyHighlight && hasEnteredViewport && !diffLines,
+  );
 
   useEffect(
     () => () => {
@@ -1530,9 +1807,6 @@ const CodeBlock: React.FC<CodeBlockProps> = ({ node, className, children, inline
     setFullscreen(false);
   }, [reportCodeBlockAction]);
 
-  const ignoreCodeMirrorView = useCallback(() => undefined, []);
-  const ignoreSearchOpenChange = useCallback(() => undefined, []);
-
   // -------------------------------------------------------------------------
   // Inline code
   // -------------------------------------------------------------------------
@@ -1564,13 +1838,21 @@ const CodeBlock: React.FC<CodeBlockProps> = ({ node, className, children, inline
       : 'diff'
     : match[1];
 
+  const palette = isDark ? CODE_TOKEN_STYLES_DARK : CODE_TOKEN_STYLES_LIGHT;
+  const codeBaseColorStyle = isDark ? { color: '#abb2bf' } : { color: '#383a42' };
+
   return (
-    <div className="group/code relative my-3 overflow-hidden rounded-xl border border-border bg-surface-raised/40">
-      {/* Fullscreen modal */}
+    <div
+      ref={blockContainerRef}
+      className="group/code relative my-3 overflow-hidden rounded-xl border border-border bg-surface-raised/40"
+    >
+      {/* Fullscreen modal — CodeMirror 6 mounts strictly on demand here */}
       {fullscreen && (
         <CodeFullscreenModal
           code={trimmedCodeText}
           lang={rawLang}
+          isDiffBlock={isDiffBlock}
+          diffInnerLang={diffInnerLang}
           isDark={isDark}
           onAction={reportCodeBlockAction}
           onClose={handleCloseFullscreen}
@@ -1641,46 +1923,44 @@ const CodeBlock: React.FC<CodeBlockProps> = ({ node, className, children, inline
       </div>
 
       {/* Body - hidden when collapsed */}
-      {shouldUseCodeMirror && (
-        <VirtualizedCodeSearchProjection text={codeText} />
+      {!collapsed && (
+        <div className="m-0 overflow-x-auto text-code">
+          <code
+            data-code-block="true"
+            style={codeBaseColorStyle}
+            className={`block pb-3 pt-0.5 font-mono leading-[1.55] ${
+              diffLines ? 'px-0' : 'px-3.5'
+            } ${
+              wrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre w-max min-w-full'
+            }`}
+          >
+            {diffLines
+              ? renderDiffLines(diffLines, langSupport, isDark, hasEnteredViewport && canHighlightCode(trimmedCodeText))
+              : highlightedSpans
+                ? renderHighlightedSpans(highlightedSpans, palette)
+                : trimmedCodeText}
+          </code>
+        </div>
       )}
-      {!collapsed &&
-        (shouldUseCodeMirror ? (
-          <div data-cowork-search-exclude="true">
-            {isDiffBlock && diffParsed ? (
-              <DiffView
-                original={diffParsed.original}
-                modified={diffParsed.modified}
-                langSupport={langSupport}
-                isDark={isDark}
-                wrap={wrap}
-              />
-            ) : (
-              <CodeMirrorEditor
-                doc={trimmedCodeText}
-                isDark={isDark}
-                wrap={wrap}
-                compact
-                langSupport={langSupport}
-                onViewReady={ignoreCodeMirrorView}
-                onSearchOpenChange={ignoreSearchOpenChange}
-              />
-            )}
-          </div>
-        ) : (
-          <div className="m-0 overflow-x-auto text-code">
-            <code
-              data-code-block="true"
-              className={`block px-3.5 pb-3 pt-0.5 font-mono text-foreground/90 ${
-                wrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre w-max min-w-full'
-              }`}
-            >
-              {trimmedCodeText}
-            </code>
-          </div>
-        ))}
     </div>
   );
 };
+
+const areCodeBlockPropsEqual = (
+  prev: CodeBlockProps,
+  next: CodeBlockProps,
+): boolean => (
+  prev.inline === next.inline
+  && prev.isStreaming === next.isStreaming
+  && prev.className === next.className
+  && extractCodeChildrenText(prev.children) === extractCodeChildrenText(next.children)
+  && (typeof prev.inline === 'boolean' || (
+    prev.node?.position?.start?.line === next.node?.position?.start?.line
+    && prev.node?.position?.end?.line === next.node?.position?.end?.line
+  ))
+);
+
+const CodeBlock = memo(CodeBlockImpl, areCodeBlockPropsEqual);
+CodeBlock.displayName = 'CodeBlock';
 
 export default CodeBlock;

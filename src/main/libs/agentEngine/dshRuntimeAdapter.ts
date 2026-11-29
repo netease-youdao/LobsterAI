@@ -13,6 +13,8 @@ import {
   CoworkSystemMessageKind,
 } from '../../../common/coworkSystemMessages';
 import type { OpenClawSessionPatch } from '../../../common/openclawSession';
+import { StagedAttachmentKind } from '../../../shared/attachments/constants';
+import type { CoworkStagedAttachmentInput } from '../../../shared/attachments/types';
 import {
   CleanupCapabilityKind,
   DECISION_MODEL_JEV_ITEM_ID,
@@ -82,6 +84,11 @@ import { USER_CONTEXT_WINDOW_SELECTION_PREFIX } from '../../../shared/providers/
 import { SkinToolName } from '../../../shared/skin/constants';
 import type { CoworkMessage, CoworkSessionStatus } from '../../coworkStore';
 import { t } from '../../i18n';
+import type { CoworkAttachmentStageService } from '../attachments/coworkAttachmentStageService';
+import {
+  buildInitialStagedImagePreviews,
+  submitDshPromptWithStagedAttachments,
+} from '../attachments/dshPromptAttachmentHelper';
 import { analyzeCommandDanger } from '../commandSafety';
 import type { CoworkMessageEditStore } from '../coworkMessageEditStore';
 import type { CoworkMessageVersionStore } from '../coworkMessageVersionStore';
@@ -126,6 +133,8 @@ import type {
   CoworkRuntime,
   CoworkRuntimeEvents,
   CoworkSessionPatchResult,
+  CoworkSessionStats,
+  CoworkSessionTokenUsage,
   CoworkStartOptions,
   CoworkStoppedTurn,
   PermissionRequest,
@@ -198,6 +207,7 @@ export interface DshModelSelection {
   reasoningEffort?: string;
   modelPresetId?: string | null;
   contextWindow?: number;
+  supportsImage?: boolean;
   isDshPluginModel?: boolean;
 }
 
@@ -239,6 +249,7 @@ export interface DshRuntimeAdapterDeps {
     coworkSessionId?: string,
   ) => Promise<void> | void;
   readBrowserAnnotationAsset?: DshReadBrowserAnnotationAsset;
+  attachmentStageService?: CoworkAttachmentStageService;
 }
 
 export const DshGoalCommandKind = {
@@ -327,6 +338,7 @@ const CONTEXT_USAGE_PROJECTION_KEYS = new Set([
   'contextPressure',
   'contextBreakdown',
   'tokenUsage',
+  'sessionStats',
   'tokenMeter',
   'modelSelection',
 ]);
@@ -890,6 +902,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   private readonly resolveDefaultPermissionPreset?: DshRuntimeAdapterDeps['resolveDefaultPermissionPreset'];
   private readonly onPermissionPresetChanged?: DshRuntimeAdapterDeps['onPermissionPresetChanged'];
   private readonly readBrowserAnnotationAsset?: DshReadBrowserAnnotationAsset;
+  private readonly attachmentStageService?: CoworkAttachmentStageService;
   private readonly messageEditing?: DshMessageEditCoordinator;
   private readonly streamUpdateThrottler: DshStreamUpdateThrottler<{
     sessionId: string;
@@ -935,6 +948,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     this.resolveDefaultPermissionPreset = deps.resolveDefaultPermissionPreset;
     this.onPermissionPresetChanged = deps.onPermissionPresetChanged;
     this.readBrowserAnnotationAsset = deps.readBrowserAnnotationAsset;
+    this.attachmentStageService = deps.attachmentStageService;
     this.streamUpdateThrottler = new DshStreamUpdateThrottler({
       onPersist: ({ sessionId, messageId, content, metadata }) => {
         this.store.updateMessageContent(sessionId, messageId, content, metadata);
@@ -1044,6 +1058,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       confirmationMode: options.confirmationMode ?? 'modal',
       autoApprove: options.autoApprove,
       imageAttachments: options.imageAttachments,
+      stagedAttachments: options.stagedAttachments,
       mediaInstruction: buildDshMediaTurnInstruction(options.mediaSelection, options.mediaReferences, options.workflowKind),
       mediaReferences: options.mediaReferences,
       localMediaAttachments: options.localMediaAttachments,
@@ -1072,6 +1087,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       systemPrompt: options.systemPrompt,
       confirmationMode: 'modal',
       imageAttachments: options.imageAttachments,
+      stagedAttachments: options.stagedAttachments,
       mediaInstruction: buildDshMediaTurnInstruction(options.mediaSelection, options.mediaReferences, options.workflowKind),
       mediaReferences: options.mediaReferences,
       localMediaAttachments: options.localMediaAttachments,
@@ -2060,11 +2076,17 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
   private retryContext(options: CoworkContinueOptions): Record<string, unknown> | undefined {
     if (options.submissionOwner === undefined) return undefined;
+    const stagedImageCount = options.stagedAttachments?.filter(
+      item => item.kind === StagedAttachmentKind.Image,
+    ).length ?? 0;
+    const imageAttachmentCount = options.imageAttachments !== undefined || stagedImageCount > 0
+      ? (options.imageAttachments?.length ?? 0) + stagedImageCount
+      : undefined;
     return {
       skillIds: options.messageSkillIds, kitIds: options.kitIds, kitReferences: options.kitReferences,
       resolvedKitCapabilities: options.resolvedKitCapabilities, submissionOwner: options.submissionOwner,
       editContext: { skillIds: options.skillIds, mediaSelection: options.mediaSelection, workflowKind: options.workflowKind,
-        imageAttachmentCount: options.imageAttachments?.length,
+        imageAttachmentCount,
         mediaReferences: toPersistedMediaReferences(options.mediaReferences, options.imageAttachments) },
     };
   }
@@ -2080,6 +2102,43 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
   ensureReadyClientForSideChat(): Promise<DshTypertClient> {
     return this.ensureReadyClient();
+  }
+
+  async resolveAttachmentPreUploadTarget(coworkSessionId: string): Promise<{
+    dshSessionId: string;
+    modelSupportsImage: boolean;
+    uploader: DshTypertClient;
+  } | null> {
+    const dshSessionId = this.resolveExistingDshSessionId(coworkSessionId);
+    if (!dshSessionId || !this.hostManager.isReady()) return null;
+    const client = this.hostManager.getClient();
+    if (!client || !client.isConnected()) return null;
+    const session = this.store.getSession(coworkSessionId, 0);
+    const modelSelection = this.resolveModelSelection
+      ? await Promise.resolve(this.resolveModelSelection(coworkSessionId, session?.modelOverride)).catch((): null => null)
+      : null;
+    return {
+      dshSessionId,
+      modelSupportsImage: modelSelection?.supportsImage !== false,
+      uploader: client,
+    };
+  }
+
+  async readDurableSessionAttachment(
+    coworkSessionId: string,
+    attachment: Record<string, unknown>,
+  ): Promise<{ data?: string; mediaType?: string } | null> {
+    const dshSessionId = this.resolveExistingDshSessionId(coworkSessionId);
+    if (!dshSessionId) return null;
+    const client = await this.ensureReadyClient();
+    const res = await client.readSessionAttachment(dshSessionId, attachment);
+    if (!res?.data) return null;
+    const mediaType = typeof res.attachment?.mediaType === 'string'
+      ? res.attachment.mediaType
+      : typeof attachment.mediaType === 'string'
+        ? attachment.mediaType
+        : undefined;
+    return { data: res.data, mediaType };
   }
 
   private async ensureReadyClient(signal?: AbortSignal): Promise<DshTypertClient> {
@@ -2500,6 +2559,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       confirmationMode: 'modal' | 'text';
       autoApprove?: boolean;
       imageAttachments?: CoworkStartOptions['imageAttachments'];
+      stagedAttachments?: CoworkStagedAttachmentInput[];
       mediaInstruction?: string;
       mediaReferences?: CoworkStartOptions['mediaReferences'];
       localMediaAttachments?: CoworkStartOptions['localMediaAttachments'];
@@ -2567,13 +2627,24 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       const browserAnnotations = params.browserAnnotations?.length
         ? params.browserAnnotations
         : undefined;
-      const imageAttachmentPreviews = !localMediaAttachments && params.imageAttachments?.length
+      const stagedImagePreviews = !localMediaAttachments
+        ? buildInitialStagedImagePreviews(params.stagedAttachments)
+        : undefined;
+      const legacyImagePreviews = !localMediaAttachments && params.imageAttachments?.length
         ? buildCoworkImageAttachmentPreviews(params.imageAttachments)
+        : undefined;
+      const combinedInitialPreviews = [
+        ...(legacyImagePreviews ?? []),
+        ...(stagedImagePreviews ?? []),
+      ];
+      const imageAttachmentPreviews = combinedInitialPreviews.length > 0
+        ? combinedInitialPreviews
         : undefined;
       const editMetadata = imageEditMessageMetadata(params.mediaReferences);
       const hasPersistableUserMessage = persistedContent.trim().length > 0
         || Boolean(localMediaAttachments?.length)
         || Boolean(imageAttachmentPreviews?.length)
+        || Boolean(params.stagedAttachments?.length)
         || Boolean(editMetadata.imageEdits?.length)
         || Boolean(selectedTextSnippets?.length)
         || Boolean(browserAnnotations?.length);
@@ -2873,7 +2944,20 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           : null;
         const currentDshGoal = extractGoalFromProjections(existingProjections);
         const translated = translateLobsterGoalCommandToDsh(prompt, currentDshGoal);
-        const submittedAttachments = buildCommandSubmitAttachments(params.imageAttachments);
+        const stagedGoalStageIds = (params.stagedAttachments ?? [])
+          .map(item => item.stageId)
+          .filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+        const resolvedGoalStaged = this.attachmentStageService && stagedGoalStageIds.length > 0
+          ? await this.attachmentStageService.resolveForDshCommand(stagedGoalStageIds, {
+            dshSessionId,
+            uploader: client,
+            signal: abortController.signal,
+          })
+          : { attachments: [], consumedStageIds: [] };
+        const submittedAttachments = [
+          ...buildCommandSubmitAttachments(params.imageAttachments),
+          ...resolvedGoalStaged.attachments,
+        ];
         const startsGoalTurn =
           translated.kind === DshGoalCommandKind.Create
           || translated.kind === DshGoalCommandKind.Resume;
@@ -2891,6 +2975,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
             this.emit('sessionStatus', sessionId, 'error');
             this.emit('error', sessionId, msg);
             throw new Error(msg);
+          }
+          if (resolvedGoalStaged.consumedStageIds.length > 0 && this.attachmentStageService) {
+            void this.attachmentStageService.discardMany(resolvedGoalStaged.consumedStageIds);
           }
           params.onAccepted?.();
           const projections = await this.safeGetSessionProjections(client, dshSessionId);
@@ -2940,6 +3027,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           });
           if (!execution || execution.result.kind === 'error') {
             throw new Error(execution?.result.text ?? `DSH did not recognize goal command "${translated.line}"`);
+          }
+          if (resolvedGoalStaged.consumedStageIds.length > 0 && this.attachmentStageService) {
+            void this.attachmentStageService.discardMany(resolvedGoalStaged.consumedStageIds);
           }
           params.onAccepted?.();
         } catch (error) {
@@ -3013,19 +3103,31 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         selectedTextSection,
         preparedBrowser.browserAnnotationSection,
       ].filter(Boolean).join('\n\n');
-      const contentParts = buildPromptContentParts(prompt, turnPrefix, preparedBrowser.imageAttachments);
+      const baseContentParts = buildPromptContentParts(prompt, turnPrefix, preparedBrowser.imageAttachments);
       const streamTask = this.consumeFollowStream(turn, followStream);
 
       const clientTimeZone = resolveLocalTimeZone();
+      const modelSupportsImage = modelSelection?.supportsImage !== false;
       try {
-        turn.admission = admitDshPrompt(client, {
-          sessionId: dshSessionId,
-          requestId,
-          content: contentParts,
-          mode: 'queue',
-          ...(clientTimeZone ? { clientTimeZone } : {}),
-        }, () => this.ensureReadyClient(abortController.signal), abortController.signal, params.checkAccount);
-        const admission = await turn.admission;
+        const { admission, resolved: resolvedStaged } = await submitDshPromptWithStagedAttachments({
+          stageService: this.attachmentStageService,
+          stagedAttachments: params.stagedAttachments,
+          dshSessionId,
+          modelSupportsImage,
+          uploader: client,
+          baseParts: baseContentParts,
+          signal: abortController.signal,
+          submit: (parts) => {
+            turn.admission = admitDshPrompt(client, {
+              sessionId: dshSessionId,
+              requestId,
+              content: parts,
+              mode: 'queue',
+              ...(clientTimeZone ? { clientTimeZone } : {}),
+            }, () => this.ensureReadyClient(abortController.signal), abortController.signal, params.checkAccount);
+            return turn.admission;
+          },
+        });
         if (abortController.signal.aborted) return;
         turn.admission = undefined;
         if (admission.accepted === false && this.setDeliveryOutcome(sessionId, turn.userMessageId, DshDeliveryOutcome.Unsent)) {
@@ -3037,6 +3139,26 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           return;
         }
         if (params.onAccepted && admission.accepted !== true) throw new Error('The DSH host did not accept the replacement message.');
+        if (resolvedStaged && turnUserMessage) {
+          const updatedPreviews = [
+            ...(legacyImagePreviews ?? []),
+            ...resolvedStaged.imagePreviews,
+          ];
+          const updatedMetadata: Record<string, unknown> = {
+            ...(turnUserMessage.metadata ?? {}),
+            ...(resolvedStaged.persistedRefs.length > 0 ? { dshAttachments: resolvedStaged.persistedRefs } : {}),
+            ...(updatedPreviews.length > 0 ? { imageAttachmentPreviews: updatedPreviews } : {}),
+          };
+          this.store.updateMessageContent(sessionId, turnUserMessage.id, turnUserMessage.content, updatedMetadata);
+          this.emit('messageUpdate', sessionId, turnUserMessage.id, turnUserMessage.content, {
+            ...(resolvedStaged.persistedRefs.length > 0 ? { dshAttachments: resolvedStaged.persistedRefs } : {}),
+            ...(updatedPreviews.length > 0 ? { imageAttachmentPreviews: updatedPreviews } : {}),
+          });
+          turnUserMessage = { ...turnUserMessage, metadata: updatedMetadata };
+        }
+        if (resolvedStaged?.consumedStageIds.length && this.attachmentStageService) {
+          void this.attachmentStageService.discardMany(resolvedStaged.consumedStageIds);
+        }
         params.onAccepted?.();
       } catch (error) {
         if (abortController.signal.aborted) return;
@@ -4189,6 +4311,7 @@ function extractContextUsageFromProjections(
 
   const contextPressure = asPlainRecord(values.contextPressure);
   const tokenUsage = asPlainRecord(values.tokenUsage);
+  const sessionStats = asPlainRecord(values.sessionStats);
   const contextBreakdown = asPlainRecord(values.contextBreakdown);
   const legacyMeter = asPlainRecord(values.tokenMeter);
 
@@ -4220,6 +4343,7 @@ function extractContextUsageFromProjections(
   }
 
   let tokenUsageFallback: number | undefined;
+  let parsedTokenUsage: CoworkSessionTokenUsage | undefined;
   if (tokenUsage) {
     const uncached = asNonNegativeNumber(tokenUsage.uncachedInputTokens) ?? 0;
     const cacheRead = asNonNegativeNumber(tokenUsage.cacheReadTokens) ?? 0;
@@ -4231,6 +4355,38 @@ function extractContextUsageFromProjections(
     } else if (output > 0) {
       tokenUsageFallback = output;
     }
+    if (promptSide + output > 0) {
+      parsedTokenUsage = {
+        uncachedInputTokens: uncached,
+        cacheReadTokens: cacheRead,
+        cacheWriteTokens: cacheWrite,
+        outputTokens: output,
+      };
+    }
+  }
+
+  let parsedSessionStats: CoworkSessionStats | undefined;
+  if (sessionStats) {
+    const turns = asNonNegativeNumber(sessionStats.turns) ?? 0;
+    const steps = asNonNegativeNumber(sessionStats.steps) ?? 0;
+    const llmMs = asNonNegativeNumber(sessionStats.llmMs) ?? 0;
+    const toolMs = asNonNegativeNumber(sessionStats.toolMs) ?? 0;
+    const ttftMs = asNonNegativeNumber(sessionStats.ttftMs) ?? 0;
+    const ttftSteps = asNonNegativeNumber(sessionStats.ttftSteps) ?? 0;
+    const decodeMs = asNonNegativeNumber(sessionStats.decodeMs) ?? 0;
+    const decodeTokens = asNonNegativeNumber(sessionStats.decodeTokens) ?? 0;
+    if (steps > 0 || llmMs > 0 || toolMs > 0 || decodeMs > 0) {
+      parsedSessionStats = {
+        turns,
+        steps,
+        llmMs,
+        toolMs,
+        ttftMs,
+        ttftSteps,
+        decodeMs,
+        decodeTokens,
+      };
+    }
   }
 
   const usedTokens = projectedTokens
@@ -4241,7 +4397,7 @@ function extractContextUsageFromProjections(
 
   const overrideWindow = asPositiveNumber(contextWindowOverride);
   const resolvedProjectionWindow = pressureContextWindow ?? legacyContextWindow;
-  if (usedTokens === undefined && resolvedProjectionWindow === undefined) {
+  if (usedTokens === undefined && resolvedProjectionWindow === undefined && !parsedSessionStats) {
     return null;
   }
 
@@ -4272,6 +4428,8 @@ function extractContextUsageFromProjections(
     contextTokens,
     percent,
     ...(breakdown ? { breakdown } : {}),
+    ...(parsedTokenUsage ? { tokenUsage: parsedTokenUsage } : {}),
+    ...(parsedSessionStats ? { sessionStats: parsedSessionStats } : {}),
     status,
     ...(model ? { model } : {}),
     updatedAt: Date.now(),

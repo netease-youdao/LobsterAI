@@ -1,4 +1,4 @@
-import { CheckIcon, ChevronRightIcon, CpuChipIcon, LockClosedIcon } from '@heroicons/react/24/outline';
+import { CheckIcon, ChevronRightIcon, LockClosedIcon } from '@heroicons/react/24/outline';
 import React from 'react';
 
 import type { DshAgentPresetInfo } from '@/services/dshHost';
@@ -10,6 +10,7 @@ import {
   PROMPT_SUBMENU_POSITION_CLASS,
   type PromptMenuItemControl,
 } from '../common/promptSubmenu';
+import AgentPresetIcon from '../icons/AgentPresetIcon';
 import XMarkIcon from '../icons/XMarkIcon';
 import Tooltip, { TooltipPosition } from '../ui/Tooltip';
 import {
@@ -134,7 +135,7 @@ export const DshAgentPresetMenuItem: React.FC<DshAgentPresetMenuItemProps> = ({
         aria-haspopup="menu"
         aria-expanded={menuItem.open}
       >
-        <CpuChipIcon className="h-5 w-5 shrink-0 text-secondary" />
+        <AgentPresetIcon className="h-5 w-5 shrink-0 text-secondary" />
         <span className="min-w-0 flex-1 truncate">{i18nService.t('dshAgentPresetMenuItem')}</span>
         {isCustomPreset && (
           <span
@@ -225,7 +226,7 @@ export const DshAgentPresetPill: React.FC<DshAgentPresetPillProps> = ({
         title={`${t('dshAgentPresetLabel')}: ${label}`}
         aria-label={`${t('dshAgentPresetLabel')}: ${label}`}
       >
-        <CpuChipIcon className="h-3.5 w-3.5 shrink-0 text-primary" />
+        <AgentPresetIcon className="h-3.5 w-3.5 shrink-0 text-primary" />
         <span className="min-w-0 truncate">{label}</span>
       </button>
       {onReset && (

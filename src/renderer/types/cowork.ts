@@ -119,6 +119,7 @@ export interface CoworkMessageMetadata {
   resolvedKitCapabilities?: ResolvedKitCapabilities;
   imageAttachments?: CoworkImageAttachment[];
   imageAttachmentPreviews?: CoworkImageAttachmentPreview[];
+  dshAttachments?: import('../../shared/attachments/types').DshPersistedAttachmentRef[];
   usage?: {
     inputTokens?: number;
     outputTokens?: number;
@@ -154,6 +155,24 @@ export interface CoworkContextUsageBreakdown {
   messageTokens: number;
 }
 
+export interface CoworkSessionTokenUsage {
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+}
+
+export interface CoworkSessionStats {
+  turns: number;
+  steps: number;
+  llmMs: number;
+  toolMs: number;
+  ttftMs: number;
+  ttftSteps: number;
+  decodeMs: number;
+  decodeTokens: number;
+}
+
 export interface CoworkContextUsage {
   sessionId: string;
   sessionKey?: string;
@@ -161,6 +180,8 @@ export interface CoworkContextUsage {
   contextTokens?: number;
   percent?: number;
   breakdown?: CoworkContextUsageBreakdown;
+  tokenUsage?: CoworkSessionTokenUsage;
+  sessionStats?: CoworkSessionStats;
   compactionCount?: number;
   status: 'unknown' | 'normal' | 'warning' | 'danger' | 'compacting';
   latestCompactionCheckpointId?: string;
@@ -459,6 +480,7 @@ export interface CoworkStartOptions {
   dshAgentPreset?: string;
   thinkingLevel?: ModelThinkingLevel;
   imageAttachments?: CoworkImageAttachment[];
+  stagedAttachments?: import('../../shared/attachments/types').CoworkStagedAttachmentInput[];
   mediaSelection?: MediaSelection;
   mediaReferences?: import('./mediaGeneration').MediaAttachmentRef[];
   selectedTextSnippets?: CoworkSelectedTextSnippet[];
@@ -479,6 +501,7 @@ export interface CoworkContinueOptions {
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;
   imageAttachments?: CoworkImageAttachment[];
+  stagedAttachments?: import('../../shared/attachments/types').CoworkStagedAttachmentInput[];
   mediaSelection?: MediaSelection;
   mediaReferences?: import('./mediaGeneration').MediaAttachmentRef[];
   selectedTextSnippets?: CoworkSelectedTextSnippet[];

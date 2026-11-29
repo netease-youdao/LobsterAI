@@ -299,6 +299,8 @@ import {
   type CoworkTextExportFormat as CoworkTextExportFormatValue,
   mergeCoworkTextExportMessages,
 } from './sessionExport';
+import { hasSessionTelemetryContent } from './sessionTelemetry';
+import SessionTelemetryBar from './SessionTelemetryBar';
 import {
   getOpenSideChatTabTitle,
   isDefaultSideChatTitle,
@@ -329,6 +331,7 @@ interface CoworkSessionDetailProps {
     browserAnnotations?: import('@shared/cowork/browserAnnotations').CoworkBrowserAnnotationMessageBatch[],
     collaborationMode?: CoworkCollaborationModeType,
     titleInput?: string,
+    stagedAttachments?: import('@shared/attachments/types').CoworkStagedAttachmentInput[],
   ) => boolean | void | Promise<boolean | void>;
   onStop: () => void;
   isSidebarCollapsed?: boolean;
@@ -7920,6 +7923,25 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             showNewUserWelcomeLoginOverlay={isNewUserWelcomeSession}
             enablePageFileDrop={true}
             readOnlyContextTrailingText={isArtifactPanelExpanded ? undefined : i18nService.t('aiGeneratedDisclaimer')}
+            renderReadOnlyContextEnd={!isArtifactPanelExpanded && hasSessionTelemetryContent(contextUsage, isContextBusy)
+              ? (density) => (
+                  <SessionTelemetryBar
+                    sessionId={currentSession?.id}
+                    usage={contextUsage}
+                    compacting={isContextBusy}
+                    showCompactAction={compactActionState.visible}
+                    compactDisabled={compactActionState.disabled}
+                    compactBlockedReason={
+                      compactActionState.blockedReasonKey
+                        ? i18nService.t(compactActionState.blockedReasonKey)
+                        : undefined
+                    }
+                    onCompact={handleConfirmCompactContext}
+                    onContextPopoverOpenChange={handleContextUsagePopoverOpenChange}
+                    density={density}
+                  />
+                )
+              : undefined}
             workingDirectory={currentSession?.cwd ?? ''}
             contextAgentId={currentSession?.agentId}
             sessionId={currentSession?.id}
@@ -7929,7 +7951,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             goalStatusBarPortalTarget={showExternalGoalStatusBar ? goalStatusBarPortalTarget : null}
             goalStatusBarAttached={!showExternalSteerPreview}
             steerPreviewPortalTarget={showExternalSteerPreview ? steerPreviewPortalTarget : null}
-            contextUsageControl={(
+            contextUsageControl={isArtifactPanelExpanded ? (
               <div className="flex min-w-0 items-center gap-2">
                 <ContextUsageIndicator
                   sessionId={currentSession?.id}
@@ -7947,7 +7969,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                   className="-mr-1"
                 />
               </div>
-            )}
+            ) : undefined}
           />
         </div>
       </div>
