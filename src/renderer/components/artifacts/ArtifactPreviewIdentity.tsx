@@ -88,12 +88,11 @@ const ArtifactPreviewIdentity: React.FC<ArtifactPreviewIdentityProps> = ({
   const descriptor = descriptorProp ?? getPreviewCardDescriptor(artifact);
   const usesGlobeIcon = descriptor.iconKind === PreviewCardIconKind.Globe;
   const resolvedIconContainerClassName =
-    iconContainerClassName ??
-    'flex h-12 w-12 flex-shrink-0 items-center justify-center rounded-xl bg-surface dark:bg-white/[0.04]';
-  const resolvedIconClassName = iconClassName ?? 'h-6 w-6';
+    iconContainerClassName ?? 'artifact-preview-card-tile';
+  const resolvedIconClassName = iconClassName ?? 'h-[22px] w-[22px]';
   const resolvedContentClassName = contentClassName ?? 'min-w-0 flex-1';
-  const resolvedTitleClassName = titleClassName ?? 'truncate text-sm font-medium text-foreground';
-  const resolvedSubtitleClassName = subtitleClassName ?? 'mt-0.5 truncate text-xs text-secondary';
+  const resolvedTitleClassName = titleClassName ?? 'truncate text-[13.5px] font-medium leading-[19px] text-foreground';
+  const resolvedSubtitleClassName = subtitleClassName ?? 'mt-0.5 truncate text-[12px] leading-[16px] text-secondary';
 
   const icon = (
     <div className={resolvedIconContainerClassName}>
@@ -136,7 +135,7 @@ const ArtifactPreviewIdentity: React.FC<ArtifactPreviewIdentityProps> = ({
   }
 
   return (
-    <div className={className ?? 'flex min-w-0 items-center gap-3'}>
+    <div className={className ?? 'flex min-w-0 items-center gap-2.5'}>
       {icon}
       {contentElement}
     </div>

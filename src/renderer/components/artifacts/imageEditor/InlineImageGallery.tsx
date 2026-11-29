@@ -138,6 +138,7 @@ export default function InlineImageGallery({ artifacts, editable = true }: { art
     return {
       src: imageSrc(artifact),
       thumbSrc: getImageArtifactDisplaySrc(artifact, 88, LocalFileThumbnailFit.Cover),
+      ...(artifact.filePath ? { localPath: artifact.filePath } : {}),
       name,
       alt: name,
     };

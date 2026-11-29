@@ -54,6 +54,11 @@ import { ReviewIpc, ReviewScope, type ReviewScopeRequest } from '../shared/artif
 import type { ReviewSourceRequest } from '../shared/artifactPreview/reviewSource';
 import { buildWorkspaceChangesArtifact } from '../shared/artifactPreview/workspaceChanges';
 import type { AsrRealtimeSessionRequest, AsrRealtimeSessionResult } from '../shared/asr/constants';
+import {
+  ATTACHMENT_DRAFT_DIR_NAME,
+  extractStageIdFromPath,
+} from '../shared/attachments/constants';
+import type { CoworkStagedAttachmentInput } from '../shared/attachments/types';
 import { createAccountOwnerKey } from '../shared/auth/accountOwner';
 import {
   AuthAccessPolicy,
@@ -330,6 +335,7 @@ import {
   createRealtimeAsrSession,
   registerAsrIpcHandlers,
 } from './ipcHandlers/asr';
+import { registerAttachmentHandlers } from './ipcHandlers/attachments';
 import { registerAuthGateHandlers } from './ipcHandlers/authGate';
 import { registerBrowserCredentialHandlers } from './ipcHandlers/browserCredentials/handlers';
 import { registerContextCleanupHandlers } from './ipcHandlers/contextCleanup';
@@ -379,7 +385,7 @@ import {
   CoworkEngineRouter,
   type PermissionResult,
 } from './libs/agentEngine';
-import { prepareMessageEdit } from './libs/agentEngine/prepareMessageEdit';
+import { prepareMessageEdit, type PrepareMessageEditDeps } from './libs/agentEngine/prepareMessageEdit';
 import { getRetryableUserMessage } from './libs/agentEngine/prepareUnsentRetry';
 import { pickChangedAgentPersona, seedAgentPersonaFiles, writeAgentPersonaFiles } from './libs/agentPersonaFiles';
 import {
@@ -395,6 +401,10 @@ import { AppUpdateCoordinator, INSTALLATION_UUID_KEY } from './libs/appUpdateCoo
 import { AppUpdateGrayClient, type AppUpdateGraySession } from './libs/appUpdateGrayClient';
 import { attachArtifactBrowserWindowOpenHandler } from './libs/artifactBrowserWindowOpen';
 import { ArtifactFileWatcher } from './libs/artifactFileWatcher';
+import { CoworkAttachmentStageService } from './libs/attachments/coworkAttachmentStageService';
+import { readDshLocalFileAttachment } from './libs/attachments/dshLocalAttachmentReader';
+import { buildInitialStagedImagePreviews } from './libs/attachments/dshPromptAttachmentHelper';
+import { createElectronAttachmentImageEncoder } from './libs/attachments/electronImageEncoder';
 import {
   createAuthRequiredIpcError,
   evaluateAuthAccessState,
@@ -2487,6 +2497,7 @@ const getDshBootstrap = (): DshBootstrap => {
       },
       getDefaultCwd: (agentId?: string) => resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
       getMemoryEnabled: () => storeInstance.getConfig().memoryEnabled !== false,
+      attachmentStageService: getAttachmentStageService(),
       resolveModelSelection: async (sessionId, override, thinkingLevelOverride) => {
         const session = storeInstance.getSession(sessionId, 0);
         const agent = session?.agentId ? storeInstance.getAgent(session.agentId) : undefined;
@@ -2618,12 +2629,24 @@ const getDshBootstrap = (): DshBootstrap => {
             ? serverMeta.presetContextWindows[effectivePresetId]!
             : undefined);
 
+        const configuredSupportsImage = typeof serverMeta?.supportsImage === 'boolean'
+          ? serverMeta.supportsImage
+          : (() => {
+            for (const providerCfg of resolveAllEnabledProviderConfigs()) {
+              if (canonicalizeDshProviderId(providerCfg.providerName) !== selection.provider) continue;
+              const matched = providerCfg.models.find(m => m.id === selection.model);
+              if (typeof matched?.supportsImage === 'boolean') return matched.supportsImage;
+            }
+            return undefined;
+          })();
+
         return {
           provider: selection.provider,
           model: selection.model,
           ...(reasoningEffort ? { reasoningEffort } : {}),
           ...(effectivePresetId ? { modelPresetId: effectivePresetId } : {}),
           ...(effectiveContextWindow ? { contextWindow: effectiveContextWindow } : {}),
+          ...(typeof configuredSupportsImage === 'boolean' ? { supportsImage: configuredSupportsImage } : {}),
         };
       },
       resolveAllowedSkillIds: (_sessionId, agentId, optionSkillIds) => {
@@ -4255,6 +4278,63 @@ const getCoworkImageOriginals = (): CoworkImageOriginalStore => {
   coworkImageOriginals ??= new CoworkImageOriginalStore(path.join(app.getPath('userData'), 'cowork-image-originals'));
   return coworkImageOriginals;
 };
+let coworkAttachmentStageService: CoworkAttachmentStageService | null = null;
+const getAttachmentStageService = (): CoworkAttachmentStageService => {
+  if (!coworkAttachmentStageService) {
+    coworkAttachmentStageService = new CoworkAttachmentStageService(
+      path.join(app.getPath('userData'), ATTACHMENT_DRAFT_DIR_NAME),
+      createElectronAttachmentImageEncoder(),
+    );
+    void coworkAttachmentStageService.cleanupExpired().catch((): void => {});
+  }
+  return coworkAttachmentStageService;
+};
+const hydrateStagedMediaReferences = async (
+  refs: MediaAttachmentRefMain[] | undefined,
+): Promise<MediaAttachmentRefMain[] | undefined> => {
+  if (!refs?.length) return refs;
+  const stageService = getAttachmentStageService();
+  return Promise.all(refs.map(async (ref) => {
+    const stageId = extractStageIdFromPath(ref.fileId) ?? extractStageIdFromPath(ref.localPath);
+    if (!stageId) return ref;
+    const loaded = await stageService.readStaged(stageId);
+    if (!loaded) return ref;
+    const mimeType = loaded.meta.mimeType || ref.mimeType || 'image/png';
+    return {
+      ...ref,
+      mimeType,
+      ...(loaded.meta.sourceLocalPath ? { localPath: loaded.meta.sourceLocalPath } : { localPath: undefined }),
+      dataUrl: `data:${mimeType};base64,${loaded.bytes.toString('base64')}`,
+    };
+  }));
+};
+const buildMessageEditAttachmentDeps = (): Pick<
+  PrepareMessageEditDeps,
+  'readDurableImage' | 'readDurableFile' | 'stageRestoredBytes'
+> => ({
+  readDurableImage: (sessionId, ref) => (
+    getDshBootstrap().runtimeAdapter.readDurableSessionAttachment(
+      sessionId,
+      ref as unknown as Record<string, unknown>,
+    )
+  ),
+  readDurableFile: (ref) => (
+    readDshLocalFileAttachment(path.join(app.getPath('userData'), DSH_PROFILE_DIR_NAME), ref)
+  ),
+  stageRestoredBytes: async (input) => {
+    const staged = await getAttachmentStageService().stageBytes(input);
+    if (!staged.ok) return null;
+    return {
+      stageId: staged.staged.stageId,
+      name: staged.staged.name,
+      kind: staged.staged.kind,
+      mimeType: staged.staged.mimeType,
+      byteSize: staged.staged.byteSize,
+      ...(staged.staged.sourceLocalPath ? { sourceLocalPath: staged.staged.sourceLocalPath } : {}),
+      ...(staged.staged.previewDataUrl ? { previewDataUrl: staged.staged.previewDataUrl } : {}),
+    };
+  },
+});
 const persistedGeneratedImageAssetsByUrl = new Map<string, PersistedGeneratedImageAsset>();
 const persistedGeneratedVideoAssetsByUrl = new Map<string, PersistedGeneratedImageAsset>();
 
@@ -9566,6 +9646,30 @@ if (!gotTheLock) {
     syncOpenClawConfig,
   });
 
+  // DSH-aligned attachment intake & staging IPC handlers
+  registerAttachmentHandlers(ipcMain, {
+    stageService: getAttachmentStageService(),
+    clipboard,
+    resolvePreUploadTarget: (sessionId) => (
+      getDshBootstrap().runtimeAdapter.resolveAttachmentPreUploadTarget(sessionId)
+    ),
+    readDurableImage: (sessionId, attachment) => (
+      getDshBootstrap().runtimeAdapter.readDurableSessionAttachment(sessionId, attachment)
+    ),
+    openExternal: (url) => shell.openExternal(url),
+    showOpenDialog: async (event, options) => {
+      const ownerWindow = BrowserWindow.fromWebContents(event.sender);
+      const dialogOptions = {
+        properties: ['openFile', 'multiSelections'] as ('openFile' | 'multiSelections')[],
+        ...(options.defaultPath ? { defaultPath: options.defaultPath } : {}),
+        ...(options.title ? { title: options.title } : {}),
+      };
+      return ownerWindow
+        ? dialog.showOpenDialog(ownerWindow, dialogOptions)
+        : dialog.showOpenDialog(dialogOptions);
+    },
+  });
+
   ipcMain.handle(OpenClawEngineIpc.GetStatus, async () => {
     try {
       return {
@@ -9993,6 +10097,7 @@ if (!gotTheLock) {
         kitReferences?: KitReference[];
         resolvedKitCapabilities?: ResolvedKitCapabilities;
         imageAttachments?: CoworkImageAttachmentMain[];
+        stagedAttachments?: CoworkStagedAttachmentInput[];
         agentId?: string;
         modelOverride?: string;
         modelPresetId?: ModelPresetId;
@@ -10195,8 +10300,9 @@ if (!gotTheLock) {
           mediaSelectionBySession.delete(session.id);
         }
 
-        if (options.mediaReferences?.length) {
-          mediaReferencesBySession.set(session.id, options.mediaReferences);
+        const hydratedMediaReferences = await hydrateStagedMediaReferences(options.mediaReferences);
+        if (hydratedMediaReferences?.length) {
+          mediaReferencesBySession.set(session.id, hydratedMediaReferences);
         } else {
           mediaReferencesBySession.delete(session.id);
         }
@@ -10212,7 +10318,12 @@ if (!gotTheLock) {
           });
         }
         const imageAttachments = getCoworkImageOriginals().retain(session.id, options.imageAttachments);
-        const imageAttachmentPreviews = buildCoworkImageAttachmentPreviews(imageAttachments);
+        const legacyStartPreviews = buildCoworkImageAttachmentPreviews(imageAttachments) ?? [];
+        const stagedStartPreviews = buildInitialStagedImagePreviews(options.stagedAttachments) ?? [];
+        const combinedStartPreviews = [...legacyStartPreviews, ...stagedStartPreviews];
+        const imageAttachmentPreviews = combinedStartPreviews.length > 0
+          ? combinedStartPreviews
+          : undefined;
         const messageMetadata = buildCoworkUserSelectionMetadata({
           prompt,
           skillIds: options.activeSkillIds,
@@ -10229,7 +10340,7 @@ if (!gotTheLock) {
         coworkStoreInstance.addMessage(session.id, {
           type: 'user',
           content: prompt,
-          metadata: { ...messageMetadata, ...imageEditMessageMetadata(options.mediaReferences) },
+          metadata: { ...messageMetadata, ...imageEditMessageMetadata(hydratedMediaReferences) },
         }, ipcStartedAtMs);
 
         coworkStoreInstance.updateSession(session.id, { status: 'running' });
@@ -10256,10 +10367,11 @@ if (!gotTheLock) {
             workspaceRoot: taskWorkingDirectory,
             confirmationMode: 'modal',
             imageAttachments,
+            stagedAttachments: options.stagedAttachments,
             agentId: options.agentId,
             mediaSelection: normalizedMediaSelection,
             workflowKind,
-            mediaReferences: options.mediaReferences,
+            mediaReferences: hydratedMediaReferences,
             selectedTextSnippets,
             browserAnnotations,
           })
@@ -10320,6 +10432,7 @@ if (!gotTheLock) {
         kitReferences?: KitReference[];
         resolvedKitCapabilities?: ResolvedKitCapabilities;
         imageAttachments?: CoworkImageAttachmentMain[];
+        stagedAttachments?: CoworkStagedAttachmentInput[];
         mediaSelection?: MediaSelectionState;
         mediaReferences?: MediaAttachmentRefMain[];
         selectedTextSnippets?: CoworkSelectedTextSnippet[];
@@ -10348,6 +10461,7 @@ if (!gotTheLock) {
           const prepared = await prepareMessageEdit(message, { sessionId, messageId: message.id, prompt: message.content }, {
             fitImage: fitImageBytesForModel,
             resolveImageEdit: (id, ref) => imageEditing.resolve(id, ref),
+            ...buildMessageEditAttachmentDeps(),
           });
           options = { ...prepared, sessionId, analytics, retryMessageId, prompt: message.content,
             activeSkillIds: prepared.messageSkillIds, runtimeSkillIds: prepared.skillIds };
@@ -10463,8 +10577,9 @@ if (!gotTheLock) {
           mediaSelectionBySession.delete(options.sessionId);
         }
 
-        if (options.mediaReferences?.length) {
-          mediaReferencesBySession.set(options.sessionId, options.mediaReferences);
+        const hydratedContinueMediaReferences = await hydrateStagedMediaReferences(options.mediaReferences);
+        if (hydratedContinueMediaReferences?.length) {
+          mediaReferencesBySession.set(options.sessionId, hydratedContinueMediaReferences);
         } else {
           mediaReferencesBySession.delete(options.sessionId);
         }
@@ -10498,10 +10613,11 @@ if (!gotTheLock) {
             kitReferences: options.kitReferences,
             resolvedKitCapabilities: options.resolvedKitCapabilities,
             imageAttachments,
+            stagedAttachments: options.stagedAttachments,
             localMediaAttachments: options.localMediaAttachments,
             mediaSelection: normalizedMediaSelection,
             workflowKind,
-            mediaReferences: options.mediaReferences,
+            mediaReferences: hydratedContinueMediaReferences,
             selectedTextSnippets,
             browserAnnotations,
           });
@@ -10528,9 +10644,10 @@ if (!gotTheLock) {
             kitReferences: options.kitReferences,
             resolvedKitCapabilities: options.resolvedKitCapabilities,
             imageAttachments,
+            stagedAttachments: options.stagedAttachments,
             mediaSelection: normalizedMediaSelection,
             workflowKind,
-            mediaReferences: options.mediaReferences,
+            mediaReferences: hydratedContinueMediaReferences,
             selectedTextSnippets,
             browserAnnotations,
           })
@@ -10587,6 +10704,7 @@ if (!gotTheLock) {
       }
     },
     fitImage: fitImageBytesForModel,
+    ...buildMessageEditAttachmentDeps(),
     resend: (event, request, prepared) => continueCoworkSession(event, {
       ...prepared,
       sessionId: request.sessionId,

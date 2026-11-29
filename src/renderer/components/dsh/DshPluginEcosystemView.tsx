@@ -18,7 +18,6 @@ import {
   ArrowPathIcon,
   ChevronDownIcon,
   ChevronRightIcon,
-  CpuChipIcon,
   EllipsisHorizontalIcon,
   ExclamationTriangleIcon,
   FolderOpenIcon,
@@ -50,6 +49,7 @@ import { i18nService } from '@/services/i18n';
 
 import { DshHostPhase, DshPluginSurface } from '../../../shared/dshEngine/hostConstants';
 import Modal from '../common/Modal';
+import AgentPresetIcon from '../icons/AgentPresetIcon';
 import {
   SettingsStatusBadge,
   SettingsStatusTone,
@@ -606,7 +606,7 @@ export const DshPluginEcosystemView: React.FC = () => {
                   }}
                   className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-colors hover:bg-surface-raised"
                 >
-                  <CpuChipIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
+                  <AgentPresetIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
                   <span className="min-w-0 flex-1 truncate">{t('dshAdvancedRuntimeModeTitle')}</span>
                   {runtimeModeEnabled && (
                     <span

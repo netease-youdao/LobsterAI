@@ -1,5 +1,6 @@
 import { ChevronRightIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 import { i18nService } from '../../services/i18n';
 import { getAgentDisplayName, isDefaultAgentId, shouldUseDefaultAgentIcon, usesManagedPresetAvatar } from '../../utils/agentDisplay';
@@ -295,9 +296,59 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
     void onToggleAgentPin(agent, !agent.pinned);
   };
 
+  const actionMenu = menuPosition ? (
+    <div
+      ref={menuRef}
+      className="fixed z-[60] w-max min-w-[120px] max-w-[calc(100vw-16px)] overflow-hidden rounded-xl border border-border bg-surface p-1 shadow-popover"
+      style={{ top: menuPosition.top, right: menuPosition.right }}
+      role="menu"
+    >
+      <button
+        type="button"
+        onClick={handleEditAgent}
+        className={menuItemClassName}
+        role="menuitem"
+      >
+        <EditIcon className={menuIconClassName} />
+        {i18nService.t('edit')}
+      </button>
+      <button
+        type="button"
+        onClick={handleToggleAgentPin}
+        className={menuItemClassName}
+        role="menuitem"
+      >
+        <PushPinIcon slashed={agent.pinned} className={menuIconClassName} />
+        {agent.pinned ? i18nService.t('agentUnpin') : i18nService.t('agentPin')}
+      </button>
+      {isMainAgent ? (
+        <button
+          type="button"
+          disabled
+          className={disabledMenuItemClassName}
+          role="menuitem"
+          title={i18nService.t('agentDefaultCannotDelete')}
+        >
+          <TrashIcon className={menuIconClassName} />
+          {i18nService.t('delete')}
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={handleDeleteMenuClick}
+          className={dangerMenuItemClassName}
+          role="menuitem"
+        >
+          <TrashIcon className={menuIconClassName} />
+          {i18nService.t('delete')}
+        </button>
+      )}
+    </div>
+  ) : null;
+
   return (
     <div className="group/agent-section space-y-0.5">
-      <div className={`group/agent-header sticky top-9 ${isMenuOpen ? 'z-50' : 'z-20'} -mx-2.5 flex min-h-[34px] bg-[var(--lobster-sidebar-bg)] px-2.5`}>
+      <div className="group/agent-header sticky top-9 z-20 -mx-2.5 flex min-h-[34px] bg-[var(--lobster-sidebar-bg)] px-2.5">
         <div className="relative flex flex-1 min-w-0 items-center gap-1 rounded-[10px] pr-14 transition-colors group-hover/agent-header:bg-[var(--lobster-sidebar-item-hover)]">
           <button
             type="button"
@@ -383,55 +434,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
           </div>
         </div>
 
-        {menuPosition && (
-          <div
-            ref={menuRef}
-            className="fixed z-[60] w-max min-w-[120px] max-w-[calc(100vw-16px)] overflow-hidden rounded-xl border border-border bg-surface p-1 shadow-popover"
-            style={{ top: menuPosition.top, right: menuPosition.right }}
-            role="menu"
-          >
-            <button
-              type="button"
-              onClick={handleEditAgent}
-              className={menuItemClassName}
-              role="menuitem"
-            >
-              <EditIcon className={menuIconClassName} />
-              {i18nService.t('edit')}
-            </button>
-            <button
-              type="button"
-              onClick={handleToggleAgentPin}
-              className={menuItemClassName}
-              role="menuitem"
-            >
-              <PushPinIcon slashed={agent.pinned} className={menuIconClassName} />
-              {agent.pinned ? i18nService.t('agentUnpin') : i18nService.t('agentPin')}
-            </button>
-            {isMainAgent ? (
-              <button
-                type="button"
-                disabled
-                className={disabledMenuItemClassName}
-                role="menuitem"
-                title={i18nService.t('agentDefaultCannotDelete')}
-              >
-                <TrashIcon className={menuIconClassName} />
-                {i18nService.t('delete')}
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={handleDeleteMenuClick}
-                className={dangerMenuItemClassName}
-                role="menuitem"
-              >
-                <TrashIcon className={menuIconClassName} />
-                {i18nService.t('delete')}
-              </button>
-            )}
-          </div>
-        )}
+        {actionMenu && (typeof document !== 'undefined' ? createPortal(actionMenu, document.body) : actionMenu)}
 
         {showConfirmDelete && (
           <AgentConfirmDialog

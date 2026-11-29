@@ -3272,6 +3272,62 @@ describe('DshRuntimeAdapter', () => {
       },
     });
 
+    // Incremental tokenUsage and sessionStats projections push cache hit and decode speed live.
+    pushFrame({
+      type: DshSessionControlFrameType.Projection,
+      sessionId: 'dsh-live-1',
+      seq: 4,
+      changes: [
+        {
+          key: 'tokenUsage',
+          val: {
+            uncachedInputTokens: 2_000,
+            cacheReadTokens: 98_000,
+            cacheWriteTokens: 0,
+            outputTokens: 2_410,
+          },
+        },
+        {
+          key: 'sessionStats',
+          val: {
+            turns: 2,
+            steps: 3,
+            llmMs: 12_500,
+            toolMs: 1_800,
+            ttftMs: 2_400,
+            ttftSteps: 3,
+            decodeMs: 10_000,
+            decodeTokens: 2_410,
+          },
+        },
+      ],
+    });
+
+    await vi.waitFor(() => {
+      expect(updates).toHaveLength(3);
+    });
+    expect(updates[2].usage).toMatchObject({
+      usedTokens: 40_000,
+      contextTokens: 200_000,
+      percent: 20,
+      tokenUsage: {
+        uncachedInputTokens: 2_000,
+        cacheReadTokens: 98_000,
+        cacheWriteTokens: 0,
+        outputTokens: 2_410,
+      },
+      sessionStats: {
+        turns: 2,
+        steps: 3,
+        llmMs: 12_500,
+        toolMs: 1_800,
+        ttftMs: 2_400,
+        ttftSteps: 3,
+        decodeMs: 10_000,
+        decodeTokens: 2_410,
+      },
+    });
+
     // Running a turn while session/control is live does not issue fallback getSessionProjections RPCs.
     await adapter.continueSession('cw-live-proj', 'Check push');
     expect(getSessionProjections).not.toHaveBeenCalled();

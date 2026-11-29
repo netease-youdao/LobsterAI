@@ -90,6 +90,7 @@ import {
   type DshModelSelection,
   DshRuntimeAdapter,
 } from '../agentEngine/dshRuntimeAdapter';
+import type { CoworkAttachmentStageService } from '../attachments/coworkAttachmentStageService';
 import { BrowserAnnotationAssetStore } from '../browserAnnotationAssetStore';
 import {
   ensureElectronNodeShim,
@@ -262,6 +263,7 @@ export interface DshBootstrapOptions {
   platform?: NodeJS.Platform;
   /** Optional loopback firewall block detector override (useful in tests). */
   detectLoopbackBlock?: () => Promise<LoopbackBlockCheck>;
+  attachmentStageService?: CoworkAttachmentStageService;
 }
 
 export interface SingleFlightAsyncTracker<T> {
@@ -695,6 +697,7 @@ export class DshBootstrap {
       resolveDefaultPermissionPreset: () => this.defaultPermissionPreset,
       resolveParentDshSessionId: (parentSessionId) => this.runtimeAdapter.resolveExistingDshSessionId(parentSessionId),
       ensureHostReadyClient: () => this.runtimeAdapter.ensureReadyClientForSideChat(),
+      attachmentStageService: options.attachmentStageService,
       onTurnFinished: options.onSideChatTurnFinished,
     });
     this.hostManager.setSubagentBindingHandler((request) => {
@@ -740,7 +743,16 @@ export class DshBootstrap {
           return null;
         }
       },
+      attachmentStageService: options.attachmentStageService,
     });
+    if (options.attachmentStageService) {
+      const stageService = options.attachmentStageService;
+      this.hostManager.on('status', (hostStatus) => {
+        if (hostStatus.phase !== DshHostPhase.Ready) {
+          stageService.invalidateReceipts();
+        }
+      });
+    }
 
     this.localDshBindingStore = new LocalDshSessionBindingStore(options.db);
     try {

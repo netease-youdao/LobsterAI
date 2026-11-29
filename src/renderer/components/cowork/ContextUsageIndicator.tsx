@@ -19,6 +19,13 @@ import {
   resolvePopoverBoundaryBounds,
 } from './popoverPlacement';
 
+export const ContextUsageIndicatorVariant = {
+  Icon: 'icon',
+  Inline: 'inline',
+} as const;
+export type ContextUsageIndicatorVariant =
+  typeof ContextUsageIndicatorVariant[keyof typeof ContextUsageIndicatorVariant];
+
 interface ContextUsageIndicatorProps {
   sessionId?: string;
   usage?: CoworkContextUsage;
@@ -28,6 +35,7 @@ interface ContextUsageIndicatorProps {
   compactBlockedReason?: string;
   onCompact?: () => void;
   onPopoverOpenChange?: (open: boolean) => void;
+  variant?: ContextUsageIndicatorVariant;
   className?: string;
   showTooltip?: boolean;
 }
@@ -83,6 +91,7 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
   compactBlockedReason,
   onCompact,
   onPopoverOpenChange,
+  variant = ContextUsageIndicatorVariant.Icon,
   className = '',
   showTooltip = true,
 }) => {
@@ -257,6 +266,13 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
       }
     : undefined;
 
+  const isInline = variant === ContextUsageIndicatorVariant.Inline;
+  const ringStatusClass = usage?.status === 'danger'
+    ? 'text-red-500 dark:text-red-400'
+    : usage?.status === 'warning'
+      ? 'text-amber-500 dark:text-amber-400'
+      : 'text-secondary';
+
   return (
     <span ref={rootRef} className={`group relative inline-flex flex-shrink-0 ${className}`}>
       <button
@@ -266,17 +282,25 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
         aria-label={tooltip}
         aria-haspopup={canOpenPopover ? 'dialog' : undefined}
         aria-expanded={canOpenPopover ? open : undefined}
-        className={`relative flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg transition-colors ${
-          !canOpenPopover
-            ? 'cursor-default text-secondary/70'
-            : open
-              ? 'bg-surface-raised text-foreground'
-              : 'text-secondary hover:bg-surface-raised hover:text-foreground'
-        }`}
+        className={isInline
+          ? `relative inline-flex h-6 flex-shrink-0 items-center gap-1.5 rounded-md px-1.5 text-[12px] leading-4 whitespace-nowrap transition-colors ${
+              !canOpenPopover
+                ? 'cursor-default text-secondary/70'
+                : open
+                  ? 'bg-background/80 text-foreground'
+                  : 'text-secondary hover:bg-background/80 hover:text-foreground'
+            }`
+          : `relative flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg transition-colors ${
+              !canOpenPopover
+                ? 'cursor-default text-secondary/70'
+                : open
+                  ? 'bg-surface-raised text-foreground'
+                  : 'text-secondary hover:bg-surface-raised hover:text-foreground'
+            }`}
       >
         <svg
           viewBox="0 0 20 20"
-          className={`h-5 w-5 text-secondary ${compacting ? 'animate-spin' : ''}`}
+          className={`${isInline ? 'h-3.5 w-3.5' : 'h-5 w-5'} shrink-0 ${ringStatusClass} ${compacting ? 'animate-spin' : ''}`}
           shapeRendering="geometricPrecision"
           aria-hidden="true"
         >
@@ -286,8 +310,8 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
             r={RADIUS}
             fill="none"
             stroke="currentColor"
-            strokeWidth="2"
-            opacity="0.42"
+            strokeWidth={isInline ? '2.2' : '2'}
+            opacity={isInline ? '0.28' : '0.42'}
           />
           <circle
             cx="10"
@@ -295,7 +319,7 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
             r={RADIUS}
             fill="none"
             stroke="currentColor"
-            strokeWidth="2"
+            strokeWidth={isInline ? '2.2' : '2'}
             opacity="1"
             strokeLinecap="round"
             strokeDasharray={CIRCUMFERENCE}
@@ -303,9 +327,14 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
             transform="rotate(-90 10 10)"
           />
         </svg>
+        {isInline && percent !== undefined && (
+          <span className="tabular-nums">{`${percent}%`}</span>
+        )}
       </button>
       {showTooltip && !open && (
-        <span className="pointer-events-none absolute bottom-full left-1/2 z-50 mb-2 hidden min-w-max max-w-[min(260px,calc(100vw-24px))] -translate-x-1/2 whitespace-nowrap rounded-xl border border-border bg-surface px-3 py-2 text-left text-[12px] leading-5 text-foreground shadow-popover group-hover:block">
+        <span className={`pointer-events-none absolute bottom-full z-50 mb-2 hidden min-w-max max-w-[min(260px,calc(100vw-24px))] whitespace-nowrap rounded-xl border border-border bg-surface px-3 py-2 text-left text-[12px] leading-5 text-foreground shadow-popover group-hover:block ${
+          isInline ? 'right-0' : 'left-1/2 -translate-x-1/2'
+        }`}>
           {tooltipLines.map((line, index) => (
             <React.Fragment key={`${line}-${index}`}>
               <span className={index === tooltipLines.length - 1 && canOpenPopover && !compacting ? 'text-secondary' : undefined}>

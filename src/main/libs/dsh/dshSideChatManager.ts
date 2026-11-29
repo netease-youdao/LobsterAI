@@ -1,6 +1,8 @@
 import { randomUUID } from 'crypto';
 import { EventEmitter } from 'events';
 
+import { StagedAttachmentKind } from '../../../shared/attachments/constants';
+import type { CoworkStagedAttachmentInput } from '../../../shared/attachments/types';
 import { ASK_USER_QUESTION_TOOL_NAME, CoworkForkMode } from '../../../shared/cowork/constants';
 import {
   buildCoworkImageAttachmentPreviews,
@@ -37,6 +39,11 @@ import { canonicalizeDshProviderId } from '../../../shared/providers';
 import type { CoworkSideChatStore } from '../../coworkSideChatStore';
 import type { CoworkForkSessionOptions, CoworkMessage, CoworkSession } from '../../coworkStore';
 import type { DshAdapterSessionRecord, DshModelSelection } from '../agentEngine/dshRuntimeAdapter';
+import type { CoworkAttachmentStageService } from '../attachments/coworkAttachmentStageService';
+import {
+  buildInitialStagedImagePreviews,
+  submitDshPromptWithStagedAttachments,
+} from '../attachments/dshPromptAttachmentHelper';
 import { createCoworkLlmTrace } from '../llmTrace';
 import { registerLlmUsageContext } from '../llmUsageContext';
 import type { DshHostManager, DshHostSessionContext } from './dshHostManager';
@@ -92,6 +99,7 @@ export interface DshSideChatManagerDeps {
   resolveDefaultPermissionPreset?: () => DshPermissionPreset;
   resolveParentDshSessionId?: (parentSessionId: string) => string | null;
   ensureHostReadyClient?: () => Promise<DshTypertClient>;
+  attachmentStageService?: CoworkAttachmentStageService;
   onTurnFinished?: (event: DshSideChatTurnFinishedEvent) => void;
 }
 
@@ -305,6 +313,7 @@ export class DshSideChatManager extends EventEmitter {
   private readonly resolveDefaultPermissionPreset?: DshSideChatManagerDeps['resolveDefaultPermissionPreset'];
   private readonly resolveParentDshSessionId?: DshSideChatManagerDeps['resolveParentDshSessionId'];
   private readonly ensureHostReadyClient?: DshSideChatManagerDeps['ensureHostReadyClient'];
+  private readonly attachmentStageService?: CoworkAttachmentStageService;
   private readonly onTurnFinished?: DshSideChatManagerDeps['onTurnFinished'];
 
   private readonly activeTurns = new Map<string, ActiveSideChatTurn>();
@@ -328,6 +337,7 @@ export class DshSideChatManager extends EventEmitter {
     this.resolveDefaultPermissionPreset = deps.resolveDefaultPermissionPreset;
     this.resolveParentDshSessionId = deps.resolveParentDshSessionId;
     this.ensureHostReadyClient = deps.ensureHostReadyClient;
+    this.attachmentStageService = deps.attachmentStageService;
     this.onTurnFinished = deps.onTurnFinished;
     this.streamUpdateThrottler = new DshStreamUpdateThrottler({
       onPersist: ({ sessionId, messageId, content, metadata }) => {
@@ -438,6 +448,7 @@ export class DshSideChatManager extends EventEmitter {
     displayPrompt?: string;
     selectedTextSnippets?: CoworkSelectedTextSnippet[];
     imageAttachments?: CoworkImageAttachmentPayload[];
+    stagedAttachments?: CoworkStagedAttachmentInput[];
     modelOverride?: string | null;
     thinkingLevel?: string | null;
   }): Promise<void> {
@@ -457,21 +468,24 @@ export class DshSideChatManager extends EventEmitter {
     const trimmedPrompt = options.prompt.trim();
     const snippets = options.selectedTextSnippets ?? [];
     const imageAttachments = options.imageAttachments ?? [];
+    const stagedAttachments = options.stagedAttachments ?? [];
     const selectedTextSection = buildSelectedTextPromptSection(snippets);
-    if (!trimmedPrompt && !selectedTextSection && imageAttachments.length === 0) {
+    if (!trimmedPrompt && !selectedTextSection && imageAttachments.length === 0 && stagedAttachments.length === 0) {
       throw new Error('Side chat prompt cannot be empty');
     }
 
     const displayText = (options.displayPrompt ?? trimmedPrompt).trim();
     const llmTrace = createCoworkLlmTrace();
-    const imagePreviews = buildCoworkImageAttachmentPreviews(imageAttachments);
+    const legacyImagePreviews = buildCoworkImageAttachmentPreviews(imageAttachments) ?? [];
+    const stagedImagePreviews = buildInitialStagedImagePreviews(stagedAttachments) ?? [];
+    const imagePreviews = [...legacyImagePreviews, ...stagedImagePreviews];
     const userMetadata: Record<string, unknown> = {
       llmTrace,
     };
     if (snippets.length > 0) {
       userMetadata.selectedTextSnippets = snippets;
     }
-    if (imagePreviews && imagePreviews.length > 0) {
+    if (imagePreviews.length > 0) {
       userMetadata.imageAttachments = imagePreviews;
     }
     const userMessage = this.sideChatStore.addMessage(sideChat.id, {
@@ -527,6 +541,7 @@ export class DshSideChatManager extends EventEmitter {
 
     void this.runTurnAsync(turn, sideChat, parent, trimmedPrompt, selectedTextSection, {
       imageAttachments,
+      stagedAttachments,
       modelOverride: options.modelOverride,
       thinkingLevel: options.thinkingLevel,
     });
@@ -830,6 +845,7 @@ export class DshSideChatManager extends EventEmitter {
     selectedTextSection: string,
     turnOptions?: {
       imageAttachments?: CoworkImageAttachmentPayload[];
+      stagedAttachments?: CoworkStagedAttachmentInput[];
       modelOverride?: string | null;
       thinkingLevel?: string | null;
     },
@@ -851,7 +867,7 @@ export class DshSideChatManager extends EventEmitter {
         sideChatId: turn.sideChatId,
       });
 
-      await this.bindContextAndModel(
+      let modelSupportsImage = await this.bindContextAndModel(
         client,
         dshSessionId,
         parent,
@@ -862,11 +878,16 @@ export class DshSideChatManager extends EventEmitter {
       if (turn.abortController.signal.aborted) return;
 
       const imageAttachments = turnOptions?.imageAttachments ?? [];
+      const stagedAttachments = turnOptions?.stagedAttachments ?? [];
+      const hasAnyImages = imageAttachments.length > 0
+        || stagedAttachments.some(item => item.kind === StagedAttachmentKind.Image);
       const fallbackText = selectedTextSection
         ? 'Analyze the selected text excerpt and answer it directly if it contains a question.'
-        : imageAttachments.length > 0
+        : hasAnyImages
           ? 'Analyze the attached image(s).'
-          : '';
+          : stagedAttachments.length > 0
+            ? 'Analyze the attached file(s).'
+            : '';
       const effectivePrompt = [
         fallbackPreamble,
         selectedTextSection,
@@ -901,13 +922,31 @@ export class DshSideChatManager extends EventEmitter {
         turn.abortController.signal,
       );
 
-      try {
-        await client.promptSession({
-          sessionId: dshSessionId,
-          requestId,
-          content: buildContentParts(effectivePrompt),
+      const submitSideChatPrompt = async (
+        targetDshSessionId: string,
+        targetRequestId: string,
+        targetPrompt: string,
+        targetSupportsImage: boolean,
+      ) => submitDshPromptWithStagedAttachments({
+        stageService: this.attachmentStageService,
+        stagedAttachments,
+        dshSessionId: targetDshSessionId,
+        modelSupportsImage: targetSupportsImage,
+        uploader: client,
+        baseParts: buildContentParts(targetPrompt),
+        signal: turn.abortController.signal,
+        submit: (parts) => client.promptSession({
+          sessionId: targetDshSessionId,
+          requestId: targetRequestId,
+          content: parts,
           mode: 'queue',
-        });
+        }),
+      });
+
+      let resolvedStaged = null;
+      try {
+        const outcome = await submitSideChatPrompt(dshSessionId, requestId, effectivePrompt, modelSupportsImage);
+        resolvedStaged = outcome.resolved;
       } catch (promptError) {
         // Cold DSH session files may have been pruned externally; recover once by
         // re-forking from parent and carrying prior side-chat turns as context.
@@ -921,7 +960,7 @@ export class DshSideChatManager extends EventEmitter {
           parentSessionId: turn.parentSessionId,
           sideChatId: turn.sideChatId,
         });
-        await this.bindContextAndModel(
+        modelSupportsImage = await this.bindContextAndModel(
           client,
           dshSessionId,
           parent,
@@ -942,12 +981,25 @@ export class DshSideChatManager extends EventEmitter {
           },
           turn.abortController.signal,
         );
-        await client.promptSession({
-          sessionId: dshSessionId,
-          requestId: `sc-${randomUUID()}`,
-          content: buildContentParts(recoveryPrompt),
-          mode: 'queue',
+        const recoveryOutcome = await submitSideChatPrompt(
+          dshSessionId,
+          `sc-${randomUUID()}`,
+          recoveryPrompt,
+          modelSupportsImage,
+        );
+        resolvedStaged = recoveryOutcome.resolved;
+      }
+
+      if (resolvedStaged) {
+        const legacyPreviews = buildCoworkImageAttachmentPreviews(imageAttachments) ?? [];
+        const updatedPreviews = [...legacyPreviews, ...resolvedStaged.imagePreviews];
+        this.stampUserTurnMetadata(turn, {
+          ...(resolvedStaged.persistedRefs.length > 0 ? { dshAttachments: resolvedStaged.persistedRefs } : {}),
+          ...(updatedPreviews.length > 0 ? { imageAttachments: updatedPreviews } : {}),
         });
+        if (resolvedStaged.consumedStageIds.length > 0 && this.attachmentStageService) {
+          void this.attachmentStageService.discardMany(resolvedStaged.consumedStageIds);
+        }
       }
 
       for await (const frame of followStream) {
@@ -1145,7 +1197,7 @@ export class DshSideChatManager extends EventEmitter {
     turn: ActiveSideChatTurn,
     modelOverride?: string | null,
     thinkingLevelOverride?: string | null,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const agentId = parent.agentId || 'main';
     const allowedSkillIds = this.resolveAllowedSkillIds
       ? this.resolveAllowedSkillIds(parent.id, agentId)
@@ -1215,6 +1267,7 @@ export class DshSideChatManager extends EventEmitter {
         }
       }
     }
+    return modelSelection?.supportsImage !== false;
   }
 
   private handleFollowFrame(

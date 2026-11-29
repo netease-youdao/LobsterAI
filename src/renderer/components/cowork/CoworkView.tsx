@@ -6,8 +6,13 @@ import { useDispatch, useSelector } from 'react-redux';
 import { buildGoalSettingMessageMetadata } from '../../../common/goalCommandDisplay';
 import { buildSessionTitleFromInput, buildSessionTitleInput } from '../../../common/sessionTitle';
 import { BlankDocumentKind } from '../../../shared/artifactPreview/blankDocument';
+import { StagedAttachmentKind } from '../../../shared/attachments/constants';
+import type { CoworkStagedAttachmentInput } from '../../../shared/attachments/types';
 import { COWORK_TEMP_SESSION_ID_PREFIX } from '../../../shared/cowork/constants';
-import { buildCoworkImageAttachmentPreviews } from '../../../shared/cowork/imageAttachments';
+import {
+  buildCoworkImageAttachmentPreviews,
+  type CoworkImageAttachmentPreview,
+} from '../../../shared/cowork/imageAttachments';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import { DEFAULT_DSH_AGENT_PRESET_ID } from '../../../shared/dshEngine/hostConstants';
 import {
@@ -442,6 +447,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
     collaborationMode: CoworkCollaborationModeType = CoworkCollaborationMode.Default,
     titleInput: string = buildSessionTitleInput(prompt),
+    stagedAttachments?: CoworkStagedAttachmentInput[],
   ): Promise<boolean | void> => {
     console.log('[CoworkView] handleStartSession: imageAttachments diagnosis', {
       hasImageAttachments: !!imageAttachments,
@@ -530,6 +536,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         modelPresetId: currentAgentSelectedModel?.presetId,
         thinkingLevel: currentAgentThinkingLevel,
         imageAttachments,
+        stagedAttachments,
         mediaSelection,
         mediaReferences,
         selectedTextSnippets,
@@ -543,7 +550,28 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       if (startPlan.suppressedCapabilities) {
         logCoworkViewModel('suppressed selected capabilities for a plan-mode start turn');
       }
-      const imageAttachmentPreviews = buildCoworkImageAttachmentPreviews(imageAttachments);
+      const stagedOptimisticPreviews: CoworkImageAttachmentPreview[] = (stagedAttachments ?? [])
+        .flatMap((item): CoworkImageAttachmentPreview[] => {
+          if (item.kind !== StagedAttachmentKind.Image || !item.previewDataUrl) return [];
+          const match = /^data:([^;]+);base64,(.*)$/s.exec(item.previewDataUrl.trim());
+          if (!match || !match[2]) return [];
+          return [{
+            name: item.name,
+            mimeType: match[1],
+            base64Data: match[2],
+            originalMimeType: item.mimeType || match[1],
+            originalSizeBytes: item.byteSize ?? 0,
+            ...(item.sourceLocalPath ? { localPath: item.sourceLocalPath } : {}),
+            isPreview: true,
+          }];
+        });
+      const combinedStartPreviews = [
+        ...(buildCoworkImageAttachmentPreviews(imageAttachments) ?? []),
+        ...stagedOptimisticPreviews,
+      ];
+      const imageAttachmentPreviews = combinedStartPreviews.length > 0
+        ? combinedStartPreviews
+        : undefined;
 
       const effectiveDshAgentPreset =
         selectedDshAgentPreset && selectedDshAgentPreset !== DEFAULT_DSH_AGENT_PRESET_ID
@@ -696,6 +724,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
     collaborationMode: CoworkCollaborationModeType = CoworkCollaborationMode.Default,
     titleInput?: string,
+    stagedAttachments?: CoworkStagedAttachmentInput[],
   ) => {
     if (!currentSession) return false;
     // A rejected start only exists in the optimistic UI, not in the database.
@@ -704,6 +733,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       return handleStartSession(
         prompt, skillPrompt, imageAttachments, mediaReferences,
         selectedTextSnippets, browserAnnotations, collaborationMode, titleInput,
+        stagedAttachments,
       );
     }
     // Prevent duplicate submissions
@@ -755,6 +785,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         kitReferences: displayKitIds.length > 0 ? kitReferences : undefined,
         resolvedKitCapabilities: displayKitIds.length > 0 ? resolvedKitCapabilities : undefined,
         imageAttachments,
+        stagedAttachments,
         mediaSelection,
         mediaReferences,
         selectedTextSnippets,

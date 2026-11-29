@@ -1,4 +1,4 @@
-import { ChevronDownIcon, CpuChipIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { ChevronDownIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
@@ -21,6 +21,7 @@ import {
   getUsableDshAgentPresets,
   resolveDshAgentPresetCopy,
 } from '../cowork/dshAgentPresetViewModel';
+import AgentPresetIcon from '../icons/AgentPresetIcon';
 import { SettingsSwitch } from '../settings/SettingsLayout';
 import {
   SETTINGS_DESCRIPTION_TEXT,
@@ -187,7 +188,7 @@ export const DshAdvancedRuntimeModeModal: React.FC<DshAdvancedRuntimeModeModalPr
       >
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <CpuChipIcon className="h-4 w-4 text-secondary" />
+            <AgentPresetIcon className="h-4 w-4 text-secondary" />
             <h3 className="text-base font-semibold text-foreground">
               {t('dshAdvancedRuntimeModeTitle')}
             </h3>

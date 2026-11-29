@@ -24,9 +24,10 @@ export interface MessageImageSource {
   /** Stored image data; for previews this is the downscaled preview. */
   mimeType: string;
   base64Data: string;
-  /** Present on previews: the type of the original file at `localPath`. */
+  /** Present on previews: the type of the original file at `localPath` or `retainedOriginalPath`. */
   originalMimeType?: string;
   localPath?: string;
+  retainedOriginalPath?: string;
 }
 
 type ReadFileAsDataUrl = (filePath: string) => Promise<{ success: boolean; dataUrl?: string }>;
@@ -114,9 +115,10 @@ export const resolveMessageImagesForCopy = async (
   const resolved: CopiedMessageImage[] = [];
   for (const [index, image] of images.entries()) {
     const name = image.name?.trim() || fallbackImageName(index);
-    if (image.localPath && readFileAsDataUrl) {
+    const originalPath = image.localPath?.trim() || image.retainedOriginalPath?.trim();
+    if (originalPath && readFileAsDataUrl) {
       try {
-        const result = await readFileAsDataUrl(image.localPath);
+        const result = await readFileAsDataUrl(originalPath);
         const dataUrl = result.success ? result.dataUrl : undefined;
         const base64Index = dataUrl?.indexOf(';base64,') ?? -1;
         const base64Data = dataUrl && base64Index >= 0

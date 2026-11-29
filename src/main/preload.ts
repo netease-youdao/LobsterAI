@@ -45,6 +45,17 @@ import {
   AsrIpcChannel,
   type AsrRealtimeSessionRequest,
 } from '../shared/asr/constants';
+import { AttachmentIpcChannel } from '../shared/attachments/constants';
+import type {
+  CoworkStagedAttachmentInput,
+  DiscardStagedRequest,
+  OpenAttachmentPermissionSettingsRequest,
+  PickAccessibleFileRequest,
+  ReadDurableImageRequest,
+  StageFromBytesRequest,
+  StageFromClipboardRequest,
+  StageFromPathRequest,
+} from '../shared/attachments/types';
 import {
   type AuthAccessState,
   AuthIpcChannel,
@@ -822,6 +833,7 @@ contextBridge.exposeInMainWorld('electron', {
       dshAgentPreset?: string;
       thinkingLevel?: string;
       imageAttachments?: Array<{ name: string; mimeType: string; base64Data: string; sizeBytes?: number; localPath?: string; previewMimeType?: string; previewBase64Data?: string }>;
+      stagedAttachments?: CoworkStagedAttachmentInput[];
       mediaSelection?: MediaSelection; mediaReferences?: Array<{ token: string; mediaType: string; index: number; fileId: string; fileName: string; mimeType: string; localPath?: string; remoteUrl?: string; dataUrl?: string; role?: string }>;
     }) => ipcRenderer.invoke(CoworkIpcChannel.SessionStart, options),
     editMessage: (request: import('../shared/cowork/messageEdit').CoworkMessageEditRequest) => ipcRenderer.invoke(CoworkIpcChannel.EditMessage, request),
@@ -845,6 +857,7 @@ contextBridge.exposeInMainWorld('electron', {
       selectedTextSnippets?: Array<{ id: string; text: string; sourceMessageId?: string; sourceMessageType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceId?: string; sourceType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceTitle?: string; sourcePath?: string; artifactId?: string; createdAt: number; startOffset?: number; endOffset?: number }>;
       browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
       imageAttachments?: Array<{ name: string; mimeType: string; base64Data: string; sizeBytes?: number; localPath?: string; previewMimeType?: string; previewBase64Data?: string }>;
+      stagedAttachments?: CoworkStagedAttachmentInput[];
       mediaSelection?: MediaSelection;
       mediaReferences?: Array<{
         token: string;
@@ -1254,6 +1267,22 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(ClipboardIpc.WriteImageFromFile, filePath),
     writeImageFromDataUrl: (dataUrl: string) =>
       ipcRenderer.invoke(ClipboardIpc.WriteImageFromDataUrl, dataUrl),
+  },
+  attachments: {
+    stageFromPath: (request: StageFromPathRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.StageFromPath, request),
+    stageFromClipboard: (request?: StageFromClipboardRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.StageFromClipboard, request),
+    stageFromBytes: (request: StageFromBytesRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.StageFromBytes, request),
+    discardStaged: (request: DiscardStagedRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.DiscardStaged, request),
+    readDurableImage: (request: ReadDurableImageRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.ReadDurableImage, request),
+    openPermissionSettings: (request: OpenAttachmentPermissionSettingsRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.OpenPermissionSettings, request),
+    pickAccessibleFile: (request?: PickAccessibleFileRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.PickAccessibleFile, request),
   },
   htmlShare: {
     createFromHtmlFile: (options: {

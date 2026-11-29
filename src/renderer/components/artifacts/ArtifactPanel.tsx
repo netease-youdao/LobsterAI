@@ -5312,9 +5312,20 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
       {!isPanelExpanded && (
         <div
           key="artifact-panel-resize-handle"
-          className="w-1 shrink-0 touch-none cursor-col-resize transition-colors hover:bg-primary/30 active:bg-primary/50"
+          role="separator"
+          aria-orientation="vertical"
+          className="group relative z-[35] h-full w-1 shrink-0 touch-none cursor-col-resize select-none"
           onPointerDown={handleResizeStart}
-        />
+        >
+          <span aria-hidden="true" className="absolute inset-y-0 -right-[3px] left-0" />
+          <div
+            className={`pointer-events-none absolute inset-y-0 -right-px w-[2px] transition-colors duration-150 ${
+              panelIsResizing
+                ? 'bg-foreground/25 dark:bg-foreground/30'
+                : 'bg-transparent group-hover:bg-foreground/15 dark:group-hover:bg-foreground/20'
+            }`}
+          />
+        </div>
       )}
       {/* The key preserves the preview subtree when the preceding drag handle is removed. */}
       <aside

@@ -32,8 +32,10 @@ import type { LowCreditPurchaseOffer } from '../../store/slices/authSlice';
 import { type Artifact, ArtifactTypeValue } from '../../types/artifact';
 import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
 import { ArtifactPreviewCard, InlineVideoGallery } from '../artifacts';
+import { ArtifactPreviewCardVariant } from '../artifacts/ArtifactPreviewCard';
 import InlineImageGallery from '../artifacts/imageEditor/InlineImageGallery';
 import { partitionTurnMediaForDisplay } from '../artifacts/inlineVideoLayout';
+import { partitionTurnFileArtifactsForDisplay } from '../artifacts/turnFileDeliverables';
 import AbnormalIcon from '../icons/AbnormalIcon';
 import ExclamationTriangleIcon from '../icons/ExclamationTriangleIcon';
 import InformationCircleIcon from '../icons/InformationCircleIcon';
@@ -580,6 +582,7 @@ const AssistantTurnBlock: React.FC<{
   const creditQuotaSnapshot = useSelector((state: RootState) => state.auth.creditQuotaSnapshot);
   const hideCreditQuotaBanner = !creditQuotaSnapshot || creditQuotaSnapshot.creditsRemaining > 0;
   const [artifactCardsExpanded, setArtifactCardsExpanded] = useState(false);
+  const [processFilesExpanded, setProcessFilesExpanded] = useState(false);
   const [processExpanded, setProcessExpanded] = useState(false);
   const visibleAssistantItems = useMemo(
     () => getVisibleAssistantItems(turn.assistantItems).filter(item => {
@@ -655,10 +658,26 @@ const AssistantTurnBlock: React.FC<{
     )),
     [artifactCards],
   );
+  const filePartition = useMemo(
+    () => partitionTurnFileArtifactsForDisplay({
+      fileArtifacts: fileArtifactCards,
+      rawArtifacts: artifacts ?? [],
+      turnItems: turn.assistantItems,
+      trailingReplyMessageIds,
+    }),
+    [artifacts, fileArtifactCards, trailingReplyMessageIds, turn.assistantItems],
+  );
+  const COLLAPSED_ARTIFACT_CARD_COUNT = 3;
   const visibleArtifactCards = useMemo(() => {
-    return artifactCardsExpanded ? fileArtifactCards : fileArtifactCards.slice(0, 3);
-  }, [fileArtifactCards, artifactCardsExpanded]);
-  const hiddenArtifactCardCount = Math.max(0, fileArtifactCards.length - visibleArtifactCards.length);
+    return artifactCardsExpanded
+      ? filePartition.primaryFiles
+      : filePartition.primaryFiles.slice(0, COLLAPSED_ARTIFACT_CARD_COUNT);
+  }, [filePartition.primaryFiles, artifactCardsExpanded]);
+  const hiddenArtifactCardCount = Math.max(0, filePartition.primaryFiles.length - visibleArtifactCards.length);
+  const processFileCards = filePartition.processFiles;
+  const processFilesLabel = processFileCards.length === 1
+    ? i18nService.t('artifactPreviewCardProcessFilesOne')
+    : i18nService.t('artifactPreviewCardProcessFilesMany').replace('{count}', String(processFileCards.length));
   const retainedMediaPollCountsRef = useRef<Map<string, number>>(new Map());
   const currentMediaPollCounts = useMemo(
     () => collectMediaPollCounts(consolidatedItems),
@@ -678,6 +697,7 @@ const AssistantTurnBlock: React.FC<{
 
   useEffect(() => {
     setArtifactCardsExpanded(false);
+    setProcessFilesExpanded(false);
     setProcessExpanded(false);
   }, [turn.id]);
 
@@ -968,6 +988,7 @@ const AssistantTurnBlock: React.FC<{
           onConfirmPlan={onConfirmPlan}
           onAdjustPlan={onAdjustPlan}
           forceSearchExpanded={searchTargetMessageId === item.message.id}
+          isStreaming={isStreamingTurn && Boolean(item.message.metadata?.isStreaming)}
         />
       );
     }
@@ -1172,12 +1193,13 @@ const AssistantTurnBlock: React.FC<{
                 />
                 <InlineImageGallery artifacts={mediaPartition.primaryImages} editable={!onOpenArtifactPreview} />
                 {fileArtifactCards.length > 0 && (
-                  <div className="artifact-preview-card-group w-full overflow-hidden rounded-lg border border-border">
-                    <div className="divide-y divide-border">
+                  <div className="artifact-preview-card-group artifact-deliverable-grid">
+                    <div className="artifact-deliverable-cards">
                       {visibleArtifactCards.map(artifact => (
                         <ArtifactPreviewCard
                           key={artifact.id}
                           artifact={artifact}
+                          variant={ArtifactPreviewCardVariant.Primary}
                           localServiceDirectory={localServiceDirectory}
                           onOpenLocalService={onOpenLocalService}
                           onDeployLocalService={onDeployLocalService}
@@ -1186,26 +1208,58 @@ const AssistantTurnBlock: React.FC<{
                         />
                       ))}
                     </div>
-                    {(hiddenArtifactCardCount > 0 || (artifactCardsExpanded && fileArtifactCards.length > 3)) && (
-                      <div className="border-t border-border px-4 py-2 text-center">
+                    {(hiddenArtifactCardCount > 0 || (artifactCardsExpanded && filePartition.primaryFiles.length > COLLAPSED_ARTIFACT_CARD_COUNT)) && (
+                      <div className="flex justify-start">
                         {hiddenArtifactCardCount > 0 ? (
                           <button
                             type="button"
                             onClick={() => setArtifactCardsExpanded(true)}
-                            className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-sm font-medium text-secondary hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.035] transition-colors"
+                            className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-secondary transition-colors hover:bg-black/[0.045] hover:text-foreground dark:hover:bg-white/[0.06]"
                           >
                             <span>{i18nService.t('artifactPreviewCardShowMore').replace('{count}', String(hiddenArtifactCardCount))}</span>
-                            <ChevronDownIcon className="h-4 w-4" />
+                            <ChevronDownIcon className="h-3.5 w-3.5" />
                           </button>
                         ) : (
                           <button
                             type="button"
                             onClick={() => setArtifactCardsExpanded(false)}
-                            className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-sm font-medium text-secondary hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.035] transition-colors"
+                            className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-secondary transition-colors hover:bg-black/[0.045] hover:text-foreground dark:hover:bg-white/[0.06]"
                           >
                             <span>{i18nService.t('artifactPreviewCardShowLess')}</span>
-                            <ChevronUpIcon className="h-4 w-4" />
+                            <ChevronUpIcon className="h-3.5 w-3.5" />
                           </button>
+                        )}
+                      </div>
+                    )}
+                    {processFileCards.length > 0 && (
+                      <div className="space-y-1.5 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setProcessFilesExpanded(value => !value)}
+                          aria-expanded={processFilesExpanded}
+                          className="inline-flex items-center gap-1.5 rounded-md py-0.5 text-xs font-medium text-secondary transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                        >
+                          <ChevronRightIcon
+                            className={`h-3.5 w-3.5 flex-shrink-0 transition-transform duration-200 ${processFilesExpanded ? 'rotate-90' : ''}`}
+                            aria-hidden="true"
+                          />
+                          <span>{processFilesLabel}</span>
+                        </button>
+                        {processFilesExpanded && (
+                          <div className="artifact-deliverable-process-list">
+                            {processFileCards.map(artifact => (
+                              <ArtifactPreviewCard
+                                key={artifact.id}
+                                artifact={artifact}
+                                variant={ArtifactPreviewCardVariant.Process}
+                                localServiceDirectory={localServiceDirectory}
+                                onOpenLocalService={onOpenLocalService}
+                                onDeployLocalService={onDeployLocalService}
+                                onOpenHtmlFile={onOpenHtmlFile}
+                                onOpenPreview={onOpenArtifactPreview}
+                              />
+                            ))}
+                          </div>
                         )}
                       </div>
                     )}

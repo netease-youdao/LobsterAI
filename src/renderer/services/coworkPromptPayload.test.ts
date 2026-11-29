@@ -1,5 +1,10 @@
 import { describe, expect, test, vi } from 'vitest';
 
+import {
+  DshImageMediaType,
+  makeStagedAttachmentPath,
+  StagedAttachmentKind,
+} from '../../shared/attachments/constants';
 import { COWORK_IMAGE_ATTACHMENT_MODEL_MAX_BYTES } from '../../shared/cowork/imageAttachments';
 import { ImageEditOperation, type ImageEditRequest } from '../../shared/imageEditing/types';
 import { CoworkPromptPayloadFailureCode, prepareCoworkPromptPayload } from './coworkPromptPayload';
@@ -244,5 +249,68 @@ describe('prepareCoworkPromptPayload', () => {
     });
 
     expect(result.success && result.payload.finalPrompt).toBe('<pasted_text id="p2">\nnotes\n</pasted_text id="p2">');
+  });
+
+  test('routes staged images and virtual files into stagedAttachments without injecting staged: paths or invoking Canvas fitting', async () => {
+    const fitImageDataUrl = vi.fn();
+    const readFileAsDataUrl = vi.fn();
+    const result = await prepareCoworkPromptPayload({
+      basePrompt: 'Analyze these',
+      attachments: [
+        {
+          path: makeStagedAttachmentPath('stage-img-1'),
+          name: 'wechat.png',
+          isImage: true,
+          stageId: 'stage-img-1',
+          mimeType: DshImageMediaType.Png,
+          byteSize: 12 * 1024 * 1024,
+          dataUrl: 'data:image/jpeg;base64,dGh1bWI=',
+        },
+        {
+          path: makeStagedAttachmentPath('stage-file-1'),
+          name: 'dropped.csv',
+          isImage: false,
+          stageId: 'stage-file-1',
+          mimeType: 'text/csv',
+          byteSize: 256,
+        },
+        {
+          path: '/workspace/readme.md',
+          name: 'readme.md',
+        },
+      ],
+      selectedTextSnippets: [],
+      modelSupportsImage: false,
+      fitImageDataUrl,
+      readFileAsDataUrl,
+      fileLabel: 'File',
+      folderLabel: 'Folder',
+    });
+
+    expect(fitImageDataUrl).not.toHaveBeenCalled();
+    expect(readFileAsDataUrl).not.toHaveBeenCalled();
+    expect(result).toEqual({
+      success: true,
+      payload: {
+        finalPrompt: 'Analyze these\n\nFile: /workspace/readme.md',
+        stagedAttachments: [
+          {
+            stageId: 'stage-img-1',
+            name: 'wechat.png',
+            kind: StagedAttachmentKind.Image,
+            mimeType: DshImageMediaType.Png,
+            byteSize: 12 * 1024 * 1024,
+            previewDataUrl: 'data:image/jpeg;base64,dGh1bWI=',
+          },
+          {
+            stageId: 'stage-file-1',
+            name: 'dropped.csv',
+            kind: StagedAttachmentKind.File,
+            mimeType: 'text/csv',
+            byteSize: 256,
+          },
+        ],
+      },
+    });
   });
 });

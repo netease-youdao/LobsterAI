@@ -1,7 +1,7 @@
 import './assistantMessageMeta.css';
 
 import { ClockIcon, EllipsisHorizontalIcon } from '@heroicons/react/24/outline';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 import { stripAssistantImageDiagnostic } from '../../../shared/cowork/assistantImageDiagnostic';
@@ -332,7 +332,7 @@ export const getGoalCompletionLabel = (completedGoal?: CoworkGoal | null): strin
 
 // ── AssistantMessageItem ─────────────────────────────────────────────────────
 
-const AssistantMessageItem: React.FC<{
+const AssistantMessageItemImpl: React.FC<{
   message: CoworkMessage;
   resolveLocalFilePath?: (href: string, text: string) => string | null;
   mapDisplayText?: (value: string) => string;
@@ -348,6 +348,7 @@ const AssistantMessageItem: React.FC<{
   onConfirmPlan?: (messageId: string) => void;
   onAdjustPlan?: (messageId: string) => void;
   forceSearchExpanded?: boolean;
+  isStreaming?: boolean;
 }> = ({
   message,
   resolveLocalFilePath,
@@ -363,8 +364,11 @@ const AssistantMessageItem: React.FC<{
   onConfirmPlan,
   onAdjustPlan,
   forceSearchExpanded = false,
+  isStreaming = false,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
+  const messageRef = useRef(message);
+  messageRef.current = message;
   const [previewGallery, setPreviewGallery] = useState<ImagePreviewGalleryState | null>(null);
   const rawContent = mapDisplayText ? mapDisplayText(message.content) : message.content;
   const proposedPlan = parseProposedPlanBlock(stripAssistantImageDiagnostic(rawContent));
@@ -375,13 +379,13 @@ const AssistantMessageItem: React.FC<{
   const handleImageClick = useCallback((image: ImagePreviewSource, element?: HTMLImageElement) => {
     reportConversationMessageAction({
       actionType: 'open_message_image',
-      message,
+      message: messageRef.current,
       params: {
         messageRole: 'assistant',
       },
     });
     setPreviewGallery(collectMarkdownPreviewGallery(containerRef.current, element, image));
-  }, [message]);
+  }, []);
   useEffect(() => {
     if (!proposedPlan.didNormalizePlanText) return;
     window.electron?.log?.fromRenderer?.(
@@ -426,6 +430,7 @@ const AssistantMessageItem: React.FC<{
               className="prose dark:prose-invert max-w-none"
               resolveLocalFilePath={resolveLocalFilePath}
               forceExpanded={forceSearchExpanded}
+              isStreaming={isStreaming}
               onImageClick={handleImageClick}
             />
             {metaRow}
@@ -441,6 +446,7 @@ const AssistantMessageItem: React.FC<{
               onConfirmExecution={showPlanConfirmationActions ? () => onConfirmPlan?.(message.id) : undefined}
               onAdjustPlan={showPlanConfirmationActions ? () => onAdjustPlan?.(message.id) : undefined}
               forceExpanded={forceSearchExpanded}
+              isStreaming={isStreaming}
             />
           </div>
         )}
@@ -455,5 +461,8 @@ const AssistantMessageItem: React.FC<{
     </div>
   );
 };
+
+const AssistantMessageItem = memo(AssistantMessageItemImpl);
+AssistantMessageItem.displayName = 'AssistantMessageItem';
 
 export default AssistantMessageItem;

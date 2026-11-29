@@ -17,8 +17,10 @@ import { store as applicationStore } from '../../store';
 import coworkReducer from '../../store/slices/coworkSlice';
 import { type Model, ServerModelLoadStatus } from '../../store/slices/modelSlice';
 import type { Agent } from '../../types/agent';
-import { type CoworkSession, CoworkSessionStatusValue } from '../../types/cowork';
+import { type CoworkContextUsage, type CoworkSession, CoworkSessionStatusValue } from '../../types/cowork';
 import CoworkPromptInput from './CoworkPromptInput';
+import type { SessionTelemetryDensity } from './sessionTelemetry';
+import SessionTelemetryBar from './SessionTelemetryBar';
 
 vi.hoisted(() => {
   vi.stubGlobal('navigator', { platform: 'MacIntel' });
@@ -103,6 +105,7 @@ function renderPrompt(options: {
   showAgentSelector?: boolean;
   showReadOnlyContext?: boolean;
   readOnlyContextTrailingText?: string;
+  renderReadOnlyContextEnd?: (density: SessionTelemetryDensity) => React.ReactNode;
   narrow?: boolean;
   mediaSelection?: MediaSelection;
 } = {}) {
@@ -160,6 +163,7 @@ function renderPrompt(options: {
         showAgentSelector: options.showAgentSelector ?? !options.session,
         showReadOnlyContext: options.showReadOnlyContext ?? Boolean(options.session),
         readOnlyContextTrailingText: options.readOnlyContextTrailingText,
+        renderReadOnlyContextEnd: options.renderReadOnlyContextEnd,
         narrow: options.narrow ?? false,
         onSubmit: vi.fn(),
       }),
@@ -262,5 +266,47 @@ describe('CoworkPromptInput unified top-cap home layout', () => {
     });
     expect(html).toContain('mt-1 grid min-h-6');
     expect(html).toContain(`text-[11px] leading-4 text-muted opacity-85">${disclaimer}</span>`);
+  });
+
+  test('renders speed, cache hit, and context occupancy in the right slot of the read-only footer row', () => {
+    const disclaimer = i18nService.t('aiGeneratedDisclaimer');
+    const usage: CoworkContextUsage = {
+      sessionId: activeSession.id,
+      usedTokens: 24_000,
+      contextTokens: 200_000,
+      percent: 12,
+      tokenUsage: {
+        uncachedInputTokens: 2_000,
+        cacheReadTokens: 98_000,
+        cacheWriteTokens: 0,
+        outputTokens: 2_410,
+      },
+      sessionStats: {
+        turns: 2,
+        steps: 3,
+        llmMs: 12_000,
+        toolMs: 1_500,
+        ttftMs: 1_800,
+        ttftSteps: 3,
+        decodeMs: 10_000,
+        decodeTokens: 2_410,
+      },
+      status: 'normal',
+      updatedAt: 1,
+    };
+    const html = renderPrompt({
+      session: activeSession,
+      readOnlyContextTrailingText: disclaimer,
+      renderReadOnlyContextEnd: (density) => React.createElement(SessionTelemetryBar, {
+        sessionId: activeSession.id,
+        usage,
+        density,
+      }),
+    });
+    expect(html).toContain('data-session-telemetry-bar="true"');
+    expect(html).toContain('241 tok/s');
+    expect(html).toContain('缓存命中 98%');
+    expect(html).toContain('12%');
+    expect(html).toContain(disclaimer);
   });
 });

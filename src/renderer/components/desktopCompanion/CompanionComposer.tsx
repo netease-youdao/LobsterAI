@@ -209,6 +209,8 @@ export default function CompanionComposer() {
     selectedTextSnippets?: CoworkSelectedTextSnippet[],
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
     collaborationMode: CoworkCollaborationMode = CoworkCollaborationMode.Default,
+    _titleInput?: string,
+    stagedAttachments?: import('../../../shared/attachments/types').CoworkStagedAttachmentInput[],
   ): Promise<boolean> => {
     if (submittingRef.current) return false;
     submittingRef.current = true;
@@ -249,6 +251,7 @@ export default function CompanionComposer() {
         modelPresetId: start.selectedModel?.presetId,
         thinkingLevel: start.thinkingLevel,
         imageAttachments,
+        stagedAttachments,
         mediaSelection,
         mediaReferences,
         selectedTextSnippets,
