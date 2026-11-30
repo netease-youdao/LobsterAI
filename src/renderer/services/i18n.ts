@@ -3248,6 +3248,13 @@ const translations: Record<LanguageType, Record<string, string>> = {
     folderDriveRootNotAllowed:
       '不支持使用磁盘根目录作为工作目录，请选择一个子文件夹（例如 D:\\Projects）。',
     coworkOpenFolder: '打开文件夹',
+    coworkSessionContextTitle: '会话上下文',
+    coworkSessionContextAgentSection: 'Agent',
+    coworkSessionContextCopyPath: '复制路径',
+    coworkSessionContextOpenFiles: '查看工作区文件',
+    coworkSessionContextPerformanceSection: '会话性能',
+    coworkSessionContextPinPerformance: '显示悬浮性能条',
+    coworkSessionContextUnpinPerformance: '隐藏悬浮性能条',
     coworkSessionStillRunning: '当前任务仍在运行，请等待完成后继续。',
     coworkImageAttachmentTooLarge: '单张图片 {name} 大小超过 {limit}，请压缩后再发送。',
     coworkImageAttachmentPreviewFailed: '无法生成图片 {name} 的预览，请压缩后再发送。',
@@ -9072,6 +9079,13 @@ const translations: Record<LanguageType, Record<string, string>> = {
     folderDriveRootNotAllowed:
       'Drive root directories are not supported as working directories. Please select a subfolder (e.g. D:\\Projects).',
     coworkOpenFolder: 'Open folder',
+    coworkSessionContextTitle: 'Session context',
+    coworkSessionContextAgentSection: 'Agent',
+    coworkSessionContextCopyPath: 'Copy path',
+    coworkSessionContextOpenFiles: 'View workspace files',
+    coworkSessionContextPerformanceSection: 'Performance',
+    coworkSessionContextPinPerformance: 'Show floating performance pill',
+    coworkSessionContextUnpinPerformance: 'Hide floating performance pill',
     coworkSessionStillRunning: 'The current task is still running. Please wait for it to finish.',
     coworkImageAttachmentTooLarge:
       'Image {name} is larger than {limit}. Compress it before sending.',
