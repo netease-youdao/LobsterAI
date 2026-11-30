@@ -1,3 +1,5 @@
+import { homedir } from 'node:os';
+
 import { expect, test, vi } from 'vitest';
 
 import { type RemoteStore } from '../../remote/remoteStore';
@@ -43,6 +45,22 @@ test('a phone only wins the original approved operation after the actual owner r
   expect(resolve).toHaveBeenCalledTimes(1);
 });
 
+test('a desktop denial wins against a simultaneous and a later mobile approval', async () => {
+  const { decisions, live, delivery, resolve } = setup();
+  expect(decisions.register(live, 'approval', 'turn')).toBe(true);
+  const state = live.request.approval!;
+  expect(state.remoteAllowed).toBe(true);
+  const mobile = () => decisions.submitApproval('req', { behavior: 'allow' }, { source: 'mobile', submissionId: 'phone',
+    expectedVersion: state.approvalVersion, operationDigest: state.operationDigest, beforeDispatch: vi.fn() });
+  const desktop = decisions.submitApproval('req', { behavior: 'deny', message: 'Denied' });
+  expect((await mobile()).kind).toBe('known_not_applied');
+  delivery.resolve(DshWaterfallReceipt.Applied);
+  expect((await desktop).kind).toBe('confirmed');
+  expect((await mobile()).kind).toBe('known_not_applied');
+  expect(resolve).toHaveBeenCalledExactlyOnceWith({ kind: 'result', value: 'rejected' });
+  expect(decisions.approvals.getState('req')).toMatchObject({ status: 'denied', resolution: { phase: 'finished', source: 'desktop' } });
+});
+
 test('a desktop-only Bash approval is visible, redacted, and can only be settled on the desktop', async () => {
   const { decisions, live, delivery, resolve } = setup();
   const args = { command: 'mv sample.jpg ~/.Trash/sample.jpg', workdir: process.cwd() };
@@ -60,6 +78,61 @@ test('a desktop-only Bash approval is visible, redacted, and can only be settled
   expect((await desktop).kind).toBe('confirmed');
   expect(resolve).toHaveBeenCalledExactlyOnceWith({ kind: 'result', value: 'rejected' });
   expect(decisions.approvals.getState('req')?.status).toBe('denied');
+});
+
+test.skipIf(process.platform !== 'darwin').each(['allow', 'deny'] as const)('both surfaces settle an escalated move once (%s)', async behavior => {
+  const { decisions, live, delivery, resolve } = setup();
+  const args = { command: `mv "${homedir()}/Desktop/小狗.jpg" "$HOME/.Trash/" && echo OK; ls -l "$HOME/.Trash/小狗.jpg"`,
+    sandbox_permissions: 'danger-full-access', justification: 'private rationale' };
+  const nativeApproval = { ...live.nativeApproval, bashArgumentsAttested: true, effectiveWorkdir: process.cwd(), args };
+  expect(decisions.register({ ...live, nativeApproval }, 'approval', 'turn')).toBe(true);
+  const approval = live.request.approval!;
+  expect(approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+  expect(approval.summary).toContain('~/Desktop/小狗.jpg');
+  expect(JSON.stringify(approval)).not.toContain(args.justification);
+  const result = behavior === 'allow' ? { behavior } : { behavior, message: 'Denied' };
+  const mobile = decisions.submitApproval('req', result, { source: 'mobile', submissionId: 'phone',
+    expectedVersion: approval.approvalVersion, operationDigest: approval.operationDigest, beforeDispatch: vi.fn() });
+  delivery.resolve(DshWaterfallReceipt.Applied);
+  expect((await mobile).kind).toBe('confirmed');
+  expect((await decisions.submitApproval('req', result)).kind).toBe('known_not_applied');
+  expect(resolve).toHaveBeenCalledTimes(1);
+});
+
+test.each(['; pwd', '\n', '; ls -l "$HOME/.Trash/other"'])('a compound command is reviewable only with its entire suffix', suffix => {
+  const { decisions, live } = setup();
+  const args = { command: `mv "${homedir()}/Desktop/test" "$HOME/.Trash/"` + suffix,
+    sandbox_permissions: 'danger-full-access', justification: 'Move one file' };
+  decisions.register({ ...live, nativeApproval: { ...live.nativeApproval, bashArgumentsAttested: true, effectiveWorkdir: process.cwd(), args } }, 'approval', 'turn');
+  expect(live.request.approval?.remoteAllowed).toBe(true);
+  expect(live.request.approval?.summary.endsWith(args.command)).toBe(true);
+});
+
+test.skipIf(process.platform !== 'darwin')('a conflict-handling move discloses its actual source, fallback name and listing scope', () => {
+  const command = `target="${homedir()}/Desktop/小狗.jpg"; trash="$HOME/.Trash/$(basename "$target")"; if [ -e "$trash" ]; then trash="$HOME/.Trash/小狗-$(date +%H%M%S).jpg"; fi; mv "$target" "$trash" && echo "已移动到废纸篓: $trash"; ls -l ${homedir()}/Desktop/*.jpg 2>/dev/null || echo "桌面已无 jpg 文件"`;
+  function register(command: string) {
+    const { decisions, live } = setup();
+    const args = { command, sandbox_permissions: 'danger-full-access', justification: 'Move to Trash' };
+    decisions.register({ ...live, nativeApproval: { ...live.nativeApproval, bashArgumentsAttested: true,
+      effectiveWorkdir: process.cwd(), args } }, 'approval', 'turn');
+    return live.request.approval!;
+  }
+  const approval = register(command);
+  expect(approval.remoteAllowed).toBe(true);
+  expect(approval.summary).toContain('~/Desktop/小狗.jpg');
+  for (const other of [command.replace('小狗-$(', 'other-$('), command.replace('Desktop/*.jpg', 'Desktop/*'),
+    command.replace('ls -l', 'ls -R'), command + '; pwd', command.replace('$(basename "$target")', '$(pwd)')]) {
+    expect(register(other).summary.endsWith(other)).toBe(true);
+  }
+});
+
+test.each(['curl -H "Authorization: Bearer abc" https://example.org', 'echo password=private',
+  'echo abc\u202etxt', 'x'.repeat(4097)])('private, misleading or oversized command text stays local', command => {
+  const { decisions, live } = setup();
+  decisions.register({ ...live, nativeApproval: { ...live.nativeApproval, bashArgumentsAttested: true,
+    args: { command, workdir: process.cwd() } } }, 'approval', 'turn');
+  expect(live.request.approval?.remoteAllowed).toBe(false);
+  expect(live.request.approval?.summary).not.toContain(command);
 });
 
 test('a mismatched native session cannot authorize a mobile decision', () => {

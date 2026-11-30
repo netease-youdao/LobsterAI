@@ -98,6 +98,18 @@ export class RemoteStore {
   private taskProjectionEligibility: ((id: string) => boolean) | null = null;
   private projectionCandidateOffset = 0;
   private projectionPriorityIds: string[] = [];
+  private readonly recentDecisions = new Map<string, number>();
+  recentDecisionSessionIds(): string[] {
+    const now = Date.now();
+    for (const [id, until] of this.recentDecisions) if (until <= now) this.recentDecisions.delete(id);
+    return [...this.recentDecisions.keys()];
+  }
+  private prioritizeDecision(id: string): void {
+    this.recentDecisions.delete(id);
+    this.recentDecisions.set(id, Date.now() + 60_000);
+    if (this.recentDecisions.size > 16) this.recentDecisions.delete(this.recentDecisions.keys().next().value!);
+    this.projectionCandidateOffset = 0;
+  }
   private readonly projectionFaultEpochs = new WeakMap<ProjectionWork, string | null>();
   setControlAdmission(check: () => boolean): void { this.controlAdmission = check; }
   areControlsAdmitted(): boolean { try { return this.controlAdmission?.() ?? true; } catch { return false; } }
@@ -474,7 +486,8 @@ export class RemoteStore {
   nextProjectionWork(): ProjectionWork | null {
     if (!this.questionEvidenceHealthy()) return null;
     if (!this.enabledOwner || !this.options.deferredProjection || this.securityRecoveryRequired) return null;
-    const priority = this.projectionPriorityIds.length ? 'CASE WHEN d.session_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END,' : '';
+    const preferred = this.projectionPriorityIds.length ? this.projectionPriorityIds : this.recentDecisionSessionIds();
+    const priority = preferred.length ? 'CASE WHEN d.session_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END,' : '';
     const query = this.db.prepare(`SELECT d.session_id FROM (
       SELECT session_id FROM remote_dirty UNION SELECT session_id FROM remote_projection_publications
     ) d JOIN cowork_session_ownership o ON o.session_id=d.session_id
@@ -486,7 +499,7 @@ export class RemoteStore {
       ORDER BY ${priority}
         r.dirty_at,d.session_id LIMIT 50 OFFSET ?`);
     const readCandidates = (): Array<{ session_id: string }> => query.all(this.enabledOwner!.userId, this.enabledOwner!.scopeKey,
-      Date.now(), Date.now(), ...(priority ? [JSON.stringify(this.projectionPriorityIds)] : []), this.projectionCandidateOffset) as Array<{ session_id: string }>;
+      Date.now(), Date.now(), ...(priority ? [JSON.stringify(preferred)] : []), this.projectionCandidateOffset) as Array<{ session_id: string }>;
     let candidates = readCandidates();
     if (!candidates.length && this.projectionCandidateOffset > 0) {
       this.projectionCandidateOffset = 0;
@@ -530,7 +543,7 @@ export class RemoteStore {
         this.projectionFaultEpochs.set(work, projectionFault(this.db, id)?.epoch ?? null);
         // Rotate after service: a continuously dirty old task must not monopolize
         // the single projection worker. Explicit quit priority keeps its existing order.
-        this.projectionCandidateOffset = this.projectionPriorityIds.length ? 0 : this.projectionCandidateOffset + skipped + 1;
+        this.projectionCandidateOffset = preferred.includes(id) ? 0 : this.projectionCandidateOffset + skipped + 1;
         return work;
       } catch (error) {
         if (typeof (error as { code?: unknown })?.code === 'string' && /^SQLITE_(?:CORRUPT|NOTADB|FULL|IOERR)/u.test(String((error as { code: string }).code))) throw error;
@@ -776,6 +789,7 @@ export class RemoteStore {
       const previous = this.get<RemoteQuestionState>(key);
       if (previous && (BigInt(previous.questionVersion) >= BigInt(question.questionVersion)
         || previous.status !== 'pending' && question.status === 'pending')) return;
+      this.prioritizeDecision(sessionId);
       this.put(key, question);
       if (!previous || previous.status !== question.status || previous.remoteAllowed !== question.remoteAllowed
         || previous.resolution.phase !== question.resolution.phase) this.bumpControl(sessionId);
@@ -791,6 +805,7 @@ export class RemoteStore {
       const previous = this.get<any>(key);
       if (previous && (BigInt(previous.approvalVersion) >= BigInt(approval.approvalVersion))) return;
       if (previous && previous.status !== 'pending' && approval.status === 'pending') return;
+      this.prioritizeDecision(sessionId);
       this.put(key, approval);
       const controlChanged = !previous || ['status', 'remoteAllowed', 'requiresLocalAction'].some(field => previous[field] !== approval[field])
         || previous.resolution?.phase !== approval.resolution?.phase;
@@ -802,6 +817,7 @@ export class RemoteStore {
   updateLocalApprovalBlocker(sessionId: string, requestId: string, runId: string | null, pending: boolean): void {
     this.transaction(() => {
       const key = `localApprovalBlocker:${sessionId}:${requestId}`;
+      this.prioritizeDecision(sessionId);
       if (pending) this.put(key, { runId, status: 'pending', requiresLocalAction: true });
       else this.remove(key);
       this.refreshApprovalRunState(sessionId);

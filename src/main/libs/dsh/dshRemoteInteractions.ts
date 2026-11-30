@@ -1,13 +1,17 @@
 import { createHash } from 'node:crypto';
+import { homedir } from 'node:os';
 import path from 'node:path';
 
+import { analyzeCommandDanger,CommandDangerReason } from '../../../common/commandDanger';
 import type { ApprovalDecisionOptions, ApprovalReconcileOptions, DualApprovalConfiguration } from '../../../shared/cowork/approval';
 import { DshOpsAction } from '../../../shared/dshEngine/hostConstants';
 import type { RemoteOwner } from '../../../shared/remote/constants';
 import { parseRemoteQuestionItems, type QuestionAnswers, type QuestionDecisionOptions, type QuestionStatus } from '../../../shared/remote/questions';
+import { t } from '../../i18n';
 import { sameOwner } from '../../remote/canonical';
 import { type QuestionRegistration, RemoteQuestionService } from '../../remote/remoteQuestionService';
 import type { RemoteStore } from '../../remote/remoteStore';
+import { hasUnmaskedReplyText } from '../../remote/remoteTextRedaction';
 import { ApprovalDecisionService } from '../agentEngine/approvalDecisionService';
 import type { DshAdapterSessionRecord } from '../agentEngine/dshRuntimeAdapter';
 import { describeExecApproval } from '../agentEngine/openclawApprovalAdapters';
@@ -34,6 +38,87 @@ type Deps = {
 };
 const QUESTION_TTL_MS = 15 * 60_000;
 const receiptKey = (id: string) => `dshDecisionReceipt:${id}`;
+const argumentsDigest = (context: DshApprovalCallContext) =>
+  createHash('sha256').update(JSON.stringify([context.toolName, context.args, context.effectiveWorkdir])).digest('hex');
+
+// Accept literal file operands and the shell's home shorthand, without evaluating a shell.
+function homeOperand(word: string): string | undefined {
+  const quoted = word.startsWith('"') || word.startsWith("'");
+  if (quoted && word.at(-1) !== word[0]) return;
+  const value = quoted ? word.slice(1, -1) : word;
+  const home = homedir() + '/';
+  let relative: string;
+  if (value.startsWith(home)) relative = value.slice(home.length);
+  else if (word[0] !== "'" && value.startsWith('$HOME/')) relative = value.slice(6);
+  else if (!quoted && value.startsWith('~/')) relative = value.slice(2);
+  else return;
+  if (!relative || !/^[\p{L}\p{N} ._/-]+$/u.test(relative) || (!quoted && relative.includes(' '))
+    || relative.split('/').some(part => part === '.' || part === '..') || relative.includes('//')) return;
+  return relative;
+}
+
+const operand = `("[^"]+"|'[^']+'|[^ "';&]+)`;
+const moveToTrash = new RegExp(
+  `^(?:/bin/)?mv +(?:-- +)?${operand} +${operand}`
+    + `(?: *&& *echo +OK)?(?: *(?:;|&&) *(?:/bin/)?ls +-l +${operand})? *$`, 'u');
+
+// A conflict-handling move assigns two variables, optionally appends a timestamp,
+// then lists matching siblings. Parse only these operations, including the output commands.
+function describeTimestampedTrashMove(command: string) {
+  const assignment = /^target=("[^"]+"); */u.exec(command);
+  const source = assignment && homeOperand(assignment[1]);
+  if (!source || path.dirname(source) !== 'Desktop') return;
+  const { name, ext } = path.parse(source);
+  if (!name || !/^\.[A-Za-z0-9]+$/u.test(ext)) return;
+  const move = 'trash="$HOME/.Trash/$(basename "$target")"; if [ -e "$trash" ]; then '
+    + 'trash="$HOME/.Trash/' + name + '-$(date +%H%M%S)' + ext + '"; fi; mv "$target" "$trash"';
+  const body = command.slice(assignment[0].length);
+  if (!body.startsWith(move)) return;
+  const tail = body.slice(move.length);
+  const reports = /^ *&& *echo +"[\p{L}\p{N} :：._-]*\$trash"; *ls +-l +(\S+) +2>\/dev\/null *\|\| *echo +"[\p{L}\p{N} .:：_-]+" *$/u.exec(tail);
+  if (!reports || reports[1] !== homedir() + '/Desktop/*' + ext) return;
+  return { title: t('remoteDecisionTrashTitle'), summary: t('remoteDecisionTrashTimestampSummary', {
+    source: '~/' + source, extension: ext,
+  }), remoteSafe: true };
+}
+
+// Publish the entire effect as a structured summary. Unrecognized shell operations
+// retain the desktop prompt, which can display their full private arguments.
+function describeTrashEscalation(args: Record<string, unknown>) {
+  if (process.platform !== 'darwin' || args.sandbox_permissions !== 'danger-full-access'
+    || typeof args.justification !== 'string' || typeof args.command !== 'string' || args.command.length > 2048
+    || Object.keys(args).some(key => !['command', 'workdir', 'description', 'timeoutMs', 'sandbox_permissions', 'justification'].includes(key))) return;
+  const command = args.command;
+  if (/[\u0000-\u001f\u007f]/u.test(command)) return;
+  const match = moveToTrash.exec(command);
+  if (!match) return describeTimestampedTrashMove(command);
+  const source = homeOperand(match[1]);
+  const destination = homeOperand(match[2]);
+  if (!source || source.endsWith('/') || source === '.Trash' || source.startsWith('.Trash/')) return;
+  const target = '.Trash/' + path.basename(source);
+  if (destination !== '.Trash/' && destination !== '.Trash' && destination !== target) return;
+  if (match[3] && homeOperand(match[3]) !== target) return;
+  return { title: t('remoteDecisionTrashTitle'), summary: t('remoteDecisionTrashSummary', { source: '~/' + source }), remoteSafe: true };
+}
+
+// A native Bash request can be reviewed verbatim even when it has no compact
+// operation description. Never present a truncated or redacted script as actionable.
+function describeNativeScript(args: Record<string, unknown>, cwd: string) {
+  const command = args.command;
+  const escalated = args.sandbox_permissions === 'danger-full-access';
+  if (typeof command !== 'string' || !command.trim() || command.length > 4096
+    || Object.keys(args).some(key => !['command', 'description', 'timeoutMs', 'workdir', 'sandbox_permissions', 'justification'].includes(key))
+    || (args.sandbox_permissions !== undefined && !escalated)) return;
+  const display = [cwd, command].join('\n');
+  if (/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/u.test(display)
+    || hasUnmaskedReplyText(display)
+    || /(?:password|passwd|secret|credential|api[_-]?key|access[_-]?token|authorization|cookie|bearer|private[ _-]key|:\/\/[^/\s]+@)/iu.test(display)) return;
+  const danger = analyzeCommandDanger(command);
+  const deletion = danger.reason === CommandDangerReason.FileDelete || danger.reason === CommandDangerReason.RecursiveDelete;
+  const title = t(deletion ? 'remoteDecisionDeleteScriptTitle' : 'remoteDecisionScriptTitle');
+  const summary = [t(escalated ? 'remoteDecisionEscalatedScript' : 'remoteDecisionRunScript'), cwd, '', command].join('\n');
+  return Buffer.byteLength(summary) <= 4096 ? { title, summary, remoteSafe: true } : undefined;
+}
 
 export class DshRemoteInteractions {
   readonly questions: RemoteQuestionService;
@@ -59,7 +144,8 @@ export class DshRemoteInteractions {
       },
       isPolicyCurrent: registration => {
         const pending = this.live.get(registration.pending.requestId);
-        return !!pending && this.describe(pending).remoteSafe;
+        return !!pending?.nativeApproval && this.describe(pending).remoteSafe
+          && argumentsDigest(pending.nativeApproval) === registration.rawRequest.argumentsDigest;
       },
       emitState: (id, state) => deps.emit('permissionState', id, state),
       emitResolved: (id, requestId) => deps.emit('permissionResolved', id, requestId),
@@ -83,10 +169,18 @@ export class DshRemoteInteractions {
     const workdir = args?.workdir === undefined ? native?.effectiveWorkdir : args.workdir;
     const trusted = native?.toolName === 'bash' && item.request.toolName === native.toolName
       && native.nativeSessionId === item.event.agentId && native.coworkSessionId === item.sessionId
-      && args && typeof args.command === 'string' && Object.keys(args).every(key => ['command', 'workdir', 'description', 'timeoutMs'].includes(key))
+      && args && typeof args.command === 'string'
       && typeof workdir === 'string' && path.isAbsolute(workdir);
-    return describeExecApproval({ command: trusted ? String(args.command) : undefined, cwd: trusted ? workdir : null },
+    if (trusted && native.bashArgumentsAttested && session && path.resolve(workdir) === path.resolve(session.cwd)) {
+      const trash = describeTrashEscalation(args);
+      if (trash) return trash;
+    }
+    const basic = trusted && Object.keys(args).every(key => ['command', 'workdir', 'description', 'timeoutMs'].includes(key));
+    const description = describeExecApproval({ command: basic ? String(args.command) : undefined, cwd: basic ? workdir : null },
       session ? { cwd: session.cwd, name: path.basename(session.cwd) } : null, trusted ? native.workspaceDeletion : undefined);
+    if (description.remoteSafe || !trusted || !native.bashArgumentsAttested || !session
+      || path.resolve(workdir) !== path.resolve(session.cwd)) return description;
+    return describeNativeScript(args, workdir) ?? description;
   }
 
   register(item: LiveDecision, kind: 'approval' | 'user-questions', rootRequestId: string | undefined): boolean {
@@ -107,8 +201,13 @@ export class DshRemoteInteractions {
         pending: { requestId: request.requestId, sessionId, kind: 'exec', allowedDecisions: ['allow-once', 'deny'] },
         // The bound description is the complete validated operation; local raw args can contain credentials.
         permission: { ...request, toolInput: {} }, description,
-        rawRequest: item.nativeApproval?.workspaceDeletion
-          ? { ...operation, deletionFingerprint: item.nativeApproval.workspaceDeletion.fingerprint } : operation,
+        rawRequest: {
+          ...operation,
+          ...(description.remoteSafe && item.nativeApproval ? {
+            argumentsDigest: argumentsDigest(item.nativeApproval),
+          } : {}),
+          ...(item.nativeApproval?.workspaceDeletion ? { deletionFingerprint: item.nativeApproval.workspaceDeletion.fingerprint } : {}),
+        },
         createdAtMs: now, expiresAtMs: now + QUESTION_TTL_MS,
       });
       if (!state) return false;

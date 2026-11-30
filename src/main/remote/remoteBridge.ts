@@ -2000,7 +2000,7 @@ export class RemoteBridge {
       this.projectionWork = work;
     }
     const rows = remotePerformance.sync(RemotePerformanceStage.HistoryPrepare, () => this.shuttingDown ? this.quittingSyncRows(context)
-      : stepwise ? this.prioritizeExpiringImports(this.taskSync.candidates(context)) : this.deps.store.sessions(context.owner));
+      : stepwise ? this.prioritizeExpiringImports(this.taskSync.candidates(context, 50, this.deps.store.recentDecisionSessionIds())) : this.deps.store.sessions(context.owner));
     let cursor = 0, sharedFailure = false;
     const worker = async (): Promise<void> => {
       while (cursor < rows.length && current() && !sharedFailure && (!stepwise || Date.now() >= this.historyRetryAt)) {

@@ -1,10 +1,30 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
 import path from 'node:path';
 
 // Only literal rm operands: approval of a displayed path must never approve shell expansion.
 export function workspaceDeletion(command, workdir) {
   if (typeof command !== 'string' || command.length > 4096 || !path.isAbsolute(workdir ?? '')) return;
+  // A single named desktop file may also be followed by a status message and
+  // an existence check of that exact path. Never treat the shell tail as another operand.
+  const external = /^(?:\/bin\/)?rm +(?:-v +)?(?:-- +)?("[^"]+"|'[^']+'|[^ "';&]+)(?: +&& +echo +"[\p{L}\p{N} .:_-]+" +&& +(?:\/bin\/)?ls +\1 +2>&1)?$/u.exec(command);
+  if (external && process.platform === 'darwin' && !/[\r\n]/u.test(command)) {
+    const word = external[1];
+    const file = /^["']/u.test(word) ? word.slice(1, -1) : word;
+    const desktop = path.join(homedir(), 'Desktop');
+    if (path.dirname(file) === desktop && path.join(desktop, path.basename(file)) === file
+      && /^[\p{L}\p{N}_. -]+$/u.test(path.basename(file)) && !['.', '..'].includes(path.basename(file))) {
+      try {
+        const stat = lstatSync(file, { bigint: true });
+        if (realpathSync(desktop) !== desktop || !stat.isFile()) return;
+        const parent = lstatSync(desktop, { bigint: true });
+        const fingerprint = createHash('sha256').update(JSON.stringify([command, workdir, parent.dev, parent.ino,
+          stat.dev, stat.ino, stat.birthtimeNs, stat.mode].map(String))).digest('hex');
+        return { targets: [file], recursive: false, fingerprint };
+      } catch { return; }
+    }
+  }
   const parts = command.split(/ +/u).filter(Boolean);
   if (!['rm', '/bin/rm'].includes(parts.shift())) return;
   const targets = [];

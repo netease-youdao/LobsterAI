@@ -340,14 +340,14 @@ export class RemoteTaskSyncState {
       admitted ? undefined : SyncTelemetry.Reason.Guard);
     return admitted;
   }
-  candidates(context: TaskSyncContext, limit = 50): SyncRow[] {
-    return this.pendingCandidates(context, limit, false);
+  candidates(context: TaskSyncContext, limit = 50, preferred: string[] = []): SyncRow[] {
+    return this.pendingCandidates(context, limit, false, preferred);
   }
   /** A future deadline uses the same pending/admission scope without granting early eligibility. */
   nextRetryAt(context: TaskSyncContext): number | null {
     return this.pendingCandidates(context, 1, true)[0]?.retry_at ?? null;
   }
-  private pendingCandidates(context: TaskSyncContext, limit: number, future: boolean): Array<SyncRow & { retry_at: number }> {
+  private pendingCandidates(context: TaskSyncContext, limit: number, future: boolean, preferred: string[] = []): Array<SyncRow & { retry_at: number }> {
     const admissionTables = this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('remote_sync_session_admissions','remote_sync_admission_evidence','remote_sync_targets')").all();
     const needsAdmission = admissionTables.length === 3 ? `OR EXISTS(SELECT 1 FROM remote_sync_session_admissions a
       JOIN remote_sync_targets target ON target.target_id=a.target_id AND target.owner_user_id=o.owner_user_id AND target.owner_scope_key=o.owner_scope_key
@@ -377,8 +377,8 @@ export class RemoteTaskSyncState {
         AND (s.needs_snapshot=1 OR s.source_seq>s.ack_seq OR EXISTS(SELECT 1 FROM remote_dirty d WHERE d.session_id=s.local_id)
           OR EXISTS(SELECT 1 FROM remote_state x WHERE x.key='import:'||s.local_id OR x.key='syncFailure:'||s.local_id)
           OR t.phase='reconciling' ${needsAdmission})
-      ORDER BY ${future ? `${deadline},t.local_session_id` : 'COALESCE(t.last_served_at,0),COALESCE(r.dirty_at,0),s.local_id'} LIMIT ?`)
-      .all(context.target, context.deviceId, context.owner.userId, context.owner.scopeKey, this.now(), future ? NEVER : this.now(), ...admissionArgs, Math.max(1, Math.min(50, Number.isFinite(limit) ? Math.floor(limit) : 50))) as Array<SyncRow & { retry_at: number }>;
+      ORDER BY ${preferred.length ? 'CASE WHEN s.local_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END,' : ''} ${future ? `${deadline},t.local_session_id` : 'COALESCE(t.last_served_at,0),COALESCE(r.dirty_at,0),s.local_id'} LIMIT ?`)
+      .all(context.target, context.deviceId, context.owner.userId, context.owner.scopeKey, this.now(), future ? NEVER : this.now(), ...admissionArgs, ...(preferred.length ? [JSON.stringify(preferred)] : []), Math.max(1, Math.min(50, Number.isFinite(limit) ? Math.floor(limit) : 50))) as Array<SyncRow & { retry_at: number }>;
   }
   health(context: TaskSyncContext, admitted: (sessionId: string) => boolean = () => true,
     visible: (sessionId: string) => boolean = () => true): TaskSyncHealth {

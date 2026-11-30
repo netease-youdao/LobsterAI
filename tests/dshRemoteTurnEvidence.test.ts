@@ -245,3 +245,35 @@ test('a user-invoked skill must have both the native producer receipt and its or
   }
   expect(inspectRemoteTurn([...prefix, marker('a'), entry, end(5, 1)], 0, 'a').status).toBe('succeeded');
 });
+
+test('an authenticated status-only idle job receipt can precede a new mobile approval', () => {
+  const jobId = 'bash-1234567890abcdef';
+  const summary = 'Background job settled: ' + jobId;
+  const notice = { id: 'notice', role: 'user', source: { kind: 'tool-jobs', form: 'notice', summary },
+    content: [{ type: 'text', text: summary }] };
+  const proof = { ...row(0, 'plugin:lobsterai/quiet-job-receipt', { id: notice.id, jobId }), ignorable: true };
+  const ownership = (attested: boolean, text: string) => {
+    const message = { ...notice, content: [{ type: 'text', text }] };
+    const events = [...attested ? [proof] : [], inbox(1, [message, input('mobile')]), start(2, 1), inbox(3, [], 2),
+      row(4, 'user/message', message), row(5, 'user/message', input('mobile')), row(6, 'tool/call', { name: 'bash', callId: 'call' })];
+    return inspectRemoteTurn(events, 0, 'mobile', undefined, { toolName: 'bash', callId: 'call' }).interactionOwned;
+  };
+  expect(ownership(true, summary)).toBe(true);
+  expect(ownership(false, summary)).toBe(false);
+  expect(ownership(true, summary + ' with job output')).toBe(false);
+});
+
+test('keep normal job output unless this job belonged to the last user-aborted turn', () => {
+  const { isAbandonedShellJob } = require('../scripts/dsh-patches/0.2.2-rc.5/09-attest-quiet-job-receipt.cjs');
+  const registered = row(1, 'job/registered', { jobId: 'our-job' });
+  const aborted = row(2, 'turn/end', { reason: { kind: 'aborted', reason: { kind: 'user' } } });
+  const normal = row(2, 'turn/end', { reason: { kind: 'completed' } });
+  const nextTurn = row(3, 'turn/start', {});
+  const abandoned = (events: ReturnType<typeof row>[], id = 'our-job') =>
+    isAbandonedShellJob({ seq: events.length, inheritedEventCount: 0, snapshotEvents: () => events }, id);
+  expect(abandoned([registered, aborted])).toBe(true);
+  expect(abandoned([registered, normal])).toBe(false);
+  expect(abandoned([registered, aborted], 'another-job')).toBe(false);
+  expect(abandoned([registered, aborted, nextTurn])).toBe(false);
+  expect(abandoned([registered, normal, nextTurn, aborted])).toBe(false);
+});

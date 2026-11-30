@@ -127,6 +127,8 @@ export function apply(ctx) {
         effectiveWorkdir = await tool?.[bashWorkdirProof]?.(exec);
       } catch { /* Without proof, the desktop retains the approval. */ }
     }
+    const bashArgumentsAttested = remote && exec.name === 'bash'
+      && ctx.tools.executable?.(exec.name, exec.agent, exec.toolSet)?.[Symbol.for('lobsterai.bashEscalationArguments.v1')]?.(exec) === true;
     const workdir = exec.arguments?.workdir ?? effectiveWorkdir;
     const deletion = remote && exec.name === 'bash' && typeof workdir === 'string'
       ? workspaceDeletion(exec.arguments.command, workdir) : undefined;
@@ -138,6 +140,7 @@ export function apply(ctx) {
         toolName: exec.name,
         ...(deletion ? { workspaceDeletion: deletion } : {}),
         ...(effectiveWorkdir ? { effectiveWorkdir } : {}),
+        ...(bashArgumentsAttested ? { bashArgumentsAttested } : {}),
         ...(remote ? { remoteRequestId: bound.remoteRequestId } : {}),
         args: exec.arguments,
         callId: exec.callId,

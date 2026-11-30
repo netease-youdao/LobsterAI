@@ -9,7 +9,10 @@ import { afterEach, describe, expect, test } from 'vitest';
 
 import { DshOpsAction, DshPermissionPreset, DshSearchPolicy } from '../../../shared/dshEngine/hostConstants';
 import { userContextWindowSelection } from '../../../shared/providers/modelContextWindow';
+import type { RemoteStore } from '../../remote/remoteStore';
 import { DshHostManager } from './dshHostManager';
+import { DshRemoteInteractions } from './dshRemoteInteractions';
+import type { DshRemoteTurnEvidence } from './dshRemoteTurnEvidence';
 import { type DshWaterfallEvent, type DshWaterfallOutcome, DshWaterfallReceipt } from './dshTypertClient';
 
 const ROOT_DIR = process.cwd();
@@ -516,6 +519,88 @@ test.skipIf(!HAS_DSH_RUNTIME).each([
     }
   } finally { await manager.stop(); }
 }, 65_000);
+
+test.skipIf(!HAS_DSH_RUNTIME || process.platform !== 'darwin').each(['direct', 'timestamped', 'permanent', 'trash-cli'])('a native %s deletion exposes its bound Bash operation and honours denial', async variant => {
+  const temp = createTempDir('lobsterai-dsh-escalation-');
+  const source = path.join(os.homedir(), 'Desktop', path.basename(temp) + '.jpg');
+  const { name } = path.parse(source);
+  let command = variant === 'timestamped'
+    ? `target="${source}"; trash="$HOME/.Trash/$(basename "$target")"; if [ -e "$trash" ]; then trash="$HOME/.Trash/${name}-$(date +%H%M%S).jpg"; fi; mv "$target" "$trash" && echo "已移动到废纸篓: $trash"; ls -l ${os.homedir()}/Desktop/*.jpg 2>/dev/null || echo "桌面已无 jpg 文件"`
+    : `mv "${source}" "$HOME/.Trash/" && echo OK; ls -l "$HOME/.Trash/${path.basename(source)}"`;
+  if (variant === 'permanent') {
+    fs.writeFileSync(source, 'disposable approval fixture', { flag: 'wx' });
+    command = `rm -v ${source} && echo "已删除" && ls ${source} 2>&1`;
+  }
+  if (variant === 'trash-cli') command = `trash ${source} && echo "moved to trash" && ls -l ${source} 2>&1`;
+  const origin = (await startServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body: CapturedLlmRequest = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (!body.tools?.length || body.messages.at(-1)?.role === 'tool') return sendSseChunks(res, makeFinalTextSse('Done'));
+      sendSseChunks(res, makeToolCallSse('trash-call', 'bash', {
+        command, description: 'Delete the sample', ...(variant === 'permanent' || variant === 'trash-cli' ? {} : { sandbox_permissions: 'danger-full-access', justification: 'Outside workspace' }),
+      }));
+    });
+  })).origin;
+  const manager = new DshHostManager({ userDataDir: temp, skillsDir: temp, runtimeDir: RUNTIME_DIR,
+    hostBundleDir: HOST_BUNDLE_DIR, executablePath: process.execPath, skipElectronRunAsNode: true, bootTimeoutMs: 45_000 });
+  manager.setRemoteToolGuard(() => {});
+  manager.setApprovalEvaluator(() => variant === 'permanent' || variant === 'trash-cli' ? { kind: 'ask', reason: 'Confirm deletion' } : { kind: 'allow' });
+  try {
+    await manager.start();
+    const client = manager.getClient();
+    await manager.syncProviders({ providers: [{ id: 'mock-openai', displayName: 'Mock OpenAI', api: 'openai-completions',
+      baseURL: origin + '/v1', apiKey: 'mock-key', models: [{ id: 'mock-gpt', name: 'Mock', contextWindow: 64000, maxTokens: 4096 }] }] });
+    const { sessionId } = await client.createSession({ cwd: temp, agentPreset: 'lobsterai' });
+    await manager.setPermissionPreset(DshPermissionPreset.WorkspaceWrite, sessionId);
+    await manager.bindSessionContext({ sessionId, agentId: 'main', coworkSessionId: 'cw', remoteRequestId: 'turn',
+      permissionPreset: DshPermissionPreset.WorkspaceWrite, remoteAllowedAgentIds: [] });
+    await client.selectModel({ sessionId, provider: 'mock-openai', model: 'mock-gpt' });
+    const question = Promise.withResolvers<DshWaterfallEvent>();
+    const answer = Promise.withResolvers<DshWaterfallOutcome>();
+    client.onWaterfall('approval/request', event => { question.resolve(event); return answer.promise; });
+    await client.promptSession({ sessionId, requestId: 'turn', content: [{ type: 'text', text: 'Request sandbox approval.' }], mode: 'queue' });
+    const event = await question.promise;
+    expect(event.request.callId).toBe('trash-call');
+    expect(await client.callOps(DshOpsAction.InspectRemoteTurn, { sessionId, requestId: 'turn', interaction: {
+      callId: event.request.callId, toolName: 'bash',
+    } })).toMatchObject({ interactionOwned: true });
+    const proof = manager.consumeApprovalCallContext('trash-call');
+    expect(proof).toMatchObject({ nativeSessionId: sessionId, coworkSessionId: 'cw', toolName: 'bash',
+      args: { command } });
+    if (variant === 'permanent') expect(proof?.workspaceDeletion?.targets).toEqual([source]);
+    else expect(proof?.bashArgumentsAttested).toBe(true);
+    expect(fs.realpathSync(proof!.effectiveWorkdir!)).toBe(fs.realpathSync(temp));
+    const owner = { userId: 'test-owner', scopeKey: 'personal' };
+    const records = new Map<string, unknown>();
+    const remote = {
+      get: (key: string) => structuredClone(records.get(key) ?? null),
+      put: (key: string, value: unknown) => records.set(key, structuredClone(value)),
+      entries: () => [], owner: () => owner, transaction: (apply: () => void) => apply(),
+    } as unknown as RemoteStore;
+    const decisions = new DshRemoteInteractions({ remote, currentOwner: () => owner,
+      getSession: () => ({ id: 'cw', cwd: proof!.effectiveWorkdir! }), isCurrentTurn: () => true,
+      evidence: { binding: () => ({ remoteRunId: 'run', runId: 'turn' }) } as unknown as DshRemoteTurnEvidence,
+      ready: () => true, client: () => client, emit: () => {} });
+    decisions.configure({ enabled: true, projectionSupported: true });
+    const requestId = 'dsh-approval-' + event.eventId;
+    expect(decisions.register({ request: { requestId, toolUseId: 'trash-call', toolName: 'bash', toolInput: {} },
+      event, nativeApproval: proof, sessionId: 'cw', resolve: answer.resolve }, 'approval', 'turn')).toBe(true);
+    const approval = decisions.approvals.getState(requestId)!;
+    expect(approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+    if (variant === 'trash-cli') expect(approval.summary.endsWith(command)).toBe(true);
+    const result = await decisions.submitApproval(requestId, { behavior: 'deny', message: 'Denied on phone' },
+      { source: 'mobile', submissionId: 'phone', expectedVersion: approval.approvalVersion,
+        operationDigest: approval.operationDigest, beforeDispatch: () => {} });
+    expect(result.kind).toBe('confirmed');
+    expect(decisions.approvals.getState(requestId)).toMatchObject({ status: 'denied', resolution: { source: 'mobile' } });
+    if (variant === 'permanent') expect(fs.readFileSync(source, 'utf8')).toBe('disposable approval fixture');
+  } finally {
+    await manager.stop();
+    if (variant === 'permanent') fs.unlinkSync(source);
+  }
+}, 40_000);
 
 test.skipIf(!HAS_DSH_RUNTIME)('the pinned Bash executor rejects a changed directory before starting a shell', async () => {
   const { apply } = await import(pathToFileURL(path.join(RUNTIME_DIR, 'node_modules/@deepseek-ai/dsh-tool-bash/lib/index.js')).href);

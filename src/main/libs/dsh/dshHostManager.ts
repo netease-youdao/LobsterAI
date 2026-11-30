@@ -261,6 +261,7 @@ function parseWorkspaceDeletion(value: unknown): DshApprovalCallContext['workspa
 }
 
 export interface DshApprovalCallContext {
+  bashArgumentsAttested?: boolean;
   workspaceDeletion?: { targets: string[]; recursive: boolean; fingerprint: string };
   effectiveWorkdir?: string;
   nativeSessionId?: string;
@@ -1504,6 +1505,7 @@ export class DshHostManager extends EventEmitter {
         }
         if (callId) {
           this.recordApprovalCallContext(callId, {
+            bashArgumentsAttested: body.bashArgumentsAttested === true,
             workspaceDeletion: parseWorkspaceDeletion(body.workspaceDeletion),
             effectiveWorkdir: typeof body.effectiveWorkdir === 'string' ? body.effectiveWorkdir : undefined,
             nativeSessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,

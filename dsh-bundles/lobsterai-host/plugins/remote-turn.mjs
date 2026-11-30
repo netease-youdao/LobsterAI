@@ -19,6 +19,9 @@ const PASSIVE_CONTEXT = 'plugin:lobsterai/passive-context';
 function rememberContext(event, ids, requestId) {
   if (event.type === PASSIVE_CONTEXT && event.ignorable === true && typeof event.data?.id === 'string') {
     ids.set(event.data.id, event.data.kind);
+  } else if (event.type === 'plugin:lobsterai/quiet-job-receipt' && event.ignorable === true
+    && typeof event.data?.id === 'string' && /^bash-[a-f0-9]{16}$/u.test(event.data.jobId)) {
+    ids.set(event.data.id, { jobId: event.data.jobId });
   } else if (event.type === 'plugin:lobsterai/skill-invocation' && event.ignorable === true
     && typeof requestId === 'string' && event.data?.requestId === requestId && typeof event.data.id === 'string') {
     ids.set(event.data.id, { name: event.data.name, inputId: event.data.inputId });
@@ -29,6 +32,11 @@ function attestedContext(message, ids, originalInputs) {
   const source = message?.source;
   if (!source || source.rpcId !== undefined || !ids.has(message.id)) return false;
   const origin = ids.get(message.id);
+  if (source.kind === 'tool-jobs' && origin?.jobId) {
+    const receipt = 'Background job settled: ' + origin.jobId;
+    return source.form === 'notice' && source.summary === receipt && message.role === 'user'
+      && message.content?.length === 1 && message.content[0]?.type === 'text' && message.content[0].text === receipt;
+  }
   if (source.kind === 'skill-invocation') return source.form === 'instructions' && typeof source.name === 'string'
     && origin?.name === source.name && originalInputs?.has(origin.inputId) === true;
   if (origin !== source.kind) return false;

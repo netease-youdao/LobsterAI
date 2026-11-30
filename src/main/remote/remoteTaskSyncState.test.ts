@@ -335,6 +335,16 @@ describe('task fault isolation persistence', () => {
     f.db.prepare("UPDATE remote_sync_targets SET owner_user_id='other' WHERE target_id=?").run(context.target);
     expect(f.state.candidates(context).map(row => row.local_id)).toEqual(['failed']);
   });
+  it('serves a decision before the history backlog while respecting ownership and backoff', () => {
+    const f = fixture();
+    for (let i = 0; i < 70; i++) f.add('history-' + i);
+    f.add('waiting');
+    f.add('foreign', { userId: 'foreign', scopeKey: 'personal' });
+    const priority = ['foreign', 'waiting'];
+    expect(f.state.candidates(context, 1, priority)[0].local_id).toBe('waiting');
+    f.state.defer(context, 'waiting', 5000);
+    expect(f.state.candidates(context, 1, priority)[0].local_id).toMatch(/^history-/u);
+  });
   it('rounds candidates across large backlogs without letting a blocked first task consume every page', () => {
     const f = fixture();
     for (let i = 0; i < 80; i++) f.add(`task-${String(i).padStart(2, '0')}`);

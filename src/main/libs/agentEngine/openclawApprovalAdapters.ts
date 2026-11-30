@@ -19,6 +19,10 @@ export function describeExecApproval(request: ExecApprovalRequest, workspace: { 
     || (request.host && request.host !== 'gateway') || request.env || request.systemRunPlan || request.commandArgv
     || request.warningText || request.nodeId || (Array.isArray(request.unavailableDecisions) && request.unavailableDecisions.includes('allow-once'))
     || typeof request.cwd !== 'string' || path.resolve(request.cwd) !== path.resolve(workspace.cwd)) return localOnly();
+  if (deletion?.targets.length === 1 && path.isAbsolute(deletion.targets[0]) && !deletion.recursive) {
+    return bounded({ title: t('remoteDecisionDeletionTitle'),
+      summary: t('remoteDecisionDesktopFileDeletionSummary', { target: deletion.targets[0] }), remoteSafe: true });
+  }
   if (deletion) {
     return bounded({ title: t('remoteDecisionDeletionTitle'), summary: t('remoteDecisionDeletionSummary', {
       workspace: workspace.name, targets: deletion.targets.join(t('remoteDecisionTargetSeparator')),
