@@ -28,6 +28,7 @@ import { ImApprovalRelay } from './imApprovalRelay';
 import { stripThinkingBlocks } from './imReplyGuard';
 import { saveInboundFile } from './inboundFile';
 import type { DirectSessionRoute } from './legacyDirectSessionMapping';
+import { canDeliverImFiles, hasImFileReference, ImFileDeliveryError } from './outboundFile';
 import { findLegacyPopoMapping } from './popoSessionMapping';
 import type { IMSessionMapping, IMSettings, Platform } from './types';
 
@@ -147,6 +148,7 @@ export interface DshImInboundHandlerDeps {
     chatId: string;
     text: string;
     replyContext?: Record<string, unknown>;
+    workspaceRoot?: string;
   }) => Promise<unknown>;
   feishuFeedback?: (request: FeishuFeedbackRequest) => Promise<FeishuFeedbackState>;
   getDefaultCwd: (agentId?: string) => string;
@@ -584,6 +586,7 @@ export class DshImInboundHandler {
     chatId: string,
     text: string,
     replyContext?: Record<string, unknown>,
+    workspaceRoot?: string,
   ): Promise<boolean> {
     try {
       await this.deps.sendReply({
@@ -592,10 +595,14 @@ export class DshImInboundHandler {
         chatId,
         text,
         replyContext,
+        ...(workspaceRoot ? { workspaceRoot } : {}),
       });
       return true;
     } catch (sendErr) {
       console.error(`[DshImInbound] Failed to send reply to ${platform}:${instanceId}:`, sendErr);
+      if (sendErr instanceof ImFileDeliveryError) {
+        await this.sendReplySafe(platform, instanceId, chatId, t('imFileSendFailed', { name: sendErr.fileName }), replyContext);
+      }
       return false;
     }
   }
@@ -945,7 +952,8 @@ export class DshImInboundHandler {
       return;
     }
 
-    const sent = await this.sendReplySafe(platform, instanceId, chatId, replyText, effectiveReplyContext);
+    const fileWorkspace = canDeliverImFiles(platform) && hasImFileReference(replyText) ? session.cwd || resolvedCwd : undefined;
+    const sent = await this.sendReplySafe(platform, instanceId, chatId, replyText, effectiveReplyContext, fileWorkspace);
     if (sent) {
       console.log(
         `[DshImInbound] Replied to ${platform}:${instanceId} chat=${chatId} session=${sessionId} chars=${replyText.length}`,

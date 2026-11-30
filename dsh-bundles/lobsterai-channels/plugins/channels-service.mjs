@@ -91,6 +91,7 @@ export function apply(ctx) {
               instanceId: p.instanceId,
               chatId: p.chatId,
               text: p.text,
+              file: p.file,
               replyContext: p.replyContext,
             });
             return jsonResponse({ ok: true, result });

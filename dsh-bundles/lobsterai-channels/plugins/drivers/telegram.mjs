@@ -6,6 +6,7 @@ import { BaseChannelDriver, sleepAbortable } from './base-driver.mjs';
 import {
   createTimeoutSignal,
   detectImageMime,
+  downloadFileAttachment,
   fetchBinaryWithLimit,
   isAudioAttachment,
   isImageAttachment,
@@ -16,6 +17,15 @@ const API_TIMEOUT_MS = 15_000;
 const GENERAL_TOPIC_ID = 1;
 const TELEGRAM_USER_PREFIX_RE = /^(?:tg|telegram|user):/i;
 const TELEGRAM_GROUP_PREFIX_RE = /^(?:tg|telegram|group|chat):/i;
+
+function telegramTarget(chatId) {
+  const topic = /^(-\d+):topic:(\d+)$/.exec(chatId);
+  const threadId = topic && Number(topic[2]);
+  return {
+    chat_id: topic?.[1] ?? chatId,
+    ...(threadId && threadId !== GENERAL_TOPIC_ID ? { message_thread_id: threadId } : {}),
+  };
+}
 
 function acceptsGroupMessage(msg, bot, config) {
   if (config.groupPolicy === 'disabled') return false;
@@ -64,7 +74,7 @@ export class TelegramChannelDriver extends BaseChannelDriver {
     return `${this.baseOrigin}/file/bot${this.token}/${String(filePath).replace(/^\/+/, '')}`;
   }
 
-  async downloadFileById(fileId, signal) {
+  async downloadFileById(fileId, signal, allowEmpty = false) {
     const reqAbort = createTimeoutSignal(API_TIMEOUT_MS, signal);
     let filePath = '';
     try {
@@ -82,7 +92,7 @@ export class TelegramChannelDriver extends BaseChannelDriver {
     } finally {
       reqAbort.cleanup();
     }
-    return fetchBinaryWithLimit(this.fileDownloadUrl(filePath), { signal });
+    return fetchBinaryWithLimit(this.fileDownloadUrl(filePath), { signal, allowEmpty });
   }
 
   async extractInboundPayload(msg, signal) {
@@ -156,6 +166,12 @@ export class TelegramChannelDriver extends BaseChannelDriver {
       }
     }
 
+    const seen = new Set();
+    for (const doc of [msg?.document, msg?.reply_to_message?.document]) {
+      if (!doc?.file_id || seen.has(doc.file_id) || isAudioAttachment(doc.mime_type, doc.file_name) || isImageAttachment(doc.mime_type, doc.file_name)) continue;
+      seen.add(doc.file_id);
+      attachments.push(await downloadFileAttachment(doc.file_name, () => this.downloadFileById(doc.file_id, signal, true)));
+    }
     return { text, attachments };
   }
 
@@ -248,15 +264,22 @@ export class TelegramChannelDriver extends BaseChannelDriver {
     }
   }
 
+  async sendFile({ chatId, file }) {
+    const form = new FormData();
+    for (const [key, value] of Object.entries(telegramTarget(chatId))) form.append(key, String(value));
+    form.append('document', new Blob([Buffer.from(file.dataBase64, 'base64')]), file.name);
+    const res = await fetch(this.apiUrl('sendDocument'), { method: 'POST', body: form });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(`Telegram sendDocument failed: ${data.description || res.status}`);
+    return { messageId: String(data.result?.message_id ?? '') };
+  }
+
   async sendMessage({ chatId, text }) {
-    const topic = /^(-\d+):topic:(\d+)$/.exec(chatId);
-    const threadId = topic && Number(topic[2]);
     const res = await fetch(this.apiUrl('sendMessage'), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        chat_id: topic?.[1] ?? chatId,
-        ...(threadId && threadId !== GENERAL_TOPIC_ID ? { message_thread_id: threadId } : {}),
+        ...telegramTarget(chatId),
         text: String(text || '').slice(0, 4096),
       }),
     });
