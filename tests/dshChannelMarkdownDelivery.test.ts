@@ -14,6 +14,8 @@ test.each([
   { streaming: true, mode: 'streaming', isGroup: true, expected: 'interactive' },
   { streaming: true, mode: 'static', isGroup: false, expected: 'post' },
   { streaming: false, mode: 'streaming', isGroup: false, expected: 'post' },
+  { streaming: true, mode: { direct: 'static', group: 'streaming' }, isGroup: true, expected: 'interactive' },
+  { streaming: true, mode: { direct: 'static', default: 'streaming' }, isGroup: false, expected: 'post' },
 ])('Feishu routes $mode (streaming=$streaming, group=$isGroup) through $expected', async (example) => {
   const { FeishuChannelDriver } = await import(feishuModule);
   const driver = new FeishuChannelDriver({ config: { streaming: example.streaming, replyMode: example.mode } });

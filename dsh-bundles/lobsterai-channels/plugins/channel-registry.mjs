@@ -65,6 +65,12 @@ export function resolveChannelInstanceEntry(instances, platform, instanceId) {
     return exact;
   }
 
+  // A migrated delivery may explicitly name the primary Weixin login.
+  if (normalizedPlatform === 'weixin') {
+    const primary = instances.get(instanceKey(normalizedPlatform, 'default'));
+    if (primary?.driver?.config?.legacyAccountId === requestedId) return primary;
+  }
+
   const keyPrefix = `${normalizedPlatform}:`;
   /** @type {Array<{ instanceId: string, entry: T }>} */
   const platformEntries = [];
@@ -248,6 +254,11 @@ export class ChannelManager {
       entry.driver.markOutbound();
       return res;
     });
+  }
+
+  async feishuReplyFeedback(request) {
+    const entry = resolveChannelInstanceEntry(this.instances, 'feishu', request.instanceId);
+    return entry.driver.replyFeedback(request);
   }
 
   async handleInbound(msg, agentId, cwd) {

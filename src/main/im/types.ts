@@ -1,8 +1,8 @@
+import type { WeixinAccountConfig } from '../../shared/im/weixin';
 /**
  * IM Gateway Type Definitions
  * Types for DingTalk, Feishu and Telegram IM bot integration
  */
-
 import type { Platform } from '../../shared/platform';
 export type { Platform } from '../../shared/platform';
 
@@ -489,12 +489,8 @@ export interface PopoMultiInstanceStatus {
 
 // ==================== Weixin (微信) Types ====================
 
-export interface WeixinOpenClawConfig {
+export interface WeixinOpenClawConfig extends WeixinAccountConfig {
   enabled: boolean;
-  accountId: string;
-  botToken?: string;
-  baseUrl?: string;
-  userId?: string;
   dmPolicy: 'open' | 'pairing' | 'allowlist' | 'disabled';
   allowFrom: string[];
   groupPolicy: 'open' | 'allowlist' | 'disabled';

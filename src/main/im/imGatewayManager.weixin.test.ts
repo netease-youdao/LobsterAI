@@ -201,6 +201,31 @@ describe('IMGatewayManager Weixin DSH QR login and status', () => {
     });
   });
 
+  test('adds and refreshes another login without transferring the primary route or its allowlist', async () => {
+    const primary = { ...DEFAULT_WEIXIN_CONFIG, enabled: true, accountId: 'home@im.bot', userId: 'home',
+      botToken: 'home-token', baseUrl: 'https://home.example', allowFrom: ['home'] };
+    const poll = vi.fn<DshChannelsBridgePort['weixinQrPoll']>();
+    const bridge = createMockBridge({ weixinQrPoll: poll });
+    const manager = new IMGatewayManager({} as never, {
+      ensureOpenClawGatewayReady: async () => {}, getDshChannelsBridge: () => bridge,
+      weixinQrPollIntervalMs: 1,
+    });
+    manager.setConfig({ weixin: primary });
+    for (const token of ['work-old', 'work-new']) {
+      poll.mockResolvedValueOnce({ status: WeixinQrPollStatus.Confirmed, ilink_bot_id: 'work@im.bot',
+        ilink_user_id: 'work', bot_token: token });
+      const start = await manager.weixinQrLoginStart();
+      expect(bridge.weixinQrStart).toHaveBeenLastCalledWith({
+        baseUrl: WEIXIN_DEFAULT_BASE_URL,
+        localTokenList: token === 'work-old' ? ['home-token'] : ['home-token', 'work-old'],
+      });
+      expect((await manager.weixinQrLoginWait(start.sessionKey)).connected).toBe(true);
+      expect(manager.getConfig().weixin).toMatchObject({ ...primary, accounts: [{
+        accountId: 'work@im.bot', botToken: token, userId: 'work', baseUrl: WEIXIN_DEFAULT_BASE_URL,
+      }] });
+    }
+  });
+
   test('handles binded_redirect as alreadyConnected only when local token exists', async () => {
     const bridge = createMockBridge({
       weixinQrPoll: vi.fn(async () => ({ status: WeixinQrPollStatus.BindedRedirect })),

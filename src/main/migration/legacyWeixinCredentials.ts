@@ -4,7 +4,7 @@ import path from 'node:path';
 import type Database from 'better-sqlite3';
 
 import { RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
-import { legacyWeixinAccountId, WEIXIN_DEFAULT_BASE_URL, WeixinPlugin } from '../../shared/im/weixin';
+import { legacyWeixinAccountId, WEIXIN_DEFAULT_BASE_URL, type WeixinAccountCredential, WeixinPlugin } from '../../shared/im/weixin';
 import type { MigrationV2ReauthItem } from '../../shared/migration/constants';
 
 export const WEIXIN_REAUTH_ITEM = {
@@ -88,4 +88,32 @@ export function migrateLegacyWeixinCredentials(
     ...(userId ? { userId } : {}),
   }), Date.now(), platform);
   return null;
+}
+
+/** Old gateways polled every indexed account even though the settings row showed one. */
+export function migrateIndexedWeixinAccounts(db: Database.Database, stateDir: string): void {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='im_config'").get()) return;
+  const row = db.prepare('SELECT value FROM im_config WHERE key = ?').get(RetainedImPlatform.Weixin) as { value: string } | undefined;
+  if (!row) return;
+  let config: Record<string, unknown> | undefined;
+  try { config = record(JSON.parse(row.value)); } catch { return; }
+  if (!config || !field(config.accountId) || Object.hasOwn(config, 'accounts')) return;
+  // A previously upgraded user may have explicitly cleared their login.
+  if (Object.hasOwn(config, 'botToken') && !field(config.botToken)) return;
+  const index = readJson(path.join(stateDir, WeixinPlugin.Id, 'accounts.json'));
+  if (!Array.isArray(index)) return;
+  const seen = new Set([legacyWeixinAccountId(field(config.accountId))]);
+  const accounts: WeixinAccountCredential[] = [];
+  for (const entry of index) {
+    const accountId = legacyWeixinAccountId(field(entry));
+    if (!accountId || seen.has(accountId)) continue;
+    seen.add(accountId);
+    const data = readAccount(stateDir, accountId);
+    const botToken = field(data?.token);
+    if (!botToken) continue;
+    accounts.push({ accountId, botToken, userId: field(data?.userId), baseUrl: field(data?.baseUrl) || WEIXIN_DEFAULT_BASE_URL });
+  }
+  // A populated accounts array is also the one-time marker on upgraded installations.
+  db.prepare('UPDATE im_config SET value = ?, updated_at = ? WHERE key = ?')
+    .run(JSON.stringify({ ...config, accounts }), Date.now(), RetainedImPlatform.Weixin);
 }

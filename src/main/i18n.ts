@@ -389,6 +389,10 @@ const translations: Record<LanguageType, Record<string, string>> = {
     imWeixinVoiceTranscribeFailed: '语音识别失败，请重试或直接发送文字。',
     imWeixinOwnerSessionTitle: '我的微信',
     imWeixinContactSessionPrefix: '微信联系人',
+    imInputFile: '输入文件: {path}',
+    imFileDownloadFailed: '无法接收文件「{names}」，请重新发送。',
+    imFeishuThinking: '思考中…',
+    imFeishuStopped: '已停止回复',
     imImageDefaultPrompt: '请查看这张图片。',
     // IM approval relay
     imApprovalPromptHeader: '⚠️ 需要你的确认才能继续执行',
@@ -908,6 +912,10 @@ const translations: Record<LanguageType, Record<string, string>> = {
     imWeixinVoiceTranscribeFailed: 'Could not transcribe the voice message. Please try again or send text.',
     imWeixinOwnerSessionTitle: 'My WeChat',
     imWeixinContactSessionPrefix: 'WeChat Contact',
+    imInputFile: 'Input Files: {path}',
+    imFileDownloadFailed: 'Could not receive the following files. Please send them again: {names}',
+    imFeishuThinking: 'Thinking…',
+    imFeishuStopped: 'Reply stopped',
     imImageDefaultPrompt: 'Please inspect this image.',
     // IM approval relay
     imApprovalPromptHeader: '⚠️ Confirmation required to continue',
