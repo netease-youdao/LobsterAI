@@ -419,7 +419,6 @@ export class CoworkAttachmentStageService {
   async preUploadForSession(params: {
     stageId: string;
     dshSessionId: string;
-    modelSupportsImage: boolean;
     uploader: DshAttachmentUploader;
     signal?: AbortSignal;
   }): Promise<void> {
@@ -427,7 +426,7 @@ export class CoworkAttachmentStageService {
       await this.resolveSingleForSession({
         stageId: params.stageId,
         dshSessionId: params.dshSessionId,
-        modelSupportsImage: params.modelSupportsImage,
+        useImageInput: true,
         isSubagent: false,
         forceReupload: false,
         uploader: params.uploader,
@@ -466,7 +465,7 @@ export class CoworkAttachmentStageService {
   private async resolveSingleForSession(params: {
     stageId: string;
     dshSessionId: string;
-    modelSupportsImage: boolean;
+    useImageInput: boolean;
     isSubagent: boolean;
     forceReupload: boolean;
     uploader: DshAttachmentUploader;
@@ -484,7 +483,7 @@ export class CoworkAttachmentStageService {
     const { record, bytes } = loaded;
     const { meta } = record;
 
-    const visionPayload = meta.kind === StagedAttachmentKind.Image && params.modelSupportsImage
+    const visionPayload = meta.kind === StagedAttachmentKind.Image && params.useImageInput
       ? this.prepareVisionImagePayload(bytes, meta.mimeType)
       : null;
 
@@ -539,7 +538,7 @@ export class CoworkAttachmentStageService {
       return null;
     }
 
-    // Verbatim file upload: handles generic files, SVG, and images sent to text-only models.
+    // Keep generic files, unsupported image formats and older hosts' fallback verbatim.
     const cached = record.cachedUpload;
     if (
       !params.forceReupload
@@ -582,7 +581,7 @@ export class CoworkAttachmentStageService {
     stageIds: readonly string[],
     options: {
       dshSessionId: string;
-      modelSupportsImage: boolean;
+      useImageInput: boolean;
       isSubagent?: boolean;
       forceReupload?: boolean;
       uploader: DshAttachmentUploader;
@@ -598,7 +597,7 @@ export class CoworkAttachmentStageService {
       const resolved = await this.resolveSingleForSession({
         stageId,
         dshSessionId: options.dshSessionId,
-        modelSupportsImage: options.modelSupportsImage,
+        useImageInput: options.useImageInput,
         isSubagent: Boolean(options.isSubagent),
         forceReupload: Boolean(options.forceReupload),
         uploader: options.uploader,

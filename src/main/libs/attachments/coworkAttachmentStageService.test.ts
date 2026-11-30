@@ -119,7 +119,7 @@ describe('CoworkAttachmentStageService', () => {
   test('rejects images larger than 50MB and cleans up expired drafts', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lobsterai-stage-ttl-'));
     tempDirs.push(dir);
-    let now = 10_000;
+    const now = Date.UTC(2026, 0, 1);
     const service = new CoworkAttachmentStageService(dir, undefined, () => now);
 
     const hugeBuffer = Buffer.alloc(DSH_MAX_IMAGE_ATTACHMENT_BYTES + 1);
@@ -140,7 +140,7 @@ describe('CoworkAttachmentStageService', () => {
     expect(await service.readStaged(staged.staged.stageId)).toBeNull();
   });
 
-  test('uploads images to DSH on vision models, caches receipt, and re-uploads verbatim on text-only models', async () => {
+  test('caches image receipts and re-uploads verbatim when a host requires file input', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lobsterai-stage-dsh-'));
     tempDirs.push(dir);
     const service = new CoworkAttachmentStageService(dir);
@@ -153,7 +153,7 @@ describe('CoworkAttachmentStageService', () => {
     // First vision resolve uploads image
     const vision1 = await service.resolveForDshPrompt([staged.staged.stageId], {
       dshSessionId: 'dsh-s1',
-      modelSupportsImage: true,
+      useImageInput: true,
       uploader,
     });
     expect(uploadSessionImage).toHaveBeenCalledTimes(1);
@@ -166,16 +166,16 @@ describe('CoworkAttachmentStageService', () => {
     // Second resolve for same session reuses cached receipt without uploading again
     const vision2 = await service.resolveForDshPrompt([staged.staged.stageId], {
       dshSessionId: 'dsh-s1',
-      modelSupportsImage: true,
+      useImageInput: true,
       uploader,
     });
     expect(uploadSessionImage).toHaveBeenCalledTimes(1);
     expect(vision2.parts).toEqual([{ type: 'file', receiptId: 'img-rcpt-1' }]);
 
-    // Switching to a text-only model uploads verbatim as FileAttachmentRef with originalIsImage
+    // A host that rejects image input can still receive the original file.
     const textOnly = await service.resolveForDshPrompt([staged.staged.stageId], {
       dshSessionId: 'dsh-s1',
-      modelSupportsImage: false,
+      useImageInput: false,
       uploader,
     });
     expect(uploadSessionFile).toHaveBeenCalledTimes(1);
@@ -193,7 +193,7 @@ describe('CoworkAttachmentStageService', () => {
     // forceReupload invalidates cache and uploads fresh receipt
     await service.resolveForDshPrompt([staged.staged.stageId], {
       dshSessionId: 'dsh-s1',
-      modelSupportsImage: true,
+      useImageInput: true,
       forceReupload: true,
       uploader,
     });
@@ -218,7 +218,7 @@ describe('CoworkAttachmentStageService', () => {
 
     const resolved = await service.resolveForDshPrompt([bmp.staged.stageId, svg.staged.stageId], {
       dshSessionId: 'dsh-s2',
-      modelSupportsImage: true,
+      useImageInput: true,
       uploader,
     });
     expect(encoder.convertToPng).toHaveBeenCalledTimes(1);
@@ -235,7 +235,7 @@ describe('CoworkAttachmentStageService', () => {
     // Subagent receives inline base64 image directly without calling fileUploads
     const subagentResolved = await service.resolveForDshPrompt([bmp.staged.stageId], {
       dshSessionId: 'subagent-1',
-      modelSupportsImage: true,
+      useImageInput: true,
       isSubagent: true,
       uploader,
     });

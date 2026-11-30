@@ -60,7 +60,7 @@ describe('dshPromptAttachmentHelper', () => {
     });
   });
 
-  test('recovers once from FILE_NOT_STAGED by invalidating receipt cache and re-uploading', async () => {
+  test.each([false, true])('retains an image receipt after FILE_NOT_STAGED (modelSupportsImage=%s)', async (modelSupportsImage) => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lobsterai-helper-retry-'));
     tempDirs.push(dir);
     const service = new CoworkAttachmentStageService(dir);
@@ -101,13 +101,15 @@ describe('dshPromptAttachmentHelper', () => {
       stageService: service,
       stagedAttachments: [{ stageId: staged.staged.stageId, name: 'pic.png', kind: StagedAttachmentKind.Image }],
       dshSessionId: 'dsh-s1',
-      modelSupportsImage: true,
+      modelSupportsImage,
       uploader,
       baseParts: [{ type: 'text', text: 'check this' }],
       submit,
     });
 
     expect(result.admission).toEqual({ accepted: true });
+    expect(result.resolved?.persistedRefs[0]?.kind).toBe(DshPersistedAttachmentKind.Image);
+    expect(uploader.uploadSessionFile).not.toHaveBeenCalled();
     expect(submit).toHaveBeenCalledTimes(2);
     expect(uploader.uploadSessionImage).toHaveBeenCalledTimes(2);
     expect(submit.mock.calls[1]?.[0]).toEqual([
@@ -116,7 +118,7 @@ describe('dshPromptAttachmentHelper', () => {
     ]);
   });
 
-  test('falls back once to verbatim file upload when DSH reports MODEL_DOES_NOT_SUPPORT_IMAGES', async () => {
+  test.each([false, true])('falls back to a verbatim file on older hosts (modelSupportsImage=%s)', async (modelSupportsImage) => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lobsterai-helper-textonly-'));
     tempDirs.push(dir);
     const service = new CoworkAttachmentStageService(dir);
@@ -155,7 +157,7 @@ describe('dshPromptAttachmentHelper', () => {
       stageService: service,
       stagedAttachments: [{ stageId: staged.staged.stageId, name: 'pic.png', kind: StagedAttachmentKind.Image }],
       dshSessionId: 'dsh-s1',
-      modelSupportsImage: true,
+      modelSupportsImage,
       uploader,
       baseParts: [{ type: 'text', text: 'describe' }],
       submit,

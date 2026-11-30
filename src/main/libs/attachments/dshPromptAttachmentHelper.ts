@@ -88,15 +88,16 @@ export async function submitDshPromptWithStagedAttachments<TAdmission>(
     return { admission, resolved: null };
   }
 
-  let effectiveSupportsImage = params.modelSupportsImage;
+  // Ordinary sessions keep an image receipt in history. DSH projects it for
+  // the current model on each request. Subagents only accept inline inputs.
+  let useImageInput = !params.isSubagent || params.modelSupportsImage;
   let forceReupload = false;
   let retriedNotStaged = false;
-  let retriedTextOnly = false;
 
   while (true) {
     const resolved = await params.stageService.resolveForDshPrompt(stageIds, {
       dshSessionId: params.dshSessionId,
-      modelSupportsImage: effectiveSupportsImage,
+      useImageInput,
       isSubagent: params.isSubagent,
       forceReupload,
       uploader: params.uploader,
@@ -115,12 +116,10 @@ export async function submitDshPromptWithStagedAttachments<TAdmission>(
         continue;
       }
       if (
-        !retriedTextOnly
-        && effectiveSupportsImage
+        useImageInput
         && isDshAttachmentInvalidReason(error, DshAttachmentInvalidReason.ModelDoesNotSupportImages)
       ) {
-        retriedTextOnly = true;
-        effectiveSupportsImage = false;
+        useImageInput = false;
         forceReupload = true;
         params.stageService.invalidateReceipts(params.dshSessionId);
         continue;

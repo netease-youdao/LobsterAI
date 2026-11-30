@@ -49,7 +49,6 @@ export interface AttachmentHandlerDeps {
   /** Optional lookup for active DSH session context to enable eager background upload. */
   resolvePreUploadTarget?: (coworkSessionId: string) => Promise<{
     dshSessionId: string;
-    modelSupportsImage: boolean;
     uploader: DshAttachmentUploader;
   } | null>;
   /** Reads a persisted DSH ImageAttachmentRef for full-size preview or re-edit. */
@@ -91,7 +90,6 @@ function triggerOptionalPreUpload(
       return deps.stageService.preUploadForSession({
         stageId,
         dshSessionId: target.dshSessionId,
-        modelSupportsImage: target.modelSupportsImage,
         uploader: target.uploader,
       });
     })
