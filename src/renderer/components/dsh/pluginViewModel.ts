@@ -7,14 +7,16 @@ import {
   DSH_HOST_BUNDLE_NAME,
   DSH_WEB_APP_BUNDLE_NAME,
   DshHostPhase,
+  DshPluginPanelKind,
   DshPluginSurface,
 } from '../../../shared/dshEngine/hostConstants';
-import type {
-  DshPluginEntry,
-  DshPluginInspectResult,
-  DshPluginLocalizedText,
-  DshPluginMutationResult,
-  DshPluginRegistriesResult,
+import {
+  type DshPluginEntry,
+  type DshPluginInspectResult,
+  type DshPluginLocalizedText,
+  type DshPluginMutationResult,
+  type DshPluginRegistriesResult,
+  sanitizeDshPluginOrder,
 } from '../../services/dshHost';
 
 export const OFFICIAL_NPM_REGISTRY = 'https://registry.npmjs.org/';
@@ -85,12 +87,120 @@ export function resolvePluginDisplayTitle(
   return plugin.name;
 }
 
+// Total sidebar row budget reserved for DSH plugin panels.
+// Up to this many panels render directly; once exceeded, the final slot
+// becomes the "More" overflow menu so plugins never occupy more than this many rows.
+export const MAX_VISIBLE_SIDEBAR_PLUGIN_PANELS = 2;
+
+export const SidebarPluginPlacement = {
+  Pinned: 'pinned',
+  Overflow: 'overflow',
+} as const;
+export type SidebarPluginPlacement =
+  typeof SidebarPluginPlacement[keyof typeof SidebarPluginPlacement];
+
 export interface SidebarPluginPanelItem {
   name: string;
   panelId: string;
+  panelKind?: DshPluginPanelKind;
   title: string;
   icon?: string;
   description?: string;
+}
+
+export function getDshPluginPanelKey(panel: {
+  panelId: string;
+  panelKind?: DshPluginPanelKind;
+}): string {
+  return `${panel.panelKind ?? DshPluginPanelKind.Main}:${panel.panelId}`;
+}
+
+export interface PartitionedSidebarPluginPanels {
+  visiblePanels: SidebarPluginPanelItem[];
+  overflowPanels: SidebarPluginPanelItem[];
+}
+
+export function sortPluginsByDisplayOrder(
+  plugins: readonly DshPluginEntry[],
+  displayOrder: readonly string[],
+): DshPluginEntry[] {
+  const normalizedOrder = sanitizeDshPluginOrder(displayOrder);
+  if (normalizedOrder.length === 0 || plugins.length <= 1) {
+    return [...plugins];
+  }
+  const rankByName = new Map<string, number>();
+  normalizedOrder.forEach((name, index) => {
+    rankByName.set(name, index);
+  });
+  return plugins
+    .map((plugin, index) => ({
+      plugin,
+      index,
+      rank: rankByName.get(plugin.name),
+    }))
+    .sort((a, b) => {
+      if (a.rank !== undefined && b.rank !== undefined) {
+        return a.rank - b.rank;
+      }
+      if (a.rank !== undefined) return -1;
+      if (b.rank !== undefined) return 1;
+      return a.index - b.index;
+    })
+    .map((item) => item.plugin);
+}
+
+export function resolveSidebarDirectVisibleCount(
+  totalPanelCount: number,
+  maxSlots: number = MAX_VISIBLE_SIDEBAR_PLUGIN_PANELS,
+): number {
+  const safeMax = Math.max(0, Math.floor(maxSlots));
+  if (totalPanelCount <= safeMax) {
+    return totalPanelCount;
+  }
+  return Math.max(0, safeMax - 1);
+}
+
+export function resolveSidebarPluginPlacement(
+  orderedPlugins: readonly DshPluginEntry[],
+  maxSlots: number = MAX_VISIBLE_SIDEBAR_PLUGIN_PANELS,
+): Record<string, SidebarPluginPlacement> {
+  const eligiblePluginNames: string[] = [];
+  const seenPanelKeys = new Set<string>();
+  for (const plugin of orderedPlugins) {
+    if (plugin.managed || !plugin.enabled || plugin.isThemePlugin) continue;
+    const panelId = plugin.panelId?.trim();
+    if (!panelId) continue;
+    const panelKey = getDshPluginPanelKey({ panelId, panelKind: plugin.panelKind });
+    if (seenPanelKeys.has(panelKey)) continue;
+    seenPanelKeys.add(panelKey);
+    eligiblePluginNames.push(plugin.name);
+  }
+  const directVisibleCount = resolveSidebarDirectVisibleCount(eligiblePluginNames.length, maxSlots);
+  const placement: Record<string, SidebarPluginPlacement> = {};
+  eligiblePluginNames.forEach((name, index) => {
+    placement[name] =
+      index < directVisibleCount
+        ? SidebarPluginPlacement.Pinned
+        : SidebarPluginPlacement.Overflow;
+  });
+  return placement;
+}
+
+export function partitionSidebarPluginPanels(
+  panels: readonly SidebarPluginPanelItem[],
+  maxSlots: number = MAX_VISIBLE_SIDEBAR_PLUGIN_PANELS,
+): PartitionedSidebarPluginPanels {
+  const directVisibleCount = resolveSidebarDirectVisibleCount(panels.length, maxSlots);
+  if (directVisibleCount >= panels.length) {
+    return {
+      visiblePanels: [...panels],
+      overflowPanels: [],
+    };
+  }
+  return {
+    visiblePanels: panels.slice(0, directVisibleCount),
+    overflowPanels: panels.slice(directVisibleCount),
+  };
 }
 
 export function getSidebarPluginPanels(
@@ -99,15 +209,18 @@ export function getSidebarPluginPanels(
   t: (key: string) => string,
 ): SidebarPluginPanelItem[] {
   const result: SidebarPluginPanelItem[] = [];
-  const seenPanelIds = new Set<string>();
+  const seenPanelKeys = new Set<string>();
   for (const plugin of plugins) {
     if (plugin.managed || !plugin.enabled || plugin.isThemePlugin) continue;
     const panelId = plugin.panelId?.trim();
-    if (!panelId || seenPanelIds.has(panelId)) continue;
-    seenPanelIds.add(panelId);
+    if (!panelId) continue;
+    const panelKey = getDshPluginPanelKey({ panelId, panelKind: plugin.panelKind });
+    if (seenPanelKeys.has(panelKey)) continue;
+    seenPanelKeys.add(panelKey);
     result.push({
       name: plugin.name,
       panelId,
+      ...(plugin.panelKind ? { panelKind: plugin.panelKind } : {}),
       title: resolvePluginDisplayTitle(plugin, language, t),
       ...(plugin.icon ? { icon: plugin.icon } : {}),
       ...(resolvePluginDisplayDescription(plugin, language)
@@ -120,15 +233,20 @@ export function getSidebarPluginPanels(
 
 export function buildDshEmbeddedPluginHash(options: {
   panelId: string;
+  panelKind?: DshPluginPanelKind;
   theme: 'light' | 'dark';
   language: 'zh' | 'en';
 }): string {
-  const params = new URLSearchParams({
+  const entries: Record<string, string> = {
     'lobster-embed': '1',
     panel: options.panelId,
+    ...(options.panelKind === DshPluginPanelKind.SettingsSection
+      ? { panelKind: DshPluginPanelKind.SettingsSection }
+      : {}),
     theme: options.theme,
     lang: options.language,
-  });
+  };
+  const params = new URLSearchParams(entries);
   return params.toString();
 }
 
@@ -136,6 +254,7 @@ export function buildDshEmbeddedPluginUrl(
   baseUrl: string,
   options: {
     panelId: string;
+    panelKind?: DshPluginPanelKind;
     theme: 'light' | 'dark';
     language: 'zh' | 'en';
     stripQuery?: boolean;

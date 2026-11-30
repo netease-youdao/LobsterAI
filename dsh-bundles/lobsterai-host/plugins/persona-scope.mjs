@@ -19,6 +19,7 @@ import {
   MEMORY_WRITE_POLICY_PROMPT,
   parseSkillFrontmatter,
   readTextCached,
+  SIDE_CHAT_RUNTIME_CONTEXT_PROMPT,
 } from './persona-helpers.mjs';
 import {
   getHostState,
@@ -32,6 +33,14 @@ export const inject = ['systemPrompt', 'skills'];
 
 export function apply(ctx) {
   const state = getHostState(ctx);
+
+  // A child's persona can replace deployment:persona-prefix. The host identity
+  // must still precede that persona and the editable workspace documents.
+  ctx.systemPrompt.section({
+    name: 'lobsterai:host-identity',
+    order: -500,
+    text: 'You are LobsterAI, a desktop AI assistant running on the LobsterAI DSH host.',
+  });
 
   // 1. Register workspace persona & long-term memory system prompt section.
   ctx.systemPrompt.section({
@@ -81,6 +90,41 @@ export function apply(ctx) {
     },
   });
 
+  // 1b. Inject per-turn media generation & skin workflow instructions as DSH
+  // runtime context (`<system-reminder>`) rather than prepending raw prose into
+  // the user's message, preventing models from confusing runtime policies with
+  // user-stated memory preferences or polluting turn outlines.
+  ctx.systemPrompt.context({
+    name: 'lobsterai:media-turn',
+    order: ctx.systemPrompt.getContextOrder('APPROVAL_POLICY') + 1,
+    interpolate: false,
+    required: true,
+    text: (assemblyCtx) => {
+      const sessionId = resolveSessionId(assemblyCtx?.scope)
+        ?? resolveSessionId(assemblyCtx?.agent);
+      const bound = resolveSessionContext(ctx, state, sessionId);
+      const instruction = bound && typeof bound.mediaTurnInstruction === 'string'
+        ? bound.mediaTurnInstruction.trim()
+        : '';
+      return instruction ? `## Media Generation Policy (Current Turn)\n${instruction}` : '';
+    },
+  });
+
+  // 1c. Inject side-conversation soft-read-only guidance via KV-cache-safe
+  // dynamic runtime context so the forked parent prefix stays byte-identical.
+  ctx.systemPrompt.context({
+    name: 'lobsterai:side-chat',
+    order: ctx.systemPrompt.getContextOrder('APPROVAL_POLICY') + 2,
+    interpolate: false,
+    required: true,
+    text: (assemblyCtx) => {
+      const sessionId = resolveSessionId(assemblyCtx?.scope)
+        ?? resolveSessionId(assemblyCtx?.agent);
+      const bound = resolveSessionContext(ctx, state, sessionId);
+      return bound?.sideChat === true ? SIDE_CHAT_RUNTIME_CONTEXT_PROMPT : '';
+    },
+  });
+
   // 2. Register LobsterAI scoped skills provider into DSH's skill registry.
   ctx.skills.registerProvider((control) => {
     state.invalidateSkills = () => control.invalidate();
@@ -92,6 +136,9 @@ export function apply(ctx) {
         const allowedSkillIds = bound && Array.isArray(bound.allowedSkillIds)
           ? new Set(bound.allowedSkillIds.filter((s) => typeof s === 'string'))
           : null;
+        const selectedSkillIds = bound && Array.isArray(bound.selectedSkillIds)
+          ? new Set(bound.selectedSkillIds.filter((s) => typeof s === 'string'))
+          : null;
         const roots = [
           ...(state.skillsDir ? [state.skillsDir] : []),
           ...state.skillsPolicy.extraDirs,
@@ -99,6 +146,7 @@ export function apply(ctx) {
         return discoverLobsterSkills(roots, state.skillsPolicy, allowedSkillIds, {
           cwd: options?.cwd,
           isSkillName,
+          selectedSkillIds,
         });
       },
       async get(candidate) {
@@ -115,8 +163,8 @@ export function apply(ctx) {
           path: locator.filePath,
           content: body.trim(),
           invocation: {
-            modelInvocable: true,
-            userInvocable: true,
+            modelInvocable: candidate?.invocation?.modelInvocable !== false,
+            userInvocable: candidate?.invocation?.userInvocable !== false,
           },
           resourceBase: {
             kind: 'directory',

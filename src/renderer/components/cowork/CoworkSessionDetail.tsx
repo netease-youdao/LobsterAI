@@ -7,6 +7,7 @@ import {
   PaperClipIcon,
   PhotoIcon,
   QuestionMarkCircleIcon,
+  TrashIcon,
 } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -20,13 +21,6 @@ import {
   normalizeBrowserWebAccessConfig,
 } from '../../../shared/browserWebAccess/constants';
 import type { CoworkBrowserAnnotationMessageBatch } from '../../../shared/cowork/browserAnnotations';
-import {
-  buildCoworkBtwComposerQuestion,
-  buildCoworkBtwContextualQuestion,
-  createCoworkBtwRunId,
-  normalizeCoworkBtwQuestion,
-  resolveCoworkBtwSelectedTextSnippets,
-} from '../../../shared/cowork/btw';
 import { COWORK_TEMP_SESSION_ID_PREFIX, CoworkOnboardingMessageKind } from '../../../shared/cowork/constants';
 import { CoworkGoalStatus } from '../../../shared/cowork/goal';
 import type { CoworkLocalInput } from '../../../shared/cowork/inputAttachments';
@@ -96,6 +90,7 @@ import {
   activateArtifactFileListTab,
   activateArtifactNewTab,
   activateArtifactPreviewTab,
+  activateArtifactSideChatTab,
   activateArtifactSubagentTab,
   activateArtifactUserAttachmentTab,
   addArtifact,
@@ -115,13 +110,7 @@ import {
 } from '../../store/slices/artifactSlice';
 import {
   addDraftSelectedTextSnippet,
-  clearBtwComposerIfUnchanged,
-  clearBtwEntries,
-  closeBtwThread,
-  openBtwThread,
   PlanConfirmationState,
-  setBtwDraft,
-  setBtwSelectedTextSnippets,
   setDraftCollaborationMode,
   setPlanConfirmationAwaiting,
   setPlanConfirmationHandled,
@@ -143,12 +132,15 @@ import {
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
+import AgentConfirmDialog from '../agent/AgentConfirmDialog';
+import { AgentConfirmDialogVariant } from '../agent/constants';
 import { useShortcutHint } from '../agentSidebar/useShortcutHint';
 import {
   AgentBrowserInAppPanel,
   ArtifactNewTabContent,
   ArtifactPanel,
   type LocalServiceDeploymentRequest,
+  SideChatPanelContent,
   SubagentPanelContent,
   UserAttachmentPanelContent,
   type UserAttachmentPreviewPayload,
@@ -185,6 +177,7 @@ import { preloadInlineImages } from '../artifacts/imageEditor/InlineImageGallery
 import ComposeIcon from '../icons/ComposeIcon';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
+import SideChatIcon from '../icons/SideChatIcon';
 import SubagentIcon from '../icons/SubagentIcon';
 import MarkdownContent from '../MarkdownContent';
 import { MarkdownLinkOpenerContext } from '../markdownLinkOpener';
@@ -218,12 +211,17 @@ import AssistantTurnBlock, { ContextCompactionDivider } from './AssistantTurnBlo
 import type { BrowserAnnotationAttachmentOpenPayload } from './BrowserAnnotationMessageAttachments';
 import { type CoworkOpenShareOptionsEventDetail, CoworkUiEvent } from './constants';
 import ContextUsageIndicator from './ContextUsageIndicator';
+import { resolveContextCompactActionState } from './contextUsagePopover';
 import {
   bucketCount,
   bucketDistance,
   bucketLength,
   reportConversationNavigationAction,
 } from './conversationAnalytics';
+import {
+  computeCappedPlaceholderRailCount,
+  type ConversationRailItem,
+} from './conversationRailDisplay';
 import {
   alignRailTargetInContainer,
   RAIL_NAVIGATION_WINDOW_LEADING_CONTEXT,
@@ -232,10 +230,8 @@ import {
   resolveRailNavigationMode,
   scheduleRailNavigationSettle,
 } from './conversationRailNavigation';
-import {
-  buildRailTooltipContent,
-  resolveRailTurnTimestamp,
-} from './conversationRailTooltip';
+import { resolveRailTurnTimestamp } from './conversationRailTooltip';
+import { captureConversationScrollAnchor } from './conversationScrollAnchor';
 import {
   canScrollElementInWheelDirection,
   isAtConversationSessionBottom,
@@ -257,7 +253,13 @@ import {
   isUsableConversationSearchRect,
   scheduleConversationSearchSettle,
 } from './conversationSearchNavigation';
-import CoworkBtwFloatingPanel from './CoworkBtwFloatingPanel';
+import {
+  hasUnreadProgressSinceSnapshot,
+  SessionViewportMode,
+  type SessionViewportSnapshot,
+  sessionViewportStore,
+} from './conversationSessionScrollState';
+import ConversationTurnRail from './ConversationTurnRail';
 import CoworkConversationSearch from './CoworkConversationSearch';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
 import { DshMessageDelivery, useDshMessageRecovery } from './DshMessageDelivery';
@@ -269,7 +271,7 @@ import {
 } from './imSessionDisplay';
 import QuestionDock from './interactions/QuestionDock';
 import { isQuestionDockRequest } from './interactions/questionDockModel';
-import LazyRenderTurn, { clearHeightCache } from './LazyRenderTurn';
+import LazyRenderTurn from './LazyRenderTurn';
 import { buildMediaTaskPresentations } from './mediaTaskPresentation';
 import {
   buildConversationTurns,
@@ -284,7 +286,10 @@ import {
 } from './messageDisplayUtils';
 import { getLastMessageSpeechTurnIndex, isMessageSpeechTurnCompleted } from './messageSpeech/eligibility';
 import MessageSpeechSession from './messageSpeech/MessageSpeechSession';
-import { takePendingConversationSearch } from './pendingConversationSearch';
+import {
+  hasPendingConversationSearch,
+  takePendingConversationSearch,
+} from './pendingConversationSearch';
 import { parseProposedPlanBlock } from './proposedPlanParser';
 import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
 import { buildSelectedSkillRoutingPrompt } from './selectedSkillRoutingPrompt';
@@ -296,12 +301,18 @@ import {
   type CoworkTextExportFormat as CoworkTextExportFormatValue,
   mergeCoworkTextExportMessages,
 } from './sessionExport';
+import {
+  getOpenSideChatTabTitle,
+  isDefaultSideChatTitle,
+} from './sideChatHelpers';
 import SubagentSpawnCard from './SubagentSpawnCard';
 import { getConversationTurnUsage } from './turnUsageDisplay';
 import { useConversationEntrySettle } from './useConversationEntrySettle';
 import { useConversationScrollAnchor } from './useConversationScrollAnchor';
+import { useConversationSessionRestore } from './useConversationSessionRestore';
 import { useCoworkConversationSearch } from './useCoworkConversationSearch';
 import { useCoworkMarkdownLinkOpener } from './useCoworkMarkdownLinkOpener';
+import { useCoworkSideChats } from './useCoworkSideChats';
 import { expandCollapsedUserMessage } from './userMessageCollapse';
 import UserMessageContent from './UserMessageContent';
 import UserMessageInlineEditor from './UserMessageInlineEditor';
@@ -413,12 +424,9 @@ const EXPANDED_CONVERSATION_PREVIEW_COLLAPSED_MAX_LENGTH = 140;
 const EXPANDED_CONVERSATION_PREVIEW_ITEM_MAX_LENGTH = 520;
 const EXPANDED_CONVERSATION_PREVIEW_ITEM_LIMIT = 8;
 const RAIL_LONG_JUMP_VIEWPORT_MULTIPLIER = 2.5;
-const RAIL_LINE_DEFAULT_WIDTH = 8;
-const RAIL_LINE_ACTIVE_WIDTH = 28;
-const RAIL_LINE_HOVER_STEPS = [28, 18, 13, 10] as const;
-const RAIL_LINE_HEIGHT = 3;
 const RAIL_TARGET_RENDER_RELEASE_DELAY = 2400;
 const RAIL_TARGET_SCROLL_RETRY_LIMIT = 10;
+const VIEWPORT_SNAPSHOT_SAVE_DEBOUNCE_MS = 150;
 
 const getPermissionPreviewText = (permission: CoworkPermissionRequest): string => {
   const toolInput = permission.toolInput ?? {};
@@ -444,22 +452,6 @@ const getPermissionPreviewText = (permission: CoworkPermissionRequest): string =
   } catch {
     return permission.toolName;
   }
-};
-
-const getRailLineWidth = (
-  index: number,
-  activeIndex: number,
-  hoveredIndex: number | null,
-): number => {
-  if (hoveredIndex !== null) {
-    const hoverDistance = Math.abs(index - hoveredIndex);
-    if (hoverDistance < RAIL_LINE_HOVER_STEPS.length) {
-      return RAIL_LINE_HOVER_STEPS[hoverDistance];
-    }
-    return RAIL_LINE_DEFAULT_WIDTH;
-  }
-
-  return index === activeIndex ? RAIL_LINE_ACTIVE_WIDTH : RAIL_LINE_DEFAULT_WIDTH;
 };
 
 interface LatestProposedPlan {
@@ -489,19 +481,7 @@ const findLatestProposedPlan = (messages: CoworkMessage[]): LatestProposedPlan |
   return null;
 };
 
-type RailItem = {
-  key: string;
-  messageId: string | null;
-  turnIndex: number;
-  absoluteIndex: number;
-  label: string;
-  summary: string;
-  timestamp: number | null;
-  contentLen: number;
-  isUser: boolean;
-  isLoaded: boolean;
-  isPlaceholder?: boolean;
-};
+type RailItem = ConversationRailItem;
 
 type RailNavigationDecision = {
   behavior: ScrollBehavior;
@@ -695,33 +675,22 @@ const buildPlaceholderRailItems = (
 ): RailItem[] => {
   const count = Math.max(0, Math.floor(totalMessages));
   if (count <= localItems.length) return localItems;
-  const estimatedTurnCount = Math.max(localItems.length, Math.ceil(count / 2));
-
-  const localByRailIndex = new Map<number, RailItem>();
-  localItems.forEach((item) => {
-    localByRailIndex.set(Math.floor(item.absoluteIndex / 2), item);
-  });
-
-  return Array.from({ length: estimatedTurnCount }, (_, index) => {
-    const localItem = localByRailIndex.get(index);
-    if (localItem) {
-      return localItem;
-    }
-
-    return {
-      key: `placeholder-${index}`,
-      messageId: null,
-      turnIndex: -1,
-      absoluteIndex: Math.min(Math.max(0, count - 1), index * 2),
-      label: `Turn ${index + 1}`,
-      summary: '',
-      timestamp: null,
-      contentLen: 1,
-      isUser: false,
-      isLoaded: false,
-      isPlaceholder: true,
-    };
-  });
+  const estimatedTurnCount = computeCappedPlaceholderRailCount(count, localItems.length);
+  const leadingPlaceholderCount = Math.max(0, estimatedTurnCount - localItems.length);
+  const placeholders: RailItem[] = Array.from({ length: leadingPlaceholderCount }, (_, index) => ({
+    key: `placeholder-${index}`,
+    messageId: null,
+    turnIndex: -1,
+    absoluteIndex: Math.min(Math.max(0, count - 1), index * 2),
+    label: `Turn ${index + 1}`,
+    summary: '',
+    timestamp: null,
+    contentLen: 1,
+    isUser: false,
+    isLoaded: false,
+    isPlaceholder: true,
+  }));
+  return [...placeholders, ...localItems];
 };
 
 const buildTurnToRailRange = (railItems: RailItem[]): { first: number; last: number }[] => {
@@ -1442,9 +1411,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const planConfirmation = useSelector((state: RootState) =>
     currentSession?.id ? state.cowork.planConfirmations[currentSession.id] : undefined
   );
-  const btwThread = useSelector((state: RootState) =>
-    currentSession?.id ? state.cowork.btwThreadsBySessionId[currentSession.id] : undefined
-  );
   const queuedSteerCount = useSelector((state: RootState) => {
     if (!currentSession?.id) return 0;
     return (
@@ -1464,15 +1430,30 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   );
   const isContextBusy = isContextCompacting || isContextMaintenance;
   const isSessionBusy = isStreaming || isContextMaintenance;
+  const compactActionState = resolveContextCompactActionState({
+    hasSession: Boolean(currentSession?.id),
+    remoteManaged,
+    compacting: isContextBusy,
+    isSessionBusy,
+    isSessionRunning: currentSession?.status === CoworkSessionStatusValue.Running,
+  });
   const detailRootRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const promptInputRef = useRef<CoworkPromptInputRef>(null);
-  const compactConfirmRef = useRef<HTMLDivElement>(null);
   const [shouldAutoScroll, setShouldAutoScroll] = useState(true);
   const shouldAutoScrollRef = useRef(true);
   const userDetachedFromBottomRef = useRef(false);
   const [isViewportAtSessionBottom, setIsViewportAtSessionBottom] = useState(true);
-  const [showCompactConfirm, setShowCompactConfirm] = useState(false);
+  const [hasNewProgressBelow, setHasNewProgressBelow] = useState(false);
+  const unreadProgressBaselineRef = useRef<{
+    totalMessages: number;
+    lastMessageId: string | null;
+    lastMessageLength: number;
+  }>({ totalMessages: 0, lastMessageId: null, lastMessageLength: 0 });
+  const currentSessionRef = useRef(currentSession);
+  currentSessionRef.current = currentSession;
+  const messageOffsetByIdRef = useRef<Map<string, number>>(new Map());
+  const viewportSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [selectedTextAction, setSelectedTextAction] = useState<{
     text: string;
     sourceMessageId: string;
@@ -1561,8 +1542,24 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     });
   }, [closeSelectedTextAction]);
 
-  // Clear lazy-render height cache when session changes
   const sessionId = currentSession?.id;
+  const sessionEntryRestoreState = useMemo(() => {
+    const pendingSearch = Boolean(sessionId && hasPendingConversationSearch(sessionId));
+    if (!sessionId || pendingSearch) {
+      return { pendingSearch, snapshot: null as SessionViewportSnapshot | null };
+    }
+    const saved = sessionViewportStore.get(sessionId);
+    return {
+      pendingSearch: false,
+      snapshot: saved?.mode === SessionViewportMode.Reading ? saved : null,
+    };
+  }, [sessionId]);
+  const pendingRestoreSnapshot = sessionEntryRestoreState.snapshot;
+  const pendingRestoreSnapshotRef = useRef<SessionViewportSnapshot | null>(pendingRestoreSnapshot);
+  pendingRestoreSnapshotRef.current = pendingRestoreSnapshot;
+  const shouldSkipEntryBottomSettle = Boolean(
+    pendingRestoreSnapshot || sessionEntryRestoreState.pendingSearch,
+  );
   const handleGoalCommand = useCallback((command: string) => {
     if (!currentSession?.id) return Promise.resolve(false);
     const goalAction = command.split(/\s+/, 2)[1] ?? 'unknown';
@@ -1594,8 +1591,12 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       buildSelectedSkillRoutingPrompt(activeSkills),
     ].filter(Boolean).join('\n\n') || undefined;
   }, [activeKitIds, activeSkillIds, installedKits, marketplaceKits, skills]);
+  // Height cache in LazyRenderTurn is now scoped per session (LRU), so switching
+  // back to a recently visited task keeps measured turn heights intact.
+
   useEffect(() => {
-    clearHeightCache();
+    if (!sessionId) return;
+    coworkService.refreshContextUsageForSessionEntry(sessionId);
   }, [sessionId]);
 
   useEffect(() => {
@@ -1627,7 +1628,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   ]);
 
   useEffect(() => {
-    setShowCompactConfirm(false);
     closeSelectedTextAction({ clearSelection: true });
   }, [closeSelectedTextAction, sessionId]);
 
@@ -1661,30 +1661,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     };
   }, [closeSelectedTextAction, isMac, selectedTextAction]);
 
-  useEffect(() => {
-    if (!showCompactConfirm) return undefined;
-
-    const handlePointerDown = (event: PointerEvent) => {
-      const target = event.target;
-      if (target instanceof Node && compactConfirmRef.current?.contains(target)) {
-        return;
-      }
-      setShowCompactConfirm(false);
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setShowCompactConfirm(false);
-      }
-    };
-
-    document.addEventListener('pointerdown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('pointerdown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [showCompactConfirm]);
-
   // Rail navigation states
   const [currentRailIndex, setCurrentRailIndex] = useState(-1);
   const currentRailIndexRef = useRef(-1);
@@ -1698,7 +1674,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const cancelRailNavigationSettleRef = useRef<(() => void) | null>(null);
   const conversationContentElementRef = useRef<HTMLElement | null>(null);
   const turnElsCacheRef = useRef<HTMLElement[]>([]);
-  const railLinesRef = useRef<HTMLDivElement>(null);
   const [isScrollable, setIsScrollable] = useState(false);
   const [forcedRailTurnIndex, setForcedRailTurnIndex] = useState<number | null>(null);
   const [conversationSearchLoadVersion, setConversationSearchLoadVersion] = useState(0);
@@ -1718,13 +1693,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const [conversationSearchRevealRequestKey, setConversationSearchRevealRequestKey] = useState(0);
   const conversationSearchHandledRevealRequestKeyRef = useRef(0);
   const scrollToBottomRequestRef = useRef(0);
-  const [hoveredRailIndex, setHoveredRailIndex] = useState<number | null>(null);
-  const [isRailHovered, setIsRailHovered] = useState(false);
-  const [railTooltip, setRailTooltip] = useState<{
-    railIndex: number;
-    top: number;
-    right: number;
-  } | null>(null);
 
   const markConversationSearchViewportAsManual = useCallback(() => {
     const activeMatchKey = conversationSearchActiveMatchKeyRef.current;
@@ -1760,15 +1728,194 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     isStreaming,
   ]);
 
-  useEffect(() => {
-    userDetachedFromBottomRef.current = false;
+  useLayoutEffect(() => {
+    const restoringReading = Boolean(pendingRestoreSnapshot);
+    const activeSession = currentSessionRef.current;
+    const loadedCount = activeSession?.messages.length ?? 0;
+    const messagesOffset = activeSession?.messagesOffset ?? 0;
+    const currentTotal = Math.max(activeSession?.totalMessages ?? loadedCount, messagesOffset + loadedCount);
+    const lastMessage = loadedCount > 0 ? activeSession?.messages[loadedCount - 1] : undefined;
+
+    userDetachedFromBottomRef.current = restoringReading;
     isLoadingNewerMessagesRef.current = false;
     newerMessagesLoadRequestRef.current += 1;
     scrollToBottomRequestRef.current += 1;
     conversationSearchManualViewportMatchKeyRef.current = null;
-    setIsViewportAtSessionBottom(true);
-    updateShouldAutoScroll(true);
-  }, [currentSession?.id, updateShouldAutoScroll]);
+    setIsViewportAtSessionBottom(!restoringReading);
+    updateShouldAutoScroll(!restoringReading);
+
+    if (restoringReading && pendingRestoreSnapshot) {
+      unreadProgressBaselineRef.current = {
+        totalMessages: pendingRestoreSnapshot.totalMessagesAtSave,
+        lastMessageId: pendingRestoreSnapshot.lastMessageIdAtSave ?? lastMessage?.id ?? null,
+        lastMessageLength: pendingRestoreSnapshot.lastMessageLengthAtSave ?? lastMessage?.content.length ?? 0,
+      };
+      setHasNewProgressBelow(hasUnreadProgressSinceSnapshot(
+        pendingRestoreSnapshot,
+        currentTotal,
+        lastMessage ? { id: lastMessage.id, contentLength: lastMessage.content.length } : null,
+      ));
+    } else {
+      unreadProgressBaselineRef.current = {
+        totalMessages: currentTotal,
+        lastMessageId: lastMessage?.id ?? null,
+        lastMessageLength: lastMessage?.content.length ?? 0,
+      };
+      setHasNewProgressBelow(false);
+    }
+  }, [currentSession?.id, pendingRestoreSnapshot, updateShouldAutoScroll]);
+
+  const {
+    setContentElement: setRestoreContentElement,
+    isRestoringRef: isRestoringSessionScrollRef,
+    pinnedAnchorMessageIds: pinnedRestoreAnchorMessageIds,
+    cancelRestore: cancelSessionRestore,
+  } = useConversationSessionRestore({
+    sessionId,
+    snapshot: pendingRestoreSnapshot,
+    scrollContainerRef,
+    canRestore: () => !shouldAutoScrollRef.current
+      && !scrollToBottomIntentRef.current
+      && !isNavigatingRef.current
+      && !isExportingImageRef.current
+      && !conversationSearchViewportLockedRef.current,
+    onRestored: (snapshot) => {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      const scrollable = container.scrollHeight > container.clientHeight;
+      setIsScrollable(prev => (prev === scrollable ? prev : scrollable));
+      const activeSession = currentSessionRef.current;
+      const loadedCount = activeSession?.messages.length ?? 0;
+      const loadedOffset = activeSession?.messagesOffset ?? 0;
+      const totalCount = activeSession?.totalMessages ?? loadedCount;
+      const distanceToBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
+      const atBottom = isAtConversationSessionBottom(
+        loadedOffset,
+        loadedCount,
+        totalCount,
+        distanceToBottom,
+      );
+      setIsViewportAtSessionBottom(prev => (prev === atBottom ? prev : atBottom));
+      if (snapshot.railIndex >= 0 && railItemCountRef.current > 0) {
+        const clampedRail = Math.min(snapshot.railIndex, railItemCountRef.current - 1);
+        if (currentRailIndexRef.current !== clampedRail) {
+          currentRailIndexRef.current = clampedRail;
+          setCurrentRailIndex(clampedRail);
+        }
+      }
+    },
+  });
+
+  const captureCurrentViewportSnapshot = useCallback((): SessionViewportSnapshot | null => {
+    const activeSession = currentSessionRef.current;
+    const container = scrollContainerRef.current;
+    if (!activeSession?.id || !container) return null;
+
+    // Never overwrite a valid saved snapshot before initial restore has settled.
+    if (
+      isRestoringSessionScrollRef.current
+      && pendingRestoreSnapshotRef.current?.sessionId === activeSession.id
+    ) {
+      return pendingRestoreSnapshotRef.current;
+    }
+
+    const loadedMessageCount = activeSession.messages.length;
+    const messagesOffset = activeSession.messagesOffset ?? 0;
+    const totalMessages = Math.max(
+      activeSession.totalMessages ?? loadedMessageCount,
+      messagesOffset + loadedMessageCount,
+    );
+    const lastMessage = loadedMessageCount > 0 ? activeSession.messages[loadedMessageCount - 1] : undefined;
+    const distanceToBottom = Math.max(0, container.scrollHeight - container.scrollTop - container.clientHeight);
+    const atSessionBottom = isAtConversationSessionBottom(
+      messagesOffset,
+      loadedMessageCount,
+      totalMessages,
+      distanceToBottom,
+    );
+    const followingBottom = atSessionBottom
+      && shouldAutoScrollRef.current
+      && !userDetachedFromBottomRef.current;
+
+    if (followingBottom) {
+      return {
+        sessionId: activeSession.id,
+        mode: SessionViewportMode.Bottom,
+        anchor: null,
+        anchorAbsoluteIndex: null,
+        messagesOffset,
+        loadedMessageCount,
+        totalMessagesAtSave: totalMessages,
+        lastMessageIdAtSave: lastMessage?.id ?? null,
+        lastMessageLengthAtSave: lastMessage?.content.length ?? 0,
+        scrollTop: container.scrollTop,
+        railIndex: currentRailIndexRef.current,
+        savedAt: Date.now(),
+      };
+    }
+
+    const anchor = captureConversationScrollAnchor(container);
+    const primaryMessageId = anchor?.candidates[0]?.messageId ?? null;
+    const anchorAbsoluteIndex = primaryMessageId !== null
+      ? (messageOffsetByIdRef.current.get(primaryMessageId) ?? null)
+      : null;
+    const baseline = unreadProgressBaselineRef.current;
+    const preservedTotalAtSave = baseline.totalMessages > 0
+      ? Math.min(totalMessages, baseline.totalMessages)
+      : totalMessages;
+
+    return {
+      sessionId: activeSession.id,
+      mode: SessionViewportMode.Reading,
+      anchor,
+      anchorAbsoluteIndex,
+      messagesOffset,
+      loadedMessageCount,
+      totalMessagesAtSave: preservedTotalAtSave,
+      lastMessageIdAtSave: preservedTotalAtSave < totalMessages
+        ? baseline.lastMessageId
+        : (lastMessage?.id ?? null),
+      lastMessageLengthAtSave: preservedTotalAtSave < totalMessages
+        ? baseline.lastMessageLength
+        : (lastMessage?.content.length ?? 0),
+      scrollTop: container.scrollTop,
+      railIndex: currentRailIndexRef.current,
+      savedAt: Date.now(),
+    };
+  }, [isRestoringSessionScrollRef]);
+
+  const scheduleViewportSnapshotSave = useCallback(() => {
+    if (isRestoringSessionScrollRef.current || isExportingImageRef.current) return;
+    if (viewportSaveTimerRef.current !== null) {
+      clearTimeout(viewportSaveTimerRef.current);
+    }
+    viewportSaveTimerRef.current = setTimeout(() => {
+      viewportSaveTimerRef.current = null;
+      const snapshot = captureCurrentViewportSnapshot();
+      if (snapshot) {
+        sessionViewportStore.save(snapshot);
+      }
+    }, VIEWPORT_SNAPSHOT_SAVE_DEBOUNCE_MS);
+  }, [captureCurrentViewportSnapshot, isRestoringSessionScrollRef]);
+
+  useEffect(() => {
+    if (!sessionId) return undefined;
+    return sessionViewportStore.registerActiveCapturer(sessionId, captureCurrentViewportSnapshot);
+  }, [captureCurrentViewportSnapshot, sessionId]);
+
+  // Capture on actual unmount (e.g. navigating to Settings/Skills/Home without loadSession).
+  const captureCurrentViewportSnapshotRef = useRef(captureCurrentViewportSnapshot);
+  captureCurrentViewportSnapshotRef.current = captureCurrentViewportSnapshot;
+  useLayoutEffect(() => () => {
+    if (viewportSaveTimerRef.current !== null) {
+      clearTimeout(viewportSaveTimerRef.current);
+      viewportSaveTimerRef.current = null;
+    }
+    const snapshot = captureCurrentViewportSnapshotRef.current();
+    if (snapshot) {
+      sessionViewportStore.save(snapshot);
+    }
+  }, []);
 
   const {
     loadOlderMessages,
@@ -1783,6 +1930,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     canRestore: () => !shouldAutoScrollRef.current
       && !scrollToBottomIntentRef.current
       && !isNavigatingRef.current
+      && !isRestoringSessionScrollRef.current
       && !isExportingImageRef.current
       && !conversationSearchViewportLockedRef.current,
     loadMessages: beforePrepend => sessionId
@@ -1792,8 +1940,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const setEntryContentElement = useConversationEntrySettle({
     sessionId: currentSession?.id,
     scrollContainerRef,
+    enabled: !shouldSkipEntryBottomSettle,
     canHoldBottom: () => shouldAutoScrollRef.current
       && !isNavigatingRef.current
+      && !isRestoringSessionScrollRef.current
       && !isExportingImageRef.current
       && !conversationSearchViewportLockedRef.current,
   });
@@ -1801,11 +1951,23 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     conversationContentElementRef.current = element;
     setAnchorContentElement(element);
     setEntryContentElement(element);
-  }, [setAnchorContentElement, setEntryContentElement]);
+    setRestoreContentElement(element);
+  }, [setAnchorContentElement, setEntryContentElement, setRestoreContentElement]);
 
-  const handleCompactContext = useCallback(() => {
+  const handleContextUsagePopoverOpenChange = useCallback((open: boolean) => {
+    console.debug(`[CoworkSessionDetail] context usage popover ${open ? 'opened' : 'closed'}.`);
+    reportConversationNavigationAction({
+      actionType: open ? 'context_compact_confirm_open' : 'context_compact_confirm_close',
+      params: {
+        ...getConversationControlAnalyticsParams(),
+        targetOpen: open,
+      },
+    });
+  }, [getConversationControlAnalyticsParams]);
+
+  const handleConfirmCompactContext = useCallback(() => {
     if (!currentSession?.id) {
-      console.warn('[CoworkSessionDetail] manual context compaction was ignored because no session is selected.');
+      console.warn('[CoworkSessionDetail] manual context compaction confirmation was ignored because no session is selected.');
       return;
     }
     if (isContextBusy) {
@@ -1833,18 +1995,12 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       }));
       return;
     }
-    console.debug('[CoworkSessionDetail] manual context compaction confirmation toggled.');
-    setShowCompactConfirm(prev => {
-      const targetOpen = !prev;
-      reportConversationNavigationAction({
-        actionType: targetOpen ? 'context_compact_confirm_open' : 'context_compact_confirm_close',
-        params: {
-          ...getConversationControlAnalyticsParams(),
-          targetOpen,
-        },
-      });
-      return targetOpen;
+    console.log(`[CoworkSessionDetail] manual context compaction confirmed for session ${currentSession.id}.`);
+    reportConversationNavigationAction({
+      actionType: 'context_compact_confirm',
+      params: getConversationControlAnalyticsParams(),
     });
+    void coworkService.compactContext(currentSession.id);
   }, [
     currentSession?.id,
     currentSession?.status,
@@ -1852,30 +2008,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     isContextBusy,
     isSessionBusy,
   ]);
-
-  const handleCancelCompactContext = useCallback(() => {
-    console.debug('[CoworkSessionDetail] manual context compaction was canceled by the user.');
-    reportConversationNavigationAction({
-      actionType: 'context_compact_cancel',
-      params: getConversationControlAnalyticsParams(),
-    });
-    setShowCompactConfirm(false);
-  }, [getConversationControlAnalyticsParams]);
-
-  const handleConfirmCompactContext = useCallback(() => {
-    if (!currentSession?.id) {
-      setShowCompactConfirm(false);
-      console.warn('[CoworkSessionDetail] manual context compaction confirmation was ignored because no session is selected.');
-      return;
-    }
-    console.log(`[CoworkSessionDetail] manual context compaction confirmed for session ${currentSession.id}.`);
-    reportConversationNavigationAction({
-      actionType: 'context_compact_confirm',
-      params: getConversationControlAnalyticsParams(),
-    });
-    setShowCompactConfirm(false);
-    void coworkService.compactContext(currentSession.id);
-  }, [currentSession?.id, getConversationControlAnalyticsParams]);
 
   const handleForkMessage = useCallback((messageId: string) => {
     if (!currentSession?.id) {
@@ -2041,113 +2173,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     closeSelectedTextAction({ clearSelection: true });
   }, [addSelectedTextSnippetToDraft, closeSelectedTextAction, selectedTextAction]);
 
-  const handleOpenSelectedTextInSideChat = useCallback(() => {
-    if (!selectedTextAction || !currentSession?.id) return;
-    const sourceMessageId = selectedTextAction.sourceMessageId;
-    const sessionId = currentSession.id;
-    const selectedTextSnippet: CoworkSelectedTextSnippet = {
-      id: `btw-selected-text-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      text: selectedTextAction.text,
-      sourceMessageId,
-      sourceMessageType: CoworkSelectedTextSource.AssistantMessage,
-      sourceId: sourceMessageId,
-      sourceType: CoworkSelectedTextSource.AssistantMessage,
-      createdAt: Date.now(),
-    };
-    const shouldAppendToOpenThread = btwThread?.isOpen === true;
-    const normalized = resolveCoworkBtwSelectedTextSnippets(
-      btwThread?.selectedTextSnippets ?? [],
-      [selectedTextSnippet],
-      shouldAppendToOpenThread,
-    );
-    closeSelectedTextAction({ clearSelection: true });
-    if (!normalized.success) {
-      window.dispatchEvent(new CustomEvent('app:showToast', {
-        detail: i18nService.t(SELECTED_TEXT_ERROR_I18N_KEYS[normalized.error]),
-      }));
-      logDetailDiagnostic(
-        `rejected selected assistant text for side chat in session ${sessionId}; `
-        + `source is ${sourceMessageId}; reason=${normalized.error}`,
-      );
-      return;
-    }
-
-    dispatch(openBtwThread({
-      sessionId,
-      selectedTextSnippets: normalized.snippets,
-    }));
-    reportConversationNavigationAction({
-      actionType: 'selected_text_open_side_chat',
-      params: {
-        ...getConversationControlAnalyticsParams(),
-        sourceType: CoworkSelectedTextSource.AssistantMessage,
-        selectedTextLengthBucket: bucketLength(selectedTextSnippet.text.length),
-        selectedSnippetCount: normalized.snippets.length,
-        selectedTextTotalLengthBucket: bucketLength(normalized.snippets.reduce(
-          (total, snippet) => total + snippet.text.length,
-          0,
-        )),
-      },
-    });
-    logDetailDiagnostic(
-      `opened side chat from selected assistant text for session ${sessionId}; `
-      + `source is ${sourceMessageId}; mode=${shouldAppendToOpenThread ? 'append' : 'replace'}; `
-      + `selected excerpts=${normalized.snippets.length}; `
-      + `characters=${normalized.snippets.reduce((total, snippet) => total + snippet.text.length, 0)}`,
-    );
-  }, [
-    btwThread?.isOpen,
-    btwThread?.selectedTextSnippets,
-    closeSelectedTextAction,
-    currentSession?.id,
-    dispatch,
-    getConversationControlAnalyticsParams,
-    selectedTextAction,
-  ]);
-
-  const handleSubmitBtwDraft = useCallback(() => {
-    if (!btwThread || !currentSession?.id) return;
-    const selectedTextSnippets = btwThread.selectedTextSnippets ?? [];
-    const displayQuestion = normalizeCoworkBtwQuestion(btwThread.draft);
-    const composerQuestion = buildCoworkBtwComposerQuestion(
-      displayQuestion,
-      selectedTextSnippets,
-    );
-    if (!composerQuestion) {
-      window.dispatchEvent(new CustomEvent('app:showToast', {
-        detail: i18nService.t('coworkBtwEmptyQuestion'),
-      }));
-      return;
-    }
-
-    const requestQuestion = buildCoworkBtwContextualQuestion(
-      btwThread.entries,
-      composerQuestion,
-    );
-    const sessionId = currentSession.id;
-    const runId = createCoworkBtwRunId();
-    logDetailDiagnostic(
-      `submitted side-chat draft for session ${sessionId}; run is ${runId}; `
-      + `display characters=${displayQuestion.length}; request characters=${requestQuestion.length}; `
-      + `selected excerpts=${selectedTextSnippets.length}; `
-      + `previous entries=${btwThread.entries.length}`,
-    );
-    void coworkService.submitBtw({
-      sessionId,
-      question: requestQuestion,
-      displayQuestion,
-      selectedTextSnippets,
-      runId,
-    }).then((accepted) => {
-      if (!accepted) return;
-      dispatch(clearBtwComposerIfUnchanged({
-        sessionId,
-        expectedDraft: btwThread.draft,
-        expectedSelectedTextSnippetIds: selectedTextSnippets.map(snippet => snippet.id),
-      }));
-    });
-  }, [btwThread, currentSession?.id, dispatch]);
-
   const handleLocateSelectedText = useCallback((sourceMessageId: string) => {
     const container = scrollContainerRef.current;
     const element = Array.from(
@@ -2229,6 +2254,13 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const [promptInputAreaHeight, setPromptInputAreaHeight] = useState(0);
   const [isArtifactPanelExpanded, setIsArtifactPanelExpanded] = useState(false);
   const [renamingArtifactTabId, setRenamingArtifactTabId] = useState<string | null>(null);
+  const [renamingSideChatTabId, setRenamingSideChatTabId] = useState<string | null>(null);
+  const [pendingDeleteSideChatId, setPendingDeleteSideChatId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setRenamingSideChatTabId(null);
+    setPendingDeleteSideChatId(null);
+  }, [sessionId]);
   const [isExpandedPromptInputHidden, setIsExpandedPromptInputHidden] = useState(false);
   const [isExpandedConversationPreviewOpen, setIsExpandedConversationPreviewOpen] = useState(false);
   const [goalStatusBarPortalTarget, setGoalStatusBarPortalTarget] = useState<HTMLDivElement | null>(null);
@@ -2695,6 +2727,119 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       activeSpecialPreviewTabBySessionRef.current[sessionId] = tab;
     }
   }, [sessionId]);
+
+  const handleFallbackAfterSideChatClose = useCallback(() => {
+    if (!sessionId) {
+      dispatch(closePanel(undefined));
+      return;
+    }
+    const nextTabId = artifactTabsWithArtifacts[0]?.tab.id;
+    if (nextTabId) {
+      dispatch(activateArtifactPreviewTab({ sessionId, tabId: nextTabId }));
+      return;
+    }
+    if (isBrowserPreviewTabOpen) {
+      setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.Browser);
+      dispatch(activateArtifactBrowserTab({ sessionId }));
+      return;
+    }
+    if (isFileListPreviewTabOpen) {
+      setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.FileList);
+      dispatch(activateArtifactFileListTab({ sessionId }));
+      return;
+    }
+    if (isAgentBrowserPreviewTabOpen) {
+      setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.AgentBrowser);
+      dispatch(activateArtifactAgentBrowserTab({ sessionId }));
+      return;
+    }
+    if (isSubagentPreviewTabOpen) {
+      setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.Subagents);
+      dispatch(activateArtifactSubagentTab({ sessionId }));
+      return;
+    }
+    if (isUserAttachmentPreviewTabOpen) {
+      setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.UserAttachment);
+      dispatch(activateArtifactUserAttachmentTab({ sessionId }));
+      return;
+    }
+    if (isNewTabPreviewTabOpen) {
+      setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.NewTab);
+      dispatch(activateArtifactNewTab({ sessionId }));
+      return;
+    }
+    dispatch(closePanel({ sessionId }));
+  }, [
+    artifactTabsWithArtifacts,
+    dispatch,
+    isAgentBrowserPreviewTabOpen,
+    isBrowserPreviewTabOpen,
+    isFileListPreviewTabOpen,
+    isNewTabPreviewTabOpen,
+    isSubagentPreviewTabOpen,
+    isUserAttachmentPreviewTabOpen,
+    sessionId,
+    setSessionActiveSpecialPreviewTab,
+  ]);
+
+  const sideChats = useCoworkSideChats({
+    sessionId,
+    isPanelOpen,
+    activeSpecialPreviewTab,
+    hasActiveArtifactPreviewTab: Boolean(activeArtifactPreviewTab),
+    setSessionActiveSpecialPreviewTab,
+    setSessionNewTabPreviewTabOpen,
+    onFallbackAfterClose: handleFallbackAfterSideChatClose,
+  });
+
+  const handleOpenSelectedTextInSideChat = useCallback(() => {
+    if (!selectedTextAction || !currentSession?.id) return;
+    const sourceMessageId = selectedTextAction.sourceMessageId;
+    const targetSessionId = currentSession.id;
+    const selectedTextSnippet: CoworkSelectedTextSnippet = {
+      id: `btw-selected-text-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      text: selectedTextAction.text,
+      sourceMessageId,
+      sourceMessageType: CoworkSelectedTextSource.AssistantMessage,
+      sourceId: sourceMessageId,
+      sourceType: CoworkSelectedTextSource.AssistantMessage,
+      createdAt: Date.now(),
+    };
+    closeSelectedTextAction({ clearSelection: true });
+    void sideChats.openFromSelectedText(selectedTextSnippet).then((result) => {
+      if (!result.success || !result.snippets) {
+        logDetailDiagnostic(
+          `rejected selected assistant text for side chat in session ${targetSessionId}; `
+          + `source is ${sourceMessageId}; reason=${result.error ?? 'unknown'}`,
+        );
+        return;
+      }
+      reportConversationNavigationAction({
+        actionType: 'selected_text_open_side_chat',
+        params: {
+          ...getConversationControlAnalyticsParams(),
+          sourceType: CoworkSelectedTextSource.AssistantMessage,
+          selectedTextLengthBucket: bucketLength(selectedTextSnippet.text.length),
+          selectedSnippetCount: result.snippets.length,
+          selectedTextTotalLengthBucket: bucketLength(result.snippets.reduce(
+            (total, snippet) => total + snippet.text.length,
+            0,
+          )),
+        },
+      });
+      logDetailDiagnostic(
+        `opened side chat tab from selected assistant text for session ${targetSessionId}; `
+        + `source is ${sourceMessageId}; mode=${result.mode ?? 'new'}; `
+        + `selected excerpts=${result.snippets.length}`,
+      );
+    });
+  }, [
+    closeSelectedTextAction,
+    currentSession?.id,
+    getConversationControlAnalyticsParams,
+    selectedTextAction,
+    sideChats,
+  ]);
 
   useEffect(() => {
     const syncBrowserDisplayMode = () => {
@@ -3362,6 +3507,12 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       return;
     }
 
+    if (sideChats.isSideChatPreviewTabOpen) {
+      setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.SideChat);
+      dispatch(activateArtifactSideChatTab({ sessionId }));
+      return;
+    }
+
     dispatch(closePanel({ sessionId }));
   }, [
     activeArtifactPreviewTab,
@@ -3376,6 +3527,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     sessionId,
     setSessionActiveSpecialPreviewTab,
     setSessionNewTabPreviewTabOpen,
+    sideChats.isSideChatPreviewTabOpen,
   ]);
 
   const handleNewTabSelectArtifact = useCallback((artifactId: string) => {
@@ -3583,6 +3735,12 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       return;
     }
 
+    if (sideChats.isSideChatPreviewTabOpen) {
+      setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.SideChat);
+      dispatch(activateArtifactSideChatTab({ sessionId }));
+      return;
+    }
+
     if (isNewTabPreviewTabOpen) {
       setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.NewTab);
       dispatch(activateArtifactNewTab({ sessionId }));
@@ -3603,6 +3761,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     sessionId,
     setSessionActiveSpecialPreviewTab,
     setSessionFileListPreviewTabOpen,
+    sideChats.isSideChatPreviewTabOpen,
   ]);
 
   const handleActivateArtifactBrowserTab = useCallback((tabId?: string) => {
@@ -3746,6 +3905,12 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       return;
     }
 
+    if (sideChats.isSideChatPreviewTabOpen) {
+      setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.SideChat);
+      dispatch(activateArtifactSideChatTab({ sessionId }));
+      return;
+    }
+
     if (isNewTabPreviewTabOpen) {
       setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.NewTab);
       dispatch(activateArtifactNewTab({ sessionId }));
@@ -3765,6 +3930,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     isUserAttachmentPreviewTabOpen,
     sessionId,
     setSessionActiveSpecialPreviewTab,
+    sideChats.isSideChatPreviewTabOpen,
   ]);
 
   const handleCloseArtifactAgentBrowserTab = useCallback(() => {
@@ -3812,6 +3978,11 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       dispatch(activateArtifactUserAttachmentTab({ sessionId }));
       return;
     }
+    if (sideChats.isSideChatPreviewTabOpen) {
+      setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.SideChat);
+      dispatch(activateArtifactSideChatTab({ sessionId }));
+      return;
+    }
     if (isNewTabPreviewTabOpen) {
       setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.NewTab);
       dispatch(activateArtifactNewTab({ sessionId }));
@@ -3832,6 +4003,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     setSessionActiveSpecialPreviewTab,
     setSessionAgentBrowserPreviewTabOpen,
     setSessionAgentBrowserUnread,
+    sideChats.isSideChatPreviewTabOpen,
   ]);
 
   const handleCloseArtifactSubagentTab = useCallback(() => {
@@ -3884,6 +4056,12 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       return;
     }
 
+    if (sideChats.isSideChatPreviewTabOpen) {
+      setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.SideChat);
+      dispatch(activateArtifactSideChatTab({ sessionId }));
+      return;
+    }
+
     if (isNewTabPreviewTabOpen) {
       setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.NewTab);
       dispatch(activateArtifactNewTab({ sessionId }));
@@ -3904,6 +4082,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     sessionId,
     setSessionActiveSpecialPreviewTab,
     setSessionSubagentPreviewTabOpen,
+    sideChats.isSideChatPreviewTabOpen,
   ]);
 
   const handleActivateArtifactUserAttachmentTab = useCallback(() => {
@@ -3970,6 +4149,12 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       return;
     }
 
+    if (sideChats.isSideChatPreviewTabOpen) {
+      setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.SideChat);
+      dispatch(activateArtifactSideChatTab({ sessionId }));
+      return;
+    }
+
     if (isNewTabPreviewTabOpen) {
       setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.NewTab);
       dispatch(activateArtifactNewTab({ sessionId }));
@@ -3990,6 +4175,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     sessionId,
     setSessionActiveSpecialPreviewTab,
     setSessionUserAttachmentPreviewTabOpen,
+    sideChats.isSideChatPreviewTabOpen,
   ]);
 
   const handleOpenMessageAnnotation = useCallback((
@@ -4079,6 +4265,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       && !isAgentBrowserPreviewTabOpen
       && !isSubagentPreviewTabOpen
       && !isUserAttachmentPreviewTabOpen
+      && !sideChats.isSideChatPreviewTabOpen
     ) {
       dispatch(closePanel({ sessionId }));
     }
@@ -4092,6 +4279,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     isSubagentPreviewTabOpen,
     isUserAttachmentPreviewTabOpen,
     sessionId,
+    sideChats.isSideChatPreviewTabOpen,
   ]);
 
   const artifactTabActionTargets: ArtifactTabActionTarget[] = [
@@ -4116,6 +4304,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     ] as const).filter(([, open]) => open).map(([id, , activate, close]) => ({
       id, active: !activeArtifactPreviewTab && activeSpecialPreviewTab === id, activate, close,
     })),
+    ...sideChats.openSideChatTabs.map(tab => ({
+      id: `sidechat:${tab.id}`,
+      active: !activeArtifactPreviewTab
+        && activeSpecialPreviewTab === ArtifactSpecialTab.SideChat
+        && sideChats.activeSideChatId === tab.id,
+      activate: () => sideChats.activateSideChatTab(tab.id),
+      close: () => sideChats.closeSideChatTabById(tab.id),
+    })),
     ...artifactTabsWithArtifacts.map(({ tab }) => ({
       id: tab.id, active: tab.id === activeArtifactPreviewTab?.id,
       activate: () => handleActivateArtifactTab(tab.id), close: () => handleCloseArtifactTab(tab.id),
@@ -4127,6 +4323,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       close: handleCloseArtifactNewTab,
     }] : []),
   ];
+  const artifactTabMenuOptions = {
+    onClosePanel: () => dispatch(closePanel(sessionId ? { sessionId } : undefined)),
+  };
 
   const handleToggleArtifactPanel = useCallback(() => {
     reportArtifactPreviewAction({
@@ -4163,6 +4362,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       && !isAgentBrowserPreviewTabOpen
       && !isSubagentPreviewTabOpen
       && !isUserAttachmentPreviewTabOpen
+      && !sideChats.isSideChatPreviewTabOpen
     ) {
       setSessionNewTabPreviewTabOpen(true);
       setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.NewTab);
@@ -4188,6 +4388,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     sessionId,
     setSessionActiveSpecialPreviewTab,
     setSessionNewTabPreviewTabOpen,
+    sideChats.isSideChatPreviewTabOpen,
   ]);
 
   useEffect(() => {
@@ -4252,6 +4453,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     isFileListPreviewTabOpen,
     isNewTabPreviewTabOpen,
     shouldPinArtifactAddTab,
+    sideChats.activeSideChatId,
+    sideChats.openSideChatTabs.length,
     updateArtifactTabsScrollState,
   ]);
 
@@ -4292,6 +4495,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     isFileListPreviewTabOpen,
     isNewTabPreviewTabOpen,
     panelWidth,
+    sideChats.activeSideChatId,
+    sideChats.openSideChatTabs.length,
     updateArtifactTabsScrollState,
   ]);
 
@@ -4508,23 +4713,24 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
   // Reset nav state when session changes
   useEffect(() => {
+    const restoredRailIndex = pendingRestoreSnapshot && pendingRestoreSnapshot.railIndex >= 0
+      ? pendingRestoreSnapshot.railIndex
+      : -1;
     setIsScrollable(false);
-    setCurrentRailIndex(-1);
-    currentRailIndexRef.current = -1;
+    setCurrentRailIndex(restoredRailIndex);
+    currentRailIndexRef.current = restoredRailIndex;
     railNavigationRequestIdRef.current += 1;
     cancelRailNavigationSettleRef.current?.();
     cancelRailNavigationSettleRef.current = null;
     isNavigatingRef.current = false;
     scrollToBottomIntentRef.current = false;
-    userDetachedFromBottomRef.current = false;
     clearScrollToBottomSettleTimers();
     turnElsCacheRef.current = [];
     loadedRailRangeRef.current = null;
     if (forcedRailTurnReleaseTimerRef.current) clearTimeout(forcedRailTurnReleaseTimerRef.current);
     forcedRailTurnReleaseTimerRef.current = null;
     setForcedRailTurnIndex(null);
-    setHoveredRailIndex(null);
-  }, [clearScrollToBottomSettleTimers, currentSession?.id]);
+  }, [clearScrollToBottomSettleTimers, currentSession?.id, pendingRestoreSnapshot]);
 
   useEffect(() => {
     const handleOpenShareOptions = (event: Event) => {
@@ -5018,10 +5224,22 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     setIsViewportAtSessionBottom(current => (
       current === nextIsViewportAtSessionBottom ? current : nextIsViewportAtSessionBottom
     ));
+    if (nextIsViewportAtSessionBottom && !isRestoringSessionScrollRef.current) {
+      const lastMessage = loadedMessageCount > 0 ? currentSession?.messages[loadedMessageCount - 1] : undefined;
+      unreadProgressBaselineRef.current = {
+        totalMessages: Math.max(totalMessageCount, loadedMessageOffset + loadedMessageCount),
+        lastMessageId: lastMessage?.id ?? null,
+        lastMessageLength: lastMessage?.content.length ?? 0,
+      };
+      setHasNewProgressBelow(false);
+    }
     const nextShouldAutoScroll = shouldAutoScrollForPosition(
       distanceToBottom,
       userDetachedFromBottomRef.current,
-      conversationSearchViewportLockedRef.current || !hasLoadedSessionEnd || isNavigatingRef.current,
+      conversationSearchViewportLockedRef.current
+        || !hasLoadedSessionEnd
+        || isNavigatingRef.current
+        || isRestoringSessionScrollRef.current,
     );
     if (userDetachedFromBottomRef.current && nextShouldAutoScroll) {
       userDetachedFromBottomRef.current = false;
@@ -5030,13 +5248,16 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       );
     }
     updateShouldAutoScroll(nextShouldAutoScroll);
+    scheduleViewportSnapshotSave();
     // Check if content overflows the container (use functional updater to avoid redundant re-renders)
     const scrollable = container.scrollHeight > container.clientHeight;
     setIsScrollable((prev) => (prev === scrollable ? prev : scrollable));
     if (!scrollable) return;
 
     const isSearchNavigationActive = conversationSearchPaginationLockRef.current !== null;
-    const isPaginationLocked = isSearchNavigationActive || isNavigatingRef.current;
+    const isPaginationLocked = isSearchNavigationActive
+      || isNavigatingRef.current
+      || isRestoringSessionScrollRef.current;
     let requestedNewerMessages = false;
     if (!isPaginationLocked && shouldLoadNewerConversationMessages(
       loadedMessageOffset,
@@ -5136,11 +5357,13 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     }
   }, [
     currentSession?.id,
-    currentSession?.messages.length,
+    currentSession?.messages,
     currentSession?.messagesOffset,
     currentSession?.totalMessages,
     isLoadingMoreMessagesRef,
+    isRestoringSessionScrollRef,
     loadOlderMessages,
+    scheduleViewportSnapshotSave,
     updateShouldAutoScroll,
   ]);
 
@@ -5187,6 +5410,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     cancelRailNavigationSettleRef.current?.();
     cancelRailNavigationSettleRef.current = null;
     isNavigatingRef.current = false;
+    cancelSessionRestore();
+    setHasNewProgressBelow(false);
     const requestId = ++scrollToBottomRequestRef.current;
     const scrollLoadedWindowToBottom = () => {
       if (requestId !== scrollToBottomRequestRef.current) return;
@@ -5271,6 +5496,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       console.error(`[CoworkSessionDetail] failed to scroll session ${targetSessionId} to the real bottom.`, error);
     });
   }, [
+    cancelSessionRestore,
     clearScrollToBottomSettleTimers,
     currentSession?.id,
     currentSession?.messages.length,
@@ -5285,6 +5511,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     const container = scrollContainerRef.current;
     if (!container) return;
     if (event.deltaY !== 0) {
+      cancelSessionRestore();
       markConversationSearchViewportAsManual();
     }
     if (isWheelScrollingAwayFromBottom(event.deltaY)) {
@@ -5301,29 +5528,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       top: event.deltaY * deltaMultiplier,
       behavior: 'auto',
     });
-  }, [detachAutoScrollForUserIntent, markConversationSearchViewportAsManual]);
-
-  const handleRailWheel = useCallback((event: React.WheelEvent<HTMLDivElement>) => {
-    const container = railLinesRef.current;
-    if (!container) return;
-
-    const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
-    if (maxScrollTop <= 1) return;
-
-    const deltaMultiplier = event.deltaMode === WheelEvent.DOM_DELTA_LINE
-      ? WHEEL_DELTA_LINE_HEIGHT
-      : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
-        ? container.clientHeight
-        : 1;
-    const nextScrollTop = Math.max(
-      0,
-      Math.min(maxScrollTop, container.scrollTop + event.deltaY * deltaMultiplier),
-    );
-    if (nextScrollTop === container.scrollTop) return;
-
-    event.stopPropagation();
-    container.scrollTop = nextScrollTop;
-  }, []);
+  }, [cancelSessionRestore, detachAutoScrollForUserIntent, markConversationSearchViewportAsManual]);
 
   // Extend the active window if its content does not fill the viewport, because
   // no scroll event can reach either pagination edge in that state.
@@ -5394,6 +5599,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     scrollToBottomRequestRef.current += 1;
     clearScrollToBottomSettleTimers();
     scrollToBottomIntentRef.current = false;
+    cancelSessionRestore();
     markConversationSearchViewportAsManual();
 
     const isNavigatingToLastRailItem = railIndex >= railItemCountRef.current - 1;
@@ -5410,6 +5616,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       if (!isRequestCurrent()) return;
       cancelRailNavigationSettleRef.current = null;
       isNavigatingRef.current = false;
+      scheduleViewportSnapshotSave();
     };
 
     const forceRenderRailTurn = (turnIndex: number): void => {
@@ -5672,12 +5879,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
     executeNavigation(railIndex, item);
   }, [
+    cancelSessionRestore,
     clearScrollToBottomSettleTimers,
     currentSession?.id,
     currentSession?.messages.length,
     currentSession?.totalMessages,
     isStreaming,
     markConversationSearchViewportAsManual,
+    scheduleViewportSnapshotSave,
     updateShouldAutoScroll,
   ]);
 
@@ -5895,6 +6104,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     });
     return offsetById;
   }, [currentSession?.messages, currentSession?.messagesOffset]);
+  messageOffsetByIdRef.current = messageOffsetById;
   const localRailItems = useMemo(() => buildRailItems(turns, messageOffsetById), [messageOffsetById, turns]);
   const railItems = useMemo(
     () => (messageRailIndex.length > 0
@@ -5910,24 +6120,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       messageRailIndex,
     ],
   );
-  const railTooltipItem = railTooltip ? railItems[railTooltip.railIndex] : undefined;
   const hasPlaceholderRailItems = useMemo(
     () => railItems.some(item => item.isPlaceholder),
     [railItems],
   );
-  const railTooltipContent = railTooltip && railTooltipItem
-    ? buildRailTooltipContent({
-      item: railTooltipItem,
-      railIndex: railTooltip.railIndex,
-      totalCount: railItems.length,
-      hasPlaceholderItems: hasPlaceholderRailItems,
-      labels: {
-        unloadedTitle: i18nService.t('coworkRailUnloadedMessageTitle'),
-        unloadedHint: i18nService.t('coworkRailUnloadedMessageHint'),
-        turnPositionTemplate: i18nService.t('coworkRailTurnPosition'),
-      },
-    })
-    : null;
 
   const clearConversationSearchPresentation = useCallback(() => {
     conversationSearchNavigationRequestRef.current += 1;
@@ -5960,6 +6156,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     }
     userDetachedFromBottomRef.current = true;
     scrollToBottomIntentRef.current = false;
+    cancelSessionRestore();
     clearScrollToBottomSettleTimers();
     updateShouldAutoScroll(false);
     setIsArtifactPanelExpanded(false);
@@ -5968,6 +6165,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     setIsExpandedConversationPreviewOpen(false);
     openConversationSearch();
   }, [
+    cancelSessionRestore,
     clearScrollToBottomSettleTimers,
     isConversationSearchOpen,
     openConversationSearch,
@@ -6523,11 +6721,15 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   // Sync rail index when turns change or rail first appears (isScrollable becomes true)
   useEffect(() => {
     // After turns/scrollable change, if rail index is uninitialized (-1) or out of bounds,
-    // wait for next frame so render IIFE has updated railItemCountRef, then sync
+    // wait for next frame so render IIFE has updated railItemCountRef, then sync.
+    // Skip clamping against temporary placeholder items while restoring a saved reading position.
     const frameId = requestAnimationFrame(() => {
       const count = railItemCountRef.current;
       if (count === 0) return;
       const idx = currentRailIndexRef.current;
+      if (hasPlaceholderRailItems && pendingRestoreSnapshotRef.current && idx >= 0) {
+        return;
+      }
       if (idx < 0 || idx >= count) {
         const resolved = count - 1;
         currentRailIndexRef.current = resolved;
@@ -6535,53 +6737,72 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       }
     });
     return () => cancelAnimationFrame(frameId);
-  }, [isScrollable, railItems.length, turns]);
+  }, [hasPlaceholderRailItems, isScrollable, railItems.length, turns]);
 
-  const alignActiveRailItem = useCallback(() => {
-    const container = railLinesRef.current;
-    if (!container || currentRailIndex < 0) return;
-    const activeEl = container.children[currentRailIndex] as HTMLElement | undefined;
-    if (!activeEl) return;
+  // Surface a non-intrusive "new updates" cue on the bottom button when messages
+  // arrive or stream while the reader is viewing an earlier part of the task.
+  const currentTotalMessages = currentSession?.totalMessages ?? messagesLength;
+  const currentLastMessageId = currentSession && currentSession.messages.length > 0
+    ? currentSession.messages[currentSession.messages.length - 1].id
+    : null;
+  const currentLastMessageLength = lastMessageContent?.length ?? 0;
 
-    if (currentRailIndex <= 0) {
-      container.scrollTop = 0;
-      return;
-    }
-    if (currentRailIndex >= railItemCountRef.current - 1) {
-      container.scrollTop = container.scrollHeight;
-      return;
-    }
-
-    // Use viewport-relative rects instead of offsetTop: the rail list is an
-    // overflow container whose layout can change after lazy pagination prepends.
-    const containerRect = container.getBoundingClientRect();
-    const activeRect = activeEl.getBoundingClientRect();
-    if (activeRect.top < containerRect.top) {
-      container.scrollTop -= containerRect.top - activeRect.top;
-    } else if (activeRect.bottom > containerRect.bottom) {
-      container.scrollTop += activeRect.bottom - containerRect.bottom;
-    }
-  }, [currentRailIndex]);
-
-  // Scroll rail lines container to keep active item visible (without affecting page scroll)
   useEffect(() => {
-    let secondFrameId: number | null = null;
-    const firstFrameId = requestAnimationFrame(() => {
-      alignActiveRailItem();
-      secondFrameId = requestAnimationFrame(() => {
-        alignActiveRailItem();
-      });
-    });
-    return () => {
-      cancelAnimationFrame(firstFrameId);
-      if (secondFrameId !== null) cancelAnimationFrame(secondFrameId);
-    };
+    if (!currentSession?.id) return;
+    if (isViewportAtSessionBottom && shouldAutoScroll) {
+      unreadProgressBaselineRef.current = {
+        totalMessages: Math.max(currentTotalMessages, (currentSession.messagesOffset ?? 0) + messagesLength),
+        lastMessageId: currentLastMessageId,
+        lastMessageLength: currentLastMessageLength,
+      };
+      setHasNewProgressBelow(false);
+      return;
+    }
+
+    const baseline = unreadProgressBaselineRef.current;
+    const totalGrew = currentTotalMessages > baseline.totalMessages;
+    const tailStreamed = isStreaming && (
+      (currentLastMessageId !== null && currentLastMessageId !== baseline.lastMessageId)
+      || (currentLastMessageId === baseline.lastMessageId && currentLastMessageLength > baseline.lastMessageLength)
+    );
+    if (totalGrew || tailStreamed) {
+      setHasNewProgressBelow(true);
+    }
   }, [
-    alignActiveRailItem,
-    currentSession?.messages.length,
+    currentLastMessageId,
+    currentLastMessageLength,
+    currentSession?.id,
     currentSession?.messagesOffset,
-    isScrollable,
-    railItems.length,
+    currentTotalMessages,
+    isStreaming,
+    isViewportAtSessionBottom,
+    messagesLength,
+    shouldAutoScroll,
+  ]);
+
+  const handlePromptSubmit = useCallback<CoworkSessionDetailProps['onContinue']>(async (...args) => {
+    cancelSessionRestore();
+    if (currentSession?.id) {
+      sessionViewportStore.delete(currentSession.id);
+    }
+    setHasNewProgressBelow(false);
+    const submitted = await onContinue(...args);
+    if (submitted) {
+      if (!isViewportAtSessionBottom) {
+        handleScrollToBottom();
+      } else {
+        userDetachedFromBottomRef.current = false;
+        updateShouldAutoScroll(true);
+      }
+    }
+    return submitted;
+  }, [
+    cancelSessionRestore,
+    currentSession?.id,
+    handleScrollToBottom,
+    isViewportAtSessionBottom,
+    onContinue,
+    updateShouldAutoScroll,
   ]);
 
   // Auto scroll to bottom when new messages arrive or content updates (streaming)
@@ -6685,9 +6906,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     permission.sessionId === currentSession.id && isQuestionDockRequest(permission)
   ));
   const expandedConversationPreview = getExpandedConversationPreview(currentSession.messages);
-  const resolvedRailIndex = currentRailIndex < 0 || currentRailIndex >= railItems.length
-    ? railItems.length - 1
-    : currentRailIndex;
   const planConfirmationMessageId = (
     latestProposedPlan
     && draftCollaborationMode === CoworkCollaborationMode.Plan
@@ -6768,6 +6986,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         || index === editingTurnIndex
         || index === messageVersionSwitch?.turnIndex
         || (anchorMessageId !== null && turnMessageIds.has(anchorMessageId))
+        || (pinnedRestoreAnchorMessageIds.length > 0
+          && pinnedRestoreAnchorMessageIds.some(id => turnMessageIds.has(id)))
         || isExportingImage;
       const messageVersionClass = messageVersionSwitch
         ? MESSAGE_VERSION_PHASE_CLASS[messageVersionSwitch.phase]
@@ -6789,7 +7009,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       );
 
       return (
-        <LazyRenderTurn key={resolveTurnKey(entryAnimation, turn.id)} turnId={turn.id} alwaysRender={alwaysRender} data-turn-index={index}
+        <LazyRenderTurn key={resolveTurnKey(entryAnimation, turn.id)} sessionId={sessionId} turnId={turn.id} alwaysRender={alwaysRender} data-turn-index={index}
           scrollContainerRef={scrollContainerRef} lastMessageId={Array.from(turnMessageIds).pop()}
           className={editingTurnIndex >= 0 && index > editingTurnIndex
             ? 'opacity-40 transition-opacity'
@@ -6870,6 +7090,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 }
                 awaitingRunStart={isAwaitingRunStart}
                 showCopyButtons={!isStreaming || !isLastTurn}
+                compactMeta={isArtifactPanelVisible && !isExportingImage}
                 enableMessageSpeech={!remoteManaged && !isExportingImage && isMessageSpeechTurnCompleted(turn, {
                   isLastTurn: index === lastMessageSpeechTurnIndex,
                   sessionStatus: currentSession.status,
@@ -7028,7 +7249,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                       closeLabel={i18nService.t('artifactCloseTab')}
                       onActivate={handleActivateArtifactFileListTab}
                       onClose={handleCloseArtifactFileListTab}
-                      {...artifactTabMenuActions(artifactTabActionTargets, ArtifactSpecialTab.FileList)}
+                      {...artifactTabMenuActions(artifactTabActionTargets, ArtifactSpecialTab.FileList, artifactTabMenuOptions)}
                     />
                   )}
                   {browserTabs.map(tab => (
@@ -7042,7 +7263,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                       closeLabel={i18nService.t('artifactCloseTab')}
                       onActivate={() => handleActivateArtifactBrowserTab(tab.id)}
                       onClose={() => handleCloseArtifactBrowserTab(tab.id)}
-                      {...artifactTabMenuActions(artifactTabActionTargets, tab.id)}
+                      {...artifactTabMenuActions(artifactTabActionTargets, tab.id, artifactTabMenuOptions)}
                     />
                   ))}
                   {isAgentBrowserPreviewTabOpen && (
@@ -7059,7 +7280,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                       ) : undefined}
                       onActivate={handleActivateArtifactAgentBrowserTab}
                       onClose={handleCloseArtifactAgentBrowserTab}
-                      {...artifactTabMenuActions(artifactTabActionTargets, ArtifactSpecialTab.AgentBrowser)}
+                      {...artifactTabMenuActions(artifactTabActionTargets, ArtifactSpecialTab.AgentBrowser, artifactTabMenuOptions)}
                     />
                   )}
                   {isSubagentPreviewTabOpen && (
@@ -7070,7 +7291,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                       closeLabel={i18nService.t('artifactCloseTab')}
                       onActivate={handleActivateArtifactSubagentTab}
                       onClose={handleCloseArtifactSubagentTab}
-                      {...artifactTabMenuActions(artifactTabActionTargets, ArtifactSpecialTab.Subagents)}
+                      {...artifactTabMenuActions(artifactTabActionTargets, ArtifactSpecialTab.Subagents, artifactTabMenuOptions)}
                     />
                   )}
                   {isUserAttachmentPreviewTabOpen && (
@@ -7081,9 +7302,55 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                       closeLabel={i18nService.t('artifactCloseTab')}
                       onActivate={handleActivateArtifactUserAttachmentTab}
                       onClose={handleCloseArtifactUserAttachmentTab}
-                      {...artifactTabMenuActions(artifactTabActionTargets, ArtifactSpecialTab.UserAttachment)}
+                      {...artifactTabMenuActions(artifactTabActionTargets, ArtifactSpecialTab.UserAttachment, artifactTabMenuOptions)}
                     />
                   )}
+                  {sideChats.openSideChatTabs.map((tab, index) => {
+                    const customTitle = tab.summary?.title && !isDefaultSideChatTitle(tab.summary.title)
+                      ? tab.summary.title.trim()
+                      : null;
+                    const tabTitle = customTitle ?? getOpenSideChatTabTitle(
+                      index,
+                      sideChats.openSideChatTabs.length,
+                      i18nService.t('coworkSideChatTitle'),
+                    );
+                    return (
+                      <ArtifactPreviewTabItem
+                        key={`sidechat:${tab.id}`}
+                        active={!activeArtifactPreviewTab
+                          && activeSpecialPreviewTab === ArtifactSpecialTab.SideChat
+                          && sideChats.activeSideChatId === tab.id}
+                        icon={<SideChatIcon className="h-3.5 w-3.5 shrink-0" />}
+                        label={tabTitle}
+                        closeLabel={i18nService.t('artifactCloseTab')}
+                        canRename={!remoteManaged}
+                        preserveExtensionOnRename={false}
+                        renameLabel={i18nService.t('coworkSideChatRename')}
+                        isRenaming={renamingSideChatTabId === tab.id}
+                        onStartRename={!remoteManaged ? () => {
+                          sideChats.activateSideChatTab(tab.id);
+                          setRenamingSideChatTabId(tab.id);
+                        } : undefined}
+                        onCancelRename={() => setRenamingSideChatTabId(current => (current === tab.id ? null : current))}
+                        onCommitRename={!remoteManaged ? (nextTitle) => sideChats.renameSideChat(tab.id, nextTitle) : undefined}
+                        extraMenuActions={!remoteManaged ? [
+                          {
+                            id: 'delete-side-chat',
+                            label: i18nService.t('coworkSideChatDelete'),
+                            icon: <TrashIcon className="h-[15px] w-[15px] shrink-0" strokeWidth={1.7} aria-hidden="true" />,
+                            danger: true,
+                            onClick: () => setPendingDeleteSideChatId(tab.id),
+                          },
+                        ] : undefined}
+                        onActivate={() => sideChats.activateSideChatTab(tab.id)}
+                        onClose={() => {
+                          setRenamingSideChatTabId(current => (current === tab.id ? null : current));
+                          sideChats.closeSideChatTabById(tab.id);
+                        }}
+                        {...artifactTabMenuActions(artifactTabActionTargets, `sidechat:${tab.id}`, artifactTabMenuOptions)}
+                      />
+                    );
+                  })}
                   {artifactTabsWithArtifacts.map(({ tab, artifact }) => {
                     const fileName = artifact.fileName || artifact.title;
                     const renamable = canRenameArtifactFile(artifact);
@@ -7101,7 +7368,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                         onCommitRename={renamable ? (nextStem) => handleCommitArtifactTabRename(artifact, nextStem) : undefined}
                         onActivate={() => handleActivateArtifactTab(tab.id)}
                         onClose={() => handleCloseArtifactTab(tab.id)}
-                        {...artifactTabMenuActions(artifactTabActionTargets, tab.id)}
+                        {...artifactTabMenuActions(artifactTabActionTargets, tab.id, artifactTabMenuOptions)}
                       />
                     );
                   })}
@@ -7113,7 +7380,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                       closeLabel={i18nService.t('artifactCloseTab')}
                       onActivate={handleActivateArtifactNewTab}
                       onClose={handleCloseArtifactNewTab}
-                      {...artifactTabMenuActions(artifactTabActionTargets, ArtifactSpecialTab.NewTab)}
+                      {...artifactTabMenuActions(artifactTabActionTargets, ArtifactSpecialTab.NewTab, artifactTabMenuOptions)}
                     />
                   )}
                   {shouldShowArtifactAddButton && (
@@ -7357,6 +7624,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       <div
         ref={detailRootRef}
         data-session-swipe-area="true"
+        data-popover-boundary="true"
         className="relative flex-1 flex flex-col h-full min-w-0"
         style={{ minWidth: isArtifactPanelExpanded ? 0 : COWORK_DETAIL_MIN_WIDTH }}
       >
@@ -7420,165 +7688,13 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
         {/* Turn Navigation Rail — to the left of scrollbar */}
         {shouldShowTurnNavigationRail && !exportImageProgress && (
-          <div
-            className="absolute right-[18px] top-1/2 -translate-y-1/2 w-5 flex flex-col items-end z-10"
-            style={{ maxHeight: 'calc(100% - 40px)' }}
-            onWheel={handleRailWheel}
-            onMouseEnter={() => setIsRailHovered(true)}
-            onMouseLeave={() => {
-              setIsRailHovered(false);
-              setHoveredRailIndex(null);
-              setRailTooltip(null);
-            }}
-          >
-            {/* Up Arrow */}
-            <button
-              type="button"
-              onClick={() => {
-                const resolvedRail = currentRailIndex < 0 ? railItemCountRef.current - 1 : currentRailIndex;
-                if (resolvedRail <= 0) return;
-                navigateToRailItem(resolvedRail - 1, 'rail_prev_click');
-              }}
-              onMouseEnter={() => { setHoveredRailIndex(null); }}
-              className={`shrink-0 flex items-center justify-center w-5 h-5 mb-2 -mr-[5px] rounded-full transition-all text-neutral-600 dark:text-neutral-400
-                ${!isRailHovered
-                  ? 'opacity-0 pointer-events-none'
-                  : (currentRailIndex < 0 ? railItemCountRef.current - 1 : currentRailIndex) <= 0
-                    ? 'opacity-30 cursor-default'
-                    : 'cursor-pointer hover:text-neutral-800 dark:hover:text-neutral-200 hover:bg-neutral-200/60 dark:hover:bg-neutral-700/60'}`}
-            >
-              <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2.5} stroke="currentColor" className="w-3.5 h-3.5">
-                <path strokeLinecap="round" strokeLinejoin="round" d="M4.5 15.75l7.5-7.5 7.5 7.5" />
-              </svg>
-            </button>
-
-            {/* Message Lines */}
-            <div
-              ref={railLinesRef}
-              onWheel={handleRailWheel}
-              className="overflow-y-auto overscroll-contain min-h-0"
-              style={{ maxHeight: 'calc(100% - 56px)', scrollbarWidth: 'none' }}
-            >
-              {railItems.map((msg, idx) => {
-                const isActive = idx === resolvedRailIndex;
-                const isHighlighted = hoveredRailIndex === null ? isActive : idx === hoveredRailIndex;
-                const lineWidth = getRailLineWidth(idx, resolvedRailIndex, hoveredRailIndex);
-                return (
-                  <button
-                    key={msg.key}
-                    type="button"
-                    onClick={() => {
-                      navigateToRailItem(idx, 'rail_item_click');
-                    }}
-                    onMouseEnter={(e) => {
-                      setHoveredRailIndex(idx);
-                      const rect = e.currentTarget.getBoundingClientRect();
-                      const verticalPadding = Math.min(60, window.innerHeight / 2);
-                      const top = Math.max(
-                        verticalPadding,
-                        Math.min(rect.top + rect.height / 2, window.innerHeight - verticalPadding),
-                      );
-                      setRailTooltip({
-                        railIndex: idx,
-                        top,
-                        right: window.innerWidth - rect.left + 8,
-                      });
-                    }}
-                    onMouseLeave={() => setRailTooltip(null)}
-                    className="flex items-center justify-end cursor-pointer w-5 py-[5px]"
-                  >
-                    <span
-                      className={`block shrink-0 border-solid transition-[width,border-color] ${
-                        isHighlighted
-                          ? 'border-neutral-800 dark:border-neutral-200'
-                          : 'border-neutral-300 dark:border-neutral-600'
-                      }`}
-                      style={{
-                        width: lineWidth,
-                        height: 0,
-                        borderTopWidth: RAIL_LINE_HEIGHT,
-                      }}
-                    />
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Down Arrow */}
-            <button
-              type="button"
-              onClick={() => {
-                const maxRail = railItemCountRef.current - 1;
-                const resolvedRail = currentRailIndex < 0 ? maxRail : currentRailIndex;
-                if (resolvedRail >= maxRail) return;
-                navigateToRailItem(resolvedRail + 1, 'rail_next_click');
-              }}
-              onMouseEnter={() => { setHoveredRailIndex(null); }}
-              className={`shrink-0 flex items-center justify-center w-5 h-5 mt-2 -mr-[5px] rounded-full transition-all text-neutral-600 dark:text-neutral-400
-                ${!isRailHovered
-                  ? 'opacity-0 pointer-events-none'
-                  : (currentRailIndex < 0 ? railItemCountRef.current - 1 : currentRailIndex) >= railItemCountRef.current - 1
-                    ? 'opacity-30 cursor-default'
-                    : 'cursor-pointer hover:text-neutral-800 dark:hover:text-neutral-200 hover:bg-neutral-200/60 dark:hover:bg-neutral-700/60'}`}
-            >
-              <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2.5} stroke="currentColor" className="w-3.5 h-3.5">
-                <path strokeLinecap="round" strokeLinejoin="round" d="M19.5 8.25l-7.5 7.5-7.5-7.5" />
-              </svg>
-            </button>
-          </div>
-        )}
-
-        {railTooltip && railTooltipContent && createPortal(
-          <div
-            className={`fixed z-[100] px-3.5 py-2.5 text-[13px] leading-snug pointer-events-none overflow-hidden
-              shadow-[0_2px_12px_rgba(0,0,0,0.12)]
-              border dark:shadow-[0_2px_12px_rgba(0,0,0,0.4)]
-              rounded-xl bg-neutral-50 border-neutral-200/80 dark:bg-neutral-800 dark:border-neutral-700`}
-            style={{
-              top: railTooltip.top,
-              right: railTooltip.right,
-              width: `min(420px, calc(100vw - ${railTooltip.right + 16}px))`,
-              transform: 'translateY(-50%)',
-            }}
-          >
-            <div
-              className="text-[13px] font-semibold text-neutral-900 dark:text-neutral-100"
-              style={{
-                display: '-webkit-box',
-                WebkitLineClamp: 1,
-                WebkitBoxOrient: 'vertical',
-                overflow: 'hidden',
-                wordBreak: 'break-all',
-              }}
-            >
-              {railTooltipContent.title}
-            </div>
-            {railTooltipContent.summary && (
-              <div
-                className="mt-1 text-[13px] text-neutral-600 dark:text-neutral-300"
-                style={{
-                  display: '-webkit-box',
-                  WebkitLineClamp: 2,
-                  WebkitBoxOrient: 'vertical',
-                  overflow: 'hidden',
-                  wordBreak: 'break-all',
-                }}
-              >
-                {railTooltipContent.summary}
-              </div>
-            )}
-            {(railTooltipContent.turnPosition || railTooltipContent.timestampText) && (
-              <div className="mt-2 flex items-center justify-between gap-3 text-[12px] text-neutral-500 dark:text-neutral-400 tabular-nums">
-                {railTooltipContent.turnPosition && (
-                  <span className="shrink-0">{railTooltipContent.turnPosition}</span>
-                )}
-                {railTooltipContent.timestampText && (
-                  <span className="ml-auto shrink-0">{railTooltipContent.timestampText}</span>
-                )}
-              </div>
-            )}
-          </div>,
-          document.body
+          <ConversationTurnRail
+            sessionId={sessionId}
+            railItems={railItems}
+            currentRailIndex={currentRailIndex}
+            hasPlaceholderItems={hasPlaceholderRailItems}
+            onNavigateToRailItem={navigateToRailItem}
+          />
         )}
         {!exportImageProgress && shouldShowScrollToBottom && (
           <div className="pointer-events-none absolute bottom-4 left-0 right-0 z-20 flex items-center justify-center gap-2 px-3">
@@ -7586,11 +7702,19 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
               type="button"
               onClick={handleScrollToBottom}
               onWheel={handleScrollToBottomWheel}
-              className="pointer-events-auto inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-border bg-background text-foreground/85 shadow-[0_2px_10px_rgba(15,23,42,0.12)] transition-colors hover:bg-surface-raised hover:text-foreground dark:shadow-[0_2px_14px_rgba(0,0,0,0.36)]"
-              aria-label={i18nService.t('coworkScrollToBottom')}
+              className={hasNewProgressBelow
+                ? 'pointer-events-auto inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-full border border-primary/40 bg-background/95 px-3 text-xs font-medium text-foreground shadow-[0_3px_12px_rgba(15,23,42,0.16)] backdrop-blur-sm transition-colors hover:bg-surface-raised dark:shadow-[0_4px_16px_rgba(0,0,0,0.42)]'
+                : 'pointer-events-auto inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-border bg-background text-foreground/85 shadow-[0_2px_10px_rgba(15,23,42,0.12)] transition-colors hover:bg-surface-raised hover:text-foreground dark:shadow-[0_2px_14px_rgba(0,0,0,0.36)]'}
+              aria-label={i18nService.t(hasNewProgressBelow ? 'coworkNewProgressScrollToBottom' : 'coworkScrollToBottom')}
               title={i18nService.t('coworkScrollToBottom')}
             >
-              <ArrowDownIcon className="h-4 w-4 stroke-[2.1]" />
+              {hasNewProgressBelow && (
+                <>
+                  <span className="h-1.5 w-1.5 rounded-full bg-primary" aria-hidden="true" />
+                  <span>{i18nService.t('coworkNewProgressScrollToBottom')}</span>
+                </>
+              )}
+              <ArrowDownIcon className={hasNewProgressBelow ? 'h-3.5 w-3.5 stroke-[2.2]' : 'h-4 w-4 stroke-[2.1]'} />
             </button>
           </div>
         )}
@@ -7600,7 +7724,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       <div
         ref={promptInputAreaRef}
         className={`relative shrink-0 ${COWORK_DETAIL_GUTTER_CLASS} ${
-          isArtifactPanelExpanded ? 'z-50 bg-background pb-2 pt-1' : 'pb-4 pt-0'
+          isArtifactPanelExpanded ? 'z-50 bg-background pb-2 pt-1' : 'pb-1 pt-0'
         } ${isArtifactPanelExpanded && isExpandedPromptInputHidden ? 'hidden' : ''}`}
       >
         {isArtifactPanelExpanded && !isExpandedPromptInputHidden && (
@@ -7779,31 +7903,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         )}
         <div ref={promptContentAnchorRef} className={COWORK_DETAIL_CONTENT_CLASS}>
           <EnterpriseQuotaPrompt signal={activeEnterpriseQuotaSignal} surface="task" />
-          {btwThread && (
-            <CoworkBtwFloatingPanel
-              thread={btwThread}
-              promptAnchorRef={promptContentAnchorRef}
-              resolveLocalFilePath={resolveLocalFilePath}
-              onClose={() => dispatch(closeBtwThread(btwThread.sessionId))}
-              onClearEntries={() => dispatch(clearBtwEntries(btwThread.sessionId))}
-              onDraftChange={draft => dispatch(setBtwDraft({
-                sessionId: btwThread.sessionId,
-                draft,
-              }))}
-              onSelectedTextSnippetsChange={snippets => dispatch(
-                setBtwSelectedTextSnippets({
-                  sessionId: btwThread.sessionId,
-                  snippets,
-                }),
-              )}
-              onLocateSelectedText={handleLocateSelectedText}
-              onSubmit={handleSubmitBtwDraft}
-              onStop={runId => void coworkService.abortBtw({
-                sessionId: btwThread.sessionId,
-                runId,
-              })}
-            />
-          )}
           {showExternalGoalStatusBar && (
             <div className={`relative z-10 ${showExternalSteerPreview ? 'mb-1.5' : '-mb-px'}`}>
               <div ref={setGoalStatusBarPortalTarget} />
@@ -7816,7 +7915,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           )}
           <CoworkPromptInput
             ref={promptInputRef}
-            onSubmit={onContinue}
+            onSubmit={handlePromptSubmit}
             onStop={onStop}
             isStreaming={isSessionBusy}
             canSteer={isStreaming && !isContextBusy}
@@ -7831,46 +7930,34 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             showModelSelector={true}
             showReadOnlyContext={!isArtifactPanelExpanded}
             showNewUserWelcomeLoginOverlay={isNewUserWelcomeSession}
+            enablePageFileDrop={true}
             readOnlyContextTrailingText={isArtifactPanelExpanded ? undefined : i18nService.t('aiGeneratedDisclaimer')}
             workingDirectory={currentSession?.cwd ?? ''}
             contextAgentId={currentSession?.agentId}
             sessionId={currentSession?.id}
             goal={!remoteManaged ? currentSession?.goal : null}
             onGoalCommand={!remoteManaged && currentSession?.id ? handleGoalCommand : undefined}
+            onBtwCommand={!remoteManaged && currentSession?.id ? sideChats.submitBtwCommand : undefined}
             goalStatusBarPortalTarget={showExternalGoalStatusBar ? goalStatusBarPortalTarget : null}
             goalStatusBarAttached={!showExternalSteerPreview}
             steerPreviewPortalTarget={showExternalSteerPreview ? steerPreviewPortalTarget : null}
             contextUsageControl={(
               <div className="flex min-w-0 items-center gap-2">
-                <div ref={compactConfirmRef} className="relative inline-flex flex-shrink-0">
-                  <ContextUsageIndicator
-                    usage={contextUsage}
-                    compacting={isContextBusy}
-                    disabled={remoteManaged || !currentSession?.id}
-                    onCompact={handleCompactContext}
-                    showTooltip={!showCompactConfirm}
-                    active={showCompactConfirm}
-                    className="-mr-1"
-                  />
-                  {showCompactConfirm && (
-                    <div className="absolute bottom-full left-1/2 z-50 mb-1.5 flex -translate-x-1/2 items-center gap-2 rounded-xl border border-border bg-surface p-1.5 shadow-popover">
-                      <button
-                        type="button"
-                        onClick={handleCancelCompactContext}
-                        className="whitespace-nowrap rounded-md bg-surface-raised px-2.5 py-1 text-center text-[11px] font-medium leading-4 text-secondary transition-colors hover:text-foreground"
-                      >
-                        {i18nService.t('cancel')}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleConfirmCompactContext}
-                        className="whitespace-nowrap rounded-md bg-action px-2.5 py-1 text-center text-[11px] font-semibold leading-4 text-action-foreground transition-colors hover:bg-action-hover"
-                      >
-                        {i18nService.t('coworkContextCompactConfirmActionShort')}
-                      </button>
-                    </div>
-                  )}
-                </div>
+                <ContextUsageIndicator
+                  sessionId={currentSession?.id}
+                  usage={contextUsage}
+                  compacting={isContextBusy}
+                  showCompactAction={compactActionState.visible}
+                  compactDisabled={compactActionState.disabled}
+                  compactBlockedReason={
+                    compactActionState.blockedReasonKey
+                      ? i18nService.t(compactActionState.blockedReasonKey)
+                      : undefined
+                  }
+                  onCompact={handleConfirmCompactContext}
+                  onPopoverOpenChange={handleContextUsagePopoverOpenChange}
+                  className="-mr-1"
+                />
               </div>
             )}
           />
@@ -7943,6 +8030,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                   workingDirectory={currentSession.cwd}
                   artifacts={sessionArtifacts}
                   subagents={subagents}
+                  sideChats={sideChats.summaries}
                   hasAgentBrowserActivity={
                     browserDisplayMode === BrowserDisplayMode.InApp
                     && (hasUnreadAgentBrowserActivity || isAgentBrowserPreviewTabOpen)
@@ -7960,6 +8048,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                   }
                   onOpenSubagents={handleNewTabOpenSubagents}
                   onOpenWorkspaceChanges={handleNewTabOpenWorkspaceChanges}
+                  onCreateSideChat={!remoteManaged ? () => void sideChats.openNewSideChat({ fromNewTab: true }) : undefined}
+                  onOpenSideChat={(sideChatId) => sideChats.openExistingSideChat(sideChatId, { fromNewTab: true })}
+                  onRenameSideChat={!remoteManaged ? sideChats.renameSideChat : undefined}
+                  onDeleteSideChat={!remoteManaged ? (sideChatId) => setPendingDeleteSideChatId(sideChatId) : undefined}
                 />
               )}
               onOpenLocalFilePicker={() => void handleNewTabOpenLocalFilePicker()}
@@ -7994,6 +8086,28 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                   payload={userAttachmentPreview}
                 />
               )}
+              sideChatPanel={(
+                <SideChatPanelContent
+                  sideChat={sideChats.activeSideChat}
+                  parentSession={currentSession}
+                  loading={sideChats.isLoadingDetail}
+                  draft={sideChats.activeDraft}
+                  selectedTextSnippets={sideChats.activeSelectedTextSnippets}
+                  attachments={sideChats.activeAttachments}
+                  modelSelection={sideChats.activeModelSelection}
+                  pendingPermissions={sideChats.activePendingPermissions}
+                  resolveLocalFilePath={resolveLocalFilePath}
+                  onDraftChange={sideChats.setActiveDraft}
+                  onSelectedTextSnippetsChange={sideChats.setActiveSelectedTextSnippets}
+                  onAddAttachment={sideChats.addActiveAttachment}
+                  onRemoveAttachment={sideChats.removeActiveAttachment}
+                  onModelSelectionChange={sideChats.setActiveModelSelection}
+                  onLocateSelectedText={handleLocateSelectedText}
+                  onSend={(options) => void sideChats.sendActiveMessage(options)}
+                  onStop={sideChats.stopActiveSideChat}
+                  onRespondPermission={sideChats.respondActivePermission}
+                />
+              )}
               onAnnotationSend={handleAnnotationSendRequest}
               onAddSelectedText={addSelectedTextSnippetToDraft}
               selectedTextEnabled={!remoteManaged}
@@ -8006,6 +8120,22 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       </div>
       <ImageStudioHost sessionId={currentSession.id} />
       <MessageSpeechSession sessionId={currentSession.id} />
+      {pendingDeleteSideChatId && (
+        <AgentConfirmDialog
+          variant={AgentConfirmDialogVariant.Delete}
+          title={i18nService.t('coworkSideChatDelete')}
+          message={i18nService.t('coworkSideChatDeleteConfirm')}
+          cancelLabel={i18nService.t('cancel')}
+          confirmLabel={i18nService.t('delete')}
+          onCancel={() => setPendingDeleteSideChatId(null)}
+          onConfirm={() => {
+            const targetId = pendingDeleteSideChatId;
+            setPendingDeleteSideChatId(null);
+            setRenamingSideChatTabId(current => (current === targetId ? null : current));
+            void sideChats.deleteSideChat(targetId);
+          }}
+        />
+      )}
     </MarkdownLinkOpenerContext.Provider>
     </ArtifactFileShareProvider>
   );

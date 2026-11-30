@@ -172,7 +172,7 @@ let requestScreenAccess: ReturnType<typeof vi.fn>;
 let contextInspector: CompanionContextInspector | undefined;
 
 function create(languageClient?: CompanionLanguageClient, enginePhase: OpenClawEnginePhase = OpenClawEnginePhase.Running,
-  loadSelectionHook: () => SelectionHookModule | null = () => null) {
+  loadSelectionHook: () => SelectionHookModule | null = () => null, authGateBlocked = false) {
   reportAnalytics = vi.fn();
   guideOpenSettings = vi.fn(() => Promise.resolve());
   requestScreenAccess = vi.fn();
@@ -189,6 +189,7 @@ function create(languageClient?: CompanionLanguageClient, enginePhase: OpenClawE
   });
   manager = new DesktopCompanionManager({
     enginePhase,
+    authGateBlocked,
     reportAnalytics,
     store: {
       get: <T>(key: string) => values.get(key) as T | undefined,
@@ -1092,7 +1093,6 @@ describe('desktop companion lifecycle', () => {
       shortcut: '',
       skin: 'lobster',
       selectionToolbar: true,
-      dragAssist: true,
       contextHints: true,
       selectionExcludedApps: [],
       selectionToolbarOrder: [...DEFAULT_COMPANION_TOOLBAR_ORDER],
@@ -2098,12 +2098,12 @@ describe('stage: on-demand context and drops', () => {
     expect(manager.getState().stage).toMatchObject({ files: [], kinds: [CompanionFileKind.Image] });
   });
 
-  test('turning off drag assistance immediately dismisses an open strip', () => {
+  test('turning off the orb immediately dismisses an open drop strip', () => {
     values.set(DesktopCompanionStoreKey.Preferences, { enabled: true });
     create();
     fileDrag.emit(FileDragEvent.Start, { paths: ['/tmp/a.pdf'] });
     dragOverOrb(DesktopCompanionFileDragPhase.Enter);
-    manager.setPreferences({ dragAssist: false });
+    manager.setPreferences({ enabled: false });
     expect(manager.getState().stage.kind).toBe(DesktopCompanionStageKind.None);
     expect(manager.getState().fileDragActive).toBe(false);
     dragOverOrb(DesktopCompanionFileDragPhase.Enter);
@@ -2592,12 +2592,14 @@ describe('stage: on-demand context and drops', () => {
     expect(manager.getState().foreground).toEqual({ appId: 'com.microsoft.Excel', category: 'spreadsheet' });
   });
 
-  test('drag detection and drops stay off when the drop zone is disabled', () => {
+  test('legacy dragAssist: false preference keeps file drag assistance enabled by default', () => {
     values.set(DesktopCompanionStoreKey.Preferences, { enabled: true, dragAssist: false });
     create();
-    expect(fileDrag.start).not.toHaveBeenCalled();
+    expect(fileDrag.start).toHaveBeenCalled();
     fileDrag.emit(FileDragEvent.Start, { paths: ['/tmp/a.pdf'] });
-    expect(manager.getState().stage.kind).toBe(DesktopCompanionStageKind.None);
+    expect(manager.getState().fileDragActive).toBe(true);
+    dragOverOrb(DesktopCompanionFileDragPhase.Enter);
+    expect(manager.getState().stage.kind).toBe(DesktopCompanionStageKind.Drop);
   });
 });
 
@@ -3123,5 +3125,36 @@ describe('hover launcher', () => {
     expect(stageKind()).toBe(DesktopCompanionStageKind.None);
     vi.advanceTimersByTime(LauncherOpenDelayMs + LauncherCloseDelayMs * 2);
     expect(stageKind()).toBe(DesktopCompanionStageKind.None);
+  });
+});
+
+describe('auth gate blocking', () => {
+  test('defers orb, global shortcut, selection listener, and quick panel while authGateBlocked is true and restores when unblocked', () => {
+    const startSelection = vi.spyOn(FakeSelectionHook.prototype, 'start');
+    const stopSelection = vi.spyOn(FakeSelectionHook.prototype, 'stop');
+    values.set(DesktopCompanionStoreKey.Preferences, { enabled: true });
+    create(undefined, OpenClawEnginePhase.Running, () => FakeSelectionHook, true);
+
+    expect(mocks.windows).toHaveLength(1); // Only the main window exists; no orb was created.
+    expect(globalShortcut.register).not.toHaveBeenCalled();
+    expect(startSelection).not.toHaveBeenCalled();
+
+    manager.togglePanel(AnalyticsSource.Tray);
+    expect(manager.getState().panelVisible).toBe(false);
+    expect(openMain).toHaveBeenCalledWith(null);
+
+    manager.setAuthGateBlocked(false);
+    expect(globalShortcut.register).toHaveBeenCalledTimes(1);
+    expect(mocks.windows.length).toBeGreaterThan(1);
+    expect(startSelection).toHaveBeenCalledTimes(1);
+
+    manager.togglePanel(AnalyticsSource.Tray);
+    expect(manager.getState().panelVisible).toBe(true);
+
+    manager.setAuthGateBlocked(true);
+    expect(manager.getState().panelVisible).toBe(false);
+    expect(globalShortcut.unregister).toHaveBeenCalledTimes(1);
+    expect(orb().visible).toBe(false);
+    expect(stopSelection).toHaveBeenCalledTimes(1);
   });
 });

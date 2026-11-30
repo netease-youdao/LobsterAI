@@ -9,11 +9,14 @@ import { agentService } from '../services/agent';
 import { coworkService } from '../services/cowork';
 import {
   dispatchDshPluginsChanged,
+  DSH_PLUGIN_ORDER_CHANGED_EVENT,
   DSH_PLUGINS_CHANGED_EVENT,
   type DshEmbeddedPluginTarget,
   dshHostService,
   type DshPluginEntry,
+  type DshPluginOrderChangedDetail,
   type DshPluginsChangedDetail,
+  loadDshPluginOrder,
 } from '../services/dshHost';
 import { i18nService } from '../services/i18n';
 import { LogReporterAction, reportYdAnalyzer } from '../services/logReporter';
@@ -46,7 +49,13 @@ import {
   CoworkUiEvent,
 } from './cowork/constants';
 import CoworkSearchModal from './cowork/CoworkSearchModal';
-import { getSidebarPluginPanels } from './dsh/pluginViewModel';
+import {
+  getDshPluginPanelKey,
+  getSidebarPluginPanels,
+  partitionSidebarPluginPanels,
+  type SidebarPluginPanelItem,
+  sortPluginsByDisplayOrder,
+} from './dsh/pluginViewModel';
 import Cog6ToothIcon from './icons/Cog6ToothIcon';
 import ComposeIcon from './icons/ComposeIcon';
 import RemoteControlIcon from './icons/RemoteControlIcon';
@@ -62,6 +71,7 @@ import type { SettingsOpenOptions } from './Settings';
 import { SettingsTabId } from './settings/settingsTabs';
 import SidebarCapabilitiesMenu from './SidebarCapabilitiesMenu';
 import SidebarExperienceSlot from './SidebarExperienceSlot';
+import SidebarPluginOverflowMenu from './SidebarPluginOverflowMenu';
 import Tooltip, { TooltipAlign, TooltipPosition } from './ui/Tooltip';
 import { useSidebarPurchaseGuide } from './useSidebarPurchaseGuide';
 import { useIsWindowFullscreen } from './window/useIsWindowFullscreen';
@@ -82,7 +92,7 @@ interface SidebarProps {
   onShowConnectors: () => void;
   onShowExperts: () => void;
   onShowLibrary: () => void;
-  activePluginPanelId?: string | null;
+  activePluginPanelKey?: string | null;
   onSelectPluginPanel?: (plugin: DshEmbeddedPluginTarget) => void;
   onNewChat: () => void;
   isCollapsed: boolean;
@@ -110,7 +120,7 @@ const SidebarNewFeatureBadge = {
   ExpertsVersion: '2026-10-12',
 } as const;
 const sidebarNavItemBaseClassName =
-  'group w-full inline-flex h-[34px] items-center gap-2.5 rounded-[10px] px-2.5 text-left text-[length:var(--lobster-text-sidebarCompact)] transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35';
+  'group w-full inline-flex min-h-[34px] py-1 items-center gap-2.5 rounded-[10px] px-2.5 text-left text-[length:var(--lobster-text-sidebarCompact)] transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35';
 const sidebarNavItemClassName =
   `${sidebarNavItemBaseClassName} font-normal text-foreground/90 hover:bg-[var(--lobster-sidebar-item-hover)] hover:text-foreground`;
 const activeSidebarNavItemClassName =
@@ -220,7 +230,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   onShowConnectors,
   onShowExperts,
   onShowLibrary,
-  activePluginPanelId,
+  activePluginPanelKey,
   onSelectPluginPanel,
   onNewChat,
   isCollapsed,
@@ -263,6 +273,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   const [showExpertsNewBadge, setShowExpertsNewBadge] = useState(false);
   const [showLoginPromoTip, setShowLoginPromoTip] = useState(true);
   const [installedDshPlugins, setInstalledDshPlugins] = useState<DshPluginEntry[]>([]);
+  const [dshPluginOrder, setDshPluginOrder] = useState<string[]>([]);
   const isResizingRef = useRef(false);
   const resizeStartXRef = useRef(0);
   const resizeStartWidthRef = useRef(DEFAULT_SIDEBAR_WIDTH);
@@ -373,6 +384,13 @@ const Sidebar: React.FC<SidebarProps> = ({
       }
     };
 
+    const handlePluginOrderChanged = (event: Event) => {
+      const detail = (event as CustomEvent<DshPluginOrderChangedDetail>).detail;
+      if (detail?.order) {
+        setDshPluginOrder(detail.order);
+      }
+    };
+
     const unsubscribeHostPluginsChanged = dshHostService.onPluginsChanged(() => {
       if (externalRefreshTimer !== null) clearTimeout(externalRefreshTimer);
       externalRefreshTimer = setTimeout(() => {
@@ -384,21 +402,45 @@ const Sidebar: React.FC<SidebarProps> = ({
     });
 
     void loadPlugins();
+    void loadDshPluginOrder().then((order) => {
+      if (active) setDshPluginOrder(order);
+    });
     window.addEventListener(DSH_PLUGINS_CHANGED_EVENT, handlePluginsChanged);
+    window.addEventListener(DSH_PLUGIN_ORDER_CHANGED_EVENT, handlePluginOrderChanged);
     return () => {
       active = false;
       if (retryTimer !== null) clearTimeout(retryTimer);
       if (externalRefreshTimer !== null) clearTimeout(externalRefreshTimer);
       unsubscribeHostPluginsChanged();
       window.removeEventListener(DSH_PLUGINS_CHANGED_EVENT, handlePluginsChanged);
+      window.removeEventListener(DSH_PLUGIN_ORDER_CHANGED_EVENT, handlePluginOrderChanged);
     };
   }, []);
 
   const sidebarLanguage: 'zh' | 'en' = i18nService.getLanguage() === 'en' ? 'en' : 'zh';
-  const sidebarPluginPanels = useMemo(
-    () => getSidebarPluginPanels(installedDshPlugins, sidebarLanguage, (key) => i18nService.t(key)),
-    [installedDshPlugins, sidebarLanguage],
+  const orderedDshPlugins = useMemo(
+    () => sortPluginsByDisplayOrder(installedDshPlugins, dshPluginOrder),
+    [installedDshPlugins, dshPluginOrder],
   );
+  const sidebarPluginPanels = useMemo(
+    () => getSidebarPluginPanels(orderedDshPlugins, sidebarLanguage, (key) => i18nService.t(key)),
+    [orderedDshPlugins, sidebarLanguage],
+  );
+  const { visiblePanels: visiblePluginPanels, overflowPanels: overflowPluginPanels } = useMemo(
+    () => partitionSidebarPluginPanels(sidebarPluginPanels),
+    [sidebarPluginPanels],
+  );
+  const handleSelectPluginPanel = useCallback((panel: SidebarPluginPanelItem) => {
+    reportSidebarAction('open_plugin_panel', { activeView, isCollapsed });
+    setIsSearchOpen(false);
+    onSelectPluginPanel?.({
+      name: panel.name,
+      panelId: panel.panelId,
+      ...(panel.panelKind ? { panelKind: panel.panelKind } : {}),
+      title: panel.title,
+      ...(panel.icon ? { icon: panel.icon } : {}),
+    });
+  }, [activeView, isCollapsed, onSelectPluginPanel]);
 
   useEffect(() => {
     if (!showLoginPromo) {
@@ -876,24 +918,16 @@ const Sidebar: React.FC<SidebarProps> = ({
             />
             <span className="min-w-0 truncate">{i18nService.t('librarySidebarTitle')}</span>
           </button>
-          {sidebarPluginPanels.map((panel) => {
+          {visiblePluginPanels.map((panel) => {
+            const panelKey = getDshPluginPanelKey(panel);
             const isPanelActive =
-              activeView === MainView.PluginPanel && activePluginPanelId === panel.panelId;
+              activeView === MainView.PluginPanel && activePluginPanelKey === panelKey;
             return (
               <button
-                key={panel.panelId}
+                key={panelKey}
                 type="button"
                 title={panel.title}
-                onClick={() => {
-                  reportSidebarAction('open_plugin_panel', { activeView, isCollapsed });
-                  setIsSearchOpen(false);
-                  onSelectPluginPanel?.({
-                    name: panel.name,
-                    panelId: panel.panelId,
-                    title: panel.title,
-                    ...(panel.icon ? { icon: panel.icon } : {}),
-                  });
-                }}
+                onClick={() => handleSelectPluginPanel(panel)}
                 className={isPanelActive ? activeSidebarNavItemClassName : sidebarNavItemClassName}
                 aria-current={isPanelActive ? 'page' : undefined}
               >
@@ -912,6 +946,19 @@ const Sidebar: React.FC<SidebarProps> = ({
               </button>
             );
           })}
+          {overflowPluginPanels.length > 0 && (
+            <SidebarPluginOverflowMenu
+              panels={overflowPluginPanels}
+              activeView={activeView}
+              activePluginPanelKey={activePluginPanelKey}
+              isCollapsed={isCollapsed}
+              className={sidebarNavItemClassName}
+              activeClassName={activeSidebarNavItemClassName}
+              iconClassName={sidebarNavIconClassName}
+              activeIconClassName={activeSidebarNavIconClassName}
+              onSelect={handleSelectPluginPanel}
+            />
+          )}
         </div>
       </div>
       <div className="mx-3 shrink-0 border-t border-border" role="separator" />

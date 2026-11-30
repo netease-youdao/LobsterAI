@@ -43,6 +43,7 @@ import type {
   ModelThinkingConfig,
   ModelThinkingLevel,
 } from '../../../shared/providers/modelThinking';
+import { EMAIL_SKILL_CONFIG_DIR_NAME } from '../../../shared/skills/constants';
 import { DSH_NODE_EXEC_ARGV, DSH_RUNTIME_ENTRY_RELPATH } from '../dshRuntime';
 import {
   buildIsolatedDshBaseEnv,
@@ -118,6 +119,9 @@ export interface DshHostSkillsPolicy {
   disabledIds?: string[];
   extraDirs?: string[];
   skillsDir?: string;
+  bundledDir?: string;
+  bundledIds?: string[];
+  modelHiddenIds?: string[];
 }
 
 export interface DshHostMemoryPolicy {
@@ -149,6 +153,7 @@ export interface DshHostAgentSpec {
   systemPrompt?: string;
   workingDirectory?: string;
   allowedSkillIds: string[] | null;
+  hostCapabilities?: DshProgressiveCapability[];
   modelSelection?: {
     provider: string;
     model: string;
@@ -192,13 +197,17 @@ export interface DshHostSessionContext {
   remoteRequestId?: string | null;
   sessionId: string;
   userQuestionsDisabled?: boolean;
+  sideChat?: boolean;
+  goalToolsEnabled?: boolean;
   agentId?: string;
   coworkSessionId?: string;
   traceId?: string;
   workspaceDir?: string;
   allowedSkillIds?: string[] | null;
+  selectedSkillIds?: string[] | null;
   customSystemPrompt?: string;
   officeAgentPrompt?: string;
+  mediaTurnInstruction?: string;
   executionMode?: string;
   memoryEnabled?: boolean;
   permissionPreset?: DshPermissionPreset;
@@ -322,6 +331,8 @@ export interface DshHostManagerOptions {
   channelsBundleDir?: string | null;
   /** Path to LobsterAI's `SKILLs` directory. */
   skillsDir: string;
+  /** Optional directory storing decoupled email skill credentials (`accounts.json` / `.env`). */
+  emailConfigDir?: string;
   /** Path to Electron (or Node in tests) executable used with `ELECTRON_RUN_AS_NODE=1`. */
   executablePath: string;
   /** Optional fallback IANA timezone when `TZ` is unset in the inherited environment. */
@@ -476,6 +487,8 @@ export function buildIsolatedDshChildEnv(params: {
   bridgeSecret: string;
   workspacesDir: string;
   skillsDir: string;
+  emailAccountsPath?: string;
+  emailEnvPath?: string;
   searchPolicy: DshSearchPolicy;
   runtimeDir?: string;
   runtimeVersion?: string | null;
@@ -518,6 +531,12 @@ export function buildIsolatedDshChildEnv(params: {
   env.SKILLS_ROOT = normalizedSkillsRoot;
   env.LOBSTERAI_SKILLS_ROOT = normalizedSkillsRoot;
   env[DshHostBundleEnvVar.SearchPolicy] = params.searchPolicy;
+  if (params.emailAccountsPath?.trim()) {
+    env.EMAIL_ACCOUNTS_PATH = params.emailAccountsPath.trim();
+  }
+  if (params.emailEnvPath?.trim()) {
+    env.EMAIL_ENV_PATH = params.emailEnvPath.trim();
+  }
 
   if (params.executablePath?.trim()) {
     env.LOBSTERAI_ELECTRON_PATH = params.executablePath.trim();
@@ -580,6 +599,7 @@ export class DshHostManager extends EventEmitter {
   private readonly dshHomeDir: string;
   private readonly profileDir: string;
   private readonly workspacesDir: string;
+  private readonly emailConfigDir: string;
   private readonly bridgeSecret: string;
 
   private phase: DshHostPhase = DshHostPhase.Stopped;
@@ -631,6 +651,7 @@ export class DshHostManager extends EventEmitter {
     this.dshHomeDir = path.join(options.userDataDir, DSH_PROFILE_DIR_NAME);
     this.profileDir = resolveLobsterDshProfileDir(this.dshHomeDir);
     this.workspacesDir = path.join(options.userDataDir, WORKSPACES_DIR_NAME);
+    this.emailConfigDir = options.emailConfigDir ?? path.join(options.userDataDir, EMAIL_SKILL_CONFIG_DIR_NAME);
     this.bridgeSecret = randomBytes(32).toString('hex');
   }
 
@@ -944,6 +965,7 @@ export class DshHostManager extends EventEmitter {
   // ── Internal Boot & Supervision ────────────────────────────────────────────
 
   private async doStart(): Promise<void> {
+    const startRequestedAt = performance.now();
     this.lastError = null;
     this.setPhase(DshHostPhase.Starting);
 
@@ -972,8 +994,9 @@ export class DshHostManager extends EventEmitter {
         dshHomeDir: this.dshHomeDir,
       });
 
-      const launchUrl = await this.spawnAndWaitForLaunchUrl(launchInfo.entryPath, childEnv);
+      const launchUrl = await this.spawnAndWaitForLaunchUrl(launchInfo.entryPath, childEnv, startRequestedAt);
       const owner = this.child;
+      const readyUrlAt = performance.now();
 
       const client = this.options.clientFactory
         ? this.options.clientFactory()
@@ -984,6 +1007,28 @@ export class DshHostManager extends EventEmitter {
       });
       client.on?.('connected', () => {
         if (this.client === client) this.setDisconnectedAt(null);
+      });
+      client.on?.('remote:plugin-manager/install-state', (progress: unknown) => {
+        if (this.client !== client) return;
+        if (
+          progress
+          && typeof progress === 'object'
+          && typeof (progress as { requestId?: unknown }).requestId === 'string'
+          && typeof (progress as { phase?: unknown }).phase === 'string'
+        ) {
+          this.emit('pluginInstallState', progress);
+        }
+      });
+      client.on?.('remote:plugin-manager/install-log', (chunk: unknown) => {
+        if (this.client !== client) return;
+        if (
+          chunk
+          && typeof chunk === 'object'
+          && typeof (chunk as { jobId?: unknown }).jobId === 'string'
+          && typeof (chunk as { text?: unknown }).text === 'string'
+        ) {
+          this.emit('pluginInstallLog', chunk);
+        }
       });
       client.on?.('remote:plugin-manager/update-state', (progress: unknown) => {
         if (this.client !== client) return;
@@ -1005,6 +1050,9 @@ export class DshHostManager extends EventEmitter {
       if (health && 'ok' in health && health.ok === false) {
         throw new Error(`DSH host health check failed: ${JSON.stringify(health)}`);
       }
+      const healthyAt = performance.now();
+      const startupTag = `[DshStartup] pid=${owner?.pid ?? 'unknown'}`;
+      console.log(`${startupTag} stage=health-ok phaseMs=${Math.round(healthyAt - readyUrlAt)}`);
 
       this.authenticatedWebUrl = launchUrl;
       this.origin = new URL(launchUrl).origin;
@@ -1016,6 +1064,9 @@ export class DshHostManager extends EventEmitter {
       await this.replayCachedSyncs(client);
       if (this.child !== owner) throw new Error('DSH host exited during startup');
       this.setDisconnectedAt(null);
+      const readyAt = performance.now();
+      console.log(`${startupTag} stage=host-ready phaseMs=${Math.round(readyAt - healthyAt)}`
+        + ` totalMs=${Math.round(readyAt - startRequestedAt)}`);
       this.setPhase(DshHostPhase.Ready);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -1100,6 +1151,8 @@ export class DshHostManager extends EventEmitter {
       bridgeSecret: this.bridgeSecret,
       workspacesDir: this.workspacesDir,
       skillsDir: this.options.skillsDir,
+      emailAccountsPath: path.join(this.emailConfigDir, 'accounts.json'),
+      emailEnvPath: path.join(this.emailConfigDir, '.env'),
       searchPolicy: this.options.searchPolicy ?? DshSearchPolicy.AllowAll,
       runtimeDir: this.options.runtimeDir,
       runtimeVersion: this.runtimeVersion,
@@ -1147,7 +1200,9 @@ export class DshHostManager extends EventEmitter {
     return prepared;
   }
 
-  private spawnAndWaitForLaunchUrl(launchEntryPath: string, childEnv: NodeJS.ProcessEnv): Promise<string> {
+  private spawnAndWaitForLaunchUrl(
+    launchEntryPath: string, childEnv: NodeJS.ProcessEnv, startRequestedAt: number,
+  ): Promise<string> {
     const args = [
       ...DSH_NODE_EXEC_ARGV,
       launchEntryPath,
@@ -1167,9 +1222,13 @@ export class DshHostManager extends EventEmitter {
       windowsHide: true,
     });
     this.child = child;
+    const spawnStartedAt = performance.now();
 
     const bootTimeoutMs = this.options.bootTimeoutMs ?? resolveDefaultDshBootTimeoutMs();
-    const spawnStartedAt = Date.now();
+    const startupTag = `[DshStartup] pid=${child.pid ?? 'unknown'}`;
+    const layout = path.normalize(this.options.runtimeDir).split(path.sep).includes('app.asar') ? 'asar' : 'directory';
+    console.log(`${startupTag} stage=spawn prepareMs=${Math.round(spawnStartedAt - startRequestedAt)}`
+      + ` runtime=${this.runtimeVersion ?? 'unknown'} layout=${layout} target=${process.platform}-${process.arch}`);
 
     return new Promise<string>((resolve, reject) => {
       let stderrBuf = '';
@@ -1189,7 +1248,8 @@ export class DshHostManager extends EventEmitter {
           if (match) {
             settled = true;
             clearTimeout(timer);
-            console.log(`[DSH Host] ready URL received in ${Date.now() - spawnStartedAt}ms`);
+            const spawnToUrlMs = Math.round(performance.now() - spawnStartedAt);
+            console.log(`[DSH Host] ready URL received in ${spawnToUrlMs}ms ${startupTag} stage=ready-url spawnToUrlMs=${spawnToUrlMs}`);
             resolve(match[1]);
           }
         }
@@ -1556,7 +1616,8 @@ export class DshHostManager extends EventEmitter {
       res.end(JSON.stringify({ error: `Unknown bridge route: ${pathname}` }));
     } catch (error) {
       if (res.destroyed) return;
-      const message = error instanceof Error ? error.message : String(error);
+      console.warn('[DshHostManager] Bridge request failed:', error);
+      const message = error instanceof Error ? error.message : 'Bridge request failed';
       if (res.headersSent) {
         res.end(JSON.stringify({ bridgeError: message }));
       } else {

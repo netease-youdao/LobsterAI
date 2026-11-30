@@ -37,8 +37,9 @@ test('the immediate local submission overlay prevents a second decision before i
 test('an idle desktop approval permits local actions and retains the operation risk warning', () => {
   const html = render('idle');
   expect(html).not.toContain('disabled=""');
-  expect(html).toContain('coworkApproveOnce');
-  expect(html).toContain('coworkCautionOperation');
+  expect(html).toContain('coworkApprovalAllowOnce');
+  expect(html).toContain('coworkApprovalWhyAskCaution');
+  expect(html).toContain('coworkApprovalRiskFileDelete');
 });
 
 test('a legacy local plugin that only offers permanent permission is never mislabeled allow once', () => {
@@ -48,5 +49,5 @@ test('a legacy local plugin that only offers permanent permission is never misla
     onRespond: vi.fn(),
   }));
   expect(html).toContain('coworkApproveAlways');
-  expect(html).not.toContain('coworkApproveOnce');
+  expect(html).not.toContain('coworkApprovalAllowOnce');
 });

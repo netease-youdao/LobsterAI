@@ -6,8 +6,15 @@ import {
   AgentSource,
   SubagentCollaborationMode,
 } from '../../../shared/agent/constants';
+import { DshProgressiveCapability } from '../../../shared/dshEngine/hostConstants';
+import { CoreSkillId } from '../../../shared/skills/constants';
 import type { Agent } from '../../coworkStore';
-import { buildDshHostAgentSpecs, resolveAllowedSkillIdsForTurn } from './dshAgentSync';
+import {
+  buildDshHostAgentSpecs,
+  resolveAllowedSkillIdsForTurn,
+  resolveHostCapabilitiesForAgent,
+  resolveSelectedSkillIdsForTurn,
+} from './dshAgentSync';
 
 function makeAgent(overrides: Partial<Agent> & { id: string; name: string }): Agent {
   return {
@@ -207,6 +214,26 @@ describe('buildDshHostAgentSpecs', () => {
   });
 });
 
+describe('resolveSelectedSkillIdsForTurn', () => {
+  test.each(['/skill-creator', '  /skill-creator 帮我创建技能', '/skill-creator\n新建技能'])(
+    'combines a leading command with the picker selection for %j',
+    message => {
+      expect(resolveSelectedSkillIdsForTurn(message)).toEqual([CoreSkillId.SkillCreator]);
+      const picked = [CoreSkillId.Docx, CoreSkillId.SkillCreator];
+      expect(resolveSelectedSkillIdsForTurn(message, picked)).toEqual(picked);
+      expect(resolveSelectedSkillIdsForTurn(message, [CoreSkillId.Docx])).toEqual(picked);
+    },
+  );
+
+  test.each(['继续', '解释 /skill-creator', '`/skill-creator`', '/skill-creator-1', '/skill-creator/SKILL.md'])(
+    'leaves ordinary text and other identifiers alone for %j',
+    message => {
+      expect(resolveSelectedSkillIdsForTurn(message)).toEqual([]);
+      expect(resolveSelectedSkillIdsForTurn(message, [CoreSkillId.Docx])).toEqual([CoreSkillId.Docx]);
+    },
+  );
+});
+
 describe('resolveAllowedSkillIdsForTurn', () => {
   test('returns empty array when optionSkillIds is explicitly empty (Plan Mode suppression)', () => {
     expect(resolveAllowedSkillIdsForTurn({
@@ -269,5 +296,34 @@ describe('resolveAllowedSkillIdsForTurn', () => {
       agentSkillIds: [],
       optionSkillIds: ['docx'],
     })).toBeNull();
+  });
+
+  test('resolves hostCapabilities for Xiaohongshu experts, prompt-referenced html-render, and skin-creator agents', () => {
+    expect(resolveHostCapabilitiesForAgent(
+      makeAgent({ id: 'xhs-1', name: '小红书编辑', presetId: 'xiaohongshu-editor' }),
+    )).toEqual([DshProgressiveCapability.HtmlRender]);
+
+    expect(resolveHostCapabilitiesForAgent(
+      makeAgent({
+        id: 'poster-expert',
+        name: '海报专家',
+        systemPrompt: 'Use lobsterai_render_html_to_image to export posters.',
+      }),
+    )).toEqual([DshProgressiveCapability.HtmlRender]);
+
+    expect(resolveHostCapabilitiesForAgent(
+      makeAgent({ id: 'skin-agent', name: '换肤助手', skillIds: ['skin-creator'] }),
+    )).toEqual([DshProgressiveCapability.SkinManage]);
+
+    expect(resolveHostCapabilitiesForAgent(
+      makeAgent({ id: 'plain-agent', name: '普通助手' }),
+    )).toEqual([]);
+
+    const specs = buildDshHostAgentSpecs({
+      agents: [
+        makeAgent({ id: 'xhs-1', name: '小红书编辑', presetId: 'xiaohongshu-editor' }),
+      ],
+    });
+    expect(specs[0]?.hostCapabilities).toEqual([DshProgressiveCapability.HtmlRender]);
   });
 });

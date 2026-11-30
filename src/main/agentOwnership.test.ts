@@ -32,7 +32,8 @@ function fixture(filename = ':memory:') {
       subagent_allow_agent_ids TEXT DEFAULT '[]',enabled INTEGER DEFAULT 1,
       pinned INTEGER DEFAULT 0,pin_order INTEGER,sort_order INTEGER,is_default INTEGER DEFAULT 0,source TEXT DEFAULT 'custom',
       preset_revision INTEGER,preset_id TEXT DEFAULT '',created_at INTEGER DEFAULT 1,updated_at INTEGER DEFAULT 1);
-    CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,agent_id TEXT,status TEXT,title TEXT,created_at INTEGER,updated_at INTEGER);
+    CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,agent_id TEXT,scheduled_task_id TEXT,parent_session_id TEXT,
+      status TEXT,title TEXT,created_at INTEGER,updated_at INTEGER);
     CREATE TABLE cowork_messages(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,content TEXT,metadata TEXT,created_at INTEGER,sequence INTEGER);
     CREATE TABLE user_memories(id TEXT PRIMARY KEY,status TEXT,is_explicit INTEGER,updated_at INTEGER);
     CREATE TABLE user_memory_sources(memory_id TEXT,session_id TEXT,is_active INTEGER);

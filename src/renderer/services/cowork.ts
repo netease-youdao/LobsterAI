@@ -15,6 +15,7 @@ import {
 import {
   COWORK_MESSAGE_PAGE_SIZE,
   COWORK_SESSION_PAGE_SIZE,
+  COWORK_TEMP_SESSION_ID_PREFIX,
   CoworkContextUsageRefreshMode,
   type CoworkContextUsageRefreshMode as CoworkContextUsageRefreshModeType,
   CoworkContextUsageSource,
@@ -38,8 +39,17 @@ import {
 } from '../../shared/cowork/steer';
 import { MediaProtocol } from '../../shared/media/constants';
 import type { ModelPresetId } from '../../shared/modelPresets/constants';
-import { OpenClawLoopbackRepairOutcome } from '../../shared/openclawEngine/constants';
+import {
+  OpenClawEnginePhase,
+  OpenClawLoopbackRepairOutcome,
+} from '../../shared/openclawEngine/constants';
 import type { ModelThinkingLevel } from '../../shared/providers/modelThinking';
+import {
+  getSessionRestoreWindow,
+  sessionViewportStore,
+} from '../components/cowork/conversationSessionScrollState';
+import { clearHeightCache } from '../components/cowork/LazyRenderTurn';
+import { hasPendingConversationSearch } from '../components/cowork/pendingConversationSearch';
 import { store } from '../store';
 import { sameAccountContext } from '../store/accountSessionBoundary';
 import { clearSessionArtifacts } from '../store/slices/artifactSlice';
@@ -88,6 +98,7 @@ import {
   updateSteerStatus,
   updateToolUseMediaStatus,
 } from '../store/slices/coworkSlice';
+import { clearParentSideChats } from '../store/slices/sideChatSlice';
 import { clearActiveSkills, setActiveSkillIds } from '../store/slices/skillSlice';
 import type {
   CoworkConfigUpdate,
@@ -176,8 +187,7 @@ const hasRecentMatchingErrorMessage = (
   });
 };
 
-const CONTEXT_USAGE_REFRESH_DELAY_MS = 800;
-const FINAL_CONTEXT_USAGE_REFRESH_DELAYS_MS = [800, 2500, 6000, 12000] as const;
+const SESSION_ENTRY_CONTEXT_USAGE_REFRESH_COOLDOWN_MS = 1_500;
 const CONTEXT_USAGE_AUTO_SUPPRESSION_MS = 5 * 60 * 1000;
 const CONTEXT_USAGE_REFRESH_BACKOFF_MS = 30_000;
 const MANUAL_CONTEXT_COMPACTION_WATCHDOG_MS = 130_000;
@@ -212,10 +222,10 @@ class CoworkService {
   // discard an in-flight full rail index load.
   private railIndexRequestGeneration = 0;
   private railIndexInFlightBySessionId = new Map<string, Promise<CoworkMessageRailIndexItem[]>>();
-  private contextUsageRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private contextUsageInFlightBySessionId = new Map<string, Promise<CoworkContextUsage | null>>();
   private contextUsageAutoSuppressedUntilBySessionId = new Map<string, number>();
   private contextUsageBackoffUntil = new Map<string, number>();
+  private sessionEntryContextUsageRefreshAt = new Map<string, number>();
   private contextCompactionWatchdogs = new Map<string, ReturnType<typeof setTimeout>>();
   private newUserWelcomeAnimationTimer: ReturnType<typeof setInterval> | null = null;
   private readonly btwAbortRunIds = new Set<string>();
@@ -545,7 +555,8 @@ class CoworkService {
     const completeCleanup = cowork.onStreamComplete(({ sessionId }) => {
       store.dispatch(updateSessionStatus({ sessionId, status: 'completed' }));
       this.setCurrentSessionStreaming(sessionId, false, 'stream_complete');
-      this.scheduleFinalContextUsageRefresh(sessionId, true);
+      this.clearAutomaticContextUsageSuppression(sessionId);
+      this.contextUsageBackoffUntil.delete(sessionId);
       this.queuedFollowUpCoordinator.handleSessionCompleted(sessionId);
     });
     this.streamListenerCleanups.push(completeCleanup);
@@ -642,47 +653,11 @@ class CoworkService {
     return /session .* is still running/i.test(error);
   }
 
-  private scheduleContextUsageRefresh(
-    sessionId: string,
-    notifyCompaction: boolean,
-    delayMs = CONTEXT_USAGE_REFRESH_DELAY_MS,
-    mode: CoworkContextUsageRefreshModeType = CoworkContextUsageRefreshMode.Auto,
-  ): void {
-    const backoffUntil = this.contextUsageBackoffUntil.get(sessionId) ?? 0;
-    if (backoffUntil > Date.now()) {
-      return;
-    }
-    const timerKey = `${sessionId}:${delayMs}:${mode}`;
-    const existing = this.contextUsageRefreshTimers.get(timerKey);
-    if (existing) {
-      clearTimeout(existing);
-    }
-    const timer = setTimeout(() => {
-      this.contextUsageRefreshTimers.delete(timerKey);
-      void this.refreshContextUsage(sessionId, { notifyCompaction, mode });
-    }, delayMs);
-    this.contextUsageRefreshTimers.set(timerKey, timer);
-  }
-
-  private clearContextUsageRefreshTimers(sessionId: string): void {
-    for (const [timerKey, timer] of this.contextUsageRefreshTimers.entries()) {
-      if (!timerKey.startsWith(`${sessionId}:`)) {
-        continue;
-      }
-      clearTimeout(timer);
-      this.contextUsageRefreshTimers.delete(timerKey);
-    }
-  }
-
-  private scheduleFinalContextUsageRefresh(sessionId: string, notifyCompaction: boolean): void {
-    for (const delayMs of FINAL_CONTEXT_USAGE_REFRESH_DELAYS_MS) {
-      this.scheduleContextUsageRefresh(sessionId, notifyCompaction, delayMs, CoworkContextUsageRefreshMode.PostRun);
-    }
-  }
-
   private handleContextUsageUpdate(usage: CoworkContextUsage, notifyCompaction: boolean): void {
     const state = store.getState().cowork;
     const previous = state.contextUsageBySessionId[usage.sessionId];
+    this.clearAutomaticContextUsageSuppression(usage.sessionId);
+    this.contextUsageBackoffUntil.delete(usage.sessionId);
     store.dispatch(setContextUsage(usage));
 
     const nextCount = usage.compactionCount;
@@ -716,7 +691,6 @@ class CoworkService {
 
   private enterContextUsageBackoff(sessionId: string): void {
     this.contextUsageBackoffUntil.set(sessionId, Date.now() + CONTEXT_USAGE_REFRESH_BACKOFF_MS);
-    this.clearContextUsageRefreshTimers(sessionId);
   }
 
   async refreshContextUsage(
@@ -794,6 +768,25 @@ class CoworkService {
 
     this.contextUsageInFlightBySessionId.set(sessionId, request);
     return request;
+  }
+
+  refreshContextUsageForSessionEntry(sessionId: string): void {
+    if (!sessionId || sessionId.startsWith(COWORK_TEMP_SESSION_ID_PREFIX)) return;
+    if (this.openClawStatus && this.openClawStatus.phase !== OpenClawEnginePhase.Running) {
+      return;
+    }
+
+    const now = Date.now();
+    const lastRefreshAt = this.sessionEntryContextUsageRefreshAt.get(sessionId) ?? 0;
+    if (now - lastRefreshAt < SESSION_ENTRY_CONTEXT_USAGE_REFRESH_COOLDOWN_MS) {
+      return;
+    }
+
+    this.sessionEntryContextUsageRefreshAt.set(sessionId, now);
+    void this.refreshContextUsage(sessionId, {
+      notifyCompaction: false,
+      mode: CoworkContextUsageRefreshMode.Auto,
+    });
   }
 
   async compactContext(sessionId: string): Promise<boolean> {
@@ -885,21 +878,30 @@ class CoworkService {
     // Describes one refused request while the gateway keeps running; broadcasting
     // it as "starting" would pin the global startup overlay until a later event.
     if (isConfigApplyPendingStatus(status)) return;
+    const wasRunning = this.openClawStatus?.phase === OpenClawEnginePhase.Running;
     this.openClawStatus = status;
     this.openClawStatusListeners.forEach((listener) => {
       listener(status);
     });
+    if (!wasRunning && status.phase === OpenClawEnginePhase.Running) {
+      this.contextUsageAutoSuppressedUntilBySessionId.clear();
+      this.contextUsageBackoffUntil.clear();
+      this.sessionEntryContextUsageRefreshAt.clear();
+      const activeSessionId = store.getState().cowork.currentSession?.id;
+      if (activeSessionId && !activeSessionId.startsWith(COWORK_TEMP_SESSION_ID_PREFIX)) {
+        this.refreshContextUsageForSessionEntry(activeSessionId);
+      }
+    }
   }
 
   private cleanupListeners(): void {
     this.streamListenerCleanups.forEach(cleanup => cleanup());
     this.streamListenerCleanups = [];
     this.openClawEngineListenerAttached = false;
-    this.contextUsageRefreshTimers.forEach(timer => clearTimeout(timer));
-    this.contextUsageRefreshTimers.clear();
     this.contextUsageInFlightBySessionId.clear();
     this.contextUsageAutoSuppressedUntilBySessionId.clear();
     this.contextUsageBackoffUntil.clear();
+    this.sessionEntryContextUsageRefreshAt.clear();
     this.messageWindowRequestGeneration += 1;
     this.railIndexRequestGeneration += 1;
     this.railIndexInFlightBySessionId.clear();
@@ -1279,6 +1281,7 @@ class CoworkService {
       return false;
     }
 
+    sessionViewportStore.delete(options.sessionId);
     this.setCurrentSessionStreaming(options.sessionId, true, 'continue_session_requested');
     store.dispatch(updateSessionStatus({ sessionId: options.sessionId, status: 'running' }));
 
@@ -1776,6 +1779,9 @@ class CoworkService {
     const result = await accountBoundRequest(async () => cowork.deleteSession(sessionId));
     if (result.success) {
       this.queuedFollowUpCoordinator.clearSession(sessionId);
+      sessionViewportStore.delete(sessionId);
+      clearHeightCache(sessionId);
+      store.dispatch(clearParentSideChats(sessionId));
       store.dispatch(deleteSessionAction(sessionId));
       return { success: true };
     }
@@ -1790,7 +1796,12 @@ class CoworkService {
 
     const result = await accountBoundRequest(async () => cowork.deleteSessions(sessionIds));
     if (result.success) {
-      sessionIds.forEach(sessionId => this.queuedFollowUpCoordinator.clearSession(sessionId));
+      sessionIds.forEach(sessionId => {
+        this.queuedFollowUpCoordinator.clearSession(sessionId);
+        clearHeightCache(sessionId);
+        store.dispatch(clearParentSideChats(sessionId));
+      });
+      sessionViewportStore.deleteMany(sessionIds);
       store.dispatch(deleteSessionsAction(sessionIds));
       return true;
     }
@@ -1867,8 +1878,15 @@ class CoworkService {
         const invalidate = (railIndex?: CoworkMessageRailIndexItem[]) => {
           if (invalidated || !accountIsCurrent()) return;
           invalidated = true;
+          this.clearAutomaticContextUsageSuppression(sessionId);
+          this.contextUsageBackoffUntil.delete(sessionId);
+          this.sessionEntryContextUsageRefreshAt.delete(sessionId);
           store.dispatch(invalidateEditedHistory(sessionId));
           store.dispatch(clearSessionArtifacts(sessionId));
+          clearHeightCache(sessionId);
+          if (!options.keepLoadedRange) {
+            sessionViewportStore.delete(sessionId);
+          }
           if (railIndex) store.dispatch(setMessageRailIndex({ sessionId, items: railIndex }));
         };
         const isCurrent = store.getState().cowork.currentSessionId === sessionId;
@@ -2146,11 +2164,72 @@ class CoworkService {
               return previouslyLoadedSession;
             }
           }
+        } else if (
+          !options.historyReplaced
+          && previouslyLoadedSession?.id !== sessionId
+          && cowork.getSessionMessages
+          && !hasPendingConversationSearch(sessionId)
+        ) {
+          const savedViewport = sessionViewportStore.get(sessionId);
+          const defaultMessageIds = new Set(session.messages.map(message => message.id));
+          const restoreWindow = getSessionRestoreWindow(
+            savedViewport,
+            session.messagesOffset,
+            session.messages.length,
+            session.totalMessages,
+            defaultMessageIds,
+          );
+          if (restoreWindow) {
+            try {
+              const pageResult = await cowork.getSessionMessages({
+                sessionId,
+                offset: restoreWindow.offset,
+                limit: restoreWindow.limit,
+              });
+              if (requestId !== this.latestLoadSessionRequestId) {
+                this.logDiagnostic('debug', `ignored stale restored window load result for session ${sessionId}.`);
+                return session;
+              }
+              const containsExpected = !restoreWindow.expectedMessageId
+                || Boolean(pageResult?.messages?.some(message => message.id === restoreWindow.expectedMessageId));
+              if (pageResult?.success && pageResult.messages && pageResult.messages.length > 0 && containsExpected) {
+                session = {
+                  ...session,
+                  messages: pageResult.messages,
+                  messagesOffset: pageResult.offset ?? restoreWindow.offset,
+                  totalMessages: pageResult.total ?? session.totalMessages,
+                  leadingTurnStartTimestamp: pageResult.leadingTurnStartTimestamp ?? null,
+                  leadingTurnUsage: pageResult.leadingTurnUsage ?? null,
+                };
+                this.logDiagnostic(
+                  'debug',
+                  `restored saved history window for session ${sessionId}; returned ${session.messages.length} of ${session.totalMessages} messages from offset ${session.messagesOffset}.`,
+                );
+              } else if (pageResult?.success && restoreWindow.expectedMessageId && !containsExpected) {
+                this.logDiagnostic(
+                  'debug',
+                  `saved reading anchor for session ${sessionId} was no longer present in the restored window; falling back to latest page.`,
+                );
+                sessionViewportStore.delete(sessionId);
+              }
+            } catch (error) {
+              this.logDiagnostic(
+                'warn',
+                `failed to pre-fetch saved reading window for session ${sessionId}; falling back to latest page.`,
+                error,
+              );
+            }
+          }
+        }
+        const currentSessionBeforeApply = store.getState().cowork.currentSession;
+        if (currentSessionBeforeApply?.id && currentSessionBeforeApply.id !== sessionId) {
+          sessionViewportStore.captureActiveViewport(currentSessionBeforeApply.id);
         }
         if (options.isCurrent && !options.isCurrent()) return null;
         options.beforeApply?.();
         store.dispatch(setCurrentSession(session));
         this.setCurrentSessionStreaming(sessionId, session.status === 'running', 'load_session_completed');
+        this.refreshContextUsageForSessionEntry(sessionId);
         void this.loadSessionMessageRailIndex(sessionId);
         void cowork.markSessionViewed?.(sessionId).catch((error: unknown) => {
           console.warn('[CoworkService] failed to mark session viewed:', error);
@@ -2896,6 +2975,10 @@ class CoworkService {
   }
 
   clearSession(options: { restoreAgentSkills?: boolean } = {}): void {
+    const activeSessionId = store.getState().cowork.currentSession?.id;
+    if (activeSessionId) {
+      sessionViewportStore.captureActiveViewport(activeSessionId);
+    }
     resetDraftAnalytics();
     // Invalidate an in-flight load so an old history/IM session cannot replace
     // the new-task view after the user has explicitly left that session.
@@ -2926,6 +3009,7 @@ class CoworkService {
   destroy(): void {
     this.clearNewUserWelcomeAnimation();
     this.cleanupListeners();
+    this.openClawStatus = null;
     this.openClawStatusListeners.clear();
     this.initialized = false;
     this.initPromise = null;

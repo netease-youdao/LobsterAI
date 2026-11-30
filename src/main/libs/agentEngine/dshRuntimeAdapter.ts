@@ -13,6 +13,10 @@ import {
   CoworkSystemMessageKind,
 } from '../../../common/coworkSystemMessages';
 import type { OpenClawSessionPatch } from '../../../common/openclawSession';
+import {
+  CleanupCapabilityKind,
+  DECISION_MODEL_JEV_ITEM_ID,
+} from '../../../shared/contextCleanup/constants';
 import type { ApprovalDecisionOptions, ApprovalReconcileOptions, DualApprovalConfiguration } from '../../../shared/cowork/approval';
 import {
   BrowserAnnotationScreenshotStatus,
@@ -40,9 +44,11 @@ import {
 } from '../../../shared/cowork/selectedText';
 import { type CoworkSteerResponse, CoworkSteerStatus } from '../../../shared/cowork/steer';
 import { isDshSubagentSpawn } from '../../../shared/cowork/subagent';
+import { DECISION_EVALUATE_TOOL_NAME } from '../../../shared/decisionModel/constants';
 import {
   DEFAULT_DSH_PERMISSION_PRESET,
   DSH_APPROVAL_REQUEST_ID_PREFIX,
+  DSH_HTML_RENDER_TOOL,
   DSH_QUESTION_REQUEST_ID_PREFIX,
   DSH_SESSION_ID_PREFIX,
   DshApprovalPermissionAction,
@@ -73,15 +79,17 @@ import {
 import { USER_CONTEXT_WINDOW_SELECTION_PREFIX } from '../../../shared/providers/modelContextWindow';
 import { RemoteInputOperationPhase } from '../../../shared/remote/input';
 import type { QuestionAnswers, QuestionDecisionOptions, QuestionStatus } from '../../../shared/remote/questions';
+import { SkinToolName } from '../../../shared/skin/constants';
 import type { CoworkMessage, CoworkSessionStatus } from '../../coworkStore';
 import { t } from '../../i18n';
 import { payloadHash } from '../../remote/canonical';
 import type { QuestionRegistration } from '../../remote/remoteQuestionService';
 import type { RemoteStore } from '../../remote/remoteStore';
 import { assertAgentSettingsLocalWriteAllowed } from '../agentSettingsConversation/runtime';
-import { getCommandDangerLevel } from '../commandSafety';
+import { analyzeCommandDanger } from '../commandSafety';
 import type { CoworkMessageEditStore } from '../coworkMessageEditStore';
 import type { CoworkMessageVersionStore } from '../coworkMessageVersionStore';
+import { resolveSelectedSkillIdsForTurn } from '../dsh/dshAgentSync';
 import { DshDesktopStop } from '../dsh/dshDesktopStop';
 import { isGoalCommandPrompt, withLocalGoalCommand } from '../dsh/dshGoalPrompt';
 import {
@@ -101,16 +109,19 @@ import { applyDshTranscriptPage } from '../dsh/dshRemoteTranscript';
 import { DshRemoteTurnEvidence, DshRemoteTurnStatus } from '../dsh/dshRemoteTurnEvidence';
 import { DshSessionPermissionUpdate } from '../dsh/dshSessionPermissionUpdate';
 import { publicDshEventData } from '../dsh/dshSettingsToolPrivacy';
+import type { DshSideChatManager } from '../dsh/dshSideChatManager';
 import { DshChildEvent, record } from '../dsh/dshSubagentHistory';
 import type { DshSubagentSessions } from '../dsh/dshSubagentSessions';
 import { admitDshPrompt, DshAdmissionUnconfirmedError, followDshTurn, isDshTransportError, untilAborted } from '../dsh/dshTurnRecovery';
-import type {
-  DshCommandSubmitAttachment,
-  DshPromptPart,
-  DshSessionUpdateQueueParams,
-  DshTypertClient,
-  DshWaterfallEvent,
-  DshWaterfallOutcome,
+import {
+  type DshCommandSubmitAttachment,
+  type DshPromptPart,
+  type DshSessionControlFrame,
+  DshSessionControlFrameType,
+  type DshSessionUpdateQueueParams,
+  type DshTypertClient,
+  type DshWaterfallEvent,
+  type DshWaterfallOutcome,
 } from '../dsh/dshTypertClient';
 import { createCoworkLlmTrace } from '../llmTrace';
 import { registerLlmUsageContext } from '../llmUsageContext';
@@ -123,6 +134,7 @@ import { toPersistedMediaReferences } from './messageEditMedia';
 import type { CoworkSteerDispatch } from './types';
 import type {
   CoworkContextUsage,
+  CoworkContextUsageBreakdown,
   CoworkContinueOptions,
   CoworkRuntime,
   CoworkRuntimeEvents,
@@ -137,6 +149,7 @@ import { CoworkRuntimeDiagnosticEvent, CoworkRuntimeLifecycleEvent } from './typ
 
 export interface DshAdapterSessionRecord {
   id: string;
+  scheduledTaskId?: string | null;
   userQuestionsDisabled?: boolean;
   cwd: string;
   status?: CoworkSessionStatus;
@@ -164,6 +177,7 @@ export interface DshCoworkStorePort {
   messageVersions?: CoworkMessageVersionStore;
   getSession(sessionId: string, messageLimit?: number): DshAdapterSessionRecord | null | undefined;
   getTranscriptPageRows?(sessionId: string, requestId: string, seqs: number[], linkedSteerCount: number, resultCallIds: string[]): CoworkMessage[];
+  getSessionIdByClaudeSessionId?(claudeSessionId: string): string | null;
   getLatestUserMessage?(sessionId: string): CoworkMessage | null;
   getMessage?(sessionId: string, messageId: string): CoworkMessage | null;
   addMessage(
@@ -214,6 +228,10 @@ export type DshReadBrowserAnnotationAsset = (identity: {
 export interface DshRuntimeAdapterDeps {
   subagentSessions?: Pick<DshSubagentSessions, 'observeCatalog' | 'observeNotice' | 'getOwningSessionId' | 'setTask'>
     & Partial<Pick<DshSubagentSessions, 'setDelegatedAgent' | 'getRemoteBinding'>>;
+  sideChatManager?: Pick<
+    DshSideChatManager,
+    'resolveSideChatOwner' | 'handleWaterfall' | 'stopAll' | 'deleteSideChatsForParent'
+  >;
   hostManager: Pick<
     DshHostManager,
     'start' | 'isReady' | 'getClient' | 'bindSessionContext' | 'deleteSessionFiles'
@@ -231,6 +249,8 @@ export interface DshRuntimeAdapterDeps {
     agentId: string,
     optionSkillIds?: string[],
   ) => string[] | null;
+  resolveAgentHostCapabilities?: (agentId: string) => DshProgressiveCapability[];
+  onCapabilityUsed?: (event: { kind: CleanupCapabilityKind; itemId: string }) => void;
   waitForMcpConnections?: (signal: AbortSignal) => Promise<void>;
   resolveDefaultPermissionPreset?: () => DshPermissionPreset;
   onPermissionPresetChanged?: (
@@ -324,6 +344,23 @@ interface CancelledTurnRecord {
 }
 
 const CANCEL_GRACE_WINDOW_MS = 30_000;
+const CONTEXT_USAGE_LOOKUP_TIMEOUT_MS = 2_500;
+const PROJECTION_CONTROL_RECONNECT_DELAY_MS = 2_000;
+const CONTEXT_USAGE_PROJECTION_KEYS = new Set([
+  'contextPressure',
+  'contextBreakdown',
+  'tokenUsage',
+  'tokenMeter',
+  'modelSelection',
+]);
+
+function isContextUsageTimeoutError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const name = 'name' in error ? (error as { name?: unknown }).name : undefined;
+  if (name === 'TimeoutError' || name === 'AbortError') return true;
+  const code = 'code' in error ? (error as { code?: unknown }).code : undefined;
+  return code === 'ABORT_ERR' || code === 'gateway/cancelled';
+}
 
 interface PendingInteraction {
   localOnly: boolean;
@@ -439,6 +476,7 @@ const SKILL_TO_PROGRESSIVE_CAPABILITY: Readonly<Record<string, DshProgressiveCap
   docx: DshProgressiveCapability.Word,
   xlsx: DshProgressiveCapability.Excel,
   pptx: DshProgressiveCapability.Ppt,
+  'skin-creator': DshProgressiveCapability.SkinManage,
 };
 
 const SELECTED_TEXT_SOURCE_TO_CAPABILITY: Readonly<Record<string, DshProgressiveCapability>> = {
@@ -487,8 +525,22 @@ export function resolveUnlockedCapabilitiesForTurn(params: {
   prompt?: string;
   localMediaAttachments?: CoworkStartOptions['localMediaAttachments'];
   lazyBridgePrefix?: string;
+  agentHostCapabilities?: readonly DshProgressiveCapability[];
+  mediaInstruction?: string;
+  systemPrompt?: string;
 }): DshProgressiveCapability[] {
   const unlocked = new Set<DshProgressiveCapability>();
+  if (Array.isArray(params.agentHostCapabilities)) {
+    for (const cap of params.agentHostCapabilities) {
+      unlocked.add(cap);
+    }
+  }
+  if (typeof params.mediaInstruction === 'string' && params.mediaInstruction.includes(SkinToolName.Manage)) {
+    unlocked.add(DshProgressiveCapability.SkinManage);
+  }
+  if (typeof params.systemPrompt === 'string' && params.systemPrompt.includes(DSH_HTML_RENDER_TOOL)) {
+    unlocked.add(DshProgressiveCapability.HtmlRender);
+  }
   if (Array.isArray(params.messageSkillIds)) {
     for (const rawId of params.messageSkillIds) {
       if (typeof rawId !== 'string') continue;
@@ -852,10 +904,13 @@ export function buildLazyContextBridgePrefix(
 
 export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   private readonly subagentSessions?: DshRuntimeAdapterDeps['subagentSessions'];
+  private readonly sideChatManager?: DshRuntimeAdapterDeps['sideChatManager'];
   private readonly hostManager: DshRuntimeAdapterDeps['hostManager'];
   private readonly store: DshCoworkStorePort;
   private readonly resolveModelSelection?: DshRuntimeAdapterDeps['resolveModelSelection'];
   private readonly resolveAllowedSkillIds?: DshRuntimeAdapterDeps['resolveAllowedSkillIds'];
+  private readonly resolveAgentHostCapabilities?: DshRuntimeAdapterDeps['resolveAgentHostCapabilities'];
+  private readonly onCapabilityUsed?: DshRuntimeAdapterDeps['onCapabilityUsed'];
   private readonly waitForMcpConnections?: DshRuntimeAdapterDeps['waitForMcpConnections'];
   private readonly resolveDefaultPermissionPreset?: DshRuntimeAdapterDeps['resolveDefaultPermissionPreset'];
   private readonly onPermissionPresetChanged?: DshRuntimeAdapterDeps['onPermissionPresetChanged'];
@@ -928,16 +983,24 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   });
   private readonly sessionContextWindows = new Map<string, string | null>();
   private readonly sessionResolvedContextTokens = new Map<string, number>();
+  private readonly liveProjectionsByDshSession = new Map<string, Record<string, unknown>>();
+  private controlStreamAbort: AbortController | null = null;
+  private controlStreamClient: DshTypertClient | null = null;
+  private controlStreamRunning = false;
+  private controlReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private wiredClient: DshTypertClient | null = null;
   private unwireClientHandlers: Array<() => void> = [];
 
   constructor(deps: DshRuntimeAdapterDeps) {
     super();
     this.subagentSessions = deps.subagentSessions;
+    this.sideChatManager = deps.sideChatManager;
     this.hostManager = deps.hostManager;
     this.store = deps.store;
     this.resolveModelSelection = deps.resolveModelSelection;
     this.resolveAllowedSkillIds = deps.resolveAllowedSkillIds;
+    this.resolveAgentHostCapabilities = deps.resolveAgentHostCapabilities;
+    this.onCapabilityUsed = deps.onCapabilityUsed;
     this.waitForMcpConnections = deps.waitForMcpConnections;
     this.resolveDefaultPermissionPreset = deps.resolveDefaultPermissionPreset;
     this.onPermissionPresetChanged = deps.onPermissionPresetChanged;
@@ -1474,14 +1537,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     };
   }
 
-  async getContextUsage(sessionId: string): Promise<CoworkContextUsage | null> {
-    const dshSessionId = this.resolveExistingDshSessionId(sessionId);
-    if (!dshSessionId || !this.hostManager.isReady()) return null;
-
-    const client = this.hostManager.getClient();
-    if (typeof client.getSessionProjections !== 'function') return null;
-
-    const projections = await client.getSessionProjections(dshSessionId);
+  private resolveContextWindowOverride(sessionId: string): number | null {
     const session = this.store.getSession(sessionId, 0);
     const patchedSelection = this.sessionContextWindows.get(sessionId);
     const patchedTokens = patchedSelection !== undefined
@@ -1491,7 +1547,54 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       ? session.contextWindowOverride
       : null;
     const resolvedTokens = this.sessionResolvedContextTokens.get(sessionId);
-    const contextWindowOverride = patchedTokens ?? persistedTokens ?? resolvedTokens ?? null;
+    return patchedTokens ?? persistedTokens ?? resolvedTokens ?? null;
+  }
+
+  private cacheContextUsageProjectionValues(
+    dshSessionId: string,
+    rawValues: Record<string, unknown> | undefined,
+  ): Record<string, unknown> | null {
+    if (!rawValues) return null;
+    const filtered: Record<string, unknown> = {};
+    let hasRelevant = false;
+    for (const key of CONTEXT_USAGE_PROJECTION_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(rawValues, key)) {
+        filtered[key] = rawValues[key];
+        hasRelevant = true;
+      }
+    }
+    if (!hasRelevant) return null;
+    const merged = {
+      ...(this.liveProjectionsByDshSession.get(dshSessionId) ?? {}),
+      ...filtered,
+    };
+    this.liveProjectionsByDshSession.set(dshSessionId, merged);
+    return merged;
+  }
+
+  async getContextUsage(sessionId: string): Promise<CoworkContextUsage | null> {
+    const dshSessionId = this.resolveExistingDshSessionId(sessionId);
+    if (!dshSessionId || !this.hostManager.isReady()) return null;
+
+    const client = this.hostManager.getClient();
+    if (typeof client.getSessionProjections !== 'function') return null;
+
+    let projections: Record<string, unknown> | null;
+    try {
+      projections = await client.getSessionProjections(
+        dshSessionId,
+        AbortSignal.timeout(CONTEXT_USAGE_LOOKUP_TIMEOUT_MS),
+      );
+    } catch (error) {
+      if (isContextUsageTimeoutError(error)) {
+        console.warn(`[DshRuntime] context usage lookup timed out for session ${sessionId}.`);
+        return null;
+      }
+      throw error;
+    }
+    const rawValues = asPlainRecord(projections?.values) ?? asPlainRecord(projections);
+    this.cacheContextUsageProjectionValues(dshSessionId, rawValues);
+    const contextWindowOverride = this.resolveContextWindowOverride(sessionId);
     return extractContextUsageFromProjections(
       sessionId,
       dshSessionId,
@@ -1693,7 +1796,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         traceId: llmTrace.traceId,
         workspaceDir: session.cwd,
         userQuestionsDisabled: session.userQuestionsDisabled,
+        goalToolsEnabled: true,
         allowedSkillIds,
+        selectedSkillIds: [],
         customSystemPrompt: effectiveSystemPrompt,
         remoteRequestId: null,
         remoteAllowedAgentIds: null,
@@ -1712,6 +1817,16 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         }, checkAccess);
         checkAccess?.();
       }
+    } else if (
+      translated.kind === DshGoalCommandKind.Create
+      || translated.kind === DshGoalCommandKind.Resume
+      || translated.kind === DshGoalCommandKind.Edit
+    ) {
+      await this.hostManager.bindSessionContext({
+        sessionId: dshSessionId,
+        coworkSessionId: sessionId,
+        goalToolsEnabled: true,
+      });
     }
 
     if (willStartGoalTurn) {
@@ -2123,6 +2238,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   }
 
   stopAllSessions(): void {
+    this.stopProjectionControlStream();
+    this.sideChatManager?.stopAll();
     const ids = new Set([
       ...this.activeTurns.keys(),
       ...this.startingTurns.keys(),
@@ -2263,6 +2380,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   onSessionDeleted(sessionId: string): void {
     this.remoteEvidence.stopObservation(sessionId);
     this.stopSession(sessionId);
+    void this.sideChatManager?.deleteSideChatsForParent(sessionId).catch((): void => undefined);
     this.lastCancelledTurnBySession.delete(sessionId);
     this.sessionAllowedScopes.delete(sessionId);
     this.sessionPermissionPresets.delete(sessionId);
@@ -2273,6 +2391,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     const dshSessionId = this.resolveExistingDshSessionId(sessionId);
     if (dshSessionId) {
       this.dshToCoworkSession.delete(dshSessionId);
+      this.liveProjectionsByDshSession.delete(dshSessionId);
       void this.hostManager.deleteSessionFiles(dshSessionId).catch((): void => undefined);
     }
   }
@@ -2308,6 +2427,10 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     return true;
   }
 
+  ensureReadyClientForSideChat(): Promise<DshTypertClient> {
+    return this.ensureReadyClient();
+  }
+
   private async ensureReadyClient(signal?: AbortSignal): Promise<DshTypertClient> {
     signal?.throwIfAborted();
     if (!this.hostManager.isReady()) {
@@ -2319,10 +2442,24 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     return client;
   }
 
+  syncHostConnection(): void {
+    if (!this.hostManager.isReady()) return;
+    try {
+      const client = this.hostManager.getClient();
+      this.ensureClientWaterfallHandlers(client);
+    } catch {
+      // Host may have transitioned out of ready between checks.
+    }
+  }
+
   private ensureClientWaterfallHandlers(client: DshTypertClient): void {
-    if (this.wiredClient === client) return;
+    if (this.wiredClient === client) {
+      this.startProjectionControlStream(client);
+      return;
+    }
     for (const unwire of this.unwireClientHandlers) unwire();
     this.unwireClientHandlers = [];
+    this.stopProjectionControlStream();
     this.wiredClient = client;
     this.turnEvidenceCapable = false;
     this.receiptCapable = false;
@@ -2331,10 +2468,12 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     this.capabilityProbe = undefined;
     if (typeof client.supportsWaterfallReceipts === 'function') void this.probeClientCapabilities(client);
 
-    this.unwireClientHandlers.push(
-      client.onWaterfall('approval/request', (evt) => this.handleHostWaterfall('approval', evt)),
-      client.onWaterfall('user-questions/request', (evt) => this.handleHostWaterfall('user-questions', evt)),
-    );
+    if (typeof client.onWaterfall === 'function') {
+      this.unwireClientHandlers.push(
+        client.onWaterfall('approval/request', (evt) => this.handleHostWaterfall('approval', evt)),
+        client.onWaterfall('user-questions/request', (evt) => this.handleHostWaterfall('user-questions', evt)),
+      );
+    }
 
     if (typeof client.on === 'function' && typeof client.off === 'function') {
       const onGoalActivationChanged = (payload: unknown) => {
@@ -2359,17 +2498,156 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           }
         }
       };
+      const onConnected = () => {
+        if (this.wiredClient === client) {
+          this.startProjectionControlStream(client);
+        }
+      };
       client.on('remote:goal/activation-changed', onGoalActivationChanged);
+      client.on('connected', onConnected);
       this.unwireClientHandlers.push(() => {
         client.off('remote:goal/activation-changed', onGoalActivationChanged);
+        client.off('connected', onConnected);
       });
     }
+
+    this.startProjectionControlStream(client);
+  }
+
+  private resolveCoworkSessionIdForDshSession(dshSessionId: string): string | null {
+    const mapped = this.dshToCoworkSession.get(dshSessionId);
+    if (mapped) return mapped;
+    const stored = this.store.getSessionIdByClaudeSessionId?.(formatStoredDshSessionId(dshSessionId));
+    if (stored) {
+      this.dshToCoworkSession.set(dshSessionId, stored);
+      return stored;
+    }
+    return null;
+  }
+
+  private emitContextUsageFromLiveProjection(dshSessionId: string): void {
+    const cached = this.liveProjectionsByDshSession.get(dshSessionId);
+    if (!cached) return;
+    const coworkSessionId = this.resolveCoworkSessionIdForDshSession(dshSessionId);
+    if (!coworkSessionId) return;
+    const usage = extractContextUsageFromProjections(
+      coworkSessionId,
+      dshSessionId,
+      { values: cached },
+      this.resolveContextWindowOverride(coworkSessionId),
+    );
+    if (usage) {
+      this.emit('contextUsageUpdate', coworkSessionId, usage);
+    }
+  }
+
+  private applyProjectionControlFrame(frame: DshSessionControlFrame): void {
+    if (frame.type === DshSessionControlFrameType.Baseline) {
+      const projections = asPlainRecord(frame.value?.projections);
+      if (!projections) return;
+      for (const [dshSessionId, block] of Object.entries(projections)) {
+        const blockRec = asPlainRecord(block);
+        const values = asPlainRecord(blockRec?.values);
+        if (this.cacheContextUsageProjectionValues(dshSessionId, values)) {
+          this.emitContextUsageFromLiveProjection(dshSessionId);
+        }
+      }
+      return;
+    }
+
+    if (frame.type === DshSessionControlFrameType.Projection) {
+      if (typeof frame.sessionId !== 'string' || !Array.isArray(frame.changes)) return;
+      const updates: Record<string, unknown> = {};
+      let relevantChanged = false;
+      for (const entry of frame.changes) {
+        if (!entry || typeof entry.key !== 'string') continue;
+        if (CONTEXT_USAGE_PROJECTION_KEYS.has(entry.key)) {
+          updates[entry.key] = entry.val;
+          relevantChanged = true;
+        }
+      }
+      if (!relevantChanged) return;
+      this.cacheContextUsageProjectionValues(frame.sessionId, updates);
+      this.emitContextUsageFromLiveProjection(frame.sessionId);
+    }
+  }
+
+  private startProjectionControlStream(client: DshTypertClient): void {
+    if (typeof client.observeSessionControl !== 'function') return;
+    if (this.controlStreamRunning && this.controlStreamClient === client) return;
+
+    this.stopProjectionControlStream();
+    const abortController = new AbortController();
+    this.controlStreamAbort = abortController;
+    this.controlStreamClient = client;
+    this.controlStreamRunning = true;
+
+    void (async () => {
+      try {
+        for await (const frame of client.observeSessionControl(abortController.signal)) {
+          if (abortController.signal.aborted) break;
+          this.applyProjectionControlFrame(frame);
+        }
+      } catch (error) {
+        if (!abortController.signal.aborted && !isContextUsageTimeoutError(error)) {
+          console.debug('[DshRuntime] session/control projection stream ended:', error);
+        }
+      } finally {
+        if (this.controlStreamAbort === abortController) {
+          this.controlStreamAbort = null;
+          this.controlStreamClient = null;
+          this.controlStreamRunning = false;
+          if (
+            !abortController.signal.aborted
+            && this.wiredClient === client
+            && typeof client.isConnected === 'function'
+            && client.isConnected()
+          ) {
+            this.controlReconnectTimer = setTimeout(() => {
+              this.controlReconnectTimer = null;
+              if (this.wiredClient === client) {
+                this.startProjectionControlStream(client);
+              }
+            }, PROJECTION_CONTROL_RECONNECT_DELAY_MS);
+          }
+        }
+      }
+    })();
+  }
+
+  private stopProjectionControlStream(): void {
+    if (this.controlReconnectTimer) {
+      clearTimeout(this.controlReconnectTimer);
+      this.controlReconnectTimer = null;
+    }
+    if (this.controlStreamAbort) {
+      this.controlStreamAbort.abort();
+      this.controlStreamAbort = null;
+    }
+    this.controlStreamClient = null;
+    this.controlStreamRunning = false;
+    this.liveProjectionsByDshSession.clear();
   }
 
   private handleHostWaterfall(
     kind: 'approval' | 'user-questions',
     evt: DshWaterfallEvent,
   ): Promise<DshWaterfallOutcome> {
+    const sideChatOwner = this.sideChatManager?.resolveSideChatOwner(evt.agentId);
+    if (sideChatOwner && this.sideChatManager) {
+      return this.sideChatManager.handleWaterfall(
+        kind,
+        evt,
+        sideChatOwner,
+        (toolName, rawRequest, callId, parentSessionId) => this.enrichApprovalToolInput(
+          toolName,
+          rawRequest,
+          callId ? this.hostManager.consumeApprovalCallContext?.(callId) : undefined,
+          parentSessionId,
+        ),
+      );
+    }
+
     const coworkSessionId = this.dshToCoworkSession.get(evt.agentId)
       ?? this.subagentSessions?.getOwningSessionId(evt.agentId);
     if (!coworkSessionId) {
@@ -2493,8 +2771,16 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       ? rawArgs.sandbox_permissions.trim()
       : '';
 
-    const danger = command ? getCommandDangerLevel(command) : { level: 'safe' as const, reason: '' };
-    let dangerReason = danger.reason;
+    const danger = command
+      ? analyzeCommandDanger(command)
+      : {
+          level: 'safe' as const,
+          reason: '' as const,
+          matchedSnippet: '',
+          matchedLineNumber: 0,
+          isEmbeddedInScript: false,
+        };
+    let dangerReason: string = danger.reason;
     if (!dangerReason && rawReason) {
       const parsedReason = /requires confirmation \(([^)]+)\)/i.exec(rawReason);
       if (parsedReason?.[1]) {
@@ -2523,6 +2809,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       ...(rawReason ? { reason: rawReason } : {}),
       dangerLevel,
       ...(dangerReason ? { dangerReason } : {}),
+      ...(danger.matchedSnippet ? { dangerSnippet: danger.matchedSnippet } : {}),
+      ...(danger.matchedLineNumber > 0 ? { dangerLineNumber: danger.matchedLineNumber } : {}),
+      ...(danger.isEmbeddedInScript ? { isEmbeddedInScript: true } : {}),
       approvalScopeKey,
       permissionPreset,
     };
@@ -2548,12 +2837,14 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     return client.getSessionProjections(dshSessionId).catch((): null => null);
   }
 
-  private resolveExistingDshSessionId(coworkSessionId: string): string | null {
+  resolveExistingDshSessionId(coworkSessionId: string): string | null {
     const active = this.activeTurns.get(coworkSessionId);
     if (active) return active.dshSessionId;
-    const session = this.store.getSession(coworkSessionId);
+    const session = this.store.getSession(coworkSessionId, 0);
     if (session && isDshBackedSessionId(session.claudeSessionId)) {
-      return stripDshSessionPrefix(session.claudeSessionId!);
+      const dshSessionId = stripDshSessionPrefix(session.claudeSessionId!);
+      this.dshToCoworkSession.set(dshSessionId, coworkSessionId);
+      return dshSessionId;
     }
     return null;
   }
@@ -2598,6 +2889,10 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     }
     assertAgentSettingsLocalWriteAllowed(session.agentId || 'main');
 
+    const isolatedScheduledRun = !params.isContinue && Boolean(session.scheduledTaskId);
+    if (isolatedScheduledRun && (this.startingTurns.has(sessionId) || this.activeTurns.has(sessionId))) {
+      throw new Error(t('scheduledConversationBusy'));
+    }
     const abortController = new AbortController();
     const previous = this.startingTurns.get(sessionId);
     if (previous) {
@@ -2757,7 +3052,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
       // Create or reuse DSH session, applying Lazy Context Bridge when upgrading
       // a legacy OpenClaw session for the first time.
-      const existingDshSessionId = this.resolveExistingDshSessionId(sessionId);
+      // Scheduled runs share a local transcript, but each trigger starts with an empty model context.
+      const existingDshSessionId = isolatedScheduledRun ? null : this.resolveExistingDshSessionId(sessionId);
       let dshSessionId = existingDshSessionId;
       let lazyBridgePrefix = '';
       if (!dshSessionId) {
@@ -2771,13 +3067,21 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           this.store.updateSession(sessionId, { claudeSessionId: formatStoredDshSessionId(nativeId) });
           staged.clear(nativeId);
         });
+        if (isolatedScheduledRun) {
+          this.sessionUnlockedCapabilities.delete(sessionId);
+          if (session.claudeSessionId && isDshBackedSessionId(session.claudeSessionId)) {
+            const previousId = stripDshSessionPrefix(session.claudeSessionId);
+            this.dshToCoworkSession.delete(previousId);
+            this.liveProjectionsByDshSession.delete(previousId);
+          }
+        }
 
         const hasLegacyHistory = Boolean(
           priorMessages.length > 0
           || session.goal
           || (session.claudeSessionId && !isDshBackedSessionId(session.claudeSessionId)),
         );
-        if (hasLegacyHistory) {
+        if (!isolatedScheduledRun && hasLegacyHistory) {
           const capsule = this.store.getContinuityCapsule?.(sessionId) ?? null;
           lazyBridgePrefix = buildLazyContextBridgePrefix(capsule, priorMessages, session.goal);
         }
@@ -2796,9 +3100,19 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       // `customSystemPrompt` (including `''`) so turning off Plan Mode clears the
       // previous turn's `# Plan Mode` system prompt in `ops-rpc.mjs`.
       const agentId = params.agentId || session.agentId || 'main';
+      if (this.onCapabilityUsed && Array.isArray(params.messageSkillIds)) {
+        for (const skillId of params.messageSkillIds) {
+          if (typeof skillId === 'string' && skillId.trim()) {
+            this.onCapabilityUsed({ kind: CleanupCapabilityKind.Skill, itemId: skillId.trim() });
+          }
+        }
+      }
       const allowedSkillIds = this.resolveAllowedSkillIds
         ? this.resolveAllowedSkillIds(sessionId, agentId, params.skillIds)
         : params.skillIds ?? null;
+      const agentHostCapabilities = this.resolveAgentHostCapabilities
+        ? this.resolveAgentHostCapabilities(agentId)
+        : undefined;
       const turnUnlockedCapabilities = resolveUnlockedCapabilitiesForTurn({
         messageSkillIds: params.messageSkillIds,
         browserAnnotations: params.browserAnnotations,
@@ -2806,6 +3120,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         prompt,
         localMediaAttachments: params.localMediaAttachments,
         lazyBridgePrefix,
+        agentHostCapabilities,
+        mediaInstruction: params.mediaInstruction,
+        systemPrompt: boundCustomSystemPrompt,
       });
       if (turnUnlockedCapabilities.length > 0) {
         let sessionSet = this.sessionUnlockedCapabilities.get(sessionId);
@@ -2849,6 +3166,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         ? DshPermissionPreset.FullAccess
         : (explicitPermissionPreset ?? this.getEffectivePermissionPreset(sessionId));
 
+      const goalToolsEnabled = Boolean(session.goal || latestSessionMeta?.goal || goalPrompt);
       const contextPayload: DshHostSessionContext = {
         sessionId: dshSessionId,
         agentId,
@@ -2858,9 +3176,12 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         remoteAllowedAgentIds: params.remoteTurn ? params.remoteTurn.allowedAgentIds ?? [] : null,
         remoteRequestId: params.remoteTurn ? requestId : null,
         userQuestionsDisabled: session.userQuestionsDisabled,
+        ...(goalToolsEnabled ? { goalToolsEnabled: true } : {}),
         allowedSkillIds,
+        selectedSkillIds: resolveSelectedSkillIdsForTurn(persistedContent, params.messageSkillIds),
         customSystemPrompt: boundCustomSystemPrompt,
         ...(officeAgentPrompt ? { officeAgentPrompt } : {}),
+        mediaTurnInstruction: params.mediaInstruction ?? '',
         ...(session.executionMode ? { executionMode: session.executionMode } : {}),
         permissionPreset: effectivePermissionPreset,
         ...(!params.autoApprove && explicitPermissionPreset ? { permissionPresetExplicit: true } : {}),
@@ -3060,7 +3381,6 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       );
       const turnPrefix = [
         lazyBridgePrefix,
-        params.mediaInstruction,
         selectedTextSection,
         preparedBrowser.browserAnnotationSection,
       ].filter(Boolean).join('\n\n');
@@ -3343,7 +3663,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         });
         return;
       }
-      await (turn.pendingContextUsageRefresh ?? this.refreshAndEmitContextUsage(coworkSessionId, turn.checkAccess));
+      if (!this.controlStreamRunning) {
+        await (turn.pendingContextUsageRefresh ?? this.refreshAndEmitContextUsage(coworkSessionId, turn.checkAccess));
+      } else if (turn.pendingContextUsageRefresh) {
+        await turn.pendingContextUsageRefresh;
+      }
       if (!authorized()) return;
       this.store.updateSession(coworkSessionId, { status: 'completed' });
       this.emit('sessionStatus', coworkSessionId, 'completed');
@@ -3562,6 +3886,22 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         const callId = String(data.callId ?? randomUUID());
         const toolName = String(data.name ?? 'tool');
         const toolInput = parseToolArgs(data.arguments);
+        if (this.onCapabilityUsed) {
+          if (toolName === 'skill' && typeof toolInput.name === 'string' && toolInput.name.trim()) {
+            this.onCapabilityUsed({ kind: CleanupCapabilityKind.Skill, itemId: toolInput.name.trim() });
+          } else if (toolName === DECISION_EVALUATE_TOOL_NAME) {
+            this.onCapabilityUsed({
+              kind: CleanupCapabilityKind.DecisionModel,
+              itemId: DECISION_MODEL_JEV_ITEM_ID,
+            });
+          } else if (toolName.startsWith('mcp__')) {
+            const rest = toolName.slice('mcp__'.length);
+            const sep = rest.indexOf('__');
+            if (sep > 0) {
+              this.onCapabilityUsed({ kind: CleanupCapabilityKind.McpServer, itemId: rest.slice(0, sep) });
+            }
+          }
+        }
         if (isDshSubagentSpawn(toolName)) {
           turn.subagentTasksByCall.set(callId, typeof toolInput.prompt === 'string' ? toolInput.prompt : '');
         }
@@ -3743,7 +4083,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         turn.lastFinalizedAssistantText = '';
         turn.suppressedPreSteerAssistantText = null;
         turn.lastCommittedAssistantSeq = null;
-        turn.pendingContextUsageRefresh = this.refreshAndEmitContextUsage(coworkSessionId, turn.checkAccess);
+        if (!this.controlStreamRunning) {
+          turn.pendingContextUsageRefresh = this.refreshAndEmitContextUsage(coworkSessionId, turn.checkAccess);
+        }
         return false;
       }
 
@@ -3773,7 +4115,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           });
           this.emit('message', coworkSessionId, compactionMessage);
         }
-        turn.pendingContextUsageRefresh = this.refreshAndEmitContextUsage(coworkSessionId, turn.checkAccess);
+        if (!this.controlStreamRunning) {
+          turn.pendingContextUsageRefresh = this.refreshAndEmitContextUsage(coworkSessionId, turn.checkAccess);
+        }
         return false;
       }
 
@@ -4259,13 +4603,20 @@ function extractContextUsageFromProjections(
     ?? asPositiveNumber(legacyMeter?.contextTokens);
 
   let breakdownTotal: number | undefined;
+  let breakdown: CoworkContextUsageBreakdown | undefined;
   if (contextBreakdown) {
     const sys = asNonNegativeNumber(contextBreakdown.systemTokens);
     const tools = asNonNegativeNumber(contextBreakdown.toolsTokens);
     const msgs = asNonNegativeNumber(contextBreakdown.messageTokens);
     if (sys !== undefined || tools !== undefined || msgs !== undefined) {
-      const sum = (sys ?? 0) + (tools ?? 0) + (msgs ?? 0);
-      if (sum > 0) breakdownTotal = sum;
+      const systemTokens = sys ?? 0;
+      const toolsTokens = tools ?? 0;
+      const messageTokens = msgs ?? 0;
+      const sum = systemTokens + toolsTokens + messageTokens;
+      if (sum > 0) {
+        breakdownTotal = sum;
+        breakdown = { systemTokens, toolsTokens, messageTokens };
+      }
     }
   }
 
@@ -4321,6 +4672,7 @@ function extractContextUsageFromProjections(
     usedTokens,
     contextTokens,
     percent,
+    ...(breakdown ? { breakdown } : {}),
     status,
     ...(model ? { model } : {}),
     updatedAt: Date.now(),

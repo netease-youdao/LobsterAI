@@ -857,8 +857,9 @@ test('scheduled task sessions preserve their task id in session details and list
 
 test('list and search session summaries include IM platform from mappings', () => {
   insertSession('weixin-session', 'main', '[微信] group:o9cq', 2_000);
+  insertSession('popo-group', 'main', '[POPO] group:8054099', 3_000);
   insertSession('regular-session', 'main', '[微信] user-written title', 1_000);
-  db.prepare(
+  const mapSession = db.prepare(
     `INSERT INTO im_session_mappings (
       im_conversation_id,
       platform,
@@ -868,7 +869,8 @@ test('list and search session summaries include IM platform from mappings', () =
       created_at,
       last_active_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
+  );
+  mapSession.run(
     'group:o9cq',
     'weixin',
     'weixin-session',
@@ -877,9 +879,12 @@ test('list and search session summaries include IM platform from mappings', () =
     1_000,
     2_000,
   );
+  mapSession.run('8054099', 'popo:instance-a', 'popo-group', 'main', null, 3_000, 3_000);
 
   const listed = store.listSessions(10, 0);
   expect(listed.find((session) => session.id === 'weixin-session')?.imPlatform).toBe('weixin');
+  expect(listed.find((session) => session.id === 'popo-group')?.imPlatform).toBe('popo');
+  expect(store.getSession('popo-group')?.imPlatform).toBe('popo');
   expect(listed.find((session) => session.id === 'regular-session')?.imPlatform).toBeNull();
 
   const searched = store.searchSessions({ query: 'group:o9cq', limit: 10, offset: 0 });
@@ -902,6 +907,88 @@ test('scheduled task session lookup uses a stable newest-created top-level sessi
 
   expect(store.getSessionIdByScheduledTaskId('job-daily-summary', 'main'))
     .toBe('newer-session');
+});
+
+test('folds prior runs once by task and agent, retaining original transcripts and pinning', () => {
+  const traceId = 'c'.repeat(32);
+  for (const [id, agent, time] of [
+    ['old', null, 100], ['middle', '', 200], ['latest', 'main', 300],
+    ['other-agent', 'ops', 400], ['other-task', 'main', 500], ['fork', 'main', 600],
+  ] as const) {
+    insertSession(id, agent, 'Same name', time, id === 'old' ? 1 : 0);
+    db.prepare('UPDATE cowork_sessions SET scheduled_task_id = ?, parent_session_id = ? WHERE id = ?')
+      .run(id === 'other-task' ? 'job-2' : 'job', id === 'fork' ? 'old' : null, id);
+    insertMessage(id + '-user', id, 'user', id, id === 'old' ? JSON.stringify({ llmTrace: { traceId } }) : null, 1);
+    insertMessage(id + '-reply', id, 'assistant', 'same reply', id === 'middle' ? '{broken' : null, 2);
+  }
+  const migrated = new CoworkStore(db);
+  expect(migrated.countSessions()).toBe(4);
+  expect(migrated.listSessions(10).map(s => s.id).sort()).toEqual(['fork', 'latest', 'other-agent', 'other-task']);
+  expect(migrated.listFilteredSessions({ pinnedOnly: true }).map(s => s.id)).toEqual(['latest']);
+  const expected = ['old', 'same reply', 'middle', 'same reply', 'latest', 'same reply'];
+  expect(migrated.getSession('latest')?.messages.map(m => m.content)).toEqual(expected);
+  expect(migrated.getSession('old')?.messages.map(m => m.id)).toEqual(['old-user', 'old-reply']);
+  expect(migrated.findUserMessageByTrace(traceId)?.message.id).toBe('old-user');
+  expect(new CoworkStore(db).getSession('latest')?.messages.map(m => m.content)).toEqual(expected);
+  migrated.deleteSession('latest');
+  expect(migrated.getSessionIdByScheduledTaskId('job', 'main')).toBeNull();
+  expect(migrated.getSession('old')?.messages).toHaveLength(2);
+});
+
+test('folds and reuses scheduled runs only within their owner and publication scope', () => {
+  const alice = { userId: 'alice', scopeKey: 'personal' };
+  const bob = { ...alice, userId: 'bob' };
+  let route = 'https://test.example';
+  store.remote.publicationOrigins.setRouteProvider(() => route);
+  store.remote.bindSource('cron:job', alice);
+  function add(id: string, owner: typeof alice | null, createdAt: number) {
+    store.createSession(id, '/tmp', '', 'auto', [], 'main', '', { id, scheduledTaskId: 'job', owner });
+    store.addMessage(id, { type: 'user', content: id });
+    store.runSessionTransaction(() => db.prepare('UPDATE cowork_sessions SET created_at=? WHERE id=?').run(createdAt, id));
+  }
+  add('first', alice, 1);
+  add('second', alice, 2);
+  add('other-owner', bob, 3);
+  add('anonymous', null, 4);
+  route = 'https://production.example';
+  add('other-route', alice, 5);
+
+  const reopened = new CoworkStore(db);
+  reopened.remoteCreationOwner = () => alice;
+  expect(reopened.getSession('second')?.messages.map(m => m.content)).toEqual(['first', 'second']);
+  for (const id of ['other-owner', 'anonymous', 'other-route']) {
+    expect(reopened.getSession(id)?.messages.map(m => m.content)).toEqual([id]);
+  }
+  const options = { taskId: 'job', agentId: 'main', title: 'Daily', cwd: '/current' };
+  expect(reopened.prepareScheduledTaskSession(options)).toBe('second');
+  expect(reopened.remote.owner('second')).toEqual(alice);
+  reopened.remoteCreationOwner = () => bob;
+  expect(() => reopened.prepareScheduledTaskSession(options)).toThrow();
+});
+
+test('reuses the conversation after task edits and reads the selected run beyond the chat page', () => {
+  const options = { taskId: 'job', agentId: 'main', title: 'Daily', cwd: '/one', modelOverride: 'a/one' };
+  const id = store.prepareScheduledTaskSession(options);
+  store.updateSession(id, { title: 'My report' });
+  const sameId = store.prepareScheduledTaskSession({ ...options, cwd: '/two', modelOverride: undefined });
+  expect(sameId).toBe(id);
+  expect(store.getSession(id, 0)).toMatchObject({ title: 'My report', cwd: '/two', modelOverride: '' });
+  const message = (seq: number, type: string, content: string, requestId?: string) =>
+    insertMessage('msg-' + seq, id, type, content, requestId ? JSON.stringify({ requestId }) : null, seq, seq);
+  message(1, 'user', 'prompt one', 'run-1');
+  for (let i = 2; i <= 120; i++) message(i, 'assistant', 'first result');
+  message(121, 'user', 'prompt two', 'run-2');
+  message(122, 'assistant', 'second result');
+  message(123, 'user', 'manual follow-up', 'manual');
+  expect(store.getScheduledRunSession(id, 'run-1')?.messages).toHaveLength(120);
+  expect(store.getScheduledRunSession(id, 'run-2')?.messages.map(m => m.id)).toEqual(['msg-121', 'msg-122']);
+  expect(store.getScheduledRunSummary(id, 'run-2')).toBe('second result');
+  message(124, 'user', 'no answer', 'run-3');
+  insertMessage('thinking', id, 'assistant', 'reasoning', '{"isThinking":true}', 125);
+  expect(store.getScheduledRunSummary(id, 'run-3')).toBe('');
+  store.updateSession(id, { status: 'running' });
+  expect(() => store.prepareScheduledTaskSession(options)).toThrow();
+  expect(store.getSession(id, 0)?.cwd).toBe('/two');
 });
 
 test('searchSessions preserves pinned ordering and pagination', () => {

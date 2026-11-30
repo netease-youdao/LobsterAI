@@ -8,6 +8,7 @@ import { payloadHash } from './canonical';
 export const RemotePublicationKind = { Session: 'session', Agent: 'agent', Source: 'source' } as const;
 type Kind = typeof RemotePublicationKind[keyof typeof RemotePublicationKind];
 interface Origin { route: string | null; data_space_id: string | null; owner_user_id: string | null; owner_scope_key: string | null }
+export interface AutomationSessionFilter { sql: string; parameters: Array<string | null> }
 const exists = (db: Database.Database, table: string): boolean => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
 const normalize = (route: string): string => {
   const url = new URL(route);
@@ -86,7 +87,7 @@ export class RemotePublicationOrigins {
     this.db.prepare('INSERT OR IGNORE INTO remote_publication_origins VALUES(?,?,?,?,?,?)')
       .run(RemotePublicationKind.Source, id, source?.route ?? '', source?.dataSpaceId ?? null, owner?.userId ?? null, owner?.scopeKey ?? null);
   }
-  inheritAutomationSession(id: string, sourceId: string | undefined, owner: RemoteOwner | null): void {
+  private automationOrigin(sourceId: string | undefined, owner: RemoteOwner | null): Origin {
     const source = sourceId ? this.get(RemotePublicationKind.Source, sourceId) : undefined;
     let valid = false;
     try {
@@ -96,9 +97,31 @@ export class RemotePublicationOrigins {
         && (source.route !== null || source.data_space_id !== null);
     } catch { /* Damaged or missing source evidence stays local. */ }
     // An unknown automation must not become eligible for the generic legacy-local confirmation path.
+    return {
+      route: valid ? source!.route : '', data_space_id: valid ? source!.data_space_id : null,
+      owner_user_id: owner?.userId ?? null, owner_scope_key: owner?.scopeKey ?? null,
+    };
+  }
+  inheritAutomationSession(id: string, sourceId: string | undefined, owner: RemoteOwner | null): void {
+    const origin = this.automationOrigin(sourceId, owner);
     this.db.prepare('INSERT OR IGNORE INTO remote_publication_origins VALUES(?,?,?,?,?,?)')
-      .run(RemotePublicationKind.Session, id, valid ? source!.route : '', valid ? source!.data_space_id : null,
-        owner?.userId ?? null, owner?.scopeKey ?? null);
+      .run(RemotePublicationKind.Session, id, origin.route, origin.data_space_id, origin.owner_user_id, origin.owner_scope_key);
+  }
+  /** Reuse a task or group transcript only within the source's ownership and publication boundary. */
+  automationSessionFilter(sourceId: string, owner: RemoteOwner | null): AutomationSessionFilter {
+    const origin = this.automationOrigin(sourceId, owner);
+    const ownership = owner ? `EXISTS (SELECT 1 FROM cowork_session_ownership o WHERE o.session_id = s.id
+      AND o.ownership_status = 'confirmed' AND o.owner_user_id = ? AND o.owner_scope_key = ?)`
+      : 'NOT EXISTS (SELECT 1 FROM cowork_session_ownership o WHERE o.session_id = s.id)';
+    const sessionOrigin = `SELECT 1 FROM remote_publication_origins p WHERE p.kind = '${RemotePublicationKind.Session}' AND p.local_id = s.id`;
+    // A legacy, unbound local automation may already have a transcript from before origins were tracked.
+    const legacy = !owner && origin.route === '' ? ` OR NOT EXISTS (${sessionOrigin})` : '';
+    return {
+      sql: `(${ownership} AND (EXISTS (${sessionOrigin} AND p.route IS ? AND p.data_space_id IS ?
+        AND p.owner_user_id IS ? AND p.owner_scope_key IS ?)${legacy}))`,
+      parameters: [...(owner ? [owner.userId, owner.scopeKey] : []), origin.route, origin.data_space_id,
+        origin.owner_user_id, origin.owner_scope_key],
+    };
   }
   /** Read-only preview evidence; changing routes invalidates the original association plan. */
   associationSource(kind: Kind, id: string, owner: RemoteOwner): Origin | { route: string; dataSpaceId: string | null } | null {

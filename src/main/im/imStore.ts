@@ -7,10 +7,13 @@ import { randomUUID } from 'node:crypto';
 
 import Database from 'better-sqlite3';
 
+import { RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
 import { PlatformRegistry } from '../../shared/platform';
 import { t } from '../i18n';
-import { type FeishuTopicSessionRoute, findLegacyFeishuTopicSession } from './feishuTopicSessionMapping';
+import type { AutomationSessionFilter } from '../remote/remotePublicationOrigins';
+import { type FeishuGroupSessionRoute, findLegacyFeishuGroupSession } from './feishuGroupSessionMapping';
 import { type DirectSessionRoute, findLegacyDirectSession } from './legacyDirectSessionMapping';
+import { canReuseQQGroupSession, findQQGroupSession, hasConflictingQQGroupPeer, resolveQQGroupPeer } from './qqGroupSessionMapping';
 import {
   DEFAULT_DINGTALK_MULTI_INSTANCE_CONFIG,
   DEFAULT_DINGTALK_OPENCLAW_CONFIG,
@@ -173,6 +176,16 @@ export class IMStore {
         .run();
     }
     this.ensureAgentScopedSessionMappingPrimaryKey(mappingCols);
+    this.db.prepare(`
+      CREATE TABLE IF NOT EXISTS im_qq_group_peers (
+        bot_platform TEXT NOT NULL,
+        group_peer TEXT NOT NULL,
+        union_id TEXT NOT NULL,
+        PRIMARY KEY (bot_platform, group_peer)
+      )
+    `).run();
+    this.db.prepare('CREATE INDEX IF NOT EXISTS idx_im_qq_group_union ON im_qq_group_peers(union_id)').run();
+    this.db.prepare('CREATE INDEX IF NOT EXISTS idx_im_qq_group_peer ON im_qq_group_peers(group_peer)').run();
     this.db
       .prepare(
         'CREATE INDEX IF NOT EXISTS idx_im_session_mappings_openclaw_session_key ON im_session_mappings(openclaw_session_key) WHERE openclaw_session_key IS NOT NULL',
@@ -1438,11 +1451,12 @@ export class IMStore {
   }
 
   deleteQQInstance(instanceId: string): void {
-    const now = Date.now();
-    this.db.prepare('DELETE FROM im_config WHERE key = ?').run(`qq:${instanceId}`);
-    // Clean up session mappings for this instance
-    this.db.prepare('DELETE FROM im_session_mappings WHERE platform = ?').run(`qq:${instanceId}`);
-    void now;
+    const botPlatform = `qq:${instanceId}`;
+    this.db.transaction(() => {
+      this.db.prepare('DELETE FROM im_config WHERE key = ?').run(botPlatform);
+      this.db.prepare('DELETE FROM im_session_mappings WHERE platform = ?').run(botPlatform);
+      this.db.prepare('DELETE FROM im_qq_group_peers WHERE bot_platform = ?').run(botPlatform);
+    })();
   }
 
   getQQMultiInstanceConfig(): QQMultiInstanceConfig {
@@ -1820,8 +1834,59 @@ export class IMStore {
     return row ? mapSessionMappingRow(row) : null;
   }
 
-  findLegacyFeishuTopicSessionMapping(route: FeishuTopicSessionRoute): IMSessionMapping | null {
-    const row = findLegacyFeishuTopicSession(this.db, route, this.getIMSettings().platformAgentBindings);
+  resolveQQGroupPeer(botPlatform: Platform, groupPeer: string, unionId?: string): string {
+    return resolveQQGroupPeer(this.db, botPlatform, groupPeer, unionId);
+  }
+
+  canReuseQQGroupSession(botPlatform: Platform, groupPeer: string, sessionId: string): boolean {
+    return canReuseQQGroupSession(this.db, botPlatform, groupPeer, sessionId);
+  }
+
+  /** Ordinary groups share a Cowork task across accounts bound to the same agent. */
+  findSharedGroupMapping(
+    platform: Platform, groupId: string, chatId: string, agentId: string, groupTitle: string, botPlatform?: Platform,
+    access?: AutomationSessionFilter,
+  ): IMSessionMapping | null {
+    let accountOnly: Platform | null = null;
+    if (platform === RetainedImPlatform.QQ && botPlatform) {
+      const linked = findQQGroupSession(this.db, botPlatform, groupId, agentId, access);
+      if (linked) return mapSessionMappingRow(linked);
+      if (hasConflictingQQGroupPeer(this.db, botPlatform, groupId)) accountOnly = botPlatform;
+    }
+    // OpenClaw lowercased its group keys. DSH peer IDs are case-sensitive.
+    // Older DSH rows stored an untyped chat ID: only reuse another bot's row
+    // when the desktop task also identifies this group. Keep split transcripts intact.
+    const row = this.db.prepare(`
+      SELECT m.* FROM im_session_mappings m JOIN cowork_sessions s ON s.id = m.cowork_session_id
+      WHERE m.agent_id = @agentId AND COALESCE(NULLIF(s.agent_id, ''), 'main') = m.agent_id
+        AND (m.platform = @platform OR m.platform GLOB @instances)
+        AND (@accountOnly IS NULL OR m.platform = @accountOnly)
+        ${access ? `AND (m.platform = ? OR ${access.sql})` : ''}
+        AND (m.im_conversation_id = @groupId
+          OR (m.openclaw_session_key IS NOT NULL AND m.im_conversation_id = lower(@groupId))
+          OR (m.openclaw_session_key IS NULL AND m.im_conversation_id = @chatId AND s.title = @groupTitle
+            AND NOT EXISTS (SELECT 1 FROM im_config c WHERE @platform = 'dingtalk' AND c.key = m.platform
+              AND json_valid(c.value) AND (json_extract(c.value, '$.groupSessionScope') = 'group_sender'
+                OR json_extract(c.value, '$.separateSessionByConversation') = 0
+                OR json_extract(c.value, '$.sharedMemoryAcrossConversations') = 1))))
+      ORDER BY (m.openclaw_session_key IS NOT NULL) DESC, (m.im_conversation_id = @groupId) DESC,
+        m.last_active_at DESC, m.rowid DESC LIMIT 1
+    `).get({ platform, instances: `${platform}:*`, groupId, chatId, agentId, groupTitle, accountOnly },
+      ...(access ? [botPlatform ?? null, ...access.parameters] : [])) as SessionMappingRow | undefined;
+    return row ? mapSessionMappingRow(row) : null;
+  }
+
+  recordGroupSessionRoute(groupId: string, botPlatform: Platform, taskId: string, agentId: string): void {
+    this.db.prepare(`
+      INSERT INTO im_session_mappings (im_conversation_id, platform, cowork_session_id, agent_id, created_at, last_active_at)
+      VALUES (@groupId, @botPlatform, @taskId, @agentId, @now, @now)
+      ON CONFLICT (im_conversation_id, platform, agent_id) DO UPDATE SET
+        cowork_session_id = excluded.cowork_session_id, last_active_at = excluded.last_active_at
+    `).run({ groupId, botPlatform, taskId, agentId, now: Date.now() });
+  }
+
+  findLegacyFeishuGroupSessionMapping(route: FeishuGroupSessionRoute): IMSessionMapping | null {
+    const row = findLegacyFeishuGroupSession(this.db, route, this.getIMSettings().platformAgentBindings);
     return row ? mapSessionMappingRow(row) : null;
   }
 
@@ -1846,7 +1911,7 @@ export class IMStore {
   getSessionMappingByCoworkSessionId(coworkSessionId: string): IMSessionMapping | null {
     const row = this.db
       .prepare(
-        'SELECT im_conversation_id, platform, cowork_session_id, agent_id, openclaw_session_key, created_at, last_active_at FROM im_session_mappings WHERE cowork_session_id = ? LIMIT 1',
+        'SELECT im_conversation_id, platform, cowork_session_id, agent_id, openclaw_session_key, created_at, last_active_at FROM im_session_mappings WHERE cowork_session_id = ? ORDER BY last_active_at DESC, rowid DESC LIMIT 1',
       )
       .get(coworkSessionId) as SessionMappingRow | undefined;
     return row ? mapSessionMappingRow(row) : null;

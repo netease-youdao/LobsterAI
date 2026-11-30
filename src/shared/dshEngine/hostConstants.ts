@@ -218,6 +218,8 @@ export const DshProgressiveCapability = {
   Word: 'word',
   Excel: 'excel',
   Ppt: 'ppt',
+  HtmlRender: 'html-render',
+  SkinManage: 'skin-manage',
 } as const;
 export type DshProgressiveCapability =
   typeof DshProgressiveCapability[keyof typeof DshProgressiveCapability];
@@ -228,6 +230,12 @@ export const DshPluginSurface = {
   WebOnly: 'web-only',
 } as const;
 export type DshPluginSurface = typeof DshPluginSurface[keyof typeof DshPluginSurface];
+
+export const DshPluginPanelKind = {
+  Main: 'main',
+  SettingsSection: 'settings-section',
+} as const;
+export type DshPluginPanelKind = typeof DshPluginPanelKind[keyof typeof DshPluginPanelKind];
 
 export const DshPluginApplicationStatus = {
   Applied: 'applied',
@@ -246,6 +254,14 @@ export const DshPluginInstallSource = {
 } as const;
 export type DshPluginInstallSource =
   typeof DshPluginInstallSource[keyof typeof DshPluginInstallSource];
+
+export const DshPluginInstallPhase = {
+  Installing: 'installing',
+  Cancelling: 'cancelling',
+  Applying: 'applying',
+} as const;
+export type DshPluginInstallPhase =
+  typeof DshPluginInstallPhase[keyof typeof DshPluginInstallPhase];
 
 export const DshPluginUpdateKind = {
   Registry: 'registry',
@@ -296,6 +312,8 @@ export const DshHostIpc = {
   InspectPlugin: 'dshHost:inspectPlugin',
   InstallPlugin: 'dshHost:installPlugin',
   CancelPluginInstall: 'dshHost:cancelPluginInstall',
+  PluginInstallState: 'dshHost:pluginInstallState',
+  PluginInstallLog: 'dshHost:pluginInstallLog',
   RemovePlugin: 'dshHost:removePlugin',
   SetPluginEnabled: 'dshHost:setPluginEnabled',
   CheckPluginVersions: 'dshHost:checkPluginVersions',

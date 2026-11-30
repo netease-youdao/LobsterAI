@@ -11,13 +11,14 @@ import {
   McpOAuthState,
   type McpOAuthStatusResult,
 } from '../../../shared/mcp/auth';
-import { McpIpcChannel } from '../../../shared/mcp/constants';
+import { McpIpcChannel, McpMarketplaceSource } from '../../../shared/mcp/constants';
 import {
   McpToolDiscoveryErrorCode,
   type McpToolDiscoveryResult,
 } from '../../../shared/mcp/toolDiscovery';
 import { normalizeMcpServerUrlInput } from '../../../shared/mcp/url';
 import { NeteaseMail } from '../../../shared/neteaseMail/constants';
+import { createAuthRequiredIpcError } from '../../libs/authAccessPolicy';
 import {
   DEFAULT_MCP_OAUTH_CLIENT_ID,
   type McpOAuthClientCredentials,
@@ -40,8 +41,11 @@ export interface McpHandlerDeps {
   getMainWindow?: () => BrowserWindow | null;
   mail?: NeteaseMailConnection;
   getMcpRuntime: () => McpRuntime;
+  getMcpMarketplaceUrl: () => string;
+  fetchMarketplaceText?: (url: string) => Promise<string>;
   syncDshConfig: (options: { reason: string }) => Promise<{ success: boolean; changed: boolean }>;
   getMcpOAuthManager: () => McpOAuthManager | null;
+  isAuthGateBlocked?: () => boolean;
 }
 
 function isOAuthRemoteServer(server: McpServerRecord | null): server is McpServerRecord {
@@ -324,7 +328,13 @@ function buildQichachaServerData(
 }
 
 export function registerMcpHandlers(deps: McpHandlerDeps): void {
-  const { getMcpRuntime, syncDshConfig, getMcpOAuthManager } = deps;
+  const {
+    getMcpRuntime,
+    getMcpMarketplaceUrl,
+    fetchMarketplaceText = fetchText,
+    syncDshConfig,
+    getMcpOAuthManager,
+  } = deps;
   const syncMcpConfig = createSerializedMcpConfigSync(syncDshConfig);
 
   if (deps.mail && deps.getMainWindow) registerNeteaseMailHandlers(deps.getMainWindow, new NeteaseMailIntegration(deps.mail));
@@ -368,6 +378,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       },
     ) => {
       try {
+        if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
         const mcpRuntime = getMcpRuntime();
         const normalizedData = normalizeMcpServerInput(data as McpServerFormData) as McpServerFormData;
         const server = mcpRuntime.getStore().createServer(normalizedData);
@@ -408,6 +419,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       },
     ) => {
       try {
+        if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
         const mcpRuntime = getMcpRuntime();
         const normalizedData = normalizeMcpServerInput(data as Partial<McpServerFormData>);
         const existing = mcpRuntime.getStore().getServer(id);
@@ -430,6 +442,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   );
 
   ipcMain.handle(McpIpcChannel.Delete, async (_event, id: string) => {
+    if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
     try {
       const mcpRuntime = getMcpRuntime();
       const existing = mcpRuntime.getStore().getServer(id);
@@ -446,6 +459,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   });
 
   ipcMain.handle(McpIpcChannel.DeleteByRegistryId, async (_event, registryId: string) => {
+    if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
     try {
       const normalizedRegistryId = registryId.trim();
       if (!normalizedRegistryId) {
@@ -471,6 +485,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   });
 
   ipcMain.handle(McpIpcChannel.SetEnabled, async (_event, options: { id: string; enabled: boolean }) => {
+    if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
     try {
       const mcpRuntime = getMcpRuntime();
       mcpRuntime.getStore().setEnabled(options.id, options.enabled);
@@ -493,6 +508,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   ipcMain.handle(
     McpIpcChannel.SetEnabledByRegistryId,
     async (_event, options: { registryId: string; enabled: boolean }) => {
+      if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
       try {
         const normalizedRegistryId = options.registryId.trim();
         if (!normalizedRegistryId) {
@@ -726,24 +742,23 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       try {
         const marketplace = JSON.parse(await fs.promises.readFile(localCatalogPath, 'utf8'));
         console.log('[MCP] using local marketplace catalog from LOBSTERAI_MCP_MARKETPLACE_FILE');
-        return { success: true, data: marketplace };
+        return { success: true, data: marketplace, source: McpMarketplaceSource.LocalFile };
       } catch (error) {
         console.error('[MCP] failed to read LOBSTERAI_MCP_MARKETPLACE_FILE:', error);
         return { success: false, error: error instanceof Error ? error.message : 'Failed to read local marketplace' };
       }
     }
-    const url = app.isPackaged
-      ? 'https://api-overmind.youdao.com/openapi/get/luna/hardware/lobsterai/prod/mcp-marketplace'
-      : 'https://api-overmind.youdao.com/openapi/get/luna/hardware/lobsterai/test/mcp-marketplace';
+    const url = getMcpMarketplaceUrl();
+    console.log(`[MCP] fetching marketplace from: ${url}`);
     try {
-      const data = await fetchText(url);
+      const data = await fetchMarketplaceText(url);
       const json = JSON.parse(data);
       const value = json?.data?.value;
       if (!value) {
         return { success: false, error: 'Invalid response: missing data.value' };
       }
       const marketplace = typeof value === 'string' ? JSON.parse(value) : value;
-      return { success: true, data: marketplace };
+      return { success: true, data: marketplace, source: McpMarketplaceSource.Remote };
     } catch (error) {
       return {
         success: false,
