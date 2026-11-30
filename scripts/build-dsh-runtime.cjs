@@ -133,6 +133,18 @@ const PATCH_SENTINELS = [
     expect: 'process.versions.electron && requireInternal("internal/test/binding")',
     occurrences: 1,
   },
+  {
+    patch: '04-preserve-session-images.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js',
+    expect: '// LobsterAI keeps admitted images in session history across model switches.',
+    occurrences: 1,
+  },
+  {
+    patch: '04-preserve-session-images.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-llm/lib/index.js',
+    expect: 'const readonlyPath = this.fileReadPath(ref, true);',
+    occurrences: 1,
+  },
 ];
 
 const TARGETS = {

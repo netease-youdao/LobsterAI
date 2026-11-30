@@ -658,7 +658,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const [showFolderRequiredWarning, setShowFolderRequiredWarning] = useState(false);
     const [isDraggingFiles, setIsDraggingFiles] = useState(false);
     const [isAddingFile, setIsAddingFile] = useState(false);
-    const [imageVisionHint, setImageVisionHint] = useState(false);
     const [attachmentPermissionError, setAttachmentPermissionError] = useState<AttachmentIntakeError | null>(null);
     const [isPatchingModel, setIsPatchingModel] = useState(false);
     const [pendingModelSwitch, setPendingModelSwitch] = useState<{
@@ -1186,14 +1185,12 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         setValue(detail.text);
         dispatch(clearDraftAttachments(draftKey));
         dispatch(clearDraftSelectedTextSnippets(draftKey));
-        setImageVisionHint(false);
       } else if (shouldClear) {
         setValue('');
         dispatch(clearDraftAttachments(draftKey));
         dispatch(clearDraftSelectedTextSnippets(draftKey));
         dispatch(setDraftKitIds({ draftKey, kitIds: [] }));
         dispatch(setActiveKitIds([]));
-        setImageVisionHint(false);
       }
       requestAnimationFrame(() => {
         textareaRef.current?.focus();
@@ -1309,9 +1306,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     setValue(draftPrompt);
     setSteerValue(steerDraft);
     setSteerInputActive(false);
-    // Re-derive imageVisionHint from the new session's draft attachments
-    const hasImageWithoutVision = !modelSupportsImage && attachments.some(a => a.isImage || isImagePath(a.path));
-    setImageVisionHint(hasImageWithoutVision);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftKey]); // intentionally omit other deps to only trigger on session switch
 
@@ -1788,7 +1782,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       dispatch(clearDraftAttachments(draftKey));
       dispatch(clearDraftSelectedTextSnippets(draftKey));
       dispatch(clearDraftBrowserAnnotationBatches(draftKey));
-      setImageVisionHint(false);
       draftStartedAnalyticsRef.current = false;
       inputSourceOverrideRef.current = null;
       reportPromptSubmit({
@@ -2138,7 +2131,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     dispatch(clearDraftAttachments(draftKey));
     dispatch(clearDraftSelectedTextSnippets(draftKey));
     dispatch(clearDraftBrowserAnnotationBatches(draftKey));
-    setImageVisionHint(false);
     resetGoalInput(false);
     draftStartedAnalyticsRef.current = false;
     inputSourceOverrideRef.current = null;
@@ -2470,9 +2462,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     surfaceAttachmentIntakeErrors(intake.errors);
     const hasImageWithoutVision = !modelSupportsImage
       && intake.attachments.some(attachment => attachment.isImage);
-    if (hasImageWithoutVision) {
-      setImageVisionHint(true);
-    }
     if (intake.attachments.length > 0) {
       reportPromptControl('attachment_add_success', {
         source,
@@ -2535,9 +2524,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       surfaceAttachmentIntakeErrors(intake.errors);
       const hasImageWithoutVision = !modelSupportsImage
         && intake.attachments.some(attachment => attachment.isImage);
-      if (hasImageWithoutVision) {
-        setImageVisionHint(true);
-      }
       if (intake.attachments.length > 0) {
         reportPromptControl('attachment_add_success', {
           source: AttachmentIntakeSource.Picker,
@@ -3488,7 +3474,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     : largeSubmitButton;
 
   const attachmentPreviewContent = hasAttachments ? (
-    <div className="flex flex-wrap gap-2">
+    <div className="flex flex-wrap items-center gap-2">
       {attachments.map((attachment) => {
         if (attachment.imageEdit) return <ImageEditDraftCard key={attachment.path} request={attachment.imageEdit}
           onRemove={() => handleRemoveAttachment(attachment.path)} />;
@@ -3513,6 +3499,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           />
         );
       })}
+      {effectiveSelectedModel && !modelSupportsImage && attachments.some(a => a.isImage || isImagePath(a.path)) && (
+        <span className="text-xs text-secondary">{i18nService.t('imageVisionHint')}</span>
+      )}
     </div>
   ) : null;
 
@@ -4133,21 +4122,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           onPickViaDialog={() => { void handlePickAccessibleAttachment(); }}
           onDismiss={() => setAttachmentPermissionError(null)}
         />
-      )}
-      {imageVisionHint && (
-        <div className="mb-2 flex items-start gap-1.5 rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-400">
-          <ExclamationTriangleIcon className="h-3.5 w-3.5 flex-shrink-0 mt-0.5" />
-          <span>
-            {i18nService.t('imageVisionHint')}
-          </span>
-          <button
-            type="button"
-            onClick={() => setImageVisionHint(false)}
-            className="ml-auto flex-shrink-0 rounded-full p-0.5 hover:bg-amber-200/50 dark:hover:bg-amber-800/50"
-          >
-            <XMarkIcon className="h-3 w-3" />
-          </button>
-        </div>
       )}
       <div
         className={enhancedContainerClass}

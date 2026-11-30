@@ -2243,22 +2243,13 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
   async resolveAttachmentPreUploadTarget(coworkSessionId: string): Promise<{
     dshSessionId: string;
-    modelSupportsImage: boolean;
     uploader: DshTypertClient;
   } | null> {
     const dshSessionId = this.resolveExistingDshSessionId(coworkSessionId);
     if (!dshSessionId || !this.hostManager.isReady()) return null;
     const client = this.hostManager.getClient();
     if (!client || !client.isConnected()) return null;
-    const session = this.store.getSession(coworkSessionId, 0);
-    const modelSelection = this.resolveModelSelection
-      ? await Promise.resolve(this.resolveModelSelection(coworkSessionId, session?.modelOverride)).catch((): null => null)
-      : null;
-    return {
-      dshSessionId,
-      modelSupportsImage: modelSelection?.supportsImage !== false,
-      uploader: client,
-    };
+    return { dshSessionId, uploader: client };
   }
 
   async readDurableSessionAttachment(
