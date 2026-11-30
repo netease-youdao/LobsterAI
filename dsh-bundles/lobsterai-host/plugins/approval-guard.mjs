@@ -21,6 +21,7 @@ import { isWebSearchEnabledByPolicy } from './web-search-bridge-helpers.mjs';
 import { workspaceDeletion } from './workspace-deletion.mjs';
 
 const bashWorkdirProof = Symbol.for('lobsterai.bashApprovalWorkdir.v1');
+const FS_MUTATION_TOOLS = new Set(['write', 'edit', 'apply_patch']);
 
 export const name = 'lobster-approval-guard';
 export const inject = ['tools'];
@@ -58,6 +59,7 @@ export function apply(ctx) {
   });
 
   const deletionProofs = new WeakMap();
+  const fsArgsProofs = new WeakMap();
   const localRelays = new WeakMap();
   state.localChildRelays ??= new WeakMap();
   const preflightPolicy = new WeakMap();
@@ -96,6 +98,10 @@ export function apply(ctx) {
       || workspaceDeletion(exec.arguments.command, deletion.workdir)?.fingerprint !== deletion.fingerprint)) {
       return 'Workspace deletion target changed after approval.';
     }
+    const expectedFsArgs = fsArgsProofs.get(exec);
+    if (expectedFsArgs !== undefined && JSON.stringify(exec.arguments) !== expectedFsArgs) {
+      return 'File operation arguments changed after approval.';
+    }
     const expected = bound?.permissionPreset ?? state.defaultPermissionPreset;
     if (bound?.permissionPreset && (preflightPolicy.get(exec) !== policyOwner(exec)
       || exec.agent?.session?.header?.origin !== 'subagent'
@@ -126,11 +132,26 @@ export function apply(ctx) {
         const tool = ctx.tools.executable?.(exec.name, exec.agent, exec.toolSet);
         effectiveWorkdir = await tool?.[bashWorkdirProof]?.(exec);
       } catch { /* Without proof, the desktop retains the approval. */ }
+    } else if (FS_MUTATION_TOOLS.has(exec.name) && exec.agent) {
+      try {
+        const cwd = await ctx.get('workingDirectory')?.ensure?.(exec.agent, exec.signal);
+        if (typeof cwd === 'string' && cwd.length > 0) {
+          effectiveWorkdir = cwd;
+        }
+      } catch { /* Relative file paths will rely on session cwd or remain local-only. */ }
     }
-    const bashArgumentsAttested = remote && exec.name === 'bash'
+    const bashArgumentsAttested = exec.name === 'bash'
       && ctx.tools.executable?.(exec.name, exec.agent, exec.toolSet)?.[Symbol.for('lobsterai.bashEscalationArguments.v1')]?.(exec) === true;
+    let fsArgumentsAttested = false;
+    if (FS_MUTATION_TOOLS.has(exec.name) && exec.arguments && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments)) {
+      try {
+        Object.freeze(exec.arguments);
+        fsArgsProofs.set(exec, JSON.stringify(exec.arguments));
+        fsArgumentsAttested = true;
+      } catch { /* Without argument attestation, the desktop retains the approval. */ }
+    }
     const workdir = exec.arguments?.workdir ?? effectiveWorkdir;
-    const deletion = remote && exec.name === 'bash' && typeof workdir === 'string'
+    const deletion = exec.name === 'bash' && typeof workdir === 'string'
       ? workspaceDeletion(exec.arguments.command, workdir) : undefined;
     if (deletion) deletionProofs.set(exec, { workdir, explicitWorkdir: exec.arguments.workdir, fingerprint: deletion.fingerprint });
     const response = await callLobsterBridge(
@@ -141,6 +162,7 @@ export function apply(ctx) {
         ...(deletion ? { workspaceDeletion: deletion } : {}),
         ...(effectiveWorkdir ? { effectiveWorkdir } : {}),
         ...(bashArgumentsAttested ? { bashArgumentsAttested } : {}),
+        ...(fsArgumentsAttested ? { fsArgumentsAttested } : {}),
         ...(remote ? { remoteRequestId: bound.remoteRequestId } : {}),
         args: exec.arguments,
         callId: exec.callId,

@@ -56,6 +56,8 @@ interface Options {
   /** A DSH waterfall resolves natively. Confirmed decisions never need a continuation prompt. */
   native?: {
     ready(): boolean;
+    /** True while the underlying native waterfall is still alive and awaiting a decision. */
+    isLive(id: string): boolean;
     dispatch(id: string, decision: ApprovalDecision, submissionId: string): Promise<'applied' | 'stale' | 'unknown'>;
     reconcile(id: string, submissionId: string): Promise<boolean>;
   };
@@ -200,8 +202,12 @@ export class ApprovalDecisionService {
       for (const record of this.records()) {
         if (record.state.status !== 'pending' || record.state.resolution.phase !== 'idle') continue;
         const allowed = this.canOfferRemote(record);
-        if (changed || allowed !== record.state.remoteAllowed) {
+        const requireLocal = !allowed && this.isNativeLive(record.pending.requestId)
+          && record.expiresAtMs !== null && record.expiresAtMs <= Date.now()
+          ? true : record.state.requiresLocalAction;
+        if (changed || allowed !== record.state.remoteAllowed || requireLocal !== record.state.requiresLocalAction) {
           record.state.remoteAllowed = allowed;
+          record.state.requiresLocalAction = requireLocal;
           this.save(record, true);
         }
       }
@@ -264,7 +270,7 @@ export class ApprovalDecisionService {
     let record = this.read(requestId);
     if (!record) return Promise.resolve({ kind: 'known_not_applied', reason: 'APPROVAL_STALE' });
     const failure = this.checkNewSubmission(record, opts);
-    if (failure) return Promise.resolve(outcome('known_not_applied', record, failure));
+    if (failure) return Promise.resolve(outcome('known_not_applied', this.read(requestId) ?? record, failure));
     this.options.persistence.transaction(() => {
       record = this.read(requestId)!;
       const baseVersion = record.state.approvalVersion;
@@ -284,7 +290,14 @@ export class ApprovalDecisionService {
     if (record.needsValidation || record.state.status !== 'pending' || record.state.resolution.phase !== 'idle' || record.submission) return 'APPROVAL_STALE';
     if (opts.expectedVersion !== undefined && opts.expectedVersion !== record.state.approvalVersion) return 'APPROVAL_STALE';
     if (opts.operationDigest !== undefined && opts.operationDigest !== record.state.operationDigest) return 'APPROVAL_STALE';
-    if (record.expiresAtMs !== null && record.expiresAtMs <= Date.now()) { this.close(record, 'expired'); return 'APPROVAL_EXPIRED'; }
+    if (record.expiresAtMs !== null && record.expiresAtMs <= Date.now()) {
+      if (this.isNativeLive(record.pending.requestId)) {
+        if (opts.source === 'mobile') { this.expireRemoteAccess(record); return 'APPROVAL_EXPIRED'; }
+      } else {
+        this.close(record, 'expired');
+        return 'APPROVAL_EXPIRED';
+      }
+    }
     if (!this.bindingValid(record)) return 'APPROVAL_STALE';
     if (opts.source === 'mobile' && (!record.state.remoteAllowed || !opts.beforeDispatch || !opts.expectedVersion || !opts.operationDigest)) return 'REMOTE_APPROVAL_UNAVAILABLE';
     if (!this.options.native && !this.options.getGateway()) return 'GATEWAY_UNAVAILABLE';
@@ -298,9 +311,11 @@ export class ApprovalDecisionService {
       await options.beforeDispatch?.();
       let record = this.read(id)!;
       const sub = record.submission;
+      const expired = record.expiresAtMs !== null && record.expiresAtMs <= Date.now()
+        && (!this.isNativeLive(id) || options.source === 'mobile');
       if (!sub || sub.id !== options.submissionId || sub.phase !== 'reserved'
         || record.state.approvalVersion !== sub.reservationVersion || !this.bindingValid(record)
-        || (record.expiresAtMs !== null && record.expiresAtMs <= Date.now())) return this.notSent(record, options.submissionId, 'APPROVAL_STALE');
+        || expired) return this.notSent(record, options.submissionId, 'APPROVAL_STALE');
       const client = this.options.getGateway();
       if (!client && !this.options.native) return this.notSent(record, options.submissionId, 'GATEWAY_UNAVAILABLE');
       if (options.source === 'mobile' && (!this.configuration.enabled || !this.configuration.projectionSupported || !this.supportsDualApproval() || record.bootId !== (this.contract?.bootId ?? null) || this.options.isPolicyCurrent?.(record) === false)) return this.notSent(record, options.submissionId, 'GATEWAY_CHANGED');
@@ -364,10 +379,12 @@ export class ApprovalDecisionService {
         this.saveInbox(record);
         record.submission = null;
         if (record.state.status === 'pending') {
-          if (record.expiresAtMs !== null && record.expiresAtMs <= Date.now()) this.close(record, 'expired');
+          const expired = record.expiresAtMs !== null && record.expiresAtMs <= Date.now();
+          if (expired && !this.isNativeLive(record.pending.requestId)) this.close(record, 'expired');
           else {
             record.state.resolution = { phase: 'idle', source: null, confirmedDecision: null, confirmedAt: null };
             record.state.remoteAllowed = this.canOfferRemote(record);
+            if (expired) record.state.requiresLocalAction = true;
             this.save(record, true);
           }
         } else this.save(record, false);
@@ -548,7 +565,9 @@ export class ApprovalDecisionService {
 
   expire(now = Date.now()): void {
     for (const record of this.records()) {
-      if (record.state.status === 'pending' && record.expiresAtMs !== null && record.expiresAtMs <= now && !record.submission?.dispatchedAt) this.close(record, 'expired');
+      if (record.state.status !== 'pending' || record.expiresAtMs === null || record.expiresAtMs > now || record.submission?.dispatchedAt) continue;
+      if (this.isNativeLive(record.pending.requestId)) this.expireRemoteAccess(record);
+      else this.close(record, 'expired');
     }
   }
   cancelRequest(id: string): void {
@@ -568,6 +587,22 @@ export class ApprovalDecisionService {
       if (this.options.native && record.submission?.dispatchedAt && record.submission.applied === null) continue;
       this.close(record, status);
     }
+  }
+  private isNativeLive(requestId: string): boolean {
+    return Boolean(this.options.native?.isLive(requestId));
+  }
+  /** Live DSH approvals wait until the user decides or cancels; expiry only revokes remote submission. */
+  private expireRemoteAccess(record: RecordEntry): void {
+    if (record.state.status !== 'pending' || record.state.resolution.phase !== 'idle' || record.submission?.dispatchedAt) return;
+    if (!record.state.remoteAllowed && record.state.requiresLocalAction) return;
+    this.options.persistence.transaction(() => {
+      const current = this.read(record.pending.requestId);
+      if (!current || current.state.status !== 'pending' || current.state.resolution.phase !== 'idle' || current.submission?.dispatchedAt) return;
+      if (!current.state.remoteAllowed && current.state.requiresLocalAction) return;
+      current.state.remoteAllowed = false;
+      current.state.requiresLocalAction = true;
+      this.save(current, true);
+    });
   }
   private close(record: RecordEntry, status: 'cancelled' | 'expired' | 'superseded'): void {
     if (record.state.status !== 'pending') return;

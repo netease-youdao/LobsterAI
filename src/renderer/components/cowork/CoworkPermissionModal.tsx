@@ -12,6 +12,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { ASK_USER_QUESTION_TOOL_NAME } from '../../../shared/cowork/constants';
 import {
   DshApprovalPermissionAction,
+  isDshApprovalRequestId,
 } from '../../../shared/dshEngine/hostConstants';
 import { DSH_PERMISSION_PRESET_CHANGED_EVENT } from '../../services/dshHost';
 import { i18nService } from '../../services/i18n';
@@ -178,8 +179,12 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
   hidden = false,
 }) => {
   const toolInput = useMemo(() => permission.toolInput ?? {}, [permission.toolInput]);
-  const [deadlineReached, setDeadlineReached] = useState(false);
-  const expiresAt = permission.approval?.expiresAt;
+  // For native DSH approvals, `expiresAt` only bounds remote mobile submission;
+  // desktop stays actionable until the user decides or cancels the turn.
+  const expiresAt = isDshApprovalRequestId(permission.requestId) ? null : permission.approval?.expiresAt;
+  const [deadlineReached, setDeadlineReached] = useState(
+    () => Boolean(expiresAt && Date.parse(expiresAt) <= Date.now()),
+  );
   useEffect(() => {
     if (!expiresAt) { setDeadlineReached(false); return; }
     const remaining = Date.parse(expiresAt) - Date.now();

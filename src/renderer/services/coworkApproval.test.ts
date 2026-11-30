@@ -304,3 +304,33 @@ test('permission receive and dismiss diagnostics persist correlation IDs without
   expect(logs).not.toContain('private-question'); expect(logs).not.toContain('private-password');
   coworkService.destroy(); expect(dismiss.size).toBe(0);
 });
+
+test('a DSH approval remains submittable on desktop after its remote expiry window passes', async () => {
+  const dshApproval: ApprovalState = {
+    ...pending(),
+    requestId: 'dsh-approval-expired-remote',
+    expiresAt: '2020-01-01T00:00:00.000Z',
+    remoteAllowed: false,
+    requiresLocalAction: true,
+  };
+  const dshConfirmed: ApprovalState = {
+    ...dshApproval,
+    approvalVersion: '2',
+    status: 'approved',
+    resolvedAt: '2026-11-30T14:20:00.000Z',
+    resolution: { phase: 'finished', source: 'desktop', confirmedDecision: 'approve', confirmedAt: '2026-11-30T14:20:00.000Z' },
+  };
+  const respondToPermission = vi.fn().mockResolvedValue({
+    success: true,
+    outcome: { kind: 'confirmed', decision: 'approve', state: dshConfirmed },
+  });
+  vi.stubGlobal('window', { electron: { cowork: { respondToPermission } } });
+
+  enqueue({ ...pending(), requestId: 'legacy-expired', expiresAt: '2020-01-01T00:00:00.000Z' });
+  expect(await coworkService.respondToPermission('legacy-expired', allow)).toBe(false);
+  expect(respondToPermission).not.toHaveBeenCalled();
+
+  enqueue(dshApproval);
+  expect(await coworkService.respondToPermission(dshApproval.requestId, allow)).toBe(true);
+  expect(respondToPermission).toHaveBeenCalledTimes(1);
+});

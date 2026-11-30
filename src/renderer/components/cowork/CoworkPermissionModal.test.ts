@@ -51,3 +51,47 @@ test('a legacy local plugin that only offers permanent permission is never misla
   expect(html).toContain('coworkApproveAlways');
   expect(html).not.toContain('coworkApprovalAllowOnce');
 });
+
+test('a DSH approval whose remote window expired still renders actionable desktop buttons', () => {
+  const baseApproval: ApprovalState = {
+    requestId: 'dsh-approval-past-remote-window',
+    sessionId: 's',
+    runId: 'r',
+    approvalVersion: '2',
+    operationDigest: 'digest',
+    title: '需要确认操作',
+    summary: '请在电脑查看完整操作并处理。',
+    expiresAt: '2020-01-01T00:00:00.000Z',
+    status: 'pending',
+    remoteAllowed: false,
+    requiresLocalAction: true,
+    resolvedAt: null,
+    resolution: { phase: 'idle', source: null, confirmedDecision: null, confirmedAt: null },
+  };
+  const dshHtml = renderToStaticMarkup(React.createElement(CoworkPermissionModal, {
+    permission: {
+      requestId: baseApproval.requestId,
+      sessionId: 's',
+      toolName: 'bash',
+      toolInput: { command: 'rm -- draft.md' },
+      approval: baseApproval,
+    },
+    onRespond: vi.fn(),
+  }));
+  expect(dshHtml).not.toContain('disabled=""');
+  expect(dshHtml).not.toContain('coworkApprovalExpired');
+  expect(dshHtml).toContain('coworkApprovalAllowOnce');
+
+  const legacyHtml = renderToStaticMarkup(React.createElement(CoworkPermissionModal, {
+    permission: {
+      requestId: 'legacy-past-deadline',
+      sessionId: 's',
+      toolName: 'Bash',
+      toolInput: { command: 'rm -- draft.md' },
+      approval: { ...baseApproval, requestId: 'legacy-past-deadline' },
+    },
+    onRespond: vi.fn(),
+  }));
+  expect(legacyHtml).toContain('disabled=""');
+  expect(legacyHtml).toContain('coworkApprovalExpired');
+});

@@ -37,6 +37,7 @@ import {
   type CoworkSteerRequest,
   CoworkSteerStatus,
 } from '../../shared/cowork/steer';
+import { isDshApprovalRequestId } from '../../shared/dshEngine/hostConstants';
 import { MediaProtocol } from '../../shared/media/constants';
 import type { ModelPresetId } from '../../shared/modelPresets/constants';
 import {
@@ -2628,8 +2629,13 @@ class CoworkService {
     const permission = store.getState().cowork.pendingPermissions.find(item => item.requestId === requestId);
     if (!cowork || !permission || permission.submissionState) return false;
     const approval = permission.approval;
+    const approvalExpired = Boolean(
+      approval?.expiresAt
+      && !isDshApprovalRequestId(requestId)
+      && Date.parse(approval.expiresAt) <= Date.now(),
+    );
     if (approval && (approval.status !== 'pending' || approval.resolution.phase !== 'idle'
-      || approval.expiresAt && Date.parse(approval.expiresAt) <= Date.now())) return false;
+      || approvalExpired)) return false;
     const account = store.getState().auth;
     const metadata = approval ? { submissionId: crypto.randomUUID(), expectedVersion: approval.approvalVersion,
       operationDigest: approval.operationDigest } : {};

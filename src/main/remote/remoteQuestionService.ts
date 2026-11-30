@@ -11,6 +11,8 @@ import type { RemoteStore } from './remoteStore';
 export interface QuestionRegistration {
   requestId: string; sessionId: string; kind: 'legacy' | 'native'; createdAt: number; expiresAt: number; questions: RemoteQuestionItem[];
   operation?: { rootRequestId: string; nativeId: string; eventId: string; callId: string };
+  /** True when the underlying runtime waits indefinitely and `expiresAt` only bounds remote mobile answers. */
+  remoteOnlyExpiry?: boolean;
   resolve(response: QuestionResponse, submissionId?: string): QuestionAdapterOutcome | Promise<QuestionAdapterOutcome>;
   reconcile?(): Promise<QuestionAdapterOutcome>;
 }
@@ -138,12 +140,18 @@ export class RemoteQuestionService {
       if (existing.hash !== hash) return Promise.resolve({ kind: RemoteQuestionOutcome.KnownNotApplied, reason: 'IDEMPOTENCY_CONFLICT' });
       return this.inFlight.get(opts.submissionId) || Promise.resolve(existing.outcome || { kind: 'unknown', reason: 'QUESTION_RESULT_UNKNOWN' });
     }
+    const remoteOnlyExpiry = this.isRemoteOnlyExpiryLive(entry.state.questionId);
+    const expired = Date.parse(entry.state.expiresAt) <= Date.now();
+    if (expired && remoteOnlyExpiry && opts.source === RemoteQuestionSource.Mobile) {
+      this.expireRemoteAccess(entry.state.questionId);
+    }
+    const deadlineBlocked = expired && (!remoteOnlyExpiry || opts.source === RemoteQuestionSource.Mobile);
     if (entry.state.status !== RemoteQuestionStatus.Pending || entry.submission || !this.bindingCurrent(entry)
-      || Date.parse(entry.state.expiresAt) <= Date.now() || !this.adapters.has(entry.state.questionId)
+      || deadlineBlocked || !this.adapters.has(entry.state.questionId)
       || opts.expectedVersion !== undefined && opts.expectedVersion !== entry.state.questionVersion
       || opts.operationDigest !== undefined && opts.operationDigest !== entry.state.operationDigest
       || opts.source === RemoteQuestionSource.Mobile && (this.volatileOnly || !entry.binding.owner || !entry.state.remoteAllowed || !opts.expectedVersion || !opts.operationDigest || !opts.beforeDispatch)) {
-      return Promise.resolve({ kind: RemoteQuestionOutcome.KnownNotApplied, reason: 'QUESTION_STALE', state: entry.state });
+      return Promise.resolve({ kind: RemoteQuestionOutcome.KnownNotApplied, reason: 'QUESTION_STALE', state: this.entry(entry.state.questionId)?.state ?? entry.state });
     }
     this.transaction(() => {
       entry.submission = { id: opts.submissionId, hash, response, source: opts.source, phase: 'reserved', process: processIdentity };
@@ -160,8 +168,10 @@ export class RemoteQuestionService {
     try {
       await opts.beforeDispatch?.();
       const entry = this.entry(id)!, adapter = this.adapters.get(id);
+      const deadlineBlocked = Date.parse(entry.state.expiresAt) <= Date.now()
+        && (!adapter?.remoteOnlyExpiry || opts.source === RemoteQuestionSource.Mobile);
       if (!adapter || !this.bindingCurrent(entry) || entry.state.status !== RemoteQuestionStatus.Pending || entry.submission?.id !== opts.submissionId
-        || Date.parse(entry.state.expiresAt) <= Date.now()) return this.finishSubmission(id, { kind: RemoteQuestionOutcome.KnownNotApplied, reason: 'QUESTION_STALE' });
+        || deadlineBlocked) return this.finishSubmission(id, { kind: RemoteQuestionOutcome.KnownNotApplied, reason: 'QUESTION_STALE' });
       opts.onDispatch?.();
       this.transaction(() => { entry.submission!.phase = 'dispatched'; this.save(entry, false); });
       if (opts.source === RemoteQuestionSource.Mobile && this.volatileOnly) return this.finishSubmission(id, { kind: RemoteQuestionOutcome.KnownNotApplied, reason: 'QUESTION_STORAGE_UNAVAILABLE' });
@@ -198,8 +208,11 @@ export class RemoteQuestionService {
       } else if (outcome.kind === 'unknown' && entry.state.status === RemoteQuestionStatus.Pending) entry.state.resolution.phase = 'unknown';
       else if (entry.state.status === RemoteQuestionStatus.Pending) {
         // A proven no-send failure can release this local reservation. A sent/restarted unknown never can.
+        const remoteExpired = this.isRemoteOnlyExpiryLive(id) && Date.parse(entry.state.expiresAt) <= Date.now();
         entry.state.resolution = { phase: 'idle', source: null, answeredAt: null, answers: null };
-        entry.state.remoteAllowed = entry.binding.owner !== null; delete entry.submission;
+        entry.state.remoteAllowed = !remoteExpired && entry.binding.owner !== null;
+        if (remoteExpired) entry.state.requiresLocalAction = true;
+        delete entry.submission;
       }
       this.save(entry);
     });
@@ -226,9 +239,28 @@ export class RemoteQuestionService {
       this.save(entry);
     });
   }
+  private isRemoteOnlyExpiryLive(id: string): boolean {
+    return this.adapters.get(id)?.remoteOnlyExpiry === true;
+  }
+  private expireRemoteAccess(id: string): void {
+    const entry = this.entry(id);
+    if (!entry || entry.state.status !== RemoteQuestionStatus.Pending) return;
+    if (entry.submission && ['dispatched', 'unknown'].includes(entry.submission.phase)) { this.suspend(id); return; }
+    if (entry.submission) return;
+    if (!entry.state.remoteAllowed && entry.state.requiresLocalAction) return;
+    this.transaction(() => {
+      const current = this.entry(id);
+      if (!current || current.state.status !== RemoteQuestionStatus.Pending || current.submission) return;
+      if (!current.state.remoteAllowed && current.state.requiresLocalAction) return;
+      current.state.remoteAllowed = false;
+      current.state.requiresLocalAction = true;
+      this.save(current);
+    });
+  }
   expire(id: string, now = Date.now()): void {
     const entry = this.entry(id); if (!entry || entry.state.status !== RemoteQuestionStatus.Pending || Date.parse(entry.state.expiresAt) > now) return;
     if (entry.submission && ['dispatched', 'unknown'].includes(entry.submission.phase)) { this.suspend(id); return; }
+    if (this.isRemoteOnlyExpiryLive(entry.state.questionId)) { this.expireRemoteAccess(entry.state.questionId); return; }
     this.settle(id, { status: RemoteQuestionStatus.Expired });
   }
   expirePending(now = Date.now()): void {

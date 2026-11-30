@@ -41,6 +41,7 @@ import {
   type DshTypertClient,
   type DshWaterfallEvent,
   type DshWaterfallOutcome,
+  DshWaterfallReceipt,
 } from '../dsh/dshTypertClient';
 import { getLlmUsageHeaders, hasLlmUsageContext } from '../llmUsageContext';
 import { ContinuityCapsuleSource } from './coworkContinuityCapsule';
@@ -3373,5 +3374,389 @@ describe('DshRuntimeAdapter', () => {
 
     adapter.stopAllSessions();
     expect(controlAborted).toBe(true);
+  });
+
+  test('transitions remote run status back to running after confirmed DSH questions resolve across multiple prompts', async () => {
+    const db = new Database(':memory:');
+    db.exec(`CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,title TEXT,created_at INTEGER,updated_at INTEGER,status TEXT);
+      CREATE TABLE cowork_messages(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,content TEXT,metadata TEXT,created_at INTEGER,sequence INTEGER);`);
+    const remote = new RemoteStore(db);
+    const owner = { userId: 'u-1', scopeKey: 'personal' };
+    remote.setEnabledOwner(owner);
+    remote.setQuestionProjectionSupported(true);
+    remote.transaction(() => {
+      db.exec("INSERT INTO cowork_sessions VALUES('cw-q-resume','Question Resume',1,1,'idle')");
+      remote.assignNew('cw-q-resume', owner, 'local_create');
+    });
+
+    const { store } = createInMemoryStore({
+      id: 'cw-q-resume',
+      cwd: '/tmp/work',
+      agentId: 'main',
+    });
+    store.remote = remote;
+    store.remoteCreationOwner = () => owner;
+
+    const waterfallMap = new Map<string, (evt: DshWaterfallEvent) => Promise<DshWaterfallOutcome>>();
+    const frameQueue: Array<Record<string, unknown>> = [];
+    let wakeFollow: (() => void) | null = null;
+    let closeFollow = false;
+    const pushFollow = (frame: Record<string, unknown>) => {
+      frameQueue.push(frame);
+      wakeFollow?.();
+      wakeFollow = null;
+    };
+
+    const fakeClient = {
+      createSession: vi.fn(async () => ({ sessionId: 'dsh-q-resume-1' })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      supportsWaterfallReceipts: vi.fn(async () => true),
+      callOps: vi.fn(async (action: string) => {
+        if (action === DshOpsAction.Health) return { remoteTurnEvidenceVersion: 1 };
+        if (action === DshOpsAction.InspectRemoteTurn) return { accepted: true, interactionOwned: true };
+        return {};
+      }),
+      onWaterfall: vi.fn((event: string, handler: (evt: DshWaterfallEvent) => Promise<DshWaterfallOutcome>) => {
+        waterfallMap.set(event, handler);
+        return () => { waterfallMap.delete(event); };
+      }),
+      followSession: vi.fn(async function* () {
+        while (!closeFollow || frameQueue.length > 0) {
+          if (frameQueue.length === 0) {
+            await new Promise<void>((resolve) => { wakeFollow = resolve; });
+            continue;
+          }
+          yield frameQueue.shift()!;
+        }
+      }),
+    } as unknown as DshTypertClient;
+
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => true),
+        getClient: vi.fn(() => fakeClient),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles: vi.fn(async () => ({ ok: true })),
+      },
+      store,
+    });
+
+    const runningSignals: string[] = [];
+    adapter.on('sessionStatus', (id, status) => {
+      if (status !== 'running') return;
+      runningSignals.push(status);
+      const current = remote.run(id);
+      if (!current || ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(current.status)) {
+        remote.beginRun(id);
+      }
+      remote.refreshApprovalRunState(id, true);
+    });
+    adapter.on('permissionRequest', (id, req) => {
+      if (adapter.getQuestionState(req.requestId)?.sessionId === id) {
+        remote.updateLocalApprovalBlocker(id, req.requestId, null, false);
+        return;
+      }
+      remote.updateLocalApprovalBlocker(id, req.requestId, remote.run(id)?.runId ?? null, true);
+    });
+
+    adapter.configureDualApproval({ enabled: true, projectionSupported: true });
+    adapter.syncHostConnection();
+    await vi.waitFor(() => {
+      expect(adapter.supportsRemoteQuestions()).toBe(true);
+    });
+
+    const turnPromise = adapter.startSession('cw-q-resume', 'Ask me questions', {
+      localTurnEvidence: {
+        beforeDispatch(nativeId, requestId) {
+          remote.put('gatewayRun:cw-q-resume', {
+            sessionKey: nativeId,
+            runId: requestId,
+            remoteRunId: remote.run('cw-q-resume')!.runId,
+            gatewayBootId: 'dsh-v1',
+          });
+        },
+        onAccepted: () => undefined,
+      },
+    });
+    await vi.waitFor(() => {
+      expect(fakeClient.promptSession).toHaveBeenCalledTimes(1);
+    });
+    expect(remote.run('cw-q-resume')?.status).toBe('running');
+    expect(runningSignals).toHaveLength(1);
+
+    const questionHandler = waterfallMap.get('user-questions/request')!;
+    expect(questionHandler).toBeDefined();
+
+    // First question pauses the turn and marks remote run as waiting_local.
+    const q1Requests: string[] = [];
+    adapter.on('permissionRequest', (_sid, req) => q1Requests.push(req.requestId));
+    let confirmQ1!: (receipt: DshWaterfallReceipt) => void;
+    const q1Delivery = new Promise<DshWaterfallReceipt>((resolve) => { confirmQ1 = resolve; });
+    const q1Promise = questionHandler({
+      event: 'user-questions/request',
+      eventId: 'ev-q1',
+      agentId: 'dsh-q-resume-1',
+      request: {
+        callId: 'call-q1',
+        questions: [{
+          id: 'topic',
+          header: 'Topic',
+          question: 'Pick a topic',
+          options: [{ label: 'Research' }, { label: 'Code' }],
+        }],
+      },
+      signal: new AbortController().signal,
+      confirmDelivery: () => q1Delivery,
+    });
+
+    await vi.waitFor(() => {
+      expect(q1Requests).toHaveLength(1);
+    });
+    expect(remote.run('cw-q-resume')?.status).toBe('waiting_local');
+
+    // Answer Q1; once DSH confirms delivery, remote run transitions back to running immediately.
+    const q1Submit = adapter.respondToQuestionConfirmed(q1Requests[0], {
+      behavior: 'allow',
+      updatedInput: { answers: [{ id: 'topic', selected: ['Research'] }] },
+    });
+    await vi.waitFor(() => {
+      expect(q1Promise).toBeDefined();
+    });
+    confirmQ1(DshWaterfallReceipt.Applied);
+    const q1Outcome = await q1Submit;
+    expect(q1Outcome.kind).toBe('confirmed');
+    expect(await q1Promise).toEqual({
+      kind: 'result',
+      value: { answers: [{ id: 'topic', selected: ['Research'] }] },
+    });
+    expect(remote.run('cw-q-resume')?.status).toBe('running');
+    expect(runningSignals).toHaveLength(2);
+
+    // Follow-up streaming and tool execution stay running without emitting redundant running statuses.
+    pushFollow({ type: 'event', event: { type: 'tool/result', seq: 1, data: { callId: 'call-q1', content: 'Research' } } });
+    pushFollow({ type: 'assistant-stream', frame: { type: 'start', turn: 1 } });
+    pushFollow({ type: 'assistant-stream', frame: { type: 'chunk', turn: 1, chunk: { type: 'text-delta', delta: 'Got it.' } } });
+    await vi.waitFor(() => {
+      expect(store.getSession('cw-q-resume')?.messages.some((m) => m.content === 'Got it.')).toBe(true);
+    });
+    expect(remote.run('cw-q-resume')?.status).toBe('running');
+    expect(runningSignals).toHaveLength(2);
+
+    // Second question in the same turn pauses again and then resumes back to running.
+    let confirmQ2!: (receipt: DshWaterfallReceipt) => void;
+    const q2Delivery = new Promise<DshWaterfallReceipt>((resolve) => { confirmQ2 = resolve; });
+    const q2Promise = questionHandler({
+      event: 'user-questions/request',
+      eventId: 'ev-q2',
+      agentId: 'dsh-q-resume-1',
+      request: {
+        callId: 'call-q2',
+        questions: [{
+          id: 'depth',
+          header: 'Depth',
+          question: 'How deep?',
+          options: [{ label: 'Brief' }],
+        }],
+      },
+      signal: new AbortController().signal,
+      confirmDelivery: () => q2Delivery,
+    });
+
+    await vi.waitFor(() => {
+      expect(q1Requests).toHaveLength(2);
+    });
+    expect(remote.run('cw-q-resume')?.status).toBe('waiting_local');
+
+    const q2Submit = adapter.respondToQuestionConfirmed(q1Requests[1], {
+      behavior: 'allow',
+      updatedInput: { answers: [{ id: 'depth', selected: ['Brief'] }] },
+    });
+    confirmQ2(DshWaterfallReceipt.Applied);
+    expect((await q2Submit).kind).toBe('confirmed');
+    await q2Promise;
+    expect(remote.run('cw-q-resume')?.status).toBe('running');
+    expect(runningSignals).toHaveLength(3);
+
+    // Unknown delivery receipts put the run into reconciling and follow frames must not clear reconciling.
+    let confirmQ3!: (receipt: DshWaterfallReceipt) => void;
+    const q3Delivery = new Promise<DshWaterfallReceipt>((resolve) => { confirmQ3 = resolve; });
+    const q3Promise = questionHandler({
+      event: 'user-questions/request',
+      eventId: 'ev-q3',
+      agentId: 'dsh-q-resume-1',
+      request: {
+        callId: 'call-q3',
+        questions: [{
+          id: 'confirm',
+          header: 'Confirm',
+          question: 'Proceed?',
+          options: [{ label: 'Yes' }],
+        }],
+      },
+      signal: new AbortController().signal,
+      confirmDelivery: () => q3Delivery,
+    });
+
+    await vi.waitFor(() => {
+      expect(q1Requests).toHaveLength(3);
+    });
+    expect(remote.run('cw-q-resume')?.status).toBe('waiting_local');
+
+    const q3Submit = adapter.respondToQuestionConfirmed(q1Requests[2], {
+      behavior: 'allow',
+      updatedInput: { answers: [{ id: 'confirm', selected: ['Yes'] }] },
+    });
+    confirmQ3(DshWaterfallReceipt.Unknown);
+    expect((await q3Submit).kind).toBe('unknown');
+    await q3Promise;
+    expect(remote.run('cw-q-resume')?.status).toBe('reconciling');
+
+    pushFollow({ type: 'event', event: { type: 'tool/call', seq: 2, data: { callId: 'call-web', name: 'web_search', arguments: '{}' } } });
+    await vi.waitFor(() => {
+      expect(store.getSession('cw-q-resume')?.messages.some((m) => m.type === 'tool_use' && m.content === 'web_search')).toBe(true);
+    });
+    expect(remote.run('cw-q-resume')?.status).toBe('reconciling');
+    expect(runningSignals).toHaveLength(3);
+
+    pushFollow({ type: 'event', event: { type: 'turn/end', seq: 3, data: {} } });
+    closeFollow = true;
+    await turnPromise;
+    db.close();
+  });
+
+  test('resumes remote run status from waiting_local on live follow frames after a local-only interaction resolves', async () => {
+    const db = new Database(':memory:');
+    db.exec(`CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,title TEXT,created_at INTEGER,updated_at INTEGER,status TEXT);
+      CREATE TABLE cowork_messages(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,content TEXT,metadata TEXT,created_at INTEGER,sequence INTEGER);`);
+    const remote = new RemoteStore(db);
+    const owner = { userId: 'u-2', scopeKey: 'personal' };
+    remote.setEnabledOwner(owner);
+    remote.transaction(() => {
+      db.exec("INSERT INTO cowork_sessions VALUES('cw-local-resume','Local Resume',1,1,'idle')");
+      remote.assignNew('cw-local-resume', owner, 'local_create');
+    });
+
+    const { store } = createInMemoryStore({
+      id: 'cw-local-resume',
+      cwd: '/tmp/work',
+      agentId: 'main',
+    });
+    store.remote = remote;
+
+    const waterfallMap = new Map<string, (evt: DshWaterfallEvent) => Promise<DshWaterfallOutcome>>();
+    const frameQueue: Array<Record<string, unknown>> = [];
+    let wakeFollow: (() => void) | null = null;
+    let closeFollow = false;
+    const pushFollow = (frame: Record<string, unknown>) => {
+      frameQueue.push(frame);
+      wakeFollow?.();
+      wakeFollow = null;
+    };
+
+    const fakeClient = {
+      createSession: vi.fn(async () => ({ sessionId: 'dsh-local-resume-1' })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      onWaterfall: vi.fn((event: string, handler: (evt: DshWaterfallEvent) => Promise<DshWaterfallOutcome>) => {
+        waterfallMap.set(event, handler);
+        return () => { waterfallMap.delete(event); };
+      }),
+      followSession: vi.fn(async function* () {
+        while (!closeFollow || frameQueue.length > 0) {
+          if (frameQueue.length === 0) {
+            await new Promise<void>((resolve) => { wakeFollow = resolve; });
+            continue;
+          }
+          yield frameQueue.shift()!;
+        }
+      }),
+    } as unknown as DshTypertClient;
+
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => true),
+        getClient: vi.fn(() => fakeClient),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles: vi.fn(async () => ({ ok: true })),
+      },
+      store,
+    });
+
+    adapter.on('sessionStatus', (id, status) => {
+      if (status !== 'running') return;
+      const current = remote.run(id);
+      if (!current || ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(current.status)) {
+        remote.beginRun(id);
+      }
+      remote.refreshApprovalRunState(id, true);
+    });
+    adapter.on('permissionRequest', (id, req) => {
+      remote.updateLocalApprovalBlocker(id, req.requestId, remote.run(id)?.runId ?? null, true);
+    });
+    adapter.on('permissionResolved', (id, requestId) => {
+      remote.updateLocalApprovalBlocker(id, requestId, null, false);
+    });
+
+    const turnPromise = adapter.startSession('cw-local-resume', 'Run local check');
+    await vi.waitFor(() => {
+      expect(fakeClient.promptSession).toHaveBeenCalledTimes(1);
+    });
+    expect(remote.run('cw-local-resume')?.status).toBe('running');
+
+    const questionHandler = waterfallMap.get('user-questions/request')!;
+    const reqIds: string[] = [];
+    adapter.on('permissionRequest', (_sid, req) => reqIds.push(req.requestId));
+
+    // Open two concurrent local-only interactions.
+    const firstWaterfall = questionHandler({
+      event: 'user-questions/request',
+      eventId: 'ev-local-1',
+      agentId: 'dsh-local-resume-1',
+      request: { callId: 'call-1', questions: [{ id: 'secret', question: 'Token', isSecret: true, options: [] }] },
+      signal: new AbortController().signal,
+    });
+    const secondWaterfall = questionHandler({
+      event: 'user-questions/request',
+      eventId: 'ev-local-2',
+      agentId: 'dsh-local-resume-1',
+      request: { callId: 'call-2', questions: [{ id: 'secret2', question: 'Token 2', isSecret: true, options: [] }] },
+      signal: new AbortController().signal,
+    });
+    await vi.waitFor(() => {
+      expect(reqIds).toHaveLength(2);
+    });
+    expect(remote.run('cw-local-resume')?.status).toBe('waiting_local');
+
+    // Resolving only the first interaction keeps waiting_local even if a follow frame arrives.
+    await adapter.respondToPermission(reqIds[0], {
+      behavior: 'allow',
+      updatedInput: { answers: [{ id: 'secret', selected: [], custom: 'ok' }] },
+    });
+    await firstWaterfall;
+    pushFollow({ type: 'event', event: { type: 'tool/result', seq: 1, data: { callId: 'call-1', content: 'done' } } });
+    await vi.waitFor(() => {
+      expect(store.getSession('cw-local-resume')?.messages.some((m) => m.type === 'tool_result' && m.metadata?.toolUseId === 'call-1')).toBe(true);
+    });
+    expect(remote.run('cw-local-resume')?.status).toBe('waiting_local');
+
+    // Resolving the second local-only interaction does not prematurely mark running until DSH emits a live frame.
+    await adapter.respondToPermission(reqIds[1], {
+      behavior: 'allow',
+      updatedInput: { answers: [{ id: 'secret2', selected: [], custom: 'ok2' }] },
+    });
+    await secondWaterfall;
+    expect(remote.run('cw-local-resume')?.status).toBe('waiting_local');
+
+    // Once DSH emits tool/result on session/follow, remote run transitions back to running.
+    pushFollow({ type: 'event', event: { type: 'tool/result', seq: 2, data: { callId: 'call-2', content: 'done2' } } });
+    await vi.waitFor(() => {
+      expect(remote.run('cw-local-resume')?.status).toBe('running');
+    });
+
+    pushFollow({ type: 'event', event: { type: 'turn/end', seq: 3, data: {} } });
+    closeFollow = true;
+    await turnPromise;
+    db.close();
   });
 });

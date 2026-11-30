@@ -185,3 +185,31 @@ test('repeated expiry of an uncertain dispatch does not generate an endless proj
   f.service.expirePending(Date.now() + 62_000);
   expect(f.service.getState('native:1')?.questionVersion).toBe(version);
 });
+
+test('remote-only expiry revokes mobile submission after deadline while keeping desktop answerable', async () => {
+  const f = fixture();
+  const registration = { ...f.registration, requestId: 'dsh:q-1', remoteOnlyExpiry: true };
+  const state = f.service.register(registration)!;
+  const afterDeadline = registration.expiresAt + 120_000;
+  f.service.expirePending(afterDeadline);
+  const downgraded = f.service.getState('dsh:q-1')!;
+  expect(downgraded).toMatchObject({ status: 'pending', remoteAllowed: false, requiresLocalAction: true });
+
+  const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(afterDeadline + 1_000);
+  try {
+    expect(await f.service.submit(state.questionId, result('A'), {
+      submissionId: 'late-mobile',
+      source: 'mobile',
+      expectedVersion: downgraded.questionVersion,
+      operationDigest: downgraded.operationDigest,
+      beforeDispatch: () => {},
+    })).toMatchObject({ kind: 'known_not_applied', reason: 'QUESTION_STALE' });
+    expect(await f.service.submit('dsh:q-1', result('B'))).toMatchObject({
+      kind: 'confirmed',
+      status: 'answered',
+      state: { resolution: { source: 'desktop', answers: { choice: ['B'] } } },
+    });
+  } finally {
+    nowSpy.mockRestore();
+  }
+});

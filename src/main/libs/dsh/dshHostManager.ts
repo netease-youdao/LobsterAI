@@ -262,6 +262,7 @@ function parseWorkspaceDeletion(value: unknown): DshApprovalCallContext['workspa
 
 export interface DshApprovalCallContext {
   bashArgumentsAttested?: boolean;
+  fsArgumentsAttested?: boolean;
   workspaceDeletion?: { targets: string[]; recursive: boolean; fingerprint: string };
   effectiveWorkdir?: string;
   nativeSessionId?: string;
@@ -959,10 +960,10 @@ export class DshHostManager extends EventEmitter {
   consumeApprovalCallContext(callId: string): DshApprovalCallContext | null {
     if (!callId) return null;
     const entry = this.approvalCallContexts.get(callId) ?? null;
-    if (entry) {
-      this.approvalCallContexts.delete(callId);
-    }
-    return entry;
+    // Keep the bounded call context readable across multi-stage approvals for
+    // the same tool invocation (e.g. tools/pre-execute guard followed by a
+    // tool-internal sandbox escalation waterfall on the same callId).
+    return entry ? structuredClone(entry) : null;
   }
 
   private recordApprovalCallContext(callId: string, context: DshApprovalCallContext): void {
@@ -1506,6 +1507,7 @@ export class DshHostManager extends EventEmitter {
         if (callId) {
           this.recordApprovalCallContext(callId, {
             bashArgumentsAttested: body.bashArgumentsAttested === true,
+            fsArgumentsAttested: body.fsArgumentsAttested === true,
             workspaceDeletion: parseWorkspaceDeletion(body.workspaceDeletion),
             effectiveWorkdir: typeof body.effectiveWorkdir === 'string' ? body.effectiveWorkdir : undefined,
             nativeSessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,

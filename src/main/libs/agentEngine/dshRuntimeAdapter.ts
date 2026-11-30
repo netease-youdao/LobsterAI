@@ -333,6 +333,8 @@ interface ActiveTurnState {
   turnAborted: boolean;
   /** Ignore a trailing aborted `turn/end` leaked from a just-cancelled previous turn. */
   ignoreStaleAbortedTurnEnd: boolean;
+  /** Set while this turn is paused on an approval or user-questions waterfall until resumption clears waiting state. */
+  awaitingInteractionResume?: boolean;
   /** Latest in-flight context usage refresh kicked off by assistant/message or compaction/end. */
   pendingContextUsageRefresh: Promise<void> | null;
 }
@@ -2114,7 +2116,13 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     return decisions?.questions.reconcile(id, (requestId, submissionId) => decisions.reconcileReceipt(requestId, submissionId)) ?? null;
   }
   async respondToQuestionConfirmed(id: string, result: PermissionResult, options?: QuestionDecisionOptions) {
-    return this.remoteDecisions()?.submitQuestion(id, result, options) ?? { kind: 'known_not_applied' as const, reason: 'QUESTION_UNAVAILABLE' };
+    const outcome = await this.remoteDecisions()?.submitQuestion(id, result, options)
+      ?? { kind: 'known_not_applied' as const, reason: 'QUESTION_UNAVAILABLE' };
+    if (outcome.kind === 'confirmed' && outcome.state?.sessionId) {
+      const turn = this.activeTurns.get(outcome.state.sessionId);
+      if (turn) this.emitResumedRunningStatus(turn, outcome.state.runId);
+    }
+    return outcome;
   }
   getPermissionState(id: string) { return this.remoteDecisions()?.approvals.getState(id) ?? null; }
   getApprovalSubmission(id: string) { return this.remoteDecisions()?.approvals.getSubmission(id) ?? null; }
@@ -2122,6 +2130,10 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   async respondToPermissionConfirmed(id: string, result: PermissionResult, options?: ApprovalDecisionOptions) {
     const pending = this.pendingInteractions.get(id);
     const outcome = await this.remoteDecisions()?.submitApproval(id, result, options);
+    if (outcome?.kind === 'confirmed' && outcome.state?.sessionId) {
+      const turn = this.activeTurns.get(outcome.state.sessionId);
+      if (turn) this.emitResumedRunningStatus(turn, outcome.state.runId);
+    }
     if (outcome?.kind === 'confirmed' && options?.source !== 'mobile' && pending && result.behavior === 'allow' && result.updatedPermissions?.length) {
       await options?.beforeDispatch?.();
       await this.applyApprovalPolicy(pending, result, options?.beforeDispatch);
@@ -2130,8 +2142,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   }
   expirePermissions(now?: number) { this.remoteDecisions()?.expire(now); }
   closeSessionPermissions(id: string, runId: string | null, status?: 'cancelled' | 'expired' | 'superseded') {
-    this.remoteDecisions()?.approvals.closeSession(id, runId, status);
-    this.remoteDecisions()?.questions.closeSession(id, runId);
+    this.remoteDecisions()?.closeSession(id, runId, status);
   }
   isLocalOnlyInteraction(id: string): boolean { return this.pendingInteractions.get(id)?.localOnly === true; }
   listPendingPermissions() { return this.remoteDecisions()?.approvals.listPending() ?? []; }
@@ -2695,6 +2706,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       };
       this.pendingInteractions.set(requestId, pending);
       const turn = this.activeTurns.get(coworkSessionId);
+      if (turn) {
+        turn.awaitingInteractionResume = true;
+      }
       const register = (): boolean => this.remoteDecisions()?.register({
         request: permissionRequest, event: evt, sessionId: coworkSessionId, nativeApproval,
         resolve: outcome => {
@@ -3697,6 +3711,52 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     }
   }
 
+  private hasPendingInteractionForSession(sessionId: string): boolean {
+    for (const pending of this.pendingInteractions.values()) {
+      if (pending.coworkSessionId === sessionId) return true;
+    }
+    return false;
+  }
+
+  private isRemoteWaitingStatus(status: string | undefined): boolean {
+    return status === 'waiting_local' || status === 'waiting_approval' || status === 'waiting_user';
+  }
+
+  private emitResumedRunningStatus(turn: ActiveTurnState, expectedRemoteRunId?: string | null): void {
+    const { coworkSessionId } = turn;
+    if (
+      !turn.awaitingInteractionResume
+      || turn.turnCompleted
+      || turn.turnAborted
+      || turn.abortController.signal.aborted
+      || this.activeTurns.get(coworkSessionId) !== turn
+      || this.hasPendingInteractionForSession(coworkSessionId)
+    ) {
+      return;
+    }
+    const remote = this.store.remote;
+    if (!remote) {
+      turn.awaitingInteractionResume = false;
+      this.emit('sessionStatus', coworkSessionId, 'running');
+      return;
+    }
+    const run = remote.run(coworkSessionId);
+    if (!run || (expectedRemoteRunId && run.runId !== expectedRemoteRunId)) {
+      return;
+    }
+    if (!this.isRemoteWaitingStatus(run.status)) {
+      if (run.status !== 'reconciling') {
+        turn.awaitingInteractionResume = false;
+      }
+      return;
+    }
+    this.emit('sessionStatus', coworkSessionId, 'running');
+    const updatedStatus = remote.run(coworkSessionId)?.status;
+    if (!this.isRemoteWaitingStatus(updatedStatus) && updatedStatus !== 'reconciling') {
+      turn.awaitingInteractionResume = false;
+    }
+  }
+
   /**
    * Process one frame from `session/follow`. Returns `true` when the turn ends.
    */
@@ -3725,6 +3785,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       turn.waitingForNextGoalRound = false;
 
       if (inner.type === 'start') {
+        this.emitResumedRunningStatus(turn);
         turn.suppressedPreSteerAssistantText = null;
         // Lazily create thinking/assistant rows when actual deltas arrive so
         // tool-only steps and failed retry attempts never leave empty rows.
@@ -3732,6 +3793,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       }
 
       if (inner.type === 'chunk') {
+        this.emitResumedRunningStatus(turn);
         turn.suppressedPreSteerAssistantText = null;
         const chunk = inner.chunk as Record<string, unknown> | undefined;
         if (!chunk) return false;
@@ -3840,6 +3902,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         if (source.kind === DshChildEvent.Settled && typeof source.senderSessionId === 'string') {
           turn.pendingSubagentResults.delete(formatStoredDshSessionId(source.senderSessionId));
         }
+        if (source.kind === DshChildEvent.Settled || source.kind === 'goal') {
+          this.emitResumedRunningStatus(turn);
+        }
         return false;
       }
 
@@ -3853,6 +3918,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           turn.ignoreStaleAbortedTurnEnd = false;
         }
         turn.waitingForNextGoalRound = false;
+        this.emitResumedRunningStatus(turn);
         turn.lastFinalizedThinkingMessageId = null;
         turn.lastFinalizedThinkingText = '';
         turn.lastFinalizedAssistantMessageId = null;
@@ -3872,6 +3938,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         }
         turn.ignoreStaleAbortedTurnEnd = false;
         turn.waitingForNextGoalRound = false;
+        this.emitResumedRunningStatus(turn);
         turn.suppressedPreSteerAssistantText = null;
         this.finalizeActiveThinkingMessage(turn);
         this.finalizeActiveAssistantMessage(turn);
@@ -3929,6 +3996,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         ) {
           return false;
         }
+        this.emitResumedRunningStatus(turn);
         const messageObj = data.message as Record<string, unknown> | undefined;
         const callId = String(messageObj?.callId ?? messageObj?.toolCallId ?? data.callId ?? '');
         const text = extractTextFromContentBlocks(messageObj?.content ?? data.content);
@@ -3985,6 +4053,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         }
         turn.ignoreStaleAbortedTurnEnd = false;
         turn.waitingForNextGoalRound = false;
+        this.emitResumedRunningStatus(turn);
         const messageObj = data.message as Record<string, unknown> | undefined;
         const rawContent = messageObj?.content ?? data.content;
         const text = extractTextFromContentBlocks(rawContent);

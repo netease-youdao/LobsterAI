@@ -792,6 +792,7 @@ export class RemoteStore {
       this.prioritizeDecision(sessionId);
       this.put(key, question);
       if (!previous || previous.status !== question.status || previous.remoteAllowed !== question.remoteAllowed
+        || previous.requiresLocalAction !== question.requiresLocalAction
         || previous.resolution.phase !== question.resolution.phase) this.bumpControl(sessionId);
       this.markProjectionDirty(sessionId);
       this.refreshApprovalRunState(sessionId);

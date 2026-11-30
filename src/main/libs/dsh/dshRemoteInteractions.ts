@@ -163,23 +163,199 @@ function describeTrashEscalation(args: Record<string, unknown>) {
   return { title: t('remoteDecisionTrashTitle'), summary: t('remoteDecisionTrashSummary', { source: '~/' + source }), remoteSafe: true };
 }
 
+const UNSAFE_DISPLAY_CHARS = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/u;
+const SENSITIVE_DISPLAY_PATTERN = /(?:password|passwd|secret|credential|api[_-]?key|access[_-]?token|authorization|cookie|bearer|private[ _-]key|:\/\/[^/\s]+@)/iu;
+
+function isSafeRemoteDisplayText(text: string): boolean {
+  return !UNSAFE_DISPLAY_CHARS.test(text)
+    && !hasUnmaskedReplyText(text)
+    && !SENSITIVE_DISPLAY_PATTERN.test(text);
+}
+
+function isSensitiveSystemOrHiddenPath(targetPath: string): boolean {
+  const normalized = path.posix.normalize(targetPath.replace(/\\/g, '/'));
+  if (/^\/(?:etc|System|Library|usr|bin|sbin|var|private\/etc)(?:\/|$)/u.test(normalized)) {
+    return true;
+  }
+  return normalized.split('/').some(segment => segment.startsWith('.') && segment !== '.' && segment !== '..');
+}
+
+function truncateUtf8ToBytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  if (maxBytes <= 0) return '';
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= maxBytes) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  let cut = low;
+  if (cut > 0 && cut < text.length) {
+    const prev = text.charCodeAt(cut - 1);
+    if (prev >= 0xd800 && prev <= 0xdbff) cut -= 1;
+  }
+  return text.slice(0, cut).trimEnd();
+}
+
+function formatBoundedFileSummary(
+  prefix: string,
+  targetLine: string,
+  body: string,
+  allowTruncation: boolean,
+): string | undefined {
+  const header = `${prefix}\n${targetLine}`;
+  if (!body) {
+    return Buffer.byteLength(header, 'utf8') <= 4096 ? header : undefined;
+  }
+  const full = `${header}\n\n${body}`;
+  if (Buffer.byteLength(full, 'utf8') <= 4096) {
+    return full;
+  }
+  if (!allowTruncation) {
+    return undefined;
+  }
+  const truncatedNote = t('remoteDecisionPreviewTruncated', { chars: String(body.length) });
+  const overhead = Buffer.byteLength(`${header}\n\n\n${truncatedNote}`, 'utf8');
+  const budget = 4096 - overhead;
+  if (budget < 64) {
+    return undefined;
+  }
+  const preview = truncateUtf8ToBytes(body, budget);
+  if (!preview) {
+    return undefined;
+  }
+  const summary = `${header}\n\n${preview}\n${truncatedNote}`;
+  return Buffer.byteLength(summary, 'utf8') <= 4096 ? summary : undefined;
+}
+
+function formatEditDiffPreview(oldText: string, newText: string): string {
+  const lines: string[] = [];
+  for (const line of oldText.split('\n')) lines.push(`- ${line}`);
+  for (const line of newText.split('\n')) lines.push(`+ ${line}`);
+  return lines.join('\n');
+}
+
+function extractPatchTargets(patch: string, baseCwd: string): { targets: string[]; hasDeletion: boolean } {
+  const targets: string[] = [];
+  const seen = new Set<string>();
+  let hasDeletion = false;
+  for (const rawLine of patch.split('\n')) {
+    const match = /^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$/u.exec(rawLine.trim());
+    if (!match) continue;
+    if (match[1] === 'Delete File') hasDeletion = true;
+    const rawTarget = match[2].trim();
+    if (!rawTarget) continue;
+    const resolved = path.isAbsolute(rawTarget) ? rawTarget : path.resolve(baseCwd, rawTarget);
+    if (!seen.has(resolved)) {
+      seen.add(resolved);
+      targets.push(resolved);
+    }
+  }
+  return { targets, hasDeletion };
+}
+
 // A native Bash request can be reviewed verbatim even when it has no compact
 // operation description. Never present a truncated or redacted script as actionable.
 function describeNativeScript(args: Record<string, unknown>, cwd: string) {
   const command = args.command;
-  const escalated = args.sandbox_permissions === 'danger-full-access';
+  const escalated = args.sandbox_permissions === 'danger-full-access'
+    || args.sandbox_permissions === 'workspace-write';
   if (typeof command !== 'string' || !command.trim() || command.length > 4096
     || Object.keys(args).some(key => !['command', 'description', 'timeoutMs', 'workdir', 'sandbox_permissions', 'justification'].includes(key))
     || (args.sandbox_permissions !== undefined && !escalated)) return;
   const display = [cwd, command].join('\n');
-  if (/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/u.test(display)
-    || hasUnmaskedReplyText(display)
-    || /(?:password|passwd|secret|credential|api[_-]?key|access[_-]?token|authorization|cookie|bearer|private[ _-]key|:\/\/[^/\s]+@)/iu.test(display)) return;
+  if (!isSafeRemoteDisplayText(display)) return;
   const danger = analyzeCommandDanger(command);
   const deletion = danger.reason === CommandDangerReason.FileDelete || danger.reason === CommandDangerReason.RecursiveDelete;
   const title = t(deletion ? 'remoteDecisionDeleteScriptTitle' : 'remoteDecisionScriptTitle');
   const summary = [t(escalated ? 'remoteDecisionEscalatedScript' : 'remoteDecisionRunScript'), cwd, '', command].join('\n');
   return Buffer.byteLength(summary) <= 4096 ? { title, summary, remoteSafe: true } : undefined;
+}
+
+// Native filesystem mutation tools (`write`, `edit`, `apply_patch`) can request
+// sandbox escalation when targeting paths outside the workspace or under read-only mode.
+function describeNativeFileOperation(toolName: string, args: Record<string, unknown>, baseCwd: string) {
+  const escalated = args.sandbox_permissions === 'danger-full-access'
+    || args.sandbox_permissions === 'workspace-write';
+  if (args.sandbox_permissions !== undefined && !escalated) return;
+
+  if (toolName === 'write') {
+    if (typeof args.file_path !== 'string' || !args.file_path.trim()
+      || typeof args.content !== 'string'
+      || Object.keys(args).some(key => !['file_path', 'content', 'sandbox_permissions', 'justification'].includes(key))) {
+      return;
+    }
+    const targetPath = path.isAbsolute(args.file_path)
+      ? args.file_path
+      : path.resolve(baseCwd, args.file_path);
+    const normalizedContent = args.content.replace(/\r\n/g, '\n');
+    if (!isSafeRemoteDisplayText(targetPath) || !isSafeRemoteDisplayText(normalizedContent)) {
+      return;
+    }
+    const title = t('remoteDecisionFileWriteTitle');
+    const prefix = t(escalated ? 'remoteDecisionEscalatedFileWrite' : 'remoteDecisionFileWrite');
+    const summary = formatBoundedFileSummary(
+      prefix,
+      targetPath,
+      normalizedContent,
+      !isSensitiveSystemOrHiddenPath(targetPath),
+    );
+    return summary ? { title, summary, remoteSafe: true } : undefined;
+  }
+
+  if (toolName === 'edit') {
+    if (typeof args.file_path !== 'string' || !args.file_path.trim()
+      || typeof args.old_string !== 'string'
+      || typeof args.new_string !== 'string'
+      || (args.replace_all !== undefined && typeof args.replace_all !== 'boolean')
+      || Object.keys(args).some(key => !['file_path', 'old_string', 'new_string', 'replace_all', 'sandbox_permissions', 'justification'].includes(key))) {
+      return;
+    }
+    const targetPath = path.isAbsolute(args.file_path)
+      ? args.file_path
+      : path.resolve(baseCwd, args.file_path);
+    const oldNorm = args.old_string.replace(/\r\n/g, '\n');
+    const newNorm = args.new_string.replace(/\r\n/g, '\n');
+    if (!isSafeRemoteDisplayText(targetPath)
+      || !isSafeRemoteDisplayText(oldNorm)
+      || !isSafeRemoteDisplayText(newNorm)) {
+      return;
+    }
+    const diffPreview = formatEditDiffPreview(oldNorm, newNorm);
+    const title = t('remoteDecisionFileEditTitle');
+    const prefix = t(escalated ? 'remoteDecisionEscalatedFileEdit' : 'remoteDecisionFileEdit');
+    const summary = formatBoundedFileSummary(
+      prefix,
+      targetPath,
+      diffPreview,
+      !isSensitiveSystemOrHiddenPath(targetPath),
+    );
+    return summary ? { title, summary, remoteSafe: true } : undefined;
+  }
+
+  if (toolName === 'apply_patch') {
+    if (typeof args.input !== 'string' || !args.input.trim()
+      || Object.keys(args).some(key => !['input', 'sandbox_permissions', 'justification'].includes(key))) {
+      return;
+    }
+    const normalizedPatch = args.input.replace(/\r\n/g, '\n');
+    const { targets, hasDeletion } = extractPatchTargets(normalizedPatch, baseCwd);
+    const targetLine = targets.length > 0 ? targets.join(', ') : baseCwd;
+    if (!isSafeRemoteDisplayText(targetLine) || !isSafeRemoteDisplayText(normalizedPatch)) {
+      return;
+    }
+    const allowTruncation = !hasDeletion && targets.every(target => !isSensitiveSystemOrHiddenPath(target));
+    const title = t('remoteDecisionApplyPatchTitle');
+    const prefix = t(escalated ? 'remoteDecisionEscalatedApplyPatch' : 'remoteDecisionApplyPatch');
+    const summary = formatBoundedFileSummary(prefix, targetLine, normalizedPatch, allowTruncation);
+    return summary ? { title, summary, remoteSafe: true } : undefined;
+  }
+
+  return undefined;
 }
 
 export class DshRemoteInteractions {
@@ -207,6 +383,10 @@ export class DshRemoteInteractions {
       getBinding: id => { const identity = binding(id); return identity ? { runId: identity.runId, identity } : null; },
       native: {
         ready: deps.ready,
+        isLive: id => {
+          const live = this.live.get(id);
+          return Boolean(live && !live.event.signal.aborted);
+        },
         dispatch: (id, decision, submissionId) => this.deliver(id, submissionId, { kind: 'result', value: decision === 'deny' ? 'rejected' : 'allowed-once' }),
         reconcile: (id, submissionId) => this.reconcileReceipt(id, submissionId),
       },
@@ -233,10 +413,28 @@ export class DshRemoteInteractions {
     const session = this.deps.getSession(item.sessionId);
     const native = item.nativeApproval;
     const args = native?.args;
+    const sessionTrusted = Boolean(
+      native
+      && item.request.toolName === native.toolName
+      && native.nativeSessionId === item.event.agentId
+      && native.coworkSessionId === item.sessionId
+      && args
+      && session,
+    );
+    if (sessionTrusted && native && args && session
+      && (native.toolName === 'write' || native.toolName === 'edit' || native.toolName === 'apply_patch')
+      && native.fsArgumentsAttested) {
+      const baseCwd = typeof native.effectiveWorkdir === 'string' && path.isAbsolute(native.effectiveWorkdir)
+        ? native.effectiveWorkdir
+        : session.cwd;
+      if (path.isAbsolute(baseCwd)) {
+        const fsDescription = describeNativeFileOperation(native.toolName, args, baseCwd);
+        if (fsDescription) return fsDescription;
+      }
+    }
     // Only the pinned Bash tool can attest a default directory for this exact call.
     const workdir = args?.workdir === undefined ? native?.effectiveWorkdir : args.workdir;
-    const trusted = native?.toolName === 'bash' && item.request.toolName === native.toolName
-      && native.nativeSessionId === item.event.agentId && native.coworkSessionId === item.sessionId
+    const trusted = sessionTrusted && native?.toolName === 'bash'
       && args && typeof args.command === 'string'
       && typeof workdir === 'string' && path.isAbsolute(workdir);
     if (trusted && native.bashArgumentsAttested && session && path.resolve(workdir) === path.resolve(session.cwd)) {
@@ -246,8 +444,9 @@ export class DshRemoteInteractions {
     const basic = trusted && Object.keys(args).every(key => ['command', 'workdir', 'description', 'timeoutMs'].includes(key));
     const description = describeExecApproval({ command: basic ? String(args.command) : undefined, cwd: basic ? workdir : null },
       session ? { cwd: session.cwd, name: path.basename(session.cwd) } : null, trusted ? native.workspaceDeletion : undefined);
+    const explicitWorkdir = typeof args?.workdir === 'string' && path.isAbsolute(args.workdir);
     if (description.remoteSafe || !trusted || !native.bashArgumentsAttested || !session
-      || path.resolve(workdir) !== path.resolve(session.cwd)) return description;
+      || (!explicitWorkdir && path.resolve(workdir) !== path.resolve(session.cwd))) return description;
     return describeNativeScript(args, workdir) ?? description;
   }
 
@@ -294,7 +493,7 @@ export class DshRemoteInteractions {
       const { items, rawIdByWireId } = normalized;
       wireIdByRawId = normalized.wireIdByRawId;
       const state = this.questions.register({
-        kind: 'native', operation, requestId: request.requestId, sessionId, createdAt: now, expiresAt: now + QUESTION_TTL_MS, questions: items,
+        kind: 'native', operation, requestId: request.requestId, sessionId, createdAt: now, expiresAt: now + QUESTION_TTL_MS, remoteOnlyExpiry: true, questions: items,
         resolve: async (response, submissionId) => {
           const answers = items.map(q => {
             const values = response.answers[q.questionId] ?? [];
@@ -378,13 +577,29 @@ export class DshRemoteInteractions {
   settleQuestion(id: string, result: { status: Exclude<QuestionStatus, 'pending'>; answers?: QuestionAnswers }) { this.questions.settle(id, result); }
   reconcileApproval(id: string, options?: ApprovalReconcileOptions) { return this.approvals.reconcileSubmission(id, options); }
   expire(now?: number) { this.approvals.expire(now); this.questions.expirePending(now); }
+  closeSession(id: string, runId: string | null, status?: 'cancelled' | 'expired' | 'superseded'): void {
+    this.approvals.closeSession(id, runId, status);
+    this.questions.closeSession(id, runId);
+    // Keep the native waterfall in lockstep with closed durable decisions so a
+    // dismissed prompt never leaves DSH blocked waiting for a decision.
+    for (const [requestId, item] of [...this.live.entries()]) {
+      if (item.sessionId !== id || (runId !== null && item.runId !== runId)) continue;
+      const settled = item.question
+        ? this.questions.getState(requestId)?.status !== 'pending'
+        : this.approvals.getState(requestId)?.status !== 'pending';
+      if (!settled) continue;
+      this.live.delete(requestId);
+      item.resolve(item.question
+        ? { kind: 'rejected', error: { name: 'UserQuestionError', message: 'The question was cancelled.', code: 'ASK_ABORTED' } }
+        : { kind: 'result', value: 'cancelled' });
+    }
+  }
   closeTurn(id: string, requestId: string | undefined): void {
     if (!requestId) return;
     try {
       const bound = this.deps.evidence.binding(id, requestId);
       if (!bound) return;
-      this.approvals.closeSession(id, bound.remoteRunId);
-      this.questions.closeSession(id, bound.remoteRunId);
+      this.closeSession(id, bound.remoteRunId);
     } catch {
       console.warn('[DshRemoteInteractions] Could not persist the original turn closure');
     }
