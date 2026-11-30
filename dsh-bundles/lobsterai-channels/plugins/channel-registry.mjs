@@ -261,8 +261,8 @@ export class ChannelManager {
     return receipt;
   }
 
-  async feishuReplyFeedback(request) {
-    const entry = resolveChannelInstanceEntry(this.instances, 'feishu', request.instanceId);
+  async replyFeedback(request) {
+    const entry = resolveChannelInstanceEntry(this.instances, request.platform, request.instanceId);
     return entry.driver.replyFeedback(request);
   }
 

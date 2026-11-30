@@ -1,7 +1,7 @@
 import { createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import WebSocket from 'ws';
 
-import { BaseChannelDriver, sleepAbortable } from './base-driver.mjs';
+import { BaseChannelDriver, ReplyPhase, sleepAbortable } from './base-driver.mjs';
 import { detectImageMime, downloadFileAttachment, fetchBinaryWithLimit, isImageAttachment } from './media-utils.mjs';
 
 const WECOM_API_BASE = 'https://qyapi.weixin.qq.com';
@@ -478,6 +478,17 @@ export class WeComChannelDriver extends BaseChannelDriver {
     const result = await send.json();
     if (!send.ok || result.errcode) throw new Error('WeCom file delivery failed: ' + (result.errmsg || send.status));
     return { delivered: true, messageId: result.msgid };
+  }
+
+  async replyFeedback({ phase, replyContext, messageId, text }) {
+    if (this.webhookUrl || !this.usesAiBotWs || !replyContext.reqId) return {};
+    const id = messageId || generateReqId('stream');
+    if (phase !== ReplyPhase.Start || this.config.sendThinkingMessage !== false) {
+      await this.sendWsFrameWithAck('aibot_respond_msg', replyContext.reqId, {
+        msgtype: 'stream', stream: { id, finish: phase === ReplyPhase.Finish, content: text },
+      });
+    }
+    return { messageId: id };
   }
 
   async sendMessage({ chatId, text, replyContext }) {

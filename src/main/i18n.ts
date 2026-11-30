@@ -396,8 +396,9 @@ const translations: Record<LanguageType, Record<string, string>> = {
     imInputFile: '输入文件: {path}',
     imFileSendFailed: '文件「{name}」未能发出。',
     imFileDownloadFailed: '无法接收文件「{names}」，请重新发送。',
-    imFeishuThinking: '思考中…',
-    imFeishuStopped: '已停止回复',
+    imReplyFilesSent: '文件已发送',
+    imReplyThinking: '思考中…',
+    imReplyStopped: '已停止回复',
     imImageDefaultPrompt: '请查看这张图片。',
     // IM approval relay
     imApprovalPromptHeader: '⚠️ 需要你的确认才能继续执行',
@@ -925,8 +926,9 @@ const translations: Record<LanguageType, Record<string, string>> = {
     imInputFile: 'Input Files: {path}',
     imFileSendFailed: 'Could not send the file “{name}”.',
     imFileDownloadFailed: 'Could not receive the following files. Please send them again: {names}',
-    imFeishuThinking: 'Thinking…',
-    imFeishuStopped: 'Reply stopped',
+    imReplyFilesSent: 'File sent',
+    imReplyThinking: 'Thinking…',
+    imReplyStopped: 'Reply stopped',
     imImageDefaultPrompt: 'Please inspect this image.',
     // IM approval relay
     imApprovalPromptHeader: '⚠️ Confirmation required to continue',

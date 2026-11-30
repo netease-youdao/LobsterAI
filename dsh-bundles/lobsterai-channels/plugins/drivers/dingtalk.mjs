@@ -1,5 +1,5 @@
-import { BaseChannelDriver, sleepAbortable } from './base-driver.mjs';
-import { sendDingTalkCard } from './dingtalk-card.mjs';
+import { BaseChannelDriver, ReplyPhase, sleepAbortable } from './base-driver.mjs';
+import { createDingTalkCard, sendDingTalkCard, updateDingTalkCard } from './dingtalk-card.mjs';
 import { DirectRecipientStore } from './direct-recipient-store.mjs';
 import {
   createTimeoutSignal,
@@ -198,7 +198,11 @@ export class DingTalkChannelDriver extends BaseChannelDriver {
           if (!item || typeof item !== 'object') continue;
           const picUrl = String(item.pictureUrl || '').trim();
           const code = String(item.downloadCode || item.pictureDownloadCode || '').trim();
-          if (picUrl || (code && (!item.type || item.type === 'picture' || item.msgType === 'picture'))) {
+          if (code && (item.type === 'file' || item.msgType === 'file')) {
+            const file = await downloadFileAttachment(item.fileName, () => this.downloadByCode(code, signal));
+            attachments.push(file);
+            if (file.kind === 'image') downloaded = true;
+          } else if (picUrl || (code && (!item.type || item.type === 'picture' || item.msgType === 'picture'))) {
             quoteImgIdx += 1;
             const ok = await downloadImageRef(picUrl, code, `${baseLabel}-quote-${quoteImgIdx}`);
             if (ok) downloaded = true;
@@ -472,21 +476,41 @@ export class DingTalkChannelDriver extends BaseChannelDriver {
     this.ws = null;
   }
 
-  async sendMessage({ chatId, text, replyContext }) {
-    const content = String(text || '');
-    const webhook = String(replyContext?.sessionWebhook || this.config.webhookUrl || '').trim();
+  cardRoute(chatId, replyContext) {
     const target = String(chatId || '').trim().replace(/^(?:[^:]+:)?(?:direct|group):/i, '');
     const staffId = replyContext?.conversationType === '1' && replyContext.senderStaffId
       ? String(replyContext.senderStaffId) : this.privateRecipients.entries.get(target);
     const isGroup = replyContext?.conversationType
       ? replyContext.conversationType === '2' : (!staffId && target.startsWith('cid'));
     const groupMode = isGroup ? this.config.groupReplyMode : undefined;
+    return { target, isGroup, groupMode, staffId, cardTarget: isGroup ? target : staffId || (!target.startsWith('cid') ? target : '') };
+  }
+
+  async replyFeedback({ phase, chatId, replyContext, text, messageId }) {
+    const { cardTarget, isGroup, groupMode } = this.cardRoute(chatId, replyContext);
+    if (!cardTarget || !this.clientId || !this.clientSecret || this.config.streaming === false || ['text', 'markdown'].includes(groupMode)) return {};
+    const token = await this.getAppAccessToken();
+    if (phase === ReplyPhase.Start) {
+      const id = await createDingTalkCard({ token, robotCode: this.clientId, target: cardTarget, isGroup });
+      if (!id) return {};
+      // Retain the delivered card ID if an initialization acknowledgement is lost.
+      await updateDingTalkCard(token, id, text, { start: true }).catch(error =>
+        console.warn('[DingTalkChannelDriver] Card initialization failed:', error.message));
+      return { messageId: id };
+    }
+    await updateDingTalkCard(token, messageId, text, { finish: phase === ReplyPhase.Finish });
+    return { messageId };
+  }
+
+  async sendMessage({ chatId, text, replyContext }) {
+    const content = String(text || '');
+    const webhook = String(replyContext?.sessionWebhook || this.config.webhookUrl || '').trim();
+    const { target, staffId, isGroup, groupMode, cardTarget } = this.cardRoute(chatId, replyContext);
     const markdown = {
       title: content.split('\n', 1)[0].replace(/^[#*\s>-]+/, '').slice(0, 20) || 'Message',
       text: content,
     };
     const plain = groupMode === 'text';
-    const cardTarget = isGroup ? target : staffId || (!target.startsWith('cid') ? target : '');
     let token;
     if (cardTarget && this.clientId && this.clientSecret && !plain && groupMode !== 'markdown') {
       try {
