@@ -2621,13 +2621,17 @@ const getDshBootstrap = (): DshBootstrap => {
           agentThinkingLevel: effectiveAgentThinkingLevel,
           inheritAgentThinkingLevel,
         });
-        const effectiveContextWindow =
-          (typeof session?.contextWindowOverride === 'number' && session.contextWindowOverride > 0
-            ? session.contextWindowOverride
-            : undefined)
-          ?? (effectivePresetId && typeof serverMeta?.presetContextWindows?.[effectivePresetId] === 'number'
-            ? serverMeta.presetContextWindows[effectivePresetId]!
-            : undefined);
+        const isPlanProvider = selection.provider === OpenClawProviderId.LobsteraiServer;
+        const effectiveContextWindow = isPlanProvider
+          ? (
+            (typeof session?.contextWindowOverride === 'number' && session.contextWindowOverride > 0
+              ? session.contextWindowOverride
+              : undefined)
+            ?? (effectivePresetId && typeof serverMeta?.presetContextWindows?.[effectivePresetId] === 'number'
+              ? serverMeta.presetContextWindows[effectivePresetId]!
+              : undefined)
+          )
+          : undefined;
 
         const configuredSupportsImage = typeof serverMeta?.supportsImage === 'boolean'
           ? serverMeta.supportsImage
@@ -12044,8 +12048,14 @@ if (!gotTheLock) {
       }
       const previousSession = getCoworkStore().getSession(sessionId);
       const contextOwner = getContextWindowOwnerKey();
+      const targetProvider = patch.model && patch.model.includes('/')
+        ? canonicalizeDshProviderId(patch.model.slice(0, patch.model.indexOf('/')))
+        : '';
+      const isPlanTargetModel = targetProvider === OpenClawProviderId.LobsteraiServer;
       const targetModelId = patch.model?.slice(patch.model.indexOf('/') + 1) ?? '';
-      const contextOverride = patch.model !== undefined && isManualContextWindowSession(previousSession ?? {})
+      const contextOverride = patch.model !== undefined
+        && isPlanTargetModel
+        && isManualContextWindowSession(previousSession ?? {})
         ? rememberedContextWindow(getStore(), contextOwner, targetModelId, undefined,
           selectableContextWindows(getServerModelMetadata(targetModelId))) : null;
       if (patch.model !== undefined) {

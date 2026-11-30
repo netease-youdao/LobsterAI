@@ -8,6 +8,10 @@ import { randomUUID } from 'crypto';
 import { EventEmitter } from 'events';
 
 import {
+  ContextOverflowFailureCode,
+  ContextOverflowRecoveryOutcome,
+} from '../../../common/coworkErrorClassify';
+import {
   ContextCompactionMode,
   ContextCompactionStatus,
   CoworkSystemMessageKind,
@@ -34,6 +38,10 @@ import {
   ASK_USER_QUESTION_TOOL_NAME,
   CoworkSessionSource,
 } from '../../../shared/cowork/constants';
+import {
+  buildCoworkErrorDetail,
+  type CoworkErrorDetail,
+} from '../../../shared/cowork/errorDetail';
 import type { CoworkGoal } from '../../../shared/cowork/goal';
 import { CoworkGoalStatus } from '../../../shared/cowork/goal';
 import {
@@ -78,6 +86,7 @@ import {
 import {
   canonicalizeDshProviderId,
   type ModelThinkingLevel,
+  OpenClawProviderId,
   parseModelThinkingLevel,
 } from '../../../shared/providers';
 import { USER_CONTEXT_WINDOW_SELECTION_PREFIX } from '../../../shared/providers/modelContextWindow';
@@ -279,6 +288,70 @@ export interface TranslatedDshGoalCommand {
   objective?: string;
 }
 
+const TurnAutoCompactionOutcome = {
+  None: 'none',
+  Completed: 'completed',
+  Failed: 'failed',
+} as const;
+type TurnAutoCompactionOutcome =
+  typeof TurnAutoCompactionOutcome[keyof typeof TurnAutoCompactionOutcome];
+
+const DSH_CONTEXT_OVERFLOW_MESSAGE_PATTERN =
+  /context[_ ]?overflow|context_window_exceeded|lobsterai context preflight|lobster-preflight-context-overflow/i;
+
+interface ExtractedTurnEndError {
+  message: string;
+  code?: string;
+}
+
+export function formatDshTurnFailure(params: {
+  message: string;
+  code?: string | null;
+  autoCompactionOutcome: TurnAutoCompactionOutcome;
+  autoCompactionError?: string | null;
+}): { errorText: string; errorDetail?: CoworkErrorDetail } {
+  const rawMessage = params.message.trim();
+  const normalizedCode = typeof params.code === 'string' && params.code.trim().length > 0
+    ? params.code.trim()
+    : undefined;
+  const isContextOverflow =
+    normalizedCode === ContextOverflowFailureCode.ContextWindowExceeded
+    || DSH_CONTEXT_OVERFLOW_MESSAGE_PATTERN.test(rawMessage);
+  if (!isContextOverflow) {
+    return { errorText: rawMessage };
+  }
+
+  let errorText: string;
+  let failoverReason: string;
+  if (params.autoCompactionOutcome === TurnAutoCompactionOutcome.Failed) {
+    errorText = `[${ContextOverflowFailureCode.ContextWindowExceeded}:${ContextOverflowRecoveryOutcome.CompactionFailed}] ${rawMessage}`;
+    failoverReason = ContextOverflowRecoveryOutcome.CompactionFailed;
+  } else if (params.autoCompactionOutcome === TurnAutoCompactionOutcome.Completed) {
+    errorText = `[${ContextOverflowFailureCode.ContextWindowExceeded}:${ContextOverflowRecoveryOutcome.StillTooLarge}] ${rawMessage}`;
+    failoverReason = ContextOverflowRecoveryOutcome.StillTooLarge;
+  } else {
+    errorText = `[${ContextOverflowFailureCode.ContextWindowExceeded}] ${rawMessage}`;
+    failoverReason = ContextOverflowFailureCode.ContextWindowExceeded;
+  }
+
+  const compactionErrorPreview =
+    typeof params.autoCompactionError === 'string' && params.autoCompactionError.trim().length > 0
+      ? params.autoCompactionError.trim().slice(0, 200)
+      : undefined;
+
+  const errorDetail = buildCoworkErrorDetail({
+    rawErrorMessage: rawMessage,
+    displayMessage: errorText,
+    metadata: {
+      providerErrorType: normalizedCode ?? ContextOverflowFailureCode.ContextWindowExceeded,
+      failoverReason,
+      ...(compactionErrorPreview ? { providerErrorMessagePreview: compactionErrorPreview } : {}),
+    },
+  });
+
+  return { errorText, errorDetail };
+}
+
 interface ActiveTurnState {
   subagentIdsByName: Map<string, string>;
   subagentTasksByCall: Map<string, string>;
@@ -318,6 +391,21 @@ interface ActiveTurnState {
   currentGoal: CoworkGoal | null;
   turnCompleted: boolean;
   turnError: string | null;
+  turnErrorCode: string | null;
+  autoCompactionOutcome: TurnAutoCompactionOutcome;
+  autoCompactionError: string | null;
+  /** Earliest durable seq where this turn's prompt entered DSH (`agent/inbox/spliced`). */
+  inboxSplicedSeq: number | null;
+  /** Whether this turn's spliced `next-turn` inbox entry has not yet been claimed/removed by DSH. */
+  inboxItemPending: boolean;
+  /** Current zero-based queue slot of this turn's pending `next-turn` inbox entry, if still pending. */
+  inboxItemIndex: number | null;
+  /** Durable seq of `turn/start` for this active turn (used to roll back rejected oversized turns). */
+  turnStartSeq: number | null;
+  /** First durable seq of a user-authored `user/message` appended into DSH during this turn. */
+  committedUserMessageSeq: number | null;
+  /** Whether this turn produced any committed assistant reply or tool call. */
+  producedTurnProgress: boolean;
   turnAborted: boolean;
   /** Ignore a trailing aborted `turn/end` leaked from a just-cancelled previous turn. */
   ignoreStaleAbortedTurnEnd: boolean;
@@ -926,6 +1014,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   private readonly sessionThinkingLevels = new Map<string, string>();
   private readonly sessionContextWindows = new Map<string, string | null>();
   private readonly sessionResolvedContextTokens = new Map<string, number>();
+  private readonly sessionBoundModels = new Map<string, string>();
   private readonly liveProjectionsByDshSession = new Map<string, Record<string, unknown>>();
   private controlStreamAbort: AbortController | null = null;
   private controlStreamClient: DshTypertClient | null = null;
@@ -1342,6 +1431,20 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       } else {
         this.sessionResolvedContextTokens.delete(sessionId);
       }
+    } else if (modelStr) {
+      const parsedModel = parseProviderModelRef(modelStr);
+      if (parsedModel) {
+        const nextModelKey = `${parsedModel.provider}/${parsedModel.model}`;
+        const prevModelKey = this.sessionBoundModels.get(sessionId);
+        if (
+          (prevModelKey && prevModelKey !== nextModelKey)
+          || parsedModel.provider !== OpenClawProviderId.LobsteraiServer
+        ) {
+          this.sessionContextWindows.delete(sessionId);
+          this.sessionResolvedContextTokens.delete(sessionId);
+        }
+        this.sessionBoundModels.set(sessionId, nextModelKey);
+      }
     }
 
     const dshSessionId = this.resolveExistingDshSessionId(sessionId);
@@ -1371,6 +1474,27 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           )
         : parseProviderModelRef(modelStr || session?.modelOverride || '');
       if (selection) {
+        const canonicalProvider = selection.isDshPluginModel
+          ? selection.provider
+          : canonicalizeDshProviderId(selection.provider);
+        const nextModelKey = `${canonicalProvider}/${selection.model}`;
+        const prevModelKey = this.sessionBoundModels.get(sessionId);
+        const modelChanged = prevModelKey !== undefined && prevModelKey !== nextModelKey;
+        this.sessionBoundModels.set(sessionId, nextModelKey);
+        if (
+          patch.model !== undefined
+          && !hasContextWindowPatch
+          && (modelChanged || canonicalProvider !== OpenClawProviderId.LobsteraiServer)
+        ) {
+          this.sessionContextWindows.delete(sessionId);
+          this.sessionResolvedContextTokens.delete(sessionId);
+          await this.hostManager.bindSessionContext({
+            sessionId: dshSessionId,
+            coworkSessionId: sessionId,
+            contextWindowSelection: null,
+            contextWindowOverride: null,
+          });
+        }
         const resolverHandlesThinking = Boolean(
           this.resolveModelSelection && this.resolveModelSelection.length >= 3,
         );
@@ -1385,12 +1509,17 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
                 ?? (typeof session?.thinkingLevel === 'string' && session.thinkingLevel.trim()
                   ? session.thinkingLevel.trim()
                   : undefined)));
-        if (typeof selection.contextWindow === 'number' && selection.contextWindow > 0 && !hasContextWindowPatch) {
+        if (
+          canonicalProvider === OpenClawProviderId.LobsteraiServer
+          && typeof selection.contextWindow === 'number'
+          && selection.contextWindow > 0
+          && !hasContextWindowPatch
+        ) {
           this.sessionResolvedContextTokens.set(sessionId, selection.contextWindow);
         }
         await selectModelWithReasoningFallback(this.hostManager.getClient(), {
           sessionId: dshSessionId,
-          provider: selection.isDshPluginModel ? selection.provider : canonicalizeDshProviderId(selection.provider),
+          provider: canonicalProvider,
           model: selection.model,
           reasoningEffort: resolvedEffort,
         });
@@ -1409,6 +1538,13 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     const patchedTokens = patchedSelection !== undefined
       ? parseContextWindowSelectionTokens(patchedSelection)
       : null;
+    const boundModel = this.sessionBoundModels.get(sessionId);
+    const activeProvider = boundModel && boundModel.includes('/')
+      ? boundModel.slice(0, boundModel.indexOf('/'))
+      : parseProviderModelRef(session?.modelOverride ?? '')?.provider;
+    if (activeProvider && activeProvider !== OpenClawProviderId.LobsteraiServer) {
+      return patchedTokens;
+    }
     const persistedTokens = typeof session?.contextWindowOverride === 'number' && session.contextWindowOverride > 0
       ? session.contextWindowOverride
       : null;
@@ -1832,7 +1968,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
               const evData = (ev.data as Record<string, unknown> | undefined) ?? {};
               const turnError = extractTurnEndError(evData.reason);
               if (turnError) {
-                throw new Error(turnError);
+                throw new Error(turnError.message);
               }
               break;
             }
@@ -2055,6 +2191,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     this.sessionThinkingLevels.delete(sessionId);
     this.sessionContextWindows.delete(sessionId);
     this.sessionResolvedContextTokens.delete(sessionId);
+    this.sessionBoundModels.delete(sessionId);
     const dshSessionId = this.resolveExistingDshSessionId(sessionId);
     if (dshSessionId) {
       this.dshToCoworkSession.delete(dshSessionId);
@@ -2847,27 +2984,47 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       const unlockedCapabilities = [...(this.sessionUnlockedCapabilities.get(sessionId) ?? [])];
       const officeAgentPrompt = resolveOfficeAgentPromptForTurn(unlockedCapabilities);
 
+      const resolvedProvider = modelSelection
+        ? (modelSelection.isDshPluginModel
+            ? modelSelection.provider
+            : canonicalizeDshProviderId(modelSelection.provider))
+        : null;
+      const resolvedModelKey = modelSelection && resolvedProvider
+        ? `${resolvedProvider}/${modelSelection.model}`
+        : null;
+      const previousModelKey = this.sessionBoundModels.get(sessionId);
+      if (resolvedModelKey) {
+        if (previousModelKey !== undefined && previousModelKey !== resolvedModelKey) {
+          this.sessionContextWindows.delete(sessionId);
+          this.sessionResolvedContextTokens.delete(sessionId);
+        }
+        this.sessionBoundModels.set(sessionId, resolvedModelKey);
+      }
+      const isNonPlanModel = Boolean(
+        resolvedProvider && resolvedProvider !== OpenClawProviderId.LobsteraiServer,
+      );
+
       const patchedContextWindow = this.sessionContextWindows.get(sessionId);
-      const effectivePresetId = parseModelPresetId(effectiveModelPresetId);
-      const persistedContextWindowOverride =
-        typeof (latestSessionMeta?.contextWindowOverride ?? session.contextWindowOverride) === 'number'
+      const effectivePresetId = isNonPlanModel ? null : parseModelPresetId(effectiveModelPresetId);
+      const persistedContextWindowOverride = !isNonPlanModel
+        && typeof (latestSessionMeta?.contextWindowOverride ?? session.contextWindowOverride) === 'number'
         && (latestSessionMeta?.contextWindowOverride ?? session.contextWindowOverride)! > 0
           ? (latestSessionMeta?.contextWindowOverride ?? session.contextWindowOverride)!
           : null;
-      const contextWindowSelection = patchedContextWindow !== undefined
+      const contextWindowSelection: string | null = patchedContextWindow !== undefined
         ? patchedContextWindow
         : (!persistedContextWindowOverride && effectivePresetId
           ? modelPresetModelId(effectivePresetId)
-          : undefined);
-      const contextWindowOverride = patchedContextWindow !== undefined
+          : null);
+      const contextWindowOverride: number | null = patchedContextWindow !== undefined
         ? parseContextWindowSelectionTokens(patchedContextWindow)
         : (persistedContextWindowOverride
-          ?? (typeof modelSelection?.contextWindow === 'number' && modelSelection.contextWindow > 0
+          ?? (!isNonPlanModel && typeof modelSelection?.contextWindow === 'number' && modelSelection.contextWindow > 0
             ? modelSelection.contextWindow
-            : undefined));
+            : null));
       if (typeof contextWindowOverride === 'number' && contextWindowOverride > 0) {
         this.sessionResolvedContextTokens.set(sessionId, contextWindowOverride);
-      } else if (contextWindowOverride === null) {
+      } else {
         this.sessionResolvedContextTokens.delete(sessionId);
       }
 
@@ -2895,8 +3052,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         permissionPreset: effectivePermissionPreset,
         ...(!params.autoApprove && explicitPermissionPreset ? { permissionPresetExplicit: true } : {}),
         ...(unlockedCapabilities.length > 0 ? { unlockedCapabilities } : {}),
-        ...(contextWindowSelection !== undefined ? { contextWindowSelection } : {}),
-        ...(contextWindowOverride !== undefined ? { contextWindowOverride } : {}),
+        contextWindowSelection,
+        contextWindowOverride,
       };
       await this.hostManager.bindSessionContext(contextPayload);
       if (abortController.signal.aborted) return;
@@ -3245,6 +3402,15 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       currentGoal: params.currentGoal,
       turnCompleted: false,
       turnError: null,
+      turnErrorCode: null,
+      autoCompactionOutcome: TurnAutoCompactionOutcome.None,
+      autoCompactionError: null,
+      inboxSplicedSeq: null,
+      inboxItemPending: false,
+      inboxItemIndex: null,
+      turnStartSeq: null,
+      committedUserMessageSeq: null,
+      producedTurnProgress: false,
       turnAborted: false,
       ignoreStaleAbortedTurnEnd: params.ignoreStaleAbortedTurnEnd,
       pendingContextUsageRefresh: null,
@@ -3322,6 +3488,97 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     void this.consumeFollowStream(turn, followStream);
   }
 
+  /**
+   * When a turn fails with `CONTEXT_WINDOW_EXCEEDED` after DSH `agent-loop`
+   * already appended the user's oversized message to `session.surface.nodes`
+   * (and before any assistant message or tool call was produced), roll the
+   * underlying DSH session back to just before this turn started via
+   * `forkSession`. Cowork's chat log keeps the user's original message and
+   * error card intact for retry/window-resize, while subsequent short
+   * follow-ups resume from the last valid model context without replaying or
+   * paying to summarize the rejected attachment.
+   */
+  private async rollbackRejectedOversizedTurn(turn: ActiveTurnState): Promise<void> {
+    const isContextOverflow =
+      turn.turnErrorCode === ContextOverflowFailureCode.ContextWindowExceeded
+      || (turn.turnError !== null && DSH_CONTEXT_OVERFLOW_MESSAGE_PATTERN.test(turn.turnError));
+    if (
+      !isContextOverflow
+      || turn.producedTurnProgress
+      || (turn.committedUserMessageSeq === null && !turn.inboxItemPending)
+    ) {
+      return;
+    }
+
+    const { coworkSessionId, dshSessionId } = turn;
+    const earliestTurnSeq = Math.min(
+      turn.inboxSplicedSeq ?? Number.POSITIVE_INFINITY,
+      turn.turnStartSeq ?? Number.POSITIVE_INFINITY,
+      turn.committedUserMessageSeq ?? Number.POSITIVE_INFINITY,
+    );
+    if (!Number.isFinite(earliestTurnSeq)) return;
+    const boundary = earliestTurnSeq - 1;
+    try {
+      if (!this.hostManager.isReady()) {
+        if (boundary < 0) {
+          this.store.updateSession(coworkSessionId, { claudeSessionId: null });
+          this.liveProjectionsByDshSession.delete(dshSessionId);
+          this.refreshMessageVersionBinding(coworkSessionId);
+        }
+        return;
+      }
+      const client = this.hostManager.getClient();
+
+      let replacementDshId: string | null = null;
+      if (boundary < 0) {
+        if (typeof client.createSession === 'function') {
+          const session = this.store.getSession(coworkSessionId, 0);
+          const requestedAgentPreset = session?.dshAgentPreset?.trim();
+          const created = await client.createSession({
+            cwd: session?.cwd,
+            ...(requestedAgentPreset && requestedAgentPreset !== DEFAULT_DSH_AGENT_PRESET_ID
+              ? { agentPreset: requestedAgentPreset }
+              : {}),
+          });
+          replacementDshId = created.sessionId;
+          this.store.updateSession(coworkSessionId, {
+            claudeSessionId: formatStoredDshSessionId(replacementDshId),
+          });
+        } else {
+          this.store.updateSession(coworkSessionId, { claudeSessionId: null });
+        }
+      } else {
+        if (typeof client.forkSession !== 'function') return;
+        const forked = await this.forkDshSession(coworkSessionId, boundary);
+        replacementDshId = forked.dshSessionId;
+        this.store.updateSession(coworkSessionId, { claudeSessionId: forked.storedSessionId });
+      }
+
+      this.liveProjectionsByDshSession.delete(dshSessionId);
+      this.refreshMessageVersionBinding(coworkSessionId);
+
+      if (replacementDshId) {
+        const contextWindowSelection = this.sessionContextWindows.get(coworkSessionId) ?? null;
+        const contextWindowOverride = this.resolveContextWindowOverride(coworkSessionId);
+        await this.hostManager.bindSessionContext({
+          sessionId: replacementDshId,
+          coworkSessionId,
+          contextWindowSelection,
+          contextWindowOverride,
+        }).catch((): void => undefined);
+      }
+
+      if (!this.controlStreamRunning) {
+        await this.refreshAndEmitContextUsage(coworkSessionId).catch((): void => undefined);
+      }
+    } catch (error) {
+      console.warn(
+        `[DshRuntime] Failed to roll back rejected oversized turn for session ${coworkSessionId}:`,
+        error,
+      );
+    }
+  }
+
   private async consumeFollowStream(
     turn: ActiveTurnState,
     stream: AsyncGenerator<Record<string, unknown>, void, void>,
@@ -3353,9 +3610,27 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         this.activeTurns.delete(coworkSessionId);
       }
       if (turn.turnError) {
+        const formatted = formatDshTurnFailure({
+          message: turn.turnError,
+          code: turn.turnErrorCode,
+          autoCompactionOutcome: turn.autoCompactionOutcome,
+          autoCompactionError: turn.autoCompactionError,
+        });
+        if (formatted.errorDetail) {
+          const errorMessage = this.store.addMessage(coworkSessionId, {
+            type: 'system',
+            content: '',
+            metadata: {
+              error: formatted.errorText,
+              errorDetail: formatted.errorDetail,
+            },
+          });
+          this.emit('message', coworkSessionId, errorMessage);
+        }
+        await this.rollbackRejectedOversizedTurn(turn);
         this.store.updateSession(coworkSessionId, { status: 'error' });
         this.emit('sessionStatus', coworkSessionId, 'error');
-        this.emit('error', coworkSessionId, turn.turnError);
+        this.emit('error', coworkSessionId, formatted.errorText);
         return;
       }
       if (turn.turnAborted) {
@@ -3554,9 +3829,58 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         ) {
           turn.ignoreStaleAbortedTurnEnd = false;
         }
+        const isUserAppendedMessage =
+          source.kind === 'user'
+          && (ev.surfaceOp === undefined || ev.surfaceOp === 'append')
+          && (!turn.requestId || typeof source.rpcId !== 'string' || source.rpcId === turn.requestId);
+        if (
+          isUserAppendedMessage
+          && !turn.ignoreStaleAbortedTurnEnd
+          && turn.committedUserMessageSeq === null
+          && typeof ev.seq === 'number'
+        ) {
+          turn.committedUserMessageSeq = ev.seq;
+        }
         this.subagentSessions?.observeNotice(coworkSessionId, data, ev.time);
         if (source.kind === DshChildEvent.Settled && typeof source.senderSessionId === 'string') {
           turn.pendingSubagentResults.delete(formatStoredDshSessionId(source.senderSessionId));
+        }
+        return false;
+      }
+
+      if (evType === 'agent/inbox/spliced') {
+        const target = typeof data.target === 'string' ? data.target : '';
+        const start = typeof data.start === 'number' && Number.isInteger(data.start) ? data.start : 0;
+        const removedCount = typeof data.removedCount === 'number' && Number.isInteger(data.removedCount)
+          ? Math.max(0, data.removedCount)
+          : 0;
+        const inserted = Array.isArray(data.inserted) ? data.inserted : [];
+
+        if (target === 'next-turn' && turn.inboxItemPending && turn.inboxItemIndex !== null) {
+          if (turn.inboxItemIndex >= start && turn.inboxItemIndex < start + removedCount) {
+            turn.inboxItemPending = false;
+            turn.inboxItemIndex = null;
+          } else if (turn.inboxItemIndex >= start + removedCount) {
+            turn.inboxItemIndex += inserted.length - removedCount;
+          }
+        }
+
+        if (turn.inboxSplicedSeq === null && typeof ev.seq === 'number' && inserted.length > 0) {
+          const matchedIndex = inserted.findIndex((entry) => {
+            const entrySource = record(record(entry).source);
+            if (entrySource.kind !== 'user') return false;
+            if (turn.requestId && typeof entrySource.rpcId === 'string') {
+              return entrySource.rpcId === turn.requestId;
+            }
+            return !turn.ignoreStaleAbortedTurnEnd;
+          });
+          if (matchedIndex >= 0) {
+            turn.inboxSplicedSeq = ev.seq;
+            if (target === 'next-turn') {
+              turn.inboxItemPending = true;
+              turn.inboxItemIndex = start + matchedIndex;
+            }
+          }
         }
         return false;
       }
@@ -3569,6 +3893,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           }
         } else {
           turn.ignoreStaleAbortedTurnEnd = false;
+        }
+        if (!turn.ignoreStaleAbortedTurnEnd && turn.turnStartSeq === null && typeof ev.seq === 'number') {
+          turn.turnStartSeq = ev.seq;
         }
         turn.waitingForNextGoalRound = false;
         turn.lastFinalizedThinkingMessageId = null;
@@ -3590,6 +3917,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         }
         turn.ignoreStaleAbortedTurnEnd = false;
         turn.waitingForNextGoalRound = false;
+        turn.producedTurnProgress = true;
         turn.suppressedPreSteerAssistantText = null;
         this.finalizeActiveThinkingMessage(turn);
         this.finalizeActiveAssistantMessage(turn);
@@ -3704,6 +4032,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         }
         turn.ignoreStaleAbortedTurnEnd = false;
         turn.waitingForNextGoalRound = false;
+        turn.producedTurnProgress = true;
         const messageObj = data.message as Record<string, unknown> | undefined;
         const rawContent = messageObj?.content ?? data.content;
         const text = extractTextFromContentBlocks(rawContent);
@@ -3815,6 +4144,12 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         const isManualCommand = typeof data.sourceCommandId === 'string' && data.sourceCommandId.length > 0;
         if (!isManualCommand) {
           const hasError = data.error !== undefined && data.error !== null;
+          turn.autoCompactionOutcome = hasError
+            ? TurnAutoCompactionOutcome.Failed
+            : TurnAutoCompactionOutcome.Completed;
+          turn.autoCompactionError = hasError
+            ? (typeof data.error === 'string' ? data.error : String(data.error))
+            : null;
           const compactionMessage = this.store.addMessage(coworkSessionId, {
             type: 'system',
             content: '',
@@ -3842,7 +4177,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         if (turnError) {
           turn.ignoreStaleAbortedTurnEnd = false;
           turn.goalArmed = false;
-          turn.turnError = turnError;
+          turn.turnError = turnError.message;
+          turn.turnErrorCode = turnError.code ?? null;
         } else if (isAbortedTurnEndReason(data.reason)) {
           const isStaleCancelledTurn =
             turn.ignoreStaleAbortedTurnEnd
@@ -4234,7 +4570,7 @@ function isFailedAssistantStreamOutcome(outcome: unknown): boolean {
   return record.kind === 'committed' && record.eventType === 'assistant/attempt';
 }
 
-function extractTurnEndError(reason: unknown): string | null {
+function extractTurnEndError(reason: unknown): ExtractedTurnEndError | null {
   if (!reason || typeof reason !== 'object') return null;
   const record = reason as {
     kind?: unknown;
@@ -4242,17 +4578,20 @@ function extractTurnEndError(reason: unknown): string | null {
   };
   if (record.kind !== 'error') return null;
   if (typeof record.error === 'string' && record.error.trim()) {
-    return record.error.trim();
+    return { message: record.error.trim() };
   }
   if (record.error && typeof record.error === 'object') {
+    const code = typeof record.error.code === 'string' && record.error.code.trim()
+      ? record.error.code.trim()
+      : undefined;
     if (typeof record.error.message === 'string' && record.error.message.trim()) {
-      return record.error.message.trim();
+      return { message: record.error.message.trim(), ...(code ? { code } : {}) };
     }
-    if (typeof record.error.code === 'string' && record.error.code.trim()) {
-      return record.error.code.trim();
+    if (code) {
+      return { message: code, code };
     }
   }
-  return 'Agent turn failed';
+  return { message: 'Agent turn failed' };
 }
 
 function isAbortedTurnEndReason(reason: unknown): boolean {
@@ -4394,6 +4733,34 @@ function extractContextUsageFromProjections(
     ?? legacyUsed
     ?? breakdownTotal
     ?? tokenUsageFallback;
+
+  // DSH `contextBreakdown` estimates each bucket with raw `chars / 4`, which stays
+  // accurate for English/JSON system prompts & tool definitions but diverges in
+  // both directions on conversation messages compared to provider-anchored
+  // `usedTokens` (under-estimating CJK, Base64/Hex, and Qwen single-digit tokens;
+  // over-estimating highly repetitive ASCII/separator logs). Reconcile in both
+  // directions so the breakdown rows always match the displayed total.
+  if (breakdown && breakdownTotal !== undefined && usedTokens !== undefined && usedTokens !== breakdownTotal) {
+    const fixedPrefix = breakdown.systemTokens + breakdown.toolsTokens;
+    if (usedTokens === 0) {
+      breakdown = undefined;
+    } else if (breakdown.messageTokens > 0 && usedTokens > fixedPrefix) {
+      breakdown = {
+        systemTokens: breakdown.systemTokens,
+        toolsTokens: breakdown.toolsTokens,
+        messageTokens: usedTokens - fixedPrefix,
+      };
+    } else {
+      const scaledSystem = Math.round((breakdown.systemTokens / breakdownTotal) * usedTokens);
+      const scaledTools = Math.round((breakdown.toolsTokens / breakdownTotal) * usedTokens);
+      const scaledMessages = Math.max(0, usedTokens - scaledSystem - scaledTools);
+      breakdown = {
+        systemTokens: scaledSystem,
+        toolsTokens: Math.max(0, usedTokens - scaledSystem - scaledMessages),
+        messageTokens: scaledMessages,
+      };
+    }
+  }
 
   const overrideWindow = asPositiveNumber(contextWindowOverride);
   const resolvedProjectionWindow = pressureContextWindow ?? legacyContextWindow;

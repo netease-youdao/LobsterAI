@@ -3,6 +3,7 @@
 // `CoworkStore` + `IMStore` + `DshRuntimeAdapter` pipeline, then sending the
 // assistant reply back via `DshChannelsBridge`.
 
+import { classifyErrorKey } from '../../common/coworkErrorClassify';
 import {
   buildCoworkImageAttachmentPreviews,
   type CoworkImageAttachmentPayload,
@@ -320,6 +321,18 @@ export function parseDshImInboundEvent(payload: unknown): DshImInboundEvent | nu
     agentId: typeof rec.agentId === 'string' && rec.agentId.trim() ? rec.agentId.trim() : 'main',
     cwd: typeof rec.cwd === 'string' && rec.cwd.trim() ? rec.cwd.trim() : undefined,
   };
+}
+
+export function formatImTurnErrorReply(rawError: string, provider?: string): string {
+  const trimmed = rawError.trim();
+  const key = trimmed ? classifyErrorKey(trimmed, provider) : null;
+  if (key) {
+    const translated = t(key);
+    if (translated && translated !== key) {
+      return `⚠️ ${translated}`;
+    }
+  }
+  return `⚠️ ${(trimmed || 'Unknown error').slice(0, 300)}`;
 }
 
 export class DshImInboundHandler {
@@ -865,7 +878,11 @@ export class DshImInboundHandler {
       console.warn(
         `[DshImInbound] Turn failed for ${platform}:${instanceId} chat=${chatId} session=${sessionId}: ${outcome.error}`,
       );
-      const errorReply = `⚠️ ${outcome.error.slice(0, 300)}`;
+      const latestSession = this.deps.coworkStore.getSession(sessionId);
+      const modelOverride = latestSession?.modelOverride?.trim() ?? '';
+      const slashIdx = modelOverride.indexOf('/');
+      const provider = slashIdx > 0 ? modelOverride.slice(0, slashIdx) : undefined;
+      const errorReply = formatImTurnErrorReply(outcome.error, provider);
       await this.sendReplySafe(platform, instanceId, chatId, errorReply, effectiveReplyContext);
       return;
     }

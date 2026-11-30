@@ -162,6 +162,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkErrorProviderCooldown: '模型凭据暂时处于冷却期，请稍后重试或切换其他服务商。',
     coworkErrorInputTooLong: '输入内容过长，超出模型上下文限制。',
     coworkErrorContextRecoveryFailed: '上下文超出模型限制，自动压缩未能恢复本轮，会话记录已保留。请缩短本次输入，或在新会话中分批发送。',
+    coworkErrorContextOverflowCompactionFailed: '上下文超出当前窗口，且自动压缩摘要失败。请尝试切换更大的上下文窗口或模型、手动执行压缩，或新建会话并只保留关键结论。',
+    coworkErrorContextOverflowStillTooLarge: '已自动压缩历史上下文，但本轮输入或文件内容仍超出当前上下文窗口。请缩短或分块提供大文件、切换更大的上下文窗口，或新建会话按路径分段读取。',
     coworkErrorMessageTooLarge:
       '本次消息过大，请减少附件、压缩图片或拆分提交。（单次整体需小于 30MB）',
     coworkErrorCouldNotProcessPdf: '无法处理 PDF 文件。',
@@ -652,6 +654,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkErrorProviderCooldown: 'The model credentials are temporarily in cooldown. Try again later or switch providers.',
     coworkErrorInputTooLong: 'Input too long, exceeding model context limit.',
     coworkErrorContextRecoveryFailed: 'The context exceeds the model limit and automatic compaction could not recover this turn. Your conversation history has been kept. Shorten this input, or split it across a new conversation.',
+    coworkErrorContextOverflowCompactionFailed: 'The context exceeded the current window and automatic compaction failed to summarize the history. Try switching to a larger context window or model, running manual compaction, or starting a new conversation with key conclusions.',
+    coworkErrorContextOverflowStillTooLarge: 'Earlier history was compacted, but this turn\'s input or attached content still exceeds the current context window. Shorten or split large inputs into chunks, switch to a larger context window, or start a new conversation and read files in sections.',
     coworkErrorMessageTooLarge:
       'This message is too large. Reduce attachments, compress images, or split it up. (Keep each message under about 30 MB.)',
     coworkErrorCouldNotProcessPdf: 'Unable to process the PDF file.',
