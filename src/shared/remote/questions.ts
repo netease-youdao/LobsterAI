@@ -40,12 +40,13 @@ export function parseRemoteQuestionItems(value: unknown): RemoteQuestionItem[] |
   for (const item of value) {
     if (!item || typeof item !== 'object' || item.isSecret === true || item.secretStore !== undefined
       || !text(item.questionId, 64) || !/^[a-z][a-z0-9_]*$/u.test(item.questionId) || ids.has(item.questionId)
-      || !text(item.header, 80, true) || !text(item.question, 4000) || !Array.isArray(item.options) || item.options.length === 1 || item.options.length > 4) return null;
+      || !text(item.header, 80, true) || !text(item.question, 4000) || !Array.isArray(item.options) || item.options.length > 4) return null;
     const options: RemoteQuestionItem['options'] = [];
     for (const option of item.options) {
+      const description = option && typeof option === 'object' && option.description === null ? undefined : option?.description;
       if (!option || !text(option.label, 512) || options.some(existing => existing.label === option.label)
-        || option.description !== undefined && !text(option.description, 2000, true)) return null;
-      options.push({ label: option.label, ...(option.description !== undefined ? { description: option.description } : {}) });
+        || description !== undefined && !text(description, 2000, true)) return null;
+      options.push({ label: option.label, ...(description !== undefined ? { description } : {}) });
     }
     ids.add(item.questionId);
     result.push({ questionId: item.questionId, header: item.header, question: item.question, options,

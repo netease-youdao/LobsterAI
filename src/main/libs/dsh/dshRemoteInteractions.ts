@@ -6,7 +6,7 @@ import { analyzeCommandDanger,CommandDangerReason } from '../../../common/comman
 import type { ApprovalDecisionOptions, ApprovalReconcileOptions, DualApprovalConfiguration } from '../../../shared/cowork/approval';
 import { DshOpsAction } from '../../../shared/dshEngine/hostConstants';
 import type { RemoteOwner } from '../../../shared/remote/constants';
-import { parseRemoteQuestionItems, type QuestionAnswers, type QuestionDecisionOptions, type QuestionStatus } from '../../../shared/remote/questions';
+import { parseRemoteQuestionItems, type QuestionAnswers, type QuestionDecisionOptions, type QuestionStatus, type RemoteQuestionItem } from '../../../shared/remote/questions';
 import { t } from '../../i18n';
 import { sameOwner } from '../../remote/canonical';
 import { type QuestionRegistration, RemoteQuestionService } from '../../remote/remoteQuestionService';
@@ -37,7 +37,69 @@ type Deps = {
   emit: <K extends keyof CoworkRuntimeEvents>(event: K, ...args: Parameters<CoworkRuntimeEvents[K]>) => void;
 };
 const QUESTION_TTL_MS = 15 * 60_000;
+const CANONICAL_QUESTION_ID = /^[a-z][a-z0-9_]*$/u;
 const receiptKey = (id: string) => `dshDecisionReceipt:${id}`;
+
+function normalizeDshQuestionItems(raw: unknown[]): {
+  items: RemoteQuestionItem[];
+  rawIdByWireId: Map<string, string>;
+  wireIdByRawId: Map<string, string>;
+} | null {
+  const records: Array<{ raw: Record<string, unknown>; rawId: string }> = [];
+  const rawIds = new Set<string>();
+  const reservedWireIds = new Set<string>();
+
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+    const q = entry as Record<string, unknown>;
+    if (q.intent || q.isSecret || q.secretStore !== undefined || q.inputType === 'password') return null;
+    const candidateId = typeof q.id === 'string' && q.id.trim()
+      ? q.id
+      : typeof q.questionId === 'string' && q.questionId.trim()
+        ? q.questionId
+        : null;
+    if (!candidateId || rawIds.has(candidateId)) return null;
+    rawIds.add(candidateId);
+    if (CANONICAL_QUESTION_ID.test(candidateId) && Buffer.byteLength(candidateId) <= 64) {
+      reservedWireIds.add(candidateId);
+    }
+    records.push({ raw: q, rawId: candidateId });
+  }
+
+  const rawIdByWireId = new Map<string, string>();
+  const wireIdByRawId = new Map<string, string>();
+  const usedWireIds = new Set<string>(reservedWireIds);
+  let fallbackIndex = 0;
+
+  const candidates = records.map(({ raw: q, rawId }) => {
+    let wireId: string;
+    if (reservedWireIds.has(rawId)) {
+      wireId = rawId;
+    } else {
+      while (usedWireIds.has(`q_${fallbackIndex}`)) fallbackIndex += 1;
+      wireId = `q_${fallbackIndex}`;
+      fallbackIndex += 1;
+      usedWireIds.add(wireId);
+    }
+    rawIdByWireId.set(wireId, rawId);
+    wireIdByRawId.set(rawId, wireId);
+    const header = typeof q.header === 'string' && Buffer.byteLength(q.header) <= 80 ? q.header : '';
+    const options = Array.isArray(q.options) ? q.options : [];
+    return {
+      ...q,
+      questionId: wireId,
+      header,
+      options,
+      multiSelect: q.multiSelect === true || q.multi_select === true,
+      isOther: q.isOther !== false,
+      allowSkip: q.allowSkip !== false,
+    };
+  });
+
+  const items = parseRemoteQuestionItems(candidates);
+  if (!items) return null;
+  return { items, rawIdByWireId, wireIdByRawId };
+}
 const argumentsDigest = (context: DshApprovalCallContext) =>
   createHash('sha256').update(JSON.stringify([context.toolName, context.args, context.effectiveWorkdir])).digest('hex');
 
@@ -123,7 +185,13 @@ function describeNativeScript(args: Record<string, unknown>, cwd: string) {
 export class DshRemoteInteractions {
   readonly questions: RemoteQuestionService;
   readonly approvals: ApprovalDecisionService;
-  private readonly live = new Map<string, LiveDecision & { rootRequestId: string; runId: string; owner: RemoteOwner; question: boolean }>();
+  private readonly live = new Map<string, LiveDecision & {
+    rootRequestId: string;
+    runId: string;
+    owner: RemoteOwner;
+    question: boolean;
+    wireIdByRawId?: Map<string, string>;
+  }>();
   private configuration: DualApprovalConfiguration = { enabled: false, projectionSupported: false };
 
   constructor(private readonly deps: Deps) {
@@ -192,6 +260,7 @@ export class DshRemoteInteractions {
     if (!binding || !owner || !sameOwner(owner, this.deps.currentOwner())) return false;
     const operation = { rootRequestId, nativeId: event.agentId, eventId: event.eventId, callId: request.toolUseId };
     const now = Date.now();
+    let wireIdByRawId: Map<string, string> | undefined;
     if (kind === 'approval') {
       const description = this.describe(item);
       // A desktop-only decision still has a public, redacted approval card.
@@ -215,11 +284,15 @@ export class DshRemoteInteractions {
     } else {
       const raw = request.toolInput.questions;
       if (!Array.isArray(raw) || request.toolInput.secretStore !== undefined) return false;
-      const items = parseRemoteQuestionItems(raw.map(q => q && typeof q === 'object' && !q.intent && !q.isSecret
-        && q.secretStore === undefined && q.inputType !== 'password'
-        ? { ...q, questionId: q.id, header: q.header ?? '', options: q.options ?? [], isOther: q.isOther !== false, allowSkip: q.allowSkip !== false }
-        : null));
-      if (!items) return false;
+      const normalized = normalizeDshQuestionItems(raw);
+      if (!normalized) {
+        console.warn('[DshRemoteInteractions] Keeping user-questions local-only; payload did not satisfy remote question contract', {
+          count: raw.length,
+        });
+        return false;
+      }
+      const { items, rawIdByWireId } = normalized;
+      wireIdByRawId = normalized.wireIdByRawId;
       const state = this.questions.register({
         kind: 'native', operation, requestId: request.requestId, sessionId, createdAt: now, expiresAt: now + QUESTION_TTL_MS, questions: items,
         resolve: async (response, submissionId) => {
@@ -227,7 +300,7 @@ export class DshRemoteInteractions {
             const values = response.answers[q.questionId] ?? [];
             const selected = values.filter(v => q.options.some(o => o.label === v));
             const custom = values.find(v => !selected.includes(v));
-            return { id: q.questionId, selected, ...(custom ? { custom } : {}) };
+            return { id: rawIdByWireId.get(q.questionId) ?? q.questionId, selected, ...(custom ? { custom } : {}) };
           });
           const cancel = response.action === 'cancel';
           const outcome: DshWaterfallOutcome = cancel
@@ -240,7 +313,14 @@ export class DshRemoteInteractions {
       });
       if (!state || state.requiresLocalAction && !state.remoteAllowed && state.resolution.phase === 'idle') return false;
     }
-    this.live.set(request.requestId, { ...item, rootRequestId, runId: binding.remoteRunId, owner, question: kind === 'user-questions' });
+    this.live.set(request.requestId, {
+      ...item,
+      rootRequestId,
+      runId: binding.remoteRunId,
+      owner,
+      question: kind === 'user-questions',
+      ...(wireIdByRawId ? { wireIdByRawId } : {}),
+    });
     return true;
   }
 
@@ -268,10 +348,15 @@ export class DshRemoteInteractions {
   desktopQuestion(id: string, result: PermissionResult) {
     const wire = result.behavior === 'allow' ? result.updatedInput?.answers : undefined;
     if (Array.isArray(wire)) {
+      const wireIdByRawId = this.live.get(id)?.wireIdByRawId;
       const answers: QuestionAnswers = {};
       for (const answer of wire) {
         if (!answer || typeof answer.id !== 'string' || !Array.isArray(answer.selected)) return result;
-        answers[answer.id] = [...answer.selected, ...(answer.custom ? [answer.custom] : [])];
+        const wireId = wireIdByRawId?.get(answer.id) ?? answer.id;
+        const custom = typeof answer.custom === 'string' && answer.custom.trim() && !answer.selected.includes(answer.custom)
+          ? [answer.custom]
+          : [];
+        answers[wireId] = [...answer.selected, ...custom];
       }
       return { behavior: 'allow' as const, updatedInput: { answers } };
     }

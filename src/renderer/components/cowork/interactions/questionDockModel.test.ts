@@ -151,4 +151,12 @@ describe('permissionDockAnswer', () => {
       step: 0, answers: { style: ['B'] }, freeText: { style: 'custom', name: ' Lobster ' }, skipped: [],
     })).toEqual({ behavior: 'allow', updatedInput: { answers: { style: ['B', 'custom'], name: ['Lobster'] } } });
   });
+
+  test('dsh snake_case multi_select enables multiSelect in dock questions', () => {
+    const request = permissionDockRequest({
+      ...pluginPermission([{ id: 'prefs', question: 'Pick any', options, multi_select: true }]),
+      requestId: 'dsh-question-snake',
+    });
+    expect(request?.questions[0]?.multiSelect).toBe(true);
+  });
 });

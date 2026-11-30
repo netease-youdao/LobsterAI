@@ -87,7 +87,7 @@ export function permissionDockRequest(permission: CoworkPermissionRequest): Dock
     const allowFreeText = native ? question.isOther === true || options.length === 0 : question.isOther !== false;
     if (!options.length && !allowFreeText) return null;
     questions.push({
-      id, title: question.question, multiSelect: question.multiSelect === true, options, allowFreeText,
+      id, title: question.question, multiSelect: question.multiSelect === true || question.multi_select === true, options, allowFreeText,
       ...(native || question.allowSkip === false ? { allowSkip: false } : {}),
       ...(typeof question.title === 'string' && question.title.trim() ? { heading: question.title.trim() } : {}),
       ...(typeof question.subtitle === 'string' && question.subtitle.trim() ? { subtitle: question.subtitle } : {}),

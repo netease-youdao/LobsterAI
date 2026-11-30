@@ -14,6 +14,20 @@ test('normal forms reject duplicate options and enforce bounds by UTF8 bytes', (
   expect(parseRemoteQuestionItems([{ ...items[0], options: [{ label: 'A' }, { label: 'A' }] }])).toBeNull();
   expect(parseRemoteQuestionItems(Array.from({ length: 5 }, (_, i) => ({ ...items[0], questionId: `q_${i}` })))).toBeNull();
   expect(parseRemoteQuestionItems([{ ...items[0], options: [], isOther: false }])?.[0].isOther).toBe(true);
+  const singleOption = parseRemoteQuestionItems([{
+    ...items[0],
+    options: [{ label: '跳过这题', description: null }],
+    isOther: true,
+    allowSkip: true,
+  }]);
+  expect(singleOption).toEqual([{
+    ...items[0],
+    options: [{ label: '跳过这题' }],
+    isOther: true,
+    allowSkip: true,
+  }]);
+  expect(parseQuestionAnswers(singleOption!, { q_0: ['跳过这题'] })).toEqual({ q_0: ['跳过这题'] });
+  expect(parseQuestionAnswers(singleOption!, { q_0: ['自由补充'] })).toEqual({ q_0: ['自由补充'] });
 });
 test('answers require exact item keys, allowed labels and explicit optional skip', () => {
   expect(parseQuestionAnswers(items, { q_0: ['A'] })).toEqual({ q_0: ['A'] });

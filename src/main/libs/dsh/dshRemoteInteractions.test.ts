@@ -149,6 +149,101 @@ test('a native free-text question with omitted options can be answered on mobile
     questions: [{ questionId: 'note', options: [], isOther: true }] });
 });
 
+test('multi-question DSH forms with single-option items, snake_case multi_select, and non-canonical IDs sync and round-trip cleanly', async () => {
+  const { decisions, live, delivery, resolve } = setup();
+  live.request.toolInput = {
+    questions: [
+      {
+        id: 'Q-1',
+        header: '超长标题'.repeat(10),
+        question: '选择多个方向?',
+        multi_select: true,
+        options: [
+          { label: '写代码', description: null },
+          { label: '分析数据', description: '图表与指标' },
+        ],
+      },
+      {
+        id: 'free',
+        header: '随便说',
+        question: '还有什么想补充的?',
+        options: [{ label: '跳过这题', description: '不回答也没关系' }],
+      },
+    ],
+  };
+  expect(decisions.register(live, 'user-questions', 'turn')).toBe(true);
+  const state = decisions.questions.getState('req')!;
+  expect(state.remoteAllowed).toBe(true);
+  expect(state.questions).toEqual([
+    {
+      questionId: 'q_0',
+      header: '',
+      question: '选择多个方向?',
+      options: [{ label: '写代码' }, { label: '分析数据', description: '图表与指标' }],
+      multiSelect: true,
+      isOther: true,
+      allowSkip: true,
+    },
+    {
+      questionId: 'free',
+      header: '随便说',
+      question: '还有什么想补充的?',
+      options: [{ label: '跳过这题', description: '不回答也没关系' }],
+      multiSelect: false,
+      isOther: true,
+      allowSkip: true,
+    },
+  ]);
+
+  const phone = decisions.submitQuestion(
+    state.questionId,
+    { behavior: 'allow', updatedInput: { answers: { q_0: ['写代码', '其他补充'], free: ['自由回答'] } } },
+    {
+      source: 'mobile',
+      submissionId: 'phone-q',
+      expectedVersion: state.questionVersion,
+      operationDigest: state.operationDigest,
+      beforeDispatch: vi.fn(),
+    },
+  );
+  delivery.resolve(DshWaterfallReceipt.Applied);
+  expect((await phone).kind).toBe('confirmed');
+  expect(resolve).toHaveBeenCalledExactlyOnceWith({
+    kind: 'result',
+    value: {
+      answers: [
+        { id: 'Q-1', selected: ['写代码'], custom: '其他补充' },
+        { id: 'free', selected: [], custom: '自由回答' },
+      ],
+    },
+  });
+});
+
+test('desktop answers for remapped DSH question IDs deduplicate matching custom text and settle cleanly', async () => {
+  const { decisions, live, delivery, resolve } = setup();
+  live.request.toolInput = {
+    questions: [
+      {
+        id: 'Task-Type',
+        question: '选择风格?',
+        multi_select: true,
+        options: [{ label: '简洁' }, { label: '详细' }],
+      },
+    ],
+  };
+  expect(decisions.register(live, 'user-questions', 'turn')).toBe(true);
+  const desktop = decisions.submitQuestion('req', {
+    behavior: 'allow',
+    updatedInput: { answers: [{ id: 'Task-Type', selected: ['简洁'], custom: '简洁' }] },
+  });
+  delivery.resolve(DshWaterfallReceipt.Applied);
+  expect((await desktop).kind).toBe('confirmed');
+  expect(resolve).toHaveBeenCalledExactlyOnceWith({
+    kind: 'result',
+    value: { answers: [{ id: 'Task-Type', selected: ['简洁'] }] },
+  });
+});
+
 test('a sensitive question remains local', () => {
   const { decisions, live } = setup();
   expect(decisions.register({ ...live, request: { ...live.request, toolInput: {
