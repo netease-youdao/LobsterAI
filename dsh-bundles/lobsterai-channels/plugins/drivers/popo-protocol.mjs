@@ -13,9 +13,9 @@ export class PopoApi {
     this.refresh = null;
   }
 
-  async post(path, body, token) {
+  async post(path, body, token, method = body === undefined ? 'GET' : 'POST') {
     const response = await fetch(API_ROOT + path, {
-      method: body === undefined ? 'GET' : 'POST',
+      method,
       headers: { 'content-type': 'application/json', ...(token ? { 'Open-Access-Token': token } : {}) },
       body: JSON.stringify(body),
       signal: AbortSignal.any([this.signal, AbortSignal.timeout(12_000)]),
@@ -66,12 +66,12 @@ export class PopoApi {
     return this.refresh;
   }
 
-  async request(path, body) {
+  async request(path, body, method) {
     const token = await this.getToken();
-    let result = await this.post(path, body, token);
+    let result = await this.post(path, body, token, method);
     if ([42001, 40014].includes(result.errcode)) {
       if (this.token?.accessToken === token) this.token = null;
-      result = await this.post(path, body, await this.getToken());
+      result = await this.post(path, body, await this.getToken(), method);
     }
     if (result.errcode !== 0) throw new Error('POPO ' + path + ' failed (' + result.errcode + ')');
     return result.data;

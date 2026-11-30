@@ -141,7 +141,7 @@ export const DshChannelsAction = {
   ListStatus: 'listStatus',
   SyncInstances: 'syncInstances',
   Send: 'send',
-  FeishuReplyFeedback: 'feishuReplyFeedback',
+  ReplyFeedback: 'replyFeedback',
   WeixinQrStart: 'weixinQrStart',
   WeixinQrPoll: 'weixinQrPoll',
 } as const;

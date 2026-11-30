@@ -1,5 +1,6 @@
 import { createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
 import { BaseChannelDriver, sleepAbortable } from './base-driver.mjs';
+import { downloadFileAttachment, fetchBinaryWithLimit } from './media-utils.mjs';
 import { DirectRecipientStore } from './direct-recipient-store.mjs';
 
 export const DEFAULT_WEIXIN_BASE_URL = 'https://ilinkai.weixin.qq.com';
@@ -355,6 +356,17 @@ export class WeixinChannelDriver extends BaseChannelDriver {
         const message = err instanceof Error ? err.message : String(err);
         console.warn('[WeixinChannelDriver] image CDN download/decrypt failed:', message);
       }
+    }
+
+    for (const item of items) {
+      const file = item?.type === MESSAGE_ITEM_TYPE.FILE ? item.file_item : item?.ref_msg?.message_item?.file_item;
+      if (!file) continue;
+      attachments.push(await downloadFileAttachment(file.file_name, async () => {
+        const url = resolveCdnDownloadUrl(file.media, this.cdnBaseUrl);
+        const downloaded = await fetchBinaryWithLimit(url, { signal, maxBytes: MAX_INBOUND_MEDIA_BYTES, allowEmpty: true });
+        const key = file.media.aes_key;
+        return { ...downloaded, buffer: key ? decryptAesEcb(downloaded.buffer, parseAesKey(key)) : downloaded.buffer };
+      }));
     }
 
     return attachments;

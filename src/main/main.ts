@@ -3936,7 +3936,7 @@ const getIMGatewayManager = () => {
       imStore: imGatewayManager.getIMStore(),
       runtime,
       sendReply: (params) => getDshBootstrap().channelsBridge.sendProactiveMessage(params),
-      feishuFeedback: (request) => getDshBootstrap().channelsBridge.feishuReplyFeedback(request),
+      replyFeedback: (request) => getDshBootstrap().channelsBridge.replyFeedback(request),
       getDefaultCwd: (agentId?: string) => resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
       getWeixinOwnerUserId: (instanceId) => {
         const weixin = imGatewayManager?.getConfig().weixin;

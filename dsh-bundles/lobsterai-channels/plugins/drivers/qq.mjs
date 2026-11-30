@@ -1,4 +1,4 @@
-import { BaseChannelDriver, sleepAbortable } from './base-driver.mjs';
+import { BaseChannelDriver, ReplyPhase, sleepAbortable } from './base-driver.mjs';
 import {
   detectImageMime,
   downloadFileAttachment,
@@ -298,6 +298,30 @@ export class QQChannelDriver extends BaseChannelDriver {
     const result = await response.json();
     if (!response.ok || result.code) throw new Error(`QQ file delivery failed (${result.code || response.status}): ${result.message || ''}`);
     return { messageId: String(result.id ?? '') };
+  }
+
+  async replyFeedback({ phase, chatId, replyContext, text, messageId, msgSeq, sequence = 0, previousText }) {
+    const enabled = this.config.streaming === true || this.config.streaming?.mode === 'partial';
+    if (!enabled || replyContext.isGroup !== false || !replyContext.msgId) return {};
+    const final = phase === ReplyPhase.Finish;
+    const rewritten = messageId && previousText && !text.startsWith(previousText);
+    // QQ rejects a rewritten prefix. Keep the existing stream valid and deliver a corrected final reply separately.
+    if (rewritten && !final) return { messageId, acceptedText: previousText };
+    const source = replyContext.msgId;
+    const streamSeq = msgSeq ?? this.nextMsgSeq(source);
+    const token = await this.getAccessToken();
+    const response = await fetch(qqTarget(chatId, replyContext) + '/stream_messages', {
+      method: 'POST', headers: { authorization: 'QQBot ' + token, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        input_mode: 'replace', input_state: final ? 10 : 1,
+        content_type: 'markdown', content_raw: rewritten ? previousText : text, msg_id: source, event_id: source, msg_seq: streamSeq,
+        index: sequence, ...(messageId && { stream_msg_id: messageId }),
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const result = await response.json();
+    if (!response.ok || result.code || (!messageId && !result.id)) throw new Error('QQ stream rejected: ' + (result.code || response.status));
+    return rewritten ? {} : { messageId: messageId || result.id, msgSeq: streamSeq };
   }
 
   async sendMessage({ chatId, text, replyContext }) {

@@ -1,4 +1,4 @@
-import { BaseChannelDriver, sleepAbortable } from './base-driver.mjs';
+import { BaseChannelDriver, ReplyPhase, sleepAbortable } from './base-driver.mjs';
 import { formatCardMarkdown } from './card-markdown.mjs';
 import {
   createTimeoutSignal,
@@ -7,6 +7,7 @@ import {
   downloadFileAttachment,
 } from './media-utils.mjs';
 
+const STREAM_ELEMENT_ID = 'answer';
 const API_TIMEOUT_MS = 15_000;
 const DEFAULT_PING_INTERVAL_MS = 120_000;
 const FRAGMENT_TTL_MS = 15_000;
@@ -178,34 +179,51 @@ function cleanFeishuText(rawText, mentions) {
 
 function extractPostContent(parsedContent) {
   const textParts = [];
-  const imageKeys = [];
+  const resources = new Map();
   // Feishu post content may be { title, content: [[...]] } or locale-keyed { zh_cn: { title, content } }
   let postObj = parsedContent;
-  if (postObj && !Array.isArray(postObj.content)) {
+  if (postObj && !Array.isArray(postObj.content) && !Array.isArray(postObj.content_v2)) {
     const firstLocale = Object.values(postObj).find(
-      (v) => v && typeof v === 'object' && Array.isArray(v.content),
+      (v) => v && typeof v === 'object' && (Array.isArray(v.content) || Array.isArray(v.content_v2) || Array.isArray(v.files)),
     );
     if (firstLocale) postObj = firstLocale;
   }
   if (typeof postObj?.title === 'string' && postObj.title.trim()) {
     textParts.push(postObj.title.trim());
   }
-  const paragraphs = Array.isArray(postObj?.content) ? postObj.content : [];
-  for (const row of paragraphs) {
+  const paragraphs = postObj?.content_v2?.length ? postObj.content_v2 : postObj?.content ?? [];
+  for (const row of Array.isArray(paragraphs) ? paragraphs : []) {
     if (!Array.isArray(row)) continue;
     const lineParts = [];
     for (const elem of row) {
       if (!elem || typeof elem !== 'object') continue;
-      if ((elem.tag === 'text' || elem.tag === 'a') && typeof elem.text === 'string') {
+      if (['text', 'a', 'md'].includes(elem.tag) && typeof elem.text === 'string') {
         lineParts.push(elem.text);
       } else if (elem.tag === 'img' && typeof elem.image_key === 'string' && elem.image_key.trim()) {
-        imageKeys.push(elem.image_key.trim());
+        const key = elem.image_key.trim();
+        resources.set(key, { key, type: 'image' });
+      } else if ((elem.tag === 'file' || elem.tag === 'media') && typeof elem.file_key === 'string' && elem.file_key.trim()) {
+        const key = elem.file_key.trim();
+        resources.set(key, { key, type: 'file', name: typeof elem.file_name === 'string' ? elem.file_name.trim() : undefined });
       }
     }
     const line = lineParts.join('').trim();
     if (line) textParts.push(line);
   }
-  return { text: textParts.join('\n').trim(), imageKeys };
+  // Desktop clients put captioned documents beside the rich-text paragraphs.
+  const fileLists = postObj === parsedContent ? [postObj?.files] : [postObj?.files, parsedContent?.files];
+  for (const files of fileLists) {
+    if (!Array.isArray(files)) continue;
+    for (const file of files) {
+      const key = typeof file?.file_key === 'string' ? file.file_key.trim() : '';
+      if (!key || file.is_folder === true) continue;
+      const existing = resources.get(key);
+      if (!existing || (existing.type === 'file' && !existing.name)) {
+        resources.set(key, { key, type: 'file', name: typeof file.file_name === 'string' ? file.file_name.trim() : undefined });
+      }
+    }
+  }
+  return { text: textParts.join('\n').trim(), resources: [...resources.values()] };
 }
 
 function buildReplyCard(text) {
@@ -272,8 +290,31 @@ export class FeishuChannelDriver extends BaseChannelDriver {
     const url = `${this.baseUrl}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(fileKey)}?type=${encodeURIComponent(resourceType)}`;
     return fetchBinaryWithLimit(url, {
       headers: { authorization: `Bearer ${token}` },
+      allowEmpty: resourceType === 'file',
       signal,
     });
+  }
+
+  async downloadPostResources(post, messageId, signal) {
+    const attachments = [];
+    for (const [index, resource] of post.resources.entries()) {
+      const download = () => this.downloadMessageResource(messageId, resource.key, resource.type, signal);
+      if (resource.type === 'file') {
+        attachments.push(await downloadFileAttachment(resource.name, download));
+      } else {
+        try {
+          const { buffer, contentType } = await download();
+          const { mimeType, ext } = detectImageMime(buffer, contentType);
+          attachments.push({
+            kind: 'image', mimeType, dataBase64: buffer.toString('base64'), sizeBytes: buffer.byteLength,
+            name: `feishu-image-${messageId}-${index + 1}.${ext}`,
+          });
+        } catch (error) {
+          console.warn('[FeishuChannelDriver] Post image download failed:', error.message);
+        }
+      }
+    }
+    return attachments;
   }
 
   async fetchMessageById(messageId, signal) {
@@ -384,26 +425,7 @@ export class FeishuChannelDriver extends BaseChannelDriver {
     } else if (msgType === 'post') {
       const post = extractPostContent(parsedContent);
       text = cleanFeishuText(post.text, message.mentions);
-      for (let i = 0; i < post.imageKeys.length; i += 1) {
-        try {
-          const { buffer, contentType } = await this.downloadMessageResource(
-            messageId,
-            post.imageKeys[i],
-            'image',
-            signal,
-          );
-          const { mimeType, ext } = detectImageMime(buffer, contentType);
-          attachments.push({
-            kind: 'image',
-            mimeType,
-            dataBase64: buffer.toString('base64'),
-            sizeBytes: buffer.byteLength,
-            name: `feishu-image-${messageId}-${i + 1}.${ext}`,
-          });
-        } catch (err) {
-          console.warn('[FeishuChannelDriver] post image download failed:', err instanceof Error ? err.message : String(err));
-        }
-      }
+      attachments.push(...await this.downloadPostResources(post, messageId, signal));
     } else if (msgType === 'audio') {
       const fileKey = String(parsedContent.file_key || '').trim();
       if (fileKey && messageId) {
@@ -448,7 +470,7 @@ export class FeishuChannelDriver extends BaseChannelDriver {
       }
     }
 
-    // Best-effort: if user replied to a parent image/post message, attach the quoted original image(s).
+    // Resolve media on the quoted message using its own resource namespace.
     const parentId = String(message.parent_id || '').trim();
     if (attachments.length === 0 && parentId) {
       const parentMsg = await this.fetchMessageById(parentId, signal);
@@ -482,26 +504,7 @@ export class FeishuChannelDriver extends BaseChannelDriver {
         }
       } else if (parentType === 'post') {
         const parentPost = extractPostContent(parentContent);
-        for (let i = 0; i < parentPost.imageKeys.length; i += 1) {
-          try {
-            const { buffer, contentType } = await this.downloadMessageResource(
-              parentId,
-              parentPost.imageKeys[i],
-              'image',
-              signal,
-            );
-            const { mimeType, ext } = detectImageMime(buffer, contentType);
-            attachments.push({
-              kind: 'image',
-              mimeType,
-              dataBase64: buffer.toString('base64'),
-              sizeBytes: buffer.byteLength,
-              name: `feishu-image-${parentId}-${i + 1}.${ext}`,
-            });
-          } catch (err) {
-            console.warn('[FeishuChannelDriver] quoted post image download failed:', err instanceof Error ? err.message : String(err));
-          }
-        }
+        attachments.push(...await this.downloadPostResources(parentPost, parentId, signal));
       } else if (parentType === 'file') {
         const fileKey = String(parentContent.file_key || '').trim();
         const fileName = String(parentContent.file_name || '').trim();
@@ -696,9 +699,13 @@ export class FeishuChannelDriver extends BaseChannelDriver {
       && (mode === 'streaming' || (mode === 'auto' && replyContext.isGroup === false));
   }
 
-  async callMessageApi(path, method, body) {
+  callMessageApi(path, method, body) {
+    return this.callApi('/im/v1/messages' + path, method, body);
+  }
+
+  async callApi(path, method, body) {
     const token = await this.getTenantAccessToken();
-    const res = await fetch(this.baseUrl + '/open-apis/im/v1/messages' + path, {
+    const res = await fetch(this.baseUrl + '/open-apis' + path, {
       method,
       headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
       ...(body ? { body: JSON.stringify(body) } : {}),
@@ -730,34 +737,58 @@ export class FeishuChannelDriver extends BaseChannelDriver {
     return { messageId };
   }
 
-  async replyFeedback({ phase, chatId, replyContext, text, reactionId, cardMessageId }) {
-    const source = '/' + encodeURIComponent(replyContext.replyToMessageId);
-    const reactions = source + '/reactions';
+  async startReplyCard(chatId, replyContext, text, legacyInlineCard) {
+    const target = { ...replyContext, replyInThread: replyContext.replyInThread === true };
+    const card = buildReplyCard(text);
+    if (legacyInlineCard) return this.postMessage(chatId, target, 'interactive', card);
+    card.config.streaming_mode = true;
+    card.body.elements[0].element_id = STREAM_ELEMENT_ID;
+    let cardId;
+    try {
+      const created = await this.callApi('/cardkit/v1/cards', 'POST', { type: 'card_json', data: JSON.stringify(card) });
+      cardId = created?.card_id;
+    } catch (error) {
+      console.warn('[FeishuChannelDriver] CardKit unavailable:', error.message);
+    }
+    const content = cardId ? { type: 'card', data: { card_id: cardId } } : buildReplyCard(text);
+    const { messageId } = await this.postMessage(chatId, target, 'interactive', content);
+    return { messageId, cardId };
+  }
+
+  async replyFeedback({ phase, chatId, replyContext, text, reactionId, messageId, cardId, sequence, legacyInlineCard }) {
+    if (!replyContext.replyToMessageId) return {};
+    const reactions = '/' + encodeURIComponent(replyContext.replyToMessageId) + '/reactions';
     const warn = error => console.warn('[FeishuChannelDriver] Reply feedback unavailable:', error.message);
-    if (phase === 'start') {
+    if (phase === ReplyPhase.Start) {
       const [reaction, card] = await Promise.all([
         this.callMessageApi(reactions, 'POST', { reaction_type: { emoji_type: 'Typing' } }).catch(warn),
-        this.useStreamingCard(replyContext)
-          ? this.postMessage(chatId, { ...replyContext, replyInThread: replyContext.replyInThread === true },
-            'interactive', buildReplyCard(text)).catch(warn)
-          : null,
+        this.useStreamingCard(replyContext) ? this.startReplyCard(chatId, replyContext, text, legacyInlineCard).catch(warn) : null,
       ]);
-      return { reactionId: reaction?.reaction_id, cardMessageId: card?.messageId };
+      return { reactionId: reaction?.reaction_id, ...card };
     }
-    const removeTyping = phase === 'finish' && reactionId
+    const final = phase === ReplyPhase.Finish;
+    const removeTyping = final && reactionId
       ? this.callMessageApi(reactions + '/' + encodeURIComponent(reactionId), 'DELETE').catch(warn)
       : null;
     try {
-      if (cardMessageId) {
-        const path = '/' + encodeURIComponent(cardMessageId);
+      if (!messageId) return {};
+      const path = '/' + encodeURIComponent(messageId);
+      if (cardId) {
+        const cardPath = '/cardkit/v1/cards/' + encodeURIComponent(cardId);
         try {
-          await this.callMessageApi(path, 'PATCH', { content: JSON.stringify(buildReplyCard(text)) });
-        } catch (error) {
-          if (phase === 'finish') await this.callMessageApi(path, 'DELETE').catch(warn);
-          throw error;
+          await this.callApi(cardPath + '/elements/' + STREAM_ELEMENT_ID + '/content', 'PUT',
+            { content: formatCardMarkdown(text), sequence: sequence * 2 });
+        } finally {
+          if (final) await this.callApi(cardPath + '/settings', 'PATCH',
+            { settings: JSON.stringify({ config: { streaming_mode: false } }), sequence: sequence * 2 + 1 }).catch(warn);
         }
+      } else {
+        await this.callMessageApi(path, 'PATCH', { content: JSON.stringify(buildReplyCard(text)) });
       }
-      return { cardMessageId };
+      return { messageId };
+    } catch (error) {
+      if (final && messageId) await this.callMessageApi('/' + encodeURIComponent(messageId), 'DELETE').catch(warn);
+      throw error;
     } finally {
       await removeTyping;
     }

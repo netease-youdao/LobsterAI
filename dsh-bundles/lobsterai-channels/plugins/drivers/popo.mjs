@@ -1,12 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { BaseChannelDriver } from './base-driver.mjs';
+import { BaseChannelDriver, ReplyPhase } from './base-driver.mjs';
 import { downloadFileAttachment } from './media-utils.mjs';
 import { PopoApi, popoMessage, readMercuryEvent, stompFrame } from './popo-protocol.mjs';
 import { listenPopoWebhook } from './popo-webhook.mjs';
 
 const WS_ENDPOINT = 'wss://nws.popo.netease.com:11012/stomp';
 const HEARTBEAT_MS = 10_000;
+const STREAM_TEMPLATE = 'series_9306969';
+
+function popoMessageId(receipt) {
+  const info = receipt?.msgInfo;
+  return info?.uuid ?? info?.msgId ?? receipt?.msgId ?? receipt?.uuid ?? Object.values(info ?? {})[0] ?? null;
+}
 
 function popoReceiver(chatId) {
   return String(chatId).replace(/^(?:moltbot-popo:|popo:)/i, '').replace(/^(?:user|direct|group):/i, '');
@@ -155,7 +161,9 @@ export class PopoChannelDriver extends BaseChannelDriver {
     for (const file of files) {
       attachments.push(await downloadFileAttachment(file.name, () => this.api.downloadFile(file.fileId)));
     }
-    await this.onInbound({ ...message, platform: this.platform, instanceId: this.instanceId,
+    await this.onInbound({ ...message,
+      replyContext: { replyToMessageId: message.messageId, senderId: message.senderId, isGroup: message.chatType === 'group' },
+      platform: this.platform, instanceId: this.instanceId,
       ...(attachments.length ? { attachments } : {}),
     });
   }
@@ -165,7 +173,31 @@ export class PopoChannelDriver extends BaseChannelDriver {
     const receipt = await this.api.request('/im/send-msg', {
       receiver: popoReceiver(chatId), msgType: 'file', message: { fileKey },
     });
-    return { delivered: true, messageId: receipt?.msgInfo?.uuid ?? receipt?.msgId ?? receipt?.uuid ?? null };
+    return { delivered: true, messageId: popoMessageId(receipt) };
+  }
+
+  async replyFeedback({ phase, chatId, replyContext, messageId, sequence, previousText, text }) {
+    if (this.config.enableStreamingCard === false) return {};
+    const templateUuid = this.config.streamingCardTemplateUuid || STREAM_TEMPLATE;
+    const sender = replyContext.senderId;
+    if (phase === ReplyPhase.Start) {
+      const instanceUuid = randomUUID();
+      const atUsers = replyContext.isGroup && sender ? [sender] : [];
+      await this.api.request('/im/send-msg', {
+        receiver: popoReceiver(chatId), msgType: 'card',
+        message: { instanceUuid, templateUuid, publicVariableMap: { atUsers, atTexts: [], isAtAll: 0 },
+          ...(atUsers.length ? { atUids: atUsers } : {}), options: { enableForward: true, enableMultipleSelected: true } },
+        ...(replyContext.replyToMessageId ? { replyMsgIds: [replyContext.replyToMessageId] } : {}),
+      });
+      return { messageId: instanceUuid };
+    }
+    const append = typeof previousText === 'string' && text.startsWith(previousText);
+    await this.api.request('/im/msg-card/stream', {
+      instanceUuid: messageId, templateUuid, key: 'resultStream', sequence,
+      content: append ? text.slice(previousText.length) : text, ...(!append && { isFull: true }),
+      isFinalize: phase === ReplyPhase.Finish, ...(sender && { uids: [sender] }),
+    }, 'PUT');
+    return { messageId };
   }
 
   async sendMessage({ chatId, text }) {
@@ -179,7 +211,7 @@ export class PopoChannelDriver extends BaseChannelDriver {
         receiver, msgType: 'text', message: { content: chars.slice(start, start + limit).join('') },
       });
     }
-    return { delivered: true, messageId: receipt?.msgId ?? receipt?.uuid ?? null };
+    return { delivered: true, messageId: popoMessageId(receipt) };
   }
 
   async disconnect() {

@@ -12,8 +12,8 @@ import {
   RetainedImPlatform,
   type RetainedImPlatform as RetainedImPlatformType,
 } from '../../shared/dshEngine/hostConstants';
-import type { FeishuFeedbackRequest, FeishuFeedbackState } from '../../shared/im/feishuReplyFeedback';
 import { buildFeishuTopicConversationId, formatFeishuReplyRoute, parseFeishuReplyRoute } from '../../shared/im/feishuTopicRoute';
+import { IM_REPLY_FEEDBACK_PLATFORMS, type ImReplyFeedbackRequest, type ImReplyFeedbackState } from '../../shared/im/replyFeedback';
 import { buildWeixinSessionLabel } from '../../shared/im/sessionNaming';
 import { parseTelegramGroupTopic } from '../../shared/im/telegramTopicRoute';
 import { ImPeerKind } from '../../shared/platform';
@@ -23,9 +23,9 @@ import type { CoworkLocalMediaAttachment, CoworkRuntime } from '../libs/agentEng
 import { buildChannelDisplayName } from '../libs/openclawChannelSessionSync';
 import { isRetainedImPlatform } from './dshChannelsBridge';
 import type { FeishuGroupSessionRoute } from './feishuGroupSessionMapping';
-import { beginFeishuReply } from './feishuReplyProgress';
 import { ImApprovalRelay } from './imApprovalRelay';
 import { stripThinkingBlocks } from './imReplyGuard';
+import { beginImReply } from './imReplyProgress';
 import { saveInboundFile } from './inboundFile';
 import type { DirectSessionRoute } from './legacyDirectSessionMapping';
 import { canDeliverImFiles, hasImFileReference, ImFileDeliveryError } from './outboundFile';
@@ -149,8 +149,9 @@ export interface DshImInboundHandlerDeps {
     text: string;
     replyContext?: Record<string, unknown>;
     workspaceRoot?: string;
+    finishText?: (text: string) => Promise<boolean>;
   }) => Promise<unknown>;
-  feishuFeedback?: (request: FeishuFeedbackRequest) => Promise<FeishuFeedbackState>;
+  replyFeedback?: (request: ImReplyFeedbackRequest) => Promise<ImReplyFeedbackState>;
   getDefaultCwd: (agentId?: string) => string;
   getWeixinOwnerUserId?: (instanceId: string) => string | undefined;
   notifySessionsChanged?: (sessionId: string) => void;
@@ -587,6 +588,7 @@ export class DshImInboundHandler {
     text: string,
     replyContext?: Record<string, unknown>,
     workspaceRoot?: string,
+    finishText?: (text: string) => Promise<boolean>,
   ): Promise<boolean> {
     try {
       await this.deps.sendReply({
@@ -596,12 +598,16 @@ export class DshImInboundHandler {
         text,
         replyContext,
         ...(workspaceRoot ? { workspaceRoot } : {}),
+        ...(finishText ? { finishText } : {}),
       });
       return true;
     } catch (sendErr) {
       console.error(`[DshImInbound] Failed to send reply to ${platform}:${instanceId}:`, sendErr);
       if (sendErr instanceof ImFileDeliveryError) {
-        await this.sendReplySafe(platform, instanceId, chatId, t('imFileSendFailed', { name: sendErr.fileName }), replyContext);
+        const errorText = t('imFileSendFailed', { name: sendErr.fileName });
+        if (!await finishText?.(errorText)) await this.sendReplySafe(platform, instanceId, chatId, errorText, replyContext);
+      } else {
+        await finishText?.('');
       }
       return false;
     }
@@ -896,8 +902,8 @@ export class DshImInboundHandler {
       requesterSenderId: latestEvent.senderId,
       replyContext: run.latestReplyContext,
     });
-    const progress = platform === RetainedImPlatform.Feishu && this.deps.feishuFeedback && latestReplyContext?.replyToMessageId
-      ? beginFeishuReply(this.deps.runtime, sessionId, { instanceId, chatId, replyContext: latestReplyContext }, this.deps.feishuFeedback)
+    const progress = IM_REPLY_FEEDBACK_PLATFORMS.has(platform) && this.deps.replyFeedback && latestReplyContext
+      ? beginImReply(this.deps.runtime, sessionId, { platform, instanceId, chatId, replyContext: latestReplyContext }, this.deps.replyFeedback)
       : undefined;
     let outcome: { kind: 'complete' } | { kind: 'stopped' } | { kind: 'error'; error: string };
     try {
@@ -913,6 +919,7 @@ export class DshImInboundHandler {
       await progress?.finish('');
       throw error;
     } finally {
+      progress?.stopUpdates();
       this.approvalRelay?.unregisterActiveRoute(sessionId);
     }
 
@@ -943,8 +950,8 @@ export class DshImInboundHandler {
 
     const updatedSession = this.deps.coworkStore.getSession(sessionId);
     const replyText = extractTurnReplyText(updatedSession?.messages ?? [], beforeMessageIds);
-    const updatedCard = await progress?.finish(replyText);
-    if (updatedCard) return;
+    const fileWorkspace = canDeliverImFiles(platform) && hasImFileReference(replyText) ? session.cwd || resolvedCwd : undefined;
+    if (!fileWorkspace && await progress?.finish(replyText)) return;
     if (!replyText) {
       console.warn(
         `[DshImInbound] Turn completed with empty assistant reply for ${platform}:${instanceId} session=${sessionId}`,
@@ -952,8 +959,7 @@ export class DshImInboundHandler {
       return;
     }
 
-    const fileWorkspace = canDeliverImFiles(platform) && hasImFileReference(replyText) ? session.cwd || resolvedCwd : undefined;
-    const sent = await this.sendReplySafe(platform, instanceId, chatId, replyText, effectiveReplyContext, fileWorkspace);
+    const sent = await this.sendReplySafe(platform, instanceId, chatId, replyText, effectiveReplyContext, fileWorkspace, fileWorkspace ? progress?.finish : undefined);
     if (sent) {
       console.log(
         `[DshImInbound] Replied to ${platform}:${instanceId} chat=${chatId} session=${sessionId} chars=${replyText.length}`,

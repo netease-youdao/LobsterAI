@@ -305,7 +305,11 @@ function responseFileName(disposition) {
   }
   const plain = /filename\s*=\s*"([^"]+)"/i.exec(disposition)?.[1]
     ?? /filename\s*=\s*([^;\s]+)/i.exec(disposition)?.[1];
-  // WeCom's CDN also percent-encodes UTF-8 in the plain filename parameter.
+  // Some Feishu downloads send raw UTF-8 bytes in a Latin-1 HTTP header.
+  if (plain && /[\x80-\xff]/u.test(plain) && !/[^\x00-\xff]/u.test(plain)) {
+    try { return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(plain, 'latin1')); } catch { /* Keep a Latin-1 filename. */ }
+  }
+  // WeCom's CDN percent-encodes UTF-8 in the plain filename parameter.
   if (!plain?.includes('%')) return plain;
   try {
     const decoded = decodeURIComponent(plain);

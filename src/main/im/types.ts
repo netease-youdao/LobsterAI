@@ -367,6 +367,7 @@ export interface QQOpenClawConfig {
   groupPolicy: 'open' | 'allowlist' | 'disabled';
   groupAllowFrom: string[];
   historyLimit: number;
+  streaming?: boolean | { mode: 'partial' | 'off' };
   markdownSupport: boolean;
   imageServerBaseUrl: string;
   debug: boolean;
