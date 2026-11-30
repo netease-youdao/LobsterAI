@@ -7,6 +7,19 @@ import { OpenClawGatewayFailureKind } from '../shared/openclawEngine/constants';
 import { OpenClawTranscriptSafetyErrorCode } from '../shared/openclawTranscript/constants';
 import { ProviderName } from '../shared/providers/constants';
 
+export const ContextOverflowFailureCode = {
+  ContextWindowExceeded: 'CONTEXT_WINDOW_EXCEEDED',
+} as const;
+export type ContextOverflowFailureCode =
+  typeof ContextOverflowFailureCode[keyof typeof ContextOverflowFailureCode];
+
+export const ContextOverflowRecoveryOutcome = {
+  CompactionFailed: 'compaction_failed',
+  StillTooLarge: 'still_too_large',
+} as const;
+export type ContextOverflowRecoveryOutcome =
+  typeof ContextOverflowRecoveryOutcome[keyof typeof ContextOverflowRecoveryOutcome];
+
 export const CoworkErrorI18nKey = {
   AuthInvalid: 'coworkErrorAuthInvalid',
   LobsterAILoginExpired: 'coworkErrorLobsterAILoginExpired',
@@ -23,8 +36,11 @@ export const CoworkErrorI18nKey = {
   NetworkError: 'coworkErrorNetworkError',
   NetworkErrorViaSystemProxy: 'coworkErrorNetworkErrorViaSystemProxy',
   ServerError: 'coworkErrorServerError',
+  InputTooLong: 'coworkErrorInputTooLong',
   TranscriptOversized: 'coworkErrorTranscriptOversized',
   ContextRecoveryFailed: 'coworkErrorContextRecoveryFailed',
+  ContextOverflowCompactionFailed: 'coworkErrorContextOverflowCompactionFailed',
+  ContextOverflowStillTooLarge: 'coworkErrorContextOverflowStillTooLarge',
   GatewayHeapOutOfMemory: 'coworkErrorGatewayHeapOutOfMemory',
   WorkspaceAliasRepointed: 'coworkErrorWorkspaceAliasRepointed',
 } as const;
@@ -49,10 +65,16 @@ const LOCAL_FILE_SYSTEM_ERROR_PATTERN =
 /** A null key stops classification so the caller shows the original error. */
 const ERROR_RULES: Array<[RegExp, string | null]> = [
   [LOCAL_FILE_SYSTEM_ERROR_PATTERN, null],
+  // These prefixes are written by the desktop adapter. The appended upstream
+  // JSON may also contain "tokens", "invalid_request_error", or an HTTP status.
+  [new RegExp(`^\\[${ContextOverflowFailureCode.ContextWindowExceeded}:${ContextOverflowRecoveryOutcome.CompactionFailed}\\]`, 'i'), CoworkErrorI18nKey.ContextOverflowCompactionFailed],
+  [new RegExp(`^\\[${ContextOverflowFailureCode.ContextWindowExceeded}:${ContextOverflowRecoveryOutcome.StillTooLarge}\\]`, 'i'), CoworkErrorI18nKey.ContextOverflowStillTooLarge],
+  [new RegExp(`^\\[${ContextOverflowFailureCode.ContextWindowExceeded}\\]`, 'i'), CoworkErrorI18nKey.InputTooLong],
   // A persisted local cooldown is not a new provider billing/auth failure.
   [/Inline API key for provider "[^"]+" is temporarily disabled after a provider auth\/billing failure/i, CoworkErrorI18nKey.ProviderCooldown],
   // OAuth / token refresh failures. Must precede generic auth handling.
-  [/oauth.*(invalid|expired|failed|error|scope|token|callback|authorization|not completed)|auth[_ ]refresh|refresh[_ ]timeout|callback[_ ](timeout|validation)|token.*(expired|invalid)|invalid.*token|authorization method/i, CoworkErrorI18nKey.OAuthInvalid],
+  [/oauth.*(invalid|expired|failed|error|scope|token|callback|authorization|not completed)|auth[_ ]refresh|refresh[_ ]timeout|callback[_ ](timeout|validation)|authorization method/i, CoworkErrorI18nKey.OAuthInvalid],
+  [/\b(?:(?:access|refresh|auth|bearer|id)[_ -])?token(?:[_\s]+(?:is|has been|has|was))?[_\s]+(?:expired|invalid)\b|\binvalid[_\s]+(?:(?:access|refresh|auth|bearer|id)[_ -])?token\b/i, CoworkErrorI18nKey.OAuthInvalid],
   // Provider/model permission errors. Must precede generic auth handling.
   [/无权访问|没有权限|access denied|access.*forbidden|forbidden|permission denied|\b403\b|auth[_ ]scope/i, CoworkErrorI18nKey.ModelAccessDenied],
   // Auth: Anthropic, DeepSeek, OpenAI, Gemini, HTTP 401
@@ -71,9 +93,9 @@ const ERROR_RULES: Array<[RegExp, string | null]> = [
   [/insufficient.*(balance|quota|credits)|billing|quota[_ ]exceeded|Arrearage|account.*not.*in.*good.*standing|余额不足|\b402\b/i, CoworkErrorI18nKey.InsufficientBalance],
   // Oversized Cowork/OpenClaw gateway message payloads.
   [/chat\.send payload too large|max payload size exceeded|gateway closed \(1009\)|message too big/i, 'coworkErrorMessageTooLarge'],
-  // Input too long: context length, HTTP 413, Qwen, payload too large
+  // Input too long: context length, DSH context overflow recovery states, HTTP 413, Qwen, payload too large
   [/Auto-compaction could not recover this turn.*kept this conversation mapped to the current session/i, CoworkErrorI18nKey.ContextRecoveryFailed],
-  [/input.*too.*long|context.*length.*exceeded|context_window_exceeded|maximum context length|range of input length|\b413\b|payload.*too.*large|request.*entity.*too.*large|max[_ ]tokens/i, 'coworkErrorInputTooLong'],
+  [/input.*too.*long|context.*length.*exceeded|context[_ ]window[_ ]exceeded|context[_ ]?overflow|lobsterai context preflight|lobster-preflight-context-overflow|maximum context length|range of input length|\b413\b|payload.*too.*large|request.*entity.*too.*large|max[_ ]tokens/i, CoworkErrorI18nKey.InputTooLong],
   // PDF processing failure
   [/could not process pdf/i, 'coworkErrorCouldNotProcessPdf'],
   // Model not found: standard, Qwen, Ollama

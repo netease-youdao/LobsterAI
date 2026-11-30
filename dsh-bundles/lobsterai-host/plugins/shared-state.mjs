@@ -89,6 +89,19 @@ export function getHostState(ctx) {
       syncProviders: null,
       /** @type {((providerId: unknown) => { apiKey: string, baseURL: string, api: string } | null) | null} */
       getProviderAuth: null,
+      /**
+       * Resolve effective context window metadata for a `(provider, model, sessionId)` tuple.
+       * @type {((providerId: string, modelId: string, sessionId?: string) => {
+       *   sessionWindow: number,
+       *   baseContextWindow: number,
+       *   authorizedCeiling: number,
+       *   defaultMaxTokens?: number,
+       *   maxTokens?: number,
+       *   thinkingConfig?: Record<string, unknown>,
+       *   thinkingLevelMap?: Record<string, string | null>,
+       * } | null) | null}
+       */
+      resolveSessionModelWindow: null,
       /** @type {(() => void) | null} */
       resetWebSearchCooldown: null,
       /** @type {((payload: unknown) => Promise<unknown>) | null} */
