@@ -115,6 +115,9 @@ describe('ImagePreviewModal rendering', () => {
     }));
     expect(html).toContain('src="https://example.invalid/one.png"');
     expect(html).toContain('one.png');
+    expect(html).toContain('aria-label="imagePreviewZoomOut"');
+    expect(html).toContain('aria-label="imagePreviewZoomIn"');
+    expect(html).toContain('aria-label="imagePreviewActualSize"');
     expect(html).not.toContain('imagePreviewPrevious');
     expect(html).not.toContain('imagePreviewNext');
     expect(html).not.toContain('imagePreviewThumbnails');

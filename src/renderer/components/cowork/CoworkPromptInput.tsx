@@ -21,6 +21,12 @@ import { useDispatch, useSelector } from 'react-redux';
 
 import { buildSessionTitleInput } from '../../../common/sessionTitle';
 import {
+  AttachmentIntakeErrorCode,
+  AttachmentIntakeSource,
+  StagedAttachmentKind,
+} from '../../../shared/attachments/constants';
+import type { CoworkStagedAttachmentInput } from '../../../shared/attachments/types';
+import {
   CoworkBtwCommandValidationError,
   createCoworkBtwRunId,
   parseCoworkBtwCommand,
@@ -46,12 +52,22 @@ import {
   type CoworkPendingSteer,
   CoworkSteerStatus,
 } from '../../../shared/cowork/steer';
+import { DEFAULT_DSH_AGENT_PRESET_ID } from '../../../shared/dshEngine/hostConstants';
 import { hasImageEditModel } from '../../../shared/imageEditing/availability';
 import { MediaPreferenceMode } from '../../../shared/media/defaultPolicy';
 import { modelPresetModelId } from '../../../shared/modelPresets/constants';
 import { buildPptOutlineSystemPrompt, shouldUsePptOutlinePrompt } from '../../../shared/pptCreation/outline';
 import { isManualContextWindowSession } from '../../../shared/providers/modelContextWindow';
 import { SkinPackKitId } from '../../../shared/skin/kit';
+import {
+  type AttachmentIntakeError,
+  discardStagedAttachment,
+  formatAttachmentIntakeError,
+  intakeIncomingFiles,
+  intakeNativePaths,
+  openAttachmentPermissionSettings,
+  pickAccessibleAttachmentFiles,
+} from '../../services/attachmentIntake';
 import { authService } from '../../services/auth';
 import { configService, ConfigServiceEvent } from '../../services/config';
 import { coworkService } from '../../services/cowork';
@@ -61,6 +77,15 @@ import {
   prepareCoworkPromptPayload,
   type PreparedCoworkPromptPayload,
 } from '../../services/coworkPromptPayload';
+import {
+  DEFAULT_DSH_AGENT_PRESET_SETTINGS,
+  DSH_AGENT_PRESET_SETTINGS_CHANGED_EVENT,
+  DSH_PLUGINS_CHANGED_EVENT,
+  type DshAgentPresetInfo,
+  type DshAgentPresetSettings,
+  dshHostService,
+  loadDshAgentPresetSettings,
+} from '../../services/dshHost';
 import { getPortalPricingUrl } from '../../services/endpoints';
 import { switchExpertInDraft } from '../../services/expertOnboarding';
 import { i18nService } from '../../services/i18n';
@@ -160,12 +185,14 @@ import {
 } from './agentModelSelection';
 import AttachmentCard from './AttachmentCard';
 import { isImagePath } from './attachmentPaths';
+import AttachmentPermissionBanner from './AttachmentPermissionBanner';
 import BrowserAnnotationAttachmentBadge from './BrowserAnnotationAttachmentBadge';
 import ChatLoginExperienceModal from './ChatLoginExperienceModal';
 import { getClipboardAttachmentFiles, getCopiedMessageImageFiles } from './clipboardAttachments';
 import { CoworkUiEvent } from './constants';
 import { ContextChipTone } from './ContextChip';
 import CoworkPageFileDropOverlay from './CoworkPageFileDropOverlay';
+import { DshAgentPresetMenuItem, DshAgentPresetPill } from './DshAgentPresetControl';
 import FolderSelectorPopover from './FolderSelectorPopover';
 import { getCaretPixelPosition } from './getCaretPosition';
 import {
@@ -341,10 +368,6 @@ const reportModelSelected = (
 // so that attachment state survives view switches (cowork ↔ skills, etc.)
 type CoworkAttachment = DraftAttachment;
 
-const isImageMimeType = (mimeType: string): boolean => {
-  return mimeType.startsWith('image/');
-};
-
 const showToast = (message: string): void => {
   window.dispatchEvent(new CustomEvent('app:showToast', { detail: message }));
 };
@@ -359,11 +382,6 @@ const formatVoiceInputQuotaLimit = (seconds: number): string => {
   }
   const minutes = Math.max(1, Math.ceil(safeSeconds / 60));
   return i18nService.t('voiceInputQuotaMinutes').replace('{count}', `${minutes}`);
-};
-
-const getFileNameFromPath = (path: string): string => {
-  const parts = path.split(/[/\\]/);
-  return parts[parts.length - 1] || path;
 };
 
 const SEND_SHORTCUT_OPTIONS = [
@@ -381,7 +399,6 @@ const ContextLabelMaxLength = {
   DefaultFolder: 30,
 } as const;
 
-const READ_ONLY_CONTEXT_COMPACT_WIDTH = 168;
 const LARGE_TOOLBAR_COMPACT_WIDTH = 520;
 const LARGE_TOOLBAR_COMPACT_WITH_MEDIA_PILL_WIDTH = 600;
 type GoalInputMode = 'start' | 'set';
@@ -460,6 +477,7 @@ interface CoworkPromptInputProps {
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
     collaborationMode?: CoworkCollaborationMode,
     titleInput?: string,
+    stagedAttachments?: CoworkStagedAttachmentInput[],
   ) => boolean | void | Promise<boolean | void>;
   onStop?: () => void | Promise<void>;
   isStreaming?: boolean;
@@ -473,9 +491,10 @@ interface CoworkPromptInputProps {
   showFolderSelector?: boolean;
   showModelSelector?: boolean;
   showAgentSelector?: boolean;
+  dshAgentPreset?: string;
+  onDshAgentPresetChange?: (presetId: string) => void;
   showReadOnlyContext?: boolean;
   readOnlyContextTrailingText?: string;
-  contextAgentId?: string;
   onManageSkills?: () => void;
   onManageKits?: () => void;
   sessionId?: string;
@@ -526,9 +545,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       showFolderSelector = false,
       showModelSelector = false,
       showAgentSelector = false,
+      dshAgentPreset,
+      onDshAgentPresetChange,
       showReadOnlyContext = false,
       readOnlyContextTrailingText,
-      contextAgentId,
       onManageSkills,
       onManageKits,
       sessionId,
@@ -548,6 +568,52 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       analyticsSurface,
     } = props;
     const dispatch = useDispatch<AppDispatch>();
+    const [dshAgentPresets, setDshAgentPresets] = useState<DshAgentPresetInfo[]>([]);
+    const [dshAgentPresetSettings, setDshAgentPresetSettings] = useState<DshAgentPresetSettings>(
+      DEFAULT_DSH_AGENT_PRESET_SETTINGS,
+    );
+
+    useEffect(() => {
+      let active = true;
+      void loadDshAgentPresetSettings().then((loaded) => {
+        if (active) setDshAgentPresetSettings(loaded);
+      });
+      const onSettingsChanged = (event: Event) => {
+        const detail = (event as CustomEvent<DshAgentPresetSettings>).detail;
+        if (active && detail) setDshAgentPresetSettings(detail);
+      };
+      window.addEventListener(DSH_AGENT_PRESET_SETTINGS_CHANGED_EVENT, onSettingsChanged);
+      return () => {
+        active = false;
+        window.removeEventListener(DSH_AGENT_PRESET_SETTINGS_CHANGED_EVENT, onSettingsChanged);
+      };
+    }, []);
+
+    useEffect(() => {
+      let active = true;
+      const loadPresets = async () => {
+        try {
+          const res = await dshHostService.listAgentPresets();
+          if (active && res?.ok) {
+            setDshAgentPresets(res.usablePresets);
+          }
+        } catch {
+          // Best-effort progressive preset discovery.
+        }
+      };
+      void loadPresets();
+      const offConn = dshHostService.onConnectionChanged(() => void loadPresets());
+      const offPlugins = dshHostService.onPluginsChanged(() => void loadPresets());
+      const onLocalChange = () => void loadPresets();
+      window.addEventListener(DSH_PLUGINS_CHANGED_EVENT, onLocalChange);
+      return () => {
+        active = false;
+        offConn();
+        offPlugins();
+        window.removeEventListener(DSH_PLUGINS_CHANGED_EVENT, onLocalChange);
+      };
+    }, []);
+
     const draftKey = sessionId || '__home__';
     const draftPrompt = useSelector((state: RootState) => selectDraftPrompts(state)[draftKey] || '');
     const steerDraft = useSelector((state: RootState) => (
@@ -592,7 +658,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const [showFolderRequiredWarning, setShowFolderRequiredWarning] = useState(false);
     const [isDraggingFiles, setIsDraggingFiles] = useState(false);
     const [isAddingFile, setIsAddingFile] = useState(false);
-    const [imageVisionHint, setImageVisionHint] = useState(false);
+    const [attachmentPermissionError, setAttachmentPermissionError] = useState<AttachmentIntakeError | null>(null);
     const [isPatchingModel, setIsPatchingModel] = useState(false);
     const [pendingModelSwitch, setPendingModelSwitch] = useState<{
       sessionId: string;
@@ -602,7 +668,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       nextModelName: string;
     } | null>(null);
     const [showAgentMenu, setShowAgentMenu] = useState(false);
-    const [isReadOnlyContextCompact, setIsReadOnlyContextCompact] = useState(false);
     const [mentionPickerOpen, setMentionPickerOpen] = useState(false);
     const [mentionFilter, setMentionFilter] = useState('');
     const [mentionCursorPos, setMentionCursorPos] = useState(0);
@@ -636,7 +701,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const folderButtonRef = useRef<HTMLButtonElement>(null);
     const agentButtonRef = useRef<HTMLButtonElement>(null);
     const mediaOverridePillRef = useRef<HTMLDivElement>(null);
-    const readOnlyContextGroupRef = useRef<HTMLDivElement>(null);
+    const agentPresetPillRef = useRef<HTMLDivElement>(null);
     const largeToolbarRef = useRef<HTMLDivElement>(null);
     const dragDepthRef = useRef(0);
     const warningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1120,14 +1185,12 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         setValue(detail.text);
         dispatch(clearDraftAttachments(draftKey));
         dispatch(clearDraftSelectedTextSnippets(draftKey));
-        setImageVisionHint(false);
       } else if (shouldClear) {
         setValue('');
         dispatch(clearDraftAttachments(draftKey));
         dispatch(clearDraftSelectedTextSnippets(draftKey));
         dispatch(setDraftKitIds({ draftKey, kitIds: [] }));
         dispatch(setActiveKitIds([]));
-        setImageVisionHint(false);
       }
       requestAnimationFrame(() => {
         textareaRef.current?.focus();
@@ -1146,27 +1209,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       setShowFolderRequiredWarning(false);
     }
   }, [workingDirectory]);
-
-  useEffect(() => {
-    if (!isLarge || !showReadOnlyContext || useHomeContextLayout) {
-      setIsReadOnlyContextCompact(false);
-      return;
-    }
-
-    const element = readOnlyContextGroupRef.current;
-    if (!element) return;
-
-    const updateCompactState = () => {
-      setIsReadOnlyContextCompact(element.getBoundingClientRect().width < READ_ONLY_CONTEXT_COMPACT_WIDTH);
-    };
-
-    updateCompactState();
-    if (typeof ResizeObserver === 'undefined') return;
-
-    const resizeObserver = new ResizeObserver(updateCompactState);
-    resizeObserver.observe(element);
-    return () => resizeObserver.disconnect();
-  }, [isLarge, showReadOnlyContext, useHomeContextLayout]);
 
   const customMediaModelBadge = useMemo(() => (
     resolveCustomMediaModelBadge(
@@ -1210,6 +1252,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         !addMenuButtonRef.current?.contains(target)
         && !addMenuRef.current?.contains(target)
         && !mediaOverridePillRef.current?.contains(target)
+        && !agentPresetPillRef.current?.contains(target)
       ) {
         setShowAddMenu(false);
         setShowSkillsPopover(false);
@@ -1263,9 +1306,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     setValue(draftPrompt);
     setSteerValue(steerDraft);
     setSteerInputActive(false);
-    // Re-derive imageVisionHint from the new session's draft attachments
-    const hasImageWithoutVision = !modelSupportsImage && attachments.some(a => a.isImage || isImagePath(a.path));
-    setImageVisionHint(hasImageWithoutVision);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftKey]); // intentionally omit other deps to only trigger on session switch
 
@@ -1465,10 +1505,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       + `mediaReferences=${payload.mediaReferences?.length ?? 0}`,
     );
 
-    if (payload.imageAttachments?.length) {
+    const stagedImageCount = payload.stagedAttachments?.filter(
+      item => item.kind === StagedAttachmentKind.Image,
+    ).length ?? 0;
+    if (payload.imageAttachments?.length || stagedImageCount > 0) {
       console.debug('[CoworkPromptInput] preparePromptPayload: passing image attachments to submit', {
-        count: payload.imageAttachments.length,
-        base64Lengths: payload.imageAttachments.map(attachment => attachment.base64Data.length),
+        inlineCount: payload.imageAttachments?.length ?? 0,
+        stagedImageCount,
+        base64Lengths: payload.imageAttachments?.map(attachment => attachment.base64Data.length) ?? [],
       });
     } else if (sourceAttachments.some(a => a.isImage || isImagePath(a.path))) {
       console.warn('[CoworkPromptInput] preparePromptPayload: has image-like attachments but imageAtts is EMPTY; images will not be sent as base64', {
@@ -1665,8 +1709,12 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         name: attachment.name,
         isImage: attachment.isImage,
         isDirectory: attachment.isDirectory,
+        ...(attachment.stageId ? { stageId: attachment.stageId } : {}),
+        ...(attachment.mimeType ? { mimeType: attachment.mimeType } : {}),
+        ...(typeof attachment.byteSize === 'number' ? { byteSize: attachment.byteSize } : {}),
+        ...(attachment.sourceLocalPath ? { sourceLocalPath: attachment.sourceLocalPath } : {}),
         ...(attachment.imageEdit ? { imageEdit: attachment.imageEdit } : {}),
-        ...(attachment.path.startsWith('inline:') && attachment.dataUrl
+        ...((attachment.path.startsWith('inline:') || attachment.stageId) && attachment.dataUrl
           ? { dataUrl: attachment.dataUrl }
           : {}),
         ...(attachment.pastedText !== undefined ? { pastedText: attachment.pastedText } : {}),
@@ -1734,7 +1782,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       dispatch(clearDraftAttachments(draftKey));
       dispatch(clearDraftSelectedTextSnippets(draftKey));
       dispatch(clearDraftBrowserAnnotationBatches(draftKey));
-      setImageVisionHint(false);
       draftStartedAnalyticsRef.current = false;
       inputSourceOverrideRef.current = null;
       reportPromptSubmit({
@@ -2030,6 +2077,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       preparedBrowserAnnotations,
       effectiveCollaborationMode,
       buildSessionTitleInput(goalCommandPrompt, attachments),
+      promptPayload.stagedAttachments,
     );
     if (result === false) {
       reportPromptControl('submit_blocked', {
@@ -2083,7 +2131,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     dispatch(clearDraftAttachments(draftKey));
     dispatch(clearDraftSelectedTextSnippets(draftKey));
     dispatch(clearDraftBrowserAnnotationBatches(draftKey));
-    setImageVisionHint(false);
     resetGoalInput(false);
     draftStartedAnalyticsRef.current = false;
     inputSourceOverrideRef.current = null;
@@ -2331,8 +2378,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     return truncateDisplayText(folderName, maxLength);
   };
 
-  const hasWorkingDirectory = workingDirectory.trim().length > 0;
-
   const handleFolderSelect = (path: string) => {
     reportPromptControl('working_directory_selected', {
       source: showReadOnlyContext ? 'conversation_context' : 'home_context',
@@ -2343,148 +2388,55 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     }
   };
 
-  const handleOpenWorkingDirectory = useCallback(async () => {
-    const path = workingDirectory.trim();
-    if (!path) return;
-    reportPromptControl('working_directory_open', {
-      source: 'read_only_context',
-    });
-
-    try {
-      const result = await window.electron.shell.openPath(path);
-      if (!result?.success) {
-        console.error('[CoworkPromptInput] failed to open folder:', result?.error);
-      }
-    } catch (error) {
-      console.error('[CoworkPromptInput] failed to open folder:', error);
-    }
-  }, [reportPromptControl, workingDirectory]);
-
-  const addAttachment = useCallback((filePath: string, options?: { isImage?: boolean; isDirectory?: boolean; dataUrl?: string }) => {
-    if (!filePath) return;
-    dispatch(addDraftAttachment({
-      draftKey,
-      attachment: {
-        path: filePath,
-        name: getFileNameFromPath(filePath),
-        isImage: options?.isImage,
-        isDirectory: options?.isDirectory,
-        dataUrl: options?.dataUrl,
-      },
-    }));
-  }, [dispatch, draftKey]);
-
-  const addImageAttachmentFromDataUrl = useCallback((name: string, dataUrl: string) => {
-    // Use the dataUrl as the unique key (no file path for inline images)
-    const pseudoPath = `inline:${name}:${Date.now()}`;
-    dispatch(addDraftAttachment({
-      draftKey,
-      attachment: {
-        path: pseudoPath,
-        name,
-        isImage: true,
-        dataUrl,
-      },
-    }));
-  }, [dispatch, draftKey]);
-
-  const fileToDataUrl = useCallback((file: File): Promise<string> => {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const result = reader.result;
-        if (typeof result !== 'string') {
-          reject(new Error('Failed to read file'));
-          return;
-        }
-        resolve(result);
-      };
-      reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'));
-      reader.readAsDataURL(file);
-    });
-  }, []);
-
-  const fileToBase64 = useCallback((file: File): Promise<string> => {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const result = reader.result;
-        if (typeof result !== 'string') {
-          reject(new Error('Failed to read file'));
-          return;
-        }
-        const commaIndex = result.indexOf(',');
-        resolve(commaIndex >= 0 ? result.slice(commaIndex + 1) : result);
-      };
-      reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'));
-      reader.readAsDataURL(file);
-    });
-  }, []);
-
-  const getNativeFilePath = useCallback((file: File): string | null => {
-    const bridgePath = window.electron.dialog.getPathForFile?.(file);
-    if (typeof bridgePath === 'string' && bridgePath.trim()) {
-      return bridgePath;
-    }
-    const maybePath = (file as File & { path?: string }).path;
-    if (typeof maybePath === 'string' && maybePath.trim()) {
-      return maybePath;
-    }
-    return null;
-  }, []);
-
-  const statNativePath = useCallback(async (filePath: string): Promise<{ isFile: boolean; isDirectory: boolean } | null> => {
-    try {
-      const result = await window.electron.dialog.statFile(filePath);
-      if (!result.success) {
-        console.debug('[CoworkPromptInput] stat dropped/pasted path returned unsuccessful result:', {
-          path: filePath,
-          error: result.error,
-        });
-        return null;
-      }
-      return {
-        isFile: result.isFile === true,
-        isDirectory: result.isDirectory === true,
-      };
-    } catch (error) {
-      console.warn('[CoworkPromptInput] failed to stat dropped/pasted path:', error);
-      return null;
-    }
-  }, []);
-
-  const saveInlineFile = useCallback(async (file: File): Promise<string | null> => {
-    try {
-      const dataBase64 = await fileToBase64(file);
-      if (!dataBase64) {
-        return null;
-      }
-      const result = await window.electron.dialog.saveInlineFile({
-        dataBase64,
-        fileName: file.name,
-        mimeType: file.type,
-        cwd: workingDirectory,
-      });
-      if (result.success && result.path) {
-        return result.path;
-      }
-      return null;
-    } catch (error) {
-      const errorName = error instanceof DOMException ? error.name : '';
-      if (errorName === 'NotFoundError') {
-        console.debug('[CoworkPromptInput] skipped inline file save because the source was unavailable to FileReader:', {
-          name: file.name,
-          type: file.type,
-          size: file.size,
-        });
+  const surfaceAttachmentIntakeErrors = useCallback((errors: readonly AttachmentIntakeError[]) => {
+    for (const err of errors) {
+      if (err.code === AttachmentIntakeErrorCode.PermissionDenied) {
+        setAttachmentPermissionError(err);
       } else {
-        console.error('Failed to save inline file:', error);
+        showToast(formatAttachmentIntakeError(err, key => i18nService.t(key)));
       }
-      return null;
     }
-  }, [fileToBase64, workingDirectory]);
+  }, []);
 
-  const handleIncomingFiles = useCallback(async (fileList: FileList | File[], source: 'drop' | 'paste' | 'picker' | 'unknown' = 'unknown') => {
+  const handleOpenAttachmentPermissionSettings = useCallback(() => {
+    if (!attachmentPermissionError) return;
+    void openAttachmentPermissionSettings(attachmentPermissionError).then((opened) => {
+      if (!opened) {
+        showToast(formatAttachmentIntakeError(attachmentPermissionError, key => i18nService.t(key)));
+      }
+    });
+  }, [attachmentPermissionError]);
+
+  const handlePickAccessibleAttachment = useCallback(async () => {
+    if (!attachmentPermissionError || disabled || voiceInputLocksEditing) return;
+    const picked = await pickAccessibleAttachmentFiles({
+      defaultPath: attachmentPermissionError.path,
+      fileName: attachmentPermissionError.fileName,
+      sessionId: sessionId ?? undefined,
+      workspaceDir: workingDirectory || undefined,
+    });
+    if (picked.canceled) return;
+    if (picked.attachments.length > 0) {
+      setAttachmentPermissionError(null);
+      for (const attachment of picked.attachments) {
+        dispatch(addDraftAttachment({ draftKey, attachment }));
+      }
+    }
+    if (picked.errors.length > 0) {
+      surfaceAttachmentIntakeErrors(picked.errors);
+    }
+  }, [
+    attachmentPermissionError,
+    disabled,
+    dispatch,
+    draftKey,
+    sessionId,
+    surfaceAttachmentIntakeErrors,
+    voiceInputLocksEditing,
+    workingDirectory,
+  ]);
+
+  const handleIncomingFiles = useCallback(async (fileList: FileList | File[], source: AttachmentIntakeSource = AttachmentIntakeSource.Unknown) => {
     if (disabled || voiceInputLocksEditing) {
       reportPromptControl('attachment_add_blocked', {
         source,
@@ -2495,131 +2447,56 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const files = Array.from(fileList ?? []);
     if (files.length === 0) return;
 
-    let hasImageWithoutVision = false;
-    const incomingAttachments = files.map(file => ({
-      path: file.name,
-      name: file.name,
-      isImage: isImageMimeType(file.type) || isImagePath(file.name),
-      size: file.size,
-    }));
-    for (const file of files) {
-      const nativePath = getNativeFilePath(file);
-      const nativeStat = nativePath ? await statNativePath(nativePath) : null;
-
-      if (nativePath && nativeStat?.isDirectory) {
-        console.debug('[CoworkPromptInput] handleIncomingFiles: directory attachment added', {
-          source,
-          path: nativePath,
-          name: file.name,
-        });
-        addAttachment(nativePath, { isDirectory: true });
-        continue;
-      }
-
-      // Check if this is an image file and model supports images
-      const fileIsImage = nativePath
-        ? isImagePath(nativePath)
-        : isImageMimeType(file.type);
-
-      console.log('[CoworkPromptInput] handleIncomingFiles: processing file', {
-        name: file.name,
-        type: file.type,
-        size: file.size,
-        nativePath,
-        fileIsImage,
-        modelSupportsImage,
-        effectiveModelId: effectiveSelectedModel?.id ?? null,
-        effectiveModelSupportsImage: effectiveSelectedModel?.supportsImage ?? null,
-      });
-
-      if (fileIsImage) {
-        if (modelSupportsImage) {
-          // For images on vision-capable models, read as data URL
-          if (nativePath) {
-            try {
-              const result = await window.electron.dialog.readFileAsDataUrl(nativePath);
-              if (result.success && result.dataUrl) {
-                console.log('[CoworkPromptInput] handleIncomingFiles: native image read OK', { nativePath, dataUrlLength: result.dataUrl.length });
-                addAttachment(nativePath, { isImage: true, dataUrl: result.dataUrl });
-                continue;
-              }
-              console.warn('[CoworkPromptInput] handleIncomingFiles: readFileAsDataUrl returned falsy', { nativePath, success: result.success });
-            } catch (error) {
-              console.error('Failed to read image as data URL:', error);
-            }
-            // Fallback: add as regular file attachment
-            console.warn('[CoworkPromptInput] handleIncomingFiles: native image fallback to path-only (no dataUrl)', { nativePath });
-            addAttachment(nativePath);
-          } else {
-            // No native path (clipboard/drag from browser):
-            // 1. Read as dataUrl for preview + base64 vision
-            // 2. Save to disk so the agent can access the file in later turns
-            let dataUrl: string | null = null;
-            try {
-              dataUrl = await fileToDataUrl(file);
-              console.log('[CoworkPromptInput] handleIncomingFiles: clipboard fileToDataUrl OK', { dataUrlLength: dataUrl?.length ?? 0 });
-            } catch (error) {
-              console.error('[CoworkPromptInput] handleIncomingFiles: clipboard fileToDataUrl FAILED:', error);
-            }
-
-            const stagedPath = await saveInlineFile(file);
-            console.log('[CoworkPromptInput] handleIncomingFiles: clipboard saveInlineFile result', { stagedPath, hasDataUrl: !!dataUrl });
-
-            if (stagedPath) {
-              addAttachment(stagedPath, {
-                isImage: true,
-                dataUrl: dataUrl ?? undefined,
-              });
-            } else if (dataUrl) {
-              console.warn('Clipboard image saved only in memory (disk save failed)');
-              addImageAttachmentFromDataUrl(file.name, dataUrl);
-            } else {
-              console.error('Failed to process clipboard image: both dataUrl and disk save failed');
-            }
-          }
-          continue;
-        }
-        // Model doesn't support image input — add as file path and show hint
-        console.warn('[CoworkPromptInput] handleIncomingFiles: image skipped vision path because modelSupportsImage=false', {
-          fileName: file.name,
-          effectiveModelId: effectiveSelectedModel?.id ?? null,
-          effectiveModelSupportsImage: effectiveSelectedModel?.supportsImage ?? null,
-        });
-        hasImageWithoutVision = true;
-      }
-
-      // Non-image file or model doesn't support images: use original flow
-      if (nativePath) {
-        addAttachment(nativePath);
-        continue;
-      }
-
-      const stagedPath = await saveInlineFile(file);
-      if (stagedPath) {
-        addAttachment(stagedPath);
-      }
-    }
-    if (hasImageWithoutVision) {
-      setImageVisionHint(true);
-    }
-    reportPromptControl('attachment_add_success', {
+    const intake = await intakeIncomingFiles({
+      files,
       source,
-      modelSupportsImage,
-      hasImageWithoutVision,
-      ...getAttachmentAnalyticsParams(incomingAttachments),
+      sessionId: sessionId ?? undefined,
+      workspaceDir: workingDirectory || undefined,
     });
-  }, [addAttachment, addImageAttachmentFromDataUrl, disabled, effectiveSelectedModel, fileToDataUrl, getNativeFilePath, modelSupportsImage, reportPromptControl, saveInlineFile, statNativePath, voiceInputLocksEditing]);
+    if (intake.attachments.length > 0) {
+      setAttachmentPermissionError(null);
+    }
+    for (const attachment of intake.attachments) {
+      dispatch(addDraftAttachment({ draftKey, attachment }));
+    }
+    surfaceAttachmentIntakeErrors(intake.errors);
+    const hasImageWithoutVision = !modelSupportsImage
+      && intake.attachments.some(attachment => attachment.isImage);
+    if (intake.attachments.length > 0) {
+      reportPromptControl('attachment_add_success', {
+        source,
+        modelSupportsImage,
+        hasImageWithoutVision,
+        ...getAttachmentAnalyticsParams(intake.attachments),
+      });
+    } else if (intake.errors.length > 0) {
+      reportPromptControl('attachment_add_failed', {
+        source,
+        errorCode: intake.errors[0].code,
+      });
+    }
+  }, [
+    disabled,
+    dispatch,
+    draftKey,
+    modelSupportsImage,
+    reportPromptControl,
+    sessionId,
+    surfaceAttachmentIntakeErrors,
+    voiceInputLocksEditing,
+    workingDirectory,
+  ]);
 
   const handleAddFile = useCallback(async () => {
     if (isAddingFile || disabled || voiceInputLocksEditing) {
       reportPromptControl('attachment_add_blocked', {
-        source: 'picker',
+        source: AttachmentIntakeSource.Picker,
         blockedReason: isAddingFile ? 'adding_file' : disabled ? 'disabled' : 'voice_input_active',
       });
       return;
     }
     reportPromptControl('attach_file_click', {
-      source: 'picker',
+      source: AttachmentIntakeSource.Picker,
     });
     setShowAddMenu(false);
     setIsAddingFile(true);
@@ -2629,61 +2506,59 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       });
       if (!result.success || result.paths.length === 0) {
         reportPromptControl('attachment_add_cancelled', {
-          source: 'picker',
+          source: AttachmentIntakeSource.Picker,
         });
         return;
       }
-      let hasImageWithoutVision = false;
-      for (const filePath of result.paths) {
-        if (isImagePath(filePath)) {
-          if (modelSupportsImage) {
-            try {
-              const readResult = await window.electron.dialog.readFileAsDataUrl(filePath);
-              if (readResult.success && readResult.dataUrl) {
-                console.debug('[CoworkPromptInput] handleAddFile: image read OK', {
-                  dataUrlLength: readResult.dataUrl.length,
-                });
-                addAttachment(filePath, { isImage: true, dataUrl: readResult.dataUrl });
-                continue;
-              }
-              console.warn('[CoworkPromptInput] handleAddFile: readFileAsDataUrl returned falsy');
-            } catch (error) {
-              console.error('Failed to read image as data URL:', error);
-            }
-          } else {
-            console.warn('[CoworkPromptInput] handleAddFile: image skipped vision path because modelSupportsImage=false', {
-              effectiveModelId: effectiveSelectedModel?.id ?? null,
-            });
-            hasImageWithoutVision = true;
-          }
-        }
-        addAttachment(filePath);
-      }
-      if (hasImageWithoutVision) {
-        setImageVisionHint(true);
-
-      }
-      reportPromptControl('attachment_add_success', {
-        source: 'picker',
-        selectedFileCount: result.paths.length,
-        modelSupportsImage,
-        hasImageWithoutVision,
-        ...getAttachmentAnalyticsParams(result.paths.map(filePath => ({
-          path: filePath,
-          name: getFileNameFromPath(filePath),
-          isImage: isImagePath(filePath),
-        }))),
+      const intake = await intakeNativePaths({
+        paths: result.paths,
+        sessionId: sessionId ?? undefined,
+        workspaceDir: workingDirectory || undefined,
       });
+      if (intake.attachments.length > 0) {
+        setAttachmentPermissionError(null);
+      }
+      for (const attachment of intake.attachments) {
+        dispatch(addDraftAttachment({ draftKey, attachment }));
+      }
+      surfaceAttachmentIntakeErrors(intake.errors);
+      const hasImageWithoutVision = !modelSupportsImage
+        && intake.attachments.some(attachment => attachment.isImage);
+      if (intake.attachments.length > 0) {
+        reportPromptControl('attachment_add_success', {
+          source: AttachmentIntakeSource.Picker,
+          selectedFileCount: intake.attachments.length,
+          modelSupportsImage,
+          hasImageWithoutVision,
+          ...getAttachmentAnalyticsParams(intake.attachments),
+        });
+      } else if (intake.errors.length > 0) {
+        reportPromptControl('attachment_add_failed', {
+          source: AttachmentIntakeSource.Picker,
+          errorCode: intake.errors[0].code,
+        });
+      }
     } catch (error) {
       console.error('Failed to select file:', error);
       reportPromptControl('attachment_add_failed', {
-        source: 'picker',
+        source: AttachmentIntakeSource.Picker,
         errorCode: 'select_files_failed',
       });
     } finally {
       setIsAddingFile(false);
     }
-  }, [addAttachment, effectiveSelectedModel, isAddingFile, disabled, modelSupportsImage, reportPromptControl, voiceInputLocksEditing]);
+  }, [
+    disabled,
+    dispatch,
+    draftKey,
+    isAddingFile,
+    modelSupportsImage,
+    reportPromptControl,
+    sessionId,
+    surfaceAttachmentIntakeErrors,
+    voiceInputLocksEditing,
+    workingDirectory,
+  ]);
 
   const handleOpenAddMenu = useCallback(() => {
     reportPromptControl(showAddMenu ? 'add_menu_close' : 'add_menu_open', {
@@ -2762,6 +2637,29 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const handleMediaMenuItemChange = useCallback((open: boolean) => {
     handleFoldedToolChange(PromptFoldedTool.Media, open);
   }, [handleFoldedToolChange]);
+  const handleAgentPresetMenuItemChange = useCallback((open: boolean) => {
+    handleFoldedToolChange(PromptFoldedTool.AgentPreset, open);
+  }, [handleFoldedToolChange]);
+  const handleSelectDshAgentPreset = useCallback((presetId: string) => {
+    onDshAgentPresetChange?.(presetId);
+    setFoldedTool(null);
+    setShowAddMenu(false);
+  }, [onDshAgentPresetChange]);
+  const handleToggleAgentPresetFromPill = useCallback(() => {
+    if (disabled || voiceInputLocksEditing) return;
+    if (showAddMenu && foldedTool === PromptFoldedTool.AgentPreset) {
+      setShowAddMenu(false);
+      setFoldedTool(null);
+      return;
+    }
+    setShowSkillsPopover(false);
+    setShowAddMenu(true);
+    setFoldedTool(PromptFoldedTool.AgentPreset);
+  }, [disabled, foldedTool, showAddMenu, voiceInputLocksEditing]);
+  const handleResetDshAgentPreset = useCallback(() => {
+    if (disabled || voiceInputLocksEditing) return;
+    onDshAgentPresetChange?.(DEFAULT_DSH_AGENT_PRESET_ID);
+  }, [disabled, onDshAgentPresetChange, voiceInputLocksEditing]);
 
   const handleToggleMediaPickerFromPill = useCallback(() => {
     if (disabled || voiceInputLocksEditing) return;
@@ -2966,6 +2864,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
 
   const handleRemoveAttachment = useCallback((path: string) => {
     const attachment = attachments.find(item => item.path === path);
+    discardStagedAttachment(attachment);
     reportPromptControl('attachment_remove', {
       ...getAttachmentAnalyticsParams(attachment ? [attachment] : []),
     });
@@ -2983,7 +2882,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
 
   const handlePageDropFiles = useCallback((files: File[]) => {
     if (!canAcceptFileDrop || files.length === 0) return;
-    void handleIncomingFiles(files, 'drop');
+    void handleIncomingFiles(files, AttachmentIntakeSource.Drop);
     textareaRef.current?.focus();
   }, [canAcceptFileDrop, handleIncomingFiles]);
 
@@ -3027,7 +2926,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     dragDepthRef.current = 0;
     setIsDraggingFiles(false);
     if (!canAcceptFileDrop) return;
-    void handleIncomingFiles(event.dataTransfer.files, 'drop');
+    void handleIncomingFiles(event.dataTransfer.files, AttachmentIntakeSource.Drop);
     textareaRef.current?.focus();
   };
 
@@ -3036,14 +2935,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const files = getClipboardAttachmentFiles(event.clipboardData);
     if (files.length > 0) {
       event.preventDefault();
-      void handleIncomingFiles(files, 'paste');
+      void handleIncomingFiles(files, AttachmentIntakeSource.Paste);
       return;
     }
     // A message copied with its copy button carries its images in the HTML
     // flavor; attach them and let the message text paste as usual.
     const copiedMessageImages = getCopiedMessageImageFiles(event.clipboardData);
     if (copiedMessageImages.length > 0) {
-      void handleIncomingFiles(copiedMessageImages, 'paste');
+      void handleIncomingFiles(copiedMessageImages, AttachmentIntakeSource.Paste);
     }
     // Steers and goal objectives are sent as plain text, so keep pastes inline there.
     if (steerInputActive || goalInputActive) return;
@@ -3112,16 +3011,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     : [currentAgentForDisplay, ...enabledAgentOptions];
   const currentAgentName = getAgentDisplayName(currentAgentForDisplay);
   const homeContextAgentName = truncateDisplayText(currentAgentName, ContextLabelMaxLength.Agent);
-  const readOnlyContextAgentId = contextAgentId?.trim() || currentAgentId;
-  const readOnlyContextAgent = agents.find((agent) => agent.id === readOnlyContextAgentId);
-  const readOnlyContextAgentForDisplay: AgentPickerOption = readOnlyContextAgent ?? {
-    id: readOnlyContextAgentId,
-    name: readOnlyContextAgentId,
-    icon: '',
-    enabled: true,
-  };
-  const readOnlyContextAgentName = getAgentDisplayName(readOnlyContextAgentForDisplay);
-  const readOnlyContextAgentLabel = truncateDisplayText(readOnlyContextAgentName, ContextLabelMaxLength.Agent);
   const useLargeToolbarCompactLayout = isLargeToolbarCompact && !narrow;
   const largeToolbarGapClass = useLargeToolbarCompactLayout ? 'gap-1.5' : narrow ? 'gap-2' : 'gap-3';
   const largeToolbarControlGapClass = useLargeToolbarCompactLayout || narrow ? 'gap-1' : 'gap-2';
@@ -3406,6 +3295,19 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
             disabled={disabled || voiceInputLocksEditing}
             menuItem={{ open: foldedTool === PromptFoldedTool.Media, side: submenuSide, onOpenChange: handleMediaMenuItemChange }}
           />
+          {!sessionId && dshAgentPresetSettings.enabled && (
+            <DshAgentPresetMenuItem
+              value={dshAgentPreset}
+              presets={dshAgentPresets}
+              onSelect={handleSelectDshAgentPreset}
+              disabled={disabled || voiceInputLocksEditing}
+              menuItem={{
+                open: foldedTool === PromptFoldedTool.AgentPreset,
+                side: submenuSide,
+                onOpenChange: handleAgentPresetMenuItemChange,
+              }}
+            />
+          )}
           <div className="mx-3 my-1 h-px bg-border" role="separator" />
           <button
             type="button"
@@ -3539,7 +3441,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     <button
       type="button"
       onClick={handleStopClick}
-      className="flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full transition-all hover:opacity-90 active:scale-95 focus:outline-none focus:ring-2 focus:ring-primary/40"
+      className="flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full transition-all hover:opacity-90 active:scale-95 focus:outline-none"
       aria-label={stopButtonLabel}
       title={stopButtonLabel}
     >
@@ -3572,7 +3474,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     : largeSubmitButton;
 
   const attachmentPreviewContent = hasAttachments ? (
-    <div className="flex flex-wrap gap-2">
+    <div className="flex flex-wrap items-center gap-2">
       {attachments.map((attachment) => {
         if (attachment.imageEdit) return <ImageEditDraftCard key={attachment.path} request={attachment.imageEdit}
           onRemove={() => handleRemoveAttachment(attachment.path)} />;
@@ -3597,6 +3499,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           />
         );
       })}
+      {effectiveSelectedModel && !modelSupportsImage && attachments.some(a => a.isImage || isImagePath(a.path)) && (
+        <span className="text-xs text-secondary">{i18nService.t('imageVisionHint')}</span>
+      )}
     </div>
   ) : null;
 
@@ -3996,50 +3901,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     );
   };
 
-  const readOnlyContextRow = isLarge && showReadOnlyContext && !useHomeContextLayout ? (
-    <div className="mt-1 grid min-h-6 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 px-4">
-      <div ref={readOnlyContextGroupRef} className="flex min-w-0 items-center gap-1">
-        <button
-          type="button"
-          onClick={handleOpenWorkingDirectory}
-          disabled={!hasWorkingDirectory}
-          className={`flex h-6 items-center rounded-md text-[13px] text-secondary transition-colors ${
-            hasWorkingDirectory ? 'hover:bg-background/80 hover:text-foreground' : 'cursor-default'
-          } ${
-            isReadOnlyContextCompact
-              ? 'w-6 flex-none justify-center'
-              : 'min-w-0 max-w-[260px] shrink gap-1.5 px-2'
-          }`}
-          title={workingDirectory || i18nService.t('noFolderSelected')}
-          aria-label={i18nService.t('coworkOpenFolder')}
-        >
-          <WorkingDirectoryIcon className="h-4 w-4 shrink-0" />
-          {!isReadOnlyContextCompact && (
-            <span className="min-w-0 truncate">
-              {truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
-            </span>
-          )}
-        </button>
-        <div
-          className={`flex h-6 items-center rounded-md text-[13px] text-secondary ${
-            isReadOnlyContextCompact
-              ? 'w-6 flex-none justify-center'
-              : 'min-w-0 max-w-[220px] shrink gap-1.5 px-2'
-          }`}
-          title={`${i18nService.t('coworkCurrentAgent')}: ${readOnlyContextAgentName}`}
-        >
-          <AgentContextAvatar agent={readOnlyContextAgentForDisplay} />
-          {!isReadOnlyContextCompact && (
-            <span className="min-w-0 truncate">{readOnlyContextAgentLabel}</span>
-          )}
-        </div>
-      </div>
-      {readOnlyContextTrailingText && (
-        <span className="pointer-events-none min-w-0 max-w-full select-none truncate text-center text-[11px] leading-4 text-muted opacity-85">
-          {readOnlyContextTrailingText}
-        </span>
-      )}
-      <div aria-hidden="true" />
+  const readOnlyContextRow = isLarge && showReadOnlyContext && !useHomeContextLayout && readOnlyContextTrailingText ? (
+    <div
+      data-session-footer-row="true"
+      className="mt-1.5 flex min-h-4 items-center justify-center px-4"
+    >
+      <span className="pointer-events-none select-none truncate text-center text-[11px] leading-4 text-muted opacity-85">
+        {readOnlyContextTrailingText}
+      </span>
     </div>
   ) : null;
 
@@ -4246,20 +4115,13 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       {!isLarge && selectedTextSnippetPreview}
       {!isLarge && browserAnnotationPreview}
       {!isLarge && steerPreview}
-      {imageVisionHint && (
-        <div className="mb-2 flex items-start gap-1.5 rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-400">
-          <ExclamationTriangleIcon className="h-3.5 w-3.5 flex-shrink-0 mt-0.5" />
-          <span>
-            {i18nService.t('imageVisionHint')}
-          </span>
-          <button
-            type="button"
-            onClick={() => setImageVisionHint(false)}
-            className="ml-auto flex-shrink-0 rounded-full p-0.5 hover:bg-amber-200/50 dark:hover:bg-amber-800/50"
-          >
-            <XMarkIcon className="h-3 w-3" />
-          </button>
-        </div>
+      {attachmentPermissionError && (
+        <AttachmentPermissionBanner
+          error={attachmentPermissionError}
+          onOpenSettings={handleOpenAttachmentPermissionSettings}
+          onPickViaDialog={() => { void handlePickAccessibleAttachment(); }}
+          onDismiss={() => setAttachmentPermissionError(null)}
+        />
       )}
       <div
         className={enhancedContainerClass}
@@ -4339,6 +4201,20 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                       compact={narrow || isLargeToolbarCompact}
                       disabled={(permissionDisabled ?? (disabled && !remoteManaged)) || voiceInputLocksEditing}
                     />
+                  )}
+                  {voiceRecordingUiState.showLargeInputControls && (
+                    <div ref={agentPresetPillRef} className="contents">
+                      <DshAgentPresetPill
+                        mode={sessionId ? 'locked' : 'active-pill'}
+                        value={sessionId ? currentSession?.dshAgentPreset : dshAgentPreset}
+                        presets={dshAgentPresets}
+                        enabled={dshAgentPresetSettings.enabled}
+                        compact={narrow || isLargeToolbarCompact}
+                        disabled={(disabled && !remoteManaged) || voiceInputLocksEditing}
+                        onOpenPicker={sessionId ? undefined : handleToggleAgentPresetFromPill}
+                        onReset={sessionId ? undefined : handleResetDshAgentPreset}
+                      />
+                    </div>
                   )}
                   {voiceRecordingUiState.showLargeInputControls && customMediaModelPill}
                   {narrow && voiceRecordingUiState.showLargeInputControls && homeContextSelectors}
@@ -4437,10 +4313,26 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                       disabled={(permissionDisabled ?? (disabled && !remoteManaged)) || voiceInputLocksEditing}
                     />
                   )}
+                  {voiceRecordingUiState.showLargeInputControls && (
+                    <div ref={agentPresetPillRef} className="contents">
+                      <DshAgentPresetPill
+                        mode={sessionId ? 'locked' : 'active-pill'}
+                        value={sessionId ? currentSession?.dshAgentPreset : dshAgentPreset}
+                        presets={dshAgentPresets}
+                        enabled={dshAgentPresetSettings.enabled}
+                        compact={isCompact || isLargeToolbarCompact}
+                        disabled={(disabled && !remoteManaged) || voiceInputLocksEditing}
+                        onOpenPicker={sessionId ? undefined : handleToggleAgentPresetFromPill}
+                        onReset={sessionId ? undefined : handleResetDshAgentPreset}
+                      />
+                    </div>
+                  )}
                   {voiceRecordingUiState.showLargeInputControls && customMediaModelPill}
                 </div>
                 <div className={`flex min-w-0 items-center ${largeToolbarControlGapClass}`}>
-                  {contextUsageControl && <div className="shrink-0">{contextUsageControl}</div>}
+                  {voiceRecordingUiState.showLargeModelSelector && contextUsageControl && (
+                    <div className="shrink-0">{contextUsageControl}</div>
+                  )}
                   {voiceRecordingUiState.showLargeModelSelector && largeModelSelector}
                   {largeVoiceInputButton}
                   {largeSendButton}
@@ -4490,7 +4382,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                 <button
                   type="button"
                   onClick={handleStopClick}
-                  className="flex h-[34px] w-[34px] items-center justify-center rounded-full transition-all hover:opacity-90 active:scale-95 focus:outline-none focus:ring-2 focus:ring-primary/40"
+                  className="flex h-[34px] w-[34px] items-center justify-center rounded-full transition-all hover:opacity-90 active:scale-95 focus:outline-none"
                   aria-label={stopButtonLabel}
                   title={stopButtonLabel}
                 >

@@ -1,6 +1,15 @@
 import fs from 'node:fs/promises';
 
 import {
+  DshPersistedAttachmentKind,
+  StagedAttachmentKind,
+} from '../../../shared/attachments/constants';
+import type {
+  CoworkStagedAttachmentInput,
+  DshFileAttachmentRef,
+  DshImageAttachmentRef,
+} from '../../../shared/attachments/types';
+import {
   COWORK_IMAGE_ATTACHMENT_MAX_BYTES,
   COWORK_IMAGE_ATTACHMENT_MODEL_MAX_BYTES,
   COWORK_IMAGE_ATTACHMENT_PREVIEW_FALLBACK_MAX_BYTES,
@@ -27,14 +36,39 @@ export interface PrepareMessageEditDeps {
   resolveImageEdit?: (sessionId: string, requestId: string) => ImageEditRequest | undefined;
   /** Re-encodes an original above the per-image model limit. */
   fitImage?: (bytes: Buffer, maxBytes: number) => { bytes: Buffer; mimeType: string };
+  /** Reads a persisted DSH ImageAttachmentRef from `DSH_HOME/attachments/v1/`. */
+  readDurableImage?: (
+    sessionId: string,
+    ref: DshImageAttachmentRef,
+  ) => Promise<{ data?: string; mediaType?: string } | null>;
+  /** Reads a persisted verbatim DSH FileAttachmentRef from `DSH_HOME/attachments/v1/files/`. */
+  readDurableFile?: (ref: DshFileAttachmentRef) => Promise<Buffer | null>;
+  /** Re-stages restored durable bytes into `CoworkAttachmentStageService` for DSH `fileUploads`. */
+  stageRestoredBytes?: (input: {
+    bytes: Buffer;
+    fileName: string;
+    mimeType?: string;
+    isImage: boolean;
+    sourceLocalPath?: string;
+  }) => Promise<CoworkStagedAttachmentInput | null>;
   /** Reports whether the edit can be prepared, without loading attachment bytes. */
   validateOnly?: boolean;
 }
 
 type StoredImage = CoworkImageAttachmentPayload | CoworkImageAttachmentPreview;
 
-async function restoreAttachment(image: StoredImage, deps: PrepareMessageEditDeps): Promise<CoworkImageAttachmentPayload> {
-  if (!('isPreview' in image && image.isPreview)) return { ...image };
+type RestoredImageAttachment =
+  | { kind: 'inline'; payload: CoworkImageAttachmentPayload }
+  | { kind: 'staged'; staged: CoworkStagedAttachmentInput; referencePayload: CoworkImageAttachmentPayload };
+
+async function restoreAttachment(
+  image: StoredImage,
+  sessionId: string,
+  deps: PrepareMessageEditDeps,
+): Promise<RestoredImageAttachment> {
+  if (!('isPreview' in image && image.isPreview)) {
+    return { kind: 'inline', payload: { ...image } };
+  }
   const storedOriginal = isStoredOriginalImagePreview(image);
   const identity = {
     name: image.name,
@@ -43,13 +77,99 @@ async function restoreAttachment(image: StoredImage, deps: PrepareMessageEditDep
     ...(image.role ? { role: image.role } : {}),
   };
   const stored = { ...identity, mimeType: image.originalMimeType, base64Data: image.base64Data };
+
+  // Prefer DSH durable attachment reference first so editing never breaks when
+  // an original file was moved, deleted, or lived inside a macOS sandbox container.
+  if (image.dshAttachmentRef && deps.readDurableImage) {
+    if (deps.validateOnly) {
+      return { kind: 'inline', payload: stored };
+    }
+    try {
+      const durable = await deps.readDurableImage(sessionId, image.dshAttachmentRef);
+      if (durable?.data) {
+        const durableBytes = Buffer.from(durable.data, 'base64');
+        const mimeType = durable.mediaType || image.dshAttachmentRef.mediaType || image.originalMimeType;
+        if (deps.stageRestoredBytes && !isBrowserAnnotationTransportImage(image)) {
+          const staged = await deps.stageRestoredBytes({
+            bytes: durableBytes,
+            fileName: image.name,
+            mimeType,
+            isImage: true,
+            sourceLocalPath: image.localPath,
+          });
+          if (staged) {
+            return {
+              kind: 'staged',
+              staged,
+              referencePayload: { ...identity, mimeType, base64Data: durable.data },
+            };
+          }
+        }
+        return {
+          kind: 'inline',
+          payload: {
+            ...identity,
+            mimeType,
+            base64Data: durable.data,
+            ...(durableBytes.byteLength > COWORK_IMAGE_ATTACHMENT_PREVIEW_FALLBACK_MAX_BYTES
+              ? { previewMimeType: image.mimeType, previewBase64Data: image.base64Data }
+              : {}),
+          },
+        };
+      }
+    } catch {
+      // Fall through to verbatim file or legacy localPath / retainedOriginalPath restoration.
+    }
+  }
+
+  if (image.dshFileAttachmentRef && deps.readDurableFile) {
+    if (deps.validateOnly) {
+      return { kind: 'inline', payload: stored };
+    }
+    try {
+      const durableBytes = await deps.readDurableFile(image.dshFileAttachmentRef);
+      if (durableBytes) {
+        const mimeType = sniffImageMimeType(durableBytes) ?? image.originalMimeType;
+        if (deps.stageRestoredBytes && !isBrowserAnnotationTransportImage(image)) {
+          const staged = await deps.stageRestoredBytes({
+            bytes: durableBytes,
+            fileName: image.name,
+            mimeType,
+            isImage: true,
+            sourceLocalPath: image.localPath,
+          });
+          if (staged) {
+            return {
+              kind: 'staged',
+              staged,
+              referencePayload: { ...identity, mimeType, base64Data: durableBytes.toString('base64') },
+            };
+          }
+        }
+        return {
+          kind: 'inline',
+          payload: {
+            ...identity,
+            mimeType,
+            base64Data: durableBytes.toString('base64'),
+            ...(durableBytes.byteLength > COWORK_IMAGE_ATTACHMENT_PREVIEW_FALLBACK_MAX_BYTES
+              ? { previewMimeType: image.mimeType, previewBase64Data: image.base64Data }
+              : {}),
+          },
+        };
+      }
+    } catch {
+      // Fall through to legacy localPath / retainedOriginalPath restoration.
+    }
+  }
+
   const sourcePath = image.localPath ?? image.retainedOriginalPath;
   let bytes: Buffer | undefined;
   if (sourcePath) {
     try {
       const stat = await fs.stat(sourcePath);
       if (!stat.isFile() || stat.size > COWORK_IMAGE_ATTACHMENT_MAX_BYTES) throw new Error('Attachment is unavailable.');
-      if (deps.validateOnly) return stored;
+      if (deps.validateOnly) return { kind: 'inline', payload: stored };
       bytes = await fs.readFile(sourcePath);
     } catch {
       // A small image is stored whole on the message, so a missing file loses nothing.
@@ -59,7 +179,7 @@ async function restoreAttachment(image: StoredImage, deps: PrepareMessageEditDep
   if (!bytes) {
     // Never substitute a thumbnail for the original.
     if (!storedOriginal) throw new Error(t('coworkEditMissingAttachment'));
-    return stored;
+    return { kind: 'inline', payload: stored };
   }
   let mimeType = sniffImageMimeType(bytes) ?? image.originalMimeType;
   if (bytes.length > COWORK_IMAGE_ATTACHMENT_MODEL_MAX_BYTES) {
@@ -72,10 +192,15 @@ async function restoreAttachment(image: StoredImage, deps: PrepareMessageEditDep
     }
   }
   return {
-    ...identity, mimeType, base64Data: bytes.toString('base64'),
-    // The resent message needs its thumbnail again; large originals are never stored whole.
-    ...(bytes.length > COWORK_IMAGE_ATTACHMENT_PREVIEW_FALLBACK_MAX_BYTES
-      ? { previewMimeType: image.mimeType, previewBase64Data: image.base64Data } : {}),
+    kind: 'inline',
+    payload: {
+      ...identity,
+      mimeType,
+      base64Data: bytes.toString('base64'),
+      // The resent message needs its thumbnail again; large originals are never stored whole.
+      ...(bytes.length > COWORK_IMAGE_ATTACHMENT_PREVIEW_FALLBACK_MAX_BYTES
+        ? { previewMimeType: image.mimeType, previewBase64Data: image.base64Data } : {}),
+    },
   };
 }
 
@@ -123,15 +248,65 @@ export async function prepareMessageEdit(
     legacyReferences = rebuilt;
   }
   const attachments: CoworkImageAttachmentPayload[] = [];
+  const stagedAttachments: CoworkStagedAttachmentInput[] = [];
   const attachmentsByIndex = new Map<number, CoworkImageAttachmentPayload>();
   for (const [index, image] of images.entries()) {
     if (removed.has(index)) continue;
-    const attachment = await restoreAttachment(image, deps);
-    attachments.push(attachment);
-    attachmentsByIndex.set(index, attachment);
+    const restored = await restoreAttachment(image, request.sessionId, deps);
+    if (restored.kind === 'staged') {
+      stagedAttachments.push(restored.staged);
+      attachmentsByIndex.set(index, restored.referencePayload);
+    } else {
+      attachments.push(restored.payload);
+      attachmentsByIndex.set(index, restored.payload);
+    }
   }
-  if (!request.prompt.trim() && !attachments.length && !metadata.browserAnnotations?.length
-    && !metadata.selectedTextSnippets?.length && !metadata.localMediaAttachments?.length) throw new Error(t('coworkEditEmpty'));
+
+  // Restore any verbatim DSH file attachments persisted on the message (e.g.
+  // virtual dropped files or images uploaded verbatim on text-only models).
+  const persistedDshFiles = Array.isArray(metadata.dshAttachments)
+    ? metadata.dshAttachments.filter(
+      (item): item is Extract<typeof item, { kind: typeof DshPersistedAttachmentKind.File }> => (
+        item.kind === DshPersistedAttachmentKind.File
+      ),
+    )
+    : [];
+  if (persistedDshFiles.length > 0 && deps.readDurableFile && deps.stageRestoredBytes) {
+    let imageFileIndex = 0;
+    for (const fileRef of persistedDshFiles) {
+      if (fileRef.originalIsImage) {
+        const removedThisImage = removed.has(imageFileIndex);
+        imageFileIndex += 1;
+        // Already handled individually via `images` + `dshFileAttachmentRef` when previews exist.
+        if (images.length > 0 || removedThisImage) continue;
+      }
+      if (deps.validateOnly) continue;
+      const fileBytes = await deps.readDurableFile(fileRef);
+      if (!fileBytes) throw new Error(t('coworkEditMissingAttachment'));
+      const staged = await deps.stageRestoredBytes({
+        bytes: fileBytes,
+        fileName: fileRef.name,
+        isImage: Boolean(fileRef.originalIsImage),
+      });
+      if (staged) {
+        stagedAttachments.push({
+          ...staged,
+          kind: fileRef.originalIsImage ? StagedAttachmentKind.Image : StagedAttachmentKind.File,
+        });
+      }
+    }
+  }
+
+  if (
+    !request.prompt.trim()
+    && !attachments.length
+    && !stagedAttachments.length
+    && !metadata.browserAnnotations?.length
+    && !metadata.selectedTextSnippets?.length
+    && !metadata.localMediaAttachments?.length
+  ) {
+    throw new Error(t('coworkEditEmpty'));
+  }
   const references = legacyReferences ?? restoreMediaReferences(storedReferences, attachmentsByIndex);
   if (references === null) throw new Error(t('coworkEditMissingAttachment'));
   return {
@@ -141,6 +316,7 @@ export async function prepareMessageEdit(
     kitReferences: metadata.kitReferences,
     resolvedKitCapabilities: metadata.resolvedKitCapabilities,
     imageAttachments: attachments,
+    ...(stagedAttachments.length > 0 ? { stagedAttachments } : {}),
     localMediaAttachments: metadata.localMediaAttachments,
     mediaSelection: editContext?.mediaSelection,
     workflowKind: editContext?.workflowKind,

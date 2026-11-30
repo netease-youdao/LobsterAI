@@ -1,5 +1,6 @@
 import type { OpenClawSessionPatch } from '../../../common/openclawSession';
 import type { UsageContext } from '../../../shared/analytics/usage';
+import type { CoworkStagedAttachmentInput } from '../../../shared/attachments/types';
 import type { CoworkBrowserAnnotationMessageBatch } from '../../../shared/cowork/browserAnnotations';
 import type {
   CoworkBtwAbortResponse,
@@ -73,6 +74,24 @@ export type CoworkContextUsageBreakdown = {
   messageTokens: number;
 };
 
+export type CoworkSessionTokenUsage = {
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+};
+
+export type CoworkSessionStats = {
+  turns: number;
+  steps: number;
+  llmMs: number;
+  toolMs: number;
+  ttftMs: number;
+  ttftSteps: number;
+  decodeMs: number;
+  decodeTokens: number;
+};
+
 export type CoworkContextUsage = {
   sessionId: string;
   sessionKey?: string;
@@ -80,6 +99,8 @@ export type CoworkContextUsage = {
   contextTokens?: number;
   percent?: number;
   breakdown?: CoworkContextUsageBreakdown;
+  tokenUsage?: CoworkSessionTokenUsage;
+  sessionStats?: CoworkSessionStats;
   compactionCount?: number;
   status: 'unknown' | 'normal' | 'warning' | 'danger' | 'compacting';
   latestCompactionCheckpointId?: string;
@@ -142,6 +163,7 @@ export type CoworkStartOptions = {
   workspaceRoot?: string;
   confirmationMode?: 'modal' | 'text';
   imageAttachments?: CoworkImageAttachment[];
+  stagedAttachments?: CoworkStagedAttachmentInput[];
   localMediaAttachments?: CoworkLocalMediaAttachment[];
   agentId?: string;
   mediaSelection?: CoworkMediaSelection;
@@ -169,6 +191,7 @@ export type CoworkContinueOptions = {
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;
   imageAttachments?: CoworkImageAttachment[];
+  stagedAttachments?: CoworkStagedAttachmentInput[];
   localMediaAttachments?: CoworkLocalMediaAttachment[];
   mediaSelection?: CoworkMediaSelection;
   workflowKind?: SkinWorkflowKind;

@@ -270,13 +270,13 @@ test('the status line does not repeat the phrase of the step line right above it
   expect(fetching).not.toMatch(/role="status"[^>]*>正在处理</);
 });
 
-test('a running turn lists every step of its current run without a duration line', () => {
+test('a running turn lists every step and finished thought of its current run without a duration line', () => {
   const html = renderTurn(process, true);
   expect(html).not.toContain('耗时');
   expect(html).not.toContain('data-activity-run-summary');
   expect(html.match(/data-activity-step-kind="command"/g)).toHaveLength(2);
-  // The thought before them has finished, so it no longer takes a line.
-  expect(html).not.toContain('深度思考');
+  expect(html).toContain('深度思考');
+  expect(html).toContain('data-activity-step-kind="thinking"');
 });
 
 test('a running turn that keeps calling tools folds its older steps behind one line', () => {

@@ -226,15 +226,22 @@ export async function fetchBinaryWithLimit(url, options = {}) {
     if (!res || !res.ok) {
       throw new Error(`Media download failed (HTTP ${res?.status ?? 'unknown'})`);
     }
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.byteLength === 0) {
-      throw new Error('Downloaded media payload is empty');
+    if (Number(res.headers.get('content-length')) > maxBytes) {
+      await res.body?.cancel();
+      throw new Error(`Downloaded media exceeds limit (${maxBytes} bytes)`);
     }
-    if (buf.byteLength > maxBytes) {
-      throw new Error(`Downloaded media exceeds limit (${buf.byteLength} > ${maxBytes} bytes)`);
+    const chunks = [];
+    let length = 0;
+    for await (const chunk of res.body || []) {
+      length += chunk.byteLength;
+      if (length > maxBytes) throw new Error(`Downloaded media exceeds limit (${maxBytes} bytes)`);
+      chunks.push(chunk);
     }
+    if (!length && !options.allowEmpty) throw new Error('Downloaded media payload is empty');
+    const buf = Buffer.concat(chunks, length);
     return {
       buffer: buf,
+      name: responseFileName(res.headers.get('content-disposition')),
       contentType: (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase(),
     };
   } finally {
@@ -288,4 +295,47 @@ export function isImageAttachment(contentType, fileName) {
     return true;
   }
   return IMAGE_EXT_RE.test(String(fileName || ''));
+}
+
+function responseFileName(disposition) {
+  if (!disposition) return undefined;
+  const encoded = /filename\*\s*=\s*UTF-8'[^']*'([^;]+)/i.exec(disposition);
+  if (encoded) {
+    try { return decodeURIComponent(encoded[1].trim()); } catch { /* Try the plain filename. */ }
+  }
+  const plain = /filename\s*=\s*"([^"]+)"/i.exec(disposition)?.[1]
+    ?? /filename\s*=\s*([^;\s]+)/i.exec(disposition)?.[1];
+  // Some Feishu downloads send raw UTF-8 bytes in a Latin-1 HTTP header.
+  if (plain && /[\x80-\xff]/u.test(plain) && !/[^\x00-\xff]/u.test(plain)) {
+    try { return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(plain, 'latin1')); } catch { /* Keep a Latin-1 filename. */ }
+  }
+  // WeCom's CDN percent-encodes UTF-8 in the plain filename parameter.
+  if (!plain?.includes('%')) return plain;
+  try {
+    const decoded = decodeURIComponent(plain);
+    return /[\\/\x00-\x1f]/u.test(decoded) ? plain : decoded;
+  } catch {
+    return plain;
+  }
+}
+
+/** Materialize files using the same bounded download as voice and image messages. */
+export async function downloadFileAttachment(name, download) {
+  try {
+    const { buffer, contentType, name: responseName } = await download();
+    name ||= responseName;
+    const image = isImageAttachment(contentType, name);
+    const mimeType = image ? detectImageMime(buffer, contentType).mimeType
+      : (contentType || 'application/octet-stream').split(';')[0];
+    return {
+      kind: image ? 'image' : 'file',
+      name: name || 'attachment',
+      mimeType,
+      sizeBytes: buffer.byteLength,
+      dataBase64: buffer.toString('base64'),
+    };
+  } catch (error) {
+    console.warn('[ChannelMedia] File download failed:', error instanceof Error ? error.message : String(error));
+    return { kind: 'file', name: name || 'attachment', error: true };
+  }
 }

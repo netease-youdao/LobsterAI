@@ -323,6 +323,7 @@ export class CoworkQueuedFollowUpCoordinator {
         kitReferences: queuedSteer.kitReferences,
         resolvedKitCapabilities: queuedSteer.resolvedKitCapabilities,
         imageAttachments: prepared.payload.imageAttachments,
+        stagedAttachments: prepared.payload.stagedAttachments,
         mediaSelection: queuedSteer.mediaSelection,
         mediaReferences: prepared.payload.mediaReferences,
         selectedTextSnippets: prepared.payload.selectedTextSnippets,

@@ -1570,14 +1570,19 @@ export const isActivityConsolidatedItem = (item: ConsolidatedItem): boolean => {
   return item.type === 'assistant' && item.message.metadata?.isThinking === true;
 };
 
+const isThinkingConsolidatedItem = (item: ConsolidatedItem): boolean => (
+  item.type === 'assistant' && item.message.metadata?.isThinking === true
+);
+
 /**
- * Work items that only matter while they run: a thought, a wait on a
- * background command's output, an update of the progress card. Once
- * settled they leave a running turn's window (the next step carries on
- * from them), while the full list still has them.
+ * Work items that only matter while they run: a wait on a background
+ * command's output, or an update of the progress card. Once settled they
+ * leave a running turn's window (the next step carries on from them),
+ * while the full list still has them. Settled thoughts stay in the window
+ * as compact one-line disclosures so they never vanish when the next tool
+ * starts.
  */
 export const isTransientActivityItem = (item: ConsolidatedItem): boolean => {
-  if (item.type === 'assistant') return item.message.metadata?.isThinking === true;
   if (item.type !== 'tool_group') return false;
   const rawName = item.group.toolUse.metadata?.toolName;
   return isPlanToolName(typeof rawName === 'string' ? rawName : undefined)
@@ -1590,31 +1595,41 @@ export const ACTIVITY_LIVE_WINDOW_STEPS = 5;
 export type LiveActivityWindow = {
   /** Everything before the window, folded behind one "earlier steps" line. */
   earlier: ActivityChunkEntry[];
-  /** How many steps (not thoughts or waits) that line folds away. */
+  /** How many work steps (not thoughts or waits) that line folds away. */
   earlierStepCount: number;
-  /** The latest steps, then the tail item when it is a transient one. */
+  /** The latest work steps with their thoughts, plus the tail if it is transient. */
   recent: ActivityChunkEntry[];
 };
 
 /**
- * What a running turn's tail run shows: its latest steps, each on its own
- * line as before, with everything older behind a single line so a long run
- * no longer grows without bound. Settled transient items drop out of the
- * window; the tail item always stays, so the line for what the agent is
- * doing right now never disappears.
+ * What a running turn's tail run shows: its latest work steps together with
+ * the thoughts that drove them, while everything older folds behind a single
+ * "earlier steps" line so a long run does not grow without bound. Settled
+ * transient waits/plan updates drop out of the window, while the tail item
+ * always stays so what the agent is doing right now never disappears.
  */
 export const getLiveActivityWindow = (
   entries: ActivityChunkEntry[],
   maxSteps: number = ACTIVITY_LIVE_WINDOW_STEPS,
 ): LiveActivityWindow => {
-  const steps = entries.filter((entry) => !isTransientActivityItem(entry.item));
-  const earlierStepCount = Math.max(0, steps.length - maxSteps);
-  const recent = steps.slice(earlierStepCount);
-  const lastEntry = entries[entries.length - 1];
-  if (lastEntry && isTransientActivityItem(lastEntry.item)) {
-    recent.push(lastEntry);
+  const workSteps = entries.filter(
+    (entry) => !isTransientActivityItem(entry.item) && !isThinkingConsolidatedItem(entry.item),
+  );
+  const earlierStepCount = Math.max(0, workSteps.length - maxSteps);
+  let windowStart = 0;
+  if (earlierStepCount > 0) {
+    windowStart = entries.indexOf(workSteps[earlierStepCount]);
+    // Keep thoughts that directly led into the first visible step attached
+    // to it instead of hiding them behind "earlier steps".
+    while (windowStart > 0 && isThinkingConsolidatedItem(entries[windowStart - 1].item)) {
+      windowStart -= 1;
+    }
   }
-  const earlier = earlierStepCount > 0 ? entries.slice(0, entries.indexOf(recent[0])) : [];
+  const earlier = earlierStepCount > 0 ? entries.slice(0, windowStart) : [];
+  const lastEntry = entries[entries.length - 1];
+  const recent = entries
+    .slice(windowStart)
+    .filter((entry) => !isTransientActivityItem(entry.item) || entry === lastEntry);
   return { earlier, earlierStepCount, recent };
 };
 
@@ -1685,6 +1700,56 @@ export const canFoldTurnProcess = (
   chunks: ConsolidatedRenderChunk[],
   answerStartIndex: number,
 ): boolean => answerStartIndex > 0 && answerStartIndex < chunks.length;
+
+/**
+ * Whether a settled activity run should fold behind a summary header.
+ * Folding requires at least two tool/non-thinking steps; runs that contain
+ * only thinking or a single tool step render directly so clicking the tool
+ * opens its detail instead of repeating the same label inside a fold.
+ */
+export const shouldFoldActivityGroup = (items: ConsolidatedItem[]): boolean => {
+  let toolStepCount = 0;
+  for (const item of items) {
+    if (item.type === 'assistant') continue;
+    toolStepCount += 1;
+    if (toolStepCount > 1) return true;
+  }
+  return false;
+};
+
+/**
+ * Strip a leading `<signature>...</signature>` block emitted by some reasoning
+ * models before extracting user-facing preview text.
+ */
+const stripLeadingThinkingSignature = (text: string): string => {
+  if (!text.startsWith('<signature>')) return text;
+  const closingTag = '</signature>';
+  const end = text.indexOf(closingTag, '<signature>'.length);
+  if (end === -1) return '';
+  return text.slice(end + closingTag.length).replace(/^(?:\r?\n)+/, '');
+};
+
+const THINKING_SUMMARY_MAX_CHARS = 160;
+
+/**
+ * Single-line preview for a settled, collapsed thinking row (DSH ReasoningRow
+ * style): the first non-empty line with bold markers and heading hashes stripped.
+ */
+export const getThinkingFirstLineSummary = (content: string): string | null => {
+  const cleaned = stripLeadingThinkingSignature(content);
+  if (!cleaned) return null;
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const line = rawLine
+      .replace(/\*\*/g, '')
+      .replace(/^#{1,6}\s+/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (line) {
+      return truncatePreview(line, THINKING_SUMMARY_MAX_CHARS);
+    }
+  }
+  return null;
+};
 
 export type ActivityGroupSummary = {
   stepCount: number;
@@ -2220,7 +2285,7 @@ export const getActivityLiveStatusText = (item: ConsolidatedItem): string => {
 const MEDIA_GENERATE_TOOL_NAMES = new Set(['lobsteraivideogenerate', 'lobsteraiimagegenerate']);
 const SUBAGENT_TOOL_NAMES = new Set(['sessionsspawn', 'sessionsyield', ...SUBAGENT_IO_TOOL_NAMES]);
 
-/** Which icon a step line leads with; thinking lines carry none. */
+/** Which icon a step line leads with. */
 export const getActivityStepKind = (item: ConsolidatedItem): ActivityStepKind => {
   if (item.type === 'assistant') return ActivityStepKind.Thinking;
   if (item.type === 'media_polling_group') return ActivityStepKind.Media;

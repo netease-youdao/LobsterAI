@@ -1,8 +1,8 @@
-import { createDecipheriv, randomBytes } from 'node:crypto';
+import { createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import WebSocket from 'ws';
 
-import { BaseChannelDriver, sleepAbortable } from './base-driver.mjs';
-import { detectImageMime, fetchBinaryWithLimit, isImageAttachment } from './media-utils.mjs';
+import { BaseChannelDriver, ReplyPhase, sleepAbortable } from './base-driver.mjs';
+import { detectImageMime, downloadFileAttachment, fetchBinaryWithLimit, isImageAttachment } from './media-utils.mjs';
 
 const WECOM_API_BASE = 'https://qyapi.weixin.qq.com';
 const DEFAULT_WECOM_WS_URL = 'wss://openws.work.weixin.qq.com';
@@ -67,7 +67,7 @@ function extractQuoteText(quote, options = {}) {
   if (quote.msgtype === 'file') {
     return options.suppressImagePlaceholder && isImageAttachment('', quote.file?.filename)
       ? ''
-      : `[文件: ${String(quote.file?.filename || 'file')}]`;
+      : `[文件: ${String(options.fileName || quote.file?.filename || 'file')}]`;
   }
   return '';
 }
@@ -163,12 +163,26 @@ export class WeComChannelDriver extends BaseChannelDriver {
       }
     };
 
+    const downloadFile = async (file) => {
+      if (isImageAttachment('', file.filename)) {
+        return downloadEncryptedImage(file.url, file.aeskey, file.filename);
+      }
+      const attachment = await downloadFileAttachment(file.filename, async () => {
+        const downloaded = await fetchBinaryWithLimit(file.url, { signal, allowEmpty: true });
+        return { ...downloaded, buffer: decryptWeComFile(downloaded.buffer, file.aeskey || body.aeskey) };
+      });
+      attachments.push(attachment);
+      return attachment.kind === 'image';
+    };
+
     if (msgtype === 'mixed' && Array.isArray(body.mixed?.msg_item)) {
       for (const item of body.mixed.msg_item) {
         if (item?.msgtype === 'text' && typeof item.text?.content === 'string') {
           textParts.push(item.text.content.trim());
         } else if (item?.msgtype === 'image' && item.image?.url) {
           await downloadEncryptedImage(item.image.url, item.image.aeskey);
+        } else if (item?.file?.url) {
+          await downloadFile(item.file);
         }
       }
     } else if (msgtype === 'voice') {
@@ -192,13 +206,14 @@ export class WeComChannelDriver extends BaseChannelDriver {
       }
     } else if (msgtype === 'image' && body.image?.url) {
       await downloadEncryptedImage(body.image.url, body.image.aeskey);
-    } else if (msgtype === 'file' && body.file?.url && isImageAttachment('', body.file?.filename)) {
-      await downloadEncryptedImage(body.file.url, body.file.aeskey, String(body.file.filename || '').trim() || undefined);
+    } else if (msgtype === 'file' && body.file?.url) {
+      await downloadFile(body.file);
     } else if (typeof body.text?.content === 'string') {
       textParts.push(body.text.content.trim());
     }
 
     let quotedImageDownloaded = false;
+    let quotedFileName;
     const quote = body.quote;
     if (quote && typeof quote === 'object') {
       if (quote.msgtype === 'image' && quote.image?.url) {
@@ -208,18 +223,17 @@ export class WeComChannelDriver extends BaseChannelDriver {
           if (item?.msgtype === 'image' && item.image?.url) {
             const ok = await downloadEncryptedImage(item.image.url, item.image.aeskey);
             if (ok) quotedImageDownloaded = true;
+          } else if (item?.file?.url) {
+            await downloadFile(item.file);
           }
         }
-      } else if (quote.msgtype === 'file' && quote.file?.url && isImageAttachment('', quote.file?.filename)) {
-        quotedImageDownloaded = await downloadEncryptedImage(
-          quote.file.url,
-          quote.file.aeskey,
-          String(quote.file.filename || '').trim() || undefined,
-        );
+      } else if (quote.msgtype === 'file' && quote.file?.url) {
+        quotedImageDownloaded = await downloadFile(quote.file);
+        quotedFileName = attachments.at(-1)?.name;
       }
     }
 
-    const quoteText = extractQuoteText(quote, { suppressImagePlaceholder: quotedImageDownloaded });
+    const quoteText = extractQuoteText(quote, { suppressImagePlaceholder: quotedImageDownloaded, fileName: quotedFileName });
     const mainText = textParts.filter(Boolean).join('\n').trim();
     const text = quoteText ? (mainText ? `[引用: ${quoteText}]\n${mainText}` : `[引用: ${quoteText}]`) : mainText;
     return { text, attachments };
@@ -418,6 +432,63 @@ export class WeComChannelDriver extends BaseChannelDriver {
     this.clearPendingAcks();
     this.chatReqIds.clear();
     this.ws = null;
+  }
+
+  async sendFile({ chatId, file }) {
+    const bytes = Buffer.from(file.dataBase64, 'base64');
+    if (this.usesAiBotWs) {
+      const send = (cmd, body) => this.sendWsFrameWithAck(cmd, generateReqId(cmd), body);
+      const chunkSize = 512 * 1024;
+      const totalChunks = Math.max(1, Math.ceil(bytes.length / chunkSize));
+      const init = await send('aibot_upload_media_init', {
+        type: 'file', filename: file.name, total_size: bytes.length, total_chunks: totalChunks,
+        md5: createHash('md5').update(bytes).digest('hex'),
+      });
+      const uploadId = init.body?.upload_id;
+      if (!uploadId) throw new Error('WeCom file upload did not return an upload ID');
+      for (let index = 0; index < totalChunks; index++) {
+        await send('aibot_upload_media_chunk', {
+          upload_id: uploadId, chunk_index: index,
+          base64_data: bytes.subarray(index * chunkSize, (index + 1) * chunkSize).toString('base64'),
+        });
+      }
+      const finish = await send('aibot_upload_media_finish', { upload_id: uploadId });
+      const mediaId = finish.body?.media_id;
+      if (!mediaId) throw new Error('WeCom file upload did not return a media ID');
+      await send('aibot_send_msg', { chatid: chatId, msgtype: 'file', file: { media_id: mediaId } });
+      return { delivered: true };
+    }
+
+    const tokenQuery = this.webhookUrl ? '' : '?access_token=' + encodeURIComponent(await this.getAccessToken());
+    const uploadUrl = new URL(this.webhookUrl || WECOM_API_BASE + '/cgi-bin/media/upload' + tokenQuery);
+    if (this.webhookUrl) uploadUrl.pathname = '/cgi-bin/webhook/upload_media';
+    uploadUrl.searchParams.set('type', 'file');
+    const form = new FormData();
+    form.append('media', new Blob([bytes]), file.name);
+    const upload = await fetch(uploadUrl, { method: 'POST', body: form });
+    const media = await upload.json();
+    if (!upload.ok || media.errcode || !media.media_id) throw new Error('WeCom file upload failed: ' + (media.errmsg || upload.status));
+    const send = await fetch(this.webhookUrl || WECOM_API_BASE + '/cgi-bin/message/send' + tokenQuery, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ...(!this.webhookUrl ? { touser: chatId, agentid: Number(this.config.agentId || 0) } : {}),
+        msgtype: 'file', file: { media_id: media.media_id },
+      }),
+    });
+    const result = await send.json();
+    if (!send.ok || result.errcode) throw new Error('WeCom file delivery failed: ' + (result.errmsg || send.status));
+    return { delivered: true, messageId: result.msgid };
+  }
+
+  async replyFeedback({ phase, replyContext, messageId, text }) {
+    if (this.webhookUrl || !this.usesAiBotWs || !replyContext.reqId) return {};
+    const id = messageId || generateReqId('stream');
+    if (phase !== ReplyPhase.Start || this.config.sendThinkingMessage !== false) {
+      await this.sendWsFrameWithAck('aibot_respond_msg', replyContext.reqId, {
+        msgtype: 'stream', stream: { id, finish: phase === ReplyPhase.Finish, content: text },
+      });
+    }
+    return { messageId: id };
   }
 
   async sendMessage({ chatId, text, replyContext }) {

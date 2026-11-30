@@ -4,6 +4,8 @@ export interface ImagePreviewSource {
   fallbackSrc?: string | null;
   /** Optional thumbnail source used in multi-image preview strips. */
   thumbSrc?: string | null;
+  /** Optional local disk path for copy/open-in-system-app actions. */
+  localPath?: string | null;
   alt?: string | null;
   title?: string | null;
   name?: string | null;

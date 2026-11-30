@@ -107,6 +107,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
 
     // Session titles (created by ChannelSessionSync)
     coworkDefaultSessionTitle: '新对话',
+    dshExternalSessionDefaultTitle: 'DSH 会话',
     coworkUnsentRetryUnavailable: '这条消息的状态已变化，请查看当前对话。',
     coworkEditUnsupported: '历史消息已改为从该消息新建分支会话，不再支持原地覆盖编辑。',
     coworkWorkspaceChangesTitle: '工作区变更',
@@ -161,6 +162,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkErrorProviderCooldown: '模型凭据暂时处于冷却期，请稍后重试或切换其他服务商。',
     coworkErrorInputTooLong: '输入内容过长，超出模型上下文限制。',
     coworkErrorContextRecoveryFailed: '上下文超出模型限制，自动压缩未能恢复本轮，会话记录已保留。请缩短本次输入，或在新会话中分批发送。',
+    coworkErrorContextOverflowCompactionFailed: '上下文超出当前窗口，且自动压缩摘要失败。请尝试切换更大的上下文窗口或模型、手动执行压缩，或新建会话并只保留关键结论。',
+    coworkErrorContextOverflowStillTooLarge: '已自动压缩历史上下文，但本轮输入或文件内容仍超出当前上下文窗口。请缩短或分块提供大文件、切换更大的上下文窗口，或新建会话按路径分段读取。',
     coworkErrorMessageTooLarge:
       '本次消息过大，请减少附件、压缩图片或拆分提交。（单次整体需小于 30MB）',
     coworkErrorCouldNotProcessPdf: '无法处理 PDF 文件。',
@@ -200,6 +203,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkErrorServerError: '服务端出现错误，请稍后重试。',
     coworkErrorEngineNotReady: 'AI 引擎正在启动中，请稍等几秒后重试。',
     serverModelMetadataUnavailable: '套餐模型信息暂不可用，请刷新后重试。',
+    dshPluginModelUnavailable: '所选插件模型（{model}）当前不可用，请检查对应插件状态或在模型选择器中切换其他模型。',
     serverModelRuntimeProfileUnsupported: '该套餐模型的任务兼容配置不受当前版本支持。',
     serverModelToolCallingUnavailable: '该模型尚未开放任务工具调用。',
     serverModelAgenticNotReady: '该模型正在进行任务能力验证，请稍后再试。',
@@ -389,6 +393,12 @@ const translations: Record<LanguageType, Record<string, string>> = {
     imWeixinVoiceTranscribeFailed: '语音识别失败，请重试或直接发送文字。',
     imWeixinOwnerSessionTitle: '我的微信',
     imWeixinContactSessionPrefix: '微信联系人',
+    imInputFile: '输入文件: {path}',
+    imFileSendFailed: '文件「{name}」未能发出。',
+    imFileDownloadFailed: '无法接收文件「{names}」，请重新发送。',
+    imReplyFilesSent: '文件已发送',
+    imReplyThinking: '思考中…',
+    imReplyStopped: '已停止回复',
     imImageDefaultPrompt: '请查看这张图片。',
     // IM approval relay
     imApprovalPromptHeader: '⚠️ 需要你的确认才能继续执行',
@@ -584,6 +594,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
 
     // Session titles
     coworkDefaultSessionTitle: 'New Chat',
+    dshExternalSessionDefaultTitle: 'DSH Session',
     coworkUnsentRetryUnavailable: 'This message has changed. Check the current conversation.',
     coworkEditUnsupported: 'In-place historical message editing has been replaced by forking a new session from any message.',
     coworkWorkspaceChangesTitle: 'Workspace changes',
@@ -649,6 +660,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkErrorProviderCooldown: 'The model credentials are temporarily in cooldown. Try again later or switch providers.',
     coworkErrorInputTooLong: 'Input too long, exceeding model context limit.',
     coworkErrorContextRecoveryFailed: 'The context exceeds the model limit and automatic compaction could not recover this turn. Your conversation history has been kept. Shorten this input, or split it across a new conversation.',
+    coworkErrorContextOverflowCompactionFailed: 'The context exceeded the current window and automatic compaction failed to summarize the history. Try switching to a larger context window or model, running manual compaction, or starting a new conversation with key conclusions.',
+    coworkErrorContextOverflowStillTooLarge: 'Earlier history was compacted, but this turn\'s input or attached content still exceeds the current context window. Shorten or split large inputs into chunks, switch to a larger context window, or start a new conversation and read files in sections.',
     coworkErrorMessageTooLarge:
       'This message is too large. Reduce attachments, compress images, or split it up. (Keep each message under about 30 MB.)',
     coworkErrorCouldNotProcessPdf: 'Unable to process the PDF file.',
@@ -697,6 +710,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
       'Agent tool calling is not enabled for this model yet.',
     serverModelAgenticNotReady:
       'This model is still undergoing agent capability validation. Please try again later.',
+    dshPluginModelUnavailable:
+      'The selected plugin model ({model}) is currently unavailable. Check the plugin status or choose another model.',
     coworkErrorModelStreamEmptySseData:
       'Model stream format error: the model service returned an empty SSE data frame. Please retry later or check the current model proxy configuration.',
     coworkErrorModelStreamOnlyEmptySseData:
@@ -908,6 +923,12 @@ const translations: Record<LanguageType, Record<string, string>> = {
     imWeixinVoiceTranscribeFailed: 'Could not transcribe the voice message. Please try again or send text.',
     imWeixinOwnerSessionTitle: 'My WeChat',
     imWeixinContactSessionPrefix: 'WeChat Contact',
+    imInputFile: 'Input Files: {path}',
+    imFileSendFailed: 'Could not send the file “{name}”.',
+    imFileDownloadFailed: 'Could not receive the following files. Please send them again: {names}',
+    imReplyFilesSent: 'File sent',
+    imReplyThinking: 'Thinking…',
+    imReplyStopped: 'Reply stopped',
     imImageDefaultPrompt: 'Please inspect this image.',
     // IM approval relay
     imApprovalPromptHeader: '⚠️ Confirmation required to continue',

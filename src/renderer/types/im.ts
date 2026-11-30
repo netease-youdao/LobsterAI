@@ -2,8 +2,9 @@
  * IM Gateway Types for Renderer Process
  * Mirrors src/main/im/types.ts for use in React components
  */
-
 import type { Platform } from '@shared/platform';
+
+import type { WeixinAccountConfig } from '../../shared/im/weixin';
 
 // ==================== DingTalk Types ====================
 
@@ -486,12 +487,8 @@ export interface PopoMultiInstanceStatus {
 
 // ==================== Weixin (微信) Types ====================
 
-export interface WeixinOpenClawConfig {
+export interface WeixinOpenClawConfig extends WeixinAccountConfig {
   enabled: boolean;
-  accountId: string;
-  botToken?: string;
-  baseUrl?: string;
-  userId?: string;
   dmPolicy: 'open' | 'pairing' | 'allowlist' | 'disabled';
   allowFrom: string[];
   groupPolicy: 'open' | 'allowlist' | 'disabled';
@@ -750,7 +747,7 @@ export const DEFAULT_FEISHU_OPENCLAW_CONFIG: FeishuOpenClawConfig = {
 export const DEFAULT_DISCORD_OPENCLAW_CONFIG: DiscordOpenClawConfig = {
   enabled: false,
   botToken: '',
-  dmPolicy: 'open',
+  dmPolicy: 'allowlist',
   allowFrom: [],
   groupPolicy: 'allowlist',
   groupAllowFrom: [],
@@ -792,7 +789,7 @@ export const DEFAULT_NETEASE_BEE_CONFIG: NeteaseBeeChanConfig = {
 export const DEFAULT_TELEGRAM_OPENCLAW_CONFIG: TelegramOpenClawConfig = {
   enabled: false,
   botToken: '',
-  dmPolicy: 'open',
+  dmPolicy: 'allowlist',
   allowFrom: [],
   groupPolicy: 'allowlist',
   groupAllowFrom: [],

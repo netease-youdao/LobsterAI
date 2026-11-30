@@ -692,8 +692,7 @@ const IMSettings: React.FC<IMSettingsProps> = ({
   );
   const weixinLastInboundAt = status.weixin?.lastInboundAt ?? null;
 
-  const persistConnectedWeixinConfig = async (accountId: string) => {
-    dispatch(setWeixinConfig({ enabled: true, accountId }));
+  const persistConnectedWeixinConfig = async () => {
     dispatch(clearError());
     await imService.saveAndSyncConfig();
     await imService.loadConfig();
@@ -748,7 +747,7 @@ const IMSettings: React.FC<IMSettingsProps> = ({
         }
 
         setWeixinQrStatus('success');
-        await persistConnectedWeixinConfig(accountId);
+        await persistConnectedWeixinConfig();
         reportIMSettingsSaved('weixin', config, null, 'credential_state,enabled');
       } else {
         setWeixinQrStatus('error');
@@ -2867,9 +2866,9 @@ const IMSettings: React.FC<IMSettingsProps> = ({
                       <SettingsItem
                         title={i18nService.t('imAccountIdLabel')}
                         description={(
-                          <span className="block truncate font-mono select-text" title={weixinAccountId}>
-                            {weixinAccountId}
-                          </span>
+                          [weixinAccountId, ...(weixinOpenClawConfig.accounts ?? []).map(account => account.accountId)].map(id => (
+                            <span key={id} className="block truncate font-mono select-text" title={id}>{id}</span>
+                          ))
                         )}
                         control={(
                           <button
@@ -2879,7 +2878,7 @@ const IMSettings: React.FC<IMSettingsProps> = ({
                             className={SETTINGS_ACTION_BUTTON_CLASS}
                           >
                             <QrCodeIcon className="h-3.5 w-3.5" />
-                            {i18nService.t('imRescan')}
+                            {i18nService.t('imWeixinAddOrReconnect')}
                           </button>
                         )}
                       />

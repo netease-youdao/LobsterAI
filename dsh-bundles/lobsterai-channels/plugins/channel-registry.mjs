@@ -65,6 +65,12 @@ export function resolveChannelInstanceEntry(instances, platform, instanceId) {
     return exact;
   }
 
+  // A migrated delivery may explicitly name the primary Weixin login.
+  if (normalizedPlatform === 'weixin') {
+    const primary = instances.get(instanceKey(normalizedPlatform, 'default'));
+    if (primary?.driver?.config?.legacyAccountId === requestedId) return primary;
+  }
+
   const keyPrefix = `${normalizedPlatform}:`;
   /** @type {Array<{ instanceId: string, entry: T }>} */
   const platformEntries = [];
@@ -242,12 +248,22 @@ export class ChannelManager {
    * Proactively deliver a message to a bound IM chat (used by LobsterScheduler
    * and manual test sends).
    */
-  async send({ platform, instanceId = 'default', chatId, text, replyContext }) {
+  async send({ platform, instanceId = 'default', chatId, text, file, replyContext }) {
     const entry = resolveChannelInstanceEntry(this.instances, platform, instanceId);
-    return entry.driver.sendMessage({ chatId: String(chatId), text: String(text || ''), replyContext }).then((res) => {
-      entry.driver.markOutbound();
-      return res;
-    });
+    if (file && (typeof entry.driver.sendFile !== 'function' || !file.name || typeof file.dataBase64 !== 'string')) {
+      throw new Error('Invalid file or unsupported file delivery channel');
+    }
+    const target = { chatId: String(chatId), replyContext };
+    const receipt = file
+      ? await entry.driver.sendFile({ ...target, file })
+      : await entry.driver.sendMessage({ ...target, text: String(text || '') });
+    entry.driver.markOutbound();
+    return receipt;
+  }
+
+  async replyFeedback(request) {
+    const entry = resolveChannelInstanceEntry(this.instances, request.platform, request.instanceId);
+    return entry.driver.replyFeedback(request);
   }
 
   async handleInbound(msg, agentId, cwd) {

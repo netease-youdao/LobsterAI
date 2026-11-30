@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
 
+import { DshImageMediaType } from '../../../shared/attachments/constants';
 import { DshOpsAction } from '../../../shared/dshEngine/hostConstants';
 import {
   type DshHttpRequester,
@@ -733,6 +734,195 @@ describe('DshTypertClient', () => {
 
     await consumePromise;
     expect(frames).toEqual([baselineFrame, projectionFrame]);
+
+    await client.close();
+  });
+
+  test('calls agentPresets/list RPC and returns preset metadata', async () => {
+    const fakeWs = new FakeWebSocket();
+    let seenMethod = '';
+
+    const requester: DshHttpRequester = async (url, options) => {
+      if (url.includes('/connect?')) {
+        return {
+          status: 204,
+          headers: { 'set-cookie': 'dsh_session=preset-sess; HttpOnly' },
+          body: '',
+        };
+      }
+      if (url.endsWith('/api/agentPresets/list')) {
+        const parsed = JSON.parse(options.body ?? '{}') as { rpcId: string; method: string };
+        seenMethod = parsed.method;
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({
+            type: 'server-response',
+            rpcId: parsed.rpcId,
+            result: {
+              ok: true,
+              value: {
+                presets: [
+                  { id: 'lobsterai', name: 'LobsterAI', isDefault: true },
+                  { id: 'pi', name: 'Pi', description: 'Minimal coding agent', order: 10, isDefault: false },
+                ],
+              },
+            },
+          }),
+        };
+      }
+      return { status: 404, headers: {}, body: 'not found' };
+    };
+
+    const client = new DshTypertClient({
+      requester,
+      webSocketFactory: () => {
+        queueMicrotask(() => {
+          fakeWs.triggerOpen();
+          queueMicrotask(() => {
+            const openEvents = fakeWs.sent.find((m) => m.endpoint === '$events');
+            fakeWs.triggerMessage({
+              type: 'item',
+              streamId: openEvents!.streamId,
+              value: { type: 'ready', clientId: 'c-preset', host: { home: '/tmp' } },
+            });
+          });
+        });
+        return fakeWs;
+      },
+    });
+
+    await client.connect('http://127.0.0.1:41234/?token=tok');
+    const result = await client.listAgentPresets();
+    expect(seenMethod).toBe('agentPresets/list');
+    expect(result.presets).toEqual([
+      { id: 'lobsterai', name: 'LobsterAI', isDefault: true },
+      { id: 'pi', name: 'Pi', description: 'Minimal coding agent', order: 10, isDefault: false },
+    ]);
+
+    await client.close();
+  });
+
+  test('uploads session images and files via binary POST with 401 peer cookie refresh and DSH error parsing', async () => {
+    const fakeWs = new FakeWebSocket();
+    let grantCalls = 0;
+    let uploadCalls = 0;
+    const seenUploads: Array<{ url: string; contentType?: string; cookie?: string; bodyLen: number }> = [];
+
+    const requester: DshHttpRequester = async (url, init) => {
+      if (url.includes('?token=')) {
+        grantCalls += 1;
+        return { status: 302, headers: { 'set-cookie': `peer=p${grantCalls}; HttpOnly` }, body: '' };
+      }
+      if (url.includes('/api/session/uploadFileBinary')) {
+        uploadCalls += 1;
+        seenUploads.push({
+          url,
+          contentType: init.headers?.['content-type'],
+          cookie: init.headers?.cookie,
+          bodyLen: Buffer.isBuffer(init.body) ? init.body.byteLength : 0,
+        });
+        if (uploadCalls === 1) {
+          return { status: 401, headers: {}, body: 'expired peer' };
+        }
+        if (url.includes('mediaType=')) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              ok: true,
+              value: {
+                receiptId: 'rcpt-img-1',
+                image: {
+                  attachmentId: `sha256:${'a'.repeat(64)}`,
+                  mediaType: DshImageMediaType.Png,
+                  bytes: 4,
+                  width: 1,
+                  height: 1,
+                  name: 'wechat.png',
+                },
+              },
+            }),
+          };
+        }
+        if (url.includes('name=bad.bin')) {
+          return {
+            status: 413,
+            headers: {},
+            body: JSON.stringify({
+              ok: false,
+              error: { code: 'session/attachment-too-large', message: 'Attachment exceeds limit' },
+            }),
+          };
+        }
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({
+            ok: true,
+            value: {
+              receiptId: 'rcpt-file-1',
+              file: {
+                attachmentId: `sha256:${'b'.repeat(64)}`,
+                name: 'data.csv',
+                bytes: 5,
+              },
+            },
+          }),
+        };
+      }
+      return { status: 404, headers: {}, body: 'not found' };
+    };
+
+    const client = new DshTypertClient({
+      requester,
+      webSocketFactory: () => {
+        queueMicrotask(() => {
+          fakeWs.triggerOpen();
+          queueMicrotask(() => {
+            const openEvents = fakeWs.sent.find((m) => m.endpoint === '$events');
+            fakeWs.triggerMessage({
+              type: 'item',
+              streamId: openEvents!.streamId,
+              value: { type: 'ready', clientId: 'c-upload', host: { home: '/tmp' } },
+            });
+          });
+        });
+        return fakeWs;
+      },
+    });
+
+    await client.connect('http://127.0.0.1:41234/?token=tok');
+
+    const imgRes = await client.uploadSessionImage({
+      sessionId: 'sess-1',
+      bytes: Buffer.from([1, 2, 3, 4]),
+      mediaType: DshImageMediaType.Png,
+      name: 'wechat.png',
+    });
+    expect(imgRes.receiptId).toBe('rcpt-img-1');
+    expect(grantCalls).toBe(2);
+    expect(seenUploads[0]?.cookie).toBe('peer=p1');
+    expect(seenUploads[1]?.cookie).toBe('peer=p2');
+    expect(seenUploads[1]?.contentType).toBe('application/octet-stream');
+    expect(seenUploads[1]?.bodyLen).toBe(4);
+
+    const fileRes = await client.uploadSessionFile({
+      sessionId: 'sess-1',
+      bytes: Buffer.from('a,b\n1'),
+      name: 'data.csv',
+    });
+    expect(fileRes.receiptId).toBe('rcpt-file-1');
+    expect(seenUploads[2]?.url).not.toContain('mediaType=');
+
+    await expect(client.uploadSessionFile({
+      sessionId: 'sess-1',
+      bytes: Buffer.from('x'),
+      name: 'bad.bin',
+    })).rejects.toMatchObject({
+      code: 'session/attachment-too-large',
+      message: 'Attachment exceeds limit',
+    });
 
     await client.close();
   });

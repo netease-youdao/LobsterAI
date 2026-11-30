@@ -45,6 +45,13 @@ import {
 } from '../settings/settingsTypography';
 import AgentAvatarPicker from './AgentAvatarPicker';
 import {
+  AgentCapabilitiesSummaryKind,
+  hasAgentSkillIdsChanged,
+  resolveAgentCapabilitiesSummary,
+  resolveEffectiveAgentSkillIds,
+  resolveInitialAgentSkillIds,
+} from './agentCapabilitiesHelpers';
+import {
   countSelectedCollaborators,
   getDisplayedCollaboratorIds,
   hasCollaborationChanged,
@@ -74,7 +81,11 @@ import {
 import AgentRulesToolbar from './AgentRulesToolbar';
 import AgentSkillSelector from './AgentSkillSelector';
 import AgentWorkingDirectoryField from './AgentWorkingDirectoryField';
-import { AgentConfirmDialogVariant, AgentPersonaFileTab } from './constants';
+import {
+  AgentConfirmDialogVariant,
+  AgentPersonaFileTab,
+  AgentSettingsDiscardTarget,
+} from './constants';
 
 type AgentSettingsActionType =
   | 'open'
@@ -157,7 +168,9 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
   const [pendingStarterPrompts, setPendingStarterPrompts] = useState<string[] | null>(null);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [showUnsavedConfirm, setShowUnsavedConfirm] = useState(false);
-  const [pendingOpenMemoryAfterDiscard, setPendingOpenMemoryAfterDiscard] = useState(false);
+  const [pendingDiscardTarget, setPendingDiscardTarget] = useState<AgentSettingsDiscardTarget>(
+    AgentSettingsDiscardTarget.Close,
+  );
   const [memoryCount, setMemoryCount] = useState<number | null>(null);
 
   // Collapsible advanced sections
@@ -192,7 +205,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
   const enabledSkills = useMemo(() => skills.filter(skill => skill.enabled), [skills]);
   const enabledMcpServers = useMemo(() => mcpServers.filter(server => server.enabled), [mcpServers]);
   const effectiveSkillIds = useMemo(
-    () => (!isMainAgent && restrictSkills ? skillIds : []),
+    () => resolveEffectiveAgentSkillIds({ isMainAgent, restrictSkills, skillIds }),
     [isMainAgent, restrictSkills, skillIds],
   );
 
@@ -242,8 +255,11 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     }
     if (workingDirectory !== init.workingDirectory) changedFields.push('workingDirectory');
     if (
-      effectiveSkillIds.length !== init.skillIds.length
-      || effectiveSkillIds.some((id, idx) => id !== init.skillIds[idx])
+      hasAgentSkillIdsChanged({
+        isMainAgent,
+        initialSkillIds: init.skillIds,
+        effectiveSkillIds,
+      })
     ) {
       changedFields.push('skillIds');
     }
@@ -275,6 +291,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     effectiveSkillIds,
     icon,
     initialBoundKeys,
+    isMainAgent,
     model,
     modelSelectionMode,
     name,
@@ -364,7 +381,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     polishSnapshotRef.current = null;
     setShowDeleteConfirm(false);
     setShowUnsavedConfirm(false);
-    setPendingOpenMemoryAfterDiscard(false);
+    setPendingDiscardTarget(AgentSettingsDiscardTarget.Close);
     setMemoryCount(null);
     setNameTouched(false);
     setPolishing(false);
@@ -397,6 +414,11 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
       });
 
       const loadedSkillIds = a.skillIds ?? [];
+      const isMain = isDefaultAgentId(agentId);
+      const initialSkillIds = resolveInitialAgentSkillIds({
+        isMainAgent: isMain,
+        loadedSkillIds,
+      });
       const nextCollaborationMode = normalizeSubagentCollaborationMode(a.subagentCollaborationMode);
 
       setAgent(a);
@@ -413,8 +435,8 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
       setModelOverride(undefined);
       setModelSelectionMode(a.modelSelectionMode ?? AgentModelSelectionMode.Explicit);
       setWorkingDirectory(a.workingDirectory ?? '');
-      setSkillIds(loadedSkillIds);
-      setRestrictSkills(!isDefaultAgentId(agentId) && loadedSkillIds.length > 0);
+      setSkillIds(initialSkillIds);
+      setRestrictSkills(!isMain && initialSkillIds.length > 0);
       setSubagentCollaborationMode(nextCollaborationMode);
       setSubagentAllowAgentIds(a.subagentAllowAgentIds ?? []);
       initialValuesRef.current = {
@@ -425,7 +447,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
         userInfo: nextUserInfo,
         icon: a.icon,
         workingDirectory: a.workingDirectory ?? '',
-        skillIds: loadedSkillIds,
+        skillIds: initialSkillIds,
         subagentCollaborationMode: nextCollaborationMode,
         subagentAllowAgentIds: a.subagentAllowAgentIds ?? [],
       };
@@ -466,10 +488,15 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     );
   };
 
+  const openGlobalSkills = () => {
+    onClose();
+    window.dispatchEvent(new Event(AgentUiEvent.OpenGlobalSkills));
+  };
+
   const handleOpenMemorySettings = () => {
     const changedFields = getChangedFields();
     if (changedFields.length > 0) {
-      setPendingOpenMemoryAfterDiscard(true);
+      setPendingDiscardTarget(AgentSettingsDiscardTarget.Memory);
       reportAgentSettingsAction('discard_confirm_open', { changedFields, isDirty: true });
       setShowUnsavedConfirm(true);
       return;
@@ -478,10 +505,22 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     openAgentMemorySettings();
   };
 
+  const handleOpenGlobalSkills = () => {
+    const changedFields = getChangedFields();
+    if (changedFields.length > 0) {
+      setPendingDiscardTarget(AgentSettingsDiscardTarget.Skills);
+      reportAgentSettingsAction('discard_confirm_open', { changedFields, isDirty: true });
+      setShowUnsavedConfirm(true);
+      return;
+    }
+    reportAgentSettingsAction('close', { isDirty: false });
+    openGlobalSkills();
+  };
+
   const handleClose = () => {
     const changedFields = getChangedFields();
     if (changedFields.length > 0) {
-      setPendingOpenMemoryAfterDiscard(false);
+      setPendingDiscardTarget(AgentSettingsDiscardTarget.Close);
       reportAgentSettingsAction('discard_confirm_open', { changedFields, isDirty: true });
       setShowUnsavedConfirm(true);
     } else {
@@ -495,11 +534,13 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
       changedFields: getChangedFields(),
       isDirty: true,
     });
-    const shouldOpenMemory = pendingOpenMemoryAfterDiscard;
-    setPendingOpenMemoryAfterDiscard(false);
+    const target = pendingDiscardTarget;
+    setPendingDiscardTarget(AgentSettingsDiscardTarget.Close);
     setShowUnsavedConfirm(false);
-    if (shouldOpenMemory) {
+    if (target === AgentSettingsDiscardTarget.Memory) {
       openAgentMemorySettings();
+    } else if (target === AgentSettingsDiscardTarget.Skills) {
+      openGlobalSkills();
     } else {
       onClose();
     }
@@ -510,7 +551,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
       changedFields: getChangedFields(),
       isDirty: true,
     });
-    setPendingOpenMemoryAfterDiscard(false);
+    setPendingDiscardTarget(AgentSettingsDiscardTarget.Close);
     setShowUnsavedConfirm(false);
   };
 
@@ -750,7 +791,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
           : {}),
         workingDirectory: workingDirectory.trim(),
         ...(icon.trim() !== initialValuesRef.current.icon ? { icon: icon.trim() } : {}),
-        skillIds: effectiveSkillIds,
+        ...(!isMainAgent ? { skillIds: effectiveSkillIds } : {}),
         subagentCollaborationMode: resolvedCollaboration.subagentCollaborationMode,
         subagentAllowAgentIds: resolvedCollaboration.subagentAllowAgentIds,
       });
@@ -886,25 +927,45 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     ? i18nService.t('agentSettingsImSummaryCount').replace('{count}', String(boundKeys.size))
     : i18nService.t('agentSettingsImSummaryNone');
 
-  const globalCapabilitiesSubtitle = enabledMcpServers.length > 0
-    ? i18nService.t('agentSettingsCapabilitiesGlobalStats')
-        .replace('{skills}', String(enabledSkills.length))
-        .replace('{mcps}', String(enabledMcpServers.length))
-    : i18nService.t('agentSettingsCapabilitiesGlobalSkillsOnly')
-        .replace('{skills}', String(enabledSkills.length));
-
   const rawFileValue = activePersonaFileTab === AgentPersonaFileTab.Identity
     ? resolvedPersona.identity
     : activePersonaFileTab === AgentPersonaFileTab.Soul
       ? resolvedPersona.systemPrompt
       : userInfo;
 
-  const hasGlobalCapabilities = enabledSkills.length > 0 || enabledMcpServers.length > 0;
-  const capabilitiesDescription = !isMainAgent && restrictSkills && skillIds.length > 0
-    ? i18nService.t('agentSettingsSkillScopeCustomCount').replace('{count}', String(skillIds.length))
-    : hasGlobalCapabilities
-      ? globalCapabilitiesSubtitle
-      : i18nService.t('agentSettingsSkillScopeMainHint');
+  const capabilitiesSummary = resolveAgentCapabilitiesSummary({
+    isMainAgent,
+    restrictSkills,
+    selectedSkillCount: skillIds.length,
+    enabledSkillCount: enabledSkills.length,
+    enabledMcpCount: enabledMcpServers.length,
+  });
+
+  const capabilitiesDescription = (() => {
+    switch (capabilitiesSummary.kind) {
+      case AgentCapabilitiesSummaryKind.CustomSelectedCount:
+        return i18nService.t('agentSettingsSkillScopeCustomCount')
+          .replace('{count}', String(capabilitiesSummary.selectedSkillCount));
+      case AgentCapabilitiesSummaryKind.MainGlobalStats:
+        return i18nService.t('agentSettingsCapabilitiesMainGlobalStats')
+          .replace('{skills}', String(capabilitiesSummary.enabledSkillCount))
+          .replace('{mcps}', String(capabilitiesSummary.enabledMcpCount));
+      case AgentCapabilitiesSummaryKind.MainGlobalSkillsOnly:
+        return i18nService.t('agentSettingsCapabilitiesMainGlobalSkillsOnly')
+          .replace('{skills}', String(capabilitiesSummary.enabledSkillCount));
+      case AgentCapabilitiesSummaryKind.MainGlobalEmpty:
+        return i18nService.t('agentSettingsSkillScopeMainHint');
+      case AgentCapabilitiesSummaryKind.GlobalStats:
+        return i18nService.t('agentSettingsCapabilitiesGlobalStats')
+          .replace('{skills}', String(capabilitiesSummary.enabledSkillCount))
+          .replace('{mcps}', String(capabilitiesSummary.enabledMcpCount));
+      case AgentCapabilitiesSummaryKind.GlobalSkillsOnly:
+        return i18nService.t('agentSettingsCapabilitiesGlobalSkillsOnly')
+          .replace('{skills}', String(capabilitiesSummary.enabledSkillCount));
+      case AgentCapabilitiesSummaryKind.GlobalEmpty:
+        return i18nService.t('agentSettingsCapabilitiesGlobalSummary');
+    }
+  })();
 
   const memoryDescription = memoryCount === null
     ? i18nService.t('loading')
@@ -1122,9 +1183,14 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
                   </div>
 
                   {isMainAgent ? (
-                    <span className="shrink-0 text-xs text-secondary">
-                      {i18nService.t('agentSettingsSkillScopeAllShort')}
-                    </span>
+                    <button
+                      type="button"
+                      onClick={handleOpenGlobalSkills}
+                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-3 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised active:scale-[0.98]"
+                    >
+                      <span>{i18nService.t('agentSettingsCapabilitiesManageSkillsButton')}</span>
+                      <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5 text-secondary" />
+                    </button>
                   ) : (
                     <div className="inline-flex shrink-0 rounded-lg bg-surface-raised p-0.5">
                       <button

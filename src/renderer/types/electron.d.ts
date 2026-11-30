@@ -36,6 +36,20 @@ import type {
   AsrRealtimeSessionResult,
 } from '../../shared/asr/constants';
 import type {
+  AttachmentStageOutcome,
+  CoworkStagedAttachmentInput,
+  DiscardStagedRequest,
+  OpenAttachmentPermissionSettingsRequest,
+  OpenAttachmentPermissionSettingsResponse,
+  PickAccessibleFileRequest,
+  PickAccessibleFileResponse,
+  ReadDurableImageRequest,
+  ReadDurableImageResponse,
+  StageFromBytesRequest,
+  StageFromClipboardRequest,
+  StageFromPathRequest,
+} from '../../shared/attachments/types';
+import type {
   AuthLifecycleEvent,
   AuthLoginResult,
   AuthRefreshOutcome,
@@ -361,6 +375,24 @@ interface CoworkContextUsageBreakdown {
   messageTokens: number;
 }
 
+interface CoworkSessionTokenUsage {
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+}
+
+interface CoworkSessionStats {
+  turns: number;
+  steps: number;
+  llmMs: number;
+  toolMs: number;
+  ttftMs: number;
+  ttftSteps: number;
+  decodeMs: number;
+  decodeTokens: number;
+}
+
 interface CoworkContextUsage {
   sessionId: string;
   sessionKey?: string;
@@ -368,6 +400,8 @@ interface CoworkContextUsage {
   contextTokens?: number;
   percent?: number;
   breakdown?: CoworkContextUsageBreakdown;
+  tokenUsage?: CoworkSessionTokenUsage;
+  sessionStats?: CoworkSessionStats;
   compactionCount?: number;
   status: 'unknown' | 'normal' | 'warning' | 'danger' | 'compacting';
   latestCompactionCheckpointId?: string;
@@ -1112,8 +1146,10 @@ interface IElectronAPI {
       agentId?: string;
       modelOverride?: string;
       modelPresetId?: ModelPresetId;
+      dshAgentPreset?: string;
       thinkingLevel?: string;
       imageAttachments?: Array<{ name: string; mimeType: string; base64Data: string; sizeBytes?: number; localPath?: string; previewMimeType?: string; previewBase64Data?: string }>;
+      stagedAttachments?: CoworkStagedAttachmentInput[];
       mediaSelection?: MediaSelection;
       mediaReferences?: Array<{ token: string; mediaType: string; index: number; fileId: string; fileName: string; mimeType: string; localPath?: string; remoteUrl?: string; dataUrl?: string; role?: string }>;
     }) => Promise<{
@@ -1144,6 +1180,7 @@ interface IElectronAPI {
       selectedTextSnippets?: Array<{ id: string; text: string; sourceMessageId?: string; sourceMessageType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceId?: string; sourceType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceTitle?: string; sourcePath?: string; artifactId?: string; createdAt: number; startOffset?: number; endOffset?: number }>;
       browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
       imageAttachments?: Array<{ name: string; mimeType: string; base64Data: string; sizeBytes?: number; localPath?: string; previewMimeType?: string; previewBase64Data?: string }>;
+      stagedAttachments?: CoworkStagedAttachmentInput[];
       mediaSelection?: MediaSelection;
       mediaReferences?: Array<{ token: string; mediaType: string; index: number; fileId: string; fileName: string; mimeType: string; localPath?: string; remoteUrl?: string; dataUrl?: string; role?: string }>;
     }) => Promise<{
@@ -1597,6 +1634,19 @@ interface IElectronAPI {
     writeTextAndHtml: (content: { text: string; html: string }) => Promise<{ success: boolean; error?: string }>;
     writeImageFromFile: (filePath: string) => Promise<{ success: boolean; error?: string }>;
     writeImageFromDataUrl: (dataUrl: string) => Promise<{ success: boolean; error?: string }>;
+  };
+  attachments: {
+    stageFromPath: (request: StageFromPathRequest) => Promise<AttachmentStageOutcome>;
+    stageFromClipboard: (request?: StageFromClipboardRequest) => Promise<AttachmentStageOutcome>;
+    stageFromBytes: (request: StageFromBytesRequest) => Promise<AttachmentStageOutcome>;
+    discardStaged: (request: DiscardStagedRequest) => Promise<{ success: boolean }>;
+    readDurableImage: (request: ReadDurableImageRequest) => Promise<ReadDurableImageResponse>;
+    openPermissionSettings: (
+      request: OpenAttachmentPermissionSettingsRequest,
+    ) => Promise<OpenAttachmentPermissionSettingsResponse>;
+    pickAccessibleFile: (
+      request?: PickAccessibleFileRequest,
+    ) => Promise<PickAccessibleFileResponse>;
   };
   htmlShare: {
     createFromHtmlFile: (options: {
@@ -2544,6 +2594,71 @@ interface IElectronAPI {
       cliShimPath?: string | null;
       hmrAvailable?: boolean;
       plugins: Array<DshHostPluginEntry>;
+    }>;
+    listPluginModels: (options?: { forceRefresh?: boolean }) => Promise<{
+      ok: boolean;
+      groups: Array<{
+        providerId: string;
+        providerName: string;
+        models: Array<{
+          id: string;
+          name: string;
+          providerId: string;
+          providerName: string;
+          description?: string;
+          badge?: string;
+          reasoningEfforts?: Array<{ id: string; name?: string; description?: string }>;
+          defaultReasoningEffort?: string;
+        }>;
+      }>;
+      models: Array<{
+        id: string;
+        name: string;
+        providerId: string;
+        providerName: string;
+        description?: string;
+        badge?: string;
+        reasoningEfforts?: Array<{ id: string; name?: string; description?: string }>;
+        defaultReasoningEffort?: string;
+      }>;
+      failures: Array<{ providerId: string; providerName: string; message: string }>;
+      fetchedAt: number;
+      error?: string;
+    }>;
+    listAgentPresets: () => Promise<{
+      ok: boolean;
+      presets: Array<{
+        id: string;
+        name?: string;
+        description?: string;
+        order?: number;
+        broken?: string;
+        isDefault: boolean;
+      }>;
+      usablePresets: Array<{
+        id: string;
+        name?: string;
+        description?: string;
+        order?: number;
+        broken?: string;
+        isDefault: boolean;
+      }>;
+      hasThirdPartyPresets: boolean;
+      defaultPresetId: string;
+      error?: string;
+    }>;
+    listPluginSkills: (options?: { cwd?: string }) => Promise<{
+      ok: boolean;
+      skills: Array<{
+        name: string;
+        description: string;
+        provider: string;
+        source?: string;
+        path?: string;
+        modelInvocable: boolean;
+        userInvocable: boolean;
+      }>;
+      error?: string;
     }>;
     inspectPlugin: (
       request: string | { spec: string; registry?: string | null },

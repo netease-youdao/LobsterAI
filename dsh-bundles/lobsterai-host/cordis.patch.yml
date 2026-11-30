@@ -168,7 +168,7 @@
               toolResultPruner: true
             config:
               - id: compaction-basic
-                name: '@deepseek-ai/dsh-compaction-basic'
+                name: '@lobsterai/dsh-bundle/plugins/compaction-engine.mjs'
                 config:
                   headroomTokens: 8192
               - id: command-compact

@@ -31,6 +31,18 @@ describe('retained originals of payload-only images', () => {
     expect(store.retain('session', [pasted])![0].retainedOriginalPath).toBe(retained.retainedOriginalPath);
   });
 
+  test('sniffs magic bytes when MIME metadata is unknown so localfile:// can serve retained originals', () => {
+    const { store } = createStore();
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const [retained] = store.retain('session', [{
+      ...pasted,
+      mimeType: 'application/octet-stream',
+      base64Data: pngBytes.toString('base64'),
+    }])!;
+    expect(retained.retainedOriginalPath).toMatch(/\.png$/);
+    expect(fs.readFileSync(retained.retainedOriginalPath!)).toEqual(pngBytes);
+  });
+
   test('leaves images that already have a durable original untouched', () => {
     const { store, root } = createStore();
     const attachments = [

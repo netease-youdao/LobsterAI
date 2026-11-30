@@ -10,6 +10,14 @@ import * as http from 'http';
 import * as https from 'https';
 
 import {
+  DSH_FILE_UPLOAD_ROUTE_PATH,
+  type DshImageMediaType,
+} from '../../../shared/attachments/constants';
+import type {
+  DshFileAttachmentRef,
+  DshImageAttachmentRef,
+} from '../../../shared/attachments/types';
+import {
   DSH_OPS_ROUTE_PATH,
   DshOpsAction,
   type DshPluginInstallPhase,
@@ -56,7 +64,7 @@ export type DshHttpRequester = (
   options: {
     method: 'GET' | 'POST';
     headers?: Record<string, string>;
-    body?: string;
+    body?: string | Buffer;
     signal?: AbortSignal;
   },
 ) => Promise<DshHttpResponse>;
@@ -160,7 +168,7 @@ export function defaultHttpRequester(
   options: {
     method: 'GET' | 'POST';
     headers?: Record<string, string>;
-    body?: string;
+    body?: string | Buffer;
     signal?: AbortSignal;
   },
 ): Promise<DshHttpResponse> {
@@ -243,7 +251,15 @@ export interface DshSessionPromptImagePart {
   data: string;
 }
 
-export type DshPromptPart = DshSessionPromptContentPart | DshSessionPromptImagePart;
+export interface DshSessionPromptFileReceiptPart {
+  type: 'file';
+  receiptId: string;
+}
+
+export type DshPromptPart =
+  | DshSessionPromptContentPart
+  | DshSessionPromptImagePart
+  | DshSessionPromptFileReceiptPart;
 
 export interface DshSessionPromptParams {
   sessionId: string;
@@ -671,6 +687,73 @@ export class DshTypertClient extends EventEmitter {
     return post(await this.getPeerCookie());
   }
 
+  private async postBinaryWithPeer(
+    route: string,
+    body: Buffer,
+    signal?: AbortSignal,
+  ): Promise<DshHttpResponse> {
+    const post = (cookie: string) => this.requester(`${this.origin}${route}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/octet-stream',
+        'content-length': String(body.byteLength),
+        accept: 'application/json',
+        cookie,
+      },
+      body,
+      signal,
+    });
+    const cookie = await this.getPeerCookie();
+    const response = await post(cookie);
+    if (response.status !== 401) return response;
+    if (this.cookieHeader === cookie) {
+      this.cookieHeader = '';
+      if (this.socket?.readyState === 1) this.socket.close(1000, 'renewing DSH peer');
+    }
+    signal?.throwIfAborted();
+    return post(await this.getPeerCookie());
+  }
+
+  private parseUploadResponse<TValue>(
+    routeLabel: string,
+    res: DshHttpResponse,
+  ): TValue {
+    let parsed: {
+      ok?: boolean;
+      value?: TValue;
+      error?: { code?: string; message?: string; details?: Record<string, unknown> };
+    } | null = null;
+    try {
+      parsed = JSON.parse(res.body);
+    } catch {
+      parsed = null;
+    }
+    if (res.status < 200 || res.status >= 300) {
+      if (parsed?.error?.code || parsed?.error?.message) {
+        throw new DshRemoteError(
+          parsed.error.code ?? `http/${res.status}`,
+          parsed.error.message ?? `DSH upload "${routeLabel}" failed with HTTP ${res.status}`,
+          parsed.error.details ?? {},
+        );
+      }
+      throw new DshRemoteError(
+        `http/${res.status}`,
+        `DSH upload "${routeLabel}" failed with HTTP ${res.status}: ${res.body}`,
+      );
+    }
+    if (!parsed) {
+      throw new DshRemoteError('gateway/invalid-json', `DSH upload "${routeLabel}" returned non-JSON body`);
+    }
+    if (parsed.ok !== true || parsed.value === undefined) {
+      throw new DshRemoteError(
+        parsed.error?.code ?? 'gateway/error',
+        parsed.error?.message ?? `DSH upload "${routeLabel}" returned an error`,
+        parsed.error?.details ?? {},
+      );
+    }
+    return parsed.value;
+  }
+
   /**
    * Execute a Typert unary RPC against `POST /api/<endpoint>`.
    */
@@ -897,12 +980,83 @@ export class DshTypertClient extends EventEmitter {
     return this.openStream<DshSessionControlFrame>('session/control', {}, signal);
   }
 
-  getModelCatalog(): Promise<{ groups: Array<{ id: string; name: string; models: Array<Record<string, unknown>> }> }> {
+  getModelCatalog(): Promise<{
+    groups: Array<{ id: string; name: string; models: Array<Record<string, unknown>> }>;
+    failures?: Array<{ id: string; name?: string; message?: string }>;
+    routableProviders?: string[];
+  }> {
     return this.call('session/modelCatalog', {});
+  }
+
+  listAgentPresets(): Promise<{
+    presets: Array<{
+      id: string;
+      name?: string;
+      description?: string;
+      order?: number;
+      broken?: string;
+      isDefault: boolean;
+    }>;
+  }> {
+    return this.call('agentPresets/list', {});
   }
 
   listSessions(): Promise<{ items: Array<Record<string, unknown>> }> {
     return this.call('session/list', {});
+  }
+
+  readSessionAttachment(
+    sessionId: string,
+    attachment: Record<string, unknown>,
+  ): Promise<{ attachment?: Record<string, unknown>; data?: string } | null> {
+    return this.call('session/attachment', {
+      request: {
+        sessionId,
+        attachment,
+      },
+    });
+  }
+
+  /**
+   * Streams raw image bytes to DSH `POST /api/session/uploadFileBinary` with
+   * `mediaType` so DSH validates, normalizes, and stores the image in
+   * `DSH_HOME/attachments/v1/` and mints a session-scoped `receiptId`.
+   */
+  async uploadSessionImage(params: {
+    sessionId: string;
+    bytes: Buffer;
+    mediaType: DshImageMediaType;
+    name?: string;
+    signal?: AbortSignal;
+  }): Promise<{ receiptId: string; image: DshImageAttachmentRef }> {
+    const query = new URLSearchParams({
+      sessionId: params.sessionId,
+      mediaType: params.mediaType,
+    });
+    if (params.name) query.set('name', params.name);
+    const route = `${DSH_FILE_UPLOAD_ROUTE_PATH}?${query.toString()}`;
+    const res = await this.postBinaryWithPeer(route, params.bytes, params.signal);
+    return this.parseUploadResponse<{ receiptId: string; image: DshImageAttachmentRef }>('image', res);
+  }
+
+  /**
+   * Streams verbatim file bytes to DSH `POST /api/session/uploadFileBinary`
+   * without `mediaType` so DSH stores the file byte-for-byte in
+   * `DSH_HOME/attachments/v1/files/` and mints a session-scoped `receiptId`.
+   */
+  async uploadSessionFile(params: {
+    sessionId: string;
+    bytes: Buffer;
+    name?: string;
+    signal?: AbortSignal;
+  }): Promise<{ receiptId: string; file: DshFileAttachmentRef }> {
+    const query = new URLSearchParams({
+      sessionId: params.sessionId,
+    });
+    if (params.name) query.set('name', params.name);
+    const route = `${DSH_FILE_UPLOAD_ROUTE_PATH}?${query.toString()}`;
+    const res = await this.postBinaryWithPeer(route, params.bytes, params.signal);
+    return this.parseUploadResponse<{ receiptId: string; file: DshFileAttachmentRef }>('file', res);
   }
 
   // ── Plugin Manager RPCs (HMR-backed live profile management) ───────────────

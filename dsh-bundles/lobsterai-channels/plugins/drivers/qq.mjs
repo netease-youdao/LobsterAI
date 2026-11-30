@@ -1,6 +1,7 @@
-import { BaseChannelDriver, sleepAbortable } from './base-driver.mjs';
+import { BaseChannelDriver, ReplyPhase, sleepAbortable } from './base-driver.mjs';
 import {
   detectImageMime,
+  downloadFileAttachment,
   fetchBinaryWithLimit,
   isAudioAttachment,
   isImageAttachment,
@@ -13,6 +14,13 @@ const MAX_CACHED_MSG_SEQS = 512;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 const MIN_HEARTBEAT_INTERVAL_MS = 5_000;
 const MAX_HEARTBEAT_INTERVAL_MS = 120_000;
+
+function qqTarget(chatId, replyContext) {
+  const target = String(chatId).replace(/^qqbot:/i, '');
+  const group = replyContext?.isGroup ?? /^group:/i.test(target);
+  const peer = target.replace(/^(?:c2c|user|direct|group):/i, '');
+  return `${QQ_API_BASE}/v2/${group ? 'groups' : 'users'}/${encodeURIComponent(peer)}`;
+}
 
 export class QQChannelDriver extends BaseChannelDriver {
   constructor(options) {
@@ -128,6 +136,8 @@ export class QQChannelDriver extends BaseChannelDriver {
         } catch (err) {
           console.warn('[QQChannelDriver] image attachment download failed:', err instanceof Error ? err.message : String(err));
         }
+      } else if (att.url) {
+        attachments.push(await downloadFileAttachment(fileName, () => fetchBinaryWithLimit(att.url, { signal, allowEmpty: true })));
       }
     }
 
@@ -267,12 +277,56 @@ export class QQChannelDriver extends BaseChannelDriver {
     this.ws = null;
   }
 
+  async sendFile({ chatId, file, replyContext }) {
+    const token = await this.getAccessToken();
+    const target = qqTarget(chatId, replyContext);
+    const headers = { authorization: `QQBot ${token}`, 'content-type': 'application/json' };
+    const upload = await fetch(`${target}/files`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ file_type: 4, file_name: file.name, file_data: file.dataBase64, srv_send_msg: false }),
+    });
+    const uploaded = await upload.json();
+    if (!upload.ok || !uploaded.file_info) throw new Error(`QQ file upload failed (${uploaded.code || upload.status}): ${uploaded.message || ''}`);
+    const msgId = replyContext?.msgId;
+    const response = await fetch(`${target}/messages`, {
+      method: 'POST', headers,
+      body: JSON.stringify({
+        msg_type: 7, media: { file_info: uploaded.file_info },
+        ...(msgId ? { msg_id: msgId, msg_seq: this.nextMsgSeq(msgId) } : {}),
+      }),
+    });
+    const result = await response.json();
+    if (!response.ok || result.code) throw new Error(`QQ file delivery failed (${result.code || response.status}): ${result.message || ''}`);
+    return { messageId: String(result.id ?? '') };
+  }
+
+  async replyFeedback({ phase, chatId, replyContext, text, messageId, msgSeq, sequence = 0, previousText }) {
+    const enabled = this.config.streaming === true || this.config.streaming?.mode === 'partial';
+    if (!enabled || replyContext.isGroup !== false || !replyContext.msgId) return {};
+    const final = phase === ReplyPhase.Finish;
+    const rewritten = messageId && previousText && !text.startsWith(previousText);
+    // QQ rejects a rewritten prefix. Keep the existing stream valid and deliver a corrected final reply separately.
+    if (rewritten && !final) return { messageId, acceptedText: previousText };
+    const source = replyContext.msgId;
+    const streamSeq = msgSeq ?? this.nextMsgSeq(source);
+    const token = await this.getAccessToken();
+    const response = await fetch(qqTarget(chatId, replyContext) + '/stream_messages', {
+      method: 'POST', headers: { authorization: 'QQBot ' + token, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        input_mode: 'replace', input_state: final ? 10 : 1,
+        content_type: 'markdown', content_raw: rewritten ? previousText : text, msg_id: source, event_id: source, msg_seq: streamSeq,
+        index: sequence, ...(messageId && { stream_msg_id: messageId }),
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const result = await response.json();
+    if (!response.ok || result.code || (!messageId && !result.id)) throw new Error('QQ stream rejected: ' + (result.code || response.status));
+    return rewritten ? {} : { messageId: messageId || result.id, msgSeq: streamSeq };
+  }
+
   async sendMessage({ chatId, text, replyContext }) {
     const token = await this.getAccessToken();
-    const isGroup = Boolean(replyContext?.isGroup);
-    const endpoint = isGroup
-      ? `${QQ_API_BASE}/v2/groups/${encodeURIComponent(chatId)}/messages`
-      : `${QQ_API_BASE}/v2/users/${encodeURIComponent(chatId)}/messages`;
+    const endpoint = `${qqTarget(chatId, replyContext)}/messages`;
     const msgId = replyContext?.msgId ? String(replyContext.msgId) : '';
     const content = String(text || '');
     const res = await fetch(endpoint, {
