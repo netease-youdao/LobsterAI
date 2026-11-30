@@ -12,12 +12,15 @@ import {
   DshChannelState,
   RetainedImPlatform,
 } from '../../shared/dshEngine/hostConstants';
+import { DEFAULT_IM_INSTANCE_ID } from '../../shared/im/agentBinding';
 import {
+  legacyWeixinAccountId,
   WEIXIN_DEFAULT_BASE_URL,
   WEIXIN_QR_ACTIVATION_TIMEOUT_MS,
   weixinCredentialErrorKey,
   WeixinQrLoginTimeout,
   WeixinQrPollStatus,
+  withWeixinLogin,
 } from '../../shared/im/weixin';
 import type { CoworkStore } from '../coworkStore';
 import { t } from '../i18n';
@@ -505,7 +508,8 @@ export class IMGatewayManager extends EventEmitter {
       const wecomSnapshots = new Map(statuses.filter(item => item.platform === RetainedImPlatform.WeCom)
         .map(item => [item.instanceId, item]));
       const status = this.getStatus(wecomSnapshots);
-      const weixinSnapshot = statuses.find(item => item.platform === RetainedImPlatform.Weixin);
+      const weixinStatuses = statuses.filter(item => item.platform === RetainedImPlatform.Weixin);
+      const weixinSnapshot = weixinStatuses.find(item => item.instanceId === DEFAULT_IM_INSTANCE_ID) ?? weixinStatuses[0];
       if (!weixinSnapshot) return status;
 
       const localEnabled = this.getConfig().weixin?.enabled === true;
@@ -515,11 +519,11 @@ export class IMGatewayManager extends EventEmitter {
       status.weixin = {
         ...status.weixin,
         accountId,
-        connected: Boolean(localEnabled && weixinSnapshot.state === DshChannelState.Connected),
+        connected: localEnabled && weixinStatuses.some(item => item.state === DshChannelState.Connected),
         startedAt: readNumber(weixinSnapshot.startedAt),
         lastError: localEnabled ? readString(weixinSnapshot.error) : null,
-        lastInboundAt: readNumber(weixinSnapshot.lastInboundAt),
-        lastOutboundAt: readNumber(weixinSnapshot.lastOutboundAt),
+        lastInboundAt: Math.max(...weixinStatuses.map(item => readNumber(item.lastInboundAt) ?? 0)) || null,
+        lastOutboundAt: Math.max(...weixinStatuses.map(item => readNumber(item.lastOutboundAt) ?? 0)) || null,
       };
       return status;
     } catch (error) {
@@ -1552,10 +1556,11 @@ export class IMGatewayManager extends EventEmitter {
         throw new Error(t('imWeixinGatewayUnavailable'));
       }
 
-      const existingToken = this.getConfig().weixin?.botToken?.trim();
+      const config = this.getConfig().weixin;
+      const localTokenList = [config, ...(config.accounts ?? [])].map(account => account.botToken?.trim()).filter((token): token is string => Boolean(token));
       const qr = await channelsBridge.weixinQrStart({
         baseUrl: WEIXIN_DEFAULT_BASE_URL,
-        localTokenList: existingToken ? [existingToken] : [],
+        localTokenList,
       });
 
       if (attemptSeq !== this.weixinQrAttemptSeq) {
@@ -1668,9 +1673,10 @@ export class IMGatewayManager extends EventEmitter {
 
             assertCurrent();
             const currentWeixin = this.getConfig().weixin;
-            const nextBaseUrl =
-              readString(statusResp.baseurl) ?? currentWeixin.baseUrl ?? WEIXIN_DEFAULT_BASE_URL;
-            const nextUserId = readString(statusResp.ilink_user_id) ?? currentWeixin.userId;
+            const existing = [currentWeixin, ...(currentWeixin.accounts ?? [])].find(account =>
+              legacyWeixinAccountId(account.accountId) === legacyWeixinAccountId(accountId));
+            const nextBaseUrl = readString(statusResp.baseurl) ?? existing?.baseUrl ?? session.currentBaseUrl;
+            const nextUserId = readString(statusResp.ilink_user_id) ?? existing?.userId;
             const currentAllowFrom = Array.isArray(currentWeixin.allowFrom)
               ? currentWeixin.allowFrom
               : [];
@@ -1682,15 +1688,12 @@ export class IMGatewayManager extends EventEmitter {
                 ? [...currentAllowFrom, nextUserId]
                 : currentAllowFrom;
 
+            const updated = withWeixinLogin(currentWeixin, { accountId, botToken, baseUrl: nextBaseUrl, userId: nextUserId });
             this.setConfig({
               weixin: {
-                ...currentWeixin,
+                ...updated,
                 enabled: true,
-                accountId,
-                botToken,
-                baseUrl: nextBaseUrl,
-                ...(nextUserId ? { userId: nextUserId } : {}),
-                allowFrom: nextAllowFrom,
+                allowFrom: updated.accountId === accountId ? nextAllowFrom : currentAllowFrom,
               },
             }, { syncGateway: false });
 

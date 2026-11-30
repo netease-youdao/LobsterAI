@@ -289,3 +289,23 @@ export function isImageAttachment(contentType, fileName) {
   }
   return IMAGE_EXT_RE.test(String(fileName || ''));
 }
+
+/** Materialize files using the same bounded download as voice and image messages. */
+export async function downloadFileAttachment(name, download) {
+  try {
+    const { buffer, contentType } = await download();
+    const image = isImageAttachment(contentType, name);
+    const mimeType = image ? detectImageMime(buffer, contentType).mimeType
+      : (contentType || 'application/octet-stream').split(';')[0];
+    return {
+      kind: image ? 'image' : 'file',
+      name: name || 'attachment',
+      mimeType,
+      sizeBytes: buffer.byteLength,
+      dataBase64: buffer.toString('base64'),
+    };
+  } catch (error) {
+    console.warn('[ChannelMedia] File download failed:', error instanceof Error ? error.message : String(error));
+    return { kind: 'file', name: name || 'attachment', error: true };
+  }
+}

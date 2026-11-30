@@ -90,6 +90,7 @@ describe('dshChannelsBridge', () => {
 
     await bridge.sendProactiveMessage({
       platform: 'openclaw-weixin',
+      instanceId: 'Home@im.bot',
       chatId: 'user@im.wechat',
       text: 'hello',
     });
@@ -99,6 +100,7 @@ describe('dshChannelsBridge', () => {
       text: 'hi',
     });
     await bridge.sendProactiveMessage({ platform: 'moltbot-popo', chatId: 'user:qa', text: 'hello' });
+    expect(sentPayloads[0]).toMatchObject({ instanceId: 'home-im-bot' });
     expect(sentPayloads.map((p) => p.platform)).toEqual(['weixin', 'dingtalk', 'popo']);
 
     const legacyTarget = 'chat:oc_Group#__feishu_reply_to=om_Root&__feishu_thread_id=omt_Topic';

@@ -4,6 +4,7 @@ import { DirectRecipientStore } from './direct-recipient-store.mjs';
 import {
   createTimeoutSignal,
   detectImageMime,
+  downloadFileAttachment,
   fetchBinaryWithLimit,
   isImageAttachment,
 } from './media-utils.mjs';
@@ -171,7 +172,7 @@ export class DingTalkChannelDriver extends BaseChannelDriver {
       }
     };
 
-    const downloadQuotedImages = async (container, baseLabel) => {
+    const downloadQuotedAttachments = async (container, baseLabel) => {
       const replied = container?.isReplyMsg ? container.repliedMsg : null;
       if (!replied) return false;
       const repliedContent = resolveContentObject(replied.content);
@@ -185,8 +186,10 @@ export class DingTalkChannelDriver extends BaseChannelDriver {
       } else if (replied.msgType === 'file') {
         const fileName = String(repliedContent?.fileName || '').trim();
         const code = String(repliedContent?.downloadCode || '').trim();
-        if (code && isImageAttachment('', fileName)) {
-          downloaded = await downloadImageRef('', code, baseLabel, fileName);
+        if (code) {
+          const file = await downloadFileAttachment(fileName, () => this.downloadByCode(code, signal));
+          attachments.push(file);
+          downloaded = file.kind === 'image';
         }
       } else if (replied.msgType === 'richText') {
         const richList = Array.isArray(repliedContent?.richText) ? repliedContent.richText : [];
@@ -222,13 +225,14 @@ export class DingTalkChannelDriver extends BaseChannelDriver {
     switch (msgtype) {
       case 'text': {
         const rawText = String(payload?.text?.content || '').trim();
-        const quotedImageDownloaded = await downloadQuotedImages(payload?.text, payload?.msgId || Date.now());
-        const quoted = extractQuotedMsgText(payload?.text, 3, {
+        const quote = payload?.text?.isReplyMsg ? payload.text : content;
+        const quotedImageDownloaded = await downloadQuotedAttachments(quote, payload?.msgId || Date.now());
+        const quoted = extractQuotedMsgText(quote, 3, {
           suppressImagePlaceholder: quotedImageDownloaded,
         });
         text = quoted ? (rawText ? `${quoted}\n${rawText}` : quoted) : rawText;
 
-        const replied = payload?.text?.repliedMsg;
+        const replied = quote?.repliedMsg;
         const repliedContent = resolveContentObject(replied?.content);
         if (replied?.msgType === 'audio' && !text && repliedContent?.downloadCode) {
           await downloadVoiceCode(repliedContent.downloadCode);
@@ -263,11 +267,11 @@ export class DingTalkChannelDriver extends BaseChannelDriver {
         break;
       }
       case 'file': {
-        const fileName = String(content?.fileName || '').trim();
-        const downloadCode = String(content?.downloadCode || '').trim();
-        if (downloadCode && isImageAttachment('', fileName)) {
-          await downloadImageRef('', downloadCode, payload?.msgId || Date.now(), fileName);
-        }
+        const fileName = String(content?.fileName || payload?.file?.fileName || '').trim();
+        const downloadCode = String(content?.downloadCode || payload?.file?.downloadCode || '').trim();
+        attachments.push(downloadCode
+          ? await downloadFileAttachment(fileName, () => this.downloadByCode(downloadCode, signal))
+          : { kind: 'file', name: fileName || 'attachment', error: true });
         break;
       }
       case 'richText': {
@@ -284,14 +288,16 @@ export class DingTalkChannelDriver extends BaseChannelDriver {
           }
           const picUrl = String(item.pictureUrl || '').trim();
           const code = String(item.downloadCode || item.pictureDownloadCode || '').trim();
-          if (picUrl || (code && (!item.type || item.type === 'picture' || item.msgType === 'picture'))) {
+          if (code && (item.type === 'file' || item.msgType === 'file')) {
+            attachments.push(await downloadFileAttachment(item.fileName, () => this.downloadByCode(code, signal)));
+          } else if (picUrl || (code && (!item.type || item.type === 'picture' || item.msgType === 'picture'))) {
             imgIdx += 1;
             await downloadImageRef(picUrl, code, `${payload?.msgId || Date.now()}-${imgIdx}`);
           } else if (item.downloadCode && item.type === 'audio') {
             await downloadVoiceCode(item.downloadCode);
           }
         }
-        const quotedImageDownloaded = await downloadQuotedImages(content, payload?.msgId || Date.now());
+        const quotedImageDownloaded = await downloadQuotedAttachments(content, payload?.msgId || Date.now());
         const quoted = extractQuotedMsgText(content, 3, {
           suppressImagePlaceholder: quotedImageDownloaded,
         });

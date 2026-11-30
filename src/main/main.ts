@@ -180,6 +180,8 @@ import {
   HtmlShareStatus,
   type HtmlShareStatus as HtmlShareStatusValue,
 } from '../shared/htmlShare/constants';
+import { DEFAULT_IM_INSTANCE_ID } from '../shared/im/agentBinding';
+import { legacyWeixinAccountId } from '../shared/im/weixin';
 import { imageEditMessageMetadata } from '../shared/imageEditing/messageSnapshot';
 import { ImageEditingIpc, type ImageEditRequest } from '../shared/imageEditing/types';
 import type {
@@ -3934,8 +3936,13 @@ const getIMGatewayManager = () => {
       imStore: imGatewayManager.getIMStore(),
       runtime,
       sendReply: (params) => getDshBootstrap().channelsBridge.sendProactiveMessage(params),
+      feishuFeedback: (request) => getDshBootstrap().channelsBridge.feishuReplyFeedback(request),
       getDefaultCwd: (agentId?: string) => resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
-      getWeixinOwnerUserId: () => imGatewayManager?.getConfig().weixin.userId,
+      getWeixinOwnerUserId: (instanceId) => {
+        const weixin = imGatewayManager?.getConfig().weixin;
+        return instanceId === DEFAULT_IM_INSTANCE_ID ? weixin?.userId
+          : weixin?.accounts?.find(account => legacyWeixinAccountId(account.accountId) === instanceId)?.userId;
+      },
       notifySessionsChanged: (sessionId: string) => {
         BrowserWindow.getAllWindows().forEach(win => {
           if (!win.isDestroyed()) {

@@ -144,3 +144,17 @@ test('restores the selected Weixin bot’s case-sensitive recipient and context 
   expect(sent[2]).toMatchObject({ to_user_id: 'mixed@im.wechat' });
   expect(sent[2]).not.toHaveProperty('context_token');
 });
+
+test('keeps scheduled Weixin account names routable when a second login is active', async () => {
+  const registryPath = '../dsh-bundles/lobsterai-channels/plugins/channel-registry.mjs';
+  const { resolveChannelInstanceEntry } = await import(registryPath);
+  const options = buildDshImChannelInstances({ imConfig: { weixin: {
+    enabled: true, accountId: 'home@im.bot', botToken: 'home', userId: 'owner-A', allowFrom: ['owner-A'],
+    accounts: [{ accountId: 'work-im-bot', botToken: 'work', userId: 'owner-B' }],
+  } } });
+  const instances = new Map(options.map(option => ['weixin:' + option.instanceId, { driver: { config: option.config } }]));
+  expect(resolveChannelInstanceEntry(instances, 'weixin', 'home-im-bot')).toBe(instances.get('weixin:default'));
+  expect(resolveChannelInstanceEntry(instances, 'weixin', 'work-im-bot')).toBe(instances.get('weixin:work-im-bot'));
+  expect(options[1].config).toMatchObject({ botToken: 'work', allowFrom: ['owner-B'] });
+  expect(options.every(option => !('accounts' in option.config))).toBe(true);
+});
