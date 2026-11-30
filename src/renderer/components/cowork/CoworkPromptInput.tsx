@@ -240,10 +240,6 @@ import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
 import { buildSelectedSkillRoutingPrompt } from './selectedSkillRoutingPrompt';
 import SelectedTextSnippetBadge from './SelectedTextSnippetBadge';
 import { matchesSendShortcut } from './sendShortcut';
-import {
-  resolveReadOnlyFooterLayout,
-  type SessionTelemetryDensity,
-} from './sessionTelemetry';
 import { buildPlanModeSystemPrompt } from './skillSystemPrompt';
 import { usePersistAgentModelSelection } from './usePersistAgentModelSelection';
 import { useCoworkVoiceInput } from './voiceInput/useCoworkVoiceInput';
@@ -403,7 +399,6 @@ const ContextLabelMaxLength = {
   DefaultFolder: 30,
 } as const;
 
-const READ_ONLY_CONTEXT_COMPACT_WIDTH = 168;
 const LARGE_TOOLBAR_COMPACT_WIDTH = 520;
 const LARGE_TOOLBAR_COMPACT_WITH_MEDIA_PILL_WIDTH = 600;
 type GoalInputMode = 'start' | 'set';
@@ -500,8 +495,6 @@ interface CoworkPromptInputProps {
   onDshAgentPresetChange?: (presetId: string) => void;
   showReadOnlyContext?: boolean;
   readOnlyContextTrailingText?: string;
-  renderReadOnlyContextEnd?: (density: SessionTelemetryDensity) => React.ReactNode;
-  contextAgentId?: string;
   onManageSkills?: () => void;
   onManageKits?: () => void;
   sessionId?: string;
@@ -556,8 +549,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       onDshAgentPresetChange,
       showReadOnlyContext = false,
       readOnlyContextTrailingText,
-      renderReadOnlyContextEnd,
-      contextAgentId,
       onManageSkills,
       onManageKits,
       sessionId,
@@ -678,8 +669,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       nextModelName: string;
     } | null>(null);
     const [showAgentMenu, setShowAgentMenu] = useState(false);
-    const [isReadOnlyContextCompact, setIsReadOnlyContextCompact] = useState(false);
-    const [readOnlyFooterWidth, setReadOnlyFooterWidth] = useState(0);
     const [mentionPickerOpen, setMentionPickerOpen] = useState(false);
     const [mentionFilter, setMentionFilter] = useState('');
     const [mentionCursorPos, setMentionCursorPos] = useState(0);
@@ -714,8 +703,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const agentButtonRef = useRef<HTMLButtonElement>(null);
     const mediaOverridePillRef = useRef<HTMLDivElement>(null);
     const agentPresetPillRef = useRef<HTMLDivElement>(null);
-    const readOnlyContextRowRef = useRef<HTMLDivElement>(null);
-    const readOnlyContextGroupRef = useRef<HTMLDivElement>(null);
     const largeToolbarRef = useRef<HTMLDivElement>(null);
     const dragDepthRef = useRef(0);
     const warningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1225,37 +1212,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       setShowFolderRequiredWarning(false);
     }
   }, [workingDirectory]);
-
-  useEffect(() => {
-    if (!isLarge || !showReadOnlyContext || useHomeContextLayout) {
-      setIsReadOnlyContextCompact(false);
-      setReadOnlyFooterWidth(0);
-      return;
-    }
-
-    const groupElement = readOnlyContextGroupRef.current;
-    const rowElement = readOnlyContextRowRef.current;
-    if (!groupElement && !rowElement) return;
-
-    const updateCompactState = () => {
-      if (groupElement) {
-        const nextCompact = groupElement.getBoundingClientRect().width < READ_ONLY_CONTEXT_COMPACT_WIDTH;
-        setIsReadOnlyContextCompact(current => (current === nextCompact ? current : nextCompact));
-      }
-      if (rowElement) {
-        const nextWidth = Math.round(rowElement.getBoundingClientRect().width);
-        setReadOnlyFooterWidth(current => (current === nextWidth ? current : nextWidth));
-      }
-    };
-
-    updateCompactState();
-    if (typeof ResizeObserver === 'undefined') return;
-
-    const resizeObserver = new ResizeObserver(updateCompactState);
-    if (groupElement) resizeObserver.observe(groupElement);
-    if (rowElement) resizeObserver.observe(rowElement);
-    return () => resizeObserver.disconnect();
-  }, [isLarge, showReadOnlyContext, useHomeContextLayout]);
 
   const customMediaModelBadge = useMemo(() => (
     resolveCustomMediaModelBadge(
@@ -2430,8 +2386,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     return truncateDisplayText(folderName, maxLength);
   };
 
-  const hasWorkingDirectory = workingDirectory.trim().length > 0;
-
   const handleFolderSelect = (path: string) => {
     reportPromptControl('working_directory_selected', {
       source: showReadOnlyContext ? 'conversation_context' : 'home_context',
@@ -2441,23 +2395,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       onWorkingDirectoryChange(path);
     }
   };
-
-  const handleOpenWorkingDirectory = useCallback(async () => {
-    const path = workingDirectory.trim();
-    if (!path) return;
-    reportPromptControl('working_directory_open', {
-      source: 'read_only_context',
-    });
-
-    try {
-      const result = await window.electron.shell.openPath(path);
-      if (!result?.success) {
-        console.error('[CoworkPromptInput] failed to open folder:', result?.error);
-      }
-    } catch (error) {
-      console.error('[CoworkPromptInput] failed to open folder:', error);
-    }
-  }, [reportPromptControl, workingDirectory]);
 
   const surfaceAttachmentIntakeErrors = useCallback((errors: readonly AttachmentIntakeError[]) => {
     for (const err of errors) {
@@ -3088,16 +3025,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     : [currentAgentForDisplay, ...enabledAgentOptions];
   const currentAgentName = getAgentDisplayName(currentAgentForDisplay);
   const homeContextAgentName = truncateDisplayText(currentAgentName, ContextLabelMaxLength.Agent);
-  const readOnlyContextAgentId = contextAgentId?.trim() || currentAgentId;
-  const readOnlyContextAgent = agents.find((agent) => agent.id === readOnlyContextAgentId);
-  const readOnlyContextAgentForDisplay: AgentPickerOption = readOnlyContextAgent ?? {
-    id: readOnlyContextAgentId,
-    name: readOnlyContextAgentId,
-    icon: '',
-    enabled: true,
-  };
-  const readOnlyContextAgentName = getAgentDisplayName(readOnlyContextAgentForDisplay);
-  const readOnlyContextAgentLabel = truncateDisplayText(readOnlyContextAgentName, ContextLabelMaxLength.Agent);
   const useLargeToolbarCompactLayout = isLargeToolbarCompact && !narrow;
   const largeToolbarGapClass = useLargeToolbarCompactLayout ? 'gap-1.5' : narrow ? 'gap-2' : 'gap-3';
   const largeToolbarControlGapClass = useLargeToolbarCompactLayout || narrow ? 'gap-1' : 'gap-2';
@@ -3985,75 +3912,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     );
   };
 
-  const hasReadOnlyContextEnd = Boolean(renderReadOnlyContextEnd);
-  const readOnlyFooterLayout = resolveReadOnlyFooterLayout(
-    readOnlyFooterWidth,
-    hasReadOnlyContextEnd,
-  );
-  const showReadOnlyLeftCompact = isReadOnlyContextCompact || readOnlyFooterLayout.compactLeftContext;
-
-  const readOnlyContextRow = isLarge && showReadOnlyContext && !useHomeContextLayout ? (
+  const readOnlyContextRow = isLarge && showReadOnlyContext && !useHomeContextLayout && readOnlyContextTrailingText ? (
     <div
-      ref={readOnlyContextRowRef}
-      className={readOnlyFooterLayout.useGrid
-        ? 'mt-1 grid min-h-6 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 px-4'
-        : 'mt-1 flex min-h-6 items-center justify-between gap-2 px-4'}
+      data-session-footer-row="true"
+      className="mt-1.5 flex min-h-4 items-center justify-center px-4"
     >
-      <div
-        ref={readOnlyContextGroupRef}
-        className={`flex items-center gap-1 ${
-          !readOnlyFooterLayout.useGrid && showReadOnlyLeftCompact ? 'shrink-0' : 'min-w-0'
-        }`}
-      >
-        <button
-          type="button"
-          onClick={handleOpenWorkingDirectory}
-          disabled={!hasWorkingDirectory}
-          className={`flex h-6 items-center rounded-md text-[13px] text-secondary transition-colors ${
-            hasWorkingDirectory ? 'hover:bg-background/80 hover:text-foreground' : 'cursor-default'
-          } ${
-            showReadOnlyLeftCompact
-              ? 'w-6 flex-none justify-center'
-              : 'min-w-0 max-w-[260px] shrink gap-1.5 px-2'
-          }`}
-          title={workingDirectory || i18nService.t('noFolderSelected')}
-          aria-label={i18nService.t('coworkOpenFolder')}
-        >
-          <WorkingDirectoryIcon className="h-4 w-4 shrink-0" />
-          {!showReadOnlyLeftCompact && (
-            <span className="min-w-0 truncate">
-              {truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
-            </span>
-          )}
-        </button>
-        <div
-          className={`flex h-6 items-center rounded-md text-[13px] text-secondary ${
-            showReadOnlyLeftCompact
-              ? 'w-6 flex-none justify-center'
-              : 'min-w-0 max-w-[220px] shrink gap-1.5 px-2'
-          }`}
-          title={`${i18nService.t('coworkCurrentAgent')}: ${readOnlyContextAgentName}`}
-        >
-          <AgentContextAvatar agent={readOnlyContextAgentForDisplay} />
-          {!showReadOnlyLeftCompact && (
-            <span className="min-w-0 truncate">{readOnlyContextAgentLabel}</span>
-          )}
-        </div>
-      </div>
-      {readOnlyContextTrailingText && readOnlyFooterLayout.showDisclaimer ? (
-        <span className="pointer-events-none min-w-0 max-w-full select-none truncate text-center text-[11px] leading-4 text-muted opacity-85">
-          {readOnlyContextTrailingText}
-        </span>
-      ) : readOnlyFooterLayout.useGrid ? (
-        <div aria-hidden="true" />
-      ) : null}
-      {renderReadOnlyContextEnd ? (
-        <div className="flex min-w-0 shrink-0 items-center justify-end">
-          {renderReadOnlyContextEnd(readOnlyFooterLayout.telemetryDensity)}
-        </div>
-      ) : readOnlyFooterLayout.useGrid ? (
-        <div aria-hidden="true" />
-      ) : null}
+      <span className="pointer-events-none select-none truncate text-center text-[11px] leading-4 text-muted opacity-85">
+        {readOnlyContextTrailingText}
+      </span>
     </div>
   ) : null;
 
@@ -4490,7 +4356,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                   {voiceRecordingUiState.showLargeInputControls && customMediaModelPill}
                 </div>
                 <div className={`flex min-w-0 items-center ${largeToolbarControlGapClass}`}>
-                  {contextUsageControl && <div className="shrink-0">{contextUsageControl}</div>}
+                  {voiceRecordingUiState.showLargeModelSelector && contextUsageControl && (
+                    <div className="shrink-0">{contextUsageControl}</div>
+                  )}
                   {voiceRecordingUiState.showLargeModelSelector && largeModelSelector}
                   {largeVoiceInputButton}
                   {largeSendButton}

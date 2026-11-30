@@ -18,6 +18,10 @@ import {
   resolveFixedPopoverPlacement,
   resolvePopoverBoundaryBounds,
 } from './popoverPlacement';
+import {
+  buildSessionTelemetryViewModel,
+  formatExactTokenCount,
+} from './sessionTelemetry';
 
 export const ContextUsageIndicatorVariant = {
   Icon: 'icon',
@@ -44,7 +48,9 @@ const RADIUS = 7;
 const CIRCUMFERENCE = 2 * Math.PI * RADIUS;
 const POPOVER_DESIRED_WIDTH = 268;
 const POPOVER_ESTIMATED_HEIGHT = 224;
+const POPOVER_ESTIMATED_HEIGHT_WITH_TELEMETRY = 296;
 const POPOVER_GAP_PX = 8;
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 const SEGMENT_BAR_CLASS: Record<ContextBarSegmentKind, string> = {
   [ContextBarSegmentKind.System]: 'bg-sky-500 dark:bg-sky-400',
@@ -96,6 +102,8 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
   showTooltip = true,
 }) => {
   const viewModel = useMemo(() => buildContextUsagePopoverViewModel(usage), [usage]);
+  const telemetryViewModel = useMemo(() => buildSessionTelemetryViewModel(usage), [usage]);
+  const hasPerformanceMetrics = Boolean(telemetryViewModel.speed || telemetryViewModel.cacheHit);
   const [open, setOpen] = useState(false);
   const [placement, setPlacement] = useState<FixedPopoverPlacement | null>(null);
   const [cleanupScan, setCleanupScan] = useState<ContextCleanupScanResult | null>(null);
@@ -144,14 +152,16 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
       viewportWidth: window.innerWidth,
       viewportHeight: window.innerHeight,
       desiredWidth: POPOVER_DESIRED_WIDTH,
-      estimatedHeight: POPOVER_ESTIMATED_HEIGHT,
+      estimatedHeight: hasPerformanceMetrics
+        ? POPOVER_ESTIMATED_HEIGHT_WITH_TELEMETRY
+        : POPOVER_ESTIMATED_HEIGHT,
       gap: POPOVER_GAP_PX,
       boundary,
       preferredAlign: 'right',
     }));
-  }, []);
+  }, [hasPerformanceMetrics]);
 
-  useLayoutEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     if (!open || !viewModel) {
       setPlacement(null);
       return undefined;
@@ -283,12 +293,12 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
         aria-haspopup={canOpenPopover ? 'dialog' : undefined}
         aria-expanded={canOpenPopover ? open : undefined}
         className={isInline
-          ? `relative inline-flex h-6 flex-shrink-0 items-center gap-1.5 rounded-md px-1.5 text-[12px] leading-4 whitespace-nowrap transition-colors ${
+          ? `relative inline-flex h-7 flex-shrink-0 items-center gap-1.5 rounded-lg px-2 text-[12px] leading-4 whitespace-nowrap transition-colors ${
               !canOpenPopover
                 ? 'cursor-default text-secondary/70'
                 : open
-                  ? 'bg-background/80 text-foreground'
-                  : 'text-secondary hover:bg-background/80 hover:text-foreground'
+                  ? 'bg-surface-raised text-foreground'
+                  : 'text-secondary hover:bg-surface-raised hover:text-foreground'
             }`
           : `relative flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg transition-colors ${
               !canOpenPopover
@@ -391,6 +401,35 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
                 </div>
               ))}
             </dl>
+          )}
+
+          {hasPerformanceMetrics && (
+            <div className="mt-3 border-t border-border pt-2.5">
+              <dl className="space-y-1.5 text-xs">
+                {telemetryViewModel.speed && (
+                  <div className="flex items-center justify-between gap-3">
+                    <dt className="text-secondary">{i18nService.t('coworkSessionSpeedDecodeRate')}</dt>
+                    <dd className="font-medium text-foreground tabular-nums">
+                      {i18nService.t('coworkSessionSpeed').replace('{tps}', telemetryViewModel.speed.formattedValue)}
+                    </dd>
+                  </div>
+                )}
+                {telemetryViewModel.cacheHit && (
+                  <div className="flex items-center justify-between gap-3">
+                    <dt className="text-secondary">{i18nService.t('coworkSessionCacheHitRateLabel')}</dt>
+                    <dd
+                      className="font-medium text-foreground tabular-nums"
+                      title={i18nService.t('coworkSessionTokenCount').replace(
+                        '{count}',
+                        formatExactTokenCount(telemetryViewModel.cacheHit.totalTokens),
+                      )}
+                    >
+                      {`${telemetryViewModel.cacheHit.detailPercentText}%`}
+                    </dd>
+                  </div>
+                )}
+              </dl>
+            </div>
           )}
 
           {cleanupScan?.shouldPromptInPopover && recommendedCleanupCount > 0 && (

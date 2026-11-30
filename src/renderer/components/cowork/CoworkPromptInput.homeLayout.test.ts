@@ -18,9 +18,8 @@ import coworkReducer from '../../store/slices/coworkSlice';
 import { type Model, ServerModelLoadStatus } from '../../store/slices/modelSlice';
 import type { Agent } from '../../types/agent';
 import { type CoworkContextUsage, type CoworkSession, CoworkSessionStatusValue } from '../../types/cowork';
+import ContextUsageIndicator, { ContextUsageIndicatorVariant } from './ContextUsageIndicator';
 import CoworkPromptInput from './CoworkPromptInput';
-import type { SessionTelemetryDensity } from './sessionTelemetry';
-import SessionTelemetryBar from './SessionTelemetryBar';
 
 vi.hoisted(() => {
   vi.stubGlobal('navigator', { platform: 'MacIntel' });
@@ -105,7 +104,7 @@ function renderPrompt(options: {
   showAgentSelector?: boolean;
   showReadOnlyContext?: boolean;
   readOnlyContextTrailingText?: string;
-  renderReadOnlyContextEnd?: (density: SessionTelemetryDensity) => React.ReactNode;
+  contextUsageControl?: React.ReactNode;
   narrow?: boolean;
   mediaSelection?: MediaSelection;
 } = {}) {
@@ -163,7 +162,7 @@ function renderPrompt(options: {
         showAgentSelector: options.showAgentSelector ?? !options.session,
         showReadOnlyContext: options.showReadOnlyContext ?? Boolean(options.session),
         readOnlyContextTrailingText: options.readOnlyContextTrailingText,
-        renderReadOnlyContextEnd: options.renderReadOnlyContextEnd,
+        contextUsageControl: options.contextUsageControl,
         narrow: options.narrow ?? false,
         onSubmit: vi.fn(),
       }),
@@ -258,17 +257,23 @@ describe('CoworkPromptInput unified top-cap home layout', () => {
     expect(html).not.toContain('data-custom-media-pill');
   });
 
-  test('renders active-session read-only footer row compactly with a smaller disclaimer font size', () => {
+  test('renders centered disclaimer below the active-session composer without folder, agent, or telemetry bar', () => {
     const disclaimer = i18nService.t('aiGeneratedDisclaimer');
     const html = renderPrompt({
       session: activeSession,
       readOnlyContextTrailingText: disclaimer,
     });
-    expect(html).toContain('mt-1 grid min-h-6');
-    expect(html).toContain(`text-[11px] leading-4 text-muted opacity-85">${disclaimer}</span>`);
+    const footerStart = html.indexOf('data-session-footer-row="true"');
+    expect(footerStart).toBeGreaterThan(-1);
+    const footerHtml = html.slice(footerStart);
+    expect(footerHtml).toContain('mt-1.5 flex min-h-4 items-center justify-center px-4');
+    expect(footerHtml).toContain(`text-[11px] leading-4 text-muted opacity-85">${disclaimer}</span>`);
+    expect(footerHtml).not.toContain('ai-toolbox');
+    expect(footerHtml).not.toContain('网站开发');
+    expect(footerHtml).not.toContain('data-session-telemetry-bar="true"');
   });
 
-  test('renders speed, cache hit, and context occupancy in the right slot of the read-only footer row', () => {
+  test('renders inline context occupancy pill inside the composer toolbar alongside the centered footer disclaimer', () => {
     const disclaimer = i18nService.t('aiGeneratedDisclaimer');
     const usage: CoworkContextUsage = {
       sessionId: activeSession.id,
@@ -297,16 +302,21 @@ describe('CoworkPromptInput unified top-cap home layout', () => {
     const html = renderPrompt({
       session: activeSession,
       readOnlyContextTrailingText: disclaimer,
-      renderReadOnlyContextEnd: (density) => React.createElement(SessionTelemetryBar, {
+      contextUsageControl: React.createElement(ContextUsageIndicator, {
         sessionId: activeSession.id,
         usage,
-        density,
+        variant: ContextUsageIndicatorVariant.Inline,
       }),
     });
-    expect(html).toContain('data-session-telemetry-bar="true"');
-    expect(html).toContain('241 tok/s');
-    expect(html).toContain('缓存命中 98%');
-    expect(html).toContain('12%');
-    expect(html).toContain(disclaimer);
+    const footerStart = html.indexOf('data-session-footer-row="true"');
+    expect(footerStart).toBeGreaterThan(-1);
+    const composerHtml = html.slice(0, footerStart);
+    const footerHtml = html.slice(footerStart);
+    expect(composerHtml).toContain('12%');
+    expect(footerHtml).toContain(disclaimer);
+    expect(footerHtml).not.toContain('12%');
+    expect(footerHtml).not.toContain('241 tok/s');
+    expect(footerHtml).not.toContain('ai-toolbox');
+    expect(footerHtml).not.toContain('网站开发');
   });
 });
