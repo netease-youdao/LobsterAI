@@ -160,12 +160,12 @@ import { CompanionAnalyticsSource } from '../shared/desktopCompanion/analytics';
 import { getCompanionTaskPreview } from '../shared/desktopCompanion/results';
 import { DialogIpc } from '../shared/dialog/constants';
 import {
-  DSH_APPROVAL_REQUEST_ID_PREFIX,
   DSH_ECOSYSTEM_PARTITION,
   DSH_POPO_PAIRING_EVENT,
   DSH_PROFILE_DIR_NAME,
   DSH_QUESTION_REQUEST_ID_PREFIX,
   DshHostIpc,
+  isDshApprovalRequestId,
 } from '../shared/dshEngine/hostConstants';
 import {
   EnterpriseAccountIpcChannel,
@@ -3590,7 +3590,7 @@ const bindCoworkRuntimeForwarder = (): void => {
     getDesktopNotificationManager().handlePermissionResolved(requestId);
     if (
       requestId.startsWith(OpenClawQuestion.RequestIdPrefix)
-      || requestId.startsWith(DSH_APPROVAL_REQUEST_ID_PREFIX)
+      || isDshApprovalRequestId(requestId)
       || requestId.startsWith(DSH_QUESTION_REQUEST_ID_PREFIX)
     ) {
       for (const win of BrowserWindow.getAllWindows()) {

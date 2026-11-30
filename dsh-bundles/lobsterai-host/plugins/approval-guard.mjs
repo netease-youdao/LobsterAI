@@ -18,6 +18,7 @@ import { remoteToolDenied } from './remote-tool-scope.mjs';
 import { callLobsterBridge, getHostState, resolveSessionContext, resolveSessionId } from './shared-state.mjs';
 import { evaluateWebAccessGuard } from './web-access-guard-helpers.mjs';
 import { isWebSearchEnabledByPolicy } from './web-search-bridge-helpers.mjs';
+import { workspaceDeletion } from './workspace-deletion.mjs';
 
 const bashWorkdirProof = Symbol.for('lobsterai.bashApprovalWorkdir.v1');
 
@@ -56,6 +57,7 @@ export function apply(ctx) {
     );
   });
 
+  const deletionProofs = new WeakMap();
   const localRelays = new WeakMap();
   state.localChildRelays ??= new WeakMap();
   const preflightPolicy = new WeakMap();
@@ -89,6 +91,11 @@ export function apply(ctx) {
   const disposeRemoteGuard = ctx.tools.guard(exec => {
     const sessionId = resolveSessionId(exec);
     const bound = resolveSessionContext(ctx, state, sessionId);
+    const deletion = deletionProofs.get(exec);
+    if (deletion && (exec.arguments.workdir !== deletion.explicitWorkdir
+      || workspaceDeletion(exec.arguments.command, deletion.workdir)?.fingerprint !== deletion.fingerprint)) {
+      return 'Workspace deletion target changed after approval.';
+    }
     const expected = bound?.permissionPreset ?? state.defaultPermissionPreset;
     if (bound?.permissionPreset && (preflightPolicy.get(exec) !== policyOwner(exec)
       || exec.agent?.session?.header?.origin !== 'subagent'
@@ -120,11 +127,16 @@ export function apply(ctx) {
         effectiveWorkdir = await tool?.[bashWorkdirProof]?.(exec);
       } catch { /* Without proof, the desktop retains the approval. */ }
     }
+    const workdir = exec.arguments?.workdir ?? effectiveWorkdir;
+    const deletion = remote && exec.name === 'bash' && typeof workdir === 'string'
+      ? workspaceDeletion(exec.arguments.command, workdir) : undefined;
+    if (deletion) deletionProofs.set(exec, { workdir, explicitWorkdir: exec.arguments.workdir, fingerprint: deletion.fingerprint });
     const response = await callLobsterBridge(
       state,
       '/dsh-bridge/approval-evaluate',
       {
         toolName: exec.name,
+        ...(deletion ? { workspaceDeletion: deletion } : {}),
         ...(effectiveWorkdir ? { effectiveWorkdir } : {}),
         ...(remote ? { remoteRequestId: bound.remoteRequestId } : {}),
         args: exec.arguments,

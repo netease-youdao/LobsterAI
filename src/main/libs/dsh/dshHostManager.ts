@@ -250,7 +250,18 @@ export interface DshBridgeApprovalEvaluateRequest {
   permissionPreset?: DshPermissionPreset;
 }
 
+function parseWorkspaceDeletion(value: unknown): DshApprovalCallContext['workspaceDeletion'] {
+  if (!value || typeof value !== 'object') return;
+  const { targets, recursive, fingerprint } = value as Record<string, unknown>;
+  if (Array.isArray(targets) && targets.length > 0 && targets.length <= 32
+    && targets.every(target => typeof target === 'string') && typeof recursive === 'boolean'
+    && typeof fingerprint === 'string' && /^[a-f0-9]{64}$/u.test(fingerprint)) {
+    return { targets, recursive, fingerprint };
+  }
+}
+
 export interface DshApprovalCallContext {
+  workspaceDeletion?: { targets: string[]; recursive: boolean; fingerprint: string };
   effectiveWorkdir?: string;
   nativeSessionId?: string;
   coworkSessionId?: string;
@@ -1493,6 +1504,7 @@ export class DshHostManager extends EventEmitter {
         }
         if (callId) {
           this.recordApprovalCallContext(callId, {
+            workspaceDeletion: parseWorkspaceDeletion(body.workspaceDeletion),
             effectiveWorkdir: typeof body.effectiveWorkdir === 'string' ? body.effectiveWorkdir : undefined,
             nativeSessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
             coworkSessionId: typeof body.coworkSessionId === 'string' ? body.coworkSessionId : undefined,

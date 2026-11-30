@@ -9,8 +9,8 @@ import { EventEmitter } from 'events';
 
 import { CoworkSystemMessageKind } from '../../common/coworkSystemMessages';
 import {
-  DSH_APPROVAL_REQUEST_ID_PREFIX,
   DSH_QUESTION_REQUEST_ID_PREFIX,
+  isDshApprovalRequestId,
 } from '../../shared/dshEngine/hostConstants';
 import type { CoworkMessage,CoworkStore } from '../coworkStore';
 import type { CoworkRuntime, PermissionRequest } from '../libs/agentEngine/types';
@@ -249,7 +249,7 @@ export class IMCoworkHandler extends EventEmitter {
   private handlePermissionRequest(sessionId: string, request: PermissionRequest): void {
     if (
       !request?.requestId
-      || request.requestId.startsWith(DSH_APPROVAL_REQUEST_ID_PREFIX)
+      || isDshApprovalRequestId(request.requestId)
       || request.requestId.startsWith(DSH_QUESTION_REQUEST_ID_PREFIX)
     ) {
       return;

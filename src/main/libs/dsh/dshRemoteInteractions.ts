@@ -86,7 +86,7 @@ export class DshRemoteInteractions {
       && args && typeof args.command === 'string' && Object.keys(args).every(key => ['command', 'workdir', 'description', 'timeoutMs'].includes(key))
       && typeof workdir === 'string' && path.isAbsolute(workdir);
     return describeExecApproval({ command: trusted ? String(args.command) : undefined, cwd: trusted ? workdir : null },
-      session ? { cwd: session.cwd, name: path.basename(session.cwd) } : null);
+      session ? { cwd: session.cwd, name: path.basename(session.cwd) } : null, trusted ? native.workspaceDeletion : undefined);
   }
 
   register(item: LiveDecision, kind: 'approval' | 'user-questions', rootRequestId: string | undefined): boolean {
@@ -100,11 +100,15 @@ export class DshRemoteInteractions {
     const now = Date.now();
     if (kind === 'approval') {
       const description = this.describe(item);
-      if (!description.remoteSafe || !this.configuration.projectionSupported) return false;
+      // A desktop-only decision still has a public, redacted approval card.
+      // ApprovalDecisionService gates mobile submissions on the description's remoteSafe flag.
+      if (!this.configuration.projectionSupported) return false;
       const state = this.approvals.register({
         pending: { requestId: request.requestId, sessionId, kind: 'exec', allowedDecisions: ['allow-once', 'deny'] },
         // The bound description is the complete validated operation; local raw args can contain credentials.
-        permission: { ...request, toolInput: {} }, description, rawRequest: operation,
+        permission: { ...request, toolInput: {} }, description,
+        rawRequest: item.nativeApproval?.workspaceDeletion
+          ? { ...operation, deletionFingerprint: item.nativeApproval.workspaceDeletion.fingerprint } : operation,
         createdAtMs: now, expiresAtMs: now + QUESTION_TTL_MS,
       });
       if (!state) return false;

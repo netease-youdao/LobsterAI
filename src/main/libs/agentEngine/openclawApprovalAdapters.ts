@@ -12,12 +12,20 @@ const bounded = (description: ApprovalDescription): ApprovalDescription => (
   description.title.length <= 128 && Buffer.byteLength(description.summary) <= 4096 ? description : localOnly()
 );
 
-/** The Bash bridge can attest the working directory. Destructive operands have no execution-bound file identity. */
-export function describeExecApproval(request: ExecApprovalRequest, workspace: { cwd: string; name: string } | null): ApprovalDescription {
-  if (!workspace || request.command !== '/bin/pwd' || !readable(workspace.name)
+/** The pinned Bash host attests literal deletion operands for its final execution guard. */
+export function describeExecApproval(request: ExecApprovalRequest, workspace: { cwd: string; name: string } | null,
+  deletion?: { targets: string[]; recursive: boolean }): ApprovalDescription {
+  if (!workspace || !readable(workspace.name)
     || (request.host && request.host !== 'gateway') || request.env || request.systemRunPlan || request.commandArgv
     || request.warningText || request.nodeId || (Array.isArray(request.unavailableDecisions) && request.unavailableDecisions.includes('allow-once'))
     || typeof request.cwd !== 'string' || path.resolve(request.cwd) !== path.resolve(workspace.cwd)) return localOnly();
+  if (deletion) {
+    return bounded({ title: t('remoteDecisionDeletionTitle'), summary: t('remoteDecisionDeletionSummary', {
+      workspace: workspace.name, targets: deletion.targets.join(t('remoteDecisionTargetSeparator')),
+      recursive: deletion.recursive ? t('remoteDecisionRecursiveWarning') : '',
+    }), remoteSafe: true });
+  }
+  if (request.command !== '/bin/pwd') return localOnly();
   return bounded({ title: t('remoteDecisionReadDirectoryTitle'),
     summary: t('remoteDecisionReadDirectorySummary', { workspace: workspace.name }), remoteSafe: true });
 }

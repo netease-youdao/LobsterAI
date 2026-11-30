@@ -3,7 +3,7 @@ import { randomUUID } from 'crypto';
 import type { ApprovalDecisionOutcome } from '../shared/cowork/approval';
 import { SESSION_AGNOSTIC_PERMISSION_SESSION_ID } from '../shared/cowork/constants';
 import { OpenClawQuestion } from '../shared/cowork/openclawQuestion';
-import { DSH_APPROVAL_REQUEST_ID_PREFIX, DSH_QUESTION_REQUEST_ID_PREFIX } from '../shared/dshEngine/hostConstants';
+import { DSH_QUESTION_REQUEST_ID_PREFIX,isDshApprovalRequestId } from '../shared/dshEngine/hostConstants';
 import type { QuestionDecisionOutcome } from '../shared/remote/questions';
 import type { CoworkRuntime, PermissionResult } from './libs/agentEngine/types';
 
@@ -41,7 +41,7 @@ export async function submitCoworkPermission(
   const accountKey = deps.accountKey();
   const legacyNativeQuestion = request.requestId.startsWith(OpenClawQuestion.RequestIdPrefix);
   const nativeDsh = request.requestId.startsWith(DSH_QUESTION_REQUEST_ID_PREFIX)
-    || request.requestId.startsWith(DSH_APPROVAL_REQUEST_ID_PREFIX);
+    || isDshApprovalRequestId(request.requestId);
   const isLocalQuestion = !snapshot && !question && !nativeDsh && !legacyNativeQuestion && !deps.isRuntimeRequest(request.requestId);
   const assertAccess = (): void => {
     const accessible = isLocalQuestion

@@ -451,10 +451,15 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host persists model, context-only, and
   } finally { await manager.stop(); }
 }, 120_000);
 
-test.skipIf(!HAS_DSH_RUNTIME)('real owner host attests the current native Bash directory for the original call', async () => {
+test.skipIf(!HAS_DSH_RUNTIME).each([
+  { command: 'pwd', replaceTarget: false },
+  { command: 'rm -- original.txt', replaceTarget: true },
+])('real owner host binds the working directory and deletion targets for $command', async ({ command, replaceTarget }) => {
   const temp = createTempDir('lobsterai-dsh-bash-cwd-');
   const moved = path.join(temp, 'working-directory-after-start');
   fs.mkdirSync(moved);
+  const file = path.join(moved, 'original.txt');
+  if (replaceTarget) fs.writeFileSync(file, 'original');
   const completed = Promise.withResolvers<string>();
   const origin = (await startServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -465,7 +470,7 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host attests the current native Bash d
       const last = body.messages.at(-1);
       if (last?.role !== 'tool') return sendSseChunks(res, makeToolCallSse('move', 'working_directory', { cd: moved }));
       if (last.tool_call_id === 'move') return sendSseChunks(res, makeToolCallSse('pwd-call', 'bash', {
-        command: 'pwd', description: 'Read the current working directory',
+        command, description: 'Run the workspace test command',
       }));
       completed.resolve(JSON.stringify(last.content));
       sendSseChunks(res, makeFinalTextSse('Done'));
@@ -495,10 +500,20 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host attests the current native Bash d
     expect(proof).toMatchObject({ nativeSessionId: sessionId, coworkSessionId: 'cw', toolName: 'bash' });
     expect(proof?.args.workdir).toBeUndefined();
     expect(fs.realpathSync(proof!.effectiveWorkdir!)).toBe(fs.realpathSync(moved));
+    if (replaceTarget) {
+      expect(proof?.workspaceDeletion?.targets).toEqual(['original.txt']);
+      fs.renameSync(file, path.join(moved, 'saved.txt'));
+      fs.writeFileSync(file, 'replacement');
+    }
     const delivery = event.confirmDelivery!();
     answer.resolve({ kind: 'result', value: 'allowed-once' });
     expect(await delivery).toBe(DshWaterfallReceipt.Applied);
-    expect(await completed.promise).toContain(path.basename(moved));
+    if (replaceTarget) {
+      expect(await completed.promise).toContain('Workspace deletion target changed');
+      expect(fs.readFileSync(file, 'utf8')).toBe('replacement');
+    } else {
+      expect(await completed.promise).toContain(path.basename(moved));
+    }
   } finally { await manager.stop(); }
 }, 65_000);
 

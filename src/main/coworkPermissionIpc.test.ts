@@ -150,7 +150,7 @@ test('registered ordinary questions use the shared confirmed lane without legacy
   expect(response).toHaveBeenCalledTimes(1); expect(deps.resolveQuestion).not.toHaveBeenCalled();
 });
 
-test.each([DSH_QUESTION_REQUEST_ID_PREFIX, DSH_APPROVAL_REQUEST_ID_PREFIX])('local DSH interaction %s needs a live, exclusively local request', async prefix => {
+test.each([DSH_QUESTION_REQUEST_ID_PREFIX, DSH_APPROVAL_REQUEST_ID_PREFIX, 'dsh-approval:'])('local DSH interaction %s needs a live, exclusively local request', async prefix => {
   const { deps } = fixture();
   const id = prefix + 'native-event';
   const pending = { sessionId: 'session-1', requestId: id, toolName: 'local', toolInput: {} };
