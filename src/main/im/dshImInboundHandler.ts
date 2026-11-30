@@ -11,6 +11,7 @@ import {
   RetainedImPlatform,
   type RetainedImPlatform as RetainedImPlatformType,
 } from '../../shared/dshEngine/hostConstants';
+import type { FeishuFeedbackRequest, FeishuFeedbackState } from '../../shared/im/feishuReplyFeedback';
 import { buildFeishuTopicConversationId, formatFeishuReplyRoute, parseFeishuReplyRoute } from '../../shared/im/feishuTopicRoute';
 import { buildWeixinSessionLabel } from '../../shared/im/sessionNaming';
 import { parseTelegramGroupTopic } from '../../shared/im/telegramTopicRoute';
@@ -21,8 +22,10 @@ import type { CoworkLocalMediaAttachment, CoworkRuntime } from '../libs/agentEng
 import { buildChannelDisplayName } from '../libs/openclawChannelSessionSync';
 import { isRetainedImPlatform } from './dshChannelsBridge';
 import type { FeishuGroupSessionRoute } from './feishuGroupSessionMapping';
+import { beginFeishuReply } from './feishuReplyProgress';
 import { ImApprovalRelay } from './imApprovalRelay';
 import { stripThinkingBlocks } from './imReplyGuard';
+import { saveInboundFile } from './inboundFile';
 import type { DirectSessionRoute } from './legacyDirectSessionMapping';
 import { findLegacyPopoMapping } from './popoSessionMapping';
 import type { IMSessionMapping, IMSettings, Platform } from './types';
@@ -30,6 +33,7 @@ import type { IMSessionMapping, IMSettings, Platform } from './types';
 export const DshImAttachmentKind = {
   Voice: 'voice',
   Image: 'image',
+  File: 'file',
 } as const;
 export type DshImAttachmentKind =
   typeof DshImAttachmentKind[keyof typeof DshImAttachmentKind];
@@ -51,7 +55,14 @@ export interface DshImImageAttachment {
   name?: string;
 }
 
-export type DshImInboundAttachment = DshImVoiceAttachment | DshImImageAttachment;
+interface DshImFileAttachment {
+  kind: typeof DshImAttachmentKind.File;
+  name: string;
+  mimeType: string;
+  dataBase64?: string;
+}
+
+export type DshImInboundAttachment = DshImVoiceAttachment | DshImImageAttachment | DshImFileAttachment;
 
 export interface DshImInboundEvent {
   platform: string;
@@ -136,8 +147,9 @@ export interface DshImInboundHandlerDeps {
     text: string;
     replyContext?: Record<string, unknown>;
   }) => Promise<unknown>;
+  feishuFeedback?: (request: FeishuFeedbackRequest) => Promise<FeishuFeedbackState>;
   getDefaultCwd: (agentId?: string) => string;
-  getWeixinOwnerUserId?: () => string | undefined;
+  getWeixinOwnerUserId?: (instanceId: string) => string | undefined;
   notifySessionsChanged?: (sessionId: string) => void;
   transcribeVoice?: (attachment: {
     dataBase64: string;
@@ -199,7 +211,7 @@ function getPlatformTitlePrefix(platform: RetainedImPlatformType): string {
 }
 
 function buildMappingPlatform(platform: RetainedImPlatformType, instanceId: string): Platform {
-  if (platform === RetainedImPlatform.Weixin || !instanceId || instanceId === 'default') {
+  if (!instanceId || instanceId === 'default') {
     return platform as Platform;
   }
   return `${platform}:${instanceId}` as Platform;
@@ -273,6 +285,14 @@ function parseAttachments(raw: unknown): DshImInboundAttachment[] {
         ...(typeof rec.sampleRate === 'number' && Number.isFinite(rec.sampleRate) ? { sampleRate: rec.sampleRate } : {}),
         ...(typeof rec.playtimeMs === 'number' && Number.isFinite(rec.playtimeMs) ? { playtimeMs: rec.playtimeMs } : {}),
         ...(error ? { error } : {}),
+      });
+    } else if (rec.kind === DshImAttachmentKind.File) {
+      const data = typeof rec.dataBase64 === 'string' && !rec.error ? rec.dataBase64 : undefined;
+      parsed.push({
+        kind: DshImAttachmentKind.File,
+        name: typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : 'attachment',
+        mimeType: typeof rec.mimeType === 'string' ? rec.mimeType : 'application/octet-stream',
+        dataBase64: data,
       });
     } else if (rec.kind === DshImAttachmentKind.Image) {
       const mimeType = typeof rec.mimeType === 'string' ? rec.mimeType.trim() : '';
@@ -585,6 +605,9 @@ export class DshImInboundHandler {
 
     const textParts: string[] = [];
     const imageAttachments: CoworkImageAttachmentPayload[] = [];
+    const files: CoworkLocalMediaAttachment[] = [];
+    const fileErrors: string[] = [];
+    const resolvedCwd = eventCwd || this.deps.getDefaultCwd(agentId);
     let lastVoiceErrorKind: 'download' | 'transcribe' | null = null;
 
     for (const event of batch) {
@@ -639,6 +662,18 @@ export class DshImInboundHandler {
       }
 
       for (const att of event.attachments ?? []) {
+        if (att.kind === DshImAttachmentKind.File) {
+          if (att.dataBase64 !== undefined) {
+            try {
+              const localPath = await saveInboundFile(resolvedCwd, att.name, att.dataBase64);
+              files.push({ localPath, mimeType: att.mimeType, name: att.name });
+              continue;
+            } catch (error) {
+              console.warn('[DshImInbound] Unable to persist inbound file', error);
+            }
+          }
+          fileErrors.push(att.name);
+        }
         if (att.kind === DshImAttachmentKind.Image && att.dataBase64) {
           imageAttachments.push({
             name: att.name || `${platform}-image-${imageAttachments.length + 1}.jpg`,
@@ -652,7 +687,13 @@ export class DshImInboundHandler {
 
     if (run.interrupted) return;
 
-    const userDisplayText = textParts.join('\n').trim();
+    if (fileErrors.length) {
+      await this.sendReplySafe(platform, instanceId, chatId, t('imFileDownloadFailed', { names: fileErrors.join(', ') }), latestReplyContext);
+    }
+    // Use the desktop composer's attachment lines so the model can read the files
+    // and the conversation renders them as clickable attachments.
+    const fileLines = files.map(file => t('imInputFile', { path: file.localPath }));
+    const userDisplayText = [...textParts, ...fileLines].join('\n').trim();
     if (!userDisplayText && imageAttachments.length === 0) {
       if (lastVoiceErrorKind === 'download') {
         await this.sendReplySafe(
@@ -677,7 +718,6 @@ export class DshImInboundHandler {
     const modelPrompt = userDisplayText || t('imImageDefaultPrompt');
 
     const mappingPlatform = buildMappingPlatform(platform, instanceId);
-    const resolvedCwd = eventCwd || this.deps.getDefaultCwd(agentId);
 
     const topic = readFeishuThread(latestEvent);
     const groupId = groupConversationId(latestEvent);
@@ -731,7 +771,7 @@ export class DshImInboundHandler {
             chatId,
             senderId: latestEvent.senderId,
             senderName,
-            ownerUserId: this.deps.getWeixinOwnerUserId?.(),
+            ownerUserId: this.deps.getWeixinOwnerUserId?.(instanceId),
             ownerLabel: t('imWeixinOwnerSessionTitle'),
             contactLabelPrefix: t('imWeixinContactSessionPrefix'),
           })
@@ -801,7 +841,7 @@ export class DshImInboundHandler {
 
     const beforeMessageIds = new Set((session.messages ?? []).map((m) => m.id));
 
-    const localMediaAttachments: CoworkLocalMediaAttachment[] = [];
+    const localMediaAttachments: CoworkLocalMediaAttachment[] = [...files];
     const resolvedImageAttachments: CoworkImageAttachmentPayload[] = imageAttachments.map((att) => {
       const localPath = this.deps.persistInboundImage?.(sessionId, att) ?? att.localPath;
       if (localPath) {
@@ -836,6 +876,9 @@ export class DshImInboundHandler {
       requesterSenderId: latestEvent.senderId,
       replyContext: run.latestReplyContext,
     });
+    const progress = platform === RetainedImPlatform.Feishu && this.deps.feishuFeedback && latestReplyContext?.replyToMessageId
+      ? beginFeishuReply(this.deps.runtime, sessionId, { instanceId, chatId, replyContext: latestReplyContext }, this.deps.feishuFeedback)
+      : undefined;
     let outcome: { kind: 'complete' } | { kind: 'stopped' } | { kind: 'error'; error: string };
     try {
       outcome = await this.runTurnAndAwaitOutcome(sessionId, modelPrompt, {
@@ -846,6 +889,9 @@ export class DshImInboundHandler {
         ...(localMediaAttachments.length > 0 ? { localMediaAttachments } : {}),
         ...(userMessageContent !== undefined ? { userMessageContent } : {}),
       });
+    } catch (error) {
+      await progress?.finish('');
+      throw error;
     } finally {
       this.approvalRelay?.unregisterActiveRoute(sessionId);
     }
@@ -855,6 +901,7 @@ export class DshImInboundHandler {
     const effectiveReplyContext = run.latestReplyContext ?? latestReplyContext;
 
     if (run.interrupted || outcome.kind === 'stopped') {
+      await progress?.finish('');
       console.log(
         `[DshImInbound] Suppressed reply for interrupted turn ${platform}:${instanceId} chat=${chatId} session=${sessionId}`,
       );
@@ -866,12 +913,14 @@ export class DshImInboundHandler {
         `[DshImInbound] Turn failed for ${platform}:${instanceId} chat=${chatId} session=${sessionId}: ${outcome.error}`,
       );
       const errorReply = `⚠️ ${outcome.error.slice(0, 300)}`;
-      await this.sendReplySafe(platform, instanceId, chatId, errorReply, effectiveReplyContext);
+      if (!await progress?.finish(errorReply)) await this.sendReplySafe(platform, instanceId, chatId, errorReply, effectiveReplyContext);
       return;
     }
 
     const updatedSession = this.deps.coworkStore.getSession(sessionId);
     const replyText = extractTurnReplyText(updatedSession?.messages ?? [], beforeMessageIds);
+    const updatedCard = await progress?.finish(replyText);
+    if (updatedCard) return;
     if (!replyText) {
       console.warn(
         `[DshImInbound] Turn completed with empty assistant reply for ${platform}:${instanceId} session=${sessionId}`,

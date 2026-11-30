@@ -109,7 +109,7 @@ import {
   type LegacyUserPluginRow,
   migrateLegacyTavilyPluginToMcp,
 } from './legacyTavilyMigration';
-import { migrateLegacyWeixinCredentials, WEIXIN_REAUTH_ITEM } from './legacyWeixinCredentials';
+import { migrateIndexedWeixinAccounts, migrateLegacyWeixinCredentials, WEIXIN_REAUTH_ITEM } from './legacyWeixinCredentials';
 import {
   collectDirectoryTarEntries,
   extractMatchingEntriesFromTarGz,
@@ -3112,6 +3112,7 @@ export function runLegacyOpenClawMigration(
             setKv(db, MIGRATION_V2_WEIXIN_CREDENTIALS_KEY, '1');
           })();
         }
+        migrateIndexedWeixinAccounts(db, openclawStateDir);
         migrateLegacyPermissionPresets(db);
       }
       migrateLegacyBrowserDisplayModeConfig(db);
@@ -3260,6 +3261,7 @@ export function runLegacyOpenClawMigration(
 
       const weixinReauth = migrateLegacyWeixinCredentials(db, openclawStateDir);
       if (weixinReauth) reauthRequired.push(weixinReauth);
+      migrateIndexedWeixinAccounts(db, openclawStateDir);
 
       // Relocate cached MCP packages out of `openclaw/mcp-packages` to
       // `<userData>/mcp-packages` and rewrite valid `mcp_launch_resolutions`

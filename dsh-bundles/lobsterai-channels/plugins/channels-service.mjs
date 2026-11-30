@@ -81,6 +81,9 @@ export function apply(ctx) {
             return jsonResponse({ ok: true, result });
           }
 
+          case 'feishuReplyFeedback':
+            return jsonResponse({ ok: true, result: await manager.feishuReplyFeedback(payload) });
+
           case 'send': {
             const p = payload && typeof payload === 'object' ? payload : {};
             const result = await manager.send({
