@@ -373,8 +373,14 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
         list.push(call);
         callsByCoworkSession.set(sessionHeader, list);
 
-        const responder = respondersByCoworkSession.get(sessionHeader);
-        if (!responder) {
+        let responder: GatewayResponder | undefined;
+        for (const [key, handler] of respondersByCoworkSession.entries()) {
+          if (key === sessionHeader) {
+            responder = handler;
+            break;
+          }
+        }
+        if (typeof responder !== 'function') {
           sendSse(res, { model: call.model, text: 'default-ok', promptTokens: 500 });
           return;
         }
