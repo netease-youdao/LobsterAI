@@ -248,12 +248,17 @@ export class ChannelManager {
    * Proactively deliver a message to a bound IM chat (used by LobsterScheduler
    * and manual test sends).
    */
-  async send({ platform, instanceId = 'default', chatId, text, replyContext }) {
+  async send({ platform, instanceId = 'default', chatId, text, file, replyContext }) {
     const entry = resolveChannelInstanceEntry(this.instances, platform, instanceId);
-    return entry.driver.sendMessage({ chatId: String(chatId), text: String(text || ''), replyContext }).then((res) => {
-      entry.driver.markOutbound();
-      return res;
-    });
+    if (file && (typeof entry.driver.sendFile !== 'function' || !file.name || typeof file.dataBase64 !== 'string')) {
+      throw new Error('Invalid file or unsupported file delivery channel');
+    }
+    const target = { chatId: String(chatId), replyContext };
+    const receipt = file
+      ? await entry.driver.sendFile({ ...target, file })
+      : await entry.driver.sendMessage({ ...target, text: String(text || '') });
+    entry.driver.markOutbound();
+    return receipt;
   }
 
   async feishuReplyFeedback(request) {

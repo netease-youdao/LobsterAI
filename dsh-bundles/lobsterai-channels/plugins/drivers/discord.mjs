@@ -5,6 +5,7 @@ import {
 import { BaseChannelDriver, sleepAbortable } from './base-driver.mjs';
 import {
   detectImageMime,
+  downloadFileAttachment,
   fetchBinaryWithLimit,
   isAudioAttachment,
   isImageAttachment,
@@ -101,17 +102,21 @@ export class DiscordChannelDriver extends BaseChannelDriver {
         }
       } else if (isImageAttachment(contentType, fileName || att.url)) {
         await downloadImageAttachment(att);
+      } else {
+        attachments.push(await downloadFileAttachment(fileName, () => fetchBinaryWithLimit(att.url, { signal, allowEmpty: true })));
       }
     }
 
-    // If the message itself had no images, include images from the replied-to message.
-    if (imgIdx === 0 && Array.isArray(d?.referenced_message?.attachments)) {
+    const includeQuotedImages = imgIdx === 0;
+    if (Array.isArray(d?.referenced_message?.attachments)) {
       for (const att of d.referenced_message.attachments) {
         if (!att || typeof att !== 'object' || !att.url) continue;
         const contentType = String(att.content_type || '').toLowerCase();
         const fileName = String(att.filename || '');
         if (isImageAttachment(contentType, fileName || att.url)) {
-          await downloadImageAttachment(att);
+          if (includeQuotedImages) await downloadImageAttachment(att);
+        } else if (!isAudioAttachment(contentType, fileName) && !rawAttachments.some(item => (att.id && item?.id === att.id) || item?.url === att.url)) {
+          attachments.push(await downloadFileAttachment(fileName, () => fetchBinaryWithLimit(att.url, { signal, allowEmpty: true })));
         }
       }
     }
@@ -259,6 +264,18 @@ export class DiscordChannelDriver extends BaseChannelDriver {
       this.ws?.close(1000, 'stopped');
     } catch {}
     this.ws = null;
+  }
+
+  async sendFile({ chatId, file }) {
+    const form = new FormData();
+    form.append('payload_json', JSON.stringify({ attachments: [{ id: 0, filename: file.name }] }));
+    form.append('files[0]', new Blob([Buffer.from(file.dataBase64, 'base64')]), file.name);
+    const res = await fetch(`${DISCORD_API_BASE}/channels/${encodeURIComponent(chatId)}/messages`, {
+      method: 'POST', headers: { authorization: `Bot ${this.token}` }, body: form,
+    });
+    if (!res.ok) throw new Error(`Discord file delivery failed (HTTP ${res.status}): ${await res.text()}`);
+    const data = await res.json();
+    return { messageId: String(data.id ?? '') };
   }
 
   async sendMessage({ chatId, text }) {

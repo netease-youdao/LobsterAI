@@ -15,6 +15,7 @@ import { legacyWeixinAccountId, type WeixinQrPollStatus } from '../../shared/im/
 import { PlatformRegistry } from '../../shared/platform';
 import type { DshHostManager } from '../libs/dsh/dshHostManager';
 import { defaultHttpRequester, type DshHttpRequester } from '../libs/dsh/dshTypertClient';
+import { canDeliverImFiles, deliverImReplyFiles } from './outboundFile';
 
 export interface DshChannelInstanceConfig {
   platform: RetainedImPlatform;
@@ -187,6 +188,7 @@ export class DshChannelsBridge {
     chatId: string;
     text: string;
     replyContext?: Record<string, unknown>;
+    workspaceRoot?: string;
   }): Promise<Record<string, unknown>> {
     const rawPlatform = params.platform.trim().toLowerCase();
     const resolvedPlatform = PlatformRegistry.platformOfChannel(rawPlatform) ?? rawPlatform;
@@ -197,8 +199,9 @@ export class DshChannelsBridge {
     if (route && !route.replyToMessageId) {
       throw new Error('Feishu topic delivery needs a message from the target topic');
     }
-    return this.callChannels(DshChannelsAction.Send, {
-      ...params,
+    const { workspaceRoot, ...message } = params;
+    const payload = {
+      ...message,
       platform: resolvedPlatform,
       ...(resolvedPlatform === RetainedImPlatform.Weixin && params.instanceId
         ? { instanceId: legacyWeixinAccountId(params.instanceId) } : {}),
@@ -210,7 +213,14 @@ export class DshChannelsBridge {
           replyInThread: Boolean(route.threadId),
         },
       } : {}),
-    });
+    };
+    if (workspaceRoot && canDeliverImFiles(resolvedPlatform)) {
+      const reply = await deliverImReplyFiles(message.text, workspaceRoot, file =>
+        this.callChannels(DshChannelsAction.Send, { ...payload, text: '', file }));
+      if (reply.receipt && !reply.text) return reply.receipt;
+      payload.text = reply.text;
+    }
+    return this.callChannels(DshChannelsAction.Send, payload);
   }
 
   feishuReplyFeedback(request: FeishuFeedbackRequest): Promise<FeishuFeedbackState> {
