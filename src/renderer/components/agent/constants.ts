@@ -23,3 +23,12 @@ export const AgentConfirmDialogVariant = {
 } as const;
 
 export type AgentConfirmDialogVariant = typeof AgentConfirmDialogVariant[keyof typeof AgentConfirmDialogVariant];
+
+export const AgentSettingsDiscardTarget = {
+  Close: 'close',
+  Memory: 'memory',
+  Skills: 'skills',
+} as const;
+
+export type AgentSettingsDiscardTarget =
+  typeof AgentSettingsDiscardTarget[keyof typeof AgentSettingsDiscardTarget];

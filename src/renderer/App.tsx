@@ -1727,19 +1727,21 @@ const App: React.FC = () => {
         initialMemoryAgentId: detail?.agentId,
       });
     };
-    const openSkillsMarketplace = () => {
+    const openGlobalSkills = () => {
       setShowSettings(false);
       setMainView(MainView.Skills);
     };
     window.addEventListener(BrowserPasskeyUiEvent.OpenBrowserSettings, openBrowserSettings);
     window.addEventListener(AgentUiEvent.OpenImSettings, openImSettings);
     window.addEventListener(AgentUiEvent.OpenMemorySettings, openMemorySettings);
-    window.addEventListener(AgentUiEvent.OpenSkillsMarketplace, openSkillsMarketplace);
+    window.addEventListener(AgentUiEvent.OpenGlobalSkills, openGlobalSkills);
+    window.addEventListener(AgentUiEvent.OpenSkillsMarketplace, openGlobalSkills);
     return () => {
       window.removeEventListener(BrowserPasskeyUiEvent.OpenBrowserSettings, openBrowserSettings);
       window.removeEventListener(AgentUiEvent.OpenImSettings, openImSettings);
       window.removeEventListener(AgentUiEvent.OpenMemorySettings, openMemorySettings);
-      window.removeEventListener(AgentUiEvent.OpenSkillsMarketplace, openSkillsMarketplace);
+      window.removeEventListener(AgentUiEvent.OpenGlobalSkills, openGlobalSkills);
+      window.removeEventListener(AgentUiEvent.OpenSkillsMarketplace, openGlobalSkills);
     };
   }, [handleShowSettings]);
 
