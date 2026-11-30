@@ -1,11 +1,14 @@
+import { randomUUID } from 'node:crypto';
+
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { payloadHash } from './canonical';
+import { ImportPartEncodingVersion } from './remoteImportPartEncoding';
 import { RemoteLegacyRecovery } from './remoteLegacyRecovery';
 import type { RemoteStore, SyncRow } from './remoteStore';
-import { readRecoveryLedger, RemoteRecoveryLimiter } from './remoteSyncRecoveryLedger';
-import { recoveryFailure } from './remoteSyncRecoveryPolicy';
+import { readRecoveryLedger, RecoveryBudget, RemoteRecoveryLimiter } from './remoteSyncRecoveryLedger';
+import { ImportPartHashMismatch, recoveryFailure } from './remoteSyncRecoveryPolicy';
 import { RemoteTaskSyncState, TaskSyncPhase } from './remoteTaskSyncState';
 const context = { owner: { userId: 'owner', scopeKey: 'personal' }, target: 'target', deviceId: 'device' };
 const databases: Database.Database[] = [];
@@ -30,13 +33,13 @@ function fixture(code = 47019, status = 400, reason = 'INVALID_REMOTE_REQUEST') 
   const receipt = { ...saved, manifestHash: saved.manifest.manifestHash, state: 'expired', stateVersion: '2' };
   const readImport = vi.fn(async () => receipt), readState = vi.fn(async () => ({ deviceId: 'device', sessionId: 'remote', localSessionId: 'local',
     syncProtocolVersion: 2, streamEpoch: 'epoch', lastSourceSeq: '1', lastSeq: '1', sourcePurgeSeq: '0', eventPurgeSeq: '0', activeImport: null }));
-  const partsAvailable = vi.fn(async () => true), validateImport = vi.fn();
+  const partsAvailable = vi.fn(async () => true), validateImport = vi.fn(), retireImport = vi.fn();
   const capabilities = { capabilities: ['sync_retention_v2'], syncRetention: { version: 2 }, projectionVersions: [1] };
   const deps = { store, tasks, dependencyEpoch: () => dependency, limiter: new RemoteRecoveryLimiter(() => now), capabilities: () => capabilities, admitted: () => admitted,
-    readImport, readState, validateImport, partsAvailable, now: () => now };
+    readImport, readState, validateImport, partsAvailable, retireImport, now: () => now };
   let coordinator = new RemoteLegacyRecovery(deps);
   const tick = () => coordinator.tick(context, () => active);
-  return { db, row, store, tasks, saved, receipt, readImport, readState, partsAvailable, capabilities, put, tick,
+  return { db, row, store, tasks, saved, receipt, readImport, readState, partsAvailable, retireImport, capabilities, put, tick,
     state: () => tasks.get(context, 'local')!, advance: (ms = 30000) => { now += ms; }, stop: () => { active = false; }, deny: () => { admitted = false; },
     dependency: (epoch: number | null) => { dependency = epoch; },
     restart: () => { coordinator = new RemoteLegacyRecovery(deps); } };
@@ -82,6 +85,80 @@ describe('legacy automatic recovery queries', () => {
     f.put('syncFailure:local', { code: 47006, httpStatus: 409, reason: 'IDEMPOTENCY_CONFLICT', validation });
     await f.tick(); f.advance(); await f.tick(); await f.tick();
     expect(f.state().phase).toBe(TaskSyncPhase.Isolated); expect(f.store.get('import:local')).toEqual(f.saved);
+  });
+  function rejectedPart() {
+    const f = fixture(47006, 409, 'IDEMPOTENCY_CONFLICT');
+    f.put('syncFailure:local', { code: 47006, httpStatus: 409, reason: 'IDEMPOTENCY_CONFLICT', validation: ImportPartHashMismatch });
+    f.put('import:local', { ...f.saved, owner: context.owner, deviceId: context.deviceId, environment: context.target, beginConfirmed: true });
+    return f;
+  }
+  it.each(['expired', 'aborted'])('rechecks a parked legacy hash rejection and retires only its original %s operation', async terminal => {
+    const f = rejectedPart();
+    f.receipt.state = terminal;
+    f.db.prepare('UPDATE remote_sync_task_state SET auto_probe_version=1,auto_probe_next_at=?').run(Number.MAX_SAFE_INTEGER);
+    const prior = f.state().auto_probe_json;
+    await f.tick(); expect(f.readImport).toHaveBeenCalledExactlyOnceWith('original');
+    expect(f.state().auto_probe_version).toBe(2);
+    expect(f.retireImport).not.toHaveBeenCalled(); expect(f.state().auto_probe_json).not.toBe(prior);
+    await f.tick();
+    expect(f.retireImport).toHaveBeenCalledExactlyOnceWith(f.row, expect.objectContaining({ state: terminal, importId: 'original' }));
+    expect(f.state().phase).toBe(TaskSyncPhase.Reconciling); expect(f.row.ack_seq).toBe(1);
+    f.restart(); await f.tick(); expect(f.retireImport).toHaveBeenCalledTimes(1);
+  });
+  it('retains both earlier failed probes across upgrade and waits for their rolling budget', async () => {
+    const f = rejectedPart();
+    const failure = f.store.get<object>('syncFailure:local')!;
+    // The previous encoder recorded a definitive immutable conflict for this same operation.
+    f.put('syncFailure:local', { ...failure, validation: 'Immutable part cannot change' });
+    await f.tick(); f.advance(); await f.tick(); await f.tick();
+    const ledger = readRecoveryLedger(f.state().auto_probe_json)!;
+    const first = ledger.rounds[0];
+    expect(first.outcome).toBe('blocked');
+    ledger.rounds.push({ ...first, attemptId: randomUUID(), evidenceKey: payloadHash('old-expiry-proof') });
+    ledger.times.push(first.startedAt);
+    f.put('syncFailure:local', failure);
+    f.db.prepare('UPDATE remote_sync_task_state SET auto_probe_version=1,auto_probe_json=?,auto_probe_next_at=?')
+      .run(JSON.stringify(ledger), Number.MAX_SAFE_INTEGER);
+    f.restart(); await f.tick();
+    expect(f.readImport).toHaveBeenCalledTimes(1); expect(f.retireImport).not.toHaveBeenCalled();
+    expect(f.state().auto_probe_next_at).toBe(first.startedAt + RecoveryBudget.Day);
+    f.advance(RecoveryBudget.Day); await f.tick(); await f.tick();
+    expect(f.retireImport).toHaveBeenCalledTimes(1);
+    const after = readRecoveryLedger(f.state().auto_probe_json)!;
+    expect(after.rounds.map(round => round.outcome)).toEqual(['blocked', 'blocked', 'verified']);
+  });
+  it('keeps the original operation when a late stream query no longer matches the recorded failure', async () => {
+    const f = rejectedPart();
+    const remote = await f.readState();
+    let finish!: (value: typeof remote) => void;
+    f.readState.mockImplementation(() => new Promise(done => { finish = done; }));
+    await f.tick(); f.advance(); await f.tick();
+    const query = f.tick();
+    f.put('syncFailure:local', { code: 47006, httpStatus: 409, reason: 'IDEMPOTENCY_CONFLICT', validation: 'Immutable part cannot change' });
+    finish(remote); await query;
+    expect(f.retireImport).not.toHaveBeenCalled(); expect(f.state().phase).toBe(TaskSyncPhase.Isolated);
+  });
+  it.each(['uploading', 'unrelated active import', 'source advanced', 'server advanced', 'foreign epoch', 'deleted',
+    'missing owner', 'missing device', 'different receipt epoch', 'regressed receipt version', 'already new encoding', 'different validation', 'committed seq on expired receipt'])
+  ('keeps the hash-rejected import when evidence is insufficient (%s)', async change => {
+    const f = rejectedPart();
+    if (change === 'uploading') f.receipt.state = 'uploading';
+    if (change === 'missing owner') f.put('import:local', { ...f.store.get<object>('import:local'), owner: undefined });
+    if (change === 'missing device') f.put('import:local', { ...f.store.get<object>('import:local'), deviceId: undefined });
+    if (change === 'already new encoding') f.put('import:local', { ...f.store.get<object>('import:local'), partEncodingVersion: ImportPartEncodingVersion });
+    if (change === 'different validation') f.put('syncFailure:local', { code: 47006, httpStatus: 409, reason: 'IDEMPOTENCY_CONFLICT', validation: 'Immutable part cannot change' });
+    if (change === 'different receipt epoch') f.receipt.expectedStreamEpoch = 'foreign-epoch';
+    if (change === 'regressed receipt version') f.put('import:local', { ...f.store.get<object>('import:local'), stateVersion: '3' });
+    if (change === 'committed seq on expired receipt') Object.assign(f.receipt, { committedSeq: '2' });
+    const remote = await f.readState();
+    if (change === 'source advanced') remote.lastSourceSeq = '2';
+    if (change === 'server advanced') remote.lastSeq = '4';
+    if (change === 'foreign epoch') remote.streamEpoch = 'other-epoch';
+    if (change === 'unrelated active import') Object.assign(remote, { activeImport: { importId: 'other' } });
+    if (change === 'deleted') Object.assign(remote, { deleted: true });
+    f.readState.mockResolvedValue(remote);
+    await f.tick(); f.advance(); await f.tick(); await f.tick();
+    expect(f.retireImport).not.toHaveBeenCalled(); expect(f.state().phase).toBe(TaskSyncPhase.Isolated);
   });
   it('does not downgrade v2 when its capability disappears', async () => {
     const f = fixture(); f.capabilities.capabilities = [];

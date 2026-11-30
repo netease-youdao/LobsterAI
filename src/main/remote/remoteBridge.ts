@@ -1,4 +1,4 @@
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { promises as fs } from 'fs';
 import { resolve } from 'path';
 
@@ -42,6 +42,7 @@ import { RemoteDisplaySnapshot } from './remoteDisplaySnapshot';
 import { remoteFileDiagnostic } from './remoteFileDiagnostics';
 import { RemoteFileSync, type RemoteFileSyncDependencies } from './remoteFileSync';
 import { RemoteHistoryJob } from './remoteHistoryJob';
+import { ImportPartEncodingVersion, importSnapshotJson } from './remoteImportPartEncoding';
 import { LEGACY_IMPORT_TAKEOVER_ARCHIVE_PREFIX, RemoteImportSnapshotError, RemoteImportSnapshots } from './remoteImportSnapshots';
 import type { ImportPartIndex } from './remoteImportSnapshotWorker';
 import { RemoteLegacyRecovery } from './remoteLegacyRecovery';
@@ -93,7 +94,19 @@ interface LocalSettings { createSessionAvailable?: boolean; enabled: boolean; na
 interface ControlIntent { createSessionAvailable?: boolean; id: string; enabled: boolean; workspaces: RemoteWorkspace[] }
 interface SettingsChanges { reregister?: boolean; retrySessionId?: string; enabled?: boolean; name?: string; workspace?: { name: string; path: string }; removeWorkspaceId?: string; retry?: boolean }
 interface PendingConfiguration { route: string; changes: SettingsChanges[] }
-interface SavedImport extends RetentionImport { uploadCursor?: number; confirmedPartCount?: number; expiresAt?: string; absoluteExpiresAt?: string; reason?: string; projectionVersion?: number; replyProjection?: boolean; replyModelLabel?: boolean; importId: string; sessionId: string; baseSourceSeq: string; snapshotEpoch: number; expectedSourceSeq: string; expectedServerSeq: string; beginConfirmed?: boolean; beginAttempted?: boolean; fileSet?: string; manifest: any; parts: Array<ImportPartIndex & { payload?: { records: ProjectionRecord[] } }>; stateVersion?: string }
+interface SavedImport extends RetentionImport { partEncodingVersion?: typeof ImportPartEncodingVersion; uploadCursor?: number; confirmedPartCount?: number; expiresAt?: string; absoluteExpiresAt?: string; reason?: string; projectionVersion?: number; replyProjection?: boolean; replyModelLabel?: boolean; importId: string; sessionId: string; baseSourceSeq: string; snapshotEpoch: number; expectedSourceSeq: string; expectedServerSeq: string; beginConfirmed?: boolean; beginAttempted?: boolean; fileSet?: string; manifest: any; parts: Array<ImportPartIndex & { payload?: { records: ProjectionRecord[] } }>; stateVersion?: string }
+function sealedInlineImportPart(part: SavedImport['parts'][number], version: SavedImport['partEncodingVersion']): string {
+  if (!part.payload || (version !== undefined && version !== ImportPartEncodingVersion)) {
+    throw new RemoteSyncStateError('Unknown inline import part encoding or missing payload');
+  }
+  // Old inline ledgers retain the encoding used to seal their original manifest.
+  const encoded = version === undefined ? stableJson(part.payload) : importSnapshotJson(part.payload);
+  if (Buffer.byteLength(encoded) !== part.byteSize || createHash('sha256').update(encoded).digest('hex') !== part.payloadHash) {
+    throw new RemoteSyncStateError('Inline import part does not match its sealed manifest');
+  }
+  return encoded;
+}
+
 export interface BridgeDependencies {
   requiresExplicitEnable?: boolean;
   agentSettings?: RemoteAgentSettingsDependencies;
@@ -387,6 +400,7 @@ export class RemoteBridge {
       },
       readState: row => this.readSyncState(row, true), readImport: id => this.api(`/sync/imports/${encodeURIComponent(id)}`),
       validateImport: (id, receipt) => this.assertImportIdentity(deps.store.get<SavedImport>(`import:${id}`)!, receipt),
+      retireImport: (row, receipt) => this.discardImport(row, deps.store.get<SavedImport>(`import:${row.local_id}`)!, receipt),
       partsAvailable: async id => { const saved = deps.store.get<SavedImport>(`import:${id}`); return !!saved && (!saved.fileSet || await this.importSnapshots.exists(saved.fileSet, saved.parts)); },
     });
     this.deletions = deps.deletion ? new RemoteSessionDeletionClient({ ...deps.deletion, store: deps.store, security: deps.security,
@@ -2542,8 +2556,11 @@ export class RemoteBridge {
     });
     this.deps.store.afterCommit(() => telemetry.emit(RemoteTelemetryEvent.SyncStage, { operationId: saved.importId, stage: 'cleanup', outcome: 'completed',
       businessStatus: terminalReceipt?.state ?? (rejected ? 'rejected' : 'prepared'), reason: SyncTelemetry.Reason.None, persistOutcome: 'committed' }));
-    this.verifiedImports.delete(saved.importId);
-    if (saved.fileSet) void this.importSnapshots.release(saved.fileSet).catch((): void => undefined);
+    // Recovery can retire an import inside an outer transaction. Keep its files if that transaction rolls back.
+    this.deps.store.afterCommit(() => {
+      this.verifiedImports.delete(saved.importId);
+      if (saved.fileSet) void this.importSnapshots.release(saved.fileSet).catch((): void => undefined);
+    });
   }
   private async recoverImportConflict(row: SyncRow, remote: any, current: () => boolean): Promise<void> {
     const pending = this.deps.store.get<SavedImport>(`import:${row.local_id}`);
@@ -2691,10 +2708,14 @@ export class RemoteBridge {
         const groups: ProjectionRecord[][] = [[]];
         for (const record of snapshot.records) {
           const group = groups[groups.length - 1];
-          if (group.length && (group.length >= 1000 || Buffer.byteLength(stableJson({ records: [...group, record] })) > 600 * 1024)) groups.push([record]);
+          if (group.length && (group.length >= 1000 || Buffer.byteLength(importSnapshotJson({ records: [...group, record] })) > 600 * 1024)) groups.push([record]);
           else group.push(record);
         }
-        parts = groups.map((records, partNo) => ({ partNo, payload: { records }, payloadHash: payloadHash({ records }), byteSize: Buffer.byteLength(stableJson({ records })) }));
+        parts = groups.map((records, partNo) => {
+          const payload = { records };
+          const encoded = importSnapshotJson(payload);
+          return { partNo, payload, payloadHash: createHash('sha256').update(encoded).digest('hex'), byteSize: Buffer.byteLength(encoded) };
+        });
         const recordCounts: Record<string, number> = {};
         for (const record of snapshot.records) recordCounts[record.eventType] = (recordCounts[record.eventType] || 0) + 1;
         manifest = { partCount: parts.length, recordCounts, manifestHash: payloadHash(parts.map(({ partNo, payloadHash: hash, byteSize }) => ({ partNo, payloadHash: hash, byteSize }))) };
@@ -2710,7 +2731,7 @@ export class RemoteBridge {
         baseSourceSeq = identity.sourceSeq; snapshotEpoch = identity.snapshotEpoch;
       }
       const prepared: SavedImport = { reason: migration ? 'protocol_upgrade' : this.deps.store.get<string>(`snapshotReason:${row.local_id}`) || 'initial_sync', projectionVersion: this.projectionVersion, replyProjection: this.replySupported, replyModelLabel: this.replyModelLabelSupported, importId, sessionId: row.session_id,
-        baseSourceSeq, snapshotEpoch, beginAttempted: false,
+        baseSourceSeq, snapshotEpoch, partEncodingVersion: ImportPartEncodingVersion, beginAttempted: false,
         expectedSourceSeq: state?.lastSourceSeq || String(row.ack_seq), expectedServerSeq: state?.lastSeq || row.server_seq, parts, ...(fileSet ? { fileSet } : {}),
         owner: { ...this.owner! }, environment: this.remoteEnvironment(), deviceId: this.registration!.deviceId,
         ...(useV2 ? { syncProtocolVersion: RemoteRetention.Version, expectedStreamEpoch: row.stream_epoch, migration } : {}), manifest };
@@ -2773,7 +2794,7 @@ export class RemoteBridge {
       for (const part of saved.parts.slice(stepwise ? saved.uploadCursor || 0 : 0)) {
         if (this.ownershipSyncBlocked(row.local_id)) return;
         try {
-          const encodedPayload = saved.fileSet ? await this.importSnapshots.read(saved.fileSet, part, current) : stableJson(part.payload);
+          const encodedPayload = saved.fileSet ? await this.importSnapshots.read(saved.fileSet, part, current) : sealedInlineImportPart(part, saved.partEncodingVersion);
           assertCurrent();
           const payload = saved.fileSet ? JSON.parse(encodedPayload) as { records: ProjectionRecord[] } : part.payload!;
           if (!await this.uploadReplyContents(row.local_id, saved.sessionId, payload.records, stepwise ? `${saved.importId}:${part.partNo}` : undefined)) return;

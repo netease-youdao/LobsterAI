@@ -1,12 +1,13 @@
 import { payloadHash } from './canonical';
 
 export const RemoteRecoveryPolicyVersion = 1;
+export const ImportPartHashMismatch = 'Part payload hash mismatch';
 const causes = new Set(['protocol_requirement', 'capability_unavailable', 'projection_invalid', 'reference_unavailable', 'run_version_conflict', 'immutable_operation_conflict', 'state_conflict']);
 const capabilities = ['sync_retention_v2', 'reply_content_v1', 'input_schema_v2', 'input_attachments_v1', 'session_delete_v1'];
 const forbidden = new Set(['ACCESS_DENIED', 'DEVICE_NOT_READY', 'SESSION_DELETED', 'SYNC_TARGET_CHANGED', 'DEVICE_RETIRED', 'REMOTE_SYNC_STATE_CONFLICT']);
 export const RecoveryImmutableErrors = [
   'Operation ID already has different content', 'Immutable checkpoint page changed', 'Checkpoint page differs from frozen manifest',
-  'Immutable part cannot change', 'Import manifest cannot change', 'Part payload hash mismatch', 'Import tombstone cannot change',
+  'Immutable part cannot change', 'Import manifest cannot change', ImportPartHashMismatch, 'Import tombstone cannot change',
   'Immutable snapshot message conflicts with its tombstone', 'Immutable tombstone timestamp cannot change', 'Immutable snapshot object appears with different content',
 ];
 const invalid = new Set(['A source sequence cannot change content', 'Event hash mismatch', 'Object version has different content', 'Message identity and ordinal cannot change', 'Deleted message cannot be resurrected']);

@@ -1,11 +1,12 @@
 import { RemoteDeletion } from '../../shared/remote/deletions';
-import type { RetentionState } from '../../shared/remote/retention';
+import type { RetentionImport, RetentionState } from '../../shared/remote/retention';
 import { payloadHash, sameOwner, stableJson } from './canonical';
+import { ImportPartEncodingVersion } from './remoteImportPartEncoding';
 import { isRecoveryDependencyFailure } from './remoteRecoveryDependency';
 import type { RemoteStore, SyncRow } from './remoteStore';
 import { finishRecoveryRequest, readRecoveryLedger, RecoveryBudget, recoveryDependencyEvidence, RecoveryOutcome, RemoteRecoveryLimiter, reserveRecoveryRequest, reserveRecoveryRound } from './remoteSyncRecoveryLedger';
-import { recoveryCapabilityKey, recoveryFailure, RemoteRecoveryPolicyVersion } from './remoteSyncRecoveryPolicy';
-import { RemoteTaskSyncState,type TaskSyncContext, type TaskSyncRecord } from './remoteTaskSyncState';
+import { ImportPartHashMismatch, recoveryCapabilityKey, recoveryFailure, RemoteRecoveryPolicyVersion } from './remoteSyncRecoveryPolicy';
+import { RemoteTaskSyncState,type TaskSyncContext, TaskSyncFailureReason, type TaskSyncRecord } from './remoteTaskSyncState';
 
 const NEVER = Number.MAX_SAFE_INTEGER;
 interface Dependencies {
@@ -14,12 +15,43 @@ interface Dependencies {
   readState(row: SyncRow): Promise<RetentionState | null>;
   readImport(id: string): Promise<any>; validateImport(id: string, receipt: any): void;
   partsAvailable(id: string): Promise<boolean>;
+  retireImport(row: SyncRow, receipt: ImportReceipt): void;
   now?: () => number;
 }
-interface Evidence { state: string; manifestHash: string; stateVersion: string; targetStreamEpoch?: string }
-/** A query-only coordinator. Publication and ACKs remain owned by the original bridge. */
+interface ImportReceipt {
+  importId: string; sessionId: string; state: string; manifestHash: string; stateVersion: string; targetStreamEpoch?: string;
+  syncProtocolVersion?: number; expectedStreamEpoch?: string | null; committedSourceSeq?: string | null; committedSeq?: string | null;
+}
+interface PartFailureRecord { code?: number; httpStatus?: number; reason?: string; validation?: string }
+function rejectedPreviousEncoding(saved: { partEncodingVersion?: number; beginConfirmed?: boolean } | null, failure: PartFailureRecord | null): boolean {
+  return saved?.beginConfirmed === true && saved.partEncodingVersion === undefined
+    && failure?.code === 47006 && failure.httpStatus === 409 && failure.reason === TaskSyncFailureReason.Conflict
+    && failure.validation === ImportPartHashMismatch;
+}
+interface ImportBaseline extends RetentionImport {
+  sessionId: string; expectedSourceSeq: string; expectedServerSeq: string; stateVersion?: string;
+}
+function matchesUncommittedBaseline(context: TaskSyncContext, row: SyncRow, saved: ImportBaseline, receipt: ImportReceipt, remote: RetentionState): boolean {
+  const protocol = saved.syncProtocolVersion ?? 1;
+  const revision = /^[1-9]\d{0,18}$/u;
+  return ['expired', 'aborted'].includes(receipt.state) && receipt.committedSourceSeq == null && receipt.committedSeq == null
+    && typeof receipt.stateVersion === 'string' && revision.test(receipt.stateVersion)
+    && (saved.stateVersion === undefined || revision.test(saved.stateVersion) && BigInt(saved.stateVersion) <= BigInt(receipt.stateVersion))
+    && !remote.activeImport && !remote.deleted
+    && row.device_id === context.deviceId && row.session_id === saved.sessionId
+    && !!saved.owner && sameOwner(saved.owner, context.owner) && saved.deviceId === context.deviceId && !!saved.environment
+    && remote.deviceId === context.deviceId && remote.sessionId === row.session_id && remote.localSessionId === row.local_id
+    && (receipt.syncProtocolVersion ?? 1) === protocol && protocol === remote.syncProtocolVersion && protocol === row.sync_protocol_version
+    && remote.streamEpoch === row.stream_epoch && (saved.expectedStreamEpoch ?? null) === remote.streamEpoch
+    && (receipt.expectedStreamEpoch ?? null) === remote.streamEpoch
+    && (protocol === 1 || !!saved.targetStreamEpoch && saved.targetStreamEpoch === receipt.targetStreamEpoch)
+    && remote.lastSourceSeq === saved.expectedSourceSeq && remote.lastSourceSeq === String(row.ack_seq)
+    && remote.lastSeq === saved.expectedServerSeq && remote.lastSeq === row.server_seq;
+}
+/** Only state queries go over the wire. Publication, terminal cleanup and ACKs belong to the original bridge. */
 export class RemoteLegacyRecovery {
-  private evidence = new Map<string, Evidence>();
+  private evidence = new Map<string, ImportReceipt>();
+  private lastContext = '';
   private busy = false;
   constructor(private readonly deps: Dependencies) {}
   private dependencyEpoch(): number | null { return this.deps.dependencyEpoch ? this.deps.dependencyEpoch() : 0; }
@@ -47,6 +79,11 @@ export class RemoteLegacyRecovery {
     if (this.busy || !current()) return;
     this.busy = true;
     try {
+      const activeContext = stableJson(context);
+      if (activeContext !== this.lastContext) {
+        this.deps.tasks.wakePreviousPartEncoding(context);
+        this.lastContext = activeContext;
+      }
       for (const initial of this.deps.tasks.recoveryCandidates(context)) {
         if (!current()) return;
         const id = initial.local_session_id, row = this.deps.store.sync(id), saved: any = this.deps.store.get(`import:${id}`);
@@ -55,7 +92,8 @@ export class RemoteLegacyRecovery {
         const allowed = (): boolean => current() && this.coreMatches(context, row, captured) && this.deps.admitted(id);
         let admitted = false;
         try { admitted = allowed(); } catch { /* An unreadable admission ledger cannot grant recovery. */ }
-        const failure = recoveryFailure(this.deps.store.get(`syncFailure:${id}`));
+        const failureRecord = this.deps.store.get<PartFailureRecord>(`syncFailure:${id}`);
+        const failure = recoveryFailure(failureRecord);
         const ledger = this.deps.tasks.recoveryLedger(initial);
         if (!admitted) { this.deps.tasks.saveRecovery(context, initial, null, Math.max(initial.server_retry_at, this.now + 60000)); continue; }
         if (!failure || !ledger) { this.persist(context, row, captured, initial, null, NEVER); continue; }
@@ -68,8 +106,13 @@ export class RemoteLegacyRecovery {
         const currentDependencyEpoch = this.dependencyEpoch();
         const dependencyEpoch = recoveryDependencyEvidence(ledger, failureKey, currentDependencyEpoch, this.now);
         if (dependencyEpoch === null || currentDependencyEpoch === null) { this.persist(context, row, captured, initial, ledger, NEVER); continue; }
-        const evidenceKey = payloadHash([capabilityKey, RemoteRecoveryPolicyVersion, expired, dependencyEpoch]);
         const contextKey = payloadHash([context, captured]);
+        const oldPartConflict = rejectedPreviousEncoding(saved, failureRecord);
+        const ordinaryEvidence = [capabilityKey, RemoteRecoveryPolicyVersion, expired, dependencyEpoch];
+        const previous = oldPartConflict && ledger.rounds.find(round => round.outcome === RecoveryOutcome.Pending
+          && (round.failures < RecoveryBudget.Failures || (round.inflight?.until ?? 0) > this.now)
+          && round.failureKey === failureKey && round.operationKey === operationKey && round.contextKey === contextKey);
+        const evidenceKey = previous ? previous.evidenceKey : payloadHash(oldPartConflict ? [...ordinaryEvidence, ImportPartEncodingVersion] : ordinaryEvidence);
         const reservation = reserveRecoveryRound(ledger, { failureKey, evidenceKey, contextKey, operationKey, now: this.now, dependencyEpoch });
         const future = deadlines.filter(deadline => deadline > this.now);
         if (!reservation) {
@@ -98,7 +141,9 @@ export class RemoteLegacyRecovery {
               const finished = finishRecoveryRequest(request.ledger, request.token, { success: true, now: this.now });
               if (finished && this.persist(context, row, captured, claimed, finished, this.now)) {
                 if (this.evidence.size >= 50) this.evidence.delete(this.evidence.keys().next().value!);
-                this.evidence.set(round.attemptId, { state: receipt.state, manifestHash: receipt.manifestHash, stateVersion: receipt.stateVersion, targetStreamEpoch: receipt.targetStreamEpoch });
+                const { importId, sessionId, state, manifestHash, stateVersion, targetStreamEpoch, syncProtocolVersion, expectedStreamEpoch, committedSourceSeq, committedSeq } = receipt;
+                this.evidence.set(round.attemptId, { importId, sessionId, state, manifestHash, stateVersion, targetStreamEpoch,
+                  syncProtocolVersion, expectedStreamEpoch, committedSourceSeq, committedSeq });
               }
               return;
             }
@@ -121,11 +166,17 @@ export class RemoteLegacyRecovery {
                 && failure.code === 47006 && this.deps.store.get<any>(`syncFailure:${id}`)?.validation === 'Changing the current run must advance controlVersion';
             }
             if (!allowed()) return;
-            if (remote?.deleted || failure.cause === 'immutable_operation_conflict' && known?.state !== 'committed'
-              || failure.code === 47006 && known && ['expired', 'aborted'].includes(known.state) && failure.cause !== 'run_version_conflict') safe = false;
+            const retire = safe && oldPartConflict && known && remote && matchesUncommittedBaseline(context, row, saved, known, remote);
+            if (remote?.deleted || !retire && (failure.cause === 'immutable_operation_conflict' && known?.state !== 'committed'
+              || failure.code === 47006 && known && ['expired', 'aborted'].includes(known.state) && failure.cause !== 'run_version_conflict')) safe = false;
             const finished = finishRecoveryRequest(request.ledger, request.token, { success: true, now: this.now,
               outcome: safe ? RecoveryOutcome.Verified : RecoveryOutcome.Blocked });
-            if (finished && this.persist(context, row, captured, claimed, finished, future.length ? Math.min(...future) : NEVER, safe)) this.evidence.delete(round.attemptId);
+            if (finished) this.deps.store.transaction(() => {
+              if (retire && !rejectedPreviousEncoding(this.deps.store.get(`import:${id}`), this.deps.store.get(`syncFailure:${id}`))) return;
+              if (!this.persist(context, row, captured, claimed, finished, future.length ? Math.min(...future) : NEVER, safe)) return;
+              if (retire && known) this.deps.retireImport(row, known);
+              this.evidence.delete(round.attemptId);
+            });
           } catch (error) {
             if (!allowed()) return;
             const status = Number((error as { httpStatus?: number }).httpStatus);

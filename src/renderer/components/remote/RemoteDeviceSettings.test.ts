@@ -71,6 +71,28 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('current remote device settings', () => {
+  test('shows the online device without a turn-off action, and offers to save only a pending local disable', () => {
+    const online = render();
+    expect(online.html).toContain(i18nService.t('remoteOnline'));
+    expect(online.html).not.toMatch(/关闭手机连接|Turn off phone access/u);
+    expect(online.button('remoteRetrySaveDisable')).toBeUndefined();
+
+    harness.snapshot.state = { ...connected, enabled: false, connected: false };
+    expect(render().button('remoteEnableConnection')).toBeDefined();
+    expect(render().button('remoteRetrySaveDisable')).toBeUndefined();
+
+    harness.snapshot.state = { ...harness.snapshot.state, localDisableUnsaved: true };
+    const pending = render();
+    expect(pending.html).toContain(i18nService.t('remoteLocalDisableUnsaved'));
+    const save = pending.button('remoteRetrySaveDisable');
+    click(save);
+    expect(harness.submit.mock.calls).toEqual([[{ enabled: false }]]);
+
+    harness.snapshot.state = connected;
+    click(save);
+    expect(harness.submit).toHaveBeenCalledTimes(1);
+  });
+
   test('shows deletion recovery separately from a real control failure and opens logs without opening a deleted task', () => {
     const openFolder = vi.fn(async () => undefined);
     vi.stubGlobal('window', { electron: { log: { openFolder } } });

@@ -8,7 +8,7 @@ import { displayTaskCanRetry, readRemoteDisplayTaskHealth, type TaskSyncContext,
 import { projectionFault, projectionProbeEligible } from './remoteProjectionFaults';
 import type { SyncRow } from './remoteStore';
 import { readRecoveryLedger, recoveryDisplay, type RecoveryLedger,RecoveryOutcome } from './remoteSyncRecoveryLedger';
-import { RemoteRecoveryPolicyVersion } from './remoteSyncRecoveryPolicy';
+import { ImportPartHashMismatch, RemoteRecoveryPolicyVersion } from './remoteSyncRecoveryPolicy';
 import { emitCommittedTelemetry, SyncTelemetry } from './remoteSyncTelemetry';
 import { captureRemoteTelemetry } from './remoteTelemetry';
 
@@ -184,8 +184,20 @@ export class RemoteTaskSyncState {
       AND phase='isolated' AND scope='session' AND server_retry_at<=? AND auto_probe_next_at<=?
       ORDER BY auto_probe_next_at,local_session_id LIMIT 50`).all(...identity(context), this.now(), this.now()) as TaskSyncRecord[];
   }
+  /** Reopen only the pre-fix, parked history probes for the part encoder. Preserve their request budget. */
+  wakePreviousPartEncoding(context: TaskSyncContext): void {
+    this.db.prepare(`UPDATE remote_sync_task_state AS t SET auto_probe_next_at=server_retry_at,auto_probe_version=2
+      WHERE owner_user_id=? AND owner_scope_key=? AND target_key=? AND device_id=?
+        AND phase='isolated' AND scope='session' AND reason=? AND auto_probe_version=1
+        AND EXISTS(SELECT 1 FROM remote_state f WHERE f.key='syncFailure:'||t.local_session_id
+          AND CASE WHEN json_valid(f.value) THEN json_extract(f.value,'$.validation')=? AND json_extract(f.value,'$.httpStatus')=409
+            AND json_extract(f.value,'$.code')=47006 AND json_extract(f.value,'$.reason')=? ELSE 0 END)
+        AND EXISTS(SELECT 1 FROM remote_state i WHERE i.key='import:'||t.local_session_id
+          AND CASE WHEN json_valid(i.value) THEN json_type(i.value,'$.partEncodingVersion') IS NULL ELSE 0 END)`)
+      .run(...identity(context), TaskSyncFailureReason.Conflict, ImportPartHashMismatch, TaskSyncFailureReason.Conflict);
+  }
   scheduleRecovery(context: TaskSyncContext, id: string): void {
-    this.db.prepare(`UPDATE remote_sync_task_state SET auto_probe_next_at=MAX(server_retry_at,?),auto_probe_version=?
+    this.db.prepare(`UPDATE remote_sync_task_state SET auto_probe_next_at=MAX(server_retry_at,?),auto_probe_version=MAX(auto_probe_version,?)
       WHERE owner_user_id=? AND owner_scope_key=? AND target_key=? AND device_id=? AND local_session_id=? AND phase='isolated' AND scope='session'`)
       .run(this.now() + Math.ceil(30000 * (0.8 + this.random() * 0.4)), RemoteRecoveryPolicyVersion, ...this.args(context, id));
     this.report(context, id, SyncTelemetry.Stage.Reconcile, SyncTelemetry.Outcome.Deferred, SyncTelemetry.Reason.RetryDeferred);
@@ -201,7 +213,7 @@ export class RemoteTaskSyncState {
   saveRecovery(context: TaskSyncContext, expected: TaskSyncRecord, ledger: RecoveryLedger | null, nextAt: number, promote = false): boolean {
     const raw = ledger ? JSON.stringify(ledger) : expected.auto_probe_json ?? '{}';
     if (ledger && !readRecoveryLedger(raw) || !Number.isSafeInteger(nextAt) || nextAt < 0) return false;
-    const changed = this.db.prepare(`UPDATE remote_sync_task_state SET auto_probe_json=?,auto_probe_next_at=?,auto_probe_version=?,auto_probe_revision=auto_probe_revision+1,
+    const changed = this.db.prepare(`UPDATE remote_sync_task_state SET auto_probe_json=?,auto_probe_next_at=?,auto_probe_version=MAX(auto_probe_version,?),auto_probe_revision=auto_probe_revision+1,
       phase=CASE WHEN ? THEN 'reconciling' ELSE phase END,next_retry_at=CASE WHEN ? THEN server_retry_at ELSE next_retry_at END
       WHERE owner_user_id=? AND owner_scope_key=? AND target_key=? AND device_id=? AND local_session_id=?
       AND phase=? AND reason=? AND fingerprint=? AND failure_count=? AND auto_probe_revision=? AND auto_probe_json=?`)

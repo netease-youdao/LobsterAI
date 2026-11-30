@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { build } from 'esbuild';
 import fs from 'fs';
 import { createRequire } from 'module';
@@ -12,9 +12,11 @@ import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteImportValidation, RemoteRetention } from '../../shared/remote/retention';
 import { payloadHash, stableJson } from './canonical';
 import { RemoteBridge } from './remoteBridge';
+import { ImportPartEncodingVersion } from './remoteImportPartEncoding';
 import { RemoteImportSnapshotError, RemoteImportSnapshots } from './remoteImportSnapshots';
 import type { ImportSnapshotIdentity, ImportSnapshotPackage } from './remoteImportSnapshotWorker';
 import { RemoteStore } from './remoteStore';
+import { ImportPartHashMismatch } from './remoteSyncRecoveryPolicy';
 import { RemoteSyncTargetStore } from './remoteSyncTargetStore';
 import { RemoteTaskSyncState, TaskSyncPhase } from './remoteTaskSyncState';
 
@@ -78,6 +80,137 @@ function buildCapturedSnapshot(f: ReturnType<typeof fixture>, identity: ImportSn
 }
 
 describe('immutable import snapshot worker', () => {
+  it('keeps the original frozen file and receipt when the outer recovery transaction rolls back', async () => {
+    const f = bridgeFixture(), identity = f.identity();
+    const frozen = await f.snapshots.create(randomUUID(), identity, () => true);
+    const original = saved(f, { fileSet: frozen.fileSet, parts: frozen.parts, manifest: frozen.manifest, beginConfirmed: true });
+    f.store.put('import:task', original);
+    const receipt = { state: 'expired', importId: original.importId, sessionId: original.sessionId, manifestHash: frozen.manifest.manifestHash };
+    const release = vi.spyOn(f.snapshots, 'release');
+    f.bridge.verifiedImports.set(original.importId, receipt);
+
+    expect(() => f.store.transaction(() => {
+      f.bridge.discardImport(f.store.sync('task'), original, receipt);
+      throw new Error('rollback');
+    })).toThrow('rollback');
+
+    expect(f.store.get('import:task')).toEqual(original);
+    expect(f.bridge.verifiedImports.has(original.importId)).toBe(true);
+    expect(release).not.toHaveBeenCalled();
+    expect(await f.snapshots.exists(frozen.fileSet, frozen.parts)).toBe(true);
+  });
+
+  it('recovers a parked v2 hash mismatch by committing a fresh wire-compatible snapshot', async () => {
+    const f = bridgeFixture(fixture(0)), { bridge, store, db } = f;
+    const previous = store.sync('task')!, epoch = randomUUID();
+    const target = bridge.targets.activateLegacy({ owner, deviceId: 'desktop', legacyStates: [{ localSessionId: previous.local_id,
+      deviceId: previous.device_id, sessionId: previous.session_id, syncProtocolVersion: previous.sync_protocol_version,
+      streamEpoch: previous.stream_epoch, lastSourceSeq: String(previous.ack_seq), lastSeq: previous.server_seq,
+      sourcePurgeSeq: previous.source_purge_seq, eventPurgeSeq: previous.event_purge_seq }] });
+    bridge.targetId = target.targetId;
+    store.setProjectionIdentity(target.targetId, owner, 'desktop');
+    store.setFileEnvironment(target.targetId);
+    const context = bridge.taskContext();
+    bridge.retentionSupported = true;
+    bridge.fenceCheckedAt = Date.now();
+    bridge.capabilitySnapshot = { capabilities: [RemoteRetention.Capability], syncRetention: { version: RemoteRetention.Version } };
+    vi.spyOn(bridge, 'schedule').mockImplementation(() => {});
+    store.transaction(() => {
+      db.prepare('INSERT INTO cowork_messages VALUES (?,?,?,?,?,?,?)')
+        .run('escape', 'task', 'assistant', '\u001b[32mOK\u001b[0m', '{}', 2, 1);
+      store.project('task');
+    });
+    db.prepare(`UPDATE remote_sync SET ack_seq=568,source_seq=569,server_seq='554',needs_snapshot=1,
+      sync_protocol_version=2,stream_epoch=? WHERE local_id='task'`).run(epoch);
+    const row = store.sync('task')!;
+    const records = (db.prepare('SELECT record_json FROM remote_projection WHERE session_id=? ORDER BY object_key').all('task') as Array<{ record_json: string }>)
+      .map(entry => JSON.parse(entry.record_json));
+    const oldWire = stableJson({ records }), oldId = randomUUID();
+    const parts = [{ partNo: 0, payloadHash: payloadHash({ records }), byteSize: Buffer.byteLength(oldWire) }];
+    const old = saved(f, { importId: oldId, fileSet: oldId, environment: context.target, parts,
+      manifest: { partCount: 1, manifestHash: payloadHash(parts), recordCounts: { 'message.upsert': 1, 'session.upsert': 1 } },
+      beginConfirmed: true, beginAttempted: true, expectedSourceSeq: '568', expectedServerSeq: '554',
+      syncProtocolVersion: 2, expectedStreamEpoch: epoch, targetStreamEpoch: epoch });
+    store.put('import:task', old);
+    const oldDir = path.join(f.directory, 'remote-import-snapshots', oldId);
+    fs.mkdirSync(oldDir, { recursive: true }); fs.writeFileSync(path.join(oldDir, '0.json'), oldWire);
+    const failure = { code: 47006, httpStatus: 409, reason: 'IDEMPOTENCY_CONFLICT', blocked: true,
+      validation: ImportPartHashMismatch, syncDiagnostic: { version: 1, cause: 'immutable_operation_conflict' } };
+    store.put('syncFailure:task', failure);
+    bridge.taskSync.fail(context, 'task', { phase: TaskSyncPhase.Isolated, scope: 'session', reason: failure.reason });
+    db.prepare('UPDATE remote_sync_task_state SET auto_probe_version=1,auto_probe_next_at=?').run(Number.MAX_SAFE_INTEGER);
+
+    const requests: string[] = [];
+    const remote = { localSessionId: 'task', sessionId: row.session_id, deviceId: row.device_id, syncProtocolVersion: 2,
+      streamEpoch: epoch, lastSourceSeq: '568', lastSeq: '554', sourcePurgeSeq: '0', eventPurgeSeq: '0', activeImport: null, deleted: false };
+    let nextId: string | undefined;
+    f.request.mockImplementation(async (_actor, pathname, init) => {
+      requests.push(init.method + ' ' + pathname);
+      expect(store.sync('task')!.ack_seq).toBe(568);
+      if (init.method === 'GET' && pathname.endsWith('/' + oldId)) return ok({ ...old, manifestHash: old.manifest.manifestHash,
+        state: 'expired', stateVersion: '2', committedSourceSeq: null, committedSeq: null });
+      if (init.method === 'GET' && pathname.includes('/sync/state?')) return ok(remote);
+      const pending = store.get<any>('import:task');
+      expect(pending).toMatchObject({ partEncodingVersion: ImportPartEncodingVersion, snapshotEpoch: f.snapshots.identity('task', owner, 'desktop', context.target).snapshotEpoch });
+      expect(pending.importId).not.toBe(oldId);
+      const receipt = { importId: pending.importId, sessionId: row.session_id, syncProtocolVersion: 2,
+        targetStreamEpoch: epoch, manifestHash: pending.manifest.manifestHash };
+      if (init.method === 'POST' && pathname.endsWith('/sync/imports')) {
+        nextId = pending.importId;
+        return ok({ ...receipt, state: 'uploading', stateVersion: '1' });
+      }
+      if (init.method === 'PUT' && pathname.endsWith('/' + nextId + '/parts/0')) {
+        // Jackson's fixed reference spelling for this fixture, independent of the desktop encoder.
+        const canonical = oldWire.replaceAll('\\u001b', '\\u001B');
+        expect(canonical).not.toBe(oldWire);
+        const wire = String(init.body), body = JSON.parse(wire);
+        expect(wire).toContain('"payload":' + canonical);
+        const digest = createHash('sha256').update(canonical).digest('hex');
+        expect(body.payloadHash).toBe(digest);
+        return ok({ partNo: 0, payloadHash: digest, byteSize: Buffer.byteLength(canonical) });
+      }
+      if (init.method === 'POST' && pathname.endsWith('/' + nextId + '/commit')) {
+        return ok({ ...receipt, state: 'committed', committedSourceSeq: '569', committedSeq: '555',
+          streamEpoch: epoch, sourcePurgeSeq: '569', eventPurgeSeq: '0' });
+      }
+      throw new Error('Unexpected test request ' + init.method + ' ' + pathname);
+    });
+    await bridge.automaticRecovery.tick(context, () => true);
+    expect(store.get('import:task')).toEqual(old);
+    await bridge.automaticRecovery.tick(context, () => true);
+    expect(requests).toHaveLength(2);
+    expect(store.get('import:task')).toBeNull();
+    expect(store.sync('task')!.ack_seq).toBe(568);
+    await bridge.syncSessions();
+    expect(store.sync('task')).toMatchObject({ local_id: 'task', session_id: row.session_id, ack_seq: 569, server_seq: '555', needs_snapshot: 0 });
+    expect(store.get('import:task')).toBeNull();
+    expect(store.get('syncFailure:task')).toBeNull();
+    expect(requests.filter(request => !request.startsWith('GET '))).toEqual([
+      'POST /api/remote/v1/sync/imports', 'PUT /api/remote/v1/sync/imports/' + nextId + '/parts/0',
+      'POST /api/remote/v1/sync/imports/' + nextId + '/commit',
+    ]);
+    expect(bridge.deps.execute).not.toHaveBeenCalled();
+  });
+
+  it('seals Jackson control escapes and still reads an immutable part from an older desktop', async () => {
+    const f = fixture(0);
+    const record = { eventType: 'message.upsert', payload: { text: '\u001b[0m', literal: String.raw`\u001b` } };
+    f.db.prepare('INSERT INTO remote_projection VALUES (?,?,?,?,?)').run('task', 'message:escape', 'hash', 1, stableJson(record));
+    const result = await f.snapshots.create(randomUUID(), f.identity(), () => true);
+    const part = result.parts[0];
+    const wire = await f.snapshots.read(result.fileSet, part, () => true);
+    expect(wire).toContain(String.raw`"text":"\u001B[0m"`);
+    expect(wire).toContain(String.raw`"literal":"\\u001b"`);
+    expect(part.payloadHash).toBe(createHash('sha256').update(wire).digest('hex'));
+    expect(part.byteSize).toBe(Buffer.byteLength(wire));
+
+    const legacy = stableJson(JSON.parse(wire)), oldSet = randomUUID();
+    const directory = path.join(f.directory, 'remote-import-snapshots', oldSet);
+    fs.mkdirSync(directory);
+    fs.writeFileSync(path.join(directory, '0.json'), legacy);
+    const oldPart = { partNo: 0, payloadHash: createHash('sha256').update(legacy).digest('hex'), byteSize: Buffer.byteLength(legacy) };
+    expect(await f.snapshots.read(oldSet, oldPart, () => true)).toBe(legacy);
+  });
   it('waits for this task projection and rejects a dirty marker added after identity capture in the actual worker', async () => {
     const f = fixture(), identity = f.identity();
     f.db.prepare('INSERT INTO remote_dirty VALUES (?)').run('task');

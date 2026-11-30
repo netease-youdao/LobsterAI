@@ -5,7 +5,8 @@ import path from 'path';
 import { parentPort, workerData } from 'worker_threads';
 
 import type { RemoteOwner } from '../../shared/remote/constants';
-import { payloadHash, sameOwner, stableJson } from './canonical';
+import { payloadHash, sameOwner } from './canonical';
+import { importSnapshotJson } from './remoteImportPartEncoding';
 
 export const IMPORT_PART_BYTES = 600 * 1024;
 const SNAPSHOT_BYTES = 256 * 1024 * 1024;
@@ -67,7 +68,7 @@ function build(work: Extract<ImportSnapshotWork, { operation: 'build' }>): Impor
       for (const { record_json: json } of rows) {
         checkBudget();
         const record = JSON.parse(json) as { eventType: string };
-        const encoded = stableJson(record), size = Buffer.byteLength(encoded);
+        const encoded = importSnapshotJson(record), size = Buffer.byteLength(encoded);
         if (size + 14 > IMPORT_PART_BYTES) throw new Error('REMOTE_IMPORT_RECORD_LIMIT');
         if (records.length && (records.length >= 1000 || bytes + 1 + size > IMPORT_PART_BYTES)) flush();
         bytes += (records.length ? 1 : 0) + size; records.push(encoded);
