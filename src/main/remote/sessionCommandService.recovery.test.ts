@@ -409,3 +409,23 @@ it('settles only the original model refusal without changing the previous select
   expect(f.remote.get(`inputOperation:${operationId}`)).toEqual({ phase: RemoteInputOperationPhase.KnownNotApplied });
   expect(f.remote.get('inputFence:task')).toBeNull();
 });
+
+it('admits a new desktop message only after reading the repaired terminal for the original request', async () => {
+  const f = fixture();
+  f.pendingRun();
+  f.remote.put('gatewayRun:task', { runId: 'request', remoteRunId: 'original-run', sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION });
+  const callOps = vi.fn().mockResolvedValueOnce({ status: 'unknown', mayRepairInterruptedTurn: true })
+    .mockResolvedValueOnce(true).mockResolvedValueOnce({ status: 'interrupted', hasActiveRun: false });
+  const evidence = new DshRemoteTurnEvidence(() => ({ remote: f.remote,
+    getSession: () => ({ claudeSessionId: DSH_SESSION_ID_PREFIX + 'native' }),
+    runSessionTransaction: operation => f.remote.transaction(operation) }), () => ({ callOps }) as unknown as DshTypertClient);
+  Object.assign(f.runtime, { querySessionRecovery: (id: string, request: string, _pid: number, check: () => void) =>
+    evidence.query(id, request, check, true) });
+  const dispatch = vi.fn(async () => ({ success: true }));
+  expect(await f.service.submit({ sessionId: 'task' }, false, dispatch)).toEqual({ success: true });
+  expect(callOps.mock.calls.map(([action]) => action)).toEqual([
+    DshOpsAction.InspectRemoteTurn, DshOpsAction.RepairInterruptedRemoteTurn, DshOpsAction.InspectRemoteTurn,
+  ]);
+  expect(f.remote.run('task')?.status).toBe('interrupted');
+  expect(dispatch).toHaveBeenCalledTimes(1);
+});

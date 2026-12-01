@@ -2409,7 +2409,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   }
 
   querySessionRecovery(sessionId: string, requestId?: string, _writerPid?: number, beforeApply?: () => void) {
-    return this.remoteEvidence.query(sessionId, requestId, this.activeTurns.has(sessionId) ? undefined : beforeApply);
+    return this.remoteEvidence.query(sessionId, requestId, this.activeTurns.has(sessionId) ? undefined : beforeApply, true);
   }
 
   cancelSessionConfirmed(sessionId: string, timeoutMs?: number, checkAccess?: () => void): Promise<boolean> {

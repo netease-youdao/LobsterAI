@@ -369,12 +369,45 @@ export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = fa
       revision !== undefined ? WINDOW_SIZE : PAGE_SIZE);
     // A cold log cannot attest current ownership of a live tool/turn.
     const cold = { ...evidence, canCancel: false };
+    if (evidence.status === 'running' && evidence.accepted && evidence.canCancel && !evidence.cancellableChildren.length) cold.mayRepairInterruptedTurn = true;
     if (cold.status === 'running' || cold.status === 'queued') { cold.status = UNKNOWN; cold.interactionOwned = false; }
     if (revision === undefined) return cold;
     if ((await persistence.stat(sessionId))?.revision !== revision) return { status: UNKNOWN };
     return replayPage(persistence, key, revision, payload.afterSeq, cold);
   } finally {
     await handle.close();
+  }
+}
+
+// Only DSH's exclusive writer can establish that an open journal tail lost its owner.
+export async function repairInterruptedRemoteTurn(ctx, payload, interruptedTurnClosers) {
+  const { sessionId, requestId } = payload ?? {};
+  if (typeof sessionId !== 'string' || !sessionId || typeof requestId !== 'string' || !requestId
+    || ctx.get('agents')?.get(sessionId)) return false;
+  const persistence = ctx.get('sessionPersistence');
+  if (!persistence) return false;
+  let writer;
+  try {
+    writer = await persistence.open(sessionId, 'write');
+  } catch (error) {
+    if (error?.name === 'SessionAlreadyOwnedError' || error?.name === 'SessionPersistenceNotFoundError') return false;
+    throw error;
+  }
+  try {
+    const { events } = await writer.read(0);
+    const inspect = rows => inspectRemoteTurn(rows, writer.inheritedEventCount, requestId);
+    const current = inspect(events);
+    if (!current.accepted || current.status !== 'running' || !current.canCancel || current.cancellableChildren.length) return false;
+    // Use the same tool-result and turn closers as native resume, without activating an agent.
+    const closers = interruptedTurnClosers(events);
+    if (!closers.length) return false;
+    const repaired = inspect([...events, ...closers]);
+    if (repaired.status !== 'interrupted' || repaired.hasActiveRun) return false;
+    await writer.append(closers);
+    await writer.flush();
+    return true;
+  } finally {
+    await writer.close();
   }
 }
 

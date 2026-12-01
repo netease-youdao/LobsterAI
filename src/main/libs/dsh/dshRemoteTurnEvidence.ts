@@ -17,7 +17,7 @@ export const DshRemoteTurnStatus = {
   Succeeded: 'succeeded', Failed: 'failed', Cancelled: 'cancelled', Interrupted: 'interrupted',
 } as const;
 type DshRemoteTurnStatus = typeof DshRemoteTurnStatus[keyof typeof DshRemoteTurnStatus];
-type Evidence = { status: DshRemoteTurnStatus; turn?: number; canCancel?: boolean; hasActiveRun?: boolean; records?: Record<string, unknown>[]; hasMore?: boolean };
+type Evidence = { status: DshRemoteTurnStatus; turn?: number; canCancel?: boolean; hasActiveRun?: boolean; records?: Record<string, unknown>[]; hasMore?: boolean; mayRepairInterruptedTurn?: boolean };
 interface Binding {
   gatewayBootId: string;
   sessionKey: string;
@@ -146,7 +146,7 @@ export class DshRemoteTurnEvidence {
       status: DshRemoteTurnStatus.Succeeded, hasActiveRun: false };
   }
 
-  async query(sessionId: string, requestId?: string, beforeApply?: () => void): Promise<CoworkSessionRecoverySnapshot | null> {
+  async query(sessionId: string, requestId?: string, beforeApply?: () => void, repairInterrupted = false): Promise<CoworkSessionRecoverySnapshot | null> {
     const binding = this.binding(sessionId, requestId);
     const client = this.getClient();
     if (!binding && beforeApply && requestId) return this.previousScheduledOutcome(sessionId, requestId, beforeApply);
@@ -164,6 +164,15 @@ export class DshRemoteTurnEvidence {
       const current = this.binding(sessionId, binding.runId);
       if (current?.sessionKey !== binding.sessionKey || current.remoteRunId !== binding.remoteRunId) return null;
       beforeApply?.();
+      if (repairInterrupted && beforeApply && evidence.mayRepairInterruptedTurn === true) {
+        repairInterrupted = false;
+        if (await client.callOps<boolean>(DshOpsAction.RepairInterruptedRemoteTurn, {
+          sessionId: binding.sessionKey, requestId: binding.runId,
+        }, AbortSignal.timeout(4_000), beforeApply) === true) {
+          beforeApply();
+          continue; // Re-read the committed native terminal and replay through the normal cursor.
+        }
+      }
       if (afterSeq === undefined || !this.applyPage || !store) break;
       if (!evidence.records?.length) {
         if (evidence.hasMore || evidence.status !== DshRemoteTurnStatus.Unknown && !Array.isArray(evidence.records)) throw new Error('Incomplete DSH transcript page');

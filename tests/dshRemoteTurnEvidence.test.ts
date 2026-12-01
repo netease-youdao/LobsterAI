@@ -278,6 +278,42 @@ test('keep normal job output unless this job belonged to the last user-aborted t
   expect(abandoned([registered, normal, nextTurn, aborted])).toBe(false);
 });
 
+test('crash repair exclusively closes the original abandoned turn once', async () => {
+  const { repairInterruptedRemoteTurn } = await import(plugin);
+  const events = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1), row(3, 'tool/call', { callId: 'x' })];
+  const close = vi.fn(), flush = vi.fn();
+  const append = vi.fn(async (rows: typeof events) => { events.push(...rows); });
+  const open = vi.fn(async () => ({ read: async () => ({ events }), inheritedEventCount: 0, close, flush, append }));
+  const ctx = { get: (name: string) => name === 'sessionPersistence' ? { open } : undefined };
+  const closers = () => [row(4, 'turn/end', { turn: 1, reason: { kind: 'interrupted' } })];
+  const repair = (requestId: string) => repairInterruptedRemoteTurn(ctx, { sessionId: 's', requestId }, closers);
+  expect(await repair('other')).toBe(false);
+  open.mockRejectedValueOnce(Object.assign(new Error('owned'), { name: 'SessionAlreadyOwnedError' }));
+  expect(await repair('a')).toBe(false);
+  expect(append).not.toHaveBeenCalled();
+  expect(await repair('a')).toBe(true);
+  expect(open).toHaveBeenLastCalledWith('s', 'write');
+  expect(await repair('a')).toBe(false);
+  expect(append).toHaveBeenCalledTimes(1);
+  expect(flush).toHaveBeenCalledTimes(1);
+  expect(close).toHaveBeenCalledTimes(3);
+});
+
+test('crash repair preserves shared turns, pending inputs and delegated work', async () => {
+  const { repairInterruptedRemoteTurn } = await import(plugin);
+  const base = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1)];
+  for (const tail of [row(3, 'user/message', input('b')), inbox(3, [input('b')]), row(3, 'subagent/catalog', { childId: 'child' })]) {
+    const append = vi.fn(), close = vi.fn();
+    const ctx = { get: (name: string) => name === 'sessionPersistence' ? {
+      open: async () => ({ read: async () => ({ events: [...base, tail] }), inheritedEventCount: 0, append, close }),
+    } : undefined };
+    expect(await repairInterruptedRemoteTurn(ctx, { sessionId: 's', requestId: 'a' },
+      () => [row(4, 'turn/end', { turn: 1, reason: { kind: 'interrupted' } })])).toBe(false);
+    expect(append).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledOnce();
+  }
+});
+
 test('a scheduled auto-approval policy notice preserves the exact request outcome', () => {
   const policy = (seq: number, value: string) => row(seq, 'approval/policy', { policy: value });
   const notice = { id: 'policy-notice', role: 'user', source: { kind: 'user-approval' },
