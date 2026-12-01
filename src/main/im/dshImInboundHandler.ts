@@ -769,6 +769,10 @@ export class DshImInboundHandler {
     const titleThreadId = telegramTopic?.threadId ?? topic?.threadId;
     const prefix = getPlatformTitlePrefix(platform);
     const groupTitle = titlePeer ? `[${prefix}] ${buildChannelDisplayName(titlePeer)}${titleThreadId ? ` · ${titleThreadId}` : ''}` : null;
+    const openId = !groupId && platform === RetainedImPlatform.Feishu && latestEvent.senderId?.startsWith('ou_')
+      ? latestEvent.senderId : undefined;
+    const feishuDirectTitle = openId ? `[${prefix}] ${openId}` : undefined;
+    const previousPeerLabel = (senderName || chatId).slice(0, 32);
     const ordinaryGroup = sharedGroupId(latestEvent, groupId, !!topic);
     // Weixin's single-account routes use the native user ID. Multi-bot routes
     // use the peer kind so a new DM can never be adopted as an untyped group.
@@ -820,10 +824,10 @@ export class DshImInboundHandler {
             ownerLabel: t('imWeixinOwnerSessionTitle'),
             contactLabelPrefix: t('imWeixinContactSessionPrefix'),
           })
-        : (senderName || chatId).slice(0, 32);
+        : previousPeerLabel;
       const ownershipArgs: [string?, CreateCoworkSessionOptions?] = store.remote ? [undefined, automationSessionOptions(store, sourceId)] : [];
       session = this.deps.coworkStore.createSession(
-        groupTitle ?? `[${prefix}] ${label}`,
+        groupTitle ?? feishuDirectTitle ?? `[${prefix}] ${label}`,
         resolvedCwd,
         '',
         'auto',
@@ -848,7 +852,14 @@ export class DshImInboundHandler {
         this.deps.imStore.updateSessionLastActive(storedChatId, storedPlatform, agentId);
       }
       // Only replace the previous generated title when this inbound event proves its value.
-      if (groupTitle && !topic && storedChatId === chatId && session.title === `[${prefix}] ${(senderName || chatId).slice(0, 32)}`) {
+      const previousTitle = `[${prefix}] ${previousPeerLabel}`;
+      const legacyDirectTitle = legacyDirect && openId
+        ? `[${prefix}] ${buildChannelDisplayName(`${ImPeerKind.Direct}:${openId}`)}` : undefined;
+      if (feishuDirectTitle && session.title !== feishuDirectTitle
+        && (session.title === previousTitle || session.title === legacyDirectTitle)) {
+        this.deps.coworkStore.updateSession(session.id, { title: feishuDirectTitle }, { touchUpdatedAt: false });
+        this.deps.notifySessionsChanged?.(session.id);
+      } else if (groupTitle && !topic && storedChatId === chatId && session.title === previousTitle) {
         this.deps.coworkStore.updateSession(session.id, { title: groupTitle }, { touchUpdatedAt: false });
       }
     }
@@ -947,6 +958,7 @@ export class DshImInboundHandler {
     try {
       outcome = await this.runTurnAndAwaitOutcome(sessionId, modelPrompt, {
         turnOptions, isExistingSession,
+        imSessionTitle: platform === RetainedImPlatform.Feishu && !topic ? groupTitle ?? feishuDirectTitle : undefined,
         agentId,
         cwd: resolvedCwd,
         ...(resolvedImageAttachments.length > 0 ? { imageAttachments: resolvedImageAttachments } : {}),
@@ -1011,6 +1023,7 @@ export class DshImInboundHandler {
     prompt: string,
     options: {
       turnOptions: ReturnType<typeof prepareAutomationTurn>;
+      imSessionTitle?: string;
       isExistingSession: boolean;
       agentId: string;
       cwd: string;
@@ -1052,6 +1065,7 @@ export class DshImInboundHandler {
 
       const mediaOptions = {
         ...options.turnOptions,
+        ...(options.imSessionTitle ? { imSessionTitle: options.imSessionTitle } : {}),
         ...(options.imageAttachments?.length ? { imageAttachments: options.imageAttachments } : {}),
         ...(options.localMediaAttachments?.length ? { localMediaAttachments: options.localMediaAttachments } : {}),
         ...(options.userMessageContent !== undefined ? { userMessageContent: options.userMessageContent } : {}),
