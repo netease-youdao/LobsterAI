@@ -1,5 +1,5 @@
 import { ChatBubbleLeftRightIcon } from '@heroicons/react/24/outline';
-import React, { useCallback, useEffect, useLayoutEffect, useMemo,useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useDispatch,useSelector } from 'react-redux';
 
 import { AgentUiEvent } from '../shared/agent/constants';
@@ -25,6 +25,7 @@ import {
   LibrarySourceFilter,
 } from '../shared/library/constants';
 import type { LibrarySessionRef } from '../shared/library/types';
+import { OwnershipBatchScope } from '../shared/ownership/constants';
 import { ProviderName, ProviderRegistry } from '../shared/providers';
 import { CoreSkillId } from '../shared/skills/constants';
 import { DEFAULT_SIDEBAR_TASK_FILTER, type SidebarTaskFilter } from './components/agentSidebar/taskFilter';
@@ -43,6 +44,7 @@ import CoworkNativeQuestionModal from './components/cowork/CoworkNativeQuestionM
 import CoworkPermissionModal from './components/cowork/CoworkPermissionModal';
 import CoworkQuestionWizard from './components/cowork/CoworkQuestionWizard';
 import EngineFailureOverlay from './components/cowork/EngineFailureOverlay';
+import { DailyCheckInCelebrationHost } from './components/DailyCheckInCelebration';
 import { DshEmbeddedPluginView } from './components/dsh/DshEmbeddedPluginView';
 import { getDshPluginPanelKey } from './components/dsh/pluginViewModel';
 import ExpertPlazaView from './components/experts/ExpertPlazaView';
@@ -51,6 +53,7 @@ import LaunchAdModal from './components/LaunchAdModal';
 import LibraryView from './components/library/LibraryView';
 import FirstRunLoginIntroduction from './components/login/FirstRunLoginIntroduction';
 import { MigrationReportModal } from './components/migration/MigrationReportModal';
+import LegacyHistorySyncModal from './components/ownership/LegacyHistorySyncModal';
 import OwnershipHost from './components/ownership/OwnershipHost';
 import { ScheduledTasksView } from './components/scheduledTasks';
 import Settings, { type SettingsOpenOptions } from './components/Settings';
@@ -114,6 +117,7 @@ import { installOfficeAgentBridges } from './services/office/officeFormats';
 import { reportOnboardingAction } from './services/onboardingAnalytics';
 import { resolveOpenWithAttachments } from './services/openWith';
 import { ownershipService } from './services/ownership';
+import { LegacyBatchModalMode, ownershipBatchService } from './services/ownershipBatch';
 import { remoteSettingsService } from './services/remoteSettings';
 import { scheduledTaskService } from './services/scheduledTask';
 import { getMouseButtonHistoryDirection, sessionNavigationService } from './services/sessionNavigation';
@@ -2023,6 +2027,14 @@ const App: React.FC = () => {
     || isUpdateInteractionBlocked
     || shouldShowNewUserOnboarding
     || isAuthGateRestricted;
+  const legacySummarySnapshot = useSyncExternalStore(
+    ownershipBatchService.subscribeSummary,
+    ownershipBatchService.getSummarySnapshot,
+    ownershipBatchService.getSummarySnapshot,
+  );
+  const autoPromptedLegacyKeyRef = useRef<string | null>(null);
+  useEffect(() => ownershipBatchService.start(), []);
+
   useEffect(() => {
     if (pendingRemoteControl === null || isOverlayActive || isLaunchAdBlocking || sidebarBatchMode || !isInitialized) return;
     if (pendingRemoteControl === accountGeneration) {
@@ -2031,6 +2043,36 @@ const App: React.FC = () => {
     }
     setPendingRemoteControl(null);
   }, [pendingRemoteControl, accountGeneration, isOverlayActive, isLaunchAdBlocking, sidebarBatchMode, isInitialized]);
+
+  useEffect(() => {
+    const summary = legacySummarySnapshot.summary;
+    if (
+      privacyAgreed !== true
+      || isOverlayActive
+      || isLaunchAdBlocking
+      || sidebarBatchMode
+      || !isInitialized
+      || !summary?.shouldPrompt
+      || !summary.account
+    ) {
+      return;
+    }
+    const promptKey = `${summary.account.partition}:${summary.accountGeneration}`;
+    if (autoPromptedLegacyKeyRef.current === promptKey) return;
+    if (ownershipService.getSnapshot() || ownershipBatchService.getPanelSnapshot()) return;
+    autoPromptedLegacyKeyRef.current = promptKey;
+    void ownershipBatchService.openBatch({
+      mode: LegacyBatchModalMode.AutoPrompt,
+      scope: OwnershipBatchScope.AllLegacy,
+    });
+  }, [
+    privacyAgreed,
+    isOverlayActive,
+    isLaunchAdBlocking,
+    sidebarBatchMode,
+    isInitialized,
+    legacySummarySnapshot.summary,
+  ]);
 
   // Downloads stay silent: the badge and sidebar card only appear once the
   // installer is ready or the update needs the user's attention.
@@ -2212,6 +2254,7 @@ const App: React.FC = () => {
         />
       )}
       <OwnershipHost onOpenTask={handleOpenOwnershipTask} />
+      <LegacyHistorySyncModal />
       <SubscriptionTrialCampaign
         privacyAgreed={privacyAgreed}
         taskCreatedSignal={trialTaskCreatedSignal}
@@ -2225,6 +2268,7 @@ const App: React.FC = () => {
         enabled={privacyAgreed === true && !isEnterpriseAccount}
         deferred={isLaunchAdBlocking}
       />
+      <DailyCheckInCelebrationHost />
       {windowsStandaloneTitleBar}
       <div
         className="relative flex flex-1 min-h-0 overflow-hidden"

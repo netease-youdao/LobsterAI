@@ -7,7 +7,8 @@ interface ConfigureDependencies {
   getController(): RemoteSettingsController | null;
   selectWorkspace(): Promise<{ name: string; path: string } | undefined>;
   configureRemote(changes: {
-    enabled?: boolean; name?: string; workspace?: { name: string; path: string };
+    enabled?: boolean; cloudSyncEnabled?: boolean; remoteControlEnabled?: boolean;
+    name?: string; workspace?: { name: string; path: string };
     removeWorkspaceId?: string; retry?: boolean; reregister?: boolean; retrySessionId?: string;
   }): Promise<unknown>;
 }
@@ -23,6 +24,10 @@ export async function configureRemoteSettings(
     throw new Error(RemoteSettingsError.AccountChanged);
   }
   if (input.enabled !== undefined && typeof input.enabled !== 'boolean') throw new Error('Invalid remote enabled setting');
+  if (input.cloudSyncEnabled !== undefined && typeof input.cloudSyncEnabled !== 'boolean') throw new Error('Invalid cloud sync setting');
+  if (input.remoteControlEnabled !== undefined && typeof input.remoteControlEnabled !== 'boolean') throw new Error('Invalid remote control setting');
+  if (input.cloudSyncEnabled === false && input.remoteControlEnabled === true) throw new Error(RemoteSettingsError.CloudSyncRequired);
+  if (input.enabled === false && input.remoteControlEnabled === true) throw new Error(RemoteSettingsError.CloudSyncRequired);
   if (input.retry !== undefined && typeof input.retry !== 'boolean') throw new Error('Invalid retry setting');
   if (input.retrySessionId !== undefined && (!input.expectedAccountEpoch || typeof input.retrySessionId !== 'string'
     || !/^[A-Za-z0-9_-]{1,128}$/.test(input.retrySessionId))) throw new Error('Invalid task retry setting');
@@ -48,12 +53,19 @@ export async function configureRemoteSettings(
     assertCurrent();
     if (input.retry) controller.restoreKeepAwake();
     assertCurrent();
-    if (input.keepAwakeEnabled !== undefined && input.enabled === undefined && input.name === undefined
+    if (input.keepAwakeEnabled !== undefined && input.enabled === undefined
+      && input.cloudSyncEnabled === undefined && input.remoteControlEnabled === undefined
+      && input.name === undefined
       && !input.retry && !input.reregister && !input.retrySessionId && !input.addWorkspace && !input.removeWorkspaceId) return controller.state();
-    await deps.configureRemote({ enabled: input.enabled, name: input.name, workspace,
+    await deps.configureRemote({
+      enabled: input.enabled,
+      ...(input.cloudSyncEnabled !== undefined ? { cloudSyncEnabled: input.cloudSyncEnabled } : {}),
+      ...(input.remoteControlEnabled !== undefined ? { remoteControlEnabled: input.remoteControlEnabled } : {}),
+      name: input.name, workspace,
       removeWorkspaceId: input.removeWorkspaceId, retry: input.retry,
       ...(input.reregister ? { reregister: true } : {}),
-      ...(input.retrySessionId !== undefined ? { retrySessionId: input.retrySessionId } : {}) });
+      ...(input.retrySessionId !== undefined ? { retrySessionId: input.retrySessionId } : {}),
+    });
     assertCurrent();
     controller.notify();
     return controller.state();

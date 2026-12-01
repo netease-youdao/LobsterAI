@@ -3,13 +3,17 @@ import { QRCodeSVG } from 'qrcode.react';
 import React, { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 
+import { OwnershipBatchScope } from '../../../shared/ownership/constants';
 import type { RemoteConfigureRequest } from '../../../shared/remote/constants';
 import { RemoteTelemetryUiAction, RemoteTelemetryUiStage, RemoteTelemetryUiSurface } from '../../../shared/remote/telemetryUi';
 import { getMobileAppEntry, MobileAppEntryKind } from '../../services/endpoints';
 import { i18nService } from '../../services/i18n';
+import { LegacyBatchModalMode, ownershipBatchService } from '../../services/ownershipBatch';
 import { remoteSettingsService } from '../../services/remoteSettings';
 import { showToast } from '../../utils/localFileActions';
 import {
+  isCloudSyncEnabled,
+  isRemoteOnline,
   needsRemoteSignIn,
   remoteAttention,
   remoteOwnerKey,
@@ -27,7 +31,7 @@ interface RemoteControlPopoverProps {
 }
 
 const t = (key: string) => i18nService.t(key);
-const RemoteSetting = { Connection: 'enabled', KeepAwake: 'keepAwakeEnabled' } as const;
+const RemoteSetting = { Connection: 'remoteControlEnabled', KeepAwake: 'keepAwakeEnabled' } as const;
 type Setting = typeof RemoteSetting[keyof typeof RemoteSetting];
 const ACTION_CLASS = 'text-primary hover:underline disabled:cursor-not-allowed disabled:opacity-50';
 
@@ -61,6 +65,11 @@ export function RemoteControlPopover({ anchorRef, onClose, onLogin, loginAllowed
   const { state, busy, error } = useSyncExternalStore(
     remoteSettingsService.subscribe, remoteSettingsService.getSnapshot, remoteSettingsService.getSnapshot,
   );
+  const { summary: legacySummary } = useSyncExternalStore(
+    ownershipBatchService.subscribeSummary,
+    ownershipBatchService.getSummarySnapshot,
+    ownershipBatchService.getSummarySnapshot,
+  );
   const telemetryOpened = useRef(false);
   useEffect(() => {
     if (!state?.accountEpoch || telemetryOpened.current) return;
@@ -77,15 +86,19 @@ export function RemoteControlPopover({ anchorRef, onClose, onLogin, loginAllowed
   onCloseRef.current = onClose;
   const [activeSetting, setActiveSetting] = useState<Setting | null>(null);
   const [actionError, setActionError] = useState('');
+  const [confirmEnableBoth, setConfirmEnableBoth] = useState(false);
   const [position, setPosition] = useState<React.CSSProperties>({ visibility: 'hidden' });
   const entry = getMobileAppEntry();
   const isDownload = entry.kind === MobileAppEntryKind.AppDownload;
   const signInRequired = needsRemoteSignIn(state);
+  const cloudSyncOn = isCloudSyncEnabled(state);
   const enabled = remoteSettingsSwitchChecked(state, RemoteSetting.Connection);
   const keepAwake = remoteSettingsSwitchChecked(state, RemoteSetting.KeepAwake);
   const displayedError = error || actionError;
   const attention = remoteAttention(state);
   const contentSummary = remoteTaskContentSummary(state);
+  const pendingSessions = state?.syncHealth?.pendingSessions ?? 0;
+  const legacyCount = legacySummary?.unassociatedSessionCount ?? 0;
   const attentionIdentity = attention ? `${state?.accountEpoch ?? remoteOwnerKey(state)}:${attention.key}` : '';
   const [visibleAttention, setVisibleAttention] = useState('');
   useEffect(() => {
@@ -189,7 +202,24 @@ export function RemoteControlPopover({ anchorRef, onClose, onLogin, loginAllowed
   const toggle = (setting: Setting) => {
     const checked = remoteSettingsSwitchChecked(state, setting);
     if (signInRequired && !checked) { startLogin(); return; }
+    if (setting === RemoteSetting.Connection && !checked && !cloudSyncOn) {
+      const snapshot = remoteSettingsService.getSnapshot();
+      if (!state?.accountEpoch || state.accountEpoch !== snapshot.state?.accountEpoch) {
+        onCloseRef.current();
+        return;
+      }
+      setConfirmEnableBoth(true);
+      return;
+    }
+    setConfirmEnableBoth(false);
     void submit({ [setting]: !checked }, setting);
+  };
+
+  const confirmEnableCloudAndRemote = () => {
+    setConfirmEnableBoth(false);
+    restoreFocus.current = false;
+    onClose();
+    void ownershipBatchService.requestEnableCloudSync({ alsoEnableRemoteControl: true });
   };
 
   const openEntry = async () => {
@@ -236,6 +266,55 @@ export function RemoteControlPopover({ anchorRef, onClose, onLogin, loginAllowed
         {renderSwitch(RemoteSetting.Connection, enabled, 'remoteAllowConnection')}
         {renderSwitch(RemoteSetting.KeepAwake, keepAwake, 'remoteKeepAwake')}
       </div>
+      {confirmEnableBoth && (
+        <div role="region" aria-label={t('remoteRequiresCloudSyncTitle')} className="mt-2 space-y-2 rounded-xl border border-border bg-surface-raised p-3 text-xs leading-5">
+          <p className="font-medium text-foreground">{t('remoteRequiresCloudSyncTitle')}</p>
+          <p className="text-secondary">{t('remoteRequiresCloudSyncDesc')}</p>
+          <div className="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setConfirmEnableBoth(false)}
+              className="rounded-lg border border-border bg-surface px-2.5 py-1 text-xs text-foreground hover:bg-surface-raised"
+            >
+              {t('cancel')}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={confirmEnableCloudAndRemote}
+              className="rounded-lg bg-primary px-2.5 py-1 text-xs font-medium text-white hover:bg-primary-hover disabled:opacity-50"
+            >
+              {t('remoteEnableBoth')}
+            </button>
+          </div>
+        </div>
+      )}
+      {cloudSyncOn && !signInRequired && isRemoteOnline(state) && pendingSessions > 0 && (
+        <p role="status" className="mt-2 text-xs leading-5 text-secondary">
+          {t('remoteBatchSyncProgress').replace('{pending}', String(pendingSessions))}
+        </p>
+      )}
+      {cloudSyncOn && !signInRequired && legacyCount > 0 && (
+        <div className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-surface-raised px-2.5 py-2 text-xs">
+          <span className="min-w-0 text-secondary">
+            {t('remoteLegacyHistoryCompact').replace('{count}', String(legacyCount))}
+          </span>
+          <button
+            type="button"
+            className={`${ACTION_CLASS} shrink-0 font-medium`}
+            onClick={() => {
+              restoreFocus.current = false;
+              onClose();
+              void ownershipBatchService.openBatch({
+                mode: LegacyBatchModalMode.Manual,
+                scope: OwnershipBatchScope.AllLegacy,
+              });
+            }}
+          >
+            {t('cloudSyncOneClickSync')}
+          </button>
+        </div>
+      )}
       {attention && (attention.immediate || visibleAttention === attentionIdentity) && onOpenDeviceManagement && <div role="status" className="mt-2 flex items-start justify-between gap-2 text-xs leading-5 text-amber-700 dark:text-amber-400">
         <span>{t(attention.key)}</span>
         <button type="button" className={`${ACTION_CLASS} shrink-0`} onClick={() => { restoreFocus.current = false; onClose(); onOpenDeviceManagement(); }}>{t('remoteDeviceManagement')}</button>

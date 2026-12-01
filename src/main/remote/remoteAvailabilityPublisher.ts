@@ -514,7 +514,7 @@ export class RemoteAvailabilityPublisher {
   private candidates(context: AvailabilityContext, lane: string): CoreRemoteBinding[] {
     this.assertCurrent(context);
     const key = `${context.scope}:${lane}`,offset = this.scanOffsets.get(key) || 0;
-    const rows = this.deps.store.controlBindings(context.owner,32,offset);
+    const rows = this.deps.store.controlBindings(context.owner,32,offset,'recent');
     this.scanOffsets.set(key,rows.length < 32 ? 0 : offset + rows.length);
     const turnKey = `${key}:turn`, turn = this.scanOffsets.get(turnKey) || 0; this.scanOffsets.set(turnKey,turn+1);
     const ordered = rows.length ? [...rows.slice(turn % rows.length),...rows.slice(0,turn % rows.length)] : rows;

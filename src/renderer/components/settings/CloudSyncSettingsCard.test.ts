@@ -1,0 +1,406 @@
+import { OwnershipBatchScope, OwnershipTargetKind } from '@shared/ownership/constants';
+import type { LegacyOwnershipSummary } from '@shared/ownership/types';
+import {
+  RemoteConnectionReason,
+  RemoteConnectionStatus,
+  type RemoteSettingsState,
+  RemoteSyncHealthStatus,
+  RemoteSyncStatus,
+  RemoteSyncTaskIssueStatus,
+} from '@shared/remote/constants';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
+
+const harness = vi.hoisted(() => ({
+  remoteSnapshot: {
+    state: null as RemoteSettingsState | null,
+    busy: false,
+    error: null as string | null,
+  },
+  summarySnapshot: {
+    summary: null as LegacyOwnershipSummary | null,
+    loading: false,
+  },
+  submit: vi.fn(async () => true),
+  retryTasks: vi.fn(async (_ids: string[]) => ({ scheduled: 0, failed: 0 })),
+  refresh: vi.fn(async () => undefined),
+  refreshSummary: vi.fn(async () => null),
+  openBatch: vi.fn(async () => undefined),
+  openOwnership: vi.fn(async () => undefined),
+  requestEnableCloudSync: vi.fn(async () => true),
+  buttons: [] as React.ButtonHTMLAttributes<HTMLButtonElement>[],
+  states: [] as unknown[],
+  stateIndex: 0,
+}));
+
+vi.mock('react', async importOriginal => {
+  const original = await importOriginal<typeof import('react')>();
+  return {
+    ...original,
+    useState: (initial: unknown) => {
+      const index = harness.stateIndex++;
+      if (!(index in harness.states)) harness.states[index] = initial;
+      return [
+        harness.states[index],
+        (value: unknown) => {
+          harness.states[index] = typeof value === 'function'
+            ? (value as (prev: unknown) => unknown)(harness.states[index])
+            : value;
+        },
+      ];
+    },
+  };
+});
+
+vi.mock('../../services/remoteSettings', () => ({
+  remoteSettingsService: {
+    subscribe: () => () => undefined,
+    getSnapshot: () => harness.remoteSnapshot,
+    submit: harness.submit,
+    retryTasks: harness.retryTasks,
+    refresh: harness.refresh,
+  },
+}));
+
+vi.mock('../../services/ownership', () => ({
+  ownershipService: {
+    open: harness.openOwnership,
+  },
+}));
+
+vi.mock('../../services/ownershipBatch', () => ({
+  LegacyBatchModalMode: {
+    EnableCloudSync: 'enable_cloud_sync',
+    AutoPrompt: 'auto_prompt',
+    Manual: 'manual',
+  },
+  ownershipBatchService: {
+    subscribeSummary: () => () => undefined,
+    getSummarySnapshot: () => harness.summarySnapshot,
+    refreshSummary: harness.refreshSummary,
+    openBatch: harness.openBatch,
+    requestEnableCloudSync: harness.requestEnableCloudSync,
+  },
+}));
+
+vi.mock('../common/Modal', () => ({
+  default: ({ isOpen, children }: { isOpen?: boolean; children: React.ReactNode }) => (isOpen ? children : null),
+}));
+
+vi.mock('react/jsx-dev-runtime', async importOriginal => {
+  const original = await importOriginal<typeof import('react/jsx-dev-runtime')>();
+  const jsxDEV: typeof original.jsxDEV = (...args) => {
+    const element = original.jsxDEV(...args);
+    if (element.type === 'button') {
+      harness.buttons.push(element.props as React.ButtonHTMLAttributes<HTMLButtonElement>);
+    }
+    return element;
+  };
+  return { ...original, jsxDEV };
+});
+
+import { i18nService } from '../../services/i18n';
+import CloudSyncSettingsCard, {
+  resolveCloudSyncCardStatus,
+  SyncNoticeAction,
+  SyncNoticeTone,
+} from './CloudSyncSettingsCard';
+import { SettingsStatusTone } from './SettingsLayout';
+
+const baseOwner = { userId: 'u-1', scopeKey: 'personal' };
+
+const connectedState = (overrides: Partial<RemoteSettingsState> = {}): RemoteSettingsState => ({
+  accountEpoch: 'epoch-1',
+  owner: baseOwner,
+  enabled: true,
+  cloudSyncEnabled: true,
+  remoteControlEnabled: false,
+  connected: true,
+  connectionStatus: RemoteConnectionStatus.Online,
+  name: 'MacBook',
+  hostName: 'MacBook',
+  workspaces: [],
+  accessRequests: [],
+  ...overrides,
+});
+
+const legacySummary = (overrides: Partial<LegacyOwnershipSummary> = {}): LegacyOwnershipSummary => ({
+  account: { label: '185****9128', scopeLabel: '个人空间', partition: 'part-1' },
+  accountGeneration: 'gen-1',
+  isEnterpriseScope: false,
+  unassociatedSessionCount: 2390,
+  recent30DaysSessionCount: 120,
+  unassociatedAgentCount: 14,
+  decision: null,
+  shouldPrompt: false,
+  ...overrides,
+});
+
+const text = (value: React.ReactNode): string => React.Children.toArray(value)
+  .map(item => (typeof item === 'string'
+    ? item
+    : React.isValidElement<{ children?: React.ReactNode }>(item)
+      ? text(item.props.children)
+      : ''))
+  .join('');
+
+const renderCard = (onLogin = vi.fn(), loginAllowed = true) => {
+  harness.buttons.length = 0;
+  harness.stateIndex = 0;
+  return renderToStaticMarkup(React.createElement(CloudSyncSettingsCard, { onLogin, loginAllowed }));
+};
+
+const findButton = (label: string) => harness.buttons.find(item => text(item.children) === label);
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  harness.states = [];
+  harness.stateIndex = 0;
+  harness.remoteSnapshot = { state: connectedState(), busy: false, error: null };
+  harness.summarySnapshot = { summary: legacySummary(), loading: false };
+});
+
+describe('resolveCloudSyncCardStatus', () => {
+  test('keeps header badge active and downgrades agent catalog retry to an amber notice', () => {
+    const status = resolveCloudSyncCardStatus(
+      connectedState({ agentCatalogSyncStatus: RemoteSyncStatus.Error }),
+      null,
+    );
+    expect(status.badgeTone).toBe(SettingsStatusTone.Success);
+    expect(status.badgeLabel).toBe(i18nService.t('cloudSyncBadgeOn'));
+    expect(status.syncNotice).toEqual({
+      tone: SyncNoticeTone.Amber,
+      message: i18nService.t('remoteAgentCatalogSyncFailed'),
+      action: SyncNoticeAction.Reconnect,
+    });
+  });
+
+  test('shows clean syncing badge without raw count and puts queued count in bottom notice', () => {
+    const status = resolveCloudSyncCardStatus(
+      connectedState({
+        syncHealth: {
+          status: RemoteSyncHealthStatus.Syncing,
+          pendingSessions: 1240,
+          oldestPendingAt: null,
+          lastSuccessfulSyncAt: null,
+          observedAt: '2026-12-01T10:00:00.000Z',
+        },
+      }),
+      null,
+    );
+    expect(status.badgeTone).toBe(SettingsStatusTone.Progress);
+    expect(status.badgeLabel).toBe(i18nService.t('remoteContentSyncing'));
+    expect(status.badgeLabel).not.toContain('1,240');
+    expect(status.syncNotice).toEqual({
+      tone: SyncNoticeTone.Amber,
+      message: i18nService.t('cloudSyncQueueSyncingCount').replace('{pending}', '1,240'),
+    });
+  });
+
+  test('uses paused warning badge and danger notice for blocking failures instead of red header', () => {
+    const status = resolveCloudSyncCardStatus(
+      connectedState({
+        connected: false,
+        connectionStatus: RemoteConnectionStatus.Offline,
+        connectionReason: RemoteConnectionReason.ServerUnavailable,
+      }),
+      null,
+    );
+    expect(status.badgeTone).toBe(SettingsStatusTone.Warning);
+    expect(status.badgeLabel).toBe(i18nService.t('remoteSyncPaused'));
+    expect(status.syncNotice).toEqual({
+      tone: SyncNoticeTone.Danger,
+      message: i18nService.t('remoteUnavailable'),
+      action: SyncNoticeAction.Reconnect,
+    });
+  });
+
+  test('describes unfinished auto-sync tasks calmly with count and detail toggle while keeping header active', () => {
+    const status = resolveCloudSyncCardStatus(
+      connectedState({
+        syncHealth: {
+          status: RemoteSyncHealthStatus.Degraded,
+          failedSessions: 9,
+          pendingSessions: 9,
+          taskIssues: [
+            {
+              localSessionId: 'session-1',
+              title: 'Quarterly report',
+              status: RemoteSyncTaskIssueStatus.Isolated,
+              retryable: true,
+            },
+          ],
+          oldestPendingAt: null,
+          lastSuccessfulSyncAt: null,
+          observedAt: '2026-12-01T10:00:00.000Z',
+        },
+      }),
+      null,
+    );
+    expect(status.badgeTone).toBe(SettingsStatusTone.Success);
+    expect(status.badgeLabel).toBe(i18nService.t('cloudSyncBadgeOn'));
+    expect(status.syncNotice).toEqual({
+      tone: SyncNoticeTone.Amber,
+      message: i18nService.t('cloudSyncQueueUnfinishedCount').replace('{count}', '9'),
+      showTaskDetails: true,
+    });
+  });
+});
+
+describe('CloudSyncSettingsCard', () => {
+  test('shows active badge, account context, and single legacy sync button when cloud sync is on', () => {
+    const html = renderCard();
+    expect(html).toContain(i18nService.t('cloudSyncBadgeOn'));
+    expect(html).toContain('185****9128 · 个人空间');
+    expect(html).toContain(i18nService.t('cloudSyncLegacyRowTitle'));
+    expect(html).toContain('2,390');
+    expect(html).toContain('14');
+    expect(html).toContain(i18nService.t('cloudSyncLegacyRowAction'));
+    expect(html).not.toContain(i18nService.t('cloudSyncSelectSync'));
+    expect(html).not.toContain('role="alert"');
+    expect(html).not.toContain('role="status"');
+
+    const syncBtn = findButton(i18nService.t('cloudSyncLegacyRowAction'));
+    expect(syncBtn).toBeDefined();
+    syncBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+    expect(harness.openBatch).toHaveBeenCalledWith({
+      mode: 'manual',
+      scope: OwnershipBatchScope.AllLegacy,
+      customizing: false,
+    });
+  });
+
+  test('hides legacy history row when cloud sync is turned off', () => {
+    harness.remoteSnapshot.state = connectedState({
+      enabled: false,
+      cloudSyncEnabled: false,
+      connected: false,
+    });
+    const html = renderCard();
+    expect(html).toContain(i18nService.t('cloudSyncBadgeOff'));
+    expect(html).not.toContain(i18nService.t('cloudSyncLegacyRowTitle'));
+    expect(html).not.toContain(i18nService.t('cloudSyncLegacyRowAction'));
+  });
+
+  test('shows sign-in CTA instead of disabled toggle when signed out', () => {
+    const onLogin = vi.fn();
+    harness.remoteSnapshot.state = connectedState({
+      owner: null,
+      enabled: false,
+      cloudSyncEnabled: false,
+      connected: false,
+    });
+    harness.summarySnapshot.summary = null;
+    const html = renderCard(onLogin, true);
+    expect(html).toContain(i18nService.t('cloudSyncBadgeSignedOut'));
+    expect(html).toContain(i18nService.t('cloudSyncSignedOutDesc'));
+    expect(html).not.toContain(i18nService.t('cloudSyncLegacyRowTitle'));
+
+    const signInBtn = findButton(i18nService.t('cloudSyncSignInToEnable'));
+    expect(signInBtn).toBeDefined();
+    signInBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+    expect(onLogin).toHaveBeenCalledOnce();
+  });
+
+  test('offers one retry-all action for retryable unfinished tasks without opening any detail', async () => {
+    const issue = (id: string, retryable: boolean) => ({ localSessionId: id, title: id, status: RemoteSyncTaskIssueStatus.Isolated, retryable });
+    harness.remoteSnapshot.state = connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Degraded,
+        failedSessions: 3,
+        pendingSessions: 3,
+        taskIssues: [issue('a', true), issue('b', false), issue('c', true)],
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:00.000Z',
+      },
+    });
+    harness.retryTasks.mockResolvedValueOnce({ scheduled: 2, failed: 0 });
+    renderCard();
+    const retryAll = findButton(i18nService.t('cloudSyncRetryAll'));
+    expect(retryAll).toBeDefined();
+    await (retryAll?.onClick as unknown as () => Promise<void>)();
+    expect(harness.retryTasks).toHaveBeenCalledExactlyOnceWith(['a', 'c']);
+    expect(harness.openOwnership).not.toHaveBeenCalled();
+    expect(renderCard()).toContain(i18nService.t('cloudSyncRetryAllScheduled').replace('{scheduled}', '2'));
+  });
+
+  test('hides retry-all when no unfinished task can be retried', () => {
+    harness.remoteSnapshot.state = connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Degraded,
+        failedSessions: 1,
+        pendingSessions: 1,
+        taskIssues: [{ localSessionId: 'a', title: 'a', status: RemoteSyncTaskIssueStatus.Isolated, retryable: false }],
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:00.000Z',
+      },
+    });
+    renderCard();
+    expect(findButton(i18nService.t('cloudSyncRetryAll'))).toBeUndefined();
+  });
+
+  test('expands unfinished auto-sync task details and opens task ownership detail on click', () => {
+    harness.remoteSnapshot.state = connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Degraded,
+        failedSessions: 2,
+        pendingSessions: 2,
+        taskIssues: [
+          {
+            localSessionId: 'session-abc',
+            title: 'Weekly summary',
+            status: RemoteSyncTaskIssueStatus.Isolated,
+            retryable: true,
+          },
+        ],
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:00.000Z',
+      },
+    });
+
+    const collapsed = renderCard();
+    expect(collapsed).toContain(i18nService.t('cloudSyncBadgeOn'));
+    expect(collapsed).toContain(i18nService.t('cloudSyncQueueUnfinishedCount').replace('{count}', '2'));
+    expect(collapsed).not.toContain('Weekly summary');
+
+    const toggleBtn = findButton(i18nService.t('remoteTaskContentViewDetails'));
+    expect(toggleBtn).toBeDefined();
+    toggleBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+
+    const expanded = renderCard();
+    expect(expanded).toContain('Weekly summary');
+    expect(expanded).toContain(i18nService.t('cloudSyncQueueHideDetails'));
+
+    const taskBtn = harness.buttons.find(item => text(item.children).includes('Weekly summary'));
+    expect(taskBtn).toBeDefined();
+    taskBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+    expect(harness.openOwnership).toHaveBeenCalledWith({
+      kind: OwnershipTargetKind.Task,
+      id: 'session-abc',
+    });
+  });
+
+  test('places partial retry notice in a separate bottom row and retries via submit', () => {
+    harness.remoteSnapshot.state = connectedState({
+      agentCatalogSyncStatus: RemoteSyncStatus.Error,
+    });
+    harness.summarySnapshot.summary = legacySummary({
+      unassociatedSessionCount: 0,
+      unassociatedAgentCount: 0,
+    });
+    const html = renderCard();
+    expect(html).toContain(i18nService.t('cloudSyncBadgeOn'));
+    expect(html).not.toContain(i18nService.t('cloudSyncLegacyRowTitle'));
+    expect(html).toContain('role="status"');
+    expect(html).toContain(i18nService.t('remoteAgentCatalogSyncFailed'));
+
+    const retryBtn = findButton(i18nService.t('retry'));
+    expect(retryBtn).toBeDefined();
+    retryBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+    expect(harness.submit).toHaveBeenCalledWith({ retry: true });
+  });
+});

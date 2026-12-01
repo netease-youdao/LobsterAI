@@ -10,7 +10,10 @@ import { getRemotePopoverPosition, RemoteControlPopover } from './RemoteControlP
 
 const harness = vi.hoisted(() => ({
   snapshot: { state: null as RemoteSettingsState | null, busy: false, error: null as string | null },
+  summarySnapshot: { summary: null as { unassociatedSessionCount: number } | null, loading: false },
   submit: vi.fn(async () => true),
+  requestEnableCloudSync: vi.fn(async () => true),
+  openBatch: vi.fn(async () => undefined),
   buttons: [] as React.ButtonHTMLAttributes<HTMLButtonElement>[],
   switches: [] as Array<{ checked: boolean; disabled?: boolean; onClick: () => void | Promise<void> }>,
 }));
@@ -20,6 +23,15 @@ vi.mock('../../services/remoteSettings', () => ({ remoteSettingsService: {
   submit: harness.submit,
   refresh: vi.fn(async () => undefined),
 } }));
+vi.mock('../../services/ownershipBatch', () => ({
+  LegacyBatchModalMode: { EnableCloudSync: 'enable_cloud_sync', AutoPrompt: 'auto_prompt', Manual: 'manual' },
+  ownershipBatchService: {
+    getSummarySnapshot: () => harness.summarySnapshot,
+    subscribeSummary: () => () => undefined,
+    requestEnableCloudSync: harness.requestEnableCloudSync,
+    openBatch: harness.openBatch,
+  },
+}));
 vi.mock('../settings/SettingsSwitch', () => ({ default: (props: {
   label: string; checked: boolean; disabled?: boolean; onClick: () => void | Promise<void>;
 }) => {
@@ -53,8 +65,11 @@ const render = (loginAllowed = true) => {
 
 beforeEach(() => {
   harness.snapshot = { state: connected, busy: false, error: null };
+  harness.summarySnapshot = { summary: null, loading: false };
   harness.switches = []; harness.buttons = [];
   harness.submit.mockClear();
+  harness.requestEnableCloudSync.mockClear();
+  harness.openBatch.mockClear();
   const logError = console.error;
   vi.spyOn(console, 'error').mockImplementation((message: unknown, ...args: unknown[]) => {
     if (typeof message === 'string' && message.includes('useLayoutEffect does nothing on the server')) return;
@@ -103,13 +118,33 @@ describe('mobile connection popover', () => {
     expect(harness.submit).not.toHaveBeenCalled();
   });
 
-  test('an existing false preference remains off and each click submits only its own field', () => {
-    harness.snapshot.state = { ...connected, enabled: false, keepAwakeEnabled: false };
+  test('an existing false preference remains off and enabling remote access while cloud sync is on submits only remoteControlEnabled', () => {
+    harness.snapshot.state = {
+      ...connected,
+      enabled: true,
+      cloudSyncEnabled: true,
+      remoteControlEnabled: false,
+      keepAwakeEnabled: false,
+    };
     render();
     expect(harness.switches.map(control => control.checked)).toEqual([false, false]);
     void harness.switches[0].onClick();
     void harness.switches[1].onClick();
-    expect(harness.submit.mock.calls).toEqual([[{ enabled: true }], [{ keepAwakeEnabled: true }]]);
+    expect(harness.submit.mock.calls).toEqual([[{ remoteControlEnabled: true }], [{ keepAwakeEnabled: true }]]);
+  });
+
+  test('turning on mobile remote access when cloud sync is off requires confirmation instead of submitting directly', () => {
+    harness.snapshot.state = {
+      ...connected,
+      enabled: false,
+      cloudSyncEnabled: false,
+      remoteControlEnabled: false,
+      keepAwakeEnabled: false,
+    };
+    render();
+    expect(harness.switches.map(control => control.checked)).toEqual([false, false]);
+    void harness.switches[0].onClick();
+    expect(harness.submit).not.toHaveBeenCalled();
   });
 
   test('a stale account callback cannot submit using the new account epoch', () => {
@@ -126,7 +161,7 @@ describe('mobile connection popover', () => {
     harness.snapshot.state = { ...connected, errorCode: 401, connected: false };
     const { onLogin } = render();
     void harness.switches[0].onClick();
-    expect(harness.submit).toHaveBeenCalledWith({ enabled: false });
+    expect(harness.submit).toHaveBeenCalledWith({ remoteControlEnabled: false });
     expect(onLogin).not.toHaveBeenCalled();
   });
 

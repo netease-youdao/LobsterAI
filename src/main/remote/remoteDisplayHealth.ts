@@ -29,7 +29,7 @@ export interface RemoteDisplayAvailabilityHealth {
   sessions: number; pendingSessions: number; degraded: boolean; oldest: number | null; lastSuccess: number | null;
   lanes: RemoteSyncLanes; countsTruncated: boolean; desktopOnlySessions?: number;
 }
-export interface RemoteDisplaySettings { enabled?: boolean; name?: string; workspaces?: Array<RemoteWorkspace & { path: string }>; settingsVersion?: string }
+export interface RemoteDisplaySettings { enabled?: boolean; remoteControlEnabled?: boolean; name?: string; workspaces?: Array<RemoteWorkspace & { path: string }>; settingsVersion?: string }
 export type RemoteDisplayHealthResult = {
   status: typeof RemoteDisplayHealthStatus.Known; observedAt: number;
   settings: RemoteDisplaySettings | null; pendingSettings: boolean; pendingName: boolean; catalogFailed: boolean;
@@ -90,6 +90,7 @@ export function collectRemoteDisplayHealth(input: RemoteDisplayHealthInput): Rem
     let settings: RemoteDisplaySettings | null = null;
     if (object(storedSettings)) {
       if (storedSettings.enabled !== undefined && typeof storedSettings.enabled !== 'boolean'
+        || storedSettings.remoteControlEnabled !== undefined && typeof storedSettings.remoteControlEnabled !== 'boolean'
         || storedSettings.name !== undefined && (typeof storedSettings.name !== 'string' || storedSettings.name.length > 256)
         || storedSettings.settingsVersion !== undefined && !sequence(storedSettings.settingsVersion)
         || storedSettings.workspaces !== undefined && (!Array.isArray(storedSettings.workspaces) || storedSettings.workspaces.length > 50
@@ -98,6 +99,7 @@ export function collectRemoteDisplayHealth(input: RemoteDisplayHealthInput): Rem
         unknown(RemoteDisplayHealthFailure.Inconsistent);
       settings = {
         ...(storedSettings.enabled !== undefined ? { enabled: storedSettings.enabled as boolean } : {}),
+        ...(storedSettings.remoteControlEnabled !== undefined ? { remoteControlEnabled: storedSettings.remoteControlEnabled as boolean } : {}),
         ...(storedSettings.name !== undefined ? { name: storedSettings.name as string } : {}),
         ...(storedSettings.settingsVersion !== undefined ? { settingsVersion: storedSettings.settingsVersion as string } : {}),
         ...(storedSettings.workspaces !== undefined ? { workspaces: (storedSettings.workspaces as Array<RemoteWorkspace & { path: string }>).map(value => ({ workspaceId: value.workspaceId, name: value.name, path: value.path, available: value.available })) } : {}),

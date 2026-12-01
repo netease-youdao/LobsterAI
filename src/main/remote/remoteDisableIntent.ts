@@ -47,7 +47,7 @@ export function disableRemoteBeforeInitialization(store: RemoteStore, owner: Rem
     const settings = store.get<Record<string, unknown>>(settingsKey);
     const existing = readRemoteDisableIntent(store, owner, route);
     saveRemoteStartupPreference(store, owner, route, false);
-    if (settings) store.put(settingsKey, { ...settings, enabled: false });
+    if (settings) store.put(settingsKey, { ...settings, enabled: false, remoteControlEnabled: false });
     if (existing || !target) return;
     const queueKey = 'controlQueue:' + suffix;
     const queue = store.get<Array<{ id: string; enabled: boolean }>>(queueKey) ?? [];

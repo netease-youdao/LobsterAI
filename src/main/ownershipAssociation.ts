@@ -2,8 +2,15 @@ import { randomUUID } from 'crypto';
 
 import { AgentId, AgentOwnerKind } from '../shared/agent/constants';
 import {
-  OWNERSHIP_MANUAL_SOURCE, OWNERSHIP_PLAN_TTL_MS, OwnershipAction, OwnershipContentSyncReason,   OwnershipContentSyncState, OwnershipErrorCode, OwnershipResultStatus,
-OwnershipSyncState, OwnershipTargetKind,
+  isClaimedOwnershipSource,
+  OWNERSHIP_PLAN_TTL_MS,
+  OwnershipAction,
+  OwnershipContentSyncReason,
+  OwnershipContentSyncState,
+  OwnershipErrorCode,
+  OwnershipResultStatus,
+  OwnershipSyncState,
+  OwnershipTargetKind,
 } from '../shared/ownership/constants';
 import type {
   OwnershipAccount, OwnershipCommitRequest, OwnershipCommitResult, OwnershipDetail, OwnershipDisplay,
@@ -151,17 +158,21 @@ export class OwnershipAssociationService {
       const visibility = sessionVisibilitySql(actor.owner);
       const filter = `FROM cowork_sessions s WHERE COALESCE(NULLIF(s.agent_id,''),'main')=? AND ${visibility.sql}`;
       const visibleTaskCount = (this.remote.db.prepare(`SELECT COUNT(*) AS total ${filter}`).get(target.id, ...visibility.parameters) as { total: number }).total;
+      const unassociatedTaskCount = (this.remote.db.prepare(
+        `SELECT COUNT(*) AS total FROM cowork_sessions s WHERE COALESCE(NULLIF(s.agent_id,''),'main')=?
+          AND NOT EXISTS (SELECT 1 FROM cowork_session_ownership o WHERE o.session_id=s.id)`,
+      ).get(target.id) as { total: number }).total;
       const latest = this.remote.db.prepare(`SELECT s.title ${filter} ORDER BY s.updated_at DESC,s.id DESC LIMIT 1`).get(target.id, ...visibility.parameters) as { title: string } | undefined;
       const agent = this.remote.db.prepare('SELECT * FROM agents WHERE id=?').get(target.id) as { description?: string } | undefined;
       return { ...common, syncState: this.syncState(target), title: this.agentName(target.id), ownership: this.displayAgent(target.id, actor),
-        description: agent?.description?.slice(0, 160), visibleTaskCount, latestTaskTitle: latest?.title,
+        description: agent?.description?.slice(0, 160), visibleTaskCount, unassociatedTaskCount, latestTaskTitle: latest?.title,
         canAssociate: record.ownerKind === AgentOwnerKind.Anonymous, updatedAt: record.updatedAt };
     }
     const task = this.readableSession(target.id, actor.owner);
     const owner = this.remote.ownershipRecord(task.id);
     const agentId = task.agent_id || AgentId.Main;
     const ownership: OwnershipDisplay = owner ? { kind: AgentOwnerKind.Owned, label: actor.label, scopeLabel: actor.scopeLabel,
-      ...(owner.source === OWNERSHIP_MANUAL_SOURCE ? { associatedAt: owner.created_at } : {}) }
+      ...(isClaimedOwnershipSource(owner.source) ? { associatedAt: owner.created_at } : {}) }
       : { kind: AgentOwnerKind.Anonymous, label: '', scopeLabel: '' };
     let taskSync: OwnershipTaskSync = owner ? { syncState: OwnershipSyncState.Pending,
       contentSync: { state: OwnershipContentSyncState.Unknown, reason: OwnershipContentSyncReason.Unavailable, retryable: false } }

@@ -251,6 +251,9 @@ export class RemoteStore {
 
       CREATE TABLE IF NOT EXISTS remote_source_owner (source_id TEXT PRIMARY KEY, owner_json TEXT NOT NULL);
     `);
+    if (this.sessionHasUpdatedAt()) {
+      db.exec('CREATE INDEX IF NOT EXISTS idx_cowork_sessions_updated_at ON cowork_sessions(updated_at DESC, id)');
+    }
     if (!(db.prepare('PRAGMA table_info(remote_session_revisions)').all() as Array<{ name: string }>).some(column => column.name === 'clean_revision')) db.exec('ALTER TABLE remote_session_revisions ADD COLUMN clean_revision INTEGER NOT NULL DEFAULT 0');
     const syncColumns = new Set((db.prepare('PRAGMA table_info(remote_sync)').all() as Array<{ name: string }>).map(column => column.name));
     for (const [name, declaration] of Object.entries({ sync_environment: 'TEXT', sync_protocol_version: 'INTEGER NOT NULL DEFAULT 1', stream_epoch: 'TEXT',
@@ -483,21 +486,30 @@ export class RemoteStore {
     this.projectionPriorityIds = [...new Set(sessionIds)];
     this.projectionCandidateOffset = 0;
   }
+  private hasSessionUpdatedAtColumn = false;
+  private sessionHasUpdatedAt(): boolean {
+    if (this.hasSessionUpdatedAtColumn) return true;
+    const cols = this.db.prepare('PRAGMA table_info(cowork_sessions)').all() as Array<{ name: string }>;
+    this.hasSessionUpdatedAtColumn = cols.some(col => col.name === 'updated_at');
+    return this.hasSessionUpdatedAtColumn;
+  }
   nextProjectionWork(): ProjectionWork | null {
     if (!this.questionEvidenceHealthy()) return null;
     if (!this.enabledOwner || !this.options.deferredProjection || this.securityRecoveryRequired) return null;
     const preferred = this.projectionPriorityIds.length ? this.projectionPriorityIds : this.recentDecisionSessionIds();
     const priority = preferred.length ? 'CASE WHEN d.session_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END,' : '';
+    const useUpdatedAt = this.sessionHasUpdatedAt();
     const query = this.db.prepare(`SELECT d.session_id FROM (
       SELECT session_id FROM remote_dirty UNION SELECT session_id FROM remote_projection_publications
     ) d JOIN cowork_session_ownership o ON o.session_id=d.session_id
       JOIN remote_sync s ON s.local_id=d.session_id LEFT JOIN remote_projection_failures f ON f.session_id=d.session_id
       LEFT JOIN remote_session_revisions r ON r.session_id=d.session_id
+      ${useUpdatedAt ? 'LEFT JOIN cowork_sessions c ON c.id=d.session_id' : ''}
       WHERE o.ownership_status='confirmed' AND o.owner_user_id=? AND o.owner_scope_key=? AND s.migration_frozen=0
         AND NOT EXISTS (SELECT 1 FROM remote_projection_worker_budget b WHERE b.session_id=d.session_id AND b.next_retry>?)
         AND (f.session_id IS NULL OR (f.reason NOT IN ('REMOTE_PROJECTION_BUDGET','REMOTE_PROJECTION_PUBLICATION_INVALID') AND f.revision<>r.revision) OR f.retry_at<=?)
       ORDER BY ${priority}
-        r.dirty_at,d.session_id LIMIT 50 OFFSET ?`);
+        r.dirty_at,${useUpdatedAt ? 'COALESCE(c.updated_at,0) DESC,' : ''}d.session_id LIMIT 50 OFFSET ?`);
     const readCandidates = (): Array<{ session_id: string }> => query.all(this.enabledOwner!.userId, this.enabledOwner!.scopeKey,
       Date.now(), Date.now(), ...(priority ? [JSON.stringify(preferred)] : []), this.projectionCandidateOffset) as Array<{ session_id: string }>;
     let candidates = readCandidates();
@@ -1046,14 +1058,14 @@ export class RemoteStore {
     return this.db.prepare('SELECT * FROM cowork_session_ownership WHERE session_id=?')
       .get(sessionId) as SessionOwnershipRecord | undefined ?? null;
   }
-  associateHistorical(sessionId: string, owner: RemoteOwner, associatedAt: number): void {
+  associateHistorical(sessionId: string, owner: RemoteOwner, associatedAt: number, source: string = OWNERSHIP_MANUAL_SOURCE): void {
     if (!this.db.inTransaction || this.depth === 0) throw new Error('Historical association requires a trusted session transaction');
     if (!this.db.prepare('SELECT 1 FROM cowork_sessions WHERE id=?').get(sessionId)
       || this.ownershipRecord(sessionId) || this.sync(sessionId)) {
       throw new Error('Only genuinely anonymous sessions can be associated');
     }
     this.db.prepare('INSERT INTO cowork_session_ownership VALUES (?,?,?,?,?,?)')
-      .run(sessionId, owner.userId, owner.scopeKey, 'confirmed', OWNERSHIP_MANUAL_SOURCE, associatedAt);
+      .run(sessionId, owner.userId, owner.scopeKey, 'confirmed', source, associatedAt);
     this.signOwnership(sessionId, owner);
     this.publicationOrigins.associate(RemotePublicationKind.Session, sessionId, owner, hasNoRemotePublicationAuthority(this.db, sessionId));
     this.db.prepare('INSERT INTO remote_sync(local_id,session_id) VALUES (?,?)').run(sessionId, randomUUID());
@@ -1193,9 +1205,10 @@ export class RemoteStore {
     const bounded = limit !== undefined;
     const size = Number.isSafeInteger(limit) ? Math.min(128,Math.max(1,limit!)) : 32;
     const skip = Number.isSafeInteger(offset) ? Math.max(0,offset) : 0;
+    const useRecent = order === 'recent' && this.sessionHasUpdatedAt();
     return this.db.prepare(`SELECT s.local_id,s.session_id,s.device_id,s.sync_environment,s.migration_frozen FROM remote_sync s
-      JOIN cowork_session_ownership o ON o.session_id=s.local_id ${order === 'recent' ? 'JOIN cowork_sessions c ON c.id=s.local_id' : ''}
-      WHERE o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed' ORDER BY ${order === 'recent' ? 'c.updated_at DESC,' : ''} s.local_id ${bounded ? 'LIMIT ? OFFSET ?' : ''}`)
+      JOIN cowork_session_ownership o ON o.session_id=s.local_id ${useRecent ? 'LEFT JOIN cowork_sessions c ON c.id=s.local_id' : ''}
+      WHERE o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed' ORDER BY ${useRecent ? 'CASE WHEN c.id IS NULL THEN 1 ELSE 0 END DESC, COALESCE(c.updated_at,0) DESC,' : ''} s.local_id ${bounded ? 'LIMIT ? OFFSET ?' : ''}`)
       .all(owner.userId, owner.scopeKey,...(bounded ? [size,skip] : [])) as CoreRemoteBinding[];
   }
   sync(sessionId: string): SyncRow | null { return this.db.prepare('SELECT * FROM remote_sync WHERE local_id=?').get(sessionId) as SyncRow || null; }
