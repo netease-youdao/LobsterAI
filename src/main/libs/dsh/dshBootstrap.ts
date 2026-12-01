@@ -35,6 +35,7 @@ import {
   DSH_PROFILE_DIR_NAME,
   DSH_SESSION_ID_PREFIX,
   DshHostPhase,
+  DshOpsAction,
   type DshPermissionPreset,
   type DshProgressiveCapability,
   parseDshPermissionPreset,
@@ -585,6 +586,7 @@ export class DshBootstrap {
   private lastInitialConfigSyncFn: DshInitialConfigSyncFn | null = null;
   private lifecycleGeneration = 0;
   private startupBlockStatus: DshCompatEngineStatus | null = null;
+  private mcpNamesById = new Map<string, string>();
   private lastMcpServerRecords: LobsterMcpServerRecord[] = [];
   private lastNeedsReauthMcpKey = '';
   private readonly mcpOAuthRefreshScheduler: McpOAuthRefreshScheduler;
@@ -1258,16 +1260,33 @@ export class DshBootstrap {
     }
   }
 
+  async areMcpToolsReady(serverId: string): Promise<boolean> {
+    const name = this.mcpNamesById.get(serverId);
+    if (!name || !this.hostManager.isReady()) return false;
+    try {
+      const health = await this.hostManager.getClient().callOps<{
+        mcpServers: Array<{ name: string; configured: boolean; status?: { state: string; toolCount?: number } }>;
+      }>(DshOpsAction.Health, undefined, AbortSignal.timeout(3000));
+      return this.mcpNamesById.get(serverId) === name && health.mcpServers.some(server =>
+        server.name === name && server.configured
+        && server.status?.state === 'connected' && (server.status.toolCount ?? 0) > 0,
+      );
+    } catch {
+      return false;
+    }
+  }
+
   async syncMcpServersOnly(reason: string): Promise<{
     success: boolean;
     needsReauthIds: string[];
     error?: string;
   }> {
     try {
-      const { servers, needsReauthIds } = await buildDshMcpServerSpecs(
+      const { servers, needsReauthIds, namesById } = await buildDshMcpServerSpecs(
         this.lastMcpServerRecords,
         this.mcpOAuthManager,
       );
+      this.mcpNamesById = namesById;
       const mcpSyncResult = await this.hostManager.syncMcpServers(servers);
       if (mcpSyncResult && typeof mcpSyncResult === 'object') {
         if (mcpSyncResult.available === false) {
@@ -1663,10 +1682,11 @@ export class DshBootstrap {
         const immediateMcpRecords = hasOAuthMcp
           ? input.mcpServers.filter((s) => !s.oauthEnabled)
           : input.mcpServers;
-        const { servers: immediateMcpServers } = await buildDshMcpServerSpecs(
+        const { servers: immediateMcpServers, namesById } = await buildDshMcpServerSpecs(
           immediateMcpRecords,
           this.mcpOAuthManager,
         );
+        this.mcpNamesById = namesById;
         coreSyncTasks.push(
           this.hostManager.syncMcpServers(immediateMcpServers, { deferSseWait: true }).then((mcpSyncResult) => {
             if (mcpSyncResult && typeof mcpSyncResult === 'object') {
@@ -1712,6 +1732,7 @@ export class DshBootstrap {
         input.mcpServers,
         this.mcpOAuthManager,
       );
+      this.mcpNamesById = mcpSpecResult.namesById;
       needsReauthIds = mcpSpecResult.needsReauthIds;
       const waitForServerName = options.waitForMcpServerId !== undefined
         ? mcpSpecResult.namesById.get(options.waitForMcpServerId)

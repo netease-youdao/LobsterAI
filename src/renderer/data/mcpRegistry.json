@@ -1,176 +1,205 @@
 {
   "categories": [
-    { "id": "all", "name_zh": "全部", "name_en": "All" },
-    { "id": "search", "name_zh": "搜索", "name_en": "Search" },
-    { "id": "developer", "name_zh": "开发工具", "name_en": "Dev Tools" },
-    { "id": "productivity", "name_zh": "效率工具", "name_en": "Productivity" },
-    { "id": "browser", "name_zh": "浏览器", "name_en": "Browser" },
-    { "id": "design", "name_zh": "设计", "name_en": "Design" },
-    { "id": "data-api", "name_zh": "数据 & API", "name_en": "Data & API" }
+    {
+      "id": "all",
+      "name_zh": "全部",
+      "name_en": "All"
+    },
+    {
+      "id": "developer",
+      "name_zh": "开发工具",
+      "name_en": "Dev Tools"
+    },
+    {
+      "id": "productivity",
+      "name_zh": "效率工具",
+      "name_en": "Productivity"
+    },
+    {
+      "id": "data-api",
+      "name_zh": "数据 & API",
+      "name_en": "Data & API"
+    }
   ],
   "servers": [
     {
-      "id": "tavily",
-      "name": "Tavily",
-      "description_zh": "实时网页搜索、智能数据提取和网站爬取",
-      "description_en": "Real-time web search, intelligent data extraction and web crawling",
-      "category": "search",
-      "transportType": "stdio",
-      "command": "npx",
-      "defaultArgs": ["-y", "tavily-mcp@latest"],
-      "requiredEnvKeys": ["TAVILY_API_KEY"]
+      "id": "tdx",
+      "name": "Tongdaxin",
+      "name_zh": "通达信",
+      "icon": "connector-icons/tdx.png",
+      "description_zh": "通过通达信查询股票行情、条件选股、研报、公告和宏观数据。",
+      "description_en": "Look up market data, screen stocks, and explore research reports, announcements and macroeconomic data with Tongdaxin.",
+      "category": "data-api",
+      "transportType": "http",
+      "url": "https://txmcp.tdx.com.cn:3001/txmcp",
+      "auth": "oauth",
+      "examples_zh": [
+        "帮我查贵州茅台（600519）最近的研究报告",
+        "筛选市盈率低于 20、净资产收益率高于 15% 的 A 股",
+        "查询近期宏观经济政策动向",
+        "对比三家半导体行业公司的基本面数据"
+      ],
+      "examples_en": [
+        "Find recent research reports on Kweichow Moutai (600519).",
+        "Screen A-shares with a P/E below 20 and ROE above 15%.",
+        "Summarize recent macroeconomic policy developments.",
+        "Compare the fundamentals of three semiconductor companies."
+      ]
     },
     {
-      "id": "github",
+      "id": "connector-wecom",
+      "name": "WeCom",
+      "name_zh": "企业微信",
+      "icon": "connector-icons/connector-wecom.png",
+      "description_zh": "用企业邮箱跟进客户来信，在微盘里查找团队文件。交接工作时可以建文档、分派待办，开会前可以查同事和会议室的空闲时间。",
+      "description_en": "Follow up on customer email and find shared files in WeDrive. Create handover documents, assign tasks, and check when colleagues and meeting rooms are free.",
+      "category": "productivity",
+      "transportType": "skill",
+      "examples_zh": [
+        "帮我整理下最新一周AI资讯，通过企业微信消息发送给我自己",
+        "根据最近一周我与客户沟通的企业微信邮件和会议，生成给客户的演示文稿",
+        "新建一份《门店交接班记录》，留出当班异常、待办事项和接班人三个栏目"
+      ],
+      "examples_en": [
+        "Summarize the latest AI news from the past week and send it to me in a WeCom message.",
+        "Create a presentation for the client based on my WeCom emails and meetings with them over the past week.",
+        "Create a store shift handover document with fields for incidents, outstanding tasks, and the person taking over."
+      ]
+    },
+    {
+      "id": "connector-feishu",
+      "name": "Feishu",
+      "name_zh": "飞书",
+      "icon": "connector-icons/connector-feishu.png",
+      "description_zh": "在飞书群聊、云文档和知识库里查找资料，用日历安排会议、用待办跟进分工，还可以从多维表格里汇总项目进展。",
+      "description_en": "Find answers in Feishu chats, docs, and wikis. Plan meetings around your calendar, track assignments in Tasks, and pull project updates from Base.",
+      "category": "productivity",
+      "transportType": "skill",
+      "examples_zh": [
+        "昨天项目群里敲定了哪些上线事项？把结论和对应的消息链接列给我",
+        "查一下知识库里的差旅报销指南，报销住宿费要准备哪些凭证？",
+        "看看我下周的日历，找两个能开半小时评审会的上午时段",
+        "按负责人统计缺陷跟踪表里还没关闭的问题，把已经逾期的单独列出来"
+      ],
+      "examples_en": [
+        "What did the project chat decide about the launch yesterday? List each decision with a link to the message.",
+        "Check the travel policy in our wiki. Which receipts do I need for a hotel reimbursement?",
+        "Find two mornings next week when I have a free half hour for a review meeting.",
+        "Group the open issues in our bug tracker by owner and list the overdue ones separately."
+      ]
+    },
+    {
+      "id": "connector-dingtalk",
+      "name": "DingTalk",
+      "name_zh": "钉钉",
+      "icon": "connector-icons/connector-dingtalk.png",
+      "description_zh": "在钉钉里查审批进度、核对考勤和日程，也能从会议听记里找出待办和负责人，用团队日报起草周报。",
+      "description_en": "Track approvals, check attendance, and review your calendar in DingTalk. Pull action items and owners from meeting transcripts, or draft a weekly update from your team's daily reports.",
+      "category": "productivity",
+      "transportType": "skill",
+      "examples_zh": [
+        "帮我整理下最新一周AI资讯，通过钉钉消息发送给我自己",
+        "查看我今天的钉钉日程安排",
+        "从最近一次项目例会的钉钉听记里，找出分给我的行动项和截止日期",
+        "把这周收到的团队日报整理成周报草稿，重点写已完成的工作和需要协调的问题"
+      ],
+      "examples_en": [
+        "Summarize the latest AI news from the past week and send it to me in a DingTalk message.",
+        "Show me my DingTalk schedule for today.",
+        "Look through the transcript of our latest project meeting. What did I agree to do, and by when?",
+        "Draft a weekly update from the team reports I received this week. Highlight completed work and anything the team needs help with."
+      ]
+    },
+    {
+      "id": "connector-github",
       "name": "GitHub",
-      "description_zh": "GitHub 平台集成：仓库、Issues、PR、Actions 管理",
-      "description_en": "GitHub platform integration: repos, issues, PRs, Actions management",
+      "name_zh": "GitHub",
+      "icon": "connector-icons/connector-github.png",
+      "description_zh": "在已授权的 GitHub 仓库里整理 Issue、查看代码改动、跟进评审意见。构建失败时可以查 Actions 日志，发版前可以根据已合并的 PR 起草更新说明。",
+      "description_en": "Triage issues, inspect code changes, and follow up on reviews in your connected GitHub repositories. Check Actions logs when a build fails, or draft release notes from merged pull requests.",
       "category": "developer",
-      "transportType": "stdio",
-      "command": "npx",
-      "defaultArgs": ["-y", "@modelcontextprotocol/server-github"],
-      "requiredEnvKeys": ["GITHUB_PERSONAL_ACCESS_TOKEN"]
+      "transportType": "http",
+      "url": "https://api.githubcopilot.com/mcp/",
+      "auth": "oauth",
+      "examples_zh": [
+        "把这个仓库近两周新开的 Issue 按问题归类，标出可能重复的编号",
+        "我最近提交的 PR 收到了哪些修改建议？按文件整理成待办清单",
+        "主分支最近一次失败的 Actions 运行卡在哪一步？摘出最先报错的那几行日志",
+        "从上个版本发布到现在，哪些改动是用户能感知的？写一份更新说明草稿"
+      ],
+      "examples_en": [
+        "Group the issues opened in this repository over the past two weeks by topic. Include the issue numbers for likely duplicates.",
+        "What changes did reviewers request on my latest pull request? Make a checklist grouped by file.",
+        "Which step failed first in the latest unsuccessful Actions run on the default branch? Quote the first few error lines.",
+        "What changed for users since the last release? Draft release notes from those changes."
+      ]
     },
     {
-      "id": "gitlab",
-      "name": "GitLab",
-      "description_zh": "GitLab API 集成：项目管理、合并请求、流水线",
-      "description_en": "GitLab API integration: project management, merge requests, pipelines",
-      "category": "developer",
-      "transportType": "stdio",
-      "command": "npx",
-      "defaultArgs": ["-y", "@modelcontextprotocol/server-gitlab"],
-      "requiredEnvKeys": ["GITLAB_PERSONAL_ACCESS_TOKEN"],
-      "optionalEnvKeys": ["GITLAB_API_URL"]
-    },
-    {
-      "id": "context7",
-      "name": "Context7",
-      "description_zh": "为 AI 编程提供最新的库文档和代码示例",
-      "description_en": "Up-to-date library documentation and code examples for AI coding",
-      "category": "developer",
-      "transportType": "stdio",
-      "command": "npx",
-      "defaultArgs": ["-y", "@upstash/context7-mcp@latest"]
-    },
-    {
-      "id": "google-drive",
-      "name": "Google Drive",
-      "description_zh": "Google Drive 文件访问和搜索，自动导出 Workspace 文件",
-      "description_en": "Google Drive file access and search with auto-export for Workspace files",
-      "category": "productivity",
-      "transportType": "stdio",
-      "command": "npx",
-      "defaultArgs": ["-y", "@modelcontextprotocol/server-gdrive"],
-      "optionalEnvKeys": ["GDRIVE_CREDENTIALS_PATH"]
-    },
-    {
-      "id": "gmail",
-      "name": "Gmail",
-      "description_zh": "Gmail 邮件管理：读取、发送、搜索邮件，支持自动认证",
-      "description_en": "Gmail management: read, send, search emails with auto authentication",
-      "category": "productivity",
-      "transportType": "stdio",
-      "command": "npx",
-      "defaultArgs": ["-y", "@gongrzhe/server-gmail-autoauth-mcp"],
-      "requiredEnvKeys": ["GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET", "GMAIL_REDIRECT_URI"]
-    },
-    {
-      "id": "google-calendar",
-      "name": "Google Calendar",
-      "description_zh": "Google Calendar 日程管理：创建、查询、更新日历事件",
-      "description_en": "Google Calendar management: create, query, update calendar events",
-      "category": "productivity",
-      "transportType": "stdio",
-      "command": "npx",
-      "defaultArgs": ["-y", "@cocal/google-calendar-mcp"],
-      "requiredEnvKeys": ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REDIRECT_URI"]
-    },
-    {
-      "id": "notion",
+      "id": "notion-oauth",
       "name": "Notion",
-      "description_zh": "Notion API：搜索、创建/更新页面、管理数据库",
-      "description_en": "Notion API: search, create/update pages, manage databases",
+      "name_zh": "Notion",
+      "icon": "connector-icons/notion-oauth.png",
+      "description_zh": "在 Notion 知识库里查找资料、追溯决策，从数据库里筛出需要跟进的条目，也可以把整理好的内容写成团队能继续编辑的页面。",
+      "description_en": "Find answers and past decisions in your Notion wiki, use databases to see what needs attention, and turn your notes into pages your team can edit.",
       "category": "productivity",
-      "transportType": "stdio",
-      "command": "npx",
-      "defaultArgs": ["-y", "@notionhq/notion-mcp-server"],
-      "requiredEnvKeys": ["OPENAPI_MCP_HEADERS"]
+      "transportType": "http",
+      "examples_zh": [
+        "在团队知识库里找到申请测试环境权限的流程，列出步骤并附上原文链接",
+        "整理最近三篇用户访谈笔记，找出反复出现的问题，每个问题配一句受访者原话",
+        "看看内容日历里下周要发布的文章，哪些还没有负责人？",
+        "在「项目复盘」下新建一页，留出目标、实际结果、原因和下一步四个可填写的部分"
+      ],
+      "examples_en": [
+        "Find the steps for requesting test environment access in our team wiki and link to the original page.",
+        "Read the three most recent user interview notes. Identify recurring problems and include one participant quote for each.",
+        "Which articles scheduled for next week in our content calendar still need an owner?",
+        "Create a page under Project Retrospectives with space to fill in the goal, actual outcome, reasons, and next steps."
+      ],
+      "url": "https://mcp.notion.com/mcp",
+      "auth": "oauth"
     },
     {
-      "id": "slack",
-      "name": "Slack",
-      "description_zh": "Slack 工作区：频道管理、消息发送、用户查询",
-      "description_en": "Slack workspace: channel management, messaging, user queries",
-      "category": "productivity",
-      "transportType": "stdio",
-      "command": "npx",
-      "defaultArgs": ["-y", "@modelcontextprotocol/server-slack"],
-      "requiredEnvKeys": ["SLACK_BOT_TOKEN", "SLACK_TEAM_ID"]
-    },
-    {
-      "id": "todoist",
-      "name": "TodoList",
-      "description_zh": "任务管理：创建、更新、完成和组织待办事项",
-      "description_en": "Task management: create, update, complete and organize to-do items",
-      "category": "productivity",
-      "transportType": "stdio",
-      "command": "npx",
-      "defaultArgs": ["-y", "todoist-mcp@latest"],
-      "requiredEnvKeys": ["TODOIST_API_TOKEN"]
-    },
-    {
-      "id": "playwright",
-      "name": "Playwright",
-      "description_zh": "高级浏览器自动化，支持 Chromium/Firefox/WebKit",
-      "description_en": "Advanced browser automation supporting Chromium/Firefox/WebKit",
-      "category": "browser",
-      "transportType": "stdio",
-      "command": "npx",
-      "defaultArgs": ["-y", "@executeautomation/playwright-mcp-server"]
-    },
-    {
-      "id": "figma",
-      "name": "Figma",
-      "description_zh": "Figma 设计平台集成：读取文件、组件、样式，支持设计稿解析",
-      "description_en": "Figma design platform integration: read files, components, styles, and parse designs",
-      "category": "design",
-      "transportType": "stdio",
-      "command": "npx",
-      "defaultArgs": ["-y", "figma-developer-mcp@latest"],
-      "requiredEnvKeys": ["FIGMA_API_KEY"]
-    },
-    {
-      "id": "canva",
-      "name": "Canva",
-      "description_zh": "Canva 设计平台：创建和管理设计、模板操作",
-      "description_en": "Canva design platform: create and manage designs, template operations",
-      "category": "design",
-      "transportType": "stdio",
-      "command": "npx",
-      "defaultArgs": ["-y", "@iflow-mcp/mattcoatsworth-canva-mcp-server"],
-      "requiredEnvKeys": ["CANVA_API_KEY"]
-    },
-    {
-      "id": "firecrawl",
-      "name": "Firecrawl",
-      "description_zh": "网页抓取与数据提取：支持批处理、结构化提取和内容分析",
-      "description_en": "Web scraping and data extraction: batch processing, structured extraction and content analysis",
+      "id": "pkulaw",
+      "name": "PKULaw",
+      "name_zh": "北大法宝·法律智能检索",
+      "icon": "connector-icons/pkulaw.svg",
+      "description_zh": "北大法宝官方法律库：按法名条号精准取条并标注时效，可查任一时点的有效版本、对比新旧条文；分级检索类案及检察、行政处罚文书；逐条核验 AI 引用的法条与案号，附 pkulaw.com 原文链接，让每一次 AI 法律回答都有据可查。",
+      "description_en": "Official PKULaw database for Chinese law: exact article lookup with in-force status, point-in-time versions and diffs, graded similar cases, procuratorate and penalty documents, and citation verification with pkulaw.com source links.",
       "category": "data-api",
-      "transportType": "stdio",
-      "command": "npx",
-      "defaultArgs": ["-y", "firecrawl-mcp@latest"],
-      "requiredEnvKeys": ["FIRECRAWL_API_KEY"]
+      "transportType": "http",
+      "url": "https://apim-gateway.pkulaw.com/mcp-law-agg/1.0.0/mcp",
+      "auth": "oauth",
+      "requestTimeoutMs": 60000,
+      "examples_zh": [
+        "我转账时输错了账号，能按《民法典》第九百八十五条要回这笔钱吗？这条有哪些例外？",
+        "中介带我看过房，我后来直接跟房东签了约。《民法典》第九百六十五条怎么判断我是否该付中介费？",
+        "《著作权法》第二十四条在 2010 年版对应哪一条？两版对课堂教学使用他人作品是怎么写的？",
+        "小区电梯里的广告收入归谁？请找出《民法典》的对应条文，附上原文链接。",
+        "合同约定晚交货一天就赔 5 万元。《民法典》第五百八十五条对调低违约金有什么规定？"
+      ],
+      "examples_en": [
+        "I transferred money to the wrong account. Can I get it back under Article 985 of the Civil Code? What exceptions does the article provide?",
+        "An agent showed me a property, but I later signed directly with the landlord. Under Article 965 of the Civil Code, how can I tell whether I owe the agent a fee?",
+        "Which article in the 2010 Copyright Law corresponds to Article 24? What does each version say about using other people's works in classroom teaching?",
+        "Who owns the advertising revenue from the elevators in my residential community? Find the relevant Civil Code provision and link to the original text.",
+        "My contract sets damages at RMB 50,000 for each day delivery is late. What does Article 585 of the Civil Code say about reducing that amount?"
+      ]
     },
     {
-      "id": "fetch",
-      "name": "Fetch",
-      "description_zh": "网页内容抓取和 HTML 转 Markdown，适合 LLM 消费",
-      "description_en": "Web content fetching and HTML-to-markdown conversion for LLM consumption",
-      "category": "data-api",
-      "transportType": "stdio",
-      "command": "npx",
-      "defaultArgs": ["-y", "@modelcontextprotocol/server-fetch"]
+      "id": "baidu-drive",
+      "name": "Baidu Netdisk",
+      "name_zh": "百度网盘",
+      "icon": "connector-icons/baidu-drive.png",
+      "description_zh": "浏览网盘文件、搜索文档、查询容量和管理分享链接。",
+      "description_en": "Browse Baidu Netdisk files, find documents, check storage and manage shares.",
+      "category": "productivity",
+      "transportType": "skill",
+      "examples_zh": [
+        "列出百度网盘根目录最近修改的文件"
+      ],
+      "examples_en": [
+        "List recently modified files in my Baidu Netdisk root folder."
+      ]
     }
   ]
 }

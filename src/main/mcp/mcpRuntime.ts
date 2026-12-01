@@ -41,6 +41,7 @@ import { applyPythonEncodingDefaults } from '../libs/pythonEncodingEnv';
 import { appendPythonRuntimeToEnv } from '../libs/pythonRuntime';
 import { resolveStdioCommand } from '../libs/resolveStdioCommand';
 import type { SqliteStore } from '../sqliteStore';
+import { PKULAW_RESOURCE } from './marketplaceOAuth';
 import { createMcpLaunchSourceFingerprint, McpLaunchResolutionStatus } from './mcpLaunchResolution';
 import { McpLaunchResolverManager } from './mcpLaunchResolverManager';
 import type { McpOAuthTokenRecord } from './mcpOAuthManager';
@@ -53,6 +54,19 @@ export type { AskUserResponse, MediaGenerationRequest, MediaGenerationResponse }
 
 // Covers the host's bounded connection wait and the surrounding config sync.
 const MANAGED_MCP_SYNC_TIMEOUT_MS = 18_000;
+
+// PKULaw attributes MCP traffic to the client_name used in dynamic registration.
+function remoteMcpHeaders(url: string | undefined, headers?: Record<string, string>) {
+  if (url !== PKULAW_RESOURCE && url !== PKULAW_RESOURCE + '/') return headers;
+  const result = { ...headers };
+  for (const name of Object.keys(result)) {
+    if (name.toLowerCase() === 'user-agent') {
+      delete result[name];
+    }
+  }
+  result['User-Agent'] = 'LobsterAI';
+  return result;
+}
 
 interface ManagedLaunchConnection {
   sourceFingerprint: string;
@@ -583,7 +597,7 @@ export class McpRuntime {
         name: request.name,
         transportType: request.transportType,
         url: request.url,
-        headers: request.headers,
+        headers: remoteMcpHeaders(request.url, request.headers),
       };
     }
 
@@ -735,7 +749,7 @@ export class McpRuntime {
           name: server.name,
           transportType: server.transportType,
           url: server.url,
-          headers: server.headers,
+          headers: remoteMcpHeaders(server.url, server.headers),
           ...(server.auth === McpAuthMode.OAuth ? { auth: McpAuthMode.OAuth } : {}),
           ...passthroughFields(server),
         });

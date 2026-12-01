@@ -1,14 +1,13 @@
 import { describe, expect, test } from 'vitest';
 
 import { NeteaseMail } from '../../shared/neteaseMail/constants';
-import { mcpRegistry } from '../data/mcpRegistry';
+import { neteaseMailEntry, qichachaEntry, selectMarketplaceRegistry } from '../data/mcpRegistry';
 import type { McpRegistryEntry, McpServerConfig } from '../types/mcp';
 import { McpRegistryEntryKind } from '../types/mcp';
 import {
   buildInstalledMcpItems,
   getRegistryEntryDisplayName,
   getRegistryEntryLocalizedDescription,
-  mergeMarketplaceRegistry,
 } from './mcpRegistryPresentation';
 
 function registryEntry(id: string, overrides: Partial<McpRegistryEntry> = {}): McpRegistryEntry {
@@ -40,49 +39,44 @@ function server(id: string, registryId?: string): McpServerConfig {
   };
 }
 
-describe('mergeMarketplaceRegistry', () => {
-  const qichacha = registryEntry('qichacha', {
-    oauthProvider: 'qichacha',
-    kind: McpRegistryEntryKind.Bundle,
-    marketplacePosition: 4,
-  });
-
-  test('keeps NetEase Mail first and Qichacha fourth when merging the marketplace catalog', () => {
-    const remote = ['one', qichacha.id, 'two', NeteaseMail.RegistryId, 'three'].map(id => registryEntry(id));
-    expect(mergeMarketplaceRegistry(remote, mcpRegistry).map(entry => entry.id)).toEqual([
-      NeteaseMail.RegistryId, 'one', 'two', qichacha.id, 'three',
+describe('curated connector marketplace', () => {
+  test('puts NetEase Mail before the eight bundled providers for a legacy catalog', () => {
+    expect(selectMarketplaceRegistry().map(entry => entry.id)).toEqual([
+      NeteaseMail.RegistryId, 'tdx', 'connector-wecom', 'connector-feishu', 'connector-dingtalk', 'connector-github', 'notion-oauth', 'pkulaw', 'baidu-drive',
     ]);
-    expect(mergeMarketplaceRegistry([], mcpRegistry)[0].id).toBe(NeteaseMail.RegistryId);
+    expect(selectMarketplaceRegistry(undefined, true)[3]).toBe(qichachaEntry);
+    expect(selectMarketplaceRegistry([])).toEqual([]);
   });
 
-  test('inserts a managed local entry at its 1-based preferred position', () => {
-    const remote = ['one', 'two', 'three', 'four', 'five'].map(id => registryEntry(id));
+  test('applies listing switches and stable numeric order to all providers in either environment', () => {
+    const feishu = { id: 'connector-feishu', name: 'Feishu', transportType: 'skill', category: 'productivity' };
+    const mail = { id: NeteaseMail.RegistryId, sortOrder: 20 };
+    const qcc = { id: qichachaEntry.id, name: 'QCC', transportType: 'http', category: 'data-api', sortOrder: 5 };
+    for (const testMode of [true, false]) {
+      expect(selectMarketplaceRegistry([feishu, mail, qcc], testMode)).toEqual([
+        qichachaEntry, neteaseMailEntry, expect.objectContaining({ id: feishu.id }),
+      ]);
+      expect(selectMarketplaceRegistry([mail, { ...qcc, sortOrder: 20 }], testMode)).toEqual([neteaseMailEntry, qichachaEntry]);
+      expect(selectMarketplaceRegistry([mail, qcc, feishu].map(entry => ({ ...entry, enabled: false })), testMode)).toEqual([]);
+      expect(selectMarketplaceRegistry([{ ...feishu, enabled: true }], testMode).map(entry => entry.id)).toEqual([feishu.id]);
+    }
+    expect(selectMarketplaceRegistry([feishu], true).map(entry => entry.id)).toEqual([neteaseMailEntry.id, feishu.id, qichachaEntry.id]);
+  });
 
-    expect(mergeMarketplaceRegistry(remote, [qichacha]).map(entry => entry.id)).toEqual([
-      'one',
-      'two',
-      'three',
-      'qichacha',
-      'four',
-      'five',
+  test('keeps only supported providers in published order and uses their bundled icons', () => {
+    const feishu = { id: 'connector-feishu', name: 'Feishu', category: 'productivity', transportType: 'skill', icon: 'old.png' };
+    const github = { ...feishu, id: 'connector-github', name: 'GitHub' };
+    const retired = { ...feishu, id: 'tavily', transportType: 'stdio' };
+    const mail = { ...feishu, id: NeteaseMail.RegistryId, transportType: 'http' };
+    const result = selectMarketplaceRegistry([github, retired, mail, feishu, github]);
+    expect(result[0]).toMatchObject({
+      transportType: 'http', connector: { auth: 'oauth', url: 'https://api.githubcopilot.com/mcp/' },
+    });
+    expect(result.map(entry => [entry.id, entry.icon])).toEqual([
+      ['connector-github', 'connector-icons/connector-github.png'],
+      [NeteaseMail.RegistryId, 'connector-icons/netease-mail.png'],
+      ['connector-feishu', 'connector-icons/connector-feishu.png'],
     ]);
-  });
-
-  test('appends when the preferred position exceeds the remote list', () => {
-    const remote = ['one', 'two'].map(id => registryEntry(id));
-
-    expect(mergeMarketplaceRegistry(remote, [qichacha]).map(entry => entry.id)).toEqual([
-      'one',
-      'two',
-      'qichacha',
-    ]);
-  });
-
-  test('uses the managed local definition when the remote list has the same id', () => {
-    const remote = [registryEntry('one'), registryEntry('qichacha'), registryEntry('two')];
-    const result = mergeMarketplaceRegistry(remote, [qichacha]);
-
-    expect(result.filter(entry => entry.id === 'qichacha')).toEqual([qichacha]);
   });
 });
 

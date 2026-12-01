@@ -1,8 +1,12 @@
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 
+import { McpAuthMode } from '../../shared/mcp/auth';
+import { McpManagedProvider, QICHACHA_SERVICES } from '../../shared/mcp/constants';
 import { buildDshMcpServerSpecs } from '../libs/dsh/dshProviderSync';
+import { McpOAuthManager } from './mcpOAuthManager';
 import { McpStore, normalizeMcpToolFilter } from './mcpStore';
+import { connectQichachaBundle } from './qichachaMcpAuth';
 
 describe('McpStore', () => {
   let db: Database.Database | undefined;
@@ -48,6 +52,41 @@ describe('McpStore', () => {
   afterEach(() => {
     db?.close();
     db = undefined;
+  });
+
+  test('commits Qichacha credentials per resource only after consent for the whole bundle', async () => {
+    const credentials = new Map<string, string>();
+    const oauth = new McpOAuthManager({ storage: {
+      get: key => credentials.get(key) ?? null,
+      set: (key, value) => { credentials.set(key, value); },
+      delete: key => { credentials.delete(key); },
+    } });
+    const legacy = store.createServer({
+      name: 'qcc-company', description: '', transportType: 'http', url: 'https://agent.qcc.com/mcp/company/stream',
+      registryId: McpManagedProvider.Qichacha, headers: { Authorization: 'Bearer legacy-key' },
+    });
+    const login = (failOnHistory: boolean) => connectQichachaBundle(store, oauth, new AbortController().signal,
+      async (serverId, { resource }) => {
+        if (failOnHistory && resource.endsWith('/history/stream')) throw new Error('Consent denied');
+        return { serverId, resource, accessToken: 'mock-' + serverId, tokenType: 'Bearer', updatedAt: 1 };
+      });
+    await expect(login(true)).rejects.toThrow('Consent denied');
+    expect(store.listServers().map(server => server.id)).toEqual([legacy.id]);
+    expect(credentials.size).toBe(0);
+    await login(false);
+    expect(store.listServers()).toHaveLength(QICHACHA_SERVICES.length);
+    for (const server of store.listServers()) {
+      if (server.id === legacy.id) {
+        expect(server.headers).toEqual(legacy.headers);
+      } else {
+        expect(server.auth).toBe(McpAuthMode.OAuth);
+        expect(oauth.getToken(server.id)?.resource).toBe(server.url);
+      }
+    }
+    await connectQichachaBundle(store, oauth, new AbortController().signal, () => {
+      throw new Error('Already connected services should not need consent again');
+    });
+    expect(store.listServers()).toHaveLength(QICHACHA_SERVICES.length);
   });
 
   test('keeps connector credentials and timeouts, and drops credentials on a switch to stdio', () => {

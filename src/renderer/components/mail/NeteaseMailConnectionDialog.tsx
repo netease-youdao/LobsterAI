@@ -1,18 +1,24 @@
-import { EnvelopeIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { LinkSlashIcon } from '@heroicons/react/24/outline';
 import { useEffect, useRef, useState } from 'react';
 
 import { NeteaseMailFailure, NeteaseMailScope } from '../../../shared/neteaseMail/constants';
 import type { NeteaseMailAvailability, NeteaseMailBridge } from '../../../shared/neteaseMail/types';
+import { neteaseMailEntry } from '../../data/mcpRegistry';
 import { i18nService } from '../../services/i18n';
+import { getRegistryEntryExamples } from '../../services/mcpRegistryPresentation';
 import { neteaseMailService } from '../../services/neteaseMail';
 import { getNeteaseMailErrorKey } from '../../services/neteaseMailPresentation';
-import Modal from '../common/Modal';
+import { ConnectorDialogModal, ConnectorDialogPanel } from '../mcp/ConnectorDialog';
 
 const DOMAINS = ['163.com', '126.com', 'yeah.net', 'vip.163.com', 'vip.126.com', '188.com'];
 
-export function NeteaseMailConnectionPanel({ onClose, service = neteaseMailService }: {
-  onClose?: () => void; service?: NeteaseMailBridge;
-}) {
+interface MailPanelProps {
+  onClose?: () => void;
+  onExample?: (example: string) => void;
+  service?: NeteaseMailBridge;
+}
+
+export function NeteaseMailConnectionPanel({ onClose, onExample, service = neteaseMailService }: MailPanelProps) {
   const t = i18nService.t.bind(i18nService);
   const [availability, setAvailability] = useState<NeteaseMailAvailability>({ authorization: false, confirmation: false });
   const [busy, setBusy] = useState(false);
@@ -20,6 +26,7 @@ export function NeteaseMailConnectionPanel({ onClose, service = neteaseMailServi
   const [disconnecting, setDisconnecting] = useState(false);
   const [allowDelete, setAllowDelete] = useState(false);
   const busyRef = useRef(false);
+  const pendingExample = useRef<string>();
   const [errorKey, setErrorKey] = useState<string | null>(null);
   useEffect(() => {
     let active = true;
@@ -32,11 +39,16 @@ export function NeteaseMailConnectionPanel({ onClose, service = neteaseMailServi
     })
       .catch(() => { if (active) setErrorKey('neteaseMailUnavailable'); })
       .finally(() => { if (active) setLoading(false); });
-    return () => { active = false; if (busyRef.current) void service.cancelAuthorization?.(); };
+    return () => {
+      active = false;
+      pendingExample.current = undefined;
+      if (busyRef.current) void service.cancelAuthorization?.();
+    };
   }, [service]);
 
-  const connect = async () => {
+  const connect = async (example?: string) => {
     if (!availability.authorization || busyRef.current) return;
+    pendingExample.current = example;
     busyRef.current = true;
     setBusy(true);
     setErrorKey(null);
@@ -47,10 +59,12 @@ export function NeteaseMailConnectionPanel({ onClose, service = neteaseMailServi
         const value = await service.getAvailability();
         setAvailability(value);
         setAllowDelete(value.scopes?.includes(NeteaseMailScope.Delete) ?? false);
+        if (value.connected && pendingExample.current) onExample?.(pendingExample.current);
       }
     } catch {
       setErrorKey('neteaseMailUnavailable');
     } finally {
+      pendingExample.current = undefined;
       busyRef.current = false;
       setBusy(false);
     }
@@ -65,46 +79,85 @@ export function NeteaseMailConnectionPanel({ onClose, service = neteaseMailServi
     try {
       const result = await service.disconnect();
       if (!result.success) setErrorKey(getNeteaseMailErrorKey(result.code));
-      setAvailability(await service.getAvailability());
+      const value = await service.getAvailability();
+      setAvailability(value);
+      setAllowDelete(value.scopes?.includes(NeteaseMailScope.Delete) ?? false);
     } catch { setErrorKey('neteaseMailUnavailable'); }
     finally { busyRef.current = false; setBusy(false); setDisconnecting(false); }
   };
 
-  return <section className="relative rounded-2xl border border-border bg-surface p-6 text-foreground" aria-label={t('neteaseMailConnect')}>
-    {onClose && <button type="button" onClick={onClose} className="absolute right-4 top-4 rounded-md p-1 text-secondary hover:bg-surface-raised" aria-label={t('close')}><XMarkIcon className="h-5 w-5" /></button>}
-    <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-red-500/10 text-red-600 dark:text-red-400"><EnvelopeIcon className="h-6 w-6" aria-hidden="true" /></div>
-    <h2 className="text-lg font-semibold">{t('neteaseMailName')}</h2>
-    <p className="mt-2 text-sm leading-6 text-secondary">{t('neteaseMailConnectionHelp')}</p>
-    <p className="mb-2 mt-5 text-xs font-medium text-secondary">{t('neteaseMailSupportedDomains')}</p>
-    <div className="flex flex-wrap gap-2">{DOMAINS.map(domain => <span key={domain} className="rounded-md bg-surface-raised px-2 py-1 text-xs text-secondary">{domain}</span>)}</div>
-    <div className="mt-5 space-y-1 rounded-xl border border-border p-3 text-xs leading-5 text-secondary">
-      <p>{t('neteaseMailAttachmentLimit')}</p><p>{t('neteaseMailQuota')}</p>
-    </div>
-    <label className="mt-4 flex cursor-pointer items-start gap-2 text-xs leading-5 text-secondary">
-      <input type="checkbox" className="mt-1" checked={allowDelete} disabled={busy || loading} onChange={event => setAllowDelete(event.target.checked)} />
-      <span>{t('neteaseMailRequestDelete')}</span>
-    </label>
-    <div className="mt-4 text-sm leading-6" aria-live="polite">
-      {errorKey ? <p className="text-red-600 dark:text-red-400" role="alert">{t(errorKey)}</p>
-        : loading ? <p className="text-secondary">{t('neteaseMailChecking')}</p>
-          : busy ? <p className="text-secondary">{t(disconnecting ? 'neteaseMailDisconnecting' : 'neteaseMailWaitingAuthorization')}</p>
-          : availability.connected ? <div className="text-green-600 dark:text-green-400">
+  const examples = onExample ? getRegistryEntryExamples(neteaseMailEntry, i18nService.getLanguage()) : [];
+
+  return (
+    <ConnectorDialogPanel
+      title={t('neteaseMailName')}
+      icon={neteaseMailEntry.icon}
+      description={t('neteaseMailDescription')}
+      examples={examples}
+      examplesDisabled={busy || loading || (!availability.connected && !availability.authorization)}
+      onExample={example => {
+        if (busyRef.current) return;
+        if (availability.connected) onExample?.(example);
+        else void connect(example);
+      }}
+      onClose={onClose}
+    >
+      <label className="inline-flex max-w-full cursor-pointer items-start gap-2 text-left text-xs leading-5 text-secondary">
+        <input type="checkbox" className="mt-1 shrink-0" checked={allowDelete} disabled={busy || loading || !availability.authorization}
+          onChange={event => setAllowDelete(event.target.checked)} />
+        <span>{t('neteaseMailRequestDelete')}</span>
+      </label>
+      {errorKey && <p role="alert" className="text-sm text-red-500">{t(errorKey)}</p>}
+      {loading ? <p role="status" className="text-sm text-secondary">{t('neteaseMailChecking')}</p>
+        : availability.connected ? (
+          <div role="status" className="text-sm text-secondary">
             <p>{t(availability.scopes?.includes(NeteaseMailScope.Send) ? 'neteaseMailWriteConnected' : 'neteaseMailReadConnected')}</p>
             {availability.scopes?.includes(NeteaseMailScope.Delete) && <p className="text-xs">{t('neteaseMailDeleteGranted')}</p>}
           </div>
-            : availability.account ? <p>{t('neteaseMailConnected').replace('{account}', availability.account)}</p>
-          : !availability.authorization && <p className="text-secondary">{t('neteaseMailConnectionPending')}</p>}
-    </div>
-    <button type="button" onClick={() => void connect()} disabled={!availability.authorization || busy} className="mt-5 w-full rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-white transition-colors hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-45">
-      {t(disconnecting ? 'neteaseMailDisconnecting' : busy ? 'neteaseMailConnecting' : availability.connected ? 'neteaseMailReconnect' : 'neteaseMailConnect')}
-    </button>
-    {busy && !disconnecting && service.cancelAuthorization && <button type="button" onClick={() => void service.cancelAuthorization?.()} className="mt-2 w-full rounded-lg border border-border px-4 py-2 text-sm text-secondary">{t('neteaseMailCancel')}</button>}
-    {!busy && availability.connected && service.disconnect && <button type="button" onClick={() => void disconnect()} className="mt-2 w-full rounded-lg border border-border px-4 py-2 text-sm text-secondary">{t('neteaseMailDisconnect')}</button>}
-  </section>;
+        ) : availability.account ? <p role="status" className="text-sm text-secondary">{t('neteaseMailConnected').replace('{account}', availability.account)}</p>
+          : !availability.authorization && <p role="status" className="text-sm text-secondary">{t('neteaseMailConnectionPending')}</p>}
+      <div className="flex flex-wrap justify-center gap-3">
+        {busy ? (
+          !disconnecting && service.cancelAuthorization ? (
+            <button type="button" className="rounded-lg bg-surface-raised px-4 py-2 text-sm" onClick={() => {
+              pendingExample.current = undefined;
+              void service.cancelAuthorization?.();
+            }}>
+              {t('neteaseMailWaitingAuthorization')} · {t('cancel')}
+            </button>
+          ) : <p role="status" className="text-sm text-secondary">{t(disconnecting ? 'neteaseMailDisconnecting' : 'neteaseMailWaitingAuthorization')}</p>
+        ) : (
+          <>
+            <button type="button" onClick={() => void connect()} disabled={loading || !availability.authorization}
+              className="rounded-lg bg-action px-5 py-2 text-sm text-action-foreground hover:bg-action-hover disabled:cursor-not-allowed disabled:opacity-45">
+              {t(availability.connected ? 'neteaseMailReconnect' : 'mcpConnectAction')}
+            </button>
+            {availability.connected && service.disconnect && (
+              <button type="button" onClick={() => void disconnect()}
+                className="inline-flex items-center gap-2 rounded-lg border border-border px-5 py-2 text-sm hover:bg-surface-raised">
+                <LinkSlashIcon aria-hidden="true" className="h-4 w-4" />{t('neteaseMailDisconnect')}
+              </button>
+            )}
+          </>
+        )}
+      </div>
+      <details className="w-full text-left text-xs leading-5 text-secondary">
+        <summary className="cursor-pointer">{t('neteaseMailAuthorizationDetails')}</summary>
+        <div className="mt-2 space-y-1 rounded-xl bg-surface-raised px-4 py-3">
+          <p>{t('neteaseMailConnectionHelp')}</p>
+          <p>{t('neteaseMailSupportedDomains')} · {DOMAINS.join(', ')}</p>
+          <p>{t('neteaseMailAttachmentLimit')}</p>
+          <p>{t('neteaseMailQuota')}</p>
+        </div>
+      </details>
+    </ConnectorDialogPanel>
+  );
 }
 
-export default function NeteaseMailConnectionDialog({ onClose }: { onClose: () => void }) {
-  return <Modal onClose={onClose} onEscape={onClose} className="mx-4 w-full max-w-md" overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-    <NeteaseMailConnectionPanel onClose={onClose} />
-  </Modal>;
+export default function NeteaseMailConnectionDialog(props: MailPanelProps & { onClose: () => void }) {
+  return (
+    <ConnectorDialogModal onClose={props.onClose}>
+      <NeteaseMailConnectionPanel {...props} />
+    </ConnectorDialogModal>
+  );
 }
