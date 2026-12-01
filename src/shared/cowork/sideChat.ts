@@ -1,3 +1,4 @@
+import type { CoworkStagedAttachmentInput } from '../attachments/types';
 import type { CoworkImageAttachmentPayload } from './imageAttachments';
 import type { CoworkSelectedTextSnippet } from './selectedText';
 import { stripNullChars } from './text';
@@ -99,6 +100,7 @@ export interface CoworkSideChatSendRequest {
   displayPrompt?: string;
   selectedTextSnippets?: CoworkSelectedTextSnippet[];
   imageAttachments?: CoworkImageAttachmentPayload[];
+  stagedAttachments?: CoworkStagedAttachmentInput[];
   modelOverride?: string | null;
   thinkingLevel?: string | null;
 }

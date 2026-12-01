@@ -146,6 +146,7 @@ export function registerCoworkSideChatHandlers(deps: CoworkSideChatHandlerDeps):
           displayPrompt: typeof options.displayPrompt === 'string' ? options.displayPrompt : undefined,
           selectedTextSnippets: Array.isArray(options.selectedTextSnippets) ? options.selectedTextSnippets : undefined,
           imageAttachments: Array.isArray(options.imageAttachments) ? options.imageAttachments : undefined,
+          stagedAttachments: Array.isArray(options.stagedAttachments) ? options.stagedAttachments : undefined,
           modelOverride: typeof options.modelOverride === 'string' ? options.modelOverride : undefined,
           thinkingLevel: typeof options.thinkingLevel === 'string' || options.thinkingLevel === null
             ? options.thinkingLevel

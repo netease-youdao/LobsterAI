@@ -1,3 +1,4 @@
+import type { CoworkStagedAttachmentInput } from '../../shared/attachments/types';
 import type { CoworkImageAttachmentPayload } from '../../shared/cowork/imageAttachments';
 import type { CoworkSelectedTextSnippet } from '../../shared/cowork/selectedText';
 import type {
@@ -167,6 +168,7 @@ class CoworkSideChatService {
     displayPrompt?: string;
     selectedTextSnippets?: CoworkSelectedTextSnippet[];
     imageAttachments?: CoworkImageAttachmentPayload[];
+    stagedAttachments?: CoworkStagedAttachmentInput[];
     modelOverride?: string | null;
     thinkingLevel?: string | null;
   }): Promise<{ success: boolean; error?: string }> {

@@ -2,6 +2,12 @@ import { EventEmitter } from 'events';
 import { describe, expect, test, vi } from 'vitest';
 
 import {
+  classifyErrorKey,
+  ContextOverflowFailureCode,
+  ContextOverflowRecoveryOutcome,
+  CoworkErrorI18nKey,
+} from '../../../common/coworkErrorClassify';
+import {
   ContextCompactionMode,
   ContextCompactionStatus,
   CoworkSystemMessageKind,
@@ -3091,6 +3097,34 @@ describe('DshRuntimeAdapter', () => {
           contextPressure: { projectedTokens: 10_000, contextWindow: 200_000 },
           contextBreakdown: { systemTokens: 0, toolsTokens: 0, messageTokens: 0 },
         },
+      })
+      .mockResolvedValueOnce({
+        values: {
+          // Real provider usage (570,576 on Qwen 1M SHA-256 manifest) far exceeds DSH's raw chars/4 sum (200,600).
+          contextPressure: { projectedTokens: 570_576, contextWindow: 1_000_000 },
+          contextBreakdown: { systemTokens: 1_500, toolsTokens: 5_700, messageTokens: 193_400 },
+        },
+      })
+      .mockResolvedValueOnce({
+        values: {
+          // Zero messageTokens falls back to proportional scaling between system and tools.
+          contextPressure: { projectedTokens: 10_000, contextWindow: 200_000 },
+          contextBreakdown: { systemTokens: 2_000, toolsTokens: 3_000, messageTokens: 0 },
+        },
+      })
+      .mockResolvedValueOnce({
+        values: {
+          // Repeated separator logs compress far better than chars/4 (12,274 actual vs 24,300 raw breakdown).
+          contextPressure: { projectedTokens: 12_274, contextWindow: 400_000 },
+          contextBreakdown: { systemTokens: 1_500, toolsTokens: 5_700, messageTokens: 17_100 },
+        },
+      })
+      .mockResolvedValueOnce({
+        values: {
+          // Tiny total smaller than system + tools scales all buckets proportionally to sum to usedTokens.
+          contextPressure: { projectedTokens: 5_000, contextWindow: 400_000 },
+          contextBreakdown: { systemTokens: 1_500, toolsTokens: 5_700, messageTokens: 2_800 },
+        },
       });
 
     const fakeClient = {
@@ -3124,6 +3158,42 @@ describe('DshRuntimeAdapter', () => {
 
     const withoutBreakdown = await adapter.getContextUsage('cw-breakdown');
     expect(withoutBreakdown?.breakdown).toBeUndefined();
+
+    const reconciledMessages = await adapter.getContextUsage('cw-breakdown');
+    expect(reconciledMessages).toMatchObject({
+      usedTokens: 570_576,
+      contextTokens: 1_000_000,
+      percent: 57,
+      breakdown: {
+        systemTokens: 1_500,
+        toolsTokens: 5_700,
+        messageTokens: 563_376,
+      },
+    });
+
+    const reconciledNoMessages = await adapter.getContextUsage('cw-breakdown');
+    expect(reconciledNoMessages?.breakdown).toEqual({
+      systemTokens: 4_000,
+      toolsTokens: 6_000,
+      messageTokens: 0,
+    });
+
+    const reconciledCompressedLog = await adapter.getContextUsage('cw-breakdown');
+    expect(reconciledCompressedLog).toMatchObject({
+      usedTokens: 12_274,
+      contextTokens: 400_000,
+      percent: 3,
+      breakdown: {
+        systemTokens: 1_500,
+        toolsTokens: 5_700,
+        messageTokens: 5_074,
+      },
+    });
+
+    const reconciledTinyTotal = await adapter.getContextUsage('cw-breakdown');
+    const tinyBd = reconciledTinyTotal?.breakdown;
+    expect(tinyBd).toBeDefined();
+    expect((tinyBd?.systemTokens ?? 0) + (tinyBd?.toolsTokens ?? 0) + (tinyBd?.messageTokens ?? 0)).toBe(5_000);
   });
 
   test('streams session/control baseline and incremental projection updates without redundant turn-end polling', async () => {
@@ -3268,7 +3338,63 @@ describe('DshRuntimeAdapter', () => {
       breakdown: {
         systemTokens: 8_000,
         toolsTokens: 6_000,
-        messageTokens: 36_000,
+        messageTokens: 26_000,
+      },
+    });
+
+    // Incremental tokenUsage and sessionStats projections push cache hit and decode speed live.
+    pushFrame({
+      type: DshSessionControlFrameType.Projection,
+      sessionId: 'dsh-live-1',
+      seq: 4,
+      changes: [
+        {
+          key: 'tokenUsage',
+          val: {
+            uncachedInputTokens: 2_000,
+            cacheReadTokens: 98_000,
+            cacheWriteTokens: 0,
+            outputTokens: 2_410,
+          },
+        },
+        {
+          key: 'sessionStats',
+          val: {
+            turns: 2,
+            steps: 3,
+            llmMs: 12_500,
+            toolMs: 1_800,
+            ttftMs: 2_400,
+            ttftSteps: 3,
+            decodeMs: 10_000,
+            decodeTokens: 2_410,
+          },
+        },
+      ],
+    });
+
+    await vi.waitFor(() => {
+      expect(updates).toHaveLength(3);
+    });
+    expect(updates[2].usage).toMatchObject({
+      usedTokens: 40_000,
+      contextTokens: 200_000,
+      percent: 20,
+      tokenUsage: {
+        uncachedInputTokens: 2_000,
+        cacheReadTokens: 98_000,
+        cacheWriteTokens: 0,
+        outputTokens: 2_410,
+      },
+      sessionStats: {
+        turns: 2,
+        steps: 3,
+        llmMs: 12_500,
+        toolMs: 1_800,
+        ttftMs: 2_400,
+        ttftSteps: 3,
+        decodeMs: 10_000,
+        decodeTokens: 2_410,
       },
     });
 
@@ -3278,5 +3404,551 @@ describe('DshRuntimeAdapter', () => {
 
     adapter.stopAllSessions();
     expect(controlAborted).toBe(true);
+  });
+
+  test('throttles rapid streaming deltas and cancels pending timers on stopSession without stale updates', async () => {
+    const { store, messages } = createInMemoryStore({
+      id: 'cw-burst-stop',
+      cwd: '/tmp/work',
+      agentId: 'main',
+    });
+    const updateMessageContentSpy = vi.spyOn(store, 'updateMessageContent');
+
+    const fakeClient = {
+      createSession: vi.fn(async () => ({ sessionId: 'dsh-burst-1' })),
+      cancelSession: vi.fn(async () => ({ accepted: true })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      onWaterfall: vi.fn(() => () => undefined),
+      followSession: vi.fn(async function* (_req: unknown, signal?: AbortSignal) {
+        yield { type: 'assistant-stream', frame: { type: 'start' } };
+        for (let i = 0; i < 200; i += 1) {
+          yield {
+            type: 'assistant-stream',
+            frame: { type: 'chunk', chunk: { type: 'text-delta', index: i, text: `tok${i} ` } },
+          };
+        }
+        await new Promise<void>((resolve) => {
+          if (signal?.aborted) {
+            resolve();
+            return;
+          }
+          signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+      }),
+    } as unknown as DshTypertClient;
+
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => true),
+        getClient: vi.fn(() => fakeClient),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles: vi.fn(async () => ({ ok: true })),
+      },
+      store,
+    });
+
+    const emittedUpdates: Array<{ content: string; metadata?: Record<string, unknown> }> = [];
+    adapter.on('messageUpdate', (_sid, _mid, content, metadata) => {
+      emittedUpdates.push({ content, metadata });
+    });
+
+    const turnPromise = adapter.startSession('cw-burst-stop', 'Write a long essay');
+    await vi.waitFor(() => {
+      expect(messages.some((m) => m.type === 'assistant')).toBe(true);
+    });
+    // Wait until all 200 synchronous chunks in the generator have been consumed
+    // and the generator is parked waiting for abort.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const streamingUpdatesBeforeStop = emittedUpdates.filter((u) => u.metadata?.isStreaming === true);
+    expect(streamingUpdatesBeforeStop.length).toBeGreaterThanOrEqual(1);
+    expect(streamingUpdatesBeforeStop.length).toBeLessThan(10);
+    expect(updateMessageContentSpy.mock.calls.length).toBeLessThan(10);
+
+    adapter.stopSession('cw-burst-stop');
+    await turnPromise;
+
+    const assistantMsg = messages.find((m) => m.type === 'assistant');
+    expect(assistantMsg?.content).toContain('tok0 ');
+    expect(assistantMsg?.content).toContain('tok199 ');
+    expect(assistantMsg?.metadata?.isStreaming).toBe(false);
+
+    const countAfterStop = emittedUpdates.length;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(emittedUpdates.length).toBe(countAfterStop);
+  });
+
+  test('yields approval waterfall with kind: next during external passive follow so driving DSH plugin handles it', async () => {
+    const { store } = createInMemoryStore({
+      id: 'cw-ext-waterfall',
+      cwd: '/tmp/work',
+      agentId: 'main',
+      claudeSessionId: 'dsh:dsh-ext-wf',
+    });
+
+    const waterfallMap = new Map<string, (evt: DshWaterfallEvent) => Promise<DshWaterfallOutcome>>();
+    const fakeClient = {
+      onWaterfall: vi.fn((event: string, handler: (evt: DshWaterfallEvent) => Promise<DshWaterfallOutcome>) => {
+        waterfallMap.set(event, handler);
+        return () => waterfallMap.delete(event);
+      }),
+      on: vi.fn(),
+      off: vi.fn(),
+    } as unknown as DshTypertClient;
+
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => true),
+        getClient: vi.fn(() => fakeClient),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles: vi.fn(async () => ({ ok: true })),
+      },
+      store,
+    });
+
+    const permissionRequests: unknown[] = [];
+    adapter.on('permissionRequest', (_sid, req) => permissionRequests.push(req));
+    adapter.registerDshSessionMapping('dsh-ext-wf', 'cw-ext-waterfall');
+    adapter.setExternalSessionSync({
+      attachClient: vi.fn(),
+      hasActivePassiveFollow: vi.fn((id: string) => id === 'dsh-ext-wf'),
+      hasActivePassiveFollowForCoworkSession: vi.fn((id: string) => id === 'cw-ext-waterfall'),
+      stopAllPassiveFollows: vi.fn(),
+    } as unknown as Parameters<DshRuntimeAdapter['setExternalSessionSync']>[0]);
+
+    adapter.syncHostConnection();
+    const approvalHandler = waterfallMap.get('approval/request');
+    expect(approvalHandler).toBeDefined();
+
+    const outcome = await approvalHandler!({
+      eventId: 'evt-ext-1',
+      agentId: 'dsh-ext-wf',
+      request: { toolName: 'bash', callId: 'call-ext-1', reason: 'Run command' },
+      signal: new AbortController().signal,
+    });
+
+    expect(outcome).toEqual({ kind: 'next' });
+    expect(permissionRequests).toHaveLength(0);
+  });
+
+  test('forwards non-default dshAgentPreset to client.createSession and omits default lobsterai preset', async () => {
+    const createSession = vi.fn(async () => ({ sessionId: 'dsh-pi-1' }));
+    const promptSession = vi.fn(async () => ({ accepted: true }));
+    const fakeClient = {
+      createSession,
+      promptSession,
+      onWaterfall: () => () => {},
+      followSession: async function* () {
+        yield { type: 'event', event: { type: 'turn/end', data: { reason: { kind: 'completed' } }, seq: 1 } };
+      },
+    } as unknown as DshTypertClient;
+
+    const hostManager = {
+      start: async () => {},
+      isReady: () => true,
+      getClient: () => fakeClient,
+      bindSessionContext: async () => ({}),
+      deleteSessionFiles: async () => ({}),
+    };
+
+    const piStore = createInMemoryStore({
+      id: 'cw-pi',
+      cwd: '/tmp/work',
+      dshAgentPreset: 'pi',
+      messages: [],
+    });
+    const piAdapter = new DshRuntimeAdapter({ store: piStore.store, hostManager });
+    await piAdapter.startSession('cw-pi', 'hello pi');
+    expect(createSession).toHaveBeenNthCalledWith(1, { cwd: '/tmp/work', agentPreset: 'pi' });
+
+    const defaultStore = createInMemoryStore({
+      id: 'cw-default',
+      cwd: '/tmp/work',
+      dshAgentPreset: 'lobsterai',
+      messages: [],
+    });
+    const defaultAdapter = new DshRuntimeAdapter({ store: defaultStore.store, hostManager });
+    await defaultAdapter.startSession('cw-default', 'hello lobster');
+    expect(createSession).toHaveBeenNthCalledWith(2, { cwd: '/tmp/work' });
+  });
+
+  test('persists structured context-overflow error detail distinguishing compaction failure vs still-too-large input', async () => {
+    const runScenario = async (compactionHasError: boolean) => {
+      const fakeClient = {
+        createSession: vi.fn(async () => ({ sessionId: compactionHasError ? 'dsh-ovf-fail' : 'dsh-ovf-ok' })),
+        promptSession: vi.fn(async () => ({ accepted: true })),
+        onWaterfall: () => () => {},
+        followSession: async function* () {
+          yield { type: 'event', event: { type: 'compaction/start', data: { compactionId: 'cmp-1' }, seq: 1 } };
+          yield {
+            type: 'event',
+            event: {
+              type: 'compaction/end',
+              data: {
+                compactionId: 'cmp-1',
+                ...(compactionHasError ? { error: 'summary call failed: context overflow' } : {}),
+              },
+              seq: 2,
+            },
+          };
+          yield {
+            type: 'event',
+            event: {
+              type: 'turn/end',
+              data: {
+                reason: {
+                  kind: 'error',
+                  error: {
+                    code: ContextOverflowFailureCode.ContextWindowExceeded,
+                    message: 'pi-ai detected context overflow for model "deepseek-flash"',
+                  },
+                },
+              },
+              seq: 3,
+            },
+          };
+        },
+      } as unknown as DshTypertClient;
+
+      const hostManager = {
+        start: async () => {},
+        isReady: () => true,
+        getClient: () => fakeClient,
+        bindSessionContext: async () => ({}),
+        deleteSessionFiles: async () => ({}),
+      };
+
+      const sessionId = compactionHasError ? 'cw-ovf-fail' : 'cw-ovf-ok';
+      const mem = createInMemoryStore({ id: sessionId, cwd: '/tmp/work', messages: [] });
+      const adapter = new DshRuntimeAdapter({ store: mem.store, hostManager });
+      const emittedErrors: string[] = [];
+      const errorPromise = new Promise<void>((resolve) => {
+        adapter.on('error', (_sid, err) => {
+          emittedErrors.push(err);
+          resolve();
+        });
+      });
+
+      await adapter.startSession(sessionId, 'process huge input');
+      await errorPromise;
+      return { messages: mem.messages, emittedErrors };
+    };
+
+    const failedCompaction = await runScenario(true);
+    expect(failedCompaction.emittedErrors).toHaveLength(1);
+    expect(classifyErrorKey(failedCompaction.emittedErrors[0]))
+      .toBe(CoworkErrorI18nKey.ContextOverflowCompactionFailed);
+    const failedSysMsg = failedCompaction.messages.find((m) => m.type === 'system' && m.metadata?.errorDetail);
+    expect(failedSysMsg).toBeDefined();
+    expect(failedSysMsg?.metadata?.error).toBe(failedCompaction.emittedErrors[0]);
+    expect(failedSysMsg?.metadata?.errorDetail).toMatchObject({
+      providerErrorType: ContextOverflowFailureCode.ContextWindowExceeded,
+      failoverReason: ContextOverflowRecoveryOutcome.CompactionFailed,
+      rawErrorMessage: 'pi-ai detected context overflow for model "deepseek-flash"',
+      providerErrorMessagePreview: 'summary call failed: context overflow',
+    });
+
+    const completedCompaction = await runScenario(false);
+    expect(completedCompaction.emittedErrors).toHaveLength(1);
+    expect(classifyErrorKey(completedCompaction.emittedErrors[0]))
+      .toBe(CoworkErrorI18nKey.ContextOverflowStillTooLarge);
+    const completedSysMsg = completedCompaction.messages.find((m) => m.type === 'system' && m.metadata?.errorDetail);
+    expect(completedSysMsg).toBeDefined();
+    expect(completedSysMsg?.metadata?.error).toBe(completedCompaction.emittedErrors[0]);
+    expect(completedSysMsg?.metadata?.errorDetail).toMatchObject({
+      providerErrorType: ContextOverflowFailureCode.ContextWindowExceeded,
+      failoverReason: ContextOverflowRecoveryOutcome.StillTooLarge,
+      rawErrorMessage: 'pi-ai detected context overflow for model "deepseek-flash"',
+    });
+  });
+
+  test('clears stale plan contextWindowOverride when continuing a session on a custom model', async () => {
+    const boundPayloads: Array<Record<string, unknown>> = [];
+    const fakeClient = {
+      createSession: vi.fn(async () => ({ sessionId: 'dsh-cw-clear-1' })),
+      selectModel: vi.fn(async () => ({ selected: {} })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      onWaterfall: () => () => {},
+      followSession: vi.fn(async function* () {
+        yield { type: 'event', event: { type: 'turn/end', data: { reason: { kind: 'completed' } }, seq: 1 } };
+      }),
+      getSessionProjections: vi.fn(async () => ({
+        values: {
+          contextPressure: { projectedTokens: 30_000, contextWindow: 64_000 },
+        },
+      })),
+    } as unknown as DshTypertClient;
+
+    const hostManager = {
+      start: async () => {},
+      isReady: () => true,
+      getClient: () => fakeClient,
+      bindSessionContext: vi.fn(async (payload: Record<string, unknown>) => {
+        boundPayloads.push(payload);
+        return {};
+      }),
+      deleteSessionFiles: async () => ({}),
+    };
+
+    const mem = createInMemoryStore({
+      id: 'cw-clear-override',
+      cwd: '/tmp/work',
+      modelPresetId: ModelPresetId.Fast,
+      contextWindowOverride: 1_000_000,
+    });
+    let currentSelection: { provider: string; model: string; contextWindow?: number; modelPresetId?: ModelPresetId } = {
+      provider: 'lobsterai-server',
+      model: 'deepseek-flash',
+      contextWindow: 1_000_000,
+      modelPresetId: ModelPresetId.Fast,
+    };
+
+    const adapter = new DshRuntimeAdapter({
+      store: mem.store,
+      hostManager,
+      resolveModelSelection: async () => currentSelection,
+    });
+
+    await adapter.startSession('cw-clear-override', 'Turn 1 on 1M plan model');
+    expect(boundPayloads[0]).toMatchObject({
+      contextWindowSelection: null,
+      contextWindowOverride: 1_000_000,
+    });
+
+    // Switch session to custom 64K model WITHOUT clearing persisted session.contextWindowOverride
+    // AND even after patchSession previously set a 1M slider on the plan model.
+    await adapter.patchSession('cw-clear-override', { contextWindow: 'user-context:1000000' });
+    currentSelection = { provider: 'custom_1', model: 'my-64k-model' };
+
+    await adapter.continueSession('cw-clear-override', 'Turn 2 on custom 64K model');
+    expect(boundPayloads[boundPayloads.length - 1]).toMatchObject({
+      contextWindowSelection: null,
+      contextWindowOverride: null,
+    });
+
+    const usage = await adapter.getContextUsage('cw-clear-override');
+    expect(usage).toMatchObject({
+      usedTokens: 30_000,
+      contextTokens: 64_000,
+      percent: 47,
+    });
+
+    // Patching model to a custom provider without passing contextWindow also clears stale plan override.
+    currentSelection = { provider: 'lobsterai-server', model: 'deepseek-flash', contextWindow: 1_000_000 };
+    await adapter.patchSession('cw-clear-override', {
+      model: 'lobsterai-server/deepseek-flash',
+      contextWindow: 'user-context:1000000',
+    });
+    currentSelection = { provider: 'custom_1', model: 'deepseek-flash' };
+    await adapter.patchSession('cw-clear-override', {
+      model: 'custom_1/deepseek-flash',
+    });
+    expect(boundPayloads[boundPayloads.length - 1]).toMatchObject({
+      contextWindowSelection: null,
+      contextWindowOverride: null,
+    });
+    const customSameIdUsage = await adapter.getContextUsage('cw-clear-override');
+    expect(customSameIdUsage?.contextTokens).toBe(64_000);
+  });
+
+  test('rolls back DSH session via forkSession when an oversized turn is rejected upstream after user/message commit, preserving Cowork chat history', async () => {
+    const forkSession = vi.fn(async ({ sessionId, atSeq }: { sessionId: string; atSeq?: number }) => ({
+      sessionId: `${sessionId}-forked-${atSeq}`,
+    }));
+    const bindSessionContext = vi.fn(async () => ({ ok: true }));
+    let followFrames: Array<Record<string, unknown>> = [];
+
+    const fakeClient = {
+      createSession: vi.fn(async () => ({ sessionId: 'dsh-ovf-1' })),
+      selectModel: vi.fn(async () => ({ selected: {} })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      forkSession,
+      getSessionProjections: vi.fn(async () => ({
+        values: { contextPressure: { projectedTokens: 0, contextWindow: 1_000_000 } },
+      })),
+      onWaterfall: () => () => {},
+      followSession: vi.fn(async function* () {
+        for (const frame of followFrames) {
+          yield frame;
+        }
+      }),
+    } as unknown as DshTypertClient;
+
+    const mem = createInMemoryStore({
+      id: 'cw-ovf-rollback',
+      cwd: '/tmp/work',
+      contextWindowOverride: 1_000_000,
+    });
+
+    const adapter = new DshRuntimeAdapter({
+      store: mem.store,
+      hostManager: {
+        start: async () => {},
+        isReady: () => true,
+        getClient: () => fakeClient,
+        bindSessionContext,
+        deleteSessionFiles: async () => ({}),
+      },
+      resolveModelSelection: async () => ({
+        provider: 'lobsterai-server',
+        model: 'qwen4-max',
+        contextWindow: 1_000_000,
+      }),
+    });
+    const emittedErrors: string[] = [];
+    const order: string[] = [];
+    adapter.on('error', (_sid, msg) => {
+      emittedErrors.push(msg);
+      order.push('error-event');
+    });
+    adapter.on('message', (_sid, msg) => {
+      if (msg.type === 'system' && typeof msg.metadata?.error === 'string') {
+        order.push('error-card');
+      }
+    });
+    forkSession.mockImplementation(async ({ sessionId, atSeq }: { sessionId: string; atSeq?: number }) => {
+      order.push('fork-session');
+      return { sessionId: `${sessionId}-forked-${atSeq ?? 'latest'}` };
+    });
+
+    // 1. Upstream rejects Turn 1 AFTER agent/inbox/spliced (seq 3), claim (seq 5), and user/message (seq 9)
+    //    -> writes error card FIRST, then forks at seq 2 (before inbox splice!).
+    followFrames = [
+      {
+        type: 'event',
+        event: {
+          type: 'agent/inbox/spliced',
+          seq: 3,
+          data: {
+            target: 'next-turn',
+            start: 0,
+            inserted: [{ source: { kind: 'user' }, content: [{ type: 'text', text: 'huge attachment' }] }],
+          },
+        },
+      },
+      { type: 'event', event: { type: 'turn/start', seq: 4, data: { turn: 1 } } },
+      {
+        type: 'event',
+        event: {
+          type: 'agent/inbox/spliced',
+          seq: 5,
+          data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] },
+        },
+      },
+      {
+        type: 'event',
+        event: {
+          type: 'user/message',
+          seq: 9,
+          surfaceOp: 'append',
+          data: { source: { kind: 'user' }, message: { content: [{ type: 'text', text: 'huge attachment' }] } },
+        },
+      },
+      {
+        type: 'event',
+        event: {
+          type: 'turn/end',
+          seq: 12,
+          data: {
+            turn: 1,
+            reason: {
+              kind: 'error',
+              error: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'Range of input length should be [1, 983616]' },
+            },
+          },
+        },
+      },
+    ];
+    await adapter.startSession('cw-ovf-rollback', 'huge attachment');
+    expect(emittedErrors.length).toBe(1);
+    expect(order).toEqual(['error-card', 'fork-session', 'error-event']);
+    expect(forkSession).toHaveBeenCalledWith({ sessionId: 'dsh-ovf-1', atSeq: 2 });
+    expect(mem.session.claudeSessionId).toBe(`${DSH_SESSION_ID_PREFIX}dsh-ovf-1-forked-2`);
+    // Cowork chat log preserves both the user's original message and the error card.
+    expect(mem.messages.some((m) => m.type === 'user' && m.content === 'huge attachment')).toBe(true);
+    expect(mem.messages.some((m) => m.type === 'system' && typeof m.metadata?.error === 'string')).toBe(true);
+
+    // 2. Local pre-step rejection AFTER inbox insert + inbox.claim removal (no user/message committed)
+    //    does NOT fork unnecessarily (avoids duplicating long session journals).
+    forkSession.mockClear();
+    followFrames = [
+      {
+        type: 'event',
+        event: {
+          type: 'agent/inbox/spliced',
+          seq: 4,
+          data: {
+            target: 'next-turn',
+            start: 0,
+            inserted: [{ source: { kind: 'user' }, content: [{ type: 'text', text: 'blocked locally' }] }],
+          },
+        },
+      },
+      { type: 'event', event: { type: 'turn/start', seq: 5, data: { turn: 2 } } },
+      {
+        type: 'event',
+        event: {
+          type: 'agent/inbox/spliced',
+          seq: 6,
+          data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] },
+        },
+      },
+      {
+        type: 'event',
+        event: {
+          type: 'turn/end',
+          seq: 7,
+          data: {
+            turn: 2,
+            reason: {
+              kind: 'error',
+              error: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'LobsterAI context preflight: exceeds' },
+            },
+          },
+        },
+      },
+    ];
+    await adapter.continueSession('cw-ovf-rollback', 'blocked locally');
+    expect(forkSession).not.toHaveBeenCalled();
+
+    // 3. Turn that already produced an assistant message before overflowing does NOT roll back valid progress.
+    followFrames = [
+      { type: 'event', event: { type: 'turn/start', seq: 7, data: { turn: 3 } } },
+      {
+        type: 'event',
+        event: {
+          type: 'user/message',
+          seq: 8,
+          surfaceOp: 'append',
+          data: { source: { kind: 'user' }, message: { content: [{ type: 'text', text: 'multi-step turn' }] } },
+        },
+      },
+      {
+        type: 'event',
+        event: {
+          type: 'assistant/message',
+          seq: 9,
+          data: { turn: 3, message: { content: [{ type: 'text', text: 'partial progress' }] } },
+        },
+      },
+      {
+        type: 'event',
+        event: {
+          type: 'turn/end',
+          seq: 10,
+          data: {
+            turn: 3,
+            reason: {
+              kind: 'error',
+              error: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'Range of input length should be [1, 983616]' },
+            },
+          },
+        },
+      },
+    ];
+    await adapter.continueSession('cw-ovf-rollback', 'multi-step turn');
+    expect(forkSession).not.toHaveBeenCalled();
   });
 });

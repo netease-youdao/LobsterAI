@@ -1,4 +1,7 @@
-import { createDecipheriv } from 'node:crypto';
+import { createDecipheriv, createHash } from 'node:crypto';
+import { extname } from 'node:path';
+
+import { fetchBinaryWithLimit, validateMediaDownloadUrl } from './media-utils.mjs';
 
 const API_ROOT = 'https://open.popo.netease.com/open-apis/robots/v1';
 
@@ -10,15 +13,44 @@ export class PopoApi {
     this.refresh = null;
   }
 
-  async post(path, body, token) {
+  async post(path, body, token, method = body === undefined ? 'GET' : 'POST') {
     const response = await fetch(API_ROOT + path, {
-      method: 'POST',
+      method,
       headers: { 'content-type': 'application/json', ...(token ? { 'Open-Access-Token': token } : {}) },
       body: JSON.stringify(body),
       signal: AbortSignal.any([this.signal, AbortSignal.timeout(12_000)]),
     });
     if (!response.ok) throw new Error('POPO ' + path + ' HTTP ' + response.status);
     return response.json();
+  }
+
+  async downloadFile(fileId) {
+    const info = await this.request('/im/file/' + encodeURIComponent(fileId) + '/download');
+    return fetchBinaryWithLimit(info?.downloadUrl, { signal: this.signal, allowEmpty: true });
+  }
+
+  async uploadFile(file) {
+    const buffer = Buffer.from(file.dataBase64, 'base64');
+    // The POPO registration API requires the original file's MD5.
+    const registration = await this.request('/im/file', {
+      fileName: file.name, fileType: extname(file.name).slice(1).toLowerCase() || 'bin',
+      fileMd5: createHash('md5').update(buffer).digest('hex'),
+    });
+    if (!registration?.fileKey) throw new Error('POPO file registration did not return a file key');
+    const url = validateMediaDownloadUrl(registration.uploadUrl);
+    if (!url.startsWith('https://')) throw new Error('POPO file upload requires HTTPS');
+    const form = new FormData();
+    form.append('file', new Blob([buffer]), file.name);
+    const response = await fetch(url, {
+      method: 'POST', headers: { 'Open-Access-Token': await this.getToken() }, body: form,
+      redirect: 'error', signal: AbortSignal.any([this.signal, AbortSignal.timeout(60_000)]),
+    });
+    if (!response.ok) throw new Error('POPO file upload HTTP ' + response.status);
+    if (response.headers.get('content-type')?.includes('application/json')) {
+      const result = await response.json();
+      if (result.errcode) throw new Error('POPO file upload failed (' + result.errcode + ')');
+    }
+    return registration.fileKey;
   }
 
   async getToken() {
@@ -34,12 +66,12 @@ export class PopoApi {
     return this.refresh;
   }
 
-  async request(path, body) {
+  async request(path, body, method) {
     const token = await this.getToken();
-    let result = await this.post(path, body, token);
+    let result = await this.post(path, body, token, method);
     if ([42001, 40014].includes(result.errcode)) {
       if (this.token?.accessToken === token) this.token = null;
-      result = await this.post(path, body, await this.getToken());
+      result = await this.post(path, body, await this.getToken(), method);
     }
     if (result.errcode !== 0) throw new Error('POPO ' + path + ' failed (' + result.errcode + ')');
     return result.data;
@@ -75,13 +107,22 @@ export function popoMessage(event, robotUid) {
   const data = typeof event.eventData === 'string' ? JSON.parse(event.eventData) : event.eventData;
   const senderId = String(data?.from ?? '').trim();
   const chatId = group ? String(data?.sessionId ?? '').trim() : senderId;
-  if (!senderId || !chatId || senderId === robotUid || typeof data.notify !== 'string') return null;
+  if (!senderId || !chatId || senderId === robotUid) return null;
   // The group event is addressed to a bot by POPO. Where explicit recipients are
   // supplied, don't respond to mentions addressed only to another bot.
   const targets = [...(data.robotIds ?? []), ...(data.atList ?? [])];
   if (group && robotUid && targets.length && data.atType !== 2 && !targets.includes(robotUid)) return null;
-  const text = (group ? data.notify.replace(/^@\S+\s+/, '') : data.notify).trim();
-  if (!text) return null;
-  return { chatType: group ? 'group' : 'direct', chatId, senderId, text,
+  const files = [];
+  if (data.fileInfo?.fileId) files.push(data.fileInfo);
+  let quote = data.quoteInfo;
+  if (!quote && data.msgType === 211 && typeof data.externParam === 'string') {
+    try { quote = JSON.parse(data.externParam); } catch { /* Ignore incomplete quote metadata. */ }
+  }
+  const quotedFile = quote?.fileInfo || (quote?.fileId && { fileId: quote.fileId, name: quote.fileName });
+  if (quotedFile?.fileId && quotedFile.fileId !== data.fileInfo?.fileId) files.push(quotedFile);
+  const notify = typeof data.notify === 'string' ? data.notify : '';
+  const text = (group ? notify.replace(/^@\S+\s+/, '') : notify).trim();
+  if (!text && !files.length) return null;
+  return { chatType: group ? 'group' : 'direct', chatId, senderId, text, ...(files.length ? { files } : {}),
     senderName: data.fromNick || senderId, messageId: String(data.uuid || event.envelopeId || '') };
 }

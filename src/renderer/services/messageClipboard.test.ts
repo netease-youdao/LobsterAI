@@ -86,6 +86,23 @@ describe('resolveMessageImagesForCopy', () => {
     expect(images).toEqual([{ name: 'shot.png', mimeType: 'image/png', base64Data: PNG_BASE64 }]);
   });
 
+  test('reads retainedOriginalPath for pasted screenshots when localPath is absent', async () => {
+    const readFileAsDataUrl = vi.fn(async () => ({ success: true, dataUrl: `data:image/png;base64,${PNG_BASE64}` }));
+
+    const images = await resolveMessageImagesForCopy([
+      {
+        name: 'pasted.png',
+        mimeType: 'image/jpeg',
+        base64Data: JPEG_BASE64,
+        originalMimeType: 'image/png',
+        retainedOriginalPath: '/appData/cowork-image-originals/s1/abc.png',
+      },
+    ], readFileAsDataUrl);
+
+    expect(readFileAsDataUrl).toHaveBeenCalledWith('/appData/cowork-image-originals/s1/abc.png');
+    expect(images).toEqual([{ name: 'pasted.png', mimeType: 'image/png', base64Data: PNG_BASE64 }]);
+  });
+
   test('keeps the recorded image type when the original reads back untyped', async () => {
     const readFileAsDataUrl = async () => ({ success: true, dataUrl: `data:application/octet-stream;base64,${PNG_BASE64}` });
 

@@ -127,6 +127,7 @@ import type {
 import {
   CoworkCollaborationMode,
   type CoworkCollaborationMode as CoworkCollaborationModeType,
+  CoworkSessionSource,
   CoworkSessionStatusValue,
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
@@ -208,7 +209,7 @@ import { type ArtifactTabActionTarget, artifactTabMenuActions } from './artifact
 import AssistantTurnBlock, { ContextCompactionDivider } from './AssistantTurnBlock';
 import type { BrowserAnnotationAttachmentOpenPayload } from './BrowserAnnotationMessageAttachments';
 import { type CoworkOpenShareOptionsEventDetail, CoworkUiEvent } from './constants';
-import ContextUsageIndicator from './ContextUsageIndicator';
+import ContextUsageIndicator, { ContextUsageIndicatorVariant } from './ContextUsageIndicator';
 import { resolveContextCompactActionState } from './contextUsagePopover';
 import {
   bucketCount,
@@ -292,6 +293,12 @@ import { parseProposedPlanBlock } from './proposedPlanParser';
 import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
 import { buildSelectedSkillRoutingPrompt } from './selectedSkillRoutingPrompt';
 import SelectedTextActionToolbar from './SelectedTextActionToolbar';
+import SessionContextPopover from './SessionContextPopover';
+import {
+  readLiveTelemetryVisible,
+  type SessionContextAgent,
+  writeLiveTelemetryVisible,
+} from './sessionContextViewModel';
 import {
   buildCoworkSessionJSON,
   buildCoworkSessionMarkdown,
@@ -299,6 +306,7 @@ import {
   type CoworkTextExportFormat as CoworkTextExportFormatValue,
   mergeCoworkTextExportMessages,
 } from './sessionExport';
+import SessionLiveTelemetryPill from './SessionLiveTelemetryPill';
 import {
   getOpenSideChatTabTitle,
   isDefaultSideChatTitle,
@@ -329,6 +337,7 @@ interface CoworkSessionDetailProps {
     browserAnnotations?: import('@shared/cowork/browserAnnotations').CoworkBrowserAnnotationMessageBatch[],
     collaborationMode?: CoworkCollaborationModeType,
     titleInput?: string,
+    stagedAttachments?: import('@shared/attachments/types').CoworkStagedAttachmentInput[],
   ) => boolean | void | Promise<boolean | void>;
   onStop: () => void;
   isSidebarCollapsed?: boolean;
@@ -1712,6 +1721,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const exportImageAbortRef = useRef(false);
   const [isExportingText, setIsExportingText] = useState(false);
   const [showExportOptions, setShowExportOptions] = useState(false);
+  const [isLiveTelemetryVisible, setIsLiveTelemetryVisible] = useState<boolean>(() => readLiveTelemetryVisible());
+  const handleToggleLiveTelemetryVisible = useCallback(() => {
+    setIsLiveTelemetryVisible((current) => {
+      const next = !current;
+      writeLiveTelemetryVisible(next);
+      return next;
+    });
+  }, []);
 
   const getConversationControlAnalyticsParams = useCallback(() => ({
     sessionMessageCountBucket: bucketCount(currentSession?.messages.length ?? 0),
@@ -7138,8 +7155,11 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           isArtifactPanelExpanded ? 'pl-0 pr-4' : 'px-4'
         }`}
       >
-        {/* Left side: Toggle buttons (when collapsed) + Title (+ chat-scoped Cmd/Ctrl+F search overlay) */}
-        <div className="relative flex h-full flex-1 items-center gap-2 min-w-0">
+        {/* Left side: Toggle buttons (when collapsed) + Title + Session context trigger (+ chat-scoped Cmd/Ctrl+F search overlay) */}
+        <div
+          data-session-header-left="true"
+          className="relative flex h-full flex-1 items-center gap-2 min-w-0"
+        >
           {isSidebarCollapsed && !isWindows && (
             <div className={`non-draggable flex items-center gap-1 ${isMac ? MAC_TRAFFIC_LIGHT_INSET_CLASS : ''}`}>
               <button
@@ -7168,27 +7188,57 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             const headerLogo = getIMSessionPlatformLogo(headerPlatform);
             const headerLabel = getIMSessionPlatformLabel(headerPlatform);
             const headerIconClassName = getIMSessionPlatformIconClassName(headerPlatform);
+            const sessionContextAgentId = currentSession.agentId?.trim() || currentAgentId;
+            const sessionContextAgentRecord = agents.find(agent => agent.id === sessionContextAgentId);
+            const sessionContextAgent: SessionContextAgent = sessionContextAgentRecord ?? {
+              id: sessionContextAgentId,
+              name: sessionContextAgentId,
+              icon: '',
+            };
+            const sessionWorkingDirectory = currentSession.cwd?.trim() || '';
             return (
-              <div className="flex min-w-0 items-center gap-1.5 max-w-[360px]">
-                {headerLogo && headerLabel && (
-                  <span
-                    className="inline-flex h-4 w-4 shrink-0 items-center justify-center"
-                    role="img"
-                    title={headerLabel}
-                    aria-label={headerLabel}
-                  >
-                    <img
-                      src={headerLogo}
-                      alt=""
-                      className={headerIconClassName ?? undefined}
-                      draggable={false}
+              <>
+                <div className="flex min-w-0 items-center gap-1.5 max-w-[360px]">
+                  {headerLogo && headerLabel && (
+                    <span
+                      className="inline-flex h-4 w-4 shrink-0 items-center justify-center"
+                      role="img"
+                      title={headerLabel}
+                      aria-label={headerLabel}
+                    >
+                      <img
+                        src={headerLogo}
+                        alt=""
+                        className={headerIconClassName ?? undefined}
+                        draggable={false}
+                      />
+                    </span>
+                  )}
+                  <h1 className="text-sm leading-5 font-medium text-foreground truncate">
+                    {headerTitle}
+                  </h1>
+                </div>
+                {!isArtifactPanelExpanded && (
+                  <div className={`ml-auto flex shrink-0 items-center ${isArtifactPanelVisible ? 'pr-2' : 'pr-1'}`}>
+                    <SessionContextPopover
+                      sessionId={currentSession.id}
+                      agent={sessionContextAgent}
+                      cwd={sessionWorkingDirectory || null}
+                      forkGitBranch={currentSession.forkGitBranch}
+                      isScheduledTask={isScheduledSession}
+                      imPlatformLabel={headerLabel}
+                      isExternalDshSession={currentSession.source === CoworkSessionSource.DshExternal}
+                      usage={contextUsage}
+                      isPerformancePinned={isLiveTelemetryVisible}
+                      onTogglePerformancePin={handleToggleLiveTelemetryVisible}
+                      onOpenWorkingDirectory={sessionWorkingDirectory
+                        ? () => { void openWorkspaceDirectoryInSystem(sessionWorkingDirectory); }
+                        : undefined}
+                      onOpenWorkspaceFiles={sessionWorkingDirectory ? handleOpenArtifactFileListTab : undefined}
                     />
-                  </span>
+                  </div>
                 )}
-                <h1 className="text-sm leading-5 font-medium text-foreground truncate">
-                  {headerTitle}
-                </h1>
-              </div>
+              </>
             );
           })()}
           {isConversationSearchOpen && (
@@ -7684,26 +7734,37 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             onNavigateToRailItem={navigateToRailItem}
           />
         )}
-        {!exportImageProgress && shouldShowScrollToBottom && (
-          <div className="pointer-events-none absolute bottom-4 left-0 right-0 z-20 flex items-center justify-center gap-2 px-3">
-            <button
-              type="button"
-              onClick={handleScrollToBottom}
-              onWheel={handleScrollToBottomWheel}
-              className={hasNewProgressBelow
-                ? 'pointer-events-auto inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-full border border-primary/40 bg-background/95 px-3 text-xs font-medium text-foreground shadow-[0_3px_12px_rgba(15,23,42,0.16)] backdrop-blur-sm transition-colors hover:bg-surface-raised dark:shadow-[0_4px_16px_rgba(0,0,0,0.42)]'
-                : 'pointer-events-auto inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-border bg-background text-foreground/85 shadow-[0_2px_10px_rgba(15,23,42,0.12)] transition-colors hover:bg-surface-raised hover:text-foreground dark:shadow-[0_2px_14px_rgba(0,0,0,0.36)]'}
-              aria-label={i18nService.t(hasNewProgressBelow ? 'coworkNewProgressScrollToBottom' : 'coworkScrollToBottom')}
-              title={i18nService.t('coworkScrollToBottom')}
-            >
-              {hasNewProgressBelow && (
-                <>
-                  <span className="h-1.5 w-1.5 rounded-full bg-primary" aria-hidden="true" />
-                  <span>{i18nService.t('coworkNewProgressScrollToBottom')}</span>
-                </>
-              )}
-              <ArrowDownIcon className={hasNewProgressBelow ? 'h-3.5 w-3.5 stroke-[2.2]' : 'h-4 w-4 stroke-[2.1]'} />
-            </button>
+        {!exportImageProgress && (
+          <div className="pointer-events-none absolute bottom-3 left-0 right-0 z-20 flex items-center justify-center gap-2 px-3">
+            {shouldShowScrollToBottom && (
+              <button
+                type="button"
+                onClick={handleScrollToBottom}
+                onWheel={handleScrollToBottomWheel}
+                className={hasNewProgressBelow
+                  ? 'pointer-events-auto inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-full border border-primary/40 bg-background/95 px-3 text-xs font-medium text-foreground shadow-[0_3px_12px_rgba(15,23,42,0.16)] backdrop-blur-sm transition-colors hover:bg-surface-raised dark:shadow-[0_4px_16px_rgba(0,0,0,0.42)]'
+                  : 'pointer-events-auto inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-border bg-background text-foreground/85 shadow-[0_2px_10px_rgba(15,23,42,0.12)] transition-colors hover:bg-surface-raised hover:text-foreground dark:shadow-[0_2px_14px_rgba(0,0,0,0.36)]'}
+                aria-label={i18nService.t(hasNewProgressBelow ? 'coworkNewProgressScrollToBottom' : 'coworkScrollToBottom')}
+                title={i18nService.t('coworkScrollToBottom')}
+              >
+                {hasNewProgressBelow && (
+                  <>
+                    <span className="h-1.5 w-1.5 rounded-full bg-primary" aria-hidden="true" />
+                    <span>{i18nService.t('coworkNewProgressScrollToBottom')}</span>
+                  </>
+                )}
+                <ArrowDownIcon className={hasNewProgressBelow ? 'h-3.5 w-3.5 stroke-[2.2]' : 'h-4 w-4 stroke-[2.1]'} />
+              </button>
+            )}
+            {!isArtifactPanelExpanded && (
+              <SessionLiveTelemetryPill
+                sessionId={currentSession.id}
+                usage={contextUsage}
+                isStreaming={isStreaming}
+                visible={isLiveTelemetryVisible}
+                onToggleVisible={handleToggleLiveTelemetryVisible}
+              />
+            )}
           </div>
         )}
       </div>
@@ -7921,7 +7982,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             enablePageFileDrop={true}
             readOnlyContextTrailingText={isArtifactPanelExpanded ? undefined : i18nService.t('aiGeneratedDisclaimer')}
             workingDirectory={currentSession?.cwd ?? ''}
-            contextAgentId={currentSession?.agentId}
             sessionId={currentSession?.id}
             goal={!remoteManaged ? currentSession?.goal : null}
             onGoalCommand={!remoteManaged && currentSession?.id ? handleGoalCommand : undefined}
@@ -7929,25 +7989,24 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             goalStatusBarPortalTarget={showExternalGoalStatusBar ? goalStatusBarPortalTarget : null}
             goalStatusBarAttached={!showExternalSteerPreview}
             steerPreviewPortalTarget={showExternalSteerPreview ? steerPreviewPortalTarget : null}
-            contextUsageControl={(
-              <div className="flex min-w-0 items-center gap-2">
-                <ContextUsageIndicator
-                  sessionId={currentSession?.id}
-                  usage={contextUsage}
-                  compacting={isContextBusy}
-                  showCompactAction={compactActionState.visible}
-                  compactDisabled={compactActionState.disabled}
-                  compactBlockedReason={
-                    compactActionState.blockedReasonKey
-                      ? i18nService.t(compactActionState.blockedReasonKey)
-                      : undefined
-                  }
-                  onCompact={handleConfirmCompactContext}
-                  onPopoverOpenChange={handleContextUsagePopoverOpenChange}
-                  className="-mr-1"
-                />
-              </div>
-            )}
+            contextUsageControl={(isContextBusy || (typeof contextUsage?.percent === 'number' && Number.isFinite(contextUsage.percent))) ? (
+              <ContextUsageIndicator
+                sessionId={currentSession?.id}
+                usage={contextUsage}
+                compacting={isContextBusy}
+                showCompactAction={compactActionState.visible}
+                compactDisabled={compactActionState.disabled}
+                compactBlockedReason={
+                  compactActionState.blockedReasonKey
+                    ? i18nService.t(compactActionState.blockedReasonKey)
+                    : undefined
+                }
+                onCompact={handleConfirmCompactContext}
+                onPopoverOpenChange={handleContextUsagePopoverOpenChange}
+                variant={isArtifactPanelExpanded ? ContextUsageIndicatorVariant.Icon : ContextUsageIndicatorVariant.Inline}
+                className={isArtifactPanelExpanded ? '-mr-1' : undefined}
+              />
+            ) : undefined}
           />
         </div>
       </div>

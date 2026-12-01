@@ -22,11 +22,15 @@ import { DEFAULT_LOBSTER_RETRY_POLICY, guardEmptyStopStream } from './empty-stop
 import {
   applyLobsterRequestHeaders,
   canonicalizeProviderId,
+  CONTEXT_WINDOW_EXCEEDED_CODE,
   dispatchProviderStream,
+  evaluatePreflightContextBudget,
   hasVerifiedModelThinkingLevels,
   lookupBuiltinCatalogModel,
   normalizeProtocol,
   normalizeProviderBaseUrl,
+  reconcileSessionWindowOverflowStream,
+  resolveAuthorizedContextCeiling,
   resolveCatalogModelCompat,
   resolveCatalogProviderCandidates,
   resolveDefaultRequestMaxTokens,
@@ -35,6 +39,10 @@ import {
   resolveModelThinkingLevelMap,
   sanitizeExposedModelInfo,
 } from './model-bridge-helpers.mjs';
+import {
+  deriveExternalTurnTraceId,
+  extractExternalUserMessageText,
+} from './ops-rpc-helpers.mjs';
 import { getHostState, resolveSessionContext, resolveSessionId } from './shared-state.mjs';
 
 export const name = 'lobster-model-bridge';
@@ -99,36 +107,64 @@ function buildTraceParent(preferredTraceId) {
   return `00-${traceId}-${spanId}-01`;
 }
 
+function getCurrentInitiatorSessionId(ctx) {
+  try {
+    const id = ctx.get('agents')?.currentInitiator()?.id;
+    return typeof id === 'string' && id.trim().length > 0 ? id.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function* createPreflightOverflowStream(message) {
+  yield {
+    type: 'finish',
+    reason: {
+      kind: 'error',
+      failure: {
+        message,
+        code: CONTEXT_WINDOW_EXCEEDED_CODE,
+      },
+    },
+  };
+}
+
 function createProviderObject(spec, protocols, modelRuntimeMeta, getRequestContext, ctx, state) {
   /** @type {Map<string, { stream: Function; streamSimple: Function }>} */
   const apiImplCache = new Map();
   const contextWindowsByModel = spec.modelContextWindows ?? new Map();
+  const defaultContextWindowsByModel = spec.modelDefaultContextWindows ?? new Map();
 
   const applySessionContextWindow = (model, options, requestContext) => {
     const contextWindows = model?.id ? contextWindowsByModel.get(model.id) : undefined;
+    const baseContextWindow = (model?.id ? defaultContextWindowsByModel.get(model.id) : undefined)
+      ?? model.contextWindow;
     const sid = options?.sessionId ?? requestContext?.sessionId;
     const bound = sid ? resolveSessionContext(ctx, state, sid) : undefined;
-    if (!bound || (bound.contextWindowOverride === undefined && bound.contextWindowSelection === undefined)) {
-      return { effectiveModel: model, effectiveOptions: options };
-    }
-
-    const effectiveContextWindow = resolveEffectiveContextWindow(
-      { contextWindow: model.contextWindow, contextWindows },
-      bound.contextWindowSelection,
-      bound.contextWindowOverride,
+    const sessionWindow = resolveEffectiveContextWindow(
+      { contextWindow: baseContextWindow, contextWindows },
+      bound?.contextWindowSelection,
+      bound?.contextWindowOverride,
     );
-    if (effectiveContextWindow === model.contextWindow) {
+    const wireContextWindow = Math.max(sessionWindow, model.contextWindow);
+    const clampedMaxTokens = Math.min(model.maxTokens, sessionWindow);
+    const needsModelPatch = wireContextWindow !== model.contextWindow
+      || clampedMaxTokens !== model.maxTokens;
+    const needsOptionsPatch = typeof options?.maxTokens === 'number'
+      && options.maxTokens > sessionWindow;
+    if (!needsModelPatch && !needsOptionsPatch) {
       return { effectiveModel: model, effectiveOptions: options };
     }
 
-    const clampedMaxTokens = Math.min(model.maxTokens, effectiveContextWindow);
-    const effectiveModel = {
-      ...model,
-      contextWindow: effectiveContextWindow,
-      maxTokens: clampedMaxTokens,
-    };
-    const effectiveOptions = typeof options?.maxTokens === 'number' && options.maxTokens > effectiveContextWindow
-      ? { ...options, maxTokens: effectiveContextWindow }
+    const effectiveModel = needsModelPatch
+      ? {
+          ...model,
+          contextWindow: wireContextWindow,
+          maxTokens: clampedMaxTokens,
+        }
+      : model;
+    const effectiveOptions = needsOptionsPatch
+      ? { ...options, maxTokens: sessionWindow }
       : options;
     return { effectiveModel, effectiveOptions };
   };
@@ -205,6 +241,14 @@ function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestConte
   const verifiedThinkingModels = new Set();
   /** @type {Map<string, Array<{ id: string, label?: string, contextWindow: number }>>} */
   const modelContextWindows = new Map();
+  /** @type {Map<string, number>} */
+  const modelDefaultContextWindows = new Map();
+  /** @type {Map<string, number>} */
+  const modelAuthorizedCeilings = new Map();
+  /** @type {Map<string, number>} */
+  const modelMaxTokens = new Map();
+  /** @type {Map<string, { thinkingConfig?: Record<string, unknown>; thinkingLevelMap?: Record<string, string | null> }>} */
+  const modelThinkingMeta = new Map();
   const rawModels = Array.isArray(entry.models) ? entry.models : [];
   const models = [];
   for (const rawModel of rawModels) {
@@ -250,8 +294,9 @@ function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestConte
       }
     }
 
+    let validWindows;
     if (Array.isArray(rawModel.contextWindows) && rawModel.contextWindows.length > 0) {
-      const validWindows = rawModel.contextWindows
+      validWindows = rawModel.contextWindows
         .filter((w) => w && typeof w === 'object' && typeof w.id === 'string' && Number.isInteger(w.contextWindow) && w.contextWindow > 0)
         .map((w) => ({
           id: w.id,
@@ -262,6 +307,10 @@ function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestConte
         modelContextWindows.set(modelId, validWindows);
       }
     }
+    const authorizedCeiling = resolveAuthorizedContextCeiling(contextWindow, validWindows);
+    modelDefaultContextWindows.set(modelId, contextWindow);
+    modelAuthorizedCeilings.set(modelId, authorizedCeiling);
+    modelMaxTokens.set(modelId, maxTokens);
 
     const input = Array.isArray(rawModel.input) && rawModel.input.length > 0
       ? rawModel.input.filter((m) => m === 'text' || m === 'image')
@@ -282,6 +331,7 @@ function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestConte
       rawModel.compat,
       api,
       catalogCompat,
+      { provider, model: modelId },
     );
     const thinkingLevelMap = resolveModelThinkingLevelMap(rawModel, reasoning, catalogModel);
     if (hasVerifiedModelThinkingLevels(rawModel, reasoning, catalogModel)) {
@@ -304,6 +354,13 @@ function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestConte
       });
     }
 
+    if (thinkingConfig || thinkingLevelMap) {
+      modelThinkingMeta.set(modelId, {
+        ...(thinkingConfig ? { thinkingConfig } : {}),
+        ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+      });
+    }
+
     models.push({
       id: modelId,
       name: String(rawModel.name || modelId),
@@ -312,7 +369,7 @@ function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestConte
       baseUrl: modelBaseUrl,
       input: input.length > 0 ? input : ['text'],
       cost: NO_COST,
-      contextWindow,
+      contextWindow: authorizedCeiling,
       maxTokens,
       reasoning,
       ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
@@ -329,7 +386,7 @@ function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestConte
     : undefined;
 
   const piProvider = createProviderObject(
-    { provider, displayName, api, baseURL, models, modelContextWindows },
+    { provider, displayName, api, baseURL, models, modelContextWindows, modelDefaultContextWindows },
     protocols,
     modelRuntimeMeta,
     getRequestContext,
@@ -365,6 +422,11 @@ function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestConte
     ),
     configuredMaxTokens,
     verifiedThinkingModels,
+    modelContextWindows,
+    modelDefaultContextWindows,
+    modelAuthorizedCeilings,
+    modelMaxTokens,
+    modelThinkingMeta,
     modelErrors: new Map(),
     piProvider,
   };
@@ -472,11 +534,71 @@ export function apply(ctx) {
     return Boolean(currentProfiles.get(canonical)?.verifiedThinkingModels?.has(model));
   };
 
+  const resolveSessionModelWindow = (providerId, modelId, sessionId) => {
+    const canonical = canonicalizeProviderId(String(providerId || ''));
+    if (!canonical || typeof modelId !== 'string' || !modelId) return null;
+    const profile = currentProfiles.get(canonical);
+    if (!profile) return null;
+    const baseContextWindow = profile.modelDefaultContextWindows?.get(modelId);
+    if (!Number.isInteger(baseContextWindow) || baseContextWindow <= 0) return null;
+    const contextWindows = profile.modelContextWindows?.get(modelId);
+    const authorizedCeiling = profile.modelAuthorizedCeilings?.get(modelId) ?? baseContextWindow;
+    const bound = sessionId ? resolveSessionContext(ctx, state, sessionId) : undefined;
+    const sessionWindow = resolveEffectiveContextWindow(
+      { contextWindow: baseContextWindow, contextWindows },
+      bound?.contextWindowSelection,
+      bound?.contextWindowOverride,
+    );
+    const rawDefaultMaxTokens = profile.configuredMaxTokens?.get(modelId);
+    const defaultMaxTokens = rawDefaultMaxTokens !== undefined
+      ? (rawDefaultMaxTokens >= sessionWindow
+          ? Math.max(1, Math.floor(sessionWindow / 2))
+          : rawDefaultMaxTokens)
+      : undefined;
+    const rawMaxTokens = profile.modelMaxTokens?.get(modelId);
+    const maxTokens = rawMaxTokens !== undefined
+      ? Math.min(rawMaxTokens, sessionWindow)
+      : undefined;
+    const thinkingMeta = profile.modelThinkingMeta?.get(modelId);
+    return {
+      provider: canonical,
+      model: modelId,
+      sessionWindow,
+      baseContextWindow,
+      authorizedCeiling,
+      ...(defaultMaxTokens !== undefined ? { defaultMaxTokens } : {}),
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
+      ...(thinkingMeta?.thinkingConfig ? { thinkingConfig: thinkingMeta.thinkingConfig } : {}),
+      ...(thinkingMeta?.thinkingLevelMap ? { thinkingLevelMap: thinkingMeta.thinkingLevelMap } : {}),
+    };
+  };
+  state.resolveSessionModelWindow = resolveSessionModelWindow;
+
+  const applySessionModelInfo = (info, provider, model) => {
+    if (!info || typeof info !== 'object') return info;
+    const sid = getCurrentInitiatorSessionId(ctx);
+    const win = resolveSessionModelWindow(provider, model, sid);
+    if (!win) return info;
+    return {
+      ...info,
+      context: { contextWindow: win.sessionWindow },
+      ...(win.defaultMaxTokens !== undefined
+        ? { defaultMaxTokens: win.defaultMaxTokens }
+        : typeof info.defaultMaxTokens === 'number'
+          ? {
+              defaultMaxTokens: info.defaultMaxTokens >= win.sessionWindow
+                ? Math.max(1, Math.floor(win.sessionWindow / 2))
+                : info.defaultMaxTokens,
+            }
+          : {}),
+    };
+  };
+
   const rawAdapterResolveModel = adapter.resolveModel.bind(adapter);
   adapter.resolveModel = async (provider, model, signal) => {
     const verified = isModelThinkingVerified(provider, model);
     const info = await rawAdapterResolveModel(provider, model, signal);
-    return sanitizeExposedModelInfo(info, verified);
+    return applySessionModelInfo(sanitizeExposedModelInfo(info, verified), provider, model);
   };
 
   const rawAdapterPrepareCall = adapter.prepareCall.bind(adapter);
@@ -485,7 +607,7 @@ export function apply(ctx) {
     const prepared = await rawAdapterPrepareCall(provider, model, signal);
     return {
       ...prepared,
-      model: sanitizeExposedModelInfo(prepared.model, verified),
+      model: applySessionModelInfo(sanitizeExposedModelInfo(prepared.model, verified), provider, model),
       stream: (options) => {
         const reqCtx = {
           provider: options?.provider ?? provider,
@@ -499,6 +621,47 @@ export function apply(ctx) {
     };
   };
 
+  // Assign a deterministic per-turn W3C traceId whenever a top-level session
+  // receives a user/message from an external DSH client (e.g. dsh-pocket) whose
+  // rpcId does not match LobsterAI's active bindSessionContext requestId.
+  // Runs synchronously inside Session.append BEFORE the agent loop issues its
+  // first LLM request, so OpenClawTokenProxy & lobsterai-server attribute every
+  // step (and child subagent call) of that external turn to the exact traceId.
+  ctx.on('session/event', (session, event) => {
+    if (!session || !event || event.type !== 'user/message') return;
+    if (session.header?.origin === 'subagent') return;
+    if (event.surfaceOp !== undefined && event.surfaceOp !== 'append') return;
+    const data = event.data && typeof event.data === 'object' ? event.data : null;
+    if (!data || data.source?.kind !== 'user') return;
+    const sid = typeof session.id === 'string' ? session.id.trim() : '';
+    if (!sid || !Number.isInteger(event.seq) || event.seq < 0) return;
+
+    const rpcId = typeof data.source?.rpcId === 'string' ? data.source.rpcId.trim() : '';
+    const existing = state.sessionContexts.get(sid);
+    if (existing && typeof existing.requestId === 'string' && existing.requestId.length > 0 && rpcId && existing.requestId === rpcId) {
+      if (existing.externalTurnActive) {
+        state.sessionContexts.set(sid, {
+          ...existing,
+          externalTurnActive: false,
+          externalTurnTraceId: undefined,
+          externalTurnUserText: undefined,
+        });
+      }
+      return;
+    }
+
+    const externalTurnTraceId = deriveExternalTurnTraceId(sid, event.seq);
+    if (!externalTurnTraceId) return;
+    const externalTurnUserText = extractExternalUserMessageText(data.content ?? data.message?.content);
+    state.sessionContexts.set(sid, {
+      ...(existing ?? {}),
+      dshSessionId: sid,
+      externalTurnActive: true,
+      externalTurnTraceId,
+      externalTurnUserText,
+    });
+  });
+
   // Inject LobsterAI observability, turn credit traceparent & instance correlation headers on every LLM call.
   ctx.on('llm-pi-ai/request-headers', (request, headers, next) => {
     const sid = resolveSessionId(request);
@@ -507,15 +670,18 @@ export function apply(ctx) {
       request,
       headers,
       instanceId: state.instanceId,
+      sessionId: sid,
       bound,
       buildTraceParent,
     });
     return next();
   });
 
-  // Support virtual model alias resolution (e.g. yd-fast / yd-ultra) and guard
-  // against premature reasoning-only / empty-content `stop` completions so DSH's
-  // `llm-retry` automatically retries instead of ending the turn blank.
+  // Support virtual model alias resolution (e.g. yd-fast / yd-ultra), enforce
+  // assembled preflight context-window budgets before upstream dispatch,
+  // reconcile explicit session window overrides against static adapter catalog
+  // ceilings, and guard against premature reasoning-only / empty-content `stop`
+  // completions so DSH's `llm-retry` automatically retries instead of ending blank.
   ctx.on('llm/stream', (options, next) => {
     const aliasKey = `${options.provider}/${options.model}`;
     const target = virtualAliases.get(aliasKey) ?? virtualAliases.get(options.model);
@@ -526,6 +692,34 @@ export function apply(ctx) {
         model: target.model,
       });
     }
+
+    const sid = options?.sessionId ?? getCurrentInitiatorSessionId(ctx);
+    const win = resolveSessionModelWindow(options.provider, options.model, sid);
+    if (win) {
+      const preflight = evaluatePreflightContextBudget({
+        options,
+        contextWindow: win.sessionWindow,
+        defaultMaxTokens: win.defaultMaxTokens,
+      });
+      if (!preflight.allowed) {
+        ctx.logger.warn(
+          `[LobsterAI:ModelBridge] preflight blocked "${win.provider}/${win.model}": ${preflight.message}`,
+        );
+        return createPreflightOverflowStream(preflight.message);
+      }
+      const reconciled = reconcileSessionWindowOverflowStream(
+        next(),
+        {
+          sessionWindow: win.sessionWindow,
+          adapterCatalogWindow: win.authorizedCeiling,
+          provider: win.provider,
+          model: win.model,
+        },
+        ctx.logger,
+      );
+      return guardEmptyStopStream(reconciled, options, ctx.logger);
+    }
+
     return guardEmptyStopStream(next(), options, ctx.logger);
   });
 
@@ -630,6 +824,7 @@ export function apply(ctx) {
     }
     state.syncProviders = null;
     state.getProviderAuth = null;
+    state.resolveSessionModelWindow = null;
     state.pluginsReady.modelBridge = false;
   }, 'lobster-model-bridge cleanup');
 

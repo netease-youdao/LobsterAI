@@ -1,3 +1,4 @@
+import type { CoworkStagedAttachmentInput } from '../attachments/types';
 import type { KitReference, ResolvedKitCapabilities } from '../kit/constants';
 import type { CoworkBrowserAnnotationMessageBatch } from './browserAnnotations';
 import type { CoworkImageAttachmentPayload } from './imageAttachments';
@@ -44,6 +45,7 @@ export interface CoworkPendingSteer {
   text: string;
   attachments?: CoworkSteerAttachment[];
   imageAttachments?: CoworkImageAttachmentPayload[];
+  stagedAttachments?: CoworkStagedAttachmentInput[];
   selectedTextSnippets?: CoworkSelectedTextSnippet[];
   browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
   modelSupportsImage?: boolean;
@@ -70,6 +72,10 @@ export interface CoworkSteerAttachment {
   isDirectory?: boolean;
   dataUrl?: string;
   pastedText?: string;
+  stageId?: string;
+  mimeType?: string;
+  byteSize?: number;
+  sourceLocalPath?: string;
 }
 
 export interface CoworkQueuedMediaSelection {

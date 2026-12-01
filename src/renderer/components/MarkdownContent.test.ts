@@ -3,11 +3,15 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, test } from 'vitest';
 
 import { getLocalFileProtocolPath } from '../../main/artifactLocalFileProtocol';
+import {
+  LARGE_MARKDOWN_INITIAL_BLOCKS,
+  LARGE_MARKDOWN_PROGRESSIVE_CHAR_THRESHOLD,
+} from '../utils/markdownBlocks';
 import { parseUserMessageForDisplay } from '../utils/userMessageDisplay';
 import MarkdownContent, {
   convertLatexMathDelimiters,
-  getLargeMarkdownPreview,
   isInternalHref,
+  MARKDOWN_COMPONENTS,
   normalizeMarkdownLocalFilePath,
   safeUrlTransform,
   shouldUseLargeMarkdownPreview,
@@ -31,43 +35,85 @@ test('normalizes macOS, Windows drive, and UNC file links for local actions', ()
     .toBe('/Users/test/name with spaces.md');
 });
 
-test('large markdown preview threshold only applies to oversized content', () => {
-  expect(shouldUseLargeMarkdownPreview('x'.repeat(8 * 1024))).toBe(false);
-  expect(shouldUseLargeMarkdownPreview('x'.repeat(8 * 1024 + 1))).toBe(true);
+test('normal long markdown replies (e.g. 14 KB release notes) render as full rich markdown without preview fallback', () => {
+  const sections = Array.from({ length: 20 }, (_, i) => (
+    `## Section ${i + 1}\n\nThis is **formatted** prose with \`inline-code\`.\n\n${'word '.repeat(140)}`
+  )).join('\n\n');
+  expect(sections.length).toBeGreaterThan(14 * 1024);
+  expect(shouldUseLargeMarkdownPreview(sections)).toBe(false);
+
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, { content: sections }));
+  expect(html).toContain('<h2');
+  expect(html).toContain('<strong');
+  expect(html).not.toMatch(/内容较大|Large content|继续加载|Load more/);
 });
 
-test('large markdown preview keeps the head and latest tail', () => {
-  const content = `head-${'x'.repeat(8 * 1024)}-middle-${'y'.repeat(8 * 1024)}-tail`;
-  const preview = getLargeMarkdownPreview(content);
-
-  expect(preview.startsWith('head-')).toBe(true);
-  expect(preview).toContain('\n...\n');
-  expect(preview.endsWith('-tail')).toBe(true);
-  expect(preview.length).toBeLessThan(content.length);
+test('progressive markdown threshold only applies to genuinely oversized documents', () => {
+  expect(shouldUseLargeMarkdownPreview('x'.repeat(LARGE_MARKDOWN_PROGRESSIVE_CHAR_THRESHOLD))).toBe(false);
+  expect(shouldUseLargeMarkdownPreview('x'.repeat(LARGE_MARKDOWN_PROGRESSIVE_CHAR_THRESHOLD + 1))).toBe(true);
 });
 
-test('large markdown preview can be disabled for full document renderers', () => {
-  const content = `# Full file\n\n${'x'.repeat(8 * 1024 + 1)}`;
+test('oversized markdown renders rich formatted blocks progressively instead of raw preformatted text', () => {
+  const blockCount = LARGE_MARKDOWN_INITIAL_BLOCKS + 20;
+  const content = Array.from({ length: blockCount }, (_, i) => (
+    `## Heading ${i + 1}\n\nParagraph ${i + 1} with **bold** ${'x'.repeat(2600)}`
+  )).join('\n\n');
+  expect(content.length).toBeGreaterThan(LARGE_MARKDOWN_PROGRESSIVE_CHAR_THRESHOLD);
+
   const defaultHtml = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
   const fullHtml = renderToStaticMarkup(React.createElement(MarkdownContent, {
     content,
     enableLargePreview: false,
   }));
+  const streamingHtml = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content,
+    isStreaming: true,
+  }));
 
-  expect(defaultHtml).toMatch(/内容较大|Large content/);
-  expect(fullHtml).not.toMatch(/内容较大|Large content/);
-  expect(fullHtml).toContain('Full file');
+  expect(defaultHtml).toContain('<h2');
+  expect(defaultHtml).toContain('<strong');
+  expect(defaultHtml).toContain('Heading 1');
+  expect(defaultHtml).not.toContain(`Heading ${blockCount}`);
+  expect(defaultHtml).toMatch(/继续加载|Load more/);
+
+  expect(fullHtml).toContain(`Heading ${blockCount}`);
+  expect(fullHtml).not.toMatch(/继续加载|Load more/);
+
+  // Streaming replies must never collapse mid-stream.
+  expect(streamingHtml).toContain(`Heading ${blockCount}`);
+  expect(streamingHtml).not.toMatch(/继续加载|Load more/);
 });
 
-test('large markdown preview can be temporarily expanded by a controlled caller', () => {
-  const content = `# Search target\n\n${'x'.repeat(8 * 1024 + 1)}\nneedle`;
+test('progressive markdown can be temporarily expanded by a controlled caller (e.g. conversation search)', () => {
+  const blockCount = LARGE_MARKDOWN_INITIAL_BLOCKS + 20;
+  const content = `${Array.from({ length: blockCount }, (_, i) => (
+    `## Section ${i + 1}\n\n${'x'.repeat(2600)}`
+  )).join('\n\n')}\n\nneedle-at-tail`;
   const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
     content,
     forceExpanded: true,
   }));
 
-  expect(html).not.toMatch(/内容较大|Large content/);
-  expect(html).toContain('needle');
+  expect(html).not.toMatch(/继续加载|Load more/);
+  expect(html).toContain('needle-at-tail');
+});
+
+test('defers KaTeX on an unclosed display math tail block while streaming and renders once settled', () => {
+  const partial = 'Before\n\n$$\n\\frac{a';
+  const streamingHtml = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: partial,
+    isStreaming: true,
+  }));
+  expect(streamingHtml).not.toContain('katex-error');
+  expect(streamingHtml).toContain('\\frac{a');
+
+  const completed = 'Before\n\n$$\n\\frac{a}{b}\n$$';
+  const settledHtml = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: completed,
+    isStreaming: false,
+  }));
+  expect(settledHtml).toContain('katex-display');
+  expect(settledHtml).toContain(texAnnotation('\\frac{a}{b}'));
 });
 
 test('compact spacing reduces list margins for user message rendering', () => {
@@ -244,4 +290,23 @@ test('localMediaAttachments file:// images with spaces (macOS Application Suppor
   expect(imgSrc).toBe('localfile:///Users/demo/Library/Application%20Support/LobsterAI/cowork-image-originals/sess/img.png');
   expect(imgSrc).not.toContain('%2520');
   expect(getLocalFileProtocolPath(imgSrc)).toBe(localPath);
+});
+
+test('markdown component map stays referentially stable while dynamic props flow via context', () => {
+  expect(typeof MARKDOWN_COMPONENTS.pre).toBe('function');
+  expect(typeof MARKDOWN_COMPONENTS.code).toBe('function');
+  expect(typeof MARKDOWN_COMPONENTS.img).toBe('function');
+  expect(typeof MARKDOWN_COMPONENTS.a).toBe('function');
+
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: '> 引用\n\n![diagram](diagram.png)\n\n[spec](notes/spec.md)',
+    spacing: 'compact',
+    resolveLocalFilePath: (href) => `/workspace/${href}`,
+    onImageClick: () => undefined,
+  }));
+
+  expect(html).toContain('my-1.5');
+  expect(html).toContain('src="localfile:///workspace/diagram.png"');
+  expect(html).toContain('data-markdown-preview-image="true"');
+  expect(html).toContain('href="file:///workspace/notes/spec.md"');
 });

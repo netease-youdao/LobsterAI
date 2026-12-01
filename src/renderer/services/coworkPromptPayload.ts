@@ -1,4 +1,10 @@
 import {
+  extractStageIdFromPath,
+  isStagedAttachmentPath,
+  StagedAttachmentKind,
+} from '../../shared/attachments/constants';
+import type { CoworkStagedAttachmentInput } from '../../shared/attachments/types';
+import {
   COWORK_IMAGE_ATTACHMENT_MODEL_MAX_BYTES,
   COWORK_IMAGE_ATTACHMENT_PREVIEW_FALLBACK_MAX_BYTES,
   type CoworkImageAttachmentPayload,
@@ -26,11 +32,16 @@ export interface CoworkPromptAttachment {
   isDirectory?: boolean;
   dataUrl?: string;
   pastedText?: string;
+  stageId?: string;
+  mimeType?: string;
+  byteSize?: number;
+  sourceLocalPath?: string;
 }
 
 export interface PreparedCoworkPromptPayload {
   finalPrompt: string;
   imageAttachments?: CoworkImageAttachmentPayload[];
+  stagedAttachments?: CoworkStagedAttachmentInput[];
   mediaReferences?: MediaAttachmentRef[];
   selectedTextSnippets?: CoworkSelectedTextSnippet[];
 }
@@ -106,6 +117,10 @@ const createDefaultImagePreviewDataUrl = async (dataUrl: string): Promise<string
   if (!ctx) {
     throw new Error('Failed to create image preview canvas');
   }
+  // JPEG has no alpha channel: flatten transparent areas onto white rather than black.
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, width, height);
+  ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(img, 0, 0, width, height);
   return canvas.toDataURL('image/jpeg', IMAGE_ATTACHMENT_PREVIEW_QUALITY);
 };
@@ -141,11 +156,31 @@ export async function prepareCoworkPromptPayload(
   options: PrepareCoworkPromptPayloadOptions,
 ): Promise<PrepareCoworkPromptPayloadResult> {
   const imageAttachments: CoworkImageAttachmentPayload[] = [];
+  const stagedAttachments: CoworkStagedAttachmentInput[] = [];
   const imageAttachmentPathsWithPayload = new Set<string>();
+  const stagedAttachmentPaths = new Set<string>();
   const createPreview = options.createImagePreviewDataUrl ?? createDefaultImagePreviewDataUrl;
   const fitImage = options.fitImageDataUrl ?? fitDefaultImageDataUrl;
 
   for (const attachment of options.attachments) {
+    if (isPastedTextAttachment(attachment)) continue;
+    const stageId = !attachment.imageEdit
+      ? (attachment.stageId ?? extractStageIdFromPath(attachment.path))
+      : null;
+    if (stageId) {
+      stagedAttachments.push({
+        stageId,
+        name: attachment.name,
+        kind: attachment.isImage ? StagedAttachmentKind.Image : StagedAttachmentKind.File,
+        ...(attachment.mimeType ? { mimeType: attachment.mimeType } : {}),
+        ...(typeof attachment.byteSize === 'number' ? { byteSize: attachment.byteSize } : {}),
+        ...(attachment.sourceLocalPath ? { sourceLocalPath: attachment.sourceLocalPath } : {}),
+        ...(attachment.dataUrl ? { previewDataUrl: attachment.dataUrl } : {}),
+      });
+      stagedAttachmentPaths.add(attachment.path);
+      continue;
+    }
+
     let imageDataUrl = attachment.dataUrl;
     if (
       attachment.isImage
@@ -251,6 +286,8 @@ export async function prepareCoworkPromptPayload(
   const attachmentLines = options.attachments
     .filter(attachment => (
       !attachment.path.startsWith('inline:')
+      && !isStagedAttachmentPath(attachment.path)
+      && !stagedAttachmentPaths.has(attachment.path)
       && !attachment.imageEdit
       && !isPastedTextAttachment(attachment)
       && !(attachment.isImage && imageAttachmentPathsWithPayload.has(attachment.path))
@@ -279,6 +316,7 @@ export async function prepareCoworkPromptPayload(
     payload: {
       finalPrompt,
       imageAttachments: imageAttachments.length > 0 ? imageAttachments : undefined,
+      stagedAttachments: stagedAttachments.length > 0 ? stagedAttachments : undefined,
       mediaReferences: mediaReferences.length > 0 ? mediaReferences : undefined,
       selectedTextSnippets: options.selectedTextSnippets.length > 0
         ? options.selectedTextSnippets

@@ -8,17 +8,21 @@ const AI_CARD_TEMPLATE = '02fcf2f4-5e02-4a85-b672-46d1f715543e.schema';
 const FlowStatus = { Inputting: '2', Finished: '3' };
 const CONTENT_KEY = 'msgContent';
 
-export async function sendDingTalkCard({ token, robotCode, target, isGroup, text }) {
-  const outTrackId = randomUUID();
-  const config = JSON.stringify({ autoLayout: true });
-  const request = (method, path, body) => fetch(CARD_API + path, {
+function request(token, method, path, body) {
+  return fetch(CARD_API + path, {
     method,
     headers: { 'content-type': 'application/json', 'x-acs-dingtalk-access-token': token },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(15_000),
   });
+}
+
+const config = JSON.stringify({ autoLayout: true });
+
+export async function createDingTalkCard({ token, robotCode, target, isGroup }) {
+  const outTrackId = randomUUID();
   try {
-    const created = await request('POST', '/instances', {
+    const created = await request(token, 'POST', '/instances', {
       cardTemplateId: AI_CARD_TEMPLATE,
       outTrackId,
       cardData: { cardParamMap: { config } },
@@ -31,7 +35,7 @@ export async function sendDingTalkCard({ token, robotCode, target, isGroup, text
     // Creating an instance does not post to the chat.
     return null;
   }
-  const delivery = await request('POST', '/instances/deliver', {
+  const delivery = await request(token, 'POST', '/instances/deliver', {
     outTrackId,
     userIdType: 1,
     ...(isGroup ? {
@@ -50,13 +54,15 @@ export async function sendDingTalkCard({ token, robotCode, target, isGroup, text
     throw new Error('DingTalk did not acknowledge card delivery');
   }
 
-  // The AI template renders msgContent through a stream opened after delivery.
-  // Apply all updates to the delivered card so failures cannot post a second message.
+  return outTrackId;
+}
+
+export async function updateDingTalkCard(token, outTrackId, text, { start = false, finish = false } = {}) {
   const update = async (path, body) => {
     for (let attempt = 1; attempt <= 2; attempt++) {
       let response;
       try {
-        response = await request('PUT', path, body);
+        response = await request(token, 'PUT', path, body);
       } catch (error) {
         if (attempt === 2) throw error;
       }
@@ -85,11 +91,24 @@ export async function sendDingTalkCard({ token, robotCode, target, isGroup, text
     } },
     ...(flowStatus === FlowStatus.Finished && { cardUpdateOptions: { updateCardDataByKey: true } }),
   });
-  await setStatus(FlowStatus.Inputting);
-  await update('/streaming', {
+  if (start) await setStatus(FlowStatus.Inputting);
+  if (!start || finish) await update('/streaming', {
     outTrackId, guid: randomUUID(), key: CONTENT_KEY, content,
-    isFull: true, isFinalize: true, isError: false,
+    isFull: true, isFinalize: finish, isError: false,
   });
-  await setStatus(FlowStatus.Finished);
+  if (finish) {
+    const status = setStatus(FlowStatus.Finished);
+    if (start) await status;
+    else await status.catch(error => {
+      // The passive reply's final content is already visible on this card.
+      console.warn('[DingTalkChannelDriver] Final card status unavailable:', error.message);
+    });
+  }
   return { delivered: true, messageId: outTrackId };
+}
+
+export async function sendDingTalkCard(params) {
+  const id = await createDingTalkCard(params);
+  if (!id) return null;
+  return updateDingTalkCard(params.token, id, params.text, { start: true, finish: true });
 }

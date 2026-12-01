@@ -13,21 +13,18 @@ import {
   getConsolidatedItemKey,
   getLiveActivityWindow,
   isActivityItemLive,
+  shouldFoldActivityGroup,
 } from './messageDisplayUtils';
 
 /**
  * One run of consecutive agent work items (tool calls, thinking) between
- * pieces of reply text, laid out WorkBuddy style as light step lines. While
+ * pieces of reply text, aligned with DSH's ChatGroupSeat presentation. While
  * the turn runs, its tail run adds each step on its own line as it happens,
- * but keeps only the latest few on screen: older ones fold behind a single
- * "显示更早的 N 步" line (Claude Code's "+N more tool uses"), and thoughts
- * or waits that have finished leave the window, so a model that calls tools
- * for minutes without writing a word no longer floods the conversation.
- * A finished run — one followed by reply text, or any run once the turn is
- * done — folds into a single summary line ("运行了 3 个命令、读取了 2 个
- * 文件") that opens back onto its step lines; a lone step keeps its own
- * line. File changes carry a visible fold arrow; failed file changes
- * also surface in the summary so they cannot read as successful edits.
+ * keeping only the latest few on screen behind a single "显示更早的 N 步" line.
+ * A finished run with multiple tool steps folds into a single summary line
+ * ("运行了 3 个命令、读取了 2 个文件") that expands flush-left without tree
+ * indentation, so thoughts and tool rows keep the same visual hierarchy; a run
+ * with only thinking or a single tool step renders directly without a wrapper.
  */
 const ActivityGroupBlock: React.FC<{
   entries: ActivityChunkEntry[];
@@ -44,10 +41,11 @@ const ActivityGroupBlock: React.FC<{
     () => (isLiveRun ? getLiveActivityWindow(entries) : null),
     [entries, isLiveRun],
   );
-  const isFolded = !isLiveRun && entries.length > 1;
+  const entryItems = useMemo(() => entries.map((entry) => entry.item), [entries]);
+  const isFolded = !isLiveRun && shouldFoldActivityGroup(entryItems);
   const folded = useMemo(() => (isFolded ? entries : []), [entries, isFolded]);
   const visible = isFolded ? [] : entries;
-  const foldedItems = useMemo(() => folded.map((entry) => entry.item), [folded]);
+  const foldedItems = useMemo(() => (isFolded ? entryItems : []), [entryItems, isFolded]);
   const summary = useMemo(() => getActivityGroupSummary(foldedItems), [foldedItems]);
   const fileSteps = foldedItems.filter((item) => getActivityStepKind(item) === ActivityStepKind.Edit);
   const hasFileError = fileSteps.some((item) => item.type === 'tool_group'
@@ -112,7 +110,10 @@ const ActivityGroupBlock: React.FC<{
               trailing={<ActivityDetailDisclosure isExpanded={isEarlierExpanded} />}
             />
             {isEarlierExpanded && (
-              <div className="ml-[0.5em] mt-1 space-y-1 border-l border-border pl-3 text-sm" data-activity-folded-steps>
+              <div
+                className="mt-2 max-h-[min(400px,50vh)] space-y-1 overflow-y-auto overscroll-y-auto text-sm"
+                data-activity-folded-steps
+              >
                 {earlier.map(renderStep)}
               </div>
             )}
@@ -133,12 +134,13 @@ const ActivityGroupBlock: React.FC<{
             hasError={hasFileError}
             isExpanded={isExpanded}
             onToggle={handleToggle}
-            trailing={fileSteps.length > 0 && (
-              <ActivityDetailDisclosure isExpanded={isExpanded} />
-            )}
+            trailing={<ActivityDetailDisclosure isExpanded={isExpanded} />}
           />
           {isExpanded && (
-            <div className="ml-[0.5em] mt-1 space-y-1 border-l border-border pl-3 text-sm" data-activity-folded-steps>
+            <div
+              className="mt-2 max-h-[min(400px,50vh)] space-y-1 overflow-y-auto overscroll-y-auto text-sm"
+              data-activity-folded-steps
+            >
               {folded.map(renderStep)}
             </div>
           )}

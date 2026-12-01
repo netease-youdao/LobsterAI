@@ -4,7 +4,7 @@ import {
   ChevronDownIcon,
   ChevronUpIcon,
 } from '@heroicons/react/24/outline';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
 
 import { i18nService } from '../../services/i18n';
 import { showToast } from '../../utils/localFileActions';
@@ -26,6 +26,7 @@ interface ProposedPlanBlockProps {
   onConfirmExecution?: () => void;
   onAdjustPlan?: () => void;
   forceExpanded?: boolean;
+  isStreaming?: boolean;
 }
 
 const ACTION_FEEDBACK_DURATION_MS = 1500;
@@ -45,7 +46,7 @@ const getPlanAnalyticsParams = (content: string) => ({
   planLineCount: getMessageLineCount(content),
 });
 
-const ProposedPlanBlock: React.FC<ProposedPlanBlockProps> = ({
+const ProposedPlanBlockImpl: React.FC<ProposedPlanBlockProps> = ({
   content,
   resolveLocalFilePath,
   onImageClick,
@@ -53,6 +54,7 @@ const ProposedPlanBlock: React.FC<ProposedPlanBlockProps> = ({
   onConfirmExecution,
   onAdjustPlan,
   forceExpanded = false,
+  isStreaming = false,
 }) => {
   const [isExpanded, setIsExpanded] = useState(true);
   const [isDownloaded, setIsDownloaded] = useState(false);
@@ -212,6 +214,7 @@ const ProposedPlanBlock: React.FC<ProposedPlanBlockProps> = ({
             className={PLAN_MARKDOWN_CLASS}
             resolveLocalFilePath={resolveLocalFilePath}
             forceExpanded={forceExpanded}
+            isStreaming={isStreaming}
             onImageClick={onImageClick}
           />
         </div>
@@ -245,5 +248,8 @@ const ProposedPlanBlock: React.FC<ProposedPlanBlockProps> = ({
     </section>
   );
 };
+
+const ProposedPlanBlock = memo(ProposedPlanBlockImpl);
+ProposedPlanBlock.displayName = 'ProposedPlanBlock';
 
 export default ProposedPlanBlock;

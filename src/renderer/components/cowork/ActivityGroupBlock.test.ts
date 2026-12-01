@@ -43,7 +43,7 @@ const renderedSteps = (html: string): number[] => (
   [...html.matchAll(/data-step="(\d+)"/g)].map((match) => Number(match[1]))
 );
 
-test('a finished run folds into one collapsed summary line without an arrow', () => {
+test('a finished run with multiple tool steps folds into one collapsed summary line with a fold arrow', () => {
   const html = renderRun([
     thinkingEntry(0),
     toolEntry(1, 'read'),
@@ -53,6 +53,7 @@ test('a finished run folds into one collapsed summary line without an arrow', ()
   expect(html).toContain('运行了 2 个命令、读取了 1 个文件');
   expect(html).toContain('aria-expanded="false"');
   expect(html).toContain('data-activity-step-kind="command"');
+  expect(html).toMatch(/运行了 2 个命令、读取了 1 个文件<\/span><svg[^>]*aria-hidden="true"/);
   expect(html).not.toContain('rotate-90');
   expect(renderedSteps(html)).toEqual([]);
 });
@@ -94,7 +95,17 @@ test('a finished lone step keeps its own line instead of a summary', () => {
   expect(renderedSteps(html)).toEqual([4]);
 });
 
-test('a short live run lists every step on its own line, but not its finished thoughts', () => {
+test('a finished run with thinking and at most one tool step renders directly without double-folding', () => {
+  const thoughtAndTool = renderRun([thinkingEntry(0), toolEntry(1, 'read')]);
+  expect(thoughtAndTool).not.toContain('data-activity-run-summary');
+  expect(renderedSteps(thoughtAndTool)).toEqual([0, 1]);
+
+  const thoughtsOnly = renderRun([thinkingEntry(0), thinkingEntry(1)]);
+  expect(thoughtsOnly).not.toContain('data-activity-run-summary');
+  expect(renderedSteps(thoughtsOnly)).toEqual([0, 1]);
+});
+
+test('a short live run lists every step and its finished thoughts on their own lines', () => {
   const html = renderRun([
     thinkingEntry(0),
     toolEntry(1, 'read'),
@@ -103,12 +114,13 @@ test('a short live run lists every step on its own line, but not its finished th
   ], { isLiveRun: true });
   expect(html).not.toContain('data-activity-run-summary');
   expect(html).not.toContain('data-activity-earlier-steps');
-  expect(renderedSteps(html)).toEqual([1, 2, 3]);
+  expect(renderedSteps(html)).toEqual([0, 1, 2, 3]);
   expect(html).toContain('data-step="3" data-live="true"');
   expect(html).toContain('data-step="2" data-live="false"');
+  expect(html).toContain('data-step="0" data-live="false"');
 });
 
-test('a long live run keeps its latest five steps and folds the older ones behind one line', () => {
+test('a long live run keeps its latest five work steps with their thoughts and folds older ones behind one line', () => {
   const html = renderRun([
     thinkingEntry(0),
     toolEntry(1, 'read'),
@@ -125,11 +137,11 @@ test('a long live run keeps its latest five steps and folds the older ones behin
   expect(html).toContain('data-activity-earlier-steps="2"');
   expect(html).toContain('显示更早的 2 步');
   expect(html).toContain('aria-expanded="false"');
-  expect(renderedSteps(html)).toEqual([4, 5, 7, 8, 9]);
+  expect(renderedSteps(html)).toEqual([3, 4, 5, 6, 7, 8, 9]);
   expect(html).toContain('data-step="9" data-live="true"');
 });
 
-test('a live run keeps the thought it is having now as its last line', () => {
+test('a live run keeps both finished thoughts and the thought it is having now', () => {
   const streamingThought: ActivityChunkEntry = {
     index: 3,
     item: {
@@ -146,7 +158,7 @@ test('a live run keeps the thought it is having now as its last line', () => {
     toolEntry(2, 'exec'),
     streamingThought,
   ], { isLiveRun: true });
-  expect(renderedSteps(html)).toEqual([1, 2, 3]);
+  expect(renderedSteps(html)).toEqual([0, 1, 2, 3]);
   expect(html).toContain('data-step="3" data-live="true"');
 });
 

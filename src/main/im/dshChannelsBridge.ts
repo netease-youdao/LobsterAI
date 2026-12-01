@@ -9,12 +9,14 @@ import {
   RETAINED_IM_PLATFORM_LIST,
   RetainedImPlatform,
 } from '../../shared/dshEngine/hostConstants';
-import type { FeishuFeedbackRequest, FeishuFeedbackState } from '../../shared/im/feishuReplyFeedback';
 import { parseFeishuReplyRoute } from '../../shared/im/feishuTopicRoute';
+import type { ImReplyFeedbackRequest, ImReplyFeedbackState } from '../../shared/im/replyFeedback';
 import { legacyWeixinAccountId, type WeixinQrPollStatus } from '../../shared/im/weixin';
 import { PlatformRegistry } from '../../shared/platform';
+import { t } from '../i18n';
 import type { DshHostManager } from '../libs/dsh/dshHostManager';
 import { defaultHttpRequester, type DshHttpRequester } from '../libs/dsh/dshTypertClient';
+import { canDeliverImFiles, deliverImReplyFiles } from './outboundFile';
 
 export interface DshChannelInstanceConfig {
   platform: RetainedImPlatform;
@@ -187,6 +189,8 @@ export class DshChannelsBridge {
     chatId: string;
     text: string;
     replyContext?: Record<string, unknown>;
+    workspaceRoot?: string;
+    finishText?: (text: string) => Promise<boolean>;
   }): Promise<Record<string, unknown>> {
     const rawPlatform = params.platform.trim().toLowerCase();
     const resolvedPlatform = PlatformRegistry.platformOfChannel(rawPlatform) ?? rawPlatform;
@@ -197,8 +201,9 @@ export class DshChannelsBridge {
     if (route && !route.replyToMessageId) {
       throw new Error('Feishu topic delivery needs a message from the target topic');
     }
-    return this.callChannels(DshChannelsAction.Send, {
-      ...params,
+    const { workspaceRoot, finishText, ...message } = params;
+    const payload = {
+      ...message,
       platform: resolvedPlatform,
       ...(resolvedPlatform === RetainedImPlatform.Weixin && params.instanceId
         ? { instanceId: legacyWeixinAccountId(params.instanceId) } : {}),
@@ -210,11 +215,22 @@ export class DshChannelsBridge {
           replyInThread: Boolean(route.threadId),
         },
       } : {}),
-    });
+    };
+    if (workspaceRoot && canDeliverImFiles(resolvedPlatform)) {
+      const reply = await deliverImReplyFiles(message.text, workspaceRoot, file =>
+        this.callChannels(DshChannelsAction.Send, { ...payload, text: '', file }));
+      if (reply.receipt && !reply.text) {
+        await finishText?.(t('imReplyFilesSent'));
+        return reply.receipt;
+      }
+      if (await finishText?.(reply.text)) return reply.receipt ?? { delivered: true };
+      payload.text = reply.text;
+    }
+    return this.callChannels(DshChannelsAction.Send, payload);
   }
 
-  feishuReplyFeedback(request: FeishuFeedbackRequest): Promise<FeishuFeedbackState> {
-    return this.callChannels(DshChannelsAction.FeishuReplyFeedback, request);
+  replyFeedback(request: ImReplyFeedbackRequest): Promise<ImReplyFeedbackState> {
+    return this.callChannels(DshChannelsAction.ReplyFeedback, request);
   }
 
   async weixinQrStart(params?: {
