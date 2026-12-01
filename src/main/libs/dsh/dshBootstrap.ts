@@ -24,12 +24,14 @@ import type {
   ScheduledTaskRunEvent,
   ScheduledTaskStatusEvent,
 } from '../../../scheduledTask/types';
+import { type CleanupCapabilityKind } from '../../../shared/contextCleanup/constants';
 import {
   DSH_ECOSYSTEM_PARTITION,
   DSH_PERMISSION_PRESET_KV_KEY,
   DSH_PROFILE_DIR_NAME,
   DshHostPhase,
   type DshPermissionPreset,
+  type DshProgressiveCapability,
   parseDshPermissionPreset,
   WORKSPACES_DIR_NAME,
 } from '../../../shared/dshEngine/hostConstants';
@@ -38,6 +40,8 @@ import {
   OpenClawEngineErrorCode,
   OpenClawEnginePhase,
 } from '../../../shared/openclawEngine/constants';
+import { CoworkSideChatStore } from '../../coworkSideChatStore';
+import type { CoworkForkSessionOptions, CoworkSession, CoworkStore } from '../../coworkStore';
 import { t } from '../../i18n';
 import {
   type DshChannelInstanceConfig,
@@ -51,6 +55,11 @@ import {
   McpOAuthRefreshScheduler,
 } from '../../mcp/mcpOAuthManager';
 import { LobsterMemoryService } from '../../memory/lobsterMemoryService';
+import {
+  cleanupLegacyExperimentalDsh,
+  type CleanupLegacyExperimentalDshResult,
+  ExperimentalDshCleanupStatus,
+} from '../../migration/legacyExperimentalDshCleanup';
 import {
   backfillLegacyMcpOAuthTokensFromBackup,
   backfillLegacyScheduledTasksFromBackup,
@@ -115,6 +124,7 @@ import {
   type LobsterProviderConfig,
 } from './dshProviderSync';
 import { executeDshScheduledTask } from './dshScheduledTurn';
+import { DshSideChatManager, type DshSideChatTurnFinishedEvent } from './dshSideChatManager';
 import { DshSubagentSessions } from './dshSubagentSessions';
 
 export interface DshCompatEngineStatus {
@@ -137,6 +147,9 @@ export interface DshBootstrapSyncInput {
     disabledIds?: string[];
     extraDirs?: string[];
     skillsDir?: string;
+    bundledDir?: string;
+    bundledIds?: string[];
+    modelHiddenIds?: string[];
   };
   memoryEnabled?: boolean;
   webAccessPolicy?: DshHostWebAccessPolicy;
@@ -177,17 +190,11 @@ export interface DshBootstrapOptions {
   userDataDir: string;
   db: Database.Database;
   skillsDir: string;
+  emailConfigDir?: string;
   coworkStore: DshCoworkStorePort & {
-    createSession?: (
-      title: string,
-      cwd: string,
-      systemPrompt?: string,
-      executionMode?: 'auto' | 'local' | 'sandbox',
-      activeSkillIds?: string[],
-      agentId?: string,
-      modelOverride?: string,
-      options?: { scheduledTaskId?: string | null },
-    ) => { id: string };
+    forkSession?: (options: CoworkForkSessionOptions) => CoworkSession;
+    prepareScheduledTaskSession?: CoworkStore['prepareScheduledTaskSession'];
+    getScheduledRunSummary?: CoworkStore['getScheduledRunSummary'];
   };
   getDefaultCwd: (agentId?: string) => string;
   getMemoryEnabled?: () => boolean;
@@ -202,6 +209,8 @@ export interface DshBootstrapOptions {
     agentId: string,
     optionSkillIds?: string[],
   ) => string[] | null;
+  resolveAgentHostCapabilities?: (agentId: string) => DshProgressiveCapability[];
+  onCapabilityUsed?: (event: { kind: CleanupCapabilityKind; itemId: string }) => void;
   allowRules?: ApprovalAllowRulePort;
   toolProviders?: HostToolProvider[];
   webSearchHandler?: DshBridgeWebSearchHandler;
@@ -210,6 +219,7 @@ export interface DshBootstrapOptions {
   mcpOAuthFetcher?: McpOAuthFetch;
   onMcpOAuthNeedsReauth?: (serverIds: string[]) => void;
   onStatusChange?: (status: DshCompatEngineStatus, hostStatus: DshHostStatus) => void;
+  onSideChatTurnFinished?: (event: DshSideChatTurnFinishedEvent) => void;
   /** Optional runtime/bundle path override (useful in tests). */
   runtimePaths?: {
     runtimeDir: string;
@@ -273,6 +283,35 @@ export function createSingleFlightAsyncTracker<T>(): SingleFlightAsyncTracker<T>
  */
 export { cleanupLegacyOpenClawDisposableCaches };
 
+export async function runDeferredLegacyExperimentalDshCleanup(options: {
+  userDataDir: string;
+  db: Database.Database;
+}): Promise<CleanupLegacyExperimentalDshResult> {
+  const result = await cleanupLegacyExperimentalDsh({
+    userDataDir: options.userDataDir,
+    kv: createSqliteKvStoragePort(options.db),
+  });
+  if (result.status === ExperimentalDshCleanupStatus.Completed) {
+    if (
+      result.removedRoutes.length > 0
+      || result.clearedDefaultProfiles.length > 0
+      || result.writerLockRemoved
+    ) {
+      console.log(
+        `[MigrationV2] legacy experimental DSH cleanup completed: removedRoutes=${result.removedRoutes.join(',') || 'none'} clearedDefaults=${result.clearedDefaultProfiles.join(',') || 'none'} cleanedFiles=${result.cleanedFiles.length} writerLockRemoved=${result.writerLockRemoved}`,
+      );
+    }
+  } else if (
+    result.status === ExperimentalDshCleanupStatus.RetryScheduled
+    || result.status === ExperimentalDshCleanupStatus.PartialGaveUp
+  ) {
+    console.warn(
+      `[MigrationV2] legacy experimental DSH cleanup ${result.status} (attempt=${result.attempts ?? 0}): ${result.warnings.join('; ')}`,
+    );
+  }
+  return result;
+}
+
 export function runPreBootLegacyOpenClawMigration(options: {
   userDataDir: string;
   sqlitePath: string;
@@ -281,6 +320,7 @@ export function runPreBootLegacyOpenClawMigration(options: {
     const result = runLegacyOpenClawMigration({
       userDataDir: options.userDataDir,
       sqlitePath: options.sqlitePath,
+      isPackaged: app.isPackaged,
       deferDisposableCacheCleanup: true,
     });
     console.log(`[MigrationV2] startup check completed: status=${result.status}`);
@@ -486,6 +526,8 @@ export class DshBootstrap {
   readonly channelsBridge: DshChannelsBridge;
   readonly runtimeAdapter: DshRuntimeAdapter;
   readonly subagentSessions: DshSubagentSessions;
+  readonly sideChatStore: CoworkSideChatStore;
+  readonly sideChatManager: DshSideChatManager;
   readonly scheduler: LobsterScheduler;
 
   private readonly options: DshBootstrapOptions;
@@ -507,6 +549,7 @@ export class DshBootstrap {
   private initialConfigSynced = false;
   private initialSyncPromise: Promise<boolean> | null = null;
   private lastInitialConfigSyncFn: DshInitialConfigSyncFn | null = null;
+  private lifecycleGeneration = 0;
   private startupBlockStatus: DshCompatEngineStatus | null = null;
   private lastMcpServerRecords: LobsterMcpServerRecord[] = [];
   private lastNeedsReauthMcpKey = '';
@@ -591,6 +634,7 @@ export class DshBootstrap {
       hostBundleDir: this.hostBundleDir,
       channelsBundleDir: this.channelsBundleDir,
       skillsDir: options.skillsDir,
+      emailConfigDir: options.emailConfigDir,
       executablePath: this.executablePath,
       resolveChildEnvAdditions: () => resolveDshChildEnvAdditions(this.executablePath),
       nodeToolchain: this.nodeToolchain,
@@ -609,6 +653,21 @@ export class DshBootstrap {
 
     this.subagentSessions = new DshSubagentSessions(options.db, this.hostManager,
       id => options.coworkStore.getSession(id, Number.MAX_SAFE_INTEGER)?.messages ?? []);
+    this.sideChatStore = new CoworkSideChatStore(options.db);
+    this.sideChatStore.resetRunningStatusesOnStartup();
+    this.sideChatManager = new DshSideChatManager({
+      sideChatStore: this.sideChatStore,
+      coworkStore: options.coworkStore,
+      hostManager: this.hostManager,
+      resolveModelSelection: options.resolveModelSelection,
+      resolveAllowedSkillIds: options.resolveAllowedSkillIds
+        ? (sessionId, agentId) => options.resolveAllowedSkillIds!(sessionId, agentId)
+        : undefined,
+      resolveDefaultPermissionPreset: () => this.defaultPermissionPreset,
+      resolveParentDshSessionId: (parentSessionId) => this.runtimeAdapter.resolveExistingDshSessionId(parentSessionId),
+      ensureHostReadyClient: () => this.runtimeAdapter.ensureReadyClientForSideChat(),
+      onTurnFinished: options.onSideChatTurnFinished,
+    });
     this.hostManager.setSubagentBindingHandler((request) => {
       if (request.action === 'delete') {
         this.subagentSessions.deleteAgentBinding(request.childSessionId);
@@ -630,10 +689,13 @@ export class DshBootstrap {
     );
     this.runtimeAdapter = new DshRuntimeAdapter({
       subagentSessions: this.subagentSessions,
+      sideChatManager: this.sideChatManager,
       hostManager: this.hostManager,
       store: options.coworkStore,
       resolveModelSelection: options.resolveModelSelection,
       resolveAllowedSkillIds: options.resolveAllowedSkillIds,
+      resolveAgentHostCapabilities: options.resolveAgentHostCapabilities,
+      onCapabilityUsed: options.onCapabilityUsed,
       waitForMcpConnections: options.waitForMcpConnections,
       resolveDefaultPermissionPreset: () => this.defaultPermissionPreset,
       onPermissionPresetChanged: async (preset, coworkSessionId) => {
@@ -660,7 +722,7 @@ export class DshBootstrap {
 
     this.scheduler = new LobsterScheduler({
       db: options.db,
-      executor: (task, signal) => this.executeScheduledTask(task, signal),
+      executor: (task, signal, runId) => this.executeScheduledTask(task, signal, runId),
     });
 
     this.scheduler.on('statusUpdate', (event: ScheduledTaskStatusEvent) => {
@@ -692,6 +754,9 @@ export class DshBootstrap {
 
     this.hostManager.on('phaseChange', (_phase, hostStatus: DshHostStatus) => {
       options.onStatusChange?.(this.mapEffectiveEngineStatus(hostStatus), hostStatus);
+      if (hostStatus.phase === DshHostPhase.Ready) {
+        this.runtimeAdapter.syncHostConnection();
+      }
       if (hostStatus.phase === DshHostPhase.Ready && this.lastImInstances) {
         void this.channelsBridge.syncInstances(this.lastImInstances).catch((error) => {
           console.warn('[DshBootstrap] Failed to replay IM channels after host ready:', error);
@@ -958,6 +1023,8 @@ export class DshBootstrap {
   }
 
   private async doStart(options?: DshBootstrapStartOptions): Promise<DshCompatEngineStatus> {
+    const startGeneration = this.lifecycleGeneration;
+    const isSuperseded = (): boolean => startGeneration !== this.lifecycleGeneration;
     if (options?.syncInitialConfig) {
       this.lastInitialConfigSyncFn = options.syncInitialConfig;
     }
@@ -967,6 +1034,9 @@ export class DshBootstrap {
       const loopbackBlockedStatus = await this.checkWindowsLoopbackBeforeStart();
       if (loopbackBlockedStatus) {
         return loopbackBlockedStatus;
+      }
+      if (isSuperseded()) {
+        return this.getEngineStatus();
       }
 
       // One-shot idempotent backfills for users who completed v2 migration before
@@ -989,6 +1059,7 @@ export class DshBootstrap {
       const mcpOAuthBackfillPromise = backfillLegacyMcpOAuthTokensFromBackup({
         userDataDir: this.options.userDataDir,
         db: this.options.db,
+        isPackaged: app.isPackaged,
       }).catch((error) => {
         console.warn('[MigrationV2] MCP OAuth backup backfill failed:', error);
         return { status: 'failed' as const, tokensMigrated: 0, migratedServerIds: [] as string[] };
@@ -1049,6 +1120,10 @@ export class DshBootstrap {
         console.warn('[DshBootstrap] Host launch timed out, retrying startup with the saved configuration');
         await this.hostManager.start();
       }
+      if (isSuperseded()) {
+        await this.hostManager.stop().catch((): void => undefined);
+        return this.getEngineStatus();
+      }
       await this.bridgeWiring.syncDynamicHostTools().catch((error) => {
         console.warn('[DshBootstrap] Failed to sync dynamic host tools:', error);
       });
@@ -1083,8 +1158,18 @@ export class DshBootstrap {
         console.warn('[MigrationV2] background backfill finalization failed:', error);
       });
 
+      if (isSuperseded()) {
+        await this.hostManager.stop().catch((): void => undefined);
+        return this.getEngineStatus();
+      }
+
       if (options?.syncInitialConfig) {
         await this.runInitialConfigSync(options.syncInitialConfig);
+      }
+
+      if (isSuperseded()) {
+        await this.hostManager.stop().catch((): void => undefined);
+        return this.getEngineStatus();
       }
 
       this.scheduler.start();
@@ -1168,7 +1253,36 @@ export class DshBootstrap {
     }
   }
 
+  /**
+   * Non-destructive suspension used by the forced-login gate when a new user
+   * signs out or their session expires. Stops active runs, scheduler polling,
+   * the DSH child process, and all DSH-hosted IM channels while keeping
+   * `bridgeWiring` and `memoryService` alive so a subsequent `start()` cleanly
+   * resumes after re-authentication.
+   */
+  async suspend(): Promise<void> {
+    this.lifecycleGeneration += 1;
+    this.started = false;
+    this.startingInProgress = false;
+    this.startupBlockStatus = null;
+    this.initialConfigSynced = false;
+    this.initialSyncPromise = null;
+    this.mcpOAuthRefreshScheduler.stop();
+    this.scheduler.stop();
+    this.closeEcosystemWindow();
+    this.runtimeAdapter.stopAllSessions();
+    try {
+      await this.hostManager.stop();
+      if (typeof writeDshCleanShutdownMarker === 'function') {
+        writeDshCleanShutdownMarker(this.cleanShutdownMarkerPath, this.executablePath);
+      }
+    } finally {
+      this.emitStatusChange();
+    }
+  }
+
   async stop(): Promise<void> {
+    this.lifecycleGeneration += 1;
     this.started = false;
     this.startingInProgress = false;
     this.startupBlockStatus = null;
@@ -1238,11 +1352,11 @@ export class DshBootstrap {
 
       if (deferExternalSync) {
         const hasOAuthMcp = input.mcpServers.some((s) => s.enabled !== false && s.oauthEnabled);
-        const nonOAuthRecords = hasOAuthMcp
+        const immediateMcpRecords = hasOAuthMcp
           ? input.mcpServers.filter((s) => !s.oauthEnabled)
           : input.mcpServers;
         const { servers: immediateMcpServers } = await buildDshMcpServerSpecs(
-          nonOAuthRecords,
+          immediateMcpRecords,
           this.mcpOAuthManager,
         );
         coreSyncTasks.push(
@@ -1402,6 +1516,7 @@ export class DshBootstrap {
   private async executeScheduledTask(
     task: ScheduledTask,
     signal: AbortSignal,
+    runId: string,
   ): Promise<LobsterSchedulerRunResult> {
     signal.throwIfAborted();
     if (!this.started || !this.hostManager.isReady()) {
@@ -1423,6 +1538,7 @@ export class DshBootstrap {
       },
       task,
       signal,
+      runId,
     );
   }
 }

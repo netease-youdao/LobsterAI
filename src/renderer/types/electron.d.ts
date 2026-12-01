@@ -63,6 +63,13 @@ import type {
 } from '../../shared/browserWebAccess/constants';
 import type { BrowserPasskeyRequest } from '../../shared/browserWebAccess/passkeys';
 import type {
+  ContextCleanupApplyResult,
+  ContextCleanupDismissResult,
+  ContextCleanupScanResult,
+  ContextCleanupTargetItem,
+  ContextCleanupUndoResult,
+} from '../../shared/contextCleanup/types';
+import type {
   BrowserAnnotationRect,
   BrowserAnnotationScreenshotRef,
   CoworkBrowserAnnotationMessageBatch,
@@ -93,6 +100,27 @@ import type {
   CoworkSessionContentMatch,
 } from '../../shared/cowork/search';
 import type { CoworkSessionFilterQuery } from '../../shared/cowork/sessionFilter';
+import type {
+  CoworkSideChatActionResponse,
+  CoworkSideChatCreateRequest,
+  CoworkSideChatCreateResponse,
+  CoworkSideChatDeleteRequest,
+  CoworkSideChatGetResponse,
+  CoworkSideChatListResponse,
+  CoworkSideChatPermissionRequest,
+  CoworkSideChatPromoteRequest,
+  CoworkSideChatPromoteResponse,
+  CoworkSideChatRenameRequest,
+  CoworkSideChatRenameResponse,
+  CoworkSideChatRespondPermissionRequest,
+  CoworkSideChatSendRequest,
+  CoworkSideChatStopRequest,
+  CoworkSideChatStreamMessageEvent,
+  CoworkSideChatStreamMessageUpdateEvent,
+  CoworkSideChatStreamMetaChangedEvent,
+  CoworkSideChatStreamPermissionResolvedEvent,
+  CoworkSideChatStreamStatusEvent,
+} from '../../shared/cowork/sideChat';
 import type {
   DataMigrationBackupResult,
   DataMigrationLastRestoreResponse,
@@ -165,7 +193,7 @@ import type {
   LocalWebService,
 } from '../../shared/localWebServices/constants';
 import type { McpAuthMode, McpOAuthActionResult, McpOAuthStatusResult } from '../../shared/mcp/auth';
-import type { McpManagedConnection } from '../../shared/mcp/constants';
+import type { McpManagedConnection, McpMarketplaceSource } from '../../shared/mcp/constants';
 import type { McpToolDiscoveryRequest, McpToolDiscoveryResult } from '../../shared/mcp/toolDiscovery';
 import type {
   MediaPreference,
@@ -174,6 +202,7 @@ import type {
   MediaType,
 } from '../../shared/media/defaultPolicy';
 import type { AvailableModelPreset, ModelPresetId, ModelPresetPreference } from '../../shared/modelPresets/constants';
+import type { NeteaseMailBridge } from '../../shared/neteaseMail/types';
 import type { OfficeBridges } from '../../shared/office/editors';
 import type { WordPanelBridge, WordPanelGuest } from '../../shared/office/word/constants';
 import type {
@@ -326,12 +355,19 @@ interface CoworkSessionSummary {
 
 type CoworkSessionStatus = 'idle' | 'running' | 'completed' | 'error';
 
+interface CoworkContextUsageBreakdown {
+  systemTokens: number;
+  toolsTokens: number;
+  messageTokens: number;
+}
+
 interface CoworkContextUsage {
   sessionId: string;
   sessionKey?: string;
   usedTokens?: number;
   contextTokens?: number;
   percent?: number;
+  breakdown?: CoworkContextUsageBreakdown;
   compactionCount?: number;
   status: 'unknown' | 'normal' | 'warning' | 'danger' | 'compacting';
   latestCompactionCheckpointId?: string;
@@ -787,6 +823,7 @@ interface IElectronAPI {
     onChanged: (callback: () => void) => () => void;
   };
   mcp: {
+    neteaseMail: NeteaseMailBridge;
     list: () => Promise<{ success: boolean; servers?: McpServerConfigIPC[]; error?: string }>;
     create: (
       data: any,
@@ -816,6 +853,7 @@ interface IElectronAPI {
     fetchMarketplace: () => Promise<{
       success: boolean;
       data?: McpMarketplaceData;
+      source?: McpMarketplaceSource;
       error?: string;
     }>;
     connectQichacha: () => Promise<{
@@ -940,25 +978,20 @@ interface IElectronAPI {
   checkApiConfig: () => Promise<{ hasConfig: boolean; error?: string }>;
   generateSessionTitle: (request: GenerateSessionTitleRequest) => Promise<string | null>;
   getRecentCwds: (limit?: number) => Promise<string[]>;
-  dsh: {
-    getState: () => Promise<{
-      dshInstanceId?: string;
-      phase: string;
-      port: number | null;
-      version: string | null;
-      errorCode: string | null;
-      sessionStoreShared?: boolean;
-      install?: { stage: string; receivedBytes: number; totalBytes: number } | null;
-    }>;
-    getConfig: () => Promise<{ enabled: boolean }>;
-    setEnabled: (enabled: boolean) => Promise<{ enabled: boolean }>;
-    openWorkbench: () => Promise<{ url: string }>;
-    stop: () => Promise<{ phase: string; port: number | null; version: string | null; errorCode: string | null }>;
-  };
   decisionModel: {
     getConfig: () => Promise<DecisionModelConfigView>;
     saveConfig: (update: DecisionModelConfigUpdate) => Promise<DecisionModelConfigView>;
     testConnection: (draft: DecisionModelConfigUpdate) => Promise<DecisionModelTestResult>;
+  };
+  contextCleanup: {
+    scan: (options?: { idleDays?: number }) => Promise<{
+      success: boolean;
+      result?: ContextCleanupScanResult;
+      error?: string;
+    }>;
+    apply: (items: ContextCleanupTargetItem[]) => Promise<ContextCleanupApplyResult>;
+    undo: (undoToken: string) => Promise<ContextCleanupUndoResult>;
+    dismiss: () => Promise<ContextCleanupDismissResult>;
   };
   providerModels: {
     discover: (request: ProviderModelDiscoveryRequest) => Promise<ProviderModelDiscoveryResult>;
@@ -1125,6 +1158,23 @@ interface IElectronAPI {
     }>;
     submitBtw: (options: CoworkBtwSubmitRequest) => Promise<CoworkBtwSubmitResponse>;
     abortBtw: (options: CoworkBtwAbortRequest) => Promise<CoworkBtwAbortResponse>;
+    sideChat?: {
+      list: (options: { parentSessionId: string }) => Promise<CoworkSideChatListResponse>;
+      get: (options: { sideChatId: string }) => Promise<CoworkSideChatGetResponse>;
+      create: (options: CoworkSideChatCreateRequest) => Promise<CoworkSideChatCreateResponse>;
+      sendMessage: (options: CoworkSideChatSendRequest) => Promise<CoworkSideChatActionResponse>;
+      stop: (options: CoworkSideChatStopRequest) => Promise<CoworkSideChatActionResponse>;
+      rename: (options: CoworkSideChatRenameRequest) => Promise<CoworkSideChatRenameResponse>;
+      delete: (options: CoworkSideChatDeleteRequest) => Promise<CoworkSideChatActionResponse>;
+      promote: (options: CoworkSideChatPromoteRequest) => Promise<CoworkSideChatPromoteResponse>;
+      respondPermission: (options: CoworkSideChatRespondPermissionRequest) => Promise<CoworkSideChatActionResponse>;
+      onStreamMessage: (callback: (data: CoworkSideChatStreamMessageEvent) => void) => () => void;
+      onStreamMessageUpdate: (callback: (data: CoworkSideChatStreamMessageUpdateEvent) => void) => () => void;
+      onStreamStatus: (callback: (data: CoworkSideChatStreamStatusEvent) => void) => () => void;
+      onStreamMetaChanged: (callback: (data: CoworkSideChatStreamMetaChangedEvent) => void) => () => void;
+      onStreamPermission: (callback: (data: CoworkSideChatPermissionRequest) => void) => () => void;
+      onStreamPermissionResolved: (callback: (data: CoworkSideChatStreamPermissionResolvedEvent) => void) => () => void;
+    };
     submitSteer: (options: { sessionId: string; text: string; clientSteerId: string }) => Promise<{
       success: boolean;
       status: 'pending' | 'accepted' | 'rejected';
@@ -2082,7 +2132,7 @@ interface IElectronAPI {
       error?: string;
     }>;
     resolveSession: (
-      input: string | { sessionId?: string | null; sessionKey?: string | null },
+      input: string | import('../../scheduledTask/types').ScheduledRunSessionRequest,
     ) => Promise<{
       success: boolean;
       session?: import('./cowork').CoworkSession | null;
@@ -2150,6 +2200,7 @@ interface IElectronAPI {
   };
   auth: {
     login: (loginUrl?: string) => Promise<AuthLoginResult>;
+    getAccessState: () => Promise<import('../../shared/auth/constants').AuthAccessState>;
     cancelLogin: () => Promise<{ success: boolean }>;
     exchange: (
       code: string,
@@ -2315,6 +2366,9 @@ interface IElectronAPI {
     onCreditsActivity: (callback: () => void) => () => void;
     onSessionChanged: (callback: (event: AuthSessionChangedEvent) => void) => () => void;
     onLifecycleEvent: (callback: (event: AuthLifecycleEvent) => void) => () => void;
+    onAccessStateChanged: (
+      callback: (state: import('../../shared/auth/constants').AuthAccessState) => void,
+    ) => () => void;
   };
   imageCreation: {
     getCatalog: () => Promise<ImageCreationCatalog>;
@@ -2511,6 +2565,8 @@ interface IElectronAPI {
       status?: 'cancelled' | 'too-late' | 'not-running';
       error?: string;
     }>;
+    onPluginInstallState: (listener: (progress: DshHostPluginInstallProgress) => void) => () => void;
+    onPluginInstallLog: (listener: (chunk: DshHostPluginInstallLogChunk) => void) => () => void;
     removePlugin: (packageName: string) => Promise<DshHostPluginMutationResult>;
     setPluginEnabled: (packageName: string, enabled: boolean) => Promise<DshHostPluginMutationResult>;
     checkPluginVersions: (
@@ -2591,6 +2647,7 @@ interface DshHostPluginEntry {
   surface?: 'native' | 'hybrid' | 'web-only';
   isThemePlugin?: boolean;
   panelId?: string;
+  panelKind?: 'main' | 'settings-section';
   panelLabel?: DshHostPluginLocalizedText;
   errorCode?: string;
   errorMessage?: string;
@@ -2622,6 +2679,7 @@ interface DshHostPluginMutationResult {
   application?: 'applied' | 'restart-required' | 'overridden' | 'failed' | 'cancelled';
   restartRequired?: boolean;
   restartReason?: string;
+  stage?: 'install' | 'enable' | 'remove';
   changed?: boolean;
   enabled?: boolean;
   bundle?: string;
@@ -2631,12 +2689,37 @@ interface DshHostPluginMutationResult {
   failedAt?: 'registry' | 'spec-host';
   error?: string;
   pendingBuilds?: string[];
+  approvedBuilds?: string[];
+  registries?: Array<string | null>;
   incompatible?: DshHostPluginIncompatibleInfo[];
+  exitCode?: number | null;
   output?: string;
   logPath?: string;
   stdout?: string;
   stderr?: string;
   plugins?: Array<DshHostPluginEntry>;
+}
+
+interface DshHostPluginInstallAttempt {
+  registry: string | null;
+  index: number;
+  total: number;
+}
+
+interface DshHostPluginInstallProgress {
+  requestId: string;
+  phase: 'installing' | 'cancelling' | 'applying';
+  attempt?: DshHostPluginInstallAttempt;
+}
+
+interface DshHostPluginInstallLogChunk {
+  requestId?: string;
+  jobId: string;
+  argv: string[];
+  cwd: string;
+  stream: 'stdout' | 'stderr';
+  text: string;
+  exitCode?: number | null;
 }
 
 interface DshHostPluginRegistryAttempt {

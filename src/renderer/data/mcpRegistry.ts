@@ -1,14 +1,35 @@
+import { McpAuthMode } from '../../shared/mcp/auth';
+import { McpManagedProvider } from '../../shared/mcp/constants';
+import { NeteaseMail, NeteaseMailReadTools } from '../../shared/neteaseMail/constants';
 import { convertMarketplaceToRegistry } from '../services/mcpMarketplaceInstall';
 import { type McpMarketplaceServer, type McpRegistryEntry, McpRegistryEntryKind } from '../types/mcp';
 import catalog from './mcpRegistry.json';
 
+const neteaseMailEntry: McpRegistryEntry = {
+  id: NeteaseMail.RegistryId,
+  name: 'NetEase Mail',
+  name_zh: '网易邮箱',
+  descriptionKey: 'neteaseMailDescription',
+  category: 'productivity',
+  categoryKey: 'mcpCategoryProductivity',
+  transportType: 'http',
+  command: '',
+  defaultArgs: [],
+  oauthProvider: McpManagedProvider.NeteaseMail,
+  connector: {
+    url: NeteaseMail.Endpoint,
+    auth: McpAuthMode.OAuth,
+    allowedTools: [...NeteaseMailReadTools],
+  },
+};
+
 const bundledRegistry = convertMarketplaceToRegistry(catalog.servers);
 const bundledById = new Map(bundledRegistry.map(entry => [entry.id, entry]));
 
-/** Older Overmind payloads lack featuredConnectors. A published empty list explicitly clears the market. */
+/** NetEase Mail is always first. Older Overmind payloads use the bundled selection. */
 export function selectMarketplaceRegistry(featured?: McpMarketplaceServer[]): McpRegistryEntry[] {
-  if (!Array.isArray(featured)) return bundledRegistry;
-  const selected: McpRegistryEntry[] = [];
+  if (!Array.isArray(featured)) return [neteaseMailEntry, ...bundledRegistry];
+  const selected: McpRegistryEntry[] = [neteaseMailEntry];
   const seen = new Set<string>();
   // Upgrade the GitHub CLI entry in previously cached catalogs at its published position.
   const github = catalog.servers.find(server => server.id === 'connector-github');
@@ -35,7 +56,7 @@ export const legacyInstalledRegistry: McpRegistryEntry[] = [
     transportType: 'http',
     command: 'https://agent.qcc.com/mcp',
     defaultArgs: ['6 servers'],
-    oauthProvider: 'qichacha',
+    oauthProvider: McpManagedProvider.Qichacha,
     kind: McpRegistryEntryKind.Bundle,
   },
 ];

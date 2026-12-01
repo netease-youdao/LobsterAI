@@ -809,7 +809,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
   const homeHeader = (
     <div
-      className={`draggable relative z-30 flex h-12 shrink-0 items-center justify-between overflow-visible ${
+      className={`draggable relative z-[45] flex h-12 shrink-0 items-center justify-between overflow-visible ${
         homePanel.isArtifactPanelVisible ? 'border-b border-border' : ''
       } ${
         homePanel.isArtifactPanelExpanded ? 'bg-background pl-0 pr-4' : 'px-4'
@@ -906,6 +906,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         onOpenNewTab={homePanel.handleOpenArtifactNewTab}
         onToggleExpanded={homePanel.handleToggleArtifactPanelExpanded}
         onTogglePanel={homePanel.handleToggleArtifactPanel}
+        onClosePanel={homePanel.handleClosePanel}
       />
     </div>
   );
@@ -997,6 +998,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
             {/* Content row: home canvas/composer + right artifact panel */}
             <div ref={homePanel.contentRowRef} className="relative flex-1 flex overflow-hidden">
               <div
+                data-popover-boundary="true"
                 className="relative flex-1 flex flex-col h-full min-w-0"
                 style={{ minWidth: homePanel.isArtifactPanelExpanded ? 0 : COWORK_DETAIL_MIN_WIDTH }}
               >
@@ -1051,7 +1053,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                           />
                           <h2
                             className={`font-medium leading-[1.3] tracking-[-0.015em] text-foreground transition-all duration-200 animate-fade-in-up ${
-                              selectedActionId ? 'text-[22px] sm:text-[24px]' : 'text-[28px] sm:text-[30px]'
+                              selectedActionId ? 'text-[22px] sm:text-[24px]' : 'text-[30px] sm:text-[32px]'
                             }`}
                             style={{
                               fontFamily: HOME_HEADLINE_FONT_FAMILY,
@@ -1065,7 +1067,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                         </div>
 
                         <div
-                          className={`relative z-0 flex flex-col items-center animate-fade-in-up ${selectedActionId ? 'mt-5' : 'mt-10'} ${COWORK_DETAIL_CONTENT_CLASS}`}
+                          className={`relative z-0 flex flex-col items-center animate-fade-in-up ${selectedActionId ? 'mt-5' : 'mt-8'} ${COWORK_DETAIL_CONTENT_CLASS}`}
                           style={{ animationDelay: '100ms', animationFillMode: 'both' }}
                         >
                           <HomeShowcaseHub
@@ -1131,6 +1133,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                       showFolderSelector={true}
                       showModelSelector={true}
                       showAgentSelector={true}
+                      enablePageFileDrop={true}
                       onManageSkills={() => onShowSkills?.()}
                       onManageKits={() => onShowKits?.()}
                       onGoalCommand={handleStartGoalSession}

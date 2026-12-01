@@ -11,23 +11,29 @@ import {
   RetainedImPlatform,
   type RetainedImPlatform as RetainedImPlatformType,
 } from '../../shared/dshEngine/hostConstants';
+import type { FeishuFeedbackRequest, FeishuFeedbackState } from '../../shared/im/feishuReplyFeedback';
 import { buildFeishuTopicConversationId, formatFeishuReplyRoute, parseFeishuReplyRoute } from '../../shared/im/feishuTopicRoute';
 import { buildWeixinSessionLabel } from '../../shared/im/sessionNaming';
+import { parseTelegramGroupTopic } from '../../shared/im/telegramTopicRoute';
 import { ImPeerKind } from '../../shared/platform';
 import type { CoworkMessage, CoworkSession } from '../coworkStore';
 import { t } from '../i18n';
 import type { CoworkLocalMediaAttachment, CoworkRuntime } from '../libs/agentEngine/types';
+import { buildChannelDisplayName } from '../libs/openclawChannelSessionSync';
 import { isRetainedImPlatform } from './dshChannelsBridge';
-import type { FeishuTopicSessionRoute } from './feishuTopicSessionMapping';
+import type { FeishuGroupSessionRoute } from './feishuGroupSessionMapping';
+import { beginFeishuReply } from './feishuReplyProgress';
 import { ImApprovalRelay } from './imApprovalRelay';
 import { stripThinkingBlocks } from './imReplyGuard';
+import { saveInboundFile } from './inboundFile';
 import type { DirectSessionRoute } from './legacyDirectSessionMapping';
 import { findLegacyPopoMapping } from './popoSessionMapping';
-import type { IMSessionMapping, Platform } from './types';
+import type { IMSessionMapping, IMSettings, Platform } from './types';
 
 export const DshImAttachmentKind = {
   Voice: 'voice',
   Image: 'image',
+  File: 'file',
 } as const;
 export type DshImAttachmentKind =
   typeof DshImAttachmentKind[keyof typeof DshImAttachmentKind];
@@ -49,7 +55,14 @@ export interface DshImImageAttachment {
   name?: string;
 }
 
-export type DshImInboundAttachment = DshImVoiceAttachment | DshImImageAttachment;
+interface DshImFileAttachment {
+  kind: typeof DshImAttachmentKind.File;
+  name: string;
+  mimeType: string;
+  dataBase64?: string;
+}
+
+export type DshImInboundAttachment = DshImVoiceAttachment | DshImImageAttachment | DshImFileAttachment;
 
 export interface DshImInboundEvent {
   platform: string;
@@ -68,6 +81,7 @@ export interface DshImInboundEvent {
 
 export interface DshImInboundCoworkStorePort {
   getSession(id: string): CoworkSession | null;
+  updateSession(id: string, updates: { title: string }, options: { touchUpdatedAt: boolean }): void;
   createSession(
     title: string,
     cwd: string,
@@ -79,8 +93,14 @@ export interface DshImInboundCoworkStorePort {
 }
 
 export interface DshImInboundIMStorePort {
+  resolveQQGroupPeer(botPlatform: Platform, groupPeer: string, unionId?: string): string;
+  canReuseQQGroupSession(botPlatform: Platform, groupPeer: string, sessionId: string): boolean;
+  findSharedGroupMapping(
+    platform: Platform, groupId: string, chatId: string, agentId: string, groupTitle: string, botPlatform?: Platform,
+  ): IMSessionMapping | null;
+  recordGroupSessionRoute(groupId: string, botPlatform: Platform, taskId: string, agentId: string): void;
   findLegacyDirectSessionMapping(route: DirectSessionRoute): IMSessionMapping | null;
-  findLegacyFeishuTopicSessionMapping(route: FeishuTopicSessionRoute): IMSessionMapping | null;
+  findLegacyFeishuGroupSessionMapping(route: FeishuGroupSessionRoute): IMSessionMapping | null;
   getConversationReplyRoute(platform: Platform, imConversationId: string): { to: string } | null;
   setConversationReplyRoute(platform: Platform, imConversationId: string, route: {
     channel: string;
@@ -88,6 +108,7 @@ export interface DshImInboundIMStorePort {
     accountId?: string;
   }): void;
   getPopoInstances?(): Array<{ instanceId: string }>;
+  getIMSettings?(): Pick<IMSettings, 'platformAgentBindings'>;
   getSessionMapping(
     imConversationId: string,
     platform: Platform,
@@ -126,8 +147,9 @@ export interface DshImInboundHandlerDeps {
     text: string;
     replyContext?: Record<string, unknown>;
   }) => Promise<unknown>;
+  feishuFeedback?: (request: FeishuFeedbackRequest) => Promise<FeishuFeedbackState>;
   getDefaultCwd: (agentId?: string) => string;
-  getWeixinOwnerUserId?: () => string | undefined;
+  getWeixinOwnerUserId?: (instanceId: string) => string | undefined;
   notifySessionsChanged?: (sessionId: string) => void;
   transcribeVoice?: (attachment: {
     dataBase64: string;
@@ -189,7 +211,7 @@ function getPlatformTitlePrefix(platform: RetainedImPlatformType): string {
 }
 
 function buildMappingPlatform(platform: RetainedImPlatformType, instanceId: string): Platform {
-  if (platform === RetainedImPlatform.Weixin || !instanceId || instanceId === 'default') {
+  if (!instanceId || instanceId === 'default') {
     return platform as Platform;
   }
   return `${platform}:${instanceId}` as Platform;
@@ -205,6 +227,26 @@ function readFeishuThread(event: DshImInboundEvent) {
   const replyToMessageId = rootMessageId
     || (typeof context.replyToMessageId === 'string' ? context.replyToMessageId.trim() : '');
   return { threadId, rootMessageId, replyToMessageId };
+}
+
+function groupConversationId(event: DshImInboundEvent): string | null {
+  if (event.chatType !== ImPeerKind.Group) return null;
+  const kind = event.platform.trim().toLowerCase() === RetainedImPlatform.Discord ? ImPeerKind.Channel : ImPeerKind.Group;
+  return `${kind}:${event.chatId.trim()}`;
+}
+
+function inboundBot(event: DshImInboundEvent): string {
+  return event.instanceId?.trim() || 'default';
+}
+
+function sharedGroupId(event: DshImInboundEvent, groupId: string | null, threaded: boolean): string | null {
+  if (threaded || (event.platform === RetainedImPlatform.DingTalk && event.replyContext?.useGroupSession === false)) return null;
+  return groupId;
+}
+
+function sameGroupTurn(first: DshImInboundEvent, next: DshImInboundEvent): boolean {
+  return first === next || Boolean(first.senderId && first.senderId === next.senderId
+    && inboundBot(first) === inboundBot(next));
 }
 
 function extractTurnReplyText(
@@ -243,6 +285,14 @@ function parseAttachments(raw: unknown): DshImInboundAttachment[] {
         ...(typeof rec.sampleRate === 'number' && Number.isFinite(rec.sampleRate) ? { sampleRate: rec.sampleRate } : {}),
         ...(typeof rec.playtimeMs === 'number' && Number.isFinite(rec.playtimeMs) ? { playtimeMs: rec.playtimeMs } : {}),
         ...(error ? { error } : {}),
+      });
+    } else if (rec.kind === DshImAttachmentKind.File) {
+      const data = typeof rec.dataBase64 === 'string' && !rec.error ? rec.dataBase64 : undefined;
+      parsed.push({
+        kind: DshImAttachmentKind.File,
+        name: typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : 'attachment',
+        mimeType: typeof rec.mimeType === 'string' ? rec.mimeType : 'application/octet-stream',
+        dataBase64: data,
       });
     } else if (rec.kind === DshImAttachmentKind.Image) {
       const mimeType = typeof rec.mimeType === 'string' ? rec.mimeType.trim() : '';
@@ -321,7 +371,7 @@ export class DshImInboundHandler {
 
   enqueue(event: DshImInboundEvent): Promise<void> {
     const platform = event.platform.trim().toLowerCase();
-    const instanceId = event.instanceId?.trim() || 'default';
+    const instanceId = inboundBot(event);
     const agentId = event.agentId?.trim() || 'main';
 
     if (event.messageId) {
@@ -338,24 +388,28 @@ export class DshImInboundHandler {
     }
 
     const thread = readFeishuThread(event);
+    const groupId = groupConversationId(event);
+    const unionId = event.replyContext?.unionGroupOpenId;
+    const queueGroupId = platform === RetainedImPlatform.QQ && groupId
+      ? this.deps.imStore.resolveQQGroupPeer(buildMappingPlatform(platform, instanceId), groupId,
+          typeof unionId === 'string' ? unionId.trim() : undefined)
+      : groupId;
     const conversationId = thread
       ? buildFeishuTopicConversationId(event.chatId, thread.rootMessageId || thread.threadId)
-      : event.chatId;
-    const queueKey = `${platform}:${instanceId}:${conversationId}:${agentId}`;
+      : queueGroupId ?? event.chatId.trim();
+    const queueKey = JSON.stringify([platform, sharedGroupId(event, groupId, !!thread) ? null : instanceId, conversationId, agentId]);
 
     // If an approval request is currently awaiting confirmation for this IM
     // conversation, intercept the reply instead of interrupting the active turn.
-    if (this.approvalRelay?.hasPendingApproval(queueKey)) {
+    const activeRun = this.conversations.get(queueKey)?.activeRun;
+    if (activeRun && inboundBot(activeRun.events[0]) === instanceId && this.approvalRelay?.hasPendingApproval(queueKey)) {
       return this.approvalRelay.tryHandleInboundReply(queueKey, {
         text: event.text,
         senderId: event.senderId,
         chatType: event.chatType,
         replyContext: event.replyContext,
         onReplyContextUpdated: (updated) => {
-          const activeState = this.conversations.get(queueKey);
-          if (activeState?.activeRun) {
-            activeState.activeRun.latestReplyContext = updated;
-          }
+          activeRun.latestReplyContext = updated;
         },
       }).then((result) => {
         if (result.handled) {
@@ -396,10 +450,13 @@ export class DshImInboundHandler {
       state.firstPendingAt = Date.now();
     }
 
-    if (state.activeRun) {
+    const activeRun = state.activeRun;
+    if (activeRun) {
       // Interrupt the in-flight turn immediately so rapid multi-image bursts or
       // follow-up corrections don't wait for the stale reply to finish.
-      if (options.interruptActiveRun && !state.activeRun.interrupted) {
+      const canInterrupt = event.chatType !== ImPeerKind.Group
+        || state.pendingEvents.every(pending => sameGroupTurn(activeRun.events[0], pending));
+      if (canInterrupt && options.interruptActiveRun && !state.activeRun.interrupted) {
         state.activeRun.interrupted = true;
         if (state.activeRun.sessionId) {
           console.log(
@@ -469,7 +526,12 @@ export class DshImInboundHandler {
       state.debounceTimer = null;
     }
 
-    const batch = state.pendingEvents.splice(0);
+    // Each turn has one requester, addressed bot and reply context.
+    const first = state.pendingEvents[0];
+    const nextTurn = first.chatType === ImPeerKind.Group
+      ? state.pendingEvents.findIndex(event => !sameGroupTurn(first, event))
+      : -1;
+    const batch = state.pendingEvents.splice(0, nextTurn < 0 ? state.pendingEvents.length : nextTurn);
     state.firstPendingAt = null;
     const run: ActiveImRun = {
       sessionId: null,
@@ -531,7 +593,7 @@ export class DshImInboundHandler {
     const platform = latestEvent.platform.trim().toLowerCase();
     if (!isRetainedImPlatform(platform)) return;
 
-    const instanceId = latestEvent.instanceId?.trim() || 'default';
+    const instanceId = inboundBot(latestEvent);
     const agentId = latestEvent.agentId?.trim() || 'main';
     const chatId = latestEvent.chatId.trim();
     if (!chatId) return;
@@ -543,6 +605,9 @@ export class DshImInboundHandler {
 
     const textParts: string[] = [];
     const imageAttachments: CoworkImageAttachmentPayload[] = [];
+    const files: CoworkLocalMediaAttachment[] = [];
+    const fileErrors: string[] = [];
+    const resolvedCwd = eventCwd || this.deps.getDefaultCwd(agentId);
     let lastVoiceErrorKind: 'download' | 'transcribe' | null = null;
 
     for (const event of batch) {
@@ -592,10 +657,23 @@ export class DshImInboundHandler {
       }
 
       if (eventText) {
-        textParts.push(eventText);
+        const speaker = event.chatType === ImPeerKind.Group ? event.senderName || event.senderId : undefined;
+        textParts.push(speaker ? `[${speaker}] ${eventText}` : eventText);
       }
 
       for (const att of event.attachments ?? []) {
+        if (att.kind === DshImAttachmentKind.File) {
+          if (att.dataBase64 !== undefined) {
+            try {
+              const localPath = await saveInboundFile(resolvedCwd, att.name, att.dataBase64);
+              files.push({ localPath, mimeType: att.mimeType, name: att.name });
+              continue;
+            } catch (error) {
+              console.warn('[DshImInbound] Unable to persist inbound file', error);
+            }
+          }
+          fileErrors.push(att.name);
+        }
         if (att.kind === DshImAttachmentKind.Image && att.dataBase64) {
           imageAttachments.push({
             name: att.name || `${platform}-image-${imageAttachments.length + 1}.jpg`,
@@ -609,7 +687,13 @@ export class DshImInboundHandler {
 
     if (run.interrupted) return;
 
-    const userDisplayText = textParts.join('\n').trim();
+    if (fileErrors.length) {
+      await this.sendReplySafe(platform, instanceId, chatId, t('imFileDownloadFailed', { names: fileErrors.join(', ') }), latestReplyContext);
+    }
+    // Use the desktop composer's attachment lines so the model can read the files
+    // and the conversation renders them as clickable attachments.
+    const fileLines = files.map(file => t('imInputFile', { path: file.localPath }));
+    const userDisplayText = [...textParts, ...fileLines].join('\n').trim();
     if (!userDisplayText && imageAttachments.length === 0) {
       if (lastVoiceErrorKind === 'download') {
         await this.sendReplySafe(
@@ -634,15 +718,24 @@ export class DshImInboundHandler {
     const modelPrompt = userDisplayText || t('imImageDefaultPrompt');
 
     const mappingPlatform = buildMappingPlatform(platform, instanceId);
-    const resolvedCwd = eventCwd || this.deps.getDefaultCwd(agentId);
 
     const topic = readFeishuThread(latestEvent);
-    const conversationId = topic ? buildFeishuTopicConversationId(chatId, topic.threadId) : chatId;
+    const groupId = groupConversationId(latestEvent);
+    const telegramTopic = groupId && platform === RetainedImPlatform.Telegram ? parseTelegramGroupTopic(chatId) : null;
+    const titlePeer = telegramTopic ? `${ImPeerKind.Group}:${telegramTopic.chatId}` : groupId;
+    const titleThreadId = telegramTopic?.threadId ?? topic?.threadId;
+    const prefix = getPlatformTitlePrefix(platform);
+    const groupTitle = titlePeer ? `[${prefix}] ${buildChannelDisplayName(titlePeer)}${titleThreadId ? ` · ${titleThreadId}` : ''}` : null;
+    const ordinaryGroup = sharedGroupId(latestEvent, groupId, !!topic);
+    // Weixin's single-account routes use the native user ID. Multi-bot routes
+    // use the peer kind so a new DM can never be adopted as an untyped group.
+    const directId = !groupId && platform !== RetainedImPlatform.Weixin ? `${ImPeerKind.Direct}:${chatId}` : null;
+    const conversationId = topic ? buildFeishuTopicConversationId(chatId, topic.threadId) : ordinaryGroup ?? directId ?? chatId;
     const topicAlias = topic?.rootMessageId && topic.rootMessageId !== topic.threadId
       ? buildFeishuTopicConversationId(chatId, topic.rootMessageId)
       : null;
-    const legacyTopic = topic ? this.deps.imStore.findLegacyFeishuTopicSessionMapping({
-      instanceId, agentId, chatId, conversationIds: topicAlias ? [conversationId, topicAlias] : [conversationId],
+    const legacyFeishuGroup = groupId && platform === RetainedImPlatform.Feishu ? this.deps.imStore.findLegacyFeishuGroupSessionMapping({
+      instanceId, agentId, chatId, conversationIds: topicAlias ? [conversationId, topicAlias] : [topic ? conversationId : groupId],
     }) : null;
 
     // Prefer the verified original even if an earlier DSH build already split
@@ -652,40 +745,46 @@ export class DshImInboundHandler {
           platform, instanceId, agentId, chatId, senderId: latestEvent.senderId,
         })
       : null;
-    const existingMapping = legacyTopic ?? legacyDirect
+    const legacyPopo = platform === RetainedImPlatform.Popo
+      ? findLegacyPopoMapping(this.deps.imStore, instanceId, latestEvent.chatType ?? ImPeerKind.Direct, chatId, agentId)
+      : null;
+    const sharedGroup = ordinaryGroup && groupTitle
+      ? this.deps.imStore.findSharedGroupMapping(platform, ordinaryGroup, chatId, agentId, groupTitle, mappingPlatform)
+      : null;
+    const existingMapping = sharedGroup ?? legacyFeishuGroup ?? legacyDirect ?? (groupId ? legacyPopo : null)
       ?? this.deps.imStore.getSessionMapping(conversationId, mappingPlatform, agentId)
+      ?? (ordinaryGroup || directId ? this.deps.imStore.getSessionMapping(chatId, mappingPlatform, agentId) : null)
       ?? (topicAlias ? this.deps.imStore.getSessionMapping(topicAlias, mappingPlatform, agentId) : null)
-      ?? (platform === RetainedImPlatform.Popo
-        ? findLegacyPopoMapping(this.deps.imStore, instanceId, latestEvent.chatType ?? 'direct', chatId, agentId)
-        : null);
+      ?? legacyPopo;
     const storedChatId = existingMapping?.imConversationId ?? conversationId;
     const storedPlatform = existingMapping?.platform ?? mappingPlatform;
-    let session = existingMapping
+    const differentQQGroup = existingMapping && groupId && platform === RetainedImPlatform.QQ
+      && !this.deps.imStore.canReuseQQGroupSession(mappingPlatform, groupId, existingMapping.coworkSessionId);
+    let session = existingMapping && !differentQQGroup
       ? this.deps.coworkStore.getSession(existingMapping.coworkSessionId)
       : null;
     const isExistingSession = Boolean(session);
 
     if (!session) {
-      const prefix = getPlatformTitlePrefix(platform);
       const label = platform === RetainedImPlatform.Weixin
         ? buildWeixinSessionLabel({
             chatId,
             senderId: latestEvent.senderId,
             senderName,
-            ownerUserId: this.deps.getWeixinOwnerUserId?.(),
+            ownerUserId: this.deps.getWeixinOwnerUserId?.(instanceId),
             ownerLabel: t('imWeixinOwnerSessionTitle'),
             contactLabelPrefix: t('imWeixinContactSessionPrefix'),
           })
         : (senderName || chatId).slice(0, 32);
       session = this.deps.coworkStore.createSession(
-        `[${prefix}] ${label}${topic ? ` · ${topic.threadId}` : ''}`,
+        groupTitle ?? `[${prefix}] ${label}`,
         resolvedCwd,
         '',
         'auto',
         undefined,
         agentId,
       );
-      if (existingMapping) {
+      if (existingMapping && !ordinaryGroup) {
         this.deps.imStore.updateSessionMappingTarget(
           storedChatId,
           storedPlatform,
@@ -694,13 +793,22 @@ export class DshImInboundHandler {
           undefined,
           existingMapping.agentId,
         );
-      } else {
+      } else if (!ordinaryGroup) {
         this.deps.imStore.createSessionMapping(conversationId, mappingPlatform, session.id, agentId);
       }
-      this.deps.notifySessionsChanged?.(session.id);
     } else {
-      this.deps.imStore.updateSessionLastActive(storedChatId, storedPlatform, agentId);
+      if (!ordinaryGroup) {
+        this.deps.imStore.updateSessionLastActive(storedChatId, storedPlatform, agentId);
+      }
+      // Only replace the previous generated title when this inbound event proves its value.
+      if (groupTitle && !topic && storedChatId === chatId && session.title === `[${prefix}] ${(senderName || chatId).slice(0, 32)}`) {
+        this.deps.coworkStore.updateSession(session.id, { title: groupTitle }, { touchUpdatedAt: false });
+      }
     }
+
+    // Keep a deliverable route for each bot without moving its historical raw mapping.
+    if (ordinaryGroup) this.deps.imStore.recordGroupSessionRoute(ordinaryGroup, mappingPlatform, session.id, agentId);
+    if (!isExistingSession) this.deps.notifySessionsChanged?.(session.id);
 
     if (topic) {
       const previous = topic.threadId === topic.rootMessageId
@@ -733,7 +841,7 @@ export class DshImInboundHandler {
 
     const beforeMessageIds = new Set((session.messages ?? []).map((m) => m.id));
 
-    const localMediaAttachments: CoworkLocalMediaAttachment[] = [];
+    const localMediaAttachments: CoworkLocalMediaAttachment[] = [...files];
     const resolvedImageAttachments: CoworkImageAttachmentPayload[] = imageAttachments.map((att) => {
       const localPath = this.deps.persistInboundImage?.(sessionId, att) ?? att.localPath;
       if (localPath) {
@@ -768,6 +876,9 @@ export class DshImInboundHandler {
       requesterSenderId: latestEvent.senderId,
       replyContext: run.latestReplyContext,
     });
+    const progress = platform === RetainedImPlatform.Feishu && this.deps.feishuFeedback && latestReplyContext?.replyToMessageId
+      ? beginFeishuReply(this.deps.runtime, sessionId, { instanceId, chatId, replyContext: latestReplyContext }, this.deps.feishuFeedback)
+      : undefined;
     let outcome: { kind: 'complete' } | { kind: 'stopped' } | { kind: 'error'; error: string };
     try {
       outcome = await this.runTurnAndAwaitOutcome(sessionId, modelPrompt, {
@@ -778,6 +889,9 @@ export class DshImInboundHandler {
         ...(localMediaAttachments.length > 0 ? { localMediaAttachments } : {}),
         ...(userMessageContent !== undefined ? { userMessageContent } : {}),
       });
+    } catch (error) {
+      await progress?.finish('');
+      throw error;
     } finally {
       this.approvalRelay?.unregisterActiveRoute(sessionId);
     }
@@ -787,6 +901,7 @@ export class DshImInboundHandler {
     const effectiveReplyContext = run.latestReplyContext ?? latestReplyContext;
 
     if (run.interrupted || outcome.kind === 'stopped') {
+      await progress?.finish('');
       console.log(
         `[DshImInbound] Suppressed reply for interrupted turn ${platform}:${instanceId} chat=${chatId} session=${sessionId}`,
       );
@@ -798,12 +913,14 @@ export class DshImInboundHandler {
         `[DshImInbound] Turn failed for ${platform}:${instanceId} chat=${chatId} session=${sessionId}: ${outcome.error}`,
       );
       const errorReply = `⚠️ ${outcome.error.slice(0, 300)}`;
-      await this.sendReplySafe(platform, instanceId, chatId, errorReply, effectiveReplyContext);
+      if (!await progress?.finish(errorReply)) await this.sendReplySafe(platform, instanceId, chatId, errorReply, effectiveReplyContext);
       return;
     }
 
     const updatedSession = this.deps.coworkStore.getSession(sessionId);
     const replyText = extractTurnReplyText(updatedSession?.messages ?? [], beforeMessageIds);
+    const updatedCard = await progress?.finish(replyText);
+    if (updatedCard) return;
     if (!replyText) {
       console.warn(
         `[DshImInbound] Turn completed with empty assistant reply for ${platform}:${instanceId} session=${sessionId}`,

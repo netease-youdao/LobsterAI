@@ -9,8 +9,9 @@ import {
   RETAINED_IM_PLATFORM_LIST,
   RetainedImPlatform,
 } from '../../shared/dshEngine/hostConstants';
+import type { FeishuFeedbackRequest, FeishuFeedbackState } from '../../shared/im/feishuReplyFeedback';
 import { parseFeishuReplyRoute } from '../../shared/im/feishuTopicRoute';
-import type { WeixinQrPollStatus } from '../../shared/im/weixin';
+import { legacyWeixinAccountId, type WeixinQrPollStatus } from '../../shared/im/weixin';
 import { PlatformRegistry } from '../../shared/platform';
 import type { DshHostManager } from '../libs/dsh/dshHostManager';
 import { defaultHttpRequester, type DshHttpRequester } from '../libs/dsh/dshTypertClient';
@@ -199,6 +200,8 @@ export class DshChannelsBridge {
     return this.callChannels(DshChannelsAction.Send, {
       ...params,
       platform: resolvedPlatform,
+      ...(resolvedPlatform === RetainedImPlatform.Weixin && params.instanceId
+        ? { instanceId: legacyWeixinAccountId(params.instanceId) } : {}),
       ...(route ? {
         chatId: route.chatId,
         replyContext: {
@@ -208,6 +211,10 @@ export class DshChannelsBridge {
         },
       } : {}),
     });
+  }
+
+  feishuReplyFeedback(request: FeishuFeedbackRequest): Promise<FeishuFeedbackState> {
+    return this.callChannels(DshChannelsAction.FeishuReplyFeedback, request);
   }
 
   async weixinQrStart(params?: {

@@ -48,10 +48,13 @@ import {
 import { McpAuthMode } from '../../shared/mcp/auth';
 import { normalizeMcpServerUrlInput } from '../../shared/mcp/url';
 import {
+  ExperimentalDshCleanupSkipReason,
+  LEGACY_EXPERIMENTAL_DSH_CONFIG_KV_KEY,
   MIGRATION_V2_COMPLETED_KV_KEY,
   MIGRATION_V2_CRON_BACKFILL_KV_KEY,
   MIGRATION_V2_DREAM_DIARY_BACKFILL_KV_KEY,
   MIGRATION_V2_DREAMING_PROMOTIONS_CLEANED_KV_KEY,
+  MIGRATION_V2_EXPERIMENTAL_DSH_CLEANUP_KV_KEY,
   MIGRATION_V2_MCP_OAUTH_BACKFILL_KV_KEY,
   MIGRATION_V2_PERMISSION_PRESET_BACKFILL_KV_KEY,
   MIGRATION_V2_REPORT_KV_KEY,
@@ -63,6 +66,7 @@ import {
   type MigrationV2Report,
   MigrationV2Status,
 } from '../../shared/migration/constants';
+import { NeteaseMail } from '../../shared/neteaseMail/constants';
 import {
   XAI_AUTH_CREDENTIAL_TYPE,
   XAI_AUTH_PROVIDER,
@@ -93,7 +97,9 @@ import {
   LobsterScheduler,
 } from '../scheduledTask/lobsterScheduler';
 import { migrateLegacyConversationImages } from './legacyConversationImages';
+import { hasLocalExperimentalDshTraces } from './legacyExperimentalDshCleanup';
 import { legacyImBotIdentities, preserveLegacyImBotIdentities } from './legacyImBotIdentities';
+import { readLegacyNeteaseMailToken } from './legacyNeteaseMail';
 import { seedLegacySessionsToDsh } from './legacySessionSeeder';
 import { migrateLegacySubagentHistory } from './legacySubagentHistory';
 import {
@@ -103,7 +109,7 @@ import {
   type LegacyUserPluginRow,
   migrateLegacyTavilyPluginToMcp,
 } from './legacyTavilyMigration';
-import { migrateLegacyWeixinCredentials, WEIXIN_REAUTH_ITEM } from './legacyWeixinCredentials';
+import { migrateIndexedWeixinAccounts, migrateLegacyWeixinCredentials, WEIXIN_REAUTH_ITEM } from './legacyWeixinCredentials';
 import {
   collectDirectoryTarEntries,
   extractMatchingEntriesFromTarGz,
@@ -123,6 +129,7 @@ export interface RunLegacyOpenClawMigrationOptions {
   userDataDir: string;
   /** Absolute path to `lobsterai.sqlite`. */
   sqlitePath: string;
+  isPackaged?: boolean;
   /** Optional clock override for deterministic backup folder timestamps. */
   now?: () => Date;
   /**
@@ -1681,6 +1688,7 @@ export function migrateLegacyMcpOAuthTokens(params: {
   openclawStateDir: string;
   db: Database.Database;
   nowMs?: number;
+  isPackaged?: boolean;
 }): MigrateLegacyMcpOAuthTokensResult {
   const { openclawStateDir, db } = params;
   const nowMs = params.nowMs ?? Date.now();
@@ -1710,11 +1718,12 @@ export function migrateLegacyMcpOAuthTokens(params: {
     config_json?: string;
   }>;
 
-  const remoteMcpServers: Array<{ id: string; name: string; url?: string }> = [];
+  const remoteMcpServers: Array<{ id: string; name: string; url?: string; managedMail: boolean }> = [];
   for (const row of mcpRows) {
     const config = safeParseJsonObject(row.config_json);
     if (!config || !isLegacyOAuthMcpRow(config, row.transport_type)) continue;
     remoteMcpServers.push({
+      managedMail: config.registryId === NeteaseMail.RegistryId,
       id: row.id,
       name: (typeof row.name === 'string' && row.name.trim()) ? row.name.trim() : row.id,
       url: typeof config.url === 'string' && config.url.trim() ? config.url.trim() : undefined,
@@ -1735,30 +1744,22 @@ export function migrateLegacyMcpOAuthTokens(params: {
       continue;
     }
 
-    const matched = matchLegacyMcpOAuthStore({
-      serverName: server.name,
-      serverUrl: server.url,
-      entries: legacyEntries,
-      usedStoreKeys,
+    const matched = !server.managedMail && matchLegacyMcpOAuthStore({
+      serverName: server.name, serverUrl: server.url, entries: legacyEntries, usedStoreKeys,
     });
-
-    if (matched) {
-      usedStoreKeys.add(matched.storeKey);
-      const tokenRecord = extractUsableTokenRecordFromLegacyStore({
-        serverId: server.id,
-        serverUrl: server.url,
-        entry: matched,
-        nowMs,
-      });
-      if (tokenRecord) {
-        setKv(
-          db,
-          `${MCP_OAUTH_TOKEN_KV_PREFIX}${server.id}`,
-          encodeMigratedMcpOAuthToken(tokenRecord),
-        );
-        migratedServerIds.push(server.id);
-        continue;
-      }
+    if (matched) usedStoreKeys.add(matched.storeKey);
+    const tokenRecord = server.managedMail ? readLegacyNeteaseMailToken(openclawStateDir, server, openLegacyOpenClawDbReadOnly, params.isPackaged)
+      : matched ? extractUsableTokenRecordFromLegacyStore({
+        serverId: server.id, serverUrl: server.url, entry: matched, nowMs,
+      }) : null;
+    if (tokenRecord) {
+      setKv(
+        db,
+        `${MCP_OAUTH_TOKEN_KV_PREFIX}${server.id}`,
+        encodeMigratedMcpOAuthToken(tokenRecord),
+      );
+      migratedServerIds.push(server.id);
+      continue;
     }
 
     reauthRequired.push({
@@ -1781,6 +1782,8 @@ function isMcpOAuthMigrationArchiveEntry(archivePath: string): boolean {
     normalized === 'openclaw-state/state/openclaw.sqlite'
     || normalized === 'openclaw-state/state/openclaw.sqlite-wal'
     || normalized === 'openclaw-state/state/openclaw.sqlite-shm'
+    || normalized === 'openclaw-state/netease-mail-authorization.json'
+    || /^openclaw-state\/agents\/main\/agent\/(?:openclaw-agent\.sqlite(?:-wal|-shm)?|auth-profiles\.json)$/.test(normalized)
     || normalized.startsWith('openclaw-state/mcp-oauth/')
   );
 }
@@ -1800,6 +1803,7 @@ export async function backfillLegacyMcpOAuthTokensFromBackup(options: {
   userDataDir: string;
   db: Database.Database;
   now?: () => Date;
+  isPackaged?: boolean;
 }): Promise<LegacyMcpOAuthBackfillResult> {
   const { userDataDir, db } = options;
   const now = options.now ?? (() => new Date());
@@ -1845,6 +1849,7 @@ export async function backfillLegacyMcpOAuthTokensFromBackup(options: {
       openclawStateDir: extractedStateDir,
       db,
       nowMs: now().getTime(),
+      isPackaged: options.isPackaged,
     });
 
     const rawReport = getKv(db, MIGRATION_V2_REPORT_KV_KEY);
@@ -3010,6 +3015,9 @@ export function getLegacyOpenClawDisposableCacheDirs(userDataDir: string): strin
     path.join(openclawStateDir, 'tmp'),
     path.join(openclawStateDir, 'worktrees'),
     path.join(userDataDir, 'dsh-runtime'), // Old experimental 160MB runtime cache
+    path.join(userDataDir, 'dsh-launcher'), // Old experimental top-level launcher (v2 uses dsh-profile/dsh-launcher)
+    path.join(userDataDir, 'dsh-observation'), // Old experimental telemetry observer plugin dir
+    path.join(userDataDir, 'Partitions', 'dsh'), // Old experimental persist:dsh partition (v2 uses persist:dsh-ecosystem)
   ];
 }
 
@@ -3104,6 +3112,7 @@ export function runLegacyOpenClawMigration(
             setKv(db, MIGRATION_V2_WEIXIN_CREDENTIALS_KEY, '1');
           })();
         }
+        migrateIndexedWeixinAccounts(db, openclawStateDir);
         migrateLegacyPermissionPresets(db);
       }
       migrateLegacyBrowserDisplayModeConfig(db);
@@ -3139,6 +3148,13 @@ export function runLegacyOpenClawMigration(
         MIGRATION_V2_MCP_OAUTH_BACKFILL_KV_KEY,
         JSON.stringify({ completedAt: migratedAt, skipped: 'freshInstall' }),
       );
+      if (!hasLocalExperimentalDshTraces(userDataDir, getKv(db, LEGACY_EXPERIMENTAL_DSH_CONFIG_KV_KEY) !== null)) {
+        setKv(
+          db,
+          MIGRATION_V2_EXPERIMENTAL_DSH_CLEANUP_KV_KEY,
+          JSON.stringify({ completedAt: migratedAt, skipped: ExperimentalDshCleanupSkipReason.FreshInstall }),
+        );
+      }
       return { status: MigrationV2Status.Skipped };
     }
 
@@ -3245,6 +3261,7 @@ export function runLegacyOpenClawMigration(
 
       const weixinReauth = migrateLegacyWeixinCredentials(db, openclawStateDir);
       if (weixinReauth) reauthRequired.push(weixinReauth);
+      migrateIndexedWeixinAccounts(db, openclawStateDir);
 
       // Relocate cached MCP packages out of `openclaw/mcp-packages` to
       // `<userData>/mcp-packages` and rewrite valid `mcp_launch_resolutions`
@@ -3277,6 +3294,7 @@ export function runLegacyOpenClawMigration(
         openclawStateDir,
         db,
         nowMs: now().getTime(),
+        isPackaged: options.isPackaged,
       });
       reauthRequired.push(...mcpOAuthReauthRequired);
 

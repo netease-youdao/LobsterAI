@@ -20,11 +20,19 @@ export const McpIpcChannel = {
 } as const;
 export type McpIpcChannel = typeof McpIpcChannel[keyof typeof McpIpcChannel];
 
+export const McpManagedProvider = { Qichacha: 'qichacha', NeteaseMail: 'netease-mail' } as const;
+export type McpManagedProvider = typeof McpManagedProvider[keyof typeof McpManagedProvider];
 export const McpManagedConnection = {
   Connecting: 'connecting',
   Connected: 'connected',
 } as const;
 export type McpManagedConnection = typeof McpManagedConnection[keyof typeof McpManagedConnection];
+
+export const McpMarketplaceSource = {
+  Remote: 'remote',
+  LocalFile: 'local-file',
+} as const;
+export type McpMarketplaceSource = typeof McpMarketplaceSource[keyof typeof McpMarketplaceSource];
 
 export const MCP_PACKAGES_DIR_NAME = 'mcp-packages';
 

@@ -8,6 +8,7 @@ import {
 } from '../../../scheduledTask/constants';
 import type {
   RunFilter,
+  ScheduledRunSessionRequest,
   ScheduledTask,
   ScheduledTaskDelivery,
   ScheduledTaskInput,
@@ -16,6 +17,7 @@ import type {
 import { AgentId } from '../../../shared/agent/constants';
 import { RetainedImPlatform } from '../../../shared/dshEngine/hostConstants';
 import { buildFeishuTopicConversationId, formatFeishuReplyRoute, parseFeishuReplyRoute } from '../../../shared/im/feishuTopicRoute';
+import { parseTelegramGroupTopic } from '../../../shared/im/telegramTopicRoute';
 import { sanitizeWeixinDeliveryError } from '../../../shared/im/weixin';
 import {
   imConversationDisplayName,
@@ -25,6 +27,7 @@ import {
   type Platform,
   PlatformRegistry,
 } from '../../../shared/platform';
+import { createAuthRequiredIpcError } from '../../libs/authAccessPolicy';
 import type { CronJobServiceFacade } from './cronJobServiceManager';
 import {
   dedupeConversationMappings,
@@ -70,6 +73,7 @@ function normalizeImAnnounceDeliveryTo(
     if (route) return formatFeishuReplyRoute(route);
   }
   const parsed = parseImConversationId(rawTo);
+  if (platform === RetainedImPlatform.Telegram && parseTelegramGroupTopic(parsed.peerId)) return parsed.peerId;
   let candidate: string;
   if (
     parsed.peerKind === ImPeerKind.Direct ||
@@ -129,13 +133,14 @@ export interface ScheduledTaskHandlerDeps {
     ) => Promise<void>;
   } | null;
   getCoworkSessionTitle: (sessionId: string) => string | null;
-  getCoworkSession?: (sessionId: string) => unknown | null;
+  getCoworkSession?: (sessionId: string, runId?: string) => unknown | null;
   sendProactiveImMessage?: (params: {
     platform: string;
     instanceId?: string;
     chatId: string;
     text: string;
   }) => Promise<unknown>;
+  isAuthGateBlocked?: () => boolean;
 }
 
 function applyLocalAnnounceDeliveryNormalization(
@@ -268,6 +273,7 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
     getCoworkSessionTitle,
     getCoworkSession,
     sendProactiveImMessage,
+    isAuthGateBlocked,
   } = deps;
 
   const weixinReportDelivery = new WeixinReportDelivery({
@@ -287,6 +293,7 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
   });
 
   ipcMain.handle(ScheduledTaskIpc.ResendWeixinReport, async (_event, taskId: string, runId: string) => {
+    if (isAuthGateBlocked?.()) return createAuthRequiredIpcError();
     try {
       await weixinReportDelivery.resend(taskId, runId);
       return { success: true };
@@ -320,6 +327,7 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
   });
 
   ipcMain.handle(ScheduledTaskIpc.Create, async (_event, input: any) => {
+    if (isAuthGateBlocked?.()) return createAuthRequiredIpcError();
     try {
       const normalizedInput = input && typeof input === 'object' ? { ...input } : {};
       applyLocalAnnounceDeliveryNormalization(normalizedInput, { getIMGatewayManager });
@@ -334,6 +342,7 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
   });
 
   ipcMain.handle(ScheduledTaskIpc.Update, async (_event, id: string, input: any) => {
+    if (isAuthGateBlocked?.()) return createAuthRequiredIpcError();
     try {
       const normalizedInput = input && typeof input === 'object' ? { ...input } : {};
       applyLocalAnnounceDeliveryNormalization(normalizedInput, { getIMGatewayManager });
@@ -348,6 +357,7 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
   });
 
   ipcMain.handle(ScheduledTaskIpc.Delete, async (_event, id: string) => {
+    if (isAuthGateBlocked?.()) return createAuthRequiredIpcError();
     try {
       await getCronJobService().removeJob(id);
       return { success: true, result: true };
@@ -360,6 +370,7 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
   });
 
   ipcMain.handle(ScheduledTaskIpc.Toggle, async (_event, id: string, enabled: boolean) => {
+    if (isAuthGateBlocked?.()) return createAuthRequiredIpcError();
     try {
       const task = await getCronJobService().toggleJob(id, enabled);
       return { success: true, task };
@@ -372,6 +383,7 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
   });
 
   ipcMain.handle(ScheduledTaskIpc.RunManually, async (_event, id: string) => {
+    if (isAuthGateBlocked?.()) return createAuthRequiredIpcError();
     try {
       const existing = await getCronJobService().getJob(id);
       if (existing) {
@@ -445,11 +457,12 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
 
   ipcMain.handle(
     ScheduledTaskIpc.ResolveSession,
-    async (_event, input: string | { sessionId?: string | null; sessionKey?: string | null }) => {
+    async (_event, input: string | ScheduledRunSessionRequest) => {
       try {
         const sessionId = typeof input === 'string' ? input : (input.sessionId ?? input.sessionKey ?? null);
         if (!sessionId || !getCoworkSession) return { success: true, session: null };
-        const session = getCoworkSession(sessionId);
+        const runId = typeof input === 'object' && input.sessionId ? input.runId : undefined;
+        const session = getCoworkSession(sessionId, runId);
         return { success: true, session: session ?? null };
       } catch (error) {
         return {

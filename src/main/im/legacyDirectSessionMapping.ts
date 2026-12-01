@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3';
 
 import { AgentId } from '../../shared/agent/constants';
 import { RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
+import { DEFAULT_IM_INSTANCE_ID } from '../../shared/im/agentBinding';
 import { legacyWeixinAccountId } from '../../shared/im/weixin';
 import { ImPeerKind, PlatformRegistry } from '../../shared/platform';
 import {
@@ -27,6 +28,7 @@ export function resolveLegacyImAccountIds(db: Database.Database, platform: Legac
   const configured = currentImBotIdentities(db, platform);
   const legacy = legacyImBotIdentities(db);
   if (platform === RetainedImPlatform.Weixin) {
+    if (instanceId !== DEFAULT_IM_INSTANCE_ID) return [legacyWeixinAccountId(instanceId)];
     const [current] = configured;
     if (!current?.accountId) return [];
     const account = legacyWeixinAccountId(current.accountId);

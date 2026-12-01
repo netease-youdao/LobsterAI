@@ -10,9 +10,14 @@ import {
   MagnifyingGlassIcon,
   PresentationChartBarIcon,
   TableCellsIcon,
+  TrashIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import { BlankDocumentKind } from '@shared/artifactPreview/blankDocument';
+import {
+  CoworkSideChatStatus,
+  type CoworkSideChatSummary,
+} from '@shared/cowork/sideChat';
 import type { LocalArtifactItem } from '@shared/library/types';
 import type { LocalWebService } from '@shared/localWebServices/constants';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -28,7 +33,10 @@ import { i18nService } from '@/services/i18n';
 import type { Artifact } from '@/types/artifact';
 import { SubagentSessionStatus, type SubagentSessionSummary } from '@/types/cowork';
 
+import { getSideChatDisplayTitle } from '../cowork/sideChatHelpers';
+import ComposeIcon from '../icons/ComposeIcon';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
+import SideChatIcon from '../icons/SideChatIcon';
 import {
   ArtifactNewTabCardId,
   classifyOmniBarInput,
@@ -54,6 +62,7 @@ const LIBRARY_SEARCH_DEBOUNCE_MS = 160;
 const OMNI_RESULT_LIMIT = 5;
 const QUICK_SESSION_FILES_LIMIT = 4;
 const QUICK_LOCAL_SERVICES_LIMIT = 3;
+const QUICK_SIDE_CHATS_LIMIT = 5;
 
 const EMPTY_GIT_PROBE: ProbeGitWorkspaceResponse = {
   isGitRepository: false,
@@ -119,6 +128,7 @@ export interface ArtifactNewTabContentProps {
   workingDirectory?: string;
   artifacts: Artifact[];
   subagents: SubagentSessionSummary[];
+  sideChats?: CoworkSideChatSummary[];
   hasAgentBrowserActivity?: boolean;
   onSelectArtifact: (artifactId: string) => void;
   onOpenLocalFilePath: (filePath: string) => Promise<void> | void;
@@ -129,6 +139,10 @@ export interface ArtifactNewTabContentProps {
   onOpenAgentBrowser?: () => void;
   onOpenSubagents?: () => void;
   onOpenWorkspaceChanges?: () => Promise<void> | void;
+  onCreateSideChat?: () => void;
+  onOpenSideChat?: (sideChatId: string) => void;
+  onRenameSideChat?: (sideChatId: string, nextTitle: string) => Promise<boolean> | boolean;
+  onDeleteSideChat?: (sideChatId: string) => void;
 }
 
 const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
@@ -136,6 +150,7 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
   workingDirectory,
   artifacts,
   subagents,
+  sideChats = [],
   hasAgentBrowserActivity = false,
   onSelectArtifact,
   onOpenLocalFilePath,
@@ -146,6 +161,10 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
   onOpenAgentBrowser,
   onOpenSubagents,
   onOpenWorkspaceChanges,
+  onCreateSideChat,
+  onOpenSideChat,
+  onRenameSideChat,
+  onDeleteSideChat,
 }) => {
   const [query, setQuery] = useState('');
   const [isOmniFocused, setIsOmniFocused] = useState(false);
@@ -155,11 +174,18 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
   const [localServices, setLocalServices] = useState<LocalWebService[]>([]);
   const [showOverflowMenu, setShowOverflowMenu] = useState(false);
   const [busyCardId, setBusyCardId] = useState<ArtifactNewTabCardId | null>(null);
+  const [openSideChatMenuId, setOpenSideChatMenuId] = useState<string | null>(null);
+  const [renamingSideChatId, setRenamingSideChatId] = useState<string | null>(null);
+  const [sideChatTitleDraft, setSideChatTitleDraft] = useState('');
+  const [isSubmittingSideChatRename, setIsSubmittingSideChatRename] = useState(false);
 
   const omniContainerRef = useRef<HTMLDivElement>(null);
   const omniInputRef = useRef<HTMLInputElement>(null);
   const overflowMenuRef = useRef<HTMLDivElement>(null);
   const overflowButtonRef = useRef<HTMLButtonElement>(null);
+  const sideChatMenuRef = useRef<HTMLDivElement>(null);
+  const sideChatRenameInputRef = useRef<HTMLInputElement>(null);
+  const sideChatRenameSettledRef = useRef(false);
 
   const language = i18nService.getLanguage();
   const supportsWorkspaceChanges = Boolean(onOpenWorkspaceChanges);
@@ -169,6 +195,10 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
   const runningSubagentCount = useMemo(
     () => subagents.filter(item => item.status === SubagentSessionStatus.Running).length,
     [subagents],
+  );
+  const hasRunningSideChat = useMemo(
+    () => sideChats.some(item => item.status === CoworkSideChatStatus.Running),
+    [sideChats],
   );
 
   // Probe whether current session workspace is a Git repository for adaptive Work/Code cards.
@@ -285,9 +315,9 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
     setHighlightedIndex(0);
   }, [query, omniResults.length]);
 
-  // Close Omni-Bar dropdown and overflow menu on outside pointerdown or Escape.
+  // Close Omni-Bar dropdown, overflow menu, and recent side-chat menu on outside pointerdown or Escape.
   useEffect(() => {
-    if (!isOmniFocused && !showOverflowMenu) return undefined;
+    if (!isOmniFocused && !showOverflowMenu && !openSideChatMenuId) return undefined;
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (isOmniFocused && target && !omniContainerRef.current?.contains(target)) {
@@ -301,11 +331,19 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
       ) {
         setShowOverflowMenu(false);
       }
+      if (
+        openSideChatMenuId
+        && target
+        && !sideChatMenuRef.current?.contains(target)
+      ) {
+        setOpenSideChatMenuId(null);
+      }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         setShowOverflowMenu(false);
         setIsOmniFocused(false);
+        setOpenSideChatMenuId(null);
       }
     };
     document.addEventListener('pointerdown', handlePointerDown);
@@ -314,7 +352,46 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [isOmniFocused, showOverflowMenu]);
+  }, [isOmniFocused, openSideChatMenuId, showOverflowMenu]);
+
+  useEffect(() => {
+    if (!renamingSideChatId) return undefined;
+    sideChatRenameSettledRef.current = false;
+    const frame = window.requestAnimationFrame(() => {
+      sideChatRenameInputRef.current?.focus();
+      sideChatRenameInputRef.current?.select();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [renamingSideChatId]);
+
+  const startRecentSideChatRename = useCallback((sideChatId: string, currentTitle: string) => {
+    setOpenSideChatMenuId(null);
+    setSideChatTitleDraft(currentTitle);
+    setRenamingSideChatId(sideChatId);
+  }, []);
+
+  const cancelRecentSideChatRename = useCallback(() => {
+    if (sideChatRenameSettledRef.current || isSubmittingSideChatRename) return;
+    sideChatRenameSettledRef.current = true;
+    setRenamingSideChatId(null);
+  }, [isSubmittingSideChatRename]);
+
+  const commitRecentSideChatRename = useCallback(async (sideChatId: string, currentTitle: string) => {
+    if (sideChatRenameSettledRef.current || isSubmittingSideChatRename) return;
+    sideChatRenameSettledRef.current = true;
+    const trimmed = sideChatTitleDraft.trim();
+    if (!trimmed || trimmed === currentTitle || !onRenameSideChat) {
+      setRenamingSideChatId(null);
+      return;
+    }
+    setIsSubmittingSideChatRename(true);
+    try {
+      await onRenameSideChat(sideChatId, trimmed);
+    } finally {
+      setIsSubmittingSideChatRename(false);
+      setRenamingSideChatId(null);
+    }
+  }, [isSubmittingSideChatRename, onRenameSideChat, sideChatTitleDraft]);
 
   const executeOmniResult = useCallback((item: OmniResultItem) => {
     setIsOmniFocused(false);
@@ -419,6 +496,9 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
           setBusyCardId(null);
         }
         return;
+      case ArtifactNewTabCardId.SideChat:
+        onCreateSideChat?.();
+        return;
       case ArtifactNewTabCardId.Subagents:
         onOpenSubagents?.();
         return;
@@ -440,6 +520,7 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
     busyCardId,
     hasAgentBrowserActivity,
     onCreateBlankDocument,
+    onCreateSideChat,
     onOpenAgentBrowser,
     onOpenBrowserUrl,
     onOpenFileList,
@@ -449,14 +530,19 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
     workingDirectory,
   ]);
 
-  const primaryCards = useMemo(() => resolveNewTabPrimaryCards(mode), [mode]);
+  const includeSideChat = Boolean(onCreateSideChat);
+  const primaryCards = useMemo(
+    () => resolveNewTabPrimaryCards(mode, { includeSideChat }),
+    [includeSideChat, mode],
+  );
   const overflowItems = useMemo(
     () => resolveNewTabOverflowItems(mode, {
       isGitRepository: gitProbe.isGitRepository && supportsWorkspaceChanges,
       hasWorkingDirectory: Boolean(workingDirectory?.trim()),
       includeSubagents: Boolean(onOpenSubagents),
+      includeSideChat,
     }),
-    [gitProbe.isGitRepository, mode, onOpenSubagents, supportsWorkspaceChanges, workingDirectory],
+    [gitProbe.isGitRepository, includeSideChat, mode, onOpenSubagents, supportsWorkspaceChanges, workingDirectory],
   );
 
   const quickSessionFiles = useMemo(
@@ -524,6 +610,15 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
             </span>
           ) : undefined,
         };
+      case ArtifactNewTabCardId.SideChat:
+        return {
+          renderIcon: className => <SideChatIcon className={className} />,
+          iconColorClassName: 'text-violet-500 dark:text-violet-400',
+          label: t('coworkSideChatTitle'),
+          badge: hasRunningSideChat ? (
+            <span className="h-2 w-2 rounded-full bg-primary animate-pulse" aria-hidden="true" />
+          ) : undefined,
+        };
       case ArtifactNewTabCardId.Subagents:
         return {
           renderIcon: className => <SubagentMiniIcon className={className} />,
@@ -550,9 +645,14 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
     }
   };
 
+  const quickSideChats = useMemo(
+    () => sideChats.slice(0, QUICK_SIDE_CHATS_LIMIT),
+    [sideChats],
+  );
   const showOmniDropdown = isOmniFocused && omniResults.length > 0;
   const showRunningSubagents = runningSubagentCount > 0 && Boolean(onOpenSubagents);
-  const hasContextualItems = showRunningSubagents || localServices.length > 0 || quickSessionFiles.length > 0;
+  const showSideChatSection = quickSideChats.length > 0 && Boolean(onOpenSideChat);
+  const hasContextualItems = showSideChatSection || showRunningSubagents || localServices.length > 0 || quickSessionFiles.length > 0;
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-y-auto bg-background">
@@ -761,6 +861,146 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
         {/* Contextual Live Strip (shown only when relevant) */}
         {hasContextualItems && (
           <div className="mt-6 space-y-2">
+            {quickSideChats.length > 0 && onOpenSideChat && (
+              <div className="pt-1">
+                <div className="mb-1.5 flex items-center justify-between px-0.5">
+                  <span className="text-[11px] font-medium text-muted">
+                    {t('coworkSideChatRecentSection')}
+                  </span>
+                </div>
+                <div className="space-y-1">
+                  {quickSideChats.map(item => {
+                    const itemTitle = getSideChatDisplayTitle(item.id, sideChats, t('coworkSideChatTitle'));
+                    const isRenamingItem = renamingSideChatId === item.id;
+                    const isMenuOpen = openSideChatMenuId === item.id;
+                    const hasRowActions = Boolean(onRenameSideChat || onDeleteSideChat);
+
+                    if (isRenamingItem) {
+                      return (
+                        <div
+                          key={item.id}
+                          className="flex w-full items-center gap-2.5 rounded-xl border border-primary/60 bg-background px-2.5 py-1.5 ring-2 ring-primary/15"
+                        >
+                          <SideChatIcon className="h-4 w-4 shrink-0 text-violet-500 dark:text-violet-400" />
+                          <input
+                            ref={sideChatRenameInputRef}
+                            type="text"
+                            value={sideChatTitleDraft}
+                            disabled={isSubmittingSideChatRename}
+                            onChange={(event) => setSideChatTitleDraft(event.target.value)}
+                            onBlur={() => { void commitRecentSideChatRename(item.id, itemTitle); }}
+                            onKeyDown={(event) => {
+                              if (event.nativeEvent.isComposing) return;
+                              if (event.key === 'Enter') {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                void commitRecentSideChatRename(item.id, itemTitle);
+                              } else if (event.key === 'Escape') {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                cancelRecentSideChatRename();
+                              }
+                            }}
+                            aria-label={t('coworkSideChatRename')}
+                            data-recent-sidechat-rename-input={item.id}
+                            className="h-6 min-w-0 flex-1 bg-transparent text-[13px] font-medium text-foreground outline-none"
+                          />
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div
+                        key={item.id}
+                        data-recent-sidechat-item={item.id}
+                        className="group relative flex w-full items-center rounded-xl transition-colors hover:bg-surface-raised"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onOpenSideChat(item.id)}
+                          className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] text-foreground/90 hover:text-foreground"
+                        >
+                          <SideChatIcon className="h-4 w-4 shrink-0 text-violet-500 dark:text-violet-400" />
+                          <span className="min-w-0 flex-1 truncate">
+                            {itemTitle}
+                          </span>
+                          {item.status === CoworkSideChatStatus.Running && (
+                            <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-primary/10 px-1.5 py-0.5 text-[10.5px] font-medium text-primary">
+                              <span className="h-1.5 w-1.5 rounded-full bg-primary animate-pulse" aria-hidden="true" />
+                              {t('coworkSideChatRunningStatus')}
+                            </span>
+                          )}
+                        </button>
+                        {hasRowActions ? (
+                          <div ref={isMenuOpen ? sideChatMenuRef : undefined} className="relative mr-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                setOpenSideChatMenuId((current) => (current === item.id ? null : item.id));
+                              }}
+                              title={t('more')}
+                              aria-label={t('more')}
+                              aria-haspopup="menu"
+                              aria-expanded={isMenuOpen}
+                              data-recent-sidechat-more={item.id}
+                              className={`inline-flex h-6 w-6 items-center justify-center rounded-lg transition-all ${
+                                isMenuOpen
+                                  ? 'bg-background text-foreground opacity-100'
+                                  : 'text-muted opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-background hover:text-foreground'
+                              }`}
+                            >
+                              <EllipsisHorizontalIcon className="h-4 w-4" />
+                            </button>
+
+                            {isMenuOpen && (
+                              <div
+                                role="menu"
+                                className="popover-enter absolute right-0 top-7 z-30 min-w-40 overflow-hidden rounded-xl border border-border bg-surface p-1.5 shadow-popover"
+                              >
+                                {onRenameSideChat && (
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    data-recent-sidechat-menu-item="rename"
+                                    onClick={() => startRecentSideChatRename(item.id, itemTitle)}
+                                    className="flex w-full items-center gap-2.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-left text-[13px] leading-5 text-foreground transition-colors hover:bg-surface-raised"
+                                  >
+                                    <ComposeIcon className="h-[15px] w-[15px] shrink-0 text-foreground/75" />
+                                    <span>{t('coworkSideChatRename')}</span>
+                                  </button>
+                                )}
+                                {onRenameSideChat && onDeleteSideChat && (
+                                  <div className="my-1 border-t border-border/70" role="separator" />
+                                )}
+                                {onDeleteSideChat && (
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    data-recent-sidechat-menu-item="delete"
+                                    onClick={() => {
+                                      setOpenSideChatMenuId(null);
+                                      onDeleteSideChat(item.id);
+                                    }}
+                                    className="flex w-full items-center gap-2.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-left text-[13px] leading-5 text-destructive transition-colors hover:bg-destructive/10"
+                                  >
+                                    <TrashIcon className="h-[15px] w-[15px] shrink-0" strokeWidth={1.7} />
+                                    <span>{t('coworkSideChatDelete')}</span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <ChevronRightIcon className="mr-2.5 h-3.5 w-3.5 shrink-0 text-muted" />
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {showRunningSubagents && (
               <button
                 type="button"

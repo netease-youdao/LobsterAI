@@ -12,12 +12,14 @@ import * as https from 'https';
 import {
   DSH_OPS_ROUTE_PATH,
   DshOpsAction,
+  type DshPluginInstallPhase,
   type DshPluginUpdateStep,
 } from '../../../shared/dshEngine/hostConstants';
 
 export const DSH_REMOTE_MUX_PATH = '/api/remote.mux';
 export const DSH_REMOTE_EVENT_STREAM_ENDPOINT = '$events';
 export const DSH_REMOTE_EVENT_RESULT_ENDPOINT = '$events/result';
+export const DshSocketErrorCode = { ConnectionReset: 'ECONNRESET' } as const;
 const INITIAL_HANDSHAKE_TIMEOUT_MS = 90_000;
 const RECONNECT_HANDSHAKE_TIMEOUT_MS = 12_000;
 
@@ -268,6 +270,27 @@ export type DshSessionAddress =
   | { kind: 'session'; sessionId: string }
   | { kind: 'subagent'; parentSessionId: string; childSessionId: string; mode: 'one-shot' | 'continuable' | 'unknown' };
 
+export const DshSessionControlFrameType = {
+  Baseline: 'baseline',
+  Projection: 'projection',
+} as const;
+export type DshSessionControlFrameType =
+  typeof DshSessionControlFrameType[keyof typeof DshSessionControlFrameType];
+
+export type DshSessionControlFrame =
+  | {
+    type: typeof DshSessionControlFrameType.Baseline;
+    value: {
+      projections: Record<string, { asOfSeq: number; values: Record<string, unknown> }>;
+    };
+  }
+  | {
+    type: typeof DshSessionControlFrameType.Projection;
+    sessionId: string;
+    seq: number;
+    changes: Array<{ key: string; val: unknown }>;
+  };
+
 export interface DshSessionFollowParams {
   address: DshSessionAddress;
   maxMessages?: number;
@@ -470,6 +493,28 @@ export interface DshPluginUpdateBundleOptions {
 export interface DshPluginUpdateProgress {
   readonly requestId: string;
   readonly step: DshPluginUpdateStep;
+}
+
+export interface DshPluginInstallAttempt {
+  readonly registry: string | null;
+  readonly index: number;
+  readonly total: number;
+}
+
+export interface DshPluginInstallProgress {
+  readonly requestId: string;
+  readonly phase: DshPluginInstallPhase;
+  readonly attempt?: DshPluginInstallAttempt;
+}
+
+export interface DshPluginInstallLogChunk {
+  readonly requestId?: string;
+  readonly jobId: string;
+  readonly argv: readonly string[];
+  readonly cwd: string;
+  readonly stream: 'stdout' | 'stderr';
+  readonly text: string;
+  readonly exitCode?: number | null;
 }
 
 export interface DshPluginUpdateResult {
@@ -816,8 +861,17 @@ export class DshTypertClient extends EventEmitter {
     return this.call('session/state', { request: { sessionId } });
   }
 
-  getSessionProjections(sessionId: string): Promise<Record<string, unknown> | null> {
-    return this.call('session/projections', { request: { sessionId } });
+  async getSessionProjections(sessionId: string, signal?: AbortSignal): Promise<Record<string, unknown> | null> {
+    const read = () => this.call<Record<string, unknown> | null>('session/projections', { request: { sessionId } }, signal);
+    try {
+      return await read();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | null)?.code !== DshSocketErrorCode.ConnectionReset
+        || this.disposed || signal?.aborted) throw error;
+      // The peer may reset this HTTP connection independently of the mux.
+      // Reading the same projection again cannot submit a second turn.
+      return read();
+    }
   }
 
   getSessionEvents(
@@ -837,6 +891,10 @@ export class DshTypertClient extends EventEmitter {
     signal?: AbortSignal,
   ): AsyncGenerator<TFrame, void, void> {
     return this.openStream<TFrame>('session/follow', { request: params }, signal);
+  }
+
+  observeSessionControl(signal?: AbortSignal): AsyncGenerator<DshSessionControlFrame, void, void> {
+    return this.openStream<DshSessionControlFrame>('session/control', {}, signal);
   }
 
   getModelCatalog(): Promise<{ groups: Array<{ id: string; name: string; models: Array<Record<string, unknown>> }> }> {

@@ -4,7 +4,7 @@ import {
   createTimeoutSignal,
   detectImageMime,
   fetchBinaryWithLimit,
-  isImageAttachment,
+  downloadFileAttachment,
 } from './media-utils.mjs';
 
 const API_TIMEOUT_MS = 15_000;
@@ -208,6 +208,14 @@ function extractPostContent(parsedContent) {
   return { text: textParts.join('\n').trim(), imageKeys };
 }
 
+function buildReplyCard(text) {
+  return {
+    schema: '2.0',
+    config: { wide_screen_mode: true, update_multi: true },
+    body: { elements: [{ tag: 'markdown', content: formatCardMarkdown(text) }] },
+  };
+}
+
 export class FeishuChannelDriver extends BaseChannelDriver {
   constructor(options) {
     super({ ...options, platform: 'feishu' });
@@ -353,7 +361,8 @@ export class FeishuChannelDriver extends BaseChannelDriver {
     if (sender.sender_type === 'bot' || sender.sender_type === 'app') return;
 
     const senderId = String(sender.sender_id?.open_id || sender.sender_id?.user_id || '').trim();
-    const chatId = String(message.chat_id || senderId).trim();
+    const isGroup = message.chat_type !== 'p2p';
+    const chatId = String(message.chat_id || (isGroup ? '' : senderId)).trim();
     const messageId = String(message.message_id || '').trim();
     if (!senderId || !chatId || !this.isSenderAllowed(senderId)) return;
 
@@ -433,20 +442,9 @@ export class FeishuChannelDriver extends BaseChannelDriver {
     } else if (msgType === 'file') {
       const fileKey = String(parsedContent.file_key || '').trim();
       const fileName = String(parsedContent.file_name || '').trim();
-      if (fileKey && messageId && isImageAttachment('', fileName)) {
-        try {
-          const { buffer, contentType } = await this.downloadMessageResource(messageId, fileKey, 'file', signal);
-          const { mimeType, ext } = detectImageMime(buffer, contentType);
-          attachments.push({
-            kind: 'image',
-            mimeType,
-            dataBase64: buffer.toString('base64'),
-            sizeBytes: buffer.byteLength,
-            name: fileName || `feishu-image-${messageId}.${ext}`,
-          });
-        } catch (err) {
-          console.warn('[FeishuChannelDriver] image file download failed:', err instanceof Error ? err.message : String(err));
-        }
+      if (fileKey && messageId) {
+        attachments.push(await downloadFileAttachment(fileName,
+          () => this.downloadMessageResource(messageId, fileKey, 'file', signal)));
       }
     }
 
@@ -507,27 +505,15 @@ export class FeishuChannelDriver extends BaseChannelDriver {
       } else if (parentType === 'file') {
         const fileKey = String(parentContent.file_key || '').trim();
         const fileName = String(parentContent.file_name || '').trim();
-        if (fileKey && isImageAttachment('', fileName)) {
-          try {
-            const { buffer, contentType } = await this.downloadMessageResource(parentId, fileKey, 'file', signal);
-            const { mimeType, ext } = detectImageMime(buffer, contentType);
-            attachments.push({
-              kind: 'image',
-              mimeType,
-              dataBase64: buffer.toString('base64'),
-              sizeBytes: buffer.byteLength,
-              name: fileName || `feishu-image-${parentId}.${ext}`,
-            });
-          } catch (err) {
-            console.warn('[FeishuChannelDriver] quoted image file download failed:', err instanceof Error ? err.message : String(err));
-          }
+        if (fileKey) {
+          attachments.push(await downloadFileAttachment(fileName,
+            () => this.downloadMessageResource(parentId, fileKey, 'file', signal)));
         }
       }
     }
 
     if (!text && attachments.length === 0) return;
 
-    const isGroup = message.chat_type !== 'p2p';
     const rootMessageId = String(message.root_id || '').trim();
     // Topic-group reply events can omit thread_id. A quote in a regular
     // group can also have root_id, so verify the group mode before using it.
@@ -702,51 +688,90 @@ export class FeishuChannelDriver extends BaseChannelDriver {
     this.threadModes.clear();
   }
 
-  async sendMessage({ chatId, text, replyContext }) {
+  useStreamingCard(replyContext) {
+    const configured = this.config.replyMode;
+    const mode = typeof configured === 'string' ? configured
+      : configured?.[replyContext?.isGroup ? 'group' : 'direct'] ?? configured?.default ?? 'auto';
+    return replyContext?.replyToMessageId && this.config.streaming === true
+      && (mode === 'streaming' || (mode === 'auto' && replyContext.isGroup === false));
+  }
+
+  async callMessageApi(path, method, body) {
     const token = await this.getTenantAccessToken();
+    const res = await fetch(this.baseUrl + '/open-apis/im/v1/messages' + path, {
+      method,
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
+    });
+    const data = await res.json();
+    if (!res.ok || data.code !== 0) {
+      const error = new Error('Feishu message API failed: ' + (data.msg || res.status));
+      error.code = data.code;
+      throw error;
+    }
+    return data.data;
+  }
+
+  async postMessage(chatId, replyContext, msgType, content) {
     const recipient = String(chatId).trim().replace(/^(?:[^:]+:)?direct:/i, '').replace(/^user:(?=ou_)/i, '');
     const receiveIdType = String(replyContext?.receiveIdType || (recipient.startsWith('ou_') ? 'open_id' : 'chat_id'));
     const useReply = typeof replyContext?.replyInThread === 'boolean';
     const replyTo = String(replyContext?.replyToMessageId || '').trim();
     if (useReply && !replyTo) throw new Error('Feishu reply target is missing its message ID');
-    const messagesUrl = `${this.baseUrl}/open-apis/im/v1/messages`;
-    const url = useReply
-      ? `${messagesUrl}/${encodeURIComponent(replyTo)}/reply`
-      : `${messagesUrl}?receive_id_type=${encodeURIComponent(receiveIdType)}`;
-    const send = async (msgType, content) => {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${token}`,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({
-          ...(useReply ? { reply_in_thread: replyContext.replyInThread } : { receive_id: recipient }),
-          msg_type: msgType,
-          content: JSON.stringify(content),
-        }),
-      });
-      return { res, data: await res.json() };
-    };
-    const markdown = String(text || '');
-    const mode = this.config.replyMode ?? 'auto';
-    const useCard = replyContext?.replyToMessageId && this.config.streaming === true
-      && (mode === 'streaming' || (mode === 'auto' && replyContext.isGroup === false));
-    const post = { zh_cn: { content: [[{ tag: 'md', text: markdown }]] } };
-    let { res, data } = useCard
-      ? await send('interactive', {
-          schema: '2.0',
-          config: { wide_screen_mode: true },
-          body: { elements: [{ tag: 'markdown', content: formatCardMarkdown(markdown) }] },
-        })
-      : await send('post', post);
-    // A rejected card (e.g. too many tables) can still render as a native post.
-    if (useCard && data.code === 230099) ({ res, data } = await send('post', post));
-    if (!res.ok || data.code !== 0) {
-      throw new Error(`Feishu sendMessage failed: ${data.msg || res.status}`);
-    }
-    const messageId = String(data.data?.message_id ?? '').trim();
+    const path = useReply ? '/' + encodeURIComponent(replyTo) + '/reply'
+      : '?receive_id_type=' + encodeURIComponent(receiveIdType);
+    const data = await this.callMessageApi(path, 'POST', {
+      ...(useReply ? { reply_in_thread: replyContext.replyInThread } : { receive_id: recipient }),
+      msg_type: msgType, content: JSON.stringify(content),
+    });
+    const messageId = String(data?.message_id ?? '').trim();
     if (!messageId) throw new Error('Feishu sendMessage did not acknowledge a message ID');
     return { messageId };
+  }
+
+  async replyFeedback({ phase, chatId, replyContext, text, reactionId, cardMessageId }) {
+    const source = '/' + encodeURIComponent(replyContext.replyToMessageId);
+    const reactions = source + '/reactions';
+    const warn = error => console.warn('[FeishuChannelDriver] Reply feedback unavailable:', error.message);
+    if (phase === 'start') {
+      const [reaction, card] = await Promise.all([
+        this.callMessageApi(reactions, 'POST', { reaction_type: { emoji_type: 'Typing' } }).catch(warn),
+        this.useStreamingCard(replyContext)
+          ? this.postMessage(chatId, { ...replyContext, replyInThread: replyContext.replyInThread === true },
+            'interactive', buildReplyCard(text)).catch(warn)
+          : null,
+      ]);
+      return { reactionId: reaction?.reaction_id, cardMessageId: card?.messageId };
+    }
+    const removeTyping = phase === 'finish' && reactionId
+      ? this.callMessageApi(reactions + '/' + encodeURIComponent(reactionId), 'DELETE').catch(warn)
+      : null;
+    try {
+      if (cardMessageId) {
+        const path = '/' + encodeURIComponent(cardMessageId);
+        try {
+          await this.callMessageApi(path, 'PATCH', { content: JSON.stringify(buildReplyCard(text)) });
+        } catch (error) {
+          if (phase === 'finish') await this.callMessageApi(path, 'DELETE').catch(warn);
+          throw error;
+        }
+      }
+      return { cardMessageId };
+    } finally {
+      await removeTyping;
+    }
+  }
+
+  async sendMessage({ chatId, text, replyContext }) {
+    const markdown = String(text || '');
+    if (this.useStreamingCard(replyContext)) {
+      try {
+        return await this.postMessage(chatId, replyContext, 'interactive', buildReplyCard(markdown));
+      } catch (error) {
+        if (error.code !== 230099) throw error;
+      }
+    }
+    return this.postMessage(chatId, replyContext, 'post', { zh_cn: { content: [[{ tag: 'md', text: markdown }]] } });
   }
 }

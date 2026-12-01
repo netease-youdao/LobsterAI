@@ -37,6 +37,7 @@ import { partitionTurnMediaForDisplay } from '../artifacts/inlineVideoLayout';
 import AbnormalIcon from '../icons/AbnormalIcon';
 import ExclamationTriangleIcon from '../icons/ExclamationTriangleIcon';
 import InformationCircleIcon from '../icons/InformationCircleIcon';
+import NeteaseMailToolResult, { buildNeteaseMailPresentations } from '../mail/NeteaseMailToolResult';
 import MarkdownContent from '../MarkdownContent';
 import PurchaseOfferCountdown from '../PurchaseOfferCountdown';
 import { useLowCreditOfferExposure } from '../useLowCreditOfferExposure';
@@ -534,6 +535,8 @@ const AssistantTurnBlock: React.FC<{
   awaitingRunStart?: boolean;
   showCopyButtons?: boolean;
   enableMessageSpeech?: boolean;
+  /** Keep the reply meta row minimal (copy + speech + overflow popover for time/model/credits). */
+  compactMeta?: boolean;
   completedGoal?: CoworkGoal | null;
   hiddenSystemMessageId?: string | null;
   searchTargetMessageId?: string | null;
@@ -565,6 +568,7 @@ const AssistantTurnBlock: React.FC<{
   awaitingRunStart = false,
   showCopyButtons = true,
   enableMessageSpeech = false,
+  compactMeta = false,
   completedGoal,
   hiddenSystemMessageId,
   searchTargetMessageId,
@@ -593,16 +597,18 @@ const AssistantTurnBlock: React.FC<{
     () => consolidateMediaPolling(visibleAssistantItems, taskPresentations),
     [visibleAssistantItems, taskPresentations],
   );
+  const mailPresentations = useMemo(() => buildNeteaseMailPresentations(consolidatedItems), [consolidatedItems]);
   const toolGroupOverrides = useMemo(() => {
     const overrides = new Map<string, React.ReactNode>();
-    if (!renderToolGroupOverride) return overrides;
     for (const item of consolidatedItems) {
       if (item.type !== 'tool_group') continue;
-      const override = renderToolGroupOverride(item.group);
+      const mail = mailPresentations.get(item.group.toolUse.id);
+      const override = renderToolGroupOverride?.(item.group)
+        ?? (mail ? <NeteaseMailToolResult group={item.group} presentation={mail} /> : null);
       if (override) overrides.set(item.group.toolUse.id, override);
     }
     return overrides;
-  }, [consolidatedItems, renderToolGroupOverride]);
+  }, [consolidatedItems, renderToolGroupOverride, mailPresentations]);
   const videoPathArtifacts = useMemo(
     () => getVideoPathArtifacts(artifacts),
     [artifacts],
@@ -947,6 +953,7 @@ const AssistantTurnBlock: React.FC<{
           mapDisplayText={mapDisplayText}
           showCopyButton={showInlineMeta}
           enableMessageSpeech={enableMessageSpeech && showInlineMeta && planConfirmationMessageId !== item.message.id}
+          compactMeta={compactMeta}
           onFork={showInlineMeta ? onForkMessage : undefined}
           turnMetadata={showInlineMeta
             ? resolveTurnModelMetadata(
@@ -1135,6 +1142,10 @@ const AssistantTurnBlock: React.FC<{
                   )}
                 />
                 {isProcessExpanded && processChunks.map((chunk, index) => renderChunk(chunk, index))}
+                {/* Mail cards and quota notices remain visible when the process is folded. */}
+                {!isProcessExpanded && processChunks.map((chunk, index) => chunk.kind === 'item'
+                  && chunk.item.type === 'tool_group' && mailPresentations.has(chunk.item.group.toolUse.id)
+                  ? renderChunk(chunk, index) : null)}
                 {answerChunks.map((chunk, index) => renderChunk(chunk, answerStartIndex + index))}
               </>
             ) : (
@@ -1218,6 +1229,7 @@ const AssistantTurnBlock: React.FC<{
                 turnUsageSlot={deferredReplyMetaMessage.id === turnUsageReplyId ? turnUsageSlot : null}
                 onFork={onForkMessage}
                 enableMessageSpeech={enableMessageSpeech && planConfirmationMessageId !== deferredReplyMetaMessage.id}
+                compactMeta={compactMeta}
                 goalCompletionLabel={getGoalCompletionLabel(completedGoal)}
               />
             )}
@@ -1227,6 +1239,7 @@ const AssistantTurnBlock: React.FC<{
                 turnUsageSlot={trailingTurnUsageSlot}
                 mapDisplayText={mapDisplayText}
                 onForkMessage={onForkMessage}
+                compactMeta={compactMeta}
               />
             )}
           </div>

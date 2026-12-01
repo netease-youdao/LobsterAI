@@ -34,6 +34,7 @@ import {
   AgentId,
   AgentIpcChannel,
   AgentModelSelectionMode,
+  AgentSource,
 } from '../shared/agent/constants';
 import {
   LogReporterAction,
@@ -55,6 +56,9 @@ import { buildWorkspaceChangesArtifact } from '../shared/artifactPreview/workspa
 import type { AsrRealtimeSessionRequest, AsrRealtimeSessionResult } from '../shared/asr/constants';
 import { createAccountOwnerKey } from '../shared/auth/accountOwner';
 import {
+  AuthAccessPolicy,
+  type AuthAccessState,
+  AuthGateReason,
   AuthIpcChannel,
   type AuthLifecycleEvent,
   AuthLifecycleEventType,
@@ -87,6 +91,7 @@ import {
 import type { BrowserPasskeyRequest } from '../shared/browserWebAccess/passkeys';
 import { normalizeClientBannerPlacement } from '../shared/clientBanner/constants';
 import { ClipboardIpc } from '../shared/clipboard/constants';
+import { CleanupCapabilityKind } from '../shared/contextCleanup/constants';
 import {
   type CoworkBrowserAnnotationMessageBatch,
   normalizeBrowserAnnotationBatches,
@@ -140,6 +145,7 @@ import {
 } from '../shared/cowork/steer';
 import { stripNullChars } from '../shared/cowork/text';
 import type { DataMigrationLastRestoreResult } from '../shared/dataMigration/constants';
+import { DECISION_MODEL_CONFIG_STORE_KEY } from '../shared/decisionModel/constants';
 import { CompanionAnalyticsSource } from '../shared/desktopCompanion/analytics';
 import { getCompanionTaskPreview } from '../shared/desktopCompanion/results';
 import { DialogIpc } from '../shared/dialog/constants';
@@ -169,6 +175,8 @@ import {
   HtmlShareStatus,
   type HtmlShareStatus as HtmlShareStatusValue,
 } from '../shared/htmlShare/constants';
+import { DEFAULT_IM_INSTANCE_ID } from '../shared/im/agentBinding';
+import { legacyWeixinAccountId } from '../shared/im/weixin';
 import { imageEditMessageMetadata } from '../shared/imageEditing/messageSnapshot';
 import { ImageEditingIpc, type ImageEditRequest } from '../shared/imageEditing/types';
 import type {
@@ -195,7 +203,7 @@ import {
 import { LogIpc } from '../shared/logExport/constants';
 import { McpAuthMode } from '../shared/mcp/auth';
 import { ConfirmationBehavior, type MediaConfirmationCommand, MediaConfirmationGrant, MediaConfirmationKind, MediaConfirmationReason } from '../shared/media/confirmation';
-import { MEDIA_V2_TASKS_PATH, MediaDeliveryStatus, MediaProtocol, MediaTaskPhase, MediaTaskStatus, TERMINAL_MEDIA_TASK_STATUSES } from '../shared/media/constants';
+import { ImageProcessingOperation, MEDIA_V2_TASKS_PATH, MediaDeliveryStatus, MediaProtocol, MediaTaskPhase, MediaTaskStatus, TERMINAL_MEDIA_TASK_STATUSES } from '../shared/media/constants';
 import { type MediaPreference, MediaType } from '../shared/media/defaultPolicy';
 import { MediaDefaultsProtocol } from '../shared/media/defaultPolicy';
 import { mediaServerFailureFields } from '../shared/media/usage';
@@ -248,6 +256,7 @@ import {
 } from '../shared/shareDeployment/constants';
 import type { ShellOpenFailureReason as ShellOpenFailureReasonType } from '../shared/shell/constants';
 import { type ShellGetBrowserAppsInput, ShellIpc, ShellOpenFailureReason } from '../shared/shell/constants';
+import { CoreSkillId } from '../shared/skills/constants';
 import { isUrlOnDomain } from '../shared/url/hostname';
 import { AgentManager } from './agentManager';
 import { APP_NAME, APP_USER_MODEL_ID, DB_FILENAME } from './appConstants';
@@ -259,6 +268,8 @@ import { authQuotaGateStateFromQuota, AuthSubscriptionStatus, createDefaultAuthQ
 import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, setAutoLaunchEnabled } from './autoLaunchManager';
 import { BrowserCredentialApprovalService } from './browserCredentials/browserCredentialApprovalService';
 import { BrowserCredentialService } from './browserCredentials/browserCredentialService';
+import { CapabilityUsageStore } from './contextCleanup/capabilityUsageStore';
+import { ContextCleanupService } from './contextCleanup/contextCleanupService';
 import { readEnvironmentSnapshot } from './conversation/environmentSnapshot';
 import { MessageSpeechController } from './conversation/messageSpeechController';
 import { WorkspaceReviewSourceStore } from './conversation/reviewSource';
@@ -321,9 +332,12 @@ import {
   createRealtimeAsrSession,
   registerAsrIpcHandlers,
 } from './ipcHandlers/asr';
+import { registerAuthGateHandlers } from './ipcHandlers/authGate';
 import { registerBrowserCredentialHandlers } from './ipcHandlers/browserCredentials/handlers';
+import { registerContextCleanupHandlers } from './ipcHandlers/contextCleanup';
 import { registerCoworkMessageEditHandlers } from './ipcHandlers/coworkMessageEdit/handlers';
 import { registerCoworkPinnedHandlers } from './ipcHandlers/coworkPinned';
+import { registerCoworkSideChatHandlers, wireCoworkSideChatEvents } from './ipcHandlers/coworkSideChat';
 import { registerCoworkSubagentHandlers } from './ipcHandlers/coworkSubagent';
 import {
   createRestoreProgressWindowController,
@@ -383,8 +397,14 @@ import { AppUpdateCoordinator, INSTALLATION_UUID_KEY } from './libs/appUpdateCoo
 import { AppUpdateGrayClient, type AppUpdateGraySession } from './libs/appUpdateGrayClient';
 import { attachArtifactBrowserWindowOpenHandler } from './libs/artifactBrowserWindowOpen';
 import { ArtifactFileWatcher } from './libs/artifactFileWatcher';
+import {
+  createAuthRequiredIpcError,
+  evaluateAuthAccessState,
+  resolveAndPersistAuthAccessPolicy,
+} from './libs/authAccessPolicy';
 import { openBrowserLogin } from './libs/authBrowserLogin';
 import { AuthCallbackRouter } from './libs/authCallbackRouter';
+import { AuthGateLifecycleCoordinator } from './libs/authGateLifecycle';
 import { startAuthLocalCallback, stopAuthLocalCallback } from './libs/authLocalCallbackServer';
 import { AuthLoginAttempt } from './libs/authLoginAttempt';
 import {
@@ -448,6 +468,7 @@ import {
   getDefaultCoworkProjectDirectory,
 } from './libs/coworkWorkingDirectory';
 import { performPendingDataMigrationRestoreSync } from './libs/dataMigration/dataMigrationService';
+import { isDecisionModelActive } from './libs/decisionModelConfig';
 import { DesktopNotificationManager } from './libs/desktopNotificationManager';
 import { clearLegacyDevelopmentServerHttpCache } from './libs/developmentHttpCache';
 import {
@@ -456,12 +477,17 @@ import {
   resolveDevelopmentLaunchContext,
 } from './libs/developmentProtocolContext';
 import { createDshAgentRulesProvider } from './libs/dsh/dshAgentRulesTool';
-import { buildDshHostAgentSpecs, resolveAllowedSkillIdsForTurn } from './libs/dsh/dshAgentSync';
+import {
+  buildDshHostAgentSpecs,
+  resolveAllowedSkillIdsForTurn,
+  resolveHostCapabilitiesForAgent,
+} from './libs/dsh/dshAgentSync';
 import {
   cleanupLegacyOpenClawDisposableCaches,
   createSingleFlightAsyncTracker,
   DshBootstrap,
   type DshCompatEngineStatus,
+  runDeferredLegacyExperimentalDshCleanup,
   runPreBootLegacyOpenClawMigration,
 } from './libs/dsh/dshBootstrap';
 import { createDshDecisionToolProvider } from './libs/dsh/dshDecisionTool';
@@ -477,6 +503,7 @@ import {
   getHtmlSharePublicBaseUrl,
   getImageCreationExamplesUrl,
   getKitStoreUrl,
+  getMcpMarketplaceUrl,
   getPortalTasksUrl,
   getPptCreationExamplesUrl,
   getServerApiBaseUrl,
@@ -491,6 +518,7 @@ import { ExpertStore } from './libs/expertStore';
 import { ExternalBrowserHost } from './libs/externalBrowserHost';
 import { refreshFakeIpNetworkState } from './libs/fakeIpNetwork';
 import { fitImageBytesForModel } from './libs/fitImageForModel';
+import { isFixedWatermarkErase, watermarkEraseSource } from './libs/fixedImageWatermark';
 import { renderHtmlFilesOffscreen } from './libs/htmlOffscreenRenderer';
 import {
   createOfficePreviewSession,
@@ -644,6 +672,7 @@ import { WebSearchHost } from './libs/webSearchHost';
 import { type LoopbackFirewallRepairResult, repairWindowsLoopbackFirewall } from './libs/windowsLoopbackFirewall';
 import { getLogFilePath, initLogger } from './logger';
 import { type AskUserResponse, McpRuntime } from './mcp/mcpRuntime';
+import { createNeteaseMailDesktop } from './mcp/neteaseMail/desktop';
 import {
   type AccountBoundValue,
   type AuthExchangeIntentSnapshot,
@@ -2227,7 +2256,7 @@ process.on('exit', code => {
 let store: SqliteStore | null = null;
 let coworkStore: CoworkStore | null = null;
 let resolveVirtualModelPresetForSession:
-  | ((sessionId: string, presetId: ModelPresetId) => Promise<string | null>)
+  | ((sessionId: string, presetId: ModelPresetId, persistOnSession?: boolean) => Promise<string | null>)
   | null = null;
 let resolveVirtualModelPresetForSync:
   | ((presetId: ModelPresetId) => Promise<string | null>)
@@ -2258,6 +2287,40 @@ let resolveAppUpdateGraySession: () => AppUpdateGraySession | null = () => null;
 let mainLogReporter: MainLogReporter | null = null;
 let libraryIndexService: LibraryIndexService | null = null;
 let unsubscribeLibrarySessionChanges: (() => void) | null = null;
+let resolvedAuthAccessPolicy: AuthAccessPolicy = AuthAccessPolicy.LoginRequired;
+let lastAuthGateSessionChangeReason: AuthSessionChangeReason | null = null;
+let authGateLifecycle: AuthGateLifecycleCoordinator | null = null;
+
+const getAuthAccessState = (): AuthAccessState => {
+  if (!store) {
+    const loginRequired = resolvedAuthAccessPolicy === AuthAccessPolicy.LoginRequired;
+    return {
+      policy: resolvedAuthAccessPolicy,
+      loginRequired,
+      blocked: loginRequired,
+      reason: loginRequired ? AuthGateReason.FirstRun : null,
+    };
+  }
+  const enterpriseConfig = store.get<{ ui?: Record<string, string> }>('enterprise_config');
+  return evaluateAuthAccessState({
+    policy: resolvedAuthAccessPolicy,
+    enterpriseLoginHidden: enterpriseConfig?.ui?.login === 'hide',
+    hasCredentials: Boolean(store.get('auth_tokens')),
+    lastSessionChangeReason: lastAuthGateSessionChangeReason,
+    privacyAgreed: store.get<boolean>('privacy_agreed') === true,
+  });
+};
+
+const isAuthGateBlocked = (): boolean => getAuthAccessState().blocked;
+
+const emitAuthAccessStateChanged = (): void => {
+  const nextState = getAuthAccessState();
+  for (const window of BrowserWindow.getAllWindows()) {
+    if (!window.isDestroyed()) {
+      window.webContents.send(AuthIpcChannel.AccessStateChanged, nextState);
+    }
+  }
+};
 
 function setPreventSleepBlockerEnabled(enabled: boolean): void {
   if (enabled) {
@@ -2309,12 +2372,20 @@ const isAppQuitConfirmationEnabled = (): boolean => {
   }
 };
 
+const neteaseMailDesktop = createNeteaseMailDesktop({
+  getRuntime: () => getMcpRuntime(), getStore: () => getCoworkStore(),
+  getManager: () => dshBootstrap?.mcpOAuthManager ?? null,
+  getAdapter: () => dshBootstrap?.runtimeAdapter,
+  sync: options => syncOpenClawConfig(options),
+});
+
 const getDshBootstrap = (): DshBootstrap => {
   if (!dshBootstrap) {
     const userDataDir = app.getPath('userData');
     const storeInstance = getCoworkStore();
     dshBootstrap = new DshBootstrap({
       toolProviders: [
+        neteaseMailDesktop.host,
         createDshMediaGenerationProvider(
           request => getMcpRuntime().executeMediaGeneration(request),
           sessionId => dshBootstrap?.runtimeAdapter.getActiveTurnSignal(sessionId),
@@ -2363,6 +2434,7 @@ const getDshBootstrap = (): DshBootstrap => {
       userDataDir,
       db: getStore().getDatabase(),
       skillsDir: path.join(userDataDir, 'SKILLs'),
+      emailConfigDir: getSkillManager().getEmailConfigDir(),
       coworkStore: {
         messageEdits: storeInstance.messageEdits,
         messageVersions: storeInstance.messageVersions,
@@ -2378,26 +2450,9 @@ const getDshBootstrap = (): DshBootstrap => {
           storeInstance.updateSession(sessionId, updates);
         },
         getContinuityCapsule: sessionId => storeInstance.getContinuityCapsule(sessionId),
-        createSession: (
-          title,
-          cwd,
-          systemPrompt,
-          executionMode,
-          activeSkillIds,
-          agentId,
-          modelOverride,
-          options,
-        ) =>
-          storeInstance.createSession(
-            title,
-            cwd,
-            systemPrompt,
-            executionMode,
-            activeSkillIds,
-            agentId,
-            modelOverride,
-            options,
-          ),
+        forkSession: options => storeInstance.forkSession(options),
+        prepareScheduledTaskSession: options => storeInstance.prepareScheduledTaskSession(options),
+        getScheduledRunSummary: (sessionId, runId) => storeInstance.getScheduledRunSummary(sessionId, runId),
       },
       getDefaultCwd: (agentId?: string) => resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
       getMemoryEnabled: () => storeInstance.getConfig().memoryEnabled !== false,
@@ -2440,7 +2495,11 @@ const getDshBootstrap = (): DshBootstrap => {
             effectivePresetId = presetId;
             if (resolveVirtualModelPresetForSession) {
               try {
-                const resolvedModelId = await resolveVirtualModelPresetForSession(sessionId, presetId);
+                const resolvedModelId = await resolveVirtualModelPresetForSession(
+                  sessionId,
+                  presetId,
+                  !override?.trim(),
+                );
                 if (resolvedModelId) {
                   selection = { provider: OpenClawProviderId.LobsteraiServer, model: resolvedModelId };
                 }
@@ -2494,6 +2553,30 @@ const getDshBootstrap = (): DshBootstrap => {
           optionSkillIds,
         });
       },
+      resolveAgentHostCapabilities: (agentId) => {
+        if (!agentId || agentId === AgentId.Main) return [];
+        const agent = getAgentManager().getAgent(agentId);
+        return resolveHostCapabilitiesForAgent(agent);
+      },
+      onCapabilityUsed: ({ kind, itemId }) => {
+        try {
+          let resolvedId = itemId;
+          if (kind === CleanupCapabilityKind.McpServer) {
+            const normalized = itemId.trim().toLowerCase();
+            const match = getMcpRuntime().getStore().listServers().find((srv) => {
+              const nameNorm = srv.name.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+              return srv.id.toLowerCase() === normalized
+                || srv.name.trim().toLowerCase() === normalized
+                || nameNorm === normalized;
+            });
+            if (!match) return;
+            resolvedId = match.id;
+          }
+          getCapabilityUsageStore().recordUsage(kind, resolvedId);
+        } catch {
+          // Non-fatal diagnostic tracking.
+        }
+      },
       waitForMcpConnections: signal => getMcpRuntime().waitForPendingLaunchConnections(signal),
       instanceId: getStore().get<string>('installation_uuid') ?? undefined,
       ecosystemWindowTitle: t('dshEcosystemTitle'),
@@ -2501,11 +2584,24 @@ const getDshBootstrap = (): DshBootstrap => {
       onStatusChange: (compatStatus) => {
         forwardOpenClawStatus(compatStatus);
       },
+      onSideChatTurnFinished: (event) => {
+        settleSideChatTurnUsage(event);
+      },
     });
     syncPkulawEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager);
     dshBootstrap.hostManager.on('connectionChange', () => {
       for (const win of BrowserWindow.getAllWindows()) {
         if (!win.isDestroyed()) win.webContents.send(DshHostIpc.ConnectionChanged);
+      }
+    });
+    dshBootstrap.hostManager.on('pluginInstallState', (progress: unknown) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) win.webContents.send(DshHostIpc.PluginInstallState, progress);
+      }
+    });
+    dshBootstrap.hostManager.on('pluginInstallLog', (chunk: unknown) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) win.webContents.send(DshHostIpc.PluginInstallLog, chunk);
       }
     });
     dshBootstrap.hostManager.on('pluginUpdateState', (progress: unknown) => {
@@ -2518,6 +2614,7 @@ const getDshBootstrap = (): DshBootstrap => {
         if (!win.isDestroyed()) win.webContents.send(DshHostIpc.PluginsChanged, change);
       }
     });
+    wireCoworkSideChatEvents(dshBootstrap.sideChatManager);
   }
   return dshBootstrap;
 };
@@ -2725,10 +2822,30 @@ const bootstrapOpenClawEngine = async (
 
 let waitForPendingTokenRefresh: () => Promise<void> = async () => {};
 let coworkTurnUsageService: CoworkTurnUsageService | null = null;
+let sideChatTurnUsageService: CoworkTurnUsageService | null = null;
 
 const settleCoworkTurnUsage = (sessionId: string, nativeRuns?: NativeTurnRuns): void => {
   void coworkTurnUsageService?.settleLatestTurn(sessionId, nativeRuns).catch((error) => {
     console.warn(`[TurnUsage] settlement failed for session ${sessionId}.`, error);
+  });
+};
+
+const settleSideChatTurnUsage = (event: {
+  sideChatId: string;
+  userMessageId: string;
+  traceId: string;
+  stopped: boolean;
+}): void => {
+  if (!sideChatTurnUsageService) return;
+  const settlement = event.stopped
+    ? sideChatTurnUsageService.settleStoppedTurn(event.sideChatId, {
+        userMessageId: event.userMessageId,
+        traceId: event.traceId,
+        runIds: [],
+      })
+    : sideChatTurnUsageService.settleLatestTurn(event.sideChatId);
+  void settlement.catch((error) => {
+    console.warn(`[TurnUsage] side-chat settlement failed for ${event.sideChatId}.`, error);
   });
 };
 
@@ -3145,6 +3262,9 @@ const syncOpenClawConfig = async (options: {
         enabledIds,
         disabledIds,
         skillsDir: getSkillManager().getSkillsRoot(),
+        bundledDir: getSkillManager().getBundledSkillsRoot(),
+        bundledIds: [...getSkillManager().listBuiltInSkillIds()],
+        modelHiddenIds: getSkillManager().hasEnabledEmailAccount() ? [] : [CoreSkillId.Email],
       },
       memoryEnabled: getCoworkStore().getConfig().memoryEnabled !== false,
       webAccessPolicy: {
@@ -3516,6 +3636,78 @@ const getDesktopNotificationManager = (): DesktopNotificationManager => {
   return desktopNotificationManager;
 };
 
+let capabilityUsageStore: CapabilityUsageStore | null = null;
+const getCapabilityUsageStore = (): CapabilityUsageStore => {
+  if (!capabilityUsageStore) {
+    capabilityUsageStore = new CapabilityUsageStore(getStore().getDatabase());
+  }
+  return capabilityUsageStore;
+};
+
+let contextCleanupService: ContextCleanupService | null = null;
+const getContextCleanupService = (): ContextCleanupService => {
+  if (!contextCleanupService) {
+    const dshHomeDir = path.join(app.getPath('userData'), DSH_PROFILE_DIR_NAME);
+    contextCleanupService = new ContextCleanupService({
+      usageStore: getCapabilityUsageStore(),
+      kvStore: getStore(),
+      dshHomeDir,
+      listSkills: () => getSkillManager().listSkills().map(skill => ({
+        id: skill.id,
+        name: skill.name,
+        description: skill.description,
+        enabled: skill.enabled,
+        isBuiltIn: skill.isBuiltIn,
+        canDisable: skill.canDisable,
+        updatedAt: skill.updatedAt,
+        skillDirPath: skill.skillPath ? path.dirname(skill.skillPath) : undefined,
+      })),
+      setSkillsEnabledBatch: (ids, enabled) => {
+        getSkillManager().setSkillsEnabledBatch(ids, enabled);
+      },
+      listMcpServers: () => getMcpRuntime().getStore().listServers().map(srv => ({
+        id: srv.id,
+        name: srv.name,
+        description: srv.description,
+        enabled: srv.enabled,
+        createdAt: srv.createdAt,
+      })),
+      setMcpServerEnabled: (id, enabled) => getMcpRuntime().getStore().setEnabled(id, enabled),
+      listAgents: () => getAgentManager().listAgents().map(agent => ({
+        id: agent.id,
+        name: agent.name,
+        skillIds: agent.skillIds,
+        enabled: agent.enabled,
+      })),
+      isDecisionModelActive: () => isDecisionModelActive(readDecisionModelConfig(getStore())),
+      getDecisionModelUpdatedAt: () => {
+        try {
+          const row = getStore().getDatabase()
+            .prepare('SELECT updated_at FROM kv WHERE key = ?')
+            .get(DECISION_MODEL_CONFIG_STORE_KEY) as { updated_at?: number } | undefined;
+          return typeof row?.updated_at === 'number' ? row.updated_at : null;
+        } catch {
+          return null;
+        }
+      },
+      setDecisionModelEnabled: (enabled) => {
+        const prev = readDecisionModelConfig(getStore());
+        getStore().set(DECISION_MODEL_CONFIG_STORE_KEY, { ...prev, enabled });
+      },
+      listScheduledTasks: () => (dshBootstrap?.scheduler.listTasks() ?? []).map(task => ({
+        id: task.id,
+        name: task.name,
+        enabled: task.enabled,
+        prompt: task.payload?.kind === 'agentTurn' ? task.payload.message : undefined,
+      })),
+      syncRuntimeConfig: async (reason) => {
+        await syncOpenClawConfig({ reason, restartGatewayIfRunning: false });
+      },
+    });
+  }
+  return contextCleanupService;
+};
+
 const getSkillManager = () => {
   if (!skillManager) {
     skillManager = new SkillManager(getStore);
@@ -3526,6 +3718,7 @@ const getSkillManager = () => {
 const getMcpRuntime = (): McpRuntime => {
   if (!mcpRuntime) {
     mcpRuntime = new McpRuntime({
+      getMailToken: id => dshBootstrap?.mcpOAuthManager.getToken(id) ?? null,
       getStore,
       syncOpenClawConfig,
       bridgeSecret: getOpenClawLoopbackState().mcpBridgeSecret,
@@ -3624,8 +3817,13 @@ const getIMGatewayManager = () => {
       imStore: imGatewayManager.getIMStore(),
       runtime,
       sendReply: (params) => getDshBootstrap().channelsBridge.sendProactiveMessage(params),
+      feishuFeedback: (request) => getDshBootstrap().channelsBridge.feishuReplyFeedback(request),
       getDefaultCwd: (agentId?: string) => resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
-      getWeixinOwnerUserId: () => imGatewayManager?.getConfig().weixin.userId,
+      getWeixinOwnerUserId: (instanceId) => {
+        const weixin = imGatewayManager?.getConfig().weixin;
+        return instanceId === DEFAULT_IM_INSTANCE_ID ? weixin?.userId
+          : weixin?.accounts?.find(account => legacyWeixinAccountId(account.accountId) === instanceId)?.userId;
+      },
       notifySessionsChanged: (sessionId: string) => {
         BrowserWindow.getAllWindows().forEach(win => {
           if (!win.isDestroyed()) {
@@ -3661,6 +3859,9 @@ const getIMGatewayManager = () => {
 
     let channelStatusBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
     getDshBootstrap().hostManager.setChannelEventHandler(async (payload) => {
+      if (isAuthGateBlocked()) {
+        return { ok: false, blocked: true };
+      }
       if (payload?.type === DSH_POPO_PAIRING_EVENT) {
         const { instanceId, senderId } = payload;
         if (typeof instanceId !== 'string' || typeof senderId !== 'string' || !senderId
@@ -4776,6 +4977,9 @@ if (!gotTheLock) {
       if (dshBootstrap && previousAppConfig?.app?.testMode !== nextAppConfig?.app?.testMode) {
         syncPkulawEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager, true);
       }
+      if (isAuthGateBlocked()) {
+        return;
+      }
       const proxyChanged = previousAppConfig?.useSystemProxy !== nextAppConfig?.useSystemProxy;
       if (proxyChanged && getDshBootstrap().getEngineStatus().phase === 'running') {
         console.log('[DSH] Deferred app_config sync to the system proxy watcher.');
@@ -4812,7 +5016,7 @@ if (!gotTheLock) {
   ipcMain.on('network:status-change', (_event, status: 'online' | 'offline') => {
     console.log(`[Main] Network status changed: ${status}`);
 
-    if (status === 'online' && imGatewayManager) {
+    if (status === 'online' && imGatewayManager && !isAuthGateBlocked()) {
       console.log('[Main] Network restored, reconnecting IM gateways...');
       imGatewayManager.reconnectAllDisconnected();
     }
@@ -5176,6 +5380,7 @@ if (!gotTheLock) {
     clearStartupAuthCache(getStore());
     clearEnterpriseAccountContext(getStore());
     clearServerModelMetadata();
+    lastAuthGateSessionChangeReason = AuthSessionChangeReason.EnterpriseMembershipRevoked;
     mediaSelectionBySession.clear();
     mediaTurnAccountScopeBySession.clear();
     mediaReferencesBySession.clear();
@@ -5185,12 +5390,17 @@ if (!gotTheLock) {
     if (pendingMediaTasks.size === 0) {
       stopMediaPollTimer();
     }
-    syncOpenClawConfig({
-      reason: 'enterprise-account-context-invalidated',
-      restartGatewayIfRunning: quotaGateChanged,
-    }).catch(error => {
-      console.warn('[EnterpriseAccount] failed to sync OpenClaw after context invalidation:', error);
-    });
+    if (isAuthGateBlocked()) {
+      emitAuthAccessStateChanged();
+      void authGateLifecycle?.syncState('enterprise-account-context-invalidated');
+    } else {
+      syncOpenClawConfig({
+        reason: 'enterprise-account-context-invalidated',
+        restartGatewayIfRunning: quotaGateChanged,
+      }).catch(error => {
+        console.warn('[EnterpriseAccount] failed to sync OpenClaw after context invalidation:', error);
+      });
+    }
 
     BrowserWindow.getAllWindows().forEach(win => {
       if (!win.isDestroyed()) {
@@ -5448,6 +5658,38 @@ if (!gotTheLock) {
     },
   });
 
+  sideChatTurnUsageService = new CoworkTurnUsageService({
+    getStore: () => {
+      const scStore = getDshBootstrap().sideChatStore;
+      return {
+        getMessage: (sideChatId, messageId) => scStore.getMessage(sideChatId, messageId) as CoworkMessage | null,
+        getLatestUserMessage: (sideChatId) => scStore.getLatestUserMessage(sideChatId) as CoworkMessage | null,
+        findUserMessageByTrace: (traceId, sideChatId) => {
+          const found = scStore.findUserMessageByTrace(traceId, sideChatId);
+          return found ? { sessionId: found.sideChatId, message: found.message as CoworkMessage } : null;
+        },
+        getRecentConversationMessages: (sideChatId, limit) => (
+          scStore.getRecentConversationMessages(sideChatId, limit) as CoworkMessage[]
+        ),
+        updateMessage: (sideChatId, messageId, updates) => {
+          if (updates.metadata) {
+            scStore.updateMessageMetadata(sideChatId, messageId, updates.metadata as Record<string, unknown>);
+          }
+        },
+      };
+    },
+    fetchWithAuth,
+    hasAuthTokens: () => Boolean(getAuthTokens()?.accessToken),
+    getSessionKey: getAuthSessionKey,
+    isTurnActive: (sideChatId, messageId) => Boolean(dshBootstrap?.sideChatManager.isSideChatActive(sideChatId))
+      && dshBootstrap?.sideChatStore.getLatestUserMessage(sideChatId)?.id === messageId,
+    buildServerUrl: pathWithQuery => appendKeyfromQuery(`${getServerApiBaseUrl()}${pathWithQuery}`),
+    getTraceStats: getModelAuthProxyTraceStats,
+    emitTurnUsage: (event) => {
+      dshBootstrap?.sideChatManager.emitTurnUsageUpdate(event.sessionId, event.messageId, event.turnUsage);
+    },
+  });
+
   const modelPresetClient = createModelPresetClient({
     fetchWithAuth,
     serverBaseUrl: getServerApiBaseUrl,
@@ -5460,21 +5702,27 @@ if (!gotTheLock) {
     },
   });
 
-  resolveVirtualModelPresetForSession = async (sessionId, presetId) => {
-    const resolved = await modelPresetClient.resolve(sessionId, presetId, false);
+  resolveVirtualModelPresetForSession = async (sessionId, presetId, persistOnSession = true) => {
+    const resolved = await modelPresetClient.resolve(
+      persistOnSession ? sessionId : `${sessionId}:override`,
+      presetId,
+      false,
+    );
     const modelId = resolved.modelId?.trim();
     if (!modelId || parseModelPresetModelId(modelId)) {
       return null;
     }
-    const modelRef = `${OpenClawProviderId.LobsteraiServer}/${modelId}`;
-    try {
-      getCoworkStore().updateSession(
-        sessionId,
-        { modelPresetId: presetId, modelOverride: modelRef },
-        { touchUpdatedAt: false },
-      );
-    } catch {
-      // Non-fatal when session is not persisted in cowork_sessions.
+    if (persistOnSession) {
+      const modelRef = `${OpenClawProviderId.LobsteraiServer}/${modelId}`;
+      try {
+        getCoworkStore().updateSession(
+          sessionId,
+          { modelPresetId: presetId, modelOverride: modelRef },
+          { touchUpdatedAt: false },
+        );
+      } catch {
+        // Non-fatal when session is not persisted in cowork_sessions.
+      }
     }
     return modelId;
   };
@@ -5962,6 +6210,55 @@ if (!gotTheLock) {
     ) {
       return staleAccountResult();
     }
+    if (isFixedWatermarkErase(tool, args)) {
+      try {
+        const refs = !nativeRun && sessionId ? mediaReferencesBySession.get(sessionId) : undefined;
+        const cwd = ownerSessionId ? getCoworkStore().getSession(ownerSessionId)?.cwd : undefined;
+        const source = await watermarkEraseSource(args, refs, cwd, url => {
+          const cached = persistedGeneratedImageAssetsByUrl.get(`${ownerSessionId}:${mediaSourceKey(url)}`);
+          return cached && fs.existsSync(cached.filePath) ? cached.filePath : undefined;
+        });
+        if (!isRequestAccountCurrent()) return staleAccountResult();
+        const response = await fetchWithAuth(serverBaseUrl + '/api/media/images/watermark/erase', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source }),
+          signal: request.signal ? AbortSignal.any([request.signal, AbortSignal.timeout(150_000)]) : AbortSignal.timeout(150_000),
+        });
+        if (!isRequestAccountCurrent()) return staleAccountResult();
+        if (!response.ok) throw new Error(t('mediaWatermarkEraseUnavailable'));
+        const body = await response.json() as {
+          code: number; message?: string; data?: { url?: string; error?: { reason?: string } };
+        };
+        if (!isRequestAccountCurrent() || serverBaseUrl !== getServerApiBaseUrl()) return staleAccountResult();
+        if (body.code === 4000 && body.data?.error?.reason === 'WATERMARK_TEMPLATE_MISMATCH') {
+          request.signal?.throwIfAborted();
+          if (sessionId && turnUserMessageId && getCoworkStore().getLatestUserMessage(sessionId)?.id !== turnUserMessageId) {
+            return imageConfirmationFailure({ behavior: ConfirmationBehavior.Deny, reason: MediaConfirmationReason.Interrupted }, t);
+          }
+          // Reuse the same tool call for model selection, credit approval, accounting and task recovery.
+          // The model edit has a distinct operation, so it cannot re-enter the template check.
+          const result = await getMcpRuntime().executeMediaGeneration({
+            ...request,
+            args: {
+              action: MediaGenerationAction.Generate, imageOperation: ImageProcessingOperation.EraseWatermark,
+              image: source, prompt: args.prompt, model: args.model, filename: args.filename,
+            },
+          });
+          return { ...result, content: [{ type: 'text', text: t('mediaWatermarkTemplateMismatch') }, ...result.content] };
+        }
+        if (body.code !== 0 || !body.data?.url?.startsWith('https://')) {
+          throw new Error(body.message || t('mediaWatermarkEraseUnavailable'));
+        }
+        const asset = { type: MediaType.Image, url: body.data.url, filename: typeof args.filename === 'string' ? args.filename : undefined };
+        if (!isRequestAccountCurrent()) return staleAccountResult();
+        const result = ownerSessionId ? await persistGeneratedImages(ownerSessionId, [asset]) : null;
+        if (!isRequestAccountCurrent()) return staleAccountResult();
+        const saved = result?.saved[0];
+        return { content: [{ type: 'text', text: saved ? formatPersistedImageLink(saved, t('mediaImageSavedToRecovery')) : asset.url }],
+          details: { status: MediaTaskStatus.Succeeded, assets: [saved ?? asset] } };
+      } catch (error) {
+        return { content: [{ type: 'text', text: error instanceof Error ? error.message : t('mediaWatermarkEraseUnavailable') }], isError: true };
+      }
+    }
     const selection: MediaSelectionState | undefined = nativeRun
       ? { mode: MediaSelectionMode.Auto }
       : resolveMediaSelectionForSession(ownerSessionId);
@@ -6046,9 +6343,10 @@ if (!gotTheLock) {
         });
         console.log(`[MediaGeneration] server returned ${models.length} ${mediaType} models.`);
         let text = models.length > 0
-          ? `Available ${mediaType} models:\n\n${(models as Array<{ modelId: string; displayName: string; capabilities?: string; parameterSpec?: Record<string, unknown> }>).map(m => {
+          ? `Available ${mediaType} models:\n\n${(models as Array<{ modelId: string; displayName: string; capabilities?: string; supportedImageOperations?: string[]; parameterSpec?: Record<string, unknown> }>).map(m => {
               let line = `### ${m.displayName} (model: "${m.modelId}")`;
               if (m.capabilities) line += `\n${m.capabilities}`;
+              if (m.supportedImageOperations?.length) line += `\nImage operations: ${m.supportedImageOperations.join(', ')}`;
               if (m.parameterSpec) line += `\nSupported parameters:\n${JSON.stringify(m.parameterSpec, null, 2)}`;
               return line;
             }).join('\n\n')}`
@@ -6268,12 +6566,20 @@ if (!gotTheLock) {
       // action === 'generate'
       const mediaType = tool === MediaGenerationTool.Image ? 'image' : 'video';
       const modelResponse = await fetchWithAuth(`${serverBaseUrl}/api/media/${mediaType === 'image' ? 'images' : 'videos'}/models`, { signal: AbortSignal.timeout(15_000) });
-      const modelBody = await modelResponse.json() as { code: number; data?: Array<{ modelId: string; protocolVersions?: number[]; pricingDescription?: string; capabilities?: string; parameterSpec?: Record<string, unknown>; pricing?: Record<string, unknown> }> };
+      const modelBody = await modelResponse.json() as { code: number; data?: Array<{ modelId: string; protocolVersions?: number[]; supportsWatermarkRemoval?: boolean; supportedImageOperations?: string[]; pricingDescription?: string; capabilities?: string; parameterSpec?: Record<string, unknown>; pricing?: Record<string, unknown> }> };
       if (modelBody.code !== 0 || !isRequestAccountCurrent()) return staleAccountResult();
       const modelCapability = modelBody.data?.find(model => canonicalizeMediaModelId(model.modelId) === canonicalizeMediaModelId(selectedModel));
       if (!modelCapability) {
         return { content: [{ type: 'text', text: t('mediaSelectedModelUnavailable') }], isError: true,
           details: { status: 'failed', warnings: [MediaGenerationGateReason.ModelUnavailable] } };
+      }
+      const imageOperation = mediaType === 'image' && typeof args.imageOperation === 'string' ? args.imageOperation : undefined;
+      if (imageOperation) {
+        const supported = modelCapability.supportedImageOperations?.includes(imageOperation);
+        if (!supported) return { content: [{ type: 'text', text: t('mediaImageProcessingUnavailable') }], isError: true };
+        if (imageOperation === ImageProcessingOperation.Erase && !prompt.trim()) {
+          return { content: [{ type: 'text', text: t('mediaImageEraseTargetRequired') }], isError: true };
+        }
       }
       const useDurableTasks = modelCapability.protocolVersions?.includes(MediaProtocol.Durable) === true;
       const endpoint = useDurableTasks ? MEDIA_V2_TASKS_PATH
@@ -6315,7 +6621,7 @@ if (!gotTheLock) {
       if (args.count) params.count = args.count;
       if (args.durationSeconds != null) params.durationSeconds = args.durationSeconds;
       if (args.audio != null) params.audio = args.audio;
-      if (args.watermark != null) params.watermark = args.watermark;
+      if (mediaType === 'video' && args.watermark != null) params.watermark = args.watermark;
       if (args.seed != null) params.seed = args.seed;
       if (args.returnLastFrame != null) params.returnLastFrame = args.returnLastFrame;
       if (args.cameraFixed != null) params.cameraFixed = args.cameraFixed;
@@ -6334,7 +6640,7 @@ if (!gotTheLock) {
       const automaticDefault = mediaType === MediaType.Image ? selection?.imageDefault : selection?.videoDefault;
       params = applyMediaDefaultParameters(params, automaticDefault, mediaType);
       const refs = !nativeRun && sessionId ? mediaReferencesBySession.get(sessionId) : undefined;
-      const imageEditId = mediaType === MediaType.Image ? refs?.find(ref => ref.imageEdit)?.imageEdit?.id : undefined;
+      const imageEditId = mediaType === MediaType.Image && !imageOperation ? refs?.find(ref => ref.imageEdit)?.imageEdit?.id : undefined;
       const imageEdit = imageEditId && sessionId ? imageEditing.resolve(sessionId, imageEditId) : undefined;
       const editGeneration = imageEdit ? imageEditing.generation(imageEdit, modelCapability ?? {}, prompt) : undefined;
       params = applyMediaReferencesToGenerationParams({
@@ -6343,9 +6649,16 @@ if (!gotTheLock) {
           : MediaGenerationRequestType.Image,
         params,
         refs,
-        preferExplicitImageInputs: Boolean(refs?.length) && skinRuntime.isSkinWorkflow(sessionId),
+        preferExplicitImageInputs: Boolean(imageOperation) || (Boolean(refs?.length) && skinRuntime.isSkinWorkflow(sessionId)),
       });
       if (editGeneration) params = editGeneration.params;
+      if (imageOperation) {
+        if (!Array.isArray(params.images) || params.images.length !== 1) {
+          return { content: [{ type: 'text', text: t('mediaImageProcessingSource') }], isError: true };
+        }
+        params.n = 1;
+        delete params.count;
+      }
 
       // Convert local file paths to data URLs
       const MEDIA_MIME: Record<string, string> = {
@@ -6358,7 +6671,24 @@ if (!gotTheLock) {
       const maxMediaBytes = 50 * 1024 * 1024;
       const sessionCwd = sessionId ? getCoworkStore().getSession(sessionId)?.cwd?.trim() : undefined;
       const resolvedLocalFileBySource = new Map<string, string>();
+      const validateImage = (buf: Buffer) => {
+        if (buf.length > maxImageBytes) throw new Error(t('mediaTaskInputTooLarge'));
+        const decodedImage = nativeImage.createFromBuffer(buf);
+        const dimensions = decodedImage.isEmpty() ? readImageDimensions(buf) : decodedImage.getSize();
+        const minimum = selectedModel.toLowerCase().includes('wan') ? 240 : 2;
+        if (dimensions && (dimensions.width < minimum || dimensions.height < minimum)) {
+          throw new Error(t('mediaTaskImageTooSmall', { size: minimum }));
+        }
+      };
       const resolveRef = async (ref: string): Promise<string> => {
+        // The free template path also accepts larger images. Apply the model's usual input checks
+        // to the exact bytes that failed the template check before starting a paid edit.
+        if (imageOperation === ImageProcessingOperation.EraseWatermark && ref?.startsWith('data:image/')) {
+          const offset = ref.indexOf(',') + 1;
+          if (!offset || !ref.slice(0, offset).endsWith(';base64,')) throw new Error(t('mediaImageProcessingSource'));
+          if (ref.length - offset > 4 * Math.ceil(maxImageBytes / 3)) throw new Error(t('mediaTaskInputTooLarge'));
+          validateImage(Buffer.from(ref.slice(offset), 'base64'));
+        }
         if (!ref || ref.startsWith('http') || ref.startsWith('oss://') || ref.startsWith('data:')) return ref;
         const filePath = ref.startsWith('file://')
           ? fileURLToPath(ref)
@@ -6378,15 +6708,7 @@ if (!gotTheLock) {
         const buf = await fs.promises.readFile(filePath);
         // DSH stores attached images at content-addressed paths without extensions.
         const mime = extensionMime ?? sniffImageMimeType(buf) ?? 'application/octet-stream';
-        if (mime.startsWith('image/')) {
-          if (buf.length > maxImageBytes) throw new Error(t('mediaTaskInputTooLarge'));
-          const decodedImage = nativeImage.createFromBuffer(buf);
-          const dimensions = decodedImage.isEmpty() ? readImageDimensions(buf) : decodedImage.getSize();
-          const minimum = selectedModel.toLowerCase().includes('wan') ? 240 : 2;
-          if (dimensions && (dimensions.width < minimum || dimensions.height < minimum)) {
-            throw new Error(t('mediaTaskImageTooSmall', { size: minimum }));
-          }
-        }
+        if (mime.startsWith('image/')) validateImage(buf);
         const dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
         resolvedLocalFileBySource.set(dataUrl, filePath);
         return dataUrl;
@@ -6467,7 +6789,12 @@ if (!gotTheLock) {
       const happyHorse11Selection = mediaType === 'video'
         ? resolveHappyHorse11Selection(selectedModel, params)
         : null;
+      const agentId = mediaType === 'image' && ownerSessionId && !nativeRun
+        ? getCoworkStore().getSession(ownerSessionId, 0)?.agentId : undefined;
+      const agent = agentId ? getCoworkStore().getAgent(agentId) : undefined;
       const generateReq = {
+        ...(agent?.source === AgentSource.Preset && agent.presetId ? { expertPresetId: agent.presetId } : {}),
+        ...(imageOperation ? { imageOperation } : {}),
         usageContext,
         model: selectedModel,
         type: mediaType === 'video'
@@ -6833,7 +7160,8 @@ if (!gotTheLock) {
   };
 
   getMcpRuntime().setMediaGenerationHandler(request => {
-    if (request.tool !== MediaGenerationTool.Image && request.tool !== MediaGenerationTool.Video) {
+    if ((request.tool !== MediaGenerationTool.Image && request.tool !== MediaGenerationTool.Video)
+      || isFixedWatermarkErase(request.tool, request.args)) {
       return handleMediaGenerationCallback(request);
     }
     const sessionId = extractSessionIdFromKey(request.context.sessionKey);
@@ -7472,20 +7800,27 @@ if (!gotTheLock) {
     clearEnterpriseAccountContext(getStore());
     clearServerModelMetadata();
     resetAuthQuotaGateState();
+    lastAuthGateSessionChangeReason = options.reason;
 
-    const quotaGateSyncScheduled = syncOpenClawConfigIfAuthQuotaGateChanged(previousQuotaGateState);
-    if (!quotaGateSyncScheduled) {
-      const syncReason = options.reason === AuthSessionChangeReason.EnterpriseMembershipRevoked
-        ? 'enterprise-membership-revoked-server-models-cleared'
-        : options.reason === AuthSessionChangeReason.RefreshRejected
-          ? 'auth-session-expired-server-models-cleared'
-          : 'auth-logout-server-models-cleared';
-      syncOpenClawConfig({
-        reason: syncReason,
-        restartGatewayIfRunning: false,
-      }).catch(error => {
-        console.warn('[Auth] failed to sync OpenClaw config after auth cleanup:', error);
-      });
+    const blockedAfterClear = isAuthGateBlocked();
+    if (blockedAfterClear) {
+      emitAuthAccessStateChanged();
+      void authGateLifecycle?.syncState(options.reason);
+    } else {
+      const quotaGateSyncScheduled = syncOpenClawConfigIfAuthQuotaGateChanged(previousQuotaGateState);
+      if (!quotaGateSyncScheduled) {
+        const syncReason = options.reason === AuthSessionChangeReason.EnterpriseMembershipRevoked
+          ? 'enterprise-membership-revoked-server-models-cleared'
+          : options.reason === AuthSessionChangeReason.RefreshRejected
+            ? 'auth-session-expired-server-models-cleared'
+            : 'auth-logout-server-models-cleared';
+        syncOpenClawConfig({
+          reason: syncReason,
+          restartGatewayIfRunning: false,
+        }).catch(error => {
+          console.warn('[Auth] failed to sync OpenClaw config after auth cleanup:', error);
+        });
+      }
     }
 
     if (options.notifyRenderer) {
@@ -7572,6 +7907,11 @@ if (!gotTheLock) {
     getMainWindow: () => mainWindow,
     getServerBaseUrl: getServerApiBaseUrl,
     fetchPublic: (url, options) => net.fetch(url, options),
+  });
+
+  registerAuthGateHandlers({
+    ipcMain,
+    getAuthAccessState,
   });
 
   registerSubscriptionTrialIpcHandlers({
@@ -7714,6 +8054,9 @@ if (!gotTheLock) {
       // again to restore them. That load syncs once and reads the new gate.
       // The initiating renderer applies the exchange result; other windows
       // must refresh their own auth stores without consuming the OAuth code.
+      lastAuthGateSessionChangeReason = null;
+      emitAuthAccessStateChanged();
+      void authGateLifecycle?.syncState('user-login');
       emitAuthSessionChanged({
         status: AuthSessionStatus.Authenticated,
         reason: AuthSessionChangeReason.UserLogin,
@@ -9122,11 +9465,14 @@ if (!gotTheLock) {
   registerSkillHandlers({
     getSkillManager,
     getSkillStoreUrl,
+    isAuthGateBlocked,
     onSkillsPolicyChanged: async () => {
       if (!isWebSearchSkillEnabled()) {
         webSearchHost?.dispose();
       }
-      await syncOpenClawConfig({ reason: 'skills-enabled-changed' });
+      if (!isAuthGateBlocked()) {
+        await syncOpenClawConfig({ reason: 'skills-enabled-changed' });
+      }
     },
   });
 
@@ -9153,6 +9499,7 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(OpenClawEngineIpc.Install, async () => {
+    if (isAuthGateBlocked()) return createAuthRequiredIpcError();
     try {
       const status = await bootstrapOpenClawEngine({
         forceReinstall: false,
@@ -9172,6 +9519,7 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(OpenClawEngineIpc.RetryInstall, async () => {
+    if (isAuthGateBlocked()) return createAuthRequiredIpcError();
     try {
       const status = await bootstrapOpenClawEngine({
         forceReinstall: true,
@@ -9192,6 +9540,7 @@ if (!gotTheLock) {
 
   let restartGatewayPromise: Promise<DshCompatEngineStatus> | null = null;
   ipcMain.handle(OpenClawEngineIpc.RestartGateway, async () => {
+    if (isAuthGateBlocked()) return createAuthRequiredIpcError();
     if (restartGatewayPromise) {
       const status = await restartGatewayPromise;
       return { success: status.phase === 'running' || status.phase === 'ready', status };
@@ -9215,6 +9564,7 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(OpenClawEngineIpc.RepairGatewayState, async () => {
+    if (isAuthGateBlocked()) return createAuthRequiredIpcError();
     try {
       const status = await getDshBootstrap().restart();
       return { success: status.phase === 'running', status };
@@ -9469,15 +9819,23 @@ if (!gotTheLock) {
   registerMcpHandlers({
     getAuthTokens,
     getAuthSessionKey,
+    getMainWindow: () => mainWindow,
+    mail: neteaseMailDesktop.connection,
     getMcpRuntime,
+    getMcpMarketplaceUrl,
     syncDshConfig: syncOpenClawConfig,
     getMcpOAuthManager: () => getDshBootstrap().mcpOAuthManager,
+    isAuthGateBlocked,
   });
 
   registerDecisionModelHandlers({
     getStore: () => getStore(),
     setDecisionToolHandler: handler => getMcpRuntime().setDecisionToolHandler(handler),
     syncOpenClawConfig,
+  });
+
+  registerContextCleanupHandlers({
+    getService: getContextCleanupService,
   });
 
   registerProviderModelDiscoveryHandlers();
@@ -9488,6 +9846,7 @@ if (!gotTheLock) {
     getRuntimeDir: () => getDshBootstrap().runtimeDir,
     getExecutablePath: () => getDshBootstrap().executablePath,
     getNodeToolchain: () => getDshBootstrap().resolveNodeToolchain(),
+    isAuthGateBlocked,
     openEcosystemWindow: (authenticatedUrl, routeHash) => {
       getDshBootstrap().openEcosystemWindow(authenticatedUrl, routeHash);
     },
@@ -9565,6 +9924,9 @@ if (!gotTheLock) {
       },
     ) => {
       try {
+        if (isAuthGateBlocked()) {
+          return createAuthRequiredIpcError();
+        }
         const ipcStartedAtMs = Date.now();
         const captureCompanionTask = desktopCompanionManager?.captureTaskAnalytics(_event.sender.id);
         const requestAccountScope = getCurrentMediaAccountScope();
@@ -9878,6 +10240,9 @@ if (!gotTheLock) {
       },
     ) => {
       const preparation = new AbortController();
+      if (isAuthGateBlocked()) {
+        return createAuthRequiredIpcError();
+      }
       if (options.retryMessageId && preparingContinuations.has(options.sessionId)) {
         return { success: false, error: t('coworkUnsentRetryUnavailable') };
       }
@@ -10464,8 +10829,18 @@ if (!gotTheLock) {
     async (_event, options: { sessionId?: unknown; messageId?: unknown } | undefined) => {
       const sessionId = typeof options?.sessionId === 'string' ? options.sessionId.trim() : '';
       const messageId = typeof options?.messageId === 'string' ? options.messageId.trim() : '';
-      if (!sessionId || !messageId || !coworkTurnUsageService) return null;
-      return coworkTurnUsageService.refresh(sessionId, messageId);
+      if (!sessionId || !messageId) return null;
+      if (coworkTurnUsageService) {
+        const mainResult = await coworkTurnUsageService.refresh(sessionId, messageId);
+        if (mainResult) return mainResult;
+      }
+      if (sideChatTurnUsageService && dshBootstrap) {
+        const sideChatMsg = dshBootstrap.sideChatStore.findMessageById(messageId);
+        if (sideChatMsg) {
+          return sideChatTurnUsageService.refresh(sideChatMsg.sideChatId, messageId);
+        }
+      }
+      return null;
     },
   );
 
@@ -11246,6 +11621,31 @@ if (!gotTheLock) {
     getSubagentSessions: () => getDshBootstrap().subagentSessions,
   });
 
+  // ── Side Chat IPC ──────────────────────────────────────────────────────
+
+  registerCoworkSideChatHandlers({
+    getSideChatManager: () => getDshBootstrap().sideChatManager,
+    ensureEngineReady: async (parentSessionId: string) => {
+      const engineStatus = await ensureOpenClawRunningForCowork({
+        taskModelRef: resolveCoworkTurnModelRef({ sessionId: parentSessionId }),
+      });
+      if (engineStatus.phase !== 'running') {
+        return {
+          ready: false,
+          error: getEngineNotReadyResponse(engineStatus).error,
+        };
+      }
+      return { ready: true };
+    },
+    onSessionsChanged: (sessionIds: string[]) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds });
+        }
+      }
+    },
+  });
+
   ipcMain.handle(CoworkIpcChannel.CancelMediaTask, async (_event, taskId: string) => {
     try {
       const requestAccountScope = getCurrentMediaAccountScope();
@@ -11863,14 +12263,15 @@ if (!gotTheLock) {
     }),
     getCoworkSessionTitle: (sessionId: string) =>
       getCoworkStore().getSession(sessionId, 0)?.title ?? null,
-    getCoworkSession: (sessionId: string) =>
-      getCoworkStore().getSession(sessionId),
+    getCoworkSession: (sessionId: string, runId?: string) =>
+      runId ? getCoworkStore().getScheduledRunSession(sessionId, runId) : getCoworkStore().getSession(sessionId),
     sendProactiveImMessage: (params: {
       platform: string;
       instanceId?: string;
       chatId: string;
       text: string;
     }) => getDshBootstrap().channelsBridge.sendProactiveMessage(params),
+    isAuthGateBlocked,
   };
   registerScheduledTaskHandlers(scheduledTaskHandlerDeps);
 
@@ -12026,6 +12427,7 @@ if (!gotTheLock) {
   };
 
   ipcMain.handle('im:config:set', async (_event, config: Partial<IMGatewayConfig>, options?: IMConfigSetOptions) => {
+    if (isAuthGateBlocked()) return createAuthRequiredIpcError();
     try {
       mutateImOpenClawConfig(() => {
         getIMGatewayManager().setConfig(config, {
@@ -12050,6 +12452,7 @@ if (!gotTheLock) {
   // Called from the global Settings Save button after IM fields have been
   // persisted locally without gateway sync.
   ipcMain.handle('im:config:sync', async () => {
+    if (isAuthGateBlocked()) return createAuthRequiredIpcError();
     try {
       const nextFingerprint = getCurrentImOpenClawConfigFingerprint();
       const previousFingerprint = ensureLastSyncedImOpenClawConfigFingerprint(nextFingerprint);
@@ -14544,13 +14947,16 @@ if (!gotTheLock) {
           enabled: !desktopCompanionManager.getState().preferences.enabled,
         }, CompanionAnalyticsSource.Tray),
         openPanel: () => desktopCompanionManager?.togglePanel(),
+        isAuthGateBlocked,
       });
 
       // Start scheduler polling after the window is ready.
-      try {
-        getCronJobService().startPolling();
-      } catch (err) {
-        console.warn('[Main] LobsterScheduler not available yet:', err);
+      if (!isAuthGateBlocked()) {
+        try {
+          getCronJobService().startPolling();
+        } catch (err) {
+          console.warn('[Main] LobsterScheduler not available yet:', err);
+        }
       }
     };
 
@@ -14728,6 +15134,8 @@ if (!gotTheLock) {
     messageSpeechController = null;
     skillManager?.stopWatching();
     cancelAllMcpOAuthLogins();
+    void neteaseMailDesktop.connection.cancelAuthorization();
+    neteaseMailDesktop.host.invalidate();
     stopMediaPollTimer();
     pendingMediaTasks.clear();
     mediaTaskOwnerById.clear();
@@ -14999,6 +15407,14 @@ if (!gotTheLock) {
     store = await initStore();
     profiler.measure('initStore');
     console.log('[Main] initApp: store initialized');
+    // Resolve and persist the durable installation auth access policy BEFORE
+    // startup writes keyfrom_attribution, enterprise_config, or auto-launch
+    // keys, so fresh installs are accurately classified as login_required.
+    resolvedAuthAccessPolicy = resolveAndPersistAuthAccessPolicy(
+      store.getDatabase(),
+      store,
+      { userDataDir: app.getPath('userData') },
+    ).policy;
     const libraryLocalStore = new LibraryLocalStore(store.getDatabase());
     const emitLibraryChanged = (payload: LibraryChangedPayload): void => {
       for (const window of BrowserWindow.getAllWindows()) {
@@ -15044,7 +15460,10 @@ if (!gotTheLock) {
         signal: AbortSignal.timeout(10_000),
       }),
     });
-    app.once('before-quit', () => usageTitleSync.stop());
+    app.once('before-quit', () => {
+      usageTitleSync.stop();
+      capabilityUsageStore?.flush();
+    });
     configureNativeUsageSessionTitleResolver((sessionKey, jobId) => {
       const agentMatch = /^agent:([^:]+):/.exec(sessionKey);
       const sessionId = getCoworkStore().getSessionIdByScheduledTaskId(
@@ -15157,6 +15576,9 @@ if (!gotTheLock) {
         onRequestFinished: origin => {
           void coworkTurnUsageService?.refreshExactTrace(origin).catch(error => {
             console.warn('[TurnUsage] failed to refresh completed background request usage.', error);
+          });
+          void sideChatTurnUsageService?.refreshExactTrace(origin).catch(error => {
+            console.warn('[TurnUsage] failed to refresh completed side-chat request usage.', error);
           });
         },
         onServerRequestFinished: () => {
@@ -15352,21 +15774,68 @@ if (!gotTheLock) {
     });
     profiler.measure('startAskUserServer');
 
-    void proxyPreferenceReady
-      .then(() => bootstrapOpenClawEngine({ reason: 'startup' }))
-      .then(() => {
+    const startDshAndScheduler = async (reason: string): Promise<void> => {
+      await proxyPreferenceReady;
+      await bootstrapOpenClawEngine({ reason });
+      try {
+        getCronJobService().startPolling();
+      } catch (err) {
+        console.warn('[Main] LobsterScheduler start failed after DSH boot:', err);
+      }
+      void migrateScheduledTaskAnnounceJobs(scheduledTaskHandlerDeps).catch(err => {
+        console.warn('[Main] Scheduled task IM announce job normalization failed:', err);
+      });
+    };
+
+    authGateLifecycle = new AuthGateLifecycleCoordinator({
+      isBlocked: isAuthGateBlocked,
+      startDshAndScheduler: () => startDshAndScheduler('post-login'),
+      startImGateways: () => getIMGatewayManager().startAllEnabled(),
+      stopCoworkSessions: () => {
+        coworkEngineRouter?.stopAllSessions();
+      },
+      stopSchedulerPolling: () => {
         try {
-          getCronJobService().startPolling();
-        } catch (err) {
-          console.warn('[Main] LobsterScheduler start failed after DSH boot:', err);
+          getCronJobService().stopPolling();
+        } catch {
+          // Scheduler may not be initialized yet.
         }
-        void migrateScheduledTaskAnnounceJobs(scheduledTaskHandlerDeps).catch(err => {
-          console.warn('[Main] Scheduled task IM announce job normalization failed:', err);
-        });
-      })
-      .catch(error => {
+      },
+      stopImGateways: async () => {
+        await imGatewayManager?.stopAll();
+      },
+      suspendDsh: async () => {
+        if (dshBootstrap) {
+          await dshBootstrap.suspend();
+        }
+      },
+      setCompanionAuthBlocked: (blocked) => {
+        desktopCompanionManager?.setAuthGateBlocked(blocked);
+      },
+      refreshTrayMenu: () => {
+        updateTrayMenu(() => isQuitting ? null : mainWindow);
+      },
+      log: {
+        info: message => console.log(message),
+        warn: (message, error) => {
+          if (error === undefined) {
+            console.warn(message);
+          } else {
+            console.warn(message, error);
+          }
+        },
+      },
+    });
+
+    if (!isAuthGateBlocked()) {
+      authGateLifecycle.markServicesActive(true);
+      void startDshAndScheduler('startup').catch(error => {
+        authGateLifecycle?.markServicesActive(false);
         console.error('[DSH] Failed to auto-start DSH host on app startup:', error);
       });
+    } else {
+      console.log('[AuthGate] Deferring DSH host, scheduler, and IM startup until authentication completes');
+    }
 
     // ── Step 1: Show window ASAP (zero remote network gating) ─────────
     setContentSecurityPolicy();
@@ -15391,6 +15860,7 @@ if (!gotTheLock) {
     profiler.measure('createWindow');
     desktopCompanionManager = new DesktopCompanionManager({
       enginePhase: getDshBootstrap().getEngineStatus().phase,
+      authGateBlocked: isAuthGateBlocked(),
       reportAnalytics: event => getMainLogReporter().report(event),
       getAnalyticsOwner: () => getStore().get<AppConfigSettings>('app_config')?.usageAnalyticsEnabled === false ? null : getAuthSessionKey() ?? '',
       getTaskInfo: sessionId => {
@@ -15430,17 +15900,29 @@ if (!gotTheLock) {
     });
     console.log('[Main] initApp: window created');
 
-    // Clean up legacy OpenClaw pure disposable caches asynchronously after the
-    // main window is created so removing thousands of NTFS files never blocks boot.
-    void cleanupLegacyOpenClawDisposableCaches(app.getPath('userData'))
-      .then(({ dirsRemoved }) => {
+    // Run legacy experimental DSH model cleanup (stripping obsolete `lobsterai-*`
+    // routes from `~/.dsh` and `<userData>/dsh` while keeping those directories
+    // intact) before removing pure disposable caches, asynchronously after
+    // window creation so neither task ever blocks startup.
+    const deferredUserDataDir = app.getPath('userData');
+    void (async () => {
+      try {
+        await runDeferredLegacyExperimentalDshCleanup({
+          userDataDir: deferredUserDataDir,
+          db: getStore().getDatabase(),
+        });
+      } catch (error) {
+        console.warn('[MigrationV2] deferred experimental DSH cleanup failed (non-fatal):', error);
+      }
+      try {
+        const { dirsRemoved } = await cleanupLegacyOpenClawDisposableCaches(deferredUserDataDir);
         if (dirsRemoved > 0) {
           console.log(`[MigrationV2] deferred disposable cache cleanup removed ${dirsRemoved} dir(s)`);
         }
-      })
-      .catch(error => {
+      } catch (error) {
         console.warn('[MigrationV2] deferred disposable cache cleanup failed (non-fatal):', error);
-      });
+      }
+    })();
 
     // Refresh quota & model caches in background (SWR) without delaying window or DSH spawn.
     if (getAuthTokens()) {
@@ -15491,6 +15973,7 @@ if (!gotTheLock) {
 
     // When skills change (install/enable/disable/delete), re-sync DSH skills policy.
     manager.onSkillsChanged(skillChangeBatch => {
+      if (isAuthGateBlocked()) return;
       syncOpenClawConfig({ reason: 'skills-changed', skillChangeBatch }).catch(error => {
         console.warn('[Main] Failed to sync OpenClaw config after skills change:', error);
       });
@@ -15543,11 +16026,13 @@ if (!gotTheLock) {
     }
 
     // Auto-reconnect IM bots (skipped if initial DSH bootstrap is already syncing IM in Phase 2).
-    getIMGatewayManager()
-      .startAllEnabled()
-      .catch(error => {
-        console.error('[IM] Failed to auto-start enabled gateways:', error);
-      });
+    if (!isAuthGateBlocked()) {
+      getIMGatewayManager()
+        .startAllEnabled()
+        .catch(error => {
+          console.error('[IM] Failed to auto-start enabled gateways:', error);
+        });
+    }
 
     // ── Step 3: Stagger non-urgent background maintenance ────────────
     // Avoid disk/CPU contention while Chromium first-paints and DSH cold-boots.
@@ -15602,7 +16087,9 @@ if (!gotTheLock) {
 
     // Reconcile missed scheduled tasks after system wake from sleep/suspend
     powerMonitor.on('resume', () => {
-      dshBootstrap?.scheduler.reconcileMissedJobs();
+      if (!isAuthGateBlocked()) {
+        dshBootstrap?.scheduler.reconcileMissedJobs();
+      }
     });
 
     // macOS posts this for logout, restart, and shutdown right before it asks

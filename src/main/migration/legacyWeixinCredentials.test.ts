@@ -9,7 +9,7 @@ import { RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
 import { WEIXIN_DEFAULT_BASE_URL, WeixinPlugin } from '../../shared/im/weixin';
 import { MIGRATION_V2_REPORT_KV_KEY, MIGRATION_V2_WEIXIN_CREDENTIALS_KEY } from '../../shared/migration/constants';
 import { runLegacyOpenClawMigration } from './legacyOpenClawMigrator';
-import { migrateLegacyWeixinCredentials, WEIXIN_REAUTH_ITEM } from './legacyWeixinCredentials';
+import { migrateIndexedWeixinAccounts, migrateLegacyWeixinCredentials, WEIXIN_REAUTH_ITEM } from './legacyWeixinCredentials';
 
 let dir: string;
 let state: string;
@@ -103,4 +103,23 @@ test('skips a rebound or explicitly cleared bot during a backfill', () => {
   bind({ ...binding, botToken: '' });
   migrateLegacyWeixinCredentials(db, state, binding);
   expect(read().botToken).toBe('');
+});
+
+test('starts all indexed Weixin accounts on new and already-completed upgrades without reviving removed ones', () => {
+  write(WeixinPlugin.Id + '/accounts.json', ['a-im-bot', 'work@im.bot', 'work-im-bot', 'unavailable']);
+  write(accounts + 'a-im-bot.json', { token: 'primary' });
+  write(accounts + 'work@im.bot.json', { token: 'work', baseUrl: 'https://work.example', userId: 'worker' });
+  write(accounts + 'not-indexed.json', { token: 'removed' });
+  migrateLegacyWeixinCredentials(db, state);
+  migrateIndexedWeixinAccounts(db, state);
+  expect(read()).toMatchObject({
+    accountId: binding.accountId, botToken: 'primary',
+    accounts: [{ accountId: 'work-im-bot', botToken: 'work', baseUrl: 'https://work.example', userId: 'worker' }],
+  });
+  bind({ ...read(), accounts: [] });
+  migrateIndexedWeixinAccounts(db, state);
+  expect(read().accounts).toEqual([]);
+  bind({ ...binding, botToken: '' });
+  migrateIndexedWeixinAccounts(db, state);
+  expect(read().accounts).toBeUndefined();
 });

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
+import { NeteaseMail } from '../../shared/neteaseMail/constants';
 import { selectMarketplaceRegistry } from '../data/mcpRegistry';
 import type { McpRegistryEntry, McpServerConfig } from '../types/mcp';
 import { McpRegistryEntryKind } from '../types/mcp';
@@ -39,22 +40,24 @@ function server(id: string, registryId?: string): McpServerConfig {
 }
 
 describe('curated connector marketplace', () => {
-  test('uses the eight bundled providers for a legacy catalog', () => {
+  test('puts NetEase Mail before the eight bundled providers for a legacy catalog', () => {
     expect(selectMarketplaceRegistry().map(entry => entry.id)).toEqual([
-      'tdx', 'connector-wecom', 'connector-feishu', 'connector-dingtalk', 'connector-github', 'notion-oauth', 'pkulaw', 'baidu-drive',
+      NeteaseMail.RegistryId, 'tdx', 'connector-wecom', 'connector-feishu', 'connector-dingtalk', 'connector-github', 'notion-oauth', 'pkulaw', 'baidu-drive',
     ]);
-    expect(selectMarketplaceRegistry([])).toEqual([]);
+    expect(selectMarketplaceRegistry([]).map(entry => entry.id)).toEqual([NeteaseMail.RegistryId]);
   });
 
   test('keeps only supported providers in published order and uses their bundled icons', () => {
     const feishu = { id: 'connector-feishu', name: 'Feishu', category: 'productivity', transportType: 'skill', icon: 'old.png' };
     const github = { ...feishu, id: 'connector-github', name: 'GitHub' };
     const retired = { ...feishu, id: 'tavily', transportType: 'stdio' };
-    const result = selectMarketplaceRegistry([github, retired, feishu, github]);
-    expect(result[0]).toMatchObject({
+    const mail = { ...feishu, id: NeteaseMail.RegistryId, transportType: 'http' };
+    const result = selectMarketplaceRegistry([github, retired, mail, feishu, github]);
+    expect(result[1]).toMatchObject({
       transportType: 'http', connector: { auth: 'oauth', url: 'https://api.githubcopilot.com/mcp/' },
     });
     expect(result.map(entry => [entry.id, entry.icon])).toEqual([
+      [NeteaseMail.RegistryId, undefined],
       ['connector-github', 'connector-icons/connector-github.png'],
       ['connector-feishu', 'connector-icons/connector-feishu.png'],
     ]);

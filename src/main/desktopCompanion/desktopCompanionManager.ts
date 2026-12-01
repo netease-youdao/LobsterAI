@@ -143,6 +143,7 @@ export interface DesktopCompanionServices {
 
 interface DesktopCompanionOptions {
   enginePhase: OpenClawEnginePhase;
+  authGateBlocked?: boolean;
   store: CompanionStore;
   preloadPath: string;
   rendererDirectory: string;
@@ -166,7 +167,6 @@ export function normalizeCompanionPreferences(value: unknown): DesktopCompanionP
     shortcut: typeof stored.shortcut === 'string' ? stored.shortcut : DEFAULT_DESKTOP_COMPANION_PREFERENCES.shortcut,
     skin: normalizeCompanionSkin(stored.skin),
     selectionToolbar: stored.selectionToolbar !== false,
-    dragAssist: stored.dragAssist !== false,
     contextHints: stored.contextHints !== false,
     selectionToolbarOrder: normalizeCompanionToolbarOrder(stored.selectionToolbarOrder),
     selectionExcludedApps: Array.isArray(stored.selectionExcludedApps)
@@ -218,6 +218,7 @@ function describeDraggedPaths(paths: string[]): DesktopCompanionDropFile[] {
 
 export class DesktopCompanionManager {
   private enginePhase: OpenClawEnginePhase;
+  private authGateBlocked: boolean;
   private pendingPanelSource: AnalyticsSource | null = null;
   private pendingMainPage: DesktopCompanionMainPage | null = null;
   private orb: BrowserWindow | null = null;
@@ -276,6 +277,7 @@ export class DesktopCompanionManager {
 
   constructor(private readonly options: DesktopCompanionOptions) {
     this.enginePhase = options.enginePhase;
+    this.authGateBlocked = options.authGateBlocked === true;
     this.analytics = new CompanionAnalytics(options.reportAnalytics, options.getAnalyticsOwner);
     this.login = new CompanionLoginTracker(this.analytics);
     const { store } = options;
@@ -355,7 +357,7 @@ export class DesktopCompanionManager {
       preferences: () => this.preferences,
       // Selection tools use direct HTTP, not the agent gateway. A gateway restart
       // must not hide their answer card and cancel an otherwise healthy request.
-      isAvailable: () => this.preferences.enabled && !this.snooze && !this.capturing,
+      isAvailable: () => !this.authGateBlocked && this.preferences.enabled && !this.snooze && !this.capturing,
       isCapturing: () => this.capturing,
       createWindow: (surface, focusable) => this.createWindow(surface, focusable),
       setPreferences: patch => { this.setPreferences(patch, AnalyticsSource.Selection); },
@@ -396,9 +398,30 @@ export class DesktopCompanionManager {
     screen.on('display-added', this.reposition);
     screen.on('display-removed', this.reposition);
     screen.on('display-metrics-changed', this.reposition);
-    this.shortcutUnavailable = !this.registerShortcut(this.preferences.shortcut);
+    this.shortcutUnavailable = this.authGateBlocked ? false : !this.registerShortcut(this.preferences.shortcut);
     this.scheduleSnoozeWake();
     this.applyActivity();
+  }
+
+  setAuthGateBlocked(blocked: boolean): void {
+    if (this.disposing || this.authGateBlocked === blocked) return;
+    this.authGateBlocked = blocked;
+    if (blocked) {
+      this.pendingPanelSource = null;
+      this.unregisterShortcut();
+      this.hidePanel();
+      this.languageTools.reset();
+      this.clearTaskAnalytics();
+      this.contextMenu.hide();
+      this.permissionGuide.close();
+      this.stage.clear();
+      this.results.hide();
+      this.applyActivity();
+    } else {
+      this.shortcutUnavailable = !this.registerShortcut(this.preferences.shortcut);
+      this.applyActivity();
+    }
+    this.publish();
   }
 
   isComposerWebContents(webContents: WebContents): boolean {
@@ -460,7 +483,6 @@ export class DesktopCompanionManager {
     if (typeof patch?.shortcut === 'string') next.shortcut = patch.shortcut.trim().slice(0, 100);
     if (typeof patch?.skin === 'string') next.skin = normalizeCompanionSkin(patch.skin);
     if (typeof patch?.selectionToolbar === 'boolean') next.selectionToolbar = patch.selectionToolbar;
-    if (typeof patch?.dragAssist === 'boolean') next.dragAssist = patch.dragAssist;
     if (typeof patch?.contextHints === 'boolean') next.contextHints = patch.contextHints;
     if (Array.isArray(patch?.selectionToolbarOrder)) {
       next.selectionToolbarOrder = normalizeCompanionToolbarOrder(patch.selectionToolbarOrder);
@@ -469,7 +491,7 @@ export class DesktopCompanionManager {
       next.selectionExcludedApps = normalizeCompanionPreferences({ selectionExcludedApps: patch.selectionExcludedApps }).selectionExcludedApps;
     }
     const updatingShortcut = typeof patch?.shortcut === 'string';
-    if (updatingShortcut && !this.registerShortcut(next.shortcut)) {
+    if (updatingShortcut && !this.authGateBlocked && !this.registerShortcut(next.shortcut)) {
       return { success: false, state: this.getState(), error: t('desktopCompanionShortcutConflict') };
     }
     if (updatingShortcut) this.shortcutUnavailable = false;
@@ -509,6 +531,10 @@ export class DesktopCompanionManager {
 
   togglePanel(source: AnalyticsSource = AnalyticsSource.Tray): void {
     if (this.capturing) return;
+    if (this.authGateBlocked) {
+      this.options.openMain(null);
+      return;
+    }
     if (this.pendingPanelSource) { this.pendingPanelSource = null; return; }
     if (this.panelVisible) this.hidePanel();
     else this.showPanel(source);
@@ -618,7 +644,7 @@ export class DesktopCompanionManager {
 
   /** Present only when the gateway can accept tasks and the user enables it. */
   private isPresent(): boolean {
-    return this.isTaskReady() && this.preferences.enabled && !this.snooze;
+    return !this.authGateBlocked && this.isTaskReady() && this.preferences.enabled && !this.snooze;
   }
 
   /** Reconciles windows and system monitors with preferences and snooze. */
@@ -630,7 +656,7 @@ export class DesktopCompanionManager {
     this.selection.sync();
     if (present || this.selection.capability === CompanionCapability.Ready) this.foreground.start();
     else this.foreground.stop();
-    if (present && this.preferences.dragAssist && !this.snooze) this.fileDrag.start();
+    if (present && !this.snooze) this.fileDrag.start();
     else {
       this.fileDrag.stop();
       this.dragProximity.stop();
@@ -832,6 +858,7 @@ export class DesktopCompanionManager {
   // ── Panel ─────────────────────────────────────────────────
 
   private showPanel(source: AnalyticsSource = AnalyticsSource.System): void {
+    if (this.authGateBlocked) return;
     if (!this.isTaskReady()) {
       this.pendingPanelSource = source;
       return;
@@ -1278,7 +1305,7 @@ export class DesktopCompanionManager {
   };
 
   private onGlobalDragStart = (event: FileDragStart): void => {
-    if (!this.isPresent() || !this.preferences.dragAssist || this.snooze || this.capturing) return;
+    if (!this.isPresent() || this.snooze || this.capturing) return;
     const files = describeDraggedPaths(event.paths);
     // macOS tells us what is being dragged; ignore apps, archives and other non-documents.
     if (files.length && !files.some(file => isCompanionDocumentKind(file.kind) || file.kind === FileKind.Folder)) return;
@@ -1299,7 +1326,7 @@ export class DesktopCompanionManager {
   };
 
   private onOrbFileDrag(phase: DesktopCompanionFileDragPhase, kinds: CompanionFileKind[]): void {
-    if (!this.isPresent() || !this.preferences.dragAssist || this.snooze || this.capturing) return;
+    if (!this.isPresent() || this.snooze || this.capturing) return;
     if (phase === DesktopCompanionFileDragPhase.Enter) {
       const known = Array.isArray(kinds) ? kinds.filter(kind => Object.values(FileKind).includes(kind)).slice(0, 8) : [];
       this.stage.showDrop(DesktopCompanionDropSource.Orb, this.draggedFiles, known);
@@ -1313,6 +1340,7 @@ export class DesktopCompanionManager {
   // ── Shortcut, menu, IPC ───────────────────────────────────
 
   private registerShortcut(shortcut: string): boolean {
+    if (this.authGateBlocked) return true;
     if (shortcut === this.registeredShortcut) return true;
     if (shortcut && !/(?:^|\+)(?:CommandOrControl|Command|Cmd|Control|Ctrl|Alt|Option)\+/i.test(shortcut)) return false;
     try {
@@ -1323,6 +1351,16 @@ export class DesktopCompanionManager {
     if (this.registeredShortcut) globalShortcut.unregister(this.registeredShortcut);
     this.registeredShortcut = shortcut;
     return true;
+  }
+
+  private unregisterShortcut(): void {
+    if (!this.registeredShortcut) return;
+    try {
+      globalShortcut.unregister(this.registeredShortcut);
+    } catch {
+      // Ignore unregister errors when shortcut was already released.
+    }
+    this.registeredShortcut = '';
   }
 
   private companionWindows(): Array<BrowserWindow | null> {

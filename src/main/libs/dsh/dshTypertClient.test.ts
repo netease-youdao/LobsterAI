@@ -4,6 +4,9 @@ import { DshOpsAction } from '../../../shared/dshEngine/hostConstants';
 import {
   type DshHttpRequester,
   DshRemoteError,
+  type DshSessionControlFrame,
+  DshSessionControlFrameType,
+  DshSocketErrorCode,
   DshTypertClient,
   type DshWebSocketLike,
 } from './dshTypertClient';
@@ -52,6 +55,31 @@ class FakeWebSocket implements DshWebSocketLike {
 }
 
 describe('DshTypertClient', () => {
+  test('recovers a reset projection read once and propagates a second reset', async () => {
+    const client = new DshTypertClient();
+    const reset = Object.assign(new Error('socket hang up'), { code: DshSocketErrorCode.ConnectionReset });
+    const projection = { values: { subagentCatalog: [] } };
+    const call = vi.spyOn(client, 'call').mockRejectedValueOnce(reset).mockResolvedValueOnce(projection)
+      .mockRejectedValue(reset);
+    await expect(client.getSessionProjections('parent')).resolves.toEqual(projection);
+    expect(call.mock.calls[0]).toEqual(call.mock.calls[1]);
+    await expect(client.getSessionProjections('parent')).rejects.toBe(reset);
+    expect(call).toHaveBeenCalledTimes(4);
+  });
+
+  test('does not retry a cancelled projection read or a host application error', async () => {
+    const client = new DshTypertClient();
+    const controller = new AbortController();
+    const reset = Object.assign(new Error('socket hang up'), { code: DshSocketErrorCode.ConnectionReset });
+    const call = vi.spyOn(client, 'call').mockImplementationOnce(async () => {
+      controller.abort();
+      throw reset;
+    }).mockRejectedValueOnce(new Error('unknown session'));
+    await expect(client.getSessionProjections('parent', controller.signal)).rejects.toBe(reset);
+    await expect(client.getSessionProjections('parent')).rejects.toThrow('unknown session');
+    expect(call).toHaveBeenCalledTimes(2);
+  });
+
   test('concurrent waiters rejoin the same Host with one fresh API peer after mux loss', async () => {
     const sockets: FakeWebSocket[] = [];
     const grants: string[] = [];
@@ -539,11 +567,33 @@ describe('DshTypertClient', () => {
     await client.connect('http://127.0.0.1:41234/?token=tok');
 
     const updateStates: unknown[] = [];
+    const installStates: unknown[] = [];
+    const installLogs: unknown[] = [];
     const pluginChanges: unknown[] = [];
     client.on('remote:plugin-manager/update-state', (payload) => updateStates.push(payload));
+    client.on('remote:plugin-manager/install-state', (payload) => installStates.push(payload));
+    client.on('remote:plugin-manager/install-log', (payload) => installLogs.push(payload));
     client.on('remote:plugin-manager/changed', (payload) => pluginChanges.push(payload));
 
     const openEvents = fakeWs.sent.find((m) => m.endpoint === '$events');
+    fakeWs.triggerMessage({
+      type: 'item',
+      streamId: openEvents!.streamId,
+      value: {
+        type: 'emit',
+        event: 'plugin-manager/install-state',
+        args: [{ requestId: 'ins-1', phase: 'installing', attempt: { registry: null, index: 1, total: 2 } }],
+      },
+    });
+    fakeWs.triggerMessage({
+      type: 'item',
+      streamId: openEvents!.streamId,
+      value: {
+        type: 'emit',
+        event: 'plugin-manager/install-log',
+        args: [{ requestId: 'ins-1', jobId: 'job-1', argv: ['pnpm', 'add', 'foo'], cwd: '/tmp', stream: 'stdout', text: 'Adding foo\n' }],
+      },
+    });
     fakeWs.triggerMessage({
       type: 'item',
       streamId: openEvents!.streamId,
@@ -593,8 +643,96 @@ describe('DshTypertClient', () => {
       },
     });
 
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(installStates).toEqual([
+      { requestId: 'ins-1', phase: 'installing', attempt: { registry: null, index: 1, total: 2 } },
+    ]);
+    expect(installLogs).toEqual([
+      { requestId: 'ins-1', jobId: 'job-1', argv: ['pnpm', 'add', 'foo'], cwd: '/tmp', stream: 'stdout', text: 'Adding foo\n' },
+    ]);
     expect(updateStates).toEqual([{ requestId: 'upd-1', step: 'removing' }]);
     expect(pluginChanges).toEqual([{ reason: 'install' }]);
+
+    await client.close();
+  });
+
+  test('observeSessionControl opens session/control stream and yields baseline and projection frames', async () => {
+    const fakeWs = new FakeWebSocket();
+    const requester: DshHttpRequester = async (url) => {
+      if (url.includes('/connect?')) {
+        return {
+          status: 302,
+          headers: { 'set-cookie': ['dsh-auth-ctl=1; Path=/'] },
+          body: '',
+        };
+      }
+      return { status: 200, headers: {}, body: '{}' };
+    };
+
+    const client = new DshTypertClient({
+      requester,
+      webSocketFactory: () => {
+        queueMicrotask(() => {
+          fakeWs.triggerOpen();
+          queueMicrotask(() => {
+            const openEvents = fakeWs.sent.find((m) => m.endpoint === '$events');
+            fakeWs.triggerMessage({
+              type: 'item',
+              streamId: openEvents!.streamId,
+              value: { type: 'ready', clientId: 'c-ctl', host: { home: '/tmp' } },
+            });
+          });
+        });
+        return fakeWs;
+      },
+    });
+
+    await client.connect('http://127.0.0.1:41234/?token=tok');
+
+    const frames: DshSessionControlFrame[] = [];
+    const consumePromise = (async () => {
+      for await (const frame of client.observeSessionControl()) {
+        frames.push(frame);
+      }
+    })();
+
+    await vi.waitFor(() => {
+      expect(fakeWs.sent.some((m) => m.endpoint === 'session/control')).toBe(true);
+    });
+    const openFrame = fakeWs.sent.find((m) => m.endpoint === 'session/control')!;
+    expect(openFrame.payload).toEqual({ args: {} });
+    const streamId = openFrame.streamId as string;
+
+    const baselineFrame: DshSessionControlFrame = {
+      type: DshSessionControlFrameType.Baseline,
+      value: {
+        projections: {
+          'dsh-1': {
+            asOfSeq: 4,
+            values: {
+              contextPressure: { projectedTokens: 12_000, contextWindow: 200_000 },
+              contextBreakdown: { systemTokens: 3_000, toolsTokens: 2_000, messageTokens: 7_000 },
+            },
+          },
+        },
+      },
+    };
+    const projectionFrame: DshSessionControlFrame = {
+      type: DshSessionControlFrameType.Projection,
+      sessionId: 'dsh-1',
+      seq: 5,
+      changes: [
+        { key: 'contextPressure', val: { projectedTokens: 15_000, contextWindow: 200_000 } },
+      ],
+    };
+
+    fakeWs.triggerMessage({ type: 'item', streamId, value: baselineFrame });
+    fakeWs.triggerMessage({ type: 'item', streamId, value: projectionFrame });
+    fakeWs.triggerMessage({ type: 'end', streamId });
+
+    await consumePromise;
+    expect(frames).toEqual([baselineFrame, projectionFrame]);
 
     await client.close();
   });

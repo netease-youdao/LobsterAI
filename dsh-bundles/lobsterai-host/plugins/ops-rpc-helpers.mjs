@@ -38,10 +38,22 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
     : p.customSystemPrompt === null
       ? { customSystemPrompt: '' }
       : {};
+  const mediaTurnInstructionPatch = typeof p.mediaTurnInstruction === 'string'
+    ? { mediaTurnInstruction: p.mediaTurnInstruction }
+    : p.mediaTurnInstruction === null
+      ? { mediaTurnInstruction: '' }
+      : {};
+
+  const goalToolsEnabledPatch = base.goalToolsEnabled === true || p.goalToolsEnabled === true
+    ? { goalToolsEnabled: true }
+    : typeof p.goalToolsEnabled === 'boolean'
+      ? { goalToolsEnabled: p.goalToolsEnabled }
+      : {};
 
   const context = {
     ...base,
     ...(typeof p.userQuestionsDisabled === 'boolean' ? { userQuestionsDisabled: p.userQuestionsDisabled } : {}),
+    ...goalToolsEnabledPatch,
     ...(typeof p.agentId === 'string' ? { agentId: p.agentId } : {}),
     ...(typeof p.coworkSessionId === 'string' ? { coworkSessionId: p.coworkSessionId } : {}),
     ...(typeof p.traceId === 'string' && p.traceId.length > 0 ? { traceId: p.traceId } : {}),
@@ -49,12 +61,24 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
     ...(Array.isArray(p.allowedSkillIds) || p.allowedSkillIds === null
       ? { allowedSkillIds: p.allowedSkillIds }
       : {}),
+    ...(Array.isArray(p.selectedSkillIds)
+      ? {
+          selectedSkillIds: p.selectedSkillIds
+            .filter((s) => typeof s === 'string')
+            .map((s) => s.trim())
+            .filter((s) => s.length > 0),
+        }
+      : p.selectedSkillIds === null
+        ? { selectedSkillIds: [] }
+        : {}),
     ...customSystemPromptPatch,
     ...(typeof p.officeAgentPrompt === 'string' && p.officeAgentPrompt.trim().length > 0
       ? { officeAgentPrompt: p.officeAgentPrompt }
       : {}),
+    ...mediaTurnInstructionPatch,
     ...(typeof p.executionMode === 'string' ? { executionMode: p.executionMode } : {}),
     ...(typeof p.memoryEnabled === 'boolean' ? { memoryEnabled: p.memoryEnabled } : {}),
+    ...(typeof p.sideChat === 'boolean' ? { sideChat: p.sideChat } : {}),
     ...(nextPreset ? { permissionPreset: nextPreset } : {}),
     permissionPresetExplicit,
     ...(mergedUnlocked.size > 0 ? { unlockedCapabilities: [...mergedUnlocked] } : {}),

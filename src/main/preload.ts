@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
 
 import type { GenerateSessionTitleRequest } from '../common/sessionTitle';
 import { IpcChannel as ScheduledTaskIpc } from '../scheduledTask/constants';
+import type { ScheduledRunSessionRequest } from '../scheduledTask/types';
 import { AccountMenuMoreIpc } from '../shared/accountMenuMore/constants';
 import {
   type ActivityHostExecuteActionInput,
@@ -45,6 +46,7 @@ import {
   type AsrRealtimeSessionRequest,
 } from '../shared/asr/constants';
 import {
+  type AuthAccessState,
   AuthIpcChannel,
   type AuthLifecycleEvent,
   type AuthSessionChangedEvent,
@@ -72,6 +74,8 @@ import {
 } from '../shared/browserWebAccess/constants';
 import type { BrowserPasskeyRequest } from '../shared/browserWebAccess/passkeys';
 import { ClipboardIpc } from '../shared/clipboard/constants';
+import { ContextCleanupIpcChannel } from '../shared/contextCleanup/constants';
+import type { ContextCleanupTargetItem } from '../shared/contextCleanup/types';
 import type { CoworkBrowserAnnotationMessageBatch } from '../shared/cowork/browserAnnotations';
 import type {
   CoworkBtwAbortRequest,
@@ -89,6 +93,28 @@ import {
 import type { CoworkTurnUsage } from '../shared/cowork/llmTurnUsage';
 import type { CoworkSearchMessageCursor } from '../shared/cowork/search';
 import type { CoworkSessionFilterQuery } from '../shared/cowork/sessionFilter';
+import {
+  type CoworkSideChatActionResponse,
+  type CoworkSideChatCreateRequest,
+  type CoworkSideChatCreateResponse,
+  type CoworkSideChatDeleteRequest,
+  type CoworkSideChatGetResponse,
+  CoworkSideChatIpcChannel,
+  type CoworkSideChatListResponse,
+  type CoworkSideChatPermissionRequest,
+  type CoworkSideChatPromoteRequest,
+  type CoworkSideChatPromoteResponse,
+  type CoworkSideChatRenameRequest,
+  type CoworkSideChatRenameResponse,
+  type CoworkSideChatRespondPermissionRequest,
+  type CoworkSideChatSendRequest,
+  type CoworkSideChatStopRequest,
+  type CoworkSideChatStreamMessageEvent,
+  type CoworkSideChatStreamMessageUpdateEvent,
+  type CoworkSideChatStreamMetaChangedEvent,
+  type CoworkSideChatStreamPermissionResolvedEvent,
+  type CoworkSideChatStreamStatusEvent,
+} from '../shared/cowork/sideChat';
 import {
   DataMigrationIpc,
   type DataMigrationPreviewRequest,
@@ -109,7 +135,6 @@ import { CompanionPermissionGuideIpc } from '../shared/desktopCompanion/permissi
 import { CompanionResultIpc } from '../shared/desktopCompanion/results';
 import { CompanionScreenshotIpc } from '../shared/desktopCompanion/screenshot';
 import { DialogIpc } from '../shared/dialog/constants';
-import { DshIpcChannel } from '../shared/dshEngine/constants';
 import { DshHostIpc } from '../shared/dshEngine/hostConstants';
 import {
   EnterpriseAccountIpcChannel,
@@ -160,6 +185,8 @@ import type {
 } from '../shared/media/defaultPolicy';
 import { MigrationV2Ipc } from '../shared/migration/constants';
 import { type ModelPresetId, ModelPresetIpc } from '../shared/modelPresets/constants';
+import { NeteaseMailIpc } from '../shared/neteaseMail/constants';
+import type { NeteaseMailAuthorizationOptions, NeteaseMailBridge, NeteaseMailConfirmationReference, NeteaseMailConfirmationRequest } from '../shared/neteaseMail/types';
 import { OpenClawEngineIpc } from '../shared/openclawEngine/constants';
 import { OpenClawUserConfigIpc } from '../shared/openclawUserConfig/constants';
 import { PermissionIpcChannel } from '../shared/permissions/constants';
@@ -337,6 +364,13 @@ contextBridge.exposeInMainWorld('electron', {
     },
   },
   mcp: {
+    neteaseMail: {
+      getAvailability: (reference?: NeteaseMailConfirmationReference) => ipcRenderer.invoke(NeteaseMailIpc.Availability, reference),
+      authorize: (options?: NeteaseMailAuthorizationOptions) => ipcRenderer.invoke(NeteaseMailIpc.Authorize, options),
+      cancelAuthorization: () => ipcRenderer.invoke(NeteaseMailIpc.CancelAuthorization),
+      disconnect: () => ipcRenderer.invoke(NeteaseMailIpc.Disconnect),
+      resolveConfirmation: (request: NeteaseMailConfirmationRequest) => ipcRenderer.invoke(NeteaseMailIpc.ResolveConfirmation, request),
+    } satisfies NeteaseMailBridge,
     list: () => ipcRenderer.invoke(McpIpcChannel.List),
     create: (data: any) => ipcRenderer.invoke(McpIpcChannel.Create, data),
     update: (id: string, data: any) => ipcRenderer.invoke(McpIpcChannel.Update, id, data),
@@ -508,18 +542,17 @@ contextBridge.exposeInMainWorld('electron', {
   generateSessionTitle: (request: GenerateSessionTitleRequest) =>
     ipcRenderer.invoke(CoworkIpcChannel.GenerateSessionTitle, request),
   getRecentCwds: (limit?: number) => ipcRenderer.invoke('get-recent-cwds', limit),
-  dsh: {
-    getState: () => ipcRenderer.invoke(DshIpcChannel.GetState),
-    getConfig: () => ipcRenderer.invoke(DshIpcChannel.GetConfig),
-    setEnabled: (enabled: boolean) => ipcRenderer.invoke(DshIpcChannel.SetEnabled, enabled),
-    openWorkbench: () => ipcRenderer.invoke(DshIpcChannel.OpenWorkbench),
-    stop: () => ipcRenderer.invoke(DshIpcChannel.Stop),
-  },
   decisionModel: {
     getConfig: () => ipcRenderer.invoke(DecisionModelIpcChannel.GetConfig),
     saveConfig: (update: DecisionModelConfigUpdate) => ipcRenderer.invoke(DecisionModelIpcChannel.SaveConfig, update),
     testConnection: (draft: DecisionModelConfigUpdate) =>
       ipcRenderer.invoke(DecisionModelIpcChannel.TestConnection, draft),
+  },
+  contextCleanup: {
+    scan: (options?: { idleDays?: number }) => ipcRenderer.invoke(ContextCleanupIpcChannel.Scan, options),
+    apply: (items: ContextCleanupTargetItem[]) => ipcRenderer.invoke(ContextCleanupIpcChannel.Apply, items),
+    undo: (undoToken: string) => ipcRenderer.invoke(ContextCleanupIpcChannel.Undo, undoToken),
+    dismiss: () => ipcRenderer.invoke(ContextCleanupIpcChannel.Dismiss),
   },
   providerModels: {
     discover: (request: ProviderModelDiscoveryRequest) =>
@@ -830,6 +863,56 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.SubmitBtw, options),
     abortBtw: (options: CoworkBtwAbortRequest): Promise<CoworkBtwAbortResponse> =>
       ipcRenderer.invoke(CoworkIpcChannel.AbortBtw, options),
+    sideChat: {
+      list: (options: { parentSessionId: string }): Promise<CoworkSideChatListResponse> =>
+        ipcRenderer.invoke(CoworkSideChatIpcChannel.List, options),
+      get: (options: { sideChatId: string }): Promise<CoworkSideChatGetResponse> =>
+        ipcRenderer.invoke(CoworkSideChatIpcChannel.Get, options),
+      create: (options: CoworkSideChatCreateRequest): Promise<CoworkSideChatCreateResponse> =>
+        ipcRenderer.invoke(CoworkSideChatIpcChannel.Create, options),
+      sendMessage: (options: CoworkSideChatSendRequest): Promise<CoworkSideChatActionResponse> =>
+        ipcRenderer.invoke(CoworkSideChatIpcChannel.SendMessage, options),
+      stop: (options: CoworkSideChatStopRequest): Promise<CoworkSideChatActionResponse> =>
+        ipcRenderer.invoke(CoworkSideChatIpcChannel.Stop, options),
+      rename: (options: CoworkSideChatRenameRequest): Promise<CoworkSideChatRenameResponse> =>
+        ipcRenderer.invoke(CoworkSideChatIpcChannel.Rename, options),
+      delete: (options: CoworkSideChatDeleteRequest): Promise<CoworkSideChatActionResponse> =>
+        ipcRenderer.invoke(CoworkSideChatIpcChannel.Delete, options),
+      promote: (options: CoworkSideChatPromoteRequest): Promise<CoworkSideChatPromoteResponse> =>
+        ipcRenderer.invoke(CoworkSideChatIpcChannel.Promote, options),
+      respondPermission: (options: CoworkSideChatRespondPermissionRequest): Promise<CoworkSideChatActionResponse> =>
+        ipcRenderer.invoke(CoworkSideChatIpcChannel.RespondPermission, options),
+      onStreamMessage: (callback: (data: CoworkSideChatStreamMessageEvent) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, data: CoworkSideChatStreamMessageEvent) => callback(data);
+        ipcRenderer.on(CoworkSideChatIpcChannel.StreamMessage, handler);
+        return () => ipcRenderer.removeListener(CoworkSideChatIpcChannel.StreamMessage, handler);
+      },
+      onStreamMessageUpdate: (callback: (data: CoworkSideChatStreamMessageUpdateEvent) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, data: CoworkSideChatStreamMessageUpdateEvent) => callback(data);
+        ipcRenderer.on(CoworkSideChatIpcChannel.StreamMessageUpdate, handler);
+        return () => ipcRenderer.removeListener(CoworkSideChatIpcChannel.StreamMessageUpdate, handler);
+      },
+      onStreamStatus: (callback: (data: CoworkSideChatStreamStatusEvent) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, data: CoworkSideChatStreamStatusEvent) => callback(data);
+        ipcRenderer.on(CoworkSideChatIpcChannel.StreamStatus, handler);
+        return () => ipcRenderer.removeListener(CoworkSideChatIpcChannel.StreamStatus, handler);
+      },
+      onStreamMetaChanged: (callback: (data: CoworkSideChatStreamMetaChangedEvent) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, data: CoworkSideChatStreamMetaChangedEvent) => callback(data);
+        ipcRenderer.on(CoworkSideChatIpcChannel.StreamMetaChanged, handler);
+        return () => ipcRenderer.removeListener(CoworkSideChatIpcChannel.StreamMetaChanged, handler);
+      },
+      onStreamPermission: (callback: (data: CoworkSideChatPermissionRequest) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, data: CoworkSideChatPermissionRequest) => callback(data);
+        ipcRenderer.on(CoworkSideChatIpcChannel.StreamPermission, handler);
+        return () => ipcRenderer.removeListener(CoworkSideChatIpcChannel.StreamPermission, handler);
+      },
+      onStreamPermissionResolved: (callback: (data: CoworkSideChatStreamPermissionResolvedEvent) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, data: CoworkSideChatStreamPermissionResolvedEvent) => callback(data);
+        ipcRenderer.on(CoworkSideChatIpcChannel.StreamPermissionResolved, handler);
+        return () => ipcRenderer.removeListener(CoworkSideChatIpcChannel.StreamPermissionResolved, handler);
+      },
+    },
     submitSteer: (options: { sessionId: string; text: string; clientSteerId: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.SubmitSteer, options),
     runGoalCommand: (options: { sessionId: string; command: string }) =>
@@ -1617,7 +1700,7 @@ contextBridge.exposeInMainWorld('electron', {
     countRuns: (taskId: string) => ipcRenderer.invoke(ScheduledTaskIpc.CountRuns, taskId),
     listAllRuns: (limit?: number, offset?: number, filter?: any) =>
       ipcRenderer.invoke(ScheduledTaskIpc.ListAllRuns, limit, offset, filter),
-    resolveSession: (input: string | { sessionId?: string | null; sessionKey?: string | null }) =>
+    resolveSession: (input: string | ScheduledRunSessionRequest) =>
       ipcRenderer.invoke(ScheduledTaskIpc.ResolveSession, input),
 
     // Delivery channels
@@ -1661,6 +1744,7 @@ contextBridge.exposeInMainWorld('electron', {
     selectSession: (sessionId: string, presetId: ModelPresetId, thinkingLevel?: ModelThinkingLevel) => ipcRenderer.invoke(ModelPresetIpc.SelectSession, sessionId, presetId, thinkingLevel),
   },
   auth: {
+    getAccessState: (): Promise<AuthAccessState> => ipcRenderer.invoke(AuthIpcChannel.GetAccessState),
     login: (loginUrl?: string) => ipcRenderer.invoke(AuthIpcChannel.Login, { loginUrl }),
     cancelLogin: () => ipcRenderer.invoke(AuthIpcChannel.CancelLogin),
     exchange: (code: string) => ipcRenderer.invoke(AuthIpcChannel.Exchange, { code }),
@@ -1703,6 +1787,11 @@ contextBridge.exposeInMainWorld('electron', {
       const handler = (_event: Electron.IpcRendererEvent, data: AuthLifecycleEvent) => callback(data);
       ipcRenderer.on(AuthIpcChannel.LifecycleEvent, handler);
       return () => ipcRenderer.removeListener(AuthIpcChannel.LifecycleEvent, handler);
+    },
+    onAccessStateChanged: (callback: (state: AuthAccessState) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, data: AuthAccessState) => callback(data);
+      ipcRenderer.on(AuthIpcChannel.AccessStateChanged, handler);
+      return () => ipcRenderer.removeListener(AuthIpcChannel.AccessStateChanged, handler);
     },
   },
   imageCreation: {
@@ -1884,6 +1973,54 @@ contextBridge.exposeInMainWorld('electron', {
     ) => ipcRenderer.invoke(DshHostIpc.InstallPlugin, request),
     cancelPluginInstall: (requestId: string) =>
       ipcRenderer.invoke(DshHostIpc.CancelPluginInstall, requestId),
+    onPluginInstallState: (
+      listener: (progress: {
+        requestId: string;
+        phase: string;
+        attempt?: { registry: string | null; index: number; total: number };
+      }) => void,
+    ) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        progress: {
+          requestId: string;
+          phase: string;
+          attempt?: { registry: string | null; index: number; total: number };
+        },
+      ) => listener(progress);
+      ipcRenderer.on(DshHostIpc.PluginInstallState, handler);
+      return () => {
+        ipcRenderer.removeListener(DshHostIpc.PluginInstallState, handler);
+      };
+    },
+    onPluginInstallLog: (
+      listener: (chunk: {
+        requestId?: string;
+        jobId: string;
+        argv: string[];
+        cwd: string;
+        stream: 'stdout' | 'stderr';
+        text: string;
+        exitCode?: number | null;
+      }) => void,
+    ) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        chunk: {
+          requestId?: string;
+          jobId: string;
+          argv: string[];
+          cwd: string;
+          stream: 'stdout' | 'stderr';
+          text: string;
+          exitCode?: number | null;
+        },
+      ) => listener(chunk);
+      ipcRenderer.on(DshHostIpc.PluginInstallLog, handler);
+      return () => {
+        ipcRenderer.removeListener(DshHostIpc.PluginInstallLog, handler);
+      };
+    },
     removePlugin: (packageName: string) => ipcRenderer.invoke(DshHostIpc.RemovePlugin, packageName),
     setPluginEnabled: (packageName: string, enabled: boolean) =>
       ipcRenderer.invoke(DshHostIpc.SetPluginEnabled, packageName, enabled),

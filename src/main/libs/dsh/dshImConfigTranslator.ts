@@ -5,7 +5,8 @@
 import path from 'node:path';
 
 import { RetainedImPlatform } from '../../../shared/dshEngine/hostConstants';
-import { legacyWeixinAccountId, WeixinPlugin } from '../../../shared/im/weixin';
+import { DEFAULT_IM_INSTANCE_ID, resolveImAgentBinding } from '../../../shared/im/agentBinding';
+import { legacyWeixinAccountId, type WeixinAccountConfig, WeixinPlugin } from '../../../shared/im/weixin';
 import type { DshChannelInstanceConfig } from '../../im/dshChannelsBridge';
 import { wecomDuplicateOwners } from '../../im/wecomConnections';
 
@@ -18,28 +19,6 @@ const MULTI_INSTANCE_PLATFORMS: readonly RetainedImPlatform[] = [
   RetainedImPlatform.Discord,
   RetainedImPlatform.Popo,
 ];
-
-function resolveBindingAgentId(
-  bindings: Record<string, string> | undefined,
-  platform: string,
-  instanceId?: string,
-): string {
-  if (!bindings) return 'main';
-  if (instanceId) {
-    const exact = bindings[`${platform}:${instanceId}`];
-    if (exact) return exact;
-    const prefix = `${platform}:`;
-    for (const [key, value] of Object.entries(bindings)) {
-      if (key.startsWith(prefix)) {
-        const suffix = key.slice(prefix.length);
-        if (suffix === instanceId || instanceId.startsWith(suffix)) {
-          return value;
-        }
-      }
-    }
-  }
-  return bindings[platform] || 'main';
-}
 
 export function buildDshImChannelInstances(options: {
   imConfig: Record<string, unknown>;
@@ -64,8 +43,8 @@ export function buildDshImChannelInstances(options: {
       const inst = raw as Record<string, unknown>;
       const instanceId = typeof inst.instanceId === 'string' && inst.instanceId.trim()
         ? inst.instanceId.trim()
-        : 'default';
-      const agentId = resolveBindingAgentId(bindings, platform, instanceId);
+        : DEFAULT_IM_INSTANCE_ID;
+      const agentId = resolveImAgentBinding(bindings, platform, instanceId);
       result.push({
         platform,
         instanceId,
@@ -80,20 +59,31 @@ export function buildDshImChannelInstances(options: {
   // Weixin (single-instance or accounts-based)
   const weixin = imConfig[RetainedImPlatform.Weixin];
   if (weixin && typeof weixin === 'object') {
-    const rec = weixin as Record<string, unknown>;
-    const agentId = resolveBindingAgentId(bindings, RetainedImPlatform.Weixin, 'default');
-    const account = typeof rec.accountId === 'string' ? legacyWeixinAccountId(rec.accountId) : '';
-    const legacyContextFile = options.userDataDir && account
-      ? path.join(options.userDataDir, 'openclaw', 'state', WeixinPlugin.Id, 'accounts', account + '.context-tokens.json')
-      : undefined;
-    result.push({
-      platform: RetainedImPlatform.Weixin,
-      instanceId: 'default',
-      enabled: rec.enabled === true,
-      agentId,
-      cwd: getDefaultCwd?.(agentId),
-      config: { ...rec, legacyContextFile },
-    });
+    const { accounts = [], ...primary } = weixin as WeixinAccountConfig & Record<string, unknown>;
+    const seen = new Set<string>();
+    for (const account of [primary, ...(Array.isArray(accounts) ? accounts : [])]) {
+      if (!account || (account !== primary && typeof account.accountId !== 'string')) continue;
+      const id = legacyWeixinAccountId(account.accountId || '');
+      if (seen.has(id) || (!id && account !== primary)) continue;
+      seen.add(id);
+      const instanceId = account === primary ? DEFAULT_IM_INSTANCE_ID : id;
+      const agentId = resolveImAgentBinding(bindings, RetainedImPlatform.Weixin, instanceId);
+      const legacyContextFile = options.userDataDir && id
+        ? path.join(options.userDataDir, 'openclaw', 'state', WeixinPlugin.Id, 'accounts', id + '.context-tokens.json')
+        : undefined;
+      const allowed = primary.allowFrom;
+      const allowFrom = account !== primary && account.userId && Array.isArray(allowed) && allowed.length && !allowed.includes('*')
+        ? [...new Set([...allowed.filter(peer => peer !== primary.userId), account.userId])]
+        : allowed;
+      result.push({
+        platform: RetainedImPlatform.Weixin, instanceId, enabled: primary.enabled === true, agentId,
+        cwd: getDefaultCwd?.(agentId),
+        config: {
+          ...primary, accountId: account.accountId, legacyAccountId: id, botToken: account.botToken,
+          baseUrl: account.baseUrl, userId: account.userId, allowFrom, legacyContextFile,
+        },
+      });
+    }
   }
 
   return result;

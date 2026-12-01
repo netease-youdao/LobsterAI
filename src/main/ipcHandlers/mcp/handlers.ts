@@ -12,12 +12,14 @@ import {
   type McpOAuthStatusResult,
 } from '../../../shared/mcp/auth';
 import { isCliConnectorId } from '../../../shared/mcp/cliConnector';
-import { McpIpcChannel } from '../../../shared/mcp/constants';
+import { McpIpcChannel, McpMarketplaceSource } from '../../../shared/mcp/constants';
 import {
   McpToolDiscoveryErrorCode,
   type McpToolDiscoveryResult,
 } from '../../../shared/mcp/toolDiscovery';
 import { normalizeMcpServerUrlInput } from '../../../shared/mcp/url';
+import { NeteaseMail } from '../../../shared/neteaseMail/constants';
+import { createAuthRequiredIpcError } from '../../libs/authAccessPolicy';
 import { connectCliAccount } from '../../mcp/cliMarketplaceLogin';
 import { marketplaceOAuthProvider, PKULAW_RESOURCE, runMarketplaceLogin } from '../../mcp/marketplaceOAuth';
 import {
@@ -33,14 +35,22 @@ import {
   McpToolDiscoveryTimeoutMs,
   normalizeMcpToolDiscoveryRequest,
 } from '../../mcp/mcpToolDiscovery';
+import type { NeteaseMailConnection } from '../../mcp/neteaseMailConnection';
+import { NeteaseMailIntegration } from '../../mcp/neteaseMailIntegration';
 import { startQichachaMcpApiKeyLogin } from '../../mcp/qichachaMcpAuth';
+import { registerNeteaseMailHandlers } from './neteaseMail';
 
 export interface McpHandlerDeps {
   getAuthTokens?: () => { accessToken: string } | null;
   getAuthSessionKey?: () => string | null;
+  getMainWindow?: () => BrowserWindow | null;
+  mail?: NeteaseMailConnection;
   getMcpRuntime: () => McpRuntime;
+  getMcpMarketplaceUrl: () => string;
+  fetchMarketplaceText?: (url: string) => Promise<string>;
   syncDshConfig: (options: { reason: string }) => Promise<{ success: boolean; changed: boolean }>;
   getMcpOAuthManager: () => McpOAuthManager | null;
+  isAuthGateBlocked?: () => boolean;
 }
 
 function isOAuthRemoteServer(server: McpServerRecord | null): server is McpServerRecord {
@@ -339,10 +349,18 @@ function buildQichachaServerData(
 }
 
 export function registerMcpHandlers(deps: McpHandlerDeps): void {
-  const { getMcpRuntime, syncDshConfig, getMcpOAuthManager } = deps;
+  const {
+    getMcpRuntime,
+    getMcpMarketplaceUrl,
+    fetchMarketplaceText = fetchText,
+    syncDshConfig,
+    getMcpOAuthManager,
+  } = deps;
   const syncMcpConfig = createSerializedMcpConfigSync(syncDshConfig);
 
-  const clearOAuthCredentials = (server: McpServerRecord): void => {
+  if (deps.mail && deps.getMainWindow) registerNeteaseMailHandlers(deps.getMainWindow, new NeteaseMailIntegration(deps.mail));
+  const clearOAuthCredentials = async (server: McpServerRecord): Promise<void> => {
+    if (server.registryId === NeteaseMail.RegistryId && deps.mail) await deps.mail.clearCredentials();
     cancelMcpOAuthLogin(server.id);
     getMcpOAuthManager()?.deleteToken(server.id);
   };
@@ -397,6 +415,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       },
     ) => {
       try {
+        if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
         const mcpRuntime = getMcpRuntime();
         const normalizedData = normalizeMcpServerInput(data as McpServerFormData) as McpServerFormData;
         // Multiple renderer windows may request the same marketplace installation.
@@ -443,11 +462,12 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       },
     ) => {
       try {
+        if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
         const mcpRuntime = getMcpRuntime();
         const normalizedData = normalizeMcpServerInput(data as Partial<McpServerFormData>);
         const existing = mcpRuntime.getStore().getServer(id);
         if (isOAuthRemoteServer(existing) && isMcpOAuthIdentityRemoved(existing, normalizedData)) {
-          clearOAuthCredentials(existing);
+          await clearOAuthCredentials(existing);
         }
         const server = mcpRuntime.getStore().updateServer(id, normalizedData);
         if (server?.enabled) {
@@ -465,10 +485,11 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   );
 
   ipcMain.handle(McpIpcChannel.Delete, async (_event, id: string) => {
+    if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
     try {
       const mcpRuntime = getMcpRuntime();
       const existing = mcpRuntime.getStore().getServer(id);
-      if (isOAuthRemoteServer(existing)) clearOAuthCredentials(existing);
+      if (isOAuthRemoteServer(existing)) await clearOAuthCredentials(existing);
       mcpRuntime.getStore().deleteServer(id);
       await syncMcpConfig('mcp-server-deleted');
       return { success: true, servers: mcpRuntime.getDisplayServers() };
@@ -481,6 +502,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   });
 
   ipcMain.handle(McpIpcChannel.DeleteByRegistryId, async (_event, registryId: string) => {
+    if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
     try {
       const normalizedRegistryId = registryId.trim();
       if (!normalizedRegistryId) {
@@ -492,7 +514,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
         .listServers()
         .filter(server => server.registryId === normalizedRegistryId);
       for (const server of matchingServers) {
-        if (isOAuthRemoteServer(server)) clearOAuthCredentials(server);
+        if (isOAuthRemoteServer(server)) await clearOAuthCredentials(server);
         store.deleteServer(server.id);
       }
       await syncMcpConfig('mcp-registry-deleted');
@@ -506,6 +528,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   });
 
   ipcMain.handle(McpIpcChannel.SetEnabled, async (_event, options: { id: string; enabled: boolean }) => {
+    if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
     try {
       const mcpRuntime = getMcpRuntime();
       mcpRuntime.getStore().setEnabled(options.id, options.enabled);
@@ -513,6 +536,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
         mcpRuntime.ensureLaunchResolution(options.id, 'mcp-server-enabled');
       } else {
         cancelMcpOAuthLogin(options.id);
+        if (mcpRuntime.getStore().getServer(options.id)?.registryId === NeteaseMail.RegistryId) deps.mail?.invalidateConfirmations();
       }
       await syncMcpConfig('mcp-server-toggled');
       return { success: true, servers: mcpRuntime.getDisplayServers() };
@@ -527,6 +551,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   ipcMain.handle(
     McpIpcChannel.SetEnabledByRegistryId,
     async (_event, options: { registryId: string; enabled: boolean }) => {
+      if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
       try {
         const normalizedRegistryId = options.registryId.trim();
         if (!normalizedRegistryId) {
@@ -543,6 +568,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
             mcpRuntime.ensureLaunchResolution(server.id, 'mcp-registry-enabled');
           } else {
             cancelMcpOAuthLogin(server.id);
+            if (normalizedRegistryId === NeteaseMail.RegistryId) deps.mail?.invalidateConfirmations();
           }
         }
         await syncMcpConfig('mcp-registry-toggled');
@@ -585,7 +611,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
         const launch = await getMcpRuntime().resolveToolDiscoveryLaunch(request);
         if (launch.transportType !== 'stdio' && request.serverId) {
           const saved = getMcpRuntime().getStore().getServer(request.serverId);
-          if (isOAuthRemoteServer(saved)) {
+          if (isOAuthRemoteServer(saved) && saved.registryId !== NeteaseMail.RegistryId) {
             const authHeaders = await getMcpOAuthManager()
               ?.resolveAuthorizationHeaders(saved.id)
               .catch((): null => null);
@@ -662,7 +688,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
 
   ipcMain.handle(McpIpcChannel.OAuthLogin, async (_event, id: string): Promise<McpOAuthActionResult> => {
     const server = getMcpRuntime().getStore().getServer(id);
-    if (!isOAuthRemoteServer(server)) {
+    if (!isOAuthRemoteServer(server) || server.registryId === NeteaseMail.RegistryId) {
       return { success: false, code: McpOAuthErrorCode.NotOAuthServer, error: 'This MCP server does not use OAuth.' };
     }
     if (!server.enabled) {
@@ -736,7 +762,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
 
   ipcMain.handle(McpIpcChannel.OAuthLogout, async (_event, id: string): Promise<McpOAuthActionResult> => {
     const server = getMcpRuntime().getStore().getServer(id);
-    if (!isOAuthRemoteServer(server)) {
+    if (!isOAuthRemoteServer(server) || server.registryId === NeteaseMail.RegistryId) {
       return { success: false, code: McpOAuthErrorCode.NotOAuthServer, error: 'This MCP server does not use OAuth.' };
     }
     const oauthManager = getMcpOAuthManager();
@@ -750,7 +776,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   });
 
   ipcMain.handle(McpIpcChannel.OAuthStatus, async (): Promise<McpOAuthStatusResult> => {
-    const servers = getMcpRuntime().getStore().listServers().filter(isOAuthRemoteServer);
+    const servers = getMcpRuntime().getStore().listServers().filter(server => isOAuthRemoteServer(server) && server.registryId !== NeteaseMail.RegistryId);
     if (servers.length === 0) return { success: true, states: {} };
     const oauthManager = getMcpOAuthManager();
     const states: Record<string, McpOAuthState> = {};
@@ -778,24 +804,23 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       try {
         const marketplace = JSON.parse(await fs.promises.readFile(localCatalogPath, 'utf8'));
         console.log('[MCP] using local marketplace catalog from LOBSTERAI_MCP_MARKETPLACE_FILE');
-        return { success: true, data: marketplace };
+        return { success: true, data: marketplace, source: McpMarketplaceSource.LocalFile };
       } catch (error) {
         console.error('[MCP] failed to read LOBSTERAI_MCP_MARKETPLACE_FILE:', error);
         return { success: false, error: error instanceof Error ? error.message : 'Failed to read local marketplace' };
       }
     }
-    const url = app.isPackaged
-      ? 'https://api-overmind.youdao.com/openapi/get/luna/hardware/lobsterai/prod/mcp-marketplace'
-      : 'https://api-overmind.youdao.com/openapi/get/luna/hardware/lobsterai/test/mcp-marketplace';
+    const url = getMcpMarketplaceUrl();
+    console.log(`[MCP] fetching marketplace from: ${url}`);
     try {
-      const data = await fetchText(url);
+      const data = await fetchMarketplaceText(url);
       const json = JSON.parse(data);
       const value = json?.data?.value;
       if (!value) {
         return { success: false, error: 'Invalid response: missing data.value' };
       }
       const marketplace = typeof value === 'string' ? JSON.parse(value) : value;
-      return { success: true, data: marketplace };
+      return { success: true, data: marketplace, source: McpMarketplaceSource.Remote };
     } catch (error) {
       return {
         success: false,
