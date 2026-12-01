@@ -11,11 +11,17 @@ import type { LocalizedText } from '../../types/skill';
  * only means the prettified English name is shown.
  */
 export const BUNDLED_SKILL_DISPLAY_NAMES: Record<string, LocalizedText> = {
+  'baidu-drive': { zh: '百度网盘', en: 'Baidu Netdisk' },
+  'connector-dingtalk': { zh: '钉钉', en: 'DingTalk' },
+  'connector-feishu': { zh: '飞书', en: 'Feishu' },
+  'connector-github': { zh: 'GitHub', en: 'GitHub' },
+  'connector-wecom': { zh: '企业微信', en: 'WeCom' },
   'docx': { zh: 'Word 文档处理', en: 'Word Documents' },
   'frontend-design': { zh: '前端页面设计', en: 'Frontend Design' },
   'imap-smtp-email': { zh: '邮件收发', en: 'Email (IMAP/SMTP)' },
   'lobsterai-image-processing': { zh: '图片处理', en: 'Image Processing' },
   'pdf': { zh: 'PDF 处理', en: 'PDF Toolkit' },
+  'pkulaw': { zh: '北大法宝', en: 'PKULaw' },
   'pptx': { zh: 'PPT 制作', en: 'PowerPoint Slides' },
   'skill-creator': { zh: '技能创建', en: 'Skill Creator' },
   'web-search': { zh: '联网搜索', en: 'Web Search' },
