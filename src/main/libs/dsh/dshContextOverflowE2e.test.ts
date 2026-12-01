@@ -547,6 +547,7 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
   test('Scenario 3: multi-turn overflow triggers Map-Reduce chunked summarization with downgraded compaction thinking level and completes turn', async () => {
     const cwId = 'cw-s3';
     let mainCallsOnTurn3 = 0;
+    let summaryCalls = 0;
 
     const sid = await createBoundSession({
       coworkSessionId: cwId,
@@ -555,6 +556,10 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
       reasoningEffort: 'off',
       responder: (call, res) => {
         if (call.isCompaction) {
+          if (++summaryCalls === 2) {
+            sendSse(res, { model: call.model, text: 'An unfinished summary', finishReason: 'length', promptTokens: 3_000 });
+            return;
+          }
           sendSse(res, {
             model: call.model,
             text: [
@@ -613,11 +618,79 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
 
     const allCalls = callsByCoworkSession.get(cwId) ?? [];
     const compactionCalls = allCalls.filter((c) => c.isCompaction);
-    expect(compactionCalls.length).toBeGreaterThanOrEqual(2);
+    expect(compactionCalls.length).toBeGreaterThanOrEqual(3);
+    // The length-limited call retries with exactly its own source messages.
+    expect(compactionCalls[2].messages.slice(0, -1)).toEqual(compactionCalls[1].messages.slice(0, -1));
+    expect(extractMessageText(compactionCalls[2].messages.at(-1)?.content)).toContain('The previous summary hit its output limit');
     // Every compaction call must downgrade thinking from defaultLevel 'high' to 'off'!
     for (const cCall of compactionCalls) {
       expect(cCall.lobsteraiOptions?.thinking?.level).toBe('off');
     }
+  }, 40_000);
+
+  test('an explicit off rejection retries the same summary at an allowed level and preserves the conversation effort', async () => {
+    const cwId = 'cw-summary-reasoning';
+    let mainCalls = 0;
+    const sid = await createBoundSession({
+      coworkSessionId: cwId, provider: 'lobsterai-server', model: 'deepseek-small-20k', reasoningEffort: 'high',
+      responder: (call, res) => {
+        if (call.isCompaction && call.lobsteraiOptions?.thinking?.level === 'off') {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { code: '1210', message: '该模型始终思考，不支持关闭思考；请使用 low、high 或 max。' } }));
+        } else if (call.isCompaction) {
+          sendSse(res, { model: call.model, text: 'Saved history', promptTokens: 2_000 });
+        } else if (++mainCalls === 1) {
+          sendSse(res, { model: call.model, text: 'Historical reply '.repeat(450), promptTokens: 18_500 });
+        } else {
+          sendSse(res, { model: call.model, text: 'continued', promptTokens: 2_000 });
+        }
+      },
+    });
+    expect((await runPromptTurn(manager!, sid, 'Start a long session', 'req-effort-1')).turnEndReason?.kind).toBe('completed');
+    const next = await runPromptTurn(manager!, sid, 'Continue history', 'req-effort-2', 2);
+    expect(next.compactionEvents.some(event => event.type === 'compaction/end' && !event.hasError)).toBe(true);
+    expect(next.turnEndReason?.kind).toBe('completed');
+    expect(next.assistantTexts.join('')).toContain('continued');
+    const calls = callsByCoworkSession.get(cwId) ?? [];
+    const summaries = calls.filter(call => call.isCompaction);
+    expect(summaries[0].lobsteraiOptions?.thinking?.level).toBe('off');
+    expect(summaries[1].messages).toEqual(summaries[0].messages);
+    expect(summaries.slice(1).every(call => call.lobsteraiOptions?.thinking?.level === 'low')).toBe(true);
+    expect(calls.filter(call => !call.isCompaction).map(call => call.lobsteraiOptions?.thinking?.level))
+      .toEqual(['high', 'high']);
+  }, 40_000);
+
+  test('a persistently truncated pressure summary is not restarted on overflow, and the next prompt can recover', async () => {
+    const cwId = 'cw-summary-length';
+    let truncate = true;
+    let mainCalls = 0;
+    const sid = await createBoundSession({
+      coworkSessionId: cwId, provider: 'lobsterai-server', model: 'deepseek-small-20k',
+      responder: (call, res) => {
+        if (call.isCompaction) {
+          sendSse(res, { model: call.model, text: truncate ? 'Unfinished summary' : 'Saved history',
+            finishReason: truncate ? 'length' : 'stop', promptTokens: 2_000 });
+        } else if (++mainCalls === 1) {
+          sendSse(res, { model: call.model, text: 'Historical reply '.repeat(450), promptTokens: 18_500 });
+        } else if (truncate) {
+          sendContextLengthHttp400(res);
+        } else {
+          sendSse(res, { model: call.model, text: 'continued', promptTokens: 2_000 });
+        }
+      },
+    });
+    expect((await runPromptTurn(manager!, sid, 'Start a long session', 'req-len-1')).turnEndReason?.kind).toBe('completed');
+    const failed = await runPromptTurn(manager!, sid, 'Continue history', 'req-len-2', 2);
+    expect(failed.turnEndReason?.kind).toBe('error');
+    expect(failed.compactionEvents.filter(e => e.type === 'compaction/end')).toHaveLength(1);
+    const calls = callsByCoworkSession.get(cwId) ?? [];
+    expect(calls.filter(c => c.isCompaction)).toHaveLength(2);
+
+    truncate = false;
+    const next = await runPromptTurn(manager!, sid, 'Continue again', 'req-len-3', 3);
+    expect(next.turnEndReason?.kind).toBe('completed');
+    expect(next.assistantTexts.join('')).toContain('continued');
+    expect(next.compactionEvents.some(e => e.type === 'compaction/end' && !e.hasError)).toBe(true);
   }, 40_000);
 
   test('Scenario 4: switching to a 1M model and immediately running manual /compact routes summarization to the new 1M model', async () => {
