@@ -118,6 +118,10 @@ export class McpStore {
     this.db = db;
   }
 
+  transaction<T>(write: () => T): T {
+    return this.db.transaction(write)();
+  }
+
   private parseJsonValue<T>(value: string | null | undefined, fallback: T): T {
     if (!value) return fallback;
     try {

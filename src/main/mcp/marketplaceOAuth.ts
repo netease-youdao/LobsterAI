@@ -28,6 +28,7 @@ interface MarketplaceSession {
   redirectUri: string;
   clientId: string;
   authorizationEndpoint: string;
+  appSlug?: string;
   tokenEndpoint?: string;
 }
 
@@ -43,6 +44,7 @@ interface LoginOptions {
   oauthManager: McpOAuthManager;
   serverId: string;
   getAccessToken: () => string | undefined;
+  fetch: (url: string, init: RequestInit) => Promise<Response>;
   openExternal: (url: string) => Promise<void>;
   signal: AbortSignal;
 }
@@ -56,10 +58,11 @@ export async function runMarketplaceLogin(options: LoginOptions): Promise<void> 
   async function post<T>(suffix: string, body: object, requestSignal: AbortSignal): Promise<T> {
     const accessToken = getAccessToken();
     if (!accessToken) throw new Error('CANCELLED');
-    const response = await fetch(sessionsUrl + suffix, {
+    const response = await options.fetch(sessionsUrl + suffix, {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + accessToken, 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
+      credentials: 'omit',
       redirect: 'error',
       signal: requestSignal,
     });
@@ -69,10 +72,10 @@ export async function runMarketplaceLogin(options: LoginOptions): Promise<void> 
     return result.data as T;
   }
 
-  const session = await post<MarketplaceSession>('', {}, signal);
+  const github = provider === 'github';
+  const session = await post<MarketplaceSession>(github ? '?githubApp=true' : '', {}, signal);
   const claim = { state: session.state, claimToken: session.claimToken };
   try {
-    const github = provider === 'github';
     const githubFlow = github ? beginGitHubLogin(session) : undefined;
     const url = githubFlow?.url ?? (provider === 'pkulaw'
       ? beginPkulawLogin(options, session)
@@ -86,12 +89,13 @@ export async function runMarketplaceLogin(options: LoginOptions): Promise<void> 
       if (result.status === 'received') {
         signal.throwIfAborted();
         if (!getAccessToken()) throw new Error('CANCELLED');
-        if (github) {
+        if (githubFlow) {
           if (!result.accessToken) throw new Error('GitHub 授权未完成，请重新连接');
           const now = Date.now();
           oauthManager.saveToken({
             serverId,
             resource: GITHUB_RESOURCE,
+            githubAppSlug: githubFlow.appSlug,
             accessToken: result.accessToken,
             tokenType: 'Bearer',
             expiresAtMs: result.expiresIn == null ? undefined : now + result.expiresIn * 1000,
@@ -109,17 +113,27 @@ export async function runMarketplaceLogin(options: LoginOptions): Promise<void> 
     }
   } catch (error) {
     if (options.signal.aborted) throw new Error('CANCELLED');
-    if (signal.aborted) throw new Error('TIMEOUT');
+    if (signal.aborted && error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name)) {
+      throw new Error('TIMEOUT');
+    }
     throw error;
   } finally {
-    if (provider !== 'github') oauthManager.discardPkceFlow(session.state);
+    if (!github) oauthManager.discardPkceFlow(session.state);
     void post('/cancel', claim, AbortSignal.timeout(3000)).catch(() => {
       // An unreachable relay also expires the session in Redis.
     });
   }
 }
 
-function beginGitHubLogin(session: MarketplaceSession): { url: string; verifier: string } {
+export function gitHubInstallationUrl(slug: string): string {
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) throw new Error('GitHub App 标识无效');
+  return `https://github.com/apps/${slug}/installations/new`;
+}
+
+function beginGitHubLogin(session: MarketplaceSession) {
+  if (!session.appSlug) {
+    throw new Error('服务端尚未启用 GitHub App，请联系管理员');
+  }
   if (session.authorizationEndpoint !== GITHUB_AUTHORIZE || !session.clientId) {
     throw new Error('GitHub 连接器授权配置无效');
   }
@@ -127,10 +141,10 @@ function beginGitHubLogin(session: MarketplaceSession): { url: string; verifier:
   const url = new URL(GITHUB_AUTHORIZE);
   url.search = new URLSearchParams({
     client_id: session.clientId, redirect_uri: session.redirectUri, state: session.state,
-    response_type: 'code', scope: 'repo', code_challenge_method: 'S256',
+    response_type: 'code', code_challenge_method: 'S256',
     code_challenge: createHash('sha256').update(verifier).digest('base64url'),
   }).toString();
-  return { url: url.href, verifier };
+  return { url: url.href, verifier, appSlug: session.appSlug };
 }
 
 function beginPkulawLogin(options: LoginOptions, session: MarketplaceSession): string {

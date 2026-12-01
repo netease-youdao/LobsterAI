@@ -12,7 +12,7 @@ import {
   type McpOAuthStatusResult,
 } from '../../../shared/mcp/auth';
 import { isCliConnectorId } from '../../../shared/mcp/cliConnector';
-import { McpIpcChannel, McpMarketplaceSource } from '../../../shared/mcp/constants';
+import { McpIpcChannel, McpManagedProvider, McpMarketplaceSource } from '../../../shared/mcp/constants';
 import {
   McpToolDiscoveryErrorCode,
   type McpToolDiscoveryResult,
@@ -20,12 +20,13 @@ import {
 import { normalizeMcpServerUrlInput } from '../../../shared/mcp/url';
 import { NeteaseMail } from '../../../shared/neteaseMail/constants';
 import { createAuthRequiredIpcError } from '../../libs/authAccessPolicy';
-import { connectCliAccount } from '../../mcp/cliMarketplaceLogin';
-import { marketplaceOAuthProvider, PKULAW_RESOURCE, runMarketplaceLogin } from '../../mcp/marketplaceOAuth';
+import { cliAccountConnected, connectCliAccount } from '../../mcp/cliMarketplaceLogin';
+import { gitHubInstallationUrl, marketplaceOAuthProvider, PKULAW_RESOURCE, runMarketplaceLogin } from '../../mcp/marketplaceOAuth';
 import {
   DEFAULT_MCP_OAUTH_CLIENT_ID,
   type McpOAuthClientCredentials,
   type McpOAuthManager,
+  type McpOAuthMetadata,
 } from '../../mcp/mcpOAuthManager';
 import type { McpRuntime } from '../../mcp/mcpRuntime';
 import type { McpServerFormData, McpServerRecord } from '../../mcp/mcpStore';
@@ -37,11 +38,13 @@ import {
 } from '../../mcp/mcpToolDiscovery';
 import type { NeteaseMailConnection } from '../../mcp/neteaseMailConnection';
 import { NeteaseMailIntegration } from '../../mcp/neteaseMailIntegration';
-import { startQichachaMcpApiKeyLogin } from '../../mcp/qichachaMcpAuth';
+import { renderNotionOAuthCallbackPage } from '../../mcp/notionOAuthCallbackPage';
+import { connectQichachaBundle } from '../../mcp/qichachaMcpAuth';
 import { registerNeteaseMailHandlers } from './neteaseMail';
 
 export interface McpHandlerDeps {
   getAuthTokens?: () => { accessToken: string } | null;
+  toolsReady?: (id: string) => Promise<boolean>;
   getAuthSessionKey?: () => string | null;
   getMainWindow?: () => BrowserWindow | null;
   mail?: NeteaseMailConnection;
@@ -189,18 +192,33 @@ function normalizeMcpServerInput(data: Partial<McpServerFormData>): Partial<McpS
  * Run a browser-based OAuth 2.1 PKCE login flow via an ephemeral loopback HTTP
  * callback listener and exchange the authorization code through `McpOAuthManager`.
  */
-export async function runNativeMcpOAuthLogin(options: {
+interface NativeLoginOptions {
   oauthManager: McpOAuthManager;
   serverId: string;
   serverUrl: string;
   signal: AbortSignal;
   openExternal?: (url: string) => Promise<void>;
   timeoutMs?: number;
-}): Promise<void> {
-  const { oauthManager, serverId, serverUrl, signal } = options;
+  metadata?: McpOAuthMetadata;
+}
+
+export async function runNativeMcpOAuthLogin(options: NativeLoginOptions): Promise<void> {
+  const token = await requestNativeMcpOAuthToken(options);
+  options.signal.throwIfAborted();
+  options.oauthManager.saveToken(token);
+}
+
+async function requestNativeMcpOAuthToken(options: NativeLoginOptions) {
+  const { oauthManager, serverId, serverUrl } = options;
   const openExternal = options.openExternal ?? openAuthorizationUrl;
   const timeoutMs = options.timeoutMs ?? OAUTH_LOGIN_TIMEOUT_MS;
 
+  const signal = AbortSignal.any([options.signal, AbortSignal.timeout(timeoutMs)]);
+  signal.throwIfAborted();
+  const receivedPage = new URL(serverUrl).origin === 'https://mcp.notion.com'
+    ? await renderNotionOAuthCallbackPage()
+    : '<html><body><h3>Authorization complete. You may close this tab and return to LobsterAI.</h3></body></html>';
+  let expectedState: string | undefined;
   let resolveCallback!: (params: { code: string; state: string }) => void;
   let rejectCallback!: (error: Error) => void;
   const callbackPromise = new Promise<{ code: string; state: string }>((resolve, reject) => {
@@ -208,6 +226,8 @@ export async function runNativeMcpOAuthLogin(options: {
     rejectCallback = reject;
   });
 
+  // The listener can be cancelled while discovery or registration is still pending.
+  void callbackPromise.catch(() => {});
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
     if (reqUrl.pathname !== '/oauth/callback') {
@@ -218,6 +238,11 @@ export async function runNativeMcpOAuthLogin(options: {
     const errParam = reqUrl.searchParams.get('error');
     const code = reqUrl.searchParams.get('code');
     const state = reqUrl.searchParams.get('state');
+    if (!expectedState || state !== expectedState) {
+      res.writeHead(400);
+      res.end('Invalid authorization state');
+      return;
+    }
     if (errParam) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end('<html><body><h3>Authorization failed. You may close this tab.</h3></body></html>');
@@ -230,7 +255,7 @@ export async function runNativeMcpOAuthLogin(options: {
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end('<html><body><h3>Authorization complete. You may close this tab and return to LobsterAI.</h3></body></html>');
+    res.end(receivedPage);
     resolveCallback({ code, state });
   });
 
@@ -247,25 +272,23 @@ export async function runNativeMcpOAuthLogin(options: {
   const redirectUri = `http://127.0.0.1:${port}/oauth/callback`;
 
   const onAbort = () => {
-    rejectCallback(new Error('CANCELLED'));
+    rejectCallback(new Error(options.signal.aborted ? 'CANCELLED' : 'TIMEOUT'));
   };
   if (signal.aborted) {
     server.close();
     throw new Error('CANCELLED');
   }
   signal.addEventListener('abort', onAbort, { once: true });
-  const timeout = setTimeout(() => {
-    rejectCallback(new Error('TIMEOUT'));
-  }, timeoutMs);
 
   try {
-    const metadata = await oauthManager.discoverMetadata(serverUrl);
+    const metadata = options.metadata ?? await oauthManager.discoverMetadata(serverUrl);
     if (signal.aborted) throw new Error('CANCELLED');
 
     let clientCredentials: McpOAuthClientCredentials = { clientId: DEFAULT_MCP_OAUTH_CLIENT_ID };
     if (metadata.registrationEndpoint) {
       clientCredentials = await oauthManager.registerDynamicClient({
         registrationEndpoint: metadata.registrationEndpoint,
+        signal,
         redirectUri,
         scope: metadata.defaultScope,
       });
@@ -282,70 +305,15 @@ export async function runNativeMcpOAuthLogin(options: {
       scope: metadata.defaultScope,
       resource: metadata.resource,
     });
+    expectedState = pkce.state;
     await openExternal(pkce.authorizationUrl);
     const { code, state } = await callbackPromise;
-    await oauthManager.completePkceFlow(state, code);
+    return await oauthManager.exchangePkceCode(state, code, signal);
   } finally {
-    clearTimeout(timeout);
+    if (expectedState) oauthManager.discardPkceFlow(expectedState);
     signal.removeEventListener('abort', onAbort);
     server.close();
   }
-}
-
-const QICHACHA_REGISTRY_ID = 'qichacha';
-
-const QICHACHA_MCP_SERVERS: Array<{
-  name: string;
-  description: string;
-  url: string;
-}> = [
-  {
-    name: 'qcc-company',
-    description: 'Qichacha company data MCP server',
-    url: 'https://agent.qcc.com/mcp/company/stream',
-  },
-  {
-    name: 'qcc-risk',
-    description: 'Qichacha risk data MCP server',
-    url: 'https://agent.qcc.com/mcp/risk/stream',
-  },
-  {
-    name: 'qcc-ipr',
-    description: 'Qichacha intellectual property data MCP server',
-    url: 'https://agent.qcc.com/mcp/ipr/stream',
-  },
-  {
-    name: 'qcc-operation',
-    description: 'Qichacha operation data MCP server',
-    url: 'https://agent.qcc.com/mcp/operation/stream',
-  },
-  {
-    name: 'qcc-executive',
-    description: 'Qichacha executive data MCP server',
-    url: 'https://agent.qcc.com/mcp/executive/stream',
-  },
-  {
-    name: 'qcc-history',
-    description: 'Qichacha historical archive data MCP server',
-    url: 'https://agent.qcc.com/mcp/history/stream',
-  },
-];
-
-function buildQichachaServerData(
-  server: typeof QICHACHA_MCP_SERVERS[number],
-  apiKey: string,
-): McpServerFormData {
-  return {
-    name: server.name,
-    description: server.description,
-    transportType: 'http',
-    url: server.url,
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-    },
-    isBuiltIn: true,
-    registryId: QICHACHA_REGISTRY_ID,
-  };
 }
 
 export function registerMcpHandlers(deps: McpHandlerDeps): void {
@@ -366,20 +334,26 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   };
 
   ipcMain.handle(McpIpcChannel.CancelCli, (_, id: string) => cliLogins.get(id)?.abort());
+  ipcMain.handle(McpIpcChannel.CliAccountConnected, (_, id: string) => isCliConnectorId(id) && cliAccountConnected(id));
   ipcMain.handle(McpIpcChannel.ConnectCli, async (event, id: string) => {
     if (!isCliConnectorId(id) || id === 'baidu-drive') throw new Error('Unknown CLI connector');
-    if (cliLogins.has(id)) throw new Error('授权正在进行中');
+    const previous = cliLogins.get(id);
+    if (previous && !previous.signal.aborted) throw new Error('授权正在进行中');
     const controller = new AbortController();
     const cancel = () => controller.abort();
     event.sender.once('destroyed', cancel);
     cliLogins.set(id, controller);
     try {
-      await connectCliAccount(id, AbortSignal.any([controller.signal, AbortSignal.timeout(300_000)]));
+      await connectCliAccount(id, AbortSignal.any([controller.signal, AbortSignal.timeout(300_000)]), stage => {
+        if (!event.sender.isDestroyed()) event.sender.send(McpIpcChannel.CliConnectProgress, { id, stage });
+      });
     } finally {
       event.sender.removeListener('destroyed', cancel);
-      cliLogins.delete(id);
+      if (cliLogins.get(id) === controller) cliLogins.delete(id);
     }
   });
+
+  ipcMain.handle(McpIpcChannel.ToolsReady, (_, id: string) => deps.toolsReady?.(id) ?? false);
 
   ipcMain.handle(McpIpcChannel.List, () => {
     try {
@@ -505,6 +479,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
     if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
     try {
       const normalizedRegistryId = registryId.trim();
+      if (normalizedRegistryId === McpManagedProvider.Qichacha) cancelMcpOAuthLogin(normalizedRegistryId);
       if (!normalizedRegistryId) {
         throw new Error('MCP registry id is required');
       }
@@ -554,6 +529,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
       try {
         const normalizedRegistryId = options.registryId.trim();
+        if (!options.enabled && normalizedRegistryId === McpManagedProvider.Qichacha) cancelMcpOAuthLogin(normalizedRegistryId);
         if (!normalizedRegistryId) {
           throw new Error('MCP registry id is required');
         }
@@ -655,34 +631,31 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   );
 
   ipcMain.handle(McpIpcChannel.ConnectQichacha, async (event) => {
+    if (deps.isAuthGateBlocked?.()) return createAuthRequiredIpcError();
+    const oauthManager = getMcpOAuthManager();
+    if (!oauthManager) return { success: false, error: 'MCP OAuth is unavailable' };
+    const id = McpManagedProvider.Qichacha;
+    if (oauthLoginControllers.has(id)) return { success: false, error: 'Sign-in is already in progress' };
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    oauthLoginControllers.set(id, controller);
+    event.sender.once('destroyed', cancel);
     try {
-      const ownerWindow = BrowserWindow.fromWebContents(event.sender);
-      const apiKey = await startQichachaMcpApiKeyLogin(ownerWindow);
-      const mcpRuntime = getMcpRuntime();
-      const store = mcpRuntime.getStore();
-      const existingServers = store.listServers();
-
-      for (const qichachaServer of QICHACHA_MCP_SERVERS) {
-        const data = buildQichachaServerData(qichachaServer, apiKey);
-        const existing = existingServers.find(server =>
-          server.registryId === QICHACHA_REGISTRY_ID
-          && server.name === qichachaServer.name,
-        );
-        if (existing) {
-          store.updateServer(existing.id, data);
-        } else {
-          store.createServer(data);
-        }
-      }
-
-      const servers = store.listServers();
-      await syncMcpConfig('qichacha-mcp-connected');
-      return { success: true, servers };
+      const runtime = getMcpRuntime();
+      await connectQichachaBundle(runtime.getStore(), oauthManager, controller.signal, (serverId, metadata) =>
+        requestNativeMcpOAuthToken({
+          oauthManager, serverId, serverUrl: metadata.resource, metadata, signal: controller.signal,
+        }));
+      await syncMcpConfig('qichacha-mcp-connected', true);
+      return { success: true, servers: runtime.getDisplayServers() };
     } catch (error) {
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Failed to connect Qichacha MCP',
       };
+    } finally {
+      event.sender.removeListener('destroyed', cancel);
+      oauthLoginControllers.delete(id);
     }
   });
 
@@ -721,6 +694,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
         await runMarketplaceLogin({
           provider,
           oauthManager, serverId: id, getAccessToken, signal: controller.signal, openExternal: openAuthorizationUrl,
+          fetch: sessionFetch,
         });
         try {
           if (!getAccessToken() || controller.signal.aborted) throw new Error('CANCELLED');
@@ -740,7 +714,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       return { success: true, state: McpOAuthState.Authorized };
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      if (msg === 'CANCELLED') {
+      if (controller.signal.aborted || msg === 'CANCELLED') {
         return { success: false, code: McpOAuthErrorCode.Cancelled, error: 'Sign-in cancelled.' };
       }
       if (msg === 'TIMEOUT') {
@@ -751,6 +725,13 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
     } finally {
       oauthLoginControllers.delete(id);
     }
+  });
+
+  ipcMain.handle(McpIpcChannel.ManageGitHubRepositories, async (_event, id: string): Promise<void> => {
+    const server = getMcpRuntime().getStore().getServer(id);
+    const slug = getMcpOAuthManager()?.getToken(id)?.githubAppSlug;
+    if (server?.registryId !== 'connector-github' || !slug) throw new Error('请先连接 GitHub App');
+    await openAuthorizationUrl(gitHubInstallationUrl(slug));
   });
 
   ipcMain.handle(McpIpcChannel.OAuthCancel, (_event, id: string): boolean => {

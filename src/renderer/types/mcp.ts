@@ -129,6 +129,12 @@ export interface McpMarketplaceServer {
   examples_en?: unknown;
 }
 
+// Managed providers use their local OAuth implementation and only need their ID in the feed.
+export type McpFeaturedConnector = (McpMarketplaceServer | { id: McpManagedProvider }) & {
+  enabled?: boolean;
+  sortOrder?: number;
+};
+
 // Dynamic marketplace category from remote
 export interface McpMarketplaceCategoryInfo {
   id: string;

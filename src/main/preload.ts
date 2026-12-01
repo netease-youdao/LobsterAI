@@ -175,6 +175,7 @@ import {
   LocalWebServicesIpc,
 } from '../shared/localWebServices/constants';
 import { LogIpc } from '../shared/logExport/constants';
+import type { CliConnectProgress } from '../shared/mcp/cliConnector';
 import { McpIpcChannel } from '../shared/mcp/constants';
 import type { McpToolDiscoveryRequest } from '../shared/mcp/toolDiscovery';
 import type {
@@ -382,12 +383,20 @@ contextBridge.exposeInMainWorld('electron', {
     setEnabledByRegistryId: (options: { registryId: string; enabled: boolean }) =>
       ipcRenderer.invoke(McpIpcChannel.SetEnabledByRegistryId, options),
     retryLaunchResolution: (id: string) => ipcRenderer.invoke(McpIpcChannel.RetryLaunchResolution, id),
+    toolsReady: (id: string) => ipcRenderer.invoke(McpIpcChannel.ToolsReady, id),
     listTools: (request: McpToolDiscoveryRequest) => ipcRenderer.invoke(McpIpcChannel.ListTools, request),
     fetchMarketplace: () => ipcRenderer.invoke(McpIpcChannel.FetchMarketplace),
     connectQichacha: () => ipcRenderer.invoke(McpIpcChannel.ConnectQichacha),
     oauthLogin: (id: string) => ipcRenderer.invoke(McpIpcChannel.OAuthLogin, id),
     connectCli: (id: string) => ipcRenderer.invoke(McpIpcChannel.ConnectCli, id),
+    onCliConnectProgress: (callback: (progress: CliConnectProgress) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, progress: CliConnectProgress) => callback(progress);
+      ipcRenderer.on(McpIpcChannel.CliConnectProgress, listener);
+      return () => ipcRenderer.removeListener(McpIpcChannel.CliConnectProgress, listener);
+    },
+    cliAccountConnected: (id: string) => ipcRenderer.invoke(McpIpcChannel.CliAccountConnected, id),
     cancelCli: (id: string) => ipcRenderer.invoke(McpIpcChannel.CancelCli, id),
+    manageGitHubRepositories: (id: string) => ipcRenderer.invoke(McpIpcChannel.ManageGitHubRepositories, id),
     oauthCancel: (id: string) => ipcRenderer.invoke(McpIpcChannel.OAuthCancel, id),
     oauthLogout: (id: string) => ipcRenderer.invoke(McpIpcChannel.OAuthLogout, id),
     oauthStatus: () => ipcRenderer.invoke(McpIpcChannel.OAuthStatus),

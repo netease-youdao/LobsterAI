@@ -2589,6 +2589,12 @@ const getDshBootstrap = (): DshBootstrap => {
       },
     });
     syncPkulawEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager);
+    // A legacy OAuth App token has broader repository access than a GitHub App installation.
+    for (const server of getMcpRuntime().getStore().listServers()) {
+      if (server.registryId !== 'connector-github') continue;
+      const token = dshBootstrap.mcpOAuthManager.getToken(server.id);
+      if (token && !token.githubAppSlug) dshBootstrap.mcpOAuthManager.deleteToken(server.id);
+    }
     dshBootstrap.hostManager.on('connectionChange', () => {
       for (const win of BrowserWindow.getAllWindows()) {
         if (!win.isDestroyed()) win.webContents.send(DshHostIpc.ConnectionChanged);
@@ -9817,6 +9823,7 @@ if (!gotTheLock) {
   );
 
   registerMcpHandlers({
+    toolsReady: id => getDshBootstrap().areMcpToolsReady(id),
     getAuthTokens,
     getAuthSessionKey,
     getMainWindow: () => mainWindow,

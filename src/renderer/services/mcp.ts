@@ -75,6 +75,14 @@ class McpService {
   }
 
   /** Connects to the server described by the form and lists its tools. */
+  async toolsReady(id: string): Promise<boolean> {
+    try {
+      return await window.electron.mcp.toolsReady(id);
+    } catch {
+      return false;
+    }
+  }
+
   async listTools(request: McpToolDiscoveryRequest): Promise<McpToolDiscoveryResult> {
     try {
       return await window.electron.mcp.listTools(request);
@@ -260,7 +268,7 @@ class McpService {
         if (shouldCacheMcpMarketplaceResult(result.source)) {
           writeMcpMarketplaceCache(window.localStorage, requestedTestMode, result.data);
         }
-        const registry = selectMarketplaceRegistry(result.data.featuredConnectors);
+        const registry = selectMarketplaceRegistry(result.data.featuredConnectors, requestedTestMode);
         return { registry, categories: result.data.categories };
       }
       return null;
@@ -275,10 +283,11 @@ class McpService {
     registry: McpRegistryEntry[];
     categories: McpMarketplaceCategoryInfo[];
   } | null {
-    const cached = readMcpMarketplaceCache(window.localStorage, isTestModeEnabled());
+    const testMode = isTestModeEnabled();
+    const cached = readMcpMarketplaceCache(window.localStorage, testMode);
     if (!cached) return null;
     return {
-      registry: selectMarketplaceRegistry(cached.featuredConnectors),
+      registry: selectMarketplaceRegistry(cached.featuredConnectors, testMode),
       categories: cached.categories,
     };
   }

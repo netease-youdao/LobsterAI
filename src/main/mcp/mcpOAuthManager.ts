@@ -24,6 +24,7 @@ const EXPIRED_NON_REFRESHABLE_GRACE_MS = 250;
 export interface McpOAuthTokenRecord {
   serverId: string;
   accessToken: string;
+  githubAppSlug?: string;
   refreshToken?: string;
   tokenType: string;
   mailAuthorizationId?: string;
@@ -477,6 +478,7 @@ export class McpOAuthManager {
     redirectUri: string;
     clientName?: string;
     scope?: string;
+    signal?: AbortSignal;
   }): Promise<McpOAuthClientCredentials> {
     const payload: Record<string, unknown> = {
       client_name: options.clientName ?? 'LobsterAI',
@@ -488,6 +490,7 @@ export class McpOAuthManager {
     };
 
     const res = await this.fetcher(options.registrationEndpoint, {
+      signal: options.signal,
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -575,6 +578,13 @@ export class McpOAuthManager {
   }
 
   async completePkceFlow(state: string, code: string, signal?: AbortSignal): Promise<McpOAuthTokenRecord> {
+    const token = await this.exchangePkceCode(state, code, signal);
+    signal?.throwIfAborted();
+    this.saveToken(token);
+    return token;
+  }
+
+  async exchangePkceCode(state: string, code: string, signal?: AbortSignal): Promise<McpOAuthTokenRecord> {
     const flow = this.pendingFlows.get(state);
     if (!flow) {
       throw new Error('Unknown or expired MCP OAuth state');
@@ -646,7 +656,6 @@ export class McpOAuthManager {
       updatedAt: this.now(),
     };
     signal?.throwIfAborted();
-    this.saveToken(record);
     return record;
   }
 

@@ -24,6 +24,11 @@ export type LanguageType = 'zh' | 'en';
 const translations: Record<LanguageType, Record<string, string>> = {
   zh: {
     ...messageEditTranslations.zh,
+    mcpOAuthPageBrand: 'LobsterAI 有道龙虾',
+    mcpOAuthPageContext: '连接器授权',
+    mcpNotionOAuthPageTitle: '已收到 Notion 授权',
+    mcpNotionOAuthPageClose: '你可以关闭此页，',
+    mcpNotionOAuthPageReturn: '返回 LobsterAI 查看连接状态。',
     modelPresetBalanced: '快速',
     modelPresetUltimate: '旗舰',
     modelPresetPricingHint: '按候选模型权重选择，当前会话保持固定。实际积分按底层模型扣费。',
@@ -505,6 +510,11 @@ const translations: Record<LanguageType, Record<string, string>> = {
   },
   en: {
     ...messageEditTranslations.en,
+    mcpOAuthPageBrand: 'LobsterAI',
+    mcpOAuthPageContext: 'Connector authorization',
+    mcpNotionOAuthPageTitle: 'Notion authorization received',
+    mcpNotionOAuthPageClose: 'You can close this tab',
+    mcpNotionOAuthPageReturn: 'and return to LobsterAI to check the connection status.',
     modelPresetBalanced: 'Fast',
     modelPresetUltimate: 'Flagship',
     modelPresetPricingHint: 'Weighted model selection stays fixed for this conversation. Credits are charged at the underlying model rate.',

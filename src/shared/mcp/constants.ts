@@ -8,11 +8,15 @@ export const McpIpcChannel = {
   SetEnabledByRegistryId: 'mcp:setEnabledByRegistryId',
   RetryLaunchResolution: 'mcp:retryLaunchResolution',
   ListTools: 'mcp:listTools',
+  ToolsReady: 'mcp:toolsReady',
   FetchMarketplace: 'mcp:fetchMarketplace',
   ConnectQichacha: 'mcp:qichachaConnect',
   ConnectCli: 'mcp:connectCli',
+  CliConnectProgress: 'mcp:cliConnectProgress',
+  CliAccountConnected: 'mcp:cliAccountConnected',
   CancelCli: 'mcp:cancelCli',
   OAuthLogin: 'mcp:oauthLogin',
+  ManageGitHubRepositories: 'mcp:manageGitHubRepositories',
   OAuthCancel: 'mcp:oauthCancel',
   OAuthLogout: 'mcp:oauthLogout',
   OAuthStatus: 'mcp:oauthStatus',
@@ -22,6 +26,9 @@ export type McpIpcChannel = typeof McpIpcChannel[keyof typeof McpIpcChannel];
 
 export const McpManagedProvider = { Qichacha: 'qichacha', NeteaseMail: 'netease-mail' } as const;
 export type McpManagedProvider = typeof McpManagedProvider[keyof typeof McpManagedProvider];
+// Qichacha advertises a distinct OAuth resource for each MCP service.
+export const QICHACHA_SERVICES = ['company', 'risk', 'ipr', 'operation', 'executive', 'history'] as const;
+
 export const McpManagedConnection = {
   Connecting: 'connecting',
   Connected: 'connected',

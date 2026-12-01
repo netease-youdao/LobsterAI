@@ -193,6 +193,7 @@ import type {
   LocalWebService,
 } from '../../shared/localWebServices/constants';
 import type { McpAuthMode, McpOAuthActionResult, McpOAuthStatusResult } from '../../shared/mcp/auth';
+import type { CliConnectProgress } from '../../shared/mcp/cliConnector';
 import type { McpManagedConnection, McpMarketplaceSource } from '../../shared/mcp/constants';
 import type { McpToolDiscoveryRequest, McpToolDiscoveryResult } from '../../shared/mcp/toolDiscovery';
 import type {
@@ -617,7 +618,7 @@ interface McpMarketplaceCategory {
 }
 
 interface McpMarketplaceData {
-  featuredConnectors?: McpMarketplaceServer[];
+  featuredConnectors?: McpFeaturedConnector[];
   categories: McpMarketplaceCategory[];
   servers: McpMarketplaceServer[];
 }
@@ -626,7 +627,7 @@ import type { AgentLegacyIdentityCleanupResult } from '@shared/agent';
 import type { Platform } from '@shared/platform';
 
 import type { Agent, PresetAgent } from './agent';
-import type { McpMarketplaceServer } from './mcp';
+import type { McpFeaturedConnector, McpMarketplaceServer } from './mcp';
 
 interface CreditItem {
   type: 'subscription' | 'boost' | 'free' | 'bonus' | 'invitation' | 'campaign';
@@ -849,6 +850,7 @@ interface IElectronAPI {
     retryLaunchResolution: (
       id: string,
     ) => Promise<{ success: boolean; servers?: McpServerConfigIPC[]; error?: string }>;
+    toolsReady: (id: string) => Promise<boolean>;
     listTools: (request: McpToolDiscoveryRequest) => Promise<McpToolDiscoveryResult>;
     fetchMarketplace: () => Promise<{
       success: boolean;
@@ -862,8 +864,11 @@ interface IElectronAPI {
       error?: string;
     }>;
     connectCli: (id: string) => Promise<void>;
+    onCliConnectProgress: (callback: (progress: CliConnectProgress) => void) => () => void;
+    cliAccountConnected: (id: string) => Promise<boolean>;
     cancelCli: (id: string) => Promise<void>;
     oauthLogin: (id: string) => Promise<McpOAuthActionResult>;
+    manageGitHubRepositories: (id: string) => Promise<void>;
     oauthCancel: (id: string) => Promise<boolean>;
     oauthLogout: (id: string) => Promise<McpOAuthActionResult>;
     oauthStatus: () => Promise<McpOAuthStatusResult>;
