@@ -6,7 +6,7 @@ import { DSH_APPROVAL_REQUEST_ID_PREFIX } from '../../shared/dshEngine/hostConst
 import { ProviderName } from '../../shared/providers/constants';
 import type { CoworkMessage, CoworkSession } from '../coworkStore';
 import { getLanguage, setLanguage, t } from '../i18n';
-import type { PermissionResult } from '../libs/agentEngine/types';
+import type { CoworkLocalMediaAttachment, PermissionResult } from '../libs/agentEngine/types';
 import {
   DshImAttachmentKind,
   DshImInboundHandler,
@@ -82,6 +82,7 @@ function createFixture(options?: {
   };
 
   const imStore = {
+    getWeixinQuotedFiles: vi.fn<(_session: string, _keys: string[]) => CoworkLocalMediaAttachment[]>(() => []),
     resolveQQGroupPeer: (_platform: Platform, groupPeer: string) => groupPeer,
     canReuseQQGroupSession: () => true,
     findSharedGroupMapping: vi.fn((platform: Platform, groupId: string, _chatId: string, agentId: string) =>
@@ -550,6 +551,25 @@ describe('DshImInboundHandler', () => {
     expect(runtime.startSession).not.toHaveBeenCalled();
     expect(sendReply).toHaveBeenCalledTimes(2);
     expect(String((sendReply.mock.calls[1]?.[0] as { text?: string })?.text)).toMatch(/^⚠️ /);
+  });
+
+  test('a Weixin ID-only quote includes the original local file in the prompt and desktop message', async () => {
+    const { handler, imStore, runtime, pushMessage } = createFixture();
+    const file = { localPath: '/workspace/notes.txt', name: 'notes.txt', mimeType: 'text/plain' };
+    const key = 'a'.repeat(64);
+    imStore.getWeixinQuotedFiles.mockReturnValue([file]);
+    runtime.startSession.mockImplementationOnce(async (sessionId: string) => {
+      pushMessage(sessionId, { id: 'a1', type: 'assistant', content: 'done' });
+      runtime.emit('complete', sessionId);
+    });
+    const event = parseDshImInboundEvent({
+      platform: 'weixin', chatId: 'peer', text: 'read this', quotedFileKeys: [key, 'invalid'],
+    });
+    expect(event).not.toBeNull();
+    await handler.enqueue(event!);
+    expect(imStore.getWeixinQuotedFiles).toHaveBeenCalledWith('cowork-session-1', [key]);
+    expect(runtime.startSession).toHaveBeenCalledWith('cowork-session-1', expect.stringContaining(file.localPath),
+      expect.objectContaining({ localMediaAttachments: [file] }));
   });
 
   test('forwards Weixin image-only attachments with persisted original localMediaAttachments and empty display text', async () => {

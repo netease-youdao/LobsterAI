@@ -140,6 +140,7 @@ export type CoworkLocalMediaAttachment = {
   localPath: string;
   mimeType?: string;
   name?: string;
+  weixinFileKeys?: string[];
 };
 
 export type CoworkMediaAttachmentRef = {

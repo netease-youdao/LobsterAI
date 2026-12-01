@@ -1,5 +1,6 @@
 import { BaseChannelDriver, ReplyPhase, sleepAbortable } from './base-driver.mjs';
 import { formatCardMarkdown } from './card-markdown.mjs';
+import { FeishuFileCaptions } from './feishu-file-captions.mjs';
 import {
   createTimeoutSignal,
   detectImageMime,
@@ -242,6 +243,7 @@ export class FeishuChannelDriver extends BaseChannelDriver {
     this.ws = null;
     this.fragments = new Map();
     this.threadModes = new Map();
+    this.fileCaptions = new FeishuFileCaptions();
   }
 
   get baseUrl() {
@@ -465,6 +467,7 @@ export class FeishuChannelDriver extends BaseChannelDriver {
       const fileKey = String(parsedContent.file_key || '').trim();
       const fileName = String(parsedContent.file_name || '').trim();
       if (fileKey && messageId) {
+        if (await this.fileCaptions.hasCaption(chatId, senderId, messageId, message.content) || signal?.aborted) return;
         attachments.push(await downloadFileAttachment(fileName,
           () => this.downloadMessageResource(messageId, fileKey, 'file', signal)));
       }
@@ -473,7 +476,11 @@ export class FeishuChannelDriver extends BaseChannelDriver {
     // Resolve media on the quoted message using its own resource namespace.
     const parentId = String(message.parent_id || '').trim();
     if (attachments.length === 0 && parentId) {
-      const parentMsg = await this.fetchMessageById(parentId, signal);
+      const fetchParent = () => this.fetchMessageById(parentId, signal);
+      const hasCaption = msgType === 'text' && !!text;
+      const parentMsg = hasCaption
+        ? await this.fileCaptions.resolveParent(chatId, senderId, parentId, fetchParent)
+        : await fetchParent();
       const parentType = String(parentMsg?.msg_type || '').trim();
       let parentContent = {};
       if (typeof parentMsg?.body?.content === 'string' && parentMsg.body.content.trim()) {
@@ -509,6 +516,7 @@ export class FeishuChannelDriver extends BaseChannelDriver {
         const fileKey = String(parentContent.file_key || '').trim();
         const fileName = String(parentContent.file_name || '').trim();
         if (fileKey) {
+          if (hasCaption) this.fileCaptions.claimFile(chatId, senderId, parentId);
           attachments.push(await downloadFileAttachment(fileName,
             () => this.downloadMessageResource(parentId, fileKey, 'file', signal)));
         }
@@ -689,6 +697,7 @@ export class FeishuChannelDriver extends BaseChannelDriver {
     this.ws = null;
     this.fragments.clear();
     this.threadModes.clear();
+    this.fileCaptions.clear();
   }
 
   useStreamingCard(replyContext) {
