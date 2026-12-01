@@ -168,6 +168,18 @@ describe('dsh compaction-helpers', () => {
     expect(resolveSummaryReasoningEffort(undefined)).toBeUndefined();
   });
 
+  test('negotiates an advertised reasoning level only when the gateway explicitly rejects off', async () => {
+    const { resolveRejectedOffFallback } = await loadHelpers();
+    const rejection = '该模型始终思考，不支持关闭思考；请使用 low、high 或 max。';
+    const catalog = { reasoning: { efforts: [{ id: 'off' }, { id: 'high' }, { id: 'max' }] } };
+    expect(resolveRejectedOffFallback(catalog, rejection)).toBe('high');
+    expect(resolveRejectedOffFallback({ reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }, rejection))
+      .toBe('low');
+    expect(resolveRejectedOffFallback({ reasoning: { efforts: [{ id: 'off' }] } }, rejection)).toBeUndefined();
+    expect(resolveRejectedOffFallback(undefined, rejection)).toBeUndefined();
+    expect(resolveRejectedOffFallback(catalog, 'HTTP 400: invalid API key')).toBeUndefined();
+  });
+
   test('uses single-shot fast path when history fits, and plans balanced Map-Reduce chunks when oversized', async () => {
     const { planSummaryChunks, groupAtomicMessages } = await loadHelpers();
     const { estimateAssembledRequestTokens } = await loadBridgeHelpers();

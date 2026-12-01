@@ -12,6 +12,27 @@ const inbox = (seq: number, inserted: object[], removedCount = 0) =>
 const start = (seq: number, turn: number) => row(seq, 'turn/start', { turn });
 const end = (seq: number, turn: number) => row(seq, 'turn/end', { turn, reason: { kind: 'completed' } });
 
+test('a historical rollback must copy the exact prefix before the failed request entered the source', async () => {
+  const prefix = [inbox(0, [input('previous')]), start(1, 1), inbox(2, [], 1), end(3, 1)];
+  const source = [...prefix, inbox(4, [input('request')]), start(5, 2), inbox(6, [], 1),
+    row(7, 'user/message', input('request')), row(8, 'turn/end', { turn: 2,
+      reason: { kind: 'error', error: { code: 'CONTEXT_WINDOW_EXCEEDED' } } })];
+  const fork = [...prefix, row(4, 'session/end-seed', { inherited: true })];
+  const payload = { sessionId: 'source', requestId: 'request', overflowRollbackSession: 'fork' };
+  function inspect(original = source, copy = fork, request = payload.requestId) {
+    const persistence = { open: async (id: string) => ({ inheritedEventCount: id === 'fork' ? prefix.length : 0,
+      read: async () => ({ events: id === 'fork' ? copy : original }), close: async () => {} }) };
+    return remoteTurnOperation({ get: (key: string) => key === 'sessionPersistence' ? persistence : undefined },
+      { ...payload, requestId: request }, false);
+  }
+  expect(await inspect()).toEqual({ status: 'failed', hasActiveRun: false, overflowRollbackSession: 'fork' });
+  expect(await inspect(source, [inbox(0, [input('other')]), ...fork.slice(1)])).toEqual({ status: 'unknown' });
+  expect(await inspect(source, [...fork, start(5, 3)])).toEqual({ status: 'unknown' });
+  expect(await inspect(source, fork, 'unrelated')).toEqual({ status: 'unknown' });
+  expect(await inspect([...source.slice(0, 7), row(7, 'tool/call', {}), source[8]])).toEqual({ status: 'unknown' });
+  expect(await inspect([...source.slice(0, 8), end(8, 2)])).toEqual({ status: 'unknown' });
+});
+
 test('an older request cannot cancel its successor even while the next turn is open', async () => {
   const events = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1), end(3, 1),
     inbox(4, [input('b')]), start(5, 2), inbox(6, [], 1)];
