@@ -18,6 +18,7 @@ import { DshDesktopStop } from '../libs/dsh/dshDesktopStop';
 import { withLocalGoalCommand } from '../libs/dsh/dshGoalPrompt';
 import { applyDshTranscriptPage } from '../libs/dsh/dshRemoteTranscript';
 import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence } from '../libs/dsh/dshRemoteTurnEvidence';
+import { DshSessionPermissionUpdate } from '../libs/dsh/dshSessionPermissionUpdate';
 import { ensureTranscriptPageIndexes } from '../libs/dsh/dshTranscriptPageRows';
 import type { DshTypertClient } from '../libs/dsh/dshTypertClient';
 import { OwnershipOperationGate } from '../ownershipOperationGate';
@@ -57,7 +58,7 @@ function fixture(file = ':memory:') {
     CREATE TABLE agents (
       id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT DEFAULT '', system_prompt TEXT DEFAULT '',
       identity TEXT DEFAULT '', model TEXT DEFAULT '', icon TEXT DEFAULT '', skill_ids TEXT DEFAULT '[]',
-      enabled INTEGER DEFAULT 1, is_default INTEGER DEFAULT 0, source TEXT DEFAULT 'custom',
+      enabled INTEGER DEFAULT 1, sort_order INTEGER DEFAULT 0, is_default INTEGER DEFAULT 0, source TEXT DEFAULT 'custom',
       preset_id TEXT DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
     INSERT INTO agents (id, name, is_default, created_at, updated_at) VALUES ('main', 'Main', 1, 1, 1);
   `);
@@ -223,6 +224,55 @@ it.each([false, true])('classifies an explicit admission failure using the commi
   expect(entry?.state).toBe(sent ? 'unknown' : 'rejected');
   expect(start).toHaveBeenCalledOnce();
   if (!sent) expect(remote.run(entry!.localSessionId!)?.status).toBe('failed');
+});
+
+it('commits a pending permission receipt with its session projection before admitting a mobile turn', async () => {
+  const { start, store, remote, bridge } = fixture();
+  start.mockImplementation(async () => {
+    const id = currentRemoteExecution()!.preparedSessionId!;
+    const permissions = new DshSessionPermissionUpdate(() => store);
+    const receipt = { preset: 'read-only', appliedSessions: ['native'] };
+    const original = store.getSession(id, 0)?.permissionPreset;
+    await expect(permissions.apply(id, 'native', 'read-only', async () => receipt, () => {}, () => {
+      store.updateSession(id, { permissionPreset: 'read-only' });
+      throw new Error('injected rollback');
+    })).rejects.toThrow('injected rollback');
+    expect(store.getSession(id, 0)?.permissionPreset).toBe(original);
+    const pending = permissions.get(id)!;
+    expect(pending.preset).toBe('read-only');
+    permissions.confirm(id, pending, receipt, () => store.updateSession(id, { permissionPreset: 'read-only' }));
+    expect(permissions.get(id)).toBeNull();
+    expect(store.getSession(id, 0)?.permissionPreset).toBe('read-only');
+    remote.markRunDispatched(id);
+    return { success: true };
+  });
+  await bridge.claim();
+  expect(remote.get<InboxEntry>('inbox:command-1')?.state).toBe('applied');
+});
+
+it.each([false, true])('acknowledges an async admission exception only before native dispatch (sent=%s)', async sent => {
+  const { start, store, remote, bridge, requestApi } = fixture();
+  start.mockImplementation(async () => {
+    const id = currentRemoteExecution()!.preparedSessionId!;
+    const submission = reserveCoworkInput(store, id, 'prompt').prepare(() => owner, undefined, true);
+    if (sent) submission.options.remoteTurn!.beforeDispatch('native', submission.options.requestId!);
+    await submission.awaitAdmission(Promise.reject(new Error('private preparation detail')));
+    return { success: true };
+  });
+  await bridge.claim();
+  const entry = remote.get<InboxEntry>('inbox:command-1')!;
+  await expect(start.mock.results[0].value).rejects.toThrow(sent ? 'private preparation detail' : 'EXECUTION_FAILED');
+  expect(entry.state).toBe(sent ? 'unknown' : 'rejected');
+  if (!sent) {
+    expect(remote.run(entry.localSessionId!)?.status).toBe('failed');
+    const ack = requestApi.mock.calls.filter(([, path]) => path.endsWith('/ack')).at(-1)!;
+    expect(JSON.parse(String(ack[2].body))).toMatchObject({ status: 'rejected', runId: entry.runId });
+    const failure = JSON.parse(String(ack[2].body)).error;
+    expect(failure.reason).toBe('EXECUTION_FAILED');
+    expect(failure.message).not.toBe(failure.reason);
+    expect(ack[2].body).not.toContain('private preparation detail');
+    expect(() => remote.beginRun(entry.localSessionId!)).not.toThrow();
+  }
 });
 
 it('rolls back a failed transcript page and recovers it once after reopening the SQLite file', async () => {
