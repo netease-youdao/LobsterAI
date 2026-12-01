@@ -11,6 +11,7 @@
 //
 // Zero Electron imports — directly unit-testable under Node Vitest.
 
+import { AgentId } from '../../../shared/agent/constants';
 import {
   CoworkSessionSource,
   type CoworkSessionStatus,
@@ -21,6 +22,7 @@ import {
   type CoworkImageAttachmentPayload,
 } from '../../../shared/cowork/imageAttachments';
 import { DSH_SESSION_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
+import { RemoteRunStatus } from '../../../shared/remote/constants';
 import type { CoworkMessage } from '../../coworkStore';
 import { record } from '../dsh/dshSubagentHistory';
 import type { DshTypertClient } from '../dsh/dshTypertClient';
@@ -41,6 +43,13 @@ import {
   type TranslatedExternalMessage,
   translateDshDurableEvent,
 } from './dshExternalEventTranslator';
+
+type ExternalTurnEnd = Extract<TranslatedDshDurableEvent, { kind: 'turnEnd' }>;
+const terminalSessionStatus = {
+  [RemoteRunStatus.Failed]: CoworkSessionStatusValue.Error,
+  [RemoteRunStatus.Cancelled]: CoworkSessionStatusValue.Idle,
+  [RemoteRunStatus.Succeeded]: CoworkSessionStatusValue.Completed,
+} as const;
 
 const MAX_TRACKED_LOCAL_RPC_IDS_PER_SESSION = 200;
 const EXTERNAL_EVENT_PAGE_LIMIT = 100;
@@ -117,6 +126,10 @@ export interface DshExternalSyncRuntimeBridge {
   emitSessionStatus(sessionId: string, status: CoworkSessionStatus): void;
   emitComplete(sessionId: string, claudeSessionId: string): void;
   emitError(sessionId: string, error: string): void;
+  emitExternalRunTerminated(
+    sessionId: string,
+    status: keyof typeof terminalSessionStatus,
+  ): void;
   notifySessionsChanged(sessionIds: string[]): void;
   registerExternalTurnUsageContext?(params: {
     traceId: string;
@@ -255,9 +268,8 @@ export class DshExternalSessionSync {
       if (this.runtimeBridge.isInternalDshSession(dshSessionId)) return;
       const cached = this.summaryCache.get(dshSessionId);
       if (cached && !isEligibleExternalDshSummary(cached)) return;
-      if (cached) {
-        this.summaryCache.set(dshSessionId, { ...cached, running });
-      }
+      const summary = { ...cached, sessionId: dshSessionId, running };
+      this.summaryCache.set(dshSessionId, summary);
       const coworkSessionId = this.resolveCoworkSessionId(dshSessionId);
       if (coworkSessionId && this.runtimeBridge.isLocallyActiveTurn(coworkSessionId)) {
         return;
@@ -265,7 +277,7 @@ export class DshExternalSessionSync {
       if (running) {
         this.ensurePassiveFollow(client, dshSessionId, coworkSessionId);
       } else if (!this.passiveFollowers.has(dshSessionId)) {
-        void this.reconcileDshSession(client, dshSessionId, cached);
+        void this.reconcileDshSession(client, dshSessionId, summary);
       }
     };
 
@@ -643,7 +655,7 @@ export class DshExternalSessionSync {
 
     let ingestedAny = false;
     let latestTitle: string | null = null;
-    let lastTurnEnd: Extract<TranslatedDshDurableEvent, { kind: 'turnEnd' }> | null = null;
+    let lastTurnEnd: ExternalTurnEnd | null = null;
 
     for (const item of translatedEvents) {
       if (item.seq <= syncedSeq) continue;
@@ -652,8 +664,8 @@ export class DshExternalSessionSync {
         latestTitle = item.title;
         continue;
       }
-      if (item.kind === 'turnEnd') {
-        lastTurnEnd = item;
+      if (item.kind === 'turnStart' || item.kind === 'turnEnd') {
+        lastTurnEnd = item.kind === 'turnEnd' ? item : null;
         continue;
       }
       if (item.kind !== 'messages') continue;
@@ -682,14 +694,9 @@ export class DshExternalSessionSync {
       }
     }
 
-    if (lastTurnEnd && !summary?.running) {
-      const nextStatus: CoworkSessionStatus = lastTurnEnd.error
-        ? CoworkSessionStatusValue.Error
-        : lastTurnEnd.aborted
-          ? CoworkSessionStatusValue.Idle
-          : CoworkSessionStatusValue.Completed;
-      this.coworkStore.updateSession(coworkSessionId, { status: nextStatus });
-      this.runtimeBridge.emitSessionStatus(coworkSessionId, nextStatus);
+    const running = this.summaryCache.get(dshSessionId)?.running ?? summary?.running;
+    if (lastTurnEnd && !running && !this.runtimeBridge.isLocallyActiveTurn(coworkSessionId)) {
+      this.applyExternalTurnEnd(coworkSessionId, lastTurnEnd);
       if (ingestedAny) {
         this.runtimeBridge.settleExternalTurnUsage?.(coworkSessionId);
       }
@@ -698,6 +705,15 @@ export class DshExternalSessionSync {
     if (ingestedAny) {
       this.runtimeBridge.notifySessionsChanged([coworkSessionId]);
     }
+  }
+
+  private applyExternalTurnEnd(sessionId: string, end: ExternalTurnEnd): void {
+    const runStatus = end.error ? RemoteRunStatus.Failed
+      : end.aborted ? RemoteRunStatus.Cancelled : RemoteRunStatus.Succeeded;
+    const status = terminalSessionStatus[runStatus];
+    this.coworkStore.updateSession(sessionId, { status });
+    this.runtimeBridge.emitSessionStatus(sessionId, status);
+    this.runtimeBridge.emitExternalRunTerminated(sessionId, runStatus);
   }
 
   private async fetchEventsAfterSeq(
@@ -753,7 +769,12 @@ export class DshExternalSessionSync {
     translatedEvents: readonly TranslatedDshDurableEvent[],
   ): string {
     const agents = this.coworkStore.listAgents?.() ?? [];
-    const agentId = resolveAgentIdForExternalCwd(summary?.cwd, agents);
+    const agentId = resolveAgentIdForExternalCwd(
+      summary?.cwd,
+      agents,
+      process.platform,
+      this.getDefaultCwd(AgentId.Main),
+    );
     const cwd = summary?.cwd?.trim() || this.getDefaultCwd(agentId);
     const title = deriveExternalSessionTitle({
       summary,
@@ -1245,16 +1266,10 @@ export class DshExternalSessionSync {
       this.finalizePassiveThinking(state);
       this.finalizePassiveAssistant(state);
       this.bindingStore.advanceSyncedSeq(state.dshSessionId, translated.seq);
+      this.applyExternalTurnEnd(state.coworkSessionId, translated);
       if (translated.error) {
-        this.coworkStore.updateSession(state.coworkSessionId, { status: CoworkSessionStatusValue.Error });
-        this.runtimeBridge.emitSessionStatus(state.coworkSessionId, CoworkSessionStatusValue.Error);
         this.runtimeBridge.emitError(state.coworkSessionId, translated.error);
-      } else if (translated.aborted) {
-        this.coworkStore.updateSession(state.coworkSessionId, { status: CoworkSessionStatusValue.Idle });
-        this.runtimeBridge.emitSessionStatus(state.coworkSessionId, CoworkSessionStatusValue.Idle);
-      } else {
-        this.coworkStore.updateSession(state.coworkSessionId, { status: CoworkSessionStatusValue.Completed });
-        this.runtimeBridge.emitSessionStatus(state.coworkSessionId, CoworkSessionStatusValue.Completed);
+      } else if (!translated.aborted) {
         this.runtimeBridge.emitComplete(state.coworkSessionId, formatStoredDshSessionId(state.dshSessionId));
       }
       this.runtimeBridge.notifySessionsChanged([state.coworkSessionId]);

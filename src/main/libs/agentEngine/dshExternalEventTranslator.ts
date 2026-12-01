@@ -500,7 +500,8 @@ export function deriveExternalSessionTitle(options: {
 }
 
 function normalizePathForCompare(raw: string, platform: NodeJS.Platform): string {
-  const resolved = path.resolve(raw.trim()).replace(/[\\/]+$/, '');
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix;
+  const resolved = pathImpl.resolve(raw.trim()).replace(/[\\/]+$/, '');
   return platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
@@ -514,33 +515,36 @@ function isPathInsideDir(target: string, dir: string, sep: string): boolean {
  * Matches an externally created DSH session's `cwd` against LobsterAI's
  * configured agents (exact working directory match first, then deepest
  * containing agent directory), falling back to `'main'`.
+ *
+ * Main can inherit the Cowork working directory. Prefer it when multiple
+ * agents share that directory and the external session gives only a cwd.
  */
 export function resolveAgentIdForExternalCwd(
   cwd: string | null | undefined,
   agents: readonly ExternalCwdAgentCandidate[],
   platform: NodeJS.Platform = process.platform,
+  defaultMainWorkingDirectory?: string | null,
 ): string {
   if (typeof cwd !== 'string' || !cwd.trim()) return AgentId.Main;
   const target = normalizePathForCompare(cwd, platform);
   const sep = platform === 'win32' ? '\\' : '/';
-
   let bestAgentId: string | null = null;
   let bestDepth = -1;
 
   for (const agent of agents) {
     if (agent.enabled === false) continue;
-    if (typeof agent.workingDirectory !== 'string' || !agent.workingDirectory.trim()) continue;
-    const candidateDir = normalizePathForCompare(agent.workingDirectory, platform);
+    const rawDir = agent.workingDirectory?.trim()
+      || (agent.id === AgentId.Main ? defaultMainWorkingDirectory?.trim() : undefined);
+    if (!rawDir) continue;
+    const candidateDir = normalizePathForCompare(rawDir, platform);
     if (!isPathInsideDir(target, candidateDir, sep)) continue;
     if (candidateDir === target) {
-      // Prefer non-main specialist agent on exact tie, otherwise take immediately.
-      if (agent.id !== AgentId.Main || bestAgentId === null) {
-        bestAgentId = agent.id;
-        bestDepth = Number.MAX_SAFE_INTEGER;
-      }
+      if (agent.id === AgentId.Main) return AgentId.Main;
+      bestAgentId = agent.id;
+      bestDepth = candidateDir.length;
       continue;
     }
-    if (candidateDir.length > bestDepth) {
+    if (candidateDir.length > bestDepth || (candidateDir.length === bestDepth && agent.id === AgentId.Main)) {
       bestDepth = candidateDir.length;
       bestAgentId = agent.id;
     }
