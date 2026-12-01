@@ -71,6 +71,14 @@ describe('dsh compaction-helpers', () => {
     expect(modelSwitchFallback.surfaceTokens).toBe(120_000);
   });
 
+  test('prices the selected surface span even after compaction puts a new checkpoint before older rows', async () => {
+    const { nodesInSurfaceRange } = await loadHelpers();
+    const nodes = [31, 16, 17, 35];
+    expect(nodesInSurfaceRange(nodes, { start: 31, end: 17 })).toEqual([31, 16, 17]);
+    expect(nodesInSurfaceRange(nodes, { start: 16, end: 35 })).toEqual([16, 17, 35]);
+    expect(nodesInSurfaceRange(nodes, { start: 22, end: 35 })).toEqual([]);
+  });
+
   test('protects the current prompt with trailing skill/time reminders and a newly written checkpoint', async () => {
     const { selectOpenTurnHistory } = await loadHelpers();
     // A checkpoint occupies the first position. Journal rows 27, 28, 29

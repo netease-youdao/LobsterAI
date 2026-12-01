@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
-import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { afterAll, beforeAll, describe, expect, onTestFinished, test } from 'vitest';
 
 import {
   classifyErrorKey,
@@ -1037,8 +1037,8 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
     expect(compactionCalls[0].model).toBe('deepseek-1m');
   }, 40_000);
 
-  test('Scenario 12: multi-turn 1M (150K usage) switching to 64K custom model compacts on 1M and completes cleanly on 64K', async () => {
-    const cwId = 'cw-s12';
+  test.each([true, false])('Scenario 12: a long conversation switches to 64K when the previous 1M model is available=%s', async (previousAvailable) => {
+    const cwId = `cw-s12-${previousAvailable}`;
     let mainTurn = 0;
     const compactSummary = [
       '## Primary Request and Intent',
@@ -1089,14 +1089,21 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
       model: 'custom-64k-64k',
     });
 
+    if (!previousAvailable) {
+      const { providers } = buildProvidersPayload();
+      onTestFinished(async () => { await manager!.syncProviders(buildProvidersPayload()); });
+      await manager!.syncProviders({ providers: providers.map(provider => ({
+        ...provider, models: provider.models.filter(model => model.id !== 'deepseek-1m'),
+      })) });
+    }
     const t3 = await runPromptTurn(manager!, sid, 'Continue on 64K model', 'req-s12-3', 3);
     expect(t3.turnEndReason?.kind).toBe('completed');
     expect(t3.assistantTexts.join('')).toContain('custom-64k-64k');
     const allCalls = callsByCoworkSession.get(cwId) ?? [];
     const compCalls = allCalls.filter((c) => c.isCompaction);
     expect(compCalls.length).toBeGreaterThanOrEqual(1);
-    expect(compCalls[0].model).toBe('deepseek-1m');
-    expect(compCalls[0].lobsteraiOptions?.thinking?.level).toBe('off');
+    expect(new Set(compCalls.map(call => call.model))).toEqual(new Set([previousAvailable ? 'deepseek-1m' : 'custom-64k-64k']));
+    if (previousAvailable) expect(compCalls[0].lobsteraiOptions?.thinking?.level).toBe('off');
   }, 40_000);
 
   test('Scenario 13: 400K default on 1M-authorized plan model detects zero-output 99% length overflow while keeping partial-output length intact', async () => {

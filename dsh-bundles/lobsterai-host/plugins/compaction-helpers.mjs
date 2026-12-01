@@ -582,6 +582,13 @@ export function buildChunkSummaryPrompt(chunkIndex, totalChunks, hasPriorSummary
   ].join('\n');
 }
 
+// A checkpoint has a fresh journal sequence at the position of the history it replaced.
+export function nodesInSurfaceRange(nodes, range) {
+  const first = nodes.indexOf(range.start);
+  const last = nodes.indexOf(range.end);
+  return first < 0 || last < first ? [] : nodes.slice(first, last + 1);
+}
+
 /**
  * Select a replaceable span in surface order. New checkpoints can occupy
  * positions before events with older journal sequence numbers. User messages

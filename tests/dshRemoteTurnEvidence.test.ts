@@ -127,6 +127,51 @@ test('native step context preserves call ownership while other admitted messages
   expect(inspectRemoteTurn([...evidence, otherRequest], 0, 'a', undefined, call).interactionOwned).toBe(false);
 });
 
+const history = [
+  inbox(0, [input('old')]), start(1, 1), inbox(2, [], 1), row(3, 'user/message', input('old')),
+  row(4, 'tool/result', { callId: 'old-call' }), end(5, 1),
+  inbox(6, [input('current')]), start(7, 2), inbox(8, [], 1),
+];
+const prune = row(9, 'compaction/prune', { shadowedRange: { start: 4, end: 4 }, shadowedSeqs: [4] });
+const prunedResult = { ...row(10, 'tool/result', { callId: 'old-call' }),
+  surfaceOp: { op: 'replace', startSeq: 4, endSeq: 4 }, sourceEventSeqs: [4] };
+const compaction = row(11, 'compaction/start', { compactionId: 'compact' });
+const summary = row(12, 'compaction/summary', { compactionId: 'compact', shadowedRange: { start: 3, end: 10 }, shadowedSeqs: [3, 10] });
+const checkpointMessage = { id: 'summary-message', role: 'user', source: { kind: 'compact-checkpoint', compactionId: 'compact' } };
+const checkpoint = { ...row(13, 'user/message', checkpointMessage),
+  surfaceOp: { op: 'replace', startSeq: 3, endSeq: 10 }, sourceEventSeqs: [11, 12, 3, 10] };
+
+test.each([['completed', 'succeeded'], ['error', 'failed']])('compaction inside a %s turn preserves its terminal outcome and replay', async (kind, status) => {
+  const reply = row(15, 'assistant/message', { content: 'current reply' });
+  const events = [...history, prune, prunedResult, compaction, summary, checkpoint, row(14, 'compaction/end', { compactionId: 'compact' }),
+    reply, row(16, 'turn/end', { turn: 2, reason: { kind } })];
+  const payload = { sessionId: 'native', requestId: 'current', afterSeq: -1 };
+  const live = { get: () => ({ get: () => ({ session: { inheritedEventCount: 0, snapshotEvents: () => events } }) }) };
+  const cold = { get: (key: string) => key === 'sessionPersistence'
+    ? { open: async () => ({ inheritedEventCount: 0, read: async () => ({ events }), close: vi.fn() }) } : undefined };
+  for (const ctx of [live, cold]) {
+    expect(await remoteTurnOperation(ctx, payload, false)).toMatchObject({ status, hasActiveRun: false, records: [reply] });
+  }
+});
+
+test('an uncorrelated checkpoint or an admitted competing message keeps the turn ambiguous', () => {
+  const prefix = [...history, prune, prunedResult, compaction];
+  const finish = end(16, 2);
+  const other = row(14, 'user/message', input('other'));
+  const queued = [inbox(14, [checkpointMessage]), inbox(15, [], 1)];
+  const invalid = [
+    [checkpoint], [summary, { ...checkpoint, surfaceOp: { op: 'append' } }],
+    [summary, { ...checkpoint, sourceEventSeqs: [11, 12, 3, 7] }],
+    [summary, { ...checkpoint, data: { ...checkpointMessage, source: { ...checkpointMessage.source, compactionId: 'other' } } }],
+    [summary, { ...checkpoint, data: { ...checkpointMessage, source: { ...checkpointMessage.source, sourceCommandId: 'manual' } } }],
+    [summary, checkpoint, other], [summary, checkpoint, ...queued],
+  ];
+  for (const rows of invalid) {
+    expect(inspectRemoteTurn([...prefix, ...rows, finish], 0, 'current', -1))
+      .toMatchObject({ status: 'unknown', canCancel: false, records: [] });
+  }
+});
+
 test.each([
   { kind: 'skill-catalog', form: 'catalog', entries: [{ name: 'a', description: 'demo' }] },
   { kind: 'model-selection', form: 'notice', summary: 'a to b' },

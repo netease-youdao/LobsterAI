@@ -4,6 +4,31 @@ import { PAGE_SIZE, replayPage, WINDOW_SIZE } from './remote-transcript-cache.mj
 const UNKNOWN = 'unknown';
 const CANCELLED = 'cancelled';
 
+// DSH writes each compaction replacement immediately after its pricing record.
+// These update earlier history, even when written inside the turn being inspected.
+function isCompactionReplacement(event, previous) {
+  const op = event.surfaceOp;
+  if (op?.op !== 'replace' || previous?.seq !== event.seq - 1) return false;
+  const range = previous.data?.shadowedRange;
+  if (!Number.isSafeInteger(range?.start) || !Number.isSafeInteger(range.end)
+    || op.startSeq !== range.start || op.endSeq !== range.end) return false;
+  const refs = event.sourceEventSeqs;
+  const shadowed = previous.data.shadowedSeqs;
+  if (!Array.isArray(refs) || !Array.isArray(shadowed) || shadowed[0] !== range.start
+    || shadowed.at(-1) !== range.end) return false;
+  if (event.type === 'tool/result' && previous.type === 'compaction/prune') {
+    return shadowed.length === 1 && refs.length === 1 && refs[0] === range.start;
+  }
+  const source = event.data?.source;
+  return event.type === 'user/message' && previous.type === 'compaction/summary'
+    && event.data?.role === 'user' && source?.kind === 'compact-checkpoint' && source.rpcId === undefined
+    && typeof source.compactionId === 'string' && source.compactionId.length > 0
+    && source.compactionId === previous.data.compactionId
+    && source.sourceCommandId === undefined && previous.data.sourceCommandId === undefined
+    && refs[1] === previous.seq && refs.length === shadowed.length + 2
+    && shadowed.every((seq, i) => seq === refs[i + 2]);
+}
+
 // DSH journals its own step context as user/message rows alongside the real input.
 // Only skip these native projections; inbox admissions and unknown message sources
 // can carry a competing command, even when they have no RPC ID.
@@ -114,9 +139,13 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       if (inheritedIds.has(message.id) || message.source?.kind !== 'user' || !linkedSteers.has(sourceId(message))) foreignInput = true;
     }
   };
+  let previous;
   for (const event of events) {
     const { type, seq, data } = event;
     const inherited = seq < inheritedCount;
+    const replacement = isCompactionReplacement(event, previous);
+    previous = inherited ? undefined : event;
+    if (replacement) continue;
     if (!inherited) rememberContext(event, passiveIds, requestId);
     if (type === 'turn/start') pendingCalls.clear();
     if (!inherited && openTurn !== null && (ownedTurn === openTurn || consumedLocalSteer)
