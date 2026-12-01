@@ -203,6 +203,7 @@ export type DshBridgeSubagentBindingHandler = (
 ) => Promise<void> | void;
 
 export interface DshHostSessionContext {
+  imSessionTitle?: { channelTitle: string; desktopTitle: string };
   remoteAllowedAgentIds?: readonly string[] | null;
   remoteRequestId?: string | null;
   sessionId: string;

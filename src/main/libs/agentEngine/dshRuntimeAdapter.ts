@@ -1245,6 +1245,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   ): Promise<void> {
     await withLocalGoalCommand(sessionId, prompt, () => this.runTurn(sessionId, prompt, {
       isContinue: false,
+      imSessionTitle: options.imSessionTitle,
       retryContext: this.retryContext(options),
       remoteTurn: options.remoteTurn,
       localTurnEvidence: options.localTurnEvidence,
@@ -1276,6 +1277,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   ): Promise<void> {
     await withLocalGoalCommand(sessionId, prompt, () => this.runTurn(sessionId, prompt, {
       isContinue: true,
+      imSessionTitle: options.imSessionTitle,
       retryContext: this.retryContext(options),
       remoteTurn: options.remoteTurn,
       localTurnEvidence: options.localTurnEvidence,
@@ -3163,6 +3165,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     prompt: string,
     params: {
       isContinue: boolean;
+      imSessionTitle?: string;
       remoteTurn?: CoworkStartOptions['remoteTurn'];
       localTurnEvidence?: CoworkStartOptions['localTurnEvidence'];
       retryContext?: Record<string, unknown>;
@@ -3529,12 +3532,14 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         : (explicitPermissionPreset ?? this.getEffectivePermissionPreset(sessionId));
 
       const goalToolsEnabled = Boolean(session.goal || latestSessionMeta?.goal || goalPrompt);
+      const desktopTitle = latestSessionMeta?.title ?? session.title;
       const contextPayload: DshHostSessionContext = {
         sessionId: dshSessionId,
         agentId,
         coworkSessionId: sessionId,
         traceId: llmTrace.traceId,
         requestId,
+        ...(params.imSessionTitle && desktopTitle ? { imSessionTitle: { channelTitle: params.imSessionTitle, desktopTitle } } : {}),
         workspaceDir: params.workspaceRoot || session.cwd,
         remoteAllowedAgentIds: params.remoteTurn ? params.remoteTurn.allowedAgentIds ?? [] : null,
         remoteRequestId: params.remoteTurn ? requestId : null,
