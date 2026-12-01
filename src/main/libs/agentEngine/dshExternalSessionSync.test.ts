@@ -204,6 +204,41 @@ async function flushMicrotasks(ticks = 6): Promise<void> {
 }
 
 describe('DshExternalSessionSync', () => {
+  test.each([false, true])('resolves a rollback fork before importing new journals (running=%s)', async (running) => {
+    const h = createHarness();
+    h.seedSession({ id: 'desktop', claudeSessionId: 'dsh:source', title: 'Existing conversation' });
+    h.seedSession({ id: 'other', claudeSessionId: 'dsh:other', title: 'Independent conversation' });
+    const client = new FakeDshClient();
+    const event = {
+      seq: 1,
+      type: DshDurableEventType.UserMessage,
+      time: 1000,
+      data: { source: { kind: 'user' }, message: { content: [{ type: 'text', text: 'History' }] } },
+    };
+    client.getSessionEvents.mockResolvedValue({ records: [{ event }], hasMore: false });
+    client.followSession.mockImplementation(async function* () { yield { type: 'event', event }; });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    const finishRollback = h.sync.beginRollbackBinding('source');
+
+    for (const sessionId of ['source', 'fork', 'external', 'other']) {
+      client.emit('remote:api-session/added', { sessionId, blank: false, running });
+    }
+    await vi.waitFor(() => expect(h.sessions.get('other')?.messages).toHaveLength(1));
+    expect(h.sessions.size).toBe(2);
+
+    h.coworkStore.updateSession('desktop', { claudeSessionId: 'dsh:fork' });
+    h.sync.recordLocalBinding('desktop', 'fork');
+    h.sync.recordCommittedSeq('fork', event.seq);
+    h.internalDsh.add('source');
+    finishRollback();
+
+    await vi.waitFor(() => expect(h.bindingStore.getByDshSessionId('external')).not.toBeNull());
+    expect(h.sessions.size).toBe(3);
+    expect(h.bindingStore.getByDshSessionId('fork')?.coworkSessionId).toBe('desktop');
+    expect(h.sessions.get('desktop')?.messages).toHaveLength(0);
+    h.sync.dispose();
+  });
+
   test('streams an external turn on an existing desktop session and advances synced_seq idempotently', async () => {
     const h = createHarness();
     h.seedSession({ id: 'cw-1', claudeSessionId: 'dsh:dsh-1', title: 'My Desktop Task' });

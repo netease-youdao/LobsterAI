@@ -15,7 +15,7 @@ export const DshRemoteTurnStatus = {
   Succeeded: 'succeeded', Failed: 'failed', Cancelled: 'cancelled', Interrupted: 'interrupted',
 } as const;
 type DshRemoteTurnStatus = typeof DshRemoteTurnStatus[keyof typeof DshRemoteTurnStatus];
-type Evidence = { status: DshRemoteTurnStatus; turn?: number; canCancel?: boolean; hasActiveRun?: boolean; records?: Record<string, unknown>[]; hasMore?: boolean };
+type Evidence = { status: DshRemoteTurnStatus; turn?: number; canCancel?: boolean; hasActiveRun?: boolean; records?: Record<string, unknown>[]; hasMore?: boolean; overflowRollbackSession?: string };
 interface Binding {
   gatewayBootId: string;
   sessionKey: string;
@@ -23,6 +23,15 @@ interface Binding {
   remoteRunId: string;
   localSteerIds?: string[];
 }
+
+interface OverflowRollback {
+  sessionId: string;
+  successor: string | null;
+  requestId?: string;
+  remoteRunId?: string;
+}
+
+const rollbackKey = (nativeId: string) => `dshOverflowRollback:${nativeId}`;
 
 export class DshRemoteTurnEvidence {
   private readonly observers = new Map<string, { requestId: string; abort: AbortController }>();
@@ -79,17 +88,59 @@ export class DshRemoteTurnEvidence {
     private readonly applyPage?: (id: string, nativeId: string, requestId: string, events: Record<string, unknown>[]) => void,
   ) {}
 
-  binding(sessionId: string, requestId?: string): Binding | null {
+  private runBinding(sessionId: string, requestId?: string): Binding | null {
     const cowork = this.getStore();
     const store = cowork.remote;
     if (!store) return null;
     const binding = store.get<Binding>(`gatewayRun:${sessionId}`);
     if (binding?.gatewayBootId !== DSH_REMOTE_BINDING_VERSION || !binding.sessionKey || !binding.runId
       || binding.remoteRunId !== store.run(sessionId)?.runId || (requestId && requestId !== binding.runId)) return null;
-    const currentNative = cowork.getSession(sessionId, 0)?.claudeSessionId;
+    return binding;
+  }
+
+  binding(sessionId: string, requestId?: string): Binding | null {
+    const binding = this.runBinding(sessionId, requestId);
+    if (!binding) return null;
+    const currentNative = this.getStore().getSession(sessionId, 0)?.claudeSessionId;
     if (currentNative !== DSH_SESSION_ID_PREFIX + binding.sessionKey
       && !(binding.sessionKey.startsWith('session-') && currentNative === binding.sessionKey)) return null;
     return binding;
+  }
+
+  isRollbackSource(nativeId: string): boolean {
+    return Boolean(this.getStore().remote?.get(rollbackKey(nativeId)));
+  }
+
+  recordRollback(sessionId: string, source: string, successor: string | null, requestId?: string): void {
+    const binding = requestId && this.binding(sessionId, requestId);
+    this.getStore().remote?.put(rollbackKey(source), {
+      sessionId, successor, ...(binding && binding.sessionKey === source ? { requestId, remoteRunId: binding.remoteRunId } : {}),
+    } satisfies OverflowRollback);
+  }
+
+  private async queryRolledBackFailure(sessionId: string, requestId: string | undefined, beforeApply?: () => void): Promise<CoworkSessionRecoverySnapshot | null> {
+    const store = this.getStore();
+    const client = this.getClient();
+    const binding = this.runBinding(sessionId, requestId);
+    const current = store.getSession(sessionId, 0)?.claudeSessionId;
+    if (!binding || !client || !store.remote || current === undefined) return null;
+    const successor = current?.replace(/^dsh:/u, '') ?? null;
+    const key = rollbackKey(binding.sessionKey);
+    const saved = store.remote.get<OverflowRollback>(key);
+    if (saved ? saved.sessionId !== sessionId || saved.successor !== successor || saved.requestId !== binding.runId
+      || saved.remoteRunId !== binding.remoteRunId : !successor?.startsWith('session-')) return null;
+    const proof = await client.callOps<Evidence>(DshOpsAction.InspectRemoteTurn, {
+      sessionId: binding.sessionKey, requestId: binding.runId,
+      ...(!saved ? { overflowRollbackSession: successor } : {}),
+    }, AbortSignal.timeout(4_000));
+    beforeApply?.();
+    const now = this.runBinding(sessionId, binding.runId);
+    if ((!saved && proof.overflowRollbackSession !== successor) || now?.sessionKey !== binding.sessionKey || now.remoteRunId !== binding.remoteRunId
+      || store.getSession(sessionId, 0)?.claudeSessionId !== current || proof.status !== DshRemoteTurnStatus.Failed
+      || proof.hasActiveRun !== false) return null;
+    if (!saved) store.remote.put(key, { sessionId, successor, requestId: binding.runId, remoteRunId: binding.remoteRunId } satisfies OverflowRollback);
+    return { sessionKey: binding.sessionKey, gatewayBootId: DSH_REMOTE_BINDING_VERSION, runId: binding.runId,
+      status: DshRemoteTurnStatus.Failed, hasActiveRun: false };
   }
 
   /** The intent is durable before the native send. Only host-consumed IDs can contribute to terminal evidence. */
@@ -124,8 +175,9 @@ export class DshRemoteTurnEvidence {
 
   async query(sessionId: string, requestId?: string, beforeApply?: () => void): Promise<CoworkSessionRecoverySnapshot | null> {
     const binding = this.binding(sessionId, requestId);
+    if (!binding) return this.queryRolledBackFailure(sessionId, requestId, beforeApply);
     const client = this.getClient();
-    if (!binding || !client) return null;
+    if (!client) return null;
     const cowork = this.getStore();
     const store = cowork.remote;
     const cursorKey = `dshReplayCursor:${sessionId}:${binding.runId}`;

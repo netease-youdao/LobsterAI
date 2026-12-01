@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { PAGE_SIZE, replayPage, WINDOW_SIZE } from './remote-transcript-cache.mjs';
 
 // Session-local durable evidence. Inherited input belongs to the original request's session.
@@ -303,9 +304,66 @@ async function openForInspection(persistence, sessionId) {
   catch (error) { if (error?.name === 'SessionPersistenceNotFoundError') return null; throw error; }
 }
 
+// Older desktops did not record the source of an overflow rollback. A seeded
+// session has no parent ID. Require its exact copied prefix and the failed
+// request at the cut before attributing a historical turn across this fork.
+function prefixHash(events, cut) {
+  const hash = createHash('sha256');
+  for (let i = 0; i < cut; i++) hash.update(JSON.stringify(events[i])).update('\n');
+  return hash.digest('hex');
+}
+
+async function rejectedPrefix(source, cut, requestId) {
+  const { events } = await source.read(0);
+  const admission = events[cut];
+  const input = admission?.data?.inserted;
+  if (admission?.type !== 'agent/inbox/spliced' || input?.length !== 1
+    || input[0].source?.kind !== 'user' || input[0].source.rpcId !== requestId) return;
+  const { status, turn, hasActiveRun } = inspectRemoteTurn(events, source.inheritedEventCount, requestId);
+  if (status !== 'failed' || hasActiveRun !== false) return;
+  const start = events.findIndex((event, i) => i > cut && event.type === 'turn/start');
+  const end = events.findIndex((event, i) => i > start && event.type === 'turn/end');
+  if (start < 0 || end < 0 || events[start].data.turn !== turn || events[end].data.turn !== turn
+    || events[end].data.reason?.error?.code !== 'CONTEXT_WINDOW_EXCEEDED'
+    || events.slice(start + 1, end).some(e => e.type === 'assistant/message' || e.type === 'tool/call')) return;
+  return prefixHash(events, cut);
+}
+
+async function matchesOverflowRollback(source, successor, requestId) {
+  const cut = successor.inheritedEventCount;
+  if (!Number.isSafeInteger(cut) || cut <= source.inheritedEventCount) return false;
+  // The bundled JSONL backend decodes its entire log on each read. Read each
+  // session once and retain only the source digest while loading its successor.
+  const expected = await rejectedPrefix(source, cut, requestId);
+  if (!expected) return false;
+  const { events } = await successor.read(0);
+  return events.length === cut + 1 && events[cut]?.type === 'session/end-seed'
+    && events[cut].data?.inherited === true && prefixHash(events, cut) === expected;
+}
+
+async function inspectOverflowRollback(ctx, sessionId, successorId, requestId) {
+  const persistence = ctx.get('sessionPersistence');
+  if (!persistence || typeof successorId !== 'string' || !successorId || successorId === sessionId) return { status: UNKNOWN };
+  const source = await openForInspection(persistence, sessionId);
+  if (!source) return { status: UNKNOWN };
+  try {
+    const successor = await openForInspection(persistence, successorId);
+    if (!successor) return { status: UNKNOWN };
+    try {
+      return await matchesOverflowRollback(source, successor, requestId)
+        && ctx.get('agents')?.get(sessionId)?.status !== 'running' && ctx.get('agents')?.get(successorId)?.status !== 'running'
+        ? { status: 'failed', hasActiveRun: false, overflowRollbackSession: successorId } : { status: UNKNOWN };
+    } finally { await successor.close(); }
+  } finally { await source.close(); }
+}
+
 export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = false) {
   const { sessionId, requestId } = payload ?? {};
   if (typeof sessionId !== 'string' || !sessionId || typeof requestId !== 'string' || !requestId) return { status: UNKNOWN };
+  if (payload.overflowRollbackSession !== undefined) {
+    if (cancel || desktopStop || payload.afterSeq !== undefined || payload.interaction) return { status: UNKNOWN };
+    return inspectOverflowRollback(ctx, sessionId, payload.overflowRollbackSession, requestId);
+  }
   const replay = !cancel && !desktopStop && !payload.interaction && Number.isSafeInteger(payload.afterSeq) && payload.afterSeq >= -1;
   const key = replay ? JSON.stringify([sessionId, requestId, payload.localSteerIds ?? null]) : undefined;
   const agent = ctx.get('agents')?.get(sessionId);

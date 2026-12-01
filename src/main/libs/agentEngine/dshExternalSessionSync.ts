@@ -220,6 +220,7 @@ export class DshExternalSessionSync {
   private readonly summaryCache = new Map<string, DshExternalSessionSummaryLike>();
   private readonly passiveFollowers = new Map<string, PassiveFollowState>();
   private readonly inFlightReconciles = new Map<string, Promise<void>>();
+  private readonly pendingRollbackBindings = new Map<Promise<void>, string>();
   private readonly knownLocalRpcIds = new Map<string, Set<string>>();
   private disposed = false;
 
@@ -347,6 +348,28 @@ export class DshExternalSessionSync {
     this.summaryCache.clear();
     this.inFlightReconciles.clear();
     this.knownLocalRpcIds.clear();
+  }
+
+  // DSH announces a fork before returning its generated ID. Wait for the
+  // desktop binding before importing an unbound journal observed in that gap.
+  beginRollbackBinding(sourceDshSessionId: string): () => void {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.pendingRollbackBindings.set(promise, sourceDshSessionId);
+    return () => {
+      this.pendingRollbackBindings.delete(promise);
+      resolve();
+    };
+  }
+
+  private async waitForRollbackBindings(dshSessionId: string, owner: string | null): Promise<void> {
+    while (this.pendingRollbackBindings.size) {
+      const pending: Promise<void>[] = [];
+      for (const [promise, source] of this.pendingRollbackBindings) {
+        if (!owner || source === dshSessionId) pending.push(promise);
+      }
+      if (!pending.length) return;
+      await Promise.all(pending);
+    }
   }
 
   recordLocalRequestId(dshSessionId: string, rpcId: string | null | undefined): void {
@@ -629,7 +652,14 @@ export class DshExternalSessionSync {
     if (rawEvents.length === 0) return;
 
     // Re-check after async RPC in case LobsterAI took over or created the session concurrently.
+    if (this.pendingRollbackBindings.size) await this.waitForRollbackBindings(dshSessionId, coworkSessionId);
+    if (this.client !== client || this.runtimeBridge.isInternalDshSession(dshSessionId)) return;
+    const ownerBeforeFetch = coworkSessionId;
     coworkSessionId = this.resolveCoworkSessionId(dshSessionId);
+    if (ownerBeforeFetch !== coworkSessionId) {
+      // Re-read the new owner's watermark before importing any inherited events.
+      return this.doReconcileDshSession(client, dshSessionId, summary);
+    }
     if (coworkSessionId && this.runtimeBridge.isLocallyActiveTurn(coworkSessionId)) return;
 
     const translatedEvents = rawEvents.map((ev) => translateDshDurableEvent(dshSessionId, ev));
@@ -1050,6 +1080,11 @@ export class DshExternalSessionSync {
     const { dshSessionId } = state;
     try {
       for await (const frame of stream) {
+        if (this.pendingRollbackBindings.size) {
+          await this.waitForRollbackBindings(dshSessionId, state.coworkSessionId);
+          if (this.runtimeBridge.isInternalDshSession(dshSessionId)) break;
+          state.coworkSessionId = this.resolveCoworkSessionId(dshSessionId);
+        }
         if (state.abortController.signal.aborted || this.disposed) break;
         if (state.coworkSessionId && this.runtimeBridge.isLocallyActiveTurn(state.coworkSessionId)) {
           break;
