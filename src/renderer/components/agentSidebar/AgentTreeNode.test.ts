@@ -135,6 +135,8 @@ test('agent header reveals trailing actions when hovering tasks in its section w
   const html = renderAgent(makeAgent({ isExpanded: true, tasks: [makeTask()] }));
   expect(html).toContain('group/agent-section');
   expect(html).toContain('group/agent-header');
+  expect(html).toContain('sticky top-9 z-20');
+  expect(html).not.toContain('sticky top-9 z-50');
   expect(html).toContain('group-hover/agent-header:bg-[var(--lobster-sidebar-item-hover)]');
   expect(html).toContain('group-hover/agent-header:opacity-0');
   expect(html).toContain('group-hover/agent-header:opacity-100');

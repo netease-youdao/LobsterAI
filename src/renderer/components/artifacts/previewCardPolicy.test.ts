@@ -32,7 +32,7 @@ afterAll(() => {
 });
 
 describe('preview card presentation policy', () => {
-  test('presents an HTML artifact as a web page while keeping browser open behavior', () => {
+  test('presents an HTML artifact with page title and filename subtitle while keeping browser open behavior', () => {
     const descriptor = getPreviewCardDescriptor(makeArtifact({
       fileName: 'welcome.html',
       filePath: '/tmp/welcome.html',
@@ -42,9 +42,49 @@ describe('preview card presentation policy', () => {
       displayKind: PreviewCardDisplayKind.WebPage,
       iconKind: PreviewCardIconKind.File,
       title: '欢迎页面',
-      subtitle: '网页',
+      subtitle: '网页 · welcome.html',
       iconFileName: 'welcome.html',
       defaultOpenAction: PreviewCardOpenAction.Browser,
+    });
+  });
+
+  test('uses resolved HTML document title when artifact title is the raw filename', () => {
+    const descriptor = getPreviewCardDescriptor(makeArtifact({
+      title: 'slides.html',
+      fileName: 'slides.html',
+      filePath: '/tmp/slides.html',
+    }), { resolvedHtmlTitle: '归藏风格演示稿' });
+
+    expect(descriptor).toMatchObject({
+      title: '归藏风格演示稿',
+      subtitle: '网页 · slides.html',
+    });
+  });
+
+  test('falls back to filename and concise web subtitle when no page title is available', () => {
+    const descriptor = getPreviewCardDescriptor(makeArtifact({
+      title: 'index.html',
+      fileName: 'index.html',
+      filePath: '/tmp/index.html',
+    }));
+
+    expect(descriptor).toMatchObject({
+      title: 'index.html',
+      subtitle: '网页',
+    });
+  });
+
+  test('extracts inline HTML title when artifact content is present', () => {
+    const descriptor = getPreviewCardDescriptor(makeArtifact({
+      title: 'index.html',
+      fileName: 'index.html',
+      filePath: '/tmp/index.html',
+      content: '<!doctype html><html><head><title>产品发布页</title></head></html>',
+    }));
+
+    expect(descriptor).toMatchObject({
+      title: '产品发布页',
+      subtitle: '网页 · index.html',
     });
   });
 
@@ -57,6 +97,7 @@ describe('preview card presentation policy', () => {
 
     expect(descriptor.iconKind).toBe(PreviewCardIconKind.File);
     expect(descriptor.iconFileName).toBe('page.html');
+    expect(descriptor.subtitle).toBe('网页');
   });
 
   test('presents a local service separately with a globe icon', () => {

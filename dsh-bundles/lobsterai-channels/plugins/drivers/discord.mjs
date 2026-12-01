@@ -1,6 +1,11 @@
+import {
+  isStrictDirectMessageAllowed,
+  isStrictGroupMessageAllowed,
+} from './access-policy.mjs';
 import { BaseChannelDriver, sleepAbortable } from './base-driver.mjs';
 import {
   detectImageMime,
+  downloadFileAttachment,
   fetchBinaryWithLimit,
   isAudioAttachment,
   isImageAttachment,
@@ -10,6 +15,8 @@ const DISCORD_API_BASE = 'https://discord.com/api/v10';
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 41_250;
 const MIN_HEARTBEAT_INTERVAL_MS = 5_000;
 const MAX_HEARTBEAT_INTERVAL_MS = 120_000;
+const DISCORD_USER_PREFIX_RE = /^(?:discord|user):/i;
+const DISCORD_GROUP_PREFIX_RE = /^(?:discord|guild|server|channel|group):/i;
 
 function acceptsGuildMessage(message, botId, config) {
   if (config.groupPolicy === 'disabled') return false;
@@ -95,17 +102,21 @@ export class DiscordChannelDriver extends BaseChannelDriver {
         }
       } else if (isImageAttachment(contentType, fileName || att.url)) {
         await downloadImageAttachment(att);
+      } else {
+        attachments.push(await downloadFileAttachment(fileName, () => fetchBinaryWithLimit(att.url, { signal, allowEmpty: true })));
       }
     }
 
-    // If the message itself had no images, include images from the replied-to message.
-    if (imgIdx === 0 && Array.isArray(d?.referenced_message?.attachments)) {
+    const includeQuotedImages = imgIdx === 0;
+    if (Array.isArray(d?.referenced_message?.attachments)) {
       for (const att of d.referenced_message.attachments) {
         if (!att || typeof att !== 'object' || !att.url) continue;
         const contentType = String(att.content_type || '').toLowerCase();
         const fileName = String(att.filename || '');
         if (isImageAttachment(contentType, fileName || att.url)) {
-          await downloadImageAttachment(att);
+          if (includeQuotedImages) await downloadImageAttachment(att);
+        } else if (!isAudioAttachment(contentType, fileName) && !rawAttachments.some(item => (att.id && item?.id === att.id) || item?.url === att.url)) {
+          attachments.push(await downloadFileAttachment(fileName, () => fetchBinaryWithLimit(att.url, { signal, allowEmpty: true })));
         }
       }
     }
@@ -117,8 +128,21 @@ export class DiscordChannelDriver extends BaseChannelDriver {
     if (message.author?.bot || message.author?.id === this.botUserId) return;
     const senderId = String(message.author?.id || '').trim();
     const chatId = String(message.channel_id || '').trim();
-    if (!senderId || !chatId || !this.isSenderAllowed(senderId)) return;
-    if (message.guild_id && !acceptsGuildMessage(message, this.botUserId, this.config)) return;
+    if (!senderId || !chatId) return;
+    const guildId = String(message.guild_id || '').trim();
+    if (guildId) {
+      const guildConfig = this.config.guilds?.[guildId] ?? this.config.guilds?.['*'];
+      if (!isStrictGroupMessageAllowed(this.config, {
+        groupCandidates: [guildId, chatId],
+        senderId,
+        groupConfig: guildConfig,
+        groupPrefixPattern: DISCORD_GROUP_PREFIX_RE,
+        senderPrefixPattern: DISCORD_USER_PREFIX_RE,
+      })) return;
+      if (!acceptsGuildMessage(message, this.botUserId, this.config)) return;
+    } else if (!isStrictDirectMessageAllowed(this.config, senderId, DISCORD_USER_PREFIX_RE)) {
+      return;
+    }
 
     const { text, attachments } = await this.extractInboundPayload(message, signal);
     if (!text && attachments.length === 0) return;
@@ -240,6 +264,18 @@ export class DiscordChannelDriver extends BaseChannelDriver {
       this.ws?.close(1000, 'stopped');
     } catch {}
     this.ws = null;
+  }
+
+  async sendFile({ chatId, file }) {
+    const form = new FormData();
+    form.append('payload_json', JSON.stringify({ attachments: [{ id: 0, filename: file.name }] }));
+    form.append('files[0]', new Blob([Buffer.from(file.dataBase64, 'base64')]), file.name);
+    const res = await fetch(`${DISCORD_API_BASE}/channels/${encodeURIComponent(chatId)}/messages`, {
+      method: 'POST', headers: { authorization: `Bot ${this.token}` }, body: form,
+    });
+    if (!res.ok) throw new Error(`Discord file delivery failed (HTTP ${res.status}): ${await res.text()}`);
+    const data = await res.json();
+    return { messageId: String(data.id ?? '') };
   }
 
   async sendMessage({ chatId, text }) {

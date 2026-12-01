@@ -1,12 +1,16 @@
 import { EventEmitter } from 'events';
 import { describe, expect, test, vi } from 'vitest';
 
+import { CoworkErrorI18nKey } from '../../common/coworkErrorClassify';
 import { DSH_APPROVAL_REQUEST_ID_PREFIX } from '../../shared/dshEngine/hostConstants';
+import { ProviderName } from '../../shared/providers/constants';
 import type { CoworkMessage, CoworkSession } from '../coworkStore';
+import { getLanguage, setLanguage, t } from '../i18n';
 import type { PermissionResult } from '../libs/agentEngine/types';
 import {
   DshImAttachmentKind,
   DshImInboundHandler,
+  formatImTurnErrorReply,
   parseDshImInboundEvent,
 } from './dshImInboundHandler';
 import type { IMSessionMapping, Platform } from './types';
@@ -398,6 +402,60 @@ describe('DshImInboundHandler', () => {
       text: '⚠️ Model unavailable',
       replyContext: { contextToken: 'ctx-err' },
     });
+  });
+
+  test('localizes classified context-overflow and provider errors in IM error replies', async () => {
+    const prevLang = getLanguage();
+    try {
+      setLanguage('zh');
+      const { handler, runtime, sendReply } = createFixture();
+
+      runtime.startSession.mockImplementationOnce(async (sessionId: string) => {
+        runtime.emit(
+          'error',
+          sessionId,
+          '[CONTEXT_WINDOW_EXCEEDED] LobsterAI context preflight: estimated request (577050 input + 8192 reserved output tokens) exceeds context window (400000) for model "qwen4-max"',
+        );
+      });
+
+      await handler.enqueue({
+        platform: 'weixin',
+        instanceId: 'default',
+        chatId: 'wx_user@im.wechat',
+        text: 'huge manifest',
+        replyContext: { contextToken: 'ctx-ovf' },
+        agentId: 'main',
+      });
+
+      expect(sendReply).toHaveBeenCalledWith({
+        platform: 'weixin',
+        instanceId: 'default',
+        chatId: 'wx_user@im.wechat',
+        text: `⚠️ ${t(CoworkErrorI18nKey.InputTooLong)}`,
+        replyContext: { contextToken: 'ctx-ovf' },
+      });
+
+      expect(
+        formatImTurnErrorReply(
+          '[CONTEXT_WINDOW_EXCEEDED:compaction_failed] summarization failed',
+        ),
+      ).toBe(`⚠️ ${t(CoworkErrorI18nKey.ContextOverflowCompactionFailed)}`);
+      expect(
+        formatImTurnErrorReply(
+          '[CONTEXT_WINDOW_EXCEEDED:still_too_large] Range of input length should be [1, 983616]',
+        ),
+      ).toBe(`⚠️ ${t(CoworkErrorI18nKey.ContextOverflowStillTooLarge)}`);
+      expect(
+        formatImTurnErrorReply('402 insufficient balance', ProviderName.LobsteraiServer),
+      ).toBe(`⚠️ ${t(CoworkErrorI18nKey.ModelServiceUnavailable)}`);
+
+      setLanguage('en');
+      expect(
+        formatImTurnErrorReply('[CONTEXT_WINDOW_EXCEEDED] Range of input length should be [1, 983616]'),
+      ).toBe(`⚠️ ${t(CoworkErrorI18nKey.InputTooLong)}`);
+    } finally {
+      setLanguage(prevLang);
+    }
   });
 
   test('transcribes Weixin voice-only inbound attachments and dispatches transcript to runtime', async () => {

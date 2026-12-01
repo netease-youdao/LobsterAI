@@ -62,6 +62,52 @@ const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'ma
 const THINKING_LEVEL_SET = new Set(THINKING_LEVELS);
 const NON_OFF_THINKING_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const USER_CONTEXT_WINDOW_PREFIX = 'user-context:';
+export const CONTEXT_WINDOW_EXCEEDED_CODE = 'CONTEXT_WINDOW_EXCEEDED';
+export const LOBSTER_PREFLIGHT_OVERFLOW_PREFIX = 'LobsterAI context preflight:';
+const PI_AI_SILENT_OVERFLOW_PREFIX = 'pi-ai detected context overflow for model ';
+const DEFAULT_PREFLIGHT_OUTPUT_RESERVE = 8_192;
+const BLOCK_ESTIMATE_OVERHEAD = 4;
+const ROLE_ESTIMATE_OVERHEAD = 4;
+const ASCII_LETTER_TOKENS_PER_CHAR = 0.25;
+const HIGH_ENTROPY_LETTER_PREFLIGHT_TOKENS_PER_CHAR = 0.7;
+const HIGH_ENTROPY_LETTER_CHUNK_TOKENS_PER_CHAR = 0.85;
+const ASCII_DIGIT_PREFLIGHT_TOKENS_PER_CHAR = 0.42;
+const ASCII_DIGIT_CHUNK_TOKENS_PER_CHAR = 0.65;
+const HIGH_ENTROPY_DIGIT_PREFLIGHT_TOKENS_PER_CHAR = 0.72;
+const HIGH_ENTROPY_DIGIT_CHUNK_TOKENS_PER_CHAR = 0.85;
+const SINGLE_DIGIT_BPE_TOKENS_PER_CHAR = 1.0;
+const NEWLINE_PREFLIGHT_TOKENS_PER_CHAR = 0.85;
+const NEWLINE_SINGLE_DIGIT_BPE_TOKENS_PER_CHAR = 1.0;
+const NEWLINE_CHUNK_TOKENS_PER_CHAR = 1.0;
+const ASCII_PUNCT_PREFLIGHT_TOKENS_PER_CHAR = 0.3;
+const ASCII_PUNCT_CHUNK_TOKENS_PER_CHAR = 0.5;
+const HIGH_ENTROPY_PUNCT_PREFLIGHT_TOKENS_PER_CHAR = 0.75;
+const HIGH_ENTROPY_PUNCT_CHUNK_TOKENS_PER_CHAR = 1.0;
+const SPACE_LETTER_DOMINANT_TOKENS_PER_CHAR = 0.25;
+const SPACE_CJK_DIGIT_TOKENS_PER_CHAR = 0.35;
+const SPACE_SINGLE_DIGIT_BPE_TOKENS_PER_CHAR = 1.0;
+const CJK_PREFLIGHT_TOKENS_PER_CHAR = 0.6;
+const CJK_PRESSURE_TOKENS_PER_CHAR = 0.7;
+const CJK_CHUNK_TOKENS_PER_CHAR = 1.0;
+const OTHER_NON_ASCII_PREFLIGHT_TOKENS_PER_CHAR = 0.85;
+const OTHER_NON_ASCII_CHUNK_TOKENS_PER_CHAR = 1.0;
+const SURROGATE_PREFLIGHT_TOKENS_PER_CHAR = 0.75;
+const SURROGATE_CHUNK_TOKENS_PER_CHAR = 1.0;
+const SINGLE_DIGIT_BPE_MODEL_RE = /qwen|qwq/i;
+const PLAN_PROVIDER_ID = 'lobsterai-server';
+const PLAN_DEEPSEEK_FLASH_MODELS = new Set([
+  'deepseek-flash',
+  'deepseek-flash-youdaoinner',
+  'deepseek-flash-tx-youdaoinner',
+  'deepseek-v4-flash',
+  'deepseek-v4.1-flash',
+]);
+
+function isPlanDeepSeekFlash(provider, model) {
+  return provider === PLAN_PROVIDER_ID
+    && typeof model === 'string'
+    && PLAN_DEEPSEEK_FLASH_MODELS.has(model.toLowerCase());
+}
 const W3C_TRACE_ID_RE = /^[0-9a-f]{32}$/i;
 const INVALID_W3C_TRACE_ID = '0'.repeat(32);
 // Auxiliary DSH LLM purposes that are free/unbilled on lobsterai-server must not
@@ -193,6 +239,7 @@ export function resolveCatalogModelCompat(modelApi, catalogModel) {
  * @param {unknown} modelCompat
  * @param {string} [providerApi]
  * @param {unknown} [catalogCompat]
+ * @param {{ provider: string; model: string }} [route]
  * @returns {Record<string, unknown>}
  */
 export function resolveModelCompat(
@@ -202,11 +249,16 @@ export function resolveModelCompat(
   modelCompat,
   providerApi,
   catalogCompat,
+  route,
 ) {
   const inheritProviderCompat = !providerApi
     || normalizeProtocol(providerApi) === normalizeProtocol(modelApi);
   const compat = {
     ...(isRecord(catalogCompat) ? catalogCompat : {}),
+    // pi-ai sees the desktop loopback URL and otherwise uses the OpenAI
+    // max_completion_tokens field. The Flash plan route honors max_tokens.
+    ...(modelApi === OPENAI_COMPLETIONS_API && isPlanDeepSeekFlash(route?.provider, route?.model)
+      ? { maxTokensField: 'max_tokens' } : {}),
     ...(inheritProviderCompat && isRecord(providerCompat) ? providerCompat : {}),
     ...(isRecord(modelCompat) ? modelCompat : {}),
   };
@@ -460,17 +512,21 @@ export function resolveModelThinkingLevelMap(rawModel, reasoning, catalogModel) 
  */
 export function resolveDefaultRequestMaxTokens(rawDefaultMaxTokens, rawMaxTokens, contextWindow) {
   const hasMaxTokens = Number.isInteger(rawMaxTokens) && rawMaxTokens > 0;
-  if (Number.isInteger(rawDefaultMaxTokens) && rawDefaultMaxTokens > 0) {
-    return hasMaxTokens ? Math.min(rawDefaultMaxTokens, rawMaxTokens) : rawDefaultMaxTokens;
-  }
-  if (!hasMaxTokens) return undefined;
-  if (rawMaxTokens <= MAX_SAFE_DEFAULT_MAX_TOKENS) {
-    return rawMaxTokens;
-  }
-  const safeWindowHalf = Number.isInteger(contextWindow) && contextWindow > 0
+  const hasContextWindow = Number.isInteger(contextWindow) && contextWindow > 0;
+  const safeWindowHalf = hasContextWindow
     ? Math.max(1, Math.floor(contextWindow / 2))
     : MAX_SAFE_DEFAULT_MAX_TOKENS;
-  return Math.min(MAX_SAFE_DEFAULT_MAX_TOKENS, safeWindowHalf);
+  if (Number.isInteger(rawDefaultMaxTokens) && rawDefaultMaxTokens > 0) {
+    const bounded = hasMaxTokens ? Math.min(rawDefaultMaxTokens, rawMaxTokens) : rawDefaultMaxTokens;
+    return hasContextWindow && bounded >= contextWindow
+      ? Math.min(bounded, safeWindowHalf)
+      : bounded;
+  }
+  if (!hasMaxTokens) return undefined;
+  if (rawMaxTokens <= MAX_SAFE_DEFAULT_MAX_TOKENS && (!hasContextWindow || rawMaxTokens < contextWindow)) {
+    return rawMaxTokens;
+  }
+  return Math.min(rawMaxTokens, MAX_SAFE_DEFAULT_MAX_TOKENS, safeWindowHalf);
 }
 
 /**
@@ -521,6 +577,604 @@ export function resolveEffectiveContextWindow(model, selectionId, overrideTokens
     if (parsed !== undefined) return parsed;
   }
   return model.contextWindow;
+}
+
+/**
+ * Compute the highest context window explicitly authorized by the provider's
+ * own synced model definition (`baseContextWindow` and its server-declared
+ * `contextWindows` options). Never consults external/unofficial specs so
+ * unknown third-party proxies keep their exact configured limit.
+ *
+ * @param {number} baseContextWindow
+ * @param {Array<{ id?: string; contextWindow?: number }> | undefined} contextWindows
+ * @returns {number}
+ */
+export function resolveAuthorizedContextCeiling(baseContextWindow, contextWindows) {
+  let ceiling = Number.isInteger(baseContextWindow) && baseContextWindow > 0
+    ? baseContextWindow
+    : 200_000;
+  if (Array.isArray(contextWindows)) {
+    for (const entry of contextWindows) {
+      if (entry && Number.isInteger(entry.contextWindow) && entry.contextWindow > ceiling) {
+        ceiling = entry.contextWindow;
+      }
+    }
+  }
+  return ceiling;
+}
+
+/**
+ * Pick the lowest thinking level explicitly permitted by a model's declared
+ * `thinkingConfig` or `thinkingLevelMap` for `purpose === 'compaction'`.
+ *
+ * Never fabricates `'off'` when the model does not allow it (e.g. always-thinking
+ * models such as Kimi K3 or DeepSeek V4 Pro).
+ *
+ * @param {unknown} thinkingConfig
+ * @param {unknown} [thinkingLevelMap]
+ * @returns {string | undefined}
+ */
+export function resolveCompactionThinkingLevel(thinkingConfig, thinkingLevelMap) {
+  if (isRecord(thinkingConfig) && Array.isArray(thinkingConfig.options)) {
+    const allowed = new Set();
+    for (const opt of thinkingConfig.options) {
+      if (isRecord(opt) && typeof opt.level === 'string' && THINKING_LEVEL_SET.has(opt.level)) {
+        allowed.add(opt.level);
+      }
+    }
+    if (allowed.size > 0) {
+      for (const level of THINKING_LEVELS) {
+        if (allowed.has(level)) return level;
+      }
+    }
+  }
+
+  if (isRecord(thinkingLevelMap)) {
+    for (const level of THINKING_LEVELS) {
+      const mapped = thinkingLevelMap[level];
+      if (mapped === null) continue;
+      if (level === 'xhigh' || level === 'max') {
+        if (typeof mapped === 'string' && mapped.trim().length > 0) return level;
+        continue;
+      }
+      if (level === 'off') {
+        // Require explicit non-null map entry (or omission only when map itself
+        // didn't explicitly disable off). Note `resolveModelThinkingLevelMap`
+        // sets `off: null` for unverified models, so `mapped !== null` is safe
+        // only when `off` is explicitly allowed.
+        if (mapped === undefined || (typeof mapped === 'string' && mapped.trim().length > 0)) {
+          return 'off';
+        }
+        continue;
+      }
+      if (typeof mapped === 'string' && mapped.trim().length > 0) {
+        return level;
+      }
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Whether a model uses a single-digit-splitting BPE pre-tokenizer (e.g. Qwen / QwQ),
+ * where every ASCII digit (`0-9`) consumes one full token instead of merging into
+ * multi-digit chunks.
+ *
+ * @param {unknown} model
+ * @returns {boolean}
+ */
+function isSingleDigitBpeModel(model) {
+  return typeof model === 'string' && SINGLE_DIGIT_BPE_MODEL_RE.test(model);
+}
+
+function isHexCharCode(code) {
+  return (code >= 48 && code <= 57)
+    || (code >= 65 && code <= 70)
+    || (code >= 97 && code <= 102);
+}
+
+function isCjkCharCode(code) {
+  return (code >= 0x3000 && code <= 0x30ff)
+    || (code >= 0x3400 && code <= 0x4dbf)
+    || (code >= 0x4e00 && code <= 0x9fff)
+    || (code >= 0xf900 && code <= 0xfaff)
+    || (code >= 0xff00 && code <= 0xffef);
+}
+
+/**
+ * Estimate token count for plain text with a single-pass structural run
+ * classifier (normal English/code words vs high-entropy Base64/Hex/UUID/JWT/
+ * percent-encoded runs, digits with Qwen single-digit BPE awareness, newlines,
+ * spaces, punctuation, CJK, non-CJK scripts, and emoji surrogates).
+ *
+ * - `'preflight'`: calibrated against live DeepSeek & Qwen gateways across
+ *   Chinese prose, numbered tables, Base64 SHA-256 manifests, code, and JSON.
+ * - `'pressure'`: slightly more conservative CJK weight (`0.70`) for incoming
+ *   messages and anchorless pressure fallbacks.
+ * - `'chunk'`: conservative upper bound so Map-Reduce summarization chunks
+ *   stay safely below window ceilings.
+ *
+ * @param {unknown} text
+ * @param {'preflight' | 'pressure' | 'chunk'} [mode]
+ * @param {string} [model]
+ * @returns {number}
+ */
+export function estimateTextTokens(text, mode = 'preflight', model = '') {
+  if (typeof text !== 'string' || text.length === 0) return 0;
+  const singleDigitBpe = isSingleDigitBpeModel(model);
+
+  let normalLetters = 0;
+  let highEntropyLetters = 0;
+  let normalDigits = 0;
+  let highEntropyDigits = 0;
+  let newlines = 0;
+  let spaces = 0;
+  let punct = 0;
+  let highEntropyPunct = 0;
+  let cjk = 0;
+  let otherNonAscii = 0;
+  let surrogates = 0;
+
+  const len = text.length;
+  let i = 0;
+  let prevRunHighEntropy = false;
+
+  while (i < len) {
+    const code = text.charCodeAt(i);
+    if (code > 0x7f) {
+      prevRunHighEntropy = false;
+      if (code >= 0xd800 && code <= 0xdfff) {
+        surrogates += 1;
+      } else if (isCjkCharCode(code)) {
+        cjk += 1;
+      } else {
+        otherNonAscii += 1;
+      }
+      i += 1;
+      continue;
+    }
+    if (code === 10 || code === 13) {
+      newlines += 1;
+      prevRunHighEntropy = false;
+      i += 1;
+      continue;
+    }
+    if (code === 32 || code === 9) {
+      spaces += 1;
+      prevRunHighEntropy = false;
+      i += 1;
+      continue;
+    }
+
+    const isUpper = code >= 65 && code <= 90;
+    const isLower = code >= 97 && code <= 122;
+    const isDigit = code >= 48 && code <= 57;
+    if (isUpper || isLower || isDigit) {
+      const start = i;
+      let upper = 0;
+      let lower = 0;
+      let digit = 0;
+      let hexOnly = true;
+      let vowels = 0;
+      let letterMask = 0;
+      let transitions = 0;
+      let prevCls = 0; // 1=upper, 2=lower, 3=digit
+
+      while (i < len) {
+        const c = text.charCodeAt(i);
+        let cls = 0;
+        if (c >= 65 && c <= 90) {
+          cls = 1;
+          upper += 1;
+          letterMask |= 1 << (c - 65);
+          if (c > 70) hexOnly = false;
+          if (c === 65 || c === 69 || c === 73 || c === 79 || c === 85 || c === 89) vowels += 1;
+        } else if (c >= 97 && c <= 122) {
+          cls = 2;
+          lower += 1;
+          letterMask |= 1 << (c - 97);
+          if (c > 102) hexOnly = false;
+          if (c === 97 || c === 101 || c === 105 || c === 111 || c === 117 || c === 121) vowels += 1;
+        } else if (c >= 48 && c <= 57) {
+          cls = 3;
+          digit += 1;
+        } else {
+          break;
+        }
+        if (prevCls !== 0 && cls !== prevCls) {
+          // Do not penalize normal TitleCase start (`Session`, `Hello`).
+          if (!(i === start + 1 && prevCls === 1 && cls === 2)) {
+            transitions += 1;
+          }
+        }
+        prevCls = cls;
+        i += 1;
+      }
+
+      const runLen = i - start;
+      const letters = upper + lower;
+      const prevCh = start > 0 ? text.charCodeAt(start - 1) : 0;
+      const nextCh = i < len ? text.charCodeAt(i) : 0;
+      const isPercentEncoded = prevCh === 37 && runLen === 2 && hexOnly;
+      const b64Neighbor =
+        prevCh === 43 || nextCh === 43 || nextCh === 61
+        || (prevRunHighEntropy && (prevCh === 47 || prevCh === 45 || prevCh === 95));
+
+      const transitionRate = runLen > 1 ? transitions / (runLen - 1) : 0;
+      const isMixedHex = hexOnly && letters > 0 && digit > 0 && runLen >= 4 && (transitions >= 2 || runLen >= 8);
+      const isMixedCaseAndDigit = upper > 0 && lower > 0 && digit > 0 && runLen >= 5;
+      const isHighTransition = runLen >= 5 && transitions >= 3 && transitionRate >= 0.34;
+      const isRandomAlnum = letters > 0 && digit > 0 && runLen >= 8 && transitions >= 2;
+      let distinctLetters = 0;
+      if (letters >= 14 && (vowels / letters) < 0.14) {
+        let mask = letterMask;
+        while (mask !== 0) {
+          mask &= mask - 1;
+          distinctLetters += 1;
+        }
+      }
+      const isLowVowelGibberish = distinctLetters >= 6;
+      const isB64Continuation =
+        b64Neighbor && runLen >= 2 && (transitions >= 1 || (upper > 0 && lower > 0) || digit > 0 || prevRunHighEntropy);
+
+      const isHighEntropy =
+        isPercentEncoded
+        || isMixedHex
+        || isMixedCaseAndDigit
+        || isHighTransition
+        || isRandomAlnum
+        || isLowVowelGibberish
+        || isB64Continuation;
+
+      if (isHighEntropy) {
+        highEntropyLetters += letters;
+        highEntropyDigits += digit;
+        prevRunHighEntropy = true;
+      } else {
+        normalLetters += letters;
+        normalDigits += digit;
+        prevRunHighEntropy = false;
+      }
+      continue;
+    }
+
+    if (
+      (prevRunHighEntropy && (code === 43 || code === 47 || code === 61))
+      || (code === 37 && i + 2 < len && isHexCharCode(text.charCodeAt(i + 1)) && isHexCharCode(text.charCodeAt(i + 2)))
+    ) {
+      highEntropyPunct += 1;
+    } else {
+      punct += 1;
+      prevRunHighEntropy = false;
+    }
+    i += 1;
+  }
+
+  const cjkWeight = mode === 'chunk'
+    ? CJK_CHUNK_TOKENS_PER_CHAR
+    : mode === 'pressure'
+      ? CJK_PRESSURE_TOKENS_PER_CHAR
+      : CJK_PREFLIGHT_TOKENS_PER_CHAR;
+  const otherNonAsciiWeight = mode === 'chunk'
+    ? OTHER_NON_ASCII_CHUNK_TOKENS_PER_CHAR
+    : OTHER_NON_ASCII_PREFLIGHT_TOKENS_PER_CHAR;
+  const surrogateWeight = mode === 'chunk'
+    ? SURROGATE_CHUNK_TOKENS_PER_CHAR
+    : SURROGATE_PREFLIGHT_TOKENS_PER_CHAR;
+  const normalDigitWeight = singleDigitBpe
+    ? SINGLE_DIGIT_BPE_TOKENS_PER_CHAR
+    : mode === 'chunk'
+      ? ASCII_DIGIT_CHUNK_TOKENS_PER_CHAR
+      : ASCII_DIGIT_PREFLIGHT_TOKENS_PER_CHAR;
+  const highEntropyDigitWeight = singleDigitBpe
+    ? SINGLE_DIGIT_BPE_TOKENS_PER_CHAR
+    : mode === 'chunk'
+      ? HIGH_ENTROPY_DIGIT_CHUNK_TOKENS_PER_CHAR
+      : HIGH_ENTROPY_DIGIT_PREFLIGHT_TOKENS_PER_CHAR;
+  const highEntropyLetterWeight = mode === 'chunk'
+    ? HIGH_ENTROPY_LETTER_CHUNK_TOKENS_PER_CHAR
+    : HIGH_ENTROPY_LETTER_PREFLIGHT_TOKENS_PER_CHAR;
+  const newlineWeight = mode === 'chunk'
+    ? NEWLINE_CHUNK_TOKENS_PER_CHAR
+    : (singleDigitBpe ? NEWLINE_SINGLE_DIGIT_BPE_TOKENS_PER_CHAR : NEWLINE_PREFLIGHT_TOKENS_PER_CHAR);
+  const punctWeight = mode === 'chunk'
+    ? ASCII_PUNCT_CHUNK_TOKENS_PER_CHAR
+    : ASCII_PUNCT_PREFLIGHT_TOKENS_PER_CHAR;
+  const highEntropyPunctWeight = mode === 'chunk'
+    ? HIGH_ENTROPY_PUNCT_CHUNK_TOKENS_PER_CHAR
+    : HIGH_ENTROPY_PUNCT_PREFLIGHT_TOKENS_PER_CHAR;
+  const totalDigits = normalDigits + highEntropyDigits;
+  // In English-dominant text spaces merge into the following word (~0.25);
+  // in CJK/digit/hash-heavy text spaces frequently split into separate tokens.
+  const spaceWeight = normalLetters > (cjk + otherNonAscii + totalDigits + highEntropyLetters)
+    ? SPACE_LETTER_DOMINANT_TOKENS_PER_CHAR
+    : (singleDigitBpe ? SPACE_SINGLE_DIGIT_BPE_TOKENS_PER_CHAR : SPACE_CJK_DIGIT_TOKENS_PER_CHAR);
+
+  return Math.ceil(
+    normalLetters * ASCII_LETTER_TOKENS_PER_CHAR
+    + highEntropyLetters * highEntropyLetterWeight
+    + normalDigits * normalDigitWeight
+    + highEntropyDigits * highEntropyDigitWeight
+    + newlines * newlineWeight
+    + spaces * spaceWeight
+    + punct * punctWeight
+    + highEntropyPunct * highEntropyPunctWeight
+    + cjk * cjkWeight
+    + otherNonAscii * otherNonAsciiWeight
+    + surrogates * surrogateWeight,
+  );
+}
+
+/**
+ * Estimate token count for one DSH message (`system`, `user`, `assistant`, `tool`, `developer`).
+ * @param {unknown} message
+ * @param {'preflight' | 'pressure' | 'chunk'} [mode]
+ * @param {string} [model]
+ * @returns {number}
+ */
+export function estimateMessageTokens(message, mode = 'preflight', model = '') {
+  if (!isRecord(message)) return 0;
+  const content = message.content;
+  if (typeof content === 'string') {
+    return estimateTextTokens(content, mode, model) + ROLE_ESTIMATE_OVERHEAD;
+  }
+  if (!Array.isArray(content) || content.length === 0) return 0;
+
+  if (message.role === 'system') {
+    let tokens = 0;
+    for (const block of content) {
+      if (isRecord(block) && block.type === 'text' && typeof block.text === 'string') {
+        tokens += estimateTextTokens(block.text, mode, model);
+      } else {
+        tokens += estimateTextTokens(JSON.stringify(block), mode, model);
+      }
+    }
+    return tokens + ROLE_ESTIMATE_OVERHEAD;
+  }
+
+  let tokens = 0;
+  for (const block of content) {
+    if (!isRecord(block)) continue;
+    switch (block.type) {
+      case 'text':
+      case 'reasoning':
+        tokens += estimateTextTokens(block.text, mode, model) + BLOCK_ESTIMATE_OVERHEAD;
+        break;
+      case 'tool-call':
+        tokens += estimateTextTokens(block.name, mode, model)
+          + estimateTextTokens(typeof block.arguments === 'string' ? block.arguments : JSON.stringify(block.arguments), mode, model)
+          + BLOCK_ESTIMATE_OVERHEAD;
+        break;
+      case 'image':
+        if (block.offloaded === true) {
+          tokens += 32;
+        } else {
+          tokens += mode === 'preflight' ? 256 : 1024;
+        }
+        break;
+      default:
+        tokens += estimateTextTokens(JSON.stringify(block), mode, model) + BLOCK_ESTIMATE_OVERHEAD;
+        break;
+    }
+  }
+  return tokens + ROLE_ESTIMATE_OVERHEAD;
+}
+
+/**
+ * Estimate token count for an entire assembled `GenerateOptions` payload
+ * (`messages` + `tools`).
+ * @param {{ messages?: readonly unknown[]; tools?: readonly unknown[]; model?: string } | undefined} options
+ * @param {'preflight' | 'pressure' | 'chunk'} [mode]
+ * @returns {number}
+ */
+export function estimateAssembledRequestTokens(options, mode = 'preflight') {
+  if (!isRecord(options)) return 0;
+  const model = typeof options.model === 'string' ? options.model : '';
+  let total = 0;
+  if (Array.isArray(options.tools) && options.tools.length > 0) {
+    total += estimateTextTokens(JSON.stringify(options.tools), mode, model) + BLOCK_ESTIMATE_OVERHEAD;
+  }
+  if (Array.isArray(options.messages)) {
+    for (const message of options.messages) {
+      total += estimateMessageTokens(message, mode, model);
+    }
+  }
+  return total;
+}
+
+/**
+ * Compute output reservation tokens for preflight budget enforcement without
+ * starving small-context models.
+ * @param {{ contextWindow: number; requestedMaxTokens?: number; defaultMaxTokens?: number; purpose?: string }} params
+ * @returns {number}
+ */
+export function resolvePreflightOutputReserve({
+  contextWindow,
+  requestedMaxTokens,
+  defaultMaxTokens,
+  purpose,
+}) {
+  if (!Number.isInteger(contextWindow) || contextWindow <= 0) return 0;
+  const maxReserveCap = Math.max(512, Math.floor(contextWindow * 0.2));
+  if (purpose === 'compaction') {
+    const requested = Number.isInteger(requestedMaxTokens) && requestedMaxTokens > 0
+      ? requestedMaxTokens
+      : DEFAULT_PREFLIGHT_OUTPUT_RESERVE;
+    return Math.min(requested, maxReserveCap);
+  }
+  // Keep the 8K output reserve cap on <=400K windows so typical prompts are not
+  // starved, while scaling up to 2% on larger windows (e.g. 16,384 on 1M when
+  // defaultMaxTokens >= 16K -> 983,616 input ceiling) with zero model hardcoding.
+  const preflightReserveCap = Math.max(
+    DEFAULT_PREFLIGHT_OUTPUT_RESERVE,
+    Math.floor(contextWindow * 0.02),
+  );
+  const desired = Number.isInteger(requestedMaxTokens) && requestedMaxTokens > 0
+    ? Math.min(requestedMaxTokens, preflightReserveCap)
+    : Number.isInteger(defaultMaxTokens) && defaultMaxTokens > 0
+      ? Math.min(defaultMaxTokens, preflightReserveCap)
+      : DEFAULT_PREFLIGHT_OUTPUT_RESERVE;
+  return Math.min(desired, maxReserveCap);
+}
+
+/**
+ * Evaluate whether an assembled LLM request fits within the session's active
+ * context window before dispatching an upstream HTTP request.
+ *
+ * @param {{
+ *   options: { messages?: readonly unknown[]; tools?: readonly unknown[]; maxTokens?: number; provider?: string; model?: string; purpose?: string };
+ *   contextWindow: number;
+ *   defaultMaxTokens?: number;
+ *   mode?: 'preflight' | 'pressure' | 'chunk';
+ * }} params
+ */
+export function evaluatePreflightContextBudget({
+  options,
+  contextWindow,
+  defaultMaxTokens,
+  mode = 'preflight',
+}) {
+  if (!Number.isInteger(contextWindow) || contextWindow <= 0) {
+    return { allowed: true, estimatedInputTokens: 0, reservedOutputTokens: 0, contextWindow };
+  }
+  const reservedOutputTokens = resolvePreflightOutputReserve({
+    contextWindow,
+    requestedMaxTokens: options?.maxTokens,
+    defaultMaxTokens,
+    purpose: options?.purpose,
+  });
+  const estimatedInputTokens = estimateAssembledRequestTokens(options, mode);
+  const totalEstimated = estimatedInputTokens + reservedOutputTokens;
+  if (totalEstimated <= contextWindow) {
+    return {
+      allowed: true,
+      estimatedInputTokens,
+      reservedOutputTokens,
+      contextWindow,
+    };
+  }
+  const model = typeof options?.model === 'string' && options.model.trim() ? options.model.trim() : 'unknown';
+  return {
+    allowed: false,
+    estimatedInputTokens,
+    reservedOutputTokens,
+    contextWindow,
+    message:
+      `${LOBSTER_PREFLIGHT_OVERFLOW_PREFIX} estimated request (${estimatedInputTokens} input + `
+      + `${reservedOutputTokens} reserved output tokens) exceeds context window `
+      + `(${contextWindow}) for model "${model}"`,
+  };
+}
+
+/**
+ * Reconcile a false-positive `pi-ai detected context overflow` finish chunk
+ * ONLY when an explicit session window override (`sessionWindow`) is strictly
+ * larger than the static catalog window that `PiAiAdapter` passed to
+ * `toStreamChunks`, the actual reported prompt tokens fit within
+ * `sessionWindow`, and the stream produced actionable content with replayState.
+ *
+ * Never relaxes overflow detection for unknown third-party proxies or when
+ * reported usage exceeds `sessionWindow`.
+ *
+ * @param {AsyncIterable<Record<string, unknown>>} source
+ * @param {{ sessionWindow?: number; adapterCatalogWindow?: number; model?: string; provider?: string }} context
+ * @param {{ warn?: (msg: string) => void }} [logger]
+ */
+export async function* reconcileSessionWindowOverflowStream(source, context, logger) {
+  const sessionWindow = context?.sessionWindow;
+  const adapterCatalogWindow = context?.adapterCatalogWindow;
+  const canAcceptLargerSession = Number.isInteger(sessionWindow)
+    && Number.isInteger(adapterCatalogWindow)
+    && sessionWindow > adapterCatalogWindow;
+  const canDetectSmallerSessionLengthOverflow = Number.isInteger(sessionWindow)
+    && Number.isInteger(adapterCatalogWindow)
+    && sessionWindow < adapterCatalogWindow;
+  if (!canAcceptLargerSession && !canDetectSmallerSessionLengthOverflow) {
+    yield* source;
+    return;
+  }
+
+  let hasActionableOutput = false;
+  let observedPromptTokens = null;
+  let observedOutputTokens = null;
+
+  for await (const chunk of source) {
+    if (chunk && typeof chunk === 'object') {
+      if (chunk.type === 'usage' && chunk.usage && typeof chunk.usage === 'object') {
+        const input = typeof chunk.usage.inputTokens === 'number' ? chunk.usage.inputTokens : 0;
+        const cacheRead = typeof chunk.usage.cacheReadTokens === 'number' ? chunk.usage.cacheReadTokens : 0;
+        observedPromptTokens = input + cacheRead;
+        observedOutputTokens = typeof chunk.usage.outputTokens === 'number' ? chunk.usage.outputTokens : 0;
+      }
+      if (!hasActionableOutput) {
+        if (chunk.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text.trim().length > 0) {
+          hasActionableOutput = true;
+        } else if (chunk.type === 'tool-call-delta') {
+          hasActionableOutput = true;
+        } else if (
+          chunk.type === 'block-end'
+          && chunk.block
+          && typeof chunk.block === 'object'
+          && chunk.block.type !== 'reasoning'
+          && (chunk.block.type !== 'text' || (typeof chunk.block.text === 'string' && chunk.block.text.trim().length > 0))
+        ) {
+          hasActionableOutput = true;
+        }
+      }
+
+      if (
+        canAcceptLargerSession
+        && chunk.type === 'finish'
+        && chunk.reason?.kind === 'error'
+        && chunk.reason?.failure?.code === CONTEXT_WINDOW_EXCEEDED_CODE
+        && typeof chunk.reason?.failure?.message === 'string'
+        && chunk.reason.failure.message.startsWith(PI_AI_SILENT_OVERFLOW_PREFIX)
+        && hasActionableOutput
+        && chunk.replayState !== undefined
+        && observedPromptTokens !== null
+        && observedPromptTokens <= sessionWindow
+      ) {
+        logger?.warn?.(
+          `[LobsterAI:ModelBridge] accepted completed stop response for "${context.provider ?? 'unknown'}/${context.model ?? 'unknown'}": `
+          + `usage ${observedPromptTokens} <= session context window ${sessionWindow} (adapter static window was ${adapterCatalogWindow})`,
+        );
+        yield {
+          ...chunk,
+          reason: { kind: 'stop' },
+        };
+        continue;
+      }
+
+      if (
+        canDetectSmallerSessionLengthOverflow
+        && chunk.type === 'finish'
+        && chunk.reason?.kind === 'max-tokens'
+        && !hasActionableOutput
+        && (observedOutputTokens === null || observedOutputTokens === 0)
+        && observedPromptTokens !== null
+        && observedPromptTokens >= sessionWindow * 0.99
+      ) {
+        const modelLabel = context.model ?? 'unknown';
+        logger?.warn?.(
+          `[LobsterAI:ModelBridge] detected zero-output length overflow for "${context.provider ?? 'unknown'}/${modelLabel}": `
+          + `usage ${observedPromptTokens} >= 99% of session context window ${sessionWindow}`,
+        );
+        yield {
+          ...chunk,
+          reason: {
+            kind: 'error',
+            failure: {
+              message: `${PI_AI_SILENT_OVERFLOW_PREFIX}"${modelLabel}"`,
+              code: CONTEXT_WINDOW_EXCEEDED_CODE,
+            },
+          },
+        };
+        continue;
+      }
+    }
+    yield chunk;
+  }
 }
 
 /**
@@ -767,6 +1421,8 @@ export function omitSyntheticDisabledThinking(payload, modelApi) {
  *   };
  *   requestContext?: {
  *     reasoningEffort?: string;
+ *     purpose?: string;
+ *     sessionId?: string;
  *   };
  * }} params
  */
@@ -786,21 +1442,32 @@ export function invokeModelApiStream({
     );
   }
 
-  const hasRequestOptionsV1 = modelMeta?.requestOptionsVersion === LOBSTERAI_REQUEST_OPTIONS_VERSION
-    && isRecord(modelMeta?.thinkingConfig);
-  const resolvedThinkingLevel = hasRequestOptionsV1
-    ? resolveRequestOptionsThinkingLevel(
-        modelMeta.thinkingConfig,
-        requestContext?.reasoningEffort,
-        options?.reasoning ?? options?.reasoningEffort,
-      )
-    : undefined;
-
   const rawRequestedEffort = typeof requestContext?.reasoningEffort === 'string'
     ? requestContext.reasoningEffort.trim().toLowerCase()
     : '';
-  const explicitlyRequestedOff = rawRequestedEffort === 'off';
   const hasExplicitReasoningOption = Boolean(options?.reasoning || options?.reasoningEffort);
+  const isCompactionPurpose = typeof requestContext?.purpose === 'string'
+    && requestContext.purpose.trim().toLowerCase() === 'compaction';
+
+  const hasRequestOptionsV1 = modelMeta?.requestOptionsVersion === LOBSTERAI_REQUEST_OPTIONS_VERSION
+    && isRecord(modelMeta?.thinkingConfig);
+  const compactionFallbackThinkingLevel = (
+    hasRequestOptionsV1
+    && isCompactionPurpose
+    && !rawRequestedEffort
+    && !hasExplicitReasoningOption
+  )
+    ? resolveCompactionThinkingLevel(modelMeta.thinkingConfig)
+    : undefined;
+  const resolvedThinkingLevel = hasRequestOptionsV1
+    ? (compactionFallbackThinkingLevel ?? resolveRequestOptionsThinkingLevel(
+        modelMeta.thinkingConfig,
+        requestContext?.reasoningEffort,
+        options?.reasoning ?? options?.reasoningEffort,
+      ))
+    : undefined;
+
+  const explicitlyRequestedOff = rawRequestedEffort === 'off';
   // When a model does not declare server `thinkingConfig` and the caller did not
   // explicitly request `off` (nor a concrete reasoning level), strip pi-ai's
   // synthetic disabled-thinking payload (`reasoning: { effort: "none" }`,
@@ -906,7 +1573,7 @@ export function invokeModelApiStream({
  *   context: unknown;
  *   options?: Record<string, unknown>;
  *   modelRuntimeMeta?: Map<string, Record<string, unknown>>;
- *   requestContext?: { reasoningEffort?: string };
+ *   requestContext?: { reasoningEffort?: string; purpose?: string; sessionId?: string };
  * }} params
  */
 export function dispatchProviderStream({
@@ -961,7 +1628,10 @@ export function resolveRequestTurnTraceId(request, bound) {
   if (purpose && TURN_TRACE_EXCLUDED_PURPOSES.has(purpose)) {
     return undefined;
   }
-  const rawTraceId = typeof bound?.traceId === 'string' ? bound.traceId.trim().toLowerCase() : '';
+  const candidate = bound?.externalTurnActive === true
+    ? bound.externalTurnTraceId
+    : bound?.traceId;
+  const rawTraceId = typeof candidate === 'string' ? candidate.trim().toLowerCase() : '';
   if (!rawTraceId || rawTraceId === INVALID_W3C_TRACE_ID || !W3C_TRACE_ID_RE.test(rawTraceId)) {
     return undefined;
   }
@@ -981,7 +1651,15 @@ export function resolveRequestTurnTraceId(request, bound) {
  *   request?: { purpose?: unknown };
  *   headers: Headers;
  *   instanceId?: unknown;
- *   bound?: { coworkSessionId?: unknown; traceId?: unknown };
+ *   sessionId?: unknown;
+ *   bound?: {
+ *     coworkSessionId?: unknown;
+ *     dshSessionId?: unknown;
+ *     traceId?: unknown;
+ *     externalTurnActive?: unknown;
+ *     externalTurnTraceId?: unknown;
+ *     externalTurnUserText?: unknown;
+ *   };
  *   buildTraceParent: (traceId: string) => string;
  * }} params
  */
@@ -989,6 +1667,7 @@ export function applyLobsterRequestHeaders({
   request,
   headers,
   instanceId,
+  sessionId,
   bound,
   buildTraceParent,
 }) {
@@ -997,6 +1676,16 @@ export function applyLobsterRequestHeaders({
   }
   if (bound && typeof bound.coworkSessionId === 'string' && bound.coworkSessionId.length > 0) {
     headers.set('x-lobsterai-session', bound.coworkSessionId);
+  }
+  const dshSessionId =
+    (typeof bound?.dshSessionId === 'string' && bound.dshSessionId.trim())
+    || (typeof sessionId === 'string' && sessionId.trim())
+    || '';
+  if (bound?.externalTurnActive === true && dshSessionId) {
+    headers.set('x-lobsterai-dsh-session', dshSessionId);
+    if (typeof bound.externalTurnUserText === 'string' && bound.externalTurnUserText.length > 0) {
+      headers.set('x-lobsterai-external-user-message', encodeURIComponent(bound.externalTurnUserText));
+    }
   }
   if (!headers.has('traceparent')) {
     const turnTraceId = resolveRequestTurnTraceId(request, bound);

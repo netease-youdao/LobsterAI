@@ -407,7 +407,7 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host persists model, context-only, and
     expect(await client.callOps(DshOpsAction.Health)).toMatchObject({ remoteModelReceiptVersion: 1 });
     const selection = { provider: 'mock-openai', model: 'mock-gpt' };
     await manager.syncProviders({ providers: [{ id: selection.provider, displayName: 'Mock OpenAI', api: 'openai-completions',
-      baseURL: origin + '/v1', apiKey: 'mock-key', models: [{ id: selection.model, name: 'Mock', contextWindow: 64000, maxTokens: 4096 }] }] });
+      baseURL: origin + '/v1', apiKey: 'mock-key', models: [{ id: selection.model, name: 'Mock', contextWindow: 64000, maxTokens: 32768 }] }] });
     const { sessionId } = await client.createSession({ cwd: temp, agentPreset: 'lobsterai' });
     const request = (operationId: string) => ({ sessionId, coworkSessionId: 'cw', operationId,
       targetHash: createHash('sha256').update(operationId).digest('hex') });
@@ -425,9 +425,9 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host persists model, context-only, and
         { timeout: 15_000 }).toBe('succeeded');
     };
     await prompt('read-original-context');
-    expect(budgets.at(-1)).toBeGreaterThan(1024);
+    expect(budgets.at(-1)).toBeGreaterThan(16384);
     budgets.length = 0;
-    expect(await client.callOps(DshOpsAction.ApplyModelOperation, { ...context, contextWindow: { selection: userContextWindowSelection(1024), tokens: 1024 } }))
+    expect(await client.callOps(DshOpsAction.ApplyModelOperation, { ...context, contextWindow: { selection: userContextWindowSelection(16384), tokens: 16384 } }))
       .toMatchObject({ matched: true });
     expect(await client.callOps(DshOpsAction.ApplyModelOperation, { ...refused, selection: candidate }))
       .toMatchObject({ matched: false, knownNotApplied: true });
@@ -436,7 +436,7 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host persists model, context-only, and
     expect(await client.getSessionProjections(sessionId)).toMatchObject({ values: { modelSelection: { next: selection } } });
     await prompt('read-applied-context');
     expect(budgets.at(-1)).toBeGreaterThan(0);
-    expect(budgets.at(-1)).toBeLessThanOrEqual(1024);
+    expect(budgets.at(-1)).toBeLessThanOrEqual(16384);
     await manager.stop();
     await manager.start();
     const restarted = manager.getClient();

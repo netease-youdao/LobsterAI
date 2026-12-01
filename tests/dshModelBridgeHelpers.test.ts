@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import * as path from 'path';
 import { pathToFileURL } from 'url';
 import { describe, expect, test, vi } from 'vitest';
@@ -27,6 +28,7 @@ type ModelBridgeHelpers = {
     modelCompat?: unknown,
     providerApi?: string,
     catalogCompat?: unknown,
+    route?: { provider: string; model: string },
   ) => Record<string, unknown>;
   resolveCatalogProviderCandidates: (
     providerId: string,
@@ -493,6 +495,8 @@ describe('model-bridge-helpers', () => {
     expect(resolveDefaultRequestMaxTokens(undefined, 1_048_576, 1_048_576)).toBe(131_072);
     expect(resolveDefaultRequestMaxTokens(131_072, 1_048_576, 1_048_576)).toBe(131_072);
     expect(resolveDefaultRequestMaxTokens(undefined, 32_768, 1_000_000)).toBe(32_768);
+    expect(resolveDefaultRequestMaxTokens(undefined, 64_000, 64_000)).toBe(32_000);
+    expect(resolveDefaultRequestMaxTokens(undefined, 8_192, 8_192)).toBe(4_096);
     expect(resolveDefaultRequestMaxTokens(undefined, undefined, 1_000_000)).toBeUndefined();
   });
 
@@ -908,5 +912,374 @@ describe('model-bridge-helpers', () => {
     expect(existingHeaders.get('traceparent')).toBe(
       '00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01',
     );
+  });
+
+  test('resolves authorized context ceiling strictly from catalog default and server contextWindows', async () => {
+    const { resolveAuthorizedContextCeiling } = await loadHelpers();
+
+    expect(resolveAuthorizedContextCeiling(400_000, [
+      { id: '400k', contextWindow: 400_000 },
+      { id: '600k', contextWindow: 600_000 },
+      { id: '1m', contextWindow: 1_000_000 },
+    ])).toBe(1_000_000);
+
+    // Unknown proxy without contextWindows stays strictly at its catalog default.
+    expect(resolveAuthorizedContextCeiling(200_000, undefined)).toBe(200_000);
+    expect(resolveAuthorizedContextCeiling(200_000, [])).toBe(200_000);
+    expect(resolveAuthorizedContextCeiling(400_000, [{ id: 'small', contextWindow: 128_000 }])).toBe(400_000);
+  });
+
+  test('downgrades compaction thinking level to lowest supported effort without fabricating off on always-thinking models', async () => {
+    const { resolveCompactionThinkingLevel, invokeModelApiStream } = await loadHelpers();
+
+    const flexibleThinkingConfig = {
+      defaultLevel: 'high',
+      options: [
+        { level: 'off', openclawLevel: 'off' },
+        { level: 'low', openclawLevel: 'low' },
+        { level: 'high', openclawLevel: 'high' },
+      ],
+    };
+    expect(resolveCompactionThinkingLevel(flexibleThinkingConfig)).toBe('off');
+
+    const alwaysThinkingConfig = {
+      defaultLevel: 'high',
+      options: [
+        { level: 'low', openclawLevel: 'low' },
+        { level: 'high', openclawLevel: 'high' },
+      ],
+    };
+    expect(resolveCompactionThinkingLevel(alwaysThinkingConfig)).toBe('low');
+
+    // Verify invokeModelApiStream downgrades compaction requests lacking explicit reasoningEffort.
+    let capturedPayload: Record<string, unknown> = {};
+    const apiImpl = {
+      stream: vi.fn(),
+      streamSimple: vi.fn((_m: unknown, _c: unknown, opts: Record<string, unknown>) => {
+        const payload: Record<string, unknown> = { model: 'deepseek-flash', messages: [] };
+        (opts.onPayload as (p: Record<string, unknown>, m: unknown) => void)(payload, _m);
+        capturedPayload = payload;
+        return 'ok';
+      }),
+    };
+    const model = { id: 'deepseek-flash', provider: 'lobsterai-server', api: 'openai-completions' };
+
+    // Compaction without explicit reasoningEffort -> downgraded from default 'high' to 'off'.
+    invokeModelApiStream({
+      method: 'streamSimple',
+      apiImpl,
+      model,
+      context: {},
+      options: {},
+      modelMeta: { requestOptionsVersion: 1, thinkingConfig: flexibleThinkingConfig },
+      requestContext: { purpose: 'compaction' },
+    });
+    expect(capturedPayload.lobsterai_options).toEqual({
+      version: 1,
+      thinking: { level: 'off' },
+    });
+
+    // Normal conversation turn without explicit reasoningEffort still uses defaultLevel 'high'.
+    invokeModelApiStream({
+      method: 'streamSimple',
+      apiImpl,
+      model,
+      context: {},
+      options: {},
+      modelMeta: { requestOptionsVersion: 1, thinkingConfig: flexibleThinkingConfig },
+      requestContext: {},
+    });
+    expect(capturedPayload.lobsterai_options).toEqual({
+      version: 1,
+      thinking: { level: 'high' },
+    });
+  });
+
+  test('estimates ASCII and CJK request tokens and blocks provably oversized requests in preflight', async () => {
+    const {
+      estimateTextTokens,
+      estimateAssembledRequestTokens,
+      evaluatePreflightContextBudget,
+      LOBSTER_PREFLIGHT_OVERFLOW_PREFIX,
+    } = await loadHelpers();
+
+    // CJK text weighs significantly more per character than ASCII across preflight, pressure, and chunk modes.
+    const asciiTokens = estimateTextTokens('a'.repeat(1000), 'preflight');
+    const cjkPreflightTokens = estimateTextTokens('中'.repeat(1000), 'preflight');
+    const cjkPressureTokens = estimateTextTokens('中'.repeat(1000), 'pressure');
+    const cjkChunkTokens = estimateTextTokens('中'.repeat(1000), 'chunk');
+    expect(asciiTokens).toBe(250);
+    expect(cjkPreflightTokens).toBe(600);
+    expect(cjkPressureTokens).toBe(700);
+    expect(cjkChunkTokens).toBe(1000);
+
+    // 426K ASCII-equivalent prompt (~1.72M chars) blocked on 400K window, allowed on 1M window.
+    const hugePrompt = {
+      model: 'deepseek-flash',
+      messages: [
+        { role: 'system', content: [{ type: 'text', text: 'System instructions' }] },
+        { role: 'user', content: [{ type: 'text', text: 'x'.repeat(1_704_000) }] },
+      ],
+      tools: [{ name: 'read_file', description: 'Read file', parameters: { type: 'object', properties: {} } }],
+    };
+    expect(estimateAssembledRequestTokens(hugePrompt, 'preflight')).toBeGreaterThan(420_000);
+
+    const blocked = evaluatePreflightContextBudget({
+      options: hugePrompt,
+      contextWindow: 400_000,
+      defaultMaxTokens: 16_384,
+    });
+    expect(blocked.allowed).toBe(false);
+    expect(blocked.message).toContain(LOBSTER_PREFLIGHT_OVERFLOW_PREFIX);
+
+    const allowedOn1M = evaluatePreflightContextBudget({
+      options: hugePrompt,
+      contextWindow: 1_000_000,
+      defaultMaxTokens: 16_384,
+    });
+    expect(allowedOn1M.allowed).toBe(true);
+  });
+
+  test('uses the Flash gateway output cap and preserves explicit model overrides', async () => {
+    const { resolveModelCompat } = await loadHelpers();
+    const api = 'openai-completions';
+    const url = 'http://127.0.0.1:1234/v1';
+    const route = { provider: 'lobsterai-server', model: 'deepseek-flash-tx-YoudaoInner' };
+    expect(resolveModelCompat(api, url, undefined, undefined, api, undefined, route).maxTokensField).toBe('max_tokens');
+    expect(resolveModelCompat(api, url, undefined, { maxTokensField: 'max_completion_tokens' }, api, undefined, route).maxTokensField)
+      .toBe('max_completion_tokens');
+    expect(resolveModelCompat(api, url, undefined, undefined, api, undefined, { ...route, provider: 'custom' }).maxTokensField)
+      .toBeUndefined();
+  });
+
+  test('applies uniform lightweight preflight budgeting across plan and custom models with digit-aware Qwen BPE calibration', async () => {
+    const { estimateTextTokens, evaluatePreflightContextBudget } = await loadHelpers();
+    const content = '中文长文本内容测试。'.repeat(7_000); // 70,000 CJK chars (42,000 preflight tokens + 4 overhead)
+    const messages = [{ role: 'user', content }];
+    for (const [provider, model] of [
+      ['lobsterai-server', 'deepseek-flash'],
+      ['lobsterai-server', 'qwen4-max'],
+      ['custom-proxy', 'my-custom-model'],
+    ]) {
+      const options = { provider, model, messages };
+      const blocked = evaluatePreflightContextBudget({ options, contextWindow: 40_000, defaultMaxTokens: 512 });
+      expect(blocked.allowed).toBe(false);
+      expect(blocked.estimatedInputTokens).toBe(42_004);
+      expect(evaluatePreflightContextBudget({ options, contextWindow: 100_000, defaultMaxTokens: 512 }).allowed)
+        .toBe(true);
+    }
+
+    // Calibrated numbered-Chinese records (e.g. `编号 000001 状态为正常。`) match live DeepSeek & Qwen gateways:
+    // - 47,400 lines blocked on both DeepSeek 400K and Qwen 400K (0 upstream HTTP calls)
+    // - 41,900 lines allowed on DeepSeek 400K (~385K actual) and 26,500 lines allowed on Qwen 400K (~379K actual)
+    // - 76,000 lines blocked on Qwen 1M (~1.07M actual), while 47,400 lines allowed on Qwen 1M (~673K actual)
+    const makeNumbered = (lines: number) =>
+      Array.from({ length: lines }, (_, i) => `编号 ${String(i + 1).padStart(6, '0')} 状态为正常。`).join('\n');
+
+    expect(evaluatePreflightContextBudget({
+      options: { provider: 'lobsterai-server', model: 'deepseek-flash', messages: [{ role: 'user', content: makeNumbered(47_400) }] },
+      contextWindow: 400_000,
+      defaultMaxTokens: 16_384,
+    }).allowed).toBe(false);
+    expect(evaluatePreflightContextBudget({
+      options: { provider: 'lobsterai-server', model: 'deepseek-flash', messages: [{ role: 'user', content: makeNumbered(41_900) }] },
+      contextWindow: 400_000,
+      defaultMaxTokens: 16_384,
+    }).allowed).toBe(true);
+
+    for (const [provider, model] of [
+      ['lobsterai-server', 'qwen4-max'],
+      ['custom-proxy', 'qwen/qwen3-coder'],
+    ]) {
+      expect(evaluatePreflightContextBudget({
+        options: { provider, model, messages: [{ role: 'user', content: makeNumbered(47_400) }] },
+        contextWindow: 400_000,
+        defaultMaxTokens: 16_384,
+      }).allowed).toBe(false);
+      expect(evaluatePreflightContextBudget({
+        options: { provider, model, messages: [{ role: 'user', content: makeNumbered(26_500) }] },
+        contextWindow: 400_000,
+        defaultMaxTokens: 16_384,
+      }).allowed).toBe(true);
+      expect(evaluatePreflightContextBudget({
+        options: { provider, model, messages: [{ role: 'user', content: makeNumbered(47_400) }] },
+        contextWindow: 1_000_000,
+        defaultMaxTokens: 16_384,
+      }).allowed).toBe(true);
+      expect(evaluatePreflightContextBudget({
+        options: { provider, model, messages: [{ role: 'user', content: makeNumbered(76_000) }] },
+        contextWindow: 1_000_000,
+        defaultMaxTokens: 16_384,
+      }).allowed).toBe(false);
+    }
+
+    // High-entropy Base64 SHA-256 manifest (14,800 lines, live actual: 504K Flash / 571K Qwen4-Max)
+    // must be blocked locally at 400K on both DeepSeek Flash and Qwen4-Max, while Hex SHA-256 / JWT
+    // also get realistic high-entropy token pricing without inflating ordinary TypeScript/JSON.
+    const sha256B64Manifest = Array.from(
+      { length: 14_800 },
+      (_, i) => `sha256 ${createHash('sha256').update(`E2E-checksum-manifest-v1-${i}`).digest('base64')}`,
+    ).join('\n');
+    const flashB64 = evaluatePreflightContextBudget({
+      options: { provider: 'lobsterai-server', model: 'deepseek-flash', messages: [{ role: 'user', content: sha256B64Manifest }] },
+      contextWindow: 400_000,
+      defaultMaxTokens: 16_384,
+    });
+    expect(flashB64.allowed).toBe(false);
+    expect(flashB64.estimatedInputTokens).toBeGreaterThan(480_000);
+    expect(flashB64.estimatedInputTokens).toBeLessThan(530_000);
+
+    const qwenB64 = evaluatePreflightContextBudget({
+      options: { provider: 'lobsterai-server', model: 'qwen4-max', messages: [{ role: 'user', content: sha256B64Manifest }] },
+      contextWindow: 400_000,
+      defaultMaxTokens: 16_384,
+    });
+    expect(qwenB64.allowed).toBe(false);
+    expect(qwenB64.estimatedInputTokens).toBeGreaterThan(540_000);
+    expect(qwenB64.estimatedInputTokens).toBeLessThan(600_000);
+
+    // Tight numbered-Chinese boundaries with realistic ~8.6K system+tools overhead:
+    // - Flash 43,700 lines (402K actual) and Qwen 28,800 lines (412K actual) block at 400K
+    // - Qwen 71,500 lines (996K+ actual) blocks at 1M
+    const systemOverhead = { role: 'system', content: 'System prompt rules. '.repeat(1_600) }; // ~8.6K tokens
+    expect(evaluatePreflightContextBudget({
+      options: { provider: 'lobsterai-server', model: 'deepseek-flash', messages: [systemOverhead, { role: 'user', content: makeNumbered(43_700) }] },
+      contextWindow: 400_000,
+      defaultMaxTokens: 16_384,
+    }).allowed).toBe(false);
+    expect(evaluatePreflightContextBudget({
+      options: { provider: 'lobsterai-server', model: 'qwen4-max', messages: [systemOverhead, { role: 'user', content: makeNumbered(28_800) }] },
+      contextWindow: 400_000,
+      defaultMaxTokens: 16_384,
+    }).allowed).toBe(false);
+    expect(evaluatePreflightContextBudget({
+      options: { provider: 'lobsterai-server', model: 'qwen4-max', messages: [systemOverhead, { role: 'user', content: makeNumbered(71_500) }] },
+      contextWindow: 1_000_000,
+      defaultMaxTokens: 16_384,
+    }).allowed).toBe(false);
+
+    // Hex SHA-256 & JWTs get high-entropy density, while ordinary TS/JSON stays near ~0.27 tok/char.
+    const hexLine = `sha256 ${createHash('sha256').update('hex-sample').digest('hex')}`;
+    expect(estimateTextTokens(hexLine, 'preflight', 'deepseek-flash')).toBeGreaterThan(42);
+    expect(estimateTextTokens(hexLine, 'preflight', 'qwen4-max')).toBeGreaterThan(55);
+    const tsSample = 'export function evaluatePreflightContextBudget(contextWindow: number) { return contextWindow > 0; }';
+    expect(estimateTextTokens(tsSample, 'preflight', 'deepseek-flash')).toBeLessThan(32);
+  });
+
+  test('reconciles silent pi-ai overflow ONLY when explicit sessionWindow exceeds static catalog window and usage fits', async () => {
+    const { reconcileSessionWindowOverflowStream, CONTEXT_WINDOW_EXCEEDED_CODE } = await loadHelpers();
+
+    async function collect(chunks: Array<Record<string, unknown>>, context: Record<string, unknown>) {
+      async function* source() {
+        for (const c of chunks) yield c;
+      }
+      const out: Array<Record<string, unknown>> = [];
+      for await (const c of reconcileSessionWindowOverflowStream(source(), context)) {
+        out.push(c);
+      }
+      return out;
+    }
+
+    const silentOverflowChunks = [
+      { type: 'text-delta', text: 'Complete answer.' },
+      { type: 'usage', usage: { inputTokens: 410_000, outputTokens: 120, cacheReadTokens: 0 } },
+      {
+        type: 'finish',
+        replayState: { ok: true },
+        reason: {
+          kind: 'error',
+          failure: {
+            code: CONTEXT_WINDOW_EXCEEDED_CODE,
+            message: 'pi-ai detected context overflow for model "deepseek-flash"',
+          },
+        },
+      },
+    ];
+
+    // Reconciled when explicit sessionWindow (1M) > static catalog window (400K) and usage (410K) <= 1M.
+    const reconciled = await collect(silentOverflowChunks, {
+      sessionWindow: 1_000_000,
+      adapterCatalogWindow: 400_000,
+      provider: 'lobsterai-server',
+      model: 'deepseek-flash',
+    });
+    expect((reconciled[2].reason as { kind: string }).kind).toBe('stop');
+
+    // NOT reconciled when sessionWindow == adapterCatalogWindow (e.g. unknown 3rd-party proxy).
+    const strictProxy = await collect(silentOverflowChunks, {
+      sessionWindow: 400_000,
+      adapterCatalogWindow: 400_000,
+      provider: 'custom-proxy',
+      model: 'deepseek-flash',
+    });
+    expect((strictProxy[2].reason as { kind: string }).kind).toBe('error');
+
+    // NOT reconciled when observed prompt tokens exceed sessionWindow.
+    const overSessionWindow = await collect(
+      [
+        { type: 'text-delta', text: 'Truncated?' },
+        { type: 'usage', usage: { inputTokens: 1_050_000, outputTokens: 20, cacheReadTokens: 0 } },
+        silentOverflowChunks[2],
+      ],
+      {
+        sessionWindow: 1_000_000,
+        adapterCatalogWindow: 400_000,
+        provider: 'lobsterai-server',
+        model: 'deepseek-flash',
+      },
+    );
+    expect((overSessionWindow[2].reason as { kind: string }).kind).toBe('error');
+
+    // NOT reconciled when stream has no actionable text/tool-call output or lacks replayState.
+    const emptyOutput = await collect(
+      [
+        { type: 'usage', usage: { inputTokens: 410_000, outputTokens: 0, cacheReadTokens: 0 } },
+        silentOverflowChunks[2],
+      ],
+      {
+        sessionWindow: 1_000_000,
+        adapterCatalogWindow: 400_000,
+        provider: 'lobsterai-server',
+        model: 'deepseek-flash',
+      },
+    );
+    expect((emptyOutput[1].reason as { kind: string }).kind).toBe('error');
+
+    // Detects zero-output max-tokens at >= 99% of sessionWindow when sessionWindow < authorizedCeiling (400K on 1M).
+    const lengthZeroOutputOverflow = await collect(
+      [
+        { type: 'usage', usage: { inputTokens: 396_000, outputTokens: 0, cacheReadTokens: 0 } },
+        { type: 'finish', reason: { kind: 'max-tokens' } },
+      ],
+      {
+        sessionWindow: 400_000,
+        adapterCatalogWindow: 1_000_000,
+        provider: 'lobsterai-server',
+        model: 'deepseek-flash',
+      },
+    );
+    expect(lengthZeroOutputOverflow[1].reason).toMatchObject({
+      kind: 'error',
+      failure: {
+        code: CONTEXT_WINDOW_EXCEEDED_CODE,
+        message: 'pi-ai detected context overflow for model "deepseek-flash"',
+      },
+    });
+
+    // Does NOT mark max-tokens with real output tokens as context overflow.
+    const lengthWithOutput = await collect(
+      [
+        { type: 'text-delta', text: 'Partial output' },
+        { type: 'usage', usage: { inputTokens: 396_000, outputTokens: 10, cacheReadTokens: 0 } },
+        { type: 'finish', reason: { kind: 'max-tokens' } },
+      ],
+      {
+        sessionWindow: 400_000,
+        adapterCatalogWindow: 1_000_000,
+        provider: 'lobsterai-server',
+        model: 'deepseek-flash',
+      },
+    );
+    expect(lengthWithOutput[2].reason).toEqual({ kind: 'max-tokens' });
   });
 });

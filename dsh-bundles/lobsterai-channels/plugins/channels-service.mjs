@@ -81,6 +81,15 @@ export function apply(ctx) {
             return jsonResponse({ ok: true, result });
           }
 
+          case 'feishuReplyFeedback': {
+            const result = await manager.replyFeedback({ ...payload, platform: 'feishu', legacyInlineCard: true,
+              messageId: payload.cardMessageId });
+            return jsonResponse({ ok: true, result: { cardMessageId: result.messageId, reactionId: result.reactionId } });
+          }
+
+          case 'replyFeedback':
+            return jsonResponse({ ok: true, result: await manager.replyFeedback(payload) });
+
           case 'send': {
             const p = payload && typeof payload === 'object' ? payload : {};
             const result = await manager.send({
@@ -88,6 +97,7 @@ export function apply(ctx) {
               instanceId: p.instanceId,
               chatId: p.chatId,
               text: p.text,
+              file: p.file,
               replyContext: p.replyContext,
             });
             return jsonResponse({ ok: true, result });

@@ -13,6 +13,29 @@ export function legacyWeixinAccountId(id: string): string {
   return id.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
 }
 
+export interface WeixinAccountCredential {
+  accountId: string;
+  botToken?: string;
+  userId?: string;
+  baseUrl?: string;
+}
+
+export interface WeixinAccountConfig extends WeixinAccountCredential {
+  accounts?: WeixinAccountCredential[];
+}
+
+/** Keep the first account on the existing default route, including after another QR login. */
+export function withWeixinLogin<T extends WeixinAccountConfig>(config: T, login: WeixinAccountCredential): T & WeixinAccountConfig {
+  const matches = (account: WeixinAccountCredential) =>
+    legacyWeixinAccountId(account.accountId) === legacyWeixinAccountId(login.accountId)
+    || Boolean(login.userId && login.userId === account.userId);
+  const accounts = (config.accounts ?? []).filter(account => !matches(account));
+  if (!config.accountId || !config.botToken || matches(config)) {
+    return { ...config, ...login, ...(config.accounts ? { accounts } : {}) };
+  }
+  return { ...config, accounts: [...accounts, login] };
+}
+
 /** Only authentication failures from the channel driver require a new QR login. */
 export function weixinCredentialErrorKey(error?: string | null) {
   if (error?.startsWith('Weixin not configured: iLink token is required')) return 'imWeixinCredentialsMissing';

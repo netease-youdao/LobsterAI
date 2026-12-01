@@ -5,6 +5,7 @@ import {
   CommandLineIcon,
   DocumentTextIcon,
   GlobeAltIcon,
+  LightBulbIcon,
   MagnifyingGlassIcon,
   PhotoIcon,
   WrenchScrewdriverIcon,
@@ -17,9 +18,10 @@ import { ActivityStepKind } from './constants';
 import type { ActivityLiveDetail } from './messageDisplayUtils';
 
 const STEP_ICONS: Record<
-  Exclude<ActivityStepKind, typeof ActivityStepKind.Thinking>,
+  ActivityStepKind,
   React.ComponentType<{ className?: string }>
 > = {
+  [ActivityStepKind.Thinking]: LightBulbIcon,
   [ActivityStepKind.Command]: CommandLineIcon,
   [ActivityStepKind.Read]: DocumentTextIcon,
   // The app's own compose icon (new task / new agent), so writing a file
@@ -39,28 +41,31 @@ const STEP_ICONS: Record<
 // text starts past its icon (1em of text-sm) and the 0.375rem gap.
 const ICON_TEXT_INDENT_CLASS = 'pl-[calc(var(--lobster-text-sm)+0.375rem)]';
 
-const hasStepIcon = (kind: ActivityStepKind | undefined): kind is Exclude<ActivityStepKind, typeof ActivityStepKind.Thinking> => (
-  kind !== undefined && kind !== ActivityStepKind.Thinking
+const hasStepIcon = (kind: ActivityStepKind | undefined): kind is ActivityStepKind => (
+  kind !== undefined
 );
 
 /**
- * One line of agent activity (WorkBuddy style): a light gray icon and
- * phrase that darkens on hover. The whole line toggles its detail; file
- * changes also carry a fold arrow so their details are discoverable.
- * Thinking lines, and lines that are not a step (the turn's duration line),
- * carry no icon.
+ * One line of agent activity: a light gray icon and phrase that darkens on
+ * hover. The whole line toggles its detail; expandable disclosures (thinking
+ * rows, folded runs, file changes) carry a fold arrow. Non-step lines (such as
+ * the turn's duration line) carry no leading icon.
  */
 export const ActivityStepLine: React.FC<{
   kind?: ActivityStepKind;
   label: string;
+  /** Optional secondary preview beside the label (e.g. settled thought first line). */
+  summary?: string | null;
   isLive?: boolean;
   hasError?: boolean;
   isExpanded: boolean;
   onToggle: () => void;
-  /** Right after the label: a fold arrow. */
+  /** Right after the label/summary: a fold arrow. */
   trailing?: React.ReactNode;
-}> = ({ kind, label, isLive = false, hasError = false, isExpanded, onToggle, trailing }) => {
+}> = ({ kind, label, summary, isLive = false, hasError = false, isExpanded, onToggle, trailing }) => {
   const Icon = hasStepIcon(kind) ? STEP_ICONS[kind] : null;
+  const hasSummary = Boolean(summary);
+  const labelTruncateClass = hasSummary ? 'flex-shrink-0' : 'min-w-0 truncate';
   return (
     <button
       type="button"
@@ -82,13 +87,24 @@ export const ActivityStepLine: React.FC<{
           class on one span made its text color transition from transparent,
           so every step that finished blinked for 150ms. */}
       {isLive ? (
-        <span key="live" data-activity-label="live" className="shimmer-text min-w-0 truncate">
+        <span key="live" data-activity-label="live" className={`shimmer-text ${labelTruncateClass}`}>
           {label}
         </span>
       ) : (
-        <span key="settled" data-activity-label="settled" className="min-w-0 truncate">
+        <span key="settled" data-activity-label="settled" className={labelTruncateClass}>
           {label}
         </span>
+      )}
+      {hasSummary && (
+        <>
+          <span
+            className="h-[2px] w-[2px] flex-shrink-0 rounded-full bg-current opacity-50"
+            aria-hidden="true"
+          />
+          <span className="min-w-0 truncate opacity-75" data-activity-step-summary>
+            {summary}
+          </span>
+        </>
       )}
       {trailing}
     </button>

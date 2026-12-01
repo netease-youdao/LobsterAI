@@ -45,6 +45,17 @@ import {
   AsrIpcChannel,
   type AsrRealtimeSessionRequest,
 } from '../shared/asr/constants';
+import { AttachmentIpcChannel } from '../shared/attachments/constants';
+import type {
+  CoworkStagedAttachmentInput,
+  DiscardStagedRequest,
+  OpenAttachmentPermissionSettingsRequest,
+  PickAccessibleFileRequest,
+  ReadDurableImageRequest,
+  StageFromBytesRequest,
+  StageFromClipboardRequest,
+  StageFromPathRequest,
+} from '../shared/attachments/types';
 import {
   type AuthAccessState,
   AuthIpcChannel,
@@ -853,9 +864,11 @@ contextBridge.exposeInMainWorld('electron', {
       agentId?: string;
       modelOverride?: string;
       modelPresetId?: ModelPresetId;
+      dshAgentPreset?: string;
       thinkingLevel?: string;
       localInput?: import('../shared/cowork/inputAttachments').CoworkLocalInput;
       imageAttachments?: Array<{ name: string; mimeType: string; base64Data: string; sizeBytes?: number; localPath?: string; previewMimeType?: string; previewBase64Data?: string }>;
+      stagedAttachments?: CoworkStagedAttachmentInput[];
       mediaSelection?: MediaSelection; mediaReferences?: Array<{ token: string; mediaType: string; index: number; fileId: string; fileName: string; mimeType: string; localPath?: string; remoteUrl?: string; dataUrl?: string; role?: string }>;
     }) => ipcRenderer.invoke(CoworkIpcChannel.SessionStart, options),
     editMessage: (request: import('../shared/cowork/messageEdit').CoworkMessageEditRequest) => ipcRenderer.invoke(CoworkIpcChannel.EditMessage, request),
@@ -880,6 +893,7 @@ contextBridge.exposeInMainWorld('electron', {
       browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
       localInput?: import('../shared/cowork/inputAttachments').CoworkLocalInput;
       imageAttachments?: Array<{ name: string; mimeType: string; base64Data: string; sizeBytes?: number; localPath?: string; previewMimeType?: string; previewBase64Data?: string }>;
+      stagedAttachments?: CoworkStagedAttachmentInput[];
       mediaSelection?: MediaSelection;
       mediaReferences?: Array<{
         token: string;
@@ -1296,6 +1310,22 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(ClipboardIpc.WriteImageFromFile, filePath),
     writeImageFromDataUrl: (dataUrl: string) =>
       ipcRenderer.invoke(ClipboardIpc.WriteImageFromDataUrl, dataUrl),
+  },
+  attachments: {
+    stageFromPath: (request: StageFromPathRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.StageFromPath, request),
+    stageFromClipboard: (request?: StageFromClipboardRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.StageFromClipboard, request),
+    stageFromBytes: (request: StageFromBytesRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.StageFromBytes, request),
+    discardStaged: (request: DiscardStagedRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.DiscardStaged, request),
+    readDurableImage: (request: ReadDurableImageRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.ReadDurableImage, request),
+    openPermissionSettings: (request: OpenAttachmentPermissionSettingsRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.OpenPermissionSettings, request),
+    pickAccessibleFile: (request?: PickAccessibleFileRequest) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.PickAccessibleFile, request),
   },
   htmlShare: {
     createFromHtmlFile: (options: {
@@ -2001,6 +2031,11 @@ contextBridge.exposeInMainWorld('electron', {
     openEcosystemView: (routeHash?: string) => ipcRenderer.invoke(DshHostIpc.OpenEcosystemView, routeHash),
     closeEcosystemView: () => ipcRenderer.invoke(DshHostIpc.CloseEcosystemView),
     listPlugins: () => ipcRenderer.invoke(DshHostIpc.ListPlugins),
+    listPluginModels: (options?: { forceRefresh?: boolean }) =>
+      ipcRenderer.invoke(DshHostIpc.ListPluginModels, options),
+    listAgentPresets: () => ipcRenderer.invoke(DshHostIpc.ListAgentPresets),
+    listPluginSkills: (options?: { cwd?: string }) =>
+      ipcRenderer.invoke(DshHostIpc.ListPluginSkills, options),
     inspectPlugin: (request: string | { spec: string; registry?: string | null }) =>
       ipcRenderer.invoke(DshHostIpc.InspectPlugin, request),
     installPlugin: (

@@ -786,3 +786,43 @@ describe('DSH IM Channel Drivers — Voice & Image Inbound Support', () => {
     expect(intervals).toEqual([41_250, 41_250, 45_000, 30_000, 35_000]);
   });
 });
+
+test('Feishu and DingTalk retain ordinary files from direct uploads and quoted messages', async () => {
+  const { FeishuChannelDriver } = await import(FEISHU_DRIVER_PATH);
+  const { DingTalkChannelDriver } = await import(DINGTALK_DRIVER_PATH);
+  const onInbound = vi.fn();
+  const options = { instanceId: 'bot', config: {}, onInbound };
+  const file = { file_name: 'notes.txt', file_key: 'file-key' };
+  const downloaded = { buffer: Buffer.from('contents'), contentType: 'text/plain' };
+  const expected = { kind: 'file', name: 'notes.txt', dataBase64: downloaded.buffer.toString('base64') };
+  const fsDriver = new FeishuChannelDriver(options);
+  fsDriver.downloadMessageResource = vi.fn().mockResolvedValue(downloaded);
+  fsDriver.fetchMessageById = vi.fn().mockResolvedValue({ msg_type: 'file', body: { content: JSON.stringify(file) } });
+  for (const message of [
+    { message_type: 'file', message_id: 'original', content: JSON.stringify(file) },
+    { message_type: 'text', message_id: 'later', parent_id: 'original', content: '{"text":"read it"}' },
+  ]) {
+    await fsDriver.handleFeishuEventPayload({
+      header: { event_type: 'im.message.receive_v1' },
+      event: { sender: { sender_type: 'user', sender_id: { open_id: 'user' } }, message: { chat_type: 'p2p', chat_id: 'chat', ...message } },
+    });
+    expect(onInbound).toHaveBeenLastCalledWith(expect.objectContaining({ attachments: [expect.objectContaining(expected)] }));
+  }
+
+  const dt = new DingTalkChannelDriver(options);
+  dt.downloadByCode = vi.fn().mockResolvedValue(downloaded);
+  const content = { downloadCode: 'code', fileName: 'notes.txt' };
+  for (const payload of [
+    { msgtype: 'file', content },
+    { msgtype: 'file', file: content },
+    { msgtype: 'richText', content: { richText: [{ type: 'file', ...content }] } },
+    { msgtype: 'text', text: { content: 'read it', isReplyMsg: true, repliedMsg: { msgType: 'file', content } } },
+    { msgtype: 'text', text: { content: 'read it' }, content: { isReplyMsg: true, repliedMsg: { msgType: 'file', content } } },
+  ]) {
+    expect((await dt.extractInboundPayload(payload)).attachments).toEqual([expect.objectContaining(expected)]);
+  }
+  expect((await dt.extractInboundPayload({ msgtype: 'file', file: { fileName: 'notes.txt' } })).attachments)
+    .toEqual([{ kind: 'file', name: 'notes.txt', error: true }]);
+  dt.downloadByCode.mockRejectedValueOnce(new Error('Expired'));
+  expect((await dt.extractInboundPayload({ msgtype: 'file', content })).attachments).toEqual([{ kind: 'file', name: 'notes.txt', error: true }]);
+});

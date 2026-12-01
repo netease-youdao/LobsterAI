@@ -91,7 +91,7 @@ const Modal: React.FC<ModalProps> = ({
       }}
     >
       <div
-        className={className}
+        className={`non-draggable ${className ?? ''}`}
         onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => { e.stopPropagation(); onClick?.(e); }}
       >

@@ -30,6 +30,7 @@ export interface ExecuteDshScheduledTaskDeps {
       instanceId?: string;
       chatId: string;
       text: string;
+      workspaceRoot?: string;
     }): Promise<unknown>;
   } | null;
   channelsBundleDir?: string | null;
@@ -342,6 +343,7 @@ export async function executeDshScheduledTask(
         instanceId: task.delivery.accountId,
         chatId: task.delivery.to,
         text: summary || `[${task.name}] Completed.`,
+        workspaceRoot: cwd,
       });
       deliveryStatus = RunDeliveryStatus.Delivered;
     } catch (error) {

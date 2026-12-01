@@ -1,3 +1,5 @@
+export const ReplyPhase = Object.freeze({ Start: 'start', Update: 'update', Finish: 'finish' });
+
 /**
  * Base driver contract for `@lobsterai/dsh-channels`.
  * Platform drivers use Node's HTTP and WebSocket clients without native

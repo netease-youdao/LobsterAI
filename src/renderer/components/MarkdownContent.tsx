@@ -2,7 +2,7 @@ import 'katex/dist/katex.min.css';
 import 'katex/contrib/mhchem';
 
 import { ChevronRightIcon } from '@heroicons/react/24/outline';
-import React, { useMemo, useRef, useState } from 'react';
+import React, { createContext, memo, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 // @ts-ignore
 import rehypeKatex from 'rehype-katex';
@@ -15,6 +15,15 @@ import { i18nService } from '../services/i18n';
 import { normalizeShellFilePath } from '../services/shellAppsCache';
 import { getCachedImageSize, rememberImageSize } from '../utils/imageDisplaySize';
 import { showShellFailureToast, showToast } from '../utils/localFileActions';
+import {
+  hasUnclosedDisplayMath,
+  IncrementalMarkdownBlockSplitter,
+  LARGE_MARKDOWN_INITIAL_BLOCKS,
+  LARGE_MARKDOWN_LOAD_MORE_STEP,
+  scanMarkdownDocumentMetadata,
+  shouldUseProgressiveMarkdown,
+  splitOversizedPlainBlocks,
+} from '../utils/markdownBlocks';
 import { transformMarkdownTextSegments } from '../utils/markdownCodeSegments';
 import { remarkDetailsBlocks } from '../utils/remarkDetailsBlocks';
 import { remarkMarkdownLayout } from '../utils/remarkMarkdownLayout';
@@ -30,25 +39,10 @@ const INTERNAL_URL_PROTOCOLS = new Set(['kit']);
 // `.prose a` rule otherwise underlines every link at weight 500 (lighter than
 // the surrounding text inside **bold**).
 const LINK_CLASS_NAME = 'text-primary no-underline [font-weight:inherit] decoration-primary/40 underline-offset-[3px] hover:text-primary-hover hover:underline transition-colors break-words [overflow-wrap:anywhere]';
-const LARGE_MARKDOWN_RENDER_THRESHOLD = 8 * 1024;
-const LARGE_MARKDOWN_PREVIEW_HEAD_LENGTH = 4 * 1024;
-const LARGE_MARKDOWN_PREVIEW_TAIL_LENGTH = 8 * 1024;
 type MarkdownSpacing = 'normal' | 'compact';
 
 export const shouldUseLargeMarkdownPreview = (content: string): boolean =>
-  content.length > LARGE_MARKDOWN_RENDER_THRESHOLD;
-
-export const getLargeMarkdownPreview = (content: string): string => (
-  content.length <= LARGE_MARKDOWN_PREVIEW_HEAD_LENGTH + LARGE_MARKDOWN_PREVIEW_TAIL_LENGTH
-    ? content
-    : [
-        content.slice(0, LARGE_MARKDOWN_PREVIEW_HEAD_LENGTH).trimEnd(),
-        '',
-        '...',
-        '',
-        content.slice(-LARGE_MARKDOWN_PREVIEW_TAIL_LENGTH).trimStart(),
-      ].join('\n')
-);
+  shouldUseProgressiveMarkdown(content);
 
 const formatContentSize = (bytes: number): string => {
   if (bytes >= 1024 * 1024) {
@@ -569,212 +563,386 @@ const ExternalLink: React.FC<ExternalLinkProps> = ({ href, anchorProps, children
 // Matches the max-h-96 limit on markdown images.
 const MARKDOWN_IMAGE_MAX_HEIGHT = 384;
 
-const createMarkdownComponents = (
-  resolveLocalFilePath?: (href: string, text: string) => string | null,
-  onImageClick?: (image: { src: string; alt?: string | null }, element?: HTMLImageElement) => void,
-  spacing: MarkdownSpacing = 'normal',
-) => ({
-  p: ({ node: _node, className: _className, children, ...props }: any) => (
+interface MarkdownRenderContextValue {
+  spacing: MarkdownSpacing;
+  resolveLocalFilePath?: (href: string, text: string) => string | null;
+  onImageClick?: (image: { src: string; alt?: string | null }, element?: HTMLImageElement) => void;
+}
+
+const DEFAULT_MARKDOWN_RENDER_CONTEXT: MarkdownRenderContextValue = {
+  spacing: 'normal',
+};
+
+const MarkdownRenderContext = createContext<MarkdownRenderContextValue>(DEFAULT_MARKDOWN_RENDER_CONTEXT);
+// Scoped to the active streaming tail block only, so flipping streaming -> settled
+// never forces already-frozen sibling blocks to re-render via context.
+const MarkdownBlockStreamingContext = createContext<boolean>(false);
+
+const MarkdownParagraph: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => {
+  const { spacing } = useContext(MarkdownRenderContext);
+  return (
     <p className={`${spacing === 'compact' ? 'my-1' : 'my-3'} first:mt-0 last:mb-0 text-foreground`} {...props}>
       {children}
     </p>
-  ),
-  strong: ({ node: _node, className: _className, children, ...props }: any) => (
-    <strong className="font-semibold text-foreground" {...props}>
-      {children}
-    </strong>
-  ),
-  h1: ({ node: _node, className: _className, children, ...props }: any) => (
+  );
+};
+
+const MarkdownStrong: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => (
+  <strong className="font-semibold text-foreground" {...props}>
+    {children}
+  </strong>
+);
+
+const MarkdownHeading1: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => {
+  const { spacing } = useContext(MarkdownRenderContext);
+  return (
     <h1 className={`${spacing === 'compact' ? 'mt-3 mb-1.5' : 'mt-6 mb-3'} text-xl font-semibold leading-snug first:mt-0 text-foreground`} {...props}>
       {children}
     </h1>
-  ),
-  h2: ({ node: _node, className: _className, children, ...props }: any) => (
+  );
+};
+
+const MarkdownHeading2: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => {
+  const { spacing } = useContext(MarkdownRenderContext);
+  return (
     <h2 className={`${spacing === 'compact' ? 'mt-2.5 mb-1' : 'mt-5 mb-2.5'} text-[length:var(--lobster-text-markdownH2)] font-semibold leading-snug first:mt-0 text-foreground`} {...props}>
       {children}
     </h2>
-  ),
-  h3: ({ node: _node, className: _className, children, ...props }: any) => (
+  );
+};
+
+const MarkdownHeading3: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => {
+  const { spacing } = useContext(MarkdownRenderContext);
+  return (
     <h3 className={`${spacing === 'compact' ? 'mt-2 mb-1' : 'mt-4 mb-2'} text-[length:var(--lobster-text-markdownH3)] font-semibold leading-snug first:mt-0 text-foreground`} {...props}>
       {children}
     </h3>
-  ),
-  h4: ({ node: _node, className: _className, children, ...props }: any) => (
+  );
+};
+
+const MarkdownHeading4: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => {
+  const { spacing } = useContext(MarkdownRenderContext);
+  return (
     <h4 className={`${spacing === 'compact' ? 'mt-2 mb-1' : 'mt-4 mb-1.5'} text-[length:var(--lobster-text-markdownH4)] font-semibold leading-snug first:mt-0 text-foreground`} {...props}>
       {children}
     </h4>
-  ),
-  ul: ({ node: _node, className: _className, children, ...props }: any) => (
+  );
+};
+
+const MarkdownUnorderedList: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => {
+  const { spacing } = useContext(MarkdownRenderContext);
+  return (
     <ul className={`${spacing === 'compact' ? 'my-1 [li>&]:my-0.5' : 'my-3 [li>&]:my-2'} list-disc pl-5 first:mt-0 last:mb-0 marker:text-foreground/60 text-foreground`} {...props}>
       {children}
     </ul>
-  ),
-  ol: ({ node: _node, className: _className, children, ...props }: any) => (
+  );
+};
+
+const MarkdownOrderedList: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => {
+  const { spacing } = useContext(MarkdownRenderContext);
+  return (
     <ol className={`${spacing === 'compact' ? 'my-1 [li>&]:my-0.5' : 'my-3 [li>&]:my-2'} list-decimal pl-6 first:mt-0 last:mb-0 marker:text-foreground/70 text-foreground`} {...props}>
       {children}
     </ol>
-  ),
-  li: ({ node: _node, className: _className, children, ...props }: any) => (
+  );
+};
+
+const MarkdownListItem: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => {
+  const { spacing } = useContext(MarkdownRenderContext);
+  return (
     <li className={`${spacing === 'compact' ? 'my-0.5' : 'my-2'} pl-1 text-foreground`} {...props}>
       {children}
     </li>
-  ),
-  blockquote: ({ node: _node, className: _className, children, ...props }: any) => (
+  );
+};
+
+const MarkdownBlockquote: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => {
+  const { spacing } = useContext(MarkdownRenderContext);
+  return (
     <blockquote className={`${spacing === 'compact' ? 'my-1.5' : 'my-3'} border-l-4 border-primary pl-4 py-1 bg-surface-raised/30 rounded-r-lg text-foreground/90 overflow-x-auto`} {...props}>
       {children}
     </blockquote>
-  ),
-  pre: ({ children }: any) => React.isValidElement<React.ComponentProps<typeof CodeBlock>>(children)
-    ? <CodeBlock {...children.props} inline={false} />
-    : <>{children}</>,
-  code: (props: any) => <CodeBlock {...props} inline />,
-  table: ({ node: _node, className: _className, children, ...props }: any) => (
+  );
+};
+
+const MarkdownPre: React.FC<any> = ({ children }) => {
+  const isStreaming = useContext(MarkdownBlockStreamingContext);
+  return React.isValidElement<React.ComponentProps<typeof CodeBlock>>(children)
+    ? <CodeBlock {...children.props} inline={false} isStreaming={isStreaming} />
+    : <>{children}</>;
+};
+
+const MarkdownCode: React.FC<any> = (props) => <CodeBlock {...props} inline />;
+
+const MarkdownTable: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => {
+  const { spacing } = useContext(MarkdownRenderContext);
+  return (
     <div className={`${spacing === 'compact' ? 'my-2' : 'my-4'} overflow-x-auto rounded-xl border border-border`}>
       <table className="border-collapse w-full" {...props}>
         {children}
       </table>
     </div>
-  ),
-  thead: ({ node: _node, className: _className, children, ...props }: any) => (
-    <thead className="bg-surface-raised" {...props}>
-      {children}
-    </thead>
-  ),
-  tbody: ({ node: _node, className: _className, children, ...props }: any) => (
-    <tbody className="divide-y divide-border" {...props}>
-      {children}
-    </tbody>
-  ),
-  tr: ({ node: _node, className: _className, children, ...props }: any) => (
-    <tr className="divide-x divide-border" {...props}>
-      {children}
-    </tr>
-  ),
-  th: ({ node: _node, className: _className, children, align, style, ...props }: any) => (
-    <th className="px-4 py-2 align-top text-left font-semibold text-foreground" style={{ ...style, textAlign: align ?? style?.textAlign }} {...props}>
-      {children}
-    </th>
-  ),
-  td: ({ node: _node, className: _className, children, align, style, ...props }: any) => (
-    <td className="px-4 py-2 align-top text-foreground" style={{ ...style, textAlign: align ?? style?.textAlign }} {...props}>
-      {children}
-    </td>
-  ),
-  img: ({ node: _node, className: _className, src, alt, ...props }: any) => {
-    const resolvedSrc = resolveMarkdownImageSrc(src, alt, resolveLocalFilePath);
-    const altText = typeof alt === 'string' ? alt : null;
-    // An image shown before (reopened task, remounted turn) reserves its final box,
-    // so the content below it does not jump when it decodes again.
-    const knownSize = props.width || props.height ? null : getCachedImageSize(resolvedSrc);
-    return (
-      <img
-        className={`max-w-full max-h-96 object-contain rounded-xl ${spacing === 'compact' ? 'my-2' : 'my-4'}${onImageClick ? ' cursor-pointer hover:opacity-90 transition-opacity' : ''}`}
-        src={resolvedSrc}
-        alt={altText ?? undefined}
-        style={knownSize ? {
-          width: Math.min(knownSize.width, (MARKDOWN_IMAGE_MAX_HEIGHT * knownSize.width) / knownSize.height),
-          aspectRatio: `${knownSize.width} / ${knownSize.height}`,
-        } : undefined}
-        onLoad={(event: React.SyntheticEvent<HTMLImageElement>) => rememberImageSize(
-          resolvedSrc,
-          event.currentTarget.naturalWidth,
-          event.currentTarget.naturalHeight,
-        )}
-        onClick={onImageClick && resolvedSrc
-          ? (event: React.MouseEvent<HTMLImageElement>) => onImageClick({ src: resolvedSrc, alt: altText }, event.currentTarget)
-          : undefined}
-        {...(onImageClick && resolvedSrc ? { [MARKDOWN_PREVIEW_IMAGE_ATTR]: 'true' } : {})}
-        {...props}
-      />
-    );
-  },
-  details: ({ node: _node, className: _className, children, ...props }: any) => {
-    // remarkDetailsBlocks always puts <summary> first; the rest is the collapsible body.
-    const [summary, ...body] = React.Children.toArray(children);
-    return (
-      <details className={`${spacing === 'compact' ? 'my-2' : 'my-3'} first:mt-0 last:mb-0 overflow-hidden rounded-xl border border-border bg-surface-raised/30 text-foreground`} {...props}>
-        {summary}
-        {body.length > 0 && (
-          <div className={`border-t border-border ${spacing === 'compact' ? 'px-3 py-2' : 'px-4 py-3'}`}>
-            {body}
-          </div>
-        )}
-      </details>
-    );
-  },
-  summary: ({ node: _node, className: _className, children, ...props }: any) => (
+  );
+};
+
+const MarkdownThead: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => (
+  <thead className="bg-surface-raised" {...props}>
+    {children}
+  </thead>
+);
+
+const MarkdownTbody: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => (
+  <tbody className="divide-y divide-border" {...props}>
+    {children}
+  </tbody>
+);
+
+const MarkdownTr: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => (
+  <tr className="divide-x divide-border" {...props}>
+    {children}
+  </tr>
+);
+
+const MarkdownTh: React.FC<any> = ({ node: _node, className: _className, children, align, style, ...props }) => (
+  <th className="px-4 py-2 align-top text-left font-semibold text-foreground" style={{ ...style, textAlign: align ?? style?.textAlign }} {...props}>
+    {children}
+  </th>
+);
+
+const MarkdownTd: React.FC<any> = ({ node: _node, className: _className, children, align, style, ...props }) => (
+  <td className="px-4 py-2 align-top text-foreground" style={{ ...style, textAlign: align ?? style?.textAlign }} {...props}>
+    {children}
+  </td>
+);
+
+const MarkdownImage: React.FC<any> = ({ node: _node, className: _className, src, alt, ...props }) => {
+  const { spacing, resolveLocalFilePath, onImageClick } = useContext(MarkdownRenderContext);
+  const resolvedSrc = resolveMarkdownImageSrc(src, alt, resolveLocalFilePath);
+  const altText = typeof alt === 'string' ? alt : null;
+  // An image shown before (reopened task, remounted turn) reserves its final box,
+  // so the content below it does not jump when it decodes again.
+  const knownSize = props.width || props.height ? null : getCachedImageSize(resolvedSrc);
+  return (
+    <img
+      className={`max-w-full max-h-96 object-contain rounded-xl ${spacing === 'compact' ? 'my-2' : 'my-4'}${onImageClick ? ' cursor-pointer hover:opacity-90 transition-opacity' : ''}`}
+      src={resolvedSrc}
+      alt={altText ?? undefined}
+      style={knownSize ? {
+        width: Math.min(knownSize.width, (MARKDOWN_IMAGE_MAX_HEIGHT * knownSize.width) / knownSize.height),
+        aspectRatio: `${knownSize.width} / ${knownSize.height}`,
+      } : undefined}
+      onLoad={(event: React.SyntheticEvent<HTMLImageElement>) => rememberImageSize(
+        resolvedSrc,
+        event.currentTarget.naturalWidth,
+        event.currentTarget.naturalHeight,
+      )}
+      onClick={onImageClick && resolvedSrc
+        ? (event: React.MouseEvent<HTMLImageElement>) => onImageClick({ src: resolvedSrc, alt: altText }, event.currentTarget)
+        : undefined}
+      {...(onImageClick && resolvedSrc ? { [MARKDOWN_PREVIEW_IMAGE_ATTR]: 'true' } : {})}
+      {...props}
+    />
+  );
+};
+
+const MarkdownDetails: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => {
+  const { spacing } = useContext(MarkdownRenderContext);
+  // remarkDetailsBlocks always puts <summary> first; the rest is the collapsible body.
+  const [summary, ...body] = React.Children.toArray(children);
+  return (
+    <details className={`${spacing === 'compact' ? 'my-2' : 'my-3'} first:mt-0 last:mb-0 overflow-hidden rounded-xl border border-border bg-surface-raised/30 text-foreground`} {...props}>
+      {summary}
+      {body.length > 0 && (
+        <div className={`border-t border-border ${spacing === 'compact' ? 'px-3 py-2' : 'px-4 py-3'}`}>
+          {body}
+        </div>
+      )}
+    </details>
+  );
+};
+
+const MarkdownSummary: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => {
+  const { spacing } = useContext(MarkdownRenderContext);
+  return (
     <summary className={`flex cursor-pointer select-none list-none items-center gap-1.5 font-medium text-foreground transition-colors hover:bg-surface-raised/60 [&::-webkit-details-marker]:hidden ${spacing === 'compact' ? 'px-3 py-1.5' : 'px-4 py-2.5'}`} {...props}>
       <ChevronRightIcon className="h-4 w-4 shrink-0 text-muted transition-transform duration-150 [details[open]>summary>&]:rotate-90" aria-hidden="true" />
       <span className="min-w-0 break-words">
         {React.Children.count(children) > 0 ? children : i18nService.t('markdownDetailsSummary')}
       </span>
     </summary>
-  ),
-  hr: ({ node: _node, ...props }: any) => (
-    <hr className={`${spacing === 'compact' ? 'my-2' : 'my-5'} border-border`} {...props} />
-  ),
-  a: ({ node: _node, href, className: _className, children, ...props }: any) => {
-    if (typeof href === 'string' && href.startsWith('#artifact-')) {
-      return null;
-    }
+  );
+};
 
-    const hrefValue = typeof href === 'string' ? href.trim() : '';
-    const isInternalLink = !!hrefValue && isInternalHref(hrefValue);
-    const isExternalLink = !!hrefValue && isExternalHref(hrefValue);
-    const linkText = Array.isArray(children) ? children.join('') : String(children ?? '');
-    const resolvedPath = hrefValue && !isInternalLink && !isExternalLink && resolveLocalFilePath
-      ? resolveLocalFilePath(hrefValue, linkText)
-      : null;
-    const isLocalFilePath = !!hrefValue && !isInternalLink && !isExternalLink && (resolvedPath || isLikelyLocalFilePath(hrefValue));
+const MarkdownHr: React.FC<any> = ({ node: _node, ...props }) => {
+  const { spacing } = useContext(MarkdownRenderContext);
+  return <hr className={`${spacing === 'compact' ? 'my-2' : 'my-5'} border-border`} {...props} />;
+};
 
-    if (isInternalLink) {
-      return (
-        <span
-          className="inline-flex max-w-full items-center rounded-md bg-surface-raised px-1.5 py-0.5 text-[0.9em] font-medium leading-normal text-foreground ring-1 ring-border/60 align-baseline"
-          title={hrefValue}
-        >
-          <span className="min-w-0 truncate">{children}</span>
-        </span>
-      );
-    }
+const MarkdownLink: React.FC<any> = ({ node: _node, href, className: _className, children, ...props }) => {
+  const { resolveLocalFilePath } = useContext(MarkdownRenderContext);
+  if (typeof href === 'string' && href.startsWith('#artifact-')) {
+    return null;
+  }
 
-    if (isLocalFilePath) {
-      const filePath = normalizeMarkdownLocalFilePath(resolvedPath ?? hrefValue);
+  const hrefValue = typeof href === 'string' ? href.trim() : '';
+  const isInternalLink = !!hrefValue && isInternalHref(hrefValue);
+  const isExternalLink = !!hrefValue && isExternalHref(hrefValue);
+  const linkText = Array.isArray(children) ? children.join('') : String(children ?? '');
+  const resolvedPath = hrefValue && !isInternalLink && !isExternalLink && resolveLocalFilePath
+    ? resolveLocalFilePath(hrefValue, linkText)
+    : null;
+  const isLocalFilePath = !!hrefValue && !isInternalLink && !isExternalLink && (resolvedPath || isLikelyLocalFilePath(hrefValue));
 
-      return (
-        <LocalFileLink
-          filePath={filePath}
-          isDirectory={looksLikeDirectory(filePath)}
-          linkText={linkText}
-          resolveLocalFilePath={resolveLocalFilePath}
-          anchorProps={props}
-        >
-          {children}
-        </LocalFileLink>
-      );
-    }
+  if (isInternalLink) {
+    return (
+      <span
+        className="inline-flex max-w-full items-center rounded-md bg-surface-raised px-1.5 py-0.5 text-[0.9em] font-medium leading-normal text-foreground ring-1 ring-border/60 align-baseline"
+        title={hrefValue}
+      >
+        <span className="min-w-0 truncate">{children}</span>
+      </span>
+    );
+  }
 
-    if (isExternalLink) {
-      return (
-        <ExternalLink href={hrefValue} anchorProps={props}>
-          {children}
-        </ExternalLink>
-      );
-    }
+  if (isLocalFilePath) {
+    const filePath = normalizeMarkdownLocalFilePath(resolvedPath ?? hrefValue);
 
     return (
-      <a
-        href={hrefValue}
-        target="_blank"
-        rel="noopener noreferrer"
-        className={LINK_CLASS_NAME}
-        {...props}
+      <LocalFileLink
+        filePath={filePath}
+        isDirectory={looksLikeDirectory(filePath)}
+        linkText={linkText}
+        resolveLocalFilePath={resolveLocalFilePath}
+        anchorProps={props}
       >
         {children}
-      </a>
+      </LocalFileLink>
     );
-  },
+  }
+
+  if (isExternalLink) {
+    return (
+      <ExternalLink href={hrefValue} anchorProps={props}>
+        {children}
+      </ExternalLink>
+    );
+  }
+
+  return (
+    <a
+      href={hrefValue}
+      target="_blank"
+      rel="noopener noreferrer"
+      className={LINK_CLASS_NAME}
+      {...props}
+    >
+      {children}
+    </a>
+  );
+};
+
+// Keep component identities fixed at module scope so prop updates (e.g.
+// streaming callbacks or spacing changes) reconcile Markdown subtrees in place
+// instead of unmounting stateful blocks like CodeBlock/CodeMirror.
+export const MARKDOWN_COMPONENTS: NonNullable<React.ComponentProps<typeof ReactMarkdown>['components']> = {
+  p: MarkdownParagraph,
+  strong: MarkdownStrong,
+  h1: MarkdownHeading1,
+  h2: MarkdownHeading2,
+  h3: MarkdownHeading3,
+  h4: MarkdownHeading4,
+  ul: MarkdownUnorderedList,
+  ol: MarkdownOrderedList,
+  li: MarkdownListItem,
+  blockquote: MarkdownBlockquote,
+  pre: MarkdownPre,
+  code: MarkdownCode,
+  table: MarkdownTable,
+  thead: MarkdownThead,
+  tbody: MarkdownTbody,
+  tr: MarkdownTr,
+  th: MarkdownTh,
+  td: MarkdownTd,
+  img: MarkdownImage,
+  details: MarkdownDetails,
+  summary: MarkdownSummary,
+  hr: MarkdownHr,
+  a: MarkdownLink,
+};
+
+const MARKDOWN_REMARK_PLUGINS: NonNullable<React.ComponentProps<typeof ReactMarkdown>['remarkPlugins']> = [
+  [remarkGfm, { singleTilde: false }],
+  remarkMath,
+  remarkPandocInlineMath,
+  remarkDetailsBlocks,
+  remarkMarkdownLayout,
+];
+
+// Used only on an actively streaming tail block that contains an unclosed
+// display-math delimiter so partial LaTeX never flashes KaTeX error text.
+const MARKDOWN_REMARK_PLUGINS_NO_MATH: NonNullable<React.ComponentProps<typeof ReactMarkdown>['remarkPlugins']> = [
+  [remarkGfm, { singleTilde: false }],
+  remarkDetailsBlocks,
+  remarkMarkdownLayout,
+];
+
+const MARKDOWN_REHYPE_PLUGINS: NonNullable<React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']> = [
+  rehypeKatex,
+];
+
+const EMPTY_REHYPE_PLUGINS: NonNullable<React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']> = [];
+
+const normalizeMarkdownContent = (content: string): string => {
+  if (!content.includes('file://') && !content.includes('\\(')
+    && !content.includes('\\[') && !content.includes('$$')) {
+    return content;
+  }
+  return transformMarkdownTextSegments(content, segment =>
+    normalizeDisplayMath(convertSegmentLatexDelimiters(encodeFileUrlsInMarkdown(segment))));
+};
+
+interface MemoMarkdownBlockProps {
+  content: string;
+  referenceDefinitions: string;
+  isStreamingBlock: boolean;
+  deferMath: boolean;
+}
+
+const MemoMarkdownBlock = memo<MemoMarkdownBlockProps>(({
+  content,
+  referenceDefinitions,
+  isStreamingBlock,
+  deferMath,
+}) => {
+  const normalizedContent = useMemo(() => {
+    const normalized = normalizeMarkdownContent(content);
+    if (referenceDefinitions && normalized.includes('[')) {
+      return `${normalized}\n\n${referenceDefinitions}`;
+    }
+    return normalized;
+  }, [content, referenceDefinitions]);
+
+  const element = (
+    <ReactMarkdown
+      remarkPlugins={deferMath ? MARKDOWN_REMARK_PLUGINS_NO_MATH : MARKDOWN_REMARK_PLUGINS}
+      rehypePlugins={deferMath ? EMPTY_REHYPE_PLUGINS : MARKDOWN_REHYPE_PLUGINS}
+      urlTransform={safeUrlTransform}
+      components={MARKDOWN_COMPONENTS}
+    >
+      {normalizedContent}
+    </ReactMarkdown>
+  );
+
+  if (isStreamingBlock) {
+    return (
+      <MarkdownBlockStreamingContext.Provider value={true}>
+        {element}
+      </MarkdownBlockStreamingContext.Provider>
+    );
+  }
+  return element;
 });
+MemoMarkdownBlock.displayName = 'MemoMarkdownBlock';
 
 interface MarkdownContentProps {
   content: string;
@@ -783,89 +951,131 @@ interface MarkdownContentProps {
   resolveLocalFilePath?: (href: string, text: string) => string | null;
   enableLargePreview?: boolean;
   forceExpanded?: boolean;
+  isStreaming?: boolean;
   onImageClick?: (image: { src: string; alt?: string | null }, element?: HTMLImageElement) => void;
 }
 
-const MarkdownContent: React.FC<MarkdownContentProps> = ({
+const MarkdownContentImpl: React.FC<MarkdownContentProps> = ({
   content,
   className = '',
   spacing = 'normal',
   resolveLocalFilePath,
   enableLargePreview = true,
   forceExpanded = false,
+  isStreaming = false,
   onImageClick,
 }) => {
+  const [visibleBlockCount, setVisibleBlockCount] = useState(LARGE_MARKDOWN_INITIAL_BLOCKS);
   const [isExpanded, setIsExpanded] = useState(false);
-  const canUseLargePreview = enableLargePreview && shouldUseLargeMarkdownPreview(content);
-  const useLargePreview = canUseLargePreview && !isExpanded && !forceExpanded;
-  const components = useMemo(
-    () => createMarkdownComponents(resolveLocalFilePath, onImageClick, spacing),
-    [resolveLocalFilePath, onImageClick, spacing]
+  const splitterRef = useRef<IncrementalMarkdownBlockSplitter | null>(null);
+
+  const renderContext = useMemo<MarkdownRenderContextValue>(
+    () => ({ spacing, resolveLocalFilePath, onImageClick }),
+    [spacing, resolveLocalFilePath, onImageClick],
   );
   const markdownTextClassName = spacing === 'compact' ? 'text-markdown-body-compact' : 'text-markdown-body';
-  const normalizedContent = useMemo(() => {
-    if (useLargePreview) {
-      return '';
-    }
-    if (!content.includes('file://') && !content.includes('\\(')
-      && !content.includes('\\[') && !content.includes('$$')) return content;
-    return transformMarkdownTextSegments(content, segment =>
-      normalizeDisplayMath(convertSegmentLatexDelimiters(encodeFileUrlsInMarkdown(segment))));
-  }, [content, useLargePreview]);
 
-  if (useLargePreview) {
-    return (
-      <div className={`markdown-content min-w-0 max-w-full ${markdownTextClassName} ${className}`}>
-        <div className="rounded-lg border border-border bg-surface-raised/60">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2 text-xs text-muted">
-            <span>
-              {i18nService.t('markdownLargePreviewNotice')} ({formatContentSize(content.length)})
-            </span>
-            <button
-              type="button"
-              className="text-primary hover:text-primary-hover"
-              onClick={() => setIsExpanded(true)}
-            >
-              {i18nService.t('expand')}
-            </button>
-          </div>
-          <pre className="max-h-[420px] overflow-auto whitespace-pre-wrap break-words p-3 text-code text-foreground">
-            {getLargeMarkdownPreview(content)}
-          </pre>
-        </div>
-      </div>
-    );
-  }
+  const rawBlocks = useMemo(() => {
+    if (!content) {
+      splitterRef.current?.reset();
+      return [];
+    }
+    if (!splitterRef.current) {
+      splitterRef.current = new IncrementalMarkdownBlockSplitter();
+    }
+    return splitterRef.current.update(content);
+  }, [content]);
+
+  const metadata = useMemo(() => scanMarkdownDocumentMetadata(content), [content]);
+
+  const blocks = useMemo(() => {
+    if (!enableLargePreview || isStreaming || !shouldUseProgressiveMarkdown(content, rawBlocks)) {
+      return rawBlocks;
+    }
+    return splitOversizedPlainBlocks(rawBlocks);
+  }, [content, enableLargePreview, isStreaming, rawBlocks]);
+
+  const canUseProgressive = (
+    enableLargePreview
+    && !isStreaming
+    && !metadata.hasFootnotes
+    && shouldUseProgressiveMarkdown(content, blocks)
+    && blocks.length > LARGE_MARKDOWN_INITIAL_BLOCKS
+  );
+  const isProgressiveTruncated = canUseProgressive && !isExpanded && !forceExpanded && visibleBlockCount < blocks.length;
+
+  useEffect(() => {
+    if (!canUseProgressive) {
+      setVisibleBlockCount(LARGE_MARKDOWN_INITIAL_BLOCKS);
+      setIsExpanded(false);
+    }
+  }, [canUseProgressive]);
+
+  const visibleBlocks = isProgressiveTruncated
+    ? blocks.slice(0, visibleBlockCount)
+    : blocks;
+  const lastVisibleIndex = visibleBlocks.length - 1;
 
   return (
     <div className={`markdown-content min-w-0 max-w-full whitespace-normal ${markdownTextClassName} ${className}`}>
-      {canUseLargePreview && isExpanded && (
-        <div className="mb-2 flex justify-end">
-          <button
-            type="button"
-            className="text-xs text-primary hover:text-primary-hover"
-            onClick={() => setIsExpanded(false)}
-          >
-            {i18nService.t('collapse')}
-          </button>
+      <MarkdownRenderContext.Provider value={renderContext}>
+        {metadata.hasFootnotes ? (
+          <MemoMarkdownBlock
+            content={content}
+            referenceDefinitions=""
+            isStreamingBlock={isStreaming}
+            deferMath={isStreaming && hasUnclosedDisplayMath(content)}
+          />
+        ) : (
+          visibleBlocks.map((block, index) => {
+            const isStreamingTail = isStreaming && index === lastVisibleIndex;
+            return (
+              <MemoMarkdownBlock
+                key={block.key}
+                content={block.content}
+                referenceDefinitions={metadata.referenceDefinitions}
+                isStreamingBlock={isStreamingTail}
+                deferMath={isStreamingTail && hasUnclosedDisplayMath(block.content)}
+              />
+            );
+          })
+        )}
+      </MarkdownRenderContext.Provider>
+      {isProgressiveTruncated && (
+        <div
+          className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-surface-raised/50 px-3.5 py-2.5 text-xs text-muted"
+          data-cowork-search-exclude="true"
+          data-copy-exclude="true"
+        >
+          <span>
+            {i18nService.t('markdownProgressiveNotice')
+              .replace('{shown}', String(visibleBlocks.length))
+              .replace('{total}', String(blocks.length))
+              .replace('{size}', formatContentSize(content.length))}
+          </span>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              className="font-medium text-primary transition-colors hover:text-primary-hover"
+              onClick={() => setVisibleBlockCount(count => count + LARGE_MARKDOWN_LOAD_MORE_STEP)}
+            >
+              {i18nService.t('markdownLoadMore')}
+            </button>
+            <button
+              type="button"
+              className="font-medium text-secondary transition-colors hover:text-foreground"
+              onClick={() => setIsExpanded(true)}
+            >
+              {i18nService.t('markdownShowAll')}
+            </button>
+          </div>
         </div>
       )}
-      <ReactMarkdown
-        remarkPlugins={[
-          [remarkGfm, { singleTilde: false }],
-          remarkMath,
-          remarkPandocInlineMath,
-          remarkDetailsBlocks,
-          remarkMarkdownLayout,
-        ]}
-        rehypePlugins={[rehypeKatex]}
-        urlTransform={safeUrlTransform}
-        components={components}
-      >
-        {normalizedContent}
-      </ReactMarkdown>
     </div>
   );
 };
+
+const MarkdownContent = memo(MarkdownContentImpl);
+MarkdownContent.displayName = 'MarkdownContent';
 
 export default MarkdownContent;

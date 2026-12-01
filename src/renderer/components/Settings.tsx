@@ -5312,6 +5312,7 @@ const Settings: React.FC<SettingsProps> = ({
             </div>
             <button
               onClick={guardedClose}
+              aria-label={i18nService.t('close')}
               className="text-secondary hover:text-foreground p-1.5 hover:bg-surface-raised rounded-lg transition-colors"
             >
               <XMarkIcon className="h-5 w-5" />

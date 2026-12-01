@@ -14,6 +14,10 @@ import React, {
 } from 'react';
 import { useSelector } from 'react-redux';
 
+import {
+  AttachmentIntakeErrorCode,
+  AttachmentIntakeSource,
+} from '../../../shared/attachments/constants';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import {
   type CoworkSideChat,
@@ -21,6 +25,14 @@ import {
   type CoworkSideChatPermissionResult,
   CoworkSideChatStatus,
 } from '../../../shared/cowork/sideChat';
+import {
+  type AttachmentIntakeError,
+  formatAttachmentIntakeError,
+  intakeIncomingFiles,
+  intakeNativePaths,
+  openAttachmentPermissionSettings,
+  pickAccessibleAttachmentFiles,
+} from '../../services/attachmentIntake';
 import { i18nService } from '../../services/i18n';
 import type { RootState } from '../../store';
 import { AsrQuotaStatus, getLocalAsrQuotaDayKey } from '../../store/slices/asrQuotaSlice';
@@ -39,7 +51,7 @@ import {
   useAgentSelectedModel,
 } from '../cowork/agentModelSelection';
 import AttachmentCard from '../cowork/AttachmentCard';
-import { isImagePath } from '../cowork/attachmentPaths';
+import AttachmentPermissionBanner from '../cowork/AttachmentPermissionBanner';
 import {
   getClipboardAttachmentFiles,
   getCopiedMessageImageFiles,
@@ -87,23 +99,9 @@ export interface SideChatPanelContentProps {
 const NEAR_BOTTOM_THRESHOLD_PX = 80;
 const COMPOSER_MAX_HEIGHT_PX = 128;
 
-const getFileNameFromPath = (filePath: string): string => {
-  const parts = filePath.split(/[/\\]/);
-  return parts[parts.length - 1] || filePath;
+const showSideChatToast = (message: string): void => {
+  window.dispatchEvent(new CustomEvent('app:showToast', { detail: message }));
 };
-
-const readFileAsDataUrlFromBrowser = (file: File): Promise<string> => new Promise((resolve, reject) => {
-  const reader = new FileReader();
-  reader.onload = () => {
-    if (typeof reader.result === 'string') {
-      resolve(reader.result);
-    } else {
-      reject(new Error('Failed to read file as data URL'));
-    }
-  };
-  reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'));
-  reader.readAsDataURL(file);
-});
 
 const SideChatInlineApprovalCard: React.FC<{
   request: CoworkSideChatPermissionRequest;
@@ -228,6 +226,7 @@ const SideChatPanelContent: React.FC<SideChatPanelContentProps> = ({
 
   const [isAddingFile, setIsAddingFile] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [attachmentPermissionError, setAttachmentPermissionError] = useState<AttachmentIntakeError | null>(null);
   const dragDepthRef = useRef(0);
 
   const availableModels = useSelector((state: RootState) => state.model.availableModels);
@@ -364,6 +363,54 @@ const SideChatPanelContent: React.FC<SideChatPanelContentProps> = ({
     isNearBottomRef.current = distance <= NEAR_BOTTOM_THRESHOLD_PX;
   }, []);
 
+  const surfaceSideChatIntakeErrors = useCallback((errors: readonly AttachmentIntakeError[]) => {
+    for (const err of errors) {
+      if (err.code === AttachmentIntakeErrorCode.PermissionDenied) {
+        setAttachmentPermissionError(err);
+      } else {
+        showSideChatToast(formatAttachmentIntakeError(err, key => i18nService.t(key)));
+      }
+    }
+  }, []);
+
+  const handleOpenAttachmentPermissionSettings = useCallback(() => {
+    if (!attachmentPermissionError) return;
+    void openAttachmentPermissionSettings(attachmentPermissionError).then((opened) => {
+      if (!opened) {
+        showSideChatToast(formatAttachmentIntakeError(attachmentPermissionError, key => i18nService.t(key)));
+      }
+    });
+  }, [attachmentPermissionError]);
+
+  const handlePickAccessibleAttachment = useCallback(async () => {
+    if (!attachmentPermissionError || isRunning || voiceInputLocksEditing || !sideChat) return;
+    const picked = await pickAccessibleAttachmentFiles({
+      defaultPath: attachmentPermissionError.path,
+      fileName: attachmentPermissionError.fileName,
+      sessionId: parentSession?.id,
+      workspaceDir: parentSession?.cwd,
+    });
+    if (picked.canceled) return;
+    if (picked.attachments.length > 0) {
+      setAttachmentPermissionError(null);
+      for (const attachment of picked.attachments) {
+        onAddAttachment(attachment);
+      }
+    }
+    if (picked.errors.length > 0) {
+      surfaceSideChatIntakeErrors(picked.errors);
+    }
+  }, [
+    attachmentPermissionError,
+    isRunning,
+    onAddAttachment,
+    parentSession?.cwd,
+    parentSession?.id,
+    sideChat,
+    surfaceSideChatIntakeErrors,
+    voiceInputLocksEditing,
+  ]);
+
   const handleSelectFiles = useCallback(async () => {
     if (isAddingFile || isRunning || voiceInputLocksEditing || !sideChat) return;
     setIsAddingFile(true);
@@ -372,114 +419,76 @@ const SideChatPanelContent: React.FC<SideChatPanelContentProps> = ({
         title: i18nService.t('coworkAddFile'),
       });
       if (!result.success || result.paths.length === 0) return;
-      for (const filePath of result.paths) {
-        const name = getFileNameFromPath(filePath);
-        if (isImagePath(filePath) && modelSupportsImage) {
-          try {
-            const readResult = await window.electron.dialog.readFileAsDataUrl(filePath);
-            if (readResult.success && readResult.dataUrl) {
-              onAddAttachment({
-                path: filePath,
-                name,
-                isImage: true,
-                dataUrl: readResult.dataUrl,
-              });
-              continue;
-            }
-          } catch (error) {
-            console.warn('[SideChatPanelContent] failed to read selected image as data URL:', error);
-          }
-        }
-        onAddAttachment({ path: filePath, name });
+      const intake = await intakeNativePaths({
+        paths: result.paths,
+        sessionId: parentSession?.id,
+        workspaceDir: parentSession?.cwd,
+      });
+      if (intake.attachments.length > 0) {
+        setAttachmentPermissionError(null);
       }
+      for (const attachment of intake.attachments) {
+        onAddAttachment(attachment);
+      }
+      surfaceSideChatIntakeErrors(intake.errors);
     } catch (error) {
       console.error('[SideChatPanelContent] failed to select files:', error);
     } finally {
       setIsAddingFile(false);
     }
-  }, [isAddingFile, isRunning, modelSupportsImage, onAddAttachment, sideChat, voiceInputLocksEditing]);
+  }, [
+    isAddingFile,
+    isRunning,
+    onAddAttachment,
+    parentSession?.cwd,
+    parentSession?.id,
+    sideChat,
+    surfaceSideChatIntakeErrors,
+    voiceInputLocksEditing,
+  ]);
 
-  const handleIncomingFiles = useCallback(async (fileList: FileList | File[]) => {
+  const handleIncomingFiles = useCallback(async (
+    fileList: FileList | File[],
+    source: AttachmentIntakeSource = AttachmentIntakeSource.Unknown,
+  ) => {
     if (isRunning || voiceInputLocksEditing || !sideChat) return;
     const files = Array.from(fileList ?? []);
     if (files.length === 0) return;
 
-    for (const file of files) {
-      const nativePath = window.electron.dialog.getPathForFile?.(file)
-        || (file as File & { path?: string }).path
-        || null;
-      const isImage = file.type.startsWith('image/') || isImagePath(file.name);
-
-      if (nativePath && nativePath.trim()) {
-        const trimmedPath = nativePath.trim();
-        const name = getFileNameFromPath(trimmedPath);
-        let isDirectory = false;
-        try {
-          const stat = await window.electron.dialog.statFile(trimmedPath);
-          isDirectory = Boolean(stat.success && stat.isDirectory);
-        } catch {
-          // Ignore stat failures and treat as file.
-        }
-        if (isImage && !isDirectory && modelSupportsImage) {
-          try {
-            const readResult = await window.electron.dialog.readFileAsDataUrl(trimmedPath);
-            if (readResult.success && readResult.dataUrl) {
-              onAddAttachment({ path: trimmedPath, name, isImage: true, dataUrl: readResult.dataUrl });
-              continue;
-            }
-          } catch {
-            // Fall back to regular file path attachment.
-          }
-        }
-        onAddAttachment({ path: trimmedPath, name, isDirectory });
-        continue;
-      }
-
-      if (isImage) {
-        try {
-          const dataUrl = await readFileAsDataUrlFromBrowser(file);
-          const commaIdx = dataUrl.indexOf(',');
-          const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
-          const fileName = file.name || `pasted-image-${Date.now()}.png`;
-          const saved = await window.electron.dialog.saveInlineFile({
-            dataBase64: base64,
-            fileName,
-            mimeType: file.type || 'image/png',
-            cwd: parentSession?.cwd,
-          });
-          if (saved.success && saved.path) {
-            onAddAttachment({
-              path: saved.path,
-              name: getFileNameFromPath(saved.path),
-              isImage: modelSupportsImage,
-              ...(modelSupportsImage ? { dataUrl } : {}),
-            });
-          } else if (modelSupportsImage) {
-            onAddAttachment({
-              path: `inline:${fileName}:${Date.now()}`,
-              name: fileName,
-              isImage: true,
-              dataUrl,
-            });
-          }
-        } catch (error) {
-          console.warn('[SideChatPanelContent] failed to process dropped/pasted image:', error);
-        }
-      }
+    const intake = await intakeIncomingFiles({
+      files,
+      source,
+      sessionId: parentSession?.id,
+      workspaceDir: parentSession?.cwd,
+    });
+    if (intake.attachments.length > 0) {
+      setAttachmentPermissionError(null);
     }
-  }, [isRunning, modelSupportsImage, onAddAttachment, parentSession?.cwd, sideChat, voiceInputLocksEditing]);
+    for (const attachment of intake.attachments) {
+      onAddAttachment(attachment);
+    }
+    surfaceSideChatIntakeErrors(intake.errors);
+  }, [
+    isRunning,
+    onAddAttachment,
+    parentSession?.cwd,
+    parentSession?.id,
+    sideChat,
+    surfaceSideChatIntakeErrors,
+    voiceInputLocksEditing,
+  ]);
 
   const handlePaste = useCallback((event: React.ClipboardEvent<HTMLTextAreaElement>) => {
     if (isRunning || voiceInputLocksEditing) return;
     const files = getClipboardAttachmentFiles(event.clipboardData);
     if (files.length > 0) {
       event.preventDefault();
-      void handleIncomingFiles(files);
+      void handleIncomingFiles(files, AttachmentIntakeSource.Paste);
       return;
     }
     const copiedImages = getCopiedMessageImageFiles(event.clipboardData);
     if (copiedImages.length > 0) {
-      void handleIncomingFiles(copiedImages);
+      void handleIncomingFiles(copiedImages, AttachmentIntakeSource.Paste);
     }
   }, [handleIncomingFiles, isRunning, voiceInputLocksEditing]);
 
@@ -649,7 +658,7 @@ const SideChatPanelContent: React.FC<SideChatPanelContentProps> = ({
             event.stopPropagation();
             dragDepthRef.current = 0;
             setIsDraggingFiles(false);
-            void handleIncomingFiles(event.dataTransfer.files);
+            void handleIncomingFiles(event.dataTransfer.files, AttachmentIntakeSource.Drop);
             inputRef.current?.focus();
           }}
           className={`rounded-2xl border bg-surface shadow-card transition-colors ${
@@ -658,6 +667,16 @@ const SideChatPanelContent: React.FC<SideChatPanelContentProps> = ({
               : 'border-border'
           }`}
         >
+          {attachmentPermissionError && (
+            <div className="px-3 pt-2.5">
+              <AttachmentPermissionBanner
+                error={attachmentPermissionError}
+                onOpenSettings={handleOpenAttachmentPermissionSettings}
+                onPickViaDialog={() => { void handlePickAccessibleAttachment(); }}
+                onDismiss={() => setAttachmentPermissionError(null)}
+              />
+            </div>
+          )}
           {(hasSelectedSnippets || hasAttachments) && (
             <div className="flex flex-col gap-2 px-3 pt-2.5">
               {hasSelectedSnippets && (

@@ -1,7 +1,11 @@
+import type {
+  DshFileAttachmentRef,
+  DshImageAttachmentRef,
+} from '../attachments/types';
+
 export const COWORK_IMAGE_ATTACHMENT_MAX_BYTES = 30 * 1000 * 1000;
 /**
- * OpenClaw's gateway rejects any single chat image above this (media-core `MAX_IMAGE_BYTES`),
- * regardless of `agents.defaults.mediaMaxMb`. Larger images are re-encoded before sending.
+ * Legacy per-image threshold retained for backward-compatible inline fallback paths.
  */
 export const COWORK_IMAGE_ATTACHMENT_MODEL_MAX_BYTES = 6 * 1024 * 1024;
 export const COWORK_IMAGE_ATTACHMENT_PREVIEW_FALLBACK_MAX_BYTES = 512 * 1024;
@@ -182,6 +186,10 @@ export type CoworkImageAttachmentPreview = {
   originalSizeBytes: number;
   localPath?: string;
   retainedOriginalPath?: string;
+  /** Durable DSH attachment reference in `DSH_HOME/attachments/v1/` when hosted by DSH. */
+  dshAttachmentRef?: DshImageAttachmentRef;
+  /** Durable DSH verbatim file reference when an image was uploaded as a file (e.g. text-only model). */
+  dshFileAttachmentRef?: DshFileAttachmentRef;
   isPreview: true;
   role?: CoworkImageAttachmentRole;
 };

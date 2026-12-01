@@ -38,6 +38,7 @@ import {
   getModelReconnectMessageLabel,
   getShellCommandDescription,
   getStreamingTextSignature,
+  getThinkingFirstLineSummary,
   getThinkingPhaseLabels,
   getToolDisplayName,
   getToolInputSummary,
@@ -59,6 +60,7 @@ import {
   isTransientActivityItem,
   parseActivityPlan,
   resolveTurnModelMetadata,
+  shouldFoldActivityGroup,
   STRUCTURED_TEXT_FORMAT_MAX_CHARS,
   TOOL_RESULT_COLLAPSED_FULL_DISPLAY_MAX_CHARS,
   turnHasSelfIndicatingActivity,
@@ -655,6 +657,39 @@ test('activity summary counts steps', () => {
   expect(getActivityGroupSummary(items).stepCount).toBe(4);
 });
 
+test('settled activity runs fold only when they contain multiple tool steps', () => {
+  expect(shouldFoldActivityGroup([activityThinkingItem('think-1')])).toBe(false);
+  expect(shouldFoldActivityGroup([activityThinkingItem('think-1'), activityThinkingItem('think-2')])).toBe(false);
+  expect(shouldFoldActivityGroup([activityToolItem('tool-1', 'read')])).toBe(false);
+  expect(shouldFoldActivityGroup([
+    activityThinkingItem('think-1'),
+    activityToolItem('tool-1', 'read'),
+  ])).toBe(false);
+  expect(shouldFoldActivityGroup([
+    activityThinkingItem('think-1'),
+    activityToolItem('tool-1', 'read'),
+    activityThinkingItem('think-2'),
+  ])).toBe(false);
+  expect(shouldFoldActivityGroup([
+    activityToolItem('tool-1', 'exec'),
+    activityToolItem('tool-2', 'exec'),
+  ])).toBe(true);
+  expect(shouldFoldActivityGroup([
+    activityThinkingItem('think-1'),
+    activityToolItem('tool-1', 'exec'),
+    activityToolItem('poll-1', 'process', { result: 1 }, { action: 'poll', sessionId: 's' }),
+  ])).toBe(true);
+});
+
+test('thinking first-line summary strips signatures, bold markers, and heading prefixes', () => {
+  expect(getThinkingFirstLineSummary('\n\n**Inspect runtime**\nSecond line')).toBe('Inspect runtime');
+  expect(getThinkingFirstLineSummary('### Step 1: check config\nMore details')).toBe('Step 1: check config');
+  expect(getThinkingFirstLineSummary('<signature>abc123</signature>\nCheck DSH env\nLine 2')).toBe('Check DSH env');
+  expect(getThinkingFirstLineSummary('<signature>unclosed')).toBeNull();
+  expect(getThinkingFirstLineSummary('   \n\t  ')).toBeNull();
+  expect(getThinkingFirstLineSummary('x'.repeat(200))).toHaveLength(160);
+});
+
 test('activity header label summarizes commands, reads, and edits in natural language', () => {
   expect(getActivityGroupHeaderLabel([
     activityThinkingItem('think-1'),
@@ -1094,8 +1129,8 @@ test('a file step whose tool never started is an abandoned placeholder', () => {
 
 const windowEntry = (index: number, item: ConsolidatedItem) => ({ index, item });
 
-test('thoughts, waits on command output, and plan updates are transient; real work is not', () => {
-  expect(isTransientActivityItem(activityThinkingItem('think-1'))).toBe(true);
+test('waits on command output and plan updates are transient; thoughts and real work are not', () => {
+  expect(isTransientActivityItem(activityThinkingItem('think-1'))).toBe(false);
   expect(isTransientActivityItem(activityToolItem('p-1', 'process', undefined, { action: 'poll', sessionId: 'vivid-lobster' }))).toBe(true);
   expect(isTransientActivityItem(activityToolItem('p-2', 'process', undefined, { action: 'log', sessionId: 'vivid-lobster' }))).toBe(true);
   expect(isTransientActivityItem(activityToolItem('p-3', 'process', undefined, { action: 'kill', sessionId: 'vivid-lobster' }))).toBe(false);
@@ -1105,7 +1140,7 @@ test('thoughts, waits on command output, and plan updates are transient; real wo
   expect(isTransientActivityItem(activityTextItem('text-1'))).toBe(false);
 });
 
-test('a live run keeps its latest five steps and counts the older ones', () => {
+test('a live run keeps its latest five steps along with their thoughts and counts the older work steps', () => {
   const entries = [
     windowEntry(0, activityThinkingItem('think-0')),
     windowEntry(1, activityToolItem('read-1', 'read', { result: 1 })),
@@ -1121,12 +1156,12 @@ test('a live run keeps its latest five steps and counts the older ones', () => {
   ];
   const liveWindow = getLiveActivityWindow(entries);
   expect(liveWindow.earlierStepCount).toBe(2);
-  expect(liveWindow.earlier.map((entry) => entry.index)).toEqual([0, 1, 2, 3]);
-  // The finished thought and output check inside the window drop out.
-  expect(liveWindow.recent.map((entry) => entry.index)).toEqual([4, 6, 8, 9, 10]);
+  expect(liveWindow.earlier.map((entry) => entry.index)).toEqual([0, 1, 2]);
+  // Settled output checks drop out, while thoughts leading into and inside the window stay visible.
+  expect(liveWindow.recent.map((entry) => entry.index)).toEqual([3, 4, 6, 7, 8, 9, 10]);
 });
 
-test('a live run keeps its tail on screen even when the tail is a thought', () => {
+test('a live run keeps both earlier settled thoughts and the tail thought in a short run', () => {
   const entries = [
     windowEntry(0, activityThinkingItem('think-0')),
     windowEntry(1, activityToolItem('exec-1', 'exec', { result: 1 })),
@@ -1135,7 +1170,7 @@ test('a live run keeps its tail on screen even when the tail is a thought', () =
   const liveWindow = getLiveActivityWindow(entries);
   expect(liveWindow.earlierStepCount).toBe(0);
   expect(liveWindow.earlier).toEqual([]);
-  expect(liveWindow.recent.map((entry) => entry.index)).toEqual([1, 2]);
+  expect(liveWindow.recent.map((entry) => entry.index)).toEqual([0, 1, 2]);
 });
 
 test('a short live run folds nothing', () => {

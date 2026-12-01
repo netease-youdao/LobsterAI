@@ -10,6 +10,7 @@ const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const { once } = require('node:events');
 const { setTimeout: delay } = require('node:timers/promises');
 const { removeTree } = require('./dsh-remove-tree.cjs');
+const { verifySessionImages } = require('./verify-dsh-session-images.cjs');
 
 const LOG_TAG = '[e2e-dsh]';
 const rootDir = path.resolve(__dirname, '..');
@@ -251,6 +252,10 @@ async function main() {
       assert(Array.isArray((await client.getModelCatalog()).groups));
       await host.syncSkillsPolicy({ skillsDir, enabledIds: null });
       await host.bindSessionContext({ sessionId: created.sessionId, coworkSessionId: name, agentId: 'main' });
+      if (name === 'first') {
+        await verifySessionImages(host, created.sessionId);
+        log('Image receipts and text/vision history verified across five turns.');
+      }
     }
     assert.notEqual(hosts[0].getStatus().pid, hosts[1].getStatus().pid);
     if (process.platform !== 'win32') {
