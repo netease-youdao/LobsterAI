@@ -1,11 +1,20 @@
+import { EventEmitter } from 'node:events';
+
 import Database from 'better-sqlite3';
 import { afterEach, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({ app: { getAppPath: () => '/mock' } }));
 
+import { DeliveryMode, PayloadKind, TaskStatus } from '../../scheduledTask/constants';
+import type { ScheduledTask } from '../../scheduledTask/types';
+import { DSH_SESSION_ID_PREFIX } from '../../shared/dshEngine/hostConstants';
 import type { RemoteOwner } from '../../shared/remote/constants';
 import type { RemoteSyncTargetIdentity } from '../../shared/remote/syncTarget';
 import { type CoworkSession, CoworkStore } from '../coworkStore';
+import type { CoworkStartOptions } from '../libs/agentEngine/types';
+import { DshRemoteTurnEvidence } from '../libs/dsh/dshRemoteTurnEvidence';
+import { executeDshScheduledTask } from '../libs/dsh/dshScheduledTurn';
+import type { DshTypertClient } from '../libs/dsh/dshTypertClient';
 import { automationSessionOptions, prepareAutomationTurn } from './automationOwnership';
 import { remotePublicationAllowed, RemotePublicationKind } from './remotePublicationOrigins';
 import { RemoteStore } from './remoteStore';
@@ -170,4 +179,70 @@ it('binds the DSH request before IM dispatch and rejects retries after a scope s
   expect(() => hooks.onAccepted('native-1', 'request-1')).not.toThrow();
   current = { ...owner, scopeKey: 'enterprise' };
   expect(() => hooks.beforeDispatch('native-1', 'request-1')).toThrow();
+});
+
+it.each([true, false])('checks the prior scheduled run before starting a fresh native session (confirmed=%s)', async confirmed => {
+  const f = fixture();
+  f.activate('test');
+  const source = 'cron:daily';
+  f.remote.bindSource(source, owner);
+  const sessionId = f.materialize(source);
+  const previous = prepareAutomationTurn(f.cowork, sessionId, source);
+  f.remote.beginRun(sessionId);
+  previous.localTurnEvidence!.beforeDispatch('native-old', 'request-old');
+  f.remote.updateRun(sessionId, 'reconciling');
+  const task = { id: 'daily', agentId: 'main', payload: { kind: PayloadKind.AgentTurn, message: 'Check' },
+    delivery: { mode: DeliveryMode.None } } as ScheduledTask;
+  const emitter = new EventEmitter();
+  const runtime = Object.assign(emitter, { stopSession: vi.fn(), startSession: vi.fn(async (_id: string, _prompt: string, options: CoworkStartOptions) => {
+    if (!f.remote.activeDecisionRun(sessionId)) f.remote.beginRun(sessionId);
+    options.localTurnEvidence!.beforeDispatch('native-new', options.requestId!);
+    options.localTurnEvidence!.onAccepted('native-new', options.requestId!);
+    emitter.emit('complete', sessionId);
+  }) });
+  const reconcile = vi.fn(async () => {
+    if (confirmed) f.remote.updateRun(sessionId, 'succeeded');
+    return confirmed;
+  });
+  const result = await executeDshScheduledTask({
+    hostManager: { isReady: () => true, start: vi.fn() }, runtimeAdapter: runtime, getDefaultCwd: () => '/tmp',
+    coworkStore: Object.assign(f.cowork, { prepareScheduledTaskSession: () => sessionId, getScheduledRunSummary: () => 'done' }),
+    reconcileSession: reconcile,
+  }, task, new AbortController().signal, 'request-new');
+  expect(reconcile).toHaveBeenCalledExactlyOnceWith(sessionId);
+  expect(runtime.startSession).toHaveBeenCalledTimes(confirmed ? 1 : 0);
+  if (confirmed) expect(result.summary).toBe('done');
+  else {
+    expect(result.error).toBeTruthy();
+    expect(f.remote.get(`gatewayRun:${sessionId}`)).toMatchObject({ sessionKey: 'native-old' });
+  }
+});
+
+it('recovers the original completed scheduled run after an older rerun replaced the native binding', async () => {
+  const f = fixture();
+  f.activate('test');
+  const taskId = 'daily';
+  const source = 'cron:daily';
+  f.remote.bindSource(source, owner);
+  const id = f.cowork.createSession('Daily', '/tmp', '', 'auto', [], 'main', '', {
+    ...automationSessionOptions(f.cowork, source), scheduledTaskId: taskId,
+  }).id;
+  const hooks = prepareAutomationTurn(f.cowork, id, source);
+  f.remote.beginRun(id);
+  hooks.localTurnEvidence!.beforeDispatch('old', 'request-old');
+  f.remote.updateRun(id, 'reconciling');
+  f.db.exec('CREATE TABLE lobster_scheduled_task_runs(id TEXT PRIMARY KEY, task_id TEXT, session_id TEXT, status TEXT)');
+  f.db.prepare('INSERT INTO lobster_scheduled_task_runs VALUES (?,?,?,?)').run('request-old', taskId, id, TaskStatus.Success);
+  const session = f.cowork.getSession(id)!;
+  session.claudeSessionId = DSH_SESSION_ID_PREFIX + 'replacement';
+  const callOps = vi.fn(async () => ({ accepted: true, status: 'succeeded', hasActiveRun: false }));
+  const apply = vi.fn();
+  const evidence = new DshRemoteTurnEvidence(() => f.cowork, () => ({ callOps }) as unknown as DshTypertClient, apply);
+  expect(await evidence.query(id, 'request-old', vi.fn())).toMatchObject({ sessionKey: 'old', status: 'succeeded' });
+  expect(evidence.binding(id)).toBeNull();
+  expect(apply).not.toHaveBeenCalled();
+  expect(callOps).toHaveBeenCalledExactlyOnceWith(expect.anything(), { sessionId: 'old', requestId: 'request-old' }, expect.anything());
+  f.db.prepare('UPDATE lobster_scheduled_task_runs SET task_id=?').run('other');
+  expect(await evidence.query(id, 'request-old', vi.fn())).toBeNull();
+  expect(callOps).toHaveBeenCalledOnce();
 });

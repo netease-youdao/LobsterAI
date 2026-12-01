@@ -277,3 +277,26 @@ test('keep normal job output unless this job belonged to the last user-aborted t
   expect(abandoned([registered, aborted, nextTurn])).toBe(false);
   expect(abandoned([registered, normal, nextTurn, aborted])).toBe(false);
 });
+
+test('a scheduled auto-approval policy notice preserves the exact request outcome', () => {
+  const policy = (seq: number, value: string) => row(seq, 'approval/policy', { policy: value });
+  const notice = { id: 'policy-notice', role: 'user', source: { kind: 'user-approval' },
+    content: [{ type: 'text', text: 'The user changed the approval policy from "ask the user for approval" to "never ask the user for approval".' }] };
+  const step = (seq: number, inserted: object[], removedCount = 0) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted });
+  const events = [policy(0, 'ask'), policy(1, 'never'), step(2, [notice]), inbox(3, [input('scheduled')]),
+    start(4, 1), step(5, [], 1), inbox(6, [], 1), row(7, 'user/message', notice),
+    row(8, 'user/message', input('scheduled')), row(9, 'assistant/message', { content: 'done' })];
+  expect(inspectRemoteTurn([...events, end(10, 1)], 0, 'scheduled', -1)).toMatchObject({
+    status: 'succeeded', accepted: true, records: [events[9]], hasActiveRun: false,
+  });
+  expect(inspectRemoteTurn(events, 0, 'scheduled')).toMatchObject({ canCancel: false });
+  for (const untrusted of [
+    events.slice(1),
+    [policy(0, 'never'), ...events.slice(1)],
+    [...events.slice(0, 2), step(2, [{ ...notice, content: [{ type: 'text', text: 'another request' }] }]), ...events.slice(3)],
+    [...events, row(10, 'user/message', input('unrelated'))],
+  ]) {
+    expect(inspectRemoteTurn([...untrusted, end(11, 1)], 0, 'scheduled', -1)).toMatchObject({ status: 'unknown', records: [] });
+  }
+});
