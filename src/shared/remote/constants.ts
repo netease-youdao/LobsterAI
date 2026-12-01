@@ -7,7 +7,10 @@ export const RemoteIpc = {
   Changed: 'remote:changed', State: 'remote:state', Configure: 'remote:configure', Decide: 'remote:decide',
   Connections: 'remote:connections', RemoveConnection: 'remote:connection:remove', ResumeConnection: 'remote:connection:resume', ConnectionOperation: 'remote:connection:operation',
 } as const;
-export const RemoteSettingsError = { AccountChanged: 'remoteAccountChanged' } as const;
+export const RemoteSettingsError = {
+  AccountChanged: 'remoteAccountChanged',
+  CloudSyncRequired: 'remoteCloudSyncRequired',
+} as const;
 export const REMOTE_DEVICE_RETIRED_CODE = 47023;
 export const REMOTE_PROTOCOL_VERSION = 1;
 export const REMOTE_TEXT_BYTES = 16 * 1024;
@@ -100,11 +103,18 @@ export interface RemoteSettingsState {
   agentCatalogSyncStatus?: typeof RemoteSyncStatus[keyof typeof RemoteSyncStatus];
   sessionSyncStatus?: typeof RemoteSyncStatus[keyof typeof RemoteSyncStatus];
   keepAwakeEnabled?: boolean; keepAwakeActive?: boolean; keepAwakeError?: string;
-  enabled: boolean; connected: boolean; deviceId?: string; name: string;
+  enabled: boolean;
+  cloudSyncEnabled?: boolean;
+  remoteControlEnabled?: boolean;
+  connected: boolean; deviceId?: string; name: string;
   owner: RemoteOwner | null; workspaces: RemoteWorkspace[]; error?: string;
   accessRequests: Array<{ requestId: string; mobileDevice: { deviceId: string; name: string; platform: string }; permissions: string[]; expiresAt?: string }>;
 }
-export interface RemoteConfigureRequest { expectedAccountEpoch?: string; reregister?: boolean; keepAwakeEnabled?: boolean; retry?: boolean; retrySessionId?: string; enabled?: boolean; name?: string; addWorkspace?: boolean; removeWorkspaceId?: string }
+export interface RemoteConfigureRequest {
+  expectedAccountEpoch?: string; reregister?: boolean; keepAwakeEnabled?: boolean; retry?: boolean; retrySessionId?: string;
+  enabled?: boolean; cloudSyncEnabled?: boolean; remoteControlEnabled?: boolean;
+  name?: string; addWorkspace?: boolean; removeWorkspaceId?: string;
+}
 export interface RemoteSettingsApi {
   telemetry?(input: RemoteTelemetryUiInput): void;
   onChanged(listener: (state: RemoteSettingsState) => void): () => void;

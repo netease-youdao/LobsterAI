@@ -166,6 +166,32 @@ describe('RemoteSettingsService', () => {
     off();
   });
 
+  test('retries several tasks in one action, counting refused tasks without raising a global error', async () => {
+    const f = fixture();
+    await f.service.refresh();
+    f.api.configure
+      .mockResolvedValueOnce(state({ stateRevision: 2 }))
+      .mockRejectedValueOnce(new Error('Task synchronization retry is unavailable'))
+      .mockResolvedValueOnce(state({ stateRevision: 3 }));
+    const result = await f.service.retryTasks(['task-1', 'task-2', 'task-1', 'task-3']);
+    expect(result).toEqual({ scheduled: 2, failed: 1 });
+    expect((f.api.configure.mock.calls as unknown as Array<[unknown]>).map(([changes]) => changes)).toEqual([
+      { retrySessionId: 'task-1', expectedAccountEpoch: 'a-1' },
+      { retrySessionId: 'task-2', expectedAccountEpoch: 'a-1' },
+      { retrySessionId: 'task-3', expectedAccountEpoch: 'a-1' },
+    ]);
+    expect(f.service.getSnapshot()).toMatchObject({ busy: false, error: null });
+  });
+
+  test('stops a bulk retry and invalidates state when the account changes', async () => {
+    const f = fixture();
+    await f.service.refresh();
+    f.api.configure.mockResolvedValueOnce(state({ accountEpoch: 'b-1', owner: { userId: 'b', scopeKey: 'personal' } }));
+    expect(await f.service.retryTasks(['task-1', 'task-2'])).toBeNull();
+    expect(f.api.configure).toHaveBeenCalledOnce();
+    expect(f.service.getSnapshot().error).toBe(RemoteSettingsError.AccountChanged);
+  });
+
   test('does not infer retry success from unchanged preference values', async () => {
     const f = fixture();
     await f.service.refresh();

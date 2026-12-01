@@ -60,7 +60,8 @@ export function registerRemoteHandlers(deps: {
         ? { name: path.basename(selection.filePaths[0]), path: await fs.promises.realpath(selection.filePaths[0]) } : undefined;
     },
     configureRemote: async changes => {
-      if (changes.enabled === false && changes.name === undefined && !changes.retry && !changes.workspace
+      const disablingSync = changes.enabled === false || changes.cloudSyncEnabled === false;
+      if (disablingSync && changes.remoteControlEnabled !== true && changes.name === undefined && !changes.retry && !changes.workspace
         && !changes.removeWorkspaceId && !changes.reregister && !changes.retrySessionId) return deps.disable();
       try {
         if (changes.retry) {
@@ -73,6 +74,7 @@ export function registerRemoteHandlers(deps: {
       } catch (error) {
         // A failed pure recheck returns the precise offline state, never a successful reconnect.
         if (error instanceof RemoteInitializationError && changes.retry && changes.enabled === undefined
+          && changes.cloudSyncEnabled === undefined && changes.remoteControlEnabled === undefined
           && changes.name === undefined && !changes.workspace && !changes.removeWorkspaceId
           && !changes.reregister && !changes.retrySessionId) return Promise.resolve();
         throw error;

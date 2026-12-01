@@ -7,6 +7,7 @@ import { app, safeStorage } from 'electron';
 
 import { AgentId } from '../../shared/agent/constants';
 import { explicitAgentModelSelection } from '../../shared/agent/modelSelection';
+import type { AuthAccessPolicy } from '../../shared/auth/constants';
 import { RemoteCommandKind, RemoteHistoryRestore, type RemoteOwner } from '../../shared/remote/constants';
 import type { AgentManager } from '../agentManager';
 import type { CoworkStore } from '../coworkStore';
@@ -58,6 +59,7 @@ interface MobileRemoteDependencies {
   hasLock: boolean;
   disposeSecurity(register: () => void): void;
   supportsCommand(type: string): boolean;
+  getAuthAccessPolicy(): AuthAccessPolicy;
   changed(): void;
 }
 
@@ -106,6 +108,8 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
       getTargetId: () => remoteBridge?.getSyncTargetId() ?? null });
     remoteBridge = new RemoteBridge({
       security, requiresExplicitEnable: !!namespace,
+      getAuthAccessPolicy: deps.getAuthAccessPolicy,
+      defaultRemoteControlEnabled: false,
       agentSettings: { ...agentSettings, conversationReady: () => false },
       createSocket: url => remoteNetworkTransport.socket(url),
       deletion: { service: deps.deletion(), runtime: deps.runtime(), reconcileStop: id => commands.reconcileSession(id) },

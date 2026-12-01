@@ -8,7 +8,7 @@ import type { OwnershipPanelState } from '../../services/ownership';
 
 const harness = vi.hoisted(() => ({
   detail: null as OwnershipDetail | null, panel: null as OwnershipPanelState | null,
-  open: vi.fn(), retry: vi.fn(), close: vi.fn(),
+  open: vi.fn(), retry: vi.fn(), close: vi.fn(), openBatch: vi.fn(),
   buttons: [] as React.ButtonHTMLAttributes<HTMLButtonElement>[],
   states: [] as unknown[], stateIndex: 0, sequence: 0,
 }));
@@ -27,6 +27,10 @@ vi.mock('../../services/ownership', () => ({
   OwnershipView: { Detail: 'detail', Preview: 'preview', Unknown: 'unknown' },
   ownershipService: { subscribe: () => () => undefined, getSnapshot: () => harness.panel,
     getSequence: () => harness.sequence, start: () => () => undefined, open: harness.open, retrySync: harness.retry, close: harness.close },
+}));
+vi.mock('../../services/ownershipBatch', () => ({
+  LegacyBatchModalMode: { EnableCloudSync: 'enable_cloud_sync', AutoPrompt: 'auto_prompt', Manual: 'manual' },
+  ownershipBatchService: { openBatch: harness.openBatch },
 }));
 vi.mock('./useOwnershipDetail', () => ({ useOwnershipDetail: () => harness.detail }));
 vi.mock('../common/Modal', () => ({ default: ({ children }: { children: React.ReactNode }) => children }));
@@ -106,6 +110,29 @@ describe('task sync entry points', () => {
     expect(closeMenu).toHaveBeenCalledOnce();
     expect(harness.open).toHaveBeenCalledExactlyOnceWith(target, 'detail');
     expect(button('ownershipRetrySync')).toBeUndefined();
+  });
+  test('adds a batch history sync menu item on the default main agent when unassociated tasks exist', () => {
+    const mainAgentTarget = { kind: OwnershipTargetKind.Agent, id: 'main' };
+    harness.detail = {
+      ...detail,
+      kind: OwnershipTargetKind.Agent,
+      id: 'main',
+      ownership: { kind: 'default', label: 'Default', scopeLabel: '' },
+      canAssociate: false,
+      unassociatedTaskCount: 7,
+    };
+    const closeMenu = vi.fn();
+    render(React.createElement(OwnershipMenuItems, { target: mainAgentTarget, onAction: closeMenu, className: '' }));
+    const label = i18nService.t('ownershipSyncAgentHistoryTasks').replace('{count}', '7');
+    const syncButton = harness.buttons.find(item => text(item.children) === label);
+    expect(syncButton?.role).toBe('menuitem');
+    click(syncButton);
+    expect(closeMenu).toHaveBeenCalledOnce();
+    expect(harness.openBatch).toHaveBeenCalledWith({
+      mode: 'manual',
+      scope: 'agent_tasks',
+      agentId: 'main',
+    });
   });
 });
 

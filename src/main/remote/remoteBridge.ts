@@ -3,12 +3,13 @@ import { promises as fs } from 'fs';
 import { resolve } from 'path';
 
 import { AgentId, AgentOwnerKind } from '../../shared/agent/constants';
+import { AuthAccessPolicy } from '../../shared/auth/constants';
 import type { ApprovalDecisionOutcome } from '../../shared/cowork/approval';
 import { OwnershipSyncState, OwnershipTargetKind } from '../../shared/ownership/constants';
 import type { OwnershipTarget, OwnershipTaskSync } from '../../shared/ownership/types';
 import { RemoteAgentSettings } from '../../shared/remote/agentSettings';
 import { REMOTE_CONNECTION_MANAGEMENT_CAPABILITY, RemoteConnectionReasonCode, type RemoteConnectionRemoveRequest, type RemoteConnectionResumeRequest, RemoteDeviceAdmissionState, type RemoteDeviceConnection, RemoteDeviceConnectionState } from '../../shared/remote/connections';
-import { REMOTE_AGENT_CATALOG_BYTES, REMOTE_AGENT_CATALOG_ITEMS, REMOTE_DEVICE_RETIRED_CODE, REMOTE_PROTOCOL_VERSION, REMOTE_TEXT_BYTES, type RemoteAgentCatalogItem, RemoteAgentIcon, RemoteCapability, RemoteCommandKind, RemoteConnectionReason, type RemoteConnectionReasonValue, RemoteConnectionStatus, type RemoteOwner, type RemoteSettingsState, RemoteSyncConflict, type RemoteSyncHealth, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus, type RemoteWorkspace } from '../../shared/remote/constants';
+import { REMOTE_AGENT_CATALOG_BYTES, REMOTE_AGENT_CATALOG_ITEMS, REMOTE_DEVICE_RETIRED_CODE, REMOTE_PROTOCOL_VERSION, REMOTE_TEXT_BYTES, type RemoteAgentCatalogItem, RemoteAgentIcon, RemoteCapability, RemoteCommandKind, RemoteConnectionReason, type RemoteConnectionReasonValue, RemoteConnectionStatus, type RemoteOwner, RemoteSettingsError, type RemoteSettingsState, RemoteSyncConflict, type RemoteSyncHealth, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus, type RemoteWorkspace } from '../../shared/remote/constants';
 import { RemoteDeletion } from '../../shared/remote/deletions';
 import type { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteFileCapability } from '../../shared/remote/files';
@@ -22,6 +23,7 @@ import { RemoteTaskCredits } from '../../shared/remote/taskCredits';
 import { RemoteTelemetryEvent } from '../../shared/remote/telemetry';
 import type { AgentOwnerStore } from '../agentOwnership';
 import { t } from '../i18n';
+import { type CloudSyncStartupPreference, normalizeCloudSyncPreference } from '../libs/mobileRemoteStartup';
 import { OwnershipAssociationStore, type OwnershipClaimBlocks } from '../ownershipAssociationStore';
 import type { PublicationTarget } from '../ownershipPublication';
 import { payloadHash, remoteError, sameOwner, stableJson } from './canonical';
@@ -33,6 +35,7 @@ import type { RemoteAgentSettingsConnection } from './remoteAgentSettingsAccess'
 import { type RemoteAgentSettingsDependencies,RemoteAgentSettingsProtocol } from './remoteAgentSettingsProtocol';
 import { approvalCommandError, RemoteApprovalError } from './remoteApproval';
 import { RemoteAvailabilityPublisher } from './remoteAvailabilityPublisher';
+import { CAPABILITY_RECONCILE_INTERVAL_MS, capabilityDeclarationDiffers } from './remoteCapabilityReconcile';
 import { RemoteConnectionClient } from './remoteConnectionClient';
 import { matchesRemoteDeletionAdoption } from './remoteDeletionSyncState';
 import { registrationLabels } from './remoteDeviceMetadata';
@@ -61,7 +64,7 @@ import type { RegistrationIdentities, RemoteRegistrationIdentity } from './remot
 import { RemoteReplyTransport } from './remoteReplyTransport';
 import { RemoteSyncStateError, retentionSequence } from './remoteRetention';
 import { RemoteSessionDeletionClient, type SessionDeletionDependencies } from './remoteSessionDeletionClient';
-import { readRemoteStartupPreference, saveRemoteStartupPreference } from './remoteStartupPreference';
+import { readCloudSyncStartupPreference, saveCloudSyncStartupPreference } from './remoteStartupPreference';
 import { type ProjectionRecord, RemoteStore, type SyncRow } from './remoteStore';
 import { RemoteSyncAdmissionBudgetError } from './remoteSyncAdmission';
 import { REMOTE_SYNC_REQUEST_ID_HEADER, remoteDiagnosticLog, remoteDiagnosticRoute, RemoteInputDiagnostic, remoteLogMessage, remoteSyncErrorMetadata, remoteSyncRequestId, remoteSyncRequestMetadata, remoteSyncResultMetadata } from './remoteSyncLog';
@@ -70,7 +73,7 @@ import { recoveryFailure } from './remoteSyncRecoveryPolicy';
 import { RemoteSyncTargetActivationKind, RemoteSyncTargetStore } from './remoteSyncTargetStore';
 import { SyncTelemetry } from './remoteSyncTelemetry';
 import { classifyTaskSyncFailure, isSharedSyncFailure } from './remoteTaskSyncPolicy';
-import { RemoteTaskDataError, RemoteTaskSyncState, type TaskSyncContext } from './remoteTaskSyncState';
+import { RemoteTaskDataError, RemoteTaskSyncState, TaskRepairReason, type TaskSyncContext, TaskSyncFailureReason } from './remoteTaskSyncState';
 import { captureRemoteTelemetry } from './remoteTelemetry';
 import { RemoteBridgeTelemetry, remoteRequestTelemetryFailureStage, remoteRequestTelemetryFields, remoteRequestTelemetryOutcome } from './remoteTelemetryBridge';
 import { withRemoteTelemetryRequest } from './remoteTelemetryTransport';
@@ -91,9 +94,9 @@ class TaskFailurePersistenceError extends Error {
     super('REMOTE_TASK_FAILURE_PERSISTENCE_UNAVAILABLE');
   }
 }
-interface LocalSettings { createSessionAvailable?: boolean; enabled: boolean; name: string; workspaces: Array<RemoteWorkspace & { path: string; revoked?: boolean }>; settingsVersion: string }
-interface ControlIntent { createSessionAvailable?: boolean; id: string; enabled: boolean; workspaces: RemoteWorkspace[] }
-interface SettingsChanges { reregister?: boolean; retrySessionId?: string; enabled?: boolean; name?: string; workspace?: { name: string; path: string }; removeWorkspaceId?: string; retry?: boolean }
+interface LocalSettings { createSessionAvailable?: boolean; enabled: boolean; remoteControlEnabled?: boolean; name: string; workspaces: Array<RemoteWorkspace & { path: string; revoked?: boolean }>; settingsVersion: string }
+interface ControlIntent { createSessionAvailable?: boolean; id: string; enabled: boolean; remoteControlEnabled?: boolean; workspaces: RemoteWorkspace[] }
+interface SettingsChanges { reregister?: boolean; retrySessionId?: string; enabled?: boolean; cloudSyncEnabled?: boolean; remoteControlEnabled?: boolean; name?: string; workspace?: { name: string; path: string }; removeWorkspaceId?: string; retry?: boolean }
 interface PendingConfiguration { route: string; changes: SettingsChanges[] }
 interface SavedImport extends RetentionImport { partEncodingVersion?: typeof ImportPartEncodingVersion; uploadCursor?: number; confirmedPartCount?: number; expiresAt?: string; absoluteExpiresAt?: string; reason?: string; projectionVersion?: number; replyProjection?: boolean; replyModelLabel?: boolean; importId: string; sessionId: string; baseSourceSeq: string; snapshotEpoch: number; expectedSourceSeq: string; expectedServerSeq: string; beginConfirmed?: boolean; beginAttempted?: boolean; fileSet?: string; manifest: any; parts: Array<ImportPartIndex & { payload?: { records: ProjectionRecord[] } }>; stateVersion?: string }
 function sealedInlineImportPart(part: SavedImport['parts'][number], version: SavedImport['partEncodingVersion']): string {
@@ -110,6 +113,8 @@ function sealedInlineImportPart(part: SavedImport['parts'][number], version: Sav
 
 export interface BridgeDependencies {
   requiresExplicitEnable?: boolean;
+  getAuthAccessPolicy?(): AuthAccessPolicy;
+  defaultRemoteControlEnabled?: boolean;
   agentSettings?: RemoteAgentSettingsDependencies;
   registrationIdentities?: RegistrationIdentities;
   createSocket?(url: string): RemoteSocket;
@@ -197,7 +202,7 @@ export class RemoteBridge {
   private lifecycle = new AbortController();
   private disposed = false;
   private startupDisable: RemoteDisableIntent | null = null;
-  private accountStartupEnabled: boolean | null = null;
+  private accountStartupPreference: CloudSyncStartupPreference | null = null;
   private disablingLocally = false;
   private legacyImportRecoveryCursor = '';
   private readonly legacyImportRecoveryRetry = new Map<string, number>();
@@ -270,6 +275,7 @@ export class RemoteBridge {
   private agentLimits = { items: REMOTE_AGENT_CATALOG_ITEMS, bytes: REMOTE_AGENT_CATALOG_BYTES };
   private lastCapabilityCheck = 0;
   private capabilitySnapshot: any = null;
+  private capabilityReconcileAt = 0;
   private readonly recoveryDependency: RemoteRecoveryDependency;
   private readonly recoveryLimiter = new RemoteRecoveryLimiter();
   private readonly automaticRecovery: RemoteLegacyRecovery;
@@ -550,11 +556,39 @@ export class RemoteBridge {
   private revocationOnly(): boolean {
     return !!this.startupDisable && sameOwner(this.startupDisable.owner, this.owner) && this.startupDisable.route === this.accountRoute;
   }
+  private defaultCloudSyncEnabled(owner: RemoteOwner | null): boolean {
+    if (!owner || this.deps.requiresExplicitEnable) return false;
+    return this.deps.getAuthAccessPolicy?.() !== AuthAccessPolicy.LegacyOptional;
+  }
+  private defaultRemoteControlEnabled(): boolean {
+    return this.deps.defaultRemoteControlEnabled ?? true;
+  }
+  private resolveRemoteControlEnabled(settings: Pick<LocalSettings, 'enabled' | 'remoteControlEnabled'>): boolean {
+    if (!settings.enabled) return false;
+    return settings.remoteControlEnabled ?? this.defaultRemoteControlEnabled();
+  }
+  private isRemoteControlActive(): boolean {
+    if (this.revocationOnly() || this.disablingLocally) return false;
+    const current = this.displaySettings?.key === this.displaySettingsKey() ? this.displaySettings.value : this.settings();
+    return this.resolveRemoteControlEnabled(current);
+  }
   private settings(): LocalSettings {
     const saved = remotePerformance.sync(RemotePerformanceStage.SettingsPreferenceRead, () => this.owner ? this.deps.store.get<LocalSettings>(this.settingsKey()) : null);
-    const value: LocalSettings = { enabled: Boolean(this.owner) && !this.deps.requiresExplicitEnable, name: this.deps.metadata.hostName, workspaces: [], settingsVersion: '0', ...saved };
-    if (!this.targetId && this.accountStartupEnabled !== null) value.enabled = this.accountStartupEnabled;
-    if (this.revocationOnly() || this.disablingLocally) value.enabled = false;
+    const defaultCloud = this.defaultCloudSyncEnabled(this.owner);
+    const value: LocalSettings = {
+      enabled: defaultCloud,
+      remoteControlEnabled: defaultCloud ? this.defaultRemoteControlEnabled() : false,
+      name: this.deps.metadata.hostName, workspaces: [], settingsVersion: '0', ...saved,
+    };
+    if (!this.targetId && this.accountStartupPreference !== null) {
+      value.enabled = this.accountStartupPreference.cloudSyncEnabled;
+      value.remoteControlEnabled = this.accountStartupPreference.remoteControlEnabled;
+    }
+    if (this.revocationOnly() || this.disablingLocally) {
+      value.enabled = false;
+      value.remoteControlEnabled = false;
+    }
+    value.remoteControlEnabled = this.resolveRemoteControlEnabled(value);
     this.displaySettings = { key: this.displaySettingsKey(), value: { ...value, workspaces: value.workspaces.map(workspace => ({ ...workspace })) } };
     return value;
   }
@@ -594,9 +628,22 @@ export class RemoteBridge {
       const snapshot = this.displaySnapshot.read(this.displayKey(), false);
       const health = snapshot?.status === 'known' ? snapshot : null;
       const saved = current && this.displaySettings?.key === this.displaySettingsKey() ? this.displaySettings.value : health?.settings;
-      const settings: LocalSettings = { enabled: Boolean(currentOwner) && !this.deps.requiresExplicitEnable, name: this.deps.metadata.hostName, workspaces: [], settingsVersion: '0', ...saved };
-      if (current && !this.targetId && this.accountStartupEnabled !== null) settings.enabled = this.accountStartupEnabled;
-      if (current && (this.revocationOnly() || this.disablingLocally)) settings.enabled = false;
+      const defaultCloud = this.defaultCloudSyncEnabled(currentOwner);
+      const settings: LocalSettings = {
+        enabled: defaultCloud,
+        remoteControlEnabled: defaultCloud ? this.defaultRemoteControlEnabled() : false,
+        name: this.deps.metadata.hostName, workspaces: [], settingsVersion: '0', ...saved,
+      };
+      if (current && !this.targetId && this.accountStartupPreference !== null) {
+        settings.enabled = this.accountStartupPreference.cloudSyncEnabled;
+        settings.remoteControlEnabled = this.accountStartupPreference.remoteControlEnabled;
+      }
+      if (current && (this.revocationOnly() || this.disablingLocally)) {
+        settings.enabled = false;
+        settings.remoteControlEnabled = false;
+      }
+      const remoteControlEnabled = this.resolveRemoteControlEnabled(settings);
+      settings.remoteControlEnabled = remoteControlEnabled;
       const connected = current && settings.enabled && this.generation !== null && Date.now() - this.lastPong < this.heartbeatTimeout;
       const availabilityHealth = health?.availability;
       const taskHealth = health?.taskHealth;
@@ -628,7 +675,7 @@ export class RemoteBridge {
         lastSuccessfulSyncAt: availabilityHealth?.sessions ? (availabilityHealth.lastSuccess ? new Date(availabilityHealth.lastSuccess).toISOString() : null) : health?.legacy.lastSuccess ?? null,
         observedAt: new Date(snapshot?.observedAt ?? Date.now()).toISOString(),
       };
-      return { syncHealth, enabled: settings.enabled, connected,
+      return { syncHealth, enabled: settings.enabled, cloudSyncEnabled: settings.enabled, remoteControlEnabled, connected,
         ...(current && this.disablingLocally ? { localDisableUnsaved: true } : {}),
         deviceConnectionManagementSupported: current && (this.capabilitiesKnown || this.connectionManagementKnown) ? this.connectionManagement || this.connectionManagementKnown : undefined,
         deviceConnectionManagementEnabled: current && this.connectionManagementEnabled, deviceConnectionManagementClusterReady: current && this.connectionManagementClusterReady,
@@ -705,7 +752,7 @@ export class RemoteBridge {
       const settings = previousSettings ?? this.settings();
       // Persist intent before the credential swap. A crash retries the same saved identity.
       this.deps.store.put(this.pendingConfigurationKey(), { route: this.accountRoute,
-        changes: [{ enabled: settings.enabled, name: settings.name }] });
+        changes: [{ enabled: settings.enabled, cloudSyncEnabled: settings.enabled, remoteControlEnabled: this.resolveRemoteControlEnabled(settings), name: settings.name }] });
       this.deps.store.put(`registrationSettings:${this.owner.userId}:${this.owner.scopeKey}`, {
         route: this.accountRoute, previousInstallationId: this.registrationIdentity().installationId, settings,
       });
@@ -730,19 +777,29 @@ export class RemoteBridge {
       this.sessionChecks.delete(id); this.taskMemoryBlocks.delete(id);
       this.changed(); this.schedule(0); return this.state();
     }
-    if (changes.enabled === false) {
+    const explicitCloudSync = changes.cloudSyncEnabled !== undefined ? changes.cloudSyncEnabled : changes.enabled;
+    if (explicitCloudSync === false && changes.remoteControlEnabled === true) {
+      throw new Error(RemoteSettingsError.CloudSyncRequired);
+    }
+    const settings = this.settings();
+    const wasEnabled = settings.enabled;
+    const wasRemoteControl = this.resolveRemoteControlEnabled(settings);
+    if (changes.remoteControlEnabled === true && explicitCloudSync !== true && !wasEnabled) {
+      throw new Error(RemoteSettingsError.CloudSyncRequired);
+    }
+    if (explicitCloudSync === false) {
       this.disablingLocally = true;
       this.disconnect();
       this.deps.store.setEnabledOwner(null);
       this.agentSettings?.fence();
     }
-    const settings = this.settings();
-    const wasEnabled = settings.enabled;
-    if (changes.enabled === false && Object.entries(changes).every(([key, value]) => key === 'enabled' || value === undefined)
+    const onlyDisablingSync = explicitCloudSync === false
+      && Object.entries(changes).every(([key, value]) => ['enabled', 'cloudSyncEnabled', 'remoteControlEnabled'].includes(key) || value === undefined);
+    if (onlyDisablingSync
       && !this.registration && !this.registrationPending && !this.targetId && !this.startupDisable
       && !this.deps.store.get(this.settingsKey()) && !this.controls().length) {
       disableRemoteBeforeInitialization(this.deps.store, this.owner, this.accountRoute);
-      this.accountStartupEnabled = false;
+      this.accountStartupPreference = { cloudSyncEnabled: false, remoteControlEnabled: false };
       this.startupDisable = readRemoteDisableIntent(this.deps.store, this.owner, this.accountRoute);
       this.disablingLocally = false;
       this.changed(); this.schedule(0);
@@ -753,7 +810,23 @@ export class RemoteBridge {
       if (!name || name.length > 100 || /[\u0000-\u001f\u007f-\u009f]/u.test(changes.name)) throw new Error('Invalid device name');
       settings.name = name;
     }
-    if (changes.enabled !== undefined) settings.enabled = changes.enabled;
+    const nextCloudSync = explicitCloudSync !== undefined ? explicitCloudSync : settings.enabled;
+    const nextRemoteControl = !nextCloudSync
+      ? false
+      : changes.remoteControlEnabled !== undefined
+        ? changes.remoteControlEnabled
+        : changes.cloudSyncEnabled === true
+          ? (settings.remoteControlEnabled ?? false)
+          : changes.enabled === true
+            ? (settings.remoteControlEnabled ?? this.defaultRemoteControlEnabled())
+            : wasRemoteControl;
+    settings.enabled = nextCloudSync;
+    settings.remoteControlEnabled = nextRemoteControl;
+    if (wasRemoteControl && !nextRemoteControl) {
+      this.agentSettings?.fence();
+      this.agentSettings?.configure(false);
+      this.agentSettingsCapability = false;
+    }
     if (changes.workspace) {
       const existing = settings.workspaces.find(w => w.path === changes.workspace!.path);
       if (existing) { existing.revoked = false; existing.available = true; }
@@ -761,36 +834,51 @@ export class RemoteBridge {
     }
     // Keep IDs as tombstones: accepted commands must never be redirected to a different path.
     if (changes.removeWorkspaceId) settings.workspaces = settings.workspaces.map(w => w.workspaceId === changes.removeWorkspaceId ? { ...w, available: false, revoked: true } : w);
+    const syncOrControlChanged = explicitCloudSync !== undefined || changes.remoteControlEnabled !== undefined;
     this.deps.store.transaction(() => {
       this.deps.store.put(this.settingsKey(), settings);
       if (changes.name !== undefined) this.deps.store.put(this.nameKey(), { id: randomUUID(), name: settings.name });
-      if (changes.enabled !== undefined || changes.workspace || changes.removeWorkspaceId) this.queueControl(settings);
-      if (changes.enabled !== undefined && this.owner) {
-        saveRemoteStartupPreference(this.deps.store, this.owner, this.accountRoute, changes.enabled);
-        const key = disableIntentKey(this.owner, this.accountRoute);
-        const last = this.controls().at(-1);
-        if (changes.enabled) this.deps.store.remove(key);
-        else if (last?.enabled === false) this.deps.store.put(key, { id: last.id, targetId: this.targetId });
+      if (syncOrControlChanged || changes.workspace || changes.removeWorkspaceId) this.queueControl(settings);
+      if (syncOrControlChanged && this.owner) {
+        saveCloudSyncStartupPreference(this.deps.store, this.owner, this.accountRoute, {
+          cloudSyncEnabled: nextCloudSync,
+          remoteControlEnabled: nextRemoteControl,
+        });
+        if (explicitCloudSync !== undefined) {
+          const key = disableIntentKey(this.owner, this.accountRoute);
+          const last = this.controls().at(-1);
+          if (nextCloudSync) this.deps.store.remove(key);
+          else if (last?.enabled === false) this.deps.store.put(key, { id: last.id, targetId: this.targetId });
+        }
       }
-      if (!this.targetId && (changes.enabled !== undefined || changes.name !== undefined || changes.workspace || changes.removeWorkspaceId)) {
+      if (!this.targetId && (syncOrControlChanged || changes.name !== undefined || changes.workspace || changes.removeWorkspaceId)) {
         const key = this.pendingConfigurationKey(), previous = this.deps.store.get<PendingConfiguration>(key);
-        const deferred: SettingsChanges = { ...(changes.enabled !== undefined ? { enabled: changes.enabled } : {}),
+        const deferred: SettingsChanges = {
+          ...(explicitCloudSync !== undefined ? { enabled: nextCloudSync, cloudSyncEnabled: nextCloudSync } : {}),
+          ...(changes.remoteControlEnabled !== undefined || explicitCloudSync !== undefined ? { remoteControlEnabled: nextRemoteControl } : {}),
           ...(changes.name !== undefined ? { name: changes.name } : {}), ...(changes.workspace ? { workspace: changes.workspace } : {}),
-          ...(changes.removeWorkspaceId ? { removeWorkspaceId: changes.removeWorkspaceId } : {}) };
+          ...(changes.removeWorkspaceId ? { removeWorkspaceId: changes.removeWorkspaceId } : {}),
+        };
         this.deps.store.put(key, { route: this.accountRoute,
           changes: [...(previous?.route === this.accountRoute ? previous.changes : []), deferred] });
       }
     });
-    if (changes.enabled !== undefined) {
+    if (syncOrControlChanged) {
       this.disablingLocally = false;
-      this.accountStartupEnabled = changes.enabled;
-      this.startupDisable = changes.enabled ? null : readRemoteDisableIntent(this.deps.store, this.owner, this.accountRoute);
+      this.accountStartupPreference = normalizeCloudSyncPreference(nextCloudSync, nextRemoteControl);
+      if (explicitCloudSync !== undefined) {
+        this.startupDisable = nextCloudSync ? null : readRemoteDisableIntent(this.deps.store, this.owner, this.accountRoute);
+      }
     }
     this.displaySettings = { key: this.displaySettingsKey(), value: settings }; this.displaySnapshot.invalidate(); this.contentSnapshot.invalidate();
-    if (changes.retry || changes.enabled !== undefined) {
+    if (nextCloudSync && nextRemoteControl && !wasRemoteControl && this.capabilitySnapshot?.capabilities?.includes(RemoteAgentSettings.Capability)) {
+      this.agentSettings?.configure(true);
+    }
+    this.syncAgentSettingsCapability();
+    if (changes.retry || explicitCloudSync !== undefined) {
       this.retryAfter = 0; this.transportRetryAt = 0; this.transportBackoff = 5000;
     }
-    if (changes.retry || changes.enabled === true && !wasEnabled) {
+    if (changes.retry || nextCloudSync && !wasEnabled) {
       this.retryGeneration++;
       this.suspended = false; this.backoff = 5000;
       this.error = undefined; this.errorCode = undefined; this.errorRequestKey = undefined;
@@ -847,7 +935,10 @@ export class RemoteBridge {
       this.connections.reset(); this.displaySettings = null; this.lastInputPublish = 0;
       this.owner = current; this.registration = null; this.registrationPending = null;
       this.disablingLocally = false;
-      this.accountStartupEnabled = readRemoteStartupPreference(this.deps.store, current, route);
+      this.accountStartupPreference = readCloudSyncStartupPreference(this.deps.store, current, route, {
+        authAccessPolicy: this.deps.getAuthAccessPolicy?.(),
+        defaultRemoteControlEnabled: this.defaultRemoteControlEnabled(),
+      });
       this.startupDisable = readRemoteDisableIntent(this.deps.store, current, route);
       this.transportRetryAt = 0; this.transportBackoff = 5000;
       this.retryAfter = 0; this.suspended = false; this.accesses = []; this.sessionSyncFailed = false;
@@ -897,7 +988,7 @@ export class RemoteBridge {
   }
   agentSettingsProtocol(): RemoteAgentSettingsProtocol | null { return this.agentSettings; }
   private syncAgentSettingsCapability(): void {
-    const available = this.agentSettings?.available() === true;
+    const available = this.isRemoteControlActive() && this.agentSettings?.available() === true;
     if (available === this.agentSettingsCapability) return;
     this.agentSettingsCapability = available;
     if (this.registration) this.queueControl(this.settings());
@@ -908,7 +999,7 @@ export class RemoteBridge {
       || this.accountRoute !== this.deps.getApiBaseUrl() || this.accountRouteEpoch !== (this.deps.getRouteEpoch?.() ?? 0)) return null;
     return { owner: { ...this.owner }, dataSpaceId: target.dataSpaceId, dataGeneration: target.dataGeneration,
       deviceId: this.registration.deviceId, route: this.accountRoute, connectionGeneration: this.generation,
-      active: !!this.generation && this.settings().enabled && !this.stopped && !this.shuttingDown && !this.syncPaused()
+      active: !!this.generation && this.isRemoteControlActive() && !this.stopped && !this.shuttingDown && !this.syncPaused()
         && !this.deps.store.needsSecurityRecovery() };
   }
   queryConnections() { return this.connections.query(); }
@@ -917,8 +1008,9 @@ export class RemoteBridge {
   queryConnectionOperation(requestId: string) { return this.connections.operation(requestId); }
   private queueControl(settings: LocalSettings): void {
     const pending = this.controls();
-    const value = { createSessionAvailable: settings.createSessionAvailable !== false, enabled: settings.enabled, workspaces: settings.workspaces.map(({ workspaceId, name, available }) => ({ workspaceId, name, available })) };
-    if (pending.length && stableJson({ createSessionAvailable: pending.at(-1)!.createSessionAvailable !== false, enabled: pending.at(-1)!.enabled, workspaces: pending.at(-1)!.workspaces }) === stableJson(value)) return;
+    const remoteControlEnabled = this.resolveRemoteControlEnabled(settings);
+    const value = { createSessionAvailable: settings.createSessionAvailable !== false, enabled: settings.enabled, remoteControlEnabled, workspaces: settings.workspaces.map(({ workspaceId, name, available }) => ({ workspaceId, name, available })) };
+    if (pending.length && stableJson({ createSessionAvailable: pending.at(-1)!.createSessionAvailable !== false, enabled: pending.at(-1)!.enabled, remoteControlEnabled: pending.at(-1)!.remoteControlEnabled ?? pending.at(-1)!.enabled, workspaces: pending.at(-1)!.workspaces }) === stableJson(value)) return;
     pending.push({ id: randomUUID(), ...value });
     this.deps.store.put(this.controlKey(), pending);
     this.displaySnapshot.invalidate();
@@ -1031,13 +1123,13 @@ export class RemoteBridge {
         }
         return;
       }
-      if (this.accountStartupEnabled === false && !this.targetId) { this.backoff = 30000; return; }
+      if (this.accountStartupPreference?.cloudSyncEnabled === false && !this.targetId) { this.backoff = 30000; return; }
       if (Date.now() < this.transportRetryAt) { this.backoff = this.transportRetryAt - Date.now(); return; }
       this.startDeletionSync();
       await this.agentSettings?.refreshAvailability();
       if (signal.aborted) return;
       this.syncAgentSettingsCapability();
-      this.agentSettings?.tick();
+      if (this.isRemoteControlActive()) this.agentSettings?.tick();
       if (this.deps.security) await this.deps.security.available();
       if (signal.aborted) return;
       if (!owner || this.suspended && !this.connectionRemoved) { this.backoff = 5000; return; }
@@ -1107,12 +1199,12 @@ export class RemoteBridge {
         }
       }
       if (signal.aborted) return;
-      this.startInputRecovery();
+      if (this.isRemoteControlActive()) this.startInputRecovery();
       this.startOptionalPublications(owner, accountGeneration);
-      this.agentSettings?.tick();
+      if (this.isRemoteControlActive()) this.agentSettings?.tick();
       this.startDeletionSync();
       remotePerformance.sync(RemotePerformanceStage.BridgeDispatch, () => { this.startHistorySync(); this.syncFiles(); });
-      if (this.generation && this.inputCapabilities.includes(RemoteInputCapability.Schema) && this.deps.input) {
+      if (this.isRemoteControlActive() && this.generation && this.inputCapabilities.includes(RemoteInputCapability.Schema) && this.deps.input) {
         if (!this.inputWork && Date.now() >= Math.max(this.inputPollAt, this.inputRetryAt)) {
           this.inputPollAt = Date.now() + IDLE_POLL_MS;
           const generation = this.generation;
@@ -1133,7 +1225,7 @@ export class RemoteBridge {
       this.backoff = this.hasActiveWork() ? ACTIVE_POLL_MS : COMMAND_IDLE_POLL_MS;
       this.commandPollAt = Math.min(this.commandPollAt, Date.now() + this.backoff);
       nextPollDelay = Math.min(this.backoff, Math.max(0, Math.max(this.commandPollAt, this.commandRetryAt) - Date.now()));
-      if (this.generation && !this.inputWork && this.inputCapabilities.includes(RemoteInputCapability.Schema) && this.deps.input)
+      if (this.isRemoteControlActive() && this.generation && !this.inputWork && this.inputCapabilities.includes(RemoteInputCapability.Schema) && this.deps.input)
         nextPollDelay = Math.min(nextPollDelay, Math.max(0, Math.max(this.inputPollAt, this.inputRetryAt) - Date.now()));
     } catch (error) {
       tickOutcome = RemotePerformanceOutcome.Failed;
@@ -1406,7 +1498,7 @@ export class RemoteBridge {
     catch (error) { remoteDiagnosticLog('remote.sync.task_deferred', { lane: 'history', reason: 'DEPENDENCY_EVIDENCE_UNAVAILABLE', error }, 'warn'); }
   }
   private supportsCommand(type: string): boolean {
-    return Object.hasOwn(CommandCapability, type) && (this.deps.supportsCommand?.(type) ?? true);
+    return this.isRemoteControlActive() && Object.hasOwn(CommandCapability, type) && (this.deps.supportsCommand?.(type) ?? true);
   }
   runtimeCapabilitiesChanged(): void {
     this.lastCapabilityCheck = 0;
@@ -1422,12 +1514,16 @@ export class RemoteBridge {
     return true;
   }
   private advertisedCapabilities(createSessionAvailable = true): string[] {
-    const allowCreate = createSessionAvailable && this.commandAvailable(RemoteCommandKind.CreateSession);
+    const remoteControl = this.isRemoteControlActive();
+    const allowCreate = remoteControl && createSessionAvailable && this.commandAvailable(RemoteCommandKind.CreateSession);
     const agents = this.agentCapabilities.filter(capability => capability !== RemoteCapability.AgentSelection || allowCreate);
+    // Input schema capabilities describe read/sync payload encoding (snapshots, projections, agent catalog),
+    // not remote command execution, so keep them advertised in sync-only mode to avoid 47017 CAPABILITY_UNSUPPORTED.
+    const inputs = this.inputCapabilities;
     const supported = ['session.read', ...Object.entries(CommandCapability)
       .filter(([type]) => type !== RemoteQuestion.Command && this.supportsCommand(type) && (type !== 'create_session' || allowCreate))
       .map(([, capability]) => capability)];
-    return [...(this.sameAccountAccess ? [...supported, RemoteCapability.SameAccountAccess] : supported), ...agents, ...this.inputCapabilities, ...this.fileCapabilities, ...(this.replySupported ? [RemoteReplyCapability] : []), ...(this.taskCreditsSupported ? [RemoteTaskCredits.Capability] : []), ...(this.commandAvailable(RemoteQuestion.Command) ? [RemoteQuestion.Capability] : []), ...(this.retentionSupported ? [RemoteRetention.Capability] : []), ...(this.receiptsSupported ? [RemoteRetention.Receipts] : []), ...(this.dualApprovalSupported && this.supportsCommand(RemoteCommandKind.ApprovalResponse) ? [RemoteCapability.DualApproval] : []), ...(this.connectionManagement ? [REMOTE_CONNECTION_MANAGEMENT_CAPABILITY] : []), ...(this.deletionSupported ? [RemoteDeletion.Capability] : []), ...(this.controlDeletionSupported ? [RemoteDeletion.ControlCapability] : []), ...(this.agentSettingsCapability ? [RemoteAgentSettings.Capability] : [])];
+    return [...(this.sameAccountAccess ? [...supported, RemoteCapability.SameAccountAccess] : supported), ...agents, ...inputs, ...this.fileCapabilities, ...(this.replySupported ? [RemoteReplyCapability] : []), ...(this.taskCreditsSupported ? [RemoteTaskCredits.Capability] : []), ...(this.commandAvailable(RemoteQuestion.Command) ? [RemoteQuestion.Capability] : []), ...(this.retentionSupported ? [RemoteRetention.Capability] : []), ...(this.receiptsSupported ? [RemoteRetention.Receipts] : []), ...(this.dualApprovalSupported && this.supportsCommand(RemoteCommandKind.ApprovalResponse) ? [RemoteCapability.DualApproval] : []), ...(this.connectionManagement ? [REMOTE_CONNECTION_MANAGEMENT_CAPABILITY] : []), ...(this.deletionSupported ? [RemoteDeletion.Capability] : []), ...(this.controlDeletionSupported ? [RemoteDeletion.ControlCapability] : []), ...(remoteControl && this.agentSettingsCapability ? [RemoteAgentSettings.Capability] : [])];
   }
   private async ensureRegistration(): Promise<void> {
     if (this.registrationPending) return this.registrationPending;
@@ -1468,7 +1564,7 @@ export class RemoteBridge {
     }
     this.discoveredTarget = target;
     this.capabilitySnapshot = support;
-    this.agentSettings?.configure(supported.includes(RemoteAgentSettings.Capability));
+    this.agentSettings?.configure(this.isRemoteControlActive() && supported.includes(RemoteAgentSettings.Capability));
     this.syncAgentSettingsCapability();
     this.deletionSupported = !!this.deletions && supported.includes(RemoteDeletion.Capability);
     this.controlDeletionSupported = this.deletionSupported && supported.includes(RemoteDeletion.ControlCapability);
@@ -1571,7 +1667,7 @@ export class RemoteBridge {
     const target = parseRemoteSyncTarget(result.syncTarget);
     if (stableJson(target) !== stableJson(this.discoveredTarget)) throw new RemoteSyncStateError('Registration data identity does not match discovery');
     if (target) result.syncTarget = target;
-    this.registration = result;
+    this.registration = result; this.capabilityReconcileAt = 0;
     try {
       const active = this.targets.active(this.owner!);
       const sameTarget = target && active?.syncTarget && active.deviceId === result.deviceId && stableJson(target) === stableJson(active.syncTarget);
@@ -1730,6 +1826,23 @@ export class RemoteBridge {
     this.settingsQueue = pending;
     await pending;
   }
+  /** Registering a known installation never updates its stored capabilities, so republish when they drifted. */
+  private async reconcileDeclaredCapabilities(path: string, current: () => boolean): Promise<void> {
+    if (this.controls().length || this.revocationOnly() || !this.sameAccountAccess
+      || Date.now() - this.capabilityReconcileAt < CAPABILITY_RECONCILE_INTERVAL_MS) return;
+    this.capabilityReconcileAt = Date.now();
+    try {
+      const settings = this.settings();
+      const server = await this.api(path);
+      if (!current()) return;
+      if (!capabilityDeclarationDiffers(server?.capabilities, this.advertisedCapabilities(settings.createSessionAvailable !== false))) return;
+      remoteLogMessage('info', '[RemoteSync] Stored device capabilities differ from the local declaration; republishing', {
+        storedCount: server.capabilities.length, advertisedCount: this.advertisedCapabilities(settings.createSessionAvailable !== false).length });
+      this.queueControl(settings);
+    } catch (error) {
+      if (current()) remoteLogMessage('debug', '[RemoteSync] Capability declaration check deferred', remoteSyncErrorMetadata(error));
+    }
+  }
   private async performWriteSettings(): Promise<void> {
     if (!this.registration) return;
     const owner = this.owner;
@@ -1740,6 +1853,7 @@ export class RemoteBridge {
     const registration = this.registration, targetId = this.targetId, generation = this.accountGeneration, route = this.accountRoute;
     const current = () => !this.stopped && registration === this.registration && targetId === this.targetId && generation === this.accountGeneration
       && route === this.deps.getApiBaseUrl() && sameOwner(owner, this.owner) && sameOwner(owner, this.deps.getOwner());
+    await this.reconcileDeclaredCapabilities(path, current);
     while (current()) {
       const next = this.controls()[0];
       if (!next) break;
@@ -1985,7 +2099,12 @@ export class RemoteBridge {
     const recovered = remotePerformance.sync(RemotePerformanceStage.HistoryPrepare, () => this.taskSync.reconcileLegacyFailures(context, (row, reason) => this.availability.legacyHistoryAllowed(row.local_id)
       && !this.deps.store.isSyncClosed(row.local_id)
       && (!row.sync_environment || this.targets.matchesEnvironment(context.target, row.sync_environment))
-      && (reason !== RemoteImportValidation.Reason || this.emptyInitialImport(row, this.deps.store.get<SavedImport>(`import:${row.local_id}`)))));
+      && (reason !== RemoteImportValidation.Reason || this.emptyInitialImport(row, this.deps.store.get<SavedImport>(`import:${row.local_id}`)))
+      && (reason !== TaskSyncFailureReason.Capability || (
+        this.inputCapabilities.includes(RemoteInputCapability.Schema)
+        && this.deps.store.get<{ syncDiagnostic?: { requiredCapability?: string } }>(`syncFailure:${row.local_id}`)
+          ?.syncDiagnostic?.requiredCapability === RemoteInputCapability.Schema
+      ))));
     if (recovered.promotedIds.length) remoteDiagnosticLog('remote.sync.task_deferred', {
       lane: 'history', result: 'deferred', reason: 'STATE_CHANGED', count: recovered.promotedIds.length,
     });
@@ -2321,7 +2440,7 @@ export class RemoteBridge {
           failure = { phase: 'backoff', scope: 'session', reason: 'STREAM_RECONCILING' };
         } else if (error instanceof RemoteApiError && error.code === 47006 && error.message === RemoteSyncConflict.RunMapping) {
           if (!this.deps.store.get(`import:${id}`) && this.deps.store.transaction(() => {
-            if (!this.taskSync.reserveRepair(context, id, 'RUN_MAPPING')) return false;
+            if (!this.taskSync.reserveRepair(context, id, TaskRepairReason.RunMapping)) return false;
             this.deps.store.requireRunMappingSnapshot(id); return true;
           })) {
             failure = { phase: 'backoff', scope: 'session', reason: 'RUN_MAPPING_REPAIR' };
@@ -2426,6 +2545,7 @@ export class RemoteBridge {
     this.displaySnapshot.invalidate(); this.changed(); this.schedule(0);
   }
   getSyncTargetId(): string | null { return this.targetId; }
+  isOwnershipClaimSupported(): boolean { return this.canAdmitOwnershipClaim(); }
   private remoteEnvironment(): string { return this.targetId ?? this.deps.getEnvironment?.() ?? 'unresolved'; }
   private canAdmitOwnershipClaim(): boolean {
     const capability = this.ownershipClaimCapability;
@@ -2550,7 +2670,7 @@ export class RemoteBridge {
         || pending.environment && !this.targets.matchesEnvironment(context.target, pending.environment)) throw new RemoteSyncStateError('Import replacement evidence changed');
       // Reserve before releasing any original evidence. Repeated expiry/missing-part
       // loops retain their ID, manifest and spool when the durable budget is spent.
-      if (!this.taskSync.reserveRepair(context, row.local_id, 'IMPORT_REBUILD')) throw new RemoteTaskDataError('REMOTE_IMPORT_REBUILD_LIMIT');
+      if (!this.taskSync.reserveRepair(context, row.local_id, TaskRepairReason.ImportRebuild)) throw new RemoteTaskDataError(TaskSyncFailureReason.ImportRebuildLimit);
       this.deps.store.remove(`import:${row.local_id}`);
       this.deps.store.requireSnapshot(row.local_id);
       this.deps.store.unfreezeMigration(row.local_id);

@@ -4541,6 +4541,9 @@ const Settings: React.FC<SettingsProps> = ({
       case SettingsTabId.DataPrivacy:
         return (
           <DataPrivacySettingsSection
+            showCloudSync={enterpriseConfig?.ui?.['settings.cloudSync'] !== 'hide'}
+            onLogin={onShowLogin}
+            loginAllowed={enterpriseConfig?.ui?.login !== 'hide'}
             tempStorageUsageBytes={tempStorageUsageBytes}
             tempStorageCleanableBytes={tempStorageCleanableBytes}
             tempStorageCleanResult={tempStorageCleanResult}

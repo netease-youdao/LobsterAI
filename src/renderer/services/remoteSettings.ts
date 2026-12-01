@@ -23,12 +23,20 @@ const sameIdentity = (left: SettingsIdentity, right: SettingsIdentity): boolean 
 );
 
 const confirmsChanges = (state: RemoteSettingsState, changes: RemoteConfigureRequest): boolean => {
-  if (changes.enabled === false && state.localDisableUnsaved) return false;
-  const fields = ['enabled', 'keepAwakeEnabled', 'name'] as const;
+  if ((changes.enabled === false || changes.cloudSyncEnabled === false) && state.localDisableUnsaved) return false;
+  const fields = ['enabled', 'cloudSyncEnabled', 'remoteControlEnabled', 'keepAwakeEnabled', 'name'] as const;
   const changedFields = fields.filter(field => changes[field] !== undefined);
   return changedFields.length > 0 && !changes.retry && !changes.retrySessionId && !changes.addWorkspace && !changes.removeWorkspaceId
-    && changedFields.every(field => state[field] === changes[field]);
+    && changedFields.every(field => {
+      if (field === 'cloudSyncEnabled') return (state.cloudSyncEnabled ?? state.enabled) === changes.cloudSyncEnabled;
+      if (field === 'remoteControlEnabled') return (state.remoteControlEnabled ?? state.enabled) === changes.remoteControlEnabled;
+      return state[field] === changes[field];
+    });
 };
+
+/** Upper bound for one bulk retry; matches the capped task issue list shown in settings. */
+export const REMOTE_TASK_RETRY_BATCH_LIMIT = 20;
+export interface RemoteTaskRetryResult { scheduled: number; failed: number }
 
 export class RemoteSettingsService {
   private snapshot: RemoteSettingsSnapshot = { state: null, busy: false, error: null };
@@ -138,8 +146,10 @@ export class RemoteSettingsService {
     const generation = this.generation;
     let interactionId: string | undefined;
     try { interactionId = crypto.randomUUID(); } catch { /* Settings remain available without analytics. */ }
+    const enabling = changes.enabled === true || changes.cloudSyncEnabled === true || changes.remoteControlEnabled === true;
+    const disabling = changes.enabled === false || changes.cloudSyncEnabled === false || changes.remoteControlEnabled === false;
     const action = changes.retrySessionId ? RemoteTelemetryUiAction.RetryTask : changes.retry ? RemoteTelemetryUiAction.RetryConnection
-      : changes.enabled === true ? RemoteTelemetryUiAction.Enable : changes.enabled === false ? RemoteTelemetryUiAction.Disable
+      : enabling ? RemoteTelemetryUiAction.Enable : disabling ? RemoteTelemetryUiAction.Disable
         : changes.keepAwakeEnabled !== undefined ? RemoteTelemetryUiAction.KeepAwake : RemoteTelemetryUiAction.Configure;
     this.telemetry(RemoteTelemetryUiSurface.Settings, action, RemoteTelemetryUiStage.Click, interactionId, undefined, initial.accountEpoch);
     this.submitting = true;
@@ -167,6 +177,63 @@ export class RemoteSettingsService {
     } finally {
       this.submitting = false;
       this.update({ busy: false });
+    }
+  };
+
+  /**
+   * Retry several unfinished tasks in one user action. Each task still goes through the main process
+   * admission and cooldown checks; a task it refuses only counts as failed and never raises a global error.
+   */
+  retryTasks = async (ids: readonly string[]): Promise<RemoteTaskRetryResult | null> => {
+    if (this.submitting) return null;
+    const initial = this.snapshot.state;
+    if (this.unconfirmed || !initial?.accountEpoch || !initial.owner) {
+      await this.refresh();
+      return null;
+    }
+    const targets = [...new Set(ids)].slice(0, REMOTE_TASK_RETRY_BATCH_LIMIT);
+    if (!targets.length) return { scheduled: 0, failed: 0 };
+    const generation = this.generation;
+    let interactionId: string | undefined;
+    try { interactionId = crypto.randomUUID(); } catch { /* Settings remain available without analytics. */ }
+    this.telemetry(RemoteTelemetryUiSurface.Settings, RemoteTelemetryUiAction.RetryTask, RemoteTelemetryUiStage.Click, interactionId, undefined, initial.accountEpoch);
+    this.submitting = true;
+    this.update({ busy: true, error: null });
+    const result: RemoteTaskRetryResult = { scheduled: 0, failed: 0 };
+    // After an identity change the state is invalidated; a refresh must not erase that error.
+    let refreshAfter = true;
+    try {
+      for (const id of targets) {
+        if (generation !== this.generation) { refreshAfter = false; return null; }
+        try {
+          const updated = await configureRemoteWithRetryLog(this.getApi(), { retrySessionId: id, expectedAccountEpoch: initial.accountEpoch });
+          if (generation !== this.generation) { refreshAfter = false; return null; }
+          if (!sameIdentity(initial, updated)) {
+            this.invalidate();
+            this.update({ error: RemoteSettingsError.AccountChanged });
+            refreshAfter = false;
+            return null;
+          }
+          this.accept(updated);
+          result.scheduled++;
+        } catch (error) {
+          if (generation !== this.generation) { refreshAfter = false; return null; }
+          if (error instanceof Error && error.message.includes(RemoteSettingsError.AccountChanged)) {
+            this.invalidate();
+            this.update({ error: RemoteSettingsError.AccountChanged });
+            refreshAfter = false;
+            return null;
+          }
+          result.failed++;
+        }
+      }
+      this.telemetry(RemoteTelemetryUiSurface.Settings, RemoteTelemetryUiAction.RetryTask, RemoteTelemetryUiStage.Result, interactionId,
+        result.scheduled > 0 ? 'committed' : 'failed', initial.accountEpoch);
+      return result;
+    } finally {
+      this.submitting = false;
+      this.update({ busy: false });
+      if (refreshAfter) void this.refresh();
     }
   };
 

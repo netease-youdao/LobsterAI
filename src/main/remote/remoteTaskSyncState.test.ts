@@ -6,7 +6,8 @@ import { RemoteInputReason } from '../../shared/remote/input';
 import { RemoteImportValidation } from '../../shared/remote/retention';
 import { finishProjectionFault, grantProjectionProbe, initializeProjectionFaults, projectionFault, recordProjectionFault } from './remoteProjectionFaults';
 import { SyncTelemetry } from './remoteSyncTelemetry';
-import { RemoteTaskSyncState, type TaskSyncContext, TaskSyncFailureReason, TaskSyncPhase } from './remoteTaskSyncState';
+import { classifyTaskSyncFailure } from './remoteTaskSyncPolicy';
+import { RemoteTaskSyncState, TaskRepairReason, type TaskSyncContext, TaskSyncFailureReason, TaskSyncPhase } from './remoteTaskSyncState';
 
 const telemetryEvents = vi.hoisted(() => [] as Array<{ event: string; fields: Record<string, unknown> }>);
 vi.mock('./remoteTelemetry', () => ({
@@ -182,6 +183,32 @@ describe('task fault isolation persistence', () => {
     f.at(10 * 86400001);
     expect(f.state.reserveRepair(context, 's', 'ninth-object')).toBe(false);
     expect(JSON.parse(f.state.get(context, 's')!.repair_json).attempts).toHaveLength(8);
+  });
+  it('grants one more import rebuild to an explicit retry of a task isolated by the spent rebuild budget', () => {
+    const f = fixture(); f.add('s');
+    expect(f.state.reserveRepair(context, 's', TaskRepairReason.ImportRebuild)).toBe(true);
+    expect(f.state.reserveRepair(context, 's', TaskRepairReason.ImportRebuild)).toBe(false);
+    f.state.fail(context, 's', { phase: TaskSyncPhase.Isolated, scope: 'session', reason: TaskSyncFailureReason.ImportRebuildLimit });
+    expect(f.state.manualRetry(context, 's')).toBe(true);
+    expect(f.state.get(context, 's')).toMatchObject({ phase: TaskSyncPhase.Reconciling });
+    expect(JSON.parse(f.state.get(context, 's')!.repair_json).attempts).toEqual([]);
+    expect(f.state.reserveRepair(context, 's', TaskRepairReason.ImportRebuild)).toBe(true);
+    // The 24-hour reservation cap is untouched, so a third rebuild still needs to wait.
+    f.state.fail(context, 's', { phase: TaskSyncPhase.Isolated, scope: 'session', reason: TaskSyncFailureReason.ImportRebuildLimit });
+    f.at(60000); expect(f.state.manualRetry(context, 's')).toBe(true);
+    expect(f.state.reserveRepair(context, 's', TaskRepairReason.ImportRebuild)).toBe(false);
+  });
+  it('keeps other repair keys when retrying and never grants a rebuild for another isolation reason', () => {
+    const f = fixture(); f.add('s'); f.add('t');
+    f.state.reserveRepair(context, 's', TaskRepairReason.RunMapping);
+    f.state.reserveRepair(context, 's', TaskRepairReason.ImportRebuild);
+    f.state.fail(context, 's', { phase: TaskSyncPhase.Isolated, scope: 'session', reason: TaskSyncFailureReason.ImportRebuildLimit });
+    f.state.manualRetry(context, 's');
+    expect(JSON.parse(f.state.get(context, 's')!.repair_json).attempts).toHaveLength(1);
+    f.state.reserveRepair(context, 't', TaskRepairReason.ImportRebuild);
+    f.state.fail(context, 't', { phase: TaskSyncPhase.Isolated, scope: 'session', reason: 'RECORD_INVALID' });
+    f.state.manualRetry(context, 't');
+    expect(JSON.parse(f.state.get(context, 't')!.repair_json).attempts).toHaveLength(1);
   });
   it('does not clear repair budgets during verification or authorize repair with a damaged ledger', () => {
     const f = fixture(); f.add('s');
@@ -487,6 +514,52 @@ describe('task fault isolation persistence', () => {
     f.state.fail(context, 'closed', { phase: TaskSyncPhase.Closed, scope: 'session', reason: 'SESSION_DELETED' });
     expect(f.state.projectionEligible(context, 'isolated')).toBe(false);
     expect(f.state.projectionEligible(context, 'closed')).toBe(false);
+  });
+
+  it('classifies 47001 DEVICE_OFFLINE as transient service backoff and runs a one-time recovery probe for previously isolated offline or capability rows', () => {
+    expect(classifyTaskSyncFailure({
+      code: 47001,
+      httpStatus: 409,
+      data: { reason: TaskSyncFailureReason.DeviceOffline },
+    })).toEqual({
+      phase: TaskSyncPhase.Backoff,
+      scope: 'service',
+      reason: TaskSyncFailureReason.DeviceOffline,
+      retryAfterMs: undefined,
+    });
+
+    const f = fixture();
+    f.add('offline-stuck');
+    f.add('cap-stuck');
+    f.state.fail(context, 'offline-stuck', {
+      phase: TaskSyncPhase.Isolated,
+      scope: 'session',
+      reason: TaskSyncFailureReason.DeviceOffline,
+    });
+    f.state.fail(context, 'cap-stuck', {
+      phase: TaskSyncPhase.Isolated,
+      scope: 'session',
+      reason: TaskSyncFailureReason.Capability,
+    });
+    // Simulate older pre-fix rows that had recovery_probe_version = 1
+    f.db.exec('UPDATE remote_sync_task_state SET recovery_probe_version=1');
+
+    const promoted = f.state.reconcileLegacyFailures(context, () => true);
+    expect(promoted.promotedIds.sort()).toEqual(['cap-stuck', 'offline-stuck']);
+    expect(f.state.get(context, 'offline-stuck')).toMatchObject({
+      phase: TaskSyncPhase.Reconciling,
+      recovery_probe_version: 5,
+    });
+    expect(f.state.get(context, 'cap-stuck')).toMatchObject({
+      phase: TaskSyncPhase.Reconciling,
+      recovery_probe_version: 6,
+    });
+    // Second run is strictly one-shot and does not loop
+    expect(f.state.reconcileLegacyFailures(context, () => true)).toEqual({
+      promotedIds: [],
+      scanned: 0,
+      hasMore: false,
+    });
   });
 
 });

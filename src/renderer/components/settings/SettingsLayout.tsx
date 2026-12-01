@@ -173,13 +173,23 @@ export const SettingsToggleRow: React.FC<{
 /** Groups related settings rows into a labeled bordered card with row dividers. */
 export const SettingsGroup: React.FC<{
   title: string;
+  headerRight?: React.ReactNode;
   children: React.ReactNode;
   footer?: React.ReactNode;
-}> = ({ title, children, footer }) => (
+}> = ({ title, headerRight, children, footer }) => (
   <section className="space-y-2.5">
-    <h4 className="px-1 text-xs font-semibold uppercase tracking-wider text-secondary">
-      {title}
-    </h4>
+    {headerRight ? (
+      <div className="flex items-center justify-between gap-3 px-1">
+        <h4 className="text-xs font-semibold uppercase tracking-wider text-secondary">
+          {title}
+        </h4>
+        <div className="shrink-0">{headerRight}</div>
+      </div>
+    ) : (
+      <h4 className="px-1 text-xs font-semibold uppercase tracking-wider text-secondary">
+        {title}
+      </h4>
+    )}
     <div className="divide-y divide-border rounded-xl border border-border bg-surface">
       {children}
     </div>
