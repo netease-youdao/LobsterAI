@@ -218,6 +218,7 @@ export interface DshBootstrapOptions {
     prepareScheduledTaskSession?: CoworkStore['prepareScheduledTaskSession'];
     getScheduledRunSummary?: CoworkStore['getScheduledRunSummary'];
   };
+  reconcileSession?: (sessionId: string) => Promise<boolean>;
   getDefaultCwd: (agentId?: string) => string;
   getMemoryEnabled?: () => boolean;
   waitForMcpConnections?: (signal: AbortSignal) => Promise<void>;
@@ -1863,6 +1864,7 @@ export class DshBootstrap {
       {
         hostManager: this.hostManager,
         runtimeAdapter: this.runtimeAdapter,
+        reconcileSession: this.options.reconcileSession,
         coworkStore: this.options.coworkStore,
         getDefaultCwd: this.options.getDefaultCwd,
         channelsBridge: this.channelsBridge,

@@ -683,6 +683,7 @@ export class DshExternalSessionSync {
         ? this.coworkStore.getMaxMessageTimestamp?.(coworkSessionId) ?? null
         : null;
 
+    let ingestedMessage = false;
     let ingestedAny = false;
     let latestTitle: string | null = null;
     let lastTurnEnd: ExternalTurnEnd | null = null;
@@ -706,6 +707,7 @@ export class DshExternalSessionSync {
         }
         const persisted = await this.persistExternalMessage(client, dshSessionId, coworkSessionId, msg);
         if (persisted) {
+          ingestedMessage = true;
           ingestedAny = true;
           this.runtimeBridge.emitMessage(coworkSessionId, persisted);
         }
@@ -726,8 +728,11 @@ export class DshExternalSessionSync {
 
     const running = this.summaryCache.get(dshSessionId)?.running ?? summary?.running;
     if (lastTurnEnd && !running && !this.runtimeBridge.isLocallyActiveTurn(coworkSessionId)) {
-      this.applyExternalTurnEnd(coworkSessionId, lastTurnEnd);
-      if (ingestedAny) {
+      const current = this.coworkStore.getSession(coworkSessionId, 0);
+      if (ingestedMessage || syncedSeq >= 0 || current?.status === CoworkSessionStatusValue.Running) {
+        this.applyExternalTurnEnd(coworkSessionId, lastTurnEnd);
+      }
+      if (ingestedMessage) {
         this.runtimeBridge.settleExternalTurnUsage?.(coworkSessionId);
       }
     }

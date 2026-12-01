@@ -98,6 +98,15 @@ export function ownsLocalChildRelay(agent, parentId, messageIds) {
   return open && linked && !foreign;
 }
 
+// dsh-user-approval.setPolicy synchronously appends approval/policy and injects
+// exactly one next-step notice. This pair is also present in older journals.
+const approvalPolicyNames = new Map([['ask', 'ask the user for approval'], ['never', 'never ask the user for approval']]);
+function matchesPolicyNotice(message, text) {
+  return typeof text === 'string' && typeof message?.id === 'string' && message.id.length > 0 && message.role === 'user'
+    && message.source?.kind === 'user-approval' && message.source.rpcId === undefined
+    && message.content?.length === 1 && message.content[0]?.type === 'text' && message.content[0].text === text;
+}
+
 export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, interaction, localSteerIds, desktopStop = false, recordLimit = PAGE_SIZE) {
   const linkedSteers = new Set(Array.isArray(localSteerIds) ? localSteerIds : []);
   const replay = Number.isSafeInteger(afterSeq) && afterSeq >= -1;
@@ -107,6 +116,9 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   const queues = { 'next-turn': [], 'next-step': [] };
   const inheritedIds = new Set();
   const passiveIds = new Map();
+  const policyNotices = new Map();
+  let policyName, expectedNotice;
+  let policyNoticeInTurn = false;
   const pendingChildren = new Set();
   const externalChildren = new Set();
   const pendingCalls = new Map();
@@ -125,7 +137,16 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   const sourceId = message => ['user', 'retry'].includes(message?.source?.kind) ? message.source.rpcId : undefined;
   const owns = message => !inheritedIds.has(message.id) && sourceId(message) === requestId;
   const claim = message => {
-    if (openTurn === null || claimedMessages.has(message.id) || attestedContext(message, passiveIds, originalInputs)) return;
+    if (openTurn === null || attestedContext(message, passiveIds, originalInputs)) return;
+    if (policyNotices.has(message.id)) {
+      if (matchesPolicyNotice(message, policyNotices.get(message.id))) {
+        policyNoticeInTurn = true;
+        return;
+      }
+      sharedTurn = true;
+      foreignInput = true;
+    }
+    if (claimedMessages.has(message.id)) return;
     claimedMessages.add(message.id);
     if (owns(message)) {
       originalInputs.add(message.id);
@@ -144,6 +165,18 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   for (const event of events) {
     const { type, seq, data } = event;
     const inherited = seq < inheritedCount;
+    if (!inherited && expectedNotice && expectedNotice.seq === seq && type === 'agent/inbox/spliced' && data.target === 'next-step'
+      && !data.removedCount && data.inserted?.length === 1 && matchesPolicyNotice(data.inserted[0], expectedNotice.text)) {
+      policyNotices.set(data.inserted[0].id, expectedNotice.text);
+    }
+    expectedNotice = undefined;
+    if (type === 'approval/policy') {
+      const next = approvalPolicyNames.get(data.policy);
+      if (!inherited && policyName && next && next !== policyName) {
+        expectedNotice = { seq: seq + 1, text: `The user changed the approval policy from "${policyName}" to "${next}".` };
+      }
+      policyName = next;
+    }
     const replacement = isCompactionReplacement(event, previous);
     previous = inherited ? undefined : event;
     if (replacement) continue;
@@ -185,6 +218,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       turnRecords = [];
       originalInputs.clear();
       openTurn = data.turn;
+      policyNoticeInTurn = false;
       sharedTurn = false;
       foreignInput = false;
       consumedOwnMessage = false;
@@ -217,17 +251,17 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   }
   const queued = [...queues['next-turn'], ...queues['next-step']];
   const pending = queued.filter(owns);
-  const interactionOwned = !!interaction && (interaction.childId
+  const interactionOwned = !!interaction && !policyNoticeInTurn && (interaction.childId
     ? !ambiguousChildren && !sharedTurn && !externalChildren.has(interaction.childId) && pendingChildren.has(interaction.childId) && status === 'running'
     : !ambiguousChildren && openTurn !== null && ownedTurn === openTurn && !sharedTurn && !!interaction.callId
       && pendingCalls.get(interaction.callId) === interaction.toolName);
-  const mayCancelChildren = !ambiguousChildren && !sharedTurn && (openTurn === null || openTurn === ownedTurn)
+  const mayCancelChildren = !policyNoticeInTurn && !ambiguousChildren && !sharedTurn && (openTurn === null || openTurn === ownedTurn)
     && !queued.some(message => !attestedContext(message, passiveIds, originalInputs) && !owns(message) && !(message.source?.kind === 'subagent-settled' && pendingChildren.has(message.source.senderSessionId)));
-  const localTurn = desktopStop && accepted && openTurn !== null && !ambiguousChildren && !foreignInput
+  const localTurn = !policyNoticeInTurn && desktopStop && accepted && openTurn !== null && !ambiguousChildren && !foreignInput
     && (ownedTurn === openTurn || consumedLocalSteer) && (!sharedTurn || !turnChildren.size);
   return { status: localTurn ? 'running' : status, accepted, ...(interaction ? { interactionOwned } : {}), ...(replay ? { records, hasMore } : {}), pendingItem: pending.length === 1 ? pending[0].id : undefined, turn: ownedTurn,
     hasActiveRun: openTurn !== null || queued.length > 0 || pendingChildren.size > 0,
-    canCancel: (localTurn || !ambiguousChildren && ownedTurn !== null && ownedTurn === openTurn && !sharedTurn)
+    canCancel: !policyNoticeInTurn && (localTurn || !ambiguousChildren && ownedTurn !== null && ownedTurn === openTurn && !sharedTurn)
       && (!pendingChildren.size || mayCancelChildren && ![...pendingChildren].some(id => externalChildren.has(id))),
     cancellableChildren: mayCancelChildren ? [...pendingChildren].filter(id => !externalChildren.has(id)) : [] };
 }
@@ -422,12 +456,45 @@ export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = fa
       revision !== undefined ? WINDOW_SIZE : PAGE_SIZE);
     // A cold log cannot attest current ownership of a live tool/turn.
     const cold = { ...evidence, canCancel: false };
+    if (evidence.status === 'running' && evidence.accepted && evidence.canCancel && !evidence.cancellableChildren.length) cold.mayRepairInterruptedTurn = true;
     if (cold.status === 'running' || cold.status === 'queued') { cold.status = UNKNOWN; cold.interactionOwned = false; }
     if (revision === undefined) return cold;
     if ((await persistence.stat(sessionId))?.revision !== revision) return { status: UNKNOWN };
     return replayPage(persistence, key, revision, payload.afterSeq, cold);
   } finally {
     await handle.close();
+  }
+}
+
+// Only DSH's exclusive writer can establish that an open journal tail lost its owner.
+export async function repairInterruptedRemoteTurn(ctx, payload, interruptedTurnClosers) {
+  const { sessionId, requestId } = payload ?? {};
+  if (typeof sessionId !== 'string' || !sessionId || typeof requestId !== 'string' || !requestId
+    || ctx.get('agents')?.get(sessionId)) return false;
+  const persistence = ctx.get('sessionPersistence');
+  if (!persistence) return false;
+  let writer;
+  try {
+    writer = await persistence.open(sessionId, 'write');
+  } catch (error) {
+    if (error?.name === 'SessionAlreadyOwnedError' || error?.name === 'SessionPersistenceNotFoundError') return false;
+    throw error;
+  }
+  try {
+    const { events } = await writer.read(0);
+    const inspect = rows => inspectRemoteTurn(rows, writer.inheritedEventCount, requestId);
+    const current = inspect(events);
+    if (!current.accepted || current.status !== 'running' || !current.canCancel || current.cancellableChildren.length) return false;
+    // Use the same tool-result and turn closers as native resume, without activating an agent.
+    const closers = interruptedTurnClosers(events);
+    if (!closers.length) return false;
+    const repaired = inspect([...events, ...closers]);
+    if (repaired.status !== 'interrupted' || repaired.hasActiveRun) return false;
+    await writer.append(closers);
+    await writer.flush();
+    return true;
+  } finally {
+    await writer.close();
   }
 }
 

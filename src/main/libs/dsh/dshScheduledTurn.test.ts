@@ -90,6 +90,23 @@ test('normal completion and errors keep their existing outcomes', async () => {
   expect(runtime.eventNames()).toEqual([]);
 });
 
+test('keeps a bound scheduled run reserved after UI completion until terminal evidence settles', async () => {
+  const runtime = new Runtime();
+  const evidence = Promise.withResolvers<void>();
+  runtime.startSession.mockImplementation(() => evidence.promise);
+  const finished = vi.fn();
+  const result = runScheduledTurn(runtime, 'scheduled', 'main', 'Summary', new AbortController().signal, {
+    turnOptions: { localTurnEvidence: { beforeDispatch: vi.fn(), onAccepted: vi.fn() } },
+  }).then(finished);
+  runtime.emit('complete', 'scheduled');
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(finished).not.toHaveBeenCalled();
+  evidence.resolve();
+  await result;
+  expect(finished).toHaveBeenCalledExactlyOnceWith(false);
+  expect(runtime.eventNames()).toEqual([]);
+});
+
 test('timeoutSeconds cancels a hung turn via stopSession and rejects with a timeout error', async () => {
   const runtime = new Runtime();
   const signal = new AbortController().signal;

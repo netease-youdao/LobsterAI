@@ -542,6 +542,201 @@ describe('DshExternalSessionSync', () => {
     expect(h.bindingStore.getByCoworkSessionId('cw-takeover')).toBeNull();
   });
 
+  test('reconcileByCoworkSessionId does not emit sessionStatus or touch status for migrated sessions with no new messages', async () => {
+    const h = createHarness();
+    h.seedSession({
+      id: 'cw-migrated',
+      claudeSessionId: 'dsh:dsh-migrated',
+      status: CoworkSessionStatusValue.Completed,
+      messages: [
+        { id: 'old-u', type: 'user', content: 'Migrated question', timestamp: 5000 },
+        { id: 'old-a', type: 'assistant', content: 'Migrated answer', timestamp: 5100 },
+      ],
+    });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'cw-migrated', dshSessionId: 'dsh-migrated', syncedSeq: -1 });
+    const updateSpy = vi.spyOn(h.coworkStore, 'updateSession');
+
+    const client = new FakeDshClient();
+    client.getSessionEvents.mockResolvedValue({
+      records: [
+        {
+          event: {
+            seq: 1,
+            type: DshDurableEventType.UserMessage,
+            time: 5000,
+            data: { source: { kind: 'user' }, message: { content: [{ type: 'text', text: 'Migrated question' }] } },
+          },
+        },
+        {
+          event: {
+            seq: 2,
+            type: DshDurableEventType.AssistantMessage,
+            time: 5100,
+            data: { message: { content: [{ type: 'text', text: 'Migrated answer' }] } },
+          },
+        },
+        {
+          event: {
+            seq: 3,
+            type: DshDurableEventType.TurnEnd,
+            time: 5105,
+            data: { reason: { kind: 'completed' } },
+          },
+        },
+      ],
+      hasMore: false,
+    });
+
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+
+    await h.sync.reconcileByCoworkSessionId('cw-migrated');
+
+    expect(h.bindingStore.getByDshSessionId('dsh-migrated')?.syncedSeq).toBe(3);
+    expect(h.emitted.statuses).toEqual([]);
+    expect(h.emitted.settledTurnUsageSessionIds).toEqual([]);
+    expect(updateSpy).not.toHaveBeenCalled();
+  });
+
+  test('reconcileByCoworkSessionId does not emit sessionStatus when only a title event arrives without new messages', async () => {
+    const h = createHarness();
+    h.seedSession({
+      id: 'cw-title-only',
+      claudeSessionId: 'dsh:dsh-title-only',
+      title: 'Old Title',
+      status: CoworkSessionStatusValue.Completed,
+      messages: [
+        { id: 'old-u', type: 'user', content: 'Migrated question', timestamp: 5000 },
+      ],
+    });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'cw-title-only', dshSessionId: 'dsh-title-only', syncedSeq: -1 });
+
+    const client = new FakeDshClient();
+    client.getSessionEvents.mockResolvedValue({
+      records: [
+        {
+          event: {
+            seq: 1,
+            type: DshDurableEventType.SessionTitle,
+            time: 5005,
+            data: { title: 'Projected Title' },
+          },
+        },
+        {
+          event: {
+            seq: 2,
+            type: DshDurableEventType.TurnEnd,
+            time: 5010,
+            data: { reason: { kind: 'completed' } },
+          },
+        },
+      ],
+      hasMore: false,
+    });
+
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+
+    await h.sync.reconcileByCoworkSessionId('cw-title-only');
+
+    expect(h.sessions.get('cw-title-only')!.title).toBe('Projected Title');
+    expect(h.emitted.statuses).toEqual([]);
+    expect(h.emitted.settledTurnUsageSessionIds).toEqual([]);
+  });
+
+  test('reconcileByCoworkSessionId still settles a running session on turnEnd without new messages', async () => {
+    const h = createHarness();
+    h.seedSession({
+      id: 'cw-running',
+      claudeSessionId: 'dsh:dsh-running',
+      status: CoworkSessionStatusValue.Running,
+      messages: [
+        { id: 'm-1', type: 'user', content: 'Hello', timestamp: 5000 },
+      ],
+    });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'cw-running', dshSessionId: 'dsh-running', syncedSeq: 1 });
+
+    const client = new FakeDshClient();
+    client.getSessionEvents.mockResolvedValue({
+      records: [
+        {
+          event: {
+            seq: 2,
+            type: DshDurableEventType.TurnEnd,
+            time: 6000,
+            data: { reason: { kind: 'completed' } },
+          },
+        },
+      ],
+      hasMore: false,
+    });
+
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+
+    await h.sync.reconcileByCoworkSessionId('cw-running');
+
+    expect(h.sessions.get('cw-running')!.status).toBe(CoworkSessionStatusValue.Completed);
+    expect(h.emitted.statuses).toEqual([
+      { sessionId: 'cw-running', status: CoworkSessionStatusValue.Completed },
+    ]);
+  });
+
+  test('reconcileByCoworkSessionId emits completed status and settles turn usage when new messages are ingested', async () => {
+    const h = createHarness();
+    h.seedSession({
+      id: 'cw-new-turn',
+      claudeSessionId: 'dsh:dsh-new-turn',
+      status: CoworkSessionStatusValue.Completed,
+      messages: [
+        { id: 'old-u', type: 'user', content: 'Earlier prompt', timestamp: 5000 },
+      ],
+    });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'cw-new-turn', dshSessionId: 'dsh-new-turn', syncedSeq: -1 });
+
+    const client = new FakeDshClient();
+    client.getSessionEvents.mockResolvedValue({
+      records: [
+        {
+          event: {
+            seq: 3,
+            type: DshDurableEventType.UserMessage,
+            time: 10000,
+            data: { source: { kind: 'user', rpcId: 'ext-1' }, message: { content: [{ type: 'text', text: 'Follow up' }] } },
+          },
+        },
+        {
+          event: {
+            seq: 4,
+            type: DshDurableEventType.AssistantMessage,
+            time: 10005,
+            data: { message: { content: [{ type: 'text', text: 'Follow up answer' }] } },
+          },
+        },
+        {
+          event: {
+            seq: 5,
+            type: DshDurableEventType.TurnEnd,
+            time: 10010,
+            data: { reason: { kind: 'completed' } },
+          },
+        },
+      ],
+      hasMore: false,
+    });
+
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+
+    await h.sync.reconcileByCoworkSessionId('cw-new-turn');
+
+    expect(h.emitted.messages).toHaveLength(2);
+    expect(h.emitted.statuses).toEqual([
+      { sessionId: 'cw-new-turn', status: CoworkSessionStatusValue.Completed },
+    ]);
+    expect(h.emitted.settledTurnUsageSessionIds).toEqual(['cw-new-turn']);
+  });
+
   test('routes external session in main workspace to main even when another agent shares that cwd', async () => {
     const h = createHarness({
       agents: [

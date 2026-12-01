@@ -136,6 +136,7 @@ export const DshOpsAction = {
   ApplyModelOperation: 'applyModelOperation',
   InspectModelOperation: 'inspectModelOperation',
   InspectRemoteTurn: 'inspectRemoteTurn',
+  RepairInterruptedRemoteTurn: 'repairInterruptedRemoteTurn',
   CancelRemoteTurn: 'cancelRemoteTurn',
   CancelDesktopTurn: 'cancelDesktopTurn',
   CancelBoundDesktopTurn: 'cancelBoundDesktopTurn',

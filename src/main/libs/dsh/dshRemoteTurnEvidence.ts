@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
+import { TaskStatus } from '../../../scheduledTask/constants';
 import { DSH_SESSION_ID_PREFIX, DshOpsAction } from '../../../shared/dshEngine/hostConstants';
+import { RemoteRunStatus } from '../../../shared/remote/constants';
 import type { CoworkStore } from '../../coworkStore';
 import type { RemoteStore } from '../../remote/remoteStore';
 import type { CoworkSessionRecoverySnapshot } from '../agentEngine/types';
@@ -15,7 +17,7 @@ export const DshRemoteTurnStatus = {
   Succeeded: 'succeeded', Failed: 'failed', Cancelled: 'cancelled', Interrupted: 'interrupted',
 } as const;
 type DshRemoteTurnStatus = typeof DshRemoteTurnStatus[keyof typeof DshRemoteTurnStatus];
-type Evidence = { status: DshRemoteTurnStatus; turn?: number; canCancel?: boolean; hasActiveRun?: boolean; records?: Record<string, unknown>[]; hasMore?: boolean; overflowRollbackSession?: string };
+type Evidence = { status: DshRemoteTurnStatus; turn?: number; canCancel?: boolean; hasActiveRun?: boolean; records?: Record<string, unknown>[]; hasMore?: boolean; mayRepairInterruptedTurn?: boolean; overflowRollbackSession?: string };
 interface Binding {
   gatewayBootId: string;
   sessionKey: string;
@@ -83,7 +85,7 @@ export class DshRemoteTurnEvidence {
 
   constructor(
     private readonly getStore: () => { remote?: RemoteStore; runSessionTransaction: CoworkStore['runSessionTransaction'];
-      getSession(id: string, limit?: number): { claudeSessionId?: string | null } | null | undefined },
+      getSession(id: string, limit?: number): { claudeSessionId?: string | null; scheduledTaskId?: string | null } | null | undefined },
     private readonly getClient: () => DshTypertClient | null,
     private readonly applyPage?: (id: string, nativeId: string, requestId: string, events: Record<string, unknown>[]) => void,
   ) {}
@@ -173,9 +175,37 @@ export class DshRemoteTurnEvidence {
     }
   }
 
-  async query(sessionId: string, requestId?: string, beforeApply?: () => void): Promise<CoworkSessionRecoverySnapshot | null> {
+  // Older scheduled retries could replace the native session before failing dispatch.
+  // Only inspect the previous scheduler receipt. Never replay into or control its successor.
+  private async previousScheduledOutcome(sessionId: string, requestId: string, check: () => void): Promise<CoworkSessionRecoverySnapshot | null> {
+    const cowork = this.getStore();
+    const remote = cowork.remote;
+    const client = this.getClient();
+    const taskId = cowork.getSession(sessionId, 0)?.scheduledTaskId;
+    if (!remote || !client || !taskId) return null;
+    const original = remote.get<Binding>(`gatewayRun:${sessionId}`);
+    const run = remote.run(sessionId);
+    if (!original?.sessionKey || original.gatewayBootId !== DSH_REMOTE_BINDING_VERSION || original.runId !== requestId
+      || original.remoteRunId !== run?.runId || run.status !== RemoteRunStatus.Reconciling
+      || !remote.db.prepare('SELECT 1 FROM lobster_scheduled_task_runs WHERE id=? AND session_id=? AND task_id=? AND status=?')
+        .get(requestId, sessionId, taskId, TaskStatus.Success)) return null;
+    check();
+    const proof = await client.callOps(DshOpsAction.InspectRemoteTurn, { sessionId: original.sessionKey, requestId }, AbortSignal.timeout(4_000));
+    check();
+    if (proof.accepted !== true || proof.status !== DshRemoteTurnStatus.Succeeded || proof.hasActiveRun !== false) return null;
+    return { runId: requestId, sessionKey: original.sessionKey, gatewayBootId: original.gatewayBootId,
+      status: DshRemoteTurnStatus.Succeeded, hasActiveRun: false };
+  }
+
+  async query(sessionId: string, requestId?: string, beforeApply?: () => void, repairInterrupted = false): Promise<CoworkSessionRecoverySnapshot | null> {
     const binding = this.binding(sessionId, requestId);
-    if (!binding) return this.queryRolledBackFailure(sessionId, requestId, beforeApply);
+    if (!binding) {
+      if (beforeApply && requestId) {
+        const scheduled = await this.previousScheduledOutcome(sessionId, requestId, beforeApply);
+        if (scheduled) return scheduled;
+      }
+      return this.queryRolledBackFailure(sessionId, requestId, beforeApply);
+    }
     const client = this.getClient();
     if (!client) return null;
     const cowork = this.getStore();
@@ -191,6 +221,15 @@ export class DshRemoteTurnEvidence {
       const current = this.binding(sessionId, binding.runId);
       if (current?.sessionKey !== binding.sessionKey || current.remoteRunId !== binding.remoteRunId) return null;
       beforeApply?.();
+      if (repairInterrupted && beforeApply && evidence.mayRepairInterruptedTurn === true) {
+        repairInterrupted = false;
+        if (await client.callOps<boolean>(DshOpsAction.RepairInterruptedRemoteTurn, {
+          sessionId: binding.sessionKey, requestId: binding.runId,
+        }, AbortSignal.timeout(4_000), beforeApply) === true) {
+          beforeApply();
+          continue; // Re-read the committed native terminal and replay through the normal cursor.
+        }
+      }
       if (afterSeq === undefined || !this.applyPage || !store) break;
       if (!evidence.records?.length) {
         if (evidence.hasMore || evidence.status !== DshRemoteTurnStatus.Unknown && !Array.isArray(evidence.records)) throw new Error('Incomplete DSH transcript page');

@@ -2341,6 +2341,7 @@ let cachedSubscriptionStatus: string = AuthSubscriptionStatus.Free;
 let cachedMediaGenerationEntitled = false;
 let coworkRuntimeForwarderBound = false;
 let preventSleepBlockerId: number | null = null;
+let remoteSessionCommands: SessionCommandService | null = null;
 let remoteSettingsController: RemoteSettingsController | null = null;
 let appUpdateCoordinator: AppUpdateCoordinator | null = null;
 let resolveAppUpdateGraySession: () => AppUpdateGraySession | null = () => null;
@@ -2502,6 +2503,7 @@ const getDshBootstrap = (): DshBootstrap => {
       db: getStore().getDatabase(),
       skillsDir: path.join(userDataDir, 'SKILLs'),
       emailConfigDir: getSkillManager().getEmailConfigDir(),
+      reconcileSession: async id => await remoteSessionCommands?.reconcileSession(id) ?? false,
       coworkStore: {
         runSessionTransaction: operation => storeInstance.runSessionTransaction(operation),
         remote: storeInstance.remote,
@@ -5579,7 +5581,6 @@ if (!gotTheLock) {
     await remoteBridge?.prepareFileRun(sessionId, [cwd, app.getPath('desktop')]);
   };
   let remoteLocalGc: RemoteLocalGc | null = null;
-  let remoteSessionCommands: SessionCommandService | null = null;
   let ownershipAssociations: OwnershipAssociationService | null = null;
   const ownershipBootId = crypto.randomUUID();
   let ownershipAccountEpoch = 0;
