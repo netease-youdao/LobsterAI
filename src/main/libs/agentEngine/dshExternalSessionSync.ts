@@ -641,6 +641,7 @@ export class DshExternalSessionSync {
         ? this.coworkStore.getMaxMessageTimestamp?.(coworkSessionId) ?? null
         : null;
 
+    let ingestedMessage = false;
     let ingestedAny = false;
     let latestTitle: string | null = null;
     let lastTurnEnd: Extract<TranslatedDshDurableEvent, { kind: 'turnEnd' }> | null = null;
@@ -664,6 +665,7 @@ export class DshExternalSessionSync {
         }
         const persisted = await this.persistExternalMessage(client, dshSessionId, coworkSessionId, msg);
         if (persisted) {
+          ingestedMessage = true;
           ingestedAny = true;
           this.runtimeBridge.emitMessage(coworkSessionId, persisted);
         }
@@ -688,10 +690,15 @@ export class DshExternalSessionSync {
         : lastTurnEnd.aborted
           ? CoworkSessionStatusValue.Idle
           : CoworkSessionStatusValue.Completed;
-      this.coworkStore.updateSession(coworkSessionId, { status: nextStatus });
-      this.runtimeBridge.emitSessionStatus(coworkSessionId, nextStatus);
-      if (ingestedAny) {
-        this.runtimeBridge.settleExternalTurnUsage?.(coworkSessionId);
+      const current = this.coworkStore.getSession(coworkSessionId, 0);
+      const shouldApplyTurnEnd =
+        ingestedMessage || current?.status === CoworkSessionStatusValue.Running;
+      if (shouldApplyTurnEnd) {
+        this.coworkStore.updateSession(coworkSessionId, { status: nextStatus });
+        this.runtimeBridge.emitSessionStatus(coworkSessionId, nextStatus);
+        if (ingestedMessage) {
+          this.runtimeBridge.settleExternalTurnUsage?.(coworkSessionId);
+        }
       }
     }
 

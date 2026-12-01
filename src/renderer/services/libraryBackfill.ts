@@ -84,13 +84,17 @@ const runLibraryBackfill = async (): Promise<void> => {
 
     for (const summary of sessionsResult.sessions) {
       await waitForIdle();
-      const sessionResult = await window.electron.cowork.getSession(summary.id);
-      if (!sessionResult.success || !sessionResult.session) continue;
+      let sessionCwd = summary.cwd;
+      if (typeof sessionCwd !== 'string') {
+        const sessionResult = await window.electron.cowork.getSession(summary.id);
+        if (!sessionResult.success || !sessionResult.session) continue;
+        sessionCwd = sessionResult.session.cwd;
+      }
       const messages = await loadAllMessages(summary.id);
       const candidates = collectSessionArtifacts(
         messages,
         summary.id,
-        sessionResult.session.cwd,
+        sessionCwd,
       ).map((artifact): LibraryArtifactCandidate | null => {
         if (!artifact.filePath || !isLibraryArtifactType(artifact.type)) return null;
         return {

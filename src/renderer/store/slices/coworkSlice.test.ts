@@ -1049,6 +1049,66 @@ test('updateSessionStatus does not mark the active completed session unread', ()
   expect(completedState.unreadSessionIds).toEqual([]);
 });
 
+test('updateSessionStatus ignores redundant completed status on an already-completed inactive session', () => {
+  const state = coworkReducer(undefined, setSessions([{
+    id: 'session-1',
+    title: 'Already completed task',
+    scheduledTaskId: null,
+    status: CoworkSessionStatusValue.Completed,
+    pinned: false,
+    agentId: 'main',
+    createdAt: 1,
+    updatedAt: 100,
+  }]));
+
+  const nextState = coworkReducer(
+    state,
+    updateSessionStatus({
+      sessionId: 'session-1',
+      status: CoworkSessionStatusValue.Completed,
+    }),
+  );
+
+  expect(nextState.unreadSessionIds).toEqual([]);
+  expect(nextState.completedUnreadSessionIds).toEqual([]);
+  expect(nextState.sessions[0].updatedAt).toBe(100);
+});
+
+test('updateSessionStatus preserves existing unread state on redundant completed status', () => {
+  let state = coworkReducer(undefined, setSessions([{
+    id: 'session-1',
+    title: 'Unread completed task',
+    scheduledTaskId: null,
+    status: CoworkSessionStatusValue.Running,
+    pinned: false,
+    agentId: 'main',
+    createdAt: 1,
+    updatedAt: 1,
+  }]));
+  state = coworkReducer(state, updateSessionStatus({
+    sessionId: 'session-1',
+    status: CoworkSessionStatusValue.Completed,
+  }));
+
+  const nextState = coworkReducer(state, updateSessionStatus({
+    sessionId: 'session-1',
+    status: CoworkSessionStatusValue.Completed,
+  }));
+
+  expect(nextState.unreadSessionIds).toEqual(['session-1']);
+  expect(nextState.completedUnreadSessionIds).toEqual(['session-1']);
+});
+
+test('updateSessionStatus marks an unloaded completed session unread', () => {
+  const state = coworkReducer(undefined, updateSessionStatus({
+    sessionId: 'other-agent-session',
+    status: CoworkSessionStatusValue.Completed,
+  }));
+
+  expect(state.unreadSessionIds).toEqual(['other-agent-session']);
+  expect(state.completedUnreadSessionIds).toEqual(['other-agent-session']);
+});
+
 test('updateToolUseMediaStatus preserves the highest media poll count', () => {
   const state = coworkReducer(undefined, setCurrentSession(makeSession({
     messages: [{
