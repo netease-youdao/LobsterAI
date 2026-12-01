@@ -85,6 +85,9 @@ export class SessionCommandService {
     try {
       const run = this.store.remote.run(sessionId);
       if (!run || terminal.has(run.status)) return;
+      // A passive DSH terminal has no native request ID. A reserved desktop or mobile
+      // run may already own this session before its gateway binding has been created.
+      if (gatewayRunId === '' && !this.store.remote.isPassiveRun(sessionId, run.runId)) return;
       const mapping = this.store.remote.get<{ runId: string; remoteRunId: string; gatewayBootId?: string }>(`gatewayRun:${sessionId}`);
       if (gatewayRunId) {
         if (mapping?.runId !== gatewayRunId || mapping.remoteRunId !== run.runId) return;

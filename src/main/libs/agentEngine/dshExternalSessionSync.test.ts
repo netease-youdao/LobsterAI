@@ -2,11 +2,13 @@ import Database from 'better-sqlite3';
 import { EventEmitter } from 'events';
 import { describe, expect, test, vi } from 'vitest';
 
+import { AgentId } from '../../../shared/agent/constants';
 import {
   CoworkSessionSource,
   type CoworkSessionStatus,
   CoworkSessionStatusValue,
 } from '../../../shared/cowork/constants';
+import { RemoteRunStatus } from '../../../shared/remote/constants';
 import type { CoworkMessage } from '../../coworkStore';
 import {
   ensureLocalDshSessionBindingsTable,
@@ -142,6 +144,7 @@ function createHarness(options: {
     statuses: [] as Array<{ sessionId: string; status: CoworkSessionStatus }>,
     completes: [] as Array<{ sessionId: string; claudeSessionId: string }>,
     errors: [] as Array<{ sessionId: string; error: string }>,
+    externalRunTerminations: [] as Array<{ sessionId: string; status: string }>,
     sessionsChanged: [] as string[][],
     mappedDshToCowork: new Map<string, string>(),
     registeredTurnUsages: [] as Array<{ traceId: string; coworkSessionId: string; userMessage: string; title?: string }>,
@@ -163,6 +166,8 @@ function createHarness(options: {
     emitSessionStatus: (sessionId, status) => emitted.statuses.push({ sessionId, status }),
     emitComplete: (sessionId, claudeSessionId) => emitted.completes.push({ sessionId, claudeSessionId }),
     emitError: (sessionId, error) => emitted.errors.push({ sessionId, error }),
+    emitExternalRunTerminated: (sessionId, status) =>
+      emitted.externalRunTerminations.push({ sessionId, status }),
     notifySessionsChanged: (sessionIds) => emitted.sessionsChanged.push(sessionIds),
     registerExternalTurnUsageContext: (params) => emitted.registeredTurnUsages.push(params),
     settleExternalTurnUsage: (coworkSessionId) => emitted.settledTurnUsageSessionIds.push(coworkSessionId),
@@ -500,5 +505,132 @@ describe('DshExternalSessionSync', () => {
     h.sync.handleCoworkSessionDeleted('cw-takeover');
     expect(h.sync.hasActivePassiveFollow('dsh-takeover')).toBe(false);
     expect(h.bindingStore.getByCoworkSessionId('cw-takeover')).toBeNull();
+  });
+
+  test('routes external session in main workspace to main even when another agent shares that cwd', async () => {
+    const h = createHarness({
+      agents: [
+        { id: AgentId.Main, workingDirectory: '', enabled: true },
+        { id: 'app', workingDirectory: '/default-work', enabled: true },
+      ],
+    });
+    const client = new FakeDshClient();
+    client.listSessions.mockResolvedValue({
+      items: [
+        {
+          sessionId: 'dsh-main-tie',
+          cwd: '/default-work',
+          running: false,
+          blank: false,
+          updatedAt: 5000,
+        },
+      ],
+    });
+    client.getSessionEvents.mockResolvedValue({
+      records: [
+        {
+          event: {
+            seq: 1,
+            type: DshDurableEventType.UserMessage,
+            time: 5000,
+            data: { content: '怎么这么慢', source: { kind: 'user', rpcId: 'ext-rpc' } },
+          },
+        },
+        {
+          event: {
+            seq: 2,
+            type: DshDurableEventType.TurnEnd,
+            time: 5100,
+            data: { reason: { kind: 'completed' } },
+          },
+        },
+      ],
+      hasMore: false,
+    });
+
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks(12);
+
+    const created = [...h.sessions.values()].find((s) => s.claudeSessionId === 'dsh:dsh-main-tie');
+    expect(created).toBeDefined();
+    expect(created?.agentId).toBe(AgentId.Main);
+    expect(h.emitted.externalRunTerminations).toContainEqual({
+      sessionId: created!.id,
+      status: RemoteRunStatus.Succeeded,
+    });
+  });
+
+  test('emits external run termination when passive follow observes an aborted turn', async () => {
+    const h = createHarness();
+    h.seedSession({ id: 'cw-abort', claudeSessionId: 'dsh:dsh-abort' });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'cw-abort', dshSessionId: 'dsh-abort', syncedSeq: 1 });
+
+    const client = new FakeDshClient();
+    client.followSession.mockImplementation(async function* () {
+      yield { type: 'snapshot', header: { cwd: '/work' }, records: [] };
+      yield { type: 'event', event: { seq: 2, type: DshDurableEventType.TurnStart, time: 1000, data: {} } };
+      yield {
+        type: 'event',
+        event: {
+          seq: 3,
+          type: DshDurableEventType.TurnEnd,
+          time: 1200,
+          data: { reason: { kind: 'aborted', reason: { kind: 'user' } } },
+        },
+      };
+    });
+
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+
+    client.emit('remote:api-session/status', 'dsh-abort', true);
+    await flushMicrotasks(12);
+
+    expect(h.sessions.get('cw-abort')?.status).toBe(CoworkSessionStatusValue.Idle);
+    expect(h.emitted.completes).toEqual([]);
+    expect(h.emitted.externalRunTerminations).toContainEqual({
+      sessionId: 'cw-abort',
+      status: RemoteRunStatus.Cancelled,
+    });
+  });
+  test('does not apply an earlier terminal event when a newer turn has already started', async () => {
+    const h = createHarness();
+    h.seedSession({ id: 'cw-next', claudeSessionId: 'dsh:next', status: CoworkSessionStatusValue.Running });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'cw-next', dshSessionId: 'next', syncedSeq: 1 });
+    const client = new FakeDshClient();
+    client.getSessionEvents.mockResolvedValue({
+      records: [
+        { event: { seq: 2, type: DshDurableEventType.TurnEnd, data: { reason: { kind: 'completed' } } } },
+        { event: { seq: 3, type: DshDurableEventType.TurnStart, data: {} } },
+      ],
+      hasMore: false,
+    });
+
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await h.sync.reconcileByCoworkSessionId('cw-next');
+
+    expect(h.sessions.get('cw-next')?.status).toBe(CoworkSessionStatusValue.Running);
+    expect(h.emitted.externalRunTerminations).toEqual([]);
+  });
+
+  test('settles a missed cancellation when an idle status arrives after the follow stream closes', async () => {
+    const h = createHarness();
+    h.seedSession({ id: 'cw-gap', claudeSessionId: 'dsh:gap' });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'cw-gap', dshSessionId: 'gap', syncedSeq: 1 });
+    const client = new FakeDshClient();
+    client.listSessions.mockResolvedValue({ items: [{ sessionId: 'gap', running: true }] });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+    expect(h.sync.hasActivePassiveFollow('gap')).toBe(false);
+
+    client.getSessionEvents.mockResolvedValue({
+      records: [{ event: { seq: 2, type: DshDurableEventType.TurnEnd, data: { reason: { kind: 'aborted' } } } }],
+      hasMore: false,
+    });
+    client.emit('remote:api-session/status', 'gap', false);
+    await flushMicrotasks(12);
+
+    expect(h.sessions.get('cw-gap')?.status).toBe(CoworkSessionStatusValue.Idle);
+    expect(h.emitted.externalRunTerminations).toEqual([{ sessionId: 'cw-gap', status: RemoteRunStatus.Cancelled }]);
   });
 });

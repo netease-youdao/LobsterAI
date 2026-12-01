@@ -5,6 +5,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, expect, it, vi } from 'vitest';
 
+import { RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteQuestion } from '../../shared/remote/questions';
 import { RemoteTelemetryEvent } from '../../shared/remote/telemetry';
 import type { CoworkStore } from '../coworkStore';
@@ -629,4 +630,31 @@ it('keeps a failed permission observer unknown and still delivers the desktop pe
   expect(remote.run('local')?.status).toBe('reconciling');
   expect(runtime.respondToPermissionConfirmed).not.toHaveBeenCalled();
   persist.mockRestore();
+});
+
+it('keeps a reconciling run fenced until an external cancellation is observed', () => {
+  const { runtime, remote } = fixture();
+  remote.updateRun('local', RemoteRunStatus.Reconciling);
+  runtime.emit('sessionStatus', 'local', RemoteRunStatus.Running);
+  expect(remote.run('local')?.status).toBe(RemoteRunStatus.Reconciling);
+
+  remote.updateRun('local', RemoteRunStatus.Succeeded);
+  runtime.emit('sessionStatus', 'local', RemoteRunStatus.Running);
+  expect(remote.run('local')?.status).toBe(RemoteRunStatus.Running);
+  runtime.emit('runTermination', 'local', '', RemoteRunStatus.Cancelled);
+  expect(remote.run('local')?.status).toBe(RemoteRunStatus.Cancelled);
+});
+
+it('ignores an external terminal while a desktop or mobile submission is waiting for its native binding', () => {
+  const { runtime, remote } = fixture();
+  remote.updateRun('local', RemoteRunStatus.Succeeded);
+  remote.beginRun('local', 'new-desktop');
+  remote.prepareLocalDispatch('local');
+  runtime.emit('runTermination', 'local', '', RemoteRunStatus.Cancelled);
+  expect(remote.run('local')?.status).toBe(RemoteRunStatus.Starting);
+
+  remote.updateRun('local', RemoteRunStatus.Succeeded);
+  remote.beginRun('local', 'new-mobile', 'mobile-command');
+  runtime.emit('runTermination', 'local', '', RemoteRunStatus.Succeeded);
+  expect(remote.run('local')?.status).toBe(RemoteRunStatus.Starting);
 });
