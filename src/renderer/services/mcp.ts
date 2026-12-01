@@ -4,6 +4,7 @@ import {
   type McpToolDiscoveryRequest,
   type McpToolDiscoveryResult,
 } from '../../shared/mcp/toolDiscovery';
+import { selectMarketplaceRegistry } from '../data/mcpRegistry';
 import { McpMarketplaceCategoryInfo, McpRegistryEntry, McpServerConfig, McpServerFormData } from '../types/mcp';
 import { isTestModeEnabled } from './endpoints';
 import { LogReporterAction, reportYdAnalyzer } from './logReporter';
@@ -12,7 +13,6 @@ import {
   shouldCacheMcpMarketplaceResult,
   writeMcpMarketplaceCache,
 } from './mcpMarketplaceCache';
-import { convertMarketplaceToRegistry } from './mcpMarketplaceInstall';
 
 function getMcpAnalyticsSource(server: McpServerConfig): string {
   if (server.isBuiltIn) return 'built_in';
@@ -75,6 +75,14 @@ class McpService {
   }
 
   /** Connects to the server described by the form and lists its tools. */
+  async toolsReady(id: string): Promise<boolean> {
+    try {
+      return await window.electron.mcp.toolsReady(id);
+    } catch {
+      return false;
+    }
+  }
+
   async listTools(request: McpToolDiscoveryRequest): Promise<McpToolDiscoveryResult> {
     try {
       return await window.electron.mcp.listTools(request);
@@ -260,7 +268,7 @@ class McpService {
         if (shouldCacheMcpMarketplaceResult(result.source)) {
           writeMcpMarketplaceCache(window.localStorage, requestedTestMode, result.data);
         }
-        const registry = convertMarketplaceToRegistry(result.data.servers);
+        const registry = selectMarketplaceRegistry(result.data.featuredConnectors, requestedTestMode);
         return { registry, categories: result.data.categories };
       }
       return null;
@@ -275,10 +283,11 @@ class McpService {
     registry: McpRegistryEntry[];
     categories: McpMarketplaceCategoryInfo[];
   } | null {
-    const cached = readMcpMarketplaceCache(window.localStorage, isTestModeEnabled());
+    const testMode = isTestModeEnabled();
+    const cached = readMcpMarketplaceCache(window.localStorage, testMode);
     if (!cached) return null;
     return {
-      registry: convertMarketplaceToRegistry(cached.servers),
+      registry: selectMarketplaceRegistry(cached.featuredConnectors, testMode),
       categories: cached.categories,
     };
   }

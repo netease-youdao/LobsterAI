@@ -10,6 +10,12 @@
     "lobsterai-image-processing": { "order": 45, "enabled": true, "alwaysEnabled": true },
     "frontend-design": { "order": 100, "enabled": true, "alwaysEnabled": true },
     "imap-smtp-email": { "order": 211, "enabled": true, "alwaysEnabled": true },
+    "connector-wecom": { "enabled": false },
+    "connector-feishu": { "enabled": false },
+    "connector-dingtalk": { "enabled": false },
+    "connector-github": { "enabled": false },
+    "pkulaw": { "enabled": false },
+    "baidu-drive": { "enabled": false },
     "skill-creator": { "order": 300, "enabled": true, "alwaysEnabled": true }
   }
 }

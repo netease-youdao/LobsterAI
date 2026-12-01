@@ -24,6 +24,7 @@ const EXPIRED_NON_REFRESHABLE_GRACE_MS = 250;
 export interface McpOAuthTokenRecord {
   serverId: string;
   accessToken: string;
+  githubAppSlug?: string;
   refreshToken?: string;
   tokenType: string;
   mailAuthorizationId?: string;
@@ -477,6 +478,7 @@ export class McpOAuthManager {
     redirectUri: string;
     clientName?: string;
     scope?: string;
+    signal?: AbortSignal;
   }): Promise<McpOAuthClientCredentials> {
     const payload: Record<string, unknown> = {
       client_name: options.clientName ?? 'LobsterAI',
@@ -488,6 +490,7 @@ export class McpOAuthManager {
     };
 
     const res = await this.fetcher(options.registrationEndpoint, {
+      signal: options.signal,
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -522,6 +525,7 @@ export class McpOAuthManager {
   }
 
   beginPkceFlow(options: {
+    state?: string;
     serverId: string;
     metadata: McpOAuthMetadata;
     clientId: string;
@@ -532,7 +536,7 @@ export class McpOAuthManager {
     resource?: string;
   }): McpOAuthPkceStart {
     const { codeVerifier, codeChallenge } = generatePkcePair();
-    const state = randomBytes(16).toString('base64url');
+    const state = options.state ?? randomBytes(16).toString('base64url');
     const effectiveScope = options.scope ?? options.metadata.defaultScope;
     const effectiveResource = options.resource ?? options.metadata.resource;
 
@@ -569,7 +573,18 @@ export class McpOAuthManager {
     return pkce;
   }
 
-  async completePkceFlow(state: string, code: string): Promise<McpOAuthTokenRecord> {
+  discardPkceFlow(state: string): void {
+    this.pendingFlows.delete(state);
+  }
+
+  async completePkceFlow(state: string, code: string, signal?: AbortSignal): Promise<McpOAuthTokenRecord> {
+    const token = await this.exchangePkceCode(state, code, signal);
+    signal?.throwIfAborted();
+    this.saveToken(token);
+    return token;
+  }
+
+  async exchangePkceCode(state: string, code: string, signal?: AbortSignal): Promise<McpOAuthTokenRecord> {
     const flow = this.pendingFlows.get(state);
     if (!flow) {
       throw new Error('Unknown or expired MCP OAuth state');
@@ -600,6 +615,7 @@ export class McpOAuthManager {
     });
 
     const res = await this.fetcher(flow.pkce.tokenEndpoint, {
+      signal,
       method: 'POST',
       headers,
       body: params.toString(),
@@ -639,7 +655,7 @@ export class McpOAuthManager {
       ...(flow.pkce.resource ? { resource: flow.pkce.resource } : {}),
       updatedAt: this.now(),
     };
-    this.saveToken(record);
+    signal?.throwIfAborted();
     return record;
   }
 
@@ -812,6 +828,10 @@ export class McpOAuthManager {
       expiresAtMs: expiresIn !== undefined ? this.now() + expiresIn * 1000 : record.expiresAtMs,
       updatedAt: this.now(),
     };
+    const current = this.getToken(record.serverId);
+    if (!current || current.refreshToken !== record.refreshToken || current.updatedAt !== record.updatedAt) {
+      throw new Error('MCP OAuth grant changed during refresh');
+    }
     this.saveToken(updated);
     return updated;
   }

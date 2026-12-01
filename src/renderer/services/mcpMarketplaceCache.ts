@@ -1,5 +1,5 @@
 import { McpMarketplaceSource } from '../../shared/mcp/constants';
-import type { McpMarketplaceCategoryInfo, McpMarketplaceServer } from '../types/mcp';
+import type { McpFeaturedConnector, McpMarketplaceCategoryInfo, McpMarketplaceServer } from '../types/mcp';
 
 export const McpMarketplaceEnvironment = {
   Prod: 'prod',
@@ -10,6 +10,7 @@ export type McpMarketplaceEnvironment =
 
 export interface MarketplaceCachePayload {
   servers: McpMarketplaceServer[];
+  featuredConnectors?: McpFeaturedConnector[];
   categories: McpMarketplaceCategoryInfo[];
 }
 
