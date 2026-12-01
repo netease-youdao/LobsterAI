@@ -6,11 +6,12 @@ import { type BrowserWindow, ipcMain, type IpcMainEvent, MessageChannelMain, typ
 import {
   WordPanelAction, type WordPanelBounds, type WordPanelEvent, WordPanelIpc, type WordPanelPresentation, WordPanelSessionAction,
 } from '../../../shared/office/word/constants';
+import type { LibraryFileAccessLease, LibraryFileAccessPolicy } from '../../library/libraryFileAccess';
 
 const RESPONSE_TIMEOUT_MS = 30_000;
 const MAX_PREVIEW_BYTES = 100 * 1024 * 1024;
 type Caller = Pick<IpcMainEvent, 'sender' | 'senderFrame'>;
-type HostOptions = { getWindow: () => BrowserWindow | null; preload: string; pageUrl: string };
+type HostOptions = { capture?: LibraryFileAccessPolicy['capture']; getWindow: () => BrowserWindow | null; preload: string; pageUrl: string };
 
 const owns = (event: Caller, contents?: WebContents | null) => !!contents && !contents.isDestroyed()
   && event.sender === contents && event.senderFrame === contents.mainFrame;
@@ -21,6 +22,7 @@ export class WordPanelHost {
   private loading?: Promise<void>;
   private markReady?: () => void;
   private active?: WordPanelPresentation;
+  private activeAccess?: LibraryFileAccessLease;
   private mountedToken?: string;
   private sent?: WordPanelPresentation;
   private focusOnShow = false;
@@ -100,6 +102,8 @@ export class WordPanelHost {
 
   private publish(): void {
     if (!this.active || this.sent === this.active || !this.contents) return;
+    try { this.activeAccess?.assertAllowed(); }
+    catch { this.hide(this.active.token); return; }
     this.sent = this.active;
     this.contents.send(WordPanelIpc.Present, this.active);
   }
@@ -108,20 +112,30 @@ export class WordPanelHost {
     if (typeof panel?.token !== 'string' || !path.isAbsolute(panel.filePath) || path.extname(panel.filePath).toLowerCase() !== '.docx') {
       throw new Error('Invalid Word panel document');
     }
+    const access = this.options.capture?.(panel.filePath);
     if (this.active?.token !== panel.token) {
       this.view?.setVisible(false);
       this.mountedToken = undefined;
       this.bounds = null;
       this.focusOnShow = panel.autoFocus;
     }
+    this.activeAccess = access;
     this.active = panel;
     await this.prepare();
+    access?.assertAllowed();
     if (this.active === panel) this.publish();
+  }
+
+  accountChanged(): void {
+    if (this.active) this.hide(this.active.token);
+    // Parked documents live in the same renderer as the foreground document.
+    this.contents?.close();
   }
 
   hide(token: string): void {
     if (!this.active || this.active.token !== token) return;
     this.active = undefined;
+    this.activeAccess = undefined;
     this.sent = undefined;
     this.bounds = null;
     this.mountedToken = undefined;
@@ -138,6 +152,7 @@ export class WordPanelHost {
         // Keep the document behind the host's drawer or menu while the DOM owns the mouse.
         void view.webContents.capturePage(undefined, { stayHidden: true }).then(image => {
           if (this.active?.token !== token || this.bounds || image.isEmpty()) return;
+          this.activeAccess?.assertAllowed();
           this.options.getWindow()?.webContents.send(WordPanelIpc.Action, { token, action: WordPanelAction.Snapshot,
             text: `data:image/jpeg;base64,${image.toJPEG(80).toString('base64')}` });
         }).catch(() => {});
@@ -162,7 +177,9 @@ export class WordPanelHost {
   private async session(action: WordPanelSessionAction, filePath: string): Promise<boolean> {
     if (!this.loading) return false;
     if (!Object.values(WordPanelSessionAction).includes(action)) throw new Error('Unknown Word session action');
+    const access = this.options.capture?.(filePath);
     await this.loading;
+    access?.assertAllowed();
     const contents = this.contents;
     if (!contents) throw new Error('Word panel renderer stopped');
     const { port1, port2 } = new MessageChannelMain();
@@ -220,11 +237,14 @@ export class WordPanelHost {
     });
     ipcMain.handle(WordPanelIpc.ReadPreview, async (event, filePath: string) => {
       if (!fromWord(event) || !this.active || this.active.filePath !== filePath) return { success: false };
+      const access = this.activeAccess;
+      access?.assertAllowed();
       const file = await open(filePath, 'r');
       try {
         const stat = await file.stat();
         if (!stat.isFile() || stat.size > MAX_PREVIEW_BYTES) return { success: false };
         const data = await file.readFile();
+        access?.assertAllowed();
         return { success: true, dataUrl: `data:application/octet-stream;base64,${data.toString('base64')}` };
       } finally { await file.close(); }
     });

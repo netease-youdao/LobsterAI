@@ -10,10 +10,13 @@ import {
   type CoworkSideChatSendRequest,
   type CoworkSideChatStopRequest,
 } from '../../../shared/cowork/sideChat';
+import { t } from '../../i18n';
 import type { DshSideChatManager } from '../../libs/dsh/dshSideChatManager';
 
 export interface CoworkSideChatHandlerDeps {
   getSideChatManager: () => DshSideChatManager;
+  captureAccount: () => () => boolean;
+  canRead: (parentSessionId: string) => boolean;
   ensureEngineReady: (parentSessionId: string) => Promise<{ ready: boolean; error?: string }>;
   onSessionsChanged?: (sessionIds: string[]) => void;
   getAllWindows?: () => Array<Pick<BrowserWindow, 'isDestroyed' | 'webContents'>>;
@@ -36,14 +39,18 @@ function broadcast(
 
 export function wireCoworkSideChatEvents(
   manager: DshSideChatManager,
+  canRead: (parentSessionId: string) => boolean,
   getAllWindows: () => Array<Pick<BrowserWindow, 'isDestroyed' | 'webContents'>> = () => BrowserWindow.getAllWindows(),
 ): () => void {
-  const onMessage = (event: unknown) => broadcast(getAllWindows, CoworkSideChatIpcChannel.StreamMessage, event);
-  const onMessageUpdate = (event: unknown) => broadcast(getAllWindows, CoworkSideChatIpcChannel.StreamMessageUpdate, event);
-  const onStatus = (event: unknown) => broadcast(getAllWindows, CoworkSideChatIpcChannel.StreamStatus, event);
-  const onMetaChanged = (event: unknown) => broadcast(getAllWindows, CoworkSideChatIpcChannel.StreamMetaChanged, event);
-  const onPermission = (event: unknown) => broadcast(getAllWindows, CoworkSideChatIpcChannel.StreamPermission, event);
-  const onPermissionResolved = (event: unknown) => broadcast(getAllWindows, CoworkSideChatIpcChannel.StreamPermissionResolved, event);
+  const forward = (channel: CoworkSideChatIpcChannel) => (event: { parentSessionId: string }) => {
+    if (canRead(event.parentSessionId)) broadcast(getAllWindows, channel, event);
+  };
+  const onMessage = forward(CoworkSideChatIpcChannel.StreamMessage);
+  const onMessageUpdate = forward(CoworkSideChatIpcChannel.StreamMessageUpdate);
+  const onStatus = forward(CoworkSideChatIpcChannel.StreamStatus);
+  const onMetaChanged = forward(CoworkSideChatIpcChannel.StreamMetaChanged);
+  const onPermission = forward(CoworkSideChatIpcChannel.StreamPermission);
+  const onPermissionResolved = forward(CoworkSideChatIpcChannel.StreamPermissionResolved);
 
   manager.on('message', onMessage);
   manager.on('messageUpdate', onMessageUpdate);
@@ -64,6 +71,19 @@ export function wireCoworkSideChatEvents(
 
 export function registerCoworkSideChatHandlers(deps: CoworkSideChatHandlerDeps): void {
   const { getSideChatManager, ensureEngineReady, onSessionsChanged } = deps;
+  const captureAccess = (parentSessionId: string) => {
+    const currentAccount = deps.captureAccount();
+    const check = () => {
+      if (!currentAccount() || !deps.canRead(parentSessionId)) throw new Error(t('authAccountChanged'));
+    };
+    check();
+    return check;
+  };
+  const captureSideChat = (sideChatId: string, expectedParent?: string) => {
+    const parent = getSideChatManager().getParentSessionId(sideChatId);
+    if (!parent || (expectedParent !== undefined && expectedParent !== parent)) throw new Error(t('authAccountChanged'));
+    return captureAccess(parent);
+  };
 
   ipcMain.handle(
     CoworkSideChatIpcChannel.List,
@@ -73,6 +93,7 @@ export function registerCoworkSideChatHandlers(deps: CoworkSideChatHandlerDeps):
         if (!parentSessionId) {
           return { success: false, error: 'parentSessionId is required' };
         }
+        captureAccess(parentSessionId);
         const sideChats = getSideChatManager().listSideChats(parentSessionId);
         return { success: true, sideChats };
       } catch (error) {
@@ -92,6 +113,7 @@ export function registerCoworkSideChatHandlers(deps: CoworkSideChatHandlerDeps):
         if (!sideChatId) {
           return { success: false, error: 'sideChatId is required' };
         }
+        captureSideChat(sideChatId);
         const { sideChat, pendingPermissions } = getSideChatManager().getSideChat(sideChatId);
         return { success: true, sideChat, pendingPermissions };
       } catch (error) {
@@ -111,6 +133,7 @@ export function registerCoworkSideChatHandlers(deps: CoworkSideChatHandlerDeps):
         if (!parentSessionId) {
           return { success: false, error: 'parentSessionId is required' };
         }
+        captureAccess(parentSessionId);
         const sideChat = getSideChatManager().createSideChat({
           parentSessionId,
           title: options.title,
@@ -135,7 +158,9 @@ export function registerCoworkSideChatHandlers(deps: CoworkSideChatHandlerDeps):
         if (!parentSessionId || !sideChatId) {
           return { success: false, error: 'parentSessionId and sideChatId are required' };
         }
+        const check = captureSideChat(sideChatId, parentSessionId);
         const readiness = await ensureEngineReady(parentSessionId);
+        check();
         if (!readiness.ready) {
           return { success: false, error: readiness.error || 'Runtime is not ready' };
         }
@@ -152,6 +177,7 @@ export function registerCoworkSideChatHandlers(deps: CoworkSideChatHandlerDeps):
             ? options.thinkingLevel
             : undefined,
         });
+        check();
         return { success: true };
       } catch (error) {
         console.error('[CoworkSideChat] sendMessage failed:', error);
@@ -171,7 +197,9 @@ export function registerCoworkSideChatHandlers(deps: CoworkSideChatHandlerDeps):
         if (!sideChatId) {
           return { success: false, error: 'sideChatId is required' };
         }
+        const check = captureSideChat(sideChatId, options.parentSessionId);
         await getSideChatManager().stopSideChat(sideChatId);
+        check();
         return { success: true };
       } catch (error) {
         return {
@@ -191,6 +219,7 @@ export function registerCoworkSideChatHandlers(deps: CoworkSideChatHandlerDeps):
         if (!sideChatId || !title.trim()) {
           return { success: false, error: 'sideChatId and title are required' };
         }
+        captureSideChat(sideChatId, options.parentSessionId);
         const sideChat = getSideChatManager().renameSideChat(sideChatId, title);
         return { success: true, sideChat };
       } catch (error) {
@@ -210,7 +239,9 @@ export function registerCoworkSideChatHandlers(deps: CoworkSideChatHandlerDeps):
         if (!sideChatId) {
           return { success: false, error: 'sideChatId is required' };
         }
-        await getSideChatManager().deleteSideChat(sideChatId);
+        const check = captureSideChat(sideChatId, options.parentSessionId);
+        await getSideChatManager().deleteSideChat(sideChatId, check);
+        check();
         return { success: true };
       } catch (error) {
         return {
@@ -230,7 +261,9 @@ export function registerCoworkSideChatHandlers(deps: CoworkSideChatHandlerDeps):
         if (!parentSessionId || !sideChatId) {
           return { success: false, error: 'parentSessionId and sideChatId are required' };
         }
-        const promoted = await getSideChatManager().promoteSideChat(parentSessionId, sideChatId);
+        const check = captureSideChat(sideChatId, parentSessionId);
+        const promoted = await getSideChatManager().promoteSideChat(parentSessionId, sideChatId, check);
+        check();
         onSessionsChanged?.([promoted.id]);
         return { success: true, sessionId: promoted.id };
       } catch (error) {
@@ -251,7 +284,8 @@ export function registerCoworkSideChatHandlers(deps: CoworkSideChatHandlerDeps):
         if (!requestId || !options?.result) {
           return { success: false, error: 'requestId and result are required' };
         }
-        const handled = getSideChatManager().respondToPermission(requestId, options.result);
+        captureSideChat(options.sideChatId, options.parentSessionId);
+        const handled = getSideChatManager().respondToPermission(requestId, options.result, options.sideChatId);
         return { success: handled, ...(handled ? {} : { error: 'Permission request not found' }) };
       } catch (error) {
         return {

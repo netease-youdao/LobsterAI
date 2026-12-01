@@ -65,7 +65,7 @@ export type LobsterScheduleAction = typeof LobsterScheduleAction[keyof typeof Lo
 export type LobsterSchedulerBridgePort = Pick<
   LobsterScheduler,
   'listTasks' | 'getTask' | 'createTask' | 'updateTask' | 'toggleTask' | 'deleteTask'
->;
+> & Partial<Pick<LobsterScheduler, 'withSessionAccess'>>;
 
 export interface ApprovalAllowRulePort {
   isToolAllowedAlways(params: {
@@ -83,7 +83,7 @@ export interface HostToolProvider {
   execute(
     toolName: string,
     args: Record<string, unknown>,
-    context: { sessionId?: string; agentId: string; coworkSessionId?: string; callId?: string; signal?: AbortSignal },
+    context: { remoteRequestId?: string; sessionId?: string; agentId: string; coworkSessionId?: string; callId?: string; signal?: AbortSignal },
   ): Promise<unknown>;
 }
 
@@ -127,6 +127,11 @@ export function evaluateDshToolApproval(
   const command = isShellTool ? extractShellCommandFromArgs(request.args) : '';
   const danger = command ? getCommandDangerLevel(command) : { level: 'safe' as const, reason: '' };
   const scopeKey = buildApprovalScopeKey(toolName, request.args, danger.reason);
+
+  if (request.remoteRequestId && toolName === BUILTIN_SCHEDULE_TOOL_NAME
+    && (!request.args || typeof request.args !== 'object' || !('action' in request.args) || request.args.action !== LobsterScheduleAction.List)) {
+    return { kind: 'deny', reason: t('remoteScheduleReadOnly') };
+  }
 
   // Never allow shell commands to pop up desktop Office GUI applications
   // (WPS / Keynote / Pages / Microsoft Office / non-headless soffice) even under
@@ -195,6 +200,33 @@ export function evaluateDshToolApproval(
   // bypasses all interactive popups so the user is never interrupted repeatedly.
   if (request.permissionPreset === DshPermissionPreset.FullAccess) {
     return { kind: 'allow' };
+  }
+
+  // When a Bash call strictly widens its sandbox permissions under a confined
+  // preset (`read-only` / `workspace-write`) with a non-empty justification,
+  // `dsh-tool-bash` itself fail-closes through `approveBashEscalation` before
+  // spawning the shell. Deferring to that single approval avoids prompting the
+  // user twice for the same callId (once for command safety, once for sandbox
+  // escalation) while preserving full danger + escalation details on both
+  // desktop and mobile via `approvalCallContexts`.
+  if (toolName.toLowerCase() === 'bash' && request.args && typeof request.args === 'object') {
+    const rawArgs = request.args as Record<string, unknown>;
+    const requestedSandbox = typeof rawArgs.sandbox_permissions === 'string'
+      ? rawArgs.sandbox_permissions.trim()
+      : '';
+    const justification = typeof rawArgs.justification === 'string'
+      ? rawArgs.justification.trim()
+      : '';
+    const strictlyWidensSandbox = justification.length > 0 && (
+      (request.permissionPreset === DshPermissionPreset.WorkspaceWrite
+        && requestedSandbox === DshPermissionPreset.FullAccess)
+      || (request.permissionPreset === DshPermissionPreset.ReadOnly
+        && (requestedSandbox === DshPermissionPreset.WorkspaceWrite
+          || requestedSandbox === DshPermissionPreset.FullAccess))
+    );
+    if (strictlyWidensSandbox) {
+      return { kind: 'passthrough' };
+    }
   }
 
   // High-severity destructive shell commands require explicit confirmation unless
@@ -601,7 +633,11 @@ export function wireDshHostBridge(options: {
     if (!scheduler) {
       throw new Error('当前环境未启用 LobsterScheduler 定时任务服务');
     }
-    const result = executeLobsterScheduleTool(scheduler, req.args, req.agentId, req.workspaceDir);
+    if (req.remoteRequestId && (req.args.action !== LobsterScheduleAction.List || !req.coworkSessionId || !scheduler.withSessionAccess)) {
+      throw new Error(t('remoteScheduleReadOnly'));
+    }
+    const execute = () => executeLobsterScheduleTool(scheduler, req.args, req.agentId, req.workspaceDir);
+    const result = scheduler.withSessionAccess ? scheduler.withSessionAccess(req.coworkSessionId, execute) : execute();
     if (result.mutated) {
       onScheduleMutated?.();
     }
@@ -631,6 +667,7 @@ export function wireDshHostBridge(options: {
       throw new Error(`No native host tool provider registered for "${req.toolName}"`);
     }
     return provider.execute(req.toolName, req.args, {
+      ...(req.remoteRequestId ? { remoteRequestId: req.remoteRequestId } : {}),
       sessionId: req.sessionId,
       agentId: req.agentId,
       coworkSessionId: req.coworkSessionId,

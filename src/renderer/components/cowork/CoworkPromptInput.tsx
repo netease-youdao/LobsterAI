@@ -40,6 +40,7 @@ import {
   CoworkImageAttachmentRole,
   formatCoworkImageAttachmentLimit,
 } from '../../../shared/cowork/imageAttachments';
+import type { CoworkLocalInput } from '../../../shared/cowork/inputAttachments';
 import {
   type CoworkPastedTextBlock,
   createPastedTextAttachment,
@@ -476,6 +477,7 @@ interface CoworkPromptInputProps {
     selectedTextSnippets?: CoworkSelectedTextSnippet[],
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
     collaborationMode?: CoworkCollaborationMode,
+    localInput?: CoworkLocalInput,
     titleInput?: string,
     stagedAttachments?: CoworkStagedAttachmentInput[],
   ) => boolean | void | Promise<boolean | void>;
@@ -2076,6 +2078,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       promptPayload.selectedTextSnippets,
       preparedBrowserAnnotations,
       effectiveCollaborationMode,
+      promptPayload.localInput,
       buildSessionTitleInput(goalCommandPrompt, attachments),
       promptPayload.stagedAttachments,
     );

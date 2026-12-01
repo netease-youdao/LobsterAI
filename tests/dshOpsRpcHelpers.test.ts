@@ -181,6 +181,24 @@ describe('ops-rpc-helpers mergeBoundSessionContext', () => {
   });
 });
 
+test('a remote request without a delegation list has no authorized collaborators', async () => {
+  const { mergeBoundSessionContext } = await loadHelpers();
+  const { context } = mergeBoundSessionContext({}, { remoteRequestId: 'original-request' });
+  expect(context.remoteAllowedAgentIds).toEqual([]);
+  const scope = await import(pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/remote-tool-scope.mjs')).href);
+  for (const tool of ['lobster_skill_install', 'create_goal', 'update_goal', 'get_goal', 'list_subagent_models', 'subagent']) {
+    expect(scope.remoteToolDenied(context, tool)).toBe(true);
+    expect(scope.remoteToolDenied({}, tool)).toBe(false);
+  }
+  expect(scope.remoteToolDenied(context, 'delegate_agent')).toBe(false);
+  const browserTool = 'mcp__lobster-browser__list_pages';
+  expect(scope.remoteToolDenied(context, browserTool, {}, false)).toBe(true);
+  expect(scope.remoteToolDenied(context, browserTool, {}, true)).toBe(false);
+  expect(scope.remoteToolDenied({}, browserTool, {}, false)).toBe(false);
+  expect(scope.remoteToolDenied(context, 'lobster_schedule', { action: 'list' })).toBe(false);
+  expect(scope.remoteToolDenied(context, 'lobster_schedule', { action: 'create' })).toBe(true);
+});
+
 describe('ops-rpc-helpers resolveFallbackAgentContextForExternalSession', () => {
   test('matches exact agent workingDirectory, deepest nested directory, and falls back to main', async () => {
     const { resolveFallbackAgentContextForExternalSession } = await loadHelpers();

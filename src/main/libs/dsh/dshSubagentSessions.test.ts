@@ -46,6 +46,18 @@ function setup() {
 }
 
 describe('native and upgraded subagent sessions', () => {
+  it('rechecks access after a host lookup before deleting native files', async () => {
+    const { open, host } = setup();
+    const service = open();
+    await service.listSubagentRuns(parentId);
+    let current = true;
+    host.start.mockImplementationOnce(async () => { current = false; });
+    await expect(service.deleteSubagentSession(parentId, runId, () => {
+      if (!current) throw new Error('Account changed');
+    })).rejects.toThrow('Account changed');
+    expect(host.deleteSessionFiles).not.toHaveBeenCalled();
+    expect((await service.listSubagentRuns(parentId)).map(run => run.id)).toContain(runId);
+  });
   it('keeps equal labels distinct across restart and reads only the selected child', async () => {
     const { open, host, getSessionEvents } = setup();
     const service = open();

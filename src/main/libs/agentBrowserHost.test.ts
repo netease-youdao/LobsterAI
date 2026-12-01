@@ -135,6 +135,7 @@ const CHROME_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Apple
 const createHost = (
   overrides: Partial<ConstructorParameters<typeof AgentBrowserHost>[0]> = {},
 ): AgentBrowserHost => new AgentBrowserHost({
+  partition: AgentBrowserPartition.Default,
   getMainWindow: () => null,
   getBrowserConfig: () => ({ displayMode: BrowserDisplayMode.InApp }),
   useSystemProxy: () => false,
@@ -382,6 +383,18 @@ describe('AgentBrowserHost popup navigation', () => {
     expect(returned).toBe(popup);
     return popup;
   };
+
+  test('binds tabs to the scoped partition and prevents late tool calls after disposal', async () => {
+    const host = createHost({ partition: 'persist:scoped-test' });
+    await host.newPage();
+    expect(electronMocks.fromPartition).toHaveBeenCalledWith('persist:scoped-test', { cache: true });
+    const popup = getPopupResponse(electronMocks.webContentsInstances[0]);
+    expect(popup.overrideBrowserWindowOptions?.webPreferences?.partition).toBe('persist:scoped-test');
+    await host.dispose();
+    const result = await host.handleToolRequest({ tool: BrowserMcpTool.ListPages, args: {} });
+    expect(result.isError).toBe(true);
+    expect(host.getState().tabs).toEqual([]);
+  });
 
   test('adopts the native popup without replaying its navigation', async () => {
     const host = createHost();

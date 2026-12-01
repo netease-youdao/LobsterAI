@@ -72,7 +72,10 @@ import BrainIcon from './icons/BrainIcon';
 import EditIcon from './icons/EditIcon';
 import MessageCopyIcon from './icons/MessageCopyIcon';
 import PlugIcon from './icons/PlugIcon';
+import RemoteControlIcon from './icons/RemoteControlIcon';
 import IMSettings from './im/IMSettings';
+import { RemoteDeviceHelp } from './remote/RemoteDeviceHelp';
+import { RemoteDeviceSettings } from './remote/RemoteDeviceSettings';
 import {
   AboutEngineAcknowledgement,
   AboutOpenSourceAction,
@@ -785,6 +788,7 @@ export type SettingsOpenOptions = {
 };
 
 interface SettingsProps extends SettingsOpenOptions {
+  onShowLogin: () => void;
   onClose: () => void;
   onStartAiSkin?: (text: string, kitId: string) => void;
   initialTabRequestId?: number;
@@ -1103,6 +1107,7 @@ const SendShortcutSelect: React.FC<{ value: string; onChange: (v: string) => voi
 
 const Settings: React.FC<SettingsProps> = ({
   onClose,
+  onShowLogin,
   onStartAiSkin,
   initialTab,
   initialMemoryAgentId,
@@ -1780,13 +1785,6 @@ const Settings: React.FC<SettingsProps> = ({
         setAutoLaunchState(enabled);
       }).catch(err => {
         console.error('Failed to load auto-launch setting:', err);
-      });
-
-      // Load prevent-sleep setting
-      window.electron.preventSleep.get().then(({ enabled }) => {
-        setPreventSleepState(enabled);
-      }).catch(err => {
-        console.error('Failed to load prevent-sleep setting:', err);
       });
 
       // Load quit-confirmation setting
@@ -4051,6 +4049,7 @@ const Settings: React.FC<SettingsProps> = ({
       { key: SettingsTabId.CoworkMemory,     label: i18nService.t('coworkMemoryTitle'),     icon: <BrainIcon className="h-5 w-5" /> },
       { key: SettingsTabId.BrowserWebAccess, label: i18nService.t('browserWebAccessTab'),   icon: <GlobeAltIcon className="h-5 w-5" /> },
       { key: SettingsTabId.Im,               label: i18nService.t('imBot'),                 icon: <ChatBubbleLeftIcon className="h-5 w-5" /> },
+      { key: SettingsTabId.RemoteDevices, label: i18nService.t('remoteDeviceManagement'), icon: <RemoteControlIcon className="h-5 w-5" /> },
       { key: SettingsTabId.Email,            label: i18nService.t('emailTab'),              icon: <EnvelopeIcon className="h-5 w-5" /> },
       { key: SettingsTabId.Plugins,          label: i18nService.t('pluginsTab'),            icon: <PlugIcon className="h-5 w-5" /> },
       { key: SettingsTabId.DataPrivacy,      label: i18nService.t('dataPrivacyTab'),        icon: <ShieldCheckIcon className="h-5 w-5" /> },
@@ -4439,6 +4438,20 @@ const Settings: React.FC<SettingsProps> = ({
     }
   };
 
+  useEffect(() => {
+    let current = true;
+    const unsubscribe = window.electron.remote.onChanged(state => {
+      if (typeof state.keepAwakeEnabled === 'boolean') {
+        current = false;
+        setPreventSleepState(state.keepAwakeEnabled);
+      }
+    });
+    void window.electron.preventSleep.get().then(({ enabled }) => {
+      if (current) setPreventSleepState(enabled);
+    }).catch(err => console.error('Failed to load prevent-sleep setting:', err));
+    return () => { current = false; unsubscribe(); };
+  }, []);
+
   const handleTogglePreventSleep = async () => {
     if (isUpdatingPreventSleep) return;
     const next = !preventSleep;
@@ -4483,6 +4496,8 @@ const Settings: React.FC<SettingsProps> = ({
 
   const renderTabContent = () => {
     switch(activeTab) {
+      case SettingsTabId.RemoteDevices:
+        return <RemoteDeviceSettings onLogin={onShowLogin} loginAllowed={enterpriseConfig?.ui?.login !== 'hide'} />;
       case SettingsTabId.Experimental:
         return (
           <div className="space-y-8">
@@ -5291,7 +5306,10 @@ const Settings: React.FC<SettingsProps> = ({
         <div className="relative flex-1 flex flex-col min-w-0 overflow-hidden bg-background rounded-r-2xl">
           {/* Content header */}
           <div className="flex justify-between items-center gap-3 px-6 pt-5 pb-3 shrink-0">
-            <h3 className={`min-w-0 truncate ${SETTINGS_PAGE_TITLE_TEXT} font-semibold text-foreground`}>{activeTabLabel}</h3>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h3 className={`min-w-0 truncate ${SETTINGS_PAGE_TITLE_TEXT} font-semibold text-foreground`}>{activeTabLabel}</h3>
+              {activeTab === SettingsTabId.RemoteDevices && <RemoteDeviceHelp />}
+            </div>
             <button
               onClick={guardedClose}
               aria-label={i18nService.t('close')}

@@ -102,6 +102,10 @@ const LOBSTER_PLAN_PROXY_PROVIDERS = new Set<string>([
   'youdao',
 ]);
 
+export function usesLobsterPlanAuth(providerId: string, authType?: string): boolean {
+  return authType === 'lobster_plan' || LOBSTER_PLAN_PROXY_PROVIDERS.has(canonicalizeDshProviderId(providerId));
+}
+
 const CONFIGURABLE_THINKING_KEYS: readonly ModelThinkingLevel[] = [
   ModelThinkingLevel.Minimal,
   ModelThinkingLevel.Low,
@@ -248,7 +252,7 @@ function resolveProxyRouteSegment(
   canonicalId: string,
   cfg: LobsterProviderConfig,
 ): string | null {
-  if (cfg.authType === 'lobster_plan' || LOBSTER_PLAN_PROXY_PROVIDERS.has(canonicalId)) {
+  if (usesLobsterPlanAuth(canonicalId, cfg.authType)) {
     return canonicalId;
   }
   if (canonicalId === ProviderName.Copilot) {
@@ -396,7 +400,7 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
       cfg.authType === 'lobster_plan'
       || providerId === OpenClawProviderId.LobsteraiServer;
     const isLobsterPlanProxy = Boolean(
-      usesProxy && (cfg.authType === 'lobster_plan' || LOBSTER_PLAN_PROXY_PROVIDERS.has(providerId)),
+      usesProxy && usesLobsterPlanAuth(providerId, cfg.authType),
     );
 
     const api = isCodexOAuth

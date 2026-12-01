@@ -387,6 +387,10 @@ export class DshSideChatManager extends EventEmitter {
     return super.emit(event, ...args);
   }
 
+  getParentSessionId(sideChatId: string): string | null {
+    return this.sideChatStore.getSideChatSummary(sideChatId)?.parentSessionId ?? null;
+  }
+
   listSideChats(parentSessionId: string): CoworkSideChatSummary[] {
     return this.sideChatStore.listSideChats(parentSessionId);
   }
@@ -606,6 +610,10 @@ export class DshSideChatManager extends EventEmitter {
     for (const sideChatId of [...this.activeTurns.keys()]) {
       void this.stopSideChat(sideChatId);
     }
+    // Reconnected DSH sessions may have a pending interaction without a local turn.
+    for (const pending of this.pendingInteractions.values()) {
+      this.cancelPendingPermissionsForSideChat(pending.sideChatId);
+    }
     this.streamUpdateThrottler.clearAll();
   }
 
@@ -625,8 +633,9 @@ export class DshSideChatManager extends EventEmitter {
     return updated;
   }
 
-  async deleteSideChat(sideChatId: string): Promise<boolean> {
+  async deleteSideChat(sideChatId: string, checkAccess?: () => void): Promise<boolean> {
     await this.stopSideChat(sideChatId);
+    checkAccess?.();
     const deleted = this.sideChatStore.deleteSideChat(sideChatId);
     if (!deleted) return false;
 
@@ -665,7 +674,7 @@ export class DshSideChatManager extends EventEmitter {
     }
   }
 
-  async promoteSideChat(parentSessionId: string, sideChatId: string): Promise<CoworkSession> {
+  async promoteSideChat(parentSessionId: string, sideChatId: string, checkAccess?: () => void): Promise<CoworkSession> {
     if (this.activeTurns.has(sideChatId)) {
       throw new Error('Wait for the side chat to finish before promoting it to a conversation');
     }
@@ -707,7 +716,9 @@ export class DshSideChatManager extends EventEmitter {
     if (sideChat.dshSessionId) {
       try {
         const client = await this.getReadyClient();
+        checkAccess?.();
         const forked = await client.forkSession({ sessionId: sideChat.dshSessionId });
+        checkAccess?.();
         const promotedDshId = forked.sessionId;
         await this.hostManager.bindSessionContext({
           sessionId: promotedDshId,
@@ -716,6 +727,7 @@ export class DshSideChatManager extends EventEmitter {
           agentId: parent.agentId || 'main',
           workspaceDir: parent.cwd,
         });
+        checkAccess?.();
         const storedId = formatStoredDshId(promotedDshId);
         this.coworkStore.updateSession(promoted.id, { claudeSessionId: storedId }, { touchUpdatedAt: false });
         promoted.claudeSessionId = storedId;
@@ -808,9 +820,9 @@ export class DshSideChatManager extends EventEmitter {
     });
   }
 
-  respondToPermission(requestId: string, result: CoworkSideChatPermissionResult): boolean {
+  respondToPermission(requestId: string, result: CoworkSideChatPermissionResult, sideChatId: string): boolean {
     const pending = this.pendingInteractions.get(requestId);
-    if (!pending) return false;
+    if (!pending || pending.sideChatId !== sideChatId) return false;
     this.pendingInteractions.delete(requestId);
 
     if (pending.kind === 'approval') {
@@ -953,7 +965,9 @@ export class DshSideChatManager extends EventEmitter {
         if (!sideChat.dshSessionId || !isErrorCode(promptError, 'session/not-found')) {
           throw promptError;
         }
+        if (turn.abortController.signal.aborted) return;
         const recreated = await this.forkOrCreateSideChatDshSession(client, sideChat, parent);
+        if (turn.abortController.signal.aborted) return;
         dshSessionId = recreated.dshSessionId;
         turn.dshSessionId = dshSessionId;
         this.dshToSideChat.set(dshSessionId, {
@@ -968,6 +982,7 @@ export class DshSideChatManager extends EventEmitter {
           turnOptions?.modelOverride,
           turnOptions?.thinkingLevel,
         );
+        if (turn.abortController.signal.aborted) return;
         const replayPreamble = [
           recreated.fallbackPreamble,
           buildPriorSideChatReplayPreamble(sideChat.messages),
@@ -1215,6 +1230,7 @@ export class DshSideChatManager extends EventEmitter {
       effectiveModelOverride,
       effectiveThinkingLevel,
     );
+    if (turn.abortController.signal.aborted) return;
 
     registerLlmUsageContext(turn.traceId, turn.sideChatId, turn.userMessageContent, {
       title: parent.title,
@@ -1246,6 +1262,7 @@ export class DshSideChatManager extends EventEmitter {
       permissionPreset,
     };
     await this.hostManager.bindSessionContext(contextPayload);
+    if (turn.abortController.signal.aborted) return;
     if (modelSelection) {
       const provider = canonicalizeDshProviderId(modelSelection.provider);
       try {

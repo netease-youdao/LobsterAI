@@ -33,6 +33,7 @@ export function isLockFileOf(name: string, base: string): boolean {
 export type OfficeCallerCheck = (event: Pick<IpcMainInvokeEvent, 'sender' | 'senderFrame'>) => boolean;
 
 export interface OfficeFileHandlers {
+  accountChanged: () => void;
   hasUnsafeEdits: () => boolean;
   /** Guards a format's own channels the same way. */
   allowed: OfficeCallerCheck;
@@ -129,5 +130,16 @@ export function registerOfficeFileHandlers<TInfo extends OfficePackageInfo>(opti
     else unsafeEditors.delete(event.sender);
   });
   ipcMain.on(channels.AgentRespond, agent.handleResponse);
-  return { hasUnsafeEdits: () => unsafeEditors.size > 0, allowed };
+  return {
+    hasUnsafeEdits: () => unsafeEditors.size > 0, allowed,
+    accountChanged: () => {
+      unsafeEditors.clear();
+      agent.cancelAll('The document account changed.');
+      const owner = getContents();
+      if (!owner) return;
+      ownerEpoch.set(owner, (ownerEpoch.get(owner) ?? 0) + 1);
+      store.releaseOwner(owner.id);
+      releaseWatches(owner.id);
+    },
+  };
 }

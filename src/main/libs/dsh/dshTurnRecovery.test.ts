@@ -15,6 +15,19 @@ async function* stream(frames: Frame[], drop = false) {
 const clientWith = (methods: Partial<DshTypertClient>) => methods as DshTypertClient;
 
 describe('DSH turn recovery', () => {
+  test('rechecks the account after a pending file probe before recording or sending a native turn', async () => {
+    const promptSession = vi.fn(), recordDispatch = vi.fn();
+    const client = clientWith({ promptSession });
+    let allowed = true, finish!: () => void;
+    const running = admitDshPrompt(client, prompt, async () => client, new AbortController().signal,
+      () => { if (!allowed) throw new Error('changed account'); }, recordDispatch, undefined,
+      () => new Promise<void>(resolve => { finish = resolve; }));
+    expect(promptSession).not.toHaveBeenCalled();
+    allowed = false; finish();
+    await expect(running).rejects.toThrow('changed account');
+    expect(recordDispatch).not.toHaveBeenCalled(); expect(promptSession).not.toHaveBeenCalled();
+  });
+
   test('an uncertain acceptance uses the journal before replaying the original request', async () => {
     const promptSession = vi.fn().mockRejectedValueOnce(lost()).mockResolvedValue({ accepted: true });
     const getSessionEvents = vi.fn().mockResolvedValueOnce({ records: [user] }).mockResolvedValue({ records: [] });

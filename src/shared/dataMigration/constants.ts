@@ -159,6 +159,7 @@ export interface DataMigrationLastRestoreResult {
   status: DataMigrationRestoreStatus;
   archivePath: string;
   rollbackPath?: string;
+  rollback?: { mainRestored?: boolean; sidecarsRestored?: boolean; errors: string[] };
   restoredAt: string;
   errorCode?: DataMigrationErrorCode;
   error?: string;

@@ -7,6 +7,7 @@ import type {
   CoworkSideChatSummary,
 } from '../../shared/cowork/sideChat';
 import { store } from '../store';
+import { captureAccountContext } from '../store/accountSessionBoundary';
 import {
   addSideChatPermission,
   appendSideChatMessage,
@@ -23,6 +24,10 @@ import {
   upsertSideChatSummary,
 } from '../store/slices/sideChatSlice';
 
+type SideChatBridge = NonNullable<typeof window.electron.cowork.sideChat>;
+
+export const captureSideChatAccount = () => captureAccountContext(() => store.getState().auth);
+
 class CoworkSideChatService {
   private listenersInitialized = false;
   private cleanups: Array<() => void> = [];
@@ -31,14 +36,29 @@ class CoworkSideChatService {
     return window.electron?.cowork?.sideChat;
   }
 
+  private async request<T>(send: (bridge: SideChatBridge) => Promise<T>): Promise<T | undefined> {
+    const bridge = this.bridge;
+    if (!bridge) return undefined;
+    const current = captureSideChatAccount();
+    const response = await send(bridge);
+    return current() ? response : undefined;
+  }
+
   initListeners(): void {
     if (this.listenersInitialized) return;
     const bridge = this.bridge;
     if (!bridge) return;
     this.listenersInitialized = true;
 
+    const hasParent = (parentSessionId: string) => {
+      const { cowork, sideChat } = store.getState();
+      return cowork.currentSession?.id === parentSessionId
+        || sideChat.summariesByParent[parentSessionId] !== undefined
+        || cowork.sessions.some(session => session.id === parentSessionId);
+    };
     this.cleanups.push(
       bridge.onStreamMessage((event) => {
+        if (!hasParent(event.parentSessionId)) return;
         const state = store.getState();
         const isCurrentParent = state.cowork.currentSessionId === event.parentSessionId;
         const isActiveSideChat = state.sideChat.activeTabIdByParent[event.parentSessionId] === event.sideChatId;
@@ -51,6 +71,7 @@ class CoworkSideChatService {
         }));
       }),
       bridge.onStreamMessageUpdate((event) => {
+        if (!hasParent(event.parentSessionId)) return;
         store.dispatch(updateSideChatMessage({
           sideChatId: event.sideChatId,
           messageId: event.messageId,
@@ -59,6 +80,7 @@ class CoworkSideChatService {
         }));
       }),
       bridge.onStreamStatus((event) => {
+        if (!hasParent(event.parentSessionId)) return;
         store.dispatch(setSideChatStatus({
           parentSessionId: event.parentSessionId,
           sideChatId: event.sideChatId,
@@ -67,6 +89,7 @@ class CoworkSideChatService {
         }));
       }),
       bridge.onStreamMetaChanged((event) => {
+        if (!hasParent(event.parentSessionId)) return;
         if (event.deleted) {
           store.dispatch(removeSideChat({
             parentSessionId: event.parentSessionId,
@@ -80,9 +103,11 @@ class CoworkSideChatService {
         }));
       }),
       bridge.onStreamPermission((request) => {
+        if (!hasParent(request.parentSessionId)) return;
         store.dispatch(addSideChatPermission(request));
       }),
       bridge.onStreamPermissionResolved((event) => {
+        if (!hasParent(event.parentSessionId)) return;
         store.dispatch(resolveSideChatPermission({
           sideChatId: event.sideChatId,
           requestId: event.requestId,
@@ -102,8 +127,8 @@ class CoworkSideChatService {
   async loadList(parentSessionId: string): Promise<CoworkSideChatSummary[]> {
     this.initListeners();
     if (!this.bridge) return [];
-    const response = await this.bridge.list({ parentSessionId });
-    if (!response.success || !Array.isArray(response.sideChats)) {
+    const response = await this.request(bridge => bridge.list({ parentSessionId }));
+    if (!response?.success || !Array.isArray(response.sideChats)) {
       return [];
     }
     store.dispatch(setSideChatSummaries({
@@ -116,8 +141,8 @@ class CoworkSideChatService {
   async loadDetail(sideChatId: string): Promise<CoworkSideChat | null> {
     this.initListeners();
     if (!this.bridge) return null;
-    const response = await this.bridge.get({ sideChatId });
-    if (!response.success || !response.sideChat) {
+    const response = await this.request(bridge => bridge.get({ sideChatId }));
+    if (!response?.success || !response.sideChat) {
       return null;
     }
     store.dispatch(setSideChatDetail({
@@ -136,12 +161,12 @@ class CoworkSideChatService {
   }): Promise<CoworkSideChat | null> {
     this.initListeners();
     if (!this.bridge) return null;
-    const response = await this.bridge.create({
+    const response = await this.request(bridge => bridge.create({
       parentSessionId: options.parentSessionId,
       title: options.title,
       forkedFromMessageId: options.forkedFromMessageId ?? null,
-    });
-    if (!response.success || !response.sideChat) {
+    }));
+    if (!response?.success || !response.sideChat) {
       return null;
     }
     store.dispatch(setSideChatDetail({ sideChat: response.sideChat, pendingPermissions: [] }));
@@ -176,23 +201,23 @@ class CoworkSideChatService {
     if (!this.bridge) {
       return { success: false, error: 'Side chat bridge unavailable' };
     }
-    const response = await this.bridge.sendMessage(options);
-    if (response.success) {
+    const response = await this.request(bridge => bridge.sendMessage(options));
+    if (response?.success) {
       store.dispatch(clearSideChatComposer(options.sideChatId));
     }
-    return response;
+    return response ?? { success: false };
   }
 
   async stop(parentSessionId: string, sideChatId: string): Promise<boolean> {
     if (!this.bridge) return false;
-    const response = await this.bridge.stop({ parentSessionId, sideChatId });
-    return response.success;
+    const response = await this.request(bridge => bridge.stop({ parentSessionId, sideChatId }));
+    return response?.success ?? false;
   }
 
   async rename(parentSessionId: string, sideChatId: string, title: string): Promise<boolean> {
     if (!this.bridge) return false;
-    const response = await this.bridge.rename({ parentSessionId, sideChatId, title });
-    if (response.success && response.sideChat) {
+    const response = await this.request(bridge => bridge.rename({ parentSessionId, sideChatId, title }));
+    if (response?.success && response.sideChat) {
       store.dispatch(upsertSideChatSummary({ parentSessionId, sideChat: response.sideChat }));
       return true;
     }
@@ -201,8 +226,8 @@ class CoworkSideChatService {
 
   async delete(parentSessionId: string, sideChatId: string): Promise<boolean> {
     if (!this.bridge) return false;
-    const response = await this.bridge.delete({ parentSessionId, sideChatId });
-    if (response.success) {
+    const response = await this.request(bridge => bridge.delete({ parentSessionId, sideChatId }));
+    if (response?.success) {
       store.dispatch(removeSideChat({ parentSessionId, sideChatId }));
       return true;
     }
@@ -213,11 +238,11 @@ class CoworkSideChatService {
     if (!this.bridge) {
       return { success: false, error: 'Side chat bridge unavailable' };
     }
-    const response = await this.bridge.promote({ parentSessionId, sideChatId });
-    if (response.success) {
+    const response = await this.request(bridge => bridge.promote({ parentSessionId, sideChatId }));
+    if (response?.success) {
       store.dispatch(closeSideChatTab({ parentSessionId, sideChatId }));
     }
-    return response;
+    return response ?? { success: false };
   }
 
   async respondPermission(options: {
@@ -227,14 +252,14 @@ class CoworkSideChatService {
     result: CoworkSideChatPermissionResult;
   }): Promise<boolean> {
     if (!this.bridge) return false;
-    const response = await this.bridge.respondPermission(options);
-    if (response.success) {
+    const response = await this.request(bridge => bridge.respondPermission(options));
+    if (response?.success) {
       store.dispatch(resolveSideChatPermission({
         sideChatId: options.sideChatId,
         requestId: options.requestId,
       }));
     }
-    return response.success;
+    return response?.success ?? false;
   }
 }
 

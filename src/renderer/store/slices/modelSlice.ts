@@ -1,4 +1,4 @@
-import { createSlice, type PayloadAction } from '@reduxjs/toolkit';
+import { createSlice, current, type PayloadAction } from '@reduxjs/toolkit';
 import { ProviderName } from '@shared/providers/constants';
 import type { LobsterAIRequestCapability } from '@shared/providers/lobsterAIRequestOptions';
 import type { ModelRuntimeProfile } from '@shared/providers/modelRuntimeProfiles';
@@ -7,6 +7,7 @@ import type { ModelThinkingConfig, ModelThinkingLevel } from '@shared/providers/
 import type { ModelPresetId } from '../../../shared/modelPresets/constants';
 import { defaultConfig, getProviderDisplayName } from '../../config';
 import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
+import { resetAccountSessionData } from '../accountSessionBoundary';
 
 /** Admin-configured tag shown next to a server model's name. */
 export interface ModelCustomTag {
@@ -208,6 +209,20 @@ const initialState: ModelState = {
 const modelSlice = createSlice({
   name: 'model',
   initialState,
+  extraReducers: builder => {
+    builder.addCase(resetAccountSessionData, state => {
+      const localModels = current(state).availableModels.filter(model => !isServerModelIdentity(model));
+      availableModels = localModels;
+      const fallback = { ...initialState.defaultSelectedModel, accessible: false };
+      return {
+        ...initialState,
+        availableModels: localModels,
+        defaultSelectedModel: localModels.find(model => isSameModelIdentity(model, state.defaultSelectedModel))
+          ?? localModels.find(isModelAccessible) ?? fallback,
+        selectedModelByAgent: {},
+      };
+    });
+  },
   reducers: {
     setServerModelLoadStatus: (state, action: PayloadAction<ServerModelLoadStatus>) => {
       state.serverModelLoadStatus = action.payload;

@@ -17,10 +17,12 @@ import { IM_REPLY_FEEDBACK_PLATFORMS, type ImReplyFeedbackRequest, type ImReplyF
 import { buildWeixinSessionLabel } from '../../shared/im/sessionNaming';
 import { parseTelegramGroupTopic } from '../../shared/im/telegramTopicRoute';
 import { ImPeerKind } from '../../shared/platform';
-import type { CoworkMessage, CoworkSession } from '../coworkStore';
+import type { CoworkMessage, CoworkSession, CreateCoworkSessionOptions } from '../coworkStore';
 import { t } from '../i18n';
 import type { CoworkLocalMediaAttachment, CoworkRuntime } from '../libs/agentEngine/types';
 import { buildChannelDisplayName } from '../libs/openclawChannelSessionSync';
+import { type AutomationOwnershipPort, automationSessionOptions, canUseAutomationSource, imAutomationSourceId, prepareAutomationTurn } from '../remote/automationOwnership';
+import type { AutomationSessionFilter } from '../remote/remotePublicationOrigins';
 import { isRetainedImPlatform } from './dshChannelsBridge';
 import type { FeishuGroupSessionRoute } from './feishuGroupSessionMapping';
 import { ImApprovalRelay } from './imApprovalRelay';
@@ -81,7 +83,7 @@ export interface DshImInboundEvent {
   cwd?: string;
 }
 
-export interface DshImInboundCoworkStorePort {
+export interface DshImInboundCoworkStorePort extends AutomationOwnershipPort {
   getSession(id: string): CoworkSession | null;
   updateSession(id: string, updates: { title: string }, options: { touchUpdatedAt: boolean }): void;
   createSession(
@@ -91,6 +93,8 @@ export interface DshImInboundCoworkStorePort {
     executionMode?: 'auto' | 'local' | 'sandbox',
     activeSkillIds?: string[],
     agentId?: string,
+    modelOverride?: string,
+    options?: CreateCoworkSessionOptions,
   ): CoworkSession;
 }
 
@@ -99,6 +103,7 @@ export interface DshImInboundIMStorePort {
   canReuseQQGroupSession(botPlatform: Platform, groupPeer: string, sessionId: string): boolean;
   findSharedGroupMapping(
     platform: Platform, groupId: string, chatId: string, agentId: string, groupTitle: string, botPlatform?: Platform,
+    access?: AutomationSessionFilter,
   ): IMSessionMapping | null;
   recordGroupSessionRoute(groupId: string, botPlatform: Platform, taskId: string, agentId: string): void;
   findLegacyDirectSessionMapping(route: DirectSessionRoute): IMSessionMapping | null;
@@ -375,7 +380,9 @@ export class DshImInboundHandler {
     this.approvalRelay = typeof deps.runtime.respondToPermission === 'function'
       ? new ImApprovalRelay({
           runtime: deps.runtime as DshImInboundHandlerDeps['runtime'] & Pick<CoworkRuntime, 'respondToPermission'>,
-          sendReply: deps.sendReply,
+          sendReply: async (params) => {
+            if (canUseAutomationSource(deps.coworkStore, imAutomationSourceId(params.platform, params.instanceId))) return deps.sendReply(params);
+          },
           ...(deps.approvalTimeoutMs !== undefined ? { timeoutMs: deps.approvalTimeoutMs } : {}),
         })
       : null;
@@ -390,6 +397,7 @@ export class DshImInboundHandler {
     const instanceId = inboundBot(event);
     const agentId = event.agentId?.trim() || 'main';
 
+    if (!canUseAutomationSource(this.deps.coworkStore, imAutomationSourceId(platform, instanceId))) return Promise.resolve();
     if (event.messageId) {
       const dedupeKey = `${platform}:${instanceId}:${event.messageId}`;
       if (this.seenMessageIds.has(dedupeKey)) {
@@ -591,6 +599,7 @@ export class DshImInboundHandler {
     finishText?: (text: string) => Promise<boolean>,
   ): Promise<boolean> {
     try {
+      if (!canUseAutomationSource(this.deps.coworkStore, imAutomationSourceId(platform, instanceId))) return false;
       await this.deps.sendReply({
         platform,
         instanceId,
@@ -621,6 +630,9 @@ export class DshImInboundHandler {
 
     const instanceId = inboundBot(latestEvent);
     const agentId = latestEvent.agentId?.trim() || 'main';
+    const sourceId = imAutomationSourceId(platform, instanceId);
+    const store = this.deps.coworkStore;
+    if (!canUseAutomationSource(store, sourceId) || store.agentOwnership?.canView(agentId, store.remote?.sourceOwner(sourceId) ?? null) === false) return;
     const chatId = latestEvent.chatId.trim();
     if (!chatId) return;
 
@@ -711,7 +723,7 @@ export class DshImInboundHandler {
       }
     }
 
-    if (run.interrupted) return;
+    if (run.interrupted || !canUseAutomationSource(store, sourceId)) return;
 
     if (fileErrors.length) {
       await this.sendReplySafe(platform, instanceId, chatId, t('imFileDownloadFailed', { names: fileErrors.join(', ') }), latestReplyContext);
@@ -775,7 +787,8 @@ export class DshImInboundHandler {
       ? findLegacyPopoMapping(this.deps.imStore, instanceId, latestEvent.chatType ?? ImPeerKind.Direct, chatId, agentId)
       : null;
     const sharedGroup = ordinaryGroup && groupTitle
-      ? this.deps.imStore.findSharedGroupMapping(platform, ordinaryGroup, chatId, agentId, groupTitle, mappingPlatform)
+      ? this.deps.imStore.findSharedGroupMapping(platform, ordinaryGroup, chatId, agentId, groupTitle, mappingPlatform,
+          store.remote?.publicationOrigins.automationSessionFilter(sourceId, store.remote.sourceOwner(sourceId)))
       : null;
     const existingMapping = sharedGroup ?? legacyFeishuGroup ?? legacyDirect ?? (groupId ? legacyPopo : null)
       ?? this.deps.imStore.getSessionMapping(conversationId, mappingPlatform, agentId)
@@ -784,6 +797,7 @@ export class DshImInboundHandler {
       ?? legacyPopo;
     const storedChatId = existingMapping?.imConversationId ?? conversationId;
     const storedPlatform = existingMapping?.platform ?? mappingPlatform;
+    if (existingMapping) store.remote?.assertActor(existingMapping.coworkSessionId, store.remote.sourceOwner(sourceId));
     const differentQQGroup = existingMapping && groupId && platform === RetainedImPlatform.QQ
       && !this.deps.imStore.canReuseQQGroupSession(mappingPlatform, groupId, existingMapping.coworkSessionId);
     let session = existingMapping && !differentQQGroup
@@ -802,6 +816,7 @@ export class DshImInboundHandler {
             contactLabelPrefix: t('imWeixinContactSessionPrefix'),
           })
         : (senderName || chatId).slice(0, 32);
+      const ownershipArgs: [string?, CreateCoworkSessionOptions?] = store.remote ? [undefined, automationSessionOptions(store, sourceId)] : [];
       session = this.deps.coworkStore.createSession(
         groupTitle ?? `[${prefix}] ${label}`,
         resolvedCwd,
@@ -809,6 +824,7 @@ export class DshImInboundHandler {
         'auto',
         undefined,
         agentId,
+        ...ownershipArgs,
       );
       if (existingMapping && !ordinaryGroup) {
         this.deps.imStore.updateSessionMappingTarget(
@@ -891,6 +907,8 @@ export class DshImInboundHandler {
       `[DshImInbound] Dispatching ${platform}:${instanceId} chat=${chatId} session=${sessionId} existing=${isExistingSession} events=${batch.length} images=${resolvedImageAttachments.length} persistedLocalMedia=${localMediaAttachments.length}`,
     );
 
+    if (!canUseAutomationSource(store, sourceId)) return;
+    const turnOptions = prepareAutomationTurn(store, sessionId, sourceId);
     run.dispatchedToRuntime = true;
     this.approvalRelay?.registerActiveRoute({
       sessionId,
@@ -908,7 +926,7 @@ export class DshImInboundHandler {
     let outcome: { kind: 'complete' } | { kind: 'stopped' } | { kind: 'error'; error: string };
     try {
       outcome = await this.runTurnAndAwaitOutcome(sessionId, modelPrompt, {
-        isExistingSession,
+        turnOptions, isExistingSession,
         agentId,
         cwd: resolvedCwd,
         ...(resolvedImageAttachments.length > 0 ? { imageAttachments: resolvedImageAttachments } : {}),
@@ -923,6 +941,7 @@ export class DshImInboundHandler {
       this.approvalRelay?.unregisterActiveRoute(sessionId);
     }
 
+    if (!canUseAutomationSource(store, sourceId)) return;
     this.deps.notifySessionsChanged?.(sessionId);
 
     const effectiveReplyContext = run.latestReplyContext ?? latestReplyContext;
@@ -971,6 +990,7 @@ export class DshImInboundHandler {
     sessionId: string,
     prompt: string,
     options: {
+      turnOptions: ReturnType<typeof prepareAutomationTurn>;
       isExistingSession: boolean;
       agentId: string;
       cwd: string;
@@ -1011,6 +1031,7 @@ export class DshImInboundHandler {
       this.deps.runtime.on('sessionStopped', onStopped);
 
       const mediaOptions = {
+        ...options.turnOptions,
         ...(options.imageAttachments?.length ? { imageAttachments: options.imageAttachments } : {}),
         ...(options.localMediaAttachments?.length ? { localMediaAttachments: options.localMediaAttachments } : {}),
         ...(options.userMessageContent !== undefined ? { userMessageContent: options.userMessageContent } : {}),

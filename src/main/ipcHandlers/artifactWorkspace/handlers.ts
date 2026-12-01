@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 
 import { ipcMain } from 'electron';
@@ -14,6 +15,7 @@ import {
   type RenameArtifactFileRequest,
   type RenameArtifactFileResponse,
 } from '../../../shared/artifactPreview/blankDocument';
+import type { LibraryFileAccessPolicy } from '../../library/libraryFileAccess';
 import { createBlankDocumentInDirectory } from '../../office/blankDocuments';
 import { EMPTY_GIT_PROBE, probeGitWorkspaceDirectory } from './gitProbe';
 import { listWorkspaceDirectoryEntries } from './listDirectory';
@@ -22,6 +24,7 @@ import { renameLocalFileInPlace } from './renameFile';
 const VALID_KINDS = new Set<string>(Object.values(BlankDocumentKind));
 
 export interface ArtifactWorkspaceHandlerDeps {
+  capture: LibraryFileAccessPolicy['capture'];
   getSessionCwd: (sessionId: string) => string | undefined;
   getDefaultCwd: () => string | undefined;
 }
@@ -31,10 +34,9 @@ function resolveTargetDirectory(
   sessionId?: string,
   cwd?: string,
 ): string | undefined {
-  const fromSession = typeof sessionId === 'string' && sessionId.trim()
-    ? deps.getSessionCwd(sessionId.trim())
-    : undefined;
-  const candidate = fromSession?.trim() || (typeof cwd === 'string' ? cwd.trim() : '') || deps.getDefaultCwd()?.trim();
+  const candidate = sessionId !== undefined
+    ? typeof sessionId === 'string' && sessionId.trim() && deps.getSessionCwd(sessionId.trim())?.trim()
+    : (typeof cwd === 'string' ? cwd.trim() : '') || deps.getDefaultCwd()?.trim();
   return candidate && path.isAbsolute(candidate) ? candidate : undefined;
 }
 
@@ -50,7 +52,12 @@ export function registerArtifactWorkspaceHandlers(deps: ArtifactWorkspaceHandler
         if (!directory) {
           return { success: false, error: 'No valid working directory available' };
         }
-        const created = await createBlankDocumentInDirectory(directory, input.kind, input.baseName);
+        // A fresh workspace directory may be created by this operation.
+        let ancestor = directory;
+        while (!fs.existsSync(ancestor) && path.dirname(ancestor) !== ancestor) ancestor = path.dirname(ancestor);
+        const lease = deps.capture(ancestor);
+        const created = await createBlankDocumentInDirectory(directory, input.kind, input.baseName, () => lease.assertAllowed(directory));
+        lease.assertAllowed(directory);
         return { success: true, filePath: created.filePath, fileName: created.fileName };
       } catch (error) {
         console.error('[ArtifactWorkspace] Failed to create blank document:', error);
@@ -67,7 +74,12 @@ export function registerArtifactWorkspaceHandlers(deps: ArtifactWorkspaceHandler
     async (_event, input: ProbeGitWorkspaceRequest): Promise<ProbeGitWorkspaceResponse> => {
       const directory = resolveTargetDirectory(deps, input?.sessionId, input?.cwd);
       if (!directory) return EMPTY_GIT_PROBE;
-      return probeGitWorkspaceDirectory(directory);
+      try {
+        const lease = deps.capture(directory);
+        const result = await probeGitWorkspaceDirectory(directory);
+        lease.assertAllowed();
+        return result;
+      } catch { return EMPTY_GIT_PROBE; }
     },
   );
 
@@ -77,7 +89,10 @@ export function registerArtifactWorkspaceHandlers(deps: ArtifactWorkspaceHandler
       if (!input || typeof input.filePath !== 'string' || typeof input.newBaseName !== 'string') {
         return { success: false, error: 'Invalid rename request' };
       }
-      return renameLocalFileInPlace(input.filePath, input.newBaseName);
+      try {
+        const lease = deps.capture(input.filePath);
+        return await renameLocalFileInPlace(input.filePath, input.newBaseName, () => lease.assertAllowed());
+      } catch (error) { return { success: false, error: String(error) }; }
     },
   );
 
@@ -88,10 +103,14 @@ export function registerArtifactWorkspaceHandlers(deps: ArtifactWorkspaceHandler
       if (!rootDirectory) {
         return { success: false, error: 'No valid working directory available' };
       }
-      return listWorkspaceDirectoryEntries(rootDirectory, {
-        targetPath: input?.targetPath,
-        includeHidden: input?.includeHidden,
-      });
+      try {
+        const lease = deps.capture(rootDirectory);
+        const result = await listWorkspaceDirectoryEntries(rootDirectory, {
+          targetPath: input?.targetPath, includeHidden: input?.includeHidden, assertAllowed: lease.assertAllowed,
+        });
+        lease.assertAllowed();
+        return result;
+      } catch (error) { return { success: false, error: String(error) }; }
     },
   );
 }

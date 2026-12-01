@@ -98,6 +98,7 @@ export class BrowserCredentialService {
     private readonly encryption: BrowserCredentialCrypto,
     private readonly platform: NodeJS.Platform = process.platform,
     private readonly store?: Pick<SqliteStore, 'get' | 'set'>,
+    private readonly scope = 'guest',
   ) {}
 
   getAvailability(): BrowserCredentialAvailability {
@@ -166,15 +167,16 @@ export class BrowserCredentialService {
     const rows = normalizedOrigin
       ? this.db.prepare(`
           SELECT id, origin, username, encrypted_password, created_at, updated_at, last_used_at
-          FROM browser_credentials
-          WHERE origin = ?
+          FROM browser_account_credentials
+          WHERE scope = ? AND origin = ?
           ORDER BY username COLLATE NOCASE ASC
-        `).all(normalizedOrigin) as BrowserCredentialRow[]
+        `).all(this.scope, normalizedOrigin) as BrowserCredentialRow[]
       : this.db.prepare(`
           SELECT id, origin, username, encrypted_password, created_at, updated_at, last_used_at
-          FROM browser_credentials
+          FROM browser_account_credentials
+          WHERE scope = ?
           ORDER BY origin COLLATE NOCASE ASC, username COLLATE NOCASE ASC
-        `).all() as BrowserCredentialRow[];
+        `).all(this.scope) as BrowserCredentialRow[];
     return rows.map(rowToSummary);
   }
 
@@ -191,33 +193,33 @@ export class BrowserCredentialService {
       const current = this.getRow(requestedId);
       if (!current) throw new Error('The saved browser credential no longer exists.');
       this.db.prepare(`
-        UPDATE browser_credentials
+        UPDATE browser_account_credentials
         SET origin = ?, username = ?, encrypted_password = ?, updated_at = ?
-        WHERE id = ?
-      `).run(origin, username, encryptedPassword, now, requestedId);
+        WHERE scope = ? AND id = ?
+      `).run(origin, username, encryptedPassword, now, this.scope, requestedId);
       return rowToSummary(this.requireRow(requestedId));
     }
 
     const existing = this.db.prepare(`
       SELECT id, origin, username, encrypted_password, created_at, updated_at, last_used_at
-      FROM browser_credentials
-      WHERE origin = ? AND username = ? COLLATE NOCASE
-    `).get(origin, username) as BrowserCredentialRow | undefined;
+      FROM browser_account_credentials
+      WHERE scope = ? AND origin = ? AND username = ? COLLATE NOCASE
+    `).get(this.scope, origin, username) as BrowserCredentialRow | undefined;
     if (existing) {
       this.db.prepare(`
-        UPDATE browser_credentials
+        UPDATE browser_account_credentials
         SET username = ?, encrypted_password = ?, updated_at = ?
-        WHERE id = ?
-      `).run(username, encryptedPassword, now, existing.id);
+        WHERE scope = ? AND id = ?
+      `).run(username, encryptedPassword, now, this.scope, existing.id);
       return rowToSummary(this.requireRow(existing.id));
     }
 
     const id = crypto.randomUUID();
     this.db.prepare(`
-      INSERT INTO browser_credentials (
-        id, origin, username, encrypted_password, created_at, updated_at, last_used_at
-      ) VALUES (?, ?, ?, ?, ?, ?, NULL)
-    `).run(id, origin, username, encryptedPassword, now, now);
+      INSERT INTO browser_account_credentials (
+        id, scope, origin, username, encrypted_password, created_at, updated_at, last_used_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+    `).run(id, this.scope, origin, username, encryptedPassword, now, now);
     return rowToSummary(this.requireRow(id));
   }
 
@@ -225,7 +227,7 @@ export class BrowserCredentialService {
     this.ensureTable();
     const normalizedId = id.trim();
     if (!normalizedId) return false;
-    return this.db.prepare('DELETE FROM browser_credentials WHERE id = ?').run(normalizedId).changes > 0;
+    return this.db.prepare('DELETE FROM browser_account_credentials WHERE scope = ? AND id = ?').run(this.scope, normalizedId).changes > 0;
   }
 
   getSecret(id: string, expectedOrigin: string): BrowserCredentialSecret {
@@ -243,8 +245,8 @@ export class BrowserCredentialService {
 
   markUsed(id: string): void {
     this.ensureTable();
-    this.db.prepare('UPDATE browser_credentials SET last_used_at = ? WHERE id = ?')
-      .run(Date.now(), id.trim());
+    this.db.prepare('UPDATE browser_account_credentials SET last_used_at = ? WHERE scope = ? AND id = ?')
+      .run(Date.now(), this.scope, id.trim());
   }
 
   private assertAvailable(): void {
@@ -311,18 +313,17 @@ export class BrowserCredentialService {
   private ensureTable(): void {
     if (this.initialized) return;
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS browser_credentials (
+      CREATE TABLE IF NOT EXISTS browser_account_credentials (
         id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
         origin TEXT NOT NULL,
         username TEXT NOT NULL,
         encrypted_password BLOB NOT NULL,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         last_used_at INTEGER,
-        UNIQUE(origin, username COLLATE NOCASE)
+        UNIQUE(scope, origin, username COLLATE NOCASE)
       );
-      CREATE INDEX IF NOT EXISTS idx_browser_credentials_origin
-        ON browser_credentials(origin);
     `);
     this.initialized = true;
   }
@@ -330,9 +331,9 @@ export class BrowserCredentialService {
   private getRow(id: string): BrowserCredentialRow | undefined {
     return this.db.prepare(`
       SELECT id, origin, username, encrypted_password, created_at, updated_at, last_used_at
-      FROM browser_credentials
-      WHERE id = ?
-    `).get(id) as BrowserCredentialRow | undefined;
+      FROM browser_account_credentials
+      WHERE scope = ? AND id = ?
+    `).get(this.scope, id) as BrowserCredentialRow | undefined;
   }
 
   private requireRow(id: string): BrowserCredentialRow {

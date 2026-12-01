@@ -50,6 +50,7 @@ export const SQLITE_CORE_DSH_TABLES = [
   'lobster_scheduled_tasks',
   'lobster_scheduled_task_runs',
   'browser_credentials',
+  'browser_account_credentials',
   'library_local_artifacts',
   'library_artifact_sessions',
   'library_favorites',

@@ -271,7 +271,8 @@ describe('DshSideChatManager', () => {
     const outcomePromise = manager.handleWaterfall('approval', evt, owner!);
     expect(requests).toHaveLength(1);
     const reqId = (requests[0] as { requestId: string }).requestId;
-    expect(manager.respondToPermission(reqId, { behavior: 'allow' })).toBe(true);
+    expect(manager.respondToPermission(reqId, { behavior: 'allow' }, 'another-chat')).toBe(false);
+    expect(manager.respondToPermission(reqId, { behavior: 'allow' }, sc.id)).toBe(true);
 
     await expect(outcomePromise).resolves.toEqual({ kind: 'result', value: 'allowed-once' });
     expect(resolved).toHaveLength(1);

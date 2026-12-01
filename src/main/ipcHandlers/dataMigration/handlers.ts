@@ -309,6 +309,7 @@ export function registerDataMigrationHandlers(deps: DataMigrationIpcDeps): void 
         });
 
         const restoreResult = await performDataMigrationRestore({
+          appDataPath: app.getPath('appData'),
           userDataPath: app.getPath('userData'),
           rollbackRootPath: path.join(app.getPath('appData'), `${APP_NAME}-migration-rollbacks`),
           archivePath,

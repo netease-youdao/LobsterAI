@@ -10,6 +10,7 @@ import {
   DSH_PROFILE_NAME,
   DSH_WEB_APP_BUNDLE_NAME,
   DshHostIpc,
+  DshPermissionPreset,
   DshPluginApplicationStatus,
   DshPluginAvailability,
   DshPluginPanelKind,
@@ -328,6 +329,22 @@ describe('setProfilePluginEnabled', () => {
 });
 
 describe('registerDshHostHandlers plugin IPC', () => {
+
+  test('returns a scoped denial and never treats an invalid session as a device setting', async () => {
+    const fail = () => { throw new Error('Session unavailable'); };
+    const getPermissionPreset = vi.fn(fail);
+    const setPermissionPreset = vi.fn(fail);
+    registerDshHostHandlers({ getHostManager: () => null, getRuntimeDir: () => '', getExecutablePath: () => process.execPath,
+      getPermissionPreset, setPermissionPreset });
+    const read = registeredHandlers.get(DshHostIpc.GetPermissionPreset)!;
+    const write = registeredHandlers.get(DshHostIpc.SetPermissionPreset)!;
+    expect(await read({}, 'another-owner')).toEqual({ ok: false, error: 'Session unavailable' });
+    expect(await write({}, { sessionId: 'another-owner', preset: DshPermissionPreset.ReadOnly })).toEqual({ ok: false, error: 'Session unavailable' });
+    expect(await read({}, ' ')).toMatchObject({ ok: false });
+    expect(await write({}, { sessionId: 123, preset: DshPermissionPreset.ReadOnly })).toMatchObject({ ok: false });
+    expect(getPermissionPreset).toHaveBeenCalledTimes(1);
+    expect(setPermissionPreset).toHaveBeenCalledTimes(1);
+  });
   test('handles SetPluginEnabled with integrity restoration and host restart', async () => {
     const temp = createTempDir();
     const dshHomeDir = path.join(temp, 'dsh-profile');

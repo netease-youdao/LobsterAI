@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 
 import { AgentId } from '../../shared/agent/constants';
+import { RemotePublicationKind } from '../remote/remotePublicationOrigins';
 
 // Original sessions remain addressable by run history, forks and artifact links.
 export const UNFOLDED_SCHEDULED_SESSION_SQL = `NOT EXISTS (
@@ -17,12 +18,17 @@ export function foldScheduledSessions(db: Database.Database): void {
     const duplicates = db.prepare(`
       WITH ranked AS (
         SELECT s.id, s.created_at, FIRST_VALUE(s.id) OVER (
-          PARTITION BY s.scheduled_task_id, COALESCE(NULLIF(TRIM(s.agent_id), ''), '${AgentId.Main}')
+          PARTITION BY s.scheduled_task_id, COALESCE(NULLIF(TRIM(s.agent_id), ''), '${AgentId.Main}'),
+            o.owner_user_id, o.owner_scope_key, p.kind, p.route, p.data_space_id
           ORDER BY s.created_at DESC, s.id DESC
         ) AS conversation_id
         FROM cowork_sessions s
+        LEFT JOIN cowork_session_ownership o ON o.session_id = s.id
+        LEFT JOIN remote_publication_origins p ON p.kind = '${RemotePublicationKind.Session}' AND p.local_id = s.id
         WHERE s.scheduled_task_id IS NOT NULL AND TRIM(s.scheduled_task_id) != ''
           AND s.parent_session_id IS NULL AND ${UNFOLDED_SCHEDULED_SESSION_SQL}
+          AND (o.session_id IS NULL OR (o.ownership_status = 'confirmed' AND p.owner_user_id = o.owner_user_id
+            AND p.owner_scope_key = o.owner_scope_key AND (p.data_space_id IS NOT NULL OR p.route != '')))
       )
       SELECT id, conversation_id FROM ranked WHERE id != conversation_id
       ORDER BY created_at DESC, id DESC

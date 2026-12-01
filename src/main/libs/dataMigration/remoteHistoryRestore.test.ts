@@ -1,0 +1,105 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import Database from 'better-sqlite3';
+import { afterEach, expect, test } from 'vitest';
+
+import { RemoteHistoryRestore } from '../../../shared/remote/constants';
+import { sessionVisibilitySql } from '../../agentOwnership';
+import { loadRemoteIdentity } from '../../remote/installationIdentity';
+import { RemoteStore } from '../../remote/remoteStore';
+import { detachRemoteSidecars, hasUnrestoredRemoteSidecars } from './archiveWhitelist';
+import { prepareRestoredRemoteHistory } from './remoteHistoryRestore';
+
+const roots: string[] = [];
+const databases: Database.Database[] = [];
+const owner = { userId: 'one', scopeKey: 'personal' };
+function setup() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lobster-restore-owner-'));
+  roots.push(root);
+  const filename = path.join(root, 'core.sqlite');
+  const db = new Database(filename);
+  databases.push(db);
+  db.exec(`CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,title TEXT,created_at INTEGER,updated_at INTEGER,status TEXT,claude_session_id TEXT);
+    CREATE TABLE cowork_messages(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,content TEXT,metadata TEXT,created_at INTEGER,sequence INTEGER);`);
+  const store = new RemoteStore(db);
+  store.transaction(() => {
+    db.exec("INSERT INTO cowork_sessions VALUES ('history','old history',1,1,'running','dsh:old'),('isolated','quarantined',1,1,'idle',null)");
+    store.assignNew('history', owner, 'local_create');
+    store.assignNew('isolated', owner, 'local_create');
+    db.exec("UPDATE cowork_session_ownership SET ownership_status='quarantined' WHERE session_id='isolated'");
+    store.put('inbox:old', { accepted: true });
+    store.put('dshPendingModelBinding:history', { native: 'old' });
+  });
+  return { root, filename, db, store };
+}
+afterEach(() => {
+  for (const db of databases.splice(0)) if (db.open) db.close();
+  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('portable history is readable only in its original scope and carries no live remote execution or publication rows', () => {
+  const { root, db, store } = setup();
+  expect(prepareRestoredRemoteHistory(db, path.join(root, 'empty.sqlite'), true)).toBeTypeOf('string');
+  expect(store.get(RemoteHistoryRestore.NamespaceKey)).toBeTruthy();
+  expect(store.get('inbox:old')).toBeNull();
+  expect(store.get('dshPendingModelBinding:history')).toBeNull();
+  expect(store.sync('history')).toBeNull();
+  expect(db.prepare("SELECT status,claude_session_id FROM cowork_sessions WHERE id='history'").get())
+    .toEqual({ status: 'idle', claude_session_id: null });
+  expect(store.controlBindings(owner)).toEqual([]);
+  expect(store.assertHistoryReader('history', owner)).toBe(true);
+  for (const denied of [null, { ...owner, scopeKey: 'enterprise:2' }, { ...owner, userId: 'two' }]) {
+    expect(() => store.assertHistoryReader('history', denied)).toThrow();
+    const filter = sessionVisibilitySql(denied, 's', true);
+    expect(db.prepare('SELECT id FROM cowork_sessions s WHERE ' + filter.sql).all(...filter.parameters)).toEqual([]);
+  }
+  expect(() => store.assertActor('history', owner)).toThrow();
+  expect(() => store.assertHistoryReader('isolated', owner)).toThrow();
+  const list = sessionVisibilitySql(owner, 's', true);
+  expect(db.prepare('SELECT id FROM cowork_sessions s WHERE ' + list.sql).pluck().all(...list.parameters)).toEqual(['history']);
+});
+
+test('same path alone cannot preserve remote authority, matching local identity and ledger keep it', () => {
+  const { root, filename, db, store } = setup();
+  const cipher = { isEncryptionAvailable: () => true, encryptString: (s: string) => Buffer.from(s), decryptString: (b: Buffer) => b.toString() };
+  store.put('databaseInstance', loadRemoteIdentity(root, root, cipher).databaseId);
+  expect(prepareRestoredRemoteHistory(db, filename, false, root, cipher)).toBeUndefined();
+  expect(store.get('inbox:old')).toEqual({ accepted: true });
+  expect(store.assertHistoryReader('history', owner)).toBe(false);
+  store.put('securityJournalMigrated', true);
+  // A missing anchor after migration is never a valid legacy genesis.
+  expect(prepareRestoredRemoteHistory(db, filename, false, root, cipher)).toBeTypeOf('string');
+  expect(prepareRestoredRemoteHistory(db, filename, false, root, { ...cipher, isEncryptionAvailable: () => false })).toBeTypeOf('string');
+});
+
+test('displaced sidecars and upload caches remain recoverable with their original bytes', () => {
+  const { root } = setup();
+  const sidecar = path.join(root, 'remote-control.sqlite');
+  fs.writeFileSync(sidecar, 'ledger');
+  const restore = detachRemoteSidecars(root, 'restore');
+  expect(fs.existsSync(sidecar)).toBe(false);
+  expect(fs.readFileSync(path.join(root, 'remote-restore-evidence', 'restore', 'remote-control.sqlite'), 'utf8')).toBe('ledger');
+  restore();
+  expect(fs.readFileSync(sidecar, 'utf8')).toBe('ledger');
+});
+
+test('restores independent sidecars after a conflict and permits an idempotent retry', () => {
+  const { root } = setup();
+  const control = path.join(root, 'remote-control.sqlite');
+  const sync = path.join(root, 'remote-sync.sqlite');
+  fs.writeFileSync(control, 'control');
+  fs.writeFileSync(sync, 'sync');
+  const restore = detachRemoteSidecars(root, 'conflict');
+  fs.writeFileSync(sync, 'other');
+  expect(restore).toThrow('Remote sidecar recovery is incomplete');
+  expect(hasUnrestoredRemoteSidecars(root)).toBe(true);
+  expect(fs.readFileSync(control, 'utf8')).toBe('control');
+  expect(fs.readFileSync(sync, 'utf8')).toBe('other');
+  fs.unlinkSync(sync);
+  restore();
+  restore();
+  expect(hasUnrestoredRemoteSidecars(root)).toBe(false);
+  expect(fs.readFileSync(sync, 'utf8')).toBe('sync');
+});

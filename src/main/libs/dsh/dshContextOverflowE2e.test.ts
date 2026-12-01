@@ -1253,6 +1253,7 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
     let msgIdSeq = 0;
 
     const store = {
+      runSessionTransaction: <T>(operation: () => T): T => operation(),
       getSession: (id: string) => sessions.get(id) ?? null,
       getLatestUserMessage: (id: string) => {
         const list = messagesBySession.get(id) ?? [];

@@ -13,6 +13,7 @@ import {
   buildCoworkImageAttachmentPreviews,
   type CoworkImageAttachmentPreview,
 } from '../../../shared/cowork/imageAttachments';
+import type { CoworkLocalInput } from '../../../shared/cowork/inputAttachments';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import { DEFAULT_DSH_AGENT_PRESET_ID } from '../../../shared/dshEngine/hostConstants';
 import {
@@ -446,6 +447,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     selectedTextSnippets?: CoworkSelectedTextSnippet[],
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
     collaborationMode: CoworkCollaborationModeType = CoworkCollaborationMode.Default,
+    localInput?: CoworkLocalInput,
     titleInput: string = buildSessionTitleInput(prompt),
     stagedAttachments?: CoworkStagedAttachmentInput[],
   ): Promise<boolean | void> => {
@@ -536,6 +538,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         modelPresetId: currentAgentSelectedModel?.presetId,
         thinkingLevel: currentAgentThinkingLevel,
         imageAttachments,
+        localInput,
         stagedAttachments,
         mediaSelection,
         mediaReferences,
@@ -646,7 +649,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       logCoworkViewModel(
         `creating session with model ${currentAgentSelectedModelRef || 'default'}; agent model is ${currentAgent?.model || 'empty'}; server quota model is ${homeModelUsesServerQuota}`,
       );
-      const { session: startedSession, error: startError } = await coworkService.startSession({
+      const { success, session: startedSession, error: startError } = await coworkService.startSession({
         ...startPlan.options,
         ...(effectiveDshAgentPreset ? { dshAgentPreset: effectiveDshAgentPreset } : {}),
       });
@@ -678,6 +681,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           `skipped temp session replacement for ${startedSession.id}; `
           + `current=${currentSessionIdRef.current ?? 'none'} temp=${tempSessionId}`,
         );
+      }
+      if (!success) {
+        if (getPendingCancellationAction() === 'delete') await coworkService.deleteSession(startedSession.id);
+        return false;
       }
       if (!startedSession.goal && optimisticGoal !== undefined) {
         const startedGoal = applyOptimisticGoalCommand(prompt, null, startedSession.id, Date.now());
@@ -723,6 +730,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     selectedTextSnippets?: CoworkSelectedTextSnippet[],
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
     collaborationMode: CoworkCollaborationModeType = CoworkCollaborationMode.Default,
+    localInput?: CoworkLocalInput,
     titleInput?: string,
     stagedAttachments?: CoworkStagedAttachmentInput[],
   ) => {
@@ -732,7 +740,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     if (currentSession.id.startsWith(COWORK_TEMP_SESSION_ID_PREFIX)) {
       return handleStartSession(
         prompt, skillPrompt, imageAttachments, mediaReferences,
-        selectedTextSnippets, browserAnnotations, collaborationMode, titleInput,
+        selectedTextSnippets, browserAnnotations, collaborationMode, localInput, titleInput,
         stagedAttachments,
       );
     }
@@ -785,6 +793,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         kitReferences: displayKitIds.length > 0 ? kitReferences : undefined,
         resolvedKitCapabilities: displayKitIds.length > 0 ? resolvedKitCapabilities : undefined,
         imageAttachments,
+        localInput,
         stagedAttachments,
         mediaSelection,
         mediaReferences,

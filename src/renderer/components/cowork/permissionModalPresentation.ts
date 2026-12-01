@@ -373,3 +373,15 @@ export function buildSwitchFullAccessAction(
     },
   };
 }
+
+/** The winning response and the actual applied preset are independent confirmations. */
+export async function confirmFullAccessPreset(
+  action: ReturnType<typeof buildSwitchFullAccessAction>,
+  respond: (result: CoworkPermissionResult) => void | boolean | Promise<boolean>,
+  readPreset: (id?: string) => Promise<{ ok: boolean; preset: DshPermissionPreset; defaultPreset: DshPermissionPreset }>,
+): Promise<DshPermissionPresetChangedDetail | null> {
+  if (!await respond(action.response)) return null;
+  const actual = await readPreset(action.eventDetail.sessionId).catch(() => null);
+  return actual?.ok && actual.preset === DshPermissionPreset.FullAccess
+    ? { ...action.eventDetail, preset: actual.preset, defaultPreset: actual.defaultPreset } : null;
+}

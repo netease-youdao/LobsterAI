@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 
+import type { AutomationSessionFilter } from '../remote/remotePublicationOrigins';
 import type { SessionMappingRow } from './imStore';
 import type { Platform } from './types';
 
@@ -53,6 +54,7 @@ export function canReuseQQGroupSession(
 
 export function findQQGroupSession(
   db: Database.Database, botPlatform: Platform, groupPeer: string, agentId: string,
+  access?: AutomationSessionFilter,
 ): SessionMappingRow | undefined {
   // Keep the deliverable, bot-specific peer in each mapping. The union ID
   // only establishes that two such routes belong to the same physical group.
@@ -63,6 +65,7 @@ export function findQQGroupSession(
     JOIN cowork_sessions s ON s.id = m.cowork_session_id
     WHERE source.bot_platform = ? AND source.group_peer = ?
       AND m.agent_id = ? AND COALESCE(NULLIF(s.agent_id, ''), 'main') = m.agent_id
+      ${access ? `AND (m.platform = ? OR ${access.sql})` : ''}
     ORDER BY peer.rowid LIMIT 1
-  `).get(botPlatform, groupPeer, agentId) as SessionMappingRow | undefined;
+  `).get(botPlatform, groupPeer, agentId, ...(access ? [botPlatform, ...access.parameters] : [])) as SessionMappingRow | undefined;
 }

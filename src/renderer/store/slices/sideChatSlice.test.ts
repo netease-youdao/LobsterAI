@@ -6,6 +6,7 @@ import {
   CoworkSideChatStatus,
   type CoworkSideChatSummary,
 } from '../../../shared/cowork/sideChat';
+import { resetAccountSessionData } from '../accountSessionBoundary';
 import reducer, {
   addSideChatPermission,
   appendSideChatMessage,
@@ -40,6 +41,13 @@ function makeSummary(overrides: Partial<CoworkSideChatSummary> = {}): CoworkSide
 }
 
 describe('sideChatSlice', () => {
+  test('clears account-owned side chat details and drafts when switching accounts', () => {
+    let state = reducer(undefined, setSideChatDetail({ sideChat: { ...makeSummary(), messages: [] } }));
+    state = reducer(state, setSideChatDraft({ sideChatId: 'sc-1', draft: 'private' }));
+    state = reducer(state, openSideChatTab({ parentSessionId: 'p-1', sideChatId: 'sc-1' }));
+    expect(reducer(state, resetAccountSessionData())).toEqual(reducer(undefined, { type: '@@init' }));
+  });
+
   test('opens multiple tabs per session, closes a tab without deleting persisted summary, and restores active neighbor', () => {
     let state = reducer(undefined, { type: '@@init' });
     state = reducer(state, setSideChatSummaries({

@@ -10,6 +10,7 @@ import {
 import type { ScheduledTask } from '../../../scheduledTask/types';
 import type { CoworkStore } from '../../coworkStore';
 import { t } from '../../i18n';
+import { type AutomationOwnershipPort, automationSessionOptions, canUseAutomationSource, imAutomationSourceId, prepareAutomationTurn, scheduledAutomationSourceId } from '../../remote/automationOwnership';
 import type { LobsterSchedulerRunResult } from '../../scheduledTask/lobsterScheduler';
 import type { DshRuntimeAdapter } from '../agentEngine/dshRuntimeAdapter';
 
@@ -21,7 +22,7 @@ export interface ExecuteDshScheduledTaskDeps {
     start(): Promise<void>;
   };
   runtimeAdapter: ScheduledRuntime;
-  coworkStore: Partial<Pick<CoworkStore, 'prepareScheduledTaskSession' | 'getScheduledRunSummary'>>;
+  coworkStore: AutomationOwnershipPort & Partial<Pick<CoworkStore, 'prepareScheduledTaskSession' | 'getScheduledRunSummary'>>;
   getDefaultCwd: (agentId?: string) => string;
   channelsBridge?: {
     sendProactiveMessage(params: {
@@ -37,6 +38,7 @@ export interface ExecuteDshScheduledTaskDeps {
 }
 
 export interface RunScheduledTurnOptions {
+  turnOptions?: ReturnType<typeof prepareAutomationTurn>;
   timeoutSeconds?: number;
   timeoutMs?: number;
   requestId?: string;
@@ -150,7 +152,7 @@ export async function runScheduledTurn(
       }, timeoutMs);
     }
 
-    void runtime.startSession(sessionId, prompt, { agentId, autoApprove: true, requestId: options?.requestId }).catch(error => {
+    void runtime.startSession(sessionId, prompt, { agentId, autoApprove: true, requestId: options?.requestId, ...options?.turnOptions }).catch(error => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -251,6 +253,12 @@ export async function executeDshScheduledTask(
   }
   signal.throwIfAborted();
 
+  const store = deps.coworkStore;
+  const sourceId = scheduledAutomationSourceId(task.id);
+  const creationOptions = automationSessionOptions(store, sourceId);
+  if (store.agentOwnership?.canView(task.agentId || 'main', creationOptions.owner) === false) {
+    throw new Error('Scheduled task agent is unavailable');
+  }
   const { payload } = task;
   const promptText = payload.kind === PayloadKind.AgentTurn ? payload.message : payload.text;
   const modelOverride =
@@ -285,7 +293,6 @@ export async function executeDshScheduledTask(
   }
   const cwd = workingDirectory || deps.getDefaultCwd(agentId);
 
-  const store = deps.coworkStore;
   if (!store.prepareScheduledTaskSession || !store.getScheduledRunSummary) {
     throw new Error('Scheduled task conversation store is unavailable.');
   }
@@ -293,6 +300,7 @@ export async function executeDshScheduledTask(
     taskId: task.id, agentId, title: `[${t('cronSessionPrefix')}] ${task.name}`, cwd, modelOverride,
   });
 
+  const turnOptions = prepareAutomationTurn(store, sessionId, sourceId);
   let stopped = false;
   try {
     stopped = await runScheduledTurn(
@@ -301,7 +309,7 @@ export async function executeDshScheduledTask(
       agentId,
       promptText,
       signal,
-      { timeoutSeconds, requestId: runId },
+      { timeoutSeconds, requestId: runId, turnOptions },
     );
   } catch (error) {
     if (signal.aborted) {
@@ -313,7 +321,7 @@ export async function executeDshScheduledTask(
       deliveryStatus: RunDeliveryStatus.NotRequested,
     };
   }
-  if (stopped || signal.aborted) {
+  if (stopped || signal.aborted || !canUseAutomationSource(store, sourceId)) {
     return { sessionId, stopped: true, deliveryStatus: RunDeliveryStatus.NotRequested };
   }
 
@@ -329,6 +337,7 @@ export async function executeDshScheduledTask(
     && deps.channelsBridge
   ) {
     try {
+      if (!canUseAutomationSource(store, imAutomationSourceId(task.delivery.channel, task.delivery.accountId))) throw new Error('Delivery channel belongs to another account');
       await deps.channelsBridge.sendProactiveMessage({
         platform: task.delivery.channel,
         instanceId: task.delivery.accountId,

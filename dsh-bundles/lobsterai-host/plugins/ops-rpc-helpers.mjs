@@ -111,6 +111,8 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
     ...(Array.isArray(p.allowedSkillIds) || p.allowedSkillIds === null
       ? { allowedSkillIds: p.allowedSkillIds }
       : {}),
+    ...(typeof p.remoteRequestId === 'string' || p.remoteRequestId === null ? { remoteRequestId: p.remoteRequestId } : {}),
+    ...(Array.isArray(p.remoteAllowedAgentIds) || p.remoteAllowedAgentIds === null ? { remoteAllowedAgentIds: p.remoteAllowedAgentIds } : {}),
     ...(Array.isArray(p.selectedSkillIds)
       ? {
           selectedSkillIds: p.selectedSkillIds
@@ -149,6 +151,8 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
     context.contextWindowOverride = p.contextWindowOverride;
   }
 
+  // A partially populated or older remote binding cannot inherit local delegation privileges.
+  if (context.remoteRequestId && !Array.isArray(context.remoteAllowedAgentIds)) context.remoteAllowedAgentIds = [];
   return {
     nextPreset,
     context,

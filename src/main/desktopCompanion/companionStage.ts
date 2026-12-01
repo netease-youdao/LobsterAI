@@ -206,6 +206,12 @@ export class CompanionStageController {
     }
   }
 
+  resetForAccountChange(): void {
+    this.clear();
+    this.window?.destroy();
+    this.window = null;
+  }
+
   dispose(): void {
     clearTimeout(this.lingerTimer);
     clearTimeout(this.showTimer);

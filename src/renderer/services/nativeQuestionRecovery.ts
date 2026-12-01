@@ -1,8 +1,8 @@
 import { ASK_USER_QUESTION_TOOL_NAME } from '../../shared/cowork/constants';
 import { OpenClawQuestion } from '../../shared/cowork/openclawQuestion';
 import {
-  DSH_APPROVAL_REQUEST_ID_PREFIX,
   DSH_QUESTION_REQUEST_ID_PREFIX,
+  isDshApprovalRequestId,
 } from '../../shared/dshEngine/hostConstants';
 import { readMediaConfirmationState } from '../../shared/media/confirmation';
 import type { CoworkPermissionRequest } from '../types/cowork';
@@ -17,7 +17,7 @@ function isRecoverablePendingInteraction(request: CoworkPermissionRequest): bool
     request.toolName === OpenClawQuestion.ToolName
     || request.toolName === ASK_USER_QUESTION_TOOL_NAME
     || request.requestId.startsWith(DSH_QUESTION_REQUEST_ID_PREFIX)
-    || request.requestId.startsWith(DSH_APPROVAL_REQUEST_ID_PREFIX)
+    || isDshApprovalRequestId(request.requestId)
     || Boolean(readMediaConfirmationState(request.toolInput?.mediaConfirmation))
   );
 }

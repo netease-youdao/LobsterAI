@@ -322,3 +322,62 @@ export const pruneOldRollbackArchivesSync = (
   }
   return removed;
 };
+
+const SIDECAR_RECOVERY_MARKER = 'recovery-incomplete';
+
+export function hasUnrestoredRemoteSidecars(userData: string): boolean {
+  const root = path.join(userData, 'remote-restore-evidence');
+  try {
+    return fs.readdirSync(root, { withFileTypes: true }).some(entry =>
+      entry.isDirectory() && fs.existsSync(path.join(root, entry.name, SIDECAR_RECOVERY_MARKER)));
+  } catch (error) { return (error as NodeJS.ErrnoException).code !== 'ENOENT'; }
+}
+
+/** Keep displaced local ledgers for recovery, outside the live sidecar names and portable archives. */
+export function detachRemoteSidecars(userData: string, namespace: string): () => void {
+  const evidenceRoot = path.join(userData, 'remote-restore-evidence');
+  const directory = path.join(evidenceRoot, namespace);
+  const names = ['remote-file-uploads', 'remote-inputs', 'remote-projection-staging', 'remote-import-snapshots',
+    'agent-settings', 'remote-telemetry', ...['remote-control.sqlite', 'remote-sync.sqlite']
+    .flatMap(name => ['', '-wal', '-shm', '-journal'].map(suffix => name + suffix))];
+  const moved: string[] = [];
+  const marker = path.join(directory, SIDECAR_RECOVERY_MARKER);
+  const restore = () => {
+    if (!moved.length) return;
+    fs.writeFileSync(marker, '', { mode: 0o600 });
+    const errors: unknown[] = [];
+    for (let index = moved.length - 1; index >= 0; index--) {
+      const name = moved[index];
+      try {
+        const destination = path.join(userData, name);
+        if (fs.existsSync(destination)) throw new Error(`Remote sidecar destination is occupied: ${name}`);
+        fs.renameSync(path.join(directory, name), destination);
+        moved.splice(index, 1);
+      } catch (error) { errors.push(error); }
+    }
+    if (errors.length) throw new AggregateError(errors, `Remote sidecar recovery is incomplete: ${directory}`);
+    fs.unlinkSync(marker);
+  };
+  try {
+    for (const name of names) {
+      const source = path.join(userData, name);
+      if (!fs.existsSync(source)) continue;
+      if (!moved.length) {
+        fs.mkdirSync(evidenceRoot, { recursive: true, mode: 0o700 });
+        if (!fs.lstatSync(evidenceRoot).isDirectory()) throw new Error('Invalid remote restore evidence directory');
+        fs.mkdirSync(directory, { mode: 0o700 });
+        fs.writeFileSync(marker, '', { mode: 0o600 });
+      }
+      fs.renameSync(source, path.join(directory, name));
+      moved.push(name);
+    }
+    if (moved.length) fs.unlinkSync(marker);
+  } catch (error) {
+    if (!moved.length && fs.existsSync(marker)) fs.unlinkSync(marker);
+    try { restore(); } catch (rollbackError) {
+      throw new AggregateError([error, rollbackError], `Remote sidecar detachment failed; recovery files remain at ${directory}`);
+    }
+    throw error;
+  }
+  return restore;
+}

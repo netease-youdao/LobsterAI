@@ -9,6 +9,7 @@ import {
   TaskStatus,
   WakeMode,
 } from '../../scheduledTask/constants';
+import { RemoteStore } from '../remote/remoteStore';
 import {
   computeNextRunAtMs,
   LobsterScheduler,
@@ -324,6 +325,57 @@ const recurringJob = {
   wakeMode: WakeMode.Now,
   payload: { kind: 'agentTurn', message: 'Wait' },
 } as const;
+
+test('separates older and imported task origins without changing their schedule or enabled state', () => {
+  const db = createMemoryDb();
+  const seed = new LobsterScheduler({ db });
+  const old = seed.createTask({ ...recurringJob, enabled: true });
+  db.exec('ALTER TABLE lobster_scheduled_tasks DROP COLUMN creation_guard_version');
+  const upgraded = new LobsterScheduler({ db });
+  upgraded.importLegacyJobs([{ id: 'imported', input: recurringJob }]);
+  const current = upgraded.createTask(recurringJob);
+  const reopened = new LobsterScheduler({ db });
+  expect(reopened.getTask(old.id)).toMatchObject({ requiresOriginReview: true, enabled: true, schedule: old.schedule });
+  expect(reopened.getTask('imported')).toMatchObject({ requiresOriginReview: true, enabled: false });
+  expect(reopened.listTasks().find(task => task.id === current.id)?.requiresOriginReview).toBeUndefined();
+});
+
+test('checks the selected Agent on create and update before changing the task', () => {
+  const scheduler = new LobsterScheduler({ db: createMemoryDb(), ownership: {
+    agentOwnership: { canView: agentId => agentId === 'main' },
+  } });
+  expect(() => scheduler.createTask({ ...recurringJob, agentId: 'foreign' })).toThrow();
+  const task = scheduler.createTask(recurringJob);
+  expect(() => scheduler.updateTask(task.id, { agentId: 'foreign', name: 'denied' })).toThrow();
+  expect(scheduler.getTask(task.id)?.name).toBe(recurringJob.name);
+});
+
+test('isolates owner-bound DSH tasks and run history without claiming imported tasks', async () => {
+  const db = createMemoryDb();
+  db.exec(`CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,title TEXT,created_at INTEGER,updated_at INTEGER,status TEXT);
+    CREATE TABLE cowork_messages(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,content TEXT,metadata TEXT,created_at INTEGER,sequence INTEGER)`);
+  const remote = new RemoteStore(db, { restoreRuns: false });
+  const alice = { userId: 'alice', scopeKey: 'personal' };
+  const bob = { userId: 'bob', scopeKey: 'personal' };
+  let actor = alice;
+  const scheduler = new LobsterScheduler({ db, ownership: { remote, remoteCreationOwner: () => actor },
+    executor: async () => ({ summary: 'private summary' }) });
+  const task = scheduler.createTask(recurringJob);
+  scheduler.importLegacyJobs([{ id: 'legacy', input: recurringJob }]);
+  await scheduler.runNow(task.id);
+  expect(remote.sourceOwner(`cron:${task.id}`)).toEqual(alice);
+  expect(remote.sourceOwner('cron:legacy')).toBeNull();
+  actor = bob;
+  expect(scheduler.listTasks().map(entry => entry.id)).toEqual(['legacy']);
+  expect(scheduler.getTask(task.id)).toBeNull();
+  expect(scheduler.updateTask(task.id, { name: 'changed' })).toBeNull();
+  expect(scheduler.deleteTask(task.id)).toBe(false);
+  expect(scheduler.listAllRuns()).toEqual([]);
+  expect(scheduler.countRuns(task.id)).toBe(0);
+  await expect(scheduler.runNow(task.id)).rejects.toThrow();
+  actor = alice;
+  expect(scheduler.listRuns(task.id)[0]?.summary).toBe('private summary');
+});
 
 test('scheduler and chat stops both close the run, including late completion and duplicate run requests', async () => {
   const scheduler = new LobsterScheduler({

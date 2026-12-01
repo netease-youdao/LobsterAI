@@ -77,6 +77,7 @@ export interface CoworkStartRequestInput {
   modelPresetId?: CoworkStartOptions['modelPresetId'];
   thinkingLevel?: CoworkStartOptions['thinkingLevel'];
   imageAttachments?: CoworkImageAttachment[];
+  localInput?: CoworkStartOptions['localInput'];
   stagedAttachments?: CoworkStagedAttachmentInput[];
   mediaSelection?: CoworkStartOptions['mediaSelection'];
   mediaReferences?: MediaAttachmentRef[];
@@ -126,6 +127,7 @@ export function buildCoworkStartPlan(input: CoworkStartRequestInput): CoworkStar
       modelPresetId: input.modelPresetId,
       thinkingLevel: input.thinkingLevel,
       imageAttachments: input.imageAttachments,
+      localInput: input.localInput,
       stagedAttachments: input.stagedAttachments,
       mediaSelection: input.mediaSelection,
       mediaReferences: input.mediaReferences,

@@ -78,6 +78,22 @@ afterEach(() => {
 });
 
 describe('memoryManagementService', () => {
+  test('keeps another account’s legacy memory text and source title out of results and edits', () => {
+    const { memoryService, db } = setupEnv();
+    const text = 'Shared workspace entry';
+    const entry = memoryService.addMemory(AgentId.Main, text);
+    db.exec(`CREATE TABLE cowork_session_ownership(session_id TEXT, owner_user_id TEXT, owner_scope_key TEXT, ownership_status TEXT);
+      INSERT INTO cowork_sessions VALUES ('private','Private source title');
+      INSERT INTO cowork_session_ownership VALUES ('private','a','team','confirmed');
+      INSERT INTO user_memory_sources(id,memory_id,session_id,created_at) VALUES('one','legacy','private',1)`);
+    db.prepare("INSERT INTO user_memories(id,text,fingerprint,created_at,updated_at) VALUES('legacy',?,?,1,1)").run(text, memoryFingerprint(text));
+    const actor = { userId: 'b', scopeKey: 'team' };
+    expect(listManagedMemoryEntries(memoryService, db, { query: 'Private source title' }, actor)).toEqual([]);
+    expect(JSON.stringify(getManagedMemoryStats(memoryService, db, {}, actor))).not.toContain('Private source title');
+    updateManagedMemoryEntry(memoryService, db, { id: entry.id, text: 'Updated shared text' }, actor);
+    expect(db.prepare("SELECT text FROM user_memories WHERE id='legacy'").pluck().get()).toBe(text);
+  });
+
   test('enriches active MEMORY.md entries with SQLite provenance and supports text, section, and source search', () => {
     const { memoryService, db } = setupEnv();
 

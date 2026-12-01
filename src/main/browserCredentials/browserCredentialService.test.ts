@@ -52,6 +52,19 @@ describe('BrowserCredentialService', () => {
     db.close();
   });
 
+  test('isolates saved credentials, including equal usernames and origins, by account scope', () => {
+    const other = new BrowserCredentialService(db, encryption, 'win32', store, 'different-scope');
+    const data = { origin: 'https://example.com', username: 'same-user', password: 'dummy' };
+    const mine = service.save(data);
+    expect(other.list(data.origin)).toEqual([]);
+    expect(() => other.save({ ...data, id: mine.id })).toThrow();
+    expect(other.delete(mine.id)).toBe(false);
+    expect(() => other.getSecret(mine.id, data.origin)).toThrow();
+    const theirs = other.save(data);
+    expect(theirs.id).not.toBe(mine.id);
+    expect(service.list()).toEqual([mine]);
+  });
+
   test('normalizes secure origins and permits localhost HTTP only', () => {
     expect(normalizeBrowserCredentialOrigin('Example.com/login')).toBe('https://example.com');
     expect(normalizeBrowserCredentialOrigin('http://localhost:5175/login')).toBe('http://localhost:5175');
@@ -71,7 +84,7 @@ describe('BrowserCredentialService', () => {
       username: 'alice@example.com',
     });
     expect(service.list()).toEqual([saved]);
-    const stored = db.prepare('SELECT encrypted_password FROM browser_credentials WHERE id = ?')
+    const stored = db.prepare('SELECT encrypted_password FROM browser_account_credentials WHERE id = ?')
       .get(saved.id) as { encrypted_password: Buffer };
     expect(stored.encrypted_password.toString('utf8')).toBe('encrypted:correct horse battery staple');
     expect(service.getSecret(saved.id, 'https://example.com/account').password)

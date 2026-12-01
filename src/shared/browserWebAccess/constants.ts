@@ -9,6 +9,7 @@ import {
 } from '../browserCredentials/constants';
 import type { BrowserPasskeyNotice } from './passkeys';
 
+export const AgentBrowserMcpBindingEnv = 'LOBSTERAI_DESKTOP_BROWSER_BINDING';
 export const AgentBrowserMcpServerName = 'lobster-browser';
 export const AgentBrowserMcpToolPrefix = `mcp__${AgentBrowserMcpServerName}__`;
 

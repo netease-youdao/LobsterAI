@@ -1008,8 +1008,13 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
 
   ipcMain.handle(DshHostIpc.GetPermissionPreset, (_event, sessionId?: string) => {
     const resolvedSessionId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : undefined;
+    if (sessionId !== undefined && !resolvedSessionId) return { ok: false, error: 'Invalid session ID' };
     if (deps.getPermissionPreset) {
-      return { ok: true, ...deps.getPermissionPreset(resolvedSessionId) };
+      try {
+        return { ok: true, ...deps.getPermissionPreset(resolvedSessionId) };
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
     }
     return {
       ok: true,
@@ -1034,6 +1039,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
       const sessionId = typeof payload?.sessionId === 'string' && payload.sessionId.trim()
         ? payload.sessionId.trim()
         : undefined;
+      if (payload.sessionId !== undefined && !sessionId) return { ok: false, error: 'Invalid session ID' };
       if (!deps.setPermissionPreset) {
         return { ok: false, error: 'Permission preset handler is not configured' };
       }

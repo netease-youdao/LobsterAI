@@ -350,6 +350,18 @@ function verifyPackagedDshRuntimeAsar(resourcesDir, { isWindows = false } = {}) 
     }
   }
 
+  const workerPaths = require('../electron-builder.json').asarUnpack.filter(
+    relative => relative.startsWith('dist-electron/remote') && /Worker\.(?:c?js)$/u.test(relative),
+  );
+  if (new Set(workerPaths).size !== 8) throw new Error('[electron-builder-hooks] Expected eight distinct remote workers');
+  for (const relative of workerPaths) {
+    const entry = asar.statFile(asarPath, relative.split('/').join(path.sep));
+    const physical = statSync(path.join(resourcesDir, 'app.asar.unpacked', relative));
+    if (!entry?.unpacked || entry.size <= 0 || !physical.isFile() || physical.size !== entry.size) {
+      throw new Error('[electron-builder-hooks] Missing unpacked remote worker: ' + relative);
+    }
+  }
+
   const requiredDiskPaths = [
     path.join(resourcesDir, 'app.asar.unpacked', 'dsh-runtime', 'package-manager', 'pnpm', 'package.json'),
     path.join(resourcesDir, 'dsh-bundles', 'lobsterai-host', 'package.json'),

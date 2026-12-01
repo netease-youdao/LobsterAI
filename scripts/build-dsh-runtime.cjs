@@ -84,6 +84,60 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
   {
+    patch: '10-bind-bash-escalation.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-bash/lib/index.js',
+    expect: 'lobsterai.bashEscalationArguments.v1',
+    occurrences: 1,
+  },
+  {
+    patch: '09-attest-quiet-job-receipt.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-jobs/lib/index.js',
+    expect: 'plugin:lobsterai/quiet-job-receipt',
+    occurrences: 1,
+  },
+  ...['dsh-tool-skill', 'dsh-agent', 'dsh-working-directory', 'dsh-repeat-tool-reminder'].map((pkg) => ({
+    patch: '06-remote-passive-context.cjs',
+    file: 'node_modules/@deepseek-ai/' + pkg + '/lib/index.js',
+    expect: 'plugin:lobsterai/passive-context',
+    occurrences: 1,
+  })),
+  {
+    patch: '08-attest-requested-skill.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-skill/lib/index.js',
+    expect: 'plugin:lobsterai/skill-invocation',
+    occurrences: 1,
+  },
+  {
+    patch: '05-bash-approval-workdir.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-bash/lib/index.js',
+    expect: 'lobsterai.bashApprovalWorkdir.v1',
+    occurrences: 1,
+  },
+  {
+    patch: '03-remote-bash-result.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-bash/lib/index.js',
+    expect: 'lobsterBashExitCode: value.exitCode',
+    occurrences: 1,
+  },
+  {
+    patch: '03-remote-bash-result.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-pwsh/lib/index.js',
+    expect: 'lobsterBashExitCode: value.exitCode',
+    occurrences: 1,
+  },
+  {
+    patch: '04-question-call-id.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-ask-user/lib/index.js',
+    expect: 'callId: exec.callId, signal: exec.signal',
+    occurrences: 2,
+  },
+  {
+    patch: '02-remote-waterfall-receipt.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-api-gateway/lib/index.js',
+    expect: 'Decision receipt durability unavailable',
+    occurrences: 1,
+  },
+  {
     patch: '01-windows-sandbox-hide-console.cjs',
     file: 'node_modules/@deepseek-ai/dsh-sandbox-windows-acl/lib/types-CNjZgO4h.js',
     // STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW, with SW_HIDE, at both
