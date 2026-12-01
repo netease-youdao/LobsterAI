@@ -258,9 +258,9 @@ function extractPatchTargets(patch: string, baseCwd: string): { targets: string[
   return { targets, hasDeletion };
 }
 
-// A native Bash request can be reviewed verbatim even when it has no compact
+// A native shell request can be reviewed verbatim even when it has no compact
 // operation description. Never present a truncated or redacted script as actionable.
-function describeNativeScript(args: Record<string, unknown>, cwd: string) {
+function describeNativeScript(args: Record<string, unknown>, cwd: string, powerShell = false) {
   const command = args.command;
   const escalated = args.sandbox_permissions === 'danger-full-access'
     || args.sandbox_permissions === 'workspace-write';
@@ -268,7 +268,7 @@ function describeNativeScript(args: Record<string, unknown>, cwd: string) {
     || Object.keys(args).some(key => !['command', 'description', 'timeoutMs', 'workdir', 'sandbox_permissions', 'justification'].includes(key))
     || (args.sandbox_permissions !== undefined && !escalated)) return;
   const display = [cwd, command].join('\n');
-  if (!isSafeRemoteDisplayText(display)) return;
+  if (!isSafeRemoteDisplayText(powerShell ? display.replace(/\r\n/g, '\n') : display)) return;
   const danger = analyzeCommandDanger(command);
   const deletion = danger.reason === CommandDangerReason.FileDelete || danger.reason === CommandDangerReason.RecursiveDelete;
   const title = t(deletion ? 'remoteDecisionDeleteScriptTitle' : 'remoteDecisionScriptTitle');
@@ -431,6 +431,11 @@ export class DshRemoteInteractions {
         const fsDescription = describeNativeFileOperation(native.toolName, args, baseCwd);
         if (fsDescription) return fsDescription;
       }
+    }
+    if (sessionTrusted && native?.toolName === 'pwsh' && args && native.pwshArgumentsAttested
+      && typeof native.effectiveWorkdir === 'string' && path.isAbsolute(native.effectiveWorkdir)) {
+      const script = describeNativeScript(args, native.effectiveWorkdir, true);
+      if (script) return script;
     }
     // Only the pinned Bash tool can attest a default directory for this exact call.
     const workdir = args?.workdir === undefined ? native?.effectiveWorkdir : args.workdir;

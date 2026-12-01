@@ -132,6 +132,11 @@ export function apply(ctx) {
         const tool = ctx.tools.executable?.(exec.name, exec.agent, exec.toolSet);
         effectiveWorkdir = await tool?.[bashWorkdirProof]?.(exec);
       } catch { /* Without proof, the desktop retains the approval. */ }
+    } else if (exec.name === 'pwsh') {
+      try {
+        const tool = ctx.tools.executable?.(exec.name, exec.agent, exec.toolSet);
+        effectiveWorkdir = await tool?.[Symbol.for('lobsterai.pwshApproval.v1')]?.(exec);
+      } catch { /* An unverified PowerShell request remains desktop-only. */ }
     } else if (FS_MUTATION_TOOLS.has(exec.name) && exec.agent) {
       try {
         const cwd = await ctx.get('workingDirectory')?.ensure?.(exec.agent, exec.signal);
@@ -161,6 +166,7 @@ export function apply(ctx) {
         toolName: exec.name,
         ...(deletion ? { workspaceDeletion: deletion } : {}),
         ...(effectiveWorkdir ? { effectiveWorkdir } : {}),
+        ...(exec.name === 'pwsh' && effectiveWorkdir ? { pwshArgumentsAttested: true } : {}),
         ...(bashArgumentsAttested ? { bashArgumentsAttested } : {}),
         ...(fsArgumentsAttested ? { fsArgumentsAttested } : {}),
         ...(remote ? { remoteRequestId: bound.remoteRequestId } : {}),

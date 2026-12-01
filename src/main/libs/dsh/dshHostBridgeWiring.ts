@@ -202,14 +202,11 @@ export function evaluateDshToolApproval(
     return { kind: 'allow' };
   }
 
-  // When a Bash call strictly widens its sandbox permissions under a confined
-  // preset (`read-only` / `workspace-write`) with a non-empty justification,
-  // `dsh-tool-bash` itself fail-closes through `approveBashEscalation` before
-  // spawning the shell. Deferring to that single approval avoids prompting the
-  // user twice for the same callId (once for command safety, once for sandbox
-  // escalation) while preserving full danger + escalation details on both
-  // desktop and mobile via `approvalCallContexts`.
-  if (toolName.toLowerCase() === 'bash' && request.args && typeof request.args === 'object') {
+  // Both pinned shell tools obtain a native one-shot approval before executing
+  // a strict sandbox escalation. Keep the ordinary check for unverified pwsh tools.
+  const nativeEscalation = toolName.toLowerCase() === 'bash'
+    || (toolName === 'pwsh' && request.pwshArgumentsAttested);
+  if (nativeEscalation && request.args && typeof request.args === 'object') {
     const rawArgs = request.args as Record<string, unknown>;
     const requestedSandbox = typeof rawArgs.sandbox_permissions === 'string'
       ? rawArgs.sandbox_permissions.trim()

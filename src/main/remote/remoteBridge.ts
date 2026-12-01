@@ -21,6 +21,7 @@ import { parseRemoteSyncTarget, RemoteSyncTarget, remoteSyncTargetHeaders, type 
 import { RemoteTaskCredits } from '../../shared/remote/taskCredits';
 import { RemoteTelemetryEvent } from '../../shared/remote/telemetry';
 import type { AgentOwnerStore } from '../agentOwnership';
+import { t } from '../i18n';
 import { OwnershipAssociationStore, type OwnershipClaimBlocks } from '../ownershipAssociationStore';
 import type { PublicationTarget } from '../ownershipPublication';
 import { payloadHash, remoteError, sameOwner, stableJson } from './canonical';
@@ -3326,14 +3327,18 @@ export class RemoteBridge {
       && Date.now() + 250 < Date.parse(entry.command.claimUntil || '') && Date.now() < Date.parse(entry.command.expiresAt)); entry.state = 'applied'; }
     catch (error) {
       entry.state = error instanceof RemoteAgentError || error instanceof RemoteInputError ? 'rejected' : 'unknown';
-      entry.result = error instanceof RemoteInputError ? remoteError(47019, error.reason, error.reason)
+      entry.result = error instanceof RemoteInputError ? remoteError(47019, error.reason,
+        error.reason === 'EXECUTION_FAILED' ? t('remoteExecutionFailed') : error.reason)
         : error instanceof RemoteAgentError ? { ...remoteError(error.code, error.reason, error.message), reasonDetail: error.reasonDetail } : null;
       if (error instanceof RemoteApprovalError) this.mergeApprovalOutcome(entry, error.outcome);
       if (error instanceof RemoteQuestionError) this.mergeQuestionOutcome(entry, error.outcome);
-      if (['create_session', 'send_message'].includes(entry.command.type) && entry.state === 'rejected' && entry.localSessionId && entry.runId
-        && this.deps.store.get<boolean>(`runPublished:${entry.runId}`) === false) this.deps.store.updateRun(entry.localSessionId, 'failed');
     }
-    this.deps.store.put(this.inboxKey(entry), entry);
+    this.deps.store.transaction(() => {
+      if (['create_session', 'send_message'].includes(entry.command.type) && entry.state === 'rejected' && entry.localSessionId && entry.runId
+        && this.deps.store.run(entry.localSessionId)?.runId === entry.runId
+        && this.deps.store.get<boolean>(`runPublished:${entry.runId}`) === false) this.deps.store.updateRun(entry.localSessionId, 'failed');
+      this.deps.store.put(this.inboxKey(entry), entry);
+    });
     if (accountGeneration !== this.accountGeneration || !this.isEntryCurrent(entry)) return;
     if (entry.state === 'applied' || entry.state === 'rejected') { const result = await this.ack(entry, entry.state); entry.command = { ...entry.command, ...result }; this.deps.store.put(this.inboxKey(entry), entry); this.commandReceipt(entry, result, result, telemetry); }
   }
@@ -3542,6 +3547,7 @@ export class RemoteBridge {
           entry.state = entry.command.status === 'applied' ? 'applied' : 'rejected';
           entry.result = reconciled.command.result || reconciled.command.error || entry.result;
           if (['create_session', 'send_message'].includes(entry.command.type) && entry.state === 'rejected' && entry.localSessionId && entry.runId
+            && this.deps.store.run(entry.localSessionId)?.runId === entry.runId
             && this.deps.store.get<boolean>(`runPublished:${entry.runId}`) === false) this.deps.store.updateRun(entry.localSessionId, 'failed');
         }
         if (reconciled.executionPermit) entry.command = { ...entry.command, ...reconciled.executionPermit };

@@ -1046,7 +1046,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   private readonly btwAbortControllers = new Map<string, AbortController>();
   private externalSessionSync: DshExternalSessionSync | null = null;
   private readonly sessionAllowedScopes = new Map<string, Set<string>>();
-  private readonly permissionUpdates = new DshSessionPermissionUpdate(() => this.store.remote);
+  private readonly permissionUpdates = new DshSessionPermissionUpdate(() => this.store);
   private readonly sessionPermissionPresets = new Map<string, DshPermissionPreset>();
   private readonly sessionUnlockedCapabilities = new Map<string, Set<DshProgressiveCapability>>();
   private readonly sessionThinkingLevels = new Map<string, string>();
@@ -1178,9 +1178,12 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       const nativeId = this.resolveExistingDshSessionId(coworkSessionId);
       const commit = () => {
         this.store.updateSession(coworkSessionId, { permissionPreset: preset });
-        this.sessionPermissionPresets.set(coworkSessionId, preset);
       };
-      if (!nativeId) { commit(); return; }
+      if (!nativeId) {
+        commit();
+        this.sessionPermissionPresets.set(coworkSessionId, preset);
+        return;
+      }
       const check = () => {
         checkAccess?.();
         this.store.remote?.assertActor(coworkSessionId, this.store.remoteCreationOwner?.() ?? null);
@@ -1188,6 +1191,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       };
       await this.permissionUpdates.apply(coworkSessionId, nativeId, preset, async () =>
         await this.hostManager.setPermissionPreset?.(preset, nativeId, check) ?? {}, check, commit);
+      this.sessionPermissionPresets.set(coworkSessionId, preset);
       return;
     }
     // Global default updates must NOT clear explicit per-session overrides.
@@ -1202,10 +1206,12 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     if (desired) Object.assign(context, { permissionPreset: desired.preset, permissionPresetExplicit: true });
     const result = await this.hostManager.bindSessionContext(context);
     check?.();
-    if (desired) this.permissionUpdates.confirm(coworkId, desired, result, () => {
-      this.store.updateSession(coworkId, { permissionPreset: desired.preset });
+    if (desired) {
+      this.permissionUpdates.confirm(coworkId, desired, result, () => {
+        this.store.updateSession(coworkId, { permissionPreset: desired.preset });
+      });
       this.sessionPermissionPresets.set(coworkId, desired.preset);
-    });
+    }
   }
 
   isToolAllowedInSession(params: {
