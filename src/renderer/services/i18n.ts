@@ -691,7 +691,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkFileAttachmentMissing: '文件不存在，可能已被移动或删除',
     coworkFileAttachmentRevealFailed: '无法在文件夹中显示该文件',
     imageVisionHint:
-      '当前模型无法直接读图。你可以先发送图片，稍后换用支持识图的模型，无需重新上传。',
+      '当前模型无法直接读图，建议切换到支持识图的模型。',
     copied: '已复制',
     copyrightHolder: '网易有道 版权所有',
     noModelsAvailable: '暂无可用模型',
@@ -6408,7 +6408,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkFileAttachmentMissing: 'File not found. It may have been moved or deleted.',
     coworkFileAttachmentRevealFailed: 'Could not reveal this file in its folder.',
     imageVisionHint:
-      'This model can’t read images directly. You can send them now and switch to a vision model later without uploading them again.',
+      'This model can’t read images directly. Try switching to a vision model.',
     copied: 'Copied',
     copyrightHolder: 'NetEase Youdao. All rights reserved.',
     noModelsAvailable: 'No models available',
