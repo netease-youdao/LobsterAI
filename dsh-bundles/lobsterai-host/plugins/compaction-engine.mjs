@@ -36,6 +36,7 @@ import {
   buildChunkSummaryPrompt,
   evaluatePostCompactionPressure,
   evaluatePreStepPressure,
+  nodesInSurfaceRange,
   planSummaryChunks,
   resolveCompactionBudgets,
   resolveCompactionTarget,
@@ -667,8 +668,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
           pricedBySeq.set(node.seq, Math.max(0, node.tokens));
         }
       }
-      for (const seq of agent.session.surface.nodes) {
-        if (seq < range.start || seq > range.end) continue;
+      for (const seq of nodesInSurfaceRange(agent.session.surface.nodes, range)) {
         const msg = agent.session.deriveEventMessage(agent.session.eventAt(seq));
         if (msg) rangeMessages.push(msg);
         rangeMeteredTokens += pricedBySeq.get(seq) ?? 0;
@@ -691,7 +691,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
         requireBelowThreshold,
       });
       if (!worth.shouldCompact) {
-        ctx.logger.info(
+        this.ctx.logger.info(
           `[LobsterAI:Compaction] skipping pre-step compaction (${worth.reason}: `
           + `compactable=${compactableTokens}, total=${pressure.totalEstimatedTokens}, window=${contextWindow})`,
         );
@@ -741,17 +741,18 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
     if (Number.isInteger(contextWindow) && contextWindow > 0) {
       const rangeMessages = [];
       const keptMessages = [];
+      const rangeSeqs = new Set(nodesInSurfaceRange(agent.session.surface.nodes, range));
       for (const seq of agent.session.surface.nodes) {
         const msg = agent.session.deriveEventMessage(agent.session.eventAt(seq));
         if (!msg) continue;
-        if (seq >= range.start && seq <= range.end) rangeMessages.push(msg);
+        if (rangeSeqs.has(seq)) rangeMessages.push(msg);
         else keptMessages.push(msg);
       }
       let meteredRangeTokens = 0;
       try {
         const m = this.ctx.tokenMeter?.measure(agent.session, header);
         for (const node of m?.nodes ?? []) {
-          if (node && typeof node.seq === 'number' && node.seq >= range.start && node.seq <= range.end) {
+          if (rangeSeqs.has(node?.seq)) {
             meteredRangeTokens += typeof node.tokens === 'number' && Number.isFinite(node.tokens)
               ? Math.max(0, node.tokens)
               : 0;
@@ -984,7 +985,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
       ? { provider: policy.summarizationProvider, model: policy.summarizationModel }
       : undefined;
 
-    const target = resolveCompactionTarget({
+    let target = resolveCompactionTarget({
       configured,
       selected,
       routed,
@@ -998,8 +999,21 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
       );
     }
 
+    let modelInfo;
+    try {
+      modelInfo = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      // A reopened session can still name a retired route in its last request header.
+      // Keep explicit summarizers and reachable historical models on their original route.
+      if (trigger === COMPACTION_TRIGGER.ModelSwitch && !configured && selected
+        && (target.provider !== selected.provider || target.model !== selected.model)
+        && (error?.code === 'UNKNOWN_MODEL' || error?.code === 'NO_ADAPTER')) {
+        target = selected;
+        modelInfo = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal);
+      }
+    }
     const win = this._resolveWindow(target.provider, target.model, sessionId);
-    const modelInfo = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal).catch(() => undefined);
     const contextWindow = win?.sessionWindow ?? modelInfo?.context?.contextWindow ?? 200_000;
     const summaryMaxTokens = Math.min(
       policy.maxTokens,
