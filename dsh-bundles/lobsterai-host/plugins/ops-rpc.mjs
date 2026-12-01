@@ -31,6 +31,7 @@ import { canonicalizeProviderId } from './model-bridge-helpers.mjs';
 import {
   mergeBoundSessionContext,
   resolveFallbackAgentContextForExternalSession,
+  syncImSessionTitle,
   VALID_PERMISSION_PRESETS,
 } from './ops-rpc-helpers.mjs';
 import { applyModelOperation, inspectModelOperation } from './remote-model.mjs';
@@ -356,6 +357,7 @@ export function apply(ctx) {
       state.invalidateSkills?.();
       state.reconcileToolDisclosure?.(sid);
     }
+    syncImSessionTitle(ctx.get('sessionTitle'), agent.session, bound?.imSessionTitle);
     const targetPreset = typeof bound?.permissionPreset === 'string' && VALID_PERMISSION_PRESETS.has(bound.permissionPreset)
       ? bound.permissionPreset
       : state.defaultPermissionPreset;
@@ -694,6 +696,10 @@ export function apply(ctx) {
             state.reconcileToolDisclosure?.(sessionId);
             const effectivePreset = nextPreset ?? prev.permissionPreset ?? state.defaultPermissionPreset;
             const liveAgent = ctx.get('agents')?.get(sessionId);
+            const title = nextContext.imSessionTitle;
+            if (title && (title.channelTitle !== prev.imSessionTitle?.channelTitle || title.desktopTitle !== prev.imSessionTitle?.desktopTitle)) {
+              syncImSessionTitle(ctx.get('sessionTitle'), liveAgent?.session, title);
+            }
             const applied = liveAgent && effectivePreset && applyPermissionPresetToAgent(liveAgent, effectivePreset);
             return jsonResponse({ ok: true, result: { bound: sessionId, permissionPreset: effectivePreset,
               preset: effectivePreset, appliedSessions: applied ? [sessionId] : [],

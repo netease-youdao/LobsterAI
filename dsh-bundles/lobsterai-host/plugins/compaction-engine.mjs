@@ -36,9 +36,11 @@ import {
   buildChunkSummaryPrompt,
   evaluatePostCompactionPressure,
   evaluatePreStepPressure,
+  nodesInSurfaceRange,
   planSummaryChunks,
   resolveCompactionBudgets,
   resolveCompactionTarget,
+  resolveRejectedOffFallback,
   resolveSummaryReasoningEffort,
   selectOpenTurnHistory,
   shouldCompactHistoryRange,
@@ -51,6 +53,7 @@ import {
 import { getHostState } from './shared-state.mjs';
 
 const MAX_CHUNK_SPLIT_DEPTH = 2;
+const SUMMARY_OUTPUT_LIMIT = 'MAX_TOKENS';
 
 function getRoutedTarget(session) {
   const config = session.requestHeader()?.config;
@@ -114,7 +117,7 @@ function toFinishError(finish) {
       return LlmError.fromFailure(finish.failure);
     case 'max-tokens': {
       const err = new Error('summarization truncated at the token cap (incomplete checkpoint)');
-      err.code = 'MAX_TOKENS';
+      err.code = SUMMARY_OUTPUT_LIMIT;
       return err;
     }
     default:
@@ -267,6 +270,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
     this._state = getHostState(ctx);
     /** @type {Map<string, string>} */
     this._activeTriggers = new Map();
+    this._truncatedPreSteps = new WeakSet();
     if (this._autoEnabled) {
       this._installAutomaticCompaction();
     }
@@ -312,6 +316,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
     };
 
     ctx.on('agent/pre-step', async ({ agent, messages, modelSelection, signal }, next) => {
+      this._truncatedPreSteps.delete(agent);
       const header = agent.session.requestHeader();
       // Reject an oversized new input BEFORE compacting prior history or
       // appending the rejected message to model history. This avoids paying for
@@ -370,6 +375,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
             );
             if (result !== null) logResult(result, 'step pressure');
           } catch (error) {
+            if (error?.code === SUMMARY_OUTPUT_LIMIT) this._truncatedPreSteps.add(agent);
             const targetKey = error && typeof error === 'object' && typeof error.targetKey === 'string'
               ? error.targetKey
               : undefined;
@@ -428,6 +434,10 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
 
     ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
       if (failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE || signal.aborted) return next();
+      // Pressure already tried to summarize this history twice in this step. If
+      // the main request also overflows, let the caller see that failure instead
+      // of starting the entire paid summary over. A new step can try again.
+      if (this._truncatedPreSteps.has(agent)) return next();
       this.overflowAgents.set(agent.session, agent);
       const target = getRoutedTarget(agent.session) ?? getSelectedTarget(agent);
       if (target === undefined) return next();
@@ -667,8 +677,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
           pricedBySeq.set(node.seq, Math.max(0, node.tokens));
         }
       }
-      for (const seq of agent.session.surface.nodes) {
-        if (seq < range.start || seq > range.end) continue;
+      for (const seq of nodesInSurfaceRange(agent.session.surface.nodes, range)) {
         const msg = agent.session.deriveEventMessage(agent.session.eventAt(seq));
         if (msg) rangeMessages.push(msg);
         rangeMeteredTokens += pricedBySeq.get(seq) ?? 0;
@@ -691,7 +700,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
         requireBelowThreshold,
       });
       if (!worth.shouldCompact) {
-        ctx.logger.info(
+        this.ctx.logger.info(
           `[LobsterAI:Compaction] skipping pre-step compaction (${worth.reason}: `
           + `compactable=${compactableTokens}, total=${pressure.totalEstimatedTokens}, window=${contextWindow})`,
         );
@@ -741,17 +750,18 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
     if (Number.isInteger(contextWindow) && contextWindow > 0) {
       const rangeMessages = [];
       const keptMessages = [];
+      const rangeSeqs = new Set(nodesInSurfaceRange(agent.session.surface.nodes, range));
       for (const seq of agent.session.surface.nodes) {
         const msg = agent.session.deriveEventMessage(agent.session.eventAt(seq));
         if (!msg) continue;
-        if (seq >= range.start && seq <= range.end) rangeMessages.push(msg);
+        if (rangeSeqs.has(seq)) rangeMessages.push(msg);
         else keptMessages.push(msg);
       }
       let meteredRangeTokens = 0;
       try {
         const m = this.ctx.tokenMeter?.measure(agent.session, header);
         for (const node of m?.nodes ?? []) {
-          if (node && typeof node.seq === 'number' && node.seq >= range.start && node.seq <= range.end) {
+          if (rangeSeqs.has(node?.seq)) {
             meteredRangeTokens += typeof node.tokens === 'number' && Number.isFinite(node.tokens)
               ? Math.max(0, node.tokens)
               : 0;
@@ -846,11 +856,9 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
     sessionId,
     signal,
   }) {
-    const assembler = new BlockAssembler();
     const options = {
       provider: target.provider,
       model: target.model,
-      messages,
       ...(toolHistory !== undefined ? { toolHistory } : {}),
       ...(tools !== undefined ? { tools: [...tools] } : {}),
       maxTokens,
@@ -859,18 +867,33 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       ...(signal !== undefined ? { signal } : {}),
     };
-    for await (const chunk of this.ctx.llm.stream(options)) {
-      assembler.push(chunk);
+    // Keep all source messages, including the previous rolling checkpoint. Retry
+    // only the truncated segment and never commit its partial text to history.
+    const instruction = messages.at(-1);
+    const targetTokens = Math.max(1, Math.min(2048, Math.floor(maxTokens / 2)));
+    const compactTokens = Math.max(1, Math.floor(targetTokens / 2));
+    const lengthInstructions = [
+      `Aim for at most ${targetTokens} output tokens. Summarize repeated logs, file contents and tool output once.`,
+      `The previous summary hit its output limit. Finish all sections within ${compactTokens} tokens. Use one short bullet per section and prioritize unresolved work, decisions and essential identifiers.`,
+    ];
+    let usage;
+    for (let attempt = 0; attempt < lengthInstructions.length; attempt++) {
+      signal?.throwIfAborted();
+      const assembler = new BlockAssembler();
+      const prompt = {
+        ...instruction,
+        content: [...instruction.content, { type: 'text', text: lengthInstructions[attempt] }],
+      };
+      for await (const chunk of this.ctx.llm.stream({ ...options, messages: [...messages.slice(0, -1), prompt] })) {
+        assembler.push(chunk);
+      }
+      usage = mergeUsage(usage, assembler.usage);
+      const finishErr = toFinishError(assembler.finish);
+      if (finishErr?.code === SUMMARY_OUTPUT_LIMIT && attempt === 0) continue;
+      if (finishErr !== undefined) throw finishErr;
+      const rawOutput = assembler.blocks();
+      return { summary: extractSummaryBlocks(rawOutput), rawOutput, usage };
     }
-    const finishErr = toFinishError(assembler.finish);
-    if (finishErr !== undefined) throw finishErr;
-    const rawOutput = assembler.blocks();
-    const summary = extractSummaryBlocks(rawOutput);
-    return {
-      summary,
-      rawOutput,
-      usage: assembler.usage,
-    };
   }
 
   async _runChunkedSummary({
@@ -878,8 +901,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
     input,
     contextWindow,
     maxTokens,
-    reasoningEffort,
-    sessionId,
+    runSummaryCall,
     signal,
     chunkBudgetScale = 1,
     depth = 0,
@@ -926,14 +948,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
       });
 
       try {
-        const res = await this._runSummaryCall({
-          target,
-          messages: chunkMessages,
-          maxTokens,
-          reasoningEffort,
-          sessionId,
-          signal,
-        });
+        const res = await runSummaryCall(chunkMessages);
         lastResult = res;
         totalUsage = mergeUsage(totalUsage, res.usage);
         rollingSummaryText = res.summary.map((b) => b.text).join('\n').trim();
@@ -948,8 +963,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
             input,
             contextWindow,
             maxTokens,
-            reasoningEffort,
-            sessionId,
+            runSummaryCall,
             signal,
             chunkBudgetScale: chunkBudgetScale * 0.5,
             depth: depth + 1,
@@ -984,7 +998,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
       ? { provider: policy.summarizationProvider, model: policy.summarizationModel }
       : undefined;
 
-    const target = resolveCompactionTarget({
+    let target = resolveCompactionTarget({
       configured,
       selected,
       routed,
@@ -998,14 +1012,45 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
       );
     }
 
+    let modelInfo;
+    try {
+      modelInfo = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      // A reopened session can still name a retired route in its last request header.
+      // Keep explicit summarizers and reachable historical models on their original route.
+      if (trigger === COMPACTION_TRIGGER.ModelSwitch && !configured && selected
+        && (target.provider !== selected.provider || target.model !== selected.model)
+        && (error?.code === 'UNKNOWN_MODEL' || error?.code === 'NO_ADAPTER')) {
+        target = selected;
+        modelInfo = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal);
+      }
+    }
     const win = this._resolveWindow(target.provider, target.model, sessionId);
-    const modelInfo = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal).catch(() => undefined);
     const contextWindow = win?.sessionWindow ?? modelInfo?.context?.contextWindow ?? 200_000;
     const summaryMaxTokens = Math.min(
       policy.maxTokens,
       Math.max(512, Math.floor(contextWindow * 0.25)),
     );
-    const reasoningEffort = resolveSummaryReasoningEffort(modelInfo);
+    let reasoningEffort = resolveSummaryReasoningEffort(modelInfo);
+    const runSummaryCall = async (messages, toolOptions) => {
+      const call = () => this._runSummaryCall({
+        target, messages, ...toolOptions, maxTokens: summaryMaxTokens, reasoningEffort, sessionId, signal,
+      });
+      try {
+        return await call();
+      } catch (error) {
+        signal?.throwIfAborted();
+        // The gateway can reject an advertised off level. Negotiate once for this
+        // summary, retaining all completed chunks and the user's model selection.
+        const fallbackEffort = reasoningEffort === 'off'
+          ? resolveRejectedOffFallback(modelInfo, errorChain(error))
+          : undefined;
+        if (!fallbackEffort) throw error;
+        reasoningEffort = fallbackEffort;
+        return call();
+      }
+    };
 
     const plan = planSummaryChunks({
       messages: input.messages,
@@ -1024,15 +1069,9 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
         },
       ];
       try {
-        const res = await this._runSummaryCall({
-          target,
-          messages: singleShotMessages,
+        const res = await runSummaryCall(singleShotMessages, {
           tools: input.tools,
           toolHistory: agent.session.toolHistory(),
-          maxTokens: summaryMaxTokens,
-          reasoningEffort,
-          sessionId,
-          signal,
         });
         return {
           summary: res.summary,
@@ -1054,8 +1093,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
             input,
             contextWindow,
             maxTokens: summaryMaxTokens,
-            reasoningEffort,
-            sessionId,
+            runSummaryCall,
             signal,
             chunkBudgetScale: 0.75,
           });
@@ -1074,8 +1112,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
       input,
       contextWindow,
       maxTokens: summaryMaxTokens,
-      reasoningEffort,
-      sessionId,
+      runSummaryCall,
       signal,
     });
   }

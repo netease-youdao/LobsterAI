@@ -231,6 +231,34 @@ describe('dshExternalEventTranslator', () => {
     expect(resolveAgentIdForExternalCwd(undefined, agents, 'darwin')).toBe(AgentId.Main);
   });
 
+  test('resolveAgentIdForExternalCwd uses defaultMainWorkingDirectory when main workingDirectory is empty and prefers main on exact tie', () => {
+    const agents = [
+      { id: AgentId.Main, workingDirectory: '', enabled: true },
+      { id: 'app', workingDirectory: 'C:\\work\\主', enabled: true },
+      { id: 'research', workingDirectory: 'C:\\work\\主\\research', enabled: true },
+    ];
+
+    expect(
+      resolveAgentIdForExternalCwd('C:\\work\\主', agents, 'win32', 'C:\\work\\主'),
+    ).toBe(AgentId.Main);
+    expect(
+      resolveAgentIdForExternalCwd('C:\\work\\主\\research', agents, 'win32', 'C:\\work\\主'),
+    ).toBe('research');
+    expect(
+      resolveAgentIdForExternalCwd('C:\\work\\主\\research\\sub', agents, 'win32', 'C:\\work\\主'),
+    ).toBe('research');
+  });
+
+  test('resolveAgentIdForExternalCwd prefers main over specialist agent when both explicitly share the same cwd', () => {
+    const agents = [
+      { id: 'app', workingDirectory: '/work/main', enabled: true },
+      { id: AgentId.Main, workingDirectory: '/work/main', enabled: true },
+    ];
+
+    expect(resolveAgentIdForExternalCwd('/work/main', agents, 'darwin')).toBe(AgentId.Main);
+    expect(resolveAgentIdForExternalCwd('/work/main/child', agents, 'darwin')).toBe(AgentId.Main);
+  });
+
   test('isEligibleExternalDshSummary filters out subagents and invalid entries', () => {
     expect(isEligibleExternalDshSummary({ sessionId: 'top-1' })).toBe(true);
     expect(isEligibleExternalDshSummary({ sessionId: 'sub-1', origin: 'subagent' })).toBe(false);

@@ -864,6 +864,9 @@ export class DshBootstrap {
           emitError: (sessionId, error) => {
             this.runtimeAdapter.emit('error', sessionId, error);
           },
+          emitExternalRunTerminated: (sessionId, status) => {
+            this.runtimeAdapter.emit('runTermination', sessionId, '', status);
+          },
           notifySessionsChanged: (sessionIds) => {
             this.broadcastSessionsChanged(sessionIds);
           },

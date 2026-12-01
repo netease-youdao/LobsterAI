@@ -1251,6 +1251,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   ): Promise<void> {
     await withLocalGoalCommand(sessionId, prompt, () => this.runTurn(sessionId, prompt, {
       isContinue: false,
+      imSessionTitle: options.imSessionTitle,
       retryContext: this.retryContext(options),
       remoteTurn: options.remoteTurn,
       localTurnEvidence: options.localTurnEvidence,
@@ -1282,6 +1283,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   ): Promise<void> {
     await withLocalGoalCommand(sessionId, prompt, () => this.runTurn(sessionId, prompt, {
       isContinue: true,
+      imSessionTitle: options.imSessionTitle,
       retryContext: this.retryContext(options),
       remoteTurn: options.remoteTurn,
       localTurnEvidence: options.localTurnEvidence,
@@ -1351,6 +1353,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     if (!sid) return false;
     return (
       this.internalDshSessionIds.has(sid)
+      || this.remoteEvidence.isRollbackSource(sid)
       || Boolean(this.sideChatManager?.resolveSideChatOwner(sid))
       || Boolean(this.subagentSessions?.getOwningSessionId(sid))
     );
@@ -3169,6 +3172,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     prompt: string,
     params: {
       isContinue: boolean;
+      imSessionTitle?: string;
       remoteTurn?: CoworkStartOptions['remoteTurn'];
       localTurnEvidence?: CoworkStartOptions['localTurnEvidence'];
       retryContext?: Record<string, unknown>;
@@ -3535,12 +3539,14 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         : (explicitPermissionPreset ?? this.getEffectivePermissionPreset(sessionId));
 
       const goalToolsEnabled = Boolean(session.goal || latestSessionMeta?.goal || goalPrompt);
+      const desktopTitle = latestSessionMeta?.title ?? session.title;
       const contextPayload: DshHostSessionContext = {
         sessionId: dshSessionId,
         agentId,
         coworkSessionId: sessionId,
         traceId: llmTrace.traceId,
         requestId,
+        ...(params.imSessionTitle && desktopTitle ? { imSessionTitle: { channelTitle: params.imSessionTitle, desktopTitle } } : {}),
         workspaceDir: params.workspaceRoot || session.cwd,
         remoteAllowedAgentIds: params.remoteTurn ? params.remoteTurn.allowedAgentIds ?? [] : null,
         remoteRequestId: params.remoteTurn ? requestId : null,
@@ -4064,44 +4070,49 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     );
     if (!Number.isFinite(earliestTurnSeq)) return;
     const boundary = earliestTurnSeq - 1;
+    const bindReplacement = (successor: string | null) => this.store.runSessionTransaction(() => {
+      if (this.resolveExistingDshSessionId(coworkSessionId) !== dshSessionId) throw new Error('Original session history changed');
+      this.remoteEvidence.recordRollback(coworkSessionId, dshSessionId, successor, turn.requestId);
+      this.store.updateSession(coworkSessionId, { claudeSessionId: successor ? formatStoredDshSessionId(successor) : null });
+      this.refreshMessageVersionBinding(coworkSessionId);
+      if (successor && boundary >= 0) this.externalSessionSync?.recordCommittedSeq(successor, boundary);
+    });
     try {
       if (!this.hostManager.isReady()) {
         if (boundary < 0) {
-          this.store.updateSession(coworkSessionId, { claudeSessionId: null });
+          bindReplacement(null);
           this.liveProjectionsByDshSession.delete(dshSessionId);
-          this.refreshMessageVersionBinding(coworkSessionId);
         }
         return;
       }
       const client = this.hostManager.getClient();
 
       let replacementDshId: string | null = null;
-      if (boundary < 0) {
-        if (typeof client.createSession === 'function') {
-          const session = this.store.getSession(coworkSessionId, 0);
-          const requestedAgentPreset = session?.dshAgentPreset?.trim();
-          const created = await client.createSession({
-            cwd: session?.cwd,
-            ...(requestedAgentPreset && requestedAgentPreset !== DEFAULT_DSH_AGENT_PRESET_ID
-              ? { agentPreset: requestedAgentPreset }
-              : {}),
-          });
-          replacementDshId = created.sessionId;
-          this.store.updateSession(coworkSessionId, {
-            claudeSessionId: formatStoredDshSessionId(replacementDshId),
-          });
+      const finishBinding = this.externalSessionSync?.beginRollbackBinding(dshSessionId);
+      try {
+        if (boundary < 0) {
+          if (typeof client.createSession === 'function') {
+            const session = this.store.getSession(coworkSessionId, 0);
+            const requestedAgentPreset = session?.dshAgentPreset?.trim();
+            const created = await client.createSession({
+              cwd: session?.cwd,
+              ...(requestedAgentPreset && requestedAgentPreset !== DEFAULT_DSH_AGENT_PRESET_ID
+                ? { agentPreset: requestedAgentPreset }
+                : {}),
+            });
+            replacementDshId = created.sessionId;
+          }
         } else {
-          this.store.updateSession(coworkSessionId, { claudeSessionId: null });
+          if (typeof client.forkSession !== 'function') return;
+          const forked = await this.forkDshSession(coworkSessionId, boundary);
+          replacementDshId = forked.dshSessionId;
         }
-      } else {
-        if (typeof client.forkSession !== 'function') return;
-        const forked = await this.forkDshSession(coworkSessionId, boundary);
-        replacementDshId = forked.dshSessionId;
-        this.store.updateSession(coworkSessionId, { claudeSessionId: forked.storedSessionId });
-      }
+        bindReplacement(replacementDshId);
+        this.externalSessionSync?.stopPassiveFollow(dshSessionId);
+        if (replacementDshId) this.externalSessionSync?.stopPassiveFollow(replacementDshId);
+      } finally { finishBinding?.(); }
 
       this.liveProjectionsByDshSession.delete(dshSessionId);
-      this.refreshMessageVersionBinding(coworkSessionId);
 
       if (replacementDshId) {
         const contextWindowSelection = this.sessionContextWindows.get(coworkSessionId) ?? null;

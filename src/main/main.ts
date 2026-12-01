@@ -2519,7 +2519,7 @@ const getDshBootstrap = (): DshBootstrap => {
         getMessage: (sessionId, messageId) => storeInstance.getMessage(sessionId, messageId),
         hasMessage: (sessionId, messageId) => storeInstance.hasMessage(sessionId, messageId),
         getMaxMessageTimestamp: sessionId => storeInstance.getMaxMessageTimestamp(sessionId),
-        listAgents: () => storeInstance.listAgents(),
+        listAgents: () => storeInstance.listVisibleAgents(storeInstance.remoteCreationOwner()),
         createSession: (
           title,
           cwd,
