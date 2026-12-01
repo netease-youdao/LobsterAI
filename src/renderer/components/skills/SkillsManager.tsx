@@ -44,6 +44,12 @@ import {
 } from './analytics';
 import SkillIconTile from './SkillIconTile';
 import { SKILL_LOAD_ISSUE_I18N_KEYS } from './skillLoadIssue';
+import {
+  filterDshPluginSkills,
+  MineEmptyGuideVariant,
+  normalizeSkillSearchQuery,
+  resolveInstalledSkillsLayout,
+} from './skillSearchLayout';
 import SkillSecurityReport from './SkillSecurityReport';
 import { SKILL_TAB_LABEL_KEYS, SKILL_TAB_ORDER, SkillTab } from './skillTabs';
 
@@ -127,16 +133,10 @@ const SkillsManager: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat,
     };
   }, []);
 
-  const filteredDshPluginSkills = useMemo(() => {
-    const query = skillSearchQuery.trim().toLowerCase();
-    if (!query) return dshPluginSkills;
-    return dshPluginSkills.filter(
-      (skill) =>
-        skill.name.toLowerCase().includes(query)
-        || skill.description.toLowerCase().includes(query)
-        || skill.provider.toLowerCase().includes(query),
-    );
-  }, [dshPluginSkills, skillSearchQuery]);
+  const filteredDshPluginSkills = useMemo(
+    () => filterDshPluginSkills(dshPluginSkills, skillSearchQuery),
+    [dshPluginSkills, skillSearchQuery],
+  );
   const [skillDownloadSource, setSkillDownloadSource] = useState('');
   const [skillActionError, setSkillActionError] = useState('');
   const [isDownloadingSkill, setIsDownloadingSkill] = useState(false);
@@ -294,10 +294,9 @@ const SkillsManager: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat,
   const builtInSkills = useMemo(() => skills.filter(skill => skill.isBuiltIn), [skills]);
 
   const isSkillSearchActive = skillSearchQuery.trim().length > 0;
-  const isInstalledTab = activeTab === SkillTab.Mine || activeTab === SkillTab.BuiltIn;
 
   const filteredSkills = useMemo(() => {
-    const query = skillSearchQuery.trim().replace(/\s+/g, ' ').toLowerCase();
+    const query = normalizeSkillSearchQuery(skillSearchQuery);
     return [...mySkills, ...builtInSkills].filter(skill => {
       const matchesSearch = skill.name.toLowerCase().includes(query)
         || skillService.getLocalizedSkillDescription(skill.id, skill.name, skill.description).toLowerCase().includes(query);
@@ -305,8 +304,20 @@ const SkillsManager: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat,
     });
   }, [mySkills, builtInSkills, skillSearchQuery]);
 
+  const installedSkillsLayout = resolveInstalledSkillsLayout({
+    activeTab,
+    isSearchActive: isSkillSearchActive,
+    readOnly: Boolean(readOnly),
+    regularSearchCount: filteredSkills.length,
+    mySkillsCount: mySkills.length,
+    dshPluginSkillsCount: filteredDshPluginSkills.length,
+  });
+  const compactMineGuide = installedSkillsLayout.mineEmptyGuide === MineEmptyGuideVariant.Compact;
+
+  const mineGuideButtonClass = `flex items-center gap-1.5 rounded-lg border border-border bg-surface text-xs text-foreground hover:bg-surface-raised transition-colors disabled:opacity-50 ${compactMineGuide ? 'px-2.5 py-1' : 'px-3 py-1.5'}`;
+
   const filteredMarketplaceSkills = useMemo(() => {
-    const query = skillSearchQuery.trim().replace(/\s+/g, ' ').toLowerCase();
+    const query = normalizeSkillSearchQuery(skillSearchQuery);
     let results = marketplaceSkills;
     if (query) {
       results = results.filter(skill => {
@@ -320,27 +331,27 @@ const SkillsManager: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat,
     return results;
   }, [marketplaceSkills, skillSearchQuery, activeMarketTag]);
 
+  const searchResultCount = activeTab === SkillTab.Marketplace
+    ? filteredMarketplaceSkills.length
+    : filteredSkills.length + filteredDshPluginSkills.length;
+
   useEffect(() => {
     const query = skillSearchQuery.trim();
     if (!query) return undefined;
-    const resultCount = activeTab === SkillTab.Marketplace
-      ? filteredMarketplaceSkills.length
-      : filteredSkills.length;
     const timer = window.setTimeout(() => {
       reportSkillAction('search', {
         source: 'skills_manager',
         activeTab,
         activeMarketTag,
         searchKeywordLength: query.length,
-        resultCount,
+        resultCount: searchResultCount,
       });
     }, 600);
     return () => window.clearTimeout(timer);
   }, [
     activeMarketTag,
     activeTab,
-    filteredMarketplaceSkills.length,
-    filteredSkills.length,
+    searchResultCount,
     skillSearchQuery,
   ]);
 
@@ -1254,9 +1265,7 @@ const SkillsManager: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat,
                   activeTab,
                   activeMarketTag,
                   searchKeywordLength: skillSearchQuery.trim().length,
-                  resultCount: activeTab === SkillTab.Marketplace
-                    ? filteredMarketplaceSkills.length
-                    : filteredSkills.length,
+                  resultCount: searchResultCount,
                 });
                 setSkillSearchQuery('');
               }}
@@ -1450,86 +1459,85 @@ const SkillsManager: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat,
 
       <div>
       {/* Search spans both installed groups, so hits from the other tab stay reachable. */}
-      {isInstalledTab && isSkillSearchActive && (
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-4">
-          {filteredSkills.length === 0 ? (
-            <div className="col-span-full text-center py-8 text-sm text-secondary">
-              {i18nService.t('noSkillsAvailable')}
-            </div>
-          ) : (
-            filteredSkills.map((skill) => renderInstalledSkillCard(skill, true))
-          )}
+      {installedSkillsLayout.showSearchEmptyState && (
+        <div className="text-center py-8 text-sm text-secondary">
+          {i18nService.t('noSkillsAvailable')}
         </div>
       )}
 
-      {activeTab === SkillTab.Mine && !isSkillSearchActive && (
-        mySkills.length === 0 ? (
-          readOnly ? (
-            <div className="rounded-xl border border-dashed border-border px-4 py-10 text-center text-sm text-secondary">
-              {i18nService.t('noSkillsAvailable')}
-            </div>
-          ) : (
-            <div className="rounded-xl border border-dashed border-border px-4 py-10 text-center">
-              <p className="mb-3 text-sm text-secondary">
-                {i18nService.t('skillGroupMineEmptyHint')}
-              </p>
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    reportSkillAction('empty_guide_action', {
-                      source: 'skills_manager',
-                      targetAction: SkillTab.Marketplace,
-                    });
-                    setActiveTab(SkillTab.Marketplace);
-                  }}
-                  className="flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs text-foreground hover:bg-surface-raised transition-colors"
-                >
-                  <ArrowDownTrayIcon className="h-3.5 w-3.5 text-secondary" />
-                  {i18nService.t('skillGroupMineEmptyMarket')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    reportSkillAction('empty_guide_action', {
-                      source: 'skills_manager',
-                      targetAction: 'upload_zip',
-                    });
-                    handleUploadSkillZip();
-                  }}
-                  disabled={isDownloadingSkill}
-                  className="flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs text-foreground hover:bg-surface-raised transition-colors disabled:opacity-50"
-                >
-                  <UploadIcon className="h-3.5 w-3.5 text-secondary" />
-                  {i18nService.t('uploadSkillZip')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    reportSkillAction('empty_guide_action', {
-                      source: 'skills_manager',
-                      targetAction: 'create_by_chat',
-                    });
-                    handleCreateByChat();
-                  }}
-                  className="flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs text-foreground hover:bg-surface-raised transition-colors"
-                >
-                  <EditIcon className="h-3.5 w-3.5 text-secondary" />
-                  {i18nService.t('createSkillByChat')}
-                </button>
-              </div>
-            </div>
-          )
+      {installedSkillsLayout.showSearchRegularGrid && (
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-4">
+          {filteredSkills.map((skill) => renderInstalledSkillCard(skill, true))}
+        </div>
+      )}
+
+      {installedSkillsLayout.mineEmptyGuide !== MineEmptyGuideVariant.None && (
+        readOnly ? (
+          <div className="rounded-xl border border-dashed border-border px-4 py-10 text-center text-sm text-secondary">
+            {i18nService.t('noSkillsAvailable')}
+          </div>
         ) : (
-          <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-4">
-            {mySkills.map((skill) => renderInstalledSkillCard(skill, false))}
+          <div className={`rounded-xl border border-dashed border-border px-4 ${compactMineGuide ? 'flex flex-wrap items-center justify-between gap-2 py-3' : 'py-10 text-center'}`}>
+            <p className={`text-secondary ${compactMineGuide ? 'text-xs' : 'mb-3 text-sm'}`}>
+              {i18nService.t('skillGroupMineEmptyHint')}
+            </p>
+            <div className={`flex flex-wrap items-center gap-2 ${compactMineGuide ? '' : 'justify-center'}`}>
+              <button
+                type="button"
+                onClick={() => {
+                  reportSkillAction('empty_guide_action', {
+                    source: 'skills_manager',
+                    targetAction: SkillTab.Marketplace,
+                  });
+                  setActiveTab(SkillTab.Marketplace);
+                }}
+                className={mineGuideButtonClass}
+              >
+                <ArrowDownTrayIcon className="h-3.5 w-3.5 text-secondary" />
+                {i18nService.t('skillGroupMineEmptyMarket')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  reportSkillAction('empty_guide_action', {
+                    source: 'skills_manager',
+                    targetAction: 'upload_zip',
+                  });
+                  handleUploadSkillZip();
+                }}
+                disabled={isDownloadingSkill}
+                className={mineGuideButtonClass}
+              >
+                <UploadIcon className="h-3.5 w-3.5 text-secondary" />
+                {i18nService.t('uploadSkillZip')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  reportSkillAction('empty_guide_action', {
+                    source: 'skills_manager',
+                    targetAction: 'create_by_chat',
+                  });
+                  handleCreateByChat();
+                }}
+                className={mineGuideButtonClass}
+              >
+                <EditIcon className="h-3.5 w-3.5 text-secondary" />
+                {i18nService.t('createSkillByChat')}
+              </button>
+            </div>
           </div>
         )
       )}
 
-      {((activeTab === SkillTab.Mine && !isSkillSearchActive) || (isInstalledTab && isSkillSearchActive))
-        && filteredDshPluginSkills.length > 0 && (
-        <div className="mt-6">
+      {activeTab === SkillTab.Mine && !isSkillSearchActive && mySkills.length > 0 && (
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-4">
+          {mySkills.map((skill) => renderInstalledSkillCard(skill, false))}
+        </div>
+      )}
+
+      {installedSkillsLayout.showDshPluginSection && (
+        <div className={installedSkillsLayout.dshPluginSectionHasTopSpacing ? 'mt-6' : ''}>
           <div className="mb-3 flex items-baseline justify-between gap-2">
             <div>
               <h3 className="flex items-center gap-1.5 text-sm font-semibold text-foreground">

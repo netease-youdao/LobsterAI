@@ -1016,7 +1016,7 @@ export class DshTypertClient extends EventEmitter {
   }
 
   listSessions(): Promise<{ items: Array<Record<string, unknown>> }> {
-    return this.call('session/list', {});
+    return this.call('session/list', { _request: {} });
   }
 
   readSessionAttachment(

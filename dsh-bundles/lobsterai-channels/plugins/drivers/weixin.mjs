@@ -1,4 +1,4 @@
-import { createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
+import { createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { BaseChannelDriver, sleepAbortable } from './base-driver.mjs';
 import { downloadFileAttachment, fetchBinaryWithLimit } from './media-utils.mjs';
 import { DirectRecipientStore } from './direct-recipient-store.mjs';
@@ -69,6 +69,25 @@ function buildBaseInfo() {
     channel_version: CHANNEL_VERSION,
     bot_agent: BOT_AGENT,
   };
+}
+
+// iLink can send uint64 IDs as unquoted JSON numbers. Preserve the wire digits
+// before using them for deduplication or matching a later mobile quote.
+function parseUpdateId(key, value, context) {
+  if ((key === 'msg_id' || key === 'message_id') && typeof value === 'number') return context.source;
+  return value;
+}
+
+function fileReferenceKeys(account, peer, ids) {
+  if (!account || !peer) return [];
+  const keys = new Set();
+  for (const id of ids) {
+    const value = typeof id === 'string' ? id.trim() : Number.isSafeInteger(id) ? String(id) : '';
+    if (value && value !== '0') {
+      keys.add(createHash('sha256').update(JSON.stringify([account, peer, value])).digest('hex'));
+    }
+  }
+  return [...keys];
 }
 
 function normalizeOrigin(baseUrl) {
@@ -359,14 +378,21 @@ export class WeixinChannelDriver extends BaseChannelDriver {
     }
 
     for (const item of items) {
-      const file = item?.type === MESSAGE_ITEM_TYPE.FILE ? item.file_item : item?.ref_msg?.message_item?.file_item;
+      const ref = item?.ref_msg?.message_item;
+      const file = item?.type === MESSAGE_ITEM_TYPE.FILE ? item.file_item : ref?.file_item;
       if (!file) continue;
-      attachments.push(await downloadFileAttachment(file.file_name, async () => {
+      if (item.type !== MESSAGE_ITEM_TYPE.FILE && ref.msg_id && !hasDownloadableMedia(file.media)) continue;
+      const attachment = await downloadFileAttachment(file.file_name, async () => {
         const url = resolveCdnDownloadUrl(file.media, this.cdnBaseUrl);
         const downloaded = await fetchBinaryWithLimit(url, { signal, maxBytes: MAX_INBOUND_MEDIA_BYTES, allowEmpty: true });
         const key = file.media.aes_key;
         return { ...downloaded, buffer: key ? decryptAesEcb(downloaded.buffer, parseAesKey(key)) : downloaded.buffer };
-      }));
+      });
+      if (item.type === MESSAGE_ITEM_TYPE.FILE) {
+        const keys = fileReferenceKeys(this.accountId, msg?.from_user_id, [item.msg_id, msg?.message_id]);
+        if (keys.length) attachment.weixinFileKeys = keys;
+      }
+      attachments.push(attachment);
     }
 
     return attachments;
@@ -440,7 +466,7 @@ export class WeixinChannelDriver extends BaseChannelDriver {
           continue;
         }
 
-        const data = await res.json();
+        const data = JSON.parse(await res.text(), parseUpdateId);
         if (typeof data?.longpolling_timeout_ms === 'number' && data.longpolling_timeout_ms > 0) {
           nextTimeoutMs = data.longpolling_timeout_ms;
         }
@@ -499,6 +525,11 @@ export class WeixinChannelDriver extends BaseChannelDriver {
             const items = Array.isArray(msg?.item_list) ? msg.item_list : [];
             const text = extractInboundText(items);
             const attachments = await this.extractInboundAttachments(items, msg, signal);
+            const quoteIds = items.map(item => item?.ref_msg?.message_item)
+              .filter(ref => ref?.msg_id && (!ref.type ||
+                (ref.type === MESSAGE_ITEM_TYPE.FILE && !hasDownloadableMedia(ref.file_item?.media))))
+              .map(ref => ref.msg_id);
+            const quotedFileKeys = fileReferenceKeys(this.accountId, senderId, quoteIds);
             if (!text && attachments.length === 0) return null;
             return {
               platform: 'weixin',
@@ -507,6 +538,7 @@ export class WeixinChannelDriver extends BaseChannelDriver {
               senderId,
               text,
               ...(attachments.length > 0 ? { attachments } : {}),
+              ...(quotedFileKeys.length ? { quotedFileKeys } : {}),
               messageId: String(msg?.message_id || ''),
               chatType: 'direct',
               replyContext: msg?.context_token ? { contextToken: String(msg.context_token) } : undefined,

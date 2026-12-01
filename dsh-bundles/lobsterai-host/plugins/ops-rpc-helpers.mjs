@@ -94,6 +94,8 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
 
   const context = {
     ...base,
+    ...(typeof p.imSessionTitle?.channelTitle === 'string' && typeof p.imSessionTitle.desktopTitle === 'string'
+      ? { imSessionTitle: p.imSessionTitle } : {}),
     ...(typeof p.userQuestionsDisabled === 'boolean' ? { userQuestionsDisabled: p.userQuestionsDisabled } : {}),
     ...goalToolsEnabledPatch,
     ...(typeof p.agentId === 'string' ? { agentId: p.agentId } : {}),
@@ -241,4 +243,18 @@ export function resolveFallbackAgentContextForExternalSession(
     memoryEnabled: state?.memoryEnabled !== false,
     externalDefaultFallback: true,
   };
+}
+
+// The native title records whether DSH generated it or someone explicitly renamed it.
+// Pin the channel label before the first prompt, or replace a proven automatic title on upgrade.
+export function syncImSessionTitle(titles, session, binding) {
+  if (!session || !titles || !binding) return;
+  const { channelTitle, desktopTitle } = binding;
+  if (!channelTitle || !desktopTitle) return;
+  const current = titles.get(session);
+  if (current?.source.kind === 'user') return;
+  // A different desktop title can be a local rename made while DSH was offline.
+  // A fresh native session must inherit that name before it sees the first prompt.
+  const title = desktopTitle === channelTitle || current?.title === desktopTitle ? channelTitle : desktopTitle;
+  titles.rename(session, title);
 }

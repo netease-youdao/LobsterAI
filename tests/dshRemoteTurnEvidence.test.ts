@@ -12,6 +12,27 @@ const inbox = (seq: number, inserted: object[], removedCount = 0) =>
 const start = (seq: number, turn: number) => row(seq, 'turn/start', { turn });
 const end = (seq: number, turn: number) => row(seq, 'turn/end', { turn, reason: { kind: 'completed' } });
 
+test('a historical rollback must copy the exact prefix before the failed request entered the source', async () => {
+  const prefix = [inbox(0, [input('previous')]), start(1, 1), inbox(2, [], 1), end(3, 1)];
+  const source = [...prefix, inbox(4, [input('request')]), start(5, 2), inbox(6, [], 1),
+    row(7, 'user/message', input('request')), row(8, 'turn/end', { turn: 2,
+      reason: { kind: 'error', error: { code: 'CONTEXT_WINDOW_EXCEEDED' } } })];
+  const fork = [...prefix, row(4, 'session/end-seed', { inherited: true })];
+  const payload = { sessionId: 'source', requestId: 'request', overflowRollbackSession: 'fork' };
+  function inspect(original = source, copy = fork, request = payload.requestId) {
+    const persistence = { open: async (id: string) => ({ inheritedEventCount: id === 'fork' ? prefix.length : 0,
+      read: async () => ({ events: id === 'fork' ? copy : original }), close: async () => {} }) };
+    return remoteTurnOperation({ get: (key: string) => key === 'sessionPersistence' ? persistence : undefined },
+      { ...payload, requestId: request }, false);
+  }
+  expect(await inspect()).toEqual({ status: 'failed', hasActiveRun: false, overflowRollbackSession: 'fork' });
+  expect(await inspect(source, [inbox(0, [input('other')]), ...fork.slice(1)])).toEqual({ status: 'unknown' });
+  expect(await inspect(source, [...fork, start(5, 3)])).toEqual({ status: 'unknown' });
+  expect(await inspect(source, fork, 'unrelated')).toEqual({ status: 'unknown' });
+  expect(await inspect([...source.slice(0, 7), row(7, 'tool/call', {}), source[8]])).toEqual({ status: 'unknown' });
+  expect(await inspect([...source.slice(0, 8), end(8, 2)])).toEqual({ status: 'unknown' });
+});
+
 test('an older request cannot cancel its successor even while the next turn is open', async () => {
   const events = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1), end(3, 1),
     inbox(4, [input('b')]), start(5, 2), inbox(6, [], 1)];
@@ -125,6 +146,51 @@ test('native step context preserves call ownership while other admitted messages
   expect(inspectRemoteTurn([...evidence, unknown], 0, 'a', undefined, call).interactionOwned).toBe(false);
   const otherRequest = row(5, 'user/message', { id: 'other', source: { kind: 'time-context', rpcId: 'b', form: 'snapshot', sections: [] } });
   expect(inspectRemoteTurn([...evidence, otherRequest], 0, 'a', undefined, call).interactionOwned).toBe(false);
+});
+
+const history = [
+  inbox(0, [input('old')]), start(1, 1), inbox(2, [], 1), row(3, 'user/message', input('old')),
+  row(4, 'tool/result', { callId: 'old-call' }), end(5, 1),
+  inbox(6, [input('current')]), start(7, 2), inbox(8, [], 1),
+];
+const prune = row(9, 'compaction/prune', { shadowedRange: { start: 4, end: 4 }, shadowedSeqs: [4] });
+const prunedResult = { ...row(10, 'tool/result', { callId: 'old-call' }),
+  surfaceOp: { op: 'replace', startSeq: 4, endSeq: 4 }, sourceEventSeqs: [4] };
+const compaction = row(11, 'compaction/start', { compactionId: 'compact' });
+const summary = row(12, 'compaction/summary', { compactionId: 'compact', shadowedRange: { start: 3, end: 10 }, shadowedSeqs: [3, 10] });
+const checkpointMessage = { id: 'summary-message', role: 'user', source: { kind: 'compact-checkpoint', compactionId: 'compact' } };
+const checkpoint = { ...row(13, 'user/message', checkpointMessage),
+  surfaceOp: { op: 'replace', startSeq: 3, endSeq: 10 }, sourceEventSeqs: [11, 12, 3, 10] };
+
+test.each([['completed', 'succeeded'], ['error', 'failed']])('compaction inside a %s turn preserves its terminal outcome and replay', async (kind, status) => {
+  const reply = row(15, 'assistant/message', { content: 'current reply' });
+  const events = [...history, prune, prunedResult, compaction, summary, checkpoint, row(14, 'compaction/end', { compactionId: 'compact' }),
+    reply, row(16, 'turn/end', { turn: 2, reason: { kind } })];
+  const payload = { sessionId: 'native', requestId: 'current', afterSeq: -1 };
+  const live = { get: () => ({ get: () => ({ session: { inheritedEventCount: 0, snapshotEvents: () => events } }) }) };
+  const cold = { get: (key: string) => key === 'sessionPersistence'
+    ? { open: async () => ({ inheritedEventCount: 0, read: async () => ({ events }), close: vi.fn() }) } : undefined };
+  for (const ctx of [live, cold]) {
+    expect(await remoteTurnOperation(ctx, payload, false)).toMatchObject({ status, hasActiveRun: false, records: [reply] });
+  }
+});
+
+test('an uncorrelated checkpoint or an admitted competing message keeps the turn ambiguous', () => {
+  const prefix = [...history, prune, prunedResult, compaction];
+  const finish = end(16, 2);
+  const other = row(14, 'user/message', input('other'));
+  const queued = [inbox(14, [checkpointMessage]), inbox(15, [], 1)];
+  const invalid = [
+    [checkpoint], [summary, { ...checkpoint, surfaceOp: { op: 'append' } }],
+    [summary, { ...checkpoint, sourceEventSeqs: [11, 12, 3, 7] }],
+    [summary, { ...checkpoint, data: { ...checkpointMessage, source: { ...checkpointMessage.source, compactionId: 'other' } } }],
+    [summary, { ...checkpoint, data: { ...checkpointMessage, source: { ...checkpointMessage.source, sourceCommandId: 'manual' } } }],
+    [summary, checkpoint, other], [summary, checkpoint, ...queued],
+  ];
+  for (const rows of invalid) {
+    expect(inspectRemoteTurn([...prefix, ...rows, finish], 0, 'current', -1))
+      .toMatchObject({ status: 'unknown', canCancel: false, records: [] });
+  }
 });
 
 test.each([
@@ -276,4 +342,63 @@ test('keep normal job output unless this job belonged to the last user-aborted t
   expect(abandoned([registered, aborted], 'another-job')).toBe(false);
   expect(abandoned([registered, aborted, nextTurn])).toBe(false);
   expect(abandoned([registered, normal, nextTurn, aborted])).toBe(false);
+});
+
+test('crash repair exclusively closes the original abandoned turn once', async () => {
+  const { repairInterruptedRemoteTurn } = await import(plugin);
+  const events = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1), row(3, 'tool/call', { callId: 'x' })];
+  const close = vi.fn(), flush = vi.fn();
+  const append = vi.fn(async (rows: typeof events) => { events.push(...rows); });
+  const open = vi.fn(async () => ({ read: async () => ({ events }), inheritedEventCount: 0, close, flush, append }));
+  const ctx = { get: (name: string) => name === 'sessionPersistence' ? { open } : undefined };
+  const closers = () => [row(4, 'turn/end', { turn: 1, reason: { kind: 'interrupted' } })];
+  const repair = (requestId: string) => repairInterruptedRemoteTurn(ctx, { sessionId: 's', requestId }, closers);
+  expect(await repair('other')).toBe(false);
+  open.mockRejectedValueOnce(Object.assign(new Error('owned'), { name: 'SessionAlreadyOwnedError' }));
+  expect(await repair('a')).toBe(false);
+  expect(append).not.toHaveBeenCalled();
+  expect(await repair('a')).toBe(true);
+  expect(open).toHaveBeenLastCalledWith('s', 'write');
+  expect(await repair('a')).toBe(false);
+  expect(append).toHaveBeenCalledTimes(1);
+  expect(flush).toHaveBeenCalledTimes(1);
+  expect(close).toHaveBeenCalledTimes(3);
+});
+
+test('crash repair preserves shared turns, pending inputs and delegated work', async () => {
+  const { repairInterruptedRemoteTurn } = await import(plugin);
+  const base = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1)];
+  for (const tail of [row(3, 'user/message', input('b')), inbox(3, [input('b')]), row(3, 'subagent/catalog', { childId: 'child' })]) {
+    const append = vi.fn(), close = vi.fn();
+    const ctx = { get: (name: string) => name === 'sessionPersistence' ? {
+      open: async () => ({ read: async () => ({ events: [...base, tail] }), inheritedEventCount: 0, append, close }),
+    } : undefined };
+    expect(await repairInterruptedRemoteTurn(ctx, { sessionId: 's', requestId: 'a' },
+      () => [row(4, 'turn/end', { turn: 1, reason: { kind: 'interrupted' } })])).toBe(false);
+    expect(append).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledOnce();
+  }
+});
+
+test('a scheduled auto-approval policy notice preserves the exact request outcome', () => {
+  const policy = (seq: number, value: string) => row(seq, 'approval/policy', { policy: value });
+  const notice = { id: 'policy-notice', role: 'user', source: { kind: 'user-approval' },
+    content: [{ type: 'text', text: 'The user changed the approval policy from "ask the user for approval" to "never ask the user for approval".' }] };
+  const step = (seq: number, inserted: object[], removedCount = 0) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted });
+  const events = [policy(0, 'ask'), policy(1, 'never'), step(2, [notice]), inbox(3, [input('scheduled')]),
+    start(4, 1), step(5, [], 1), inbox(6, [], 1), row(7, 'user/message', notice),
+    row(8, 'user/message', input('scheduled')), row(9, 'assistant/message', { content: 'done' })];
+  expect(inspectRemoteTurn([...events, end(10, 1)], 0, 'scheduled', -1)).toMatchObject({
+    status: 'succeeded', accepted: true, records: [events[9]], hasActiveRun: false,
+  });
+  expect(inspectRemoteTurn(events, 0, 'scheduled')).toMatchObject({ canCancel: false });
+  for (const untrusted of [
+    events.slice(1),
+    [policy(0, 'never'), ...events.slice(1)],
+    [...events.slice(0, 2), step(2, [{ ...notice, content: [{ type: 'text', text: 'another request' }] }]), ...events.slice(3)],
+    [...events, row(10, 'user/message', input('unrelated'))],
+  ]) {
+    expect(inspectRemoteTurn([...untrusted, end(11, 1)], 0, 'scheduled', -1)).toMatchObject({ status: 'unknown', records: [] });
+  }
 });

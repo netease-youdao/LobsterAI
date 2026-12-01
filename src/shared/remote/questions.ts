@@ -40,12 +40,14 @@ export function parseRemoteQuestionItems(value: unknown): RemoteQuestionItem[] |
   for (const item of value) {
     if (!item || typeof item !== 'object' || item.isSecret === true || item.secretStore !== undefined
       || !text(item.questionId, 64) || !/^[a-z][a-z0-9_]*$/u.test(item.questionId) || ids.has(item.questionId)
-      || !text(item.header, 80, true) || !text(item.question, 4000) || !Array.isArray(item.options) || item.options.length > 4) return null;
+      || !text(item.header, 80, true) || !text(item.question, 4000) || !Array.isArray(item.options)) return null;
     const options: RemoteQuestionItem['options'] = [];
+    const labels = new Set<string>();
     for (const option of item.options) {
       const description = option && typeof option === 'object' && option.description === null ? undefined : option?.description;
-      if (!option || !text(option.label, 512) || options.some(existing => existing.label === option.label)
+      if (!option || !text(option.label, 512) || labels.has(option.label)
         || description !== undefined && !text(description, 2000, true)) return null;
+      labels.add(option.label);
       options.push({ label: option.label, ...(description !== undefined ? { description } : {}) });
     }
     ids.add(item.questionId);

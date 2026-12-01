@@ -84,6 +84,12 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
   {
+    patch: '11-bind-pwsh-approval.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-pwsh/lib/index.js',
+    expect: 'lobsterai.pwshApproval.v1',
+    occurrences: 1,
+  },
+  {
     patch: '10-bind-bash-escalation.cjs',
     file: 'node_modules/@deepseek-ai/dsh-tool-bash/lib/index.js',
     expect: 'lobsterai.bashEscalationArguments.v1',

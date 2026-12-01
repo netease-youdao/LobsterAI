@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'crypto';
 import { isConversationArtifactFileName } from '../../shared/artifactPreview/displayPolicy';
 import { parseModelPresetId } from '../../shared/modelPresets/constants';
 import { OWNERSHIP_MANUAL_SOURCE } from '../../shared/ownership/constants';
-import { REMOTE_MESSAGE_BYTES, type RemoteAgentSummary, RemoteHistoryRestore, type RemoteOwner, type RemoteRunStatusValue } from '../../shared/remote/constants';
+import { REMOTE_MESSAGE_BYTES, type RemoteAgentSummary, RemoteHistoryRestore, type RemoteOwner, RemoteRunStatus, type RemoteRunStatusValue } from '../../shared/remote/constants';
 import { type DeletionGuard, RemoteDeletion } from '../../shared/remote/deletions';
 import { RemoteFileReason } from '../../shared/remote/files';
 import { type LocalQuestionState, RemoteQuestion, type RemoteQuestionState } from '../../shared/remote/questions';
@@ -861,15 +861,23 @@ export class RemoteStore {
     return values;
   }
   /** Approval completion alone never proves the engine has resumed its run. */
+  /** Passive DSH runs have no submitted command or locally claimed dispatch. */
+  isPassiveRun(sessionId: string, runId: string): boolean {
+    return this.get(`runCommand:${sessionId}`) === null && !!this.db.prepare(
+      'SELECT 1 FROM local_execution_dispatch WHERE session_id=? AND run_id=? AND origin=?',
+    ).get(sessionId, runId, LocalDispatchOrigin.Unknown);
+  }
+
   refreshApprovalRunState(sessionId: string, engineRunning = false): void {
     const run = this.run(sessionId);
     if (!run || terminal.has(run.status)) return;
     const pending = [...this.currentDecisionValues<any>(`approval:${sessionId}:`, sessionId, run.runId), ...this.currentDecisionValues<any>(`localApprovalBlocker:${sessionId}:`, sessionId, run.runId)]
       .filter(approval => approval.runId === run.runId && approval.status === 'pending');
     const questions = this.questionStates(sessionId, run.runId).filter(question => question.status === 'pending');
-    const status = pending.some(approval => approval.resolution?.phase === 'unknown') || questions.some(question => question.resolution.phase === 'unknown') ? 'reconciling'
-      : pending.some(approval => approval.requiresLocalAction && (!approval.resolution || approval.resolution.phase === 'idle')) ? 'waiting_local'
-      : questions.length ? 'waiting_local' : pending.length ? 'waiting_approval' : engineRunning ? 'running' : null;
+    const canMarkRunning = engineRunning && run.status !== RemoteRunStatus.Reconciling;
+    const status = pending.some(approval => approval.resolution?.phase === 'unknown') || questions.some(question => question.resolution.phase === 'unknown') ? RemoteRunStatus.Reconciling
+      : pending.some(approval => approval.requiresLocalAction && (!approval.resolution || approval.resolution.phase === 'idle')) ? RemoteRunStatus.WaitingLocal
+      : questions.length ? RemoteRunStatus.WaitingLocal : pending.length ? RemoteRunStatus.WaitingApproval : canMarkRunning ? RemoteRunStatus.Running : null;
     if (status) this.updateRun(sessionId, status);
   }
   setAgentSummaryResolver(resolver: ((sessionId: string, owner: RemoteOwner) => RemoteAgentSummary | null) | null): void {

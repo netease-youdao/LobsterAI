@@ -220,12 +220,12 @@ describe('evaluateDshToolApproval', () => {
     ).toEqual({ kind: 'allow' });
   });
 
-  test('defers dangerous bash calls with strict sandbox escalation to DSH single escalation approval', () => {
+  test.each(['bash', 'pwsh'])('defers strict native %s sandbox escalation to a single approval', toolName => {
     // Dangerous command + strict sandbox widening + justification -> passthrough so
     // dsh-tool-bash's fail-closed approveBashEscalation prompts once instead of twice.
     expect(
       evaluateDshToolApproval({
-        toolName: 'bash',
+        toolName, pwshArgumentsAttested: toolName === 'pwsh',
         args: {
           command: 'rm -f /Users/demo/Desktop/.dsh_approval_probe && echo CLEANED',
           sandbox_permissions: DshPermissionPreset.FullAccess,
@@ -238,7 +238,7 @@ describe('evaluateDshToolApproval', () => {
 
     expect(
       evaluateDshToolApproval({
-        toolName: 'bash',
+        toolName, pwshArgumentsAttested: toolName === 'pwsh',
         args: {
           command: 'rm -rf /tmp/probe-dir',
           sandbox_permissions: DshPermissionPreset.FullAccess,
@@ -252,7 +252,7 @@ describe('evaluateDshToolApproval', () => {
     // Without justification or without strict widening, dangerous commands must still ask.
     expect(
       evaluateDshToolApproval({
-        toolName: 'bash',
+        toolName, pwshArgumentsAttested: toolName === 'pwsh',
         args: {
           command: 'rm -f /Users/demo/Desktop/.dsh_approval_probe',
           sandbox_permissions: DshPermissionPreset.FullAccess,
@@ -264,7 +264,7 @@ describe('evaluateDshToolApproval', () => {
 
     expect(
       evaluateDshToolApproval({
-        toolName: 'bash',
+        toolName, pwshArgumentsAttested: toolName === 'pwsh',
         args: {
           command: 'rm -f /Users/demo/work/tmp.txt',
           sandbox_permissions: DshPermissionPreset.WorkspaceWrite,
@@ -278,7 +278,7 @@ describe('evaluateDshToolApproval', () => {
     // Hard-denied commands remain denied even when sandbox escalation is requested.
     expect(
       evaluateDshToolApproval({
-        toolName: 'bash',
+        toolName, pwshArgumentsAttested: toolName === 'pwsh',
         args: {
           command: 'open -a "Microsoft PowerPoint" deck.pptx',
           sandbox_permissions: DshPermissionPreset.FullAccess,

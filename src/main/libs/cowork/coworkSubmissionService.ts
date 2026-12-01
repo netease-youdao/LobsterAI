@@ -5,6 +5,7 @@ import type { RemoteOwner } from '../../../shared/remote/constants';
 import type { CoworkStore } from '../../coworkStore';
 import { sameOwner } from '../../remote/canonical';
 import { assertDesktopInputDispatchCurrent, desktopInputCaptureEnabled, waitForDesktopInputCapture } from '../../remote/desktopInputMetadata';
+import { RemoteInputError } from '../../remote/remoteModelCatalog';
 import {
   assertRemoteExecutionPermit, currentRemoteExecution, DSH_REMOTE_BINDING_VERSION, markRemoteExecutionDispatched,
 } from '../../remote/sessionCommandService';
@@ -171,6 +172,14 @@ export function prepareCoworkSubmission(store: CoworkStore, sessionId: string,
     awaitAdmission: async (completion: Promise<void>): Promise<void> => {
       if (mobile) await Promise.race([admitted, completion.then(() => {
         throw new Error('DSH admission could not be confirmed');
+      }, error => {
+        if (hostSupportsEvidence && !sent && source?.stillPermitted?.() && sameOwner(actor, owner())
+          && store.remote.run(sessionId)?.runId === runId
+          && store.remote.get(`runCommand:${sessionId}`) === source.commandId
+          && store.remote.get(`runPublished:${runId}`) === false) {
+          throw new RemoteInputError('EXECUTION_FAILED');
+        }
+        throw error;
       })]);
     },
   };

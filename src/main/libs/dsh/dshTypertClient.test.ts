@@ -951,4 +951,13 @@ describe('DshTypertClient', () => {
 
     await client.close();
   });
+
+  test('passes the required named request argument to session/list', async () => {
+    const client = new DshTypertClient();
+    const sessions = { items: [{ sessionId: 'sess-1' }] };
+    const call = vi.spyOn(client, 'call').mockResolvedValue(sessions);
+
+    await expect(client.listSessions()).resolves.toEqual(sessions);
+    expect(call).toHaveBeenCalledWith('session/list', { _request: {} });
+  });
 });

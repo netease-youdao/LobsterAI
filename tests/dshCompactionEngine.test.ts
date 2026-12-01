@@ -71,6 +71,14 @@ describe('dsh compaction-helpers', () => {
     expect(modelSwitchFallback.surfaceTokens).toBe(120_000);
   });
 
+  test('prices the selected surface span even after compaction puts a new checkpoint before older rows', async () => {
+    const { nodesInSurfaceRange } = await loadHelpers();
+    const nodes = [31, 16, 17, 35];
+    expect(nodesInSurfaceRange(nodes, { start: 31, end: 17 })).toEqual([31, 16, 17]);
+    expect(nodesInSurfaceRange(nodes, { start: 16, end: 35 })).toEqual([16, 17, 35]);
+    expect(nodesInSurfaceRange(nodes, { start: 22, end: 35 })).toEqual([]);
+  });
+
   test('protects the current prompt with trailing skill/time reminders and a newly written checkpoint', async () => {
     const { selectOpenTurnHistory } = await loadHelpers();
     // A checkpoint occupies the first position. Journal rows 27, 28, 29
@@ -158,6 +166,18 @@ describe('dsh compaction-helpers', () => {
     // Must return undefined so dsh-llm does not reject with UNSUPPORTED_REASONING_EFFORT.
     expect(resolveSummaryReasoningEffort({})).toBeUndefined();
     expect(resolveSummaryReasoningEffort(undefined)).toBeUndefined();
+  });
+
+  test('negotiates an advertised reasoning level only when the gateway explicitly rejects off', async () => {
+    const { resolveRejectedOffFallback } = await loadHelpers();
+    const rejection = '该模型始终思考，不支持关闭思考；请使用 low、high 或 max。';
+    const catalog = { reasoning: { efforts: [{ id: 'off' }, { id: 'high' }, { id: 'max' }] } };
+    expect(resolveRejectedOffFallback(catalog, rejection)).toBe('high');
+    expect(resolveRejectedOffFallback({ reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }, rejection))
+      .toBe('low');
+    expect(resolveRejectedOffFallback({ reasoning: { efforts: [{ id: 'off' }] } }, rejection)).toBeUndefined();
+    expect(resolveRejectedOffFallback(undefined, rejection)).toBeUndefined();
+    expect(resolveRejectedOffFallback(catalog, 'HTTP 400: invalid API key')).toBeUndefined();
   });
 
   test('uses single-shot fast path when history fits, and plans balanced Map-Reduce chunks when oversized', async () => {

@@ -203,6 +203,7 @@ export type DshBridgeSubagentBindingHandler = (
 ) => Promise<void> | void;
 
 export interface DshHostSessionContext {
+  imSessionTitle?: { channelTitle: string; desktopTitle: string };
   remoteAllowedAgentIds?: readonly string[] | null;
   remoteRequestId?: string | null;
   sessionId: string;
@@ -250,6 +251,7 @@ interface DshBridgeTool {
 }
 
 export interface DshBridgeApprovalEvaluateRequest {
+  pwshArgumentsAttested?: boolean;
   remoteRequestId?: string;
   toolName: string;
   args: unknown;
@@ -272,6 +274,7 @@ function parseWorkspaceDeletion(value: unknown): DshApprovalCallContext['workspa
 }
 
 export interface DshApprovalCallContext {
+  pwshArgumentsAttested?: boolean;
   bashArgumentsAttested?: boolean;
   fsArgumentsAttested?: boolean;
   workspaceDeletion?: { targets: string[]; recursive: boolean; fingerprint: string };
@@ -1642,6 +1645,7 @@ export class DshHostManager extends EventEmitter {
         }
         if (callId) {
           this.recordApprovalCallContext(callId, {
+            pwshArgumentsAttested: body.pwshArgumentsAttested === true,
             bashArgumentsAttested: body.bashArgumentsAttested === true,
             fsArgumentsAttested: body.fsArgumentsAttested === true,
             workspaceDeletion: parseWorkspaceDeletion(body.workspaceDeletion),
@@ -1662,6 +1666,7 @@ export class DshHostManager extends EventEmitter {
           return;
         }
         const decision = await this.approvalEvaluator({
+          pwshArgumentsAttested: body.pwshArgumentsAttested === true,
           remoteRequestId: typeof body.remoteRequestId === 'string' ? body.remoteRequestId : undefined,
           toolName,
           args: body.args,

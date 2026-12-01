@@ -21,7 +21,7 @@
 import { existsSync } from 'node:fs';
 import { readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { appendPluginRecord } from '@deepseek-ai/dsh-session';
+import { appendPluginRecord, interruptedTurnClosers } from '@deepseek-ai/dsh-session';
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths';
 import { attachSessionToWorkspace, createAgentWorkspaceSync } from './agent-workspace-sync.mjs';
 import { createMcpSseBridge } from './mcp-sse-bridge.mjs';
@@ -31,10 +31,11 @@ import { canonicalizeProviderId } from './model-bridge-helpers.mjs';
 import {
   mergeBoundSessionContext,
   resolveFallbackAgentContextForExternalSession,
+  syncImSessionTitle,
   VALID_PERMISSION_PRESETS,
 } from './ops-rpc-helpers.mjs';
 import { applyModelOperation, inspectModelOperation } from './remote-model.mjs';
-import { inspectDecisionReceipt, remoteTurnOperation } from './remote-turn.mjs';
+import { inspectDecisionReceipt, remoteTurnOperation, repairInterruptedRemoteTurn } from './remote-turn.mjs';
 import { getHostState } from './shared-state.mjs';
 import { DSH_SEARCH_POLICY, normalizeHostnamePolicyList } from './web-access-guard-helpers.mjs';
 
@@ -356,6 +357,7 @@ export function apply(ctx) {
       state.invalidateSkills?.();
       state.reconcileToolDisclosure?.(sid);
     }
+    syncImSessionTitle(ctx.get('sessionTitle'), agent.session, bound?.imSessionTitle);
     const targetPreset = typeof bound?.permissionPreset === 'string' && VALID_PERMISSION_PRESETS.has(bound.permissionPreset)
       ? bound.permissionPreset
       : state.defaultPermissionPreset;
@@ -657,6 +659,8 @@ export function apply(ctx) {
             return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, false, true) });
           case 'cancelDesktopTurn':
             return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, true, true) });
+          case 'repairInterruptedRemoteTurn':
+            return jsonResponse({ ok: true, result: await repairInterruptedRemoteTurn(ctx, payload, interruptedTurnClosers) });
           case 'inspectRemoteTurn':
           case 'cancelRemoteTurn':
             return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, action === 'cancelRemoteTurn') });
@@ -692,6 +696,10 @@ export function apply(ctx) {
             state.reconcileToolDisclosure?.(sessionId);
             const effectivePreset = nextPreset ?? prev.permissionPreset ?? state.defaultPermissionPreset;
             const liveAgent = ctx.get('agents')?.get(sessionId);
+            const title = nextContext.imSessionTitle;
+            if (title && (title.channelTitle !== prev.imSessionTitle?.channelTitle || title.desktopTitle !== prev.imSessionTitle?.desktopTitle)) {
+              syncImSessionTitle(ctx.get('sessionTitle'), liveAgent?.session, title);
+            }
             const applied = liveAgent && effectivePreset && applyPermissionPresetToAgent(liveAgent, effectivePreset);
             return jsonResponse({ ok: true, result: { bound: sessionId, permissionPreset: effectivePreset,
               preset: effectivePreset, appliedSessions: applied ? [sessionId] : [],

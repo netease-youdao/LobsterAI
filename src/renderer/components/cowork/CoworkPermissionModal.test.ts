@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, test, vi } from 'vitest';
 
 import type { ApprovalState } from '../../../shared/cowork/approval';
+import { ASK_USER_QUESTION_TOOL_NAME } from '../../../shared/cowork/constants';
 import type { CoworkPermissionRequest } from '../../types/cowork';
 import CoworkPermissionModal from './CoworkPermissionModal';
 
@@ -14,32 +15,49 @@ function render(phase: ApprovalState['resolution']['phase'], submissionState?: '
       title: 'Delete draft?', summary: 'Delete draft.md', expiresAt: '2099-01-01T00:00:00Z', status: 'pending',
       remoteAllowed: phase === 'idle', requiresLocalAction: false, resolvedAt: null,
       resolution: { phase, source: null, confirmedDecision: null, confirmedAt: null } } };
-  return renderToStaticMarkup(React.createElement(CoworkPermissionModal, { permission, onRespond: vi.fn() }));
+  return renderToStaticMarkup(React.createElement(CoworkPermissionModal, {
+    permission, onRespond: vi.fn(), onMinimize: vi.fn(),
+  }));
 }
 
-test('both actions and the deny-on-close button are locked while another end submits', () => {
+test('permission decisions are locked while another end submits', () => {
   const html = render('submitting');
-  expect(html.match(/disabled=""/gu)).toHaveLength(5);
+  expect(html.match(/disabled=""/gu)).toHaveLength(4);
   expect(html).toContain('coworkApprovalSubmitting');
 });
 
 test('unknown results remain locked and show reconciliation instead of asking for another decision', () => {
   const html = render('unknown');
-  expect(html.match(/disabled=""/gu)).toHaveLength(5);
+  expect(html.match(/disabled=""/gu)).toHaveLength(4);
   expect(html).toContain('coworkApprovalUnknown');
 });
 
 test('the immediate local submission overlay prevents a second decision before its first state event', () => {
   const html = render('idle', 'submitting');
-  expect(html.match(/disabled=""/gu)).toHaveLength(5);
+  expect(html.match(/disabled=""/gu)).toHaveLength(4);
 });
 
-test('an idle desktop approval permits local actions and retains the operation risk warning', () => {
+test('an idle desktop approval offers a labeled defer action and a single deny action', () => {
   const html = render('idle');
   expect(html).not.toContain('disabled=""');
+  expect(html).toContain('>coworkPermissionMinimize</button>');
+  expect(html).toContain('>coworkDeny</button>');
+  expect(html).not.toContain('coworkPermissionCancel');
   expect(html).toContain('coworkApprovalAllowOnce');
   expect(html).toContain('coworkApprovalWhyAskCaution');
   expect(html).toContain('coworkApprovalRiskFileDelete');
+});
+
+test('a two-option question still offers cancellation separately from the provided answers', () => {
+  const html = renderToStaticMarkup(React.createElement(CoworkPermissionModal, {
+    permission: { requestId: 'question', sessionId: 's', toolName: ASK_USER_QUESTION_TOOL_NAME,
+      toolInput: { questions: [{ question: 'Continue?', options: [{ label: 'Continue' }, { label: 'Stop' }] }] } },
+    onRespond: vi.fn(), onMinimize: vi.fn(),
+  }));
+  expect(html).toContain('aria-label="coworkPermissionCancel"');
+  expect(html).toContain('aria-label="coworkPermissionMinimize"');
+  expect(html).toContain('>Stop</button>');
+  expect(html).toContain('>Continue</button>');
 });
 
 test('a legacy local plugin that only offers permanent permission is never mislabeled allow once', () => {
