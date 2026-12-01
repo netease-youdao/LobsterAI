@@ -46,6 +46,38 @@ test.each([true, false])('Weixin decrypts a document sent alongside text or insi
   expect(attachment).toMatchObject({ kind: 'file', name: 'example.txt', dataBase64: Buffer.from('document').toString('base64') });
 });
 
+test('Weixin links ID-only quotes to the original file with exact, account- and peer-scoped message IDs', async () => {
+  const { WeixinChannelDriver } = await import(drivers + 'weixin.mjs');
+  const stop = new AbortController();
+  type Inbound = { messageId: string; quotedFileKeys?: string[]; attachments?: Array<{ weixinFileKeys: string[] }> };
+  const onInbound = vi.fn<(_event: Inbound) => void>(() => { if (onInbound.mock.calls.length === 3) stop.abort(); });
+  const driver = new WeixinChannelDriver({ config: { accountId: 'first-account' }, onInbound });
+  const fileItem = { type: 4, msg_id: 'file-item-id', file_item: {
+    file_name: 'notes.txt', media: { full_url: 'https://cdn.example.com/notes' },
+  } };
+  const quoted = { type: 1, text_item: { text: 'open it' }, ref_msg: { message_item: { type: 0, msg_id: 'ORIGINAL_ID' } } };
+  const body = JSON.stringify({ msgs: [
+    { from_user_id: 'alice', message_id: 'ORIGINAL_ID', item_list: [fileItem] },
+    { from_user_id: 'alice', message_id: 'REPLY_ID', item_list: [quoted] },
+    { from_user_id: 'bob', message_id: 'other', item_list: [quoted] },
+  ] }).replaceAll('"ORIGINAL_ID"', '9007199254740992').replaceAll('"REPLY_ID"', '9007199254740993');
+  vi.stubGlobal('fetch', vi.fn(async (url: string) =>
+    url.endsWith('/getupdates') ? new Response(body) : new Response('original bytes')));
+  await driver.pollLoop(stop.signal);
+  const [upload, reply, otherPeer] = onInbound.mock.calls.map(([event]) => event);
+  const keys = upload.attachments?.[0].weixinFileKeys;
+  expect(upload.messageId).toBe('9007199254740992');
+  expect(reply.messageId).toBe('9007199254740993');
+  expect(keys).toHaveLength(2);
+  expect(keys).toContain(reply.quotedFileKeys?.[0]);
+  expect(keys).not.toContain(otherPeer.quotedFileKeys?.[0]);
+  const second = new WeixinChannelDriver({ config: { accountId: 'second-account' } });
+  const [otherBotFile] = await second.extractInboundAttachments([fileItem], {
+    from_user_id: 'alice', message_id: upload.messageId,
+  });
+  expect(otherBotFile.weixinFileKeys).not.toContain(reply.quotedFileKeys?.[0]);
+});
+
 test.each([
   ['飞书混排核验.mp4', 'utf8'], ['résumé.pdf', 'latin1'],
 ] as const)('keeps the original filename from a plain CDN header for %s', async (name, encoding) => {

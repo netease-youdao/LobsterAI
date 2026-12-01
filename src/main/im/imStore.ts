@@ -72,6 +72,7 @@ import {
   WeixinOpenClawConfig,
 } from './types';
 import { activeWecomBotId } from './wecomConnections';
+import { findWeixinQuotedFiles } from './weixinFileReferences';
 
 const IM_MIGRATION_TELEGRAM_DISCORD_ALLOWLIST_KEY = 'migration:telegram_discord_allowlist_v1';
 
@@ -1845,6 +1846,10 @@ export class IMStore {
       hasQQ ||
       hasWecom
     );
+  }
+
+  getWeixinQuotedFiles(sessionId: string, keys: string[]) {
+    return findWeixinQuotedFiles(this.db, sessionId, keys);
   }
 
   getConversationReplyRoute(
