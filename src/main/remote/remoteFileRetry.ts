@@ -1,4 +1,8 @@
+import { randomInt } from 'node:crypto';
+
 import { RemoteFileReason } from '../../shared/remote/files';
+
+const defaultRandom = (): number => randomInt(0, 1_000_000) / 1_000_000;
 
 export const RemoteFileContextRequired = 'FILE_CONTEXT_REQUIRED';
 
@@ -31,7 +35,7 @@ export function fileRetryAllowed(state: RemoteFileRetryState | undefined, now: n
   return state.nextRetryAt <= now || state.phase === RemoteFileRetryPhase.Waiting && state.policyVersion !== policyVersion;
 }
 export function nextFileRetry(previous: RemoteFileRetryState | undefined, error: unknown, now: number,
-  policyVersion: string, random = Math.random): RemoteFileRetryState {
+  policyVersion: string, random = defaultRandom): RemoteFileRetryState {
   const reason = error instanceof RemoteFileRequestError ? error.serverReason || error.message : error instanceof Error ? error.message : '';
   const failures = (previous?.failures || 0) + 1;
   const waiting = dependencies.has(reason);

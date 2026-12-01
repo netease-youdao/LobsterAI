@@ -373,10 +373,17 @@ describe('immutable import snapshot worker', () => {
   });
   it('rejects insufficient disk space in the actual worker before creating a materialization', async () => {
     const f = fixture(), wrapped = path.join(f.directory, 'budget-worker.cjs');
-    fs.writeFileSync(wrapped, `require('fs').statfsSync=()=>({bavail:1,bsize:1});require(${JSON.stringify(workerPath)});`);
-    const limited = new RemoteImportSnapshots(f.store, wrapped);
-    await expect(limited.create(randomUUID(), f.identity(), () => true)).rejects.toThrow('REMOTE_IMPORT_BUDGET');
-    expect(fs.readdirSync(path.join(f.directory, 'remote-import-snapshots'))).toEqual([]);
+    const previousWorkerPath = process.env.TEST_REMOTE_IMPORT_WORKER_PATH;
+    process.env.TEST_REMOTE_IMPORT_WORKER_PATH = workerPath;
+    try {
+      fs.writeFileSync(wrapped, "require('fs').statfsSync=()=>({bavail:1,bsize:1});require(process.env.TEST_REMOTE_IMPORT_WORKER_PATH);");
+      const limited = new RemoteImportSnapshots(f.store, wrapped);
+      await expect(limited.create(randomUUID(), f.identity(), () => true)).rejects.toThrow('REMOTE_IMPORT_BUDGET');
+      expect(fs.readdirSync(path.join(f.directory, 'remote-import-snapshots'))).toEqual([]);
+    } finally {
+      if (previousWorkerPath === undefined) delete process.env.TEST_REMOTE_IMPORT_WORKER_PATH;
+      else process.env.TEST_REMOTE_IMPORT_WORKER_PATH = previousWorkerPath;
+    }
   });
   it('never collects package files when an import receipt is corrupt and its references are unknown', async () => {
     const f = fixture(), result = await f.snapshots.create(randomUUID(), f.identity(), () => true);

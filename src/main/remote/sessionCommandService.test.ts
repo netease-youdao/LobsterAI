@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import { EventEmitter } from 'events';
-import { mkdirSync, mkdtempSync, renameSync, rmSync } from 'fs';
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -18,6 +18,7 @@ import * as telemetry from './remoteTelemetry';
 import { assertRemoteExecutionPermit, currentRemoteExecution, DSH_REMOTE_BINDING_VERSION, markRemoteExecutionDispatched, SessionCommandService } from './sessionCommandService';
 
 const owner = { userId: '10001', scopeKey: 'personal' };
+const testWorkspaceDir = realpathSync(tmpdir());
 const databases: Database.Database[] = [];
 const approvalDirectories: string[] = [];
 const approvalArbiters: ApprovalDecisionService[] = [];
@@ -248,10 +249,10 @@ it('uses exact persisted approval claim evidence even though its run is already 
 });
 
 it('executes the persisted non-main Agent and workspace instead of the foreground selection', async () => {
-  const { service, entry } = fixture('report-agent', true, '/private/tmp');
+  const { service, entry } = fixture('report-agent', true, testWorkspaceDir);
   const start = vi.fn(async () => ({ success: true })); service.configure(start, vi.fn());
   await expect(service.execute(entry, () => true)).resolves.toEqual({ outcome: 'started' });
-  expect(start).toHaveBeenCalledWith({ prompt: 'hello', agentId: 'report-agent', cwd: '/private/tmp' });
+  expect(start).toHaveBeenCalledWith({ prompt: 'hello', agentId: 'report-agent', cwd: testWorkspaceDir });
 });
 it('detects a substituted workspace inode at the final command dispatch boundary', async () => {
   const root = mkdtempSync(join(tmpdir(), 'remote-cwd-switch-')); approvalDirectories.push(root);
@@ -269,12 +270,12 @@ it('detects a substituted workspace inode at the final command dispatch boundary
 });
 
 it('rejects a changed Agent before starting and rechecks after asynchronous startup preparation', async () => {
-  const first = fixture('report-agent', true, '/private/tmp');
+  const first = fixture('report-agent', true, testWorkspaceDir);
   const start = vi.fn(async () => ({ success: true })); first.service.configure(start, vi.fn());
   first.changeAgent();
   await expect(first.service.execute(first.entry, () => true)).rejects.toThrow('AGENT_VERSION_CONFLICT');
   expect(start).not.toHaveBeenCalled();
-  const next = fixture('report-agent', true, '/private/tmp');
+  const next = fixture('report-agent', true, testWorkspaceDir);
   let release!: () => void;
   const sideEffect = vi.fn();
   next.service.configure(async () => { await new Promise<void>(done => { release = done; }); assertRemoteExecutionPermit(); sideEffect(); return { success: true }; }, vi.fn());
@@ -285,7 +286,7 @@ it('rejects a changed Agent before starting and rechecks after asynchronous star
   expect(sideEffect).not.toHaveBeenCalled();
 });
 it('does not start a disabled Agent, while cancellation of its already running task remains allowed', async () => {
-  const { service, entry, disableAgent, runtime } = fixture('report-agent', true, '/private/tmp');
+  const { service, entry, disableAgent, runtime } = fixture('report-agent', true, testWorkspaceDir);
   disableAgent();
   await expect(service.execute(entry, () => true)).rejects.toThrow('AGENT_UNAVAILABLE');
   const cancel = { ...entry, command: { ...entry.command, type: 'cancel_run', request: { payload: { runId: entry.runId } } } };
@@ -294,7 +295,7 @@ it('does not start a disabled Agent, while cancellation of its already running t
 });
 
 it('consumes only the initial dispatch guards while preserving the task execution identity', async () => {
-  const { service, entry, changeAgent } = fixture('report-agent', true, '/private/tmp');
+  const { service, entry, changeAgent } = fixture('report-agent', true, testWorkspaceDir);
   let permitted = true;
   service.configure(async () => {
     markRemoteExecutionDispatched();
@@ -307,7 +308,7 @@ it('consumes only the initial dispatch guards while preserving the task executio
 });
 
 it('retains a definitive Agent rejection when the main handler returns an error response', async () => {
-  const { service, entry, changeAgent } = fixture('report-agent', true, '/private/tmp');
+  const { service, entry, changeAgent } = fixture('report-agent', true, testWorkspaceDir);
   service.configure(async () => {
     await Promise.resolve(); changeAgent();
     try { assertRemoteExecutionPermit(); return { success: true }; }

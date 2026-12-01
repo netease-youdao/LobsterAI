@@ -44,6 +44,7 @@ function setup() {
     runtime: { ready: async () => true, acquireWriteLease: async () => ({ assertCurrent: () => undefined, release: () => undefined }) },
     protection: {
       isEncryptionAvailable: () => encryption,
+      getSelectedStorageBackend: () => 'kwallet6',
       encryptString: text => { const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', key, iv); return Buffer.concat([iv, cipher.update(text, 'utf8'), cipher.final(), cipher.getAuthTag()]); },
       decryptString: data => { const decipher = createDecipheriv('aes-256-gcm', key, data.subarray(0, 12)); decipher.setAuthTag(data.subarray(-16)); return Buffer.concat([decipher.update(data.subarray(12, -16)), decipher.final()]).toString('utf8'); },
     },

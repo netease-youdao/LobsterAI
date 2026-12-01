@@ -177,11 +177,11 @@ function relativeDeliveryText(content: string): string {
     if (quoted) return '';
     const visible = !comment && !hiddenTags.length;
     let hasHiddenMarkup = false;
-    for (const token of line.matchAll(/<!--|-->|<\/?(think|thinking|pre|code|blockquote)\b[^>]*>/giu)) {
-      if (comment) { if (token[0] === '-->') comment = false; continue; }
+    for (const token of line.matchAll(/<!--|--!?>|<\/?(think|thinking|pre|code|blockquote)\b[^>]*>/giu)) {
+      if (comment) { if (token[0] === '-->' || token[0] === '--!>') comment = false; continue; }
       hasHiddenMarkup = true;
       if (token[0] === '<!--') { comment = true; continue; }
-      if (token[0] === '-->') continue;
+      if (token[0] === '-->' || token[0] === '--!>') continue;
       const name = token[1].toLowerCase();
       if (!token[0].startsWith('</')) hiddenTags.push(name);
       else if (hiddenTags.at(-1) === name) hiddenTags.pop();
@@ -235,10 +235,10 @@ function mediaDeliveries(content: string): string[] {
     if (/^(?: {4}|\t)/u.test(unquoted)) continue;
     const visible = !code && !hiddenTags.length && !comment;
     let hasHiddenMarkup = false, hasBlockquote = blockquoteDepth > 0;
-    for (const token of line.matchAll(/<!--|-->|`+|<\/?(think|thinking|pre|code|blockquote)\b[^>]*>/giu)) {
-      if (comment) { if (token[0] === '-->') comment = false; continue; }
+    for (const token of line.matchAll(/<!--|--!?>|`+|<\/?(think|thinking|pre|code|blockquote)\b[^>]*>/giu)) {
+      if (comment) { if (token[0] === '-->' || token[0] === '--!>') comment = false; continue; }
       if (token[0] === '<!--' && !code) { comment = true; hasHiddenMarkup = true; continue; }
-      if (token[0] === '-->') continue;
+      if (token[0] === '-->' || token[0] === '--!>') continue;
       if (token[0][0] === '`') {
         if (hiddenTags.length) continue;
         if (code === token[0]) code = undefined;
