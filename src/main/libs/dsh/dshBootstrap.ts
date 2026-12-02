@@ -1196,7 +1196,10 @@ export class DshBootstrap {
       ?? this.runtimeAdapter.resolveExistingDshSessionId(coworkSessionId);
     if (!dshSessionId) return;
     try {
-      void this.hostManager.getClient().renameSession(dshSessionId, trimmedTitle).catch((): void => undefined);
+      const client = this.hostManager.getClient();
+      const rename = () => client.renameSession(dshSessionId, trimmedTitle);
+      const request = this.externalSessionSync?.syncLocalTitle(coworkSessionId, dshSessionId, rename) ?? rename();
+      void request.catch((): void => undefined);
     } catch {
       // Best-effort title sync when client is transitioning.
     }

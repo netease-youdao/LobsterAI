@@ -14,6 +14,7 @@ import {
   ensureLocalDshSessionBindingsTable,
   LocalDshSessionBindingStore,
 } from '../dsh/localDshSessionBindingStore';
+import { SessionTitleGenerator } from '../sessionTitleGenerator';
 import { deriveExternalTurnTraceId, DshDurableEventType } from './dshExternalEventTranslator';
 import {
   DshExternalSessionSync,
@@ -498,6 +499,118 @@ describe('DshExternalSessionSync', () => {
     h.sync.handleTitleProjection('dsh-desk', 'Updated Live Title', { isBaseline: false });
     expect(h.sessions.get('cw-desk')!.title).toBe('Updated Live Title');
     expect(h.emitted.sessionsChanged).toContainEqual(['cw-desk']);
+  });
+
+  test.each([false, true])('preserves full manual rename across delayed echoes (newer external edit=%s)', async externalEdit => {
+    const h = createHarness();
+    const nativeId = 'native';
+    const original = '甲'.repeat(40);
+    const renamed = '乙'.repeat(40);
+    h.seedSession({ id: 'cw', claudeSessionId: 'dsh:native', title: original });
+    const receipt = Promise.withResolvers<{ seq: number }>();
+    h.coworkStore.updateSession('cw', { title: renamed });
+    const write = h.sync.syncLocalTitle('cw', nativeId, () => receipt.promise);
+    const project = (seq: number, title: string) => h.sync.handleTitleProjection(nativeId, title, { seq, isBaseline: false });
+    project(6, '甲'.repeat(26));
+    project(8, '乙'.repeat(26));
+    if (externalEdit) project(9, 'External rename');
+    expect(h.sessions.get('cw')?.title).toBe(renamed);
+    receipt.resolve({ seq: 8 });
+    await write;
+    project(6, '甲'.repeat(26));
+    project(8, '乙'.repeat(26));
+    expect(h.sessions.get('cw')?.title).toBe(externalEdit ? 'External rename' : renamed);
+    project(10, 'Next rename');
+    expect(h.sessions.get('cw')?.title).toBe('Next rename');
+    expect(h.bindingStore.getByDshSessionId(nativeId)?.syncedSeq).toBe(-1);
+    h.sync.dispose();
+  });
+
+  test.each([8, 9])('reconciles a deferred title at seq %i after a failed local rename', async seq => {
+    const h = createHarness();
+    h.seedSession({ id: 'cw', claudeSessionId: 'dsh:native', title: 'Original desktop title' });
+    await h.sync.syncLocalTitle('cw', 'native', async () => ({ seq: 8 }));
+    h.coworkStore.updateSession('cw', { title: 'Local edit' });
+    const receipt = Promise.withResolvers<{ seq: number }>();
+    const write = h.sync.syncLocalTitle('cw', 'native', () => receipt.promise);
+    h.sync.handleTitleProjection('native', 'Native title', { seq, isBaseline: false });
+    expect(h.sessions.get('cw')?.title).toBe('Local edit');
+    receipt.reject(new Error('rename rejected'));
+    await expect(write).rejects.toThrow('rename rejected');
+    expect(h.sessions.get('cw')?.title).toBe(seq > 8 ? 'Native title' : 'Local edit');
+    h.sync.dispose();
+  });
+
+  test('serializes rapid local renames and releases the title queue after an RPC failure', async () => {
+    const h = createHarness();
+    h.seedSession({ id: 'cw', claudeSessionId: 'dsh:native', title: 'Latest desktop title' });
+    const receipt = Promise.withResolvers<{ seq: number }>();
+    const first = h.sync.syncLocalTitle('cw', 'native', () => receipt.promise);
+    const rename = vi.fn(async () => ({ seq: 5 }));
+    const second = h.sync.syncLocalTitle('cw', 'native', rename);
+    await flushMicrotasks();
+    expect(rename).not.toHaveBeenCalled();
+    receipt.reject(new Error('offline'));
+    await expect(first).rejects.toThrow('offline');
+    await second;
+    expect(rename).toHaveBeenCalledOnce();
+    await expect(h.sync.syncLocalTitle('cw', 'native', async () => { throw new Error('offline'); })).rejects.toThrow();
+    h.sync.handleTitleProjection('native', 'Remote rename', { isBaseline: false, seq: 6 });
+    expect(h.sessions.get('cw')?.title).toBe('Remote rename');
+    h.sync.dispose();
+  });
+
+  test('a native title echo preserves the full desktop title and its pending generated replacement', async () => {
+    const h = createHarness();
+    const expectedTitle = '测'.repeat(40);
+    h.seedSession({ id: 'cw', claudeSessionId: 'dsh:native', title: expectedTitle });
+    const response = Promise.withResolvers<Response>();
+    const generator = new SessionTitleGenerator({
+      getAuth: () => ({ sessionKey: 'owner', accessToken: 'token', headers: {} }),
+      getBaseUrl: () => 'https://example.test',
+      fetch: () => response.promise,
+      getSession: id => h.sessions.get(id) ?? null,
+      setTitle: (id, title) => h.coworkStore.updateSession(id, { title }),
+    });
+    const pending = generator.generate({ sessionId: 'cw', text: expectedTitle, expectedTitle });
+    h.sync.handleTitleProjection('native', '测'.repeat(26), { isBaseline: false });
+    expect(h.sessions.get('cw')?.title).toBe(expectedTitle);
+    expect(h.emitted.sessionsChanged).toHaveLength(0);
+    response.resolve(Response.json({ code: 0, data: { title: '生成的标题' } }));
+    await expect(pending).resolves.toBe('生成的标题');
+    expect(h.sessions.get('cw')?.title).toBe('生成的标题');
+    h.sync.dispose();
+  });
+
+  test.each([CoworkSessionSource.Im, CoworkSessionSource.Scheduled, CoworkSessionSource.DshExternal])(
+    'applies native title changes on %s sessions even when they match a shortened desktop title',
+    source => {
+      const h = createHarness();
+      h.seedSession({ id: 'cw', claudeSessionId: 'dsh:native', title: '测'.repeat(40), source });
+      h.sync.handleTitleProjection('native', '测'.repeat(26), { isBaseline: false });
+      expect(h.sessions.get('cw')?.title).toBe('测'.repeat(26));
+      h.sync.dispose();
+    },
+  );
+
+  test.each([false, true])('keeps the full desktop title when replaying native titles (running=%s)', async running => {
+    const h = createHarness();
+    const expectedTitle = '😀'.repeat(25);
+    h.seedSession({ id: 'cw', claudeSessionId: 'dsh:native', title: expectedTitle });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'cw', dshSessionId: 'native', syncedSeq: 0 });
+    const client = new FakeDshClient();
+    const records = ['old title', '😀'.repeat(20)].map((title, i) => ({
+      event: { seq: i + 1, type: DshDurableEventType.SessionTitle, data: { title } },
+    }));
+    client.getSessionEvents.mockResolvedValue({ records, hasMore: false });
+    client.followSession.mockImplementation(async function* () { yield { type: 'snapshot', records }; });
+    client.listSessions.mockResolvedValue({ items: [{ sessionId: 'native', cwd: '/work', blank: false, running }] });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await vi.waitFor(() => expect(h.bindingStore.getByDshSessionId('native')?.syncedSeq).toBe(2));
+    expect(h.sessions.get('cw')?.title).toBe(expectedTitle);
+    h.sync.handleTitleProjection('native', '😀'.repeat(19), { isBaseline: false });
+    expect(h.sessions.get('cw')?.title).toBe('😀'.repeat(19));
+    h.sync.dispose();
   });
 
   test('aborts passive follow cleanly on local takeover or session deletion', async () => {
