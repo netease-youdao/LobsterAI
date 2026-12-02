@@ -10,6 +10,7 @@ import type { RemoteStore } from './remoteStore';
 
 export interface QuestionRegistration {
   requestId: string; sessionId: string; kind: 'legacy' | 'native'; createdAt: number; expiresAt: number; questions: RemoteQuestionItem[];
+  title?: string;
   operation?: { rootRequestId: string; nativeId: string; eventId: string; callId: string };
   /** True when the underlying runtime waits indefinitely and `expiresAt` only bounds remote mobile answers. */
   remoteOnlyExpiry?: boolean;
@@ -75,8 +76,19 @@ export class RemoteQuestionService {
   register(input: QuestionRegistration): LocalQuestionState | null {
     const questions = parseRemoteQuestionItems(input.questions), binding = this.getBinding(input.sessionId);
     if (!questions || !binding || !Number.isFinite(input.expiresAt) || input.expiresAt <= Date.now()) return null;
+    const customTitle = typeof input.title === 'string' ? input.title.trim() : '';
+    const title = customTitle && new TextEncoder().encode(customTitle).length <= 512
+      ? customTitle
+      : t('questionNotificationTitle');
     const id = payloadHash({ requestId: input.requestId, sessionId: input.sessionId, runId: binding.runId });
-    const operationDigest = payloadHash({ kind: input.kind, questions, binding, expiresAt: input.expiresAt, ...(input.operation && { operation: input.operation }) });
+    const operationDigest = payloadHash({
+      kind: input.kind,
+      ...(customTitle ? { title } : {}),
+      questions,
+      binding,
+      expiresAt: input.expiresAt,
+      ...(input.operation && { operation: input.operation }),
+    });
     let previous: Entry | null = null;
     try { previous = this.read<Entry>(this.key(id)); }
     catch { this.volatileOnly = true; }
@@ -92,7 +104,7 @@ export class RemoteQuestionService {
       return previous.state;
     }
     const state: LocalQuestionState = { requestId: input.requestId, sessionId: input.sessionId, questionId: id, runId: binding.runId,
-      questionVersion: '1', operationDigest, title: t('questionNotificationTitle'), status: RemoteQuestionStatus.Pending, expiresAt: new Date(input.expiresAt).toISOString(),
+      questionVersion: '1', operationDigest, title, status: RemoteQuestionStatus.Pending, expiresAt: new Date(input.expiresAt).toISOString(),
       remoteAllowed: binding.owner !== null, requiresLocalAction: binding.owner === null, allowCancel: true, questions,
       resolution: { phase: 'idle', source: null, answeredAt: null, answers: null } };
     this.transaction(() => {
