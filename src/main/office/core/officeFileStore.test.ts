@@ -72,6 +72,21 @@ describe.each(Object.entries(KITS))('%s file store', (_name, kit) => {
   });
   afterEach(async () => { await fs.rm(directory, { recursive: true, force: true }); });
 
+  test('owner handles and pending file opens expire on account transition', async () => {
+    let epoch = 0;
+    store = new OfficeFileStore(kit.format, drafts(), () => {
+      const captured = epoch;
+      return { assertAllowed() { if (captured !== epoch) throw new Error('Account changed'); } };
+    });
+    opened = unwrap(await store.open(1, filePath));
+    const stale = store.open(1, filePath);
+    epoch++;
+    expect((await stale).success).toBe(false);
+    expect((await store.read(1, opened.sessionId)).success).toBe(false);
+    expect((await store.save(1, write(await kit.variant('换账号'), 1))).success).toBe(false);
+    expect(unwrap(await store.open(1, filePath)).sessionId).not.toBe(opened.sessionId);
+  });
+
   test('opening leaves the file alone; canonical aliases share an owner handle', async () => {
     const before = await fs.readFile(filePath);
     expect(opened.version).toBe(hash(before));

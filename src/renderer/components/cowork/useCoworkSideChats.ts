@@ -20,7 +20,7 @@ import {
   CoworkPromptPayloadFailureCode,
   prepareCoworkPromptPayload,
 } from '../../services/coworkPromptPayload';
-import { coworkSideChatService } from '../../services/coworkSideChat';
+import { captureSideChatAccount, coworkSideChatService } from '../../services/coworkSideChat';
 import { i18nService } from '../../services/i18n';
 import type { AppDispatch, RootState } from '../../store';
 import {
@@ -370,6 +370,7 @@ export function useCoworkSideChats({
       return;
     }
 
+    const currentAccount = captureSideChatAccount();
     const prepared = await prepareCoworkPromptPayload({
       basePrompt: cleaned,
       attachments: activeAttachments,
@@ -380,6 +381,7 @@ export function useCoworkSideChats({
       folderLabel: i18nService.t('inputFolderLabel'),
     });
 
+    if (!currentAccount()) return;
     if (!prepared.success) {
       const { failure } = prepared;
       if (failure.code === CoworkPromptPayloadFailureCode.ImageTooLarge) {

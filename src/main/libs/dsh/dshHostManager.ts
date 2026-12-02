@@ -175,6 +175,7 @@ export interface DshHostAgentSpec {
 }
 
 export interface DshSubagentAgentBinding {
+  remoteRequestId?: string;
   childSessionId: string;
   parentDshSessionId: string;
   rootCoworkSessionId: string;
@@ -186,6 +187,7 @@ export interface DshSubagentAgentBinding {
 export type DshBridgeSubagentBindingRequest =
   | {
     action: 'set';
+    remoteRequestId?: string;
     childSessionId: string;
     parentDshSessionId: string;
     rootCoworkSessionId: string;
@@ -201,6 +203,9 @@ export type DshBridgeSubagentBindingHandler = (
 ) => Promise<void> | void;
 
 export interface DshHostSessionContext {
+  imSessionTitle?: { channelTitle: string; desktopTitle: string };
+  remoteAllowedAgentIds?: readonly string[] | null;
+  remoteRequestId?: string | null;
   sessionId: string;
   userQuestionsDisabled?: boolean;
   sideChat?: boolean;
@@ -226,6 +231,7 @@ export interface DshHostSessionContext {
 }
 
 export interface DshBridgeToolExecuteRequest {
+  remoteRequestId?: string;
   signal?: AbortSignal;
   toolName: string;
   args: Record<string, unknown>;
@@ -245,6 +251,8 @@ interface DshBridgeTool {
 }
 
 export interface DshBridgeApprovalEvaluateRequest {
+  pwshArgumentsAttested?: boolean;
+  remoteRequestId?: string;
   toolName: string;
   args: unknown;
   callId?: string;
@@ -255,7 +263,24 @@ export interface DshBridgeApprovalEvaluateRequest {
   permissionPreset?: DshPermissionPreset;
 }
 
+function parseWorkspaceDeletion(value: unknown): DshApprovalCallContext['workspaceDeletion'] {
+  if (!value || typeof value !== 'object') return;
+  const { targets, recursive, fingerprint } = value as Record<string, unknown>;
+  if (Array.isArray(targets) && targets.length > 0 && targets.length <= 32
+    && targets.every(target => typeof target === 'string') && typeof recursive === 'boolean'
+    && typeof fingerprint === 'string' && /^[a-f0-9]{64}$/u.test(fingerprint)) {
+    return { targets, recursive, fingerprint };
+  }
+}
+
 export interface DshApprovalCallContext {
+  pwshArgumentsAttested?: boolean;
+  bashArgumentsAttested?: boolean;
+  fsArgumentsAttested?: boolean;
+  workspaceDeletion?: { targets: string[]; recursive: boolean; fingerprint: string };
+  effectiveWorkdir?: string;
+  nativeSessionId?: string;
+  coworkSessionId?: string;
   toolName: string;
   args: Record<string, unknown>;
   permissionPreset?: DshPermissionPreset;
@@ -750,6 +775,12 @@ export class DshHostManager extends EventEmitter {
     this.channelEventHandler = handler;
   }
 
+  private remoteToolGuard?: (sessionId: string, requestId: string, agentId: string, nativeId?: string) => void;
+
+  setRemoteToolGuard(guard: (sessionId: string, requestId: string, agentId: string, nativeId?: string) => void): void {
+    this.remoteToolGuard = guard;
+  }
+
   setSubagentBindingHandler(handler: DshBridgeSubagentBindingHandler | null): void {
     this.subagentBindingHandler = handler;
   }
@@ -816,6 +847,20 @@ export class DshHostManager extends EventEmitter {
       this.setPhase(DshHostPhase.Stopped);
     })().finally(() => { this.stopPromise = null; });
     return this.stopPromise;
+  }
+
+  /** Account transitions rebuild these values from the new account after the host stops. */
+  clearAccountReplayState(): void {
+    this.lastProvidersPayload = null;
+    this.lastMcpServers = null;
+    this.lastSkillsPolicy = null;
+    this.lastMemoryPolicy = null;
+    this.lastWebAccessPolicy = null;
+    this.lastHostTools = null;
+    this.lastAgentSync = null;
+    this.lastSubagentBindings.clear();
+    this.lastSessionPermissionPresets.clear();
+    this.approvalCallContexts.clear();
   }
 
   // ── Live Host Sync Operations ──────────────────────────────────────────────
@@ -1035,26 +1080,28 @@ export class DshHostManager extends EventEmitter {
   async setPermissionPreset(
     preset: DshPermissionPreset,
     sessionId?: string,
+    checkAccess?: () => void,
   ): Promise<Record<string, unknown>> {
+    checkAccess?.();
     if (sessionId) {
       this.lastSessionPermissionPresets.set(sessionId, preset);
     } else {
       this.lastPermissionPreset = preset;
     }
-    if (!this.isReady()) return { deferred: true, preset };
+    if (!this.isReady() && !this.hasLiveHost()) return { deferred: true, preset };
     return this.getClient().callOps(DshOpsAction.SetPermissionPreset, {
       preset,
       ...(sessionId ? { sessionId } : {}),
-    });
+    }, AbortSignal.timeout(5000), checkAccess);
   }
 
   consumeApprovalCallContext(callId: string): DshApprovalCallContext | null {
     if (!callId) return null;
     const entry = this.approvalCallContexts.get(callId) ?? null;
-    if (entry) {
-      this.approvalCallContexts.delete(callId);
-    }
-    return entry;
+    // Keep the bounded call context readable across multi-stage approvals for
+    // the same tool invocation (e.g. tools/pre-execute guard followed by a
+    // tool-internal sandbox escalation waterfall on the same callId).
+    return entry ? structuredClone(entry) : null;
   }
 
   private recordApprovalCallContext(callId: string, context: DshApprovalCallContext): void {
@@ -1522,6 +1569,10 @@ export class DshHostManager extends EventEmitter {
 
     const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
     try {
+      if (typeof body.remoteRequestId === 'string' && (pathname === '/dsh-bridge/tool-execute' || pathname === '/dsh-bridge/approval-evaluate')) {
+        if (!this.remoteToolGuard || !body.coworkSessionId || !body.agentId) throw new Error('Remote tool authorization unavailable');
+        this.remoteToolGuard(String(body.coworkSessionId), body.remoteRequestId, String(body.agentId), typeof body.sessionId === 'string' ? body.sessionId : undefined);
+      }
       if (pathname === '/dsh-bridge/tool-execute') {
         if (typeof body?.toolName !== 'string' || !body.toolName.trim()) {
           res.writeHead(400, { 'content-type': 'application/json' });
@@ -1529,6 +1580,7 @@ export class DshHostManager extends EventEmitter {
           return;
         }
         const request: DshBridgeToolExecuteRequest = {
+          remoteRequestId: typeof body.remoteRequestId === 'string' ? body.remoteRequestId : undefined,
           toolName: body.toolName,
           args: (body.args && typeof body.args === 'object' ? body.args : {}) as Record<string, unknown>,
           callId: typeof body.callId === 'string' ? body.callId : undefined,
@@ -1578,8 +1630,28 @@ export class DshHostManager extends EventEmitter {
           || rawPreset === DshPermissionPreset.FullAccess
             ? rawPreset
             : undefined;
+        // Children inherit the boundary from the original registered root.
+        let policySession = typeof body.sessionId === 'string' ? body.sessionId : undefined;
+        for (let depth = 0; policySession && depth < 2; depth++) {
+          const parent = this.lastSubagentBindings.get(policySession)?.parentDshSessionId;
+          if (!parent) break;
+          policySession = parent;
+        }
+        const desired = policySession ? this.lastSessionPermissionPresets.get(policySession) : undefined;
+        if (desired && desired !== permissionPreset) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ kind: 'deny', reason: 'Session permission update is pending.' }));
+          return;
+        }
         if (callId) {
           this.recordApprovalCallContext(callId, {
+            pwshArgumentsAttested: body.pwshArgumentsAttested === true,
+            bashArgumentsAttested: body.bashArgumentsAttested === true,
+            fsArgumentsAttested: body.fsArgumentsAttested === true,
+            workspaceDeletion: parseWorkspaceDeletion(body.workspaceDeletion),
+            effectiveWorkdir: typeof body.effectiveWorkdir === 'string' ? body.effectiveWorkdir : undefined,
+            nativeSessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+            coworkSessionId: typeof body.coworkSessionId === 'string' ? body.coworkSessionId : undefined,
             toolName,
             args: (body.args && typeof body.args === 'object' && !Array.isArray(body.args)
               ? body.args
@@ -1594,6 +1666,8 @@ export class DshHostManager extends EventEmitter {
           return;
         }
         const decision = await this.approvalEvaluator({
+          pwshArgumentsAttested: body.pwshArgumentsAttested === true,
+          remoteRequestId: typeof body.remoteRequestId === 'string' ? body.remoteRequestId : undefined,
           toolName,
           args: body.args,
           callId,
@@ -1638,21 +1712,18 @@ export class DshHostManager extends EventEmitter {
           res.end(JSON.stringify({ error: 'parentDshSessionId, rootCoworkSessionId, and targetAgentId are required' }));
           return;
         }
+        const remoteRequestId = typeof body.remoteRequestId === 'string' && body.remoteRequestId || undefined;
+        if (remoteRequestId && !this.subagentBindingHandler) throw new Error('Remote delegation guard unavailable');
         const binding: DshSubagentAgentBinding = {
+          remoteRequestId,
           childSessionId,
           parentDshSessionId,
           rootCoworkSessionId,
           targetAgentId,
           createdAt: Date.now(),
         };
+        await this.subagentBindingHandler?.({ action: 'set', ...binding });
         this.lastSubagentBindings.set(childSessionId, binding);
-        await this.subagentBindingHandler?.({
-          action: 'set',
-          childSessionId,
-          parentDshSessionId,
-          rootCoworkSessionId,
-          targetAgentId,
-        });
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));
         return;

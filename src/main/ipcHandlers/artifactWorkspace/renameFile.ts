@@ -25,6 +25,7 @@ export function sanitizeRenamedBaseName(rawBaseName: string, originalExtension: 
 export async function renameLocalFileInPlace(
   filePath: string,
   newBaseName: string,
+  assertAllowed?: () => void,
 ): Promise<RenameArtifactFileResponse> {
   const sourcePath = filePath.trim();
   if (!sourcePath || !path.isAbsolute(sourcePath)) {
@@ -72,6 +73,7 @@ export async function renameLocalFileInPlace(
   }
 
   try {
+    assertAllowed?.();
     await fs.rename(sourcePath, nextFilePath);
     return { success: true, filePath: nextFilePath, fileName: nextFileName };
   } catch (error) {

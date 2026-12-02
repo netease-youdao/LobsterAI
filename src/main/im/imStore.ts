@@ -10,6 +10,7 @@ import Database from 'better-sqlite3';
 import { RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
 import { PlatformRegistry } from '../../shared/platform';
 import { t } from '../i18n';
+import type { AutomationSessionFilter } from '../remote/remotePublicationOrigins';
 import { type FeishuGroupSessionRoute, findLegacyFeishuGroupSession } from './feishuGroupSessionMapping';
 import { type DirectSessionRoute, findLegacyDirectSession } from './legacyDirectSessionMapping';
 import { canReuseQQGroupSession, findQQGroupSession, hasConflictingQQGroupPeer, resolveQQGroupPeer } from './qqGroupSessionMapping';
@@ -72,6 +73,7 @@ import {
   WeixinOpenClawConfig,
 } from './types';
 import { activeWecomBotId } from './wecomConnections';
+import { findWeixinQuotedFiles } from './weixinFileReferences';
 
 const IM_MIGRATION_TELEGRAM_DISCORD_ALLOWLIST_KEY = 'migration:telegram_discord_allowlist_v1';
 
@@ -1847,6 +1849,10 @@ export class IMStore {
     );
   }
 
+  getWeixinQuotedFiles(sessionId: string, keys: string[]) {
+    return findWeixinQuotedFiles(this.db, sessionId, keys);
+  }
+
   getConversationReplyRoute(
     platform: Platform,
     conversationId: string,
@@ -1923,10 +1929,11 @@ export class IMStore {
   /** Ordinary groups share a Cowork task across accounts bound to the same agent. */
   findSharedGroupMapping(
     platform: Platform, groupId: string, chatId: string, agentId: string, groupTitle: string, botPlatform?: Platform,
+    access?: AutomationSessionFilter,
   ): IMSessionMapping | null {
     let accountOnly: Platform | null = null;
     if (platform === RetainedImPlatform.QQ && botPlatform) {
-      const linked = findQQGroupSession(this.db, botPlatform, groupId, agentId);
+      const linked = findQQGroupSession(this.db, botPlatform, groupId, agentId, access);
       if (linked) return mapSessionMappingRow(linked);
       if (hasConflictingQQGroupPeer(this.db, botPlatform, groupId)) accountOnly = botPlatform;
     }
@@ -1938,6 +1945,7 @@ export class IMStore {
       WHERE m.agent_id = @agentId AND COALESCE(NULLIF(s.agent_id, ''), 'main') = m.agent_id
         AND (m.platform = @platform OR m.platform GLOB @instances)
         AND (@accountOnly IS NULL OR m.platform = @accountOnly)
+        ${access ? `AND (m.platform = ? OR ${access.sql})` : ''}
         AND (m.im_conversation_id = @groupId
           OR (m.openclaw_session_key IS NOT NULL AND m.im_conversation_id = lower(@groupId))
           OR (m.openclaw_session_key IS NULL AND m.im_conversation_id = @chatId AND s.title = @groupTitle
@@ -1947,7 +1955,8 @@ export class IMStore {
                 OR json_extract(c.value, '$.sharedMemoryAcrossConversations') = 1))))
       ORDER BY (m.openclaw_session_key IS NOT NULL) DESC, (m.im_conversation_id = @groupId) DESC,
         m.last_active_at DESC, m.rowid DESC LIMIT 1
-    `).get({ platform, instances: `${platform}:*`, groupId, chatId, agentId, groupTitle, accountOnly }) as SessionMappingRow | undefined;
+    `).get({ platform, instances: `${platform}:*`, groupId, chatId, agentId, groupTitle, accountOnly },
+      ...(access ? [botPlatform ?? null, ...access.parameters] : [])) as SessionMappingRow | undefined;
     return row ? mapSessionMappingRow(row) : null;
   }
 

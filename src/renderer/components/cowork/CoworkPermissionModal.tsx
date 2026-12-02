@@ -12,6 +12,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { ASK_USER_QUESTION_TOOL_NAME } from '../../../shared/cowork/constants';
 import {
   DshApprovalPermissionAction,
+  isDshApprovalRequestId,
 } from '../../../shared/dshEngine/hostConstants';
 import { DSH_PERMISSION_PRESET_CHANGED_EVENT } from '../../services/dshHost';
 import { i18nService } from '../../services/i18n';
@@ -21,6 +22,7 @@ import {
   type ApprovalDangerLevel,
   buildPermissionModalPresentation,
   buildSwitchFullAccessAction,
+  confirmFullAccessPreset,
   detectDangerFromCommand,
 } from './permissionModalPresentation';
 import { stripQuestionRecommendation } from './questionOptionLabel';
@@ -55,7 +57,7 @@ const NEGATIVE_CONFIRM_PATTERNS = [
 
 interface CoworkPermissionModalProps {
   permission: CoworkPermissionRequest;
-  onRespond: (result: CoworkPermissionResult) => void;
+  onRespond: (result: CoworkPermissionResult) => void | boolean | Promise<boolean>;
   onMinimize?: () => void;
   /** Keep the modal mounted (so in-progress answers survive) but visually hidden while minimized. */
   hidden?: boolean;
@@ -177,6 +179,29 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
   hidden = false,
 }) => {
   const toolInput = useMemo(() => permission.toolInput ?? {}, [permission.toolInput]);
+  // For native DSH approvals, `expiresAt` only bounds remote mobile submission;
+  // desktop stays actionable until the user decides or cancels the turn.
+  const expiresAt = isDshApprovalRequestId(permission.requestId) ? null : permission.approval?.expiresAt;
+  const [deadlineReached, setDeadlineReached] = useState(
+    () => Boolean(expiresAt && Date.parse(expiresAt) <= Date.now()),
+  );
+  useEffect(() => {
+    if (!expiresAt) { setDeadlineReached(false); return; }
+    const remaining = Date.parse(expiresAt) - Date.now();
+    setDeadlineReached(remaining <= 0);
+    if (remaining <= 0 || !Number.isFinite(remaining)) return;
+    const timer = window.setTimeout(() => setDeadlineReached(true), Math.min(remaining, 2_147_483_647));
+    return () => window.clearTimeout(timer);
+  }, [expiresAt, permission.requestId]);
+  const phase = permission.approval?.resolution.phase;
+  const decisionDisabled = Boolean(permission.submissionState || deadlineReached
+    || permission.approval && (permission.approval.status !== 'pending' || phase !== 'idle'));
+  const phaseMessage = phase === 'unknown' || permission.submissionState === 'unknown'
+    ? i18nService.t('coworkApprovalUnknown')
+    : phase === 'submitting' || permission.submissionState === 'submitting'
+      ? i18nService.t('coworkApprovalSubmitting')
+      : deadlineReached ? i18nService.t('coworkApprovalExpired') : permission.submissionError;
+
 
   const questions = useMemo<QuestionItem[]>(() => {
     if (permission.toolName !== ASK_USER_QUESTION_TOOL_NAME) return [];
@@ -382,16 +407,21 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
   const denyButtonLabel = isQuestionTool && !isConfirmMode
     ? i18nService.t('coworkDenyRequest')
     : i18nService.t('coworkDeny');
+  const allowedDecisions = toolInput && typeof toolInput === 'object'
+    ? (toolInput as Record<string, unknown>).allowedDecisions : null;
+  const allowsOnlyPersistent = Array.isArray(allowedDecisions)
+    && !allowedDecisions.includes('allow-once') && allowedDecisions.includes('allow-always');
   const approveButtonLabel = isQuestionTool && !isConfirmMode
     ? i18nService.t('coworkConfirmSelection')
-    : i18nService.t('coworkApprovalAllowOnce');
+    : i18nService.t(allowsOnlyPersistent ? 'coworkApproveAlways' : 'coworkApprovalAllowOnce');
 
   const handleConfirmModeSelect = (optionLabel: string) => {
-    if (!isConfirmMode) return;
+    if (!isConfirmMode || decisionDisabled) return;
     onRespond(buildQuestionAnswerResult(questions[0].question, optionLabel));
   };
 
   const handleApprove = () => {
+    if (decisionDisabled) return;
     if (isConfirmMode) {
       handleConfirmModeSelect(confirmModeButtons?.primary.label ?? questions[0].options[0].label);
       return;
@@ -416,6 +446,7 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
   };
 
   const handleAllowForSession = () => {
+    if (decisionDisabled) return;
     onRespond({
       behavior: 'allow',
       updatedInput: toolInput && typeof toolInput === 'object' ? toolInput : {},
@@ -428,17 +459,15 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
     });
   };
 
-  const handleSwitchFullAccess = () => {
-    const { eventDetail, response } = buildSwitchFullAccessAction(permission.sessionId, toolInput);
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent(DSH_PERMISSION_PRESET_CHANGED_EVENT, {
-        detail: eventDetail,
-      }));
-    }
-    onRespond(response);
+  const handleSwitchFullAccess = async () => {
+    if (decisionDisabled) return;
+    const action = buildSwitchFullAccessAction(permission.sessionId, toolInput);
+    const detail = await confirmFullAccessPreset(action, onRespond, id => window.electron.dshHost.getPermissionPreset(id));
+    if (detail) window.dispatchEvent(new CustomEvent(DSH_PERMISSION_PRESET_CHANGED_EVENT, { detail }));
   };
 
   const handleDeny = () => {
+    if (decisionDisabled) return;
     onRespond({
       behavior: 'deny',
       message: 'Permission denied',
@@ -451,7 +480,7 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
         {/* Header */}
         <div className="flex items-center gap-3 px-6 py-4 border-b border-border">
           <div
-            className={`p-2 rounded-full ${
+            className={`shrink-0 p-2 rounded-full ${
               isQuestionTool && !isConfirmMode
                 ? 'bg-blue-100 dark:bg-blue-900/30'
                 : dangerLevel === 'destructive'
@@ -492,7 +521,7 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
                   : approvalPresentation.summary}
             </p>
           </div>
-          {onMinimize && (
+          {isQuestionTool && onMinimize && (
             <button
               type="button"
               onClick={onMinimize}
@@ -503,15 +532,18 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
               <MinusIcon className="h-5 w-5" />
             </button>
           )}
-          <button
-            type="button"
-            onClick={handleDeny}
-            className="p-2 rounded-lg hover:bg-surface-raised text-secondary transition-colors"
-            aria-label={i18nService.t('coworkPermissionCancel')}
-            title={i18nService.t('coworkPermissionCancel')}
-          >
-            <XMarkIcon className="h-5 w-5" />
-          </button>
+          {isQuestionTool && (
+            <button
+              type="button"
+              onClick={handleDeny}
+              disabled={decisionDisabled}
+              className="p-2 rounded-lg hover:bg-surface-raised text-secondary transition-colors"
+              aria-label={i18nService.t('coworkPermissionCancel')}
+              title={i18nService.t('coworkPermissionCancel')}
+            >
+              <XMarkIcon className="h-5 w-5" />
+            </button>
+          )}
         </div>
 
         {/* Content */}
@@ -719,6 +751,7 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
                 <div className="pt-1">
                   <button
                     type="button"
+                    disabled={decisionDisabled}
                     onClick={() => setConfirmFullAccessOpen(true)}
                     className="inline-flex items-center gap-1.5 text-xs text-secondary hover:text-primary transition-colors"
                   >
@@ -805,13 +838,29 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
           );
         })()}
 
+        {phaseMessage && (
+          <p role="status" aria-live="polite" className="mx-6 my-3 text-sm text-secondary">
+            {phaseMessage}
+          </p>
+        )}
+
         {/* Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-t border-border">
-          <div className="min-w-0">
+        <div className="flex flex-wrap items-center gap-3 px-6 py-4 border-t border-border">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {!isQuestionTool && onMinimize && (
+              <button
+                type="button"
+                onClick={onMinimize}
+                className="-ml-2 rounded-lg px-2 py-2 text-sm font-medium text-secondary transition-colors hover:bg-surface-raised hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+              >
+                {i18nService.t('coworkPermissionMinimize')}
+              </button>
+            )}
             {!isQuestionTool && approvalPresentation.canAllowForSession && (
               <button
                 type="button"
                 onClick={handleAllowForSession}
+                disabled={decisionDisabled}
                 title={approvalPresentation.allowSessionHint}
                 className="px-3 py-2 text-xs font-medium rounded-lg border border-border text-foreground hover:bg-surface-raised transition-colors"
               >
@@ -819,9 +868,10 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
               </button>
             )}
           </div>
-          <div className="flex shrink-0 items-center gap-3">
+          <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-3">
             <button
               type="button"
+              disabled={decisionDisabled}
               onClick={isConfirmMode && confirmModeButtons ? () => handleConfirmModeSelect(confirmModeButtons.secondary.label) : handleDeny}
               className="px-4 py-2 text-sm font-medium rounded-lg text-secondary hover:bg-surface-raised transition-colors"
             >
@@ -830,7 +880,7 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
             <button
               type="button"
               onClick={handleApprove}
-              disabled={!isComplete}
+              disabled={!isComplete || decisionDisabled}
               className="px-4 py-2 text-sm font-medium rounded-lg bg-action hover:bg-action-hover text-action-foreground transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {isConfirmMode && confirmModeButtons ? stripQuestionRecommendation(confirmModeButtons.primary.label) : approveButtonLabel}
@@ -839,11 +889,11 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
         </div>
       </div>
       <FullAccessConfirmDialog
-        isOpen={confirmFullAccessOpen && !hidden}
+        isOpen={confirmFullAccessOpen && !hidden && !decisionDisabled}
         onCancel={() => setConfirmFullAccessOpen(false)}
         onConfirm={() => {
           setConfirmFullAccessOpen(false);
-          handleSwitchFullAccess();
+          void handleSwitchFullAccess();
         }}
       />
     </div>

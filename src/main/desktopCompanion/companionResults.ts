@@ -206,6 +206,16 @@ export class CompanionResultsController {
     win.setBounds(bounds);
   }
 
+  resetForAccountChange(): void {
+    this.visible = false;
+    this.pinned = false;
+    this.moved = false;
+    this.records = [];
+    this.save();
+    this.window?.destroy();
+    this.window = null;
+  }
+
   dispose(): void {
     this.disposing = true;
     for (const channel of Object.values(CompanionResultIpc)) ipcMain.removeHandler(channel);

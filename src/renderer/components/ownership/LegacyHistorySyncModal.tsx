@@ -1,0 +1,490 @@
+import {
+  BuildingOffice2Icon,
+  CheckCircleIcon,
+  CloudArrowUpIcon,
+  ExclamationTriangleIcon,
+} from '@heroicons/react/24/outline';
+import { AgentId } from '@shared/agent';
+import {
+  OwnershipBatchScope,
+  OwnershipBatchStatus,
+  OwnershipErrorCode,
+} from '@shared/ownership/constants';
+import React, { useEffect, useRef, useSyncExternalStore } from 'react';
+
+import { authService } from '../../services/auth';
+import { i18nService } from '../../services/i18n';
+import {
+  LegacyBatchModalMode,
+  ownershipBatchService,
+} from '../../services/ownershipBatch';
+import Modal from '../common/Modal';
+
+const t = (key: string) => i18nService.t(key);
+
+const formatCount = (key: string, values: Record<string, string | number>): string => {
+  let text = t(key);
+  for (const [name, value] of Object.entries(values)) {
+    text = text.replace(`{${name}}`, String(value));
+  }
+  return text;
+};
+
+const formatDate = (timestamp: number): string => {
+  if (!timestamp) return '';
+  try {
+    return new Date(timestamp).toLocaleDateString();
+  } catch {
+    return '';
+  }
+};
+
+const LegacyHistorySyncModal: React.FC = () => {
+  const panel = useSyncExternalStore(
+    ownershipBatchService.subscribePanel,
+    ownershipBatchService.getPanelSnapshot,
+    ownershipBatchService.getPanelSnapshot,
+  );
+  const dialog = useRef<HTMLDivElement>(null);
+  const focusReturn = useRef<HTMLElement | null>(null);
+  const open = panel !== null;
+
+  useEffect(() => {
+    if (!open) return;
+    focusReturn.current = document.activeElement as HTMLElement | null;
+    const frame = requestAnimationFrame(() => dialog.current?.focus());
+    return () => {
+      cancelAnimationFrame(frame);
+      if (focusReturn.current?.isConnected) focusReturn.current.focus();
+    };
+  }, [open]);
+
+  if (!panel) return null;
+
+  const preview = panel.preview;
+  const result = panel.result;
+  const progress = panel.progress;
+  const reason = panel.error || (preview && !preview.eligible ? preview.reason : undefined);
+  const authRequired = reason === OwnershipErrorCode.AuthRequired;
+
+  const handleClose = () => {
+    if (panel.committing) return;
+    if (panel.mode === LegacyBatchModalMode.AutoPrompt && !panel.result) {
+      void ownershipBatchService.dismissOrClose();
+      return;
+    }
+    ownershipBatchService.close();
+  };
+
+  const trapFocus = (event: React.KeyboardEvent) => {
+    if (event.key !== 'Tab') return;
+    const items = Array.from(
+      dialog.current?.querySelectorAll<HTMLElement>(
+        'button:not(:disabled), input:not(:disabled), summary, [href], [tabindex="0"]',
+      ) ?? [],
+    );
+    if (!items.length) {
+      event.preventDefault();
+      return;
+    }
+    const index = items.indexOf(document.activeElement as HTMLElement);
+    if (event.shiftKey && index <= 0) {
+      event.preventDefault();
+      items[items.length - 1].focus();
+    } else if (!event.shiftKey && (index < 0 || index === items.length - 1)) {
+      event.preventDefault();
+      items[0].focus();
+    }
+  };
+
+  const titleKey = result
+    ? (result.status === OwnershipBatchStatus.Completed && result.deferredAgentIds.length === 0
+      ? 'cloudSyncBatchResultTitle'
+      : 'cloudSyncBatchResultPartialTitle')
+    : panel.mode === LegacyBatchModalMode.EnableCloudSync
+      ? (panel.alsoEnableRemoteControl
+        ? 'cloudSyncBatchEnableBothModalTitle'
+        : 'cloudSyncBatchEnableModalTitle')
+      : 'cloudSyncBatchModalTitle';
+
+  const canSwitchScope = !result
+    && !panel.committing
+    && (panel.scope === OwnershipBatchScope.AllLegacy || panel.scope === OwnershipBatchScope.Recent30Days);
+
+  const selectedSessionSet = new Set(panel.selectedSessionIds);
+  const selectedCount = panel.customizing
+    ? panel.selectedSessionIds.length
+    : (preview?.eligibleSessionCount ?? 0);
+  const selectedAgentCount = panel.customizing
+    ? panel.selectedAgentIds.length
+    : (preview?.eligibleAgentCount ?? 0);
+
+  const hasCommitTarget = Boolean(
+    preview?.eligible
+    && !panel.loading
+    && !panel.committing
+    && (panel.customizing ? (selectedCount > 0 || selectedAgentCount > 0) : true),
+  );
+
+  const primaryLabel = panel.mode === LegacyBatchModalMode.EnableCloudSync
+    ? (panel.customizing
+      ? formatCount('cloudSyncBatchActionSyncSelected', { count: selectedCount })
+      : t('cloudSyncBatchActionEnableAndSync'))
+    : (panel.customizing || panel.scope === OwnershipBatchScope.Selected
+      ? formatCount('cloudSyncBatchActionSyncSelected', { count: selectedCount })
+      : t('cloudSyncBatchActionSyncAll'));
+
+  const progressPercent = progress && progress.totalSessions > 0
+    ? Math.min(100, Math.round((progress.processedSessions / progress.totalSessions) * 100))
+    : 0;
+
+  return (
+    <Modal
+      onClose={handleClose}
+      onEscape={handleClose}
+      overlayClassName="fixed inset-0 z-[95] flex items-center justify-center bg-black/40"
+      className="mx-4 flex max-h-[85vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-border bg-surface shadow-xl"
+    >
+      <div
+        ref={dialog}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="legacy-history-sync-title"
+        tabIndex={-1}
+        onKeyDown={trapFocus}
+        className="flex min-h-0 flex-col outline-none"
+      >
+        <div className="flex shrink-0 items-center gap-2.5 border-b border-border px-6 py-4">
+          {result ? (
+            <CheckCircleIcon className="h-5 w-5 shrink-0 text-emerald-500" aria-hidden="true" />
+          ) : (
+            <CloudArrowUpIcon className="h-5 w-5 shrink-0 text-primary" aria-hidden="true" />
+          )}
+          <h2 id="legacy-history-sync-title" className="text-base font-medium text-foreground">
+            {t(titleKey)}
+          </h2>
+        </div>
+
+        <div className="min-h-0 space-y-4 overflow-auto px-6 py-5 text-sm text-foreground" aria-live="polite">
+          {panel.loading && (
+            <p className="text-secondary">{t('loading')}</p>
+          )}
+
+          {panel.committing && (
+            <div className="space-y-3 rounded-xl border border-border bg-surface-raised p-4">
+              <p className="font-medium text-foreground">{t('cloudSyncBatchCommitting')}</p>
+              {progress && progress.totalSessions > 0 && (
+                <>
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-border">
+                    <div
+                      className="h-full rounded-full bg-primary transition-[width] duration-200"
+                      style={{ width: `${progressPercent}%` }}
+                    />
+                  </div>
+                  <p className="text-xs text-secondary">
+                    {formatCount('cloudSyncBatchProgressLabel', {
+                      processed: progress.processedSessions,
+                      total: progress.totalSessions,
+                    })}
+                  </p>
+                </>
+              )}
+            </div>
+          )}
+
+          {result && !panel.committing && (
+            <div className="space-y-3">
+              <p className="leading-6 text-foreground">
+                {formatCount('cloudSyncBatchResultSummary', {
+                  committed: result.committedSessionIds.length,
+                })}
+              </p>
+              {result.skippedBusySessionIds.length > 0 && (
+                <p className="rounded-lg bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-800 dark:text-amber-300">
+                  {formatCount('cloudSyncBatchResultSkippedBusy', {
+                    count: result.skippedBusySessionIds.length,
+                  })}
+                </p>
+              )}
+              {result.skippedIneligibleCount > 0 && (
+                <p className="rounded-lg bg-surface-raised px-3 py-2 text-xs leading-5 text-secondary">
+                  {formatCount('cloudSyncBatchResultSkippedIneligible', {
+                    count: result.skippedIneligibleCount,
+                  })}
+                </p>
+              )}
+              {result.deferredAgentIds.length > 0 && (
+                <p className="rounded-lg bg-surface-raised px-3 py-2 text-xs leading-5 text-secondary">
+                  {formatCount('cloudSyncBatchResultDeferredAgents', {
+                    count: result.deferredAgentIds.length,
+                  })}
+                </p>
+              )}
+              {result.status === OwnershipBatchStatus.AbortedAccountChanged && (
+                <p role="alert" className="rounded-lg bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-800 dark:text-amber-300">
+                  {t('cloudSyncBatchResultAborted')}
+                </p>
+              )}
+            </div>
+          )}
+
+          {!panel.loading && !panel.committing && !result && (
+            <>
+              {preview?.account && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-secondary">{t('cloudSyncBatchTargetAccount')}</span>
+                  <strong className="break-words font-medium">{preview.account.label}</strong>
+                  <span className="text-secondary">·</span>
+                  <span className="text-secondary">{preview.account.scopeLabel}</span>
+                  {preview.isEnterpriseScope && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-800 dark:text-amber-300">
+                      <BuildingOffice2Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                      {t('cloudSyncBatchEnterpriseBadge')}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {preview?.isEnterpriseScope && (
+                <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs leading-5 text-amber-900 dark:text-amber-200">
+                  <ExclamationTriangleIcon className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>{t('cloudSyncBatchEnterpriseWarning')}</span>
+                </div>
+              )}
+
+              {canSwitchScope && (
+                <div className="flex flex-wrap gap-2" role="radiogroup" aria-label={t('cloudSyncBatchModalTitle')}>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={!panel.customizing && panel.scope === OwnershipBatchScope.AllLegacy}
+                    onClick={() => void ownershipBatchService.switchScope(OwnershipBatchScope.AllLegacy, false)}
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                      !panel.customizing && panel.scope === OwnershipBatchScope.AllLegacy
+                        ? 'border-primary bg-primary/10 text-primary'
+                        : 'border-border bg-surface text-secondary hover:bg-surface-raised hover:text-foreground'
+                    }`}
+                  >
+                    {t('cloudSyncBatchScopeAll')}
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={!panel.customizing && panel.scope === OwnershipBatchScope.Recent30Days}
+                    onClick={() => void ownershipBatchService.switchScope(OwnershipBatchScope.Recent30Days, false)}
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                      !panel.customizing && panel.scope === OwnershipBatchScope.Recent30Days
+                        ? 'border-primary bg-primary/10 text-primary'
+                        : 'border-border bg-surface text-secondary hover:bg-surface-raised hover:text-foreground'
+                    }`}
+                  >
+                    {t('cloudSyncBatchScopeRecent30d')}
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={panel.customizing}
+                    onClick={() => {
+                      if (panel.scope !== OwnershipBatchScope.AllLegacy) {
+                        void ownershipBatchService.switchScope(OwnershipBatchScope.AllLegacy, true);
+                      } else {
+                        ownershipBatchService.setCustomizing(true);
+                      }
+                    }}
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                      panel.customizing
+                        ? 'border-primary bg-primary/10 text-primary'
+                        : 'border-border bg-surface text-secondary hover:bg-surface-raised hover:text-foreground'
+                    }`}
+                  >
+                    {t('cloudSyncBatchScopeCustom')}
+                  </button>
+                </div>
+              )}
+
+              {reason && (
+                <p role="alert" className="rounded-lg bg-surface-raised p-3 text-sm text-foreground">
+                  {reason === OwnershipErrorCode.NotAssociable && preview && preview.eligibleSessionCount === 0 && preview.eligibleAgentCount === 0
+                    ? t('cloudSyncBatchNoItems')
+                    : t(`ownershipError_${reason}`)}
+                </p>
+              )}
+
+              {preview?.eligible && (
+                <>
+                  <div className="space-y-1.5 rounded-xl bg-surface-raised p-3.5">
+                    <p className="font-medium text-foreground">
+                      {panel.customizing
+                        ? formatCount('cloudSyncBatchSummarySelectedCount', { count: selectedCount })
+                        : preview.eligibleSessionCount > 0
+                          ? (
+                            <>
+                              {formatCount('cloudSyncBatchSummarySessions', {
+                                sessions: preview.eligibleSessionCount,
+                              })}
+                              {preview.eligibleSubtaskCount > 0 && formatCount('cloudSyncBatchSummaryWithSubtasks', {
+                                subtasks: preview.eligibleSubtaskCount,
+                              })}
+                              {preview.eligibleAgentCount > 0 && formatCount('cloudSyncBatchSummaryWithAgents', {
+                                agents: preview.eligibleAgentCount,
+                              })}
+                            </>
+                          )
+                          : formatCount('cloudSyncBatchSummaryAgentsOnly', {
+                            agents: preview.eligibleAgentCount,
+                          })}
+                    </p>
+                    {preview.skippedBusyCount > 0 && (
+                      <p className="text-xs leading-5 text-amber-700 dark:text-amber-400">
+                        {formatCount('cloudSyncBatchSkippedBusyHint', { count: preview.skippedBusyCount })}
+                      </p>
+                    )}
+                    {preview.skippedIneligibleCount > 0 && (
+                      <p className="text-xs leading-5 text-secondary">
+                        {formatCount('cloudSyncBatchSkippedIneligibleHint', { count: preview.skippedIneligibleCount })}
+                      </p>
+                    )}
+                    {preview.deferredAgentCount > 0 && (
+                      <p className="text-xs leading-5 text-secondary">
+                        {formatCount('cloudSyncBatchDeferredAgentsHint', { count: preview.deferredAgentCount })}
+                      </p>
+                    )}
+                  </div>
+
+                  {panel.customizing && preview.groups && preview.groups.length > 0 && (
+                    <div className="max-h-60 space-y-2.5 overflow-auto rounded-xl border border-border p-3">
+                      {preview.groups.map(group => {
+                        const groupTaskIds = group.tasks.map(task => task.id);
+                        const allChecked = groupTaskIds.length > 0
+                          ? groupTaskIds.every(id => selectedSessionSet.has(id))
+                          : panel.selectedAgentIds.includes(group.agentId);
+                        const groupLabel = group.agentId === AgentId.Main
+                          ? t('cloudSyncBatchDefaultAgentLabel')
+                          : group.agentName;
+                        return (
+                          <div key={group.agentId} className="space-y-1.5">
+                            <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg bg-surface-raised/70 px-2.5 py-1.5 text-xs font-medium text-foreground">
+                              <span className="flex min-w-0 items-center gap-2">
+                                <input
+                                  type="checkbox"
+                                  checked={allChecked}
+                                  onChange={() => ownershipBatchService.toggleAgentGroupSelection(group.agentId)}
+                                  className="h-3.5 w-3.5 shrink-0 rounded border-border accent-primary"
+                                />
+                                <span className="truncate">{groupLabel}</span>
+                                {group.willAssociateAgent && (
+                                  <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[10px] text-primary">
+                                    {t('cloudSyncBatchAgentWillLink')}
+                                  </span>
+                                )}
+                              </span>
+                              <span className="shrink-0 text-secondary">
+                                {formatCount('cloudSyncBatchAgentGroupTasks', { count: group.tasks.length })}
+                              </span>
+                            </label>
+                            {group.tasks.length > 0 && (
+                              <ul className="space-y-1 pl-4">
+                                {group.tasks.map(task => (
+                                  <li key={task.id}>
+                                    <label className="flex cursor-pointer items-center justify-between gap-2 rounded px-1.5 py-1 text-xs hover:bg-surface-raised">
+                                      <span className="flex min-w-0 items-center gap-2">
+                                        <input
+                                          type="checkbox"
+                                          checked={selectedSessionSet.has(task.id)}
+                                          onChange={() => ownershipBatchService.toggleTaskSelection(task.id)}
+                                          className="h-3.5 w-3.5 shrink-0 rounded border-border accent-primary"
+                                        />
+                                        <span className="truncate text-foreground">{task.title}</span>
+                                      </span>
+                                      <span className="shrink-0 text-[11px] text-secondary">
+                                        {formatDate(task.updatedAt)}
+                                      </span>
+                                    </label>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <p className="text-xs leading-5 text-secondary">
+                    {t('cloudSyncBatchPrivacyNotice')}
+                  </p>
+                </>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-border px-6 py-4">
+          {result ? (
+            <button
+              type="button"
+              onClick={handleClose}
+              className="rounded-lg bg-primary px-4 py-2 text-sm text-white"
+            >
+              {t('close')}
+            </button>
+          ) : (
+            <>
+              {panel.mode !== LegacyBatchModalMode.AutoPrompt && (
+                <button
+                  type="button"
+                  disabled={panel.committing}
+                  onClick={handleClose}
+                  className="rounded-lg border border-border px-4 py-2 text-sm text-foreground disabled:opacity-40"
+                >
+                  {t('cancel')}
+                </button>
+              )}
+
+              {(panel.mode === LegacyBatchModalMode.EnableCloudSync
+                || panel.mode === LegacyBatchModalMode.AutoPrompt) && !authRequired && (
+                <button
+                  type="button"
+                  disabled={panel.loading || panel.committing}
+                  onClick={() => void ownershipBatchService.enableWithoutHistory()}
+                  className="rounded-lg border border-border px-4 py-2 text-sm text-foreground disabled:opacity-40"
+                >
+                  {t(
+                    panel.mode === LegacyBatchModalMode.EnableCloudSync
+                      ? 'cloudSyncBatchActionEnableOnlyNew'
+                      : 'cloudSyncBatchActionKeepLocal',
+                  )}
+                </button>
+              )}
+
+              {authRequired && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void authService.login();
+                  }}
+                  className="rounded-lg bg-primary px-4 py-2 text-sm text-white"
+                >
+                  {t('ownershipLogin')}
+                </button>
+              )}
+
+              {!authRequired && (
+                <button
+                  type="button"
+                  disabled={!hasCommitTarget}
+                  onClick={() => void ownershipBatchService.commit()}
+                  className="rounded-lg bg-primary px-4 py-2 text-sm text-white disabled:opacity-40"
+                >
+                  {primaryLabel}
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </Modal>
+  );
+};
+
+export default LegacyHistorySyncModal;

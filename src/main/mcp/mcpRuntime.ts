@@ -3,11 +3,21 @@ import { app, BrowserWindow } from 'electron';
 import path from 'path';
 
 import { COMPUTER_USE_MCP_TOOL_CALL_TIMEOUT_MS } from '../../shared/computerUse/constants';
+import { CoworkIpcChannel } from '../../shared/cowork/constants';
 import { ASK_USER_QUESTION_TOOL_NAME, SESSION_AGNOSTIC_PERMISSION_SESSION_ID } from '../../shared/cowork/constants';
 import { McpAuthMode } from '../../shared/mcp/auth';
 import { McpIpcChannel, McpManagedConnection } from '../../shared/mcp/constants';
 import type { McpToolDiscoveryRequest } from '../../shared/mcp/toolDiscovery';
-import { type MediaConfirmationCommand, MediaConfirmationReason } from '../../shared/media/confirmation';
+import type { MediaConfirmationResponse } from '../../shared/media/confirmation';
+import {
+  ConfirmationBehavior,
+  MediaConfirmationAction,
+  type MediaConfirmationCommand,
+  MediaConfirmationGrant,
+  MediaConfirmationKind,
+  MediaConfirmationReason,
+  VideoReferenceKind,
+} from '../../shared/media/confirmation';
 import { NeteaseMail } from '../../shared/neteaseMail/constants';
 import { getNeteaseMailNativeTools, getNeteaseMailScopes } from '../../shared/neteaseMail/scopes';
 import {
@@ -17,11 +27,15 @@ import {
 } from '../computerUse/computerUseKit';
 import { resolveComputerUseMcpServer } from '../computerUse/computerUseMcpServer';
 import { installComputerUseRuntime } from '../computerUse/computerUseRuntime';
+import { t } from '../i18n';
+import type { CoworkRuntime } from '../libs/agentEngine/types';
 import { ensureElectronNodeShim, getElectronNodeRuntimePath } from '../libs/coworkUtil';
 import {
+  type AgentSettingsToolHandler,
   type AskUserOptions,
   type AskUserRequest,
   type AskUserResponse,
+  AskUserResponseReason,
   type BrowserToolRequest,
   type BrowserToolResponse,
   type DecisionToolHandler,
@@ -104,7 +118,188 @@ function buildGatewayChildPath(): string {
   return [nodeShimDir, env.PATH].filter(Boolean).join(path.delimiter);
 }
 
+const REMOTE_MEDIA_QUESTION_IDS: Record<MediaConfirmationKind, string> = {
+  [MediaConfirmationKind.Image]: 'media_confirm_image',
+  [MediaConfirmationKind.Video]: 'media_confirm_video',
+};
+const REMOTE_QUESTION_TEXT_MAX_BYTES = 4000;
+const REMOTE_QUESTION_HEADER_MAX_BYTES = 80;
+const REMOTE_QUESTION_TITLE_MAX_BYTES = 512;
+const REMOTE_OPTION_LABEL_MAX_BYTES = 512;
+const REMOTE_OPTION_DESC_MAX_BYTES = 2000;
+const utf8Encoder = new TextEncoder();
+
+function utf8Bytes(value: string): number {
+  return utf8Encoder.encode(value).length;
+}
+
+function clampUtf8(value: string, maxBytes: number): string {
+  if (utf8Bytes(value) <= maxBytes) return value;
+  const suffix = '…';
+  const suffixBytes = utf8Bytes(suffix);
+  const budget = Math.max(0, maxBytes - suffixBytes);
+  let bytes = 0;
+  let result = '';
+  for (const ch of value) {
+    const chBytes = utf8Bytes(ch);
+    if (bytes + chBytes > budget) break;
+    result += ch;
+    bytes += chBytes;
+  }
+  return result + (budget > 0 && result.length < value.length ? suffix : '');
+}
+
+interface PendingRemoteQuestion {
+  request: AskUserRequest;
+  remoteRequestId: string;
+  remoteAllowed: boolean;
+  terminal?: AskUserResponse;
+  media?: {
+    revision: number;
+    itemQuestionId: string;
+    acceptLabel: string;
+    turnLabel?: string;
+    origQuestion: string;
+    origAcceptLabel: string;
+  };
+}
+
+function buildRemoteMediaConfirmationForm(request: AskUserRequest): {
+  title: string;
+  item: {
+    questionId: string;
+    header: string;
+    question: string;
+    options: Array<{ label: string; description?: string }>;
+    multiSelect: boolean;
+    isOther: boolean;
+    allowSkip: boolean;
+  };
+  acceptLabel: string;
+  turnLabel?: string;
+  origQuestion: string;
+  origAcceptLabel: string;
+} | null {
+  const state = request.mediaConfirmation;
+  const source = request.questions[0];
+  if (!state || !source || request.questions.length !== 1 || !source.options[0]?.label) return null;
+
+  const itemQuestionId = REMOTE_MEDIA_QUESTION_IDS[state.kind];
+  const fallbackTitle = state.kind === MediaConfirmationKind.Image
+    ? t('mediaExtraImageConfirmTitle')
+    : t('mediaVideoConfirmTitle');
+  const title = clampUtf8((source.title || source.header || fallbackTitle).trim() || fallbackTitle, REMOTE_QUESTION_TITLE_MAX_BYTES);
+  const header = state.repriced ? clampUtf8(t('mediaVideoConfirmRepriced').trim(), REMOTE_QUESTION_HEADER_MAX_BYTES) : '';
+
+  const origAcceptLabel = source.options[0].label;
+  const acceptLabel = clampUtf8(origAcceptLabel.trim() || t('mediaVideoConfirmAccept'), REMOTE_OPTION_LABEL_MAX_BYTES);
+  const rawAcceptDesc = source.options[0].description?.trim();
+  const options: Array<{ label: string; description?: string }> = [{
+    label: acceptLabel,
+    ...(rawAcceptDesc ? { description: clampUtf8(rawAcceptDesc, REMOTE_OPTION_DESC_MAX_BYTES) } : {}),
+  }];
+
+  let turnLabel: string | undefined;
+  if (state.turnGrant === true) {
+    const candidate = clampUtf8(t('mediaImageConfirmTurn').trim(), REMOTE_OPTION_LABEL_MAX_BYTES);
+    if (candidate && candidate !== acceptLabel) {
+      const hint = t('mediaImageConfirmTurnHint').trim();
+      options.push({
+        label: candidate,
+        ...(hint ? { description: clampUtf8(hint, REMOTE_OPTION_DESC_MAX_BYTES) } : {}),
+      });
+      turnLabel = candidate;
+    }
+  }
+
+  let body: string;
+  if (state.kind === MediaConfirmationKind.Video && source.video) {
+    const video = source.video;
+    const modelLabel = t('mediaVideoConfirmModel');
+    const sep = /^[\x20-\x7E]+$/.test(modelLabel) ? ': ' : '：';
+    const costLine = source.subtitle?.trim()
+      || (video.estimatedCredits !== undefined
+        ? t('mediaVideoConfirmCostEstimate', { credits: video.estimatedCredits })
+        : [t('mediaVideoConfirmCostUnknown'), video.pricingNote?.trim()].filter(Boolean).join('\n'));
+    const specs: string[] = [`${modelLabel}${sep}${video.model}`];
+    if (video.resolution) specs.push(`${t('mediaVideoConfirmResolution')}${sep}${video.resolution}`);
+    if (video.durationSeconds !== undefined) {
+      specs.push(`${t('mediaVideoConfirmDuration')}${sep}${t('mediaVideoConfirmDurationValue', { seconds: video.durationSeconds })}`);
+    }
+    if (video.aspectRatio) specs.push(`${t('mediaVideoConfirmAspectRatio')}${sep}${video.aspectRatio}`);
+    if (video.audio) specs.push(t('mediaVideoConfirmAudio'));
+    if (video.references.length > 0) {
+      const imageCount = video.references.filter(ref => ref.kind === VideoReferenceKind.Image).length;
+      const videoCount = video.references.filter(ref => ref.kind === VideoReferenceKind.Video).length;
+      const refParts: string[] = [];
+      if (imageCount > 0) refParts.push(`${imageCount} × ${t('mediaVideoConfirmReferenceImage')}`);
+      if (videoCount > 0) refParts.push(`${videoCount} × ${t('mediaVideoConfirmReferenceVideo')}`);
+      if (refParts.length > 0) specs.push(`${t('mediaVideoConfirmReferences')}${sep}${refParts.join(' · ')}`);
+    }
+    const prefixSections = [costLine, specs.join('\n')].filter(Boolean);
+    const prefix = prefixSections.join('\n\n');
+    const promptHeader = `${t('mediaVideoConfirmPrompt')}${sep}`;
+    const trimmedPrompt = video.prompt.trim();
+    if (trimmedPrompt) {
+      const separator = prefix ? '\n\n' : '';
+      const fixedBytes = utf8Bytes(prefix + separator + promptHeader);
+      const remaining = REMOTE_QUESTION_TEXT_MAX_BYTES - fixedBytes;
+      body = remaining > 16
+        ? `${prefix}${separator}${promptHeader}${clampUtf8(trimmedPrompt, remaining)}`
+        : clampUtf8(prefix || source.question, REMOTE_QUESTION_TEXT_MAX_BYTES);
+    } else {
+      body = clampUtf8(prefix || source.question, REMOTE_QUESTION_TEXT_MAX_BYTES);
+    }
+  } else {
+    const sections = [source.question.trim(), source.subtitle?.trim()].filter(Boolean);
+    body = clampUtf8(sections.join('\n\n') || title, REMOTE_QUESTION_TEXT_MAX_BYTES);
+  }
+
+  return {
+    title,
+    item: {
+      questionId: itemQuestionId,
+      header,
+      question: body,
+      options,
+      multiSelect: false,
+      isOther: false,
+      allowSkip: false,
+    },
+    acceptLabel,
+    turnLabel,
+    origQuestion: source.question,
+    origAcceptLabel,
+  };
+}
+
+function questionStatus(response: AskUserResponse): 'answered' | 'cancelled' | 'expired' | 'unavailable' {
+  if (
+    response.reason === AskUserResponseReason.Timeout
+    || response.reason === MediaConfirmationReason.Timeout
+    || response.reason === MediaConfirmationReason.NotDisplayed
+    || response.reason === MediaConfirmationReason.Expired
+  ) return 'expired';
+  if (
+    response.reason === AskUserResponseReason.Unavailable
+    || response.reason === MediaConfirmationReason.NoRoute
+    || response.reason === MediaConfirmationReason.AccountChanged
+    || response.reason === MediaConfirmationReason.Interrupted
+  ) return 'unavailable';
+  return response.behavior === 'allow' ? 'answered' : 'cancelled';
+}
+
+function questionAnswers(request: AskUserRequest, response: AskUserResponse): Record<string, string[]> {
+  return Object.fromEntries(request.questions.map((question, index) => {
+    const value = response.answers?.[question.question];
+    return [`q_${index}`, typeof value !== 'string' || !value ? []
+      : question.multiSelect ? value.split('|||').map(item => item.trim()).filter(Boolean) : [value]];
+  }));
+}
+
 export interface McpRuntimeDeps {
+  permissionSessions?: Map<string, string>;
+  captureAccountSnapshot?: () => () => boolean;
   getMailToken?: (serverId: string) => McpOAuthTokenRecord | null;
   getStore: () => SqliteStore;
   syncOpenClawConfig: (options: {
@@ -117,6 +312,8 @@ export interface McpRuntimeDeps {
   onAskUserRequested?: (sessionId: string, request: { requestId: string; toolName: string }) => void;
   /** Fired when a pending AskUserQuestion request is dismissed upstream. */
   onAskUserDismissed?: (requestId: string) => void;
+  registerQuestion?: NonNullable<CoworkRuntime['registerQuestion']>;
+  settleQuestion?: NonNullable<CoworkRuntime['settleQuestion']>;
   /** Persisted bridge secret; openclaw.json must stay stable across launches. */
   bridgeSecret?: string;
   /** Callback-server port from the previous launch. */
@@ -125,11 +322,24 @@ export interface McpRuntimeDeps {
 }
 
 export class McpRuntime {
+  private agentSettingsToolHandler: AgentSettingsToolHandler | null = null;
+  setAgentSettingsToolHandler(handler: AgentSettingsToolHandler): void {
+    this.agentSettingsToolHandler = handler;
+    this.bridgeServer?.onAgentSettingsTool(handler);
+  }
+  getAgentSettingsCallbackUrl(): string | null { return this.bridgeServer?.agentSettingsCallbackUrl ?? null; }
+
   private mcpStore: McpStore | null = null;
   private launchResolverManager: McpLaunchResolverManager | null = null;
   private readonly launchConnections = new Map<string, ManagedLaunchConnection>();
   private bridgeServer: McpBridgeServer | null = null;
   private readonly bridgeSecret: string;
+  private readonly remoteQuestions = new Map<string, PendingRemoteQuestion>();
+  private readonly localQuestionAccess = new Map<string, {
+    sessionId: string;
+    expiresAt: number;
+    isCurrentAccount: () => boolean;
+  }>();
   private resolvedServersCache: ResolvedMcpServer[] = [];
   private mediaGenerationHandler:
     | ((request: MediaGenerationRequest) => Promise<MediaGenerationResponse>)
@@ -340,12 +550,30 @@ export class McpRuntime {
         this.resolveAskUser(request.requestId, { behavior: 'deny' });
         return;
       }
+      this.deps.permissionSessions?.set(request.requestId, sessionId);
+      try {
+        const isCurrentAccount = this.deps.captureAccountSnapshot?.();
+        if (!isCurrentAccount || !isCurrentAccount()) {
+          console.warn('[AskUser] Request account is unavailable', { requestId: request.requestId });
+          this.resolveAskUser(request.requestId, { behavior: 'deny', reason: AskUserResponseReason.Unavailable });
+          return;
+        }
+        this.localQuestionAccess.set(request.requestId, { sessionId, expiresAt: request.expiresAt, isCurrentAccount });
+      } catch (error) {
+        console.error('[AskUser] Failed to capture request account', { requestId: request.requestId }, error);
+        this.resolveAskUser(request.requestId, { behavior: 'deny', reason: AskUserResponseReason.Unavailable });
+        return;
+      }
+      console.debug('[AskUser] Registered desktop question', {
+        requestId: request.requestId, sessionId, localOnly: request.localOnly === true, expiresAt: request.expiresAt,
+      });
+      const registeredRemotely = this.registerQuestion(sessionId, request);
       const windows = BrowserWindow.getAllWindows();
       let delivered = false;
       windows.forEach(win => {
         if (win.isDestroyed()) return;
         try {
-          win.webContents.send('cowork:stream:permission', {
+          win.webContents.send(CoworkIpcChannel.StreamPermission, {
             sessionId,
             request: {
               requestId: request.requestId,
@@ -362,7 +590,7 @@ export class McpRuntime {
           console.error('[AskUser] failed to send permission request to window:', error);
         }
       });
-      if (request.mediaConfirmation && !delivered) {
+      if (request.mediaConfirmation && !delivered && !registeredRemotely) {
         this.resolveAskUser(request.requestId, { behavior: 'deny', reason: MediaConfirmationReason.NoRoute });
         return;
       }
@@ -372,12 +600,47 @@ export class McpRuntime {
       });
     });
 
+    this.bridgeServer.onAskUserSettled((requestId, response) => {
+      const pending = this.remoteQuestions.get(requestId);
+      if (!pending) return;
+      pending.terminal = response;
+      this.remoteQuestions.delete(requestId);
+      const status = questionStatus(response);
+      const answers = response.behavior === 'allow'
+        ? (pending.media
+          ? {
+              [pending.media.itemQuestionId]: [
+                response.grant === MediaConfirmationGrant.Turn && pending.media.turnLabel
+                  ? pending.media.turnLabel
+                  : pending.media.acceptLabel,
+              ],
+            }
+          : questionAnswers(pending.request, response))
+        : undefined;
+      this.deps.settleQuestion?.(pending.remoteRequestId, {
+        status,
+        ...(answers ? { answers } : {}),
+      });
+    });
+
     this.bridgeServer.onAskUserDismiss(requestId => {
+      this.localQuestionAccess.delete(requestId);
+      this.deps.permissionSessions?.delete(requestId);
+      const orphaned = this.remoteQuestions.get(requestId);
+      if (orphaned) {
+        this.remoteQuestions.delete(requestId);
+        try {
+          this.deps.settleQuestion?.(orphaned.remoteRequestId, { status: 'unavailable' });
+        } catch {
+          // ignore
+        }
+      }
+      console.debug('[AskUser] Dismissed desktop question', { requestId });
       const windows = BrowserWindow.getAllWindows();
       windows.forEach(win => {
         if (win.isDestroyed()) return;
         try {
-          win.webContents.send('cowork:stream:permissionDismiss', { requestId });
+          win.webContents.send(CoworkIpcChannel.StreamPermissionDismiss, { requestId });
         } catch {
           // ignore
         }
@@ -387,6 +650,7 @@ export class McpRuntime {
 
     this.bridgeServer.onMediaGeneration(request => this.executeMediaGeneration(request));
 
+    if (this.agentSettingsToolHandler) this.bridgeServer.onAgentSettingsTool(this.agentSettingsToolHandler);
     this.bridgeServer.onDecisionTool(async (request, signal) => {
       if (!this.decisionToolHandler) {
         return {
@@ -405,6 +669,230 @@ export class McpRuntime {
     }
   }
 
+  /** Only a verified desktop session may publish a legacy or media confirmation form to remote control. */
+  private registerQuestion(sessionId: string, request: AskUserRequest): boolean {
+    if (request.localOnly || !this.deps.registerQuestion || !request.sessionKey
+      || sessionId === SESSION_AGNOSTIC_PERMISSION_SESSION_ID) return false;
+    if (request.mediaConfirmation) {
+      return this.registerMediaConfirmationQuestion(sessionId, request);
+    }
+    try {
+      // Do not discard a secret marker while adapting the ordinary form contract.
+      if (request.questions.some(question => {
+        const raw = question as unknown as Record<string, unknown>;
+        return raw.isSecret === true || raw.secretStore !== undefined;
+      })) return false;
+      // Legacy answers use the question text as their key; duplicate keys cannot round-trip.
+      if (new Set(request.questions.map(question => question.question)).size !== request.questions.length) return false;
+      const snapshot: AskUserRequest = { ...request, questions: request.questions.map(question => ({
+        ...question, options: question.options.map(option => ({ ...option })),
+      })) };
+      const pending: PendingRemoteQuestion = { request: snapshot, remoteRequestId: request.requestId, remoteAllowed: false };
+      this.remoteQuestions.set(request.requestId, pending);
+      const registered = this.deps.registerQuestion({
+        requestId: request.requestId, sessionId, kind: 'legacy',
+        createdAt: request.createdAt, expiresAt: request.expiresAt,
+        questions: snapshot.questions.map((question, index) => ({
+          questionId: `q_${index}`, header: question.header ?? '', question: question.question,
+          options: question.options, multiSelect: question.multiSelect === true,
+          isOther: question.isOther ?? true, allowSkip: question.allowSkip ?? true,
+        })),
+        resolve: response => {
+          if (!this.canAccessLocalQuestion(request.requestId)) {
+            const applied = this.resolveAskUser(request.requestId, { behavior: 'deny', reason: AskUserResponseReason.Unavailable });
+            return { kind: 'known_not_applied', reason: 'QUESTION_UNAVAILABLE',
+              ...(applied && pending.terminal ? { status: questionStatus(pending.terminal) } : {}) };
+          }
+          const answers: Record<string, string> = Object.create(null);
+          const skippedQuestionIds: string[] = [];
+          if (response.action === 'answer') snapshot.questions.forEach((question, index) => {
+            const values = response.answers[`q_${index}`] ?? [];
+            if (values.length) answers[question.question] = question.multiSelect ? values.join('|||') : values[0];
+            else skippedQuestionIds.push(question.id ?? `question-${index + 1}`);
+          });
+          const applied = this.resolveAskUser(request.requestId, response.action === 'answer'
+            ? { behavior: 'allow', answers, ...(skippedQuestionIds.length ? { skippedQuestionIds } : {}) }
+            : { behavior: 'deny' });
+          if (!applied || !pending.terminal) return { kind: 'known_not_applied', reason: 'QUESTION_UNAVAILABLE' };
+          if (pending.terminal.reason) return { kind: 'known_not_applied', status: questionStatus(pending.terminal), reason: 'QUESTION_UNAVAILABLE' };
+          return { kind: 'confirmed', status: questionStatus(pending.terminal),
+            ...(pending.terminal.behavior === 'allow' ? { answers: questionAnswers(snapshot, pending.terminal) } : {}) };
+        },
+      });
+      if (!registered) {
+        if (this.remoteQuestions.get(request.requestId) === pending) this.remoteQuestions.delete(request.requestId);
+        return false;
+      }
+      pending.remoteAllowed = registered.remoteAllowed;
+      return registered.remoteAllowed;
+    } catch (error) {
+      this.remoteQuestions.delete(request.requestId);
+      console.warn('[AskUser] remote question registration unavailable; local form remains usable', error instanceof Error ? error.name : 'Error');
+      return false;
+    }
+  }
+
+  /**
+   * Publishes a recoverable paid-media confirmation to remote control under a
+   * revision-scoped question ID so repricing supersedes the old form cleanly
+   * without mutating an immutable remote question binding.
+   */
+  private registerMediaConfirmationQuestion(sessionId: string, request: AskUserRequest): boolean {
+    const state = request.mediaConfirmation;
+    if (!state || !this.deps.registerQuestion) return false;
+    const existing = this.remoteQuestions.get(request.requestId);
+    if (existing?.media?.revision === state.revision) return existing.remoteAllowed;
+    if (existing?.media) {
+      this.remoteQuestions.delete(request.requestId);
+      try {
+        this.deps.settleQuestion?.(existing.remoteRequestId, { status: 'unavailable' });
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      const form = buildRemoteMediaConfirmationForm(request);
+      if (!form) return false;
+      const revision = state.revision;
+      const remoteRequestId = `${request.requestId}:rev:${revision}`;
+      const snapshot: AskUserRequest = {
+        ...request,
+        questions: request.questions.map(question => ({
+          ...question,
+          options: question.options.map(option => ({ ...option })),
+        })),
+      };
+      const pending: PendingRemoteQuestion = {
+        request: snapshot,
+        remoteRequestId,
+        remoteAllowed: false,
+        media: {
+          revision,
+          itemQuestionId: form.item.questionId,
+          acceptLabel: form.acceptLabel,
+          turnLabel: form.turnLabel,
+          origQuestion: form.origQuestion,
+          origAcceptLabel: form.origAcceptLabel,
+        },
+      };
+      this.remoteQuestions.set(request.requestId, pending);
+      const registered = this.deps.registerQuestion({
+        requestId: remoteRequestId,
+        sessionId,
+        kind: 'legacy',
+        title: form.title,
+        createdAt: request.createdAt,
+        expiresAt: state.retainedUntil,
+        questions: [form.item],
+        resolve: async response => {
+          if (!this.canAccessLocalQuestion(request.requestId)) {
+            this.resolveAskUser(request.requestId, { behavior: 'deny', reason: MediaConfirmationReason.AccountChanged });
+            return {
+              kind: 'known_not_applied',
+              reason: 'QUESTION_UNAVAILABLE',
+              ...(pending.terminal ? { status: questionStatus(pending.terminal) } : {}),
+            };
+          }
+          if (response.action === 'cancel') {
+            const applied = await this.actOnMediaConfirmation({
+              requestId: request.requestId,
+              revision,
+              action: MediaConfirmationAction.Respond,
+              response: { behavior: ConfirmationBehavior.Deny },
+            });
+            if (pending.terminal) {
+              const status = questionStatus(pending.terminal);
+              if (applied && status === 'cancelled') return { kind: 'confirmed', status };
+              return { kind: 'known_not_applied', status, reason: 'QUESTION_UNAVAILABLE' };
+            }
+            return { kind: 'known_not_applied', reason: 'QUESTION_STALE' };
+          }
+
+          const selected = response.answers[form.item.questionId] ?? [];
+          const choice = selected.length === 1 ? selected[0] : undefined;
+          const grant = choice && form.turnLabel && choice === form.turnLabel
+            ? MediaConfirmationGrant.Turn
+            : choice === form.acceptLabel
+              ? MediaConfirmationGrant.Once
+              : undefined;
+          if (!grant || !choice) {
+            return { kind: 'known_not_applied', reason: 'QUESTION_INVALID_ANSWER' };
+          }
+
+          // Mark the confirmation visible if desktop never focused the card so mobile approval is accepted.
+          const shown = await this.actOnMediaConfirmation({
+            requestId: request.requestId,
+            revision,
+            action: MediaConfirmationAction.Shown,
+          });
+          if (!shown) {
+            if (pending.terminal) {
+              return { kind: 'known_not_applied', status: questionStatus(pending.terminal), reason: 'QUESTION_UNAVAILABLE' };
+            }
+            return { kind: 'known_not_applied', reason: 'QUESTION_STALE' };
+          }
+
+          const applied = await this.actOnMediaConfirmation({
+            requestId: request.requestId,
+            revision,
+            action: MediaConfirmationAction.Respond,
+            response: {
+              behavior: ConfirmationBehavior.Allow,
+              answers: { [form.origQuestion]: form.origAcceptLabel },
+              ...(grant === MediaConfirmationGrant.Turn ? { grant: MediaConfirmationGrant.Turn } : {}),
+            },
+          });
+
+          if (pending.terminal) {
+            const status = questionStatus(pending.terminal);
+            if (applied && pending.terminal.behavior === ConfirmationBehavior.Allow && status === 'answered') {
+              return { kind: 'confirmed', status, answers: { [form.item.questionId]: [choice] } };
+            }
+            return { kind: 'known_not_applied', status, reason: 'QUESTION_UNAVAILABLE' };
+          }
+
+          // Repriced to revision + 1 (new remote question already registered) or transient refresh failure.
+          if (applied) {
+            return { kind: 'known_not_applied', status: 'unavailable', reason: 'QUESTION_STALE' };
+          }
+          const stillPendingSameRevision = (this.bridgeServer?.getPendingMediaConfirmations() ?? [])
+            .some(item => item.requestId === request.requestId && item.mediaConfirmation?.revision === revision);
+          return stillPendingSameRevision
+            ? { kind: 'known_not_applied', reason: 'QUESTION_NOT_DISPATCHED' }
+            : { kind: 'known_not_applied', status: 'unavailable', reason: 'QUESTION_STALE' };
+        },
+      });
+      if (!registered) {
+        if (this.remoteQuestions.get(request.requestId) === pending) this.remoteQuestions.delete(request.requestId);
+        return false;
+      }
+      pending.remoteAllowed = registered.remoteAllowed;
+      return registered.remoteAllowed;
+    } catch (error) {
+      if (this.remoteQuestions.get(request.requestId)?.media?.revision === state.revision) {
+        this.remoteQuestions.delete(request.requestId);
+      }
+      console.warn('[AskUser] remote media confirmation registration unavailable; local card remains usable', error instanceof Error ? error.name : 'Error');
+      return false;
+    }
+  }
+
+  canAccessLocalQuestion(requestId: string): boolean {
+    const access = this.localQuestionAccess.get(requestId);
+    return !!access && this.deps.permissionSessions?.get(requestId) === access.sessionId
+      && Date.now() < access.expiresAt && access.isCurrentAccount();
+  }
+
+  async askUserInternal(
+    questions: AskUserRequest['questions'],
+    timeoutMs: number,
+    options: AskUserOptions & { recoverableMedia: NonNullable<AskUserOptions['recoverableMedia']> },
+  ): Promise<MediaConfirmationResponse | null>;
+  async askUserInternal(
+    questions: AskUserRequest['questions'],
+    timeoutMs?: number,
+    options?: AskUserOptions,
+  ): Promise<AskUserResponse | null>;
   async askUserInternal(
     questions: AskUserRequest['questions'],
     timeoutMs?: number,
@@ -429,8 +917,8 @@ export class McpRuntime {
     return this.bridgeServer?.actOnMediaConfirmation(command) ?? Promise.resolve(false);
   }
 
-  resolveAskUser(requestId: string, response: AskUserResponse): void {
-    this.bridgeServer?.resolveAskUser(requestId, response);
+  resolveAskUser(requestId: string, response: AskUserResponse): boolean {
+    return this.bridgeServer?.resolveAskUser(requestId, response) ?? false;
   }
 
   broadcastServersChanged(): void {

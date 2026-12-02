@@ -357,6 +357,7 @@ export async function createBlankDocumentInDirectory(
   directory: string,
   kind: BlankDocumentKind,
   baseName?: string,
+  assertAllowed?: () => void,
 ): Promise<{ filePath: string; fileName: string }> {
   const targetDir = directory.trim();
   if (!targetDir || !path.isAbsolute(targetDir)) {
@@ -371,6 +372,7 @@ export async function createBlankDocumentInDirectory(
     const fileName = index === 1 ? `${stem}${extension}` : `${stem} ${index}${extension}`;
     const filePath = path.join(targetDir, fileName);
     try {
+      assertAllowed?.();
       await fs.writeFile(filePath, bytes, { flag: 'wx' });
       return { filePath, fileName };
     } catch (error) {

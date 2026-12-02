@@ -38,6 +38,9 @@ SKILLs/**/.venv/
 # Track the root dependency lock; generated skill lockfiles remain local.
 **/package-lock.json
 !/package-lock.json
+# macOS packaging verifies both bundled skills against their source lockfiles.
+!/SKILLs/imap-smtp-email/package-lock.json
+!/SKILLs/pptx/package-lock.json
 
 nul
 .work.env

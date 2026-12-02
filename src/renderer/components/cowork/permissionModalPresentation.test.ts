@@ -9,6 +9,7 @@ import {
 import {
   buildPermissionModalPresentation,
   buildSwitchFullAccessAction,
+  confirmFullAccessPreset,
 } from './permissionModalPresentation';
 
 const identityT = (key: string): string => key;
@@ -212,4 +213,13 @@ describe('buildPermissionModalPresentation', () => {
       ],
     });
   });
+});
+
+test('only the winning desktop decision with an applied full-access preset produces a change event', async () => {
+  const action = buildSwitchFullAccessAction('session-a', {});
+  const actual = { ok: true, preset: DshPermissionPreset.FullAccess, defaultPreset: DshPermissionPreset.WorkspaceWrite };
+  expect(await confirmFullAccessPreset(action, async () => false, () => { throw new Error('loser must not read'); })).toBeNull();
+  expect(await confirmFullAccessPreset(action, async () => true, async () => ({ ...actual, preset: DshPermissionPreset.WorkspaceWrite }))).toBeNull();
+  expect(await confirmFullAccessPreset(action, async () => true, async () => actual))
+    .toEqual({ preset: actual.preset, defaultPreset: actual.defaultPreset, sessionId: 'session-a' });
 });

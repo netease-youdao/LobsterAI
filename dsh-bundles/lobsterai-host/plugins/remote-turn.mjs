@@ -1,0 +1,522 @@
+import { createHash } from 'node:crypto';
+import { PAGE_SIZE, replayPage, WINDOW_SIZE } from './remote-transcript-cache.mjs';
+
+// Session-local durable evidence. Inherited input belongs to the original request's session.
+const UNKNOWN = 'unknown';
+const CANCELLED = 'cancelled';
+
+// DSH writes each compaction replacement immediately after its pricing record.
+// These update earlier history, even when written inside the turn being inspected.
+function isCompactionReplacement(event, previous) {
+  const op = event.surfaceOp;
+  if (op?.op !== 'replace' || previous?.seq !== event.seq - 1) return false;
+  const range = previous.data?.shadowedRange;
+  if (!Number.isSafeInteger(range?.start) || !Number.isSafeInteger(range.end)
+    || op.startSeq !== range.start || op.endSeq !== range.end) return false;
+  const refs = event.sourceEventSeqs;
+  const shadowed = previous.data.shadowedSeqs;
+  if (!Array.isArray(refs) || !Array.isArray(shadowed) || shadowed[0] !== range.start
+    || shadowed.at(-1) !== range.end) return false;
+  if (event.type === 'tool/result' && previous.type === 'compaction/prune') {
+    return shadowed.length === 1 && refs.length === 1 && refs[0] === range.start;
+  }
+  const source = event.data?.source;
+  return event.type === 'user/message' && previous.type === 'compaction/summary'
+    && event.data?.role === 'user' && source?.kind === 'compact-checkpoint' && source.rpcId === undefined
+    && typeof source.compactionId === 'string' && source.compactionId.length > 0
+    && source.compactionId === previous.data.compactionId
+    && source.sourceCommandId === undefined && previous.data.sourceCommandId === undefined
+    && refs[1] === previous.seq && refs.length === shadowed.length + 2
+    && shadowed.every((seq, i) => seq === refs[i + 2]);
+}
+
+// DSH journals its own step context as user/message rows alongside the real input.
+// Only skip these native projections; inbox admissions and unknown message sources
+// can carry a competing command, even when they have no RPC ID.
+function isStepContext(source) {
+  if (!source || source.rpcId !== undefined) return false;
+  if (source.kind === 'agent-instructions') return source.form === 'instructions' && Array.isArray(source.changes);
+  return (source.kind === 'runtime-context' || source.kind === 'time-context')
+    && source.form === 'snapshot' && Array.isArray(source.sections);
+}
+
+const PASSIVE_CONTEXT = 'plugin:lobsterai/passive-context';
+
+function rememberContext(event, ids, requestId) {
+  if (event.type === PASSIVE_CONTEXT && event.ignorable === true && typeof event.data?.id === 'string') {
+    ids.set(event.data.id, event.data.kind);
+  } else if (event.type === 'plugin:lobsterai/quiet-job-receipt' && event.ignorable === true
+    && typeof event.data?.id === 'string' && /^bash-[a-f0-9]{16}$/u.test(event.data.jobId)) {
+    ids.set(event.data.id, { jobId: event.data.jobId });
+  } else if (event.type === 'plugin:lobsterai/skill-invocation' && event.ignorable === true
+    && typeof requestId === 'string' && event.data?.requestId === requestId && typeof event.data.id === 'string') {
+    ids.set(event.data.id, { name: event.data.name, inputId: event.data.inputId });
+  }
+}
+
+function attestedContext(message, ids, originalInputs) {
+  const source = message?.source;
+  if (!source || source.rpcId !== undefined || !ids.has(message.id)) return false;
+  const origin = ids.get(message.id);
+  if (source.kind === 'tool-jobs' && origin?.jobId) {
+    const receipt = 'Background job settled: ' + origin.jobId;
+    return source.form === 'notice' && source.summary === receipt && message.role === 'user'
+      && message.content?.length === 1 && message.content[0]?.type === 'text' && message.content[0].text === receipt;
+  }
+  if (source.kind === 'skill-invocation') return source.form === 'instructions' && typeof source.name === 'string'
+    && origin?.name === source.name && originalInputs?.has(origin.inputId) === true;
+  if (origin !== source.kind) return false;
+  switch (source.kind) {
+    case 'skill-catalog': return source.form === 'catalog' && Array.isArray(source.entries);
+    case 'working-directory': return true;
+    case 'model-selection':
+    case 'repeat-tool-reminder': return source.form === 'notice' && typeof source.summary === 'string';
+    default: return false;
+  }
+}
+
+// A fresh locally admitted send_message can resume a previously mobile child.
+// Its tool permissions apply only in the one native turn consuming that relay.
+export function ownsLocalChildRelay(agent, parentId, messageIds) {
+  if (!messageIds?.size || agent?.status !== 'running' || agent.inbox?.hasPending
+    || agent.session.header?.origin !== 'subagent' || agent.session.header.parentSession !== parentId) return false;
+  const session = agent.session;
+  const windowStart = Math.max(session.inheritedEventCount, session.seq - 1024);
+  const ids = new Map();
+  let open = false, linked = false, foreign = false;
+  for (const event of session.snapshotEvents(windowStart)) {
+    rememberContext(event, ids);
+    if (event.type === 'turn/start') { open = true; linked = false; foreign = false; }
+    if (event.type === 'turn/end') open = false;
+    if (!open || event.type !== 'user/message') continue;
+    const message = event.data;
+    if (attestedContext(message, ids) || isStepContext(message.source)) continue;
+    if (message.source?.kind === 'agent-message' && message.source.form === 'relay' && message.source.rpcId === undefined
+      && message.source.senderSessionId === parentId && messageIds.has(message.id)) linked = true;
+    else foreign = true;
+  }
+  return open && linked && !foreign;
+}
+
+// dsh-user-approval.setPolicy synchronously appends approval/policy and injects
+// exactly one next-step notice. This pair is also present in older journals.
+const approvalPolicyNames = new Map([['ask', 'ask the user for approval'], ['never', 'never ask the user for approval']]);
+function matchesPolicyNotice(message, text) {
+  return typeof text === 'string' && typeof message?.id === 'string' && message.id.length > 0 && message.role === 'user'
+    && message.source?.kind === 'user-approval' && message.source.rpcId === undefined
+    && message.content?.length === 1 && message.content[0]?.type === 'text' && message.content[0].text === text;
+}
+
+export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, interaction, localSteerIds, desktopStop = false, recordLimit = PAGE_SIZE) {
+  const linkedSteers = new Set(Array.isArray(localSteerIds) ? localSteerIds : []);
+  const replay = Number.isSafeInteger(afterSeq) && afterSeq >= -1;
+  const records = [];
+  let turnRecords = [];
+  let hasMore = false;
+  const queues = { 'next-turn': [], 'next-step': [] };
+  const inheritedIds = new Set();
+  const passiveIds = new Map();
+  const policyNotices = new Map();
+  let policyName, expectedNotice;
+  let policyNoticeInTurn = false;
+  const pendingChildren = new Set();
+  const externalChildren = new Set();
+  const pendingCalls = new Map();
+  const claimedMessages = new Set();
+  const originalInputs = new Set();
+  let accepted = false;
+  let openTurn = null;
+  let ownedTurn = null;
+  let sharedTurn = false;
+  let foreignInput = false;
+  let consumedOwnMessage = false;
+  let consumedLocalSteer = false;
+  let ambiguousChildren = false;
+  let turnChildren = new Set();
+  let status = UNKNOWN;
+  const sourceId = message => ['user', 'retry'].includes(message?.source?.kind) ? message.source.rpcId : undefined;
+  const owns = message => !inheritedIds.has(message.id) && sourceId(message) === requestId;
+  const claim = message => {
+    if (openTurn === null || attestedContext(message, passiveIds, originalInputs)) return;
+    if (policyNotices.has(message.id)) {
+      if (matchesPolicyNotice(message, policyNotices.get(message.id))) {
+        policyNoticeInTurn = true;
+        return;
+      }
+      sharedTurn = true;
+      foreignInput = true;
+    }
+    if (claimedMessages.has(message.id)) return;
+    claimedMessages.add(message.id);
+    if (owns(message)) {
+      originalInputs.add(message.id);
+      ownedTurn = openTurn;
+      status = 'running';
+    } else if (!ambiguousChildren && message.source?.kind === 'subagent-settled' && pendingChildren.has(message.source.senderSessionId)) {
+      ownedTurn = openTurn;
+      status = 'running';
+      pendingChildren.delete(message.source.senderSessionId);
+    } else {
+      sharedTurn = true;
+      if (inheritedIds.has(message.id) || message.source?.kind !== 'user' || !linkedSteers.has(sourceId(message))) foreignInput = true;
+    }
+  };
+  let previous;
+  for (const event of events) {
+    const { type, seq, data } = event;
+    const inherited = seq < inheritedCount;
+    if (!inherited && expectedNotice && expectedNotice.seq === seq && type === 'agent/inbox/spliced' && data.target === 'next-step'
+      && !data.removedCount && data.inserted?.length === 1 && matchesPolicyNotice(data.inserted[0], expectedNotice.text)) {
+      policyNotices.set(data.inserted[0].id, expectedNotice.text);
+    }
+    expectedNotice = undefined;
+    if (type === 'approval/policy') {
+      const next = approvalPolicyNames.get(data.policy);
+      if (!inherited && policyName && next && next !== policyName) {
+        expectedNotice = { seq: seq + 1, text: `The user changed the approval policy from "${policyName}" to "${next}".` };
+      }
+      policyName = next;
+    }
+    const replacement = isCompactionReplacement(event, previous);
+    previous = inherited ? undefined : event;
+    if (replacement) continue;
+    if (!inherited) rememberContext(event, passiveIds, requestId);
+    if (type === 'turn/start') pendingCalls.clear();
+    if (!inherited && openTurn !== null && (ownedTurn === openTurn || consumedLocalSteer)
+      && (type === 'subagent/catalog' || type === 'tool/result' && data.meta?.kind === 'activation')) {
+      const childId = data.childId ?? data.meta?.childId;
+      if (typeof childId !== 'string' || !childId) return { status: UNKNOWN };
+      if (ownedTurn === openTurn) pendingChildren.add(childId);
+      turnChildren.add(childId);
+      if (data.mode === 'external') externalChildren.add(childId);
+    }
+    if (!inherited && openTurn !== null && ownedTurn === openTurn && type === 'tool/call') pendingCalls.set(data.callId, data.name);
+    if (type === 'tool/result') pendingCalls.delete(data.callId ?? data.message?.toolCallId ?? data.message?.callId);
+    if (type === 'agent/inbox/spliced') {
+      const queue = queues[data.target];
+      const count = data.removedCount ?? 0;
+      if (!queue || !Array.isArray(data.inserted) || !Number.isSafeInteger(data.start)
+        || !Number.isSafeInteger(count) || count < 0 || data.start < 0
+        || data.start + count > queue.length) return { status: UNKNOWN };
+      const removed = queue.splice(data.start, count, ...data.inserted);
+      if (inherited) { for (const message of data.inserted) inheritedIds.add(message.id); continue; }
+      if (data.outcome === 'canceled' && removed.some(owns)) status = CANCELLED;
+      else if (!data.outcome) for (const message of removed) claim(message);
+      if (data.inserted.some(owns)) { accepted = true; status = 'queued'; }
+    } else if (type === 'user/message') {
+      if (isStepContext(data.source) || attestedContext(data, passiveIds, originalInputs)) continue;
+      if (inherited) inheritedIds.add(data.id);
+      else {
+        if (owns(data)) { accepted = true; consumedOwnMessage = true; }
+        claim(data);
+        if (openTurn !== null && !inheritedIds.has(data.id) && data.source?.kind === 'user' && linkedSteers.has(sourceId(data))) consumedLocalSteer = true;
+        if (replay && openTurn !== null && (ownedTurn === openTurn || consumedLocalSteer) && seq > afterSeq && turnRecords.length <= recordLimit
+          && data.source?.kind === 'user' && linkedSteers.has(sourceId(data))) turnRecords.push(event);
+      }
+    } else if (!inherited && type === 'turn/start') {
+      if (!Number.isSafeInteger(data.turn)) return { status: UNKNOWN };
+      turnRecords = [];
+      originalInputs.clear();
+      openTurn = data.turn;
+      policyNoticeInTurn = false;
+      sharedTurn = false;
+      foreignInput = false;
+      consumedOwnMessage = false;
+      consumedLocalSteer = false;
+      turnChildren = new Set();
+    } else if (replay && !inherited && openTurn !== null && (ownedTurn === openTurn || consumedLocalSteer)
+      && seq > afterSeq && ['assistant/message', 'tool/call', 'tool/result'].includes(type)) {
+      if (turnRecords.length <= recordLimit) turnRecords.push(event);
+    } else if (!inherited && type === 'turn/end' && openTurn !== null) {
+      if (data.turn !== openTurn) return { status: UNKNOWN };
+      if (replay && (ownedTurn === openTurn || consumedLocalSteer)
+        && (!sharedTurn || !foreignInput && (ownedTurn === openTurn ? consumedOwnMessage : consumedLocalSteer) && !turnChildren.size && !ambiguousChildren)) {
+        for (const row of turnRecords) {
+          if (records.length === recordLimit) { hasMore = true; break; }
+          records.push(row);
+        }
+      }
+      if (ownedTurn === openTurn || desktopStop && accepted && consumedLocalSteer && !foreignInput) {
+        const reason = data.reason?.kind;
+        if (sharedTurn && turnChildren.size) ambiguousChildren = true;
+        if (ambiguousChildren || sharedTurn && (foreignInput || !consumedOwnMessage && !(desktopStop && consumedLocalSteer))) status = UNKNOWN;
+        else if (reason === 'completed' || reason === 'max-tokens') status = pendingChildren.size ? 'running' : 'succeeded';
+        else if (reason === 'error' || reason === 'blocked') status = 'failed';
+        else if (reason === 'aborted' && data.reason?.reason?.kind === 'user') status = pendingChildren.size ? 'running' : CANCELLED;
+        else if (reason === 'interrupted' || reason === 'aborted') status = 'interrupted';
+        else status = UNKNOWN;
+      }
+      openTurn = null;
+    }
+  }
+  const queued = [...queues['next-turn'], ...queues['next-step']];
+  const pending = queued.filter(owns);
+  const interactionOwned = !!interaction && !policyNoticeInTurn && (interaction.childId
+    ? !ambiguousChildren && !sharedTurn && !externalChildren.has(interaction.childId) && pendingChildren.has(interaction.childId) && status === 'running'
+    : !ambiguousChildren && openTurn !== null && ownedTurn === openTurn && !sharedTurn && !!interaction.callId
+      && pendingCalls.get(interaction.callId) === interaction.toolName);
+  const mayCancelChildren = !policyNoticeInTurn && !ambiguousChildren && !sharedTurn && (openTurn === null || openTurn === ownedTurn)
+    && !queued.some(message => !attestedContext(message, passiveIds, originalInputs) && !owns(message) && !(message.source?.kind === 'subagent-settled' && pendingChildren.has(message.source.senderSessionId)));
+  const localTurn = !policyNoticeInTurn && desktopStop && accepted && openTurn !== null && !ambiguousChildren && !foreignInput
+    && (ownedTurn === openTurn || consumedLocalSteer) && (!sharedTurn || !turnChildren.size);
+  return { status: localTurn ? 'running' : status, accepted, ...(interaction ? { interactionOwned } : {}), ...(replay ? { records, hasMore } : {}), pendingItem: pending.length === 1 ? pending[0].id : undefined, turn: ownedTurn,
+    hasActiveRun: openTurn !== null || queued.length > 0 || pendingChildren.size > 0,
+    canCancel: !policyNoticeInTurn && (localTurn || !ambiguousChildren && ownedTurn !== null && ownedTurn === openTurn && !sharedTurn)
+      && (!pendingChildren.size || mayCancelChildren && ![...pendingChildren].some(id => externalChildren.has(id))),
+    cancellableChildren: mayCancelChildren ? [...pendingChildren].filter(id => !externalChildren.has(id)) : [] };
+}
+
+// Only the first anonymous activation of a native child belongs to this root.
+// A continued child can have the same session id and a different owner.
+function originalChild(child, parentId, interaction) {
+  const session = child?.session;
+  if (!session || session.header?.origin !== 'subagent' || session.header.parentSession !== parentId) return null;
+  let activation;
+  let open = false;
+  let started = false;
+  let continuation = false, receivedSettlement = false;
+  let pendingCall = false;
+  const children = new Set();
+  const contextIds = new Map();
+  for (const event of session.snapshotEvents(session.inheritedEventCount)) {
+    rememberContext(event, contextIds);
+    if (event.type === 'turn/start') {
+      if (open || continuation && !receivedSettlement) return null;
+      continuation = started;
+      open = true; started = true; receivedSettlement = false; pendingCall = false;
+    }
+    if (event.type === 'turn/end') open = false;
+    if (event.type === 'subagent/catalog') {
+      if (!open || event.data.mode === 'external' || typeof event.data.childId !== 'string') return null;
+      children.add(event.data.childId);
+    }
+    if (interaction?.callId && event.type === 'tool/call' && event.data.callId === interaction.callId) {
+      pendingCall = open && event.data.name === interaction.toolName;
+    }
+    if (interaction && event.type === 'tool/result'
+      && (event.data.callId ?? event.data.message?.toolCallId ?? event.data.message?.callId) === interaction.callId) pendingCall = false;
+    const messages = event.type === 'agent/inbox/spliced' ? event.data.inserted : event.type === 'user/message' ? [event.data] : [];
+    for (const message of messages) {
+      if (attestedContext(message, contextIds) || event.type === 'user/message' && isStepContext(message.source)) continue;
+      if (message.source?.kind === 'subagent-settled' && children.has(message.source.senderSessionId)) {
+        if (open && event.type === 'user/message') receivedSettlement = true;
+        continue;
+      }
+      if (!message.id || message.source?.kind !== 'user' || message.source.rpcId !== undefined || activation && activation !== message.id) return null;
+      activation = message.id;
+    }
+  }
+  if (!activation || !started || continuation && !receivedSettlement || (interaction && (!open || !pendingCall))) return null;
+  return { children, active: open && child.status === 'running', ended: !open && child.status !== 'running' && !child.inbox?.hasPending };
+}
+
+function cancelOriginalChildren(ctx, rootId, root, childIds) {
+  const agents = ctx.get('agents');
+  const subagents = ctx.get('subagents');
+  if (!subagents?.interrupt) return false;
+  const visit = (parentId, id, depth) => {
+    const state = originalChild(agents?.get(id), parentId);
+    if (!state || depth > 2) return false;
+    // Evaluate each sibling even when an earlier sibling has gone cold or was reused.
+    let verified = true;
+    for (const next of state.children) if (!visit(id, next, depth + 1)) verified = false;
+    if (state.active && verified) subagents.interrupt(id, { kind: 'ancestor', agent: root });
+    return verified && (state.active || state.ended);
+  };
+  let verified = true;
+  for (const id of childIds) if (!visit(rootId, id, 1)) verified = false;
+  return verified;
+}
+
+function* liveReplayEvents(session, revision) {
+  // eventAt reads the immutable prefix without allocating a second full session array.
+  for (let seq = 0; seq < revision; ++seq) yield session.eventAt(seq);
+}
+
+async function openForInspection(persistence, sessionId) {
+  try { return await persistence.open(sessionId, 'read'); }
+  catch (error) { if (error?.name === 'SessionPersistenceNotFoundError') return null; throw error; }
+}
+
+// Older desktops did not record the source of an overflow rollback. A seeded
+// session has no parent ID. Require its exact copied prefix and the failed
+// request at the cut before attributing a historical turn across this fork.
+function prefixHash(events, cut) {
+  const hash = createHash('sha256');
+  for (let i = 0; i < cut; i++) hash.update(JSON.stringify(events[i])).update('\n');
+  return hash.digest('hex');
+}
+
+async function rejectedPrefix(source, cut, requestId) {
+  const { events } = await source.read(0);
+  const admission = events[cut];
+  const input = admission?.data?.inserted;
+  if (admission?.type !== 'agent/inbox/spliced' || input?.length !== 1
+    || input[0].source?.kind !== 'user' || input[0].source.rpcId !== requestId) return;
+  const { status, turn, hasActiveRun } = inspectRemoteTurn(events, source.inheritedEventCount, requestId);
+  if (status !== 'failed' || hasActiveRun !== false) return;
+  const start = events.findIndex((event, i) => i > cut && event.type === 'turn/start');
+  const end = events.findIndex((event, i) => i > start && event.type === 'turn/end');
+  if (start < 0 || end < 0 || events[start].data.turn !== turn || events[end].data.turn !== turn
+    || events[end].data.reason?.error?.code !== 'CONTEXT_WINDOW_EXCEEDED'
+    || events.slice(start + 1, end).some(e => e.type === 'assistant/message' || e.type === 'tool/call')) return;
+  return prefixHash(events, cut);
+}
+
+async function matchesOverflowRollback(source, successor, requestId) {
+  const cut = successor.inheritedEventCount;
+  if (!Number.isSafeInteger(cut) || cut <= source.inheritedEventCount) return false;
+  // The bundled JSONL backend decodes its entire log on each read. Read each
+  // session once and retain only the source digest while loading its successor.
+  const expected = await rejectedPrefix(source, cut, requestId);
+  if (!expected) return false;
+  const { events } = await successor.read(0);
+  return events.length === cut + 1 && events[cut]?.type === 'session/end-seed'
+    && events[cut].data?.inherited === true && prefixHash(events, cut) === expected;
+}
+
+async function inspectOverflowRollback(ctx, sessionId, successorId, requestId) {
+  const persistence = ctx.get('sessionPersistence');
+  if (!persistence || typeof successorId !== 'string' || !successorId || successorId === sessionId) return { status: UNKNOWN };
+  const source = await openForInspection(persistence, sessionId);
+  if (!source) return { status: UNKNOWN };
+  try {
+    const successor = await openForInspection(persistence, successorId);
+    if (!successor) return { status: UNKNOWN };
+    try {
+      return await matchesOverflowRollback(source, successor, requestId)
+        && ctx.get('agents')?.get(sessionId)?.status !== 'running' && ctx.get('agents')?.get(successorId)?.status !== 'running'
+        ? { status: 'failed', hasActiveRun: false, overflowRollbackSession: successorId } : { status: UNKNOWN };
+    } finally { await successor.close(); }
+  } finally { await source.close(); }
+}
+
+export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = false) {
+  const { sessionId, requestId } = payload ?? {};
+  if (typeof sessionId !== 'string' || !sessionId || typeof requestId !== 'string' || !requestId) return { status: UNKNOWN };
+  if (payload.overflowRollbackSession !== undefined) {
+    if (cancel || desktopStop || payload.afterSeq !== undefined || payload.interaction) return { status: UNKNOWN };
+    return inspectOverflowRollback(ctx, sessionId, payload.overflowRollbackSession, requestId);
+  }
+  const replay = !cancel && !desktopStop && !payload.interaction && Number.isSafeInteger(payload.afterSeq) && payload.afterSeq >= -1;
+  const key = replay ? JSON.stringify([sessionId, requestId, payload.localSteerIds ?? null]) : undefined;
+  const agent = ctx.get('agents')?.get(sessionId);
+  if (agent) {
+    const inspect = () => {
+      const revision = replay && Number.isSafeInteger(agent.session.seq) ? agent.session.seq : undefined;
+      let evidence = replay && replayPage(agent.session, key, revision, payload.afterSeq);
+      if (!evidence) {
+        const events = revision !== undefined && agent.session.eventAt ? liveReplayEvents(agent.session, revision) : agent.session.snapshotEvents(0);
+        evidence = inspectRemoteTurn(events, agent.session.inheritedEventCount,
+          requestId, cancel ? undefined : payload.afterSeq, payload.interaction, (!cancel || desktopStop) && !payload.interaction ? payload.localSteerIds : undefined,
+          desktopStop, revision !== undefined ? WINDOW_SIZE : PAGE_SIZE);
+        if (revision !== undefined) evidence = replayPage(agent.session, key, revision, payload.afterSeq, evidence);
+      }
+      if (evidence.interactionOwned && payload.interaction?.childId) {
+        evidence.interactionOwned = originalChild(ctx.get('agents')?.get(payload.interaction.childId), sessionId, payload.interaction)?.active === true;
+      }
+      return agent.status === 'running' || agent.inbox?.hasPending ? { ...evidence, hasActiveRun: true } : evidence;
+    };
+    let evidence = inspect();
+    if (desktopStop && cancel && evidence.accepted && Array.isArray(payload.localSteerIds) && agent.inbox) {
+      const linked = new Set(payload.localSteerIds);
+      for (const item of [...agent.inbox.nextTurn, ...agent.inbox.nextStep]) {
+        if (item.source?.kind === 'user' && linked.has(item.source.rpcId)) agent.inbox.remove(item.id);
+      }
+      evidence = inspect();
+    }
+    if (cancel && evidence.status === 'queued' && evidence.pendingItem) {
+      const item = [...agent.inbox.nextTurn, ...agent.inbox.nextStep].find(message => message.id === evidence.pendingItem);
+      if (item?.source?.rpcId === requestId) agent.inbox.remove(item.id);
+      return inspect();
+    }
+    if (cancel && evidence.status === 'running' && evidence.cancellableChildren?.length) {
+      if (!cancelOriginalChildren(ctx, sessionId, agent, evidence.cancellableChildren)) return { ...evidence, canCancel: false };
+    }
+    if (cancel && evidence.canCancel && evidence.status === 'running') {
+      // No await between the conditional proof and cancellation on the host event loop.
+      agent.cancel({ kind: 'user' }, { keepInbox: true });
+    }
+    return cancel ? inspect() : evidence;
+  }
+  const persistence = ctx.get('sessionPersistence');
+  if (!persistence) return { status: UNKNOWN };
+  // Read durable data directly. The standard cold presentation adds synthetic interruption events.
+  const revision = replay && persistence.stat ? (await persistence.stat(sessionId))?.revision : undefined;
+  if (revision !== undefined) {
+    const cached = replayPage(persistence, key, revision, payload.afterSeq);
+    if (cached) return cached;
+  }
+  const handle = await openForInspection(persistence, sessionId);
+  if (!handle) return { status: UNKNOWN };
+  try {
+    const { events } = await handle.read(0);
+    const evidence = inspectRemoteTurn(events, handle.inheritedEventCount, requestId, cancel ? undefined : payload.afterSeq,
+      payload.interaction, (!cancel || desktopStop) && !payload.interaction ? payload.localSteerIds : undefined, desktopStop,
+      revision !== undefined ? WINDOW_SIZE : PAGE_SIZE);
+    // A cold log cannot attest current ownership of a live tool/turn.
+    const cold = { ...evidence, canCancel: false };
+    if (evidence.status === 'running' && evidence.accepted && evidence.canCancel && !evidence.cancellableChildren.length) cold.mayRepairInterruptedTurn = true;
+    if (cold.status === 'running' || cold.status === 'queued') { cold.status = UNKNOWN; cold.interactionOwned = false; }
+    if (revision === undefined) return cold;
+    if ((await persistence.stat(sessionId))?.revision !== revision) return { status: UNKNOWN };
+    return replayPage(persistence, key, revision, payload.afterSeq, cold);
+  } finally {
+    await handle.close();
+  }
+}
+
+// Only DSH's exclusive writer can establish that an open journal tail lost its owner.
+export async function repairInterruptedRemoteTurn(ctx, payload, interruptedTurnClosers) {
+  const { sessionId, requestId } = payload ?? {};
+  if (typeof sessionId !== 'string' || !sessionId || typeof requestId !== 'string' || !requestId
+    || ctx.get('agents')?.get(sessionId)) return false;
+  const persistence = ctx.get('sessionPersistence');
+  if (!persistence) return false;
+  let writer;
+  try {
+    writer = await persistence.open(sessionId, 'write');
+  } catch (error) {
+    if (error?.name === 'SessionAlreadyOwnedError' || error?.name === 'SessionPersistenceNotFoundError') return false;
+    throw error;
+  }
+  try {
+    const { events } = await writer.read(0);
+    const inspect = rows => inspectRemoteTurn(rows, writer.inheritedEventCount, requestId);
+    const current = inspect(events);
+    if (!current.accepted || current.status !== 'running' || !current.canCancel || current.cancellableChildren.length) return false;
+    // Use the same tool-result and turn closers as native resume, without activating an agent.
+    const closers = interruptedTurnClosers(events);
+    if (!closers.length) return false;
+    const repaired = inspect([...events, ...closers]);
+    if (repaired.status !== 'interrupted' || repaired.hasActiveRun) return false;
+    await writer.append(closers);
+    await writer.flush();
+    return true;
+  } finally {
+    await writer.close();
+  }
+}
+
+export async function inspectDecisionReceipt(ctx, payload) {
+  const { sessionId, eventId, outcomeHash } = payload ?? {};
+  if (!sessionId || !eventId || !/^[0-9a-f]{64}$/u.test(outcomeHash)) return { matched: false };
+  const check = events => events.some(event => event.type === 'plugin:lobsterai/remote-decision' && event.ignorable === true
+    && event.data.eventId === eventId && event.data.outcomeHash === outcomeHash);
+  const live = ctx.get('sessions')?.get(sessionId);
+  if (live) {
+    const matched = check(live.snapshotEvents(live.inheritedEventCount));
+    if (matched && !await ctx.get('sessions').flush(live)) throw new Error('Decision receipt durability unavailable');
+    return { matched };
+  }
+  const store = ctx.get('sessionPersistence');
+  if (!store) return { matched: false };
+  const handle = await openForInspection(store, sessionId);
+  if (!handle) return { matched: false };
+  try {
+    const { events } = await handle.read(handle.inheritedEventCount);
+    return { matched: check(events) };
+  } finally {
+    await handle.close();
+  }
+}

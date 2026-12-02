@@ -242,6 +242,7 @@ export class DesktopCompanionManager {
   private activeOrbDisplayId: number | undefined;
   private snooze: DesktopCompanionSnooze | null;
   private revision = 0;
+  private accountRevision = 0;
   private shortcutUnavailable = false;
   private registeredShortcut = '';
   private disposing = false;
@@ -538,6 +539,42 @@ export class DesktopCompanionManager {
     if (this.pendingPanelSource) { this.pendingPanelSource = null; return; }
     if (this.panelVisible) this.hidePanel();
     else this.showPanel(source);
+  }
+
+  resetForAccountChange(preserveLoginRequest = false): void {
+    const loginSource = preserveLoginRequest ? this.login.pendingSource : null;
+    if (!loginSource) {
+      this.login.clear();
+      this.languageTools.dropLoginResume();
+    }
+    this.accountRevision += 1;
+    this.quickAnswer.dispose();
+    this.sessionId = null;
+    this.draft = normalizeCompanionDraft(null);
+    this.options.store.set(DesktopCompanionStoreKey.Session, null);
+    this.flushDraft();
+    this.pendingMainPage = null;
+    this.pendingPanelSource = null;
+    this.panelOpenRevision++;
+    this.contextInspectSeq++;
+    this.contextSnapshot = null;
+    this.contextMenu.hide();
+    this.panelVisible = false;
+    this.panelShowRevision = null;
+    this.panelLoginVisible = false;
+    this.results.resetForAccountChange();
+    this.panel?.destroy();
+    this.panel = null;
+    this.hideOrb();
+    this.stage.resetForAccountChange();
+    // Only an explicitly requested guest sign-in may keep its unanswered selection card.
+    if (loginSource !== AnalyticsSource.Selection) this.selection.resetForAccountChange();
+    this.resetLanguageTools();
+    this.dragProximity.stop();
+    this.fileDragActive = false;
+    this.draggedFiles = [];
+    this.applyActivity();
+    this.publish();
   }
 
   resetLanguageTools(): void { this.languageTools.reset(); this.clearTaskAnalytics(); }
@@ -1170,6 +1207,7 @@ export class DesktopCompanionManager {
       await dialog.showMessageBox({ type: 'info', message: t('desktopCompanionLauncherFilesFull') });
       return;
     }
+    const accountRevision = this.accountRevision;
     this.choosingFiles = true;
     let paths: string[] = [];
     let failed = false;
@@ -1191,6 +1229,7 @@ export class DesktopCompanionManager {
     } finally {
       this.choosingFiles = false;
     }
+    if (this.disposing || accountRevision !== this.accountRevision) return;
     const attachments = paths.slice(0, MAX_DRAFT_ATTACHMENTS).map(filePath => {
       let isDirectory = false;
       try { isDirectory = fs.statSync(filePath).isDirectory(); } catch { /* treat as regular file */ }
@@ -1236,6 +1275,7 @@ export class DesktopCompanionManager {
     }
     const finish = this.analytics.tool({ source, tool: CompanionAnalyticsTool.Screenshot });
     this.capturing = true;
+    const accountRevision = this.accountRevision;
     const restorePanel = this.panelVisible;
     this.hidePanel();
     this.stage.clear();
@@ -1253,15 +1293,16 @@ export class DesktopCompanionManager {
       if (permissionMissing) console.warn('[DesktopCompanion] Screenshot needs Screen Recording permission');
       else console.error('[DesktopCompanion] Screenshot failed', error);
     } finally {
-      finish(failed ? AnalyticsOutcome.Failed : attachment ? AnalyticsOutcome.Success : AnalyticsOutcome.Cancelled);
+      const currentAccount = accountRevision === this.accountRevision;
+      finish(!currentAccount ? AnalyticsOutcome.Cancelled : failed ? AnalyticsOutcome.Failed : attachment ? AnalyticsOutcome.Success : AnalyticsOutcome.Cancelled);
       this.capturing = false;
       if (!this.disposing) {
         this.applyActivity();
-        if (attachment) this.openPanelWithAttachments([attachment], source, prompt);
-        else if (restorePanel) this.showPanel();
+        if (currentAccount && attachment) this.openPanelWithAttachments([attachment], source, prompt);
+        else if (currentAccount && restorePanel) this.showPanel();
       }
     }
-    if (failed && !this.disposing) {
+    if (failed && !this.disposing && accountRevision === this.accountRevision) {
       if (permissionMissing) this.permissionGuide.explain(CompanionPermissionValue.ScreenRecording);
       else await dialog.showMessageBox({ type: 'error', message: t('desktopCompanionScreenshotFailed') });
     }

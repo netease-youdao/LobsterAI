@@ -1,6 +1,7 @@
 import type { OpenClawSessionPatch } from '../../../common/openclawSession';
 import type { UsageContext } from '../../../shared/analytics/usage';
 import type { CoworkStagedAttachmentInput } from '../../../shared/attachments/types';
+import type { ApprovalDecisionOptions, ApprovalDecisionOutcome, ApprovalReconcileOptions, ApprovalState, DualApprovalConfiguration } from '../../../shared/cowork/approval';
 import type { CoworkBrowserAnnotationMessageBatch } from '../../../shared/cowork/browserAnnotations';
 import type {
   CoworkBtwAbortResponse,
@@ -17,8 +18,10 @@ import type {
   ResolvedKitCapabilities,
 } from '../../../shared/kit/constants';
 import type { MediaSelection } from '../../../shared/media/defaultPolicy';
+import type { LocalQuestionState, QuestionAnswers, QuestionDecisionOptions, QuestionDecisionOutcome, QuestionStatus } from '../../../shared/remote/questions';
 import type { SkinWorkflowKind } from '../../../shared/skin/constants';
 import type { CoworkMessage, CoworkSessionStatus } from '../../coworkStore';
+import type { QuestionRegistration } from '../../remote/remoteQuestionService';
 
 export type CoworkAgentEngine = 'dsh';
 
@@ -43,7 +46,12 @@ export interface PermissionRequest {
   toolName: string;
   toolInput: Record<string, unknown>;
   toolUseId?: string | null;
+  approval?: ApprovalState;
 }
+
+export const CoworkRuntimeDiagnosticEvent = { ExecutionAccepted: 'executionAccepted', RunReconciliationRequired: 'runReconciliationRequired' } as const;
+
+export const CoworkRuntimeLifecycleEvent = { GatewayReady: 'gatewayReady' } as const;
 
 /** Captured before stop clears the active turn and its gateway run ids. */
 export type CoworkStoppedTurn = {
@@ -54,6 +62,9 @@ export type CoworkStoppedTurn = {
 };
 
 export interface CoworkRuntimeEvents {
+  [CoworkRuntimeLifecycleEvent.GatewayReady]: () => void;
+  [CoworkRuntimeDiagnosticEvent.RunReconciliationRequired]: (sessionId: string, nativeRequestId: string) => void;
+  [CoworkRuntimeDiagnosticEvent.ExecutionAccepted]: (sessionId: string, gatewayRunId: string) => void;
   message: (sessionId: string, message: CoworkMessage, beforeMessageId?: string) => void;
   messageUpdate: (sessionId: string, messageId: string, content: string, metadata?: Record<string, unknown>) => void;
   sessionStatus: (sessionId: string, status: CoworkSessionStatus) => void;
@@ -63,6 +74,8 @@ export interface CoworkRuntimeEvents {
   contextMaintenance: (sessionId: string, active: boolean) => void;
   permissionRequest: (sessionId: string, request: PermissionRequest) => void;
   permissionResolved: (sessionId: string, requestId: string) => void;
+  permissionState: (sessionId: string, state: ApprovalState) => void;
+  runTermination: (sessionId: string, requestId: string, status: 'succeeded' | 'failed' | 'cancelled' | 'interrupted') => void;
   complete: (sessionId: string, claudeSessionId: string | null) => void;
   error: (sessionId: string, error: string) => void;
   sessionStopped: (sessionId: string, turn?: CoworkStoppedTurn) => void;
@@ -127,6 +140,7 @@ export type CoworkLocalMediaAttachment = {
   localPath: string;
   mimeType?: string;
   name?: string;
+  weixinFileKeys?: string[];
 };
 
 export type CoworkMediaAttachmentRef = {
@@ -145,7 +159,24 @@ export type CoworkMediaAttachmentRef = {
 
 export type CoworkMediaSelection = MediaSelection;
 
+export interface CoworkSteerDispatch {
+  checkAccess(): void;
+  submitContinuation(): Promise<void>;
+}
+
+/** Internal DSH dispatch hooks installed only by the desktop command service. */
+export interface CoworkRemoteTurnOptions {
+  readonly verifyFilesBeforeDispatch?: () => Promise<void>;
+  readonly beforeDispatch: (nativeSessionId: string, requestId: string) => void;
+  readonly onAccepted: (nativeSessionId: string, requestId: string) => void;
+  readonly assertDelegate: (targetAgentId: string, callerAgentId?: string) => void;
+  readonly allowedAgentIds: readonly string[];
+}
+
 export type CoworkStartOptions = {
+  imSessionTitle?: string;
+  remoteTurn?: CoworkRemoteTurnOptions;
+  localTurnEvidence?: Pick<CoworkRemoteTurnOptions, 'beforeDispatch' | 'onAccepted'> & { notDispatched?: () => void };
   submissionOwner?: string;
   requestId?: string;
   checkAccount?: () => void;
@@ -174,6 +205,9 @@ export type CoworkStartOptions = {
 };
 
 export type CoworkContinueOptions = {
+  imSessionTitle?: string;
+  remoteTurn?: CoworkRemoteTurnOptions;
+  localTurnEvidence?: Pick<CoworkRemoteTurnOptions, 'beforeDispatch' | 'onAccepted'> & { notDispatched?: () => void };
   submissionOwner?: string;
   checkAccount?: () => void;
   /** The edit operation and acceptance callback belong to the main process. */
@@ -206,6 +240,23 @@ export interface CoworkSessionPatchResult {
   thinkingLevel?: string;
 }
 
+export interface CoworkSessionRecoverySnapshot {
+  gatewayBootId: string;
+  gatewayProcessPid?: number;
+  previousWriterStopped?: boolean;
+  sessionKey: string;
+  runId?: string;
+  hasActiveRun?: boolean;
+  status: 'unknown' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
+  configuration?: { modelOverride: string; thinkingLevel: string };
+}
+
+export type CoworkModelProjection = Partial<Pick<import('../../coworkStore').CoworkSession,
+  'modelPresetId' | 'contextWindowOverride' | 'contextWindowOwnerKey'>>;
+export type CoworkModelConfigurationWriter = (sessionId: string, patch: OpenClawSessionPatch,
+  projection: CoworkModelProjection) => Promise<CoworkSessionPatchResult | void>;
+export interface CoworkModelOperationProof { nativeId: string; targetHash: string }
+
 export interface CoworkRuntime {
   on<U extends keyof CoworkRuntimeEvents>(
     event: U,
@@ -217,7 +268,7 @@ export interface CoworkRuntime {
   ): this;
   startSession(sessionId: string, prompt: string, options?: CoworkStartOptions): Promise<void>;
   continueSession(sessionId: string, prompt: string, options?: CoworkContinueOptions): Promise<void>;
-  forkDshSession?(sessionId: string, atSeq?: number): Promise<{ dshSessionId: string; storedSessionId: string }>;
+  forkDshSession?(sessionId: string, atSeq?: number, assertCurrent?: () => void): Promise<{ dshSessionId: string; storedSessionId: string; discard?: () => Promise<void> }>;
   updateQueuedMessage?(
     sessionId: string,
     itemId: string,
@@ -230,15 +281,41 @@ export interface CoworkRuntime {
   reconcileMessageVersionSwitch?(sessionId: string): Promise<void>;
   submitBtw?(sessionId: string, question: string, runId: string): Promise<CoworkBtwSubmitResponse>;
   abortBtw?(sessionId: string, runId: string): Promise<CoworkBtwAbortResponse>;
-  submitSteer?(sessionId: string, text: string, clientSteerId: string): Promise<CoworkSteerResponse>;
-  runGoalCommand?(sessionId: string, command: string): Promise<CoworkGoal | null>;
+  submitSteer?(sessionId: string, text: string, clientSteerId: string, dispatch?: CoworkSteerDispatch): Promise<CoworkSteerResponse>;
+  runGoalCommand?(sessionId: string, command: string, checkAccess?: () => void): Promise<CoworkGoal | null>;
+  patchRemoteSession?(sessionId: string, patch: OpenClawSessionPatch, beforeDispatch: (proof?: CoworkModelOperationProof) => void, operationId: string, check: () => void, localWhenUnbound?: boolean): Promise<CoworkSessionPatchResult | void>;
+  queryModelOperation?(sessionId: string, operationId: string, proof: CoworkModelOperationProof): Promise<boolean | { matched: true; reasoningFallback: true } | typeof import('../../../shared/remote/input').RemoteInputOperationPhase.KnownNotApplied>;
   patchSession?(sessionId: string, patch: OpenClawSessionPatch): Promise<CoworkSessionPatchResult | void>;
+  getRecoveryGatewayBootId?(): string;
+  getRecoveryGatewayProcessPid?(): number | undefined;
+  querySessionRecovery?(sessionId: string, gatewayRunId?: string, writerPid?: number, beforeApply?: () => void): Promise<CoworkSessionRecoverySnapshot | null>;
+  restoreSessionObservation?(sessionId: string, remoteRunId: string, snapshot: CoworkSessionRecoverySnapshot, beforeApply?: () => void): boolean;
   getContextUsage?(sessionId: string): Promise<CoworkContextUsage | null>;
   compactContext?(sessionId: string): Promise<{ compacted: boolean; reason?: string; usage?: CoworkContextUsage | null }>;
   getForkCompactionSummary?(sessionId: string, beforeCreatedAt?: number): Promise<CoworkForkCompactionSummary | null>;
   stopSession(sessionId: string): void;
+  stopDesktopSession?(sessionId: string, checkAccess?: () => void): Promise<boolean>;
+  cancelSessionConfirmed?(sessionId: string, timeoutMs?: number, checkAccess?: () => void): Promise<boolean>;
+  respondToPermissionConfirmed?(requestId: string, result: PermissionResult, options?: ApprovalDecisionOptions): Promise<ApprovalDecisionOutcome>;
+  getPermissionState?(requestId: string): ApprovalState | null;
+  isLocalOnlyInteraction?(id: string): boolean;
+  listPendingPermissions?(): Array<{ sessionId: string; request: PermissionRequest }>;
+  getApprovalSubmission?(submissionId: string): ApprovalDecisionOutcome | null;
+  reconcileApprovalSubmission?(submissionId: string, options?: ApprovalReconcileOptions): Promise<ApprovalDecisionOutcome | null>;
+  configureDualApproval?(configuration: DualApprovalConfiguration): void;
+  supportsDualApproval?(): boolean;
+  supportsRemoteTurns?(): boolean;
+  supportsRemoteQuestions?(): boolean;
+  probeRemoteDecisions?(): Promise<boolean>;
+  expirePermissions?(now?: number): void;
+  closeSessionPermissions?(sessionId: string, runId: string | null, status?: 'cancelled' | 'expired' | 'superseded'): void;
   stopAllSessions(): void;
   respondToPermission(requestId: string, result: PermissionResult): void | Promise<void>;
+  registerQuestion?(input: QuestionRegistration): LocalQuestionState | null;
+  settleQuestion?(requestId: string, result: { status: Exclude<QuestionStatus, 'pending'>; answers?: QuestionAnswers }): void;
+  getQuestionState?(requestId: string): LocalQuestionState | null;
+  respondToQuestionConfirmed?(requestId: string, result: PermissionResult, options?: QuestionDecisionOptions): Promise<QuestionDecisionOutcome>;
+  reconcileQuestionSubmission?(submissionId: string): Promise<QuestionDecisionOutcome | null>;
   getPendingQuestions?(): Array<PermissionRequest & { sessionId: string }>;
   isSessionActive(sessionId: string): boolean;
   /** OpenClaw run ids of the session's current turn; empty when no turn is active. */

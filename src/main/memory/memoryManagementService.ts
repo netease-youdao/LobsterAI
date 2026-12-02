@@ -12,6 +12,8 @@ import {
   type CoworkUserMemoryEntry,
   type CoworkUserMemorySourceSummary,
 } from '../../shared/cowork/constants';
+import type { RemoteOwner } from '../../shared/remote/constants';
+import { scopedSessionVisibilitySql } from '../agentOwnership';
 import {
   getMemoryBaseFingerprint,
   type LobsterMemoryService,
@@ -178,7 +180,21 @@ function buildSourceSummary(rows: SqliteMemorySourceRow[]): {
   };
 }
 
-function loadLegacyMemoryIndex(db: Database.Database | null): {
+function legacyMemoryVisibility(db: Database.Database, actor?: RemoteOwner | null) {
+  if (actor === undefined || !tableExists(db, 'user_memory_sources')) return { sql: '1=1', parameters: [] };
+  const relation = 's.memory_id=user_memories.id';
+  if (!getTableColumns(db, 'user_memory_sources').has('session_id') || !tableExists(db, 'cowork_session_ownership')) {
+    return { sql: `NOT EXISTS (SELECT 1 FROM user_memory_sources s WHERE ${relation})`, parameters: [] };
+  }
+  const access = scopedSessionVisibilitySql(db, actor, 'cs');
+  return {
+    sql: `NOT EXISTS (SELECT 1 FROM user_memory_sources s LEFT JOIN cowork_sessions cs ON cs.id=s.session_id
+      WHERE ${relation} AND s.session_id IS NOT NULL AND (cs.id IS NULL OR NOT (${access.sql})))`,
+    parameters: access.parameters,
+  };
+}
+
+function loadLegacyMemoryIndex(db: Database.Database | null, actor?: RemoteOwner | null): {
   activeByFingerprint: Map<string, LegacyMemoryMetadata>;
   staleEntries: LegacyMemoryMetadata[];
   deletedEntries: LegacyMemoryMetadata[];
@@ -209,9 +225,10 @@ function loadLegacyMemoryIndex(db: Database.Database | null): {
   ].join(', ');
   const orderCol = memoryCols.has('updated_at') ? 'updated_at DESC, ROWID DESC' : 'ROWID DESC';
 
+  const visibility = legacyMemoryVisibility(db, actor);
   const memoryRows = db
-    .prepare(`SELECT ${selectCols} FROM user_memories ORDER BY ${orderCol}`)
-    .all() as SqliteMemoryRow[];
+    .prepare(`SELECT ${selectCols} FROM user_memories WHERE ${visibility.sql} ORDER BY ${orderCol}`)
+    .all(...visibility.parameters) as SqliteMemoryRow[];
 
   const sourcesByMemoryId = new Map<string, SqliteMemorySourceRow[]>();
   if (tableExists(db, 'user_memory_sources')) {
@@ -360,17 +377,19 @@ function findMatchingSqliteMemoryIds(
   db: Database.Database,
   targetFingerprint: string,
   statuses: readonly CoworkMemoryStatus[],
+  actor?: RemoteOwner | null,
 ): string[] {
   if (!tableExists(db, 'user_memories')) return [];
   const cols = getTableColumns(db, 'user_memories');
   if (!cols.has('id') || !cols.has('text')) return [];
 
   const statusPlaceholders = statuses.map(() => '?').join(', ');
-  const statusFilter = cols.has('status') ? `WHERE status IN (${statusPlaceholders})` : '';
+  const visibility = legacyMemoryVisibility(db, actor);
+  const statusFilter = cols.has('status') ? `AND status IN (${statusPlaceholders})` : '';
   const selectCols = cols.has('fingerprint') ? 'id, text, fingerprint' : "id, text, '' AS fingerprint";
   const rows = db
-    .prepare(`SELECT ${selectCols} FROM user_memories ${statusFilter}`)
-    .all(...(cols.has('status') ? statuses : [])) as Array<{
+    .prepare(`SELECT ${selectCols} FROM user_memories WHERE ${visibility.sql} ${statusFilter}`)
+    .all(...visibility.parameters, ...(cols.has('status') ? statuses : [])) as Array<{
       id: string;
       text: string;
       fingerprint: string;
@@ -389,6 +408,7 @@ export function listManagedMemoryEntries(
   memoryService: LobsterMemoryService,
   db: Database.Database | null,
   input: ListMemoryEntriesOptions = {},
+  actor?: RemoteOwner | null,
 ): CoworkUserMemoryEntry[] {
   const agentId = resolveAgentId(input.agentId);
   const statusFilter = input.status || CoworkMemoryStatusFilter.All;
@@ -397,7 +417,7 @@ export function listManagedMemoryEntries(
 
   const isMainAgent = agentId === AgentId.Main;
   const legacyIndex = isMainAgent
-    ? loadLegacyMemoryIndex(db)
+    ? loadLegacyMemoryIndex(db, actor)
     : {
         activeByFingerprint: new Map<string, LegacyMemoryMetadata>(),
         staleEntries: [],
@@ -453,6 +473,7 @@ export function getManagedMemoryStats(
   memoryService: LobsterMemoryService,
   db: Database.Database | null,
   options: { agentId?: string } = {},
+  actor?: RemoteOwner | null,
 ): CoworkMemoryStats {
   const agentId = resolveAgentId(options.agentId);
   const activeEntries = memoryService.listMemories(agentId);
@@ -468,7 +489,7 @@ export function getManagedMemoryStats(
     };
   }
 
-  const legacyIndex = loadLegacyMemoryIndex(db);
+  const legacyIndex = loadLegacyMemoryIndex(db, actor);
   let explicit = 0;
   let implicit = 0;
 
@@ -506,11 +527,12 @@ export function createManagedMemoryEntry(
   memoryService: LobsterMemoryService,
   db: Database.Database | null,
   input: CreateMemoryEntryOptions,
+  actor?: RemoteOwner | null,
 ): CoworkUserMemoryEntry {
   const agentId = resolveAgentId(input.agentId);
   const entry = memoryService.addMemory(agentId, input.text, input.section);
   if (agentId === AgentId.Main) {
-    const { activeByFingerprint } = loadLegacyMemoryIndex(db);
+    const { activeByFingerprint } = loadLegacyMemoryIndex(db, actor);
     return enrichActiveEntry(entry, agentId, activeByFingerprint);
   }
   return {
@@ -528,6 +550,7 @@ export function updateManagedMemoryEntry(
   memoryService: LobsterMemoryService,
   db: Database.Database | null,
   input: UpdateMemoryEntryOptions,
+  actor?: RemoteOwner | null,
 ): CoworkUserMemoryEntry | null {
   if (input.id.startsWith(LEGACY_MEMORY_ID_PREFIX)) {
     throw new Error('Legacy read-only memory entries cannot be edited');
@@ -551,7 +574,7 @@ export function updateManagedMemoryEntry(
     const stillHasOldFp = afterEntries.some((e) => getMemoryBaseFingerprint(e.id) === oldBaseFp);
     const newBaseFp = getMemoryBaseFingerprint(updated.id);
     if (!stillHasOldFp && oldBaseFp !== newBaseFp) {
-      const matchedIds = findMatchingSqliteMemoryIds(db, oldBaseFp, [CoworkMemoryStatus.Created]);
+      const matchedIds = findMatchingSqliteMemoryIds(db, oldBaseFp, [CoworkMemoryStatus.Created], actor);
       if (matchedIds.length > 0) {
         const now = Date.now();
         const cols = getTableColumns(db, 'user_memories');
@@ -575,7 +598,7 @@ export function updateManagedMemoryEntry(
   }
 
   if (agentId === AgentId.Main) {
-    const { activeByFingerprint } = loadLegacyMemoryIndex(db);
+    const { activeByFingerprint } = loadLegacyMemoryIndex(db, actor);
     return enrichActiveEntry(updated, agentId, activeByFingerprint);
   }
   return {
@@ -593,17 +616,19 @@ export function deleteManagedMemoryEntry(
   memoryService: LobsterMemoryService,
   db: Database.Database | null,
   input: DeleteMemoryEntryOptions,
+  actor?: RemoteOwner | null,
 ): boolean {
   return deleteManagedMemoryEntries(memoryService, db, {
     agentId: input.agentId,
     ids: [input.id],
-  }) > 0;
+  }, actor) > 0;
 }
 
 export function deleteManagedMemoryEntries(
   memoryService: LobsterMemoryService,
   db: Database.Database | null,
   input: DeleteMemoryEntriesOptions,
+  actor?: RemoteOwner | null,
 ): number {
   const normalizedIds = Array.from(
     new Set((input.ids ?? []).map((id) => id.trim()).filter(Boolean)),
@@ -635,7 +660,7 @@ export function deleteManagedMemoryEntries(
         for (const rowId of findMatchingSqliteMemoryIds(db, fp, [
           CoworkMemoryStatus.Created,
           CoworkMemoryStatus.Stale,
-        ])) {
+        ], actor)) {
           matchedIds.add(rowId);
         }
       }

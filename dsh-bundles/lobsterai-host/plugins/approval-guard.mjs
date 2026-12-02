@@ -14,9 +14,14 @@
  */
 
 import { evaluateOfficeGuiGuard } from './office-gui-guard-helpers.mjs';
+import { remoteToolDenied } from './remote-tool-scope.mjs';
 import { callLobsterBridge, getHostState, resolveSessionContext, resolveSessionId } from './shared-state.mjs';
 import { evaluateWebAccessGuard } from './web-access-guard-helpers.mjs';
 import { isWebSearchEnabledByPolicy } from './web-search-bridge-helpers.mjs';
+import { workspaceDeletion } from './workspace-deletion.mjs';
+
+const bashWorkdirProof = Symbol.for('lobsterai.bashApprovalWorkdir.v1');
+const FS_MUTATION_TOOLS = new Set(['write', 'edit', 'apply_patch']);
 
 export const name = 'lobster-approval-guard';
 export const inject = ['tools'];
@@ -53,18 +58,118 @@ export function apply(ctx) {
     );
   });
 
-  ctx.on('tools/pre-execute', async (exec, next) => {
-    if (!state.bridgeUrl) {
-      return next();
+  const deletionProofs = new WeakMap();
+  const fsArgsProofs = new WeakMap();
+  const localRelays = new WeakMap();
+  state.localChildRelays ??= new WeakMap();
+  const preflightPolicy = new WeakMap();
+  const policyOwner = (exec) => {
+    let id = resolveSessionId(exec);
+    for (let depth = 0; id && depth <= 2; depth++) {
+      const root = state.sessionContexts.get(id);
+      if (root) return root;
+      id = ctx.get('agents')?.get(id)?.session?.header?.parentSession;
     }
+  };
+  ctx.on('tools/pre-execute', (exec, next) => {
+    preflightPolicy.set(exec, policyOwner(exec));
+    return next();
+  }, { prepend: true });
+  ctx.on('tools/post-execute', (exec, result, next) => {
+    const parent = localRelays.get(exec);
+    const messageId = result?.value?.messageId;
+    if (parent && !result.isError && typeof messageId === 'string'
+      && state.sessionContexts.get(resolveSessionId(exec)) === parent) {
+      let ids = state.localChildRelays.get(parent);
+      if (!ids) state.localChildRelays.set(parent, ids = new Set());
+      if (ids.size >= 128) ids.delete(ids.values().next().value);
+      ids.add(messageId);
+    }
+    return next();
+  });
+
+  // Other approval providers may answer first. Reapply the machine-wide restrictions at
+  // the final invocation boundary, including tools invoked from another tool.
+  const disposeRemoteGuard = ctx.tools.guard(exec => {
+    const sessionId = resolveSessionId(exec);
+    const bound = resolveSessionContext(ctx, state, sessionId);
+    const deletion = deletionProofs.get(exec);
+    if (deletion && (exec.arguments.workdir !== deletion.explicitWorkdir
+      || workspaceDeletion(exec.arguments.command, deletion.workdir)?.fingerprint !== deletion.fingerprint)) {
+      return 'Workspace deletion target changed after approval.';
+    }
+    const expectedFsArgs = fsArgsProofs.get(exec);
+    if (expectedFsArgs !== undefined && JSON.stringify(exec.arguments) !== expectedFsArgs) {
+      return 'File operation arguments changed after approval.';
+    }
+    const expected = bound?.permissionPreset ?? state.defaultPermissionPreset;
+    if (bound?.permissionPreset && (preflightPolicy.get(exec) !== policyOwner(exec)
+      || exec.agent?.session?.header?.origin !== 'subagent'
+        && ctx.get('permissionPresets')?.current?.(exec.agent?.session) !== expected)) {
+      return 'Session permission changed; obtain a new decision.';
+    }
+    const parent = state.sessionContexts.get(sessionId);
+    if (exec.name === 'send_message' && parent?.traceId && parent.remoteRequestId === null
+      && parent.remoteAllowedAgentIds === null) localRelays.set(exec, parent);
+    if (Array.isArray(bound?.remoteAllowedAgentIds)
+      && (remoteToolDenied(bound, exec.name, exec.arguments, state.remoteBrowserInApp) || !bound.remoteRequestId || !state.bridgeUrl)) {
+      return 'This tool requires a locally authorized session.';
+    }
+  });
+
+  ctx.on('tools/pre-execute', async (exec, next) => {
     const sessionId = resolveSessionId(exec);
     const bound = resolveSessionContext(ctx, state, sessionId);
 
+    const remote = Array.isArray(bound?.remoteAllowedAgentIds);
+    if (remote && (remoteToolDenied(bound, exec.name, exec.arguments, state.remoteBrowserInApp) || !bound.remoteRequestId || !state.bridgeUrl)) {
+      return { kind: 'deny', reason: 'This tool requires a locally authorized session.' };
+    }
+    if (!state.bridgeUrl) return next();
+    let effectiveWorkdir;
+    if (exec.name === 'bash' && exec.arguments?.workdir === undefined) {
+      try {
+        const tool = ctx.tools.executable?.(exec.name, exec.agent, exec.toolSet);
+        effectiveWorkdir = await tool?.[bashWorkdirProof]?.(exec);
+      } catch { /* Without proof, the desktop retains the approval. */ }
+    } else if (exec.name === 'pwsh') {
+      try {
+        const tool = ctx.tools.executable?.(exec.name, exec.agent, exec.toolSet);
+        effectiveWorkdir = await tool?.[Symbol.for('lobsterai.pwshApproval.v1')]?.(exec);
+      } catch { /* An unverified PowerShell request remains desktop-only. */ }
+    } else if (FS_MUTATION_TOOLS.has(exec.name) && exec.agent) {
+      try {
+        const cwd = await ctx.get('workingDirectory')?.ensure?.(exec.agent, exec.signal);
+        if (typeof cwd === 'string' && cwd.length > 0) {
+          effectiveWorkdir = cwd;
+        }
+      } catch { /* Relative file paths will rely on session cwd or remain local-only. */ }
+    }
+    const bashArgumentsAttested = exec.name === 'bash'
+      && ctx.tools.executable?.(exec.name, exec.agent, exec.toolSet)?.[Symbol.for('lobsterai.bashEscalationArguments.v1')]?.(exec) === true;
+    let fsArgumentsAttested = false;
+    if (FS_MUTATION_TOOLS.has(exec.name) && exec.arguments && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments)) {
+      try {
+        Object.freeze(exec.arguments);
+        fsArgsProofs.set(exec, JSON.stringify(exec.arguments));
+        fsArgumentsAttested = true;
+      } catch { /* Without argument attestation, the desktop retains the approval. */ }
+    }
+    const workdir = exec.arguments?.workdir ?? effectiveWorkdir;
+    const deletion = exec.name === 'bash' && typeof workdir === 'string'
+      ? workspaceDeletion(exec.arguments.command, workdir) : undefined;
+    if (deletion) deletionProofs.set(exec, { workdir, explicitWorkdir: exec.arguments.workdir, fingerprint: deletion.fingerprint });
     const response = await callLobsterBridge(
       state,
       '/dsh-bridge/approval-evaluate',
       {
         toolName: exec.name,
+        ...(deletion ? { workspaceDeletion: deletion } : {}),
+        ...(effectiveWorkdir ? { effectiveWorkdir } : {}),
+        ...(exec.name === 'pwsh' && effectiveWorkdir ? { pwshArgumentsAttested: true } : {}),
+        ...(bashArgumentsAttested ? { bashArgumentsAttested } : {}),
+        ...(fsArgumentsAttested ? { fsArgumentsAttested } : {}),
+        ...(remote ? { remoteRequestId: bound.remoteRequestId } : {}),
         args: exec.arguments,
         callId: exec.callId,
         sessionId,
@@ -77,7 +182,7 @@ export function apply(ctx) {
     );
 
     if (!response.available || !response.ok || !response.data || typeof response.data !== 'object') {
-      return next();
+      return remote ? { kind: 'deny', reason: 'Remote authorization unavailable.' } : next();
     }
 
     const decision = /** @type {Record<string, unknown>} */ (response.data);
@@ -109,6 +214,7 @@ export function apply(ctx) {
   ctx.effect(() => () => {
     disposeOfficeGuiGuard();
     disposeWebAccessGuard();
+    disposeRemoteGuard();
     state.pluginsReady.approvalGuard = false;
   }, 'lobster-approval-guard cleanup');
 

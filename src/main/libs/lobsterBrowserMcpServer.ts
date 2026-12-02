@@ -4,8 +4,9 @@ import path from 'path';
 import {
   BrowserCredentialLoginTool,
   BrowserCredentialMcpServer,
+  BrowserCredentialTimeout,
 } from '../../shared/browserCredentials/constants';
-import { AgentBrowserNavigation } from '../../shared/browserWebAccess/constants';
+import { AgentBrowserMcpBindingEnv, AgentBrowserNavigation } from '../../shared/browserWebAccess/constants';
 
 const SERVER_FILE_NAME = 'lobster-browser-mcp-server.mjs';
 const RUNTIME_CONFIG_FILE_NAME = 'lobster-browser-mcp-runtime.json';
@@ -119,7 +120,9 @@ const toolDefinitions = [
     reason: { type: 'string' },
   }, 'Sign in through an isolated LobsterAI login view with a credential saved for the current website. The password is never returned to the Agent. This may ask the user for approval; after approval, continue the task without asking the user to type or paste the password.'],
 ];
+const withoutCredentials = process.argv.includes('${BrowserCredentialMcpServer.WithoutCredentialsArgument}');
 const tools = toolDefinitions
+  .filter(([name]) => !withoutCredentials || name !== '${BrowserCredentialLoginTool.Name}')
   .filter(([name]) => !credentialOnly || name === '${BrowserCredentialLoginTool.Name}')
   .map(([name, properties, description]) => ({
   name,
@@ -156,7 +159,7 @@ async function callBridge(name, args, signal) {
         'content-type': 'application/json',
         'x-mcp-bridge-secret': bridgeSecret,
       },
-      body: JSON.stringify({ tool: name, args: args || {} }),
+      body: JSON.stringify({ tool: name, args: args || {}, desktopBinding: process.env['${AgentBrowserMcpBindingEnv}'] }),
     });
   } catch (error) {
     if (signal?.aborted) throw error;
@@ -240,12 +243,15 @@ async function handleRequest(message) {
     } else {
       const controller = new AbortController();
       pendingCalls.set(message.id, controller);
+      const timer = name === '${BrowserCredentialLoginTool.Name}'
+        ? setTimeout(() => controller.abort(), ${BrowserCredentialTimeout.Bridge}) : undefined;
       try {
         result = await callTool(name, message.params?.arguments || {}, controller.signal);
       } catch (error) {
         if (controller.signal.aborted) return;
         throw error;
       } finally {
+        clearTimeout(timer);
         pendingCalls.delete(message.id);
       }
     }
@@ -266,6 +272,7 @@ async function handleRequest(message) {
 }
 
 const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+input.once('close', () => { for (const controller of pendingCalls.values()) controller.abort(); });
 input.on('line', (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;

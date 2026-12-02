@@ -1,3 +1,4 @@
+import { ownsLocalChildRelay } from './remote-turn.mjs';
 /**
  * Shared in-process state & Electron main bridge client for @lobsterai/dsh-bundle.
  *
@@ -183,8 +184,19 @@ export function resolveSessionContext(ctx, state, sessionId) {
       const workspaceDir = binding.workspaceDir
         || (typeof spec?.workingDirectory === 'string' && spec.workingDirectory.length > 0 ? spec.workingDirectory : undefined)
         || ancestor?.workspaceDir;
+      const localParent = state.sessionContexts.get(binding.parentDshSessionId);
+      const localActivation = binding.remoteRequestId && localParent?.remoteRequestId === null
+        && localParent.remoteAllowedAgentIds === null && localParent.coworkSessionId === binding.rootCoworkSessionId
+        && ownsLocalChildRelay(ctx?.get?.('agents')?.get?.(currentId), binding.parentDshSessionId,
+          state.localChildRelays?.get(localParent));
       return {
         agentId: binding.targetAgentId,
+        ...(binding.remoteRequestId && !localActivation ? {
+          remoteRequestId: binding.remoteRequestId,
+          remoteAllowedAgentIds: ancestor?.remoteRequestId === binding.remoteRequestId
+            && Array.isArray(ancestor?.remoteAllowedAgentIds) ? ancestor.remoteAllowedAgentIds : [],
+        } : Array.isArray(ancestor?.remoteAllowedAgentIds)
+          ? { remoteRequestId: ancestor.remoteRequestId, remoteAllowedAgentIds: ancestor.remoteAllowedAgentIds } : {}),
         ...(coworkSessionId ? { coworkSessionId } : {}),
         ...(ancestor?.traceId ? { traceId: ancestor.traceId } : {}),
         ...(workspaceDir ? { workspaceDir } : {}),

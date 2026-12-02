@@ -23,6 +23,7 @@ import {
 import type { CoworkBrowserAnnotationMessageBatch } from '../../../shared/cowork/browserAnnotations';
 import { COWORK_TEMP_SESSION_ID_PREFIX, CoworkOnboardingMessageKind } from '../../../shared/cowork/constants';
 import { CoworkGoalStatus } from '../../../shared/cowork/goal';
+import type { CoworkLocalInput } from '../../../shared/cowork/inputAttachments';
 import {
   COWORK_RAIL_TOOLTIP_PREVIEW_MAX_LENGTH,
   type CoworkMessageRailIndexItem,
@@ -181,6 +182,8 @@ import SideChatIcon from '../icons/SideChatIcon';
 import SubagentIcon from '../icons/SubagentIcon';
 import MarkdownContent from '../MarkdownContent';
 import { MarkdownLinkOpenerContext } from '../markdownLinkOpener';
+import LegacyTaskSyncBanner from '../ownership/LegacyTaskSyncBanner';
+import OwnershipTaskSyncButton from '../ownership/OwnershipTaskSyncButton';
 import { type ToastEventDetail } from '../Toast';
 import Tooltip, {
   TOOLTIP_DARK_BUBBLE_CLASS_NAME,
@@ -336,6 +339,7 @@ interface CoworkSessionDetailProps {
     selectedTextSnippets?: CoworkSelectedTextSnippet[],
     browserAnnotations?: import('@shared/cowork/browserAnnotations').CoworkBrowserAnnotationMessageBatch[],
     collaborationMode?: CoworkCollaborationModeType,
+    localInput?: CoworkLocalInput,
     titleInput?: string,
     stagedAttachments?: import('@shared/attachments/types').CoworkStagedAttachmentInput[],
   ) => boolean | void | Promise<boolean | void>;
@@ -7241,6 +7245,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
               </>
             );
           })()}
+          <OwnershipTaskSyncButton sessionId={currentSession.id} />
           {isConversationSearchOpen && (
             <div className="non-draggable absolute right-2 top-0 z-40 flex h-full items-start">
               <CoworkConversationSearch
@@ -7674,6 +7679,15 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         className="relative flex-1 flex flex-col h-full min-w-0"
         style={{ minWidth: isArtifactPanelExpanded ? 0 : COWORK_DETAIL_MIN_WIDTH }}
       >
+      <LegacyTaskSyncBanner sessionId={currentSession.id} />
+      {currentSession.historyRecoveryToken && (
+        <div className="flex flex-wrap items-center gap-3 px-4 py-2 text-sm text-secondary">
+          <span>{i18nService.t('coworkHistoryRecoveryNotice')}</span>
+          <button type="button" className="text-primary underline" onClick={() => {
+            if (currentSession.historyRecoveryToken) void coworkService.createFromHistory(currentSession.id, currentSession.historyRecoveryToken);
+          }}>{i18nService.t('coworkHistoryRecoveryButton')}</button>
+        </div>
+      )}
       <div className="relative z-10 flex-1 min-h-0">
         {isLoadingMoreMessages && (
           <div className="pointer-events-none absolute inset-x-0 top-0 z-10 py-2 text-center text-xs text-secondary" role="status">

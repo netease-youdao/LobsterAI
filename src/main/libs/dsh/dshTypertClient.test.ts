@@ -56,6 +56,31 @@ class FakeWebSocket implements DshWebSocketLike {
 }
 
 describe('DshTypertClient', () => {
+  test('rechecks a guarded operation after peer renewal before posting the body again', async () => {
+    let permitted = true;
+    let requests = 0;
+    const socket = new FakeWebSocket();
+    const client = new DshTypertClient({
+      requester: async (_url, options) => {
+        if (options.method === 'GET') return { status: 200, headers: { 'set-cookie': 'peer=test' }, body: '' };
+        requests++;
+        permitted = false;
+        return { status: 401, headers: {}, body: '' };
+      },
+      webSocketFactory: () => { queueMicrotask(() => socket.triggerOpen()); return socket; },
+    });
+    try {
+      const boot = client.connect('http://127.0.0.1:41234/?token=owner');
+      await vi.waitFor(() => expect(socket.sent[0]?.endpoint).toBe('$events'));
+      socket.triggerMessage({ type: 'item', streamId: socket.sent[0].streamId, value: { type: 'ready', clientId: 'first' } });
+      await boot;
+      await expect(client.callOps(DshOpsAction.CancelRemoteTurn, { sessionId: 'native', requestId: 'request' }, undefined, () => {
+        if (!permitted) throw new Error('authority changed');
+      })).rejects.toThrow('authority changed');
+      expect(requests).toBe(1);
+    } finally { await client.close(); }
+  });
+
   test('recovers a reset projection read once and propagates a second reset', async () => {
     const client = new DshTypertClient();
     const reset = Object.assign(new Error('socket hang up'), { code: DshSocketErrorCode.ConnectionReset });
@@ -925,5 +950,14 @@ describe('DshTypertClient', () => {
     });
 
     await client.close();
+  });
+
+  test('passes the required named request argument to session/list', async () => {
+    const client = new DshTypertClient();
+    const sessions = { items: [{ sessionId: 'sess-1' }] };
+    const call = vi.spyOn(client, 'call').mockResolvedValue(sessions);
+
+    await expect(client.listSessions()).resolves.toEqual(sessions);
+    expect(call).toHaveBeenCalledWith('session/list', { _request: {} });
   });
 });

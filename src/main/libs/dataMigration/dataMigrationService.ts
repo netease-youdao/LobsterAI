@@ -40,6 +40,7 @@ import {
   collectWhitelistedFilesSync,
   copyWhitelistedFilesSync,
   DEFAULT_MAX_ROLLBACK_ARCHIVES,
+  detachRemoteSidecars,
   isWhitelistedAncestorDirectory,
   isWhitelistedMigrationPath,
   pruneOldRollbackArchivesSync,
@@ -133,6 +134,7 @@ export interface PerformPendingDataMigrationRestoreInput {
   rollbackRootPath: string;
   defaultWorkingDirectory?: string;
   safeStorage?: PostRestoreSafeStoragePort | null;
+  appDataPath?: string;
   maxRollbackArchives?: number;
   now?: Date;
 }
@@ -975,6 +977,20 @@ const buildFailedRestoreResult = (
   error: error instanceof Error ? error.message : String(error),
 });
 
+function recoverFailedRestore(userDataPath: string, rollbackPath: string | undefined,
+  restoreSidecars: (() => void) | undefined): NonNullable<DataMigrationLastRestoreResult['rollback']> {
+  const result: NonNullable<DataMigrationLastRestoreResult['rollback']> = { errors: [] };
+  if (restoreSidecars) {
+    try { restoreSidecars(); result.sidecarsRestored = true; }
+    catch (error) { result.sidecarsRestored = false; result.errors.push(String(error)); }
+  }
+  if (rollbackPath) {
+    try { restoreRollbackArchiveSync(rollbackPath, userDataPath); result.mainRestored = true; }
+    catch (error) { result.mainRestored = false; result.errors.push(String(error)); }
+  }
+  return result;
+}
+
 const replaceSqliteDatabaseSync = (
   sourceRoot: string,
   userDataPath: string,
@@ -1076,7 +1092,9 @@ const applyExtractedRestoreSync = (options: {
   manifest: MigrationManifest;
   defaultWorkingDirectory?: string;
   safeStorage?: PostRestoreSafeStoragePort | null;
+  appDataPath?: string;
   onTargetTouched: () => void;
+  onRemoteDetached: (restore: () => void) => void;
   onPhase?: (phase: DataMigrationProgressPhase, percent?: number) => void;
 }): DataMigrationPostRestoreNotices => {
   const { sourceRoot, userDataPath, manifest } = options;
@@ -1092,13 +1110,16 @@ const applyExtractedRestoreSync = (options: {
     existsInTarget: (relPosix) => fs.existsSync(path.join(sourceRoot, ...relPosix.split('/'))),
   });
 
+  let remoteNamespace: string | undefined;
   const notices = sanitizeRestoredStateSync({
+    onRemoteHistoryDetached: value => { remoteNamespace = value; },
     dbPath: extractedDbPath,
     userDataPath: resolvePath(userDataPath),
     sourceUserDataPath: manifest.sourceUserDataPath,
     sourcePlatform: manifest.platform,
     defaultWorkingDirectory: options.defaultWorkingDirectory,
     safeStorage: options.safeStorage,
+    appDataPath: options.appDataPath,
     rewrittenPathCount: rewriteResult.updatedRows,
     skipPluginCheck: true,
   });
@@ -1108,6 +1129,7 @@ const applyExtractedRestoreSync = (options: {
 
   options.onPhase?.(DataMigrationProgressPhase.ApplyingData, 80);
   options.onTargetTouched();
+  if (remoteNamespace) options.onRemoteDetached(detachRemoteSidecars(userDataPath, remoteNamespace));
   replaceWhitelistedUserDataSync(sourceRoot, userDataPath);
   assertSqliteRestoredSync(sourceRoot, userDataPath, postSanitizeSummary);
 
@@ -1142,6 +1164,7 @@ export const performDataMigrationRestoreSync = (
   let rollbackPath: string | undefined;
   let rollbackReady = false;
   let extractedTempRoot: string | null = null;
+  let restoreRemoteSidecars: (() => void) | undefined;
   let targetWasTouched = false;
 
   try {
@@ -1171,6 +1194,8 @@ export const performDataMigrationRestoreSync = (
       manifest: extractedManifest,
       defaultWorkingDirectory: input.defaultWorkingDirectory,
       safeStorage: input.safeStorage,
+      appDataPath: input.appDataPath,
+      onRemoteDetached: restore => { restoreRemoteSidecars = restore; },
       onTargetTouched: () => {
         targetWasTouched = true;
       },
@@ -1186,14 +1211,8 @@ export const performDataMigrationRestoreSync = (
     writeRestoreResultSync(input.userDataPath, result);
     return result;
   } catch (error) {
-    if (targetWasTouched && rollbackReady && rollbackPath) {
-      try {
-        restoreRollbackArchiveSync(rollbackPath, input.userDataPath);
-      } catch {
-        // Leave the original error as the reported failure.
-      }
-    }
     const result = buildFailedRestoreResult(archivePath, rollbackPath, error, now);
+    if (targetWasTouched) result.rollback = recoverFailedRestore(input.userDataPath, rollbackReady ? rollbackPath : undefined, restoreRemoteSidecars);
     try {
       writeRestoreResultSync(input.userDataPath, result);
     } catch {
@@ -1220,6 +1239,7 @@ export const performDataMigrationRestore = async (
   let rollbackPath: string | undefined;
   let rollbackReady = false;
   let extractedTempRoot: string | null = null;
+  let restoreRemoteSidecars: (() => void) | undefined;
   let targetWasTouched = false;
 
   const emitProgress = (phase: DataMigrationProgressPhase, percent?: number, detail?: string): void => {
@@ -1269,6 +1289,8 @@ export const performDataMigrationRestore = async (
       manifest: extractedManifest,
       defaultWorkingDirectory: input.defaultWorkingDirectory,
       safeStorage: input.safeStorage,
+      appDataPath: input.appDataPath,
+      onRemoteDetached: restore => { restoreRemoteSidecars = restore; },
       onTargetTouched: () => {
         targetWasTouched = true;
       },
@@ -1286,14 +1308,8 @@ export const performDataMigrationRestore = async (
     emitProgress(DataMigrationProgressPhase.Completed, 100);
     return result;
   } catch (error) {
-    if (targetWasTouched && rollbackReady && rollbackPath) {
-      try {
-        restoreRollbackArchiveSync(rollbackPath, input.userDataPath);
-      } catch {
-        // Leave the original error as the reported failure.
-      }
-    }
     const result = buildFailedRestoreResult(archivePath, rollbackPath, error, now);
+    if (targetWasTouched) result.rollback = recoverFailedRestore(input.userDataPath, rollbackReady ? rollbackPath : undefined, restoreRemoteSidecars);
     try {
       writeRestoreResultSync(input.userDataPath, result);
     } catch {

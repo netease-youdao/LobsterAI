@@ -1,6 +1,7 @@
-import { ExclamationTriangleIcon, PuzzlePieceIcon } from '@heroicons/react/24/outline';
+import { CloudArrowUpIcon, ExclamationTriangleIcon, PuzzlePieceIcon } from '@heroicons/react/24/outline';
 import { AgentId } from '@shared/agent';
 import { ENABLE_EXPERT_PLAZA_UI } from '@shared/featureFlags';
+import { OwnershipBatchScope } from '@shared/ownership/constants';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
@@ -20,6 +21,7 @@ import {
 } from '../services/dshHost';
 import { i18nService } from '../services/i18n';
 import { LogReporterAction, reportYdAnalyzer } from '../services/logReporter';
+import { LegacyBatchModalMode, ownershipBatchService } from '../services/ownershipBatch';
 import { RootState } from '../store';
 import {
   selectCoworkSessions,
@@ -58,6 +60,7 @@ import {
 } from './dsh/pluginViewModel';
 import Cog6ToothIcon from './icons/Cog6ToothIcon';
 import ComposeIcon from './icons/ComposeIcon';
+import RemoteControlIcon from './icons/RemoteControlIcon';
 import SidebarAutomationIcon from './icons/SidebarAutomationIcon';
 import SidebarExpertIcon from './icons/SidebarExpertIcon';
 import SidebarLibraryIcon from './icons/SidebarLibraryIcon';
@@ -65,6 +68,9 @@ import SidebarToggleIcon from './icons/SidebarToggleIcon';
 import TrashIcon from './icons/TrashIcon';
 import LoginButton from './LoginButton';
 import LowCreditPurchaseOfferCard from './LowCreditPurchaseOfferCard';
+import { RemoteControlPopover } from './remote/RemoteControlPopover';
+import type { SettingsOpenOptions } from './Settings';
+import { SettingsTabId } from './settings/settingsTabs';
 import SidebarCapabilitiesMenu from './SidebarCapabilitiesMenu';
 import SidebarExperienceSlot from './SidebarExperienceSlot';
 import SidebarPluginOverflowMenu from './SidebarPluginOverflowMenu';
@@ -73,8 +79,13 @@ import { useSidebarPurchaseGuide } from './useSidebarPurchaseGuide';
 import { useIsWindowFullscreen } from './window/useIsWindowFullscreen';
 
 interface SidebarProps {
-  onShowSettings: () => void;
-  onShowLogin?: () => void;
+  onShowSettings: (options?: SettingsOpenOptions) => void;
+  onShowLogin: () => void;
+  hideDeviceManagement?: boolean;
+  remoteControlOpen: boolean;
+  onRemoteControlOpenChange: (open: boolean) => void;
+  onBatchModeChange: (active: boolean) => void;
+  remoteControlBlocked?: boolean;
   activeView: MainView;
   onShowCowork: () => void;
   onShowScheduledTasks: () => void;
@@ -207,6 +218,12 @@ const logTaskSearchRequest = (
 
 const Sidebar: React.FC<SidebarProps> = ({
   onShowSettings,
+  onShowLogin,
+  hideDeviceManagement = false,
+  remoteControlOpen,
+  onRemoteControlOpenChange,
+  onBatchModeChange,
+  remoteControlBlocked = false,
   activeView,
   onShowCowork,
   onShowScheduledTasks,
@@ -238,6 +255,14 @@ const Sidebar: React.FC<SidebarProps> = ({
   const isNewTaskViewActive = activeView === MainView.Cowork && !currentSessionId;
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [isBatchMode, setIsBatchMode] = useState(false);
+  const remoteControlButton = useRef<HTMLButtonElement>(null);
+  const accountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
+  const closeRemote = useCallback(() => onRemoteControlOpenChange(false), [onRemoteControlOpenChange]);
+  useEffect(() => { onBatchModeChange(isBatchMode); }, [isBatchMode, onBatchModeChange]);
+  const remoteOpen = remoteControlOpen && !isCollapsed && !isBatchMode && !remoteControlBlocked;
+  useEffect(() => {
+    if (!remoteOpen) closeRemote();
+  }, [remoteOpen, closeRemote]);
   const [batchAgentId, setBatchAgentId] = useState<string | null>(null);
   const [batchSelectableItems, setBatchSelectableItems] = useState<AgentSidebarBatchItem[]>([]);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
@@ -476,15 +501,19 @@ const Sidebar: React.FC<SidebarProps> = ({
     };
   }, [openTaskSearch]);
 
+  const batchGeneration = useRef(accountGeneration);
   useEffect(() => {
-    if (!isCollapsed) return;
+    const accountChanged = batchGeneration.current !== accountGeneration;
+    batchGeneration.current = accountGeneration;
+    if (!isCollapsed && !accountChanged) return;
     setIsSearchOpen(false);
     setIsBatchMode(false);
     setBatchAgentId(null);
     setBatchSelectableItems([]);
     setSelectedKeys(new Set());
     setShowBatchDeleteConfirm(false);
-  }, [isCollapsed]);
+    if (accountChanged) setDeletedSessionIds([]);
+  }, [isCollapsed, accountGeneration]);
 
   const handleSelectSession = async (session: CoworkSessionSummary) => {
     const agentId = session.agentId?.trim() || AgentId.Main;
@@ -605,6 +634,22 @@ const Sidebar: React.FC<SidebarProps> = ({
     });
     setShowBatchDeleteConfirm(true);
   }, [batchAgentId, getBatchSelectionSummary, selectedKeys.size]);
+
+  const handleBatchSyncClick = useCallback(() => {
+    if (selectedKeys.size === 0 || !isLoggedIn) return;
+    const sessionIds = Array.from(selectedKeys)
+      .filter((key) => batchSelectableKeySet.size === 0 || batchSelectableKeySet.has(key))
+      .map((key) => batchSelectableItemByKey.get(key))
+      .filter((item): item is AgentSidebarBatchItem => Boolean(item && item.kind === AgentSidebarBatchItemKind.Session))
+      .map((item) => item.sessionId);
+    if (sessionIds.length === 0) return;
+    handleExitBatchMode();
+    void ownershipBatchService.openBatch({
+      mode: LegacyBatchModalMode.Manual,
+      scope: OwnershipBatchScope.Selected,
+      sessionIds,
+    });
+  }, [batchSelectableItemByKey, batchSelectableKeySet, handleExitBatchMode, isLoggedIn, selectedKeys]);
 
   const handleBatchDelete = useCallback(async () => {
     if (selectedKeys.size === 0) return;
@@ -1041,6 +1086,21 @@ const Sidebar: React.FC<SidebarProps> = ({
               />
               <span className="truncate">{i18nService.t('batchSelectAll')}</span>
             </label>
+            {isLoggedIn && (
+              <button
+                type="button"
+                onClick={handleBatchSyncClick}
+                disabled={selectedKeys.size === 0}
+                className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2.5 text-[13px] font-medium transition-colors ${
+                  selectedKeys.size > 0
+                    ? 'bg-primary text-white hover:bg-primary-hover'
+                    : 'cursor-not-allowed bg-gray-200 text-gray-400 dark:bg-gray-700 dark:text-gray-500'
+                }`}
+              >
+                <CloudArrowUpIcon className="h-3.5 w-3.5" />
+                {i18nService.t('batchSyncToAccount')} ({selectedKeys.size})
+              </button>
+            )}
             <button
               type="button"
               onClick={handleBatchDeleteClick}
@@ -1062,13 +1122,27 @@ const Sidebar: React.FC<SidebarProps> = ({
             {!hideLogin && (
               <div className="min-w-0 shrink-0">
                 <LoginButton
+                  onActivate={closeRemote}
+                  dismissMenu={remoteOpen}
                   contentLeftOffset={isCollapsed ? 0 : sidebarWidth}
                   loggedOutVariant="sidebarPromo"
                   loginPromoTipVisible={shouldShowLoginPromoTip}
                 />
               </div>
             )}
-            <div className="ml-auto flex shrink-0 items-center justify-end">
+            <div className="ml-auto flex shrink-0 items-center justify-end gap-1">
+              <button
+                type="button"
+                ref={remoteControlButton}
+                onClick={() => onRemoteControlOpenChange(!remoteOpen)}
+                className={`${sidebarBottomIconButtonClassName} ${remoteOpen ? 'bg-primary-muted text-primary' : ''}`}
+                title={i18nService.t('remoteTitle')}
+                aria-label={i18nService.t('remoteTitle')}
+                aria-haspopup="dialog"
+                aria-expanded={remoteOpen}
+              >
+                <RemoteControlIcon className="h-[18px] w-[18px]" />
+              </button>
               <Tooltip
                 className="shrink-0"
                 position={TooltipPosition.Top}
@@ -1096,6 +1170,9 @@ const Sidebar: React.FC<SidebarProps> = ({
           </div>
         </div>
       )}
+      {remoteOpen && <RemoteControlPopover anchorRef={remoteControlButton} onClose={closeRemote}
+        onLogin={onShowLogin} loginAllowed={!hideLogin}
+        onOpenDeviceManagement={hideDeviceManagement ? undefined : () => onShowSettings({ initialTab: SettingsTabId.RemoteDevices })} />}
       {/* Batch Delete Confirmation Modal */}
       {showBatchDeleteConfirm && (
         <Modal

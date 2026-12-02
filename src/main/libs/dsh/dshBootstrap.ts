@@ -10,7 +10,6 @@
 // - `McpOAuthManager` (encrypted Remote MCP OAuth 2.1 PKCE token manager)
 // - `DshChannelsBridge` (retained IM platforms via `@lobsterai/dsh-channels`)
 // - Isolated Dual-Track DSH Ecosystem Web View (`BrowserWindow`)
-
 import type Database from 'better-sqlite3';
 import { app, BrowserWindow, safeStorage, session } from 'electron';
 import * as fs from 'fs';
@@ -78,6 +77,7 @@ import {
   runLegacyOpenClawMigration,
 } from '../../migration/legacyOpenClawMigrator';
 import { backfillLegacySessionsToDshAsync } from '../../migration/legacySessionSeeder';
+import type { AutomationOwnershipPort } from '../../remote/automationOwnership';
 import {
   LobsterScheduler,
   type LobsterSchedulerRunResult,
@@ -91,6 +91,7 @@ import {
   type DshModelSelection,
   DshRuntimeAdapter,
 } from '../agentEngine/dshRuntimeAdapter';
+import { assertAgentSettingsLocalWriteAllowed } from '../agentSettingsConversation/runtime';
 import type { CoworkAttachmentStageService } from '../attachments/coworkAttachmentStageService';
 import { BrowserAnnotationAssetStore } from '../browserAnnotationAssetStore';
 import {
@@ -206,7 +207,7 @@ export interface DshBootstrapOptions {
   db: Database.Database;
   skillsDir: string;
   emailConfigDir?: string;
-  coworkStore: DshCoworkStorePort & {
+  coworkStore: DshCoworkStorePort & AutomationOwnershipPort & {
     createSession?: CoworkStore['createSession'];
     addExternalMessage?: DshExternalSyncCoworkStorePort['addMessage'];
     updateExternalSession?: DshExternalSyncCoworkStorePort['updateSession'];
@@ -217,6 +218,7 @@ export interface DshBootstrapOptions {
     prepareScheduledTaskSession?: CoworkStore['prepareScheduledTaskSession'];
     getScheduledRunSummary?: CoworkStore['getScheduledRunSummary'];
   };
+  reconcileSession?: (sessionId: string) => Promise<boolean>;
   getDefaultCwd: (agentId?: string) => string;
   getMemoryEnabled?: () => boolean;
   waitForMcpConnections?: (signal: AbortSignal) => Promise<void>;
@@ -224,6 +226,8 @@ export interface DshBootstrapOptions {
     sessionId: string,
     override?: string | null,
     thinkingLevelOverride?: string | null,
+    persistPresetBinding?: boolean | (() => void),
+    clearStoredModel?: boolean,
   ) => Promise<DshModelSelection | null> | DshModelSelection | null;
   resolveAllowedSkillIds?: (
     sessionId: string,
@@ -686,6 +690,13 @@ export class DshBootstrap {
 
     this.subagentSessions = new DshSubagentSessions(options.db, this.hostManager,
       id => options.coworkStore.getSession(id, Number.MAX_SAFE_INTEGER)?.messages ?? []);
+    this.hostManager.setRemoteToolGuard((sessionId, requestId, agentId, nativeId) => {
+      const child = nativeId ? this.subagentSessions.getRemoteBinding(nativeId) : undefined;
+      if (child && (child.targetAgentId !== agentId || child.remoteRequestId !== requestId || child.rootCoworkSessionId !== sessionId)) {
+        throw new Error('Delegated tool binding changed');
+      }
+      this.runtimeAdapter.assertRemoteDelegation(sessionId, requestId, agentId, child?.parentDshSessionId ?? nativeId);
+    });
     this.sideChatStore = new CoworkSideChatStore(options.db);
     this.sideChatStore.resetRunningStatusesOnStartup();
     this.sideChatManager = new DshSideChatManager({
@@ -707,7 +718,12 @@ export class DshBootstrap {
         this.subagentSessions.deleteAgentBinding(request.childSessionId);
         return;
       }
+      assertAgentSettingsLocalWriteAllowed(request.targetAgentId);
+      if (request.remoteRequestId) this.runtimeAdapter.assertRemoteDelegation(
+        request.rootCoworkSessionId, request.remoteRequestId, request.targetAgentId, request.parentDshSessionId,
+      );
       this.subagentSessions.recordAgentBinding({
+        remoteRequestId: request.remoteRequestId,
         childSessionId: request.childSessionId,
         parentDshSessionId: request.parentDshSessionId,
         rootCoworkSessionId: request.rootCoworkSessionId,
@@ -848,6 +864,9 @@ export class DshBootstrap {
           emitError: (sessionId, error) => {
             this.runtimeAdapter.emit('error', sessionId, error);
           },
+          emitExternalRunTerminated: (sessionId, status) => {
+            this.runtimeAdapter.emit('runTermination', sessionId, '', status);
+          },
           notifySessionsChanged: (sessionIds) => {
             this.broadcastSessionsChanged(sessionIds);
           },
@@ -875,6 +894,7 @@ export class DshBootstrap {
 
     this.scheduler = new LobsterScheduler({
       db: options.db,
+      ownership: options.coworkStore,
       executor: (task, signal, runId) => this.executeScheduledTask(task, signal, runId),
     });
 
@@ -1050,6 +1070,7 @@ export class DshBootstrap {
   async setPermissionPreset(
     preset: DshPermissionPreset,
     sessionId?: string,
+    checkAccess?: () => void,
   ): Promise<{ preset: DshPermissionPreset; defaultPreset: DshPermissionPreset }> {
     const validated = parseDshPermissionPreset(preset);
     if (!validated) {
@@ -1064,7 +1085,7 @@ export class DshBootstrap {
       this.defaultPermissionPreset = validated;
       this.kvStorage.set(DSH_PERMISSION_PRESET_KV_KEY, validated);
     }
-    await this.runtimeAdapter.setSessionPermissionPreset(validated, normalizedSessionId);
+    await this.runtimeAdapter.setSessionPermissionPreset(validated, normalizedSessionId, checkAccess);
     return this.getPermissionPreset(normalizedSessionId);
   }
 
@@ -1843,6 +1864,7 @@ export class DshBootstrap {
       {
         hostManager: this.hostManager,
         runtimeAdapter: this.runtimeAdapter,
+        reconcileSession: this.options.reconcileSession,
         coworkStore: this.options.coworkStore,
         getDefaultCwd: this.options.getDefaultCwd,
         channelsBridge: this.channelsBridge,

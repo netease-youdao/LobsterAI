@@ -1,11 +1,19 @@
+import { createHash } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+
 import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 
-import { DshPermissionPreset, DshSearchPolicy } from '../../../shared/dshEngine/hostConstants';
+import { DshOpsAction, DshPermissionPreset, DshSearchPolicy } from '../../../shared/dshEngine/hostConstants';
+import { userContextWindowSelection } from '../../../shared/providers/modelContextWindow';
+import type { RemoteStore } from '../../remote/remoteStore';
 import { DshHostManager } from './dshHostManager';
+import { DshRemoteInteractions } from './dshRemoteInteractions';
+import type { DshRemoteTurnEvidence } from './dshRemoteTurnEvidence';
+import { type DshWaterfallEvent, type DshWaterfallOutcome, DshWaterfallReceipt } from './dshTypertClient';
 
 const ROOT_DIR = process.cwd();
 const RUNTIME_DIR = path.join(ROOT_DIR, 'vendor', 'dsh-runtime', 'current');
@@ -276,3 +284,484 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
     60_000,
   );
 });
+
+test.skipIf(!HAS_DSH_RUNTIME)('real owner host correlates admission, cancellation, and a waterfall receipt across restart', async () => {
+  const temp = createTempDir('lobsterai-dsh-remote-e2e-');
+  const skillsDir = path.join(temp, 'skills');
+  const skillDir = path.join(skillsDir, 'evidence-check');
+  fs.mkdirSync(skillDir, { recursive: true });
+  fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '---\nname: evidence-check\ndescription: Verify native turn bookkeeping.\n---\nUse the local test fixture.');
+  let sawCatalog = false;
+  let sawSkillBody = false;
+  const origin = (await startServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body: CapturedLlmRequest = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (JSON.stringify(body.messages).includes('<available_skills>')) sawCatalog = true;
+      if (JSON.stringify(body.messages).includes('Use the local test fixture.')) sawSkillBody = true;
+      if (!body.tools?.length) return sendSseChunks(res, makeFinalTextSse('Sample'));
+      const last = body.messages.at(-1);
+      if (last?.role === 'tool') return sendSseChunks(res, makeFinalTextSse('Decision recorded'));
+      if (JSON.stringify(body.messages).includes('wait-for-cancellation')) return;
+      sendSseChunks(res, makeToolCallSse('ask-first', 'ask_user_question', {
+        questions: [{ id: 'q', question: 'Which?', options: [{ label: 'Blue', description: 'Blue' }] }],
+      }));
+    });
+  })).origin;
+  const manager = new DshHostManager({ userDataDir: temp, skillsDir, runtimeDir: RUNTIME_DIR,
+    hostBundleDir: HOST_BUNDLE_DIR, executablePath: process.execPath, skipElectronRunAsNode: true, bootTimeoutMs: 45_000 });
+  manager.setApprovalEvaluator(() => ({ kind: 'allow' }));
+  try {
+    await manager.start();
+    await manager.syncSkillsPolicy({ skillsDir, enabledIds: null });
+    const client = manager.getClient();
+    expect(await client.supportsWaterfallReceipts()).toBe(true);
+    await manager.syncProviders({ providers: [{ id: 'mock-openai', displayName: 'Mock OpenAI', api: 'openai-completions',
+      baseURL: origin + '/v1', apiKey: 'mock-key', models: [{ id: 'mock-gpt', name: 'Mock', contextWindow: 64000, maxTokens: 4096 }] }] });
+    const { sessionId } = await client.createSession({ cwd: temp, agentPreset: 'lobsterai' });
+    await manager.bindSessionContext({ sessionId, agentId: 'main', coworkSessionId: 'cw', userQuestionsDisabled: false });
+    await client.selectModel({ sessionId, provider: 'mock-openai', model: 'mock-gpt' });
+    const inspect = (requestId: string) => client.callOps(DshOpsAction.InspectRemoteTurn, { sessionId, requestId });
+    const cancel = (requestId: string) => client.callOps(DshOpsAction.CancelRemoteTurn, { sessionId, requestId });
+    const ask = Promise.withResolvers<DshWaterfallEvent>();
+    const answer = Promise.withResolvers<DshWaterfallOutcome>();
+    client.onWaterfall('user-questions/request', event => { ask.resolve(event); return answer.promise; });
+    const prompt = (requestId: string, text: string) => client.promptSession({ sessionId, requestId,
+      content: [{ type: 'text', text }], mode: 'queue' });
+    expect(await prompt('a', '/evidence-check ask-first')).toEqual({ accepted: true });
+    const event = await ask.promise;
+    expect(sawCatalog).toBe(true);
+    expect(sawSkillBody).toBe(true);
+    const callId = event.request.callId;
+    expect(callId).toBe('ask-first');
+    const interaction = { toolName: 'ask_user_question', callId };
+    expect(await inspect('a')).toMatchObject({ status: 'running' });
+    expect(await client.callOps(DshOpsAction.InspectRemoteTurn, {
+      sessionId, requestId: 'a', interaction,
+    })).toMatchObject({ interactionOwned: true });
+    for (const query of [
+      { requestId: 'missing', interaction },
+      { requestId: 'a', interaction: { toolName: interaction.toolName } },
+      { requestId: 'a', interaction: { ...interaction, callId: 'another-call' } },
+    ]) {
+      expect(await client.callOps(DshOpsAction.InspectRemoteTurn, { sessionId, ...query }))
+        .toMatchObject({ interactionOwned: false });
+    }
+    expect(await prompt('a', '/evidence-check ask-first')).toEqual({ accepted: true });
+    expect(await prompt('b', 'wait-for-cancellation')).toEqual({ accepted: true });
+    expect(await inspect('b')).toMatchObject({ status: 'queued' });
+    const delivery = event.confirmDelivery!();
+    const outcome: DshWaterfallOutcome = { kind: 'result', value: { answers: [{ id: 'q', selected: ['Blue'] }] } };
+    answer.resolve(outcome);
+    expect(await delivery).toBe(DshWaterfallReceipt.Applied);
+    const stream = client.openStream<{ clientId: string }>('$events', {});
+    try {
+      const ready = await stream.next();
+      if (ready.done) throw new Error('Owner event stream closed');
+      expect(await client.call('$events/lobster-result', { clientId: ready.value.clientId,
+        eventId: event.eventId, outcome })).toEqual({ eventId: event.eventId, applied: false });
+    } finally { await stream.return(); }
+    await expect.poll(async () => (await inspect('a')).status, { timeout: 15_000 }).toBe('succeeded');
+    await expect.poll(async () => (await inspect('b')).status, { timeout: 15_000 }).toBe('running');
+    expect(await cancel('a')).toMatchObject({ status: 'succeeded', canCancel: false });
+    expect(await inspect('b')).toMatchObject({ status: 'running' });
+    expect(await client.promptSession({ sessionId, requestId: 'local-steer', mode: 'steer',
+      content: [{ type: 'text', text: 'locally queued follow-up' }] })).toEqual({ accepted: true });
+    await client.callOps(DshOpsAction.CancelDesktopTurn, { sessionId, requestId: 'b', localSteerIds: ['local-steer'] });
+    await expect.poll(async () => (await inspect('local-steer')).status).toBe('cancelled');
+    await expect.poll(async () => (await inspect('b')).status, { timeout: 15_000 }).toBe('cancelled');
+    // Restart both the owner and Host to prove its original log contains the bound digest.
+    await manager.stop();
+    await manager.start();
+    const restarted = manager.getClient();
+    const replay = await restarted.callOps<{ records: Array<{ type: string; seq: number }> }>(DshOpsAction.InspectRemoteTurn,
+      { sessionId, requestId: 'a', afterSeq: -1 });
+    expect(replay.records.map(record => record.type)).toContain('assistant/message');
+    const cut = replay.records.at(-1)!.seq;
+    expect(await restarted.callOps(DshOpsAction.InspectRemoteTurn, { sessionId, requestId: 'a', afterSeq: cut }))
+      .toMatchObject({ records: [], status: 'succeeded' });
+    const receipt = { sessionId, eventId: event.eventId, outcomeHash: createHash('sha256').update(JSON.stringify(outcome)).digest('hex') };
+    expect(await restarted.callOps(DshOpsAction.InspectDecisionReceipt, receipt)).toEqual({ matched: true });
+    expect(await restarted.callOps(DshOpsAction.InspectDecisionReceipt, { ...receipt, eventId: 'different' })).toEqual({ matched: false });
+  } finally { await manager.stop(); }
+}, 120_000);
+
+test.skipIf(!HAS_DSH_RUNTIME)('real owner host persists model, context-only, and rejected operations across restart', async () => {
+  const temp = createTempDir('lobsterai-dsh-model-receipt-');
+  const budgets: number[] = [];
+  const { origin } = await startServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (body.tools?.length) budgets.push(body.max_tokens ?? body.max_completion_tokens);
+      sendSseChunks(res, makeFinalTextSse('Received'));
+    });
+  });
+  const manager = new DshHostManager({ userDataDir: temp, skillsDir: path.join(temp, 'skills'), runtimeDir: RUNTIME_DIR,
+    hostBundleDir: HOST_BUNDLE_DIR, executablePath: process.execPath, skipElectronRunAsNode: true, bootTimeoutMs: 45_000 });
+  try {
+    await manager.start();
+    const client = manager.getClient();
+    expect(await client.callOps(DshOpsAction.Health)).toMatchObject({ remoteModelReceiptVersion: 1 });
+    const selection = { provider: 'mock-openai', model: 'mock-gpt' };
+    await manager.syncProviders({ providers: [{ id: selection.provider, displayName: 'Mock OpenAI', api: 'openai-completions',
+      baseURL: origin + '/v1', apiKey: 'mock-key', models: [{ id: selection.model, name: 'Mock', contextWindow: 64000, maxTokens: 32768 }] }] });
+    const { sessionId } = await client.createSession({ cwd: temp, agentPreset: 'lobsterai' });
+    const request = (operationId: string) => ({ sessionId, coworkSessionId: 'cw', operationId,
+      targetHash: createHash('sha256').update(operationId).digest('hex') });
+    const applied = request('switch-model');
+    const context = request('context-only');
+    const refused = request('invalid-effort');
+    const unavailable = request('unavailable-model');
+    const candidate = { ...selection, reasoningEffort: 'high' };
+    expect(await client.callOps(DshOpsAction.ApplyModelOperation, { ...applied, selection: candidate, allowReasoningFallback: true }))
+      .toMatchObject({ matched: true, reasoningFallback: true });
+    expect(await client.getSessionProjections(sessionId)).toMatchObject({ values: { modelSelection: { next: selection } } });
+    const prompt = async (requestId: string) => {
+      expect(await client.promptSession({ sessionId, requestId, content: [{ type: 'text', text: 'Test' }], mode: 'queue' })).toEqual({ accepted: true });
+      await expect.poll(async () => (await client.callOps(DshOpsAction.InspectRemoteTurn, { sessionId, requestId })).status,
+        { timeout: 15_000 }).toBe('succeeded');
+    };
+    await prompt('read-original-context');
+    expect(budgets.at(-1)).toBeGreaterThan(16384);
+    budgets.length = 0;
+    expect(await client.callOps(DshOpsAction.ApplyModelOperation, { ...context, contextWindow: { selection: userContextWindowSelection(16384), tokens: 16384 } }))
+      .toMatchObject({ matched: true });
+    expect(await client.callOps(DshOpsAction.ApplyModelOperation, { ...refused, selection: candidate }))
+      .toMatchObject({ matched: false, knownNotApplied: true });
+    expect(await client.callOps(DshOpsAction.ApplyModelOperation, { ...unavailable, selection: { ...selection, model: 'missing' } }))
+      .toMatchObject({ matched: false, knownNotApplied: true });
+    expect(await client.getSessionProjections(sessionId)).toMatchObject({ values: { modelSelection: { next: selection } } });
+    await prompt('read-applied-context');
+    expect(budgets.at(-1)).toBeGreaterThan(0);
+    expect(budgets.at(-1)).toBeLessThanOrEqual(16384);
+    await manager.stop();
+    await manager.start();
+    const restarted = manager.getClient();
+    for (const [original, outcome] of [
+      [applied, { matched: true, reasoningFallback: true }], [context, { matched: true }],
+      [refused, { matched: false, knownNotApplied: true }], [unavailable, { matched: false, knownNotApplied: true }],
+    ] as const) {
+      expect(await restarted.callOps(DshOpsAction.InspectModelOperation, original)).toMatchObject(outcome);
+    }
+    expect(await restarted.callOps(DshOpsAction.InspectModelOperation, { ...context, targetHash: applied.targetHash }))
+      .toMatchObject({ matched: false, sameTarget: false });
+    expect(await restarted.callOps(DshOpsAction.ApplyModelOperation, { ...applied, selection: candidate, allowReasoningFallback: true }))
+      .toMatchObject({ matched: true, reasoningFallback: true });
+    expect(await restarted.getSessionProjections(sessionId)).toMatchObject({ values: { modelSelection: { next: selection } } });
+  } finally { await manager.stop(); }
+}, 120_000);
+
+test.skipIf(!HAS_DSH_RUNTIME).each([
+  { command: 'pwd', replaceTarget: false },
+  { command: 'rm -- original.txt', replaceTarget: true },
+])('real owner host binds the working directory and deletion targets for $command', async ({ command, replaceTarget }) => {
+  const temp = createTempDir('lobsterai-dsh-bash-cwd-');
+  const moved = path.join(temp, 'working-directory-after-start');
+  fs.mkdirSync(moved);
+  const file = path.join(moved, 'original.txt');
+  if (replaceTarget) fs.writeFileSync(file, 'original');
+  const completed = Promise.withResolvers<string>();
+  const origin = (await startServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body: CapturedLlmRequest = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (!body.tools?.length) return sendSseChunks(res, makeFinalTextSse('Sample'));
+      const last = body.messages.at(-1);
+      if (last?.role !== 'tool') return sendSseChunks(res, makeToolCallSse('move', 'working_directory', { cd: moved }));
+      if (last.tool_call_id === 'move') return sendSseChunks(res, makeToolCallSse('pwd-call', 'bash', {
+        command, description: 'Run the workspace test command',
+      }));
+      completed.resolve(JSON.stringify(last.content));
+      sendSseChunks(res, makeFinalTextSse('Done'));
+    });
+  })).origin;
+  const manager = new DshHostManager({ userDataDir: temp, skillsDir: temp, runtimeDir: RUNTIME_DIR,
+    hostBundleDir: HOST_BUNDLE_DIR, executablePath: process.execPath, skipElectronRunAsNode: true, bootTimeoutMs: 45_000 });
+  manager.setRemoteToolGuard((session, request, agent) => {
+    if (session !== 'cw' || request !== 'turn' || agent !== 'main') throw new Error('Unexpected remote scope');
+  });
+  manager.setApprovalEvaluator(req => req.toolName === 'bash' ? { kind: 'ask', reason: 'Confirm directory' } : { kind: 'allow' });
+  try {
+    await manager.start();
+    const client = manager.getClient();
+    await manager.syncProviders({ providers: [{ id: 'mock-openai', displayName: 'Mock OpenAI', api: 'openai-completions',
+      baseURL: origin + '/v1', apiKey: 'mock-key', models: [{ id: 'mock-gpt', name: 'Mock', contextWindow: 64000, maxTokens: 4096 }] }] });
+    const { sessionId } = await client.createSession({ cwd: temp, agentPreset: 'lobsterai' });
+    await manager.bindSessionContext({ sessionId, agentId: 'main', coworkSessionId: 'cw', remoteRequestId: 'turn', remoteAllowedAgentIds: [] });
+    await client.selectModel({ sessionId, provider: 'mock-openai', model: 'mock-gpt' });
+    const question = Promise.withResolvers<DshWaterfallEvent>();
+    const answer = Promise.withResolvers<DshWaterfallOutcome>();
+    client.onWaterfall('approval/request', event => { question.resolve(event); return answer.promise; });
+    await client.promptSession({ sessionId, requestId: 'turn', content: [{ type: 'text', text: 'Show the working directory.' }], mode: 'queue' });
+    const event = await question.promise;
+    expect(event.request.callId).toBe('pwd-call');
+    const proof = manager.consumeApprovalCallContext('pwd-call');
+    expect(proof).toMatchObject({ nativeSessionId: sessionId, coworkSessionId: 'cw', toolName: 'bash' });
+    expect(proof?.args.workdir).toBeUndefined();
+    expect(fs.realpathSync(proof!.effectiveWorkdir!)).toBe(fs.realpathSync(moved));
+    if (replaceTarget) {
+      expect(proof?.workspaceDeletion?.targets).toEqual(['original.txt']);
+      fs.renameSync(file, path.join(moved, 'saved.txt'));
+      fs.writeFileSync(file, 'replacement');
+    }
+    const delivery = event.confirmDelivery!();
+    answer.resolve({ kind: 'result', value: 'allowed-once' });
+    expect(await delivery).toBe(DshWaterfallReceipt.Applied);
+    if (replaceTarget) {
+      expect(await completed.promise).toContain('Workspace deletion target changed');
+      expect(fs.readFileSync(file, 'utf8')).toBe('replacement');
+    } else {
+      expect(await completed.promise).toContain(path.basename(moved));
+    }
+  } finally { await manager.stop(); }
+}, 65_000);
+
+test.skipIf(!HAS_DSH_RUNTIME || process.platform !== 'darwin').each(['direct', 'timestamped', 'permanent', 'trash-cli'])('a native %s deletion exposes its bound Bash operation and honours denial', async variant => {
+  const temp = createTempDir('lobsterai-dsh-escalation-');
+  const source = path.join(os.homedir(), 'Desktop', path.basename(temp) + '.jpg');
+  const { name } = path.parse(source);
+  let command = variant === 'timestamped'
+    ? `target="${source}"; trash="$HOME/.Trash/$(basename "$target")"; if [ -e "$trash" ]; then trash="$HOME/.Trash/${name}-$(date +%H%M%S).jpg"; fi; mv "$target" "$trash" && echo "已移动到废纸篓: $trash"; ls -l ${os.homedir()}/Desktop/*.jpg 2>/dev/null || echo "桌面已无 jpg 文件"`
+    : `mv "${source}" "$HOME/.Trash/" && echo OK; ls -l "$HOME/.Trash/${path.basename(source)}"`;
+  if (variant === 'permanent') {
+    fs.writeFileSync(source, 'disposable approval fixture', { flag: 'wx' });
+    command = `rm -v ${source} && echo "已删除" && ls ${source} 2>&1`;
+  }
+  if (variant === 'trash-cli') command = `trash ${source} && echo "moved to trash" && ls -l ${source} 2>&1`;
+  const origin = (await startServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body: CapturedLlmRequest = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (!body.tools?.length || body.messages.at(-1)?.role === 'tool') return sendSseChunks(res, makeFinalTextSse('Done'));
+      sendSseChunks(res, makeToolCallSse('trash-call', 'bash', {
+        command, description: 'Delete the sample', ...(variant === 'permanent' || variant === 'trash-cli' ? {} : { sandbox_permissions: 'danger-full-access', justification: 'Outside workspace' }),
+      }));
+    });
+  })).origin;
+  const manager = new DshHostManager({ userDataDir: temp, skillsDir: temp, runtimeDir: RUNTIME_DIR,
+    hostBundleDir: HOST_BUNDLE_DIR, executablePath: process.execPath, skipElectronRunAsNode: true, bootTimeoutMs: 45_000 });
+  manager.setRemoteToolGuard(() => {});
+  manager.setApprovalEvaluator(() => variant === 'permanent' || variant === 'trash-cli' ? { kind: 'ask', reason: 'Confirm deletion' } : { kind: 'allow' });
+  try {
+    await manager.start();
+    const client = manager.getClient();
+    await manager.syncProviders({ providers: [{ id: 'mock-openai', displayName: 'Mock OpenAI', api: 'openai-completions',
+      baseURL: origin + '/v1', apiKey: 'mock-key', models: [{ id: 'mock-gpt', name: 'Mock', contextWindow: 64000, maxTokens: 4096 }] }] });
+    const { sessionId } = await client.createSession({ cwd: temp, agentPreset: 'lobsterai' });
+    await manager.setPermissionPreset(DshPermissionPreset.WorkspaceWrite, sessionId);
+    await manager.bindSessionContext({ sessionId, agentId: 'main', coworkSessionId: 'cw', remoteRequestId: 'turn',
+      permissionPreset: DshPermissionPreset.WorkspaceWrite, remoteAllowedAgentIds: [] });
+    await client.selectModel({ sessionId, provider: 'mock-openai', model: 'mock-gpt' });
+    const question = Promise.withResolvers<DshWaterfallEvent>();
+    const answer = Promise.withResolvers<DshWaterfallOutcome>();
+    client.onWaterfall('approval/request', event => { question.resolve(event); return answer.promise; });
+    await client.promptSession({ sessionId, requestId: 'turn', content: [{ type: 'text', text: 'Request sandbox approval.' }], mode: 'queue' });
+    const event = await question.promise;
+    expect(event.request.callId).toBe('trash-call');
+    expect(await client.callOps(DshOpsAction.InspectRemoteTurn, { sessionId, requestId: 'turn', interaction: {
+      callId: event.request.callId, toolName: 'bash',
+    } })).toMatchObject({ interactionOwned: true });
+    const proof = manager.consumeApprovalCallContext('trash-call');
+    expect(proof).toMatchObject({ nativeSessionId: sessionId, coworkSessionId: 'cw', toolName: 'bash',
+      args: { command } });
+    if (variant === 'permanent') expect(proof?.workspaceDeletion?.targets).toEqual([source]);
+    else expect(proof?.bashArgumentsAttested).toBe(true);
+    expect(fs.realpathSync(proof!.effectiveWorkdir!)).toBe(fs.realpathSync(temp));
+    const owner = { userId: 'test-owner', scopeKey: 'personal' };
+    const records = new Map<string, unknown>();
+    const remote = {
+      get: (key: string) => structuredClone(records.get(key) ?? null),
+      put: (key: string, value: unknown) => records.set(key, structuredClone(value)),
+      entries: () => [], owner: () => owner, transaction: (apply: () => void) => apply(),
+    } as unknown as RemoteStore;
+    const decisions = new DshRemoteInteractions({ remote, currentOwner: () => owner,
+      getSession: () => ({ id: 'cw', cwd: proof!.effectiveWorkdir! }), isCurrentTurn: () => true,
+      evidence: { binding: () => ({ remoteRunId: 'run', runId: 'turn' }) } as unknown as DshRemoteTurnEvidence,
+      ready: () => true, client: () => client, emit: () => {} });
+    decisions.configure({ enabled: true, projectionSupported: true });
+    const requestId = 'dsh-approval-' + event.eventId;
+    expect(decisions.register({ request: { requestId, toolUseId: 'trash-call', toolName: 'bash', toolInput: {} },
+      event, nativeApproval: proof, sessionId: 'cw', resolve: answer.resolve }, 'approval', 'turn')).toBe(true);
+    const approval = decisions.approvals.getState(requestId)!;
+    expect(approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+    if (variant === 'trash-cli') expect(approval.summary.endsWith(command)).toBe(true);
+    const result = await decisions.submitApproval(requestId, { behavior: 'deny', message: 'Denied on phone' },
+      { source: 'mobile', submissionId: 'phone', expectedVersion: approval.approvalVersion,
+        operationDigest: approval.operationDigest, beforeDispatch: () => {} });
+    expect(result.kind).toBe('confirmed');
+    expect(decisions.approvals.getState(requestId)).toMatchObject({ status: 'denied', resolution: { source: 'mobile' } });
+    if (variant === 'permanent') expect(fs.readFileSync(source, 'utf8')).toBe('disposable approval fixture');
+  } finally {
+    await manager.stop();
+    if (variant === 'permanent') fs.unlinkSync(source);
+  }
+}, 40_000);
+
+test.skipIf(!HAS_DSH_RUNTIME)('the pinned PowerShell executor binds reviewed arguments and directory before launch', async () => {
+  const { apply } = await import(pathToFileURL(path.join(RUNTIME_DIR, 'node_modules/@deepseek-ai/dsh-tool-pwsh/lib/index.js')).href);
+  const key = Symbol.for('lobsterai.pwshApproval.v1');
+  const args = { command: 'Get-Location', description: 'Show working directory' };
+  const exec = { arguments: args, agent: {}, signal: new AbortController().signal };
+  type Tool = { [key]: (execution: typeof exec) => Promise<string>; execute: (args: typeof exec.arguments, execution: typeof exec) => Promise<unknown> };
+  let tool!: Tool;
+  let cwd = path.resolve('first');
+  const execute = vi.fn(async () => ({ result: async () => ({
+    stdout: { text: 'ok', truncated: false }, stderr: { text: '', truncated: false }, exitCode: 0,
+  }) }));
+  apply({ tools: { register: (definition: Tool) => { tool = definition; } },
+    shell: { resolve: (spec: unknown) => spec, execute }, shellEnv: { collect: () => ({}) },
+    systemPrompt: { section() {}, getSectionOrder: () => 0 }, workingDirectory: { ensure: async () => cwd } }, { enableRunInBackground: false });
+  const approvedCwd = cwd;
+  expect(await tool[key](exec)).toBe(approvedCwd);
+  await expect(tool.execute({ ...args, command: 'Get-Date' }, exec)).rejects.toThrow('PowerShell arguments changed');
+  cwd = path.resolve('second');
+  await expect(tool.execute(args, exec)).rejects.toThrow('PowerShell working directory changed');
+  expect(execute).not.toHaveBeenCalled();
+  cwd = approvedCwd;
+  await expect(tool.execute(args, exec)).resolves.toMatchObject({ cwd, exitCode: 0 });
+  expect(execute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ command: args.command, workdir: cwd }));
+});
+
+test.skipIf(!HAS_DSH_RUNTIME)('the pinned Bash executor rejects a changed directory before starting a shell', async () => {
+  const { apply } = await import(pathToFileURL(path.join(RUNTIME_DIR, 'node_modules/@deepseek-ai/dsh-tool-bash/lib/index.js')).href);
+  const key = Symbol.for('lobsterai.bashApprovalWorkdir.v1');
+  const args = { command: 'pwd', description: 'Read the working directory' };
+  const exec = { arguments: args, agent: {}, signal: new AbortController().signal };
+  type Bash = { [key]: (execution: typeof exec) => Promise<string>; execute: (args: typeof exec.arguments, execution: typeof exec) => Promise<unknown> };
+  let tool!: Bash;
+  let cwd = path.resolve('first');
+  apply({ tools: { register: (definition: Bash) => { tool = definition; } }, shell: {},
+    systemPrompt: { section() {}, getSectionOrder: () => 0 }, workingDirectory: { ensure: async () => cwd } }, { enableRunInBackground: false });
+  expect(await tool[key](exec)).toBe(cwd);
+  cwd = path.resolve('next');
+  await expect(tool.execute(args, exec)).rejects.toThrow('Bash working directory changed after approval');
+});
+
+test.skipIf(!HAS_DSH_RUNTIME)('real owner host exposes attested write sandbox escalation for mobile approval and executes once approved', async () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-dsh-write-approval-'));
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-dsh-write-outside-'));
+  const targetFile = path.join(outsideDir, 'lobster_write_probe.md');
+  const content = '# Sandbox write probe\n\nApproved from mobile.\n';
+  const origin = (await startServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body: CapturedLlmRequest = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (!body.tools?.length || body.messages.at(-1)?.role === 'tool') return sendSseChunks(res, makeFinalTextSse('Done'));
+      sendSseChunks(res, makeToolCallSse('write-call', 'write', {
+        file_path: targetFile,
+        content,
+        sandbox_permissions: 'danger-full-access',
+        justification: 'Write probe file outside workspace',
+      }));
+    });
+  })).origin;
+  const manager = new DshHostManager({
+    userDataDir: temp,
+    skillsDir: temp,
+    runtimeDir: RUNTIME_DIR,
+    hostBundleDir: HOST_BUNDLE_DIR,
+    executablePath: process.execPath,
+    skipElectronRunAsNode: true,
+    bootTimeoutMs: 45_000,
+  });
+  manager.setRemoteToolGuard(() => {});
+  manager.setApprovalEvaluator(() => ({ kind: 'passthrough' }));
+  try {
+    await manager.start();
+    const client = manager.getClient();
+    await manager.syncProviders({
+      providers: [{
+        id: 'mock-openai',
+        displayName: 'Mock OpenAI',
+        api: 'openai-completions',
+        baseURL: origin + '/v1',
+        apiKey: 'mock-key',
+        models: [{ id: 'mock-gpt', name: 'Mock', contextWindow: 64000, maxTokens: 4096 }],
+      }],
+    });
+    const { sessionId } = await client.createSession({ cwd: temp, agentPreset: 'lobsterai' });
+    await manager.setPermissionPreset(DshPermissionPreset.WorkspaceWrite, sessionId);
+    await manager.bindSessionContext({
+      sessionId,
+      agentId: 'main',
+      coworkSessionId: 'cw',
+      remoteRequestId: 'turn',
+      permissionPreset: DshPermissionPreset.WorkspaceWrite,
+      remoteAllowedAgentIds: [],
+    });
+    await client.selectModel({ sessionId, provider: 'mock-openai', model: 'mock-gpt' });
+    const question = Promise.withResolvers<DshWaterfallEvent>();
+    const answer = Promise.withResolvers<DshWaterfallOutcome>();
+    client.onWaterfall('approval/request', event => { question.resolve(event); return answer.promise; });
+    await client.promptSession({ sessionId, requestId: 'turn', content: [{ type: 'text', text: 'Write probe file.' }], mode: 'queue' });
+    const event = await question.promise;
+    expect(event.request.callId).toBe('write-call');
+    const proof = manager.consumeApprovalCallContext('write-call');
+    expect(proof).toMatchObject({
+      nativeSessionId: sessionId,
+      coworkSessionId: 'cw',
+      toolName: 'write',
+      fsArgumentsAttested: true,
+      args: { file_path: targetFile, content, sandbox_permissions: 'danger-full-access' },
+    });
+    const owner = { userId: 'test-owner', scopeKey: 'personal' };
+    const records = new Map<string, unknown>();
+    const remote = {
+      get: (key: string) => structuredClone(records.get(key) ?? null),
+      put: (key: string, value: unknown) => records.set(key, structuredClone(value)),
+      entries: () => [],
+      owner: () => owner,
+      transaction: (apply: () => void) => apply(),
+    } as unknown as RemoteStore;
+    const decisions = new DshRemoteInteractions({
+      remote,
+      currentOwner: () => owner,
+      getSession: () => ({ id: 'cw', cwd: temp }),
+      isCurrentTurn: () => true,
+      evidence: { binding: () => ({ remoteRunId: 'run', runId: 'turn' }) } as unknown as DshRemoteTurnEvidence,
+      ready: () => true,
+      client: () => client,
+      emit: () => {},
+    });
+    decisions.configure({ enabled: true, projectionSupported: true });
+    const requestId = 'dsh-approval-' + event.eventId;
+    expect(decisions.register({
+      request: { requestId, toolUseId: 'write-call', toolName: 'write', toolInput: {} },
+      event,
+      nativeApproval: proof,
+      sessionId: 'cw',
+      resolve: answer.resolve,
+    }, 'approval', 'turn')).toBe(true);
+    const approval = decisions.approvals.getState(requestId)!;
+    expect(approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+    expect(approval.summary).toContain(targetFile);
+    expect(approval.summary).toContain('# Sandbox write probe');
+    const result = await decisions.submitApproval(
+      requestId,
+      { behavior: 'allow' },
+      {
+        source: 'mobile',
+        submissionId: 'phone-write',
+        expectedVersion: approval.approvalVersion,
+        operationDigest: approval.operationDigest,
+        beforeDispatch: () => {},
+      },
+    );
+    expect(result.kind).toBe('confirmed');
+    // Wait briefly for the approved write tool to finish on disk.
+    for (let i = 0; i < 40 && !fs.existsSync(targetFile); i++) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    expect(fs.readFileSync(targetFile, 'utf8')).toBe(content);
+  } finally {
+    await manager.stop();
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+}, 40_000);

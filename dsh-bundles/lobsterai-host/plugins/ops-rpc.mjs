@@ -21,6 +21,7 @@
 import { existsSync } from 'node:fs';
 import { readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { appendPluginRecord, interruptedTurnClosers } from '@deepseek-ai/dsh-session';
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths';
 import { attachSessionToWorkspace, createAgentWorkspaceSync } from './agent-workspace-sync.mjs';
 import { createMcpSseBridge } from './mcp-sse-bridge.mjs';
@@ -30,8 +31,11 @@ import { canonicalizeProviderId } from './model-bridge-helpers.mjs';
 import {
   mergeBoundSessionContext,
   resolveFallbackAgentContextForExternalSession,
+  syncImSessionTitle,
   VALID_PERMISSION_PRESETS,
 } from './ops-rpc-helpers.mjs';
+import { applyModelOperation, inspectModelOperation } from './remote-model.mjs';
+import { inspectDecisionReceipt, remoteTurnOperation, repairInterruptedRemoteTurn } from './remote-turn.mjs';
 import { getHostState } from './shared-state.mjs';
 import { DSH_SEARCH_POLICY, normalizeHostnamePolicyList } from './web-access-guard-helpers.mjs';
 
@@ -120,6 +124,7 @@ export function apply(ctx) {
   const sseBridge = createMcpSseBridge(ctx);
   /** Serialize concurrent `syncMcpServers` RPC calls so map/disposal ops never race. */
   let mcpSyncTail = Promise.resolve();
+  const modelWrites = new Set();
 
   const REMOVED_UNMOUNT_WAIT_MS = 5_000;
 
@@ -155,6 +160,7 @@ export function apply(ctx) {
   }
 
   async function runSyncMcpServers(payload) {
+    state.remoteBrowserInApp = false;
     const mcpManager = ctx.get('mcpManager');
     const tools = ctx.get('tools');
     if (!mcpManager && !tools) {
@@ -263,6 +269,10 @@ export function apply(ctx) {
         state.mcpToolFilters.set(serverName, filter);
       }
     }
+    const browsers = servers.filter(entry => entry?.enabled !== false && entry?.name === 'lobster-browser');
+    const browserBinding = browsers[0]?.env?.LOBSTERAI_DESKTOP_BROWSER_BINDING;
+    state.remoteBrowserInApp = browsers.length === 1 && activeRegistered.has('lobster-browser')
+      && typeof browserBinding === 'string' && browserBinding.endsWith(':in-app');
     state.reconcileToolDisclosure?.();
 
     return {
@@ -323,7 +333,7 @@ export function apply(ctx) {
         }
       }
       permissionPresets.set(agent.session, preset);
-      return true;
+      return permissionPresets.current?.(agent.session) === preset;
     } catch (error) {
       ctx.logger.warn(
         `[LobsterAI:OpsRpc] failed to apply permission preset "${preset}" to session "${agent.id}": ${error instanceof Error ? error.message : String(error)}`,
@@ -347,6 +357,7 @@ export function apply(ctx) {
       state.invalidateSkills?.();
       state.reconcileToolDisclosure?.(sid);
     }
+    syncImSessionTitle(ctx.get('sessionTitle'), agent.session, bound?.imSessionTitle);
     const targetPreset = typeof bound?.permissionPreset === 'string' && VALID_PERMISSION_PRESETS.has(bound.permissionPreset)
       ? bound.permissionPreset
       : state.defaultPermissionPreset;
@@ -380,6 +391,9 @@ export function apply(ctx) {
             return jsonResponse({
               ok: true,
               bootedAt: state.bootedAt,
+              remoteTurnEvidenceVersion: 1,
+              desktopTurnStopVersion: 1,
+              remoteModelReceiptVersion: 1,
               pluginsReady: { ...state.pluginsReady },
               providers: llm ? llm.listProviders() : [],
               mcpServers: [
@@ -567,6 +581,7 @@ export function apply(ctx) {
               if (!childSessionId || !targetAgentId) continue;
               state.delegatedChildAgents.set(childSessionId, {
                 targetAgentId,
+                ...(typeof entry.remoteRequestId === 'string' ? { remoteRequestId: entry.remoteRequestId } : {}),
                 ...(typeof entry.parentDshSessionId === 'string' && entry.parentDshSessionId.trim().length > 0
                   ? { parentDshSessionId: entry.parentDshSessionId.trim() }
                   : {}),
@@ -591,6 +606,64 @@ export function apply(ctx) {
             });
           }
 
+          case 'inspectModelOperation':
+            return jsonResponse({ ok: true, result: await inspectModelOperation(ctx, payload) });
+          case 'applyModelOperation': {
+            const id = payload?.sessionId;
+            if (modelWrites.has(id)) throw new Error('Model selection already pending');
+            modelWrites.add(id);
+            try {
+              const result = await applyModelOperation(ctx, payload, appendPluginRecord, request => {
+                const prev = state.sessionContexts.get(id) ?? {};
+                if (prev.coworkSessionId && prev.coworkSessionId !== request.coworkSessionId) throw new Error('Session context binding changed');
+                const { context } = mergeBoundSessionContext(prev, { coworkSessionId: request.coworkSessionId,
+                  contextWindowSelection: request.contextWindow.selection, contextWindowOverride: request.contextWindow.tokens }, VALID_PERMISSION_PRESETS);
+                state.sessionContexts.set(id, context);
+              });
+              return jsonResponse({ ok: true, result });
+            }
+            finally { modelWrites.delete(id); }
+          }
+          case 'inspectDecisionReceipt':
+            return jsonResponse({ ok: true, result: await inspectDecisionReceipt(ctx, payload) });
+          // Native Goal/IM turns can lack a prompt RPC receipt. Only a live
+          // locally bound trace and its exact currently open native turn may stop.
+          case 'inspectBoundDesktopTurn':
+          case 'cancelBoundDesktopTurn': {
+            const { sessionId, traceId, turn } = payload ?? {};
+            const bound = state.sessionContexts.get(sessionId);
+            const agent = ctx.get('agents')?.get(sessionId);
+            let requested = false, status = 'unknown';
+            if (typeof traceId === 'string' && traceId && bound?.traceId === traceId
+              && bound.remoteRequestId === null && bound.remoteAllowedAgentIds === null && Number.isSafeInteger(turn) && agent) {
+              const journal = agent.session.snapshotEvents(Math.max(agent.session.inheritedEventCount, agent.session.seq - 1024));
+              const boundary = journal.findLast(event => event.type === 'turn/start' || event.type === 'turn/end');
+              if (boundary?.data.turn === turn) {
+                if (boundary.type === 'turn/start') {
+                  status = 'running';
+                  if (action === 'cancelBoundDesktopTurn') {
+                    agent.cancel({ kind: 'user' }, { keepInbox: true });
+                    requested = true;
+                  }
+                } else {
+                  const reason = boundary.data.reason?.kind;
+                  if (reason === 'completed' || reason === 'max-tokens') status = 'succeeded';
+                  if (reason === 'blocked' || reason === 'error') status = 'failed';
+                  if (reason === 'aborted' || reason === 'interrupted') status = 'interrupted';
+                }
+              }
+            }
+            return jsonResponse({ ok: true, result: { requested, status } });
+          }
+          case 'inspectDesktopTurn':
+            return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, false, true) });
+          case 'cancelDesktopTurn':
+            return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, true, true) });
+          case 'repairInterruptedRemoteTurn':
+            return jsonResponse({ ok: true, result: await repairInterruptedRemoteTurn(ctx, payload, interruptedTurnClosers) });
+          case 'inspectRemoteTurn':
+          case 'cancelRemoteTurn':
+            return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, action === 'cancelRemoteTurn') });
           case 'bindSessionContext': {
             const p = payload && typeof payload === 'object' ? payload : {};
             const sessionId = typeof p.sessionId === 'string' ? p.sessionId.trim() : '';
@@ -623,10 +696,14 @@ export function apply(ctx) {
             state.reconcileToolDisclosure?.(sessionId);
             const effectivePreset = nextPreset ?? prev.permissionPreset ?? state.defaultPermissionPreset;
             const liveAgent = ctx.get('agents')?.get(sessionId);
-            if (liveAgent && effectivePreset) {
-              applyPermissionPresetToAgent(liveAgent, effectivePreset);
+            const title = nextContext.imSessionTitle;
+            if (title && (title.channelTitle !== prev.imSessionTitle?.channelTitle || title.desktopTitle !== prev.imSessionTitle?.desktopTitle)) {
+              syncImSessionTitle(ctx.get('sessionTitle'), liveAgent?.session, title);
             }
-            return jsonResponse({ ok: true, result: { bound: sessionId, permissionPreset: effectivePreset } });
+            const applied = liveAgent && effectivePreset && applyPermissionPresetToAgent(liveAgent, effectivePreset);
+            return jsonResponse({ ok: true, result: { bound: sessionId, permissionPreset: effectivePreset,
+              preset: effectivePreset, appliedSessions: applied ? [sessionId] : [],
+              ...(!liveAgent ? { configuredForNextActivation: sessionId } : {}) } });
           }
 
           case 'setPermissionPreset': {
@@ -671,6 +748,7 @@ export function apply(ctx) {
                 preset,
                 defaultPermissionPreset: state.defaultPermissionPreset,
                 appliedSessions,
+                ...(sessionId && !ctx.get('agents')?.get(sessionId) ? { configuredForNextActivation: sessionId } : {}),
               },
             });
           }

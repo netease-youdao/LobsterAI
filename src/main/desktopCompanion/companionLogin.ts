@@ -68,6 +68,13 @@ export class CompanionLoginTracker {
   }
 
   /** Reports the sign-in when a prompt opened it recently, and returns whether one did. */
+  get pendingSource(): CompanionLoginSource | null {
+    return this.pending && this.now() - this.pending.startedAt <= COMPANION_LOGIN_ATTRIBUTION_MS
+      ? this.pending.source : null;
+  }
+
+  clear(): void { this.pending = null; }
+
   succeed(): boolean {
     const pending = this.pending;
     this.pending = null;

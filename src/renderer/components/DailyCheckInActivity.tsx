@@ -1,4 +1,5 @@
 import {
+  ArrowPathIcon,
   CheckCircleIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
@@ -21,7 +22,6 @@ import { i18nService } from '../services/i18n';
 import type { RootState } from '../store';
 import { ACCOUNT_MENU_COMPACT_CTA_CLASS_NAME } from './accountMenuStyles';
 import {
-  formatDailyCheckInCredits,
   shouldShowDailyCheckInAccountMenuEntry,
   shouldShowDailyCheckInEntry,
 } from './dailyCheckInActivityState';
@@ -34,15 +34,19 @@ import {
   reportDailyCheckInAction,
 } from './dailyCheckInAnalytics';
 import {
+  dispatchDailyCheckInCelebration,
+  getRewardValidityDays,
+} from './dailyCheckInCelebrationState';
+import {
   DailyCheckInRequestError,
   type DailyCheckInSnapshot,
   DailyCheckInStaleRequestError,
   useDailyCheckInActivity,
 } from './useDailyCheckInActivity';
 
-const CLAIM_SUCCESS_DURATION_MS = 2200;
+const HEADER_CLAIMED_ACK_DURATION_MS = 950;
+const HEADER_CLAIMED_EXIT_DURATION_MS = 260;
 const CJK_TEXT_PATTERN = /[\u3400-\u9fff]/;
-const MILLISECONDS_PER_DAY = 24 * 60 * 60 * 1000;
 
 const showToast = (message: string): void => {
   window.dispatchEvent(new CustomEvent('app:showToast', { detail: message }));
@@ -58,22 +62,6 @@ export const getLocalizedDailyCheckInText = (
     return fallback;
   }
   return trimmedText;
-};
-
-const getRewardValidityDays = (
-  claimedAt: string,
-  expiresAt: string,
-): number | null => {
-  const claimedAtMs = Date.parse(claimedAt);
-  const expiresAtMs = Date.parse(expiresAt);
-  if (!Number.isFinite(claimedAtMs)
-      || !Number.isFinite(expiresAtMs)
-      || expiresAtMs <= claimedAtMs) {
-    return null;
-  }
-  return Math.max(1, Math.round(
-    (expiresAtMs - claimedAtMs) / MILLISECONDS_PER_DAY,
-  ));
 };
 
 interface DailyCheckInLoginModalProps {
@@ -182,16 +170,6 @@ interface DailyCheckInAccountMenuEntryProps {
   suppressed?: boolean;
 }
 
-interface DailyCheckInSuccessState {
-  credits: number;
-  validityDays: number | null;
-}
-
-interface DailyCheckInSuccessPopoverProps {
-  success: DailyCheckInSuccessState;
-  className: string;
-}
-
 interface DailyCheckInEntryControllerOptions {
   enabled?: boolean;
   initialSnapshot?: DailyCheckInSnapshot | null;
@@ -199,45 +177,7 @@ interface DailyCheckInEntryControllerOptions {
   suppressed?: boolean;
   showClaimedToday?: boolean;
   source: DailyCheckInAnalyticsSource;
-  successDurationMs?: number | null;
 }
-
-const DailyCheckInSuccessPopover: React.FC<DailyCheckInSuccessPopoverProps> = ({
-  success,
-  className,
-}) => (
-  <section
-    role="status"
-    aria-live="polite"
-    className={`flex items-center gap-3 rounded-xl border border-[#F1D3C0] bg-[#FFF9F5] p-3 text-[#59321F] shadow-popover dark:border-[#704530] dark:bg-[#302621] dark:text-[#F7D5C1] ${className}`}
-  >
-    <img
-      src={dailyCheckInGiftUrl}
-      alt=""
-      aria-hidden="true"
-      className="h-12 w-12 shrink-0 object-contain"
-    />
-    <div className="min-w-0">
-      <div className="text-sm font-semibold">
-        {i18nService.t('dailyCheckInRewardReceived')}
-      </div>
-      <div className="mt-0.5 text-base font-bold text-[#E36E32]">
-        {i18nService.t('dailyCheckInRewardCredits').replace(
-          '{credits}',
-          formatDailyCheckInCredits(success.credits),
-        )}
-      </div>
-      {success.validityDays !== null && (
-        <div className="mt-0.5 text-[10px] text-[#8A6756] dark:text-[#C6A28E]">
-          {i18nService.t('dailyCheckInValidityDays').replace(
-            '{days}',
-            String(success.validityDays),
-          )}
-        </div>
-      )}
-    </div>
-  </section>
-);
 
 const useDailyCheckInEntryController = ({
   enabled = true,
@@ -246,7 +186,6 @@ const useDailyCheckInEntryController = ({
   suppressed = false,
   showClaimedToday = false,
   source,
-  successDurationMs = CLAIM_SUCCESS_DURATION_MS,
 }: DailyCheckInEntryControllerOptions) => {
   const isLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
   const activityEnabled = enabled && (loadOnMount || initialSnapshot !== null);
@@ -261,41 +200,61 @@ const useDailyCheckInEntryController = ({
     loadOnMount,
   });
   const [loginModalOpen, setLoginModalOpen] = useState(false);
-  const [success, setSuccess] = useState<DailyCheckInSuccessState | null>(null);
-  const successTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [justClaimed, setJustClaimed] = useState(false);
+  const [exiting, setExiting] = useState(false);
+  const ackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const exitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const clearSuccessTimer = useCallback(() => {
-    if (!successTimerRef.current) return;
-    clearTimeout(successTimerRef.current);
-    successTimerRef.current = null;
+  const clearAckTimers = useCallback(() => {
+    if (ackTimerRef.current !== null) {
+      clearTimeout(ackTimerRef.current);
+      ackTimerRef.current = null;
+    }
+    if (exitTimerRef.current !== null) {
+      clearTimeout(exitTimerRef.current);
+      exitTimerRef.current = null;
+    }
   }, []);
 
-  const showSuccess = useCallback((next: DailyCheckInSuccessState) => {
-    clearSuccessTimer();
-    setSuccess(next);
-    if (successDurationMs === null) return;
-    successTimerRef.current = setTimeout(() => {
-      setSuccess(null);
-      successTimerRef.current = null;
-    }, successDurationMs);
-  }, [clearSuccessTimer, successDurationMs]);
+  const triggerClaimSuccess = useCallback((
+    credits: number,
+    validityDays: number | null,
+  ) => {
+    dispatchDailyCheckInCelebration({ credits, validityDays });
+    clearAckTimers();
+    setJustClaimed(true);
+    setExiting(false);
 
-  useEffect(() => () => clearSuccessTimer(), [clearSuccessTimer]);
+    if (showClaimedToday) return;
+
+    ackTimerRef.current = setTimeout(() => {
+      setExiting(true);
+      ackTimerRef.current = null;
+      exitTimerRef.current = setTimeout(() => {
+        setJustClaimed(false);
+        setExiting(false);
+        exitTimerRef.current = null;
+      }, HEADER_CLAIMED_EXIT_DURATION_MS);
+    }, HEADER_CLAIMED_ACK_DURATION_MS);
+  }, [clearAckTimers, showClaimedToday]);
+
+  useEffect(() => () => clearAckTimers(), [clearAckTimers]);
 
   useEffect(() => {
     if (!enabled || suppressed) {
       setLoginModalOpen(false);
-      clearSuccessTimer();
-      setSuccess(null);
+      clearAckTimers();
+      setJustClaimed(false);
+      setExiting(false);
     }
-  }, [clearSuccessTimer, enabled, suppressed]);
+  }, [clearAckTimers, enabled, suppressed]);
 
   useEffect(() => {
     if (isLoggedIn) setLoginModalOpen(false);
   }, [isLoggedIn]);
 
   const handleClaim = useCallback(async () => {
-    if (!snapshot || claiming || success) return;
+    if (!snapshot || claiming || justClaimed) return;
     const analyticsContext = getDailyCheckInAnalyticsContext({
       context: snapshot.context,
       descriptor: snapshot.descriptor,
@@ -326,13 +285,13 @@ const useDailyCheckInEntryController = ({
 
     try {
       const response = await claim();
-      showSuccess({
-        credits: response.result.creditsGranted,
-        validityDays: getRewardValidityDays(
+      triggerClaimSuccess(
+        response.result.creditsGranted,
+        getRewardValidityDays(
           response.result.claimedAt,
           response.result.expiresAt,
         ),
-      });
+      );
       console.debug('[DailyCheckInActivity] claim succeeded', {
         source,
         activityCode: response.result.activityCode,
@@ -346,10 +305,7 @@ const useDailyCheckInEntryController = ({
       if (error instanceof DailyCheckInStaleRequestError) return;
       if (error instanceof DailyCheckInRequestError) {
         if (error.code === ActivityServerErrorCode.AlreadyClaimed) {
-          showSuccess({
-            credits: snapshot.context.state.rewardCredits,
-            validityDays: null,
-          });
+          triggerClaimSuccess(snapshot.context.state.rewardCredits, null);
           reportDailyCheckInAction(analyticsContext, {
             actionType: DailyCheckInAnalyticsActionType.ClaimAlreadyClaimed,
             result: DailyCheckInAnalyticsResult.Success,
@@ -393,7 +349,7 @@ const useDailyCheckInEntryController = ({
       });
       showToast(i18nService.t('dailyCheckInClaimFailed'));
     }
-  }, [claim, claiming, isLoggedIn, showSuccess, snapshot, source, success]);
+  }, [claim, claiming, isLoggedIn, justClaimed, snapshot, source, triggerClaimSuccess]);
 
   const stateAllowsEntry = snapshot
     ? showClaimedToday
@@ -405,7 +361,7 @@ const useDailyCheckInEntryController = ({
     snapshot?.descriptor.cardTitle,
     i18nService.t('dailyCheckInEntry'),
   );
-  const buttonLabel = success
+  const buttonLabel = justClaimed
     ? i18nService.t('dailyCheckInTodayClaimed')
     : claiming
       ? i18nService.t('dailyCheckInClaiming')
@@ -415,12 +371,13 @@ const useDailyCheckInEntryController = ({
     buttonLabel,
     claiming,
     entryLabel,
+    exiting,
     handleClaim,
-    isVisible: enabled && !suppressed && (stateAllowsEntry || success !== null),
+    isVisible: enabled && !suppressed && (stateAllowsEntry || justClaimed),
+    justClaimed,
     loginModalOpen,
     setLoginModalOpen,
     snapshot,
-    success,
   };
 };
 
@@ -430,12 +387,13 @@ export const DailyCheckInHeaderEntry: React.FC<
   const {
     buttonLabel,
     claiming,
+    exiting,
     handleClaim,
     isVisible,
+    justClaimed,
     loginModalOpen,
     setLoginModalOpen,
     snapshot,
-    success,
   } = useDailyCheckInEntryController({
     enabled,
     suppressed,
@@ -446,32 +404,34 @@ export const DailyCheckInHeaderEntry: React.FC<
 
   return (
     <>
-      <div className="relative mr-2">
+      <div
+        className={`relative mr-2 transition-[opacity,transform] duration-[260ms] ease-out ${
+          exiting ? 'pointer-events-none scale-95 opacity-0' : 'scale-100 opacity-100'
+        }`}
+      >
         <button
           type="button"
-          disabled={claiming || success !== null}
+          disabled={claiming || justClaimed}
           onClick={() => void handleClaim()}
-          className="inline-flex h-8 max-w-[240px] items-center gap-1.5 rounded-full border border-[#F1D3C0] bg-[#FFF8F3] px-3 text-xs font-medium text-[#7C4328] shadow-subtle transition-colors hover:bg-[#FFF0E6] disabled:cursor-default dark:border-[#704530] dark:bg-[#352A25] dark:text-[#F5C4A5] dark:hover:bg-[#403029]"
+          className="group inline-flex h-8 max-w-[240px] items-center gap-1.5 rounded-full border border-[#F1D3C0] bg-[#FFF8F3] px-3 text-xs font-medium text-[#7C4328] shadow-subtle transition-[background-color,border-color,transform,box-shadow] duration-150 hover:border-[#EAB99C] hover:bg-[#FFF0E6] active:scale-[0.96] disabled:cursor-default disabled:active:scale-100 dark:border-[#704530] dark:bg-[#352A25] dark:text-[#F5C4A5] dark:hover:border-[#8D583F] dark:hover:bg-[#403029]"
         >
-          {success ? (
-            <CheckCircleIcon className="h-4 w-4 shrink-0 text-[#E36E32]" />
+          {justClaimed ? (
+            <CheckCircleIcon className="daily-checkin-check-pop h-4 w-4 shrink-0 text-[#E36E32] dark:text-[#FF785A]" />
+          ) : claiming ? (
+            <ArrowPathIcon
+              className="h-3.5 w-3.5 shrink-0 animate-spin text-[#E36E32] dark:text-[#FF785A]"
+              aria-hidden="true"
+            />
           ) : (
             <img
               src={dailyCheckInGiftUrl}
               alt=""
               aria-hidden="true"
-              className="h-4 w-4 shrink-0 object-contain"
+              className="daily-checkin-entry-gift h-4 w-4 shrink-0 object-contain transition-transform duration-200 group-hover:-rotate-6 group-hover:scale-110"
             />
           )}
           <span className="truncate">{buttonLabel}</span>
         </button>
-
-        {success && (
-          <DailyCheckInSuccessPopover
-            success={success}
-            className="absolute right-0 top-10 z-50 w-[226px]"
-          />
-        )}
       </div>
 
       {loginModalOpen && snapshot && (
@@ -497,10 +457,10 @@ export const DailyCheckInAccountMenuEntry: React.FC<
     entryLabel,
     handleClaim,
     isVisible,
+    justClaimed,
     loginModalOpen,
     setLoginModalOpen,
     snapshot,
-    success,
   } = useDailyCheckInEntryController({
     enabled,
     initialSnapshot,
@@ -512,14 +472,14 @@ export const DailyCheckInAccountMenuEntry: React.FC<
 
   if (!isVisible) return null;
 
-  const actionLabel = success
+  const actionLabel = justClaimed
     ? i18nService.t('dailyCheckInTodayClaimed')
     : snapshot?.context.state.claimedToday
       ? i18nService.t('dailyCheckInClaimedAction')
       : claiming
       ? i18nService.t('dailyCheckInClaiming')
       : i18nService.t('dailyCheckInClaimNow');
-  const claimed = success !== null || Boolean(snapshot?.context.state.claimedToday);
+  const claimed = justClaimed || Boolean(snapshot?.context.state.claimedToday);
 
   return (
     <>
@@ -528,21 +488,30 @@ export const DailyCheckInAccountMenuEntry: React.FC<
           type="button"
           disabled={claiming || claimed}
           onClick={() => void handleClaim()}
-          className="flex h-8 w-full items-center gap-1.5 rounded-lg border border-[#F1D3C0] bg-[#FFF8F3] px-2 text-left text-[13px] font-medium text-[#7C4328] shadow-subtle transition-colors hover:bg-[#FFF0E6] disabled:cursor-default dark:border-[#704530] dark:bg-[#352A25] dark:text-[#F5C4A5] dark:hover:bg-[#403029]"
+          className="group flex h-8 w-full items-center gap-1.5 rounded-lg border border-[#F1D3C0] bg-[#FFF8F3] px-2 text-left text-[13px] font-medium text-[#7C4328] shadow-subtle transition-[background-color,border-color,transform] duration-150 hover:border-[#EAB99C] hover:bg-[#FFF0E6] active:scale-[0.98] disabled:cursor-default disabled:active:scale-100 dark:border-[#704530] dark:bg-[#352A25] dark:text-[#F5C4A5] dark:hover:border-[#8D583F] dark:hover:bg-[#403029]"
         >
           {claimed ? (
-            <CheckCircleIcon className="h-[18px] w-[18px] shrink-0 text-[#E36E32]" />
+            <CheckCircleIcon
+              className={`h-[18px] w-[18px] shrink-0 text-[#E36E32] dark:text-[#FF785A] ${
+                justClaimed ? 'daily-checkin-check-pop' : ''
+              }`}
+            />
+          ) : claiming ? (
+            <ArrowPathIcon
+              className="h-4 w-4 shrink-0 animate-spin text-[#E36E32] dark:text-[#FF785A]"
+              aria-hidden="true"
+            />
           ) : (
             <img
               src={dailyCheckInGiftUrl}
               alt=""
               aria-hidden="true"
-              className="h-[18px] w-[18px] shrink-0 object-contain"
+              className="h-[18px] w-[18px] shrink-0 object-contain transition-transform duration-200 group-hover:-rotate-6 group-hover:scale-110"
             />
           )}
           <span className="min-w-0 flex-1 truncate">{entryLabel}</span>
           <span
-            className={`ml-1 ${ACCOUNT_MENU_COMPACT_CTA_CLASS_NAME} ${
+            className={`ml-1 ${ACCOUNT_MENU_COMPACT_CTA_CLASS_NAME} transition-colors duration-150 ${
               claimed
                 ? 'bg-[#F8D8C7] text-white dark:bg-[#704530] dark:text-[#F7D5C1]'
                 : 'bg-[#111111] text-white dark:bg-white dark:text-black'
@@ -551,13 +520,6 @@ export const DailyCheckInAccountMenuEntry: React.FC<
             {actionLabel}
           </span>
         </button>
-
-        {success && (
-          <DailyCheckInSuccessPopover
-            success={success}
-            className="absolute left-2 right-2 top-10 z-[60]"
-          />
-        )}
       </div>
 
       {loginModalOpen && snapshot && (

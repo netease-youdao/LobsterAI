@@ -17,10 +17,12 @@ import { IM_REPLY_FEEDBACK_PLATFORMS, type ImReplyFeedbackRequest, type ImReplyF
 import { buildWeixinSessionLabel } from '../../shared/im/sessionNaming';
 import { parseTelegramGroupTopic } from '../../shared/im/telegramTopicRoute';
 import { ImPeerKind } from '../../shared/platform';
-import type { CoworkMessage, CoworkSession } from '../coworkStore';
+import type { CoworkMessage, CoworkSession, CreateCoworkSessionOptions } from '../coworkStore';
 import { t } from '../i18n';
 import type { CoworkLocalMediaAttachment, CoworkRuntime } from '../libs/agentEngine/types';
 import { buildChannelDisplayName } from '../libs/openclawChannelSessionSync';
+import { type AutomationOwnershipPort, automationSessionOptions, canUseAutomationSource, imAutomationSourceId, prepareAutomationTurn } from '../remote/automationOwnership';
+import type { AutomationSessionFilter } from '../remote/remotePublicationOrigins';
 import { isRetainedImPlatform } from './dshChannelsBridge';
 import type { FeishuGroupSessionRoute } from './feishuGroupSessionMapping';
 import { ImApprovalRelay } from './imApprovalRelay';
@@ -31,6 +33,7 @@ import type { DirectSessionRoute } from './legacyDirectSessionMapping';
 import { canDeliverImFiles, hasImFileReference, ImFileDeliveryError } from './outboundFile';
 import { findLegacyPopoMapping } from './popoSessionMapping';
 import type { IMSessionMapping, IMSettings, Platform } from './types';
+import { parseWeixinFileKeys } from './weixinFileReferences';
 
 export const DshImAttachmentKind = {
   Voice: 'voice',
@@ -62,6 +65,7 @@ interface DshImFileAttachment {
   name: string;
   mimeType: string;
   dataBase64?: string;
+  weixinFileKeys?: string[];
 }
 
 export type DshImInboundAttachment = DshImVoiceAttachment | DshImImageAttachment | DshImFileAttachment;
@@ -75,13 +79,14 @@ export interface DshImInboundEvent {
   text: string;
   attachments?: DshImInboundAttachment[];
   messageId?: string;
+  quotedFileKeys?: string[];
   chatType?: 'direct' | 'group';
   replyContext?: Record<string, unknown>;
   agentId?: string;
   cwd?: string;
 }
 
-export interface DshImInboundCoworkStorePort {
+export interface DshImInboundCoworkStorePort extends AutomationOwnershipPort {
   getSession(id: string): CoworkSession | null;
   updateSession(id: string, updates: { title: string }, options: { touchUpdatedAt: boolean }): void;
   createSession(
@@ -91,14 +96,18 @@ export interface DshImInboundCoworkStorePort {
     executionMode?: 'auto' | 'local' | 'sandbox',
     activeSkillIds?: string[],
     agentId?: string,
+    modelOverride?: string,
+    options?: CreateCoworkSessionOptions,
   ): CoworkSession;
 }
 
 export interface DshImInboundIMStorePort {
+  getWeixinQuotedFiles(sessionId: string, keys: string[]): CoworkLocalMediaAttachment[];
   resolveQQGroupPeer(botPlatform: Platform, groupPeer: string, unionId?: string): string;
   canReuseQQGroupSession(botPlatform: Platform, groupPeer: string, sessionId: string): boolean;
   findSharedGroupMapping(
     platform: Platform, groupId: string, chatId: string, agentId: string, groupTitle: string, botPlatform?: Platform,
+    access?: AutomationSessionFilter,
   ): IMSessionMapping | null;
   recordGroupSessionRoute(groupId: string, botPlatform: Platform, taskId: string, agentId: string): void;
   findLegacyDirectSessionMapping(route: DirectSessionRoute): IMSessionMapping | null;
@@ -292,11 +301,13 @@ function parseAttachments(raw: unknown): DshImInboundAttachment[] {
       });
     } else if (rec.kind === DshImAttachmentKind.File) {
       const data = typeof rec.dataBase64 === 'string' && !rec.error ? rec.dataBase64 : undefined;
+      const weixinFileKeys = parseWeixinFileKeys(rec.weixinFileKeys);
       parsed.push({
         kind: DshImAttachmentKind.File,
         name: typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : 'attachment',
         mimeType: typeof rec.mimeType === 'string' ? rec.mimeType : 'application/octet-stream',
         dataBase64: data,
+        ...(weixinFileKeys ? { weixinFileKeys } : {}),
       });
     } else if (rec.kind === DshImAttachmentKind.Image) {
       const mimeType = typeof rec.mimeType === 'string' ? rec.mimeType.trim() : '';
@@ -323,6 +334,7 @@ export function parseDshImInboundEvent(payload: unknown): DshImInboundEvent | nu
   const chatId = typeof rec.chatId === 'string' ? rec.chatId.trim() : '';
   const text = typeof rec.text === 'string' ? rec.text.trim() : '';
   const attachments = parseAttachments(rec.attachments);
+  const quotedFileKeys = platform === RetainedImPlatform.Weixin ? parseWeixinFileKeys(rec.quotedFileKeys) : undefined;
   if (!platform || !isRetainedImPlatform(platform) || !chatId || (!text && attachments.length === 0)) {
     return null;
   }
@@ -336,6 +348,7 @@ export function parseDshImInboundEvent(payload: unknown): DshImInboundEvent | nu
     senderName: typeof rec.senderName === 'string' ? rec.senderName.trim() : undefined,
     text,
     ...(attachments.length > 0 ? { attachments } : {}),
+    ...(quotedFileKeys ? { quotedFileKeys } : {}),
     messageId: typeof rec.messageId === 'string' ? rec.messageId.trim() : undefined,
     chatType: rec.chatType === 'group' ? 'group' : 'direct',
     replyContext: rec.replyContext && typeof rec.replyContext === 'object' && !Array.isArray(rec.replyContext)
@@ -375,7 +388,9 @@ export class DshImInboundHandler {
     this.approvalRelay = typeof deps.runtime.respondToPermission === 'function'
       ? new ImApprovalRelay({
           runtime: deps.runtime as DshImInboundHandlerDeps['runtime'] & Pick<CoworkRuntime, 'respondToPermission'>,
-          sendReply: deps.sendReply,
+          sendReply: async (params) => {
+            if (canUseAutomationSource(deps.coworkStore, imAutomationSourceId(params.platform, params.instanceId))) return deps.sendReply(params);
+          },
           ...(deps.approvalTimeoutMs !== undefined ? { timeoutMs: deps.approvalTimeoutMs } : {}),
         })
       : null;
@@ -390,6 +405,7 @@ export class DshImInboundHandler {
     const instanceId = inboundBot(event);
     const agentId = event.agentId?.trim() || 'main';
 
+    if (!canUseAutomationSource(this.deps.coworkStore, imAutomationSourceId(platform, instanceId))) return Promise.resolve();
     if (event.messageId) {
       const dedupeKey = `${platform}:${instanceId}:${event.messageId}`;
       if (this.seenMessageIds.has(dedupeKey)) {
@@ -591,6 +607,7 @@ export class DshImInboundHandler {
     finishText?: (text: string) => Promise<boolean>,
   ): Promise<boolean> {
     try {
+      if (!canUseAutomationSource(this.deps.coworkStore, imAutomationSourceId(platform, instanceId))) return false;
       await this.deps.sendReply({
         platform,
         instanceId,
@@ -621,6 +638,9 @@ export class DshImInboundHandler {
 
     const instanceId = inboundBot(latestEvent);
     const agentId = latestEvent.agentId?.trim() || 'main';
+    const sourceId = imAutomationSourceId(platform, instanceId);
+    const store = this.deps.coworkStore;
+    if (!canUseAutomationSource(store, sourceId) || store.agentOwnership?.canView(agentId, store.remote?.sourceOwner(sourceId) ?? null) === false) return;
     const chatId = latestEvent.chatId.trim();
     if (!chatId) return;
 
@@ -692,7 +712,10 @@ export class DshImInboundHandler {
           if (att.dataBase64 !== undefined) {
             try {
               const localPath = await saveInboundFile(resolvedCwd, att.name, att.dataBase64);
-              files.push({ localPath, mimeType: att.mimeType, name: att.name });
+              files.push({
+                localPath, mimeType: att.mimeType, name: att.name,
+                ...(platform === RetainedImPlatform.Weixin && att.weixinFileKeys ? { weixinFileKeys: att.weixinFileKeys } : {}),
+              });
               continue;
             } catch (error) {
               console.warn('[DshImInbound] Unable to persist inbound file', error);
@@ -711,16 +734,12 @@ export class DshImInboundHandler {
       }
     }
 
-    if (run.interrupted) return;
+    if (run.interrupted || !canUseAutomationSource(store, sourceId)) return;
 
     if (fileErrors.length) {
       await this.sendReplySafe(platform, instanceId, chatId, t('imFileDownloadFailed', { names: fileErrors.join(', ') }), latestReplyContext);
     }
-    // Use the desktop composer's attachment lines so the model can read the files
-    // and the conversation renders them as clickable attachments.
-    const fileLines = files.map(file => t('imInputFile', { path: file.localPath }));
-    const userDisplayText = [...textParts, ...fileLines].join('\n').trim();
-    if (!userDisplayText && imageAttachments.length === 0) {
+    if (!textParts.length && !files.length && imageAttachments.length === 0) {
       if (lastVoiceErrorKind === 'download') {
         await this.sendReplySafe(
           platform,
@@ -741,8 +760,6 @@ export class DshImInboundHandler {
       return;
     }
 
-    const modelPrompt = userDisplayText || t('imImageDefaultPrompt');
-
     const mappingPlatform = buildMappingPlatform(platform, instanceId);
 
     const topic = readFeishuThread(latestEvent);
@@ -752,6 +769,10 @@ export class DshImInboundHandler {
     const titleThreadId = telegramTopic?.threadId ?? topic?.threadId;
     const prefix = getPlatformTitlePrefix(platform);
     const groupTitle = titlePeer ? `[${prefix}] ${buildChannelDisplayName(titlePeer)}${titleThreadId ? ` · ${titleThreadId}` : ''}` : null;
+    const openId = !groupId && platform === RetainedImPlatform.Feishu && latestEvent.senderId?.startsWith('ou_')
+      ? latestEvent.senderId : undefined;
+    const feishuDirectTitle = openId ? `[${prefix}] ${openId}` : undefined;
+    const previousPeerLabel = (senderName || chatId).slice(0, 32);
     const ordinaryGroup = sharedGroupId(latestEvent, groupId, !!topic);
     // Weixin's single-account routes use the native user ID. Multi-bot routes
     // use the peer kind so a new DM can never be adopted as an untyped group.
@@ -775,7 +796,8 @@ export class DshImInboundHandler {
       ? findLegacyPopoMapping(this.deps.imStore, instanceId, latestEvent.chatType ?? ImPeerKind.Direct, chatId, agentId)
       : null;
     const sharedGroup = ordinaryGroup && groupTitle
-      ? this.deps.imStore.findSharedGroupMapping(platform, ordinaryGroup, chatId, agentId, groupTitle, mappingPlatform)
+      ? this.deps.imStore.findSharedGroupMapping(platform, ordinaryGroup, chatId, agentId, groupTitle, mappingPlatform,
+          store.remote?.publicationOrigins.automationSessionFilter(sourceId, store.remote.sourceOwner(sourceId)))
       : null;
     const existingMapping = sharedGroup ?? legacyFeishuGroup ?? legacyDirect ?? (groupId ? legacyPopo : null)
       ?? this.deps.imStore.getSessionMapping(conversationId, mappingPlatform, agentId)
@@ -784,6 +806,7 @@ export class DshImInboundHandler {
       ?? legacyPopo;
     const storedChatId = existingMapping?.imConversationId ?? conversationId;
     const storedPlatform = existingMapping?.platform ?? mappingPlatform;
+    if (existingMapping) store.remote?.assertActor(existingMapping.coworkSessionId, store.remote.sourceOwner(sourceId));
     const differentQQGroup = existingMapping && groupId && platform === RetainedImPlatform.QQ
       && !this.deps.imStore.canReuseQQGroupSession(mappingPlatform, groupId, existingMapping.coworkSessionId);
     let session = existingMapping && !differentQQGroup
@@ -801,14 +824,16 @@ export class DshImInboundHandler {
             ownerLabel: t('imWeixinOwnerSessionTitle'),
             contactLabelPrefix: t('imWeixinContactSessionPrefix'),
           })
-        : (senderName || chatId).slice(0, 32);
+        : previousPeerLabel;
+      const ownershipArgs: [string?, CreateCoworkSessionOptions?] = store.remote ? [undefined, automationSessionOptions(store, sourceId)] : [];
       session = this.deps.coworkStore.createSession(
-        groupTitle ?? `[${prefix}] ${label}`,
+        groupTitle ?? feishuDirectTitle ?? `[${prefix}] ${label}`,
         resolvedCwd,
         '',
         'auto',
         undefined,
         agentId,
+        ...ownershipArgs,
       );
       if (existingMapping && !ordinaryGroup) {
         this.deps.imStore.updateSessionMappingTarget(
@@ -827,7 +852,14 @@ export class DshImInboundHandler {
         this.deps.imStore.updateSessionLastActive(storedChatId, storedPlatform, agentId);
       }
       // Only replace the previous generated title when this inbound event proves its value.
-      if (groupTitle && !topic && storedChatId === chatId && session.title === `[${prefix}] ${(senderName || chatId).slice(0, 32)}`) {
+      const previousTitle = `[${prefix}] ${previousPeerLabel}`;
+      const legacyDirectTitle = legacyDirect && openId
+        ? `[${prefix}] ${buildChannelDisplayName(`${ImPeerKind.Direct}:${openId}`)}` : undefined;
+      if (feishuDirectTitle && session.title !== feishuDirectTitle
+        && (session.title === previousTitle || session.title === legacyDirectTitle)) {
+        this.deps.coworkStore.updateSession(session.id, { title: feishuDirectTitle }, { touchUpdatedAt: false });
+        this.deps.notifySessionsChanged?.(session.id);
+      } else if (groupTitle && !topic && storedChatId === chatId && session.title === previousTitle) {
         this.deps.coworkStore.updateSession(session.id, { title: groupTitle }, { touchUpdatedAt: false });
       }
     }
@@ -867,6 +899,21 @@ export class DshImInboundHandler {
 
     const beforeMessageIds = new Set((session.messages ?? []).map((m) => m.id));
 
+    if (platform === RetainedImPlatform.Weixin) {
+      const keys = batch.flatMap(event => event.quotedFileKeys ?? []);
+      if (keys.length) {
+        try {
+          files.push(...this.deps.imStore.getWeixinQuotedFiles(sessionId, keys));
+        } catch (error) {
+          console.warn('[DshImInbound] Unable to resolve quoted Weixin file', error);
+        }
+      }
+    }
+    // Use the desktop composer's attachment lines so the model can read the files
+    // and the conversation renders them as clickable attachments.
+    const fileLines = files.map(file => t('imInputFile', { path: file.localPath }));
+    const userDisplayText = [...textParts, ...fileLines].join('\n').trim();
+    const modelPrompt = userDisplayText || t('imImageDefaultPrompt');
     const localMediaAttachments: CoworkLocalMediaAttachment[] = [...files];
     const resolvedImageAttachments: CoworkImageAttachmentPayload[] = imageAttachments.map((att) => {
       const localPath = this.deps.persistInboundImage?.(sessionId, att) ?? att.localPath;
@@ -891,6 +938,8 @@ export class DshImInboundHandler {
       `[DshImInbound] Dispatching ${platform}:${instanceId} chat=${chatId} session=${sessionId} existing=${isExistingSession} events=${batch.length} images=${resolvedImageAttachments.length} persistedLocalMedia=${localMediaAttachments.length}`,
     );
 
+    if (!canUseAutomationSource(store, sourceId)) return;
+    const turnOptions = prepareAutomationTurn(store, sessionId, sourceId);
     run.dispatchedToRuntime = true;
     this.approvalRelay?.registerActiveRoute({
       sessionId,
@@ -908,7 +957,8 @@ export class DshImInboundHandler {
     let outcome: { kind: 'complete' } | { kind: 'stopped' } | { kind: 'error'; error: string };
     try {
       outcome = await this.runTurnAndAwaitOutcome(sessionId, modelPrompt, {
-        isExistingSession,
+        turnOptions, isExistingSession,
+        imSessionTitle: platform === RetainedImPlatform.Feishu && !topic ? groupTitle ?? feishuDirectTitle : undefined,
         agentId,
         cwd: resolvedCwd,
         ...(resolvedImageAttachments.length > 0 ? { imageAttachments: resolvedImageAttachments } : {}),
@@ -923,6 +973,7 @@ export class DshImInboundHandler {
       this.approvalRelay?.unregisterActiveRoute(sessionId);
     }
 
+    if (!canUseAutomationSource(store, sourceId)) return;
     this.deps.notifySessionsChanged?.(sessionId);
 
     const effectiveReplyContext = run.latestReplyContext ?? latestReplyContext;
@@ -971,6 +1022,8 @@ export class DshImInboundHandler {
     sessionId: string,
     prompt: string,
     options: {
+      turnOptions: ReturnType<typeof prepareAutomationTurn>;
+      imSessionTitle?: string;
       isExistingSession: boolean;
       agentId: string;
       cwd: string;
@@ -1011,6 +1064,8 @@ export class DshImInboundHandler {
       this.deps.runtime.on('sessionStopped', onStopped);
 
       const mediaOptions = {
+        ...options.turnOptions,
+        ...(options.imSessionTitle ? { imSessionTitle: options.imSessionTitle } : {}),
         ...(options.imageAttachments?.length ? { imageAttachments: options.imageAttachments } : {}),
         ...(options.localMediaAttachments?.length ? { localMediaAttachments: options.localMediaAttachments } : {}),
         ...(options.userMessageContent !== undefined ? { userMessageContent: options.userMessageContent } : {}),

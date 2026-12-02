@@ -45,6 +45,23 @@ test('recovers the original lowercased OpenClaw group ahead of a split DSH task'
   expect(find()?.coworkSessionId).toBe('original');
 });
 
+test('shared and QQ group lookups skip incompatible transcripts before selecting the preferred route', () => {
+  const access = { sql: 's.id = ?', parameters: ['compatible'] };
+  const newestBot = 'dingtalk:c' as Platform;
+  add('compatible', 'dingtalk:a', group, title);
+  add('incompatible', 'dingtalk:b', group, title);
+  expect(store.findSharedGroupMapping(Im.DingTalk, group, room, 'main', title, newestBot, access)?.coworkSessionId)
+    .toBe('compatible');
+  const qqBot = 'qq:new' as Platform;
+  for (const [id, bot] of [['incompatible', 'qq:first'], ['compatible', 'qq:second']]) {
+    store.resolveQQGroupPeer(bot as Platform, group, 'union');
+    store.createSessionMapping(group, bot as Platform, id, 'main');
+  }
+  store.resolveQQGroupPeer(qqBot, group, 'union');
+  expect(store.findSharedGroupMapping(Im.QQ, group, room, 'main', title, qqBot, access)?.coworkSessionId)
+    .toBe('compatible');
+});
+
 test('QQ unifies confirmed peers across bots and keeps the native mapping for each account', () => {
   const a = 'qq:a' as Platform, b = 'qq:b' as Platform;
   const first = 'group:NativeA', second = 'group:NativeB';

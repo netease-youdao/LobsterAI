@@ -219,6 +219,76 @@ describe('evaluateDshToolApproval', () => {
       ),
     ).toEqual({ kind: 'allow' });
   });
+
+  test.each(['bash', 'pwsh'])('defers strict native %s sandbox escalation to a single approval', toolName => {
+    // Dangerous command + strict sandbox widening + justification -> passthrough so
+    // dsh-tool-bash's fail-closed approveBashEscalation prompts once instead of twice.
+    expect(
+      evaluateDshToolApproval({
+        toolName, pwshArgumentsAttested: toolName === 'pwsh',
+        args: {
+          command: 'rm -f /Users/demo/Desktop/.dsh_approval_probe && echo CLEANED',
+          sandbox_permissions: DshPermissionPreset.FullAccess,
+          justification: 'Clean up probe file on Desktop',
+        },
+        agentId: 'main',
+        permissionPreset: DshPermissionPreset.WorkspaceWrite,
+      }),
+    ).toEqual({ kind: 'passthrough' });
+
+    expect(
+      evaluateDshToolApproval({
+        toolName, pwshArgumentsAttested: toolName === 'pwsh',
+        args: {
+          command: 'rm -rf /tmp/probe-dir',
+          sandbox_permissions: DshPermissionPreset.FullAccess,
+          justification: 'Remove temporary probe directory',
+        },
+        agentId: 'main',
+        permissionPreset: DshPermissionPreset.ReadOnly,
+      }),
+    ).toEqual({ kind: 'passthrough' });
+
+    // Without justification or without strict widening, dangerous commands must still ask.
+    expect(
+      evaluateDshToolApproval({
+        toolName, pwshArgumentsAttested: toolName === 'pwsh',
+        args: {
+          command: 'rm -f /Users/demo/Desktop/.dsh_approval_probe',
+          sandbox_permissions: DshPermissionPreset.FullAccess,
+        },
+        agentId: 'main',
+        permissionPreset: DshPermissionPreset.WorkspaceWrite,
+      }).kind,
+    ).toBe('ask');
+
+    expect(
+      evaluateDshToolApproval({
+        toolName, pwshArgumentsAttested: toolName === 'pwsh',
+        args: {
+          command: 'rm -f /Users/demo/work/tmp.txt',
+          sandbox_permissions: DshPermissionPreset.WorkspaceWrite,
+          justification: 'Not wider than workspace-write',
+        },
+        agentId: 'main',
+        permissionPreset: DshPermissionPreset.WorkspaceWrite,
+      }).kind,
+    ).toBe('ask');
+
+    // Hard-denied commands remain denied even when sandbox escalation is requested.
+    expect(
+      evaluateDshToolApproval({
+        toolName, pwshArgumentsAttested: toolName === 'pwsh',
+        args: {
+          command: 'open -a "Microsoft PowerPoint" deck.pptx',
+          sandbox_permissions: DshPermissionPreset.FullAccess,
+          justification: 'Open presentation',
+        },
+        agentId: 'main',
+        permissionPreset: DshPermissionPreset.WorkspaceWrite,
+      }).kind,
+    ).toBe('deny');
+  });
 });
 
 describe('wireDshHostBridge', () => {
@@ -323,6 +393,13 @@ describe('wireDshHostBridge', () => {
     const schedHandler = handlers.get(BUILTIN_SCHEDULE_TOOL_NAME)!;
     expect(schedHandler).toBeDefined();
 
+    for (const action of [LobsterScheduleAction.Create, LobsterScheduleAction.Update, LobsterScheduleAction.Toggle, LobsterScheduleAction.Delete]) {
+      const request = { toolName: BUILTIN_SCHEDULE_TOOL_NAME, agentId: 'main', coworkSessionId: 'phone-session',
+        remoteRequestId: 'phone-request', args: { action }, permissionPreset: DshPermissionPreset.FullAccess };
+      expect(evaluateDshToolApproval(request).kind).toBe('deny');
+      expect(() => schedHandler(request)).toThrow();
+    }
+    expect(scheduler.listTasks()).toHaveLength(0);
     // Empty list does not trigger mutation broadcast.
     const emptyList = await schedHandler({
       toolName: BUILTIN_SCHEDULE_TOOL_NAME,

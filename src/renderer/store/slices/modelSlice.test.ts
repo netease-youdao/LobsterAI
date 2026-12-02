@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'vitest';
 
 import { ModelPresetId } from '../../../shared/modelPresets/constants';
+import { resetAccountSessionData } from '../accountSessionBoundary';
 import type { Model } from './modelSlice';
 import modelReducer, {
+  availableModels,
   clearAgentSelectedModel,
   clearDshPluginModels,
   clearServerModels,
@@ -19,6 +21,16 @@ const modelB: Model = { id: 'glm-5.1', name: 'GLM 5.1', providerKey: 'zhipu' };
 const modelC: Model = { id: 'claude-3-sonnet', name: 'Claude 3 Sonnet', providerKey: 'anthropic' };
 const serverModel: Model = { id: 'server-model', name: 'Server Model', providerKey: 'lobsterai-server', isServerModel: true };
 const lockedServerModel: Model = { ...serverModel, accessible: false };
+
+test('account changes clear server models and preserve readable local models', () => {
+  let state = modelReducer(undefined, setAvailableModels([modelA]));
+  state = modelReducer(state, setServerModels([serverModel]));
+  state = modelReducer(state, setSelectedModel({ agentId: 'expert', model: serverModel }));
+  state = modelReducer(state, resetAccountSessionData({ firstLogin: false }));
+  expect(state.selectedModelByAgent).toEqual({});
+  expect(state.availableModels).toEqual([modelA]);
+  expect(availableModels.map(model => model.id)).toEqual([modelA.id]);
+});
 const customKimiModel: Model = { id: 'kimi-k2.6', name: 'Kimi K2.6', providerKey: 'moonshot' };
 const serverKimiModel: Model = { id: 'kimi-k2.6', name: 'Kimi K2.6', providerKey: 'lobsterai-server', isServerModel: true };
 

@@ -296,6 +296,20 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+test('account changes clear saved drafts, the active task and previously opened panels', () => {
+  values.set(DesktopCompanionStoreKey.Preferences, { enabled: true });
+  values.set(DesktopCompanionStoreKey.Session, 'private-task');
+  values.set(DesktopCompanionStoreKey.Draft, { prompt: 'private draft', attachments: [] });
+  create();
+  const preferences = manager.getState().preferences;
+  manager.togglePanel();
+  const panel = mocks.windows.at(-1);
+  manager.resetForAccountChange();
+  expect(manager.getState()).toMatchObject({ sessionId: null, panelVisible: false, preferences, draft: { prompt: '', attachments: [] } });
+  expect(panel?.isDestroyed()).toBe(true);
+  expect(values.get(DesktopCompanionStoreKey.Session)).toBeNull();
+});
+
 describe('gateway readiness', () => {
   test('keeps a sessionless answer open through a gateway restart and still honors disabling selection', () => {
     vi.useFakeTimers();

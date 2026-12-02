@@ -2,11 +2,12 @@ import { EventEmitter } from 'events';
 import { describe, expect, test, vi } from 'vitest';
 
 import { CoworkErrorI18nKey } from '../../common/coworkErrorClassify';
-import { DSH_APPROVAL_REQUEST_ID_PREFIX } from '../../shared/dshEngine/hostConstants';
+import { DSH_APPROVAL_REQUEST_ID_PREFIX, RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
+import { ImPeerKind } from '../../shared/platform';
 import { ProviderName } from '../../shared/providers/constants';
 import type { CoworkMessage, CoworkSession } from '../coworkStore';
 import { getLanguage, setLanguage, t } from '../i18n';
-import type { PermissionResult } from '../libs/agentEngine/types';
+import type { CoworkLocalMediaAttachment, PermissionResult } from '../libs/agentEngine/types';
 import {
   DshImAttachmentKind,
   DshImInboundHandler,
@@ -82,6 +83,7 @@ function createFixture(options?: {
   };
 
   const imStore = {
+    getWeixinQuotedFiles: vi.fn<(_session: string, _keys: string[]) => CoworkLocalMediaAttachment[]>(() => []),
     resolveQQGroupPeer: (_platform: Platform, groupPeer: string) => groupPeer,
     canReuseQQGroupSession: () => true,
     findSharedGroupMapping: vi.fn((platform: Platform, groupId: string, _chatId: string, agentId: string) =>
@@ -182,7 +184,10 @@ describe('DshImInboundHandler', () => {
     await answer(task, 'first answer');
     await Promise.all([first, second, third]);
     expect(runtime.stopSession).not.toHaveBeenCalled();
-    expect(runtime.continueSession.mock.calls).toEqual([[task, '[alice] second'], [task, '[alice] third']]);
+    const options = platform === RetainedImPlatform.Feishu ? [{ imSessionTitle: '[飞书] group:room' }] : [];
+    expect(runtime.continueSession.mock.calls).toEqual([
+      [task, '[alice] second', ...options], [task, '[alice] third', ...options],
+    ]);
     expect(sendReply.mock.calls.map(([reply]) => reply)).toEqual([
       { platform, instanceId: 'a', chatId: 'room', text: 'first answer', replyContext: { message: 'first' } },
       { platform, instanceId: 'b', chatId: 'room', text: '[alice] second', replyContext: { message: 'second' } },
@@ -220,6 +225,31 @@ describe('DshImInboundHandler', () => {
     expect([...sessions.values()].map(row => row.title)).toEqual([
       '[POPO] group:8054099', '[POPO] group:8072584', '[POPO] bob',
     ]);
+  });
+
+  test('uses the full Feishu allowlist identity for each DM and keeps the native reply address', async () => {
+    const { handler, runtime, sessions, imStore } = createFixture();
+    runtime.startSession.mockImplementation(async (id: string) => { runtime.emit('complete', id); });
+    runtime.continueSession.mockImplementation(async (id: string) => { runtime.emit('complete', id); });
+    const event = { platform: RetainedImPlatform.Feishu, chatType: ImPeerKind.Direct, senderName: 'Display name', text: '你好a' };
+    const owner = { ...event, chatId: 'oc_owner', senderId: 'ou_' + 'a'.repeat(32) };
+    const guest = { ...event, chatId: 'oc_guest', senderId: 'ou_' + 'b'.repeat(32) };
+    await handler.enqueue(owner);
+    await handler.enqueue(guest);
+    const [first, second] = sessions.values();
+    expect(first.title).toBe(`[飞书] ${owner.senderId}`);
+    expect(second.title).toBe(`[飞书] ${guest.senderId}`);
+    expect(imStore.getSessionMapping('direct:oc_guest', RetainedImPlatform.Feishu)?.coworkSessionId).toBe(second.id);
+
+    first.title = '[飞书] oc_owner';
+    await handler.enqueue({ ...owner, senderName: undefined });
+    expect(first.title).toBe(`[飞书] ${owner.senderId}`);
+    second.title = 'My contact';
+    await handler.enqueue(guest);
+    expect(second.title).toBe('My contact');
+
+    await handler.enqueue({ ...event, chatId: 'oc_other', senderId: 'tenant-user' });
+    expect([...sessions.values()].at(-1)?.title).toBe('[飞书] Display name');
   });
 
   test('only the addressed bot can consume a pending group approval', async () => {
@@ -301,7 +331,8 @@ describe('DshImInboundHandler', () => {
       platform: 'feishu', instanceId: '12345678-bot', chatType: 'direct', chatId: 'oc_B',
       senderId: 'ou_A', text: 'recall', replyContext: { messageId: 'wire-message' },
     });
-    expect(runtime.continueSession).toHaveBeenCalledWith(original.id, 'recall');
+    expect(runtime.continueSession).toHaveBeenCalledWith(original.id, 'recall', { imSessionTitle: '[飞书] ou_A' });
+    expect(coworkStore.getSession(original.id)?.title).toBe('Original DM');
     expect(runtime.startSession).not.toHaveBeenCalled();
     expect(coworkStore.createSession).toHaveBeenCalledTimes(2);
     expect(coworkStore.getSession(split.id)?.messages).toEqual([]);
@@ -550,6 +581,25 @@ describe('DshImInboundHandler', () => {
     expect(runtime.startSession).not.toHaveBeenCalled();
     expect(sendReply).toHaveBeenCalledTimes(2);
     expect(String((sendReply.mock.calls[1]?.[0] as { text?: string })?.text)).toMatch(/^⚠️ /);
+  });
+
+  test('a Weixin ID-only quote includes the original local file in the prompt and desktop message', async () => {
+    const { handler, imStore, runtime, pushMessage } = createFixture();
+    const file = { localPath: '/workspace/notes.txt', name: 'notes.txt', mimeType: 'text/plain' };
+    const key = 'a'.repeat(64);
+    imStore.getWeixinQuotedFiles.mockReturnValue([file]);
+    runtime.startSession.mockImplementationOnce(async (sessionId: string) => {
+      pushMessage(sessionId, { id: 'a1', type: 'assistant', content: 'done' });
+      runtime.emit('complete', sessionId);
+    });
+    const event = parseDshImInboundEvent({
+      platform: 'weixin', chatId: 'peer', text: 'read this', quotedFileKeys: [key, 'invalid'],
+    });
+    expect(event).not.toBeNull();
+    await handler.enqueue(event!);
+    expect(imStore.getWeixinQuotedFiles).toHaveBeenCalledWith('cowork-session-1', [key]);
+    expect(runtime.startSession).toHaveBeenCalledWith('cowork-session-1', expect.stringContaining(file.localPath),
+      expect.objectContaining({ localMediaAttachments: [file] }));
   });
 
   test('forwards Weixin image-only attachments with persisted original localMediaAttachments and empty display text', async () => {

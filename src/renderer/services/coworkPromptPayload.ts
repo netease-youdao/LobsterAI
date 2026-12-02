@@ -11,6 +11,7 @@ import {
   estimateBase64DecodedBytes,
   validateCoworkImageAttachmentSize,
 } from '../../shared/cowork/imageAttachments';
+import type { CoworkLocalInput } from '../../shared/cowork/inputAttachments';
 import {
   formatPastedTextAttachmentBlocks,
   isPastedTextAttachment,
@@ -39,6 +40,7 @@ export interface CoworkPromptAttachment {
 }
 
 export interface PreparedCoworkPromptPayload {
+  localInput?: CoworkLocalInput;
   finalPrompt: string;
   imageAttachments?: CoworkImageAttachmentPayload[];
   stagedAttachments?: CoworkStagedAttachmentInput[];
@@ -314,6 +316,31 @@ export async function prepareCoworkPromptPayload(
   return {
     success: true,
     payload: {
+      localInput: {
+        text: basePrompt,
+        attachments: options.attachments.flatMap(attachment => {
+          if (
+            attachment.isDirectory
+            || attachment.path.startsWith('inline:')
+            || isPastedTextAttachment(attachment)
+          ) {
+            return [];
+          }
+          if (isStagedAttachmentPath(attachment.path) || stagedAttachmentPaths.has(attachment.path)) {
+            if (!attachment.sourceLocalPath) return [];
+            return [{
+              path: attachment.sourceLocalPath,
+              name: attachment.name,
+              intent: attachment.isImage ? 'image' : 'file',
+            }];
+          }
+          return [{
+            path: attachment.path,
+            name: attachment.name,
+            intent: attachment.isImage && imageAttachmentPathsWithPayload.has(attachment.path) ? 'image' : 'file',
+          }];
+        }),
+      },
       finalPrompt,
       imageAttachments: imageAttachments.length > 0 ? imageAttachments : undefined,
       stagedAttachments: stagedAttachments.length > 0 ? stagedAttachments : undefined,

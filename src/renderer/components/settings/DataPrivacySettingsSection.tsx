@@ -6,6 +6,7 @@ import type {
   DataMigrationPluginInstallOutcome,
 } from '../../../shared/dataMigration/constants';
 import { i18nService } from '../../services/i18n';
+import CloudSyncSettingsCard from './CloudSyncSettingsCard';
 import DataMigrationRestoreReportCard from './DataMigrationRestoreReportCard';
 import ManualDataMigrationAction from './ManualDataMigrationAction';
 import { SettingsGroup, SettingsRow, SettingsToggleRow } from './SettingsLayout';
@@ -13,6 +14,9 @@ import { SETTINGS_DESCRIPTION_TEXT, SETTINGS_ITEM_TITLE_TEXT } from './settingsT
 import type { DataBackupSavedSummary } from './useDataMigration';
 
 interface DataPrivacySettingsSectionProps {
+  showCloudSync?: boolean;
+  onLogin?: () => void;
+  loginAllowed?: boolean;
   tempStorageUsageBytes: number | null;
   tempStorageCleanableBytes: number | null;
   tempStorageCleanResult: string | null;
@@ -38,6 +42,9 @@ interface DataPrivacySettingsSectionProps {
 }
 
 const DataPrivacySettingsSection: React.FC<DataPrivacySettingsSectionProps> = ({
+  showCloudSync = true,
+  onLogin,
+  loginAllowed = true,
   tempStorageUsageBytes,
   tempStorageCleanableBytes,
   tempStorageCleanResult,
@@ -62,6 +69,9 @@ const DataPrivacySettingsSection: React.FC<DataPrivacySettingsSectionProps> = ({
   onToggleUsageAnalytics,
 }) => (
   <div className="space-y-8">
+    {showCloudSync && onLogin && (
+      <CloudSyncSettingsCard onLogin={onLogin} loginAllowed={loginAllowed} />
+    )}
     <SettingsGroup title={i18nService.t('settingsGroupStorage')}>
       <SettingsRow>
         <div className="flex items-center justify-between gap-4">

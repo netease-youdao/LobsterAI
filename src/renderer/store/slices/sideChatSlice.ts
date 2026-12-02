@@ -11,6 +11,7 @@ import {
 } from '../../../shared/cowork/sideChat';
 import type { ModelPresetId } from '../../../shared/modelPresets/constants';
 import type { ModelThinkingLevel } from '../../../shared/providers';
+import { resetAccountSessionData } from '../accountSessionBoundary';
 import type { DraftAttachment } from './coworkSlice';
 
 export interface SideChatModelSelection {
@@ -386,6 +387,9 @@ const sideChatSlice = createSlice({
       if (!list) return;
       state.pendingPermissionsById[sideChatId] = list.filter((item) => item.requestId !== requestId);
     },
+  },
+  extraReducers: builder => {
+    builder.addCase(resetAccountSessionData, () => initialState);
   },
 });
 

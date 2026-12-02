@@ -1095,12 +1095,11 @@ describe('coworkService session-entry context usage refresh', () => {
     expect(getContextUsage).not.toHaveBeenCalled();
 
     progressListeners.forEach(listener => listener({ phase: OpenClawEnginePhase.Running }));
-    await Promise.resolve();
-    await Promise.resolve();
-
+    await vi.waitFor(() => {
+      expect(store.getState().cowork.contextUsageBySessionId['session-a']?.percent).toBe(28);
+    });
     expect(getContextUsage).toHaveBeenCalledTimes(1);
     expect(getContextUsage).toHaveBeenCalledWith('session-a');
-    expect(store.getState().cowork.contextUsageBySessionId['session-a']?.percent).toBe(28);
   });
 
   test('suppresses repeated auto lookups after unavailable and refreshes after version switch', async () => {
@@ -1222,9 +1221,14 @@ describe('coworkService session-entry context usage refresh', () => {
       content: string;
       metadata?: Record<string, unknown>;
     }) => void> = [];
+    const sessionStatusListeners: Array<(payload: {
+      sessionId: string;
+      status: CoworkSession['status'];
+    }) => void> = [];
     const rafQueue: Array<() => void> = [];
 
     vi.stubGlobal('window', {
+      dispatchEvent: vi.fn(),
       requestAnimationFrame: vi.fn((cb: () => void) => {
         rafQueue.push(cb);
         return rafQueue.length;
@@ -1241,6 +1245,13 @@ describe('coworkService session-entry context usage refresh', () => {
             metadata?: Record<string, unknown>;
           }) => void) => {
             updateListeners.push(cb);
+            return () => undefined;
+          }),
+          onStreamSessionStatus: vi.fn((cb: (payload: {
+            sessionId: string;
+            status: CoworkSession['status'];
+          }) => void) => {
+            sessionStatusListeners.push(cb);
             return () => undefined;
           }),
           onStreamPermission: vi.fn(() => () => undefined),
@@ -1278,6 +1289,11 @@ describe('coworkService session-entry context usage refresh', () => {
       metadata: { isStreaming: true },
     }));
     await coworkService.stopSession('session-stream');
+    // Main publishes the observed stop outcome via stream sessionStatus.
+    sessionStatusListeners.forEach(cb => cb({
+      sessionId: 'session-stream',
+      status: CoworkSessionStatusValue.Idle,
+    }));
     expect(store.getState().cowork.currentSession?.status).toBe(CoworkSessionStatusValue.Idle);
     expect(store.getState().cowork.isStreaming).toBe(false);
 

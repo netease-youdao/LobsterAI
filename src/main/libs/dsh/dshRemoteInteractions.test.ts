@@ -1,0 +1,667 @@
+import { homedir } from 'node:os';
+
+import { expect, test, vi } from 'vitest';
+
+import { type RemoteStore } from '../../remote/remoteStore';
+import { type PermissionRequest } from '../agentEngine/types';
+import { DshRemoteInteractions } from './dshRemoteInteractions';
+import { type DshRemoteTurnEvidence } from './dshRemoteTurnEvidence';
+import { DshWaterfallReceipt } from './dshTypertClient';
+
+function setup() {
+  const kv = new Map<string, unknown>();
+  const emit = vi.fn();
+  const store = {
+    get: (key: string) => structuredClone(kv.get(key) ?? null),
+    put: (key: string, value: unknown) => kv.set(key, structuredClone(value)),
+    entries: (prefix: string) => [...kv]
+      .filter(([key]) => key.startsWith(prefix))
+      .map(([key, value]) => ({ key, value: structuredClone(value) })),
+    transaction: (fn: () => void) => fn(), updateQuestion: vi.fn(),
+    owner: () => ({ userId: 'user', scopeKey: 'personal' }),
+  } as unknown as RemoteStore;
+  const actor = { userId: 'user', scopeKey: 'personal' };
+  const decisions = new DshRemoteInteractions({ remote: store, currentOwner: () => actor, getSession: () => ({ id: 's', cwd: process.cwd() }),
+    isCurrentTurn: () => true, evidence: { binding: () => ({ remoteRunId: 'run' }) } as unknown as DshRemoteTurnEvidence, ready: () => true,
+    client: () => null, emit });
+  decisions.configure({ enabled: true, projectionSupported: true });
+  const req: PermissionRequest = { requestId: 'req', toolUseId: 'call', toolName: 'bash', toolInput: {} };
+  const resolve = vi.fn();
+  const delivery = Promise.withResolvers<DshWaterfallReceipt>();
+  const abortController = new AbortController();
+  const live = { request: req, sessionId: 's', resolve, event: { eventId: 'evt', event: 'approval/request', agentId: 'native',
+    request: {}, signal: abortController.signal, confirmDelivery: () => delivery.promise },
+  nativeApproval: { toolName: 'bash', nativeSessionId: 'native', coworkSessionId: 's', recordedAt: Date.now(),
+    args: { command: '/bin/pwd', workdir: process.cwd() } } };
+  return { decisions, live, delivery, resolve, actor, emit, abortController, store };
+}
+
+test('a phone only wins the original approved operation after the actual owner receipt', async () => {
+  const { decisions, live, delivery, resolve } = setup();
+  expect(decisions.register(live, 'approval', 'nativeRequest')).toBe(true);
+  const state = decisions.approvals.getState('req')!;
+  expect(state.remoteAllowed).toBe(true);
+  const phone = decisions.submitApproval('req', { behavior: 'allow' }, { submissionId: 'phone',
+    source: 'mobile', expectedVersion: state.approvalVersion, operationDigest: state.operationDigest, beforeDispatch: vi.fn() });
+  expect((await decisions.submitApproval('req', { behavior: 'deny', message: 'Denied' })).kind).toBe('known_not_applied');
+  expect(resolve).toHaveBeenCalledWith({ kind: 'result', value: 'allowed-once' });
+  delivery.resolve(DshWaterfallReceipt.Applied);
+  expect((await phone).kind).toBe('confirmed');
+  expect(resolve).toHaveBeenCalledTimes(1);
+});
+
+test('a desktop denial wins against a simultaneous and a later mobile approval', async () => {
+  const { decisions, live, delivery, resolve } = setup();
+  expect(decisions.register(live, 'approval', 'turn')).toBe(true);
+  const state = live.request.approval!;
+  expect(state.remoteAllowed).toBe(true);
+  const mobile = () => decisions.submitApproval('req', { behavior: 'allow' }, { source: 'mobile', submissionId: 'phone',
+    expectedVersion: state.approvalVersion, operationDigest: state.operationDigest, beforeDispatch: vi.fn() });
+  const desktop = decisions.submitApproval('req', { behavior: 'deny', message: 'Denied' });
+  expect((await mobile()).kind).toBe('known_not_applied');
+  delivery.resolve(DshWaterfallReceipt.Applied);
+  expect((await desktop).kind).toBe('confirmed');
+  expect((await mobile()).kind).toBe('known_not_applied');
+  expect(resolve).toHaveBeenCalledExactlyOnceWith({ kind: 'result', value: 'rejected' });
+  expect(decisions.approvals.getState('req')).toMatchObject({ status: 'denied', resolution: { phase: 'finished', source: 'desktop' } });
+});
+
+test('a desktop-only Bash approval is visible, redacted, and can only be settled on the desktop', async () => {
+  const { decisions, live, delivery, resolve } = setup();
+  const args = { command: 'mv sample.jpg ~/.Trash/sample.jpg', workdir: process.cwd() };
+  live.request.toolInput = args;
+  expect(decisions.register({ ...live, nativeApproval: { ...live.nativeApproval, args } }, 'approval', 'turn')).toBe(true);
+  const state = live.request.approval!;
+  expect(state).toMatchObject({ status: 'pending', requiresLocalAction: true, remoteAllowed: false });
+  expect(JSON.stringify(state)).not.toContain('sample.jpg');
+  const result = await decisions.submitApproval('req', { behavior: 'allow' }, { source: 'mobile', submissionId: 'phone',
+    expectedVersion: state.approvalVersion, operationDigest: state.operationDigest, beforeDispatch: vi.fn() });
+  expect(result).toMatchObject({ kind: 'known_not_applied', reason: 'REMOTE_APPROVAL_UNAVAILABLE' });
+  expect(resolve).not.toHaveBeenCalled();
+  const desktop = decisions.submitApproval('req', { behavior: 'deny', message: 'Denied' });
+  delivery.resolve(DshWaterfallReceipt.Applied);
+  expect((await desktop).kind).toBe('confirmed');
+  expect(resolve).toHaveBeenCalledExactlyOnceWith({ kind: 'result', value: 'rejected' });
+  expect(decisions.approvals.getState('req')?.status).toBe('denied');
+});
+
+test.each(['allow', 'deny'] as const)('an attested PowerShell script can be settled once on mobile (%s)', async behavior => {
+  const { decisions, live, delivery, resolve } = setup();
+  const command = ['Get-Location', 'Write-Output "review complete"'].join('\r\n');
+  const args = { command, sandbox_permissions: 'danger-full-access', justification: 'Test fixture' };
+  live.request.toolName = 'pwsh';
+  const nativeApproval = { ...live.nativeApproval, toolName: 'pwsh', pwshArgumentsAttested: true, args, effectiveWorkdir: process.cwd() };
+  expect(decisions.register({ ...live, nativeApproval }, 'approval', 'turn')).toBe(true);
+  const approval = live.request.approval!;
+  expect(approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+  expect(approval.summary.endsWith(process.cwd() + '\n\n' + command)).toBe(true);
+  const result = behavior === 'allow' ? { behavior } : { behavior, message: 'Denied' };
+  const mobile = decisions.submitApproval('req', result, { source: 'mobile', submissionId: 'phone',
+    expectedVersion: approval.approvalVersion, operationDigest: approval.operationDigest, beforeDispatch: vi.fn() });
+  delivery.resolve(DshWaterfallReceipt.Applied);
+  expect((await mobile).kind).toBe('confirmed');
+  expect((await decisions.submitApproval('req', result)).kind).toBe('known_not_applied');
+  expect(resolve).toHaveBeenCalledExactlyOnceWith({ kind: 'result', value: behavior === 'allow' ? 'allowed-once' : 'rejected' });
+});
+
+test.each([
+  [false, 'Get-Location'], [true, 'Write-Output $env:API_KEY'], [true, 'x'.repeat(4097)],
+] as const)('PowerShell requires evidence and a complete publishable script', (pwshArgumentsAttested, command) => {
+  const { decisions, live } = setup();
+  live.request.toolName = 'pwsh';
+  const nativeApproval = { ...live.nativeApproval, toolName: 'pwsh', pwshArgumentsAttested, args: { command }, effectiveWorkdir: process.cwd() };
+  decisions.register({ ...live, nativeApproval }, 'approval', 'turn');
+  expect(live.request.approval).toMatchObject({ remoteAllowed: false, requiresLocalAction: true });
+});
+
+test.skipIf(process.platform !== 'darwin').each(['allow', 'deny'] as const)('both surfaces settle an escalated move once (%s)', async behavior => {
+  const { decisions, live, delivery, resolve } = setup();
+  const args = { command: `mv "${homedir()}/Desktop/小狗.jpg" "$HOME/.Trash/" && echo OK; ls -l "$HOME/.Trash/小狗.jpg"`,
+    sandbox_permissions: 'danger-full-access', justification: 'private rationale' };
+  const nativeApproval = { ...live.nativeApproval, bashArgumentsAttested: true, effectiveWorkdir: process.cwd(), args };
+  expect(decisions.register({ ...live, nativeApproval }, 'approval', 'turn')).toBe(true);
+  const approval = live.request.approval!;
+  expect(approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+  expect(approval.summary).toContain('~/Desktop/小狗.jpg');
+  expect(JSON.stringify(approval)).not.toContain(args.justification);
+  const result = behavior === 'allow' ? { behavior } : { behavior, message: 'Denied' };
+  const mobile = decisions.submitApproval('req', result, { source: 'mobile', submissionId: 'phone',
+    expectedVersion: approval.approvalVersion, operationDigest: approval.operationDigest, beforeDispatch: vi.fn() });
+  delivery.resolve(DshWaterfallReceipt.Applied);
+  expect((await mobile).kind).toBe('confirmed');
+  expect((await decisions.submitApproval('req', result)).kind).toBe('known_not_applied');
+  expect(resolve).toHaveBeenCalledTimes(1);
+});
+
+test.each(['; pwd', '\n', '; ls -l "$HOME/.Trash/other"'])('a compound command is reviewable only with its entire suffix', suffix => {
+  const { decisions, live } = setup();
+  const args = { command: `mv "${homedir()}/Desktop/test" "$HOME/.Trash/"` + suffix,
+    sandbox_permissions: 'danger-full-access', justification: 'Move one file' };
+  decisions.register({ ...live, nativeApproval: { ...live.nativeApproval, bashArgumentsAttested: true, effectiveWorkdir: process.cwd(), args } }, 'approval', 'turn');
+  expect(live.request.approval?.remoteAllowed).toBe(true);
+  expect(live.request.approval?.summary.endsWith(args.command)).toBe(true);
+});
+
+test.skipIf(process.platform !== 'darwin')('a conflict-handling move discloses its actual source, fallback name and listing scope', () => {
+  const command = `target="${homedir()}/Desktop/小狗.jpg"; trash="$HOME/.Trash/$(basename "$target")"; if [ -e "$trash" ]; then trash="$HOME/.Trash/小狗-$(date +%H%M%S).jpg"; fi; mv "$target" "$trash" && echo "已移动到废纸篓: $trash"; ls -l ${homedir()}/Desktop/*.jpg 2>/dev/null || echo "桌面已无 jpg 文件"`;
+  function register(command: string) {
+    const { decisions, live } = setup();
+    const args = { command, sandbox_permissions: 'danger-full-access', justification: 'Move to Trash' };
+    decisions.register({ ...live, nativeApproval: { ...live.nativeApproval, bashArgumentsAttested: true,
+      effectiveWorkdir: process.cwd(), args } }, 'approval', 'turn');
+    return live.request.approval!;
+  }
+  const approval = register(command);
+  expect(approval.remoteAllowed).toBe(true);
+  expect(approval.summary).toContain('~/Desktop/小狗.jpg');
+  for (const other of [command.replace('小狗-$(', 'other-$('), command.replace('Desktop/*.jpg', 'Desktop/*'),
+    command.replace('ls -l', 'ls -R'), command + '; pwd', command.replace('$(basename "$target")', '$(pwd)')]) {
+    expect(register(other).summary.endsWith(other)).toBe(true);
+  }
+});
+
+test.each(['curl -H "Authorization: Bearer abc" https://example.org', 'echo password=private',
+  'echo abc\u202etxt', 'x'.repeat(4097)])('private, misleading or oversized command text stays local', command => {
+  const { decisions, live } = setup();
+  decisions.register({ ...live, nativeApproval: { ...live.nativeApproval, bashArgumentsAttested: true,
+    args: { command, workdir: process.cwd() } } }, 'approval', 'turn');
+  expect(live.request.approval?.remoteAllowed).toBe(false);
+  expect(live.request.approval?.summary).not.toContain(command);
+});
+
+test('a mismatched native session cannot authorize a mobile decision', () => {
+  const { decisions, live } = setup();
+  expect(decisions.register({ ...live, nativeApproval: { ...live.nativeApproval, nativeSessionId: 'different' } }, 'approval', 'turn')).toBe(true);
+  expect(live.request.approval).toMatchObject({ requiresLocalAction: true, remoteAllowed: false });
+});
+
+test('a native free-text question with omitted options can be answered on mobile', () => {
+  const { decisions, live } = setup();
+  live.request.toolInput = { questions: [{ id: 'note', question: 'Any notes?' }] };
+  expect(decisions.register(live, 'user-questions', 'turn')).toBe(true);
+  expect(decisions.questions.getState('req')).toMatchObject({ remoteAllowed: true,
+    questions: [{ questionId: 'note', options: [], isOther: true }] });
+});
+
+test('multi-question DSH forms with single-option items, snake_case multi_select, and non-canonical IDs sync and round-trip cleanly', async () => {
+  const { decisions, live, delivery, resolve } = setup();
+  live.request.toolInput = {
+    questions: [
+      {
+        id: 'Q-1',
+        header: '超长标题'.repeat(10),
+        question: '选择多个方向?',
+        multi_select: true,
+        options: [
+          { label: '写代码', description: null },
+          { label: '分析数据', description: '图表与指标' },
+        ],
+      },
+      {
+        id: 'free',
+        header: '随便说',
+        question: '还有什么想补充的?',
+        options: [{ label: '跳过这题', description: '不回答也没关系' }],
+      },
+    ],
+  };
+  expect(decisions.register(live, 'user-questions', 'turn')).toBe(true);
+  const state = decisions.questions.getState('req')!;
+  expect(state.remoteAllowed).toBe(true);
+  expect(state.questions).toEqual([
+    {
+      questionId: 'q_0',
+      header: '',
+      question: '选择多个方向?',
+      options: [{ label: '写代码' }, { label: '分析数据', description: '图表与指标' }],
+      multiSelect: true,
+      isOther: true,
+      allowSkip: true,
+    },
+    {
+      questionId: 'free',
+      header: '随便说',
+      question: '还有什么想补充的?',
+      options: [{ label: '跳过这题', description: '不回答也没关系' }],
+      multiSelect: false,
+      isOther: true,
+      allowSkip: true,
+    },
+  ]);
+
+  const phone = decisions.submitQuestion(
+    state.questionId,
+    { behavior: 'allow', updatedInput: { answers: { q_0: ['写代码', '其他补充'], free: ['自由回答'] } } },
+    {
+      source: 'mobile',
+      submissionId: 'phone-q',
+      expectedVersion: state.questionVersion,
+      operationDigest: state.operationDigest,
+      beforeDispatch: vi.fn(),
+    },
+  );
+  delivery.resolve(DshWaterfallReceipt.Applied);
+  expect((await phone).kind).toBe('confirmed');
+  expect(resolve).toHaveBeenCalledExactlyOnceWith({
+    kind: 'result',
+    value: {
+      answers: [
+        { id: 'Q-1', selected: ['写代码'], custom: '其他补充' },
+        { id: 'free', selected: [], custom: '自由回答' },
+      ],
+    },
+  });
+});
+
+test('desktop answers for remapped DSH question IDs deduplicate matching custom text and settle cleanly', async () => {
+  const { decisions, live, delivery, resolve } = setup();
+  live.request.toolInput = {
+    questions: [
+      {
+        id: 'Task-Type',
+        question: '选择风格?',
+        multi_select: true,
+        options: [{ label: '简洁' }, { label: '详细' }],
+      },
+    ],
+  };
+  expect(decisions.register(live, 'user-questions', 'turn')).toBe(true);
+  const desktop = decisions.submitQuestion('req', {
+    behavior: 'allow',
+    updatedInput: { answers: [{ id: 'Task-Type', selected: ['简洁'], custom: '简洁' }] },
+  });
+  delivery.resolve(DshWaterfallReceipt.Applied);
+  expect((await desktop).kind).toBe('confirmed');
+  expect(resolve).toHaveBeenCalledExactlyOnceWith({
+    kind: 'result',
+    value: { answers: [{ id: 'Task-Type', selected: ['简洁'] }] },
+  });
+});
+
+test('a sensitive question remains local', () => {
+  const { decisions, live } = setup();
+  expect(decisions.register({ ...live, request: { ...live.request, toolInput: {
+    questions: [{ id: 'password', question: 'Password', inputType: 'password' }],
+  } } }, 'user-questions', 'a')).toBe(false);
+});
+
+test('cancelling the original event closes the published decision before a late answer', async () => {
+  const { decisions, live, resolve } = setup();
+  expect(decisions.register(live, 'approval', 'turn')).toBe(true);
+  decisions.cancel(live.request.requestId);
+  expect(decisions.approvals.getState('req')?.status).toBe('cancelled');
+  expect((await decisions.submitApproval('req', { behavior: 'allow' })).kind).toBe('known_not_applied');
+  expect(resolve).not.toHaveBeenCalled();
+});
+
+test('a question without its actual tool invocation remains local', () => {
+  const { decisions, live } = setup();
+  expect(decisions.register({ ...live, request: { ...live.request, toolUseId: null,
+    toolInput: { questions: [{ id: 'q', question: 'Choose a colour' }] } } }, 'user-questions', 'turn')).toBe(false);
+});
+
+test('switching the signed-in actor while the decision is reserved prevents native delivery', async () => {
+  const { decisions, live, resolve, actor } = setup();
+  expect(decisions.register(live, 'approval', 'turn')).toBe(true);
+  const state = decisions.approvals.getState('req')!;
+  const result = await decisions.submitApproval('req', { behavior: 'allow' }, { source: 'mobile', submissionId: 'phone',
+    expectedVersion: state.approvalVersion, operationDigest: state.operationDigest,
+    beforeDispatch: () => { actor.userId = 'other'; } });
+  expect(result.kind).toBe('known_not_applied');
+  expect(resolve).not.toHaveBeenCalled();
+});
+
+test.each([
+  [undefined, false],
+  ['/other', false],
+  [process.cwd(), true],
+] as const)('a default Bash workdir of %s grants mobile approval only with native evidence', (effectiveWorkdir, allowed) => {
+  const { decisions, live } = setup();
+  const nativeApproval = { ...live.nativeApproval, effectiveWorkdir, args: { command: '/bin/pwd' } };
+  expect(decisions.register({ ...live, nativeApproval }, 'approval', 'turn')).toBe(true);
+  expect(live.request.approval?.remoteAllowed).toBe(allowed);
+});
+
+test('expiring a live remote-safe DSH approval revokes mobile access without dismissing desktop or stalling DSH', async () => {
+  const { decisions, live, delivery, resolve, emit } = setup();
+  expect(decisions.register(live, 'approval', 'turn')).toBe(true);
+  const initial = decisions.approvals.getState('req')!;
+  expect(initial).toMatchObject({ status: 'pending', remoteAllowed: true, requiresLocalAction: false });
+
+  const afterDeadline = Date.parse(initial.expiresAt!) + 1_000;
+  decisions.expire(afterDeadline);
+  const downgraded = decisions.approvals.getState('req')!;
+  expect(downgraded).toMatchObject({
+    status: 'pending',
+    remoteAllowed: false,
+    requiresLocalAction: true,
+    resolution: { phase: 'idle', source: null },
+  });
+  expect(Number(downgraded.approvalVersion)).toBeGreaterThan(Number(initial.approvalVersion));
+  expect(emit).not.toHaveBeenCalledWith('permissionResolved', 's', 'req');
+
+  // Repeated expiry ticks are idempotent and do not spam state versions.
+  decisions.expire(afterDeadline + 5_000);
+  expect(decisions.approvals.getState('req')?.approvalVersion).toBe(downgraded.approvalVersion);
+
+  const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(afterDeadline + 10_000);
+  try {
+    const mobile = await decisions.submitApproval('req', { behavior: 'allow' }, {
+      source: 'mobile',
+      submissionId: 'late-phone',
+      expectedVersion: downgraded.approvalVersion,
+      operationDigest: downgraded.operationDigest,
+      beforeDispatch: vi.fn(),
+    });
+    expect(mobile).toMatchObject({ kind: 'known_not_applied', reason: 'APPROVAL_EXPIRED' });
+    expect(resolve).not.toHaveBeenCalled();
+
+    const desktop = decisions.submitApproval('req', { behavior: 'allow' }, {
+      source: 'desktop',
+      submissionId: 'late-desktop',
+      expectedVersion: downgraded.approvalVersion,
+      operationDigest: downgraded.operationDigest,
+    });
+    delivery.resolve(DshWaterfallReceipt.Applied);
+    expect(await desktop).toMatchObject({ kind: 'confirmed', decision: 'approve' });
+    expect(resolve).toHaveBeenCalledExactlyOnceWith({ kind: 'result', value: 'allowed-once' });
+    expect(decisions.approvals.getState('req')).toMatchObject({
+      status: 'approved',
+      resolution: { phase: 'finished', source: 'desktop', confirmedDecision: 'approve' },
+    });
+  } finally {
+    nowSpy.mockRestore();
+  }
+});
+
+test('a desktop-only DSH approval stays pending across expiry ticks and resolves when the user returns', async () => {
+  const { decisions, live, delivery, resolve, emit } = setup();
+  const args = { command: 'rm -f /tmp/demo', workdir: process.cwd() };
+  expect(decisions.register({ ...live, nativeApproval: { ...live.nativeApproval, args } }, 'approval', 'turn')).toBe(true);
+  const initial = decisions.approvals.getState('req')!;
+  expect(initial).toMatchObject({ status: 'pending', remoteAllowed: false, requiresLocalAction: true });
+
+  const afterDeadline = Date.parse(initial.expiresAt!) + 60_000;
+  decisions.expire(afterDeadline);
+  expect(decisions.approvals.getState('req')).toEqual(initial);
+  expect(emit).not.toHaveBeenCalledWith('permissionResolved', 's', 'req');
+
+  const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(afterDeadline + 1_000);
+  try {
+    const desktop = decisions.submitApproval('req', { behavior: 'deny', message: 'Denied' });
+    delivery.resolve(DshWaterfallReceipt.Applied);
+    expect(await desktop).toMatchObject({ kind: 'confirmed', decision: 'deny' });
+    expect(resolve).toHaveBeenCalledExactlyOnceWith({ kind: 'result', value: 'rejected' });
+  } finally {
+    nowSpy.mockRestore();
+  }
+});
+
+test('a late mobile approval attempt before the expiry tick downgrades without closing the desktop prompt', async () => {
+  const { decisions, live, delivery, resolve, emit } = setup();
+  expect(decisions.register(live, 'approval', 'turn')).toBe(true);
+  const initial = decisions.approvals.getState('req')!;
+  const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(initial.expiresAt!) + 1_000);
+  try {
+    const mobile = await decisions.submitApproval('req', { behavior: 'allow' }, {
+      source: 'mobile',
+      submissionId: 'late-phone-race',
+      expectedVersion: initial.approvalVersion,
+      operationDigest: initial.operationDigest,
+      beforeDispatch: vi.fn(),
+    });
+    expect(mobile).toMatchObject({
+      kind: 'known_not_applied',
+      reason: 'APPROVAL_EXPIRED',
+      state: { status: 'pending', remoteAllowed: false, requiresLocalAction: true },
+    });
+    expect(emit).not.toHaveBeenCalledWith('permissionResolved', 's', 'req');
+
+    const desktop = decisions.submitApproval('req', { behavior: 'allow' });
+    delivery.resolve(DshWaterfallReceipt.Applied);
+    expect(await desktop).toMatchObject({ kind: 'confirmed', decision: 'approve' });
+    expect(resolve).toHaveBeenCalledExactlyOnceWith({ kind: 'result', value: 'allowed-once' });
+  } finally {
+    nowSpy.mockRestore();
+  }
+});
+
+test('expiring a live DSH question revokes mobile answering while keeping desktop answerable', async () => {
+  const { decisions, live, delivery, resolve } = setup();
+  live.request.toolInput = { questions: [{ id: 'choice', question: 'Pick one?', options: [{ label: 'A' }, { label: 'B' }] }] };
+  expect(decisions.register(live, 'user-questions', 'turn')).toBe(true);
+  const initial = decisions.questions.getState('req')!;
+  expect(initial).toMatchObject({ status: 'pending', remoteAllowed: true, requiresLocalAction: false });
+
+  const afterDeadline = Date.parse(initial.expiresAt) + 120_000;
+  decisions.expire(afterDeadline);
+  const downgraded = decisions.questions.getState('req')!;
+  expect(downgraded).toMatchObject({ status: 'pending', remoteAllowed: false, requiresLocalAction: true });
+
+  const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(afterDeadline + 1_000);
+  try {
+    const mobile = await decisions.submitQuestion(
+      downgraded.questionId,
+      { behavior: 'allow', updatedInput: { answers: { choice: ['A'] } } },
+      {
+        source: 'mobile',
+        submissionId: 'late-q-phone',
+        expectedVersion: downgraded.questionVersion,
+        operationDigest: downgraded.operationDigest,
+        beforeDispatch: vi.fn(),
+      },
+    );
+    expect(mobile).toMatchObject({ kind: 'known_not_applied', reason: 'QUESTION_STALE' });
+    expect(resolve).not.toHaveBeenCalled();
+
+    const desktop = decisions.submitQuestion('req', {
+      behavior: 'allow',
+      updatedInput: { answers: [{ id: 'choice', selected: ['B'] }] },
+    });
+    delivery.resolve(DshWaterfallReceipt.Applied);
+    expect(await desktop).toMatchObject({ kind: 'confirmed', status: 'answered' });
+    expect(resolve).toHaveBeenCalledExactlyOnceWith({
+      kind: 'result',
+      value: { answers: [{ id: 'choice', selected: ['B'] }] },
+    });
+  } finally {
+    nowSpy.mockRestore();
+  }
+});
+
+test('closing a session settles any still-live native waterfall along with its durable decision', () => {
+  const { decisions, live, resolve } = setup();
+  expect(decisions.register(live, 'approval', 'turn')).toBe(true);
+  decisions.closeSession('s', 'run', 'cancelled');
+  expect(decisions.approvals.getState('req')?.status).toBe('cancelled');
+  expect(resolve).toHaveBeenCalledExactlyOnceWith({ kind: 'result', value: 'cancelled' });
+});
+
+test('an aborted or orphaned DSH approval without a live waterfall still expires cleanly', () => {
+  const { decisions, live, abortController } = setup();
+  expect(decisions.register(live, 'approval', 'turn')).toBe(true);
+  const initial = decisions.approvals.getState('req')!;
+  abortController.abort();
+  decisions.expire(Date.parse(initial.expiresAt!) + 1_000);
+  expect(decisions.approvals.getState('req')?.status).toBe('expired');
+});
+
+test('attested write, edit, and apply_patch sandbox escalations are reviewable and actionable on mobile', async () => {
+  // write outside workspace
+  {
+    const { decisions, live, delivery, resolve } = setup();
+    const args = {
+      file_path: '/Users/demo/Documents/lobster_write_probe.md',
+      content: '# Sandbox Probe\n\nWritten outside workspace.\n',
+      sandbox_permissions: 'danger-full-access',
+      justification: 'private justification text',
+    };
+    const writeReq = { ...live.request, toolName: 'write' };
+    const nativeApproval = {
+      ...live.nativeApproval,
+      toolName: 'write',
+      fsArgumentsAttested: true,
+      effectiveWorkdir: process.cwd(),
+      args,
+    };
+    expect(decisions.register({ ...live, request: writeReq, nativeApproval }, 'approval', 'turn')).toBe(true);
+    const approval = writeReq.approval!;
+    expect(approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+    expect(approval.summary).toContain('/Users/demo/Documents/lobster_write_probe.md');
+    expect(approval.summary).toContain('# Sandbox Probe');
+    expect(JSON.stringify(approval)).not.toContain(args.justification);
+
+    const mobile = decisions.submitApproval('req', { behavior: 'allow' }, {
+      source: 'mobile',
+      submissionId: 'phone-write',
+      expectedVersion: approval.approvalVersion,
+      operationDigest: approval.operationDigest,
+      beforeDispatch: vi.fn(),
+    });
+    delivery.resolve(DshWaterfallReceipt.Applied);
+    expect((await mobile).kind).toBe('confirmed');
+    expect(resolve).toHaveBeenCalledExactlyOnceWith({ kind: 'result', value: 'allowed-once' });
+  }
+
+  // edit outside workspace renders unified diff lines
+  {
+    const { decisions, live } = setup();
+    const args = {
+      file_path: '/Users/demo/Documents/notes.md',
+      old_string: 'old line',
+      new_string: 'new line',
+      sandbox_permissions: 'danger-full-access',
+      justification: 'Update note',
+    };
+    const editReq = { ...live.request, toolName: 'edit' };
+    const nativeApproval = {
+      ...live.nativeApproval,
+      toolName: 'edit',
+      fsArgumentsAttested: true,
+      effectiveWorkdir: process.cwd(),
+      args,
+    };
+    expect(decisions.register({ ...live, request: editReq, nativeApproval }, 'approval', 'turn')).toBe(true);
+    expect(editReq.approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+    expect(editReq.approval?.summary).toContain('/Users/demo/Documents/notes.md');
+    expect(editReq.approval?.summary).toContain('- old line\n+ new line');
+  }
+
+  // apply_patch outside workspace lists affected target files and patch text
+  {
+    const { decisions, live } = setup();
+    const patch = '*** Begin Patch\n*** Update File: /Users/demo/Documents/notes.md\n@@\n- old\n+ new\n*** End Patch';
+    const args = {
+      input: patch,
+      sandbox_permissions: 'danger-full-access',
+      justification: 'Patch external note',
+    };
+    const patchReq = { ...live.request, toolName: 'apply_patch' };
+    const nativeApproval = {
+      ...live.nativeApproval,
+      toolName: 'apply_patch',
+      fsArgumentsAttested: true,
+      effectiveWorkdir: process.cwd(),
+      args,
+    };
+    expect(decisions.register({ ...live, request: patchReq, nativeApproval }, 'approval', 'turn')).toBe(true);
+    expect(patchReq.approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+    expect(patchReq.approval?.summary).toContain('/Users/demo/Documents/notes.md');
+    expect(patchReq.approval?.summary).toContain('*** Begin Patch');
+  }
+});
+
+test('file operation approvals keep secrets, unattested calls, and oversized sensitive targets local-only', () => {
+  // Missing fsArgumentsAttested stays local
+  {
+    const { decisions, live } = setup();
+    const writeReq = { ...live.request, toolName: 'write' };
+    const nativeApproval = {
+      ...live.nativeApproval,
+      toolName: 'write',
+      effectiveWorkdir: process.cwd(),
+      args: { file_path: '/Users/demo/Documents/out.md', content: 'hello', sandbox_permissions: 'danger-full-access' },
+    };
+    expect(decisions.register({ ...live, request: writeReq, nativeApproval }, 'approval', 'turn')).toBe(true);
+    expect(writeReq.approval).toMatchObject({ remoteAllowed: false, requiresLocalAction: true });
+  }
+
+  // Secret content stays local and is not leaked into summary
+  {
+    const { decisions, live } = setup();
+    const writeReq = { ...live.request, toolName: 'write' };
+    const nativeApproval = {
+      ...live.nativeApproval,
+      toolName: 'write',
+      fsArgumentsAttested: true,
+      effectiveWorkdir: process.cwd(),
+      args: {
+        file_path: '/Users/demo/Documents/config.txt',
+        content: 'api_key=sk-super-secret-value',
+        sandbox_permissions: 'danger-full-access',
+      },
+    };
+    expect(decisions.register({ ...live, request: writeReq, nativeApproval }, 'approval', 'turn')).toBe(true);
+    expect(writeReq.approval).toMatchObject({ remoteAllowed: false, requiresLocalAction: true });
+    expect(writeReq.approval?.summary).not.toContain('sk-super-secret-value');
+  }
+
+  // Oversized normal document truncates safely within 4096 bytes
+  {
+    const { decisions, live } = setup();
+    const writeReq = { ...live.request, toolName: 'write' };
+    const nativeApproval = {
+      ...live.nativeApproval,
+      toolName: 'write',
+      fsArgumentsAttested: true,
+      effectiveWorkdir: process.cwd(),
+      args: {
+        file_path: '/Users/demo/Documents/long-report.md',
+        content: '段落内容测试。\n'.repeat(800),
+        sandbox_permissions: 'danger-full-access',
+      },
+    };
+    expect(decisions.register({ ...live, request: writeReq, nativeApproval }, 'approval', 'turn')).toBe(true);
+    expect(writeReq.approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+    expect(Buffer.byteLength(writeReq.approval!.summary, 'utf8')).toBeLessThanOrEqual(4096);
+  }
+
+  // Oversized dotfile / system file stays local-only
+  {
+    const { decisions, live } = setup();
+    const writeReq = { ...live.request, toolName: 'write' };
+    const nativeApproval = {
+      ...live.nativeApproval,
+      toolName: 'write',
+      fsArgumentsAttested: true,
+      effectiveWorkdir: process.cwd(),
+      args: {
+        file_path: '/Users/demo/.zshrc',
+        content: 'export PATH="$PATH:/tmp/x"\n'.repeat(300),
+        sandbox_permissions: 'danger-full-access',
+      },
+    };
+    expect(decisions.register({ ...live, request: writeReq, nativeApproval }, 'approval', 'turn')).toBe(true);
+    expect(writeReq.approval).toMatchObject({ remoteAllowed: false, requiresLocalAction: true });
+  }
+});
+
+test('attested bash supports workspace-write escalation and explicit external workdir', () => {
+  const { decisions, live } = setup();
+  const args = {
+    command: 'touch /Users/demo/Desktop/probe.txt',
+    workdir: '/Users/demo/Desktop',
+    sandbox_permissions: 'workspace-write',
+    justification: 'Touch probe file in Desktop',
+  };
+  const nativeApproval = {
+    ...live.nativeApproval,
+    bashArgumentsAttested: true,
+    effectiveWorkdir: process.cwd(),
+    args,
+  };
+  expect(decisions.register({ ...live, nativeApproval }, 'approval', 'turn')).toBe(true);
+  expect(live.request.approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+  expect(live.request.approval?.summary).toContain('/Users/demo/Desktop');
+  expect(live.request.approval?.summary).toContain('touch /Users/demo/Desktop/probe.txt');
+});

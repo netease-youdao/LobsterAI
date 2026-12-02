@@ -1,0 +1,242 @@
+import {
+  OwnershipBatchScope,
+  OwnershipBatchStatus,
+  OwnershipLegacyPromptDecision,
+} from '@shared/ownership/constants';
+import type {
+  LegacyOwnershipSummary,
+  OwnershipBatchCommitResult,
+  OwnershipBatchPreview,
+} from '@shared/ownership/types';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const harness = vi.hoisted(() => {
+  let accountGeneration = 1;
+  let isLoggedIn = true;
+  const storeListeners = new Set<() => void>();
+  return {
+    getAccountGeneration: () => accountGeneration,
+    setAccountGeneration: (value: number) => {
+      accountGeneration = value;
+      storeListeners.forEach(listener => listener());
+    },
+    setIsLoggedIn: (value: boolean) => { isLoggedIn = value; },
+    storeListeners,
+    store: {
+      getState: () => ({ auth: { accountGeneration, isLoggedIn } }),
+      subscribe: (listener: () => void) => {
+        storeListeners.add(listener);
+        return () => { storeListeners.delete(listener); };
+      },
+    },
+    submitRemote: vi.fn(async () => true),
+  };
+});
+
+vi.mock('../store', () => ({ store: harness.store }));
+vi.mock('./remoteSettings', () => ({
+  remoteSettingsService: { submit: harness.submitRemote },
+}));
+
+import { LegacyBatchModalMode, ownershipBatchService } from './ownershipBatch';
+
+const makeSummary = (overrides: Partial<LegacyOwnershipSummary> = {}): LegacyOwnershipSummary => ({
+  account: { partition: 'p-1', label: 'Alice', scopeLabel: 'Personal' },
+  accountGeneration: '1',
+  isEnterpriseScope: false,
+  unassociatedSessionCount: 5,
+  recent30DaysSessionCount: 3,
+  unassociatedAgentCount: 1,
+  decision: null,
+  shouldPrompt: false,
+  ...overrides,
+});
+
+const makePreview = (overrides: Partial<OwnershipBatchPreview> = {}): OwnershipBatchPreview => ({
+  scope: OwnershipBatchScope.AllLegacy,
+  planId: 'plan-1',
+  planVersion: 'v1',
+  accountGeneration: '1',
+  expiresAt: Date.now() + 60_000,
+  account: { partition: 'p-1', label: 'Alice', scopeLabel: 'Personal' },
+  isEnterpriseScope: false,
+  eligible: true,
+  eligibleSessionCount: 2,
+  eligibleSubtaskCount: 0,
+  eligibleAgentCount: 1,
+  deferredAgentCount: 0,
+  skippedBusyCount: 0,
+  skippedIneligibleCount: 0,
+  groups: [
+    {
+      agentId: 'main',
+      agentName: 'Main',
+      isDefault: true,
+      isAnonymousAgent: false,
+      willAssociateAgent: false,
+      deferredByCapability: false,
+      taskCount: 1,
+      tasks: [{ id: 's1', title: 'Task 1', agentId: 'main', agentName: 'Main', updatedAt: 100, subtaskCount: 0 }],
+    },
+    {
+      agentId: 'writer',
+      agentName: 'Writer',
+      isDefault: false,
+      isAnonymousAgent: true,
+      willAssociateAgent: true,
+      deferredByCapability: false,
+      taskCount: 1,
+      tasks: [{ id: 's2', title: 'Task 2', agentId: 'writer', agentName: 'Writer', updatedAt: 200, subtaskCount: 0 }],
+    },
+  ],
+  ...overrides,
+});
+
+const makeCommitResult = (overrides: Partial<OwnershipBatchCommitResult> = {}): OwnershipBatchCommitResult => ({
+  status: OwnershipBatchStatus.Completed,
+  batchOperationId: 'op-1',
+  requestId: 'req-1',
+  accountPartition: 'p-1',
+  committedSessionIds: ['s1', 's2'],
+  committedAgentIds: ['writer'],
+  deferredAgentIds: [],
+  skippedBusySessionIds: [],
+  skippedIneligibleCount: 0,
+  ...overrides,
+});
+
+describe('ownershipBatchService', () => {
+  let getLegacySummary: ReturnType<typeof vi.fn>;
+  let previewBatch: ReturnType<typeof vi.fn>;
+  let commitBatch: ReturnType<typeof vi.fn>;
+  let dismissLegacyPrompt: ReturnType<typeof vi.fn>;
+  let dispatchEvent: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    ownershipBatchService.close();
+    harness.setIsLoggedIn(true);
+    harness.submitRemote.mockReset().mockResolvedValue(true);
+    getLegacySummary = vi.fn(async () => ({ success: true, data: makeSummary() }));
+    previewBatch = vi.fn(async () => ({ success: true, data: makePreview() }));
+    commitBatch = vi.fn(async () => ({ success: true, data: makeCommitResult() }));
+    dismissLegacyPrompt = vi.fn(async () => ({
+      success: true,
+      data: { decision: OwnershipLegacyPromptDecision.Dismissed },
+    }));
+    dispatchEvent = vi.fn();
+    vi.stubGlobal('window', {
+      dispatchEvent,
+      electron: {
+        ownership: {
+          getLegacySummary,
+          previewBatch,
+          commitBatch,
+          dismissLegacyPrompt,
+          onChanged: () => () => undefined,
+          onBatchProgress: () => () => undefined,
+        },
+      },
+    });
+  });
+
+  afterEach(() => {
+    ownershipBatchService.close();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('opens EnableCloudSync consent modal when undecided legacy history exists, and enables directly otherwise', async () => {
+    const enabled = await ownershipBatchService.requestEnableCloudSync({ alsoEnableRemoteControl: true });
+    expect(enabled).toBe(false);
+    expect(harness.submitRemote).not.toHaveBeenCalled();
+    expect(ownershipBatchService.getPanelSnapshot()).toMatchObject({
+      mode: LegacyBatchModalMode.EnableCloudSync,
+      alsoEnableRemoteControl: true,
+      scope: OwnershipBatchScope.AllLegacy,
+    });
+
+    // Cancelling EnableCloudSync closes without dismissing prompt or enabling cloud sync
+    ownershipBatchService.close();
+    expect(dismissLegacyPrompt).not.toHaveBeenCalled();
+    expect(harness.submitRemote).not.toHaveBeenCalled();
+
+    // When no legacy history exists, enables directly
+    getLegacySummary.mockResolvedValueOnce({
+      success: true,
+      data: makeSummary({ unassociatedSessionCount: 0, unassociatedAgentCount: 0 }),
+    });
+    const direct = await ownershipBatchService.requestEnableCloudSync({ alsoEnableRemoteControl: true });
+    expect(direct).toBe(true);
+    expect(harness.submitRemote).toHaveBeenCalledWith({
+      cloudSyncEnabled: true,
+      remoteControlEnabled: true,
+    });
+  });
+
+  it('enables cloud sync and dismisses prompt when choosing enableWithoutHistory', async () => {
+    await ownershipBatchService.requestEnableCloudSync();
+    await ownershipBatchService.enableWithoutHistory();
+    expect(harness.submitRemote).toHaveBeenCalledWith({ cloudSyncEnabled: true });
+    expect(dismissLegacyPrompt).toHaveBeenCalledWith({ accountGeneration: '1' });
+    expect(ownershipBatchService.getPanelSnapshot()).toBeNull();
+  });
+
+  it('enables cloud sync + commits batch + closes cleanly when all items succeed, and keeps modal open on partial results', async () => {
+    await ownershipBatchService.requestEnableCloudSync({ alsoEnableRemoteControl: true });
+    const result = await ownershipBatchService.commit();
+    expect(harness.submitRemote).toHaveBeenCalledWith({
+      cloudSyncEnabled: true,
+      remoteControlEnabled: true,
+    });
+    expect(commitBatch).toHaveBeenCalledOnce();
+    expect(result?.status).toBe(OwnershipBatchStatus.Completed);
+    expect(ownershipBatchService.getPanelSnapshot()).toBeNull();
+
+    // Partial result keeps result panel open so user sees skipped/deferred details
+    commitBatch.mockResolvedValueOnce({
+      success: true,
+      data: makeCommitResult({
+        status: OwnershipBatchStatus.Partial,
+        skippedBusySessionIds: ['s2'],
+      }),
+    });
+    await ownershipBatchService.openBatch({ mode: LegacyBatchModalMode.Manual });
+    await ownershipBatchService.commit();
+    expect(ownershipBatchService.getPanelSnapshot()?.result?.skippedBusySessionIds).toEqual(['s2']);
+  });
+
+  it('re-previews Selected scope when user customizes selection before committing', async () => {
+    await ownershipBatchService.openBatch({ mode: LegacyBatchModalMode.Manual, customizing: true });
+    ownershipBatchService.toggleTaskSelection('s1'); // unselect s1, keep s2 + writer
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedSessionIds).toEqual(['s2']);
+
+    previewBatch.mockResolvedValueOnce({
+      success: true,
+      data: makePreview({ scope: OwnershipBatchScope.Selected, planId: 'plan-selected' }),
+    });
+    await ownershipBatchService.commit();
+    expect(previewBatch).toHaveBeenLastCalledWith({
+      scope: OwnershipBatchScope.Selected,
+      sessionIds: ['s2'],
+      agentIds: ['writer'],
+      includeItems: false,
+    });
+    expect(commitBatch).toHaveBeenCalledWith(expect.objectContaining({ planId: 'plan-selected' }));
+  });
+
+  it('auto-prompt dismissOrClose calls dismissLegacyPrompt, and accountGeneration change clears open panel', async () => {
+    const stop = ownershipBatchService.start();
+    try {
+      await ownershipBatchService.openBatch({ mode: LegacyBatchModalMode.AutoPrompt });
+      await ownershipBatchService.dismissOrClose();
+      expect(dismissLegacyPrompt).toHaveBeenCalledWith({ accountGeneration: '1' });
+
+      await ownershipBatchService.openBatch({ mode: LegacyBatchModalMode.Manual });
+      expect(ownershipBatchService.getPanelSnapshot()).not.toBeNull();
+      harness.setAccountGeneration(harness.getAccountGeneration() + 1);
+      expect(ownershipBatchService.getPanelSnapshot()).toBeNull();
+    } finally {
+      stop();
+    }
+  });
+});

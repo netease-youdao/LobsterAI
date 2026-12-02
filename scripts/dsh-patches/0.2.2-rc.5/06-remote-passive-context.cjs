@@ -1,0 +1,37 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+
+// Record only an id and producer, at the native creation site. A command, a tool
+// result or an external inbox message cannot acquire ownership by choosing a kind.
+const record = 'plugin:lobsterai/passive-context';
+const producers = [
+  ['dsh-tool-skill', 'const catalog = history.published ? renderCatalogUpdate(entries, incomplete) : renderCatalogMessage(entries, incomplete);',
+    'agent.session', 'catalog'],
+  ['dsh-agent', 'return {\n\t\t\t...decision,\n\t\t\tmessages: [...decision.messages, modelSwitchNotice(previous, modelSelection)]\n\t\t};',
+    'agent.session', 'notice'],
+  ['dsh-working-directory', 'try {\n\t\t\tagent.inject(notice);', 'agent.session', 'notice'],
+  ['dsh-repeat-tool-reminder', 'if (!reminder) return downstream;', 'exec.agent.session', 'reminder'],
+];
+
+module.exports = {
+  description: 'attest native passive context messages for exact desktop turn ownership',
+  apply(runtimeRoot) {
+    for (const [pkg, anchor, session, message] of producers) {
+      const file = path.join(runtimeRoot, 'node_modules/@deepseek-ai', pkg, 'lib/index.js');
+      const source = fs.readFileSync(file, 'utf8');
+      if (source.includes(record)) continue;
+      if (source.split(anchor).length !== 2) throw new Error('Pinned passive context producer changed in ' + pkg);
+      const attest = 'appendLobsterContextRecord(' + session + ', "' + record + '", { id: ' + message + '.id, kind: ' + message + '.source.kind });';
+      let replacement = anchor + '\n\t\t' + attest;
+      if (pkg === 'dsh-agent') {
+        replacement = 'const notice = modelSwitchNotice(previous, modelSelection);\n\t\t' + attest + '\n\t\t' + anchor.replace('modelSwitchNotice(previous, modelSelection)', 'notice');
+      } else if (pkg === 'dsh-working-directory') {
+        replacement = attest + '\n\t\t' + anchor;
+      }
+      fs.writeFileSync(file, 'import { appendPluginRecord as appendLobsterContextRecord } from "@deepseek-ai/dsh-session";\n' + source.replace(anchor, () => replacement));
+    }
+    return 'native passive context attestations installed';
+  },
+};

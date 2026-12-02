@@ -59,6 +59,7 @@ export class MediaConfirmationRequests {
     private readonly callbacks: {
       publish: (request: AskUserRequest) => void;
       dismiss: (requestId: string) => void;
+      settle?: (requestId: string, response: MediaConfirmationResponse) => void;
       now?: () => number;
     },
   ) {}
@@ -77,6 +78,8 @@ export class MediaConfirmationRequests {
       const entry: Pending = {
         request: {
           requestId: randomUUID(),
+          createdAt: startedAt,
+          expiresAt: startedAt + MediaConfirmationPolicy.RetentionMs,
           questions,
           sessionKey,
           mediaConfirmation: {
@@ -184,10 +187,16 @@ export class MediaConfirmationRequests {
     clearTimeout(entry.retentionTimer);
     entry.detachAbort?.();
     this.event(entry, outcome, reason);
+    const terminal: MediaConfirmationResponse = response ?? { behavior: ConfirmationBehavior.Deny, reason };
+    try {
+      this.callbacks.settle?.(entry.request.requestId, terminal);
+    } catch {
+      /* Derived settlement observers must never block dismissing or resolving the confirmation. */
+    }
     try {
       this.callbacks.dismiss(entry.request.requestId);
     } finally {
-      entry.resolve(response ?? { behavior: ConfirmationBehavior.Deny, reason });
+      entry.resolve(terminal);
     }
   }
 

@@ -459,6 +459,8 @@ const TaskList: React.FC<TaskListProps> = ({
         .includes(normalizedSearch),
     );
   }, [normalizedSearch, sortedTasks]);
+  const legacyTasks = visibleTasks.filter(task => task.requiresOriginReview);
+  const currentTasks = visibleTasks.filter(task => !task.requiresOriginReview);
 
   if (status === ScheduledTaskDataStatus.Loading) {
     return (
@@ -539,11 +541,21 @@ const TaskList: React.FC<TaskListProps> = ({
           </button>
         </div>
       ) : (
-        <div className={cardGridClass}>
-          {visibleTasks.map(task => (
-            <TaskCard key={task.id} task={task} onRequestDelete={onRequestDelete} />
-          ))}
-        </div>
+        <>
+          {currentTasks.length > 0 && (
+            <div className={cardGridClass}>
+              {currentTasks.map(task => <TaskCard key={task.id} task={task} onRequestDelete={onRequestDelete} />)}
+            </div>
+          )}
+          {legacyTasks.length > 0 && (
+            <section>
+              <h2 className={`mb-3 ${MANAGEMENT_TITLE_TEXT}`}>{i18nService.t('scheduledTasksLegacyOrigin')}</h2>
+              <div className={cardGridClass}>
+                {legacyTasks.map(task => <TaskCard key={task.id} task={task} onRequestDelete={onRequestDelete} />)}
+              </div>
+            </section>
+          )}
+        </>
       )}
 
       <TemplateGallery onCreateFromTemplate={onCreateFromTemplate} />
