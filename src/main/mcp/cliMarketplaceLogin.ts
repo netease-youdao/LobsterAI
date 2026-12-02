@@ -1,10 +1,10 @@
 import { execFile, spawn } from 'node:child_process';
 import { homedir } from 'node:os';
-import { delimiter } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 
-import { shell } from 'electron';
+import { app, shell } from 'electron';
 
 import { type CliConnectorId, CliConnectStage } from '../../shared/mcp/cliConnector';
 import { getNodeToolEnv, resolveUserShellPathAsync } from '../libs/coworkUtil';
@@ -33,6 +33,21 @@ async function cliEnv() {
   return env;
 }
 
+function connectorNpx(env: NodeJS.ProcessEnv) {
+  const launcher = resolveNodePackageCliCommand('npx', env);
+  if (process.platform === 'win32') {
+    // npx starts a shell, and the provider's Node wrapper starts its native CLI.
+    // windowsHide on our own spawn only applies to the first process.
+    const resources = app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'resources');
+    const preload = join(resources, 'connector-cli', 'windows-hide.cjs').replace(/\\/g, '/');
+    const requirePreload = `--require="${preload}"`;
+    const nodeOptions = launcher.env.NODE_OPTIONS;
+    launcher.env.NODE_OPTIONS = [nodeOptions, requirePreload].filter(Boolean).join(' ');
+    launcher.env.npm_config_node_options = [launcher.env.npm_config_node_options ?? nodeOptions, requirePreload].filter(Boolean).join(' ');
+  }
+  return launcher;
+}
+
 const statusArgs: Record<LoginId, string[]> = {
   'connector-wecom': ['auth', 'show'],
   'connector-feishu': ['auth', 'status', '--verify', '--json'],
@@ -57,7 +72,7 @@ export async function cliAccountConnected(id: CliConnectorId): Promise<boolean> 
       const account = json(stdout);
       return account?.authenticated === true && account.has_valid_token === true;
     }
-    const launcher = resolveNodePackageCliCommand('npx', env);
+    const launcher = connectorNpx(env);
     const args = [...launcher.baseArgs, '--offline', '--no', providers[id].pkg, ...statusArgs[id]];
     const { stdout } = await exec(launcher.command, args, { ...options, env: launcher.env, shell: launcher.shell });
     return isAuthorized(id, stdout);
@@ -71,7 +86,7 @@ export async function cliAccountConnected(id: CliConnectorId): Promise<boolean> 
 export async function connectCliAccount(id: LoginId, signal: AbortSignal, onProgress: (stage: CliConnectStage) => void): Promise<void> {
   const env = await cliEnv();
   const { pkg, domains } = providers[id];
-  const launcher = resolveNodePackageCliCommand('npx', env);
+  const launcher = connectorNpx(env);
   let stage: CliConnectStage = CliConnectStage.Preparing;
   function advance(next: CliConnectStage) {
     if (signal.aborted || next <= stage) return;

@@ -240,6 +240,10 @@
     "electronLanguages": ["en-US", "zh-CN", "zh-TW"],
     "extraResources": [
       {
+        "from": "resources/connector-cli/windows-hide.cjs",
+        "to": "connector-cli/windows-hide.cjs"
+      },
+      {
         "from": "SKILLs",
         "to": "SKILLs",
         "filter": [
