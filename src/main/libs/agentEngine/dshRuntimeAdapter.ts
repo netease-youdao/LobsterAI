@@ -1258,6 +1258,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     await withLocalGoalCommand(sessionId, prompt, () => this.runTurn(sessionId, prompt, {
       isContinue: false,
       imSessionTitle: options.imSessionTitle,
+      imDeliveryInstruction: options.imDeliveryInstruction,
       retryContext: this.retryContext(options),
       remoteTurn: options.remoteTurn,
       localTurnEvidence: options.localTurnEvidence,
@@ -1290,6 +1291,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     await withLocalGoalCommand(sessionId, prompt, () => this.runTurn(sessionId, prompt, {
       isContinue: true,
       imSessionTitle: options.imSessionTitle,
+      imDeliveryInstruction: options.imDeliveryInstruction,
       retryContext: this.retryContext(options),
       remoteTurn: options.remoteTurn,
       localTurnEvidence: options.localTurnEvidence,
@@ -3197,6 +3199,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     params: {
       isContinue: boolean;
       imSessionTitle?: string;
+      imDeliveryInstruction?: string;
       remoteTurn?: CoworkStartOptions['remoteTurn'];
       localTurnEvidence?: CoworkStartOptions['localTurnEvidence'];
       retryContext?: Record<string, unknown>;
@@ -3581,6 +3584,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         customSystemPrompt: boundCustomSystemPrompt,
         ...(officeAgentPrompt ? { officeAgentPrompt } : {}),
         mediaTurnInstruction: params.mediaInstruction ?? '',
+        imDeliveryInstruction: params.imDeliveryInstruction ?? '',
         ...(session.executionMode ? { executionMode: session.executionMode } : {}),
         permissionPreset: effectivePermissionPreset,
         ...(!params.autoApprove && explicitPermissionPreset ? { permissionPresetExplicit: true } : {}),

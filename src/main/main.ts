@@ -165,6 +165,7 @@ import { CompanionAnalyticsSource } from '../shared/desktopCompanion/analytics';
 import { getCompanionTaskPreview } from '../shared/desktopCompanion/results';
 import { DialogIpc } from '../shared/dialog/constants';
 import {
+  DSH_CHANNELS_READY_EVENT,
   DSH_ECOSYSTEM_PARTITION,
   DSH_POPO_PAIRING_EVENT,
   DSH_PROFILE_DIR_NAME,
@@ -3173,6 +3174,15 @@ const resolveCoworkAgentEngine = (): CoworkAgentEngine => {
 };
 
 const remoteAccountTransition = new RemoteAccountTransition();
+function readConfiguredDshImInstances() {
+  const imConfig = getIMGatewayManager().getConfig() as unknown as Record<string, unknown>;
+  return buildDshImChannelInstances({
+    imConfig,
+    userDataDir: app.getPath('userData'),
+    getDefaultCwd: agentId => resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
+  }).filter(instance => canUseAutomationSource(getCoworkStore(), imAutomationSourceId(instance.platform, instance.instanceId)));
+}
+
 let remoteCredentialsAllowed = true;
 const hasActiveGatewayWorkloads = (): boolean => {
   if (dshBootstrap?.runtimeAdapter.isSessionActive && coworkEngineRouter) {
@@ -3453,12 +3463,7 @@ const syncOpenClawConfig = async (options: {
 
     let imInstances: ReturnType<typeof buildDshImChannelInstances> | undefined;
     try {
-      const imConfig = getIMGatewayManager().getConfig() as unknown as Record<string, unknown>;
-      imInstances = buildDshImChannelInstances({
-        imConfig,
-        userDataDir: app.getPath('userData'),
-        getDefaultCwd: agentId => resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
-      }).filter(instance => canUseAutomationSource(getCoworkStore(), imAutomationSourceId(instance.platform, instance.instanceId)));
+      imInstances = readConfiguredDshImInstances();
     } catch {
       // IM manager not initialized yet; skipped until ready.
     }
@@ -4142,6 +4147,9 @@ const getIMGatewayManager = () => {
     getDshBootstrap().hostManager.setChannelEventHandler(async (payload) => {
       if (isAuthGateBlocked()) {
         return { ok: false, blocked: true };
+      }
+      if (payload?.type === DSH_CHANNELS_READY_EVENT && remoteCredentialsAllowed) {
+        return { instances: readConfiguredDshImInstances() };
       }
       if (payload?.type === DSH_POPO_PAIRING_EVENT) {
         const { instanceId, senderId } = payload;
@@ -15990,7 +15998,8 @@ if (!gotTheLock) {
     };
     const showFallbackTimer = setTimeout(() => {
       if (isQuitting || !mainWindow || mainWindow.isDestroyed()) return;
-      if (mainWindow.isVisible() || hasCompletedInitialReady) return;
+      // Development navigation has bounded recovery and a local error page.
+      if (isDev || mainWindow.isVisible() || hasCompletedInitialReady) return;
       if (isAutoLaunched()) return;
       console.warn(
         `[Main] window not ready after ${SHOW_FALLBACK_DELAY_MS}ms, showing it before first paint`,

@@ -125,6 +125,7 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
       : p.selectedSkillIds === null
         ? { selectedSkillIds: [] }
         : {}),
+    ...(typeof p.imDeliveryInstruction === 'string' ? { imDeliveryInstruction: p.imDeliveryInstruction } : {}),
     ...customSystemPromptPatch,
     ...(typeof p.officeAgentPrompt === 'string' && p.officeAgentPrompt.trim().length > 0
       ? { officeAgentPrompt: p.officeAgentPrompt }

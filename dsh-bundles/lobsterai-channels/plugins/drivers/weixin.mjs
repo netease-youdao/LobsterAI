@@ -1,7 +1,7 @@
-import { createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { BaseChannelDriver, sleepAbortable } from './base-driver.mjs';
 import { downloadFileAttachment, fetchBinaryWithLimit } from './media-utils.mjs';
-import { DirectRecipientStore } from './direct-recipient-store.mjs';
+import { ChannelStateStore, DirectRecipientStore } from './direct-recipient-store.mjs';
 
 export const DEFAULT_WEIXIN_BASE_URL = 'https://ilinkai.weixin.qq.com';
 export const DEFAULT_WEIXIN_CDN_BASE_URL = 'https://novac2c.cdn.weixin.qq.com/c2c';
@@ -35,6 +35,8 @@ const MAX_CONSECUTIVE_FAILURES = 3;
 const RETRY_DELAY_MS = 2_000;
 const BACKOFF_DELAY_MS = 30_000;
 const MAX_CACHED_CONTEXT_TOKENS = 512;
+const MAX_CACHED_QUOTE_KEYS = 256;
+const MAX_QUOTE_RECORD_BYTES = 32 * 1024;
 
 const TRANSIENT_QR_POLL_HTTP_STATUSES = new Set([502, 503, 504, 524]);
 
@@ -74,11 +76,11 @@ function buildBaseInfo() {
 // iLink can send uint64 IDs as unquoted JSON numbers. Preserve the wire digits
 // before using them for deduplication or matching a later mobile quote.
 function parseUpdateId(key, value, context) {
-  if ((key === 'msg_id' || key === 'message_id') && typeof value === 'number') return context.source;
+  if ((key === 'msg_id' || key === 'message_id' || key === 'svr_id') && typeof value === 'number') return context.source;
   return value;
 }
 
-function fileReferenceKeys(account, peer, ids) {
+function messageReferenceKeys(account, peer, ids) {
   if (!account || !peer) return [];
   const keys = new Set();
   for (const id of ids) {
@@ -203,15 +205,6 @@ function detectImageMime(buf) {
   return { mimeType: 'image/jpeg', ext: 'jpg' };
 }
 
-function isMediaItemType(type) {
-  return (
-    type === MESSAGE_ITEM_TYPE.IMAGE ||
-    type === MESSAGE_ITEM_TYPE.VOICE ||
-    type === MESSAGE_ITEM_TYPE.FILE ||
-    type === MESSAGE_ITEM_TYPE.VIDEO
-  );
-}
-
 function hasDownloadableMedia(media) {
   return Boolean(
     (typeof media?.full_url === 'string' && media.full_url.trim()) ||
@@ -224,18 +217,7 @@ function extractInboundText(items) {
   for (const item of items) {
     if (item?.type === MESSAGE_ITEM_TYPE.TEXT && typeof item.text_item?.text === 'string') {
       const text = item.text_item.text.trim();
-      const ref = item.ref_msg;
-      if (!ref || (ref.message_item && isMediaItemType(ref.message_item.type))) {
-        return text;
-      }
-      const refParts = [];
-      if (typeof ref.title === 'string' && ref.title.trim()) refParts.push(ref.title.trim());
-      if (ref.message_item) {
-        const refBody = extractInboundText([ref.message_item]);
-        if (refBody) refParts.push(refBody);
-      }
-      if (refParts.length === 0) return text;
-      return `[引用: ${refParts.join(' | ')}]\n${text}`.trim();
+      if (text) return text;
     }
     if (item?.type === MESSAGE_ITEM_TYPE.VOICE && typeof item.voice_item?.text === 'string') {
       const voiceText = item.voice_item.text.trim();
@@ -245,12 +227,24 @@ function extractInboundText(items) {
   return '';
 }
 
+function withQuote(body, ref, quotedText) {
+  const parts = [typeof ref?.title === 'string' && ref.title.trim(), quotedText].filter(Boolean);
+  return parts.length ? `[引用: ${parts.join(' | ')}]\n${body}`.trim() : body;
+}
+
+function quoteContent(items) {
+  const text = extractInboundText(items);
+  const images = items.filter(item => item?.type === MESSAGE_ITEM_TYPE.IMAGE && hasDownloadableMedia(item.image_item?.media))
+    .map(item => ({ type: MESSAGE_ITEM_TYPE.IMAGE, image_item: item.image_item }));
+  return { text, images };
+}
+
 function parseSendReceipt(rawText) {
   const trimmed = String(rawText || '').trim();
   if (!trimmed) return;
   let parsed;
   try {
-    parsed = JSON.parse(trimmed);
+    parsed = JSON.parse(trimmed, parseUpdateId);
   } catch {
     throw new Error('WEIXIN_SEND_INVALID_RESPONSE');
   }
@@ -264,7 +258,7 @@ function parseSendReceipt(rawText) {
   }
   const ret = typeof parsed.ret === 'number' ? parsed.ret : 0;
   const errcode = typeof parsed.errcode === 'number' ? parsed.errcode : 0;
-  if (ret === 0 && errcode === 0) return;
+  if (ret === 0 && errcode === 0) return parsed.message_id;
   if (ret === SESSION_EXPIRED_ERRCODE || errcode === SESSION_EXPIRED_ERRCODE) {
     throw new Error(`WEIXIN_ACCOUNT_EXPIRED ret=${ret} errcode=${errcode}`);
   }
@@ -280,6 +274,7 @@ export class WeixinChannelDriver extends BaseChannelDriver {
     super({ ...options, platform: 'weixin' });
     this.cursor = '';
     const account = String(this.config.accountId || '').trim();
+    this.quoteStore = new ChannelStateStore('weixin-quotes', account, { limit: MAX_CACHED_QUOTE_KEYS });
     this.privateRecipients = new DirectRecipientStore('weixin', account, {
       legacyFile: account ? this.config.legacyContextFile : undefined,
       limit: MAX_CACHED_CONTEXT_TOKENS,
@@ -302,7 +297,35 @@ export class WeixinChannelDriver extends BaseChannelDriver {
     return String(this.config.accountId || '').trim() || this.instanceId;
   }
 
-  async extractInboundAttachments(items, msg, signal) {
+  rememberQuote(peer, id, items) {
+    const [key] = messageReferenceKeys(this.accountId, peer, [id]);
+    if (!key) return;
+    const content = quoteContent(items);
+    if (!content.text && !content.images.length) return;
+    const record = JSON.stringify(content);
+    if (Buffer.byteLength(record) <= MAX_QUOTE_RECORD_BYTES) this.quoteStore.remember(key, record);
+  }
+
+  resolveQuote(peer, ref) {
+    const inline = quoteContent(ref?.message_item ? [ref.message_item] : []);
+    const nested = ref?.message_item?.ref_msg;
+    if (nested) {
+      const parent = this.resolveQuote(peer, nested);
+      inline.text = withQuote(inline.text, nested, parent.text);
+    }
+    if (!ref || inline.text || inline.images.length) return inline;
+    for (const key of messageReferenceKeys(this.accountId, peer, [ref.svr_id, ref.message_item?.msg_id])) {
+      const record = this.quoteStore.entries.get(key);
+      if (!record) continue;
+      try {
+        const content = JSON.parse(record);
+        if (typeof content?.text === 'string' && Array.isArray(content.images)) return content;
+      } catch { /* Ignore a damaged cache entry. */ }
+    }
+    return inline;
+  }
+
+  async extractInboundAttachments(items, msg, signal, quotedImages) {
     const attachments = [];
     if (!Array.isArray(items) || items.length === 0) return attachments;
 
@@ -340,17 +363,8 @@ export class WeixinChannelDriver extends BaseChannelDriver {
     const directImageItems = items.filter(
       (item) => item?.type === MESSAGE_ITEM_TYPE.IMAGE && hasDownloadableMedia(item.image_item?.media),
     );
-    const imageItems =
-      directImageItems.length > 0
-        ? directImageItems
-        : items
-            .filter(
-              (item) =>
-                item?.type === MESSAGE_ITEM_TYPE.TEXT &&
-                item.ref_msg?.message_item?.type === MESSAGE_ITEM_TYPE.IMAGE &&
-                hasDownloadableMedia(item.ref_msg.message_item.image_item?.media),
-            )
-            .map((item) => item.ref_msg.message_item);
+    const referencedImages = quotedImages ?? items.flatMap(item => this.resolveQuote(msg?.from_user_id, item?.ref_msg).images);
+    const imageItems = [...directImageItems, ...referencedImages];
 
     for (let i = 0; i < imageItems.length; i += 1) {
       const img = imageItems[i]?.image_item;
@@ -389,7 +403,7 @@ export class WeixinChannelDriver extends BaseChannelDriver {
         return { ...downloaded, buffer: key ? decryptAesEcb(downloaded.buffer, parseAesKey(key)) : downloaded.buffer };
       });
       if (item.type === MESSAGE_ITEM_TYPE.FILE) {
-        const keys = fileReferenceKeys(this.accountId, msg?.from_user_id, [item.msg_id, msg?.message_id]);
+        const keys = messageReferenceKeys(this.accountId, msg?.from_user_id, [item.msg_id, msg?.message_id]);
         if (keys.length) attachment.weixinFileKeys = keys;
       }
       attachments.push(attachment);
@@ -523,13 +537,22 @@ export class WeixinChannelDriver extends BaseChannelDriver {
         const preparedEvents = await Promise.all(
           eligibleMsgs.map(async ({ msg, senderId }) => {
             const items = Array.isArray(msg?.item_list) ? msg.item_list : [];
-            const text = extractInboundText(items);
-            const attachments = await this.extractInboundAttachments(items, msg, signal);
-            const quoteIds = items.map(item => item?.ref_msg?.message_item)
-              .filter(ref => ref?.msg_id && (!ref.type ||
-                (ref.type === MESSAGE_ITEM_TYPE.FILE && !hasDownloadableMedia(ref.file_item?.media))))
-              .map(ref => ref.msg_id);
-            const quotedFileKeys = fileReferenceKeys(this.accountId, senderId, quoteIds);
+            const references = items.filter(item => item?.ref_msg).map(item => item.ref_msg);
+            const quotes = references.map(ref => this.resolveQuote(senderId, ref));
+            const text = references.reduceRight((body, ref, index) => withQuote(body, ref, quotes[index].text),
+              extractInboundText(items));
+            // Index originals before awaiting downloads, preserving wire order within a poll.
+            for (const item of items) {
+              if (item?.msg_id && item.msg_id !== msg.message_id) this.rememberQuote(senderId, item.msg_id, [item]);
+            }
+            this.rememberQuote(senderId, msg.message_id, items);
+            const attachments = await this.extractInboundAttachments(items, msg, signal, quotes.flatMap(quote => quote.images));
+            const quoteIds = references.flatMap(reference => {
+              const original = reference?.message_item;
+              if (original?.type && (original.type !== MESSAGE_ITEM_TYPE.FILE || hasDownloadableMedia(original.file_item?.media))) return [];
+              return [reference?.svr_id, original?.msg_id];
+            });
+            const quotedFileKeys = messageReferenceKeys(this.accountId, senderId, quoteIds);
             if (!text && attachments.length === 0) return null;
             return {
               platform: 'weixin',
@@ -570,7 +593,7 @@ export class WeixinChannelDriver extends BaseChannelDriver {
     }
   }
 
-  async sendMessage({ chatId, text, replyContext }) {
+  resolveRecipient(chatId, replyContext) {
     if (!this.token) {
       throw new Error('Weixin not configured: iLink token is required');
     }
@@ -587,6 +610,52 @@ export class WeixinChannelDriver extends BaseChannelDriver {
       if (matches.length === 1) targetUserId = matches[0];
     }
     const contextToken = replyToken || tokens.get(targetUserId) || '';
+    return { targetUserId, contextToken };
+  }
+
+  async sendMessage({ chatId, text, replyContext }) {
+    const target = this.resolveRecipient(chatId, replyContext);
+    return this.sendItem(target, { type: MESSAGE_ITEM_TYPE.TEXT, text_item: { text: String(text || '') } });
+  }
+
+  async sendFile({ chatId, file, replyContext }) {
+    const target = this.resolveRecipient(chatId, replyContext);
+    const bytes = Buffer.from(file.dataBase64, 'base64');
+    if (bytes.length > MAX_INBOUND_MEDIA_BYTES) throw new Error('Weixin file exceeds 15 MiB');
+    const isImage = /\.(png|jpe?g|gif|webp)$/i.test(file.name);
+    const key = randomBytes(16);
+    const cipher = createCipheriv('aes-128-ecb', key, null);
+    const encrypted = Buffer.concat([cipher.update(bytes), cipher.final()]);
+    const filekey = randomBytes(16).toString('hex');
+    const ticket = await fetch(`${this.baseUrl}/ilink/bot/getuploadurl`, {
+      method: 'POST', headers: buildPostHeaders(this.token), signal: AbortSignal.timeout(API_TIMEOUT_MS),
+      body: JSON.stringify({
+        filekey, media_type: isImage ? 1 : 3, to_user_id: target.targetUserId,
+        rawsize: bytes.length, rawfilemd5: createHash('md5').update(bytes).digest('hex'),
+        filesize: encrypted.length, no_need_thumb: true, aeskey: key.toString('hex'), base_info: buildBaseInfo(),
+      }),
+    });
+    if (!ticket.ok) throw new Error(`Weixin upload ticket failed (HTTP ${ticket.status})`);
+    const info = await ticket.json();
+    if (info.ret || info.errcode || (!info.upload_full_url && !info.upload_param)) {
+      throw new Error(`Weixin upload ticket unavailable (ret=${info.ret}, errcode=${info.errcode})`);
+    }
+    const url = info.upload_full_url ||
+      `${this.cdnBaseUrl}/upload?encrypted_query_param=${encodeURIComponent(info.upload_param)}&filekey=${filekey}`;
+    const upload = await fetch(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: encrypted,
+      signal: AbortSignal.timeout(CDN_DOWNLOAD_TIMEOUT_MS),
+    });
+    const param = upload.headers.get('x-encrypted-param');
+    if (!upload.ok || !param) throw new Error(`Weixin CDN upload failed (HTTP ${upload.status})`);
+    const media = { encrypt_query_param: param, aes_key: Buffer.from(key.toString('hex')).toString('base64'), encrypt_type: 1 };
+    const item = isImage
+      ? { type: MESSAGE_ITEM_TYPE.IMAGE, image_item: { media, mid_size: encrypted.length } }
+      : { type: MESSAGE_ITEM_TYPE.FILE, file_item: { media, file_name: file.name, len: String(bytes.length) } };
+    return this.sendItem(target, item);
+  }
+
+  async sendItem({ targetUserId, contextToken }, item) {
     const clientId = `lobsterai-weixin-${randomUUID()}`;
     const reqAbort = createRequestAbort(API_TIMEOUT_MS);
     try {
@@ -600,7 +669,7 @@ export class WeixinChannelDriver extends BaseChannelDriver {
             client_id: clientId,
             message_type: 2,
             message_state: 2,
-            item_list: [{ type: 1, text_item: { text: String(text || '') } }],
+            item_list: [item],
             ...(contextToken ? { context_token: contextToken } : {}),
           },
           base_info: buildBaseInfo(),
@@ -611,7 +680,8 @@ export class WeixinChannelDriver extends BaseChannelDriver {
       if (!res.ok) {
         throw new Error(`WEIXIN_SEND_HTTP_ERROR status=${res.status}`);
       }
-      parseSendReceipt(rawText);
+      const serverId = parseSendReceipt(rawText);
+      this.rememberQuote(targetUserId, serverId, [item]);
       return { delivered: true, messageId: clientId };
     } finally {
       reqAbort.cleanup();
