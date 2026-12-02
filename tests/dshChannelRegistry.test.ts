@@ -16,6 +16,56 @@ function makeFakeEntry(label: string) {
   };
 }
 
+test('a remounted channels service restores configured instances before handling requests', async () => {
+  const servicePath = '../dsh-bundles/lobsterai-channels/plugins/channels-service.mjs';
+  const { apply } = await import(servicePath);
+  const register = vi.fn();
+  const effect = vi.fn();
+  vi.stubEnv('LOBSTERAI_DSH_BRIDGE_URL', 'http://localhost');
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) =>
+    Response.json(JSON.parse(String(init.body)).type === 'channelsReady'
+      ? { instances: [{ platform: 'wecom', config: { webhookUrl: 'https://test.invalid/' } }] } : {})));
+  try {
+    for (let mount = 0; mount < 2; mount += 1) {
+      apply({ connection: { fetch: { register } }, effect });
+      const route = register.mock.lastCall?.[0];
+      const result = await route.fetch(new Request('http://localhost', { method: 'POST', body: JSON.stringify({ action: 'listStatus' }) }));
+      expect((await result.json()).result.statuses).toMatchObject([{ platform: 'wecom', state: 'connected' }]);
+      await effect.mock.lastCall?.[0]()();
+    }
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
+test('an explicit channel sync proceeds while the mount snapshot is pending and wins over stale settings', async () => {
+  const servicePath = '../dsh-bundles/lobsterai-channels/plugins/channels-service.mjs';
+  const { apply } = await import(servicePath);
+  const register = vi.fn();
+  const effect = vi.fn();
+  const snapshot = Promise.withResolvers<Response>();
+  vi.stubEnv('LOBSTERAI_DSH_BRIDGE_URL', 'http://localhost');
+  vi.stubGlobal('fetch', () => snapshot.promise);
+  try {
+    apply({ connection: { fetch: { register } }, effect });
+    const route = register.mock.calls[0][0];
+    const call = (action: string, payload?: unknown) => route.fetch(new Request('http://localhost', {
+      method: 'POST', body: JSON.stringify({ action, payload }),
+    }));
+    const sync = await call('syncInstances', { instances: [] });
+    expect((await sync.json()).ok).toBe(true);
+    snapshot.resolve(Response.json({ instances: [{ platform: 'wecom', config: { webhookUrl: 'https://test.invalid/' } }] }));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const status = await call('listStatus');
+    expect((await status.json()).result.statuses).toEqual([]);
+  } finally {
+    await effect.mock.lastCall?.[0]()();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
 test('logs one first-connect timeline per driver without account details', async () => {
   const { ChannelManager } = await import(REGISTRY_PATH);
   const info = vi.fn<(line: string) => void>();

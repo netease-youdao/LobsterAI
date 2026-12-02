@@ -9,13 +9,13 @@ function readEntries(file) {
     if (!values || typeof values !== 'object' || Array.isArray(values)) return [];
     return Object.entries(values).filter(([key, value]) => key && typeof value === 'string' && value);
   } catch (error) {
-    if (error.code !== 'ENOENT') console.warn('[Channels] Cannot read saved private recipients:', error.code ?? error.name);
+    if (error.code !== 'ENOENT') console.warn('[Channels] Cannot read saved channel state:', error.code ?? error.name);
     return [];
   }
 }
 
-/** Account-scoped routing data needed when a timer fires after the driver restarted. */
-export class DirectRecipientStore {
+/** Bounded, account-scoped string entries persisted across driver restarts. */
+export class ChannelStateStore {
   constructor(platform, accountKey, { legacyFile, limit = Infinity } = {}) {
     const home = process.env.DSH_HOME;
     const digest = createHash('sha256').update(accountKey).digest('hex');
@@ -42,8 +42,10 @@ export class DirectRecipientStore {
       fs.renameSync(temp, this.file);
       this.pendingWrite = false;
     } catch (error) {
-      console.warn('[Channels] Cannot persist private recipient:', error.code ?? error.name);
+      console.warn('[Channels] Cannot persist channel state:', error.code ?? error.name);
       try { fs.unlinkSync(temp); } catch { /* May not have been created. */ }
     }
   }
 }
+
+export { ChannelStateStore as DirectRecipientStore };

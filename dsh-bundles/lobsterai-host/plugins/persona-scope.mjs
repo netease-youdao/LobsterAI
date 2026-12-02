@@ -120,6 +120,17 @@ export function apply(ctx) {
     },
   });
 
+  ctx.systemPrompt.context({
+    name: 'lobsterai:im-delivery',
+    order: ctx.systemPrompt.getContextOrder('APPROVAL_POLICY') + 1,
+    required: true,
+    interpolate: false,
+    text: assembly => {
+      const sessionId = resolveSessionId(assembly?.scope) ?? resolveSessionId(assembly?.agent);
+      return state.sessionContexts.get(sessionId)?.imDeliveryInstruction || '';
+    },
+  });
+
   // 1c. Inject side-conversation soft-read-only guidance via KV-cache-safe
   // dynamic runtime context so the forked parent prefix stays byte-identical.
   ctx.systemPrompt.context({
