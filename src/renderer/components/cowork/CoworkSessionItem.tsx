@@ -1,5 +1,4 @@
 import { ExclamationTriangleIcon } from '@heroicons/react/24/outline';
-import { OwnershipTargetKind } from '@shared/ownership/constants';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { stripGoalCommandPrefixForDisplay } from '../../../common/sessionTitle';
@@ -13,8 +12,6 @@ import ListChecksIcon from '../icons/ListChecksIcon';
 import PencilSquareIcon from '../icons/PencilSquareIcon';
 import PushPinIcon from '../icons/PushPinIcon';
 import TrashIcon from '../icons/TrashIcon';
-import { useOwnershipHover } from '../ownership/OwnershipHoverCard';
-import OwnershipMenuItems from '../ownership/OwnershipMenuItems';
 import {
   getIMSessionDisplayTitle,
   getIMSessionPlatformIconClassName,
@@ -119,7 +116,6 @@ const CoworkSessionItem: React.FC<CoworkSessionItemProps> = ({
   const actionButtonRef = useRef<HTMLButtonElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
   const ignoreNextBlurRef = useRef(false);
-  const ownershipHover = useOwnershipHover({ kind: OwnershipTargetKind.Task, id: session.id }, isBatchMode || isRenaming || menuPosition !== null);
 
   useEffect(() => {
     if (!isRenaming) {
@@ -299,7 +295,6 @@ const CoworkSessionItem: React.FC<CoworkSessionItemProps> = ({
 
   return (
     <div
-      {...ownershipHover.handlers}
       onClick={() => {
         if (isRenaming) return;
         closeMenu();
@@ -441,7 +436,6 @@ const CoworkSessionItem: React.FC<CoworkSessionItemProps> = ({
           style={{ top: menuPosition.y, right: menuPosition.right }}
           role="menu"
         >
-          <OwnershipMenuItems target={{ kind: OwnershipTargetKind.Task, id: session.id }} onAction={closeMenu} className="w-full flex items-center gap-2 whitespace-nowrap px-3 py-2 text-left text-sm text-foreground transition-colors hover:bg-surface-raised" />
           {menuItems.map((item) => (
             <React.Fragment key={item.key}>
               {item.key === 'delete' && <div role="separator" className="my-1 border-t border-border" />}
@@ -466,7 +460,6 @@ const CoworkSessionItem: React.FC<CoworkSessionItemProps> = ({
         </div>
       )}
 
-      {ownershipHover.card}
       {/* Delete Confirmation Modal */}
       {showConfirmDelete && (
         <Modal onClose={handleCancelDelete} className="w-full max-w-sm mx-4 bg-surface rounded-2xl shadow-xl overflow-hidden">

@@ -1,5 +1,5 @@
 import { ArchiveBoxIcon, ArrowPathIcon, ArrowPathRoundedSquareIcon, ChatBubbleLeftIcon, CheckCircleIcon, CpuChipIcon, CubeIcon, EnvelopeIcon, ExclamationTriangleIcon, GlobeAltIcon, InformationCircleIcon, MagnifyingGlassIcon, QuestionMarkCircleIcon, ShieldCheckIcon, SignalIcon, SunIcon, TrashIcon, WrenchScrewdriverIcon, XMarkIcon } from '@heroicons/react/24/outline';
-import React, { useCallback,useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { OpenSettingsTab } from '../../shared/app/constants';
@@ -44,6 +44,7 @@ import { LogReporterAction, reportYdAnalyzer } from '../services/logReporter';
 import { resolveOpenClawRepairError, resolveOpenClawRepairHistoryWarning } from '../services/openclawRepair';
 import { clearPendingPublishingConversionAttribution } from '../services/publishingConversionAttribution';
 import { clearPublishingSubscriptionRecoveryAnalytics } from '../services/publishingSubscriptionRecovery';
+import { remoteSettingsService } from '../services/remoteSettings';
 import { formatShortcutForDisplay, getShortcutConflictSignature, isTextEditingSafeShortcut, matchesShortcut } from '../services/shortcuts';
 import {
   type ThemeDefaultChangedDetail,
@@ -83,6 +84,7 @@ import {
   AboutOpenSourceStarPrompt,
 } from './settings/AboutOpenSource';
 import BrowserWebAccessSettings from './settings/BrowserWebAccessSettings';
+import { hasCloudSyncAttention } from './settings/CloudSyncSettingsCard';
 import DataMigrationDialogs from './settings/DataMigrationDialogs';
 import DataMigrationRestoreReportCard from './settings/DataMigrationRestoreReportCard';
 import DataPrivacySettingsSection from './settings/DataPrivacySettingsSection';
@@ -1119,6 +1121,14 @@ const Settings: React.FC<SettingsProps> = ({
   enterpriseConfig,
 }) => {
   const dispatch = useDispatch();
+  const remoteSyncSnapshot = useSyncExternalStore(
+    remoteSettingsService.subscribe,
+    remoteSettingsService.getSnapshot,
+    remoteSettingsService.getSnapshot,
+  );
+  const showCloudSync = enterpriseConfig?.ui?.['settings.cloudSync'] !== 'hide';
+  const hasDataPrivacySyncAttention = showCloudSync
+    && hasCloudSyncAttention(remoteSyncSnapshot.state, remoteSyncSnapshot.error);
   const {
     activeSkin,
     isAppearanceChanging,
@@ -4541,7 +4551,7 @@ const Settings: React.FC<SettingsProps> = ({
       case SettingsTabId.DataPrivacy:
         return (
           <DataPrivacySettingsSection
-            showCloudSync={enterpriseConfig?.ui?.['settings.cloudSync'] !== 'hide'}
+            showCloudSync={showCloudSync}
             onLogin={onShowLogin}
             loginAllowed={enterpriseConfig?.ui?.login !== 'hide'}
             tempStorageUsageBytes={tempStorageUsageBytes}
@@ -5299,7 +5309,15 @@ const Settings: React.FC<SettingsProps> = ({
                 }`}
               >
                 <span className="shrink-0">{tab.icon}</span>
-                <span className="min-w-0 truncate">{tab.label}</span>
+                <span className="min-w-0 flex-1 truncate">{tab.label}</span>
+                {tab.key === SettingsTabId.DataPrivacy && hasDataPrivacySyncAttention && (
+                  <span
+                    className="h-2 w-2 shrink-0 rounded-full bg-amber-500"
+                    role="status"
+                    aria-label={i18nService.t('cloudSyncTabAttention')}
+                    title={i18nService.t('cloudSyncTabAttention')}
+                  />
+                )}
               </button>
             ))}
           </nav>

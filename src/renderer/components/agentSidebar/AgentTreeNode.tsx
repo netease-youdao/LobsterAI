@@ -1,5 +1,4 @@
 import { ChevronRightIcon } from '@heroicons/react/24/outline';
-import { OwnershipTargetKind } from '@shared/ownership/constants';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
@@ -14,8 +13,6 @@ import EditIcon from '../icons/EditIcon';
 import EllipsisHorizontalIcon from '../icons/EllipsisHorizontalIcon';
 import PushPinIcon from '../icons/PushPinIcon';
 import TrashIcon from '../icons/TrashIcon';
-import { useOwnershipHover } from '../ownership/OwnershipHoverCard';
-import OwnershipMenuItems from '../ownership/OwnershipMenuItems';
 import AgentTaskRow from './AgentTaskRow';
 import { createSessionBatchKey } from './batchSelection';
 import ExpandAgentTasksRow from './ExpandAgentTasksRow';
@@ -123,7 +120,6 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const previousExpandedRef = useRef(agent.isExpanded);
   const isMenuOpen = menuPosition !== null;
-  const ownershipHover = useOwnershipHover({ kind: OwnershipTargetKind.Agent, id: agent.id }, isMenuOpen || showConfirmDelete || isBatchMode);
   const isMainAgent = isDefaultAgentId(agent.id);
   const isBatchAgent = isBatchMode && batchAgentId === agent.id;
   const isOutsideBatchAgent = isBatchMode && batchAgentId !== null && batchAgentId !== agent.id;
@@ -307,7 +303,6 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
       style={{ top: menuPosition.top, right: menuPosition.right }}
       role="menu"
     >
-      <OwnershipMenuItems target={{ kind: OwnershipTargetKind.Agent, id: agent.id }} onAction={closeMenu} className={menuItemClassName} />
       <button
         type="button"
         onClick={handleEditAgent}
@@ -353,12 +348,10 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
 
   return (
     <div className="group/agent-section space-y-0.5">
-      {ownershipHover.card}
       <div className="group/agent-header sticky top-9 z-20 -mx-2.5 flex min-h-[34px] bg-[var(--lobster-sidebar-bg)] px-2.5">
         <div className="relative flex flex-1 min-w-0 items-center gap-1 rounded-[10px] pr-14 transition-colors group-hover/agent-header:bg-[var(--lobster-sidebar-item-hover)]">
           <button
             type="button"
-            {...ownershipHover.handlers}
             ref={rowButton}
             onClick={handleAgentClick}
             className={`flex min-h-[34px] py-1 min-w-0 items-center gap-2.5 rounded-[10px] pl-2.5 text-left text-[length:var(--lobster-text-sidebarCompact)] transition-colors ${

@@ -26,6 +26,7 @@ export function registerRemoteHandlers(deps: {
   disable(): Promise<void>;
   controller(): RemoteSettingsController | null;
   bridge(retry?: boolean): RemoteBridge;
+  hasBridge?(): boolean;
   retryAccount(): Promise<void>;
 }): void {
   const { owner: getCurrentRemoteOwner, epoch: getRemoteAccountEpoch, state: readRemoteState, bridge: initializeRemoteBridge } = deps;
@@ -42,7 +43,20 @@ export function registerRemoteHandlers(deps: {
   });
   const connectionAccount = { getAccountEpoch: getRemoteAccountEpoch, getOwner: getCurrentRemoteOwner };
   handle(RemoteIpc.Connections, (_event, input: RemoteConnectionsRequest) => withRemoteConnectionAccount(input, connectionAccount,
-    () => remotePerformance.async(RemotePerformanceStage.RemoteConnections, () => initializeRemoteBridge().queryConnections())));
+    () => {
+      const currentState = readRemoteState();
+      if (!(currentState.cloudSyncEnabled ?? currentState.enabled) && !deps.hasBridge?.()) {
+        return Promise.resolve({
+          supported: false,
+          observedAt: new Date().toISOString(),
+          presenceAvailable: false,
+          quota: { maxOnlineDesktops: 0, onlineSlotsUsed: null, scope: '' },
+          currentDevice: null,
+          connections: [],
+        });
+      }
+      return remotePerformance.async(RemotePerformanceStage.RemoteConnections, () => initializeRemoteBridge().queryConnections());
+    }));
   handle(RemoteIpc.RemoveConnection, (_event, input: RemoteConnectionRemoveRequest) => withRemoteConnectionAccount(input, connectionAccount,
     () => remotePerformance.async(RemotePerformanceStage.RemoteConnections, () => initializeRemoteBridge().removeConnection(input))));
   handle(RemoteIpc.ResumeConnection, (_event, input: RemoteConnectionResumeRequest) => withRemoteConnectionAccount(input, connectionAccount,

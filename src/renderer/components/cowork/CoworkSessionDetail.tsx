@@ -182,7 +182,6 @@ import SideChatIcon from '../icons/SideChatIcon';
 import SubagentIcon from '../icons/SubagentIcon';
 import MarkdownContent from '../MarkdownContent';
 import { MarkdownLinkOpenerContext } from '../markdownLinkOpener';
-import OwnershipTaskSyncButton from '../ownership/OwnershipTaskSyncButton';
 import { type ToastEventDetail } from '../Toast';
 import Tooltip, {
   TOOLTIP_DARK_BUBBLE_CLASS_NAME,
@@ -7244,7 +7243,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
               </>
             );
           })()}
-          <OwnershipTaskSyncButton sessionId={currentSession.id} />
           {isConversationSearchOpen && (
             <div className="non-draggable absolute right-2 top-0 z-40 flex h-full items-start">
               <CoworkConversationSearch

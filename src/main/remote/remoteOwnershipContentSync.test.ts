@@ -376,4 +376,21 @@ describe('unverified linked task source', () => {
     f.core.prepare("UPDATE remote_sync SET device_id='',sync_environment=NULL WHERE local_id='task-99'").run();
     expect(f.read().contentSync).toEqual({ state: State.Waiting, reason: Reason.Connection, retryable: false });
   });
+
+  it('reports local-only owned tasks without a remote_sync row as Local even when deviceId is empty or sync is off', () => {
+    const f = fixture();
+    f.store.transaction(() => {
+      f.core.prepare('INSERT INTO cowork_sessions VALUES(?,?,1,1,?)').run('local-only-task', 'Local Only', 'idle');
+      f.store.assignNew('local-only-task', f.input.owner, 'local_create', undefined, null, false);
+    });
+    expect(f.store.sync('local-only-task')).toBeNull();
+
+    f.input.contentTaskId = 'local-only-task';
+    f.input.deviceId = '';
+    f.store.put('settings', { enabled: false });
+    expect(f.read()).toMatchObject({
+      syncState: OwnershipSyncState.Local,
+      contentSync: { state: State.Local, retryable: false },
+    });
+  });
 });

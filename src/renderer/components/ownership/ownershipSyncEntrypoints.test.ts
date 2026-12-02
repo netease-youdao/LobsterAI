@@ -8,7 +8,7 @@ import type { OwnershipPanelState } from '../../services/ownership';
 
 const harness = vi.hoisted(() => ({
   detail: null as OwnershipDetail | null, panel: null as OwnershipPanelState | null,
-  open: vi.fn(), retry: vi.fn(), close: vi.fn(), openBatch: vi.fn(),
+  open: vi.fn(), retry: vi.fn(), close: vi.fn(),
   buttons: [] as React.ButtonHTMLAttributes<HTMLButtonElement>[],
   states: [] as unknown[], stateIndex: 0, sequence: 0,
 }));
@@ -28,11 +28,6 @@ vi.mock('../../services/ownership', () => ({
   ownershipService: { subscribe: () => () => undefined, getSnapshot: () => harness.panel,
     getSequence: () => harness.sequence, start: () => () => undefined, open: harness.open, retrySync: harness.retry, close: harness.close },
 }));
-vi.mock('../../services/ownershipBatch', () => ({
-  LegacyBatchModalMode: { EnableCloudSync: 'enable_cloud_sync', AutoPrompt: 'auto_prompt', Manual: 'manual' },
-  ownershipBatchService: { openBatch: harness.openBatch },
-}));
-vi.mock('./useOwnershipDetail', () => ({ useOwnershipDetail: () => harness.detail }));
 vi.mock('../common/Modal', () => ({ default: ({ children }: { children: React.ReactNode }) => children }));
 vi.mock('react/jsx-dev-runtime', async importOriginal => {
   const original = await importOriginal<typeof import('react/jsx-dev-runtime')>();
@@ -46,8 +41,6 @@ vi.mock('react/jsx-dev-runtime', async importOriginal => {
 
 import { i18nService } from '../../services/i18n';
 import OwnershipHost from './OwnershipHost';
-import OwnershipMenuItems from './OwnershipMenuItems';
-import OwnershipTaskSyncButton from './OwnershipTaskSyncButton';
 
 const target = { kind: OwnershipTargetKind.Task, id: 'task-a' };
 const detail: OwnershipDetail = { ...target, title: 'Local task',
@@ -73,67 +66,6 @@ beforeEach(() => {
   vi.clearAllMocks(); harness.states = []; harness.sequence = 0;
   harness.close.mockImplementation(() => { harness.sequence++; harness.panel = null; });
   setDetail(detail);
-});
-
-describe('task sync entry points', () => {
-  test.each([OwnershipContentSyncReason.Content, OwnershipContentSyncReason.History])('opens task detail for %s failures without retrying', reason => {
-    harness.detail = { ...detail, contentSync: { ...detail.contentSync!, reason } };
-    const html = render(React.createElement(OwnershipTaskSyncButton, { sessionId: target.id }));
-    expect(html).toContain(i18nService.t('ownershipContentSyncEntryFailed'));
-    click(button('ownershipContentSyncEntryFailed'));
-    expect(harness.open).toHaveBeenCalledExactlyOnceWith(target);
-    expect(harness.retry).not.toHaveBeenCalled();
-  });
-  test('shows a neutral partial-content entry', () => {
-    harness.detail = { ...detail, contentSync: { state: OwnershipContentSyncState.Partial, retryable: false } };
-    const html = render(React.createElement(OwnershipTaskSyncButton, { sessionId: target.id }));
-    expect(html).toContain(i18nService.t('ownershipContentSyncEntryPartial'));
-    expect(html).not.toContain('text-amber');
-    click(button('ownershipContentSyncEntryPartial'));
-    expect(harness.open).toHaveBeenCalledExactlyOnceWith(target);
-  });
-  test.each([undefined, OwnershipContentSyncState.Unknown, OwnershipContentSyncState.Waiting,
-    OwnershipContentSyncState.Pending, OwnershipContentSyncState.Synced, OwnershipContentSyncState.Local])('leaves no header placeholder for %s', state => {
-    harness.detail = { ...detail, contentSync: state ? { state, retryable: false } : undefined };
-    expect(render(React.createElement(OwnershipTaskSyncButton, { sessionId: target.id }))).toBe('');
-  });
-  test.each([undefined, OwnershipContentSyncReason.Connection, OwnershipContentSyncReason.Unavailable])('does not present an unclassified %s failure as a content fault', reason => {
-    harness.detail = { ...detail, contentSync: { state: OwnershipContentSyncState.Failed, retryable: true, reason } };
-    expect(render(React.createElement(OwnershipTaskSyncButton, { sessionId: target.id }))).toBe('');
-  });
-  test('adds an accessible task details menu item even without a snapshot', () => {
-    harness.detail = null;
-    const closeMenu = vi.fn();
-    render(React.createElement(OwnershipMenuItems, { target, onAction: closeMenu, className: '' }));
-    expect(button('ownershipDetails')?.role).toBe('menuitem');
-    click(button('ownershipDetails'));
-    expect(closeMenu).toHaveBeenCalledOnce();
-    expect(harness.open).toHaveBeenCalledExactlyOnceWith(target, 'detail');
-    expect(button('ownershipRetrySync')).toBeUndefined();
-  });
-  test('adds a batch history sync menu item on the default main agent when unassociated tasks exist', () => {
-    const mainAgentTarget = { kind: OwnershipTargetKind.Agent, id: 'main' };
-    harness.detail = {
-      ...detail,
-      kind: OwnershipTargetKind.Agent,
-      id: 'main',
-      ownership: { kind: 'default', label: 'Default', scopeLabel: '' },
-      canAssociate: false,
-      unassociatedTaskCount: 7,
-    };
-    const closeMenu = vi.fn();
-    render(React.createElement(OwnershipMenuItems, { target: mainAgentTarget, onAction: closeMenu, className: '' }));
-    const label = i18nService.t('ownershipSyncAgentHistoryTasks').replace('{count}', '7');
-    const syncButton = harness.buttons.find(item => text(item.children) === label);
-    expect(syncButton?.role).toBe('menuitem');
-    click(syncButton);
-    expect(closeMenu).toHaveBeenCalledOnce();
-    expect(harness.openBatch).toHaveBeenCalledWith({
-      mode: 'manual',
-      scope: 'agent_tasks',
-      agentId: 'main',
-    });
-  });
 });
 
 describe('publication destination entry', () => {
@@ -198,8 +130,6 @@ describe('task sync detail actions', () => {
     if (scenario === 'unclassified') next.contentSync.reason = undefined;
     setDetail(next);
     render(React.createElement(OwnershipHost));
-    expect(button('ownershipRetrySync')).toBeUndefined();
-    render(React.createElement(OwnershipMenuItems, { target, onAction: vi.fn(), className: '' }));
     expect(button('ownershipRetrySync')).toBeUndefined();
   });
   test('disables duplicate retry while allowing the detail to close', () => {
