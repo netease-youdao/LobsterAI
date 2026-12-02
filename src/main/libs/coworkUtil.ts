@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync 
 import { delimiter, dirname, join } from 'path';
 
 import { COWORK_TEMP_DIR_NAME } from '../../shared/cowork/constants';
+import { cliMarketplaceProviders, windowsConnectorPreloadPath } from '../mcp/cliMarketplaceProviders';
 import { coworkLog } from './coworkLogger';
 import { appendPythonRuntimeToEnv } from './pythonRuntime';
 import { isSystemProxyEnabled, resolveSystemProxyUrlForTargets } from './systemProxy';
@@ -595,29 +596,42 @@ export function ensureElectronNodeShim(electronPath: string, npmBinDir?: string)
       coworkLog('INFO', 'resolveNodeShim', `npmBinDir exists: true, npx-cli.js exists: ${existsSync(npxCliJs)}, npm-cli.js exists: ${existsSync(npmCliJs)}`);
 
       if (existsSync(npxCliJs)) {
+        // PowerShell/cmd and Git Bash use the same dispatcher on Windows.
+        // Keep paths in UTF-8 JavaScript, outside cmd.exe's active code page.
+        const windows = process.platform === 'win32';
+        if (windows) {
+          const packages = Object.values(cliMarketplaceProviders).map(provider => provider.pkg);
+          writeFileSync(join(shimDir, 'npx.cjs'), [
+            `const packages = ${JSON.stringify(packages)};`,
+            "const firstOperand = process.argv.slice(2).find(arg => !arg.startsWith('-'));",
+            `if (packages.includes(firstOperand)) require(${JSON.stringify(windowsConnectorPreloadPath())});`,
+            `process.argv[1] = ${JSON.stringify(npxCliJs)};`,
+            'require(process.argv[1]);',
+            '',
+          ].join('\n'), 'utf8');
+        }
+
         // npx bash shim
         const npxSh = join(shimDir, 'npx');
         const npxShContent = [
           '#!/usr/bin/env bash',
           'SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"',
-          `exec "$SCRIPT_DIR/node" "${npxCliJsPosix}" "$@"`,
+          windows ? 'exec "$SCRIPT_DIR/node" "$SCRIPT_DIR/npx.cjs" "$@"' : `exec "$SCRIPT_DIR/node" "${npxCliJsPosix}" "$@"`,
           '',
         ].join('\n');
         writeFileSync(npxSh, npxShContent, 'utf8');
         try { chmodSync(npxSh, 0o755); } catch { /* ignore */ }
         coworkLog('INFO', 'resolveNodeShim', `Created npx bash shim: ${npxSh} -> ${npxCliJsPosix}`);
 
-        // npx.cmd for Windows — uses %LOBSTERAI_NPM_BIN_DIR% env var to avoid
-        // hardcoding paths that may contain non-ASCII chars (breaks GBK cmd.exe).
-        if (process.platform === 'win32') {
+        if (windows) {
           const npxCmd = join(shimDir, 'npx.cmd');
           const npxCmdContent = [
             '@echo off',
-            '"%~dp0node.cmd" "%LOBSTERAI_NPM_BIN_DIR%\\npx-cli.js" %*',
+            '"%~dp0node.cmd" "%~dp0npx.cjs" %*',
             '',
           ].join('\r\n');
           writeFileSync(npxCmd, npxCmdContent, 'utf8');
-          coworkLog('INFO', 'resolveNodeShim', `Created npx.cmd shim: ${npxCmd} (using env var LOBSTERAI_NPM_BIN_DIR)`);
+          coworkLog('INFO', 'resolveNodeShim', `Created npx.cmd shim: ${npxCmd}`);
         }
       } else {
         coworkLog('WARN', 'resolveNodeShim', `npx-cli.js not found at: ${npxCliJs}`);

@@ -84,6 +84,12 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
   {
+    patch: '12-win32-job-no-console.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-win32-process/lib/index.js',
+    expect: '1028 | 0x08000000, environment',
+    occurrences: 1,
+  },
+  {
     patch: '11-bind-pwsh-approval.cjs',
     file: 'node_modules/@deepseek-ai/dsh-tool-pwsh/lib/index.js',
     expect: 'lobsterai.pwshApproval.v1',
