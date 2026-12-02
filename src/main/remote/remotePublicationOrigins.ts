@@ -208,10 +208,17 @@ export class RemotePublicationOrigins {
     for (const table of ['remote_sync_target_archives', 'remote_sync_admission_evidence']) if (exists(this.db, table))
       this.db.exec(`CREATE INDEX IF NOT EXISTS idx_${table}_publication_origin ON ${table}(CASE WHEN json_valid(row_json) THEN json_extract(row_json,'$.local_id') END) WHERE table_name='remote_sync'`);
     const damagedArchive = this.damagedArchive(owner);
-    for (const row of this.db.prepare('SELECT session_id FROM cowork_session_ownership o WHERE owner_user_id=? AND owner_scope_key=? AND ownership_status=\'confirmed\' AND NOT EXISTS(SELECT 1 FROM remote_publication_origins p WHERE p.kind=\'session\' AND p.local_id=o.session_id)')
+    const hasSyncTable = exists(this.db, 'remote_sync');
+    const syncedSessionClause = hasSyncTable
+      ? 'AND EXISTS(SELECT 1 FROM remote_sync rs WHERE rs.local_id=o.session_id)'
+      : '';
+    for (const row of this.db.prepare(`SELECT session_id FROM cowork_session_ownership o WHERE owner_user_id=? AND owner_scope_key=? AND ownership_status='confirmed' ${syncedSessionClause} AND NOT EXISTS(SELECT 1 FROM remote_publication_origins p WHERE p.kind='session' AND p.local_id=o.session_id)`)
       .all(owner.userId, owner.scopeKey) as Array<{ session_id: string }>) this.inferSession(row.session_id, damagedArchive);
     if (!exists(this.db, 'agent_ownership')) return;
-    const agents = this.db.prepare("SELECT agent_id FROM agent_ownership a WHERE owner_kind='owned' AND owner_user_id=? AND owner_scope_key=? AND (NOT EXISTS(SELECT 1 FROM remote_publication_origins p WHERE p.kind='agent' AND p.local_id=a.agent_id) OR EXISTS(SELECT 1 FROM remote_publication_origins p WHERE p.kind='agent' AND p.local_id=a.agent_id AND p.route IS NULL AND p.data_space_id IS NULL AND p.owner_user_id=a.owner_user_id AND p.owner_scope_key=a.owner_scope_key))")
+    const hasAgentCloudSync = (this.db.prepare('PRAGMA table_info(agent_ownership)').all() as Array<{ name: string }>)
+      .some(column => column.name === 'cloud_sync_enabled');
+    const syncedAgentClause = hasAgentCloudSync ? 'AND a.cloud_sync_enabled!=0' : '';
+    const agents = this.db.prepare(`SELECT agent_id FROM agent_ownership a WHERE owner_kind='owned' ${syncedAgentClause} AND owner_user_id=? AND owner_scope_key=? AND (NOT EXISTS(SELECT 1 FROM remote_publication_origins p WHERE p.kind='agent' AND p.local_id=a.agent_id) OR EXISTS(SELECT 1 FROM remote_publication_origins p WHERE p.kind='agent' AND p.local_id=a.agent_id AND p.route IS NULL AND p.data_space_id IS NULL AND p.owner_user_id=a.owner_user_id AND p.owner_scope_key=a.owner_scope_key))`)
       .all(owner.userId, owner.scopeKey) as Array<{ agent_id: string }>;
     if (!agents.length) return;
     const agentSpaces = new Map<string, Set<string>>();

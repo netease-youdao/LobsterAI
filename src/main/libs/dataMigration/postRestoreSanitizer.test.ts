@@ -10,6 +10,10 @@ import {
   MIGRATION_V2_EXPERIMENTAL_DSH_CLEANUP_KV_KEY,
 } from '../../../shared/migration/constants';
 import {
+  CloudSyncDefaultPolicy,
+  CloudSyncDefaultPolicyStoreKey,
+} from '../../../shared/remote/constants';
+import {
   detectMissingThirdPartyDshPluginsSync,
   type PostRestoreSafeStoragePort,
   sanitizeRestoredStateSync,
@@ -350,6 +354,54 @@ describe('postRestoreSanitizer', () => {
       });
     } finally {
       checkDb.close();
+    }
+  });
+
+  test('backfills legacy_default_off cloud_sync_default_policy when missing on restore and preserves explicit value', () => {
+    const dir = makeTempDir();
+    const dbPathMissing = path.join(dir, 'missing', 'lobsterai.sqlite');
+    const dbMissing = createTestDb(dbPathMissing);
+    dbMissing.close();
+
+    sanitizeRestoredStateSync({
+      dbPath: dbPathMissing,
+      userDataPath: path.join(dir, 'missing'),
+      sourceUserDataPath: path.join(dir, 'missing'),
+      sourcePlatform: process.platform,
+    });
+
+    const checkMissing = new Database(dbPathMissing, { readonly: true });
+    try {
+      const row = checkMissing
+        .prepare('SELECT value FROM kv WHERE key = ?')
+        .get(CloudSyncDefaultPolicyStoreKey.Policy) as { value: string } | undefined;
+      expect(row ? JSON.parse(row.value) : null).toBe(CloudSyncDefaultPolicy.LegacyDefaultOff);
+    } finally {
+      checkMissing.close();
+    }
+
+    const dbPathExplicit = path.join(dir, 'explicit', 'lobsterai.sqlite');
+    const dbExplicit = createTestDb(dbPathExplicit);
+    dbExplicit
+      .prepare('INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?)')
+      .run(CloudSyncDefaultPolicyStoreKey.Policy, JSON.stringify(CloudSyncDefaultPolicy.FreshDefaultOn), Date.now());
+    dbExplicit.close();
+
+    sanitizeRestoredStateSync({
+      dbPath: dbPathExplicit,
+      userDataPath: path.join(dir, 'explicit'),
+      sourceUserDataPath: path.join(dir, 'explicit'),
+      sourcePlatform: process.platform,
+    });
+
+    const checkExplicit = new Database(dbPathExplicit, { readonly: true });
+    try {
+      const row = checkExplicit
+        .prepare('SELECT value FROM kv WHERE key = ?')
+        .get(CloudSyncDefaultPolicyStoreKey.Policy) as { value: string } | undefined;
+      expect(row ? JSON.parse(row.value) : null).toBe(CloudSyncDefaultPolicy.FreshDefaultOn);
+    } finally {
+      checkExplicit.close();
     }
   });
 });

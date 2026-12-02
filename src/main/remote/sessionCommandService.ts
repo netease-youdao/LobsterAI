@@ -498,7 +498,7 @@ export class SessionCommandService {
     const identity = this.store.agentOwnership.get(agentId);
     if (!identity || identity.deletedAt !== null) throw remoteAgentFailure('DELETED');
     try { this.store.assertAgentAccess(agentId, owner); } catch { throw remoteAgentFailure('NOT_SELECTABLE'); }
-    if (selectable && identity.ownerKind === AgentOwnerKind.Anonymous) throw remoteAgentFailure('NOT_SELECTABLE');
+    if (selectable && (identity.ownerKind === AgentOwnerKind.Anonymous || identity.cloudSyncEnabled === false)) throw remoteAgentFailure('NOT_SELECTABLE');
     if (!this.store.getAgent(agentId)?.enabled) throw remoteAgentFailure('DISABLED');
     if (expectedVersion !== undefined && identity.version !== expectedVersion) throw new RemoteAgentError(47029, 'AGENT_VERSION_CONFLICT', 'VERSION_CHANGED');
   }
@@ -542,7 +542,7 @@ export class SessionCommandService {
       const agentId = explicit ? payload.agentId : AgentId.Main;
       this.validateAgent(agentId, owner, explicit && !preparedInput ? payload.expectedAgentVersion : undefined, explicit);
       const config = this.store.getConfig();
-      const session = this.store.createSession((payload.text.trim() || payload.attachments?.[0]?.fileName || t('coworkDefaultSessionTitle')).slice(0, 100), workspace, config.systemPrompt, 'local', [], agentId, preparedInput?.runtimeRef || '', { owner, ownershipSource: 'remote_command', ...(preparedInput ? { thinkingLevel: parseModelThinkingLevel(preparedThinkingLevel(preparedInput)) || '' } : {}) });
+      const session = this.store.createSession((payload.text.trim() || payload.attachments?.[0]?.fileName || t('coworkDefaultSessionTitle')).slice(0, 100), workspace, config.systemPrompt, 'local', [], agentId, preparedInput?.runtimeRef || '', { owner, syncEnabled: true, ownershipSource: 'remote_command', ...(preparedInput ? { thinkingLevel: parseModelThinkingLevel(preparedThinkingLevel(preparedInput)) || '' } : {}) });
       localId = session.id;
       this.store.remote.put(`agentExecution:${command.commandId}`, { agentId, version: explicit ? payload.expectedAgentVersion : null,
         workspaceId: payload.workspaceId || null, cwd: resolve(workspace) });

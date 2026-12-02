@@ -10,7 +10,7 @@ import {
 } from '@shared/remote/constants';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 const harness = vi.hoisted(() => ({
   remoteSnapshot: {
@@ -102,6 +102,7 @@ vi.mock('react/jsx-dev-runtime', async importOriginal => {
 
 import { i18nService } from '../../services/i18n';
 import CloudSyncSettingsCard, {
+  hasCloudSyncAttention,
   resolveCloudSyncCardStatus,
   SyncNoticeAction,
   SyncNoticeTone,
@@ -159,6 +160,9 @@ beforeEach(() => {
   harness.stateIndex = 0;
   harness.remoteSnapshot = { state: connectedState(), busy: false, error: null };
   harness.summarySnapshot = { summary: legacySummary(), loading: false };
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
 });
 
 describe('resolveCloudSyncCardStatus', () => {
@@ -402,5 +406,75 @@ describe('CloudSyncSettingsCard', () => {
     expect(retryBtn).toBeDefined();
     retryBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
     expect(harness.submit).toHaveBeenCalledWith({ retry: true });
+  });
+
+  test('shows pending deletion diagnostics inside Data & Privacy and ignores clicks after epoch change', () => {
+    const openFolder = vi.fn(async () => undefined);
+    vi.stubGlobal('window', { electron: { log: { openFolder } } });
+    harness.remoteSnapshot.state = connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Idle,
+        pendingSessions: 0,
+        pendingDeletions: 2,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:00.000Z',
+      },
+    });
+    const html = renderCard();
+    expect(html).toContain(i18nService.t('remoteDeletedTasksSyncPending'));
+    const diagBtn = findButton(i18nService.t('remoteOpenDiagnostics'));
+    expect(diagBtn).toBeDefined();
+    diagBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+    expect(openFolder).toHaveBeenCalledOnce();
+
+    // Switching account epoch invalidates captured diagnostics button
+    harness.remoteSnapshot.state = connectedState({ accountEpoch: 'epoch-2', owner: { userId: 'u-2', scopeKey: 'personal' } });
+    diagBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+    expect(openFolder).toHaveBeenCalledOnce();
+  });
+});
+
+describe('hasCloudSyncAttention', () => {
+  test('returns false when signed out, disabled, healthy, or normally syncing in background', () => {
+    expect(hasCloudSyncAttention(null, null)).toBe(false);
+    expect(hasCloudSyncAttention(connectedState({ owner: null, enabled: false, cloudSyncEnabled: false }), null)).toBe(false);
+    expect(hasCloudSyncAttention(connectedState({ enabled: false, cloudSyncEnabled: false }), 'remoteSaveFailed')).toBe(false);
+    expect(hasCloudSyncAttention(connectedState(), null)).toBe(false);
+    expect(hasCloudSyncAttention(connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Syncing,
+        pendingSessions: 120,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:00.000Z',
+      },
+    }), null)).toBe(false);
+  });
+
+  test('returns true for actionable sync errors, task failures, unknown session errors, or pending deletions', () => {
+    expect(hasCloudSyncAttention(connectedState(), 'remoteSettingsUnconfirmed')).toBe(true);
+    expect(hasCloudSyncAttention(connectedState({ agentCatalogSyncStatus: RemoteSyncStatus.Error }), null)).toBe(true);
+    expect(hasCloudSyncAttention(connectedState({ sessionSyncStatus: RemoteSyncStatus.Error }), null)).toBe(true);
+    expect(hasCloudSyncAttention(connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Degraded,
+        failedSessions: 1,
+        pendingSessions: 1,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:00.000Z',
+      },
+    }), null)).toBe(true);
+    expect(hasCloudSyncAttention(connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Idle,
+        pendingSessions: 0,
+        pendingDeletions: 1,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:00.000Z',
+      },
+    }), null)).toBe(true);
   });
 });

@@ -188,4 +188,40 @@ describe('local publication source authority', () => {
     })()).toThrow('creation failed');
     expect(f.db.prepare('SELECT 1 FROM remote_publication_origins WHERE local_id=?').get('rolled-back')).toBeUndefined();
   });
+
+  it('does not backfill legacy origins for local-only owned sessions or local-only custom agents', () => {
+    const f = fixture();
+    f.db.exec(`
+      CREATE TABLE agent_ownership(
+        agent_id TEXT PRIMARY KEY,
+        owner_kind TEXT NOT NULL,
+        owner_user_id TEXT,
+        owner_scope_key TEXT,
+        cloud_sync_enabled INTEGER NOT NULL DEFAULT 1,
+        deleted_at INTEGER
+      );
+    `);
+    // Local-only owned session: has cowork_session_ownership row, NO remote_sync row.
+    f.db.prepare("INSERT INTO cowork_session_ownership VALUES (?,?,?,'confirmed')").run('local-session', owner.userId, owner.scopeKey);
+    // Synced owned session: has both ownership and remote_sync rows.
+    f.session('synced-session');
+    // Local-only owned agent vs synced owned agent.
+    f.db.prepare("INSERT INTO agent_ownership VALUES ('local-agent','owned',?,?,0,NULL)").run(owner.userId, owner.scopeKey);
+    f.db.prepare("INSERT INTO agent_ownership VALUES ('synced-agent','owned',?,?,1,NULL)").run(owner.userId, owner.scopeKey);
+
+    f.confirm(owner, routes.production, targets.production);
+
+    expect(
+      f.db.prepare("SELECT * FROM remote_publication_origins WHERE kind='session' AND local_id=?").get('local-session'),
+    ).toBeUndefined();
+    expect(
+      f.db.prepare("SELECT * FROM remote_publication_origins WHERE kind='session' AND local_id=?").get('synced-session'),
+    ).toBeDefined();
+    expect(
+      f.db.prepare("SELECT * FROM remote_publication_origins WHERE kind='agent' AND local_id=?").get('local-agent'),
+    ).toBeUndefined();
+    expect(
+      f.db.prepare("SELECT * FROM remote_publication_origins WHERE kind='agent' AND local_id=?").get('synced-agent'),
+    ).toBeDefined();
+  });
 });

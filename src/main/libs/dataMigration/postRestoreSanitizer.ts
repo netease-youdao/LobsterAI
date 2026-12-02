@@ -19,6 +19,10 @@ import {
   LEGACY_EXPERIMENTAL_DSH_CONFIG_KV_KEY,
   MIGRATION_V2_EXPERIMENTAL_DSH_CLEANUP_KV_KEY,
 } from '../../../shared/migration/constants';
+import {
+  CloudSyncDefaultPolicy,
+  CloudSyncDefaultPolicyStoreKey,
+} from '../../../shared/remote/constants';
 import { DB_FILENAME } from '../../appConstants';
 import { readInstalledProfilePlugins } from '../../ipcHandlers/dshHost/pluginOperations';
 import { TrustedWriteContext, withTrustedMigrationWrite } from '../../migration/remoteWriteContext';
@@ -26,6 +30,7 @@ import {
   detectLegacyInstallationInSqlite,
   parseAuthAccessPolicy,
 } from '../authAccessPolicy';
+import { parseCloudSyncDefaultPolicy } from '../cloudSyncDefaultPolicy';
 import { prepareRestoredRemoteHistory } from './remoteHistoryRestore';
 import { getSqliteTableColumns, sqliteTableExists } from './sqliteMigrationSnapshot';
 
@@ -136,6 +141,35 @@ const backfillLegacyAuthAccessPolicyInSqlite = (
       Date.now(),
     );
   }
+};
+
+const backfillLegacyCloudSyncDefaultPolicyInSqlite = (
+  db: Database.Database,
+): void => {
+  if (!sqliteTableExists(db, 'kv')) return;
+  const existingRow = db
+    .prepare('SELECT value FROM kv WHERE key = ?')
+    .get(CloudSyncDefaultPolicyStoreKey.Policy) as { value: string } | undefined;
+  if (existingRow) {
+    try {
+      if (parseCloudSyncDefaultPolicy(JSON.parse(existingRow.value)) !== null) {
+        return;
+      }
+    } catch {
+      // Malformed value; backfill legacy default-off policy.
+    }
+  }
+  db.prepare(`
+    INSERT INTO kv (key, value, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET
+      value = excluded.value,
+      updated_at = excluded.updated_at
+  `).run(
+    CloudSyncDefaultPolicyStoreKey.Policy,
+    JSON.stringify(CloudSyncDefaultPolicy.LegacyDefaultOff),
+    Date.now(),
+  );
 };
 
 const sanitizeBrowserCredentials = (
@@ -391,6 +425,7 @@ export const sanitizeRestoredStateSync = (
       }
       clearTransientStateInSqlite(db, isCrossMachine);
       backfillLegacyAuthAccessPolicyInSqlite(db, options.userDataPath);
+      backfillLegacyCloudSyncDefaultPolicyInSqlite(db);
 
       const clearedBrowserCredentialCount = sanitizeBrowserCredentials(db, options.safeStorage, isCrossMachine, 'browser_credentials')
         + sanitizeBrowserCredentials(db, options.safeStorage, isCrossMachine, 'browser_account_credentials');

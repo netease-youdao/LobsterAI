@@ -224,6 +224,36 @@ describe('ownershipBatchService', () => {
     expect(commitBatch).toHaveBeenCalledWith(expect.objectContaining({ planId: 'plan-selected' }));
   });
 
+  it('toggles a zero-task custom agent group both off and back on', async () => {
+    previewBatch.mockResolvedValueOnce({
+      success: true,
+      data: makePreview({
+        eligibleSessionCount: 0,
+        eligibleAgentCount: 1,
+        groups: [
+          {
+            agentId: 'solo',
+            agentName: 'Solo',
+            isDefault: false,
+            isAnonymousAgent: true,
+            willAssociateAgent: true,
+            deferredByCapability: false,
+            taskCount: 0,
+            tasks: [],
+          },
+        ],
+      }),
+    });
+    await ownershipBatchService.openBatch({ mode: LegacyBatchModalMode.Manual, customizing: true });
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual(['solo']);
+
+    ownershipBatchService.toggleAgentGroupSelection('solo');
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual([]);
+
+    ownershipBatchService.toggleAgentGroupSelection('solo');
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual(['solo']);
+  });
+
   it('auto-prompt dismissOrClose calls dismissLegacyPrompt, and accountGeneration change clears open panel', async () => {
     const stop = ownershipBatchService.start();
     try {

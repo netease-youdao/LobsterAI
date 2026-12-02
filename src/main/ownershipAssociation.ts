@@ -136,10 +136,21 @@ export class OwnershipAssociationService {
       ...(claim ? { associatedAt: claim.associated_at } : {}) };
   }
   private syncState(target: OwnershipTarget): OwnershipSyncState {
+    if (target.kind === OwnershipTargetKind.Agent) {
+      const record = this.agents.get(target.id);
+      if (!record || record.ownerKind === AgentOwnerKind.Anonymous || !record.cloudSyncEnabled) {
+        return OwnershipSyncState.Local;
+      }
+    } else if (!this.remote.sync(target.id)) {
+      return OwnershipSyncState.Local;
+    }
     const override = this.deps.syncState?.(target);
     if (override) return override;
     if (target.kind === OwnershipTargetKind.Agent) {
-      return this.agents.get(target.id)?.ownerKind === AgentOwnerKind.Owned ? OwnershipSyncState.Pending : OwnershipSyncState.Local;
+      const record = this.agents.get(target.id);
+      return record?.ownerKind === AgentOwnerKind.Owned && record.cloudSyncEnabled
+        ? OwnershipSyncState.Pending
+        : OwnershipSyncState.Local;
     }
     const sync = this.remote.sync(target.id);
     if (!sync) return OwnershipSyncState.Local;
@@ -158,15 +169,28 @@ export class OwnershipAssociationService {
       const visibility = sessionVisibilitySql(actor.owner);
       const filter = `FROM cowork_sessions s WHERE COALESCE(NULLIF(s.agent_id,''),'main')=? AND ${visibility.sql}`;
       const visibleTaskCount = (this.remote.db.prepare(`SELECT COUNT(*) AS total ${filter}`).get(target.id, ...visibility.parameters) as { total: number }).total;
-      const unassociatedTaskCount = (this.remote.db.prepare(
-        `SELECT COUNT(*) AS total FROM cowork_sessions s WHERE COALESCE(NULLIF(s.agent_id,''),'main')=?
-          AND NOT EXISTS (SELECT 1 FROM cowork_session_ownership o WHERE o.session_id=s.id)`,
-      ).get(target.id) as { total: number }).total;
+      const unassociatedTaskCount = actor.owner
+        ? (this.remote.db.prepare(
+          `SELECT COUNT(*) AS total FROM cowork_sessions s WHERE COALESCE(NULLIF(s.agent_id,''),'main')=?
+            AND (
+              NOT EXISTS (SELECT 1 FROM cowork_session_ownership o WHERE o.session_id=s.id)
+              OR (
+                EXISTS (SELECT 1 FROM cowork_session_ownership o WHERE o.session_id=s.id AND o.ownership_status='confirmed' AND o.owner_user_id=? AND o.owner_scope_key=?)
+                AND NOT EXISTS (SELECT 1 FROM remote_sync rs WHERE rs.local_id=s.id)
+              )
+            )`,
+        ).get(target.id, actor.owner.userId, actor.owner.scopeKey) as { total: number }).total
+        : (this.remote.db.prepare(
+          `SELECT COUNT(*) AS total FROM cowork_sessions s WHERE COALESCE(NULLIF(s.agent_id,''),'main')=?
+            AND NOT EXISTS (SELECT 1 FROM cowork_session_ownership o WHERE o.session_id=s.id)`,
+        ).get(target.id) as { total: number }).total;
       const latest = this.remote.db.prepare(`SELECT s.title ${filter} ORDER BY s.updated_at DESC,s.id DESC LIMIT 1`).get(target.id, ...visibility.parameters) as { title: string } | undefined;
       const agent = this.remote.db.prepare('SELECT * FROM agents WHERE id=?').get(target.id) as { description?: string } | undefined;
+      const canAssociate = record.ownerKind === AgentOwnerKind.Anonymous
+        || this.agents.isLocalOnlyOwned(target.id, actor.owner);
       return { ...common, syncState: this.syncState(target), title: this.agentName(target.id), ownership: this.displayAgent(target.id, actor),
         description: agent?.description?.slice(0, 160), visibleTaskCount, unassociatedTaskCount, latestTaskTitle: latest?.title,
-        canAssociate: record.ownerKind === AgentOwnerKind.Anonymous, updatedAt: record.updatedAt };
+        canAssociate, updatedAt: record.updatedAt };
     }
     const task = this.readableSession(target.id, actor.owner);
     const owner = this.remote.ownershipRecord(task.id);
@@ -174,14 +198,16 @@ export class OwnershipAssociationService {
     const ownership: OwnershipDisplay = owner ? { kind: AgentOwnerKind.Owned, label: actor.label, scopeLabel: actor.scopeLabel,
       ...(isClaimedOwnershipSource(owner.source) ? { associatedAt: owner.created_at } : {}) }
       : { kind: AgentOwnerKind.Anonymous, label: '', scopeLabel: '' };
-    let taskSync: OwnershipTaskSync = owner ? { syncState: OwnershipSyncState.Pending,
+    const hasCloudSync = Boolean(owner && this.remote.sync(task.id));
+    let taskSync: OwnershipTaskSync = hasCloudSync ? { syncState: OwnershipSyncState.Pending,
       contentSync: { state: OwnershipContentSyncState.Unknown, reason: OwnershipContentSyncReason.Unavailable, retryable: false } }
       : { syncState: OwnershipSyncState.Local, contentSync: { state: OwnershipContentSyncState.Local, retryable: false } };
-    if (owner) {
+    if (hasCloudSync) {
       try { taskSync = this.deps.taskSync?.(target) ?? taskSync; } catch { /* Optional display failure never hides a readable task. */ }
     }
+    const canAssociate = !owner || this.remote.isLocalOnlyOwned(task.id, actor.owner);
     return { ...common, ...taskSync, title: task.title, ownership, agent: { id: agentId, name: this.agentName(agentId), ownership: this.displayAgent(agentId, actor) },
-      canAssociate: !owner, canConfirmPublication: !!owner && this.canConfirmPublication(target, actor.owner), status: task.status, updatedAt: task.updated_at };
+      canAssociate, canConfirmPublication: hasCloudSync && this.canConfirmPublication(target, actor.owner), status: task.status, updatedAt: task.updated_at };
   }
 
   private canConfirmPublication(target: OwnershipTarget, owner: RemoteOwner | null): boolean {
@@ -236,10 +262,16 @@ export class OwnershipAssociationService {
     const task = target.kind === OwnershipTargetKind.Task ? this.readableSession(target.id, actor) : null;
     const agentId = task?.agent_id || (task ? AgentId.Main : target.id);
     if (!this.agents.canView(agentId, actor)) return fail(OwnershipErrorCode.NotAvailable);
-    if (target.kind === OwnershipTargetKind.Agent && this.agents.get(agentId)?.ownerKind !== AgentOwnerKind.Anonymous) {
+    if (
+      target.kind === OwnershipTargetKind.Agent
+      && this.agents.get(agentId)?.ownerKind !== AgentOwnerKind.Anonymous
+      && !this.agents.isLocalOnlyOwned(agentId, actor)
+    ) {
       return blocked(OwnershipAssociationBlockReason.TargetNotAnonymous);
     }
-    if (task && !confirming && this.remote.ownershipRecord(task.id)) return blocked(OwnershipAssociationBlockReason.TaskAlreadyOwned);
+    if (task && !confirming && this.remote.ownershipRecord(task.id) && !this.remote.isLocalOnlyOwned(task.id, actor)) {
+      return blocked(OwnershipAssociationBlockReason.TaskAlreadyOwned);
+    }
     const runs = this.remote.db.prepare(`SELECT id,parent_session_id,child_cowork_session_id,agent_id,status,session_key FROM subagent_runs
       ORDER BY id`).all() as RunRow[];
     const parents = new Map<string, Set<string>>();
@@ -300,7 +332,9 @@ export class OwnershipAssociationService {
       for (const row of direct) {
         const chain = parentChain(row.id);
         for (const parent of chain.slice(1)) {
-          if (!directIds.has(parent) && !this.remote.ownershipRecord(parent)) return blocked(OwnershipAssociationBlockReason.ExternalAnonymousRoot);
+          if (!directIds.has(parent) && (!this.remote.ownershipRecord(parent) || this.remote.isLocalOnlyOwned(parent, actor))) {
+            return blocked(OwnershipAssociationBlockReason.ExternalAnonymousRoot);
+          }
         }
         includeTree(row.id);
       }
@@ -324,14 +358,15 @@ export class OwnershipAssociationService {
     }
     const sessions = [...selected.values()].sort((a, b) => a.id.localeCompare(b.id));
     const resources = { agentIds: sorted(agentIds), sessionIds: sorted(references.keys()) };
-    const associated = sessions.filter(session => !this.remote.ownershipRecord(session.id));
-    const retained = sessions.filter(session => this.remote.ownershipRecord(session.id));
+    const associated = sessions.filter(session => !this.remote.ownershipRecord(session.id) || this.remote.isLocalOnlyOwned(session.id, actor));
+    const retained = sessions.filter(session => Boolean(this.remote.ownershipRecord(session.id) && !this.remote.isLocalOnlyOwned(session.id, actor)));
     const publication = confirming ? readPublicationConfirmation(this.remote, this.receipts, sessions.map(session => session.id), actor,
       this.deps.publicationTarget?.() ?? null) : null;
     if (confirming && !publication) return fail(OwnershipErrorCode.NotAssociable);
     const fingerprint = {
       ...(publication ? { action, publication: publication.hash } : {}), target, sessions: [...references.values()].sort((a, b) => a.id.localeCompare(b.id)), runs: relevantRuns,
       owners: resources.sessionIds.map(id => this.remote.ownershipRecord(id)),
+      syncs: resources.sessionIds.map(id => Boolean(this.remote.sync(id))),
       agents: resources.agentIds.map(id => this.agents.get(id)),
       control: resources.sessionIds.map(id => this.remote.controlVersion(id)),
       sources: associated.map(session => this.remote.publicationOrigins.associationSource(RemotePublicationKind.Session, session.id, actor)),
@@ -402,14 +437,26 @@ export class OwnershipAssociationService {
         if (scope.hash !== input.planVersion) return fail(OwnershipErrorCode.PlanChanged);
         this.assertIdle(scope);
         const now = this.now();
+        const wasAnonymousAgent = !scope.publication && scope.target.kind === OwnershipTargetKind.Agent
+          && this.agents.get(scope.agentId)?.ownerKind === AgentOwnerKind.Anonymous;
         const version = !scope.publication && scope.target.kind === OwnershipTargetKind.Agent
-          ? this.agents.associateHistorical(scope.agentId, actor.owner!, now) : null;
-        for (const session of scope.associated) this.remote.associateHistorical(session.id, actor.owner!, now);
+          ? (wasAnonymousAgent
+            ? this.agents.associateHistorical(scope.agentId, actor.owner!, now)
+            : this.agents.enableCloudSyncForOwned(scope.agentId, actor.owner!, now))
+          : null;
+        for (const session of scope.associated) {
+          if (!this.remote.ownershipRecord(session.id)) {
+            this.remote.associateHistorical(session.id, actor.owner!, now);
+          } else if (this.remote.isLocalOnlyOwned(session.id, actor.owner!)) {
+            this.remote.enableCloudSyncForOwned(session.id, actor.owner!);
+          }
+        }
         if (scope.publication) applyPublicationConfirmation(this.remote, scope.publication);
         const manifest: OwnershipManifest = {
           ...(scope.publication ? { action: OwnershipAction.ConfirmPublication, publicationTarget: scope.publication.target,
             originalOperationId: scope.publication.originalOperationId } : {}),
-          kind: scope.target.kind, targetId: scope.target.id, agentId: version ? scope.agentId : null, agentVersion: version,
+          // Only anonymous -> owned transitions require server-side `agent_ownership_claim_v1`.
+          kind: scope.target.kind, targetId: scope.target.id, agentId: wasAnonymousAgent && version ? scope.agentId : null, agentVersion: version,
           associatedSessionIds: scope.associated.map(session => session.id), retainedSessionIds: scope.retained.map(session => session.id),
           affectedAgentIds: scope.resources.agentIds,
         };
@@ -455,7 +502,8 @@ export class OwnershipAssociationService {
       .filter(id => this.session(id) && this.ownerMatches(this.remote.ownershipRecord(id), actor.owner)
         && this.agents.canView(this.session(id)!.agent_id || AgentId.Main, actor.owner));
     const states = sessionIds.map(id => this.syncState({ kind: OwnershipTargetKind.Task, id }));
-    if (manifest.agentId) states.push(this.syncState({ kind: OwnershipTargetKind.Agent, id: manifest.agentId }));
+    const syncedAgentId = manifest.agentId ?? (manifest.kind === OwnershipTargetKind.Agent ? manifest.targetId : null);
+    if (syncedAgentId) states.push(this.syncState({ kind: OwnershipTargetKind.Agent, id: syncedAgentId }));
     const syncState = states.includes(OwnershipSyncState.Failed) ? OwnershipSyncState.Failed
       : states.includes(OwnershipSyncState.WaitingService) ? OwnershipSyncState.WaitingService
       : states.length && states.every(state => state === OwnershipSyncState.Synced || state === OwnershipSyncState.Partial)
