@@ -372,6 +372,31 @@ describe('task fault isolation persistence', () => {
     f.state.defer(context, 'waiting', 5000);
     expect(f.state.candidates(context, 1, priority)[0].local_id).toMatch(/^history-/u);
   });
+  it('keeps open imports on the page under approval pressure without bypassing retry or isolation', () => {
+    const f = fixture();
+    const waiting = Array.from({ length: 55 }, (_, i) => 'waiting-' + i);
+    for (const id of [...waiting, 'upload-a', 'upload-b', 'batch', 'isolated', 'retrying']) f.add(id);
+    const preferred = [...waiting, 'isolated', 'retrying'];
+    for (const id of ['upload-a', 'upload-b', 'isolated', 'retrying']) {
+      f.db.prepare('INSERT INTO remote_state VALUES (?,?)').run('import:' + id, JSON.stringify({ importId: id }));
+      f.state.served(context, id);
+    }
+    f.db.exec("UPDATE remote_sync SET needs_snapshot=0,source_seq=1 WHERE local_id='batch'");
+    f.state.fail(context, 'isolated', { phase: TaskSyncPhase.Isolated, scope: 'session', reason: 'DATA' });
+    f.state.fail(context, 'retrying', { ...transport, retryAfterMs: 120000 });
+    f.at(61000);
+
+    const full = f.state.candidates(context, 50, preferred, true).map(row => row.local_id);
+    expect(full.sort()).toEqual(['batch', 'upload-a', 'upload-b']);
+    f.db.prepare('DELETE FROM remote_state WHERE key=?').run('import:upload-b');
+    const available = f.state.candidates(context, 50, preferred).map(row => row.local_id);
+    expect(available).toHaveLength(50);
+    expect(waiting).toContain(available[0]);
+    expect(available).toContain('upload-a');
+    expect(available).not.toContain('isolated');
+    expect(available).not.toContain('retrying');
+  });
+
   it('rounds candidates across large backlogs without letting a blocked first task consume every page', () => {
     const f = fixture();
     for (let i = 0; i < 80; i++) f.add(`task-${String(i).padStart(2, '0')}`);

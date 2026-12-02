@@ -65,6 +65,8 @@ export const LocalDispatchPhase = { Prepared: 'prepared', Dispatching: 'dispatch
 export const LocalDispatchOrigin = { Local: 'local', Mobile: 'mobile', Im: 'im', Cron: 'cron', Unknown: 'unknown' } as const;
 interface MobileOriginEvidence { inboxKey: string; deviceId: string; targetId: string | null; claimId: string; claimTokenHash: string; journal: RemoteSecurityCommit; operation: { owner: RemoteOwner; commandId: string; requestHash: string; sessionId: string; runId: string; phase: string; inboxKey: string } }
 const terminal = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
+const pendingApprovalSql = `(key GLOB 'approval:*' OR key GLOB 'localApprovalBlocker:*')
+  AND CASE WHEN json_valid(value) THEN json_extract(value,'$.status') END='pending'`;
 const preview = (text: string): string => Buffer.from(text).subarray(0, 3000).toString('utf8').replace(/\uFFFD$/u, '');
 const iso = (value: number): string => new Date(value).toISOString();
 const publicMessage = (row: any): boolean => {
@@ -99,10 +101,26 @@ export class RemoteStore {
   private projectionCandidateOffset = 0;
   private projectionPriorityIds: string[] = [];
   private readonly recentDecisions = new Map<string, number>();
-  recentDecisionSessionIds(): string[] {
+  decisionPrioritySessionIds(owner: RemoteOwner): string[] {
     const now = Date.now();
     for (const [id, until] of this.recentDecisions) if (until <= now) this.recentDecisions.delete(id);
-    return [...this.recentDecisions.keys()];
+    // An approval may wait through several imports. Its first snapshot keeps
+    // priority across retries and restarts until the decision closes or the first snapshot is acknowledged.
+    const pending = this.db.prepare(`WITH approvals AS (
+      SELECT key,substr(key,instr(key,':')+1) AS session_and_request,json_extract(value,'$.runId') AS run_id
+      FROM remote_state INDEXED BY idx_remote_pending_approval WHERE ${pendingApprovalSql}
+    ) SELECT DISTINCT s.local_id FROM approvals a
+      JOIN remote_sync s ON s.local_id=substr(a.session_and_request,1,instr(a.session_and_request,':')-1)
+      JOIN cowork_session_ownership o ON o.session_id=s.local_id
+      JOIN remote_state r ON r.key='run:'||s.local_id
+      LEFT JOIN remote_decision_bindings b ON b.key=a.key
+      WHERE s.needs_snapshot=1 AND s.ack_seq=0 AND s.server_seq='0'
+        AND o.ownership_status='confirmed' AND o.owner_user_id=? AND o.owner_scope_key=?
+        AND (b.key IS NULL OR (b.owner_hash=? AND b.run_id=a.run_id))
+        AND CASE WHEN json_valid(r.value) THEN json_extract(r.value,'$.runId')=a.run_id
+          AND json_extract(r.value,'$.status') NOT IN (SELECT value FROM json_each(?)) END`)
+      .all(owner.userId, owner.scopeKey, payloadHash(owner), JSON.stringify([...terminal])) as Array<{ local_id: string }>;
+    return [...new Set([...this.recentDecisions.keys(), ...pending.map(row => row.local_id)])];
   }
   private prioritizeDecision(id: string): void {
     this.recentDecisions.delete(id);
@@ -238,6 +256,7 @@ export class RemoteStore {
 
       CREATE TABLE IF NOT EXISTS remote_ownership_pending(session_id TEXT PRIMARY KEY,owner_user_id TEXT NOT NULL,owner_scope_key TEXT NOT NULL,operation_id TEXT NOT NULL,database_id TEXT);
       CREATE TABLE IF NOT EXISTS remote_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_remote_pending_approval ON remote_state(key) WHERE ${pendingApprovalSql};
       CREATE TABLE IF NOT EXISTS remote_write_context (id INTEGER PRIMARY KEY CHECK(id=1), trusted INTEGER NOT NULL);
       INSERT OR IGNORE INTO remote_write_context VALUES (1,0);
       CREATE TABLE IF NOT EXISTS cowork_session_ownership (
@@ -372,10 +391,12 @@ export class RemoteStore {
   refreshProjectionHints(): void {
     if (!this.synchronizationReady) return;
     this.db.transaction(() => {
+      const preferred = this.enabledOwner ? this.decisionPrioritySessionIds(this.enabledOwner) : [];
+      const priority = preferred.length ? 'CASE WHEN r.session_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END,' : '';
       const rows = this.db.prepare(`SELECT r.session_id,r.revision FROM remote_session_revisions r
         LEFT JOIN remote_projection_scan s ON s.session_id=r.session_id
-        WHERE s.session_id IS NULL OR r.revision>s.revision ORDER BY r.dirty_at,r.session_id LIMIT 128`)
-        .all() as Array<{ session_id: string; revision: number }>;
+        WHERE s.session_id IS NULL OR r.revision>s.revision ORDER BY ${priority}r.dirty_at,r.session_id LIMIT 128`)
+        .all(...(preferred.length ? [JSON.stringify(preferred)] : [])) as Array<{ session_id: string; revision: number }>;
       for (const row of rows) {
         if (this.canProjectDeletion(row.session_id) && !this.isSyncClosed(row.session_id)) {
           this.db.prepare('INSERT OR IGNORE INTO remote_dirty VALUES (?)').run(row.session_id);
@@ -496,7 +517,7 @@ export class RemoteStore {
   nextProjectionWork(): ProjectionWork | null {
     if (!this.questionEvidenceHealthy()) return null;
     if (!this.enabledOwner || !this.options.deferredProjection || this.securityRecoveryRequired) return null;
-    const preferred = this.projectionPriorityIds.length ? this.projectionPriorityIds : this.recentDecisionSessionIds();
+    const preferred = this.projectionPriorityIds.length ? this.projectionPriorityIds : this.decisionPrioritySessionIds(this.enabledOwner);
     const priority = preferred.length ? 'CASE WHEN d.session_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END,' : '';
     const useUpdatedAt = this.sessionHasUpdatedAt();
     const query = this.db.prepare(`SELECT d.session_id FROM (

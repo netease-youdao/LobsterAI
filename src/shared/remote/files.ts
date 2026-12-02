@@ -20,7 +20,7 @@ export interface RemoteArtifactManifest {
 export function remoteFileLocalLimit(fileName: string, output: boolean): number | null {
   const extension = fileName.includes('.') ? fileName.split('.').pop()!.toLowerCase() : '';
   const groups: Array<[string, number]> = [
-    ['md txt csv json yaml yml xml js jsx ts tsx py java c cpp h hpp go rs sh sql css', 5],
+    ['md txt csv json yaml yml xml js jsx ts tsx py java c cpp h hpp go rs sh sql css' + (output ? ' html htm' : ''), 5],
     ['png jpg jpeg webp gif', 10], ['pdf docx xlsx pptx', 30],
     ...(!output ? [['mp3 wav m4a', 20], ['mp4 mov webm', 50]] as Array<[string, number]> : []),
   ];

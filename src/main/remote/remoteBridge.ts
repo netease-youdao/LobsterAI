@@ -34,7 +34,7 @@ import { type AgentWorkspace, RemoteAgentCatalog, RemoteAgentError, type RemoteE
 import type { RemoteAgentSettingsConnection } from './remoteAgentSettingsAccess';
 import { type RemoteAgentSettingsDependencies,RemoteAgentSettingsProtocol } from './remoteAgentSettingsProtocol';
 import { approvalCommandError, RemoteApprovalError } from './remoteApproval';
-import { RemoteAvailabilityPublisher } from './remoteAvailabilityPublisher';
+import { HistoryOwnership, RemoteAvailabilityPublisher } from './remoteAvailabilityPublisher';
 import { CAPABILITY_RECONCILE_INTERVAL_MS, capabilityDeclarationDiffers } from './remoteCapabilityReconcile';
 import { RemoteConnectionClient } from './remoteConnectionClient';
 import { matchesRemoteDeletionAdoption } from './remoteDeletionSyncState';
@@ -168,6 +168,7 @@ const CONNECTION_REMOVED_CODE = 47121;
 const IDLE_POLL_MS = 60000;
 const COMMAND_IDLE_POLL_MS = 30000;
 const ACTIVE_POLL_MS = 5000;
+const MAX_ACTIVE_IMPORTS = 2;
 const CATALOG_RECHECK_MS = 300000;
 const InputResultConflict = { Model: 47042, State: 47043 } as const;
 export class RemoteBridge {
@@ -2048,7 +2049,8 @@ export class RemoteBridge {
       const context = this.taskContext();
       if (!context) return;
       const now = Date.now();
-      const deadline = this.taskSync.candidates(context, 1).length ? now : this.taskSync.nextRetryAt(context);
+      const { importsFull } = this.historyPriority(context);
+      const deadline = this.taskSync.candidates(context, 1, [], importsFull).length ? now : this.taskSync.nextRetryAt(context, importsFull);
       if (deadline === null) return;
       // Keep long server retry bounds intact without overflowing Node's timer range.
       this.schedule(Math.min(2_147_483_647, Math.max(500, deadline - now, this.historyRetryAt - now)));
@@ -2059,6 +2061,11 @@ export class RemoteBridge {
   }
   private taskContext(): TaskSyncContext | null {
     return this.owner && this.registration ? { owner: this.owner, target: this.remoteEnvironment(), deviceId: this.registration.deviceId } : null;
+  }
+  private historyPriority(context: TaskSyncContext): { preferred: string[]; importsFull: boolean } {
+    const preferred = this.deps.store.decisionPrioritySessionIds(context.owner).filter(id =>
+      !this.taskMemoryBlocks.has(id) && this.availability.historyOwnership(id).state === HistoryOwnership.Unowned);
+    return { preferred, importsFull: preferred.length > 0 && this.activeImportCount(context) >= MAX_ACTIVE_IMPORTS };
   }
   private sessionAdmitted(id: string): boolean {
     if (this.deps.store.isRunIsolated(id)) return false;
@@ -2119,8 +2126,9 @@ export class RemoteBridge {
       });
       this.projectionWork = work;
     }
+    const { preferred, importsFull } = stepwise && !this.shuttingDown ? this.historyPriority(context) : { preferred: [], importsFull: false };
     const rows = remotePerformance.sync(RemotePerformanceStage.HistoryPrepare, () => this.shuttingDown ? this.quittingSyncRows(context)
-      : stepwise ? this.prioritizeExpiringImports(this.taskSync.candidates(context, 50, this.deps.store.recentDecisionSessionIds())) : this.deps.store.sessions(context.owner));
+      : stepwise ? this.prioritizeExpiringImports(this.taskSync.candidates(context, 50, preferred, importsFull)) : this.deps.store.sessions(context.owner));
     let cursor = 0, sharedFailure = false;
     const worker = async (): Promise<void> => {
       while (cursor < rows.length && current() && !sharedFailure && (!stepwise || Date.now() >= this.historyRetryAt)) {
@@ -2134,7 +2142,7 @@ export class RemoteBridge {
           continue;
         }
           this.taskSync.served(context, row.local_id);
-          await this.syncSession(row, current, context, stepwise);
+          await this.syncSession(row, current, context, stepwise, preferred.includes(row.local_id));
         } catch (error) {
           if (!current()) return;
           try { await this.failSession(row, error, current, context); }
@@ -2160,7 +2168,7 @@ export class RemoteBridge {
     // Durable failure totals are collected by the display worker; completing a history turn must not rescan them on main.
     this.sessionSyncFailed = this.taskMemoryBlocks.size > 0;
   }
-  private async syncSession(row: SyncRow, current: () => boolean, context: TaskSyncContext, stepwise: boolean): Promise<void> {
+  private async syncSession(row: SyncRow, current: () => boolean, context: TaskSyncContext, stepwise: boolean, preferred = false): Promise<void> {
     const id = row.local_id;
     if (remotePublicationForeign(this.deps.store.db, id, context.owner, context.target)) return;
     const telemetry = captureRemoteTelemetry({ localSessionId: id, sessionId: row.session_id, deviceId: context.deviceId,
@@ -2260,8 +2268,14 @@ export class RemoteBridge {
       return;
     }
     if (row.needs_snapshot || saved || this.retentionSupported && row.sync_protocol_version < RemoteRetention.Version) {
-      if (stepwise && !saved && this.activeImportCount(context) >= 2) { this.taskSync.defer(context, id, 5000); return; }
-      if (stepwise && this.importLaneBusy) { this.taskSync.defer(context, id, 500); return; }
+      if (stepwise && !saved && this.activeImportCount(context) >= MAX_ACTIVE_IMPORTS) {
+        if (!preferred) this.taskSync.defer(context, id, 5000);
+        return;
+      }
+      if (stepwise && this.importLaneBusy) {
+        if (!preferred) this.taskSync.defer(context, id, 500);
+        return;
+      }
       this.importLaneBusy = true;
       try { await this.importSession(this.deps.store.sync(id)!, saved, stepwise); }
       finally { this.importLaneBusy = false; }
