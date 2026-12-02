@@ -2353,8 +2353,23 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     this.dualConfiguration = configuration;
     this.decisions?.configure(configuration);
   }
-  registerQuestion(input: QuestionRegistration) { return this.remoteDecisions()?.registerQuestion(input) ?? null; }
-  settleQuestion(id: string, result: { status: Exclude<QuestionStatus, 'pending'>; answers?: QuestionAnswers }) { this.remoteDecisions()?.settleQuestion(id, result); }
+  registerQuestion(input: QuestionRegistration) {
+    const state = this.remoteDecisions()?.registerQuestion(input) ?? null;
+    if (state) {
+      const turn = this.activeTurns.get(input.sessionId);
+      if (turn) turn.awaitingInteractionResume = true;
+    }
+    return state;
+  }
+  settleQuestion(id: string, result: { status: Exclude<QuestionStatus, 'pending'>; answers?: QuestionAnswers }) {
+    const decisions = this.remoteDecisions();
+    const state = decisions?.questions.getState(id);
+    decisions?.settleQuestion(id, result);
+    if (state?.sessionId) {
+      const turn = this.activeTurns.get(state.sessionId);
+      if (turn) this.emitResumedRunningStatus(turn, state.runId);
+    }
+  }
   getQuestionState(id: string) { return this.remoteDecisions()?.questions.getState(id) ?? null; }
   async reconcileQuestionSubmission(id: string) {
     const decisions = this.remoteDecisions();

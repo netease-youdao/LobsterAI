@@ -158,7 +158,20 @@ export class McpBridgeServer {
       if (!this.onAskUserCallback) throw new Error('AskUser route unavailable');
       this.onAskUserCallback(request);
     },
-    dismiss: requestId => this.onAskUserDismissCallback?.(requestId),
+    settle: (requestId, response) => {
+      try {
+        this.onAskUserSettledCallback?.(requestId, response);
+      } catch (error) {
+        log('WARN', `Media confirmation settlement observer failed: ${error instanceof Error ? error.name : 'Error'}`);
+      }
+    },
+    dismiss: requestId => {
+      try {
+        this.onAskUserDismissCallback?.(requestId);
+      } catch (error) {
+        log('WARN', `Media confirmation dismissal observer failed: ${error instanceof Error ? error.name : 'Error'}`);
+      }
+    },
   });
 
   getPendingMediaConfirmations(): AskUserRequest[] { return this.mediaConfirmations.list(); }
