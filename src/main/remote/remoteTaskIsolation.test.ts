@@ -13,7 +13,7 @@ import { RemoteApiError, RemoteBridge } from './remoteBridge';
 import { collectRemoteDisplayHealth, RemoteDisplayHealthStatus } from './remoteDisplayHealth';
 import { RemoteNetworkError } from './remoteNetworkError';
 import { RemoteNetworkFailure } from './remoteNetworkProtocol';
-import { RemoteStore } from './remoteStore';
+import { RemoteStore, type SyncRow } from './remoteStore';
 
 const owner = { userId: 'isolation-owner', scopeKey: 'personal' };
 const dispose: Array<() => void> = [];
@@ -83,6 +83,49 @@ describe('history wake deadlines', () => {
     const tick = vi.spyOn(f.bridge, 'tick').mockImplementation(async () => { f.bridge.startHistorySync(); });
     return { ...f, tick };
   }
+  it('schedules the pending approval first when a snapshot slot opens after one minute', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-02T07:30:57Z'));
+    const f = fixture();
+    const waiting = 'waiting-for-approval';
+    const active = ['history-00', 'history-01'];
+    const history = Array.from({ length: 55 }, (_, i) => 'history-' + String(i).padStart(2, '0'));
+    f.store.transaction(() => {
+      for (const id of [...history, waiting]) {
+        f.db.prepare('INSERT INTO cowork_sessions VALUES(?,?,1,1,?)').run(id, id, 'idle');
+        f.store.assignNew(id, owner, 'local_create');
+        f.store.bindRemote(id, f.store.sync(id)!.session_id, 'desktop');
+        f.store.requireSnapshot(id);
+      }
+    });
+    f.store.beginRun(waiting, 'approval-run');
+    f.store.updateApproval(waiting, {
+      approvalId: 'approval-request', runId: 'approval-run', approvalVersion: '1', title: 'Execute',
+      summary: 'Review command', operationDigest: 'digest', remoteAllowed: true, requiresLocalAction: false,
+      expiresAt: new Date(Date.now() + 600_000).toISOString(), status: 'pending', resolvedAt: null,
+      resolution: { phase: 'idle', source: null, confirmedDecision: null, confirmedAt: null },
+    });
+    for (const id of active) f.store.put('import:' + id, { importId: 'existing-' + id });
+    const started: string[] = [];
+    // Keep existing uploads open. Record the session that acquires the released slot.
+    vi.spyOn(f.bridge, 'importSession').mockImplementation(async (row: unknown, saved: unknown) => {
+      if (saved) return;
+      const { local_id: id } = row as SyncRow;
+      started.push(id);
+      f.store.put('import:' + id, { importId: 'new-' + id });
+    });
+
+    await f.bridge.syncSessions(true);
+    expect(started).toEqual([]);
+    vi.setSystemTime(Date.now() + 61_000);
+    f.store.remove('import:' + active[0]);
+    const completed = f.store.snapshot(active[0]);
+    f.store.acknowledge(active[0], 'desktop', f.store.sync(active[0])!.session_id,
+      completed.baseSourceSeq, '1', true, completed.snapshotEpoch);
+    await f.bridge.syncSessions(true);
+    expect(started).toEqual([waiting]);
+  });
+
   it('publishes after a five-second projection deferral without waiting for the idle command poll', async () => {
     const f = scheduledFixture(); f.add('tail');
     vi.spyOn(f.store, 'projectionPublishing').mockReturnValueOnce(true).mockReturnValue(false);
@@ -110,6 +153,31 @@ describe('history wake deadlines', () => {
     release(); await f.bridge.projectionWork;
     await vi.advanceTimersByTimeAsync(500); await f.bridge.historyWork;
     expect(f.acknowledged('tail')).toBe(true); expect(f.request).toHaveBeenCalledOnce();
+  });
+  it('wakes at the first saved import retry when a new approval cannot take a slot', async () => {
+    const f = scheduledFixture();
+    const context = f.bridge.taskContext();
+    for (const [id, retryAfterMs] of [['import-a', 90_000], ['import-b', 180_000]] as const) {
+      f.add(id);
+      f.store.put('import:' + id, { importId: id });
+      f.bridge.taskSync.fail(context, id, { phase: 'backoff', scope: 'service', reason: 'TRANSPORT', retryAfterMs });
+    }
+    const waiting = 'waiting-on-first-snapshot';
+    f.store.transaction(() => {
+      f.db.prepare('INSERT INTO cowork_sessions VALUES(?,?,1,1,?)').run(waiting, waiting, 'idle');
+      f.store.assignNew(waiting, owner, 'local_create');
+    });
+    f.store.bindRemote(waiting, f.store.sync(waiting)!.session_id, 'desktop');
+    f.store.requireSnapshot(waiting);
+    f.store.beginRun(waiting, 'waiting-run');
+    f.store.updateLocalApprovalBlocker(waiting, 'local-approval', 'waiting-run', true);
+
+    f.tick.mockResolvedValue(undefined);
+    f.bridge.scheduleHistorySync(f.bridge.syncContext());
+    await vi.advanceTimersByTimeAsync(89_999);
+    expect(f.tick).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.tick).toHaveBeenCalledOnce();
   });
   it('preserves future server and service retry bounds without an idle hot loop', async () => {
     const f = scheduledFixture(); f.add('tail');

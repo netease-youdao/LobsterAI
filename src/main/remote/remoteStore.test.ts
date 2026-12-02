@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { filterOwnedInstances } from './automationOwnership';
 import { payloadHash, stableJson } from './canonical';
@@ -13,13 +13,13 @@ const owner = { userId: '10001', scopeKey: 'personal' };
 const other = { userId: '10002', scopeKey: 'personal' };
 const databases: Database.Database[] = [];
 const directories: string[] = [];
-function fixture(filename = ':memory:', withArtifacts = false): RemoteStore {
+function fixture(filename = ':memory:', withArtifacts = false, deferredProjection = false): RemoteStore {
   const db = new Database(filename); databases.push(db);
   db.exec(`CREATE TABLE IF NOT EXISTS cowork_sessions(id TEXT PRIMARY KEY,title TEXT,created_at INTEGER,updated_at INTEGER,status TEXT);
     CREATE TABLE IF NOT EXISTS cowork_messages(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,content TEXT,metadata TEXT,created_at INTEGER,sequence INTEGER);`);
   if (withArtifacts) db.exec(`CREATE TABLE library_local_artifacts(id TEXT PRIMARY KEY,file_name TEXT,extension TEXT,size_bytes INTEGER,availability TEXT,file_path TEXT,path_key TEXT);
     CREATE TABLE library_artifact_sessions(artifact_id TEXT,session_id TEXT,last_message_id TEXT);`);
-  return new RemoteStore(db);
+  return new RemoteStore(db, { deferredProjection });
 }
 function create(store: RemoteStore, id: string, owned = true): void {
   store.transaction(() => {
@@ -205,6 +205,68 @@ describe('approval projection compatibility', () => {
       operationDigest: 'digest', remoteAllowed: true, requiresLocalAction: false, expiresAt: new Date(Date.now() + 60000).toISOString(),
       status: 'pending', resolvedAt: null, resolution: { phase: 'idle', source: null, confirmedDecision: null, confirmedAt: null }, ...overrides };
   }
+  it('scans and selects a pending first snapshot ahead of older revisions until its last decision closes', () => {
+    const store = fixture(':memory:', false, true);
+    store.setEnabledOwner(owner);
+    const id = 'waiting';
+    for (let i = 0; i < 140; i++) create(store, 'history-' + i);
+    create(store, id);
+    store.bindRemote(id, 'remote-waiting', 'desktop');
+    store.requireSnapshot(id);
+    store.beginRun(id, 'run');
+    store.updateApproval(id, approval({ expiresAt: new Date(Date.now() + 600_000).toISOString() }));
+    store.updateLocalApprovalBlocker(id, 'local', 'run', true);
+    // Exercise pre-binding records alongside an unrelated malformed approval.
+    store.db.prepare('DELETE FROM remote_decision_bindings WHERE key=?').run('localApprovalBlocker:waiting:local');
+    store.db.prepare('INSERT INTO remote_state VALUES(?,?)').run('approval:other:broken', '{');
+    store.db.prepare('UPDATE remote_session_revisions SET dirty_at=1 WHERE session_id<>?').run(id);
+
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      clock.mockReturnValue(now + 61_000);
+      expect(store.decisionPrioritySessionIds(owner)).toEqual([id]);
+      store.refreshProjectionHints();
+      expect(store.db.prepare('SELECT count(*) AS n FROM remote_projection_scan').get()).toEqual({ n: 128 });
+      expect(store.db.prepare('SELECT session_id FROM remote_projection_scan WHERE session_id=?').get(id)).toBeTruthy();
+      expect(store.nextProjectionWork()?.sessionId).toBe(id);
+
+      store.updateApproval(id, approval({ approvalVersion: '2', status: 'cancelled' }));
+      clock.mockReturnValue(now + 122_000);
+      expect(store.decisionPrioritySessionIds(owner)).toEqual([id]);
+      store.updateLocalApprovalBlocker(id, 'local', 'run', false);
+      clock.mockReturnValue(now + 183_000);
+      expect(store.decisionPrioritySessionIds(owner)).toEqual([]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('restores first-snapshot priority only for current pending approvals of the same owner', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-approval-priority-'));
+    directories.push(directory);
+    const filename = path.join(directory, 'core.sqlite');
+    const original = fixture(filename);
+    original.setEnabledOwner(owner);
+    for (const id of ['waiting', 'acknowledged', 'finished']) {
+      create(original, id);
+      original.bindRemote(id, original.sync(id)!.session_id, 'desktop');
+      original.requireSnapshot(id);
+      original.beginRun(id, 'run-' + id);
+      original.updateApproval(id, approval({ runId: 'run-' + id }));
+    }
+    const snapshot = original.snapshot('acknowledged');
+    original.acknowledge('acknowledged', 'desktop', original.sync('acknowledged')!.session_id,
+      snapshot.baseSourceSeq, '1', true, snapshot.snapshotEpoch);
+    original.updateRun('finished', 'cancelled');
+    original.db.close();
+
+    const reopened = fixture(filename);
+    reopened.setEnabledOwner(owner);
+    expect(reopened.decisionPrioritySessionIds(owner)).toEqual(['waiting']);
+    expect(reopened.decisionPrioritySessionIds(other)).toEqual([]);
+  });
+
   it('omits extended fields and remote execution for legacy servers, leaving assigned events immutable', () => {
     const store = fixture(); store.setEnabledOwner(owner); create(store, 's'); store.beginRun('s', 'run');
     store.updateApproval('s', approval({ pendingDecision: 'approved' }));
