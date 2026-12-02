@@ -255,13 +255,15 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
     ? !ambiguousChildren && !sharedTurn && !externalChildren.has(interaction.childId) && pendingChildren.has(interaction.childId) && status === 'running'
     : !ambiguousChildren && openTurn !== null && ownedTurn === openTurn && !sharedTurn && !!interaction.callId
       && pendingCalls.get(interaction.callId) === interaction.toolName);
-  const mayCancelChildren = !policyNoticeInTurn && !ambiguousChildren && !sharedTurn && (openTurn === null || openTurn === ownedTurn)
-    && !queued.some(message => !attestedContext(message, passiveIds, originalInputs) && !owns(message) && !(message.source?.kind === 'subagent-settled' && pendingChildren.has(message.source.senderSessionId)));
-  const localTurn = !policyNoticeInTurn && desktopStop && accepted && openTurn !== null && !ambiguousChildren && !foreignInput
+  // Applying the desktop permission preset can inject a verified policy notice
+  // before the prompt is consumed. The same local request still owns its stop.
+  const localTurn = desktopStop && accepted && openTurn !== null && !ambiguousChildren && !foreignInput
     && (ownedTurn === openTurn || consumedLocalSteer) && (!sharedTurn || !turnChildren.size);
+  const mayCancelChildren = (!policyNoticeInTurn || localTurn) && !ambiguousChildren && !sharedTurn && (openTurn === null || openTurn === ownedTurn)
+    && !queued.some(message => !attestedContext(message, passiveIds, originalInputs) && !owns(message) && !(message.source?.kind === 'subagent-settled' && pendingChildren.has(message.source.senderSessionId)));
   return { status: localTurn ? 'running' : status, accepted, ...(interaction ? { interactionOwned } : {}), ...(replay ? { records, hasMore } : {}), pendingItem: pending.length === 1 ? pending[0].id : undefined, turn: ownedTurn,
     hasActiveRun: openTurn !== null || queued.length > 0 || pendingChildren.size > 0,
-    canCancel: !policyNoticeInTurn && (localTurn || !ambiguousChildren && ownedTurn !== null && ownedTurn === openTurn && !sharedTurn)
+    canCancel: (localTurn || !policyNoticeInTurn && !ambiguousChildren && ownedTurn !== null && ownedTurn === openTurn && !sharedTurn)
       && (!pendingChildren.size || mayCancelChildren && ![...pendingChildren].some(id => externalChildren.has(id))),
     cancellableChildren: mayCancelChildren ? [...pendingChildren].filter(id => !externalChildren.has(id)) : [] };
 }
