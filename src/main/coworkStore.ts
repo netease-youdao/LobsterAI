@@ -938,6 +938,8 @@ const COWORK_SESSION_CONTENT_SEARCH_LIMIT = 50;
 export interface CreateCoworkSessionOptions {
   /** Only explicit authenticated creation/bound automation may provide an owner. */
   owner?: RemoteOwner | null;
+  /** Whether a newly owned session should opt into cloud sync immediately. */
+  syncEnabled?: boolean;
   ownershipSource?: string;
   publicationSourceId?: string;
   id?: string;
@@ -953,6 +955,7 @@ export class CoworkStore {
   readonly remote: RemoteStore;
   readonly agentOwnership: AgentOwnerStore;
   remoteCreationOwner: () => RemoteOwner | null = () => null;
+  remoteCloudSyncEnabled: (owner: RemoteOwner | null) => boolean = () => true;
   readonly messageEdits: CoworkMessageEditStore;
   readonly messageVersions: CoworkMessageVersionStore;
   private readonly sessionProjectionNotifications: SessionProjectionNotifications;
@@ -1203,7 +1206,9 @@ export class CoworkStore {
       if (dshAgentPreset && this.hasCoworkSessionColumn('dsh_agent_preset')) {
         this.db.prepare('UPDATE cowork_sessions SET dsh_agent_preset = ? WHERE id = ?').run(dshAgentPreset, id);
       }
-      this.remote.assignNew(id, options.owner ?? null, options.ownershipSource || 'local_create', undefined, options.publicationSourceId);
+      const owner = options.owner ?? null;
+      const syncEnabled = options.syncEnabled ?? (owner ? this.remoteCloudSyncEnabled(owner) : false);
+      this.remote.assignNew(id, owner, options.ownershipSource || 'local_create', undefined, options.publicationSourceId, syncEnabled);
     });
 
     return {
@@ -1570,7 +1575,9 @@ export class CoworkStore {
     );
 
     this.writeSessionProjections([id], () => {
-      this.remote.inheritNew(id, options.sourceSessionId);
+      const parentOwner = this.remote.owner(options.sourceSessionId);
+      const syncEnabled = parentOwner ? this.remoteCloudSyncEnabled(parentOwner) : false;
+      this.remote.inheritNew(id, options.sourceSessionId, syncEnabled);
       insertSession.run(
         id,
         title,
@@ -4032,7 +4039,11 @@ export class CoworkStore {
     if (!this.getAgent(id)) throw new AgentAccessError(AgentAccessErrorCode.Unavailable);
   }
 
-  createAgent(request: CreateAgentRequest, owner: RemoteOwner | null = this.remoteCreationOwner()): Agent {
+  createAgent(
+    request: CreateAgentRequest,
+    owner: RemoteOwner | null = this.remoteCreationOwner(),
+    options: { syncEnabled?: boolean } = {},
+  ): Agent {
     const id = request.id || uuidv4();
     const now = Date.now();
     if (id === AgentId.Main || this.getAgent(id) || this.agentOwnership.get(id)
@@ -4072,7 +4083,8 @@ export class CoworkStore {
           now,
           now,
         );
-      this.agentOwnership.assignNew(id, owner);
+      const syncEnabled = options.syncEnabled ?? (owner ? this.remoteCloudSyncEnabled(owner) : false);
+      this.agentOwnership.assignNew(id, owner, { syncEnabled });
     });
     return this.getAgent(id)!;
   }

@@ -33,8 +33,13 @@ const create = (initial: RemoteSettingsState = state) => {
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('device management store', () => {
-  test('does not query without login or advertised support', async () => {
-    for (const initial of [{ ...state, owner: null }, { ...state, deviceConnectionManagementSupported: false }]) {
+  test('does not query without login, cloud sync enabled, or advertised support', async () => {
+    for (const initial of [
+      { ...state, owner: null },
+      { ...state, enabled: false, cloudSyncEnabled: false },
+      { ...state, enabled: false, cloudSyncEnabled: false, deviceConnectionManagementSupported: undefined },
+      { ...state, deviceConnectionManagementSupported: false },
+    ]) {
       const h = create(initial); const stop = h.service.subscribe(() => undefined);
       await h.service.refresh();
       expect(h.api.queryConnections).not.toHaveBeenCalled();

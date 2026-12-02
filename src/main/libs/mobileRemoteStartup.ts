@@ -1,5 +1,5 @@
 import { AuthAccessPolicy } from '../../shared/auth/constants';
-import type { RemoteOwner } from '../../shared/remote/constants';
+import { CloudSyncDefaultPolicy, type RemoteOwner } from '../../shared/remote/constants';
 
 export interface CloudSyncStartupPreference {
   cloudSyncEnabled: boolean;
@@ -38,12 +38,15 @@ export function resolveCloudSyncStartupPreference(
   options: {
     requiresExplicitEnable?: boolean;
     authAccessPolicy?: AuthAccessPolicy;
+    cloudSyncDefaultPolicy?: CloudSyncDefaultPolicy;
     defaultRemoteControlEnabled?: boolean;
   } = {},
 ): CloudSyncStartupPreference {
   if (!owner) return { cloudSyncEnabled: false, remoteControlEnabled: false };
   const explicitRequired = Boolean(
-    options.requiresExplicitEnable || options.authAccessPolicy === AuthAccessPolicy.LegacyOptional,
+    options.requiresExplicitEnable
+    || options.cloudSyncDefaultPolicy === CloudSyncDefaultPolicy.LegacyDefaultOff
+    || options.authAccessPolicy === AuthAccessPolicy.LegacyOptional,
   );
   const defaultRemote = options.defaultRemoteControlEnabled ?? false;
 

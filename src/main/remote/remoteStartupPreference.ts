@@ -1,5 +1,5 @@
 import { AuthAccessPolicy } from '../../shared/auth/constants';
-import { RemoteHistoryRestore, type RemoteOwner } from '../../shared/remote/constants';
+import { CloudSyncDefaultPolicy, RemoteHistoryRestore, type RemoteOwner } from '../../shared/remote/constants';
 import {
   type CloudSyncStartupPreference,
   normalizeCloudSyncPreference,
@@ -13,6 +13,7 @@ type StoredStartupEntry = boolean | { cloudSyncEnabled?: unknown; remoteControlE
 
 export interface ReadCloudSyncPreferenceOptions {
   authAccessPolicy?: AuthAccessPolicy;
+  cloudSyncDefaultPolicy?: CloudSyncDefaultPolicy;
   defaultRemoteControlEnabled?: boolean;
 }
 
@@ -31,6 +32,17 @@ const parseStoredStartupEntry = (
   }
   return null;
 };
+
+export function hasExplicitCloudSyncStartupPreference(
+  store: RemoteStore,
+  owner: RemoteOwner | null,
+  route: string,
+): boolean {
+  if (!owner) return false;
+  const endpoint = normalizePublicationRoute(route);
+  const preferences = store.get<Record<string, StoredStartupEntry>>(preferenceKey(owner));
+  return Boolean(preferences && Object.hasOwn(preferences, endpoint) && parseStoredStartupEntry(preferences[endpoint]) !== null);
+}
 
 export function saveCloudSyncStartupPreference(
   store: RemoteStore,
@@ -67,8 +79,16 @@ export function readCloudSyncStartupPreference(
     return parseStoredStartupEntry(preferences[endpoint]) ?? { cloudSyncEnabled: false, remoteControlEnabled: false };
   }
   const requiresExplicit = Boolean(
-    store.get(RemoteHistoryRestore.NamespaceKey) || options.authAccessPolicy === AuthAccessPolicy.LegacyOptional,
+    store.get(RemoteHistoryRestore.NamespaceKey)
+    || options.cloudSyncDefaultPolicy === CloudSyncDefaultPolicy.LegacyDefaultOff
+    || options.authAccessPolicy === AuthAccessPolicy.LegacyOptional,
   );
+  // Legacy installations and restored backups require an explicit user choice stored in `desktopStartup`.
+  // Older remote builds wrote `settings:<target>:<suffix>` with `{ enabled: true }` automatically on boot
+  // without user interaction, so never treat that legacy settings blob as explicit consent.
+  if (requiresExplicit) {
+    return { cloudSyncEnabled: false, remoteControlEnabled: false };
+  }
   const defaultRemote = options.defaultRemoteControlEnabled ?? false;
   const { target, hasRoutes } = remoteStartupTarget(store, owner, route);
   const suffix = owner.userId + ':' + owner.scopeKey;
@@ -76,16 +96,16 @@ export function readCloudSyncStartupPreference(
     const saved = store.get(`settings:${target}:${suffix}`);
     if (saved !== null) {
       return resolveCloudSyncStartupPreference(owner, saved, {
-        requiresExplicitEnable: requiresExplicit,
+        requiresExplicitEnable: false,
         defaultRemoteControlEnabled: defaultRemote,
       });
     }
-    if (!requiresExplicit && !preferences) {
+    if (!preferences) {
       return normalizeCloudSyncPreference(true, defaultRemote);
     }
     return { cloudSyncEnabled: false, remoteControlEnabled: false };
   }
-  if (preferences || hasRoutes || requiresExplicit) {
+  if (preferences || hasRoutes) {
     return { cloudSyncEnabled: false, remoteControlEnabled: false };
   }
   // Before target negotiation, only a pending edit tagged with this endpoint can grant a legacy startup.
@@ -98,7 +118,7 @@ export function readCloudSyncStartupPreference(
     return { cloudSyncEnabled: false, remoteControlEnabled: false };
   }
   return resolveCloudSyncStartupPreference(owner, saved, {
-    requiresExplicitEnable: requiresExplicit,
+    requiresExplicitEnable: false,
     defaultRemoteControlEnabled: defaultRemote,
   });
 }

@@ -408,4 +408,77 @@ describe('OwnershipBatchAssociationService', () => {
     const candidates = taskSyncState.candidates(context, 10);
     expect(candidates.map(item => item.local_id)).toEqual(['newest', 'middle', 'oldest']);
   });
+
+  it('includes local-only owned tasks and custom agents in batch opt-in while excluding them from syncProgress until committed', async () => {
+    const f = createFixture();
+    const now = f.getNow();
+    // Create a local-only owned custom agent (as created while cloud sync was OFF).
+    f.agentOwnership.transaction(() => {
+      f.db.prepare("INSERT INTO agents VALUES('local-agent', 'Local Agent', 1, 1, '[]')").run();
+      f.agentOwnership.assignNew('local-agent', alicePersonal, { syncEnabled: false });
+      f.db.prepare("INSERT INTO agents VALUES('bob-local-agent', 'Bob Local', 1, 1, '[]')").run();
+      f.agentOwnership.assignNew('bob-local-agent', bobPersonal, { syncEnabled: false });
+    });
+    // Create local-only owned sessions for Alice and Bob, plus one already-synced session for Alice.
+    f.remote.transaction(() => {
+      f.db.prepare('INSERT INTO cowork_sessions VALUES (?,?,?,?,?,?,?,?)')
+        .run('alice-local-main', 'Alice Local Main', AgentId.Main, null, 'idle', now - 2000, now - 1000, '/workspace');
+      f.remote.assignNew('alice-local-main', alicePersonal, 'local_create', undefined, null, false);
+
+      f.db.prepare('INSERT INTO cowork_sessions VALUES (?,?,?,?,?,?,?,?)')
+        .run('alice-local-agent-task', 'Alice Local Agent Task', 'local-agent', null, 'idle', now - 2000, now - 1000, '/workspace');
+      f.remote.assignNew('alice-local-agent-task', alicePersonal, 'local_create', undefined, null, false);
+
+      f.db.prepare('INSERT INTO cowork_sessions VALUES (?,?,?,?,?,?,?,?)')
+        .run('bob-local-task', 'Bob Local Task', AgentId.Main, null, 'idle', now - 2000, now - 1000, '/workspace');
+      f.remote.assignNew('bob-local-task', bobPersonal, 'local_create', undefined, null, false);
+
+      f.db.prepare('INSERT INTO cowork_sessions VALUES (?,?,?,?,?,?,?,?)')
+        .run('alice-synced', 'Alice Synced', AgentId.Main, null, 'idle', now - 2000, now - 1000, '/workspace');
+      f.remote.assignNew('alice-synced', alicePersonal, 'local_create', undefined, null, true);
+    });
+
+    const summary = f.service.getLegacySummary();
+    expect(summary).toMatchObject({
+      unassociatedSessionCount: 2, // alice-local-main + alice-local-agent-task (not bob-local-task, not alice-synced)
+      unassociatedAgentCount: 3, // writer + empty-agent (anonymous) + local-agent (local-only owned by Alice)
+      syncProgress: {
+        totalOwned: 1, // ONLY alice-synced (local-only owned tasks must not inflate totalOwned/pendingCount)
+        pendingCount: 1,
+      },
+    });
+
+    // Even when server does NOT support agent_ownership_claim_v1, already-owned local-only custom agents
+    // can be opted into cloud sync directly, while truly anonymous agents (writer, empty-agent) stay deferred.
+    f.setOwnershipClaimSupported(false);
+    const preview = f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy, includeItems: true });
+    expect(preview).toMatchObject({
+      eligible: true,
+      eligibleSessionCount: 2,
+      eligibleAgentCount: 1, // local-agent
+      deferredAgentCount: 2, // writer + empty-agent
+    });
+
+    const result = await f.service.commitBatch({
+      planId: preview.planId,
+      planVersion: preview.planVersion,
+      accountGeneration: preview.accountGeneration,
+      requestId: 'req-local-only-batch',
+    });
+    expect(result.status).toBe(OwnershipBatchStatus.Partial);
+    expect(result.committedSessionIds.sort()).toEqual(['alice-local-agent-task', 'alice-local-main']);
+    expect(result.committedAgentIds).toEqual(['local-agent']);
+    expect(result.deferredAgentIds.sort()).toEqual(['empty-agent', 'writer']);
+
+    expect(f.remote.sync('alice-local-main')).not.toBeNull();
+    expect(f.remote.sync('alice-local-agent-task')).not.toBeNull();
+    expect(f.agentOwnership.get('local-agent')).toMatchObject({
+      ownerKind: AgentOwnerKind.Owned,
+      owner: alicePersonal,
+      cloudSyncEnabled: true,
+    });
+    // Bob's local-only data stays untouched.
+    expect(f.remote.sync('bob-local-task')).toBeNull();
+    expect(f.agentOwnership.get('bob-local-agent')?.cloudSyncEnabled).toBe(false);
+  });
 });

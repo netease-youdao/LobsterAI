@@ -96,7 +96,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     remoteLocalStorageUnavailable: '无法访问本机远程凭据文件，请检查文件权限和磁盘后重新检查。',
     remoteInitializationUnavailable: '本机远程模块未能初始化，请重新检查或联系技术支持。',
     ...messageEditTranslations.zh,
-    mcpOAuthPageBrand: 'LobsterAI 有道龙虾',
+    mcpOAuthPageBrand: 'LobsterAI',
     mcpOAuthPageContext: '连接器授权',
     mcpNotionOAuthPageTitle: '已收到 Notion 授权',
     mcpNotionOAuthPageClose: '你可以关闭此页，',

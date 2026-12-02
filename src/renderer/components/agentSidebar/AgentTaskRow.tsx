@@ -1,6 +1,5 @@
 import { ShareIcon } from '@heroicons/react/20/solid';
 import { PuzzlePieceIcon } from '@heroicons/react/24/outline';
-import { OwnershipTargetKind } from '@shared/ownership/constants';
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
@@ -18,7 +17,6 @@ import ListChecksIcon from '../icons/ListChecksIcon';
 import LoadingIcon from '../icons/LoadingIcon';
 import PushPinIcon from '../icons/PushPinIcon';
 import TrashIcon from '../icons/TrashIcon';
-import OwnershipMenuItems from '../ownership/OwnershipMenuItems';
 import AgentTaskDeleteDialog from './AgentTaskDeleteDialog';
 import AgentTaskHoverCard, {
   type AgentTaskHoverCardMeta,
@@ -420,7 +418,6 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
       role="menu"
       onKeyDown={handleMenuKeyDown}
     >
-      <OwnershipMenuItems target={{ kind: OwnershipTargetKind.Task, id: task.id }} onAction={closeMenu} className={menuItemClassName} />
       {showBatchOption && (
         <button
           type="button"
@@ -716,7 +713,6 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
 
       {hoverAnchor && hoverMeta && (
         <AgentTaskHoverCard
-          sessionId={task.id}
           anchor={hoverAnchor}
           title={displayTitle}
           timestamp={taskTimestamp}

@@ -1079,6 +1079,29 @@ export class RemoteStore {
     this.db.prepare('INSERT INTO remote_sync(local_id,session_id) VALUES (?,?)').run(sessionId, randomUUID());
     this.markProjectionDirty(sessionId);
   }
+  /** True when a session is locally isolated to `actor` (created while cloud sync was off) and not opted into cloud sync. */
+  isLocalOnlyOwned(sessionId: string, actor: RemoteOwner | null): boolean {
+    if (!actor) return false;
+    const record = this.ownershipRecord(sessionId);
+    return Boolean(
+      record
+      && record.ownership_status === 'confirmed'
+      && record.owner_user_id === actor.userId
+      && record.owner_scope_key === actor.scopeKey
+      && !this.sync(sessionId),
+    );
+  }
+  /** Opt an already-owned local-only session into cloud sync without altering its account ownership record. */
+  enableCloudSyncForOwned(sessionId: string, owner: RemoteOwner): void {
+    if (!this.db.inTransaction || this.depth === 0) throw new Error('Cloud sync opt-in requires a trusted session transaction');
+    if (!this.db.prepare('SELECT 1 FROM cowork_sessions WHERE id=?').get(sessionId)
+      || !this.isLocalOnlyOwned(sessionId, owner)) {
+      throw new Error('Only local-only sessions owned by the current account can enable cloud sync');
+    }
+    this.publicationOrigins.associate(RemotePublicationKind.Session, sessionId, owner, hasNoRemotePublicationAuthority(this.db, sessionId));
+    this.db.prepare('INSERT INTO remote_sync(local_id,session_id) VALUES (?,?)').run(sessionId, randomUUID());
+    this.markProjectionDirty(sessionId);
+  }
   /** Read-only restore records may only disclose local history to their original account and space. */
   assertHistoryReader(sessionId: string, actor: RemoteOwner | null): boolean {
     const row = this.ownershipRecord(sessionId);
@@ -1115,16 +1138,23 @@ export class RemoteStore {
     const run = this.run(sessionId);
     if (!run || run.runId !== binding.runId || terminal.has(run.status)) throw new Error('REMOTE_QUARANTINE_STOP_UNVERIFIED');
   }
-  assignNew(sessionId: string, owner: RemoteOwner | null, source: string, parentId?: string, publicationSourceId?: string): void {
+  assignNew(sessionId: string, owner: RemoteOwner | null, source: string, parentId?: string, publicationSourceId?: string, syncEnabled = true): void {
     if (owner && (!this.db.inTransaction || this.depth === 0)) throw new Error('Ownership must be recorded in the creation transaction');
     if (source === 'bound_automation') this.publicationOrigins.inheritAutomationSession(sessionId, publicationSourceId, owner);
-    else this.publicationOrigins.capture(RemotePublicationKind.Session, sessionId, owner, parentId);
+    else if (!owner || syncEnabled) this.publicationOrigins.capture(RemotePublicationKind.Session, sessionId, owner, parentId);
     if (!owner) return;
     this.db.prepare('INSERT INTO cowork_session_ownership VALUES (?,?,?,?,?,?)').run(sessionId, owner.userId, owner.scopeKey, 'confirmed', source, Date.now());
     this.signOwnership(sessionId, owner);
-    this.db.prepare('INSERT INTO remote_sync(local_id,session_id) VALUES (?,?)').run(sessionId, randomUUID());
+    if (syncEnabled) {
+      this.db.prepare('INSERT INTO remote_sync(local_id,session_id) VALUES (?,?)').run(sessionId, randomUUID());
+    }
   }
-  inheritNew(sessionId: string, parentId: string): void { this.assignNew(sessionId, this.owner(parentId), 'inherited_parent', parentId); }
+  inheritNew(sessionId: string, parentId: string, syncEnabled?: boolean): void {
+    const parentOwner = this.owner(parentId);
+    const parentSynced = Boolean(parentOwner && this.sync(parentId));
+    const effectiveSync = syncEnabled === undefined ? parentSynced : Boolean(parentSynced && syncEnabled);
+    this.assignNew(sessionId, parentOwner, 'inherited_parent', parentId, undefined, effectiveSync);
+  }
   /** Capture before asynchronous automation creation, so a service switch cannot relabel its source. */
   prepareSourceBinding(owner: RemoteOwner | null, parentSessionId?: string): (sourceId: string) => void {
     const actor = owner ? { ...owner } : null;
@@ -1574,6 +1604,11 @@ export class RemoteStore {
           remoteLogMessage('debug', '[RemoteSync] Projection skipped', { localSessionId: id, reason: 'owner_not_confirmed' });
           continue;
         }
+        const before = this.sync(id);
+        if (!before) {
+          remoteLogMessage('debug', '[RemoteSync] Projection skipped', { localSessionId: id, reason: 'local_only' });
+          continue;
+        }
         if (!sameOwner(owner, this.enabledOwner)) {
           remoteLogMessage('debug', '[RemoteSync] Snapshot required while synchronization disabled', { localSessionId: id });
           this.requireSnapshot(id);
@@ -1581,7 +1616,6 @@ export class RemoteStore {
         }
         const hasAgentChanges = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_ownership_dirty'").get();
         const summaryOnly = !contentDirty && Boolean(hasAgentChanges && this.db.prepare(`SELECT 1 FROM cowork_sessions s JOIN agent_ownership_dirty a ON a.agent_id=s.agent_id WHERE s.id=?`).get(id));
-        const before = this.sync(id);
         try {
           this.project(id, summaryOnly);
           if (!summaryOnly) this.db.prepare('DELETE FROM remote_privacy_rebuilds WHERE session_id=? AND revision<=?').run(id, this.projectionRevision(id));
@@ -1599,7 +1633,7 @@ export class RemoteStore {
       }
       // Anonymous artifact triggers have no remote_dirty counterpart; they need no durable projection marker.
       this.db.prepare(`DELETE FROM remote_content_dirty WHERE NOT EXISTS (SELECT 1 FROM remote_dirty d WHERE d.session_id=remote_content_dirty.session_id)
-        AND NOT EXISTS (SELECT 1 FROM cowork_session_ownership o WHERE o.session_id=remote_content_dirty.session_id AND o.ownership_status='confirmed')`).run();
+        AND NOT EXISTS (SELECT 1 FROM cowork_session_ownership o JOIN remote_sync s ON s.local_id=o.session_id WHERE o.session_id=remote_content_dirty.session_id AND o.ownership_status='confirmed')`).run();
       if (processed) this.changeVersion++;
     } finally { this.publishing = false; }
   }

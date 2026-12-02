@@ -15,7 +15,9 @@ import {
   getPortalProfileUrl,
   getPortalRechargeUrl,
   getPortalSubscriptionTrialUrl,
+  MobileAppEntryKind,
   PortalPricingKeyfrom,
+  resolveMobileAppEntry,
 } from './endpoints';
 
 const mockTestMode = (testMode: boolean) => {
@@ -122,4 +124,16 @@ test('unrelated banners keep their configured destinations', () => {
     'https://example.com/?trialCampaign=fall',
     'https://lobsterai.youdao.com/portal#/?tab=boost',
   ]) expect(getClientBannerTargetUrl(url, '充值加赠')).toBe(url);
+});
+
+test('mobile QR entry uses the app landing page only when a valid https url is configured', () => {
+  const officialSite = { kind: MobileAppEntryKind.OfficialSite, url: 'https://lobsterai.youdao.com/' };
+  expect(resolveMobileAppEntry('')).toEqual(officialSite);
+  expect(resolveMobileAppEntry('   ')).toEqual(officialSite);
+  expect(resolveMobileAppEntry('not a url')).toEqual(officialSite);
+  expect(resolveMobileAppEntry('http://lobsterai.youdao.com/app')).toEqual(officialSite);
+  expect(resolveMobileAppEntry(' https://lobsterai.youdao.com/app ')).toEqual({
+    kind: MobileAppEntryKind.AppDownload,
+    url: 'https://lobsterai.youdao.com/app',
+  });
 });

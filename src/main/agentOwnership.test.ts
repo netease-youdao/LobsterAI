@@ -259,3 +259,93 @@ test.each(['local', 'run', 'inbox', 'approval'])('deletion rejects %s in-flight 
   expect(() => ownership.assertDeletable('legacy', ownerA)).toThrowError(expect.objectContaining({ code: AgentAccessErrorCode.Busy }));
   expect(store.getAgent('legacy')).not.toBeNull();
 });
+
+test('custom agents created while cloud sync is off stay local-only with account isolation until explicitly enabled', () => {
+  const { db, store, ownership } = fixture();
+  let syncEnabled = false;
+  store.remoteCloudSyncEnabled = () => syncEnabled;
+
+  const localAgent = store.createAgent({ name: 'Local Only Private' }, ownerA);
+  expect(ownership.get(localAgent.id)).toMatchObject({
+    ownerKind: AgentOwnerKind.Owned,
+    owner: ownerA,
+    cloudSyncEnabled: false,
+  });
+  expect(ownership.canView(localAgent.id, ownerA)).toBe(true);
+  expect(ownership.canView(localAgent.id, ownerB)).toBe(false);
+  expect(ownership.canView(localAgent.id, null)).toBe(false);
+  expect(ownership.canPublish(localAgent.id, ownerA)).toBe(false);
+  expect(ownership.isLocalOnlyOwned(localAgent.id, ownerA)).toBe(true);
+  expect(ownership.isLocalOnlyOwned(localAgent.id, ownerB)).toBe(false);
+  expect(
+    db.prepare("SELECT 1 FROM remote_publication_origins WHERE kind='agent' AND local_id=?").get(localAgent.id),
+  ).toBeUndefined();
+
+  // Re-enabling cloud sync must NOT retroactively publish previously created local-only agents,
+  // while newly created agents DO become cloud-syncable.
+  syncEnabled = true;
+  expect(ownership.get(localAgent.id)?.cloudSyncEnabled).toBe(false);
+  expect(ownership.canPublish(localAgent.id, ownerA)).toBe(false);
+
+  const syncedAgent = store.createAgent({ name: 'Synced Private' }, ownerA);
+  expect(ownership.get(syncedAgent.id)).toMatchObject({
+    ownerKind: AgentOwnerKind.Owned,
+    owner: ownerA,
+    cloudSyncEnabled: true,
+  });
+  expect(ownership.canPublish(syncedAgent.id, ownerA)).toBe(true);
+
+  // Explicit opt-in enables cloud sync on the local-only owned agent without changing its owner.
+  const versionBefore = BigInt(ownership.get(localAgent.id)!.version);
+  ownership.transaction(() => {
+    ownership.enableCloudSyncForOwned(localAgent.id, ownerA, 5000);
+  });
+  expect(ownership.get(localAgent.id)).toMatchObject({
+    ownerKind: AgentOwnerKind.Owned,
+    owner: ownerA,
+    cloudSyncEnabled: true,
+    version: String(versionBefore + 1n),
+  });
+  expect(ownership.canPublish(localAgent.id, ownerA)).toBe(true);
+  expect(ownership.isLocalOnlyOwned(localAgent.id, ownerA)).toBe(false);
+});
+
+test('migrating an older 8-column agent_ownership table adds cloud_sync_enabled and rebuilds insert trigger', () => {
+  const db = new Database(':memory:');
+  databases.push(db);
+  db.exec(`
+    CREATE TABLE agents(id TEXT PRIMARY KEY,name TEXT NOT NULL,created_at INTEGER DEFAULT 1,updated_at INTEGER DEFAULT 1);
+    CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,agent_id TEXT,status TEXT,title TEXT,created_at INTEGER,updated_at INTEGER);
+    CREATE TABLE cowork_messages(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,content TEXT,metadata TEXT,created_at INTEGER,sequence INTEGER);
+    CREATE TABLE agent_ownership(
+      agent_id TEXT PRIMARY KEY,
+      owner_kind TEXT NOT NULL,
+      owner_user_id TEXT,
+      owner_scope_key TEXT,
+      version INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      deleted_at INTEGER
+    );
+    CREATE TRIGGER agent_ownership_insert AFTER INSERT ON agents BEGIN
+      INSERT INTO agent_ownership VALUES(NEW.id,'quarantined',NULL,NULL,1,1,1,NULL);
+    END;
+    INSERT INTO agents(id,name) VALUES('main','LobsterAI'),('legacy','Legacy'),('owned-old','Owned Old');
+    DELETE FROM agent_ownership;
+    INSERT INTO agent_ownership VALUES('main','default',NULL,NULL,1,1,1,NULL);
+    INSERT INTO agent_ownership VALUES('legacy','anonymous',NULL,NULL,1,1,1,NULL);
+    INSERT INTO agent_ownership VALUES('owned-old','owned','1001','personal',2,1,1,NULL);
+  `);
+
+  const ownership = new AgentOwnerStore(db);
+  expect(ownership.get(AgentId.Main)?.cloudSyncEnabled).toBe(true);
+  expect(ownership.get('legacy')?.cloudSyncEnabled).toBe(false);
+  expect(ownership.get('owned-old')?.cloudSyncEnabled).toBe(true);
+
+  // Trigger must use an explicit column list so new inserts succeed after adding cloud_sync_enabled.
+  db.prepare("INSERT INTO agents(id,name) VALUES('late-after-upgrade','Late')").run();
+  expect(ownership.get('late-after-upgrade')).toMatchObject({
+    ownerKind: AgentOwnerKind.Quarantined,
+    cloudSyncEnabled: false,
+  });
+});

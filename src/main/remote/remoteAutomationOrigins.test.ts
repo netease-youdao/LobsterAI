@@ -50,7 +50,7 @@ function fixture() {
   // Notification delivery and unrelated UI reads are outside this fixture.
   const sessions = new Map<string, CoworkSession>();
   const cowork = Object.assign(Object.create(CoworkStore.prototype) as CoworkStore, {
-    db, remote, remoteCreationOwner: () => owner,
+    db, remote, remoteCreationOwner: () => owner, remoteCloudSyncEnabled: () => true,
     writeSessionProjections: <T>(_ids: readonly string[], operation: () => T): T => remote.transaction(operation),
     getSession: (id: string) => sessions.get(id) ?? null,
     getSessionIdByScheduledTaskId: (id: string, agentId: string) => [...sessions.values()]

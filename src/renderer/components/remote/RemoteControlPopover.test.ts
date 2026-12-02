@@ -10,10 +10,8 @@ import { getRemotePopoverPosition, RemoteControlPopover } from './RemoteControlP
 
 const harness = vi.hoisted(() => ({
   snapshot: { state: null as RemoteSettingsState | null, busy: false, error: null as string | null },
-  summarySnapshot: { summary: null as { unassociatedSessionCount: number } | null, loading: false },
   submit: vi.fn(async () => true),
   requestEnableCloudSync: vi.fn(async () => true),
-  openBatch: vi.fn(async () => undefined),
   buttons: [] as React.ButtonHTMLAttributes<HTMLButtonElement>[],
   switches: [] as Array<{ checked: boolean; disabled?: boolean; onClick: () => void | Promise<void> }>,
 }));
@@ -24,12 +22,8 @@ vi.mock('../../services/remoteSettings', () => ({ remoteSettingsService: {
   refresh: vi.fn(async () => undefined),
 } }));
 vi.mock('../../services/ownershipBatch', () => ({
-  LegacyBatchModalMode: { EnableCloudSync: 'enable_cloud_sync', AutoPrompt: 'auto_prompt', Manual: 'manual' },
   ownershipBatchService: {
-    getSummarySnapshot: () => harness.summarySnapshot,
-    subscribeSummary: () => () => undefined,
     requestEnableCloudSync: harness.requestEnableCloudSync,
-    openBatch: harness.openBatch,
   },
 }));
 vi.mock('../settings/SettingsSwitch', () => ({ default: (props: {
@@ -65,11 +59,9 @@ const render = (loginAllowed = true) => {
 
 beforeEach(() => {
   harness.snapshot = { state: connected, busy: false, error: null };
-  harness.summarySnapshot = { summary: null, loading: false };
   harness.switches = []; harness.buttons = [];
   harness.submit.mockClear();
   harness.requestEnableCloudSync.mockClear();
-  harness.openBatch.mockClear();
   const logError = console.error;
   vi.spyOn(console, 'error').mockImplementation((message: unknown, ...args: unknown[]) => {
     if (typeof message === 'string' && message.includes('useLayoutEffect does nothing on the server')) return;
@@ -193,19 +185,25 @@ describe('mobile connection popover', () => {
     expect(html).not.toContain('Private alias');
   });
 
-  test('content faults have a neutral management entry without a second task list or connection failure', () => {
-    harness.snapshot.state = { ...connected, sessionSyncStatus: RemoteSyncStatus.Error,
-      syncHealth: { status: RemoteSyncHealthStatus.Degraded, failedSessions: 1, pendingSessions: 1,
-        oldestPendingAt: null, lastSuccessfulSyncAt: null, observedAt: '2026-10-27T00:00:00Z' } };
-    const { html, onClose, onOpenDeviceManagement } = render();
-    expect(html).toContain(i18nService.t('remoteTaskContentIncomplete'));
-    expect(html).not.toContain('role="alert"'); expect(html).not.toContain('<details');
-    expect(html).not.toContain(i18nService.t('remoteConnectionAttention'));
-    expect(html).toContain('text-xs text-secondary');
-    const details = harness.buttons.find(button => button.children === i18nService.t('remoteTaskContentViewDetails'));
-    expect(details).toBeDefined(); details?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
-    expect(onClose).toHaveBeenCalledOnce(); expect(onOpenDeviceManagement).toHaveBeenCalledOnce();
-    expect(harness.submit).not.toHaveBeenCalled();
+  test('does not duplicate task content sync notices or legacy history sync actions in the phone popover', () => {
+    harness.snapshot.state = {
+      ...connected,
+      sessionSyncStatus: RemoteSyncStatus.Error,
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Degraded,
+        failedSessions: 1,
+        pendingSessions: 5,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-10-27T00:00:00Z',
+      },
+    };
+    const { html } = render();
+    expect(html).not.toContain(i18nService.t('remoteTaskContentIncomplete'));
+    expect(html).not.toContain(i18nService.t('remoteTaskContentViewDetails'));
+    expect(html).not.toContain(i18nService.t('cloudSyncOneClickSync'));
+    expect(html).not.toContain(i18nService.t('remoteBatchSyncProgress').split('{pending}')[0]);
+    expect(html).not.toContain('<details');
   });
 
   test('uncertain persistence still gets an explicit retry message', () => {

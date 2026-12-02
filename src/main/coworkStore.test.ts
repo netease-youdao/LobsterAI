@@ -2681,3 +2681,61 @@ test('getSession populates imPlatform from im_session_mappings and returns null 
   db.prepare('UPDATE im_session_mappings SET platform = ? WHERE cowork_session_id = ?').run('feishu:bot-2', imSession.id);
   expect(store.getSession(imSession.id)?.userQuestionsDisabled).toBe(true);
 });
+
+test('sessions and forks created while cloud sync is off retain local owner isolation without remote_sync rows', () => {
+  const ownerA = { userId: 'u-a', scopeKey: 'personal' };
+  const ownerB = { userId: 'u-b', scopeKey: 'personal' };
+  let cloudSyncOn = false;
+  store.remoteCloudSyncEnabled = () => cloudSyncOn;
+
+  const localSession = store.createSession('Local Task', '/tmp/local', '', 'local', [], 'main', '', {
+    owner: ownerA,
+  });
+  expect(store.remote.owner(localSession.id)).toEqual(ownerA);
+  expect(store.remote.sync(localSession.id)).toBeNull();
+  expect(store.remote.isLocalOnlyOwned(localSession.id, ownerA)).toBe(true);
+  expect(store.remote.isLocalOnlyOwned(localSession.id, ownerB)).toBe(false);
+  expect(() => store.remote.assertActor(localSession.id, ownerA)).not.toThrow();
+  expect(() => store.remote.assertActor(localSession.id, ownerB)).toThrow();
+  expect(() => store.remote.assertActor(localSession.id, null)).toThrow();
+  expect(store.listSessions(50, 0, undefined, ownerA).map(s => s.id)).toContain(localSession.id);
+  expect(store.listSessions(50, 0, undefined, ownerB).map(s => s.id)).not.toContain(localSession.id);
+  expect(
+    db.prepare("SELECT 1 FROM remote_publication_origins WHERE kind='session' AND local_id=?").get(localSession.id),
+  ).toBeUndefined();
+
+  // Adding messages while local-only must not create a remote_sync row or mark it for cloud upload.
+  store.addMessage(localSession.id, { type: 'user', content: 'hello local' });
+  expect(store.remote.sync(localSession.id)).toBeNull();
+
+  // Forking a local-only session keeps the fork local-only even after cloud sync is turned back on.
+  cloudSyncOn = true;
+  const forkOfLocal = store.forkSession({ sourceSessionId: localSession.id, title: 'Fork of Local' });
+  expect(store.remote.owner(forkOfLocal.id)).toEqual(ownerA);
+  expect(store.remote.sync(forkOfLocal.id)).toBeNull();
+  expect(store.remote.isLocalOnlyOwned(forkOfLocal.id, ownerA)).toBe(true);
+
+  // Turning cloud sync on does not silently attach remote_sync to tasks created while off,
+  // while newly created tasks DO receive remote_sync rows.
+  expect(store.remote.sync(localSession.id)).toBeNull();
+  const syncedSession = store.createSession('Synced Task', '/tmp/synced', '', 'local', [], 'main', '', {
+    owner: ownerA,
+  });
+  expect(store.remote.owner(syncedSession.id)).toEqual(ownerA);
+  expect(store.remote.sync(syncedSession.id)).not.toBeNull();
+  expect(store.remote.isLocalOnlyOwned(syncedSession.id, ownerA)).toBe(false);
+
+  // Forking a synced session while cloud sync is off keeps the fork local-only.
+  cloudSyncOn = false;
+  const forkWhileOff = store.forkSession({ sourceSessionId: syncedSession.id, title: 'Fork While Off' });
+  expect(store.remote.owner(forkWhileOff.id)).toEqual(ownerA);
+  expect(store.remote.sync(forkWhileOff.id)).toBeNull();
+  expect(store.remote.isLocalOnlyOwned(forkWhileOff.id, ownerA)).toBe(true);
+
+  // Explicit syncEnabled: true override (e.g. mobile-initiated create_session) still creates remote_sync.
+  const explicitSynced = store.createSession('Mobile Task', '/tmp/mobile', '', 'local', [], 'main', '', {
+    owner: ownerA,
+    syncEnabled: true,
+  });
+  expect(store.remote.sync(explicitSynced.id)).not.toBeNull();
+});
