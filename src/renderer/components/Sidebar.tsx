@@ -1,7 +1,6 @@
-import { CloudArrowUpIcon, ExclamationTriangleIcon, PuzzlePieceIcon } from '@heroicons/react/24/outline';
+import { ExclamationTriangleIcon, PuzzlePieceIcon } from '@heroicons/react/24/outline';
 import { AgentId } from '@shared/agent';
 import { ENABLE_EXPERT_PLAZA_UI } from '@shared/featureFlags';
-import { OwnershipBatchScope } from '@shared/ownership/constants';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
@@ -21,7 +20,6 @@ import {
 } from '../services/dshHost';
 import { i18nService } from '../services/i18n';
 import { LogReporterAction, reportYdAnalyzer } from '../services/logReporter';
-import { LegacyBatchModalMode, ownershipBatchService } from '../services/ownershipBatch';
 import { RootState } from '../store';
 import {
   selectCoworkSessions,
@@ -635,22 +633,6 @@ const Sidebar: React.FC<SidebarProps> = ({
     setShowBatchDeleteConfirm(true);
   }, [batchAgentId, getBatchSelectionSummary, selectedKeys.size]);
 
-  const handleBatchSyncClick = useCallback(() => {
-    if (selectedKeys.size === 0 || !isLoggedIn) return;
-    const sessionIds = Array.from(selectedKeys)
-      .filter((key) => batchSelectableKeySet.size === 0 || batchSelectableKeySet.has(key))
-      .map((key) => batchSelectableItemByKey.get(key))
-      .filter((item): item is AgentSidebarBatchItem => Boolean(item && item.kind === AgentSidebarBatchItemKind.Session))
-      .map((item) => item.sessionId);
-    if (sessionIds.length === 0) return;
-    handleExitBatchMode();
-    void ownershipBatchService.openBatch({
-      mode: LegacyBatchModalMode.Manual,
-      scope: OwnershipBatchScope.Selected,
-      sessionIds,
-    });
-  }, [batchSelectableItemByKey, batchSelectableKeySet, handleExitBatchMode, isLoggedIn, selectedKeys]);
-
   const handleBatchDelete = useCallback(async () => {
     if (selectedKeys.size === 0) return;
     const items = Array.from(selectedKeys)
@@ -1086,21 +1068,6 @@ const Sidebar: React.FC<SidebarProps> = ({
               />
               <span className="truncate">{i18nService.t('batchSelectAll')}</span>
             </label>
-            {isLoggedIn && (
-              <button
-                type="button"
-                onClick={handleBatchSyncClick}
-                disabled={selectedKeys.size === 0}
-                className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2.5 text-[13px] font-medium transition-colors ${
-                  selectedKeys.size > 0
-                    ? 'bg-primary text-white hover:bg-primary-hover'
-                    : 'cursor-not-allowed bg-gray-200 text-gray-400 dark:bg-gray-700 dark:text-gray-500'
-                }`}
-              >
-                <CloudArrowUpIcon className="h-3.5 w-3.5" />
-                {i18nService.t('batchSyncToAccount')} ({selectedKeys.size})
-              </button>
-            )}
             <button
               type="button"
               onClick={handleBatchDeleteClick}

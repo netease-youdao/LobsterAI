@@ -5,7 +5,7 @@ import {
   RemoteSyncTaskIssueSource,
   RemoteSyncTaskIssueStatus,
 } from '@shared/remote/constants';
-import React, { useEffect, useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
 import { i18nService } from '../../services/i18n';
 import { ownershipService } from '../../services/ownership';
@@ -233,6 +233,17 @@ export function resolveCloudSyncCardStatus(
     };
   }
 
+  if (contentSummary?.key === 'remoteTaskContentUnknown') {
+    return {
+      ...channelBadge,
+      syncNotice: {
+        tone: SyncNoticeTone.Amber,
+        message: t('remoteTaskContentUnknown'),
+        showTaskDetails: Boolean(contentSummary.detailsUnavailable || contentSummary.issues.length > 0),
+      },
+    };
+  }
+
   if (online && state?.syncHealth?.status === RemoteSyncHealthStatus.Syncing && pendingSessions > 0) {
     return {
       ...channelBadge,
@@ -283,6 +294,29 @@ export function resolveCloudSyncCardStatus(
   };
 }
 
+/** Returns true when cloud sync is enabled and has an actionable error or unfinished task failure. */
+export function hasCloudSyncAttention(
+  state: RemoteSettingsState | null,
+  error: string | null,
+): boolean {
+  if (!state || needsRemoteSignIn(state) || !isCloudSyncEnabled(state)) return false;
+  if (error) return true;
+  if (remoteConnectionFailure(state)) return true;
+  const health = state.syncHealth;
+  if (!state.initializationFailure && !health?.statisticsUnavailable && (health?.pendingDeletions ?? 0) > 0) {
+    return true;
+  }
+  const failedSessions = health?.failedSessions ?? 0;
+  const contentSummary = remoteTaskContentSummary(state);
+  return (
+    failedSessions > 0
+    || Boolean(
+      contentSummary
+      && (contentSummary.issues.length > 0 || contentSummary.key === 'remoteTaskContentUnknown'),
+    )
+  );
+}
+
 const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
   onLogin,
   loginAllowed,
@@ -300,10 +334,30 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
   const [confirmDisableOpen, setConfirmDisableOpen] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [retryResult, setRetryResult] = useState<RemoteTaskRetryResult | null>(null);
+  const [logsOpening, setLogsOpening] = useState(false);
+  const [logsError, setLogsError] = useState(false);
+  const mountedRef = useRef(false);
+  const requestGenerationRef = useRef(0);
 
   const cloudSyncOn = isCloudSyncEnabled(state);
   const remoteControlOn = isRemoteControlEnabled(state);
   const signInRequired = needsRemoteSignIn(state);
+  const pendingDeletions = Boolean(
+    !state?.initializationFailure
+    && cloudSyncOn
+    && state?.accountEpoch
+    && !signInRequired
+    && !state.syncHealth?.statisticsUnavailable
+    && (state.syncHealth?.pendingDeletions ?? 0) > 0,
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    requestGenerationRef.current += 1;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!signInRequired) {
@@ -312,8 +366,11 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
   }, [signInRequired, state?.accountEpoch]);
 
   useEffect(() => {
+    requestGenerationRef.current += 1;
     setDetailsOpen(false);
     setRetryResult(null);
+    setLogsOpening(false);
+    setLogsError(false);
   }, [state?.accountEpoch]);
 
   const handleToggleCloudSync = () => {
@@ -401,6 +458,35 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
     if (busy || retryableTaskIds.length === 0) return;
     const result = await remoteSettingsService.retryTasks(retryableTaskIds);
     if (result) setRetryResult(result);
+  };
+
+  const handleOpenDiagnostics = async () => {
+    const current = remoteSettingsService.getSnapshot().state;
+    if (
+      logsOpening
+      || !pendingDeletions
+      || !state?.accountEpoch
+      || state.accountEpoch !== current?.accountEpoch
+      || remoteOwnerKey(state) !== remoteOwnerKey(current)
+      || !isCloudSyncEnabled(current)
+      || needsRemoteSignIn(current)
+    ) {
+      return;
+    }
+    const generation = requestGenerationRef.current;
+    const epoch = state.accountEpoch;
+    const stillCurrent = () => mountedRef.current
+      && generation === requestGenerationRef.current
+      && epoch === remoteSettingsService.getSnapshot().state?.accountEpoch;
+    setLogsOpening(true);
+    setLogsError(false);
+    try {
+      await window.electron.log.openFolder();
+    } catch {
+      if (stillCurrent()) setLogsError(true);
+    } finally {
+      if (stillCurrent()) setLogsOpening(false);
+    }
   };
 
   const retryResultMessage = retryResult
@@ -522,6 +608,9 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
             {contentSummary.truncated && (
               <p>{t('remoteTaskContentLimited')}</p>
             )}
+            {contentSummary.desktopOnly && (
+              <p>{t('remoteDesktopOnlyContent')}</p>
+            )}
           </div>
         )}
       </div>
@@ -628,6 +717,35 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
         {status.syncNotice && (
           <div className="px-4 py-2.5">
             {renderSyncNotice(status.syncNotice)}
+          </div>
+        )}
+
+        {pendingDeletions && (
+          <div className="px-4 py-2.5 text-xs leading-5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-2">
+                <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+                <span role="status" className="min-w-0 break-words text-secondary">
+                  {t('remoteDeletedTasksSyncPending')}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={logsOpening}
+                aria-busy={logsOpening}
+                onClick={() => {
+                  void handleOpenDiagnostics();
+                }}
+                className="shrink-0 font-medium text-primary transition-opacity hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {t('remoteOpenDiagnostics')}
+              </button>
+            </div>
+            {logsError && (
+              <p role="alert" className="mt-1 text-red-600 dark:text-red-400">
+                {t('remoteDiagnosticsOpenFailed')}
+              </p>
+            )}
           </div>
         )}
       </SettingsGroup>

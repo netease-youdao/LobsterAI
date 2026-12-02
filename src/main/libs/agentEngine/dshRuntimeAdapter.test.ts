@@ -427,9 +427,15 @@ describe('DshRuntimeAdapter', () => {
     expect(fakeClient.updateQueue).toHaveBeenCalled();
   });
 
-  test.each([false, true])('preserves original OpenClaw history on first DSH continuation (mobile model patch=%s)', async mobilePatch => {
+  test.each([
+    { mobilePatch: false, title: 'Original task title', nativeTitle: 'Original task title' },
+    { mobilePatch: true, title: 'Original task title', nativeTitle: 'Original task title' },
+    { mobilePatch: false, title: '测'.repeat(40), nativeTitle: '测'.repeat(26) },
+    { mobilePatch: false, title: '\u200b', nativeTitle: t('coworkDefaultSessionTitle') },
+  ])('continues OpenClaw history with title "$title" (mobile model patch=$mobilePatch)', async ({ mobilePatch, title, nativeTitle }) => {
     const { store, session } = createInMemoryStore({
       id: 'cw-legacy',
+      title,
       cwd: '/tmp/work',
       claudeSessionId: 'agent:main:legacy-openclaw',
       messages: [
@@ -452,12 +458,13 @@ describe('DshRuntimeAdapter', () => {
       }),
     } as unknown as DshTypertClient;
 
+    const bindSessionContext = vi.fn(async () => ({ ok: true }));
     const adapter = new DshRuntimeAdapter({
       hostManager: {
         start: vi.fn(async () => undefined),
         isReady: vi.fn(() => true),
         getClient: vi.fn(() => fakeClient),
-        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        bindSessionContext,
         deleteSessionFiles: vi.fn(async () => ({ ok: true })),
       },
       store,
@@ -483,6 +490,9 @@ describe('DshRuntimeAdapter', () => {
       await adapter.continueSession('cw-legacy', 'Continue where we left off');
 
       expect(session.claudeSessionId).toBe(`${DSH_SESSION_ID_PREFIX}dsh-new-99`);
+      expect(bindSessionContext).toHaveBeenCalledWith(expect.objectContaining({
+        sessionTitle: { desktopTitle: nativeTitle },
+      }));
       expect(sentText).toContain('<previous_conversation_context>');
       expect(sentText).toContain('Migrate LobsterAI from OpenClaw to DSH');
       expect(sentText).toContain('Old request');

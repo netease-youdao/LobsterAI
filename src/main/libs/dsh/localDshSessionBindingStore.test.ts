@@ -31,6 +31,25 @@ function createTestDb(): Database.Database {
 }
 
 describe('LocalDshSessionBindingStore', () => {
+  test('migrates an existing binding and scopes title receipts to its native session', () => {
+    const db = createTestDb();
+    db.prepare('INSERT INTO cowork_sessions (id) VALUES (?)').run('cw');
+    const old = new LocalDshSessionBindingStore(db);
+    old.upsertBinding({ coworkSessionId: 'cw', dshSessionId: 'native', syncedSeq: 3 });
+    db.exec('ALTER TABLE local_dsh_session_bindings DROP COLUMN title_seq');
+    const store = new LocalDshSessionBindingStore(db);
+    expect(store.getTitleSeq('native')).toBe(-1);
+    store.recordTitleSeq('cw', 'native', 9);
+    store.recordTitleSeq('cw', 'native', 4);
+    const reopened = new LocalDshSessionBindingStore(db);
+    expect(reopened.getTitleSeq('native')).toBe(9);
+    expect(reopened.getByCoworkSessionId('cw')?.syncedSeq).toBe(3);
+    reopened.upsertBinding({ coworkSessionId: 'cw', dshSessionId: 'fork' });
+    reopened.recordTitleSeq('cw', 'native', 12);
+    expect(reopened.getTitleSeq('fork')).toBe(-1);
+    db.close();
+  });
+
   test('upserts bindings, strips dsh: prefix, and monotonically advances synced_seq', () => {
     const db = createTestDb();
     db.prepare('INSERT INTO cowork_sessions (id, updated_at) VALUES (?, ?)').run('cw-1', 1000);

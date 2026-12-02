@@ -242,12 +242,14 @@ export const ownershipBatchService = {
     if (!group) return;
     const taskIds = group.tasks.map(task => task.id);
     const selectedSet = new Set(panel.selectedSessionIds);
-    const allSelected = taskIds.every(id => selectedSet.has(id));
+    const agentSet = new Set(panel.selectedAgentIds);
+    const allSelected = taskIds.length > 0
+      ? taskIds.every(id => selectedSet.has(id))
+      : agentSet.has(agentId);
     for (const id of taskIds) {
       if (allSelected) selectedSet.delete(id);
       else selectedSet.add(id);
     }
-    const agentSet = new Set(panel.selectedAgentIds);
     if (group.willAssociateAgent) {
       if (allSelected) agentSet.delete(agentId);
       else agentSet.add(agentId);

@@ -209,6 +209,7 @@ async function main() {
   const { DshHostManager, resolveBundledDshPaths } = require('../dist-electron/main/libs/dsh/dshHostManager.js');
   const { resolveBundledPnpmEntry } = require('../dist-electron/main/libs/dsh/dshProfileManager.js');
   const { findOrphanedDshRuntimes, isDshWebCommand, parseProcessTable } = require('../dist-electron/main/libs/dshOrphanReaper.js');
+  const { dshSessionTitle } = require('../dist-electron/main/libs/dsh/dshSessionTitle.js');
   const { DshOpsAction } = require('../dist-electron/shared/dshEngine/hostConstants.js');
   const layout = resolveBundledDshPaths({
     appRootDir: rootDir, isPackaged: Boolean(args.length), resourcesDir: args[1] && path.resolve(args[1]),
@@ -251,10 +252,26 @@ async function main() {
       await client.getSessionProjections(created.sessionId);
       assert(Array.isArray((await client.getModelCatalog()).groups));
       await host.syncSkillsPolicy({ skillsDir, enabledIds: null });
-      await host.bindSessionContext({ sessionId: created.sessionId, coworkSessionId: name, agentId: 'main' });
+      // Exercise the actual runtime limit and sanitizer, including older raw bindings.
+      const desktopTitle = name === 'first' ? '测'.repeat(40) : '\u200b';
+      await host.bindSessionContext({
+        sessionId: created.sessionId, coworkSessionId: name, agentId: 'main',
+        sessionTitle: { desktopTitle },
+      });
+      await verifySessionImages(host, created.sessionId);
       if (name === 'first') {
-        await verifySessionImages(host, created.sessionId);
-        log('Image receipts and text/vision history verified across five turns.');
+        const nativeTitle = (await client.getSessionProjections(created.sessionId))?.values?.title;
+        assert.equal(nativeTitle, '测'.repeat(26));
+        assert.equal(nativeTitle, dshSessionTitle(desktopTitle));
+        const receipt = await client.renameSession(created.sessionId, '改'.repeat(40));
+        const history = await client.getSessionEvents(created.sessionId, { maxMessages: 5 });
+        const renameEvent = history.records.map(record => record.event).find(event => event.seq === receipt.seq);
+        assert.equal(renameEvent?.type, 'session/title');
+        assert.equal(renameEvent.data.title, '改'.repeat(26));
+        log('Image history, long title and durable rename receipt verified.');
+      } else {
+        assert((await client.getSessionProjections(created.sessionId))?.values?.title);
+        log('Turns completed after binding an invisible historical title.');
       }
     }
     assert.notEqual(hosts[0].getStatus().pid, hosts[1].getStatus().pid);

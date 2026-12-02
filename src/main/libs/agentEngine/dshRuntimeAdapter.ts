@@ -128,6 +128,7 @@ import { dshCommittedReplyMetadata, dshToolResultMetadata } from '../dsh/dshRemo
 import { applyDshTranscriptPage } from '../dsh/dshRemoteTranscript';
 import { DshRemoteTurnEvidence, DshRemoteTurnStatus } from '../dsh/dshRemoteTurnEvidence';
 import { DshSessionPermissionUpdate } from '../dsh/dshSessionPermissionUpdate';
+import { dshSessionTitle } from '../dsh/dshSessionTitle';
 import { publicDshEventData } from '../dsh/dshSettingsToolPrivacy';
 import type { DshSideChatManager } from '../dsh/dshSideChatManager';
 import { DshStreamUpdateThrottler } from '../dsh/dshStreamUpdateThrottler';
@@ -1204,6 +1205,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     const desired = this.permissionUpdates.get(coworkId);
     if (desired && desired.nativeId !== context.sessionId) throw new Error(t('dshPermissionPending'));
     if (desired) Object.assign(context, { permissionPreset: desired.preset, permissionPresetExplicit: true });
+    const session = this.store.getSession(coworkId, 0);
+    if (session?.title && !session.imPlatform && !session.scheduledTaskId
+      && (session.source ?? CoworkSessionSource.Desktop) === CoworkSessionSource.Desktop) {
+      context.sessionTitle ??= { desktopTitle: dshSessionTitle(session.title) || t('coworkDefaultSessionTitle') };
+    }
     const result = await this.hostManager.bindSessionContext(context);
     check?.();
     if (desired) {
@@ -2861,7 +2867,10 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         const blockRec = asPlainRecord(block);
         const values = asPlainRecord(blockRec?.values);
         if (typeof values?.title === 'string') {
-          this.externalSessionSync?.handleTitleProjection(dshSessionId, values.title, { isBaseline: true });
+          this.externalSessionSync?.handleTitleProjection(dshSessionId, values.title, {
+            isBaseline: true,
+            seq: typeof blockRec?.asOfSeq === 'number' ? blockRec.asOfSeq : undefined,
+          });
         }
         if (this.cacheContextUsageProjectionValues(dshSessionId, values)) {
           this.emitContextUsageFromLiveProjection(dshSessionId);
@@ -2877,7 +2886,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       for (const entry of frame.changes) {
         if (!entry || typeof entry.key !== 'string') continue;
         if (entry.key === 'title') {
-          this.externalSessionSync?.handleTitleProjection(frame.sessionId, entry.val, { isBaseline: false });
+          this.externalSessionSync?.handleTitleProjection(frame.sessionId, entry.val, { isBaseline: false, seq: frame.seq });
         }
         if (CONTEXT_USAGE_PROJECTION_KEYS.has(entry.key)) {
           updates[entry.key] = entry.val;
@@ -3561,7 +3570,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         coworkSessionId: sessionId,
         traceId: llmTrace.traceId,
         requestId,
-        ...(params.imSessionTitle && desktopTitle ? { imSessionTitle: { channelTitle: params.imSessionTitle, desktopTitle } } : {}),
+        ...(params.imSessionTitle && desktopTitle ? { sessionTitle: { channelTitle: params.imSessionTitle, desktopTitle } } : {}),
         workspaceDir: params.workspaceRoot || session.cwd,
         remoteAllowedAgentIds: params.remoteTurn ? params.remoteTurn.allowedAgentIds ?? [] : null,
         remoteRequestId: params.remoteTurn ? requestId : null,

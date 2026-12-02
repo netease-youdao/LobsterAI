@@ -586,3 +586,100 @@ describe('publication confirmation during received deletion', () => {
     expect(f.service.preview(confirmation('old')).eligible).toBe(true);
   });
 });
+
+describe('local-only owned tasks and custom agents created while cloud sync is off', () => {
+  it('reports local-only owned task as Local/canAssociate and enables cloud sync on manual commit without changing owner', () => {
+    const f = fixture();
+    f.remote.transaction(() => {
+      f.db.prepare("INSERT INTO cowork_sessions VALUES (?,?,?,?,'idle',10,20,'/existing/workspace')").run('local-task', 'Local Task', 'main', null);
+      f.remote.assignNew('local-task', a, 'local_create', undefined, null, false);
+    });
+    expect(f.remote.owner('local-task')).toEqual(a);
+    expect(f.remote.sync('local-task')).toBeNull();
+
+    const detail = f.service.getDetail(task('local-task'));
+    expect(detail).toMatchObject({
+      ownership: { kind: AgentOwnerKind.Owned },
+      syncState: OwnershipSyncState.Local,
+      contentSync: { state: 'local', retryable: false },
+      canAssociate: true,
+    });
+
+    const preview = f.service.preview(task('local-task'));
+    expect(preview).toMatchObject({
+      eligible: true,
+      anonymousTaskCount: 1,
+      existingOwnedTaskCount: 0,
+      agentWillAssociate: false,
+    });
+
+    const { result } = f.commit(task('local-task'));
+    expect(result.sessionIds).toEqual(['local-task']);
+    expect(f.remote.owner('local-task')).toEqual(a);
+    expect(f.remote.sync('local-task')).not.toBeNull();
+    expect(f.remote.isLocalOnlyOwned('local-task', a)).toBe(false);
+    expect(f.service.getDetail(task('local-task'))).toMatchObject({
+      ownership: { kind: AgentOwnerKind.Owned },
+      syncState: OwnershipSyncState.Pending,
+      canAssociate: false,
+    });
+
+    // Foreign user still cannot see or associate another account's local-only task.
+    f.remote.transaction(() => {
+      f.db.prepare("INSERT INTO cowork_sessions VALUES (?,?,?,?,'idle',10,20,'/existing/workspace')").run('bob-local', 'Bob Local', 'main', null);
+      f.remote.assignNew('bob-local', b, 'local_create', undefined, null, false);
+    });
+    expect(() => f.service.getDetail(task('bob-local'))).toThrow(OwnershipErrorCode.NotAvailable);
+  });
+
+  it('enables cloud sync for a local-only owned custom agent and its local-only tasks without requiring agent_ownership_claim_v1', () => {
+    const f = fixture();
+    f.agents.transaction(() => {
+      f.db.prepare("INSERT INTO agents VALUES('local-agent','Local Agent',1,1,'[]')").run();
+      f.agents.assignNew('local-agent', a, { syncEnabled: false });
+    });
+    f.remote.transaction(() => {
+      f.db.prepare("INSERT INTO cowork_sessions VALUES (?,?,?,?,'idle',10,20,'/existing/workspace')").run('t-local', 'Local Task', 'local-agent', null);
+      f.remote.assignNew('t-local', a, 'local_create', undefined, null, false);
+      f.db.prepare("INSERT INTO cowork_sessions VALUES (?,?,?,?,'idle',10,20,'/existing/workspace')").run('t-synced', 'Synced Task', 'local-agent', null);
+      f.remote.assignNew('t-synced', a, 'local_create', undefined, null, true);
+    });
+
+    expect(f.service.getDetail(agent('local-agent'))).toMatchObject({
+      ownership: { kind: AgentOwnerKind.Owned },
+      syncState: OwnershipSyncState.Local,
+      canAssociate: true,
+      visibleTaskCount: 2,
+      unassociatedTaskCount: 1,
+    });
+
+    const preview = f.service.preview(agent('local-agent'));
+    expect(preview).toMatchObject({
+      eligible: true,
+      agentWillAssociate: true,
+      anonymousTaskCount: 1,
+      existingOwnedTaskCount: 1,
+    });
+
+    const syncedBefore = f.remote.sync('t-synced');
+    const { result } = f.commit(agent('local-agent'));
+    expect(result.agentIds).toEqual(['local-agent']);
+    expect(result.sessionIds.sort()).toEqual(['t-local', 't-synced']);
+    expect(f.agents.get('local-agent')).toMatchObject({
+      ownerKind: AgentOwnerKind.Owned,
+      owner: a,
+      cloudSyncEnabled: true,
+    });
+    expect(f.remote.sync('t-local')).not.toBeNull();
+    expect(f.remote.sync('t-synced')).toEqual(syncedBefore);
+
+    // Already-owned local-only agent must NOT block remote admission when server lacks agent_ownership_claim_v1.
+    const receiptStore = new OwnershipAssociationStore(f.remote);
+    const blocked = receiptStore.prepareRemoteAdmission(
+      { owner: a, environment: 'https://test.example', deviceId: 'desktop-1' },
+      false,
+    );
+    expect(blocked.blockedAgentIds.has('local-agent')).toBe(false);
+    expect(blocked.blockedSessionIds.has('t-local')).toBe(false);
+  });
+});

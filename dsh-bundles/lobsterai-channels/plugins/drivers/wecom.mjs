@@ -16,6 +16,9 @@ const WeComError = {
   InvalidCredentials: 'imWecomInvalidCredentials',
   Reconnecting: 'imWecomReconnecting',
 };
+// A forwarded file and its note can arrive as adjacent, independently identified callbacks.
+const FORWARD_PAIR_WINDOW_MS = 800;
+const MAX_RECENT_PAIRED_CALLBACKS = 1024;
 const MAX_CACHED_REQ_IDS = 512;
 
 function generateReqId(prefix) {
@@ -79,6 +82,8 @@ export class WeComChannelDriver extends BaseChannelDriver {
     this.tokenExpiresAt = 0;
     this.ws = null;
     this.chatReqIds = new Map();
+    this.pairingCallbacks = new Set();
+    this.recentPairedCallbacks = new Set();
     this.pendingAcks = new Map();
   }
 
@@ -268,6 +273,38 @@ export class WeComChannelDriver extends BaseChannelDriver {
       const subscribeTimer = setTimeout(() => ws.terminate(), SUBSCRIBE_TIMEOUT_MS);
       subscribeTimer.unref?.();
 
+      const pendingForwards = new Map();
+      const deliver = async (primary, frames, chatId, senderId, isGroup, pairedIds = []) => {
+        for (const id of pairedIds) this.pairingCallbacks.add(id);
+        try {
+          const parts = await Promise.all(frames.map(item => this.extractWsInbound(item, signal)));
+          const text = parts.map(part => part.text).filter(Boolean).join('\n');
+          const attachments = parts.flatMap(part => part.attachments);
+          if (signal.aborted || (!text && !attachments.length)) return;
+          const reqId = String(primary.headers?.req_id || '');
+          await this.onInbound({
+            platform: 'wecom',
+            instanceId: this.instanceId,
+            chatId,
+            senderId,
+            text,
+            ...(attachments.length > 0 ? { attachments } : {}),
+            messageId: String(primary.body.msgid || reqId),
+            chatType: isGroup ? 'group' : 'direct',
+            replyContext: { reqId, chatType: primary.body.chattype },
+          });
+          // A retry of either half must not open a new turn after a successful pair.
+          for (const id of pairedIds) this.recentPairedCallbacks.add(id);
+          while (this.recentPairedCallbacks.size > MAX_RECENT_PAIRED_CALLBACKS) {
+            this.recentPairedCallbacks.delete(this.recentPairedCallbacks.values().next().value);
+          }
+        } catch (err) {
+          console.warn('[WeComChannelDriver] inbound handling failed:', err);
+        } finally {
+          for (const id of pairedIds) this.pairingCallbacks.delete(id);
+        }
+      };
+
       const onAbort = () => {
         ws.terminate();
         resolve();
@@ -342,28 +379,47 @@ export class WeComChannelDriver extends BaseChannelDriver {
           if (reqId && chatId) this.rememberReqId(chatId, reqId);
           if (!senderId || !chatId || !this.isSenderAllowed(senderId)) return;
 
-          void this.extractWsInbound(frame, signal)
-            .then(({ text, attachments }) => {
-              if (!text && attachments.length === 0) return;
-              return this.onInbound({
-                platform: 'wecom',
-                instanceId: this.instanceId,
-                chatId,
-                senderId,
-                text,
-                ...(attachments.length > 0 ? { attachments } : {}),
-                messageId: String(body.msgid || reqId),
-                chatType: isGroup ? 'group' : 'direct',
-                replyContext: { reqId, chatType: body.chattype },
-              });
-            })
-            .catch((err) => {
-              console.warn('[WeComChannelDriver] inbound handling failed:', err);
-            });
+          const key = JSON.stringify([isGroup, chatId, senderId]);
+          const previous = pendingForwards.get(key);
+          const messageId = body.msgid || reqId;
+          const callbackId = messageId ? JSON.stringify([key, String(messageId)]) : null;
+          if (callbackId && (previous?.callbackId === callbackId || this.pairingCallbacks.has(callbackId)
+            || this.recentPairedCallbacks.has(callbackId))) return;
+          const type = body.msgtype;
+          const plainText = type === 'text' && typeof body.text?.content === 'string' && body.text.content.trim();
+          const media = (type === 'file' || type === 'image') && body[type]?.url;
+          const eligible = !body.quote && (plainText || media);
+          if (previous) {
+            clearTimeout(previous.timer);
+            pendingForwards.delete(key);
+            if (eligible && previous.isText !== Boolean(plainText)) {
+              const caption = plainText ? frame : previous.frame;
+              const attachment = media ? frame : previous.frame;
+              const pairedIds = [callbackId, previous.callbackId].filter(Boolean);
+              void deliver(caption, [caption, attachment], chatId, senderId, isGroup, pairedIds);
+              return;
+            }
+            previous.flush();
+          }
+          const flush = () => deliver(frame, [frame], chatId, senderId, isGroup);
+          if (eligible) {
+            const timer = setTimeout(() => {
+              pendingForwards.delete(key);
+              flush();
+            }, FORWARD_PAIR_WINDOW_MS);
+            pendingForwards.set(key, { frame, callbackId, isText: Boolean(plainText), timer, flush });
+          } else {
+            flush();
+          }
         }
       });
 
       ws.addEventListener('close', () => {
+        for (const pending of pendingForwards.values()) {
+          clearTimeout(pending.timer);
+          if (!signal.aborted && this.ws === ws) pending.flush();
+        }
+        pendingForwards.clear();
         signal.removeEventListener('abort', onAbort);
         clearTimeout(subscribeTimer);
         clearInterval(heartbeatTimer);

@@ -192,3 +192,107 @@ test('a silent gateway cannot leave an unacknowledged subscription or heartbeat 
     vi.useRealTimers();
   }
 });
+
+test('pairs forwarded files with their sender’s note in either callback order', async () => {
+  let owner: WebSocket;
+  await exerciseSubscriptions((socket, reply) => {
+    owner = socket;
+    reply(0);
+  }, async driver => {
+    const incoming = vi.spyOn(driver, 'onInbound');
+    const download = Promise.withResolvers<void>();
+    const fetchFile = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      await download.promise;
+      return new Response('example');
+    });
+    try {
+      await driver.start();
+      const send = (sender: string, type: 'text' | 'file') => {
+        const id = sender + '-' + type;
+        owner.send(JSON.stringify({
+          cmd: 'aibot_msg_callback',
+          headers: { req_id: id },
+          body: {
+            chattype: 'group', chatid: 'group', from: { userid: sender }, msgid: id, msgtype: type,
+            [type]: type === 'text' ? { content: sender } : { filename: sender + '.txt', url: 'https://example.com/file' },
+          },
+        }));
+      };
+      send('alice', 'file');
+      send('alice', 'file'); // Redelivery before the caption arrives.
+      send('bob', 'text');
+      send('alice', 'text');
+      send('bob', 'file');
+      send('alice', 'file'); // Redelivery while the attachment is downloading.
+      send('carol', 'text');
+      await expect.poll(() => incoming.mock.calls.length, { timeout: 2000 }).toBe(1);
+      expect(incoming.mock.calls[0][0]).toMatchObject({ senderId: 'carol', text: 'carol' });
+      download.resolve();
+      await expect.poll(() => incoming.mock.calls.length).toBe(3);
+      for (const sender of ['alice', 'bob']) {
+        expect(incoming).toHaveBeenCalledWith(expect.objectContaining({
+          senderId: sender, text: sender, messageId: sender + '-text',
+          replyContext: expect.objectContaining({ reqId: sender + '-text' }),
+          attachments: [expect.objectContaining({ name: sender + '.txt' })],
+        }));
+      }
+      send('alice', 'file'); // Redelivery after the pair was dispatched.
+      send('dave', 'text');
+      await expect.poll(() => incoming.mock.calls.length, { timeout: 2500 }).toBe(4);
+      expect(incoming.mock.calls[3][0]).toMatchObject({ senderId: 'dave', text: 'dave' });
+      expect(fetchFile).toHaveBeenCalledTimes(2);
+    } finally {
+      download.resolve();
+      fetchFile.mockRestore();
+    }
+  });
+});
+
+test('preserves standalone messages, quoted turns, chat boundaries and stop semantics', async () => {
+  let owner: WebSocket;
+  await exerciseSubscriptions((socket, reply) => {
+    owner = socket;
+    reply(0);
+  }, async driver => {
+    const incoming = vi.spyOn(driver, 'onInbound');
+    const fetchFile = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('data'));
+    const send = (chat: string, id: string, file = false, quote = false) => {
+      owner.send(JSON.stringify({
+        cmd: 'aibot_msg_callback', headers: { req_id: id },
+        body: {
+          msgid: id, chattype: 'group', chatid: chat, from: { userid: 'alice' },
+          ...(file ? { msgtype: 'file', file: { filename: 'a.txt', url: 'https://example.com/file' } }
+            : { msgtype: 'text', text: { content: id } }),
+          ...(quote && { quote: { msgtype: 'text', text: { content: 'original' } } }),
+        },
+      }));
+    };
+    try {
+      await driver.start();
+      send('a', 'first');
+      send('a', 'second');
+      send('b', 'standalone-file', true);
+      send('c', 'before-quote', true);
+      send('c', 'quoted', false, true);
+      await expect.poll(() => incoming.mock.calls.length, { timeout: 3000 }).toBe(5);
+      const events = incoming.mock.calls.map(([event]) => event);
+      expect(events.filter(event => event.chatId === 'a').map(event => event.text)).toEqual(['first', 'second']);
+      for (const id of ['standalone-file', 'before-quote']) {
+        expect(events.find(event => event.messageId === id)).toMatchObject({
+          text: '', attachments: [{ name: 'a.txt' }],
+        });
+      }
+      expect(events.find(event => event.messageId === 'quoted')?.text).toContain('original');
+      send('b', 'after-window');
+      await expect.poll(() => incoming.mock.calls.length, { timeout: 3000 }).toBe(6);
+      expect(incoming.mock.calls[5][0]).toMatchObject({ text: 'after-window' });
+      send('b', 'pending');
+      await expect.poll(() => driver.chatReqIds.get('b')).toBe('pending');
+      await driver.stop();
+      await delay(900);
+      expect(incoming).toHaveBeenCalledTimes(6);
+    } finally {
+      fetchFile.mockRestore();
+    }
+  });
+});
