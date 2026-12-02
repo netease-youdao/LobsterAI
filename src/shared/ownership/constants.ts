@@ -4,6 +4,12 @@ export type OwnershipAction = typeof OwnershipAction[keyof typeof OwnershipActio
 export const OwnershipIpc = {
   GetDetail: 'ownership:getDetail', Preview: 'ownership:preview', Commit: 'ownership:commit',
   GetResult: 'ownership:getResult', Changed: 'ownership:changed',
+  GetLegacySummary: 'ownership:getLegacySummary',
+  PreviewBatch: 'ownership:previewBatch',
+  CommitBatch: 'ownership:commitBatch',
+  GetBatchResult: 'ownership:getBatchResult',
+  DismissLegacyPrompt: 'ownership:dismissLegacyPrompt',
+  BatchProgress: 'ownership:batchProgress',
 } as const;
 
 export const OwnershipTargetKind = { Task: 'task', Agent: 'agent' } as const;
@@ -33,5 +39,32 @@ export const OwnershipResultStatus = {
   Associated: 'associated', AlreadyAssociated: 'already_associated', NotCommitted: 'not_committed',
 } as const;
 
+export const OwnershipBatchScope = {
+  AllLegacy: 'all_legacy',
+  Recent30Days: 'recent_30d',
+  AgentTasks: 'agent_tasks',
+  Selected: 'selected',
+} as const;
+export type OwnershipBatchScope = typeof OwnershipBatchScope[keyof typeof OwnershipBatchScope];
+
+export const OwnershipLegacyPromptDecision = {
+  Dismissed: 'dismissed',
+  Completed: 'completed',
+} as const;
+export type OwnershipLegacyPromptDecision =
+  typeof OwnershipLegacyPromptDecision[keyof typeof OwnershipLegacyPromptDecision];
+
+export const OwnershipBatchStatus = {
+  InProgress: 'in_progress',
+  Completed: 'completed',
+  Partial: 'partial',
+  AbortedAccountChanged: 'aborted_account_changed',
+} as const;
+export type OwnershipBatchStatus = typeof OwnershipBatchStatus[keyof typeof OwnershipBatchStatus];
+
 export const OWNERSHIP_MANUAL_SOURCE = 'manual_claim';
+export const OWNERSHIP_BATCH_SOURCE = 'legacy_batch_claim';
 export const OWNERSHIP_PLAN_TTL_MS = 5 * 60 * 1000;
+
+export const isClaimedOwnershipSource = (source: string | null | undefined): boolean =>
+  source === OWNERSHIP_MANUAL_SOURCE || source === OWNERSHIP_BATCH_SOURCE;

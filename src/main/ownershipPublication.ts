@@ -1,4 +1,4 @@
-import { OWNERSHIP_MANUAL_SOURCE, OwnershipAction } from '../shared/ownership/constants';
+import { isClaimedOwnershipSource, OwnershipAction } from '../shared/ownership/constants';
 import type { RemoteOwner } from '../shared/remote/constants';
 import type { OwnershipAssociationStore, OwnershipManifest } from './ownershipAssociationStore';
 import { payloadHash, sameOwner } from './remote/canonical';
@@ -26,7 +26,7 @@ const validTarget = (target: PublicationTarget, owner: RemoteOwner): boolean => 
 /** Cheap detail-page guard before traversing the execution tree. */
 export function isPublicationConfirmationCandidate(remote: RemoteStore, id: string, owner: RemoteOwner): boolean {
   const ownership = remote.ownershipRecord(id);
-  return !!ownership && ownership.ownership_status === 'confirmed' && ownership.source === OWNERSHIP_MANUAL_SOURCE
+  return !!ownership && ownership.ownership_status === 'confirmed' && isClaimedOwnershipSource(ownership.source)
     && ownership.owner_user_id === owner.userId && ownership.owner_scope_key === owner.scopeKey
     && !!remote.db.prepare(`SELECT 1 FROM remote_publication_origins WHERE kind=? AND local_id=? AND route IS NULL
       AND data_space_id IS NULL AND owner_user_id=? AND owner_scope_key=?`)
@@ -43,7 +43,7 @@ export function readPublicationConfirmation(remote: RemoteStore, receipts: Owner
       const ownership = remote.ownershipRecord(id);
       const origin = remote.db.prepare('SELECT route,data_space_id,owner_user_id,owner_scope_key FROM remote_publication_origins WHERE kind=? AND local_id=?')
         .get(RemotePublicationKind.Session, id) as Origin | undefined;
-      if (!ownership || ownership.ownership_status !== 'confirmed' || ownership.source !== OWNERSHIP_MANUAL_SOURCE
+      if (!ownership || ownership.ownership_status !== 'confirmed' || !isClaimedOwnershipSource(ownership.source)
         || ownership.owner_user_id !== owner.userId || ownership.owner_scope_key !== owner.scopeKey
         || !origin || origin.route !== null || origin.data_space_id !== null || origin.owner_user_id !== owner.userId || origin.owner_scope_key !== owner.scopeKey
         || !remote.sync(id) || !hasNoRemotePublicationAuthority(remote.db, id)) throw new Error('Publication source is not confirmable');

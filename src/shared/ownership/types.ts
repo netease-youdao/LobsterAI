@@ -1,5 +1,16 @@
 import type { RemoteSyncRecoveryDisplay } from '../remote/recovery';
-import type { OwnershipAction, OwnershipContentSyncReason, OwnershipContentSyncState, OwnershipErrorCode, OwnershipResultStatus, OwnershipSyncState, OwnershipTargetKind } from './constants';
+import type {
+  OwnershipAction,
+  OwnershipBatchScope,
+  OwnershipBatchStatus,
+  OwnershipContentSyncReason,
+  OwnershipContentSyncState,
+  OwnershipErrorCode,
+  OwnershipLegacyPromptDecision,
+  OwnershipResultStatus,
+  OwnershipSyncState,
+  OwnershipTargetKind,
+} from './constants';
 
 export interface OwnershipTarget { kind: OwnershipTargetKind; id: string }
 export interface OwnershipPreviewRequest extends OwnershipTarget { action?: OwnershipAction }
@@ -18,7 +29,7 @@ export interface OwnershipDetail extends OwnershipTarget {
   agent?: { id: string; name: string; ownership: OwnershipDisplay };
   deviceName: string; syncState: OwnershipSyncState; canAssociate: boolean; canConfirmPublication?: boolean; accountPartition: string | null;
   status?: string; updatedAt?: number; contentSync?: OwnershipContentSync;
-  description?: string; visibleTaskCount?: number; latestTaskTitle?: string;
+  description?: string; visibleTaskCount?: number; unassociatedTaskCount?: number; latestTaskTitle?: string;
 }
 export interface OwnershipPreview {
   action?: OwnershipAction; publicationTarget?: { route: string };
@@ -38,6 +49,99 @@ export interface OwnershipCommitResult {
   syncState: OwnershipSyncState; accountPartition: string;
 }
 export type OwnershipResult = OwnershipCommitResult | { status: typeof OwnershipResultStatus.NotCommitted };
+
+export interface LegacySyncProgress {
+  totalOwned: number;
+  syncedCount: number;
+  pendingCount: number;
+  failedCount: number;
+  batchActive: boolean;
+}
+export interface LegacyOwnershipSummary {
+  account: OwnershipAccount | null;
+  accountGeneration: string;
+  isEnterpriseScope: boolean;
+  unassociatedSessionCount: number;
+  recent30DaysSessionCount: number;
+  unassociatedAgentCount: number;
+  decision: OwnershipLegacyPromptDecision | null;
+  shouldPrompt: boolean;
+  syncProgress?: LegacySyncProgress;
+}
+export interface OwnershipBatchPreviewRequest {
+  scope: OwnershipBatchScope;
+  agentId?: string;
+  sessionIds?: string[];
+  agentIds?: string[];
+  includeItems?: boolean;
+}
+export interface OwnershipBatchPreviewItem {
+  id: string;
+  title: string;
+  agentId: string;
+  agentName: string;
+  updatedAt: number;
+  subtaskCount: number;
+}
+export interface OwnershipBatchPreviewAgentGroup {
+  agentId: string;
+  agentName: string;
+  isDefault: boolean;
+  isAnonymousAgent: boolean;
+  willAssociateAgent: boolean;
+  deferredByCapability: boolean;
+  taskCount: number;
+  tasks: OwnershipBatchPreviewItem[];
+}
+export interface OwnershipBatchPreview {
+  scope: OwnershipBatchScope;
+  planId: string;
+  planVersion: string;
+  accountGeneration: string;
+  expiresAt: number;
+  account: OwnershipAccount | null;
+  isEnterpriseScope: boolean;
+  eligible: boolean;
+  reason?: OwnershipErrorCode;
+  eligibleSessionCount: number;
+  eligibleSubtaskCount: number;
+  eligibleAgentCount: number;
+  deferredAgentCount: number;
+  skippedBusyCount: number;
+  skippedIneligibleCount: number;
+  groups?: OwnershipBatchPreviewAgentGroup[];
+}
+export interface OwnershipBatchCommitRequest {
+  planId: string;
+  planVersion: string;
+  accountGeneration: string;
+  requestId: string;
+}
+export interface OwnershipBatchProgressEvent {
+  requestId: string;
+  accountPartition: string;
+  processedSessions: number;
+  totalSessions: number;
+  committedSessions: number;
+  skippedBusy: number;
+  skippedIneligible: number;
+  done: boolean;
+}
+export interface OwnershipBatchCommitResult {
+  status: OwnershipBatchStatus;
+  batchOperationId: string;
+  requestId: string;
+  accountPartition: string;
+  committedSessionIds: string[];
+  committedAgentIds: string[];
+  deferredAgentIds: string[];
+  skippedBusySessionIds: string[];
+  skippedIneligibleCount: number;
+}
+export type OwnershipBatchResult =
+  | OwnershipBatchCommitResult
+  | { status: typeof OwnershipResultStatus.NotCommitted };
+
 export type OwnershipResponse<T> = { success: true; data: T } | { success: false; error: { code: OwnershipErrorCode } };
 export interface OwnershipApi {
   getDetail(target: OwnershipTarget): Promise<OwnershipResponse<OwnershipDetail>>;
@@ -45,4 +149,10 @@ export interface OwnershipApi {
   commit(input: OwnershipCommitRequest): Promise<OwnershipResponse<OwnershipCommitResult>>;
   getResult(input: { requestId: string }): Promise<OwnershipResponse<OwnershipResult>>;
   onChanged(listener: () => void): () => void;
+  getLegacySummary(): Promise<OwnershipResponse<LegacyOwnershipSummary>>;
+  previewBatch(request: OwnershipBatchPreviewRequest): Promise<OwnershipResponse<OwnershipBatchPreview>>;
+  commitBatch(input: OwnershipBatchCommitRequest): Promise<OwnershipResponse<OwnershipBatchCommitResult>>;
+  getBatchResult(input: { requestId: string }): Promise<OwnershipResponse<OwnershipBatchResult>>;
+  dismissLegacyPrompt(input: { accountGeneration: string }): Promise<OwnershipResponse<{ decision: OwnershipLegacyPromptDecision }>>;
+  onBatchProgress(listener: (event: OwnershipBatchProgressEvent) => void): () => void;
 }

@@ -778,6 +778,11 @@ const coworkSlice = createSlice({
       // transition: stream handlers re-dispatch 'running' on every event, and
       // those no-op writes must not make concurrent runs fight over the top.
       const sessionIndex = state.sessions.findIndex(s => s.id === sessionId);
+      const previousStatus = sessionIndex !== -1
+        ? state.sessions[sessionIndex].status
+        : state.currentSession?.id === sessionId
+          ? state.currentSession.status
+          : undefined;
       if (sessionIndex !== -1) {
         if (state.sessions[sessionIndex].status !== status) {
           state.sessions[sessionIndex].updatedAt = Date.now();
@@ -796,8 +801,10 @@ const coworkSlice = createSlice({
       }
 
       if (status === CoworkSessionStatusValue.Completed) {
-        markSessionUnread(state, sessionId);
-        markCompletedSessionUnread(state, sessionId);
+        if (previousStatus !== CoworkSessionStatusValue.Completed) {
+          markSessionUnread(state, sessionId);
+          markCompletedSessionUnread(state, sessionId);
+        }
       } else {
         clearCompletedSessionUnread(state, sessionId);
       }

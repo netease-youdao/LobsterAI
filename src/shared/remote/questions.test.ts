@@ -51,3 +51,14 @@ test('registration reserves terminal-answer space instead of publishing forms wh
   // Rejected registration does not mutate or truncate the original local question.
   expect(crowded[0].question.length).toBe(3600);
 });
+
+test('eight offered options and an optional custom answer round trip without truncation', () => {
+  const options = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'].map(label => ({ label }));
+  const form = [{ ...items[0], options, multiSelect: true, isOther: true }];
+  expect(parseRemoteQuestionItems(form)).toEqual(form);
+  const answers = { q_0: [...options.map(option => option.label), 'custom'] };
+  expect(parseQuestionAnswers(form, answers)).toEqual(answers);
+  const single = [{ ...form[0], multiSelect: false }];
+  expect(parseQuestionAnswers(single, { q_0: ['H'] })).toEqual({ q_0: ['H'] });
+  expect(parseQuestionAnswers(single, { q_0: ['A', 'H'] })).toBeNull();
+});

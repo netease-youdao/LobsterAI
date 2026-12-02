@@ -8,11 +8,23 @@ export function isNewRemoteState(current: RemoteSettingsState | null, incoming: 
   return !current || (incoming.stateRevision ?? 0) >= (current.stateRevision ?? 0);
 }
 
+export function isCloudSyncEnabled(state: RemoteSettingsState | null): boolean {
+  return Boolean(state?.owner && (state.cloudSyncEnabled ?? state.enabled));
+}
+
+export function isRemoteControlEnabled(state: RemoteSettingsState | null): boolean {
+  return Boolean(state?.owner && isCloudSyncEnabled(state) && (state.remoteControlEnabled ?? state.enabled));
+}
+
 export function isRemoteOnline(state: RemoteSettingsState | null): boolean {
-  return Boolean(state?.owner && state.enabled && state.connected && !state.initializationFailure
+  return Boolean(state?.owner && isCloudSyncEnabled(state) && state.connected && !state.initializationFailure
     && state.connectionReason !== RemoteConnectionReason.QuotaBlocked && state.connectionReason !== RemoteConnectionReason.Removed
     && state.errorCode !== 47022 && state.errorCode !== 47121
     && state.connectionStatus !== RemoteConnectionStatus.Offline);
+}
+
+export function isMobileRemoteOnline(state: RemoteSettingsState | null): boolean {
+  return isRemoteControlEnabled(state) && isRemoteOnline(state);
 }
 
 export function needsRemoteSignIn(state: RemoteSettingsState | null): boolean {
@@ -81,11 +93,13 @@ export function remoteConnectionFailure(state: RemoteSettingsState | null): stri
   return null;
 }
 
-export type RemoteSettingsChanges = Pick<RemoteConfigureRequest, 'enabled' | 'keepAwakeEnabled' | 'name'>;
-export type RemoteSettingsSwitch = keyof Pick<RemoteSettingsChanges, 'enabled' | 'keepAwakeEnabled'>;
+export type RemoteSettingsChanges = Pick<RemoteConfigureRequest, 'enabled' | 'cloudSyncEnabled' | 'remoteControlEnabled' | 'keepAwakeEnabled' | 'name'>;
+export type RemoteSettingsSwitch = keyof Pick<RemoteSettingsChanges, 'enabled' | 'cloudSyncEnabled' | 'remoteControlEnabled' | 'keepAwakeEnabled'>;
 
 export function remoteSettingsSwitchChecked(state: RemoteSettingsState | null, setting: RemoteSettingsSwitch): boolean {
   if (!state?.owner) return false;
+  if (setting === 'cloudSyncEnabled') return isCloudSyncEnabled(state);
+  if (setting === 'remoteControlEnabled') return isRemoteControlEnabled(state);
   return state[setting] ?? true;
 }
 

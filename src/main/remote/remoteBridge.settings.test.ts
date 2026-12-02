@@ -108,6 +108,29 @@ describe('remote settings persistence', () => {
     expect(f.bridge.controls()).toEqual([]);
   });
 
+  it('republishes the capability declaration when the service record drifted, then checks again only after the interval', async () => {
+    const f = fixture(true);
+    const original = f.request.getMockImplementation()!;
+    let stored: string[] = [];
+    f.request.mockImplementation(async (actor, pathname, init) => {
+      if (pathname.endsWith('/settings') && init.method !== 'PATCH') return new Response(JSON.stringify({ code: 0, data: { settingsVersion: '1', capabilities: stored } }));
+      if (pathname.endsWith('/settings')) stored = JSON.parse(String(init.body)).capabilities;
+      return original(actor, pathname, init);
+    });
+    await f.bridge.refreshCapabilities();
+    await f.bridge.writeSettings();
+    const patches = settingsPatches(f.request);
+    expect(patches).toHaveLength(1);
+    expect(patches[0].capabilities).toContain('session.read');
+    expect(f.bridge.controls()).toEqual([]);
+    const requests = f.request.mock.calls.length;
+    await f.bridge.writeSettings();
+    expect(f.request.mock.calls.length).toBe(requests);
+    f.bridge.capabilityReconcileAt = 0;
+    await f.bridge.writeSettings();
+    expect(settingsPatches(f.request)).toHaveLength(1);
+  });
+
   it('defaults to enabled without overriding an explicit disabled preference', () => {
     const { bridge, store, switchOwner } = fixture();
     expect(bridge.state()).toMatchObject({ enabled: true, name: 'host.local' });
@@ -164,7 +187,8 @@ describe('remote settings persistence', () => {
     expect(bridge.state()).toMatchObject({ name: 'Work computer', nameSyncStatus: RemoteSyncStatus.Pending });
     await bridge.writeSettings();
     expect(settingsPatches(request)).toHaveLength(0);
-    const updates = request.mock.calls.map(([, , init]) => JSON.parse(String(init.body)));
+    // The periodic capability check is a bodiless GET; only the metadata writes are under test here.
+    const updates = request.mock.calls.filter(([, , init]) => init?.body !== undefined).map(([, , init]) => JSON.parse(String(init.body)));
     expect(updates).toEqual([{ name: 'Work computer', expectedMetadataVersion: '1' }, { name: 'Work computer', expectedMetadataVersion: '4' }]);
     refreshDisplay(bridge);
     expect(bridge.state().nameSyncStatus).toBe(RemoteSyncStatus.Synced);

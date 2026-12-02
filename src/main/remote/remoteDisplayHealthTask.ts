@@ -10,7 +10,8 @@ export const TaskSyncPhase = {
 } as const;
 export type TaskSyncPhase = typeof TaskSyncPhase[keyof typeof TaskSyncPhase];
 export const TaskSyncFailureReason = { RetryHintInvalid: 'REMOTE_RETRY_HINT_INVALID', Protocol: 'PROTOCOL_UNSUPPORTED',
-  Capability: 'CAPABILITY_UNSUPPORTED', Request: 'INVALID_REMOTE_REQUEST', Conflict: 'IDEMPOTENCY_CONFLICT', StateConflict: 'REMOTE_SYNC_STATE_CONFLICT' } as const;
+  Capability: 'CAPABILITY_UNSUPPORTED', DeviceOffline: 'DEVICE_OFFLINE', Request: 'INVALID_REMOTE_REQUEST', Conflict: 'IDEMPOTENCY_CONFLICT', StateConflict: 'REMOTE_SYNC_STATE_CONFLICT',
+  ImportRebuildLimit: 'REMOTE_IMPORT_REBUILD_LIMIT' } as const;
 export interface TaskSyncHealth {
   failedSessions: number; retryingSessions: number; isolatedSessions: number; countsTruncated?: boolean;
   taskIssues: RemoteSyncTaskIssue[]; taskIssuesTruncated: boolean;

@@ -480,7 +480,7 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
         {/* Header */}
         <div className="flex items-center gap-3 px-6 py-4 border-b border-border">
           <div
-            className={`p-2 rounded-full ${
+            className={`shrink-0 p-2 rounded-full ${
               isQuestionTool && !isConfirmMode
                 ? 'bg-blue-100 dark:bg-blue-900/30'
                 : dangerLevel === 'destructive'
@@ -521,7 +521,7 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
                   : approvalPresentation.summary}
             </p>
           </div>
-          {onMinimize && (
+          {isQuestionTool && onMinimize && (
             <button
               type="button"
               onClick={onMinimize}
@@ -532,16 +532,18 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
               <MinusIcon className="h-5 w-5" />
             </button>
           )}
-          <button
-            type="button"
-            onClick={handleDeny}
-            disabled={decisionDisabled}
-            className="p-2 rounded-lg hover:bg-surface-raised text-secondary transition-colors"
-            aria-label={i18nService.t('coworkPermissionCancel')}
-            title={i18nService.t('coworkPermissionCancel')}
-          >
-            <XMarkIcon className="h-5 w-5" />
-          </button>
+          {isQuestionTool && (
+            <button
+              type="button"
+              onClick={handleDeny}
+              disabled={decisionDisabled}
+              className="p-2 rounded-lg hover:bg-surface-raised text-secondary transition-colors"
+              aria-label={i18nService.t('coworkPermissionCancel')}
+              title={i18nService.t('coworkPermissionCancel')}
+            >
+              <XMarkIcon className="h-5 w-5" />
+            </button>
+          )}
         </div>
 
         {/* Content */}
@@ -843,8 +845,17 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
         )}
 
         {/* Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-t border-border">
-          <div className="min-w-0">
+        <div className="flex flex-wrap items-center gap-3 px-6 py-4 border-t border-border">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {!isQuestionTool && onMinimize && (
+              <button
+                type="button"
+                onClick={onMinimize}
+                className="-ml-2 rounded-lg px-2 py-2 text-sm font-medium text-secondary transition-colors hover:bg-surface-raised hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+              >
+                {i18nService.t('coworkPermissionMinimize')}
+              </button>
+            )}
             {!isQuestionTool && approvalPresentation.canAllowForSession && (
               <button
                 type="button"
@@ -857,7 +868,7 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
               </button>
             )}
           </div>
-          <div className="flex shrink-0 items-center gap-3">
+          <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-3">
             <button
               type="button"
               disabled={decisionDisabled}

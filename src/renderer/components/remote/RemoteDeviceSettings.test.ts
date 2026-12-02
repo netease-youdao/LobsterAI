@@ -10,8 +10,11 @@ import RemoteDeviceSettings from './RemoteDeviceSettings';
 
 const harness = vi.hoisted(() => ({
   snapshot: { state: null as RemoteSettingsState | null, busy: false, error: null as string | null },
+  summarySnapshot: { summary: null as { unassociatedSessionCount: number } | null, loading: false },
   submit: vi.fn(async () => true),
   openTask: vi.fn(async () => undefined),
+  openBatch: vi.fn(async () => undefined),
+  requestEnableCloudSync: vi.fn(async () => true),
   refresh: vi.fn(async () => undefined),
   management: { accountEpoch: null as string | null, data: null as RemoteConnectionsSnapshot | null, loading: false, error: null as string | null, operations: {} },
   resume: vi.fn(async () => true),
@@ -27,6 +30,15 @@ vi.mock('../../services/remoteDeviceConnections', () => ({ remoteDeviceConnectio
   getSnapshot: () => harness.management, subscribe: () => () => undefined, refresh: harness.refresh, resume: harness.resume,
 } }));
 vi.mock('../../services/ownership', () => ({ ownershipService: { open: harness.openTask } }));
+vi.mock('../../services/ownershipBatch', () => ({
+  LegacyBatchModalMode: { EnableCloudSync: 'enable_cloud_sync', AutoPrompt: 'auto_prompt', Manual: 'manual' },
+  ownershipBatchService: {
+    getSummarySnapshot: () => harness.summarySnapshot,
+    subscribeSummary: () => () => undefined,
+    openBatch: harness.openBatch,
+    requestEnableCloudSync: harness.requestEnableCloudSync,
+  },
+}));
 vi.mock('react-redux', () => ({ useSelector: () => 1 }));
 vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
   const runtime = await importOriginal<typeof import('react/jsx-dev-runtime')>();
@@ -60,7 +72,9 @@ const click = (button: React.ButtonHTMLAttributes<HTMLButtonElement> | undefined
 
 beforeEach(() => {
   harness.snapshot = { state: connected, busy: false, error: null };
+  harness.summarySnapshot = { summary: null, loading: false };
   harness.submit.mockClear(); harness.refresh.mockClear(); harness.resume.mockClear(); harness.openTask.mockClear();
+  harness.openBatch.mockClear(); harness.requestEnableCloudSync.mockClear();
   harness.management = { accountEpoch: null, data: null, loading: false, error: null, operations: {} };
   const logError = console.error;
   vi.spyOn(console, 'error').mockImplementation((message: unknown, ...args: unknown[]) => {

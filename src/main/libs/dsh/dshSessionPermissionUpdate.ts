@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 
 import type { DshPermissionPreset } from '../../../shared/dshEngine/hostConstants';
+import type { CoworkStore } from '../../coworkStore';
 import { t } from '../../i18n';
-import type { RemoteStore } from '../../remote/remoteStore';
 
 type Change = { operationId: string; nativeId: string; preset: DshPermissionPreset };
 const key = (id: string) => 'dshDesiredPreset:' + id;
@@ -12,10 +12,10 @@ export class DshSessionPermissionUpdate {
   private readonly pending = new Map<string, Change>();
   private readonly writers = new Map<string, Promise<void>>();
 
-  constructor(private readonly store: () => RemoteStore | undefined) {}
+  constructor(private readonly store: () => { remote?: CoworkStore['remote']; runSessionTransaction: CoworkStore['runSessionTransaction'] } | undefined) {}
 
   get(id: string): Change | null {
-    const store = this.store();
+    const store = this.store()?.remote;
     return store ? store.get<Change>(key(id)) : this.pending.get(id) ?? null;
   }
 
@@ -23,7 +23,8 @@ export class DshSessionPermissionUpdate {
     send: () => Promise<Record<string, unknown>>, check: () => void, commit: () => void): Promise<void> {
     check();
     const change = { nativeId, preset, operationId: randomUUID() };
-    if (this.store()) this.store()!.put(key(id), change);
+    const remote = this.store()?.remote;
+    if (remote) remote.put(key(id), change);
     else this.pending.set(id, change);
     const run = async () => {
       check();
@@ -45,7 +46,15 @@ export class DshSessionPermissionUpdate {
       || !(Array.isArray(receipt.appliedSessions) && receipt.appliedSessions.includes(change.nativeId)
         || receipt.configuredForNextActivation === change.nativeId)) throw new Error(t('dshPermissionPending'));
     const store = this.store();
-    if (store) store.transaction(() => { commit(); store.remove(key(id)); });
-    else { commit(); this.pending.delete(id); }
+    const remote = store?.remote;
+    if (store && remote) {
+      store.runSessionTransaction(() => {
+        commit();
+        remote.remove(key(id));
+      });
+    } else {
+      commit();
+      this.pending.delete(id);
+    }
   }
 }

@@ -23,6 +23,7 @@ export interface ExecuteDshScheduledTaskDeps {
   };
   runtimeAdapter: ScheduledRuntime;
   coworkStore: AutomationOwnershipPort & Partial<Pick<CoworkStore, 'prepareScheduledTaskSession' | 'getScheduledRunSummary'>>;
+  reconcileSession?: (sessionId: string) => Promise<boolean>;
   getDefaultCwd: (agentId?: string) => string;
   channelsBridge?: {
     sendProactiveMessage(params: {
@@ -89,7 +90,8 @@ export async function runScheduledTurn(
 ): Promise<boolean> {
   if (signal.aborted) return true;
   const { timeoutMs, label } = resolveTimeoutMs(options);
-  return new Promise<boolean>((resolve, reject) => {
+  let submission: Promise<void> | undefined;
+  const wasStopped = await new Promise<boolean>((resolve, reject) => {
     let settled = false;
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
 
@@ -152,13 +154,18 @@ export async function runScheduledTurn(
       }, timeoutMs);
     }
 
-    void runtime.startSession(sessionId, prompt, { agentId, autoApprove: true, requestId: options?.requestId, ...options?.turnOptions }).catch(error => {
+    submission = runtime.startSession(sessionId, prompt, { agentId, autoApprove: true, requestId: options?.requestId, ...options?.turnOptions });
+    void submission.catch(error => {
       if (settled) return;
       settled = true;
       cleanup();
       reject(error);
     });
   });
+  // The UI completion precedes the request-bound terminal evidence. Keep the scheduler
+  // reservation until that observation finishes, including when the next trigger is manual.
+  if (!wasStopped && options?.turnOptions?.localTurnEvidence) await submission;
+  return wasStopped;
 }
 
 /**
@@ -300,9 +307,19 @@ export async function executeDshScheduledTask(
     taskId: task.id, agentId, title: `[${t('cronSessionPrefix')}] ${task.name}`, cwd, modelOverride,
   });
 
-  const turnOptions = prepareAutomationTurn(store, sessionId, sourceId);
   let stopped = false;
   try {
+    const turnOptions = prepareAutomationTurn(store, sessionId, sourceId);
+    if (turnOptions.localTurnEvidence && store.remote
+      && (store.remote.activeDecisionRun(sessionId) || store.remote.get(`inputFence:${sessionId}`))) {
+      // startSession rotates the native session. Recover the previous request while
+      // its binding is still intact and before appending another user message.
+      await store.remote.waitRunRecovery();
+      signal.throwIfAborted();
+      if (!await deps.reconcileSession?.(sessionId)) throw new Error(t('scheduledPreviousRunUnconfirmed'));
+      signal.throwIfAborted();
+      turnOptions.checkAccount?.();
+    }
     stopped = await runScheduledTurn(
       deps.runtimeAdapter,
       sessionId,

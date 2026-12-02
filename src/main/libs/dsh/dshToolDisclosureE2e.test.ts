@@ -5,7 +5,7 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { DshOpsAction, DshPermissionPreset, DshSearchPolicy } from '../../../shared/dshEngine/hostConstants';
 import { userContextWindowSelection } from '../../../shared/providers/modelContextWindow';
@@ -601,6 +601,31 @@ test.skipIf(!HAS_DSH_RUNTIME || process.platform !== 'darwin').each(['direct', '
     if (variant === 'permanent') fs.unlinkSync(source);
   }
 }, 40_000);
+
+test.skipIf(!HAS_DSH_RUNTIME)('the pinned PowerShell executor binds reviewed arguments and directory before launch', async () => {
+  const { apply } = await import(pathToFileURL(path.join(RUNTIME_DIR, 'node_modules/@deepseek-ai/dsh-tool-pwsh/lib/index.js')).href);
+  const key = Symbol.for('lobsterai.pwshApproval.v1');
+  const args = { command: 'Get-Location', description: 'Show working directory' };
+  const exec = { arguments: args, agent: {}, signal: new AbortController().signal };
+  type Tool = { [key]: (execution: typeof exec) => Promise<string>; execute: (args: typeof exec.arguments, execution: typeof exec) => Promise<unknown> };
+  let tool!: Tool;
+  let cwd = path.resolve('first');
+  const execute = vi.fn(async () => ({ result: async () => ({
+    stdout: { text: 'ok', truncated: false }, stderr: { text: '', truncated: false }, exitCode: 0,
+  }) }));
+  apply({ tools: { register: (definition: Tool) => { tool = definition; } },
+    shell: { resolve: (spec: unknown) => spec, execute }, shellEnv: { collect: () => ({}) },
+    systemPrompt: { section() {}, getSectionOrder: () => 0 }, workingDirectory: { ensure: async () => cwd } }, { enableRunInBackground: false });
+  const approvedCwd = cwd;
+  expect(await tool[key](exec)).toBe(approvedCwd);
+  await expect(tool.execute({ ...args, command: 'Get-Date' }, exec)).rejects.toThrow('PowerShell arguments changed');
+  cwd = path.resolve('second');
+  await expect(tool.execute(args, exec)).rejects.toThrow('PowerShell working directory changed');
+  expect(execute).not.toHaveBeenCalled();
+  cwd = approvedCwd;
+  await expect(tool.execute(args, exec)).resolves.toMatchObject({ cwd, exitCode: 0 });
+  expect(execute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ command: args.command, workdir: cwd }));
+});
 
 test.skipIf(!HAS_DSH_RUNTIME)('the pinned Bash executor rejects a changed directory before starting a shell', async () => {
   const { apply } = await import(pathToFileURL(path.join(RUNTIME_DIR, 'node_modules/@deepseek-ai/dsh-tool-bash/lib/index.js')).href);

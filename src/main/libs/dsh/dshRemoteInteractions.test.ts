@@ -85,6 +85,35 @@ test('a desktop-only Bash approval is visible, redacted, and can only be settled
   expect(decisions.approvals.getState('req')?.status).toBe('denied');
 });
 
+test.each(['allow', 'deny'] as const)('an attested PowerShell script can be settled once on mobile (%s)', async behavior => {
+  const { decisions, live, delivery, resolve } = setup();
+  const command = ['Get-Location', 'Write-Output "review complete"'].join('\r\n');
+  const args = { command, sandbox_permissions: 'danger-full-access', justification: 'Test fixture' };
+  live.request.toolName = 'pwsh';
+  const nativeApproval = { ...live.nativeApproval, toolName: 'pwsh', pwshArgumentsAttested: true, args, effectiveWorkdir: process.cwd() };
+  expect(decisions.register({ ...live, nativeApproval }, 'approval', 'turn')).toBe(true);
+  const approval = live.request.approval!;
+  expect(approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+  expect(approval.summary.endsWith(process.cwd() + '\n\n' + command)).toBe(true);
+  const result = behavior === 'allow' ? { behavior } : { behavior, message: 'Denied' };
+  const mobile = decisions.submitApproval('req', result, { source: 'mobile', submissionId: 'phone',
+    expectedVersion: approval.approvalVersion, operationDigest: approval.operationDigest, beforeDispatch: vi.fn() });
+  delivery.resolve(DshWaterfallReceipt.Applied);
+  expect((await mobile).kind).toBe('confirmed');
+  expect((await decisions.submitApproval('req', result)).kind).toBe('known_not_applied');
+  expect(resolve).toHaveBeenCalledExactlyOnceWith({ kind: 'result', value: behavior === 'allow' ? 'allowed-once' : 'rejected' });
+});
+
+test.each([
+  [false, 'Get-Location'], [true, 'Write-Output $env:API_KEY'], [true, 'x'.repeat(4097)],
+] as const)('PowerShell requires evidence and a complete publishable script', (pwshArgumentsAttested, command) => {
+  const { decisions, live } = setup();
+  live.request.toolName = 'pwsh';
+  const nativeApproval = { ...live.nativeApproval, toolName: 'pwsh', pwshArgumentsAttested, args: { command }, effectiveWorkdir: process.cwd() };
+  decisions.register({ ...live, nativeApproval }, 'approval', 'turn');
+  expect(live.request.approval).toMatchObject({ remoteAllowed: false, requiresLocalAction: true });
+});
+
 test.skipIf(process.platform !== 'darwin').each(['allow', 'deny'] as const)('both surfaces settle an escalated move once (%s)', async behavior => {
   const { decisions, live, delivery, resolve } = setup();
   const args = { command: `mv "${homedir()}/Desktop/小狗.jpg" "$HOME/.Trash/" && echo OK; ls -l "$HOME/.Trash/小狗.jpg"`,

@@ -264,6 +264,17 @@ export function resolveSummaryReasoningEffort(modelInfo) {
   return undefined;
 }
 
+// Some gateways advertise off in the catalog but reject it at request time.
+// Only use a replacement explicitly offered by both the runtime and that response.
+export function resolveRejectedOffFallback(modelInfo, message) {
+  const advertised = modelInfo?.reasoning?.efforts;
+  const allowed = /不支持关闭思考[；;，,。.]\s*请使用\s*([a-zA-Z、,，\s或]+)/u.exec(message)?.[1];
+  if (!allowed || !Array.isArray(advertised)) return undefined;
+  const supported = new Set(allowed.toLowerCase().match(/[a-z]+/g));
+  return THINKING_EFFORT_PRIORITY.find(level => level !== 'off' && supported.has(level)
+    && advertised.some(effort => effort?.id === level));
+}
+
 /**
  * Slice a plain string into non-empty parts whose estimated token count fits
  * within `maxTokens` (respecting CJK vs ASCII densities and surrogate pairs).
@@ -580,6 +591,13 @@ export function buildChunkSummaryPrompt(chunkIndex, totalChunks, hasPriorSummary
     '',
     'Use the same 8-section Markdown structure (Primary Request and Intent, Key Technical Concepts, Files and Code, Errors and Fixes, Pending Jobs, Current Work, Next Step, Critical Context). Write "(none)" for empty sections. Output only the summary text and do not call any tool.',
   ].join('\n');
+}
+
+// A checkpoint has a fresh journal sequence at the position of the history it replaced.
+export function nodesInSurfaceRange(nodes, range) {
+  const first = nodes.indexOf(range.start);
+  const last = nodes.indexOf(range.end);
+  return first < 0 || last < first ? [] : nodes.slice(first, last + 1);
 }
 
 /**

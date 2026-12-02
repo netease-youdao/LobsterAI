@@ -4,7 +4,7 @@ import { RemoteImportSnapshotError } from './remoteImportSnapshots';
 import { remoteNetworkFailureCode, remoteTransportCause } from './remoteNetworkError';
 import { RemoteNetworkFailure } from './remoteNetworkProtocol';
 import { RemoteSyncStateError } from './remoteRetention';
-import { RemoteTaskDataError, type TaskSyncFailure } from './remoteTaskSyncState';
+import { RemoteTaskDataError, type TaskSyncFailure, TaskSyncFailureReason } from './remoteTaskSyncState';
 
 export function isSharedSyncFailure(error: unknown): boolean {
   if (error instanceof AuthSessionRequestError && [AuthSessionStatus.Expired, AuthSessionStatus.Unauthenticated].some(status => status === error.status)) return true;
@@ -23,6 +23,9 @@ export function classifyTaskSyncFailure(error: unknown): TaskSyncFailure {
   const retryAfterMs = wait.length ? Math.max(...wait) : undefined;
   if (status === 410 && code === 47010 && reason === 'SESSION_DELETED') return { phase: 'closed', scope: 'session', reason };
   if (isSharedSyncFailure(error)) return { phase: 'isolated', scope: 'device', reason };
+  if (code === 47001 && reason === TaskSyncFailureReason.DeviceOffline) {
+    return { phase: 'backoff', scope: 'service', reason, retryAfterMs };
+  }
   // Optional scheduling hints cannot turn a transport failure into corrupt task data.
   if (code === 47012) return { phase: 'waiting_dependency', scope: hint?.failureScope === 'session' ? 'session' : 'owner_scope', reason, retryAfterMs };
   const network = remoteNetworkFailureCode(error);

@@ -769,6 +769,7 @@ import {
   saveOpenClawSessionPolicyConfig,
 } from './openclawSessionPolicy/store';
 import { OwnershipAssociationService } from './ownershipAssociation';
+import { OwnershipBatchAssociationService } from './ownershipBatchAssociation';
 import { ownershipOperationGate } from './ownershipOperationGate';
 import { registerRendererPermissionHandler } from './permissions/rendererPermission';
 import { canUseAutomationSource, imAutomationSourceId } from './remote/automationOwnership';
@@ -786,7 +787,7 @@ import { normalizePublicationRoute } from './remote/remotePublicationOrigins';
 import { stopOwnedSessionWithRecovery } from './remote/remoteQuarantineRecovery';
 import { PREVENT_SLEEP_STORE_KEY, RemoteSettingsController } from './remote/remoteSettingsController';
 import { logSettingsOpenFromRenderer } from './remote/remoteSettingsOpenLog';
-import { readRemoteStartupPreference } from './remote/remoteStartupPreference';
+import { readCloudSyncStartupPreference } from './remote/remoteStartupPreference';
 import { remoteLogMessage } from './remote/remoteSyncLog';
 import { initializeRemoteTelemetry } from './remote/remoteTelemetryRuntime';
 import { assertRemoteExecutionPermit,currentRemoteExecution, SessionCommandService } from './remote/sessionCommandService';
@@ -2341,6 +2342,7 @@ let cachedSubscriptionStatus: string = AuthSubscriptionStatus.Free;
 let cachedMediaGenerationEntitled = false;
 let coworkRuntimeForwarderBound = false;
 let preventSleepBlockerId: number | null = null;
+let remoteSessionCommands: SessionCommandService | null = null;
 let remoteSettingsController: RemoteSettingsController | null = null;
 let appUpdateCoordinator: AppUpdateCoordinator | null = null;
 let resolveAppUpdateGraySession: () => AppUpdateGraySession | null = () => null;
@@ -2502,6 +2504,7 @@ const getDshBootstrap = (): DshBootstrap => {
       db: getStore().getDatabase(),
       skillsDir: path.join(userDataDir, 'SKILLs'),
       emailConfigDir: getSkillManager().getEmailConfigDir(),
+      reconcileSession: async id => await remoteSessionCommands?.reconcileSession(id) ?? false,
       coworkStore: {
         runSessionTransaction: operation => storeInstance.runSessionTransaction(operation),
         remote: storeInstance.remote,
@@ -2517,7 +2520,7 @@ const getDshBootstrap = (): DshBootstrap => {
         getMessage: (sessionId, messageId) => storeInstance.getMessage(sessionId, messageId),
         hasMessage: (sessionId, messageId) => storeInstance.hasMessage(sessionId, messageId),
         getMaxMessageTimestamp: sessionId => storeInstance.getMaxMessageTimestamp(sessionId),
-        listAgents: () => storeInstance.listAgents(),
+        listAgents: () => storeInstance.listVisibleAgents(storeInstance.remoteCreationOwner()),
         createSession: (
           title,
           cwd,
@@ -5579,8 +5582,8 @@ if (!gotTheLock) {
     await remoteBridge?.prepareFileRun(sessionId, [cwd, app.getPath('desktop')]);
   };
   let remoteLocalGc: RemoteLocalGc | null = null;
-  let remoteSessionCommands: SessionCommandService | null = null;
   let ownershipAssociations: OwnershipAssociationService | null = null;
+  let ownershipBatchAssociations: OwnershipBatchAssociationService | null = null;
   const ownershipBootId = crypto.randomUUID();
   let ownershipAccountEpoch = 0;
   let authAccountGeneration = 0;
@@ -6037,7 +6040,7 @@ if (!gotTheLock) {
   let remoteStartupReady = false;
   // Read persisted initialization intent only while initializing, never from a settings/diagnostic read.
   let unsavedRemoteDisableKey: string | null = null;
-  let remoteInitializationIntent: { key: string; enabled: boolean; revoke: boolean } | null = null;
+  let remoteInitializationIntent: { key: string; enabled: boolean; remoteControlEnabled: boolean; revoke: boolean } | null = null;
   let remoteDisplayOwner: RemoteOwner | null = null;
   let remoteDisplayKeepAwake: boolean | undefined;
   const remoteIntentKey = (): string => JSON.stringify([remoteDisplayOwner, getServerApiBaseUrl()]);
@@ -6062,11 +6065,18 @@ if (!gotTheLock) {
   let disposeRemoteSecurity: (() => void) | undefined;
   const refreshRemoteIntent = (): boolean => {
     const owner = getCurrentRemoteOwner();
-    remoteInitializationIntent = { key: remoteIntentKey(), enabled: false, revoke: false };
+    remoteInitializationIntent = { key: remoteIntentKey(), enabled: false, remoteControlEnabled: false, revoke: false };
     if (unsavedRemoteDisableKey === remoteIntentKey()) return false;
     try {
       remoteInitializationIntent.revoke = !!readRemoteDisableIntent(getCoworkStore().remote, owner, getServerApiBaseUrl());
-      remoteInitializationIntent.enabled = !remoteInitializationIntent.revoke && readRemoteStartupPreference(getCoworkStore().remote, owner, getServerApiBaseUrl());
+      if (!remoteInitializationIntent.revoke) {
+        const pref = readCloudSyncStartupPreference(getCoworkStore().remote, owner, getServerApiBaseUrl(), {
+          authAccessPolicy: resolvedAuthAccessPolicy,
+          defaultRemoteControlEnabled: false,
+        });
+        remoteInitializationIntent.enabled = pref.cloudSyncEnabled;
+        remoteInitializationIntent.remoteControlEnabled = pref.remoteControlEnabled;
+      }
     } catch { /* An unreadable preference does not authorize automatic startup. */ }
     return remoteInitializationIntent.enabled || remoteInitializationIntent.revoke;
   };
@@ -6086,6 +6096,7 @@ if (!gotTheLock) {
       library: () => libraryIndexService, captureFile: captureLibraryFileAccess, hasLock: gotTheLock,
       disposeSecurity: close => { disposeRemoteSecurity = close; },
       supportsCommand: type => accountRuntimeReady && remoteCredentialsAllowed && getDshBootstrap().isReadyForTurns() && supportsMobileCommand(type),
+      getAuthAccessPolicy: () => resolvedAuthAccessPolicy,
       changed: () => remoteSettingsController?.notify(),
     }));
   };
@@ -6128,6 +6139,7 @@ if (!gotTheLock) {
     } catch { /* A failed optional bridge must still expose a stable settings response. */ }
     const unsaved = unsavedRemoteDisableKey === remoteIntentKey();
     const enabled = !unsaved && Boolean(owner) && remoteInitializationIntent?.key === remoteIntentKey() && remoteInitializationIntent.enabled;
+    const remoteControlEnabled = enabled && Boolean(remoteInitializationIntent?.remoteControlEnabled);
     const failure = owner ? remoteInitialization.failure : undefined;
     const failureMessages = {
       [RemoteInitializationFailure.SecureStorageUnavailable]: 'remoteSecureStorageUnavailable',
@@ -6136,7 +6148,7 @@ if (!gotTheLock) {
       [RemoteInitializationFailure.LocalStorageUnavailable]: 'remoteLocalStorageUnavailable',
       [RemoteInitializationFailure.DependencyUnavailable]: 'remoteInitializationUnavailable',
     };
-    return { accountEpoch: getRemoteAccountEpoch(), enabled, connected: false, name: os.hostname(), hostName: os.hostname(),
+    return { accountEpoch: getRemoteAccountEpoch(), enabled, cloudSyncEnabled: enabled, remoteControlEnabled, connected: false, name: os.hostname(), hostName: os.hostname(),
       owner, workspaces: [], accessRequests: [], initializationFailure: failure, ...(unsaved ? { localDisableUnsaved: true } : {}),
       ...(remoteInitializationIntent?.key === remoteIntentKey() && remoteInitializationIntent.revoke ? { settingsSyncStatus: RemoteSyncStatus.Pending } : {}),
       ...(failure ? { deviceConnectionManagementSupported: false, error: t(failureMessages[failure]) } : {}) };
@@ -6218,6 +6230,57 @@ if (!gotTheLock) {
         syncOpenClawConfig({ reason: 'ownership-associated' }).catch(error => {
           console.error('[Ownership] Failed to refresh execution permissions', error);
         });
+      },
+    });
+    ownershipBatchAssociations = new OwnershipBatchAssociationService({
+      store: getCoworkStore(),
+      kv: getStore(),
+      gate: ownershipOperationGate,
+      actor: () => {
+        const user = getAuthUser();
+        const enterprise = getPersistedEnterpriseAccountContext(getStore());
+        const label = user?.nickname ?? user?.displayName ?? user?.name;
+        return {
+          owner: getCurrentRemoteOwner(),
+          generation: `${ownershipBootId}:${ownershipAccountEpoch}:${authAccountGeneration}`,
+          label: typeof label === 'string' && label.trim() ? label : t('ownershipCurrentAccount'),
+          scopeLabel: enterprise?.enterpriseName || t(enterprise ? 'ownershipEnterpriseScope' : 'ownershipPersonalScope'),
+          isEnterpriseScope: Boolean(enterprise),
+        };
+      },
+      isBusy: resources => resources.sessionIds.some(id => getCoworkEngineRouter().isSessionActive(id))
+        || getCoworkEngineRouter().listPendingPermissions().some(item => item.sessionId === SESSION_AGNOSTIC_PERMISSION_SESSION_ID),
+      isCloudSyncEnabled: () => {
+        const state = readRemoteState();
+        return Boolean(state.cloudSyncEnabled ?? state.enabled);
+      },
+      isOwnershipClaimSupported: () => remoteBridge?.isOwnershipClaimSupported() ?? false,
+      onProgress: event => {
+        if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+          mainWindow.webContents.send(OwnershipIpc.BatchProgress, event);
+        }
+      },
+      afterChunkCommit: sessionIds => {
+        remoteBridge?.notifyAssociationChanged(sessionIds);
+      },
+      afterBatchCommit: result => {
+        if (result.committedSessionIds.length > 0 || result.committedAgentIds.length > 0) {
+          remoteBridge?.notifyAssociationChanged(result.committedSessionIds);
+          revalidateArtifactPreviews();
+          libraryIndexService?.notifySessionProjectionChanges({
+            changedSessionIds: result.committedSessionIds,
+            deletedSessionIds: [],
+            affectedArtifactIds: [],
+          });
+          syncOpenClawConfig({ reason: 'ownership-associated' }).catch(error => {
+            console.error('[OwnershipBatch] Failed to refresh execution permissions', error);
+          });
+        }
+        for (const window of BrowserWindow.getAllWindows()) {
+          if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+            window.webContents.send(OwnershipIpc.Changed);
+          }
+        }
       },
     });
     let actor = getCurrentRemoteOwner();
@@ -6370,7 +6433,7 @@ if (!gotTheLock) {
     } catch (error) { console.warn('[RemoteSettings] Optional settings initialization failed', error); }
   };
 
-  registerOwnershipHandlers(() => ownershipAssociations, () => mainWindow?.webContents);
+  registerOwnershipHandlers(() => ownershipAssociations, () => mainWindow?.webContents, () => ownershipBatchAssociations);
 
   configureLlmUsageContextResolver((traceId, registration) => {
     const currentOwner = getAuthSessionKey();

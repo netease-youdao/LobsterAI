@@ -1,0 +1,672 @@
+import { OwnershipBatchScope, OwnershipTargetKind } from '@shared/ownership/constants';
+import {
+  type RemoteSettingsState,
+  RemoteSyncHealthStatus,
+  RemoteSyncTaskIssueSource,
+  RemoteSyncTaskIssueStatus,
+} from '@shared/remote/constants';
+import React, { useEffect, useState, useSyncExternalStore } from 'react';
+
+import { i18nService } from '../../services/i18n';
+import { ownershipService } from '../../services/ownership';
+import {
+  LegacyBatchModalMode,
+  ownershipBatchService,
+} from '../../services/ownershipBatch';
+import { remoteSettingsService,type RemoteTaskRetryResult } from '../../services/remoteSettings';
+import Modal from '../common/Modal';
+import {
+  isCloudSyncEnabled,
+  isRemoteControlEnabled,
+  isRemoteOnline,
+  needsRemoteSignIn,
+  remoteConnectionDescription,
+  remoteConnectionFailure,
+  remoteOwnerKey,
+  remoteSyncDescription,
+  remoteTaskContentSummary,
+} from './remoteControlState';
+import { recoveryNextProbeText, recoveryReasonText, recoveryStatusLabel } from './remoteRecoveryCopy';
+import {
+  SETTINGS_ACTION_BUTTON_CLASS,
+  SettingsGroup,
+  SettingsRow,
+  SettingsStatusBadge,
+  SettingsStatusTone,
+  SettingsSwitch,
+  SettingsToggleRow,
+} from './SettingsLayout';
+import { SETTINGS_DESCRIPTION_TEXT, SETTINGS_ITEM_TITLE_TEXT } from './settingsTypography';
+
+interface CloudSyncSettingsCardProps {
+  onLogin: () => void;
+  loginAllowed: boolean;
+}
+
+export const SyncNoticeTone = {
+  Amber: 'amber',
+  Danger: 'danger',
+} as const;
+export type SyncNoticeTone = typeof SyncNoticeTone[keyof typeof SyncNoticeTone];
+
+export const SyncNoticeAction = {
+  Refresh: 'refresh',
+  Reconnect: 'reconnect',
+} as const;
+export type SyncNoticeAction = typeof SyncNoticeAction[keyof typeof SyncNoticeAction];
+
+export interface CloudSyncNotice {
+  tone: SyncNoticeTone;
+  message: string;
+  action?: SyncNoticeAction;
+  showTaskDetails?: boolean;
+}
+
+export interface CloudSyncCardStatus {
+  badgeTone: SettingsStatusTone;
+  badgeLabel: string;
+  syncNotice: CloudSyncNotice | null;
+}
+
+const PARTIAL_RETRY_FAILURES = new Set<string>([
+  'remoteAgentCatalogSyncFailed',
+  'remoteControlSyncFailed',
+]);
+
+const TASK_STATUS_KEYS = {
+  [RemoteSyncTaskIssueStatus.Retrying]: 'remoteTaskSyncRetrying',
+  [RemoteSyncTaskIssueStatus.Isolated]: 'remoteTaskSyncIsolated',
+  [RemoteSyncTaskIssueStatus.WaitingDependency]: 'remoteTaskSyncWaiting',
+  [RemoteSyncTaskIssueStatus.Repairing]: 'remoteTaskSyncRepairing',
+  [RemoteSyncTaskIssueStatus.Closed]: 'remoteTaskSyncClosed',
+} as const;
+
+const t = (key: string) => i18nService.t(key);
+
+const formatCount = (key: string, values: Record<string, string | number>): string => {
+  let text = t(key);
+  for (const [name, value] of Object.entries(values)) {
+    text = text.replace(`{${name}}`, String(value));
+  }
+  return text;
+};
+
+const formatCountNumber = (value: number): string => {
+  try {
+    return value.toLocaleString();
+  } catch {
+    return String(value);
+  }
+};
+
+function resolveChannelBadge(
+  state: RemoteSettingsState | null,
+  online: boolean,
+  syncDescKey: string | null,
+): Pick<CloudSyncCardStatus, 'badgeTone' | 'badgeLabel'> {
+  if (syncDescKey === 'remoteSyncRecovering') {
+    return {
+      badgeTone: SettingsStatusTone.Progress,
+      badgeLabel: t('remoteSyncRecovering'),
+    };
+  }
+
+  if (online && (state?.syncHealth?.status === RemoteSyncHealthStatus.Syncing || syncDescKey === 'remoteContentSyncing')) {
+    return {
+      badgeTone: SettingsStatusTone.Progress,
+      badgeLabel: t('remoteContentSyncing'),
+    };
+  }
+
+  if (online) {
+    return {
+      badgeTone: SettingsStatusTone.Success,
+      badgeLabel: t('cloudSyncBadgeOn'),
+    };
+  }
+
+  const connDesc = remoteConnectionDescription(state);
+  if (connDesc === 'remoteConnecting' || connDesc === 'remoteReconnecting') {
+    return {
+      badgeTone: SettingsStatusTone.Progress,
+      badgeLabel: t(connDesc),
+    };
+  }
+  if (connDesc === 'remoteOffline' || connDesc === 'remoteWaitingForConnection') {
+    return {
+      badgeTone: SettingsStatusTone.Warning,
+      badgeLabel: t(connDesc),
+    };
+  }
+
+  return {
+    badgeTone: SettingsStatusTone.Warning,
+    badgeLabel: t('remoteSyncPaused'),
+  };
+}
+
+export function resolveCloudSyncCardStatus(
+  state: RemoteSettingsState | null,
+  error: string | null,
+): CloudSyncCardStatus {
+  const signInRequired = needsRemoteSignIn(state);
+  const cloudSyncOn = isCloudSyncEnabled(state);
+  const online = isRemoteOnline(state);
+  const failureKey = remoteConnectionFailure(state);
+  const syncDescKey = remoteSyncDescription(state);
+  const pendingSessions = state?.syncHealth?.pendingSessions ?? 0;
+  const failedSessions = state?.syncHealth?.failedSessions ?? 0;
+
+  if (signInRequired) {
+    const expiredSession = Boolean(state?.owner && failureKey === 'remoteLoginExpired');
+    return {
+      badgeTone: SettingsStatusTone.Neutral,
+      badgeLabel: t('cloudSyncBadgeSignedOut'),
+      syncNotice: error
+        ? { tone: SyncNoticeTone.Danger, message: t(error), action: SyncNoticeAction.Refresh }
+        : expiredSession
+          ? { tone: SyncNoticeTone.Danger, message: t('remoteLoginExpired') }
+          : null,
+    };
+  }
+
+  if (!cloudSyncOn) {
+    return {
+      badgeTone: SettingsStatusTone.Neutral,
+      badgeLabel: t('cloudSyncBadgeOff'),
+      syncNotice: error
+        ? { tone: SyncNoticeTone.Danger, message: t(error), action: SyncNoticeAction.Refresh }
+        : null,
+    };
+  }
+
+  const channelBadge = resolveChannelBadge(state, online, syncDescKey);
+
+  if (error) {
+    return {
+      ...channelBadge,
+      syncNotice: {
+        tone: SyncNoticeTone.Danger,
+        message: t(error),
+        action: SyncNoticeAction.Refresh,
+      },
+    };
+  }
+
+  if (failureKey) {
+    if (PARTIAL_RETRY_FAILURES.has(failureKey)) {
+      return {
+        ...channelBadge,
+        syncNotice: {
+          tone: SyncNoticeTone.Amber,
+          message: t(failureKey),
+          action: SyncNoticeAction.Reconnect,
+        },
+      };
+    }
+
+    return {
+      badgeTone: SettingsStatusTone.Warning,
+      badgeLabel: t('remoteSyncPaused'),
+      syncNotice: {
+        tone: SyncNoticeTone.Danger,
+        message: t(failureKey),
+        action: SyncNoticeAction.Reconnect,
+      },
+    };
+  }
+
+  const contentSummary = remoteTaskContentSummary(state);
+  if (syncDescKey === 'remoteTasksSyncFailed' || failedSessions > 0 || (contentSummary && contentSummary.issues.length > 0)) {
+    const unfinishedCount = Math.max(failedSessions, contentSummary?.issues.length ?? 0);
+    return {
+      ...channelBadge,
+      syncNotice: {
+        tone: SyncNoticeTone.Amber,
+        message: unfinishedCount > 0
+          ? formatCount('cloudSyncQueueUnfinishedCount', {
+            count: formatCountNumber(unfinishedCount),
+          })
+          : t('cloudSyncQueueUnfinishedSome'),
+        showTaskDetails: Boolean(contentSummary && (contentSummary.issues.length > 0 || contentSummary.detailsUnavailable)),
+      },
+    };
+  }
+
+  if (online && state?.syncHealth?.status === RemoteSyncHealthStatus.Syncing && pendingSessions > 0) {
+    return {
+      ...channelBadge,
+      syncNotice: {
+        tone: SyncNoticeTone.Amber,
+        message: formatCount('cloudSyncQueueSyncingCount', {
+          pending: formatCountNumber(pendingSessions),
+        }),
+      },
+    };
+  }
+
+  if (syncDescKey === 'remoteFilesPending') {
+    return {
+      ...channelBadge,
+      syncNotice: {
+        tone: SyncNoticeTone.Amber,
+        message: t(syncDescKey),
+      },
+    };
+  }
+
+  if (!online) {
+    const connDesc = remoteConnectionDescription(state);
+    if (connDesc === 'remoteWorkspaceUnavailable') {
+      return {
+        ...channelBadge,
+        syncNotice: {
+          tone: SyncNoticeTone.Amber,
+          message: t(connDesc),
+        },
+      };
+    }
+    if (connDesc === 'remoteConnectionRemoved') {
+      return {
+        ...channelBadge,
+        syncNotice: {
+          tone: SyncNoticeTone.Amber,
+          message: t('remoteRemovedCompactHelp'),
+        },
+      };
+    }
+  }
+
+  return {
+    ...channelBadge,
+    syncNotice: null,
+  };
+}
+
+const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
+  onLogin,
+  loginAllowed,
+}) => {
+  const { state, busy, error } = useSyncExternalStore(
+    remoteSettingsService.subscribe,
+    remoteSettingsService.getSnapshot,
+    remoteSettingsService.getSnapshot,
+  );
+  const { summary } = useSyncExternalStore(
+    ownershipBatchService.subscribeSummary,
+    ownershipBatchService.getSummarySnapshot,
+    ownershipBatchService.getSummarySnapshot,
+  );
+  const [confirmDisableOpen, setConfirmDisableOpen] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [retryResult, setRetryResult] = useState<RemoteTaskRetryResult | null>(null);
+
+  const cloudSyncOn = isCloudSyncEnabled(state);
+  const remoteControlOn = isRemoteControlEnabled(state);
+  const signInRequired = needsRemoteSignIn(state);
+
+  useEffect(() => {
+    if (!signInRequired) {
+      void ownershipBatchService.refreshSummary();
+    }
+  }, [signInRequired, state?.accountEpoch]);
+
+  useEffect(() => {
+    setDetailsOpen(false);
+    setRetryResult(null);
+  }, [state?.accountEpoch]);
+
+  const handleToggleCloudSync = () => {
+    if (busy || !state) return;
+    if (signInRequired && !cloudSyncOn) {
+      if (loginAllowed) onLogin();
+      return;
+    }
+    if (!cloudSyncOn) {
+      void ownershipBatchService.requestEnableCloudSync();
+      return;
+    }
+    if (remoteControlOn) {
+      setConfirmDisableOpen(true);
+      return;
+    }
+    void remoteSettingsService.submit({ cloudSyncEnabled: false });
+  };
+
+  const handleConfirmDisableBoth = async () => {
+    setConfirmDisableOpen(false);
+    await remoteSettingsService.submit({
+      cloudSyncEnabled: false,
+      remoteControlEnabled: false,
+    });
+  };
+
+  const handleNoticeAction = (action: SyncNoticeAction) => {
+    if (busy) return;
+    if (action === SyncNoticeAction.Refresh) {
+      void remoteSettingsService.refresh();
+      return;
+    }
+    void remoteSettingsService.submit({ retry: true });
+  };
+
+  const legacySessions = summary?.unassociatedSessionCount ?? 0;
+  const legacyAgents = summary?.unassociatedAgentCount ?? 0;
+  const showLegacyRow = !signInRequired && cloudSyncOn && (legacySessions > 0 || legacyAgents > 0);
+
+  const legacyCountText = legacySessions > 0 && legacyAgents > 0
+    ? formatCount('cloudSyncLegacyCountSessionsWithAgents', {
+      sessions: formatCountNumber(legacySessions),
+      agents: formatCountNumber(legacyAgents),
+    })
+    : legacySessions > 0
+      ? formatCount('cloudSyncLegacyCountSessions', {
+        sessions: formatCountNumber(legacySessions),
+      })
+      : formatCount('cloudSyncLegacyCountAgentsOnly', {
+        agents: formatCountNumber(legacyAgents),
+      });
+
+  const openLegacySync = () => {
+    void ownershipBatchService.openBatch({
+      mode: LegacyBatchModalMode.Manual,
+      scope: OwnershipBatchScope.AllLegacy,
+      customizing: false,
+    });
+  };
+
+  const status = resolveCloudSyncCardStatus(state, error);
+  const contentSummary = status.syncNotice?.showTaskDetails ? remoteTaskContentSummary(state) : null;
+
+  const openTaskOwnershipDetail = (sessionId: string) => {
+    const current = remoteSettingsService.getSnapshot().state;
+    if (
+      !state?.accountEpoch
+      || state.accountEpoch !== current?.accountEpoch
+      || remoteOwnerKey(state) !== remoteOwnerKey(current)
+      || !current?.enabled
+      || current.initializationFailure
+      || needsRemoteSignIn(current)
+    ) {
+      return;
+    }
+    void ownershipService.open({ kind: OwnershipTargetKind.Task, id: sessionId });
+  };
+
+  const retryableTaskIds = contentSummary?.issues
+    .filter(issue => issue.retryable)
+    .map(issue => issue.localSessionId) ?? [];
+
+  const handleRetryAllTasks = async () => {
+    if (busy || retryableTaskIds.length === 0) return;
+    const result = await remoteSettingsService.retryTasks(retryableTaskIds);
+    if (result) setRetryResult(result);
+  };
+
+  const retryResultMessage = retryResult
+    ? retryResult.scheduled === 0
+      ? t('cloudSyncRetryAllNone')
+      : retryResult.failed > 0
+        ? formatCount('cloudSyncRetryAllPartial', { scheduled: retryResult.scheduled, failed: retryResult.failed })
+        : formatCount('cloudSyncRetryAllScheduled', { scheduled: retryResult.scheduled })
+    : null;
+
+  const renderSyncNotice = (notice: CloudSyncNotice) => {
+    const isDanger = notice.tone === SyncNoticeTone.Danger;
+    const canToggleDetails = Boolean(notice.showTaskDetails && contentSummary);
+
+    return (
+      <div className="space-y-2.5">
+        <div
+          role={isDanger ? 'alert' : 'status'}
+          className="flex items-center justify-between gap-3 text-xs leading-5"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <span
+              aria-hidden="true"
+              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                isDanger ? 'bg-red-500' : 'bg-amber-500'
+              }`}
+            />
+            <span
+              className={`min-w-0 break-words ${
+                isDanger
+                  ? 'text-red-600 dark:text-red-400'
+                  : 'text-secondary'
+              }`}
+            >
+              {notice.message}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-3">
+            {retryableTaskIds.length > 0 && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleRetryAllTasks()}
+                className="font-medium text-primary transition-opacity hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {t('cloudSyncRetryAll')}
+              </button>
+            )}
+            {canToggleDetails && (
+              <button
+                type="button"
+                aria-expanded={detailsOpen}
+                onClick={() => setDetailsOpen(prev => !prev)}
+                className="font-medium text-primary transition-opacity hover:opacity-80"
+              >
+                {t(detailsOpen ? 'cloudSyncQueueHideDetails' : 'remoteTaskContentViewDetails')}
+              </button>
+            )}
+            {notice.action && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => handleNoticeAction(notice.action!)}
+                className="font-medium text-secondary transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {t('retry')}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {retryResultMessage && (
+          <p role="status" className="text-xs leading-5 text-secondary">{retryResultMessage}</p>
+        )}
+
+        {canToggleDetails && detailsOpen && contentSummary && (
+          <div className="space-y-2 rounded-lg bg-surface-raised/60 p-3 text-xs text-secondary">
+            <p>{t('remoteTaskSyncLocalUnaffected')}</p>
+            {contentSummary.detailsUnavailable && (
+              <p>{t('remoteTaskContentDetailsUnavailable')}</p>
+            )}
+            {contentSummary.issues.length > 0 && (
+              <ul className="max-h-48 divide-y divide-border/70 overflow-auto">
+                {contentSummary.issues.map(issue => (
+                  <li key={issue.localSessionId}>
+                    <button
+                      type="button"
+                      disabled={!state?.accountEpoch}
+                      onClick={() => openTaskOwnershipDetail(issue.localSessionId)}
+                      className="w-full rounded px-2 py-1.5 text-left transition-colors hover:bg-surface disabled:opacity-50"
+                    >
+                      <span className="block truncate font-medium text-foreground" title={issue.title}>
+                        {issue.title || t('remoteUnnamedTask')}
+                      </span>
+                      <span className="mt-0.5 block text-[11px] text-secondary">
+                        {recoveryStatusLabel(issue.recovery) ?? t(
+                          issue.source === RemoteSyncTaskIssueSource.Live
+                          && (issue.status === RemoteSyncTaskIssueStatus.Isolated
+                            || issue.status === RemoteSyncTaskIssueStatus.Retrying)
+                            ? 'ownershipContentSyncEntryFailed'
+                            : TASK_STATUS_KEYS[issue.status],
+                        )}
+                      </span>
+                      {recoveryReasonText(issue.recovery) && (
+                        <span className="mt-0.5 block text-[11px] text-secondary">
+                          {recoveryReasonText(issue.recovery)}
+                        </span>
+                      )}
+                      {recoveryNextProbeText(issue.recovery) && (
+                        <span className="mt-0.5 block text-[11px] text-secondary">
+                          {recoveryNextProbeText(issue.recovery)}
+                        </span>
+                      )}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {contentSummary.truncated && (
+              <p>{t('remoteTaskContentLimited')}</p>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <>
+      <SettingsGroup
+        title={t('settingsGroupCloudSync')}
+        headerRight={
+          <SettingsStatusBadge tone={status.badgeTone} label={status.badgeLabel} />
+        }
+      >
+        <SettingsRow>
+          {signInRequired ? (
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0 flex-1">
+                <h4 className={`${SETTINGS_ITEM_TITLE_TEXT} font-medium text-foreground`}>
+                  {t('cloudSyncToggleTitle')}
+                </h4>
+                <p className={`mt-1 ${SETTINGS_DESCRIPTION_TEXT} text-secondary`}>
+                  {t('cloudSyncSignedOutDesc')}
+                </p>
+              </div>
+              {loginAllowed ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={onLogin}
+                  className={SETTINGS_ACTION_BUTTON_CLASS}
+                >
+                  {t('cloudSyncSignInToEnable')}
+                </button>
+              ) : (
+                <SettingsSwitch
+                  checked={false}
+                  label={t('cloudSyncToggleTitle')}
+                  disabled
+                  onClick={handleToggleCloudSync}
+                />
+              )}
+            </div>
+          ) : (
+            <>
+              <SettingsToggleRow
+                title={t('cloudSyncToggleTitle')}
+                description={t('cloudSyncToggleDesc')}
+                checked={cloudSyncOn}
+                disabled={busy || !state}
+                onToggle={handleToggleCloudSync}
+              />
+              {summary?.account && (
+                <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-secondary">
+                  <span className="truncate">
+                    {formatCount('cloudSyncAccountSummary', {
+                      label: summary.account.label,
+                      scope: summary.account.scopeLabel,
+                    })}
+                  </span>
+                  {summary.isEnterpriseScope && (
+                    <span className="rounded bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                      {t('cloudSyncBatchEnterpriseBadge')}
+                    </span>
+                  )}
+                  {cloudSyncOn && remoteControlOn && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>{t('cloudSyncRemoteActiveNote')}</span>
+                    </>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </SettingsRow>
+
+        {showLegacyRow && (
+          <SettingsRow>
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0 flex-1">
+                <h4 className={`${SETTINGS_ITEM_TITLE_TEXT} font-medium text-foreground`}>
+                  {t('cloudSyncLegacyRowTitle')}
+                </h4>
+                <p className={`mt-1 ${SETTINGS_DESCRIPTION_TEXT} text-secondary`}>
+                  {legacyCountText}
+                </p>
+                <p className={`mt-1 ${SETTINGS_DESCRIPTION_TEXT} text-secondary`}>
+                  {t('cloudSyncLegacyRowHint')}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={openLegacySync}
+                className={SETTINGS_ACTION_BUTTON_CLASS}
+              >
+                {t('cloudSyncLegacyRowAction')}
+              </button>
+            </div>
+          </SettingsRow>
+        )}
+
+        {status.syncNotice && (
+          <div className="px-4 py-2.5">
+            {renderSyncNotice(status.syncNotice)}
+          </div>
+        )}
+      </SettingsGroup>
+
+      <Modal
+        isOpen={confirmDisableOpen}
+        onClose={() => setConfirmDisableOpen(false)}
+        onEscape={() => setConfirmDisableOpen(false)}
+        overlayClassName="fixed inset-0 z-[90] flex items-center justify-center bg-black/40 p-4"
+        className="w-full max-w-md rounded-2xl border border-border bg-surface p-6 shadow-xl"
+      >
+        <div role="dialog" aria-modal="true" aria-labelledby="cloud-sync-disable-confirm-title">
+          <h3 id="cloud-sync-disable-confirm-title" className="text-base font-medium text-foreground">
+            {t('cloudSyncDisableWithRemoteTitle')}
+          </h3>
+          <p className="mt-2 text-sm leading-6 text-secondary">
+            {t('cloudSyncDisableWithRemoteDesc')}
+          </p>
+          <div className="mt-5 flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmDisableOpen(false)}
+              className="rounded-lg border border-border px-4 py-2 text-sm text-foreground hover:bg-surface-raised"
+            >
+              {t('cancel')}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleConfirmDisableBoth()}
+              className="rounded-lg bg-red-500 px-4 py-2 text-sm text-white hover:bg-red-600 disabled:opacity-50"
+            >
+              {t('cloudSyncDisableConfirm')}
+            </button>
+          </div>
+        </div>
+      </Modal>
+    </>
+  );
+};
+
+export default CloudSyncSettingsCard;

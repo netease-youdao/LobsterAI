@@ -204,7 +204,14 @@ import type { NeteaseMailAuthorizationOptions, NeteaseMailBridge, NeteaseMailCon
 import { OpenClawEngineIpc } from '../shared/openclawEngine/constants';
 import { OpenClawUserConfigIpc } from '../shared/openclawUserConfig/constants';
 import { OwnershipIpc } from '../shared/ownership/constants';
-import type { OwnershipCommitRequest, OwnershipPreviewRequest, OwnershipTarget } from '../shared/ownership/types';
+import type {
+  OwnershipBatchCommitRequest,
+  OwnershipBatchPreviewRequest,
+  OwnershipBatchProgressEvent,
+  OwnershipCommitRequest,
+  OwnershipPreviewRequest,
+  OwnershipTarget,
+} from '../shared/ownership/types';
 import { PermissionIpcChannel } from '../shared/permissions/constants';
 import type { Platform } from '../shared/platform';
 import { type PptAssetRequest, type PptCatalog, PptCreationIpc, type PptPreparedFile } from '../shared/pptCreation/constants';
@@ -352,6 +359,16 @@ contextBridge.exposeInMainWorld('electron', {
       const handler = () => listener();
       ipcRenderer.on(OwnershipIpc.Changed, handler);
       return () => ipcRenderer.removeListener(OwnershipIpc.Changed, handler);
+    },
+    getLegacySummary: () => ipcRenderer.invoke(OwnershipIpc.GetLegacySummary),
+    previewBatch: (request: OwnershipBatchPreviewRequest) => ipcRenderer.invoke(OwnershipIpc.PreviewBatch, request),
+    commitBatch: (input: OwnershipBatchCommitRequest) => ipcRenderer.invoke(OwnershipIpc.CommitBatch, input),
+    getBatchResult: (input: { requestId: string }) => ipcRenderer.invoke(OwnershipIpc.GetBatchResult, input),
+    dismissLegacyPrompt: (input: { accountGeneration: string }) => ipcRenderer.invoke(OwnershipIpc.DismissLegacyPrompt, input),
+    onBatchProgress: (listener: (event: OwnershipBatchProgressEvent) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: OwnershipBatchProgressEvent) => listener(payload);
+      ipcRenderer.on(OwnershipIpc.BatchProgress, handler);
+      return () => ipcRenderer.removeListener(OwnershipIpc.BatchProgress, handler);
     },
   },
   remote: {

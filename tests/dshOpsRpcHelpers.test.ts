@@ -1,6 +1,6 @@
 import * as path from 'path';
 import { pathToFileURL } from 'url';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 const HELPERS_URL = pathToFileURL(
   path.resolve('dsh-bundles/lobsterai-host/plugins/ops-rpc-helpers.mjs'),
@@ -11,6 +11,11 @@ const MODEL_BRIDGE_HELPERS_URL = pathToFileURL(
 
 type OpsRpcHelpers = {
   VALID_PERMISSION_PRESETS: Set<string>;
+  syncImSessionTitle: (
+    titles: { get: () => { title: string; source: { kind: string } } | undefined; rename: (session: object, title: string) => void },
+    session: object | undefined,
+    binding?: { channelTitle: string; desktopTitle: string },
+  ) => void;
   deriveExternalTurnTraceId: (dshSessionId: string, seq: number) => string | undefined;
   extractExternalUserMessageText: (content: unknown) => string;
   mergeBoundSessionContext: (
@@ -50,6 +55,26 @@ async function loadHelpers(): Promise<OpsRpcHelpers> {
   }
   return cachedHelpers;
 }
+
+describe('IM session titles', () => {
+  test('pins new and automatic titles while preserving local and native user renames', async () => {
+    const { syncImSessionTitle } = await loadHelpers();
+    const session = {};
+    const channelTitle = '[飞书] ou_sender';
+    const rename = vi.fn();
+    const bind = (desktopTitle: string, current?: { title: string; source: { kind: string } }) => {
+      syncImSessionTitle({ get: () => current, rename }, session, { desktopTitle, channelTitle });
+    };
+    bind(channelTitle);
+    bind('你好a', { title: '你好a', source: { kind: 'fallback' } });
+    bind('Greeting', { title: 'Greeting', source: { kind: 'provider' } });
+    bind('My contact', { title: 'Greeting', source: { kind: 'fallback' } });
+    bind(channelTitle, { title: 'My contact', source: { kind: 'user' } });
+    expect(rename.mock.calls).toEqual([
+      [session, channelTitle], [session, channelTitle], [session, channelTitle], [session, 'My contact'],
+    ]);
+  });
+});
 
 describe('ops-rpc-helpers mergeBoundSessionContext', () => {
   test('clears previous turn Plan Mode customSystemPrompt when explicit empty string or null is bound', async () => {

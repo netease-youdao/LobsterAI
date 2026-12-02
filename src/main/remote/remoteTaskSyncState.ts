@@ -18,13 +18,26 @@ export interface TaskSyncFailure { phase: TaskSyncPhase; scope: string; reason: 
 export class RemoteTaskDataError extends Error {
   constructor(message: string, readonly repairable = false) { super(message); }
 }
+/** Repair keys reserved through reserveRepair; the import rebuild key is also granted back by an explicit retry. */
+export const TaskRepairReason = { ImportRebuild: 'IMPORT_REBUILD', RunMapping: 'RUN_MAPPING' } as const;
 interface RepairLedger { attempts: string[]; times: number[] }
 const NEVER = Number.MAX_SAFE_INTEGER;
 const DAY = 86400000;
 const RECOVERY_PROBE_VERSION = 1;
 const INPUT_MODEL_RECOVERY_PROBE_VERSION = 3;
 const EMPTY_IMPORT_RECOVERY_PROBE_VERSION = 4;
-const legacyProbeReasons = new Set([TaskSyncFailureReason.RetryHintInvalid, 'REMOTE_TASK_SYNC_FAILED', 'REMOTE_IMPORT_CONTEXT_CHANGED', 'REMOTE_PROJECTION_CONTEXT_CHANGED', RemoteInputReason.Version, RemoteImportValidation.Reason]);
+const DEVICE_OFFLINE_RECOVERY_PROBE_VERSION = 5;
+const INPUT_SCHEMA_CAPABILITY_RECOVERY_PROBE_VERSION = 6;
+const legacyProbeReasons = new Set<string>([
+  TaskSyncFailureReason.RetryHintInvalid,
+  'REMOTE_TASK_SYNC_FAILED',
+  'REMOTE_IMPORT_CONTEXT_CHANGED',
+  'REMOTE_PROJECTION_CONTEXT_CHANGED',
+  RemoteInputReason.Version,
+  RemoteImportValidation.Reason,
+  TaskSyncFailureReason.DeviceOffline,
+  TaskSyncFailureReason.Capability,
+]);
 const identity = (context: TaskSyncContext): string[] => [context.owner.userId, context.owner.scopeKey, context.target, context.deviceId];
 
 /** Scheduling hints never replace source watermarks, immutable operations or admission evidence. */
@@ -131,9 +144,17 @@ export class RemoteTaskSyncState {
     const rows = this.db.prepare(`SELECT * FROM remote_sync_task_state WHERE owner_user_id=? AND owner_scope_key=?
         AND target_key=? AND device_id=? AND (recovery_probe_version=0 OR recovery_probe_version=1 AND reason='REMOTE_RETRY_HINT_INVALID'
           OR recovery_probe_version>=0 AND recovery_probe_version<? AND reason=?
+          OR recovery_probe_version>=0 AND recovery_probe_version<? AND reason=?
+          OR recovery_probe_version>=0 AND recovery_probe_version<? AND reason=?
           OR recovery_probe_version>=0 AND recovery_probe_version<? AND reason=?) AND phase<>'ready'
-        ORDER BY local_session_id LIMIT ?`).all(...identity(context), INPUT_MODEL_RECOVERY_PROBE_VERSION, RemoteInputReason.Version,
-          EMPTY_IMPORT_RECOVERY_PROBE_VERSION, RemoteImportValidation.Reason, size + 1) as TaskSyncRecord[];
+        ORDER BY local_session_id LIMIT ?`).all(
+          ...identity(context),
+          INPUT_MODEL_RECOVERY_PROBE_VERSION, RemoteInputReason.Version,
+          EMPTY_IMPORT_RECOVERY_PROBE_VERSION, RemoteImportValidation.Reason,
+          DEVICE_OFFLINE_RECOVERY_PROBE_VERSION, TaskSyncFailureReason.DeviceOffline,
+          INPUT_SCHEMA_CAPABILITY_RECOVERY_PROBE_VERSION, TaskSyncFailureReason.Capability,
+          size + 1,
+        ) as TaskSyncRecord[];
     const findRow = this.db.prepare(`SELECT s.* FROM remote_sync s JOIN cowork_sessions c ON c.id=s.local_id
       JOIN cowork_session_ownership o ON o.session_id=s.local_id
       WHERE s.local_id=? AND s.device_id=? AND o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed'`);
@@ -159,7 +180,9 @@ export class RemoteTaskSyncState {
         if (admitted.has(id) && (!row || admitted.get(id) !== JSON.stringify(row))) continue;
         // Mark every evaluated legacy row, including permanent/corrupt failures. A later
         // failure or restart cannot silently grant another automatic compatibility attempt.
-        const probeVersion = value.reason === RemoteImportValidation.Reason ? EMPTY_IMPORT_RECOVERY_PROBE_VERSION
+        const probeVersion = value.reason === TaskSyncFailureReason.Capability ? INPUT_SCHEMA_CAPABILITY_RECOVERY_PROBE_VERSION
+          : value.reason === TaskSyncFailureReason.DeviceOffline ? DEVICE_OFFLINE_RECOVERY_PROBE_VERSION
+          : value.reason === RemoteImportValidation.Reason ? EMPTY_IMPORT_RECOVERY_PROBE_VERSION
           : value.reason === RemoteInputReason.Version ? INPUT_MODEL_RECOVERY_PROBE_VERSION
           : value.reason === TaskSyncFailureReason.RetryHintInvalid ? 2 : RECOVERY_PROBE_VERSION;
         const marked = this.db.prepare(`UPDATE remote_sync_task_state SET recovery_probe_version=?
@@ -289,8 +312,14 @@ export class RemoteTaskSyncState {
     this.db.prepare(`UPDATE remote_sync_task_state SET phase=?,next_retry_at=?,failure_count=?,reason=?,scope=?,fingerprint=?,server_retry_at=?,recovery_probe_version=?
       WHERE owner_user_id=? AND owner_scope_key=? AND target_key=? AND device_id=? AND local_session_id=?`)
       .run(phase, retry, count, failure.reason.slice(0, 160), failure.scope, fingerprint, serverRetryAt,
-        Math.max(value.recovery_probe_version, failure.reason === RemoteImportValidation.Reason ? EMPTY_IMPORT_RECOVERY_PROBE_VERSION
-          : failure.reason === RemoteInputReason.Version ? INPUT_MODEL_RECOVERY_PROBE_VERSION : RECOVERY_PROBE_VERSION), ...this.args(context, id));
+        Math.max(
+          value.recovery_probe_version,
+          failure.reason === TaskSyncFailureReason.Capability ? INPUT_SCHEMA_CAPABILITY_RECOVERY_PROBE_VERSION
+            : failure.reason === TaskSyncFailureReason.DeviceOffline ? DEVICE_OFFLINE_RECOVERY_PROBE_VERSION
+            : failure.reason === RemoteImportValidation.Reason ? EMPTY_IMPORT_RECOVERY_PROBE_VERSION
+            : failure.reason === RemoteInputReason.Version ? INPUT_MODEL_RECOVERY_PROBE_VERSION
+            : RECOVERY_PROBE_VERSION,
+        ), ...this.args(context, id));
     this.report(context, id, SyncTelemetry.Stage.TaskState,
       phase === TaskSyncPhase.Isolated ? SyncTelemetry.Outcome.Blocked : SyncTelemetry.Outcome.Deferred,
       failure.reason);
@@ -334,11 +363,27 @@ export class RemoteTaskSyncState {
       }
       this.db.prepare(`UPDATE remote_sync_task_state SET phase='reconciling',next_retry_at=server_retry_at,manual_retry_at=?
         WHERE owner_user_id=? AND owner_scope_key=? AND target_key=? AND device_id=? AND local_session_id=?`).run(now, ...this.args(context, id));
+      this.grantImportRebuild(context, id, value);
       return true;
     })();
     this.report(context, id, SyncTelemetry.Stage.ManualRetry, admitted ? SyncTelemetry.Outcome.Started : SyncTelemetry.Outcome.Blocked,
       admitted ? undefined : SyncTelemetry.Reason.Guard);
     return admitted;
+  }
+  /**
+   * A task isolated because its single import rebuild was spent stays blocked until a publication ACK, which an
+   * isolated task can never produce. An explicit retry (rate limited by manualRetry) releases exactly that one
+   * key. The 24-hour cap on repair reservations and the server-confirmed discard evidence still apply, so this
+   * cannot create an unattended rebuild loop.
+   */
+  private grantImportRebuild(context: TaskSyncContext, id: string, value: TaskSyncRecord): void {
+    if (value.phase !== TaskSyncPhase.Isolated || value.reason !== TaskSyncFailureReason.ImportRebuildLimit) return;
+    const ledger = this.ledger(value);
+    const key = createHash('sha256').update(TaskRepairReason.ImportRebuild).digest('hex');
+    if (!ledger || !ledger.attempts.includes(key)) return;
+    ledger.attempts = ledger.attempts.filter(attempt => attempt !== key);
+    this.db.prepare(`UPDATE remote_sync_task_state SET repair_json=?
+      WHERE owner_user_id=? AND owner_scope_key=? AND target_key=? AND device_id=? AND local_session_id=?`).run(JSON.stringify(ledger), ...this.args(context, id));
   }
   candidates(context: TaskSyncContext, limit = 50, preferred: string[] = []): SyncRow[] {
     return this.pendingCandidates(context, limit, false, preferred);
@@ -346,6 +391,13 @@ export class RemoteTaskSyncState {
   /** A future deadline uses the same pending/admission scope without granting early eligibility. */
   nextRetryAt(context: TaskSyncContext): number | null {
     return this.pendingCandidates(context, 1, true)[0]?.retry_at ?? null;
+  }
+  private hasSessionUpdatedAtColumn = false;
+  private hasSessionUpdatedAt(): boolean {
+    if (this.hasSessionUpdatedAtColumn) return true;
+    const cols = this.db.prepare('PRAGMA table_info(cowork_sessions)').all() as Array<{ name: string }>;
+    this.hasSessionUpdatedAtColumn = cols.some(col => col.name === 'updated_at');
+    return this.hasSessionUpdatedAtColumn;
   }
   private pendingCandidates(context: TaskSyncContext, limit: number, future: boolean, preferred: string[] = []): Array<SyncRow & { retry_at: number }> {
     const admissionTables = this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('remote_sync_session_admissions','remote_sync_admission_evidence','remote_sync_targets')").all();
@@ -360,24 +412,31 @@ export class RemoteTaskSyncState {
           AND a.owner_user_id=o.owner_user_id AND a.owner_scope_key=o.owner_scope_key AND a.device_id=? AND a.admission='verified'))` : '';
     const admissionArgs = needsAdmission ? [context.target, context.deviceId, `admission:${context.target}`, context.target, context.deviceId] : [];
     const deadline = 'MAX(t.next_retry_at,t.server_retry_at)';
+    const useUpdatedAt = !future && this.hasSessionUpdatedAt();
     const source = future ? `remote_sync_task_state t INDEXED BY idx_remote_sync_task_retry_deadline
       JOIN remote_sync s ON s.local_id=t.local_session_id
       JOIN cowork_session_ownership o ON o.session_id=s.local_id AND o.owner_user_id=t.owner_user_id AND o.owner_scope_key=t.owner_scope_key`
       : `remote_sync s JOIN cowork_session_ownership o ON o.session_id=s.local_id
       LEFT JOIN remote_sync_task_state t ON t.owner_user_id=o.owner_user_id AND t.owner_scope_key=o.owner_scope_key
         AND t.target_key=? AND t.device_id=? AND t.local_session_id=s.local_id
-      LEFT JOIN remote_session_revisions r ON r.session_id=s.local_id`;
+      LEFT JOIN remote_session_revisions r ON r.session_id=s.local_id
+      ${useUpdatedAt ? 'LEFT JOIN cowork_sessions c ON c.id=s.local_id' : ''}`;
     const scope = future ? 't.target_key=? AND t.device_id=? AND t.owner_user_id=? AND t.owner_scope_key=?'
       : 'o.owner_user_id=? AND o.owner_scope_key=?';
     const eligibility = future ? `t.phase NOT IN ('isolated','closed') AND ${deadline}>? AND ${deadline}<?
       AND NOT EXISTS(SELECT 1 FROM remote_state closed WHERE closed.key='deletionClosed:'||s.local_id)`
       : "t.phase IS NULL OR (t.phase NOT IN ('isolated','closed') AND t.next_retry_at<=? AND t.server_retry_at<=?)";
+    const orderClause = future
+      ? `${deadline},t.local_session_id`
+      : useUpdatedAt
+        ? 'CASE WHEN COALESCE(t.last_served_at,0)=0 THEN 0 ELSE 1 END,CASE WHEN COALESCE(t.last_served_at,0)=0 THEN -COALESCE(c.updated_at,0) ELSE t.last_served_at END,COALESCE(r.dirty_at,0),s.local_id'
+        : 'COALESCE(t.last_served_at,0),COALESCE(r.dirty_at,0),s.local_id';
     return this.db.prepare(`SELECT s.*,${deadline} AS retry_at FROM ${source}
       WHERE ${scope} AND o.ownership_status='confirmed' AND (${eligibility})
         AND (s.needs_snapshot=1 OR s.source_seq>s.ack_seq OR EXISTS(SELECT 1 FROM remote_dirty d WHERE d.session_id=s.local_id)
           OR EXISTS(SELECT 1 FROM remote_state x WHERE x.key='import:'||s.local_id OR x.key='syncFailure:'||s.local_id)
           OR t.phase='reconciling' ${needsAdmission})
-      ORDER BY ${preferred.length ? 'CASE WHEN s.local_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END,' : ''} ${future ? `${deadline},t.local_session_id` : 'COALESCE(t.last_served_at,0),COALESCE(r.dirty_at,0),s.local_id'} LIMIT ?`)
+      ORDER BY ${preferred.length ? 'CASE WHEN s.local_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END,' : ''} ${orderClause} LIMIT ?`)
       .all(context.target, context.deviceId, context.owner.userId, context.owner.scopeKey, this.now(), future ? NEVER : this.now(), ...admissionArgs, ...(preferred.length ? [JSON.stringify(preferred)] : []), Math.max(1, Math.min(50, Number.isFinite(limit) ? Math.floor(limit) : 50))) as Array<SyncRow & { retry_at: number }>;
   }
   health(context: TaskSyncContext, admitted: (sessionId: string) => boolean = () => true,

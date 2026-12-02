@@ -251,6 +251,39 @@ it('keeps retry attempts bounded and allows a later readiness event to retry aga
   expect(f.runtime.querySessionRecovery).toHaveBeenCalledTimes(5);
 });
 
+it.each([true, false])('releases only the original failed run after an overflow fork (recorded=%s)', async recorded => {
+  const f = fixture();
+  f.pendingRun();
+  const old = 'session-before', fork = 'session-after';
+  let native = old;
+  f.remote.put('gatewayRun:task', { runId: 'request', remoteRunId: 'original-run', sessionKey: old, gatewayBootId: DSH_REMOTE_BINDING_VERSION });
+  const callOps = vi.fn(async (_action: string, payload: { overflowRollbackSession?: string }) => ({
+    status: 'failed', hasActiveRun: false, overflowRollbackSession: payload.overflowRollbackSession,
+  }));
+  const apply = vi.fn();
+  const proof = new DshRemoteTurnEvidence(() => ({ remote: f.remote, getSession: () => ({ claudeSessionId: DSH_SESSION_ID_PREFIX + native }),
+    runSessionTransaction: operation => f.remote.transaction(operation) }), () => ({ callOps }) as unknown as DshTypertClient, apply);
+  if (recorded) proof.recordRollback('task', old, fork, 'request');
+  native = fork;
+  expect(proof.binding('task', 'request')).toBeNull();
+  expect(await proof.cancel('task', 1, 'request')).toBe(false);
+  expect(await proof.query('task', 'wrong-request')).toBeNull();
+  expect(callOps).not.toHaveBeenCalled();
+  if (!recorded) {
+    // A host predating rollback verification may ignore the extra RPC field.
+    callOps.mockResolvedValueOnce({ status: 'failed', hasActiveRun: false, overflowRollbackSession: undefined });
+    expect(await proof.query('task', 'request')).toBeNull();
+  }
+  const result = await proof.query('task', 'request', () => {});
+  expect(result).toMatchObject({ status: 'failed', sessionKey: old, runId: 'request' });
+  expect(proof.isRollbackSource(old)).toBe(true);
+  expect(await proof.query('task', 'request', () => {})).toEqual(result);
+  expect(callOps).toHaveBeenLastCalledWith(DshOpsAction.InspectRemoteTurn, { sessionId: old, requestId: 'request' }, expect.anything());
+  expect(apply).not.toHaveBeenCalled();
+  native = 'session-unrelated';
+  expect(await proof.query('task', 'request')).toBeNull();
+});
+
 it('deduplicates concurrent stop requests and preserves natural completion', async () => {
   const f = fixture(); f.pendingRun();
   const response = Promise.withResolvers<boolean>(); f.runtime.cancelSessionConfirmed.mockReturnValue(response.promise);
@@ -408,4 +441,24 @@ it('settles only the original model refusal without changing the previous select
   expect(f.store.getSession('task')?.modelOverride).toBe(previous);
   expect(f.remote.get(`inputOperation:${operationId}`)).toEqual({ phase: RemoteInputOperationPhase.KnownNotApplied });
   expect(f.remote.get('inputFence:task')).toBeNull();
+});
+
+it('admits a new desktop message only after reading the repaired terminal for the original request', async () => {
+  const f = fixture();
+  f.pendingRun();
+  f.remote.put('gatewayRun:task', { runId: 'request', remoteRunId: 'original-run', sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION });
+  const callOps = vi.fn().mockResolvedValueOnce({ status: 'unknown', mayRepairInterruptedTurn: true })
+    .mockResolvedValueOnce(true).mockResolvedValueOnce({ status: 'interrupted', hasActiveRun: false });
+  const evidence = new DshRemoteTurnEvidence(() => ({ remote: f.remote,
+    getSession: () => ({ claudeSessionId: DSH_SESSION_ID_PREFIX + 'native' }),
+    runSessionTransaction: operation => f.remote.transaction(operation) }), () => ({ callOps }) as unknown as DshTypertClient);
+  Object.assign(f.runtime, { querySessionRecovery: (id: string, request: string, _pid: number, check: () => void) =>
+    evidence.query(id, request, check, true) });
+  const dispatch = vi.fn(async () => ({ success: true }));
+  expect(await f.service.submit({ sessionId: 'task' }, false, dispatch)).toEqual({ success: true });
+  expect(callOps.mock.calls.map(([action]) => action)).toEqual([
+    DshOpsAction.InspectRemoteTurn, DshOpsAction.RepairInterruptedRemoteTurn, DshOpsAction.InspectRemoteTurn,
+  ]);
+  expect(f.remote.run('task')?.status).toBe('interrupted');
+  expect(dispatch).toHaveBeenCalledTimes(1);
 });
