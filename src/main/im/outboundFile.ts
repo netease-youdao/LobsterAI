@@ -1,7 +1,7 @@
 import { constants } from 'node:fs';
 import { open, realpath } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import remarkParse from 'remark-parse';
 import { unified } from 'unified';
@@ -11,11 +11,19 @@ import { RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
 
 const FILE_PLATFORMS = new Set<RetainedImPlatform>([
   RetainedImPlatform.WeCom, RetainedImPlatform.QQ, RetainedImPlatform.Popo,
-  RetainedImPlatform.Telegram, RetainedImPlatform.Discord,
+  RetainedImPlatform.Telegram, RetainedImPlatform.Discord, RetainedImPlatform.Weixin,
 ]);
 const markdown = unified().use(remarkParse);
 // Keep the base64 payload within the channel bridge's 32 MiB request budget.
 const MAX_FILE_BYTES = 15 * 1024 * 1024;
+
+export const WEIXIN_REPLY_INSTRUCTIONS = [
+  'This turn is a conversation in the connected WeChat (微信 ClawBot) chat. Your final reply goes directly to the sender.',
+  'When asked to send a file, image or screenshot here, put one MEDIA:./relative/path line per requested file in your final reply.',
+  'Use a real file inside the session workspace. If needed and permitted, copy the requested file there first.',
+  'Choose one copy for each deliverable. Plain paths and inline code are just text on the phone.',
+  'The host uploads the files and handles authentication. No webhook, token, recipient lookup or separate messaging tool is needed for this chat.',
+].join(' ');
 
 export function canDeliverImFiles(platform: RetainedImPlatform): boolean {
   return FILE_PLATFORMS.has(platform);
@@ -33,6 +41,7 @@ export class ImFileDeliveryError extends Error {
 
 interface MarkdownNode extends Pick<Node, 'type' | 'position'> {
   url?: string;
+  value?: string;
   children?: MarkdownNode[];
 }
 
@@ -72,6 +81,7 @@ function findReferences(text: string): Reference[] {
 }
 
 function localTarget(target: string, workspace: string): string | undefined {
+  if (/^localfile:\/\/\//i.test(target)) target = target.replace(/^localfile:/i, 'file:');
   if (/^file:/i.test(target)) {
     const url = new URL(target);
     if (url.hostname) return undefined;
@@ -105,6 +115,82 @@ async function readDeliveryFile(canonical: string, name: string): Promise<string
     return bytes.toString('base64');
   } finally {
     await handle.close();
+  }
+}
+
+/** Recover a workspace deliverable when the assistant offered its path instead of an attachment. */
+export async function recoverWeixinFileReply(
+  request: string, reply: string, workspace: string,
+  history: ReadonlyArray<{ type: string; content: string; metadata?: Record<string, unknown> }> = [],
+): Promise<string> {
+  if (hasImFileReference(reply)) return reply;
+  const instruction = request.trim();
+  let named = /^(?:请|麻烦)?(?:把|将)(?:桌面上?的)?(.+?\.[a-z0-9]{1,12})(?:文件|图片|文档)?(?:发送|发|传)给我[吧。！!？?]?$/iu.exec(instruction)?.[1];
+  if (!named) {
+    const selection = /^(?:就是|就选|选)?(?:你|上面|刚才)?(?:的)?表格?(?:里|中)(?:的)?第([一二三四五六七八九]|[1-9]\d*)个文件[。！!]?$/u.exec(instruction);
+    if (selection) {
+      const previous = history.filter(m => m.type === 'user' || (m.type === 'assistant' && !m.metadata?.isThinking));
+      const offer = previous.at(-1);
+      const ask = previous.at(-2);
+      // Inferring delivery from a table selection requires an affirmative request.
+      // A question or a negated instruction can end with the same “发给我” suffix.
+      const priorRequest = ask?.type === 'user' ? ask.content.trim() : '';
+      const requestedDelivery = /^(?:请|麻烦)?(?:把|将)[^，,。！？!?；;\n]+(?:发送|发|传)给我[吧。！!]?$/u.test(priorRequest)
+        && !/[不别勿莫]|能否|是否/u.test(priorRequest);
+      if (offer?.type === 'assistant' && requestedDelivery) {
+        const ordinal = Number(selection[1]) || '一二三四五六七八九'.indexOf(selection[1]) + 1;
+        const tables = offer.content.match(/^\|[^\n]+\|[ \t]*\r?\n\|[ :|-]+\|[ \t]*\r?\n(?:\|[^\n]+\|[ \t]*(?:\r?\n|$))+/gm);
+        if (tables?.length === 1) {
+          const row = tables[0].trim().split('\n')[ordinal + 1];
+          named = row?.match(/^\|\s*`([^`|*/\\?]+\.[a-z0-9]{1,12})`\s*\|/iu)?.[1];
+        }
+      }
+    }
+  }
+  const imageRequested = /^(?:请|麻烦)?(?:把|将)?(?:这张|那张)(?:图片?|照片|截图)(?:发送|发|传)给我[吧。！!？?]?$/u.test(instruction);
+  if (!named && !imageRequested) return reply;
+  const document: MarkdownNode = markdown.parse(reply);
+  if (named) {
+    const candidates = new Set<string>();
+    function visit(node: MarkdownNode) {
+      if (node.type === 'blockquote' || node.type === 'code') return;
+      if (node.type === 'inlineCode' && node.value && path.isAbsolute(node.value)
+        && path.basename(node.value) === named && inside(workspace, node.value)) {
+        candidates.add(path.resolve(node.value));
+      }
+      node.children?.forEach(visit);
+    }
+    visit(document);
+    if (candidates.size === 1) return 'MEDIA:' + pathToFileURL([...candidates][0]).href;
+    return reply;
+  }
+  const listPaths: string[] = [];
+  for (const list of document.children ?? []) {
+    if (list.type !== 'list') continue;
+    for (const item of list.children ?? []) {
+      const offered = item.children?.[0]?.children?.[0];
+      if (offered?.type === 'inlineCode' && offered.value && /\.(?:jpe?g|png|webp|gif)$/i.test(offered.value)) {
+        listPaths.push(offered.value);
+      }
+    }
+  }
+  if (!listPaths.length) return reply;
+  try {
+    const root = await realpath(workspace);
+    let original: string | undefined;
+    let target = '';
+    for (const candidate of new Set(listPaths)) {
+      if (!path.isAbsolute(candidate) || !inside(workspace, candidate)) return reply;
+      const canonical = await realpath(candidate);
+      if (!inside(root, canonical)) return reply;
+      const bytes = await readDeliveryFile(canonical, path.basename(candidate));
+      if (original !== undefined && bytes !== original) return reply;
+      original = bytes;
+      if (!target) target = candidate;
+    }
+    return 'MEDIA:' + pathToFileURL(target).href;
+  } catch {
+    return reply;
   }
 }
 

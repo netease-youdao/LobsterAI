@@ -66,7 +66,7 @@ describe('development main-window load recovery', () => {
 
     expect(harness.loadDevelopmentUrl).toHaveBeenCalledTimes(1);
     expect(harness.logger.warn).toHaveBeenCalledWith(
-      `[Main] development window is still loading after ${SLOW_LOAD_WARNING_MS}ms; waiting without reloading`,
+      `[Main] development window is still loading after ${SLOW_LOAD_WARNING_MS}ms; allowing one more interval for a cold start`,
     );
   });
 
@@ -80,6 +80,17 @@ describe('development main-window load recovery', () => {
     expect(harness.loadDevelopmentUrl).toHaveBeenCalledTimes(1);
     expect(harness.loadErrorPage).not.toHaveBeenCalled();
     expect(harness.logger.error).not.toHaveBeenCalled();
+  });
+
+  test('recovers a stalled navigation even if Chromium aborted the first request', () => {
+    const h = createHarness();
+    h.recovery.start();
+    failMainFrame(h.recovery, MainWindowLoadErrorCode.Aborted);
+    vi.advanceTimersByTime(SLOW_LOAD_WARNING_MS * 2 + RETRY_DELAY_MS);
+    expect(h.loadDevelopmentUrl).toHaveBeenCalledTimes(2);
+    h.recovery.handleDidFinishLoad();
+    vi.advanceTimersByTime(SLOW_LOAD_WARNING_MS * 3);
+    expect(h.loadErrorPage).not.toHaveBeenCalled();
   });
 
   test('schedules only one retry for duplicate failure signals', () => {

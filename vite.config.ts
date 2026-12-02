@@ -271,6 +271,8 @@ export default defineConfig(({ command }) => {
         '**/vendor/**',
         '**/.work/**',
         path.resolve(__dirname, 'artifacts'),
+        // Main and preload have separate Rollup watchers. Their edits must not navigate the renderer.
+        path.resolve(__dirname, 'src/main'),
         '**/dist-electron/**',
       ],
     },

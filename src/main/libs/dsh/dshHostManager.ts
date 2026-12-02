@@ -220,6 +220,7 @@ export interface DshHostSessionContext {
   customSystemPrompt?: string;
   officeAgentPrompt?: string;
   mediaTurnInstruction?: string;
+  imDeliveryInstruction?: string;
   executionMode?: string;
   memoryEnabled?: boolean;
   permissionPreset?: DshPermissionPreset;
