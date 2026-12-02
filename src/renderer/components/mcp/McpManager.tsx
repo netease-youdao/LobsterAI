@@ -2,7 +2,7 @@ import { XCircleIcon as XCircleIconSolid } from '@heroicons/react/20/solid';
 import { ArrowPathIcon, ArrowRightStartOnRectangleIcon, CheckIcon, PlusIcon } from '@heroicons/react/24/outline';
 import React, { useCallback,useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { useDispatch, useSelector } from 'react-redux';
+import { shallowEqual, useDispatch, useSelector } from 'react-redux';
 
 import { McpAuthMode, McpOAuthErrorCode, McpOAuthState } from '../../../shared/mcp/auth';
 import { cliConnectorIds, type CliConnectProgress, CliConnectStage, isCliConnectorId } from '../../../shared/mcp/cliConnector';
@@ -230,21 +230,31 @@ const McpManager: React.FC = () => {
   );
   const activeCategory = activeTab === McpTab.Marketplace && dynamicCategories.some(category => category.id === selectedCategory)
     ? selectedCategory : 'all';
-  const skills = useSelector((state: RootState) => state.skill.skills);
-  const enabledSkills = useMemo(() => new Set(skills.filter(skill => skill.enabled).map(skill => skill.id)), [skills]);
+  const enabledCliIds = useSelector((state: RootState) =>
+    cliConnectorIds.filter(id => state.skill.skills.some(skill => skill.id === id && skill.enabled)), shallowEqual);
+  const enabledSkills = useMemo(() => new Set<string>(enabledCliIds), [enabledCliIds]);
   const [connectedCli, setConnectedCli] = useState<Set<string>>(new Set());
+  const cliLoginActive = isCliConnectorId(connectingRegistryId);
   useEffect(() => {
-    let read = 0;
+    // Login verifies its own status. A CLI window returning focus must not
+    // launch another round of background processes while either read is active.
+    if (cliLoginActive) return;
+    let active = true;
+    let reading = false;
     async function refresh() {
-      const version = ++read;
-      const enabled = cliConnectorIds.filter(id => enabledSkills.has(id));
-      const statuses = await Promise.all(enabled.map(id => window.electron.mcp.cliAccountConnected(id).catch(() => false)));
-      if (version === read) setConnectedCli(new Set(enabled.filter((_, index) => statuses[index])));
+      if (reading) return;
+      reading = true;
+      try {
+        const statuses = await Promise.all(enabledCliIds.map(id => window.electron.mcp.cliAccountConnected(id).catch(() => false)));
+        if (active) setConnectedCli(new Set(enabledCliIds.filter((_, index) => statuses[index])));
+      } finally {
+        reading = false;
+      }
     }
     void refresh();
     window.addEventListener('focus', refresh);
-    return () => { read++; window.removeEventListener('focus', refresh); };
-  }, [enabledSkills, connectingRegistryId]);
+    return () => { active = false; window.removeEventListener('focus', refresh); };
+  }, [enabledCliIds, cliLoginActive]);
   useEffect(() => {
     let active = true;
     let read = 0;
