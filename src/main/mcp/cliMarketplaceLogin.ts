@@ -1,21 +1,17 @@
 import { execFile, spawn } from 'node:child_process';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter } from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 
-import { app, shell } from 'electron';
+import { shell } from 'electron';
 
 import { type CliConnectorId, CliConnectStage } from '../../shared/mcp/cliConnector';
 import { getNodeToolEnv, resolveUserShellPathAsync } from '../libs/coworkUtil';
 import { resolveNodePackageCliCommand } from '../libs/nodeRuntime';
+import { cliMarketplaceProviders, windowsConnectorPreloadPath } from './cliMarketplaceProviders';
 
 type LoginId = Exclude<CliConnectorId, 'baidu-drive'>;
-const providers = {
-  'connector-wecom': { pkg: '@wecom/cli@1.3.4', domains: ['work.weixin.qq.com'] },
-  'connector-feishu': { pkg: '@larksuite/cli@1.0.100', domains: ['feishu.cn', 'larksuite.com'] },
-  'connector-dingtalk': { pkg: 'dingtalk-workspace-cli@1.0.70', domains: ['login.dingtalk.com'] },
-} satisfies Record<LoginId, { pkg: string; domains: string[] }>;
 
 function json(text: string) {
   try { return JSON.parse(text); } catch { return undefined; }
@@ -38,8 +34,12 @@ function connectorNpx(env: NodeJS.ProcessEnv) {
   if (process.platform === 'win32') {
     // npx starts a shell, and the provider's Node wrapper starts its native CLI.
     // windowsHide on our own spawn only applies to the first process.
-    const resources = app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'resources');
-    const preload = join(resources, 'connector-cli', 'windows-hide.cjs').replace(/\\/g, '/');
+    const preload = windowsConnectorPreloadPath().replace(/\\/g, '/');
+    if (!launcher.shell) {
+      launcher.baseArgs.unshift('--require', preload);
+      return launcher;
+    }
+    // The system npx.cmd fallback only accepts npx arguments.
     const requirePreload = `--require="${preload}"`;
     const nodeOptions = launcher.env.NODE_OPTIONS;
     launcher.env.NODE_OPTIONS = [nodeOptions, requirePreload].filter(Boolean).join(' ');
@@ -73,7 +73,7 @@ export async function cliAccountConnected(id: CliConnectorId): Promise<boolean> 
       return account?.authenticated === true && account.has_valid_token === true;
     }
     const launcher = connectorNpx(env);
-    const args = [...launcher.baseArgs, '--offline', '--no', providers[id].pkg, ...statusArgs[id]];
+    const args = [...launcher.baseArgs, '--offline', '--no', cliMarketplaceProviders[id].pkg, ...statusArgs[id]];
     const { stdout } = await exec(launcher.command, args, { ...options, env: launcher.env, shell: launcher.shell });
     return isAuthorized(id, stdout);
   } catch {
@@ -85,7 +85,7 @@ export async function cliAccountConnected(id: CliConnectorId): Promise<boolean> 
 // binary, arguments or a URL to open. Device codes and CLI output stay local.
 export async function connectCliAccount(id: LoginId, signal: AbortSignal, onProgress: (stage: CliConnectStage) => void): Promise<void> {
   const env = await cliEnv();
-  const { pkg, domains } = providers[id];
+  const { pkg, domains } = cliMarketplaceProviders[id];
   const launcher = connectorNpx(env);
   let stage: CliConnectStage = CliConnectStage.Preparing;
   function advance(next: CliConnectStage) {
