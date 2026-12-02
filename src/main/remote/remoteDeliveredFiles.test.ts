@@ -51,7 +51,7 @@ describe('remote delivered file evidence', () => {
   it('never discovers nested files, unsupported files, empty files, or oversized files', async () => {
     const root = directory(); fs.mkdirSync(path.join(root, 'nested'));
     const baseline = await captureDeliveryBaseline([root], current);
-    for (const file of ['nested/report.md', 'index.html', 'empty.md', 'large.md']) {
+    for (const file of ['nested/report.md', 'archive.zip', 'empty.md', 'large.md']) {
       const target = path.join(root, file); fs.writeFileSync(target, file === 'empty.md' ? '' : 'output');
       if (file === 'large.md') fs.truncateSync(target, 5 * 1024 * 1024 + 1);
       expect(await changedDeliveredFile(baseline, target, Date.now() + 1, current)).toBeNull();

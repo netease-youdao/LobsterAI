@@ -27,7 +27,8 @@ const owner = { userId: 'A', scopeKey: 'personal' };
 const disposable: Array<() => void> = [];
 afterEach(() => { for (const dispose of disposable.splice(0).reverse()) dispose(); vi.useRealTimers(); vi.restoreAllMocks(); });
 const policy: RemoteFilePolicy = { policyVersion: '1', features: { inputUpload: true, desktopInputSync: true, artifactPublish: true, artifactDownload: true },
-  types: [{ category: 'text', extensions: ['md', 'txt', 'json', 'yaml', 'js', 'html'], maxFileBytes: '5242880', inputAllowed: true, artifactAutoSync: true },
+  types: [{ category: 'text', extensions: ['md', 'txt', 'json', 'yaml', 'js'], maxFileBytes: '5242880', inputAllowed: true, artifactAutoSync: true },
+    { category: 'html', extensions: ['html', 'htm'], maxFileBytes: '5242880', inputAllowed: false, artifactAutoSync: true },
     { category: 'image', extensions: ['png'], maxFileBytes: '10485760', inputAllowed: true, artifactAutoSync: true },
     { category: 'document', extensions: ['pdf', 'docx', 'pptx'], maxFileBytes: '31457280', inputAllowed: true, artifactAutoSync: true }],
   limits: { partBytes: '4194304', maxInputCount: 10, maxInputBytes: '104857600', maxImageBytes: '20971520', maxTaskArtifactCount: 20, maxTaskArtifactBytes: '209715200' } };
@@ -393,7 +394,11 @@ describe('remote files policy and immutable snapshots', () => {
   it('intersects server types and limits with local deny-by-default rules', () => {
     expect(remoteFileRule(policy, 'report.md', '5242880', true)).toBeNull();
     expect(remoteFileRule(policy, 'report.md', '5242881', true)).toBe(RemoteFileReason.Size);
-    expect(remoteFileRule(policy, 'index.html', '1', true)).toBe(RemoteFileReason.Type);
+    expect(remoteFileRule(policy, 'index.html', '5242880', true)).toBeNull();
+    expect(remoteFileRule(policy, 'index.HTM', '5242881', true)).toBe(RemoteFileReason.Size);
+    expect(remoteFileRule(policy, 'index.htm', '1', false)).toBe(RemoteFileReason.Type);
+    const oldPolicy = { ...policy, types: policy.types.filter(type => type.category !== 'html') };
+    expect(remoteFileRule(oldPolicy, 'index.html', '1', true)).toBe(RemoteFileReason.Type);
     expect(remoteFileRule(policy, 'archive.zip', '1', false)).toBe(RemoteFileReason.Type);
     expect(remoteFileRule(policy, 'video.mp4', '1', true)).toBe(RemoteFileReason.Type);
   });
@@ -517,6 +522,8 @@ describe('artifact sync durable boundaries and protocol', () => {
   it.each([
     { fileName: 'make_docx.js', bytes: Buffer.from('console.log("document generated");'), mimeType: 'text/plain', image: false },
     { fileName: 'result.json', bytes: Buffer.from('{"answer":42}'), mimeType: 'application/json', image: false },
+    { fileName: 'page.html', bytes: Buffer.from('<!doctype html><title>Report</title>'), mimeType: 'text/html', image: false },
+    { fileName: 'page.HTM', bytes: Buffer.from('<p>Result</p>'), mimeType: 'text/html', image: false },
     { fileName: 'result.yaml', bytes: Buffer.from('answer: 42\n'), mimeType: 'text/plain', image: false },
     { fileName: 'result.png', bytes: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aXioAAAAASUVORK5CYII=', 'base64'), mimeType: 'image/png', image: true },
   ])('publishes $fileName as a ready version without reading a remote URL', async sample => {
@@ -539,12 +546,14 @@ describe('artifact sync durable boundaries and protocol', () => {
     expect(f.calls.find(call => call.pathname === '/artifacts/remote/versions')?.body).toMatchObject({ mimeType: sample.mimeType });
     const message = f.store.snapshot('s').records.find(row => row.eventType === 'message.upsert' && row.payload.message.messageId === 'm1');
     const cards = message?.payload.message.blocks.filter((block: any) => block.type === 'artifact');
-    if (sample.image) expect(cards).toEqual([expect.objectContaining({ name: sample.fileName, availability: 'ready', referenceMode: 'latest', mimeType: sample.mimeType })]);
-    else expect(cards).toEqual([]);
+    const expectedCards = sample.image || sample.mimeType === 'text/html'
+      ? [expect.objectContaining({ name: sample.fileName, availability: 'ready', referenceMode: 'latest', artifactVersion: '1', mimeType: sample.mimeType })]
+      : [];
+    expect(cards).toEqual(expectedCards);
     const revision = f.db.prepare("SELECT revision FROM remote_live_revisions WHERE session_id='s' AND object_id='m1'").get() as { revision: number };
     const live = projectLiveMessage(f.db, { database: '', localId: 's', sessionId: f.store.sync('s')!.session_id,
       deviceId: 'pc', owner, objectId: 'm1', revision: String(revision.revision), environment: 'https://example.invalid' });
-    expect(live?.payload.blocks.filter((block: any) => block.type === 'artifact')).toHaveLength(sample.image ? 1 : 0);
+    expect(live?.payload.blocks.filter((block: any) => block.type === 'artifact')).toEqual(expectedCards);
     expect(f.jobs()[0].latest).toMatchObject({ assetId: 'asset1', mimeType: sample.mimeType });
     expect(JSON.stringify(f.calls)).not.toContain(f.source);
   });
