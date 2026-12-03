@@ -1,10 +1,11 @@
 import { McpAuthMode } from '../../shared/mcp/auth';
-import { McpManagedProvider, QICHACHA_SERVICES } from '../../shared/mcp/constants';
+import { getQichachaServiceUrl, McpManagedProvider, QICHACHA_SERVICES } from '../../shared/mcp/constants';
+import { t } from '../i18n';
 import type { McpOAuthManager, McpOAuthMetadata, McpOAuthTokenRecord } from './mcpOAuthManager';
 import type { McpStore } from './mcpStore';
 
-const ISSUER = 'https://agent.qcc.com';
-type AuthorizeResource = (serverId: string, metadata: McpOAuthMetadata & { resource: string }) => Promise<McpOAuthTokenRecord>;
+export const QICHACHA_ISSUER = 'https://agent.qcc.com';
+type AuthorizeResource = (serverId: string, metadata: McpOAuthMetadata & { resource: string; registrationEndpoint: string }) => Promise<McpOAuthTokenRecord>;
 
 export async function connectQichachaBundle(
   store: McpStore,
@@ -18,7 +19,7 @@ export async function connectQichachaBundle(
   for (const service of QICHACHA_SERVICES) {
     signal.throwIfAborted();
     const name = 'qcc-' + service;
-    const url = ISSUER + '/mcp/' + service + '/stream';
+    const url = getQichachaServiceUrl(service);
     const existing = original.find(server => server.name === name && server.url === url);
     if (existing?.auth === McpAuthMode.OAuth && oauth.getToken(existing.id)?.resource === url
       && (await oauth.checkAuthorizationStatus(existing.id)).authorized) continue;
@@ -26,10 +27,10 @@ export async function connectQichachaBundle(
     if (existing && !existing.auth && existing.headers?.Authorization?.startsWith('Bearer ')) continue;
     signal.throwIfAborted();
     const token = await authorize(existing?.id ?? name, {
-      issuer: ISSUER,
-      authorizationEndpoint: ISSUER + '/oauth/authorize',
-      tokenEndpoint: ISSUER + '/oauth/token',
-      registrationEndpoint: ISSUER + '/oauth/register',
+      issuer: QICHACHA_ISSUER,
+      authorizationEndpoint: QICHACHA_ISSUER + '/oauth/authorize',
+      tokenEndpoint: QICHACHA_ISSUER + '/oauth/token',
+      registrationEndpoint: QICHACHA_ISSUER + '/oauth/register',
       defaultScope: 'mcp:tools',
       resource: url,
     });
@@ -42,7 +43,7 @@ export async function connectQichachaBundle(
     const current = listBundle();
     if (current.length !== original.length || original.some(previous =>
       !current.some(server => server.id === previous.id && server.updatedAt === previous.updatedAt))) {
-      throw new Error('Qichacha configuration changed during sign-in');
+      throw new Error(t('mcpQichachaConfigChanged'));
     }
     for (const service of QICHACHA_SERVICES) {
       const name = 'qcc-' + service;
@@ -50,7 +51,7 @@ export async function connectQichachaBundle(
       const token = tokens.get(name);
       if (token) {
         const data = {
-          name, description: 'Qichacha ' + service + ' MCP server', url: ISSUER + '/mcp/' + service + '/stream',
+          name, description: 'Qichacha ' + service + ' MCP server', url: getQichachaServiceUrl(service),
           transportType: 'http' as const, auth: McpAuthMode.OAuth, headers: {},
           isBuiltIn: true, registryId: McpManagedProvider.Qichacha,
         };

@@ -4662,7 +4662,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     mcpInstallFromUrlPlaceholder: '输入 npm 包名或 URL',
     mcpInstallFromUrlHint:
       '支持 npm 包名（如 @modelcontextprotocol/server-filesystem）、npx 命令或 HTTP/HTTPS URL',
-    mcpQichachaWaiting: '请在企查查官网依次授权各项数据服务',
+    mcpQichachaWaiting: '请在企查查窗口完成授权。',
     mcpQichachaConnect: '登录授权',
     mcpQichachaReconnect: '重新授权',
     mcpQichachaConnecting: '授权中...',
@@ -10994,7 +10994,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     mcpInstallFromUrlPlaceholder: 'Enter npm package name or URL',
     mcpInstallFromUrlHint:
       'Supports npm package names (e.g. @modelcontextprotocol/server-filesystem), npx commands, or HTTP/HTTPS URLs',
-    mcpQichachaWaiting: 'Authorize each data service on Qichacha’s website',
+    mcpQichachaWaiting: 'Complete authorization in the Qichacha window.',
     mcpQichachaConnect: 'Sign in',
     mcpQichachaReconnect: 'Reconnect',
     mcpQichachaConnecting: 'Connecting...',
