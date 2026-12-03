@@ -307,11 +307,15 @@ describe('DshImInboundHandler', () => {
     expect(runtime.stopSession).not.toHaveBeenCalled();
     const [session] = sessions.values();
     expect(session.title).toBe('[POPO] group:8054099');
+    expect(handler.resolvePopoScheduleGroup(session.id, 'current')).toMatchObject({ accountId: 'bot', to: '8054099' });
+    expect(handler.resolvePopoScheduleGroup(session.id, '8072584')).toBeUndefined();
     expect(runtime.startSession).toHaveBeenCalledWith(session.id, '[alice] first', expect.anything());
     runtime.continueSession.mockImplementation(async () => { runtime.emit('complete', session.id); });
     runtime.emit('complete', session.id);
     await Promise.all([first, second, third]);
-    expect(runtime.continueSession.mock.calls).toEqual([[session.id, '[bob] second', deliveryOptions], [session.id, '[carol] third', deliveryOptions]]);
+    const instruction = { imDeliveryInstruction: expect.stringContaining('lobster_schedule') };
+    expect(runtime.continueSession.mock.calls).toEqual([[session.id, '[bob] second', instruction], [session.id, '[carol] third', instruction]]);
+    expect(handler.resolvePopoScheduleGroup(session.id, 'current')).toBeUndefined();
 
     runtime.startSession.mockImplementation(async (id: string) => { runtime.emit('complete', id); });
     await handler.enqueue({ ...group, senderId: 'bob', chatId: '8072584' });

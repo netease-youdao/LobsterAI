@@ -8,8 +8,11 @@ import {
   RunDeliveryStatus,
 } from '../../../scheduledTask/constants';
 import type { ScheduledTask } from '../../../scheduledTask/types';
+import { isPopoGroupDelivery } from '../../../shared/im/popoMentions';
+import { PlatformRegistry } from '../../../shared/platform';
 import type { CoworkStore } from '../../coworkStore';
 import { t } from '../../i18n';
+import { scheduledPopoInstruction, scheduledPopoMessage } from '../../im/popoScheduledDelivery';
 import { type AutomationOwnershipPort, automationSessionOptions, canUseAutomationSource, imAutomationSourceId, prepareAutomationTurn, scheduledAutomationSourceId } from '../../remote/automationOwnership';
 import type { LobsterSchedulerRunResult } from '../../scheduledTask/lobsterScheduler';
 import type { DshRuntimeAdapter } from '../agentEngine/dshRuntimeAdapter';
@@ -31,6 +34,7 @@ export interface ExecuteDshScheduledTaskDeps {
       instanceId?: string;
       chatId: string;
       text: string;
+      replyContext?: Record<string, unknown>;
       workspaceRoot?: string;
     }): Promise<unknown>;
   } | null;
@@ -39,7 +43,7 @@ export interface ExecuteDshScheduledTaskDeps {
 }
 
 export interface RunScheduledTurnOptions {
-  turnOptions?: ReturnType<typeof prepareAutomationTurn>;
+  turnOptions?: ReturnType<typeof prepareAutomationTurn> & { imDeliveryInstruction?: string };
   timeoutSeconds?: number;
   timeoutMs?: number;
   requestId?: string;
@@ -268,6 +272,7 @@ export async function executeDshScheduledTask(
   }
   const { payload } = task;
   const promptText = payload.kind === PayloadKind.AgentTurn ? payload.message : payload.text;
+  const popoGroup = task.delivery.mode === DeliveryMode.Announce && isPopoGroupDelivery(task.delivery.channel, task.delivery.to);
   const modelOverride =
     payload.kind === PayloadKind.AgentTurn
     && typeof payload.model === 'string'
@@ -326,7 +331,8 @@ export async function executeDshScheduledTask(
       agentId,
       promptText,
       signal,
-      { timeoutSeconds, requestId: runId, turnOptions },
+      { timeoutSeconds, requestId: runId, turnOptions: popoGroup
+        ? { ...turnOptions, imDeliveryInstruction: scheduledPopoInstruction(task.delivery) } : turnOptions },
     );
   } catch (error) {
     if (signal.aborted) {
@@ -354,12 +360,15 @@ export async function executeDshScheduledTask(
     && deps.channelsBridge
   ) {
     try {
-      if (!canUseAutomationSource(store, imAutomationSourceId(task.delivery.channel, task.delivery.accountId))) throw new Error('Delivery channel belongs to another account');
+      const platform = PlatformRegistry.platformOfChannel(task.delivery.channel) ?? task.delivery.channel;
+      if (!canUseAutomationSource(store, imAutomationSourceId(platform, task.delivery.accountId))) throw new Error('Delivery channel belongs to another account');
+      const text = summary || `[${task.name}] Completed.`;
+      const message = popoGroup ? scheduledPopoMessage(task.delivery, promptText, text) : { text };
       await deps.channelsBridge.sendProactiveMessage({
         platform: task.delivery.channel,
         instanceId: task.delivery.accountId,
         chatId: task.delivery.to,
-        text: summary || `[${task.name}] Completed.`,
+        ...message,
         workspaceRoot: cwd,
       });
       deliveryStatus = RunDeliveryStatus.Delivered;

@@ -156,13 +156,14 @@ export class PopoChannelDriver extends BaseChannelDriver {
     } else if (policy !== 'open' && !(policy === 'allowlist' && allowed) && !(policy === 'pairing' && allowed)) {
       return;
     }
-    const { files = [], ...message } = msg;
+    const { files = [], mentionUids, ...message } = msg;
     const attachments = [];
     for (const file of files) {
       attachments.push(await downloadFileAttachment(file.name, () => this.api.downloadFile(file.fileId)));
     }
     await this.onInbound({ ...message,
-      replyContext: { replyToMessageId: message.messageId, senderId: message.senderId, isGroup: message.chatType === 'group' },
+      replyContext: { replyToMessageId: message.messageId, senderId: message.senderId, isGroup: message.chatType === 'group',
+        ...(mentionUids?.length ? { popoMentionUids: mentionUids } : {}) },
       platform: this.platform, instanceId: this.instanceId,
       ...(attachments.length ? { attachments } : {}),
     });
@@ -200,16 +201,35 @@ export class PopoChannelDriver extends BaseChannelDriver {
     return { messageId };
   }
 
-  async sendMessage({ chatId, text }) {
+  async sendMessage({ chatId, text, replyContext }) {
     const receiver = popoReceiver(chatId);
-    if (!receiver || !text.trim()) throw new Error('POPO requires a recipient and message');
-    const chars = Array.from(text);
+    const atUids = replyContext?.isGroup ? replyContext.popoAtUids : undefined;
+    if (!receiver || (!text.trim() && !atUids?.length)) throw new Error('POPO requires a recipient and message');
     const limit = Math.max(1, Math.min(Number(this.config.textChunkLimit) || 3000, 3000));
     let receipt;
-    for (let start = 0; start < chars.length; start += limit) {
+    const send = async (content, uids) => {
       receipt = await this.api.request('/im/send-msg', {
-        receiver, msgType: 'text', message: { content: chars.slice(start, start + limit).join('') },
+        receiver, msgType: 'text', message: { content, ...(uids.length ? { atUids: uids } : {}) },
       });
+    };
+    // Keep each native @ token whole, and notify each account once even when
+    // the reminder or recipient list spans several messages.
+    let prefix = '';
+    let mentions = [];
+    for (const uid of new Set(atUids ?? [])) {
+      if (prefix && prefix.length + uid.length + 2 > limit) {
+        await send(prefix.trimEnd(), mentions);
+        prefix = '';
+        mentions = [];
+      }
+      prefix += '@' + uid + ' ';
+      mentions.push(uid);
+    }
+    const chars = Array.from(text);
+    const firstCount = Math.max(0, limit - prefix.length);
+    if (prefix) await send((prefix + chars.slice(0, firstCount).join('')).trimEnd(), mentions);
+    for (let start = prefix ? firstCount : 0; start < chars.length; start += limit) {
+      await send(chars.slice(start, start + limit).join(''), []);
     }
     return { delivered: true, messageId: popoMessageId(receipt) };
   }

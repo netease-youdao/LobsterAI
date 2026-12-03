@@ -32,6 +32,7 @@ import { beginImReply } from './imReplyProgress';
 import { saveInboundFile } from './inboundFile';
 import type { DirectSessionRoute } from './legacyDirectSessionMapping';
 import { canDeliverImFiles, hasImFileReference, imDeliveryInstruction, ImFileDeliveryError, recoverImFileReply, recoverImImageReply } from './outboundFile';
+import { popoScheduleGroupRoute, popoScheduleInstruction } from './popoScheduledDelivery';
 import { findLegacyPopoMapping } from './popoSessionMapping';
 import type { IMSessionMapping, IMSettings, Platform } from './types';
 import { parseWeixinFileKeys } from './weixinFileReferences';
@@ -415,6 +416,22 @@ export class DshImInboundHandler {
 
   dispose(): void {
     this.approvalRelay?.dispose();
+  }
+
+  resolvePopoScheduleGroup(sessionId: string, group: string) {
+    for (const { activeRun } of this.conversations.values()) {
+      if (activeRun?.sessionId !== sessionId || activeRun.interrupted || !activeRun.dispatchedToRuntime) continue;
+      const event = activeRun.events[activeRun.events.length - 1];
+      const instance = inboundBot(event);
+      const agent = event.agentId || 'main';
+      return popoScheduleGroupRoute({ ...event, instanceId: instance }, group, id => {
+        const platform = buildMappingPlatform(RetainedImPlatform.Popo, instance);
+        const store = this.deps.imStore;
+        return Boolean(store.getSessionMapping(`${ImPeerKind.Group}:${id}`, platform, agent)
+          || findLegacyPopoMapping(store, instance, ImPeerKind.Group, id, agent));
+      });
+    }
+    return undefined;
   }
 
   enqueue(event: DshImInboundEvent): Promise<void> {
@@ -1019,10 +1036,12 @@ export class DshImInboundHandler {
       ? beginImReply(this.deps.runtime, sessionId, { platform, instanceId, chatId, replyContext: latestReplyContext }, this.deps.replyFeedback)
       : undefined;
     let outcome: { kind: 'complete' } | { kind: 'stopped' } | { kind: 'error'; error: string };
+    const deliveryInstruction = imDeliveryInstruction(platform);
     try {
       outcome = await this.runTurnAndAwaitOutcome(sessionId, modelPrompt, {
         turnOptions, isExistingSession,
-        imDeliveryInstruction: imDeliveryInstruction(platform),
+        imDeliveryInstruction: platform === RetainedImPlatform.Popo
+          ? [deliveryInstruction, popoScheduleInstruction(latestEvent)].filter(Boolean).join('\n') : deliveryInstruction,
         imSessionTitle: platform === RetainedImPlatform.Feishu && !topic ? groupTitle ?? feishuDirectTitle : undefined,
         agentId,
         cwd: resolvedCwd,
