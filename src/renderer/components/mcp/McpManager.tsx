@@ -6,7 +6,7 @@ import { shallowEqual, useDispatch, useSelector } from 'react-redux';
 
 import { McpAuthMode, McpOAuthErrorCode, McpOAuthState } from '../../../shared/mcp/auth';
 import { cliConnectorIds, type CliConnectProgress, CliConnectStage, isCliConnectorId, WECOM_CONNECTOR_ID } from '../../../shared/mcp/cliConnector';
-import { McpManagedConnection, McpManagedProvider, McpToolStatus, QICHACHA_SERVICES } from '../../../shared/mcp/constants';
+import { getQichachaServiceUrl, McpManagedConnection, McpManagedProvider, McpToolStatus, QICHACHA_SERVICES } from '../../../shared/mcp/constants';
 import { NeteaseMail } from '../../../shared/neteaseMail/constants';
 import { mcpCategories, neteaseMailEntry, selectMarketplaceRegistry, supportedMarketplaceEntries } from '../../data/mcpRegistry';
 import { isTestModeEnabled } from '../../services/endpoints';
@@ -33,7 +33,8 @@ import {
 } from '../common/actionPillStyles';
 import CardOverflowMenu, { type CardOverflowMenuItem } from '../common/CardOverflowMenu';
 import CardToggle from '../common/CardToggle';
-import { MANAGEMENT_BODY_TEXT, MANAGEMENT_META_TEXT } from '../common/managementTypography';
+import ManagementSearchHeader from '../common/ManagementSearchHeader';
+import { MANAGEMENT_BODY_TEXT, MANAGEMENT_META_TEXT, MANAGEMENT_TITLE_TEXT } from '../common/managementTypography';
 import Modal from '../common/Modal';
 import ContextCleanupBanner from '../cowork/ContextCleanupBanner';
 import ErrorMessage from '../ErrorMessage';
@@ -53,7 +54,7 @@ import ConnectorDialog from './ConnectorDialog';
 import McpCard from './McpCard';
 import McpDetailModal, { type McpDetailInfoRow, type McpDetailStat } from './McpDetailModal';
 import McpServerFormModal from './McpServerFormModal';
-import { MCP_TAB_ORDER, McpTab } from './mcpTabs';
+import { MCP_TAB_LABEL_KEYS, MCP_TAB_ORDER, McpTab } from './mcpTabs';
 import { describeMcpToolFilter } from './mcpToolFilterLabels';
 
 const WECOM_CHECK_TIMEOUT_MS = 5_000;
@@ -959,7 +960,11 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
         return;
       }
       reportMcpAction('qichacha_connect_success', { ...analytics, result: 'success' });
-      await refreshOAuthStates();
+      const confirmed = Object.fromEntries((result.servers ?? [])
+        .filter(server => server.registryId === entry.id && isOAuthRemoteServer(server))
+        .map(server => [server.id, McpOAuthState.Authorized]));
+      setOAuthStates(previous => ({ ...previous, ...confirmed }));
+      void refreshOAuthStates();
       if (example && !attempt.cancelled) openConnectorChat(entry, example);
     } finally {
       connectionAttempt.current = null;
@@ -1304,8 +1309,9 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
     if (isQichachaRegistryEntry(entry)) {
       const ready = QICHACHA_SERVICES.every(service => servers.some(member =>
         member.registryId === entry.id && member.name === 'qcc-' + service && member.enabled
+        && member.url === getQichachaServiceUrl(service)
         && (member.auth === McpAuthMode.OAuth ? oauthStates[member.id] === McpOAuthState.Authorized
-          : Boolean(member.headers?.Authorization))));
+          : member.headers?.Authorization?.startsWith('Bearer '))));
       if (!ready) return undefined;
       return (example?: string) => openConnectorChat(entry, example ?? getRegistryEntryExamples(entry, currentLanguage)[0]);
     }
@@ -1401,7 +1407,7 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
     const signInAction = oauthServer ? renderOAuthAction(oauthServer, oauthPhase, size) : null;
     if (signInAction) return signInAction;
     const label = i18nService.t(
-      isQichachaRegistryEntry(entry) || oauthPhase === OAuthPhase.SignedIn ? 'mcpAuthorized' : 'mcpInstalled',
+      (isQichachaRegistryEntry(entry) && getConnectorTryAction(entry)) || oauthPhase === OAuthPhase.SignedIn ? 'mcpAuthorized' : 'mcpInstalled',
     );
     return size === 'cardHeader' ? (
       /* Installed is a fact, not an action — it stays quiet. */
@@ -1878,18 +1884,18 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
       {/* Marketplace controls */}
       <div
         data-skin-management-toolbar="true"
-        className="sticky top-0 z-10 space-y-3 bg-background pb-2 [container-type:inline-size]"
+        className="sticky top-0 z-10 space-y-3 bg-background pb-2"
       >
-        <div className="flex flex-wrap items-center justify-end gap-3">
-          <div className="relative w-full min-w-0 [@container_(min-width:480px)]:w-[180px]">
-            <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-secondary" />
+        <ManagementSearchHeader description={i18nService.t('mcpDescription')}>
+          <div className="management-search-header__search relative min-w-0">
+            <SearchIcon className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-secondary" />
             <input
               type="text"
               placeholder={i18nService.t('searchMcpServers')}
               aria-label={i18nService.t('searchMcpServers')}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="h-8 w-full pl-8 pr-8 text-sm rounded-lg bg-surface text-foreground placeholder-secondary border border-border focus:outline-none focus:ring-2 focus:ring-primary"
+              className="h-9 w-full pl-9 pr-8 text-sm rounded-xl bg-surface text-foreground placeholder-secondary border border-border focus:outline-none focus:ring-2 focus:ring-primary"
             />
             {searchQuery && (
               <button
@@ -1915,32 +1921,42 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
           </div>
           <button
             type="button"
-            aria-pressed={activeTab === McpTab.Installed}
-            onClick={() => {
-              const targetTab = activeTab === McpTab.Installed ? McpTab.Marketplace : McpTab.Installed;
-              reportMcpAction('tab_change', { source: 'mcp_manager', activeTab, targetTab });
-              setActiveTab(targetTab);
-            }}
-            className={`inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-4 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 ${
-              activeTab === McpTab.Installed ? 'border-foreground bg-surface-raised' : 'border-border bg-surface'
-            }`}
-          >
-            <svg aria-hidden="true" className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-              <rect x="2.5" y="3.5" width="19" height="17" rx="4" />
-              <path d="M3 7.5h18M8.5 13.5l2.5 2.5 4.5-5" />
-            </svg>
-            <span>{i18nService.t('mcpInstalled')}({installedItems.length + installedCli.length})</span>
-          </button>
-          <button
-            type="button"
             onClick={handleOpenCreateForm}
-            className="h-8 px-4 text-sm font-medium whitespace-nowrap rounded-lg transition-colors bg-action text-action-foreground hover:bg-action-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-2 focus-visible:ring-offset-surface flex shrink-0 items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50"
+            className="h-9 px-3.5 text-sm font-medium whitespace-nowrap rounded-xl transition-colors bg-action text-action-foreground hover:bg-action-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-2 focus-visible:ring-offset-surface flex shrink-0 items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            <PlusIcon className="h-4 w-4" aria-hidden="true" />
-            <span>{i18nService.t('mcpCustomConnector')}</span>
+            <PlusIcon className="h-5 w-5" aria-hidden="true" />
+            <span>{i18nService.t('mcpAddServer')}</span>
           </button>
-        </div>
+        </ManagementSearchHeader>
         <ContextCleanupBanner className="mb-3" />
+
+        <div className="flex items-center border-b border-border">
+          {MCP_TAB_ORDER.map(tab => {
+            const selected = activeTab === tab;
+            const count = tab === McpTab.Marketplace ? dynamicRegistry.length : installedItems.length + installedCli.length;
+            return (
+              <button
+                key={tab}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => {
+                  if (selected) return;
+                  reportMcpAction('tab_change', { source: 'mcp_manager', activeTab, targetTab: tab });
+                  setActiveTab(tab);
+                }}
+                className={`relative px-2.5 pb-2.5 pt-0.5 ${MANAGEMENT_TITLE_TEXT} font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 ${selected ? 'text-foreground' : 'text-secondary hover:text-foreground'}`}
+              >
+                {i18nService.t(MCP_TAB_LABEL_KEYS[tab])}
+                {count > 0 && (
+                  <span className={`ml-1.5 rounded-full bg-surface-raised px-1.5 py-0.5 ${MANAGEMENT_META_TEXT} font-medium text-secondary`}>
+                    {count}
+                  </span>
+                )}
+                {selected && <span aria-hidden="true" className="absolute -bottom-px inset-x-0 h-0.5 rounded-full bg-foreground" />}
+              </button>
+            );
+          })}
+        </div>
 
         {activeTab === McpTab.Marketplace && (
           <div role="group" aria-label={i18nService.t('mcpDetailCategory')} className="flex flex-wrap items-center gap-2 py-1">

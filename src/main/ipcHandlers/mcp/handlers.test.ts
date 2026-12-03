@@ -1,3 +1,4 @@
+import { EventEmitter } from 'events';
 import fs from 'fs';
 import http from 'http';
 import os from 'os';
@@ -5,28 +6,26 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { McpAuthMode, McpOAuthState } from '../../../shared/mcp/auth';
-import { McpIpcChannel, McpMarketplaceSource } from '../../../shared/mcp/constants';
+import { McpIpcChannel, McpManagedProvider, McpMarketplaceSource } from '../../../shared/mcp/constants';
 import {
   DEFAULT_MCP_OAUTH_CLIENT_ID,
   type McpOAuthFetch,
   McpOAuthManager,
 } from '../../mcp/mcpOAuthManager';
-import type { McpServerRecord } from '../../mcp/mcpStore';
+import type { McpServerFormData, McpServerRecord } from '../../mcp/mcpStore';
+import { authorizeQichachaBundle } from '../../mcp/qichachaAuthWindow';
 
 const registeredHandlers = new Map<string, (...args: unknown[]) => unknown>();
 const openExternalMock = vi.fn(async (_url: string) => undefined);
 const electronState = vi.hoisted(() => ({ isPackaged: false }));
 
+vi.mock('../../mcp/qichachaAuthWindow', () => ({ authorizeQichachaBundle: vi.fn() }));
 vi.mock('electron', () => ({
   app: {
     getVersion: () => '1.0.0',
     get isPackaged() {
       return electronState.isPackaged;
     },
-  },
-  BrowserWindow: {
-    fromWebContents: () => null,
-    getAllWindows: () => [],
   },
   ipcMain: {
     handle: (channel: string, handler: (...args: unknown[]) => unknown) => {
@@ -156,6 +155,57 @@ describe('registerMcpHandlers OAuth IPC', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  function startQichachaLogin() {
+    const oauth = new McpOAuthManager({
+      storage: createMemoryStorage(),
+    });
+    const servers: McpServerRecord[] = [];
+    const store = {
+      listServers: () => servers,
+      transaction: (save: () => void) => save(),
+      createServer: (data: McpServerFormData) => {
+        const server = makeOAuthServer({ ...data, id: data.name });
+        servers.push(server);
+        return server;
+      },
+    };
+    const syncDshConfig = vi.fn(async () => ({ success: true, changed: true }));
+    registerMcpHandlers({
+      getMcpRuntime: () => ({ getStore: () => store, getDisplayServers: () => servers }) as never,
+      getMcpMarketplaceUrl: () => '',
+      syncDshConfig,
+      getMcpOAuthManager: () => oauth,
+    });
+    const sender = new EventEmitter();
+    const result = registeredHandlers.get(McpIpcChannel.ConnectQichacha)!({ sender });
+    return { oauth, servers, result, syncDshConfig };
+  }
+
+  test.each([true, false])('one active Qichacha login waits for runtime sync, sync=%s', async syncSucceeds => {
+    let finishLogin!: () => void;
+    vi.mocked(authorizeQichachaBundle).mockReturnValueOnce(new Promise(resolve => { finishLogin = resolve; }));
+    const { result, syncDshConfig } = startQichachaLogin();
+    syncDshConfig.mockResolvedValue({ success: syncSucceeds, changed: true });
+    const duplicate = await registeredHandlers.get(McpIpcChannel.ConnectQichacha)!({ sender: new EventEmitter() });
+    expect(duplicate).toMatchObject({ success: false });
+    expect(syncDshConfig).not.toHaveBeenCalled();
+    finishLogin();
+    expect(await result).toMatchObject({ success: syncSucceeds });
+    expect(syncDshConfig).toHaveBeenCalledOnce();
+    expect(openExternalMock).not.toHaveBeenCalled();
+  });
+
+  test('cancelling Qichacha leaves no partial configuration', async () => {
+    vi.mocked(authorizeQichachaBundle).mockImplementationOnce(async (_parent, _store, _oauth, signal) =>
+      new Promise<void>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })));
+    const { servers, result, syncDshConfig } = startQichachaLogin();
+    expect(registeredHandlers.get(McpIpcChannel.OAuthCancel)!({}, McpManagedProvider.Qichacha)).toBe(true);
+    expect(await result).toMatchObject({ success: false });
+    expect(servers).toHaveLength(0);
+    expect(syncDshConfig).not.toHaveBeenCalled();
+    expect(openExternalMock).not.toHaveBeenCalled();
   });
 
   test('OAuthLogin runs DCR + PKCE loopback callback and awaits syncDshConfig before resolving', async () => {
