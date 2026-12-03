@@ -161,7 +161,8 @@ export class RemoteRunRecovery {
           } else if (this.intent(id)) {
             await this.confirmStop(id, 5000);
           }
-          pending ||= this.store.remote.run(id)?.status === RemoteRunStatus.Reconciling || !!this.intent(id);
+          pending ||= this.store.remote.run(id)?.status === RemoteRunStatus.Reconciling || !!this.intent(id)
+            || Boolean(this.store.remote.get(`inputFence:${id}`));
         } catch { pending = true; }
       }
       // Large terminal histories must not monopolize the Electron main thread.

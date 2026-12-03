@@ -510,3 +510,95 @@ it('isolates search, totals, detail and history recovery across accounts in a fi
     expect(fixtureOwner.start).not.toHaveBeenCalled();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+it.each([true, false])('recovers Turn 3 after failed follow-ups only when its own transcript is complete (complete=%s)', async complete => {
+  const dir = mkdtempSync(join(tmpdir(), 'lobster-sqlite-noop-replay-'));
+  const file = join(dir, 'cowork.sqlite');
+  try {
+    const f = fixture(file);
+    ensureTranscriptPageIndexes(f.db);
+    const session = f.store.createSession('group:oc_42170f00fa1', '/project', '', 'local', [], AgentId.Main, '', { owner });
+    const nativeId = 'session-a9229189-49c5-4b52-8879-3a0c1d1747b8';
+    const requestId = '4d6b2488-cb5e-4ee2-9c1b-cce62ad5b515';
+    f.store.updateSession(session.id, { claudeSessionId: DSH_SESSION_ID_PREFIX + nativeId, status: 'completed' });
+    const run = f.remote.beginRun(session.id);
+    f.remote.put(`gatewayRun:${session.id}`, {
+      gatewayBootId: DSH_REMOTE_BINDING_VERSION, runId: requestId, sessionKey: nativeId, remoteRunId: run.runId,
+    });
+    f.remote.updateRun(session.id, 'reconciling');
+
+    // Turn 3 messages already persisted during live streaming, followed by 2 failed follow-up user prompts.
+    f.store.addMessage(session.id, { type: 'user', content: 'turn 3 prompt', metadata: { requestId } });
+    f.store.addMessage(session.id, { type: 'tool_use', content: 'pwsh', metadata: { toolUseId: 'call-1', toolName: 'pwsh', seq: 132 } });
+    const result = { type: 'tool_result' as const, content: 'ok', metadata: { toolUseId: 'call-1', seq: 133 } };
+    if (complete) f.store.addMessage(session.id, result);
+    f.store.addMessage(session.id, { type: 'assistant', content: 'turn 3 reply', metadata: { seq: 190, dshSessionId: DSH_SESSION_ID_PREFIX + nativeId } });
+    f.store.addMessage(session.id, { type: 'user', content: 'failed follow-up 1', metadata: { requestId: 'failed-1' } });
+    f.store.addMessage(session.id, { type: 'user', content: 'failed follow-up 2', metadata: { requestId: 'failed-2' } });
+    if (!complete) f.store.addMessage(session.id, result); // A matching row in a later turn cannot fill the gap.
+    const before = f.store.getSession(session.id)!.messages;
+    expect(historyRecoveryToken(f.store, f.store.getSession(session.id)!, owner, 'epoch-1')).toEqual(expect.any(String));
+
+    const { inspectRemoteTurn } = await import(new URL('../../../dsh-bundles/lobsterai-host/plugins/remote-turn.mjs', import.meta.url).href);
+    const jobId = 'pwsh-aaa1b964743045ee';
+    const jobNotice = {
+      id: 'notice-1', role: 'user',
+      source: { kind: 'tool-jobs', form: 'notice', summary: 'pwsh cmd [status: completed, exit code: 0]' },
+      content: [{ type: 'text', text: `background job ${jobId} (pwsh: cmd) finished [status: completed, exit code: 0].` }],
+    };
+    const prompt3 = { id: 'u3', source: { kind: 'user', rpcId: requestId } };
+    const dshEvents = [
+      { seq: 110, type: 'job/registered', data: { jobId, kind: 'pwsh' } },
+      { seq: 122, type: 'job/settled', data: { jobId, kind: 'pwsh', status: 'completed' } },
+      { seq: 123, type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, removedCount: 0, inserted: [jobNotice] } },
+      { seq: 124, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [prompt3] } },
+      { seq: 125, type: 'turn/start', data: { turn: 3 } },
+      { seq: 126, type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, removedCount: 1, inserted: [] } },
+      { seq: 127, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+      { seq: 129, type: 'user/message', data: jobNotice },
+      { seq: 130, type: 'user/message', data: prompt3 },
+      { seq: 131, type: 'assistant/message', data: { message: { content: [{ type: 'tool-call' }] } } },
+      { seq: 132, type: 'tool/call', data: { name: 'pwsh', callId: 'call-1', arguments: '{}' } },
+      { seq: 133, type: 'tool/result', data: { message: { callId: 'call-1', content: 'ok' } } },
+      { seq: 190, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'turn 3 reply' }] } } },
+      { seq: 192, type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } },
+    ];
+    const client = {
+      callOps: vi.fn(async (_action, input: { afterSeq?: number }) => inspectRemoteTurn(dshEvents, 0, requestId, input.afterSeq)),
+    } as unknown as DshTypertClient;
+    const evidence = new DshRemoteTurnEvidence(() => f.store, () => client, (localId, native, req, page) => {
+      applyDshTranscriptPage({
+        remote: f.remote,
+        getSession: f.store.getSession.bind(f.store),
+        getTranscriptPageRows: f.store.getTranscriptPageRows.bind(f.store),
+        addMessage: f.store.addMessage.bind(f.store),
+        updateSession: f.store.updateSession.bind(f.store),
+        runSessionTransaction: f.store.runSessionTransaction.bind(f.store),
+        updateMessageContent: (sid, messageId, content, metadata) => { f.store.updateMessage(sid, messageId, { content, metadata }); },
+      }, localId, DSH_SESSION_ID_PREFIX + native, req, page, () => {});
+    });
+    f.runtime.querySessionRecovery = (localId, req, _pid, check) => evidence.query(localId, req, check, true);
+
+    const cursorKey = `dshReplayCursor:${session.id}:${requestId}`;
+    expect(await f.service.reconcileSession(session.id)).toBe(complete);
+    expect(f.store.getSession(session.id)?.messages).toEqual(before);
+    if (!complete) {
+      expect(f.remote.get(cursorKey)).toBeNull();
+      expect(f.remote.run(session.id)?.status).toBe('reconciling');
+      f.bridge.stop();
+      f.db.close();
+      return;
+    }
+    expect(f.remote.get(cursorKey)).toBe(190);
+    expect(f.remote.run(session.id)?.status).toBe('succeeded');
+    expect(f.store.getSession(session.id)?.status).toBe('completed');
+    expect(historyRecoveryToken(f.store, f.store.getSession(session.id)!, owner, 'epoch-1')).toBeUndefined();
+
+    const nextSend = vi.fn(async () => ({ success: true }));
+    await expect(f.service.submit({ sessionId: session.id, prompt: 'next turn' }, false, nextSend)).resolves.toEqual({ success: true });
+    expect(nextSend).toHaveBeenCalledTimes(1);
+
+    f.bridge.stop();
+    f.db.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

@@ -37,9 +37,6 @@ export function readTranscriptPageRows(db: Database.Database, sessionId: string,
   if (!anchor) return [];
   const boundary = [anchor.position, anchor.created_at, anchor.ordinal];
   const columns = 'id, type, metadata, created_at';
-  const inputs = db.prepare(`SELECT ${columns} FROM cowork_messages WHERE session_id=? AND type='user'
-    AND ${afterAnchor} ORDER BY ${order} LIMIT ?`).all(sessionId, ...boundary, linkedSteerCount + 1) as Row[];
-  if (inputs.length > linkedSteerCount) return [];
   const queries = [`SELECT rowid FROM cowork_messages WHERE session_id=? AND type='assistant' AND ${streaming}=1`];
   const parameters: (number | string)[] = [sessionId];
   if (seqs.length) {
@@ -52,9 +49,16 @@ export function readTranscriptPageRows(db: Database.Database, sessionId: string,
     queries.push(`SELECT rowid FROM cowork_messages WHERE session_id=? AND ${callId} IS NOT NULL AND ${callId} IN (${placeholderList(resultCallIds)})`);
     parameters.push(sessionId, ...resultCallIds, sessionId, ...resultCallIds);
   }
-  const candidates = db.prepare(`SELECT ${columns} FROM cowork_messages WHERE rowid IN (${queries.join(' UNION ')})
-    AND type!='user' AND ${afterAnchor} ORDER BY ${order}`).all(...parameters, ...boundary) as Row[];
-  return [anchor, ...inputs, ...candidates].map(row => ({
+  // Merge both indexed lookups in conversation order so a later prompt bounds replay evidence.
+  const rows = db.prepare(`WITH inputs AS (
+      SELECT rowid FROM cowork_messages WHERE session_id=? AND type='user' AND ${afterAnchor}
+      ORDER BY ${order} LIMIT ?
+    ), candidates AS (
+      SELECT rowid FROM cowork_messages WHERE rowid IN (${queries.join(' UNION ')}) AND type!='user' AND ${afterAnchor}
+    )
+    SELECT ${columns} FROM cowork_messages WHERE rowid IN (SELECT * FROM inputs UNION ALL SELECT * FROM candidates)
+    ORDER BY ${order}`).all(sessionId, ...boundary, linkedSteerCount + 1, ...parameters, ...boundary) as Row[];
+  return [anchor, ...rows].map(row => ({
     id: row.id, type: row.type, content: '', timestamp: row.created_at,
     metadata: row.metadata ? JSON.parse(row.metadata) : undefined,
   }));

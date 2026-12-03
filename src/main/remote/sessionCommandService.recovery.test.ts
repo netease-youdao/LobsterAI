@@ -503,3 +503,19 @@ it('releases retired legacy local inputFence entries automatically during startu
   expect(f.remote.get('inputOperation:legacy-startup')).toMatchObject({ phase: 'reconciled' });
   expect(f.onRecovered).toHaveBeenCalledWith('task');
 });
+
+it('retries the remaining legacy input fence after its run settles during the same startup scan', async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  f.pendingRun();
+  Object.assign(f.runtime, { queryModelOperation: vi.fn(async () => false) });
+  f.remote.put('inputFence:task', { operationId: 'legacy', phase: 'model_applying', gatewayBootId: 'old-boot' });
+  f.runtime.querySessionRecovery.mockResolvedValueOnce(f.snapshot({ status: 'succeeded' })).mockResolvedValue(null);
+  f.service.recovery.gatewayReady();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.remote.run('task')?.status).toBe('succeeded');
+  expect(f.remote.get('inputFence:task')).not.toBeNull();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(f.remote.get('inputFence:task')).toBeNull();
+  expect(f.remote.get('inputOperation:legacy')).toMatchObject({ phase: 'reconciled' });
+});
