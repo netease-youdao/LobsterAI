@@ -112,7 +112,12 @@ function fixture(sealedProducer = true, deliveries = false, fileName = 'report.m
       bytes.set(id, Buffer.concat([...parts.entries()].sort(([left], [right]) => left - right).map(([, value]) => value)));
       (preview ? previewUploads : uploads).get(assetId).completedParts = [...parts.keys()]; return ok({});
     }
-    if (/\/(?:preview-bundle|compatible-preview)$/u.test(pathname)) return ok(previewUploads.get(pathname.split('/')[2]));
+    if (/\/(?:preview-bundle|compatible-preview)$/u.test(pathname)) {
+      const assetId = pathname.split('/')[2], preview = previewUploads.get(assetId);
+      if (uploads.get(assetId).artifactPreviewVersion) return ok(preview);
+      const { status, completedParts, partBytes, partCount } = preview;
+      return ok({ status, completedParts, partBytes, partCount });
+    }
     if (/\/(?:preview-bundle|compatible-preview)\/complete$/u.test(pathname)) {
       const id = pathname.split('/')[2], preview = previewUploads.get(id);
       expect(createHash('sha256').update(bytes.get(id + '-preview')!).digest('hex')).toBe(preview.sha256);
@@ -833,16 +838,22 @@ describe('artifact sync durable boundaries and protocol', () => {
     { fileName: 'make_docx.js', bytes: Buffer.from('console.log("document generated");'), mimeType: 'text/plain', image: false },
     { fileName: 'result.json', bytes: Buffer.from('{"answer":42}'), mimeType: 'application/json', image: false },
     { fileName: 'page.html', bytes: Buffer.from('<!doctype html><title>Report</title>'), mimeType: 'text/html', image: false },
+    { fileName: 'linked-style.html', bytes: Buffer.from('<link rel="stylesheet" href="linked.css">'), mimeType: 'text/html', image: false },
     { fileName: 'missing-style.html', bytes: Buffer.from('<link rel="stylesheet" href="missing.css">'), mimeType: 'text/html', image: false },
     { fileName: 'page.HTM', bytes: Buffer.from('<p>Result</p>'), mimeType: 'text/html', image: false },
     { fileName: 'result.yaml', bytes: Buffer.from('answer: 42\n'), mimeType: 'text/plain', image: false },
     { fileName: 'result.png', bytes: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aXioAAAAASUVORK5CYII=', 'base64'), mimeType: 'image/png', image: true },
   ])('publishes $fileName as a ready version without reading a remote URL', async sample => {
     const f = fixture(false, true, sample.fileName);
-    if (sample.fileName === 'missing-style.html') f.hook(route => route.startsWith('/file-policy') ? ok({ ...policy, features: { ...policy.features, htmlPreviewBundle: true } }) : undefined);
+    if (['missing-style.html', 'linked-style.html'].includes(sample.fileName)) f.hook(route => route.startsWith('/file-policy') ? ok({ ...policy, features: { ...policy.features, htmlPreviewBundle: true } }) : undefined);
     f.db.prepare("UPDATE library_artifact_sessions SET relation_kind='referenced'").run();
     await f.tick(); await f.prepareDelivery();
     fs.writeFileSync(f.source, sample.bytes);
+    if (sample.fileName === 'linked-style.html') {
+      const css = path.join(path.dirname(f.source), 'theme.css');
+      fs.writeFileSync(css, 'body{color:green}');
+      fs.linkSync(css, path.join(path.dirname(f.source), 'linked.css'));
+    }
     f.store.transaction(() => {
       f.db.prepare("UPDATE cowork_messages SET content=?,sequence=3 WHERE id='m1'")
         .run(`Delivered ${sample.image ? '!' : ''}[result](${f.source})`);
@@ -855,6 +866,7 @@ describe('artifact sync durable boundaries and protocol', () => {
     f.store.updateRun('s', 'succeeded'); clock.mockRestore();
     await f.tick(); await f.tick();
     expect(f.bytes.get('asset1')).toEqual(sample.bytes);
+    if (sample.fileName === 'linked-style.html') expect(f.uploads.get('asset1').previewBundle).toBeUndefined();
     expect(f.calls.find(call => call.pathname === '/artifacts/remote/versions')?.body).toMatchObject({ mimeType: sample.mimeType });
     const message = f.store.snapshot('s').records.find(row => row.eventType === 'message.upsert' && row.payload.message.messageId === 'm1');
     const cards = message?.payload.message.blocks.filter((block: any) => block.type === 'artifact');

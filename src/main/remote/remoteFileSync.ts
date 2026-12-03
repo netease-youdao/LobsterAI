@@ -814,7 +814,10 @@ export class RemoteFileSync {
         if (!current()) throw new Error(RemoteFileReason.Access);
         const previewPath = uploadPath + (pending.previewBundle ? '/preview-bundle' : '/compatible-preview');
         const state = await this.json(connection, previewPath);
-        if (state.sha256 !== preview.sha256 || state.sizeBytes !== preview.sizeBytes) throw new Error(RemoteFileReason.Source);
+        // Legacy HTML bundle endpoints can return only the multipart progress.
+        const legacyProgress = pending.previewBundle && !pending.artifactPreviewVersion
+          && state.sha256 === undefined && state.sizeBytes === undefined;
+        if (!legacyProgress && (state.sha256 !== preview.sha256 || state.sizeBytes !== preview.sizeBytes)) throw new Error(RemoteFileReason.Source);
         if (!await this.uploadArtifactBytes(connection, key, job, preview, preview.sha256!, previewPath, state, current, telemetry)) return;
       }
     } catch (error) {
