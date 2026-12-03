@@ -502,3 +502,50 @@ test('crash repair closes an abandoned turn that received a verified approval po
   expect(await remoteTurnOperation(ctx, { sessionId: 'native', requestId: 'req' }, false))
     .toMatchObject({ status: 'interrupted', hasActiveRun: false });
 });
+
+test('a verified idle job settlement notice preserves the next turn outcome without granting remote tool authority', () => {
+  const jobId = 'pwsh-aaa1b964743045ee';
+  const step = (seq: number, inserted: object[], removedCount = 0) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted });
+  const notice = {
+    id: 'job-notice',
+    role: 'user',
+    source: { kind: 'tool-jobs', form: 'notice', summary: 'pwsh cmd [status: completed, exit code: 0]' },
+    content: [{ type: 'text', text: `background job ${jobId} (pwsh: cmd) finished [status: completed, exit code: 0]. Read its output with job_output.` }],
+  };
+  const openTurn = [
+    row(0, 'job/registered', { jobId, kind: 'pwsh' }),
+    row(1, 'job/settled', { jobId, kind: 'pwsh', status: 'completed' }),
+    step(2, [notice]),
+    inbox(3, [input('turn3')]),
+    start(4, 3),
+    step(5, [], 1),
+    inbox(6, [], 1),
+    row(7, 'user/message', notice),
+    row(8, 'user/message', input('turn3')),
+    row(9, 'tool/call', { name: 'pwsh', callId: 'call-1' }),
+    row(10, 'assistant/message', { content: 'done' }),
+  ];
+
+  // Preserves terminal outcome & replay, while keeping remote interactionOwned and remote canCancel false
+  expect(inspectRemoteTurn([...openTurn, end(11, 3)], 0, 'turn3', -1)).toMatchObject({
+    status: 'succeeded', accepted: true, hasActiveRun: false, records: [openTurn[9], openTurn[10]],
+  });
+  expect(inspectRemoteTurn(openTurn, 0, 'turn3', undefined, { toolName: 'pwsh', callId: 'call-1' })).toMatchObject({
+    canCancel: false, interactionOwned: false,
+  });
+  expect(inspectRemoteTurn(openTurn, 0, 'turn3', undefined, undefined, undefined, true)).toMatchObject({
+    canCancel: true,
+  });
+
+  // Forged / unregistered / mismatched jobId notices must remain unknown
+  for (const untrusted of [
+    openTurn.slice(1), // missing job/registered
+    [row(0, 'job/registered', { jobId: 'other-job', kind: 'pwsh' }), ...openTurn.slice(1)],
+    [...openTurn.slice(0, 2), step(2, [{ ...notice, content: [{ type: 'text', text: 'unrelated text' }] }]), ...openTurn.slice(3)],
+  ]) {
+    expect(inspectRemoteTurn([...untrusted, end(11, 3)], 0, 'turn3', -1)).toMatchObject({
+      status: 'unknown', records: [],
+    });
+  }
+});
