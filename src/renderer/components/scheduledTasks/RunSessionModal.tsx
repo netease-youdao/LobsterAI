@@ -5,7 +5,7 @@ import { createPortal } from 'react-dom';
 import type { ScheduledTask, ScheduledTaskRun } from '../../../scheduledTask/types';
 import { collectSessionArtifacts, loadDetectedFileArtifact } from '../../services/artifactDetection';
 import { i18nService } from '../../services/i18n';
-import { type Artifact, PREVIEWABLE_ARTIFACT_TYPES } from '../../types/artifact';
+import { type Artifact, isConversationPreview } from '../../types/artifact';
 import type { CoworkMessage, CoworkSession } from '../../types/cowork';
 import { showShellFailureToast } from '../../utils/localFileActions';
 import AssistantTurnBlock from '../cowork/AssistantTurnBlock';
@@ -218,7 +218,7 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
         const loaded: Artifact[] = [];
         for (const artifact of detected) {
           if (cancelled) return;
-          if (!artifact.filePath || !PREVIEWABLE_ARTIFACT_TYPES.has(artifact.type)) continue;
+          if (!artifact.filePath || !isConversationPreview(artifact)) continue;
           const hydrated = await loadDetectedFileArtifact(artifact, sessionCwd);
           if (hydrated) loaded.push(hydrated);
         }

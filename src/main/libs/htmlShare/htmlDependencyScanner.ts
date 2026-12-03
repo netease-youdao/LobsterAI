@@ -3,35 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-const CSS_IMPORT_PATTERN = /@import\s+(?:url\(\s*)?["']([^"')]+)["']\s*\)?/gi;
-const CSS_URL_PATTERN = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"]+))\s*\)/gi;
-const JS_REFERENCE_PATTERNS = [
-  /\bimport\s+(?:[^"']*?\s+from\s+)?["']([^"']+)["']/gi,
-  /\bexport\s+[^"']*?\s+from\s+["']([^"']+)["']/gi,
-  /\bimport\(\s*["']([^"']+)["']\s*\)/gi,
-  /\bnew\s+URL\(\s*["']([^"']+)["']\s*,\s*import\.meta\.url\s*\)/gi,
-  /\bfetch\(\s*["']([^"']+)["']/gi,
-  /\bnew\s+(?:Worker|SharedWorker|Audio)\(\s*["']([^"']+)["']/gi,
-];
-
-const HTML_ATTRIBUTE_REFERENCES: Array<{ selector: string; attribute: string }> = [
-  { selector: 'a[href]', attribute: 'href' },
-  { selector: 'area[href]', attribute: 'href' },
-  { selector: 'audio[src]', attribute: 'src' },
-  { selector: 'embed[src]', attribute: 'src' },
-  { selector: 'iframe[src]', attribute: 'src' },
-  { selector: 'img[src]', attribute: 'src' },
-  { selector: 'input[src]', attribute: 'src' },
-  { selector: 'link[href]', attribute: 'href' },
-  { selector: 'object[data]', attribute: 'data' },
-  { selector: 'script[src]', attribute: 'src' },
-  { selector: 'source[src]', attribute: 'src' },
-  { selector: 'track[src]', attribute: 'src' },
-  { selector: 'video[poster]', attribute: 'poster' },
-  { selector: 'video[src]', attribute: 'src' },
-];
-
-const SRCSET_SELECTORS = ['img[srcset]', 'source[srcset]'];
+import { scanReferencesForFile } from './htmlStaticReferences.cjs';
 
 export interface HtmlDependencyScanOptions {
   allowedRoot: string;
@@ -62,75 +34,8 @@ function stripReferenceQuery(value: string): string {
   return value.split(/[?#]/, 1)[0] ?? '';
 }
 
-function parseSrcset(value: string): string[] {
-  return value
-    .split(',')
-    .map(part => part.trim().split(/\s+/, 1)[0])
-    .filter(Boolean);
-}
-
-function collectPatternReferences(content: string, patterns: RegExp[]): string[] {
-  const references: string[] = [];
-  for (const pattern of patterns) {
-    pattern.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = pattern.exec(content))) {
-      const target = match.slice(1).find(value => value);
-      if (target) references.push(target.trim());
-    }
-  }
-  return references;
-}
-
-function scanCssReferences(content: string): string[] {
-  return collectPatternReferences(content, [CSS_IMPORT_PATTERN, CSS_URL_PATTERN]);
-}
-
-function scanJsReferences(content: string): string[] {
-  return collectPatternReferences(content, JS_REFERENCE_PATTERNS);
-}
-
-function scanHtmlReferences(content: string, embeddedOnly = false): string[] {
-  const references: string[] = [];
-  const $ = load(content);
-
-  for (const { selector, attribute } of HTML_ATTRIBUTE_REFERENCES) {
-    if (embeddedOnly && (selector === 'a[href]' || selector === 'area[href]')) continue;
-    $(selector).each((_, element) => {
-      const value = $(element).attr(attribute);
-      if (value) references.push(value);
-    });
-  }
-
-  for (const selector of SRCSET_SELECTORS) {
-    $(selector).each((_, element) => {
-      const value = $(element).attr('srcset');
-      if (value) references.push(...parseSrcset(value));
-    });
-  }
-
-  if (embeddedOnly) $('script:not([src])').each((_, element) => { references.push(...scanJsReferences($(element).html() ?? '')); });
-  $('style').each((_, element) => {
-    references.push(...scanCssReferences($(element).html() ?? ''));
-  });
-
-  $('[style]').each((_, element) => {
-    const value = $(element).attr('style');
-    if (value) references.push(...scanCssReferences(value));
-  });
-
-  return references;
-}
-
 function isScannableFile(filePath: string): boolean {
   return /\.(?:html?|css|mjs|cjs|js|svg)$/i.test(filePath);
-}
-
-export function scanReferencesForFile(filePath: string, content: string, embeddedOnly = false): string[] {
-  if (/\.css$/i.test(filePath)) return scanCssReferences(content);
-  if (/\.(?:mjs|cjs|js)$/i.test(filePath)) return scanJsReferences(content);
-  if (/\.(?:html?|svg)$/i.test(filePath)) return scanHtmlReferences(content, embeddedOnly);
-  return [];
 }
 
 function resolveReference(
@@ -226,7 +131,7 @@ export async function scanHtmlDependencies(
     }
     scanOptions.assertAccess?.(filePath);
 
-    for (const reference of scanReferencesForFile(filePath, content)) {
+    for (const reference of scanReferencesForFile(filePath, content, load)) {
       const resolved = resolveReference(resolvedAllowedRoot, filePath, reference);
       if (resolved.blocked) {
         blocked.add(resolved.blocked);

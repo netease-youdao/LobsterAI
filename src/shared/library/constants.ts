@@ -1,3 +1,5 @@
+import { CODE_EXTENSION_TO_LANGUAGE } from '../artifactPreview/textFormats';
+
 export const LibraryItemKind = {
   LocalArtifact: 'local_artifact',
   SharedFile: 'shared_file',
@@ -213,17 +215,14 @@ export const LibraryFavoriteScope = {
 
 const WEB_EXTENSIONS = new Set(['.html', '.htm']);
 const SLIDE_EXTENSIONS = new Set(['.pptx']);
-const DOCUMENT_EXTENSIONS = new Set(['.docx', '.pdf', '.md', '.txt', '.log']);
+const DOCUMENT_EXTENSIONS = new Set(['.docx', '.pdf', '.md', '.markdown', '.txt', '.log', '.srt', '.vtt']);
 const SPREADSHEET_EXTENSIONS = new Set(['.xls', '.xlsx', '.csv', '.tsv']);
 const IMAGE_EXTENSIONS = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.avif', '.svg',
 ]);
 const MEDIA_EXTENSIONS = new Set(['.mp4', '.webm', '.mov']);
 // Source and structured text files use the read-only code viewer, never active HTML/SVG previews.
-const CODE_EXTENSIONS = new Set([
-  '.json', '.yaml', '.yml', '.xml', '.js', '.jsx', '.ts', '.tsx', '.py', '.java',
-  '.c', '.cpp', '.h', '.hpp', '.go', '.rs', '.sh', '.sql', '.css',
-]);
+const CODE_EXTENSIONS = new Set(Object.keys(CODE_EXTENSION_TO_LANGUAGE));
 
 export const LIBRARY_PREVIEWABLE_EXTENSIONS = new Set([
   ...WEB_EXTENSIONS,
@@ -257,8 +256,8 @@ export const getLibraryArtifactTypeForExtension = (
   if (IMAGE_EXTENSIONS.has(normalized)) return LibraryArtifactType.Image;
   if (MEDIA_EXTENSIONS.has(normalized)) return LibraryArtifactType.Video;
   if (normalized === '.mermaid' || normalized === '.mmd') return LibraryArtifactType.Mermaid;
-  if (normalized === '.md') return LibraryArtifactType.Markdown;
-  if (normalized === '.txt' || normalized === '.log') return LibraryArtifactType.Text;
+  if (normalized === '.md' || normalized === '.markdown') return LibraryArtifactType.Markdown;
+  if (['.txt', '.log', '.srt', '.vtt'].includes(normalized)) return LibraryArtifactType.Text;
   if (
     SLIDE_EXTENSIONS.has(normalized)
     || normalized === '.docx'

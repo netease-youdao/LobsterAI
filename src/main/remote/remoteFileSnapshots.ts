@@ -12,11 +12,11 @@ import { captureRemoteTelemetry } from './remoteTelemetry';
 import { RemoteWorkerFile, remoteWorkerPath } from './remoteWorkerPath';
 
 export const REMOTE_FILE_CACHE_BYTES = 200 * 1024 * 1024;
-export interface RemoteFileSnapshot { path: string; sizeBytes: string; sha256?: string; identity: string; cacheIdentity?: string }
+export interface RemoteFileSnapshot { path: string; sizeBytes: string; sha256?: string; identity: string; cacheIdentity?: string; validatedUtf8?: true }
 export function remoteFileCacheDirectory(root: string, owner: RemoteOwner): string {
   return path.join(root, createHash('sha256').update(owner.userId).digest('hex'), createHash('sha256').update(owner.scopeKey).digest('hex'));
 }
-const Work = { Capture: 'capture', Verify: 'verify', Input: 'input' } as const;
+const Work = { Capture: 'capture', Verify: 'verify', Input: 'input', HtmlReferences: 'htmlReferences', HtmlBundle: 'htmlBundle' } as const;
 let worker: Worker | null = null;
 let workerTelemetry: ReturnType<typeof captureRemoteTelemetry> | null = null;
 let terminating = false;
@@ -119,13 +119,23 @@ export async function writeRemoteTemporaryInput(root: string, owner: RemoteOwner
 }
 /** Copies and hashes on a bounded worker. A mutable source proves a current version, not a past terminal boundary. */
 export async function captureRemoteFileSnapshot(source: string, root: string, owner: RemoteOwner, maximumBytes: number,
-  assertAllowed: () => void, requireCanonical = false): Promise<RemoteFileSnapshot> {
+  assertAllowed: () => void, validateUtf8 = false, requireCanonical = false): Promise<RemoteFileSnapshot> {
   const directory = remoteFileCacheDirectory(root, owner), target = path.join(directory, randomUUID());
-  const snapshot = await run(Work.Capture, { source, directory, target, maximumBytes, requireCanonical }, assertAllowed, 0, target) as RemoteFileSnapshot;
+  const snapshot = await run(Work.Capture, { source, directory, target, maximumBytes, validateUtf8, requireCanonical }, assertAllowed, 0, target) as RemoteFileSnapshot;
   try { assertAllowed(); return snapshot; } catch (error) { await fs.promises.rm(snapshot.path, { force: true }); throw error; }
 }
-export async function verifyRemoteFileSnapshot(snapshot: RemoteFileSnapshot, current: () => boolean, source?: string): Promise<string> {
+export async function verifyRemoteFileSnapshot(snapshot: RemoteFileSnapshot, current: () => boolean, source?: string, validateUtf8 = false): Promise<string> {
   const assert = () => { if (!current()) throw new Error(RemoteFileReason.Access); };
-  const digest = await run(Work.Verify, { snapshot, source }, assert) as string;
+  const digest = await run(Work.Verify, { snapshot, source, validateUtf8 }, assert) as string;
   assert(); return digest;
+}
+export interface RemoteHtmlReferences { baseHref?: string; fileReferences: string[]; documentReferences: string[] }
+export async function scanRemoteHtmlSnapshot(name: string, snapshot: RemoteFileSnapshot, assert: () => void): Promise<RemoteHtmlReferences | null> {
+  return await run(Work.HtmlReferences, { name, snapshot }, assert) as RemoteHtmlReferences | null;
+}
+export async function sealRemoteHtmlBundle(root: string, owner: RemoteOwner, files: Array<{ name: string; snapshot: RemoteFileSnapshot }>,
+  maximumBytes: number, assert: () => void): Promise<RemoteFileSnapshot | null> {
+  const directory = remoteFileCacheDirectory(root, owner), target = path.join(directory, randomUUID());
+  const bundle = await run(Work.HtmlBundle, { directory, target, files, maximumBytes }, assert, 0, target) as RemoteFileSnapshot | null;
+  try { assert(); return bundle; } catch (error) { if (bundle) await fs.promises.rm(target, { force: true }); throw error; }
 }

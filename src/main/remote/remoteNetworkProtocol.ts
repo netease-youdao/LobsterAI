@@ -21,9 +21,10 @@ export function remoteNetworkRequestAllowed(url: URL, method: unknown): boolean 
 export function remoteNetworkUploadBytes(url: string, method = 'GET'): number {
   const parsed = new URL(url);
   if (parsed.protocol !== 'https:' || method.toUpperCase() !== 'PUT') return 0;
-  if (/^\/api\/remote\/v1\/artifact-uploads\/[A-Za-z0-9_-]{1,64}\/preview-bundle\/parts\/[1-9]\d{0,9}$/u.test(parsed.pathname)) return RemoteNetworkLimit.ArtifactPartBytes;
-  const match = /^\/api\/remote\/v1\/(artifact-uploads|input-assets)\/[A-Za-z0-9_-]{1,64}\/parts\/[1-9]\d{0,9}$/u.exec(parsed.pathname);
-  return match ? match[1] === 'artifact-uploads' ? RemoteNetworkLimit.ArtifactPartBytes : RemoteNetworkLimit.InputPartBytes : 0;
+  const match = /^\/api\/remote\/v1\/(artifact-uploads|input-assets)\/[A-Za-z0-9_-]{1,64}\/(?:(preview-bundle|compatible-preview)\/)?parts\/[1-9]\d{0,9}$/u.exec(parsed.pathname);
+  if (!match) return 0;
+  if (match[1] === 'artifact-uploads') return RemoteNetworkLimit.ArtifactPartBytes;
+  return match[2] ? 0 : RemoteNetworkLimit.InputPartBytes;
 }
 export interface RemoteSocket {
   readonly readyState: number;

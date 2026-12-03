@@ -157,7 +157,7 @@ describe('delivered files require live preparation and current successful-run ev
     await f.collect({ ...policy, features: { ...policy.features, htmlPreviewBundle: true },
       types: [...policy.types, { ...policy.types[0], extensions: ['html'] }] });
     if (matches) expect(f.accept).toHaveBeenCalledWith('s', 'final', 'run1', entry,
-      expect.objectContaining({ sizeBytes: String(Buffer.byteLength(html)) }), expect.objectContaining({ sha256: expect.any(String) }));
+      expect.objectContaining({ sizeBytes: String(Buffer.byteLength(html)), sha256: expect.any(String) }), expect.any(Function));
     else expect(f.accept).not.toHaveBeenCalled();
   });
 
@@ -645,5 +645,41 @@ describe('relative final Word deliveries retain run and directory evidence', () 
     f.finish({ assistantText: `[工作简报](${relativePath})` });
     await f.collect(rules);
     expect(f.accept).not.toHaveBeenCalled();
+  });
+});
+
+describe('negotiated UTF-8 artifact discovery', () => {
+  const rules: RemoteFilePolicy = { ...policy, artifactPreview: {
+    version: '1', types: [], utf8TextFallback: { previewKind: 'text', maxFileBytes: '209715200', excludedExtensions: ['zip'] },
+  } };
+  test('classifies explicitly delivered .env.html as inert code even with active formats available', async () => {
+    const f = fixture(); await f.prepare();
+    const target = path.join(f.workspace, '.env.html');
+    fs.writeFileSync(target, 'DISPLAY_NAME=example');
+    f.finish({ linkedPath: target });
+    await f.collect({ ...rules, artifactPreview: { ...rules.artifactPreview!, codeFileNamePrefixes: ['.env.'],
+      types: [{ previewKind: 'html', extensions: ['html'], maxFileBytes: '209715200' }] } });
+    expect(f.recordArtifact.mock.calls[0][0].detectedType).toBe('code');
+    expect(f.accept.mock.calls[0][4].validatedUtf8).toBe(true);
+  });
+
+  test.each([Buffer.from([0]), Buffer.from([0xc2, 0x80]), Buffer.from([0xc0, 0xaf]), Buffer.from([0xe2, 0x82])])(
+    'rejects invalid bytes beyond the first 64 KiB chunk', async invalid => {
+      const f = fixture(); await f.prepare();
+      const target = path.join(f.workspace, 'notes.custom');
+      fs.writeFileSync(target, Buffer.concat([Buffer.alloc(65535, 65), invalid]));
+      f.finish({ linkedPath: target });
+      await f.collect(rules);
+      expect(f.recordArtifact).not.toHaveBeenCalled();
+      expect(f.accept).not.toHaveBeenCalled();
+    },
+  );
+  test('preserves UTF-8 scalars split across chunks and respects the negotiated byte limit', async () => {
+    const f = fixture(); await f.prepare();
+    const target = path.join(f.workspace, 'README');
+    fs.writeFileSync(target, Buffer.concat([Buffer.alloc(65535, 65), Buffer.from('中文')]));
+    f.finish({ linkedPath: target }); await f.collect(rules);
+    expect(f.recordArtifact.mock.calls[0][0]).toMatchObject({ detectedType: 'text' });
+    expect(f.accept.mock.calls[0][4]).toMatchObject({ sizeBytes: '65541', validatedUtf8: true });
   });
 });
