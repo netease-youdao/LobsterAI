@@ -335,11 +335,11 @@ describe('DshImInboundHandler', () => {
   test.each([
     [RetainedImPlatform.WeCom, '[企微] user123'],
     [RetainedImPlatform.DingTalk, '[钉钉] user123'],
-    [RetainedImPlatform.Feishu, '[飞书] Display name'],
-    [RetainedImPlatform.Popo, '[POPO] Display name'],
-    [RetainedImPlatform.QQ, '[QQ] Display name'],
-    [RetainedImPlatform.Telegram, '[Telegram] Display name'],
-    [RetainedImPlatform.Discord, '[Discord] Display name'],
+    [RetainedImPlatform.Feishu, '[飞书] user123'],
+    [RetainedImPlatform.Popo, '[POPO] user123'],
+    [RetainedImPlatform.QQ, '[QQ] user123'],
+    [RetainedImPlatform.Telegram, '[Telegram] user123'],
+    [RetainedImPlatform.Discord, '[Discord] user123'],
     [RetainedImPlatform.Weixin, '[微信] Display name'],
   ])('%s keeps its direct session title across turns', async (platform, title) => {
     const { handler, runtime, sessions } = createFixture();
@@ -354,6 +354,54 @@ describe('DshImInboundHandler', () => {
     expect(runtime.startSession).toHaveBeenCalledWith(session.id, event.text, expect.objectContaining({ imSessionTitle: title }));
     await handler.enqueue({ ...event, text: '第二条消息' });
     expect(runtime.continueSession).toHaveBeenCalledWith(session.id, '第二条消息', expect.objectContaining({ imSessionTitle: title }));
+  });
+
+  test.each([RetainedImPlatform.Discord, RetainedImPlatform.Feishu])(
+    '%s preserves a DM title when only the channel address is known',
+    async platform => {
+      const { handler, runtime, sessions } = createFixture();
+      const complete = async (id: string) => { runtime.emit('complete', id); };
+      runtime.startSession.mockImplementation(complete);
+      runtime.continueSession.mockImplementation(complete);
+      const event = { platform, chatType: ImPeerKind.Direct, chatId: 'private-channel', senderName: 'Alice', text: 'hello' };
+      await handler.enqueue(event);
+      const [session] = sessions.values();
+      const prefix = platform === RetainedImPlatform.Discord ? '[Discord]' : '[飞书]';
+      expect(session.title).toBe(`${prefix} Alice`);
+      await handler.enqueue({ ...event, senderId: 'alice-id' });
+      expect(session.title).toBe(`${prefix} alice-id`);
+    },
+  );
+
+  test('keeps the full QQ OpenID when the incoming DM has no nickname', async () => {
+    const { handler, runtime, sessions } = createFixture();
+    runtime.startSession.mockImplementation(async (id: string) => { runtime.emit('complete', id); });
+    const senderId = 'a'.repeat(40);
+    await handler.enqueue({ platform: RetainedImPlatform.QQ, chatType: ImPeerKind.Direct, chatId: senderId,
+      senderId, text: 'hello' });
+    expect([...sessions.values()][0].title).toBe(`[QQ] ${senderId}`);
+  });
+
+  test('uses the POPO account ID for a new bot and repairs its old nickname title on reuse', async () => {
+    const { handler, runtime, sessions } = createFixture();
+    const complete = async (id: string) => { runtime.emit('complete', id); };
+    runtime.startSession.mockImplementation(complete);
+    runtime.continueSession.mockImplementation(complete);
+    const userId = 'alice@example.com';
+    const event = { platform: RetainedImPlatform.Popo, instanceId: 'new-bot', chatType: ImPeerKind.Direct,
+      chatId: userId, senderId: userId, senderName: 'Alice', text: '你好' };
+    await handler.enqueue(event);
+    const [session] = sessions.values();
+    const title = `[POPO] ${userId}`;
+    expect(session.title).toBe(title);
+    session.title = '[POPO] Alice';
+    await handler.enqueue({ ...event, text: '第二条消息' });
+    expect(session.title).toBe(title);
+    expect(runtime.continueSession).toHaveBeenCalledWith(session.id, '第二条消息', expect.objectContaining({ imSessionTitle: title }));
+    session.title = 'My contact';
+    await handler.enqueue(event);
+    expect(session.title).toBe('My contact');
+    expect(sessions.size).toBe(1);
   });
 
   test('uses the full Feishu allowlist identity for each DM and keeps the native reply address', async () => {
@@ -378,7 +426,7 @@ describe('DshImInboundHandler', () => {
     expect(second.title).toBe('My contact');
 
     await handler.enqueue({ ...event, chatId: 'oc_other', senderId: 'tenant-user' });
-    expect([...sessions.values()].at(-1)?.title).toBe('[飞书] Display name');
+    expect([...sessions.values()].at(-1)?.title).toBe('[飞书] tenant-user');
   });
 
   test('only the addressed bot can consume a pending group approval', async () => {

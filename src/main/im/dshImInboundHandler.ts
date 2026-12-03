@@ -829,8 +829,10 @@ export class DshImInboundHandler {
     const groupTitle = groupTitleBase && titleThreadId ? `${groupTitleBase} · ${titleThreadId}` : groupTitleBase;
     const openId = !groupId && platform === RetainedImPlatform.Feishu && latestEvent.senderId?.startsWith('ou_')
       ? latestEvent.senderId : undefined;
-    const usesPeerIdTitle = platform === RetainedImPlatform.WeCom || platform === RetainedImPlatform.DingTalk;
-    const directPeerId = usesPeerIdTitle && !groupId ? latestEvent.senderId?.trim() || chatId : openId;
+    const fallbackPeerId = platform === RetainedImPlatform.WeCom || platform === RetainedImPlatform.DingTalk
+      ? chatId : undefined;
+    const directPeerId = !groupId && platform !== RetainedImPlatform.Weixin
+      ? latestEvent.senderId?.trim() || fallbackPeerId : undefined;
     const directTitle = directPeerId ? `[${prefix}] ${directPeerId}` : undefined;
     const previousPeerLabel = (senderName || chatId).slice(0, 32);
     const label = platform === RetainedImPlatform.Weixin
