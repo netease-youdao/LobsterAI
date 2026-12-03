@@ -1,11 +1,12 @@
 import Database from 'better-sqlite3';
 import { createHash, randomUUID } from 'crypto';
 import { buildSync } from 'esbuild';
-import { strToU8, zipSync } from 'fflate';
+import { strToU8, unzipSync, unzlibSync, zipSync } from 'fflate';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as XLSX from 'xlsx';
 
 import type { RemoteOwner } from '../../shared/remote/constants';
 import { RemoteCapability } from '../../shared/remote/constants';
@@ -22,6 +23,7 @@ import { RemoteFileSync } from './remoteFileSync';
 import { projectLiveMessage } from './remoteLiveProjection';
 import { RemoteNetworkTransport } from './remoteNetworkTransport';
 import { RemoteStore } from './remoteStore';
+import * as workerPaths from './remoteWorkerPath';
 
 const owner = { userId: 'A', scopeKey: 'personal' };
 const disposable: Array<() => void> = [];
@@ -55,6 +57,7 @@ function fixture(sealedProducer = true, deliveries = false, fileName = 'report.m
   let routeEpoch = 0, environment = 'https://example.invalid', deviceId = 'pc';
   let recordHook: (() => Promise<void>) | undefined;
   const calls: Array<{ pathname: string; body: any; headers: HeadersInit | undefined; generation: string }> = [];
+  const previewUploads = new Map<string, any>();
   const uploads = new Map<string, any>(), bytes = new Map<string, Buffer>(), references: any[] = [], chunks = new Map<string, Map<number, Buffer>>();
   const latestByArtifact = new Map<string, any>(), artifactIds = new Map<string, string>();
   let responseHook: ((pathname: string) => Response | void) | undefined, loseVersionReceipt = false, manifestOverrides: Record<string, unknown> = {};
@@ -84,6 +87,9 @@ function fixture(sealedProducer = true, deliveries = false, fileName = 'report.m
       const item = { ...body, artifactId, assetId: `asset${++version}`, artifactVersion: String(version), assetVersion: '1', writerGeneration: con.generation,
         status: 'uploading', publicationStatus: 'uploading', published: false, partBytes: String(partBytes), partCount: Math.ceil(Number(body.sizeBytes) / partBytes), completedParts: [] };
       uploads.set(item.assetId, item);
+      const preview = body.previewBundle || body.compatiblePreview;
+      if (preview) previewUploads.set(item.assetId, { ...preview, status: 'uploading', completedParts: [], partBytes: String(partBytes),
+        partCount: Math.ceil(Number(preview.sizeBytes) / partBytes) });
       if (loseVersionReceipt) { loseVersionReceipt = false; throw new Error('create receipt lost'); }
       return ok(item);
     }
@@ -100,10 +106,17 @@ function fixture(sealedProducer = true, deliveries = false, fileName = 'report.m
       expect(headers.has('Content-Length')).toBe(false);
       expect(headers.get('Content-Type')).toBe('application/octet-stream');
       expect(headers.get('X-Content-SHA256')).toBe(createHash('sha256').update(part).digest('hex'));
-      const id = pathname.split('/')[2], partNo = Number(pathname.split('/').at(-1));
+      const assetId = pathname.split('/')[2], preview = /\/(?:preview-bundle|compatible-preview)\//u.test(pathname);
+      const id = preview ? assetId + '-preview' : assetId, partNo = Number(pathname.split('/').at(-1));
       const parts = chunks.get(id) || new Map<number, Buffer>(); parts.set(partNo, part); chunks.set(id, parts);
       bytes.set(id, Buffer.concat([...parts.entries()].sort(([left], [right]) => left - right).map(([, value]) => value)));
-      uploads.get(id).completedParts = [...parts.keys()]; return ok({});
+      (preview ? previewUploads : uploads).get(assetId).completedParts = [...parts.keys()]; return ok({});
+    }
+    if (/\/(?:preview-bundle|compatible-preview)$/u.test(pathname)) return ok(previewUploads.get(pathname.split('/')[2]));
+    if (/\/(?:preview-bundle|compatible-preview)\/complete$/u.test(pathname)) {
+      const id = pathname.split('/')[2], preview = previewUploads.get(id);
+      expect(createHash('sha256').update(bytes.get(id + '-preview')!).digest('hex')).toBe(preview.sha256);
+      preview.status = 'ready'; return ok(preview);
     }
     if (pathname.endsWith('/complete')) { const item = uploads.get(pathname.split('/')[2]); item.status = 'ready'; return ok(item); }
     if (pathname.endsWith('/resume')) { const item = uploads.get(pathname.split('/')[2]); item.writerGeneration = con.generation; return ok(item); }
@@ -111,8 +124,9 @@ function fixture(sealedProducer = true, deliveries = false, fileName = 'report.m
     if (pathname.endsWith('/publish')) {
       const artifactId = pathname.split('/')[2];
       const item = [...uploads.values()].find(item => item.artifactId === artifactId && item.artifactVersion === pathname.split('/')[4]);
+      if (item.previewBundle || item.compatiblePreview) expect(previewUploads.get(item.assetId).status).toBe('ready');
       item.publicationStatus = 'published'; item.published = true;
-      latestByArtifact.set(artifactId, { artifactVersion: item.artifactVersion, assetId: item.assetId, assetVersion: '1', mimeType: item.mimeType, sizeBytes: item.sizeBytes, sha256: item.sha256 });
+      latestByArtifact.set(artifactId, { ...(item.previewOnly ? { previewOnly: item.previewOnly, originalAvailable: false, fileName: item.fileName } : {}), artifactVersion: item.artifactVersion, assetId: item.assetId, assetVersion: '1', previewBundle: item.previewBundle, compatiblePreview: item.compatiblePreview, mimeType: item.mimeType, sizeBytes: item.sizeBytes, sha256: item.sha256 });
       return ok(manifest(artifactId));
     }
     if (pathname.endsWith('/references')) { references.push(body); return ok({}); }
@@ -171,7 +185,238 @@ function fixture(sealedProducer = true, deliveries = false, fileName = 'report.m
     reconnect: () => { generation = String(Number(generation) + 1); sync = new RemoteFileSync(deps); sync.configure(true); },
     jobs: () => store.entries<any>('fileOutput:').map(row => row.value) };
 }
+describe('video artifact uploads', () => {
+  // One 16x16 frame per container. The MP4/MOV samples use MPEG-4 Part 2 and the WebM sample uses VP8.
+  const clips = Buffer.from(unzlibSync(Buffer.from(
+    'eNrNVF1IFFEUvndWS0pxrU0lxLYyCCuoKCmislU3izYl03oIYtyZ/cG5u9PM3c2CaEdXXbGgl6DMivDJFDFCoSSIUrAefYme' +
+    'CozqISLqoYhqO3d2tp1dzH4erLNz99xz5sw5373nfhchZPfQU7JfDRKEOMQ0jAoYm4m8ZRP4PpJgMIwQkkjYJ6A0sbzWFdaf' +
+    'lOD0qEy7Es0pHDylVOFbYH6Mtug1LXNk/7O6VmMgfJcIfh4mdiJkriuBsHFCVxt8gqQk34T9gmiObAI7WMsHBElkMVgk/oAH' +
+    'JrYw0ZOaIZQJiXclgiJ6TBBzQ4pkN7ZxjUqbJZg/VakqmGIeQTPCP90AK/xqQdcmIxYd4MNuO5FF75bZt6o4Hof/OlEVVL2R' +
+    'kUhkFyTOAr3RXqC78irZyAZPKWQcYehGu5cmymM7mjgfQ3koytncCyAEcwyGzKuyAZANWzNVKDIlYzEqpaoZOizUbbJtYJ/O' +
+    'XJ5K3UGTvZaExVbWOaroGplqmmVnSKCsw1uJqGsmK83dhBOg8LIsmT/K8UsqAy3DsWddshKPz9yJo3A0mb+MJvzbU4UtRcbR' +
+    'seGEx0Y9As1AVUyVUAB0tvFdK5fwlxCBh7r4NrIuBDVWmF1cT9qmSvPhXRXxKGwB6yhonH4KMtJbirBeHGAryT2rYlAYy09Q' +
+    'u50RzNDT/4DZFfPA7OlfMftsPJ3ZxCcpmczOTac2PjMHs9cnEwmQyGDzD1lczVM+dUX8zi1QYNwCkxm3wGjmLeB0uur1fWXj' +
+    'P70F5pPxf0Fa7uW/Jy33chbSLq951n/d0alhx0cY77Usxwctx9EWPSk2E0eXxjk6NK64IeLF8YQUuK7QQdd4T8NgdNm+AU/D' +
+    'kHYjYRUeHm4Ba9w1fg6sJYcfehuG2nDOGwOED82TMFQXy5/cas93VLoiUTicniN7dMUQTg0beHY/0bA6GUvuVJ+GVo32tYcC' +
+    'QkxDnR1Nx5vqt7VrePVMe3RH72P0/MKIZr2rWXs1rnEk2nhHw2yBQ6o64L7f406l8U5dqunvqjlYVVddc6i6q0enhuRvDsut' +
+    'K6rGQg9eaaj/noZQ5B2HruJyxiW0N6ejI3Y5GuM4LnTT8snymctzvUXfvgY+xF8EZ14541Mz8S/7r810g3JGvgNyeHMC', 'base64')));
+  const videos = [
+    { fileName: 'clip.mp4', mimeType: 'video/mp4', original: clips.subarray(0, 998) },
+    { fileName: 'clip.mov', mimeType: 'video/quicktime', original: clips.subarray(998, 1947) },
+    { fileName: 'clip.webm', mimeType: 'video/webm', original: clips.subarray(1947) },
+  ];
+
+  function runningVideo(video: typeof videos[number]) {
+    const f = fixture(false, false, video.fileName, 256);
+    fs.writeFileSync(f.source, video.original);
+    // An older server can still advertise MP4 sidecars to a desktop sending originals.
+    f.hook(route => route.startsWith('/file-policy') ? ok({ ...policy,
+      artifactPreview: { version: '1', compatiblePreview: true, types: [
+        { previewKind: 'video', extensions: ['mp4', 'mov', 'webm'], maxFileBytes: '209715200' },
+      ] },
+    }) : undefined);
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    return { f, sha256: createHash('sha256').update(video.original).digest('hex'), observe: async () => {
+      await f.tick(); now += 2_100; await f.tick();
+    } };
+  }
+
+  it.each(videos)('publishes the original $fileName bytes, MIME type and digest without a companion', async video => {
+    const { f, sha256, observe } = runningVideo(video);
+    await observe();
+    for (let part = 1; part < Math.ceil(video.original.length / 256); part++) await f.tick();
+
+    const creates = f.calls.filter(call => call.pathname === '/artifacts/remote/versions');
+    expect(creates).toHaveLength(1);
+    const metadata = { fileName: video.fileName, mimeType: video.mimeType, sizeBytes: String(video.original.length), sha256 };
+    expect(creates[0].body).toMatchObject({ ...metadata, artifactPreviewVersion: '1' });
+    expect(creates[0].body).not.toHaveProperty('compatiblePreview');
+    expect(f.calls.some(call => call.pathname.includes('/compatible-preview'))).toBe(false);
+    expect(f.bytes.get('asset1')).toEqual(video.original);
+    expect(f.uploads.get('asset1')).toMatchObject({ ...metadata, published: true });
+    expect(f.jobs()[0].references.m1.latest).toMatchObject({ assetId: 'asset1', mimeType: video.mimeType, sha256 });
+  });
+
+  it('reuses an unchanged WebM original from a version with a historical MP4 companion', async () => {
+    const video = videos[2];
+    const { f, sha256, observe } = runningVideo(video);
+    f.manifestOverride({ latestVersion: '7', lastCaptureSequence: '6', availability: 'ready', latest: {
+      artifactVersion: '7', assetId: 'existing-video', assetVersion: '1', fileName: video.fileName,
+      mimeType: video.mimeType, sizeBytes: String(video.original.length), sha256,
+      compatiblePreview: { mimeType: 'video/mp4', sizeBytes: '128', sha256: 'b'.repeat(64) },
+    } });
+    await observe();
+
+    expect(f.jobs()[0].references.m1.latest).toMatchObject({ assetId: 'existing-video', artifactVersion: '7', mimeType: video.mimeType, sha256 });
+    expect(f.jobs()[0].queue).toEqual([]);
+    expect(f.calls.some(call => call.pathname === '/artifacts/remote/versions' || call.pathname.startsWith('/artifact-uploads/'))).toBe(false);
+  });
+});
+
 describe('remote files policy and immutable snapshots', () => {
+  it('seals HTML and referenced resources, resumes the upload, and publishes dependency-only changes', async () => {
+    const f = fixture(false, false, 'page.HTM', 128), directory = path.dirname(f.source);
+    const entry = '<link rel="stylesheet" href="assets/app.css"><script type="module">import "./main.mjs"</script><a href="private.json">notes</a>';
+    fs.writeFileSync(f.source, entry);
+    fs.mkdirSync(path.join(directory, 'assets'));
+    fs.writeFileSync(path.join(directory, 'assets', 'app.css'), 'body{color:red}');
+    fs.writeFileSync(path.join(directory, 'main.mjs'), 'fetch("./data.json");');
+    fs.writeFileSync(path.join(directory, 'data.json'), '{"version":1}');
+    fs.writeFileSync(path.join(directory, 'private.json'), '{}');
+    const deployed = { ...policy, features: { ...policy.features, htmlPreviewBundle: true }, artifactPreview: { version: '1', types: [{ previewKind: 'html', extensions: ['html', 'htm'], maxFileBytes: '5242880' }] } };
+    const hook = (route: string) => route.startsWith('/file-policy') ? ok(deployed) : undefined;
+    f.hook(hook);
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    for (let tick = 0; tick < 6 && !f.uploads.has('asset1'); tick++) { await f.tick(); now += 2100; }
+    expect(f.uploads.has('asset1')).toBe(true);
+    expect(f.uploads.get('asset1').previewBundle.sha256).toMatch(/^[a-f0-9]{64}$/u);
+    expect(f.jobs()[0].queue[0].previewBundle.cacheIdentity).toBeTruthy();
+    fs.writeFileSync(path.join(directory, 'data.json'), '{"version":2}');
+    f.reconnect(); f.hook(hook);
+    for (let i = 0; i < 24 && f.jobs()[0]?.latest?.assetId !== 'asset1'; i++) await f.tick();
+    const first = unzipSync(f.bytes.get('asset1-preview')!);
+    expect(Object.keys(first).sort()).toEqual(['assets/app.css', 'data.json', 'main.mjs', 'page.HTM']);
+    expect(Buffer.from(first['data.json']).toString()).toBe('{"version":1}');
+    expect(Buffer.from(first['page.HTM'])).toEqual(f.bytes.get('asset1'));
+    now += 2300; await f.tick();
+    for (let i = 0; i < 24 && f.jobs()[0]?.latest?.assetId !== 'asset2'; i++) { now += 2300; await f.tick(); }
+    expect(f.bytes.get('asset2')).toEqual(f.bytes.get('asset1'));
+    expect(Buffer.from(unzipSync(f.bytes.get('asset2-preview')!)['data.json']).toString()).toBe('{"version":2}');
+    expect(f.jobs()[0].latest.artifactVersion).toBe('2');
+  });
+
+  it.each([['previewBundle', 'preview-bundle', 'page.html'], ['compatiblePreview', 'compatible-preview', 'image.bmp']] as const)(
+    'retries the immutable original alone after the server rejects its %s and releases that reservation', async (field, route, fileName) => {
+      const f = fixture(true, false, fileName);
+      const deployed = { ...policy, artifactPreview: { version: '1', types: [
+        { previewKind: 'html', extensions: ['html'], maxFileBytes: '5242880' },
+        { previewKind: 'image', extensions: ['bmp'], maxFileBytes: '5242880' },
+      ] } };
+      f.hook(url => {
+        if (url.startsWith('/file-policy')) return ok(deployed);
+        if (url === `/artifact-uploads/asset1/${route}/complete`) {
+          f.expireUpload();
+          f.uploads.get('asset1').rejection = { reason: 'FILE_CONTENT_INVALID', representation: route };
+          return new Response(JSON.stringify({ code: 47104, data: { reason: 'FILE_CONTENT_INVALID' } }), { status: 415 });
+        }
+      });
+      let now = Date.now();
+      vi.spyOn(Date, 'now').mockImplementation(() => now);
+      await f.tick();
+      f.store.updateRun('s', 'succeeded');
+      const row = f.store.entries<any>('fileOutput:')[0], pending = row.value.queue[0];
+      // Seed an already sealed companion as it would be persisted immediately before a process restart.
+      const source = path.join(path.dirname(f.source), 'companion');
+      fs.writeFileSync(source, 'server will reject these companion bytes');
+      const sidecar = await captureRemoteFileSnapshot(source, f.cache, owner, 4096, () => {});
+      pending[field] = sidecar;
+      f.store.put(row.key, row.value);
+      f.reconnect();
+      for (let i = 0; i < 10 && f.jobs()[0]?.latest?.assetId !== 'asset2'; i++) { now += 86_461_000; await f.tick(); }
+      const [first, replay] = [...f.uploads.values()];
+      expect(first[field].sha256).toBe(sidecar.sha256);
+      expect(replay).toMatchObject({ sha256: pending.snapshot.sha256, sizeBytes: pending.snapshot.sizeBytes,
+        fileName, expectedLatestVersion: '0', published: true });
+      expect(replay[field]).toBeUndefined();
+      expect(replay.publicationId).not.toBe(first.publicationId);
+      expect(BigInt(replay.captureSequence)).toBeGreaterThan(BigInt(first.captureSequence));
+      expect(f.bytes.get('asset2')).toEqual(f.bytes.get('asset1'));
+      expect(fs.existsSync(sidecar.path)).toBe(false);
+    });
+
+  it.each([['xlsx', false], ['xlsx', true], ['xls', false]] as const)('publishes only cached %s workbook values after a verified original rejection (lost reply=%s)', async (extension, lostReply) => {
+    const originalName = 'linked.' + extension;
+    const f = fixture(true, false, originalName);
+    const worker = path.join(folder(), 'workbook.cjs');
+    buildSync({ entryPoints: [path.join(__dirname, 'remoteWorkbookPreviewWorker.ts')], outfile: worker, bundle: true, platform: 'node', format: 'cjs' });
+    const originalPath = workerPaths.remoteWorkerPath;
+    vi.spyOn(workerPaths, 'remoteWorkerPath').mockImplementation((name, directory) =>
+      name === workerPaths.RemoteWorkerFile.WorkbookPreview ? worker : originalPath(name, directory));
+    const book = XLSX.utils.book_new();
+    const sheet = XLSX.utils.aoa_to_sheet([['点此', 8]]);
+    sheet.A1.l = { Target: 'https://example.invalid/resource' };
+    sheet.B1.f = '4+4';
+    XLSX.utils.book_append_sheet(book, sheet, '第一表');
+    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([['第二表的数据']]), '第二表');
+    const original = XLSX.write(book, { bookType: extension === 'xls' ? 'biff8' : 'xlsx', type: 'buffer' });
+    fs.writeFileSync(f.source, original);
+    const advertised = { ...policy, artifactPreview: { version: '1', previewOnly: true,
+      types: [{ previewKind: 'document', extensions: ['xlsx', 'xls'], maxFileBytes: '209715200' }] } };
+    f.hook(route => {
+      if (route.startsWith('/file-policy')) return ok(advertised);
+      if (route === '/artifact-uploads/asset1/complete') {
+        Object.assign(f.uploads.get('asset1'), { status: 'expired', publicationStatus: 'expired',
+          rejection: { reason: 'FILE_CONTENT_INVALID', representation: 'original' } });
+        if (lostReply) throw new Error('response lost');
+        return new Response(JSON.stringify({ code: 47104, data: { reason: 'FILE_CONTENT_INVALID' } }), { status: 415 });
+      }
+    });
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    await f.tick(); f.store.updateRun('s', 'succeeded');
+    for (let index = 0; index < 7 && !f.uploads.get('asset2')?.published; index++) { now += 120_000; await f.tick(); }
+    const first = f.uploads.get('asset1'), replacement = f.uploads.get('asset2');
+    expect(replacement).toMatchObject({ artifactId: first.artifactId, fileName: 'linked.preview.xlsx', published: true,
+      previewOnly: { originalName, originalSha256: createHash('sha256').update(original).digest('hex') } });
+    expect(replacement.publicationId).not.toBe(first.publicationId);
+    expect(BigInt(replacement.captureSequence)).toBeGreaterThan(BigInt(first.captureSequence));
+    expect(first.published).toBe(false);
+    const safe = XLSX.read(f.bytes.get('asset2'), { type: 'buffer' });
+    expect(safe.SheetNames).toEqual(['第一表', '第二表']);
+    expect(safe.Sheets['第一表'].A1.v).toBe('点此');
+    expect(safe.Sheets['第一表'].A1.l).toBeUndefined();
+    expect(safe.Sheets['第一表'].B1).toMatchObject({ t: 'n', v: 8 });
+    expect(safe.Sheets['第一表'].B1.f).toBeUndefined();
+    expect(safe.Sheets['第二表'].A1.v).toBe('第二表的数据');
+    expect(f.jobs()[0].references.m1).toMatchObject({ pinned: false, latest: { originalAvailable: false, fileName: 'linked.preview.xlsx' } });
+  });
+
+  it('retains a proved rejection on its message and publishes the next corrected version of the same artifact', async () => {
+    const f = fixture();
+    f.hook(route => {
+      if (route === '/artifact-uploads/asset2/complete') {
+        Object.assign(f.uploads.get('asset2'), { status: 'expired', publicationStatus: 'expired',
+          rejection: { reason: 'FILE_CONTENT_INVALID', representation: 'original' } });
+        return new Response(JSON.stringify({ code: 47104, data: { reason: 'FILE_CONTENT_INVALID' } }), { status: 415 });
+      }
+    });
+    await f.tick(); f.store.updateRun('s', 'succeeded'); await f.tick();
+    f.nextRun(2, 'rejected'); await f.tick(); f.store.updateRun('s', 'succeeded');
+    f.nextRun(3, 'fixed'); await f.tick(); f.store.updateRun('s', 'succeeded');
+    for (let i = 0; i < 6; i++) await f.tick();
+    const job = f.jobs()[0];
+    expect(job.queue).toEqual([]);
+    expect(job.references.m1.latest.assetId).toBe('asset1');
+    expect(job.rejectedMessages.m2).toMatchObject({ name: 'report.md', reason: 'FILE_CONTENT_INVALID' });
+    expect(job.references.m3.latest.assetId).toBe('asset3');
+    expect(f.bytes.get('asset3')?.toString()).toBe('fixed');
+    const refused = f.store.snapshot('s').records.find(record => record.payload.message?.messageId === 'm2')!.payload.message;
+    expect(refused.blocks).toContainEqual(expect.objectContaining({ type: 'artifact', name: 'report.md', availability: 'desktop_only', reason: 'FILE_CONTENT_INVALID' }));
+  });
+
+  it('drops only an optional companion when its size reservation is refused before version allocation', async () => {
+    const f = fixture(true, false, 'page.html');
+    let creates = 0;
+    f.hook(route => {
+      if (route === '/artifacts/remote/versions' && ++creates === 1)
+        return new Response(JSON.stringify({ code: 47104, data: { reason: 'TASK_FILE_QUOTA_EXCEEDED' } }), { status: 413 });
+    });
+    await f.tick(); f.store.updateRun('s', 'succeeded');
+    const entry = f.store.entries<any>('fileOutput:')[0], pending = entry.value.queue[0];
+    const sidecar = await captureRemoteFileSnapshot(f.source, f.cache, owner, 4096, () => {});
+    pending.previewBundle = sidecar; f.store.put(entry.key, entry.value);
+    for (let i = 0; i < 5; i++) await f.tick();
+    const attempts = f.calls.filter(call => call.pathname === '/artifacts/remote/versions');
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0].body.previewBundle.sha256).toBe(sidecar.sha256);
+    expect(attempts[1].body.previewBundle).toBeUndefined();
+    expect(attempts[1].body.publicationId).not.toBe(attempts[0].body.publicationId);
+    expect(f.jobs()[0].latest.sha256).toBe(pending.snapshot.sha256);
+    expect(fs.existsSync(sidecar.path)).toBe(false);
+  });
+
   it.each([false, true])('resumes a PDF once its server context arrives (legacy isolation=%s)', async legacy => {
     const f = fixture(true, false, 'worksheet.pdf');
     await f.tick();
@@ -402,6 +647,12 @@ describe('remote files policy and immutable snapshots', () => {
     expect(remoteFileRule(policy, 'archive.zip', '1', false)).toBe(RemoteFileReason.Type);
     expect(remoteFileRule(policy, 'video.mp4', '1', true)).toBe(RemoteFileReason.Type);
   });
+  it('admits a negotiated original at 100 MiB with an older server advertising 200 MiB', () => {
+    const extended: RemoteFilePolicy = { ...policy, artifactPreview: { version: '1',
+      types: [{ previewKind: 'video', extensions: ['mp4'], maxFileBytes: '209715200' }] } };
+    expect(remoteFileRule(extended, 'movie.mp4', '104857600', true)).toBeNull();
+    expect(remoteFileRule(extended, 'movie.mp4', '104857601', true)).toBe(RemoteFileReason.Size);
+  });
   it('uses the immutable image bytes passed to the engine instead of a later mutable file version', async () => {
     const root = folder(), source = path.join(root, 'input.txt'); fs.writeFileSync(source, 'original');
     const input = await captureDesktopInput({ text: 'read', attachments: [] }, [{ name: 'input.png', mimeType: 'image/png', base64Data: Buffer.from('original').toString('base64') }],
@@ -409,6 +660,21 @@ describe('remote files policy and immutable snapshots', () => {
     fs.writeFileSync(source, 'modified');
     expect(fs.readFileSync(input!.attachments[0].snapshot!.path, 'utf8')).toBe('original');
   });
+  it('captures and verifies a video above the former 50 MiB worker ceiling only under output negotiation', async () => {
+    const size = 50 * 1024 * 1024 + 1;
+    const mediaPolicy: RemoteFilePolicy = { ...policy, artifactPreview: { version: '1',
+      types: [{ previewKind: 'video', extensions: ['mp4'], maxFileBytes: String(size) }] } };
+    expect(remoteFileRule(policy, 'movie.mp4', String(size), true)).toBe(RemoteFileReason.Type);
+    expect(remoteFileRule(mediaPolicy, 'movie.mp4', String(size), false)).toBe(RemoteFileReason.Type);
+    expect(remoteFileRule(mediaPolicy, 'movie.mp4', String(size + 1), true)).toBe(RemoteFileReason.Size);
+    expect(remoteFileRule(mediaPolicy, 'movie.mp4', String(size), true)).toBeNull();
+    const directory = folder(), source = path.join(directory, 'movie.mp4');
+    fs.writeFileSync(source, 'size fixture'); fs.truncateSync(source, size);
+    const snapshot = await captureRemoteFileSnapshot(source, path.join(directory, 'cache'), owner, size, () => {});
+    expect(snapshot.sizeBytes).toBe(String(size));
+    expect(await verifyRemoteFileSnapshot(snapshot, () => true)).toBe(snapshot.sha256);
+  });
+
   it('rejects symlinks, per-file excess, and account-cache overflow before upload', async () => {
     const root = folder(), source = path.join(root, 'a.md'), cache = path.join(root, 'cache'); fs.writeFileSync(source, 'value');
     const link = path.join(root, 'link'); fs.symlinkSync(source, link);
@@ -838,6 +1104,21 @@ describe('artifact delivery across transport reconnections', () => {
     const message = f.store.snapshot('s').records.find(row => row.eventType === 'message.upsert' && row.payload.message.messageId === 'm1');
     return message?.payload.message.blocks.find((block: { type: string }) => block.type === 'artifact');
   }
+
+  it.each(['build.gradle', 'Dockerfile', 'notes.custom'])('publishes a declared UTF-8 file and its ready card for %s', async name => {
+    const f = fixture(false, true, name);
+    f.db.prepare("UPDATE library_artifact_sessions SET relation_kind='referenced'").run();
+    f.hook(pathname => pathname.startsWith('/file-policy') ? ok({ ...policy, artifactPreview: { version: '1',
+      types: [{ previewKind: 'code', extensions: ['gradle'], maxFileBytes: '209715200' }],
+      codeFileNames: ['dockerfile'], utf8TextFallback: { previewKind: 'text', maxFileBytes: '209715200', excludedExtensions: ['zip'] },
+    } }) : undefined);
+    await f.tick(); await f.prepareDelivery();
+    complete(f); await f.tick(); await f.tick();
+
+    expect(f.calls.find(call => call.pathname.endsWith('/versions'))?.body).toMatchObject({ fileName: name, artifactPreviewVersion: '1' });
+    expect(f.bytes.get('asset1')?.toString()).toBe('generated document bytes');
+    expect(card(f)).toMatchObject({ availability: 'ready', referenceMode: 'latest', name });
+  });
 
   it.each(['report.pptx', 'report.pdf'])('publishes %s once after repeated generation changes', async fileName => {
     const f = await prepared(fileName);

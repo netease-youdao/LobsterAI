@@ -9,11 +9,20 @@ window.__ModuleLoader__.load({
     const FALLBACK_READY_TIMEOUT_MS = 4000;
     const PANEL_KIND_MAIN = 'main';
     const PANEL_KIND_SETTINGS_SECTION = 'settings-section';
+    const PANEL_KIND_SESSION_VIEW = 'session-view';
+    const CONVERSATION_STORE_KEY = 'dsh.conversation';
+    const ALLOWED_SESSION_VIEWS = new Set(['trajectory', 'stats']);
 
     function normalizePanelKind(value) {
-      return String(value || '').trim().toLowerCase() === PANEL_KIND_SETTINGS_SECTION
-        ? PANEL_KIND_SETTINGS_SECTION
-        : PANEL_KIND_MAIN;
+      const normalized = String(value || '').trim().toLowerCase();
+      if (normalized === PANEL_KIND_SETTINGS_SECTION) return PANEL_KIND_SETTINGS_SECTION;
+      if (normalized === PANEL_KIND_SESSION_VIEW) return PANEL_KIND_SESSION_VIEW;
+      return PANEL_KIND_MAIN;
+    }
+
+    function normalizeSessionView(value) {
+      const normalized = String(value || '').trim().toLowerCase();
+      return ALLOWED_SESSION_VIEWS.has(normalized) ? normalized : '';
     }
 
     function parseEmbedParamsFromHash(rawHash) {
@@ -27,13 +36,23 @@ window.__ModuleLoader__.load({
         } catch {
           // Ignore storage errors in restricted contexts.
         }
-        return { active: false, panel: '', panelKind: PANEL_KIND_MAIN, theme: '', lang: '' };
+        return {
+          active: false,
+          panel: '',
+          panelKind: PANEL_KIND_MAIN,
+          sessionId: '',
+          view: '',
+          theme: '',
+          lang: '',
+        };
       }
       if (flag === '1' || flag === 'true') {
         const state = {
           active: true,
           panel: (params.get('panel') || '').trim(),
           panelKind: normalizePanelKind(params.get('panelKind')),
+          sessionId: (params.get('sessionId') || '').trim(),
+          view: normalizeSessionView(params.get('view')),
           theme: (params.get('theme') || '').trim().toLowerCase(),
           lang: (params.get('lang') || '').trim().toLowerCase(),
         };
@@ -62,6 +81,8 @@ window.__ModuleLoader__.load({
             active: true,
             panel: typeof parsed.panel === 'string' ? parsed.panel : '',
             panelKind: normalizePanelKind(parsed.panelKind),
+            sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId : '',
+            view: normalizeSessionView(parsed.view),
             theme: typeof parsed.theme === 'string' ? parsed.theme : '',
             lang: typeof parsed.lang === 'string' ? parsed.lang : '',
           };
@@ -155,6 +176,16 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="settings"] [data-shortc
   padding: 24px !important;
   overflow-y: auto !important;
 }
+
+html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] header:has(> [data-conversation-header-leading]),
+html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-composer-seat] {
+  display: none !important;
+  pointer-events: none !important;
+}
+
+html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-conversation-scroll] {
+  --dsh-composer-height: 0px !important;
+}
 `;
 
     function installEmbedStyles() {
@@ -180,10 +211,15 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="settings"] [data-shortc
 
     function syncEmbedModeAttribute(currentState) {
       if (typeof document === 'undefined') return;
-      document.documentElement.dataset.lobsterEmbedMode =
-        currentState && currentState.panelKind === PANEL_KIND_SETTINGS_SECTION
-          ? 'settings'
-          : 'main';
+      if (currentState && currentState.panelKind === PANEL_KIND_SETTINGS_SECTION) {
+        document.documentElement.dataset.lobsterEmbedMode = 'settings';
+        return;
+      }
+      if (currentState && currentState.panelKind === PANEL_KIND_SESSION_VIEW) {
+        document.documentElement.dataset.lobsterEmbedMode = 'session-view';
+        return;
+      }
+      document.documentElement.dataset.lobsterEmbedMode = 'main';
     }
 
     function normalizePanelKey(value) {
@@ -258,6 +294,65 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="settings"] [data-shortc
       return null;
     }
 
+    function resolveLiveConversationStore(ctx, sessionId) {
+      if (!sessionId || !ctx || !ctx.slots) return null;
+      const entries = readSlotEntries(ctx, 'conversation.session');
+      const storesMap = ctx.slots._stores;
+      for (const entry of entries) {
+        const handle = entry && entry.store;
+        if (!handle) continue;
+        try {
+          const record = storesMap && typeof storesMap.get === 'function'
+            ? storesMap.get(handle)
+            : null;
+          const liveInstance = record && record.instances && typeof record.instances.get === 'function'
+            ? record.instances.get(sessionId)
+            : null;
+          if (
+            liveInstance
+            && liveInstance.actions
+            && typeof liveInstance.actions.setView === 'function'
+          ) {
+            return liveInstance;
+          }
+        } catch {
+          // Try next registration if present.
+        }
+      }
+      return null;
+    }
+
+    function writeStoredSessionViewPreference(sessionId, viewId) {
+      if (!sessionId || !viewId || typeof window === 'undefined' || !window.localStorage) return;
+      const storageKey = `${CONVERSATION_STORE_KEY}.${sessionId}`;
+      try {
+        const raw = window.localStorage.getItem(storageKey);
+        const parsed = raw ? JSON.parse(raw) : null;
+        const base = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? parsed
+          : { draft: '', view: null, viewRequest: null };
+        if (base.view !== viewId) {
+          window.localStorage.setItem(storageKey, JSON.stringify({ ...base, view: viewId }));
+        }
+      } catch {
+        // Best-effort persistence alignment.
+      }
+    }
+
+    function hasRegisteredConversationView(ctx, viewId) {
+      if (!viewId) return false;
+      const entries = readSlotEntries(ctx, 'conversation.view');
+      return entries.some((entry) => entry && entry.options && entry.options.id === viewId);
+    }
+
+    function hasPendingEmbedTarget(currentState) {
+      if (!currentState) return false;
+      if (currentState.panelKind === PANEL_KIND_SESSION_VIEW) {
+        return Boolean(currentState.sessionId && currentState.view);
+      }
+      return Boolean(currentState.panel);
+    }
+
     exports.inject = ['slots', 'layout'];
 
     exports.apply = function apply(ctx) {
@@ -267,15 +362,24 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="settings"] [data-shortc
       if (!state) return;
 
       let readyTimer = null;
+      let sessionViewSyncTimer = null;
+      let sessionViewSyncAttempts = 0;
       let themeService = null;
       let localeService = null;
+      let uiWorkspaceService = null;
+      let uiConversationService = null;
+      let sessionsService = null;
+      let configFormsService = null;
       let guardedSettingsStore = null;
       let unsubscribeSettingsStore = null;
       let reopeningSettings = false;
+      let enablingDeveloperTools = false;
+      let openSessionRequestedForId = '';
+      let lastOpenSessionCallAt = 0;
 
       const removeStyles = installEmbedStyles();
       syncEmbedModeAttribute(state);
-      document.documentElement.dataset.lobsterEmbedReady = state.panel ? 'false' : 'true';
+      document.documentElement.dataset.lobsterEmbedReady = hasPendingEmbedTarget(state) ? 'false' : 'true';
 
       const syncThemeAndLocale = (currentState) => {
         if (!currentState) return;
@@ -378,9 +482,183 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="settings"] [data-shortc
         }
       };
 
+      const ensureDeveloperToolsEnabledForTrajectory = () => {
+        if (!configFormsService || !configFormsService.developerTools) return false;
+        const devTools = configFormsService.developerTools;
+        try {
+          const enabled = typeof devTools.enabled?.getSnapshot === 'function'
+            ? Boolean(devTools.enabled.getSnapshot())
+            : true;
+          if (enabled) return true;
+          // Wait for Host settings mirror to finish loading before attempting a write;
+          // DSH defaults developerTools.enabled to true once hydrated.
+          const uiSettingsSnap = typeof configFormsService.get === 'function'
+            ? configFormsService.get('ui-settings')?.getSnapshot?.()
+            : null;
+          if (uiSettingsSnap && uiSettingsSnap.status === 'loading') {
+            return false;
+          }
+          if (!enablingDeveloperTools && typeof devTools.setEnabled === 'function') {
+            enablingDeveloperTools = true;
+            Promise.resolve(devTools.setEnabled(true))
+              .catch(() => {
+                // Best-effort enablement so Trajectory is visible inside embedded view.
+              })
+              .finally(() => {
+                enablingDeveloperTools = false;
+                trySelectTargetPanel();
+              });
+          }
+          return false;
+        } catch {
+          return true;
+        }
+      };
+
+      const clearSessionViewSyncTimer = () => {
+        if (sessionViewSyncTimer !== null) {
+          window.clearTimeout(sessionViewSyncTimer);
+          sessionViewSyncTimer = null;
+        }
+        sessionViewSyncAttempts = 0;
+      };
+
+      const readMountedConversationState = () => {
+        if (typeof document === 'undefined') {
+          return { mountedSessionId: '', phase: '' };
+        }
+        const el = document.querySelector('[data-conversation-session]');
+        return {
+          mountedSessionId: el ? (el.getAttribute('data-conversation-session') || '') : '',
+          phase: el ? (el.getAttribute('data-content-phase') || '') : '',
+        };
+      };
+
+      const readControllerCurrentSessionId = () => {
+        try {
+          const snap = sessionsService && sessionsService.list && typeof sessionsService.list.getSnapshot === 'function'
+            ? sessionsService.list.getSnapshot()
+            : null;
+          return snap && typeof snap.current === 'string' ? snap.current : '';
+        } catch {
+          return '';
+        }
+      };
+
+      const scheduleSessionViewStoreSync = (targetSessionId, targetView) => {
+        if (sessionViewSyncTimer !== null) {
+          window.clearTimeout(sessionViewSyncTimer);
+          sessionViewSyncTimer = null;
+        }
+        if (sessionViewSyncAttempts >= 40) {
+          markReady();
+          return;
+        }
+        sessionViewSyncAttempts += 1;
+        sessionViewSyncTimer = window.setTimeout(() => {
+          sessionViewSyncTimer = null;
+          if (
+            !state
+            || state.panelKind !== PANEL_KIND_SESSION_VIEW
+            || state.sessionId !== targetSessionId
+            || state.view !== targetView
+          ) {
+            return;
+          }
+          trySelectSessionView();
+        }, 100);
+      };
+
+      const trySelectSessionView = () => {
+        if (!state || !state.sessionId || !state.view) return false;
+        closeSettingsShellIfOpen();
+
+        // Kick off developerTools check without blocking session navigation.
+        const devToolsReady = state.view !== 'trajectory' || ensureDeveloperToolsEnabledForTrajectory();
+        const viewRegistered = hasRegisteredConversationView(ctx, state.view);
+
+        if (!uiWorkspaceService || typeof uiWorkspaceService.openSession !== 'function') {
+          scheduleSessionViewStoreSync(state.sessionId, state.view);
+          return false;
+        }
+        try {
+          const activeId = ctx.layout.panelInfo?.getSnapshot?.()?.activePanelId ?? null;
+          if (activeId !== 'conversation') {
+            ctx.layout.selectPanel('conversation');
+          }
+          writeStoredSessionViewPreference(state.sessionId, state.view);
+
+          const { mountedSessionId, phase } = readMountedConversationState();
+          const now = Date.now();
+          const needInitialOpen = openSessionRequestedForId !== state.sessionId;
+          // Only re-open if startup restoration navigated to a DIFFERENT session (avoid aborting an in-flight open).
+          const driftedToAnotherSession =
+            Boolean(mountedSessionId)
+            && mountedSessionId !== state.sessionId
+            && now - lastOpenSessionCallAt >= 600;
+          if (mountedSessionId !== state.sessionId && (needInitialOpen || driftedToAnotherSession)) {
+            openSessionRequestedForId = state.sessionId;
+            lastOpenSessionCallAt = now;
+            uiWorkspaceService.openSession(state.sessionId);
+          }
+
+          if (uiConversationService && typeof uiConversationService.binding === 'function') {
+            try {
+              const binding = uiConversationService.binding(state.sessionId);
+              if (binding && typeof binding.activate === 'function') {
+                binding.activate(state.view);
+              }
+            } catch {
+              // Session binding may still be initializing; store/preference handles activation.
+            }
+          }
+
+          const liveStore = resolveLiveConversationStore(ctx, state.sessionId);
+          let viewAligned = false;
+          if (liveStore) {
+            const snap = typeof liveStore.getSnapshot === 'function'
+              ? liveStore.getSnapshot()
+              : null;
+            if (!snap || snap.view !== state.view) {
+              liveStore.actions.setView(state.view);
+            }
+            const nextSnap = typeof liveStore.getSnapshot === 'function'
+              ? liveStore.getSnapshot()
+              : null;
+            viewAligned = Boolean(nextSnap && nextSnap.view === state.view);
+          }
+
+          if (
+            mountedSessionId === state.sessionId
+            && devToolsReady
+            && viewRegistered
+            && viewAligned
+            && phase !== 'settling'
+          ) {
+            clearSessionViewSyncTimer();
+            markReady();
+            return true;
+          }
+
+          scheduleSessionViewStoreSync(state.sessionId, state.view);
+          return false;
+        } catch {
+          scheduleSessionViewStoreSync(state.sessionId, state.view);
+          return false;
+        }
+      };
+
       const trySelectTargetPanel = () => {
         syncEmbedModeAttribute(state);
-        if (!state || !state.panel) {
+        if (!state) {
+          closeSettingsShellIfOpen();
+          markReady();
+          return true;
+        }
+        if (state.panelKind === PANEL_KIND_SESSION_VIEW) {
+          return trySelectSessionView();
+        }
+        if (!state.panel) {
           closeSettingsShellIfOpen();
           markReady();
           return true;
@@ -413,7 +691,7 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="settings"] [data-shortc
         }
       };
 
-      // Optional service injections for theme and locale sync.
+      // Optional service injections for theme, locale, and session-view navigation.
       if (typeof ctx.inject === 'function') {
         ctx.inject(['theme'], (themeCtx) => {
           themeService = themeCtx.theme;
@@ -429,19 +707,80 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="settings"] [data-shortc
             localeService = null;
           };
         });
+        ctx.inject(['uiWorkspace'], (wsCtx) => {
+          uiWorkspaceService = wsCtx.uiWorkspace;
+          trySelectTargetPanel();
+          return () => {
+            uiWorkspaceService = null;
+          };
+        });
+        ctx.inject(['uiConversation'], (convCtx) => {
+          uiConversationService = convCtx.uiConversation;
+          trySelectTargetPanel();
+          return () => {
+            uiConversationService = null;
+          };
+        });
+        ctx.inject(['sessions'], (sessCtx) => {
+          sessionsService = sessCtx.sessions;
+          const unsubscribeSessionsList =
+            typeof sessionsService?.list?.subscribe === 'function'
+              ? sessionsService.list.subscribe(() => {
+                  if (state && state.panelKind === PANEL_KIND_SESSION_VIEW) {
+                    trySelectTargetPanel();
+                  }
+                })
+              : null;
+          trySelectTargetPanel();
+          return () => {
+            if (typeof unsubscribeSessionsList === 'function') {
+              unsubscribeSessionsList();
+            }
+            sessionsService = null;
+          };
+        });
+        ctx.inject(['configForms'], (cfgCtx) => {
+          configFormsService = cfgCtx.configForms;
+          const unsubscribeDevTools =
+            typeof configFormsService?.developerTools?.enabled?.subscribe === 'function'
+              ? configFormsService.developerTools.enabled.subscribe(() => {
+                  trySelectTargetPanel();
+                })
+              : null;
+          trySelectTargetPanel();
+          return () => {
+            if (typeof unsubscribeDevTools === 'function') {
+              unsubscribeDevTools();
+            }
+            configFormsService = null;
+          };
+        });
       }
 
       const handleHashChange = () => {
         const next = readEmbedState();
         if (!next) return;
         const targetChanged =
-          !state || next.panel !== state.panel || next.panelKind !== state.panelKind;
+          !state
+          || next.panel !== state.panel
+          || next.panelKind !== state.panelKind
+          || next.sessionId !== state.sessionId
+          || next.view !== state.view;
+        if (!state || next.sessionId !== state.sessionId) {
+          openSessionRequestedForId = '';
+          lastOpenSessionCallAt = 0;
+        }
+        const stayingInSessionView =
+          state
+          && state.panelKind === PANEL_KIND_SESSION_VIEW
+          && next.panelKind === PANEL_KIND_SESSION_VIEW;
+        clearSessionViewSyncTimer();
         state = next;
         syncEmbedModeAttribute(state);
         syncThemeAndLocale(state);
-        if (targetChanged && state.panel) {
+        if (targetChanged && hasPendingEmbedTarget(state)) {
           const alreadyMatched = trySelectTargetPanel();
-          if (!alreadyMatched) {
+          if (!alreadyMatched && !stayingInSessionView) {
             document.documentElement.dataset.lobsterEmbedReady = 'false';
             armReadyFallback();
           }
@@ -463,6 +802,12 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="settings"] [data-shortc
         const offSettingsSection = ctx.slots.subscribe('settings.section', () => {
           trySelectTargetPanel();
         });
+        const offConversationView = ctx.slots.subscribe('conversation.view', () => {
+          trySelectTargetPanel();
+        });
+        const offConversationSession = ctx.slots.subscribe('conversation.session', () => {
+          trySelectTargetPanel();
+        });
         window.addEventListener('hashchange', handleHashChange);
 
         if (!trySelectTargetPanel()) {
@@ -474,8 +819,11 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="settings"] [data-shortc
             window.clearTimeout(readyTimer);
             readyTimer = null;
           }
+          clearSessionViewSyncTimer();
           detachSettingsGuard();
           window.removeEventListener('hashchange', handleHashChange);
+          offConversationSession();
+          offConversationView();
           offSettingsSection();
           offSidebarSettings();
           offSidebar();

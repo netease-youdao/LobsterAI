@@ -1607,11 +1607,13 @@ interface IElectronAPI {
     ) => Promise<{ success: boolean; isFile?: boolean; isDirectory?: boolean; size?: number; mtimeMs?: number; error?: string }>;
     readTextFile: (
       filePath: string,
+      validateText?: boolean,
     ) => Promise<{
       success: boolean;
       content?: string;
       size?: number;
       readBytes?: number;
+      validUtf8Text?: boolean;
       truncated?: boolean;
       error?: string;
     }>;

@@ -12,6 +12,8 @@ interface GeneralSettingsSectionProps {
   onLanguageChange: (language: LanguageType) => void;
   artifactAutoPreviewEnabled: boolean;
   onToggleArtifactAutoPreview: () => void;
+  developerModeEnabled: boolean;
+  onToggleDeveloperMode: () => void;
   taskCompletionNotificationMode: TaskCompletionNotificationMode;
   onTaskCompletionNotificationModeChange: (mode: TaskCompletionNotificationMode) => void;
   attentionNotificationsEnabled: boolean;
@@ -35,6 +37,8 @@ const GeneralSettingsSection: React.FC<GeneralSettingsSectionProps> = ({
   onLanguageChange,
   artifactAutoPreviewEnabled,
   onToggleArtifactAutoPreview,
+  developerModeEnabled,
+  onToggleDeveloperMode,
   taskCompletionNotificationMode,
   onTaskCompletionNotificationModeChange,
   attentionNotificationsEnabled,
@@ -89,6 +93,15 @@ const GeneralSettingsSection: React.FC<GeneralSettingsSectionProps> = ({
             description={i18nService.t('artifactAutoPreviewEnabledDescription')}
             checked={artifactAutoPreviewEnabled}
             onToggle={onToggleArtifactAutoPreview}
+          />
+        </SettingsRow>
+
+        <SettingsRow>
+          <SettingsToggleRow
+            title={i18nService.t('developerModeEnabled')}
+            description={i18nService.t('developerModeEnabledDescription')}
+            checked={developerModeEnabled}
+            onToggle={onToggleDeveloperMode}
           />
         </SettingsRow>
       </SettingsGroup>

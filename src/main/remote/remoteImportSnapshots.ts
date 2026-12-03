@@ -35,19 +35,20 @@ export class RemoteImportSnapshots {
       throw new RemoteImportSnapshotError(error instanceof Error ? error.message : 'REMOTE_IMPORT_PART_UNAVAILABLE');
     }
   }
-  identity(localSessionId: string, owner: ImportSnapshotIdentity['owner'], deviceId: string, environment: string): ImportSnapshotIdentity {
+  identity(localSessionId: string, owner: ImportSnapshotIdentity['owner'], deviceId: string, environment: string, firstImport = false): ImportSnapshotIdentity {
     const row = this.store.sync(localSessionId);
+    const published = firstImport ? this.store.initialMobileProjection(localSessionId) : null;
     if (!row || !sameOwner(owner, this.store.owner(localSessionId)) || this.store.projectionPublishing(localSessionId)
-      || this.store.db.prepare('SELECT 1 FROM remote_dirty WHERE session_id=?').get(localSessionId)
-      || this.store.db.prepare(`SELECT 1 FROM remote_session_revisions r LEFT JOIN remote_projection_scan s ON s.session_id=r.session_id
-        WHERE r.session_id=? AND (s.revision IS NULL OR r.revision>s.revision)`).get(localSessionId)
+      || !published && (this.store.db.prepare('SELECT 1 FROM remote_dirty WHERE session_id=?').get(localSessionId)
+        || this.store.db.prepare(`SELECT 1 FROM remote_session_revisions r LEFT JOIN remote_projection_scan s ON s.session_id=r.session_id
+          WHERE r.session_id=? AND (s.revision IS NULL OR r.revision>s.revision)`).get(localSessionId))
       || row.device_id !== deviceId || row.sync_environment && row.sync_environment !== environment) throw new RemoteImportSnapshotError('REMOTE_IMPORT_CONTEXT_CHANGED');
     return { localSessionId, sessionId: row.session_id, owner: { ...owner }, deviceId, environment, sourceSeq: String(row.source_seq),
       snapshotEpoch: this.store.get<number>(`snapshotEpoch:${localSessionId}`) || 0,
-      revision: (this.store.db.prepare('SELECT revision FROM remote_session_revisions WHERE session_id=?').get(localSessionId) as { revision: number } | undefined)?.revision || 0 };
+      revision: published?.revision ?? this.store.projectionRevision(localSessionId), ...(published && { publishedPrefix: true }) };
   }
   matches(identity: ImportSnapshotIdentity): boolean {
-    try { return stableJson(identity) === stableJson(this.identity(identity.localSessionId, identity.owner, identity.deviceId, identity.environment)); }
+    try { return stableJson(identity) === stableJson(this.identity(identity.localSessionId, identity.owner, identity.deviceId, identity.environment, identity.publishedPrefix)); }
     catch { return false; }
   }
   async create(fileSet: string, identity: ImportSnapshotIdentity, current: () => boolean): Promise<ImportSnapshotPackage> {

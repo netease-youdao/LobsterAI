@@ -114,7 +114,7 @@ function isAllowedStaticFile(filePath: string): boolean {
   return ALLOWED_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
 
-function isBlockedStaticPath(rootDir: string, filePath: string): boolean {
+export function isBlockedStaticPath(rootDir: string, filePath: string): boolean {
   const relative = path.relative(rootDir, filePath);
   if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return true;
   const parts = relative.split(path.sep).filter(Boolean);

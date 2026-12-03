@@ -2,6 +2,7 @@ import path from 'path';
 
 export const RemoteWorkerFile = {
   FileSnapshot: 'remoteFileSnapshotWorker.cjs',
+  WorkbookPreview: 'remoteWorkbookPreviewWorker.js',
   Projection: 'remoteProjectionWorker.js',
   LiveProjection: 'remoteLiveProjectionWorker.js',
   Network: 'remoteNetworkWorker.js',

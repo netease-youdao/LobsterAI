@@ -8,6 +8,7 @@ import path from 'path';
 import { build } from 'vite';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Worker } from 'worker_threads';
+import * as XLSX from 'xlsx';
 
 import { remoteWorkerBuilds } from '../../../remote-workers.config';
 import { type RemoteDisplayHealthInput, RemoteDisplayHealthStatus } from './remoteDisplayHealth';
@@ -53,6 +54,20 @@ async function invoke(filename: typeof RemoteWorkerFile[keyof typeof RemoteWorke
 }
 
 describe('independent packaged remote workers', () => {
+  it('emits a standalone worker that writes a values-only workbook', async () => {
+    const source = path.join(root, 'workbook-original'), target = path.join(root, 'workbook-preview');
+    const workbook = XLSX.utils.book_new();
+    const sheet = XLSX.utils.aoa_to_sheet([[2]]);
+    sheet.A1.f = '1+1';
+    XLSX.utils.book_append_sheet(workbook, sheet, 'Report');
+    const bytes = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
+    fs.writeFileSync(source, bytes);
+    expect(await invoke(RemoteWorkerFile.WorkbookPreview, { source, target, sha256: createHash('sha256').update(bytes).digest('hex') })).toBe(true);
+    const preview = XLSX.read(fs.readFileSync(target), { type: 'buffer' });
+    expect(preview.Sheets.Report.A1).toMatchObject({ t: 'n', v: 2 });
+    expect(preview.Sheets.Report.A1.f).toBeUndefined();
+  });
+
   it('emits all unpacked files and keeps native SQLite external', () => {
     const config = require(path.resolve(__dirname, '../../../electron-builder.json'));
     const developmentWait = require(path.resolve(__dirname, '../../../package.json')).scripts['wait:electron:dev'].split(/\s+/u);
@@ -157,14 +172,15 @@ describe('independent packaged remote workers', () => {
       const metadata = await (await transport.fetch(base + '/capabilities')).json();
       expect(metadata.data.workerPid).not.toBe(process.pid);
       for (const [route, length, offset] of [
-        ['artifact-uploads', 133604, 0], ['artifact-uploads', 3 * 1024 * 1024 + 123, 17],
-        ['artifact-uploads', NetworkLimit.ArtifactPartBytes, 0], ['input-assets', NetworkLimit.InputPartBytes, 19],
+        ['artifact-uploads/upload-1', 133604, 0], ['artifact-uploads/upload-1', 3 * 1024 * 1024 + 123, 17],
+        ['artifact-uploads/upload-1', NetworkLimit.ArtifactPartBytes, 0], ['input-assets/upload-1', NetworkLimit.InputPartBytes, 19],
+        ['artifact-uploads/upload-1/preview-bundle', 74_002, 11], ['artifact-uploads/upload-1/compatible-preview', 67_281, 7],
       ] as const) {
         const original = new Uint8Array(length + offset + 23);
         for (let i = 0; i < original.length; i++) original[i] = i % 251;
         const bytes = original.subarray(offset, offset + length);
         const expected = createHash('sha256').update(bytes).digest('hex');
-        const response = await transport.queuedFetch(base + '/' + route + '/upload-1/parts/1', {
+        const response = await transport.queuedFetch(base + '/' + route + '/parts/1', {
           method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' },
           body: offset ? bytes : original.buffer.slice(0, length),
         });
@@ -176,7 +192,7 @@ describe('independent packaged remote workers', () => {
       const abort = new AbortController();
       const waiting = transport.queuedFetch(part + '?mode=hold', { method: 'PUT', body: new ArrayBuffer(4), signal: abort.signal });
       const cancelled = expect(waiting).rejects.toThrow('CANCELLED');
-      await vi.waitFor(async () => expect((await (await transport.fetch(base + '/capabilities')).json()).data.started).toBe(6));
+      await vi.waitFor(async () => expect((await (await transport.fetch(base + '/capabilities')).json()).data.started).toBe(8));
       abort.abort(); await cancelled;
       await vi.waitFor(async () => expect((await (await transport.fetch(base + '/capabilities')).json()).data.cancelled).toBe(1));
     } finally { transport.dispose(); }
@@ -290,6 +306,9 @@ describe('independent packaged remote workers', () => {
     const directory = path.join(root, 'cache', 'owner', 'scope');
     const file = await invoke(RemoteWorkerFile.FileSnapshot, undefined, { id: 1, kind: 'input', args: { directory, base64: Buffer.from('immutable').toString('base64') }, cancel: new SharedArrayBuffer(4) });
     expect(file.error).toBeUndefined(); expect(fs.readFileSync(file.value, 'utf8')).toBe('immutable');
+    const scan = await invoke(RemoteWorkerFile.FileSnapshot, undefined, { id: 3, kind: 'htmlReferences',
+      args: { name: 'report.html', snapshot: { path: file.value, sha256: createHash('sha256').update('immutable').digest('hex') } }, cancel: new SharedArrayBuffer(4) });
+    expect(scan.value).toMatchObject({ fileReferences: [], documentReferences: [] });
     const security = await invoke(RemoteWorkerFile.SecurityJournal, { directory: path.join(root, 'security') }, { id: 2, operation: 'read' });
     expect(security).toEqual({ id: 2, value: { current: null, previous: null } });
   });

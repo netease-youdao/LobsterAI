@@ -1310,8 +1310,8 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke('dialog:readFileAsDataUrl', filePath),
     statFile: (filePath: string) =>
       ipcRenderer.invoke(DialogIpc.StatFile, filePath),
-    readTextFile: (filePath: string) =>
-      ipcRenderer.invoke(DialogIpc.ReadTextFile, filePath),
+    readTextFile: (filePath: string, validateText?: boolean) =>
+      ipcRenderer.invoke(DialogIpc.ReadTextFile, filePath, undefined, validateText),
     saveFileCopy: (filePath: string) =>
       ipcRenderer.invoke(DialogIpc.SaveFileCopy, filePath),
     generateThumbnail: (request: import('../shared/library/thumbnail').LibraryThumbnailGenerateRequest) =>

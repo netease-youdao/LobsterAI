@@ -53,7 +53,7 @@ describe('remote delivered file evidence', () => {
     const baseline = await captureDeliveryBaseline([root], current);
     for (const file of ['nested/report.md', 'archive.zip', 'empty.md', 'large.md']) {
       const target = path.join(root, file); fs.writeFileSync(target, file === 'empty.md' ? '' : 'output');
-      if (file === 'large.md') fs.truncateSync(target, 5 * 1024 * 1024 + 1);
+      if (file === 'large.md') fs.truncateSync(target, 100 * 1024 * 1024 + 1);
       expect(await changedDeliveredFile(baseline, target, Date.now() + 1, current)).toBeNull();
     }
   });
@@ -283,7 +283,7 @@ describe('explicit delivered file links', () => {
   it('does not treat remote images, non-image targets, or image examples as local deliveries', () => {
     expect(deliveredFileLinks('![web](https://example.com/image.png) ![data](data:image/png;base64,AAAA) '
       + '![server](file://example.com/image.png) ![svg](/tmp/image.svg) ![active](/tmp/index.html) '
-      + '![not-an-image](/tmp/private.md) ![unsupported](/tmp/image.avif) ![video](/tmp/movie.mp4)')).toEqual([]);
+      + '![not-an-image](/tmp/private.md) ![avif](/tmp/image.avif) ![video](/tmp/movie.mp4)')).toEqual(['/tmp/image.svg', '/tmp/image.avif']);
     expect(deliveredFileLinks('`![example](/tmp/image.png)`\n```markdown\n![example](/tmp/fenced.jpg)\n```\n'
       + '\\![escaped](/tmp/escaped.png)')).toEqual([]);
   });

@@ -1,3 +1,4 @@
+import { CODE_EXTENSION_TO_LANGUAGE, isWorkspaceEnvFileName, KNOWN_BINARY_EXTENSIONS, KNOWN_TEXT_FILENAMES } from '../../shared/artifactPreview/textFormats';
 import { type Artifact, type ArtifactType, ArtifactTypeValue } from '../types/artifact';
 import { loadDetectedFileArtifact } from './artifactDetection';
 import {
@@ -30,124 +31,6 @@ const EXTRA_MARKDOWN_EXTENSIONS = new Set(['.markdown']);
 
 const EXTRA_TEXT_EXTENSIONS = new Set(['.srt', '.vtt']);
 
-const CODE_EXTENSION_TO_LANGUAGE: Record<string, string> = {
-  '.js': 'javascript',
-  '.mjs': 'javascript',
-  '.cjs': 'javascript',
-  '.jsx': 'jsx',
-  '.ts': 'typescript',
-  '.mts': 'typescript',
-  '.cts': 'typescript',
-  '.tsx': 'tsx',
-  '.py': 'python',
-  '.pyi': 'python',
-  '.pyw': 'python',
-  '.json': 'json',
-  '.jsonc': 'json',
-  '.json5': 'json',
-  '.css': 'css',
-  '.scss': 'scss',
-  '.sass': 'scss',
-  '.less': 'less',
-  '.xml': 'xml',
-  '.plist': 'xml',
-  '.xhtml': 'xml',
-  '.xsl': 'xml',
-  '.yaml': 'yaml',
-  '.yml': 'yaml',
-  '.toml': 'toml',
-  '.sh': 'shell',
-  '.bash': 'shell',
-  '.zsh': 'shell',
-  '.fish': 'shell',
-  '.ps1': 'powershell',
-  '.bat': 'batch',
-  '.cmd': 'batch',
-  '.go': 'go',
-  '.rs': 'rust',
-  '.java': 'java',
-  '.kt': 'kotlin',
-  '.kts': 'kotlin',
-  '.swift': 'swift',
-  '.c': 'c',
-  '.h': 'c',
-  '.cpp': 'cpp',
-  '.cc': 'cpp',
-  '.cxx': 'cpp',
-  '.hpp': 'cpp',
-  '.hh': 'cpp',
-  '.hxx': 'cpp',
-  '.cs': 'csharp',
-  '.m': 'objective-c',
-  '.mm': 'objective-c',
-  '.rb': 'ruby',
-  '.php': 'php',
-  '.lua': 'lua',
-  '.r': 'r',
-  '.scala': 'scala',
-  '.dart': 'dart',
-  '.sql': 'sql',
-  '.graphql': 'graphql',
-  '.gql': 'graphql',
-  '.proto': 'protobuf',
-  '.vue': 'vue',
-  '.svelte': 'svelte',
-  '.astro': 'html',
-  '.mdx': 'markdown',
-  '.tf': 'hcl',
-  '.tfvars': 'hcl',
-  '.hcl': 'hcl',
-  '.cmake': 'cmake',
-  '.gradle': 'groovy',
-  '.groovy': 'groovy',
-  '.tex': 'latex',
-  '.diff': 'diff',
-  '.patch': 'diff',
-  '.ini': 'ini',
-  '.cfg': 'ini',
-  '.conf': 'ini',
-  '.properties': 'properties',
-  '.env': 'shell',
-  '.lock': 'text',
-};
-
-const KNOWN_TEXT_FILENAMES: Record<string, { type: ArtifactType; language?: string }> = {
-  dockerfile: { type: ArtifactTypeValue.Code, language: 'dockerfile' },
-  makefile: { type: ArtifactTypeValue.Code, language: 'makefile' },
-  gnumakefile: { type: ArtifactTypeValue.Code, language: 'makefile' },
-  cmakelists: { type: ArtifactTypeValue.Code, language: 'cmake' },
-  gemfile: { type: ArtifactTypeValue.Code, language: 'ruby' },
-  podfile: { type: ArtifactTypeValue.Code, language: 'ruby' },
-  rakefile: { type: ArtifactTypeValue.Code, language: 'ruby' },
-  fastfile: { type: ArtifactTypeValue.Code, language: 'ruby' },
-  vagrantfile: { type: ArtifactTypeValue.Code, language: 'ruby' },
-  '.gitignore': { type: ArtifactTypeValue.Code, language: 'text' },
-  '.gitattributes': { type: ArtifactTypeValue.Code, language: 'text' },
-  '.dockerignore': { type: ArtifactTypeValue.Code, language: 'text' },
-  '.editorconfig': { type: ArtifactTypeValue.Code, language: 'ini' },
-  '.npmrc': { type: ArtifactTypeValue.Code, language: 'ini' },
-  '.nvmrc': { type: ArtifactTypeValue.Code, language: 'text' },
-  '.env': { type: ArtifactTypeValue.Code, language: 'shell' },
-  '.eslintrc': { type: ArtifactTypeValue.Code, language: 'json' },
-  '.prettierrc': { type: ArtifactTypeValue.Code, language: 'json' },
-  license: { type: ArtifactTypeValue.Text },
-  readme: { type: ArtifactTypeValue.Text },
-  changelog: { type: ArtifactTypeValue.Text },
-  procfile: { type: ArtifactTypeValue.Code, language: 'yaml' },
-};
-
-const KNOWN_BINARY_EXTENSIONS = new Set([
-  '.zip', '.tar', '.gz', '.tgz', '.bz2', '.xz', '.7z', '.rar',
-  '.dmg', '.pkg', '.exe', '.msi', '.appimage', '.deb', '.rpm',
-  '.dll', '.so', '.dylib', '.o', '.a', '.class', '.jar', '.pyc', '.pyo', '.wasm',
-  '.bin', '.dat', '.db', '.sqlite', '.sqlite3',
-  '.mp3', '.wav', '.flac', '.ogg', '.aac', '.m4a', '.wma',
-  '.avi', '.mkv', '.wmv', '.flv',
-  '.ttf', '.otf', '.woff', '.woff2', '.eot',
-  '.doc', '.ppt', '.key', '.pages', '.numbers',
-  '.psd', '.ai', '.sketch', '.fig', '.blend',
-]);
-
 function getPathBaseName(filePath: string): string {
   const normalized = filePath.replace(/[\\/]+$/, '');
   const lastSeparator = Math.max(normalized.lastIndexOf('/'), normalized.lastIndexOf('\\'));
@@ -172,10 +55,10 @@ export function inferWorkspaceFileArtifactKind(
   fileName: string,
 ): { type: ArtifactType; language?: string } | 'binary' | 'probe' {
   const lowerName = fileName.toLowerCase();
-  if (KNOWN_TEXT_FILENAMES[lowerName]) {
+  if (Object.prototype.hasOwnProperty.call(KNOWN_TEXT_FILENAMES, lowerName)) {
     return KNOWN_TEXT_FILENAMES[lowerName];
   }
-  if (lowerName.startsWith('.env.')) {
+  if (isWorkspaceEnvFileName(lowerName)) {
     return { type: ArtifactTypeValue.Code, language: 'shell' };
   }
 

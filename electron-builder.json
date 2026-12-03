@@ -179,6 +179,10 @@
     },
     "extraResources": [
       {
+        "from": "scripts/support/remote-identity/after-profile-removal.sh",
+        "to": "support/after-profile-removal.sh"
+      },
+      {
         "from": "SKILLs",
         "to": "SKILLs",
         "filter": [
@@ -306,6 +310,7 @@
   "includeSubNodeModules": true,
   "asarUnpack": [
     "dist-electron/remoteFileSnapshotWorker.cjs",
+    "dist-electron/remoteWorkbookPreviewWorker.js",
     "dist-electron/remoteProjectionWorker.js",
     "dist-electron/remoteLiveProjectionWorker.js",
     "dist-electron/remoteNetworkWorker.js",
