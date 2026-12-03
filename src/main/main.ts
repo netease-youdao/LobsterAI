@@ -2339,6 +2339,7 @@ let mcpRuntime: McpRuntime | null = null;
 const officeEditing = new OfficeEditing(MAIN_OFFICE_FORMATS);
 let skinRuntimeController: SkinRuntimeController | null = null;
 let imGatewayManager: IMGatewayManager | null = null;
+let imInboundHandler: DshImInboundHandler | undefined;
 let storeInitPromise: Promise<SqliteStore> | null = null;
 let cachedSubscriptionStatus: string = AuthSubscriptionStatus.Free;
 let cachedMediaGenerationEntitled = false;
@@ -2450,6 +2451,7 @@ const getDshBootstrap = (): DshBootstrap => {
     const userDataDir = app.getPath('userData');
     const storeInstance = getCoworkStore();
     dshBootstrap = new DshBootstrap({
+      resolvePopoScheduleGroup: (sessionId, group) => imInboundHandler?.resolvePopoScheduleGroup(sessionId, group),
       toolProviders: [
         createDshRemoteAgentSettingsProvider(),
         createDshBrowserCredentialProvider({
@@ -4142,6 +4144,7 @@ const getIMGatewayManager = () => {
       persistInboundImage: (sessionId, attachment) =>
         getCoworkImageOriginals().persistInboundImage(sessionId, attachment),
     });
+    imInboundHandler = dshImInboundHandler;
 
     let channelStatusBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
     getDshBootstrap().hostManager.setChannelEventHandler(async (payload) => {

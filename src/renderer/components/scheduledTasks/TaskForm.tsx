@@ -4,6 +4,7 @@ import {
   BellSlashIcon,
   CheckIcon,
 } from '@heroicons/react/24/outline';
+import { isPopoGroupDelivery, isPopoMentionUid } from '@shared/im/popoMentions';
 import { isWeixinChannel } from '@shared/im/weixin';
 import { PlatformRegistry } from '@shared/platform';
 import React, { useEffect, useRef, useState } from 'react';
@@ -98,6 +99,7 @@ interface FormState {
   payloadText: string;
   notifyChannel: string;
   notifyTo: string;
+  popoMentions: string;
   cronExpr: string;
   cronTz: string;
   cronMode: 'builder' | 'raw';
@@ -128,6 +130,7 @@ const DEFAULT_FORM_STATE: FormState = {
   payloadText: '',
   notifyChannel: 'none',
   notifyTo: '',
+  popoMentions: '',
   cronExpr: '',
   cronTz: '',
   cronMode: 'builder',
@@ -203,6 +206,7 @@ export function createScheduledTaskFormState(
     payloadText: task.payload.kind === PayloadKind.SystemEvent ? task.payload.text : task.payload.message,
     notifyChannel: task.delivery.channel || 'none',
     notifyTo: task.delivery.to || '',
+    popoMentions: task.delivery.popoAtUids?.join(', ') || '',
     cronExpr: rawCronExpr,
     cronTz: planInfo.cronTz ?? (task.schedule.kind === ScheduleKind.Cron ? (task.schedule.tz ?? '') : ''),
     cronMode: 'builder',
@@ -354,6 +358,8 @@ const TaskForm: React.FC<TaskFormProps> = ({
   const isAdvanced = form.planType === 'advanced';
   const isCron = form.planType === 'cron';
   const showConversationSelector = isIMChannel(form.notifyChannel);
+  const showPopoMentions = isPopoGroupDelivery(form.notifyChannel, form.notifyTo);
+  const popoAtUids = showPopoMentions ? [...new Set(form.popoMentions.trim().split(/[\s,，]+/).filter(Boolean))] : [];
   const isSystemEventTask = task?.payload.kind === PayloadKind.SystemEvent;
 
   useEffect(() => {
@@ -594,6 +600,7 @@ const TaskForm: React.FC<TaskFormProps> = ({
     if (isIMChannel(form.notifyChannel) && !form.notifyTo.trim()) {
       nextErrors.notifyTo = i18nService.t('scheduledTasksFormValidationNotifyTargetMissing');
     }
+    if (!popoAtUids.every(isPopoMentionUid)) nextErrors.popoMentions = i18nService.t('scheduledTasksPopoMentionInvalid');
 
     setErrors(nextErrors);
     return nextErrors;
@@ -649,6 +656,7 @@ const TaskForm: React.FC<TaskFormProps> = ({
                 channel: form.notifyChannel,
                 ...(form.notifyTo ? { to: form.notifyTo } : {}),
                 ...(form.notifyAccountId ? { accountId: form.notifyAccountId } : {}),
+                ...(popoAtUids.length ? { popoAtUids } : {}),
               },
       };
 
@@ -1352,6 +1360,7 @@ const TaskForm: React.FC<TaskFormProps> = ({
                           updateForm({
                             notifyChannel: channel.value,
                             notifyTo: '',
+                            popoMentions: '',
                             notifyAccountId: channel.accountId,
                           });
                           setChannelDropdownOpen(false);
@@ -1439,7 +1448,7 @@ const TaskForm: React.FC<TaskFormProps> = ({
                             }`}
                             title={conv.conversationId}
                             onClick={() => {
-                              updateForm({ notifyTo: conv.conversationId });
+                              updateForm({ notifyTo: conv.conversationId, ...(!isActive ? { popoMentions: '' } : {}) });
                               setConvDropdownOpen(false);
                               setErrors(current => {
                                 if (!current.notifyTo) return current;
@@ -1477,6 +1486,18 @@ const TaskForm: React.FC<TaskFormProps> = ({
               <p className="mt-1.5 text-xs text-amber-600 dark:text-amber-400">
                 {i18nService.t('scheduledTasksFormNotifyWeixinLimitHint')}
               </p>
+            )}
+            {showPopoMentions && (
+              <label className="mt-3 block text-sm text-foreground">
+                {i18nService.t('scheduledTasksPopoMentionLabel')}
+                <input
+                  className={`${inputClass} mt-1 w-full`}
+                  value={form.popoMentions}
+                  onChange={event => updateForm({ popoMentions: event.target.value })}
+                  placeholder={i18nService.t('scheduledTasksPopoMentionPlaceholder')}
+                />
+                {errors.popoMentions && <span className={errorClass}>{errors.popoMentions}</span>}
+              </label>
             )}
           </div>
         ) : (

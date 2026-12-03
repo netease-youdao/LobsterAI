@@ -1,3 +1,5 @@
+import { pathToFileURL } from 'node:url';
+
 import { EventEmitter } from 'events';
 import { describe, expect, test, vi } from 'vitest';
 
@@ -181,7 +183,7 @@ describe('DshImInboundHandler', () => {
     });
     await handler.enqueue({ ...event, text: '就是你表格里的第一个文件' });
     expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({
-      chatId: 'owner', workspaceRoot: '/tmp/workspace', text: 'MEDIA:file:///tmp/workspace/example.txt',
+      chatId: 'owner', workspaceRoot: '/tmp/workspace', text: `MEDIA:${pathToFileURL('/tmp/workspace/example.txt').href}`,
     }));
   });
 
@@ -260,7 +262,8 @@ describe('DshImInboundHandler', () => {
     await answer(task, 'first answer');
     await Promise.all([first, second, third]);
     expect(runtime.stopSession).not.toHaveBeenCalled();
-    const options = platform === RetainedImPlatform.Feishu ? [{ imSessionTitle: '[飞书] group:room' }] : [];
+    const options = platform === RetainedImPlatform.Feishu ? [{ imSessionTitle: '[飞书] group:room' }]
+      : platform === RetainedImPlatform.Popo ? [{ imDeliveryInstruction: expect.stringContaining('popoGroup="current"') }] : [];
     expect(runtime.continueSession.mock.calls).toEqual([
       [task, '[alice] second', ...options], [task, '[alice] third', ...options],
     ]);
@@ -288,11 +291,15 @@ describe('DshImInboundHandler', () => {
     expect(runtime.stopSession).not.toHaveBeenCalled();
     const [session] = sessions.values();
     expect(session.title).toBe('[POPO] group:8054099');
+    expect(handler.resolvePopoScheduleGroup(session.id, 'current')).toMatchObject({ accountId: 'bot', to: '8054099' });
+    expect(handler.resolvePopoScheduleGroup(session.id, '8072584')).toBeUndefined();
     expect(runtime.startSession).toHaveBeenCalledWith(session.id, '[alice] first', expect.anything());
     runtime.continueSession.mockImplementation(async () => { runtime.emit('complete', session.id); });
     runtime.emit('complete', session.id);
     await Promise.all([first, second, third]);
-    expect(runtime.continueSession.mock.calls).toEqual([[session.id, '[bob] second'], [session.id, '[carol] third']]);
+    const instruction = { imDeliveryInstruction: expect.stringContaining('lobster_schedule') };
+    expect(runtime.continueSession.mock.calls).toEqual([[session.id, '[bob] second', instruction], [session.id, '[carol] third', instruction]]);
+    expect(handler.resolvePopoScheduleGroup(session.id, 'current')).toBeUndefined();
 
     runtime.startSession.mockImplementation(async (id: string) => { runtime.emit('complete', id); });
     await handler.enqueue({ ...group, senderId: 'bob', chatId: '8072584' });

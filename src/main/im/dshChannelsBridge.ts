@@ -222,7 +222,7 @@ export class DshChannelsBridge {
         console.log(`[DshChannelsBridge] File send acknowledged platform=${resolvedPlatform} bytes=${Buffer.byteLength(file.dataBase64, 'base64')}`);
         return receipt;
       });
-      if (reply.receipt && !reply.text) {
+      if (reply.receipt && !reply.text && !params.replyContext?.popoAtUids) {
         await finishText?.(t('imReplyFilesSent'));
         return reply.receipt;
       }

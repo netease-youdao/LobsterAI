@@ -20,6 +20,28 @@ const group = { eventType: 'IM_CHAT_TO_ROBOT_AT_MSG', eventData: { from: 'alice'
 afterEach(() => vi.unstubAllGlobals());
 
 describe('DSH POPO', () => {
+  test('sends each scheduled mention once without splitting account addresses or Unicode text', async () => {
+    const { PopoChannelDriver } = await import(driverPath);
+    const driver = new PopoChannelDriver({ platform: 'popo', instanceId: 'bot', config: account });
+    const request = vi.fn().mockResolvedValue({ msgId: 'native-receipt' });
+    driver.api = { request };
+    const replyContext = { isGroup: true, popoAtUids: ['first@example.com', '123', 'first@example.com'] };
+    await driver.sendMessage({ chatId: 'group:42', text: '值🌞班提醒', replyContext });
+    const messages = request.mock.calls.map(([, body]) => body.message);
+    expect(messages).toEqual([
+      { content: '@first@example.com', atUids: ['first@example.com'] },
+      { content: '@123', atUids: ['123'] },
+      { content: '值🌞班' }, { content: '提醒' },
+    ]);
+    expect(request.mock.calls.every(([url, body]) => url === '/im/send-msg' && body.receiver === '42')).toBe(true);
+  });
+
+  test('retains the other native mention when POPO concatenates the addressed accounts', async () => {
+    const { popoMessage } = await import(protocolPath);
+    const self = 'bot@app.robot.popo.com', other = 'member@example.com';
+    const event = { ...group, eventData: { ...group.eventData, notify: `@${self}@${other} 定时提醒 TA`, robotIds: ['123'], atList: [self, other] } };
+    expect(popoMessage(event, self)).toMatchObject({ text: `@${other} 定时提醒 TA`, mentionUids: [other] });
+  });
   test('subscribes after STOMP CONNECTED, decrypts and deduplicates messages, and sends to the original peer', async () => {
     const { PopoChannelDriver } = await import(driverPath);
     const { stompFrame } = await import(protocolPath);
