@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { expect, test, vi } from 'vitest';
 
 const plugin = pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/remote-turn.mjs')).href;
-const { inspectRemoteTurn, remoteTurnOperation } = await import(plugin);
+const { inspectRemoteTurn, remoteTurnOperation, repairInterruptedRemoteTurn } = await import(plugin);
 const input = (id: string) => ({ id, source: { kind: 'user', rpcId: id } });
 const row = (seq: number, type: string, data: object) => ({ seq, type, data });
 const inbox = (seq: number, inserted: object[], removedCount = 0) =>
@@ -472,4 +472,33 @@ test('settles a completed parent turn when all pending children have durably end
   };
   expect(await remoteTurnOperation(openCtx, { sessionId: 'parent', requestId: 'a' }, false))
     .toMatchObject({ status: 'running', hasActiveRun: true });
+});
+
+test('crash repair closes an abandoned turn that received a verified approval policy notice', async () => {
+  const policy = (seq: number, value: string) => row(seq, 'approval/policy', { policy: value });
+  const notice = { id: 'policy-notice', role: 'user', source: { kind: 'user-approval' },
+    content: [{ type: 'text', text: 'The user changed the approval policy from "ask the user for approval" to "never ask the user for approval".' }] };
+  const step = (seq: number, inserted: object[], removedCount = 0) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted });
+  const journal = [policy(0, 'ask'), policy(1, 'never'), step(2, [notice]), inbox(3, [input('req')]),
+    start(4, 1), step(5, [], 1), inbox(6, [], 1), row(7, 'user/message', notice),
+    row(8, 'user/message', input('req')), row(9, 'tool/call', { name: 'pwsh', callId: 'c1' })];
+  const persistence = {
+    open: async (_id: string, mode: string) => ({
+      inheritedEventCount: 0,
+      read: async () => ({ events: [...journal] }),
+      append: async (rows: object[]) => { if (mode === 'write') journal.push(...rows); },
+      flush: async () => undefined,
+      close: async () => undefined,
+    }),
+  };
+  const ctx = { get: (name: string) => name === 'sessionPersistence' ? persistence : undefined };
+  const cold = await remoteTurnOperation(ctx, { sessionId: 'native', requestId: 'req' }, false);
+  expect(cold).toMatchObject({ status: 'unknown', mayRepairInterruptedTurn: true, canCancel: false });
+  expect(cold).not.toHaveProperty('_mayRepair');
+
+  const closers = (rows: unknown[]) => [row(rows.length, 'turn/end', { turn: 1, reason: { kind: 'interrupted' } })];
+  expect(await repairInterruptedRemoteTurn(ctx, { sessionId: 'native', requestId: 'req' }, closers)).toBe(true);
+  expect(await remoteTurnOperation(ctx, { sessionId: 'native', requestId: 'req' }, false))
+    .toMatchObject({ status: 'interrupted', hasActiveRun: false });
 });

@@ -488,3 +488,18 @@ it('releases a retired legacy local inputFence on DSH when no run is pending, wh
   await expect(f.service.reconcileSession('task')).resolves.toBe(false);
   expect(f.remote.get('inputFence:task')).not.toBeNull();
 });
+
+it('releases retired legacy local inputFence entries automatically during startup recovery', async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  Object.assign(f.runtime, { queryModelOperation: vi.fn(async () => false) });
+  f.runtime.querySessionRecovery.mockResolvedValue(null);
+  f.remote.put('inputFence:task', { operationId: 'legacy-startup', phase: 'model_applying', gatewayBootId: 'old-openclaw-uuid', gatewayProcessPid: 9999 });
+
+  f.service.recovery.gatewayReady();
+  await vi.advanceTimersByTimeAsync(0);
+
+  expect(f.remote.get('inputFence:task')).toBeNull();
+  expect(f.remote.get('inputOperation:legacy-startup')).toMatchObject({ phase: 'reconciled' });
+  expect(f.onRecovered).toHaveBeenCalledWith('task');
+});

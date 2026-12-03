@@ -29,7 +29,7 @@ import { RemoteInputError, type RemoteModelCatalog } from './remoteModelCatalog'
 import { remotePublicationAllowed,RemotePublicationKind } from './remotePublicationOrigins';
 import { RemoteQuestionError } from './remoteQuestionService';
 import { RemoteRunRecovery } from './remoteRunRecovery';
-import { remoteDiagnosticLog } from './remoteSyncLog';
+import { remoteDiagnosticLog, remoteLogMessage } from './remoteSyncLog';
 import { captureRemoteTelemetry } from './remoteTelemetry';
 
 interface ExecutionContext { owner: RemoteOwner | null; preparedSessionId?: string; runId?: string; commandId?: string; commandType?: string; stillPermitted?: () => boolean; assertAgentBinding?: () => void; verifyFilesBeforeDispatch?: () => Promise<void> }
@@ -280,7 +280,19 @@ export class SessionCommandService {
         try { this.ownershipOptions.onRecovered?.(sessionId); } catch { /* UI notification cannot undo confirmed local state. */ }
       }
       const current = this.store.remote.run(sessionId);
-      return !this.store.remote.get(`inputFence:${sessionId}`) && (!current || terminal.has(current.status));
+      const settled = !this.store.remote.get(`inputFence:${sessionId}`) && (!current || terminal.has(current.status));
+      if (!settled) {
+        remoteLogMessage('debug', '[SessionCommand] Recovery snapshot remained unsettled', {
+          sessionId,
+          runId: current?.runId ?? null,
+          runStatus: current?.status ?? null,
+          snapshotStatus: snapshot.status,
+          snapshotHasActiveRun: snapshot.hasActiveRun ?? null,
+          gatewayRunIdMatched: Boolean(gatewayRunId && snapshot.runId === gatewayRunId),
+          hasInputFence: Boolean(this.store.remote.get(`inputFence:${sessionId}`)),
+        });
+      }
+      return settled;
     } finally {
       if (timeout) clearTimeout(timeout);
       if (this.configurationLane.get(sessionId) === lane) this.configurationLane.delete(sessionId);

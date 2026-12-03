@@ -130,6 +130,7 @@ export class RemoteRunRecovery {
   private async recover(): Promise<boolean> {
     await this.store.remote.waitRunRecovery();
     const generation = this.options.generation();
+    const visited = new Set<string>();
     let after: string | undefined, pending = false;
     do {
       if (this.stopped || !this.options.canRecover() || generation !== this.options.generation()) break;
@@ -147,17 +148,42 @@ export class RemoteRunRecovery {
         }
         const intent = this.intent(id);
         if (run.status !== RemoteRunStatus.Reconciling && !intent) continue;
+        visited.add(id);
         try {
           remoteLogMessage('debug', '[RemoteRunRecovery] Recovering run after Gateway readiness', {
             sessionId: id, runId: run.runId, stopRequested: !!intent,
           });
           await this.options.reconcile(id);
           if (this.stopped || !this.options.canRecover() || generation !== this.options.generation()) return pending;
-          if (this.intent(id)) await this.confirmStop(id, 5000);
+          const afterReconcile = this.store.remote.run(id);
+          if (afterReconcile && terminal.has(afterReconcile.status)) {
+            if (this.store.remote.get<StopIntent>(stopKey(id))?.runId === afterReconcile.runId) this.store.remote.remove(stopKey(id));
+          } else if (this.intent(id)) {
+            await this.confirmStop(id, 5000);
+          }
           pending ||= this.store.remote.run(id)?.status === RemoteRunStatus.Reconciling || !!this.intent(id);
         } catch { pending = true; }
       }
       // Large terminal histories must not monopolize the Electron main thread.
+      if (after) await new Promise<void>(resolve => setImmediate(resolve));
+    } while (after);
+    after = undefined;
+    do {
+      if (this.stopped || !this.options.canRecover() || generation !== this.options.generation()) break;
+      const page = this.store.remote.scanEntries<Record<string, unknown>>('inputFence:', { after, limit: 32 });
+      after = page.nextCursor || undefined;
+      for (const row of page.rows) {
+        if (row.state !== 'valid') continue;
+        if (this.stopped || !this.options.canRecover() || generation !== this.options.generation()) return pending;
+        const id = row.key.slice('inputFence:'.length);
+        if (visited.has(id) || !sameActor(this.store.remote.owner(id), this.options.owner())) continue;
+        try {
+          remoteLogMessage('debug', '[RemoteRunRecovery] Recovering input fence after Gateway readiness', { sessionId: id });
+          await this.options.reconcile(id);
+          if (this.stopped || !this.options.canRecover() || generation !== this.options.generation()) return pending;
+          pending ||= Boolean(this.store.remote.get(`inputFence:${id}`));
+        } catch { pending = true; }
+      }
       if (after) await new Promise<void>(resolve => setImmediate(resolve));
     } while (after);
     return pending;
