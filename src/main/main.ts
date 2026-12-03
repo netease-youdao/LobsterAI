@@ -180,6 +180,7 @@ import {
   EnterpriseQuotaMessageMetadataKey,
 } from '../shared/enterpriseAccount/constants';
 import { resolveEnterpriseQuotaError } from '../shared/enterpriseAccount/quotaError';
+import { ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC } from '../shared/featureFlags';
 import {
   HtmlShareAccessMode,
   type HtmlShareAccessMode as HtmlShareAccessModeValue,
@@ -6089,7 +6090,7 @@ if (!gotTheLock) {
   const mobileAccountFence = new MobileRemoteAccountFence(remoteAccountTransition);
   let disposeRemoteSecurity: (() => void) | undefined;
   const isCloudSyncEnabledForOwner = (owner: RemoteOwner | null): boolean => {
-    if (!owner) return false;
+    if (!ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC || !owner) return false;
     try {
       if (remoteBridge) {
         const bridgeState = remoteBridge.state();
@@ -6114,7 +6115,7 @@ if (!gotTheLock) {
   const refreshRemoteIntent = (): boolean => {
     const owner = getCurrentRemoteOwner();
     remoteInitializationIntent = { key: remoteIntentKey(), enabled: false, remoteControlEnabled: false, revoke: false };
-    if (unsavedRemoteDisableKey === remoteIntentKey()) return false;
+    if (!ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC || unsavedRemoteDisableKey === remoteIntentKey()) return false;
     try {
       remoteInitializationIntent.revoke = !!readRemoteDisableIntent(getCoworkStore().remote, owner, getServerApiBaseUrl());
       if (!remoteInitializationIntent.revoke) {
@@ -6165,7 +6166,7 @@ if (!gotTheLock) {
   });
   const initializeRemoteBridge = (manual = false): RemoteBridge => {
     // Early IPC must not start transport or consume the local recovery retry budget.
-    if (!remoteStartupReady || !accountRuntimeReady || !getCurrentRemoteOwner()) throw new RemoteInitializationError(RemoteInitializationFailure.DependencyUnavailable);
+    if (!ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC || !remoteStartupReady || !accountRuntimeReady || !getCurrentRemoteOwner()) throw new RemoteInitializationError(RemoteInitializationFailure.DependencyUnavailable);
     remoteInitialization.ensure(manual);
     return remoteBridge!;
   };
@@ -6440,7 +6441,7 @@ if (!gotTheLock) {
     }
   };
 
-  const initializeRemoteControl = (): void => {
+  const initializeRemoteBackgroundServices = (): void => {
     remotePerformance.start();
     try {
       remoteTelemetryRuntime = initializeRemoteTelemetry({
@@ -6462,6 +6463,10 @@ if (!gotTheLock) {
         enabled: () => remoteStartupReady && Boolean(remoteBridge) && !getCoworkStore().remote.needsSecurityRecovery() });
       remoteLocalGc.start();
     } catch { console.warn('[RemoteGc] Background cache maintenance unavailable'); }
+  };
+
+  const initializeRemoteControl = (): void => {
+    if (ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC) initializeRemoteBackgroundServices();
     try {
       remoteDisplayKeepAwake = getStore().get<boolean>(PREVENT_SLEEP_STORE_KEY);
       getStore().onDidChange<boolean>(PREVENT_SLEEP_STORE_KEY, value => { remoteDisplayKeepAwake = value; });
@@ -16096,6 +16101,7 @@ if (!gotTheLock) {
     const developmentLoadRecovery: DevelopmentMainWindowLoadRecovery | null = isDev
       ? createDevelopmentMainWindowLoadRecovery({
           isTargetAvailable: () => !isQuitting && !createdMainWindow.isDestroyed(),
+          isWaitingForResponse: () => createdMainWindow.webContents.isWaitingForResponse(),
           loadDevelopmentUrl: () => createdMainWindow.loadURL(DEV_SERVER_URL),
           loadErrorPage: () => createdMainWindow.loadFile(
             path.join(__dirname, '../resources/error.html'),

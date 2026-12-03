@@ -24,7 +24,6 @@ describe('settings tab normalization', () => {
       SettingsTabId.Shortcuts,
       SettingsTabId.Model,
       SettingsTabId.CoworkMemory,
-      SettingsTabId.RemoteDevices,
       SettingsTabId.BrowserWebAccess,
       SettingsTabId.Im,
       SettingsTabId.Email,
@@ -40,6 +39,7 @@ describe('settings tab normalization', () => {
   });
 
   test('normalizeSettingsTab redirects undefined and retired tabs to general', () => {
+    expect(normalizeSettingsTab(SettingsTabId.RemoteDevices)).toBe(SettingsTabId.General);
     expect(normalizeSettingsTab(undefined)).toBe(SettingsTabId.General);
     expect(normalizeSettingsTab(SettingsTabId.CoworkAgentEngine)).toBe(SettingsTabId.General);
     expect(normalizeSettingsTab(SettingsTabId.CoworkDreaming)).toBe(SettingsTabId.General);
@@ -67,7 +67,6 @@ describe('settings sidebar tab order', () => {
       SettingsTabId.Appearance,
       SettingsTabId.DesktopCompanion,
       SettingsTabId.Model,
-      SettingsTabId.RemoteDevices,
       SettingsTabId.BrowserWebAccess,
       SettingsTabId.CoworkMemory,
       SettingsTabId.Email,

@@ -82,6 +82,20 @@ describe('sidebar banner schedule', () => {
     expect(isHtmlSidebarBanner(schedule.banners[1])).toBe(false);
   });
 
+  test('hides remote connection promotions from active banners, including cached ones', () => {
+    const schedule = createCachedBannerSchedule({
+      serverTime: SERVER_TIME,
+      nextRefreshAt: null,
+      clientVersion: CLIENT_VERSION,
+      banners: [
+        { ...banner(), linkUrl: 'lobsterai://settings/remoteControl' },
+        { ...banner(), id: 43, linkUrl: 'lobsterai://settings/remoteDevices' },
+        { ...banner(), id: 44, linkUrl: 'lobsterai://settings/dataPrivacy' },
+      ],
+    }, 1000)!;
+    expect(getActiveCachedBanners(schedule, 1000).map(item => item.id)).toEqual([44]);
+  });
+
   test('only reuses a cached schedule fetched for the same account', async () => {
     const schedule = createCachedBannerSchedule({
       serverTime: SERVER_TIME,

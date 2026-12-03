@@ -7,12 +7,15 @@ import vm from 'vm';
 
 import { AuthRefreshFailureKind, AuthSessionStatus } from '../../shared/auth/constants';
 import { formatLlmTraceparent } from '../../shared/cowork/llmTurnUsage';
+import { ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC } from '../../shared/featureFlags';
+import { RemoteInitializationFailure } from '../../shared/remote/constants';
 import { AuthSessionRequestError } from '../libs/authSessionManager';
 import {
   clearLlmUsageContexts, configureLlmUsageContextResolver, getLlmUsageContext,
   getLlmUsageHeaders, LlmUsageHeader, registerLlmUsageContext,
 } from '../libs/llmUsageContext';
 import { clearNativeRunTurnUsage, recordNativeRunLlmTrace } from '../libs/nativeRunTurnUsage';
+import { RemoteInitializationError } from './remoteInitialization';
 import { remoteNetworkBinaryDownload } from './remoteNetworkProtocol';
 import { currentRemoteExecution, SessionCommandService } from './sessionCommandService';
 
@@ -70,6 +73,29 @@ it.each([false, true])('does not recover or register inaccessible turn usage (pe
     clearLlmUsageContexts();
     clearNativeRunTurnUsage();
   }
+});
+
+it('keeps saved opt-ins and manual bridge requests inactive in the disabled release', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'main.ts'), 'utf8');
+  const owner = { userId: '42', scopeKey: 'personal' };
+  const readPreference = vi.fn(() => ({ cloudSyncEnabled: true, remoteControlEnabled: true }));
+  const ensure = vi.fn();
+  const sandbox = {
+    ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC, RemoteInitializationError, RemoteInitializationFailure,
+    remoteStartupReady: true, accountRuntimeReady: true, remoteBridge: null, remoteInitializationIntent: null,
+    remoteIntentKey: () => 'account', unsavedRemoteDisableKey: null, getCurrentRemoteOwner: () => owner,
+    readCloudSyncStartupPreference: readPreference, remoteInitialization: { ensure }, owner,
+  };
+  const functions = source.slice(source.indexOf('  const isCloudSyncEnabledForOwner ='), source.indexOf('  const initializeRemoteBridgeOnce ='))
+    + source.slice(source.indexOf('  const initializeRemoteBridge ='), source.indexOf('  const startRemoteForCurrentAccount ='));
+  const result = vm.runInNewContext(transformSync(functions + `
+    ({ syncEnabled: isCloudSyncEnabledForOwner(owner), start: refreshRemoteIntent(),
+       intent: remoteInitializationIntent, connect: () => initializeRemoteBridge(true) });
+  `, { loader: 'ts' }).code, sandbox);
+  expect(result).toMatchObject({ syncEnabled: false, start: false, intent: { enabled: false, remoteControlEnabled: false } });
+  expect(result.connect).toThrow(RemoteInitializationError);
+  expect(readPreference).not.toHaveBeenCalled();
+  expect(ensure).not.toHaveBeenCalled();
 });
 
 it('preserves the desktop submission owner while remote transport is unavailable', async () => {
