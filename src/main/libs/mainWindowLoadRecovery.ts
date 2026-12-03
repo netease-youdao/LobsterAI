@@ -15,6 +15,7 @@ interface MainWindowLoadRecoveryLogger {
 
 interface CreateDevelopmentMainWindowLoadRecoveryOptions {
   isTargetAvailable: () => boolean;
+  isWaitingForResponse: () => boolean;
   loadDevelopmentUrl: () => Promise<void>;
   loadErrorPage: () => Promise<void>;
   logger?: MainWindowLoadRecoveryLogger;
@@ -122,6 +123,13 @@ export function createDevelopmentMainWindowLoadRecovery(
     slowLoadTimer = setTimeout(() => {
       slowLoadTimer = null;
       if (!canUseTarget() || finished || fallbackPageStarted || attempt !== currentAttempt) {
+        return;
+      }
+      // Retry an unanswered first request once. Once the document has arrived,
+      // give Vite the full cold-start interval to transform its modules.
+      if (attempt === 1 && attempt < maxLoadAttempts && options.isWaitingForResponse()) {
+        logger.warn(`[Main] no development page response after ${slowLoadWarningMs}ms; retrying initial navigation`);
+        navigate();
         return;
       }
       logger.warn(

@@ -6005,6 +6005,9 @@ const translations: Record<LanguageType, Record<string, string>> = {
     scheduledTasksFormCharCount: '{count} 字符',
     scheduledTasksFormSubtitle: '设定时间与任务指令，AI 会准时执行并推送结果',
     scheduledTasksFormNotifyChannelHint: '任务完成后，可将执行结果推送到所选渠道',
+    scheduledTasksPopoMentionLabel: '群内 @ 成员（选填）',
+    scheduledTasksPopoMentionPlaceholder: '输入泡泡账号邮箱或数字 AppID，多个用逗号分隔',
+    scheduledTasksPopoMentionInvalid: '请填写有效的泡泡账号邮箱或数字 AppID。',
     scheduledTasksFormNotifyWeixinLimitHint: '微信限制：机器人只能在你最近一次给它发消息后约 24 小时内推送，超过后推送会失败，需要你再给机器人发一条消息后手动补发。如需稳定送达，请保持每天和机器人对话，或改用其他渠道。',
     scheduledTasksFormPayloadExpand: '全屏编辑',
     scheduledTasksFormPayloadCollapse: '退出全屏',
@@ -12392,6 +12395,9 @@ const translations: Record<LanguageType, Record<string, string>> = {
       'Set a time and instructions — the AI runs on schedule and delivers the results',
     scheduledTasksFormNotifyChannelHint:
       'When the task finishes, the result can be sent to the selected channel',
+    scheduledTasksPopoMentionLabel: 'Mention group members (optional)',
+    scheduledTasksPopoMentionPlaceholder: 'Enter POPO account emails or numeric AppIDs, separated by commas',
+    scheduledTasksPopoMentionInvalid: 'Enter a valid POPO account email or numeric AppID.',
     scheduledTasksFormNotifyWeixinLimitHint:
       'WeChat limit: the bot can only push within about 24 hours of your last message to it. Later pushes fail until you message the bot again and resend manually. For reliable delivery, chat with the bot daily or pick another channel.',
     scheduledTasksFormPayloadExpand: 'Expand to full screen',

@@ -150,6 +150,14 @@ describe('channelOptionMatchesSelection', () => {
     expect(channelOptionMatchesSelection(option, 'feishu', 'other')).toBe(false);
     expect(channelOptionMatchesSelection(option, 'feishu', undefined)).toBe(false);
   });
+
+  test('matches current POPO tasks to the full bot instance and existing tasks to the short ID', () => {
+    const option = { value: 'moltbot-popo', label: 'Reminders', accountId: '12345678-bot', filterAccountId: '12345678' };
+    expect(channelOptionMatchesSelection(option, option.value, '12345678-bot')).toBe(true);
+    expect(channelOptionMatchesSelection(option, option.value, '12345678')).toBe(true);
+    expect(channelOptionMatchesSelection(option, option.value, '12345678-other')).toBe(false);
+    expect(channelOptionMatchesSelection({ ...option, filterAccountId: option.accountId }, option.value, '12345678')).toBe(false);
+  });
 });
 
 describe('formatDeliveryLabel', () => {

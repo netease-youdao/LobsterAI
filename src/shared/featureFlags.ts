@@ -14,3 +14,6 @@ export const ENABLE_OPENCLAW_SKILL_SYNC = false;
  * Whether to show Expert Plaza entry points in the renderer.
  */
 export const ENABLE_EXPERT_PLAZA_UI = true;
+
+/** Release switch for account cloud sync and phone access, including saved opt-ins. */
+export const ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC = false;

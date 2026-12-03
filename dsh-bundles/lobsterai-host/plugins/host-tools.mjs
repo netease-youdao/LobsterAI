@@ -166,6 +166,8 @@ const BUILTIN_HOST_TOOL_SPECS = [
         taskId: { type: 'string', description: '任务 ID（update/toggle/delete 必填）。' },
         name: { type: 'string', description: '任务名称（create 必填）。' },
         prompt: { type: 'string', description: '触发时执行的指令（create 必填）。' },
+        popoGroup: { type: 'string', description: '泡泡群定时消息的投递目标（create/update）。在该群中填 current，私聊中填用户指定的该机器人已知群号。' },
+        popoAtUids: { type: 'array', items: { type: 'string' }, description: '定时消息要在泡泡群内真正 @ 的成员账号或数字 AppID。使用用户明确指定的对象，姓名不明确时请用户在群里 @ 对方。' },
         scheduleKind: {
           type: 'string',
           enum: ['cron', 'every', 'at'],

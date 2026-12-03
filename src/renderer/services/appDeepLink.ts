@@ -1,3 +1,4 @@
+import { ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC } from '../../shared/featureFlags';
 import { normalizeSettingsTab, type SettingsTab, SettingsTabId } from '../components/settings/settingsTabs';
 import { MainView } from '../types/navigation';
 
@@ -73,12 +74,18 @@ export const describeAppDeepLinkTarget = (
 
 const DEEP_LINK_PATTERN =/^lobsterai:\/\/([a-z]+)\/([A-Za-z]+)\/?$/;
 
+export const isDisabledRemoteLink = (url: string): boolean => {
+  if (ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC) return false;
+  const match = DEEP_LINK_PATTERN.exec(url.trim());
+  return match?.[1] === 'settings' && (match[2] === RemoteControlDeepLink || match[2] === SettingsTabId.RemoteDevices);
+};
+
 export const isAppDeepLink = (url: string): boolean => /^lobsterai:\/\//i.test(url.trim());
 
 /** Returns null for web URLs and for in-app links this client version does not know. */
 export const parseAppDeepLink = (url: string): AppDeepLinkTarget | null => {
   const match = DEEP_LINK_PATTERN.exec(url.trim());
-  if (!match) return null;
+  if (!match || isDisabledRemoteLink(url)) return null;
   const [, kind, target] = match;
   if (kind === 'settings') {
     if (target === RemoteControlDeepLink) return { kind: RemoteControlDeepLink };

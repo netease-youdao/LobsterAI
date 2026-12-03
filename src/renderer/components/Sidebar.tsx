@@ -1,6 +1,6 @@
 import { ExclamationTriangleIcon, PuzzlePieceIcon } from '@heroicons/react/24/outline';
 import { AgentId } from '@shared/agent';
-import { ENABLE_EXPERT_PLAZA_UI } from '@shared/featureFlags';
+import { ENABLE_EXPERT_PLAZA_UI, ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC } from '@shared/featureFlags';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
@@ -257,7 +257,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   const accountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
   const closeRemote = useCallback(() => onRemoteControlOpenChange(false), [onRemoteControlOpenChange]);
   useEffect(() => { onBatchModeChange(isBatchMode); }, [isBatchMode, onBatchModeChange]);
-  const remoteOpen = remoteControlOpen && !isCollapsed && !isBatchMode && !remoteControlBlocked;
+  const remoteOpen = ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC && remoteControlOpen && !isCollapsed && !isBatchMode && !remoteControlBlocked;
   useEffect(() => {
     if (!remoteOpen) closeRemote();
   }, [remoteOpen, closeRemote]);
@@ -1098,7 +1098,7 @@ const Sidebar: React.FC<SidebarProps> = ({
               </div>
             )}
             <div className="ml-auto flex shrink-0 items-center justify-end gap-1">
-              <button
+              {ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC && <button
                 type="button"
                 ref={remoteControlButton}
                 onClick={() => onRemoteControlOpenChange(!remoteOpen)}
@@ -1109,7 +1109,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                 aria-expanded={remoteOpen}
               >
                 <RemoteControlIcon className="h-[18px] w-[18px]" />
-              </button>
+              </button>}
               <Tooltip
                 className="shrink-0"
                 position={TooltipPosition.Top}

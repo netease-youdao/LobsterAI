@@ -17,7 +17,7 @@ import { AuthAccessPolicy } from '../shared/auth/constants';
 import { BrowserPasskeyUiEvent } from '../shared/browserWebAccess/passkeys';
 import { OpenClawQuestion } from '../shared/cowork/openclawQuestion';
 import { DesktopCompanionMainPage } from '../shared/desktopCompanion/constants';
-import { ENABLE_EXPERT_PLAZA_UI } from '../shared/featureFlags';
+import { ENABLE_EXPERT_PLAZA_UI, ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC } from '../shared/featureFlags';
 import { FeedbackUiEvent } from '../shared/feedback/constants';
 import { ImageCreation } from '../shared/imageCreation/constants';
 import {
@@ -933,7 +933,7 @@ const App: React.FC = () => {
       const target = (event as CustomEvent<AppDeepLinkTarget>).detail;
       if (!target) return;
       if (target.kind === RemoteControlDeepLink) {
-        setPendingRemoteControl(accountGeneration);
+        if (ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC) setPendingRemoteControl(accountGeneration);
         return;
       }
       setPendingRemoteControl(null);
@@ -2043,7 +2043,7 @@ const App: React.FC = () => {
     ownershipBatchService.getSummarySnapshot,
   );
   const autoPromptedLegacyKeyRef = useRef<string | null>(null);
-  useEffect(() => ownershipBatchService.start(), []);
+  useEffect(() => ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC ? ownershipBatchService.start() : undefined, []);
 
   useEffect(() => {
     if (pendingRemoteControl === null || isOverlayActive || isLaunchAdBlocking || sidebarBatchMode || !isInitialized) return;
@@ -2263,8 +2263,10 @@ const App: React.FC = () => {
           onClose={dismissToast}
         />
       )}
-      <OwnershipHost onOpenTask={handleOpenOwnershipTask} />
-      <LegacyHistorySyncModal />
+      {ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC && <>
+        <OwnershipHost onOpenTask={handleOpenOwnershipTask} />
+        <LegacyHistorySyncModal />
+      </>}
       <SubscriptionTrialCampaign
         privacyAgreed={privacyAgreed}
         taskCreatedSignal={trialTaskCreatedSignal}

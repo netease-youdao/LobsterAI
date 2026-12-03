@@ -108,12 +108,15 @@ export function listScheduledTaskChannels(): Array<{
             ? ((i.instanceId ?? '').slice(0, 8) || deriveNimRuntimeAccountId(inst))
             : null;
           const accountId = nimAccountId ?? (i.instanceId ?? '').slice(0, OPENCLAW_ACCOUNT_ID_LENGTH);
+          const popoInstanceId = key === RetainedImPlatform.Popo ? i.instanceId : undefined;
+          const ambiguousPrefix = popoInstanceId && instances.some(other => other !== inst
+            && (other as { instanceId?: string } | null)?.instanceId?.startsWith(accountId));
           return {
-            accountId,
+            accountId: popoInstanceId ?? accountId,
             // Leave unnamed instances empty; the renderer falls back to an
             // ordinal label instead of exposing an account id fragment.
             instanceName: (i.instanceName ?? '').trim(),
-            filterAccountId: accountId || undefined,
+            filterAccountId: ambiguousPrefix ? popoInstanceId : accountId || undefined,
           };
         })
         .filter((e) => e.accountId);

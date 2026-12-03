@@ -20,9 +20,9 @@ describe('app deep links', () => {
     expect(parseAppDeepLink('lobsterai://view/skills')).toEqual({ kind: 'view', view: 'skills' });
   });
 
-  test('restores links to both the sidebar remote control and device settings', () => {
-    expect(parseAppDeepLink('lobsterai://settings/remoteControl')).toEqual({ kind: 'remoteControl' });
-    expect(parseAppDeepLink('lobsterai://settings/remoteDevices')).toEqual({ kind: 'settings', tab: SettingsTabId.RemoteDevices });
+  test('blocks links to the disabled phone connection and device settings', () => {
+    expect(parseAppDeepLink('lobsterai://settings/remoteControl')).toBeNull();
+    expect(parseAppDeepLink('lobsterai://settings/remoteDevices')).toBeNull();
   });
 
   test('normalizes retired settings tabs to general while keeping email active', () => {
