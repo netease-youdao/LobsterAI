@@ -95,6 +95,8 @@ interface CoworkState {
   draftKitIds: Record<string, string[]>;
   /** Keyed by draftKey, stores active skill IDs per draft so they survive view switches */
   draftSkillIds: Record<string, string[]>;
+  /** Connector supplied by an example, already implied by the draft text. */
+  draftExampleConnectorIds: Record<string, string>;
   /** Expert-provided selections are availability, not a manual override of media defaults. */
   draftInheritedSkillIds: Record<string, string[]>;
   /** Keyed by draftKey, stores the active collaboration mode for the draft/session. */
@@ -170,6 +172,7 @@ const initialState: CoworkState = {
   draftBrowserAnnotationBatches: {},
   draftKitIds: {},
   draftSkillIds: {},
+  draftExampleConnectorIds: {},
   draftInheritedSkillIds: {},
   draftCollaborationModes: {},
   planConfirmations: {},
@@ -1586,8 +1589,18 @@ const coworkSlice = createSlice({
       }
     },
 
-    setDraftSkillIds(state, action: PayloadAction<{ draftKey: string; skillIds: string[]; inheritedSkillIds?: string[] }>) {
-      const { draftKey, skillIds, inheritedSkillIds } = action.payload;
+    setDraftSkillIds(state, action: PayloadAction<{
+      draftKey: string;
+      skillIds: string[];
+      inheritedSkillIds?: string[];
+      exampleConnectorId?: string;
+    }>) {
+      const { draftKey, skillIds, inheritedSkillIds, exampleConnectorId } = action.payload;
+      if (exampleConnectorId && skillIds.includes(exampleConnectorId)) {
+        state.draftExampleConnectorIds[draftKey] = exampleConnectorId;
+      } else {
+        delete state.draftExampleConnectorIds[draftKey];
+      }
       const inherited = (inheritedSkillIds ?? state.draftInheritedSkillIds[draftKey] ?? [])
         .filter(id => skillIds.includes(id));
       if (inherited.length > 0) {

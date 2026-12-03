@@ -10,20 +10,26 @@ import type { Node } from 'unist';
 import { RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
 
 const FILE_PLATFORMS = new Set<RetainedImPlatform>([
-  RetainedImPlatform.WeCom, RetainedImPlatform.QQ, RetainedImPlatform.Popo,
+  RetainedImPlatform.WeCom, RetainedImPlatform.Feishu, RetainedImPlatform.DingTalk,
+  RetainedImPlatform.QQ, RetainedImPlatform.Popo,
   RetainedImPlatform.Telegram, RetainedImPlatform.Discord, RetainedImPlatform.Weixin,
 ]);
 const markdown = unified().use(remarkParse);
+const IMAGE_FILENAME = /\.(?:png|jpe?g|gif|webp|bmp)$/i;
 // Keep the base64 payload within the channel bridge's 32 MiB request budget.
 const MAX_FILE_BYTES = 15 * 1024 * 1024;
 
-export const WEIXIN_REPLY_INSTRUCTIONS = [
-  'This turn is a conversation in the connected WeChat (微信 ClawBot) chat. Your final reply goes directly to the sender.',
-  'When asked to send a file, image or screenshot here, put one MEDIA:./relative/path line per requested file in your final reply.',
-  'Use a real file inside the session workspace. If needed and permitted, copy the requested file there first.',
-  'Choose one copy for each deliverable. Plain paths and inline code are just text on the phone.',
-  'The host uploads the files and handles authentication. No webhook, token, recipient lookup or separate messaging tool is needed for this chat.',
-].join(' ');
+export function imFileReplyInstruction(platform: RetainedImPlatform): string | undefined {
+  if (platform !== RetainedImPlatform.Weixin && platform !== RetainedImPlatform.WeCom
+    && platform !== RetainedImPlatform.Feishu && platform !== RetainedImPlatform.DingTalk) return undefined;
+  return [
+    `This turn is in the connected ${platform} chat. Your final reply goes directly to the sender.`,
+    'When asked to send a file, screenshot or image, include one MEDIA:./relative/path line per requested file in this turn.',
+    'Save screenshots and download requested search images into the session workspace first. Use the actual original image bytes.',
+    'Plain paths, Markdown previews and search result pages cannot deliver an original image to the phone.',
+    'The host uploads each file to the current conversation. No separate messaging tool, recipient lookup or webhook is needed.',
+  ].join(' ');
+}
 
 export function canDeliverImFiles(platform: RetainedImPlatform): boolean {
   return FILE_PLATFORMS.has(platform);
@@ -51,6 +57,7 @@ interface Reference {
   target: string;
   label: string;
   explicit: boolean;
+  image?: boolean;
 }
 
 function findReferences(text: string): Reference[] {
@@ -62,7 +69,7 @@ function findReferences(text: string): Reference[] {
     if ((node.type === 'link' || node.type === 'image') && node.url) {
       const source = text.slice(start, end);
       const label = source.slice(source.indexOf('[') + 1, source.lastIndexOf(']'));
-      refs.push({ start, end, target: node.url, label, explicit: false });
+      refs.push({ start, end, target: node.url, label, explicit: false, image: node.type === 'image' });
       return;
     }
     if (node.type === 'paragraph') {
@@ -116,6 +123,47 @@ async function readDeliveryFile(canonical: string, name: string): Promise<string
   } finally {
     await handle.close();
   }
+}
+
+/** Recover a single image explicitly offered in the final answer to a request for delivery here. */
+export function recoverImImageReply(request: string, reply: string, workspace: string): string {
+  const instruction = request.trim();
+  if (!/图|照片|screenshot|image|photo|picture/iu.test(instruction)) return reply;
+  if (/不要|别发|勿发|无需|不用|只.{0,5}(?:路径|链接)|do not|don't|only (?:the )?(?:path|link)/iu.test(instruction)) return reply;
+  const sendHere = /(?:发(?:送)?|传|贴)(?:给我|我|过?来|到这里|到本群)|(?:截|搜|找|发|传).{0,24}(?:图|照).{0,6}给我|需要原图/u;
+  const capture = /^(?:请)?(?:帮我|给我)?(?:截(?:一张|个)?(?:桌面|屏幕)?图|拍个截图)[。！!？?]?$/u;
+  const sendImage = /^(?:请)?(?:帮我|给我)?(?:发|发送|传)(?:一张|张).{0,24}(?:图|图片|照片)[吧。！!？?]?$/u;
+  const sendEnglish = /\b(?:send|share|post)\s+(?:me\b|here\b|.*\b(?:here|to me)\b)/iu;
+  if (!sendHere.test(instruction) && !capture.test(instruction) && !sendImage.test(instruction) && !sendEnglish.test(instruction)) return reply;
+
+  const references = findReferences(reply);
+  if (references.some(ref => ref.explicit || (!/^https?:/i.test(ref.target) && IMAGE_FILENAME.test(ref.target)))) return reply;
+  const candidates = new Map<string, { start: number; end: number }[]>();
+  function visit(node: MarkdownNode) {
+    if (['blockquote', 'code', 'link', 'image'].includes(node.type)) return;
+    const value = node.type === 'text' ? node.value?.replace(/^(?:图片|截图|文件)?(?:路径)?[：:]\s*/u, '').trim() : node.value?.trim();
+    if ((node.type === 'inlineCode' || node.type === 'text') && value && IMAGE_FILENAME.test(value)
+      && (path.isAbsolute(value) || /^\.\.?[\\/]/.test(value) || (node.type === 'inlineCode' && !/[\\/:]/.test(value)))) {
+      const local = localTarget(value, workspace);
+      const start = node.position?.start.offset;
+      const end = node.position?.end.offset;
+      if (local && inside(workspace, local) && start !== undefined && end !== undefined) {
+        const textOffset = reply.slice(start, end).indexOf(value);
+        const occurrences = candidates.get(local) ?? [];
+        occurrences.push({ start: node.type === 'text' ? start + Math.max(0, textOffset) : start, end });
+        candidates.set(local, occurrences);
+      }
+    }
+    node.children?.forEach(visit);
+  }
+  visit(markdown.parse(reply));
+  if (candidates.size !== 1) return reply;
+  const [target, occurrences] = [...candidates][0];
+  let text = reply;
+  for (const { start, end } of occurrences.reverse()) {
+    text = text.slice(0, start) + path.basename(target) + text.slice(end);
+  }
+  return text + '\n\nMEDIA:' + pathToFileURL(target).href;
 }
 
 /** Recover a workspace deliverable when the assistant offered its path instead of an attachment. */
@@ -198,6 +246,7 @@ export async function recoverWeixinFileReply(
 export async function deliverImReplyFiles(
   text: string, workspace: string,
   send: (file: { name: string; dataBase64: string }) => Promise<Record<string, unknown>>,
+  linkedImagesOnly = false,
 ): Promise<{ text: string; receipt?: Record<string, unknown> }> {
   if (!hasImFileReference(text)) return { text };
   const refs = findReferences(text);
@@ -211,7 +260,12 @@ export async function deliverImReplyFiles(
     let name = path.basename(ref.target);
     try {
       const local = localTarget(ref.target, workspace);
-      if (!local) continue;
+      if (!local) {
+        if (ref.explicit) throw new Error('Expected a local workspace file');
+        continue;
+      }
+      // On image-enabled channels ordinary document links keep their original meaning.
+      if (linkedImagesOnly && !ref.explicit && !ref.image && !IMAGE_FILENAME.test(local)) continue;
       name = path.basename(local);
       if (!inside(workspace, local)) throw new Error('File is outside the session workspace');
       canonicalRoot ??= await realpath(workspace);
@@ -231,7 +285,7 @@ export async function deliverImReplyFiles(
     } catch (error) {
       if (error instanceof ImFileDeliveryError) throw error;
       // Ordinary Markdown may link to a directory, documentation or a missing file.
-      if (ref.explicit) throw new ImFileDeliveryError(name, error);
+      if (ref.explicit || ref.image) throw new ImFileDeliveryError(name, error);
     }
   }
   return { text: (result + text.slice(cursor)).trim(), receipt };

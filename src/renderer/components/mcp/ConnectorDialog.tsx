@@ -1,5 +1,5 @@
 import { ChatBubbleLeftIcon, EllipsisHorizontalIcon, LightBulbIcon, LinkSlashIcon, XMarkIcon } from '@heroicons/react/24/outline';
-import type { ReactNode } from 'react';
+import { type ReactNode, useState } from 'react';
 
 import { i18nService } from '../../services/i18n';
 import Modal from '../common/Modal';
@@ -20,6 +20,10 @@ interface Props extends Pick<PanelProps, 'title' | 'icon' | 'description' | 'exa
   canDisconnect: boolean;
   disconnectHint?: string;
   busy: boolean;
+  checking?: boolean;
+  onRetryCheck?: () => void;
+  onRestartInstall?: () => void;
+  reauthorize?: boolean;
   connectLabel?: string;
   statusLabel?: string;
   onTry?: (example?: string) => void;
@@ -81,28 +85,57 @@ export function ConnectorDialogPanel(props: PanelProps) {
 }
 
 export default function ConnectorDialog(props: Props) {
+  const [showInstallStart, setShowInstallStart] = useState(false);
+  const restartInstall = showInstallStart ? props.onRestartInstall : undefined;
+  const returnToInstall = props.onRestartInstall && !showInstallStart && (props.checking || props.onRetryCheck) ? (
+    <button type="button" onClick={() => setShowInstallStart(true)} className="rounded-lg border border-border px-5 py-2 text-sm hover:bg-surface-raised">
+      {i18nService.t('mcpReturnToInstall')}
+    </button>
+  ) : null;
   const t = (key: string) => i18nService.t(key);
   return (
     <ConnectorDialogModal onClose={props.onClose}>
       <ConnectorDialogPanel title={props.title} icon={props.icon} description={props.description}
-        examples={props.examples} examplesDisabled={props.busy} onExample={props.onTry ?? props.onConnect} onClose={props.onClose}>
+        examples={props.examples} examplesDisabled={props.busy || props.checking || Boolean(props.onRetryCheck || restartInstall)} onExample={props.onTry ?? props.onConnect} onClose={props.onClose}>
         {props.busy ? (
-          <button type="button" onClick={props.onCancel} className="rounded-lg bg-surface-raised px-4 py-2 text-sm">
-            {props.waitingLabel ?? t('mcpWaitingForAuth')} · {t('cancel')}
+          <>
+            <p role="status" className="text-sm text-secondary">{props.waitingLabel ?? t('mcpWaitingForAuth')}</p>
+            <button type="button" onClick={() => {
+              if (props.onRestartInstall) setShowInstallStart(true);
+              props.onCancel();
+            }} className="rounded-lg border border-border px-5 py-2 text-sm hover:bg-surface-raised">
+              {t(props.onRestartInstall ? 'mcpCancelInstall' : 'cancel')}
+            </button>
+          </>
+        ) : restartInstall ? (
+          <button type="button" onClick={restartInstall} className="rounded-lg bg-action px-5 py-2 text-sm text-action-foreground">
+            {t('mcpRestartInstall')}
           </button>
+        ) : props.checking ? (
+          <>
+            <p role="status" className="text-sm text-secondary">{t('mcpCheckingConnection')}</p>
+            {returnToInstall}
+          </>
         ) : (
           <>
+            {props.reauthorize && <p role="status" className="text-sm text-secondary">{t('wecomAuthorizationExpired')}</p>}
+            {props.onRetryCheck && <p role="status" className="text-sm text-secondary">{t('wecomCheckUnavailable')}</p>}
             {props.statusLabel && <p role="status" className="text-sm text-secondary">{props.statusLabel}</p>}
             <div className="flex flex-wrap justify-center gap-3">
-              {props.onTry ? (
+              {props.onRetryCheck ? (
+                <button type="button" onClick={props.onRetryCheck} className="rounded-lg bg-action px-5 py-2 text-sm text-action-foreground">
+                  {t('mcpRetryConnectionCheck')}
+                </button>
+              ) : props.onTry ? (
                 <button type="button" onClick={() => props.onTry?.()} className="inline-flex items-center gap-2 rounded-lg bg-action px-5 py-2 text-sm text-action-foreground hover:bg-action-hover">
                   <ChatBubbleLeftIcon aria-hidden="true" className="h-4 w-4" />{t('mcpTryConnector')}
                 </button>
-              ) : !props.statusLabel && (
+              ) : (!props.statusLabel || props.connectLabel) && (
                 <button type="button" onClick={() => props.onConnect()} className="rounded-lg bg-action px-5 py-2 text-sm text-action-foreground">
-                  {props.connectLabel ?? t('mcpConnectAction')}
+                  {props.reauthorize ? t('wecomReauthorize') : props.connectLabel ?? t('mcpConnectAction')}
                 </button>
               )}
+              {returnToInstall}
               {props.canDisconnect && (
                 <button type="button" title={props.disconnectHint} onClick={props.onDisconnect} className="inline-flex items-center gap-2 rounded-lg border border-border px-5 py-2 text-sm hover:bg-surface-raised">
                   <LinkSlashIcon aria-hidden="true" className="h-4 w-4" />{t('mcpDisconnectConnector')}

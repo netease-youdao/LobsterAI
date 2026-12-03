@@ -11,14 +11,15 @@ import {
   McpOAuthState,
   type McpOAuthStatusResult,
 } from '../../../shared/mcp/auth';
-import { isCliConnectorId } from '../../../shared/mcp/cliConnector';
-import { McpIpcChannel, McpManagedProvider, McpMarketplaceSource } from '../../../shared/mcp/constants';
+import { isCliConnectorId, WECOM_CONNECTOR_ID } from '../../../shared/mcp/cliConnector';
+import { McpIpcChannel, McpManagedProvider, McpMarketplaceSource, McpToolStatus } from '../../../shared/mcp/constants';
 import {
   McpToolDiscoveryErrorCode,
   type McpToolDiscoveryResult,
 } from '../../../shared/mcp/toolDiscovery';
 import { normalizeMcpServerUrlInput } from '../../../shared/mcp/url';
 import { NeteaseMail } from '../../../shared/neteaseMail/constants';
+import { t } from '../../i18n';
 import { createAuthRequiredIpcError } from '../../libs/authAccessPolicy';
 import { cliAccountConnected, connectCliAccount } from '../../mcp/cliMarketplaceLogin';
 import { gitHubInstallationUrl, marketplaceOAuthProvider, PKULAW_RESOURCE, runMarketplaceLogin } from '../../mcp/marketplaceOAuth';
@@ -40,18 +41,21 @@ import type { NeteaseMailConnection } from '../../mcp/neteaseMailConnection';
 import { NeteaseMailIntegration } from '../../mcp/neteaseMailIntegration';
 import { renderNotionOAuthCallbackPage } from '../../mcp/notionOAuthCallbackPage';
 import { connectQichachaBundle } from '../../mcp/qichachaMcpAuth';
+import type { WecomRecoveryStore } from '../../mcp/wecomRecovery';
 import { registerNeteaseMailHandlers } from './neteaseMail';
 
 export interface McpHandlerDeps {
+  wecomRecovery?: WecomRecoveryStore;
+  canViewSession?: (id: string) => boolean;
   getAuthTokens?: () => { accessToken: string } | null;
-  toolsReady?: (id: string) => Promise<boolean>;
+  getToolStatus?: (id: string) => Promise<McpToolStatus>;
   getAuthSessionKey?: () => string | null;
   getMainWindow?: () => BrowserWindow | null;
   mail?: NeteaseMailConnection;
   getMcpRuntime: () => McpRuntime;
   getMcpMarketplaceUrl: () => string;
   fetchMarketplaceText?: (url: string) => Promise<string>;
-  syncDshConfig: (options: { reason: string }) => Promise<{ success: boolean; changed: boolean }>;
+  syncDshConfig: (options: { reason: string; waitForMcpServerId?: string }) => Promise<{ success: boolean; changed: boolean }>;
   getMcpOAuthManager: () => McpOAuthManager | null;
   isAuthGateBlocked?: () => boolean;
 }
@@ -89,7 +93,7 @@ export function cancelAllMcpOAuthLogins(): void {
 export function syncPkulawEnvironment(runtime: McpRuntime, oauth: McpOAuthManager, environmentChanged = false): void {
   const store = runtime.getStore();
   for (const server of store.listServers()) {
-    if (server.registryId !== 'pkulaw' || (!environmentChanged && server.url === PKULAW_RESOURCE)) continue;
+    if (server.registryId !== McpManagedProvider.Pkulaw || (!environmentChanged && server.url === PKULAW_RESOURCE)) continue;
     cancelMcpOAuthLogin(server.id);
     oauth.deleteToken(server.id);
     if (server.url !== PKULAW_RESOURCE) store.updateServer(server.id, { url: PKULAW_RESOURCE });
@@ -138,12 +142,12 @@ const MCP_SYNC_AWAIT_TIMEOUT_MS = 5_000;
 export function createSerializedMcpConfigSync(
   syncDshConfig: McpHandlerDeps['syncDshConfig'],
   awaitTimeoutMs = MCP_SYNC_AWAIT_TIMEOUT_MS,
-): (reason: string, requireSuccess?: boolean) => Promise<void> {
+): (reason: string, requireSuccess?: boolean, waitForMcpServerId?: string) => Promise<void> {
   let tail: Promise<void> = Promise.resolve();
-  return async (reason: string, requireSuccess = false): Promise<void> => {
+  return async (reason: string, requireSuccess = false, waitForMcpServerId?: string): Promise<void> => {
     const run = tail.then(async () => {
       try {
-        const result = await syncDshConfig({ reason });
+        const result = await syncDshConfig({ reason, ...(waitForMcpServerId ? { waitForMcpServerId } : {}) });
         if (result && result.success === false) {
           if (requireSuccess) throw new Error('Could not sync connector to DSH');
           console.warn(`[MCP] config sync reported failure (reason=${reason})`);
@@ -183,7 +187,7 @@ function normalizeMcpServerInput(data: Partial<McpServerFormData>): Partial<McpS
     if (!normalized.ok) {
       throw new Error(INVALID_URL_ERROR);
     }
-    return { ...data, url: data.registryId === 'pkulaw' ? PKULAW_RESOURCE : normalized.url };
+    return { ...data, url: data.registryId === McpManagedProvider.Pkulaw ? PKULAW_RESOURCE : normalized.url };
   }
   return data;
 }
@@ -333,10 +337,22 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
     getMcpOAuthManager()?.deleteToken(server.id);
   };
 
+  const recovery = deps.wecomRecovery;
+  ipcMain.handle(McpIpcChannel.WecomRecovery, () => {
+    const state = recovery?.snapshot();
+    return {
+      expired: state?.expired ?? false,
+      tasks: state?.tasks.filter(task => deps.canViewSession?.(task.sessionId)) ?? [],
+    };
+  });
   ipcMain.handle(McpIpcChannel.CancelCli, (_, id: string) => cliLogins.get(id)?.abort());
-  ipcMain.handle(McpIpcChannel.CliAccountConnected, (_, id: string) => isCliConnectorId(id) && cliAccountConnected(id));
-  ipcMain.handle(McpIpcChannel.ConnectCli, async (event, id: string) => {
+  ipcMain.handle(McpIpcChannel.CliAccountConnected, (_, id: string) =>
+    isCliConnectorId(id) && !(id === WECOM_CONNECTOR_ID && recovery?.snapshot().expired) && cliAccountConnected(id));
+  ipcMain.handle(McpIpcChannel.ConnectCli, async (event, id: string, restartInstall?: boolean) => {
     if (!isCliConnectorId(id) || id === 'baidu-drive') throw new Error('Unknown CLI connector');
+    const scope = recovery?.scope();
+    const authSession = deps.getAuthSessionKey?.();
+    const needsScan = id === WECOM_CONNECTOR_ID && (restartInstall === true || recovery?.snapshot().expired === true);
     const previous = cliLogins.get(id);
     if (previous && !previous.signal.aborted) throw new Error('授权正在进行中');
     const controller = new AbortController();
@@ -346,14 +362,21 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
     try {
       await connectCliAccount(id, AbortSignal.any([controller.signal, AbortSignal.timeout(300_000)]), stage => {
         if (!event.sender.isDestroyed()) event.sender.send(McpIpcChannel.CliConnectProgress, { id, stage });
-      });
+      }, needsScan);
+      controller.signal.throwIfAborted();
+      if (needsScan) {
+        if (recovery?.scope() !== scope || deps.getAuthSessionKey?.() !== authSession) throw new Error(t('authAccountChanged'));
+        recovery?.verified();
+      }
     } finally {
       event.sender.removeListener('destroyed', cancel);
       if (cliLogins.get(id) === controller) cliLogins.delete(id);
     }
   });
 
-  ipcMain.handle(McpIpcChannel.ToolsReady, (_, id: string) => deps.toolsReady?.(id) ?? false);
+  const getToolStatus = (id: string) => deps.getToolStatus?.(id) ?? McpToolStatus.Unavailable;
+  ipcMain.handle(McpIpcChannel.ToolStatus, (_, id: string) => getToolStatus(id));
+  ipcMain.handle(McpIpcChannel.ToolsReady, async (_, id: string) => await getToolStatus(id) === McpToolStatus.Ready);
 
   ipcMain.handle(McpIpcChannel.List, () => {
     try {
@@ -698,7 +721,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
         });
         try {
           if (!getAccessToken() || controller.signal.aborted) throw new Error('CANCELLED');
-          await syncMcpConfig('mcp-oauth-authorized', true);
+          await syncMcpConfig('mcp-oauth-authorized', true, provider.id === McpManagedProvider.Pkulaw ? id : undefined);
           if (!getAccessToken() || controller.signal.aborted) throw new Error('CANCELLED');
         } catch (error) {
           oauthManager.deleteToken(id);

@@ -101,6 +101,25 @@ test('ships always-enabled core skills and opt-in connector skills and excludes 
   }
 });
 
+test('an installed CLI connector can be paused and resumed until explicitly disconnected', () => {
+  const id = 'connector-feishu';
+  writeSkill(bundledRoot, id);
+  writeConfig(bundledRoot, { [id]: { enabled: false } });
+  const readConnector = () => manager.listSkills().find(skill => skill.id === id);
+  expect(readConnector()).toMatchObject({ enabled: false, connectorInstalled: false });
+
+  // Users who connected before the switch existed have only an enabled flag.
+  kvStore.set('skills_state', { [id]: { enabled: true } });
+  manager.setSkillEnabled(id, false);
+  expect(readConnector()).toMatchObject({ enabled: false, connectorInstalled: true });
+  manager.setSkillEnabled(id, true);
+  expect(readConnector()).toMatchObject({ enabled: true, connectorInstalled: true });
+  manager.setSkillsEnabledBatch([id], false);
+  expect(readConnector()).toMatchObject({ enabled: false, connectorInstalled: true });
+  manager.setSkillEnabled(id, false, true);
+  expect(readConnector()).toMatchObject({ enabled: false, connectorInstalled: false });
+});
+
 test('a fresh install loads bundled core skills read-only without copying them into userData/SKILLs', () => {
   writeSkill(bundledRoot, 'docx');
   writeSkill(bundledRoot, 'skill-creator', 'disable-model-invocation: true');

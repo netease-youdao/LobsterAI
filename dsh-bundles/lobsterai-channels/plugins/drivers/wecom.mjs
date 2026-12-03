@@ -2,7 +2,7 @@ import { createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import WebSocket from 'ws';
 
 import { BaseChannelDriver, ReplyPhase, sleepAbortable } from './base-driver.mjs';
-import { detectImageMime, downloadFileAttachment, fetchBinaryWithLimit, isImageAttachment } from './media-utils.mjs';
+import { detectImageMime, downloadFileAttachment, fetchBinaryWithLimit, isImageAttachment, sniffImageMime } from './media-utils.mjs';
 
 const WECOM_API_BASE = 'https://qyapi.weixin.qq.com';
 const DEFAULT_WECOM_WS_URL = 'wss://openws.work.weixin.qq.com';
@@ -492,13 +492,17 @@ export class WeComChannelDriver extends BaseChannelDriver {
 
   async sendFile({ chatId, file }) {
     const bytes = Buffer.from(file.dataBase64, 'base64');
+    const image = sniffImageMime(bytes);
+    // Larger originals and formats the bot cannot preview can still be opened as files.
+    const type = image && ['png', 'jpg'].includes(image.ext) && bytes.length <= 2 * 1024 * 1024 ? 'image' : 'file';
+    const md5 = createHash('md5').update(bytes).digest('hex');
     if (this.usesAiBotWs) {
       const send = (cmd, body) => this.sendWsFrameWithAck(cmd, generateReqId(cmd), body);
       const chunkSize = 512 * 1024;
       const totalChunks = Math.max(1, Math.ceil(bytes.length / chunkSize));
       const init = await send('aibot_upload_media_init', {
-        type: 'file', filename: file.name, total_size: bytes.length, total_chunks: totalChunks,
-        md5: createHash('md5').update(bytes).digest('hex'),
+        type, filename: file.name, total_size: bytes.length, total_chunks: totalChunks,
+        md5,
       });
       const uploadId = init.body?.upload_id;
       if (!uploadId) throw new Error('WeCom file upload did not return an upload ID');
@@ -511,24 +515,30 @@ export class WeComChannelDriver extends BaseChannelDriver {
       const finish = await send('aibot_upload_media_finish', { upload_id: uploadId });
       const mediaId = finish.body?.media_id;
       if (!mediaId) throw new Error('WeCom file upload did not return a media ID');
-      await send('aibot_send_msg', { chatid: chatId, msgtype: 'file', file: { media_id: mediaId } });
+      await send('aibot_send_msg', { chatid: chatId, msgtype: type, [type]: { media_id: mediaId } });
       return { delivered: true };
     }
 
     const tokenQuery = this.webhookUrl ? '' : '?access_token=' + encodeURIComponent(await this.getAccessToken());
-    const uploadUrl = new URL(this.webhookUrl || WECOM_API_BASE + '/cgi-bin/media/upload' + tokenQuery);
-    if (this.webhookUrl) uploadUrl.pathname = '/cgi-bin/webhook/upload_media';
-    uploadUrl.searchParams.set('type', 'file');
-    const form = new FormData();
-    form.append('media', new Blob([bytes]), file.name);
-    const upload = await fetch(uploadUrl, { method: 'POST', body: form });
-    const media = await upload.json();
-    if (!upload.ok || media.errcode || !media.media_id) throw new Error('WeCom file upload failed: ' + (media.errmsg || upload.status));
+    let mediaBody;
+    if (this.webhookUrl && type === 'image') {
+      mediaBody = { base64: file.dataBase64, md5 };
+    } else {
+      const uploadUrl = new URL(this.webhookUrl || WECOM_API_BASE + '/cgi-bin/media/upload' + tokenQuery);
+      if (this.webhookUrl) uploadUrl.pathname = '/cgi-bin/webhook/upload_media';
+      uploadUrl.searchParams.set('type', type);
+      const form = new FormData();
+      form.append('media', new Blob([bytes]), file.name);
+      const upload = await fetch(uploadUrl, { method: 'POST', body: form });
+      const media = await upload.json();
+      if (!upload.ok || media.errcode || !media.media_id) throw new Error('WeCom file upload failed: ' + (media.errmsg || upload.status));
+      mediaBody = { media_id: media.media_id };
+    }
     const send = await fetch(this.webhookUrl || WECOM_API_BASE + '/cgi-bin/message/send' + tokenQuery, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         ...(!this.webhookUrl ? { touser: chatId, agentid: Number(this.config.agentId || 0) } : {}),
-        msgtype: 'file', file: { media_id: media.media_id },
+        msgtype: type, [type]: mediaBody,
       }),
     });
     const result = await send.json();

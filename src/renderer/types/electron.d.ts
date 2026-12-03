@@ -212,8 +212,8 @@ import type {
   LocalWebService,
 } from '../../shared/localWebServices/constants';
 import type { McpAuthMode, McpOAuthActionResult, McpOAuthStatusResult } from '../../shared/mcp/auth';
-import type { CliConnectProgress } from '../../shared/mcp/cliConnector';
-import type { McpManagedConnection, McpMarketplaceSource } from '../../shared/mcp/constants';
+import type { CliConnectProgress, WecomRecoveryState } from '../../shared/mcp/cliConnector';
+import type { McpManagedConnection, McpMarketplaceSource, McpToolStatus } from '../../shared/mcp/constants';
 import type { McpToolDiscoveryRequest, McpToolDiscoveryResult } from '../../shared/mcp/toolDiscovery';
 import type {
   MediaPreference,
@@ -282,6 +282,7 @@ import type {
   SiteUpdateAccessStatusInput,
   SiteUpdateTitleInput,
 } from '../../shared/site/constants';
+import type { SetSkillEnabledRequest } from '../../shared/skills/constants';
 import type { SkinBackdropVisibility } from '../../shared/skin/constants';
 import type {
   SkinApplyResponse,
@@ -807,10 +808,7 @@ interface IElectronAPI {
   };
   skills: {
     list: () => Promise<{ success: boolean; skills?: Skill[]; error?: string }>;
-    setEnabled: (options: {
-      id: string;
-      enabled: boolean;
-    }) => Promise<{ success: boolean; skills?: Skill[]; error?: string }>;
+    setEnabled: (options: SetSkillEnabledRequest) => Promise<{ success: boolean; skills?: Skill[]; error?: string }>;
     delete: (id: string) => Promise<{ success: boolean; skills?: Skill[]; error?: string }>;
     download: (source: string) => Promise<{
       success: boolean;
@@ -893,6 +891,7 @@ interface IElectronAPI {
     retryLaunchResolution: (
       id: string,
     ) => Promise<{ success: boolean; servers?: McpServerConfigIPC[]; error?: string }>;
+    getToolStatus: (id: string) => Promise<McpToolStatus>;
     toolsReady: (id: string) => Promise<boolean>;
     listTools: (request: McpToolDiscoveryRequest) => Promise<McpToolDiscoveryResult>;
     fetchMarketplace: () => Promise<{
@@ -906,7 +905,9 @@ interface IElectronAPI {
       servers?: McpServerConfigIPC[];
       error?: string;
     }>;
-    connectCli: (id: string) => Promise<void>;
+    getWecomRecovery: () => Promise<WecomRecoveryState>;
+    onWecomRecoveryChanged: (callback: () => void) => () => void;
+    connectCli: (id: string, restartInstall?: boolean) => Promise<void>;
     onCliConnectProgress: (callback: (progress: CliConnectProgress) => void) => () => void;
     cliAccountConnected: (id: string) => Promise<boolean>;
     cancelCli: (id: string) => Promise<void>;
@@ -1153,6 +1154,7 @@ interface IElectronAPI {
       systemPrompt?: string;
       title?: string;
       activeSkillIds?: string[];
+      exampleConnectorId?: string;
       inheritedSkillIds?: string[];
       runtimeSkillIds?: string[];
       kitIds?: string[];

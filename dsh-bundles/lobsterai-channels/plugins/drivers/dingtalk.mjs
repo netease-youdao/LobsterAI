@@ -1,3 +1,5 @@
+import { extname } from 'node:path';
+
 import { BaseChannelDriver, ReplyPhase, sleepAbortable } from './base-driver.mjs';
 import { createDingTalkCard, sendDingTalkCard, updateDingTalkCard } from './dingtalk-card.mjs';
 import { DirectRecipientStore } from './direct-recipient-store.mjs';
@@ -10,6 +12,7 @@ import {
 } from './media-utils.mjs';
 
 const DINGTALK_API_BASE = 'https://api.dingtalk.com';
+const DINGTALK_OAPI_BASE = 'https://oapi.dingtalk.com';
 const API_TIMEOUT_MS = 15_000;
 
 function resolveContentObject(raw) {
@@ -502,6 +505,30 @@ export class DingTalkChannelDriver extends BaseChannelDriver {
     return { messageId };
   }
 
+  async sendFile({ chatId, file, replyContext }) {
+    const route = this.cardRoute(chatId, replyContext);
+    if (!route.cardTarget || !this.clientId || !this.clientSecret) throw new Error('DingTalk file delivery requires a bot and a recipient');
+    const token = await this.getAppAccessToken();
+
+    // Media upload uses the legacy OAPI credential. A raw media ID is not a preview URL.
+    const authUrl = new URL('/gettoken', DINGTALK_OAPI_BASE);
+    authUrl.search = new URLSearchParams({ appkey: this.clientId, appsecret: this.clientSecret }).toString();
+    const auth = await fetch(authUrl, { signal: AbortSignal.timeout(API_TIMEOUT_MS) });
+    const grant = await auth.json();
+    if (!auth.ok || grant.errcode !== 0 || !grant.access_token) throw new Error('DingTalk media authorization failed: ' + (grant.errcode || auth.status));
+    const uploadUrl = new URL('/media/upload', DINGTALK_OAPI_BASE);
+    uploadUrl.search = new URLSearchParams({ access_token: grant.access_token, type: 'file' }).toString();
+    const form = new FormData();
+    form.set('media', new Blob([Buffer.from(file.dataBase64, 'base64')]), file.name);
+    const upload = await fetch(uploadUrl, { method: 'POST', body: form, signal: AbortSignal.timeout(API_TIMEOUT_MS) });
+    const result = await upload.json();
+    if (!upload.ok || result.errcode !== 0 || !result.media_id) throw new Error('DingTalk media upload failed: ' + (result.errcode || upload.status));
+
+    return this.sendRobotMessage(token, route.isGroup, route.cardTarget, 'sampleFile', {
+      mediaId: result.media_id, fileName: file.name, fileType: extname(file.name).slice(1) || 'file',
+    });
+  }
+
   async sendMessage({ chatId, text, replyContext }) {
     const content = String(text || '');
     const webhook = String(replyContext?.sessionWebhook || this.config.webhookUrl || '').trim();
@@ -542,15 +569,20 @@ export class DingTalkChannelDriver extends BaseChannelDriver {
       throw new Error('DingTalk sendMessage requires sessionWebhook or chatId');
     }
     token ??= await this.getAppAccessToken();
+    const useMarkdown = !plain && (groupMode === 'markdown' || /^[#*>-]|[*_`#\[\]\n]/.test(content));
+    return this.sendRobotMessage(token, isGroup, isGroup ? target : staffId || target,
+      useMarkdown ? 'sampleMarkdown' : 'sampleText', useMarkdown ? markdown : { content });
+  }
+
+  async sendRobotMessage(token, isGroup, recipient, msgKey, params) {
     const url = isGroup
       ? `${DINGTALK_API_BASE}/v1.0/robot/groupMessages/send`
       : `${DINGTALK_API_BASE}/v1.0/robot/oToMessages/batchSend`;
-    const useMarkdown = !plain && (groupMode === 'markdown' || /^[#*>-]|[*_`#\[\]\n]/.test(content));
     const body = {
       robotCode: this.clientId,
-      ...(isGroup ? { openConversationId: target } : { userIds: [staffId || target] }),
-      msgKey: useMarkdown ? 'sampleMarkdown' : 'sampleText',
-      msgParam: JSON.stringify(useMarkdown ? markdown : { content }),
+      ...(isGroup ? { openConversationId: recipient } : { userIds: [recipient] }),
+      msgKey,
+      msgParam: JSON.stringify(params),
     };
     const res = await fetch(url, {
       method: 'POST',
@@ -563,10 +595,9 @@ export class DingTalkChannelDriver extends BaseChannelDriver {
     if (!res.ok) {
       throw new Error(`DingTalk proactive send failed (HTTP ${res.status}): ${await res.text()}`);
     }
-    if (isGroup) return { delivered: true };
     const receipt = await res.json();
     if (!receipt.processQueryKey || receipt.invalidStaffIdList?.length || receipt.flowControlledStaffIdList?.length) {
-      throw new Error('DingTalk did not accept the message for the selected private recipient');
+      throw new Error('DingTalk did not accept the message for the selected recipient');
     }
     return { delivered: true, messageId: receipt.processQueryKey };
   }

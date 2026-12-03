@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
-import { deliverImReplyFiles, ImFileDeliveryError, recoverWeixinFileReply } from './outboundFile';
+import { deliverImReplyFiles, ImFileDeliveryError, recoverImImageReply, recoverWeixinFileReply } from './outboundFile';
 
 let root: string;
 let work: string;
@@ -107,4 +107,28 @@ test('resolves a selected table row only within a pending send request', async (
     expect(await recoverWeixinFileReply(selection, reply, work, [{ ...ask, content }, table])).toBe(reply);
   }
   expect(await recoverWeixinFileReply('表格里的第二个文件', reply, work, [ask, table])).toBe(reply);
+});
+
+test('delivers a first-turn screenshot or downloaded search image offered as a code path', async () => {
+  const image = path.join(work, '原图.png');
+  await writeFile(image, bytes);
+  const offer = '图片已保存到 `' + image + '`。 [来源](https://example.org/photo)';
+  for (const request of ['给我截一张图', '截一张图给我', '发一张猫图', '搜索一张猫的图片发送过来']) {
+    send.mockClear();
+    const reply = recoverImImageReply(request, offer, work);
+    expect(await deliverImReplyFiles(reply, work, send, true)).toMatchObject({ receipt });
+    expect(send).toHaveBeenCalledExactlyOnceWith({ name: '原图.png', dataBase64: bytes.toString('base64') });
+  }
+  for (const request of ['告诉我图片在哪里', '截图不要发给我', '只把图片路径发给我', '把图片发给小王']) {
+    expect(recoverImImageReply(request, offer, work)).toBe(offer);
+  }
+  const ambiguous = offer + ' 或 `./other.png`';
+  expect(recoverImImageReply('截图发我', ambiguous, work)).toBe(ambiguous);
+});
+
+test('a missing local image reports delivery failure and ordinary document links stay links', async () => {
+  await expect(deliverImReplyFiles('![截图](./desktop-shot.png)', work, send, true)).rejects.toBeInstanceOf(ImFileDeliveryError);
+  const link = '[参考文档](<./' + name + '>)';
+  expect(await deliverImReplyFiles(link, work, send, true)).toEqual({ text: link });
+  expect(send).not.toHaveBeenCalled();
 });

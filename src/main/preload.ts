@@ -246,6 +246,7 @@ import {
   type SiteUpdateAccessStatusInput,
   type SiteUpdateTitleInput,
 } from '../shared/site/constants';
+import { type SetSkillEnabledRequest, SkillIpcChannel } from '../shared/skills/constants';
 import { type SkinBackdropVisibility, SkinIpc } from '../shared/skin/constants';
 import type {
   SkinApplyResponse,
@@ -395,8 +396,8 @@ contextBridge.exposeInMainWorld('electron', {
   },
   skills: {
     list: () => ipcRenderer.invoke('skills:list'),
-    setEnabled: (options: { id: string; enabled: boolean }) =>
-      ipcRenderer.invoke('skills:setEnabled', options),
+    setEnabled: (options: SetSkillEnabledRequest) =>
+      ipcRenderer.invoke(SkillIpcChannel.SetEnabled, options),
     delete: (id: string) => ipcRenderer.invoke('skills:delete', id),
     download: (source: string) => ipcRenderer.invoke('skills:download', source),
     upgrade: (skillId: string, downloadUrl: string) =>
@@ -445,12 +446,19 @@ contextBridge.exposeInMainWorld('electron', {
     setEnabledByRegistryId: (options: { registryId: string; enabled: boolean }) =>
       ipcRenderer.invoke(McpIpcChannel.SetEnabledByRegistryId, options),
     retryLaunchResolution: (id: string) => ipcRenderer.invoke(McpIpcChannel.RetryLaunchResolution, id),
+    getToolStatus: (id: string) => ipcRenderer.invoke(McpIpcChannel.ToolStatus, id),
     toolsReady: (id: string) => ipcRenderer.invoke(McpIpcChannel.ToolsReady, id),
     listTools: (request: McpToolDiscoveryRequest) => ipcRenderer.invoke(McpIpcChannel.ListTools, request),
     fetchMarketplace: () => ipcRenderer.invoke(McpIpcChannel.FetchMarketplace),
     connectQichacha: () => ipcRenderer.invoke(McpIpcChannel.ConnectQichacha),
     oauthLogin: (id: string) => ipcRenderer.invoke(McpIpcChannel.OAuthLogin, id),
-    connectCli: (id: string) => ipcRenderer.invoke(McpIpcChannel.ConnectCli, id),
+    getWecomRecovery: () => ipcRenderer.invoke(McpIpcChannel.WecomRecovery),
+    onWecomRecoveryChanged: (callback: () => void) => {
+      const listener = () => callback();
+      ipcRenderer.on(McpIpcChannel.WecomRecoveryChanged, listener);
+      return () => ipcRenderer.removeListener(McpIpcChannel.WecomRecoveryChanged, listener);
+    },
+    connectCli: (id: string, restartInstall?: boolean) => ipcRenderer.invoke(McpIpcChannel.ConnectCli, id, restartInstall),
     onCliConnectProgress: (callback: (progress: CliConnectProgress) => void) => {
       const listener = (_event: Electron.IpcRendererEvent, progress: CliConnectProgress) => callback(progress);
       ipcRenderer.on(McpIpcChannel.CliConnectProgress, listener);
@@ -882,6 +890,7 @@ contextBridge.exposeInMainWorld('electron', {
       systemPrompt?: string;
       title?: string;
       activeSkillIds?: string[];
+      exampleConnectorId?: string;
       inheritedSkillIds?: string[];
       runtimeSkillIds?: string[];
       kitIds?: string[];

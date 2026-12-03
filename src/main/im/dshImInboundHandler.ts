@@ -31,7 +31,7 @@ import { stripThinkingBlocks } from './imReplyGuard';
 import { beginImReply } from './imReplyProgress';
 import { saveInboundFile } from './inboundFile';
 import type { DirectSessionRoute } from './legacyDirectSessionMapping';
-import { canDeliverImFiles, hasImFileReference, ImFileDeliveryError, recoverWeixinFileReply, WEIXIN_REPLY_INSTRUCTIONS } from './outboundFile';
+import { canDeliverImFiles, hasImFileReference, ImFileDeliveryError, imFileReplyInstruction, recoverImImageReply, recoverWeixinFileReply } from './outboundFile';
 import { findLegacyPopoMapping } from './popoSessionMapping';
 import type { IMSessionMapping, IMSettings, Platform } from './types';
 import { parseWeixinFileKeys } from './weixinFileReferences';
@@ -1022,7 +1022,7 @@ export class DshImInboundHandler {
     try {
       outcome = await this.runTurnAndAwaitOutcome(sessionId, modelPrompt, {
         turnOptions, isExistingSession,
-        imDeliveryInstruction: platform === RetainedImPlatform.Weixin ? WEIXIN_REPLY_INSTRUCTIONS : undefined,
+        imDeliveryInstruction: imFileReplyInstruction(platform),
         imSessionTitle: platform === RetainedImPlatform.Feishu && !topic ? groupTitle ?? feishuDirectTitle : undefined,
         agentId,
         cwd: resolvedCwd,
@@ -1073,10 +1073,16 @@ export class DshImInboundHandler {
       await this.sendReplySafe(platform, instanceId, chatId, text, effectiveReplyContext);
       return;
     }
-    const replyText = platform === RetainedImPlatform.Weixin && batch.length === 1
-      ? await recoverWeixinFileReply(latestEvent.text, assistantReply, session.cwd || resolvedCwd, session.messages?.filter(m => beforeMessageIds.has(m.id)))
-      : assistantReply;
-    const fileWorkspace = canDeliverImFiles(platform) && hasImFileReference(replyText) ? session.cwd || resolvedCwd : undefined;
+    const workspace = session.cwd || resolvedCwd;
+    let replyText = assistantReply;
+    if (batch.length === 1) {
+      if (platform === RetainedImPlatform.Weixin) {
+        replyText = await recoverWeixinFileReply(latestEvent.text, assistantReply, workspace, session.messages?.filter(m => beforeMessageIds.has(m.id)));
+      } else if (platform === RetainedImPlatform.WeCom || platform === RetainedImPlatform.Feishu || platform === RetainedImPlatform.DingTalk) {
+        replyText = recoverImImageReply(latestEvent.text, assistantReply, workspace);
+      }
+    }
+    const fileWorkspace = canDeliverImFiles(platform) && hasImFileReference(replyText) ? workspace : undefined;
     if (!fileWorkspace && await progress?.finish(replyText)) return;
     if (!replyText) {
       console.warn(

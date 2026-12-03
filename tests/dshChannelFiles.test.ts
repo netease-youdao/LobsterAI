@@ -136,3 +136,75 @@ test('downloads stop at the byte limit even without a declared Content-Length', 
   await expect(fetchBinaryWithLimit(url, { maxBytes: 10 })).rejects.toThrow('exceeds limit');
   expect(canceled).toHaveBeenCalledOnce();
 });
+
+const pixel = {
+  name: '桌面截图.png',
+  dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOQXGMEAAHZAPjhdm7IAAAAAElFTkSuQmCC',
+};
+
+test('Feishu uploads the original bytes then replies to the topic with its image key', async () => {
+  const { FeishuChannelDriver } = await import(driverDirectory + 'feishu.mjs');
+  const driver = new FeishuChannelDriver({ config: {} });
+  driver.getTenantAccessToken = async () => 'token';
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    requests.push(new URL(url).pathname);
+    if (init.body instanceof FormData) {
+      expect(new Headers(init.headers).has('content-type')).toBe(false);
+      expect(init.body.get('image_type')).toBe('message');
+      const blob = init.body.get('image') as File;
+      expect(blob.type).toBe('image/png');
+      expect(Buffer.from(await blob.arrayBuffer()).toString('base64')).toBe(pixel.dataBase64);
+      return Response.json({ code: 0, data: { image_key: 'img_uploaded' } });
+    }
+    expect(JSON.parse(String(init.body))).toEqual({ msg_type: 'image', content: '{"image_key":"img_uploaded"}', reply_in_thread: true });
+    return Response.json({ code: 0, data: { message_id: 'sent' } });
+  });
+  await expect(driver.sendFile({ chatId: 'room', file: pixel, replyContext: { replyToMessageId: 'original', replyInThread: true } }))
+    .resolves.toMatchObject({ messageId: 'sent' });
+  expect(requests).toEqual(['/open-apis/im/v1/images', '/open-apis/im/v1/messages/original/reply']);
+});
+
+test.each([false, true])('DingTalk delivers the uploaded original as a native attachment (group=%s)', async group => {
+  const { DingTalkChannelDriver } = await import(driverDirectory + 'dingtalk.mjs');
+  const driver = new DingTalkChannelDriver({ config: { clientId: 'robot', clientSecret: 'secret' } });
+  driver.getAppAccessToken = async () => 'robot-token';
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', async (input: string | URL, init: RequestInit) => {
+    const url = new URL(input);
+    requests.push(url.pathname);
+    if (url.pathname === '/gettoken') return Response.json({ errcode: 0, access_token: 'upload-token' });
+    if (url.pathname === '/media/upload') {
+      expect(url.searchParams.get('access_token')).toBe('upload-token');
+      expect(url.searchParams.get('type')).toBe('file');
+      const item = (init.body as FormData).get('media') as File;
+      expect(item.name).toBe(pixel.name);
+      expect(Buffer.from(await item.arrayBuffer()).toString('base64')).toBe(pixel.dataBase64);
+      return Response.json({ errcode: 0, media_id: '@uploaded' });
+    }
+    const body = JSON.parse(String(init.body));
+    expect(body).toMatchObject({ msgKey: 'sampleFile', ...(group ? { openConversationId: 'cidRoom' } : { userIds: ['Staff'] }) });
+    expect(JSON.parse(body.msgParam)).toEqual({ mediaId: '@uploaded', fileName: pixel.name, fileType: 'png' });
+    return Response.json({ processQueryKey: 'sent' });
+  });
+  await expect(driver.sendFile({ chatId: 'cidRoom', replyContext: { conversationType: group ? '2' : '1', senderStaffId: 'Staff' }, file: pixel }))
+    .resolves.toMatchObject({ messageId: 'sent' });
+  expect(requests).toEqual(['/gettoken', '/media/upload', group ? '/v1.0/robot/groupMessages/send' : '/v1.0/robot/oToMessages/batchSend']);
+});
+
+test('WeCom uploads a screenshot with image type and sends the acknowledged image ID', async () => {
+  const { WeComChannelDriver } = await import(driverDirectory + 'wecom.mjs');
+  const bot = new WeComChannelDriver({ config: { botId: 'bot', secret: 'secret' } });
+  bot.sendWsFrameWithAck = vi.fn(async (cmd: string, _id: string, body: Record<string, unknown>) => {
+    if (cmd.endsWith('_init')) {
+      expect(body.type).toBe('image');
+      return { body: { upload_id: 'upload' } };
+    }
+    if (cmd.endsWith('_chunk')) expect(body.base64_data).toBe(pixel.dataBase64);
+    if (cmd.endsWith('_finish')) return { body: { media_id: 'uploaded' } };
+    if (cmd === 'aibot_send_msg') expect(body).toEqual({ chatid: 'room', msgtype: 'image', image: { media_id: 'uploaded' } });
+    return { body: {} };
+  });
+  await bot.sendFile({ chatId: 'room', file: pixel });
+  expect(bot.sendWsFrameWithAck).toHaveBeenCalledTimes(4);
+});
