@@ -14729,7 +14729,7 @@ if (!gotTheLock) {
   const MAX_READ_TEXT_FILE_BYTES = 2 * 1024 * 1024;
   ipcMain.handle(
     DialogIpc.ReadTextFile,
-    async (_event, filePath?: string, access?: ArtifactFileAccess): Promise<{ success: boolean; content?: string; size?: number; readBytes?: number; truncated?: boolean; error?: string }> => {
+    async (_event, filePath?: string, access?: ArtifactFileAccess, validateText?: boolean): Promise<{ success: boolean; content?: string; size?: number; readBytes?: number; validUtf8Text?: boolean; truncated?: boolean; error?: string }> => {
       try {
         if (typeof filePath !== 'string' || !filePath.trim()) {
           return { success: false, error: 'Missing file path' };
@@ -14750,9 +14750,34 @@ if (!gotTheLock) {
           const buffer = Buffer.alloc(bytesToRead);
           const { bytesRead } = await handle.read(buffer, 0, bytesToRead, 0);
           lease.assertAllowed();
+          const bytes = buffer.subarray(0, bytesRead);
+          let validUtf8Text: boolean | undefined;
+          if (validateText === true) {
+            validUtf8Text = false;
+            if (stat.size <= 200 * 1024 * 1024) {
+              const decoder = new TextDecoder('utf-8', { fatal: true });
+              const controls = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u;
+              try {
+                let valid = !controls.test(decoder.decode(bytes, { stream: true }));
+                let offset = bytesRead;
+                const chunk = Buffer.alloc(Math.min(64 * 1024, stat.size - offset));
+                while (valid && offset < stat.size) {
+                  lease.assertAllowed();
+                  const read = await handle.read(chunk, 0, Math.min(stat.size - offset, chunk.length), offset);
+                  if (!read.bytesRead) break;
+                  valid = !controls.test(decoder.decode(chunk.subarray(0, read.bytesRead), { stream: true }));
+                  offset += read.bytesRead;
+                }
+                const after = await handle.stat();
+                validUtf8Text = valid && offset === stat.size && !controls.test(decoder.decode())
+                  && after.dev === stat.dev && after.ino === stat.ino && after.ctimeMs === stat.ctimeMs;
+              } catch { validUtf8Text = false; }
+            }
+          }
           return {
             success: true,
-            content: buffer.subarray(0, bytesRead).toString('utf8'),
+            content: bytes.toString('utf8'),
+            ...(validUtf8Text !== undefined ? { validUtf8Text } : {}),
             size: stat.size,
             readBytes: bytesRead,
             truncated,

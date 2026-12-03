@@ -111,7 +111,7 @@ import {
   type Artifact,
   type ArtifactType,
   ArtifactTypeValue,
-  PREVIEWABLE_ARTIFACT_TYPES,
+  isConversationPreview,
 } from '@/types/artifact';
 import { revealLocalPathWithToast } from '@/utils/localFileActions';
 
@@ -997,7 +997,7 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
     onLocalServiceDeploymentRequestConsumed?.(requestId);
   }, [localServiceDeploymentRequest?.requestId, onLocalServiceDeploymentRequestConsumed]);
 
-  const previewableArtifacts = artifacts.filter(a => PREVIEWABLE_ARTIFACT_TYPES.has(a.type));
+  const previewableArtifacts = artifacts.filter(a => isConversationPreview(a));
   const artifactsById = useMemo(
     () => new Map(artifacts.map(artifact => [artifact.id, artifact])),
     [artifacts],

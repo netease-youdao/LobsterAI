@@ -57,7 +57,7 @@ describe('library type policy', () => {
     expect(remoteFileLocalLimit('report.md', true)).toBe(5 * 1024 * 1024);
   });
 
-  test.each('html htm svg zip exe bin bmp avif log tsv xls mp3 wav m4a mp4 mov webm'.split(' '))(
+  test.each('svg zip exe bin bmp avif log tsv xls mp3 wav m4a mp4 mov webm'.split(' '))(
     'does not broaden remote output support to %s',
     extension => {
       expect(remoteFileLocalLimit(`output.${extension}`, true)).toBeNull();

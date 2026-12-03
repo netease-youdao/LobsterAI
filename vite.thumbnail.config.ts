@@ -23,12 +23,16 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
+    assetsDir: 'library-preview-assets',
     // The main renderer build runs first and owns the dist directory.
     emptyOutDir: false,
     sourcemap: true,
     minify: false,
     rollupOptions: {
-      input: path.resolve(__dirname, 'library-thumbnail.html'),
+      input: {
+        thumbnail: path.resolve(__dirname, 'library-thumbnail.html'),
+        remoteDocument: path.resolve(__dirname, 'remote-document-preview.html'),
+      },
     },
   },
 });

@@ -116,7 +116,7 @@ import {
   setPlanConfirmationHandled,
 } from '../../store/slices/coworkSlice';
 import type { Artifact } from '../../types/artifact';
-import { ArtifactTypeValue, PREVIEWABLE_ARTIFACT_TYPES } from '../../types/artifact';
+import { ArtifactTypeValue, isConversationPreview } from '../../types/artifact';
 import type {
   CoworkImageAttachment,
   CoworkMessage,
@@ -6655,7 +6655,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
     const turnMessageIds = getTurnMessageIds(pendingTurn);
     const turnArtifacts = rawSessionArtifacts.filter(
-      artifact => turnMessageIds.has(artifact.messageId) && PREVIEWABLE_ARTIFACT_TYPES.has(artifact.type),
+      artifact => turnMessageIds.has(artifact.messageId) && isConversationPreview(artifact),
     );
     const artifact = selectAutoPreviewArtifact(
       turnArtifacts,
@@ -7017,7 +7017,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       const assistantRailMessageId = getAssistantRailMessageId(turn);
 
       const turnArtifacts = rawSessionArtifacts.filter(
-        a => turnMessageIds.has(a.messageId) && PREVIEWABLE_ARTIFACT_TYPES.has(a.type)
+        a => turnMessageIds.has(a.messageId) && isConversationPreview(a)
       );
       // Subagents spawned in this turn that are still working keep the
       // turn's process unfolded until they finish.

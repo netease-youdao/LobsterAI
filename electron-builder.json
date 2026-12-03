@@ -302,6 +302,7 @@
   "includeSubNodeModules": true,
   "asarUnpack": [
     "dist-electron/remoteFileSnapshotWorker.cjs",
+    "dist-electron/remoteWorkbookPreviewWorker.js",
     "dist-electron/remoteProjectionWorker.js",
     "dist-electron/remoteLiveProjectionWorker.js",
     "dist-electron/remoteNetworkWorker.js",

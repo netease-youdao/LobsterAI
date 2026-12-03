@@ -1,10 +1,11 @@
 import fs from 'fs';
 import path from 'path';
 
+import { hasSuccessfulFileProducer } from '../../shared/artifactPreview/declaredFiles';
 import { getLibraryArtifactTypeForExtension, LibraryOrigin, LibraryRelationKind } from '../../shared/library/constants';
 import type { LibraryArtifactCandidate } from '../../shared/library/types';
 import type { RemoteOwner } from '../../shared/remote/constants';
-import { type RemoteFilePolicy, RemoteFileReason, remoteFileRule } from '../../shared/remote/files';
+import { negotiatedArtifactRule, previewRequiresUtf8, type RemoteFilePolicy, RemoteFileReason, remoteFileRule } from '../../shared/remote/files';
 import type { LibraryIndexedFile } from '../library/libraryLocalStore';
 import { sameOwner } from './canonical';
 import { captureDeliveryBaseline, changedDeliveredFile, deliveredFileDeclarations, type DeliveryBaseline, RemoteFileDeliveryKind } from './remoteDeliveredFiles';
@@ -32,8 +33,6 @@ interface PendingRun {
 }
 interface DeliveryMessage { id: string; type: string; content: string | null; metadata: Record<string, unknown> }
 const terminal = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
-const writeTools = new Set(['write', 'edit', 'multiedit', 'write_file', 'edit_file', 'create_file']);
-const shellTools = new Set(['exec', 'bash', 'pwsh']);
 const MAX_PENDING_RUNS = 32;
 const MAX_FINAL_AGE_MS = 10 * 60_000;
 
@@ -118,24 +117,8 @@ export class RemoteDeliveredFileSync {
     } catch { return false; }
   }
 
-  private hasSuccessfulProducer(messages: DeliveryMessage[]): boolean {
-    return messages.some(result => {
-      if (result.type !== 'tool_result' || result.metadata.isFinal !== true || result.metadata.isError === true
-        || result.metadata.isStreaming === true || typeof result.metadata.toolUseId !== 'string') return false;
-      const call = messages.find(message => message.type === 'tool_use' && message.metadata.toolUseId === result.metadata.toolUseId);
-      const toolName = String(call?.metadata.toolName || '').toLowerCase();
-      if (writeTools.has(toolName)) return true;
-      if (toolName === 'str_replace_editor') {
-        const input = call?.metadata.toolInput as { command?: string } | undefined;
-        return ['create', 'str_replace', 'insert'].includes(input?.command ?? '');
-      }
-      const details = result.metadata.toolResultDetails as { exitCode?: unknown; status?: unknown } | undefined;
-      return shellTools.has(toolName) && details?.exitCode === 0 && details.status !== 'running';
-    });
-  }
-
   async collect(owner: RemoteOwner, policy: RemoteFilePolicy, current: (sessionId: string) => boolean,
-    accept: (sessionId: string, messageId: string, runId: string, filePath: string, snapshot: RemoteFileSnapshot) => boolean): Promise<void> {
+    accept: (sessionId: string, messageId: string, runId: string, filePath: string, snapshot: RemoteFileSnapshot, assert: () => void) => boolean | Promise<boolean>): Promise<void> {
     if (!policy.features.artifactPublish || !this.deps.recordArtifact) return;
     for (const [sessionId, entry] of [...this.pending].slice(0, MAX_PENDING_RUNS)) {
       const telemetry = captureRemoteFileTelemetry(owner, { local_session_id: sessionId, run_id: entry.runId, direction: Telemetry.Artifact, operation_kind: 'file_publication' });
@@ -159,7 +142,7 @@ export class RemoteDeliveredFileSync {
         remoteFileDiagnostic('delivery_discarded', { sessionId, runId: entry.runId, reason: !final ? 'FINAL_REPLY_MISSING' : 'FINAL_REPLY_TOO_LARGE', messageCount: messages.length });
         this.pending.delete(sessionId); continue;
       }
-      const produced = this.hasSuccessfulProducer(messages);
+      const produced = hasSuccessfulFileProducer(messages);
       let retry = false;
       const declarations = deliveredFileDeclarations(final.content, entry.cwd);
       remoteFileDiagnostic('delivery_scan', { sessionId, runId: run.runId, messageId: final.id, messageCount: messages.length, declarationCount: declarations.length, produced });
@@ -180,11 +163,13 @@ export class RemoteDeliveredFileSync {
           assert();
           const receipt = await changedDeliveredFile(entry.baseline, filePath, finishedAt + 1, valid, explicitMedia,
             reason => remoteFileDiagnostic('delivery_skipped', { ...context, reason }));
-          const detectedType = getLibraryArtifactTypeForExtension(path.extname(filePath));
           if (!receipt) continue;
-          const policyReason = remoteFileRule(policy, path.basename(filePath), receipt.sizeBytes, true);
+          const name = path.basename(filePath);
+          const negotiated = negotiatedArtifactRule(policy, name);
+          const detectedType = negotiated?.previewKind ?? getLibraryArtifactTypeForExtension(path.extname(filePath));
+          const policyReason = remoteFileRule(policy, name, receipt.sizeBytes, true);
           if (!detectedType || policyReason) { remoteFileDiagnostic('delivery_skipped', { ...context, reason: policyReason || 'ARTIFACT_TYPE_UNKNOWN' }); continue; }
-          snapshot = await captureRemoteFileSnapshot(filePath, this.deps.cacheRoot, owner, 30 * 1024 * 1024, assert);
+          snapshot = await captureRemoteFileSnapshot(filePath, this.deps.cacheRoot, owner, Number(receipt.sizeBytes), assert, previewRequiresUtf8(negotiated?.previewKind, name));
           assert();
           if (snapshot.identity !== receipt.identity) throw new Error(RemoteFileReason.Source);
           const validateIndexed = (file: LibraryIndexedFile): void => {
@@ -203,12 +188,16 @@ export class RemoteDeliveredFileSync {
           const recorded = await this.deps.recordArtifact({ sessionId, messageId: final.id, filePath, detectedType,
             relationKind: explicitMedia ? LibraryRelationKind.Referenced : LibraryRelationKind.Modified, relatedAt: finishedAt, origin: LibraryOrigin.Conversation }, owner, assert, validateIndexed);
           assert();
-          if (!recorded || !accept(sessionId, final.id, run.runId, filePath, snapshot)) throw new Error(RemoteFileReason.Source);
+          if (!recorded || !await accept(sessionId, final.id, run.runId, filePath, snapshot, assert)) throw new Error(RemoteFileReason.Source);
           retained = true;
           entry.captured.add(filePath);
           remoteFileDiagnostic('delivery_enqueued', { ...context, sizeBytes: snapshot.sizeBytes });
           telemetry.emit(Telemetry.Stage, { stage: Telemetry.Snapshot, outcome: Telemetry.Succeeded });
-        } catch (error) { retry = true; remoteFileDiagnostic('delivery_retry', { ...context, reason: remoteFileTelemetryReason(error) }); telemetry.emit(Telemetry.Stage, { stage: Telemetry.Snapshot, outcome: Telemetry.Deferred, reason: remoteFileTelemetryReason(error) }); /* Retry privately; never reject the local task or alter ordinary file references. */ }
+        } catch (error) {
+          if (error instanceof Error && error.message === 'FILE_CONTENT_INVALID') {
+            remoteFileDiagnostic('delivery_skipped', { ...context, reason: error.message }); continue;
+          }
+          retry = true; remoteFileDiagnostic('delivery_retry', { ...context, reason: remoteFileTelemetryReason(error) }); telemetry.emit(Telemetry.Stage, { stage: Telemetry.Snapshot, outcome: Telemetry.Deferred, reason: remoteFileTelemetryReason(error) }); /* Retry privately; never reject the local task or alter ordinary file references. */ }
         finally { if (snapshot && !retained) await fs.promises.rm(snapshot.path, { force: true }).catch((): void => undefined); }
       }
       if (this.pending.get(sessionId) !== entry) continue;

@@ -477,6 +477,8 @@ describe('binary upload request isolation', () => {
       [artifact, 'POST', new ArrayBuffer(1)], [base + '/artifact-uploads/upload-1/complete', 'PUT', new ArrayBuffer(1)],
       [base + '/input-assets/asset-1/content', 'PUT', new ArrayBuffer(1)], [base + '/input-assets/asset-1/parts/0', 'PUT', new ArrayBuffer(1)],
       [base.replace('/v1', '/v2') + '/input-assets/asset-1/parts/1', 'PUT', new ArrayBuffer(1)],
+      [base + '/input-assets/upload-1/preview-bundle/parts/1', 'PUT', new ArrayBuffer(1)],
+      [base + '/input-assets/upload-1/compatible-preview/parts/1', 'PUT', new ArrayBuffer(1)],
       [asset, 'PUT', new Blob(['x'])], [asset, 'PUT', new Uint8Array(new SharedArrayBuffer(1))],
     ] as const) await expect(transport.queuedFetch(url, { method, body })).rejects.toThrow('REQUEST_INVALID');
     for (const [url, body] of [
