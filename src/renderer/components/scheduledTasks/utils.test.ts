@@ -156,6 +156,7 @@ describe('channelOptionMatchesSelection', () => {
     expect(channelOptionMatchesSelection(option, option.value, '12345678-bot')).toBe(true);
     expect(channelOptionMatchesSelection(option, option.value, '12345678')).toBe(true);
     expect(channelOptionMatchesSelection(option, option.value, '12345678-other')).toBe(false);
+    expect(channelOptionMatchesSelection({ ...option, filterAccountId: option.accountId }, option.value, '12345678')).toBe(false);
   });
 });
 
