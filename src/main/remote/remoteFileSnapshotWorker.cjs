@@ -57,7 +57,9 @@ function capture(args, cancel) {
   check(cancel);
   if (!path.isAbsolute(args.source) || fs.lstatSync(args.source).isSymbolicLink()) fail('FILE_SOURCE_CHANGED');
   const canonical = fs.realpathSync.native(args.source);
+  if (args.requireCanonical && canonical !== args.source) fail('FILE_SOURCE_CHANGED');
   const before = fs.statSync(canonical);
+  if (args.requireCanonical && before.nlink !== 1) fail('FILE_SOURCE_CHANGED');
   if (!before.isFile() || before.size < 1 || before.size > Math.min(args.maximumBytes, 50 * 1024 * 1024)) fail('FILE_TOO_LARGE');
   fs.mkdirSync(args.directory, { recursive: true, mode: 0o700 });
   admit(args.directory, before.size, cancel);

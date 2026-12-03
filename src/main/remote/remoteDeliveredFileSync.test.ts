@@ -143,6 +143,24 @@ describe('delivered files require live preparation and current successful-run ev
     await f.collect(); expect(f.accept).not.toHaveBeenCalled();
   });
 
+  test.each([true, false])('continued website requires the exact bytes written by this run (matches=%s)', async matches => {
+    const f = fixture(), folder = path.join(f.workspace, 'site'), entry = path.join(folder, 'index.html');
+    fs.mkdirSync(folder);
+    f.write('old site', entry);
+    await f.prepare();
+    const html = '<link rel="stylesheet" href="theme.css">';
+    f.message('write-use', 'tool_use', '', { toolName: 'write', toolUseId: 'w', toolInput: { file_path: entry, content: html } });
+    f.message('write-result', 'tool_result', '', { toolUseId: 'w', isFinal: true });
+    f.write(matches ? html : 'different bytes', entry);
+    f.write('body{color:green}', path.join(folder, 'theme.css'));
+    f.finish({ withoutTools: true, linkedPath: entry });
+    await f.collect({ ...policy, features: { ...policy.features, htmlPreviewBundle: true },
+      types: [...policy.types, { ...policy.types[0], extensions: ['html'] }] });
+    if (matches) expect(f.accept).toHaveBeenCalledWith('s', 'final', 'run1', entry,
+      expect.objectContaining({ sizeBytes: String(Buffer.byteLength(html)) }), expect.objectContaining({ sha256: expect.any(String) }));
+    else expect(f.accept).not.toHaveBeenCalled();
+  });
+
   test.each([false, true])('accepts a new or overwritten explicit deliverable (overwrite=%s)', async overwrite => {
     const f = fixture();
     if (overwrite) f.write('Old content');

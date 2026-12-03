@@ -17,6 +17,7 @@ import { fileRetryAllowed, nextFileRetry, RemoteFileContextRequired, RemoteFileR
 import { captureRemoteFileSnapshot, remoteFileCacheDirectory, type RemoteFileSnapshot, verifyRemoteFileSnapshot } from './remoteFileSnapshots';
 import { captureRemoteFileTelemetry, remoteFileRequestBytes, remoteFileRequestFailure, remoteFileRequestFailureFields, remoteFileRequestOperation, RemoteFileTelemetry as Telemetry,remoteFileTelemetryReason } from './remoteFileTelemetry';
 import { requestRemoteFilePart } from './remoteFileTransferLog';
+import { captureHtmlPreview } from './remoteHtmlPreview';
 import { capturePreparedInputSnapshot, type RemotePreparedInputSource } from './remotePreparedInputSnapshots';
 import type { RemoteStore } from './remoteStore';
 import { archivedRemoteSyncReferences } from './remoteSyncTargetStore';
@@ -26,7 +27,7 @@ import { withRemoteTelemetryRequest } from './remoteTelemetryTransport';
 interface Source { id: string; file_path: string; file_name: string; file_identity: string; updated_at: number; message_id: string; run_id: string; session_id: string }
 interface Publication {
   publicationId: string; captureSequence: string; messageId: string; runId: string; fileName: string; mimeType: string;
-  snapshot: RemoteFileSnapshot; terminal: boolean; expectedLatestVersion?: string; assetId?: string; artifactVersion?: string;
+  snapshot: RemoteFileSnapshot; preview?: RemoteFileSnapshot; terminal: boolean; expectedLatestVersion?: string; assetId?: string; artifactVersion?: string;
   generation?: string;
 }
 interface ArtifactJob {
@@ -212,7 +213,7 @@ export class RemoteFileSync {
         telemetry.emit(Telemetry.Stage, { stage: Telemetry.Validate, outcome: Telemetry.Failed, operation_kind: 'file_policy', reason: Telemetry.ResponseInvalid }); return;
       }
       this.policy = policy; this.policyAt = Date.now(); this.policyRetryAt = 0;
-      remoteFileDiagnostic('policy_received', { artifactPublish: policy.features.artifactPublish, artifactDownload: policy.features.artifactDownload, typeCount: policy.types.length });
+      remoteFileDiagnostic('policy_received', { artifactPublish: policy.features.artifactPublish, artifactDownload: policy.features.artifactDownload, htmlPreviewBundle: policy.features.htmlPreviewBundle === true, htmlAllowed: !remoteFileRule(policy, 'entry.html', '1', true), typeCount: policy.types.length });
     }
     this.fileHealth = { degraded: false, pending: 0 };
     if (Date.now() - this.cleanupAt > 3_600_000) {
@@ -223,7 +224,7 @@ export class RemoteFileSync {
     if (this.canUploadInput()) await this.inputs(connection);
     if (!this.policy?.features.artifactPublish || !this.current(connection)) return;
     await this.delivered.collect(connection.owner, this.policy, sessionId => this.current(connection, sessionId),
-      (sessionId, messageId, runId, filePath, snapshot) => {
+      (sessionId, messageId, runId, filePath, snapshot, preview) => {
         if (!this.current(connection, sessionId)) return false;
         const sync = this.deps.store.sync(sessionId);
         if (!sync || sync.device_id !== connection.deviceId) return false;
@@ -231,7 +232,7 @@ export class RemoteFileSync {
         if (!source) return false;
         const { key, job } = this.getJob(connection, source);
         // The immutable bytes were sealed after completion: publish current/latest, never fabricate a terminal version.
-        this.enqueueSnapshot(source, job, snapshot, false);
+        this.enqueueSnapshot(source, job, snapshot, false, preview);
         job.reason = undefined; job.terminalRuns.push(runId);
         this.save(connection, key, job);
         return true;
@@ -369,7 +370,7 @@ export class RemoteFileSync {
       if (value.owner.userId === connection.owner.userId) for (const item of value.attachments) if (item.snapshot) references.add(item.snapshot.path);
     for (const { value } of this.deps.store.entries<InputJob>('desktopAsset:')) if (value.owner.userId === connection.owner.userId && value.snapshot) references.add(value.snapshot.path);
     for (const { value } of this.deps.store.entries<ArtifactJob>('fileOutput:')) if (value.owner.userId === connection.owner.userId)
-      for (const pending of value.queue) references.add(pending.snapshot.path);
+      for (const pending of value.queue) { references.add(pending.snapshot.path); if (pending.preview) references.add(pending.preview.path); }
     const accountRoot = path.dirname(remoteFileCacheDirectory(this.deps.cacheRoot, connection.owner));
     const scopes = await fs.promises.opendir(accountRoot, { bufferSize: 64 }).catch((): null => null);
     if (!scopes) return;
@@ -450,10 +451,10 @@ export class RemoteFileSync {
     }
     return { key, job };
   }
-  private enqueueSnapshot(source: Source, job: ArtifactJob, snapshot: RemoteFileSnapshot, final: boolean): void {
+  private enqueueSnapshot(source: Source, job: ArtifactJob, snapshot: RemoteFileSnapshot, final: boolean, preview?: RemoteFileSnapshot): void {
     job.captureSequence = String(BigInt(job.captureSequence) + 1n);
     job.queue.push({ publicationId: randomUUID(), captureSequence: job.captureSequence, messageId: source.message_id, runId: source.run_id,
-      fileName: path.basename(source.file_name), mimeType: mime(source.file_name), snapshot, terminal: final });
+      fileName: path.basename(source.file_name), mimeType: mime(source.file_name), snapshot, preview, terminal: final });
     job.lastCaptureAt = Date.now(); job.dirtyAt = undefined;
     if (job.reason !== RemoteFileReason.Final) job.reason = undefined;
   }
@@ -488,7 +489,8 @@ export class RemoteFileSync {
     try {
       assert();
       if (snapshot.identity !== `${before.dev}:${before.ino}:${before.size}:${before.mtimeMs}:${before.ctimeMs}`) throw new Error(RemoteFileReason.Source);
-      this.enqueueSnapshot(source, job, snapshot, false);
+      const preview = await captureHtmlPreview(source.file_path, snapshot, this.policy, this.deps.cacheRoot, connection.owner, assert, p => this.deps.access(p));
+      this.enqueueSnapshot(source, job, snapshot, false, preview);
     } catch (error) { await fs.promises.rm(snapshot.path, { force: true }); throw error; }
   }
   private async observe(connection: Connection): Promise<void> {
@@ -675,6 +677,7 @@ export class RemoteFileSync {
     };
     if (!current()) throw new Error(RemoteFileReason.Access);
     const sha256 = await verifyRemoteFileSnapshot(pending.snapshot, current);
+    const bundleHash = pending.preview ? await verifyRemoteFileSnapshot(pending.preview, current) : undefined;
     if (!job.artifactId) {
       const registered = await this.json(connection, `/devices/${escapeId(connection.deviceId)}/artifacts`, {
         localArtifactId: job.localArtifactId, sessionId: job.sessionId, messageId: pending.messageId, runId: pending.runId, name: job.name,
@@ -686,10 +689,10 @@ export class RemoteFileSync {
     // Query authoritative state before retrying an unknown publish result or advancing the queue.
     const manifest = await this.json(connection, `/sessions/${escapeId(job.sessionId)}/artifacts/${escapeId(job.artifactId)}`) as RemoteArtifactManifest;
     job.latest = manifest.latest; job.revision = manifest.revision;
-    if (pending.artifactVersion && manifest.latest?.artifactVersion === pending.artifactVersion && manifest.latest.sha256 === sha256) {
+    if (pending.artifactVersion && manifest.latest?.artifactVersion === pending.artifactVersion && manifest.latest.sha256 === sha256 && manifest.latest.previewBundle?.sha256 === bundleHash) {
       await this.finish(connection, key, job, pending); return;
     }
-    if (!pending.assetId && manifest.latest?.sha256 === sha256) {
+    if (!pending.assetId && manifest.latest?.sha256 === sha256 && manifest.latest.previewBundle?.sha256 === bundleHash) {
       // Reuse verified bytes while still giving the new message a current/latest reference.
       pending.artifactVersion = manifest.latest.artifactVersion;
       await this.finish(connection, key, job, pending); return;
@@ -712,6 +715,7 @@ export class RemoteFileSync {
         upload = await this.json(connection, `${artifactPath}/versions`, {
           publicationId: pending.publicationId, expectedLatestVersion: pending.expectedLatestVersion, captureSequence: pending.captureSequence,
           messageId: pending.messageId, runId: pending.runId, fileName: pending.fileName, mimeType: pending.mimeType, sizeBytes: pending.snapshot.sizeBytes, sha256,
+          ...(pending.preview && { previewBundle: { sizeBytes: pending.preview.sizeBytes, sha256: bundleHash } }),
         });
         if (!safeId(upload.assetId) || !/^[1-9]\d*$/u.test(upload.artifactVersion)) throw new Error(RemoteFileReason.Transfer);
         pending.assetId = upload.assetId; pending.artifactVersion = upload.artifactVersion;
@@ -724,33 +728,41 @@ export class RemoteFileSync {
     if (upload.writerGeneration !== connection.generation) upload = await this.json(connection, `/artifact-uploads/${escapeId(pending.assetId!)}/resume`, { publicationId: pending.publicationId, sha256 });
     pending.generation = connection.generation; this.save(connection, key, job);
     const uploadPath = `/artifact-uploads/${escapeId(pending.assetId!)}`;
-    if (upload.status !== 'ready' && upload.status !== 'published') {
-      const partBytes = Number(upload.partBytes), partCount = Number(upload.partCount), size = Number(pending.snapshot.sizeBytes);
-      if (!Number.isInteger(partBytes) || partBytes < 1 || partBytes > 4 * 1024 * 1024 || partCount !== Math.ceil(size / partBytes) || !Array.isArray(upload.completedParts)
-        || upload.completedParts.some((value: unknown) => !Number.isInteger(value) || Number(value) < 1 || Number(value) > partCount)) throw new Error(RemoteFileReason.Transfer);
-      const handle = await fs.promises.open(pending.snapshot.path, 'r');
-      let sent = false;
-      try {
-        for (let partNo = 1; partNo <= partCount; partNo++) {
-          if (!current()) throw new Error(RemoteFileReason.Access);
-          if (upload.completedParts.includes(partNo)) continue;
-          if (sent) return;
-          const offset = (partNo - 1) * partBytes, length = Math.min(partBytes, size - offset), buffer = new Uint8Array(length);
-          let read = 0;
-          while (read < length) { const chunk = await handle.read(buffer, read, length - read, offset + read); if (!chunk.bytesRead) throw new Error(RemoteFileReason.Source); read += chunk.bytesRead; }
-          const digest = createHash('sha256').update(buffer).digest('hex');
-          // Electron computes Content-Length from these fixed bytes; setting it manually rejects net.fetch.
-          await this.request(connection, `${uploadPath}/parts/${partNo}`, { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream', 'X-Content-SHA256': digest }, body: buffer.buffer });
-          telemetry.emit(Telemetry.File, { phase: Telemetry.Upload, outcome: Telemetry.Succeeded, part_count: 1, bytes: buffer.byteLength });
-          sent = true; job.retry = undefined; job.retryAt = undefined; this.save(connection, key, job);
-        }
-      } finally { await handle.close(); }
-      await this.json(connection, `${uploadPath}/complete`, { sha256 });
-      telemetry.emit(Telemetry.File, { phase: Telemetry.Complete, outcome: Telemetry.Succeeded });
+    const transfer = async (uploadPath: string, upload: Record<string, any>, snapshot: RemoteFileSnapshot, sha256: string): Promise<boolean> => {
+      if (upload.status !== 'ready' && upload.status !== 'published') {
+        const partBytes = Number(upload.partBytes), partCount = Number(upload.partCount), size = Number(snapshot.sizeBytes);
+        if (!Number.isInteger(partBytes) || partBytes < 1 || partBytes > 4 * 1024 * 1024 || partCount !== Math.ceil(size / partBytes) || !Array.isArray(upload.completedParts)
+          || upload.completedParts.some((value: unknown) => !Number.isInteger(value) || Number(value) < 1 || Number(value) > partCount)) throw new Error(RemoteFileReason.Transfer);
+        const handle = await fs.promises.open(snapshot.path, 'r');
+        let sent = false;
+        try {
+          for (let partNo = 1; partNo <= partCount; partNo++) {
+            if (!current()) throw new Error(RemoteFileReason.Access);
+            if (upload.completedParts.includes(partNo)) continue;
+            if (sent) return false;
+            const offset = (partNo - 1) * partBytes, length = Math.min(partBytes, size - offset), buffer = new Uint8Array(length);
+            let read = 0;
+            while (read < length) { const chunk = await handle.read(buffer, read, length - read, offset + read); if (!chunk.bytesRead) throw new Error(RemoteFileReason.Source); read += chunk.bytesRead; }
+            const digest = createHash('sha256').update(buffer).digest('hex');
+            // Electron computes Content-Length from these fixed bytes; setting it manually rejects net.fetch.
+            await this.request(connection, `${uploadPath}/parts/${partNo}`, { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream', 'X-Content-SHA256': digest }, body: buffer.buffer });
+            telemetry.emit(Telemetry.File, { phase: Telemetry.Upload, outcome: Telemetry.Succeeded, part_count: 1, bytes: buffer.byteLength });
+            sent = true; job.retry = undefined; job.retryAt = undefined; this.save(connection, key, job);
+          }
+        } finally { await handle.close(); }
+        await this.json(connection, `${uploadPath}/complete`, { sha256 });
+        telemetry.emit(Telemetry.File, { phase: Telemetry.Complete, outcome: Telemetry.Succeeded });
+      }
+      return true;
+    };
+    if (!await transfer(uploadPath, upload, pending.snapshot, sha256)) return;
+    if (pending.preview && bundleHash) {
+      const previewPath = uploadPath + '/preview-bundle';
+      if (!await transfer(previewPath, await this.json(connection, previewPath), pending.preview, bundleHash)) return;
     }
     if (!current()) throw new Error(RemoteFileReason.Access);
     const published = await this.json(connection, `${artifactPath}/versions/${escapeId(pending.artifactVersion!)}/publish`, { publicationId: pending.publicationId }) as RemoteArtifactManifest;
-    if (!published.latest || published.latest.sha256 !== sha256 || published.latest.artifactVersion !== pending.artifactVersion) throw new Error(RemoteFileReason.Source);
+    if (!published.latest || published.latest.sha256 !== sha256 || published.latest.previewBundle?.sha256 !== bundleHash || published.latest.artifactVersion !== pending.artifactVersion) throw new Error(RemoteFileReason.Source);
     telemetry.emit(Telemetry.File, { phase: Telemetry.Publish, outcome: Telemetry.Succeeded });
     job.latest = published.latest; job.revision = published.revision;
     await this.finish(connection, key, job, pending);
@@ -793,9 +805,9 @@ export class RemoteFileSync {
     if (job.reason !== RemoteFileReason.Final) job.reason = undefined;
     job.retry = undefined; job.retryAt = undefined; this.save(connection, key, job);
     remoteFileDiagnostic('publication_finished', { sessionId: job.localSessionId, remoteSessionId: job.sessionId, runId: pending.runId, messageId: pending.messageId,
-      localArtifactId: job.localArtifactId, artifactId: job.artifactId, version: job.latest.artifactVersion, referenced: Boolean(job.references[pending.messageId]), pinned: pending.terminal });
+      localArtifactId: job.localArtifactId, artifactId: job.artifactId, version: job.latest.artifactVersion, previewBundleBytes: job.latest.previewBundle?.sizeBytes, referenced: Boolean(job.references[pending.messageId]), pinned: pending.terminal });
     telemetry.emit(Telemetry.File, { phase: Telemetry.LocalCommit, outcome: Telemetry.Succeeded });
-    await fs.promises.rm(pending.snapshot.path, { force: true }).catch(error => { telemetry.emit(Telemetry.Stage, { stage: Telemetry.Cleanup, outcome: Telemetry.Deferred, reason: remoteFileTelemetryReason(error) }); });
+    for (const file of [pending.snapshot, pending.preview]) if (file) await fs.promises.rm(file.path, { force: true }).catch(error => { telemetry.emit(Telemetry.Stage, { stage: Telemetry.Cleanup, outcome: Telemetry.Deferred, reason: remoteFileTelemetryReason(error) }); });
   }
   private projection(sessionId: string, messageId: string): RemoteArtifactProjection[] {
     const connection = this.connection;

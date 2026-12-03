@@ -7,7 +7,7 @@ export const RemoteFileReason = {
 } as const;
 export interface RemoteFilePolicy {
   policyVersion: string;
-  features: { inputUpload: boolean; desktopInputSync: boolean; artifactPublish: boolean; artifactDownload: boolean };
+  features: { inputUpload: boolean; desktopInputSync: boolean; artifactPublish: boolean; artifactDownload: boolean; htmlPreviewBundle?: boolean };
   types: Array<{ category: string; extensions: string[]; maxFileBytes: string; inputAllowed: boolean; artifactAutoSync: boolean }>;
   limits: { partBytes: string; maxInputCount: number; maxInputBytes: string; maxImageBytes: string;
     maxTaskArtifactCount: number; maxTaskArtifactBytes: string };
@@ -15,13 +15,13 @@ export interface RemoteFilePolicy {
 export interface RemoteArtifactManifest {
   artifactId: string; sessionId: string; name: string; revision: string; availability: string;
   latestVersion: string; lastCaptureSequence: string; pendingArtifactVersion: string | null;
-  latest: { artifactVersion: string; assetId: string; assetVersion: string; fileName?: string; mimeType: string; sizeBytes: string; sha256: string } | null;
+  latest: { artifactVersion: string; assetId: string; assetVersion: string; previewBundle?: { sha256: string; sizeBytes: string }; fileName?: string; mimeType: string; sizeBytes: string; sha256: string } | null;
 }
 export function remoteFileLocalLimit(fileName: string, output: boolean): number | null {
   const extension = fileName.includes('.') ? fileName.split('.').pop()!.toLowerCase() : '';
   const groups: Array<[string, number]> = [
-    ['md txt csv json yaml yml xml js jsx ts tsx py java c cpp h hpp go rs sh sql css' + (output ? ' html htm' : ''), 5],
-    ['png jpg jpeg webp gif', 10], ['pdf docx xlsx pptx', 30],
+    ['md txt csv json yaml yml xml js jsx ts tsx py java c cpp h hpp go rs sh sql css', 5],
+    ...(output ? [['html htm', 30]] as Array<[string, number]> : []), ['png jpg jpeg webp gif', 10], ['pdf docx xlsx pptx', 30],
     ...(!output ? [['mp3 wav m4a', 20], ['mp4 mov webm', 50]] as Array<[string, number]> : []),
   ];
   const limit = groups.find(([extensions]) => extensions.split(' ').includes(extension));

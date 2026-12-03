@@ -4,7 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 const CSS_IMPORT_PATTERN = /@import\s+(?:url\(\s*)?["']([^"')]+)["']\s*\)?/gi;
-const CSS_URL_PATTERN = /url\(\s*["']?([^"')]+)["']?\s*\)/gi;
+const CSS_URL_PATTERN = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"]+))\s*\)/gi;
 const JS_REFERENCE_PATTERNS = [
   /\bimport\s+(?:[^"']*?\s+from\s+)?["']([^"']+)["']/gi,
   /\bexport\s+[^"']*?\s+from\s+["']([^"']+)["']/gi,
@@ -75,7 +75,8 @@ function collectPatternReferences(content: string, patterns: RegExp[]): string[]
     pattern.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = pattern.exec(content))) {
-      if (match[1]) references.push(match[1]);
+      const target = match.slice(1).find(value => value);
+      if (target) references.push(target.trim());
     }
   }
   return references;
@@ -89,11 +90,12 @@ function scanJsReferences(content: string): string[] {
   return collectPatternReferences(content, JS_REFERENCE_PATTERNS);
 }
 
-function scanHtmlReferences(content: string): string[] {
+function scanHtmlReferences(content: string, embeddedOnly = false): string[] {
   const references: string[] = [];
   const $ = load(content);
 
   for (const { selector, attribute } of HTML_ATTRIBUTE_REFERENCES) {
+    if (embeddedOnly && (selector === 'a[href]' || selector === 'area[href]')) continue;
     $(selector).each((_, element) => {
       const value = $(element).attr(attribute);
       if (value) references.push(value);
@@ -107,6 +109,7 @@ function scanHtmlReferences(content: string): string[] {
     });
   }
 
+  if (embeddedOnly) $('script:not([src])').each((_, element) => { references.push(...scanJsReferences($(element).html() ?? '')); });
   $('style').each((_, element) => {
     references.push(...scanCssReferences($(element).html() ?? ''));
   });
@@ -123,10 +126,10 @@ function isScannableFile(filePath: string): boolean {
   return /\.(?:html?|css|mjs|cjs|js|svg)$/i.test(filePath);
 }
 
-function scanReferencesForFile(filePath: string, content: string): string[] {
+export function scanReferencesForFile(filePath: string, content: string, embeddedOnly = false): string[] {
   if (/\.css$/i.test(filePath)) return scanCssReferences(content);
   if (/\.(?:mjs|cjs|js)$/i.test(filePath)) return scanJsReferences(content);
-  if (/\.(?:html?|svg)$/i.test(filePath)) return scanHtmlReferences(content);
+  if (/\.(?:html?|svg)$/i.test(filePath)) return scanHtmlReferences(content, embeddedOnly);
   return [];
 }
 
