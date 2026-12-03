@@ -1,4 +1,5 @@
-export const cliConnectorIds = ['connector-wecom', 'connector-feishu', 'connector-dingtalk', 'baidu-drive'] as const;
+export const WECOM_CONNECTOR_ID = 'connector-wecom';
+export const cliConnectorIds = [WECOM_CONNECTOR_ID, 'connector-feishu', 'connector-dingtalk', 'baidu-drive'] as const;
 export type CliConnectorId = typeof cliConnectorIds[number];
 
 export const CliConnectStage = {
@@ -17,4 +18,14 @@ export interface CliConnectProgress {
 
 export function isCliConnectorId(id: unknown): id is CliConnectorId {
   return cliConnectorIds.some(supported => supported === id);
+}
+
+export interface WecomRecoveryTask {
+  sessionId: string;
+  failureId: string;
+}
+
+export interface WecomRecoveryState {
+  expired: boolean;
+  tasks: WecomRecoveryTask[];
 }

@@ -6,6 +6,7 @@ export interface Skill {
   name: string;
   description: string;
   enabled: boolean;       // Whether visible in popover
+  connectorInstalled?: boolean; // CLI connectors stay installed when switched off
   isOfficial: boolean;    // "官方" badge
   isBuiltIn: boolean;     // Bundled with app, cannot be deleted
   canDisable?: boolean;   // Core built-in skills cannot be disabled (false = always enabled)

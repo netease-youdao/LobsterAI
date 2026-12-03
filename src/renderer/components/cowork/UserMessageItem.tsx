@@ -11,6 +11,7 @@ import {
 import { expandPastedTextBlocks, extractPastedTextBlocks } from '../../../shared/cowork/pastedText';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import type { InstalledKitRecord, KitReference } from '../../../shared/kit/constants';
+import { getImConnectorChatChip, matchesBundledConnectorExample } from '../../data/mcpRegistry';
 import { readDurableImageDataUrl } from '../../services/attachmentIntake';
 import { i18nService } from '../../services/i18n';
 import { useImageEditSnapshots } from '../../services/imageEditSnapshots';
@@ -29,7 +30,6 @@ import EditIcon from '../icons/EditIcon';
 import GoalIcon from '../icons/GoalIcon';
 import MessageCopyIcon from '../icons/MessageCopyIcon';
 import SidebarKitsIcon from '../icons/SidebarKitsIcon';
-import SkillIcon from '../icons/SkillIcon';
 import BrowserAnnotationAttachmentBadge from './BrowserAnnotationAttachmentBadge';
 import BrowserAnnotationMessageAttachments, {
   type BrowserAnnotationAttachmentOpenPayload,
@@ -209,17 +209,16 @@ const buildKitDetail = (
 // Same chips, order and inline placement as the composer, so a sent message
 // reads the way it was typed; clicking one shows what the skill or kit does.
 const renderCapabilityChips = (
-  skills: Skill[],
+  skills: { id: string; detail: ContextChipDetail }[],
   kitReferences: KitReference[],
   kitSources: KitDetailSources,
   onOpenKit: (kitId: string) => void,
 ): React.ReactNode[] => [
-  ...skills.map(skill => (
+  ...skills.map(({ id, detail }) => (
     <ContextChipWithDetails
-      key={`skill:${skill.id}`}
-      icon={SkillIcon}
-      label={skill.name}
-      detail={buildSkillDetail(skill)}
+      key={`skill:${id}`}
+      label={detail.identifier ?? detail.name}
+      detail={detail}
       className="mr-1.5 align-top"
     />
   )),
@@ -281,6 +280,7 @@ const MessageImageThumbnail: React.FC<{
 const UserMessageItem: React.FC<{
   message: CoworkMessage;
   delivery?: React.ReactNode;
+  isSessionOpeningMessage?: boolean;
   skills: Skill[];
   marketplaceKits?: MarketplaceKit[];
   /** Session the message belongs to; used to resolve browser annotation screenshot assets. */
@@ -293,7 +293,7 @@ const UserMessageItem: React.FC<{
   onLocateSelectedText?: (sourceMessageId: string) => void;
   /** Opens the annotation restore view in the artifact panel. */
   onOpenAnnotation?: (message: CoworkMessage, payload: BrowserAnnotationAttachmentOpenPayload) => void;
-}> = React.memo(({ message, delivery, skills, marketplaceKits = [], sessionId, onReEdit, reEditDisabled, onSwitchVersion, versionSwitchDisabled, onLocateSelectedText, onOpenAnnotation }) => {
+}> = React.memo(({ message, delivery, isSessionOpeningMessage, skills, marketplaceKits = [], sessionId, onReEdit, reEditDisabled, onSwitchVersion, versionSwitchDisabled, onLocateSelectedText, onOpenAnnotation }) => {
   const [isHovered, setIsHovered] = useState(false);
   const [previewGallery, setPreviewGallery] = useState<ImagePreviewGalleryState | null>(null);
   const [attachmentPreviewIndex, setAttachmentPreviewIndex] = useState<number | null>(null);
@@ -330,9 +330,21 @@ const UserMessageItem: React.FC<{
   const copyContent = useMemo(() => expandPastedTextBlocks(message.content || ''), [message.content]);
 
   const messageSkillIds = Array.isArray(metadata?.skillIds) ? metadata.skillIds : [];
-  const messageSkills = messageSkillIds
-    .map(id => skills.find(s => s.id === id))
-    .filter((s): s is NonNullable<typeof s> => s !== undefined);
+  const messageSkills = messageSkillIds.flatMap((id): { id: string; detail: ContextChipDetail }[] => {
+    const exampleConnectorId = metadata?.exampleConnectorId;
+    if (id === exampleConnectorId || (exampleConnectorId === undefined && isSessionOpeningMessage
+      && matchesBundledConnectorExample(id, displayContent))) return [];
+    const connector = getImConnectorChatChip(id, i18nService.getLanguage());
+    if (connector) {
+      return [{ id, detail: {
+        ...connector,
+        kind: ContextChipDetailKind.Connector,
+        meta: [i18nService.t('contextChipSelectedConnector')],
+      } }];
+    }
+    const skill = skills.find(item => item.id === id);
+    return skill ? [{ id, detail: buildSkillDetail(skill) }] : [];
+  });
   const { installedKits, loading: kitCatalogLoading, ensureKitLoaded } = useKitDetailCatalog(marketplaceKits);
   const metadataKitReferences = Array.isArray(metadata?.kitReferences) ? metadata.kitReferences : [];
   const messageKitIds = Array.isArray(metadata?.kitIds) ? metadata.kitIds : [];

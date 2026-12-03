@@ -2,6 +2,7 @@ import { McpAuthMode } from '../../shared/mcp/auth';
 import { McpManagedProvider } from '../../shared/mcp/constants';
 import { NeteaseMail, NeteaseMailReadTools } from '../../shared/neteaseMail/constants';
 import { convertMarketplaceToRegistry } from '../services/mcpMarketplaceInstall';
+import { getRegistryEntryDisplayName, getRegistryEntryLocalizedDescription, type McpLanguage } from '../services/mcpRegistryPresentation';
 import { type McpFeaturedConnector, type McpRegistryEntry, McpRegistryEntryKind } from '../types/mcp';
 import catalog from './mcpRegistry.json';
 
@@ -47,6 +48,28 @@ export const qichachaEntry: McpRegistryEntry = {
 const bundledRegistry = convertMarketplaceToRegistry(catalog.servers);
 export const supportedMarketplaceEntries = [neteaseMailEntry, ...bundledRegistry, qichachaEntry];
 const bundledById = new Map(supportedMarketplaceEntries.map(entry => [entry.id, entry]));
+
+const imConnectorSkillIds = new Set(['connector-dingtalk', 'connector-feishu', 'connector-wecom']);
+
+/** Older example messages stored the connector skill ID without recording its source. */
+export function matchesBundledConnectorExample(skillId: string, text: string): boolean {
+  const entry = bundledById.get(skillId);
+  if (entry?.transportType !== 'skill') return false;
+  const prompt = text.trim();
+  return entry.connector?.examples_zh?.includes(prompt) === true
+    || entry.connector?.examples_en?.includes(prompt) === true;
+}
+
+export function getImConnectorChatChip(skillId: string, language: McpLanguage) {
+  if (!imConnectorSkillIds.has(skillId)) return undefined;
+  const entry = bundledById.get(skillId);
+  if (!entry) return undefined;
+  return {
+    name: getRegistryEntryDisplayName(entry, language),
+    iconUrl: entry.icon,
+    description: getRegistryEntryLocalizedDescription(entry, language),
+  };
+}
 
 function resolveFeaturedConnector(server: McpFeaturedConnector): McpRegistryEntry | undefined {
   const bundled = bundledById.get(server.id);

@@ -436,6 +436,21 @@ describe('DshImInboundHandler', () => {
     });
   });
 
+  test.each([RetainedImPlatform.WeCom, RetainedImPlatform.Feishu, RetainedImPlatform.DingTalk])('%s routes a first-turn image offer to native file delivery', async platform => {
+    const { handler, runtime, pushMessage, sendReply } = createFixture();
+    runtime.startSession.mockImplementationOnce(async (id: string) => {
+      pushMessage(id, { type: 'assistant', id: 'answer', content: '截图已保存到 `./desktop-shot.png`。' });
+      runtime.emit('complete', id);
+    });
+    await handler.enqueue({ platform, instanceId: 'bot', chatId: 'room', text: '截一张图发给我', chatType: 'direct' });
+    expect(runtime.startSession).toHaveBeenCalledOnce();
+    expect(runtime.continueSession).not.toHaveBeenCalled();
+    expect(sendReply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      platform, chatId: 'room', instanceId: 'bot', workspaceRoot: '/tmp/workspace',
+      text: expect.stringContaining('MEDIA:file:'),
+    }));
+  });
+
   test('creates a mapped Cowork session on first Weixin message, filters thinking blocks, and replies with contextToken', async () => {
     const { handler, runtime, sendReply, notifySessionsChanged, pushMessage } = createFixture();
 

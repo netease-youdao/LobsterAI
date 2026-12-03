@@ -31,7 +31,7 @@ import { stripThinkingBlocks } from './imReplyGuard';
 import { beginImReply } from './imReplyProgress';
 import { saveInboundFile } from './inboundFile';
 import type { DirectSessionRoute } from './legacyDirectSessionMapping';
-import { canDeliverImFiles, hasImFileReference, imDeliveryInstruction, ImFileDeliveryError, recoverImFileReply } from './outboundFile';
+import { canDeliverImFiles, hasImFileReference, imDeliveryInstruction, ImFileDeliveryError, recoverImFileReply, recoverImImageReply } from './outboundFile';
 import { findLegacyPopoMapping } from './popoSessionMapping';
 import type { IMSessionMapping, IMSettings, Platform } from './types';
 import { parseWeixinFileKeys } from './weixinFileReferences';
@@ -1073,10 +1073,15 @@ export class DshImInboundHandler {
       await this.sendReplySafe(platform, instanceId, chatId, text, effectiveReplyContext);
       return;
     }
-    const replyText = canDeliverImFiles(platform) && latestEvent.chatType !== ImPeerKind.Group && batch.length === 1
-      ? await recoverImFileReply(latestEvent.text, assistantReply, session.cwd || resolvedCwd, session.messages?.filter(m => beforeMessageIds.has(m.id)))
-      : assistantReply;
-    const fileWorkspace = canDeliverImFiles(platform) && hasImFileReference(replyText) ? session.cwd || resolvedCwd : undefined;
+    const workspace = session.cwd || resolvedCwd;
+    let replyText = assistantReply;
+    if (canDeliverImFiles(platform) && latestEvent.chatType !== ImPeerKind.Group && batch.length === 1) {
+      replyText = await recoverImFileReply(latestEvent.text, assistantReply, workspace, session.messages?.filter(m => beforeMessageIds.has(m.id)));
+      if (replyText === assistantReply && (platform === RetainedImPlatform.WeCom || platform === RetainedImPlatform.Feishu || platform === RetainedImPlatform.DingTalk)) {
+        replyText = recoverImImageReply(latestEvent.text, assistantReply, workspace);
+      }
+    }
+    const fileWorkspace = canDeliverImFiles(platform) && hasImFileReference(replyText) ? workspace : undefined;
     if (!fileWorkspace && await progress?.finish(replyText)) return;
     if (!replyText) {
       console.warn(
