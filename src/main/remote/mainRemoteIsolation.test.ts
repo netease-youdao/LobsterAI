@@ -7,7 +7,6 @@ import vm from 'vm';
 
 import { AuthRefreshFailureKind, AuthSessionStatus } from '../../shared/auth/constants';
 import { formatLlmTraceparent } from '../../shared/cowork/llmTurnUsage';
-import { ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC } from '../../shared/featureFlags';
 import { RemoteInitializationFailure } from '../../shared/remote/constants';
 import { AuthSessionRequestError } from '../libs/authSessionManager';
 import {
@@ -81,7 +80,7 @@ it('keeps saved opt-ins and manual bridge requests inactive in the disabled rele
   const readPreference = vi.fn(() => ({ cloudSyncEnabled: true, remoteControlEnabled: true }));
   const ensure = vi.fn();
   const sandbox = {
-    ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC, RemoteInitializationError, RemoteInitializationFailure,
+    ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC: false, RemoteInitializationError, RemoteInitializationFailure,
     remoteStartupReady: true, accountRuntimeReady: true, remoteBridge: null, remoteInitializationIntent: null,
     remoteIntentKey: () => 'account', unsavedRemoteDisableKey: null, getCurrentRemoteOwner: () => owner,
     readCloudSyncStartupPreference: readPreference, remoteInitialization: { ensure }, owner,
