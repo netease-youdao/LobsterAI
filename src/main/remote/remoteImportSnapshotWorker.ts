@@ -13,7 +13,7 @@ const SNAPSHOT_BYTES = 256 * 1024 * 1024;
 export interface ImportPartIndex { partNo: number; payloadHash: string; byteSize: number }
 export interface ImportSnapshotIdentity {
   localSessionId: string; sessionId: string; deviceId: string; environment: string; owner: RemoteOwner;
-  sourceSeq: string; snapshotEpoch: number; revision: number;
+  sourceSeq: string; snapshotEpoch: number; revision: number; publishedPrefix?: boolean;
 }
 export interface ImportSnapshotPackage {
   fileSet: string; identity: ImportSnapshotIdentity; parts: ImportPartIndex[];
@@ -45,10 +45,12 @@ function build(work: Extract<ImportSnapshotWork, { operation: 'build' }>): Impor
       const epoch = source.prepare('SELECT value FROM remote_state WHERE key=?').get(`snapshotEpoch:${expected.localSessionId}`) as { value: string } | undefined;
       if (!owner || !sameOwner(expected.owner, { userId: owner.owner_user_id, scopeKey: owner.owner_scope_key }) || !row
         || row.session_id !== expected.sessionId || row.device_id !== expected.deviceId || row.sync_environment && row.sync_environment !== expected.environment
-        || String(row.source_seq) !== expected.sourceSeq || revision !== expected.revision || (epoch ? JSON.parse(epoch.value) : 0) !== expected.snapshotEpoch
-        || source.prepare('SELECT 1 FROM remote_dirty WHERE session_id=?').get(expected.localSessionId)
-        || source.prepare(`SELECT 1 FROM remote_session_revisions r LEFT JOIN remote_projection_scan s ON s.session_id=r.session_id
-          WHERE r.session_id=? AND (s.revision IS NULL OR r.revision>s.revision)`).get(expected.localSessionId)
+        || String(row.source_seq) !== expected.sourceSeq || (expected.publishedPrefix ? revision < expected.revision : revision !== expected.revision) || (epoch ? JSON.parse(epoch.value) : 0) !== expected.snapshotEpoch
+        || expected.publishedPrefix && (!source.prepare('SELECT 1 FROM cowork_sessions WHERE id=?').get(expected.localSessionId)
+          || source.prepare('SELECT 1 FROM remote_privacy_rebuilds WHERE session_id=?').get(expected.localSessionId))
+        || !expected.publishedPrefix && (source.prepare('SELECT 1 FROM remote_dirty WHERE session_id=?').get(expected.localSessionId)
+          || source.prepare(`SELECT 1 FROM remote_session_revisions r LEFT JOIN remote_projection_scan s ON s.session_id=r.session_id
+          WHERE r.session_id=? AND (s.revision IS NULL OR r.revision>s.revision)`).get(expected.localSessionId))
         || source.prepare('SELECT 1 FROM remote_projection_publications WHERE session_id=?').get(expected.localSessionId)) throw new Error('REMOTE_IMPORT_CONTEXT_CHANGED');
       if (source.prepare('SELECT 1 FROM remote_projection WHERE session_id=? AND length(CAST(record_json AS BLOB))>? LIMIT 1').get(expected.localSessionId, IMPORT_PART_BYTES - 14)) throw new Error('REMOTE_IMPORT_RECORD_LIMIT');
       const parts: ImportPartIndex[] = [], recordCounts: Record<string, number> = {};

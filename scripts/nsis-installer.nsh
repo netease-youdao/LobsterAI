@@ -2,6 +2,7 @@
 ; Windows makensis splits !include paths only on "\" (it enumerates the parent
 ; directory to support wildcards), so a "/" here fails with "could not find".
 !include "${__FILEDIR__}\nsis-uninstall-analytics.nsh"
+!include "${__FILEDIR__}\nsis-uninstall-remote-identity.nsh"
 
 ; Build-time payload size metadata, generated into build-tar/ by
 ; scripts/electron-builder-hooks.cjs (afterPack) on every Windows packaging
@@ -2775,6 +2776,7 @@ FunctionEnd
 ; uninstalls. Merely opening the uninstaller no longer kills the running app.
 
 !macro customUnInstall
+  !insertmacro LobsterCleanRemovedProfileIdentity
   !insertmacro LobsterUnregisterOpenWith
   !insertmacro LobsterReportUninstallAnalytics
 !macroend

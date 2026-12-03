@@ -18,16 +18,18 @@ import { RemoteTaskSyncState } from './remoteTaskSyncState';
 
 const workerDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-projection-test-worker-'));
 const workerPath = path.join(workerDirectory, 'worker.cjs');
+const importWorker = path.join(workerDirectory, 'import.cjs');
 beforeAll(async () => {
   const require = createRequire(import.meta.url);
-  await build({ entryPoints: [path.join(__dirname, 'remoteProjectionWorker.ts')], bundle: true, platform: 'node', format: 'cjs', outfile: workerPath,
-    plugins: [{ name: 'native-sqlite', setup(builder) { builder.onResolve({ filter: /^better-sqlite3$/ }, () => ({ path: require.resolve('better-sqlite3'), external: true })); } }] });
+  await Promise.all([['remoteProjectionWorker.ts', workerPath], ['remoteImportSnapshotWorker.ts', importWorker]].map(([entry, outfile]) =>
+    build({ entryPoints: [path.join(__dirname, entry)], bundle: true, platform: 'node', format: 'cjs', outfile,
+    plugins: [{ name: 'native-sqlite', setup(builder) { builder.onResolve({ filter: /^better-sqlite3$/ }, () => ({ path: require.resolve('better-sqlite3'), external: true })); } }] })));
 });
 afterAll(() => fs.rmSync(workerDirectory, { recursive: true, force: true }));
 const owner = { userId: 'A', scopeKey: 'personal' };
 const dispose: Array<() => void> = [];
 afterEach(() => { vi.restoreAllMocks(); for (const close of dispose.splice(0).reverse()) close(); });
-function fixture(disk = true, withArtifacts = false) {
+function fixture(disk = true, withArtifacts = false, source = 'local_create') {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-isolation-'));
   dispose.push(() => fs.rmSync(directory, { recursive: true, force: true }));
   const db = new Database(disk ? path.join(directory, 'core.sqlite') : ':memory:'); dispose.push(() => db.close());
@@ -36,7 +38,7 @@ function fixture(disk = true, withArtifacts = false) {
   if (withArtifacts) initializeLibraryTables(db);
   const store = new RemoteStore(db, { deferredProjection: true, projectionWorkerPath: workerPath }); store.setEnabledOwner(owner);
   store.transaction(() => {
-    db.exec("INSERT INTO cowork_sessions VALUES('task','Task',1,1,'idle')"); store.assignNew('task', owner, 'local_create');
+    db.exec("INSERT INTO cowork_sessions VALUES('task','Task',1,1,'idle')"); store.assignNew('task', owner, source);
     db.exec("INSERT INTO cowork_messages VALUES('message','task','assistant','Original','{}',1,1)");
   });
   return { store, db, directory };
@@ -52,6 +54,58 @@ function addArtifact(db: Database.Database, id: string, sessionId: string, messa
 }
 
 describe('desktop core and remote projection isolation', () => {
+  it('seals a completed mobile projection while later text waits and projects that text after release', async () => {
+    const f = fixture(true, false, 'remote_command');
+    f.store.bindRemote('task', 'remote', 'desktop'); f.store.setProjectionIdentity('test', owner, 'desktop');
+    await f.store.flushProjections();
+    const snapshots = new RemoteImportSnapshots(f.store, importWorker);
+    const identity = snapshots.identity('task', owner, 'desktop', 'test', true);
+    expect(identity.publishedPrefix).toBe(true);
+    f.store.holdInitialProjection('task');
+    try {
+      f.store.transaction(() => f.db.prepare("UPDATE cowork_messages SET content='Newer' WHERE id='message'").run());
+      f.store.refreshProjectionHints();
+      expect(f.store.nextProjectionWork()).toBeNull();
+      expect(() => snapshots.identity('task', owner, 'desktop', 'test')).toThrow('REMOTE_IMPORT_CONTEXT_CHANGED');
+      const saved = await snapshots.create(randomUUID(), identity, () => true);
+      const wire = await snapshots.read(saved.fileSet, saved.parts[0], () => true);
+      expect(wire).toContain('Original');
+      expect(wire).not.toContain('Newer');
+      expect(snapshots.matches(identity)).toBe(true);
+      // No prefix can outlive a privacy rebuild, publication in progress, deletion or loss of ownership.
+      for (const change of [
+        "INSERT INTO remote_privacy_rebuilds(session_id) VALUES('task')",
+        "INSERT INTO remote_projection_publications VALUES('task','pending',1,1,'hash')",
+        "DELETE FROM cowork_sessions WHERE id='task'",
+        "UPDATE cowork_session_ownership SET ownership_status='quarantined' WHERE session_id='task'",
+      ]) {
+        expect(() => f.db.transaction(() => {
+          f.db.exec(change);
+          expect(snapshots.matches(identity)).toBe(false);
+          throw new Error('rollback test mutation');
+        })()).toThrow('rollback test mutation');
+      }
+    } finally { f.store.releaseInitialProjection('task'); await snapshots.dispose(); }
+    await f.store.flushProjections();
+    expect(f.store.sync('task')!.source_seq).toBeGreaterThan(Number(identity.sourceSeq));
+    expect(snapshots.matches(identity)).toBe(false);
+    const latest = snapshots.identity('task', owner, 'desktop', 'test', true);
+    f.store.requireSnapshot('task', 'projection_changed');
+    expect(snapshots.matches(latest)).toBe(false);
+  });
+  it('keeps a worker started before a migration from publishing into the changed stream', async () => {
+    const f = fixture();
+    const current = f.store.projectionWorkCurrent.bind(f.store);
+    vi.spyOn(f.store, 'projectionWorkCurrent').mockImplementationOnce(work => {
+      f.store.freezeMigration('task');
+      return current(work);
+    });
+    await f.store.flushProjections();
+    expect(f.store.sync('task')!.source_seq).toBe(0);
+    f.store.unfreezeMigration('task');
+    await f.store.flushProjections();
+    expect(f.store.sync('task')!.source_seq).toBeGreaterThan(0);
+  });
   it('preserves dirty work when an Agent changes before the history worker opens its snapshot', async () => {
     const f = fixture();
     const agent = { agentId: 'owned', name: 'Expert', kind: 'owned' as const, state: 'available' as const,
