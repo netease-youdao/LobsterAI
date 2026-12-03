@@ -38,7 +38,7 @@ export function remoteFileLocalLimit(fileName: string, output: boolean): number 
   const limit = groups.find(([extensions]) => extensions.split(' ').includes(extension));
   return limit ? limit[1] * 1024 * 1024 : null;
 }
-export const REMOTE_ARTIFACT_MAX_BYTES = 200 * 1024 * 1024;
+export const REMOTE_ARTIFACT_MAX_BYTES = 100 * 1024 * 1024;
 
 function outputExtension(name: string): string {
   const dot = name.lastIndexOf('.');

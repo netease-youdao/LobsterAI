@@ -4,7 +4,7 @@ import path from 'path';
 
 import { isWorkspaceEnvFileName } from '../../shared/artifactPreview/textFormats';
 import type { RemoteOwner } from '../../shared/remote/constants';
-import { type RemoteFilePolicy, RemoteFileReason } from '../../shared/remote/files';
+import { REMOTE_ARTIFACT_MAX_BYTES, type RemoteFilePolicy, RemoteFileReason } from '../../shared/remote/files';
 import { isBlockedStaticPath } from '../libs/htmlShare/htmlSharePackager';
 import { captureRemoteFileSnapshot, type RemoteFileSnapshot, scanRemoteHtmlSnapshot, sealRemoteHtmlBundle } from './remoteFileSnapshots';
 
@@ -90,8 +90,8 @@ export async function captureHtmlPreview(entry: string, fileName: string, snapsh
   const root = await fs.promises.realpath(path.dirname(entry));
   const extension = path.extname(fileName).slice(1).toLowerCase();
   const rule = policy.types.find(type => type.extensions.includes(extension));
-  const budget = Math.min(Number(rule?.maxFileBytes) || 0, 30 * 1024 * 1024);
   const mode = htmlBundleMode(fileName, policy);
+  const budget = Math.min(Number(rule?.maxFileBytes) || 0, mode === 2 ? REMOTE_ARTIFACT_MAX_BYTES : 30 * 1024 * 1024);
   const stamps = new Map<string, string>();
   const files = new Map<string, RemoteFileSnapshot>([[fileName, snapshot]]);
   const names = new Set([fileName]);

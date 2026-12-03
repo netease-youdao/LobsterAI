@@ -49,6 +49,28 @@ it('resolves HTML base, nested modules, document fetch and stylesheet URLs witho
   expect((await f.capture(extended)).bundle?.sha256).toBe(capture.bundle?.sha256);
 });
 
+it('admits a 100 MiB negotiated ZIP and omits packages above the ZIP or expanded budget', async () => {
+  const limit = 100 * 1024 * 1024;
+  const legacy = { ...policy, types: [{ ...policy.types[0], maxFileBytes: String(2 * limit) }] };
+  const negotiated = { ...legacy, artifactPreview: { version: '1', types: [] } };
+  const f = await fixture('<img src="asset.png">', { 'asset.png': 'x' });
+  const asset = path.join(f.workspace, 'asset.png');
+  const seed = (await f.capture(negotiated)).bundle!;
+  // Stored ZIP members grow by one archive byte per source byte, with deterministic headers.
+  const assetAtLimit = limit - Number(seed.sizeBytes) + 1;
+  await fs.promises.unlink(seed.path);
+  await fs.promises.truncate(asset, assetAtLimit);
+  expect((await f.capture(legacy)).bundle).toBeUndefined();
+  const atLimit = (await f.capture(negotiated)).bundle!;
+  expect(atLimit.sizeBytes).toBe(String(limit));
+  await fs.promises.unlink(atLimit.path);
+
+  await fs.promises.truncate(asset, assetAtLimit + 1);
+  expect((await f.capture(negotiated)).bundle).toBeUndefined();
+  await fs.promises.truncate(asset, limit + 1 - Number(f.original.sizeBytes));
+  expect((await f.capture(negotiated)).bundle).toBeUndefined();
+});
+
 it('observes an unavailable resource and avoids following symlinks while keeping the original deliverable', async () => {
   const f = await fixture('<script src="app.js"></script><link rel="stylesheet" href="assets/a.css">', { 'app.js': 'x=1' });
   const missing = await f.capture();

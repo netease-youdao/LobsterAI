@@ -53,7 +53,7 @@ describe('remote delivered file evidence', () => {
     const baseline = await captureDeliveryBaseline([root], current);
     for (const file of ['nested/report.md', 'archive.zip', 'empty.md', 'large.md']) {
       const target = path.join(root, file); fs.writeFileSync(target, file === 'empty.md' ? '' : 'output');
-      if (file === 'large.md') fs.truncateSync(target, 200 * 1024 * 1024 + 1);
+      if (file === 'large.md') fs.truncateSync(target, 100 * 1024 * 1024 + 1);
       expect(await changedDeliveredFile(baseline, target, Date.now() + 1, current)).toBeNull();
     }
   });

@@ -647,6 +647,12 @@ describe('remote files policy and immutable snapshots', () => {
     expect(remoteFileRule(policy, 'archive.zip', '1', false)).toBe(RemoteFileReason.Type);
     expect(remoteFileRule(policy, 'video.mp4', '1', true)).toBe(RemoteFileReason.Type);
   });
+  it('admits a negotiated original at 100 MiB with an older server advertising 200 MiB', () => {
+    const extended: RemoteFilePolicy = { ...policy, artifactPreview: { version: '1',
+      types: [{ previewKind: 'video', extensions: ['mp4'], maxFileBytes: '209715200' }] } };
+    expect(remoteFileRule(extended, 'movie.mp4', '104857600', true)).toBeNull();
+    expect(remoteFileRule(extended, 'movie.mp4', '104857601', true)).toBe(RemoteFileReason.Size);
+  });
   it('uses the immutable image bytes passed to the engine instead of a later mutable file version', async () => {
     const root = folder(), source = path.join(root, 'input.txt'); fs.writeFileSync(source, 'original');
     const input = await captureDesktopInput({ text: 'read', attachments: [] }, [{ name: 'input.png', mimeType: 'image/png', base64Data: Buffer.from('original').toString('base64') }],
