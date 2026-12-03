@@ -4,6 +4,7 @@ import { FeishuFileCaptions } from './feishu-file-captions.mjs';
 import {
   createTimeoutSignal,
   detectImageMime,
+  sniffImageMime,
   fetchBinaryWithLimit,
   downloadFileAttachment,
 } from './media-utils.mjs';
@@ -716,8 +717,8 @@ export class FeishuChannelDriver extends BaseChannelDriver {
     const token = await this.getTenantAccessToken();
     const res = await fetch(this.baseUrl + '/open-apis' + path, {
       method,
-      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
-      ...(body ? { body: JSON.stringify(body) } : {}),
+      headers: { authorization: 'Bearer ' + token, ...(body instanceof FormData ? {} : { 'content-type': 'application/json' }) },
+      ...(body ? { body: body instanceof FormData ? body : JSON.stringify(body) } : {}),
       signal: AbortSignal.timeout(API_TIMEOUT_MS),
     });
     const data = await res.json();
@@ -801,6 +802,25 @@ export class FeishuChannelDriver extends BaseChannelDriver {
     } finally {
       await removeTyping;
     }
+  }
+
+  async sendFile({ chatId, file, replyContext }) {
+    const bytes = Buffer.from(file.dataBase64, 'base64');
+    const image = sniffImageMime(bytes);
+    const asImage = Boolean(image && bytes.length < 10 * 1024 * 1024);
+    const form = new FormData();
+    if (asImage) {
+      form.set('image_type', 'message');
+      form.set('image', new Blob([bytes], { type: image.mimeType }), file.name);
+    } else {
+      form.set('file_type', 'stream');
+      form.set('file_name', file.name);
+      form.set('file', new Blob([bytes]), file.name);
+    }
+    const uploaded = await this.callApi(asImage ? '/im/v1/images' : '/im/v1/files', 'POST', form);
+    const key = asImage ? 'image_key' : 'file_key';
+    if (!uploaded?.[key]) throw new Error('Feishu upload did not return ' + key);
+    return this.postMessage(chatId, replyContext, asImage ? 'image' : 'file', { [key]: uploaded[key] });
   }
 
   async sendMessage({ chatId, text, replyContext }) {

@@ -476,6 +476,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     // Prevent duplicate submissions
     if (isStartingRef.current) return false;
     isStartingRef.current = true;
+    const draftExampleConnectorId = store.getState().cowork.draftExampleConnectorIds.__home__;
     const requestId = ++startRequestIdRef.current;
     pendingStartRef.current = { requestId, cancelled: false, cancellationAction: null };
     const isPendingStartCancelled = () => {
@@ -548,6 +549,8 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       const isPlanMode = startPlan.isPlanMode;
       const goalSettingMetadata = buildGoalSettingMessageMetadata(prompt);
       const displayDirectSkillIds = startPlan.displaySkillIds;
+      const exampleConnectorId = draftExampleConnectorId && displayDirectSkillIds.includes(draftExampleConnectorId)
+        ? draftExampleConnectorId : undefined;
       const displayKitIds = startPlan.displayKitIds;
       const effectiveRuntimeSkillIds = startPlan.runtimeSkillIds;
       if (startPlan.suppressedCapabilities) {
@@ -608,7 +611,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
             metadata: (displayDirectSkillIds.length > 0 || displayKitIds.length > 0 || imageAttachmentPreviews?.length || (selectedTextSnippets && selectedTextSnippets.length > 0) || (browserAnnotations && browserAnnotations.length > 0) || goalSettingMetadata)
               ? {
                 ...goalSettingMetadata,
-                ...(displayDirectSkillIds.length > 0 ? { skillIds: displayDirectSkillIds } : {}),
+                ...(displayDirectSkillIds.length > 0 ? { skillIds: displayDirectSkillIds, exampleConnectorId: exampleConnectorId ?? null } : {}),
                 ...(displayKitIds.length > 0 ? {
                   kitIds: displayKitIds,
                   kitReferences,
@@ -651,6 +654,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       );
       const { success, session: startedSession, error: startError } = await coworkService.startSession({
         ...startPlan.options,
+        exampleConnectorId,
         ...(effectiveDshAgentPreset ? { dshAgentPreset: effectiveDshAgentPreset } : {}),
       });
 

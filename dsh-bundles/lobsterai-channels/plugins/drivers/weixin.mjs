@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { BaseChannelDriver, sleepAbortable } from './base-driver.mjs';
 import { downloadFileAttachment, fetchBinaryWithLimit } from './media-utils.mjs';
+import { WeixinSentImages } from './weixin-sent-images.mjs';
 import { ChannelStateStore, DirectRecipientStore } from './direct-recipient-store.mjs';
 
 export const DEFAULT_WEIXIN_BASE_URL = 'https://ilinkai.weixin.qq.com';
@@ -274,6 +275,7 @@ export class WeixinChannelDriver extends BaseChannelDriver {
     super({ ...options, platform: 'weixin' });
     this.cursor = '';
     const account = String(this.config.accountId || '').trim();
+    this.sentImages = new WeixinSentImages(account);
     this.quoteStore = new ChannelStateStore('weixin-quotes', account, { limit: MAX_CACHED_QUOTE_KEYS });
     this.privateRecipients = new DirectRecipientStore('weixin', account, {
       legacyFile: account ? this.config.legacyContextFile : undefined,
@@ -370,7 +372,15 @@ export class WeixinChannelDriver extends BaseChannelDriver {
       const img = imageItems[i]?.image_item;
       if (!img) continue;
       try {
-        const imgBuf = await downloadWeixinCdnMedia({
+        let imgBuf;
+        if (i >= directImageItems.length) {
+          try {
+            const key = img.aeskey ? Buffer.from(img.aeskey, 'hex') : parseAesKey(img.media?.aes_key);
+            const encrypted = await this.sentImages.read(msg?.from_user_id, key);
+            if (encrypted) imgBuf = decryptAesEcb(encrypted, key);
+          } catch { /* A missing key or damaged cached image can still be downloaded. */ }
+        }
+        imgBuf ??= await downloadWeixinCdnMedia({
           media: img.media,
           hexAesKey: img.aeskey,
           cdnBaseUrl: this.cdnBaseUrl,
@@ -652,7 +662,9 @@ export class WeixinChannelDriver extends BaseChannelDriver {
     const item = isImage
       ? { type: MESSAGE_ITEM_TYPE.IMAGE, image_item: { media, mid_size: encrypted.length } }
       : { type: MESSAGE_ITEM_TYPE.FILE, file_item: { media, file_name: file.name, len: String(bytes.length) } };
-    return this.sendItem(target, item);
+    const receipt = await this.sendItem(target, item);
+    if (isImage) await this.sentImages.remember(target.targetUserId, key, encrypted);
+    return receipt;
   }
 
   async sendItem({ targetUserId, contextToken }, item) {

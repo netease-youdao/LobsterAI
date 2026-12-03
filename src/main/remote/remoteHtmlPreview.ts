@@ -53,7 +53,7 @@ async function memberIdentity(root: string, name: string): Promise<string> {
     // Reject symlink components, including when a previously absent member becomes available.
     if (await fs.promises.realpath(file) !== file) return 'unavailable';
     const stat = await fs.promises.lstat(file);
-    return stat.isFile() ? [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':') : 'unavailable';
+    return stat.isFile() && stat.nlink === 1 ? [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':') : 'unavailable';
   } catch (error) {
     if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException).code || '')) return 'unavailable';
     throw error;
@@ -116,7 +116,7 @@ export async function captureHtmlPreview(entry: string, fileName: string, snapsh
         if (size < 1 || total + size > budget) { complete = false; continue; }
         leases.push(() => lease.assertAllowed());
         const authorized = (): void => { context.assert(); lease.assertAllowed(); };
-        member = await captureRemoteFileSnapshot(source, context.cacheRoot, context.owner, budget - total, authorized);
+        member = await captureRemoteFileSnapshot(source, context.cacheRoot, context.owner, budget - total, authorized, false, true);
         files.set(name, member);
         if (member.identity !== stamp || await memberIdentity(root, name) !== stamp) throw new Error(RemoteFileReason.Source);
         total += Number(member.sizeBytes);

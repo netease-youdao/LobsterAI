@@ -1,4 +1,4 @@
-import { ChatBubbleLeftIcon } from '@heroicons/react/24/outline';
+import { ArrowPathIcon, ChatBubbleLeftIcon } from '@heroicons/react/24/outline';
 import React, { useState } from 'react';
 
 import { i18nService } from '../../services/i18n';
@@ -66,6 +66,9 @@ interface McpCardProps {
   /** Opens the detail dialog; the card becomes a button when provided. */
   onOpenDetail?: () => void;
   onTry?: () => void;
+  checking?: boolean;
+  onReauthorize?: () => void;
+  onRetryCheck?: () => void;
 }
 
 /**
@@ -79,6 +82,9 @@ const McpCard: React.FC<McpCardProps> = ({
   meta,
   onOpenDetail,
   onTry,
+  checking,
+  onReauthorize,
+  onRetryCheck,
 }) => (
   <div
     role={onOpenDetail && !onTry ? 'button' : undefined}
@@ -91,20 +97,39 @@ const McpCard: React.FC<McpCardProps> = ({
         onOpenDetail();
       }
     }) : undefined}
-    className={`group relative flex min-h-[92px] min-w-0 flex-col justify-center rounded-2xl border border-border bg-surface p-5 transition-colors hover:bg-surface-raised/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+    className={`group relative flex h-[92px] min-w-0 flex-col justify-center rounded-2xl border border-border bg-surface px-5 transition-colors hover:bg-surface-raised/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
       onOpenDetail ? 'cursor-pointer' : ''
     }`}
   >
     {onTry && onOpenDetail && (
       <button type="button" aria-label={title} onClick={onOpenDetail} className="absolute inset-0 rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary" />
     )}
-    <div className="flex items-start gap-3">
+    <div className="flex items-center gap-3">
       <McpIconTile icon={icon} />
       <div className="min-w-0 flex-1">
         <div className="flex min-h-6 items-center gap-2">
           <div className={`min-w-0 flex-1 truncate ${MANAGEMENT_TITLE_TEXT} font-semibold leading-6 text-foreground`}>{title}</div>
-          {(onTry || actions) && (
+          {(onTry || checking || onReauthorize || onRetryCheck || actions) && (
             <div className="relative flex shrink-0 items-center gap-1">
+              {onReauthorize && (
+                <button type="button" className="text-xs font-medium text-amber-700 hover:underline dark:text-amber-400"
+                  onClick={event => { event.stopPropagation(); onReauthorize(); }}>
+                  {i18nService.t('wecomReauthorize')}
+                </button>
+              )}
+              {onRetryCheck && (
+                <button type="button" className="text-xs font-medium text-primary hover:underline"
+                  title={i18nService.t('wecomCheckUnavailable')}
+                  onClick={event => { event.stopPropagation(); onRetryCheck(); }}>
+                  {i18nService.t('mcpRetryConnectionCheck')}
+                </button>
+              )}
+              {checking && !onTry && (
+                <span role="status" className="flex h-6 w-6 items-center justify-center text-secondary" title={i18nService.t('mcpCheckingConnection')}>
+                  <ArrowPathIcon aria-hidden="true" className="h-4 w-4 motion-safe:animate-spin" />
+                  <span className="sr-only">{i18nService.t('mcpCheckingConnection')}</span>
+                </span>
+              )}
               {onTry && (
                 <>
                   <Tooltip content={i18nService.t('mcpConnected')} position={TooltipPosition.Top} bubbleClassName={TOOLTIP_DARK_BUBBLE_CLASS_NAME}>
@@ -129,7 +154,7 @@ const McpCard: React.FC<McpCardProps> = ({
     </div>
 
     {meta && (
-      <div className={`relative mt-2 flex min-w-0 items-center gap-1.5 ${MANAGEMENT_META_TEXT} text-muted`}>
+      <div className={`relative mt-1 flex min-w-0 items-center gap-1.5 empty:hidden ${MANAGEMENT_META_TEXT} text-muted`}>
         {meta}
       </div>
     )}

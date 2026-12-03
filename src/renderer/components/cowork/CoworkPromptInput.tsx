@@ -60,6 +60,7 @@ import { modelPresetModelId } from '../../../shared/modelPresets/constants';
 import { buildPptOutlineSystemPrompt, shouldUsePptOutlinePrompt } from '../../../shared/pptCreation/outline';
 import { isManualContextWindowSession } from '../../../shared/providers/modelContextWindow';
 import { SkinPackKitId } from '../../../shared/skin/kit';
+import { getImConnectorChatChip } from '../../data/mcpRegistry';
 import {
   type AttachmentIntakeError,
   discardStagedAttachment,
@@ -103,7 +104,7 @@ import { getOnboardingErrorCode, reportOnboardingAction } from '../../services/o
 import { resolveLocalizedText, skillService } from '../../services/skill';
 import { getDraftAnalytics } from '../../services/usageAnalytics';
 import { useMediaPreferences } from '../../services/useMediaPreferences';
-import { type AppDispatch, RootState } from '../../store';
+import { type AppDispatch, RootState, store } from '../../store';
 import { selectDraftPrompts } from '../../store/selectors/coworkSelectors';
 import {
   AsrQuotaStatus,
@@ -771,6 +772,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const marketplaceKits = useSelector((state: RootState) => state.kit.marketplaceKits);
   const draftKitIdsForKey = useSelector((state: RootState) => state.cowork.draftKitIds[draftKey]);
   const draftSkillIdsForKey = useSelector((state: RootState) => state.cowork.draftSkillIds[draftKey]);
+  const exampleConnectorId = useSelector((state: RootState) => state.cowork.draftExampleConnectorIds[draftKey]);
   const draftCollaborationMode = useSelector(
     (state: RootState) => state.cowork.draftCollaborationModes[draftKey] || CoworkCollaborationMode.Default
   );
@@ -1348,7 +1350,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
 
   // Persist active skill IDs to draft store
   useEffect(() => {
-    dispatch(setDraftSkillIds({ draftKey, skillIds: activeSkillIds }));
+    // Restoring a draft above can replace the selection from this render.
+    const state = store.getState();
+    if (state.skill.activeSkillIds !== activeSkillIds) return;
+    dispatch(setDraftSkillIds({
+      draftKey,
+      skillIds: activeSkillIds,
+      exampleConnectorId: state.cowork.draftExampleConnectorIds[draftKey],
+    }));
   }, [activeSkillIds, draftKey, dispatch]);
 
   const activeTextareaValue = steerInputActive ? steerValue : value;
@@ -3791,13 +3800,17 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     });
   }
   activeSkillIds.forEach((skillId) => {
+    if (skillId === exampleConnectorId) return;
     const skill = skills.find(item => item.id === skillId);
     if (!skill) return;
+    const connector = getImConnectorChatChip(skillId, i18nService.getLanguage());
     inlineContextChipItems.push({
       id: `skill:${skill.id}`,
-      label: skill.name,
+      label: connector?.name ?? skill.name,
       icon: SkillIcon,
-      removeLabel: i18nService.t('clearSkill'),
+      iconUrl: connector?.iconUrl,
+      title: connector && i18nService.t('contextChipSelectedConnector'),
+      removeLabel: i18nService.t(connector ? 'contextChipRemoveConnector' : 'clearSkill'),
       tone: ContextChipTone.Reference,
       onRemove: () => dispatch(toggleActiveSkill(skill.id)),
     });

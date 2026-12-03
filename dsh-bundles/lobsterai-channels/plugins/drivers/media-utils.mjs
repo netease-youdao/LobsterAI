@@ -249,7 +249,7 @@ export async function fetchBinaryWithLimit(url, options = {}) {
   }
 }
 
-export function detectImageMime(buf, fallbackMime = 'image/jpeg') {
+export function sniffImageMime(buf) {
   if (buf.byteLength >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
     return { mimeType: 'image/png', ext: 'png' };
   }
@@ -269,6 +269,11 @@ export function detectImageMime(buf, fallbackMime = 'image/jpeg') {
   if (buf.byteLength >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) {
     return { mimeType: 'image/bmp', ext: 'bmp' };
   }
+}
+
+export function detectImageMime(buf, fallbackMime = 'image/jpeg') {
+  const detected = sniffImageMime(buf);
+  if (detected) return detected;
   const normalized = String(fallbackMime || '').toLowerCase();
   if (normalized.startsWith('image/png')) return { mimeType: 'image/png', ext: 'png' };
   if (normalized.startsWith('image/gif')) return { mimeType: 'image/gif', ext: 'gif' };

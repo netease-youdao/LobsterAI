@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
@@ -8,7 +9,7 @@ import type { RemoteOwner } from '../../shared/remote/constants';
 import { negotiatedArtifactRule, previewRequiresUtf8, type RemoteFilePolicy, RemoteFileReason, remoteFileRule } from '../../shared/remote/files';
 import type { LibraryIndexedFile } from '../library/libraryLocalStore';
 import { sameOwner } from './canonical';
-import { captureDeliveryBaseline, changedDeliveredFile, deliveredFileDeclarations, type DeliveryBaseline, RemoteFileDeliveryKind } from './remoteDeliveredFiles';
+import { captureDeliveryBaseline, changedDeliveredFile, deliveredFileDeclarations, type DeliveryBaseline, newWebsiteDirectory, RemoteFileDeliveryKind } from './remoteDeliveredFiles';
 import { remoteFileDiagnostic, remoteFileDiagnosticKey } from './remoteFileDiagnostics';
 import { captureRemoteFileSnapshot, type RemoteFileSnapshot } from './remoteFileSnapshots';
 import type { RemoteStore } from './remoteStore';
@@ -117,6 +118,18 @@ export class RemoteDeliveredFileSync {
     } catch { return false; }
   }
 
+  private writtenEntryDigest(messages: DeliveryMessage[], filePath: string): string | undefined {
+    const call = messages.find(message => {
+      if (message.type !== 'tool_use' || message.metadata.toolName !== 'write') return false;
+      const input = message.metadata.toolInput as { file_path?: unknown; content?: unknown } | undefined;
+      return input?.file_path === filePath && typeof input.content === 'string';
+    });
+    if (!call || typeof call.metadata.toolUseId !== 'string' || !messages.some(message =>
+      message.type === 'tool_result' && message.metadata.toolUseId === call.metadata.toolUseId &&
+      message.metadata.isFinal === true && message.metadata.isError !== true && message.metadata.isStreaming !== true)) return;
+    return createHash('sha256').update((call.metadata.toolInput as { content: string }).content).digest('hex');
+  }
+
   async collect(owner: RemoteOwner, policy: RemoteFilePolicy, current: (sessionId: string) => boolean,
     accept: (sessionId: string, messageId: string, runId: string, filePath: string, snapshot: RemoteFileSnapshot, assert: () => void) => boolean | Promise<boolean>): Promise<void> {
     if (!policy.features.artifactPublish || !this.deps.recordArtifact) return;
@@ -147,13 +160,22 @@ export class RemoteDeliveredFileSync {
       const declarations = deliveredFileDeclarations(final.content, entry.cwd);
       remoteFileDiagnostic('delivery_scan', { sessionId, runId: run.runId, messageId: final.id, messageCount: messages.length, declarationCount: declarations.length, produced });
       for (const delivery of declarations.slice(0, Math.min(20, policy.limits.maxTaskArtifactCount))) {
-        const explicitMedia = delivery.kind === RemoteFileDeliveryKind.Media, filePath = delivery.filePath;
+        const explicitMedia = delivery.kind === RemoteFileDeliveryKind.Media;
+        let filePath = delivery.filePath;
+        if (!explicitMedia && produced && policy.features.htmlPreviewBundle && newWebsiteDirectory(entry.baseline, filePath)
+          && (await fs.promises.lstat(filePath).catch((): null => null))?.isDirectory()) filePath = path.join(filePath, 'index.html');
         const context = { sessionId, runId: run.runId, messageId: final.id, fileKey: remoteFileDiagnosticKey(filePath), explicitMedia };
         if (!explicitMedia && !produced) { remoteFileDiagnostic('delivery_skipped', { ...context, reason: 'SUCCESSFUL_PRODUCER_MISSING' }); continue; }
         if (entry.captured.has(filePath)) continue;
+        // A continuation can rewrite an index in an existing project. Bind its final link to
+        // the exact successful write in this run and verify the sealed bytes before indexing.
+        const verifiedWrite = !explicitMedia && policy.features.htmlPreviewBundle && /^index\.html?$/i.test(path.basename(filePath))
+          && !newWebsiteDirectory(entry.baseline, path.dirname(filePath))
+          && !path.basename(path.dirname(filePath)).startsWith('.') && entry.baseline.directories.some(dir => dir.path === path.dirname(path.dirname(filePath)))
+          ? this.writtenEntryDigest(messages, filePath) : undefined;
         const valid = (): boolean => entry.current() && current(sessionId)
           && this.deps.store.run(sessionId)?.finishedAt === run.finishedAt
-          && (!explicitMedia || this.declarationCurrent(sessionId, run.runId, final));
+          && (!(explicitMedia || verifiedWrite) || this.declarationCurrent(sessionId, run.runId, final));
         let snapshot: RemoteFileSnapshot | undefined;
         let retained = false;
         try {
@@ -161,9 +183,10 @@ export class RemoteDeliveredFileSync {
           const lease = this.deps.access(filePath);
           const assert = (): void => { if (!valid()) throw new Error(RemoteFileReason.Access); lease.assertAllowed(); };
           assert();
-          const receipt = await changedDeliveredFile(entry.baseline, filePath, finishedAt + 1, valid, explicitMedia,
-            reason => remoteFileDiagnostic('delivery_skipped', { ...context, reason }));
+          const receipt = await changedDeliveredFile(entry.baseline, filePath, finishedAt + 1, valid, explicitMedia || Boolean(verifiedWrite),
+            reason => remoteFileDiagnostic('delivery_skipped', { ...context, reason }), policy.features.htmlPreviewBundle === true);
           if (!receipt) continue;
+          if (verifiedWrite && (await fs.promises.lstat(filePath)).nlink !== 1) continue;
           const name = path.basename(filePath);
           const negotiated = negotiatedArtifactRule(policy, name);
           const detectedType = negotiated?.previewKind ?? getLibraryArtifactTypeForExtension(path.extname(filePath));
@@ -172,6 +195,9 @@ export class RemoteDeliveredFileSync {
           snapshot = await captureRemoteFileSnapshot(filePath, this.deps.cacheRoot, owner, Number(receipt.sizeBytes), assert, previewRequiresUtf8(negotiated?.previewKind, name));
           assert();
           if (snapshot.identity !== receipt.identity) throw new Error(RemoteFileReason.Source);
+          if (verifiedWrite && snapshot.sha256 !== verifiedWrite) {
+            remoteFileDiagnostic('delivery_skipped', { ...context, reason: 'WRITE_CONTENT_CHANGED' }); continue;
+          }
           const validateIndexed = (file: LibraryIndexedFile): void => {
             assert();
             const stat = fs.lstatSync(filePath);

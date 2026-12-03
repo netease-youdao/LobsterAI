@@ -1,3 +1,13 @@
+export const SkillIpcChannel = {
+  SetEnabled: 'skills:setEnabled',
+} as const;
+
+export interface SetSkillEnabledRequest {
+  id: string;
+  enabled: boolean;
+  disconnectConnector?: boolean;
+}
+
 /**
  * Why OpenClaw will not auto-load a skill from its SKILL.md. Its loader skips
  * a skill whose frontmatter cannot be parsed or has no description, so the
