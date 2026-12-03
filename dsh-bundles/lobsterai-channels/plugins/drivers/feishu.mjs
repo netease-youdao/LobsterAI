@@ -803,6 +803,26 @@ export class FeishuChannelDriver extends BaseChannelDriver {
     }
   }
 
+  async sendFile({ chatId, file, replyContext }) {
+    const bytes = Buffer.from(file.dataBase64, 'base64');
+    const image = /\.(?:png|jpe?g|gif|webp|bmp)$/i.test(file.name) && bytes.length < 10 * 1024 * 1024;
+    const kind = image ? 'image' : 'file';
+    const form = new FormData();
+    form.append(kind + '_type', image ? 'message' : 'stream');
+    if (!image) form.append('file_name', file.name);
+    form.append(kind, new Blob([bytes], { type: image ? detectImageMime(bytes).mimeType : 'application/octet-stream' }), file.name);
+    const response = await fetch(this.baseUrl + '/open-apis/im/v1/' + kind + 's', {
+      method: 'POST', headers: { authorization: 'Bearer ' + await this.getTenantAccessToken() },
+      body: form, signal: AbortSignal.timeout(API_TIMEOUT_MS),
+    });
+    const body = await response.json();
+    const field = kind + '_key';
+    if (!response.ok || body.code !== 0 || !body.data?.[field]) {
+      throw new Error('Feishu media upload failed: ' + (body.msg || response.status));
+    }
+    return this.postMessage(chatId, replyContext, kind, { [field]: body.data[field] });
+  }
+
   async sendMessage({ chatId, text, replyContext }) {
     const markdown = String(text || '');
     if (this.useStreamingCard(replyContext)) {

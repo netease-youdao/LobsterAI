@@ -101,7 +101,7 @@ test('Telegram topics and Discord threads receive multipart documents with exact
   await new DiscordChannelDriver({ config: { token: 'qa' } }).sendFile({ chatId: 'thread', file });
   expect(uploaded).toEqual(['/botqa/sendDocument', '/api/v10/channels/thread/messages']);
 });
-test('WeCom sends all acknowledged chunks in order before sending a native file', async () => {
+test.each(['file', 'image'])('WeCom sends all acknowledged chunks in order before sending a native %s', async kind => {
   const { WeComChannelDriver } = await import(driverDirectory + 'wecom.mjs');
   const bot = new WeComChannelDriver({ config: { botId: 'bot', secret: 'secret' } });
   const content = Buffer.alloc(512 * 1024 + 3, 64);
@@ -110,6 +110,7 @@ test('WeCom sends all acknowledged chunks in order before sending a native file'
   bot.sendWsFrameWithAck = async (cmd: string, _id: string, body: Record<string, unknown>) => {
     commands.push(cmd);
     if (cmd.endsWith('_init')) {
+      expect(body.type).toBe(kind);
       expect(body.total_chunks).toBe(2);
       return { body: { upload_id: 'upload' } };
     }
@@ -118,12 +119,30 @@ test('WeCom sends all acknowledged chunks in order before sending a native file'
       chunks.push(Buffer.from(String(body.base64_data), 'base64'));
     }
     if (cmd.endsWith('_finish')) return { body: { media_id: 'media' } };
-    if (cmd === 'aibot_send_msg') expect(body).toEqual({ chatid: 'room', msgtype: 'file', file: { media_id: 'media' } });
+    if (cmd === 'aibot_send_msg') expect(body).toEqual({ chatid: 'room', msgtype: kind, [kind]: { media_id: 'media' } });
     return { body: {} };
   };
-  await bot.sendFile({ chatId: 'room', file: { name, dataBase64: content.toString('base64') } });
+  await bot.sendFile({ chatId: 'room', file: { name: kind === 'image' ? 'screen.png' : name, dataBase64: content.toString('base64') } });
   expect(Buffer.concat(chunks)).toEqual(content);
   expect(commands).toEqual(['aibot_upload_media_init', 'aibot_upload_media_chunk', 'aibot_upload_media_chunk', 'aibot_upload_media_finish', 'aibot_send_msg']);
+});
+
+test('WeCom webhook sends the original image inline and rejects a failed receipt', async () => {
+  const { WeComChannelDriver } = await import(driverDirectory + 'wecom.mjs');
+  const driver = new WeComChannelDriver({ config: { webhookUrl: 'https://example.test/webhook' } });
+  const params = { chatId: 'room', file: { ...file, name: '截图.png' } };
+  const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+    const payload = JSON.parse(String(init.body));
+    expect(payload.msgtype).toBe('image');
+    expect(payload.image.base64).toBe(file.dataBase64);
+    expect(payload.image.md5).toMatch(/^[a-f0-9]{32}$/);
+    return Response.json({ errcode: 0 });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  await expect(driver.sendFile(params)).resolves.toEqual({ delivered: true });
+  fetchMock.mockResolvedValueOnce(Response.json({ errcode: 400, errmsg: 'upload rejected' }));
+  await expect(driver.sendFile(params)).rejects.toThrow('upload rejected');
+  expect(fetchMock).toHaveBeenCalledTimes(2);
 });
 
 test('downloads stop at the byte limit even without a declared Content-Length', async () => {
@@ -135,4 +154,61 @@ test('downloads stop at the byte limit even without a declared Content-Length', 
   })));
   await expect(fetchBinaryWithLimit(url, { maxBytes: 10 })).rejects.toThrow('exceeds limit');
   expect(canceled).toHaveBeenCalledOnce();
+});
+
+test.each(['image', 'file'])('Feishu uploads exact bytes and replies with the native %s key in the original thread', async kind => {
+  const { FeishuChannelDriver } = await import(driverDirectory + 'feishu.mjs');
+  const driver = new FeishuChannelDriver({ config: {} });
+  driver.getTenantAccessToken = async () => 'tenant';
+  const filename = kind === 'image' ? '桌面截图.png' : name;
+  const fetchMock = vi.fn(async (url: string, init: RequestInit) => {
+    if (url.endsWith('/' + kind + 's')) {
+      const form = init.body as FormData;
+      const blob = form.get(kind) as File;
+      expect(blob.name).toBe(filename);
+      expect(Buffer.from(await blob.arrayBuffer())).toEqual(bytes);
+      expect(form.get(kind + '_type')).toBe(kind === 'image' ? 'message' : 'stream');
+      return Response.json({ code: 0, data: { [kind + '_key']: 'uploaded' } });
+    }
+    expect(url).toMatch(/\/messages\/original\/reply$/);
+    expect(JSON.parse(String(init.body))).toEqual({ reply_in_thread: true, msg_type: kind,
+      content: JSON.stringify({ [kind + '_key']: 'uploaded' }) });
+    return Response.json({ code: 0, data: { message_id: 'sent' } });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  const params = { chatId: 'room', replyContext: { replyToMessageId: 'original', replyInThread: true }, file: { ...file, name: filename } };
+  expect(await driver.sendFile(params)).toEqual({ messageId: 'sent' });
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  fetchMock.mockClear().mockResolvedValueOnce(Response.json({ code: 1, msg: 'permission denied' }));
+  await expect(driver.sendFile(params)).rejects.toThrow('permission denied');
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+});
+
+test.each([true, false])('DingTalk uploads once and sends a native message to the correct group=%s', async isGroup => {
+  const { DingTalkChannelDriver } = await import(driverDirectory + 'dingtalk.mjs');
+  const driver = new DingTalkChannelDriver({ config: { clientId: 'bot', clientSecret: 'secret' } });
+  driver.getAppAccessToken = async () => 'access';
+  const filename = isGroup ? name : '截图.png';
+  const fetchMock = vi.fn(async (address: URL | string, init?: RequestInit) => {
+    const url = new URL(address);
+    if (url.pathname === '/gettoken') return Response.json({ errcode: 0, access_token: 'upload' });
+    if (url.pathname === '/media/upload') {
+      expect(url.searchParams.get('type')).toBe(isGroup ? 'file' : 'image');
+      const blob = (init?.body as FormData).get('media') as File;
+      expect(blob.name).toBe(filename);
+      expect(Buffer.from(await blob.arrayBuffer())).toEqual(bytes);
+      return Response.json({ errcode: 0, media_id: '@uploaded' });
+    }
+    expect(url.pathname).toBe(isGroup ? '/v1.0/robot/groupMessages/send' : '/v1.0/robot/oToMessages/batchSend');
+    const body = JSON.parse(String(init?.body));
+    expect(body).toMatchObject(isGroup ? { openConversationId: 'cid-room', msgKey: 'sampleFile' }
+      : { userIds: ['staff'], msgKey: 'sampleImageMsg' });
+    expect(JSON.parse(body.msgParam)).toEqual(isGroup ? { mediaId: '@uploaded', fileName: name, fileType: 'docx' }
+      : { photoURL: '@uploaded' });
+    return Response.json({ processQueryKey: 'sent' });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  await driver.sendFile({ chatId: 'cid-room', replyContext: { conversationType: isGroup ? '2' : '1', senderStaffId: 'staff' },
+    file: { ...file, name: filename } });
+  expect(fetchMock).toHaveBeenCalledTimes(3);
 });

@@ -31,7 +31,7 @@ import { stripThinkingBlocks } from './imReplyGuard';
 import { beginImReply } from './imReplyProgress';
 import { saveInboundFile } from './inboundFile';
 import type { DirectSessionRoute } from './legacyDirectSessionMapping';
-import { canDeliverImFiles, hasImFileReference, ImFileDeliveryError, recoverWeixinFileReply, WEIXIN_REPLY_INSTRUCTIONS } from './outboundFile';
+import { canDeliverImFiles, hasImFileReference, imDeliveryInstruction, ImFileDeliveryError, recoverImFileReply } from './outboundFile';
 import { findLegacyPopoMapping } from './popoSessionMapping';
 import type { IMSessionMapping, IMSettings, Platform } from './types';
 import { parseWeixinFileKeys } from './weixinFileReferences';
@@ -1022,7 +1022,7 @@ export class DshImInboundHandler {
     try {
       outcome = await this.runTurnAndAwaitOutcome(sessionId, modelPrompt, {
         turnOptions, isExistingSession,
-        imDeliveryInstruction: platform === RetainedImPlatform.Weixin ? WEIXIN_REPLY_INSTRUCTIONS : undefined,
+        imDeliveryInstruction: imDeliveryInstruction(platform),
         imSessionTitle: platform === RetainedImPlatform.Feishu && !topic ? groupTitle ?? feishuDirectTitle : undefined,
         agentId,
         cwd: resolvedCwd,
@@ -1073,8 +1073,8 @@ export class DshImInboundHandler {
       await this.sendReplySafe(platform, instanceId, chatId, text, effectiveReplyContext);
       return;
     }
-    const replyText = platform === RetainedImPlatform.Weixin && batch.length === 1
-      ? await recoverWeixinFileReply(latestEvent.text, assistantReply, session.cwd || resolvedCwd, session.messages?.filter(m => beforeMessageIds.has(m.id)))
+    const replyText = canDeliverImFiles(platform) && latestEvent.chatType !== ImPeerKind.Group && batch.length === 1
+      ? await recoverImFileReply(latestEvent.text, assistantReply, session.cwd || resolvedCwd, session.messages?.filter(m => beforeMessageIds.has(m.id)))
       : assistantReply;
     const fileWorkspace = canDeliverImFiles(platform) && hasImFileReference(replyText) ? session.cwd || resolvedCwd : undefined;
     if (!fileWorkspace && await progress?.finish(replyText)) return;

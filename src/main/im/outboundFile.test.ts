@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
-import { deliverImReplyFiles, ImFileDeliveryError, recoverWeixinFileReply } from './outboundFile';
+import { deliverImReplyFiles, ImFileDeliveryError, recoverImFileReply } from './outboundFile';
 
 let root: string;
 let work: string;
@@ -66,24 +66,24 @@ test('recovers a single requested Weixin image from offered workspace aliases', 
   const offer = ['图片在这儿，两份同一个文件：', '', '- `' + first + '`', '- `' + alias + '`（ASCII 名）',
     '', '源文件仍在 `~/Desktop/小狗.jpg`。'].join('\n');
   const request = '把这张图片发给我';
-  expect(await recoverWeixinFileReply('描述这张图', offer, work)).toBe(offer);
+  expect(await recoverImFileReply('描述这张图', offer, work)).toBe(offer);
   const example = '```\n' + offer + '\n```';
-  expect(await recoverWeixinFileReply(request, example, work)).toBe(example);
-  const reply = await recoverWeixinFileReply(request, offer, work);
+  expect(await recoverImFileReply(request, example, work)).toBe(example);
+  const reply = await recoverImFileReply(request, offer, work);
   await deliverImReplyFiles(reply, work, send);
   expect(send).toHaveBeenCalledExactlyOnceWith({ name: '小狗.jpg', dataBase64: bytes.toString('base64') });
   await writeFile(alias, 'another image');
-  expect(await recoverWeixinFileReply(request, offer, work)).toBe(offer);
+  expect(await recoverImFileReply(request, offer, work)).toBe(offer);
 });
 
 test('delivers the explicitly requested named file from a bold code path in a Weixin reply', async () => {
   const target = path.join(work, 'providers-export.json');
   await writeFile(target, bytes);
   const reply = '文件已找到并复制到工作区：\n\n**`' + target + '`**\n- 原路径 `~/Desktop/providers-export.json`';
-  const recovered = await recoverWeixinFileReply('把桌面上的providers-export.json文件发给我', reply, work);
+  const recovered = await recoverImFileReply('把桌面上的providers-export.json文件发给我', reply, work);
   await deliverImReplyFiles(recovered, work, send);
   expect(send).toHaveBeenCalledExactlyOnceWith({ name: 'providers-export.json', dataBase64: bytes.toString('base64') });
-  expect(await recoverWeixinFileReply('把桌面上的other.json文件发给我', reply, work)).toBe(reply);
+  expect(await recoverImFileReply('把桌面上的other.json文件发给我', reply, work)).toBe(reply);
 });
 
 test('uploads workspace images linked with the desktop preview scheme', async () => {
@@ -101,10 +101,39 @@ test('resolves a selected table row only within a pending send request', async (
   const table = { type: 'assistant', content: '| 文件 | 说明 |\n|---|---|\n| `report.json` | 已在工作区 |\n| 其他 | 文件 |' };
   const reply = '工作区副本：`' + path.join(work, name) + '`；源文件在桌面。';
   const selection = '就是你表格里的第一个文件';
-  await deliverImReplyFiles(await recoverWeixinFileReply(selection, reply, work, [ask, table]), work, send);
+  await deliverImReplyFiles(await recoverImFileReply(selection, reply, work, [ask, table]), work, send);
   expect(send).toHaveBeenCalledExactlyOnceWith({ name, dataBase64: bytes.toString('base64') });
   for (const content of ['介绍这些文件', '不要发给我', '把文件列出来，不要发给我', '把文件发给我？']) {
-    expect(await recoverWeixinFileReply(selection, reply, work, [{ ...ask, content }, table])).toBe(reply);
+    expect(await recoverImFileReply(selection, reply, work, [{ ...ask, content }, table])).toBe(reply);
   }
-  expect(await recoverWeixinFileReply('表格里的第二个文件', reply, work, [ask, table])).toBe(reply);
+  expect(await recoverImFileReply('表格里的第二个文件', reply, work, [ask, table])).toBe(reply);
+});
+
+test('recovers a requested screenshot or searched image from one explicit workspace path', async () => {
+  const screenshot = path.join(work, 'desktop-shot.png');
+  await writeFile(screenshot, bytes);
+  const text = '截图在 `' + screenshot + '`';
+  for (const request of ['截一张图发给我', '搜索一张猫的图片发送过来']) {
+    const ref = await recoverImFileReply(request, text, work);
+    expect(ref).toBe('MEDIA:' + pathToFileURL(screenshot).href);
+  }
+  expect(await recoverImFileReply('截一张图不要发给我', text, work)).toBe(text);
+  const ambiguous = text + ' 和 `' + path.join(work, 'other.png') + '`';
+  expect(await recoverImFileReply('截屏发给我', ambiguous, work)).toBe(ambiguous);
+  await expect(deliverImReplyFiles('![截图](./missing.png)', work, send)).rejects.toBeInstanceOf(ImFileDeliveryError);
+});
+
+test('preserves platform image handles and formatting when no file is delivered', async () => {
+  for (const ref of ['img_v3_02ab-1234', '@lAD_example', 'https://example.org/image.png']) {
+    const text = '  ![封面](' + ref + ')  \n';
+    expect(await deliverImReplyFiles(text, work, send)).toEqual({ text });
+  }
+  expect(send).not.toHaveBeenCalled();
+});
+
+test('quoted Markdown and MEDIA examples never trigger an attachment', async () => {
+  const link = pathToFileURL(path.join(work, name)).href;
+  const text = '> ![示例](' + link + ')\n>\n> MEDIA:' + link;
+  expect(await deliverImReplyFiles(text, work, send)).toEqual({ text });
+  expect(send).not.toHaveBeenCalled();
 });

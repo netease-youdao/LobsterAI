@@ -10,20 +10,26 @@ import type { Node } from 'unist';
 import { RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
 
 const FILE_PLATFORMS = new Set<RetainedImPlatform>([
-  RetainedImPlatform.WeCom, RetainedImPlatform.QQ, RetainedImPlatform.Popo,
+  RetainedImPlatform.Feishu, RetainedImPlatform.DingTalk, RetainedImPlatform.WeCom, RetainedImPlatform.QQ, RetainedImPlatform.Popo,
   RetainedImPlatform.Telegram, RetainedImPlatform.Discord, RetainedImPlatform.Weixin,
 ]);
 const markdown = unified().use(remarkParse);
 // Keep the base64 payload within the channel bridge's 32 MiB request budget.
 const MAX_FILE_BYTES = 15 * 1024 * 1024;
 
-export const WEIXIN_REPLY_INSTRUCTIONS = [
-  'This turn is a conversation in the connected WeChat (微信 ClawBot) chat. Your final reply goes directly to the sender.',
+const IM_REPLY_INSTRUCTIONS = [
   'When asked to send a file, image or screenshot here, put one MEDIA:./relative/path line per requested file in your final reply.',
+  'For a screenshot or web image requested in chat, capture or download the actual image before returning it.',
   'Use a real file inside the session workspace. If needed and permitted, copy the requested file there first.',
   'Choose one copy for each deliverable. Plain paths and inline code are just text on the phone.',
   'The host uploads the files and handles authentication. No webhook, token, recipient lookup or separate messaging tool is needed for this chat.',
 ].join(' ');
+
+export function imDeliveryInstruction(platform: RetainedImPlatform): string | undefined {
+  if (!canDeliverImFiles(platform)) return undefined;
+  const channel = platform === RetainedImPlatform.Weixin ? 'WeChat (微信 ClawBot)' : platform;
+  return `Your final reply goes directly to this connected ${channel} chat. ${IM_REPLY_INSTRUCTIONS}`;
+}
 
 export function canDeliverImFiles(platform: RetainedImPlatform): boolean {
   return FILE_PLATFORMS.has(platform);
@@ -58,11 +64,13 @@ function findReferences(text: string): Reference[] {
   function visit(node: MarkdownNode) {
     const start = node.position?.start.offset;
     const end = node.position?.end.offset;
-    if (start === undefined || end === undefined) return;
+    if (start === undefined || end === undefined || node.type === 'blockquote') return;
+    // Feishu and DingTalk accept opaque image identifiers in message Markdown.
+    if (node.type === 'image' && /^(?:img_|@)[a-zA-Z0-9_-]+$/.test(node.url ?? '')) return;
     if ((node.type === 'link' || node.type === 'image') && node.url) {
       const source = text.slice(start, end);
       const label = source.slice(source.indexOf('[') + 1, source.lastIndexOf(']'));
-      refs.push({ start, end, target: node.url, label, explicit: false });
+      refs.push({ start, end, target: node.url, label, explicit: node.type === 'image' });
       return;
     }
     if (node.type === 'paragraph') {
@@ -119,7 +127,7 @@ async function readDeliveryFile(canonical: string, name: string): Promise<string
 }
 
 /** Recover a workspace deliverable when the assistant offered its path instead of an attachment. */
-export async function recoverWeixinFileReply(
+export async function recoverImFileReply(
   request: string, reply: string, workspace: string,
   history: ReadonlyArray<{ type: string; content: string; metadata?: Record<string, unknown> }> = [],
 ): Promise<string> {
@@ -148,14 +156,17 @@ export async function recoverWeixinFileReply(
     }
   }
   const imageRequested = /^(?:请|麻烦)?(?:把|将)?(?:这张|那张)(?:图片?|照片|截图)(?:发送|发|传)给我[吧。！!？?]?$/u.test(instruction);
-  if (!named && !imageRequested) return reply;
+  const sendImageResult = /^(?:请|麻烦)?(?:帮我|给我)?(?:截(?:一张|张)?(?:桌面|屏幕)?图|截屏|(?:搜索|搜|找)(?:一张|张)[^，,。！？!?；;\n]{0,60}(?:图片|照片|图))[，,\s]*(?:并|然后|再)?(?:把|将)?(?:原图|图片|截图|它)?(?:发送|发|传)(?:给我|过来)[吧。！!]?$/u.test(instruction)
+    && !/[不别勿莫]/u.test(instruction);
+  if (!named && !imageRequested && !sendImageResult) return reply;
   const document: MarkdownNode = markdown.parse(reply);
-  if (named) {
+  if (named || sendImageResult) {
     const candidates = new Set<string>();
     function visit(node: MarkdownNode) {
       if (node.type === 'blockquote' || node.type === 'code') return;
       if (node.type === 'inlineCode' && node.value && path.isAbsolute(node.value)
-        && path.basename(node.value) === named && inside(workspace, node.value)) {
+        && (named ? path.basename(node.value) === named : /\.(?:png|jpe?g|gif|webp|bmp)$/i.test(node.value))
+        && inside(workspace, node.value)) {
         candidates.add(path.resolve(node.value));
       }
       node.children?.forEach(visit);
@@ -234,5 +245,6 @@ export async function deliverImReplyFiles(
       if (ref.explicit) throw new ImFileDeliveryError(name, error);
     }
   }
+  if (!delivered.size) return { text };
   return { text: (result + text.slice(cursor)).trim(), receipt };
 }
