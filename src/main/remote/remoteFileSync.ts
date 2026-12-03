@@ -32,6 +32,7 @@ import { captureWorkbookPreviewOnly } from './remoteWorkbookPreviewOnly';
 interface Source { id: string; file_path: string; file_name: string; file_identity: string; updated_at: number; message_id: string; run_id: string; session_id: string }
 interface PublicationPreviews { previewBundle?: RemoteFileSnapshot; compatiblePreview?: RemoteFileSnapshot }
 interface Publication extends PublicationPreviews {
+  preview?: RemoteFileSnapshot; // Previously persisted HTML bundle.
   publicationId: string; captureSequence: string; messageId: string; runId: string; fileName: string; mimeType: string;
   snapshot: RemoteFileSnapshot; terminal: boolean; expectedLatestVersion?: string; assetId?: string; artifactVersion?: string;
   generation?: string; previewOnly?: { originalName: string; originalSha256: string }; artifactPreviewVersion?: '1'; explicitDelivery?: true;
@@ -380,7 +381,7 @@ export class RemoteFileSync {
     for (const { value } of this.deps.store.entries<ArtifactJob>('fileOutput:')) if (value.owner.userId === connection.owner.userId)
       for (const pending of value.queue) {
         references.add(pending.snapshot.path);
-        const preview = pending.previewBundle ?? pending.compatiblePreview;
+        const preview = pending.previewBundle ?? pending.compatiblePreview ?? pending.preview;
         if (preview) references.add(preview.path);
       }
     const accountRoot = path.dirname(remoteFileCacheDirectory(this.deps.cacheRoot, connection.owner));
@@ -709,6 +710,10 @@ export class RemoteFileSync {
     const pending = job.queue[0];
     const telemetry = captureRemoteFileTelemetry(connection.owner, { device_id: connection.deviceId, direction: Telemetry.Artifact, session_id: job.sessionId,
       operation_kind: 'file_publication', operation_id: pending?.publicationId }); if (!pending) return;
+    if (pending.preview) {
+      pending.previewBundle ??= pending.preview;
+      delete pending.preview;
+    }
     const ready = this.deps.store.isIndependentControlReady(job.localSessionId);
     if (!ready) {
       const sync = this.deps.store.sync(job.localSessionId);
@@ -809,7 +814,10 @@ export class RemoteFileSync {
         if (!current()) throw new Error(RemoteFileReason.Access);
         const previewPath = uploadPath + (pending.previewBundle ? '/preview-bundle' : '/compatible-preview');
         const state = await this.json(connection, previewPath);
-        if (state.sha256 !== preview.sha256 || state.sizeBytes !== preview.sizeBytes) throw new Error(RemoteFileReason.Source);
+        // Legacy HTML bundle endpoints can return only the multipart progress.
+        const legacyProgress = pending.previewBundle && !pending.artifactPreviewVersion
+          && state.sha256 === undefined && state.sizeBytes === undefined;
+        if (!legacyProgress && (state.sha256 !== preview.sha256 || state.sizeBytes !== preview.sizeBytes)) throw new Error(RemoteFileReason.Source);
         if (!await this.uploadArtifactBytes(connection, key, job, preview, preview.sha256!, previewPath, state, current, telemetry)) return;
       }
     } catch (error) {

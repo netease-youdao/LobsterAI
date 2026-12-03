@@ -502,6 +502,29 @@ export class DingTalkChannelDriver extends BaseChannelDriver {
     return { messageId };
   }
 
+  async sendFile({ chatId, replyContext, file }) {
+    const { cardTarget: target, isGroup } = this.cardRoute(chatId, replyContext);
+    if (!target || !this.clientId || !this.clientSecret) throw new Error('DingTalk file delivery requires bot credentials and a recipient');
+    const tokenUrl = new URL('https://oapi.dingtalk.com/gettoken');
+    tokenUrl.search = new URLSearchParams({ appkey: this.clientId, appsecret: this.clientSecret }).toString();
+    const tokenResponse = await fetch(tokenUrl, { signal: AbortSignal.timeout(API_TIMEOUT_MS) });
+    const auth = await tokenResponse.json();
+    if (!tokenResponse.ok || auth.errcode !== 0 || !auth.access_token) throw new Error('DingTalk media authentication failed');
+    const bytes = Buffer.from(file.dataBase64, 'base64');
+    const image = /\.(?:png|jpe?g|gif|bmp)$/i.test(file.name) && bytes.length <= 10 * 1024 * 1024;
+    const uploadUrl = new URL('https://oapi.dingtalk.com/media/upload');
+    uploadUrl.search = new URLSearchParams({ access_token: auth.access_token, type: image ? 'image' : 'file' }).toString();
+    const form = new FormData();
+    form.append('media', new Blob([bytes], { type: image ? detectImageMime(bytes).mimeType : 'application/octet-stream' }), file.name);
+    const upload = await fetch(uploadUrl, { method: 'POST', body: form, signal: AbortSignal.timeout(API_TIMEOUT_MS) });
+    const media = await upload.json();
+    if (!upload.ok || media.errcode || !media.media_id) throw new Error('DingTalk media upload failed: ' + (media.errmsg || upload.status));
+    const param = image ? { photoURL: media.media_id } : {
+      mediaId: media.media_id, fileName: file.name, fileType: file.name.split('.').pop(),
+    };
+    return this.sendProactive(await this.getAppAccessToken(), target, isGroup, image ? 'sampleImageMsg' : 'sampleFile', param);
+  }
+
   async sendMessage({ chatId, text, replyContext }) {
     const content = String(text || '');
     const webhook = String(replyContext?.sessionWebhook || this.config.webhookUrl || '').trim();
@@ -542,15 +565,19 @@ export class DingTalkChannelDriver extends BaseChannelDriver {
       throw new Error('DingTalk sendMessage requires sessionWebhook or chatId');
     }
     token ??= await this.getAppAccessToken();
+    const useMarkdown = !plain && (groupMode === 'markdown' || /^[#*>-]|[*_`#\[\]\n]/.test(content));
+    return this.sendProactive(token, isGroup ? target : staffId || target, isGroup,
+      useMarkdown ? 'sampleMarkdown' : 'sampleText', useMarkdown ? markdown : { content });
+  }
+
+  async sendProactive(token, target, isGroup, msgKey, msgParam) {
     const url = isGroup
       ? `${DINGTALK_API_BASE}/v1.0/robot/groupMessages/send`
       : `${DINGTALK_API_BASE}/v1.0/robot/oToMessages/batchSend`;
-    const useMarkdown = !plain && (groupMode === 'markdown' || /^[#*>-]|[*_`#\[\]\n]/.test(content));
     const body = {
       robotCode: this.clientId,
-      ...(isGroup ? { openConversationId: target } : { userIds: [staffId || target] }),
-      msgKey: useMarkdown ? 'sampleMarkdown' : 'sampleText',
-      msgParam: JSON.stringify(useMarkdown ? markdown : { content }),
+      ...(isGroup ? { openConversationId: target } : { userIds: [target] }),
+      msgKey, msgParam: JSON.stringify(msgParam),
     };
     const res = await fetch(url, {
       method: 'POST',

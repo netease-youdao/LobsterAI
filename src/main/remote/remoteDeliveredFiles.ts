@@ -21,6 +21,8 @@ const permitted = (current: () => boolean): boolean => {
 interface DeliveryDirectory {
   path: string;
   identity: string;
+  scannedAt?: number;
+  existingNames?: ReadonlySet<string>;
   files: Readonly<Record<string, string | null>>;
 }
 
@@ -32,6 +34,7 @@ export interface DeliveryBaseline {
 
 /** Only complete, stable directory scans may establish that an output did not exist. */
 export async function captureDeliveryBaseline(roots: string[], current: () => boolean, observedBefore?: number, diagnostic?: DeliveryRejectionDiagnostic): Promise<DeliveryBaseline> {
+  const scannedAt = observedBefore ?? Date.now();
   const directories: Array<DeliveryDirectory | undefined> = [];
   const deadline = performance.now() + REMOTE_DELIVERY_BASELINE_BUDGET_MS;
   let accepting = true;
@@ -50,12 +53,14 @@ export async function captureDeliveryBaseline(roots: string[], current: () => bo
       if (await fs.promises.realpath(root) !== root || !active()) { reportDeliveryRejection(diagnostic, 'ROOT_NOT_CANONICAL_OR_CONTEXT_EXPIRED'); return; }
       const files: Record<string, string | null> = Object.create(null);
       const directory = await fs.promises.opendir(root, { bufferSize: 32 });
+      const existingNames = new Set<string>();
       let count = 0;
       let complete = true;
       for await (const entry of directory) {
         if (!active() || ++count > MAX_DIRECTORY_ENTRIES) {
           reportDeliveryRejection(diagnostic, count > MAX_DIRECTORY_ENTRIES ? 'BASELINE_ENTRY_LIMIT' : 'BASELINE_BUDGET_OR_CONTEXT_EXPIRED'); complete = false; break;
         }
+        existingNames.add(entry.name.normalize('NFC').toLowerCase());
         if (!isRemotePreviewCandidate(entry.name)) continue;
         const stat = await fs.promises.lstat(path.join(root, entry.name));
         if (!active() || !predatesDispatch(stat)) {
@@ -69,7 +74,7 @@ export async function captureDeliveryBaseline(roots: string[], current: () => bo
         || fileIdentity(before) !== fileIdentity(after) || await fs.promises.realpath(root) !== root || !active()) {
         reportDeliveryRejection(diagnostic, 'BASELINE_ROOT_CHANGED_OR_CONTEXT_EXPIRED'); return;
       }
-      directories[index] = { path: root, identity: directoryIdentity(after), files };
+      directories[index] = { path: root, identity: directoryIdentity(after), scannedAt, existingNames, files };
     } catch { reportDeliveryRejection(diagnostic, 'BASELINE_IO_FAILED'); }
   };
   try {
@@ -82,9 +87,16 @@ export async function captureDeliveryBaseline(roots: string[], current: () => bo
   return { directories: permitted(current) ? directories.filter((value): value is DeliveryDirectory => value !== undefined) : [], current };
 }
 
+/** Only a newly created immediate child directory can implicitly deliver its index. */
+export function newWebsiteDirectory(baseline: DeliveryBaseline, dir: string): boolean {
+  const root = baseline.directories.find(item => item.path === path.dirname(dir));
+  const name = path.basename(dir);
+  return Boolean(root?.existingNames && !name.startsWith('.') && !root.existingNames.has(name.normalize('NFC').toLowerCase()));
+}
+
 /** A receipt proves current stable bytes, never historical terminal bytes. Only an explicit MEDIA declaration may retain an unchanged baseline file. */
 export async function changedDeliveredFile(baseline: DeliveryBaseline, filePath: string, finishedAt: number,
-  current: () => boolean, allowUnchanged = false, diagnostic?: DeliveryRejectionDiagnostic): Promise<{
+  current: () => boolean, allowUnchanged = false, diagnostic?: DeliveryRejectionDiagnostic, website = false): Promise<{
     filePath: string; identity: string; sizeBytes: string; directories: Array<{ path: string; identity: string }>;
   } | null> {
   const active = (): boolean => permitted(baseline.current) && permitted(current);
@@ -92,6 +104,8 @@ export async function changedDeliveredFile(baseline: DeliveryBaseline, filePath:
     return reportDeliveryRejection(diagnostic, 'RECEIPT_CONTEXT_OR_ARGUMENT_INVALID');
   const resolved = path.resolve(filePath), root = path.dirname(resolved), name = path.basename(resolved);
   const directory = baseline.directories.find(item => item.path === root)
+    ?? (website && !allowUnchanged && /^index\.html$/i.test(name) && newWebsiteDirectory(baseline, root)
+      ? baseline.directories.find(item => item.path === path.dirname(root)) : undefined)
     ?? (allowUnchanged ? baseline.directories.find(item => {
       const relative = path.relative(item.path, root);
       return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
@@ -119,6 +133,8 @@ export async function changedDeliveredFile(baseline: DeliveryBaseline, filePath:
       || stat.size < 1 || stat.size > limit || stat.mtimeMs > finishedAt || stat.ctimeMs > finishedAt)
       return reportDeliveryRejection(diagnostic, !active() ? 'RECEIPT_CONTEXT_EXPIRED' : stat.size < 1 || stat.size > limit ? 'FILE_SIZE_INVALID'
         : stat.mtimeMs > finishedAt || stat.ctimeMs > finishedAt ? 'FILE_CHANGED_AFTER_FINISH' : 'FILE_NOT_PLAIN_REGULAR');
+    if (website && !allowUnchanged && directory.path !== root && (stat.nlink !== 1 || stat.birthtimeMs < (directory.scannedAt ?? Infinity)))
+      return reportDeliveryRejection(diagnostic, 'LINK_FILE_UNCHANGED');
     const identity = fileIdentity(stat);
     if (directory.path === root && Object.prototype.hasOwnProperty.call(directory.files, name)
       && (directory.files[name] === null || !allowUnchanged && directory.files[name] === identity))
