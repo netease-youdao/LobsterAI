@@ -277,9 +277,18 @@ describe('DshImInboundHandler', () => {
     await answer(task, 'first answer');
     await Promise.all([first, second, third]);
     expect(runtime.stopSession).not.toHaveBeenCalled();
-    const options = [{ imDeliveryInstruction: expect.stringContaining('MEDIA:./'),
-      ...(platform === RetainedImPlatform.Feishu ? { imSessionTitle: '[飞书] group:room' } : {}),
-    }];
+    const groupTitles: Record<string, string> = {
+      [RetainedImPlatform.Feishu]: '[飞书] group:room',
+      [RetainedImPlatform.WeCom]: '[企微] group:room',
+      [RetainedImPlatform.DingTalk]: '[钉钉] group:room',
+      [RetainedImPlatform.Popo]: '[POPO] group:room',
+      [RetainedImPlatform.QQ]: '[QQ] group:room',
+      [RetainedImPlatform.Telegram]: '[Telegram] group:room',
+      [RetainedImPlatform.Discord]: '[Discord] ch:room',
+    };
+    const options = [{ ...deliveryOptions, imSessionTitle: groupTitles[platform] }];
+    expect(sessions.get(task)?.title).toBe(groupTitles[platform]);
+    expect(runtime.startSession).toHaveBeenCalledWith(task, '[alice] first', expect.objectContaining(options[0]));
     expect(runtime.continueSession.mock.calls).toEqual([
       [task, '[alice] second', ...options], [task, '[alice] third', ...options],
     ]);
@@ -311,7 +320,8 @@ describe('DshImInboundHandler', () => {
     runtime.continueSession.mockImplementation(async () => { runtime.emit('complete', session.id); });
     runtime.emit('complete', session.id);
     await Promise.all([first, second, third]);
-    expect(runtime.continueSession.mock.calls).toEqual([[session.id, '[bob] second', deliveryOptions], [session.id, '[carol] third', deliveryOptions]]);
+    const options = { ...deliveryOptions, imSessionTitle: '[POPO] group:8054099' };
+    expect(runtime.continueSession.mock.calls).toEqual([[session.id, '[bob] second', options], [session.id, '[carol] third', options]]);
 
     runtime.startSession.mockImplementation(async (id: string) => { runtime.emit('complete', id); });
     await handler.enqueue({ ...group, senderId: 'bob', chatId: '8072584' });
@@ -320,6 +330,30 @@ describe('DshImInboundHandler', () => {
     expect([...sessions.values()].map(row => row.title)).toEqual([
       '[POPO] group:8054099', '[POPO] group:8072584', '[POPO] bob',
     ]);
+  });
+
+  test.each([
+    [RetainedImPlatform.WeCom, '[企微] user123'],
+    [RetainedImPlatform.DingTalk, '[钉钉] user123'],
+    [RetainedImPlatform.Feishu, '[飞书] Display name'],
+    [RetainedImPlatform.Popo, '[POPO] Display name'],
+    [RetainedImPlatform.QQ, '[QQ] Display name'],
+    [RetainedImPlatform.Telegram, '[Telegram] Display name'],
+    [RetainedImPlatform.Discord, '[Discord] Display name'],
+    [RetainedImPlatform.Weixin, '[微信] Display name'],
+  ])('%s keeps its direct session title across turns', async (platform, title) => {
+    const { handler, runtime, sessions } = createFixture();
+    const complete = async (id: string) => { runtime.emit('complete', id); };
+    runtime.startSession.mockImplementation(complete);
+    runtime.continueSession.mockImplementation(complete);
+    const event = { platform, chatType: ImPeerKind.Direct, chatId: 'cid_private', senderId: 'user123',
+      senderName: 'Display name', text: '你好' };
+    await handler.enqueue(event);
+    const [session] = sessions.values();
+    expect(session.title).toBe(title);
+    expect(runtime.startSession).toHaveBeenCalledWith(session.id, event.text, expect.objectContaining({ imSessionTitle: title }));
+    await handler.enqueue({ ...event, text: '第二条消息' });
+    expect(runtime.continueSession).toHaveBeenCalledWith(session.id, '第二条消息', expect.objectContaining({ imSessionTitle: title }));
   });
 
   test('uses the full Feishu allowlist identity for each DM and keeps the native reply address', async () => {
@@ -364,7 +398,9 @@ describe('DshImInboundHandler', () => {
     await Promise.all([first, wrongBot]);
     expect(runtime.stopSession).not.toHaveBeenCalled();
     expect(runtime.respondToPermission).toHaveBeenCalledExactlyOnceWith(requestId, { behavior: 'allow' });
-    expect(runtime.continueSession).toHaveBeenCalledWith('cowork-session-1', '[alice] 1', deliveryOptions);
+    expect(runtime.continueSession).toHaveBeenCalledWith('cowork-session-1', '[alice] 1', {
+      ...deliveryOptions, imSessionTitle: '[钉钉] group:cidRoom',
+    });
   });
 
   test('repairs the generated group title on an existing DSH task and preserves a custom title', async () => {
@@ -396,16 +432,23 @@ describe('DshImInboundHandler', () => {
     });
     await handler.enqueue({ ...event, replyContext: topic('omt_X', 'om_One') });
     await handler.enqueue({ ...event, replyContext: topic('omt_x', 'om_Two') });
+    await handler.enqueue({ ...event, replyContext: topic('om_One', 'om_One') });
+    expect(runtime.continueSession).toHaveBeenLastCalledWith('cowork-session-1', 'hello', {
+      ...deliveryOptions, imSessionTitle: '[飞书] group:oc_Group · omt_X',
+    });
+    coworkStore.updateSession('cowork-session-1', { title: 'Old automatic message title' });
     imStore.getConversationReplyRoute.mockReturnValue({ to: 'oc_Group#__feishu_reply_to=om_One&__feishu_thread_id=omt_X' });
     await handler.enqueue({ ...event, replyContext: topic('om_One', 'om_One') });
     expect(coworkStore.createSession).toHaveBeenCalledTimes(2);
-    expect(runtime.continueSession).toHaveBeenCalledWith('cowork-session-1', 'hello', deliveryOptions);
+    expect(runtime.continueSession).toHaveBeenLastCalledWith('cowork-session-1', 'hello', {
+      ...deliveryOptions, imSessionTitle: '[飞书] group:oc_Group · omt_X',
+    });
     expect(imStore.getSessionMapping('group:oc_Group:thread:omt_x', 'feishu:bot' as Platform, 'expert')?.coworkSessionId)
       .toBe('cowork-session-2');
     expect(imStore.setConversationReplyRoute).toHaveBeenCalledWith('feishu:bot', 'group:oc_Group:thread:omt_X', {
       channel: 'feishu', accountId: 'bot', to: 'oc_Group#__feishu_reply_to=om_One&__feishu_thread_id=omt_X',
     });
-    expect(sendReply).toHaveBeenCalledTimes(3);
+    expect(sendReply).toHaveBeenCalledTimes(4);
     expect(imStore.setConversationReplyRoute).toHaveBeenLastCalledWith('feishu:bot', 'group:oc_Group:thread:om_One', {
       channel: 'feishu', accountId: 'bot', to: 'oc_Group#__feishu_reply_to=om_One&__feishu_thread_id=omt_X',
     });
@@ -461,7 +504,7 @@ describe('DshImInboundHandler', () => {
     await handler.enqueue(parsed!);
 
     expect(runtime.startSession).toHaveBeenCalledWith('cowork-session-1', '你好', {
-      imDeliveryInstruction: expect.stringContaining('MEDIA:./'),
+      ...deliveryOptions, imSessionTitle: '[微信] 我的微信',
       agentId: 'main',
       workspaceRoot: '/tmp/workspace',
     });
@@ -497,7 +540,7 @@ describe('DshImInboundHandler', () => {
     });
 
     expect(runtime.continueSession).toHaveBeenCalledWith('cowork-session-1', '第二条', {
-      imDeliveryInstruction: expect.stringContaining('MEDIA:./'),
+      ...deliveryOptions, imSessionTitle: '[微信] 我的微信',
     });
     expect(sendReply).toHaveBeenLastCalledWith({
       platform: 'weixin',
@@ -623,7 +666,7 @@ describe('DshImInboundHandler', () => {
       sampleRate: 24_000,
     });
     expect(runtime.startSession).toHaveBeenCalledWith('cowork-session-1', '帮我查一下明天的天气', {
-      imDeliveryInstruction: expect.stringContaining('MEDIA:./'),
+      ...deliveryOptions, imSessionTitle: '[微信] 我的微信',
       agentId: 'main',
       workspaceRoot: '/tmp/workspace',
     });
