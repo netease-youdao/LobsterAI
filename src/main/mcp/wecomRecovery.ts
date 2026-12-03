@@ -21,7 +21,7 @@ export function isWecomExpiryResult(content: string): boolean {
 }
 
 export function invokesWecomCli(command: string): boolean {
-  return /(?:^|[\s/\\;"'(&|])(?:wecom-cli(?:\.exe)?(?=[\s"'])|npx(?:\.cmd)?["']?\s+(?:--?[^\s]+\s+)*["']?@wecom\/cli(?:@[\w.-]+)?(?=[\s"']))/i.test(command);
+  return /(?:^|[\s/\\;"'(&|])(?:wecom-cli(?:\.exe)?(?=[\s"'])|npx(?:\.cmd)?["']?\s+(?:-\S+\s+)*["']?@wecom\/cli(?:@[\w.-]+)?(?=[\s"']))/i.test(command);
 }
 
 export class WecomRecoveryStore {
