@@ -1,3 +1,4 @@
+import { createPackageFromStreams, uncache } from '@electron/asar';
 import Database from 'better-sqlite3';
 import { fork } from 'child_process';
 import { createHash, randomUUID } from 'crypto';
@@ -68,12 +69,50 @@ describe('independent packaged remote workers', () => {
     expect(preview.Sheets.Report.A1.f).toBeUndefined();
   });
 
-  it('emits all unpacked files and keeps native SQLite external', () => {
-    const config = require(path.resolve(__dirname, '../../../electron-builder.json'));
+  it('verifies each Vite-built worker in the unpacked ASAR', async () => {
+    const config = require('../../../electron-builder.json');
+    const { getFileMatchers } = require('app-builder-lib/out/fileMatcher');
+    const { verifyPackagedRemoteWorkers } = require('../../../scripts/electron-builder-hooks.cjs');
+    const destination = path.join(root, 'packaged');
+    const archive = path.join(destination, 'app.asar');
+    const [matcher] = getFileMatchers(config, 'asarUnpack', destination, {
+      defaultSrc: unpacked,
+      globalOutDir: destination,
+      customBuildOptions: {},
+      macroExpander: (value: string) => value,
+    });
+    const shouldUnpack = matcher.createFilter();
+    const files = Object.values(RemoteWorkerFile).map(filename => {
+      const file = path.join(output, filename);
+      const stat = fs.statSync(file);
+      return {
+        type: 'file' as const,
+        path: path.join('dist-electron', filename),
+        stat,
+        unpacked: shouldUnpack(file, stat),
+        streamGenerator: () => fs.createReadStream(file),
+      };
+    });
+    await createPackageFromStreams(archive, files);
+    try {
+      verifyPackagedRemoteWorkers(archive);
+      for (const file of files) {
+        const physical = path.join(`${archive}.unpacked`, file.path);
+        fs.truncateSync(physical, 0);
+        expect(() => verifyPackagedRemoteWorkers(archive)).toThrow(file.path);
+        fs.unlinkSync(physical);
+        expect(() => verifyPackagedRemoteWorkers(archive)).toThrow(file.path);
+        fs.copyFileSync(path.join(unpacked, file.path), physical);
+      }
+    } finally {
+      uncache(archive);
+    }
+  });
+
+  it('emits all worker entry points and keeps native SQLite external', () => {
     const developmentWait = require(path.resolve(__dirname, '../../../package.json')).scripts['wait:electron:dev'].split(/\s+/u);
     for (const filename of Object.values(RemoteWorkerFile)) {
       expect(remoteWorkerPath(filename, archived)).toBe(path.join(output, filename));
-      expect(config.asarUnpack).toContain(`dist-electron/${filename}`);
       expect(developmentWait).toContain(`dist-electron/${filename}`);
       expect(fs.statSync(path.join(output, filename)).size).toBeLessThan(2 * 1024 * 1024);
     }

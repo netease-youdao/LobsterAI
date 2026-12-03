@@ -116,6 +116,8 @@ export interface CoworkMessageMetadata {
   isGenerating?: boolean;
   liveEditDiff?: CoworkLiveEditDiff;
   skillIds?: string[];
+  /** null records an explicit selection; older messages may omit the source. */
+  exampleConnectorId?: string | null;
   kitIds?: string[];
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;
@@ -476,6 +478,7 @@ export interface CoworkStartOptions {
   systemPrompt?: string;
   title?: string;
   activeSkillIds?: string[];
+  exampleConnectorId?: string;
   inheritedSkillIds?: string[];
   runtimeSkillIds?: string[];
   kitIds?: string[];

@@ -25,6 +25,7 @@ import {
   LibrarySourceFilter,
 } from '../shared/library/constants';
 import type { LibrarySessionRef } from '../shared/library/types';
+import { isCliConnectorId } from '../shared/mcp/cliConnector';
 import { OwnershipBatchScope } from '../shared/ownership/constants';
 import { ProviderName, ProviderRegistry } from '../shared/providers';
 import { CoreSkillId } from '../shared/skills/constants';
@@ -123,6 +124,7 @@ import { scheduledTaskService } from './services/scheduledTask';
 import { getMouseButtonHistoryDirection, sessionNavigationService } from './services/sessionNavigation';
 import { isTextEditingSafeShortcut, matchesShortcut } from './services/shortcuts';
 import { themeService } from './services/theme';
+import { watchWecomRecovery } from './services/wecomRecovery';
 import { RootState, store } from './store';
 import {
   selectCurrentSessionId,
@@ -328,6 +330,10 @@ const App: React.FC = () => {
   const isForcedLoginBlocked = authGate.mode === RendererAuthGateMode.ForcedLogin;
   const isAuthGateRestricted = isForcedLoginLoading || isForcedLoginBlocked;
   const shouldShowNewUserOnboarding = authGate.mode === RendererAuthGateMode.LegacyFirstRun;
+  useEffect(() => {
+    if (isInitialized && !isAuthGateRestricted) return watchWecomRecovery(accountGeneration);
+  }, [accountGeneration, isInitialized, isAuthGateRestricted]);
+
   const loadedAccountGeneration = useRef(accountGeneration);
   useEffect(() => {
     if (!isInitialized || isAuthGateRestricted || loadedAccountGeneration.current === accountGeneration) return;
@@ -1750,7 +1756,11 @@ const App: React.FC = () => {
       dispatch(setDraftPrompt({ sessionId: '__home__', draft: text }));
       if (typeof detail === 'object' && typeof detail.skillId === 'string') {
         dispatch(setActiveSkillIds([detail.skillId]));
-        dispatch(setDraftSkillIds({ draftKey: '__home__', skillIds: [detail.skillId] }));
+        dispatch(setDraftSkillIds({
+          draftKey: '__home__',
+          skillIds: [detail.skillId],
+          exampleConnectorId: isCliConnectorId(detail.skillId) ? detail.skillId : undefined,
+        }));
       }
       dispatch(clearDraftAttachments('__home__'));
       dispatch(clearDraftSelectedTextSnippets('__home__'));
@@ -2318,6 +2328,7 @@ const App: React.FC = () => {
             )}
             {mainView === MainView.Skills || mainView === MainView.Connectors || mainView === MainView.Kits ? (
               <SkillsAndConnectorsView
+                onReturnToTask={handleOpenOwnershipTask}
                 activeSection={mainView === MainView.Connectors ? SkillsConnectorsSection.Connectors : mainView === MainView.Kits ? SkillsConnectorsSection.Kits : SkillsConnectorsSection.Skills}
                 onSectionChange={handleSkillsConnectorsSectionChange}
                 isSidebarCollapsed={isSidebarCollapsed}

@@ -1,5 +1,6 @@
 import { ipcMain } from 'electron';
 
+import { type SetSkillEnabledRequest, SkillIpcChannel } from '../../../shared/skills/constants';
 import { createAuthRequiredIpcError } from '../../libs/authAccessPolicy';
 import { MarketplaceTrustRegistry } from '../../skills/marketplaceTrust';
 import type { SkillManager } from '../../skills/skillManager';
@@ -74,10 +75,10 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
     }
   });
 
-  ipcMain.handle('skills:setEnabled', async (_event, options: { id: string; enabled: boolean }) => {
+  ipcMain.handle(SkillIpcChannel.SetEnabled, async (_event, options: SetSkillEnabledRequest) => {
     if (isAuthGateBlocked?.()) return createAuthRequiredIpcError();
     try {
-      const skills = getSkillManager().setSkillEnabled(options.id, options.enabled);
+      const skills = getSkillManager().setSkillEnabled(options.id, options.enabled, options.disconnectConnector);
       try {
         await onSkillsPolicyChanged?.();
       } catch (syncError) {

@@ -316,12 +316,15 @@ describe('DshImInboundHandler', () => {
     expect(runtime.stopSession).not.toHaveBeenCalled();
     const [session] = sessions.values();
     expect(session.title).toBe('[POPO] group:8054099');
+    expect(handler.resolvePopoScheduleGroup(session.id, 'current')).toMatchObject({ accountId: 'bot', to: '8054099' });
+    expect(handler.resolvePopoScheduleGroup(session.id, '8072584')).toBeUndefined();
     expect(runtime.startSession).toHaveBeenCalledWith(session.id, '[alice] first', expect.anything());
     runtime.continueSession.mockImplementation(async () => { runtime.emit('complete', session.id); });
     runtime.emit('complete', session.id);
     await Promise.all([first, second, third]);
-    const options = { ...deliveryOptions, imSessionTitle: '[POPO] group:8054099' };
+    const options = { imDeliveryInstruction: expect.stringContaining('lobster_schedule'), imSessionTitle: '[POPO] group:8054099' };
     expect(runtime.continueSession.mock.calls).toEqual([[session.id, '[bob] second', options], [session.id, '[carol] third', options]]);
+    expect(handler.resolvePopoScheduleGroup(session.id, 'current')).toBeUndefined();
 
     runtime.startSession.mockImplementation(async (id: string) => { runtime.emit('complete', id); });
     await handler.enqueue({ ...group, senderId: 'bob', chatId: '8072584' });
@@ -525,6 +528,21 @@ describe('DshImInboundHandler', () => {
     expect(sendReply).toHaveBeenCalledWith({
       platform: 'feishu', instanceId: '12345678-bot', chatId: 'oc_B', text: 'recalled', replyContext: { messageId: 'wire-message' },
     });
+  });
+
+  test.each([RetainedImPlatform.WeCom, RetainedImPlatform.Feishu, RetainedImPlatform.DingTalk])('%s routes a first-turn image offer to native file delivery', async platform => {
+    const { handler, runtime, pushMessage, sendReply } = createFixture();
+    runtime.startSession.mockImplementationOnce(async (id: string) => {
+      pushMessage(id, { type: 'assistant', id: 'answer', content: '截图已保存到 `./desktop-shot.png`。' });
+      runtime.emit('complete', id);
+    });
+    await handler.enqueue({ platform, instanceId: 'bot', chatId: 'room', text: '截一张图发给我', chatType: 'direct' });
+    expect(runtime.startSession).toHaveBeenCalledOnce();
+    expect(runtime.continueSession).not.toHaveBeenCalled();
+    expect(sendReply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      platform, chatId: 'room', instanceId: 'bot', workspaceRoot: '/tmp/workspace',
+      text: expect.stringContaining('MEDIA:file:'),
+    }));
   });
 
   test('creates a mapped Cowork session on first Weixin message, filters thinking blocks, and replies with contextToken', async () => {

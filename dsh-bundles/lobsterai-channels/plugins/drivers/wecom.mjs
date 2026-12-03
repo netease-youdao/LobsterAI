@@ -2,7 +2,7 @@ import { createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import WebSocket from 'ws';
 
 import { BaseChannelDriver, ReplyPhase, sleepAbortable } from './base-driver.mjs';
-import { detectImageMime, downloadFileAttachment, fetchBinaryWithLimit, isImageAttachment } from './media-utils.mjs';
+import { detectImageMime, downloadFileAttachment, fetchBinaryWithLimit, isImageAttachment, sniffImageMime } from './media-utils.mjs';
 
 const WECOM_API_BASE = 'https://qyapi.weixin.qq.com';
 const DEFAULT_WECOM_WS_URL = 'wss://openws.work.weixin.qq.com';
@@ -493,7 +493,8 @@ export class WeComChannelDriver extends BaseChannelDriver {
   async sendFile({ chatId, file }) {
     const bytes = Buffer.from(file.dataBase64, 'base64');
     const imageLimit = this.webhookUrl ? 2 * 1024 * 1024 : 10 * 1024 * 1024;
-    const kind = /\.(?:png|jpe?g)$/i.test(file.name) && bytes.length <= imageLimit ? 'image' : 'file';
+    const image = sniffImageMime(bytes);
+    const kind = image && ['png', 'jpg'].includes(image.ext) && bytes.length <= imageLimit ? 'image' : 'file';
     if (this.usesAiBotWs) {
       const send = (cmd, body) => this.sendWsFrameWithAck(cmd, generateReqId(cmd), body);
       const chunkSize = 512 * 1024;

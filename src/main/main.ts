@@ -220,6 +220,7 @@ import {
 } from '../shared/localWebServices/constants';
 import { LogIpc } from '../shared/logExport/constants';
 import { McpAuthMode } from '../shared/mcp/auth';
+import { McpIpcChannel } from '../shared/mcp/constants';
 import { ConfirmationBehavior, MediaConfirmationGrant, MediaConfirmationKind, MediaConfirmationReason } from '../shared/media/confirmation';
 import { ImageProcessingOperation, MEDIA_V2_TASKS_PATH, MediaDeliveryStatus, MediaProtocol, MediaTaskPhase, MediaTaskStatus, TERMINAL_MEDIA_TASK_STATUSES } from '../shared/media/constants';
 import { type MediaPreference, MediaType } from '../shared/media/defaultPolicy';
@@ -727,6 +728,7 @@ import { type LoopbackFirewallRepairResult, repairWindowsLoopbackFirewall } from
 import { getLogFilePath, initLogger } from './logger';
 import { McpRuntime } from './mcp/mcpRuntime';
 import { createNeteaseMailDesktop } from './mcp/neteaseMail/desktop';
+import { WecomRecoveryStore } from './mcp/wecomRecovery';
 import {
   type AccountBoundValue,
   type AuthExchangeIntentSnapshot,
@@ -2340,6 +2342,7 @@ let mcpRuntime: McpRuntime | null = null;
 const officeEditing = new OfficeEditing(MAIN_OFFICE_FORMATS);
 let skinRuntimeController: SkinRuntimeController | null = null;
 let imGatewayManager: IMGatewayManager | null = null;
+let imInboundHandler: DshImInboundHandler | undefined;
 let storeInitPromise: Promise<SqliteStore> | null = null;
 let cachedSubscriptionStatus: string = AuthSubscriptionStatus.Free;
 let cachedMediaGenerationEntitled = false;
@@ -2451,6 +2454,7 @@ const getDshBootstrap = (): DshBootstrap => {
     const userDataDir = app.getPath('userData');
     const storeInstance = getCoworkStore();
     dshBootstrap = new DshBootstrap({
+      resolvePopoScheduleGroup: (sessionId, group) => imInboundHandler?.resolvePopoScheduleGroup(sessionId, group),
       toolProviders: [
         createDshRemoteAgentSettingsProvider(),
         createDshBrowserCredentialProvider({
@@ -3544,6 +3548,14 @@ const canViewCoworkSession = (sessionId: string): boolean => {
   }
 };
 
+const wecomRecovery = new WecomRecoveryStore(getStore, () => payloadHash([
+  normalizePublicationRoute(getServerApiBaseUrl()), getCoworkStore().remoteCreationOwner(),
+]), () => {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send(McpIpcChannel.WecomRecoveryChanged);
+  }
+});
+
 const bindCoworkRuntimeForwarder = (): void => {
   if (coworkRuntimeForwarderBound) return;
   const runtime = getCoworkEngineRouter();
@@ -3552,6 +3564,11 @@ const bindCoworkRuntimeForwarder = (): void => {
 
   runtime.on('message', (sessionId: string, message: CoworkMessage, beforeMessageId?: string) => {
     if (!canViewCoworkSession(sessionId)) return;
+    try {
+      wecomRecovery.observe(sessionId, message);
+    } catch (error) {
+      console.error('[WecomRecovery] Failed to record task authorization state', error);
+    }
     if (message.type === 'tool_use') {
       const event = getDshBrowserToolStart(sessionId, message.metadata?.toolName, message.metadata?.toolInput);
       if (event && normalizeBrowserWebAccessConfig(getStore().get<AppConfigSettings>('app_config')?.browserWebAccess).displayMode === BrowserDisplayMode.InApp) {
@@ -4143,6 +4160,7 @@ const getIMGatewayManager = () => {
       persistInboundImage: (sessionId, attachment) =>
         getCoworkImageOriginals().persistInboundImage(sessionId, attachment),
     });
+    imInboundHandler = dshImInboundHandler;
 
     let channelStatusBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
     getDshBootstrap().hostManager.setChannelEventHandler(async (payload) => {
@@ -10780,7 +10798,9 @@ if (!gotTheLock) {
   );
 
   registerMcpHandlers({
-    toolsReady: id => getDshBootstrap().areMcpToolsReady(id),
+    wecomRecovery,
+    canViewSession: canViewCoworkSession,
+    getToolStatus: id => getDshBootstrap().getMcpToolStatus(id),
     getAuthTokens,
     getAuthSessionKey,
     getMainWindow: () => mainWindow,
@@ -10910,6 +10930,7 @@ if (!gotTheLock) {
         systemPrompt?: string;
         title?: string;
         activeSkillIds?: string[];
+        exampleConnectorId?: string;
         inheritedSkillIds?: string[];
         runtimeSkillIds?: string[];
         kitIds?: string[];
@@ -11186,6 +11207,10 @@ if (!gotTheLock) {
           content: prompt,
           metadata: {
             ...messageMetadata,
+            ...(options.activeSkillIds?.length ? {
+              exampleConnectorId: options.exampleConnectorId && options.activeSkillIds.includes(options.exampleConnectorId)
+                ? options.exampleConnectorId : null,
+            } : {}),
             ...imageEditMessageMetadata(hydratedMediaReferences),
             remoteRunId: reservation.localReservation?.runId ?? execution?.runId,
             remoteCommandId: execution?.commandId,

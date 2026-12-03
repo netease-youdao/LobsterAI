@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
+import { McpManagedProvider } from '../../shared/mcp/constants';
 import { getServerApiBaseUrl } from '../libs/endpoints';
 import type { McpOAuthClientCredentials, McpOAuthManager } from './mcpOAuthManager';
 
@@ -14,7 +15,7 @@ const READ_SCOPE = 'mcp.read';
 const PROVIDERS = {
   tdx: { id: 'tdx', name: '通达信', resource: TDX_RESOURCE },
   'connector-github': { id: 'github', name: 'GitHub', resource: GITHUB_RESOURCE },
-  pkulaw: { id: 'pkulaw', name: '北大法宝', resource: PKULAW_RESOURCE },
+  [McpManagedProvider.Pkulaw]: { id: McpManagedProvider.Pkulaw, name: '北大法宝', resource: PKULAW_RESOURCE },
 } as const;
 
 export function marketplaceOAuthProvider(registryId?: string) {
@@ -77,7 +78,7 @@ export async function runMarketplaceLogin(options: LoginOptions): Promise<void> 
   const claim = { state: session.state, claimToken: session.claimToken };
   try {
     const githubFlow = github ? beginGitHubLogin(session) : undefined;
-    const url = githubFlow?.url ?? (provider === 'pkulaw'
+    const url = githubFlow?.url ?? (provider === McpManagedProvider.Pkulaw
       ? beginPkulawLogin(options, session)
       : await beginTdxLogin(options, session, signal));
     signal.throwIfAborted();
@@ -157,7 +158,8 @@ function beginPkulawLogin(options: LoginOptions, session: MarketplaceSession): s
     state: session.state,
     clientId: session.clientId,
     redirectUri: session.redirectUri,
-    scope: 'openid wso2-role',
+    resource: PKULAW_RESOURCE,
+    scope: 'openid wso2-role pkulaw-extensions',
     tokenEndpointAuthMethod: 'none',
     metadata: { authorizationEndpoint: session.authorizationEndpoint, tokenEndpoint: session.tokenEndpoint },
   }).authorizationUrl;

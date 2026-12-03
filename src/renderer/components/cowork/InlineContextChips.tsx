@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import XMarkIcon from '../icons/XMarkIcon';
+import { McpIconTile } from '../mcp/McpCard';
 import {
   CONTEXT_CHIP_CLASS,
   CONTEXT_CHIP_HEIGHT_VAR,
@@ -20,6 +21,8 @@ export interface InlineContextChipItem {
   id: string;
   label: string;
   icon: React.ComponentType<{ className?: string }>;
+  iconUrl?: string;
+  title?: string;
   /** Tooltip and accessible name prefix for the remove action. */
   removeLabel: string;
   tone: ContextChipTone;
@@ -228,6 +231,7 @@ const InlineContextChip: React.FC<{
   armed: boolean;
 }> = ({ item, armed }) => {
   const Icon = item.icon;
+  const iconClassName = `h-[1em] w-[1em] transition-opacity group-hover:opacity-0 ${CONTEXT_CHIP_ICON_TONE_CLASS[item.tone]} ${armed ? 'opacity-0' : ''}`;
   return (
     <button
       type="button"
@@ -238,13 +242,13 @@ const InlineContextChip: React.FC<{
         item.onRemove();
       }}
       className={`${REMOVABLE_CHIP_CLASS} ${armed ? CHIP_ARMED_CLASS : REMOVABLE_CHIP_TONE_CLASS[item.tone]}`}
-      title={item.removeLabel}
+      title={item.title ?? item.removeLabel}
       aria-label={`${item.removeLabel}: ${item.label}`}
     >
       <span className="relative flex h-[1em] w-[1em] shrink-0 items-center justify-center">
-        <Icon
-          className={`h-[1em] w-[1em] transition-opacity group-hover:opacity-0 ${CONTEXT_CHIP_ICON_TONE_CLASS[item.tone]} ${armed ? 'opacity-0' : ''}`}
-        />
+        {item.iconUrl
+          ? <McpIconTile icon={item.iconUrl} className={iconClassName} iconClassName="h-full w-full" />
+          : <Icon className={iconClassName} />}
         <XMarkIcon
           className={`absolute h-[0.8em] w-[0.8em] transition-opacity group-hover:opacity-100 ${CONTEXT_CHIP_ICON_TONE_CLASS[item.tone]} ${armed ? 'opacity-100' : 'opacity-0'}`}
         />

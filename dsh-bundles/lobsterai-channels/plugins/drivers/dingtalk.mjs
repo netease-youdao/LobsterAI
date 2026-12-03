@@ -1,15 +1,19 @@
+import { extname } from 'node:path';
+
 import { BaseChannelDriver, ReplyPhase, sleepAbortable } from './base-driver.mjs';
 import { createDingTalkCard, sendDingTalkCard, updateDingTalkCard } from './dingtalk-card.mjs';
 import { DirectRecipientStore } from './direct-recipient-store.mjs';
 import {
   createTimeoutSignal,
   detectImageMime,
+  sniffImageMime,
   downloadFileAttachment,
   fetchBinaryWithLimit,
   isImageAttachment,
 } from './media-utils.mjs';
 
 const DINGTALK_API_BASE = 'https://api.dingtalk.com';
+const DINGTALK_OAPI_BASE = 'https://oapi.dingtalk.com';
 const API_TIMEOUT_MS = 15_000;
 
 function resolveContentObject(raw) {
@@ -505,22 +509,23 @@ export class DingTalkChannelDriver extends BaseChannelDriver {
   async sendFile({ chatId, replyContext, file }) {
     const { cardTarget: target, isGroup } = this.cardRoute(chatId, replyContext);
     if (!target || !this.clientId || !this.clientSecret) throw new Error('DingTalk file delivery requires bot credentials and a recipient');
-    const tokenUrl = new URL('https://oapi.dingtalk.com/gettoken');
+    const tokenUrl = new URL('/gettoken', DINGTALK_OAPI_BASE);
     tokenUrl.search = new URLSearchParams({ appkey: this.clientId, appsecret: this.clientSecret }).toString();
     const tokenResponse = await fetch(tokenUrl, { signal: AbortSignal.timeout(API_TIMEOUT_MS) });
     const auth = await tokenResponse.json();
     if (!tokenResponse.ok || auth.errcode !== 0 || !auth.access_token) throw new Error('DingTalk media authentication failed');
     const bytes = Buffer.from(file.dataBase64, 'base64');
-    const image = /\.(?:png|jpe?g|gif|bmp)$/i.test(file.name) && bytes.length <= 10 * 1024 * 1024;
-    const uploadUrl = new URL('https://oapi.dingtalk.com/media/upload');
+    const format = sniffImageMime(bytes);
+    const image = format && ['jpg', 'png', 'gif', 'bmp'].includes(format.ext) && bytes.length <= 10 * 1024 * 1024;
+    const uploadUrl = new URL('/media/upload', DINGTALK_OAPI_BASE);
     uploadUrl.search = new URLSearchParams({ access_token: auth.access_token, type: image ? 'image' : 'file' }).toString();
     const form = new FormData();
-    form.append('media', new Blob([bytes], { type: image ? detectImageMime(bytes).mimeType : 'application/octet-stream' }), file.name);
+    form.append('media', new Blob([bytes], { type: image ? format.mimeType : 'application/octet-stream' }), file.name);
     const upload = await fetch(uploadUrl, { method: 'POST', body: form, signal: AbortSignal.timeout(API_TIMEOUT_MS) });
     const media = await upload.json();
     if (!upload.ok || media.errcode || !media.media_id) throw new Error('DingTalk media upload failed: ' + (media.errmsg || upload.status));
     const param = image ? { photoURL: media.media_id } : {
-      mediaId: media.media_id, fileName: file.name, fileType: file.name.split('.').pop(),
+      mediaId: media.media_id, fileName: file.name, fileType: extname(file.name).slice(1) || 'file',
     };
     return this.sendProactive(await this.getAppAccessToken(), target, isGroup, image ? 'sampleImageMsg' : 'sampleFile', param);
   }
@@ -590,10 +595,9 @@ export class DingTalkChannelDriver extends BaseChannelDriver {
     if (!res.ok) {
       throw new Error(`DingTalk proactive send failed (HTTP ${res.status}): ${await res.text()}`);
     }
-    if (isGroup) return { delivered: true };
     const receipt = await res.json();
     if (!receipt.processQueryKey || receipt.invalidStaffIdList?.length || receipt.flowControlledStaffIdList?.length) {
-      throw new Error('DingTalk did not accept the message for the selected private recipient');
+      throw new Error('DingTalk did not accept the message for the selected recipient');
     }
     return { delivered: true, messageId: receipt.processQueryKey };
   }

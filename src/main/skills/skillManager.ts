@@ -6,6 +6,7 @@ import fs from 'fs';
 import path from 'path';
 
 import { ComputerUseSkillId } from '../../shared/computerUse/constants';
+import { isCliConnectorId } from '../../shared/mcp/cliConnector';
 import {
   CoreSkillId,
   EMAIL_SKILL_CONFIG_DIR_NAME,
@@ -343,6 +344,7 @@ export type SkillRecord = {
   name: string;
   description: string;
   enabled: boolean;
+  connectorInstalled?: boolean;
   isOfficial: boolean;
   isBuiltIn: boolean;
   canDisable: boolean;
@@ -360,7 +362,16 @@ export type SkillDownloadOptions = {
   expectedSha256?: string;
 };
 
-type SkillStateMap = Record<string, { enabled: boolean }>;
+type SkillStateMap = Record<string, { enabled: boolean; connectorInstalled?: boolean }>;
+
+function nextSkillState(id: string, enabled: boolean, previous?: SkillStateMap[string], disconnectConnector = false): SkillStateMap[string] {
+  // Enabled connectors are already installed. Remember membership when paused,
+  // while leaving untouched bundled skills and explicitly disconnected ones out.
+  if (!enabled && !disconnectConnector && isCliConnectorId(id) && (previous?.enabled || previous?.connectorInstalled)) {
+    return { enabled, connectorInstalled: true };
+  }
+  return { enabled };
+}
 
 type EmailConnectivityCheckCode = 'imap_connection' | 'smtp_connection';
 type EmailConnectivityCheckLevel = 'pass' | 'fail';
@@ -1926,12 +1937,12 @@ export class SkillManager {
     return skill ? skill.enabled : false;
   }
 
-  setSkillEnabled(id: string, enabled: boolean): SkillRecord[] {
+  setSkillEnabled(id: string, enabled: boolean, disconnectConnector = false): SkillRecord[] {
     if (!enabled && this.isAlwaysEnabledSkillId(id)) {
       throw new Error('Built-in skills cannot be disabled');
     }
     const state = this.loadSkillStateMap();
-    state[id] = { enabled };
+    state[id] = nextSkillState(id, enabled, state[id], disconnectConnector);
     this.saveSkillStateMap(state);
     this.notifySkillsChanged(createSkillChangeBatch(SkillChangeSource.Enabled));
     return this.listSkills();
@@ -1945,7 +1956,7 @@ export class SkillManager {
     }
     const state = this.loadSkillStateMap();
     for (const id of cleanIds) {
-      state[id] = { enabled };
+      state[id] = nextSkillState(id, enabled, state[id]);
     }
     this.saveSkillStateMap(state);
     this.notifySkillsChanged(createSkillChangeBatch(SkillChangeSource.Enabled));
@@ -2730,6 +2741,7 @@ export class SkillManager {
         name,
         description,
         enabled,
+        ...(isCliConnectorId(id) && { connectorInstalled: enabled || state[id]?.connectorInstalled === true }),
         isOfficial,
         isBuiltIn,
         canDisable,

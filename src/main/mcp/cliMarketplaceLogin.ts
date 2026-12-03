@@ -6,7 +6,8 @@ import { promisify } from 'node:util';
 
 import { shell } from 'electron';
 
-import { type CliConnectorId, CliConnectStage } from '../../shared/mcp/cliConnector';
+import { type CliConnectorId, CliConnectStage, WECOM_CONNECTOR_ID } from '../../shared/mcp/cliConnector';
+import { t } from '../i18n';
 import { getNodeToolEnv, resolveUserShellPathAsync } from '../libs/coworkUtil';
 import { resolveNodePackageCliCommand } from '../libs/nodeRuntime';
 import { cliMarketplaceProviders, windowsConnectorPreloadPath } from './cliMarketplaceProviders';
@@ -83,8 +84,11 @@ export async function cliAccountConnected(id: CliConnectorId): Promise<boolean> 
 
 // Programs and arguments are selected locally. Catalogue data cannot supply a
 // binary, arguments or a URL to open. Device codes and CLI output stay local.
-export async function connectCliAccount(id: LoginId, signal: AbortSignal, onProgress: (stage: CliConnectStage) => void): Promise<void> {
+export async function connectCliAccount(id: LoginId, signal: AbortSignal, onProgress: (stage: CliConnectStage) => void, reauthorize = false): Promise<void> {
   const env = await cliEnv();
+  if (reauthorize && id === WECOM_CONNECTOR_ID && env.WECOM_CLI_ACCESS_TOKEN?.trim()) {
+    throw new Error(t('wecomExternalTokenExpired'));
+  }
   const { pkg, domains } = cliMarketplaceProviders[id];
   const launcher = connectorNpx(env);
   let stage: CliConnectStage = CliConnectStage.Preparing;
@@ -171,32 +175,36 @@ export async function connectCliAccount(id: LoginId, signal: AbortSignal, onProg
 
   const status = () => run(statusArgs[id]);
   const connected = (result: Awaited<ReturnType<typeof status>>) => result.code === 0 && isAuthorized(id, result.stdout);
-  const initial = await run(statusArgs[id], false, true);
-  if (connected(initial)) {
-    advance(CliConnectStage.Finishing);
-    return;
-  }
-  if (id === 'connector-wecom' && (initial.code !== 0 || !/^Status:\s*unauthorized\s*$/im.test(initial.stdout))) {
-    throw new Error('无法确认企业微信授权状态，请检查网络或 CLI 安装后重试。');
-  }
-  if (id === 'connector-dingtalk' && json(initial.stdout)?.authenticated !== false) {
-    throw new Error('无法确认钉钉授权状态，请检查网络或 CLI 安装后重试。');
-  }
-  const unconfigured = (json(initial.stderr) ?? json(initial.stdout))?.error?.subtype === 'not_configured';
-  if (id === 'connector-feishu' && !unconfigured && !json(initial.stdout)?.appId) {
-    throw new Error('无法确认飞书应用配置，请检查网络或 CLI 安装后重试。');
+  if (!reauthorize) {
+    const initial = await run(statusArgs[id], false, true);
+    if (connected(initial)) {
+      advance(CliConnectStage.Finishing);
+      return;
+    }
+    if (id === WECOM_CONNECTOR_ID && (initial.code !== 0 || !/^Status:\s*unauthorized\s*$/im.test(initial.stdout))) {
+      throw new Error('无法确认企业微信授权状态，请检查网络或 CLI 安装后重试。');
+    }
+    if (id === 'connector-dingtalk' && json(initial.stdout)?.authenticated !== false) {
+      throw new Error('无法确认钉钉授权状态，请检查网络或 CLI 安装后重试。');
+    }
+    const unconfigured = (json(initial.stderr) ?? json(initial.stdout))?.error?.subtype === 'not_configured';
+    if (id === 'connector-feishu' && !unconfigured && !json(initial.stdout)?.appId) {
+      throw new Error('无法确认飞书应用配置，请检查网络或 CLI 安装后重试。');
+    }
+    if (id === 'connector-feishu' && unconfigured) {
+      advance(CliConnectStage.Authorizing);
+      const config = await run(['config', 'init', '--new'], true);
+      if (config.code !== 0) throw new Error('飞书应用授权未完成');
+    }
   }
   advance(CliConnectStage.Authorizing);
-  if (id === 'connector-feishu' && unconfigured) {
-    const config = await run(['config', 'init', '--new'], true);
-    if (config.code !== 0) throw new Error('飞书应用授权未完成');
-  }
   const loginArgs: Record<LoginId, string[]> = {
     'connector-wecom': ['auth', 'init', '--noninteractive', '--no-browser'],
     'connector-feishu': ['auth', 'login', '--json'],
     'connector-dingtalk': ['auth', 'login', '--no-browser', '--format', 'json'],
   };
-  await run(loginArgs[id], true);
+  const login = await run(loginArgs[id], true);
+  if (id === WECOM_CONNECTOR_ID && login.code !== 0) throw new Error(t('wecomScanIncomplete'));
   advance(CliConnectStage.Finishing);
   if (!connected(await status())) throw new Error('授权尚未完成，请检查账号状态后重试。');
 }

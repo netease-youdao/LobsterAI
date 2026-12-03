@@ -40,6 +40,7 @@ export interface ScheduledTaskDelivery {
   channel?: string;
   to?: string;
   accountId?: string;
+  popoAtUids?: string[];
   bestEffort?: boolean;
 }
 

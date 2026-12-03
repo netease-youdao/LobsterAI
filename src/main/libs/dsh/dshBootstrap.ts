@@ -41,7 +41,7 @@ import {
   parseDshPermissionPreset,
   WORKSPACES_DIR_NAME,
 } from '../../../shared/dshEngine/hostConstants';
-import { McpIpcChannel } from '../../../shared/mcp/constants';
+import { McpIpcChannel, McpToolStatus } from '../../../shared/mcp/constants';
 import {
   OpenClawEngineErrorCode,
   OpenClawEnginePhase,
@@ -54,6 +54,7 @@ import {
   DshChannelsBridge,
   filterRetainedChannelInstances,
 } from '../../im/dshChannelsBridge';
+import type { ResolvePopoScheduleGroup } from '../../im/popoScheduledDelivery';
 import {
   decodePlainOrBase64McpOAuthToken,
   type McpOAuthFetch,
@@ -130,6 +131,7 @@ import {
   type DshWorkspaceSessionRef,
   resolveBundledDshPaths,
 } from './dshHostManager';
+import { classifyMcpTools, type DshMcpToolHealth } from './dshMcpToolStatus';
 import { resolveInitialDshPermissionPreset } from './dshPermissionPresetStorage';
 import type { DshNodeToolchain } from './dshProfileManager';
 import {
@@ -203,6 +205,7 @@ export interface DshBootstrapStartOptions {
 }
 
 export interface DshBootstrapOptions {
+  resolvePopoScheduleGroup?: ResolvePopoScheduleGroup;
   userDataDir: string;
   db: Database.Database;
   skillsDir: string;
@@ -913,6 +916,7 @@ export class DshBootstrap {
       onScheduleMutated: () => {
         this.broadcastScheduledTaskEvent(ScheduledTaskIpc.Refresh);
       },
+      resolvePopoScheduleGroup: options.resolvePopoScheduleGroup,
       allowRules: combinedAllowRules,
       toolProviders: options.toolProviders,
     });
@@ -1267,19 +1271,17 @@ export class DshBootstrap {
     }
   }
 
-  async areMcpToolsReady(serverId: string): Promise<boolean> {
+  async getMcpToolStatus(serverId: string): Promise<McpToolStatus> {
     const name = this.mcpNamesById.get(serverId);
-    if (!name || !this.hostManager.isReady()) return false;
+    if (!name || !this.hostManager.isReady()) return McpToolStatus.Unavailable;
     try {
       const health = await this.hostManager.getClient().callOps<{
-        mcpServers: Array<{ name: string; configured: boolean; status?: { state: string; toolCount?: number } }>;
+        mcpServers: Array<{ name: string; configured: boolean; status?: DshMcpToolHealth }>;
       }>(DshOpsAction.Health, undefined, AbortSignal.timeout(3000));
-      return this.mcpNamesById.get(serverId) === name && health.mcpServers.some(server =>
-        server.name === name && server.configured
-        && server.status?.state === 'connected' && (server.status.toolCount ?? 0) > 0,
-      );
+      const server = health.mcpServers.find(item => item.name === name && item.configured);
+      return this.mcpNamesById.get(serverId) === name ? classifyMcpTools(server?.status) : McpToolStatus.Unavailable;
     } catch {
-      return false;
+      return McpToolStatus.Unavailable;
     }
   }
 

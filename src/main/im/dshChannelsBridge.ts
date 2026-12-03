@@ -221,8 +221,8 @@ export class DshChannelsBridge {
         const receipt = await this.callChannels<Record<string, unknown>>(DshChannelsAction.Send, { ...payload, text: '', file });
         console.log(`[DshChannelsBridge] File send acknowledged platform=${resolvedPlatform} bytes=${Buffer.byteLength(file.dataBase64, 'base64')}`);
         return receipt;
-      });
-      if (reply.receipt && !reply.text) {
+      }, resolvedPlatform === RetainedImPlatform.Feishu || resolvedPlatform === RetainedImPlatform.DingTalk);
+      if (reply.receipt && !reply.text && !params.replyContext?.popoAtUids) {
         await finishText?.(t('imReplyFilesSent'));
         return reply.receipt;
       }

@@ -48,19 +48,21 @@ test('limits restored recipients and retries persistence after a temporary write
   expect(new DirectRecipientStore(RetainedImPlatform.Weixin, 'bot').entries.get('two')).toBe('new');
 });
 
-test('lists enabled POPO accounts as separate notification destinations', () => {
+test('routes to full POPO instance IDs and filters by a legacy prefix only when it is unique', () => {
   initScheduledTaskHelpers({ getIMGatewayManager: () => ({ getConfig: () => ({
     popo: { instances: [
       { instanceId: '11111111-full', instanceName: 'One', enabled: true },
       { instanceId: '22222222-full', instanceName: 'Two', enabled: true },
+      { instanceId: '22222222-other', instanceName: 'Three', enabled: true },
       { instanceId: '33333333-full', enabled: false },
     ] },
   }) }) });
   try {
     const channel = PlatformRegistry.channelOf(RetainedImPlatform.Popo);
     expect(listScheduledTaskChannels()).toEqual([
-      { value: channel, label: 'One', accountId: '11111111', filterAccountId: '11111111' },
-      { value: channel, label: 'Two', accountId: '22222222', filterAccountId: '22222222' },
+      { value: channel, label: 'One', accountId: '11111111-full', filterAccountId: '11111111' },
+      { value: channel, label: 'Two', accountId: '22222222-full', filterAccountId: '22222222-full' },
+      { value: channel, label: 'Three', accountId: '22222222-other', filterAccountId: '22222222-other' },
     ]);
   } finally {
     initScheduledTaskHelpers({ getIMGatewayManager: () => null });

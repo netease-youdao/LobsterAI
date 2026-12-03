@@ -5,8 +5,8 @@ import { createPortal } from 'react-dom';
 import { shallowEqual, useDispatch, useSelector } from 'react-redux';
 
 import { McpAuthMode, McpOAuthErrorCode, McpOAuthState } from '../../../shared/mcp/auth';
-import { cliConnectorIds, type CliConnectProgress, CliConnectStage, isCliConnectorId } from '../../../shared/mcp/cliConnector';
-import { McpManagedConnection, McpManagedProvider, QICHACHA_SERVICES } from '../../../shared/mcp/constants';
+import { cliConnectorIds, type CliConnectProgress, CliConnectStage, isCliConnectorId, WECOM_CONNECTOR_ID } from '../../../shared/mcp/cliConnector';
+import { McpManagedConnection, McpManagedProvider, McpToolStatus, QICHACHA_SERVICES } from '../../../shared/mcp/constants';
 import { NeteaseMail } from '../../../shared/neteaseMail/constants';
 import { mcpCategories, neteaseMailEntry, selectMarketplaceRegistry, supportedMarketplaceEntries } from '../../data/mcpRegistry';
 import { isTestModeEnabled } from '../../services/endpoints';
@@ -23,8 +23,8 @@ import {
   pickMcpConnectorText,
 } from '../../services/mcpRegistryPresentation';
 import { skillService } from '../../services/skill';
-import { RootState } from '../../store';
-import { setMcpServers } from '../../store/slices/mcpSlice';
+import { type AppDispatch, RootState } from '../../store';
+import { checkCliConnection, cliLoginVerified, readWecomRecovery, setMcpServers } from '../../store/slices/mcpSlice';
 import { setSkills } from '../../store/slices/skillSlice';
 import { McpMarketplaceCategoryInfo,McpRegistryEntry, McpServerConfig, McpServerFormData } from '../../types/mcp';
 import {
@@ -55,6 +55,8 @@ import McpDetailModal, { type McpDetailInfoRow, type McpDetailStat } from './Mcp
 import McpServerFormModal from './McpServerFormModal';
 import { MCP_TAB_ORDER, McpTab } from './mcpTabs';
 import { describeMcpToolFilter } from './mcpToolFilterLabels';
+
+const WECOM_CHECK_TIMEOUT_MS = 5_000;
 
 // Allow 288px per card and 16px between cards, up to three columns.
 const CONNECTOR_GRID_CLASS =
@@ -155,9 +157,18 @@ const MCP_DETAIL_ACTION_CLASS =
   + `${MANAGEMENT_BODY_TEXT} font-semibold text-action-foreground transition-colors hover:bg-action-hover `
   + 'disabled:cursor-not-allowed disabled:opacity-50';
 
-const McpManager: React.FC = () => {
-  const dispatch = useDispatch();
+const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<void> }> = ({ onReturnToTask }) => {
+  const dispatch = useDispatch<AppDispatch>();
   const servers = useSelector((state: RootState) => state.mcp.servers);
+  const wecomRecovery = useSelector((state: RootState) => state.mcp.wecomRecovery);
+  const wecomRecoveryReadFailed = useSelector((state: RootState) => state.mcp.wecomRecoveryReadFailed);
+  const readingWecomRecovery = useSelector((state: RootState) => Boolean(state.mcp.wecomRecoveryRequestId));
+  const [wecomRetryAttempt, setWecomRetryAttempt] = useState(0);
+  const [wecomCheckTimedOut, setWecomCheckTimedOut] = useState(false);
+  const cliChecks = useSelector((state: RootState) => state.mcp.cliChecks);
+  const accountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
+  const [skillsLoaded, setSkillsLoaded] = useState(false);
+  const [serversLoaded, setServersLoaded] = useState(false);
 
   const [activeTab, setActiveTab] = useState<McpTab>(MCP_TAB_ORDER[0]);
   const [selectedCategory, setSelectedCategory] = useState('all');
@@ -172,20 +183,22 @@ const McpManager: React.FC = () => {
   const [connectingRegistryId, setConnectingRegistryId] = useState<string | null>(null);
   const [cliProgress, setCliProgress] = useState<CliConnectProgress | null>(null);
   const [oauthStates, setOAuthStates] = useState<Record<string, McpOAuthState>>({});
-  const pkulawServerId = servers.find(server => server.registryId === 'pkulaw' && server.enabled
+  const pkulawServerId = servers.find(server => server.registryId === McpManagedProvider.Pkulaw && server.enabled
     && oauthStates[server.id] === McpOAuthState.Authorized)?.id;
-  const [readyPkulawId, setReadyPkulawId] = useState<string | null>(null);
+  const [pkulawTools, setPkulawTools] = useState<{ id: string; status: McpToolStatus } | null>(null);
+  const readyPkulawId = pkulawTools?.status === McpToolStatus.Ready ? pkulawTools.id : null;
   useEffect(() => {
-    setReadyPkulawId(null);
+    setPkulawTools(null);
     if (!pkulawServerId) return;
     let disposed = false;
     let pending = false;
     const check = async () => {
       if (pending || document.hidden) return;
       pending = true;
-      const ready = await mcpService.toolsReady(pkulawServerId);
+      const status = await mcpService.getToolStatus(pkulawServerId);
       pending = false;
-      if (!disposed) setReadyPkulawId(ready ? pkulawServerId : null);
+      if (!disposed) setPkulawTools(previous => previous?.id === pkulawServerId && previous.status === status
+        ? previous : { id: pkulawServerId, status });
     };
     void check();
     const timer = window.setInterval(check, 5000);
@@ -233,40 +246,62 @@ const McpManager: React.FC = () => {
   const enabledCliIds = useSelector((state: RootState) =>
     cliConnectorIds.filter(id => state.skill.skills.some(skill => skill.id === id && skill.enabled)), shallowEqual);
   const enabledSkills = useMemo(() => new Set<string>(enabledCliIds), [enabledCliIds]);
-  const [connectedCli, setConnectedCli] = useState<Set<string>>(new Set());
+  const installedCliIds: readonly string[] = useSelector((state: RootState) =>
+    cliConnectorIds.filter(id => state.skill.skills.some(skill => skill.id === id && (skill.enabled || skill.connectorInstalled))), shallowEqual);
+  const wecomEnabled = enabledSkills.has(WECOM_CONNECTOR_ID);
+  const wecomCheck = cliChecks[WECOM_CONNECTOR_ID];
+  const waitingForWecom = !wecomRecovery?.expired && (
+    !wecomRecovery || Boolean(wecomRecoveryReadFailed) || (wecomEnabled
+      ? wecomCheck?.connected === undefined || (wecomCheck.connected === false && Boolean(wecomCheck.requestId))
+      : !skillsLoaded && !installedCliIds.includes(WECOM_CONNECTOR_ID))
+  );
+  useEffect(() => {
+    setWecomCheckTimedOut(false);
+    if (!waitingForWecom) return;
+    const timer = window.setTimeout(() => setWecomCheckTimedOut(true), WECOM_CHECK_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [waitingForWecom, wecomRetryAttempt, accountGeneration]);
+  const wecomNeedsRetry = waitingForWecom && (
+    wecomCheckTimedOut || (wecomRecoveryReadFailed && !readingWecomRecovery) || (wecomEnabled && wecomCheck?.failed)
+  );
+  const retryWecomCheck = () => {
+    setWecomCheckTimedOut(false);
+    setWecomRetryAttempt(attempt => attempt + 1);
+    void dispatch(readWecomRecovery());
+    if (wecomEnabled) void dispatch(checkCliConnection({ id: WECOM_CONNECTOR_ID, force: true }));
+  };
+  const getRetryCheck = (entry: McpRegistryEntry) =>
+    entry.id === WECOM_CONNECTOR_ID && wecomNeedsRetry ? retryWecomCheck : undefined;
+  const needsWecomAuthorization = (entry: McpRegistryEntry) =>
+    entry.id === WECOM_CONNECTOR_ID && wecomRecovery?.expired === true;
+  const [isUpdatingCli, setIsUpdatingCli] = useState(false);
   const cliLoginActive = isCliConnectorId(connectingRegistryId);
   useEffect(() => {
     // Login verifies its own status. A CLI window returning focus must not
     // launch another round of background processes while either read is active.
     if (cliLoginActive) return;
-    let active = true;
-    let reading = false;
-    async function refresh() {
-      if (reading) return;
-      reading = true;
-      try {
-        const statuses = await Promise.all(enabledCliIds.map(id => window.electron.mcp.cliAccountConnected(id).catch(() => false)));
-        if (active) setConnectedCli(new Set(enabledCliIds.filter((_, index) => statuses[index])));
-      } finally {
-        reading = false;
-      }
-    }
-    void refresh();
+    const refresh = () => {
+      for (const id of enabledCliIds) void dispatch(checkCliConnection({ id }));
+    };
+    refresh();
     window.addEventListener('focus', refresh);
-    return () => { active = false; window.removeEventListener('focus', refresh); };
-  }, [enabledCliIds, cliLoginActive]);
+    return () => window.removeEventListener('focus', refresh);
+  }, [dispatch, enabledCliIds, cliLoginActive, accountGeneration]);
   useEffect(() => {
     let active = true;
     let read = 0;
     const refresh = async () => {
       const version = ++read;
       const skills = await skillService.loadSkills();
-      if (active && version === read) dispatch(setSkills(skills));
+      if (active && version === read) {
+        dispatch(setSkills(skills));
+        setSkillsLoaded(true);
+      }
     };
     const unsubscribe = skillService.onSkillsChanged(refresh);
     void refresh();
     return () => { active = false; unsubscribe(); };
-  }, [dispatch]);
+  }, [dispatch, wecomRetryAttempt, accountGeneration]);
   const currentLanguage = i18nService.getLanguage();
 
   useEffect(() => {
@@ -275,6 +310,7 @@ const McpManager: React.FC = () => {
       const loaded = await mcpService.loadServers();
       if (!isActive) return;
       dispatch(setMcpServers(loaded));
+      setServersLoaded(true);
     };
     loadServers();
     return () => { isActive = false; };
@@ -324,18 +360,14 @@ const McpManager: React.FC = () => {
   );
 
   useEffect(() => {
+    setOAuthStatusReady(false);
     if (!oauthServerSignature) {
       setOAuthStates({});
       return;
     }
-    let isActive = true;
-    mcpService.oauthStatus().then(states => {
-      if (!isActive) return;
-      setOAuthStates(states);
-      setOAuthStatusReady(true);
-    });
-    return () => { isActive = false; };
-  }, [oauthServerSignature]);
+    void refreshOAuthStates();
+    return () => { oauthStatusReadRef.current += 1; };
+  }, [oauthServerSignature, refreshOAuthStates]);
 
   // A token can expire or be revoked while the app is in the background, so read
   // the state again whenever the window regains focus. No polling: one read per
@@ -532,12 +564,15 @@ const McpManager: React.FC = () => {
     return entries;
   }, [searchQuery, activeCategory, registryForTab, getRegistryEntryDescription, getRegistryEntryName]);
 
+  const filteredCli = filteredRegistry.filter(entry => entry.transportType === 'skill' && installedCliIds.includes(entry.id));
+  const installedResultCount = filteredInstalled.length + filteredCli.length;
+
   useEffect(() => {
     const query = searchQuery.trim();
     if (!query) return undefined;
     const resultCount = activeTab === McpTab.Marketplace
       ? filteredRegistry.length
-      : filteredInstalled.length;
+      : installedResultCount;
     const timer = window.setTimeout(() => {
       reportMcpAction('search', {
         source: 'mcp_manager',
@@ -551,7 +586,7 @@ const McpManager: React.FC = () => {
   }, [
     activeTab,
     activeCategory,
-    filteredInstalled.length,
+    installedResultCount,
     filteredRegistry.length,
     searchQuery,
   ]);
@@ -951,12 +986,23 @@ const McpManager: React.FC = () => {
         if (!server?.enabled || attempt.cancelled) return;
       }
       attempt.serverId = server.id;
-      if (getOAuthPhase(server) !== OAuthPhase.SignedIn && !(await handleOAuthSignIn(server))) return;
-      if (entry.id === 'pkulaw' && example && !attempt.cancelled && !await mcpService.toolsReady(server.id)) {
-        if (!attempt.cancelled) {
-          setReadyPkulawId(null);
-          setActionError(i18nService.t('mcpToolsUnavailable'));
+      const signedIn = getOAuthPhase(server) === OAuthPhase.SignedIn;
+      if (entry.id === McpManagedProvider.Pkulaw) {
+        setConnectingRegistryId(entry.id);
+        const cancelled = () => attempt.cancelled;
+        let status = signedIn ? await mcpService.waitForToolStatus(server.id, cancelled) : McpToolStatus.RequiresAuthorization;
+        if (cancelled()) return;
+        if (status === McpToolStatus.RequiresAuthorization) {
+          if (!await handleOAuthSignIn(server) || cancelled()) return;
+          status = await mcpService.waitForToolStatus(server.id, cancelled);
         }
+        if (cancelled()) return;
+        setPkulawTools({ id: server.id, status });
+        if (status !== McpToolStatus.Ready) {
+          setActionError(i18nService.t(status === McpToolStatus.RequiresAuthorization ? 'mcpPkulawAccessDenied' : 'mcpToolsUnavailable'));
+          return;
+        }
+      } else if (!signedIn && !await handleOAuthSignIn(server)) {
         return;
       }
       if (example && !attempt.cancelled) {
@@ -966,10 +1012,11 @@ const McpManager: React.FC = () => {
       setActionError(error instanceof Error ? error.message : i18nService.t('mcpOAuthSignInFailed'));
     } finally {
       connectionAttempt.current = null;
+      if (entry.id === McpManagedProvider.Pkulaw) setConnectingRegistryId(null);
     }
   };
 
-  const connectCliEntry = async (entry: McpRegistryEntry, example?: string) => {
+  const connectCliEntry = async (entry: McpRegistryEntry, example?: string, restartInstall = false) => {
     if (!isCliConnectorId(entry.id)) return;
     if (connectionAttempt.current) {
       setActionError(i18nService.t('mcpConnectionInProgress'));
@@ -987,14 +1034,29 @@ const McpManager: React.FC = () => {
         unsubscribe = window.electron.mcp.onCliConnectProgress(progress => {
           if (!attempt.cancelled && progress.id === entry.id) setCliProgress(progress);
         });
-        setDetailTarget(null);
-        await window.electron.mcp.connectCli(entry.id);
+        if (entry.id === WECOM_CONNECTOR_ID) {
+          setDetailTarget({ kind: 'marketplace', entryId: entry.id });
+        } else {
+          setDetailTarget(null);
+        }
+        await window.electron.mcp.connectCli(entry.id, restartInstall);
+        if (attempt.cancelled) return;
+        if (entry.id === WECOM_CONNECTOR_ID) {
+          setDetailTarget(null);
+          void dispatch(readWecomRecovery());
+        }
       }
       if (attempt.cancelled) return;
       const skills = await skillService.setSkillEnabled(entry.id, true);
       if (!skills.some(skill => skill.id === entry.id && skill.enabled)) throw new Error(i18nService.t('mcpCreateFailed'));
       dispatch(setSkills(skills));
       if (attempt.cancelled) return;
+      if (!guided) dispatch(cliLoginVerified({ id: entry.id, checkedAt: Date.now() }));
+      if (entry.id === WECOM_CONNECTOR_ID && wecomRecovery?.expired) {
+        const task = wecomRecovery.tasks[wecomRecovery.tasks.length - 1];
+        if (task) await onReturnToTask?.(task.sessionId);
+        return;
+      }
       const prompt = example || (guided ? i18nService.t('mcpBaiduLoginPrompt') : '');
       if (prompt) {
         openConnectorChat(entry, prompt);
@@ -1011,12 +1073,16 @@ const McpManager: React.FC = () => {
     }
   };
 
-  const disableCliEntry = async (id: string) => {
+  const updateCliEnabled = async (id: string, enabled: boolean, options?: { disconnectConnector: boolean }) => {
+    setIsUpdatingCli(true);
+    setActionError('');
     try {
-      const skills = await skillService.setSkillEnabled(id, false);
+      const skills = await skillService.setSkillEnabled(id, enabled, options);
       dispatch(setSkills(skills));
     } catch (error) {
       setActionError(error instanceof Error ? error.message : i18nService.t('mcpUpdateFailed'));
+    } finally {
+      setIsUpdatingCli(false);
     }
   };
 
@@ -1219,6 +1285,21 @@ const McpManager: React.FC = () => {
     return OAuthPhase.SignedOut;
   };
 
+  const isCheckingConnection = (entry: McpRegistryEntry): boolean => {
+    if (entry.transportType === 'skill' && isCliConnectorId(entry.id)) {
+      if (entry.id === WECOM_CONNECTOR_ID) return waitingForWecom && !wecomNeedsRetry;
+      if (!enabledSkills.has(entry.id)) return !skillsLoaded && !installedCliIds.includes(entry.id);
+      const check = cliChecks[entry.id];
+      return check?.connected === undefined || (check.connected === false && Boolean(check.requestId));
+    }
+    if (!isOAuthRegistryEntry(entry) && !isQichachaRegistryEntry(entry)) return false;
+    const members = servers.filter(server => server.registryId === entry.id);
+    if (!members.length) return !serversLoaded;
+    if (members.some(server => server.enabled && isOAuthRemoteServer(server)
+      && !oauthStatusReady && oauthStates[server.id] === undefined)) return true;
+    return entry.id === McpManagedProvider.Pkulaw && Boolean(pkulawServerId) && pkulawTools?.id !== pkulawServerId;
+  };
+
   const getConnectorTryAction = (entry: McpRegistryEntry, server?: McpServerConfig) => {
     if (isQichachaRegistryEntry(entry)) {
       const ready = QICHACHA_SERVICES.every(service => servers.some(member =>
@@ -1229,8 +1310,9 @@ const McpManager: React.FC = () => {
       return (example?: string) => openConnectorChat(entry, example ?? getRegistryEntryExamples(entry, currentLanguage)[0]);
     }
     const cli = entry.transportType === 'skill';
-    const ready = cli ? enabledSkills.has(entry.id) && connectedCli.has(entry.id)
-      : server && getOAuthPhase(server) === OAuthPhase.SignedIn && (entry.id !== 'pkulaw' || server.id === readyPkulawId);
+    if (entry.id === WECOM_CONNECTOR_ID && (waitingForWecom || wecomRecovery?.expired)) return undefined;
+    const ready = cli ? isCliConnectorId(entry.id) && enabledSkills.has(entry.id) && cliChecks[entry.id]?.connected
+      : server && getOAuthPhase(server) === OAuthPhase.SignedIn && (entry.id !== McpManagedProvider.Pkulaw || server.id === readyPkulawId);
     if (!ready) return undefined;
     return (example?: string) => {
       const prompt = example ?? getRegistryEntryExamples(entry, currentLanguage)[0]
@@ -1351,6 +1433,7 @@ const McpManager: React.FC = () => {
     const launchStatusLabel = getLaunchStatusLabel(server);
     const oauthPhase = getOAuthPhase(server);
     const entry = getRegistryEntryForServer(server);
+    const onTry = entry && getConnectorTryAction(entry, server);
     return (
       <McpCard
         key={server.id}
@@ -1358,13 +1441,19 @@ const McpManager: React.FC = () => {
         description={getInstalledDescription(server)}
         icon={getServerIcon(server)}
         onOpenDetail={() => openServerDetail(server)}
-        onTry={entry && getConnectorTryAction(entry, server)}
+        onTry={onTry}
+        checking={entry && isCheckingConnection(entry)}
         actions={(
           <>
             <CardOverflowMenu
               className={CARD_ACTION_REVEAL_CLASS}
               items={buildServerMenuItems(server)}
             />
+            {!server.isBuiltIn && (
+              <span className={`shrink-0 whitespace-nowrap rounded bg-primary-muted px-1.5 py-0.5 ${MANAGEMENT_META_TEXT} font-medium text-primary`}>
+                {i18nService.t('mcpCustom')}
+              </span>
+            )}
             <CardToggle
               isOn={server.enabled}
               label={i18nService.t(server.enabled ? 'disable' : 'enable')}
@@ -1374,14 +1463,7 @@ const McpManager: React.FC = () => {
         )}
         meta={(
           <>
-            {/* Only the hand-configured origin is labelled; from the
-                marketplace is the norm. */}
-            {!server.isBuiltIn && (
-              <span className="shrink-0 rounded bg-primary-muted px-1.5 py-0.5 font-medium text-primary">
-                {i18nService.t('mcpCustom')}
-              </span>
-            )}
-            {renderOAuthBadge(server, oauthPhase)}
+            {!(onTry && oauthPhase === OAuthPhase.SignedIn) && renderOAuthBadge(server, oauthPhase)}
             {launchStatusLabel && (
               <span
                 className={`shrink-0 rounded px-1.5 py-0.5 font-medium ${getLaunchStatusClass(server)}`}
@@ -1591,11 +1673,10 @@ const McpManager: React.FC = () => {
     );
   };
 
-  const installedCli = installedRegistry.filter(entry => entry.transportType === 'skill' && enabledSkills.has(entry.id));
+  const installedCli = installedRegistry.filter(entry => entry.transportType === 'skill' && installedCliIds.includes(entry.id));
   const progressEntry = cliProgress && installedRegistry.find(entry => entry.id === cliProgress.id);
   const cliProgressMessage = cliProgress && i18nService.t(CLI_PROGRESS_LABELS[cliProgress.stage])
     .replace('{name}', progressEntry ? getRegistryEntryName(progressEntry) : cliProgress.id);
-  const filteredCli = filteredRegistry.filter(entry => entry.transportType === 'skill' && enabledSkills.has(entry.id));
 
   const renderMarketplaceDetail = (entry: McpRegistryEntry) => {
     const isInstalled = installedRegistryIds.has(entry.id);
@@ -1608,6 +1689,7 @@ const McpManager: React.FC = () => {
           title={name} icon={entry.icon} description={getRegistryEntryDescription(entry)}
           examples={getRegistryEntryExamples(entry, currentLanguage)}
           busy={isConnecting} error={actionError} canDisconnect={isInstalled}
+          checking={isCheckingConnection(entry)}
           onTry={getConnectorTryAction(entry)} onConnect={example => void connectQichachaEntry(entry, example)}
           waitingLabel={i18nService.t('mcpQichachaWaiting')}
           onDisconnect={() => {
@@ -1627,27 +1709,38 @@ const McpManager: React.FC = () => {
       const cli = entry.transportType === 'skill';
       const server = installedServers.find(isOAuthRemoteServer);
       const authorized = Boolean(server && getOAuthPhase(server) === OAuthPhase.SignedIn);
+      const toolStatus = entry.id === McpManagedProvider.Pkulaw && authorized && pkulawTools?.id === server?.id
+        ? pkulawTools?.status : undefined;
+      const needsPkulawLogin = toolStatus === McpToolStatus.RequiresAuthorization;
       return (
         <ConnectorDialog
           title={getRegistryEntryName(entry)}
           icon={entry.icon}
           description={getRegistryEntryDescription(entry)}
           examples={getRegistryEntryExamples(entry, currentLanguage) ?? []}
-          connectLabel={entry.id === 'baidu-drive' ? i18nService.t('mcpConnectInChat') : undefined}
-          statusLabel={entry.id === 'pkulaw' && authorized && server?.id !== readyPkulawId
-            ? i18nService.t('mcpAuthorizedToolsUnavailable') : undefined}
-          waitingLabel={cliProgress?.id === entry.id && cliProgressMessage ? cliProgressMessage
+          key={entry.id}
+          onRestartInstall={entry.id === WECOM_CONNECTOR_ID ? () => void connectCliEntry(entry, undefined, true) : undefined}
+          reauthorize={needsWecomAuthorization(entry)}
+          onRetryCheck={getRetryCheck(entry)}
+          connectLabel={needsPkulawLogin ? i18nService.t('mcpReauthorize')
+            : entry.id === 'baidu-drive' ? i18nService.t('mcpConnectInChat') : undefined}
+          statusLabel={needsPkulawLogin ? i18nService.t('mcpPkulawReauthorizeHint')
+            : toolStatus === McpToolStatus.Connecting ? i18nService.t('mcpCheckingConnection')
+            : toolStatus === McpToolStatus.Unavailable ? i18nService.t('mcpAuthorizedToolsUnavailable') : undefined}
+          waitingLabel={entry.id === McpManagedProvider.Pkulaw && isConnecting && !signingInServerId ? i18nService.t('mcpCheckingConnection')
+            : cliProgress?.id === entry.id && cliProgressMessage ? cliProgressMessage
             : entry.id === 'connector-github' ? i18nService.t('mcpGitHubWaiting') : undefined}
           onManageRepositories={entry.id === 'connector-github' && server ? () => {
             void window.electron.mcp.manageGitHubRepositories(server.id).catch((err: Error) => setActionError(err.message));
           } : undefined}
-          canDisconnect={cli ? enabledSkills.has(entry.id) : authorized}
+          canDisconnect={cli ? installedCliIds.includes(entry.id) : authorized}
           disconnectHint={cli ? i18nService.t('mcpDisconnectSkillHint') : undefined}
           onTry={getConnectorTryAction(entry, server)}
+          checking={isCheckingConnection(entry)}
           busy={isConnecting || Boolean(server && signingInServerId === server.id)}
           error={actionError}
           onConnect={example => { if (cli) void connectCliEntry(entry, example); else void connectOAuthEntry(entry, example, server); }}
-          onDisconnect={() => { if (cli) void disableCliEntry(entry.id); else if (server) void handleOAuthSignOut(server); }}
+          onDisconnect={() => { if (cli) void updateCliEnabled(entry.id, false, { disconnectConnector: true }); else if (server) void handleOAuthSignOut(server); }}
           onCancel={cancelConnectionAttempt}
           onClose={() => {
             if (!cliProgress || cliProgress.id === entry.id) cancelConnectionAttempt();
@@ -1785,28 +1878,18 @@ const McpManager: React.FC = () => {
       {/* Marketplace controls */}
       <div
         data-skin-management-toolbar="true"
-        className="sticky top-0 z-10 space-y-3 bg-background pb-2"
+        className="sticky top-0 z-10 space-y-3 bg-background pb-2 [container-type:inline-size]"
       >
-        {/* Search */}
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          <button type="button" aria-pressed={activeTab === McpTab.Installed}
-            onClick={() => {
-              const targetTab = activeTab === McpTab.Installed ? McpTab.Marketplace : McpTab.Installed;
-              reportMcpAction('tab_change', { source: 'mcp_manager', activeTab, targetTab });
-              setActiveTab(targetTab);
-            }}
-            className={`mr-auto rounded-lg px-3 py-2 text-sm font-medium ${activeTab === McpTab.Installed ? 'bg-surface-raised text-foreground' : 'text-secondary'}`}>
-            {i18nService.t('mcpInstalled')} {installedItems.length + installedCli.length}
-          </button>
-          <div className="relative w-64 max-w-full min-w-0">
-            <SearchIcon className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-secondary" />
+        <div className="flex flex-wrap items-center justify-end gap-3">
+          <div className="relative w-full min-w-0 [@container_(min-width:480px)]:w-[180px]">
+            <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-secondary" />
             <input
               type="text"
               placeholder={i18nService.t('searchMcpServers')}
               aria-label={i18nService.t('searchMcpServers')}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="h-9 w-full pl-9 pr-8 text-sm rounded-xl bg-surface text-foreground placeholder-secondary border border-border focus:outline-none focus:ring-2 focus:ring-primary"
+              className="h-8 w-full pl-8 pr-8 text-sm rounded-lg bg-surface text-foreground placeholder-secondary border border-border focus:outline-none focus:ring-2 focus:ring-primary"
             />
             {searchQuery && (
               <button
@@ -1820,7 +1903,7 @@ const McpManager: React.FC = () => {
                     searchKeywordLength: searchQuery.trim().length,
                     resultCount: activeTab === McpTab.Marketplace
                       ? filteredRegistry.length
-                      : filteredInstalled.length,
+                      : installedResultCount,
                   });
                   setSearchQuery('');
                 }}
@@ -1830,13 +1913,30 @@ const McpManager: React.FC = () => {
               </button>
             )}
           </div>
-          {/* Adding a server by hand is an action, not a place to browse. */}
+          <button
+            type="button"
+            aria-pressed={activeTab === McpTab.Installed}
+            onClick={() => {
+              const targetTab = activeTab === McpTab.Installed ? McpTab.Marketplace : McpTab.Installed;
+              reportMcpAction('tab_change', { source: 'mcp_manager', activeTab, targetTab });
+              setActiveTab(targetTab);
+            }}
+            className={`inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-4 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 ${
+              activeTab === McpTab.Installed ? 'border-foreground bg-surface-raised' : 'border-border bg-surface'
+            }`}
+          >
+            <svg aria-hidden="true" className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="2.5" y="3.5" width="19" height="17" rx="4" />
+              <path d="M3 7.5h18M8.5 13.5l2.5 2.5 4.5-5" />
+            </svg>
+            <span>{i18nService.t('mcpInstalled')}({installedItems.length + installedCli.length})</span>
+          </button>
           <button
             type="button"
             onClick={handleOpenCreateForm}
-            className="h-9 px-3.5 text-sm font-medium whitespace-nowrap rounded-xl transition-colors bg-action text-action-foreground hover:bg-action-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-2 focus-visible:ring-offset-surface flex shrink-0 items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50"
+            className="h-8 px-4 text-sm font-medium whitespace-nowrap rounded-lg transition-colors bg-action text-action-foreground hover:bg-action-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-2 focus-visible:ring-offset-surface flex shrink-0 items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            <PlusIcon className="h-5 w-5" aria-hidden="true" />
+            <PlusIcon className="h-4 w-4" aria-hidden="true" />
             <span>{i18nService.t('mcpCustomConnector')}</span>
           </button>
         </div>
@@ -1876,7 +1976,7 @@ const McpManager: React.FC = () => {
       <div className="[container-type:inline-size]">
       {/* ── Tab: Installed ──────────────────────────────── */}
       {activeTab === McpTab.Installed && (
-        filteredInstalled.length + filteredCli.length === 0 ? (
+        installedResultCount === 0 ? (
           searchQuery.trim() ? (
             <div className="py-12 text-center text-sm text-secondary">
               {i18nService.t('mcpNoInstalledServers')}
@@ -1914,11 +2014,26 @@ const McpManager: React.FC = () => {
           )
         ) : (
           <div className={CONNECTOR_GRID_CLASS}>
-            {filteredCli.map(entry => (
-              <McpCard key={entry.id} title={getRegistryEntryName(entry)} icon={entry.icon}
-                description={getRegistryEntryDescription(entry)} onOpenDetail={() => openMarketplaceDetail(entry)}
-                onTry={getConnectorTryAction(entry)} />
-            ))}
+            {filteredCli.map(entry => {
+              const enabled = enabledSkills.has(entry.id);
+              return (
+                <McpCard key={entry.id} title={getRegistryEntryName(entry)} icon={entry.icon}
+                  description={getRegistryEntryDescription(entry)} onOpenDetail={() => openMarketplaceDetail(entry)}
+                  onReauthorize={needsWecomAuthorization(entry) ? () => void connectCliEntry(entry) : undefined}
+                  onTry={getConnectorTryAction(entry)}
+                  onRetryCheck={getRetryCheck(entry)}
+                  checking={isCheckingConnection(entry)}
+                  actions={(
+                    <CardToggle
+                      isOn={enabled}
+                      label={i18nService.t(enabled ? 'disable' : 'enable')}
+                      disabled={isUpdatingCli || connectingRegistryId === entry.id}
+                      onToggle={() => void updateCliEnabled(entry.id, !enabled)}
+                    />
+                  )}
+                />
+              );
+            })}
             {filteredInstalled.map((item) => {
               if (item.kind === 'registryGroup') {
                 const groupName = getRegistryGroupName(item);
@@ -1991,9 +2106,11 @@ const McpManager: React.FC = () => {
               </div>
             ) : (
               filteredRegistry.map((entry) => {
-                const isInstalled = entry.transportType === 'skill' ? enabledSkills.has(entry.id) : installedRegistryIds.has(entry.id);
+                const isInstalled = entry.transportType === 'skill' ? installedCliIds.includes(entry.id) : installedRegistryIds.has(entry.id);
                 const server = servers.find(item => item.registryId === entry.id);
                 const onTry = getConnectorTryAction(entry, server);
+                const checking = isCheckingConnection(entry);
+                const onRetryCheck = getRetryCheck(entry);
                 return (
                   <McpCard
                     key={entry.id}
@@ -2001,8 +2118,11 @@ const McpManager: React.FC = () => {
                     description={getRegistryEntryDescription(entry)}
                     icon={entry.icon}
                     onOpenDetail={() => openMarketplaceDetail(entry)}
+                    onReauthorize={needsWecomAuthorization(entry) ? () => void connectCliEntry(entry) : undefined}
                     onTry={onTry}
-                    actions={onTry ? undefined : isInstalled && entry.transportType !== 'skill' && !isOAuthRegistryEntry(entry) && !isQichachaRegistryEntry(entry) ? (
+                    checking={checking}
+                    onRetryCheck={onRetryCheck}
+                    actions={onTry || onRetryCheck || checking || needsWecomAuthorization(entry) ? undefined : isInstalled && entry.transportType !== 'skill' && !isOAuthRegistryEntry(entry) && !isQichachaRegistryEntry(entry) ? (
                       <CheckIcon aria-label={i18nService.t('mcpInstalled')} className="h-4 w-4 text-secondary" />
                     ) : (
                       <span aria-hidden="true" className="rounded-md bg-surface-raised p-1 text-secondary">
@@ -2029,7 +2149,7 @@ const McpManager: React.FC = () => {
           }}
         />
       )}
-      {cliProgressMessage && createPortal(
+      {cliProgressMessage && cliProgress?.id !== WECOM_CONNECTOR_ID && createPortal(
         <Toast placement={ToastPlacement.Top} message={cliProgressMessage}
           closeLabel={i18nService.t('mcpCancelConnection')} onClose={cancelConnectionAttempt}
           icon={<span aria-hidden="true" className="h-[18px] w-[18px] shrink-0 rounded-full border-[3px] border-[#ffe1d6]/35 border-r-[#ffe1d6] border-t-[#ffd6c9] motion-safe:animate-spin" />} />,

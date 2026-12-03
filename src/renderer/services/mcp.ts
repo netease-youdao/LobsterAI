@@ -1,4 +1,5 @@
 import { type McpOAuthActionResult, McpOAuthErrorCode, type McpOAuthState } from '../../shared/mcp/auth';
+import { McpIpcChannel, McpToolStatus } from '../../shared/mcp/constants';
 import {
   McpToolDiscoveryErrorCode,
   type McpToolDiscoveryRequest,
@@ -13,6 +14,7 @@ import {
   shouldCacheMcpMarketplaceResult,
   writeMcpMarketplaceCache,
 } from './mcpMarketplaceCache';
+import { readOptionalMcpStatus } from './mcpStatus';
 
 function getMcpAnalyticsSource(server: McpServerConfig): string {
   if (server.isBuiltIn) return 'built_in';
@@ -74,13 +76,27 @@ class McpService {
     }
   }
 
-  /** Connects to the server described by the form and lists its tools. */
-  async toolsReady(id: string): Promise<boolean> {
+  async getToolStatus(id: string): Promise<McpToolStatus> {
     try {
-      return await window.electron.mcp.toolsReady(id);
+      const api = window.electron.mcp;
+      const status = await readOptionalMcpStatus(McpIpcChannel.ToolStatus, () => api.getToolStatus?.(id));
+      if (status !== undefined) return status;
+      const ready = await readOptionalMcpStatus(McpIpcChannel.ToolsReady, () => api.toolsReady?.(id));
+      return ready ? McpToolStatus.Ready : McpToolStatus.Unavailable;
     } catch {
-      return false;
+      return McpToolStatus.Unavailable;
     }
+  }
+
+  async waitForToolStatus(id: string, cancelled: () => boolean): Promise<McpToolStatus> {
+    const deadline = Date.now() + 8_000;
+    let status = await this.getToolStatus(id);
+    while (status === McpToolStatus.Connecting && !cancelled() && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      if (cancelled()) break;
+      status = await this.getToolStatus(id);
+    }
+    return status;
   }
 
   async listTools(request: McpToolDiscoveryRequest): Promise<McpToolDiscoveryResult> {

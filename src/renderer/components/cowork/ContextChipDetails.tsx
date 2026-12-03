@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
 import { i18nService } from '../../services/i18n';
 import SkillIcon from '../icons/SkillIcon';
 import KitIcon from '../kits/KitIcon';
+import { McpIconTile } from '../mcp/McpCard';
 import SkillIconTile from '../skills/SkillIconTile';
 import ContextChip, {
   CONTEXT_CHIP_CLASS,
@@ -15,6 +16,7 @@ import ContextChip, {
 import { placeContextChipDetail } from './contextChipDetailPlacement';
 
 export const ContextChipDetailKind = {
+  Connector: 'connector',
   Skill: 'skill',
   Kit: 'kit',
 } as const;
@@ -58,6 +60,8 @@ const ContextChipDetailCard = React.forwardRef<HTMLDivElement, {
           className="h-10 w-10"
           fallbackClassName="rounded-[10px] bg-primary-muted text-primary"
         />
+      ) : detail.kind === ContextChipDetailKind.Connector ? (
+        <McpIconTile icon={detail.iconUrl} className="h-10 w-10 rounded-[10px]" />
       ) : (
         <SkillIconTile icon={detail.iconUrl} className="h-10 w-10 rounded-[10px]" iconClassName="h-5 w-5" />
       )}
@@ -172,13 +176,13 @@ const ContextChipDetailPopover: React.FC<{
  * message can answer "what does this skill do?" in place.
  */
 export const ContextChipWithDetails: React.FC<{
-  icon: React.ComponentType<{ className?: string }>;
+  icon?: React.ComponentType<{ className?: string }>;
   label: string;
   detail: ContextChipDetail;
   /** Called each time the card opens, e.g. to fetch details on demand. */
   onOpen?: () => void;
   className?: string;
-}> = ({ icon: Icon, label, detail, onOpen, className = '' }) => {
+}> = ({ icon: Icon = SkillIcon, label, detail, onOpen, className = '' }) => {
   const anchorRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const popoverId = useId();
@@ -196,12 +200,16 @@ export const ContextChipWithDetails: React.FC<{
           setOpen(!open);
         }}
         className={`${DETAIL_CHIP_CLASS} ${open ? 'bg-surface-raised' : ''} ${className}`}
-        title={i18nService.t('contextChipShowDetails')}
+        title={i18nService.t(detail.kind === ContextChipDetailKind.Connector ? 'contextChipSelectedConnector' : 'contextChipShowDetails')}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? popoverId : undefined}
       >
-        <Icon className={`${CONTEXT_CHIP_ICON_CLASS} ${CONTEXT_CHIP_ICON_TONE_CLASS[tone]}`} />
+        {detail.kind === ContextChipDetailKind.Connector ? (
+          <McpIconTile icon={detail.iconUrl} className={CONTEXT_CHIP_ICON_CLASS} iconClassName="h-full w-full" />
+        ) : (
+          <Icon className={`${CONTEXT_CHIP_ICON_CLASS} ${CONTEXT_CHIP_ICON_TONE_CLASS[tone]}`} />
+        )}
         <span className="min-w-0 truncate">{label}</span>
       </button>
       {open && (

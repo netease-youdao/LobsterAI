@@ -333,6 +333,8 @@ import UserMessageInlineEditor from './UserMessageInlineEditor';
 import UserMessageItem from './UserMessageItem';
 import { resolveTurnKey, useTurnEntryAnimation } from './useTurnEntryAnimation';
 import { useUserMessageEdit } from './useUserMessageEdit';
+import { WecomRecoveryNotice } from './WecomRecoveryNotice';
+
 interface CoworkSessionDetailProps {
   onManageSkills?: () => void;
   onManageKits?: () => void;
@@ -7112,6 +7114,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 />
               ) : <UserMessageItem
                 message={turn.userMessage}
+                isSessionOpeningMessage={currentSession.messagesOffset === 0 && index === 0}
                 delivery={(outcome || phase) && <DshMessageDelivery outcome={outcome} phase={phase} onCancel={onStop}
                   onRetry={canAct ? () => void coworkService.continueSession({
                     sessionId: currentSession.id, retryMessageId: turn.userMessage!.id, prompt: turn.userMessage!.content,
@@ -7767,6 +7770,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         className="relative flex-1 flex flex-col h-full min-w-0"
         style={{ minWidth: isArtifactPanelExpanded ? 0 : COWORK_DETAIL_MIN_WIDTH }}
       >
+      {!remoteManaged && !currentSession.historyRecoveryToken && <WecomRecoveryNotice key={currentSession.id}
+        sessionId={currentSession.id} taskBusy={isSessionBusy} onContinue={handlePromptSubmit} />}
       {currentSession.historyRecoveryToken && (
         <div className="flex flex-wrap items-center gap-3 px-4 py-2 text-sm text-secondary">
           <span>{i18nService.t('coworkHistoryRecoveryNotice')}</span>

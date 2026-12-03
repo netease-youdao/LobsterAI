@@ -9,10 +9,13 @@ export const McpIpcChannel = {
   RetryLaunchResolution: 'mcp:retryLaunchResolution',
   ListTools: 'mcp:listTools',
   ToolsReady: 'mcp:toolsReady',
+  ToolStatus: 'mcp:toolStatus',
   FetchMarketplace: 'mcp:fetchMarketplace',
   ConnectQichacha: 'mcp:qichachaConnect',
   ConnectCli: 'mcp:connectCli',
   CliConnectProgress: 'mcp:cliConnectProgress',
+  WecomRecovery: 'mcp:wecomRecovery',
+  WecomRecoveryChanged: 'mcp:wecomRecoveryChanged',
   CliAccountConnected: 'mcp:cliAccountConnected',
   CancelCli: 'mcp:cancelCli',
   OAuthLogin: 'mcp:oauthLogin',
@@ -24,7 +27,7 @@ export const McpIpcChannel = {
 } as const;
 export type McpIpcChannel = typeof McpIpcChannel[keyof typeof McpIpcChannel];
 
-export const McpManagedProvider = { Qichacha: 'qichacha', NeteaseMail: 'netease-mail' } as const;
+export const McpManagedProvider = { Qichacha: 'qichacha', NeteaseMail: 'netease-mail', Pkulaw: 'pkulaw' } as const;
 export type McpManagedProvider = typeof McpManagedProvider[keyof typeof McpManagedProvider];
 // Qichacha advertises a distinct OAuth resource for each MCP service.
 export const QICHACHA_SERVICES = ['company', 'risk', 'ipr', 'operation', 'executive', 'history'] as const;
@@ -40,6 +43,14 @@ export const McpMarketplaceSource = {
   LocalFile: 'local-file',
 } as const;
 export type McpMarketplaceSource = typeof McpMarketplaceSource[keyof typeof McpMarketplaceSource];
+
+export const McpToolStatus = {
+  Ready: 'ready',
+  Connecting: 'connecting',
+  RequiresAuthorization: 'requires-authorization',
+  Unavailable: 'unavailable',
+} as const;
+export type McpToolStatus = typeof McpToolStatus[keyof typeof McpToolStatus];
 
 export const MCP_PACKAGES_DIR_NAME = 'mcp-packages';
 

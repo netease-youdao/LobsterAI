@@ -87,3 +87,14 @@ test('starts QQ with the first public model text and leaves a fast turn to stati
     [ImReplyFeedbackPhase.Finish, 'first words in the final reply', 'first words'],
   ]);
 });
+
+test.each([RetainedImPlatform.Feishu, RetainedImPlatform.DingTalk, RetainedImPlatform.WeCom])('%s keeps a Windows image path out of the streaming card', async platform => {
+  vi.useFakeTimers();
+  const runtime = new EventEmitter();
+  const feedback = vi.fn(async (_request: ImReplyFeedbackRequest) => ({ messageId: 'card' }));
+  const progress = beginImReply(runtime as CoworkRuntime, 'one', { platform, chatId: 'room', instanceId: 'bot', replyContext: {} }, feedback);
+  runtime.emit('message', 'one', { type: 'assistant', id: 'image', content: String.raw`截图在这里：![截图](C:\Users\me\Desktop\desktop-shot.png)` });
+  await vi.advanceTimersByTimeAsync(2000);
+  await progress.finish('图片已发送');
+  expect(feedback.mock.calls.map(([r]) => r.phase)).toEqual([ImReplyFeedbackPhase.Start, ImReplyFeedbackPhase.Finish]);
+});
