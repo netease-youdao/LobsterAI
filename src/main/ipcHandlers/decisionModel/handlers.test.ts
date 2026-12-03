@@ -119,6 +119,10 @@ describe('registerDecisionModelHandlers', () => {
     expect(updatedView).toMatchObject({ enabled: true, active: true, apiKey: 'secret-2' });
     expect(syncOpenClawConfig).toHaveBeenCalledTimes(1);
 
+    const clefView = await saveConfig!({}, { model: 'Clef' });
+    expect(clefView).toMatchObject({ active: true, model: 'Clef' });
+    expect(syncOpenClawConfig).toHaveBeenCalledTimes(1);
+
     // Turning off transitions active -> inactive and hot-syncs without restart.
     const disabledView = await saveConfig!({}, { enabled: false });
     expect(disabledView).toMatchObject({ enabled: false, active: false });
@@ -131,6 +135,68 @@ describe('registerDecisionModelHandlers', () => {
     expect(store.get(DECISION_MODEL_CONFIG_STORE_KEY)).toMatchObject({
       enabled: false,
       apiKey: 'secret-2',
+      model: 'Clef',
     });
+  });
+
+  test('rejects a cleared model before storing it and allows disabling a cleared legacy model', async () => {
+    const store = createMemoryStore();
+    const syncOpenClawConfig = vi.fn();
+    registerDecisionModelHandlers({ getStore: () => store, setDecisionToolHandler: vi.fn(), syncOpenClawConfig });
+    const save = registeredHandlers.get(DecisionModelIpcChannel.SaveConfig)!;
+    await save({}, { enabled: true, apiKey: 'saved-key', model: 'custom-decider' });
+    const before = store.get(DECISION_MODEL_CONFIG_STORE_KEY);
+    syncOpenClawConfig.mockClear();
+    await expect(save({}, { model: '  ' })).rejects.toThrow();
+    expect(store.get(DECISION_MODEL_CONFIG_STORE_KEY)).toEqual(before);
+    expect(syncOpenClawConfig).not.toHaveBeenCalled();
+    await expect(save({}, { enabled: false, model: '' })).resolves.toMatchObject({ active: false, model: '' });
+  });
+
+  test('tests the draft model through Electron session fetch without persisting or syncing it', async () => {
+    const store = createMemoryStore({
+      [DECISION_MODEL_CONFIG_STORE_KEY]: { enabled: true, provider: DecisionModelProvider.TypeSafe, apiKey: 'saved-key' },
+    });
+    const before = store.get(DECISION_MODEL_CONFIG_STORE_KEY);
+    const syncOpenClawConfig = vi.fn();
+    registerDecisionModelHandlers({ getStore: () => store, setDecisionToolHandler: vi.fn(), syncOpenClawConfig });
+    sessionFetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
+      model: 'Clef', answers: { connection_check: { type: 'noul', noul: 0.99 } },
+    })));
+    const testConnection = registeredHandlers.get(DecisionModelIpcChannel.TestConnection)!;
+    expect(await testConnection({}, {
+      provider: DecisionModelProvider.Compatible,
+      endpoint: 'https://developer.amd.com.cn/radeon/api/v1/systemone',
+      model: 'Clef',
+      apiKey: 'draft-key',
+    })).toMatchObject({ ok: true, model: 'Clef' });
+    const [url, init] = sessionFetchMock.mock.calls[0] as [string, { body: string; headers: Record<string, string> }];
+    expect(url).toBe('https://developer.amd.com.cn/radeon/api/v1/systemone');
+    expect(init.headers.Authorization).toBe('Bearer draft-key');
+    expect(JSON.parse(init.body).model).toBe('Clef');
+    expect(store.get(DECISION_MODEL_CONFIG_STORE_KEY)).toEqual(before);
+    expect(syncOpenClawConfig).not.toHaveBeenCalled();
+  });
+
+  test('discovers models with the draft provider and saved key through the proxy-aware session', async () => {
+    const store = createMemoryStore({
+      [DECISION_MODEL_CONFIG_STORE_KEY]: {
+        provider: DecisionModelProvider.Compatible,
+        endpoint: 'https://developer.amd.com.cn/radeon/api/v1/systemone',
+        apiKey: 'saved-key',
+        model: 'Clef',
+      },
+    });
+    const before = store.get(DECISION_MODEL_CONFIG_STORE_KEY);
+    const syncOpenClawConfig = vi.fn();
+    registerDecisionModelHandlers({ getStore: () => store, setDecisionToolHandler: vi.fn(), syncOpenClawConfig });
+    sessionFetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ data: [{ id: 'Clef' }] })));
+    const discover = registeredHandlers.get(DecisionModelIpcChannel.DiscoverModels)!;
+    expect(await discover({}, {})).toMatchObject({ ok: true, models: [{ id: 'Clef' }] });
+    expect(sessionFetchMock).toHaveBeenCalledWith('https://developer.amd.com.cn/radeon/api/v1/models', expect.objectContaining({
+      method: 'GET', headers: { Accept: 'application/json', Authorization: 'Bearer saved-key' },
+    }));
+    expect(store.get(DECISION_MODEL_CONFIG_STORE_KEY)).toEqual(before);
+    expect(syncOpenClawConfig).not.toHaveBeenCalled();
   });
 });

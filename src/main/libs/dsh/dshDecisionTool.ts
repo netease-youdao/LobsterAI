@@ -11,7 +11,7 @@ import type { DshHostToolDescriptor } from './dshHostManager';
 export const DECISION_EVALUATE_TOOL_TIMEOUT_MS = 45_000;
 
 export const DECISION_EVALUATE_TOOL_DESCRIPTION = [
-  'Judge content with a fast decision model (TypeSafe Jev). It returns typed answers with probabilities instead of text, usually in under a second and at a tiny cost.',
+  'Judge content with the configured System One decision model (e.g. Jev or Clef). It returns typed answers with probabilities instead of text.',
   'Use it to classify, triage, filter, rank, or check many items in one call: keep shared context in `state` (the task, the rubric, background) and give each item its own question that quotes the item,',
   'e.g. {"id":"r12","type":"choice","instructions":"Review: \\"Arrived late and broken.\\" Which problem does it report?","options":[{"name":"shipping"},{"name":"quality"},{"name":"none"}]}.',
   'boolean answers are the probability that the statement is true (near 0.5 means unsure); choice answers include a confidence; score answers give the position on `levels`.',
@@ -114,7 +114,7 @@ export const DECISION_EVALUATE_TOOL_DESCRIPTOR: DshHostToolDescriptor = {
 };
 
 /**
- * Exposes `decision_evaluate` as a dynamic DSH host tool whenever the Jev
+ * Exposes `decision_evaluate` as a dynamic DSH host tool whenever the
  * decision model is enabled and configured in LobsterAI.
  */
 export function createDshDecisionToolProvider(deps: DecisionToolDeps): HostToolProvider {

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
-import { DecisionModelProvider } from '../../shared/decisionModel/constants';
+import { DecisionModelProvider, DEFAULT_DECISION_MODEL_IDS } from '../../shared/decisionModel/constants';
 import {
   applyDecisionModelConfigUpdate,
   DEFAULT_DECISION_MODEL_CONFIG,
@@ -42,6 +42,8 @@ describe('decision model config', () => {
       enabled: true,
       provider: DecisionModelProvider.OpenRouter,
       endpoint: '',
+      model: DEFAULT_DECISION_MODEL_IDS[DecisionModelProvider.OpenRouter],
+      modelIds: {},
       apiKey: 'sk-or-legacy',
       apiKeys: { [DecisionModelProvider.OpenRouter]: 'sk-or-legacy' },
     });
@@ -121,6 +123,7 @@ describe('decision model config', () => {
     expect(isDecisionModelActive({ ...DEFAULT_DECISION_MODEL_CONFIG, enabled: true })).toBe(false);
     expect(isDecisionModelActive({ ...enabledWithKey, enabled: false })).toBe(false);
     expect(isDecisionModelActive(enabledWithKey)).toBe(true);
+    expect(isDecisionModelActive({ ...enabledWithKey, model: '  ' })).toBe(false);
     expect(isDecisionModelActive({
       ...enabledWithKey,
       provider: DecisionModelProvider.Compatible,
@@ -156,6 +159,8 @@ describe('decision model config', () => {
       enabled: true,
       provider: DecisionModelProvider.TypeSafe,
       endpoint: '',
+      model: DEFAULT_DECISION_MODEL_IDS[DecisionModelProvider.TypeSafe],
+      modelIds: {},
       apiKey: 'ts-abcdef123456',
       apiKeys: {
         [DecisionModelProvider.TypeSafe]: 'ts-abcdef123456',
@@ -163,5 +168,49 @@ describe('decision model config', () => {
       },
       active: true,
     });
+  });
+
+  test.each(Object.values(DecisionModelProvider))('preserves the legacy model default for %s', (provider) => {
+    const config = normalizeDecisionModelConfig({
+      enabled: true, provider, apiKey: 'legacy-key', endpoint: RELAY_ENDPOINT,
+    });
+    expect(config.model).toBe(DEFAULT_DECISION_MODEL_IDS[provider]);
+    expect(config.modelIds).toEqual({});
+    expect(isDecisionModelActive(config)).toBe(true);
+  });
+
+  test('keeps custom model IDs and their case across provider changes and reloads', () => {
+    const clef = normalizeDecisionModelConfig({
+      enabled: true,
+      provider: DecisionModelProvider.Compatible,
+      endpoint: RELAY_ENDPOINT,
+      apiKey: 'radeon-key',
+      model: '  Clef  ',
+    });
+    expect(clef.model).toBe('Clef');
+    expect(clef.modelIds).toEqual({ [DecisionModelProvider.Compatible]: 'Clef' });
+
+    const openRouter = applyDecisionModelConfigUpdate(clef, {
+      provider: DecisionModelProvider.OpenRouter,
+      apiKey: 'openrouter-key',
+      model: 'cloudflare/clef-flash',
+    });
+    expect(openRouter.model).toBe('cloudflare/clef-flash');
+    const reloaded = normalizeDecisionModelConfig(JSON.parse(JSON.stringify(openRouter)));
+    expect(applyDecisionModelConfigUpdate(reloaded, { provider: DecisionModelProvider.Compatible }))
+      .toMatchObject({ model: 'Clef', apiKey: 'radeon-key' });
+    expect(applyDecisionModelConfigUpdate(reloaded, { provider: DecisionModelProvider.TypeSafe }).model)
+      .toBe(DEFAULT_DECISION_MODEL_IDS[DecisionModelProvider.TypeSafe]);
+    expect(applyDecisionModelConfigUpdate(reloaded, { apiKey: 'replacement-key' }).model)
+      .toBe('cloudflare/clef-flash');
+  });
+
+  test('ignores malformed model updates and keeps a cleared model inactive', () => {
+    const current = normalizeDecisionModelConfig({ enabled: true, apiKey: 'key', model: 'custom-decider' });
+    expect(applyDecisionModelConfigUpdate(current, { model: 42, modelIds: { unknown: 'x' } })).toEqual(current);
+    const cleared = applyDecisionModelConfigUpdate(current, { model: '  ' });
+    expect(cleared.model).toBe('');
+    expect(isDecisionModelActive(cleared)).toBe(false);
+    expect(normalizeDecisionModelConfig(JSON.parse(JSON.stringify(cleared))).model).toBe('');
   });
 });
