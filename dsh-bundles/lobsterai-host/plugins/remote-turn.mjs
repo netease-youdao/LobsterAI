@@ -107,6 +107,16 @@ function matchesPolicyNotice(message, text) {
     && message.content?.length === 1 && message.content[0]?.type === 'text' && message.content[0].text === text;
 }
 
+// dsh-tool-jobs synchronously appends job/settled and injects one tool-jobs notice
+// for a previously registered background job (e.g. pwsh/bash completing while idle).
+function matchesJobNotice(message, jobId) {
+  return typeof jobId === 'string' && jobId.length > 0 && typeof message?.id === 'string' && message.id.length > 0
+    && message.role === 'user' && message.source?.kind === 'tool-jobs' && message.source.form === 'notice'
+    && message.source.rpcId === undefined && typeof message.source.summary === 'string'
+    && message.content?.length === 1 && message.content[0]?.type === 'text'
+    && typeof message.content[0].text === 'string' && message.content[0].text.includes(jobId);
+}
+
 export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, interaction, localSteerIds, desktopStop = false, recordLimit = PAGE_SIZE) {
   const linkedSteers = new Set(Array.isArray(localSteerIds) ? localSteerIds : []);
   const replay = Number.isSafeInteger(afterSeq) && afterSeq >= -1;
@@ -117,7 +127,9 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   const inheritedIds = new Set();
   const passiveIds = new Map();
   const policyNotices = new Map();
-  let policyName, expectedNotice;
+  const registeredJobs = new Set();
+  const jobNotices = new Map();
+  let policyName, expectedNotice, expectedJobNotice;
   let policyNoticeInTurn = false;
   const pendingChildren = new Set();
   const externalChildren = new Set();
@@ -143,6 +155,14 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
     if (openTurn === null || attestedContext(message, passiveIds, originalInputs)) return;
     if (policyNotices.has(message.id)) {
       if (matchesPolicyNotice(message, policyNotices.get(message.id))) {
+        policyNoticeInTurn = true;
+        return;
+      }
+      sharedTurn = true;
+      foreignInput = true;
+    }
+    if (jobNotices.has(message.id)) {
+      if (matchesJobNotice(message, jobNotices.get(message.id))) {
         policyNoticeInTurn = true;
         return;
       }
@@ -179,12 +199,23 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       policyNotices.set(data.inserted[0].id, expectedNotice.text);
     }
     expectedNotice = undefined;
+    if (!inherited && expectedJobNotice && expectedJobNotice.seq === seq && type === 'agent/inbox/spliced'
+      && (data.target === 'next-step' || data.target === 'next-turn')
+      && !data.removedCount && data.inserted?.length === 1 && matchesJobNotice(data.inserted[0], expectedJobNotice.jobId)) {
+      jobNotices.set(data.inserted[0].id, expectedJobNotice.jobId);
+    }
+    expectedJobNotice = undefined;
     if (type === 'approval/policy') {
       const next = approvalPolicyNames.get(data.policy);
       if (!inherited && policyName && next && next !== policyName) {
         expectedNotice = { seq: seq + 1, text: `The user changed the approval policy from "${policyName}" to "${next}".` };
       }
       policyName = next;
+    } else if (type === 'job/registered' && typeof data?.jobId === 'string' && data.jobId.length > 0) {
+      registeredJobs.add(data.jobId);
+    } else if (type === 'job/settled' && typeof data?.jobId === 'string' && registeredJobs.has(data.jobId)) {
+      registeredJobs.delete(data.jobId);
+      if (!inherited) expectedJobNotice = { seq: seq + 1, jobId: data.jobId };
     }
     const replacement = isCompactionReplacement(event, previous);
     previous = inherited ? undefined : event;
