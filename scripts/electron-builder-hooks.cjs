@@ -4,6 +4,7 @@ const path = require('path');
 const { existsSync, readdirSync, statSync, mkdirSync, readFileSync, rmSync, cpSync, writeFileSync } = require('fs');
 const { spawnSync } = require('child_process');
 const asar = require('@electron/asar');
+const { RemoteWorkerFile } = require('../src/main/remote/remoteWorkerPath.ts');
 const { ensurePortablePythonRuntime, checkRuntimeHealth } = require('./setup-python-runtime.js');
 const { configureBetterSqlite3Payload } = require('./better-sqlite3-payload.cjs');
 const { configureWindowsSkillsPayload } = require('./skill-payload.cjs');
@@ -327,6 +328,21 @@ function directoryTotalFileBytes(rootDir) {
   return total;
 }
 
+function verifyPackagedRemoteWorkers(asarPath) {
+  const filenames = Object.values(RemoteWorkerFile);
+  if (filenames.length === 0 || new Set(filenames).size !== filenames.length) {
+    throw new Error('[electron-builder-hooks] Expected a nonempty list of distinct remote worker filenames');
+  }
+  for (const filename of filenames) {
+    const relative = path.join('dist-electron', filename);
+    const entry = asar.statFile(asarPath, relative);
+    const physical = statSync(path.join(`${asarPath}.unpacked`, relative));
+    if (!entry?.unpacked || entry.size <= 0 || !physical.isFile() || physical.size !== entry.size) {
+      throw new Error('[electron-builder-hooks] Missing unpacked remote worker: ' + relative);
+    }
+  }
+}
+
 function verifyPackagedDshRuntimeAsar(resourcesDir, { isWindows = false } = {}) {
   const asarPath = path.join(resourcesDir, 'app.asar');
   if (!existsSync(asarPath)) {
@@ -350,17 +366,7 @@ function verifyPackagedDshRuntimeAsar(resourcesDir, { isWindows = false } = {}) 
     }
   }
 
-  const workerPaths = require('../electron-builder.json').asarUnpack.filter(
-    relative => relative.startsWith('dist-electron/remote') && /Worker\.(?:c?js)$/u.test(relative),
-  );
-  if (new Set(workerPaths).size !== 8) throw new Error('[electron-builder-hooks] Expected eight distinct remote workers');
-  for (const relative of workerPaths) {
-    const entry = asar.statFile(asarPath, relative.split('/').join(path.sep));
-    const physical = statSync(path.join(resourcesDir, 'app.asar.unpacked', relative));
-    if (!entry?.unpacked || entry.size <= 0 || !physical.isFile() || physical.size !== entry.size) {
-      throw new Error('[electron-builder-hooks] Missing unpacked remote worker: ' + relative);
-    }
-  }
+  verifyPackagedRemoteWorkers(asarPath);
 
   const requiredDiskPaths = [
     path.join(resourcesDir, 'app.asar.unpacked', 'dsh-runtime', 'package-manager', 'pnpm', 'package.json'),
@@ -489,4 +495,5 @@ async function afterPack(context) {
 module.exports = {
   beforePack,
   afterPack,
+  verifyPackagedRemoteWorkers,
 };
