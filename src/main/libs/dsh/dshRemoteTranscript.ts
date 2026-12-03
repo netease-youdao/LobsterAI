@@ -18,13 +18,19 @@ export function applyDshTranscriptPage(store: DshCoworkStorePort, sessionId: str
     ? store.getTranscriptPageRows(sessionId, requestId, seqs, binding?.localSteerIds?.length ?? 0, resultCallIds)
     : store.getSession(sessionId, Number.MAX_SAFE_INTEGER)?.messages ?? [];
   const userIndex = messages.findLastIndex(message => message.type === 'user' && message.metadata?.requestId === requestId);
-  const tail = messages.slice(userIndex + 1);
-  const laterInputs = tail.filter(message => message.type === 'user');
   const isLinked = (id: unknown): id is string => binding?.runId === requestId && typeof id === 'string' && binding.localSteerIds?.includes(id) === true;
-  if (userIndex < 0 || laterInputs.some(message => message.metadata?.steer !== true
-    || message.metadata.parentRequestId !== requestId || !isLinked(message.metadata.nativeSteerId))) {
+  if (userIndex < 0) {
     throw new Error('Cannot locate the original Cowork prompt for journal replay');
   }
+  const linkedSteers = new Set<string>();
+  const nextInput = messages.findIndex((message, index) => {
+    if (index <= userIndex || message.type !== 'user') return false;
+    const id = message.metadata?.nativeSteerId;
+    if (!isLinked(id) || message.metadata?.steer !== true || message.metadata.parentRequestId !== requestId || linkedSteers.has(id)) return true;
+    linkedSteers.add(id);
+    return false;
+  });
+  const tail = messages.slice(userIndex + 1, nextInput < 0 ? undefined : nextInput);
   const privateIds = agentSettingsToolCallIds(tail);
   for (const raw of events) {
     const event = { ...raw, time: raw.time, type: raw.type, seq: raw.seq, data: publicDshEventData(raw.type, raw.data, privateIds) };
@@ -35,6 +41,7 @@ export function applyDshTranscriptPage(store: DshCoworkStorePort, sessionId: str
     if (msg.type === 'user') {
       const source = record(record(event.data).source);
       if (source.kind !== 'user' || !isLinked(source.rpcId) || tail.some(row => row.type === 'user' && row.metadata?.nativeSteerId === source.rpcId)) continue;
+      if (nextInput >= 0) throw new Error('Cannot locate the original Cowork prompt for journal replay');
       const user = store.addMessage(sessionId, { type: 'user', content: msg.content,
         metadata: { steer: true, parentRequestId: requestId, nativeSteerId: source.rpcId, seq, dshSessionId: storedNativeId } }, timestamp);
       tail.push(user);
@@ -45,7 +52,9 @@ export function applyDshTranscriptPage(store: DshCoworkStorePort, sessionId: str
     if (event.type === DshChildEvent.ToolResult) Object.assign(metadata, dshToolResultMetadata(record(event.data)));
     if (event.type === DshChildEvent.Assistant) Object.assign(metadata, dshCommittedReplyMetadata(record(event.data)));
     if (tail.some(existing => existing.type === msg.type && existing.metadata?.seq === seq && !existing.metadata?.isThinking
+      && (!metadata.toolUseId || !existing.metadata.toolUseId || existing.metadata.toolUseId === metadata.toolUseId)
       && (!existing.metadata.dshSessionId || existing.metadata.dshSessionId === storedNativeId))) continue;
+    if (nextInput >= 0) throw new Error('Cannot locate the original Cowork prompt for journal replay');
     // An interrupted stream may have a partial assistant bubble with no committed journal seq yet.
     const partial = msg.type === 'assistant' && tail.find(existing => existing.type === msg.type
       && existing.metadata?.isStreaming && !existing.metadata?.isThinking && existing.metadata?.seq === undefined);

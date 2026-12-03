@@ -660,6 +660,9 @@ describe('DshRuntimeAdapter', () => {
       traceId: llmTrace!.traceId,
       userQuestionsDisabled: true,
     }));
+    if (!scheduled) {
+      expect(bindSessionContext).toHaveBeenCalledWith(expect.objectContaining({ sessionTitle: { desktopTitle: 'Fresh chat' } }));
+    }
     // Fresh session must NOT inject a legacy OpenClaw context bridge.
     expect(capturedPrompt).toBe('Hello credits');
   });
