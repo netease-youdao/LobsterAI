@@ -440,7 +440,8 @@ test('an agent-message relay from an owned pending child preserves turn attribut
 
 test('settles a completed parent turn when all pending children have durably ended without delivering subagent-settled', async () => {
   const parentEvents = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1),
-    row(3, 'subagent/catalog', { childId: 'child' }), end(4, 1)];
+    row(3, 'subagent/catalog', { version: 3, mode: 'local', name: 'research', childId: 'child' }),
+    row(4, 'tool/result', { callId: 'spawn', meta: { kind: 'activation', name: 'research' } }), end(5, 1)];
   const endedChildEvents = [inbox(0, [{ id: 'act', source: { kind: 'user' } }]), start(1, 1), inbox(2, [], 1), end(3, 1)];
   const openChildEvents = [inbox(0, [{ id: 'act', source: { kind: 'user' } }]), start(1, 1), inbox(2, [], 1)];
   const makePersistence = (childEvents: object[]) => ({
@@ -452,7 +453,7 @@ test('settles a completed parent turn when all pending children have durably end
   // Live idle parent + disposed/cold ended child -> settles to succeeded
   const liveCtx = {
     get: (name: string) => name === 'agents'
-      ? new Map([['parent', { status: 'idle', session: { seq: 5, inheritedEventCount: 0, snapshotEvents: () => parentEvents } }]])
+      ? new Map([['parent', { status: 'idle', session: { seq: parentEvents.length, inheritedEventCount: 0, snapshotEvents: () => parentEvents } }]])
       : name === 'sessionPersistence' ? makePersistence(endedChildEvents) : undefined,
   };
   const settledLive = await remoteTurnOperation(liveCtx, { sessionId: 'parent', requestId: 'a' }, false);
@@ -467,11 +468,20 @@ test('settles a completed parent turn when all pending children have durably end
   // Live idle parent + child still open -> stays running (never prematurely settles)
   const openCtx = {
     get: (name: string) => name === 'agents'
-      ? new Map([['parent', { status: 'idle', session: { seq: 5, inheritedEventCount: 0, snapshotEvents: () => parentEvents } }]])
+      ? new Map([['parent', { status: 'idle', session: { seq: parentEvents.length, inheritedEventCount: 0, snapshotEvents: () => parentEvents } }]])
       : name === 'sessionPersistence' ? makePersistence(openChildEvents) : undefined,
   };
   expect(await remoteTurnOperation(openCtx, { sessionId: 'parent', requestId: 'a' }, false))
     .toMatchObject({ status: 'running', hasActiveRun: true });
+});
+
+test('name-only activation requires a unique catalog entry from the current turn', () => {
+  const base = [inbox(0, [input('request')]), start(1, 1), inbox(2, [], 1)];
+  const activation = row(5, 'tool/result', { callId: 'spawn', meta: { kind: 'activation', name: 'worker' } });
+  const catalog = (seq: number, childId: string) => row(seq, 'subagent/catalog', { name: 'worker', childId });
+  for (const entries of [[], [catalog(3, 'first'), catalog(4, 'second')]]) {
+    expect(inspectRemoteTurn([...base, ...entries, activation, end(6, 1)], 0, 'request')).toEqual({ status: 'unknown' });
+  }
 });
 
 test('crash repair closes an abandoned turn that received a verified approval policy notice', async () => {
