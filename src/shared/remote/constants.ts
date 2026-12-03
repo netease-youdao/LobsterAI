@@ -23,6 +23,15 @@ export const RemoteRunStatus = {
 export type RemoteRunStatusValue = typeof RemoteRunStatus[keyof typeof RemoteRunStatus];
 export const RemoteSecurityJournalFile = { Current: 'security-journal.json', Previous: 'security-journal.previous.json' } as const;
 export const RemoteHistoryRestore = { ReadOnly: 'restored_readonly', NamespaceKey: 'restoredHistoryNamespace' } as const;
+export const CloudSyncDefaultPolicy = {
+  FreshDefaultOn: 'fresh_default_on',
+  LegacyDefaultOff: 'legacy_default_off',
+} as const;
+export type CloudSyncDefaultPolicy = typeof CloudSyncDefaultPolicy[keyof typeof CloudSyncDefaultPolicy];
+export const CloudSyncDefaultPolicyStoreKey = {
+  Policy: 'cloud_sync_default_policy',
+} as const;
+export type CloudSyncDefaultPolicyStoreKey = typeof CloudSyncDefaultPolicyStoreKey[keyof typeof CloudSyncDefaultPolicyStoreKey];
 export interface RemoteOwner { userId: string; scopeKey: string }
 export interface RemoteWorkspace { workspaceId: string; name: string; available: boolean }
 export const RemoteCommandKind = {

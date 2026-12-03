@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { AuthAccessPolicy } from '../../shared/auth/constants';
 import {
+  CloudSyncDefaultPolicy,
   REMOTE_PROTOCOL_VERSION,
   RemoteCapability,
   RemoteSettingsError,
@@ -19,6 +20,7 @@ const owner = { userId: 'u-sync', scopeKey: 'personal' };
 
 function createBridgeFixture(options: {
   authAccessPolicy?: AuthAccessPolicy;
+  cloudSyncDefaultPolicy?: CloudSyncDefaultPolicy;
   defaultRemoteControlEnabled?: boolean;
 } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'remote-sync-only-'));
@@ -58,6 +60,7 @@ function createBridgeFixture(options: {
     getEnvironment: () => RemoteEnvironment.Test,
     getApiBaseUrl: () => 'https://example.com',
     getAuthAccessPolicy: () => options.authAccessPolicy ?? AuthAccessPolicy.LoginRequired,
+    ...(options.cloudSyncDefaultPolicy ? { getCloudSyncDefaultPolicy: () => options.cloudSyncDefaultPolicy! } : {}),
     defaultRemoteControlEnabled: options.defaultRemoteControlEnabled ?? false,
     request,
     metadata: {
@@ -172,6 +175,37 @@ describe('RemoteBridge sync-only mode and dual-switch invariants', () => {
     expect(bridge.state()).toMatchObject({
       enabled: false,
       cloudSyncEnabled: false,
+      remoteControlEnabled: false,
+    });
+  });
+
+  it('keeps legacy installations disabled even if an older target settings entry has enabled=true without explicit desktopStartup consent', async () => {
+    const { bridge, store } = createBridgeFixture({
+      authAccessPolicy: AuthAccessPolicy.LoginRequired,
+      cloudSyncDefaultPolicy: CloudSyncDefaultPolicy.LegacyDefaultOff,
+      defaultRemoteControlEnabled: false,
+    });
+    bridge.targetId = 'target-legacy';
+    store.put(`settings:target-legacy:${owner.userId}:${owner.scopeKey}`, {
+      enabled: true,
+      name: 'host.local',
+      workspaces: [],
+      settingsVersion: '1',
+    });
+    bridge.owner = null;
+    bridge.ensureAccount();
+    bridge.targetId = 'target-legacy';
+
+    expect(bridge.state()).toMatchObject({
+      enabled: false,
+      cloudSyncEnabled: false,
+      remoteControlEnabled: false,
+    });
+
+    await bridge.configure({ cloudSyncEnabled: true });
+    expect(bridge.state()).toMatchObject({
+      enabled: true,
+      cloudSyncEnabled: true,
       remoteControlEnabled: false,
     });
   });

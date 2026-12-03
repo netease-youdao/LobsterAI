@@ -9,7 +9,7 @@ import { OwnershipSyncState, OwnershipTargetKind } from '../../shared/ownership/
 import type { OwnershipTarget, OwnershipTaskSync } from '../../shared/ownership/types';
 import { RemoteAgentSettings } from '../../shared/remote/agentSettings';
 import { REMOTE_CONNECTION_MANAGEMENT_CAPABILITY, RemoteConnectionReasonCode, type RemoteConnectionRemoveRequest, type RemoteConnectionResumeRequest, RemoteDeviceAdmissionState, type RemoteDeviceConnection, RemoteDeviceConnectionState } from '../../shared/remote/connections';
-import { REMOTE_AGENT_CATALOG_BYTES, REMOTE_AGENT_CATALOG_ITEMS, REMOTE_DEVICE_RETIRED_CODE, REMOTE_PROTOCOL_VERSION, REMOTE_TEXT_BYTES, type RemoteAgentCatalogItem, RemoteAgentIcon, RemoteCapability, RemoteCommandKind, RemoteConnectionReason, type RemoteConnectionReasonValue, RemoteConnectionStatus, type RemoteOwner, RemoteSettingsError, type RemoteSettingsState, RemoteSyncConflict, type RemoteSyncHealth, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus, type RemoteWorkspace } from '../../shared/remote/constants';
+import { CloudSyncDefaultPolicy, REMOTE_AGENT_CATALOG_BYTES, REMOTE_AGENT_CATALOG_ITEMS, REMOTE_DEVICE_RETIRED_CODE, REMOTE_PROTOCOL_VERSION, REMOTE_TEXT_BYTES, type RemoteAgentCatalogItem, RemoteAgentIcon, RemoteCapability, RemoteCommandKind, RemoteConnectionReason, type RemoteConnectionReasonValue, RemoteConnectionStatus, type RemoteOwner, RemoteSettingsError, type RemoteSettingsState, RemoteSyncConflict, type RemoteSyncHealth, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus, type RemoteWorkspace } from '../../shared/remote/constants';
 import { RemoteDeletion } from '../../shared/remote/deletions';
 import type { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteFileCapability } from '../../shared/remote/files';
@@ -64,7 +64,7 @@ import type { RegistrationIdentities, RemoteRegistrationIdentity } from './remot
 import { RemoteReplyTransport } from './remoteReplyTransport';
 import { RemoteSyncStateError, retentionSequence } from './remoteRetention';
 import { RemoteSessionDeletionClient, type SessionDeletionDependencies } from './remoteSessionDeletionClient';
-import { readCloudSyncStartupPreference, saveCloudSyncStartupPreference } from './remoteStartupPreference';
+import { hasExplicitCloudSyncStartupPreference, readCloudSyncStartupPreference, saveCloudSyncStartupPreference } from './remoteStartupPreference';
 import { type ProjectionRecord, RemoteStore, type SyncRow } from './remoteStore';
 import { RemoteSyncAdmissionBudgetError } from './remoteSyncAdmission';
 import { REMOTE_SYNC_REQUEST_ID_HEADER, remoteDiagnosticLog, remoteDiagnosticRoute, RemoteInputDiagnostic, remoteLogMessage, remoteSyncErrorMetadata, remoteSyncRequestId, remoteSyncRequestMetadata, remoteSyncResultMetadata } from './remoteSyncLog';
@@ -114,6 +114,7 @@ function sealedInlineImportPart(part: SavedImport['parts'][number], version: Sav
 export interface BridgeDependencies {
   requiresExplicitEnable?: boolean;
   getAuthAccessPolicy?(): AuthAccessPolicy;
+  getCloudSyncDefaultPolicy?(): CloudSyncDefaultPolicy;
   defaultRemoteControlEnabled?: boolean;
   agentSettings?: RemoteAgentSettingsDependencies;
   registrationIdentities?: RegistrationIdentities;
@@ -204,6 +205,7 @@ export class RemoteBridge {
   private disposed = false;
   private startupDisable: RemoteDisableIntent | null = null;
   private accountStartupPreference: CloudSyncStartupPreference | null = null;
+  private hasExplicitStartupConsent = false;
   private disablingLocally = false;
   private legacyImportRecoveryCursor = '';
   private readonly legacyImportRecoveryRetry = new Map<string, number>();
@@ -559,6 +561,7 @@ export class RemoteBridge {
   }
   private defaultCloudSyncEnabled(owner: RemoteOwner | null): boolean {
     if (!owner || this.deps.requiresExplicitEnable) return false;
+    if (this.deps.getCloudSyncDefaultPolicy?.() === CloudSyncDefaultPolicy.LegacyDefaultOff) return false;
     return this.deps.getAuthAccessPolicy?.() !== AuthAccessPolicy.LegacyOptional;
   }
   private defaultRemoteControlEnabled(): boolean {
@@ -581,7 +584,7 @@ export class RemoteBridge {
       remoteControlEnabled: defaultCloud ? this.defaultRemoteControlEnabled() : false,
       name: this.deps.metadata.hostName, workspaces: [], settingsVersion: '0', ...saved,
     };
-    if (!this.targetId && this.accountStartupPreference !== null) {
+    if ((!this.targetId || (!defaultCloud && !this.hasExplicitStartupConsent)) && this.accountStartupPreference !== null) {
       value.enabled = this.accountStartupPreference.cloudSyncEnabled;
       value.remoteControlEnabled = this.accountStartupPreference.remoteControlEnabled;
     }
@@ -635,7 +638,7 @@ export class RemoteBridge {
         remoteControlEnabled: defaultCloud ? this.defaultRemoteControlEnabled() : false,
         name: this.deps.metadata.hostName, workspaces: [], settingsVersion: '0', ...saved,
       };
-      if (current && !this.targetId && this.accountStartupPreference !== null) {
+      if (current && (!this.targetId || (!defaultCloud && !this.hasExplicitStartupConsent)) && this.accountStartupPreference !== null) {
         settings.enabled = this.accountStartupPreference.cloudSyncEnabled;
         settings.remoteControlEnabled = this.accountStartupPreference.remoteControlEnabled;
       }
@@ -705,10 +708,14 @@ export class RemoteBridge {
       const currentOwner = this.deps.getOwner();
       if (!currentOwner) return OwnershipSyncState.Local;
       if (target.kind === OwnershipTargetKind.Task) {
-        if (!sameOwner(this.deps.store.owner(target.id), currentOwner)) return OwnershipSyncState.Local;
+        if (!sameOwner(this.deps.store.owner(target.id), currentOwner) || !this.deps.store.sync(target.id)) {
+          return OwnershipSyncState.Local;
+        }
       } else {
         const identity = this.deps.agentOwnership?.get(target.id);
-        if (identity?.ownerKind !== AgentOwnerKind.Owned || !sameOwner(identity.owner, currentOwner)) return OwnershipSyncState.Local;
+        if (identity?.ownerKind !== AgentOwnerKind.Owned || !sameOwner(identity.owner, currentOwner) || !identity.cloudSyncEnabled) {
+          return OwnershipSyncState.Local;
+        }
       }
       if (!this.owner || !sameOwner(this.owner, currentOwner)) return OwnershipSyncState.Pending;
       // A route switch invalidates the old admission even before the next bridge tick.
@@ -801,6 +808,7 @@ export class RemoteBridge {
       && !this.deps.store.get(this.settingsKey()) && !this.controls().length) {
       disableRemoteBeforeInitialization(this.deps.store, this.owner, this.accountRoute);
       this.accountStartupPreference = { cloudSyncEnabled: false, remoteControlEnabled: false };
+      this.hasExplicitStartupConsent = true;
       this.startupDisable = readRemoteDisableIntent(this.deps.store, this.owner, this.accountRoute);
       this.disablingLocally = false;
       this.changed(); this.schedule(0);
@@ -867,6 +875,7 @@ export class RemoteBridge {
     if (syncOrControlChanged) {
       this.disablingLocally = false;
       this.accountStartupPreference = normalizeCloudSyncPreference(nextCloudSync, nextRemoteControl);
+      this.hasExplicitStartupConsent = true;
       if (explicitCloudSync !== undefined) {
         this.startupDisable = nextCloudSync ? null : readRemoteDisableIntent(this.deps.store, this.owner, this.accountRoute);
       }
@@ -936,8 +945,10 @@ export class RemoteBridge {
       this.connections.reset(); this.displaySettings = null; this.lastInputPublish = 0;
       this.owner = current; this.registration = null; this.registrationPending = null;
       this.disablingLocally = false;
+      this.hasExplicitStartupConsent = hasExplicitCloudSyncStartupPreference(this.deps.store, current, route);
       this.accountStartupPreference = readCloudSyncStartupPreference(this.deps.store, current, route, {
         authAccessPolicy: this.deps.getAuthAccessPolicy?.(),
+        cloudSyncDefaultPolicy: this.deps.getCloudSyncDefaultPolicy?.(),
         defaultRemoteControlEnabled: this.defaultRemoteControlEnabled(),
       });
       this.startupDisable = readRemoteDisableIntent(this.deps.store, current, route);
@@ -2063,7 +2074,7 @@ export class RemoteBridge {
     return this.owner && this.registration ? { owner: this.owner, target: this.remoteEnvironment(), deviceId: this.registration.deviceId } : null;
   }
   private historyPriority(context: TaskSyncContext): { preferred: string[]; importsFull: boolean } {
-    const preferred = this.deps.store.decisionPrioritySessionIds(context.owner).filter(id =>
+    const preferred = this.deps.store.interactivePrioritySessionIds(context.owner).filter(id =>
       !this.taskMemoryBlocks.has(id) && this.availability.historyOwnership(id).state === HistoryOwnership.Unowned);
     return { preferred, importsFull: preferred.length > 0 && this.activeImportCount(context) >= MAX_ACTIVE_IMPORTS };
   }
@@ -2856,13 +2867,19 @@ export class RemoteBridge {
         manifest = { partCount: parts.length, recordCounts, manifestHash: payloadHash(parts.map(({ partNo, payloadHash: hash, byteSize }) => ({ partNo, payloadHash: hash, byteSize }))) };
         baseSourceSeq = snapshot.baseSourceSeq; snapshotEpoch = snapshot.snapshotEpoch;
       } else {
-        const identity = this.importSnapshots.identity(row.local_id, this.owner!, this.registration!.deviceId, this.remoteEnvironment());
-        const packaged = await this.importSnapshots.create(importId, identity, current);
+        const firstImport = !state && row.ack_seq === 0 && row.server_seq === '0' && !row.stream_epoch;
+        const identity = this.importSnapshots.identity(row.local_id, this.owner!, this.registration!.deviceId, this.remoteEnvironment(), firstImport);
+        if (identity.publishedPrefix) this.deps.store.holdInitialProjection(row.local_id);
         try {
-          assertCurrent();
-          if (!this.importSnapshots.matches(identity)) throw new RemoteImportSnapshotError('REMOTE_IMPORT_CONTEXT_CHANGED');
-        } catch (error) { await this.importSnapshots.release(packaged.fileSet); throw error; }
-        parts = packaged.parts; manifest = packaged.manifest; fileSet = packaged.fileSet;
+          const packaged = await this.importSnapshots.create(importId, identity, current);
+          try {
+            assertCurrent();
+            if (!this.importSnapshots.matches(identity)) throw new RemoteImportSnapshotError('REMOTE_IMPORT_CONTEXT_CHANGED');
+          } catch (error) { await this.importSnapshots.release(packaged.fileSet); throw error; }
+          parts = packaged.parts; manifest = packaged.manifest; fileSet = packaged.fileSet;
+        } finally {
+          if (identity.publishedPrefix) this.deps.store.releaseInitialProjection(row.local_id);
+        }
         baseSourceSeq = identity.sourceSeq; snapshotEpoch = identity.snapshotEpoch;
       }
       const prepared: SavedImport = { reason: migration ? 'protocol_upgrade' : this.deps.store.get<string>(`snapshotReason:${row.local_id}`) || 'initial_sync', projectionVersion: this.projectionVersion, replyProjection: this.replySupported, replyModelLabel: this.replyModelLabelSupported, importId, sessionId: row.session_id,

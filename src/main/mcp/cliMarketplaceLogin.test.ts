@@ -11,7 +11,10 @@ vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   return { ...actual, spawn: vi.fn(actual.spawn) };
 });
-vi.mock('electron', () => ({ shell: { openExternal: vi.fn() } }));
+vi.mock('electron', () => ({
+  app: { isPackaged: false, getAppPath: () => process.cwd() },
+  shell: { openExternal: vi.fn() },
+}));
 vi.mock('../libs/coworkUtil', () => ({
   getNodeToolEnv: async () => ({ ...process.env, FORCE_COLOR: '3' }),
   resolveUserShellPathAsync: async () => '',

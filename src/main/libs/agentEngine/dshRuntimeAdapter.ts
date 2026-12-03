@@ -128,6 +128,7 @@ import { dshCommittedReplyMetadata, dshToolResultMetadata } from '../dsh/dshRemo
 import { applyDshTranscriptPage } from '../dsh/dshRemoteTranscript';
 import { DshRemoteTurnEvidence, DshRemoteTurnStatus } from '../dsh/dshRemoteTurnEvidence';
 import { DshSessionPermissionUpdate } from '../dsh/dshSessionPermissionUpdate';
+import { dshSessionTitle } from '../dsh/dshSessionTitle';
 import { publicDshEventData } from '../dsh/dshSettingsToolPrivacy';
 import type { DshSideChatManager } from '../dsh/dshSideChatManager';
 import { DshStreamUpdateThrottler } from '../dsh/dshStreamUpdateThrottler';
@@ -1204,6 +1205,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     const desired = this.permissionUpdates.get(coworkId);
     if (desired && desired.nativeId !== context.sessionId) throw new Error(t('dshPermissionPending'));
     if (desired) Object.assign(context, { permissionPreset: desired.preset, permissionPresetExplicit: true });
+    const session = this.store.getSession(coworkId, 0);
+    if (session?.title && !session.imPlatform && !session.scheduledTaskId
+      && (session.source ?? CoworkSessionSource.Desktop) === CoworkSessionSource.Desktop) {
+      context.sessionTitle ??= { desktopTitle: dshSessionTitle(session.title) || t('coworkDefaultSessionTitle') };
+    }
     const result = await this.hostManager.bindSessionContext(context);
     check?.();
     if (desired) {
@@ -1252,6 +1258,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     await withLocalGoalCommand(sessionId, prompt, () => this.runTurn(sessionId, prompt, {
       isContinue: false,
       imSessionTitle: options.imSessionTitle,
+      imDeliveryInstruction: options.imDeliveryInstruction,
       retryContext: this.retryContext(options),
       remoteTurn: options.remoteTurn,
       localTurnEvidence: options.localTurnEvidence,
@@ -1284,6 +1291,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     await withLocalGoalCommand(sessionId, prompt, () => this.runTurn(sessionId, prompt, {
       isContinue: true,
       imSessionTitle: options.imSessionTitle,
+      imDeliveryInstruction: options.imDeliveryInstruction,
       retryContext: this.retryContext(options),
       remoteTurn: options.remoteTurn,
       localTurnEvidence: options.localTurnEvidence,
@@ -2353,8 +2361,23 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     this.dualConfiguration = configuration;
     this.decisions?.configure(configuration);
   }
-  registerQuestion(input: QuestionRegistration) { return this.remoteDecisions()?.registerQuestion(input) ?? null; }
-  settleQuestion(id: string, result: { status: Exclude<QuestionStatus, 'pending'>; answers?: QuestionAnswers }) { this.remoteDecisions()?.settleQuestion(id, result); }
+  registerQuestion(input: QuestionRegistration) {
+    const state = this.remoteDecisions()?.registerQuestion(input) ?? null;
+    if (state) {
+      const turn = this.activeTurns.get(input.sessionId);
+      if (turn) turn.awaitingInteractionResume = true;
+    }
+    return state;
+  }
+  settleQuestion(id: string, result: { status: Exclude<QuestionStatus, 'pending'>; answers?: QuestionAnswers }) {
+    const decisions = this.remoteDecisions();
+    const state = decisions?.questions.getState(id);
+    decisions?.settleQuestion(id, result);
+    if (state?.sessionId) {
+      const turn = this.activeTurns.get(state.sessionId);
+      if (turn) this.emitResumedRunningStatus(turn, state.runId);
+    }
+  }
   getQuestionState(id: string) { return this.remoteDecisions()?.questions.getState(id) ?? null; }
   async reconcileQuestionSubmission(id: string) {
     const decisions = this.remoteDecisions();
@@ -2846,7 +2869,10 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         const blockRec = asPlainRecord(block);
         const values = asPlainRecord(blockRec?.values);
         if (typeof values?.title === 'string') {
-          this.externalSessionSync?.handleTitleProjection(dshSessionId, values.title, { isBaseline: true });
+          this.externalSessionSync?.handleTitleProjection(dshSessionId, values.title, {
+            isBaseline: true,
+            seq: typeof blockRec?.asOfSeq === 'number' ? blockRec.asOfSeq : undefined,
+          });
         }
         if (this.cacheContextUsageProjectionValues(dshSessionId, values)) {
           this.emitContextUsageFromLiveProjection(dshSessionId);
@@ -2862,7 +2888,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       for (const entry of frame.changes) {
         if (!entry || typeof entry.key !== 'string') continue;
         if (entry.key === 'title') {
-          this.externalSessionSync?.handleTitleProjection(frame.sessionId, entry.val, { isBaseline: false });
+          this.externalSessionSync?.handleTitleProjection(frame.sessionId, entry.val, { isBaseline: false, seq: frame.seq });
         }
         if (CONTEXT_USAGE_PROJECTION_KEYS.has(entry.key)) {
           updates[entry.key] = entry.val;
@@ -3173,6 +3199,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     params: {
       isContinue: boolean;
       imSessionTitle?: string;
+      imDeliveryInstruction?: string;
       remoteTurn?: CoworkStartOptions['remoteTurn'];
       localTurnEvidence?: CoworkStartOptions['localTurnEvidence'];
       retryContext?: Record<string, unknown>;
@@ -3546,7 +3573,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         coworkSessionId: sessionId,
         traceId: llmTrace.traceId,
         requestId,
-        ...(params.imSessionTitle && desktopTitle ? { imSessionTitle: { channelTitle: params.imSessionTitle, desktopTitle } } : {}),
+        ...(params.imSessionTitle && desktopTitle ? { sessionTitle: { channelTitle: params.imSessionTitle, desktopTitle } } : {}),
         workspaceDir: params.workspaceRoot || session.cwd,
         remoteAllowedAgentIds: params.remoteTurn ? params.remoteTurn.allowedAgentIds ?? [] : null,
         remoteRequestId: params.remoteTurn ? requestId : null,
@@ -3557,6 +3584,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         customSystemPrompt: boundCustomSystemPrompt,
         ...(officeAgentPrompt ? { officeAgentPrompt } : {}),
         mediaTurnInstruction: params.mediaInstruction ?? '',
+        imDeliveryInstruction: params.imDeliveryInstruction ?? '',
         ...(session.executionMode ? { executionMode: session.executionMode } : {}),
         permissionPreset: effectivePermissionPreset,
         ...(!params.autoApprove && explicitPermissionPreset ? { permissionPresetExplicit: true } : {}),

@@ -146,7 +146,7 @@ export function resolveOwnershipComponent(
       || !agents.canView(task.agent_id || AgentId.Main, actor)) {
       throw new OwnershipAssociationError(OwnershipErrorCode.NotAvailable);
     }
-    if (!options.allowOwnedTask && remote.ownershipRecord(task.id)) {
+    if (!options.allowOwnedTask && remote.ownershipRecord(task.id) && !remote.isLocalOnlyOwned(task.id, actor)) {
       blocked(OwnershipAssociationBlockReason.TaskAlreadyOwned);
     }
   }
@@ -154,7 +154,11 @@ export function resolveOwnershipComponent(
   if (!agents.canView(agentId, actor)) {
     throw new OwnershipAssociationError(OwnershipErrorCode.NotAvailable);
   }
-  if (target.kind === OwnershipTargetKind.Agent && agents.get(agentId)?.ownerKind !== AgentOwnerKind.Anonymous) {
+  if (
+    target.kind === OwnershipTargetKind.Agent
+    && agents.get(agentId)?.ownerKind !== AgentOwnerKind.Anonymous
+    && !agents.isLocalOnlyOwned(agentId, actor)
+  ) {
     blocked(OwnershipAssociationBlockReason.TargetNotAnonymous);
   }
 
@@ -224,7 +228,7 @@ export function resolveOwnershipComponent(
     for (const row of direct) {
       const chain = parentChain(row.id);
       for (const parent of chain.slice(1)) {
-        if (!directIds.has(parent) && !remote.ownershipRecord(parent)) {
+        if (!directIds.has(parent) && (!remote.ownershipRecord(parent) || remote.isLocalOnlyOwned(parent, actor))) {
           blocked(OwnershipAssociationBlockReason.ExternalAnonymousRoot);
         }
       }
@@ -256,8 +260,8 @@ export function resolveOwnershipComponent(
     agentIds: sortedIds(agentIds),
     sessionIds: sortedIds(references.keys()),
   };
-  const associated = sessions.filter(session => !remote.ownershipRecord(session.id));
-  const retained = sessions.filter(session => Boolean(remote.ownershipRecord(session.id)));
+  const associated = sessions.filter(session => !remote.ownershipRecord(session.id) || remote.isLocalOnlyOwned(session.id, actor));
+  const retained = sessions.filter(session => Boolean(remote.ownershipRecord(session.id) && !remote.isLocalOnlyOwned(session.id, actor)));
 
   return {
     target,

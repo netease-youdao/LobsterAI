@@ -55,12 +55,13 @@ export function collectOwnershipContentSync(input: OwnershipContentSyncInput): O
       if (owned.ownership_status === null) return result({ state: State.Local, retryable: false });
       if (owned.ownership_status !== 'confirmed' || owned.owner_user_id !== input.owner.userId || owned.owner_scope_key !== input.owner.scopeKey)
         return unknownOwnershipContentSync();
+      const binding = get(core, 'SELECT session_id,device_id,migration_frozen,sync_environment,needs_snapshot,source_seq,ack_seq FROM remote_sync WHERE local_id=?', id);
+      if (!binding) return result({ state: State.Local, retryable: false });
       if (!input.deviceId || !input.targetId || !input.availabilityScope) return waiting();
       const settings = get(core, 'SELECT CASE WHEN octet_length(value)<=65536 THEN value END AS value FROM remote_state WHERE key=?', input.settingsKey);
       if (!settings) return unknownOwnershipContentSync();
       if (json(settings.value).enabled !== true) return waiting();
-      const binding = get(core, 'SELECT session_id,device_id,migration_frozen,sync_environment,needs_snapshot,source_seq,ack_seq FROM remote_sync WHERE local_id=?', id);
-      const sourceFailure = binding && !binding.migration_frozen && get(core, `SELECT 1 FROM remote_sync_task_state
+      const sourceFailure = !binding.migration_frozen && get(core, `SELECT 1 FROM remote_sync_task_state
         WHERE owner_user_id=? AND owner_scope_key=? AND target_key=? AND device_id=? AND local_session_id=?
           AND phase='isolated' AND scope='session' AND reason='REMOTE_SYNC_STATE_CONFLICT'`,
         input.owner.userId, input.owner.scopeKey, input.target, input.deviceId, id);

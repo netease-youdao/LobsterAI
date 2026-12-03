@@ -20,7 +20,7 @@ function jsonResponse(body, status = 200) {
   });
 }
 
-async function notifyElectronBridge(payload) {
+async function notifyElectronBridge(payload, signal) {
   const bridgeUrl = (process.env.LOBSTERAI_DSH_BRIDGE_URL || '').replace(/\/+$/, '');
   const bridgeSecret = process.env.LOBSTERAI_DSH_BRIDGE_SECRET || '';
   if (!bridgeUrl) return null;
@@ -32,6 +32,7 @@ async function notifyElectronBridge(payload) {
         ...(bridgeSecret ? { authorization: `Bearer ${bridgeSecret}` } : {}),
       },
       body: JSON.stringify(payload),
+      signal,
     });
     if (!res.ok) return null;
     return await res.json().catch(() => ({ ok: true }));
@@ -45,6 +46,19 @@ export function apply(ctx) {
   const manager = new ChannelManager({
     ctx,
     bridgeNotify: notifyElectronBridge,
+  });
+
+  // Cordis can remount this service without restarting the host. Ask Electron for
+  // its current enabled instances again, including ownership and auth filtering.
+  let superseded = false;
+  let pending = Promise.resolve();
+  const ready = notifyElectronBridge({ type: 'channelsReady' }, AbortSignal.timeout(5000)).then(response => {
+    if (!superseded && Array.isArray(response?.instances)) {
+      pending = manager.syncInstances(response.instances);
+      return pending;
+    }
+  }).catch(error => {
+    ctx.logger?.warn?.('[LobsterAI:Channels] Initial instance restore failed:', error);
   });
 
   ctx.connection.fetch.register({
@@ -65,6 +79,7 @@ export function apply(ctx) {
       try {
         switch (action) {
           case 'listStatus':
+            if (!superseded) await ready;
             return jsonResponse({
               ok: true,
               result: {
@@ -74,23 +89,28 @@ export function apply(ctx) {
             });
 
           case 'syncInstances': {
+            superseded = true;
             const list = payload && typeof payload === 'object' && Array.isArray(payload.instances)
               ? payload.instances
               : [];
-            const result = await manager.syncInstances(list);
+            pending = pending.catch(() => {}).then(() => manager.syncInstances(list));
+            const result = await pending;
             return jsonResponse({ ok: true, result });
           }
 
           case 'feishuReplyFeedback': {
+            if (!superseded) await ready;
             const result = await manager.replyFeedback({ ...payload, platform: 'feishu', legacyInlineCard: true,
               messageId: payload.cardMessageId });
             return jsonResponse({ ok: true, result: { cardMessageId: result.messageId, reactionId: result.reactionId } });
           }
 
           case 'replyFeedback':
+            if (!superseded) await ready;
             return jsonResponse({ ok: true, result: await manager.replyFeedback(payload) });
 
           case 'send': {
+            if (!superseded) await ready;
             const p = payload && typeof payload === 'object' ? payload : {};
             const result = await manager.send({
               platform: p.platform,
@@ -140,6 +160,8 @@ export function apply(ctx) {
   });
 
   ctx.effect(() => async () => {
+    superseded = true;
+    await pending.catch(() => {});
     await manager.dispose();
   }, 'lobster-channels-service cleanup');
 }

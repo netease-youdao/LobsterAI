@@ -50,7 +50,9 @@ async function verifySessionImages(host, sessionId) {
       { model: textModel, attach: false, counts: [0, 0, 0, 0] },
       { model: visionModel, attach: false, counts: [1, 0, 1, 0, 0] },
     ];
+    const imDeliveryInstruction = 'Weixin test: return attachments using MEDIA:./relative/path.';
     for (const [index, { model, attach, counts }] of rounds.entries()) {
+      if (index === 1) await host.bindSessionContext({ sessionId, imDeliveryInstruction });
       await client.selectModel({ sessionId, provider, model });
       const marker = `Image test turn ${index + 1}`;
       const content = [{ type: 'text', text: marker }];
@@ -63,6 +65,10 @@ async function verifySessionImages(host, sessionId) {
       assert.equal(result.reason, 'idle', marker);
       const request = requests.findLast(body => body.model === model && JSON.stringify(body.messages).includes(marker));
       assert(request, `Provider did not receive ${marker}`);
+      if (index <= 1) {
+        assert.equal(JSON.stringify(request.messages).includes(imDeliveryInstruction), index === 1,
+          'Weixin delivery instructions must reach the provider on a resumed turn');
+      }
       const turns = request.messages.filter(msg => msg.role === 'user' && JSON.stringify(msg.content).includes('Image test turn '));
       assert.deepEqual(turns.map(msg => Array.isArray(msg.content)
         ? msg.content.filter(part => part.type === 'image_url').length : 0), counts, marker);

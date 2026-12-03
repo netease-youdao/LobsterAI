@@ -94,8 +94,8 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
 
   const context = {
     ...base,
-    ...(typeof p.imSessionTitle?.channelTitle === 'string' && typeof p.imSessionTitle.desktopTitle === 'string'
-      ? { imSessionTitle: p.imSessionTitle } : {}),
+    ...(typeof p.sessionTitle?.desktopTitle === 'string'
+      ? { sessionTitle: p.sessionTitle } : {}),
     ...(typeof p.userQuestionsDisabled === 'boolean' ? { userQuestionsDisabled: p.userQuestionsDisabled } : {}),
     ...goalToolsEnabledPatch,
     ...(typeof p.agentId === 'string' ? { agentId: p.agentId } : {}),
@@ -125,6 +125,7 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
       : p.selectedSkillIds === null
         ? { selectedSkillIds: [] }
         : {}),
+    ...(typeof p.imDeliveryInstruction === 'string' ? { imDeliveryInstruction: p.imDeliveryInstruction } : {}),
     ...customSystemPromptPatch,
     ...(typeof p.officeAgentPrompt === 'string' && p.officeAgentPrompt.trim().length > 0
       ? { officeAgentPrompt: p.officeAgentPrompt }
@@ -246,15 +247,20 @@ export function resolveFallbackAgentContextForExternalSession(
 }
 
 // The native title records whether DSH generated it or someone explicitly renamed it.
-// Pin the channel label before the first prompt, or replace a proven automatic title on upgrade.
-export function syncImSessionTitle(titles, session, binding) {
+// Pin the desktop or channel title before DSH sees the decorated first prompt.
+export function syncBoundSessionTitle(titles, session, binding) {
   if (!session || !titles || !binding) return;
   const { channelTitle, desktopTitle } = binding;
-  if (!channelTitle || !desktopTitle) return;
+  if (!desktopTitle?.trim()) return;
   const current = titles.get(session);
   if (current?.source.kind === 'user') return;
   // A different desktop title can be a local rename made while DSH was offline.
   // A fresh native session must inherit that name before it sees the first prompt.
-  const title = desktopTitle === channelTitle || current?.title === desktopTitle ? channelTitle : desktopTitle;
-  titles.rename(session, title);
+  const title = channelTitle && current?.title === desktopTitle ? channelTitle : desktopTitle;
+  try {
+    titles.rename(session, title);
+  } catch (error) {
+    // Older callers can bind a title containing only terminal or invisible controls.
+    if (error?.name !== 'SessionTitleInvalidError') throw error;
+  }
 }

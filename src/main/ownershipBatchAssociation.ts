@@ -178,10 +178,25 @@ export class OwnershipBatchAssociationService {
     actor: RemoteOwner | null,
     filter: { minUpdatedAt?: number; agentId?: string; sessionIds?: string[] } = {},
   ): Array<{ id: string; title: string; agent_id: string | null; updated_at: number }> {
-    const conditions: string[] = [
-      'NOT EXISTS (SELECT 1 FROM cowork_session_ownership o WHERE o.session_id=s.id)',
-    ];
+    const conditions: string[] = [];
     const params: unknown[] = [];
+
+    if (actor) {
+      conditions.push(`(
+        NOT EXISTS (SELECT 1 FROM cowork_session_ownership o WHERE o.session_id=s.id)
+        OR (
+          EXISTS (
+            SELECT 1 FROM cowork_session_ownership o
+            WHERE o.session_id=s.id AND o.ownership_status='confirmed'
+              AND o.owner_user_id=? AND o.owner_scope_key=?
+          )
+          AND NOT EXISTS (SELECT 1 FROM remote_sync rs WHERE rs.local_id=s.id)
+        )
+      )`);
+      params.push(actor.userId, actor.scopeKey);
+    } else {
+      conditions.push('NOT EXISTS (SELECT 1 FROM cowork_session_ownership o WHERE o.session_id=s.id)');
+    }
 
     const hasAgentOwnership = Boolean(
       this.remote.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_ownership'").get(),
@@ -218,10 +233,21 @@ export class OwnershipBatchAssociationService {
     ).all(...params) as Array<{ id: string; title: string; agent_id: string | null; updated_at: number }>;
   }
 
-  private listAnonymousCustomAgentIds(): string[] {
+  private listUnsyncedCustomAgentIds(actor: RemoteOwner | null): string[] {
+    if (!actor) {
+      return (this.remote.db.prepare(
+        "SELECT agent_id FROM agent_ownership WHERE owner_kind='anonymous' AND deleted_at IS NULL AND agent_id!='main' ORDER BY updated_at DESC,agent_id ASC",
+      ).all() as Array<{ agent_id: string }>).map(row => row.agent_id);
+    }
     return (this.remote.db.prepare(
-      "SELECT agent_id FROM agent_ownership WHERE owner_kind='anonymous' AND deleted_at IS NULL AND agent_id!='main' ORDER BY updated_at DESC,agent_id ASC",
-    ).all() as Array<{ agent_id: string }>).map(row => row.agent_id);
+      `SELECT agent_id FROM agent_ownership
+       WHERE deleted_at IS NULL AND agent_id!='main'
+         AND (
+           owner_kind='anonymous'
+           OR (owner_kind='owned' AND owner_user_id=? AND owner_scope_key=? AND cloud_sync_enabled=0)
+         )
+       ORDER BY updated_at DESC,agent_id ASC`,
+    ).all(actor.userId, actor.scopeKey) as Array<{ agent_id: string }>).map(row => row.agent_id);
   }
 
   private computeSyncProgress(owner: RemoteOwner): LegacySyncProgress {
@@ -232,6 +258,7 @@ export class OwnershipBatchAssociationService {
     const totalOwned = (this.remote.db.prepare(
       `SELECT COUNT(*) AS total FROM cowork_session_ownership o
        JOIN cowork_sessions s ON s.id=o.session_id
+       JOIN remote_sync rs ON rs.local_id=o.session_id
        WHERE o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed'`,
     ).get(owner.userId, owner.scopeKey) as { total: number }).total;
     if (totalOwned === 0) {
@@ -243,15 +270,16 @@ export class OwnershipBatchAssociationService {
     const dirtyClause = hasDirty ? 'OR EXISTS (SELECT 1 FROM remote_dirty d WHERE d.session_id=s.local_id)' : '';
     const failedCount = (this.remote.db.prepare(
       `SELECT COUNT(*) AS total FROM cowork_session_ownership o
+       JOIN remote_sync rs ON rs.local_id=o.session_id
        JOIN remote_state f ON f.key='syncFailure:'||o.session_id
        WHERE o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed'`,
     ).get(owner.userId, owner.scopeKey) as { total: number }).total;
     const pendingCount = (this.remote.db.prepare(
       `SELECT COUNT(*) AS total FROM cowork_session_ownership o
-       LEFT JOIN remote_sync s ON s.local_id=o.session_id
+       JOIN remote_sync s ON s.local_id=o.session_id
        WHERE o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed'
          AND NOT EXISTS (SELECT 1 FROM remote_state f WHERE f.key='syncFailure:'||o.session_id)
-         AND (s.local_id IS NULL OR s.needs_snapshot=1 OR s.ack_seq<s.source_seq ${dirtyClause})`,
+         AND (s.needs_snapshot=1 OR s.ack_seq<s.source_seq ${dirtyClause})`,
     ).get(owner.userId, owner.scopeKey) as { total: number }).total;
     const syncedCount = Math.max(0, totalOwned - failedCount - pendingCount);
     return {
@@ -273,7 +301,7 @@ export class OwnershipBatchAssociationService {
     for (const row of unowned) {
       if (row.updated_at >= cutoff) recent30DaysSessionCount += 1;
     }
-    const unassociatedAgentCount = this.listAnonymousCustomAgentIds().length;
+    const unassociatedAgentCount = this.listUnsyncedCustomAgentIds(actor.owner).length;
     const decision = account ? this.readPromptDecision(account.partition) : null;
     const cloudSyncEnabled = this.deps.isCloudSyncEnabled?.() ?? false;
     const shouldPrompt = Boolean(
@@ -341,7 +369,7 @@ export class OwnershipBatchAssociationService {
     let candidateSessions: Array<{ id: string; title: string; agent_id: string | null; updated_at: number }> = [];
 
     if (request.scope === OwnershipBatchScope.AllLegacy) {
-      candidateAgentIds = this.listAnonymousCustomAgentIds();
+      candidateAgentIds = this.listUnsyncedCustomAgentIds(owner);
       candidateSessions = this.listVisibleUnownedSessions(owner);
     } else if (request.scope === OwnershipBatchScope.Recent30Days) {
       candidateSessions = this.listVisibleUnownedSessions(owner, { minUpdatedAt: this.now() - RECENT_30_DAYS_MS });
@@ -350,7 +378,11 @@ export class OwnershipBatchAssociationService {
       if (!targetAgentId || !this.agents.canView(targetAgentId, owner)) {
         return { ...base, reason: OwnershipErrorCode.NotAvailable };
       }
-      if (targetAgentId !== AgentId.Main && this.agents.get(targetAgentId)?.ownerKind === AgentOwnerKind.Anonymous) {
+      if (
+        targetAgentId !== AgentId.Main
+        && (this.agents.get(targetAgentId)?.ownerKind === AgentOwnerKind.Anonymous
+          || this.agents.isLocalOnlyOwned(targetAgentId, owner))
+      ) {
         candidateAgentIds = [targetAgentId];
       }
       candidateSessions = this.listVisibleUnownedSessions(owner, { agentId: targetAgentId });
@@ -361,7 +393,10 @@ export class OwnershipBatchAssociationService {
       const requestedAgentIds = Array.isArray(request.agentIds)
         ? [...new Set(request.agentIds.filter(id => typeof id === 'string' && id.trim().length > 0 && id !== AgentId.Main))]
         : [];
-      candidateAgentIds = requestedAgentIds.filter(id => this.agents.get(id)?.ownerKind === AgentOwnerKind.Anonymous && this.agents.canView(id, owner));
+      candidateAgentIds = requestedAgentIds.filter(id =>
+        (this.agents.get(id)?.ownerKind === AgentOwnerKind.Anonymous || this.agents.isLocalOnlyOwned(id, owner))
+        && this.agents.canView(id, owner),
+      );
       candidateSessions = requestedSessionIds.length
         ? this.listVisibleUnownedSessions(owner, { sessionIds: requestedSessionIds })
         : [];
@@ -379,9 +414,10 @@ export class OwnershipBatchAssociationService {
     const skippedBusyIds = new Set<string>();
     let skippedIneligibleCount = 0;
 
-    // Step 1: evaluate anonymous custom agents (when capability allows)
+    // Step 1: evaluate unsynced custom agents (only anonymous -> owned requires `agent_ownership_claim_v1`)
     for (const agentId of candidateAgentIds) {
-      if (!claimSupported) {
+      const isAnonymousAgent = this.agents.get(agentId)?.ownerKind === AgentOwnerKind.Anonymous;
+      if (isAnonymousAgent && !claimSupported) {
         deferredAgentIds.push(agentId);
         continue;
       }
@@ -772,19 +808,30 @@ export class OwnershipBatchAssociationService {
           const now = this.now();
           for (const { unit, resolved } of unitsToCommit) {
             let agentVersion: string | null = null;
+            let wasAnonymousAgent = false;
             if (unit.kind === OwnershipTargetKind.Agent) {
-              agentVersion = this.agents.associateHistorical(unit.agentId, owner, now);
-              committedAgentIds.push(unit.agentId);
+              wasAnonymousAgent = this.agents.get(unit.agentId)?.ownerKind === AgentOwnerKind.Anonymous;
+              if (wasAnonymousAgent) {
+                agentVersion = this.agents.associateHistorical(unit.agentId, owner, now);
+              } else if (this.agents.isLocalOnlyOwned(unit.agentId, owner)) {
+                agentVersion = this.agents.enableCloudSyncForOwned(unit.agentId, owner, now);
+              }
+              if (agentVersion) committedAgentIds.push(unit.agentId);
             }
             const unitSessionIds: string[] = [];
             for (const session of resolved.associated) {
-              if (this.remote.ownershipRecord(session.id)) continue;
-              this.remote.associateHistorical(session.id, owner, now, OWNERSHIP_BATCH_SOURCE);
+              if (!this.remote.ownershipRecord(session.id)) {
+                this.remote.associateHistorical(session.id, owner, now, OWNERSHIP_BATCH_SOURCE);
+              } else if (this.remote.isLocalOnlyOwned(session.id, owner)) {
+                this.remote.enableCloudSyncForOwned(session.id, owner);
+              } else {
+                continue;
+              }
               committedSessionIds.push(session.id);
               chunkCommittedSessions.push(session.id);
               unitSessionIds.push(session.id);
             }
-            if (unit.kind === OwnershipTargetKind.Agent && agentVersion) {
+            if (unit.kind === OwnershipTargetKind.Agent && wasAnonymousAgent && agentVersion) {
               const manifest: OwnershipManifest = {
                 kind: OwnershipTargetKind.Agent,
                 targetId: unit.agentId,
@@ -838,8 +885,9 @@ export class OwnershipBatchAssociationService {
               for (const id of unit.associatedSessionIds) skippedBusyIds.add(id);
             } else if (error instanceof OwnershipAssociationError
               && error.blockReason === OwnershipAssociationBlockReason.TaskAlreadyOwned
-              && sameOwner(this.remote.owner(unit.targetId), owner)) {
-              // Already owned by the same actor; treat cleanly as no-op.
+              && sameOwner(this.remote.owner(unit.targetId), owner)
+              && Boolean(this.remote.sync(unit.targetId))) {
+              // Already owned and opted into cloud sync by the same actor; treat cleanly as no-op.
             } else {
               skippedIneligibleCount += Math.max(1, unit.associatedSessionIds.length);
             }

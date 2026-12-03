@@ -175,6 +175,7 @@ export interface CoworkRemoteTurnOptions {
 
 export type CoworkStartOptions = {
   imSessionTitle?: string;
+  imDeliveryInstruction?: string;
   remoteTurn?: CoworkRemoteTurnOptions;
   localTurnEvidence?: Pick<CoworkRemoteTurnOptions, 'beforeDispatch' | 'onAccepted'> & { notDispatched?: () => void };
   submissionOwner?: string;
@@ -206,6 +207,7 @@ export type CoworkStartOptions = {
 
 export type CoworkContinueOptions = {
   imSessionTitle?: string;
+  imDeliveryInstruction?: string;
   remoteTurn?: CoworkRemoteTurnOptions;
   localTurnEvidence?: Pick<CoworkRemoteTurnOptions, 'beforeDispatch' | 'onAccepted'> & { notDispatched?: () => void };
   submissionOwner?: string;

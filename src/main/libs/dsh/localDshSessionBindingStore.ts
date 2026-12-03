@@ -74,6 +74,7 @@ export function ensureLocalDshSessionBindingsTable(db: Database.Database): void 
       cowork_session_id TEXT PRIMARY KEY,
       dsh_session_id TEXT NOT NULL UNIQUE,
       synced_seq INTEGER NOT NULL DEFAULT -1,
+      title_seq INTEGER NOT NULL DEFAULT -1,
       origin TEXT NOT NULL DEFAULT 'desktop',
       updated_at INTEGER NOT NULL,
       FOREIGN KEY (cowork_session_id) REFERENCES cowork_sessions(id) ON DELETE CASCADE
@@ -81,6 +82,10 @@ export function ensureLocalDshSessionBindingsTable(db: Database.Database): void 
     CREATE INDEX IF NOT EXISTS idx_local_dsh_bindings_dsh_id
       ON local_dsh_session_bindings(dsh_session_id);
   `);
+  const columns = db.pragma('table_info(local_dsh_session_bindings)') as Array<{ name: string }>;
+  if (!columns.some(column => column.name === 'title_seq')) {
+    db.exec('ALTER TABLE local_dsh_session_bindings ADD COLUMN title_seq INTEGER NOT NULL DEFAULT -1');
+  }
 }
 
 export class LocalDshSessionBindingStore {
@@ -178,6 +183,18 @@ export class LocalDshSessionBindingStore {
       )
       .run(seq, Date.now(), normalized);
     return result.changes > 0;
+  }
+
+  getTitleSeq(dshSessionId: string): number {
+    const row = this.db.prepare('SELECT title_seq FROM local_dsh_session_bindings WHERE dsh_session_id = ?')
+      .get(dshSessionId) as { title_seq: number } | undefined;
+    return row?.title_seq ?? -1;
+  }
+
+  recordTitleSeq(coworkSessionId: string, dshSessionId: string, seq: number): void {
+    this.db.prepare(`UPDATE local_dsh_session_bindings SET title_seq = ?
+      WHERE cowork_session_id = ? AND dsh_session_id = ? AND title_seq < ?`)
+      .run(seq, coworkSessionId, dshSessionId, seq);
   }
 
   deleteByCoworkSessionId(coworkSessionId: string): boolean {

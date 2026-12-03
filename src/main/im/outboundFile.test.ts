@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
-import { deliverImReplyFiles, ImFileDeliveryError } from './outboundFile';
+import { deliverImReplyFiles, ImFileDeliveryError, recoverWeixinFileReply } from './outboundFile';
 
 let root: string;
 let work: string;
@@ -56,4 +56,55 @@ test('preserves a literal percent in a workspace filename', async () => {
   await writeFile(path.join(work, percentName), bytes);
   await deliverImReplyFiles('MEDIA:' + percentName, work, send);
   expect(send).toHaveBeenCalledExactlyOnceWith({ name: percentName, dataBase64: bytes.toString('base64') });
+});
+
+test('recovers a single requested Weixin image from offered workspace aliases', async () => {
+  const first = path.join(work, '小狗.jpg');
+  const alias = path.join(work, 'dog.jpg');
+  await writeFile(first, bytes);
+  await writeFile(alias, bytes);
+  const offer = ['图片在这儿，两份同一个文件：', '', '- `' + first + '`', '- `' + alias + '`（ASCII 名）',
+    '', '源文件仍在 `~/Desktop/小狗.jpg`。'].join('\n');
+  const request = '把这张图片发给我';
+  expect(await recoverWeixinFileReply('描述这张图', offer, work)).toBe(offer);
+  const example = '```\n' + offer + '\n```';
+  expect(await recoverWeixinFileReply(request, example, work)).toBe(example);
+  const reply = await recoverWeixinFileReply(request, offer, work);
+  await deliverImReplyFiles(reply, work, send);
+  expect(send).toHaveBeenCalledExactlyOnceWith({ name: '小狗.jpg', dataBase64: bytes.toString('base64') });
+  await writeFile(alias, 'another image');
+  expect(await recoverWeixinFileReply(request, offer, work)).toBe(offer);
+});
+
+test('delivers the explicitly requested named file from a bold code path in a Weixin reply', async () => {
+  const target = path.join(work, 'providers-export.json');
+  await writeFile(target, bytes);
+  const reply = '文件已找到并复制到工作区：\n\n**`' + target + '`**\n- 原路径 `~/Desktop/providers-export.json`';
+  const recovered = await recoverWeixinFileReply('把桌面上的providers-export.json文件发给我', reply, work);
+  await deliverImReplyFiles(recovered, work, send);
+  expect(send).toHaveBeenCalledExactlyOnceWith({ name: 'providers-export.json', dataBase64: bytes.toString('base64') });
+  expect(await recoverWeixinFileReply('把桌面上的other.json文件发给我', reply, work)).toBe(reply);
+});
+
+test('uploads workspace images linked with the desktop preview scheme', async () => {
+  const target = path.join(work, '小狗.jpg');
+  await writeFile(target, bytes);
+  const link = pathToFileURL(target).href.replace(/^file:/, 'localfile:');
+  await deliverImReplyFiles('![小狗](' + link + ')', work, send);
+  expect(send).toHaveBeenCalledExactlyOnceWith({ name: '小狗.jpg', dataBase64: bytes.toString('base64') });
+});
+
+test('resolves a selected table row only within a pending send request', async () => {
+  const name = 'report.json';
+  await writeFile(path.join(work, name), bytes);
+  const ask = { type: 'user', content: '把我电脑桌面上的杰森文件发送给我' };
+  const table = { type: 'assistant', content: '| 文件 | 说明 |\n|---|---|\n| `report.json` | 已在工作区 |\n| 其他 | 文件 |' };
+  const reply = '工作区副本：`' + path.join(work, name) + '`；源文件在桌面。';
+  const selection = '就是你表格里的第一个文件';
+  await deliverImReplyFiles(await recoverWeixinFileReply(selection, reply, work, [ask, table]), work, send);
+  expect(send).toHaveBeenCalledExactlyOnceWith({ name, dataBase64: bytes.toString('base64') });
+  for (const content of ['介绍这些文件', '不要发给我', '把文件列出来，不要发给我', '把文件发给我？']) {
+    expect(await recoverWeixinFileReply(selection, reply, work, [{ ...ask, content }, table])).toBe(reply);
+  }
+  expect(await recoverWeixinFileReply('表格里的第二个文件', reply, work, [ask, table])).toBe(reply);
 });

@@ -35,10 +35,31 @@ export interface MobileAppEntry {
 }
 
 // Public mobile entry stays independent of the desktop API/test environment.
-const MOBILE_APP_ENTRY: Readonly<MobileAppEntry> = {
-  kind: MobileAppEntryKind.OfficialSite,
-  url: 'https://lobsterai.youdao.com/',
+const MOBILE_OFFICIAL_SITE_URL = 'https://lobsterai.youdao.com/';
+
+/**
+ * H5 landing page encoded in the "Connect your phone" QR code. The page opens
+ * the mobile app when it is installed and otherwise routes to the matching app
+ * store. Leave empty until the page ships; the QR code then keeps pointing at
+ * the official site. Must be an https URL.
+ */
+const MOBILE_APP_LANDING_URL = '';
+
+export const resolveMobileAppEntry = (landingUrl: string): Readonly<MobileAppEntry> => {
+  const candidate = landingUrl.trim();
+  if (candidate) {
+    try {
+      if (new URL(candidate).protocol === 'https:') {
+        return Object.freeze({ kind: MobileAppEntryKind.AppDownload, url: candidate });
+      }
+    } catch {
+      // Malformed URLs fall back to the official site below.
+    }
+  }
+  return Object.freeze({ kind: MobileAppEntryKind.OfficialSite, url: MOBILE_OFFICIAL_SITE_URL });
 };
+
+const MOBILE_APP_ENTRY = resolveMobileAppEntry(MOBILE_APP_LANDING_URL);
 
 export const getMobileAppEntry = (): Readonly<MobileAppEntry> => MOBILE_APP_ENTRY;
 

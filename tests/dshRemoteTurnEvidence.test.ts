@@ -380,7 +380,7 @@ test('crash repair preserves shared turns, pending inputs and delegated work', a
   }
 });
 
-test('a scheduled auto-approval policy notice preserves the exact request outcome', () => {
+test('a verified approval policy notice preserves the request outcome and allows its desktop stop', async () => {
   const policy = (seq: number, value: string) => row(seq, 'approval/policy', { policy: value });
   const notice = { id: 'policy-notice', role: 'user', source: { kind: 'user-approval' },
     content: [{ type: 'text', text: 'The user changed the approval policy from "ask the user for approval" to "never ask the user for approval".' }] };
@@ -393,12 +393,25 @@ test('a scheduled auto-approval policy notice preserves the exact request outcom
     status: 'succeeded', accepted: true, records: [events[9]], hasActiveRun: false,
   });
   expect(inspectRemoteTurn(events, 0, 'scheduled')).toMatchObject({ canCancel: false });
+  const shell = row(10, 'tool/call', { name: 'bash', callId: 'feishu-command' });
+  const journal = [...events, shell];
+  const cancel = vi.fn(() => journal.push(row(11, 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } })));
+  const agent = { session: { inheritedEventCount: 0, snapshotEvents: () => journal }, cancel };
+  const context = { get: () => ({ get: () => agent }) };
+  const params = { sessionId: 'native', requestId: 'scheduled' };
+  await remoteTurnOperation(context, { ...params, requestId: 'previous' }, true, true);
+  await remoteTurnOperation(context, params, true);
+  expect(cancel).not.toHaveBeenCalled();
+  expect(await remoteTurnOperation(context, params, true, true)).toMatchObject({ status: 'cancelled', hasActiveRun: false });
+  expect(cancel).toHaveBeenCalledExactlyOnceWith({ kind: 'user' }, { keepInbox: true });
+
   for (const untrusted of [
     events.slice(1),
     [policy(0, 'never'), ...events.slice(1)],
     [...events.slice(0, 2), step(2, [{ ...notice, content: [{ type: 'text', text: 'another request' }] }]), ...events.slice(3)],
     [...events, row(10, 'user/message', input('unrelated'))],
   ]) {
+    expect(inspectRemoteTurn(untrusted, 0, 'scheduled', undefined, undefined, undefined, true).canCancel).toBe(false);
     expect(inspectRemoteTurn([...untrusted, end(11, 1)], 0, 'scheduled', -1)).toMatchObject({ status: 'unknown', records: [] });
   }
 });

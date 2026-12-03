@@ -235,3 +235,6 @@
 
     - id: lobster-embed-shell
       name: './plugins/embed-shell/host.mjs'
+
+    - id: client-ui-stats
+      name: '@deepseek-ai/dsh-experimental-client-ui-stats'

@@ -9,6 +9,7 @@ export interface AgentOwnershipRecord {
   agentId: string;
   ownerKind: AgentOwnerKind;
   owner: RemoteOwner | null;
+  cloudSyncEnabled: boolean;
   version: string;
   createdAt: number;
   updatedAt: number;
@@ -94,14 +95,23 @@ export class AgentOwnerStore {
         CREATE TABLE IF NOT EXISTS agent_ownership (
           agent_id TEXT PRIMARY KEY, owner_kind TEXT NOT NULL,
           owner_user_id TEXT, owner_scope_key TEXT, version INTEGER NOT NULL DEFAULT 1,
-          created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, deleted_at INTEGER);
+          created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, deleted_at INTEGER,
+          cloud_sync_enabled INTEGER NOT NULL DEFAULT 1);
         CREATE INDEX IF NOT EXISTS idx_agent_ownership_owner ON agent_ownership(owner_kind,owner_user_id,owner_scope_key,agent_id);
         CREATE TABLE IF NOT EXISTS agent_write_context (id INTEGER PRIMARY KEY CHECK(id=1), trusted INTEGER NOT NULL);
         INSERT OR IGNORE INTO agent_write_context VALUES (1,0);
         CREATE TABLE IF NOT EXISTS agent_ownership_dirty (agent_id TEXT PRIMARY KEY);
       `);
+      const hasCloudSyncColumn = (db.prepare('PRAGMA table_info(agent_ownership)').all() as Array<{ name: string }>)
+        .some(column => column.name === 'cloud_sync_enabled');
+      if (!hasCloudSyncColumn) {
+        db.exec('ALTER TABLE agent_ownership ADD COLUMN cloud_sync_enabled INTEGER NOT NULL DEFAULT 1');
+        db.exec("UPDATE agent_ownership SET cloud_sync_enabled=0 WHERE owner_kind IN ('anonymous','quarantined')");
+      }
       db.prepare(`INSERT OR IGNORE INTO agent_ownership
-        SELECT id,CASE WHEN id='main' THEN 'default' ELSE ? END,NULL,NULL,1,created_at,updated_at,NULL FROM agents`)
+        (agent_id,owner_kind,owner_user_id,owner_scope_key,version,created_at,updated_at,deleted_at,cloud_sync_enabled)
+        SELECT id,CASE WHEN id='main' THEN 'default' ELSE ? END,NULL,NULL,1,created_at,updated_at,NULL,
+          CASE WHEN id='main' THEN 1 ELSE 0 END FROM agents`)
         .run(migrated ? AgentOwnerKind.Quarantined : AgentOwnerKind.Anonymous);
       // Availability facts must observe Agent summary edits even when no Agent directory is published.
       db.exec(`CREATE TRIGGER IF NOT EXISTS agent_ownership_control_revision AFTER UPDATE OF version ON agent_ownership
@@ -109,7 +119,7 @@ export class AgentOwnerStore {
           INSERT INTO remote_control_revisions(session_id,revision) SELECT id,1 FROM cowork_sessions WHERE agent_id=NEW.agent_id
           ON CONFLICT(session_id) DO UPDATE SET revision=revision+1;
         END;`);
-      db.exec(`UPDATE agent_ownership SET owner_kind='quarantined'
+      db.exec(`UPDATE agent_ownership SET owner_kind='quarantined',cloud_sync_enabled=0
         WHERE (owner_kind='owned' AND (owner_user_id IS NULL OR TRIM(owner_user_id)='' OR owner_scope_key IS NULL OR TRIM(owner_scope_key)=''))
           OR (owner_kind!='owned' AND (owner_user_id IS NOT NULL OR owner_scope_key IS NOT NULL))
           OR owner_kind NOT IN ('default','owned','anonymous','quarantined')
@@ -118,8 +128,11 @@ export class AgentOwnerStore {
         CREATE TRIGGER IF NOT EXISTS agent_identity_no_reuse BEFORE INSERT ON agents
         WHEN NEW.id!='main' AND EXISTS(SELECT 1 FROM agent_ownership WHERE agent_id=NEW.id)
         BEGIN SELECT RAISE(ABORT,'Agent identity cannot be reused'); END;
-        CREATE TRIGGER IF NOT EXISTS agent_ownership_insert AFTER INSERT ON agents BEGIN
-          INSERT OR IGNORE INTO agent_ownership VALUES(NEW.id,CASE WHEN NEW.id='main' THEN 'default' ELSE 'quarantined' END,NULL,NULL,1,NEW.created_at,NEW.updated_at,NULL);
+        DROP TRIGGER IF EXISTS agent_ownership_insert;
+        CREATE TRIGGER agent_ownership_insert AFTER INSERT ON agents BEGIN
+          INSERT OR IGNORE INTO agent_ownership
+            (agent_id,owner_kind,owner_user_id,owner_scope_key,version,created_at,updated_at,deleted_at,cloud_sync_enabled)
+            VALUES(NEW.id,CASE WHEN NEW.id='main' THEN 'default' ELSE 'quarantined' END,NULL,NULL,1,NEW.created_at,NEW.updated_at,NULL,CASE WHEN NEW.id='main' THEN 1 ELSE 0 END);
           INSERT OR IGNORE INTO agent_ownership_dirty VALUES(NEW.id);
         END;
         CREATE TRIGGER IF NOT EXISTS agent_owned_update_guard BEFORE UPDATE ON agents
@@ -155,11 +168,16 @@ export class AgentOwnerStore {
     const row = this.db.prepare('SELECT * FROM agent_ownership WHERE agent_id=?').get(agentId) as {
       agent_id: string; owner_kind: AgentOwnerKind; owner_user_id: string | null; owner_scope_key: string | null;
       version: number; created_at: number; updated_at: number; deleted_at: number | null;
+      cloud_sync_enabled?: number;
     } | undefined;
     if (!row) return null;
+    const owner = row.owner_kind === AgentOwnerKind.Owned && row.owner_user_id && row.owner_scope_key
+      ? { userId: row.owner_user_id, scopeKey: row.owner_scope_key } : null;
+    const cloudSyncEnabled = row.owner_kind === AgentOwnerKind.Default
+      ? true
+      : row.owner_kind === AgentOwnerKind.Owned && owner !== null && row.cloud_sync_enabled !== 0;
     return { agentId: row.agent_id, ownerKind: row.owner_kind,
-      owner: row.owner_kind === AgentOwnerKind.Owned && row.owner_user_id && row.owner_scope_key
-        ? { userId: row.owner_user_id, scopeKey: row.owner_scope_key } : null,
+      owner, cloudSyncEnabled,
       version: String(row.version), createdAt: row.created_at, updatedAt: row.updated_at, deletedAt: row.deleted_at };
   }
 
@@ -176,7 +194,20 @@ export class AgentOwnerStore {
   }
 
   canPublish(agentId: string, actor: RemoteOwner | null): boolean {
-    return actor !== null && this.canView(agentId, actor) && this.get(agentId)?.ownerKind !== AgentOwnerKind.Anonymous;
+    const record = this.get(agentId);
+    return actor !== null && this.canView(agentId, actor)
+      && Boolean(record && record.ownerKind !== AgentOwnerKind.Anonymous && record.cloudSyncEnabled);
+  }
+
+  isLocalOnlyOwned(agentId: string, actor: RemoteOwner | null): boolean {
+    if (!actor || agentId === AgentId.Main) return false;
+    const record = this.get(agentId);
+    return Boolean(
+      record && record.deletedAt === null
+      && record.ownerKind === AgentOwnerKind.Owned
+      && sameAgentOwner(record.owner, actor)
+      && !record.cloudSyncEnabled,
+    );
   }
 
   assertAccess(agentId: string, actor: RemoteOwner | null): AgentOwnershipRecord {
@@ -184,15 +215,24 @@ export class AgentOwnerStore {
     return this.get(agentId)!;
   }
 
-  assignNew(agentId: string, actor: RemoteOwner | null): void {
+  assignNew(agentId: string, actor: RemoteOwner | null, options: { syncEnabled?: boolean } = {}): void {
     if (this.depth === 0 || agentId === AgentId.Main) throw new AgentAccessError(AgentAccessErrorCode.IdentityReused);
     const record = this.get(agentId);
     if (!record || record.deletedAt !== null || record.ownerKind !== AgentOwnerKind.Quarantined) {
       throw new AgentAccessError(AgentAccessErrorCode.IdentityReused);
     }
-    this.publicationOrigins.capture(RemotePublicationKind.Agent, agentId, actor);
-    this.db.prepare('UPDATE agent_ownership SET owner_kind=?,owner_user_id=?,owner_scope_key=? WHERE agent_id=?')
-      .run(actor ? AgentOwnerKind.Owned : AgentOwnerKind.Anonymous, actor?.userId ?? null, actor?.scopeKey ?? null, agentId);
+    const syncEnabled = Boolean(actor && (options.syncEnabled ?? true));
+    if (syncEnabled) {
+      this.publicationOrigins.capture(RemotePublicationKind.Agent, agentId, actor);
+    }
+    this.db.prepare('UPDATE agent_ownership SET owner_kind=?,owner_user_id=?,owner_scope_key=?,cloud_sync_enabled=? WHERE agent_id=?')
+      .run(
+        actor ? AgentOwnerKind.Owned : AgentOwnerKind.Anonymous,
+        actor?.userId ?? null,
+        actor?.scopeKey ?? null,
+        syncEnabled ? 1 : 0,
+        agentId,
+      );
   }
 
   /** Historical association is intentionally separate from the creation-only assignNew. */
@@ -203,9 +243,24 @@ export class AgentOwnerStore {
       throw new AgentAccessError(AgentAccessErrorCode.IdentityReused);
     }
     this.publicationOrigins.associate(RemotePublicationKind.Agent, agentId, actor);
-    this.db.prepare(`UPDATE agent_ownership SET owner_kind=?,owner_user_id=?,owner_scope_key=?,
+    this.db.prepare(`UPDATE agent_ownership SET owner_kind=?,owner_user_id=?,owner_scope_key=?,cloud_sync_enabled=1,
       version=version+1,updated_at=? WHERE agent_id=?`)
       .run(AgentOwnerKind.Owned, actor.userId, actor.scopeKey, associatedAt, agentId);
+    this.db.prepare('INSERT OR IGNORE INTO agent_ownership_dirty VALUES (?)').run(agentId);
+    this.db.prepare(`INSERT INTO remote_session_revisions(session_id,revision,dirty_at) SELECT id,1,? FROM cowork_sessions WHERE agent_id=?
+      ON CONFLICT(session_id) DO UPDATE SET revision=revision+1`).run(Date.now(), agentId);
+    return this.get(agentId)!.version;
+  }
+
+  /** Opt an already-owned local-only Agent into cloud sync without changing its account owner. */
+  enableCloudSyncForOwned(agentId: string, actor: RemoteOwner, enabledAt: number): string {
+    if (this.depth === 0 || !this.db.inTransaction || !this.isLocalOnlyOwned(agentId, actor)) {
+      throw new AgentAccessError(AgentAccessErrorCode.IdentityReused);
+    }
+    this.publicationOrigins.associate(RemotePublicationKind.Agent, agentId, actor, true);
+    this.db.prepare(`UPDATE agent_ownership SET cloud_sync_enabled=1,
+      version=version+1,updated_at=? WHERE agent_id=?`)
+      .run(enabledAt, agentId);
     this.db.prepare('INSERT OR IGNORE INTO agent_ownership_dirty VALUES (?)').run(agentId);
     this.db.prepare(`INSERT INTO remote_session_revisions(session_id,revision,dirty_at) SELECT id,1,? FROM cowork_sessions WHERE agent_id=?
       ON CONFLICT(session_id) DO UPDATE SET revision=revision+1`).run(Date.now(), agentId);

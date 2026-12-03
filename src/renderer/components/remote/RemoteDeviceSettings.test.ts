@@ -2,18 +2,15 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { OwnershipTargetKind } from '../../../shared/ownership/constants';
 import { type RemoteConnectionsSnapshot, RemoteDeviceAdmissionState, RemoteDeviceConnectionState } from '../../../shared/remote/connections';
-import { RemoteConnectionReason, RemoteConnectionStatus, RemoteInitializationFailure, type RemoteSettingsState, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus, RemoteSyncTaskIssueSource, RemoteSyncTaskIssueStatus } from '../../../shared/remote/constants';
+import { RemoteConnectionReason, RemoteConnectionStatus, RemoteInitializationFailure, type RemoteSettingsState, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus, RemoteSyncTaskIssueStatus } from '../../../shared/remote/constants';
 import { i18nService } from '../../services/i18n';
+import ComposeIcon from '../icons/ComposeIcon';
 import RemoteDeviceSettings from './RemoteDeviceSettings';
 
 const harness = vi.hoisted(() => ({
   snapshot: { state: null as RemoteSettingsState | null, busy: false, error: null as string | null },
-  summarySnapshot: { summary: null as { unassociatedSessionCount: number } | null, loading: false },
   submit: vi.fn(async () => true),
-  openTask: vi.fn(async () => undefined),
-  openBatch: vi.fn(async () => undefined),
   requestEnableCloudSync: vi.fn(async () => true),
   refresh: vi.fn(async () => undefined),
   management: { accountEpoch: null as string | null, data: null as RemoteConnectionsSnapshot | null, loading: false, error: null as string | null, operations: {} },
@@ -29,13 +26,8 @@ vi.mock('../../services/remoteSettings', () => ({ remoteSettingsService: {
 vi.mock('../../services/remoteDeviceConnections', () => ({ remoteDeviceConnectionsService: {
   getSnapshot: () => harness.management, subscribe: () => () => undefined, refresh: harness.refresh, resume: harness.resume,
 } }));
-vi.mock('../../services/ownership', () => ({ ownershipService: { open: harness.openTask } }));
 vi.mock('../../services/ownershipBatch', () => ({
-  LegacyBatchModalMode: { EnableCloudSync: 'enable_cloud_sync', AutoPrompt: 'auto_prompt', Manual: 'manual' },
   ownershipBatchService: {
-    getSummarySnapshot: () => harness.summarySnapshot,
-    subscribeSummary: () => () => undefined,
-    openBatch: harness.openBatch,
     requestEnableCloudSync: harness.requestEnableCloudSync,
   },
 }));
@@ -61,9 +53,7 @@ const render = (loginAllowed = true) => {
   harness.buttons.length = 0;
   const html = renderToStaticMarkup(React.createElement(RemoteDeviceSettings, { onLogin, loginAllowed }));
   const button = (key: string) => harness.buttons.find(props => props['aria-label'] === i18nService.t(key) || props.children === i18nService.t(key));
-  const taskButton = (title: string) => harness.buttons.find(props => React.Children.toArray(props.children)
-    .some(child => React.isValidElement<{ children?: React.ReactNode }>(child) && child.props.children === title));
-  return { html, onLogin, button, taskButton };
+  return { html, onLogin, button };
 };
 const click = (button: React.ButtonHTMLAttributes<HTMLButtonElement> | undefined) => {
   expect(button).toBeDefined();
@@ -72,9 +62,8 @@ const click = (button: React.ButtonHTMLAttributes<HTMLButtonElement> | undefined
 
 beforeEach(() => {
   harness.snapshot = { state: connected, busy: false, error: null };
-  harness.summarySnapshot = { summary: null, loading: false };
-  harness.submit.mockClear(); harness.refresh.mockClear(); harness.resume.mockClear(); harness.openTask.mockClear();
-  harness.openBatch.mockClear(); harness.requestEnableCloudSync.mockClear();
+  harness.submit.mockClear(); harness.refresh.mockClear(); harness.resume.mockClear();
+  harness.requestEnableCloudSync.mockClear();
   harness.management = { accountEpoch: null, data: null, loading: false, error: null, operations: {} };
   const logError = console.error;
   vi.spyOn(console, 'error').mockImplementation((message: unknown, ...args: unknown[]) => {
@@ -107,47 +96,30 @@ describe('current remote device settings', () => {
     expect(harness.submit).toHaveBeenCalledTimes(1);
   });
 
-  test('shows deletion recovery separately from a real control failure and opens logs without opening a deleted task', () => {
-    const openFolder = vi.fn(async () => undefined);
-    vi.stubGlobal('window', { electron: { log: { openFolder } } });
-    harness.snapshot.state = { ...connected, syncHealth: { status: RemoteSyncHealthStatus.Degraded, pendingDeletions: 1,
-      lanes: { control: RemoteSyncLaneStatus.Backoff }, pendingSessions: 0, oldestPendingAt: null,
-      lastSuccessfulSyncAt: null, observedAt: '2026-10-27T00:00:00Z' } };
-    const { html, button } = render();
+  test('does not duplicate data sync controls, redirect hints, or issue lists', () => {
+    harness.snapshot.state = {
+      ...connected,
+      sessionSyncStatus: RemoteSyncStatus.Error,
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Degraded,
+        reason: RemoteSyncHealthReason.Projection,
+        pendingSessions: 4,
+        failedSessions: 2,
+        pendingDeletions: 1,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-10-27T00:00:00Z',
+        taskIssues: [{ localSessionId: 'task-1', title: 'Affected task', status: RemoteSyncTaskIssueStatus.Retrying, retryable: true }],
+      },
+    };
+    const { html } = render();
     expect(html).toContain(i18nService.t('remoteOnline'));
-    expect(html).toContain(i18nService.t('remoteDeletedTasksSyncPending'));
-    expect(html).toContain(i18nService.t('remoteControlSyncFailed'));
-    expect(button('retry')).toBeDefined();
-    click(button('remoteOpenDiagnostics'));
-    expect(openFolder).toHaveBeenCalledOnce();
-    expect(harness.openTask).not.toHaveBeenCalled();
-    expect(harness.submit).not.toHaveBeenCalled();
-    expect(html).not.toContain(i18nService.t('remoteUnnamedTask'));
-  });
-
-  test('a pending deletion does not invent a task or a successful recovery action', () => {
-    harness.snapshot.state = { ...connected, syncHealth: { status: RemoteSyncHealthStatus.Idle, pendingDeletions: 1,
-      pendingSessions: 0, oldestPendingAt: null, lastSuccessfulSyncAt: null, observedAt: '2026-10-27T00:00:00Z' } };
-    const { html, button } = render();
-    expect(html).toContain(i18nService.t('remoteDeletedTasksSyncPending'));
-    expect(html).not.toContain(i18nService.t('remoteControlSyncFailed'));
     expect(html).not.toContain('<details');
-    expect(button('retry')).toBeUndefined();
-    harness.snapshot.state = { ...harness.snapshot.state, syncHealth: { ...harness.snapshot.state.syncHealth!, pendingDeletions: 0 } };
-    expect(render().button('remoteOpenDiagnostics')).toBeUndefined();
-  });
-
-  test('a diagnostic button captured before a route change cannot act for the new context', () => {
-    const openFolder = vi.fn(async () => undefined);
-    vi.stubGlobal('window', { electron: { log: { openFolder } } });
-    harness.snapshot.state = { ...connected, syncHealth: { status: RemoteSyncHealthStatus.Idle, pendingDeletions: 1,
-      pendingSessions: 0, oldestPendingAt: null, lastSuccessfulSyncAt: null, observedAt: '2026-10-27T00:00:00Z' } };
-    const oldButton = render().button('remoteOpenDiagnostics');
-    harness.snapshot.state = { ...harness.snapshot.state, accountEpoch: 'epoch-b' };
-    click(oldButton);
-    expect(openFolder).not.toHaveBeenCalled();
-    harness.snapshot.state = { ...harness.snapshot.state, owner: null };
-    expect(render().html).not.toContain(i18nService.t('remoteDeletedTasksSyncPending'));
+    expect(html).not.toContain('Affected task');
+    expect(html).not.toContain(i18nService.t('remoteTaskContentIncomplete'));
+    expect(html).not.toContain(i18nService.t('remoteDeletedTasksSyncPending'));
+    expect(html).not.toContain(i18nService.t('cloudSyncOneClickSync'));
+    expect(html).not.toContain(i18nService.t('dataPrivacyTab'));
   });
 
   test('shows the current device, public QR banner and identity without duplicating preference switches', () => {
@@ -161,7 +133,11 @@ describe('current remote device settings', () => {
     expect(html).toContain('https://lobsterai.youdao.com/');
     expect(html).not.toContain(i18nService.t('remoteAllowConnection'));
     expect(html).not.toContain('<h2');
-    expect(button('remoteRenameDevice')?.disabled).toBe(false);
+    const renameButton = button('remoteRenameDevice');
+    expect(renameButton?.disabled).toBe(false);
+    expect(renderToStaticMarkup(renameButton?.children as React.ReactElement)).toBe(
+      renderToStaticMarkup(React.createElement(ComposeIcon, { className: 'h-4 w-4' })),
+    );
   });
 
   test.each([
@@ -236,92 +212,6 @@ describe('current remote device settings', () => {
     expect(harness.submit).not.toHaveBeenCalled();
   });
 
-  test('partial task errors stay separate from connection status and open task details', () => {
-    harness.snapshot.state = { ...connected, sessionSyncStatus: RemoteSyncStatus.Error,
-      syncHealth: { status: RemoteSyncHealthStatus.Degraded, reason: RemoteSyncHealthReason.Projection,
-        pendingSessions: 2, failedSessions: 2, isolatedSessions: 1, retryingSessions: 1,
-        oldestPendingAt: null, lastSuccessfulSyncAt: null, observedAt: '2026-09-23T00:00:00Z',
-        taskIssues: [{ localSessionId: 'task-1', title: 'Affected task', status: RemoteSyncTaskIssueStatus.Retrying, retryable: true }] } };
-    const { html, button, taskButton } = render();
-    expect(html).toContain(`${i18nService.t('remoteOnline')}</span> · ${i18nService.t('remoteCurrentDevice')}`);
-    expect(html).toContain(i18nService.t('remoteTaskContentIncomplete'));
-    expect(html).not.toContain(i18nService.t('remoteSyncPaused'));
-    expect(html).not.toContain(i18nService.t('remoteSessionSyncFailed'));
-    expect(html).toContain('Affected task');
-    expect(html).toContain('<details');
-    expect(html).not.toContain('<details open');
-    expect(button('retry')).toBeUndefined();
-    expect(button('remoteRetryTask')).toBeUndefined();
-    click(taskButton('Affected task'));
-    expect(harness.openTask).toHaveBeenCalledExactlyOnceWith({ kind: OwnershipTargetKind.Task, id: 'task-1' });
-    expect(harness.submit).not.toHaveBeenCalled();
-  });
-
-  test('object faults expose the affected session without promising automatic repair or pausing the whole connection', () => {
-    harness.snapshot.state = { ...connected, sessionSyncStatus: RemoteSyncStatus.Error,
-      syncHealth: { status: RemoteSyncHealthStatus.Degraded, reason: RemoteSyncHealthReason.Projection,
-        pendingSessions: 1, failedSessions: 1, isolatedSessions: 1, retryingSessions: 0,
-        oldestPendingAt: null, lastSuccessfulSyncAt: null, observedAt: '2026-10-27T00:00:00Z',
-        taskIssues: [{ localSessionId: 'live-task', title: 'Affected live session', source: RemoteSyncTaskIssueSource.Live,
-          status: RemoteSyncTaskIssueStatus.Isolated, retryable: true }] } };
-    const { html, button } = render();
-    expect(html).toContain(i18nService.t('remoteOnline'));
-    expect(html).toContain(i18nService.t('remoteTaskContentIncomplete'));
-    expect(html).toContain('Affected live session'); expect(html).toContain(i18nService.t('ownershipContentSyncEntryFailed'));
-    expect(html).not.toContain(i18nService.t('remoteTaskLiveSyncIssue'));
-    expect(html).not.toContain(i18nService.t('remoteSyncPaused')); expect(html).not.toContain(i18nService.t('remoteSessionSyncFailed'));
-    expect(html).not.toContain(i18nService.t('remoteTaskSyncRetrying'));
-    expect(button('remoteRetryTask')).toBeUndefined();
-    click(render().taskButton('Affected live session'));
-    expect(harness.openTask).toHaveBeenCalledExactlyOnceWith({ kind: OwnershipTargetKind.Task, id: 'live-task' });
-    expect(harness.submit).not.toHaveBeenCalled();
-  });
-  test('desktop-only content has a neutral explanation, including alongside a separate pending upload', () => {
-    harness.snapshot.state = { ...connected, sessionSyncStatus: RemoteSyncStatus.Synced,
-      syncHealth: { status: RemoteSyncHealthStatus.Idle, pendingSessions: 0, desktopOnlySessions: 1, failedSessions: 0,
-        oldestPendingAt: null, lastSuccessfulSyncAt: null, observedAt: '2026-10-27T00:00:00Z', taskIssues: [] } };
-    const { html, button } = render();
-    expect(html).toContain(i18nService.t('remoteOnline')); expect(html).toContain(i18nService.t('remoteDesktopOnlyContent'));
-    expect(html).not.toContain('role="alert"'); expect(html).not.toContain(i18nService.t('remoteSyncPaused'));
-    expect(html).not.toContain('<details'); expect(button('retry')).toBeUndefined();
-    harness.snapshot.state = { ...harness.snapshot.state, syncHealth: { ...harness.snapshot.state.syncHealth!, status: RemoteSyncHealthStatus.Syncing, pendingSessions: 1 } };
-    const pending = render().html;
-    expect(pending).not.toContain(i18nService.t('remoteContentSyncing')); expect(pending).toContain(i18nService.t('remoteDesktopOnlyContent'));
-    expect(pending).not.toContain('role="alert"');
-  });
-  test('marks bounded health counts as lower bounds instead of presenting an exact total', () => {
-    harness.snapshot.state = { ...connected, sessionSyncStatus: RemoteSyncStatus.Error,
-      syncHealth: { status: RemoteSyncHealthStatus.Degraded, reason: RemoteSyncHealthReason.Projection,
-        pendingSessions: 64, failedSessions: 64, countsTruncated: true, taskIssuesTruncated: true,
-        oldestPendingAt: null, lastSuccessfulSyncAt: null, observedAt: '2026-09-23T00:00:00Z' } };
-    const { html } = render();
-    expect(html).toContain(i18nService.t('remoteTaskContentIncomplete'));
-    expect(html).toContain(i18nService.t('remoteTaskContentLimited'));
-    expect(html).toContain(i18nService.t('remoteTaskContentDetailsUnavailable'));
-    expect(html).not.toContain('≥64');
-  });
-
-  test('legacy session errors without a task summary show uncertainty without inventing a target or retry', () => {
-    harness.snapshot.state = { ...connected, sessionSyncStatus: RemoteSyncStatus.Error };
-    const { html, button } = render();
-    expect(html).toContain(i18nService.t('remoteTaskContentUnknown'));
-    expect(html).toContain(i18nService.t('remoteTaskContentDetailsUnavailable'));
-    expect(html).not.toContain(i18nService.t('remoteTaskContentIncomplete'));
-    expect(html).not.toContain('role="alert"');
-    expect(button('retry')).toBeUndefined(); expect(button('remoteRetryTask')).toBeUndefined();
-  });
-
-  test('the disclosure shows at most twenty identified tasks and states that the list is incomplete', () => {
-    harness.snapshot.state = { ...connected, syncHealth: { status: RemoteSyncHealthStatus.Degraded, failedSessions: 25,
-      pendingSessions: 25, oldestPendingAt: null, lastSuccessfulSyncAt: null, observedAt: '2026-10-27T00:00:00Z',
-      taskIssues: Array.from({ length: 25 }, (_, index) => ({ localSessionId: `task-${index}`, title: `Affected-${index}`,
-        status: RemoteSyncTaskIssueStatus.Isolated, retryable: false })) } };
-    const { html, taskButton } = render();
-    expect(taskButton('Affected-19')).toBeDefined(); expect(taskButton('Affected-20')).toBeUndefined();
-    expect(html).toContain(i18nService.t('remoteTaskContentLimited'));
-    expect(html).not.toContain(i18nService.t('remoteRetryTask'));
-  });
-
   test('explains deferred history admission while preserving online status and a reconnect action', () => {
     harness.snapshot.state = { ...connected, sessionSyncStatus: RemoteSyncStatus.Error,
       syncHealth: { status: RemoteSyncHealthStatus.Paused, admissionDeferred: true, failedSessions: 2,
@@ -338,31 +228,6 @@ describe('current remote device settings', () => {
     const recovered = render();
     expect(recovered.html).not.toContain(i18nService.t('remoteHistoryAdmissionDeferred'));
     expect(recovered.button('remoteReconnect')).toBeUndefined();
-  });
-
-  test('safety-blocked tasks expose their status without offering a bypass', () => {
-    harness.snapshot.state = { ...connected, syncHealth: { status: RemoteSyncHealthStatus.Degraded, failedSessions: 1,
-      pendingSessions: 1, oldestPendingAt: null, lastSuccessfulSyncAt: null, observedAt: '2026-09-23T00:00:00Z',
-      taskIssues: [{ localSessionId: 'task-1', title: 'Protected task', status: RemoteSyncTaskIssueStatus.Isolated, retryable: false }] } };
-    const { html, button } = render();
-    expect(html).toContain(i18nService.t('remoteTaskSyncIsolated'));
-    expect(button('remoteRetryTask')).toBeUndefined();
-    click(render().taskButton('Protected task'));
-    expect(harness.openTask).toHaveBeenCalledExactlyOnceWith({ kind: OwnershipTargetKind.Task, id: 'task-1' });
-    expect(harness.submit).not.toHaveBeenCalled();
-    harness.snapshot.state = { ...harness.snapshot.state, owner: null };
-    expect(render().html).not.toContain('Protected task');
-  });
-
-  test('a task details button captured before an account change cannot open a stale target', () => {
-    harness.snapshot.state = { ...connected, syncHealth: { status: RemoteSyncHealthStatus.Degraded, failedSessions: 1,
-      pendingSessions: 1, oldestPendingAt: null, lastSuccessfulSyncAt: null, observedAt: '2026-09-23T00:00:00Z',
-      taskIssues: [{ localSessionId: 'task-1', status: RemoteSyncTaskIssueStatus.Retrying, retryable: true }] } };
-    const retry = render().taskButton(i18nService.t('remoteUnnamedTask'));
-    harness.snapshot.state = { ...connected, accountEpoch: 'epoch-b', owner: { userId: 'user-b', scopeKey: 'personal' } };
-    click(retry);
-    expect(harness.openTask).not.toHaveBeenCalled();
-    expect(harness.submit).not.toHaveBeenCalled();
   });
 
   test('signed-out state hides the old alias and offers login without configuring the device', () => {

@@ -179,6 +179,10 @@
     },
     "extraResources": [
       {
+        "from": "scripts/support/remote-identity/after-profile-removal.sh",
+        "to": "support/after-profile-removal.sh"
+      },
+      {
         "from": "SKILLs",
         "to": "SKILLs",
         "filter": [
@@ -239,6 +243,10 @@
     "requestedExecutionLevel": "asInvoker",
     "electronLanguages": ["en-US", "zh-CN", "zh-TW"],
     "extraResources": [
+      {
+        "from": "resources/connector-cli/windows-hide.cjs",
+        "to": "connector-cli/windows-hide.cjs"
+      },
       {
         "from": "SKILLs",
         "to": "SKILLs",

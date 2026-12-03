@@ -73,6 +73,8 @@ export class RemoteProjectionCoordinator {
     const work = this.store.nextProjectionWork();
     if (!work) return;
     const id = work.sessionId;
+    const stream = this.store.sync(id);
+    if (!stream || stream.migration_frozen) return;
     const telemetry = captureRemoteTelemetry({ localSessionId: id, deviceId: work.deviceId, remoteOwnerId: work.owner.userId,
       ownerScopeId: work.owner.scopeKey, operationKind: SyncTelemetry.Kind.Projection, lane: 'history' });
     telemetry.emit(SyncTelemetry.Event.Stage, { stage: SyncTelemetry.Stage.ProjectionQueue, outcome: SyncTelemetry.Outcome.Started });
@@ -109,7 +111,9 @@ export class RemoteProjectionCoordinator {
       // No projected object can cross an owner, environment, capability or source-sequence change.
       // The main process captures the Agent before the worker opens its SQLite snapshot.
       // An avatar change in that window must not be acknowledged using the newer source revision.
-      if (!this.store.projectionWorkCurrent(work) || this.store.sync(id)?.source_seq !== result.sourceSeq
+      const currentStream = this.store.sync(id);
+      if (this.store.initialProjectionHeld(id) || !this.store.projectionWorkCurrent(work) || currentStream?.source_seq !== result.sourceSeq
+        || currentStream.migration_frozen || currentStream.stream_epoch !== stream.stream_epoch || currentStream.sync_protocol_version !== stream.sync_protocol_version
         || stableJson(work.agent) !== stableJson(this.store.currentAgentSummary(id))) {
         telemetry.emit(SyncTelemetry.Event.Stage, { stage: SyncTelemetry.Stage.Projection, outcome: SyncTelemetry.Outcome.Deferred,
           reason: SyncTelemetry.Reason.ContextChanged });
@@ -167,11 +171,12 @@ export class RemoteProjectionCoordinator {
         const current = this.store.db.prepare('SELECT value FROM remote_state WHERE key=?').get(row.key) as { value: string } | undefined;
         if ((current?.value ?? null) === row.previous) this.store.db.prepare('INSERT OR REPLACE INTO remote_state VALUES (?,?)').run(row.key, row.value);
       }
-      this.store.db.transaction(() => {
+      const publishedEpoch = this.store.db.transaction(() => {
         const stage = target!.prepare('SELECT needs_snapshot FROM remote_sync WHERE local_id=?').get(id) as { needs_snapshot: number };
         const epochKey = `snapshotEpoch:${id}`;
         const originalEpoch = Number(JSON.parse((target!.prepare('SELECT value FROM projection_original_state WHERE key=?').get(epochKey) as { value: string } | undefined)?.value || '0'));
         const nextEpoch = Number(JSON.parse((target!.prepare('SELECT value FROM remote_state WHERE key=?').get(epochKey) as { value: string } | undefined)?.value || '0'));
+        const sameEpoch = (this.store.get<number>(epochKey) || 0) === originalEpoch;
         if (nextEpoch > originalEpoch) this.store.put(epochKey, (this.store.get<number>(epochKey) || 0) + nextEpoch - originalEpoch);
         if (stage.needs_snapshot) this.store.db.prepare('UPDATE remote_sync SET needs_snapshot=1 WHERE local_id=?').run(id);
         const revision = this.store.projectionRevision(id);
@@ -181,7 +186,9 @@ export class RemoteProjectionCoordinator {
         }
         this.store.db.prepare('DELETE FROM remote_projection_publications WHERE session_id=?').run(id);
         this.store.finishProjection(work, result.revision);
+        return sameEpoch ? nextEpoch : null;
       })();
+      if (publishedEpoch !== null) this.store.rememberInitialProjection(work, result.revision, result.targetSourceSeq, publishedEpoch);
       telemetry.emit(SyncTelemetry.Event.Stage, { stage: SyncTelemetry.Stage.ProjectionPublish,
         outcome: SyncTelemetry.Outcome.Completed, sourceSeq: String(result.targetSourceSeq), objectRevision: String(result.revision),
         durationMs: Math.max(0, performance.now() - monotonicStart), persistOutcome: 'success' });

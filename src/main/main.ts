@@ -165,6 +165,7 @@ import { CompanionAnalyticsSource } from '../shared/desktopCompanion/analytics';
 import { getCompanionTaskPreview } from '../shared/desktopCompanion/results';
 import { DialogIpc } from '../shared/dialog/constants';
 import {
+  DSH_CHANNELS_READY_EVENT,
   DSH_ECOSYSTEM_PARTITION,
   DSH_POPO_PAIRING_EVENT,
   DSH_PROFILE_DIR_NAME,
@@ -255,7 +256,7 @@ import {
   selectableContextWindows,
   userContextWindowSelection,
 } from '../shared/providers/modelContextWindow';
-import { RemoteCommandKind, RemoteInitializationFailure, RemoteIpc, type RemoteOwner, type RemoteSettingsState, RemoteSyncStatus } from '../shared/remote/constants';
+import { CloudSyncDefaultPolicy, RemoteCommandKind, RemoteInitializationFailure, RemoteIpc, type RemoteOwner, type RemoteSettingsState, RemoteSyncStatus } from '../shared/remote/constants';
 import {
   ShareDeploymentCandidateSource,
   type ShareDeploymentCreateNodeInput,
@@ -473,6 +474,7 @@ import {
   appendClientBannerVersion,
   fetchClientBanner,
 } from './libs/clientBannerRequest';
+import { resolveAndPersistCloudSyncDefaultPolicy } from './libs/cloudSyncDefaultPolicy';
 import {
   getCopilotLoopbackPort,
   startCopilotLoopbackProxy,
@@ -2351,6 +2353,7 @@ let libraryIndexService: LibraryIndexService | null = null;
 let prepareRemoteFileRun: ((sessionId: string, cwd: string) => Promise<void>) | null = null;
 let unsubscribeLibrarySessionChanges: (() => void) | null = null;
 let resolvedAuthAccessPolicy: AuthAccessPolicy = AuthAccessPolicy.LoginRequired;
+let resolvedCloudSyncDefaultPolicy: CloudSyncDefaultPolicy = CloudSyncDefaultPolicy.LegacyDefaultOff;
 let lastAuthGateSessionChangeReason: AuthSessionChangeReason | null = null;
 let authGateLifecycle: AuthGateLifecycleCoordinator | null = null;
 
@@ -3171,6 +3174,15 @@ const resolveCoworkAgentEngine = (): CoworkAgentEngine => {
 };
 
 const remoteAccountTransition = new RemoteAccountTransition();
+function readConfiguredDshImInstances() {
+  const imConfig = getIMGatewayManager().getConfig() as unknown as Record<string, unknown>;
+  return buildDshImChannelInstances({
+    imConfig,
+    userDataDir: app.getPath('userData'),
+    getDefaultCwd: agentId => resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
+  }).filter(instance => canUseAutomationSource(getCoworkStore(), imAutomationSourceId(instance.platform, instance.instanceId)));
+}
+
 let remoteCredentialsAllowed = true;
 const hasActiveGatewayWorkloads = (): boolean => {
   if (dshBootstrap?.runtimeAdapter.isSessionActive && coworkEngineRouter) {
@@ -3451,12 +3463,7 @@ const syncOpenClawConfig = async (options: {
 
     let imInstances: ReturnType<typeof buildDshImChannelInstances> | undefined;
     try {
-      const imConfig = getIMGatewayManager().getConfig() as unknown as Record<string, unknown>;
-      imInstances = buildDshImChannelInstances({
-        imConfig,
-        userDataDir: app.getPath('userData'),
-        getDefaultCwd: agentId => resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
-      }).filter(instance => canUseAutomationSource(getCoworkStore(), imAutomationSourceId(instance.platform, instance.instanceId)));
+      imInstances = readConfiguredDshImInstances();
     } catch {
       // IM manager not initialized yet; skipped until ready.
     }
@@ -4140,6 +4147,9 @@ const getIMGatewayManager = () => {
     getDshBootstrap().hostManager.setChannelEventHandler(async (payload) => {
       if (isAuthGateBlocked()) {
         return { ok: false, blocked: true };
+      }
+      if (payload?.type === DSH_CHANNELS_READY_EVENT && remoteCredentialsAllowed) {
+        return { instances: readConfiguredDshImInstances() };
       }
       if (payload?.type === DSH_POPO_PAIRING_EVENT) {
         const { instanceId, senderId } = payload;
@@ -6063,6 +6073,29 @@ if (!gotTheLock) {
   let accountRuntimeReady = true;
   const mobileAccountFence = new MobileRemoteAccountFence(remoteAccountTransition);
   let disposeRemoteSecurity: (() => void) | undefined;
+  const isCloudSyncEnabledForOwner = (owner: RemoteOwner | null): boolean => {
+    if (!owner) return false;
+    try {
+      if (remoteBridge) {
+        const bridgeState = remoteBridge.state();
+        if (sameOwner(owner, bridgeState.owner)) {
+          return Boolean(bridgeState.cloudSyncEnabled ?? bridgeState.enabled);
+        }
+      }
+    } catch { /* Fall back to persisted startup preference. */ }
+    const route = getServerApiBaseUrl();
+    if (unsavedRemoteDisableKey === JSON.stringify([owner, route])) return false;
+    try {
+      if (readRemoteDisableIntent(getCoworkStore().remote, owner, route)) return false;
+      return readCloudSyncStartupPreference(getCoworkStore().remote, owner, route, {
+        authAccessPolicy: resolvedAuthAccessPolicy,
+        cloudSyncDefaultPolicy: resolvedCloudSyncDefaultPolicy,
+        defaultRemoteControlEnabled: false,
+      }).cloudSyncEnabled;
+    } catch {
+      return false;
+    }
+  };
   const refreshRemoteIntent = (): boolean => {
     const owner = getCurrentRemoteOwner();
     remoteInitializationIntent = { key: remoteIntentKey(), enabled: false, remoteControlEnabled: false, revoke: false };
@@ -6072,6 +6105,7 @@ if (!gotTheLock) {
       if (!remoteInitializationIntent.revoke) {
         const pref = readCloudSyncStartupPreference(getCoworkStore().remote, owner, getServerApiBaseUrl(), {
           authAccessPolicy: resolvedAuthAccessPolicy,
+          cloudSyncDefaultPolicy: resolvedCloudSyncDefaultPolicy,
           defaultRemoteControlEnabled: false,
         });
         remoteInitializationIntent.enabled = pref.cloudSyncEnabled;
@@ -6097,6 +6131,7 @@ if (!gotTheLock) {
       disposeSecurity: close => { disposeRemoteSecurity = close; },
       supportsCommand: type => accountRuntimeReady && remoteCredentialsAllowed && getDshBootstrap().isReadyForTurns() && supportsMobileCommand(type),
       getAuthAccessPolicy: () => resolvedAuthAccessPolicy,
+      getCloudSyncDefaultPolicy: () => resolvedCloudSyncDefaultPolicy,
       changed: () => remoteSettingsController?.notify(),
     }));
   };
@@ -6166,10 +6201,11 @@ if (!gotTheLock) {
       disableRemoteBeforeInitialization(getCoworkStore().remote, owner, getServerApiBaseUrl());
       unsavedRemoteDisableKey = null;
       if (refreshRemoteIntent()) startRemoteForCurrentAccount();
-    }, controller: () => remoteSettingsController, bridge: initializeRemoteBridge, retryAccount: () => mobileAccountFence.retry() });
+    }, controller: () => remoteSettingsController, bridge: initializeRemoteBridge, hasBridge: () => Boolean(remoteBridge), retryAccount: () => mobileAccountFence.retry() });
   const initializeSessionExecutionCore = (): void => {
     // Store-backed services and listeners must wait for initApp's database initialization.
     getCoworkStore().remoteCreationOwner = getCurrentRemoteOwner;
+    getCoworkStore().remoteCloudSyncEnabled = isCloudSyncEnabledForOwner;
     getSessionDeletionService();
     const notifySessionConfigurationChanged = (sessionId: string): void => {
       if (!getCoworkStore().canReadSession(sessionId, getCurrentRemoteOwner())) return;
@@ -10836,7 +10872,7 @@ if (!gotTheLock) {
     const owner = getCurrentRemoteOwner();
     const runId = getCoworkStore().remote.run(sessionId)?.runId;
     const epoch = `${ownershipAccountEpoch}:${authAccountGeneration}`;
-    if (!owner || !runId || !sameOwner(getCoworkStore().remote.owner(sessionId), owner)) return;
+    if (!owner || !runId || !sameOwner(getCoworkStore().remote.owner(sessionId), owner) || !getCoworkStore().remote.sync(sessionId)) return;
     const current = (): boolean => {
       try {
         getCoworkStore().remote.assertNoDeletionEffect(sessionId);
@@ -15987,7 +16023,8 @@ if (!gotTheLock) {
     };
     const showFallbackTimer = setTimeout(() => {
       if (isQuitting || !mainWindow || mainWindow.isDestroyed()) return;
-      if (mainWindow.isVisible() || hasCompletedInitialReady) return;
+      // Development navigation has bounded recovery and a local error page.
+      if (isDev || mainWindow.isVisible() || hasCompletedInitialReady) return;
       if (isAutoLaunched()) return;
       console.warn(
         `[Main] window not ready after ${SHOW_FALLBACK_DELAY_MS}ms, showing it before first paint`,
@@ -16512,10 +16549,16 @@ if (!gotTheLock) {
     // Resolve and persist the durable installation auth access policy BEFORE
     // startup writes keyfrom_attribution, enterprise_config, or auto-launch
     // keys, so fresh installs are accurately classified as login_required.
-    resolvedAuthAccessPolicy = resolveAndPersistAuthAccessPolicy(
+    const authAccessPolicyResult = resolveAndPersistAuthAccessPolicy(
       store.getDatabase(),
       store,
       { userDataDir: app.getPath('userData') },
+    );
+    resolvedAuthAccessPolicy = authAccessPolicyResult.policy;
+    resolvedCloudSyncDefaultPolicy = resolveAndPersistCloudSyncDefaultPolicy(
+      store.getDatabase(),
+      store,
+      { userDataDir: app.getPath('userData'), authAccessPolicyResult },
     ).policy;
     initializeSessionExecutionCore();
     initializeRemoteControl();

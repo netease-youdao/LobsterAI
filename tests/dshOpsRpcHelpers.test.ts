@@ -11,10 +11,10 @@ const MODEL_BRIDGE_HELPERS_URL = pathToFileURL(
 
 type OpsRpcHelpers = {
   VALID_PERMISSION_PRESETS: Set<string>;
-  syncImSessionTitle: (
+  syncBoundSessionTitle: (
     titles: { get: () => { title: string; source: { kind: string } } | undefined; rename: (session: object, title: string) => void },
     session: object | undefined,
-    binding?: { channelTitle: string; desktopTitle: string },
+    binding?: { channelTitle?: string; desktopTitle: string },
   ) => void;
   deriveExternalTurnTraceId: (dshSessionId: string, seq: number) => string | undefined;
   extractExternalUserMessageText: (content: unknown) => string;
@@ -56,14 +56,22 @@ async function loadHelpers(): Promise<OpsRpcHelpers> {
   return cachedHelpers;
 }
 
-describe('IM session titles', () => {
+describe('bound session titles', () => {
+  test('pins the desktop title before DSH derives a fallback from the bridged prompt', async () => {
+    const { syncBoundSessionTitle } = await loadHelpers();
+    const rename = vi.fn();
+    const session = {};
+    syncBoundSessionTitle({ get: () => undefined, rename }, session, { desktopTitle: '旧对话为何会报这个错误' });
+    expect(rename).toHaveBeenCalledWith(session, '旧对话为何会报这个错误');
+  });
+
   test('pins new and automatic titles while preserving local and native user renames', async () => {
-    const { syncImSessionTitle } = await loadHelpers();
+    const { syncBoundSessionTitle } = await loadHelpers();
     const session = {};
     const channelTitle = '[飞书] ou_sender';
     const rename = vi.fn();
     const bind = (desktopTitle: string, current?: { title: string; source: { kind: string } }) => {
-      syncImSessionTitle({ get: () => current, rename }, session, { desktopTitle, channelTitle });
+      syncBoundSessionTitle({ get: () => current, rename }, session, { desktopTitle, channelTitle });
     };
     bind(channelTitle);
     bind('你好a', { title: '你好a', source: { kind: 'fallback' } });

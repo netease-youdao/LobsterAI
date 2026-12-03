@@ -125,8 +125,12 @@ export function createDevelopmentMainWindowLoadRecovery(
         return;
       }
       logger.warn(
-        `[Main] development window is still loading after ${slowLoadWarningMs}ms; waiting without reloading`,
+        `[Main] development window is still loading after ${slowLoadWarningMs}ms; allowing one more interval for a cold start`,
       );
+      slowLoadTimer = setTimeout(() => {
+        slowLoadTimer = null;
+        handleAttemptFailure(attempt, { cause: undefined, errorDescription: 'Initial navigation stalled before first paint' });
+      }, slowLoadWarningMs);
     }, slowLoadWarningMs);
   };
 
@@ -166,13 +170,12 @@ export function createDevelopmentMainWindowLoadRecovery(
       return;
     }
 
-    handledFailureAttempt = attempt;
-    clearSlowLoadTimer();
-
     if (failure.errorCode === MainWindowLoadErrorCode.Aborted) {
       logger.debug('[Main] development window navigation was aborted; waiting for the active navigation');
       return;
     }
+    handledFailureAttempt = attempt;
+    clearSlowLoadTimer();
 
     const code = failure.errorCode === undefined ? '' : ` ${failure.errorCode}`;
     const url = failure.validatedUrl ? ` (${failure.validatedUrl})` : '';

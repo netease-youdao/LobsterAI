@@ -57,6 +57,12 @@ describe('library type policy', () => {
     expect(remoteFileLocalLimit('report.md', true)).toBe(5 * 1024 * 1024);
   });
 
+  test.each(['html', 'htm'])('indexes %s as a web artifact with a 5 MiB remote output limit', extension => {
+    expect(getLibraryCategoryForExtension(`.${extension}`)).toBe(LibraryCategory.Web);
+    expect(remoteFileLocalLimit(`output.${extension}`, true)).toBe(5 * 1024 * 1024);
+    expect(remoteFileLocalLimit(`input.${extension}`, false)).toBeNull();
+  });
+
   test.each('svg zip exe bin bmp avif log tsv xls mp3 wav m4a mp4 mov webm'.split(' '))(
     'does not broaden remote output support to %s',
     extension => {

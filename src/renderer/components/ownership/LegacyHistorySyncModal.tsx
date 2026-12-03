@@ -1,16 +1,18 @@
 import {
   BuildingOffice2Icon,
   CheckCircleIcon,
+  ChevronRightIcon,
   CloudArrowUpIcon,
   ExclamationTriangleIcon,
+  MagnifyingGlassIcon,
+  XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { AgentId } from '@shared/agent';
 import {
   OwnershipBatchScope,
   OwnershipBatchStatus,
   OwnershipErrorCode,
 } from '@shared/ownership/constants';
-import React, { useEffect, useRef, useSyncExternalStore } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 import { authService } from '../../services/auth';
 import { i18nService } from '../../services/i18n';
@@ -19,6 +21,13 @@ import {
   ownershipBatchService,
 } from '../../services/ownershipBatch';
 import Modal from '../common/Modal';
+import {
+  filterLegacyBatchGroups,
+  getLegacyGroupSelectionState,
+  LEGACY_BATCH_GROUP_PAGE_SIZE,
+  resolveLegacyGroupLabel,
+  shouldAutoCollapseLegacyGroups,
+} from './legacyBatchFilter';
 
 const t = (key: string) => i18nService.t(key);
 
@@ -48,6 +57,9 @@ const LegacyHistorySyncModal: React.FC = () => {
   const dialog = useRef<HTMLDivElement>(null);
   const focusReturn = useRef<HTMLElement | null>(null);
   const open = panel !== null;
+  const [searchQuery, setSearchQuery] = useState('');
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [visibleTaskLimits, setVisibleTaskLimits] = useState<Record<string, number>>({});
 
   useEffect(() => {
     if (!open) return;
@@ -58,6 +70,29 @@ const LegacyHistorySyncModal: React.FC = () => {
       if (focusReturn.current?.isConnected) focusReturn.current.focus();
     };
   }, [open]);
+
+  const previewPlanId = panel?.preview?.planId ?? '';
+  useEffect(() => {
+    setSearchQuery('');
+    setExpandedGroups({});
+    setVisibleTaskLimits({});
+  }, [open, previewPlanId]);
+
+  const previewGroups = panel?.preview?.groups;
+  const defaultAgentLabel = t('cloudSyncBatchDefaultAgentLabel');
+  const autoCollapseGroups = useMemo(
+    () => shouldAutoCollapseLegacyGroups(previewGroups ?? []),
+    [previewGroups],
+  );
+  const filteredGroups = useMemo(
+    () => filterLegacyBatchGroups(previewGroups ?? [], searchQuery, defaultAgentLabel),
+    [previewGroups, searchQuery, defaultAgentLabel],
+  );
+  const groupById = useMemo(
+    () => new Map((previewGroups ?? []).map(group => [group.agentId, group])),
+    [previewGroups],
+  );
+  const hasSearchQuery = searchQuery.trim().length > 0;
 
   if (!panel) return null;
 
@@ -112,12 +147,27 @@ const LegacyHistorySyncModal: React.FC = () => {
     && (panel.scope === OwnershipBatchScope.AllLegacy || panel.scope === OwnershipBatchScope.Recent30Days);
 
   const selectedSessionSet = new Set(panel.selectedSessionIds);
+  const selectedAgentSet = new Set(panel.selectedAgentIds);
   const selectedCount = panel.customizing
     ? panel.selectedSessionIds.length
     : (preview?.eligibleSessionCount ?? 0);
   const selectedAgentCount = panel.customizing
     ? panel.selectedAgentIds.length
     : (preview?.eligibleAgentCount ?? 0);
+
+  const toggleGroupExpanded = (agentId: string, currentlyExpanded: boolean) => {
+    setExpandedGroups(prev => ({
+      ...prev,
+      [agentId]: !currentlyExpanded,
+    }));
+  };
+
+  const showMoreTasks = (agentId: string) => {
+    setVisibleTaskLimits(prev => ({
+      ...prev,
+      [agentId]: (prev[agentId] ?? LEGACY_BATCH_GROUP_PAGE_SIZE) + LEGACY_BATCH_GROUP_PAGE_SIZE,
+    }));
+  };
 
   const hasCommitTarget = Boolean(
     preview?.eligible
@@ -306,7 +356,7 @@ const LegacyHistorySyncModal: React.FC = () => {
                 <p role="alert" className="rounded-lg bg-surface-raised p-3 text-sm text-foreground">
                   {reason === OwnershipErrorCode.NotAssociable && preview && preview.eligibleSessionCount === 0 && preview.eligibleAgentCount === 0
                     ? t('cloudSyncBatchNoItems')
-                    : t(`ownershipError_${reason}`)}
+                    : t(typeof reason === 'object' ? reason.messageKey : `ownershipError_${reason}`)}
                 </p>
               )}
 
@@ -352,61 +402,137 @@ const LegacyHistorySyncModal: React.FC = () => {
                   </div>
 
                   {panel.customizing && preview.groups && preview.groups.length > 0 && (
-                    <div className="max-h-60 space-y-2.5 overflow-auto rounded-xl border border-border p-3">
-                      {preview.groups.map(group => {
-                        const groupTaskIds = group.tasks.map(task => task.id);
-                        const allChecked = groupTaskIds.length > 0
-                          ? groupTaskIds.every(id => selectedSessionSet.has(id))
-                          : panel.selectedAgentIds.includes(group.agentId);
-                        const groupLabel = group.agentId === AgentId.Main
-                          ? t('cloudSyncBatchDefaultAgentLabel')
-                          : group.agentName;
-                        return (
-                          <div key={group.agentId} className="space-y-1.5">
-                            <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg bg-surface-raised/70 px-2.5 py-1.5 text-xs font-medium text-foreground">
-                              <span className="flex min-w-0 items-center gap-2">
-                                <input
-                                  type="checkbox"
-                                  checked={allChecked}
-                                  onChange={() => ownershipBatchService.toggleAgentGroupSelection(group.agentId)}
-                                  className="h-3.5 w-3.5 shrink-0 rounded border-border accent-primary"
-                                />
-                                <span className="truncate">{groupLabel}</span>
-                                {group.willAssociateAgent && (
-                                  <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[10px] text-primary">
-                                    {t('cloudSyncBatchAgentWillLink')}
-                                  </span>
-                                )}
-                              </span>
-                              <span className="shrink-0 text-secondary">
-                                {formatCount('cloudSyncBatchAgentGroupTasks', { count: group.tasks.length })}
-                              </span>
-                            </label>
-                            {group.tasks.length > 0 && (
-                              <ul className="space-y-1 pl-4">
-                                {group.tasks.map(task => (
-                                  <li key={task.id}>
-                                    <label className="flex cursor-pointer items-center justify-between gap-2 rounded px-1.5 py-1 text-xs hover:bg-surface-raised">
-                                      <span className="flex min-w-0 items-center gap-2">
-                                        <input
-                                          type="checkbox"
-                                          checked={selectedSessionSet.has(task.id)}
-                                          onChange={() => ownershipBatchService.toggleTaskSelection(task.id)}
-                                          className="h-3.5 w-3.5 shrink-0 rounded border-border accent-primary"
+                    <div className="space-y-2.5">
+                      <div className="relative">
+                        <MagnifyingGlassIcon
+                          className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-secondary"
+                          aria-hidden="true"
+                        />
+                        <input
+                          type="text"
+                          value={searchQuery}
+                          onChange={event => setSearchQuery(event.target.value)}
+                          placeholder={t('cloudSyncBatchSearchPlaceholder')}
+                          aria-label={t('cloudSyncBatchSearchPlaceholder')}
+                          className="w-full rounded-lg border border-border bg-surface py-1.5 pl-8 pr-8 text-xs text-foreground placeholder:text-secondary/70 outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
+                        />
+                        {hasSearchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setSearchQuery('')}
+                            aria-label={t('cloudSyncBatchSearchClear')}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-secondary transition-colors hover:bg-surface-raised hover:text-foreground"
+                          >
+                            <XMarkIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="max-h-72 space-y-2 overflow-auto rounded-xl border border-border p-2.5">
+                        {filteredGroups.length === 0 ? (
+                          <p className="py-4 text-center text-xs text-secondary">
+                            {t('cloudSyncBatchSearchNoResults')}
+                          </p>
+                        ) : (
+                          filteredGroups.map(group => {
+                            const fullGroup = groupById.get(group.agentId) ?? group;
+                            const selection = getLegacyGroupSelectionState(
+                              fullGroup,
+                              selectedSessionSet,
+                              selectedAgentSet,
+                            );
+                            const groupLabel = resolveLegacyGroupLabel(group, defaultAgentLabel);
+                            const isExpanded = hasSearchQuery
+                              ? true
+                              : (expandedGroups[group.agentId] ?? !autoCollapseGroups);
+                            const limit = visibleTaskLimits[group.agentId] ?? LEGACY_BATCH_GROUP_PAGE_SIZE;
+                            const visibleTasks = group.tasks.slice(0, limit);
+                            const remainingTasks = Math.max(0, group.tasks.length - visibleTasks.length);
+                            const countText = selection.totalTaskCount > 0
+                              ? formatCount('cloudSyncBatchAgentGroupSelectedTasks', {
+                                selected: selection.selectedTaskCount,
+                                total: selection.totalTaskCount,
+                              })
+                              : formatCount('cloudSyncBatchAgentGroupTasks', { count: 0 });
+                            return (
+                              <div key={group.agentId} className="space-y-1">
+                                <div className="flex items-center justify-between gap-2 rounded-lg bg-surface-raised/70 px-2.5 py-1.5 text-xs font-medium text-foreground">
+                                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                                    <input
+                                      type="checkbox"
+                                      checked={selection.checked}
+                                      ref={el => {
+                                        if (el) el.indeterminate = selection.indeterminate;
+                                      }}
+                                      aria-label={groupLabel}
+                                      onChange={() => ownershipBatchService.toggleAgentGroupSelection(group.agentId)}
+                                      className="h-3.5 w-3.5 shrink-0 cursor-pointer rounded border-border accent-primary"
+                                    />
+                                    <button
+                                      type="button"
+                                      disabled={group.tasks.length === 0}
+                                      aria-expanded={group.tasks.length > 0 ? isExpanded : undefined}
+                                      onClick={() => toggleGroupExpanded(group.agentId, isExpanded)}
+                                      className="flex min-w-0 flex-1 items-center gap-1.5 text-left disabled:cursor-default"
+                                    >
+                                      {group.tasks.length > 0 && (
+                                        <ChevronRightIcon
+                                          className={`h-3.5 w-3.5 shrink-0 text-secondary transition-transform ${
+                                            isExpanded ? 'rotate-90' : ''
+                                          }`}
+                                          aria-hidden="true"
                                         />
-                                        <span className="truncate text-foreground">{task.title}</span>
-                                      </span>
-                                      <span className="shrink-0 text-[11px] text-secondary">
-                                        {formatDate(task.updatedAt)}
-                                      </span>
-                                    </label>
-                                  </li>
-                                ))}
-                              </ul>
-                            )}
-                          </div>
-                        );
-                      })}
+                                      )}
+                                      <span className="truncate">{groupLabel}</span>
+                                      {group.willAssociateAgent && (
+                                        <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[10px] text-primary">
+                                          {t('cloudSyncBatchAgentWillLink')}
+                                        </span>
+                                      )}
+                                    </button>
+                                  </div>
+                                  <span className="shrink-0 text-secondary tabular-nums">
+                                    {countText}
+                                  </span>
+                                </div>
+                                {isExpanded && group.tasks.length > 0 && (
+                                  <div className="space-y-1 pl-4">
+                                    <ul className="space-y-0.5">
+                                      {visibleTasks.map(task => (
+                                        <li key={task.id}>
+                                          <label className="flex cursor-pointer items-center justify-between gap-2 rounded px-1.5 py-1 text-xs hover:bg-surface-raised">
+                                            <span className="flex min-w-0 items-center gap-2">
+                                              <input
+                                                type="checkbox"
+                                                checked={selectedSessionSet.has(task.id)}
+                                                onChange={() => ownershipBatchService.toggleTaskSelection(task.id)}
+                                                className="h-3.5 w-3.5 shrink-0 rounded border-border accent-primary"
+                                              />
+                                              <span className="truncate text-foreground">{task.title}</span>
+                                            </span>
+                                            <span className="shrink-0 text-[11px] text-secondary">
+                                              {formatDate(task.updatedAt)}
+                                            </span>
+                                          </label>
+                                        </li>
+                                      ))}
+                                    </ul>
+                                    {remainingTasks > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() => showMoreTasks(group.agentId)}
+                                        className="px-1.5 py-1 text-xs font-medium text-primary hover:underline"
+                                      >
+                                        {formatCount('cloudSyncBatchShowMore', { count: remainingTasks })}
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
                     </div>
                   )}
 
