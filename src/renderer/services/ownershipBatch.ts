@@ -12,6 +12,7 @@ import type {
   OwnershipResponse,
 } from '@shared/ownership/types';
 
+import { remoteConnectionFailure } from '../components/settings/remoteControlState';
 import type { ToastEventDetail } from '../components/Toast';
 import { store } from '../store';
 import { i18nService } from './i18n';
@@ -42,7 +43,7 @@ export interface BatchOwnershipPanelState {
   preview?: OwnershipBatchPreview;
   progress?: OwnershipBatchProgressEvent;
   result?: OwnershipBatchCommitResult;
-  error?: string;
+  error?: string | { messageKey: string };
 }
 
 export interface LegacySummarySnapshot {
@@ -75,6 +76,12 @@ function toErrorCode(error: unknown): string {
     return error.message;
   }
   return OwnershipErrorCode.NotAvailable;
+}
+
+function enableError(): BatchOwnershipPanelState['error'] {
+  const { state } = remoteSettingsService.getSnapshot();
+  const remoteErrorKey = state?.initializationFailure ? remoteConnectionFailure(state) : null;
+  return remoteErrorKey ? { messageKey: remoteErrorKey } : OwnershipErrorCode.LocalCommitFailed;
 }
 
 function defaultSelectionFromPreview(preview: OwnershipBatchPreview): {
@@ -276,7 +283,7 @@ export const ownershipBatchService = {
         });
         if (reqSeq !== sequence || gen !== currentGeneration()) return;
         if (!saved) {
-          panel = { ...current, committing: false, error: OwnershipErrorCode.LocalCommitFailed };
+          panel = { ...current, committing: false, error: enableError() };
           notifyPanel();
           return;
         }
@@ -335,7 +342,7 @@ export const ownershipBatchService = {
         });
         if (reqSeq !== sequence || gen !== currentGeneration()) return null;
         if (!saved) {
-          panel = { ...current, committing: false, error: OwnershipErrorCode.LocalCommitFailed };
+          panel = { ...current, committing: false, error: enableError() };
           notifyPanel();
           return null;
         }

@@ -356,7 +356,7 @@ const LegacyHistorySyncModal: React.FC = () => {
                 <p role="alert" className="rounded-lg bg-surface-raised p-3 text-sm text-foreground">
                   {reason === OwnershipErrorCode.NotAssociable && preview && preview.eligibleSessionCount === 0 && preview.eligibleAgentCount === 0
                     ? t('cloudSyncBatchNoItems')
-                    : t(`ownershipError_${reason}`)}
+                    : t(typeof reason === 'object' ? reason.messageKey : `ownershipError_${reason}`)}
                 </p>
               )}
 

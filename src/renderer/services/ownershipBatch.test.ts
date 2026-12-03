@@ -1,6 +1,7 @@
 import {
   OwnershipBatchScope,
   OwnershipBatchStatus,
+  OwnershipErrorCode,
   OwnershipLegacyPromptDecision,
 } from '@shared/ownership/constants';
 import type {
@@ -8,6 +9,7 @@ import type {
   OwnershipBatchCommitResult,
   OwnershipBatchPreview,
 } from '@shared/ownership/types';
+import { RemoteInitializationFailure } from '@shared/remote/constants';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const harness = vi.hoisted(() => {
@@ -29,13 +31,14 @@ const harness = vi.hoisted(() => {
         return () => { storeListeners.delete(listener); };
       },
     },
+    getSnapshot: vi.fn(),
     submitRemote: vi.fn(async () => true),
   };
 });
 
 vi.mock('../store', () => ({ store: harness.store }));
 vi.mock('./remoteSettings', () => ({
-  remoteSettingsService: { submit: harness.submitRemote },
+  remoteSettingsService: { submit: harness.submitRemote, getSnapshot: harness.getSnapshot },
 }));
 
 import { LegacyBatchModalMode, ownershipBatchService } from './ownershipBatch';
@@ -115,6 +118,7 @@ describe('ownershipBatchService', () => {
   beforeEach(() => {
     ownershipBatchService.close();
     harness.setIsLoggedIn(true);
+    harness.getSnapshot.mockReset().mockReturnValue({ state: null });
     harness.submitRemote.mockReset().mockResolvedValue(true);
     getLegacySummary = vi.fn(async () => ({ success: true, data: makeSummary() }));
     previewBatch = vi.fn(async () => ({ success: true, data: makePreview() }));
@@ -178,6 +182,22 @@ describe('ownershipBatchService', () => {
     await ownershipBatchService.enableWithoutHistory();
     expect(harness.submitRemote).toHaveBeenCalledWith({ cloudSyncEnabled: true });
     expect(dismissLegacyPrompt).toHaveBeenCalledWith({ accountGeneration: '1' });
+    expect(ownershipBatchService.getPanelSnapshot()).toBeNull();
+  });
+
+  it.each(['enableWithoutHistory', 'commit'] as const)('shows the credential failure and allows retry for %s', async action => {
+    await ownershipBatchService.requestEnableCloudSync({ alsoEnableRemoteControl: true });
+    harness.submitRemote.mockResolvedValue(false);
+    harness.getSnapshot.mockReturnValue({ state: { owner: { userId: 'A' }, initializationFailure: RemoteInitializationFailure.IdentityUnreadable } });
+    await ownershipBatchService[action]();
+    expect(ownershipBatchService.getPanelSnapshot()?.error).toEqual({ messageKey: 'remoteLocalIdentityUnreadable' });
+    harness.getSnapshot.mockReturnValue({ state: null });
+    await ownershipBatchService[action]();
+    expect(ownershipBatchService.getPanelSnapshot()?.error).toBe(OwnershipErrorCode.LocalCommitFailed);
+    expect(commitBatch).not.toHaveBeenCalled();
+    expect(dismissLegacyPrompt).not.toHaveBeenCalled();
+    harness.submitRemote.mockResolvedValue(true);
+    await ownershipBatchService[action]();
     expect(ownershipBatchService.getPanelSnapshot()).toBeNull();
   });
 
