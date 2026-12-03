@@ -145,6 +145,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   let consumedLocalSteer = false;
   let ambiguousChildren = false;
   let turnChildren = new Set();
+  const catalogByName = new Map();
   let status = UNKNOWN;
   let parentTerminal = null;
   const sourceId = message => ['user', 'retry'].includes(message?.source?.kind) ? message.source.rpcId : undefined;
@@ -225,10 +226,20 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
     if (!inherited && openTurn !== null && (ownedTurn === openTurn || consumedLocalSteer)
       && (type === 'subagent/catalog' || type === 'tool/result' && data.meta?.kind === 'activation')) {
       const childId = data.childId ?? data.meta?.childId;
-      if (typeof childId !== 'string' || !childId) return { status: UNKNOWN };
-      if (ownedTurn === openTurn) pendingChildren.add(childId);
-      turnChildren.add(childId);
-      if (data.mode === 'external') externalChildren.add(childId);
+      if (type === 'tool/result' && childId === undefined) {
+        // Native DSH reports only the child's name in the tool result. Its earlier
+        // catalog event already registered the child and owns its lifecycle.
+        if (!catalogByName.get(data.meta.name)) return { status: UNKNOWN };
+      } else {
+        if (typeof childId !== 'string' || !childId) return { status: UNKNOWN };
+        if (type === 'subagent/catalog' && typeof data.name === 'string' && data.name) {
+          const previousId = catalogByName.get(data.name);
+          catalogByName.set(data.name, previousId === undefined || previousId === childId ? childId : null);
+        }
+        if (ownedTurn === openTurn) pendingChildren.add(childId);
+        turnChildren.add(childId);
+        if (data.mode === 'external') externalChildren.add(childId);
+      }
     }
     if (!inherited && openTurn !== null && ownedTurn === openTurn && type === 'tool/call') pendingCalls.set(data.callId, data.name);
     if (type === 'tool/result') pendingCalls.delete(data.callId ?? data.message?.toolCallId ?? data.message?.callId);
@@ -264,6 +275,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       consumedOwnMessage = false;
       consumedLocalSteer = false;
       turnChildren = new Set();
+      catalogByName.clear();
     } else if (replay && !inherited && openTurn !== null && (ownedTurn === openTurn || consumedLocalSteer)
       && seq > afterSeq && ['assistant/message', 'tool/call', 'tool/result'].includes(type)) {
       if (turnRecords.length <= recordLimit) turnRecords.push(event);
