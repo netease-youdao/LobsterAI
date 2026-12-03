@@ -3,14 +3,11 @@ import {
   DecisionModelProvider,
   type DecisionModelTestResult,
 } from '../../shared/decisionModel/constants';
+import { resolveDecisionModelEndpoint } from '../../shared/decisionModel/endpoint';
 import { type DecisionModelConfig, isValidDecisionEndpoint } from './decisionModelConfig';
 
-export const TYPESAFE_SYSTEM_ONE_URL = 'https://api.typesafe.ai/v1/systemone';
-export const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
-// TypeSafe and System One-compatible endpoints resolve the moving alias.
-// OpenRouter has no redirecting "latest" slug, so it is pinned there.
-export const JEV_LATEST_MODEL = 'jev-latest';
-export const OPENROUTER_JEV_MODEL = 'typesafe/jev-1.13';
+export { JEV_LATEST_MODEL, OPENROUTER_JEV_MODEL } from '../../shared/decisionModel/constants';
+export { OPENROUTER_DECISIONS_URL, TYPESAFE_SYSTEM_ONE_URL } from '../../shared/decisionModel/endpoint';
 
 // OpenRouter attributes requests to the calling app through these headers.
 const OPENROUTER_APP_REFERER = 'https://lobsterai.youdao.com';
@@ -261,15 +258,11 @@ export function buildDecisionRequest(config: DecisionModelConfig, input: Decisio
     Accept: 'application/json',
     Authorization: `Bearer ${config.apiKey}`,
   };
-  let url = config.endpoint;
-  let model = JEV_LATEST_MODEL;
+  const url = resolveDecisionModelEndpoint(config);
+  const model = config.model.trim();
   if (config.provider === DecisionModelProvider.OpenRouter) {
-    url = OPENROUTER_DECISIONS_URL;
-    model = OPENROUTER_JEV_MODEL;
     headers['HTTP-Referer'] = OPENROUTER_APP_REFERER;
     headers['X-Title'] = OPENROUTER_APP_TITLE;
-  } else if (config.provider === DecisionModelProvider.TypeSafe) {
-    url = TYPESAFE_SYSTEM_ONE_URL;
   }
   const questions = Object.fromEntries(input.questions.map(question => [question.id, toWireQuestion(question)]));
   return { url, headers, body: JSON.stringify({ model, state: input.state, questions }) };
@@ -394,6 +387,9 @@ export async function evaluateDecision(
   if (!config.apiKey) {
     throw new DecisionModelError(DecisionModelErrorCode.MissingApiKey, 'No API key is configured for the decision model.');
   }
+  if (!config.model.trim()) {
+    throw new DecisionModelError(DecisionModelErrorCode.MissingModel, 'No model ID is configured for the decision model.');
+  }
   if (config.provider === DecisionModelProvider.Compatible && !isValidDecisionEndpoint(config.endpoint)) {
     throw new DecisionModelError(DecisionModelErrorCode.InvalidEndpoint, 'The decision model endpoint is not a valid http(s) URL.');
   }
@@ -465,8 +461,7 @@ export async function evaluateDecision(
 
     return {
       provider: config.provider,
-      model: readText(body.model)
-        || (config.provider === DecisionModelProvider.OpenRouter ? OPENROUTER_JEV_MODEL : JEV_LATEST_MODEL),
+      model: readText(body.model) || config.model.trim(),
       elapsedMs: Math.max(0, Math.round(now() - startedAt)),
       usage: readUsage(body.usage),
       answers: Object.fromEntries(

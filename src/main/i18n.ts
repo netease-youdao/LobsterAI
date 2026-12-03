@@ -387,6 +387,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     dataMigrationPhaseCompleted: '导入完成，正在重启应用...',
 
     decisionModelErrorInvalidEndpoint: '请输入有效的 HTTP 或 HTTPS 接口地址。',
+    decisionModelErrorMissingModel: '请选择或填写模型 ID。',
+    decisionModelDisplayName: '决策模型',
 
     // ── IM connectivity test messages ───────────────────────────────────
     // Common
@@ -1013,6 +1015,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     dataMigrationPhaseCompleted: 'Import complete. Restarting LobsterAI...',
 
     decisionModelErrorInvalidEndpoint: 'Enter a valid HTTP or HTTPS endpoint URL.',
+    decisionModelErrorMissingModel: 'Select or enter a model ID.',
+    decisionModelDisplayName: 'Decision model',
 
     // ── IM connectivity test messages ───────────────────────────────────
     // Common
