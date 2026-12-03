@@ -1,3 +1,4 @@
+import { ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC } from '../../../shared/featureFlags';
 export const SettingsTabId = {
   General: 'general',
   Appearance: 'appearance',
@@ -27,7 +28,7 @@ export const SETTINGS_TAB_ORDER: readonly SettingsTab[] = [
   SettingsTabId.DesktopCompanion,
   SettingsTabId.Model,
   SettingsTabId.Im,
-  SettingsTabId.RemoteDevices,
+  ...(ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC ? [SettingsTabId.RemoteDevices] : []),
   SettingsTabId.BrowserWebAccess,
   SettingsTabId.CoworkMemory,
   SettingsTabId.Email,
@@ -48,7 +49,7 @@ export const RETIRED_SETTINGS_TABS: ReadonlySet<SettingsTab> = new Set<SettingsT
 ]);
 
 export const normalizeSettingsTab = (tab?: SettingsTab): SettingsTab => (
-  !tab || RETIRED_SETTINGS_TABS.has(tab) ? SettingsTabId.General : tab
+  !tab || RETIRED_SETTINGS_TABS.has(tab) || (!ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC && tab === SettingsTabId.RemoteDevices) ? SettingsTabId.General : tab
 );
 
 export const filterVisibleSettingsTabs = <T extends { key: SettingsTab }>(

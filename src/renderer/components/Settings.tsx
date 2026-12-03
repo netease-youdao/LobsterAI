@@ -14,6 +14,7 @@ import {
 } from '../../shared/browserWebAccess/constants';
 import { CoworkTempDirKind } from '../../shared/cowork/constants';
 import { DEFAULT_DESKTOP_COMPANION_PREFERENCES } from '../../shared/desktopCompanion/constants';
+import { ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC } from '../../shared/featureFlags';
 import {
   normalizeNotificationSettings,
   TaskCompletionNotificationMode,
@@ -1107,6 +1108,8 @@ const SendShortcutSelect: React.FC<{ value: string; onChange: (v: string) => voi
   );
 };
 
+const skipCloudSyncSubscription = () => () => undefined;
+
 const Settings: React.FC<SettingsProps> = ({
   onClose,
   onShowLogin,
@@ -1121,12 +1124,12 @@ const Settings: React.FC<SettingsProps> = ({
   enterpriseConfig,
 }) => {
   const dispatch = useDispatch();
+  const showCloudSync = ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC && enterpriseConfig?.ui?.['settings.cloudSync'] !== 'hide';
   const remoteSyncSnapshot = useSyncExternalStore(
-    remoteSettingsService.subscribe,
+    showCloudSync ? remoteSettingsService.subscribe : skipCloudSyncSubscription,
     remoteSettingsService.getSnapshot,
     remoteSettingsService.getSnapshot,
   );
-  const showCloudSync = enterpriseConfig?.ui?.['settings.cloudSync'] !== 'hide';
   const hasDataPrivacySyncAttention = showCloudSync
     && hasCloudSyncAttention(remoteSyncSnapshot.state, remoteSyncSnapshot.error);
   const {
