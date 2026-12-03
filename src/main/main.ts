@@ -16074,6 +16074,7 @@ if (!gotTheLock) {
     const developmentLoadRecovery: DevelopmentMainWindowLoadRecovery | null = isDev
       ? createDevelopmentMainWindowLoadRecovery({
           isTargetAvailable: () => !isQuitting && !createdMainWindow.isDestroyed(),
+          isWaitingForResponse: () => createdMainWindow.webContents.isWaitingForResponse(),
           loadDevelopmentUrl: () => createdMainWindow.loadURL(DEV_SERVER_URL),
           loadErrorPage: () => createdMainWindow.loadFile(
             path.join(__dirname, '../resources/error.html'),
