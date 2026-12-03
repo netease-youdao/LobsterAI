@@ -210,7 +210,34 @@ export class SessionCommandService {
           : this.runtime.querySessionRecovery(sessionId, gatewayRunId, fence?.gatewayProcessPid)).catch((): null => null),
         new Promise<null>(resolve => { timeout = setTimeout(() => resolve(null), 4500); }),
       ]);
-      if (!snapshot || generation !== this.ownershipOptions.getGeneration?.()
+      if (!snapshot) {
+        // Retired OpenClaw local model-switch fences have no tool side effects and cannot be queried on DSH.
+        if (fence && this.runtime.queryModelOperation && fence.gatewayBootId !== DSH_REMOTE_BINDING_VERSION
+          && !fence.proof && !fence.syncTargetId && !fence.remoteRunId
+          && (!run || terminal.has(run.status)) && !this.runtime.isSessionActive?.(sessionId)) {
+          if (generation !== this.ownershipOptions.getGeneration?.()
+            || (actor ? !sameOwner(actor, this.getOwner()) : this.getOwner() !== null)) return false;
+          this.store.remote.assertActor(sessionId, actor);
+          this.store.runSessionTransaction(() => {
+            assertQueryCurrent();
+            if (payloadHash(this.store.remote.get(`inputFence:${sessionId}`)) !== payloadHash(fence)
+              || this.runtime.isSessionActive?.(sessionId)) throw new Error('Legacy fence authority changed');
+            if (fence.operationId) {
+              this.store.remote.put(inputOperationKey(fence.operationId, fence.syncTargetId), {
+                phase: 'reconciled', afterVersion: this.store.remote.inputVersion(sessionId),
+              });
+            }
+            this.store.remote.remove(`inputFence:${sessionId}`);
+            changed = true;
+          });
+          remoteDiagnostics.record('fence.released');
+          try { this.ownershipOptions.onRecovered?.(sessionId); } catch { /* UI notification follows commit. */ }
+          const current = this.store.remote.run(sessionId);
+          return !this.store.remote.get(`inputFence:${sessionId}`) && (!current || terminal.has(current.status));
+        }
+        return false;
+      }
+      if (generation !== this.ownershipOptions.getGeneration?.()
         || (actor ? !sameOwner(actor, this.getOwner()) : this.getOwner() !== null)) return false;
       this.store.remote.assertActor(sessionId, actor);
       if (payloadHash(this.store.remote.run(sessionId)) !== payloadHash(run)
@@ -258,6 +285,22 @@ export class SessionCommandService {
       if (timeout) clearTimeout(timeout);
       if (this.configurationLane.get(sessionId) === lane) this.configurationLane.delete(sessionId);
     }
+  }
+
+  private logRecoveryBlocked(sessionId: string, action: 'submit' | 'patchConfiguration'): void {
+    const fence = this.store.remote.get<InputFence>(`inputFence:${sessionId}`);
+    const run = this.store.remote.run(sessionId);
+    const mapping = this.store.remote.get<{ gatewayBootId?: string; remoteRunId?: string }>(`gatewayRun:${sessionId}`);
+    console.warn('[SessionCommand] Blocked by pending recovery', {
+      sessionId,
+      action,
+      hasInputFence: Boolean(fence),
+      fenceBootId: fence?.gatewayBootId ?? null,
+      fencePhase: fence?.phase ?? null,
+      hasSyncTarget: Boolean(fence?.syncTargetId || fence?.remoteRunId),
+      runStatus: run?.status ?? null,
+      gatewayBootId: mapping?.gatewayBootId ?? null,
+    });
   }
 
   /** Only a new-format fence written before the real dispatch boundary proves no RPC was sent. */
@@ -326,6 +369,7 @@ export class SessionCommandService {
     const run = this.store.remote.run(sessionId);
     if (this.submitting.has(sessionId) || this.configurationLane.has(sessionId) || preparingLocalGoalCommand(sessionId) || this.runtime.isSessionActive?.(sessionId)) throw new RemoteInputError(RemoteInputReason.Busy);
     if (this.store.remote.get(`inputFence:${sessionId}`) || run?.status === 'reconciling') {
+      this.logRecoveryBlocked(sessionId, 'patchConfiguration');
       const error = new RemoteInputError(RemoteInputReason.Busy); error.message = t('remoteSessionRecoveryRequired'); throw error;
     }
     if (run && !terminal.has(run.status)) throw new RemoteInputError(RemoteInputReason.Busy);
@@ -450,6 +494,7 @@ export class SessionCommandService {
         if (generation !== this.ownershipOptions.getGeneration?.() || (actor ? !sameOwner(actor, this.getOwner()) : this.getOwner() !== null)) throw new RemoteInputError(RemoteInputReason.Account);
         this.store.remote.assertActor(id, actor);
         if (this.store.remote.get(`inputFence:${id}`) || this.store.remote.run(id)?.status === 'reconciling') {
+          this.logRecoveryBlocked(id, 'submit');
           return { success: false, error: t('remoteSessionRecoveryRequired'), recoveryRequired: true };
         }
       }

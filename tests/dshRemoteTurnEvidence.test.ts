@@ -402,3 +402,61 @@ test('a scheduled auto-approval policy notice preserves the exact request outcom
     expect(inspectRemoteTurn([...untrusted, end(11, 1)], 0, 'scheduled', -1)).toMatchObject({ status: 'unknown', records: [] });
   }
 });
+
+test('an agent-message relay from an owned pending child preserves turn attribution, while foreign relays do not', () => {
+  const base = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1),
+    row(3, 'subagent/catalog', { childId: 'child' }), end(4, 1)];
+  const relay = { id: 'relay-1', source: { kind: 'agent-message', senderSessionId: 'child' } };
+  const settled = { id: 'settled-1', source: { kind: 'subagent-settled', senderSessionId: 'child' } };
+  const withRelay = [...base, inbox(5, [relay]), start(6, 2), inbox(7, [], 1), row(8, 'user/message', relay), end(9, 2)];
+  expect(inspectRemoteTurn(withRelay, 0, 'a')).toMatchObject({ status: 'running', turn: 2, hasActiveRun: true });
+  const complete = [...withRelay, inbox(10, [settled]), start(11, 3), inbox(12, [], 1), row(13, 'user/message', settled), end(14, 3)];
+  expect(inspectRemoteTurn(complete, 0, 'a')).toMatchObject({ status: 'succeeded', turn: 3, hasActiveRun: false });
+
+  const foreignChild = { id: 'relay-x', source: { kind: 'agent-message', senderSessionId: 'other-child' } };
+  expect(inspectRemoteTurn([...base, inbox(5, [foreignChild]), start(6, 2), inbox(7, [], 1), row(8, 'user/message', foreignChild), end(9, 2)], 0, 'a'))
+    .toMatchObject({ turn: 1 });
+  expect(inspectRemoteTurn([...base, inbox(5, [settled, foreignChild]), start(6, 2), inbox(7, [], 2),
+    row(8, 'user/message', settled), row(9, 'user/message', foreignChild), end(10, 2)], 0, 'a'))
+    .toMatchObject({ status: 'unknown' });
+  const rpcRelay = { id: 'relay-rpc', source: { kind: 'agent-message', senderSessionId: 'child', rpcId: 'external' } };
+  expect(inspectRemoteTurn([...base, inbox(5, [settled, rpcRelay]), start(6, 2), inbox(7, [], 2),
+    row(8, 'user/message', settled), row(9, 'user/message', rpcRelay), end(10, 2)], 0, 'a'))
+    .toMatchObject({ status: 'unknown' });
+});
+
+test('settles a completed parent turn when all pending children have durably ended without delivering subagent-settled', async () => {
+  const parentEvents = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1),
+    row(3, 'subagent/catalog', { childId: 'child' }), end(4, 1)];
+  const endedChildEvents = [inbox(0, [{ id: 'act', source: { kind: 'user' } }]), start(1, 1), inbox(2, [], 1), end(3, 1)];
+  const openChildEvents = [inbox(0, [{ id: 'act', source: { kind: 'user' } }]), start(1, 1), inbox(2, [], 1)];
+  const makePersistence = (childEvents: object[]) => ({
+    open: async (id: string) => id === 'parent'
+      ? { header: {}, inheritedEventCount: 0, read: async () => ({ events: parentEvents }), close: async () => undefined }
+      : { header: { origin: 'subagent', parentSession: 'parent' }, inheritedEventCount: 0, read: async () => ({ events: childEvents }), close: async () => undefined },
+  });
+
+  // Live idle parent + disposed/cold ended child -> settles to succeeded
+  const liveCtx = {
+    get: (name: string) => name === 'agents'
+      ? new Map([['parent', { status: 'idle', session: { seq: 5, inheritedEventCount: 0, snapshotEvents: () => parentEvents } }]])
+      : name === 'sessionPersistence' ? makePersistence(endedChildEvents) : undefined,
+  };
+  const settledLive = await remoteTurnOperation(liveCtx, { sessionId: 'parent', requestId: 'a' }, false);
+  expect(settledLive).toMatchObject({ status: 'succeeded', hasActiveRun: false, canCancel: false, cancellableChildren: [] });
+  expect(settledLive).not.toHaveProperty('_pendingChildren');
+
+  // Cold parent + cold ended child -> settles to succeeded
+  const coldCtx = { get: (name: string) => name === 'sessionPersistence' ? makePersistence(endedChildEvents) : undefined };
+  expect(await remoteTurnOperation(coldCtx, { sessionId: 'parent', requestId: 'a' }, false))
+    .toMatchObject({ status: 'succeeded', hasActiveRun: false });
+
+  // Live idle parent + child still open -> stays running (never prematurely settles)
+  const openCtx = {
+    get: (name: string) => name === 'agents'
+      ? new Map([['parent', { status: 'idle', session: { seq: 5, inheritedEventCount: 0, snapshotEvents: () => parentEvents } }]])
+      : name === 'sessionPersistence' ? makePersistence(openChildEvents) : undefined,
+  };
+  expect(await remoteTurnOperation(openCtx, { sessionId: 'parent', requestId: 'a' }, false))
+    .toMatchObject({ status: 'running', hasActiveRun: true });
+});
