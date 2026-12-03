@@ -183,6 +183,47 @@ describe('DSH WeixinChannelDriver iLink protocol', () => {
     ] });
   });
 
+  test('restores the exact bot-sent image on a mobile quote after restart when CDN returns 400', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'weixin-sent-images-'));
+    vi.stubEnv('DSH_HOME', home);
+    try {
+      const { WeixinChannelDriver } = await import(DRIVER_PATH);
+      const config = { accountId: 'bot', botToken: 'test' };
+      const png = Buffer.from('89504e470d0a1a0a', 'hex');
+      const upload = vi.fn()
+        .mockResolvedValueOnce(Response.json({ upload_param: 'upload' }))
+        .mockResolvedValueOnce(new Response(null, { headers: { 'x-encrypted-param': 'image-ticket' } }))
+        .mockResolvedValueOnce(Response.json({ ret: 0, message_id: 'original' }));
+      vi.stubGlobal('fetch', upload);
+      await new WeixinChannelDriver({ config }).sendFile({ chatId: 'alice',
+        file: { name: 'sample.png', dataBase64: png.toString('base64') } });
+      const original = JSON.parse(upload.mock.calls[2][1].body).msg.item_list[0];
+      for (const [peer, ref] of [
+        ['alice', { message_item: original }], ['alice', { svr_id: 'original' }], ['bob', { message_item: original }],
+      ] as const) {
+        const stop = new AbortController();
+        const inbound = vi.fn((_event: unknown) => stop.abort());
+        const poll = vi.fn(async (url: string) => url.endsWith('/getupdates')
+          ? Response.json({ msgs: [{ from_user_id: peer, message_id: 'reply',
+              item_list: [{ type: 1, text_item: { text: '这个呢？' }, ref_msg: ref }] }] })
+          : new Response(null, { status: 400 }));
+        vi.stubGlobal('fetch', poll);
+        await new WeixinChannelDriver({ config, onInbound: inbound }).pollLoop(stop.signal);
+        if (peer === 'alice') {
+          expect(inbound).toHaveBeenCalledWith(expect.objectContaining({ attachments: [expect.objectContaining({
+            kind: 'image', mimeType: 'image/png', dataBase64: png.toString('base64'),
+          })] }));
+          expect(poll).toHaveBeenCalledTimes(1);
+        } else {
+          expect(inbound.mock.calls[0][0]).not.toHaveProperty('attachments');
+        }
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test('pollLoop downloads and AES-decrypts Weixin voice, image, voice_item.text, and quoted text', async () => {
     const voiceKey = Buffer.from('00112233445566778899aabbccddeeff', 'hex');
     const voicePlain = Buffer.from('\x02#!SILK_V3fake-silk-audio-payload', 'binary');

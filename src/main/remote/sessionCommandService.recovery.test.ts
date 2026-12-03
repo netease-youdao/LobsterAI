@@ -462,3 +462,29 @@ it('admits a new desktop message only after reading the repaired terminal for th
   expect(f.remote.run('task')?.status).toBe('interrupted');
   expect(dispatch).toHaveBeenCalledTimes(1);
 });
+
+it('releases a retired legacy local inputFence on DSH when no run is pending, while preserving remote or active barriers', async () => {
+  const f = fixture();
+  Object.assign(f.runtime, { queryModelOperation: vi.fn(async () => false) });
+  f.runtime.querySessionRecovery.mockResolvedValue(null);
+
+  // Retired OpenClaw local model-switch fence with no pending run -> released on DSH
+  f.remote.put('inputFence:task', { operationId: 'legacy-local', phase: 'model_applying', gatewayBootId: 'old-openclaw-uuid', gatewayProcessPid: 9999 });
+  const dispatch = vi.fn(async () => ({ success: true }));
+  await expect(f.service.submit({ sessionId: 'task' }, false, dispatch)).resolves.toEqual({ success: true });
+  expect(f.remote.get('inputFence:task')).toBeNull();
+  expect(f.remote.get('inputOperation:legacy-local')).toMatchObject({ phase: 'reconciled' });
+  expect(f.onRecovered).toHaveBeenCalledWith('task');
+  expect(dispatch).toHaveBeenCalledTimes(1);
+
+  // Remote-origin legacy inputFence (has syncTargetId) -> still blocked conservatively
+  f.remote.put('inputFence:task', { operationId: 'legacy-remote', phase: 'dispatched', gatewayBootId: 'old-openclaw-uuid', syncTargetId: 'target-1' });
+  await expect(f.service.reconcileSession('task')).resolves.toBe(false);
+  expect(f.remote.get('inputFence:task')).not.toBeNull();
+
+  // Legacy local inputFence paired with a reconciling run -> still blocked conservatively
+  f.remote.put('inputFence:task', { operationId: 'legacy-with-run', phase: 'model_applying', gatewayBootId: 'old-openclaw-uuid' });
+  f.pendingRun();
+  await expect(f.service.reconcileSession('task')).resolves.toBe(false);
+  expect(f.remote.get('inputFence:task')).not.toBeNull();
+});

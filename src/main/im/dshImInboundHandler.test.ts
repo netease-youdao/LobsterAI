@@ -1,3 +1,5 @@
+import { pathToFileURL } from 'node:url';
+
 import { EventEmitter } from 'events';
 import { describe, expect, test, vi } from 'vitest';
 
@@ -17,6 +19,8 @@ import {
 import type { IMSessionMapping, Platform } from './types';
 
 vi.mock('electron', () => ({ app: { getAppPath: () => process.cwd(), getPath: () => '/private/tmp' } }));
+
+const deliveryOptions = { imDeliveryInstruction: expect.stringContaining('MEDIA:./') };
 
 class FakeRuntime extends EventEmitter {
   startSession = vi.fn(async () => {});
@@ -165,9 +169,22 @@ function createFixture(options?: {
 }
 
 describe('DshImInboundHandler', () => {
-  test('Weixin clarification delivers the selected workspace file to the current chat', async () => {
+  test.each([RetainedImPlatform.Weixin, RetainedImPlatform.WeCom, RetainedImPlatform.Feishu, RetainedImPlatform.DingTalk])('%s sends a first-turn screenshot to the requesting chat', async platform => {
     const { handler, runtime, pushMessage, sendReply } = createFixture();
-    const event = { platform: RetainedImPlatform.Weixin, chatId: 'owner' };
+    const replyContext = { messageId: 'original' };
+    runtime.startSession.mockImplementationOnce(async (id: string) => {
+      pushMessage(id, { id: 'result', type: 'assistant', content: '截图在 `/tmp/workspace/screen.png`。' });
+      runtime.emit('complete', id);
+    });
+    await handler.enqueue({ platform, chatId: 'owner', text: '截一张图发给我', replyContext });
+    expect(sendReply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      platform, chatId: 'owner', replyContext, workspaceRoot: '/tmp/workspace', text: 'MEDIA:' + pathToFileURL('/tmp/workspace/screen.png').href,
+    }));
+  });
+
+  test.each([RetainedImPlatform.Weixin, RetainedImPlatform.WeCom, RetainedImPlatform.Feishu, RetainedImPlatform.DingTalk])('%s clarification delivers the selected workspace file to the current chat', async platform => {
+    const { handler, runtime, pushMessage, sendReply } = createFixture();
+    const event = { platform, chatId: 'owner' };
     const request = '把桌面上的文件发给我';
     runtime.startSession.mockImplementationOnce(async (id: string) => {
       pushMessage(id, { id: 'request', type: 'user', content: request });
@@ -181,7 +198,7 @@ describe('DshImInboundHandler', () => {
     });
     await handler.enqueue({ ...event, text: '就是你表格里的第一个文件' });
     expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({
-      chatId: 'owner', workspaceRoot: '/tmp/workspace', text: 'MEDIA:file:///tmp/workspace/example.txt',
+      chatId: 'owner', workspaceRoot: '/tmp/workspace', text: 'MEDIA:' + pathToFileURL('/tmp/workspace/example.txt').href,
     }));
   });
 
@@ -260,9 +277,9 @@ describe('DshImInboundHandler', () => {
     await answer(task, 'first answer');
     await Promise.all([first, second, third]);
     expect(runtime.stopSession).not.toHaveBeenCalled();
-    const delivery = { imDeliveryInstruction: expect.stringContaining('MEDIA:./') };
-    const options = platform === RetainedImPlatform.Feishu ? [{ ...delivery, imSessionTitle: '[飞书] group:room' }]
-      : platform === RetainedImPlatform.DingTalk || platform === RetainedImPlatform.WeCom ? [delivery] : [];
+    const options = [{ imDeliveryInstruction: expect.stringContaining('MEDIA:./'),
+      ...(platform === RetainedImPlatform.Feishu ? { imSessionTitle: '[飞书] group:room' } : {}),
+    }];
     expect(runtime.continueSession.mock.calls).toEqual([
       [task, '[alice] second', ...options], [task, '[alice] third', ...options],
     ]);
@@ -294,7 +311,7 @@ describe('DshImInboundHandler', () => {
     runtime.continueSession.mockImplementation(async () => { runtime.emit('complete', session.id); });
     runtime.emit('complete', session.id);
     await Promise.all([first, second, third]);
-    expect(runtime.continueSession.mock.calls).toEqual([[session.id, '[bob] second'], [session.id, '[carol] third']]);
+    expect(runtime.continueSession.mock.calls).toEqual([[session.id, '[bob] second', deliveryOptions], [session.id, '[carol] third', deliveryOptions]]);
 
     runtime.startSession.mockImplementation(async (id: string) => { runtime.emit('complete', id); });
     await handler.enqueue({ ...group, senderId: 'bob', chatId: '8072584' });
@@ -347,7 +364,7 @@ describe('DshImInboundHandler', () => {
     await Promise.all([first, wrongBot]);
     expect(runtime.stopSession).not.toHaveBeenCalled();
     expect(runtime.respondToPermission).toHaveBeenCalledExactlyOnceWith(requestId, { behavior: 'allow' });
-    expect(runtime.continueSession).toHaveBeenCalledWith('cowork-session-1', '[alice] 1', { imDeliveryInstruction: expect.stringContaining('MEDIA:./') });
+    expect(runtime.continueSession).toHaveBeenCalledWith('cowork-session-1', '[alice] 1', deliveryOptions);
   });
 
   test('repairs the generated group title on an existing DSH task and preserves a custom title', async () => {
@@ -382,7 +399,7 @@ describe('DshImInboundHandler', () => {
     imStore.getConversationReplyRoute.mockReturnValue({ to: 'oc_Group#__feishu_reply_to=om_One&__feishu_thread_id=omt_X' });
     await handler.enqueue({ ...event, replyContext: topic('om_One', 'om_One') });
     expect(coworkStore.createSession).toHaveBeenCalledTimes(2);
-    expect(runtime.continueSession).toHaveBeenCalledWith('cowork-session-1', 'hello', { imDeliveryInstruction: expect.stringContaining('MEDIA:./') });
+    expect(runtime.continueSession).toHaveBeenCalledWith('cowork-session-1', 'hello', deliveryOptions);
     expect(imStore.getSessionMapping('group:oc_Group:thread:omt_x', 'feishu:bot' as Platform, 'expert')?.coworkSessionId)
       .toBe('cowork-session-2');
     expect(imStore.setConversationReplyRoute).toHaveBeenCalledWith('feishu:bot', 'group:oc_Group:thread:omt_X', {
@@ -409,7 +426,7 @@ describe('DshImInboundHandler', () => {
       platform: 'feishu', instanceId: '12345678-bot', chatType: 'direct', chatId: 'oc_B',
       senderId: 'ou_A', text: 'recall', replyContext: { messageId: 'wire-message' },
     });
-    expect(runtime.continueSession).toHaveBeenCalledWith(original.id, 'recall', { imSessionTitle: '[飞书] ou_A', imDeliveryInstruction: expect.stringContaining('MEDIA:./') });
+    expect(runtime.continueSession).toHaveBeenCalledWith(original.id, 'recall', { ...deliveryOptions, imSessionTitle: '[飞书] ou_A' });
     expect(coworkStore.getSession(original.id)?.title).toBe('Original DM');
     expect(runtime.startSession).not.toHaveBeenCalled();
     expect(coworkStore.createSession).toHaveBeenCalledTimes(2);

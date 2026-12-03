@@ -330,7 +330,12 @@ export class RemoteLocalGc {
         if (typeof job.snapshot?.path === 'string') files.push(job.snapshot.path);
         if (preparation) for (const file of job.files) { if (typeof file.path === 'string') files.push(file.path); if (typeof file.imagePath === 'string') files.push(file.imagePath); }
         if (inputRun) for (const item of job.attachments || []) if (typeof item.snapshot?.path === 'string') files.push(item.snapshot.path);
-        if (tombstone.completionReceipt && row.key.startsWith('fileOutput:')) for (const publication of job.queue || []) if (typeof publication.snapshot?.path === 'string') files.push(publication.snapshot.path);
+        if (tombstone.completionReceipt && row.key.startsWith('fileOutput:')) for (const publication of job.queue || []) {
+          if (typeof publication.snapshot?.path === 'string') files.push(publication.snapshot.path);
+          for (const preview of [publication.preview, publication.previewBundle, publication.compatiblePreview]) {
+            if (typeof preview?.path === 'string') files.push(preview.path);
+          }
+        }
         const receipt = { keyHash: payloadHash(row.key), payloadHash: payloadHash(job), owner: job.owner,
           localSessionId: tombstone.localSessionId, assetId: job.assetId || job.uploadedAsset?.assetId || null,
           artifactId: job.artifactId || null, uploadRequestId: job.uploadRequestId || null,

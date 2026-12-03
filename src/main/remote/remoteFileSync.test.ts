@@ -112,7 +112,12 @@ function fixture(sealedProducer = true, deliveries = false, fileName = 'report.m
       bytes.set(id, Buffer.concat([...parts.entries()].sort(([left], [right]) => left - right).map(([, value]) => value)));
       (preview ? previewUploads : uploads).get(assetId).completedParts = [...parts.keys()]; return ok({});
     }
-    if (/\/(?:preview-bundle|compatible-preview)$/u.test(pathname)) return ok(previewUploads.get(pathname.split('/')[2]));
+    if (/\/(?:preview-bundle|compatible-preview)$/u.test(pathname)) {
+      const assetId = pathname.split('/')[2], preview = previewUploads.get(assetId);
+      if (uploads.get(assetId).artifactPreviewVersion) return ok(preview);
+      const { status, completedParts, partBytes, partCount } = preview;
+      return ok({ status, completedParts, partBytes, partCount });
+    }
     if (/\/(?:preview-bundle|compatible-preview)\/complete$/u.test(pathname)) {
       const id = pathname.split('/')[2], preview = previewUploads.get(id);
       expect(createHash('sha256').update(bytes.get(id + '-preview')!).digest('hex')).toBe(preview.sha256);
@@ -785,18 +790,70 @@ describe('artifact sync durable boundaries and protocol', () => {
     ]);
     expect(project('input')?.payload.blocks).toContainEqual(expect.objectContaining({ name: 'make_docx.js', availability: 'desktop_only' }));
   });
+  it('publishes a newly delivered website directory with only its embedded resources', async () => {
+    const f = fixture(false, true);
+    f.hook(route => route.startsWith('/file-policy') ? ok({ ...policy, features: { ...policy.features, htmlPreviewBundle: true } }) : undefined);
+    f.db.prepare("UPDATE library_artifact_sessions SET relation_kind='referenced'").run();
+    await f.tick(); await f.prepareDelivery();
+    const site = path.join(path.dirname(f.source), 'resume-site'), entry = path.join(site, 'index.html');
+    fs.mkdirSync(path.join(site, 'assets'), { recursive: true });
+    const html = '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="assets/theme.css"><button id="open" onclick="document.title=\'已展开\'">展开</button><img src="assets/logo.png"><script src="assets/chart.js"></script>';
+    fs.writeFileSync(entry, html);
+    fs.writeFileSync(path.join(site, 'assets/theme.css'), 'button{color:rgb(12, 34, 56)}');
+    fs.writeFileSync(path.join(site, 'assets/chart.js'), "document.title='周报';");
+    fs.writeFileSync(path.join(site, 'assets/logo.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC', 'base64'));
+    fs.writeFileSync(path.join(site, 'private.json'), '{}');
+    f.store.transaction(() => {
+      f.db.prepare("UPDATE library_local_artifacts SET file_name='index.html', file_path=?").run(entry);
+      f.db.prepare("UPDATE cowork_messages SET content=?,sequence=3 WHERE id='m1'").run(`[网站](${site})`);
+      f.db.prepare("INSERT INTO cowork_messages VALUES('tool','s','tool_use','',?,1,1)").run(JSON.stringify({ remoteRunId: 'run1', toolName: 'exec', toolUseId: 't' }));
+      f.db.prepare("INSERT INTO cowork_messages VALUES('result','s','tool_result','',?,1,2)").run(JSON.stringify({ remoteRunId: 'run1', toolUseId: 't', isFinal: true, toolResultDetails: { exitCode: 0 } }));
+    });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2);
+    f.store.updateRun('s', 'succeeded'); clock.mockRestore();
+    await f.tick(); await f.tick();
+    expect(f.bytes.get('asset1')?.toString()).toBe(html);
+    const bundle = f.bytes.get('asset1-preview')!;
+    const files = unzipSync(bundle);
+    expect(Object.keys(files).sort()).toEqual(['assets/chart.js', 'assets/logo.png', 'assets/theme.css', 'index.html']);
+    expect(Buffer.from(files['index.html']).toString()).toBe(html);
+    expect(f.uploads.get('asset1').previewBundle.sha256).toBe(createHash('sha256').update(bundle).digest('hex'));
+    expect(f.uploads.get('asset1').published).toBe(true);
+
+    f.nextRun(2, 'second delivery');
+    await f.prepareDelivery();
+    fs.writeFileSync(path.join(site, 'assets/theme.css'), 'button{color:green}');
+    f.store.transaction(() => {
+      f.db.prepare("UPDATE cowork_messages SET content=?,sequence=4 WHERE id='m2'").run(`MEDIA:${entry}`);
+    });
+    const secondFinish = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2);
+    f.store.updateRun('s', 'succeeded'); secondFinish.mockRestore();
+    await f.tick(); await f.tick(); await f.tick();
+    expect(f.bytes.get('asset2')?.toString()).toBe(html);
+    expect(f.uploads.get('asset2').previewBundle.sha256).not.toBe(f.uploads.get('asset1').previewBundle.sha256);
+    expect(f.uploads.get('asset2').published).toBe(true);
+
+  });
   it.each([
     { fileName: 'make_docx.js', bytes: Buffer.from('console.log("document generated");'), mimeType: 'text/plain', image: false },
     { fileName: 'result.json', bytes: Buffer.from('{"answer":42}'), mimeType: 'application/json', image: false },
     { fileName: 'page.html', bytes: Buffer.from('<!doctype html><title>Report</title>'), mimeType: 'text/html', image: false },
+    { fileName: 'linked-style.html', bytes: Buffer.from('<link rel="stylesheet" href="linked.css">'), mimeType: 'text/html', image: false },
+    { fileName: 'missing-style.html', bytes: Buffer.from('<link rel="stylesheet" href="missing.css">'), mimeType: 'text/html', image: false },
     { fileName: 'page.HTM', bytes: Buffer.from('<p>Result</p>'), mimeType: 'text/html', image: false },
     { fileName: 'result.yaml', bytes: Buffer.from('answer: 42\n'), mimeType: 'text/plain', image: false },
     { fileName: 'result.png', bytes: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aXioAAAAASUVORK5CYII=', 'base64'), mimeType: 'image/png', image: true },
   ])('publishes $fileName as a ready version without reading a remote URL', async sample => {
     const f = fixture(false, true, sample.fileName);
+    if (['missing-style.html', 'linked-style.html'].includes(sample.fileName)) f.hook(route => route.startsWith('/file-policy') ? ok({ ...policy, features: { ...policy.features, htmlPreviewBundle: true } }) : undefined);
     f.db.prepare("UPDATE library_artifact_sessions SET relation_kind='referenced'").run();
     await f.tick(); await f.prepareDelivery();
     fs.writeFileSync(f.source, sample.bytes);
+    if (sample.fileName === 'linked-style.html') {
+      const css = path.join(path.dirname(f.source), 'theme.css');
+      fs.writeFileSync(css, 'body{color:green}');
+      fs.linkSync(css, path.join(path.dirname(f.source), 'linked.css'));
+    }
     f.store.transaction(() => {
       f.db.prepare("UPDATE cowork_messages SET content=?,sequence=3 WHERE id='m1'")
         .run(`Delivered ${sample.image ? '!' : ''}[result](${f.source})`);
@@ -809,6 +866,7 @@ describe('artifact sync durable boundaries and protocol', () => {
     f.store.updateRun('s', 'succeeded'); clock.mockRestore();
     await f.tick(); await f.tick();
     expect(f.bytes.get('asset1')).toEqual(sample.bytes);
+    if (sample.fileName === 'linked-style.html') expect(f.uploads.get('asset1').previewBundle).toBeUndefined();
     expect(f.calls.find(call => call.pathname === '/artifacts/remote/versions')?.body).toMatchObject({ mimeType: sample.mimeType });
     const message = f.store.snapshot('s').records.find(row => row.eventType === 'message.upsert' && row.payload.message.messageId === 'm1');
     const cards = message?.payload.message.blocks.filter((block: any) => block.type === 'artifact');

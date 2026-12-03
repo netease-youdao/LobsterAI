@@ -119,9 +119,9 @@ export async function writeRemoteTemporaryInput(root: string, owner: RemoteOwner
 }
 /** Copies and hashes on a bounded worker. A mutable source proves a current version, not a past terminal boundary. */
 export async function captureRemoteFileSnapshot(source: string, root: string, owner: RemoteOwner, maximumBytes: number,
-  assertAllowed: () => void, validateUtf8 = false): Promise<RemoteFileSnapshot> {
+  assertAllowed: () => void, validateUtf8 = false, requireCanonical = false): Promise<RemoteFileSnapshot> {
   const directory = remoteFileCacheDirectory(root, owner), target = path.join(directory, randomUUID());
-  const snapshot = await run(Work.Capture, { source, directory, target, maximumBytes, validateUtf8 }, assertAllowed, 0, target) as RemoteFileSnapshot;
+  const snapshot = await run(Work.Capture, { source, directory, target, maximumBytes, validateUtf8, requireCanonical }, assertAllowed, 0, target) as RemoteFileSnapshot;
   try { assertAllowed(); return snapshot; } catch (error) { await fs.promises.rm(snapshot.path, { force: true }); throw error; }
 }
 export async function verifyRemoteFileSnapshot(snapshot: RemoteFileSnapshot, current: () => boolean, source?: string, validateUtf8 = false): Promise<string> {

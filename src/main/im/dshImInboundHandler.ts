@@ -31,7 +31,7 @@ import { stripThinkingBlocks } from './imReplyGuard';
 import { beginImReply } from './imReplyProgress';
 import { saveInboundFile } from './inboundFile';
 import type { DirectSessionRoute } from './legacyDirectSessionMapping';
-import { canDeliverImFiles, hasImFileReference, ImFileDeliveryError, imFileReplyInstruction, recoverImImageReply, recoverWeixinFileReply } from './outboundFile';
+import { canDeliverImFiles, hasImFileReference, imDeliveryInstruction, ImFileDeliveryError, recoverImFileReply, recoverImImageReply } from './outboundFile';
 import { findLegacyPopoMapping } from './popoSessionMapping';
 import type { IMSessionMapping, IMSettings, Platform } from './types';
 import { parseWeixinFileKeys } from './weixinFileReferences';
@@ -1022,7 +1022,7 @@ export class DshImInboundHandler {
     try {
       outcome = await this.runTurnAndAwaitOutcome(sessionId, modelPrompt, {
         turnOptions, isExistingSession,
-        imDeliveryInstruction: imFileReplyInstruction(platform),
+        imDeliveryInstruction: imDeliveryInstruction(platform),
         imSessionTitle: platform === RetainedImPlatform.Feishu && !topic ? groupTitle ?? feishuDirectTitle : undefined,
         agentId,
         cwd: resolvedCwd,
@@ -1075,10 +1075,9 @@ export class DshImInboundHandler {
     }
     const workspace = session.cwd || resolvedCwd;
     let replyText = assistantReply;
-    if (batch.length === 1) {
-      if (platform === RetainedImPlatform.Weixin) {
-        replyText = await recoverWeixinFileReply(latestEvent.text, assistantReply, workspace, session.messages?.filter(m => beforeMessageIds.has(m.id)));
-      } else if (platform === RetainedImPlatform.WeCom || platform === RetainedImPlatform.Feishu || platform === RetainedImPlatform.DingTalk) {
+    if (canDeliverImFiles(platform) && latestEvent.chatType !== ImPeerKind.Group && batch.length === 1) {
+      replyText = await recoverImFileReply(latestEvent.text, assistantReply, workspace, session.messages?.filter(m => beforeMessageIds.has(m.id)));
+      if (replyText === assistantReply && (platform === RetainedImPlatform.WeCom || platform === RetainedImPlatform.Feishu || platform === RetainedImPlatform.DingTalk)) {
         replyText = recoverImImageReply(latestEvent.text, assistantReply, workspace);
       }
     }

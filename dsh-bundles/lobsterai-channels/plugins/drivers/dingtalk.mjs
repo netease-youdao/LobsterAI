@@ -6,6 +6,7 @@ import { DirectRecipientStore } from './direct-recipient-store.mjs';
 import {
   createTimeoutSignal,
   detectImageMime,
+  sniffImageMime,
   downloadFileAttachment,
   fetchBinaryWithLimit,
   isImageAttachment,
@@ -505,28 +506,28 @@ export class DingTalkChannelDriver extends BaseChannelDriver {
     return { messageId };
   }
 
-  async sendFile({ chatId, file, replyContext }) {
-    const route = this.cardRoute(chatId, replyContext);
-    if (!route.cardTarget || !this.clientId || !this.clientSecret) throw new Error('DingTalk file delivery requires a bot and a recipient');
-    const token = await this.getAppAccessToken();
-
-    // Media upload uses the legacy OAPI credential. A raw media ID is not a preview URL.
-    const authUrl = new URL('/gettoken', DINGTALK_OAPI_BASE);
-    authUrl.search = new URLSearchParams({ appkey: this.clientId, appsecret: this.clientSecret }).toString();
-    const auth = await fetch(authUrl, { signal: AbortSignal.timeout(API_TIMEOUT_MS) });
-    const grant = await auth.json();
-    if (!auth.ok || grant.errcode !== 0 || !grant.access_token) throw new Error('DingTalk media authorization failed: ' + (grant.errcode || auth.status));
+  async sendFile({ chatId, replyContext, file }) {
+    const { cardTarget: target, isGroup } = this.cardRoute(chatId, replyContext);
+    if (!target || !this.clientId || !this.clientSecret) throw new Error('DingTalk file delivery requires bot credentials and a recipient');
+    const tokenUrl = new URL('/gettoken', DINGTALK_OAPI_BASE);
+    tokenUrl.search = new URLSearchParams({ appkey: this.clientId, appsecret: this.clientSecret }).toString();
+    const tokenResponse = await fetch(tokenUrl, { signal: AbortSignal.timeout(API_TIMEOUT_MS) });
+    const auth = await tokenResponse.json();
+    if (!tokenResponse.ok || auth.errcode !== 0 || !auth.access_token) throw new Error('DingTalk media authentication failed');
+    const bytes = Buffer.from(file.dataBase64, 'base64');
+    const format = sniffImageMime(bytes);
+    const image = format && ['jpg', 'png', 'gif', 'bmp'].includes(format.ext) && bytes.length <= 10 * 1024 * 1024;
     const uploadUrl = new URL('/media/upload', DINGTALK_OAPI_BASE);
-    uploadUrl.search = new URLSearchParams({ access_token: grant.access_token, type: 'file' }).toString();
+    uploadUrl.search = new URLSearchParams({ access_token: auth.access_token, type: image ? 'image' : 'file' }).toString();
     const form = new FormData();
-    form.set('media', new Blob([Buffer.from(file.dataBase64, 'base64')]), file.name);
+    form.append('media', new Blob([bytes], { type: image ? format.mimeType : 'application/octet-stream' }), file.name);
     const upload = await fetch(uploadUrl, { method: 'POST', body: form, signal: AbortSignal.timeout(API_TIMEOUT_MS) });
-    const result = await upload.json();
-    if (!upload.ok || result.errcode !== 0 || !result.media_id) throw new Error('DingTalk media upload failed: ' + (result.errcode || upload.status));
-
-    return this.sendRobotMessage(token, route.isGroup, route.cardTarget, 'sampleFile', {
-      mediaId: result.media_id, fileName: file.name, fileType: extname(file.name).slice(1) || 'file',
-    });
+    const media = await upload.json();
+    if (!upload.ok || media.errcode || !media.media_id) throw new Error('DingTalk media upload failed: ' + (media.errmsg || upload.status));
+    const param = image ? { photoURL: media.media_id } : {
+      mediaId: media.media_id, fileName: file.name, fileType: extname(file.name).slice(1) || 'file',
+    };
+    return this.sendProactive(await this.getAppAccessToken(), target, isGroup, image ? 'sampleImageMsg' : 'sampleFile', param);
   }
 
   async sendMessage({ chatId, text, replyContext }) {
@@ -570,19 +571,18 @@ export class DingTalkChannelDriver extends BaseChannelDriver {
     }
     token ??= await this.getAppAccessToken();
     const useMarkdown = !plain && (groupMode === 'markdown' || /^[#*>-]|[*_`#\[\]\n]/.test(content));
-    return this.sendRobotMessage(token, isGroup, isGroup ? target : staffId || target,
+    return this.sendProactive(token, isGroup ? target : staffId || target, isGroup,
       useMarkdown ? 'sampleMarkdown' : 'sampleText', useMarkdown ? markdown : { content });
   }
 
-  async sendRobotMessage(token, isGroup, recipient, msgKey, params) {
+  async sendProactive(token, target, isGroup, msgKey, msgParam) {
     const url = isGroup
       ? `${DINGTALK_API_BASE}/v1.0/robot/groupMessages/send`
       : `${DINGTALK_API_BASE}/v1.0/robot/oToMessages/batchSend`;
     const body = {
       robotCode: this.clientId,
-      ...(isGroup ? { openConversationId: recipient } : { userIds: [recipient] }),
-      msgKey,
-      msgParam: JSON.stringify(params),
+      ...(isGroup ? { openConversationId: target } : { userIds: [target] }),
+      msgKey, msgParam: JSON.stringify(msgParam),
     };
     const res = await fetch(url, {
       method: 'POST',

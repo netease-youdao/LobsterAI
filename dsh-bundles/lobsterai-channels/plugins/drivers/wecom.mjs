@@ -492,17 +492,16 @@ export class WeComChannelDriver extends BaseChannelDriver {
 
   async sendFile({ chatId, file }) {
     const bytes = Buffer.from(file.dataBase64, 'base64');
+    const imageLimit = this.webhookUrl ? 2 * 1024 * 1024 : 10 * 1024 * 1024;
     const image = sniffImageMime(bytes);
-    // Larger originals and formats the bot cannot preview can still be opened as files.
-    const type = image && ['png', 'jpg'].includes(image.ext) && bytes.length <= 2 * 1024 * 1024 ? 'image' : 'file';
-    const md5 = createHash('md5').update(bytes).digest('hex');
+    const kind = image && ['png', 'jpg'].includes(image.ext) && bytes.length <= imageLimit ? 'image' : 'file';
     if (this.usesAiBotWs) {
       const send = (cmd, body) => this.sendWsFrameWithAck(cmd, generateReqId(cmd), body);
       const chunkSize = 512 * 1024;
       const totalChunks = Math.max(1, Math.ceil(bytes.length / chunkSize));
       const init = await send('aibot_upload_media_init', {
-        type, filename: file.name, total_size: bytes.length, total_chunks: totalChunks,
-        md5,
+        type: kind, filename: file.name, total_size: bytes.length, total_chunks: totalChunks,
+        md5: createHash('md5').update(bytes).digest('hex'),
       });
       const uploadId = init.body?.upload_id;
       if (!uploadId) throw new Error('WeCom file upload did not return an upload ID');
@@ -515,30 +514,35 @@ export class WeComChannelDriver extends BaseChannelDriver {
       const finish = await send('aibot_upload_media_finish', { upload_id: uploadId });
       const mediaId = finish.body?.media_id;
       if (!mediaId) throw new Error('WeCom file upload did not return a media ID');
-      await send('aibot_send_msg', { chatid: chatId, msgtype: type, [type]: { media_id: mediaId } });
+      await send('aibot_send_msg', { chatid: chatId, msgtype: kind, [kind]: { media_id: mediaId } });
       return { delivered: true };
     }
 
-    const tokenQuery = this.webhookUrl ? '' : '?access_token=' + encodeURIComponent(await this.getAccessToken());
-    let mediaBody;
-    if (this.webhookUrl && type === 'image') {
-      mediaBody = { base64: file.dataBase64, md5 };
-    } else {
-      const uploadUrl = new URL(this.webhookUrl || WECOM_API_BASE + '/cgi-bin/media/upload' + tokenQuery);
-      if (this.webhookUrl) uploadUrl.pathname = '/cgi-bin/webhook/upload_media';
-      uploadUrl.searchParams.set('type', type);
-      const form = new FormData();
-      form.append('media', new Blob([bytes]), file.name);
-      const upload = await fetch(uploadUrl, { method: 'POST', body: form });
-      const media = await upload.json();
-      if (!upload.ok || media.errcode || !media.media_id) throw new Error('WeCom file upload failed: ' + (media.errmsg || upload.status));
-      mediaBody = { media_id: media.media_id };
+    if (this.webhookUrl && kind === 'image') {
+      const response = await fetch(this.webhookUrl, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ msgtype: kind, image: {
+          base64: file.dataBase64, md5: createHash('md5').update(bytes).digest('hex'),
+        } }),
+      });
+      const receipt = await response.json();
+      if (!response.ok || receipt.errcode !== 0) throw new Error('WeCom image delivery failed: ' + (receipt.errmsg || response.status));
+      return { delivered: true };
     }
+    const tokenQuery = this.webhookUrl ? '' : '?access_token=' + encodeURIComponent(await this.getAccessToken());
+    const uploadUrl = new URL(this.webhookUrl || WECOM_API_BASE + '/cgi-bin/media/upload' + tokenQuery);
+    if (this.webhookUrl) uploadUrl.pathname = '/cgi-bin/webhook/upload_media';
+    uploadUrl.searchParams.set('type', kind);
+    const form = new FormData();
+    form.append('media', new Blob([bytes]), file.name);
+    const upload = await fetch(uploadUrl, { method: 'POST', body: form });
+    const media = await upload.json();
+    if (!upload.ok || media.errcode || !media.media_id) throw new Error('WeCom file upload failed: ' + (media.errmsg || upload.status));
     const send = await fetch(this.webhookUrl || WECOM_API_BASE + '/cgi-bin/message/send' + tokenQuery, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         ...(!this.webhookUrl ? { touser: chatId, agentid: Number(this.config.agentId || 0) } : {}),
-        msgtype: type, [type]: mediaBody,
+        msgtype: kind, [kind]: { media_id: media.media_id },
       }),
     });
     const result = await send.json();
