@@ -33,6 +33,34 @@ function message(store: RemoteStore, content: string): void {
 afterEach(() => { for (const db of databases.splice(0)) if (db.open) db.close(); for (const dir of directories.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
 
 describe('durable ownership and synchronization', () => {
+  it('temporarily prioritizes a committed mobile create for its owner without changing decision priority', () => {
+    const store = fixture();
+    const prepare = (id: string) => {
+      store.db.prepare("INSERT INTO cowork_sessions VALUES (?,?,1,1,'idle')").run(id, id);
+      store.assignNew(id, owner, 'remote_command');
+    };
+    store.transaction(() => prepare('mobile'));
+    expect(() => store.transaction(() => { prepare('rolled-back'); throw new Error('rollback'); })).toThrow('rollback');
+    expect(store.interactivePrioritySessionIds(owner)).toEqual(['mobile']);
+    expect(store.interactivePrioritySessionIds(other)).toEqual([]);
+    expect(store.decisionPrioritySessionIds(owner)).toEqual([]);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
+    try { expect(store.interactivePrioritySessionIds(owner)).toEqual([]); } finally { clock.mockRestore(); }
+  });
+  it('finds a newly unfrozen mobile task while the background cursor is on a later page', () => {
+    const store = fixture(':memory:', false, true);
+    store.setEnabledOwner(owner);
+    for (let i = 0; i < 70; i++) create(store, 'backlog-' + i);
+    store.transaction(() => {
+      store.db.prepare("INSERT INTO cowork_sessions VALUES ('mobile','Mobile',1,1,'idle')").run();
+      store.assignNew('mobile', owner, 'remote_command');
+    });
+    store.refreshProjectionHints();
+    store.freezeMigration('mobile');
+    expect(store.nextProjectionWork()?.sessionId).not.toBe('mobile');
+    store.unfreezeMigration('mobile');
+    expect(store.nextProjectionWork()?.sessionId).toBe('mobile');
+  });
   it('reads core remote identity without decoding damaged history or exposing its watermarks', () => {
     const store = fixture(); create(store, 's');
     store.db.prepare("INSERT INTO remote_projection VALUES ('s','bad','hash',1,'{')").run();

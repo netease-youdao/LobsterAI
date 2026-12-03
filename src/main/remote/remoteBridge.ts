@@ -2074,7 +2074,7 @@ export class RemoteBridge {
     return this.owner && this.registration ? { owner: this.owner, target: this.remoteEnvironment(), deviceId: this.registration.deviceId } : null;
   }
   private historyPriority(context: TaskSyncContext): { preferred: string[]; importsFull: boolean } {
-    const preferred = this.deps.store.decisionPrioritySessionIds(context.owner).filter(id =>
+    const preferred = this.deps.store.interactivePrioritySessionIds(context.owner).filter(id =>
       !this.taskMemoryBlocks.has(id) && this.availability.historyOwnership(id).state === HistoryOwnership.Unowned);
     return { preferred, importsFull: preferred.length > 0 && this.activeImportCount(context) >= MAX_ACTIVE_IMPORTS };
   }
@@ -2867,13 +2867,19 @@ export class RemoteBridge {
         manifest = { partCount: parts.length, recordCounts, manifestHash: payloadHash(parts.map(({ partNo, payloadHash: hash, byteSize }) => ({ partNo, payloadHash: hash, byteSize }))) };
         baseSourceSeq = snapshot.baseSourceSeq; snapshotEpoch = snapshot.snapshotEpoch;
       } else {
-        const identity = this.importSnapshots.identity(row.local_id, this.owner!, this.registration!.deviceId, this.remoteEnvironment());
-        const packaged = await this.importSnapshots.create(importId, identity, current);
+        const firstImport = !state && row.ack_seq === 0 && row.server_seq === '0' && !row.stream_epoch;
+        const identity = this.importSnapshots.identity(row.local_id, this.owner!, this.registration!.deviceId, this.remoteEnvironment(), firstImport);
+        if (identity.publishedPrefix) this.deps.store.holdInitialProjection(row.local_id);
         try {
-          assertCurrent();
-          if (!this.importSnapshots.matches(identity)) throw new RemoteImportSnapshotError('REMOTE_IMPORT_CONTEXT_CHANGED');
-        } catch (error) { await this.importSnapshots.release(packaged.fileSet); throw error; }
-        parts = packaged.parts; manifest = packaged.manifest; fileSet = packaged.fileSet;
+          const packaged = await this.importSnapshots.create(importId, identity, current);
+          try {
+            assertCurrent();
+            if (!this.importSnapshots.matches(identity)) throw new RemoteImportSnapshotError('REMOTE_IMPORT_CONTEXT_CHANGED');
+          } catch (error) { await this.importSnapshots.release(packaged.fileSet); throw error; }
+          parts = packaged.parts; manifest = packaged.manifest; fileSet = packaged.fileSet;
+        } finally {
+          if (identity.publishedPrefix) this.deps.store.releaseInitialProjection(row.local_id);
+        }
         baseSourceSeq = identity.sourceSeq; snapshotEpoch = identity.snapshotEpoch;
       }
       const prepared: SavedImport = { reason: migration ? 'protocol_upgrade' : this.deps.store.get<string>(`snapshotReason:${row.local_id}`) || 'initial_sync', projectionVersion: this.projectionVersion, replyProjection: this.replySupported, replyModelLabel: this.replyModelLabelSupported, importId, sessionId: row.session_id,

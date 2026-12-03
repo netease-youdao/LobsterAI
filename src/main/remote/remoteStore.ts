@@ -100,6 +100,18 @@ export class RemoteStore {
   private taskProjectionEligibility: ((id: string) => boolean) | null = null;
   private projectionCandidateOffset = 0;
   private projectionPriorityIds: string[] = [];
+  private readonly mobileCreates = new Map<string, { owner: RemoteOwner; until: number;
+    published?: { work: ProjectionWork; revision: number; sourceSeq: number; epoch: number; sessionId: string } }>();
+  interactivePrioritySessionIds(owner: RemoteOwner): string[] {
+    const decisions = this.decisionPrioritySessionIds(owner);
+    if (decisions.length) return decisions;
+    const recent: string[] = [];
+    for (const [id, task] of this.mobileCreates) {
+      if (task.until <= Date.now()) this.mobileCreates.delete(id);
+      else if (sameOwner(owner, task.owner)) recent.push(id);
+    }
+    return recent;
+  }
   private readonly recentDecisions = new Map<string, number>();
   decisionPrioritySessionIds(owner: RemoteOwner): string[] {
     const now = Date.now();
@@ -391,7 +403,7 @@ export class RemoteStore {
   refreshProjectionHints(): void {
     if (!this.synchronizationReady) return;
     this.db.transaction(() => {
-      const preferred = this.enabledOwner ? this.decisionPrioritySessionIds(this.enabledOwner) : [];
+      const preferred = this.enabledOwner ? this.interactivePrioritySessionIds(this.enabledOwner) : [];
       const priority = preferred.length ? 'CASE WHEN r.session_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END,' : '';
       const rows = this.db.prepare(`SELECT r.session_id,r.revision FROM remote_session_revisions r
         LEFT JOIN remote_projection_scan s ON s.session_id=r.session_id
@@ -517,7 +529,7 @@ export class RemoteStore {
   nextProjectionWork(): ProjectionWork | null {
     if (!this.questionEvidenceHealthy()) return null;
     if (!this.enabledOwner || !this.options.deferredProjection || this.securityRecoveryRequired) return null;
-    const preferred = this.projectionPriorityIds.length ? this.projectionPriorityIds : this.decisionPrioritySessionIds(this.enabledOwner);
+    const preferred = this.projectionPriorityIds.length ? this.projectionPriorityIds : this.interactivePrioritySessionIds(this.enabledOwner);
     const priority = preferred.length ? 'CASE WHEN d.session_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END,' : '';
     const useUpdatedAt = this.sessionHasUpdatedAt();
     const query = this.db.prepare(`SELECT d.session_id FROM (
@@ -531,16 +543,21 @@ export class RemoteStore {
         AND (f.session_id IS NULL OR (f.reason NOT IN ('REMOTE_PROJECTION_BUDGET','REMOTE_PROJECTION_PUBLICATION_INVALID') AND f.revision<>r.revision) OR f.retry_at<=?)
       ORDER BY ${priority}
         r.dirty_at,${useUpdatedAt ? 'COALESCE(c.updated_at,0) DESC,' : ''}d.session_id LIMIT 50 OFFSET ?`);
-    const readCandidates = (): Array<{ session_id: string }> => query.all(this.enabledOwner!.userId, this.enabledOwner!.scopeKey,
-      Date.now(), Date.now(), ...(priority ? [JSON.stringify(preferred)] : []), this.projectionCandidateOffset) as Array<{ session_id: string }>;
-    let candidates = readCandidates();
-    if (!candidates.length && this.projectionCandidateOffset > 0) {
+    const readCandidates = (offset: number): Array<{ session_id: string }> => query.all(this.enabledOwner!.userId, this.enabledOwner!.scopeKey,
+      Date.now(), Date.now(), ...(priority ? [JSON.stringify(preferred)] : []), offset) as Array<{ session_id: string }>;
+    let page = readCandidates(this.projectionCandidateOffset);
+    if (!page.length && this.projectionCandidateOffset > 0) {
       this.projectionCandidateOffset = 0;
-      candidates = readCandidates();
+      page = readCandidates(0);
     }
+    // A mobile task can become eligible again after its initial migration unfreezes.
+    // The background cursor must still advance when every preferred task is blocked.
+    const priorityHead = preferred.length && this.projectionCandidateOffset > 0
+      ? readCandidates(0).filter(row => preferred.includes(row.session_id) && !page.some(item => item.session_id === row.session_id)) : [];
+    const candidates = [...priorityHead, ...page];
     let skipped = 0;
     for (const { session_id: id } of candidates) {
-      if (!this.canProjectTask(id)) { skipped++; continue; }
+      if (this.initialProjectionHeld(id) || !this.canProjectTask(id)) { skipped++; continue; }
       const publication = this.db.prepare('SELECT * FROM remote_projection_publications WHERE session_id=?').get(id) as
         { path: string; source_seq: number; revision: number; digest: string } | undefined;
       try {
@@ -576,7 +593,7 @@ export class RemoteStore {
         this.projectionFaultEpochs.set(work, projectionFault(this.db, id)?.epoch ?? null);
         // Rotate after service: a continuously dirty old task must not monopolize
         // the single projection worker. Explicit quit priority keeps its existing order.
-        this.projectionCandidateOffset = preferred.includes(id) ? 0 : this.projectionCandidateOffset + skipped + 1;
+        this.projectionCandidateOffset = preferred.includes(id) ? 0 : this.projectionCandidateOffset + Math.max(0, skipped - priorityHead.length) + 1;
         return work;
       } catch (error) {
         if (typeof (error as { code?: unknown })?.code === 'string' && /^SQLITE_(?:CORRUPT|NOTADB|FULL|IOERR)/u.test(String((error as { code: string }).code))) throw error;
@@ -588,7 +605,7 @@ export class RemoteStore {
         remoteDiagnosticLog('remote.record.quarantined', { localSessionId: id, lane: 'history', reason: 'RECORD_INVALID', error }, 'warn');
       }
     }
-    this.projectionCandidateOffset = candidates.length < 50 ? 0 : this.projectionCandidateOffset + skipped;
+    this.projectionCandidateOffset = page.length < 50 ? 0 : this.projectionCandidateOffset + Math.max(0, skipped - priorityHead.length);
     return null;
   }
   projectionWorkCurrent(work: ProjectionWork): boolean {
@@ -615,6 +632,33 @@ export class RemoteStore {
   recordProjectionFailure(sessionId: string, reason: string): void {
     recordProjectionFault(this.db, sessionId, reason, this.projectionRevision(sessionId),
       ['REMOTE_PROJECTION_BUDGET', 'REMOTE_PROJECTION_PUBLICATION_INVALID'].includes(reason) ? Number.MAX_SAFE_INTEGER : Date.now() + 30_000);
+  }
+  private readonly initialProjectionHolds = new Set<string>();
+  holdInitialProjection(id: string): void { this.initialProjectionHolds.add(id); }
+  releaseInitialProjection(id: string): void { this.initialProjectionHolds.delete(id); }
+  initialProjectionHeld(id: string): boolean { return this.initialProjectionHolds.has(id); }
+
+  rememberInitialProjection(work: ProjectionWork, revision: number, sourceSeq: number, epoch: number): void {
+    const task = this.mobileCreates.get(work.sessionId);
+    if (!task || task.until <= Date.now()) return;
+    const row = this.sync(work.sessionId);
+    if (row?.needs_snapshot && row.ack_seq === 0 && row.server_seq === '0' && !row.stream_epoch && row.source_seq === sourceSeq) {
+      task.published = { work, revision, sourceSeq, epoch, sessionId: row.session_id };
+    }
+  }
+  /** A completed publication is a consistent prefix even while the model writes its next revision.
+   * Only the new mobile task can use it, under the same ownership, privacy and projection configuration. */
+  initialMobileProjection(id: string): { revision: number } | null {
+    const task = this.mobileCreates.get(id), cut = task?.published;
+    if (!task || task.until <= Date.now() || !cut) return null;
+    const row = this.sync(id);
+    if (!row?.needs_snapshot || row.ack_seq || row.server_seq !== '0' || row.stream_epoch || row.migration_frozen
+      || row.session_id !== cut.sessionId || row.source_seq !== cut.sourceSeq || this.projectionPublishing(id)
+      || (this.get<number>(`snapshotEpoch:${id}`) || 0) !== cut.epoch || this.needsPrivacyRebuild(id)
+      || !this.projectionWorkCurrent(cut.work) || !sameOwner(task.owner, this.owner(id))
+      || stableJson(cut.work.agent) !== stableJson(this.currentAgentSummary(id))
+      || !this.db.prepare('SELECT 1 FROM cowork_sessions WHERE id=?').get(id)) return null;
+    return { revision: cut.revision };
   }
   finishProjection(work: ProjectionWork, revision: number): void {
     this.db.prepare('DELETE FROM remote_privacy_rebuilds WHERE session_id=? AND revision<=?').run(work.sessionId, revision);
@@ -1168,6 +1212,11 @@ export class RemoteStore {
     this.signOwnership(sessionId, owner);
     if (syncEnabled) {
       this.db.prepare('INSERT INTO remote_sync(local_id,session_id) VALUES (?,?)').run(sessionId, randomUUID());
+      if (source === 'remote_command') this.afterCommit(() => {
+        if (this.mobileCreates.size >= 16) this.mobileCreates.delete(this.mobileCreates.keys().next().value!);
+        this.mobileCreates.set(sessionId, { owner: { ...owner }, until: Date.now() + 60_000 });
+        this.projectionCandidateOffset = 0;
+      });
     }
   }
   inheritNew(sessionId: string, parentId: string, syncEnabled?: boolean): void {
