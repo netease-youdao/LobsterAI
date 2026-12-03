@@ -5,7 +5,7 @@
 import React, { useMemo } from 'react';
 
 import type { Artifact } from '../../types/artifact';
-import { PREVIEWABLE_ARTIFACT_TYPES } from '../../types/artifact';
+import { isConversationPreview } from '../../types/artifact';
 import { type CoworkMessage, CoworkSessionStatusValue } from '../../types/cowork';
 import type { MarketplaceKit } from '../../types/kit';
 import type { Skill } from '../../types/skill';
@@ -120,7 +120,7 @@ const ConversationTurnsView: React.FC<ConversationTurnsViewProps> = ({
           }
         }
         const turnArtifacts = artifacts.filter(
-          a => turnMessageIds.has(a.messageId) && PREVIEWABLE_ARTIFACT_TYPES.has(a.type)
+          a => turnMessageIds.has(a.messageId) && isConversationPreview(a)
         );
 
         const turnContent = (

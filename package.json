@@ -38,9 +38,10 @@
     "better-sqlite3@13.0.3": false
   },
   "scripts": {
-    "dev": "vite",
+    "dev": "npm run build:previews && vite",
     "prebuild": "node scripts/generate-keyfrom-build-info.cjs && node scripts/word-third-party-notices.cjs && node scripts/sheet-third-party-notices.cjs",
-    "build": "tsc && cross-env NODE_OPTIONS=--max-old-space-size=6144 vite build && vite build --config vite.thumbnail.config.ts",
+    "build": "tsc && cross-env NODE_OPTIONS=--max-old-space-size=6144 vite build && npm run build:previews",
+    "build:previews": "vite build --config vite.thumbnail.config.ts",
     "lint": "eslint src/",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
@@ -51,8 +52,8 @@
     "build:skill:email": "cd SKILLs/imap-smtp-email && npm install --production",
     "build:skills": "npm run build:skill:email",
     "start:electron": "cross-env NODE_ENV=development ELECTRON_START_URL=http://localhost:5175 electron .",
-    "wait:electron:dev": "wait-on -v -t 120000 http://localhost:5175 dist-electron/main.js dist-electron/preload.js dist-electron/wordPanelPreload.js dist-electron/appQuitConfirmationPreload.js dist-electron/browserAnnotationPreload.js dist-electron/agentBrowserCredentialPreload.js dist-electron/manualCredentialCapturePreload.js dist-electron/remoteFileSnapshotWorker.cjs dist-electron/remoteProjectionWorker.js dist-electron/remoteLiveProjectionWorker.js dist-electron/remoteNetworkWorker.js dist-electron/remoteDisplayHealthWorker.js dist-electron/remoteSecurityJournalWorker.js dist-electron/remoteImportSnapshotWorker.js dist-electron/remoteHistoryGuardWorker.cjs",
-    "electron:dev": "rimraf dist-electron && npm run compile:electron && concurrently --kill-others \"vite --port 5175 --strictPort\" \"npm run wait:electron:dev && npm run start:electron\"",
+    "wait:electron:dev": "wait-on -v -t 120000 http://localhost:5175 dist-electron/main.js dist-electron/preload.js dist-electron/wordPanelPreload.js dist-electron/appQuitConfirmationPreload.js dist-electron/browserAnnotationPreload.js dist-electron/agentBrowserCredentialPreload.js dist-electron/manualCredentialCapturePreload.js dist-electron/remoteFileSnapshotWorker.cjs dist-electron/remoteWorkbookPreviewWorker.js dist-electron/remoteProjectionWorker.js dist-electron/remoteLiveProjectionWorker.js dist-electron/remoteNetworkWorker.js dist-electron/remoteDisplayHealthWorker.js dist-electron/remoteSecurityJournalWorker.js dist-electron/remoteImportSnapshotWorker.js dist-electron/remoteHistoryGuardWorker.cjs",
+    "electron:dev": "rimraf dist-electron && npm run compile:electron && npm run build:previews && concurrently --kill-others \"vite --port 5175 --strictPort\" \"npm run wait:electron:dev && npm run start:electron\"",
     "electron:dev:inspect": "cross-env ELECTRON_OPEN_DEVTOOLS=1 npm run electron:dev",
     "electron:dev:dsh": "npm run dsh:runtime:host && npm run electron:dev",
     "postinstall": "patch-package --error-on-fail",

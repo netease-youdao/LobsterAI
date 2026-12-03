@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { ShareDeploymentCandidateSource } from '../../shared/shareDeployment/constants';
-import { type Artifact, ArtifactTypeValue } from '../types/artifact';
+import { type Artifact, ArtifactTypeValue, isConversationPreview } from '../types/artifact';
 import type { CoworkMessage } from '../types/cowork';
 import { collectSessionArtifacts, loadDetectedFileArtifact } from './artifactDetection';
 
@@ -222,5 +222,31 @@ describe('loadDetectedFileArtifact', () => {
 
     expect(dialog.readFileAsDataUrl).toHaveBeenCalledWith(`${CWD}/notes.md`);
     expect(loaded?.content).toBe('# hi');
+  });
+});
+
+describe('explicitly delivered source files', () => {
+  test('shows declared source or unknown text and excludes ordinary links, helper scripts and examples', () => {
+    const use = editToolUse('tool', CWD + '/helper.tsx');
+    const result = toolResult(use);
+    result.metadata = { ...result.metadata, isFinal: true };
+    const content = [
+      '[Code](build.gradle)', 'MEDIA: ' + CWD + '/.env', 'MEDIA: ' + CWD + '/README', 'MEDIA: ' + CWD + '/notes.custom',
+      '```', 'MEDIA: ' + CWD + '/example.py', '```', 'MEDIA: ' + CWD + '/archive.zip',
+    ].join('\n');
+    const files = collectSessionArtifacts([use, result, assistantMessage('final', content)], 's', CWD);
+    expect(files.filter(isConversationPreview).map(item => item.fileName).sort()).toEqual(['.env', 'README', 'build.gradle', 'notes.custom']);
+    expect(collectSessionArtifacts([assistantMessage('plain', '[Browse](sample.py)')], 's', CWD).filter(isConversationPreview)).toEqual([]);
+  });
+  test('reads bounded display content and requires a positive UTF-8 result for a delivered source', async () => {
+    const file = { ...collectSessionArtifacts([assistantMessage('end', 'MEDIA: ' + CWD + '/sample.random')], 's', CWD)[0] };
+    const readTextFile = vi.fn().mockResolvedValueOnce({ success: true, content: 'text', validUtf8Text: true })
+      .mockResolvedValueOnce({ success: true, content: 'text', validUtf8Text: false });
+    vi.stubGlobal('window', { electron: { dialog: { readTextFile } } });
+    try {
+      expect(await loadDetectedFileArtifact(file, CWD)).toMatchObject({ content: 'text', explicitDelivery: true });
+      expect(await loadDetectedFileArtifact(file, CWD)).toBeNull();
+      expect(readTextFile).toHaveBeenCalledWith(CWD + '/sample.random', true);
+    } finally { vi.unstubAllGlobals(); }
   });
 });

@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 
+import { isWorkspaceEnvFileName } from '../../shared/artifactPreview/textFormats';
 import {
   HtmlShareSourceType,
   type HtmlShareSourceType as HtmlShareSourceTypeValue,
@@ -328,6 +329,7 @@ export class LibraryIndexService {
     const indexed = await this.resolveIndexedFile(
       resolvedPath,
       candidate.origin ?? LibraryOrigin.Conversation,
+      validateIndexed && (candidate.detectedType === 'text' || candidate.detectedType === 'code') ? candidate.detectedType : undefined,
     );
     if (!indexed) return null;
     assertCurrentOwner?.();
@@ -342,6 +344,7 @@ export class LibraryIndexService {
   private async resolveIndexedFile(
     rawFilePath: string,
     origin: LocalArtifactItem['origin'],
+    verifiedTextType?: 'code' | 'text',
   ): Promise<LibraryIndexedFile | null> {
     const absolutePath = path.resolve(rawFilePath);
     const realPath = await fs.promises.realpath(absolutePath);
@@ -349,7 +352,7 @@ export class LibraryIndexService {
     const stats = await fs.promises.stat(realPath);
     if (!stats.isFile()) return null;
     const extension = path.extname(realPath).toLowerCase();
-    const artifactType = getLibraryArtifactTypeForExtension(extension);
+    const artifactType = isWorkspaceEnvFileName(path.basename(realPath)) ? LibraryArtifactType.Code : verifiedTextType ?? getLibraryArtifactTypeForExtension(extension);
     if (!artifactType) return null;
     const normalizedPath = path.normalize(realPath);
     const pathKey = process.platform === 'win32'

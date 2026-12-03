@@ -1,3 +1,7 @@
+import { declaredArtifactFiles, hasSuccessfulFileProducer } from '../../shared/artifactPreview/declaredFiles';
+import { isWorkspaceEnvFileName, KNOWN_TEXT_FILENAMES } from '../../shared/artifactPreview/textFormats';
+import { getLibraryArtifactTypeForExtension } from '../../shared/library/constants';
+import { isRemotePreviewCandidate } from '../../shared/remote/files';
 import { type Artifact, ArtifactTypeValue } from '../types/artifact';
 import type { CoworkMessage } from '../types/cowork';
 import {
@@ -72,9 +76,55 @@ export function collectSessionArtifacts(
   const pushMediaFileArtifact = (artifact: Artifact, seenFilePaths: Set<string>) => {
     pushFileArtifactIfNew(absolutize(artifact), seenFilePaths);
   };
+  let turn: CoworkMessage[] = [];
+  const explicitReplies = new Map<string, boolean>();
+  const finishTurn = (): void => {
+    const reply = [...turn].reverse().find(item => item.type === 'assistant' && !item.metadata?.isThinking);
+    if (reply && !reply.metadata?.isStreaming) explicitReplies.set(reply.id, hasSuccessfulFileProducer(turn));
+  };
+  for (const message of messages) {
+    if (message.type === 'user') { finishTurn(); turn = []; }
+    else turn.push(message);
+  }
+  finishTurn();
+
   for (const msg of messages) {
     if (msg.type === 'assistant' && !msg.metadata?.isThinking && msg.content) {
       const seenFilePaths = new Set<string>();
+      if (explicitReplies.has(msg.id) && msg.content.length <= 65536) {
+        const files = declaredArtifactFiles(msg.content, cwd, (target, markdown, base) => {
+          if (/^(?:\/\/|\\\\|#)|[\u0000-\u001f\u007f]/u.test(target)) return null;
+          if (/^file:/iu.test(target)) {
+            try {
+              const url = new URL(target);
+              if (url.hostname && url.hostname !== 'localhost' || /%2f|%5c/iu.test(url.pathname)) return null;
+              return decodeURIComponent(url.pathname).replace(/^\/([A-Z]:[\\/])/iu, '$1');
+            } catch { return null; }
+          }
+          if (markdown) {
+            if (/%2f|%5c/iu.test(target)) return null;
+            try { target = decodeURIComponent(target); } catch { return null; }
+          }
+          if (/^(?:\/|[a-z]:[\\/])/iu.test(target)) return target;
+          return markdown && base && !/^[a-z][a-z0-9+.-]*:/iu.test(target) ? toAbsoluteArtifactPath(target, base) : null;
+        }, true);
+        for (const { filePath, kind } of files) {
+          if (kind === 'link' && !explicitReplies.get(msg.id)) continue;
+          const fileName = filePath.split(/[\\/]/u).pop() || '';
+          if (!isRemotePreviewCandidate(fileName)) continue;
+          const dot = fileName.lastIndexOf('.');
+          const extension = dot > 0 ? fileName.slice(dot).toLowerCase() : '';
+          const lowerName = fileName.toLowerCase();
+          const known = isWorkspaceEnvFileName(fileName) ? 'code' : getLibraryArtifactTypeForExtension(extension)
+            ?? (Object.prototype.hasOwnProperty.call(KNOWN_TEXT_FILENAMES, lowerName) ? KNOWN_TEXT_FILENAMES[lowerName].type : undefined);
+          // Existing document/media links retain their identities and load paths.
+          if (kind === 'link' && known && known !== 'code' && !['.markdown', '.srt', '.vtt'].includes(extension)) continue;
+          const directory = filePath.slice(0, filePath.length - fileName.length);
+          if (isIgnoredArtifactPath(directory)) continue;
+          pushFileArtifactIfNew({ id: `artifact-delivery-${msg.id}-${seenFilePaths.size}`, sessionId, messageId: msg.id, type: known ?? 'code',
+            filePath, fileName, title: fileName, content: '', createdAt: msg.timestamp, explicitDelivery: true }, seenFilePaths);
+        }
+      }
       const fileLinks = parseFileLinksFromMessage(msg.content, msg.id, sessionId);
       for (const fl of fileLinks) {
         pushLinkedFileArtifact(fl, seenFilePaths);
@@ -203,6 +253,14 @@ export async function loadDetectedFileArtifact(
 ): Promise<Artifact | null> {
   if (!artifact.filePath) return null;
   const absPath = toAbsoluteArtifactPath(artifact.filePath, cwd);
+
+  const fileName = absPath.split(/[\\/]/u).pop() || '';
+  if (isWorkspaceEnvFileName(fileName)) artifact = { ...artifact, type: 'code', language: 'shell' };
+  if (artifact.explicitDelivery && (artifact.type === 'code' || artifact.type === 'text')) {
+    const result = await window.electron.dialog.readTextFile(absPath, true).catch(() => null);
+    if (!result?.success || !result.validUtf8Text) return null;
+    return { ...artifact, filePath: absPath, content: result.truncated ? '' : result.content || '' };
+  }
 
   if (artifact.type === ArtifactTypeValue.Video) {
     return { ...artifact, content: '', filePath: absPath };
