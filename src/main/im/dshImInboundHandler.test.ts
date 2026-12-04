@@ -22,7 +22,7 @@ import type { IMSessionMapping, Platform } from './types';
 
 vi.mock('electron', () => ({ app: { getAppPath: () => process.cwd(), getPath: () => '/private/tmp' } }));
 
-const deliveryOptions = { imDeliveryInstruction: expect.stringContaining('MEDIA:./') };
+const deliveryOptions = { imPlatform: expect.any(String), imDeliveryInstruction: expect.stringContaining('MEDIA:./') };
 
 class FakeRuntime extends EventEmitter {
   startSession = vi.fn(async () => {});
@@ -355,7 +355,7 @@ describe('DshImInboundHandler', () => {
       [RetainedImPlatform.Telegram]: '[Telegram] group:room',
       [RetainedImPlatform.Discord]: '[Discord] ch:room',
     };
-    const options = [{ ...deliveryOptions, imSessionTitle: groupTitles[platform] }];
+    const options = [{ ...deliveryOptions, imPlatform: platform, imSessionTitle: groupTitles[platform] }];
     expect(sessions.get(task)?.title).toBe(groupTitles[platform]);
     expect(runtime.startSession).toHaveBeenCalledWith(task, '[alice] first', expect.objectContaining(options[0]));
     expect(runtime.continueSession.mock.calls).toEqual([
@@ -391,7 +391,7 @@ describe('DshImInboundHandler', () => {
     runtime.continueSession.mockImplementation(async () => { runtime.emit('complete', session.id); });
     runtime.emit('complete', session.id);
     await Promise.all([first, second, third]);
-    const options = { imDeliveryInstruction: expect.stringContaining('lobster_schedule'), imSessionTitle: '[POPO] group:8054099' };
+    const options = { imPlatform: RetainedImPlatform.Popo, imDeliveryInstruction: expect.stringContaining('lobster_schedule'), imSessionTitle: '[POPO] group:8054099' };
     expect(runtime.continueSession.mock.calls).toEqual([[session.id, '[bob] second', options], [session.id, '[carol] third', options]]);
     expect(handler.resolvePopoScheduleGroup(session.id, 'current')).toBeUndefined();
 
