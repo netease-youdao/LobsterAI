@@ -5,10 +5,11 @@ import { resolve } from 'path';
 import { AgentId, AgentOwnerKind } from '../../shared/agent/constants';
 import { explicitAgentModelSelection } from '../../shared/agent/modelSelection';
 import type { ApprovalDecisionOutcome, ApprovalState } from '../../shared/cowork/approval';
+import { CoworkSessionStatusValue } from '../../shared/cowork/constants';
 import { modelPresetModelId, parseModelPresetId, parseModelPresetModelId } from '../../shared/modelPresets/constants';
 import { OpenClawProviderId } from '../../shared/providers/constants';
 import { parseModelThinkingLevel } from '../../shared/providers/modelThinking';
-import type { RemoteOwner } from '../../shared/remote/constants';
+import { type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteInputOperationPhase, RemoteInputReason } from '../../shared/remote/input';
 import { type QuestionDecisionOutcome, RemoteQuestion } from '../../shared/remote/questions';
 import { RemoteTelemetryEvent } from '../../shared/remote/telemetry';
@@ -143,13 +144,19 @@ export class SessionCommandService {
     if (fence && !this.submitting.has(sessionId) && !this.configurationLane.has(sessionId) && this.clearPreparedInput(sessionId, fence.operationId)) {
       return !run || terminal.has(run.status);
     }
-    if (!fence && run?.status !== 'reconciling') return !run || terminal.has(run.status);
+    // A completed desktop stream can request its next turn before the native receipt arrives.
+    const confirmingCompletion = !fence && run?.status === RemoteRunStatus.Running
+      && this.store.getSession(sessionId, 0)?.status === CoworkSessionStatusValue.Completed;
+    if (!fence && run?.status !== RemoteRunStatus.Reconciling && !confirmingCompletion) {
+      return !run || terminal.has(run.status);
+    }
     if (this.submitting.has(sessionId) || this.configurationLane.has(sessionId)) return false;
     if (fence?.gatewayBootId === DSH_REMOTE_BINDING_VERSION ? !this.runtime.queryModelOperation : !this.runtime.querySessionRecovery) return false;
-    const lane = randomUUID(); this.configurationLane.set(sessionId, lane);
     const mapping = this.store.remote.get<{ runId: string; remoteRunId: string; gatewayBootId?: string }>(`gatewayRun:${sessionId}`);
     const gatewayRunId = mapping?.remoteRunId === run?.runId ? mapping?.runId : undefined;
     const isDsh = mapping?.gatewayBootId === DSH_REMOTE_BINDING_VERSION;
+    if (confirmingCompletion && (!isDsh || !gatewayRunId)) return false;
+    const lane = randomUUID(); this.configurationLane.set(sessionId, lane);
     const assertCurrent = (): void => {
       if (generation !== this.ownershipOptions.getGeneration?.() || (actor ? !sameOwner(actor, this.getOwner()) : this.getOwner() !== null)
         || this.store.remote.run(sessionId)?.runId !== run?.runId || payloadHash(this.store.remote.get(`gatewayRun:${sessionId}`)) !== payloadHash(mapping)) {
@@ -205,8 +212,10 @@ export class SessionCommandService {
         const current = this.store.remote.run(sessionId);
         return !current || terminal.has(current.status);
       }
+      // The desktop already consumed the completed stream. Only DSH recovery needs transcript replay.
       const snapshot = await Promise.race([
-        (isDsh ? this.runtime.querySessionRecovery(sessionId, gatewayRunId, fence?.gatewayProcessPid, assertQueryCurrent)
+        (isDsh && !confirmingCompletion
+          ? this.runtime.querySessionRecovery(sessionId, gatewayRunId, fence?.gatewayProcessPid, assertQueryCurrent)
           : this.runtime.querySessionRecovery(sessionId, gatewayRunId, fence?.gatewayProcessPid)).catch((): null => null),
         new Promise<null>(resolve => { timeout = setTimeout(() => resolve(null), 4500); }),
       ]);
@@ -263,7 +272,9 @@ export class SessionCommandService {
           });
         }
       }
-      if (run?.status === 'reconciling' && gatewayRunId && snapshot.runId === gatewayRunId) {
+      const confirmedCompletion = confirmingCompletion && snapshot.status === RemoteRunStatus.Succeeded;
+      if (run && gatewayRunId && snapshot.runId === gatewayRunId
+        && (run.status === RemoteRunStatus.Reconciling || confirmedCompletion)) {
         if (snapshot.status === 'running') {
           const observing = isDsh ? this.runtime.restoreSessionObservation?.(sessionId, run.runId, snapshot, assertCurrent)
             : this.runtime.restoreSessionObservation?.(sessionId, run.runId, snapshot);
