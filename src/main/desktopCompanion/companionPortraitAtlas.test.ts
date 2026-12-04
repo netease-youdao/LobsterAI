@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from 'vitest';
 
-import { findPortraitPoses, findPortraitSubject } from './companionPortraitAtlas';
+import { PetAction } from '../../shared/desktopCompanion/petAtlas';
+import { findPortraitPoses, findPortraitSubject, portraitBodySize, portraitRowScales } from './companionPortraitAtlas';
 
 vi.mock('electron', () => ({ nativeImage: {} }));
 
@@ -17,6 +18,29 @@ function sheet() {
 }
 
 describe('generated companion contact sheets', () => {
+  test('a thin raised prop does not change the measured body size', () => {
+    const width = 16, pixels = Buffer.alloc(width * width * 4);
+    for (let y = 8; y < 14; y++) {
+      for (let x = 4; x < 10; x++) pixels[(y * width + x) * 4 + 3] = 255;
+    }
+    expect(portraitBodySize(pixels, width, width)).toBe(6);
+    for (let y = 1; y <= 8; y++) pixels[(y * width + 9) * 4 + 3] = 255;
+    expect(portraitBodySize(pixels, width, width)).toBe(6);
+  });
+
+  test('fits the same body across actions, without cropping wide props or resizing translucent outliers', () => {
+    const rows = [
+      { action: PetAction.Waving, fitScale: 0.8, standingScale: 0.8, bodyAtFit: 88 },
+      { action: PetAction.Idle, fitScale: 1.2, standingScale: 1, bodyAtFit: 120 },
+      { action: PetAction.Jumping, fitScale: 0.9, standingScale: 0.8, bodyAtFit: 3 },
+    ];
+    const scales = portraitRowScales(rows);
+    expect(scales[0]).toBe(0.8);
+    expect(scales[1]).toBeCloseTo(0.88);
+    expect(scales[2]).toBe(0.8);
+    expect(portraitRowScales(rows.map(row => ({ ...row, bodyAtFit: 0 })))).toEqual([0.8, 1, 0.8]);
+  });
+
   test('locates all 12 padded poses with slightly irregular gutters', () => {
     const { pixels, width, height } = sheet();
     const rows = findPortraitPoses(pixels, width, height);

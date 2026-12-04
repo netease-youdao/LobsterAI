@@ -131,10 +131,47 @@ function cropPose(sheet: NativeImage, bounds: Rectangle): { pose: NativeImage; b
   return { pose, bounds: { ...subject, x: bounds.x + subject.x, y: bounds.y + subject.y } };
 }
 
+/** Largest solid square in the silhouette. Raising a thin arm or umbrella need not shrink the body. */
+export function portraitBodySize(bitmap: Buffer, width: number, height: number): number {
+  const sizes = new Uint16Array(width + 1);
+  let largest = 0;
+  for (let y = 0; y < height; y++) {
+    let diagonal = 0;
+    for (let x = 1; x <= width; x++) {
+      const above = sizes[x];
+      const opaque = bitmap[(y * width + x - 1) * 4 + 3] >= 128;
+      sizes[x] = opaque ? 1 + Math.min(above, sizes[x - 1], diagonal) : 0;
+      largest = Math.max(largest, sizes[x]);
+      diagonal = above;
+    }
+  }
+  return largest;
+}
+
+interface PortraitRowMeasure {
+  action: PetAction;
+  fitScale: number;
+  standingScale: number;
+  bodyAtFit: number;
+}
+
+/** One scale per action preserves its squash, stretch and takeoff. The most constrained prop gets room. */
+export function portraitRowScales(rows: PortraitRowMeasure[]): number[] {
+  const idle = rows.find(row => row.action === PetAction.Idle);
+  if (!idle) throw new Error('Missing the companion standing pose.');
+  const standingBody = (row: PortraitRowMeasure) => row.bodyAtFit * row.standingScale / row.fitScale;
+  const reference = standingBody(idle);
+  // Thin, translucent or radically different silhouettes are unreliable size references.
+  const comparable = (row: PortraitRowMeasure) => reference >= 12 && standingBody(row) >= reference * 0.65
+    && standingBody(row) <= reference * 1.5;
+  const target = Math.max(reference * 0.85, Math.min(reference, ...rows.filter(comparable).map(row => row.bodyAtFit)));
+  return rows.map(row => comparable(row)
+    ? Math.min(row.fitScale, row.standingScale * 1.18, Math.max(row.standingScale * 0.85, target * row.fitScale / row.bodyAtFit))
+    : row.standingScale);
+}
+
 export class CompanionPortraitAtlas {
-  private readonly width = cellW * PET_ATLAS_COLUMNS;
-  private readonly height = cellH * PET_ATLAS_V1_ROWS;
-  private readonly pixels = Buffer.alloc(this.width * this.height * 4);
+  private readonly rows: Array<PortraitRowMeasure & { frames: ReturnType<typeof cropPose>[] }> = [];
   private poster?: Buffer;
 
   add(sheet: PortraitSheet, image: NativeImage): void {
@@ -144,25 +181,39 @@ export class CompanionPortraitAtlas {
       const frames = row.map(bounds => cropPose(image, bounds));
       const action = PORTRAIT_SHEETS[sheet][r];
       const heights = frames.map(f => f.bounds.height).sort((a, b) => a - b);
-      const scale = Math.min(standingH / heights[2], (cellW - 12) / Math.max(...frames.map(f => f.bounds.width)), (baseline - 5) / heights[3]);
-      const ground = Math.max(...frames.map(f => f.bounds.y + f.bounds.height));
-      const distinct = new Set<string>();
-      for (const [col, { pose, bounds }] of frames.entries()) {
-        distinct.add(pose.resize({ width: 16, height: 16 }).toBitmap().toString('base64'));
-        if (action === PetAction.Idle && col === 0) this.poster = pose.resize(bounds.width >= bounds.height ? { width: 256 } : { height: 256 }).toPNG();
-        const w = Math.max(1, Math.round(bounds.width * scale)), h = Math.max(1, Math.round(bounds.height * scale));
-        const bitmap = pose.resize({ width: w, height: h, quality: 'best' }).toBitmap();
-        const x = col * cellW + Math.floor((cellW - w) / 2);
-        const lift = Math.min(action === PetAction.Jumping ? 36 : 7, Math.round((ground - bounds.y - bounds.height) * scale));
-        const y = DEFAULT_PET_ACTION_SPECS[action].row * cellH + Math.max(1, baseline - h - lift);
-        for (let j = 0; j < h; j++) bitmap.copy(this.pixels, ((y + j) * this.width + x) * 4, j * w * 4, (j + 1) * w * 4);
-      }
+      const fitScale = Math.min((cellW - 12) / Math.max(...frames.map(f => f.bounds.width)), (baseline - 5) / heights[3]);
+      const standingScale = Math.min(standingH / heights[2], fitScale);
+      const distinct = new Set(frames.map(({ pose }) => pose.resize({ width: 16, height: 16 }).toBitmap().toString('base64')));
       if (distinct.size < 2) throw new Error('The ' + action + ' row repeats one identical pose.');
+      const bodies = frames.map(({ pose, bounds }) => {
+        const w = Math.max(1, Math.round(bounds.width * fitScale)), h = Math.max(1, Math.round(bounds.height * fitScale));
+        return portraitBodySize(pose.resize({ width: w, height: h }).toBitmap(), w, h);
+      }).sort((a, b) => a - b);
+      this.rows.push({ action, frames, fitScale, standingScale, bodyAtFit: (bodies[1] + bodies[2]) / 2 });
+      if (action === PetAction.Idle) {
+        const { pose, bounds } = frames[0];
+        this.poster = pose.resize(bounds.width >= bounds.height ? { width: 256 } : { height: 256 }).toPNG();
+      }
     }
   }
 
   finish(): { png: Buffer; atlas: Buffer } {
     if (!this.poster) throw new Error('Missing the companion standing pose.');
-    return { png: this.poster, atlas: nativeImage.createFromBitmap(this.pixels, { width: this.width, height: this.height }).toPNG() };
+    const width = cellW * PET_ATLAS_COLUMNS, height = cellH * PET_ATLAS_V1_ROWS;
+    const pixels = Buffer.alloc(width * height * 4);
+    const scales = portraitRowScales(this.rows);
+    for (const [index, { action, frames }] of this.rows.entries()) {
+      const scale = scales[index];
+      const ground = Math.max(...frames.map(f => f.bounds.y + f.bounds.height));
+      for (const [col, { pose, bounds }] of frames.entries()) {
+        const w = Math.max(1, Math.round(bounds.width * scale)), h = Math.max(1, Math.round(bounds.height * scale));
+        const bitmap = pose.resize({ width: w, height: h, quality: 'best' }).toBitmap();
+        const x = col * cellW + Math.floor((cellW - w) / 2);
+        const lift = Math.min(action === PetAction.Jumping ? 36 : 7, Math.round((ground - bounds.y - bounds.height) * scale));
+        const y = DEFAULT_PET_ACTION_SPECS[action].row * cellH + Math.max(1, baseline - h - lift);
+        for (let j = 0; j < h; j++) bitmap.copy(pixels, ((y + j) * width + x) * 4, j * w * 4, (j + 1) * w * 4);
+      }
+    }
+    return { png: this.poster, atlas: nativeImage.createFromBitmap(pixels, { width, height }).toPNG() };
   }
 }

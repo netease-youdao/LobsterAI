@@ -2,7 +2,7 @@ import { CompanionPortrait } from '../../shared/desktopCompanion/portraits';
 import type { InstalledKitRecord } from '../../shared/kit/constants';
 import { SkinWorkflowKind } from '../../shared/skin/constants';
 
-const version = '1.2.1';
+const version = '1.2.2';
 const skill = {
   id: CompanionPortrait.SkillId,
   name: { zh: '桌面角色动画设计', en: 'Desktop character animation' },

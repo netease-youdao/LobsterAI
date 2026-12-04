@@ -92,7 +92,7 @@ import { t } from '../i18n';
 import { CompanionAnalytics, type CompanionAnalyticsReporter } from './companionAnalytics';
 import { copyCompanionText } from './companionClipboard';
 import { CompanionContextInspector } from './companionContextInspector';
-import { CompanionContextMenuController, type CompanionMenuEntry } from './companionContextMenu';
+import { compactCharacterChoices, CompanionContextMenuController, type CompanionMenuEntry } from './companionContextMenu';
 import { CompanionLauncherHover } from './companionLauncher';
 import { CompanionLoginTracker, isCompanionLoginSource, normalizeCompanionLoginStart } from './companionLogin';
 import { CompanionPermissionGuideController, type CompanionPermissionGuideServices } from './companionPermissionGuide';
@@ -1436,6 +1436,10 @@ export class DesktopCompanionManager {
     this.launcher.suppress();
     this.analytics.report({ action: AnalyticsAction.Action, source: AnalyticsSource.Orb, interactionType: Interaction.ContextMenu });
     const portraits = this.options.listPortraits?.() ?? [];
+    const officialEntries = COMPANION_SKINS.map(skin => ({
+      label: t(skin.nameKey), checked: this.preferences.skin === skin.id,
+      click: () => this.setPreferences({ skin: skin.id }, AnalyticsSource.ContextMenu),
+    }));
     const customEntries: CompanionMenuEntry[] = portraits.map(({ id, name }) => ({
       label: name, checked: this.preferences.skin === id,
       click: () => this.setPreferences({ skin: id }, AnalyticsSource.ContextMenu),
@@ -1450,11 +1454,9 @@ export class DesktopCompanionManager {
       {
         label: t('desktopCompanionChangeSkin'),
         submenu: [
-          ...COMPANION_SKINS.map(skin => ({
-            label: t(skin.nameKey), checked: this.preferences.skin === skin.id,
-            click: () => this.setPreferences({ skin: skin.id }, AnalyticsSource.ContextMenu),
-          })),
-          ...(customEntries.length ? [{ type: 'separator' as const }, { label: t('desktopCompanionMyPortraits'), submenu: customEntries }] : []),
+          ...compactCharacterChoices(officialEntries, t('desktopCompanionMoreOfficialCharacters')),
+          ...(customEntries.length ? [{ type: 'separator' as const },
+            ...compactCharacterChoices(customEntries, t('desktopCompanionMoreMyCharacters'))] : []),
         ],
       },
       this.snooze

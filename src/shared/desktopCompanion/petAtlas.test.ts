@@ -22,7 +22,18 @@ import {
   type RawPetManifest,
   resolvePetAction,
 } from './petAtlas';
+import { PORTRAIT_FRAMES, portraitManifest } from './portraitAnimation';
 import { COMPANION_SKINS, CompanionSkinKind, skinHasPetAtlas } from './skins';
+
+test('saved animated portraits use four readable poses per action without changing official timings', () => {
+  const url = './pet.json';
+  const custom = normalizePetManifest(portraitManifest('existing-character'), url)!;
+  const official = normalizePetManifest({ id: 'official', spriteVersionNumber: 1, spritesheetPath: 'official.png' }, url)!;
+  expect(custom.actions[PetAction.Waving]).toMatchObject({ frames: PORTRAIT_FRAMES, fps: 6 });
+  expect(custom.actions[PetAction.RunningRight].fps).toBe(5);
+  expect(custom.actions[PetAction.Working].fps).toBe(4);
+  expect(official.actions[PetAction.Waving].fps).toBe(8);
+});
 
 const base: PetActionResolutionInput = {
   skinKind: CompanionSkinKind.Image,

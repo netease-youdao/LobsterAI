@@ -3,7 +3,8 @@ import { languageToolsTranslations } from './languageToolsCopy';
 export const desktopCompanionTranslations = {
   zh: {
     ...languageToolsTranslations.zh,
-    desktopCompanionMyPortraits: '我的形象',
+    desktopCompanionMoreOfficialCharacters: '更多官方形象',
+    desktopCompanionMoreMyCharacters: '更多我的形象',
     desktopCompanionPortraitOpenSettings: '在设置中创建形象…',
     desktopCompanionPortraits: '我的悬浮球形象',
     desktopCompanionConceptQuestion: '这就是你想做成悬浮球的角色吗？',
@@ -263,7 +264,8 @@ export const desktopCompanionTranslations = {
   },
   en: {
     ...languageToolsTranslations.en,
-    desktopCompanionMyPortraits: 'My characters',
+    desktopCompanionMoreOfficialCharacters: 'More official characters',
+    desktopCompanionMoreMyCharacters: 'More of my characters',
     desktopCompanionPortraitOpenSettings: 'Create a character in Settings…',
     desktopCompanionPortraits: 'My companion characters',
     desktopCompanionConceptQuestion: 'Animate this character design?',
