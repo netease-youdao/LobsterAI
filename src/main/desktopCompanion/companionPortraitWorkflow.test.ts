@@ -79,7 +79,7 @@ describe('companion portrait workflow', () => {
     registry.handleRuntimeComplete('portrait');
     const result = await bridge.handleToolRequest({ context: context('child'), args });
     expect(result.details).toEqual({ portraitId: 'portrait-result', applied: false });
-    expect(save).toHaveBeenLastCalledWith('portrait', args, expect.any(Function));
+    expect(save).toHaveBeenLastCalledWith('portrait', args, expect.any(Function), undefined);
     expect(registry.resolve('child')).toBeUndefined();
     expect(registry.resolve('theme')?.state.workflowKind).toBe(SkinWorkflowKind.SkinPack);
   });

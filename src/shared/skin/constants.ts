@@ -5,6 +5,9 @@ export const SkinWorkflowKind = {
 
 export type SkinWorkflowKind = typeof SkinWorkflowKind[keyof typeof SkinWorkflowKind];
 
+export const DesignWorkflow = { ...SkinWorkflowKind, Choose: 'choose_design' } as const;
+export type DesignWorkflow = typeof DesignWorkflow[keyof typeof DesignWorkflow];
+
 export const SkinAssetSlot = {
   WorkspaceBackdrop: 'workspace.backdrop',
   HomeEmblem: 'home.emblem',

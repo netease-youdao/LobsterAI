@@ -5,12 +5,12 @@ import { buildManagedSessionKey } from '../../../shared/cowork/managedSessionKey
 import { PortraitAsset } from '../../../shared/desktopCompanion/portraitAnimation';
 import { ImageProcessingOperation, LOBSTERAI_WATERMARK_TARGET, MediaDeliveryStatus, MediaTaskStatus, REMOVE_WATERMARK_OPERATION, TERMINAL_MEDIA_TASK_STATUSES } from '../../../shared/media/constants';
 import { MediaPreferenceMode, type MediaSelection, MediaSelectionMode } from '../../../shared/media/defaultPolicy';
-import { SkinToolName, SkinWorkflowKind } from '../../../shared/skin/constants';
+import { DesignWorkflow, SkinToolName, SkinWorkflowKind } from '../../../shared/skin/constants';
 import { t } from '../../i18n';
 import type { MediaGenerationRequest, MediaGenerationResponse } from '../../mcp/mcpRuntime';
 import { MediaGenerationAction, MediaGenerationTool } from '../../mediaGenerationPolicy';
 import { buildCompanionPortraitInstruction } from '../agentEngine/companionPortraitInstruction';
-import { buildSkinPackInstruction } from '../agentEngine/mediaGenerationTurnInstruction';
+import { buildDesignChoiceInstruction, buildSkinPackInstruction } from '../agentEngine/mediaGenerationTurnInstruction';
 import type { CoworkMediaAttachmentRef } from '../agentEngine/types';
 import { compactMediaDetails } from '../mediaMetadataCompaction';
 import type { HostToolProvider } from './dshHostBridgeWiring';
@@ -102,8 +102,9 @@ const videoTool: DshHostToolDescriptor = {
 export function buildDshMediaTurnInstruction(
   selection?: MediaSelection,
   refs?: CoworkMediaAttachmentRef[],
-  workflowKind?: SkinWorkflowKind,
+  workflowKind?: DesignWorkflow,
 ): string {
+  if (workflowKind === DesignWorkflow.Choose) return buildDesignChoiceInstruction(selection, refs);
   if (workflowKind === SkinWorkflowKind.CompanionPortrait) return buildCompanionPortraitInstruction(selection, refs);
   if (workflowKind === SkinWorkflowKind.SkinPack) return buildSkinPackInstruction(selection, refs);
   if (!selection) return '';

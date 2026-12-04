@@ -13,6 +13,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 
+import { usesCompanionEntryModel } from '../../../shared/desktopCompanion/portraitModel';
 import { CompanionPortrait } from '../../../shared/desktopCompanion/portraits';
 import { type MediaPreference, MediaPreferenceMode } from '../../../shared/media/defaultPolicy';
 import { EnterpriseQuotaPrompt } from '../../features/enterpriseAccount/components/EnterpriseQuotaPrompt';
@@ -669,7 +670,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
   mediaModelsRef.current = mediaModels;
   const selection = useSelector((state: RootState) => selectCompanionDraftMedia(state, draftKey));
   const hasPortraitRecommendation = useSelector((state: RootState) =>
-    (state.cowork.draftKitIds[draftKey] ?? state.kit.activeKitIds).includes(CompanionPortrait.KitId)
+    usesCompanionEntryModel(state.cowork.draftKitIds[draftKey] ?? state.kit.activeKitIds)
     && state.kit.marketplaceKits.some(kit => kit.id === CompanionPortrait.KitId && !!kit.preferredImageModelId));
 
   const fetchModels = useCallback(async () => {

@@ -1,6 +1,6 @@
-import { PORTRAIT_FRAMES, PORTRAIT_SHEETS } from '../../shared/desktopCompanion/portraitAnimation';
+import { PORTRAIT_FRAMES, PORTRAIT_SHEETS, PortraitAsset, PortraitSheet } from '../../shared/desktopCompanion/portraitAnimation';
 import {
-  SKIN_ASSET_SLOTS,
+  DesignWorkflow, SKIN_ASSET_SLOTS, type SkinAssetSlot,
   SkinStoreErrorCode,
   SkinToolAction,
   SkinWorkflowKind,
@@ -14,6 +14,7 @@ import {
   MediaAttachmentKind,
   type MediaAttachmentRefMain,
 } from '../mediaGenerationReferences';
+import { designFileKey, type DesignRecords, portraitOrigin } from './designRecords';
 import { type SkinStore, SkinStoreError } from './skinStore';
 import {
   createSkinToolHandler,
@@ -24,6 +25,7 @@ import {
 import type { SkinWorkflowRegistry } from './skinWorkflowRegistry';
 
 export interface SkinMediaBridgeOptions {
+  records?: DesignRecords;
   store: SkinStore;
   workflowRegistry: SkinWorkflowRegistry;
   resolveSessionId: (sessionKey: string) => string | null;
@@ -32,7 +34,7 @@ export interface SkinMediaBridgeOptions {
   resolveConcept?: (ownerId: string, source: string) => string | undefined;
   reviewConcept?: (sessionKey: string, source: string) => Promise<ConceptDecision>;
   repairCompanionPortrait?: (sessionId: string, args: Record<string, unknown>, isCurrent: () => boolean) => Promise<{ portraitId: string; applied: boolean; actionSheets: Record<string, string> }>;
-  saveCompanionPortrait?: (sessionId: string, args: Record<string, unknown>, isCurrent: () => boolean) => Promise<{ id: string; applied: boolean }>;
+  saveCompanionPortrait?: (sessionId: string, args: Record<string, unknown>, isCurrent: () => boolean, verifiedFiles?: string[]) => Promise<{ id: string; applied: boolean }>;
   onChanged?: () => void;
 }
 
@@ -91,8 +93,9 @@ export class SkinMediaBridge {
         ? (this.options.resolveMediaReferences(ownerSessionId) ?? [])
         : []),
     ];
+    const key = designFileKey(token);
     const match = candidateRefs.find(ref => (
-      ref.mediaType === MediaAttachmentKind.Image && ref.token.trim() === token
+      ref.mediaType === MediaAttachmentKind.Image && (ref.token.trim() === token || (key && ref.localPath && designFileKey(ref.localPath) === key))
     ));
     if (!match) return null;
 
@@ -111,10 +114,13 @@ export class SkinMediaBridge {
 
   async handleToolRequest(request: SkinToolRequest): Promise<SkinToolResult> {
     const sessionId = this.options.resolveSessionId(request.context.sessionKey);
+    if (request.args.action === SkinToolAction.CreateDraft) this.options.workflowRegistry.bind(sessionId, SkinWorkflowKind.SkinPack);
     if (sessionId && request.args.action === SkinToolAction.RepairCompanionPortrait && this.options.repairCompanionPortrait) {
       try {
         const isCurrent = () => this.options.resolveSessionId(request.context.sessionKey) === sessionId;
+        const pending = this.options.workflowRegistry.resolve(sessionId)?.state.workflowKind === DesignWorkflow.Choose;
         const result = await this.options.repairCompanionPortrait(sessionId, request.args, isCurrent);
+        if (pending && this.options.workflowRegistry.resolve(sessionId)?.state.workflowKind === DesignWorkflow.Choose) this.options.workflowRegistry.finishWorkflow(sessionId);
         const message = result.applied ? 'Companion repaired, validated and applied using its original action sheets.' : 'Companion repaired and validated using its original action sheets.';
         return { content: [{ type: 'text', text: message + ' ' + animationReceipt }], details: result };
       } catch (error) {
@@ -125,7 +131,12 @@ export class SkinMediaBridge {
     if (sessionId && resolved?.state.workflowKind === SkinWorkflowKind.CompanionPortrait) {
       const state = resolved.state;
       if (request.args.action === SkinToolAction.ReviewCompanionConcept) {
-        const path = typeof request.args.sourcePath === 'string' && this.options.resolveConcept?.(resolved.ownerSessionId, request.args.sourcePath);
+        let path: string | undefined;
+        try {
+          path = this.options.records
+            ? this.options.records.require(portraitOrigin(state, PortraitAsset.Concept), request.args.sourcePath)
+            : typeof request.args.sourcePath === 'string' ? this.options.resolveConcept?.(resolved.ownerSessionId, request.args.sourcePath) : undefined;
+        } catch (error) { return workflowError((error as Error).message, 'design_asset_mismatch'); }
         if (!path || !this.options.reviewConcept || !state.conceptOrder || state.reviewing) return workflowError('Show the saved concept from this session before requesting approval.', CONCEPT_REQUIRED);
         if (state.approvedConcept !== path) {
           state.reviewing = true;
@@ -140,6 +151,7 @@ export class SkinMediaBridge {
               return { content: [{ type: 'text', text: 'Ask what the user wants to change and wait for their next message. No action sheets have been authorized.' }] };
             }
             state.approvedConcept = path;
+            this.options.workflowRegistry.save(sessionId);
             const current = this.options.resolveMediaSelection(resolved.ownerSessionId)?.imageDefault;
             if (current) current.maxOutputsPerTurn = 4;
           } finally {
@@ -152,10 +164,22 @@ export class SkinMediaBridge {
       if (request.args.action !== SkinToolAction.SaveCompanionPortrait || !this.options.saveCompanionPortrait) {
         return workflowError('This workflow can only save its generated desktop companion portrait.', 'workflow_not_allowed');
       }
+      let verifiedFiles: string[] | undefined;
+      try {
+        if (this.options.records) {
+          const records = this.options.records;
+          if (request.args.actionSheets) {
+            const sheets = request.args.actionSheets as Record<string, unknown>;
+            verifiedFiles = Object.values(PortraitSheet).map(role => records.require(portraitOrigin(state, role), sheets[role]));
+          } else {
+            verifiedFiles = [records.require(portraitOrigin(state, PortraitAsset.Concept), request.args.sourcePath)];
+          }
+        }
+      } catch (error) { return workflowError((error as Error).message, 'design_asset_mismatch'); }
       try {
         const result = await this.options.saveCompanionPortrait(resolved.ownerSessionId, request.args,
-          () => this.options.workflowRegistry.resolve(sessionId)?.state === resolved.state);
-        this.options.workflowRegistry.finishWorkflow(sessionId);
+          () => this.options.workflowRegistry.resolve(sessionId)?.state === state, verifiedFiles);
+        if (this.options.workflowRegistry.resolve(sessionId)?.state === state) this.options.workflowRegistry.finishWorkflow(sessionId);
         const message = result.applied ? 'Desktop companion saved and applied.' : 'Desktop companion saved. Preview it in Settings > Desktop Companion.';
         return { content: [{ type: 'text', text: request.args.actionSheets ? message + ' ' + animationReceipt : message }],
           details: { portraitId: result.id, applied: result.applied } };
@@ -193,7 +217,17 @@ export class SkinMediaBridge {
       return workflowError('The skinId does not belong to this workflow.', 'skin_id_mismatch');
     }
 
+    if (action === SkinToolAction.RegisterAsset && this.options.records && typeof request.args.sourcePath === 'string'
+      && SKIN_ASSET_SLOTS.includes(request.args.slot as SkinAssetSlot)) {
+      try {
+        if (!this.resolveSourceReference(request.context.sessionKey, request.args.sourcePath)) {
+          this.options.records.require({ designId: state.designId, workflow: SkinWorkflowKind.SkinPack,
+            revision: state.draftSkinId!, role: request.args.slot as SkinAssetSlot }, request.args.sourcePath);
+        }
+      } catch (error) { return workflowError((error as Error).message, 'design_asset_mismatch'); }
+    }
     const result = await this.skinToolHandler(request);
+    if (this.options.workflowRegistry.resolve(sessionId)?.state !== state) return workflowError('The design session has ended.', 'workflow_finished');
     if (!result.isError && action === SkinToolAction.CreateDraft) {
       const skinId = typeof result.details?.skinId === 'string'
         ? result.details.skinId
@@ -212,8 +246,15 @@ export class SkinMediaBridge {
   async preflightLobsterImageGeneration(
     sessionId: string | null,
     selection: MediaSelectionState | undefined,
+    asset?: unknown,
   ): Promise<SkinToolResult | null> {
     const resolved = this.options.workflowRegistry.resolve(sessionId);
+    if (resolved?.state.workflowKind === DesignWorkflow.Choose) {
+      return workflowError('For an app skin start with create_draft. For a new floating character generate companionAsset=concept. Use the user request and conversation to choose.', 'design_choice_required');
+    }
+    if (asset !== undefined && resolved?.state.workflowKind === SkinWorkflowKind.SkinPack) {
+      return workflowError('This design is an app skin. Generate the next skin asset in this draft.', 'workflow_not_allowed');
+    }
     if (
       !sessionId
       || resolved?.state.workflowKind !== SkinWorkflowKind.SkinPack

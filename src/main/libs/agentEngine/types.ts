@@ -19,7 +19,7 @@ import type {
 } from '../../../shared/kit/constants';
 import type { MediaSelection } from '../../../shared/media/defaultPolicy';
 import type { LocalQuestionState, QuestionAnswers, QuestionDecisionOptions, QuestionDecisionOutcome, QuestionStatus } from '../../../shared/remote/questions';
-import type { SkinWorkflowKind } from '../../../shared/skin/constants';
+import type { DesignWorkflow } from '../../../shared/skin/constants';
 import type { CoworkMessage, CoworkSessionStatus } from '../../coworkStore';
 import type { QuestionRegistration } from '../../remote/remoteQuestionService';
 
@@ -199,7 +199,7 @@ export type CoworkStartOptions = {
   localMediaAttachments?: CoworkLocalMediaAttachment[];
   agentId?: string;
   mediaSelection?: CoworkMediaSelection;
-  workflowKind?: SkinWorkflowKind;
+  workflowKind?: DesignWorkflow;
   mediaReferences?: CoworkMediaAttachmentRef[];
   selectedTextSnippets?: CoworkSelectedTextSnippet[];
   browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
@@ -230,7 +230,7 @@ export type CoworkContinueOptions = {
   stagedAttachments?: CoworkStagedAttachmentInput[];
   localMediaAttachments?: CoworkLocalMediaAttachment[];
   mediaSelection?: CoworkMediaSelection;
-  workflowKind?: SkinWorkflowKind;
+  workflowKind?: DesignWorkflow;
   mediaReferences?: CoworkMediaAttachmentRef[];
   selectedTextSnippets?: CoworkSelectedTextSnippet[];
   browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];

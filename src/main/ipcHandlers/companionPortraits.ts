@@ -41,8 +41,9 @@ export class CompanionPortraitIntegration {
     });
   }
 
-  async save(sessionId: string, args: Record<string, unknown>, isCurrent: () => boolean): Promise<{ id: string; applied: boolean }> {
-    const id = await this.library.saveGenerated(this.savedImages, sessionId, args, isCurrent);
+  async save(sessionId: string, args: Record<string, unknown>, isCurrent: () => boolean, verifiedFiles?: string[]): Promise<{ id: string; applied: boolean }> {
+    const images = verifiedFiles ? new Map(verifiedFiles.map(filePath => [sessionId + ':' + filePath, { filePath }])) : this.savedImages;
+    const id = await this.library.saveGenerated(images, sessionId, args, isCurrent);
     const applied = args.apply === true && this.companion()?.setPreferences({ skin: id }, CompanionAnalyticsSource.System).success === true;
     this.notifyChanged();
     return { id, applied };

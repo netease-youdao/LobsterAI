@@ -5,9 +5,9 @@ import {
   MediaType,
 } from '../../../shared/media/defaultPolicy';
 import {
+  DesignWorkflow,
   SkinAssetSlot,
   SkinWorkflowKind,
-  type SkinWorkflowKind as SkinWorkflowKindValue,
 } from '../../../shared/skin/constants';
 import { buildCompanionPortraitInstruction } from './companionPortraitInstruction';
 import type { CoworkMediaAttachmentRef, CoworkMediaSelection } from './types';
@@ -95,6 +95,22 @@ export const buildSkinPackInstruction = (selection?: CoworkMediaSelection, refs?
 
 const MEDIA_GENERATION_POLICY_HEADING = 'Media Generation Policy';
 
+export function buildDesignChoiceInstruction(selection?: CoworkMediaSelection, refs?: CoworkMediaAttachmentRef[]): string {
+  const tokens = refs?.filter(ref => ref.mediaType === MediaType.Image).map(ref => ref.token) ?? [];
+  const canGenerate = selection?.imagePreference !== MediaPreferenceMode.Off
+    && (selection?.mode === MediaSelectionMode.Auto || selection?.mode === MediaSelectionMode.Image);
+  return [
+    'Both the LobsterAI app skin and floating companion design kits are selected. Infer the requested deliverable from the user’s words and conversation, then follow that kit. Both being selected is not a reason to ask. Ask only if the intent is unclear.',
+    'For the app background, home emblem or interface palette, start with lobsterai_skin_manage action=create_draft and its immersive_shell palette. Generate and register the backdrop and emblem serially, or register an explicitly attached original directly, then apply when requested.',
+    'For a new floating character or its animations, start with lobsterai_image_generate companionAsset=concept. Show the concept and call review_companion_concept; wait for approval before ordering intro, travel and reactions, then save them. For local repair of an existing character use repair_companion_portrait in its original conversation.',
+    'For a wrong design, revision or image purpose, use the matching saved path returned by the desktop. Never silently reorder an image to correct a path.',
+    canGenerate
+      ? 'Generate only with lobsterai_image_generate. If the desktop reports that generation is unavailable, explain how to enable it and stop. Do not make substitute files with shell commands, drawing tools or HTML.'
+      : 'Image generation is unavailable this turn. For new artwork, explain that an enabled image model is needed and stop before creating a draft or calling a generator. Direct reuse of an attached original for a skin and local repair of a saved character are available.',
+    tokens.length ? 'Attached image tokens: ' + JSON.stringify(tokens) : '',
+  ].filter(Boolean).join('\n');
+}
+
 /**
  * Static media policy for the managed AGENTS.md section. It used to travel in
  * every desktop session's first message, billed as uncached input each time;
@@ -118,8 +134,9 @@ export const MANAGED_MEDIA_GENERATION_POLICY_PROMPT = [
 export const buildMediaGenerationTurnInstruction = (
   selection?: CoworkMediaSelection,
   hasMediaSkillActive?: boolean,
-  workflowKind?: SkinWorkflowKindValue,
+  workflowKind?: DesignWorkflow,
 ): string => {
+  if (workflowKind === DesignWorkflow.Choose) return buildDesignChoiceInstruction(selection);
   if (workflowKind === SkinWorkflowKind.CompanionPortrait) return buildCompanionPortraitInstruction(selection);
   if (workflowKind === SkinWorkflowKind.SkinPack) {
     return buildSkinPackInstruction(selection);

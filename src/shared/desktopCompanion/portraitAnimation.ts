@@ -4,6 +4,7 @@ import { CompanionPortrait } from './portraits';
 export const PortraitSheet = { Intro: 'intro', Travel: 'travel', Reactions: 'reactions' } as const;
 export type PortraitSheet = typeof PortraitSheet[keyof typeof PortraitSheet];
 export const PortraitAsset = { Concept: 'concept', ...PortraitSheet } as const;
+export type PortraitAsset = typeof PortraitAsset[keyof typeof PortraitAsset];
 
 export const PORTRAIT_FRAMES = 4;
 // Four distinct key poses per action: leave time to read a gesture at orb size.

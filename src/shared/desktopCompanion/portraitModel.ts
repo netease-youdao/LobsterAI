@@ -1,4 +1,9 @@
 import { MediaPreferenceMode, type MediaSelection, MediaSelectionMode, MediaSelectionSource } from '../media/defaultPolicy';
+import { SkinPackKitId } from '../skin/kit';
+import { CompanionPortrait } from './portraits';
+
+export const usesCompanionEntryModel = (kitIds: string[]): boolean =>
+  kitIds.includes(CompanionPortrait.KitId) && !kitIds.includes(SkinPackKitId.BuiltIn);
 
 export type PortraitImageModel = { modelId: string; displayName: string };
 

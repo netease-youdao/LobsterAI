@@ -58,7 +58,7 @@ describe('AI Skin Designer built-in kit', () => {
       mcpServers: [],
       connectors: [],
     });
-    expect(kit.version).toBe('0.3.0');
+    expect(kit.version).toBe('0.3.1');
     expect(kit.tryAsking).toHaveLength(7);
     expect(kit.tryAsking.map(prompt => prompt.zh)).toEqual([
       '请为 LobsterAI 创建一套以 {主色与辅助色} 为主色调、以 {主题或人物} 为视觉中心的 AI 皮肤；画面呈现 {场景与氛围}，并适合 {使用场景或用途}。请据此生成协调的背景、徽记和界面配色，并自动应用到 LobsterAI。',

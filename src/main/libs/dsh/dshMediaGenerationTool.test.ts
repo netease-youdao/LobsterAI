@@ -2,7 +2,7 @@ import { describe, expect, test, vi } from 'vitest';
 
 import { MediaDeliveryStatus, MediaTaskStatus } from '../../../shared/media/constants';
 import { MediaPreferenceMode, MediaSelectionMode } from '../../../shared/media/defaultPolicy';
-import { SkinToolAction, SkinToolName, SkinWorkflowKind } from '../../../shared/skin/constants';
+import { DesignWorkflow, SkinToolAction, SkinToolName, SkinWorkflowKind } from '../../../shared/skin/constants';
 import { MediaGenerationAction, MediaGenerationTool } from '../../mediaGenerationPolicy';
 import { buildDshMediaTurnInstruction, createDshMediaGenerationProvider } from './dshMediaGenerationTool';
 
@@ -51,6 +51,16 @@ describe('LobsterAI media generation in dsh', () => {
     const directOnly = buildDshMediaTurnInstruction(undefined, [ref], SkinWorkflowKind.SkinPack);
     expect(directOnly).toContain('"@image1"');
     expect(directOnly).toContain('Do NOT call lobsterai_image_generate');
+  });
+
+  test('dual selection lets the model choose from the request and respects an unavailable image backend', () => {
+    const enabled = buildDshMediaTurnInstruction({ mode: MediaSelectionMode.Image }, [], DesignWorkflow.Choose);
+    expect(enabled).toContain('create_draft');
+    expect(enabled).toContain('companionAsset=concept');
+    expect(enabled).toContain('conversation');
+    for (const disabled of [undefined, { mode: MediaSelectionMode.None }, { mode: MediaSelectionMode.Auto, imagePreference: MediaPreferenceMode.Off }]) {
+      expect(buildDshMediaTurnInstruction(disabled, [], DesignWorkflow.Choose)).toContain('stop before creating a draft');
+    }
   });
 
   test('rejects unbound and aborted submissions before invoking the account service', async () => {

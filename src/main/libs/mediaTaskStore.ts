@@ -7,6 +7,7 @@ import {
   MEDIA_TASK_STORE_KEY,
   MediaProtocol,
 } from '../../shared/media/constants';
+import type { DesignAssetOrigin } from '../skins/designRecords';
 import type { PersistedGeneratedImageAsset } from './mediaAssetPersistence';
 import { compactPersistedMediaAsset } from './mediaMetadataCompaction';
 
@@ -16,6 +17,7 @@ export const MEDIA_INTENT_RETRY_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const MEDIA_INTENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface MediaTaskTracker {
+  designAsset?: DesignAssetOrigin;
   imageEdit?: ImageEditRequest;
   taskId: string;
   sessionId: string;
@@ -36,6 +38,7 @@ export interface MediaTaskTracker {
 }
 
 export interface MediaGenerationIntent {
+  designAsset?: DesignAssetOrigin;
   imageEdit?: ImageEditRequest;
   key: string;
   callKey: string;
@@ -144,6 +147,10 @@ export class MediaTaskStore {
       && item.ownerAccountKey === fields.ownerAccountKey && item.serverBaseUrl === fields.serverBaseUrl);
     if (found) {
       if (found.requestBodySha256 !== requestBodySha256) throw new Error('A media intent cannot be reused for different input.');
+      if (found.designAsset?.designId !== fields.designAsset?.designId || found.designAsset?.revision !== fields.designAsset?.revision
+        || found.designAsset?.role !== fields.designAsset?.role || found.designAsset?.workflow !== fields.designAsset?.workflow) {
+        throw new Error('This image order belongs to a different design or image purpose.');
+      }
       return found;
     }
     const intent: MediaGenerationIntent = {

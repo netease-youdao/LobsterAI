@@ -9,7 +9,7 @@ import { preferredCompanionImageModel } from './companionPortraitKit';
 import { preparePortraitImage, reservePortraitConcept } from './companionPortraitReview';
 
 const native = { parameterSpec: { background: { values: ['auto', 'transparent'] }, output_format: { values: ['png'] } } };
-const state = (): SkinWorkflowSessionState => ({ workflowKind: SkinWorkflowKind.CompanionPortrait });
+const state = (): SkinWorkflowSessionState => ({ workflowKind: SkinWorkflowKind.CompanionPortrait, designId: 'design' });
 
 describe('companion designer', () => {
   test('only a reviewed concept unlocks sheets, and the approved file is used for intro', () => {
