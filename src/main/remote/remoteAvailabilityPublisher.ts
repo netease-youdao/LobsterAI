@@ -47,6 +47,7 @@ interface Dependencies {
 const recordKey = (record: { eventType: string; payload: Record<string, any> }): string => `${record.eventType}:${record.payload.run?.runId
   || record.payload.messageId || record.payload.approval?.approvalId || record.payload.question?.questionId || record.payload.session?.sessionId || ''}`;
 const CONTROL_TURN_YIELDED = 'REMOTE_CONTROL_TURN_YIELDED';
+const SEALED_HISTORY_RUN_MISSING = 'REMOTE_SEALED_HISTORY_RUN_MISSING';
 const CONTEXT_CHANGED = 'REMOTE_AVAILABILITY_CONTEXT_CHANGED';
 const publisherEpoch = Symbol('publisherEpoch');
 const recoveredBootstrapReceipt = Symbol('recoveredBootstrapReceipt');
@@ -632,8 +633,20 @@ export class RemoteAvailabilityPublisher {
           })();
           return;
         }
-        const data = (error as { data?: { reasonDetail?: string; pendingCommandIds?: string[] } }).data;
-        if (data && ['COMMAND_LEDGER_CHANGED','CONTROL_LEDGER_CHANGED'].includes(data.reasonDetail || '')) {
+        const failure = error as { httpStatus?: number; code?: number; data?: { reasonDetail?: string } };
+        const detail = failure.data?.reasonDetail || '';
+        const missingEvidence = failure.httpStatus === 409 && failure.code === 47003
+          && ['PENDING_CONTROL_EVIDENCE_MISSING', 'CLAIMED_EXECUTION_EVIDENCE_MISSING'].includes(detail);
+        if (missingEvidence) {
+          const frozen = this.ledger.request(`${state.operationId}:checkpoint`)?.body.recordHashes;
+          if (!frozen || !state.pendingRunIds.some(id => !Object.hasOwn(frozen, `run.updated:${id}`))) throw error;
+          // Confirm the replacement can supply the declared records before fencing an immutable upload.
+          const fresh = availabilityControlSnapshot(this.deps.store, state.localId, state.pendingRunIds, false,
+            { approvalIds: state.pendingApprovalIds, questionIds: state.pendingQuestionIds },
+            { paged: context.checkpointPagesSupported });
+          this.assertDeclaredRuns(state, fresh);
+        }
+        if (missingEvidence || ['COMMAND_LEDGER_CHANGED','CONTROL_LEDGER_CHANGED'].includes(detail)) {
           const originalId = state.operationId;
           const originalBegin = this.ledger.request(`${originalId}:begin`);
           if (!originalBegin) throw new Error('REMOTE_BOOTSTRAP_BEGIN_EVIDENCE_MISSING');
@@ -642,12 +655,14 @@ export class RemoteAvailabilityPublisher {
             { controlEpoch: state.controlEpoch, beginRequestHash: payloadHash(beginBusiness) }, 1, null);
           const result = await this.send(context, abort);
           this.assertCurrent(context);
+          if (missingEvidence) this.validateBootstrapReceipt(result, originalBegin);
           if (result.state === 'committed') { await this.bootstrap(context, state); return; }
           if (!['aborted', 'expired', 'superseded'].includes(result.state)) throw new Error('REMOTE_BOOTSTRAP_ABORT_UNRESOLVED');
           this.ledger.db.transaction(() => {
             this.ledger.archiveBootstrap(context.scope, state!.localId, originalId, result);
             state!.phase = 'activating'; state!.operationId = randomUUID(); this.ledger.saveSession(state!);
           })();
+          if (missingEvidence) return;
         }
         throw error;
       }
@@ -733,6 +748,20 @@ export class RemoteAvailabilityPublisher {
     }
     if (committed && receipt.controlReady !== true) throw new Error('REMOTE_BOOTSTRAP_RECEIPT_INVALID');
   }
+  private assertDeclaredRuns(state: AvailabilitySession, snapshot: ControlSnapshot, sealedHistory = false): void {
+    if (!state.pendingRunIds.length) return;
+    const included = new Set(snapshot.records.filter(record => record.eventType === 'run.updated')
+      .map(record => record.payload.run.runId));
+    for (const id of state.pendingRunIds) {
+      if (included.has(id)) continue;
+      // An already sealed history intent cannot gain a record on the next retry.
+      if (sealedHistory) throw new Error(SEALED_HISTORY_RUN_MISSING);
+      // A phone command reserves its run before dispatch makes it publishable.
+      if (this.deps.store.get<boolean>(`runPublished:${id}`) === false) throw new Error(CONTROL_TURN_YIELDED);
+      throw new Error('REMOTE_CONTROL_CORE_RUN_MISSING');
+    }
+  }
+
   private async bootstrap(context: AvailabilityContext, state: AvailabilitySession, options?: { snapshot: ControlSnapshot; extra: Record<string, unknown> }): Promise<void> {
     context = this.capture(context); this.assertCurrent(context);
     const telemetry = captureRemoteTelemetry({ remoteOwnerId: context.owner.userId, ownerScopeId: context.owner.scopeKey,
@@ -755,6 +784,7 @@ export class RemoteAvailabilityPublisher {
         { approvalIds: [...new Set([...(state.pendingApprovalIds || []), ...required.approvalIds])],
           questionIds: [...new Set([...(state.pendingQuestionIds || []), ...required.questionIds])], deletedMessageIds: required.deletedMessageIds },
         { paged: context.checkpointPagesSupported });
+      this.assertDeclaredRuns(state, snapshot, options !== undefined);
       const through = [snapshot.revision, state.factSeq, recovery?.body.lastFactSeq || '0']
         .map(value => BigInt(value)).reduce((left, right) => left > right ? left : right).toString();
       const covered = recovery ? recoverySourceManifest(events, snapshot, through) : null;
@@ -1093,6 +1123,7 @@ export class RemoteAvailabilityPublisher {
               [...new Set([...checkpointState.pendingRunIds,...required.runIds])],true,
               { approvalIds: [...new Set([...checkpointState.pendingApprovalIds!,...required.approvalIds])],
                 questionIds: [...new Set([...checkpointState.pendingQuestionIds!,...required.questionIds])],deletedMessageIds: required.deletedMessageIds });
+            this.assertDeclaredRuns(checkpointState, snapshot);
             this.checkpointRevision = { localId:state.localId,revision:snapshot.revision };
             const through = String(BigInt(snapshot.revision) > BigInt(latest.factSeq) ? BigInt(snapshot.revision) : BigInt(latest.factSeq));
             const sourceManifest = recoverySourceManifest(events,snapshot,through), frozen = events.at(-1)!.sourceSeq;
@@ -1123,6 +1154,12 @@ export class RemoteAvailabilityPublisher {
         const status = (error as { httpStatus?: number }).httpStatus;
         const terminal = (error as { bootstrapReceipt?: Record<string, any> }).bootstrapReceipt;
         const checkpoint = operation?.request.checkpointState as AvailabilitySession | undefined;
+        if (operation && error instanceof Error && error.message === SEALED_HISTORY_RUN_MISSING) {
+          // No bootstrap request has been sent for this checkpoint. Fence the persisted recovery
+          // before allowing history to capture a fresh intent under a new operation ID.
+          try { await this.abortRecovery(context, operation); continue; } catch { /* Retry the same recovery on uncertainty. */ }
+          if (!this.current(context)) return;
+        }
         if (operation && checkpoint && terminal && ['aborted', 'expired', 'superseded'].includes(terminal.state)
           && terminal.operationId === checkpoint.operationId && terminal.sessionId === operation.context.sessionId
           && (terminal.writerGeneration === undefined || terminal.writerGeneration === operation.context.writerGeneration)) {
@@ -1160,7 +1197,7 @@ export class RemoteAvailabilityPublisher {
       const result = await this.deps.request(`/sync/recoveries/${operation.id}/abort`,'POST',
         { ...this.body(context,state),connectionGeneration: context.generation,beginRequestHash: payloadHash(business) },3,this.checkpointTimeout());
       if (!this.current(context)) throw new Error('REMOTE_AVAILABILITY_CONTEXT_CHANGED');
-      if (!['aborted','expired','committed'].includes(result.state)) throw new Error('REMOTE_HISTORY_ABORT_UNKNOWN');
+      if (result.recoveryId !== operation.id || !['aborted','expired','committed'].includes(result.state)) throw new Error('REMOTE_HISTORY_ABORT_UNKNOWN');
       const previous = this.deps.store.history.session(operation.context)!;
       this.deps.store.history.completeOperation(operation.context,operation.id,result,result.state === 'committed'
         ? { historyGeneration: result.historyGeneration,resolvedSourceSeq: result.resolvedSourceSeq }
