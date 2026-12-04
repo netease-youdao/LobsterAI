@@ -1,5 +1,5 @@
 import type { CoworkMessage } from '../../coworkStore';
-import { publicDshEventData } from './dshSettingsToolPrivacy';
+import { dshResultCallId, publicDshEventData } from './dshSettingsToolPrivacy';
 import type { DshSessionAddress, DshTypertClient } from './dshTypertClient';
 
 export const DshChildEvent = {
@@ -61,7 +61,7 @@ export function readDshJournalMessage(runId: string, event: Record<string, unkno
     }
     case DshChildEvent.ToolResult:
       return { id, timestamp, type: 'tool_result', content, metadata: {
-        toolUseId: String(message.toolCallId ?? record(message.source).callId ?? data.callId),
+        toolUseId: String(dshResultCallId(data) ?? ''),
         isError: message.isError === true || data.isError === true,
       } };
     default:

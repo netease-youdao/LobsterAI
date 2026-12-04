@@ -29,8 +29,12 @@ export type McpIpcChannel = typeof McpIpcChannel[keyof typeof McpIpcChannel];
 
 export const McpManagedProvider = { Qichacha: 'qichacha', NeteaseMail: 'netease-mail', Pkulaw: 'pkulaw' } as const;
 export type McpManagedProvider = typeof McpManagedProvider[keyof typeof McpManagedProvider];
-// Qichacha advertises a distinct OAuth resource for each MCP service.
+// The six services included in the built-in Qichacha connector.
 export const QICHACHA_SERVICES = ['company', 'risk', 'ipr', 'operation', 'executive', 'history'] as const;
+
+export function getQichachaServiceUrl(service: typeof QICHACHA_SERVICES[number]): string {
+  return 'https://agent.qcc.com/mcp/' + service + '/stream';
+}
 
 export const McpManagedConnection = {
   Connecting: 'connecting',

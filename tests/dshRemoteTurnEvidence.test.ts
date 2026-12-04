@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { expect, test, vi } from 'vitest';
 
 const plugin = pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/remote-turn.mjs')).href;
-const { inspectRemoteTurn, remoteTurnOperation } = await import(plugin);
+const { inspectRemoteTurn, remoteTurnOperation, repairInterruptedRemoteTurn } = await import(plugin);
 const input = (id: string) => ({ id, source: { kind: 'user', rpcId: id } });
 const row = (seq: number, type: string, data: object) => ({ seq, type, data });
 const inbox = (seq: number, inserted: object[], removedCount = 0) =>
@@ -440,7 +440,8 @@ test('an agent-message relay from an owned pending child preserves turn attribut
 
 test('settles a completed parent turn when all pending children have durably ended without delivering subagent-settled', async () => {
   const parentEvents = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1),
-    row(3, 'subagent/catalog', { childId: 'child' }), end(4, 1)];
+    row(3, 'subagent/catalog', { version: 3, mode: 'local', name: 'research', childId: 'child' }),
+    row(4, 'tool/result', { callId: 'spawn', meta: { kind: 'activation', name: 'research' } }), end(5, 1)];
   const endedChildEvents = [inbox(0, [{ id: 'act', source: { kind: 'user' } }]), start(1, 1), inbox(2, [], 1), end(3, 1)];
   const openChildEvents = [inbox(0, [{ id: 'act', source: { kind: 'user' } }]), start(1, 1), inbox(2, [], 1)];
   const makePersistence = (childEvents: object[]) => ({
@@ -452,7 +453,7 @@ test('settles a completed parent turn when all pending children have durably end
   // Live idle parent + disposed/cold ended child -> settles to succeeded
   const liveCtx = {
     get: (name: string) => name === 'agents'
-      ? new Map([['parent', { status: 'idle', session: { seq: 5, inheritedEventCount: 0, snapshotEvents: () => parentEvents } }]])
+      ? new Map([['parent', { status: 'idle', session: { seq: parentEvents.length, inheritedEventCount: 0, snapshotEvents: () => parentEvents } }]])
       : name === 'sessionPersistence' ? makePersistence(endedChildEvents) : undefined,
   };
   const settledLive = await remoteTurnOperation(liveCtx, { sessionId: 'parent', requestId: 'a' }, false);
@@ -467,9 +468,94 @@ test('settles a completed parent turn when all pending children have durably end
   // Live idle parent + child still open -> stays running (never prematurely settles)
   const openCtx = {
     get: (name: string) => name === 'agents'
-      ? new Map([['parent', { status: 'idle', session: { seq: 5, inheritedEventCount: 0, snapshotEvents: () => parentEvents } }]])
+      ? new Map([['parent', { status: 'idle', session: { seq: parentEvents.length, inheritedEventCount: 0, snapshotEvents: () => parentEvents } }]])
       : name === 'sessionPersistence' ? makePersistence(openChildEvents) : undefined,
   };
   expect(await remoteTurnOperation(openCtx, { sessionId: 'parent', requestId: 'a' }, false))
     .toMatchObject({ status: 'running', hasActiveRun: true });
+});
+
+test('name-only activation requires a unique catalog entry from the current turn', () => {
+  const base = [inbox(0, [input('request')]), start(1, 1), inbox(2, [], 1)];
+  const activation = row(5, 'tool/result', { callId: 'spawn', meta: { kind: 'activation', name: 'worker' } });
+  const catalog = (seq: number, childId: string) => row(seq, 'subagent/catalog', { name: 'worker', childId });
+  for (const entries of [[], [catalog(3, 'first'), catalog(4, 'second')]]) {
+    expect(inspectRemoteTurn([...base, ...entries, activation, end(6, 1)], 0, 'request')).toEqual({ status: 'unknown' });
+  }
+});
+
+test('crash repair closes an abandoned turn that received a verified approval policy notice', async () => {
+  const policy = (seq: number, value: string) => row(seq, 'approval/policy', { policy: value });
+  const notice = { id: 'policy-notice', role: 'user', source: { kind: 'user-approval' },
+    content: [{ type: 'text', text: 'The user changed the approval policy from "ask the user for approval" to "never ask the user for approval".' }] };
+  const step = (seq: number, inserted: object[], removedCount = 0) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted });
+  const journal = [policy(0, 'ask'), policy(1, 'never'), step(2, [notice]), inbox(3, [input('req')]),
+    start(4, 1), step(5, [], 1), inbox(6, [], 1), row(7, 'user/message', notice),
+    row(8, 'user/message', input('req')), row(9, 'tool/call', { name: 'pwsh', callId: 'c1' })];
+  const persistence = {
+    open: async (_id: string, mode: string) => ({
+      inheritedEventCount: 0,
+      read: async () => ({ events: [...journal] }),
+      append: async (rows: object[]) => { if (mode === 'write') journal.push(...rows); },
+      flush: async () => undefined,
+      close: async () => undefined,
+    }),
+  };
+  const ctx = { get: (name: string) => name === 'sessionPersistence' ? persistence : undefined };
+  const cold = await remoteTurnOperation(ctx, { sessionId: 'native', requestId: 'req' }, false);
+  expect(cold).toMatchObject({ status: 'unknown', mayRepairInterruptedTurn: true, canCancel: false });
+  expect(cold).not.toHaveProperty('_mayRepair');
+
+  const closers = (rows: unknown[]) => [row(rows.length, 'turn/end', { turn: 1, reason: { kind: 'interrupted' } })];
+  expect(await repairInterruptedRemoteTurn(ctx, { sessionId: 'native', requestId: 'req' }, closers)).toBe(true);
+  expect(await remoteTurnOperation(ctx, { sessionId: 'native', requestId: 'req' }, false))
+    .toMatchObject({ status: 'interrupted', hasActiveRun: false });
+});
+
+test('a verified idle job settlement notice preserves the next turn outcome without granting remote tool authority', () => {
+  const jobId = 'pwsh-aaa1b964743045ee';
+  const step = (seq: number, inserted: object[], removedCount = 0) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted });
+  const notice = {
+    id: 'job-notice',
+    role: 'user',
+    source: { kind: 'tool-jobs', form: 'notice', summary: 'pwsh cmd [status: completed, exit code: 0]' },
+    content: [{ type: 'text', text: `background job ${jobId} (pwsh: cmd) finished [status: completed, exit code: 0]. Read its output with job_output.` }],
+  };
+  const openTurn = [
+    row(0, 'job/registered', { jobId, kind: 'pwsh' }),
+    row(1, 'job/settled', { jobId, kind: 'pwsh', status: 'completed' }),
+    step(2, [notice]),
+    inbox(3, [input('turn3')]),
+    start(4, 3),
+    step(5, [], 1),
+    inbox(6, [], 1),
+    row(7, 'user/message', notice),
+    row(8, 'user/message', input('turn3')),
+    row(9, 'tool/call', { name: 'pwsh', callId: 'call-1' }),
+    row(10, 'assistant/message', { content: 'done' }),
+  ];
+
+  // Preserves terminal outcome & replay, while keeping remote interactionOwned and remote canCancel false
+  expect(inspectRemoteTurn([...openTurn, end(11, 3)], 0, 'turn3', -1)).toMatchObject({
+    status: 'succeeded', accepted: true, hasActiveRun: false, records: [openTurn[9], openTurn[10]],
+  });
+  expect(inspectRemoteTurn(openTurn, 0, 'turn3', undefined, { toolName: 'pwsh', callId: 'call-1' })).toMatchObject({
+    canCancel: false, interactionOwned: false,
+  });
+  expect(inspectRemoteTurn(openTurn, 0, 'turn3', undefined, undefined, undefined, true)).toMatchObject({
+    canCancel: true,
+  });
+
+  // Forged / unregistered / mismatched jobId notices must remain unknown
+  for (const untrusted of [
+    openTurn.slice(1), // missing job/registered
+    [row(0, 'job/registered', { jobId: 'other-job', kind: 'pwsh' }), ...openTurn.slice(1)],
+    [...openTurn.slice(0, 2), step(2, [{ ...notice, content: [{ type: 'text', text: 'unrelated text' }] }]), ...openTurn.slice(3)],
+  ]) {
+    expect(inspectRemoteTurn([...untrusted, end(11, 3)], 0, 'turn3', -1)).toMatchObject({
+      status: 'unknown', records: [],
+    });
+  }
 });

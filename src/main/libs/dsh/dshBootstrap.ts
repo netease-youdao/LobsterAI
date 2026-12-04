@@ -54,6 +54,7 @@ import {
   DshChannelsBridge,
   filterRetainedChannelInstances,
 } from '../../im/dshChannelsBridge';
+import type { ResolvePopoScheduleGroup } from '../../im/popoScheduledDelivery';
 import {
   decodePlainOrBase64McpOAuthToken,
   type McpOAuthFetch,
@@ -204,6 +205,7 @@ export interface DshBootstrapStartOptions {
 }
 
 export interface DshBootstrapOptions {
+  resolvePopoScheduleGroup?: ResolvePopoScheduleGroup;
   userDataDir: string;
   db: Database.Database;
   skillsDir: string;
@@ -914,6 +916,7 @@ export class DshBootstrap {
       onScheduleMutated: () => {
         this.broadcastScheduledTaskEvent(ScheduledTaskIpc.Refresh);
       },
+      resolvePopoScheduleGroup: options.resolvePopoScheduleGroup,
       allowRules: combinedAllowRules,
       toolProviders: options.toolProviders,
     });

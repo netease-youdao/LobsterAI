@@ -468,7 +468,9 @@ export function channelOptionMatchesSelection(
   accountId: string | undefined,
 ): boolean {
   if (option.value !== channelValue) return false;
-  return option.accountId ? option.accountId === accountId : true;
+  return !option.accountId || option.accountId === accountId || Boolean(
+    accountId && PlatformRegistry.platformOfChannel(channelValue) === RetainedImPlatform.Popo && option.filterAccountId === accountId,
+  );
 }
 
 /**
@@ -560,7 +562,8 @@ export function formatDeliveryLabel(
   const toLabel = delivery.to
     ? ` · ${resolveDeliveryTargetLabel(delivery.channel, delivery.to, context.conversations)}`
     : '';
-  return `${channelName}${toLabel}`;
+  const mentions = delivery.popoAtUids?.map(uid => `@${uid}`).join(' ');
+  return `${channelName}${toLabel}${mentions ? ` · ${mentions}` : ''}`;
 }
 
 export type PlanType = 'once' | 'hourly' | 'daily' | 'weekly' | 'monthly' | 'cron' | 'advanced';

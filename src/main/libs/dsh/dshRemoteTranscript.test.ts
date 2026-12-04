@@ -56,3 +56,31 @@ test('settings result text and native presentation metadata never reach the chat
   expect(JSON.stringify(messages)).not.toContain('not-for-chat');
   expect(messages.at(-1)?.content).toContain('settingsContentOmitted');
 });
+
+test('recovery allows no-op replay when all events are already persisted before a later unsent user prompt, but still rejects unpersisted writes', () => {
+  const messages: CoworkMessage[] = [
+    { id: 'u1', type: 'user', content: 'turn 3', timestamp: 1, metadata: { requestId: 'req-3' } },
+    { id: 'a1', type: 'assistant', content: 'reply 3', timestamp: 2, metadata: { seq: 10, dshSessionId: 'dsh:native' } },
+    { id: 'tool', type: 'tool_use', content: 'bash', timestamp: 2, metadata: { seq: 9, toolUseId: 'different-call' } },
+    { id: 'u2', type: 'user', content: 'failed follow-up', timestamp: 3, metadata: { requestId: 'req-4' } },
+  ];
+  const store: DshCoworkStorePort = {
+    runSessionTransaction: operation => operation(),
+    getSession: () => ({ id: 's', cwd: '/project', messages }),
+    addMessage: vi.fn(),
+    updateMessageContent: vi.fn(),
+    updateSession: vi.fn(),
+  };
+  const alreadyPersisted = [{ type: 'assistant/message', seq: 10, data: { message: { content: 'reply 3' } } }];
+  const changed = vi.fn();
+  expect(() => applyDshTranscriptPage(store, 's', 'dsh:native', 'req-3', alreadyPersisted, changed)).not.toThrow();
+  expect(changed).not.toHaveBeenCalled();
+  expect(store.addMessage).not.toHaveBeenCalled();
+
+  const mismatchedCall = [{ type: 'tool/call', seq: 9, data: { name: 'bash', callId: 'expected-call' } }];
+  expect(() => applyDshTranscriptPage(store, 's', 'dsh:native', 'req-3', mismatchedCall, changed))
+    .toThrow('Cannot locate the original Cowork prompt for journal replay');
+  const missingEvent = [{ type: 'assistant/message', seq: 11, data: { message: { content: 'missing reply' } } }];
+  expect(() => applyDshTranscriptPage(store, 's', 'dsh:native', 'req-3', missingEvent, changed))
+    .toThrow('Cannot locate the original Cowork prompt for journal replay');
+});

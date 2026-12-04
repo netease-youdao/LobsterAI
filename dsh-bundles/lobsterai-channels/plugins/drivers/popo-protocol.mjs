@@ -110,7 +110,8 @@ export function popoMessage(event, robotUid) {
   if (!senderId || !chatId || senderId === robotUid) return null;
   // The group event is addressed to a bot by POPO. Where explicit recipients are
   // supplied, don't respond to mentions addressed only to another bot.
-  const targets = [...(data.robotIds ?? []), ...(data.atList ?? [])];
+  const atList = Array.isArray(data.atList) ? data.atList : [];
+  const targets = [...(Array.isArray(data.robotIds) ? data.robotIds : []), ...atList];
   if (group && robotUid && targets.length && data.atType !== 2 && !targets.includes(robotUid)) return null;
   const files = [];
   if (data.fileInfo?.fileId) files.push(data.fileInfo);
@@ -121,8 +122,19 @@ export function popoMessage(event, robotUid) {
   const quotedFile = quote?.fileInfo || (quote?.fileId && { fileId: quote.fileId, name: quote.fileName });
   if (quotedFile?.fileId && quotedFile.fileId !== data.fileInfo?.fileId) files.push(quotedFile);
   const notify = typeof data.notify === 'string' ? data.notify : '';
-  const text = (group ? notify.replace(/^@\S+\s+/, '') : notify).trim();
+  // POPO can concatenate native mentions without a space. Remove only the
+  // addressed bot so other selected recipients survive in the model input.
+  const self = robotUid || data.to;
+  let text = notify.trim();
+  if (group) {
+    const afterSelf = self && text.startsWith('@' + self) ? text.slice(self.length + 1) : null;
+    text = afterSelf !== null && /^(?:\s|@|$)/.test(afterSelf)
+      ? afterSelf.trimStart() : text.replace(/^@[^\s@]+\s+/, '');
+  }
+  // robotIds contains subscription AppIDs; atList contains the selected accounts.
+  const mentionUids = group ? [...new Set(atList.filter(uid => typeof uid === 'string' && uid !== self))] : [];
   if (!text && !files.length) return null;
   return { chatType: group ? 'group' : 'direct', chatId, senderId, text, ...(files.length ? { files } : {}),
+    ...(mentionUids.length ? { mentionUids } : {}),
     senderName: data.fromNick || senderId, messageId: String(data.uuid || event.envelopeId || '') };
 }

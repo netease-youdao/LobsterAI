@@ -1,5 +1,5 @@
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { app, BrowserWindow, ipcMain, session, shell } from 'electron';
+import { app, type BrowserWindow, ipcMain, session, shell } from 'electron';
 import fs from 'fs';
 import http from 'http';
 import https from 'https';
@@ -21,6 +21,7 @@ import { normalizeMcpServerUrlInput } from '../../../shared/mcp/url';
 import { NeteaseMail } from '../../../shared/neteaseMail/constants';
 import { t } from '../../i18n';
 import { createAuthRequiredIpcError } from '../../libs/authAccessPolicy';
+import { untilAborted } from '../../libs/dsh/dshTurnRecovery';
 import { cliAccountConnected, connectCliAccount } from '../../mcp/cliMarketplaceLogin';
 import { gitHubInstallationUrl, marketplaceOAuthProvider, PKULAW_RESOURCE, runMarketplaceLogin } from '../../mcp/marketplaceOAuth';
 import {
@@ -40,7 +41,7 @@ import {
 import type { NeteaseMailConnection } from '../../mcp/neteaseMailConnection';
 import { NeteaseMailIntegration } from '../../mcp/neteaseMailIntegration';
 import { renderNotionOAuthCallbackPage } from '../../mcp/notionOAuthCallbackPage';
-import { connectQichachaBundle } from '../../mcp/qichachaMcpAuth';
+import { authorizeQichachaBundle } from '../../mcp/qichachaAuthWindow';
 import type { WecomRecoveryStore } from '../../mcp/wecomRecovery';
 import { registerNeteaseMailHandlers } from './neteaseMail';
 
@@ -663,19 +664,25 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
     const cancel = () => controller.abort();
     oauthLoginControllers.set(id, controller);
     event.sender.once('destroyed', cancel);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(OAUTH_LOGIN_TIMEOUT_MS)]);
     try {
       const runtime = getMcpRuntime();
-      await connectQichachaBundle(runtime.getStore(), oauthManager, controller.signal, (serverId, metadata) =>
-        requestNativeMcpOAuthToken({
-          oauthManager, serverId, serverUrl: metadata.resource, metadata, signal: controller.signal,
-        }));
-      await syncMcpConfig('qichacha-mcp-connected', true);
+      await authorizeQichachaBundle(deps.getMainWindow?.(), runtime.getStore(), oauthManager, signal);
+      const syncSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+      try {
+        await untilAborted(syncMcpConfig('qichacha-mcp-connected', true), syncSignal);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        console.warn('[QichachaMCP] Saved grant but runtime configuration sync did not complete');
+        return { success: false, error: t('mcpQichachaSyncFailed') };
+      }
       return { success: true, servers: runtime.getDisplayServers() };
     } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to connect Qichacha MCP',
-      };
+      console.warn('[QichachaMCP] Connection ended before completion', signal.aborted ? 'aborted' : 'failed');
+      const reason = signal.aborted ? signal.reason : error;
+      const message = reason instanceof Error && reason.name === 'TimeoutError' ? t('mcpQichachaTimeout')
+        : reason instanceof Error ? reason.message : t('mcpQichachaPageFailed');
+      return { success: false, error: message };
     } finally {
       event.sender.removeListener('destroyed', cancel);
       oauthLoginControllers.delete(id);

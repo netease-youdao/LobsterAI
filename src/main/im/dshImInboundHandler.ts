@@ -32,6 +32,7 @@ import { beginImReply } from './imReplyProgress';
 import { saveInboundFile } from './inboundFile';
 import type { DirectSessionRoute } from './legacyDirectSessionMapping';
 import { canDeliverImFiles, hasImFileReference, imDeliveryInstruction, ImFileDeliveryError, recoverImFileReply, recoverImImageReply } from './outboundFile';
+import { popoScheduleGroupRoute, popoScheduleInstruction } from './popoScheduledDelivery';
 import { findLegacyPopoMapping } from './popoSessionMapping';
 import type { IMSessionMapping, IMSettings, Platform } from './types';
 import { parseWeixinFileKeys } from './weixinFileReferences';
@@ -415,6 +416,22 @@ export class DshImInboundHandler {
 
   dispose(): void {
     this.approvalRelay?.dispose();
+  }
+
+  resolvePopoScheduleGroup(sessionId: string, group: string) {
+    for (const { activeRun } of this.conversations.values()) {
+      if (activeRun?.sessionId !== sessionId || activeRun.interrupted || !activeRun.dispatchedToRuntime) continue;
+      const event = activeRun.events[activeRun.events.length - 1];
+      const instance = inboundBot(event);
+      const agent = event.agentId || 'main';
+      return popoScheduleGroupRoute({ ...event, instanceId: instance }, group, id => {
+        const platform = buildMappingPlatform(RetainedImPlatform.Popo, instance);
+        const store = this.deps.imStore;
+        return Boolean(store.getSessionMapping(`${ImPeerKind.Group}:${id}`, platform, agent)
+          || findLegacyPopoMapping(store, instance, ImPeerKind.Group, id, agent));
+      });
+    }
+    return undefined;
   }
 
   enqueue(event: DshImInboundEvent): Promise<void> {
@@ -825,11 +842,27 @@ export class DshImInboundHandler {
     const titlePeer = telegramTopic ? `${ImPeerKind.Group}:${telegramTopic.chatId}` : groupId;
     const titleThreadId = telegramTopic?.threadId ?? topic?.threadId;
     const prefix = getPlatformTitlePrefix(platform);
-    const groupTitle = titlePeer ? `[${prefix}] ${buildChannelDisplayName(titlePeer)}${titleThreadId ? ` · ${titleThreadId}` : ''}` : null;
+    const groupTitleBase = titlePeer ? `[${prefix}] ${buildChannelDisplayName(titlePeer)}` : null;
+    const groupTitle = groupTitleBase && titleThreadId ? `${groupTitleBase} · ${titleThreadId}` : groupTitleBase;
     const openId = !groupId && platform === RetainedImPlatform.Feishu && latestEvent.senderId?.startsWith('ou_')
       ? latestEvent.senderId : undefined;
-    const feishuDirectTitle = openId ? `[${prefix}] ${openId}` : undefined;
+    const fallbackPeerId = platform === RetainedImPlatform.WeCom || platform === RetainedImPlatform.DingTalk
+      ? chatId : undefined;
+    const directPeerId = !groupId && platform !== RetainedImPlatform.Weixin
+      ? latestEvent.senderId?.trim() || fallbackPeerId : undefined;
+    const directTitle = directPeerId ? `[${prefix}] ${directPeerId}` : undefined;
     const previousPeerLabel = (senderName || chatId).slice(0, 32);
+    const label = platform === RetainedImPlatform.Weixin
+      ? buildWeixinSessionLabel({
+          chatId,
+          senderId: latestEvent.senderId,
+          senderName,
+          ownerUserId: this.deps.getWeixinOwnerUserId?.(instanceId),
+          ownerLabel: t('imWeixinOwnerSessionTitle'),
+          contactLabelPrefix: t('imWeixinContactSessionPrefix'),
+        })
+      : previousPeerLabel;
+    let imSessionTitle = groupTitle ?? directTitle ?? `[${prefix}] ${label}`;
     const ordinaryGroup = sharedGroupId(latestEvent, groupId, !!topic);
     // Weixin's single-account routes use the native user ID. Multi-bot routes
     // use the peer kind so a new DM can never be adopted as an untyped group.
@@ -873,19 +906,9 @@ export class DshImInboundHandler {
     const isExistingSession = Boolean(session);
 
     if (!session) {
-      const label = platform === RetainedImPlatform.Weixin
-        ? buildWeixinSessionLabel({
-            chatId,
-            senderId: latestEvent.senderId,
-            senderName,
-            ownerUserId: this.deps.getWeixinOwnerUserId?.(instanceId),
-            ownerLabel: t('imWeixinOwnerSessionTitle'),
-            contactLabelPrefix: t('imWeixinContactSessionPrefix'),
-          })
-        : previousPeerLabel;
       const ownershipArgs: [string?, CreateCoworkSessionOptions?] = store.remote ? [undefined, automationSessionOptions(store, sourceId)] : [];
       session = this.deps.coworkStore.createSession(
-        groupTitle ?? feishuDirectTitle ?? `[${prefix}] ${label}`,
+        imSessionTitle,
         resolvedCwd,
         '',
         'auto',
@@ -913,9 +936,9 @@ export class DshImInboundHandler {
       const previousTitle = `[${prefix}] ${previousPeerLabel}`;
       const legacyDirectTitle = legacyDirect && openId
         ? `[${prefix}] ${buildChannelDisplayName(`${ImPeerKind.Direct}:${openId}`)}` : undefined;
-      if (feishuDirectTitle && session.title !== feishuDirectTitle
+      if (directTitle && session.title !== directTitle
         && (session.title === previousTitle || session.title === legacyDirectTitle)) {
-        this.deps.coworkStore.updateSession(session.id, { title: feishuDirectTitle }, { touchUpdatedAt: false });
+        this.deps.coworkStore.updateSession(session.id, { title: directTitle }, { touchUpdatedAt: false });
         this.deps.notifySessionsChanged?.(session.id);
       } else if (groupTitle && !topic && storedChatId === chatId && session.title === previousTitle) {
         this.deps.coworkStore.updateSession(session.id, { title: groupTitle }, { touchUpdatedAt: false });
@@ -940,6 +963,13 @@ export class DshImInboundHandler {
       const threadId = priorTopic?.chatId === chatId && priorTopic.replyToMessageId === topic.rootMessageId
         ? priorTopic.threadId || topic.threadId
         : topic.threadId;
+      if (groupTitleBase && topic.threadId === topic.rootMessageId) {
+        if (threadId !== topic.threadId) {
+          imSessionTitle = `${groupTitleBase} · ${threadId}`;
+        } else if (session.title.startsWith(`${groupTitleBase} · `)) {
+          imSessionTitle = session.title;
+        }
+      }
       const route = topic.replyToMessageId ? {
         channel: platform,
         to: formatFeishuReplyRoute({ chatId, threadId, replyToMessageId: topic.replyToMessageId }),
@@ -1019,11 +1049,13 @@ export class DshImInboundHandler {
       ? beginImReply(this.deps.runtime, sessionId, { platform, instanceId, chatId, replyContext: latestReplyContext }, this.deps.replyFeedback)
       : undefined;
     let outcome: { kind: 'complete' } | { kind: 'stopped' } | { kind: 'error'; error: string };
+    const deliveryInstruction = imDeliveryInstruction(platform);
     try {
       outcome = await this.runTurnAndAwaitOutcome(sessionId, modelPrompt, {
         turnOptions, isExistingSession,
-        imDeliveryInstruction: imDeliveryInstruction(platform),
-        imSessionTitle: platform === RetainedImPlatform.Feishu && !topic ? groupTitle ?? feishuDirectTitle : undefined,
+        imDeliveryInstruction: platform === RetainedImPlatform.Popo
+          ? [deliveryInstruction, popoScheduleInstruction(latestEvent)].filter(Boolean).join('\n') : deliveryInstruction,
+        imSessionTitle,
         agentId,
         cwd: resolvedCwd,
         ...(resolvedImageAttachments.length > 0 ? { imageAttachments: resolvedImageAttachments } : {}),
