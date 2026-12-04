@@ -1,7 +1,7 @@
 import type { OpenClawSessionPatch } from '../../../common/openclawSession';
 import type { UsageContext } from '../../../shared/analytics/usage';
 import type { CoworkStagedAttachmentInput } from '../../../shared/attachments/types';
-import type { ApprovalDecisionOptions, ApprovalDecisionOutcome, ApprovalReconcileOptions, ApprovalState, DualApprovalConfiguration } from '../../../shared/cowork/approval';
+import type { ApprovalDecisionOptions, ApprovalDecisionOutcome, ApprovalReconcileOptions, ApprovalState, RemoteInteractionConfiguration } from '../../../shared/cowork/approval';
 import type { CoworkBrowserAnnotationMessageBatch } from '../../../shared/cowork/browserAnnotations';
 import type {
   CoworkBtwAbortResponse,
@@ -304,7 +304,7 @@ export interface CoworkRuntime {
   listPendingPermissions?(): Array<{ sessionId: string; request: PermissionRequest }>;
   getApprovalSubmission?(submissionId: string): ApprovalDecisionOutcome | null;
   reconcileApprovalSubmission?(submissionId: string, options?: ApprovalReconcileOptions): Promise<ApprovalDecisionOutcome | null>;
-  configureDualApproval?(configuration: DualApprovalConfiguration): void;
+  configureDualApproval?(configuration: RemoteInteractionConfiguration): void;
   supportsDualApproval?(): boolean;
   supportsRemoteTurns?(): boolean;
   supportsRemoteQuestions?(): boolean;

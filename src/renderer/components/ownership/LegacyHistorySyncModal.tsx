@@ -20,6 +20,7 @@ import {
   LegacyBatchModalMode,
   ownershipBatchService,
 } from '../../services/ownershipBatch';
+import { remoteSettingsService } from '../../services/remoteSettings';
 import Modal from '../common/Modal';
 import RemoteControlIcon from '../icons/RemoteControlIcon';
 import { RemoteCloudSyncReassuranceBox } from '../remote/RemoteCloudSyncConfirmCard';
@@ -32,6 +33,11 @@ import {
 } from './legacyBatchFilter';
 
 const t = (key: string) => i18nService.t(key);
+
+function EnableSyncProgress() {
+  const { state } = useSyncExternalStore(remoteSettingsService.subscribe, remoteSettingsService.getSnapshot);
+  return <>{t(state?.accountTransitionPending ? 'remoteAccountTransitionWaiting' : 'cloudSyncBatchCommitting')}</>;
+}
 
 const formatCount = (key: string, values: Record<string, string | number>): string => {
   let text = t(key);
@@ -246,7 +252,7 @@ const LegacyHistorySyncModal: React.FC = () => {
             <>
               {panel.committing && (
                 <div className="space-y-3 rounded-xl border border-border bg-surface-raised p-4">
-                  <p className="font-medium text-foreground">{t('cloudSyncBatchCommitting')}</p>
+                  <p className="font-medium text-foreground">{panel.mode === LegacyBatchModalMode.EnableCloudSync ? <EnableSyncProgress /> : t('cloudSyncBatchCommitting')}</p>
                   {progress && progress.totalSessions > 0 && (
                     <>
                       <div className="h-2 w-full overflow-hidden rounded-full bg-border">

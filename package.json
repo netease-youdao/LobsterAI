@@ -29,7 +29,7 @@
       }
     }
   },
-  "main": "dist-electron/main.js",
+  "main": "resources/desktop-entry.cjs",
   "engines": {
     "node": ">=24.15.0 <25",
     "npm": ">=11.17.0 <12"

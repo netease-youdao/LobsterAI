@@ -211,6 +211,67 @@ describe('ownershipBatchService', () => {
     expect(ownershipBatchService.getPanelSnapshot()).toBeNull();
   });
 
+  it('skips the previewed history batch when credential recovery enabled new tasks only', async () => {
+    await ownershipBatchService.requestEnableCloudSync();
+    harness.getSnapshot.mockReturnValue({ state: { recoveryNewTasksOnly: true } });
+    await ownershipBatchService.commit();
+    expect(commitBatch).not.toHaveBeenCalled();
+    expect(dismissLegacyPrompt).toHaveBeenCalledWith({ accountGeneration: '1' });
+    expect(ownershipBatchService.getPanelSnapshot()).toBeNull();
+  });
+
+  it('commits explicit phone remote history consent after an earlier credential recovery', async () => {
+    harness.getSnapshot.mockReturnValue({
+      state: { owner: { userId: 'A', scopeKey: 'personal' }, accountEpoch: 'epoch-1', recoveryNewTasksOnly: true },
+    });
+    const result = await ownershipBatchService.prepareEnableRemoteWithCloudSync();
+    expect(result.outcome).toBe(EnableRemoteCloudSyncOutcome.LegacyModalOpened);
+    await ownershipBatchService.commit();
+    expect(commitBatch).toHaveBeenCalledWith(expect.objectContaining({ planId: 'plan-1' }));
+    expect(dismissLegacyPrompt).not.toHaveBeenCalled();
+  });
+
+  it('abandons history consent when the account changes during the settings refresh', async () => {
+    const stop = ownershipBatchService.start();
+    try {
+      await ownershipBatchService.requestEnableCloudSync({ alsoEnableRemoteControl: true });
+      harness.getSnapshot.mockReturnValue({ state: null });
+      harness.refreshRemote.mockImplementationOnce(async () => {
+        harness.setAccountGeneration(harness.getAccountGeneration() + 1);
+        harness.getSnapshot.mockReturnValue({
+          state: { owner: { userId: 'B', scopeKey: 'personal' }, accountEpoch: 'epoch-2' },
+        });
+      });
+      await ownershipBatchService.commit();
+      expect(harness.refreshRemote).toHaveBeenCalledOnce();
+      expect(harness.submitRemote).not.toHaveBeenCalled();
+      expect(commitBatch).not.toHaveBeenCalled();
+      expect(dismissLegacyPrompt).not.toHaveBeenCalled();
+      expect(ownershipBatchService.getPanelSnapshot()).toBeNull();
+    } finally {
+      stop();
+    }
+  });
+
+  it('abandons a direct enable request when the account changes during the summary lookup', async () => {
+    getLegacySummary.mockImplementationOnce(async () => {
+      harness.setAccountGeneration(harness.getAccountGeneration() + 1);
+      return { success: true, data: makeSummary() };
+    });
+    expect(await ownershipBatchService.requestEnableCloudSync()).toBe(false);
+    expect(harness.submitRemote).not.toHaveBeenCalled();
+    expect(ownershipBatchService.getPanelSnapshot()).toBeNull();
+  });
+
+  it('a later explicit manual history request still commits the new preview', async () => {
+    harness.getSnapshot.mockReturnValue({ state: { recoveryNewTasksOnly: true } });
+    await ownershipBatchService.openBatch({ mode: LegacyBatchModalMode.Manual });
+    const result = await ownershipBatchService.commit();
+    expect(harness.submitRemote).not.toHaveBeenCalled();
+    expect(commitBatch).toHaveBeenCalledOnce();
+    expect(result?.status).toBe(OwnershipBatchStatus.Completed);
+  });
+
   it('enables cloud sync + commits batch + closes cleanly when all items succeed, and keeps modal open on partial results', async () => {
     await ownershipBatchService.requestEnableCloudSync({ alsoEnableRemoteControl: true });
     const result = await ownershipBatchService.commit();

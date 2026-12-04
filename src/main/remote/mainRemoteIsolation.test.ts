@@ -8,7 +8,7 @@ import vm from 'vm';
 import { AuthRefreshFailureKind, AuthSessionStatus } from '../../shared/auth/constants';
 import { formatLlmTraceparent } from '../../shared/cowork/llmTurnUsage';
 import { ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC } from '../../shared/featureFlags';
-import { RemoteInitializationFailure } from '../../shared/remote/constants';
+import { RemoteHistoryRestore, RemoteInitializationFailure } from '../../shared/remote/constants';
 import { AuthSessionRequestError } from '../libs/authSessionManager';
 import {
   clearLlmUsageContexts, configureLlmUsageContextResolver, getLlmUsageContext,
@@ -97,7 +97,8 @@ it('enables saved opt-ins and manual bridge requests when the release switch is 
       unsavedRemoteDisableKey: null,
       getCurrentRemoteOwner: () => owner,
       getServerApiBaseUrl: () => 'https://lobsterai-server.youdao.com',
-      getCoworkStore: () => ({ remote: {} }),
+      RemoteHistoryRestore,
+      getCoworkStore: () => ({ remote: { get: () => undefined } }),
       readRemoteDisableIntent: () => null,
       readCloudSyncStartupPreference: readPreference,
       resolvedAuthAccessPolicy: 'login_required',

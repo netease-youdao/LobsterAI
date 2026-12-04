@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
+import { ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC } from '../../shared/featureFlags';
 import { SettingsTabId } from '../components/settings/settingsTabs';
 import { MainView } from '../types/navigation';
 import { describeAppDeepLinkTarget, isAppDeepLink, parseAppDeepLink, RemoteControlDeepLink } from './appDeepLink';
@@ -20,12 +21,13 @@ describe('app deep links', () => {
     expect(parseAppDeepLink('lobsterai://view/skills')).toEqual({ kind: 'view', view: 'skills' });
   });
 
-  test('allows links to both the sidebar remote control and device settings', () => {
-    expect(parseAppDeepLink('lobsterai://settings/remoteControl')).toEqual({ kind: RemoteControlDeepLink });
-    expect(parseAppDeepLink('lobsterai://settings/remoteDevices')).toEqual({
-      kind: 'settings',
-      tab: SettingsTabId.RemoteDevices,
-    });
+  test('respects the release flag for phone connection and device settings links', () => {
+    expect(parseAppDeepLink('lobsterai://settings/remoteControl')).toEqual(
+      ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC ? { kind: RemoteControlDeepLink } : null,
+    );
+    expect(parseAppDeepLink('lobsterai://settings/remoteDevices')).toEqual(
+      ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC ? { kind: 'settings', tab: SettingsTabId.RemoteDevices } : null,
+    );
   });
 
   test('normalizes retired settings tabs to general while keeping email active', () => {

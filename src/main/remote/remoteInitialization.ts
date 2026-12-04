@@ -31,6 +31,11 @@ export class RemoteInitializationRecovery {
 
   ensure(manual = false): void { this.attempt(manual, false); }
 
+  retryRecovered(): void {
+    if (this.currentFailure === RemoteInitializationFailure.IdentityUnreadable) this.lastAttemptAt = -Infinity;
+    this.ensure(true);
+  }
+
   private attempt(manual: boolean, automatic: boolean): void {
     if (this.disposed) throw new RemoteInitializationError(this.currentFailure ?? RemoteInitializationFailure.DependencyUnavailable);
     if (this.initialized) return;

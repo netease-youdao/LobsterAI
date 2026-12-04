@@ -174,6 +174,26 @@ function createFixture(options?: {
 }
 
 describe('DshImInboundHandler', () => {
+  test('serializes an anonymous conversation across desktop account switches', async () => {
+    const { handler, coworkStore, runtime } = createFixture();
+    let userId = 'alice';
+    Object.assign(coworkStore, { remoteCreationOwner: () => ({ userId, scopeKey: 'personal' }) });
+    const event = { platform: RetainedImPlatform.Weixin, chatId: 'peer', text: 'first' };
+    const first = handler.enqueue(event);
+    const id = coworkStore.createSession.mock.results[0].value.id;
+    userId = 'bob';
+    await handler.enqueue({ ...event, text: '/stop' });
+    const second = handler.enqueue({ ...event, text: 'second' });
+    expect(runtime.stopSession).not.toHaveBeenCalled();
+    expect(runtime.continueSession).not.toHaveBeenCalled();
+    runtime.continueSession.mockImplementationOnce(async () => { runtime.emit('complete', id); });
+    runtime.emit('complete', id);
+    await Promise.all([first, second]);
+    expect(runtime.continueSession).toHaveBeenCalledTimes(1);
+    expect(coworkStore.createSession).toHaveBeenCalledTimes(1);
+    handler.dispose();
+  });
+
   test.each([
     [true, true, true, '已完成 · 耗时 11.0s'],
     [true, false, true, '耗时 11.0s'],
