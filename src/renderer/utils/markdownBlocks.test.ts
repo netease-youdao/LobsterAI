@@ -1,13 +1,19 @@
 import { describe, expect, test } from 'vitest';
 
 import {
+  estimateMarkdownBlocksHeight,
+  groupMarkdownBlocksIntoChunks,
+  groupStreamingBlocksIntoChunks,
   hasUnclosedDisplayMath,
   IncrementalMarkdownBlockSplitter,
-  LARGE_MARKDOWN_PROGRESSIVE_BLOCK_THRESHOLD,
-  LARGE_MARKDOWN_PROGRESSIVE_CHAR_THRESHOLD,
   LARGE_MARKDOWN_SINGLE_BLOCK_SPLIT_THRESHOLD,
+  MARKDOWN_CHUNK_TARGET_BLOCKS,
+  MARKDOWN_CHUNK_TARGET_CHARS,
+  MARKDOWN_DEFERRED_HYDRATION_CHAR_THRESHOLD,
+  MARKDOWN_DEFERRED_INITIAL_CHUNKS,
+  MARKDOWN_STREAMING_CHUNK_BLOCKS,
   scanMarkdownDocumentMetadata,
-  shouldUseProgressiveMarkdown,
+  shouldDeferMarkdownChunks,
   splitMarkdownIntoBlocks,
   splitOversizedPlainBlocks,
 } from './markdownBlocks';
@@ -190,17 +196,80 @@ describe('scanMarkdownDocumentMetadata', () => {
   });
 });
 
-describe('progressive markdown thresholds and plain-block chunking', () => {
-  test('does not trigger progressive truncation for normal 14 KB or 150 KB replies', () => {
-    expect(shouldUseProgressiveMarkdown('a'.repeat(14 * 1024))).toBe(false);
-    expect(shouldUseProgressiveMarkdown('a'.repeat(LARGE_MARKDOWN_PROGRESSIVE_CHAR_THRESHOLD))).toBe(false);
-    expect(shouldUseProgressiveMarkdown('a'.repeat(LARGE_MARKDOWN_PROGRESSIVE_CHAR_THRESHOLD + 1))).toBe(true);
+describe('chunk batching, intrinsic height estimation, and deferred hydration thresholds', () => {
+  test('batches many short paragraphs (e.g. 6 KB / 126 blocks) into chunks without triggering deferred hydration', () => {
+    const content = Array.from({ length: 126 }, (_, i) => (
+      i % 4 === 0
+        ? `### ${i / 4 + 1}. 心理效应标题`
+        : `第 ${i + 1} 段简短正文内容，包含**加粗**提示。`
+    )).join('\n\n');
+    expect(content.length).toBeLessThan(8 * 1024);
 
-    const manyBlocks = Array.from(
-      { length: LARGE_MARKDOWN_PROGRESSIVE_BLOCK_THRESHOLD + 1 },
-      (_, i) => ({ key: `block-${i}`, start: i, end: i + 1, content: 'p' }),
+    const blocks = splitMarkdownIntoBlocks(content);
+    expect(blocks).toHaveLength(126);
+
+    const chunks = groupMarkdownBlocksIntoChunks(blocks);
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.length).toBeLessThanOrEqual(Math.ceil(126 / MARKDOWN_CHUNK_TARGET_BLOCKS) + 1);
+    expect(chunks.map(c => c.content).join('\n\n')).toBe(content);
+    expect(shouldDeferMarkdownChunks(content.length, chunks.length)).toBe(false);
+  });
+
+  test('keeps a trailing heading paired with its following paragraph when chunk boundary hits a heading', () => {
+    const blocks = Array.from({ length: MARKDOWN_CHUNK_TARGET_BLOCKS + 2 }, (_, i) => {
+      const content = i === MARKDOWN_CHUNK_TARGET_BLOCKS - 1
+        ? '### Heading at boundary'
+        : `Paragraph ${i + 1}`;
+      return { key: `block-${i * 30}`, start: i * 30, end: i * 30 + content.length, content };
+    });
+
+    const chunks = groupMarkdownBlocksIntoChunks(blocks);
+    expect(chunks).toHaveLength(2);
+    expect(chunks[0].blocks).toHaveLength(MARKDOWN_CHUNK_TARGET_BLOCKS + 1);
+    expect(chunks[0].content).toContain('### Heading at boundary\n\nParagraph');
+  });
+
+  test('splits settled chunks once char target is exceeded even with few blocks', () => {
+    const longPara = 'a'.repeat(Math.floor(MARKDOWN_CHUNK_TARGET_CHARS * 0.7));
+    const blocks = splitMarkdownIntoBlocks(`${longPara}\n\n${longPara}\n\n${longPara}`);
+    const chunks = groupMarkdownBlocksIntoChunks(blocks);
+    expect(chunks).toHaveLength(3);
+  });
+
+  test('groups streaming blocks in fixed-stride slots so earlier chunk keys stay stable as blocks append', () => {
+    const baseBlocks = splitMarkdownIntoBlocks(
+      Array.from({ length: MARKDOWN_STREAMING_CHUNK_BLOCKS + 2 }, (_, i) => `Para ${i + 1}`).join('\n\n'),
     );
-    expect(shouldUseProgressiveMarkdown('short', manyBlocks)).toBe(true);
+    const frame1 = groupStreamingBlocksIntoChunks(baseBlocks);
+    const frame2 = groupStreamingBlocksIntoChunks([
+      ...baseBlocks,
+      { key: 'block-tail', start: 9999, end: 10010, content: 'Para tail' },
+    ]);
+
+    expect(frame1).toHaveLength(2);
+    expect(frame2).toHaveLength(2);
+    expect(frame2[0].key).toBe(frame1[0].key);
+    expect(frame2[0].blocks).toHaveLength(MARKDOWN_STREAMING_CHUNK_BLOCKS);
+    expect(frame2[1].key).toBe(frame1[1].key);
+  });
+
+  test('only defers chunk hydration for genuinely giant settled documents exceeding both char and chunk thresholds', () => {
+    expect(shouldDeferMarkdownChunks(14 * 1024, 10)).toBe(false);
+    expect(shouldDeferMarkdownChunks(MARKDOWN_DEFERRED_HYDRATION_CHAR_THRESHOLD, 20)).toBe(false);
+    expect(
+      shouldDeferMarkdownChunks(MARKDOWN_DEFERRED_HYDRATION_CHAR_THRESHOLD + 1, MARKDOWN_DEFERRED_INITIAL_CHUNKS),
+    ).toBe(false);
+    expect(
+      shouldDeferMarkdownChunks(MARKDOWN_DEFERRED_HYDRATION_CHAR_THRESHOLD + 1, MARKDOWN_DEFERRED_INITIAL_CHUNKS + 1),
+    ).toBe(true);
+  });
+
+  test('estimates bounded chunk intrinsic heights for normal and compact spacing', () => {
+    const blocks = splitMarkdownIntoBlocks('Short\n\nSecond paragraph\n\nThird paragraph');
+    const normalHeight = estimateMarkdownBlocksHeight(blocks, false);
+    const compactHeight = estimateMarkdownBlocksHeight(blocks, true);
+    expect(normalHeight).toBeGreaterThanOrEqual(80);
+    expect(normalHeight).toBeGreaterThanOrEqual(compactHeight);
   });
 
   test('splits giant single-block plain text walls while preserving fenced code blocks', () => {

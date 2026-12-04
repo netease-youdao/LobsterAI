@@ -21,6 +21,8 @@ import { remoteSettingsService } from './remoteSettings';
 export const LegacyBatchModalMode = {
   /** Triggered when turning ON cloud sync (and optionally remote control) while legacy unassociated history exists. */
   EnableCloudSync: 'enable_cloud_sync',
+  /** Triggered when turning ON mobile remote access while cloud sync is OFF and no undecided legacy history exists. */
+  ConfirmEnableBoth: 'confirm_enable_both',
   /** Triggered automatically once when cloud sync is already ON and legacy unassociated history has no decision yet. */
   AutoPrompt: 'auto_prompt',
   /** Triggered manually by user from Settings, Agent menu (`main`), or Sidebar batch selection. */
@@ -28,12 +30,28 @@ export const LegacyBatchModalMode = {
 } as const;
 export type LegacyBatchModalMode = typeof LegacyBatchModalMode[keyof typeof LegacyBatchModalMode];
 
+export const EnableRemoteCloudSyncOutcome = {
+  /** Undecided legacy history exists; the one-time legacy batch consent modal has been opened. */
+  LegacyModalOpened: 'legacy_modal_opened',
+  /** No undecided legacy history; caller should show in-place confirmation using the returned summary. */
+  NeedsInlineConfirm: 'needs_inline_confirm',
+  /** Superseded by an account switch, dismissal, or active commit; caller should ignore. */
+  Aborted: 'aborted',
+} as const;
+export type EnableRemoteCloudSyncOutcome = typeof EnableRemoteCloudSyncOutcome[keyof typeof EnableRemoteCloudSyncOutcome];
+
+export interface PrepareEnableRemoteResult {
+  outcome: EnableRemoteCloudSyncOutcome;
+  summary: LegacyOwnershipSummary | null;
+}
+
 export interface BatchOwnershipPanelState {
   mode: LegacyBatchModalMode;
   scope: OwnershipBatchScope;
   agentId?: string;
   initialSessionIds?: string[];
   alsoEnableRemoteControl?: boolean;
+  summary?: LegacyOwnershipSummary | null;
   /** Whether the user expanded custom selection inside the modal. */
   customizing: boolean;
   selectedSessionIds: string[];
@@ -79,9 +97,22 @@ function toErrorCode(error: unknown): string {
 }
 
 function enableError(): BatchOwnershipPanelState['error'] {
-  const { state } = remoteSettingsService.getSnapshot();
+  const { state, error } = remoteSettingsService.getSnapshot();
   const remoteErrorKey = state?.initializationFailure ? remoteConnectionFailure(state) : null;
-  return remoteErrorKey ? { messageKey: remoteErrorKey } : OwnershipErrorCode.LocalCommitFailed;
+  if (remoteErrorKey) return { messageKey: remoteErrorKey };
+  if (error) return { messageKey: error };
+  return OwnershipErrorCode.LocalCommitFailed;
+}
+
+async function submitEnableSettings(alsoEnableRemoteControl?: boolean): Promise<boolean> {
+  const snapshot = remoteSettingsService.getSnapshot();
+  if (!snapshot.state?.accountEpoch || !snapshot.state.owner) {
+    await remoteSettingsService.refresh?.();
+  }
+  return remoteSettingsService.submit({
+    cloudSyncEnabled: true,
+    ...(alsoEnableRemoteControl ? { remoteControlEnabled: true } : {}),
+  });
 }
 
 function defaultSelectionFromPreview(preview: OwnershipBatchPreview): {
@@ -95,6 +126,14 @@ function defaultSelectionFromPreview(preview: OwnershipBatchPreview): {
     for (const task of group.tasks) sessionIds.push(task.id);
   }
   return { sessionIds, agentIds };
+}
+
+function hasUndecidedLegacyHistory(summary: LegacyOwnershipSummary | null): boolean {
+  return Boolean(
+    summary?.account
+    && summary.decision === null
+    && (summary.unassociatedSessionCount > 0 || summary.unassociatedAgentCount > 0),
+  );
 }
 
 function showToast(message: string): void {
@@ -189,18 +228,110 @@ export const ownershipBatchService = {
   },
 
   /**
+   * Checks whether undecided legacy history exists before enabling phone remote access while cloud sync is off.
+   * Avoids opening or flashing any modal while loading: if legacy history needs a decision, preloads the preview
+   * and opens the legacy consent modal directly; otherwise returns the summary for in-place confirmation.
+   */
+  async prepareEnableRemoteWithCloudSync(options: {
+    isStillValid?: () => boolean;
+    onBeforeOpenModal?: () => void;
+  } = {}): Promise<PrepareEnableRemoteResult> {
+    if (panel?.committing) {
+      return { outcome: EnableRemoteCloudSyncOutcome.Aborted, summary: null };
+    }
+    const reqSeq = ++sequence;
+    const gen = currentGeneration();
+    const stillValid = () => (
+      reqSeq === sequence
+      && gen === currentGeneration()
+      && options.isStillValid?.() !== false
+    );
+
+    const summary = await this.refreshSummary();
+    if (!stillValid()) {
+      return { outcome: EnableRemoteCloudSyncOutcome.Aborted, summary: null };
+    }
+
+    if (!hasUndecidedLegacyHistory(summary)) {
+      return { outcome: EnableRemoteCloudSyncOutcome.NeedsInlineConfirm, summary };
+    }
+
+    let preview: OwnershipBatchPreview | undefined;
+    let error: string | undefined;
+    try {
+      preview = unwrap(await window.electron.ownership.previewBatch({
+        scope: OwnershipBatchScope.AllLegacy,
+        includeItems: true,
+      }));
+      if (!preview.eligible) error = preview.reason;
+    } catch (err) {
+      error = toErrorCode(err);
+    }
+
+    if (!stillValid()) {
+      return { outcome: EnableRemoteCloudSyncOutcome.Aborted, summary: null };
+    }
+
+    const defaults = preview ? defaultSelectionFromPreview(preview) : { sessionIds: [], agentIds: [] };
+    options.onBeforeOpenModal?.();
+    panel = {
+      mode: LegacyBatchModalMode.EnableCloudSync,
+      scope: OwnershipBatchScope.AllLegacy,
+      alsoEnableRemoteControl: true,
+      summary,
+      customizing: false,
+      selectedSessionIds: defaults.sessionIds,
+      selectedAgentIds: defaults.agentIds,
+      loading: false,
+      committing: false,
+      preview,
+      error,
+    };
+    notifyPanel();
+    return { outcome: EnableRemoteCloudSyncOutcome.LegacyModalOpened, summary };
+  },
+
+  /**
    * Entry point when user toggles ON Cloud Sync (or toggles ON Mobile Remote Control while Cloud Sync is OFF).
    * If unassociated legacy history exists and has no prior decision in this account/space, opens the one-time
-   * consent modal before committing the switch; otherwise enables immediately.
+   * consent modal before committing the switch. When `requireConfirmation` is set and no legacy history needs
+   * a decision, opens the centered confirmation modal only after checking legacy summary (preventing a modal flicker).
    */
-  async requestEnableCloudSync(options: { alsoEnableRemoteControl?: boolean } = {}): Promise<boolean> {
+  async requestEnableCloudSync(options: {
+    alsoEnableRemoteControl?: boolean;
+    requireConfirmation?: boolean;
+  } = {}): Promise<boolean> {
+    if (options.requireConfirmation) {
+      if (panel?.committing) return false;
+      const reqSeq = ++sequence;
+      const gen = currentGeneration();
+      const summary = await this.refreshSummary();
+      if (reqSeq !== sequence || gen !== currentGeneration()) return false;
+      if (hasUndecidedLegacyHistory(summary)) {
+        await this.openBatch({
+          mode: LegacyBatchModalMode.EnableCloudSync,
+          scope: OwnershipBatchScope.AllLegacy,
+          alsoEnableRemoteControl: options.alsoEnableRemoteControl,
+        });
+        return false;
+      }
+      panel = {
+        mode: LegacyBatchModalMode.ConfirmEnableBoth,
+        scope: OwnershipBatchScope.AllLegacy,
+        alsoEnableRemoteControl: Boolean(options.alsoEnableRemoteControl),
+        summary,
+        customizing: false,
+        selectedSessionIds: [],
+        selectedAgentIds: [],
+        loading: false,
+        committing: false,
+      };
+      notifyPanel();
+      return false;
+    }
+
     const summary = await this.refreshSummary();
-    const hasLegacy = Boolean(
-      summary?.account
-      && summary.decision === null
-      && (summary.unassociatedSessionCount > 0 || summary.unassociatedAgentCount > 0),
-    );
-    if (hasLegacy) {
+    if (hasUndecidedLegacyHistory(summary)) {
       await this.openBatch({
         mode: LegacyBatchModalMode.EnableCloudSync,
         scope: OwnershipBatchScope.AllLegacy,
@@ -208,12 +339,46 @@ export const ownershipBatchService = {
       });
       return false;
     }
-    const saved = await remoteSettingsService.submit({
-      cloudSyncEnabled: true,
-      ...(options.alsoEnableRemoteControl ? { remoteControlEnabled: true } : {}),
-    });
+    const saved = await submitEnableSettings(options.alsoEnableRemoteControl);
     if (saved) void this.refreshSummary();
     return saved;
+  },
+
+  async confirmEnableBoth(): Promise<boolean> {
+    const current = panel;
+    if (
+      !current
+      || current.mode !== LegacyBatchModalMode.ConfirmEnableBoth
+      || current.committing
+      || current.loading
+    ) {
+      return false;
+    }
+    const gen = currentGeneration();
+    const reqSeq = sequence;
+
+    panel = { ...current, committing: true, error: undefined };
+    notifyPanel();
+
+    try {
+      const saved = await submitEnableSettings(current.alsoEnableRemoteControl);
+      if (reqSeq !== sequence || gen !== currentGeneration()) return false;
+      if (!saved) {
+        panel = { ...current, committing: false, error: enableError() };
+        notifyPanel();
+        return false;
+      }
+      panel = null;
+      notifyPanel();
+      void this.refreshSummary();
+      showToast(i18nService.t(current.alsoEnableRemoteControl ? 'remoteEnabledBothToast' : 'cloudSyncEnabledToast'));
+      return true;
+    } catch (error) {
+      if (reqSeq !== sequence || gen !== currentGeneration()) return false;
+      panel = { ...current, committing: false, error: toErrorCode(error) };
+      notifyPanel();
+      return false;
+    }
   },
 
   async switchScope(scope: OwnershipBatchScope, customizing = false): Promise<void> {
@@ -277,10 +442,7 @@ export const ownershipBatchService = {
 
     try {
       if (current.mode === LegacyBatchModalMode.EnableCloudSync) {
-        const saved = await remoteSettingsService.submit({
-          cloudSyncEnabled: true,
-          ...(current.alsoEnableRemoteControl ? { remoteControlEnabled: true } : {}),
-        });
+        const saved = await submitEnableSettings(current.alsoEnableRemoteControl);
         if (reqSeq !== sequence || gen !== currentGeneration()) return;
         if (!saved) {
           panel = { ...current, committing: false, error: enableError() };
@@ -294,7 +456,11 @@ export const ownershipBatchService = {
       if (reqSeq !== sequence || gen !== currentGeneration()) return;
       panel = null;
       notifyPanel();
-      showToast(i18nService.t('cloudSyncLegacyDismissedToast'));
+      showToast(i18nService.t(
+        current.mode === LegacyBatchModalMode.EnableCloudSync && current.alsoEnableRemoteControl
+          ? 'remoteEnabledBothLegacyDismissedToast'
+          : 'cloudSyncLegacyDismissedToast',
+      ));
       void this.refreshSummary();
     } catch (error) {
       if (reqSeq !== sequence || gen !== currentGeneration()) return;
@@ -336,10 +502,7 @@ export const ownershipBatchService = {
       }
 
       if (current.mode === LegacyBatchModalMode.EnableCloudSync) {
-        const saved = await remoteSettingsService.submit({
-          cloudSyncEnabled: true,
-          ...(current.alsoEnableRemoteControl ? { remoteControlEnabled: true } : {}),
-        });
+        const saved = await submitEnableSettings(current.alsoEnableRemoteControl);
         if (reqSeq !== sequence || gen !== currentGeneration()) return null;
         if (!saved) {
           panel = { ...current, committing: false, error: enableError() };

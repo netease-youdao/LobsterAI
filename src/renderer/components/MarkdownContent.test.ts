@@ -4,8 +4,7 @@ import { expect, test } from 'vitest';
 
 import { getLocalFileProtocolPath } from '../../main/artifactLocalFileProtocol';
 import {
-  LARGE_MARKDOWN_INITIAL_BLOCKS,
-  LARGE_MARKDOWN_PROGRESSIVE_CHAR_THRESHOLD,
+  MARKDOWN_DEFERRED_HYDRATION_CHAR_THRESHOLD,
 } from '../utils/markdownBlocks';
 import { parseUserMessageForDisplay } from '../utils/userMessageDisplay';
 import MarkdownContent, {
@@ -14,7 +13,6 @@ import MarkdownContent, {
   MARKDOWN_COMPONENTS,
   normalizeMarkdownLocalFilePath,
   safeUrlTransform,
-  shouldUseLargeMarkdownPreview,
 } from './MarkdownContent';
 
 const renderMarkdown = (content: string): string =>
@@ -35,30 +33,42 @@ test('normalizes macOS, Windows drive, and UNC file links for local actions', ()
     .toBe('/Users/test/name with spaces.md');
 });
 
-test('normal long markdown replies (e.g. 14 KB release notes) render as full rich markdown without preview fallback', () => {
+test('many short paragraphs (e.g. 6 KB / 126 blocks) render completely in content-visibility chunks without folding UI', () => {
+  const content = Array.from({ length: 126 }, (_, i) => (
+    i % 4 === 0
+      ? `### ${i / 4 + 1}. 心理效应`
+      : `第 ${i + 1} 段：挑一个你受众本来就爱的世界，使用**清晰对比**呈现。`
+  )).join('\n\n');
+  expect(content.length).toBeLessThan(8 * 1024);
+
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
+  expect(html).toContain('class="markdown-content-chunk"');
+  expect(html).toContain('contain-intrinsic-block-size:auto');
+  expect(html).toContain('第 126 段');
+  expect(html).not.toMatch(/已显示前|继续加载|展开全部|Load more|Show all/);
+  expect(html).not.toContain('data-markdown-deferred-tail');
+});
+
+test('normal long markdown replies (e.g. 14 KB release notes) render completely without manual folding', () => {
   const sections = Array.from({ length: 20 }, (_, i) => (
     `## Section ${i + 1}\n\nThis is **formatted** prose with \`inline-code\`.\n\n${'word '.repeat(140)}`
   )).join('\n\n');
   expect(sections.length).toBeGreaterThan(14 * 1024);
-  expect(shouldUseLargeMarkdownPreview(sections)).toBe(false);
 
   const html = renderToStaticMarkup(React.createElement(MarkdownContent, { content: sections }));
   expect(html).toContain('<h2');
   expect(html).toContain('<strong');
-  expect(html).not.toMatch(/内容较大|Large content|继续加载|Load more/);
+  expect(html).toContain('Section 20');
+  expect(html).not.toMatch(/已显示前|内容较大|Large content|继续加载|Load more|展开全部/);
+  expect(html).not.toContain('data-markdown-deferred-tail');
 });
 
-test('progressive markdown threshold only applies to genuinely oversized documents', () => {
-  expect(shouldUseLargeMarkdownPreview('x'.repeat(LARGE_MARKDOWN_PROGRESSIVE_CHAR_THRESHOLD))).toBe(false);
-  expect(shouldUseLargeMarkdownPreview('x'.repeat(LARGE_MARKDOWN_PROGRESSIVE_CHAR_THRESHOLD + 1))).toBe(true);
-});
-
-test('oversized markdown renders rich formatted blocks progressively instead of raw preformatted text', () => {
-  const blockCount = LARGE_MARKDOWN_INITIAL_BLOCKS + 20;
-  const content = Array.from({ length: blockCount }, (_, i) => (
-    `## Heading ${i + 1}\n\nParagraph ${i + 1} with **bold** ${'x'.repeat(2600)}`
+test('genuinely giant settled markdown (> 80 KB) uses seamless auto-hydration sentinel without manual fold buttons', () => {
+  const sectionCount = 45;
+  const content = Array.from({ length: sectionCount }, (_, i) => (
+    `## Heading ${i + 1}\n\nParagraph ${i + 1} with **bold** ${'x'.repeat(2400)}`
   )).join('\n\n');
-  expect(content.length).toBeGreaterThan(LARGE_MARKDOWN_PROGRESSIVE_CHAR_THRESHOLD);
+  expect(content.length).toBeGreaterThan(MARKDOWN_DEFERRED_HYDRATION_CHAR_THRESHOLD);
 
   const defaultHtml = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
   const fullHtml = renderToStaticMarkup(React.createElement(MarkdownContent, {
@@ -73,29 +83,35 @@ test('oversized markdown renders rich formatted blocks progressively instead of 
   expect(defaultHtml).toContain('<h2');
   expect(defaultHtml).toContain('<strong');
   expect(defaultHtml).toContain('Heading 1');
-  expect(defaultHtml).not.toContain(`Heading ${blockCount}`);
-  expect(defaultHtml).toMatch(/继续加载|Load more/);
+  expect(defaultHtml).not.toContain(`Heading ${sectionCount}`);
+  expect(defaultHtml).toContain('data-markdown-deferred-tail="true"');
+  expect(defaultHtml).not.toMatch(/已显示前|继续加载|展开全部|Load more|Show all/);
 
-  expect(fullHtml).toContain(`Heading ${blockCount}`);
-  expect(fullHtml).not.toMatch(/继续加载|Load more/);
+  expect(fullHtml).toContain(`Heading ${sectionCount}`);
+  expect(fullHtml).not.toContain('data-markdown-deferred-tail');
 
-  // Streaming replies must never collapse mid-stream.
-  expect(streamingHtml).toContain(`Heading ${blockCount}`);
-  expect(streamingHtml).not.toMatch(/继续加载|Load more/);
+  // Streaming replies render all live chunks without deferred placeholders.
+  expect(streamingHtml).toContain(`Heading ${sectionCount}`);
+  expect(streamingHtml).not.toContain('data-markdown-deferred-tail');
 });
 
-test('progressive markdown can be temporarily expanded by a controlled caller (e.g. conversation search)', () => {
-  const blockCount = LARGE_MARKDOWN_INITIAL_BLOCKS + 20;
-  const content = `${Array.from({ length: blockCount }, (_, i) => (
-    `## Section ${i + 1}\n\n${'x'.repeat(2600)}`
+test('giant settled markdown expands synchronously when requested by conversation search (forceExpanded)', () => {
+  const sectionCount = 45;
+  const content = `${Array.from({ length: sectionCount }, (_, i) => (
+    `## Section ${i + 1}\n\n${'x'.repeat(2400)}`
   )).join('\n\n')}\n\nneedle-at-tail`;
   const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
     content,
     forceExpanded: true,
   }));
 
-  expect(html).not.toMatch(/继续加载|Load more/);
+  expect(html).not.toContain('data-markdown-deferred-tail');
   expect(html).toContain('needle-at-tail');
+});
+
+test('invalid LaTeX inside math delimiters degrades gracefully without crashing the frozen processor', () => {
+  const html = renderMarkdown('公式 $\\invalidcommand{a}$ 后面的正文依然渲染。');
+  expect(html).toContain('后面的正文依然渲染。');
 });
 
 test('defers KaTeX on an unclosed display math tail block while streaming and renders once settled', () => {

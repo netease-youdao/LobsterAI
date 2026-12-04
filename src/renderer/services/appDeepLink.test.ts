@@ -2,7 +2,7 @@ import { describe, expect, test } from 'vitest';
 
 import { SettingsTabId } from '../components/settings/settingsTabs';
 import { MainView } from '../types/navigation';
-import { describeAppDeepLinkTarget, isAppDeepLink, parseAppDeepLink } from './appDeepLink';
+import { describeAppDeepLinkTarget, isAppDeepLink, parseAppDeepLink, RemoteControlDeepLink } from './appDeepLink';
 
 describe('app deep links', () => {
   test('parses settings tabs and main views', () => {
@@ -20,9 +20,12 @@ describe('app deep links', () => {
     expect(parseAppDeepLink('lobsterai://view/skills')).toEqual({ kind: 'view', view: 'skills' });
   });
 
-  test('blocks links to the disabled phone connection and device settings', () => {
-    expect(parseAppDeepLink('lobsterai://settings/remoteControl')).toBeNull();
-    expect(parseAppDeepLink('lobsterai://settings/remoteDevices')).toBeNull();
+  test('allows links to both the sidebar remote control and device settings', () => {
+    expect(parseAppDeepLink('lobsterai://settings/remoteControl')).toEqual({ kind: RemoteControlDeepLink });
+    expect(parseAppDeepLink('lobsterai://settings/remoteDevices')).toEqual({
+      kind: 'settings',
+      tab: SettingsTabId.RemoteDevices,
+    });
   });
 
   test('normalizes retired settings tabs to general while keeping email active', () => {

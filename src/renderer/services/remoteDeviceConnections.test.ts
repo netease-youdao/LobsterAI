@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { RemoteConnectionReleaseState, type RemoteConnectionsSnapshot, RemoteDeviceAdmissionState, type RemoteDeviceConnection,RemoteDeviceConnectionState } from '../../shared/remote/connections';
-import { RemoteInitializationFailure, type RemoteSettingsState } from '../../shared/remote/constants';
+import { REMOTE_DEVICE_RETIRED_CODE, RemoteInitializationFailure, type RemoteSettingsState } from '../../shared/remote/constants';
 import { RemoteDeviceConnectionsService } from './remoteDeviceConnections';
 
 const current: RemoteDeviceConnection = { deviceId: 'current', name: 'Current', connectionVersion: '1', connectionState: RemoteDeviceConnectionState.Allowed, admissionState: RemoteDeviceAdmissionState.QuotaBlocked, slotOccupied: false };
@@ -39,6 +39,7 @@ describe('device management store', () => {
       { ...state, enabled: false, cloudSyncEnabled: false },
       { ...state, enabled: false, cloudSyncEnabled: false, deviceConnectionManagementSupported: undefined },
       { ...state, deviceConnectionManagementSupported: false },
+      { ...state, errorCode: REMOTE_DEVICE_RETIRED_CODE },
     ]) {
       const h = create(initial); const stop = h.service.subscribe(() => undefined);
       await h.service.refresh();
@@ -251,6 +252,31 @@ describe('device management store', () => {
     pending.resolve({ ...data, quota: { ...data.quota, onlineSlotsUsed: 99 } });
     await read; await removal;
     expect(h.service.getSnapshot().data?.quota.onlineSlotsUsed).toBe(4);
+    stop();
+  });
+
+  test('stops polling, clears errors, and blocks mutations while the device is retired, then resumes after recovery', async () => {
+    vi.useFakeTimers(); vi.spyOn(Math, 'random').mockReturnValue(0);
+    const h = create();
+    h.api.queryConnections.mockRejectedValueOnce(new Error('47023: retired'));
+    const stop = h.service.subscribe(() => undefined);
+    await h.service.refresh();
+    expect(h.service.getSnapshot().error).toBe('remoteConnectionsUnavailable');
+
+    h.change({ ...state, errorCode: REMOTE_DEVICE_RETIRED_CODE });
+    expect(h.service.getSnapshot().error).toBeNull();
+    expect(h.service.getSnapshot().data).toBeNull();
+    expect(h.service.getSnapshot().loading).toBe(false);
+    await h.service.refresh();
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(h.api.queryConnections).toHaveBeenCalledTimes(1);
+    expect(await h.service.remove(other)).toBe(false);
+    expect(await h.service.resume(current)).toBe(false);
+
+    h.change(state);
+    await h.service.refresh();
+    expect(h.api.queryConnections).toHaveBeenCalledTimes(2);
+    expect(h.service.getSnapshot().data).toEqual(data);
     stop();
   });
 
