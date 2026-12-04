@@ -10,6 +10,7 @@ vi.mock('electron', () => ({ app: { getAppPath: () => '/mock' } }));
 import { AgentId } from '../../shared/agent/constants';
 import { CoworkSessionStatusValue } from '../../shared/cowork/constants';
 import { DSH_SESSION_ID_PREFIX } from '../../shared/dshEngine/hostConstants';
+import { RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { CoworkStore } from '../coworkStore';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
@@ -422,6 +423,40 @@ it('keeps a local steer attached to its original request across SQLite reopen an
     await recovered.cancel(id);
     expect(callOps).toHaveBeenLastCalledWith(expect.anything(), expect.not.objectContaining({ localSteerIds: expect.anything() }), expect.anything());
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('admits a desktop follow-up after the completed stream has matching native success', async () => {
+  const { store, remote, runtime, service } = fixture();
+  const session = store.createSession('Queued follow-up', tmpdir(), '', 'local');
+  const id = session.id;
+  const run = remote.beginRun(id);
+  const requestId = 'original-request';
+  remote.markRunDispatched(id);
+  remote.updateRun(id, RemoteRunStatus.Running);
+  remote.put(`gatewayRun:${id}`, { gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+    sessionKey: 'native', runId: requestId, remoteRunId: run.runId });
+  store.updateSession(id, { status: CoworkSessionStatusValue.Completed });
+
+  const native = { sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+    runId: requestId, status: DshRemoteTurnStatus.Succeeded, hasActiveRun: false };
+  const query = vi.fn<NonNullable<CoworkRuntime['querySessionRecovery']>>()
+    .mockResolvedValueOnce({ ...native, runId: 'another-request' })
+    .mockResolvedValueOnce({ ...native, hasActiveRun: true })
+    .mockResolvedValueOnce(native);
+  runtime.querySessionRecovery = query;
+  const send = vi.fn(async () => {
+    expect(remote.run(id)?.status).toBe(RemoteRunStatus.Succeeded);
+    return { success: true };
+  });
+  const followUp = () => service.submit({ sessionId: id }, false, send);
+
+  expect((await followUp()).success).toBe(false);
+  expect((await followUp()).success).toBe(false);
+  expect(send).not.toHaveBeenCalled();
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.Running);
+  expect((await followUp()).success).toBe(true);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(query).toHaveBeenCalledWith(id, requestId, undefined);
 });
 
 it('acknowledges an engine-confirmed stop after committing the idle session and clearing the stop intent', async () => {
