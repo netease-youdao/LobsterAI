@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { payloadHash } from './canonical';
 import type { RemoteIdentity } from './installationIdentity';
-import { RemoteSecurityCoordinator } from './remoteSecurityCoordinator';
+import { RemoteSecurityCoordinator, SecurityEvidenceStage } from './remoteSecurityCoordinator';
 import { RemoteSecurityJournal, type RemoteSecurityJournalIo } from './remoteSecurityJournal';
 import { RemoteStore } from './remoteStore';
 
@@ -36,6 +36,28 @@ function fixture() {
 }
 
 describe('remote execution durability stays outside ordinary desktop writes', () => {
+  it('logs the failed check at startup and when recovery changes failure stage', async () => {
+    const f = fixture();
+    const health = vi.spyOn(f.store(), 'verifyExecutionDatabaseHealth').mockResolvedValue(false);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const security = f.security();
+      await expect(security.available()).rejects.toThrow('Core database health');
+      await security.recover();
+      health.mockResolvedValue(true);
+      vi.spyOn(f.io, 'read').mockRejectedValue(new Error('private device identifier'));
+      await security.recover();
+      const failures = warn.mock.calls.filter(([message]) => message === '[RemoteSecurity] Mobile execution requires local recovery')
+        .map(([, fields]) => fields);
+      expect(failures).toEqual([
+        { reason: 'security_evidence_unknown', phase: 'initialization', stage: SecurityEvidenceStage.DatabaseHealth, errorType: 'journal_error', attempt: 0 },
+        { reason: 'security_evidence_unknown', phase: 'recovery', stage: SecurityEvidenceStage.DatabaseHealth, errorType: 'journal_error', attempt: 1 },
+        { reason: 'security_evidence_unknown', phase: 'recovery', stage: SecurityEvidenceStage.VerifyJournal, errorType: 'unexpected_error', attempt: 3 },
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
   it('signs owned tasks and never writes the external journal for ordinary messages', async () => {
     const f = fixture(); f.create('task'); const security = f.security(); await security.available();
     const before = f.io.writes;

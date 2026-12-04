@@ -3,13 +3,30 @@ import { randomUUID } from 'crypto';
 import { payloadHash } from './canonical';
 import type { RemoteIdentity } from './installationIdentity';
 import { remoteDiagnostics } from './remoteDiagnostics';
-import { type RemoteSecurityCommit,RemoteSecurityJournal, RemoteSecurityJournalError, RemoteSecurityRecovery } from './remoteSecurityJournal';
+import { type RemoteSecurityCommit, RemoteSecurityHistoryMismatch, RemoteSecurityJournal, RemoteSecurityJournalError, RemoteSecurityRecovery } from './remoteSecurityJournal';
 import type { RemoteStore } from './remoteStore';
 import { SyncTelemetry } from './remoteSyncTelemetry';
 import { captureRemoteTelemetry } from './remoteTelemetry';
 
+export const SecurityEvidenceStage = {
+  RunRecovery: 'run_recovery',
+  DatabaseHealth: 'database_health',
+  ReadJournalEvidence: 'read_journal_evidence',
+  VerifyJournal: 'verify_journal',
+  PendingCancellation: 'pending_cancellation',
+  ValidateOwnership: 'validate_ownership',
+  SaveMigration: 'save_migration',
+  RunEvidence: 'run_evidence',
+  QuestionEvidence: 'question_evidence',
+  RecoveryState: 'recovery_state',
+} as const;
+type SecurityEvidenceStage = typeof SecurityEvidenceStage[keyof typeof SecurityEvidenceStage];
+
 /** External durability is paid only at an execution boundary, never by a normal message write. */
 export class RemoteSecurityCoordinator {
+  // Recovery waits for initialization and coalesces concurrent attempts.
+  private stage: SecurityEvidenceStage = SecurityEvidenceStage.RunRecovery;
+  private lastRecoveryFailure: string | null = null;
   private ready: Promise<void>;
   private queue: Promise<unknown> = Promise.resolve();
   private failure: Error | null = null;
@@ -38,7 +55,7 @@ export class RemoteSecurityCoordinator {
       this.failure = error instanceof Error ? error : new RemoteSecurityJournalError('Security initialization failed');
       store.setSecurityRecoveryRequired(true); remoteDiagnostics.record('security.unknown');
       telemetry.emit(SyncTelemetry.Event.Admission, { fromState: 'initializing', toState: 'blocked', reason: SyncTelemetry.Reason.EvidenceUnknown });
-      console.warn('[RemoteSecurity] Mobile execution requires local recovery', { reason: 'security_evidence_unknown' });
+      this.logEvidenceFailure(error, false);
     });
     // Evidence may become unknown in the store without a coordinator commit failing.
     // Keep a single low-frequency probe alive after the initial retry burst is exhausted.
@@ -49,6 +66,18 @@ export class RemoteSecurityCoordinator {
       } catch { this.nextRecoveryAt = Date.now() + 60000; }
     }, 1000);
     this.recoveryTimer.unref?.();
+  }
+  private logEvidenceFailure(error: unknown, recovering: boolean): void {
+    const errorType = error instanceof RemoteSecurityHistoryMismatch ? 'history_mismatch'
+      : error instanceof RemoteSecurityJournalError ? 'journal_error'
+      : error instanceof SyntaxError ? 'invalid_syntax' : 'unexpected_error';
+    const failure = this.stage + '/' + errorType;
+    if (recovering && this.lastRecoveryFailure === failure) return;
+    if (recovering) this.lastRecoveryFailure = failure;
+    console.warn('[RemoteSecurity] Mobile execution requires local recovery', {
+      reason: 'security_evidence_unknown', phase: recovering ? 'recovery' : 'initialization',
+      stage: this.stage, errorType, attempt: this.recoveryAttempts,
+    });
   }
   private evidence() {
     return { head: this.store.get<RemoteSecurityCommit>('securityJournalHead'), restored: false,
@@ -87,22 +116,31 @@ export class RemoteSecurityCoordinator {
   private async initialize(identity: RemoteIdentity, migrated: boolean, legacyVerified: boolean): Promise<void> {
     const telemetry = captureRemoteTelemetry({ domain: 'security_journal' });
     await this.store.waitRunRecovery();
+    this.stage = SecurityEvidenceStage.DatabaseHealth;
     if (!await this.store.verifyExecutionDatabaseHealth()) throw new RemoteSecurityJournalError('Core database health is unknown');
+    this.stage = SecurityEvidenceStage.ReadJournalEvidence;
     const evidence = this.evidence();
+    this.stage = SecurityEvidenceStage.VerifyJournal;
     const result = await this.journal.initialize({ ...evidence, hasConflict: evidence.hasConflict || (!migrated && !legacyVerified),
       legacyCheckpointVerified: !migrated && legacyVerified });
+    this.stage = SecurityEvidenceStage.PendingCancellation;
     if (result.status === RemoteSecurityRecovery.CancellationRequired) {
       // A predecessor DB can be a restored backup. Never turn this into permission to replay.
       throw new RemoteSecurityJournalError('Pending execution journal requires explicit recovery');
     }
+    this.stage = SecurityEvidenceStage.ValidateOwnership;
     await this.validateOwnership(identity, migrated, legacyVerified);
+    this.stage = SecurityEvidenceStage.SaveMigration;
     this.store.transaction(() => {
       this.store.put('databaseInstance', identity.databaseId);
       this.store.put('securityJournalMigrated', true);
     });
+    this.stage = SecurityEvidenceStage.RunEvidence;
     await this.classifyRunCorruption();
+    this.stage = SecurityEvidenceStage.QuestionEvidence;
     await this.classifyQuestionEvidence();
     if (this.closed) throw new RemoteSecurityJournalError('Security coordinator is closed');
+    this.stage = SecurityEvidenceStage.RecoveryState;
     this.store.setSecurityRecoveryRequired(false);
     if (this.store.needsSecurityRecovery()) throw new RemoteSecurityJournalError('Local security evidence requires recovery');
     remoteDiagnostics.record('security.recovered');
@@ -155,21 +193,32 @@ export class RemoteSecurityCoordinator {
     const operation = (async () => {
       try {
         await this.ready;
+        this.stage = SecurityEvidenceStage.DatabaseHealth;
         if (!await this.store.verifyExecutionDatabaseHealth()) throw new RemoteSecurityJournalError('Core database health is unknown');
-        const result = await this.journal.recover(this.evidence());
+        this.stage = SecurityEvidenceStage.ReadJournalEvidence;
+        const evidence = this.evidence();
+        this.stage = SecurityEvidenceStage.VerifyJournal;
+        const result = await this.journal.recover(evidence);
+        this.stage = SecurityEvidenceStage.PendingCancellation;
         if (result.status === RemoteSecurityRecovery.CancellationRequired) throw new RemoteSecurityJournalError('Pending execution journal requires explicit recovery');
+        this.stage = SecurityEvidenceStage.ValidateOwnership;
         await this.validateOwnership(this.identity, true, false);
         if (this.closed) throw new RemoteSecurityJournalError('Security coordinator is closed');
+        this.stage = SecurityEvidenceStage.RunEvidence;
         await this.classifyRunCorruption();
+        this.stage = SecurityEvidenceStage.QuestionEvidence;
         await this.classifyQuestionEvidence();
         if (this.closed) throw new RemoteSecurityJournalError('Security coordinator is closed');
+        this.stage = SecurityEvidenceStage.RecoveryState;
         this.store.setSecurityRecoveryRequired(false);
         if (this.store.needsSecurityRecovery()) throw new RemoteSecurityJournalError('Local security evidence requires recovery');
+        this.lastRecoveryFailure = null;
         this.failure = null;
         this.recoveryAttempts = 0; this.nextRecoveryAt = 0;
         remoteDiagnostics.gauge('security.recoveryAttempts', 0); remoteDiagnostics.gauge('security.nextRecoveryAt', 0);
         remoteDiagnostics.record('security.recovered');
       } catch (error) {
+        this.logEvidenceFailure(error, true);
         this.failure = error instanceof Error ? error : new RemoteSecurityJournalError('Execution durability is unknown');
         this.store.setSecurityRecoveryRequired(true);
       }
