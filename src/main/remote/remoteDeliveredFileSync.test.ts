@@ -132,6 +132,37 @@ function fixture() {
 }
 
 describe('delivered files require live preparation and current successful-run evidence', () => {
+  test('collects only the linked image saved by the successful generation tool in this run', async () => {
+    const f = fixture();
+    await f.prepare();
+    const image = path.join(f.workspace, 'kitten.png');
+    f.write('image bytes', image);
+    f.write();
+    f.message('image-call', 'tool_use', '', { toolName: 'lobsterai_image_generate', toolUseId: 'img' });
+    f.message('image-result', 'tool_result', '', { toolUseId: 'img', isFinal: true,
+      toolResultDetails: { status: 'succeeded', deliveryStatus: 'saved', assets: [{ type: 'image', filePath: image }] } });
+    f.finish({ withoutTools: true, assistantText: `[kitten](file://${image}) [other](file://${f.source})` });
+    await f.collect({ ...policy, types: [...policy.types, { ...policy.types[0], category: 'image', extensions: ['png'] }] });
+    expect(f.accept.mock.calls.map(call => call[3])).toEqual([image]);
+  });
+
+  test.each([
+    { status: 'pending', deliveryStatus: 'saved' },
+    { status: 'succeeded', deliveryStatus: 'failed' },
+    { status: 'succeeded', deliveryStatus: 'saved', remoteRunId: 'older-run' },
+  ])('requires completed local image delivery in the current run: %j', async evidence => {
+    const f = fixture();
+    await f.prepare();
+    const image = path.join(f.workspace, 'kitten.png');
+    f.write('image bytes', image);
+    f.message('call', 'tool_use', '', { toolName: 'lobsterai_image_generate', toolUseId: 'img' });
+    f.message('result', 'tool_result', '', { toolUseId: 'img', isFinal: true, remoteRunId: evidence.remoteRunId ?? 'run1',
+      toolResultDetails: { ...evidence, assets: [{ type: 'image', filePath: image }] } });
+    f.finish({ withoutTools: true, linkedPath: image });
+    await f.collect({ ...policy, types: [{ ...policy.types[0], category: 'image', extensions: ['png'] }] });
+    expect(f.accept).not.toHaveBeenCalled();
+  });
+
   test('optional preparation never waits for a stuck directory scan or publishes unverified output', async () => {
     const f = fixture();
     vi.spyOn(fs.promises,'lstat').mockImplementation(() => new Promise<fs.Stats>(() => {}));

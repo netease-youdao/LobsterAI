@@ -8,6 +8,7 @@ import type { LibraryArtifactCandidate } from '../../shared/library/types';
 import type { RemoteOwner } from '../../shared/remote/constants';
 import { negotiatedArtifactRule, previewRequiresUtf8, type RemoteFilePolicy, RemoteFileReason, remoteFileRule } from '../../shared/remote/files';
 import type { LibraryIndexedFile } from '../library/libraryLocalStore';
+import { MediaGenerationTool } from '../mediaGenerationPolicy';
 import { sameOwner } from './canonical';
 import { captureDeliveryBaseline, changedDeliveredFile, deliveredFileDeclarations, type DeliveryBaseline, newWebsiteDirectory, RemoteFileDeliveryKind } from './remoteDeliveredFiles';
 import { remoteFileDiagnostic, remoteFileDiagnosticKey } from './remoteFileDiagnostics';
@@ -36,6 +37,24 @@ interface DeliveryMessage { id: string; type: string; content: string | null; me
 const terminal = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
 const MAX_PENDING_RUNS = 32;
 const MAX_FINAL_AGE_MS = 10 * 60_000;
+
+/** A successful image job proves only its own locally saved outputs. */
+function savedImagePaths(messages: DeliveryMessage[]): Set<string> {
+  const calls = new Set(messages.filter(message => message.type === 'tool_use'
+    && message.metadata.toolName === MediaGenerationTool.Image).map(message => message.metadata.toolUseId));
+  const paths = new Set<string>();
+  for (const { type, metadata } of messages) {
+    if (type !== 'tool_result' || metadata.isFinal !== true || metadata.isError === true || metadata.isStreaming === true
+      || typeof metadata.toolUseId !== 'string' || !calls.has(metadata.toolUseId)) continue;
+    const details = metadata.toolResultDetails as { status?: string; deliveryStatus?: string; assets?: unknown } | undefined;
+    if (details?.status !== 'succeeded' || details.deliveryStatus !== 'saved' || !Array.isArray(details.assets)) continue;
+    for (const asset of details.assets) {
+      const filePath = asset?.filePath ?? asset?.localPath;
+      if (asset?.type === 'image' && typeof filePath === 'string' && path.isAbsolute(filePath)) paths.add(filePath);
+    }
+  }
+  return paths;
+}
 
 /** Metadata observation never uploads a directory: explicit live deliveries retain owner, run and immutable-file evidence. */
 export class RemoteDeliveredFileSync {
@@ -156,6 +175,7 @@ export class RemoteDeliveredFileSync {
         this.pending.delete(sessionId); continue;
       }
       const produced = hasSuccessfulFileProducer(messages);
+      const images = savedImagePaths(messages);
       let retry = false;
       const declarations = deliveredFileDeclarations(final.content, entry.cwd);
       remoteFileDiagnostic('delivery_scan', { sessionId, runId: run.runId, messageId: final.id, messageCount: messages.length, declarationCount: declarations.length, produced });
@@ -165,7 +185,7 @@ export class RemoteDeliveredFileSync {
         if (!explicitMedia && produced && policy.features.htmlPreviewBundle && newWebsiteDirectory(entry.baseline, filePath)
           && (await fs.promises.lstat(filePath).catch((): null => null))?.isDirectory()) filePath = path.join(filePath, 'index.html');
         const context = { sessionId, runId: run.runId, messageId: final.id, fileKey: remoteFileDiagnosticKey(filePath), explicitMedia };
-        if (!explicitMedia && !produced) { remoteFileDiagnostic('delivery_skipped', { ...context, reason: 'SUCCESSFUL_PRODUCER_MISSING' }); continue; }
+        if (!explicitMedia && !produced && !images.has(filePath)) { remoteFileDiagnostic('delivery_skipped', { ...context, reason: 'SUCCESSFUL_PRODUCER_MISSING' }); continue; }
         if (entry.captured.has(filePath)) continue;
         // A continuation can rewrite an index in an existing project. Bind its final link to
         // the exact successful write in this run and verify the sealed bytes before indexing.
