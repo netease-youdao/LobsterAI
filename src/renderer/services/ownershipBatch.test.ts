@@ -201,6 +201,24 @@ describe('ownershipBatchService', () => {
     expect(ownershipBatchService.getPanelSnapshot()).toBeNull();
   });
 
+  it('skips the previewed history batch when credential recovery enabled new tasks only', async () => {
+    await ownershipBatchService.requestEnableCloudSync();
+    harness.getSnapshot.mockReturnValue({ state: { recoveryNewTasksOnly: true } });
+    await ownershipBatchService.commit();
+    expect(commitBatch).not.toHaveBeenCalled();
+    expect(dismissLegacyPrompt).toHaveBeenCalledWith({ accountGeneration: '1' });
+    expect(ownershipBatchService.getPanelSnapshot()).toBeNull();
+  });
+
+  it('a later explicit manual history request still commits the new preview', async () => {
+    harness.getSnapshot.mockReturnValue({ state: { recoveryNewTasksOnly: true } });
+    await ownershipBatchService.openBatch({ mode: LegacyBatchModalMode.Manual });
+    const result = await ownershipBatchService.commit();
+    expect(harness.submitRemote).not.toHaveBeenCalled();
+    expect(commitBatch).toHaveBeenCalledOnce();
+    expect(result?.status).toBe(OwnershipBatchStatus.Completed);
+  });
+
   it('enables cloud sync + commits batch + closes cleanly when all items succeed, and keeps modal open on partial results', async () => {
     await ownershipBatchService.requestEnableCloudSync({ alsoEnableRemoteControl: true });
     const result = await ownershipBatchService.commit();

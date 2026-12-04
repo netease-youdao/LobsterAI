@@ -13,7 +13,7 @@ import {
   OwnershipLegacyPromptDecision,
 } from '../shared/ownership/constants';
 import type { OwnershipBatchProgressEvent } from '../shared/ownership/types';
-import type { RemoteOwner } from '../shared/remote/constants';
+import { RemoteHistoryRestore, type RemoteOwner } from '../shared/remote/constants';
 import { AgentOwnerStore } from './agentOwnership';
 import type { CoworkMessage, CoworkSession } from './coworkStore';
 import { DshImAttachmentKind, DshImInboundHandler } from './im/dshImInboundHandler';
@@ -376,6 +376,16 @@ describe('OwnershipBatchAssociationService', () => {
       if (f2.remote.owner(`a-${String(i).padStart(2, '0')}`) === null) remainingAnonymous += 1;
     }
     expect(remainingAnonymous).toBe(5);
+  });
+
+  it('rejects a history plan previewed before the installation identity was detached', async () => {
+    const f = createFixture();
+    f.createSession('old', { agentId: AgentId.Main });
+    const preview = f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
+    f.remote.put(RemoteHistoryRestore.NamespaceKey, 'new-installation');
+    await expect(f.service.commitBatch({ planId: preview.planId, planVersion: preview.planVersion,
+      accountGeneration: preview.accountGeneration, requestId: 'before-recovery' })).rejects.toThrow(OwnershipErrorCode.PlanChanged);
+    expect(f.remote.owner('old')).toBeNull();
   });
 
   it('rejects commitBatch when accountGeneration has changed since preview', async () => {

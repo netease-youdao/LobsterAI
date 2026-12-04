@@ -11,6 +11,7 @@ import type {
   OwnershipBatchProgressEvent,
   OwnershipResponse,
 } from '@shared/ownership/types';
+import { RemoteSettingsError } from '@shared/remote/constants';
 
 import { remoteConnectionFailure } from '../components/settings/remoteControlState';
 import type { ToastEventDetail } from '../components/Toast';
@@ -33,6 +34,7 @@ export interface BatchOwnershipPanelState {
   scope: OwnershipBatchScope;
   agentId?: string;
   initialSessionIds?: string[];
+  openedAfterIdentityRecovery?: boolean;
   alsoEnableRemoteControl?: boolean;
   /** Whether the user expanded custom selection inside the modal. */
   customizing: boolean;
@@ -79,7 +81,8 @@ function toErrorCode(error: unknown): string {
 }
 
 function enableError(): BatchOwnershipPanelState['error'] {
-  const { state } = remoteSettingsService.getSnapshot();
+  const { state, error } = remoteSettingsService.getSnapshot();
+  if (error === RemoteSettingsError.AccountNotReady) return { messageKey: error };
   const remoteErrorKey = state?.initializationFailure ? remoteConnectionFailure(state) : null;
   return remoteErrorKey ? { messageKey: remoteErrorKey } : OwnershipErrorCode.LocalCommitFailed;
 }
@@ -154,6 +157,7 @@ export const ownershipBatchService = {
       scope,
       agentId: options.agentId,
       initialSessionIds: options.sessionIds,
+      openedAfterIdentityRecovery: remoteSettingsService.getSnapshot().state?.recoveryNewTasksOnly,
       alsoEnableRemoteControl: options.alsoEnableRemoteControl,
       customizing: Boolean(options.customizing),
       selectedSessionIds: options.sessionIds ? [...options.sessionIds] : [],
@@ -208,11 +212,17 @@ export const ownershipBatchService = {
       });
       return false;
     }
+    const previouslyRecovered = remoteSettingsService.getSnapshot().state?.recoveryNewTasksOnly;
     const saved = await remoteSettingsService.submit({
       cloudSyncEnabled: true,
       ...(options.alsoEnableRemoteControl ? { remoteControlEnabled: true } : {}),
     });
-    if (saved) void this.refreshSummary();
+    if (saved) {
+      if (!previouslyRecovered && remoteSettingsService.getSnapshot().state?.recoveryNewTasksOnly) {
+        showToast(i18nService.t('cloudSyncRecoveryNewTasksOnly'));
+      }
+      void this.refreshSummary();
+    }
     return saved;
   },
 
@@ -294,7 +304,8 @@ export const ownershipBatchService = {
       if (reqSeq !== sequence || gen !== currentGeneration()) return;
       panel = null;
       notifyPanel();
-      showToast(i18nService.t('cloudSyncLegacyDismissedToast'));
+      showToast(i18nService.t(current.mode === LegacyBatchModalMode.EnableCloudSync && !current.openedAfterIdentityRecovery
+        && remoteSettingsService.getSnapshot().state?.recoveryNewTasksOnly ? 'cloudSyncRecoveryNewTasksOnly' : 'cloudSyncLegacyDismissedToast'));
       void this.refreshSummary();
     } catch (error) {
       if (reqSeq !== sequence || gen !== currentGeneration()) return;
@@ -346,6 +357,16 @@ export const ownershipBatchService = {
           notifyPanel();
           return null;
         }
+      }
+
+      if (current.mode === LegacyBatchModalMode.EnableCloudSync && !current.openedAfterIdentityRecovery && remoteSettingsService.getSnapshot().state?.recoveryNewTasksOnly) {
+        await window.electron.ownership.dismissLegacyPrompt({ accountGeneration: targetPreview.accountGeneration });
+        if (reqSeq !== sequence || gen !== currentGeneration()) return null;
+        panel = null;
+        notifyPanel();
+        showToast(i18nService.t('cloudSyncRecoveryNewTasksOnly'));
+        void this.refreshSummary();
+        return null;
       }
 
       const requestId = crypto.randomUUID();

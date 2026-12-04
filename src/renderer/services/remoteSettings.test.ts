@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { RemoteSettingsError,type RemoteSettingsState } from '../../shared/remote/constants';
+import { RemoteInitializationFailure, RemoteSettingsError,type RemoteSettingsState } from '../../shared/remote/constants';
 import { RemoteTelemetryUiAction, RemoteTelemetryUiStage, RemoteTelemetryUiSurface } from '../../shared/remote/telemetryUi';
 import { RemoteSettingsService } from './remoteSettings';
 
@@ -114,6 +114,23 @@ describe('RemoteSettingsService', () => {
     expect(await pending).toBe(true);
     expect(f.service.getSnapshot()).toMatchObject({ busy: false, state: { enabled: false } });
     reopen();
+  });
+
+  test('an unsuccessful account transition is retryable even when the old preference already says enabled', async () => {
+    const f = fixture(state({ enabled: true, accountTransitionPending: true }));
+    await f.service.refresh();
+    f.api.configure.mockRejectedValueOnce(new Error(RemoteSettingsError.AccountNotReady));
+    expect(await f.service.submit({ cloudSyncEnabled: true })).toBe(false);
+    expect(f.service.getSnapshot().error).toBe(RemoteSettingsError.AccountNotReady);
+    f.api.configure.mockResolvedValue(state({ accountTransitionPending: false, stateRevision: 2 }));
+    expect(await f.service.submit({ cloudSyncEnabled: true })).toBe(true);
+  });
+
+  test('a saved preference cannot confirm enable while credentials are unreadable', async () => {
+    const f = fixture(state({ enabled: true, initializationFailure: RemoteInitializationFailure.IdentityUnreadable }));
+    await f.service.refresh();
+    f.api.configure.mockRejectedValue(new Error('unreadable'));
+    expect(await f.service.submit({ cloudSyncEnabled: true })).toBe(false);
   });
 
   test('reconciles a lost successful reply without issuing another configure call', async () => {

@@ -258,7 +258,7 @@ import {
   selectableContextWindows,
   userContextWindowSelection,
 } from '../shared/providers/modelContextWindow';
-import { CloudSyncDefaultPolicy, RemoteCommandKind, RemoteInitializationFailure, RemoteIpc, type RemoteOwner, type RemoteSettingsState, RemoteSyncStatus } from '../shared/remote/constants';
+import { CloudSyncDefaultPolicy, RemoteCommandKind, RemoteHistoryRestore, RemoteInitializationFailure, RemoteIpc, type RemoteOwner, type RemoteSettingsState, RemoteSyncStatus } from '../shared/remote/constants';
 import {
   ShareDeploymentCandidateSource,
   type ShareDeploymentCreateNodeInput,
@@ -780,14 +780,17 @@ import { registerRendererPermissionHandler } from './permissions/rendererPermiss
 import { canUseAutomationSource, imAutomationSourceId } from './remote/automationOwnership';
 import { payloadHash, sameOwner } from './remote/canonical';
 import { captureDesktopInput, desktopInputCaptureEnabled } from './remote/desktopInputMetadata';
+import { RemoteIdentityError } from './remote/installationIdentity';
 import { RemoteAccountTransition } from './remote/remoteAccountTransition';
 import { RemoteBridge } from './remote/remoteBridge';
 import { disableRemoteBeforeInitialization, readRemoteDisableIntent } from './remote/remoteDisableIntent';
+import { recoverRemoteIdentity } from './remote/remoteIdentityRecovery';
 import { RemoteInitializationError, RemoteInitializationRecovery } from './remote/remoteInitialization';
 import { RemoteLocalGc } from './remote/remoteLocalGc';
 import { remoteNetworkBinaryDownload } from './remote/remoteNetworkProtocol';
 import { remoteNetworkTransport } from './remote/remoteNetworkTransport';
 import { remotePerformance, RemotePerformanceStage } from './remote/remotePerformanceLog';
+import { probeRemoteProfile } from './remote/remoteProfileProbe';
 import { normalizePublicationRoute } from './remote/remotePublicationOrigins';
 import { stopOwnedSessionWithRecovery } from './remote/remoteQuarantineRecovery';
 import { PREVENT_SLEEP_STORE_KEY, RemoteSettingsController } from './remote/remoteSettingsController';
@@ -6115,11 +6118,13 @@ if (!gotTheLock) {
       return false;
     }
   };
+  let recoveryNewTasksOnly = false;
   const refreshRemoteIntent = (): boolean => {
     const owner = getCurrentRemoteOwner();
     remoteInitializationIntent = { key: remoteIntentKey(), enabled: false, remoteControlEnabled: false, revoke: false };
     if (!ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC || unsavedRemoteDisableKey === remoteIntentKey()) return false;
     try {
+      recoveryNewTasksOnly = getCoworkStore().remote.get(RemoteHistoryRestore.NewTasksOnly) === true;
       remoteInitializationIntent.revoke = !!readRemoteDisableIntent(getCoworkStore().remote, owner, getServerApiBaseUrl());
       if (!remoteInitializationIntent.revoke) {
         const pref = readCloudSyncStartupPreference(getCoworkStore().remote, owner, getServerApiBaseUrl(), {
@@ -6134,7 +6139,9 @@ if (!gotTheLock) {
     return remoteInitializationIntent.enabled || remoteInitializationIntent.revoke;
   };
   const initializeRemoteBridgeOnce = (): RemoteBridge => {
-    if (unsavedRemoteDisableKey === remoteIntentKey() || hasUnrestoredRemoteSidecars(app.getPath('userData'))) throw new RemoteInitializationError(RemoteInitializationFailure.LocalStorageUnavailable);
+    if (unsavedRemoteDisableKey === remoteIntentKey()) throw new RemoteInitializationError(RemoteInitializationFailure.LocalStorageUnavailable);
+    if (getCoworkStore().remote.get(RemoteHistoryRestore.PendingDetach)) throw new RemoteInitializationError(RemoteInitializationFailure.IdentityUnreadable);
+    if (hasUnrestoredRemoteSidecars(app.getPath('userData'))) throw new RemoteInitializationError(RemoteInitializationFailure.LocalStorageUnavailable);
     refreshRemoteIntent();
     if (!accountRuntimeReady || !getCurrentRemoteOwner()) throw new RemoteInitializationError(RemoteInitializationFailure.DependencyUnavailable);
     return remotePerformance.sync(RemotePerformanceStage.RemoteInitialize, () => remoteBridge = buildMobileRemoteBridge({
@@ -6188,7 +6195,8 @@ if (!gotTheLock) {
     try {
       if (remoteBridge && owner) {
         const state = remoteBridge.state();
-        if (sameOwner(owner, state.owner)) return { ...state, accountEpoch: getRemoteAccountEpoch() };
+        if (sameOwner(owner, state.owner)) return { ...state, accountEpoch: getRemoteAccountEpoch(),
+          recoveryNewTasksOnly, accountTransitionPending: !accountRuntimeReady };
       }
     } catch { /* A failed optional bridge must still expose a stable settings response. */ }
     const unsaved = unsavedRemoteDisableKey === remoteIntentKey();
@@ -6202,14 +6210,42 @@ if (!gotTheLock) {
       [RemoteInitializationFailure.LocalStorageUnavailable]: 'remoteLocalStorageUnavailable',
       [RemoteInitializationFailure.DependencyUnavailable]: 'remoteInitializationUnavailable',
     };
-    return { accountEpoch: getRemoteAccountEpoch(), enabled, cloudSyncEnabled: enabled, remoteControlEnabled, connected: false, name: os.hostname(), hostName: os.hostname(),
+    return { accountEpoch: getRemoteAccountEpoch(), recoveryNewTasksOnly, accountTransitionPending: !accountRuntimeReady, enabled, cloudSyncEnabled: enabled, remoteControlEnabled, connected: false, name: os.hostname(), hostName: os.hostname(),
       owner, workspaces: [], accessRequests: [], initializationFailure: failure, ...(unsaved ? { localDisableUnsaved: true } : {}),
       ...(remoteInitializationIntent?.key === remoteIntentKey() && remoteInitializationIntent.revoke ? { settingsSyncStatus: RemoteSyncStatus.Pending } : {}),
       ...(failure ? { deviceConnectionManagementSupported: false, error: t(failureMessages[failure]) } : {}) };
   };
+  let remoteRecoveryGeneration = 0;
+  let recoveringRemoteIdentity = false;
   registerRemoteHandlers({ sender: () => mainWindow?.webContents, owner: getCurrentRemoteOwner, epoch: getRemoteAccountEpoch,
     state: readRemoteState, sampleDisplay: () => remoteBridge?.requestDisplaySnapshot(),
+    recoverForEnable: async () => {
+      const epoch = getRemoteAccountEpoch();
+      const route = getRemoteRouteEpoch();
+      const recoveryGeneration = remoteRecoveryGeneration;
+      const assertCurrent = () => {
+        if (recoveryGeneration !== remoteRecoveryGeneration || !remoteCredentialsAllowed || !gotTheLock || isQuitting || !remoteStartupReady || !accountRuntimeReady || !getCurrentRemoteOwner() || remoteBridge
+          || epoch !== getRemoteAccountEpoch() || route !== getRemoteRouteEpoch() || hasActiveGatewayWorkloads()) {
+          throw new RemoteInitializationError(RemoteInitializationFailure.DependencyUnavailable);
+        }
+      };
+      if (recoveringRemoteIdentity) throw new RemoteInitializationError(RemoteInitializationFailure.DependencyUnavailable);
+      recoveringRemoteIdentity = true;
+      try {
+        await recoverRemoteIdentity({ appData: app.getPath('appData'), userData: app.getPath('userData'),
+          store: getCoworkStore().remote, cipher: safeStorage, assertCurrent, probe: probeRemoteProfile });
+        assertCurrent();
+        remoteInitialization.retryRecovered();
+        return remoteBridge!;
+      } catch (error) {
+        const failure = error instanceof RemoteIdentityError || error instanceof RemoteInitializationError
+          ? error.failure : RemoteInitializationFailure.LocalStorageUnavailable;
+        remoteLogMessage('warn', '[RemoteInitialization]', { event: 'desktop.identity_recovery', failure });
+        throw new RemoteInitializationError(failure);
+      } finally { recoveringRemoteIdentity = false; }
+    },
     disable: async () => {
+      remoteRecoveryGeneration++;
       if (remoteBridge && accountRuntimeReady) {
         await remoteBridge.configure({ enabled: false });
         return;
