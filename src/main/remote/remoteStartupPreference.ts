@@ -45,7 +45,7 @@ export function hasExplicitCloudSyncStartupPreference(
 }
 
 export function saveCloudSyncStartupPreference(
-  store: RemoteStore,
+  store: Pick<RemoteStore, 'get' | 'put'>,
   owner: RemoteOwner,
   route: string,
   preference: CloudSyncStartupPreference,
@@ -67,7 +67,7 @@ export function saveRemoteStartupPreference(store: RemoteStore, owner: RemoteOwn
 
 /** Read only local, route-proven dual-switch settings before opening credentials or registering a device. */
 export function readCloudSyncStartupPreference(
-  store: RemoteStore,
+  store: Pick<RemoteStore, 'get' | 'db'>,
   owner: RemoteOwner | null,
   route: string,
   options: ReadCloudSyncPreferenceOptions = {},
@@ -133,7 +133,7 @@ export function readRemoteStartupPreference(
   return readCloudSyncStartupPreference(store, owner, route, options).cloudSyncEnabled;
 }
 
-export function remoteStartupTarget(store: RemoteStore, owner: RemoteOwner, route: string): { target: string | null; hasRoutes: boolean } {
+export function remoteStartupTarget(store: Pick<RemoteStore, 'db'>, owner: RemoteOwner, route: string): { target: string | null; hasRoutes: boolean } {
   const endpoint = normalizePublicationRoute(route);
   const db = store.db;
   const routes = db.prepare('SELECT route,data_space_id FROM remote_publication_routes WHERE owner_user_id=? AND owner_scope_key=?')
