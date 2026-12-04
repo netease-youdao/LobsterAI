@@ -41,6 +41,7 @@ import { t } from '../../i18n';
 import { MediaAttachmentKind } from '../../mediaGenerationReferences';
 import { RemoteStore } from '../../remote/remoteStore';
 import { inLocalGoalCommand } from '../dsh/dshGoalPrompt';
+import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence } from '../dsh/dshRemoteTurnEvidence';
 import {
   type DshSessionControlFrame,
   DshSessionControlFrameType,
@@ -1028,6 +1029,39 @@ describe('DshRuntimeAdapter', () => {
       expect.objectContaining({ requestId: 'edit-1', source, operation: ImageEditOperation.RemoveBackground }),
     ]);
     expect(emitted[2].metadata?.imageEdits).toEqual(messages[2].metadata?.imageEdits);
+  });
+
+  test('forwards the transport error from the DSH stream with the confirmed failed request ID', async () => {
+    const { store } = createInMemoryStore({ id: 'local', cwd: '/tmp/work', claudeSessionId: DSH_SESSION_ID_PREFIX + 'native' });
+    const message = 'terminated: other side closed (UND_ERR_SOCKET)';
+    const client = {
+      selectModel: vi.fn(async () => ({ selected: {} })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      onWaterfall: vi.fn(() => () => undefined),
+      async *followSession() {
+        yield { type: 'event', event: { type: 'turn/end', seq: 1, data: {
+          reason: { kind: 'error', error: { code: 'TRANSPORT', message } },
+        } } };
+      },
+    };
+    const adapter = new DshRuntimeAdapter({
+      hostManager: { start: vi.fn(), isReady: () => true, getClient: () => client as unknown as DshTypertClient,
+        bindSessionContext: vi.fn(), deleteSessionFiles: vi.fn() }, store,
+    });
+    const evidence = vi.spyOn(DshRemoteTurnEvidence.prototype, 'query').mockResolvedValueOnce({
+      status: 'failed', runId: 'request', sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+    });
+    const terminal = vi.fn();
+    adapter.on('error', vi.fn());
+    adapter.on('runTermination', terminal);
+    try {
+      await adapter.continueSession('local', 'hello', { requestId: 'request',
+        localTurnEvidence: { beforeDispatch: vi.fn(), onAccepted: vi.fn() } });
+      expect(evidence).toHaveBeenCalledWith('local', 'request');
+      expect(terminal).toHaveBeenCalledWith('local', 'request', 'failed', message);
+    } finally {
+      evidence.mockRestore();
+    }
   });
 
   test('a stop during prompt admission settles only the original declined request', async () => {

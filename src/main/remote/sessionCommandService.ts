@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'async_hooks';
 import { randomUUID } from 'crypto';
 import { resolve } from 'path';
 
+import { classifyErrorKey, CoworkErrorI18nKey } from '../../common/coworkErrorClassify';
 import { AgentId, AgentOwnerKind } from '../../shared/agent/constants';
 import { explicitAgentModelSelection } from '../../shared/agent/modelSelection';
 import type { ApprovalDecisionOutcome, ApprovalState } from '../../shared/cowork/approval';
@@ -73,6 +74,18 @@ interface InputFence extends CoworkModelProjection {
 
 
 /** All local/mobile submissions pass this account fence and per-session control lane. */
+// Only send localized, public descriptions. Provider errors can contain paths,
+// request data or credentials that belong on the desktop.
+function remoteRunFailureMessage(failure?: string): string {
+  const key = failure && classifyErrorKey(failure);
+  if (key === CoworkErrorI18nKey.NetworkError) return t('remoteModelConnectionInterrupted');
+  if (key) {
+    const message = t(key);
+    if (message !== key && !message.includes('{')) return message;
+  }
+  return t('remoteExecutionFailed');
+}
+
 export class SessionCommandService {
   readonly recovery: RemoteRunRecovery;
   private readonly submitting = new Set<string>();
@@ -482,7 +495,8 @@ export class SessionCommandService {
     runtime.on('error', (id, error) => this.observeRun(id, /disconnect|gateway|connection|socket/i.test(error) ? 'reconciling' : 'failed', t('remoteExecutionFailed')));
     // The legacy stop event means local cleanup, not proven gateway termination.
     runtime.on('sessionStopped', id => this.observeRun(id, 'reconciling'));
-    runtime.on('runTermination', (id, gatewayRunId, status) => this.observeRun(id, status, undefined, gatewayRunId));
+    runtime.on('runTermination', (id, gatewayRunId, status, failure) =>
+      this.observeRun(id, status, status === 'failed' ? remoteRunFailureMessage(failure) : undefined, gatewayRunId));
     runtime.on(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, (id, requestId) => {
       this.observeRun(id, 'reconciling', undefined, requestId);
       this.recovery.gatewayReady();
