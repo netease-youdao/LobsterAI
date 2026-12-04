@@ -23,7 +23,7 @@ export const RemoteRunStatus = {
 } as const;
 export type RemoteRunStatusValue = typeof RemoteRunStatus[keyof typeof RemoteRunStatus];
 export const RemoteSecurityJournalFile = { Current: 'security-journal.json', Previous: 'security-journal.previous.json' } as const;
-export const RemoteHistoryRestore = { ReadOnly: 'restored_readonly', NamespaceKey: 'restoredHistoryNamespace', NewTasksOnly: 'remoteRecoveryNewTasksOnly', PendingDetach: 'remoteIdentityDetachPending' } as const;
+export const RemoteHistoryRestore = { ReadOnly: 'restored_readonly', NamespaceKey: 'restoredHistoryNamespace', NewTasksOnly: 'remoteRecoveryNewTasksOnly', StartupHistoryRecovered: 'remoteStartupHistoryRecovered', PendingDetach: 'remoteIdentityDetachPending' } as const;
 export const CloudSyncDefaultPolicy = {
   FreshDefaultOn: 'fresh_default_on',
   LegacyDefaultOff: 'legacy_default_off',

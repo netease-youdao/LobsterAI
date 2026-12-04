@@ -113,6 +113,7 @@ function sealedInlineImportPart(part: SavedImport['parts'][number], version: Sav
 
 export interface BridgeDependencies {
   requiresExplicitEnable?: boolean;
+  recoveredStartupHistory?: boolean;
   getAuthAccessPolicy?(): AuthAccessPolicy;
   getCloudSyncDefaultPolicy?(): CloudSyncDefaultPolicy;
   defaultRemoteControlEnabled?: boolean;
@@ -576,6 +577,10 @@ export class RemoteBridge {
     const current = this.displaySettings?.key === this.displaySettingsKey() ? this.displaySettings.value : this.settings();
     return this.resolveRemoteControlEnabled(current);
   }
+  private useStartupPreference(defaultCloud: boolean, hasSavedSettings: boolean): boolean {
+    return !this.targetId || (!defaultCloud && !this.hasExplicitStartupConsent)
+      || (this.deps.recoveredStartupHistory === true && !hasSavedSettings && this.hasExplicitStartupConsent);
+  }
   private settings(): LocalSettings {
     const saved = remotePerformance.sync(RemotePerformanceStage.SettingsPreferenceRead, () => this.owner ? this.deps.store.get<LocalSettings>(this.settingsKey()) : null);
     const defaultCloud = this.defaultCloudSyncEnabled(this.owner);
@@ -584,7 +589,7 @@ export class RemoteBridge {
       remoteControlEnabled: defaultCloud ? this.defaultRemoteControlEnabled() : false,
       name: this.deps.metadata.hostName, workspaces: [], settingsVersion: '0', ...saved,
     };
-    if ((!this.targetId || (!defaultCloud && !this.hasExplicitStartupConsent)) && this.accountStartupPreference !== null) {
+    if (this.useStartupPreference(defaultCloud, !!saved) && this.accountStartupPreference !== null) {
       value.enabled = this.accountStartupPreference.cloudSyncEnabled;
       value.remoteControlEnabled = this.accountStartupPreference.remoteControlEnabled;
     }
@@ -638,7 +643,7 @@ export class RemoteBridge {
         remoteControlEnabled: defaultCloud ? this.defaultRemoteControlEnabled() : false,
         name: this.deps.metadata.hostName, workspaces: [], settingsVersion: '0', ...saved,
       };
-      if (current && (!this.targetId || (!defaultCloud && !this.hasExplicitStartupConsent)) && this.accountStartupPreference !== null) {
+      if (current && this.useStartupPreference(defaultCloud, !!saved) && this.accountStartupPreference !== null) {
         settings.enabled = this.accountStartupPreference.cloudSyncEnabled;
         settings.remoteControlEnabled = this.accountStartupPreference.remoteControlEnabled;
       }

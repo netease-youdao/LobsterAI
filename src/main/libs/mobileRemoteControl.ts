@@ -109,6 +109,7 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
       getTargetId: () => remoteBridge?.getSyncTargetId() ?? null });
     remoteBridge = new RemoteBridge({
       security, requiresExplicitEnable: !!namespace,
+      recoveredStartupHistory: !!namespace && remoteStore.get(RemoteHistoryRestore.StartupHistoryRecovered) === true,
       getAuthAccessPolicy: deps.getAuthAccessPolicy,
       getCloudSyncDefaultPolicy: deps.getCloudSyncDefaultPolicy,
       defaultRemoteControlEnabled: false,

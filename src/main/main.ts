@@ -795,6 +795,7 @@ import { normalizePublicationRoute } from './remote/remotePublicationOrigins';
 import { stopOwnedSessionWithRecovery } from './remote/remoteQuarantineRecovery';
 import { PREVENT_SLEEP_STORE_KEY, RemoteSettingsController } from './remote/remoteSettingsController';
 import { logSettingsOpenFromRenderer } from './remote/remoteSettingsOpenLog';
+import { recoverStartupHistory } from './remote/remoteStartupHistoryRecovery';
 import { readCloudSyncStartupPreference } from './remote/remoteStartupPreference';
 import { remoteLogMessage } from './remote/remoteSyncLog';
 import { initializeRemoteTelemetry } from './remote/remoteTelemetryRuntime';
@@ -16627,6 +16628,13 @@ if (!gotTheLock) {
       store,
       { userDataDir: app.getPath('userData'), authAccessPolicyResult },
     ).policy;
+    if (ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC) {
+      await recoverStartupHistory(store.getDatabase(), {
+        appData: app.getPath('appData'), userData: app.getPath('userData'), cipher: safeStorage,
+        owner: getCurrentRemoteOwner, route: getServerApiBaseUrl,
+        authAccessPolicy: resolvedAuthAccessPolicy, cloudSyncDefaultPolicy: resolvedCloudSyncDefaultPolicy,
+      }).catch(error => console.warn('[RemoteSecurity] Startup history recovery deferred', error));
+    }
     initializeSessionExecutionCore();
     initializeRemoteControl();
     const libraryLocalStore = new LibraryLocalStore(store.getDatabase());

@@ -37,6 +37,9 @@ export class RemoteSecurityJournalError extends Error {
   constructor(message: string) { super(message); this.name = 'RemoteSecurityJournalError'; }
 }
 
+/** Both records authenticated successfully, but describe different committed histories. */
+export class RemoteSecurityHistoryMismatch extends RemoteSecurityJournalError {}
+
 /** Dedicated serial file worker. A timeout is an unknown write, never a successful cancellation. */
 export class RemoteSecurityJournalWorkerIo implements RemoteSecurityJournalIo {
   private worker: Worker;
@@ -162,7 +165,7 @@ export class RemoteSecurityJournal {
         if (this.matches(head, this.anchor.committed)) return { status: RemoteSecurityRecovery.CancellationRequired, pending };
         throw new RemoteSecurityJournalError('Pending security record conflicts with the core');
       }
-      if (!this.matches(head, this.anchor.committed)) throw new RemoteSecurityJournalError('Core security history differs from external anchor');
+      if (!this.matches(head, this.anchor.committed)) throw new RemoteSecurityHistoryMismatch('Core security history differs from external anchor');
       return { status: RemoteSecurityRecovery.Ready };
     });
   }

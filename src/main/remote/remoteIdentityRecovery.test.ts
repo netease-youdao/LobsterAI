@@ -12,6 +12,8 @@ import { recoverRemoteIdentity } from './remoteIdentityRecovery';
 import { profileCipher } from './remoteProfileCipher';
 import { RemoteSecurityCoordinator } from './remoteSecurityCoordinator';
 import { RemoteSecurityJournal } from './remoteSecurityJournal';
+import { recoverStartupHistory } from './remoteStartupHistoryRecovery';
+import { readCloudSyncStartupPreference, saveCloudSyncStartupPreference } from './remoteStartupPreference';
 import { RemoteStore } from './remoteStore';
 
 const cleanup: (() => void)[] = [];
@@ -141,4 +143,138 @@ test('a retry rolls back interrupted sidecar moves before checking the old profi
   expect(fs.existsSync(path.join(saved, 'recovery-incomplete'))).toBe(false);
   expect(f.store.get(RemoteHistoryRestore.PendingDetach)).toBeNull();
   expect(f.store.get(RemoteHistoryRestore.NamespaceKey)).toBeNull();
+});
+
+async function writeStartupJournal(f: ReturnType<typeof setup>, state: 'committed' | 'pending' | 'invalid' | 'empty') {
+  const folder = path.join(f.directory, 'security-v1');
+  fs.mkdirSync(folder);
+  const current = path.join(folder, RemoteSecurityJournalFile.Current);
+  const journal = new RemoteSecurityJournal(f.original, {
+    read: async () => ({ current: null, previous: null }),
+    replace: async (_expected, content) => {
+      if (fs.existsSync(current)) fs.copyFileSync(current, path.join(folder, RemoteSecurityJournalFile.Previous));
+      fs.writeFileSync(current, content);
+    },
+    close: () => {},
+  }, true);
+  await journal.initialize({ head: null, restored: false, hasConflict: false, legacyCheckpointVerified: true });
+  if (state === 'empty') return;
+  const commit = await journal.prepare({ operationId: 'old-command', operationDigest: 'a'.repeat(64) });
+  if (state === 'pending') return;
+  await journal.finalize(commit, () => ({ head: commit, restored: false, hasConflict: false }));
+  if (state === 'invalid') {
+    const envelope = JSON.parse(fs.readFileSync(current, 'utf8'));
+    fs.writeFileSync(current, JSON.stringify({ ...envelope, mac: '0'.repeat(64) }));
+  }
+}
+
+const startupOptions = (f: ReturnType<typeof setup>) => ({
+  appData: f.appData, userData: f.userData, cipher: f.old, owner: () => f.owner, route: () => 'https://example.com',
+});
+
+test('startup archives a committed external history with missing DB evidence and resumes sync without a click', async () => {
+  const f = setup();
+  const options = startupOptions(f);
+  saveCloudSyncStartupPreference(f.store, f.owner, options.route(), { cloudSyncEnabled: true, remoteControlEnabled: false });
+  f.db.exec("INSERT INTO cowork_sessions VALUES ('old','task',1,1,'idle','dsh:old')");
+  f.store.transaction(() => f.store.assignNew('old', f.owner, 'local_create'));
+  f.store.put('ownershipProof:old', { operationId: 'old-command' });
+  f.store.put('inbox:old', { accepted: true });
+  await writeStartupJournal(f, 'committed');
+  fs.writeFileSync(path.join(f.userData, 'remote-control.sqlite'), 'old sidecar');
+  await recoverStartupHistory(f.db, options);
+  const namespace = f.store.get<string>(RemoteHistoryRestore.NamespaceKey)!;
+  expect(namespace).toBeTruthy();
+  expect(f.store.get(RemoteHistoryRestore.NewTasksOnly)).toBe(true);
+  expect(readCloudSyncStartupPreference(f.store, f.owner, options.route())).toEqual({ cloudSyncEnabled: true, remoteControlEnabled: false });
+  expect(readCloudSyncStartupPreference(f.store, f.owner, 'https://other.example').cloudSyncEnabled).toBe(false);
+  expect(f.store.assertHistoryReader('old', f.owner)).toBe(true);
+  expect(() => f.store.assertActor('old', f.owner)).toThrow();
+  expect(f.store.get('inbox:old')).toBeNull();
+  expect(fs.readFileSync(path.join(f.userData, 'remote-restore-evidence', namespace, 'remote-control.sqlite'), 'utf8')).toBe('old sidecar');
+  const backup = new Database(path.join(f.userData, 'remote-restore-evidence', namespace + '.sqlite'), { readonly: true });
+  try { expect(backup.prepare("SELECT 1 FROM remote_state WHERE key='inbox:old'").pluck().get()).toBe(1); }
+  finally { backup.close(); }
+
+  const root = remoteIdentityRoot(f.appData, namespace);
+  const fresh = loadRemoteIdentity(root, f.userData, f.old, false);
+  expect(fresh.databaseId).not.toBe(f.original.databaseId);
+  await recoverStartupHistory(f.db, options);
+  expect(f.store.get(RemoteHistoryRestore.NamespaceKey)).toBe(namespace);
+  expect(f.store.get(RemoteHistoryRestore.PendingDetach)).toBeNull();
+});
+
+test.each(['empty', 'pending', 'invalid'] as const)('startup leaves %s external history in place', async state => {
+  const f = setup();
+  await writeStartupJournal(f, state);
+  const work = recoverStartupHistory(f.db, startupOptions(f));
+  if (state === 'invalid') await expect(work).rejects.toThrow('Invalid external security evidence');
+  else await work;
+  expect(f.store.get(RemoteHistoryRestore.NamespaceKey)).toBeNull();
+  expect(fs.existsSync(path.join(f.userData, 'remote-restore-evidence'))).toBe(false);
+});
+
+test('startup rolls back interrupted file moves and preserves the disabled account preference', async () => {
+  const f = setup(), options = startupOptions(f);
+  await writeStartupJournal(f, 'committed');
+  saveCloudSyncStartupPreference(f.store, f.owner, options.route(), { cloudSyncEnabled: false, remoteControlEnabled: false });
+  const namespace = randomUUID();
+  const folder = path.join(f.userData, 'remote-restore-evidence', namespace);
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, 'remote-control.sqlite'), 'old ledger');
+  const identityHash = createHash('sha256').update(fs.readFileSync(path.join(f.directory, 'identity.bin'))).digest('hex');
+  f.store.put(RemoteHistoryRestore.PendingDetach, { startupHistory: true, namespace, identityHash: 'different' });
+  await expect(recoverStartupHistory(f.db, options)).rejects.toThrow('does not match the active identity');
+  expect(fs.existsSync(path.join(folder, 'remote-control.sqlite'))).toBe(true);
+  f.store.put(RemoteHistoryRestore.PendingDetach, { startupHistory: true, namespace, identityHash });
+  await recoverStartupHistory(f.db, options);
+  expect(f.store.get(RemoteHistoryRestore.PendingDetach)).toBeNull();
+  const recovered = f.store.get<string>(RemoteHistoryRestore.NamespaceKey)!;
+  expect(recovered).toBeTruthy();
+  expect(readCloudSyncStartupPreference(f.store, f.owner, options.route()).cloudSyncEnabled).toBe(false);
+  expect(fs.readFileSync(path.join(f.userData, 'remote-restore-evidence', recovered, 'remote-control.sqlite'), 'utf8')).toBe('old ledger');
+});
+
+test('startup preserves a legacy queued revocation for another account on its original device', async () => {
+  const f = setup();
+  await writeStartupJournal(f, 'committed');
+  const key = 'controlQueue:old-target:other:personal';
+  f.store.put(key, [{ id: 'disable', enabled: false }]);
+  await recoverStartupHistory(f.db, startupOptions(f));
+  expect(f.store.get(key)).toEqual([{ id: 'disable', enabled: false }]);
+  expect(f.store.get(RemoteHistoryRestore.NamespaceKey)).toBeNull();
+});
+
+test('a failed database detach restores sidecars, consent and the previous identity before startup continues', async () => {
+  const f = setup();
+  await writeStartupJournal(f, 'committed');
+  f.store.put('inbox:old', { accepted: true });
+  fs.writeFileSync(path.join(f.userData, 'remote-control.sqlite'), 'old ledger');
+  f.db.exec(`CREATE TRIGGER fail_recovery BEFORE INSERT ON remote_state
+    WHEN NEW.key='${RemoteHistoryRestore.NewTasksOnly}' BEGIN SELECT RAISE(ABORT,'simulated failure'); END`);
+  await expect(recoverStartupHistory(f.db, startupOptions(f))).rejects.toThrow('simulated failure');
+  expect(fs.readFileSync(path.join(f.userData, 'remote-control.sqlite'), 'utf8')).toBe('old ledger');
+  expect(f.store.get('inbox:old')).toEqual({ accepted: true });
+  expect(f.store.get(RemoteHistoryRestore.PendingDetach)).toBeNull();
+  expect(f.store.get(RemoteHistoryRestore.NamespaceKey)).toBeNull();
+  f.db.exec('DROP TRIGGER fail_recovery');
+  await recoverStartupHistory(f.db, startupOptions(f));
+  expect(f.store.get(RemoteHistoryRestore.StartupHistoryRecovered)).toBe(true);
+});
+
+test('startup leaves a bound database and its active sidecars untouched', async () => {
+  const f = setup();
+  await writeStartupJournal(f, 'committed');
+  f.store.put('databaseInstance', f.original.databaseId);
+  f.store.put('inbox:old', { accepted: true });
+  const sidecar = path.join(f.userData, 'remote-control.sqlite');
+  fs.writeFileSync(sidecar, 'active ledger');
+  const options = startupOptions(f);
+  const owner = vi.fn(options.owner);
+  await recoverStartupHistory(f.db, { ...options, owner });
+  expect(owner).not.toHaveBeenCalled();
+  expect(f.store.get('inbox:old')).toEqual({ accepted: true });
+  expect(f.store.get(RemoteHistoryRestore.NamespaceKey)).toBeNull();
+  expect(fs.readFileSync(sidecar, 'utf8')).toBe('active ledger');
+  expect(fs.existsSync(path.join(f.userData, 'remote-restore-evidence'))).toBe(false);
 });
