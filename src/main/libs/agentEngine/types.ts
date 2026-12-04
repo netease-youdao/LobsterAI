@@ -76,7 +76,7 @@ export interface CoworkRuntimeEvents {
   permissionRequest: (sessionId: string, request: PermissionRequest) => void;
   permissionResolved: (sessionId: string, requestId: string) => void;
   permissionState: (sessionId: string, state: ApprovalState) => void;
-  runTermination: (sessionId: string, requestId: string, status: 'succeeded' | 'failed' | 'cancelled' | 'interrupted') => void;
+  runTermination: (sessionId: string, requestId: string, status: 'succeeded' | 'failed' | 'cancelled' | 'interrupted', failure?: string) => void;
   complete: (sessionId: string, claudeSessionId: string | null) => void;
   error: (sessionId: string, error: string) => void;
   sessionStopped: (sessionId: string, turn?: CoworkStoppedTurn) => void;

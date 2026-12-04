@@ -402,7 +402,7 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     runtime.on(CoworkRuntimeDiagnosticEvent.ExecutionAccepted, (id, requestId) => this.emit(CoworkRuntimeDiagnosticEvent.ExecutionAccepted, id, requestId));
     runtime.on(CoworkRuntimeLifecycleEvent.GatewayReady, () => this.emit(CoworkRuntimeLifecycleEvent.GatewayReady));
     runtime.on('permissionState', (id, state) => this.emit('permissionState', id, state));
-    runtime.on('runTermination', (id, requestId, status) => this.emit('runTermination', id, requestId, status));
+    runtime.on('runTermination', (...args) => this.emit('runTermination', ...args));
     runtime.on('message', (sessionId, message, beforeMessageId) => {
       this.analytics?.message(sessionId, message);
       this.sessionEngine.set(sessionId, engine);

@@ -3917,7 +3917,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         const evidence = await this.remoteEvidence.query(sessionId, requestId).catch((): null => null);
         if (evidence?.status === DshRemoteTurnStatus.Succeeded || evidence?.status === DshRemoteTurnStatus.Failed
           || evidence?.status === DshRemoteTurnStatus.Cancelled || evidence?.status === DshRemoteTurnStatus.Interrupted) {
-          this.emit('runTermination', sessionId, requestId, evidence.status);
+          if (evidence.status === DshRemoteTurnStatus.Failed && turn.turnError) {
+            this.emit('runTermination', sessionId, requestId, evidence.status, turn.turnError);
+          } else {
+            this.emit('runTermination', sessionId, requestId, evidence.status);
+          }
         } else this.emit(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, sessionId, requestId);
       }
     } catch (error) {
@@ -4279,6 +4283,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         this.activeTurns.delete(coworkSessionId);
       }
       const message = error instanceof Error ? error.message : String(error);
+      turn.turnError ??= message;
       this.store.updateSession(coworkSessionId, { status: 'error' });
       this.emit('sessionStatus', coworkSessionId, 'error');
       this.emit('error', coworkSessionId, message);

@@ -4,7 +4,7 @@ import { createHash } from 'crypto';
 import { isConversationArtifactFileName } from '../../shared/artifactPreview/displayPolicy';
 import type { RemoteOwner } from '../../shared/remote/constants';
 import type { LanguageType } from '../i18n';
-import { payloadHash, sameOwner, stableJson } from './canonical';
+import { payloadHash, sameOwner, serverPayloadHash, stableJson } from './canonical';
 import { type ArtifactProjectionJob, projectRemoteArtifacts, type RemoteArtifactProjection } from './remoteArtifactProjection';
 import { liveMetadataToolId, normalizeLiveMetadata, RemoteLiveEncodingError, RemoteLiveEncodingLimits, RemoteLiveMetadataMode } from './remoteLiveMetadata';
 import { replyInputModel, replyMessageModelLabel, replyModelLabel, type ReplyModelPresetNames } from './remoteReplyModel';
@@ -101,7 +101,7 @@ export function projectLiveMessage(db: Database.Database, input: LiveProjectionI
       ...(row.type === 'user' && normalized.hasAnnotationText ? { hasAnnotationText: true } : {}),
       ...(resolvedModelLabel ? { resolvedModelLabel } : {}), ...(toolSource ? { toolSource } : {}),
       encodingStats: { rawMetadataBytes: row.metadata_bytes ?? 0, normalizedMetadataBytes: normalized.normalizedBytes },
-      representation: omitted ? 'desktop_only' : 'complete', payloadHash: payloadHash(payload), payload };
+      representation: omitted ? 'desktop_only' : 'complete', payloadHash: serverPayloadHash(payload), payload };
   })();
 }
 
@@ -143,7 +143,7 @@ function projectLiveTool(db: Database.Database, input: LiveProjectionInput): Liv
     finishedAt: ['succeeded','failed','cancelled'].includes(status) ? new Date(latest.created_at).toISOString() : null, error: null };
   return { objectKind: 'tool', objectId: input.objectId, sourceObjectRevision: input.revision, representation: 'complete',
     encodingStats: { rawMetadataBytes: RemoteLiveEncodingLimits.RawMetadataBytes - remaining, normalizedMetadataBytes: normalizedBytes },
-    payloadHash: payloadHash(payload), payload };
+    payloadHash: serverPayloadHash(payload), payload };
 }
 
 function liveArtifactBlocks(db: Database.Database, input: LiveProjectionInput, messageId: string): Record<string, unknown>[] {

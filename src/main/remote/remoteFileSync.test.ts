@@ -15,6 +15,7 @@ import { type RemoteFilePolicy, RemoteFileReason, remoteFileRule } from '../../s
 import { RemoteFileCapability } from '../../shared/remote/files';
 import type { LibraryIndexedFile } from '../library/libraryLocalStore';
 import { AuthSessionManager } from '../libs/authSessionManager';
+import { buildBlankSlidesBytes } from '../office/blankDocuments';
 import { captureDesktopInput } from './desktopInputMetadata';
 import { RemoteBridge } from './remoteBridge';
 import { RemoteFileContextRequired, RemoteFileRetryPhase } from './remoteFileRetry';
@@ -1162,6 +1163,41 @@ describe('artifact delivery across transport reconnections', () => {
     const message = f.store.snapshot('s').records.find(row => row.eventType === 'message.upsert' && row.payload.message.messageId === 'm1');
     return message?.payload.message.blocks.find((block: { type: string }) => block.type === 'artifact');
   }
+
+  it.each(['汇报.pptx', '海报.png'])('publishes the nested generated file %s and replaces its desktop-only card', async name => {
+    const f = await prepared(name);
+    expect(card(f)).toMatchObject({ name, availability: 'desktop_only' });
+    const isImage = name.endsWith('.png');
+    const bytes = isImage
+      ? Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6SAAAAABJRU5ErkJggg==', 'base64')
+      : Buffer.from(buildBlankSlidesBytes());
+    const folder = path.join(path.dirname(f.source), '项目输出');
+    const file = path.join(folder, name);
+    fs.mkdirSync(folder);
+    fs.writeFileSync(file, bytes);
+    f.store.transaction(() => {
+      f.db.prepare("UPDATE library_local_artifacts SET file_path=? WHERE id='local'").run(file);
+      f.db.prepare("UPDATE cowork_messages SET content=?,sequence=3 WHERE id='m1'").run(`[下载](./项目输出/${name})`);
+      const insert = f.db.prepare("INSERT INTO cowork_messages VALUES(?,'s',?,'',?,1,?)");
+      insert.run('tool', 'tool_use', JSON.stringify({ remoteRunId: 'run1', toolUseId: 't',
+        toolName: isImage ? 'lobsterai_image_generate' : 'bash', toolInput: isImage ? { action: 'generate' } : { command: 'generate deck' } }), 1);
+      const details = isImage ? { status: 'succeeded', deliveryStatus: 'saved', assets: [{ type: 'image', filePath: file }] } : { exitCode: 0 };
+      insert.run('result', 'tool_result', JSON.stringify({ remoteRunId: 'run1', toolUseId: 't', isFinal: true, toolResultDetails: details }), 2);
+    });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2);
+    try { f.store.updateRun('s', 'succeeded'); } finally { clock.mockRestore(); }
+    await f.tick(); await f.tick();
+    expect(f.bytes.get('asset1')).toEqual(bytes);
+    expect(f.uploads.get('asset1')).toMatchObject({ published: true, sha256: createHash('sha256').update(bytes).digest('hex') });
+    const expected = { name, availability: 'ready', artifactId: 'remote', artifactVersion: '1', assetId: 'asset1', assetVersion: '1' };
+    expect(card(f)).toMatchObject(expected);
+    const { revision } = f.db.prepare("SELECT revision FROM remote_live_revisions WHERE session_id='s' AND object_id='m1'").get() as { revision: number };
+    const live = projectLiveMessage(f.db, { database: '', localId: 's', sessionId: f.store.sync('s')!.session_id,
+      deviceId: 'pc', owner, objectId: 'm1', revision: String(revision), environment: 'https://example.invalid' });
+    expect(live?.payload.blocks.filter((block: { type: string }) => block.type === 'artifact')).toEqual([expect.objectContaining(expected)]);
+    await f.tick();
+    expect(f.uploads.size).toBe(1);
+  });
 
   it.each(['build.gradle', 'Dockerfile', 'notes.custom'])('publishes a declared UTF-8 file and its ready card for %s', async name => {
     const f = fixture(false, true, name);

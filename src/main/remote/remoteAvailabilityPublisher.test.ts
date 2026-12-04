@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -7,7 +9,7 @@ import { RemoteSyncHealthStatus, RemoteSyncLaneStatus } from '../../shared/remot
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { remoteTelemetryHasRequired, sanitizeRemoteTelemetryFields } from '../../shared/remote/telemetry';
 import { AgentOwnerStore } from '../agentOwnership';
-import { payloadHash } from './canonical';
+import { payloadHash, stableJson } from './canonical';
 import { RemoteAgentCatalog, type RemoteExpertAvatars } from './remoteAgentCatalog';
 import { RemoteAnnotationDisplayVersion } from './remoteAnnotationText';
 import { type AvailabilityContext,RemoteAvailabilityPublisher } from './remoteAvailabilityPublisher';
@@ -72,6 +74,43 @@ function fixture() {
   const live = (): Promise<void> => (publisher as any).live(context);
   return { db, store, owner, context: context!, setContext: (value: AvailabilityContext | null) => { context = value; }, request, publisher, controls, live };
 }
+
+describe('live tool output wire hashing', () => {
+  it.each([false, true])('recovers legacy control escapes without replaying an immutable ID (attempted=%s)', async attempted => {
+    const f = fixture();
+    f.context.publicationResolutionSupported = true;
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    // Include both a real terminal escape and the literal text a command printed.
+    const text = '\u001b[31m red ' + String.raw`\u001b`;
+    f.store.transaction(() => f.db.prepare('UPDATE cowork_messages SET content=? WHERE id=?').run(text, 'message'));
+    const { revision } = f.db.prepare('SELECT revision FROM remote_live_revisions WHERE object_id=?').get('message') as { revision: number };
+    const oldId = 'legacy-esc', payload = { preview: text };
+    const body = { publicationId: oldId, objectKind: 'message', objectId: 'message', sourceObjectRevision: String(revision),
+      sessionId: state.sessionId, writerGeneration: state.writerGeneration, payload, payloadHash: payloadHash(payload) };
+    f.publisher.ledger.saveRequest({ key: oldId, scope: f.context.scope, localId: 'local', lane: 'live', body,
+      pathname: '/sync/live-projections', method: 'POST', version: 3, lookup: null, lookupVersion: 3, createdAt: 1, attempted });
+    const ordinary = f.request.getMockImplementation()!;
+    f.request.mockClear().mockImplementation(async (...args) => {
+      if (args[0].endsWith('/resolve')) {
+        const { mode: _mode, connectionGeneration: _generation, ...business } = args[2];
+        return { publicationId: oldId, sessionId: state.sessionId, writerGeneration: state.writerGeneration,
+          state: 'sealed_unpublished', sealId: 'seal', resolutionRequestHash: payloadHash({ ...business, publicationId: oldId }) };
+      }
+      return ordinary(...args);
+    });
+    for (let i = 0; i < 4; i++) { (f.publisher as any).liveScan.clear(); await f.live(); }
+    const posts = f.request.mock.calls.filter(([route]) => route === '/sync/live-projections');
+    expect(posts).toHaveLength(1);
+    const replacement = posts[0][2];
+    expect(replacement.publicationId).not.toBe(oldId);
+    expect(replacement.payload.preview).toBe(text);
+    const jackson = stableJson(replacement.payload).replaceAll(String.raw`\u001b[31m`, String.raw`\u001B[31m`);
+    expect(replacement.payloadHash).toBe(createHash('sha256').update(jackson).digest('hex'));
+    expect(f.publisher.ledger.hasPendingObject(f.context.scope, 'local', 'message', 'message')).toBe(false);
+    expect(f.request.mock.calls.filter(([route]) => route.endsWith('/resolve'))).toHaveLength(attempted ? 1 : 0);
+  });
+});
 
 describe('pre-upgrade publication privacy', () => {
   it.each([[false, true], [true, true], [false, false]])('reconciles a sealed live object with resolution support=%s and attempted=%s', async (supported, attempted) => {
