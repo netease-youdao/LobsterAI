@@ -20,6 +20,7 @@ export class DshDesktopStop {
 
   constructor(private readonly deps: {
     store(): RemoteStore | undefined;
+    runSessionTransaction(operation: () => void): void;
     owner(): RemoteOwner | null;
     route(): string;
     client(): DshTypertClient | null;
@@ -173,7 +174,7 @@ export class DshDesktopStop {
       if (terminal.includes(observation.status as End)) {
         // A successor visible in the native session owns its own status and controls.
         if (observation.hasActiveRun === true) return false;
-        store.transaction(() => {
+        this.deps.runSessionTransaction(() => {
           check();
           this.deps.settle(id, intent.requestId, observation.status as End);
           store.remove(prefix + id);

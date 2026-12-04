@@ -1,6 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
 
-import { RemoteConnectionReason, RemoteConnectionStatus, RemoteInitializationFailure, type RemoteSettingsState, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus, RemoteSyncTaskIssueStatus } from '../../../shared/remote/constants';
+import { REMOTE_DEVICE_RETIRED_CODE, RemoteConnectionReason, RemoteConnectionStatus, RemoteInitializationFailure, type RemoteSettingsState, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus, RemoteSyncTaskIssueStatus } from '../../../shared/remote/constants';
 import { isNewRemoteState, isRemoteOnline, needsRemoteSignIn, normalizeRemoteDeviceName, remoteAttention, remoteConnectionDescription, remoteConnectionFailure, remoteOwnerKey, remoteSettingsSwitchChecked, remoteSyncDescription, remoteTaskContentSummary, toggleRemoteSettingsSwitch } from './remoteControlState';
 
 const connected: RemoteSettingsState = {
@@ -235,7 +235,9 @@ describe('connection and content health remain independent', () => {
     expect(remoteSyncDescription(recovered)).toBe('remoteContentSyncing');
     expect(remoteAttention(recovered)).toBeNull();
   });
-  test('quota and removal require immediate action; normal sync does not add an alert', () => {
+  test('quota, removal, and retirement require immediate action; normal sync does not add an alert', () => {
+    expect(remoteAttention({ ...connected, errorCode: REMOTE_DEVICE_RETIRED_CODE })).toEqual({ key: 'remoteRetiredAttention', immediate: true });
+    expect(remoteAttention({ ...connected, errorCode: REMOTE_DEVICE_RETIRED_CODE, connectionReason: RemoteConnectionReason.Removed })).toEqual({ key: 'remoteRetiredAttention', immediate: true });
     expect(remoteAttention({ ...connected, errorCode: 47022 })).toEqual({ key: 'remoteQuotaAttention', immediate: true });
     expect(remoteAttention({ ...connected, connectionReason: RemoteConnectionReason.Removed })).toEqual({ key: 'remoteRemovedAttention', immediate: true });
     expect(remoteAttention({ ...connected, sessionSyncStatus: RemoteSyncStatus.Pending })).toBeNull();

@@ -1071,6 +1071,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   );
   private readonly desktopStops = new DshDesktopStop({
     store: () => this.store.remote, owner: () => this.store.remoteCreationOwner?.() ?? null,
+    runSessionTransaction: operation => this.store.runSessionTransaction(operation),
     client: () => this.hostManager.isReady() || this.hostManager.hasLiveHost?.() ? this.hostManager.getClient() : null,
     route: () => this.store.desktopStopRoute?.() ?? '',
     evidence: this.remoteEvidence,

@@ -31,13 +31,13 @@ import { isRetainedImPlatform } from './dshChannelsBridge';
 import type { FeishuGroupSessionRoute } from './feishuGroupSessionMapping';
 import { ImApprovalRelay } from './imApprovalRelay';
 import { stripThinkingBlocks } from './imReplyGuard';
-import { beginImReply } from './imReplyProgress';
+import { beginImReply, withImReplyFooter } from './imReplyProgress';
 import { saveInboundFile } from './inboundFile';
 import type { DirectSessionRoute } from './legacyDirectSessionMapping';
 import { canDeliverImFiles, hasImFileReference, imDeliveryInstruction, ImFileDeliveryError, recoverImFileReply, recoverImImageReply } from './outboundFile';
 import { popoScheduleGroupRoute, popoScheduleInstruction } from './popoScheduledDelivery';
 import { findLegacyPopoMapping } from './popoSessionMapping';
-import type { IMSessionMapping, IMSettings, Platform } from './types';
+import type { FeishuOpenClawConfig, IMSessionMapping, IMSettings, Platform } from './types';
 import { parseWeixinFileKeys } from './weixinFileReferences';
 
 export const DshImAttachmentKind = {
@@ -123,6 +123,7 @@ export interface DshImInboundIMStorePort {
     to: string;
     accountId?: string;
   }): void;
+  getFeishuInstanceConfig(instanceId: string): Pick<FeishuOpenClawConfig, 'streaming' | 'footer'> | null;
   getPopoInstances?(): Array<{ instanceId: string }>;
   getIMSettings?(): Pick<IMSettings, 'platformAgentBindings'>;
   getSessionMapping(
@@ -163,6 +164,7 @@ export interface DshImInboundHandlerDeps {
     text: string;
     replyContext?: Record<string, unknown>;
     workspaceRoot?: string;
+    replyFooter?: string;
     finishText?: (text: string) => Promise<boolean>;
   }) => Promise<unknown>;
   replyFeedback?: (request: ImReplyFeedbackRequest) => Promise<ImReplyFeedbackState>;
@@ -692,6 +694,7 @@ export class DshImInboundHandler {
     workspaceRoot?: string,
     finishText?: (text: string) => Promise<boolean>,
     canAccess?: () => boolean,
+    replyFooter?: string,
   ): Promise<boolean> {
     try {
       if (canAccess?.() === false || !canUseAutomationSource(this.deps.coworkStore, imAutomationSourceId(platform, instanceId))) return false;
@@ -701,6 +704,7 @@ export class DshImInboundHandler {
         chatId,
         text,
         replyContext,
+        ...(replyFooter ? { replyFooter } : {}),
         ...(workspaceRoot ? { workspaceRoot } : {}),
         ...(finishText ? { finishText } : {}),
       });
@@ -1106,6 +1110,7 @@ export class DshImInboundHandler {
       requesterSenderId: latestEvent.senderId,
       replyContext: run.latestReplyContext,
     });
+    const turnStartedAt = performance.now();
     const feedback = this.deps.replyFeedback;
     const progress = IM_REPLY_FEEDBACK_PLATFORMS.has(platform) && feedback && latestReplyContext
       ? beginImReply(this.deps.runtime, sessionId, { platform, instanceId, chatId, replyContext: latestReplyContext }, async request =>
@@ -1178,7 +1183,12 @@ export class DshImInboundHandler {
     }
     if (canResumeClaim?.() === false) return;
     const fileWorkspace = canDeliverImFiles(platform) && hasImFileReference(replyText) ? workspace : undefined;
-    if (!fileWorkspace && await progress?.finish(replyText)) return;
+    const feishu = platform === RetainedImPlatform.Feishu ? this.deps.imStore.getFeishuInstanceConfig(instanceId) : null;
+    const replyFooter = feishu?.streaming ? [
+      feishu.footer?.status && t('imReplyCompleted'),
+      feishu.footer?.elapsed && t('imReplyElapsed', { seconds: ((performance.now() - turnStartedAt) / 1000).toFixed(1) }),
+    ].filter(Boolean).join(' · ') : '';
+    if (!fileWorkspace && await progress?.finish(withImReplyFooter(replyText, replyFooter))) return;
     if (!replyText) {
       console.warn(
         `[DshImInbound] Turn completed with empty assistant reply for ${platform}:${instanceId} session=${sessionId}`,
@@ -1186,7 +1196,7 @@ export class DshImInboundHandler {
       return;
     }
 
-    const sent = await this.sendReplySafe(platform, instanceId, chatId, replyText, effectiveReplyContext, fileWorkspace, fileWorkspace ? progress?.finish : undefined, canResumeClaim);
+    const sent = await this.sendReplySafe(platform, instanceId, chatId, replyText, effectiveReplyContext, fileWorkspace, fileWorkspace ? progress?.finish : undefined, canResumeClaim, replyFooter);
     if (sent) {
       console.log(
         `[DshImInbound] Replied to ${platform}:${instanceId} chat=${chatId} session=${sessionId} chars=${replyText.length}`,

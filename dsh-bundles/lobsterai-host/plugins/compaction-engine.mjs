@@ -29,6 +29,8 @@ import {
   LlmError,
   contentHasImage,
   errorChain,
+  isAgentLoopRequest,
+  markAgentLoopRequest,
 } from '@deepseek-ai/dsh-llm';
 import {
   COMPACTION_INSTRUCTION,
@@ -46,6 +48,8 @@ import {
   shouldCompactHistoryRange,
   shouldRetryAfterOverflowCompaction,
 } from './compaction-helpers.mjs';
+import { expandLegacyCheckpoints } from './legacy-context-messages.mjs';
+import { restoreLegacyContext } from './legacy-context-repair.mjs';
 import {
   estimateAssembledRequestTokens,
   evaluatePreflightContextBudget,
@@ -260,7 +264,7 @@ function selectFullHistoryBalancedRange(session) {
 }
 
 export class LobsterCompactionEngine extends BasicCompactionEngine {
-  static inject = ['llm', 'tokenMeter', 'sessions', 'agents'];
+  static inject = ['llm', 'tokenMeter', 'sessions', 'agents', 'attachments'];
   static Config = BasicCompactionEngine.Config;
 
   constructor(ctx, config = {}) {
@@ -271,6 +275,19 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
     /** @type {Map<string, string>} */
     this._activeTriggers = new Map();
     this._truncatedPreSteps = new WeakSet();
+    ctx.on('llm/stream', (options, next) => {
+      const messages = expandLegacyCheckpoints(options.messages);
+      if (messages === options.messages) return next();
+      const replay = Object.freeze({ ...options, messages: Object.freeze(messages) });
+      return ctx.llm.stream(isAgentLoopRequest(options) ? markAgentLoopRequest(replay) : replay);
+    }, { prepend: true });
+    ctx.on('agent/created', async ({ agent }) => {
+      try {
+        await restoreLegacyContext(ctx, agent.session);
+      } catch (error) {
+        ctx.logger.warn('Could not restore the OpenClaw context boundary for %s: %s', agent.session.id, error?.message);
+      }
+    });
     if (this._autoEnabled) {
       this._installAutomaticCompaction();
     }

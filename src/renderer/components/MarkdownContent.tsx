@@ -1,33 +1,27 @@
 import 'katex/dist/katex.min.css';
-import 'katex/contrib/mhchem';
 
 import { ChevronRightIcon } from '@heroicons/react/24/outline';
 import React, { createContext, memo, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-// @ts-ignore
-import rehypeKatex from 'rehype-katex';
-// @ts-ignore
-import remarkGfm from 'remark-gfm';
-// @ts-ignore
-import remarkMath from 'remark-math';
 
 import { i18nService } from '../services/i18n';
 import { normalizeShellFilePath } from '../services/shellAppsCache';
 import { getCachedImageSize, rememberImageSize } from '../utils/imageDisplaySize';
 import { showShellFailureToast, showToast } from '../utils/localFileActions';
 import {
+  groupMarkdownBlocksIntoChunks,
+  groupStreamingBlocksIntoChunks,
   hasUnclosedDisplayMath,
   IncrementalMarkdownBlockSplitter,
-  LARGE_MARKDOWN_INITIAL_BLOCKS,
-  LARGE_MARKDOWN_LOAD_MORE_STEP,
+  MARKDOWN_DEFERRED_HYDRATION_CHAR_THRESHOLD,
+  MARKDOWN_DEFERRED_INITIAL_CHUNKS,
+  MARKDOWN_DEFERRED_STEP_CHUNKS,
+  MARKDOWN_IDLE_HYDRATION_CHAR_LIMIT,
   scanMarkdownDocumentMetadata,
-  shouldUseProgressiveMarkdown,
+  shouldDeferMarkdownChunks,
   splitOversizedPlainBlocks,
 } from '../utils/markdownBlocks';
 import { transformMarkdownTextSegments } from '../utils/markdownCodeSegments';
-import { remarkDetailsBlocks } from '../utils/remarkDetailsBlocks';
-import { remarkMarkdownLayout } from '../utils/remarkMarkdownLayout';
-import { remarkPandocInlineMath } from '../utils/remarkPandocInlineMath';
+import { type MarkdownComponents, renderMarkdownToJsx } from '../utils/markdownRenderer';
 import CodeBlock from './CodeBlock';
 import LocalFileContextMenu from './common/LocalFileContextMenu';
 import { MARKDOWN_PREVIEW_IMAGE_ATTR } from './cowork/imagePreviewNavigation';
@@ -39,17 +33,10 @@ const INTERNAL_URL_PROTOCOLS = new Set(['kit']);
 // `.prose a` rule otherwise underlines every link at weight 500 (lighter than
 // the surrounding text inside **bold**).
 const LINK_CLASS_NAME = 'text-primary no-underline [font-weight:inherit] decoration-primary/40 underline-offset-[3px] hover:text-primary-hover hover:underline transition-colors break-words [overflow-wrap:anywhere]';
+const DEFERRED_TAIL_OBSERVER_MARGIN = '900px 0px 900px 0px';
+const IDLE_HYDRATION_STEP_CHUNKS = 2;
+const IDLE_HYDRATION_FALLBACK_DELAY_MS = 32;
 type MarkdownSpacing = 'normal' | 'compact';
-
-export const shouldUseLargeMarkdownPreview = (content: string): boolean =>
-  shouldUseProgressiveMarkdown(content);
-
-const formatContentSize = (bytes: number): string => {
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-  }
-  return `${Math.ceil(bytes / 1024)} KB`;
-};
 
 const encodeFileUrl = (url: string): string => {
   // Encode unescaped characters without double-encoding existing %XX sequences
@@ -581,7 +568,7 @@ const MarkdownBlockStreamingContext = createContext<boolean>(false);
 const MarkdownParagraph: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => {
   const { spacing } = useContext(MarkdownRenderContext);
   return (
-    <p className={`${spacing === 'compact' ? 'my-1' : 'my-3'} first:mt-0 last:mb-0 text-foreground`} {...props}>
+    <p className={`${spacing === 'compact' ? 'my-1' : 'my-3'} text-foreground`} {...props}>
       {children}
     </p>
   );
@@ -596,7 +583,7 @@ const MarkdownStrong: React.FC<any> = ({ node: _node, className: _className, chi
 const MarkdownHeading1: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => {
   const { spacing } = useContext(MarkdownRenderContext);
   return (
-    <h1 className={`${spacing === 'compact' ? 'mt-3 mb-1.5' : 'mt-6 mb-3'} text-xl font-semibold leading-snug first:mt-0 text-foreground`} {...props}>
+    <h1 className={`${spacing === 'compact' ? 'mt-3 mb-1.5' : 'mt-6 mb-3'} text-xl font-semibold leading-snug text-foreground`} {...props}>
       {children}
     </h1>
   );
@@ -605,7 +592,7 @@ const MarkdownHeading1: React.FC<any> = ({ node: _node, className: _className, c
 const MarkdownHeading2: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => {
   const { spacing } = useContext(MarkdownRenderContext);
   return (
-    <h2 className={`${spacing === 'compact' ? 'mt-2.5 mb-1' : 'mt-5 mb-2.5'} text-[length:var(--lobster-text-markdownH2)] font-semibold leading-snug first:mt-0 text-foreground`} {...props}>
+    <h2 className={`${spacing === 'compact' ? 'mt-2.5 mb-1' : 'mt-5 mb-2.5'} text-[length:var(--lobster-text-markdownH2)] font-semibold leading-snug text-foreground`} {...props}>
       {children}
     </h2>
   );
@@ -614,7 +601,7 @@ const MarkdownHeading2: React.FC<any> = ({ node: _node, className: _className, c
 const MarkdownHeading3: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => {
   const { spacing } = useContext(MarkdownRenderContext);
   return (
-    <h3 className={`${spacing === 'compact' ? 'mt-2 mb-1' : 'mt-4 mb-2'} text-[length:var(--lobster-text-markdownH3)] font-semibold leading-snug first:mt-0 text-foreground`} {...props}>
+    <h3 className={`${spacing === 'compact' ? 'mt-2 mb-1' : 'mt-4 mb-2'} text-[length:var(--lobster-text-markdownH3)] font-semibold leading-snug text-foreground`} {...props}>
       {children}
     </h3>
   );
@@ -623,7 +610,7 @@ const MarkdownHeading3: React.FC<any> = ({ node: _node, className: _className, c
 const MarkdownHeading4: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => {
   const { spacing } = useContext(MarkdownRenderContext);
   return (
-    <h4 className={`${spacing === 'compact' ? 'mt-2 mb-1' : 'mt-4 mb-1.5'} text-[length:var(--lobster-text-markdownH4)] font-semibold leading-snug first:mt-0 text-foreground`} {...props}>
+    <h4 className={`${spacing === 'compact' ? 'mt-2 mb-1' : 'mt-4 mb-1.5'} text-[length:var(--lobster-text-markdownH4)] font-semibold leading-snug text-foreground`} {...props}>
       {children}
     </h4>
   );
@@ -632,7 +619,7 @@ const MarkdownHeading4: React.FC<any> = ({ node: _node, className: _className, c
 const MarkdownUnorderedList: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => {
   const { spacing } = useContext(MarkdownRenderContext);
   return (
-    <ul className={`${spacing === 'compact' ? 'my-1 [li>&]:my-0.5' : 'my-3 [li>&]:my-2'} list-disc pl-5 first:mt-0 last:mb-0 marker:text-foreground/60 text-foreground`} {...props}>
+    <ul className={`${spacing === 'compact' ? 'my-1 [li>&]:my-0.5' : 'my-3 [li>&]:my-2'} list-disc pl-5 marker:text-foreground/60 text-foreground`} {...props}>
       {children}
     </ul>
   );
@@ -641,7 +628,7 @@ const MarkdownUnorderedList: React.FC<any> = ({ node: _node, className: _classNa
 const MarkdownOrderedList: React.FC<any> = ({ node: _node, className: _className, children, ...props }) => {
   const { spacing } = useContext(MarkdownRenderContext);
   return (
-    <ol className={`${spacing === 'compact' ? 'my-1 [li>&]:my-0.5' : 'my-3 [li>&]:my-2'} list-decimal pl-6 first:mt-0 last:mb-0 marker:text-foreground/70 text-foreground`} {...props}>
+    <ol className={`${spacing === 'compact' ? 'my-1 [li>&]:my-0.5' : 'my-3 [li>&]:my-2'} list-decimal pl-6 marker:text-foreground/70 text-foreground`} {...props}>
       {children}
     </ol>
   );
@@ -750,7 +737,7 @@ const MarkdownDetails: React.FC<any> = ({ node: _node, className: _className, ch
   // remarkDetailsBlocks always puts <summary> first; the rest is the collapsible body.
   const [summary, ...body] = React.Children.toArray(children);
   return (
-    <details className={`${spacing === 'compact' ? 'my-2' : 'my-3'} first:mt-0 last:mb-0 overflow-hidden rounded-xl border border-border bg-surface-raised/30 text-foreground`} {...props}>
+    <details className={`${spacing === 'compact' ? 'my-2' : 'my-3'} overflow-hidden rounded-xl border border-border bg-surface-raised/30 text-foreground`} {...props}>
       {summary}
       {body.length > 0 && (
         <div className={`border-t border-border ${spacing === 'compact' ? 'px-3 py-2' : 'px-4 py-3'}`}>
@@ -844,7 +831,7 @@ const MarkdownLink: React.FC<any> = ({ node: _node, href, className: _className,
 // Keep component identities fixed at module scope so prop updates (e.g.
 // streaming callbacks or spacing changes) reconcile Markdown subtrees in place
 // instead of unmounting stateful blocks like CodeBlock/CodeMirror.
-export const MARKDOWN_COMPONENTS: NonNullable<React.ComponentProps<typeof ReactMarkdown>['components']> = {
+export const MARKDOWN_COMPONENTS: MarkdownComponents = {
   p: MarkdownParagraph,
   strong: MarkdownStrong,
   h1: MarkdownHeading1,
@@ -870,28 +857,6 @@ export const MARKDOWN_COMPONENTS: NonNullable<React.ComponentProps<typeof ReactM
   a: MarkdownLink,
 };
 
-const MARKDOWN_REMARK_PLUGINS: NonNullable<React.ComponentProps<typeof ReactMarkdown>['remarkPlugins']> = [
-  [remarkGfm, { singleTilde: false }],
-  remarkMath,
-  remarkPandocInlineMath,
-  remarkDetailsBlocks,
-  remarkMarkdownLayout,
-];
-
-// Used only on an actively streaming tail block that contains an unclosed
-// display-math delimiter so partial LaTeX never flashes KaTeX error text.
-const MARKDOWN_REMARK_PLUGINS_NO_MATH: NonNullable<React.ComponentProps<typeof ReactMarkdown>['remarkPlugins']> = [
-  [remarkGfm, { singleTilde: false }],
-  remarkDetailsBlocks,
-  remarkMarkdownLayout,
-];
-
-const MARKDOWN_REHYPE_PLUGINS: NonNullable<React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']> = [
-  rehypeKatex,
-];
-
-const EMPTY_REHYPE_PLUGINS: NonNullable<React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']> = [];
-
 const normalizeMarkdownContent = (content: string): string => {
   if (!content.includes('file://') && !content.includes('\\(')
     && !content.includes('\\[') && !content.includes('$$')) {
@@ -906,6 +871,7 @@ interface MemoMarkdownBlockProps {
   referenceDefinitions: string;
   isStreamingBlock: boolean;
   deferMath: boolean;
+  wrapStreamingContext?: boolean;
 }
 
 const MemoMarkdownBlock = memo<MemoMarkdownBlockProps>(({
@@ -913,34 +879,30 @@ const MemoMarkdownBlock = memo<MemoMarkdownBlockProps>(({
   referenceDefinitions,
   isStreamingBlock,
   deferMath,
+  wrapStreamingContext = false,
 }) => {
-  const normalizedContent = useMemo(() => {
+  const rendered = useMemo(() => {
     const normalized = normalizeMarkdownContent(content);
-    if (referenceDefinitions && normalized.includes('[')) {
-      return `${normalized}\n\n${referenceDefinitions}`;
-    }
-    return normalized;
-  }, [content, referenceDefinitions]);
+    const source = referenceDefinitions && normalized.includes('[')
+      ? `${normalized}\n\n${referenceDefinitions}`
+      : normalized;
+    return renderMarkdownToJsx(source, {
+      components: MARKDOWN_COMPONENTS,
+      urlTransform: safeUrlTransform,
+      deferMath,
+    });
+  }, [content, referenceDefinitions, deferMath]);
 
-  const element = (
-    <ReactMarkdown
-      remarkPlugins={deferMath ? MARKDOWN_REMARK_PLUGINS_NO_MATH : MARKDOWN_REMARK_PLUGINS}
-      rehypePlugins={deferMath ? EMPTY_REHYPE_PLUGINS : MARKDOWN_REHYPE_PLUGINS}
-      urlTransform={safeUrlTransform}
-      components={MARKDOWN_COMPONENTS}
-    >
-      {normalizedContent}
-    </ReactMarkdown>
-  );
-
-  if (isStreamingBlock) {
+  // Keep a stable provider wrapper in streaming layouts so flipping
+  // `isStreamingBlock` from true to false never remounts stateful tail blocks.
+  if (wrapStreamingContext) {
     return (
-      <MarkdownBlockStreamingContext.Provider value={true}>
-        {element}
+      <MarkdownBlockStreamingContext.Provider value={isStreamingBlock}>
+        {rendered}
       </MarkdownBlockStreamingContext.Provider>
     );
   }
-  return element;
+  return rendered;
 });
 MemoMarkdownBlock.displayName = 'MemoMarkdownBlock';
 
@@ -965,15 +927,38 @@ const MarkdownContentImpl: React.FC<MarkdownContentProps> = ({
   isStreaming = false,
   onImageClick,
 }) => {
-  const [visibleBlockCount, setVisibleBlockCount] = useState(LARGE_MARKDOWN_INITIAL_BLOCKS);
-  const [isExpanded, setIsExpanded] = useState(false);
+  const [mountedChunkCount, setMountedChunkCount] = useState(MARKDOWN_DEFERRED_INITIAL_CHUNKS);
   const splitterRef = useRef<IncrementalMarkdownBlockSplitter | null>(null);
+  const streamSessionRef = useRef<{ active: boolean; lastContent: string }>({
+    active: false,
+    lastContent: '',
+  });
+  const deferredTailRef = useRef<HTMLDivElement>(null);
 
   const renderContext = useMemo<MarkdownRenderContextValue>(
     () => ({ spacing, resolveLocalFilePath, onImageClick }),
     [spacing, resolveLocalFilePath, onImageClick],
   );
-  const markdownTextClassName = spacing === 'compact' ? 'text-markdown-body-compact' : 'text-markdown-body';
+  const compact = spacing === 'compact';
+  const markdownTextClassName = compact ? 'text-markdown-body-compact' : 'text-markdown-body';
+
+  // Once a mounted instance streams content, keep the streaming chunk layout
+  // after it settles so already-mounted blocks/code/images never reparent or
+  // flash, and completed replies never reverse-collapse.
+  const useStreamingLayout = useMemo(() => {
+    if (isStreaming) {
+      streamSessionRef.current = { active: true, lastContent: content };
+      return true;
+    }
+    const prev = streamSessionRef.current;
+    const prevTrimmed = prev.lastContent.trimEnd();
+    if (prev.active && prevTrimmed && content.startsWith(prevTrimmed)) {
+      streamSessionRef.current = { active: true, lastContent: content };
+      return true;
+    }
+    streamSessionRef.current = { active: false, lastContent: content };
+    return false;
+  }, [content, isStreaming]);
 
   const rawBlocks = useMemo(() => {
     if (!content) {
@@ -988,89 +973,194 @@ const MarkdownContentImpl: React.FC<MarkdownContentProps> = ({
 
   const metadata = useMemo(() => scanMarkdownDocumentMetadata(content), [content]);
 
-  const blocks = useMemo(() => {
-    if (!enableLargePreview || isStreaming || !shouldUseProgressiveMarkdown(content, rawBlocks)) {
-      return rawBlocks;
+  const settledChunks = useMemo(() => {
+    if (useStreamingLayout || metadata.hasFootnotes || !enableLargePreview) {
+      return null;
     }
-    return splitOversizedPlainBlocks(rawBlocks);
-  }, [content, enableLargePreview, isStreaming, rawBlocks]);
+    const blocksForChunking = content.length > MARKDOWN_DEFERRED_HYDRATION_CHAR_THRESHOLD
+      ? splitOversizedPlainBlocks(rawBlocks)
+      : rawBlocks;
+    return groupMarkdownBlocksIntoChunks(blocksForChunking, compact);
+  }, [compact, content.length, enableLargePreview, metadata.hasFootnotes, rawBlocks, useStreamingLayout]);
 
-  const canUseProgressive = (
-    enableLargePreview
-    && !isStreaming
-    && !metadata.hasFootnotes
-    && shouldUseProgressiveMarkdown(content, blocks)
-    && blocks.length > LARGE_MARKDOWN_INITIAL_BLOCKS
+  const streamingChunks = useMemo(() => {
+    if (!useStreamingLayout || metadata.hasFootnotes) {
+      return null;
+    }
+    return groupStreamingBlocksIntoChunks(rawBlocks, compact);
+  }, [compact, metadata.hasFootnotes, rawBlocks, useStreamingLayout]);
+
+  const totalSettledChunks = settledChunks?.length ?? 0;
+  const canDeferTail = (
+    settledChunks !== null
+    && !forceExpanded
+    && shouldDeferMarkdownChunks(content.length, totalSettledChunks)
   );
-  const isProgressiveTruncated = canUseProgressive && !isExpanded && !forceExpanded && visibleBlockCount < blocks.length;
+  const hasDeferredTail = canDeferTail && mountedChunkCount < totalSettledChunks;
 
+  // Reset the auto-hydration cursor only when switching to a different giant
+  // settled document on the same mounted component instance.
   useEffect(() => {
-    if (!canUseProgressive) {
-      setVisibleBlockCount(LARGE_MARKDOWN_INITIAL_BLOCKS);
-      setIsExpanded(false);
-    }
-  }, [canUseProgressive]);
+    setMountedChunkCount(MARKDOWN_DEFERRED_INITIAL_CHUNKS);
+  }, [content, canDeferTail]);
 
-  const visibleBlocks = isProgressiveTruncated
-    ? blocks.slice(0, visibleBlockCount)
-    : blocks;
-  const lastVisibleIndex = visibleBlocks.length - 1;
+  // Seamless viewport-proximity hydration for genuinely giant settled docs
+  // (> 80 KB): mounts additional chunks automatically well before the user
+  // scrolls into the tail, with zero manual "Load more" interruption.
+  useEffect(() => {
+    if (!hasDeferredTail) return undefined;
+    const tailEl = deferredTailRef.current;
+    if (!tailEl || typeof IntersectionObserver === 'undefined') return undefined;
+
+    let rafId: number | null = null;
+    const scheduleAdvance = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        setMountedChunkCount(count => Math.min(totalSettledChunks, count + MARKDOWN_DEFERRED_STEP_CHUNKS));
+      });
+    };
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some(entry => entry.isIntersecting)) {
+          scheduleAdvance();
+        }
+      },
+      { rootMargin: DEFERRED_TAIL_OBSERVER_MARGIN },
+    );
+    observer.observe(tailEl);
+
+    return () => {
+      observer.disconnect();
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
+  }, [hasDeferredTail, mountedChunkCount, totalSettledChunks]);
+
+  // For moderately giant settled docs (80–300 KB), also trickle-hydrate
+  // remaining chunks during idle frames so Cmd+F and scrollbar geometry settle
+  // seamlessly without dropping frames.
+  useEffect(() => {
+    if (!hasDeferredTail || content.length > MARKDOWN_IDLE_HYDRATION_CHAR_LIMIT) {
+      return undefined;
+    }
+    if (typeof window === 'undefined') return undefined;
+
+    const advance = () => {
+      setMountedChunkCount(count => Math.min(totalSettledChunks, count + IDLE_HYDRATION_STEP_CHUNKS));
+    };
+
+    const idleWindow = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+
+    if (typeof idleWindow.requestIdleCallback === 'function') {
+      const idleId = idleWindow.requestIdleCallback(advance, { timeout: 200 });
+      return () => idleWindow.cancelIdleCallback?.(idleId);
+    }
+
+    const timerId = window.setTimeout(advance, IDLE_HYDRATION_FALLBACK_DELAY_MS);
+    return () => window.clearTimeout(timerId);
+  }, [content.length, hasDeferredTail, mountedChunkCount, totalSettledChunks]);
+
+  const renderedBody = (() => {
+    if (!content) return null;
+
+    if (metadata.hasFootnotes) {
+      return (
+        <MemoMarkdownBlock
+          content={content}
+          referenceDefinitions=""
+          isStreamingBlock={isStreaming}
+          deferMath={isStreaming && hasUnclosedDisplayMath(content)}
+          wrapStreamingContext={useStreamingLayout}
+        />
+      );
+    }
+
+    if (useStreamingLayout && streamingChunks) {
+      const lastChunkIndex = streamingChunks.length - 1;
+      const useChunkVisibility = streamingChunks.length > 1;
+      return streamingChunks.map((chunk, chunkIndex) => {
+        const isLastChunk = chunkIndex === lastChunkIndex;
+        const shouldContain = !isLastChunk || (!isStreaming && useChunkVisibility);
+        const lastBlockIndex = chunk.blocks.length - 1;
+        return (
+          <div
+            key={chunk.key}
+            className={shouldContain ? 'markdown-content-chunk' : 'markdown-content-chunk-live'}
+            style={shouldContain ? { containIntrinsicBlockSize: `auto ${chunk.estimatedHeight}px` } : undefined}
+          >
+            {chunk.blocks.map((block, blockIndex) => {
+              const isStreamingTail = isStreaming && isLastChunk && blockIndex === lastBlockIndex;
+              return (
+                <MemoMarkdownBlock
+                  key={block.key}
+                  content={block.content}
+                  referenceDefinitions={metadata.referenceDefinitions}
+                  isStreamingBlock={isStreamingTail}
+                  deferMath={isStreamingTail && hasUnclosedDisplayMath(block.content)}
+                  wrapStreamingContext={true}
+                />
+              );
+            })}
+          </div>
+        );
+      });
+    }
+
+    if (!settledChunks || settledChunks.length <= 1) {
+      return (
+        <MemoMarkdownBlock
+          content={content}
+          referenceDefinitions=""
+          isStreamingBlock={false}
+          deferMath={false}
+        />
+      );
+    }
+
+    const visibleChunks = hasDeferredTail
+      ? settledChunks.slice(0, mountedChunkCount)
+      : settledChunks;
+    const remainingHeight = hasDeferredTail
+      ? settledChunks.slice(mountedChunkCount).reduce((sum, chunk) => sum + chunk.estimatedHeight, 0)
+      : 0;
+
+    return (
+      <>
+        {visibleChunks.map(chunk => (
+          <div
+            key={chunk.key}
+            className="markdown-content-chunk"
+            style={{ containIntrinsicBlockSize: `auto ${chunk.estimatedHeight}px` }}
+          >
+            <MemoMarkdownBlock
+              content={chunk.content}
+              referenceDefinitions={metadata.referenceDefinitions}
+              isStreamingBlock={false}
+              deferMath={false}
+            />
+          </div>
+        ))}
+        {hasDeferredTail && (
+          <div
+            ref={deferredTailRef}
+            data-markdown-deferred-tail="true"
+            aria-hidden="true"
+            style={{ minHeight: remainingHeight }}
+          />
+        )}
+      </>
+    );
+  })();
 
   return (
     <div className={`markdown-content min-w-0 max-w-full whitespace-normal ${markdownTextClassName} ${className}`}>
       <MarkdownRenderContext.Provider value={renderContext}>
-        {metadata.hasFootnotes ? (
-          <MemoMarkdownBlock
-            content={content}
-            referenceDefinitions=""
-            isStreamingBlock={isStreaming}
-            deferMath={isStreaming && hasUnclosedDisplayMath(content)}
-          />
-        ) : (
-          visibleBlocks.map((block, index) => {
-            const isStreamingTail = isStreaming && index === lastVisibleIndex;
-            return (
-              <MemoMarkdownBlock
-                key={block.key}
-                content={block.content}
-                referenceDefinitions={metadata.referenceDefinitions}
-                isStreamingBlock={isStreamingTail}
-                deferMath={isStreamingTail && hasUnclosedDisplayMath(block.content)}
-              />
-            );
-          })
-        )}
+        {renderedBody}
       </MarkdownRenderContext.Provider>
-      {isProgressiveTruncated && (
-        <div
-          className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-surface-raised/50 px-3.5 py-2.5 text-xs text-muted"
-          data-cowork-search-exclude="true"
-          data-copy-exclude="true"
-        >
-          <span>
-            {i18nService.t('markdownProgressiveNotice')
-              .replace('{shown}', String(visibleBlocks.length))
-              .replace('{total}', String(blocks.length))
-              .replace('{size}', formatContentSize(content.length))}
-          </span>
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              className="font-medium text-primary transition-colors hover:text-primary-hover"
-              onClick={() => setVisibleBlockCount(count => count + LARGE_MARKDOWN_LOAD_MORE_STEP)}
-            >
-              {i18nService.t('markdownLoadMore')}
-            </button>
-            <button
-              type="button"
-              className="font-medium text-secondary transition-colors hover:text-foreground"
-              onClick={() => setIsExpanded(true)}
-            >
-              {i18nService.t('markdownShowAll')}
-            </button>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

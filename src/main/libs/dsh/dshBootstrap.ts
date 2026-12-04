@@ -78,6 +78,7 @@ import {
   runLegacyOpenClawMigration,
 } from '../../migration/legacyOpenClawMigrator';
 import { backfillLegacySessionsToDshAsync } from '../../migration/legacySessionSeeder';
+import { prepareArchivedLegacyTranscripts } from '../../migration/legacyTranscriptArchive';
 import type { AutomationOwnershipPort } from '../../remote/automationOwnership';
 import {
   LobsterScheduler,
@@ -1432,6 +1433,9 @@ export class DshBootstrap {
       }
 
       await Promise.all([
+        prepareArchivedLegacyTranscripts(this.options.userDataDir, this.options.db).catch((error: unknown) => {
+          console.warn('[MigrationV2] Could not prepare archived OpenClaw transcripts:', error);
+        }),
         reapOrphanedDshRuntimes({
           executablePath: this.executablePath,
           cleanShutdownMarkerPath: this.cleanShutdownMarkerPath,

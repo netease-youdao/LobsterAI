@@ -25,6 +25,7 @@ describe('settings tab normalization', () => {
       SettingsTabId.Shortcuts,
       SettingsTabId.Model,
       SettingsTabId.CoworkMemory,
+      ...(ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC ? [SettingsTabId.RemoteDevices] : []),
       SettingsTabId.BrowserWebAccess,
       SettingsTabId.Im,
       SettingsTabId.Email,
@@ -80,5 +81,18 @@ describe('settings sidebar tab order', () => {
       SettingsTabId.Help,
       SettingsTabId.About,
     ]);
+  });
+
+  test('shows remote devices tab unless hidden by enterprise ui', () => {
+    const enabledTabs = filterVisibleSettingsTabs(tabsByKey);
+    expect(enabledTabs.map((tab) => tab.key)).toContain(SettingsTabId.RemoteDevices);
+    expect(enabledTabs.findIndex((tab) => tab.key === SettingsTabId.RemoteDevices))
+      .toBe(enabledTabs.findIndex((tab) => tab.key === SettingsTabId.Im) + 1);
+
+    const hiddenByEnterprise = filterVisibleSettingsTabs(
+      tabsByKey,
+      { 'settings.remoteDevices': 'hide' },
+    );
+    expect(hiddenByEnterprise.map((tab) => tab.key)).not.toContain(SettingsTabId.RemoteDevices);
   });
 });
