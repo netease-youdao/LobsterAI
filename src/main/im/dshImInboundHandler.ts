@@ -1120,7 +1120,7 @@ export class DshImInboundHandler {
     const deliveryInstruction = imDeliveryInstruction(platform);
     try {
       outcome = await this.runTurnAndAwaitOutcome(sessionId, modelPrompt, {
-        turnOptions, isExistingSession,
+        turnOptions, isExistingSession, platform,
         imDeliveryInstruction: platform === RetainedImPlatform.Popo
           ? [deliveryInstruction, popoScheduleInstruction(latestEvent)].filter(Boolean).join('\n') : deliveryInstruction,
         imSessionTitle,
@@ -1209,6 +1209,7 @@ export class DshImInboundHandler {
     prompt: string,
     options: {
       turnOptions: ReturnType<typeof prepareAutomationTurn>;
+      platform: RetainedImPlatformType;
       imSessionTitle?: string;
       imDeliveryInstruction?: string;
       isExistingSession: boolean;
@@ -1252,18 +1253,15 @@ export class DshImInboundHandler {
 
       const mediaOptions = {
         ...options.turnOptions,
+        imPlatform: options.platform,
         ...(options.imDeliveryInstruction ? { imDeliveryInstruction: options.imDeliveryInstruction } : {}),
         ...(options.imSessionTitle ? { imSessionTitle: options.imSessionTitle } : {}),
         ...(options.imageAttachments?.length ? { imageAttachments: options.imageAttachments } : {}),
         ...(options.localMediaAttachments?.length ? { localMediaAttachments: options.localMediaAttachments } : {}),
         ...(options.userMessageContent !== undefined ? { userMessageContent: options.userMessageContent } : {}),
       };
-      const hasMediaOptions = Object.keys(mediaOptions).length > 0;
-
       const startPromise = options.isExistingSession
-        ? (hasMediaOptions
-            ? this.deps.runtime.continueSession(sessionId, prompt, mediaOptions)
-            : this.deps.runtime.continueSession(sessionId, prompt))
+        ? this.deps.runtime.continueSession(sessionId, prompt, mediaOptions)
         : this.deps.runtime.startSession(sessionId, prompt, {
             agentId: options.agentId,
             workspaceRoot: options.cwd,

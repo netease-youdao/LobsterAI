@@ -3856,6 +3856,7 @@ const getTaskUsageAnalytics = (): TaskUsageAnalytics => {
     },
     getSession: id => getCoworkStore().getSession(id),
     getSkills: () => getSkillManager().listSkills(),
+    getMcpServerNames: () => dshBootstrap?.getMcpServerNames() ?? [],
     getResourceSalt: () => getResourceAnalyticsSalt(getStore()),
     getAgent: id => getAgentManager().getAgent(id),
     updateMessage: (sessionId, id, metadata) => { getCoworkStore().updateMessage(sessionId, id, { metadata }); },

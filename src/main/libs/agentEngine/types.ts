@@ -13,6 +13,7 @@ import type { CoworkImageAttachmentPayload } from '../../../shared/cowork/imageA
 import type { CoworkMessageEditRequest, CoworkMessageVersionSwitchRequest } from '../../../shared/cowork/messageEdit';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import type { CoworkSteerResponse } from '../../../shared/cowork/steer';
+import type { RetainedImPlatform } from '../../../shared/dshEngine/hostConstants';
 import type {
   KitReference,
   ResolvedKitCapabilities,
@@ -174,6 +175,7 @@ export interface CoworkRemoteTurnOptions {
 }
 
 export type CoworkStartOptions = {
+  imPlatform?: RetainedImPlatform;
   imSessionTitle?: string;
   imDeliveryInstruction?: string;
   remoteTurn?: CoworkRemoteTurnOptions;
@@ -206,6 +208,7 @@ export type CoworkStartOptions = {
 };
 
 export type CoworkContinueOptions = {
+  imPlatform?: RetainedImPlatform;
   imSessionTitle?: string;
   imDeliveryInstruction?: string;
   remoteTurn?: CoworkRemoteTurnOptions;

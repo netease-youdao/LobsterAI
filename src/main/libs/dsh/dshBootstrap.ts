@@ -1272,6 +1272,10 @@ export class DshBootstrap {
     }
   }
 
+  getMcpServerNames(): Iterable<string> {
+    return this.mcpNamesById.values();
+  }
+
   async getMcpToolStatus(serverId: string): Promise<McpToolStatus> {
     const name = this.mcpNamesById.get(serverId);
     if (!name || !this.hostManager.isReady()) return McpToolStatus.Unavailable;
