@@ -16,6 +16,7 @@ import { PlatformRegistry } from '../../shared/platform';
 import { t } from '../i18n';
 import type { DshHostManager } from '../libs/dsh/dshHostManager';
 import { defaultHttpRequester, type DshHttpRequester } from '../libs/dsh/dshTypertClient';
+import { withImReplyFooter } from './imReplyProgress';
 import { canDeliverImFiles, deliverImReplyFiles } from './outboundFile';
 
 export interface DshChannelInstanceConfig {
@@ -190,6 +191,7 @@ export class DshChannelsBridge {
     text: string;
     replyContext?: Record<string, unknown>;
     workspaceRoot?: string;
+    replyFooter?: string;
     finishText?: (text: string) => Promise<boolean>;
   }): Promise<Record<string, unknown>> {
     const rawPlatform = params.platform.trim().toLowerCase();
@@ -201,7 +203,7 @@ export class DshChannelsBridge {
     if (route && !route.replyToMessageId) {
       throw new Error('Feishu topic delivery needs a message from the target topic');
     }
-    const { workspaceRoot, finishText, ...message } = params;
+    const { workspaceRoot, finishText, replyFooter, ...message } = params;
     const payload = {
       ...message,
       platform: resolvedPlatform,
@@ -223,12 +225,13 @@ export class DshChannelsBridge {
         return receipt;
       }, resolvedPlatform === RetainedImPlatform.Feishu || resolvedPlatform === RetainedImPlatform.DingTalk);
       if (reply.receipt && !reply.text && !params.replyContext?.popoAtUids) {
-        await finishText?.(t('imReplyFilesSent'));
+        await finishText?.(withImReplyFooter(t('imReplyFilesSent'), replyFooter));
         return reply.receipt;
       }
-      if (await finishText?.(reply.text)) return reply.receipt ?? { delivered: true };
+      if (await finishText?.(withImReplyFooter(reply.text, replyFooter))) return reply.receipt ?? { delivered: true };
       payload.text = reply.text;
     }
+    payload.text = withImReplyFooter(payload.text, replyFooter);
     return this.callChannels(DshChannelsAction.Send, payload);
   }
 
