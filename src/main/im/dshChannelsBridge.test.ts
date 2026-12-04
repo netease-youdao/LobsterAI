@@ -64,6 +64,36 @@ describe('dshChannelsBridge', () => {
     expect(res.skippedRetiredPlatforms).toEqual([]);
   });
 
+  test.each([true, false])('keeps the Feishu attachment separate from its footer when card finalization succeeds=%s', async (cardUpdated) => {
+    const requester = vi.fn(async () => ({
+      status: 200, headers: {}, body: JSON.stringify({ ok: true, result: { messageId: 'reply' } }),
+    }));
+    const bridge = new DshChannelsBridge({
+      hostManager: {
+        isReady: () => true,
+        getClient: () => ({ getOrigin: () => 'http://localhost' }) as never,
+        getStatus: () => ({}) as never,
+      },
+      requester,
+    });
+    const finishText = vi.fn().mockResolvedValue(cardUpdated);
+    await bridge.sendProactiveMessage({
+      platform: RetainedImPlatform.Feishu, chatId: 'chat', workspaceRoot: process.cwd(),
+      text: '正文\nMEDIA:./package.json', replyFooter: '耗时 11.0s', finishText,
+    });
+    const expectedText = '正文\n\n耗时 11.0s';
+    expect(finishText).toHaveBeenCalledExactlyOnceWith(expectedText);
+    expect(requester).toHaveBeenCalledTimes(cardUpdated ? 1 : 2);
+    expect(requester).toHaveBeenNthCalledWith(1, expect.any(String), expect.objectContaining({
+      body: expect.stringContaining('"file":{"name":"package.json"'),
+    }));
+    if (!cardUpdated) {
+      expect(requester).toHaveBeenNthCalledWith(2, expect.any(String), expect.objectContaining({
+        body: expect.stringContaining(JSON.stringify(expectedText)),
+      }));
+    }
+  });
+
   test('normalizes legacy channel aliases in sendProactiveMessage and rejects retired platforms', async () => {
     const sentPayloads: Array<{ platform: string; chatId: string }> = [];
     const requester = vi.fn(async (_url, init) => {
