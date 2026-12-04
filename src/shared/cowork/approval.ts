@@ -43,3 +43,4 @@ export interface ApprovalDecisionOutcome {
 
 export interface ApprovalReconcileOptions { canProveNeverDispatched?: boolean }
 export interface DualApprovalConfiguration { enabled: boolean; projectionSupported: boolean }
+export interface RemoteInteractionConfiguration extends DualApprovalConfiguration { questionsEnabled: boolean }

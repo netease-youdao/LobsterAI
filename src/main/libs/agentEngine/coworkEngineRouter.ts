@@ -4,7 +4,7 @@ import { EventEmitter } from 'events';
 
 import type { OpenClawSessionPatch } from '../../../common/openclawSession';
 import { UsageOutcome } from '../../../shared/analytics/usage';
-import type { ApprovalDecisionOptions, ApprovalDecisionOutcome, ApprovalReconcileOptions, ApprovalState, DualApprovalConfiguration } from '../../../shared/cowork/approval';
+import type { ApprovalDecisionOptions, ApprovalDecisionOutcome, ApprovalReconcileOptions, ApprovalState, RemoteInteractionConfiguration } from '../../../shared/cowork/approval';
 import type {
   CoworkBtwAbortResponse,
   CoworkBtwSubmitResponse,
@@ -291,7 +291,7 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
   getPermissionState(id: string): ApprovalState | null { return this.runtime.getPermissionState?.(id) ?? null; }
   getApprovalSubmission(id: string): ApprovalDecisionOutcome | null { return this.runtime.getApprovalSubmission?.(id) ?? null; }
   reconcileApprovalSubmission(id: string, options?: ApprovalReconcileOptions): Promise<ApprovalDecisionOutcome | null> { return this.runtime.reconcileApprovalSubmission?.(id, options) ?? Promise.resolve(null); }
-  configureDualApproval(configuration: DualApprovalConfiguration): void { this.runtime.configureDualApproval?.(configuration); }
+  configureDualApproval(configuration: RemoteInteractionConfiguration): void { this.runtime.configureDualApproval?.(configuration); }
   supportsRemoteTurns(): boolean { return this.runtime.supportsRemoteTurns?.() ?? false; }
   supportsRemoteQuestions(): boolean { return this.runtime.supportsRemoteQuestions?.() ?? false; }
   probeRemoteDecisions(): Promise<boolean> { return this.runtime.probeRemoteDecisions?.() ?? Promise.resolve(false); }

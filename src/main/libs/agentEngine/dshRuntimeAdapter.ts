@@ -23,7 +23,7 @@ import {
   CleanupCapabilityKind,
   DECISION_MODEL_JEV_ITEM_ID,
 } from '../../../shared/contextCleanup/constants';
-import type { ApprovalDecisionOptions, ApprovalReconcileOptions, DualApprovalConfiguration } from '../../../shared/cowork/approval';
+import type { ApprovalDecisionOptions, ApprovalReconcileOptions, RemoteInteractionConfiguration } from '../../../shared/cowork/approval';
 import {
   BrowserAnnotationScreenshotStatus,
   buildBrowserAnnotationPromptSection,
@@ -123,7 +123,7 @@ import type {
 } from '../dsh/dshHostManager';
 import { buildDshMediaTurnInstruction } from '../dsh/dshMediaGenerationTool';
 import { pendingModelBinding } from '../dsh/dshPendingModelBinding';
-import { DshRemoteInteractions } from '../dsh/dshRemoteInteractions';
+import { canRegisterDshInteraction, DshRemoteInteractions } from '../dsh/dshRemoteInteractions';
 import { dshCommittedReplyMetadata, dshToolResultMetadata } from '../dsh/dshRemoteResultMetadata';
 import { applyDshTranscriptPage } from '../dsh/dshRemoteTranscript';
 import { DshRemoteTurnEvidence, DshRemoteTurnStatus } from '../dsh/dshRemoteTurnEvidence';
@@ -1056,7 +1056,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   private capabilityProbe?: Promise<boolean>;
   private capabilityRetry?: ReturnType<typeof setTimeout>;
   private decisions?: DshRemoteInteractions;
-  private dualConfiguration: DualApprovalConfiguration = { enabled: false, projectionSupported: false };
+  private dualConfiguration: RemoteInteractionConfiguration = { enabled: false, projectionSupported: false, questionsEnabled: false };
   private readonly remoteEvidence = new DshRemoteTurnEvidence(
     () => this.store, () => this.hostManager.isReady() || this.hostManager.hasLiveHost?.() ? this.hostManager.getClient() : null,
     (id, nativeId, requestId, events) => {
@@ -2357,7 +2357,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   }
   supportsDualApproval(): boolean { return this.receiptCapable && this.hostManager.isReady(); }
   supportsRemoteQuestions(): boolean { return this.supportsDualApproval(); }
-  configureDualApproval(configuration: DualApprovalConfiguration): void {
+  configureDualApproval(configuration: RemoteInteractionConfiguration): void {
     this.dualConfiguration = configuration;
     this.decisions?.configure(configuration);
   }
@@ -3047,14 +3047,18 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           this.emit('permissionResolved', coworkSessionId, requestId);
         },
       }, kind, turn?.requestId) ?? false;
-      const offer = (owned: boolean) => {
+      const offer = (localReason?: string) => {
         if (evt.signal.aborted || this.pendingInteractions.get(requestId) !== pending) return;
-        try { pending.localOnly = !(owned && register()); }
+        try { pending.localOnly = Boolean(localReason) || !register(); }
         catch {
           // Registration did not return a live dispatcher. Only the original waterfall can resume it.
           pending.localOnly = true;
-          console.warn('[DSH] Could not register remote interaction');
+          localReason = 'registration_error';
+          console.warn('[DSH] Could not register remote interaction', { sessionId: coworkSessionId, requestId });
         }
+        if (pending.localOnly) console.debug('[DSH] Keeping interaction on desktop', {
+          sessionId: coworkSessionId, requestId, kind, hasCallId: Boolean(callId), reason: localReason ?? 'registration_declined',
+        });
         this.emit('permissionRequest', coworkSessionId, permissionRequest);
       };
 
@@ -3067,13 +3071,15 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       };
       evt.signal.addEventListener('abort', onAbort, { once: true });
 
-      if (!this.supportsDualApproval() || !this.dualConfiguration.enabled || !turn?.requestId) { offer(false); return; }
+      if (!canRegisterDshInteraction(this.dualConfiguration, kind)) { offer('capability_disabled'); return; }
+      if (!this.supportsDualApproval() || !turn?.requestId) { offer('runtime_or_turn_unavailable'); return; }
       const child = evt.agentId !== turn.dshSessionId ? this.subagentSessions?.getRemoteBinding?.(evt.agentId) : undefined;
       if (evt.agentId !== turn.dshSessionId && (child?.remoteRequestId !== turn.requestId || child.rootCoworkSessionId !== coworkSessionId)) {
-        offer(false); return;
+        offer('child_binding_mismatch'); return;
       }
       void this.remoteEvidence.ownsInteraction(coworkSessionId, turn.requestId, evt.agentId, kind === 'user-questions' ? 'ask_user_question' : toolName, callId)
-        .then(owned => offer(owned && this.activeTurns.get(coworkSessionId) === turn), () => offer(false));
+        .then(owned => offer(owned && this.activeTurns.get(coworkSessionId) === turn ? undefined : 'unverified_turn'),
+          () => offer('ownership_check_failed'));
     });
   }
 

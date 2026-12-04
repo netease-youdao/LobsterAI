@@ -1276,13 +1276,13 @@ it('advertises verified dual approval support once and preserves projection/reco
   } })));
   await bridge.refreshCapabilities();
   expect(bridge.advertisedCapabilities()).toContain(RemoteCapability.DualApproval);
-  expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: true, projectionSupported: true });
+  expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: true, projectionSupported: true, questionsEnabled: false });
   store.put('controlQueue:10001:personal', []);
   await bridge.refreshCapabilities();
   expect(store.get<any[]>('controlQueue:10001:personal')).toEqual([]);
   enabled = false; await bridge.refreshCapabilities();
   expect(bridge.advertisedCapabilities()).not.toContain(RemoteCapability.DualApproval);
-  expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: false, projectionSupported: true });
+  expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: false, projectionSupported: true, questionsEnabled: false });
   expect(store.get<any[]>('controlQueue:10001:personal')).toHaveLength(1);
   bridge.stop();
 });
@@ -1296,19 +1296,19 @@ it('waits for verified Gateway readiness and discovers it automatically without 
   } })));
   await bridge.refreshCapabilities();
   expect(bridge.advertisedCapabilities()).not.toContain(RemoteCapability.DualApproval);
-  expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: false, projectionSupported: false });
+  expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: false, projectionSupported: false, questionsEnabled: false });
   bridge.writeSettings = vi.fn(async () => {}); bridge.reconcile = vi.fn(async () => {});
   bridge.syncSessions = vi.fn(async () => {}); bridge.claim = vi.fn(async () => {});
   bridge.socket = { close: vi.fn() };
   ready = true; bridge.lastCapabilityCheck = Date.now() - 45001;
   await bridge.tick();
   expect(bridge.advertisedCapabilities()).toContain(RemoteCapability.DualApproval);
-  expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: true, projectionSupported: true });
+  expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: true, projectionSupported: true, questionsEnabled: false });
   // Losing the Host closes new admission while existing approvals retain their projection.
   ready = false; bridge.lastCapabilityCheck = Date.now() - 45001;
   await bridge.tick();
   expect(bridge.advertisedCapabilities()).not.toContain(RemoteCapability.DualApproval);
-  expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: false, projectionSupported: true });
+  expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: false, projectionSupported: true, questionsEnabled: false });
   bridge.stop();
 });
 
@@ -1466,13 +1466,16 @@ describe('independent reply format inside question projection v5', () => {
   });
   it('withdraws question admission after the server switches it off', async () => {
     const f = fixture(); f.bridge.deps.supportsQuestions = () => true;
+    f.bridge.deps.configureDualApproval = vi.fn();
     let admitted = true;
     f.requestApi.mockImplementation(async () => new Response(JSON.stringify({ code: 0, data: {
       enabled: true, protocolVersions: [1], projectionVersions: [1, 2, 3, 4, 5],
       capabilities: [RemoteCapability.SameAccountAccess, ...(admitted ? [RemoteQuestion.Capability] : [])],
     } })));
     await f.bridge.refreshCapabilities(); expect(f.bridge.questionsSupported).toBe(true);
+    expect(f.bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: false, projectionSupported: false, questionsEnabled: true });
     admitted = false; await f.bridge.refreshCapabilities();
+    expect(f.bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: false, projectionSupported: false, questionsEnabled: false });
     expect(f.bridge.questionsSupported).toBe(false); expect(f.bridge.advertisedCapabilities()).not.toContain(RemoteQuestion.Capability);
     f.bridge.stop();
   });

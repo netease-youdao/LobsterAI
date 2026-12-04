@@ -3515,14 +3515,14 @@ describe('DshRuntimeAdapter', () => {
     expect(controlAborted).toBe(true);
   });
 
-  test('transitions remote run status back to running after confirmed DSH questions resolve across multiple prompts', async () => {
+  test.each([false, true])('resumes DSH questions across multiple prompts (restore question capability: %s)', async restoreQuestions => {
     const db = new Database(':memory:');
     db.exec(`CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,title TEXT,created_at INTEGER,updated_at INTEGER,status TEXT);
       CREATE TABLE cowork_messages(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,content TEXT,metadata TEXT,created_at INTEGER,sequence INTEGER);`);
     const remote = new RemoteStore(db);
     const owner = { userId: 'u-1', scopeKey: 'personal' };
     remote.setEnabledOwner(owner);
-    remote.setQuestionProjectionSupported(true);
+    remote.setQuestionProjectionSupported(!restoreQuestions);
     remote.transaction(() => {
       db.exec("INSERT INTO cowork_sessions VALUES('cw-q-resume','Question Resume',1,1,'idle')");
       remote.assignNew('cw-q-resume', owner, 'local_create');
@@ -3599,7 +3599,7 @@ describe('DshRuntimeAdapter', () => {
       remote.updateLocalApprovalBlocker(id, req.requestId, remote.run(id)?.runId ?? null, true);
     });
 
-    adapter.configureDualApproval({ enabled: true, projectionSupported: true });
+    adapter.configureDualApproval({ enabled: restoreQuestions, projectionSupported: restoreQuestions, questionsEnabled: !restoreQuestions });
     adapter.syncHostConnection();
     await vi.waitFor(() => {
       expect(adapter.supportsRemoteQuestions()).toBe(true);
@@ -3639,10 +3639,10 @@ describe('DshRuntimeAdapter', () => {
       request: {
         callId: 'call-q1',
         questions: [{
-          id: 'topic',
-          header: 'Topic',
-          question: 'Pick a topic',
-          options: [{ label: 'Research' }, { label: 'Code' }],
+          id: 'cleanup',
+          question: '选择要清理的项目',
+          multiSelect: true,
+          options: [{ label: '临时文件' }, { label: '浏览器缓存' }, { label: '回收站' }],
         }],
       },
       signal: new AbortController().signal,
@@ -3654,11 +3654,22 @@ describe('DshRuntimeAdapter', () => {
     });
     expect(remote.run('cw-q-resume')?.status).toBe('waiting_local');
 
+    if (restoreQuestions) {
+      expect(remote.snapshot('cw-q-resume').records.some(record => record.eventType === 'question.updated')).toBe(false);
+      expect(adapter.getQuestionState(q1Requests[0])?.status).toBe('pending');
+      adapter.configureDualApproval({ enabled: true, projectionSupported: true, questionsEnabled: true });
+      remote.setQuestionProjectionSupported(true);
+    }
+
     // Answer Q1; once DSH confirms delivery, remote run transitions back to running immediately.
-    const q1Submit = adapter.respondToQuestionConfirmed(q1Requests[0], {
+    const question = remote.snapshot('cw-q-resume').records.find(record => record.eventType === 'question.updated')?.payload.question;
+    expect(question).toMatchObject({ remoteAllowed: true, questions: [{ questionId: 'cleanup', multiSelect: true,
+      options: [{ label: '临时文件' }, { label: '浏览器缓存' }, { label: '回收站' }] }] });
+    const q1Submit = adapter.respondToQuestionConfirmed(question.questionId, {
       behavior: 'allow',
-      updatedInput: { answers: [{ id: 'topic', selected: ['Research'] }] },
-    });
+      updatedInput: { answers: { cleanup: ['临时文件', '浏览器缓存'] } },
+    }, { source: 'mobile', submissionId: 'phone-submit', expectedVersion: question.questionVersion,
+      operationDigest: question.operationDigest, beforeDispatch: async () => {} });
     await vi.waitFor(() => {
       expect(q1Promise).toBeDefined();
     });
@@ -3667,13 +3678,13 @@ describe('DshRuntimeAdapter', () => {
     expect(q1Outcome.kind).toBe('confirmed');
     expect(await q1Promise).toEqual({
       kind: 'result',
-      value: { answers: [{ id: 'topic', selected: ['Research'] }] },
+      value: { answers: [{ id: 'cleanup', selected: ['临时文件', '浏览器缓存'] }] },
     });
     expect(remote.run('cw-q-resume')?.status).toBe('running');
     expect(runningSignals).toHaveLength(2);
 
     // Follow-up streaming and tool execution stay running without emitting redundant running statuses.
-    pushFollow({ type: 'event', event: { type: 'tool/result', seq: 1, data: { callId: 'call-q1', content: 'Research' } } });
+    pushFollow({ type: 'event', event: { type: 'tool/result', seq: 1, data: { callId: 'call-q1', content: '临时文件、浏览器缓存' } } });
     pushFollow({ type: 'assistant-stream', frame: { type: 'start', turn: 1 } });
     pushFollow({ type: 'assistant-stream', frame: { type: 'chunk', turn: 1, chunk: { type: 'text-delta', delta: 'Got it.' } } });
     await vi.waitFor(() => {
