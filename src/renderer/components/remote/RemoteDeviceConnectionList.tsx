@@ -7,7 +7,7 @@ import { type DeviceConnectionsState, remoteDeviceConnectionsService } from '../
 import Modal from '../common/Modal';
 
 const t = (key: string) => i18nService.t(key);
-const ACTION_CLASS = 'rounded-md px-2 py-1.5 text-secondary hover:bg-surface-raised hover:text-primary disabled:cursor-not-allowed disabled:opacity-50';
+const ACTION_CLASS = 'rounded-md px-2 py-1.5 text-secondary hover:bg-surface-raised hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50';
 
 export function RemoteDeviceConnectionSummary({ snapshot }: {
   snapshot: DeviceConnectionsState;
@@ -121,7 +121,7 @@ export function RemoteDeviceConnectionList({ snapshot, sectionRef }: {
         {snapshot.error && <p role="alert" className="mt-3 text-xs leading-5 text-red-600 dark:text-red-400">{t(snapshot.error)}</p>}
         <div className="mt-6 flex justify-end gap-3">
           <button ref={cancelButton} type="button" className="rounded-xl border border-border px-4 py-2 text-sm hover:bg-surface-raised" onClick={close}>{t('cancel')}</button>
-          <button type="button" disabled={busy} className="rounded-xl bg-primary px-4 py-2 text-sm text-white hover:bg-primary-hover disabled:opacity-50" onClick={() => { void remove(); }}>{t(busy ? 'remoteRemovingConnection' : 'remoteRemoveConnection')}</button>
+          <button type="button" disabled={busy} className="rounded-xl bg-action px-4 py-2 text-sm text-action-foreground hover:bg-action-hover disabled:opacity-50" onClick={() => { void remove(); }}>{t(busy ? 'remoteRemovingConnection' : 'remoteRemoveConnection')}</button>
         </div>
       </div>
     </Modal>

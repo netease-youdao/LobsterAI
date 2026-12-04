@@ -175,6 +175,7 @@ export function remoteTaskContentSummary(state: RemoteSettingsState | null): Rem
 export function remoteAttention(state: RemoteSettingsState | null): { key: string; immediate: boolean } | null {
   if (!state?.owner || !state.enabled) return null;
   if (state.initializationFailure) return { key: remoteConnectionFailure(state)!, immediate: true };
+  if (state.errorCode === REMOTE_DEVICE_RETIRED_CODE) return { key: 'remoteRetiredAttention', immediate: true };
   if (state.connectionReason === RemoteConnectionReason.QuotaBlocked || state.errorCode === 47022) return { key: 'remoteQuotaAttention', immediate: true };
   if (state.connectionReason === RemoteConnectionReason.Removed || state.errorCode === 47121) return { key: 'remoteRemovedAttention', immediate: true };
   if (!isRemoteOnline(state)) return { key: 'remoteConnectionAttention', immediate: false };
