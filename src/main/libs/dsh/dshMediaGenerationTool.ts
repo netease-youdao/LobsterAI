@@ -8,6 +8,7 @@ import { SkinToolName, SkinWorkflowKind } from '../../../shared/skin/constants';
 import { t } from '../../i18n';
 import type { MediaGenerationRequest, MediaGenerationResponse } from '../../mcp/mcpRuntime';
 import { MediaGenerationAction, MediaGenerationTool } from '../../mediaGenerationPolicy';
+import { buildCompanionPortraitInstruction } from '../agentEngine/companionPortraitInstruction';
 import { buildSkinPackInstruction } from '../agentEngine/mediaGenerationTurnInstruction';
 import type { CoworkMediaAttachmentRef } from '../agentEngine/types';
 import { compactMediaDetails } from '../mediaMetadataCompaction';
@@ -101,6 +102,7 @@ export function buildDshMediaTurnInstruction(
   refs?: CoworkMediaAttachmentRef[],
   workflowKind?: SkinWorkflowKind,
 ): string {
+  if (workflowKind === SkinWorkflowKind.CompanionPortrait) return buildCompanionPortraitInstruction(selection, refs);
   if (workflowKind === SkinWorkflowKind.SkinPack) return buildSkinPackInstruction(selection, refs);
   if (!selection) return '';
   const image = selection.imageModelId ?? (selection.mode === MediaSelectionMode.Image ? selection.modelId : undefined);

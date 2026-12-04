@@ -4624,7 +4624,7 @@ const Settings: React.FC<SettingsProps> = ({
         return renderAppearanceSettings();
 
       case 'desktopCompanion':
-        return <DesktopCompanionSettings />;
+        return <DesktopCompanionSettings onStartPortrait={onStartAiSkin} />;
 
       case SettingsTabId.Email:
         return <EmailSkillConfig onRegisterDirtyGuard={registerDirtyGuard} />;

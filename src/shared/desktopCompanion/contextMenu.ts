@@ -95,19 +95,24 @@ export function resolveCompanionContextMenuLayout(
     x: opensLeft ? anchor.x - width : anchor.x + anchor.width,
     y: middle + root.height <= area.y + area.height ? middle : middle - root.height,
   }, area);
-  const subFitsLeft = menu.x - subWidth >= area.x;
-  const subFitsRight = menu.x + menu.width + subWidth <= right;
-  const subOpensLeft = opensLeft ? subFitsLeft || !subFitsRight : subFitsLeft && !subFitsRight;
   const cards: Array<[string, CompanionRect]> = [[COMPANION_CONTEXT_MENU_ROOT, menu]];
-  items.forEach((item, index) => {
-    if (!item.submenu?.length) return;
-    cards.push([item.id, clampCompanionBounds({
-      width: subWidth,
-      height: measureCard(item.submenu).height,
-      x: subOpensLeft ? menu.x - subWidth : menu.x + menu.width,
-      y: menu.y + root.tops[index] - CompanionContextMenuSize.Chrome,
-    }, area)]);
-  });
+  function placeChildren(parent: CompanionRect, entries: CompanionContextMenuItem[], preferLeft: boolean): void {
+    const fitsLeft = parent.x - subWidth >= area.x;
+    const fitsRight = parent.x + parent.width + subWidth <= right;
+    const goLeft = preferLeft ? fitsLeft || !fitsRight : fitsLeft && !fitsRight;
+    const { tops } = measureCard(entries);
+    entries.forEach((item, index) => {
+      if (!item.submenu?.length) return;
+      const card = clampCompanionBounds({
+        width: subWidth, height: measureCard(item.submenu).height,
+        x: goLeft ? parent.x - subWidth : parent.x + parent.width,
+        y: parent.y + tops[index] - CompanionContextMenuSize.Chrome,
+      }, area);
+      cards.push([item.id, card]);
+      placeChildren(card, item.submenu, goLeft);
+    });
+  }
+  placeChildren(menu, items, opensLeft);
   const left = Math.min(...cards.map(([, card]) => card.x)) - pad;
   const top = Math.min(...cards.map(([, card]) => card.y)) - pad;
   return {

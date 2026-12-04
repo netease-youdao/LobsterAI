@@ -170,7 +170,7 @@ function isSkinAssetFormat(value: unknown): value is SkinAssetFormat {
 }
 
 function isSkinWorkflowKind(value: unknown): value is SkinWorkflowKind {
-  return Object.values(SkinWorkflowKind).includes(value as SkinWorkflowKind);
+  return value === SkinWorkflowKind.SkinPack;
 }
 
 function isSkinRecordStatus(value: unknown): value is SkinRecordStatus {

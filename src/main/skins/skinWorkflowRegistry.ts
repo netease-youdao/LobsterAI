@@ -1,3 +1,4 @@
+import { CompanionPortrait } from '../../shared/desktopCompanion/portraits';
 import type { InstalledKitRecord } from '../../shared/kit/constants';
 import { MediaPreferenceMode } from '../../shared/media/defaultPolicy';
 import {
@@ -72,6 +73,11 @@ export class SkinWorkflowRegistry {
       ?? (input.mediaSelection?.mode === MediaSelectionMode.Image
         ? input.mediaSelection.modelId
         : undefined);
+    // A manually selected model may have no server default to carry the character's sheet budget.
+    const imageDefault = input.mediaSelection?.imageDefault
+      ?? (workflowKind === SkinWorkflowKind.CompanionPortrait && selectedImageModelId
+        ? { enabled: true as const, modelId: selectedImageModelId, modelName: input.mediaSelection?.modelName ?? selectedImageModelId, params: {} }
+        : undefined);
     return {
       workflowKind,
       mediaSelection: {
@@ -79,8 +85,11 @@ export class SkinWorkflowRegistry {
         mode: MediaSelectionMode.Image,
         videoModelId: undefined,
         videoDefault: undefined,
-        ...(input.mediaSelection?.imageDefault
-          ? { imageDefault: { ...input.mediaSelection.imageDefault, maxOutputsPerTurn: 2 } }
+        ...(imageDefault
+          ? { imageDefault: { ...imageDefault, maxOutputsPerTurn: workflowKind === SkinWorkflowKind.CompanionPortrait ? 3 : 2,
+            ...(workflowKind === SkinWorkflowKind.CompanionPortrait && imageDefault.modelId === CompanionPortrait.NativeAlphaModel && {
+              params: { ...imageDefault.params, background: 'transparent', output_format: 'png' },
+            }) } }
           : {}),
         ...(selectedImageModelId ? { imageModelId: selectedImageModelId } : {}),
         ...(input.mediaSelection?.modelName
@@ -145,6 +154,10 @@ export class SkinWorkflowRegistry {
   private resolveTrustedWorkflowKind(
     kitIds: string[] | undefined,
   ): SkinWorkflowKindValue | undefined {
+    if (kitIds?.includes(CompanionPortrait.KitId)
+      && this.options.getInstalledKits()[CompanionPortrait.KitId]?.workflowKind === SkinWorkflowKind.CompanionPortrait) {
+      return SkinWorkflowKind.CompanionPortrait;
+    }
     if (!kitIds?.includes(SkinPackKitId.BuiltIn)) return undefined;
     const installedKit = this.options.getInstalledKits()[SkinPackKitId.BuiltIn];
     return installedKit?.workflowKind === SkinWorkflowKind.SkinPack

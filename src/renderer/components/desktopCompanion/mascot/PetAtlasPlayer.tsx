@@ -8,6 +8,14 @@ import {
   type PetManifest,
   type RawPetManifest,
 } from '../../../../shared/desktopCompanion/petAtlas';
+import { portraitManifest } from '../../../../shared/desktopCompanion/portraitAnimation';
+import { CompanionPortrait, companionPortraitUrl, isAnimatedCompanionPortrait } from '../../../../shared/desktopCompanion/portraits';
+
+function customManifestId(url: string): string | undefined {
+  const parts = url.split('/');
+  const id = parts[parts.length - 2];
+  return id && isAnimatedCompanionPortrait(id) && url === companionPortraitUrl(id) + '/' + CompanionPortrait.Manifest ? id : undefined;
+}
 
 export interface LoadedPetAtlas {
   manifest: PetManifest;
@@ -69,9 +77,14 @@ function measureStandingBounds(image: HTMLImageElement, manifest: PetManifest): 
 
 async function loadPetAtlas(manifestUrl: string, staticAssetUrl?: string): Promise<LoadedPetAtlas | null> {
   try {
-    const response = await fetch(manifestUrl);
-    if (!response.ok) return null;
-    const raw = (await response.json()) as RawPetManifest;
+    const id = customManifestId(manifestUrl);
+    let raw: RawPetManifest;
+    if (id) raw = portraitManifest(id);
+    else {
+      const response = await fetch(manifestUrl);
+      if (!response.ok) return null;
+      raw = await response.json() as RawPetManifest;
+    }
     const manifest = normalizePetManifest(raw, manifestUrl);
     if (!manifest) return null;
 
@@ -99,26 +112,14 @@ export function usePetAtlas(
   staticAssetUrl?: string | undefined,
 ): LoadedPetAtlas | null {
   const cacheKey = manifestUrl ? `${manifestUrl}\0${staticAssetUrl ?? ''}` : '';
-  const [loaded, setLoaded] = useState<LoadedPetAtlas | null>(() => {
-    if (!cacheKey) return null;
-    const cached = atlasCache.get(cacheKey);
-    return cached?.status === 'ready' ? cached.atlas : null;
-  });
+  const [loaded, setLoaded] = useState<{ key: string; atlas: LoadedPetAtlas | null }>();
 
   useEffect(() => {
     if (!manifestUrl || !cacheKey) {
-      setLoaded(null);
       return;
     }
     const existing = atlasCache.get(cacheKey);
-    if (existing?.status === 'ready') {
-      setLoaded(existing.atlas);
-      return;
-    }
-    if (existing?.status === 'error') {
-      setLoaded(null);
-      return;
-    }
+    if (existing?.status === 'ready' || existing?.status === 'error') return;
 
     let cancelled = false;
     const promise = existing?.status === 'loading' ? existing.promise : loadPetAtlas(manifestUrl, staticAssetUrl);
@@ -127,13 +128,16 @@ export function usePetAtlas(
     void promise.then(result => {
       if (result) atlasCache.set(cacheKey, { status: 'ready', atlas: result });
       else atlasCache.set(cacheKey, { status: 'error' });
-      if (!cancelled) setLoaded(result);
+      const completed = [...atlasCache.keys()].filter(key => customManifestId(key.split('\0')[0]) && atlasCache.get(key)?.status !== 'loading');
+      while (completed.length > 4) atlasCache.delete(completed.shift()!);
+      if (!cancelled) setLoaded({ key: cacheKey, atlas: result });
     });
 
     return () => { cancelled = true; };
   }, [cacheKey, manifestUrl, staticAssetUrl]);
 
-  return loaded;
+  const current = atlasCache.get(cacheKey);
+  return current?.status === 'ready' ? current.atlas : loaded?.key === cacheKey ? loaded.atlas : null;
 }
 
 interface PetAtlasPlayerProps {

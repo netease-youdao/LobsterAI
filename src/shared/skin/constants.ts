@@ -1,5 +1,6 @@
 export const SkinWorkflowKind = {
   SkinPack: 'skin_pack',
+  CompanionPortrait: 'companion_portrait',
 } as const;
 
 export type SkinWorkflowKind = typeof SkinWorkflowKind[keyof typeof SkinWorkflowKind];
@@ -107,6 +108,7 @@ export type SkinToolName = typeof SkinToolName[keyof typeof SkinToolName];
 
 export const SkinToolAction = {
   CreateDraft: 'create_draft',
+  SaveCompanionPortrait: 'save_companion_portrait',
   RegisterAsset: 'register_asset',
   Status: 'status',
   Apply: 'apply',

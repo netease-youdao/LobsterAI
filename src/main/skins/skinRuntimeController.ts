@@ -1,8 +1,8 @@
 import type { InstalledKitRecord } from '../../shared/kit/constants';
-import { SkinToolName, SkinWorkflowKind } from '../../shared/skin/constants';
+import { SkinToolName } from '../../shared/skin/constants';
 import type { MediaSelectionState } from '../mediaGenerationPolicy';
 import type { MediaAttachmentRefMain } from '../mediaGenerationReferences';
-import { SkinMediaBridge } from './skinMediaBridge';
+import { SkinMediaBridge, type SkinMediaBridgeOptions } from './skinMediaBridge';
 import { SkinStore } from './skinStore';
 import type { SkinToolRequest, SkinToolResult } from './skinToolHandler';
 import {
@@ -18,6 +18,7 @@ export interface SkinRuntimeControllerOptions {
   resolveSessionId: (sessionKey: string) => string | null;
   resolveMediaSelection: (sessionId: string | null) => MediaSelectionState | undefined;
   resolveMediaReferences?: (sessionId: string | null) => MediaAttachmentRefMain[] | undefined;
+  saveCompanionPortrait?: SkinMediaBridgeOptions['saveCompanionPortrait'];
   onChanged?: () => void;
 }
 
@@ -38,6 +39,7 @@ export class SkinRuntimeController {
       resolveSessionId: options.resolveSessionId,
       resolveMediaSelection: options.resolveMediaSelection,
       resolveMediaReferences: options.resolveMediaReferences,
+      saveCompanionPortrait: options.saveCompanionPortrait,
       onChanged: options.onChanged,
     });
   }
@@ -47,7 +49,7 @@ export class SkinRuntimeController {
   }
 
   isSkinWorkflow(sessionId: string | null): boolean {
-    return this.workflowRegistry.resolve(sessionId)?.state.workflowKind === SkinWorkflowKind.SkinPack;
+    return !!this.workflowRegistry.resolve(sessionId);
   }
 
   handlesTool(tool: string): boolean {

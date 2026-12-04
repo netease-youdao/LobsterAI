@@ -1,3 +1,4 @@
+import { CompanionPortrait } from '../../shared/desktopCompanion/portraits';
 import type { InstalledKitRecord } from '../../shared/kit/constants';
 import { KitStoreKey } from '../../shared/kit/constants';
 import {
@@ -5,6 +6,7 @@ import {
   SkinPackKitId,
   SkinPackSkillId,
 } from '../../shared/skin/kit';
+import { companionPortraitKit, installedCompanionPortraitKit } from '../desktopCompanion/companionPortraitKit';
 import {
   buildInstalledSkinPackKitRecord,
   buildSkinPackMarketplaceKit,
@@ -80,6 +82,7 @@ function appendToStoreResponse(
   const kits = Array.isArray(value.kits) ? value.kits : [];
   const builtInKits = [
     buildSkinPackMarketplaceKit(),
+    companionPortraitKit,
     ...additionalBuiltInKits,
   ];
   const builtInKitIds = new Set(builtInKits.map(kit => kit.id));
@@ -141,6 +144,13 @@ export function createSkinPackKitLifecycle(
   const installIfHandled = async (
     request: SkinPackKitInstallRequest,
   ): Promise<{ success: true; skillIds: string[] } | undefined> => {
+    if (request.kitId === CompanionPortrait.KitId) {
+      if (request.bundleUrl !== CompanionPortrait.Bundle) throw new Error('Invalid companion portrait kit bundle');
+      const store = deps.getStore();
+      const kits = store.get<InstalledKitsMap>(KitStoreKey.Installed) ?? {};
+      if (!kits[request.kitId]) store.set(KitStoreKey.Installed, { ...kits, [request.kitId]: installedCompanionPortraitKit() });
+      return { success: true, skillIds: [] };
+    }
     if (request.kitId !== SkinPackKitId.BuiltIn) {
       return undefined;
     }

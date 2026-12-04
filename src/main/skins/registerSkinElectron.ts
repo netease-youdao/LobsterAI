@@ -1,5 +1,6 @@
 import { BrowserWindow, ipcMain, protocol } from 'electron';
 
+import { CompanionPortrait } from '../../shared/desktopCompanion/portraits';
 import {
   type SkinBackdropVisibility,
   SkinIpc,
@@ -35,11 +36,13 @@ export const notifySkinChanged = (): void => {
   });
 };
 
-export function registerSkinElectronIntegration(store: SkinStore): void {
-  protocol.handle(SkinProtocol.Scheme, createSkinProtocolHandler({
+export function registerSkinElectronIntegration(store: SkinStore, portraitImage: (request: Request) => Response): void {
+  const skinImage = createSkinProtocolHandler({
     rootDir: store.rootDir,
     resolveAsset: (skinId, slot) => store.resolveProtocolAsset(skinId, slot),
-  }));
+  });
+  protocol.handle(SkinProtocol.Scheme, request => new URL(request.url).hostname === CompanionPortrait.Host
+    ? portraitImage(request) : skinImage(request));
 
   ipcMain.handle(SkinIpc.GetActive, async (): Promise<SkinGetActiveResponse> => {
     try {

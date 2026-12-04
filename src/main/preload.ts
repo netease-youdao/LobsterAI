@@ -280,6 +280,13 @@ ipcRenderer.on(WindowIpcChannel.ApplyZoom, (_event, zoomFactor: unknown) => {
 contextBridge.exposeInMainWorld('electron', {
   messageSpeech: createMessageSpeechBridge(),
   desktopCompanion: {
+    listPortraits: () => ipcRenderer.invoke(DesktopCompanionIpc.ListPortraits),
+    deletePortrait: id => ipcRenderer.invoke(DesktopCompanionIpc.DeletePortrait, id),
+    onPortraitsChanged: callback => {
+      const listener = () => callback();
+      ipcRenderer.on(DesktopCompanionIpc.PortraitsChanged, listener);
+      return () => ipcRenderer.removeListener(DesktopCompanionIpc.PortraitsChanged, listener);
+    },
     reportAnalytics: event => ipcRenderer.invoke(DesktopCompanionIpc.ReportAnalytics, event),
     startLogin: request => ipcRenderer.invoke(DesktopCompanionIpc.LoginStart, request),
     ...createLanguageToolsBridge(),

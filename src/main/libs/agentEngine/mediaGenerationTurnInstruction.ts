@@ -9,6 +9,7 @@ import {
   SkinWorkflowKind,
   type SkinWorkflowKind as SkinWorkflowKindValue,
 } from '../../../shared/skin/constants';
+import { buildCompanionPortraitInstruction } from './companionPortraitInstruction';
 import type { CoworkMediaAttachmentRef, CoworkMediaSelection } from './types';
 
 export const buildSkinPackInstruction = (selection?: CoworkMediaSelection, refs?: CoworkMediaAttachmentRef[]): string => {
@@ -119,6 +120,7 @@ export const buildMediaGenerationTurnInstruction = (
   hasMediaSkillActive?: boolean,
   workflowKind?: SkinWorkflowKindValue,
 ): string => {
+  if (workflowKind === SkinWorkflowKind.CompanionPortrait) return buildCompanionPortraitInstruction(selection);
   if (workflowKind === SkinWorkflowKind.SkinPack) {
     return buildSkinPackInstruction(selection);
   }

@@ -27,6 +27,7 @@ export interface SkinMediaBridgeOptions {
   resolveSessionId: (sessionKey: string) => string | null;
   resolveMediaSelection: (sessionId: string | null) => MediaSelectionState | undefined;
   resolveMediaReferences?: (sessionId: string | null) => MediaAttachmentRefMain[] | undefined;
+  saveCompanionPortrait?: (sessionId: string, args: Record<string, unknown>, isCurrent: () => boolean) => Promise<{ id: string; applied: boolean }>;
   onChanged?: () => void;
 }
 
@@ -102,6 +103,20 @@ export class SkinMediaBridge {
   async handleToolRequest(request: SkinToolRequest): Promise<SkinToolResult> {
     const sessionId = this.options.resolveSessionId(request.context.sessionKey);
     const resolved = this.options.workflowRegistry.resolve(sessionId);
+    if (sessionId && resolved?.state.workflowKind === SkinWorkflowKind.CompanionPortrait) {
+      if (request.args.action !== SkinToolAction.SaveCompanionPortrait || !this.options.saveCompanionPortrait) {
+        return workflowError('This workflow can only save its generated desktop companion portrait.', 'workflow_not_allowed');
+      }
+      try {
+        const result = await this.options.saveCompanionPortrait(resolved.ownerSessionId, request.args,
+          () => this.options.workflowRegistry.resolve(sessionId)?.state === resolved.state);
+        this.options.workflowRegistry.finishWorkflow(sessionId);
+        return { content: [{ type: 'text', text: result.applied ? 'Desktop companion saved and applied.' : 'Desktop companion saved. Preview it in Settings > Desktop Companion.' }],
+          details: { portraitId: result.id, applied: result.applied } };
+      } catch (error) {
+        return workflowError(error instanceof Error ? error.message : 'Cannot save the desktop companion portrait', 'portrait_save_failed');
+      }
+    }
     if (!sessionId || resolved?.state.workflowKind !== SkinWorkflowKind.SkinPack) {
       return workflowError(
         'Skin management is available only inside the AI Skin Designer workflow.',

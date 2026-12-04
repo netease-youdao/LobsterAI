@@ -28,10 +28,12 @@ interface ContextMenuHost {
 }
 
 function nativeTemplate(entries: CompanionMenuEntry[]): MenuItemConstructorOptions[] {
+  // Electron selects the first radio when a group has no current choice (e.g. a custom character is active).
+  const choiceType = entries.some(entry => 'checked' in entry && entry.checked) ? 'radio' : 'checkbox';
   return entries.map((entry): MenuItemConstructorOptions => {
     if ('type' in entry) return { type: 'separator' };
     if ('submenu' in entry) return { label: entry.label, submenu: nativeTemplate(entry.submenu) };
-    return { label: entry.label, click: entry.click, ...(entry.checked === undefined ? {} : { type: 'radio', checked: entry.checked }) };
+    return { label: entry.label, click: entry.click, ...(entry.checked === undefined ? {} : { type: choiceType, checked: entry.checked }) };
   });
 }
 

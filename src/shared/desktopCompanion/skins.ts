@@ -1,4 +1,5 @@
 import { DEFAULT_COMPANION_SKIN, DesktopCompanionSize } from './constants';
+import { CompanionPortrait, companionPortraitUrl, isAnimatedCompanionPortrait, isCompanionPortraitId } from './portraits';
 
 export const CompanionSkinKind = {
   /** The app icon's lobster on a disc; task status appears in a small badge. */
@@ -31,11 +32,17 @@ export const COMPANION_SKINS: readonly CompanionSkin[] = [
   { id: 'qingqingpiao', nameKey: 'desktopCompanionSkinQingqingpiao', kind: CompanionSkinKind.Image, asset: './desktop-companion/skins/qingqingpiao.webp', petManifest: './desktop-companion/pets/qingqingpiao/pet.json', accent: '#8C7CF0' },
 ];
 
-export function normalizeCompanionSkin(value: unknown): string {
+export function normalizeCompanionSkin(value: unknown, hasPortrait?: (id: string) => boolean): string {
+  if (isCompanionPortraitId(value) && hasPortrait?.(value)) return value;
   return typeof value === 'string' && COMPANION_SKINS.some(skin => skin.id === value) ? value : DEFAULT_COMPANION_SKIN;
 }
 
 export function getCompanionSkin(id: string): CompanionSkin {
+  if (isCompanionPortraitId(id)) {
+    const asset = companionPortraitUrl(id);
+    return { id, nameKey: 'desktopCompanionPortraits', kind: CompanionSkinKind.Image, asset, accent: '#F2482A',
+      ...(isAnimatedCompanionPortrait(id) && { petManifest: asset + '/' + CompanionPortrait.Manifest }) };
+  }
   return COMPANION_SKINS.find(skin => skin.id === id) ?? COMPANION_SKINS[0];
 }
 

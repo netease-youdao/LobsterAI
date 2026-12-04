@@ -9,6 +9,7 @@ import {
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch } from 'react-redux';
 
+import { CompanionPortrait } from '../../../shared/desktopCompanion/portraits';
 import { i18nService } from '../../services/i18n';
 import { kitService } from '../../services/kit';
 import { compareVersions, resolveLocalizedText } from '../../services/skill';
@@ -190,7 +191,7 @@ const KitsManager: React.FC<KitsManagerProps> = ({ onTryAsking, onUseKit }) => {
         kitService.getInstalledKits(),
       ]);
       if (requestId !== loadRequestId.current) return;
-      setKits(catalog.kits);
+      setKits(catalog.kits.filter(kit => kit.id !== CompanionPortrait.KitId));
       setHasCatalogError(Boolean(catalog.error));
       setInstalledKits(installed);
       dispatch(setMarketplaceKits(catalog.kits));

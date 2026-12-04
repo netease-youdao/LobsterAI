@@ -33,6 +33,18 @@ function onScreen(layout: ReturnType<typeof resolveCompanionContextMenuLayout>, 
 }
 
 describe('companion context menu layout', () => {
+  test('positions a second submenu beside its parent and bounds a long character library', () => {
+    const custom = Array.from({ length: 120 }, (_, i) => ({ id: 'portrait-' + i, label: String(i), checked: false }));
+    const menu = [{ id: 'skins', label: 'Skins', submenu: [...skins, { id: 'custom', label: 'Mine', submenu: custom }] }];
+    for (const x of [0, workArea.width - 84]) {
+      const layout = resolveCompanionContextMenuLayout({ x, y: 650, width: 84, height: 84 }, menu, workArea);
+      const sign = x === 0 ? 1 : -1;
+      expect(layout.cards.custom.x - layout.cards.skins.x).toBe(sign * Size.SubmenuWidth);
+      expect(layout.bounds.height).toBeLessThanOrEqual(workArea.height);
+      expect(layout.cards.custom.y + layout.bounds.y).toBe(workArea.y + pad);
+    }
+  });
+
   test('beside an orb in the lower right it rises from the orb\'s middle on its left, and the submenu keeps going left', () => {
     const orb = { x: 1356, y: 790, width: 84, height: 84 };
     const layout = resolveCompanionContextMenuLayout(orb, items, workArea);

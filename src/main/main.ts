@@ -359,6 +359,7 @@ import {
 import { registerAttachmentHandlers } from './ipcHandlers/attachments';
 import { registerAuthGateHandlers } from './ipcHandlers/authGate';
 import { registerBrowserCredentialHandlers } from './ipcHandlers/browserCredentials/handlers';
+import { CompanionPortraitIntegration } from './ipcHandlers/companionPortraits';
 import { registerContextCleanupHandlers } from './ipcHandlers/contextCleanup';
 import { registerCoworkHistoryRecoveryHandler } from './ipcHandlers/cowork/historyRecovery';
 import { registerCoworkMemoryHandlers } from './ipcHandlers/cowork/memory';
@@ -4659,6 +4660,11 @@ const resolveMediaTurnAccountScopeForSession = (
   return null;
 };
 
+let companionPortraits: CompanionPortraitIntegration | undefined;
+const getCompanionPortraits = () => companionPortraits ??= new CompanionPortraitIntegration(
+  getStore().getDatabase(), () => mainWindow, () => desktopCompanionManager, persistedGeneratedImageAssetsByUrl,
+);
+
 const getSkinRuntimeController = (): SkinRuntimeController => {
   if (!skinRuntimeController) {
     skinRuntimeController = new SkinRuntimeController({
@@ -4676,6 +4682,7 @@ const getSkinRuntimeController = (): SkinRuntimeController => {
       resolveMediaReferences: sessionId => (
         sessionId ? mediaReferencesBySession.get(sessionId) : undefined
       ),
+      saveCompanionPortrait: (id, args, isCurrent) => getCompanionPortraits().save(id, args, isCurrent),
       onChanged: notifySkinChanged,
     });
   }
@@ -16562,7 +16569,7 @@ if (!gotTheLock) {
         .then(removed => { if (removed > 0) console.log(`[LocalImageThumbnails] removed ${removed} expired thumbnails.`); })
         .catch(error => console.warn('[LocalImageThumbnails] pruning failed:', error));
     }, 60_000);
-    registerSkinElectronIntegration(getSkinRuntimeController().store);
+    registerSkinElectronIntegration(getSkinRuntimeController().store, request => getCompanionPortraits().library.imageResponse(request));
 
     profiler.mark('legacyOpenClawMigrationV2');
     runPreBootLegacyOpenClawMigration({
@@ -16574,6 +16581,7 @@ if (!gotTheLock) {
     profiler.mark('initStore');
     console.log('[Main] initApp: starting initStore()');
     store = await initStore();
+    getCompanionPortraits().registerHandlers();
     refreshEndpointsTestMode(store);
     profiler.measure('initStore');
     console.log('[Main] initApp: store initialized');
@@ -17051,6 +17059,8 @@ if (!gotTheLock) {
     createWindow();
     profiler.measure('createWindow');
     desktopCompanionManager = new DesktopCompanionManager({
+      hasPortrait: id => getCompanionPortraits().library.has(id),
+      listPortraits: () => getCompanionPortraits().library.list(),
       enginePhase: getDshBootstrap().getEngineStatus().phase,
       authGateBlocked: isAuthGateBlocked(),
       reportAnalytics: event => getMainLogReporter().report(event),

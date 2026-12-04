@@ -82,6 +82,7 @@ import {
 } from '../../shared/desktopCompanion/geometry';
 import { isSpeechActive, LanguageTool } from '../../shared/desktopCompanion/languageTools';
 import { canOpenCompanionLauncher, CompanionLauncherAction } from '../../shared/desktopCompanion/launcher';
+import type { CompanionPortraitSummary } from '../../shared/desktopCompanion/portraits';
 import type { CompanionTaskInfo } from '../../shared/desktopCompanion/results';
 import { normalizeSelectionTaskContext } from '../../shared/desktopCompanion/selectionTaskContext';
 import { normalizeCompanionToolbarOrder } from '../../shared/desktopCompanion/selectionToolbar';
@@ -149,6 +150,8 @@ interface DesktopCompanionOptions {
   rendererDirectory: string;
   devServerUrl?: string;
   getMainWindow(): BrowserWindow | null;
+  hasPortrait?(id: string): boolean;
+  listPortraits?(): CompanionPortraitSummary[];
   getTaskInfo(sessionId: string): CompanionTaskInfo | null;
   openMain(sessionId?: string | null): void;
   openSettings?(): void;
@@ -160,12 +163,12 @@ interface DesktopCompanionOptions {
   services?: DesktopCompanionServices;
 }
 
-export function normalizeCompanionPreferences(value: unknown): DesktopCompanionPreferences {
+export function normalizeCompanionPreferences(value: unknown, hasPortrait?: (id: string) => boolean): DesktopCompanionPreferences {
   const stored = (value && typeof value === 'object' ? value : {}) as Partial<DesktopCompanionPreferences>;
   return {
     enabled: typeof stored.enabled === 'boolean' ? stored.enabled : DEFAULT_DESKTOP_COMPANION_PREFERENCES.enabled,
     shortcut: typeof stored.shortcut === 'string' ? stored.shortcut : DEFAULT_DESKTOP_COMPANION_PREFERENCES.shortcut,
-    skin: normalizeCompanionSkin(stored.skin),
+    skin: normalizeCompanionSkin(stored.skin, hasPortrait),
     selectionToolbar: stored.selectionToolbar !== false,
     contextHints: stored.contextHints !== false,
     selectionToolbarOrder: normalizeCompanionToolbarOrder(stored.selectionToolbarOrder),
@@ -282,7 +285,7 @@ export class DesktopCompanionManager {
     this.analytics = new CompanionAnalytics(options.reportAnalytics, options.getAnalyticsOwner);
     this.login = new CompanionLoginTracker(this.analytics);
     const { store } = options;
-    this.preferences = normalizeCompanionPreferences(store.get(DesktopCompanionStoreKey.Preferences));
+    this.preferences = normalizeCompanionPreferences(store.get(DesktopCompanionStoreKey.Preferences), options.hasPortrait);
     this.draft = normalizeCompanionDraft(store.get(DesktopCompanionStoreKey.Draft));
     const sessionId = store.get(DesktopCompanionStoreKey.Session);
     this.sessionId = typeof sessionId === 'string' ? sessionId : null;
@@ -482,7 +485,7 @@ export class DesktopCompanionManager {
     const next = { ...this.preferences };
     if (typeof patch?.enabled === 'boolean') next.enabled = patch.enabled;
     if (typeof patch?.shortcut === 'string') next.shortcut = patch.shortcut.trim().slice(0, 100);
-    if (typeof patch?.skin === 'string') next.skin = normalizeCompanionSkin(patch.skin);
+    if (typeof patch?.skin === 'string') next.skin = normalizeCompanionSkin(patch.skin, this.options.hasPortrait);
     if (typeof patch?.selectionToolbar === 'boolean') next.selectionToolbar = patch.selectionToolbar;
     if (typeof patch?.contextHints === 'boolean') next.contextHints = patch.contextHints;
     if (Array.isArray(patch?.selectionToolbarOrder)) {
@@ -1432,16 +1435,27 @@ export class DesktopCompanionManager {
   private showContextMenu(): void {
     this.launcher.suppress();
     this.analytics.report({ action: AnalyticsAction.Action, source: AnalyticsSource.Orb, interactionType: Interaction.ContextMenu });
+    const portraits = this.options.listPortraits?.() ?? [];
+    const customEntries: CompanionMenuEntry[] = portraits.map(({ id, name }) => ({
+      label: name, checked: this.preferences.skin === id,
+      click: () => this.setPreferences({ skin: id }, AnalyticsSource.ContextMenu),
+    }));
+    if (customEntries.length === 0 && this.options.openSettings) {
+      customEntries.push({ label: t('desktopCompanionPortraitOpenSettings'), click: () => this.options.openSettings?.() });
+    }
     const entries: CompanionMenuEntry[] = [
       ...(isSpeechActive(this.languageTools.speechStatus)
         ? [{ label: t('desktopToolsPlayback'), click: () => this.languageTools.open({ tool: LanguageTool.Tts }) }, { type: 'separator' as const }]
         : []),
       {
         label: t('desktopCompanionChangeSkin'),
-        submenu: COMPANION_SKINS.map(skin => ({
-          label: t(skin.nameKey), checked: this.preferences.skin === skin.id,
-          click: () => this.setPreferences({ skin: skin.id }, AnalyticsSource.ContextMenu),
-        })),
+        submenu: [
+          ...COMPANION_SKINS.map(skin => ({
+            label: t(skin.nameKey), checked: this.preferences.skin === skin.id,
+            click: () => this.setPreferences({ skin: skin.id }, AnalyticsSource.ContextMenu),
+          })),
+          ...(customEntries.length ? [{ type: 'separator' as const }, { label: t('desktopCompanionMyPortraits'), submenu: customEntries }] : []),
+        ],
       },
       this.snooze
         ? { label: t('desktopCompanionWake'), click: () => this.wake() }

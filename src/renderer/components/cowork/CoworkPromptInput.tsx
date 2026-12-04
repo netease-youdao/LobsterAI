@@ -53,6 +53,7 @@ import {
   type CoworkPendingSteer,
   CoworkSteerStatus,
 } from '../../../shared/cowork/steer';
+import { CompanionPortrait } from '../../../shared/desktopCompanion/portraits';
 import { DEFAULT_DSH_AGENT_PRESET_ID } from '../../../shared/dshEngine/hostConstants';
 import { hasImageEditModel } from '../../../shared/imageEditing/availability';
 import { MediaPreferenceMode } from '../../../shared/media/defaultPolicy';
@@ -1475,7 +1476,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       attachments: sourceAttachments,
       selectedTextSnippets: sourceSelectedTextSnippets,
       modelSupportsImage,
-      useAttachedImagesAsReferences: activeKitIds.includes(SkinPackKitId.BuiltIn),
+      useAttachedImagesAsReferences: activeKitIds.includes(SkinPackKitId.BuiltIn) || activeKitIds.includes(CompanionPortrait.KitId),
       readFileAsDataUrl: path => window.electron.dialog.readFileAsDataUrl(path),
       fileLabel: i18nService.t('inputFileLabel'),
       folderLabel: i18nService.t('inputFolderLabel'),

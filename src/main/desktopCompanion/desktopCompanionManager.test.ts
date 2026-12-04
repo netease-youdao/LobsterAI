@@ -172,7 +172,8 @@ let requestScreenAccess: ReturnType<typeof vi.fn>;
 let contextInspector: CompanionContextInspector | undefined;
 
 function create(languageClient?: CompanionLanguageClient, enginePhase: OpenClawEnginePhase = OpenClawEnginePhase.Running,
-  loadSelectionHook: () => SelectionHookModule | null = () => null, authGateBlocked = false) {
+  loadSelectionHook: () => SelectionHookModule | null = () => null, authGateBlocked = false,
+  portraits: Array<{ id: string; name: string }> = []) {
   reportAnalytics = vi.fn();
   guideOpenSettings = vi.fn(() => Promise.resolve());
   requestScreenAccess = vi.fn();
@@ -195,6 +196,8 @@ function create(languageClient?: CompanionLanguageClient, enginePhase: OpenClawE
       get: <T>(key: string) => values.get(key) as T | undefined,
       set: (key, value) => { values.set(key, value); },
     },
+    listPortraits: () => portraits,
+    hasPortrait: id => portraits.some(p => p.id === id),
     preloadPath: '/preload.js',
     rendererDirectory: '/dist',
     getMainWindow: () => main,
@@ -1162,7 +1165,7 @@ describe('desktop companion lifecycle', () => {
     expect(manager.getState().preferences).toMatchObject({ skin: DEFAULT_COMPANION_SKIN, contextHints: false });
     expect(orb().bounds).toMatchObject(DesktopCompanionSize.BrandOrb);
     const skins = menu().find(item => item.label === 'desktopCompanionChangeSkin')!.submenu as MenuItemConstructorOptions[];
-    expect(skins.map(item => item.label)).toEqual([
+    expect(skins.filter(item => item.checked !== undefined).map(item => item.label)).toEqual([
       'desktopCompanionSkinLobster', 'desktopCompanionSkinRuanruanxia', 'desktopCompanionSkinXingxingxing',
       'desktopCompanionSkinShaee', 'desktopCompanionSkinZhangduoduo', 'desktopCompanionSkinJingyiming',
       'desktopCompanionSkinLiuliuyu', 'desktopCompanionSkinDanpapa', 'desktopCompanionSkinQingqingpiao',
@@ -2782,8 +2785,10 @@ describe('orb menu on macOS', () => {
       'desktopCompanionChangeSkin', 'desktopCompanionSnoozeToday', 'desktopCompanionSettings',
     ]);
     expect(state.items.filter(item => item.divided).map(item => item.label)).toEqual(['desktopCompanionSettings']);
-    expect(state.items[0].submenu!.map(item => item.checked)).toEqual([true, false, false, false, false, false, false, false, false]);
-    expect(state.cards).toEqual({ root: expect.any(Object), [state.items[0].id]: expect.any(Object) });
+    expect(state.items[0].submenu!.filter(item => item.checked !== undefined).map(item => item.checked)).toEqual([true, false, false, false, false, false, false, false, false]);
+    const category = state.items[0].submenu!.at(-1)!;
+    expect(category.submenu?.[0].label).toBe('desktopCompanionPortraitOpenSettings');
+    expect(state.cards).toEqual({ root: expect.any(Object), [state.items[0].id]: expect.any(Object), [category.id]: expect.any(Object) });
     // Beside the orb in the lower right, rising from its middle, wherever the pointer is.
     const menuHeight = CompanionContextMenuSize.Chrome * 2 + CompanionContextMenuSize.Item * 3 + CompanionContextMenuSize.Divider;
     expect(window.bounds.x + state.cards.root.x + CompanionContextMenuSize.Width).toBe(orb().bounds.x);
@@ -2817,6 +2822,22 @@ describe('orb menu on macOS', () => {
     expect(orb().bounds).toMatchObject(DesktopCompanionSize.Orb);
     second.run(second.state.items[1].id);
     expect(manager.getState().snooze).toBeNull();
+  });
+
+  test('selects saved characters from a nested category and refreshes its contents on each opening', () => {
+    const first = { id: 'portrait-' + 'a'.repeat(64), name: 'Whale' };
+    const second = { id: 'portrait-animated-' + 'b'.repeat(64), name: 'Crab' };
+    const portraits = [first, second];
+    create(undefined, undefined, undefined, false, portraits);
+    const opened = openMenu();
+    const category = opened.state.items[0].submenu!.at(-1)!;
+    expect(category.label).toBe('desktopCompanionMyPortraits');
+    expect(category.submenu?.map(item => item.label)).toEqual(['Whale', 'Crab']);
+    opened.run(category.submenu![1].id);
+    expect(manager.getState().preferences.skin).toBe(second.id);
+    portraits.shift();
+    const remaining = openMenu().state.items[0].submenu!.at(-1)!.submenu!;
+    expect(remaining).toMatchObject([{ label: 'Crab', checked: true }]);
   });
 
   test('only the menu window can run or dismiss its items', () => {

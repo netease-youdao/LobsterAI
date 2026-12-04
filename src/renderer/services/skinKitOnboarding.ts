@@ -18,12 +18,13 @@ export interface PreparedSkinKitOnboarding {
 
 export async function prepareSkinKitOnboarding(
   service: SkinKitOnboardingService = kitService,
+  kitId: string = SkinPackKitId.BuiltIn,
 ): Promise<PreparedSkinKitOnboarding> {
   const [marketplaceKits, currentInstalledKits] = await Promise.all([
     service.fetchMarketplaceKits(),
     service.getInstalledKits(),
   ]);
-  const skinKit = marketplaceKits.find(kit => kit.id === SkinPackKitId.BuiltIn);
+  const skinKit = marketplaceKits.find(kit => kit.id === kitId);
   if (!skinKit) {
     throw new Error('AI Skin Designer kit is unavailable');
   }
