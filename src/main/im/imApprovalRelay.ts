@@ -81,6 +81,7 @@ const DENY_REPLIES = new Set([
 ]);
 
 export interface ActiveImApprovalRoute {
+  canAccess?: () => boolean;
   sessionId: string;
   queueKey: string;
   platform: string;
@@ -304,6 +305,8 @@ export class ImApprovalRelay {
       return { handled: false };
     }
 
+    if (pending.route.canAccess?.() === false) return { handled: true };
+
     // In group chats, only the user who triggered the active turn may approve/deny it.
     if (
       pending.route.chatType === 'group'
@@ -325,7 +328,7 @@ export class ImApprovalRelay {
       event.onReplyContextUpdated?.(event.replyContext);
     }
 
-    const decision = parseImApprovalReply(event.text);
+    let decision = parseImApprovalReply(event.text);
     if (!decision) {
       await this.sendReplySafe(
         pending.route,
@@ -349,6 +352,7 @@ export class ImApprovalRelay {
         : t('imApprovalDeniedAck');
     await this.sendReplySafe(pending.route, ackText);
 
+    if (pending.route.canAccess?.() === false) decision = ImApprovalDecision.Deny;
     const permissionResult = this.buildPermissionResult(pending.request, decision);
     try {
       await this.deps.runtime.respondToPermission(pending.requestId, permissionResult);
@@ -396,7 +400,7 @@ export class ImApprovalRelay {
       return;
     }
     const route = this.activeRoutesBySession.get(sessionId);
-    if (!route) {
+    if (!route || route.canAccess?.() === false) {
       return;
     }
 
@@ -480,6 +484,7 @@ export class ImApprovalRelay {
   }
 
   private async sendReplySafe(route: ActiveImApprovalRoute, text: string): Promise<void> {
+    if (route.canAccess?.() === false) return;
     try {
       await this.deps.sendReply({
         platform: route.platform,

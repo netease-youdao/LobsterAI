@@ -1,7 +1,10 @@
+import { EventEmitter } from 'node:events';
+
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { AgentId, AgentOwnerKind } from '../shared/agent/constants';
+import { RetainedImPlatform } from '../shared/dshEngine/hostConstants';
 import {
   OWNERSHIP_BATCH_SOURCE,
   OwnershipBatchScope,
@@ -12,14 +15,21 @@ import {
 import type { OwnershipBatchProgressEvent } from '../shared/ownership/types';
 import type { RemoteOwner } from '../shared/remote/constants';
 import { AgentOwnerStore } from './agentOwnership';
+import type { CoworkMessage, CoworkSession } from './coworkStore';
+import { DshImAttachmentKind, DshImInboundHandler } from './im/dshImInboundHandler';
+import { IMStore } from './im/imStore';
+import type { CoworkContinueOptions } from './libs/agentEngine/types';
 import {
   type BatchAssociationKvPort,
   type BatchOwnershipActor,
   OwnershipBatchAssociationService,
 } from './ownershipBatchAssociation';
 import { OwnershipOperationGate } from './ownershipOperationGate';
+import { imAutomationSourceId } from './remote/automationOwnership';
 import { RemoteStore } from './remote/remoteStore';
 import { RemoteTaskSyncState } from './remote/remoteTaskSyncState';
+
+vi.mock('electron', () => ({ app: { getAppPath: () => process.cwd(), getPath: () => '/tmp' } }));
 
 const alicePersonal: RemoteOwner = { userId: 'alice', scopeKey: 'personal' };
 const aliceEnterprise: RemoteOwner = { userId: 'alice', scopeKey: 'enterprise:42' };
@@ -482,3 +492,81 @@ describe('OwnershipBatchAssociationService', () => {
     expect(f.agentOwnership.get('bob-local-agent')?.cloudSyncEnabled).toBe(false);
   });
 });
+
+
+it.each([RetainedImPlatform.Feishu, RetainedImPlatform.WeCom, RetainedImPlatform.Popo])(
+  'resumes the original %s route after a batch claim only in its owning account and space',
+  async platform => {
+    const f = createFixture();
+    const agentId = platform === RetainedImPlatform.Feishu ? AgentId.Main : 'writer';
+    const sessionId = 'existing-im-session';
+    f.createSession(sessionId, { agentId });
+    const imStore = new IMStore(f.db);
+    const event = { platform, instanceId: 'bot', agentId, chatId: 'peer', text: 'continue' };
+    imStore.createSessionMapping('direct:peer', `${platform}:bot`, sessionId, agentId);
+    const messages: CoworkMessage[] = [];
+    const session: CoworkSession = {
+      id: sessionId, title: 'original', cwd: '/tmp', agentId, messages, status: 'idle',
+      pinned: false, systemPrompt: '', executionMode: 'auto', claudeSessionId: null,
+      activeSkillIds: [], createdAt: 1, updatedAt: 1,
+    };
+    let actor: RemoteOwner | null = alicePersonal;
+    let switchDuringTurn = false;
+    const runtime = Object.assign(new EventEmitter(), {
+      startSession: vi.fn(),
+      continueSession: vi.fn(async (id: string, _prompt: string, options?: CoworkContinueOptions) => {
+        options?.checkAccount?.();
+        messages.push({ id: String(messages.length), type: 'assistant', content: 'reply', timestamp: 1 });
+        if (switchDuringTurn) {
+          actor = bobPersonal;
+          expect(() => options?.checkAccount?.()).toThrow();
+        }
+        runtime.emit('complete', id);
+      }),
+    });
+    const createSession = vi.fn();
+    const sendReply = vi.fn(async () => ({}));
+    const handler = new DshImInboundHandler({
+      coworkStore: { remote: f.remote, remoteCreationOwner: () => actor, agentOwnership: f.agentOwnership,
+        getSession: id => id === sessionId ? session : null, createSession, updateSession: vi.fn() },
+      imStore, runtime, sendReply, getDefaultCwd: () => '/tmp',
+      transcribeVoice: async () => {
+        imStore.deleteSessionMapping('direct:peer', `${platform}:bot`, agentId);
+        return 'transcribed';
+      },
+    });
+    await handler.enqueue(event);
+    expect(sendReply).toHaveBeenCalledTimes(1);
+
+    const plan = f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
+    const result = await f.service.commitBatch({ planId: plan.planId, planVersion: plan.planVersion,
+      accountGeneration: plan.accountGeneration, requestId: 'claim-im-history' });
+    expect(result.committedSessionIds).toContain(sessionId);
+    for (actor of [bobPersonal, aliceEnterprise, null]) await handler.enqueue(event);
+    expect(runtime.continueSession).toHaveBeenCalledTimes(1);
+    actor = alicePersonal;
+    await handler.enqueue(event);
+    expect(runtime.continueSession).toHaveBeenLastCalledWith(sessionId, event.text,
+      expect.objectContaining({ checkAccount: expect.any(Function) }));
+    expect(sendReply).toHaveBeenCalledTimes(2);
+    expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({ chatId: event.chatId, text: 'reply' }));
+
+    switchDuringTurn = true;
+    await handler.enqueue(event);
+    expect(runtime.continueSession).toHaveBeenCalledTimes(3);
+    expect(sendReply).toHaveBeenCalledTimes(2);
+    expect(createSession).not.toHaveBeenCalled();
+    const sourceId = imAutomationSourceId(platform, event.instanceId);
+    expect(f.remote.sourceOwner(sourceId)).toBeNull();
+    actor = alicePersonal;
+    await handler.enqueue({ ...event, text: '', attachments: [{ kind: DshImAttachmentKind.Voice, dataBase64: 'YQ==' }] });
+    expect(createSession).not.toHaveBeenCalled();
+    expect(runtime.continueSession).toHaveBeenCalledTimes(3);
+    imStore.createSessionMapping('direct:peer', `${platform}:bot`, sessionId, agentId);
+    f.remote.bindSource(sourceId, bobPersonal);
+    await handler.enqueue(event);
+    expect(runtime.continueSession).toHaveBeenCalledTimes(3);
+    expect(sendReply).toHaveBeenCalledTimes(2);
+    handler.dispose();
+  },
+);
