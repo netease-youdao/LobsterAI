@@ -1,6 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
 
-import { findPortraitPoses } from './companionPortraitAtlas';
+import { findPortraitPoses, findPortraitSubject } from './companionPortraitAtlas';
 
 vi.mock('electron', () => ({ nativeImage: {} }));
 
@@ -22,6 +22,20 @@ describe('generated companion contact sheets', () => {
     const rows = findPortraitPoses(pixels, width, height);
     expect(rows.map(row => row.length)).toEqual([4, 4, 4]);
     expect(rows[1][2]).toEqual({ x: 91, y: 45, width: 25, height: 31 });
+  });
+
+  test('clears detached translucent tile lines but retains the soft contour and a nearby prop', () => {
+    const width = 80, pixels = Buffer.alloc(width * width * 4);
+    const mark = (x: number, y: number, alpha: number) => { pixels[4 * (y * width + x) + 3] = alpha; };
+    for (let y = 18; y < 62; y++) for (let x = 20; x < 58; x++) mark(x, y, 255);
+    for (let y = 30; y < 36; y++) for (let x = 62; x < 67; x++) mark(x, y, 255);
+    mark(19, 27, 24);
+    for (let x = 0; x < width; x++) mark(x, 77, 24);
+    findPortraitSubject(pixels, width, { x: 0, y: 0, width, height: width }, true);
+    const alpha = (x: number, y: number) => pixels[4 * (y * width + x) + 3];
+    expect(alpha(20, 77)).toBe(0);
+    expect(alpha(19, 27)).toBe(24);
+    expect(alpha(64, 31)).toBe(255);
   });
 
   test('rejects a missing pose or an image without clear row gutters', () => {

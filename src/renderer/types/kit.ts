@@ -20,6 +20,7 @@ export interface MarketplaceKit {
   author?: string;
   version?: string;
   workflowKind?: SkinWorkflowKind;
+  preferredImageModelId?: string;
   downloadCount?: string;
   tryAsking?: (string | LocalizedText)[];
   skills?: KitSkillBundle;

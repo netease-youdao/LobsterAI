@@ -39,7 +39,7 @@ export function resolveBundledSkinCreatorSkillDir(options?: {
   resourcesPath?: string;
   appPath?: string;
   cwd?: string;
-}): string | null {
+}, skillId: string = SkinPackSkillId.BuiltIn): string | null {
   const isPackaged = options?.isPackaged ?? app?.isPackaged ?? false;
   const resourcesPath = options?.resourcesPath ?? process.resourcesPath ?? '';
   const appPath = options?.appPath ?? (typeof app?.getAppPath === 'function' ? app.getAppPath() : '');
@@ -47,14 +47,14 @@ export function resolveBundledSkinCreatorSkillDir(options?: {
 
   const candidates = isPackaged
     ? [
-      path.join(resourcesPath, SKIN_PACK_RESOURCE_DIR_NAME, SkinPackSkillId.BuiltIn),
-      path.join(appPath, 'resources', SKIN_PACK_RESOURCE_DIR_NAME, SkinPackSkillId.BuiltIn),
+      path.join(resourcesPath, SKIN_PACK_RESOURCE_DIR_NAME, skillId),
+      path.join(appPath, 'resources', SKIN_PACK_RESOURCE_DIR_NAME, skillId),
     ]
     : [
-      path.join(__dirname, '..', '..', '..', 'resources', SKIN_PACK_RESOURCE_DIR_NAME, SkinPackSkillId.BuiltIn),
-      path.join(__dirname, '..', '..', 'resources', SKIN_PACK_RESOURCE_DIR_NAME, SkinPackSkillId.BuiltIn),
-      ...(appPath ? [path.join(appPath, 'resources', SKIN_PACK_RESOURCE_DIR_NAME, SkinPackSkillId.BuiltIn)] : []),
-      path.join(cwd, 'resources', SKIN_PACK_RESOURCE_DIR_NAME, SkinPackSkillId.BuiltIn),
+      path.join(__dirname, '..', '..', '..', 'resources', SKIN_PACK_RESOURCE_DIR_NAME, skillId),
+      path.join(__dirname, '..', '..', 'resources', SKIN_PACK_RESOURCE_DIR_NAME, skillId),
+      ...(appPath ? [path.join(appPath, 'resources', SKIN_PACK_RESOURCE_DIR_NAME, skillId)] : []),
+      path.join(cwd, 'resources', SKIN_PACK_RESOURCE_DIR_NAME, skillId),
     ];
 
   for (const candidate of candidates) {

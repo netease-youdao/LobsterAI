@@ -27,6 +27,7 @@ export interface DockQuestion {
   /** Optional short display heading; title remains the plugin's answer key. */
   heading?: string;
   subtitle?: string;
+  previewImage?: string;
   options: DockQuestionOption[];
   multiSelect: boolean;
   /** Whether a typed answer is accepted next to (or instead of) the options. */
@@ -90,6 +91,8 @@ export function permissionDockRequest(permission: CoworkPermissionRequest): Dock
       id, title: question.question, multiSelect: question.multiSelect === true || question.multi_select === true, options, allowFreeText,
       ...(native || question.allowSkip === false ? { allowSkip: false } : {}),
       ...(typeof question.title === 'string' && question.title.trim() ? { heading: question.title.trim() } : {}),
+      ...(typeof question.previewImage === 'string' && question.previewImage.length <= 400_000
+        && /^data:image\/png;base64,[A-Za-z0-9+/]+=*$/.test(question.previewImage) ? { previewImage: question.previewImage } : {}),
       ...(typeof question.subtitle === 'string' && question.subtitle.trim() ? { subtitle: question.subtitle } : {}),
     });
   }

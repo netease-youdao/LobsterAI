@@ -14,7 +14,7 @@ import { preparePortraitBitmap } from './companionPortraitMatte';
 
 type SavedImages = ReadonlyMap<string, { filePath: string }>;
 
-function findGeneratedImage(images: SavedImages, sessionId: string, source: string): string | undefined {
+export function findGeneratedImage(images: SavedImages, sessionId: string, source: string): string | undefined {
   const filename = source.startsWith('file:') ? fileURLToPath(source) : source;
   if (!path.isAbsolute(filename)) return undefined;
   const sessionPrefix = sessionId + ':';
@@ -22,6 +22,22 @@ function findGeneratedImage(images: SavedImages, sessionId: string, source: stri
     if (key.startsWith(sessionPrefix) && path.relative(asset.filePath, filename) === '') return asset.filePath;
   }
   return undefined;
+}
+
+export function companionConceptPreview(source: string): string {
+  const image = nativeImage.createFromPath(source);
+  if (image.isEmpty()) throw new Error('The saved character concept cannot be displayed.');
+  const { width, height } = image.getSize();
+  const thumbnail = image.resize(width >= height ? { width: 256 } : { height: 256 });
+  const size = thumbnail.getSize();
+  const pixels = thumbnail.toBitmap();
+  try {
+    preparePortraitBitmap(pixels, size.width, size.height);
+    return nativeImage.createFromBitmap(pixels, size).toDataURL();
+  } catch {
+    // A complex backdrop can still be reviewed and adjusted before any animation is ordered.
+    return thumbnail.toDataURL();
+  }
 }
 
 async function readPortrait(filename: string, sheet = false): Promise<NativeImage> {
@@ -72,7 +88,7 @@ export class CompanionPortraitLibrary {
     })();
   }
 
-  async saveGenerated(images: SavedImages, sessionId: string, args: Record<string, unknown>, isCurrent: () => boolean): Promise<string> {
+  async saveGenerated(images: SavedImages, sessionId: string, args: Record<string, unknown>, isCurrent: () => boolean, replaceId?: string): Promise<string> {
     const name = typeof args.name === 'string' ? args.name.trim() : '';
     if (!name || name.length > 80) throw new Error('Give the companion a name of at most 80 characters');
     const resolveFile = (source: unknown) => {
@@ -100,8 +116,10 @@ export class CompanionPortraitLibrary {
     if (atlas) hash.update(atlas);
     const id = (atlas ? CompanionPortrait.AnimatedIdPrefix : CompanionPortrait.IdPrefix) + hash.digest('hex');
     this.db.transaction(() => {
+      if (replaceId && !this.has(replaceId)) throw new Error('The original character changed or was deleted. Reopen its current version.');
       this.db.prepare('INSERT OR IGNORE INTO desktop_companion_portraits (id, name, png, created_at) VALUES (?, ?, ?, ?)').run(id, name, png, Date.now());
       if (atlas) this.db.prepare('INSERT OR IGNORE INTO desktop_companion_portrait_atlases (portrait_id, png) VALUES (?, ?)').run(id, atlas);
+      if (replaceId && replaceId !== id) this.delete(replaceId);
     })();
     return id;
   }

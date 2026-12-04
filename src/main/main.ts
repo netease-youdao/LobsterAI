@@ -298,6 +298,9 @@ import { WorkspaceReviewSourceStore } from './conversation/reviewSource';
 import { isScopedReview, ScopedReviewStore } from './conversation/scopedReview';
 import { bindCoworkTurnOutcomes } from './conversation/turnOutcomes';
 import { type CoworkForkContextMessage, type CoworkMessage, CoworkStore } from './coworkStore';
+import { resolveCompanionEntryModel } from './desktopCompanion/companionPortraitDefault';
+import { companionConceptPreview, findGeneratedImage } from './desktopCompanion/companionPortraitLibrary';
+import { askCompanionConceptReview, preparePortraitImage, reservePortraitConcept } from './desktopCompanion/companionPortraitReview';
 import { DesktopCompanionManager } from './desktopCompanion/desktopCompanionManager';
 import { CompanionLanguageClient } from './desktopCompanion/languageToolClient';
 import { CompanionQuickAnswerService } from './desktopCompanion/quickAnswerService';
@@ -4682,6 +4685,9 @@ const getSkinRuntimeController = (): SkinRuntimeController => {
       resolveMediaReferences: sessionId => (
         sessionId ? mediaReferencesBySession.get(sessionId) : undefined
       ),
+      resolveConcept: (id, source) => findGeneratedImage(persistedGeneratedImageAssetsByUrl, id, source),
+      reviewConcept: (key, source) => askCompanionConceptReview(key, companionConceptPreview(source), getMcpRuntime().askUserInternal.bind(getMcpRuntime())),
+      repairCompanionPortrait: (id, args, isCurrent) => getCompanionPortraits().repair(id, args, isCurrent),
       saveCompanionPortrait: (id, args, isCurrent) => getCompanionPortraits().save(id, args, isCurrent),
       onChanged: notifySkinChanged,
     });
@@ -7551,6 +7557,7 @@ if (!gotTheLock) {
 
       const automaticDefault = mediaType === MediaType.Image ? selection?.imageDefault : selection?.videoDefault;
       params = applyMediaDefaultParameters(params, automaticDefault, mediaType);
+      const portrait = mediaType === MediaType.Image && !nativeRun ? skinRuntime.companionState(sessionId) : undefined;
       const refs = !nativeRun && sessionId ? mediaReferencesBySession.get(sessionId) : undefined;
       const imageEditId = mediaType === MediaType.Image && !imageOperation ? refs?.find(ref => ref.imageEdit)?.imageEdit?.id : undefined;
       const imageEdit = imageEditId && sessionId ? imageEditing.resolve(sessionId, imageEditId) : undefined;
@@ -7564,6 +7571,7 @@ if (!gotTheLock) {
         preferExplicitImageInputs: Boolean(imageOperation) || (Boolean(refs?.length) && skinRuntime.isSkinWorkflow(sessionId)),
       });
       if (editGeneration) params = editGeneration.params;
+      const portraitBackground = portrait ? preparePortraitImage(portrait, args.companionAsset, modelCapability, params, Boolean(imageOperation)) : undefined;
       if (imageOperation) {
         if (!Array.isArray(params.images) || params.images.length !== 1) {
           return { content: [{ type: 'text', text: t('mediaImageProcessingSource') }], isError: true };
@@ -7706,13 +7714,14 @@ if (!gotTheLock) {
       const agent = agentId ? getCoworkStore().getAgent(agentId) : undefined;
       const generateReq = {
         ...(agent?.source === AgentSource.Preset && agent.presetId ? { expertPresetId: agent.presetId } : {}),
+        ...(mediaType === MediaType.Image && !nativeRun && { kitId: skinRuntime.imageKitId(sessionId) }),
         ...(imageOperation ? { imageOperation } : {}),
         usageContext,
         model: selectedModel,
         type: mediaType === 'video'
           ? (happyHorse11Selection?.type ?? inferVideoGenerationType())
           : mediaType,
-        prompt: editGeneration?.prompt ?? prompt,
+        prompt: portraitBackground ? [editGeneration?.prompt ?? prompt, portraitBackground].join('\n') : editGeneration?.prompt ?? prompt,
         params,
       };
 
@@ -7811,6 +7820,7 @@ if (!gotTheLock) {
       if (mediaType === 'video' && request.signal?.aborted) {
         return videoConfirmationFailure({ behavior: ConfirmationBehavior.Deny, reason: MediaConfirmationReason.Interrupted }, t);
       }
+      if (portrait) reservePortraitConcept(portrait, args.companionAsset, turnUserMessageId ?? request.context.sessionKey, request.context.toolCallId);
       const requestBody = JSON.stringify({ ...generateReq, ...(useDurableTasks ? { mediaType } : {}) });
       const intent = useDurableTasks && sessionId ? getMediaTaskStore().beginIntent({
         callKey: `${sessionId}:${request.context.toolCallId}`,
@@ -11138,6 +11148,7 @@ if (!gotTheLock) {
         const skinTurn = turnIsPlan ? { mediaSelection: turnMediaSelection } : getSkinRuntimeController().prepareTurn({
           sessionId: session.id,
           kitIds: options.kitIds,
+          preferredModel: await resolveCompanionEntryModel(options.kitIds, turnMediaSelection, fetchWithAuth),
           mediaSelection: turnMediaSelection,
           mediaGenerationEntitled: cachedMediaGenerationEntitled,
         });
@@ -11467,6 +11478,7 @@ if (!gotTheLock) {
         const skinTurn = turnIsPlan ? { mediaSelection: turnMediaSelection } : getSkinRuntimeController().prepareTurn({
           sessionId: options.sessionId,
           kitIds: options.kitIds,
+          preferredModel: await resolveCompanionEntryModel(options.kitIds, turnMediaSelection, fetchWithAuth),
           mediaSelection: turnMediaSelection,
           mediaGenerationEntitled: cachedMediaGenerationEntitled,
         });

@@ -1,9 +1,11 @@
+import { PORTRAIT_FRAMES, PORTRAIT_SHEETS } from '../../shared/desktopCompanion/portraitAnimation';
 import {
   SKIN_ASSET_SLOTS,
   SkinStoreErrorCode,
   SkinToolAction,
   SkinWorkflowKind,
 } from '../../shared/skin/constants';
+import { ConceptDecision } from '../desktopCompanion/companionPortraitReview';
 import {
   MediaSelectionMode,
   type MediaSelectionState,
@@ -27,6 +29,9 @@ export interface SkinMediaBridgeOptions {
   resolveSessionId: (sessionKey: string) => string | null;
   resolveMediaSelection: (sessionId: string | null) => MediaSelectionState | undefined;
   resolveMediaReferences?: (sessionId: string | null) => MediaAttachmentRefMain[] | undefined;
+  resolveConcept?: (ownerId: string, source: string) => string | undefined;
+  reviewConcept?: (sessionKey: string, source: string) => Promise<ConceptDecision>;
+  repairCompanionPortrait?: (sessionId: string, args: Record<string, unknown>, isCurrent: () => boolean) => Promise<{ portraitId: string; applied: boolean; actionSheets: Record<string, string> }>;
   saveCompanionPortrait?: (sessionId: string, args: Record<string, unknown>, isCurrent: () => boolean) => Promise<{ id: string; applied: boolean }>;
   onChanged?: () => void;
 }
@@ -41,6 +46,10 @@ const decodeDataUrlBuffer = (dataUrl: string): Buffer | null => {
   const decoded = Buffer.from(base64, 'base64');
   return decoded.length > 0 ? decoded : null;
 };
+
+const CONCEPT_REQUIRED = 'concept_required';
+const actionCount = Object.values(PORTRAIT_SHEETS).flat().length;
+const animationReceipt = `${actionCount} actions, ${PORTRAIT_FRAMES} keyframes per action, ${actionCount * PORTRAIT_FRAMES} total keyframes.`;
 
 const workflowError = (message: string, code: string): SkinToolResult => ({
   content: [{ type: 'text', text: message }],
@@ -102,8 +111,44 @@ export class SkinMediaBridge {
 
   async handleToolRequest(request: SkinToolRequest): Promise<SkinToolResult> {
     const sessionId = this.options.resolveSessionId(request.context.sessionKey);
+    if (sessionId && request.args.action === SkinToolAction.RepairCompanionPortrait && this.options.repairCompanionPortrait) {
+      try {
+        const isCurrent = () => this.options.resolveSessionId(request.context.sessionKey) === sessionId;
+        const result = await this.options.repairCompanionPortrait(sessionId, request.args, isCurrent);
+        const message = result.applied ? 'Companion repaired, validated and applied using its original action sheets.' : 'Companion repaired and validated using its original action sheets.';
+        return { content: [{ type: 'text', text: message + ' ' + animationReceipt }], details: result };
+      } catch (error) {
+        return workflowError(error instanceof Error ? error.message : 'Could not validate the saved character.', 'companion_repair_failed');
+      }
+    }
     const resolved = this.options.workflowRegistry.resolve(sessionId);
     if (sessionId && resolved?.state.workflowKind === SkinWorkflowKind.CompanionPortrait) {
+      const state = resolved.state;
+      if (request.args.action === SkinToolAction.ReviewCompanionConcept) {
+        const path = typeof request.args.sourcePath === 'string' && this.options.resolveConcept?.(resolved.ownerSessionId, request.args.sourcePath);
+        if (!path || !this.options.reviewConcept || !state.conceptOrder || state.reviewing) return workflowError('Show the saved concept from this session before requesting approval.', CONCEPT_REQUIRED);
+        if (state.approvedConcept !== path) {
+          state.reviewing = true;
+          try {
+            const decision = await this.options.reviewConcept(request.context.sessionKey, path);
+            if (this.options.workflowRegistry.resolve(sessionId)?.state !== state) return workflowError('The design session has ended.', 'workflow_finished');
+            if (decision === ConceptDecision.Stop) {
+              this.options.workflowRegistry.finishWorkflow(sessionId);
+              return { content: [{ type: 'text', text: 'Design review ended. Stop here and do not generate any more images.' }] };
+            }
+            if (decision === ConceptDecision.Revise) {
+              return { content: [{ type: 'text', text: 'Ask what the user wants to change and wait for their next message. No action sheets have been authorized.' }] };
+            }
+            state.approvedConcept = path;
+            const current = this.options.resolveMediaSelection(resolved.ownerSessionId)?.imageDefault;
+            if (current) current.maxOutputsPerTurn = 4;
+          } finally {
+            state.reviewing = false;
+          }
+        }
+        return { content: [{ type: 'text', text: 'The user approved this design. Generate the three sheets using the approved concept.' }] };
+      }
+      if (request.args.actionSheets && !state.approvedConcept) return workflowError('Confirm the character design before saving animation.', CONCEPT_REQUIRED);
       if (request.args.action !== SkinToolAction.SaveCompanionPortrait || !this.options.saveCompanionPortrait) {
         return workflowError('This workflow can only save its generated desktop companion portrait.', 'workflow_not_allowed');
       }
@@ -111,7 +156,8 @@ export class SkinMediaBridge {
         const result = await this.options.saveCompanionPortrait(resolved.ownerSessionId, request.args,
           () => this.options.workflowRegistry.resolve(sessionId)?.state === resolved.state);
         this.options.workflowRegistry.finishWorkflow(sessionId);
-        return { content: [{ type: 'text', text: result.applied ? 'Desktop companion saved and applied.' : 'Desktop companion saved. Preview it in Settings > Desktop Companion.' }],
+        const message = result.applied ? 'Desktop companion saved and applied.' : 'Desktop companion saved. Preview it in Settings > Desktop Companion.';
+        return { content: [{ type: 'text', text: request.args.actionSheets ? message + ' ' + animationReceipt : message }],
           details: { portraitId: result.id, applied: result.applied } };
       } catch (error) {
         return workflowError(error instanceof Error ? error.message : 'Cannot save the desktop companion portrait', 'portrait_save_failed');

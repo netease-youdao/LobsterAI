@@ -1,3 +1,4 @@
+import { type PortraitImageModel,withPortraitImageDefault } from '../../shared/desktopCompanion/portraitModel';
 import { CompanionPortrait } from '../../shared/desktopCompanion/portraits';
 import type { InstalledKitRecord } from '../../shared/kit/constants';
 import { MediaPreferenceMode } from '../../shared/media/defaultPolicy';
@@ -14,6 +15,10 @@ import {
 export interface SkinWorkflowSessionState {
   workflowKind: SkinWorkflowKindValue;
   draftSkinId?: string;
+  preferredModel?: PortraitImageModel;
+  approvedConcept?: string;
+  conceptOrder?: { turnId: string; callId: string };
+  reviewing?: boolean;
 }
 
 export interface ResolvedSkinWorkflowState {
@@ -24,6 +29,7 @@ export interface ResolvedSkinWorkflowState {
 export interface PrepareSkinWorkflowTurnInput {
   sessionId: string;
   kitIds?: string[];
+  preferredModel?: PortraitImageModel;
   mediaSelection?: MediaSelectionState;
   mediaGenerationEntitled: boolean;
 }
@@ -41,12 +47,17 @@ export interface SkinWorkflowRegistryOptions {
 const MAX_PARENT_DEPTH = 16;
 
 export class SkinWorkflowRegistry {
-  private readonly states = new Map<string, SkinWorkflowSessionState>();
+  private readonly states = new Map<string, SkinWorkflowSessionState | null>();
 
   constructor(private readonly options: SkinWorkflowRegistryOptions) {}
 
   prepareTurn(input: PrepareSkinWorkflowTurnInput): PreparedSkinWorkflowTurn {
     const requestedWorkflowKind = this.resolveTrustedWorkflowKind(input.kitIds);
+    if (input.kitIds?.length && !requestedWorkflowKind) {
+      // An explicit Kit switch detaches only this session, including from an inherited designer.
+      if (this.resolve(input.sessionId)) this.states.set(input.sessionId, null);
+      return { mediaSelection: input.mediaSelection };
+    }
     const workflowKind = requestedWorkflowKind
       ?? this.resolve(input.sessionId)?.state.workflowKind;
     if (!workflowKind) {
@@ -58,6 +69,12 @@ export class SkinWorkflowRegistry {
       if (!existing || existing.workflowKind !== workflowKind) {
         this.states.set(input.sessionId, { workflowKind });
       }
+    }
+
+    if (workflowKind === SkinWorkflowKind.CompanionPortrait) {
+      const state = this.resolve(input.sessionId)?.state;
+      if (state && requestedWorkflowKind) state.preferredModel = input.preferredModel;
+      input = { ...input, mediaSelection: withPortraitImageDefault(input.mediaSelection, state?.preferredModel) };
     }
 
     if (input.mediaSelection?.imagePreference === MediaPreferenceMode.Off
@@ -86,10 +103,7 @@ export class SkinWorkflowRegistry {
         videoModelId: undefined,
         videoDefault: undefined,
         ...(imageDefault
-          ? { imageDefault: { ...imageDefault, maxOutputsPerTurn: workflowKind === SkinWorkflowKind.CompanionPortrait ? 3 : 2,
-            ...(workflowKind === SkinWorkflowKind.CompanionPortrait && imageDefault.modelId === CompanionPortrait.NativeAlphaModel && {
-              params: { ...imageDefault.params, background: 'transparent', output_format: 'png' },
-            }) } }
+          ? { imageDefault: { ...imageDefault, maxOutputsPerTurn: workflowKind === SkinWorkflowKind.CompanionPortrait ? 3 : 2 } }
           : {}),
         ...(selectedImageModelId ? { imageModelId: selectedImageModelId } : {}),
         ...(input.mediaSelection?.modelName
@@ -108,6 +122,7 @@ export class SkinWorkflowRegistry {
       seen.add(current);
 
       const state = this.states.get(current);
+      if (state === null) return undefined;
       if (state) {
         return {
           ownerSessionId: current,

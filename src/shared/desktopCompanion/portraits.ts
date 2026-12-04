@@ -8,7 +8,7 @@ export const CompanionPortrait = {
   AnimatedIdPrefix: 'portrait-animated-',
   Manifest: 'pet.json',
   Atlas: 'spritesheet.png',
-  NativeAlphaModel: 'doubao-seedream-5-5-261028',
+  SkillId: 'companion-portrait-designer',
   AnalyticsId: 'custom',
 } as const;
 

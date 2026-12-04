@@ -3,6 +3,8 @@ import { CompanionPortrait } from './portraits';
 
 export const PortraitSheet = { Intro: 'intro', Travel: 'travel', Reactions: 'reactions' } as const;
 export type PortraitSheet = typeof PortraitSheet[keyof typeof PortraitSheet];
+export const PortraitAsset = { Concept: 'concept', ...PortraitSheet } as const;
+
 export const PORTRAIT_FRAMES = 4;
 export const PORTRAIT_SHEETS = {
   [PortraitSheet.Intro]: [PetAction.Idle, PetAction.Waving, PetAction.Jumping],

@@ -371,7 +371,8 @@ function StandardQuestionDockCard({ request, queueCount = 1, onRespond, onMinimi
           </button>
         </nav>
       </header>
-      <div className="cowork-question-page" key={question.id}>
+      <div className={`cowork-question-page${question.previewImage ? ' cowork-question-page-with-preview' : ''}`} key={question.id}>
+        {question.previewImage && <img src={question.previewImage} alt={question.title} className="cowork-question-preview" />}
         {question.subtitle && <p className="cowork-question-hint cowork-question-subtitle">{question.subtitle}</p>}
         {question.heading && <p className="cowork-question-description">{question.title}</p>}
         {question.multiSelect && <p className="cowork-question-hint">{t('coworkQuestionWizardMultiSelectHint')}</p>}

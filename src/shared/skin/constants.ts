@@ -108,7 +108,9 @@ export type SkinToolName = typeof SkinToolName[keyof typeof SkinToolName];
 
 export const SkinToolAction = {
   CreateDraft: 'create_draft',
+  ReviewCompanionConcept: 'review_companion_concept',
   SaveCompanionPortrait: 'save_companion_portrait',
+  RepairCompanionPortrait: 'repair_companion_portrait',
   RegisterAsset: 'register_asset',
   Status: 'status',
   Apply: 'apply',

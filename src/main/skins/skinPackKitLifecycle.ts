@@ -6,7 +6,8 @@ import {
   SkinPackKitId,
   SkinPackSkillId,
 } from '../../shared/skin/kit';
-import { companionPortraitKit, installedCompanionPortraitKit } from '../desktopCompanion/companionPortraitKit';
+import { companionPortraitKit, preferredCompanionImageModel } from '../desktopCompanion/companionPortraitKit';
+import { installCompanionPortraitSkill } from '../desktopCompanion/companionPortraitSkill';
 import {
   buildInstalledSkinPackKitRecord,
   buildSkinPackMarketplaceKit,
@@ -82,7 +83,7 @@ function appendToStoreResponse(
   const kits = Array.isArray(value.kits) ? value.kits : [];
   const builtInKits = [
     buildSkinPackMarketplaceKit(),
-    companionPortraitKit,
+    { ...companionPortraitKit, preferredImageModelId: preferredCompanionImageModel(value.companionPortraitGeneration) },
     ...additionalBuiltInKits,
   ];
   const builtInKitIds = new Set(builtInKits.map(kit => kit.id));
@@ -146,10 +147,13 @@ export function createSkinPackKitLifecycle(
   ): Promise<{ success: true; skillIds: string[] } | undefined> => {
     if (request.kitId === CompanionPortrait.KitId) {
       if (request.bundleUrl !== CompanionPortrait.Bundle) throw new Error('Invalid companion portrait kit bundle');
-      const store = deps.getStore();
-      const kits = store.get<InstalledKitsMap>(KitStoreKey.Installed) ?? {};
-      if (!kits[request.kitId]) store.set(KitStoreKey.Installed, { ...kits, [request.kitId]: installedCompanionPortraitKit() });
-      return { success: true, skillIds: [] };
+      return withPausedSkillWatcher(async manager => {
+        const skillId = installCompanionPortraitSkill(manager.getSkillsRoot(), deps.getStore());
+        manager.setSkillEnabled(skillId, true);
+        const result = await deps.syncOpenClawConfig({ reason: 'companion-portrait-kit-installed' });
+        if (!result.success) throw new Error(result.error || 'Could not sync companion designer skill');
+        return { success: true, skillIds: [skillId] };
+      });
     }
     if (request.kitId !== SkinPackKitId.BuiltIn) {
       return undefined;

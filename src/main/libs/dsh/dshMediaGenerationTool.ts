@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { UsageStage } from '../../../shared/analytics/usage';
 import { buildManagedSessionKey } from '../../../shared/cowork/managedSessionKey';
+import { PortraitAsset } from '../../../shared/desktopCompanion/portraitAnimation';
 import { ImageProcessingOperation, LOBSTERAI_WATERMARK_TARGET, MediaDeliveryStatus, MediaTaskStatus, REMOVE_WATERMARK_OPERATION, TERMINAL_MEDIA_TASK_STATUSES } from '../../../shared/media/constants';
 import { MediaPreferenceMode, type MediaSelection, MediaSelectionMode } from '../../../shared/media/defaultPolicy';
 import { SkinToolName, SkinWorkflowKind } from '../../../shared/skin/constants';
@@ -36,6 +37,7 @@ const imageTool: DshHostToolDescriptor = {
       action: { type: 'string', enum: imageActions, description: 'Defaults to generate.' },
       prompt: { type: 'string', description: 'Describe the requested image or edit.' },
       model: { type: 'string', description: 'The selected image model ID.' },
+      companionAsset: { type: 'string', enum: Object.values(PortraitAsset), description: 'Required for the companion designer. Generate one concept, review it, then intro, travel and reactions.' },
       imageOperation: { type: 'string', enum: [...Object.values(ImageProcessingOperation), REMOVE_WATERMARK_OPERATION], description: 'Process one existing image. Pick one operation. For a named third-party watermark (e.g. WorkBuddy), use erase_watermark and identify the mark and its location in the prompt. Matting returns a transparent PNG. remove_watermark is the legacy LobsterAI watermark edit.' },
       eraseTarget: { type: 'string', enum: [LOBSTERAI_WATERMARK_TARGET], description: 'With erase, try the free LobsterAI template for LobsterAI or unspecified watermarks. A template mismatch uses the selected image-editing model at its normal price.' },
       image: { type: 'string', description: 'Reference image file path or URL.' },

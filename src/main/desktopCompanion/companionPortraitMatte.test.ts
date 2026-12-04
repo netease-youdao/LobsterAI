@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
-import { preparePortraitBitmap } from './companionPortraitMatte';
+import { assertCleanPortraitPose, preparePortraitBitmap } from './companionPortraitMatte';
 
 describe('companion portrait background', () => {
   const width = 16;
@@ -38,6 +38,22 @@ describe('companion portrait background', () => {
     const before = Buffer.from(image);
     preparePortraitBitmap(image, width, width);
     expect(image).toEqual(before);
+  });
+
+  test('removes a solid chroma panel inside transparent gutters and preserves the character', () => {
+    const side = 40;
+    const image = Buffer.alloc(side * side * 4);
+    for (let y = 1; y < side - 1; y++) for (let x = 1; x < side - 1; x++) {
+      image.set(x >= 13 && x < 27 && y >= 10 && y < 30 ? [198, 202, 251, 255] : [215, 27, 251, 255], 4 * (y * side + x));
+    }
+    expect(() => assertCleanPortraitPose(image, side, side)).toThrow(/colored tile/);
+    expect(preparePortraitBitmap(image, side, side, true)).toBe(true);
+    expect(() => assertCleanPortraitPose(image, side, side)).not.toThrow();
+    expect(image[4 * (3 * side + 3) + 3]).toBe(0);
+    expect(image[4 * (20 * side + 20) + 3]).toBe(255);
+    const transparentCharacter = Buffer.from(image);
+    expect(preparePortraitBitmap(image, side, side, true)).toBe(false);
+    expect(image).toEqual(transparentCharacter);
   });
 
   test('rejects a textured background before adding a portrait', () => {

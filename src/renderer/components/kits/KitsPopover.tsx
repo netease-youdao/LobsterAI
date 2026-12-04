@@ -2,7 +2,6 @@ import { CheckIcon, Cog6ToothIcon } from '@heroicons/react/24/outline';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
-import { CompanionPortrait } from '../../../shared/desktopCompanion/portraits';
 import { i18nService } from '../../services/i18n';
 import { kitService } from '../../services/kit';
 import { resolveLocalizedText } from '../../services/skill';
@@ -57,7 +56,7 @@ const KitsPopover: React.FC<KitsPopoverProps> = ({
   const marketplaceKits = useSelector((state: RootState) => state.kit.marketplaceKits);
   const activeKitIds = useSelector((state: RootState) => state.kit.activeKitIds);
 
-  const installedKitIds = Object.keys(installedKits).filter(id => id !== CompanionPortrait.KitId);
+  const installedKitIds = Object.keys(installedKits);
 
   // Build display list: only installed kits, with marketplace metadata for display
   const installedKitList: MarketplaceKit[] = installedKitIds
