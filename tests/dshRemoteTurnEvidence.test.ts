@@ -559,3 +559,36 @@ test('a verified idle job settlement notice preserves the next turn outcome with
     });
   }
 });
+
+test('plugin-injected context rows never mark the owning desktop turn as shared', () => {
+  const context = (seq: number, id: string, source: object = {}) => row(seq, 'user/message', { id, role: 'user',
+    source: { kind: 'plugin:openviking-memory', plugin: 'openviking-memory', form: 'recall', ...source } });
+  const events = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1),
+    context(3, 'instructions', { form: 'instructions' }), row(4, 'user/message', input('a')), context(5, 'recall'),
+    row(6, 'assistant/message', { content: 'reply' }), end(7, 1)];
+
+  // The owning request still settles even though a plugin row sits inside its turn.
+  expect(inspectRemoteTurn(events, 0, 'a')).toMatchObject({ status: 'succeeded', accepted: true, hasActiveRun: false });
+  expect(inspectRemoteTurn(events, 0, 'a', -1).records.map((event: { seq: number }) => event.seq)).toEqual([6]);
+
+  // Rows that do not declare a plugin form, or that claim an RPC ID, still compete with the request.
+  for (const untrusted of [
+    [...events.slice(0, 3), context(3, 'unformed', { form: undefined }), ...events.slice(4)],
+    [...events.slice(0, 3), context(3, 'remote', { rpcId: 'b' }), ...events.slice(4)],
+  ]) expect(inspectRemoteTurn(untrusted, 0, 'a')).toMatchObject({ status: 'unknown' });
+});
+
+test('queued plugin context leaves the inbox without marking the owning turn as shared', () => {
+  const step = (seq: number, inserted: object[], removedCount = 0) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted });
+  const context = { id: 'ctx', role: 'user', source: { kind: 'plugin:memory', form: 'instructions' } };
+  const events = [step(0, [context]), inbox(1, [input('a')]), start(2, 1),
+    step(3, [], 1), inbox(4, [], 1), row(5, 'user/message', context),
+    row(6, 'user/message', input('a')), end(7, 1)];
+
+  // The context row is claimed when it leaves the queue, before it appears as a user/message.
+  expect(inspectRemoteTurn(events, 0, 'a')).toMatchObject({ status: 'succeeded', accepted: true, hasActiveRun: false });
+  // The same queue still competes when the queued row does not declare a plugin form.
+  const untrusted = [...events.slice(0, 0), step(0, [{ ...context, source: { kind: 'plugin:memory' } }]), ...events.slice(1)];
+  expect(inspectRemoteTurn(untrusted, 0, 'a')).toMatchObject({ status: 'unknown' });
+});
