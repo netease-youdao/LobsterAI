@@ -42,9 +42,23 @@ function isStepContext(source) {
 
 const PASSIVE_CONTEXT = 'plugin:lobsterai/passive-context';
 
+// An in-process plugin can inject its own context as user-role rows without an RPC ID.
+// Such a row cannot carry a competing command, so it must not mark the turn as shared.
+function isPluginContext(source) {
+  return typeof source?.kind === 'string' && source.kind.startsWith('plugin:')
+    && source.rpcId === undefined && typeof source.form === 'string';
+}
+
 function rememberContext(event, ids, requestId) {
   if (event.type === PASSIVE_CONTEXT && event.ignorable === true && typeof event.data?.id === 'string') {
     ids.set(event.data.id, event.data.kind);
+  } else if (event.type === 'user/message' && typeof event.data?.id === 'string' && isPluginContext(event.data.source)) {
+    ids.set(event.data.id, event.data.source.kind);
+  } else if (event.type === 'agent/inbox/spliced' && Array.isArray(event.data?.inserted)) {
+    // A queued context row is claimed when it leaves the inbox, before it becomes a user/message.
+    for (const message of event.data.inserted) {
+      if (typeof message?.id === 'string' && isPluginContext(message.source)) ids.set(message.id, message.source.kind);
+    }
   } else if (event.type === 'plugin:lobsterai/quiet-job-receipt' && event.ignorable === true
     && typeof event.data?.id === 'string' && /^bash-[a-f0-9]{16}$/u.test(event.data.jobId)) {
     ids.set(event.data.id, { jobId: event.data.jobId });
@@ -66,6 +80,8 @@ function attestedContext(message, ids, originalInputs) {
   if (source.kind === 'skill-invocation') return source.form === 'instructions' && typeof source.name === 'string'
     && origin?.name === source.name && originalInputs?.has(origin.inputId) === true;
   if (origin !== source.kind) return false;
+  // A plugin declares its own source kind when it injects context into the owning turn.
+  if (isPluginContext(source)) return message.role === 'user';
   switch (source.kind) {
     case 'skill-catalog': return source.form === 'catalog' && Array.isArray(source.entries);
     case 'working-directory': return true;
