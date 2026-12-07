@@ -25,6 +25,8 @@ export type LanguageType = 'zh' | 'en';
 
 const translations: Record<LanguageType, Record<string, string>> = {
   zh: {
+    coworkEditRepeatedFailure: '相同的编辑已连续失败，本轮已暂停。请核对文件中的目标文字，然后在对话中继续。',
+    coworkEditNoProgress: '文件反复回到了相同状态，本轮编辑已暂停。请查看当前文件，在对话中说明还需修改的部分后继续。',
     remoteDecisionDesktopTitle: '需要确认操作',
     remoteDecisionDesktopSummary: '请在电脑查看完整操作并处理。',
     remoteDecisionReadDirectoryTitle: '查看当前工作目录',
@@ -632,6 +634,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     'enterprise.updateBlocked': '版本更新由企业统一管理',
   },
   en: {
+    coworkEditRepeatedFailure: 'The same edit failed repeatedly, so this turn was paused. Check the target text and send a message to continue.',
+    coworkEditNoProgress: 'Edits repeatedly returned the file to the same state, so this turn was paused. Review the file and describe the remaining changes to continue.',
     remoteDecisionDesktopTitle: 'Confirm this action',
     remoteDecisionDesktopSummary: 'Review and respond to the full request on your computer.',
     remoteDecisionReadDirectoryTitle: 'Read current directory',

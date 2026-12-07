@@ -5253,6 +5253,8 @@ function extractTurnEndError(reason: unknown): ExtractedTurnEndError | null {
     const code = typeof record.error.code === 'string' && record.error.code.trim()
       ? record.error.code.trim()
       : undefined;
+    if (code === 'LOBSTER_EDIT_REPEATED_FAILURE') return { message: t('coworkEditRepeatedFailure'), code };
+    if (code === 'LOBSTER_EDIT_NO_PROGRESS') return { message: t('coworkEditNoProgress'), code };
     if (typeof record.error.message === 'string' && record.error.message.trim()) {
       return { message: record.error.message.trim(), ...(code ? { code } : {}) };
     }
