@@ -100,6 +100,7 @@ import {
   isDuplicateGeneratedVideoAssistantMessage,
   isModelChangeMessage,
   isModelReconnectMessage,
+  isSessionResetMessage,
   resolveTurnModelMetadata,
   type ToolGroupItem,
 } from './messageDisplayUtils';
@@ -757,6 +758,17 @@ const AssistantTurnBlock: React.FC<{
   const renderSystemMessage = (message: CoworkMessage) => {
     if (isModelChangeMessage(message) && message.metadata?.modelChange) {
       return <ModelChangeDivider change={message.metadata.modelChange} />;
+    }
+    if (isSessionResetMessage(message)) {
+      return (
+        <div className="py-2 text-xs text-muted" role="status">
+          <div className="flex items-center gap-3">
+            <span className="h-px min-w-4 flex-1 bg-border-subtle" aria-hidden="true" />
+            <span className="truncate text-secondary">{i18nService.t('coworkSessionContextResetDivider')}</span>
+            <span className="h-px min-w-4 flex-1 bg-border-subtle" aria-hidden="true" />
+          </div>
+        </div>
+      );
     }
     if (message.id === hiddenSystemMessageId) {
       return null;

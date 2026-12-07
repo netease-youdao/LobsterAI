@@ -14,6 +14,7 @@
 
 import { messageEditTranslations } from '../shared/cowork/messageEdit';
 import { desktopCompanionTranslations } from '../shared/desktopCompanion/copy';
+import { imCommandTranslations } from '../shared/im/commandCopy';
 import { imageEditingTranslations } from '../shared/imageEditing/copy';
 import { mediaTranslations } from '../shared/media/copy';
 import { neteaseMailTranslations } from '../shared/neteaseMail/copy';
@@ -130,6 +131,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkSessionAdmissionFailed: '会话未能启动，请检查模型或运行环境后重试。',
 
     ...desktopCompanionTranslations.zh,
+    ...imCommandTranslations.zh,
     ...mediaTranslations.zh,
     ...neteaseMailTranslations.zh,
     ...modelContextWindowTranslations.zh,
@@ -739,6 +741,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkSessionAdmissionFailed: 'The session could not start. Check the model or runtime and try again.',
 
     ...desktopCompanionTranslations.en,
+    ...imCommandTranslations.en,
     ...mediaTranslations.en,
     ...neteaseMailTranslations.en,
     ...modelContextWindowTranslations.en,

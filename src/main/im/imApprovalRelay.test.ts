@@ -352,4 +352,43 @@ describe('ImApprovalRelay', () => {
     coworkHandler.destroy();
     relay.dispose();
   });
+
+  test('cancelPendingForQueue denies the pending approval without sending a desktop-resolved notice', () => {
+    const runtime = new FakeRelayRuntime();
+    const sendReply = vi.fn(async () => ({ delivered: true }));
+    const relay = new ImApprovalRelay({ runtime, sendReply, timeoutMs: 30_000 });
+
+    const queueKey = 'feishu:bot-1:oc_chat:main';
+    relay.registerActiveRoute({
+      sessionId: 'session-cancel',
+      queueKey,
+      platform: 'feishu',
+      instanceId: 'bot-1',
+      chatId: 'oc_chat',
+      chatType: 'direct',
+    });
+
+    const requestId = `${DSH_APPROVAL_REQUEST_ID_PREFIX}cancel-1`;
+    runtime.emit('permissionRequest', 'session-cancel', {
+      requestId,
+      toolName: 'bash',
+      toolInput: { command: 'rm -rf tmp' },
+    });
+    expect(relay.hasPendingApproval(queueKey)).toBe(true);
+    expect(sendReply).toHaveBeenCalledTimes(1);
+
+    expect(relay.cancelPendingForQueue(queueKey, 'Stopped via /stop')).toBe(true);
+    expect(relay.hasPendingApproval(queueKey)).toBe(false);
+    expect(relay.cancelPendingForQueue(queueKey, 'Stopped via /stop')).toBe(false);
+    expect(runtime.respondToPermission).toHaveBeenCalledWith(requestId, {
+      behavior: 'deny',
+      message: 'Stopped via /stop',
+    });
+
+    // When runtime emits permissionResolved for the cancelled request, IM must NOT receive a desktop notice.
+    runtime.emit('permissionResolved', 'session-cancel', requestId);
+    expect(sendReply).toHaveBeenCalledTimes(1);
+
+    relay.dispose();
+  });
 });
