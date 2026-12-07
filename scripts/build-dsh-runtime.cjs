@@ -84,6 +84,18 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
   {
+    patch: '13-edit-recovery.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-fs-local/lib/index.js',
+    expect: 'editMismatchHint(content, oldNorm)',
+    occurrences: 1,
+  },
+  {
+    patch: '13-edit-recovery.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-fs/lib/index.js',
+    expect: 'No content changed in',
+    occurrences: 1,
+  },
+  {
     patch: '12-win32-job-no-console.cjs',
     file: 'node_modules/@deepseek-ai/dsh-win32-process/lib/index.js',
     expect: '1028 | 0x08000000, environment',

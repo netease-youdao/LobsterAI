@@ -247,6 +247,11 @@ function checkDumpConfig(env) {
     fail('Expected preset-lobsterai row to be present and enabled');
   }
 
+  const editProgress = lobsterPreset.config?.plugins?.find(plugin => plugin.id === 'lobster-edit-progress');
+  if (editProgress?.name !== '@lobsterai/dsh-bundle/plugins/edit-progress.mjs' || editProgress.disabled === true) {
+    fail('Expected edit progress protection in the active LobsterAI agent preset');
+  }
+
   log(`--dump-config gate passed (${REQUIRED_DISABLED_IDS.length} disabled rows verified, ${REQUIRED_LOBSTER_PLUGIN_IDS.length} LobsterAI plugins verified, default preset=lobsterai).`);
 }
 
