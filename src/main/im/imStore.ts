@@ -12,6 +12,7 @@ import { PlatformRegistry } from '../../shared/platform';
 import { t } from '../i18n';
 import type { AutomationSessionFilter } from '../remote/remotePublicationOrigins';
 import { type FeishuGroupSessionRoute, findLegacyFeishuGroupSession } from './feishuGroupSessionMapping';
+import { ImCommandReceiptStore, initializeImCommandReceiptsTable } from './imCommandReceiptStore';
 import { type DirectSessionRoute, findLegacyDirectSession } from './legacyDirectSessionMapping';
 import { canReuseQQGroupSession, findQQGroupSession, hasConflictingQQGroupPeer, resolveQQGroupPeer } from './qqGroupSessionMapping';
 import {
@@ -128,11 +129,19 @@ function normalizeNimLegacyConversationPrefix(runtimeAccountId: string): string 
 
 export class IMStore {
   private db: Database.Database;
+  private commandReceiptStore?: ImCommandReceiptStore;
 
   constructor(db: Database.Database) {
     this.db = db;
     this.initializeTables();
     this.migrateDefaults();
+  }
+
+  getCommandReceiptStore(): ImCommandReceiptStore {
+    if (!this.commandReceiptStore) {
+      this.commandReceiptStore = new ImCommandReceiptStore(this.db);
+    }
+    return this.commandReceiptStore;
   }
 
   private initializeTables() {
@@ -202,6 +211,7 @@ export class IMStore {
         'CREATE INDEX IF NOT EXISTS idx_im_session_mappings_cowork_session_id ON im_session_mappings(cowork_session_id)',
       )
       .run();
+    initializeImCommandReceiptsTable(this.db);
   }
 
   private ensureAgentScopedSessionMappingPrimaryKey(

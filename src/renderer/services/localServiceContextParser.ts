@@ -598,6 +598,7 @@ function isConversationBoundary(message: CoworkMessage): boolean {
   const kind = message.metadata?.kind;
   return kind === CoworkSystemMessageKind.ContextCompaction
     || kind === CoworkSystemMessageKind.ForkCompactionSummary
+    || kind === CoworkSystemMessageKind.SessionReset
     || (!kind && isInternalCompactionSystemText(message.content));
 }
 

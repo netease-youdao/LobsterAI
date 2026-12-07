@@ -243,6 +243,17 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     return this.runtime.compactContext(sessionId);
   }
 
+  async resetSessionContext(
+    sessionId: string,
+  ): Promise<{ previousDshSessionId: string | null; nextDshSessionId: string | null }> {
+    const engine = this.safeResolveEngine();
+    this.sessionEngine.set(sessionId, engine);
+    if (!this.runtime.resetSessionContext) {
+      return { previousDshSessionId: null, nextDshSessionId: null };
+    }
+    return this.runtime.resetSessionContext(sessionId);
+  }
+
   async getForkCompactionSummary(sessionId: string, beforeCreatedAt?: number): Promise<CoworkForkCompactionSummary | null> {
     if (!this.runtime.getForkCompactionSummary) {
       return null;

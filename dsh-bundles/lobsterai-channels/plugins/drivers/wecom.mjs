@@ -274,6 +274,30 @@ export class WeComChannelDriver extends BaseChannelDriver {
       subscribeTimer.unref?.();
 
       const pendingForwards = new Map();
+      const extractUnquotedCommandText = (items, group) => {
+        const rawParts = [];
+        for (const item of items) {
+          const b = item?.body;
+          if (!b) continue;
+          if (b.msgtype === 'mixed' && Array.isArray(b.mixed?.msg_item)) {
+            for (const sub of b.mixed.msg_item) {
+              if (sub?.msgtype === 'text' && typeof sub.text?.content === 'string' && sub.text.content.trim()) {
+                rawParts.push(sub.text.content.trim());
+              }
+            }
+          } else if (b.msgtype === 'voice' && typeof b.voice?.content === 'string' && b.voice.content.trim()) {
+            rawParts.push(b.voice.content.trim());
+          } else if (typeof b.text?.content === 'string' && b.text.content.trim()) {
+            rawParts.push(b.text.content.trim());
+          }
+        }
+        let joined = rawParts.join('\n').trim();
+        if (group && joined) {
+          joined = joined.replace(/^@[^\s\u2005]+[\s\u2005]+/, '').trim();
+        }
+        return joined;
+      };
+
       const deliver = async (primary, frames, chatId, senderId, isGroup, pairedIds = []) => {
         for (const id of pairedIds) this.pairingCallbacks.add(id);
         try {
@@ -281,6 +305,7 @@ export class WeComChannelDriver extends BaseChannelDriver {
           const text = parts.map(part => part.text).filter(Boolean).join('\n');
           const attachments = parts.flatMap(part => part.attachments);
           if (signal.aborted || (!text && !attachments.length)) return;
+          const commandText = extractUnquotedCommandText(frames, isGroup);
           const reqId = String(primary.headers?.req_id || '');
           await this.onInbound({
             platform: 'wecom',
@@ -288,6 +313,7 @@ export class WeComChannelDriver extends BaseChannelDriver {
             chatId,
             senderId,
             text,
+            ...(commandText !== text ? { commandText } : {}),
             ...(attachments.length > 0 ? { attachments } : {}),
             messageId: String(primary.body.msgid || reqId),
             chatType: isGroup ? 'group' : 'direct',

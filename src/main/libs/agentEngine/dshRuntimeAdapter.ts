@@ -236,6 +236,7 @@ export interface DshCoworkStorePort {
     },
   ): void;
   getContinuityCapsule?(sessionId: string): CoworkContinuityCapsule | null;
+  deleteContinuityCapsules?(sessionIds: string[]): void;
 }
 
 export interface DshModelSelection {
@@ -874,6 +875,21 @@ function truncateBridgeText(text: string, maxChars: number): string {
   if (maxChars <= 0) return '';
   if (text.length <= maxChars) return text;
   return text.slice(0, maxChars).trimEnd();
+}
+
+export function sliceMessagesAfterLastReset(
+  messages: readonly CoworkMessage[] | undefined,
+): { hasResetBoundary: boolean; messages: CoworkMessage[] } {
+  if (!messages || messages.length === 0) {
+    return { hasResetBoundary: false, messages: [] };
+  }
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (msg.type === 'system' && msg.metadata?.kind === CoworkSystemMessageKind.SessionReset) {
+      return { hasResetBoundary: true, messages: messages.slice(i + 1) };
+    }
+  }
+  return { hasResetBoundary: false, messages: [...messages] };
 }
 
 /**
@@ -1971,14 +1987,15 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         staged.clear(nativeId);
       });
 
+      const resetSlice = sliceMessagesAfterLastReset(priorMessages);
       const hasLegacyHistory = Boolean(
-        priorMessages.length > 0
+        resetSlice.messages.length > 0
         || session.goal
-        || (session.claudeSessionId && !isDshBackedSessionId(session.claudeSessionId)),
+        || (!resetSlice.hasResetBoundary && session.claudeSessionId && !isDshBackedSessionId(session.claudeSessionId)),
       );
       if (hasLegacyHistory) {
-        const capsule = this.store.getContinuityCapsule?.(sessionId) ?? null;
-        lazyBridgePrefix = buildLazyContextBridgePrefix(capsule, priorMessages, session.goal);
+        const capsule = resetSlice.hasResetBoundary ? null : (this.store.getContinuityCapsule?.(sessionId) ?? null);
+        lazyBridgePrefix = buildLazyContextBridgePrefix(capsule, resetSlice.messages, session.goal);
       }
       boundFreshSession = true;
     }
@@ -2659,6 +2676,119 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
   getSessionConfirmationMode(sessionId: string): 'modal' | 'text' | null {
     return this.activeTurns.get(sessionId)?.confirmationMode ?? null;
+  }
+
+  async resetSessionContext(
+    sessionId: string,
+  ): Promise<{ previousDshSessionId: string | null; nextDshSessionId: string | null }> {
+    const session = this.store.getSession(sessionId, 0);
+    if (!session) {
+      return { previousDshSessionId: null, nextDshSessionId: null };
+    }
+
+    const previousDshSessionId = this.resolveExistingDshSessionId(sessionId);
+
+    this.remoteEvidence.stopObservation(sessionId);
+    this.stopSession(sessionId);
+    const pendingCancel = this.pendingCancels.get(sessionId);
+    if (pendingCancel) {
+      await pendingCancel.catch((): void => undefined);
+    }
+
+    // Clear ephemeral runtime state while preserving model, thinking level,
+    // context window preference, and permission preset on the session.
+    this.lastCancelledTurnBySession.delete(sessionId);
+    this.sessionAllowedScopes.delete(sessionId);
+    this.sessionUnlockedCapabilities.delete(sessionId);
+    this.sessionResolvedContextTokens.delete(sessionId);
+    this.sessionBoundModels.delete(sessionId);
+
+    if (previousDshSessionId) {
+      this.trackInternalDshSessionId(previousDshSessionId);
+      this.externalSessionSync?.stopPassiveFollow(previousDshSessionId);
+      this.dshToCoworkSession.delete(previousDshSessionId);
+      this.liveProjectionsByDshSession.delete(previousDshSessionId);
+    }
+
+    let nextDshSessionId: string | null = null;
+    if (this.hostManager.isReady()) {
+      try {
+        const client = this.hostManager.getClient();
+        const requestedAgentPreset = session.dshAgentPreset?.trim();
+        const created = await client.createSession({
+          cwd: session.cwd,
+          ...(requestedAgentPreset && requestedAgentPreset !== DEFAULT_DSH_AGENT_PRESET_ID
+            ? { agentPreset: requestedAgentPreset }
+            : {}),
+        });
+        nextDshSessionId = created.sessionId;
+      } catch (error) {
+        console.warn(
+          `[DshRuntime] Failed to create replacement DSH session during reset for ${sessionId}:`,
+          error,
+        );
+      }
+    }
+
+    let dividerMessage: CoworkMessage | null = null;
+    this.store.runSessionTransaction(() => {
+      this.store.updateSession(sessionId, {
+        claudeSessionId: nextDshSessionId ? formatStoredDshSessionId(nextDshSessionId) : null,
+        goal: null,
+        ...(session.status === 'running' ? { status: 'idle' } : {}),
+      });
+      this.store.deleteContinuityCapsules?.([sessionId]);
+      dividerMessage = this.store.addMessage(sessionId, {
+        type: 'system',
+        content: '',
+        metadata: {
+          kind: CoworkSystemMessageKind.SessionReset,
+          ...(previousDshSessionId ? { previousDshSessionId } : {}),
+          ...(nextDshSessionId ? { dshSessionId: nextDshSessionId } : {}),
+        },
+      });
+    });
+
+    if (nextDshSessionId) {
+      this.dshToCoworkSession.set(nextDshSessionId, sessionId);
+      this.externalSessionSync?.stopPassiveFollow(nextDshSessionId);
+      this.externalSessionSync?.recordLocalBinding(
+        sessionId,
+        nextDshSessionId,
+        session.scheduledTaskId
+          ? CoworkSessionSource.Scheduled
+          : session.imPlatform
+            ? CoworkSessionSource.Im
+            : (session.source ?? CoworkSessionSource.Desktop),
+      );
+    } else {
+      this.externalSessionSync?.handleCoworkSessionDeleted(sessionId);
+    }
+
+    if (previousDshSessionId) {
+      // Remove retired DSH transcript files on disk so a subsequent restart
+      // cannot re-ingest the old DSH session as an external sidebar session.
+      // Full history remains preserved in LobsterAI's `cowork_messages`.
+      void this.hostManager.deleteSessionFiles(previousDshSessionId).catch((): void => undefined);
+    }
+
+    if (dividerMessage) {
+      this.emit('message', sessionId, dividerMessage);
+    }
+
+    this.emit('contextUsageUpdate', sessionId, {
+      sessionId,
+      usedTokens: 0,
+      percent: 0,
+      status: 'normal',
+      updatedAt: Date.now(),
+    });
+
+    console.log(
+      `[DshRuntime] Reset context in-place for session=${sessionId} oldDsh=${previousDshSessionId ?? 'none'} newDsh=${nextDshSessionId ?? 'lazy'}`,
+    );
+
+    return { previousDshSessionId, nextDshSessionId };
   }
 
   onSessionDeleted(sessionId: string): void {
@@ -3451,14 +3581,15 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           }
         }
 
+        const resetSlice = sliceMessagesAfterLastReset(priorMessages);
         const hasLegacyHistory = Boolean(
-          priorMessages.length > 0
+          resetSlice.messages.length > 0
           || session.goal
-          || (session.claudeSessionId && !isDshBackedSessionId(session.claudeSessionId)),
+          || (!resetSlice.hasResetBoundary && session.claudeSessionId && !isDshBackedSessionId(session.claudeSessionId)),
         );
         if (!isolatedScheduledRun && hasLegacyHistory) {
-          const capsule = this.store.getContinuityCapsule?.(sessionId) ?? null;
-          lazyBridgePrefix = buildLazyContextBridgePrefix(capsule, priorMessages, session.goal);
+          const capsule = resetSlice.hasResetBoundary ? null : (this.store.getContinuityCapsule?.(sessionId) ?? null);
+          lazyBridgePrefix = buildLazyContextBridgePrefix(capsule, resetSlice.messages, session.goal);
         }
       }
 

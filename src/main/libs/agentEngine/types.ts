@@ -297,6 +297,12 @@ export interface CoworkRuntime {
   restoreSessionObservation?(sessionId: string, remoteRunId: string, snapshot: CoworkSessionRecoverySnapshot, beforeApply?: () => void): boolean;
   getContextUsage?(sessionId: string): Promise<CoworkContextUsage | null>;
   compactContext?(sessionId: string): Promise<{ compacted: boolean; reason?: string; usage?: CoworkContextUsage | null }>;
+  /**
+   * Rotate the underlying engine context for an existing CoworkSession in place
+   * (used by IM `/new`, `/clear`, `/reset`) while keeping the same sidebar
+   * session, mapping, history transcript, model selection, and permission mode.
+   */
+  resetSessionContext?(sessionId: string): Promise<{ previousDshSessionId: string | null; nextDshSessionId: string | null }>;
   getForkCompactionSummary?(sessionId: string, beforeCreatedAt?: number): Promise<CoworkForkCompactionSummary | null>;
   stopSession(sessionId: string): void;
   stopDesktopSession?(sessionId: string, checkAccess?: () => void): Promise<boolean>;

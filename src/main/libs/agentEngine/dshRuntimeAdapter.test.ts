@@ -64,6 +64,7 @@ import {
   isDshBackedSessionId,
   resolveOfficeAgentPromptForTurn,
   resolveUnlockedCapabilitiesForTurn,
+  sliceMessagesAfterLastReset,
   translateLobsterGoalCommandToDsh,
 } from './dshRuntimeAdapter';
 import type { CoworkContextUsage } from './types';
@@ -4488,5 +4489,131 @@ describe('DshRuntimeAdapter', () => {
     ];
     await adapter.continueSession('cw-ovf-rollback', 'multi-step turn');
     expect(forkSession).not.toHaveBeenCalled();
+  });
+
+  test('resetSessionContext rotates DSH thread in place, removes retired files, inserts divider, and prevents Lazy Context Bridge leak', async () => {
+    const messages: CoworkMessage[] = [
+      { id: 'u-old', type: 'user', content: 'old secret question', timestamp: 1 },
+      { id: 'a-old', type: 'assistant', content: 'old secret answer', timestamp: 2 },
+    ];
+    const session: DshAdapterSessionRecord = {
+      id: 'cw-im-reset',
+      cwd: '/tmp/im-reset',
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}dsh-old-1`,
+      modelOverride: 'deepseek/deepseek-reasoner',
+      permissionPreset: DshPermissionPreset.ReadOnly,
+      imPlatform: 'feishu',
+      goal: {
+        objective: 'old goal',
+        status: CoworkGoalStatus.Active,
+        createdAt: 1,
+        updatedAt: 2,
+      },
+      messages,
+    };
+
+    const deleteContinuityCapsules = vi.fn();
+    const resetStore: DshCoworkStorePort = {
+      runSessionTransaction: (op) => op(),
+      getSession: (id) => (id === session.id ? { ...session, messages: [...messages] } : null),
+      addMessage: (_sid, msg) => {
+        const created: CoworkMessage = {
+          id: `sys-${messages.length + 1}`,
+          type: msg.type,
+          content: msg.content,
+          timestamp: Date.now(),
+          metadata: msg.metadata,
+        };
+        messages.push(created);
+        return created;
+      },
+      updateMessageContent: () => undefined,
+      updateSession: (_id, updates) => {
+        if (updates.claudeSessionId !== undefined) session.claudeSessionId = updates.claudeSessionId;
+        if (updates.goal !== undefined) session.goal = updates.goal;
+        if (updates.status !== undefined) session.status = updates.status;
+      },
+      getContinuityCapsule: () => ({
+        sessionId: session.id,
+        version: 1,
+        revision: 1,
+        updatedAt: 2,
+        lastSource: ContinuityCapsuleSource.Compaction,
+        summary: 'stale summary that must not leak',
+      } as never),
+      deleteContinuityCapsules,
+    };
+
+    const createSession = vi.fn(async () => ({ sessionId: 'dsh-fresh-2' }));
+    const deleteSessionFiles = vi.fn(async () => ({ ok: true }));
+    const promptSession = vi.fn(async () => ({ accepted: true }));
+    const fakeClient = {
+      createSession,
+      selectModel: vi.fn(async () => ({ selected: {} })),
+      promptSession,
+      onWaterfall: vi.fn(() => () => undefined),
+      followSession: vi.fn(async function* () {
+        yield { type: 'event', event: { type: 'turn/end', seq: 1, data: { reason: { kind: 'completed' } } } };
+      }),
+    } as unknown as DshTypertClient;
+
+    let hostReady = true;
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => hostReady),
+        getClient: vi.fn(() => fakeClient),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles,
+      },
+      store: resetStore,
+    });
+
+    const emittedMessages: CoworkMessage[] = [];
+    const emittedUsages: Array<{ usedTokens?: number; percent?: number }> = [];
+    adapter.on('message', (_sid, msg) => emittedMessages.push(msg));
+    adapter.on('contextUsageUpdate', (_sid, usage) => emittedUsages.push(usage));
+
+    // 1. Online reset creates fresh DSH session immediately, deletes old files, clears goal/capsule, preserves model/permission.
+    const onlineResult = await adapter.resetSessionContext(session.id);
+    expect(onlineResult).toEqual({
+      previousDshSessionId: 'dsh-old-1',
+      nextDshSessionId: 'dsh-fresh-2',
+    });
+    expect(session.claudeSessionId).toBe(`${DSH_SESSION_ID_PREFIX}dsh-fresh-2`);
+    expect(session.goal).toBeNull();
+    expect(session.modelOverride).toBe('deepseek/deepseek-reasoner');
+    expect(session.permissionPreset).toBe(DshPermissionPreset.ReadOnly);
+    expect(deleteContinuityCapsules).toHaveBeenCalledWith([session.id]);
+    expect(deleteSessionFiles).toHaveBeenCalledWith('dsh-old-1');
+    expect(adapter.isInternalDshSession('dsh-old-1')).toBe(true);
+    expect(emittedMessages.at(-1)?.metadata).toMatchObject({
+      kind: CoworkSystemMessageKind.SessionReset,
+      previousDshSessionId: 'dsh-old-1',
+      dshSessionId: 'dsh-fresh-2',
+    });
+    expect(emittedUsages.at(-1)).toMatchObject({ usedTokens: 0, percent: 0 });
+
+    // 2. Offline reset sets claudeSessionId = null and sliceMessagesAfterLastReset blocks Lazy Context Bridge leak!
+    hostReady = false;
+    const offlineResult = await adapter.resetSessionContext(session.id);
+    expect(offlineResult).toEqual({
+      previousDshSessionId: 'dsh-fresh-2',
+      nextDshSessionId: null,
+    });
+    expect(session.claudeSessionId).toBeNull();
+    expect(sliceMessagesAfterLastReset(messages)).toEqual({
+      hasResetBoundary: true,
+      messages: [],
+    });
+
+    // When DSH comes back online for the next turn, prompt must NOT contain old history or stale capsule!
+    hostReady = true;
+    createSession.mockResolvedValueOnce({ sessionId: 'dsh-fresh-3' });
+    await adapter.continueSession(session.id, 'fresh prompt');
+    expect(promptSession).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: 'dsh-fresh-3',
+      content: [{ type: 'text', text: 'fresh prompt' }],
+    }));
   });
 });

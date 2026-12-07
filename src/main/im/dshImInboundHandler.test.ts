@@ -4,11 +4,12 @@ import { EventEmitter } from 'events';
 import { describe, expect, test, vi } from 'vitest';
 
 import { CoworkErrorI18nKey } from '../../common/coworkErrorClassify';
-import { DSH_APPROVAL_REQUEST_ID_PREFIX, RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
+import { CoworkSystemMessageKind } from '../../common/coworkSystemMessages';
+import { DSH_APPROVAL_REQUEST_ID_PREFIX, DshPermissionPreset, RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
 import { ImReplyFeedbackPhase } from '../../shared/im/replyFeedback';
 import { ImPeerKind } from '../../shared/platform';
 import { ProviderName } from '../../shared/providers/constants';
-import type { CoworkMessage, CoworkSession } from '../coworkStore';
+import type { CoworkMessage, CoworkSession, CreateCoworkSessionOptions } from '../coworkStore';
 import { getLanguage, setLanguage, t } from '../i18n';
 import type { CoworkLocalMediaAttachment, PermissionResult } from '../libs/agentEngine/types';
 import {
@@ -18,6 +19,7 @@ import {
   formatImTurnErrorReply,
   parseDshImInboundEvent,
 } from './dshImInboundHandler';
+import { ImModelEntryKind, ImModelSourceKind } from './imModelCatalog';
 import type { IMSessionMapping, Platform } from './types';
 
 vi.mock('electron', () => ({ app: { getAppPath: () => process.cwd(), getPath: () => '/private/tmp' } }));
@@ -50,6 +52,15 @@ function createFixture(options?: {
   ) => string | null;
   mediaCoalesceMs?: number;
   maxCoalesceWaitMs?: number;
+  commandDeps?: Partial<Pick<
+    DshImInboundHandlerDeps,
+    | 'listAvailableModels'
+    | 'resolveEffectiveModel'
+    | 'applyModelSelection'
+    | 'resetModelToDefault'
+    | 'getPermissionPreset'
+    | 'setPermissionPreset'
+  >>;
 }) {
   const sessions = new Map<string, CoworkSession>();
   const mappings = new Map<string, IMSessionMapping>();
@@ -57,8 +68,20 @@ function createFixture(options?: {
 
   const coworkStore = {
     getSession: vi.fn((id: string) => sessions.get(id) ?? null),
-    updateSession: vi.fn((id: string, updates: { title: string }) => {
+    updateSession: vi.fn((id: string, updates: Partial<CoworkSession>) => {
       Object.assign(sessions.get(id)!, updates);
+    }),
+    addMessage: vi.fn((
+      sessionId: string,
+      message: { type: CoworkMessage['type']; content: string; metadata?: Record<string, unknown> },
+    ) => {
+      const msg: CoworkMessage = {
+        id: `msg-${Math.random().toString(36).slice(2)}`,
+        timestamp: Date.now(),
+        ...message,
+      };
+      sessions.get(sessionId)?.messages.push(msg);
+      return msg;
     }),
     createSession: vi.fn((
       title: string,
@@ -67,6 +90,8 @@ function createFixture(options?: {
       executionMode: 'auto' | 'local' | 'sandbox' = 'auto',
       _activeSkillIds?: string[],
       agentId = 'main',
+      modelOverride = '',
+      createOptions?: CreateCoworkSessionOptions,
     ): CoworkSession => {
       const id = `cowork-session-${nextSessionIdx++}`;
       const session: CoworkSession = {
@@ -80,6 +105,9 @@ function createFixture(options?: {
         executionMode,
         activeSkillIds: [],
         agentId,
+        modelOverride,
+        thinkingLevel: createOptions?.thinkingLevel,
+        permissionPreset: createOptions?.permissionPreset,
         messages: [],
         createdAt: Date.now(),
         updatedAt: Date.now(),
@@ -159,6 +187,7 @@ function createFixture(options?: {
     persistInboundImage: options?.persistInboundImage,
     mediaCoalesceMs: options?.mediaCoalesceMs ?? 0,
     ...(options?.maxCoalesceWaitMs !== undefined ? { maxCoalesceWaitMs: options.maxCoalesceWaitMs } : {}),
+    ...(options?.commandDeps ?? {}),
   });
 
   const pushMessage = (sessionId: string, msg: Partial<CoworkMessage> & { id: string; type: CoworkMessage['type']; content: string }) => {
@@ -277,9 +306,11 @@ describe('DshImInboundHandler', () => {
     const turn = handler.enqueue({ ...event, text: 'hello' });
     await vi.waitFor(() => expect(runtime.startSession).toHaveBeenCalledTimes(1));
     await handler.enqueue({ ...event, text: '/help' });
-    expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({ text: t('imWeixinCommandHelp') }));
+    expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({
+      text: expect.stringContaining(t('imCommandHelpTitle')),
+    }));
     await handler.enqueue({ ...event, chatId: 'someone-else', text: '/stop' });
-    expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({ text: t('imWeixinNothingToStop') }));
+    expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({ text: t('imCommandNothingToStop') }));
     expect(runtime.stopSession).not.toHaveBeenCalled();
     await handler.enqueue({ ...event, text: '/stop' });
     await turn;
@@ -288,11 +319,11 @@ describe('DshImInboundHandler', () => {
     expect(coworkStore.createSession).toHaveBeenCalledTimes(1);
   });
 
-  test('Weixin reports a native goal query that produced no assistant message', async () => {
+  test.each([RetainedImPlatform.Weixin, RetainedImPlatform.Feishu, RetainedImPlatform.Telegram])('%s reports a native goal query that produced no assistant message', async (platform) => {
     const { handler, runtime, sendReply } = createFixture();
     runtime.startSession.mockImplementationOnce(async (id: string) => { runtime.emit('complete', id); });
-    await handler.enqueue({ platform: RetainedImPlatform.Weixin, chatId: 'owner', text: '/goal' });
-    expect(sendReply).toHaveBeenCalledWith(expect.objectContaining({ text: t('imWeixinNoGoal') }));
+    await handler.enqueue({ platform, chatId: 'owner', text: '/goal' });
+    expect(sendReply).toHaveBeenCalledWith(expect.objectContaining({ text: t('imCommandNoGoal') }));
   });
 
   test('Weixin stop cancels a buffered image before model dispatch', async () => {
@@ -307,22 +338,25 @@ describe('DshImInboundHandler', () => {
     expect(runtime.startSession).not.toHaveBeenCalled();
   });
 
-  test.each(['/new', '/reset'])('Weixin %s rotates the persisted mapping before the following queued turn', async command => {
-    const { handler, coworkStore, imStore, runtime, sendReply } = createFixture();
-    const old = coworkStore.createSession('original', '/tmp/workspace');
+  test.each(['/new', '/reset'])('Weixin %s resets context in place before the following queued turn without duplicating the sidebar session', async command => {
+    const { handler, coworkStore, imStore, runtime, sendReply, sessions } = createFixture();
+    const existing = coworkStore.createSession('original', '/tmp/workspace');
+    existing.claudeSessionId = 'dsh:prior-thread';
     const event = { platform: RetainedImPlatform.Weixin, chatId: 'owner' };
-    imStore.createSessionMapping('owner', RetainedImPlatform.Weixin, old.id);
+    imStore.createSessionMapping('owner', RetainedImPlatform.Weixin, existing.id);
     const reset = handler.enqueue({ ...event, text: command, messageId: 'reset' });
     const followUp = handler.enqueue({ ...event, text: 'hello', messageId: 'next' });
     await vi.waitFor(() => expect(runtime.continueSession).toHaveBeenCalledTimes(1));
     const current = imStore.getSessionMapping('owner', RetainedImPlatform.Weixin)!.coworkSessionId;
-    expect(current).not.toBe(old.id);
+    expect(current).toBe(existing.id);
+    expect(sessions.size).toBe(1);
     expect(coworkStore.getSession(current)?.claudeSessionId).toBeNull();
+    expect(coworkStore.getSession(current)?.messages.at(-1)?.metadata?.kind).toBe(CoworkSystemMessageKind.SessionReset);
     expect(runtime.continueSession).toHaveBeenCalledWith(current, 'hello', expect.objectContaining({
       imDeliveryInstruction: expect.stringContaining('MEDIA:./'),
     }));
     expect(runtime.startSession).not.toHaveBeenCalled();
-    expect(sendReply).toHaveBeenCalledWith(expect.objectContaining({ text: t('imNewSessionStarted') }));
+    expect(sendReply).toHaveBeenCalledWith(expect.objectContaining({ text: t('imCommandNewSessionCreated') }));
     runtime.emit('complete', current);
     await Promise.all([reset, followUp]);
   });
@@ -1329,6 +1363,121 @@ describe('DshImInboundHandler', () => {
       text: '缓存已清理完成。',
       replyContext: { contextToken: 'ctx-approval-reply' },
     });
+    handler.dispose();
+  });
+
+  test('supports /stop cancelling pending approval and /new <prompt> inheriting model across all IM platforms', async () => {
+    const applyModelSelection = vi.fn();
+    const setPermissionPreset = vi.fn();
+    const { handler, runtime, coworkStore, imStore, sendReply, pushMessage } = createFixture({
+      commandDeps: {
+        listAvailableModels: async () => [
+          {
+            kind: ImModelEntryKind.Custom,
+            ref: 'deepseek/deepseek-reasoner',
+            label: 'DeepSeek Reasoner',
+            providerLabel: 'deepseek',
+          },
+        ],
+        resolveEffectiveModel: (session) => session?.modelOverride
+          ? { ref: session.modelOverride, label: session.modelOverride, source: ImModelSourceKind.Session }
+          : null,
+        applyModelSelection: async (sessionId, entry) => {
+          applyModelSelection(sessionId, entry.ref);
+          coworkStore.updateSession(sessionId, { modelOverride: entry.ref });
+          return { displayLabel: entry.label };
+        },
+        setPermissionPreset: async (preset, sessionId) => {
+          setPermissionPreset(preset, sessionId);
+          coworkStore.updateSession(sessionId, { permissionPreset: preset });
+        },
+      },
+    });
+
+    // 1. Switch model and permission on Feishu before starting a conversation.
+    const feishuEvent = {
+      platform: RetainedImPlatform.Feishu,
+      instanceId: 'fs-1',
+      chatId: 'oc_dm_1',
+      senderId: 'ou_user_1',
+      chatType: 'direct' as const,
+    };
+    await handler.enqueue({ ...feishuEvent, text: '/model 1', messageId: 'm-model' });
+    expect(applyModelSelection).toHaveBeenCalledWith('cowork-session-1', 'deepseek/deepseek-reasoner');
+
+    await handler.enqueue({ ...feishuEvent, text: '/permission 只读', messageId: 'm-perm' });
+    expect(setPermissionPreset).toHaveBeenCalledWith(DshPermissionPreset.ReadOnly, 'cowork-session-1');
+
+    // 2. Start a turn that pauses for approval, then cancel it with `/stop`.
+    let resolveApprovalEmitted!: () => void;
+    const approvalEmitted = new Promise<void>(resolve => { resolveApprovalEmitted = resolve; });
+    runtime.continueSession.mockImplementationOnce(async (sessionId: string) => {
+      runtime.emit('permissionRequest', sessionId, {
+        requestId: `${DSH_APPROVAL_REQUEST_ID_PREFIX}stop-check`,
+        toolName: 'bash',
+        toolInput: { command: 'echo hi' },
+      });
+      resolveApprovalEmitted();
+    });
+
+    const blockedTurn = handler.enqueue({ ...feishuEvent, text: 'run something', messageId: 'm-run' });
+    await approvalEmitted;
+
+    await handler.enqueue({ ...feishuEvent, text: '/stop', messageId: 'm-stop' });
+    await blockedTurn;
+
+    expect(runtime.respondToPermission).toHaveBeenCalledWith(
+      `${DSH_APPROVAL_REQUEST_ID_PREFIX}stop-check`,
+      expect.objectContaining({ behavior: 'deny' }),
+    );
+    expect(runtime.stopSession).toHaveBeenCalledWith('cowork-session-1');
+    expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({
+      platform: RetainedImPlatform.Feishu,
+      text: t('imCommandStopRequested'),
+    }));
+
+    // 3. `/new <prompt>` resets context in place while keeping the same sidebar session, model & permission, and runs the prompt!
+    coworkStore.updateSession('cowork-session-1', { claudeSessionId: 'dsh:prior-feishu' });
+    runtime.continueSession.mockImplementationOnce(async (sessionId: string, prompt: string) => {
+      pushMessage(sessionId, { id: 'a-new', type: 'assistant', content: `reply:${prompt}` });
+      runtime.emit('complete', sessionId);
+    });
+    await handler.enqueue({ ...feishuEvent, text: '/new 帮我写测试', messageId: 'm-new-prompt' });
+
+    const boundId = imStore.getSessionMapping('direct:oc_dm_1', 'feishu:fs-1' as Platform, 'main')?.coworkSessionId;
+    expect(boundId).toBe('cowork-session-1');
+    const kept = coworkStore.getSession('cowork-session-1');
+    expect(kept?.claudeSessionId).toBeNull();
+    expect(kept?.modelOverride).toBe('deepseek/deepseek-reasoner');
+    expect(kept?.permissionPreset).toBe(DshPermissionPreset.ReadOnly);
+    expect(kept?.messages.some(m => m.type === 'system' && m.metadata?.kind === CoworkSystemMessageKind.SessionReset)).toBe(true);
+    expect(runtime.continueSession).toHaveBeenLastCalledWith(
+      'cowork-session-1',
+      '帮我写测试',
+      expect.any(Object),
+    );
+    expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({
+      platform: RetainedImPlatform.Feishu,
+      text: 'reply:帮我写测试',
+    }));
+
+    // 4. parseDshImInboundEvent preserves commandText, addressed, and botUsername metadata.
+    expect(parseDshImInboundEvent({
+      platform: 'telegram',
+      instanceId: 'tg-1',
+      chatId: '-1001',
+      chatType: 'group',
+      text: '[引用: hi]\n/status@MyBot',
+      commandText: '/status@MyBot',
+      addressed: true,
+      botUsername: 'MyBot',
+    })).toMatchObject({
+      platform: 'telegram',
+      commandText: '/status@MyBot',
+      addressed: true,
+      botUsername: 'MyBot',
+    });
+
     handler.dispose();
   });
 });

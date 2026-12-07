@@ -229,7 +229,8 @@ import { mediaServerFailureFields } from '../shared/media/usage';
 import { hasLayerDecompositionWarning } from '../shared/media/warnings';
 import { canonicalizeMediaModelId, HAPPYHORSE_1_1_MODEL_ID, mediaModelDisplayName } from '../shared/mediaModelAliases';
 import {
-  type ModelPresetId,
+  type AvailableModelPreset,
+  ModelPresetId,
   modelPresetModelId,
   parseModelPresetId,
   parseModelPresetModelId,
@@ -297,7 +298,7 @@ import { MessageSpeechController } from './conversation/messageSpeechController'
 import { WorkspaceReviewSourceStore } from './conversation/reviewSource';
 import { isScopedReview, ScopedReviewStore } from './conversation/scopedReview';
 import { bindCoworkTurnOutcomes } from './conversation/turnOutcomes';
-import { type CoworkForkContextMessage, type CoworkMessage, CoworkStore } from './coworkStore';
+import { type CoworkForkContextMessage, type CoworkMessage, type CoworkSession, CoworkStore } from './coworkStore';
 import { DesktopCompanionManager } from './desktopCompanion/desktopCompanionManager';
 import { CompanionLanguageClient } from './desktopCompanion/languageToolClient';
 import { CompanionQuickAnswerService } from './desktopCompanion/quickAnswerService';
@@ -324,6 +325,12 @@ import { getLanguage, setLanguage, t } from './i18n';
 import { IMGatewayConfig, IMGatewayManager } from './im';
 import { DshImInboundHandler, parseDshImInboundEvent } from './im/dshImInboundHandler';
 import { assertImConnectivityAccess, assertImInstanceAccess, canManageImPlatform, visibleImStatus } from './im/imConfigOwnership';
+import {
+  buildImModelCatalogEntries,
+  type ImCustomProviderInput,
+  ImModelSourceKind,
+  type ImServerModelInput,
+} from './im/imModelCatalog';
 import {
   approvePairingCode,
   listPairingRequests,
@@ -2333,6 +2340,13 @@ let resolveVirtualModelPresetForSync:
 let createRealtimeAsrSessionForIm:
   | ((options?: AsrRealtimeSessionRequest) => Promise<AsrRealtimeSessionResult>)
   | null = null;
+let imCommandModelBridge: {
+  hasAuth: () => boolean;
+  listPresets: () => Promise<AvailableModelPreset[]>;
+  loadServerModels: () => Promise<ImServerModelInput[]>;
+  choosePreset: (sessionId: string, presetId: ModelPresetId) => Promise<CoworkSession | null>;
+  patchSessionModel: (sessionId: string, rawModel: string, sourceId: string) => Promise<CoworkSession>;
+} | null = null;
 
 let dshBootstrap: DshBootstrap | null = null;
 let coworkEngineRouter: CoworkEngineRouter | null = null;
@@ -4167,6 +4181,126 @@ const getIMGatewayManager = () => {
       },
       persistInboundImage: (sessionId, attachment) =>
         getCoworkImageOriginals().persistInboundImage(sessionId, attachment),
+      receiptStore: imGatewayManager.getIMStore().getCommandReceiptStore(),
+      getAgentName: (agentId) => store.getAgent(agentId)?.name,
+      listAvailableModels: async () => {
+        const hasAuth = Boolean(imCommandModelBridge?.hasAuth());
+        const [presets, serverModels] = hasAuth && imCommandModelBridge
+          ? await Promise.all([
+              imCommandModelBridge.listPresets().catch(() => [] as AvailableModelPreset[]),
+              imCommandModelBridge.loadServerModels().catch(() => getAllServerModelMetadata()),
+            ])
+          : [[] as AvailableModelPreset[], getAllServerModelMetadata()];
+
+        const customMap = new Map<string, ImCustomProviderInput>();
+        for (const provider of resolveAllEnabledProviderConfigs()) {
+          for (const model of provider.models) {
+            const selection = buildProviderSelection({
+              apiKey: provider.apiKey,
+              baseURL: provider.baseURL,
+              modelId: model.id,
+              apiType: provider.apiType,
+              providerName: provider.providerName,
+              authType: provider.authType,
+              codingPlanEnabled: provider.codingPlanEnabled,
+              supportsImage: model.supportsImage,
+              modelName: model.name,
+            });
+            let bucket = customMap.get(selection.providerId);
+            if (!bucket) {
+              bucket = {
+                providerKey: selection.providerId,
+                enabled: true,
+                apiKey: provider.apiKey || 'configured',
+                baseUrl: provider.baseURL,
+                authType: provider.authType,
+                models: [],
+              };
+              customMap.set(selection.providerId, bucket);
+            }
+            bucket.models!.push({ id: selection.sessionModelId, name: model.name });
+          }
+        }
+
+        return buildImModelCatalogEntries({
+          presets,
+          serverModels,
+          customProviders: Array.from(customMap.values()),
+        });
+      },
+      resolveEffectiveModel: (session, agentId) => {
+        if (session?.modelPresetId) {
+          const virtualId = modelPresetModelId(session.modelPresetId);
+          const presetLabel = session.modelPresetId === ModelPresetId.Balanced
+            ? t('imCommandModelPresetBalanced')
+            : t('imCommandModelPresetUltimate');
+          const override = session.modelOverride?.trim() || '';
+          const actualSuffix = override && !override.endsWith(`/${virtualId}`) ? ` → ${override}` : '';
+          return {
+            ref: override || `${OpenClawProviderId.LobsteraiServer}/${virtualId}`,
+            label: `${presetLabel} (${virtualId})${actualSuffix}`,
+            source: ImModelSourceKind.Session,
+            ...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
+          };
+        }
+        if (session?.modelOverride?.trim()) {
+          const ref = normalizeOpenClawModelRef(session.modelOverride.trim());
+          return {
+            ref,
+            label: ref,
+            source: ImModelSourceKind.Session,
+            ...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
+          };
+        }
+        const agent = store.getAgent(agentId);
+        const agentModel = agent && agent.modelSelectionMode !== AgentModelSelectionMode.Inherit
+          ? agent.model?.trim()
+          : '';
+        if (agentModel) {
+          const ref = normalizeOpenClawModelRef(agentModel);
+          return { ref, label: ref, source: ImModelSourceKind.Agent };
+        }
+        const defaultRef = resolveDefaultAgentModelRef();
+        if (defaultRef) {
+          const ref = normalizeOpenClawModelRef(defaultRef);
+          return { ref, label: ref, source: ImModelSourceKind.Default };
+        }
+        return null;
+      },
+      applyModelSelection: async (sessionId, entry, context) => {
+        if (!imCommandModelBridge) {
+          throw new Error('Model switching service is not initialized');
+        }
+        if (entry.presetId) {
+          await imCommandModelBridge.choosePreset(sessionId, entry.presetId);
+        } else {
+          await imCommandModelBridge.patchSessionModel(sessionId, entry.ref, context.sourceId);
+        }
+        BrowserWindow.getAllWindows().forEach(win => {
+          if (!win.isDestroyed()) {
+            win.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds: [sessionId] });
+          }
+        });
+        return { displayLabel: entry.label };
+      },
+      resetModelToDefault: async (sessionId, context) => {
+        if (!imCommandModelBridge) {
+          throw new Error('Model switching service is not initialized');
+        }
+        await imCommandModelBridge.patchSessionModel(sessionId, '', context.sourceId);
+        BrowserWindow.getAllWindows().forEach(win => {
+          if (!win.isDestroyed()) {
+            win.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds: [sessionId] });
+          }
+        });
+      },
+      getPermissionPreset: (sessionId) => getDshBootstrap().getPermissionPreset(sessionId).preset,
+      setPermissionPreset: async (preset, sessionId, context) => {
+        const owner = store.remote.sourceOwner(context.sourceId);
+        await getDshBootstrap().setPermissionPreset(preset, sessionId, () => {
+          store.remote.assertActor(sessionId, owner);
+        });
+      },
     });
     imInboundHandler = dshImInboundHandler;
 
@@ -9585,6 +9719,57 @@ if (!gotTheLock) {
     },
     t,
   });
+
+  imCommandModelBridge = {
+    hasAuth: () => Boolean(getAuthTokens()),
+    listPresets: () => modelPresetClient.available(),
+    loadServerModels: () => loadAvailableServerModels({ reason: 'im-model-command', awaitConfigSync: false }),
+    choosePreset: (sessionId, presetId) => modelPresetSelection.choose(sessionId, presetId, false, false),
+    patchSessionModel: async (sessionId, rawModel, sourceId) => {
+      const cowork = getCoworkStore();
+      const owner = cowork.remote.sourceOwner(sourceId);
+      cowork.remote.assertActor(sessionId, owner);
+      const previousSession = cowork.getSession(sessionId);
+      const normalizedModel = rawModel.trim() ? normalizeOpenClawModelRef(rawModel.trim()) : '';
+      const contextOwner = getContextWindowOwnerKey();
+      const targetProvider = normalizedModel && normalizedModel.includes('/')
+        ? canonicalizeDshProviderId(normalizedModel.slice(0, normalizedModel.indexOf('/')))
+        : '';
+      const isPlanTargetModel = targetProvider === OpenClawProviderId.LobsteraiServer;
+      const targetModelId = normalizedModel.includes('/')
+        ? normalizedModel.slice(normalizedModel.indexOf('/') + 1)
+        : '';
+      const contextOverride = normalizedModel
+        && isPlanTargetModel
+        && isManualContextWindowSession(previousSession ?? {})
+        ? rememberedContextWindow(
+            getStore(),
+            contextOwner,
+            targetModelId,
+            undefined,
+            selectableContextWindows(getServerModelMetadata(targetModelId)),
+          )
+        : null;
+      await remoteSessionCommands!.patchConfiguration(
+        sessionId,
+        {
+          model: normalizedModel,
+          contextWindow: contextOverride ? userContextWindowSelection(contextOverride) : null,
+        },
+        {
+          modelPresetId: null,
+          contextWindowOverride: contextOverride,
+          contextWindowOwnerKey: contextOverride ? contextOwner : null,
+        },
+      );
+      cowork.remote.assertActor(sessionId, owner);
+      const updated = cowork.getSession(sessionId);
+      if (!updated) {
+        throw new Error(`Session ${sessionId} not found`);
+      }
+      return recordSessionModelChange(cowork, previousSession, updated);
+    },
+  };
 
   ipcMain.handle(AuthIpcChannel.GetModels, async () => {
     try {
