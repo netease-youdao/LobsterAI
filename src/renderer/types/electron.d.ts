@@ -1,4 +1,3 @@
-import type { ContextMaintenanceEvent } from '../../shared/cowork/contextMaintenance';
 import type { OwnershipApi } from '@shared/ownership/types';
 import type { RemoteSettingsApi } from '@shared/remote/constants';
 import type { QuestionDecisionOutcome } from '@shared/remote/questions';
@@ -110,6 +109,7 @@ import type {
   CoworkSessionsChangedPayload,
   CoworkUserMemoryEntry as SharedCoworkUserMemoryEntry,
 } from '../../shared/cowork/constants';
+import type { ContextMaintenanceEvent } from '../../shared/cowork/contextMaintenance';
 import type { CoworkGoal } from '../../shared/cowork/goal';
 import type { CoworkTurnUsage, CoworkTurnUsageAnchor } from '../../shared/cowork/llmTurnUsage';
 import type { MessageSpeechBridge } from '../../shared/cowork/messageSpeech';

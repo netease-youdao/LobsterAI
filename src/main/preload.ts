@@ -1,4 +1,3 @@
-import type { ContextMaintenanceEvent } from '../shared/cowork/contextMaintenance';
 import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
 
 import type { GenerateSessionTitleRequest } from '../common/sessionTitle';
@@ -103,6 +102,7 @@ import {
   type CoworkMemoryStatusFilter,
   type CoworkSessionsChangedPayload,
 } from '../shared/cowork/constants';
+import type { ContextMaintenanceEvent } from '../shared/cowork/contextMaintenance';
 import type { CoworkTurnUsage } from '../shared/cowork/llmTurnUsage';
 import type { CoworkSearchMessageCursor } from '../shared/cowork/search';
 import type { CoworkSessionFilterQuery } from '../shared/cowork/sessionFilter';

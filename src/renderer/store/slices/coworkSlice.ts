@@ -1,4 +1,3 @@
-import type { ContextMaintenanceEvent, ManualCompactionRequest } from '../../../shared/cowork/contextMaintenance';
 import { createSlice, PayloadAction } from '@reduxjs/toolkit';
 
 import type { ApprovalState } from '../../../shared/cowork/approval';
@@ -12,6 +11,7 @@ import {
   type CoworkBtwThread,
 } from '../../../shared/cowork/btw';
 import { COWORK_TEMP_SESSION_ID_PREFIX } from '../../../shared/cowork/constants';
+import type { ContextMaintenanceEvent, ManualCompactionRequest } from '../../../shared/cowork/contextMaintenance';
 import type { CoworkGoal } from '../../../shared/cowork/goal';
 import type { CoworkTurnUsage, CoworkTurnUsageAnchor } from '../../../shared/cowork/llmTurnUsage';
 import {

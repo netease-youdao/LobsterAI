@@ -1,4 +1,3 @@
-import type { ManualCompactionRequest } from '../../../shared/cowork/contextMaintenance';
 import type { OpenClawSessionPatch } from '../../../common/openclawSession';
 import type { UsageContext } from '../../../shared/analytics/usage';
 import type { CoworkStagedAttachmentInput } from '../../../shared/attachments/types';
@@ -9,6 +8,7 @@ import type {
   CoworkBtwEntry,
   CoworkBtwSubmitResponse,
 } from '../../../shared/cowork/btw';
+import type { ManualCompactionRequest } from '../../../shared/cowork/contextMaintenance';
 import type { CoworkGoal } from '../../../shared/cowork/goal';
 import type { CoworkImageAttachmentPayload } from '../../../shared/cowork/imageAttachments';
 import type { CoworkMessageEditRequest, CoworkMessageVersionSwitchRequest } from '../../../shared/cowork/messageEdit';
