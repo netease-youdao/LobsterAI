@@ -1445,6 +1445,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const isContextMaintenance = useSelector((state: RootState) =>
     currentSession?.id ? state.cowork.contextMaintenanceSessionIds.includes(currentSession.id) : false
   );
+  const manualCompactionStartedAt = useSelector((state: RootState) =>
+    isContextMaintenance && currentSession ? state.cowork.manualCompactionStartedAt?.[currentSession.id] : undefined
+  );
   const isContextBusy = isContextCompacting || isContextMaintenance;
   const isSessionBusy = isStreaming || isContextMaintenance;
   const compactActionState = resolveContextCompactActionState({
@@ -7026,9 +7029,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             resolveLocalFilePath={resolveLocalFilePath}
             localServiceDirectory={currentSession?.cwd}
             showActivityIndicator={!recovery}
-            activityStatusOverride={
-              activityStatusOverride
-            }
+            activityStatusOverride={activityStatusOverride}
+            activityStartedAt={manualCompactionStartedAt}
             showCopyButtons={!isStreaming}
             completedGoal={
               currentSession.goal?.status === CoworkGoalStatus.Complete
@@ -7164,9 +7166,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                   );
                 }}
                 showActivityIndicator={showActivityIndicator}
-                activityStatusOverride={
-                  activityStatusOverride
-                }
+                activityStatusOverride={activityStatusOverride}
+                activityStartedAt={manualCompactionStartedAt}
                 awaitingRunStart={isAwaitingRunStart}
                 showCopyButtons={!isStreaming || !isLastTurn}
                 compactMeta={isArtifactPanelVisible && !isExportingImage}

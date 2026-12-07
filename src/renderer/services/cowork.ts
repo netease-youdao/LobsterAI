@@ -909,7 +909,7 @@ class CoworkService {
     }
 
     console.log(`[CoworkService] manual context compaction started for session ${sessionId}.`);
-    store.dispatch(setContextCompacting({ sessionId, compacting: true }));
+    store.dispatch(setContextCompacting({ sessionId, compacting: true, startedAt: Date.now() }));
     this.clearContextCompactionWatchdog(sessionId);
     this.contextCompactionWatchdogs.set(sessionId, setTimeout(() => {
       console.warn(`[CoworkService] manual context compaction watchdog cleared stale state for session ${sessionId}.`);

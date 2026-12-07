@@ -119,6 +119,7 @@ interface CoworkState {
   isStreaming: boolean;
   contextUsageBySessionId: Record<string, CoworkContextUsage>;
   compactingSessionIds: string[];
+  manualCompactionStartedAt?: Partial<Record<string, number>>;
   contextMaintenanceSessionIds: string[];
   notifiedCompactionBySessionId: Record<string, number>;
   messageRailIndexBySessionId: Record<string, CoworkMessageRailIndexItem[]>;
@@ -1300,13 +1301,18 @@ const coworkSlice = createSlice({
       state.contextUsageBySessionId[action.payload.sessionId] = action.payload;
     },
 
-    setContextCompacting(state, action: PayloadAction<{ sessionId: string; compacting: boolean }>) {
+    setContextCompacting(state, action: PayloadAction<{ sessionId: string; compacting: boolean; startedAt?: number }>) {
       const { sessionId, compacting } = action.payload;
       const existing = state.compactingSessionIds.includes(sessionId);
       if (compacting && !existing) {
         state.compactingSessionIds.push(sessionId);
+        if (action.payload.startedAt !== undefined) {
+          state.manualCompactionStartedAt ??= {};
+          state.manualCompactionStartedAt[sessionId] = action.payload.startedAt;
+        }
       } else if (!compacting && existing) {
         state.compactingSessionIds = state.compactingSessionIds.filter(id => id !== sessionId);
+        if (!state.contextMaintenanceSessionIds.includes(sessionId)) delete state.manualCompactionStartedAt?.[sessionId];
       }
     },
 
@@ -1317,6 +1323,7 @@ const coworkSlice = createSlice({
         state.contextMaintenanceSessionIds.push(sessionId);
       } else if (!active && existing) {
         state.contextMaintenanceSessionIds = state.contextMaintenanceSessionIds.filter(id => id !== sessionId);
+        delete state.manualCompactionStartedAt?.[sessionId];
       }
     },
 
