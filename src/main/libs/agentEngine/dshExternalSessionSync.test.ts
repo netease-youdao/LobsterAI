@@ -130,7 +130,7 @@ function createHarness(options: {
       }
       if (updates.status !== undefined) s.status = updates.status;
     },
-    hasMessage: (sessionId, messageId) => Boolean(sessions.get(sessionId)?.messages.some((m) => m.id === messageId)),
+    hasStoredMessage: (messageId) => [...sessions.values()].some(s => s.messages.some(message => message.id === messageId)),
     getMaxMessageTimestamp: (sessionId) => {
       const msgs = sessions.get(sessionId)?.messages ?? [];
       if (msgs.length === 0) return null;

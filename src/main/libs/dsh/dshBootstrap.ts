@@ -216,7 +216,8 @@ export interface DshBootstrapOptions {
     createSession?: CoworkStore['createSession'];
     addExternalMessage?: DshExternalSyncCoworkStorePort['addMessage'];
     updateExternalSession?: DshExternalSyncCoworkStorePort['updateSession'];
-    hasMessage?: CoworkStore['hasMessage'];
+    hasStoredMessage?: CoworkStore['hasStoredMessage'];
+    suppressLegacyDshReimport?: CoworkStore['suppressLegacyDshReimport'];
     getMaxMessageTimestamp?: CoworkStore['getMaxMessageTimestamp'];
     listAgents?: CoworkStore['listAgents'];
     forkSession?: (options: CoworkForkSessionOptions) => CoworkSession;
@@ -838,7 +839,8 @@ export class DshBootstrap {
             options.coworkStore.updateSession(sessionId, updates);
           }
         },
-        hasMessage: options.coworkStore.hasMessage,
+        hasStoredMessage: options.coworkStore.hasStoredMessage,
+        suppressLegacyDshReimport: options.coworkStore.suppressLegacyDshReimport,
         getMaxMessageTimestamp: options.coworkStore.getMaxMessageTimestamp,
         listAgents: options.coworkStore.listAgents,
       };

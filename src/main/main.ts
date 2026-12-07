@@ -2530,7 +2530,10 @@ const getDshBootstrap = (): DshBootstrap => {
         getLatestUserMessage: sessionId => storeInstance.getLatestUserMessage(sessionId),
         getTranscriptPageRows: storeInstance.getTranscriptPageRows.bind(storeInstance),
         getMessage: (sessionId, messageId) => storeInstance.getMessage(sessionId, messageId),
-        hasMessage: (sessionId, messageId) => storeInstance.hasMessage(sessionId, messageId),
+        hasStoredMessage: (messageId) => storeInstance.hasStoredMessage(messageId),
+        suppressLegacyDshReimport: (dshSessionId, messageIds, sessionId) => (
+          storeInstance.suppressLegacyDshReimport(dshSessionId, messageIds, sessionId)
+        ),
         getMaxMessageTimestamp: sessionId => storeInstance.getMaxMessageTimestamp(sessionId),
         listAgents: () => storeInstance.listVisibleAgents(storeInstance.remoteCreationOwner()),
         createSession: (
