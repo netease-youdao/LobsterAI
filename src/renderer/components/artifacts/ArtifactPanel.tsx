@@ -4758,12 +4758,17 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
     }
     try {
       if (await refreshOpenOfficeEditor(selectedArtifact.filePath)) return;
-      // Pages and images load from the file itself; a new version makes them load it again.
-      if (selectedArtifact.type === ArtifactTypeValue.Html || selectedArtifact.type === ArtifactTypeValue.Image) {
+      // Pages, images, and documents load from the file itself; a new version makes them reload cleanly.
+      if (
+        selectedArtifact.type === ArtifactTypeValue.Html
+        || selectedArtifact.type === ArtifactTypeValue.Image
+        || selectedArtifact.type === ArtifactTypeValue.Document
+      ) {
         dispatch(addArtifact({
           sessionId: selectedArtifact.sessionId,
           artifact: {
             ...selectedArtifact,
+            content: '',
             contentVersion: Date.now(),
           },
         }));
@@ -4771,8 +4776,7 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
         return;
       }
 
-      const isTextType = selectedArtifact.type !== 'document';
-      if (isTextType && window.electron?.dialog?.readTextFile) {
+      if (window.electron?.dialog?.readTextFile) {
         const result = await window.electron.dialog.readTextFile(selectedArtifact.filePath);
         if (result?.truncated) {
           logArtifactFileActionFailure(
@@ -4803,16 +4807,13 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
 
       const result = await window.electron.dialog.readFileAsDataUrl(selectedArtifact.filePath);
       if (result?.success && result.dataUrl) {
-        const isTextType = selectedArtifact.type !== 'document';
         let content = result.dataUrl;
-        if (isTextType) {
-          try {
-            const base64 = result.dataUrl.split(',')[1] || '';
-            const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
-            content = new TextDecoder('utf-8').decode(bytes);
-          } catch {
-            content = result.dataUrl;
-          }
+        try {
+          const base64 = result.dataUrl.split(',')[1] || '';
+          const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+          content = new TextDecoder('utf-8').decode(bytes);
+        } catch {
+          content = result.dataUrl;
         }
         dispatch(
           addArtifact({

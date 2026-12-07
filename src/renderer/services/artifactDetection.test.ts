@@ -3,7 +3,12 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import { ShareDeploymentCandidateSource } from '../../shared/shareDeployment/constants';
 import { type Artifact, ArtifactTypeValue, isConversationPreview } from '../types/artifact';
 import type { CoworkMessage } from '../types/cowork';
-import { collectSessionArtifacts, loadDetectedFileArtifact } from './artifactDetection';
+import {
+  collectSessionArtifacts,
+  EAGER_TEXT_ARTIFACT_MAX_BYTES,
+  loadDetectedFileArtifact,
+  loadDetectedFileArtifactsBatch,
+} from './artifactDetection';
 
 const CWD = '/Users/admin/project012';
 
@@ -222,6 +227,97 @@ describe('loadDetectedFileArtifact', () => {
 
     expect(dialog.readFileAsDataUrl).toHaveBeenCalledWith(`${CWD}/notes.md`);
     expect(loaded?.content).toBe('# hi');
+  });
+
+  test('binary document files only stat existence and never read base64 into Redux', async () => {
+    const dialog = stubDialog({ exists: true, dataUrl: 'data:application/pdf;base64,AAAA' });
+
+    const loaded = await loadDetectedFileArtifact(fileArtifact(ArtifactTypeValue.Document, `${CWD}/report.pdf`), CWD);
+
+    expect(dialog.statFile).toHaveBeenCalledWith(`${CWD}/report.pdf`);
+    expect(dialog.readFileAsDataUrl).not.toHaveBeenCalled();
+    expect(loaded).toMatchObject({ content: '', filePath: `${CWD}/report.pdf`, contentVersion: MTIME_MS });
+  });
+
+  test('large text artifacts defer reading content until previewed', async () => {
+    const readTextFile = vi.fn(async () => ({ success: true, content: 'x' }));
+    const readFileAsDataUrl = vi.fn(async () => ({ success: true, dataUrl: 'data:text/plain;base64,eA==' }));
+    const statFile = vi.fn(async () => ({
+      success: true,
+      isFile: true,
+      mtimeMs: MTIME_MS,
+      size: EAGER_TEXT_ARTIFACT_MAX_BYTES + 1024,
+    }));
+    vi.stubGlobal('window', { electron: { dialog: { statFile, readTextFile, readFileAsDataUrl } } });
+
+    const loaded = await loadDetectedFileArtifact(fileArtifact(ArtifactTypeValue.Text, `${CWD}/service.log`), CWD);
+
+    expect(statFile).toHaveBeenCalledWith(`${CWD}/service.log`);
+    expect(readTextFile).not.toHaveBeenCalled();
+    expect(readFileAsDataUrl).not.toHaveBeenCalled();
+    expect(loaded).toMatchObject({ content: '', filePath: `${CWD}/service.log`, contentVersion: MTIME_MS });
+  });
+
+  test('delimited files keep raw bytes only for small explicit previews', async () => {
+    const content = 'data:text/csv;base64,gbkA';
+    const dialog = stubDialog({ exists: true, dataUrl: content });
+    const file = fileArtifact(ArtifactTypeValue.Document, CWD + '/ledger.csv');
+    expect((await loadDetectedFileArtifact(file, CWD))?.content).toBe('');
+    expect((await loadDetectedFileArtifact(file, CWD, { size: EAGER_TEXT_ARTIFACT_MAX_BYTES + 1 }))?.content).toBe('');
+    expect(dialog.readFileAsDataUrl).not.toHaveBeenCalled();
+    expect((await loadDetectedFileArtifact(file, CWD, { size: 3 }))?.content).toBe(content);
+    expect(dialog.readFileAsDataUrl).toHaveBeenCalledTimes(1);
+  });
+
+  test('small text artifacts prefer readTextFile over readFileAsDataUrl', async () => {
+    const readTextFile = vi.fn(async () => ({ success: true, content: '# small', truncated: false }));
+    const readFileAsDataUrl = vi.fn(async () => ({ success: true, dataUrl: 'data:text/markdown;base64,Iw==' }));
+    const statFile = vi.fn(async () => ({
+      success: true,
+      isFile: true,
+      mtimeMs: MTIME_MS,
+      size: 64,
+    }));
+    vi.stubGlobal('window', { electron: { dialog: { statFile, readTextFile, readFileAsDataUrl } } });
+
+    const loaded = await loadDetectedFileArtifact(fileArtifact(ArtifactTypeValue.Markdown, `${CWD}/small.md`), CWD);
+
+    expect(readTextFile).toHaveBeenCalledWith(`${CWD}/small.md`);
+    expect(readFileAsDataUrl).not.toHaveBeenCalled();
+    expect(loaded).toMatchObject({ content: '# small', filePath: `${CWD}/small.md`, contentVersion: MTIME_MS });
+  });
+
+  test('loadDetectedFileArtifactsBatch bounds concurrency and supports AbortSignal cancellation', async () => {
+    let active = 0;
+    let peakActive = 0;
+    const statFile = vi.fn(async (filePath: string) => {
+      active += 1;
+      peakActive = Math.max(peakActive, active);
+      await new Promise(resolve => setTimeout(resolve, 15));
+      active -= 1;
+      return { success: true, isFile: true, mtimeMs: MTIME_MS, filePath };
+    });
+    vi.stubGlobal('window', { electron: { dialog: { statFile } } });
+
+    const artifacts = Array.from({ length: 8 }, (_, index) => ({
+      ...fileArtifact(ArtifactTypeValue.Document, `${CWD}/doc-${index}.pdf`),
+      id: `doc-${index}`,
+    }));
+    const settled: string[] = [];
+    const results = await loadDetectedFileArtifactsBatch(artifacts, CWD, {
+      concurrency: 2,
+      onItemSettled: (_item, loaded) => {
+        if (loaded) settled.push(loaded.id);
+      },
+    });
+    expect(results).toHaveLength(8);
+    expect(settled).toHaveLength(8);
+    expect(peakActive).toBeLessThanOrEqual(2);
+
+    const controller = new AbortController();
+    controller.abort();
+    const aborted = await loadDetectedFileArtifactsBatch(artifacts, CWD, { signal: controller.signal });
+    expect(aborted).toEqual([]);
   });
 });
 

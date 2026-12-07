@@ -12,7 +12,7 @@ export const DSH_RUNTIME_ENTRY_RELPATH = 'lib/bin.js';
 // GetAlignedPointerFromEmbedderData symbol"), so every dsh child we spawn must
 // carry this flag. dshProcessLauncher inserts it before the entry script while
 // running Electron in Node mode on every platform.
-export const DSH_NODE_EXEC_ARGV = ['--expose-internals'];
+export const DSH_NODE_EXEC_ARGV = ['--expose-internals', '--max-old-space-size=2048'];
 
 // The runtime build unpacks the pinned pnpm npm package here, outside dsh's own
 // node_modules so it never joins dsh's dependency graph. Runtimes built before

@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { EventEmitter } from 'events';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -865,5 +866,25 @@ describe('AppUpdateCoordinator', () => {
       expect.any(String),
       { noDefenderExclusion: false },
     );
+  });
+
+  test('times out and aborts stalled ready-file SHA256 verification instead of hanging forever', async () => {
+    const store = createStoreStub();
+    seedReadyFile(store, updatesDir, AppUpdateSource.Auto);
+    const coordinator = new AppUpdateCoordinator(store, undefined, {
+      readyFileHashTimeoutMs: 50,
+    });
+    const fakeStream = new EventEmitter() as unknown as fs.ReadStream;
+    const destroySpy = vi.fn();
+    (fakeStream as unknown as { destroy: typeof destroySpy }).destroy = destroySpy;
+    const createReadStreamSpy = vi.spyOn(fs, 'createReadStream').mockReturnValueOnce(fakeStream);
+    try {
+      const result = await coordinator.installReadyUpdate();
+      expect(result.success).toBe(false);
+      expect(destroySpy).toHaveBeenCalled();
+      expect(mocks.installUpdate).not.toHaveBeenCalled();
+    } finally {
+      createReadStreamSpy.mockRestore();
+    }
   });
 });
