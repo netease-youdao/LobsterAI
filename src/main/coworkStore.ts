@@ -937,6 +937,8 @@ export interface CoworkSessionContentSearchResult {
 const COWORK_SESSION_CONTENT_SEARCH_LIMIT = 50;
 
 export interface CreateCoworkSessionOptions {
+  /** Initial sidebar activity time when importing a historical session. */
+  updatedAt?: number;
   /** Only explicit authenticated creation/bound automation may provide an owner. */
   owner?: RemoteOwner | null;
   /** Whether a newly owned session should opt into cloud sync immediately. */
@@ -1172,6 +1174,7 @@ export class CoworkStore {
   ): CoworkSession {
     const id = options.id || uuidv4();
     const now = Date.now();
+    const updatedAt = normalizeMessageTimestamp(options.updatedAt) ?? now;
     const scheduledTaskId = options.scheduledTaskId?.trim() || null;
     const thinkingLevel = options.thinkingLevel ?? '';
     const permissionPreset = parseDshPermissionPreset(options.permissionPreset);
@@ -1201,7 +1204,7 @@ export class CoworkStore {
           JSON.stringify(activeSkillIds),
           agentId,
           now,
-          now,
+          updatedAt,
         );
       if (source && this.hasCoworkSessionColumn('source')) {
         this.db.prepare('UPDATE cowork_sessions SET source = ? WHERE id = ?').run(source, id);
@@ -1245,7 +1248,7 @@ export class CoworkStore {
       forkGitBranch: null,
       forkGitBaseRef: null,
       createdAt: now,
-      updatedAt: now,
+      updatedAt,
     };
   }
 
