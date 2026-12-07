@@ -4,7 +4,7 @@ import { describe, expect, test } from 'vitest';
 import { makeSlidesFixture, nodeXmlCodec, SLIDES_FIXTURE_SHAPES } from '../../../../../tests/fixtures/slides';
 import { inspectSlidesPackage } from '../../../../main/office/slides/slidesPackage';
 import { SlidesEditType } from '../../../../shared/office/slides/slidesAgent';
-import { applySlidesEdits, editedSlideList, pickEditedShapes, readSlides, slideSelection } from './slidesAgentOperations';
+import { applySlidesEdits, editedSlideList, pickEditedShapes, readSlides, slidesContent, slideSelection } from './slidesAgentOperations';
 import { SlidesEditError, SlidesRefusal } from './slidesDeck';
 import { SlidesPackage } from './slidesPackage';
 
@@ -33,6 +33,38 @@ describe('ppt_read', () => {
 });
 
 describe('ppt_edit', () => {
+  test('wraps a conclusion without changing its bounds and refuses wrapping a picture atomically', async () => {
+    const pkg = await open();
+    const set = { type: SlidesEditType.SetBounds, slide: 2, shape: SLIDES_FIXTURE_SHAPES.body };
+    edit(pkg, [{ ...set, wrapText: false }]);
+    const before = shape(pkg, 2, set.shape);
+    expect(before.wrapText).toBe(false);
+    expect(() => edit(pkg, [{ ...set, wrapText: true }, { ...set, shape: SLIDES_FIXTURE_SHAPES.picture, wrapText: true }])).toThrow('text body');
+    expect(shape(pkg, 2, set.shape)).toEqual(before);
+    edit(pkg, [{ ...set, wrapText: true }]);
+    expect(shape(SlidesPackage.open(pkg.toBytes(), nodeXmlCodec), 2, set.shape)).toEqual({ ...before, wrapText: true });
+  });
+
+  test('content revisions keep shape identities and bounds, and reject a mixed structural batch before writing', async () => {
+    const pkg = await open();
+    const original = readSlides(pkg);
+    const content = slidesContent(original);
+    const table = content.slides[1].shapes.find(item => item.id === String(SLIDES_FIXTURE_SHAPES.table));
+    expect(table?.shapeId).toBe(String(SLIDES_FIXTURE_SHAPES.table));
+    expect(table?.table).toEqual([['指标', '数值'], ['用户数', '1200']]);
+    expect(content.slides[1].notes).toBe(original.slides[1].notes);
+    const update = { type: SlidesEditType.SetTableCell, slide: 2, shapeId: table!.shapeId, row: 2, column: 2, text: '1350' };
+    const bytes = pkg.toBytes();
+    expect(() => pkg.transaction(() => applySlidesEdits(pkg, [update, { type: SlidesEditType.DeleteShape, slide: 2, shape: 5 }], [], true)))
+      .toThrow('Keep the existing shapes');
+    expect(pkg.toBytes()).toEqual(bytes);
+    pkg.transaction(() => applySlidesEdits(pkg, [update], [], true));
+    const after = readSlides(pkg);
+    const geometry = (summary: typeof original) => summary.slides.map(slide => slide.shapes.map(({ id, x, y, width, height }) => ({ id, x, y, width, height })));
+    expect(geometry(after)).toEqual(geometry(original));
+    expect(after.slides[1].shapes.find(item => item.id === table?.id)?.table?.[1][1]).toBe('1350');
+  });
+
   test('changes text, formatting, tables and positions in one call', async () => {
     const pkg = await open();
     const result = edit(pkg, [

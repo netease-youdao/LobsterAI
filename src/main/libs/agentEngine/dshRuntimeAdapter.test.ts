@@ -2274,10 +2274,10 @@ describe('DshRuntimeAdapter', () => {
       store,
     });
 
-    const maintenanceEvents: boolean[] = [];
+    const maintenanceEvents = vi.fn();
     const usageUpdates: CoworkContextUsage[] = [];
     const streamedMessages: CoworkMessage[] = [];
-    adapter.on('contextMaintenance', (_sid, active) => maintenanceEvents.push(active));
+    adapter.on('contextMaintenance', maintenanceEvents);
     adapter.on('contextUsageUpdate', (_sid, usage) => usageUpdates.push(usage));
     adapter.on('message', (_sid, msg) => streamedMessages.push(msg));
 
@@ -2286,7 +2286,7 @@ describe('DshRuntimeAdapter', () => {
       commandId: 'cmd-noop',
       result: { kind: 'success', text: 'No compactable history yet.' },
     });
-    const noopRes = await adapter.compactContext('cw-compact');
+    const noopRes = await adapter.compactContext('cw-compact', 1234);
     expect(executeCommand).toHaveBeenCalledWith({
       agentId: 'dsh-compact-1',
       line: '/compact',
@@ -2296,7 +2296,12 @@ describe('DshRuntimeAdapter', () => {
     expect(noopRes.reason).toBe('No compactable history yet.');
     expect(noopRes.usage?.usedTokens).toBe(16_000);
     expect(messages).toHaveLength(0);
-    expect(maintenanceEvents).toEqual([true, false]);
+    const manualRequest = maintenanceEvents.mock.calls[0][2];
+    expect(manualRequest).toEqual({ requestId: expect.any(String), startedAt: 1234 });
+    expect(maintenanceEvents.mock.calls).toEqual([
+      ['cw-compact', true, manualRequest],
+      ['cw-compact', false, manualRequest],
+    ]);
 
     // Case 2: Actual compaction committed (sourceEventSeq returned).
     executeCommand.mockResolvedValueOnce({
@@ -2340,7 +2345,10 @@ describe('DshRuntimeAdapter', () => {
       },
     });
     await expect(adapter.compactContext('cw-compact')).rejects.toThrow(/active compaction/i);
-    expect(maintenanceEvents).toEqual([true, false, true, false, true, false]);
+    expect(maintenanceEvents.mock.calls.map(([, active]) => active)).toEqual([true, false, true, false, true, false]);
+    const requests = maintenanceEvents.mock.calls.map(([, , request]) => request);
+    expect(requests[4]).toEqual(requests[5]);
+    expect(new Set(requests.map(request => request.requestId)).size).toBe(3);
   });
 
   test('proactively emits contextUsageUpdate after assistant/message and persists ContextCompaction on auto compaction/end', async () => {

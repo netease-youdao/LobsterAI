@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 import type { IpcMainEvent, WebContents } from 'electron';
 
-import type { OfficeAgentRequest, OfficeAgentResponse, OfficeAgentToolResult } from '../../../shared/office/core/officeFile';
+import { type OfficeAgentRequest, type OfficeAgentResponse, OfficeAgentSignal, type OfficeAgentToolResult } from '../../../shared/office/core/officeFile';
 
 const failure = (text: string): OfficeAgentToolResult => ({ content: [{ type: 'text', text }], isError: true });
 
@@ -13,6 +13,8 @@ function isToolResult(value: unknown): value is OfficeAgentToolResult {
 }
 
 interface PendingCall {
+  dispatchRead?: () => void;
+  receiptTimer?: ReturnType<typeof setTimeout>;
   resolve: (result: OfficeAgentToolResult) => void;
   timer: ReturnType<typeof setTimeout>;
 }
@@ -20,6 +22,7 @@ interface PendingCall {
 export interface OfficeAgentBridgeOptions {
   getContents: () => WebContents | null;
   tools: readonly string[];
+  acknowledgedReadTool?: string;
   requestChannel: string;
   timeoutMs: number;
   /** Product name used in messages the agent reads, e.g. `Excel`. */
@@ -33,6 +36,7 @@ export interface OfficeAgentBridgeOptions {
  */
 export class OfficeAgentBridge {
   private readonly pending = new Map<string, PendingCall>();
+  private readyFrame?: WebContents['mainFrame'];
   private readonly tools: Set<string>;
 
   constructor(private readonly options: OfficeAgentBridgeOptions) {
@@ -43,9 +47,20 @@ export class OfficeAgentBridge {
   handleResponse = (event: Pick<IpcMainEvent, 'sender' | 'senderFrame'>, response: unknown): void => {
     const owner = this.options.getContents();
     if (!owner || event.sender !== owner || event.senderFrame !== owner.mainFrame) return;
+    const signal = (response as { signal?: unknown } | null)?.signal;
+    if (signal === OfficeAgentSignal.Ready) {
+      this.readyFrame = owner.mainFrame;
+      for (const call of this.pending.values()) call.dispatchRead?.();
+      return;
+    }
     const { requestId, result } = (response ?? {}) as Partial<OfficeAgentResponse>;
     const call = typeof requestId === 'string' ? this.pending.get(requestId) : undefined;
     if (!call) return;
+    clearTimeout(call.receiptTimer);
+    if (signal === OfficeAgentSignal.Received) {
+      call.dispatchRead = undefined;
+      return;
+    }
     clearTimeout(call.timer);
     this.pending.delete(requestId!);
     call.resolve(isToolResult(result) ? result : failure(`The ${this.options.editorName} editor returned an invalid result.`));
@@ -60,19 +75,41 @@ export class OfficeAgentBridge {
     }
     const requestId = randomUUID();
     return new Promise(resolve => {
+      const request: OfficeAgentRequest = { requestId, tool, args };
       const timer = setTimeout(() => {
+        clearTimeout(this.pending.get(requestId)?.receiptTimer);
         this.pending.delete(requestId);
         console.warn(`${this.options.logTag} Tool ${tool} timed out after ${this.options.timeoutMs}ms`);
         resolve(failure(`The ${editorName} editor did not answer in time. The file may be large or still opening; try again.`));
       }, this.options.timeoutMs);
-      this.pending.set(requestId, { resolve, timer });
-      contents.send(this.options.requestChannel, { requestId, tool, args } satisfies OfficeAgentRequest);
+      const call: PendingCall = { resolve, timer };
+      this.pending.set(requestId, call);
+      if (tool !== this.options.acknowledgedReadTool) {
+        contents.send(this.options.requestChannel, request);
+        return;
+      }
+      const send = () => {
+        if (contents === this.options.getContents() && !contents.isDestroyed()) contents.send(this.options.requestChannel, request);
+      };
+      let receiptOverdue = false;
+      call.dispatchRead = () => {
+        if (!receiptOverdue || contents.isDestroyed() || this.readyFrame !== contents.mainFrame) return;
+        call.dispatchRead = undefined;
+        console.warn(`${this.options.logTag} No receipt for ${tool}; redelivering read once`);
+        send();
+      };
+      call.receiptTimer = setTimeout(() => {
+        receiptOverdue = true;
+        call.dispatchRead?.();
+      }, 1000);
+      send();
     });
   }
 
   /** Fail outstanding calls, e.g. when the renderer reloads. */
   cancelAll(reason: string): void {
     for (const [requestId, call] of this.pending) {
+      clearTimeout(call.receiptTimer);
       clearTimeout(call.timer);
       call.resolve(failure(reason));
       this.pending.delete(requestId);

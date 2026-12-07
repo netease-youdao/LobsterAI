@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
-import { normalizeCoworkSystemPrompt } from './coworkSystemPrompt';
+import { normalizeCoworkSystemPrompt, requestsNoTodoUpdates } from './coworkSystemPrompt';
 
 const LEGACY_SCHEDULED_TASK_BLOCK = [
   '## Scheduled Tasks',
@@ -49,5 +49,19 @@ describe('normalizeCoworkSystemPrompt', () => {
 
   test('keeps clean Chinese prompts untouched', () => {
     expect(normalizeCoworkSystemPrompt(NEW_ZH_DEFAULT, NEW_ZH_DEFAULT)).toBe(NEW_ZH_DEFAULT);
+  });
+});
+
+describe('requestsNoTodoUpdates', () => {
+  test('recognizes explicit instructions in the current submission', () => {
+    expect(requestsNoTodoUpdates('直接改，跳过待办更新，保存后回复。')).toBe(true);
+    expect(requestsNoTodoUpdates('本轮不要创建待办。')).toBe(true);
+    expect(requestsNoTodoUpdates('Skip todo updates. Edit the deck.')).toBe(true);
+  });
+
+  test('leaves todos available for normal requests, mentions, questions and negation', () => {
+    for (const text of [undefined, '请直接改 PPT', '不要跳过待办更新', '要跳过待办更新吗？', '说明“跳过待办更新”的含义']) {
+      expect(requestsNoTodoUpdates(text)).toBe(false);
+    }
   });
 });

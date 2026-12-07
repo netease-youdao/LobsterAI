@@ -109,6 +109,7 @@ import type {
   CoworkSessionsChangedPayload,
   CoworkUserMemoryEntry as SharedCoworkUserMemoryEntry,
 } from '../../shared/cowork/constants';
+import type { ContextMaintenanceEvent } from '../../shared/cowork/contextMaintenance';
 import type { CoworkGoal } from '../../shared/cowork/goal';
 import type { CoworkTurnUsage, CoworkTurnUsageAnchor } from '../../shared/cowork/llmTurnUsage';
 import type { MessageSpeechBridge } from '../../shared/cowork/messageSpeech';
@@ -1317,6 +1318,7 @@ interface IElectronAPI {
     }>;
     compactContext: (
       sessionId: string,
+      startedAt?: number,
     ) => Promise<{
       success: boolean;
       compacted?: boolean;
@@ -1561,7 +1563,7 @@ interface IElectronAPI {
       callback: (data: { sessionId: string; result: CoworkBtwEntry }) => void,
     ) => () => void;
     onStreamContextMaintenance?: (
-      callback: (data: { sessionId: string; active: boolean }) => void,
+      callback: (data: ContextMaintenanceEvent) => void,
     ) => () => void;
     onStreamPermission: (
       callback: (data: { sessionId: string; request: CoworkPermissionRequest }) => void,

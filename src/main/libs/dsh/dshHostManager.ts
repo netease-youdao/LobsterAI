@@ -208,6 +208,7 @@ export interface DshHostSessionContext {
   remoteRequestId?: string | null;
   sessionId: string;
   userQuestionsDisabled?: boolean;
+  skipTodoUpdates?: boolean;
   sideChat?: boolean;
   goalToolsEnabled?: boolean;
   agentId?: string;

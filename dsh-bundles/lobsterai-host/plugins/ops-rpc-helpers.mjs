@@ -97,6 +97,7 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
     ...(typeof p.sessionTitle?.desktopTitle === 'string'
       ? { sessionTitle: p.sessionTitle } : {}),
     ...(typeof p.userQuestionsDisabled === 'boolean' ? { userQuestionsDisabled: p.userQuestionsDisabled } : {}),
+    ...(typeof p.skipTodoUpdates === 'boolean' ? { skipTodoUpdates: p.skipTodoUpdates } : {}),
     ...goalToolsEnabledPatch,
     ...(typeof p.agentId === 'string' ? { agentId: p.agentId } : {}),
     ...(typeof p.coworkSessionId === 'string' ? { coworkSessionId: p.coworkSessionId } : {}),

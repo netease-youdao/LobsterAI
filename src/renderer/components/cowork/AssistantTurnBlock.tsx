@@ -533,6 +533,7 @@ const AssistantTurnBlock: React.FC<{
   /** Replaces a tool_group's rendering entirely (e.g. subagent spawn cards). */
   renderToolGroupOverride?: (group: ToolGroupItem) => React.ReactNode;
   showActivityIndicator?: boolean;
+  activityStartedAt?: number;
   activityStatusOverride?: string | null;
   /** The session's start request is still in flight (optimistic temp session). */
   awaitingRunStart?: boolean;
@@ -567,6 +568,7 @@ const AssistantTurnBlock: React.FC<{
   onAdjustPlan,
   renderToolGroupOverride,
   showActivityIndicator = false,
+  activityStartedAt,
   activityStatusOverride = null,
   awaitingRunStart = false,
   showCopyButtons = true,
@@ -1187,7 +1189,7 @@ const AssistantTurnBlock: React.FC<{
             {showActivityIndicator && (activityStatusOverride || !isLiveMediaPlaceholder) && (
               <ActivityIndicator
                 fingerprint={getTurnActivityFingerprint(turn)}
-                startTimestamp={getTurnStartTimestamp(turn)}
+                startTimestamp={activityStartedAt ?? getTurnStartTimestamp(turn)}
                 statusTextOverride={activityStatusOverride}
                 liveStatusText={liveStatusText}
                 hasContent={visibleAssistantItems.length > 0}

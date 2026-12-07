@@ -36,3 +36,10 @@ export function normalizeCoworkSystemPrompt(
   const normalized = text.replace(/\n{3,}/g, '\n\n').trim();
   return normalized.length > 0 ? normalized : undefined;
 }
+
+/** Match an explicit directive in the current submission, not a reference to an earlier instruction. */
+export function requestsNoTodoUpdates(text?: string): boolean {
+  if (!text) return false;
+  const clauses = text.split(/[，,。.!！;；\n]/);
+  return clauses.some(clause => /^(?:请\s*)?(?:本轮|这轮|本次)?\s*(?:跳过|不要|不用|无需)\s*(?:更新|创建|写)?\s*(?:待办(?:事项|清单|列表)?(?:更新)?|todo_write)$|^(?:please )?(?:skip (?:the )?to-?do(?: updates?| list)?|(?:do not|don't) (?:call|use) todo_write)$/i.test(clause.trim()));
+}
