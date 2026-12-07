@@ -98,7 +98,6 @@ import { deriveForkToolUseId } from './libs/coworkForkToolUseIds';
 import { CoworkMessageEditStore } from './libs/coworkMessageEditStore';
 import { CoworkMessageVersionStore } from './libs/coworkMessageVersionStore';
 import { readTranscriptPageRows } from './libs/dsh/dshTranscriptPageRows';
-import { recordDeletedCoworkSessionsForDshCleanup } from './libs/dsh/localDshSessionBindingStore';
 import { LocalDshSessionDeletions } from './libs/dsh/localDshSessionDeletions';
 import { compactMessageMetadataMedia } from './libs/mediaMetadataCompaction';
 import {
@@ -2002,9 +2001,6 @@ export class CoworkStore {
        WHERE session_id IN (${placeholders})`,
       ids,
     );
-    // Snapshot all DSH native session IDs owned by these sessions before deleting
-    // rows so post-commit cleanup and restarts can delete files and never re-import them.
-    recordDeletedCoworkSessionsForDshCleanup(this.db, ids);
     this.db.prepare(`DELETE FROM library_artifact_sessions WHERE session_id IN (${placeholders})`).run(...ids);
     this.db.prepare(`DELETE FROM cowork_session_capsules WHERE session_id IN (${placeholders})`).run(...ids);
     // Foreign keys are not enforced on this connection, so edit and version records are removed by hand.

@@ -41,6 +41,7 @@ function createHarness(options: {
   localActiveSessionIds?: Set<string>;
   internalDshSessionIds?: Set<string>;
   deleteSessionFiles?: (dshSessionId: string) => Promise<Record<string, unknown> | void>;
+  cleanDeletedSessionFiles?: () => Promise<void>;
 } = {}) {
   const db = new Database(':memory:');
   db.exec(`
@@ -193,6 +194,7 @@ function createHarness(options: {
     coworkStore,
     bindingStore,
     runtimeBridge,
+    ...(options.cleanDeletedSessionFiles ? { cleanDeletedSessionFiles: options.cleanDeletedSessionFiles } : {}),
     getDefaultCwd: () => '/default-work',
     getDefaultTitle: () => 'DSH Session',
   });
@@ -1149,5 +1151,63 @@ describe('DshExternalSessionSync', () => {
 
     expect(h.sessions.size).toBe(0);
     expect(h.bindingStore.getByDshSessionId('dsh-sidechat-fork')).toBeNull();
+  });
+
+  test('runs deleted-session and excluded-session cleanups sequentially without starving live session owners', async () => {
+    const events: string[] = [];
+    let releaseDeletionCleanup!: () => void;
+    const deletionCleanupGate = new Promise<void>((resolve) => {
+      releaseDeletionCleanup = resolve;
+    });
+    const cleanDeletedSessionFiles = vi.fn(async () => {
+      events.push('deleted:start');
+      await deletionCleanupGate;
+      events.push('deleted:end');
+    });
+    const deleteSessionFiles = vi.fn(async (sid: string) => {
+      events.push(`excluded:${sid}`);
+      return { ok: true };
+    });
+
+    const h = createHarness({ cleanDeletedSessionFiles, deleteSessionFiles });
+    h.bindingStore.recordExcludedSession('dsh-side-1', LocalDshExcludedReason.SideChat);
+    // Even if a stale exclusion row exists for a DSH ID currently owned by a live session,
+    // external sync must still resolve the live owner and must not delete its files.
+    h.seedSession({ id: 'cw-live-owner', claudeSessionId: 'dsh:dsh-shared-live', status: CoworkSessionStatusValue.Completed });
+    h.bindingStore.recordExcludedSession('dsh-shared-live', LocalDshExcludedReason.SessionDeleted);
+
+    const client = new FakeDshClient();
+    client.listSessions.mockResolvedValue({
+      items: [
+        { sessionId: 'dsh-shared-live', cwd: '/work', running: false, blank: false, updatedAt: 5000 },
+      ],
+    });
+    client.getSessionEvents.mockResolvedValue({
+      records: [
+        {
+          event: {
+            seq: 1,
+            type: DshDurableEventType.UserMessage,
+            time: 5000,
+            data: { content: 'Live follow-up', source: { kind: 'user', rpcId: 'ext-live-1' } },
+          },
+        },
+      ],
+      hasMore: false,
+    });
+
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+    // Excluded cleanup must wait for deleted-session cleanup rather than racing concurrently.
+    expect(events).toEqual(['deleted:start']);
+    expect(deleteSessionFiles).not.toHaveBeenCalled();
+
+    releaseDeletionCleanup();
+    await flushMicrotasks(12);
+
+    expect(events).toEqual(['deleted:start', 'deleted:end', 'excluded:dsh-side-1']);
+    expect(deleteSessionFiles).toHaveBeenCalledTimes(1);
+    expect(deleteSessionFiles).not.toHaveBeenCalledWith('dsh-shared-live');
+    expect(h.sessions.get('cw-live-owner')?.messages.map((m) => m.content)).toEqual(['Live follow-up']);
   });
 });
