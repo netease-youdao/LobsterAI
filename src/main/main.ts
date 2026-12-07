@@ -12527,28 +12527,44 @@ if (!gotTheLock) {
           ? selected.seq : undefined;
         // An omitted native boundary means the parent's latest turn. Old and inherited
         // messages without a position in this log must use the copied local prefix.
-        const forkedDsh = (!forkedFromMessageId || atSeq !== undefined)
-          ? await runtime.forkDshSession(sessionId, atSeq, assertCurrent).catch((error: unknown): null => {
-            console.warn('[CoworkFork] Could not fork the native session at the selected boundary', error);
-            return null;
-          }) : null;
-        discardUnboundFork = forkedDsh?.discard;
-        assertCurrent();
-        const session = coworkStoreInstance.runSessionTransaction(() => {
-          const fork = coworkStoreInstance.forkSession({
-            sourceSessionId: sessionId,
-            forkMode: CoworkForkMode.Conversation,
-            forkedFromMessageId,
-            title: options?.title,
-            contextMessages: forkContextMessages,
+        const finishForkBinding = (!forkedFromMessageId || atSeq !== undefined)
+          ? dshBootstrap?.externalSessionSync?.beginPendingBinding(sourceSession.claudeSessionId ?? '')
+          : undefined;
+        let session: ReturnType<typeof coworkStoreInstance.forkSession>;
+        try {
+          const forkedDsh = (!forkedFromMessageId || atSeq !== undefined)
+            ? await runtime.forkDshSession(sessionId, atSeq, assertCurrent).catch((error: unknown): null => {
+              console.warn('[CoworkFork] Could not fork the native session at the selected boundary', error);
+              return null;
+            }) : null;
+          discardUnboundFork = forkedDsh?.discard;
+          assertCurrent();
+          session = coworkStoreInstance.runSessionTransaction(() => {
+            const fork = coworkStoreInstance.forkSession({
+              sourceSessionId: sessionId,
+              forkMode: CoworkForkMode.Conversation,
+              forkedFromMessageId,
+              title: options?.title,
+              contextMessages: forkContextMessages,
+            });
+            if (forkedDsh?.storedSessionId) {
+              coworkStoreInstance.updateSession(fork.id, { claudeSessionId: forkedDsh.storedSessionId }, { touchUpdatedAt: false });
+              fork.claudeSessionId = forkedDsh.storedSessionId;
+            }
+            return fork;
           });
-          if (forkedDsh?.storedSessionId) {
-            coworkStoreInstance.updateSession(fork.id, { claudeSessionId: forkedDsh.storedSessionId }, { touchUpdatedAt: false });
-            fork.claudeSessionId = forkedDsh.storedSessionId;
+          if (forkedDsh?.dshSessionId) {
+            dshBootstrap?.externalSessionSync?.recordLocalBinding(session.id, forkedDsh.dshSessionId);
           }
-          return fork;
-        });
-        discardUnboundFork = undefined;
+          discardUnboundFork = undefined;
+        } finally {
+          if (discardUnboundFork) {
+            const discard = discardUnboundFork;
+            discardUnboundFork = undefined;
+            void discard().catch(error => console.warn('[CoworkFork] Could not discard unbound native fork', error));
+          }
+          finishForkBinding?.();
+        }
         console.log(`[CoworkFork] created local conversation fork ${session.id} successfully`);
         return { success: true, session };
       } catch (error) {

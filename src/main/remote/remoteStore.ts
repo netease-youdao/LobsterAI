@@ -1348,11 +1348,11 @@ export class RemoteStore {
   localSessionId(remoteSessionId: string): string | null {
     return (this.db.prepare('SELECT local_id FROM remote_sync WHERE session_id=?').get(remoteSessionId) as any)?.local_id || null;
   }
-  bindRemote(sessionId: string, remoteId: string, deviceId: string): void {
+  bindRemote(sessionId: string, remoteId: string, deviceId: string, environment?: string | null): void {
     const row = this.sync(sessionId);
     if (row?.sync_protocol_version === RemoteRetention.Version && (row.session_id !== remoteId || row.device_id !== deviceId)) throw new RemoteSyncStateError('Cannot rebind an active synchronization stream');
     this.db.prepare('UPDATE remote_sync SET session_id=?,device_id=?,sync_environment=COALESCE(sync_environment,?) WHERE local_id=?')
-      .run(remoteId, deviceId, this.projectionIdentity?.environment || null, sessionId);
+      .run(remoteId, deviceId, this.projectionIdentity?.environment || environment || null, sessionId);
   }
   setDeletionProjectionSupported(supported: boolean): void {
     if (this.deletionProjectionSupported === supported) return;
@@ -1441,7 +1441,7 @@ export class RemoteStore {
       this.put(`run:${sessionId}`, run);
       this.put(`runHistory:${sessionId}:${runId}`, run);
       const owner = this.owner(sessionId);
-      const target = owner ? activeRemoteSyncTargetContext(this, owner) : null;
+      const target = owner && (commandId !== null || this.sync(sessionId)) ? activeRemoteSyncTargetContext(this, owner) : null;
       if (target) this.put(`syncRunTarget:${runId}`, target.targetId);
       this.put(`runCommand:${sessionId}`, commandId);
       this.put(`runPublished:${runId}`, commandId === null);

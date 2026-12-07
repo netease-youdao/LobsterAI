@@ -50,6 +50,7 @@ import {
   type DshWaterfallOutcome,
   DshWaterfallReceipt,
 } from '../dsh/dshTypertClient';
+import { LocalDshExcludedReason } from '../dsh/localDshSessionBindingStore';
 import { getLlmUsageHeaders, hasLlmUsageContext } from '../llmUsageContext';
 import { ContinuityCapsuleSource } from './coworkContinuityCapsule';
 import {
@@ -4615,5 +4616,106 @@ describe('DshRuntimeAdapter', () => {
       sessionId: 'dsh-fresh-3',
       content: [{ type: 'text', text: 'fresh prompt' }],
     }));
+  });
+
+  test('scheduled task rotation persists exclusion and deletes the retired DSH session files', async () => {
+    const { store } = createInMemoryStore({
+      id: 'cw-sched-rotate',
+      scheduledTaskId: 'daily-brief',
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}native-prev-run`,
+      cwd: '/tmp/work',
+      title: 'Daily Brief',
+      messages: [
+        { id: 'u-sched', type: 'user', content: 'Run brief', timestamp: Date.now() },
+      ],
+    });
+
+    const deleteSessionFiles = vi.fn(async () => ({ ok: true }));
+    const fakeClient = {
+      createSession: vi.fn(async () => ({ sessionId: 'native-next-run' })),
+      selectModel: vi.fn(async () => ({ selected: {} })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      onWaterfall: vi.fn(() => () => undefined),
+      followSession: vi.fn(async function* () {
+        yield { type: 'event', event: { type: 'turn/end', seq: 1, data: {} } };
+      }),
+    } as unknown as DshTypertClient;
+
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => true),
+        getClient: vi.fn(() => fakeClient),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles,
+      },
+      store,
+      resolveModelSelection: () => ({ provider: 'lobsterai-server', model: 'yd-fast' }),
+    });
+
+    const excludeDshSession = vi.fn();
+    const markExcludedFileCleanupCompleted = vi.fn();
+    adapter.setExternalSessionSync({
+      attachClient: vi.fn(),
+      stopPassiveFollow: vi.fn(),
+      recordLocalBinding: vi.fn(),
+      recordLocalRequestId: vi.fn(),
+      recordCommittedSeq: vi.fn(),
+      excludeDshSession,
+      markExcludedFileCleanupCompleted,
+    } as unknown as Parameters<DshRuntimeAdapter['setExternalSessionSync']>[0]);
+
+    await adapter.startSession('cw-sched-rotate', 'Run brief', { skipInitialUserMessage: true });
+
+    expect(adapter.isInternalDshSession('native-prev-run')).toBe(true);
+    expect(excludeDshSession).toHaveBeenCalledWith('native-prev-run', LocalDshExcludedReason.ScheduledRotation, {
+      coworkSessionId: 'cw-sched-rotate',
+    });
+    expect(deleteSessionFiles).toHaveBeenCalledWith('native-prev-run');
+    await vi.waitFor(() => {
+      expect(markExcludedFileCleanupCompleted).toHaveBeenCalledWith('native-prev-run');
+    });
+  });
+
+  test('onSessionDeleted deletes DSH session files even when the Cowork row was already removed from SQLite', async () => {
+    const deleteSessionFiles = vi.fn(async () => ({ ok: true }));
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => true),
+        getClient: vi.fn(() => ({ onWaterfall: vi.fn(() => () => undefined) } as unknown as DshTypertClient)),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles,
+      },
+      store: {
+        getSession: () => null,
+        addMessage: vi.fn() as unknown as DshCoworkStorePort['addMessage'],
+        updateMessageContent: vi.fn(),
+        updateSession: vi.fn(),
+        runSessionTransaction: <T>(fn: () => T) => fn(),
+      },
+    });
+
+    const excludeDshSession = vi.fn();
+    const markExcludedFileCleanupCompleted = vi.fn();
+    adapter.setExternalSessionSync({
+      attachClient: vi.fn(),
+      handleCoworkSessionDeleted: vi.fn(() => ['dsh-from-binding']),
+      listPendingDeletedDshSessionIds: vi.fn(() => ['dsh-from-snapshot', 'dsh-archived-ver']),
+      excludeDshSession,
+      markExcludedFileCleanupCompleted,
+    } as unknown as Parameters<DshRuntimeAdapter['setExternalSessionSync']>[0]);
+
+    adapter.onSessionDeleted('cw-already-gone');
+
+    expect(adapter.isInternalDshSession('dsh-from-binding')).toBe(true);
+    expect(adapter.isInternalDshSession('dsh-from-snapshot')).toBe(true);
+    expect(adapter.isInternalDshSession('dsh-archived-ver')).toBe(true);
+    expect(deleteSessionFiles).toHaveBeenCalledWith('dsh-from-binding');
+    expect(deleteSessionFiles).toHaveBeenCalledWith('dsh-from-snapshot');
+    expect(deleteSessionFiles).toHaveBeenCalledWith('dsh-archived-ver');
+    await vi.waitFor(() => {
+      expect(markExcludedFileCleanupCompleted).toHaveBeenCalledTimes(3);
+    });
   });
 });

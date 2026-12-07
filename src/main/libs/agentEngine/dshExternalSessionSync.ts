@@ -27,7 +27,10 @@ import type { CoworkMessage } from '../../coworkStore';
 import { dshSessionTitle } from '../dsh/dshSessionTitle';
 import { record } from '../dsh/dshSubagentHistory';
 import type { DshTypertClient } from '../dsh/dshTypertClient';
-import type { LocalDshSessionBindingStore } from '../dsh/localDshSessionBindingStore';
+import {
+  LocalDshExcludedReason,
+  type LocalDshSessionBindingStore,
+} from '../dsh/localDshSessionBindingStore';
 import {
   buildExternalDshMessageId,
   deriveExternalSessionTitle,
@@ -147,6 +150,7 @@ export interface DshExternalSyncRuntimeBridge {
     title?: string;
   }): void;
   settleExternalTurnUsage?(coworkSessionId: string): void;
+  deleteSessionFiles?(dshSessionId: string): Promise<Record<string, unknown> | void>;
 }
 
 export type DshExternalSyncClient = Pick<
@@ -236,6 +240,7 @@ export class DshExternalSessionSync {
     tail: Promise<void>;
     deferred?: { seq: number; title: string };
   }>();
+  private pendingFileCleanupDrain: Promise<void> | null = null;
   private disposed = false;
 
   private readonly cleanDeletedSessionFiles?: () => Promise<void>;
@@ -268,8 +273,9 @@ export class DshExternalSessionSync {
       if (!summary) return;
       this.summaryCache.set(summary.sessionId, summary);
       if (!isEligibleExternalDshSummary(summary)) return;
-      if (this.runtimeBridge.isInternalDshSession(summary.sessionId)) return;
+      if (this.isIgnoredDshSession(summary.sessionId)) return;
       const existingCoworkId = this.resolveCoworkSessionId(summary.sessionId);
+      if (!existingCoworkId && this.bindingStore.isExcludedSession(summary.sessionId)) return;
       if (existingCoworkId && this.runtimeBridge.isLocallyActiveTurn(existingCoworkId)) return;
       if (summary.blank && !existingCoworkId) return;
       if (summary.running) {
@@ -283,12 +289,13 @@ export class DshExternalSessionSync {
       const dshSessionId = typeof rawSessionId === 'string' ? rawSessionId.trim() : '';
       const running = rawRunning === true;
       if (!dshSessionId) return;
-      if (this.runtimeBridge.isInternalDshSession(dshSessionId)) return;
+      if (this.isIgnoredDshSession(dshSessionId)) return;
       const cached = this.summaryCache.get(dshSessionId);
       if (cached && !isEligibleExternalDshSummary(cached)) return;
       const summary = { ...cached, sessionId: dshSessionId, running };
       this.summaryCache.set(dshSessionId, summary);
       const coworkSessionId = this.resolveCoworkSessionId(dshSessionId);
+      if (!coworkSessionId && this.bindingStore.isExcludedSession(dshSessionId)) return;
       if (coworkSessionId && this.runtimeBridge.isLocallyActiveTurn(coworkSessionId)) {
         return;
       }
@@ -302,13 +309,14 @@ export class DshExternalSessionSync {
     const onActivity = (rawSessionId: unknown, rawUpdatedAt: unknown) => {
       const dshSessionId = typeof rawSessionId === 'string' ? rawSessionId.trim() : '';
       if (!dshSessionId) return;
-      if (this.runtimeBridge.isInternalDshSession(dshSessionId)) return;
+      if (this.isIgnoredDshSession(dshSessionId)) return;
       const cached = this.summaryCache.get(dshSessionId);
       if (cached && !isEligibleExternalDshSummary(cached)) return;
       if (cached && typeof rawUpdatedAt === 'number') {
         this.summaryCache.set(dshSessionId, { ...cached, blank: false, updatedAt: rawUpdatedAt });
       }
       const coworkSessionId = this.resolveCoworkSessionId(dshSessionId);
+      if (!coworkSessionId && this.bindingStore.isExcludedSession(dshSessionId)) return;
       if (coworkSessionId && this.runtimeBridge.isLocallyActiveTurn(coworkSessionId)) {
         return;
       }
@@ -368,15 +376,65 @@ export class DshExternalSessionSync {
     this.knownLocalRpcIds.clear();
   }
 
-  // DSH announces a fork before returning its generated ID. Wait for the
+  // DSH announces a fork/create before returning its generated ID. Wait for the
   // desktop binding before importing an unbound journal observed in that gap.
-  beginRollbackBinding(sourceDshSessionId: string): () => void {
+  beginPendingBinding(sourceDshSessionId = ''): () => void {
+    const normalized = stripDshSessionPrefix(sourceDshSessionId).trim();
     const { promise, resolve } = Promise.withResolvers<void>();
-    this.pendingRollbackBindings.set(promise, sourceDshSessionId);
+    this.pendingRollbackBindings.set(promise, normalized);
     return () => {
       this.pendingRollbackBindings.delete(promise);
       resolve();
     };
+  }
+
+  beginRollbackBinding(sourceDshSessionId: string): () => void {
+    return this.beginPendingBinding(sourceDshSessionId);
+  }
+
+  private isIgnoredDshSession(dshSessionId: string): boolean {
+    const sid = stripDshSessionPrefix(dshSessionId).trim();
+    if (!sid) return true;
+    return (
+      this.runtimeBridge.isInternalDshSession(sid)
+      || this.bindingStore.isExcludedSession(sid)
+    );
+  }
+
+  excludeDshSession(
+    dshSessionId: string,
+    reason: LocalDshExcludedReason,
+    options?: { coworkSessionId?: string | null; needsFileCleanup?: boolean },
+  ): void {
+    const sid = stripDshSessionPrefix(dshSessionId).trim();
+    if (!sid) return;
+    this.stopPassiveFollow(sid);
+    this.knownLocalRpcIds.delete(sid);
+    try {
+      this.bindingStore.recordExcludedSession(sid, reason, options);
+      this.bindingStore.deleteByDshSessionId(sid);
+    } catch (error) {
+      console.warn('[DshExternalSync] Failed to record excluded DSH session:', error);
+    }
+  }
+
+  markExcludedFileCleanupCompleted(dshSessionId: string): void {
+    const sid = stripDshSessionPrefix(dshSessionId).trim();
+    if (!sid) return;
+    try {
+      this.bindingStore.markFileCleanupCompleted(sid);
+    } catch {
+      // Best-effort cleanup watermark update.
+    }
+  }
+
+  listPendingDeletedDshSessionIds(coworkSessionId: string): string[] {
+    if (!coworkSessionId) return [];
+    try {
+      return this.bindingStore.listPendingFileCleanupSessionIds({ coworkSessionId });
+    } catch {
+      return [];
+    }
   }
 
   private async waitForRollbackBindings(dshSessionId: string, owner: string | null): Promise<void> {
@@ -465,11 +523,13 @@ export class DshExternalSessionSync {
     return false;
   }
 
-  handleCoworkSessionDeleted(coworkSessionId: string): void {
-    if (!coworkSessionId) return;
+  handleCoworkSessionDeleted(coworkSessionId: string): string[] {
+    if (!coworkSessionId) return [];
     void this.cleanDeletedSessionFiles?.();
+    const dshSessionIds = new Set<string>();
     for (const [sid, state] of this.passiveFollowers.entries()) {
       if (state.coworkSessionId === coworkSessionId) {
+        dshSessionIds.add(sid);
         this.passiveFollowers.delete(sid);
         state.abortController.abort();
       }
@@ -477,13 +537,28 @@ export class DshExternalSessionSync {
     try {
       const binding = this.bindingStore.getByCoworkSessionId(coworkSessionId);
       if (binding) {
+        dshSessionIds.add(binding.dshSessionId);
         this.stopPassiveFollow(binding.dshSessionId);
         this.knownLocalRpcIds.delete(binding.dshSessionId);
+        this.bindingStore.recordExcludedSession(
+          binding.dshSessionId,
+          LocalDshExcludedReason.SessionDeleted,
+          { coworkSessionId },
+        );
         this.bindingStore.deleteByCoworkSessionId(coworkSessionId);
+      }
+      for (const sid of this.bindingStore.listPendingFileCleanupSessionIds({ coworkSessionId })) {
+        dshSessionIds.add(sid);
+        this.stopPassiveFollow(sid);
+        this.knownLocalRpcIds.delete(sid);
+      }
+      for (const sid of dshSessionIds) {
+        this.bindingStore.recordExcludedSession(sid, LocalDshExcludedReason.SessionDeleted, { coworkSessionId });
       }
     } catch {
       // Best-effort cleanup when DB is unavailable or row already cascaded.
     }
+    return Array.from(dshSessionIds);
   }
 
   async syncLocalTitle(coworkId: string, nativeId: string, rename: () => Promise<{ seq: number }>): Promise<void> {
@@ -591,6 +666,39 @@ export class DshExternalSessionSync {
     }
   }
 
+  private async drainPendingExcludedFileCleanups(): Promise<void> {
+    if (this.disposed || !this.runtimeBridge.deleteSessionFiles) return;
+    if (this.pendingFileCleanupDrain) return this.pendingFileCleanupDrain;
+    const run = (async () => {
+      let pendingIds: string[];
+      try {
+        pendingIds = this.bindingStore.listPendingFileCleanupSessionIds();
+      } catch {
+        return;
+      }
+      for (const sid of pendingIds) {
+        if (this.disposed) break;
+        if (this.coworkStore.getSessionIdByClaudeSessionId?.(formatStoredDshSessionId(sid))) {
+          continue;
+        }
+        try {
+          const result = await this.runtimeBridge.deleteSessionFiles!(sid);
+          if (!result || result.skipped !== true) {
+            this.bindingStore.markFileCleanupCompleted(sid);
+          }
+        } catch {
+          // Retry on next connect/reconcile sweep.
+        }
+      }
+    })().finally(() => {
+      if (this.pendingFileCleanupDrain === run) {
+        this.pendingFileCleanupDrain = null;
+      }
+    });
+    this.pendingFileCleanupDrain = run;
+    return run;
+  }
+
   /**
    * Discover externally created DSH sessions and catch up any known bound
    * sessions that advanced while LobsterAI was disconnected.
@@ -598,6 +706,9 @@ export class DshExternalSessionSync {
   async reconcileAllSessions(client: DshExternalSyncClient): Promise<void> {
     if (this.disposed) return;
     void this.cleanDeletedSessionFiles?.();
+    await this.drainPendingExcludedFileCleanups();
+    if (this.disposed || this.client !== client) return;
+
     let items: Array<Record<string, unknown>> = [];
     try {
       const response = await client.listSessions();
@@ -613,9 +724,12 @@ export class DshExternalSessionSync {
       if (!summary) continue;
       this.summaryCache.set(summary.sessionId, summary);
       if (!isEligibleExternalDshSummary(summary)) continue;
-      if (this.runtimeBridge.isInternalDshSession(summary.sessionId)) continue;
+      if (this.isIgnoredDshSession(summary.sessionId)) continue;
 
       const existingCoworkId = this.resolveCoworkSessionId(summary.sessionId);
+      if (!existingCoworkId && this.bindingStore.isExcludedSession(summary.sessionId)) {
+        continue;
+      }
       if (existingCoworkId && this.runtimeBridge.isLocallyActiveTurn(existingCoworkId)) {
         continue;
       }
@@ -659,7 +773,11 @@ export class DshExternalSessionSync {
         this.runtimeBridge.registerDshSessionMapping(sid, binding.coworkSessionId);
         return binding.coworkSessionId;
       }
-      // Binding pointed to a deleted Cowork session; clean up stale row.
+      // Binding pointed to a deleted Cowork session; clean up stale row and
+      // exclude the orphaned DSH session so it cannot resurrect as dsh-external.
+      this.bindingStore.recordExcludedSession(sid, LocalDshExcludedReason.SessionDeleted, {
+        coworkSessionId: binding.coworkSessionId,
+      });
       this.bindingStore.deleteByDshSessionId(sid);
     }
     const storedId = this.coworkStore.getSessionIdByClaudeSessionId?.(formatStoredDshSessionId(sid)) ?? null;
@@ -700,9 +818,10 @@ export class DshExternalSessionSync {
     summary?: DshExternalSessionSummaryLike,
   ): Promise<void> {
     if (this.disposed) return;
-    if (this.runtimeBridge.isInternalDshSession(dshSessionId)) return;
+    if (this.isIgnoredDshSession(dshSessionId)) return;
 
     let coworkSessionId = this.resolveCoworkSessionId(dshSessionId);
+    if (!coworkSessionId && this.bindingStore.isExcludedSession(dshSessionId)) return;
     if (coworkSessionId && this.runtimeBridge.isLocallyActiveTurn(coworkSessionId)) return;
 
     const binding = coworkSessionId ? this.bindingStore.getByCoworkSessionId(coworkSessionId) : null;
@@ -713,9 +832,10 @@ export class DshExternalSessionSync {
 
     // Re-check after async RPC in case LobsterAI took over or created the session concurrently.
     if (this.pendingRollbackBindings.size) await this.waitForRollbackBindings(dshSessionId, coworkSessionId);
-    if (this.client !== client || this.runtimeBridge.isInternalDshSession(dshSessionId)) return;
+    if (this.client !== client || this.isIgnoredDshSession(dshSessionId)) return;
     const ownerBeforeFetch = coworkSessionId;
     coworkSessionId = this.resolveCoworkSessionId(dshSessionId);
+    if (!coworkSessionId && this.bindingStore.isExcludedSession(dshSessionId)) return;
     if (ownerBeforeFetch !== coworkSessionId) {
       // Re-read the new owner's watermark before importing any inherited events.
       return this.doReconcileDshSession(client, dshSessionId, summary);
@@ -789,8 +909,7 @@ export class DshExternalSessionSync {
       const current = this.coworkStore.getSession(coworkSessionId, 0);
       if (ingestedMessage || syncedSeq >= 0 || current?.status === CoworkSessionStatusValue.Running) {
         // Replaying an external turn must not replace its prompt time with the import time.
-        const options = current?.source === CoworkSessionSource.DshExternal ? { touchUpdatedAt: false } : undefined;
-        this.applyExternalTurnEnd(coworkSessionId, lastTurnEnd, options);
+        this.applyExternalTurnEnd(coworkSessionId, lastTurnEnd, { touchUpdatedAt: false });
       }
       if (ingestedMessage) {
         this.runtimeBridge.settleExternalTurnUsage?.(coworkSessionId);
@@ -802,7 +921,11 @@ export class DshExternalSessionSync {
     }
   }
 
-  private applyExternalTurnEnd(sessionId: string, end: ExternalTurnEnd, options?: { touchUpdatedAt: boolean }): void {
+  private applyExternalTurnEnd(
+    sessionId: string,
+    end: ExternalTurnEnd,
+    options?: { touchUpdatedAt?: boolean },
+  ): void {
     const runStatus = end.error ? RemoteRunStatus.Failed
       : end.aborted ? RemoteRunStatus.Cancelled : RemoteRunStatus.Succeeded;
     const status = terminalSessionStatus[runStatus];
@@ -1039,7 +1162,7 @@ export class DshExternalSessionSync {
   ): void {
     if (this.disposed) return;
     if (this.passiveFollowers.has(dshSessionId)) return;
-    if (this.runtimeBridge.isInternalDshSession(dshSessionId)) return;
+    if (this.isIgnoredDshSession(dshSessionId)) return;
     if (existingCoworkSessionId && this.runtimeBridge.isLocallyActiveTurn(existingCoworkSessionId)) {
       return;
     }
@@ -1164,8 +1287,9 @@ export class DshExternalSessionSync {
       for await (const frame of stream) {
         if (this.pendingRollbackBindings.size) {
           await this.waitForRollbackBindings(dshSessionId, state.coworkSessionId);
-          if (this.runtimeBridge.isInternalDshSession(dshSessionId)) break;
+          if (this.isIgnoredDshSession(dshSessionId)) break;
           state.coworkSessionId = this.resolveCoworkSessionId(dshSessionId);
+          if (!state.coworkSessionId && this.bindingStore.isExcludedSession(dshSessionId)) break;
         }
         if (state.abortController.signal.aborted || this.disposed) break;
         if (state.coworkSessionId && this.runtimeBridge.isLocallyActiveTurn(state.coworkSessionId)) {

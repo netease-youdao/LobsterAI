@@ -718,6 +718,22 @@ export class DshBootstrap {
       ensureHostReadyClient: () => this.runtimeAdapter.ensureReadyClientForSideChat(),
       attachmentStageService: options.attachmentStageService,
       onTurnFinished: options.onSideChatTurnFinished,
+      beginPendingDshBinding: (sourceDshSessionId) => (
+        this.externalSessionSync?.beginPendingBinding(sourceDshSessionId) ?? (() => undefined)
+      ),
+      recordLocalBinding: (coworkSessionId, dshSessionId) => {
+        this.externalSessionSync?.recordLocalBinding(coworkSessionId, dshSessionId);
+      },
+      excludeDshSession: (dshSessionId, reason) => {
+        if (this.externalSessionSync) {
+          this.externalSessionSync.excludeDshSession(dshSessionId, reason);
+        } else {
+          this.localDshBindingStore?.recordExcludedSession(dshSessionId, reason);
+        }
+      },
+      markExcludedFileCleanupCompleted: (dshSessionId) => {
+        this.localDshBindingStore?.markFileCleanupCompleted(dshSessionId);
+      },
     });
     this.hostManager.setSubagentBindingHandler((request) => {
       if (request.action === 'delete') {
@@ -886,6 +902,7 @@ export class DshBootstrap {
           settleExternalTurnUsage: (coworkSessionId) => {
             options.onSettleExternalTurnUsage?.(coworkSessionId);
           },
+          deleteSessionFiles: (dshSessionId) => this.hostManager.deleteSessionFiles(dshSessionId),
         },
         getDefaultCwd: options.getDefaultCwd,
         getDefaultTitle: () => t('dshExternalSessionDefaultTitle'),

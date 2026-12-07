@@ -1,7 +1,7 @@
 import { createSelector } from '@reduxjs/toolkit';
 
 import { SESSION_AGNOSTIC_PERMISSION_SESSION_ID } from '../../../shared/cowork/constants';
-import { isQuestionDockRequest } from '../../components/cowork/interactions/questionDockModel';
+import { isInlineDockedPermission } from '../../components/cowork/interactions/approvalDockModel';
 import { type CoworkMessage, CoworkSessionStatusValue } from '../../types/cowork';
 import type { RootState } from '../index';
 
@@ -91,11 +91,12 @@ export const selectFirstCurrentSessionPendingPermission = createSelector(
   selectPendingPermissions,
   selectCurrentSessionId,
   (permissions, currentSessionId) => {
-    // Questions the session's inline dock renders never open the global modal;
-    // approvals and anything the dock cannot parse still do.
+    // Questions and session-scoped approvals render in the session's inline
+    // dock above the prompt input; only requests the dock cannot present
+    // (such as secret questions or session-agnostic prompts) open the modal.
     const sessionScoped = currentSessionId
       ? permissions.find((permission) => permission.sessionId === currentSessionId
-        && !isQuestionDockRequest(permission))
+        && !isInlineDockedPermission(permission))
       : undefined;
     if (sessionScoped) return sessionScoped;
     // Session-agnostic requests carry a sentinel sessionId that never matches a

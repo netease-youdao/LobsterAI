@@ -3,13 +3,11 @@ import { describe, expect, test } from 'vitest';
 import {
   DSH_AGENT_RULES_TOOL,
   DshAgentRulesAction,
-  DshApprovalPermissionAction,
   DshPermissionPreset,
 } from '../../../shared/dshEngine/hostConstants';
 import {
   buildPermissionModalPresentation,
-  buildSwitchFullAccessAction,
-  confirmFullAccessPreset,
+  splitCommandHighlight,
 } from './permissionModalPresentation';
 
 const identityT = (key: string): string => key;
@@ -29,6 +27,7 @@ describe('buildPermissionModalPresentation', () => {
 
     expect(presentation.title).toBe('coworkApprovalTitleGitPush');
     expect(presentation.summary).toBe('coworkApprovalSummaryGitPush');
+    expect(presentation.riskNotice).toBe('coworkApprovalRiskGitPush');
     expect(presentation.targetLabel).toBe('coworkApprovalTargetDir');
     expect(presentation.targetValue).toBe('/Users/wangning/lobsterai/project010/fisherdaddy');
     expect(presentation.command).toBe(
@@ -40,7 +39,6 @@ describe('buildPermissionModalPresentation', () => {
     expect(presentation.approvalScopeKey).toBe('shell:git-push');
     expect(presentation.allowSessionLabel).toBe('coworkApprovalAllowSessionGitPush');
     expect(presentation.canAllowForSession).toBe(true);
-    expect(presentation.canSwitchFullAccess).toBe(true);
     expect(presentation.technicalDetails).toBe('');
   });
 
@@ -66,6 +64,7 @@ describe('buildPermissionModalPresentation', () => {
 
     expect(presentation.title).toBe('coworkApprovalTitleScriptWithDanger');
     expect(presentation.summary).toBe('coworkApprovalSummaryScriptWithDanger');
+    expect(presentation.riskNotice).toBe('coworkApprovalRiskPermissionChange');
     expect(presentation.modelNoteLabel).toBe('coworkApprovalModelNoteLabel');
     expect(presentation.modelNote).toBe('Prepare deployment helper script');
     expect(presentation.targetLabel).toBe('coworkApprovalTargetDir');
@@ -92,6 +91,7 @@ describe('buildPermissionModalPresentation', () => {
 
     expect(presentation.title).toBe('coworkApprovalTitlePrivilegeEscalation');
     expect(presentation.summary).toBe('coworkApprovalSummaryPrivilegeEscalation');
+    expect(presentation.riskNotice).toBe('coworkApprovalRiskPrivilegeEscalation');
     expect(presentation.dangerLevel).toBe('caution');
     expect(presentation.dangerReasonText).toBe('dangerReasonPrivilegeEscalation');
     expect(presentation.dangerDetailText).toBe('coworkApprovalRiskPrivilegeEscalation');
@@ -99,7 +99,7 @@ describe('buildPermissionModalPresentation', () => {
     expect(presentation.allowSessionLabel).toBe('coworkApprovalAllowSessionPrivilegeEscalation');
   });
 
-  test('marks destructive commands non-session-rememberable while keeping full-access option', () => {
+  test('marks destructive commands non-session-rememberable with direct risk notice', () => {
     const presentation = buildPermissionModalPresentation(
       'bash',
       {
@@ -113,14 +113,14 @@ describe('buildPermissionModalPresentation', () => {
     );
 
     expect(presentation.title).toBe('coworkApprovalTitleRecursiveDelete');
+    expect(presentation.riskNotice).toBe('coworkApprovalRiskRecursiveDelete');
     expect(presentation.modelNote).toBe('Clean temporary output directory');
     expect(presentation.dangerLevel).toBe('destructive');
     expect(presentation.dangerReasonText).toBe('dangerReasonRecursiveDelete');
     expect(presentation.canAllowForSession).toBe(false);
-    expect(presentation.canSwitchFullAccess).toBe(true);
   });
 
-  test('presents sandbox escalations clearly with model justification', () => {
+  test('presents sandbox escalations clearly with model justification and summary notice', () => {
     const presentation = buildPermissionModalPresentation(
       'bash',
       {
@@ -134,10 +134,10 @@ describe('buildPermissionModalPresentation', () => {
 
     expect(presentation.title).toBe('coworkApprovalTitleSandboxEscalation');
     expect(presentation.summary).toBe('coworkApprovalSummarySandboxEscalation');
+    expect(presentation.riskNotice).toBe('coworkApprovalSummarySandboxEscalation');
     expect(presentation.modelNote).toBe('需要检查工作区外的仓库状态');
     expect(presentation.targetValue).toBe('/Users/alice/other-repo');
     expect(presentation.canAllowForSession).toBe(false);
-    expect(presentation.canSwitchFullAccess).toBe(true);
   });
 
   test('presents file write approvals with target file path', () => {
@@ -150,12 +150,13 @@ describe('buildPermissionModalPresentation', () => {
     );
 
     expect(presentation.title).toBe('coworkApprovalTitleFileWrite');
+    expect(presentation.riskNotice).toBe('coworkApprovalSummaryFileWrite');
     expect(presentation.targetLabel).toBe('coworkApprovalTargetFile');
     expect(presentation.targetValue).toBe('/Users/alice/project/README.md');
     expect(presentation.canAllowForSession).toBe(true);
   });
 
-  test('presents lobster_agent_rules approvals with dedicated copy, rules preview, and no full-access switch', () => {
+  test('presents lobster_agent_rules approvals with dedicated copy and rules preview', () => {
     const presentation = buildPermissionModalPresentation(
       DSH_AGENT_RULES_TOOL,
       {
@@ -169,57 +170,35 @@ describe('buildPermissionModalPresentation', () => {
 
     expect(presentation.title).toBe('coworkApprovalTitleAgentRules');
     expect(presentation.summary).toBe('coworkApprovalSummaryAgentRules');
+    expect(presentation.riskNotice).toBe('coworkApprovalSummaryAgentRules');
     expect(presentation.modelNote).toBe('整理团队周报\n\n- 先给核心结论\n- 再列进展与待办');
     expect(presentation.approvalScopeKey).toBe(`tool:${DSH_AGENT_RULES_TOOL}`);
     expect(presentation.canAllowForSession).toBe(true);
-    expect(presentation.canSwitchFullAccess).toBe(false);
-  });
-
-  test('buildSwitchFullAccessAction scopes to active sessionId instead of setting global=true', () => {
-    const action = buildSwitchFullAccessAction('session-a', { command: 'rm -rf /tmp/x' });
-    expect(action.eventDetail).toEqual({
-      preset: DshPermissionPreset.FullAccess,
-      sessionId: 'session-a',
-    });
-    expect(action.eventDetail.defaultPreset).toBeUndefined();
-    expect(action.response).toEqual({
-      behavior: 'allow',
-      updatedInput: { command: 'rm -rf /tmp/x' },
-      updatedPermissions: [
-        {
-          type: DshApprovalPermissionAction.SetPermissionPreset,
-          preset: DshPermissionPreset.FullAccess,
-          sessionId: 'session-a',
-        },
-      ],
-    });
-  });
-
-  test('buildSwitchFullAccessAction falls back to global only when sessionId is missing', () => {
-    const action = buildSwitchFullAccessAction('', { command: 'rm foo.txt' });
-    expect(action.eventDetail).toEqual({
-      preset: DshPermissionPreset.FullAccess,
-      defaultPreset: DshPermissionPreset.FullAccess,
-    });
-    expect(action.response).toEqual({
-      behavior: 'allow',
-      updatedInput: { command: 'rm foo.txt' },
-      updatedPermissions: [
-        {
-          type: DshApprovalPermissionAction.SetPermissionPreset,
-          preset: DshPermissionPreset.FullAccess,
-          global: true,
-        },
-      ],
-    });
   });
 });
 
-test('only the winning desktop decision with an applied full-access preset produces a change event', async () => {
-  const action = buildSwitchFullAccessAction('session-a', {});
-  const actual = { ok: true, preset: DshPermissionPreset.FullAccess, defaultPreset: DshPermissionPreset.WorkspaceWrite };
-  expect(await confirmFullAccessPreset(action, async () => false, () => { throw new Error('loser must not read'); })).toBeNull();
-  expect(await confirmFullAccessPreset(action, async () => true, async () => ({ ...actual, preset: DshPermissionPreset.WorkspaceWrite }))).toBeNull();
-  expect(await confirmFullAccessPreset(action, async () => true, async () => actual))
-    .toEqual({ preset: actual.preset, defaultPreset: actual.defaultPreset, sessionId: 'session-a' });
+describe('splitCommandHighlight', () => {
+  test('highlights the exact triggering segment inside a compound command', () => {
+    const command = 'rm -rf /Users/alice/project/.tmp-codown && echo cleaned; cd /Users/alice/repo && svn status';
+    const parts = splitCommandHighlight(command, 'rm -rf /Users/alice/project/.tmp-codown');
+    expect(parts).toEqual({
+      before: '',
+      match: 'rm -rf /Users/alice/project/.tmp-codown',
+      after: ' && echo cleaned; cd /Users/alice/repo && svn status',
+    });
+  });
+
+  test('matches snippets clipped with a trailing ellipsis or collapsed whitespace', () => {
+    const command = 'echo start &&   rm   -rf   /tmp/very-long-directory-name/subdir && echo end';
+    expect(splitCommandHighlight(command, 'rm -rf /tmp/very-long-directory…')).toEqual({
+      before: 'echo start &&   ',
+      match: 'rm   -rf   /tmp/very-long-directory',
+      after: '-name/subdir && echo end',
+    });
+  });
+
+  test('returns null when snippet is absent or does not match', () => {
+    expect(splitCommandHighlight('echo hello', '')).toBeNull();
+    expect(splitCommandHighlight('echo hello', 'rm -rf /tmp/other')).toBeNull();
+  });
 });

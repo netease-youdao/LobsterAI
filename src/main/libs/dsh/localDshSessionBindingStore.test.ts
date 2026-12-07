@@ -4,7 +4,9 @@ import { describe, expect, test } from 'vitest';
 import { CoworkSessionSource } from '../../../shared/cowork/constants';
 import {
   ensureLocalDshSessionBindingsTable,
+  LocalDshExcludedReason,
   LocalDshSessionBindingStore,
+  recordDeletedCoworkSessionsForDshCleanup,
 } from './localDshSessionBindingStore';
 
 function createTestDb(): Database.Database {
@@ -155,5 +157,61 @@ describe('LocalDshSessionBindingStore', () => {
     db.prepare('DELETE FROM cowork_sessions WHERE id = ?').run('cw-del');
     expect(store.getByCoworkSessionId('cw-del')).toBeNull();
     expect(store.getByDshSessionId('dsh-del')).toBeNull();
+  });
+
+  test('persists excluded DSH sessions and tracks pending file cleanup independently of bindings', () => {
+    const db = createTestDb();
+    const store = new LocalDshSessionBindingStore(db);
+
+    store.recordExcludedSession('dsh:sess-rotated', LocalDshExcludedReason.ScheduledRotation, {
+      coworkSessionId: 'cw-sched',
+    });
+    store.recordExcludedSession('sess-other', LocalDshExcludedReason.SessionDeleted, {
+      coworkSessionId: 'cw-other',
+    });
+
+    expect(store.isExcludedSession('sess-rotated')).toBe(true);
+    expect(store.isExcludedSession('dsh:sess-rotated')).toBe(true);
+    expect(store.listPendingFileCleanupSessionIds()).toEqual(['sess-rotated', 'sess-other']);
+    expect(store.listPendingFileCleanupSessionIds({ coworkSessionId: 'cw-sched' })).toEqual(['sess-rotated']);
+
+    expect(store.markFileCleanupCompleted('dsh:sess-rotated')).toBe(true);
+    // Exclusion persists even after disk files have been cleaned up.
+    expect(store.isExcludedSession('sess-rotated')).toBe(true);
+    expect(store.listPendingFileCleanupSessionIds()).toEqual(['sess-other']);
+  });
+
+  test('recordDeletedCoworkSessionsForDshCleanup snapshots active, bound, and archived version DSH IDs before deletion', () => {
+    const db = createTestDb();
+    db.exec(`
+      CREATE TABLE cowork_message_versions (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        snapshot_json TEXT
+      );
+    `);
+    db.prepare('INSERT INTO cowork_sessions (id, claude_session_id, updated_at) VALUES (?, ?, ?)').run(
+      'cw-1',
+      'dsh:sess-active',
+      1000,
+    );
+    const store = new LocalDshSessionBindingStore(db);
+    store.upsertBinding({ coworkSessionId: 'cw-1', dshSessionId: 'sess-bound', syncedSeq: 3 });
+    db.prepare('INSERT INTO cowork_message_versions (id, session_id, snapshot_json) VALUES (?, ?, ?)').run(
+      'ver-1',
+      'cw-1',
+      JSON.stringify({ storedSessionId: 'dsh:sess-archived', messages: [] }),
+    );
+
+    const recorded = recordDeletedCoworkSessionsForDshCleanup(db, ['cw-1']);
+
+    expect(new Set(recorded)).toEqual(new Set(['sess-active', 'sess-bound', 'sess-archived']));
+    expect(store.getByCoworkSessionId('cw-1')).toBeNull();
+    expect(store.isExcludedSession('sess-active')).toBe(true);
+    expect(store.isExcludedSession('sess-bound')).toBe(true);
+    expect(store.isExcludedSession('sess-archived')).toBe(true);
+    expect(new Set(store.listPendingFileCleanupSessionIds({ coworkSessionId: 'cw-1' }))).toEqual(
+      new Set(['sess-active', 'sess-bound', 'sess-archived']),
+    );
   });
 });

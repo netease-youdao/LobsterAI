@@ -2071,7 +2071,10 @@ export class RemoteBridge {
       if (!context) return;
       const now = Date.now();
       const { importsFull } = this.historyPriority(context);
-      const deadline = this.taskSync.candidates(context, 1, [], importsFull).length ? now : this.taskSync.nextRetryAt(context, importsFull);
+      const legacyAllowed = (id: string): boolean => this.availability.legacyHistoryAllowed(id);
+      const deadline = this.taskSync.candidates(context, 1, [], importsFull, legacyAllowed).length
+        ? now
+        : this.taskSync.nextRetryAt(context, importsFull, legacyAllowed);
       if (deadline === null) return;
       // Keep long server retry bounds intact without overflowing Node's timer range.
       this.schedule(Math.min(2_147_483_647, Math.max(500, deadline - now, this.historyRetryAt - now)));
@@ -2149,7 +2152,8 @@ export class RemoteBridge {
     }
     const { preferred, importsFull } = stepwise && !this.shuttingDown ? this.historyPriority(context) : { preferred: [], importsFull: false };
     const rows = remotePerformance.sync(RemotePerformanceStage.HistoryPrepare, () => this.shuttingDown ? this.quittingSyncRows(context)
-      : stepwise ? this.prioritizeExpiringImports(this.taskSync.candidates(context, 50, preferred, importsFull)) : this.deps.store.sessions(context.owner));
+      : stepwise ? this.prioritizeExpiringImports(this.taskSync.candidates(context, 50, preferred, importsFull, id => this.availability.legacyHistoryAllowed(id)))
+        : this.deps.store.sessions(context.owner));
     let cursor = 0, sharedFailure = false;
     const worker = async (): Promise<void> => {
       while (cursor < rows.length && current() && !sharedFailure && (!stepwise || Date.now() >= this.historyRetryAt)) {
@@ -2422,12 +2426,29 @@ export class RemoteBridge {
     }
     const begin = this.importBeginRequest(row, saved);
     let proof = 'never_sent';
+    let receipt: Record<string, unknown> | undefined;
     if (saved.beginAttempted) {
       try {
-        await this.api('/sync/imports', 'POST', begin, true, 1, undefined, 1000);
-        // Existing operations return their original receipt before the takeover guard.
-        // They retain the original migration/ACK recovery path, including committed imports.
-        throw new RemoteSyncStateError('Legacy import was allocated before writer takeover');
+        const result = await this.api('/sync/imports', 'POST', begin, true, 1, undefined, 1000);
+        assertCurrent();
+        const uncommittedTerminal = result && typeof result === 'object'
+          && ['aborted', 'expired'].includes(result.state)
+          && result.importId === saved.importId
+          && result.sessionId === saved.sessionId
+          && result.manifestHash === saved.manifest.manifestHash
+          && result.baseSourceSeq === saved.baseSourceSeq
+          && result.expectedSourceSeq === saved.expectedSourceSeq
+          && result.expectedServerSeq === saved.expectedServerSeq
+          && result.syncProtocolVersion === (saved.syncProtocolVersion ?? 1)
+          && (result.expectedStreamEpoch ?? null) === (saved.expectedStreamEpoch ?? null)
+          && typeof result.stateVersion === 'string' && /^[1-9]\d*$/u.test(result.stateVersion)
+          && result.committedSourceSeq === null && result.committedSeq === null && result.streamEpoch === null;
+        if (!uncommittedTerminal) {
+          // Existing non-terminal, committed, or incomplete receipts retain the original recovery path.
+          throw new RemoteSyncStateError('Legacy import was allocated before writer takeover');
+        }
+        proof = result.state === 'aborted' ? 'begin_aborted_on_takeover' : 'begin_expired_on_takeover';
+        receipt = result;
       } catch (error) {
         assertCurrent();
         if (!(error instanceof RemoteApiError) || error.httpStatus !== 409 || error.code !== 47006
@@ -2440,7 +2461,7 @@ export class RemoteBridge {
       assertCurrent(true);
       const archiveKey = `${LEGACY_IMPORT_TAKEOVER_ARCHIVE_PREFIX}${saved.importId}`;
       const archive = { localId: row.local_id, importId: saved.importId, manifestHash: saved.manifest.manifestHash,
-        savedImport: saved, beginRequest: begin, writer, writerProof, proof };
+        savedImport: saved, beginRequest: begin, writer, writerProof, proof, ...(receipt ? { receipt } : {}) };
       const previous = this.deps.store.get(archiveKey);
       if (this.deps.store.db.prepare('SELECT 1 FROM remote_state WHERE key=?').get(archiveKey) && stableJson(previous) !== stableJson(archive)) throw new RemoteSyncStateError('Legacy import takeover archive changed');
       this.deps.store.put(archiveKey, archive);
