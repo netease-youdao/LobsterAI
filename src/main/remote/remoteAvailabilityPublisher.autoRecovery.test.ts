@@ -2,7 +2,9 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { RemoteDeletion } from '../../shared/remote/deletions';
+import { RemoteSyncRecoveryReason, RemoteSyncRecoveryState } from '../../shared/remote/recovery';
 import { payloadHash, stableJson } from './canonical';
+import { liveAutoRecoveryRetryable, readAvailabilityRecoveryDisplay } from './remoteAvailabilityAutoRecovery';
 import { type AvailabilityContext, RemoteAvailabilityPublisher } from './remoteAvailabilityPublisher';
 import type { ControlSnapshot } from './remoteAvailabilitySource';
 import type { AvailabilityRequest, AvailabilitySession } from './remoteAvailabilityStore';
@@ -195,5 +197,61 @@ describe('v3 original operation automatic recovery', () => {
     f.advance(); f.request.mockClear(); await expect(f.bootstrap()).rejects.toThrow();
     expect(f.request.mock.calls.every(call => call[1] === 'GET')).toBe(true);
     expect(f.publisher.ledger.operationReceipt('checkpoint')).toBeNull();
+  });
+  it('bounds a 409 artifact version conflict (47100) into blocked conflict recovery without replaying POST', async () => {
+    const f = fixture(), original = sealedLive(f);
+    f.request.mockRejectedValueOnce(Object.assign(new Error('Artifact version conflict'), {
+      httpStatus: 409, code: 47100, data: { reason: 'ARTIFACT_VERSION_CONFLICT' },
+    }));
+    await expect(f.access.send(f.context, original)).rejects.toMatchObject({ httpStatus: 409, code: 47100 });
+    f.advance();
+    f.request.mockRejectedValueOnce(Object.assign(new Error('Not found'), { httpStatus: 404, code: 47016 }));
+    await expect(f.access.send(f.context, f.publisher.ledger.request(original.key)!)).rejects.toMatchObject({ httpStatus: 404 });
+    f.advance();
+    await expect(f.access.send(f.context, f.publisher.ledger.request(original.key)!)).rejects.toThrow('DEFERRED');
+    expect(f.request.mock.calls.map(call => call[1])).toEqual(['POST', 'GET']);
+    expect(readAvailabilityRecoveryDisplay(f.publisher.ledger.db, f.context.scope, 'local')).toMatchObject({
+      state: RemoteSyncRecoveryState.Blocked,
+      reason: RemoteSyncRecoveryReason.Conflict,
+    });
+    expect(liveAutoRecoveryRetryable(f.publisher.ledger.db, f.context.scope, 'local')).toBe(true);
+    expect(f.publisher.retryLive('local')).toBe(true);
+    const accepted = { ...original.body, state: 'accepted', projectionRevision: '1', committedSeq: '1' };
+    f.request.mockRejectedValueOnce(Object.assign(new Error('Not found'), { httpStatus: 404, code: 47016 }));
+    f.request.mockResolvedValueOnce(accepted);
+    await expect(f.access.send(f.context, f.publisher.ledger.request(original.key)!)).resolves.toEqual(accepted);
+    expect(f.request.mock.calls.map(call => call[1])).toEqual(['POST', 'GET', 'GET', 'POST']);
+  });
+  it('refuses manual live retry on immutable_operation_conflict and preserves lane budget when a manual retry fails again', async () => {
+    const f = fixture(), original = sealedLive(f);
+    f.request.mockRejectedValueOnce(Object.assign(new Error('Artifact version conflict'), {
+      httpStatus: 409, code: 47100, data: { reason: 'ARTIFACT_VERSION_CONFLICT' },
+    }));
+    await expect(f.access.send(f.context, original)).rejects.toMatchObject({ httpStatus: 409 });
+    f.advance();
+    f.request.mockRejectedValueOnce(Object.assign(new Error('Not found'), { httpStatus: 404, code: 47016 }));
+    await expect(f.access.send(f.context, f.publisher.ledger.request(original.key)!)).rejects.toMatchObject({ httpStatus: 404 });
+    expect(f.publisher.retryLive('local')).toBe(true);
+    f.request.mockRejectedValueOnce(Object.assign(new Error('Not found'), { httpStatus: 404, code: 47016 }));
+    f.request.mockRejectedValueOnce(Object.assign(new Error('Still conflicting'), {
+      httpStatus: 409, code: 47100, data: { reason: 'ARTIFACT_VERSION_CONFLICT' },
+    }));
+    await expect(f.access.send(f.context, f.publisher.ledger.request(original.key)!)).rejects.toMatchObject({ httpStatus: 409 });
+    expect(liveAutoRecoveryRetryable(f.publisher.ledger.db, f.context.scope, 'local')).toBe(false);
+    f.advance();
+    // Preserved @lane-budget immediately blocks without issuing an extra GET probe.
+    await expect(f.access.send(f.context, f.publisher.ledger.request(original.key)!)).rejects.toThrow('DEFERRED');
+    expect(f.request.mock.calls.map(call => call[1])).toEqual(['POST', 'GET', 'GET', 'POST']);
+    expect(liveAutoRecoveryRetryable(f.publisher.ledger.db, f.context.scope, 'local')).toBe(true);
+
+    const g = fixture(), immutable = sealedLive(g);
+    g.request.mockRejectedValueOnce(Object.assign(rejected(), { data: { reason: 'INVALID_REMOTE_REQUEST',
+      syncDiagnostic: { version: 1, cause: 'immutable_operation_conflict' } } }));
+    await expect(g.access.send(g.context, immutable)).rejects.toThrow();
+    g.advance();
+    g.request.mockRejectedValueOnce(Object.assign(new Error('Not found'), { httpStatus: 404 }));
+    await expect(g.access.send(g.context, g.publisher.ledger.request(immutable.key)!)).rejects.toMatchObject({ httpStatus: 404 });
+    expect(liveAutoRecoveryRetryable(g.publisher.ledger.db, g.context.scope, 'local')).toBe(false);
+    expect(g.publisher.retryLive('local')).toBe(false);
   });
 });

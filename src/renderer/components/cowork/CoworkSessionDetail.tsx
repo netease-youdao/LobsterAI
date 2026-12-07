@@ -270,8 +270,12 @@ import {
   getIMSessionPlatformLabel,
   getIMSessionPlatformLogo,
 } from './imSessionDisplay';
+import ApprovalDock from './interactions/ApprovalDock';
+import {
+  getSessionApprovalDockRequests,
+  isInlineDockedPermission,
+} from './interactions/approvalDockModel';
 import QuestionDock from './interactions/QuestionDock';
-import { isQuestionDockRequest } from './interactions/questionDockModel';
 import LazyRenderTurn from './LazyRenderTurn';
 import { buildMediaTaskPresentations } from './mediaTaskPresentation';
 import {
@@ -291,6 +295,7 @@ import {
   hasPendingConversationSearch,
   takePendingConversationSearch,
 } from './pendingConversationSearch';
+import { buildPermissionModalPresentation } from './permissionModalPresentation';
 import { parseProposedPlanBlock } from './proposedPlanParser';
 import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
 import { buildSelectedSkillRoutingPrompt } from './selectedSkillRoutingPrompt';
@@ -1488,6 +1493,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   // AskUserQuestion is the agent asking for input, not a risky action awaiting
   // approval — style it neutrally instead of as an amber warning.
   const isMinimizedQuestionPermission = classifyWaitingNotificationKind(minimizedPermission?.toolName) === WaitingNotificationKind.Question;
+  const minimizedPermissionTitle = useMemo(() => {
+    if (!minimizedPermission || isMinimizedQuestionPermission) return '';
+    return buildPermissionModalPresentation(
+      minimizedPermission.toolName,
+      (minimizedPermission.toolInput ?? {}) as Record<string, unknown>,
+      (key) => i18nService.t(key),
+    ).title;
+  }, [isMinimizedQuestionPermission, minimizedPermission]);
   const handleDenyMinimizedPermission = useCallback(() => {
     onRespondToPermission?.({
       behavior: 'deny',
@@ -2670,6 +2683,25 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       window.removeEventListener('resize', updatePromptInputAreaHeight);
     };
   }, [currentSession?.id, updatePromptInputAreaHeight]);
+
+  // When an expanded artifact has collapsed the prompt area, surface it once a
+  // new session approval arrives so the user cannot miss a pending request.
+  const activeDockedApprovalId = useMemo(() => {
+    if (!currentSession?.id) return null;
+    return getSessionApprovalDockRequests(pendingPermissions, currentSession.id)[0]?.requestId ?? null;
+  }, [currentSession?.id, pendingPermissions]);
+  const lastRevealedApprovalIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!activeDockedApprovalId) {
+      lastRevealedApprovalIdRef.current = null;
+      return;
+    }
+    if (lastRevealedApprovalIdRef.current === activeDockedApprovalId) return;
+    lastRevealedApprovalIdRef.current = activeDockedApprovalId;
+    if (isArtifactPanelExpanded && isExpandedPromptInputHidden) {
+      setIsExpandedPromptInputHidden(false);
+    }
+  }, [activeDockedApprovalId, isArtifactPanelExpanded, isExpandedPromptInputHidden]);
 
   useEffect(() => {
     if (isPanelOpen) return;
@@ -6978,10 +7010,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     !isViewportAtSessionBottom
     || (!shouldAutoScroll && !isConversationSearchOpen)
   );
-  // The question dock already separates the conversation from the prompt, so a
-  // short trailing spacer keeps the newest lines in the smaller viewport.
-  const hasDockedQuestion = pendingPermissions.some((permission) => (
-    permission.sessionId === currentSession.id && isQuestionDockRequest(permission)
+  // Inline interaction docks already separate the conversation from the prompt,
+  // so a short trailing spacer keeps the newest lines in the smaller viewport.
+  const hasDockedInteraction = pendingPermissions.some((permission) => (
+    permission.sessionId === currentSession.id && isInlineDockedPermission(permission)
   ));
   const expandedConversationPreview = getExpandedConversationPreview(currentSession.messages);
   const planConfirmationMessageId = (
@@ -7846,7 +7878,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 </div>
               </div>
             )}
-            <div className={hasDockedQuestion ? 'h-4' : 'h-20'} />
+            <div className={hasDockedInteraction ? 'h-4' : 'h-20'} />
           </div>
         </div>
 
@@ -7917,6 +7949,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           </button>
         )}
         <div className={COWORK_DETAIL_CONTENT_CLASS}>
+          <ApprovalDock sessionId={currentSession.id} permissions={pendingPermissions} />
           <QuestionDock sessionId={currentSession.id} permissions={pendingPermissions} />
         </div>
         {minimizedPermission && (
@@ -7955,7 +7988,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 </span>
                 {!isMinimizedQuestionPermission && (
                   <span className="shrink-0 text-amber-700/80 dark:text-amber-200/75">
-                    {minimizedPermission.toolName}
+                    {minimizedPermissionTitle || minimizedPermission.toolName}
                   </span>
                 )}
                 <span

@@ -13,6 +13,14 @@ import {
 } from '../../../shared/cowork/constants';
 import { DSH_SESSION_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
 
+export const LocalDshExcludedReason = {
+  ScheduledRotation: 'scheduled-rotation',
+  SessionDeleted: 'session-deleted',
+  SideChat: 'side-chat',
+  Btw: 'btw',
+} as const;
+export type LocalDshExcludedReason = typeof LocalDshExcludedReason[keyof typeof LocalDshExcludedReason];
+
 export interface LocalDshSessionBinding {
   coworkSessionId: string;
   dshSessionId: string;
@@ -41,6 +49,120 @@ function normalizeDshSessionId(raw: string): string {
   return trimmed.startsWith(DSH_SESSION_ID_PREFIX)
     ? trimmed.slice(DSH_SESSION_ID_PREFIX.length)
     : trimmed;
+}
+
+function extractDshSessionIdFromVersionSnapshot(snapshotJson: string | null | undefined): string | null {
+  if (!snapshotJson) return null;
+  try {
+    const parsed = JSON.parse(snapshotJson) as { storedSessionId?: unknown } | null;
+    const raw = typeof parsed?.storedSessionId === 'string' ? parsed.storedSessionId.trim() : '';
+    if (!raw.startsWith(DSH_SESSION_ID_PREFIX)) return null;
+    const normalized = normalizeDshSessionId(raw);
+    return normalized || null;
+  } catch {
+    return null;
+  }
+}
+
+export function ensureLocalDshExcludedSessionsTable(db: Database.Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS local_dsh_excluded_sessions (
+      dsh_session_id TEXT PRIMARY KEY,
+      cowork_session_id TEXT,
+      reason TEXT NOT NULL,
+      needs_file_cleanup INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_local_dsh_excluded_cleanup
+      ON local_dsh_excluded_sessions(needs_file_cleanup, created_at);
+    CREATE INDEX IF NOT EXISTS idx_local_dsh_excluded_cowork
+      ON local_dsh_excluded_sessions(cowork_session_id);
+  `);
+}
+
+/**
+ * Snapshot all DSH native session IDs owned by the Cowork sessions about to be
+ * deleted (active `claude_session_id`, device-local binding, and archived
+ * message version snapshots) into `local_dsh_excluded_sessions` inside the same
+ * SQLite transaction before the rows are removed.
+ */
+export function recordDeletedCoworkSessionsForDshCleanup(
+  db: Database.Database,
+  coworkSessionIds: readonly string[],
+): string[] {
+  const ids = Array.from(new Set(coworkSessionIds.map(id => id.trim()).filter(Boolean)));
+  if (ids.length === 0) return [];
+
+  ensureLocalDshExcludedSessionsTable(db);
+  const placeholders = ids.map(() => '?').join(', ');
+  const collected = new Map<string, string>();
+
+  const sessionRows = db
+    .prepare(
+      `SELECT id, claude_session_id
+       FROM cowork_sessions
+       WHERE id IN (${placeholders}) AND claude_session_id LIKE ?`,
+    )
+    .all(...ids, `${DSH_SESSION_ID_PREFIX}%`) as Array<{ id: string; claude_session_id: string }>;
+  for (const row of sessionRows) {
+    const sid = normalizeDshSessionId(row.claude_session_id);
+    if (sid) collected.set(sid, row.id);
+  }
+
+  const hasBindingsTable = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'local_dsh_session_bindings'").get(),
+  );
+  if (hasBindingsTable) {
+    const bindingRows = db
+      .prepare(
+        `SELECT cowork_session_id, dsh_session_id
+         FROM local_dsh_session_bindings
+         WHERE cowork_session_id IN (${placeholders})`,
+      )
+      .all(...ids) as Array<{ cowork_session_id: string; dsh_session_id: string }>;
+    for (const row of bindingRows) {
+      const sid = normalizeDshSessionId(row.dsh_session_id);
+      if (sid) collected.set(sid, row.cowork_session_id);
+    }
+    db.prepare(`DELETE FROM local_dsh_session_bindings WHERE cowork_session_id IN (${placeholders})`).run(...ids);
+  }
+
+  const hasVersionsTable = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cowork_message_versions'").get(),
+  );
+  if (hasVersionsTable) {
+    const versionRows = db
+      .prepare(
+        `SELECT session_id, snapshot_json
+         FROM cowork_message_versions
+         WHERE session_id IN (${placeholders}) AND snapshot_json IS NOT NULL`,
+      )
+      .all(...ids) as Array<{ session_id: string; snapshot_json: string | null }>;
+    for (const row of versionRows) {
+      const sid = extractDshSessionIdFromVersionSnapshot(row.snapshot_json);
+      if (sid && !collected.has(sid)) {
+        collected.set(sid, row.session_id);
+      }
+    }
+  }
+
+  if (collected.size === 0) return [];
+
+  const now = Date.now();
+  const insertStmt = db.prepare(
+    `INSERT INTO local_dsh_excluded_sessions
+       (dsh_session_id, cowork_session_id, reason, needs_file_cleanup, created_at)
+     VALUES (?, ?, ?, 1, ?)
+     ON CONFLICT(dsh_session_id) DO UPDATE SET
+       cowork_session_id = COALESCE(excluded.cowork_session_id, local_dsh_excluded_sessions.cowork_session_id),
+       reason = excluded.reason,
+       needs_file_cleanup = 1`,
+  );
+  for (const [dshSessionId, coworkSessionId] of collected) {
+    insertStmt.run(dshSessionId, coworkSessionId, LocalDshExcludedReason.SessionDeleted, now);
+  }
+
+  return Array.from(collected.keys());
 }
 
 function normalizeOrigin(raw: string | undefined): CoworkSessionSource {
@@ -86,6 +208,7 @@ export function ensureLocalDshSessionBindingsTable(db: Database.Database): void 
   if (!columns.some(column => column.name === 'title_seq')) {
     db.exec('ALTER TABLE local_dsh_session_bindings ADD COLUMN title_seq INTEGER NOT NULL DEFAULT -1');
   }
+  ensureLocalDshExcludedSessionsTable(db);
 }
 
 export class LocalDshSessionBindingStore {
@@ -209,6 +332,73 @@ export class LocalDshSessionBindingStore {
     if (!normalized) return false;
     const result = this.db
       .prepare('DELETE FROM local_dsh_session_bindings WHERE dsh_session_id = ?')
+      .run(normalized);
+    return result.changes > 0;
+  }
+
+  recordExcludedSession(
+    dshSessionId: string,
+    reason: LocalDshExcludedReason,
+    options?: { coworkSessionId?: string | null; needsFileCleanup?: boolean },
+  ): void {
+    const normalized = normalizeDshSessionId(dshSessionId);
+    if (!normalized) return;
+    const needsCleanup = options?.needsFileCleanup === false ? 0 : 1;
+    const coworkSessionId = options?.coworkSessionId?.trim() || null;
+    this.db
+      .prepare(
+        `INSERT INTO local_dsh_excluded_sessions
+           (dsh_session_id, cowork_session_id, reason, needs_file_cleanup, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(dsh_session_id) DO UPDATE SET
+           cowork_session_id = COALESCE(excluded.cowork_session_id, local_dsh_excluded_sessions.cowork_session_id),
+           reason = excluded.reason,
+           needs_file_cleanup = MAX(local_dsh_excluded_sessions.needs_file_cleanup, excluded.needs_file_cleanup)`,
+      )
+      .run(normalized, coworkSessionId, reason, needsCleanup, Date.now());
+  }
+
+  isExcludedSession(dshSessionId: string): boolean {
+    const normalized = normalizeDshSessionId(dshSessionId);
+    if (!normalized) return false;
+    const row = this.db
+      .prepare('SELECT 1 AS found FROM local_dsh_excluded_sessions WHERE dsh_session_id = ? LIMIT 1')
+      .get(normalized);
+    return row !== undefined;
+  }
+
+  listPendingFileCleanupSessionIds(options?: { coworkSessionId?: string; limit?: number }): string[] {
+    const coworkSessionId = options?.coworkSessionId?.trim() || null;
+    const limit = typeof options?.limit === 'number' && Number.isInteger(options.limit) && options.limit > 0
+      ? options.limit
+      : 500;
+    const rows = coworkSessionId
+      ? (this.db
+          .prepare(
+            `SELECT dsh_session_id
+             FROM local_dsh_excluded_sessions
+             WHERE needs_file_cleanup = 1 AND cowork_session_id = ?
+             ORDER BY created_at ASC
+             LIMIT ?`,
+          )
+          .all(coworkSessionId, limit) as Array<{ dsh_session_id: string }>)
+      : (this.db
+          .prepare(
+            `SELECT dsh_session_id
+             FROM local_dsh_excluded_sessions
+             WHERE needs_file_cleanup = 1
+             ORDER BY created_at ASC
+             LIMIT ?`,
+          )
+          .all(limit) as Array<{ dsh_session_id: string }>);
+    return rows.map(row => row.dsh_session_id);
+  }
+
+  markFileCleanupCompleted(dshSessionId: string): boolean {
+    const normalized = normalizeDshSessionId(dshSessionId);
+    if (!normalized) return false;
+    const result = this.db
+      .prepare('UPDATE local_dsh_excluded_sessions SET needs_file_cleanup = 0 WHERE dsh_session_id = ?')
       .run(normalized);
     return result.changes > 0;
   }

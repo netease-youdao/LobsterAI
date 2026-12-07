@@ -18,7 +18,8 @@ export function recoveryFailure(raw: unknown): RecoveryFailure | null {
   const item = raw as Record<string, any>, data = item.data ?? item;
   const code = Number(item.code), httpStatus = Number(item.httpStatus);
   const reason = data.reason;
-  if (!([47009, 47019, 47006].includes(code) || code === 47017 && reason === 'CAPABILITY_UNSUPPORTED') || ![400, 409, 426].includes(httpStatus)
+  if (!([47009, 47019, 47006].includes(code) || code === 47100 && [400, 409].includes(httpStatus)
+    || code === 47017 && reason === 'CAPABILITY_UNSUPPORTED') || ![400, 409, 426].includes(httpStatus)
     || typeof reason !== 'string' || !/^[A-Z][A-Z0-9_]{0,79}$/u.test(reason) || forbidden.has(reason)
     || invalid.has(item.validation ?? item.message)) return null;
   const hint = data.syncDiagnostic?.version === 1 ? data.syncDiagnostic : null;

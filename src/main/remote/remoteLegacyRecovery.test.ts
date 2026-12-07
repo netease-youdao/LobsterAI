@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { RemoteSyncRecoveryReason, RemoteSyncRecoveryState } from '../../shared/remote/recovery';
 import { payloadHash } from './canonical';
+import { displayTaskRecovery } from './remoteDisplayHealthTask';
 import { ImportPartEncodingVersion } from './remoteImportPartEncoding';
 import { RemoteLegacyRecovery } from './remoteLegacyRecovery';
 import type { RemoteStore, SyncRow } from './remoteStore';
@@ -187,6 +189,19 @@ describe('legacy automatic recovery queries', () => {
   it('does not query v3-owned or unadmitted tasks', async () => {
     const f = fixture(); f.deny(); await f.tick(); f.advance(); await f.tick(); expect(f.readImport).not.toHaveBeenCalled();
   });
+  it('marks unadmitted tasks with non-recoverable conflicts as blocked instead of looping every minute', async () => {
+    const f = fixture(47019, 400, 'REMOTE_SYNC_STATE_CONFLICT');
+    f.put('syncFailure:local', { code: 47019, httpStatus: null, reason: 'REMOTE_SYNC_STATE_CONFLICT', validation: 'Unverified legacy session has no original mapping', blocked: true });
+    f.deny();
+    await f.tick();
+    const afterFirst = f.state();
+    expect(afterFirst.auto_probe_next_at).toBe(Number.MAX_SAFE_INTEGER);
+    expect(displayTaskRecovery(afterFirst, 100000)).toEqual({ state: RemoteSyncRecoveryState.Blocked, reason: RemoteSyncRecoveryReason.Conflict });
+    f.advance(60_000);
+    await f.tick();
+    expect(f.state().auto_probe_revision).toBe(afterFirst.auto_probe_revision);
+    expect(f.readImport).not.toHaveBeenCalled();
+  });
   it('stops corrupt metadata and does not lose it during a later failure', async () => {
     const f = fixture(); f.db.prepare("UPDATE remote_sync_task_state SET auto_probe_json='broken'").run();
     await f.tick(); expect(f.readImport).not.toHaveBeenCalled(); expect(f.state().auto_probe_json).toBe('broken'); expect(f.tasks.manualRetry(context, 'local')).toBe(false);
@@ -218,6 +233,10 @@ describe('legacy automatic recovery queries', () => {
   });
   it('rejects security errors and unknown diagnostic claims without interpreting free text', () => {
     expect(recoveryFailure({ code: 47002, httpStatus: 403, data: { reason: 'ACCESS_DENIED' } })).toBeNull();
+    expect(recoveryFailure({ code: 47100, httpStatus: 403, data: { reason: 'FILE_ACCESS_DENIED' } })).toBeNull();
+    expect(recoveryFailure({ code: 47100, httpStatus: 426, data: { reason: 'ARTIFACT_VERSION_CONFLICT' } })).toBeNull();
+    expect(recoveryFailure({ code: 47100, httpStatus: 409, data: { reason: 'ARTIFACT_VERSION_CONFLICT' } }))
+      .toEqual({ code: 47100, httpStatus: 409, reason: 'ARTIFACT_VERSION_CONFLICT' });
     expect(recoveryFailure({ code: 47019, httpStatus: 400, data: { reason: 'INVALID_REMOTE_REQUEST', syncDiagnostic: { version: 9, requiredCapability: 'anything' } } }))
       .toEqual({ code: 47019, httpStatus: 400, reason: 'INVALID_REMOTE_REQUEST' });
   });

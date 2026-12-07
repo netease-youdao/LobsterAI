@@ -146,6 +146,7 @@ import {
   type DshWaterfallEvent,
   type DshWaterfallOutcome,
 } from '../dsh/dshTypertClient';
+import { LocalDshExcludedReason } from '../dsh/localDshSessionBindingStore';
 import { createCoworkLlmTrace } from '../llmTrace';
 import { registerLlmUsageContext } from '../llmUsageContext';
 import {
@@ -1165,6 +1166,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         fork: async (id, atSeq) => (await this.forkDshSession(id, atSeq)).storedSessionId,
         send: (id, prompt, options) => this.continueSession(id, prompt, options),
         bindingChanged: id => this.refreshMessageVersionBinding(id),
+        beginPendingBinding: sourceDshSessionId => (
+          this.externalSessionSync?.beginPendingBinding(sourceDshSessionId) ?? (() => undefined)
+        ),
       });
     }
   }
@@ -1410,6 +1414,19 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     }
   }
 
+  private async deleteRetiredDshSessionFiles(dshSessionId: string): Promise<void> {
+    const sid = stripDshSessionPrefix(dshSessionId).trim();
+    if (!sid) return;
+    try {
+      const result = await this.hostManager.deleteSessionFiles(sid);
+      if (!result || result.skipped !== true) {
+        this.externalSessionSync?.markExcludedFileCleanupCompleted(sid);
+      }
+    } catch {
+      // Excluded record remains pending cleanup and will retry on next connect.
+    }
+  }
+
   async submitSteer(
     sessionId: string,
     text: string,
@@ -1578,7 +1595,10 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     });
     if (!res.sessionId || res.sessionId === sourceDshId) throw new Error('DSH returned an invalid fork identity');
     const discard = async () => {
+      this.trackInternalDshSessionId(res.sessionId);
+      this.externalSessionSync?.excludeDshSession(res.sessionId, LocalDshExcludedReason.SessionDeleted);
       await client.callOps(DshOpsAction.DeleteSessionFiles, { sessionId: res.sessionId }, AbortSignal.timeout(4_000));
+      this.externalSessionSync?.markExcludedFileCleanupCompleted(res.sessionId);
     };
     return {
       discard,
@@ -2223,10 +2243,20 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     const createdAt = Date.now();
 
     void (async () => {
+      let btwSessionId: string | null = null;
+      let cleanedUpBtwFiles = false;
       try {
-        const forked = await client.forkSession({ sessionId: sourceDshId });
-        const btwSessionId = forked.sessionId;
-        this.trackInternalDshSessionId(btwSessionId);
+        const finishBinding = this.externalSessionSync?.beginPendingBinding(sourceDshId);
+        try {
+          const forked = await client.forkSession({ sessionId: sourceDshId });
+          btwSessionId = forked.sessionId;
+          this.trackInternalDshSessionId(btwSessionId);
+          this.externalSessionSync?.excludeDshSession(btwSessionId, LocalDshExcludedReason.Btw, {
+            coworkSessionId: sessionId,
+          });
+        } finally {
+          finishBinding?.();
+        }
         const chunks: string[] = [];
         const followStream = client.followSession<Record<string, unknown>>(
           {
@@ -2274,7 +2304,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
             }
           }
         }
-        await this.hostManager.deleteSessionFiles(btwSessionId).catch((): void => undefined);
+        cleanedUpBtwFiles = true;
+        await this.deleteRetiredDshSessionFiles(btwSessionId);
         this.emit('btwResult', sessionId, {
           runId,
           sessionId,
@@ -2298,6 +2329,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           completedAt: Date.now(),
         });
       } finally {
+        if (btwSessionId && !cleanedUpBtwFiles) {
+          void this.deleteRetiredDshSessionFiles(btwSessionId);
+        }
         this.btwAbortControllers.delete(runId);
       }
     })();
@@ -2801,9 +2835,21 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   }
 
   onSessionDeleted(sessionId: string): void {
+    const dshSessionIds = new Set<string>();
+    const existingDshId = this.resolveExistingDshSessionId(sessionId);
+    if (existingDshId) dshSessionIds.add(existingDshId);
+    for (const [dshId, ownerId] of this.dshToCoworkSession.entries()) {
+      if (ownerId === sessionId) dshSessionIds.add(dshId);
+    }
+
     this.remoteEvidence.stopObservation(sessionId);
     this.stopSession(sessionId);
-    this.externalSessionSync?.handleCoworkSessionDeleted(sessionId);
+    for (const dshId of this.externalSessionSync?.handleCoworkSessionDeleted(sessionId) ?? []) {
+      dshSessionIds.add(dshId);
+    }
+    for (const dshId of this.externalSessionSync?.listPendingDeletedDshSessionIds(sessionId) ?? []) {
+      dshSessionIds.add(dshId);
+    }
     void this.sideChatManager?.deleteSideChatsForParent(sessionId).catch((): void => undefined);
     this.lastCancelledTurnBySession.delete(sessionId);
     this.sessionAllowedScopes.delete(sessionId);
@@ -2813,11 +2859,17 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     this.sessionContextWindows.delete(sessionId);
     this.sessionResolvedContextTokens.delete(sessionId);
     this.sessionBoundModels.delete(sessionId);
-    const dshSessionId = this.resolveExistingDshSessionId(sessionId);
-    if (dshSessionId) {
+
+    for (const dshSessionId of dshSessionIds) {
+      this.trackInternalDshSessionId(dshSessionId);
+      this.externalSessionSync?.excludeDshSession(
+        dshSessionId,
+        LocalDshExcludedReason.SessionDeleted,
+        { coworkSessionId: sessionId },
+      );
       this.dshToCoworkSession.delete(dshSessionId);
       this.liveProjectionsByDshSession.delete(dshSessionId);
-      void this.hostManager.deleteSessionFiles(dshSessionId).catch((): void => undefined);
+      void this.deleteRetiredDshSessionFiles(dshSessionId);
     }
   }
 
@@ -3563,7 +3615,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       let dshSessionId = existingDshSessionId;
       let lazyBridgePrefix = '';
       if (!dshSessionId) {
-        const staged = pendingModelBinding(this.store.remote, sessionId, session.claudeSessionId);
+        const previousClaudeSessionId = session.claudeSessionId;
+        const staged = pendingModelBinding(this.store.remote, sessionId, previousClaudeSessionId);
         const requestedAgentPreset = session.dshAgentPreset?.trim();
         const nativeId = staged.read() ?? (await client.createSession({
           cwd: params.workspaceRoot || session.cwd,
@@ -3573,7 +3626,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         })).sessionId;
         if (abortController.signal.aborted) return;
         params.checkAccount?.();
-        if (this.store.getSession(sessionId, 0)?.claudeSessionId !== session.claudeSessionId) throw new Error('Original session history changed');
+        if (this.store.getSession(sessionId, 0)?.claudeSessionId !== previousClaudeSessionId) throw new Error('Original session history changed');
         dshSessionId = nativeId;
         this.store.runSessionTransaction(() => {
           this.store.updateSession(sessionId, { claudeSessionId: formatStoredDshSessionId(nativeId) });
@@ -3581,12 +3634,17 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         });
         if (isolatedScheduledRun) {
           this.sessionUnlockedCapabilities.delete(sessionId);
-          if (session.claudeSessionId && isDshBackedSessionId(session.claudeSessionId)) {
-            const previousId = stripDshSessionPrefix(session.claudeSessionId);
+          if (previousClaudeSessionId && isDshBackedSessionId(previousClaudeSessionId)) {
+            const previousId = stripDshSessionPrefix(previousClaudeSessionId);
             this.trackInternalDshSessionId(previousId);
-            this.externalSessionSync?.stopPassiveFollow(previousId);
+            this.externalSessionSync?.excludeDshSession(
+              previousId,
+              LocalDshExcludedReason.ScheduledRotation,
+              { coworkSessionId: sessionId },
+            );
             this.dshToCoworkSession.delete(previousId);
             this.liveProjectionsByDshSession.delete(previousId);
+            void this.deleteRetiredDshSessionFiles(previousId);
           }
         }
 
@@ -3594,7 +3652,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         const hasLegacyHistory = Boolean(
           resetSlice.messages.length > 0
           || session.goal
-          || (!resetSlice.hasResetBoundary && session.claudeSessionId && !isDshBackedSessionId(session.claudeSessionId)),
+          || (!resetSlice.hasResetBoundary && previousClaudeSessionId && !isDshBackedSessionId(previousClaudeSessionId)),
         );
         if (!isolatedScheduledRun && hasLegacyHistory) {
           const capsule = resetSlice.hasResetBoundary ? null : (this.store.getContinuityCapsule?.(sessionId) ?? null);

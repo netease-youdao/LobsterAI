@@ -2794,3 +2794,27 @@ test('sessions and forks created while cloud sync is off retain local owner isol
   });
   expect(store.remote.sync(explicitSynced.id)).not.toBeNull();
 });
+
+test('deleteSession snapshots active and archived DSH session IDs into local_dsh_excluded_sessions before row removal', () => {
+  const session = store.createSession('To Delete', '/work');
+  store.updateSession(session.id, { claudeSessionId: 'dsh:sess-del-active' });
+  db.prepare(
+    `INSERT INTO cowork_message_versions (id, session_id, fork_key, ordinal, active, head_message_id, leaf_entry_id, snapshot_json)
+     VALUES (?, ?, ?, 1, 0, 'm-old', NULL, ?)`,
+  ).run('ver-del-1', session.id, 'fk-1', JSON.stringify({ storedSessionId: 'dsh:sess-del-archived', messages: [] }));
+
+  store.deleteSession(session.id);
+
+  const rows = db
+    .prepare(
+      `SELECT dsh_session_id, cowork_session_id, needs_file_cleanup
+       FROM local_dsh_excluded_sessions
+       WHERE cowork_session_id = ?
+       ORDER BY dsh_session_id`,
+    )
+    .all(session.id) as Array<{ dsh_session_id: string; cowork_session_id: string; needs_file_cleanup: number }>;
+  expect(rows).toEqual([
+    { dsh_session_id: 'sess-del-active', cowork_session_id: session.id, needs_file_cleanup: 1 },
+    { dsh_session_id: 'sess-del-archived', cowork_session_id: session.id, needs_file_cleanup: 1 },
+  ]);
+});
