@@ -2795,9 +2795,29 @@ test('sessions and forks created while cloud sync is off retain local owner isol
   expect(store.remote.sync(explicitSynced.id)).not.toBeNull();
 });
 
-test('deleteSession snapshots active and archived DSH session IDs into local_dsh_excluded_sessions before row removal', () => {
+test('deleteSession snapshots active, bound, and archived DSH session IDs into local_dsh_session_deletions and clears local bindings without duplicating into excluded sessions', () => {
   const session = store.createSession('To Delete', '/work');
   store.updateSession(session.id, { claudeSessionId: 'dsh:sess-del-active' });
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS local_dsh_session_bindings (
+      cowork_session_id TEXT PRIMARY KEY,
+      dsh_session_id TEXT NOT NULL UNIQUE,
+      synced_seq INTEGER NOT NULL DEFAULT -1,
+      title_seq INTEGER NOT NULL DEFAULT -1,
+      origin TEXT NOT NULL DEFAULT 'desktop',
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS local_dsh_excluded_sessions (
+      dsh_session_id TEXT PRIMARY KEY,
+      cowork_session_id TEXT,
+      reason TEXT NOT NULL,
+      needs_file_cleanup INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL
+    );
+  `);
+  db.prepare(
+    'INSERT INTO local_dsh_session_bindings (cowork_session_id, dsh_session_id, synced_seq, origin, updated_at) VALUES (?, ?, 3, ?, ?)',
+  ).run(session.id, 'sess-del-bound', 'desktop', 1000);
   db.prepare(
     `INSERT INTO cowork_message_versions (id, session_id, fork_key, ordinal, active, head_message_id, leaf_entry_id, snapshot_json)
      VALUES (?, ?, ?, 1, 0, 'm-old', NULL, ?)`,
@@ -2805,16 +2825,18 @@ test('deleteSession snapshots active and archived DSH session IDs into local_dsh
 
   store.deleteSession(session.id);
 
-  const rows = db
+  const deletionRows = db
     .prepare(
-      `SELECT dsh_session_id, cowork_session_id, needs_file_cleanup
-       FROM local_dsh_excluded_sessions
-       WHERE cowork_session_id = ?
+      `SELECT dsh_session_id, files_pending
+       FROM local_dsh_session_deletions
        ORDER BY dsh_session_id`,
     )
-    .all(session.id) as Array<{ dsh_session_id: string; cowork_session_id: string; needs_file_cleanup: number }>;
-  expect(rows).toEqual([
-    { dsh_session_id: 'sess-del-active', cowork_session_id: session.id, needs_file_cleanup: 1 },
-    { dsh_session_id: 'sess-del-archived', cowork_session_id: session.id, needs_file_cleanup: 1 },
+    .all() as Array<{ dsh_session_id: string; files_pending: number }>;
+  expect(deletionRows).toEqual([
+    { dsh_session_id: 'sess-del-active', files_pending: 1 },
+    { dsh_session_id: 'sess-del-archived', files_pending: 1 },
+    { dsh_session_id: 'sess-del-bound', files_pending: 1 },
   ]);
+  expect(db.prepare('SELECT 1 FROM local_dsh_session_bindings WHERE cowork_session_id = ?').get(session.id)).toBeUndefined();
+  expect(db.prepare('SELECT 1 FROM local_dsh_excluded_sessions').get()).toBeUndefined();
 });

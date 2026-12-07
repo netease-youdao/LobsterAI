@@ -1,13 +1,13 @@
 import Database from 'better-sqlite3';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 import { CoworkSessionSource } from '../../../shared/cowork/constants';
 import {
   ensureLocalDshSessionBindingsTable,
   LocalDshExcludedReason,
   LocalDshSessionBindingStore,
-  recordDeletedCoworkSessionsForDshCleanup,
 } from './localDshSessionBindingStore';
+import { LocalDshSessionDeletions } from './localDshSessionDeletions';
 
 function createTestDb(): Database.Database {
   const db = new Database(':memory:');
@@ -181,7 +181,7 @@ describe('LocalDshSessionBindingStore', () => {
     expect(store.listPendingFileCleanupSessionIds()).toEqual(['sess-other']);
   });
 
-  test('recordDeletedCoworkSessionsForDshCleanup snapshots active, bound, and archived version DSH IDs before deletion', () => {
+  test('cleanExcludedFiles protects case-alias references, archived versions, retained journals, and unsafe directory names', async () => {
     const db = createTestDb();
     db.exec(`
       CREATE TABLE cowork_message_versions (
@@ -190,28 +190,39 @@ describe('LocalDshSessionBindingStore', () => {
         snapshot_json TEXT
       );
     `);
+    const deletions = new LocalDshSessionDeletions(db);
+    const store = new LocalDshSessionBindingStore(db);
+
+    // Live session owns lowercase alias and an archived version snapshot.
     db.prepare('INSERT INTO cowork_sessions (id, claude_session_id, updated_at) VALUES (?, ?, ?)').run(
-      'cw-1',
-      'dsh:sess-active',
+      'cw-live',
+      'dsh:session-abc',
       1000,
     );
-    const store = new LocalDshSessionBindingStore(db);
-    store.upsertBinding({ coworkSessionId: 'cw-1', dshSessionId: 'sess-bound', syncedSeq: 3 });
     db.prepare('INSERT INTO cowork_message_versions (id, session_id, snapshot_json) VALUES (?, ?, ?)').run(
-      'ver-1',
-      'cw-1',
-      JSON.stringify({ storedSessionId: 'dsh:sess-archived', messages: [] }),
+      'ver-live',
+      'cw-live',
+      JSON.stringify({ storedSessionId: 'dsh:session-version' }),
     );
+    // Retained detached journal must never have its files deleted.
+    deletions.retainJournal('retained-journal', null);
 
-    const recorded = recordDeletedCoworkSessionsForDshCleanup(db, ['cw-1']);
+    store.recordExcludedSession('session-ABC', LocalDshExcludedReason.ScheduledRotation);
+    store.recordExcludedSession('session-Version', LocalDshExcludedReason.ScheduledRotation);
+    store.recordExcludedSession('retained-journal', LocalDshExcludedReason.SessionDeleted);
+    // Even a pre-existing stale pending row for a retained journal must be cleared without deleting files.
+    db.prepare('UPDATE local_dsh_excluded_sessions SET needs_file_cleanup = 1 WHERE dsh_session_id = ?').run('retained-journal');
+    store.recordExcludedSession('../unsafe', LocalDshExcludedReason.SideChat);
+    store.recordExcludedSession('trailing-dot.', LocalDshExcludedReason.SideChat);
+    store.recordExcludedSession('safe-retired', LocalDshExcludedReason.SessionReset);
 
-    expect(new Set(recorded)).toEqual(new Set(['sess-active', 'sess-bound', 'sess-archived']));
-    expect(store.getByCoworkSessionId('cw-1')).toBeNull();
-    expect(store.isExcludedSession('sess-active')).toBe(true);
-    expect(store.isExcludedSession('sess-bound')).toBe(true);
-    expect(store.isExcludedSession('sess-archived')).toBe(true);
-    expect(new Set(store.listPendingFileCleanupSessionIds({ coworkSessionId: 'cw-1' }))).toEqual(
-      new Set(['sess-active', 'sess-bound', 'sess-archived']),
-    );
+    const remove = vi.fn(async (_id: string): Promise<Record<string, unknown>> => ({ ok: true }));
+    await store.cleanExcludedFiles(remove);
+
+    expect(remove.mock.calls).toEqual([['safe-retired']]);
+    expect(store.listPendingFileCleanupSessionIds()).not.toContain('safe-retired');
+    expect(store.listPendingFileCleanupSessionIds()).not.toContain('retained-journal');
+    expect(store.isExcludedSession('retained-journal')).toBe(true);
+    expect(store.isExcludedSession('safe-retired')).toBe(true);
   });
 });

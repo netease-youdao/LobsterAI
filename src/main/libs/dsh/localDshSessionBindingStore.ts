@@ -12,10 +12,12 @@ import {
   CoworkSessionSource,
 } from '../../../shared/cowork/constants';
 import { DSH_SESSION_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
+import { isDshHistoryStillReferenced, isSafeDshSessionDirName } from './localDshSessionDeletions';
 
 export const LocalDshExcludedReason = {
   ScheduledRotation: 'scheduled-rotation',
   SessionDeleted: 'session-deleted',
+  SessionReset: 'session-reset',
   SideChat: 'side-chat',
   Btw: 'btw',
 } as const;
@@ -51,19 +53,6 @@ function normalizeDshSessionId(raw: string): string {
     : trimmed;
 }
 
-function extractDshSessionIdFromVersionSnapshot(snapshotJson: string | null | undefined): string | null {
-  if (!snapshotJson) return null;
-  try {
-    const parsed = JSON.parse(snapshotJson) as { storedSessionId?: unknown } | null;
-    const raw = typeof parsed?.storedSessionId === 'string' ? parsed.storedSessionId.trim() : '';
-    if (!raw.startsWith(DSH_SESSION_ID_PREFIX)) return null;
-    const normalized = normalizeDshSessionId(raw);
-    return normalized || null;
-  } catch {
-    return null;
-  }
-}
-
 export function ensureLocalDshExcludedSessionsTable(db: Database.Database): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS local_dsh_excluded_sessions (
@@ -78,91 +67,6 @@ export function ensureLocalDshExcludedSessionsTable(db: Database.Database): void
     CREATE INDEX IF NOT EXISTS idx_local_dsh_excluded_cowork
       ON local_dsh_excluded_sessions(cowork_session_id);
   `);
-}
-
-/**
- * Snapshot all DSH native session IDs owned by the Cowork sessions about to be
- * deleted (active `claude_session_id`, device-local binding, and archived
- * message version snapshots) into `local_dsh_excluded_sessions` inside the same
- * SQLite transaction before the rows are removed.
- */
-export function recordDeletedCoworkSessionsForDshCleanup(
-  db: Database.Database,
-  coworkSessionIds: readonly string[],
-): string[] {
-  const ids = Array.from(new Set(coworkSessionIds.map(id => id.trim()).filter(Boolean)));
-  if (ids.length === 0) return [];
-
-  ensureLocalDshExcludedSessionsTable(db);
-  const placeholders = ids.map(() => '?').join(', ');
-  const collected = new Map<string, string>();
-
-  const sessionRows = db
-    .prepare(
-      `SELECT id, claude_session_id
-       FROM cowork_sessions
-       WHERE id IN (${placeholders}) AND claude_session_id LIKE ?`,
-    )
-    .all(...ids, `${DSH_SESSION_ID_PREFIX}%`) as Array<{ id: string; claude_session_id: string }>;
-  for (const row of sessionRows) {
-    const sid = normalizeDshSessionId(row.claude_session_id);
-    if (sid) collected.set(sid, row.id);
-  }
-
-  const hasBindingsTable = Boolean(
-    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'local_dsh_session_bindings'").get(),
-  );
-  if (hasBindingsTable) {
-    const bindingRows = db
-      .prepare(
-        `SELECT cowork_session_id, dsh_session_id
-         FROM local_dsh_session_bindings
-         WHERE cowork_session_id IN (${placeholders})`,
-      )
-      .all(...ids) as Array<{ cowork_session_id: string; dsh_session_id: string }>;
-    for (const row of bindingRows) {
-      const sid = normalizeDshSessionId(row.dsh_session_id);
-      if (sid) collected.set(sid, row.cowork_session_id);
-    }
-    db.prepare(`DELETE FROM local_dsh_session_bindings WHERE cowork_session_id IN (${placeholders})`).run(...ids);
-  }
-
-  const hasVersionsTable = Boolean(
-    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cowork_message_versions'").get(),
-  );
-  if (hasVersionsTable) {
-    const versionRows = db
-      .prepare(
-        `SELECT session_id, snapshot_json
-         FROM cowork_message_versions
-         WHERE session_id IN (${placeholders}) AND snapshot_json IS NOT NULL`,
-      )
-      .all(...ids) as Array<{ session_id: string; snapshot_json: string | null }>;
-    for (const row of versionRows) {
-      const sid = extractDshSessionIdFromVersionSnapshot(row.snapshot_json);
-      if (sid && !collected.has(sid)) {
-        collected.set(sid, row.session_id);
-      }
-    }
-  }
-
-  if (collected.size === 0) return [];
-
-  const now = Date.now();
-  const insertStmt = db.prepare(
-    `INSERT INTO local_dsh_excluded_sessions
-       (dsh_session_id, cowork_session_id, reason, needs_file_cleanup, created_at)
-     VALUES (?, ?, ?, 1, ?)
-     ON CONFLICT(dsh_session_id) DO UPDATE SET
-       cowork_session_id = COALESCE(excluded.cowork_session_id, local_dsh_excluded_sessions.cowork_session_id),
-       reason = excluded.reason,
-       needs_file_cleanup = 1`,
-  );
-  for (const [dshSessionId, coworkSessionId] of collected) {
-    insertStmt.run(dshSessionId, coworkSessionId, LocalDshExcludedReason.SessionDeleted, now);
-  }
-
-  return Array.from(collected.keys());
 }
 
 function normalizeOrigin(raw: string | undefined): CoworkSessionSource {
@@ -212,6 +116,8 @@ export function ensureLocalDshSessionBindingsTable(db: Database.Database): void 
 }
 
 export class LocalDshSessionBindingStore {
+  private readonly cleanupInFlight = new Set<string>();
+
   constructor(private readonly db: Database.Database) {
     ensureLocalDshSessionBindingsTable(db);
   }
@@ -336,6 +242,24 @@ export class LocalDshSessionBindingStore {
     return result.changes > 0;
   }
 
+  isHistoryStillReferenced(dshSessionId: string): boolean {
+    const normalized = normalizeDshSessionId(dshSessionId);
+    if (!normalized) return false;
+    return isDshHistoryStillReferenced(this.db, normalized);
+  }
+
+  private isRetainedInSessionDeletions(dshSessionId: string): boolean {
+    const hasDeletionsTable = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'local_dsh_session_deletions'").get(),
+    );
+    if (!hasDeletionsTable) return false;
+    return Boolean(
+      this.db
+        .prepare('SELECT 1 FROM local_dsh_session_deletions WHERE dsh_session_id = ? AND files_pending = 0 LIMIT 1')
+        .get(dshSessionId),
+    );
+  }
+
   recordExcludedSession(
     dshSessionId: string,
     reason: LocalDshExcludedReason,
@@ -343,7 +267,8 @@ export class LocalDshSessionBindingStore {
   ): void {
     const normalized = normalizeDshSessionId(dshSessionId);
     if (!normalized) return;
-    const needsCleanup = options?.needsFileCleanup === false ? 0 : 1;
+    const retained = this.isRetainedInSessionDeletions(normalized);
+    const needsCleanup = retained || options?.needsFileCleanup === false ? 0 : 1;
     const coworkSessionId = options?.coworkSessionId?.trim() || null;
     this.db
       .prepare(
@@ -353,9 +278,12 @@ export class LocalDshSessionBindingStore {
          ON CONFLICT(dsh_session_id) DO UPDATE SET
            cowork_session_id = COALESCE(excluded.cowork_session_id, local_dsh_excluded_sessions.cowork_session_id),
            reason = excluded.reason,
-           needs_file_cleanup = MAX(local_dsh_excluded_sessions.needs_file_cleanup, excluded.needs_file_cleanup)`,
+           needs_file_cleanup = CASE
+             WHEN ? = 1 THEN 0
+             ELSE MAX(local_dsh_excluded_sessions.needs_file_cleanup, excluded.needs_file_cleanup)
+           END`,
       )
-      .run(normalized, coworkSessionId, reason, needsCleanup, Date.now());
+      .run(normalized, coworkSessionId, reason, needsCleanup, Date.now(), retained ? 1 : 0);
   }
 
   isExcludedSession(dshSessionId: string): boolean {
@@ -401,6 +329,38 @@ export class LocalDshSessionBindingStore {
       .prepare('UPDATE local_dsh_excluded_sessions SET needs_file_cleanup = 0 WHERE dsh_session_id = ?')
       .run(normalized);
     return result.changes > 0;
+  }
+
+  async cleanExcludedFiles(
+    remove: (id: string) => Promise<Record<string, unknown> | void>,
+  ): Promise<void> {
+    let pendingIds: string[];
+    try {
+      pendingIds = this.listPendingFileCleanupSessionIds();
+    } catch {
+      return;
+    }
+    const eligible = pendingIds.filter(id => !this.cleanupInFlight.has(id) && isSafeDshSessionDirName(id));
+    for (const id of eligible) this.cleanupInFlight.add(id);
+    for (const id of eligible) {
+      try {
+        if (this.isRetainedInSessionDeletions(id)) {
+          this.markFileCleanupCompleted(id);
+          continue;
+        }
+        if (isDshHistoryStillReferenced(this.db, id)) {
+          continue;
+        }
+        const result = await remove(id);
+        if (!result || result.skipped !== true) {
+          this.markFileCleanupCompleted(id);
+        }
+      } catch {
+        // Retry on next connect/reconcile sweep.
+      } finally {
+        this.cleanupInFlight.delete(id);
+      }
+    }
   }
 
   /**

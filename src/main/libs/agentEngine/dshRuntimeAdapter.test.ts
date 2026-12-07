@@ -4677,7 +4677,7 @@ describe('DshRuntimeAdapter', () => {
     });
   });
 
-  test('onSessionDeleted deletes DSH session files even when the Cowork row was already removed from SQLite', async () => {
+  test('onSessionDeleted delegates disk cleanup through externalSessionSync without blind deleteSessionFiles calls', async () => {
     const deleteSessionFiles = vi.fn(async () => ({ ok: true }));
     const adapter = new DshRuntimeAdapter({
       hostManager: {
@@ -4696,26 +4696,75 @@ describe('DshRuntimeAdapter', () => {
       },
     });
 
+    const handleCoworkSessionDeleted = vi.fn();
     const excludeDshSession = vi.fn();
-    const markExcludedFileCleanupCompleted = vi.fn();
     adapter.setExternalSessionSync({
       attachClient: vi.fn(),
-      handleCoworkSessionDeleted: vi.fn(() => ['dsh-from-binding']),
-      listPendingDeletedDshSessionIds: vi.fn(() => ['dsh-from-snapshot', 'dsh-archived-ver']),
+      handleCoworkSessionDeleted,
       excludeDshSession,
-      markExcludedFileCleanupCompleted,
     } as unknown as Parameters<DshRuntimeAdapter['setExternalSessionSync']>[0]);
 
+    adapter.registerDshSessionMapping('dsh-shared-live', 'cw-already-gone');
     adapter.onSessionDeleted('cw-already-gone');
 
-    expect(adapter.isInternalDshSession('dsh-from-binding')).toBe(true);
-    expect(adapter.isInternalDshSession('dsh-from-snapshot')).toBe(true);
-    expect(adapter.isInternalDshSession('dsh-archived-ver')).toBe(true);
-    expect(deleteSessionFiles).toHaveBeenCalledWith('dsh-from-binding');
-    expect(deleteSessionFiles).toHaveBeenCalledWith('dsh-from-snapshot');
-    expect(deleteSessionFiles).toHaveBeenCalledWith('dsh-archived-ver');
-    await vi.waitFor(() => {
-      expect(markExcludedFileCleanupCompleted).toHaveBeenCalledTimes(3);
+    expect(handleCoworkSessionDeleted).toHaveBeenCalledExactlyOnceWith('cw-already-gone');
+    // Must not bypass LocalDshSessionDeletions' reference/retainJournal guards.
+    expect(excludeDshSession).not.toHaveBeenCalled();
+    expect(deleteSessionFiles).not.toHaveBeenCalled();
+    expect(adapter.isInternalDshSession('dsh-shared-live')).toBe(false);
+  });
+
+  test('resetSessionContext persists SessionReset exclusion and skips file deletion when another session still references the history', async () => {
+    const session: DshAdapterSessionRecord = {
+      id: 'cw-reset-excl',
+      cwd: '/tmp/reset-excl',
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}dsh-reset-old`,
+      messages: [],
+    };
+    const deleteSessionFiles = vi.fn(async () => ({ ok: true }));
+    const fakeClient = {
+      createSession: vi.fn(async () => ({ sessionId: 'dsh-reset-new' })),
+      onWaterfall: vi.fn(() => () => undefined),
+    } as unknown as DshTypertClient;
+
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => true),
+        getClient: vi.fn(() => fakeClient),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles,
+      },
+      store: {
+        runSessionTransaction: <T>(fn: () => T) => fn(),
+        getSession: (id) => (id === session.id ? { ...session } : null),
+        addMessage: (_sid, msg) => ({ id: 'sys-1', type: msg.type, content: msg.content, timestamp: 1, metadata: msg.metadata }),
+        updateMessageContent: vi.fn(),
+        updateSession: (_id, updates) => {
+          if (updates.claudeSessionId !== undefined) session.claudeSessionId = updates.claudeSessionId;
+        },
+      },
     });
+
+    const excludeDshSession = vi.fn();
+    const markExcludedFileCleanupCompleted = vi.fn();
+    const isDshHistoryStillReferenced = vi.fn(() => true);
+    adapter.setExternalSessionSync({
+      attachClient: vi.fn(),
+      stopPassiveFollow: vi.fn(),
+      recordLocalBinding: vi.fn(),
+      excludeDshSession,
+      markExcludedFileCleanupCompleted,
+      isDshHistoryStillReferenced,
+    } as unknown as Parameters<DshRuntimeAdapter['setExternalSessionSync']>[0]);
+
+    await adapter.resetSessionContext(session.id);
+
+    expect(excludeDshSession).toHaveBeenCalledWith('dsh-reset-old', LocalDshExcludedReason.SessionReset, {
+      coworkSessionId: session.id,
+    });
+    expect(isDshHistoryStillReferenced).toHaveBeenCalledWith('dsh-reset-old');
+    expect(deleteSessionFiles).not.toHaveBeenCalled();
+    expect(markExcludedFileCleanupCompleted).not.toHaveBeenCalled();
   });
 });

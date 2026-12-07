@@ -147,6 +147,7 @@ import {
   type DshWaterfallOutcome,
 } from '../dsh/dshTypertClient';
 import { LocalDshExcludedReason } from '../dsh/localDshSessionBindingStore';
+import { isSafeDshSessionDirName } from '../dsh/localDshSessionDeletions';
 import { createCoworkLlmTrace } from '../llmTrace';
 import { registerLlmUsageContext } from '../llmUsageContext';
 import {
@@ -1416,7 +1417,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
   private async deleteRetiredDshSessionFiles(dshSessionId: string): Promise<void> {
     const sid = stripDshSessionPrefix(dshSessionId).trim();
-    if (!sid) return;
+    if (!sid || !isSafeDshSessionDirName(sid)) return;
+    if (this.externalSessionSync?.isDshHistoryStillReferenced?.(sid)) return;
     try {
       const result = await this.hostManager.deleteSessionFiles(sid);
       if (!result || result.skipped !== true) {
@@ -2792,6 +2794,18 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       });
     });
 
+    if (previousDshSessionId) {
+      // Persist exclusion and remove retired DSH transcript files on disk so a
+      // subsequent restart cannot re-ingest the old DSH session as an external
+      // sidebar session. Full history remains preserved in `cowork_messages`.
+      this.externalSessionSync?.excludeDshSession(
+        previousDshSessionId,
+        LocalDshExcludedReason.SessionReset,
+        { coworkSessionId: sessionId },
+      );
+      void this.deleteRetiredDshSessionFiles(previousDshSessionId);
+    }
+
     if (nextDshSessionId) {
       this.dshToCoworkSession.set(nextDshSessionId, sessionId);
       this.externalSessionSync?.stopPassiveFollow(nextDshSessionId);
@@ -2804,15 +2818,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
             ? CoworkSessionSource.Im
             : (session.source ?? CoworkSessionSource.Desktop),
       );
-    } else {
+    } else if (!previousDshSessionId) {
       this.externalSessionSync?.handleCoworkSessionDeleted(sessionId);
-    }
-
-    if (previousDshSessionId) {
-      // Remove retired DSH transcript files on disk so a subsequent restart
-      // cannot re-ingest the old DSH session as an external sidebar session.
-      // Full history remains preserved in LobsterAI's `cowork_messages`.
-      void this.hostManager.deleteSessionFiles(previousDshSessionId).catch((): void => undefined);
     }
 
     if (dividerMessage) {
@@ -2844,12 +2851,10 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
     this.remoteEvidence.stopObservation(sessionId);
     this.stopSession(sessionId);
-    for (const dshId of this.externalSessionSync?.handleCoworkSessionDeleted(sessionId) ?? []) {
-      dshSessionIds.add(dshId);
-    }
-    for (const dshId of this.externalSessionSync?.listPendingDeletedDshSessionIds(sessionId) ?? []) {
-      dshSessionIds.add(dshId);
-    }
+    // CoworkStore.deleteSessionRows already committed safe deletion receipts
+    // into local_dsh_session_deletions (preserving retained journals and shared
+    // or case-alias references); delegate disk cleanup through that single path.
+    this.externalSessionSync?.handleCoworkSessionDeleted(sessionId);
     void this.sideChatManager?.deleteSideChatsForParent(sessionId).catch((): void => undefined);
     this.lastCancelledTurnBySession.delete(sessionId);
     this.sessionAllowedScopes.delete(sessionId);
@@ -2861,15 +2866,15 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     this.sessionBoundModels.delete(sessionId);
 
     for (const dshSessionId of dshSessionIds) {
-      this.trackInternalDshSessionId(dshSessionId);
-      this.externalSessionSync?.excludeDshSession(
-        dshSessionId,
-        LocalDshExcludedReason.SessionDeleted,
-        { coworkSessionId: sessionId },
-      );
       this.dshToCoworkSession.delete(dshSessionId);
       this.liveProjectionsByDshSession.delete(dshSessionId);
-      void this.deleteRetiredDshSessionFiles(dshSessionId);
+    }
+    if (!this.externalSessionSync) {
+      for (const dshSessionId of dshSessionIds) {
+        if (isSafeDshSessionDirName(dshSessionId)) {
+          void this.hostManager.deleteSessionFiles(dshSessionId).catch((): void => undefined);
+        }
+      }
     }
   }
 

@@ -148,6 +148,8 @@ test.each(['unbound', 'compaction-only', 'continued'] as const)(
       }
       const removeFiles = vi.fn();
       await deletions.cleanFiles(removeFiles);
+      await bindings.cleanExcludedFiles(removeFiles);
+      expect(bindings.listPendingFileCleanupSessionIds()).toEqual([]);
       expect(removeFiles).not.toHaveBeenCalled();
     } finally {
       sqlite.close();
