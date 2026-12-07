@@ -17,13 +17,14 @@ export const DshRemoteTurnStatus = {
   Succeeded: 'succeeded', Failed: 'failed', Cancelled: 'cancelled', Interrupted: 'interrupted',
 } as const;
 type DshRemoteTurnStatus = typeof DshRemoteTurnStatus[keyof typeof DshRemoteTurnStatus];
-type Evidence = { status: DshRemoteTurnStatus; turn?: number; canCancel?: boolean; hasActiveRun?: boolean; records?: Record<string, unknown>[]; hasMore?: boolean; mayRepairInterruptedTurn?: boolean; overflowRollbackSession?: string };
+type Evidence = { status: DshRemoteTurnStatus; accepted?: boolean; turn?: number | null; canCancel?: boolean; hasActiveRun?: boolean; records?: Record<string, unknown>[]; hasMore?: boolean; mayRepairInterruptedTurn?: boolean; overflowRollbackSession?: string };
 interface Binding {
   gatewayBootId: string;
   sessionKey: string;
   runId: string;
   remoteRunId: string;
   localSteerIds?: string[];
+  transportStarted?: boolean;
 }
 
 interface OverflowRollback {
@@ -251,9 +252,24 @@ export class DshRemoteTurnEvidence {
       if (committed && !evidence.hasMore) break;
     }
     const status = evidence.status === DshRemoteTurnStatus.Queued ? DshRemoteTurnStatus.Running : evidence.status;
+    // An accepted turn can disappear with a damaged journal tail. Only a previous
+    // desktop that explicitly recorded "before POST" can corroborate an absent request.
+    let requestNotReceived = false;
+    if (beforeApply && evidence.status === DshRemoteTurnStatus.Unknown && evidence.accepted === false
+      && evidence.turn === null && evidence.hasActiveRun === false && binding.transportStarted === false && !binding.localSteerIds?.length
+      && store?.isPriorDesktopDispatch(sessionId, binding.remoteRunId) && store.run(sessionId)?.status === RemoteRunStatus.Reconciling
+      && !store.get(`inputFence:${sessionId}`) && !store.get(`runCommand:${sessionId}`)) {
+      const proof = await client.callOps<{ requestNotReceived?: boolean }>(DshOpsAction.InspectRemoteTurn, {
+        sessionId: binding.sessionKey, requestId: binding.runId, confirmNotReceived: true,
+      }, AbortSignal.timeout(4_000));
+      beforeApply();
+      requestNotReceived = proof.requestNotReceived === true;
+    }
     return {
       sessionKey: binding.sessionKey, gatewayBootId: DSH_REMOTE_BINDING_VERSION, runId: binding.runId,
-      status, ...(typeof evidence.hasActiveRun === 'boolean' ? { hasActiveRun: evidence.hasActiveRun } : {}),
+      // A proven admission failure ends only the desktop dispatch. No native turn exists to replay.
+      status: requestNotReceived ? DshRemoteTurnStatus.Failed : status,
+      ...(typeof evidence.hasActiveRun === 'boolean' ? { hasActiveRun: evidence.hasActiveRun } : {}),
     };
   }
 

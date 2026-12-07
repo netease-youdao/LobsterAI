@@ -490,6 +490,7 @@ import {
 } from './libs/copilotTokenManager';
 import { reserveCoworkInput } from './libs/cowork/coworkSubmissionService';
 import { historyRecoveryToken } from './libs/cowork/historyRecovery';
+import { legacyContinuationToken } from './libs/cowork/legacySessionContinuation';
 import { CoworkImageOriginalStore } from './libs/coworkImageOriginalStore';
 import { normalizeCoworkSystemPrompt } from './libs/coworkSystemPrompt';
 import {
@@ -12376,7 +12377,7 @@ if (!gotTheLock) {
   );
 
   registerCoworkHistoryRecoveryHandler(getCoworkStore, getCurrentRemoteOwner, getRemoteAccountEpoch,
-    () => resolveSessionWorkingDirectory({ agentId: AgentId.Main }), () => mainWindow?.webContents);
+    () => resolveSessionWorkingDirectory({ agentId: AgentId.Main }), () => mainWindow?.webContents, () => dshBootstrap);
 
   ipcMain.handle(CoworkIpcChannel.GetSession, async (_event, sessionId: string) => {
     try {
@@ -12397,7 +12398,7 @@ if (!gotTheLock) {
       } else {
         console.warn(`[CoworkIPC] session ${sessionId} was not found during load.`);
       }
-      return { success: true, session: session && { ...session, historyRecoveryToken: historyRecoveryToken(store, session, getCurrentRemoteOwner(), getRemoteAccountEpoch()) } };
+      return { success: true, session: session && { ...session, legacyContinuationToken: readOnly ? undefined : legacyContinuationToken(store, session.id, getCurrentRemoteOwner(), getRemoteAccountEpoch()), historyRecoveryToken: historyRecoveryToken(store, session, getCurrentRemoteOwner(), getRemoteAccountEpoch()) } };
     } catch (error) {
       return {
         success: false,

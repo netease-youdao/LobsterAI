@@ -12,6 +12,43 @@ const inbox = (seq: number, inserted: object[], removedCount = 0) =>
 const start = (seq: number, turn: number) => row(seq, 'turn/start', { turn });
 const end = (seq: number, turn: number) => row(seq, 'turn/end', { turn, reason: { kind: 'completed' } });
 
+test('only a complete, idle, exclusively held journal can confirm non-admission', async () => {
+  const events = [inbox(0, [input('previous')]), start(1, 1), inbox(2, [], 1), end(3, 1)];
+  const writer = { id: 's', access: 'write', inheritedEventCount: 0, read: vi.fn(async () => ({ events })), close: vi.fn() };
+  const open = vi.fn(async () => writer);
+  let live = false;
+  const ctx = { get: (key: string) => key === 'sessionPersistence' ? { open } : { get: () => live } };
+  const confirm = (requestId = 'missing') => remoteTurnOperation(ctx, { sessionId: 's', requestId, confirmNotReceived: true }, false);
+  expect(await confirm()).toMatchObject({ requestNotReceived: true });
+  expect(open).toHaveBeenCalledWith('s', 'write');
+  expect(await confirm('previous')).not.toHaveProperty('requestNotReceived', true);
+  writer.read.mockResolvedValueOnce({ events: events.slice(1) });
+  expect(await confirm()).not.toHaveProperty('requestNotReceived', true);
+  writer.read.mockResolvedValueOnce({ events: events.slice(0, 3) });
+  expect(await confirm()).not.toHaveProperty('requestNotReceived', true);
+  expect(writer.close).toHaveBeenCalledTimes(4);
+  open.mockRejectedValueOnce(Object.assign(new Error(), { name: 'SessionAlreadyOwnedError' }));
+  expect(await confirm()).not.toHaveProperty('requestNotReceived', true);
+  live = true;
+  expect(await confirm()).not.toHaveProperty('requestNotReceived', true);
+  expect(open).toHaveBeenCalledTimes(5);
+});
+
+test('explicit continuation forks only a closed idle prefix with no outstanding background work', async () => {
+  const prefix = [inbox(0, [input('previous')]), start(1, 1), inbox(2, [], 1), end(3, 1)];
+  const inspect = (events: typeof prefix, requestId = 'missing') => remoteTurnOperation({
+    get: (key: string) => key === 'sessionPersistence' ? { open: async () => ({
+      id: 's', access: 'write', inheritedEventCount: 0, read: async () => ({ events }), close: vi.fn(),
+    }) } : undefined,
+  }, { sessionId: 's', requestId, confirmContinuation: true }, false);
+  expect(await inspect(prefix)).toMatchObject({ continuationBoundary: 3, journalRevision: expect.any(String) });
+  expect(await inspect(prefix, 'previous')).not.toHaveProperty('continuationBoundary');
+  expect(await inspect([prefix[0], ...prefix.slice(2)])).not.toHaveProperty('continuationBoundary');
+  expect(await inspect([...prefix, inbox(4, [input('missing')])])).not.toHaveProperty('continuationBoundary');
+  expect(await inspect([...prefix, row(4, 'job/registered', { jobId: 'job' })])).not.toHaveProperty('continuationBoundary');
+  expect(await inspect([...prefix, start(4, 2)])).not.toHaveProperty('continuationBoundary');
+});
+
 test('a historical rollback must copy the exact prefix before the failed request entered the source', async () => {
   const prefix = [inbox(0, [input('previous')]), start(1, 1), inbox(2, [], 1), end(3, 1)];
   const source = [...prefix, inbox(4, [input('request')]), start(5, 2), inbox(6, [], 1),

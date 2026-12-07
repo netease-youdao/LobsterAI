@@ -107,6 +107,7 @@ import {
   submitDshPromptWithStagedAttachments,
 } from '../attachments/dshPromptAttachmentHelper';
 import { analyzeCommandDanger } from '../commandSafety';
+import { retiredDesktopSessionKey } from '../cowork/legacySessionContinuation';
 import type { CoworkMessageEditStore } from '../coworkMessageEditStore';
 import type { CoworkMessageVersionStore } from '../coworkMessageVersionStore';
 import { resolveSelectedSkillIdsForTurn } from '../dsh/dshAgentSync';
@@ -1334,6 +1335,13 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     return this.messageEditing?.pending(sessionId) ?? false;
   }
 
+  bindContinuedDesktopSession(id: string, oldNative: string): void {
+    this.remoteEvidence.stopObservation(id);
+    this.externalSessionSync?.stopPassiveFollow(oldNative);
+    this.liveProjectionsByDshSession.delete(oldNative);
+    this.refreshMessageVersionBinding(id);
+  }
+
   private refreshMessageVersionBinding(sessionId: string): void {
     for (const [nativeId, ownerId] of this.dshToCoworkSession) {
       if (ownerId === sessionId) this.dshToCoworkSession.delete(nativeId);
@@ -1362,6 +1370,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     if (!sid) return false;
     return (
       this.internalDshSessionIds.has(sid)
+      || Boolean(this.store.remote?.get(retiredDesktopSessionKey(sid)))
       || this.remoteEvidence.isRollbackSource(sid)
       || Boolean(this.sideChatManager?.resolveSideChatOwner(sid))
       || Boolean(this.subagentSessions?.getOwningSessionId(sid))
@@ -3842,7 +3851,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
               ...(clientTimeZone ? { clientTimeZone } : {}),
             }, () => this.ensureReadyClient(abortController.signal), abortController.signal, params.checkAccount, () => {
               assertAgentSettingsLocalWriteAllowed(agentId);
-              submissionEvidence?.beforeDispatch(dshSessionId, requestId);
+              return submissionEvidence?.beforeDispatch(dshSessionId, requestId);
             }, submissionEvidence && this.supportsRemoteTurns() ? async owner => {
               const proof = await owner.callOps(DshOpsAction.InspectRemoteTurn,
                 { sessionId: dshSessionId, requestId }, abortController.signal);

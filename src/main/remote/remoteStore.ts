@@ -933,6 +933,27 @@ export class RemoteStore {
     ).get(sessionId, runId, LocalDispatchOrigin.Unknown);
   }
 
+  detachPriorDesktopRun(id: string, runId: string): void {
+    this.transaction(() => {
+      const run = this.run(id);
+      if (run?.runId !== runId || run.status !== RemoteRunStatus.Reconciling || !this.isPriorDesktopDispatch(id, runId)) {
+        throw new Error('Desktop recovery binding changed');
+      }
+      this.remove(`run:${id}`);
+      this.remove(`gatewayRun:${id}`);
+      this.db.prepare('DELETE FROM local_execution_dispatch WHERE session_id=? AND run_id=?').run(id, runId);
+      this.bumpControl(id);
+      this.markProjectionDirty(id);
+    });
+  }
+
+  isPriorDesktopDispatch(sessionId: string, runId: string): boolean {
+    return !!this.db.prepare(
+      `SELECT 1 FROM local_execution_dispatch WHERE session_id=? AND run_id=? AND origin=?
+        AND owner_hash=? AND phase=? AND boot_id<>?`,
+    ).get(sessionId, runId, LocalDispatchOrigin.Local, payloadHash(this.owner(sessionId)), LocalDispatchPhase.Dispatching, this.dispatchBootId);
+  }
+
   refreshApprovalRunState(sessionId: string, engineRunning = false): void {
     const run = this.run(sessionId);
     if (!run || terminal.has(run.status)) return;
