@@ -628,6 +628,112 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
     }
   }, 40_000);
 
+  test.each([true, false])('reuses a completed summary after host restart (interrupt second chunk first: %s)', async (interrupt) => {
+    const cwId = `cw-durable-compaction-${interrupt}`;
+    const finalSummary = 'Consolidated checkpoint: preserve the violet project.';
+    const partialSummary = 'Rolling checkpoint: retain the violet project.';
+    const chunks: string[] = [];
+    const secondRequest = Promise.withResolvers<void>();
+    let seedReply = true;
+    const sid = await createBoundSession({
+      coworkSessionId: cwId, provider: 'lobsterai-server', model: 'deepseek-small-20k',
+      responder: (call, res) => {
+        if (!call.isCompaction) {
+          sendSse(res, { model: call.model, text: seedReply ? 'a'.repeat(100_000) : 'OK',
+            promptTokens: seedReply ? 18_500 : 2_000 });
+          seedReply = false;
+          return;
+        }
+        const instruction = extractMessageText(call.messages.at(-1)?.content);
+        chunks.push(instruction);
+        if (interrupt && chunks.length === 2) {
+          secondRequest.resolve();
+          return;
+        }
+        sendSse(res, { model: call.model, text: instruction.includes('final segment') ? finalSummary : partialSummary,
+          promptTokens: 2_000 });
+      },
+    });
+    const seed = await runPromptTurn(manager!, sid, 'Record project history', 'seed-long-history');
+    expect(seed.turnEndReason?.kind).toBe('completed');
+    const restartHost = async () => {
+      await manager!.stop();
+      await manager!.start();
+      await manager!.syncProviders(buildProvidersPayload());
+      await manager!.bindSessionContext({
+        sessionId: sid, agentId: 'main', coworkSessionId: cwId, permissionPreset: DshPermissionPreset.WorkspaceWrite,
+        executionMode: 'auto', userQuestionsDisabled: true,
+      });
+    };
+    let turn = 2;
+    if (interrupt) {
+      const interrupted = runPromptTurn(manager!, sid, 'Continue', 'interrupt-compaction', turn++);
+      await Promise.race([secondRequest.promise, interrupted.then(() => { throw new Error('Expected a second summary request'); })]);
+      expect((await manager!.getClient().cancelSession(sid)).accepted).toBe(true);
+      await interrupted;
+      await restartHost();
+    }
+    const completed = await runPromptTurn(manager!, sid, 'Continue', 'finish-compaction', turn++);
+    expect(completed.turnEndReason?.kind).toBe('completed');
+    expect(chunks.at(-1)).toContain('final segment');
+    if (interrupt) {
+      expect(chunks[1]).toMatch(/^This is segment 2 of /);
+      expect(chunks[2]).toMatch(/^This is segment 2 of /);
+      expect(chunks.filter(chunk => chunk.startsWith('This is segment 1 of '))).toHaveLength(1);
+      const resumed = callsByCoworkSession.get(cwId)!.filter(call => call.isCompaction)[2];
+      expect(resumed.messages.some(message => extractMessageText(message.content).includes(partialSummary))).toBe(true);
+    }
+    await restartHost();
+    const calls = callsByCoworkSession.get(cwId)!;
+    const beforeContinue = calls.length;
+    const next = await runPromptTurn(manager!, sid, 'Continue the project', 'after-restart', turn);
+    expect(next.turnEndReason?.kind).toBe('completed');
+    expect(calls.slice(beforeContinue)).toHaveLength(1);
+    const prompt = calls[beforeContinue].messages.map(message => extractMessageText(message.content)).join(' ');
+    expect(prompt).toContain(finalSummary);
+    expect(prompt).not.toContain('a'.repeat(1_000));
+  }, 40_000);
+
+  test('retries a rejected final summary without repeating accepted intermediate chunks', async () => {
+    const cwId = 'cw-rejected-final-summary';
+    let intermediateCalls = 0;
+    let finalCalls = 0;
+    const sid = await createBoundSession({
+      coworkSessionId: cwId, provider: 'lobsterai-server', model: 'deepseek-flash',
+      responder: (call, res) => {
+        let text = 'OK';
+        if (call.isCompaction) {
+          if (extractMessageText(call.messages.at(-1)?.content).includes('final segment')) {
+            finalCalls++;
+            text = finalCalls === 1 ? 'oversized summary '.repeat(30_000) : 'Accepted final summary';
+          } else {
+            intermediateCalls++;
+            text = 'Intermediate summary';
+          }
+        }
+        sendSse(res, { model: call.model, text, promptTokens: 2_000 });
+      },
+    });
+    expect((await runPromptTurn(manager!, sid, 'source material '.repeat(20_000), 'seed')).turnEndReason?.kind).toBe('completed');
+    await manager!.bindSessionContext({
+      sessionId: sid, coworkSessionId: cwId, agentId: 'main', contextWindowOverride: 64_000,
+      permissionPreset: DshPermissionPreset.WorkspaceWrite,
+    });
+    const compact = () => manager!.getClient().executeCommand({ agentId: sid, line: '/compact' });
+    // Retry the same idle-session range so its input and chunk boundaries stay identical.
+    expect((await compact())?.result?.kind).toBe('error');
+    expect(finalCalls).toBe(1);
+    const acceptedChunks = intermediateCalls;
+    expect(acceptedChunks).toBeGreaterThan(0);
+    expect((await compact())?.result?.kind).toBe('success');
+    expect(finalCalls).toBe(2);
+    expect(intermediateCalls).toBe(acceptedChunks);
+    const next = await runPromptTurn(manager!, sid, 'Continue', 'after-retry', 2);
+    expect(next.turnEndReason?.kind).toBe('completed');
+    const prompt = callsByCoworkSession.get(cwId)!.at(-1)!.messages;
+    expect(prompt.some(message => extractMessageText(message.content).includes('Accepted final summary'))).toBe(true);
+  });
+
   test('an explicit off rejection retries the same summary at an allowed level and preserves the conversation effort', async () => {
     const cwId = 'cw-summary-reasoning';
     let mainCalls = 0;
