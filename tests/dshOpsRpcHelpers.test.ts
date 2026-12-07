@@ -85,6 +85,15 @@ describe('bound session titles', () => {
 });
 
 describe('ops-rpc-helpers mergeBoundSessionContext', () => {
+  test('retains the todo restriction on a partial binding and removes it on the next ordinary turn', async () => {
+    const { mergeBoundSessionContext } = await loadHelpers();
+    const edit = mergeBoundSessionContext({}, { skipTodoUpdates: true });
+    const update = mergeBoundSessionContext(edit.context, { workspaceDir: '/tmp/deck' });
+    expect(update.context.skipTodoUpdates).toBe(true);
+    const next = mergeBoundSessionContext(update.context, { skipTodoUpdates: false });
+    expect(next.context.skipTodoUpdates).toBe(false);
+  });
+
   test('clears previous turn Plan Mode customSystemPrompt when explicit empty string or null is bound', async () => {
     const { mergeBoundSessionContext } = await loadHelpers();
 

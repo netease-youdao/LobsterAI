@@ -4,6 +4,7 @@ import { app, type BrowserWindow } from 'electron';
 
 import { OfficeEditorId, type OfficeEditorSpec } from '../../shared/office/core/officeEditor';
 import type { OfficeAgentToolResult, OfficePackageInfo, OfficePackageLimits } from '../../shared/office/core/officeFile';
+import { SlidesAgentTool } from '../../shared/office/slides/slidesAgent';
 import type { WordPanelHost } from '../ipcHandlers/wordPanel';
 import type { LibraryFileAccessPolicy } from '../library/libraryFileAccess';
 import { OfficeAgentBridge } from './core/officeAgentBridge';
@@ -67,6 +68,7 @@ export class OfficeEditing {
       const agent = new OfficeAgentBridge({
         getContents,
         tools: spec.agent.tools.map(tool => tool.name),
+        acknowledgedReadTool: spec.id === OfficeEditorId.Slides ? SlidesAgentTool.Read : undefined,
         requestChannel: spec.channels.AgentRequest,
         timeoutMs: spec.agent.timeoutMs,
         editorName: spec.editorName,

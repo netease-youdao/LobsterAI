@@ -5,9 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 import { afterEach, describe, expect, test } from 'vitest';
 
+import { OfficeEditorId } from '../../../shared/office/core/officeEditor';
 import { OFFICE_EDITORS } from '../../../shared/office/editors';
+import { SlidesEditType } from '../../../shared/office/slides/slidesAgent';
 import { McpBridgeServer } from '../../libs/mcpBridgeServer';
 import { resolveOfficeMcpStdioLaunch } from './officeMcpServer';
 
@@ -65,8 +68,18 @@ describe.each(OFFICE_EDITORS.map(editor => [editor.editorName, editor] as const)
     expect((await rpc('initialize', { protocolVersion: '2025-03-26' })).serverInfo.name).toBe(serverName);
     const { tools } = await rpc('tools/list');
     expect(tools.map((tool: { name: string }) => tool.name)).toEqual(toolNames);
-    expect(tools[1].inputSchema.required).toEqual(['path', 'edits']);
+    expect(tools[1].inputSchema).toEqual(editor.agent.tools[1].inputSchema);
     const target = `/tmp/a${editor.extension}`;
+    if (editor.id === OfficeEditorId.Slides) {
+      const validate = new AjvJsonSchemaValidator().getValidator(tools[1].inputSchema);
+      const edit = { type: SlidesEditType.SetChartValue, slide: 6, shape: 8, series: 1, point: 1, value: 0.4 };
+      const batch = { path: target, edits: [edit] };
+      const confirmation = { path: target, reviewId: 'pending', expectedRevision: 7, keepReferences: ['6/8/series/1/point/2/0.39'] };
+      expect(validate(batch).valid).toBe(true);
+      expect(validate(confirmation).valid).toBe(true);
+      expect(validate({ ...confirmation, edits: [edit] }).valid).toBe(true);
+      expect(validate({ ...batch, reviewId: 'pending' }).valid).toBe(false);
+    }
     const result = await rpc('tools/call', { name: toolNames[0], arguments: { path: target } });
     expect(result).toEqual({ content: [{ type: 'text', text: `handled ${toolNames[0]}` }] });
     expect(calls).toEqual([{ tool: toolNames[0], args: { path: target } }]);

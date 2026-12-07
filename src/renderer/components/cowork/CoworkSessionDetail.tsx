@@ -110,6 +110,7 @@ import {
 } from '../../store/slices/artifactSlice';
 import {
   addDraftSelectedTextSnippet,
+  getManualCompactionStartedAt,
   PlanConfirmationState,
   setDraftCollaborationMode,
   setPlanConfirmationAwaiting,
@@ -1447,12 +1448,13 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const isContextCompacting = useSelector((state: RootState) =>
     currentSession?.id ? state.cowork.compactingSessionIds.includes(currentSession.id) : false
   );
-  const isContextMaintenance = useSelector((state: RootState) =>
+  const isAutomaticMaintenance = useSelector((state: RootState) =>
     currentSession?.id ? state.cowork.contextMaintenanceSessionIds.includes(currentSession.id) : false
   );
   const manualCompactionStartedAt = useSelector((state: RootState) =>
-    isContextMaintenance && currentSession ? state.cowork.manualCompactionStartedAt?.[currentSession.id] : undefined
+    currentSession ? getManualCompactionStartedAt(state.cowork, currentSession.id) : undefined
   );
+  const isContextMaintenance = isAutomaticMaintenance || manualCompactionStartedAt !== undefined;
   const isContextBusy = isContextCompacting || isContextMaintenance;
   const isSessionBusy = isStreaming || isContextMaintenance;
   const compactActionState = resolveContextCompactActionState({

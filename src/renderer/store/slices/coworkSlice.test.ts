@@ -25,6 +25,7 @@ import coworkReducer, {
   closeBtwThread,
   deleteSession,
   finishSessionNavigation,
+  getManualCompactionStartedAt,
   openBtwThread,
   prependMessages,
   setAgentSessions,
@@ -1343,15 +1344,17 @@ test('retained media poll counts survive switching away and back', () => {
 
 test('manual maintenance keeps its click time across navigation and watchdog cleanup', () => {
   const sessionId = 'manual';
-  const startedAt = 10_000;
-  let state = coworkReducer(undefined, setContextCompacting({ sessionId, compacting: true, startedAt }));
-  state = coworkReducer(state, setContextMaintenance({ sessionId, active: true }));
+  const manualRequest = { requestId: 'request', startedAt: 10_000 };
+  let state = coworkReducer(undefined, setContextCompacting({ sessionId, compacting: true }));
+  state = coworkReducer(state, setContextMaintenance({ sessionId, active: true, manualRequest }));
   state = coworkReducer(state, setCurrentSessionId('automatic'));
   state = coworkReducer(state, setContextMaintenance({ sessionId: 'automatic', active: true }));
   state = coworkReducer(state, setContextCompacting({ sessionId, compacting: false }));
   state = coworkReducer(state, setCurrentSessionId(sessionId));
-  state = coworkReducer(state, setContextMaintenance({ sessionId, active: true }));
-  expect(state.manualCompactionStartedAt).toEqual({ manual: startedAt });
-  state = coworkReducer(state, setContextMaintenance({ sessionId, active: false }));
-  expect(state.manualCompactionStartedAt).toEqual({});
+  state = coworkReducer(state, setContextMaintenance({ sessionId, active: true, manualRequest }));
+  expect(getManualCompactionStartedAt(state, sessionId)).toBe(manualRequest.startedAt);
+  expect(getManualCompactionStartedAt(state, 'automatic')).toBeUndefined();
+  state = coworkReducer(state, setContextMaintenance({ sessionId, active: false, manualRequest }));
+  expect(getManualCompactionStartedAt(state, sessionId)).toBeUndefined();
+  expect(state.contextMaintenanceSessionIds).toEqual(['automatic']);
 });

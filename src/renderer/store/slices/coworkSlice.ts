@@ -1,3 +1,4 @@
+import type { ContextMaintenanceEvent, ManualCompactionRequest } from '../../../shared/cowork/contextMaintenance';
 import { createSlice, PayloadAction } from '@reduxjs/toolkit';
 
 import type { ApprovalState } from '../../../shared/cowork/approval';
@@ -119,7 +120,7 @@ interface CoworkState {
   isStreaming: boolean;
   contextUsageBySessionId: Record<string, CoworkContextUsage>;
   compactingSessionIds: string[];
-  manualCompactionStartedAt?: Partial<Record<string, number>>;
+  manualMaintenanceBySession?: Partial<Record<string, ManualCompactionRequest[]>>;
   contextMaintenanceSessionIds: string[];
   notifiedCompactionBySessionId: Record<string, number>;
   messageRailIndexBySessionId: Record<string, CoworkMessageRailIndexItem[]>;
@@ -159,6 +160,11 @@ function mergePermissionState(state: CoworkState, incoming: ApprovalState): void
     item.submissionState = undefined;
     item.submissionError = undefined;
   }
+}
+
+export function getManualCompactionStartedAt(state: CoworkState, sessionId: string): number | undefined {
+  const requests = state.manualMaintenanceBySession?.[sessionId];
+  return requests?.length ? Math.max(...requests.map(request => request.startedAt)) : undefined;
 }
 
 const initialState: CoworkState = {
@@ -1301,29 +1307,36 @@ const coworkSlice = createSlice({
       state.contextUsageBySessionId[action.payload.sessionId] = action.payload;
     },
 
-    setContextCompacting(state, action: PayloadAction<{ sessionId: string; compacting: boolean; startedAt?: number }>) {
+    setContextCompacting(state, action: PayloadAction<{ sessionId: string; compacting: boolean }>) {
       const { sessionId, compacting } = action.payload;
       const existing = state.compactingSessionIds.includes(sessionId);
       if (compacting && !existing) {
         state.compactingSessionIds.push(sessionId);
-        if (action.payload.startedAt !== undefined) {
-          state.manualCompactionStartedAt ??= {};
-          state.manualCompactionStartedAt[sessionId] = action.payload.startedAt;
-        }
       } else if (!compacting && existing) {
         state.compactingSessionIds = state.compactingSessionIds.filter(id => id !== sessionId);
-        if (!state.contextMaintenanceSessionIds.includes(sessionId)) delete state.manualCompactionStartedAt?.[sessionId];
       }
     },
 
-    setContextMaintenance(state, action: PayloadAction<{ sessionId: string; active: boolean }>) {
-      const { sessionId, active } = action.payload;
+    setContextMaintenance(state, action: PayloadAction<ContextMaintenanceEvent>) {
+      const { sessionId, active, manualRequest } = action.payload;
+      if (manualRequest) {
+        const requests = state.manualMaintenanceBySession?.[sessionId] ?? [];
+        if (active) {
+          if (requests.some(request => request.requestId === manualRequest.requestId)) return;
+          state.manualMaintenanceBySession ??= {};
+          state.manualMaintenanceBySession[sessionId] = [...requests, manualRequest];
+        } else if (state.manualMaintenanceBySession) {
+          const remaining = requests.filter(request => request.requestId !== manualRequest.requestId);
+          if (remaining.length) state.manualMaintenanceBySession[sessionId] = remaining;
+          else delete state.manualMaintenanceBySession[sessionId];
+        }
+        return;
+      }
       const existing = state.contextMaintenanceSessionIds.includes(sessionId);
       if (active && !existing) {
         state.contextMaintenanceSessionIds.push(sessionId);
       } else if (!active && existing) {
         state.contextMaintenanceSessionIds = state.contextMaintenanceSessionIds.filter(id => id !== sessionId);
-        delete state.manualCompactionStartedAt?.[sessionId];
       }
     },
 

@@ -71,6 +71,11 @@ export interface OfficeAgentToolResult {
   isError?: boolean;
 }
 
+export const OfficeAgentSignal = { Ready: 'ready', Received: 'received' } as const;
+export type OfficeAgentNotice =
+  | { signal: typeof OfficeAgentSignal.Ready }
+  | { signal: typeof OfficeAgentSignal.Received; requestId: string };
+
 export interface OfficeAgentResponse {
   requestId: string;
   result: OfficeAgentToolResult;
@@ -81,7 +86,7 @@ export interface OfficeFileBridge<TInfo extends OfficePackageInfo> extends Offic
   setHasUnsafeEdits: (unsafe: boolean) => void;
   onChanged: (listener: (sessionId: string) => void) => () => void;
   onAgentRequest: (listener: (request: OfficeAgentRequest) => void) => () => void;
-  respondAgent: (response: OfficeAgentResponse) => void;
+  respondAgent: (response: OfficeAgentResponse | OfficeAgentNotice) => void;
 }
 
 /** IPC channel names of one format's file bridge. */

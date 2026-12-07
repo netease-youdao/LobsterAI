@@ -1,3 +1,4 @@
+import type { ManualCompactionRequest } from '../../../shared/cowork/contextMaintenance';
 import type { OpenClawSessionPatch } from '../../../common/openclawSession';
 import type { UsageContext } from '../../../shared/analytics/usage';
 import type { CoworkStagedAttachmentInput } from '../../../shared/attachments/types';
@@ -72,7 +73,7 @@ export interface CoworkRuntimeEvents {
   btwResult: (sessionId: string, result: CoworkBtwEntry) => void;
   goalUpdate: (sessionId: string, goal: CoworkGoal | null) => void;
   contextUsageUpdate: (sessionId: string, usage: CoworkContextUsage) => void;
-  contextMaintenance: (sessionId: string, active: boolean) => void;
+  contextMaintenance: (sessionId: string, active: boolean, manualRequest?: ManualCompactionRequest) => void;
   permissionRequest: (sessionId: string, request: PermissionRequest) => void;
   permissionResolved: (sessionId: string, requestId: string) => void;
   permissionState: (sessionId: string, state: ApprovalState) => void;
@@ -194,6 +195,7 @@ export type CoworkStartOptions = {
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;
   systemPrompt?: string;
+  skipTodoUpdates?: boolean;
   autoApprove?: boolean;
   workspaceRoot?: string;
   confirmationMode?: 'modal' | 'text';
@@ -225,6 +227,7 @@ export type CoworkContinueOptions = {
   /** Optional user-facing message text to persist when it differs from the model prompt. */
   userMessageContent?: string;
   systemPrompt?: string;
+  skipTodoUpdates?: boolean;
   skillIds?: string[];
   messageSkillIds?: string[];
   kitIds?: string[];
@@ -297,7 +300,7 @@ export interface CoworkRuntime {
   querySessionRecovery?(sessionId: string, gatewayRunId?: string, writerPid?: number, beforeApply?: () => void): Promise<CoworkSessionRecoverySnapshot | null>;
   restoreSessionObservation?(sessionId: string, remoteRunId: string, snapshot: CoworkSessionRecoverySnapshot, beforeApply?: () => void): boolean;
   getContextUsage?(sessionId: string): Promise<CoworkContextUsage | null>;
-  compactContext?(sessionId: string): Promise<{ compacted: boolean; reason?: string; usage?: CoworkContextUsage | null }>;
+  compactContext?(sessionId: string, startedAt?: number): Promise<{ compacted: boolean; reason?: string; usage?: CoworkContextUsage | null }>;
   /**
    * Rotate the underlying engine context for an existing CoworkSession in place
    * (used by IM `/new`, `/clear`, `/reset`) while keeping the same sidebar

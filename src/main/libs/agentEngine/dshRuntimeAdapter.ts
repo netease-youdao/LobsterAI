@@ -110,6 +110,7 @@ import { analyzeCommandDanger } from '../commandSafety';
 import { retiredDesktopSessionKey } from '../cowork/legacySessionContinuation';
 import type { CoworkMessageEditStore } from '../coworkMessageEditStore';
 import type { CoworkMessageVersionStore } from '../coworkMessageVersionStore';
+import { requestsNoTodoUpdates } from '../coworkSystemPrompt';
 import { resolveSelectedSkillIdsForTurn } from '../dsh/dshAgentSync';
 import { DshDesktopStop } from '../dsh/dshDesktopStop';
 import { isGoalCommandPrompt, withLocalGoalCommand } from '../dsh/dshGoalPrompt';
@@ -1294,6 +1295,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       selectedTextSnippets: options.selectedTextSnippets,
       browserAnnotations: options.browserAnnotations,
       systemPrompt: options.systemPrompt,
+      skipTodoUpdates: options.skipTodoUpdates,
       confirmationMode: options.confirmationMode ?? 'modal',
       autoApprove: options.autoApprove,
       imageAttachments: options.imageAttachments,
@@ -1328,6 +1330,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       selectedTextSnippets: options.selectedTextSnippets,
       browserAnnotations: options.browserAnnotations,
       systemPrompt: options.systemPrompt,
+      skipTodoUpdates: options.skipTodoUpdates,
       confirmationMode: 'modal',
       imageAttachments: options.imageAttachments,
       stagedAttachments: options.stagedAttachments,
@@ -1899,13 +1902,15 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
   async compactContext(
     sessionId: string,
+    startedAt = Date.now(),
   ): Promise<{ compacted: boolean; reason?: string; usage?: CoworkContextUsage | null }> {
     const dshSessionId = this.resolveExistingDshSessionId(sessionId);
     if (!dshSessionId) {
       return { compacted: false, reason: 'Session has no active DSH history yet' };
     }
     const client = await this.ensureReadyClient();
-    this.emit('contextMaintenance', sessionId, true);
+    const manualRequest = { requestId: randomUUID(), startedAt };
+    this.emit('contextMaintenance', sessionId, true, manualRequest);
     try {
       const execution = await client.executeCommand({
         agentId: dshSessionId,
@@ -1957,7 +1962,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
       return { compacted: true, usage };
     } finally {
-      this.emit('contextMaintenance', sessionId, false);
+      this.emit('contextMaintenance', sessionId, false, manualRequest);
     }
   }
 
@@ -3416,6 +3421,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       selectedTextSnippets?: CoworkStartOptions['selectedTextSnippets'];
       browserAnnotations?: CoworkStartOptions['browserAnnotations'];
       systemPrompt?: string;
+      skipTodoUpdates?: boolean;
       confirmationMode: 'modal' | 'text';
       autoApprove?: boolean;
       imageAttachments?: CoworkStartOptions['imageAttachments'];
@@ -3792,6 +3798,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         allowedSkillIds,
         selectedSkillIds: resolveSelectedSkillIdsForTurn(persistedContent, params.messageSkillIds),
         customSystemPrompt: boundCustomSystemPrompt,
+        skipTodoUpdates: params.skipTodoUpdates === true || requestsNoTodoUpdates(prompt),
         ...(officeAgentPrompt ? { officeAgentPrompt } : {}),
         mediaTurnInstruction: params.mediaInstruction ?? '',
         imDeliveryInstruction: params.imDeliveryInstruction ?? '',

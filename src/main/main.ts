@@ -499,7 +499,7 @@ import { reserveCoworkInput } from './libs/cowork/coworkSubmissionService';
 import { historyRecoveryToken } from './libs/cowork/historyRecovery';
 import { legacyContinuationToken } from './libs/cowork/legacySessionContinuation';
 import { CoworkImageOriginalStore } from './libs/coworkImageOriginalStore';
-import { normalizeCoworkSystemPrompt } from './libs/coworkSystemPrompt';
+import { normalizeCoworkSystemPrompt, requestsNoTodoUpdates } from './libs/coworkSystemPrompt';
 import {
   type CoworkTempJanitor,
   createCoworkTempJanitor,
@@ -3704,7 +3704,7 @@ const bindCoworkRuntimeForwarder = (): void => {
     });
   });
 
-  runtime.on('contextMaintenance', (sessionId: string, active: boolean) => {
+  runtime.on('contextMaintenance', (sessionId, active, manualRequest) => {
     if (!canViewCoworkSession(sessionId)) return;
     const windows = BrowserWindow.getAllWindows();
     console.log(
@@ -3713,7 +3713,7 @@ const bindCoworkRuntimeForwarder = (): void => {
     windows.forEach(win => {
       if (win.isDestroyed()) return;
       try {
-        win.webContents.send(CoworkIpcChannel.StreamContextMaintenance, { sessionId, active });
+        win.webContents.send(CoworkIpcChannel.StreamContextMaintenance, { sessionId, active, manualRequest });
       } catch (error) {
         console.error('[CoworkRuntime] failed to forward context maintenance status:', error);
       }
@@ -11462,6 +11462,7 @@ if (!gotTheLock) {
             analytics: options.analytics,
             skipInitialUserMessage: true,
             systemPrompt,
+            skipTodoUpdates: requestsNoTodoUpdates(options.systemPrompt),
             skillIds: runtimeSkillIds,
             messageSkillIds: options.activeSkillIds,
             kitIds: options.kitIds,
@@ -11745,6 +11746,7 @@ if (!gotTheLock) {
               if (captureEpoch !== getRemoteAccountEpoch() || !canViewCoworkSession(options.sessionId)) throw new Error(t('authAccountChanged'));
             },
             systemPrompt: continuationSystemPrompt,
+            skipTodoUpdates: requestsNoTodoUpdates(options.systemPrompt),
             skillIds: options.runtimeSkillIds ?? options.activeSkillIds,
             messageSkillIds: options.activeSkillIds,
             kitIds: options.kitIds,
@@ -11779,6 +11781,7 @@ if (!gotTheLock) {
             localMediaAttachments: options.localMediaAttachments,
             analytics: options.analytics,
             systemPrompt: continuationSystemPrompt,
+            skipTodoUpdates: requestsNoTodoUpdates(options.systemPrompt),
             skillIds: options.runtimeSkillIds ?? options.activeSkillIds,
             messageSkillIds: options.activeSkillIds,
             kitIds: options.kitIds,
@@ -12835,10 +12838,10 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle(CoworkIpcChannel.CompactSessionContext, async (_event, sessionId: string) => {
+  ipcMain.handle(CoworkIpcChannel.CompactSessionContext, async (_event, sessionId: string, startedAt?: number) => {
     try {
       getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
-      const result = await getCoworkEngineRouter().compactContext(sessionId);
+      const result = await getCoworkEngineRouter().compactContext(sessionId, Number.isFinite(startedAt) ? startedAt : undefined);
       return { success: true, ...result };
     } catch (error) {
       console.warn(`[CoworkIPC] manual context compaction failed for session ${sessionId}:`, error);

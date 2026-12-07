@@ -1,3 +1,4 @@
+import type { ContextMaintenanceEvent } from '../../shared/cowork/contextMaintenance';
 import type { OwnershipApi } from '@shared/ownership/types';
 import type { RemoteSettingsApi } from '@shared/remote/constants';
 import type { QuestionDecisionOutcome } from '@shared/remote/questions';
@@ -1317,6 +1318,7 @@ interface IElectronAPI {
     }>;
     compactContext: (
       sessionId: string,
+      startedAt?: number,
     ) => Promise<{
       success: boolean;
       compacted?: boolean;
@@ -1561,7 +1563,7 @@ interface IElectronAPI {
       callback: (data: { sessionId: string; result: CoworkBtwEntry }) => void,
     ) => () => void;
     onStreamContextMaintenance?: (
-      callback: (data: { sessionId: string; active: boolean }) => void,
+      callback: (data: ContextMaintenanceEvent) => void,
     ) => () => void;
     onStreamPermission: (
       callback: (data: { sessionId: string; request: CoworkPermissionRequest }) => void,

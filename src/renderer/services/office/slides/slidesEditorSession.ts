@@ -5,7 +5,7 @@ import { themeColorGrid } from '../core/officeColors';
 import { createOfficeEditorRegistry } from '../core/officeEditorRegistry';
 import { OfficeEditorSession, type OfficeSessionContext } from '../core/officeEditorSession';
 import { prepareOfficeFonts } from '../core/officeFonts';
-import { applySlidesEdits, readSlides, type SlidesEditResult } from './slidesAgentOperations';
+import { applySlidesEdits, readSlides, slidesContent, type SlidesEditResult } from './slidesAgentOperations';
 import {
   addSlide, deleteSlide, duplicateSlide, layoutAfter, layoutOf, masterOf, moveSlide, notesText, setNotes, type SlideRef, slideRefs, SlidesEditError,
   slideSize, SlidesRefusal, themeOf,
@@ -1355,21 +1355,23 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     this.syncTextEditing();
     this.syncNotes();
     const ref = this.currentRef();
+    const summary = readSlides(pkg, { slides: args.slides });
     return {
-      ...readSlides(pkg, { slides: args.slides }),
+      preserveLayout: args.preserveLayout !== false,
+      ...(args.preserveLayout !== false ? slidesContent(summary) : summary),
       ...(ref ? { selection: { slide: ref.index + 1, ...(this.editing?.shapeId ?? this.selectedShapeId ? { shape: this.editing?.shapeId ?? this.selectedShapeId } : {}) } } : {}),
     };
   }
 
   /** ppt_edit: all edits as one undoable step, shown when done; nothing changes when one is refused. */
-  applyAgentEdits(edits: unknown, revision: number): SlidesEditResult {
+  applyAgentEdits(edits: unknown, revision: number, keepReferences?: unknown, preserveLayout = false): SlidesEditResult {
     const pkg = this.pkg;
     if (!pkg) throw new SlidesEditError('The PowerPoint editor is still opening this presentation; try again.');
     this.endTextEditing();
     this.syncNotes();
     if (this.document.currentRevision !== revision) throw new SlidesEditError('The user edited the presentation while the change was prepared. Call ppt_read again.');
     const before = this.viewState();
-    const { result, change } = pkg.transaction(() => applySlidesEdits(pkg, edits));
+    const { result, change } = pkg.transaction(() => applySlidesEdits(pkg, edits, keepReferences, preserveLayout));
     const refs = slideRefs(pkg);
     const focus = result.focus ? refs[result.focus.slide - 1] : undefined;
     if (focus) this.currentSlideId = focus.id;
