@@ -115,7 +115,8 @@ export interface DshExternalSyncCoworkStorePort {
     },
     options?: { touchUpdatedAt?: boolean },
   ): void;
-  hasMessage?(sessionId: string, messageId: string): boolean;
+  hasStoredMessage?(messageId: string): boolean;
+  suppressLegacyDshReimport?(dshSessionId: string, messageIds: readonly string[], coworkSessionId: string | null): boolean;
   getMaxMessageTimestamp?(sessionId: string): number | null;
   listAgents?(): ExternalCwdAgentCandidate[];
 }
@@ -722,6 +723,7 @@ export class DshExternalSessionSync {
     if (coworkSessionId && this.runtimeBridge.isLocallyActiveTurn(coworkSessionId)) return;
 
     const translatedEvents = rawEvents.map((ev) => translateDshDurableEvent(dshSessionId, ev));
+    if (coworkSessionId && syncedSeq < 0 && this.suppressLegacyReimport(dshSessionId, translatedEvents, coworkSessionId)) return;
     const maxObservedSeq = rawEvents.reduce(
       (max, ev) => (typeof ev.seq === 'number' && ev.seq > max ? ev.seq : max),
       syncedSeq,
@@ -735,6 +737,7 @@ export class DshExternalSessionSync {
         return;
       }
       coworkSessionId = this.createExternalCoworkSession(dshSessionId, summary, translatedEvents);
+      if (!coworkSessionId) return;
     }
 
     const preMigrationCutoffTs =
@@ -761,7 +764,7 @@ export class DshExternalSessionSync {
       if (item.kind !== 'messages') continue;
 
       for (const msg of item.messages) {
-        if (this.shouldSkipTranslatedMessage(dshSessionId, coworkSessionId, msg, preMigrationCutoffTs)) {
+        if (this.shouldSkipTranslatedMessage(dshSessionId, msg, preMigrationCutoffTs)) {
           continue;
         }
         const persisted = await this.persistExternalMessage(client, dshSessionId, coworkSessionId, msg);
@@ -855,11 +858,27 @@ export class DshExternalSessionSync {
     return merged;
   }
 
+  private suppressLegacyReimport(
+    dshSessionId: string,
+    translatedEvents: readonly TranslatedDshDurableEvent[],
+    coworkSessionId: string | null,
+  ): boolean {
+    if (!this.coworkStore.suppressLegacyDshReimport) return false;
+    const messageIds = translatedEvents.flatMap(event => event.kind === 'messages' ? event.messages.map(message => message.id) : []);
+    if (!this.coworkStore.suppressLegacyDshReimport(dshSessionId, messageIds, coworkSessionId)) return false;
+    this.stopPassiveFollow(dshSessionId);
+    if (coworkSessionId) this.runtimeBridge.notifySessionsChanged([coworkSessionId]);
+    console.debug('[DshExternalSync] Suppressed re-import of a detached DSH journal');
+    return true;
+  }
+
   private createExternalCoworkSession(
     dshSessionId: string,
     summary: DshExternalSessionSummaryLike | undefined,
     translatedEvents: readonly TranslatedDshDurableEvent[],
-  ): string {
+  ): string | null {
+    if (this.runtimeBridge.isInternalDshSession(dshSessionId)
+      || this.suppressLegacyReimport(dshSessionId, translatedEvents, null)) return null;
     const agents = this.coworkStore.listAgents?.() ?? [];
     const agentId = resolveAgentIdForExternalCwd(
       summary?.cwd,
@@ -907,14 +926,13 @@ export class DshExternalSessionSync {
 
   private shouldSkipTranslatedMessage(
     dshSessionId: string,
-    coworkSessionId: string,
     msg: TranslatedExternalMessage,
     preMigrationCutoffTs: number | null,
   ): boolean {
     if (msg.rpcId && this.knownLocalRpcIds.get(dshSessionId)?.has(msg.rpcId)) {
       return true;
     }
-    if (this.coworkStore.hasMessage?.(coworkSessionId, msg.id)) {
+    if (this.coworkStore.hasStoredMessage?.(msg.id)) {
       return true;
     }
     if (
@@ -979,12 +997,11 @@ export class DshExternalSessionSync {
     coworkSessionId: string,
     msg: TranslatedExternalMessage,
   ): Promise<CoworkMessage | null> {
-    if (this.coworkStore.hasMessage?.(coworkSessionId, msg.id)) {
-      return null;
-    }
     const imageAttachmentPreviews = msg.imageRefs
       ? await this.resolveImageAttachments(client, dshSessionId, msg.imageRefs)
       : [];
+    if (this.coworkStore.hasStoredMessage?.(msg.id)
+      || (msg.imageRefs && this.runtimeBridge.isInternalDshSession(dshSessionId))) return null;
     const metadata: Record<string, unknown> = {
       ...msg.metadata,
       ...(imageAttachmentPreviews.length > 0 ? { imageAttachmentPreviews } : {}),
@@ -1246,7 +1263,7 @@ export class DshExternalSessionSync {
       }
       if (item.kind !== 'messages') continue;
       for (const msg of item.messages) {
-        if (this.shouldSkipTranslatedMessage(state.dshSessionId, state.coworkSessionId, msg, preMigrationCutoffTs)) {
+        if (this.shouldSkipTranslatedMessage(state.dshSessionId, msg, preMigrationCutoffTs)) {
           continue;
         }
         const persisted = await this.persistExternalMessage(client, state.dshSessionId, state.coworkSessionId, msg);
@@ -1396,7 +1413,7 @@ export class DshExternalSessionSync {
         state.lastFinalizedAssistantMessageId = null;
         state.lastCommittedAssistantSeq = null;
         for (const msg of translated.messages) {
-          if (this.shouldSkipTranslatedMessage(state.dshSessionId, state.coworkSessionId, msg, null)) {
+          if (this.shouldSkipTranslatedMessage(state.dshSessionId, msg, null)) {
             continue;
           }
           const persisted = await this.persistExternalMessage(client, state.dshSessionId, state.coworkSessionId, msg);
@@ -1451,7 +1468,7 @@ export class DshExternalSessionSync {
             meta,
           );
         }
-      } else if (!this.coworkStore.hasMessage?.(state.coworkSessionId, thinkingMsg.id)) {
+      } else if (!this.coworkStore.hasStoredMessage?.(thinkingMsg.id)) {
         const persisted = this.coworkStore.addMessage(
           state.coworkSessionId,
           { type: 'assistant', content: thinkingMsg.content, metadata: thinkingMsg.metadata },
@@ -1491,7 +1508,7 @@ export class DshExternalSessionSync {
             meta,
           );
         }
-      } else if (!this.coworkStore.hasMessage?.(state.coworkSessionId, assistantMsg.id)) {
+      } else if (!this.coworkStore.hasStoredMessage?.(assistantMsg.id)) {
         const persisted = this.coworkStore.addMessage(
           state.coworkSessionId,
           { type: 'assistant', content: assistantMsg.content, metadata: assistantMsg.metadata },

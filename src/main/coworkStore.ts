@@ -2029,6 +2029,19 @@ export class CoworkStore {
     return sessionIds;
   }
 
+  suppressLegacyDshReimport(dshSessionId: string, messageIds: readonly string[], coworkSessionId: string | null): boolean {
+    return this.runSessionTransaction(() => {
+      if (!this.dshDeletions.hasDetachedJournalMessages(dshSessionId, messageIds, coworkSessionId)) return false;
+      if (coworkSessionId && (
+        this.remote.owner(coworkSessionId) || this.remote.run(coworkSessionId)
+        || !this.dshDeletions.isUnmaterializedExternalSession(coworkSessionId, dshSessionId)
+      )) return false;
+      this.dshDeletions.retainJournal(dshSessionId, coworkSessionId);
+      if (coworkSessionId) this.deleteSession(coworkSessionId);
+      return true;
+    });
+  }
+
   deleteSession(id: string): string[] {
     const affectedArtifactIds = this.runSessionTransaction(() => {
       this.markMemorySourcesInactiveBySession(id);
@@ -2803,6 +2816,10 @@ export class CoworkStore {
       'SELECT 1 AS found FROM cowork_messages WHERE session_id = ? AND id = ?',
       [sessionId, messageId],
     ) !== undefined;
+  }
+
+  hasStoredMessage(messageId: string): boolean {
+    return this.getOne('SELECT 1 FROM cowork_messages WHERE id = ?', [messageId]) !== undefined;
   }
 
   getMaxMessageTimestamp(sessionId: string): number | null {
