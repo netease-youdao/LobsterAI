@@ -168,7 +168,8 @@ export interface CoworkSteerDispatch {
 /** Internal DSH dispatch hooks installed only by the desktop command service. */
 export interface CoworkRemoteTurnOptions {
   readonly verifyFilesBeforeDispatch?: () => Promise<void>;
-  readonly beforeDispatch: (nativeSessionId: string, requestId: string) => void;
+  /** A returned guard runs immediately before each transport POST, including cookie retries. */
+  readonly beforeDispatch: (nativeSessionId: string, requestId: string) => void | (() => void);
   readonly onAccepted: (nativeSessionId: string, requestId: string) => void;
   readonly assertDelegate: (targetAgentId: string, callerAgentId?: string) => void;
   readonly allowedAgentIds: readonly string[];

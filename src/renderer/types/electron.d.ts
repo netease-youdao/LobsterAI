@@ -320,6 +320,7 @@ interface ShellActionResponse {
 
 // Cowork types for IPC
 interface CoworkSession {
+  legacyContinuationToken?: string;
   historyRecoveryToken?: string;
   id: string;
   title: string;
@@ -1268,6 +1269,7 @@ interface IElectronAPI {
       sessionId: string;
       title: string;
     }) => Promise<{ success: boolean; error?: string }>;
+    continueLegacySession: (id: string, token: string) => Promise<{ success: boolean; error?: string }>;
     createFromHistory: (id: string, token: string) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
     forkSession: (options: {
       sessionId: string;

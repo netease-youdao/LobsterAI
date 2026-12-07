@@ -2059,6 +2059,18 @@ class CoworkService {
     return result;
   }
 
+  async continueLegacySession(id: string, token: string): Promise<void> {
+    try {
+      const result = await accountBoundRequest(() => window.electron.cowork.continueLegacySession(id, token));
+      if (!result.success) throw new Error(result.error || i18nService.t('coworkForkFailed'));
+      if (store.getState().cowork.currentSession?.id === id) {
+        await this.loadSession(id, { historyReplaced: true, isCurrent: () => store.getState().cowork.currentSession?.id === id });
+      }
+    } catch (error) {
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail: error instanceof Error ? error.message : i18nService.t('coworkForkFailed') }));
+    }
+  }
+
   async createFromHistory(id: string, token: string): Promise<void> {
     try {
       const result = await accountBoundRequest(() => window.electron.cowork.createFromHistory(id, token));

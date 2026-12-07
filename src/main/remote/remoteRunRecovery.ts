@@ -61,7 +61,7 @@ export class RemoteRunRecovery {
     const deadline = Date.now() + (timeoutMs ?? 17000);
     const binding = payloadHash(this.store.remote.get(`gatewayRun:${id}`));
     const guard = this.store.remote.deletionGuard(id).version;
-    const current = (): boolean => Date.now() <= deadline && generation === this.options.generation()
+    const current = (): boolean => generation === this.options.generation()
       && sameActor(intent.owner, this.options.owner()) && intent.targetId === this.options.targetId()
       && this.store.remote.run(id)?.runId === intent.runId
       && payloadHash(this.store.remote.get(stopKey(id))) === payloadHash(intent)
@@ -71,16 +71,17 @@ export class RemoteRunRecovery {
     const operation = (async () => {
       try {
         const check = () => {
-          if (!current()) throw new Error('Stop authority changed');
+          if (Date.now() > deadline || !current()) throw new Error('Stop authority changed');
           this.store.remote.assertActor(id, intent.owner);
         };
         check();
         const confirmed = await this.runtime.cancelSessionConfirmed?.(id, timeoutMs, check);
         // A terminal event can win while the RPC is in flight. Never overwrite it.
         const accepted = current();
+        const confirmedInTime = confirmed === true && Date.now() <= deadline;
         if (accepted) {
-          this.store.remote.updateRun(id, confirmed ? RemoteRunStatus.Cancelled : RemoteRunStatus.Reconciling);
-          if (confirmed) {
+          this.store.remote.updateRun(id, confirmedInTime ? RemoteRunStatus.Cancelled : RemoteRunStatus.Reconciling);
+          if (confirmedInTime) {
             this.store.remote.remove(stopKey(id));
             this.options.changed?.(id);
           }
@@ -88,7 +89,7 @@ export class RemoteRunRecovery {
         remoteLogMessage('info', '[RemoteRunRecovery] Stop confirmation finished', {
           sessionId: id, runId: intent.runId, confirmed: confirmed === true, accepted,
         });
-        return confirmed === true && accepted;
+        return confirmedInTime && accepted;
       } catch {
         remoteLogMessage('warn', '[RemoteRunRecovery] Stop confirmation deferred', { sessionId: id, runId: intent.runId });
         try { if (current()) this.store.remote.updateRun(id, RemoteRunStatus.Reconciling); } catch { /* Preserve durable stop intent. */ }

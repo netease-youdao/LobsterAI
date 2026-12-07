@@ -90,7 +90,7 @@ describe('mobile connection popover', () => {
     const { html } = render();
     const qr = renderToStaticMarkup(React.createElement(QRCodeSVG, {
       value: entry.url, size: 160, marginSize: 4, bgColor: '#FFFFFF', fgColor: '#000000',
-      title: `${i18nService.t('remoteQrOfficialSite')}: ${entry.url}`,
+      title: `${i18nService.t('remoteQrAppDownload')}: ${entry.url}`,
     }));
     expect(html).toContain(qr);
     expect(html).not.toContain('<a ');
@@ -99,7 +99,7 @@ describe('mobile connection popover', () => {
     expect(html).not.toContain(i18nService.t('remoteHowItWorks'));
     expect(html).not.toContain(i18nService.t('remoteAllowDescription'));
     expect(html).not.toContain(i18nService.t('remoteKeepAwakeDescription'));
-    expect(html).not.toContain(i18nService.t('remoteQrAppDownloadHint'));
+    expect(html).toContain(i18nService.t('remoteQrAppDownloadHint'));
   });
 
   test('one entry configuration switches both formal download copy and QR target', () => {

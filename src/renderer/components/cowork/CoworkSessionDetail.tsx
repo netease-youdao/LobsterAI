@@ -7770,8 +7770,16 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         className="relative flex-1 flex flex-col h-full min-w-0"
         style={{ minWidth: isArtifactPanelExpanded ? 0 : COWORK_DETAIL_MIN_WIDTH }}
       >
-      {!remoteManaged && !currentSession.historyRecoveryToken && <WecomRecoveryNotice key={currentSession.id}
+      {!remoteManaged && !currentSession.historyRecoveryToken && !currentSession.legacyContinuationToken && <WecomRecoveryNotice key={currentSession.id}
         sessionId={currentSession.id} taskBusy={isSessionBusy} onContinue={handlePromptSubmit} />}
+      {currentSession.legacyContinuationToken && (
+        <div className="flex flex-wrap items-center gap-3 px-4 py-2 text-sm text-secondary">
+          <span>{i18nService.t('coworkLegacyContinuationNotice')}</span>
+          <button type="button" className="text-primary underline" onClick={() => {
+            if (currentSession.legacyContinuationToken) void coworkService.continueLegacySession(currentSession.id, currentSession.legacyContinuationToken);
+          }}>{i18nService.t('coworkLegacyContinuationButton')}</button>
+        </div>
+      )}
       {currentSession.historyRecoveryToken && (
         <div className="flex flex-wrap items-center gap-3 px-4 py-2 text-sm text-secondary">
           <span>{i18nService.t('coworkHistoryRecoveryNotice')}</span>
