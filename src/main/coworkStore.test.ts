@@ -45,6 +45,7 @@ import { CoworkStore } from './coworkStore';
 import { setLanguage, t } from './i18n';
 import { buildCoworkContinuityCapsule, ContinuityCapsuleSource } from './libs/agentEngine/coworkContinuityCapsule';
 import { deriveForkToolUseId } from './libs/coworkForkToolUseIds';
+import { LocalDshSessionDeletions } from './libs/dsh/localDshSessionDeletions';
 import type { SessionProjectionChanges } from './libs/sessionProjectionNotifications';
 import { ownershipOperationGate } from './ownershipOperationGate';
 import { replyInputModel } from './remote/remoteReplyModel';
@@ -2361,6 +2362,60 @@ test.each([false, true])('single and batch deletions publish unique artifact/ses
     deletedSessionIds: batch ? ['delete-a', 'delete-b'] : ['delete-a'],
     affectedArtifactIds: ['shared-file'],
   });
+});
+
+test('commits DSH deletion receipts with the session and retries pending files on restart', async () => {
+  insertSession('deleted');
+  insertSession('retained');
+  store.updateSession('deleted', { claudeSessionId: 'dsh:target' });
+  store.updateSession('retained', { claudeSessionId: 'dsh:shared' });
+  const addVersion = db.prepare(`INSERT INTO cowork_message_versions
+    (id, session_id, fork_key, ordinal, active, head_message_id, snapshot_json)
+    VALUES (?, 'deleted', 'fork', 0, 0, 'head', ?)`);
+  for (const id of ['previous', 'shared']) addVersion.run(id, JSON.stringify({ storedSessionId: 'dsh:' + id }));
+  const receipts = new LocalDshSessionDeletions(db);
+  expect(() => store.runSessionTransaction(() => {
+    store.deleteSession('deleted');
+    throw new Error('rollback');
+  })).toThrow('rollback');
+  expect(receipts.has('target')).toBe(false);
+
+  store.deleteSession('deleted');
+  await receipts.cleanFiles(async () => ({ skipped: true }));
+  const restarted = new LocalDshSessionDeletions(db);
+  const removed: string[] = [];
+  const remove = async (id: string) => { removed.push(id); return {}; };
+  await Promise.all([restarted.cleanFiles(remove), restarted.cleanFiles(remove)]);
+  await restarted.cleanFiles(remove);
+  expect(removed.sort()).toEqual(['previous', 'target']);
+  expect(restarted.has('target')).toBe(true);
+  expect(restarted.has('shared')).toBe(false);
+  expect(store.getSession('retained')?.claudeSessionId).toBe('dsh:shared');
+});
+
+test('keeps case-alias history owned by another session and retries a locked history file', async () => {
+  for (const id of ['deleted', 'retained', 'archived', 'locked']) insertSession(id);
+  store.updateSession('deleted', { claudeSessionId: 'dsh:session-ABC' });
+  store.updateSession('retained', { claudeSessionId: 'dsh:session-abc' });
+  store.updateSession('locked', { claudeSessionId: 'dsh:session-locked' });
+  store.updateSession('archived', { claudeSessionId: 'dsh:session-Version' });
+  db.prepare(`INSERT INTO cowork_message_versions
+    (id, session_id, fork_key, ordinal, active, head_message_id, snapshot_json)
+    VALUES ('old', 'retained', 'fork', 0, 0, 'head', ?)`).run(JSON.stringify({ storedSessionId: 'dsh:session-version' }));
+  store.deleteSessions(['deleted', 'archived', 'locked']);
+  const receipts = new LocalDshSessionDeletions(db);
+  const remove = vi.fn(async (_id: string): Promise<Record<string, unknown>> => ({}));
+  remove.mockRejectedValueOnce(Object.assign(new Error('File is in use'), { code: 'EBUSY' }));
+  await receipts.cleanFiles(remove);
+  expect(remove.mock.calls).toEqual([['session-locked']]);
+  expect(receipts.has('session-ABC')).toBe(true);
+  expect(receipts.has('session-abc')).toBe(false);
+
+  const restarted = new LocalDshSessionDeletions(db);
+  await restarted.cleanFiles(remove);
+  await restarted.cleanFiles(remove);
+  expect(remove.mock.calls).toEqual([['session-locked'], ['session-locked']]);
+  expect(store.getSession('retained')?.claudeSessionId).toBe('dsh:session-abc');
 });
 
 test('agent transaction preserves deleted artifact IDs after commit', () => {

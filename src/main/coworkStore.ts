@@ -98,6 +98,7 @@ import { deriveForkToolUseId } from './libs/coworkForkToolUseIds';
 import { CoworkMessageEditStore } from './libs/coworkMessageEditStore';
 import { CoworkMessageVersionStore } from './libs/coworkMessageVersionStore';
 import { readTranscriptPageRows } from './libs/dsh/dshTranscriptPageRows';
+import { LocalDshSessionDeletions } from './libs/dsh/localDshSessionDeletions';
 import { compactMessageMetadataMedia } from './libs/mediaMetadataCompaction';
 import {
   type SessionProjection,
@@ -952,6 +953,7 @@ export interface CreateCoworkSessionOptions {
 
 export class CoworkStore {
   private db: Database.Database;
+  private readonly dshDeletions: LocalDshSessionDeletions;
   readonly remote: RemoteStore;
   readonly agentOwnership: AgentOwnerStore;
   remoteCreationOwner: () => RemoteOwner | null = () => null;
@@ -964,6 +966,7 @@ export class CoworkStore {
 
   constructor(db: Database.Database, options: { deferRemoteSynchronization?: boolean } = {}) {
     this.db = db;
+    this.dshDeletions = new LocalDshSessionDeletions(db);
     this.remote = new RemoteStore(db, {
       deferredProjection: true, deferSynchronization: true,
       canReadAnonymousSession: (id, actor) => this.canReadSession(id, actor),
@@ -1986,6 +1989,7 @@ export class CoworkStore {
   private deleteSessionRows(ids: string[]): string[] {
     if (ids.length === 0) return [];
     this.sessionProjectionNotifications.capture(ids);
+    this.dshDeletions.record(ids);
     for (const id of ids) recordRemoteSessionDeletion(this.remote, id);
     const placeholders = ids.map(() => '?').join(',');
     const affectedArtifactRows = this.getAll<{ artifact_id: string }>(

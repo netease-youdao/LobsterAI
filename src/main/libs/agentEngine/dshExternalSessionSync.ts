@@ -159,6 +159,7 @@ export interface DshExternalSessionSyncDeps {
   runtimeBridge: DshExternalSyncRuntimeBridge;
   getDefaultCwd: (agentId?: string) => string;
   getDefaultTitle: () => string;
+  cleanDeletedSessionFiles?: () => Promise<void>;
 }
 
 interface PassiveFollowState {
@@ -236,7 +237,10 @@ export class DshExternalSessionSync {
   }>();
   private disposed = false;
 
+  private readonly cleanDeletedSessionFiles?: () => Promise<void>;
+
   constructor(deps: DshExternalSessionSyncDeps) {
+    this.cleanDeletedSessionFiles = deps.cleanDeletedSessionFiles;
     this.coworkStore = deps.coworkStore;
     this.bindingStore = deps.bindingStore;
     this.runtimeBridge = deps.runtimeBridge;
@@ -462,6 +466,7 @@ export class DshExternalSessionSync {
 
   handleCoworkSessionDeleted(coworkSessionId: string): void {
     if (!coworkSessionId) return;
+    void this.cleanDeletedSessionFiles?.();
     for (const [sid, state] of this.passiveFollowers.entries()) {
       if (state.coworkSessionId === coworkSessionId) {
         this.passiveFollowers.delete(sid);
@@ -591,6 +596,7 @@ export class DshExternalSessionSync {
    */
   async reconcileAllSessions(client: DshExternalSyncClient): Promise<void> {
     if (this.disposed) return;
+    void this.cleanDeletedSessionFiles?.();
     let items: Array<Record<string, unknown>> = [];
     try {
       const response = await client.listSessions();
