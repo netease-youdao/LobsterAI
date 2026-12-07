@@ -4,7 +4,7 @@ import { resolve } from 'path';
 
 import { AgentId, AgentOwnerKind } from '../../shared/agent/constants';
 import { AuthAccessPolicy } from '../../shared/auth/constants';
-import type { ApprovalDecisionOutcome } from '../../shared/cowork/approval';
+import type { ApprovalDecisionOutcome, RemoteInteractionConfiguration } from '../../shared/cowork/approval';
 import { OwnershipSyncState, OwnershipTargetKind } from '../../shared/ownership/constants';
 import type { OwnershipTarget, OwnershipTaskSync } from '../../shared/ownership/types';
 import { RemoteAgentSettings } from '../../shared/remote/agentSettings';
@@ -113,6 +113,7 @@ function sealedInlineImportPart(part: SavedImport['parts'][number], version: Sav
 
 export interface BridgeDependencies {
   requiresExplicitEnable?: boolean;
+  recoveredStartupHistory?: boolean;
   getAuthAccessPolicy?(): AuthAccessPolicy;
   getCloudSyncDefaultPolicy?(): CloudSyncDefaultPolicy;
   defaultRemoteControlEnabled?: boolean;
@@ -134,7 +135,7 @@ export interface BridgeDependencies {
   supportsQuestions?(): boolean;
   reconcileQuestion?(entry: InboxEntry): Promise<QuestionDecisionOutcome | null>;
   supportsDualApproval?(): boolean;
-  configureDualApproval?(options: { enabled: boolean; projectionSupported: boolean }): void;
+  configureDualApproval?(options: RemoteInteractionConfiguration): void;
   reconcileApproval?(entry: InboxEntry): Promise<ApprovalDecisionOutcome | null>;
   getAgentWorkspace?(agentId: string): AgentWorkspace | Promise<AgentWorkspace>;
   getDefaultWorkspace?(): { path: string; name: string; available?: boolean } | Promise<{ path: string; name: string; available?: boolean }>;
@@ -576,6 +577,10 @@ export class RemoteBridge {
     const current = this.displaySettings?.key === this.displaySettingsKey() ? this.displaySettings.value : this.settings();
     return this.resolveRemoteControlEnabled(current);
   }
+  private useStartupPreference(defaultCloud: boolean, hasSavedSettings: boolean): boolean {
+    return !this.targetId || (!defaultCloud && !this.hasExplicitStartupConsent)
+      || (this.deps.recoveredStartupHistory === true && !hasSavedSettings && this.hasExplicitStartupConsent);
+  }
   private settings(): LocalSettings {
     const saved = remotePerformance.sync(RemotePerformanceStage.SettingsPreferenceRead, () => this.owner ? this.deps.store.get<LocalSettings>(this.settingsKey()) : null);
     const defaultCloud = this.defaultCloudSyncEnabled(this.owner);
@@ -584,7 +589,7 @@ export class RemoteBridge {
       remoteControlEnabled: defaultCloud ? this.defaultRemoteControlEnabled() : false,
       name: this.deps.metadata.hostName, workspaces: [], settingsVersion: '0', ...saved,
     };
-    if ((!this.targetId || (!defaultCloud && !this.hasExplicitStartupConsent)) && this.accountStartupPreference !== null) {
+    if (this.useStartupPreference(defaultCloud, !!saved) && this.accountStartupPreference !== null) {
       value.enabled = this.accountStartupPreference.cloudSyncEnabled;
       value.remoteControlEnabled = this.accountStartupPreference.remoteControlEnabled;
     }
@@ -638,7 +643,7 @@ export class RemoteBridge {
         remoteControlEnabled: defaultCloud ? this.defaultRemoteControlEnabled() : false,
         name: this.deps.metadata.hostName, workspaces: [], settingsVersion: '0', ...saved,
       };
-      if (current && (!this.targetId || (!defaultCloud && !this.hasExplicitStartupConsent)) && this.accountStartupPreference !== null) {
+      if (current && this.useStartupPreference(defaultCloud, !!saved) && this.accountStartupPreference !== null) {
         settings.enabled = this.accountStartupPreference.cloudSyncEnabled;
         settings.remoteControlEnabled = this.accountStartupPreference.remoteControlEnabled;
       }
@@ -968,7 +973,7 @@ export class RemoteBridge {
       this.deletionSupported = false; this.controlDeletionSupported = false; this.deletionAvailable = false; this.deps.store.setDeletionProjectionSupported(false);
       this.fileCapabilities = []; this.questionsSupported = false; this.deps.store.setQuestionProjectionSupported(false); this.replySupported = false; this.taskCreditsSupported = false; this.replyModelLabelSupported = false; this.deps.store.setReplyModelLabelSupported(false); this.replies.clear(); this.projectionVersion = 1; this.files?.configure(false);
       this.retentionSupported = false; this.receiptsSupported = false; this.capabilitiesKnown = false; this.fenceCheckedAt = 0; this.retentionVerifiedAt.clear();
-      this.deps.configureDualApproval?.({ enabled: false, projectionSupported: false });
+      this.configureRuntimeInteractions();
       this.deps.onAccountChange(previous, current); this.changed();
     });
   }
@@ -1621,7 +1626,7 @@ export class RemoteBridge {
     this.declaredDualApproval = this.deps.store.get<boolean>(dualKey) === true || dualEnabled;
     if (this.declaredDualApproval) this.deps.store.put(dualKey, true);
     this.deps.store.setApprovalProjectionSupported(this.declaredDualApproval);
-    this.deps.configureDualApproval?.({ enabled: dualEnabled, projectionSupported: this.declaredDualApproval });
+    this.configureRuntimeInteractions();
     if (!previouslyKnown || previousProjectionVersion !== this.projectionVersion || previous !== this.projectionCapabilitySignature()) {
       captureRemoteTelemetry({ remoteOwnerId: this.owner?.userId, ownerScopeId: this.owner?.scopeKey }).emit(RemoteBridgeTelemetry.Capability, {
         domain: 'control', fromState: previouslyKnown ? 'ready' : 'unknown', toState: 'ready', reason: 'STATE_CHANGED', projectionVersion: this.projectionVersion,
@@ -1638,6 +1643,10 @@ export class RemoteBridge {
     const commandChanged = this.commandCapabilitySignature !== null && this.commandCapabilitySignature !== commandSignature;
     this.commandCapabilitySignature = commandSignature;
     if (this.registration && (commandChanged || previous !== this.projectionCapabilitySignature())) this.queueControl(this.settings());
+  }
+  private configureRuntimeInteractions(): void {
+    this.deps.configureDualApproval?.({ enabled: this.dualApprovalSupported, projectionSupported: this.declaredDualApproval,
+      questionsEnabled: this.questionsSupported });
   }
   private applyProjectionCapabilities(): void {
     if (!this.capabilitiesKnown || !this.owner || !this.registration) return;
@@ -1945,6 +1954,7 @@ export class RemoteBridge {
             }
             if (this.projectionVersion < RemoteQuestion.ProjectionVersion) {
               this.questionsSupported = false; this.deps.store.setQuestionProjectionSupported(false);
+              this.configureRuntimeInteractions();
             }
             if (this.projectionVersion < REMOTE_REPLY_PROJECTION_VERSION) {
               this.replySupported = false; this.replyModelLabelSupported = false; this.deps.store.setReplyModelLabelSupported(false); this.replies.clear(); this.deps.store.setReplyProjectionSupported(false);

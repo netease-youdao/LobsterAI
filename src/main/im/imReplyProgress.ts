@@ -11,6 +11,10 @@ const UPDATE_INTERVAL_MS = 700;
 const FEISHU_CARDKIT_INTERVAL_MS = 100;
 const FEISHU_MESSAGE_PATCH_INTERVAL_MS = 1_500;
 
+export function withImReplyFooter(text: string, footer?: string): string {
+  return text && footer ? `${text}\n\n${footer}` : text;
+}
+
 /** Serialize updates to one platform reply. Model execution never waits for intermediate edits. */
 export function beginImReply(
   runtime: Pick<CoworkRuntime, 'on' | 'off'>,

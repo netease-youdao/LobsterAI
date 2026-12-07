@@ -85,6 +85,93 @@ test.each([true, false])('observer exceptions do not change the request result (
   } finally { stopOpenClawTokenProxy(); }
 });
 
+test.each([
+  { path: '/v1/lobsterai-server/chat/completions', oauth: false },
+  { path: '/v1/openai-codex/responses', oauth: true },
+])('disconnect before headers cancels only the active request on $path', async ({ path, oauth }) => {
+  const started = vi.fn();
+  const closed = vi.fn();
+  const stream = 'data: [DONE]\n\n';
+  const upstream = http.createServer((_req, res) => {
+    started();
+    if (started.mock.calls.length === 1) {
+      res.once('close', closed);
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(stream);
+  });
+  await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  const address = upstream.address();
+  if (!address || typeof address === 'string') throw new Error('Expected a TCP listener');
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  vi.mocked(net.fetch).mockImplementation((url, init) => fetch(url, init));
+  const finished = vi.fn();
+  const { port } = await startOpenClawTokenProxy({
+    getAuthTokens: () => ({ accessToken: 'access', refreshToken: 'refresh' }), refreshToken: vi.fn(),
+    getServerBaseUrl: () => baseUrl, getClientVersion: () => 'test',
+    resolveOAuthProviderUpstream: () => ({ baseUrl, headers: {} }), observeRequest: () => finished,
+  });
+  const url = `http://127.0.0.1:${port}${path}`;
+  const client = new AbortController();
+  const request = fetch(url, { method: 'POST', body: '{}', signal: client.signal }).catch(() => {});
+  try {
+    await vi.waitFor(() => expect(started).toHaveBeenCalledOnce());
+    client.abort();
+    await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce());
+    if (!oauth) {
+      await vi.waitFor(() => expect(finished).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ outcome: 'downstream_closed' }),
+      ));
+    }
+    const retry = await fetch(url, { method: 'POST', body: '{}' });
+    expect(retry.status).toBe(200);
+    expect(await retry.text()).toBe(stream);
+    expect(started).toHaveBeenCalledTimes(2);
+  } finally {
+    client.abort();
+    upstream.close();
+    upstream.closeAllConnections();
+    stopOpenClawTokenProxy();
+    await request;
+    vi.mocked(net.fetch).mockReset();
+  }
+});
+
+test('disconnect during token refresh skips the authenticated replay', async () => {
+  const refresh = Promise.withResolvers<void>();
+  const refreshToken = vi.fn(async () => {
+    await refresh.promise;
+    return { outcome: AuthRefreshOutcome.Success, accessToken: 'renewed' };
+  });
+  const upstream = vi.mocked(net.fetch).mockReset();
+  upstream.mockResolvedValueOnce(new Response('expired', { status: 401 }));
+  const finished = vi.fn();
+  const { port } = await startOpenClawTokenProxy({
+    getAuthTokens: () => ({ accessToken: 'access', refreshToken: 'refresh' }), refreshToken,
+    getServerBaseUrl: () => 'https://server.example', getClientVersion: () => 'test', observeRequest: () => finished,
+  });
+  const client = new AbortController();
+  const request = fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    method: 'POST', body: '{}', signal: client.signal,
+  }).catch(() => {});
+  try {
+    await vi.waitFor(() => expect(refreshToken).toHaveBeenCalledOnce());
+    client.abort();
+    await vi.waitFor(() => expect(upstream.mock.calls[0][1]?.signal?.aborted).toBe(true));
+    refresh.resolve();
+    await vi.waitFor(() => expect(finished).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ outcome: 'downstream_closed' }),
+    ));
+    expect(upstream).toHaveBeenCalledOnce();
+  } finally {
+    refresh.resolve();
+    client.abort();
+    stopOpenClawTokenProxy();
+    await request;
+  }
+});
+
 test('401 refresh remains one observed logical request with the same generated trace', async () => {
   vi.mocked(net.fetch).mockReset();
   vi.mocked(net.fetch)

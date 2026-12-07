@@ -9,6 +9,7 @@ export const RemoteIpc = {
 } as const;
 export const RemoteSettingsError = {
   AccountChanged: 'remoteAccountChanged',
+  AccountNotReady: 'remoteAccountNotReady',
   CloudSyncRequired: 'remoteCloudSyncRequired',
 } as const;
 export const REMOTE_DEVICE_RETIRED_CODE = 47023;
@@ -22,7 +23,7 @@ export const RemoteRunStatus = {
 } as const;
 export type RemoteRunStatusValue = typeof RemoteRunStatus[keyof typeof RemoteRunStatus];
 export const RemoteSecurityJournalFile = { Current: 'security-journal.json', Previous: 'security-journal.previous.json' } as const;
-export const RemoteHistoryRestore = { ReadOnly: 'restored_readonly', NamespaceKey: 'restoredHistoryNamespace' } as const;
+export const RemoteHistoryRestore = { ReadOnly: 'restored_readonly', NamespaceKey: 'restoredHistoryNamespace', NewTasksOnly: 'remoteRecoveryNewTasksOnly', StartupHistoryRecovered: 'remoteStartupHistoryRecovered', PendingDetach: 'remoteIdentityDetachPending' } as const;
 export const CloudSyncDefaultPolicy = {
   FreshDefaultOn: 'fresh_default_on',
   LegacyDefaultOff: 'legacy_default_off',
@@ -100,6 +101,8 @@ export interface RemoteSyncHealth {
 }
 export const RemoteSyncConflict = { RunMapping: 'Changing the current run must advance controlVersion' } as const;
 export interface RemoteSettingsState {
+  recoveryNewTasksOnly?: boolean;
+  accountTransitionPending?: boolean;
   syncHealth?: RemoteSyncHealth;
   localDisableUnsaved?: boolean;
   deviceConnectionManagementSupported?: boolean; deviceConnectionManagementEnabled?: boolean; deviceConnectionManagementClusterReady?: boolean;

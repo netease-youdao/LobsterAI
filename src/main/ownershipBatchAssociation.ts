@@ -25,7 +25,7 @@ import type {
   OwnershipBatchResult,
   OwnershipResources,
 } from '../shared/ownership/types';
-import type { RemoteOwner } from '../shared/remote/constants';
+import { RemoteHistoryRestore, type RemoteOwner } from '../shared/remote/constants';
 import type { AgentOwnerStore } from './agentOwnership';
 import { type OwnershipActor } from './ownershipAssociation';
 import {
@@ -104,6 +104,7 @@ interface BatchUnit {
 }
 
 interface BatchPlan {
+  identityNamespace: string | null;
   preview: OwnershipBatchPreview;
   owner: RemoteOwner;
   units: BatchUnit[];
@@ -574,6 +575,7 @@ export class OwnershipBatchAssociationService {
         this.plans.delete(this.plans.keys().next().value!);
       }
       this.plans.set(planId, {
+        identityNamespace: this.remote.get<string>(RemoteHistoryRestore.NamespaceKey),
         preview,
         owner: { ...owner },
         units,
@@ -724,7 +726,7 @@ export class OwnershipBatchAssociationService {
     const plan = this.plans.get(input.planId);
     if (!plan || plan.preview.expiresAt <= this.now()) fail(OwnershipErrorCode.PlanExpired);
     if (!sameOwner(plan.owner, owner)) fail(OwnershipErrorCode.AccountChanged);
-    if (plan.preview.planVersion !== input.planVersion) fail(OwnershipErrorCode.PlanChanged);
+    if (plan.identityNamespace !== this.remote.get(RemoteHistoryRestore.NamespaceKey) || plan.preview.planVersion !== input.planVersion) fail(OwnershipErrorCode.PlanChanged);
 
     const batchOperationId = randomUUID();
     const startedAt = this.now();
@@ -781,7 +783,8 @@ export class OwnershipBatchAssociationService {
 
     const isStillCurrent = (): boolean => {
       const currentActor = this.deps.actor();
-      return currentActor.generation === input.accountGeneration && sameOwner(currentActor.owner, owner);
+      return currentActor.generation === input.accountGeneration && sameOwner(currentActor.owner, owner)
+        && plan.identityNamespace === this.remote.get(RemoteHistoryRestore.NamespaceKey);
     };
 
     const chunks = this.chunkUnits(plan.units);

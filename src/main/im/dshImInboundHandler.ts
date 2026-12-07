@@ -16,25 +16,28 @@ import { buildFeishuTopicConversationId, formatFeishuReplyRoute, parseFeishuRepl
 import { IM_REPLY_FEEDBACK_PLATFORMS, type ImReplyFeedbackRequest, type ImReplyFeedbackState } from '../../shared/im/replyFeedback';
 import { buildWeixinSessionLabel } from '../../shared/im/sessionNaming';
 import { parseTelegramGroupTopic } from '../../shared/im/telegramTopicRoute';
+import { isClaimedOwnershipSource } from '../../shared/ownership/constants';
 import { ImPeerKind } from '../../shared/platform';
+import type { RemoteOwner } from '../../shared/remote/constants';
 import type { CoworkMessage, CoworkSession, CreateCoworkSessionOptions } from '../coworkStore';
 import { t } from '../i18n';
 import type { CoworkLocalMediaAttachment, CoworkRuntime } from '../libs/agentEngine/types';
 import { isGoalCommandPrompt } from '../libs/dsh/dshGoalPrompt';
 import { buildChannelDisplayName } from '../libs/openclawChannelSessionSync';
 import { type AutomationOwnershipPort, automationSessionOptions, canUseAutomationSource, imAutomationSourceId, prepareAutomationTurn } from '../remote/automationOwnership';
+import { sameOwner } from '../remote/canonical';
 import type { AutomationSessionFilter } from '../remote/remotePublicationOrigins';
 import { isRetainedImPlatform } from './dshChannelsBridge';
 import type { FeishuGroupSessionRoute } from './feishuGroupSessionMapping';
 import { ImApprovalRelay } from './imApprovalRelay';
 import { stripThinkingBlocks } from './imReplyGuard';
-import { beginImReply } from './imReplyProgress';
+import { beginImReply, withImReplyFooter } from './imReplyProgress';
 import { saveInboundFile } from './inboundFile';
 import type { DirectSessionRoute } from './legacyDirectSessionMapping';
 import { canDeliverImFiles, hasImFileReference, imDeliveryInstruction, ImFileDeliveryError, recoverImFileReply, recoverImImageReply } from './outboundFile';
 import { popoScheduleGroupRoute, popoScheduleInstruction } from './popoScheduledDelivery';
 import { findLegacyPopoMapping } from './popoSessionMapping';
-import type { IMSessionMapping, IMSettings, Platform } from './types';
+import type { FeishuOpenClawConfig, IMSessionMapping, IMSettings, Platform } from './types';
 import { parseWeixinFileKeys } from './weixinFileReferences';
 
 export const DshImAttachmentKind = {
@@ -120,6 +123,7 @@ export interface DshImInboundIMStorePort {
     to: string;
     accountId?: string;
   }): void;
+  getFeishuInstanceConfig(instanceId: string): Pick<FeishuOpenClawConfig, 'streaming' | 'footer'> | null;
   getPopoInstances?(): Array<{ instanceId: string }>;
   getIMSettings?(): Pick<IMSettings, 'platformAgentBindings'>;
   getSessionMapping(
@@ -160,6 +164,7 @@ export interface DshImInboundHandlerDeps {
     text: string;
     replyContext?: Record<string, unknown>;
     workspaceRoot?: string;
+    replyFooter?: string;
     finishText?: (text: string) => Promise<boolean>;
   }) => Promise<unknown>;
   replyFeedback?: (request: ImReplyFeedbackRequest) => Promise<ImReplyFeedbackState>;
@@ -188,17 +193,23 @@ const DEFAULT_MEDIA_COALESCE_MS = 1_200;
 const DEFAULT_MAX_COALESCE_WAIT_MS = 4_000;
 const MAX_SEEN_MESSAGE_IDS = 512;
 
+type QueuedImEvent = DshImInboundEvent & { desktopOwner: RemoteOwner | null };
+
+function sameDesktopAccount(left: RemoteOwner | null, right: RemoteOwner | null): boolean {
+  return left === null ? right === null : sameOwner(left, right);
+}
+
 interface ActiveImRun {
   sessionId: string | null;
   interrupted: boolean;
   discardOnStop?: boolean;
   dispatchedToRuntime: boolean;
-  events: DshImInboundEvent[];
+  events: QueuedImEvent[];
   latestReplyContext?: Record<string, unknown>;
 }
 
 interface ConversationQueueState {
-  pendingEvents: DshImInboundEvent[];
+  pendingEvents: QueuedImEvent[];
   debounceTimer: ReturnType<typeof setTimeout> | null;
   firstPendingAt: number | null;
   activeRun: ActiveImRun | null;
@@ -434,7 +445,9 @@ export class DshImInboundHandler {
     return undefined;
   }
 
-  enqueue(event: DshImInboundEvent): Promise<void> {
+  enqueue(inbound: DshImInboundEvent): Promise<void> {
+    const desktopOwner = this.deps.coworkStore.remoteCreationOwner?.() ?? null;
+    const event: QueuedImEvent = { ...inbound, desktopOwner };
     const platform = event.platform.trim().toLowerCase();
     const instanceId = inboundBot(event);
     const agentId = event.agentId?.trim() || 'main';
@@ -472,7 +485,7 @@ export class DshImInboundHandler {
         return Promise.resolve();
       }
       if (command === WeixinCommand.Help || command === WeixinCommand.Stop) {
-        const reply = command === WeixinCommand.Help ? t('imWeixinCommandHelp') : this.stopWeixinTurn(queueKey);
+        const reply = command === WeixinCommand.Help ? t('imWeixinCommandHelp') : this.stopWeixinTurn(queueKey, desktopOwner);
         return this.sendReplySafe(platform, instanceId, event.chatId, reply, event.replyContext).then(() => {});
       }
       return this.enqueueConversationEvent(queueKey, event, { interruptActiveRun: true });
@@ -481,7 +494,8 @@ export class DshImInboundHandler {
     // If an approval request is currently awaiting confirmation for this IM
     // conversation, intercept the reply instead of interrupting the active turn.
     const activeRun = this.conversations.get(queueKey)?.activeRun;
-    if (activeRun && inboundBot(activeRun.events[0]) === instanceId && this.approvalRelay?.hasPendingApproval(queueKey)) {
+    if (activeRun && sameDesktopAccount(desktopOwner, activeRun.events[0].desktopOwner)
+      && inboundBot(activeRun.events[0]) === instanceId && this.approvalRelay?.hasPendingApproval(queueKey)) {
       return this.approvalRelay.tryHandleInboundReply(queueKey, {
         text: event.text,
         senderId: event.senderId,
@@ -503,14 +517,14 @@ export class DshImInboundHandler {
     return this.enqueueConversationEvent(queueKey, event, { interruptActiveRun: true });
   }
 
-  private stopWeixinTurn(queueKey: string): string {
+  private stopWeixinTurn(queueKey: string, desktopOwner: RemoteOwner | null): string {
     const state = this.conversations.get(queueKey);
     if (!state) return t('imWeixinNothingToStop');
     const active = state.activeRun;
-    const pendingCommands = state.pendingEvents.filter(isWeixinNewSession);
+    const pendingCommands = state.pendingEvents.filter(event => isWeixinNewSession(event) || !sameDesktopAccount(desktopOwner, event.desktopOwner));
     const cancelledPending = pendingCommands.length < state.pendingEvents.length;
     state.pendingEvents = pendingCommands;
-    if (!active || isWeixinNewSession(active.events[0])) {
+    if (!active || !sameDesktopAccount(desktopOwner, active.events[0].desktopOwner) || isWeixinNewSession(active.events[0])) {
       if (!active && state.debounceTimer) {
         clearTimeout(state.debounceTimer);
         state.debounceTimer = null;
@@ -531,7 +545,7 @@ export class DshImInboundHandler {
 
   private enqueueConversationEvent(
     queueKey: string,
-    event: DshImInboundEvent,
+    event: QueuedImEvent,
     options: { interruptActiveRun: boolean },
   ): Promise<void> {
     let state = this.conversations.get(queueKey);
@@ -556,7 +570,7 @@ export class DshImInboundHandler {
     }
 
     const activeRun = state.activeRun;
-    if (activeRun) {
+    if (activeRun && sameDesktopAccount(event.desktopOwner, activeRun.events[0].desktopOwner)) {
       // Interrupt the in-flight turn immediately so rapid multi-image bursts or
       // follow-up corrections don't wait for the stale reply to finish.
       const canInterrupt = event.chatType !== ImPeerKind.Group
@@ -570,7 +584,7 @@ export class DshImInboundHandler {
           this.deps.runtime.stopSession?.(state.activeRun.sessionId);
         }
       }
-    } else {
+    } else if (!activeRun) {
       this.scheduleDrain(queueKey, state);
     }
 
@@ -634,7 +648,7 @@ export class DshImInboundHandler {
     // Each turn has one requester, addressed bot and reply context.
     const first = state.pendingEvents[0];
     const nextTurn = state.pendingEvents.findIndex((event, index) => index > 0 && (
-      isWeixinNewSession(first) || isWeixinNewSession(event)
+      !sameDesktopAccount(first.desktopOwner, event.desktopOwner) || isWeixinNewSession(first) || isWeixinNewSession(event)
       || (first.chatType === ImPeerKind.Group && !sameGroupTurn(first, event))
     ));
     const batch = state.pendingEvents.splice(0, nextTurn < 0 ? state.pendingEvents.length : nextTurn);
@@ -679,15 +693,18 @@ export class DshImInboundHandler {
     replyContext?: Record<string, unknown>,
     workspaceRoot?: string,
     finishText?: (text: string) => Promise<boolean>,
+    canAccess?: () => boolean,
+    replyFooter?: string,
   ): Promise<boolean> {
     try {
-      if (!canUseAutomationSource(this.deps.coworkStore, imAutomationSourceId(platform, instanceId))) return false;
+      if (canAccess?.() === false || !canUseAutomationSource(this.deps.coworkStore, imAutomationSourceId(platform, instanceId))) return false;
       await this.deps.sendReply({
         platform,
         instanceId,
         chatId,
         text,
         replyContext,
+        ...(replyFooter ? { replyFooter } : {}),
         ...(workspaceRoot ? { workspaceRoot } : {}),
         ...(finishText ? { finishText } : {}),
       });
@@ -696,7 +713,7 @@ export class DshImInboundHandler {
       console.error(`[DshImInbound] Failed to send reply to ${platform}:${instanceId}:`, sendErr);
       if (sendErr instanceof ImFileDeliveryError) {
         const errorText = t('imFileSendFailed', { name: sendErr.fileName });
-        if (!await finishText?.(errorText)) await this.sendReplySafe(platform, instanceId, chatId, errorText, replyContext);
+        if (!await finishText?.(errorText)) await this.sendReplySafe(platform, instanceId, chatId, errorText, replyContext, undefined, undefined, canAccess);
       } else {
         await finishText?.('');
       }
@@ -704,7 +721,7 @@ export class DshImInboundHandler {
     }
   }
 
-  private async processBatch(batch: DshImInboundEvent[], run: ActiveImRun, queueKey: string): Promise<void> {
+  private async processBatch(batch: QueuedImEvent[], run: ActiveImRun, queueKey: string): Promise<void> {
     if (batch.length === 0) return;
     const latestEvent = batch[batch.length - 1];
     const platform = latestEvent.platform.trim().toLowerCase();
@@ -714,7 +731,10 @@ export class DshImInboundHandler {
     const agentId = latestEvent.agentId?.trim() || 'main';
     const sourceId = imAutomationSourceId(platform, instanceId);
     const store = this.deps.coworkStore;
-    if (!canUseAutomationSource(store, sourceId) || store.agentOwnership?.canView(agentId, store.remote?.sourceOwner(sourceId) ?? null) === false) return;
+    const currentOwner = latestEvent.desktopOwner;
+    const isCurrentAccount = () => sameDesktopAccount(currentOwner, store.remoteCreationOwner?.() ?? null);
+    if (!isCurrentAccount()) return;
+    if (!canUseAutomationSource(store, sourceId)) return;
     const chatId = latestEvent.chatId.trim();
     if (!chatId) return;
 
@@ -723,6 +743,99 @@ export class DshImInboundHandler {
     const senderName = [...batch].reverse().find((ev) => ev.senderName)?.senderName;
     const eventCwd = [...batch].reverse().find((ev) => ev.cwd)?.cwd;
 
+    const mappingPlatform = buildMappingPlatform(platform, instanceId);
+
+    const topic = readFeishuThread(latestEvent);
+    const groupId = groupConversationId(latestEvent);
+    const telegramTopic = groupId && platform === RetainedImPlatform.Telegram ? parseTelegramGroupTopic(chatId) : null;
+    const titlePeer = telegramTopic ? `${ImPeerKind.Group}:${telegramTopic.chatId}` : groupId;
+    const titleThreadId = telegramTopic?.threadId ?? topic?.threadId;
+    const prefix = getPlatformTitlePrefix(platform);
+    const groupTitleBase = titlePeer ? `[${prefix}] ${buildChannelDisplayName(titlePeer)}` : null;
+    const groupTitle = groupTitleBase && titleThreadId ? `${groupTitleBase} · ${titleThreadId}` : groupTitleBase;
+    const openId = !groupId && platform === RetainedImPlatform.Feishu && latestEvent.senderId?.startsWith('ou_')
+      ? latestEvent.senderId : undefined;
+    const fallbackPeerId = platform === RetainedImPlatform.WeCom || platform === RetainedImPlatform.DingTalk
+      ? chatId : undefined;
+    const directPeerId = !groupId && platform !== RetainedImPlatform.Weixin
+      ? latestEvent.senderId?.trim() || fallbackPeerId : undefined;
+    const directTitle = directPeerId ? `[${prefix}] ${directPeerId}` : undefined;
+    const previousPeerLabel = (senderName || chatId).slice(0, 32);
+    const label = platform === RetainedImPlatform.Weixin
+      ? buildWeixinSessionLabel({
+          chatId,
+          senderId: latestEvent.senderId,
+          senderName,
+          ownerUserId: this.deps.getWeixinOwnerUserId?.(instanceId),
+          ownerLabel: t('imWeixinOwnerSessionTitle'),
+          contactLabelPrefix: t('imWeixinContactSessionPrefix'),
+        })
+      : previousPeerLabel;
+    let imSessionTitle = groupTitle ?? directTitle ?? `[${prefix}] ${label}`;
+    const ordinaryGroup = sharedGroupId(latestEvent, groupId, !!topic);
+    // Weixin's single-account routes use the native user ID. Multi-bot routes
+    // use the peer kind so a new DM can never be adopted as an untyped group.
+    const directId = !groupId && platform !== RetainedImPlatform.Weixin ? `${ImPeerKind.Direct}:${chatId}` : null;
+    const conversationId = topic ? buildFeishuTopicConversationId(chatId, topic.threadId) : ordinaryGroup ?? directId ?? chatId;
+    const topicAlias = topic?.rootMessageId && topic.rootMessageId !== topic.threadId
+      ? buildFeishuTopicConversationId(chatId, topic.rootMessageId)
+      : null;
+    const remote = store.remote;
+    const resolveRoute = () => {
+      if (!isCurrentAccount() || !canUseAutomationSource(store, sourceId)) return null;
+      const legacyFeishuGroup = groupId && platform === RetainedImPlatform.Feishu ? this.deps.imStore.findLegacyFeishuGroupSessionMapping({
+        instanceId, agentId, chatId, conversationIds: topicAlias ? [conversationId, topicAlias] : [topic ? conversationId : groupId],
+      }) : null;
+
+      // Prefer the verified original even if an earlier DSH build already split
+      // the conversation. Its separate transcript remains available on desktop.
+      const legacyDirect = (latestEvent.chatType ?? ImPeerKind.Direct) === ImPeerKind.Direct
+        ? this.deps.imStore.findLegacyDirectSessionMapping({
+            platform, instanceId, agentId, chatId, senderId: latestEvent.senderId,
+          })
+        : null;
+      const legacyPopo = platform === RetainedImPlatform.Popo
+        ? findLegacyPopoMapping(this.deps.imStore, instanceId, latestEvent.chatType ?? ImPeerKind.Direct, chatId, agentId)
+        : null;
+      const sharedGroup = ordinaryGroup && groupTitle
+        ? this.deps.imStore.findSharedGroupMapping(platform, ordinaryGroup, chatId, agentId, groupTitle, mappingPlatform,
+            store.remote?.publicationOrigins.automationSessionFilter(sourceId, store.remote.sourceOwner(sourceId)))
+        : null;
+      const existingMapping = sharedGroup ?? legacyFeishuGroup ?? legacyDirect ?? (groupId ? legacyPopo : null)
+        ?? this.deps.imStore.getSessionMapping(conversationId, mappingPlatform, agentId)
+        ?? (ordinaryGroup || directId ? this.deps.imStore.getSessionMapping(chatId, mappingPlatform, agentId) : null)
+        ?? (topicAlias ? this.deps.imStore.getSessionMapping(topicAlias, mappingPlatform, agentId) : null)
+        ?? legacyPopo;
+      const storedChatId = existingMapping?.imConversationId ?? conversationId;
+      const storedPlatform = existingMapping?.platform ?? mappingPlatform;
+      const sourceOwner = remote?.sourceOwner(sourceId) ?? null;
+      const mappedId = existingMapping?.coworkSessionId;
+      // Shared-group discovery may return another bot's mapping. A historical claim
+      // authorizes only the original bot route (including verified legacy aliases).
+      const originalRoute = existingMapping && (storedPlatform === mappingPlatform
+        || existingMapping === legacyDirect || existingMapping === legacyFeishuGroup || existingMapping === legacyPopo);
+      const claimedRoute = remote && mappedId && originalRoute && !sourceOwner
+        && isClaimedOwnershipSource(remote.ownershipRecord(mappedId)?.source);
+      const canResumeClaim = claimedRoute ? () => {
+        const mapping = this.deps.imStore.getSessionMapping(storedChatId, storedPlatform, existingMapping.agentId);
+        return mapping?.coworkSessionId === mappedId && sameOwner(currentOwner, remote.owner(mappedId))
+          && sameOwner(currentOwner, store.remoteCreationOwner?.() ?? null) && !remote.sourceOwner(sourceId)
+          && canUseAutomationSource(store, sourceId) && store.agentOwnership?.canView(agentId, currentOwner) !== false;
+      } : undefined;
+      if (canResumeClaim && !canResumeClaim()) return null;
+      const actor = canResumeClaim ? currentOwner : sourceOwner;
+      if (store.agentOwnership?.canView(agentId, actor) === false) return null;
+      if (mappedId) remote?.assertActor(mappedId, actor);
+      return { existingMapping, storedChatId, storedPlatform, legacyDirect, sourceOwner, canResumeClaim };
+    };
+
+    // Voice transcription and file writes may yield while another bot creates a
+    // shared route or the desktop switches accounts. Resolve again before reuse.
+    const hasAttachments = batch.some(event => event.attachments?.length);
+    const initialRoute = hasAttachments ? resolveRoute() : undefined;
+    if (initialRoute === null) return;
+    const canProcessAttachments = () => isCurrentAccount() && canUseAutomationSource(store, sourceId)
+      && initialRoute?.canResumeClaim?.() !== false;
     const textParts: string[] = [];
     const imageAttachments: CoworkImageAttachmentPayload[] = [];
     const files: CoworkLocalMediaAttachment[] = [];
@@ -773,6 +886,7 @@ export class DshImInboundHandler {
             );
             lastVoiceErrorKind = 'transcribe';
           }
+          if (!canProcessAttachments()) return;
         }
       }
 
@@ -786,6 +900,7 @@ export class DshImInboundHandler {
           if (att.dataBase64 !== undefined) {
             try {
               const localPath = await saveInboundFile(resolvedCwd, att.name, att.dataBase64);
+              if (!canProcessAttachments()) return;
               files.push({
                 localPath, mimeType: att.mimeType, name: att.name,
                 ...(platform === RetainedImPlatform.Weixin && att.weixinFileKeys ? { weixinFileKeys: att.weixinFileKeys } : {}),
@@ -793,6 +908,7 @@ export class DshImInboundHandler {
               continue;
             } catch (error) {
               console.warn('[DshImInbound] Unable to persist inbound file', error);
+              if (!canProcessAttachments()) return;
             }
           }
           fileErrors.push(att.name);
@@ -808,10 +924,12 @@ export class DshImInboundHandler {
       }
     }
 
-    if (run.interrupted || !canUseAutomationSource(store, sourceId)) return;
+    if (run.interrupted) return;
+    if (hasAttachments && !canProcessAttachments()) return;
 
     if (fileErrors.length) {
       await this.sendReplySafe(platform, instanceId, chatId, t('imFileDownloadFailed', { names: fileErrors.join(', ') }), latestReplyContext);
+      if (!canProcessAttachments()) return;
     }
     if (!textParts.length && !files.length && imageAttachments.length === 0) {
       if (lastVoiceErrorKind === 'download') {
@@ -834,69 +952,9 @@ export class DshImInboundHandler {
       return;
     }
 
-    const mappingPlatform = buildMappingPlatform(platform, instanceId);
-
-    const topic = readFeishuThread(latestEvent);
-    const groupId = groupConversationId(latestEvent);
-    const telegramTopic = groupId && platform === RetainedImPlatform.Telegram ? parseTelegramGroupTopic(chatId) : null;
-    const titlePeer = telegramTopic ? `${ImPeerKind.Group}:${telegramTopic.chatId}` : groupId;
-    const titleThreadId = telegramTopic?.threadId ?? topic?.threadId;
-    const prefix = getPlatformTitlePrefix(platform);
-    const groupTitleBase = titlePeer ? `[${prefix}] ${buildChannelDisplayName(titlePeer)}` : null;
-    const groupTitle = groupTitleBase && titleThreadId ? `${groupTitleBase} · ${titleThreadId}` : groupTitleBase;
-    const openId = !groupId && platform === RetainedImPlatform.Feishu && latestEvent.senderId?.startsWith('ou_')
-      ? latestEvent.senderId : undefined;
-    const fallbackPeerId = platform === RetainedImPlatform.WeCom || platform === RetainedImPlatform.DingTalk
-      ? chatId : undefined;
-    const directPeerId = !groupId && platform !== RetainedImPlatform.Weixin
-      ? latestEvent.senderId?.trim() || fallbackPeerId : undefined;
-    const directTitle = directPeerId ? `[${prefix}] ${directPeerId}` : undefined;
-    const previousPeerLabel = (senderName || chatId).slice(0, 32);
-    const label = platform === RetainedImPlatform.Weixin
-      ? buildWeixinSessionLabel({
-          chatId,
-          senderId: latestEvent.senderId,
-          senderName,
-          ownerUserId: this.deps.getWeixinOwnerUserId?.(instanceId),
-          ownerLabel: t('imWeixinOwnerSessionTitle'),
-          contactLabelPrefix: t('imWeixinContactSessionPrefix'),
-        })
-      : previousPeerLabel;
-    let imSessionTitle = groupTitle ?? directTitle ?? `[${prefix}] ${label}`;
-    const ordinaryGroup = sharedGroupId(latestEvent, groupId, !!topic);
-    // Weixin's single-account routes use the native user ID. Multi-bot routes
-    // use the peer kind so a new DM can never be adopted as an untyped group.
-    const directId = !groupId && platform !== RetainedImPlatform.Weixin ? `${ImPeerKind.Direct}:${chatId}` : null;
-    const conversationId = topic ? buildFeishuTopicConversationId(chatId, topic.threadId) : ordinaryGroup ?? directId ?? chatId;
-    const topicAlias = topic?.rootMessageId && topic.rootMessageId !== topic.threadId
-      ? buildFeishuTopicConversationId(chatId, topic.rootMessageId)
-      : null;
-    const legacyFeishuGroup = groupId && platform === RetainedImPlatform.Feishu ? this.deps.imStore.findLegacyFeishuGroupSessionMapping({
-      instanceId, agentId, chatId, conversationIds: topicAlias ? [conversationId, topicAlias] : [topic ? conversationId : groupId],
-    }) : null;
-
-    // Prefer the verified original even if an earlier DSH build already split
-    // the conversation. Its separate transcript remains available on desktop.
-    const legacyDirect = (latestEvent.chatType ?? ImPeerKind.Direct) === ImPeerKind.Direct
-      ? this.deps.imStore.findLegacyDirectSessionMapping({
-          platform, instanceId, agentId, chatId, senderId: latestEvent.senderId,
-        })
-      : null;
-    const legacyPopo = platform === RetainedImPlatform.Popo
-      ? findLegacyPopoMapping(this.deps.imStore, instanceId, latestEvent.chatType ?? ImPeerKind.Direct, chatId, agentId)
-      : null;
-    const sharedGroup = ordinaryGroup && groupTitle
-      ? this.deps.imStore.findSharedGroupMapping(platform, ordinaryGroup, chatId, agentId, groupTitle, mappingPlatform,
-          store.remote?.publicationOrigins.automationSessionFilter(sourceId, store.remote.sourceOwner(sourceId)))
-      : null;
-    const existingMapping = sharedGroup ?? legacyFeishuGroup ?? legacyDirect ?? (groupId ? legacyPopo : null)
-      ?? this.deps.imStore.getSessionMapping(conversationId, mappingPlatform, agentId)
-      ?? (ordinaryGroup || directId ? this.deps.imStore.getSessionMapping(chatId, mappingPlatform, agentId) : null)
-      ?? (topicAlias ? this.deps.imStore.getSessionMapping(topicAlias, mappingPlatform, agentId) : null)
-      ?? legacyPopo;
-    const storedChatId = existingMapping?.imConversationId ?? conversationId;
-    const storedPlatform = existingMapping?.platform ?? mappingPlatform;
-    if (existingMapping) store.remote?.assertActor(existingMapping.coworkSessionId, store.remote.sourceOwner(sourceId));
+    const route = resolveRoute();
+    if (!route) return;
+    const { existingMapping, storedChatId, storedPlatform, legacyDirect, sourceOwner, canResumeClaim } = route;
     const differentQQGroup = existingMapping && groupId && platform === RetainedImPlatform.QQ
       && !this.deps.imStore.canReuseQQGroupSession(mappingPlatform, groupId, existingMapping.coworkSessionId);
     const newSessionRequested = isWeixinNewSession(latestEvent);
@@ -906,6 +964,7 @@ export class DshImInboundHandler {
     const isExistingSession = Boolean(session);
 
     if (!session) {
+      if (canResumeClaim && store.agentOwnership?.canView(agentId, sourceOwner) === false) return;
       const ownershipArgs: [string?, CreateCoworkSessionOptions?] = store.remote ? [undefined, automationSessionOptions(store, sourceId)] : [];
       session = this.deps.coworkStore.createSession(
         imSessionTitle,
@@ -1033,7 +1092,12 @@ export class DshImInboundHandler {
     );
 
     if (!canUseAutomationSource(store, sourceId)) return;
-    const turnOptions = prepareAutomationTurn(store, sessionId, sourceId);
+    const checkClaim = canResumeClaim && isExistingSession ? () => {
+      if (!canResumeClaim()) throw new Error('IM session ownership changed');
+      remote.assertNoDeletionEffect(sessionId);
+    } : undefined;
+    checkClaim?.();
+    const turnOptions = checkClaim ? { checkAccount: checkClaim } : prepareAutomationTurn(store, sessionId, sourceId);
     run.dispatchedToRuntime = true;
     this.approvalRelay?.registerActiveRoute({
       sessionId,
@@ -1042,17 +1106,21 @@ export class DshImInboundHandler {
       instanceId,
       chatId,
       chatType: latestEvent.chatType ?? 'direct',
+      canAccess: canResumeClaim,
       requesterSenderId: latestEvent.senderId,
       replyContext: run.latestReplyContext,
     });
-    const progress = IM_REPLY_FEEDBACK_PLATFORMS.has(platform) && this.deps.replyFeedback && latestReplyContext
-      ? beginImReply(this.deps.runtime, sessionId, { platform, instanceId, chatId, replyContext: latestReplyContext }, this.deps.replyFeedback)
+    const turnStartedAt = performance.now();
+    const feedback = this.deps.replyFeedback;
+    const progress = IM_REPLY_FEEDBACK_PLATFORMS.has(platform) && feedback && latestReplyContext
+      ? beginImReply(this.deps.runtime, sessionId, { platform, instanceId, chatId, replyContext: latestReplyContext }, async request =>
+        canResumeClaim?.() === false ? {} : feedback(request))
       : undefined;
     let outcome: { kind: 'complete' } | { kind: 'stopped' } | { kind: 'error'; error: string };
     const deliveryInstruction = imDeliveryInstruction(platform);
     try {
       outcome = await this.runTurnAndAwaitOutcome(sessionId, modelPrompt, {
-        turnOptions, isExistingSession,
+        turnOptions, isExistingSession, platform,
         imDeliveryInstruction: platform === RetainedImPlatform.Popo
           ? [deliveryInstruction, popoScheduleInstruction(latestEvent)].filter(Boolean).join('\n') : deliveryInstruction,
         imSessionTitle,
@@ -1070,7 +1138,7 @@ export class DshImInboundHandler {
       this.approvalRelay?.unregisterActiveRoute(sessionId);
     }
 
-    if (!canUseAutomationSource(store, sourceId)) return;
+    if (canResumeClaim?.() === false || !canUseAutomationSource(store, sourceId)) return;
     this.deps.notifySessionsChanged?.(sessionId);
 
     const effectiveReplyContext = run.latestReplyContext ?? latestReplyContext;
@@ -1092,7 +1160,7 @@ export class DshImInboundHandler {
       const slashIdx = modelOverride.indexOf('/');
       const provider = slashIdx > 0 ? modelOverride.slice(0, slashIdx) : undefined;
       const errorReply = formatImTurnErrorReply(outcome.error, provider);
-      if (!await progress?.finish(errorReply)) await this.sendReplySafe(platform, instanceId, chatId, errorReply, effectiveReplyContext);
+      if (!await progress?.finish(errorReply)) await this.sendReplySafe(platform, instanceId, chatId, errorReply, effectiveReplyContext, undefined, undefined, canResumeClaim);
       return;
     }
 
@@ -1102,7 +1170,7 @@ export class DshImInboundHandler {
     if (!assistantReply && platform === RetainedImPlatform.Weixin && isGoalCommandPrompt(modelPrompt)) {
       const goal = updatedSession?.goal;
       const text = goal ? t('imWeixinGoalStatus', { objective: goal.objective, status: goal.status }) : t('imWeixinNoGoal');
-      await this.sendReplySafe(platform, instanceId, chatId, text, effectiveReplyContext);
+      await this.sendReplySafe(platform, instanceId, chatId, text, effectiveReplyContext, undefined, undefined, canResumeClaim);
       return;
     }
     const workspace = session.cwd || resolvedCwd;
@@ -1113,8 +1181,14 @@ export class DshImInboundHandler {
         replyText = recoverImImageReply(latestEvent.text, assistantReply, workspace);
       }
     }
+    if (canResumeClaim?.() === false) return;
     const fileWorkspace = canDeliverImFiles(platform) && hasImFileReference(replyText) ? workspace : undefined;
-    if (!fileWorkspace && await progress?.finish(replyText)) return;
+    const feishu = platform === RetainedImPlatform.Feishu ? this.deps.imStore.getFeishuInstanceConfig(instanceId) : null;
+    const replyFooter = feishu?.streaming ? [
+      feishu.footer?.status && t('imReplyCompleted'),
+      feishu.footer?.elapsed && t('imReplyElapsed', { seconds: ((performance.now() - turnStartedAt) / 1000).toFixed(1) }),
+    ].filter(Boolean).join(' · ') : '';
+    if (!fileWorkspace && await progress?.finish(withImReplyFooter(replyText, replyFooter))) return;
     if (!replyText) {
       console.warn(
         `[DshImInbound] Turn completed with empty assistant reply for ${platform}:${instanceId} session=${sessionId}`,
@@ -1122,7 +1196,7 @@ export class DshImInboundHandler {
       return;
     }
 
-    const sent = await this.sendReplySafe(platform, instanceId, chatId, replyText, effectiveReplyContext, fileWorkspace, fileWorkspace ? progress?.finish : undefined);
+    const sent = await this.sendReplySafe(platform, instanceId, chatId, replyText, effectiveReplyContext, fileWorkspace, fileWorkspace ? progress?.finish : undefined, canResumeClaim, replyFooter);
     if (sent) {
       console.log(
         `[DshImInbound] Replied to ${platform}:${instanceId} chat=${chatId} session=${sessionId} chars=${replyText.length}`,
@@ -1135,6 +1209,7 @@ export class DshImInboundHandler {
     prompt: string,
     options: {
       turnOptions: ReturnType<typeof prepareAutomationTurn>;
+      platform: RetainedImPlatformType;
       imSessionTitle?: string;
       imDeliveryInstruction?: string;
       isExistingSession: boolean;
@@ -1178,18 +1253,15 @@ export class DshImInboundHandler {
 
       const mediaOptions = {
         ...options.turnOptions,
+        imPlatform: options.platform,
         ...(options.imDeliveryInstruction ? { imDeliveryInstruction: options.imDeliveryInstruction } : {}),
         ...(options.imSessionTitle ? { imSessionTitle: options.imSessionTitle } : {}),
         ...(options.imageAttachments?.length ? { imageAttachments: options.imageAttachments } : {}),
         ...(options.localMediaAttachments?.length ? { localMediaAttachments: options.localMediaAttachments } : {}),
         ...(options.userMessageContent !== undefined ? { userMessageContent: options.userMessageContent } : {}),
       };
-      const hasMediaOptions = Object.keys(mediaOptions).length > 0;
-
       const startPromise = options.isExistingSession
-        ? (hasMediaOptions
-            ? this.deps.runtime.continueSession(sessionId, prompt, mediaOptions)
-            : this.deps.runtime.continueSession(sessionId, prompt))
+        ? this.deps.runtime.continueSession(sessionId, prompt, mediaOptions)
         : this.deps.runtime.startSession(sessionId, prompt, {
             agentId: options.agentId,
             workspaceRoot: options.cwd,

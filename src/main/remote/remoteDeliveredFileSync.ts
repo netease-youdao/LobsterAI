@@ -10,6 +10,7 @@ import { negotiatedArtifactRule, previewRequiresUtf8, type RemoteFilePolicy, Rem
 import type { LibraryIndexedFile } from '../library/libraryLocalStore';
 import { sameOwner } from './canonical';
 import { captureDeliveryBaseline, changedDeliveredFile, deliveredFileDeclarations, type DeliveryBaseline, newWebsiteDirectory, RemoteFileDeliveryKind } from './remoteDeliveredFiles';
+import { deliveredToolOutputs, type DeliveryMessage } from './remoteDeliveredToolOutputs';
 import { remoteFileDiagnostic, remoteFileDiagnosticKey } from './remoteFileDiagnostics';
 import { captureRemoteFileSnapshot, type RemoteFileSnapshot } from './remoteFileSnapshots';
 import type { RemoteStore } from './remoteStore';
@@ -32,7 +33,6 @@ interface PendingRun {
   retryAt: number;
   captured: Set<string>;
 }
-interface DeliveryMessage { id: string; type: string; content: string | null; metadata: Record<string, unknown> }
 const terminal = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
 const MAX_PENDING_RUNS = 32;
 const MAX_FINAL_AGE_MS = 10 * 60_000;
@@ -102,7 +102,7 @@ export class RemoteDeliveredFileSync {
     return rows.flatMap(row => {
       try {
         const metadata = JSON.parse(row.metadata || '{}') as Record<string, unknown>;
-        return metadata.remoteRunId === runId ? [{ ...row, metadata }] : [];
+        return metadata.remoteRunId === runId ? [{ ...row, rawMetadata: row.metadata, metadata }] : [];
       } catch { return []; }
     });
   }
@@ -116,6 +116,13 @@ export class RemoteDeliveredFileSync {
       const metadata = JSON.parse(row.metadata) as Record<string, unknown>;
       return metadata.remoteRunId === runId && metadata.isThinking !== true && metadata.isStreaming !== true;
     } catch { return false; }
+  }
+
+  private toolOutputCurrent(sessionId: string, call: DeliveryMessage, result: DeliveryMessage, renderContent?: string): boolean {
+    const row = this.deps.store.db.prepare(`SELECT count(*) AS matches FROM cowork_messages WHERE session_id=? AND
+      ((id=? AND type='tool_use' AND metadata=?) OR (id=? AND type='tool_result' AND metadata=? AND (? IS NULL OR content=?)))`)
+      .get(sessionId, call.id, call.rawMetadata, result.id, result.rawMetadata, renderContent ?? null, renderContent ?? null) as { matches: number };
+    return row.matches === 2;
   }
 
   private writtenEntryDigest(messages: DeliveryMessage[], filePath: string): string | undefined {
@@ -157,15 +164,29 @@ export class RemoteDeliveredFileSync {
       }
       const produced = hasSuccessfulFileProducer(messages);
       let retry = false;
-      const declarations = deliveredFileDeclarations(final.content, entry.cwd);
-      remoteFileDiagnostic('delivery_scan', { sessionId, runId: run.runId, messageId: final.id, messageCount: messages.length, declarationCount: declarations.length, produced });
+      const outputs = deliveredToolOutputs(messages, id => {
+        const row = this.deps.store.db.prepare("SELECT content FROM cowork_messages WHERE id=? AND session_id=? AND length(content)<=65536")
+          .get(id, sessionId) as { content: string } | undefined;
+        return row?.content;
+      });
+      const declarations = deliveredFileDeclarations(final.content, entry.cwd, true);
+      // A text-only final reply can accompany a native media card. When the reply selects files, honor that selection.
+      if (!declarations.length) {
+        for (const [filePath, output] of outputs) {
+          if (output.generatedMedia) declarations.push({ filePath, kind: RemoteFileDeliveryKind.Link });
+        }
+      }
+      remoteFileDiagnostic('delivery_scan', { sessionId, runId: run.runId, messageId: final.id, messageCount: messages.length,
+        declarationCount: declarations.length, produced: produced || outputs.size > 0, toolOutputCount: outputs.size });
       for (const delivery of declarations.slice(0, Math.min(20, policy.limits.maxTaskArtifactCount))) {
         const explicitMedia = delivery.kind === RemoteFileDeliveryKind.Media;
         let filePath = delivery.filePath;
-        if (!explicitMedia && produced && policy.features.htmlPreviewBundle && newWebsiteDirectory(entry.baseline, filePath)
-          && (await fs.promises.lstat(filePath).catch((): null => null))?.isDirectory()) filePath = path.join(filePath, 'index.html');
+        const directoryLink = !explicitMedia && produced && policy.features.htmlPreviewBundle && newWebsiteDirectory(entry.baseline, filePath)
+          && (await fs.promises.lstat(filePath).catch((): null => null))?.isDirectory();
+        if (directoryLink) filePath = path.join(filePath, 'index.html');
         const context = { sessionId, runId: run.runId, messageId: final.id, fileKey: remoteFileDiagnosticKey(filePath), explicitMedia };
-        if (!explicitMedia && !produced) { remoteFileDiagnostic('delivery_skipped', { ...context, reason: 'SUCCESSFUL_PRODUCER_MISSING' }); continue; }
+        const output = explicitMedia ? undefined : outputs.get(filePath);
+        if (!explicitMedia && !produced && !output) { remoteFileDiagnostic('delivery_skipped', { ...context, reason: 'SUCCESSFUL_PRODUCER_MISSING' }); continue; }
         if (entry.captured.has(filePath)) continue;
         // A continuation can rewrite an index in an existing project. Bind its final link to
         // the exact successful write in this run and verify the sealed bytes before indexing.
@@ -175,16 +196,24 @@ export class RemoteDeliveredFileSync {
           ? this.writtenEntryDigest(messages, filePath) : undefined;
         const valid = (): boolean => entry.current() && current(sessionId)
           && this.deps.store.run(sessionId)?.finishedAt === run.finishedAt
-          && (!(explicitMedia || verifiedWrite) || this.declarationCurrent(sessionId, run.runId, final));
+          && this.declarationCurrent(sessionId, run.runId, final)
+          && (!output || this.toolOutputCurrent(sessionId, output.call, output.result, output.renderContent));
         let snapshot: RemoteFileSnapshot | undefined;
         let retained = false;
         try {
+          if (directoryLink) {
+            const index = await fs.promises.lstat(filePath).catch((error: NodeJS.ErrnoException): null => {
+              if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null;
+              throw error;
+            });
+            if (!index?.isFile()) continue;
+          }
           // This lease is captured before registering a new relation, so registration cannot grant access to another owner's file.
           const lease = this.deps.access(filePath);
           const assert = (): void => { if (!valid()) throw new Error(RemoteFileReason.Access); lease.assertAllowed(); };
           assert();
           const receipt = await changedDeliveredFile(entry.baseline, filePath, finishedAt + 1, valid, explicitMedia || Boolean(verifiedWrite),
-            reason => remoteFileDiagnostic('delivery_skipped', { ...context, reason }), policy.features.htmlPreviewBundle === true);
+            reason => remoteFileDiagnostic('delivery_skipped', { ...context, reason }), output?.wroteFile ? 'written' : 'created');
           if (!receipt) continue;
           if (verifiedWrite && (await fs.promises.lstat(filePath)).nlink !== 1) continue;
           const name = path.basename(filePath);

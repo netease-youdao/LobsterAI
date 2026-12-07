@@ -14,6 +14,7 @@ import {
   normalizeAgentAvatarIcon,
   SubagentCollaborationMode,
 } from '../shared/agent';
+import { CoworkSessionSource } from '../shared/cowork/constants';
 import {
   OpenClawCronRunMetadataKey,
   parseOpenClawCronSessionKey,
@@ -35,6 +36,7 @@ type ChangePayload<T = unknown> = {
 
 const USER_MEMORIES_MIGRATION_KEY = 'userMemories.migration.v1.completed';
 const AGENT_WORKING_DIRECTORY_BACKFILL_KEY = 'agents.workingDirectoryBackfill.v1.completed';
+export const EXTERNAL_SESSION_ORDER_REPAIR_KEY = 'coworkSessions.externalOrderRepair.v1.completed';
 const SCHEDULED_TASK_SESSION_BACKFILL_KEY = 'coworkSessions.scheduledTaskIdBackfill.v1.completed';
 export const FORK_TOOL_USE_ID_REPAIR_KEY = 'coworkMessages.forkToolUseIdRepair.v1.completed';
 const EXTRACT_SCHEDULED_TASK_ID_SQL_FUNCTION = 'lobster_extract_scheduled_task_id';
@@ -700,6 +702,32 @@ export class SqliteStore {
       }
     } catch (error) {
       console.warn('[SqliteStore] failed to backfill scheduled task session ids:', error);
+    }
+
+    // Older DSH imports stamped creation and failed turn completion with wall-clock time.
+    // Only rewind imported rows whose entire message history predates their local creation.
+    try {
+      if (this.get<string>(EXTERNAL_SESSION_ORDER_REPAIR_KEY) !== '1'
+        && this.db.prepare("SELECT 1 FROM pragma_table_info('cowork_sessions') WHERE name='source'").get()) {
+        this.db.transaction(() => {
+          const result = this.db.prepare(`
+            WITH historical AS (
+              SELECT s.id, COALESCE(MAX(CASE WHEN m.type = 'user' THEN m.created_at END),
+                                    MIN(m.created_at)) AS activity
+              FROM cowork_sessions s JOIN cowork_messages m ON m.session_id = s.id
+              WHERE s.source = ? AND s.updated_at >= s.created_at
+              GROUP BY s.id
+              HAVING MIN(m.created_at) > 0 AND MAX(m.created_at) < s.created_at
+            )
+            UPDATE cowork_sessions SET updated_at = historical.activity
+            FROM historical WHERE cowork_sessions.id = historical.id
+          `).run(CoworkSessionSource.DshExternal);
+          this.set(EXTERNAL_SESSION_ORDER_REPAIR_KEY, '1');
+          if (result.changes) this.didRunMigration = true;
+        })();
+      }
+    } catch (error) {
+      console.warn('[SqliteStore] failed to restore historical external session order:', error);
     }
 
     // Migration: forks used to drop toolUseId from copied messages, so parallel tool

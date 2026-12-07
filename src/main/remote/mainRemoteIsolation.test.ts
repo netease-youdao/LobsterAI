@@ -8,7 +8,7 @@ import vm from 'vm';
 import { AuthRefreshFailureKind, AuthSessionStatus } from '../../shared/auth/constants';
 import { formatLlmTraceparent } from '../../shared/cowork/llmTurnUsage';
 import { ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC } from '../../shared/featureFlags';
-import { RemoteInitializationFailure } from '../../shared/remote/constants';
+import { RemoteHistoryRestore, RemoteInitializationFailure } from '../../shared/remote/constants';
 import { AuthSessionRequestError } from '../libs/authSessionManager';
 import {
   clearLlmUsageContexts, configureLlmUsageContextResolver, getLlmUsageContext,
@@ -75,27 +75,55 @@ it.each([false, true])('does not recover or register inaccessible turn usage (pe
   }
 });
 
-it('keeps saved opt-ins and manual bridge requests inactive in the disabled release', () => {
+it('enables saved opt-ins and manual bridge requests when the release switch is on and blocks them when off', () => {
+  expect(ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC).toBe(true);
   const source = fs.readFileSync(path.join(__dirname, '..', 'main.ts'), 'utf8');
   const owner = { userId: '42', scopeKey: 'personal' };
-  const readPreference = vi.fn(() => ({ cloudSyncEnabled: true, remoteControlEnabled: true }));
-  const ensure = vi.fn();
-  const sandbox = {
-    ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC, RemoteInitializationError, RemoteInitializationFailure,
-    remoteStartupReady: true, accountRuntimeReady: true, remoteBridge: null, remoteInitializationIntent: null,
-    remoteIntentKey: () => 'account', unsavedRemoteDisableKey: null, getCurrentRemoteOwner: () => owner,
-    readCloudSyncStartupPreference: readPreference, remoteInitialization: { ensure }, owner,
-  };
   const functions = source.slice(source.indexOf('  const isCloudSyncEnabledForOwner ='), source.indexOf('  const initializeRemoteBridgeOnce ='))
     + source.slice(source.indexOf('  const initializeRemoteBridge ='), source.indexOf('  const startRemoteForCurrentAccount ='));
-  const result = vm.runInNewContext(transformSync(functions + `
-    ({ syncEnabled: isCloudSyncEnabledForOwner(owner), start: refreshRemoteIntent(),
-       intent: remoteInitializationIntent, connect: () => initializeRemoteBridge(true) });
-  `, { loader: 'ts' }).code, sandbox);
-  expect(result).toMatchObject({ syncEnabled: false, start: false, intent: { enabled: false, remoteControlEnabled: false } });
-  expect(result.connect).toThrow(RemoteInitializationError);
-  expect(readPreference).not.toHaveBeenCalled();
-  expect(ensure).not.toHaveBeenCalled();
+
+  const runScenario = (flagEnabled: boolean) => {
+    const readPreference = vi.fn(() => ({ cloudSyncEnabled: true, remoteControlEnabled: true }));
+    const ensure = vi.fn();
+    const sandbox = {
+      ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC: flagEnabled,
+      RemoteInitializationError,
+      RemoteInitializationFailure,
+      remoteStartupReady: true,
+      accountRuntimeReady: true,
+      remoteBridge: null,
+      remoteInitializationIntent: null,
+      remoteIntentKey: () => 'account',
+      unsavedRemoteDisableKey: null,
+      getCurrentRemoteOwner: () => owner,
+      getServerApiBaseUrl: () => 'https://lobsterai-server.youdao.com',
+      RemoteHistoryRestore,
+      getCoworkStore: () => ({ remote: { get: () => undefined } }),
+      readRemoteDisableIntent: () => null,
+      readCloudSyncStartupPreference: readPreference,
+      resolvedAuthAccessPolicy: 'login_required',
+      resolvedCloudSyncDefaultPolicy: 'fresh_default_on',
+      remoteInitialization: { ensure },
+      owner,
+    };
+    const result = vm.runInNewContext(transformSync(functions + `
+      ({ syncEnabled: isCloudSyncEnabledForOwner(owner), start: refreshRemoteIntent(),
+         intent: remoteInitializationIntent, connect: () => initializeRemoteBridge(true) });
+    `, { loader: 'ts' }).code, sandbox);
+    return { result, readPreference, ensure };
+  };
+
+  const disabled = runScenario(false);
+  expect(disabled.result).toMatchObject({ syncEnabled: false, start: false, intent: { enabled: false, remoteControlEnabled: false } });
+  expect(disabled.result.connect).toThrow(RemoteInitializationError);
+  expect(disabled.readPreference).not.toHaveBeenCalled();
+  expect(disabled.ensure).not.toHaveBeenCalled();
+
+  const enabled = runScenario(ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC);
+  expect(enabled.result).toMatchObject({ syncEnabled: true, start: true, intent: { enabled: true, remoteControlEnabled: true } });
+  expect(() => enabled.result.connect()).not.toThrow();
+  expect(enabled.readPreference).toHaveBeenCalledTimes(2);
+  expect(enabled.ensure).toHaveBeenCalledWith(true);
 });
 
 it('preserves the desktop submission owner while remote transport is unavailable', async () => {

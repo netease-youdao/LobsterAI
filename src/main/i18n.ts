@@ -25,6 +25,8 @@ export type LanguageType = 'zh' | 'en';
 
 const translations: Record<LanguageType, Record<string, string>> = {
   zh: {
+    coworkEditRepeatedFailure: '相同的编辑已连续失败，本轮已暂停。请核对文件中的目标文字，然后在对话中继续。',
+    coworkEditNoProgress: '文件反复回到了相同状态，本轮编辑已暂停。请查看当前文件，在对话中说明还需修改的部分后继续。',
     remoteDecisionDesktopTitle: '需要确认操作',
     remoteDecisionDesktopSummary: '请在电脑查看完整操作并处理。',
     remoteDecisionReadDirectoryTitle: '查看当前工作目录',
@@ -84,6 +86,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     agentDeleteBusy: '此 Agent 仍有运行中任务或待核对的操作，请结束并完成同步后再删除。',
     agentAccountChanged: '账号已切换，请重新操作。',
     remoteExecutionFailed: '任务执行异常，请在电脑查看详情。',
+    remoteModelConnectionInterrupted: '与模型服务的连接中断，请检查电脑网络后重试。',
     sessionDeletionStopUnconfirmed: '尚未确认任务已停止，暂未删除。请稍后重试。',
     sessionDeletionTargetChanged: '任务已变化，请刷新后重新确认删除。',
     coworkSessionCommandBusy: '当前任务正在处理其他操作，请稍后重试。',
@@ -516,6 +519,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     imReplyFilesSent: '文件已发送',
     popoScheduleGroupUnavailable: '请在目标泡泡群里创建提醒，或在机器人私聊中指定它已接入的群号。',
     popoScheduleInvalidMention: '请提供要 @ 的泡泡账号邮箱或数字 AppID。',
+    imReplyCompleted: '已完成',
+    imReplyElapsed: '耗时 {seconds}s',
     imReplyThinking: '思考中…',
     imReplyStopped: '已停止回复',
     imImageDefaultPrompt: '请查看这张图片。',
@@ -629,6 +634,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     'enterprise.updateBlocked': '版本更新由企业统一管理',
   },
   en: {
+    coworkEditRepeatedFailure: 'The same edit failed repeatedly, so this turn was paused. Check the target text and send a message to continue.',
+    coworkEditNoProgress: 'Edits repeatedly returned the file to the same state, so this turn was paused. Review the file and describe the remaining changes to continue.',
     remoteDecisionDesktopTitle: 'Confirm this action',
     remoteDecisionDesktopSummary: 'Review and respond to the full request on your computer.',
     remoteDecisionReadDirectoryTitle: 'Read current directory',
@@ -688,6 +695,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     agentDeleteBusy: 'This Agent has active tasks or unresolved operations. Finish and synchronize them before deleting.',
     agentAccountChanged: 'The account has changed. Please try again.',
     remoteExecutionFailed: 'Task execution failed; see the desktop for details.',
+    remoteModelConnectionInterrupted: 'The connection to the model service was interrupted. Check the desktop network connection and try again.',
     sessionDeletionStopUnconfirmed: 'The task has not been confirmed stopped and was not deleted. Try again shortly.',
     sessionDeletionTargetChanged: 'The task changed. Refresh and confirm deletion again.',
     coworkSessionCommandBusy: 'The task is processing another operation. Try again shortly.',
@@ -1163,6 +1171,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     imReplyFilesSent: 'File sent',
     popoScheduleGroupUnavailable: 'Create the reminder in the target POPO group, or send this bot a known group number in a direct chat.',
     popoScheduleInvalidMention: 'Provide a POPO account email or numeric AppID for each mention.',
+    imReplyCompleted: 'Completed',
+    imReplyElapsed: 'Elapsed {seconds}s',
     imReplyThinking: 'Thinking…',
     imReplyStopped: 'Reply stopped',
     imImageDefaultPrompt: 'Please inspect this image.',

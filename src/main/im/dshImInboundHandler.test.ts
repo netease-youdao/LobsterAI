@@ -5,6 +5,7 @@ import { describe, expect, test, vi } from 'vitest';
 
 import { CoworkErrorI18nKey } from '../../common/coworkErrorClassify';
 import { DSH_APPROVAL_REQUEST_ID_PREFIX, RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
+import { ImReplyFeedbackPhase } from '../../shared/im/replyFeedback';
 import { ImPeerKind } from '../../shared/platform';
 import { ProviderName } from '../../shared/providers/constants';
 import type { CoworkMessage, CoworkSession } from '../coworkStore';
@@ -13,6 +14,7 @@ import type { CoworkLocalMediaAttachment, PermissionResult } from '../libs/agent
 import {
   DshImAttachmentKind,
   DshImInboundHandler,
+  type DshImInboundHandlerDeps,
   formatImTurnErrorReply,
   parseDshImInboundEvent,
 } from './dshImInboundHandler';
@@ -20,7 +22,7 @@ import type { IMSessionMapping, Platform } from './types';
 
 vi.mock('electron', () => ({ app: { getAppPath: () => process.cwd(), getPath: () => '/private/tmp' } }));
 
-const deliveryOptions = { imDeliveryInstruction: expect.stringContaining('MEDIA:./') };
+const deliveryOptions = { imPlatform: expect.any(String), imDeliveryInstruction: expect.stringContaining('MEDIA:./') };
 
 class FakeRuntime extends EventEmitter {
   startSession = vi.fn(async () => {});
@@ -34,6 +36,7 @@ class FakeRuntime extends EventEmitter {
 }
 
 function createFixture(options?: {
+  replyFeedback?: DshImInboundHandlerDeps['replyFeedback'];
   getWeixinOwnerUserId?: () => string | undefined;
   approvalTimeoutMs?: number;
   transcribeVoice?: (attachment: {
@@ -87,6 +90,7 @@ function createFixture(options?: {
   };
 
   const imStore = {
+    getFeishuInstanceConfig: vi.fn<(id: string) => { streaming: boolean; footer: { elapsed: boolean; status: boolean } } | null>(() => null),
     getWeixinQuotedFiles: vi.fn<(_session: string, _keys: string[]) => CoworkLocalMediaAttachment[]>(() => []),
     resolveQQGroupPeer: (_platform: Platform, groupPeer: string) => groupPeer,
     canReuseQQGroupSession: () => true,
@@ -146,6 +150,7 @@ function createFixture(options?: {
     imStore,
     runtime: runtime as never,
     sendReply,
+    replyFeedback: options?.replyFeedback,
     getDefaultCwd: () => '/tmp/workspace',
     getWeixinOwnerUserId: options?.getWeixinOwnerUserId,
     approvalTimeoutMs: options?.approvalTimeoutMs,
@@ -169,6 +174,70 @@ function createFixture(options?: {
 }
 
 describe('DshImInboundHandler', () => {
+  test('serializes an anonymous conversation across desktop account switches', async () => {
+    const { handler, coworkStore, runtime } = createFixture();
+    let userId = 'alice';
+    Object.assign(coworkStore, { remoteCreationOwner: () => ({ userId, scopeKey: 'personal' }) });
+    const event = { platform: RetainedImPlatform.Weixin, chatId: 'peer', text: 'first' };
+    const first = handler.enqueue(event);
+    const id = coworkStore.createSession.mock.results[0].value.id;
+    userId = 'bob';
+    await handler.enqueue({ ...event, text: '/stop' });
+    const second = handler.enqueue({ ...event, text: 'second' });
+    expect(runtime.stopSession).not.toHaveBeenCalled();
+    expect(runtime.continueSession).not.toHaveBeenCalled();
+    runtime.continueSession.mockImplementationOnce(async () => { runtime.emit('complete', id); });
+    runtime.emit('complete', id);
+    await Promise.all([first, second]);
+    expect(runtime.continueSession).toHaveBeenCalledTimes(1);
+    expect(coworkStore.createSession).toHaveBeenCalledTimes(1);
+    handler.dispose();
+  });
+
+  test.each([
+    [true, true, true, '已完成 · 耗时 11.0s'],
+    [true, false, true, '耗时 11.0s'],
+    [true, true, false, '已完成'],
+    [true, false, false, ''],
+    [false, true, true, ''],
+  ] as const)('Feishu final footer for streaming=%s status=%s elapsed=%s', async (streaming, status, elapsed, footer) => {
+    let now = 100;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      const replyFeedback = vi.fn().mockResolvedValue({ messageId: 'reply' });
+      const { handler, imStore, runtime, pushMessage } = createFixture({ replyFeedback });
+      imStore.getFeishuInstanceConfig.mockReturnValue({ streaming, footer: { status, elapsed } });
+      runtime.startSession.mockImplementationOnce(async (id: string) => {
+        now += 11_000;
+        pushMessage(id, { id: 'result', type: 'assistant', content: '正文' });
+        runtime.emit('complete', id);
+      });
+      await handler.enqueue({ platform: RetainedImPlatform.Feishu, instanceId: 'bot', chatId: 'chat', text: '你好',
+        replyContext: { replyToMessageId: 'source' } });
+      expect(imStore.getFeishuInstanceConfig).toHaveBeenCalledWith('bot');
+      expect(replyFeedback).toHaveBeenLastCalledWith(expect.objectContaining({
+        phase: ImReplyFeedbackPhase.Finish, text: footer ? `正文\n\n${footer}` : '正文',
+      }));
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test.each(['error', 'sessionStopped'])('Feishu omits the completion footer on %s', async (event) => {
+    const replyFeedback = vi.fn().mockResolvedValue({ messageId: 'reply' });
+    const { handler, imStore, runtime, sendReply } = createFixture({ replyFeedback });
+    imStore.getFeishuInstanceConfig.mockReturnValue({ streaming: true, footer: { status: true, elapsed: true } });
+    runtime.startSession.mockImplementationOnce(async (id: string) => {
+      runtime.emit(event, id, 'Model unavailable');
+    });
+    await handler.enqueue({ platform: RetainedImPlatform.Feishu, chatId: 'chat', text: '你好',
+      replyContext: { replyToMessageId: 'source' } });
+    expect(replyFeedback).toHaveBeenLastCalledWith(expect.objectContaining({
+      phase: ImReplyFeedbackPhase.Finish, text: expect.not.stringMatching(/已完成|耗时/),
+    }));
+    expect(sendReply).not.toHaveBeenCalled();
+  });
+
   test.each([RetainedImPlatform.Weixin, RetainedImPlatform.WeCom, RetainedImPlatform.Feishu, RetainedImPlatform.DingTalk])('%s sends a first-turn screenshot to the requesting chat', async platform => {
     const { handler, runtime, pushMessage, sendReply } = createFixture();
     const replyContext = { messageId: 'original' };
@@ -286,7 +355,7 @@ describe('DshImInboundHandler', () => {
       [RetainedImPlatform.Telegram]: '[Telegram] group:room',
       [RetainedImPlatform.Discord]: '[Discord] ch:room',
     };
-    const options = [{ ...deliveryOptions, imSessionTitle: groupTitles[platform] }];
+    const options = [{ ...deliveryOptions, imPlatform: platform, imSessionTitle: groupTitles[platform] }];
     expect(sessions.get(task)?.title).toBe(groupTitles[platform]);
     expect(runtime.startSession).toHaveBeenCalledWith(task, '[alice] first', expect.objectContaining(options[0]));
     expect(runtime.continueSession.mock.calls).toEqual([
@@ -322,7 +391,7 @@ describe('DshImInboundHandler', () => {
     runtime.continueSession.mockImplementation(async () => { runtime.emit('complete', session.id); });
     runtime.emit('complete', session.id);
     await Promise.all([first, second, third]);
-    const options = { imDeliveryInstruction: expect.stringContaining('lobster_schedule'), imSessionTitle: '[POPO] group:8054099' };
+    const options = { imPlatform: RetainedImPlatform.Popo, imDeliveryInstruction: expect.stringContaining('lobster_schedule'), imSessionTitle: '[POPO] group:8054099' };
     expect(runtime.continueSession.mock.calls).toEqual([[session.id, '[bob] second', options], [session.id, '[carol] third', options]]);
     expect(handler.resolvePopoScheduleGroup(session.id, 'current')).toBeUndefined();
 

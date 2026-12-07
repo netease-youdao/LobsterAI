@@ -32,16 +32,25 @@ const harness = vi.hoisted(() => {
       },
     },
     getSnapshot: vi.fn(),
+    refreshRemote: vi.fn(async () => undefined),
     submitRemote: vi.fn(async () => true),
   };
 });
 
 vi.mock('../store', () => ({ store: harness.store }));
 vi.mock('./remoteSettings', () => ({
-  remoteSettingsService: { submit: harness.submitRemote, getSnapshot: harness.getSnapshot },
+  remoteSettingsService: {
+    submit: harness.submitRemote,
+    getSnapshot: harness.getSnapshot,
+    refresh: harness.refreshRemote,
+  },
 }));
 
-import { LegacyBatchModalMode, ownershipBatchService } from './ownershipBatch';
+import {
+  EnableRemoteCloudSyncOutcome,
+  LegacyBatchModalMode,
+  ownershipBatchService,
+} from './ownershipBatch';
 
 const makeSummary = (overrides: Partial<LegacyOwnershipSummary> = {}): LegacyOwnershipSummary => ({
   account: { partition: 'p-1', label: 'Alice', scopeLabel: 'Personal' },
@@ -118,7 +127,8 @@ describe('ownershipBatchService', () => {
   beforeEach(() => {
     ownershipBatchService.close();
     harness.setIsLoggedIn(true);
-    harness.getSnapshot.mockReset().mockReturnValue({ state: null });
+    harness.getSnapshot.mockReset().mockReturnValue({ state: { owner: { userId: 'A', scopeKey: 'personal' }, accountEpoch: 'epoch-1' }, error: null });
+    harness.refreshRemote.mockReset().mockResolvedValue(undefined);
     harness.submitRemote.mockReset().mockResolvedValue(true);
     getLegacySummary = vi.fn(async () => ({ success: true, data: makeSummary() }));
     previewBatch = vi.fn(async () => ({ success: true, data: makePreview() }));
@@ -201,6 +211,67 @@ describe('ownershipBatchService', () => {
     expect(ownershipBatchService.getPanelSnapshot()).toBeNull();
   });
 
+  it('skips the previewed history batch when credential recovery enabled new tasks only', async () => {
+    await ownershipBatchService.requestEnableCloudSync();
+    harness.getSnapshot.mockReturnValue({ state: { recoveryNewTasksOnly: true } });
+    await ownershipBatchService.commit();
+    expect(commitBatch).not.toHaveBeenCalled();
+    expect(dismissLegacyPrompt).toHaveBeenCalledWith({ accountGeneration: '1' });
+    expect(ownershipBatchService.getPanelSnapshot()).toBeNull();
+  });
+
+  it('commits explicit phone remote history consent after an earlier credential recovery', async () => {
+    harness.getSnapshot.mockReturnValue({
+      state: { owner: { userId: 'A', scopeKey: 'personal' }, accountEpoch: 'epoch-1', recoveryNewTasksOnly: true },
+    });
+    const result = await ownershipBatchService.prepareEnableRemoteWithCloudSync();
+    expect(result.outcome).toBe(EnableRemoteCloudSyncOutcome.LegacyModalOpened);
+    await ownershipBatchService.commit();
+    expect(commitBatch).toHaveBeenCalledWith(expect.objectContaining({ planId: 'plan-1' }));
+    expect(dismissLegacyPrompt).not.toHaveBeenCalled();
+  });
+
+  it('abandons history consent when the account changes during the settings refresh', async () => {
+    const stop = ownershipBatchService.start();
+    try {
+      await ownershipBatchService.requestEnableCloudSync({ alsoEnableRemoteControl: true });
+      harness.getSnapshot.mockReturnValue({ state: null });
+      harness.refreshRemote.mockImplementationOnce(async () => {
+        harness.setAccountGeneration(harness.getAccountGeneration() + 1);
+        harness.getSnapshot.mockReturnValue({
+          state: { owner: { userId: 'B', scopeKey: 'personal' }, accountEpoch: 'epoch-2' },
+        });
+      });
+      await ownershipBatchService.commit();
+      expect(harness.refreshRemote).toHaveBeenCalledOnce();
+      expect(harness.submitRemote).not.toHaveBeenCalled();
+      expect(commitBatch).not.toHaveBeenCalled();
+      expect(dismissLegacyPrompt).not.toHaveBeenCalled();
+      expect(ownershipBatchService.getPanelSnapshot()).toBeNull();
+    } finally {
+      stop();
+    }
+  });
+
+  it('abandons a direct enable request when the account changes during the summary lookup', async () => {
+    getLegacySummary.mockImplementationOnce(async () => {
+      harness.setAccountGeneration(harness.getAccountGeneration() + 1);
+      return { success: true, data: makeSummary() };
+    });
+    expect(await ownershipBatchService.requestEnableCloudSync()).toBe(false);
+    expect(harness.submitRemote).not.toHaveBeenCalled();
+    expect(ownershipBatchService.getPanelSnapshot()).toBeNull();
+  });
+
+  it('a later explicit manual history request still commits the new preview', async () => {
+    harness.getSnapshot.mockReturnValue({ state: { recoveryNewTasksOnly: true } });
+    await ownershipBatchService.openBatch({ mode: LegacyBatchModalMode.Manual });
+    const result = await ownershipBatchService.commit();
+    expect(harness.submitRemote).not.toHaveBeenCalled();
+    expect(commitBatch).toHaveBeenCalledOnce();
+    expect(result?.status).toBe(OwnershipBatchStatus.Completed);
+  });
+
   it('enables cloud sync + commits batch + closes cleanly when all items succeed, and keeps modal open on partial results', async () => {
     await ownershipBatchService.requestEnableCloudSync({ alsoEnableRemoteControl: true });
     const result = await ownershipBatchService.commit();
@@ -272,6 +343,140 @@ describe('ownershipBatchService', () => {
 
     ownershipBatchService.toggleAgentGroupSelection('solo');
     expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual(['solo']);
+  });
+
+  it('opens ConfirmEnableBoth modal only after checking summary (no loading flash), shows save errors, and retries cleanly', async () => {
+    const observedModes: Array<string | null> = [];
+    const unsubscribe = ownershipBatchService.subscribePanel(() => {
+      observedModes.push(ownershipBatchService.getPanelSnapshot()?.mode ?? null);
+    });
+    try {
+      getLegacySummary.mockResolvedValueOnce({
+        success: true,
+        data: makeSummary({ unassociatedSessionCount: 0, unassociatedAgentCount: 0 }),
+      });
+      const started = await ownershipBatchService.requestEnableCloudSync({
+        alsoEnableRemoteControl: true,
+        requireConfirmation: true,
+      });
+      expect(started).toBe(false);
+      expect(harness.submitRemote).not.toHaveBeenCalled();
+      expect(observedModes).toEqual([LegacyBatchModalMode.ConfirmEnableBoth]);
+      expect(ownershipBatchService.getPanelSnapshot()).toMatchObject({
+        mode: LegacyBatchModalMode.ConfirmEnableBoth,
+        alsoEnableRemoteControl: true,
+        loading: false,
+        committing: false,
+        summary: expect.objectContaining({
+          account: { partition: 'p-1', label: 'Alice', scopeLabel: 'Personal' },
+        }),
+      });
+    } finally {
+      unsubscribe();
+    }
+
+    // Submission failure keeps the modal open with the remote save error so the user can retry
+    harness.submitRemote.mockResolvedValueOnce(false);
+    harness.getSnapshot.mockReturnValue({
+      state: { owner: { userId: 'A', scopeKey: 'personal' }, accountEpoch: 'epoch-1' },
+      error: 'remoteSaveFailed',
+    });
+    expect(await ownershipBatchService.confirmEnableBoth()).toBe(false);
+    expect(ownershipBatchService.getPanelSnapshot()).toMatchObject({
+      mode: LegacyBatchModalMode.ConfirmEnableBoth,
+      committing: false,
+      error: { messageKey: 'remoteSaveFailed' },
+    });
+
+    // Missing snapshot state refreshes before submitting and closes with toast on success
+    harness.getSnapshot.mockReturnValue({ state: null, error: null });
+    harness.submitRemote.mockResolvedValueOnce(true);
+    expect(await ownershipBatchService.confirmEnableBoth()).toBe(true);
+    expect(harness.refreshRemote).toHaveBeenCalledOnce();
+    expect(harness.submitRemote).toHaveBeenLastCalledWith({
+      cloudSyncEnabled: true,
+      remoteControlEnabled: true,
+    });
+    expect(ownershipBatchService.getPanelSnapshot()).toBeNull();
+    expect(dispatchEvent).toHaveBeenCalledOnce();
+  });
+
+  it('transitions requireConfirmation directly into EnableCloudSync modal without flashing ConfirmEnableBoth when legacy history exists', async () => {
+    const observedModes: Array<string | null> = [];
+    const unsubscribe = ownershipBatchService.subscribePanel(() => {
+      observedModes.push(ownershipBatchService.getPanelSnapshot()?.mode ?? null);
+    });
+    try {
+      const started = await ownershipBatchService.requestEnableCloudSync({
+        alsoEnableRemoteControl: true,
+        requireConfirmation: true,
+      });
+      expect(started).toBe(false);
+      expect(harness.submitRemote).not.toHaveBeenCalled();
+      expect(observedModes).not.toContain(LegacyBatchModalMode.ConfirmEnableBoth);
+      expect(ownershipBatchService.getPanelSnapshot()).toMatchObject({
+        mode: LegacyBatchModalMode.EnableCloudSync,
+        alsoEnableRemoteControl: true,
+        scope: OwnershipBatchScope.AllLegacy,
+        loading: false,
+      });
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('prepareEnableRemoteWithCloudSync returns NeedsInlineConfirm without opening any modal when no undecided legacy history exists', async () => {
+    const onBeforeOpenModal = vi.fn();
+    getLegacySummary.mockResolvedValueOnce({
+      success: true,
+      data: makeSummary({ unassociatedSessionCount: 0, unassociatedAgentCount: 0 }),
+    });
+
+    const result = await ownershipBatchService.prepareEnableRemoteWithCloudSync({ onBeforeOpenModal });
+    expect(result.outcome).toBe(EnableRemoteCloudSyncOutcome.NeedsInlineConfirm);
+    expect(result.summary?.account).toEqual({ partition: 'p-1', label: 'Alice', scopeLabel: 'Personal' });
+    expect(onBeforeOpenModal).not.toHaveBeenCalled();
+    expect(previewBatch).not.toHaveBeenCalled();
+    expect(ownershipBatchService.getPanelSnapshot()).toBeNull();
+  });
+
+  it('prepareEnableRemoteWithCloudSync preloads preview, invokes onBeforeOpenModal, and opens EnableCloudSync without flashing', async () => {
+    const events: string[] = [];
+    const unsubscribe = ownershipBatchService.subscribePanel(() => {
+      const snap = ownershipBatchService.getPanelSnapshot();
+      events.push(`panel:${snap?.mode ?? 'null'}:${snap?.loading ?? false}`);
+    });
+    try {
+      const result = await ownershipBatchService.prepareEnableRemoteWithCloudSync({
+        onBeforeOpenModal: () => {
+          events.push('beforeOpen');
+        },
+      });
+      expect(result.outcome).toBe(EnableRemoteCloudSyncOutcome.LegacyModalOpened);
+      expect(events).toEqual([
+        'beforeOpen',
+        `panel:${LegacyBatchModalMode.EnableCloudSync}:false`,
+      ]);
+      expect(ownershipBatchService.getPanelSnapshot()).toMatchObject({
+        mode: LegacyBatchModalMode.EnableCloudSync,
+        alsoEnableRemoteControl: true,
+        loading: false,
+        preview: expect.objectContaining({ planId: 'plan-1' }),
+      });
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('prepareEnableRemoteWithCloudSync aborts cleanly if caller becomes invalid while checking', async () => {
+    const onBeforeOpenModal = vi.fn();
+    const result = await ownershipBatchService.prepareEnableRemoteWithCloudSync({
+      isStillValid: () => false,
+      onBeforeOpenModal,
+    });
+    expect(result).toEqual({ outcome: EnableRemoteCloudSyncOutcome.Aborted, summary: null });
+    expect(onBeforeOpenModal).not.toHaveBeenCalled();
+    expect(ownershipBatchService.getPanelSnapshot()).toBeNull();
   });
 
   it('auto-prompt dismissOrClose calls dismissLegacyPrompt, and accountGeneration change clears open panel', async () => {

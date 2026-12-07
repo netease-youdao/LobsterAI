@@ -333,13 +333,30 @@ export function hasUnrestoredRemoteSidecars(userData: string): boolean {
   } catch (error) { return (error as NodeJS.ErrnoException).code !== 'ENOENT'; }
 }
 
+const remoteSidecarNames = ['remote-file-uploads', 'remote-inputs', 'remote-projection-staging', 'remote-import-snapshots',
+    'agent-settings', 'remote-telemetry', ...['remote-control.sqlite', 'remote-sync.sqlite']
+    .flatMap(name => ['', '-wal', '-shm', '-journal'].map(suffix => name + suffix))];
+
+/** A crashed identity recovery left the old database in place. Reattach only its own displaced files. */
+export function rollbackRemoteSidecarDetach(userData: string, namespace: string): void {
+  const root = path.join(userData, 'remote-restore-evidence');
+  const directory = path.join(root, namespace);
+  if (!fs.existsSync(directory)) return;
+  if (!fs.lstatSync(root).isDirectory() || !fs.lstatSync(directory).isDirectory()) throw new Error('Invalid remote evidence directory');
+  for (const name of remoteSidecarNames) {
+    const saved = path.join(directory, name);
+    if (!fs.existsSync(saved)) continue;
+    const live = path.join(userData, name);
+    if (fs.existsSync(live)) throw new Error('Remote sidecar recovery destination is occupied');
+    fs.renameSync(saved, live);
+  }
+  fs.rmSync(path.join(directory, SIDECAR_RECOVERY_MARKER), { force: true });
+}
+
 /** Keep displaced local ledgers for recovery, outside the live sidecar names and portable archives. */
 export function detachRemoteSidecars(userData: string, namespace: string): () => void {
   const evidenceRoot = path.join(userData, 'remote-restore-evidence');
   const directory = path.join(evidenceRoot, namespace);
-  const names = ['remote-file-uploads', 'remote-inputs', 'remote-projection-staging', 'remote-import-snapshots',
-    'agent-settings', 'remote-telemetry', ...['remote-control.sqlite', 'remote-sync.sqlite']
-    .flatMap(name => ['', '-wal', '-shm', '-journal'].map(suffix => name + suffix))];
   const moved: string[] = [];
   const marker = path.join(directory, SIDECAR_RECOVERY_MARKER);
   const restore = () => {
@@ -359,7 +376,7 @@ export function detachRemoteSidecars(userData: string, namespace: string): () =>
     fs.unlinkSync(marker);
   };
   try {
-    for (const name of names) {
+    for (const name of remoteSidecarNames) {
       const source = path.join(userData, name);
       if (!fs.existsSync(source)) continue;
       if (!moved.length) {

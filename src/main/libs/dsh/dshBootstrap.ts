@@ -78,6 +78,7 @@ import {
   runLegacyOpenClawMigration,
 } from '../../migration/legacyOpenClawMigrator';
 import { backfillLegacySessionsToDshAsync } from '../../migration/legacySessionSeeder';
+import { prepareArchivedLegacyTranscripts } from '../../migration/legacyTranscriptArchive';
 import type { AutomationOwnershipPort } from '../../remote/automationOwnership';
 import {
   LobsterScheduler,
@@ -144,6 +145,7 @@ import { executeDshScheduledTask } from './dshScheduledTurn';
 import { DshSideChatManager, type DshSideChatTurnFinishedEvent } from './dshSideChatManager';
 import { DshSubagentSessions } from './dshSubagentSessions';
 import { LocalDshSessionBindingStore } from './localDshSessionBindingStore';
+import { LocalDshSessionDeletions } from './localDshSessionDeletions';
 
 export interface DshCompatEngineStatus {
   phase: OpenClawEnginePhase;
@@ -840,13 +842,16 @@ export class DshBootstrap {
         getMaxMessageTimestamp: options.coworkStore.getMaxMessageTimestamp,
         listAgents: options.coworkStore.listAgents,
       };
+      const deletions = new LocalDshSessionDeletions(options.db);
       this.externalSessionSync = new DshExternalSessionSync({
+        cleanDeletedSessionFiles: () => deletions.cleanFiles(id => this.hostManager.deleteSessionFiles(id)),
         coworkStore: externalStorePort,
         bindingStore: this.localDshBindingStore,
         runtimeBridge: {
           isLocallyActiveTurn: (coworkSessionId) => this.runtimeAdapter.isLocallyActiveTurn(coworkSessionId),
           isInternalDshSession: (dshSessionId) => (
             this.runtimeAdapter.isInternalDshSession(dshSessionId)
+            || deletions.has(dshSessionId)
             || this.isArchivedMessageVersionDshSession(dshSessionId)
           ),
           registerDshSessionMapping: (dshSessionId, coworkSessionId) => {
@@ -1271,6 +1276,10 @@ export class DshBootstrap {
     }
   }
 
+  getMcpServerNames(): Iterable<string> {
+    return this.mcpNamesById.values();
+  }
+
   async getMcpToolStatus(serverId: string): Promise<McpToolStatus> {
     const name = this.mcpNamesById.get(serverId);
     if (!name || !this.hostManager.isReady()) return McpToolStatus.Unavailable;
@@ -1432,6 +1441,9 @@ export class DshBootstrap {
       }
 
       await Promise.all([
+        prepareArchivedLegacyTranscripts(this.options.userDataDir, this.options.db).catch((error: unknown) => {
+          console.warn('[MigrationV2] Could not prepare archived OpenClaw transcripts:', error);
+        }),
         reapOrphanedDshRuntimes({
           executablePath: this.executablePath,
           cleanShutdownMarkerPath: this.cleanShutdownMarkerPath,

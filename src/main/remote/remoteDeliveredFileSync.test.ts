@@ -132,6 +132,37 @@ function fixture() {
 }
 
 describe('delivered files require live preparation and current successful-run evidence', () => {
+  test('collects only the linked image saved by the successful generation tool in this run', async () => {
+    const f = fixture();
+    await f.prepare();
+    const image = path.join(f.workspace, 'kitten.png');
+    f.write('image bytes', image);
+    f.write();
+    f.message('image-call', 'tool_use', '', { toolName: 'lobsterai_image_generate', toolUseId: 'img' });
+    f.message('image-result', 'tool_result', '', { toolUseId: 'img', isFinal: true,
+      toolResultDetails: { status: 'succeeded', deliveryStatus: 'saved', assets: [{ type: 'image', filePath: image }] } });
+    f.finish({ withoutTools: true, assistantText: `[kitten](file://${image}) [other](file://${f.source})` });
+    await f.collect({ ...policy, types: [...policy.types, { ...policy.types[0], category: 'image', extensions: ['png'] }] });
+    expect(f.accept.mock.calls.map(call => call[3])).toEqual([image]);
+  });
+
+  test.each([
+    { status: 'pending', deliveryStatus: 'saved' },
+    { status: 'succeeded', deliveryStatus: 'failed' },
+    { status: 'succeeded', deliveryStatus: 'saved', remoteRunId: 'older-run' },
+  ])('requires completed local image delivery in the current run: %j', async evidence => {
+    const f = fixture();
+    await f.prepare();
+    const image = path.join(f.workspace, 'kitten.png');
+    f.write('image bytes', image);
+    f.message('call', 'tool_use', '', { toolName: 'lobsterai_image_generate', toolUseId: 'img' });
+    f.message('result', 'tool_result', '', { toolUseId: 'img', isFinal: true, remoteRunId: evidence.remoteRunId ?? 'run1',
+      toolResultDetails: { ...evidence, assets: [{ type: 'image', filePath: image }] } });
+    f.finish({ withoutTools: true, linkedPath: image });
+    await f.collect({ ...policy, types: [{ ...policy.types[0], category: 'image', extensions: ['png'] }] });
+    expect(f.accept).not.toHaveBeenCalled();
+  });
+
   test('optional preparation never waits for a stuck directory scan or publishes unverified output', async () => {
     const f = fixture();
     vi.spyOn(fs.promises,'lstat').mockImplementation(() => new Promise<fs.Stats>(() => {}));
@@ -159,6 +190,17 @@ describe('delivered files require live preparation and current successful-run ev
     if (matches) expect(f.accept).toHaveBeenCalledWith('s', 'final', 'run1', entry,
       expect.objectContaining({ sizeBytes: String(Buffer.byteLength(html)), sha256: expect.any(String) }), expect.any(Function));
     else expect(f.accept).not.toHaveBeenCalled();
+  });
+
+  test('skips a plain output folder without retrying its missing website index', async () => {
+    const f = fixture(), folder = path.join(f.workspace, 'reports');
+    await f.prepare();
+    fs.mkdirSync(folder);
+    f.write('Report content');
+    f.finish({ assistantText: `[folder](${folder}) [report](${f.source})` });
+    await f.collect({ ...policy, features: { ...policy.features, htmlPreviewBundle: true } });
+    expect(f.access).not.toHaveBeenCalledWith(path.join(folder, 'index.html'));
+    expect(f.accept).toHaveBeenCalledTimes(1);
   });
 
   test.each([false, true])('accepts a new or overwritten explicit deliverable (overwrite=%s)', async overwrite => {
@@ -637,15 +679,113 @@ describe('relative final Word deliveries retain run and directory evidence', () 
     expect(f.accept.mock.calls[0][3]).toBe(control);
   });
 
-  test.each(['nested/工作简报.docx', '../工作简报.docx'])('does not expand baseline roots to %s', async relativePath => {
-    const f = fixture(), filePath = path.resolve(f.workspace, relativePath);
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  test('delivers a new file in an existing project directory while leaving old and outside references local', async () => {
+    const f = fixture(), folder = path.join(f.workspace, 'nested');
+    fs.mkdirSync(folder);
+    const old = path.join(folder, '历史.docx'), fresh = path.join(folder, '工作简报.docx');
+    f.write('old document', old);
     await f.prepare();
-    f.write('outside direct baseline files', filePath);
-    f.finish({ assistantText: `[工作简报](${relativePath})` });
+    // In an existing directory, the birth time must fall unambiguously after the baseline.
+    await new Promise(resolve => setTimeout(resolve, 5));
+    f.write('new document', fresh);
+    f.write('outside document', path.resolve(f.workspace, '../外部.docx'));
+    f.finish({ assistantText: '[工作简报](nested/工作简报.docx) [历史](nested/历史.docx) [外部](../外部.docx)' });
     await f.collect(rules);
-    expect(f.accept).not.toHaveBeenCalled();
+    expect(f.accept.mock.calls.map(call => call[3])).toEqual([fresh]);
   });
+
+  test('ignores old files moved into a new folder, aliases and hidden or unmentioned files alongside the deliverable', async () => {
+    const f = fixture(), folder = path.join(f.workspace, '项目'), old = path.join(f.workspace, '历史.docx');
+    f.write('old document', old);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await f.prepare();
+    fs.mkdirSync(path.join(folder, '.private'), { recursive: true });
+    const fresh = path.join(folder, '汇报.docx'), moved = path.join(folder, '历史.docx');
+    f.write('final', fresh);
+    fs.renameSync(old, moved);
+    const draft = path.join(folder, '草稿.docx');
+    f.write('draft', draft);
+    fs.linkSync(draft, path.join(folder, '副本.docx'));
+    fs.symlinkSync(fresh, path.join(folder, '别名.docx'));
+    f.write('hidden', path.join(folder, '.private', '秘密.docx'));
+    f.finish({ assistantText: '[交付](项目/汇报.docx) [旧稿](项目/历史.docx) [副本](项目/副本.docx) [别名](项目/别名.docx) [引用](项目/.private/秘密.docx)' });
+    await f.collect(rules);
+    expect(f.accept.mock.calls.map(call => call[3])).toEqual([fresh]);
+  });
+});
+
+describe('generated media delivery', () => {
+  const rules = { ...policy, types: [...policy.types, { ...policy.types[0], category: 'image', extensions: ['png'] }] };
+
+  test.each([true, false])('publishes exactly the saved output of a successful media tool (linked=%s)', async linked => {
+    const f = fixture(), png = path.join(f.workspace, '海报.png'), other = path.join(f.workspace, '参考.png');
+    await f.prepare();
+    f.write('generated image', png); f.write('unrelated', other);
+    for (const action of ['generate', 'status']) {
+      f.message(action, 'tool_use', '', { toolUseId: action, toolName: 'lobsterai_image_generate', toolInput: { action } });
+      f.message(action + '-result', 'tool_result', '', { toolUseId: action, isFinal: true,
+        toolResultDetails: { status: 'succeeded', ...(action === 'status' ? { deliveryStatus: 'saved', mediaType: 'image' } : {}),
+          assets: [{ type: 'image', filePath: png }] } });
+    }
+    f.finish({ withoutTools: true, assistantText: linked ? '![海报](海报.png) [参考](参考.png)' : '海报已生成。' });
+    await f.collect(rules);
+    expect(f.accept.mock.calls.map(call => [call[1], call[3]])).toEqual([['final', png]]);
+  });
+
+  test('accepts the default video generate action and a saved localPath without a Markdown link', async () => {
+    const f = fixture(), video = path.join(f.workspace, '成片.mp4');
+    await f.prepare();
+    f.write('video bytes', video);
+    f.message('call', 'tool_use', '', { toolUseId: 'video', toolName: 'lobsterai_video_generate', toolInput: { prompt: 'clip' } });
+    f.message('result', 'tool_result', '', { toolUseId: 'video', isFinal: true, toolResultDetails: { status: 'succeeded',
+      deliveryStatus: 'saved', mediaType: 'video', assets: [{ type: 'video', localPath: video }] } });
+    f.finish({ withoutTools: true, assistantText: '视频生成完成。' });
+    await f.collect({ ...rules, artifactPreview: { version: '1',
+      types: [{ previewKind: 'video', extensions: ['mp4'], maxFileBytes: '10485760' }] } });
+    expect(f.accept.mock.calls.map(call => call[3])).toEqual([video]);
+  });
+
+  test.each(['rendered', 'wrong-output', 'edited-result'])('admits an overwritten screenshot only with its exact render result (%s)', async scenario => {
+    const f = fixture(), folder = path.join(f.workspace, '_work');
+    fs.mkdirSync(folder);
+    const png = path.join(folder, 'final.png'), draft = path.join(folder, 'draft.png');
+    f.write('old screenshot', png);
+    await f.prepare();
+    await new Promise(resolve => setTimeout(resolve, 5));
+    f.write('rendered screenshot', png); f.write('draft screenshot', draft);
+    f.message('call', 'tool_use', '', { toolUseId: 'render', toolName: 'lobsterai_render_html_to_image',
+      toolInput: { items: [{ outputPath: png }, { outputPath: draft }] } });
+    const results = (scenario === 'wrong-output' ? [draft] : [png, draft]).map(outputPath => ({ outputPath }));
+    f.message('result', 'tool_result', JSON.stringify({ ok: true, results }), { toolUseId: 'render', isFinal: true });
+    f.finish({ withoutTools: true, assistantText: '![最终效果](_work/final.png)' });
+    if (scenario === 'edited-result') f.recordArtifact.mockImplementationOnce(async () => {
+      f.db.prepare("UPDATE cowork_messages SET content='{}' WHERE id='result'").run();
+      return true;
+    });
+    await f.collect(rules);
+    expect(f.accept.mock.calls.map(call => call[3])).toEqual(scenario === 'rendered' ? [png] : []);
+  });
+
+  test.each(['failed', 'unsaved', 'other-run', 'other-tool', 'other-call', 'list', 'url-only', 'wrong-type', 'old-file', 'revoked'])(
+    'requires a current successful local media output (%s)', async reason => {
+      const f = fixture(), png = path.join(f.workspace, 'result.png');
+      if (reason === 'old-file') f.write('earlier output', png);
+      await f.prepare();
+      if (reason !== 'old-file') f.write('fresh file', png);
+      f.message('call', 'tool_use', '', { toolName: reason === 'other-tool' ? 'read_image' : 'lobsterai_image_generate',
+        toolUseId: 'native', toolInput: { action: reason === 'list' ? 'list' : 'status' } });
+      f.message('result', 'tool_result', '', { toolUseId: reason === 'other-call' ? 'different' : 'native',
+        remoteRunId: reason === 'other-run' ? 'previous' : 'run1', isFinal: true, isError: reason === 'failed',
+        toolResultDetails: { status: 'succeeded', deliveryStatus: reason === 'unsaved' ? 'pending' : 'saved',
+          assets: [{ type: reason === 'wrong-type' ? 'video' : 'image', ...(reason === 'url-only' ? { url: png } : { localPath: png }) }] } });
+      f.finish({ withoutTools: true, assistantText: '![result](result.png)' });
+      if (reason === 'revoked') f.recordArtifact.mockImplementationOnce(async () => {
+        f.db.prepare("DELETE FROM cowork_messages WHERE id='result'").run();
+        return true;
+      });
+      await f.collect(rules);
+      expect(f.accept).not.toHaveBeenCalled();
+    });
 });
 
 describe('negotiated UTF-8 artifact discovery', () => {

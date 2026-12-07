@@ -23,6 +23,7 @@ const sameIdentity = (left: SettingsIdentity, right: SettingsIdentity): boolean 
 );
 
 const confirmsChanges = (state: RemoteSettingsState, changes: RemoteConfigureRequest): boolean => {
+  if ((state.initializationFailure || state.accountTransitionPending) && (changes.enabled || changes.cloudSyncEnabled || changes.remoteControlEnabled)) return false;
   if ((changes.enabled === false || changes.cloudSyncEnabled === false) && state.localDisableUnsaved) return false;
   const fields = ['enabled', 'cloudSyncEnabled', 'remoteControlEnabled', 'keepAwakeEnabled', 'name'] as const;
   const changedFields = fields.filter(field => changes[field] !== undefined);
@@ -171,6 +172,10 @@ export class RemoteSettingsService {
       if (error instanceof Error && error.message.includes(RemoteSettingsError.AccountChanged)) {
         this.invalidate();
         this.update({ error: RemoteSettingsError.AccountChanged });
+        return false;
+      }
+      if (error instanceof Error && error.message.includes(RemoteSettingsError.AccountNotReady)) {
+        this.update({ error: RemoteSettingsError.AccountNotReady });
         return false;
       }
       return await this.reconcile(initial, changes, generation);

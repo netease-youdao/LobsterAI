@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { OwnershipAction, OwnershipTargetKind } from '../../shared/ownership/constants';
-import { REMOTE_PROTOCOL_VERSION, RemoteCapability, type RemoteOwner } from '../../shared/remote/constants';
+import { REMOTE_PROTOCOL_VERSION, RemoteCapability, RemoteHistoryRestore, type RemoteOwner } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteReplyCapability, RemoteReplyModelLabelCapability } from '../../shared/remote/reply';
 import { RemoteRetention, type RetentionState } from '../../shared/remote/retention';
@@ -11,6 +11,7 @@ import { AgentOwnerStore } from '../agentOwnership';
 import { OwnershipAssociationService } from '../ownershipAssociation';
 import { OwnershipOperationGate } from '../ownershipOperationGate';
 import { RemoteBridge } from './remoteBridge';
+import { saveCloudSyncStartupPreference } from './remoteStartupPreference';
 import { RemoteStore } from './remoteStore';
 import { RemoteSyncAdmissionBudgetError } from './remoteSyncAdmission';
 import { remoteSyncTargetId } from './remoteSyncTargetStore';
@@ -82,6 +83,48 @@ function fixture(initialTarget: RemoteSyncTargetIdentity | null = targetA) {
 afterEach(() => { for (const dispose of disposables.splice(0).reverse()) dispose(); });
 
 describe('remote synchronization follows the effective service', () => {
+  it('registers a recovered device with existing sync consent and uploads a new task without enabling remote control', async () => {
+    const f = fixture();
+    f.bridge.deps.requiresExplicitEnable = true;
+    f.bridge.deps.recoveredStartupHistory = true;
+    f.store.put(RemoteHistoryRestore.NewTasksOnly, true);
+    saveCloudSyncStartupPreference(f.store, owner, f.deps.getApiBaseUrl(), { cloudSyncEnabled: true, remoteControlEnabled: false });
+    f.bridge.owner = null;
+    f.bridge.accountChanged();
+    const fallback = f.request.getMockImplementation()!;
+    f.request.mockImplementation(async (actor, pathname, init) => {
+      if (pathname.endsWith('/sync/imports') && init.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        return response({ state: 'committed', importId: body.importId, sessionId: body.sessionId,
+          manifestHash: body.manifest.manifestHash, committedSourceSeq: body.baseSourceSeq, committedSeq: '2' });
+      }
+      return fallback(actor, pathname, init);
+    });
+    await f.bridge.ensureRegistration();
+    expect(f.bridge.settings()).toMatchObject({ enabled: true, remoteControlEnabled: false });
+    await f.bridge.writeSettings();
+    expect(f.request.mock.calls.some(([, url, init]) => url.endsWith('/settings') && init.method === 'PATCH')).toBe(true);
+    f.store.transaction(() => {
+      f.db.prepare('INSERT INTO cowork_sessions VALUES (?,?,1,1,?)').run('after-recovery', 'New task', 'idle');
+      f.store.assignNew('after-recovery', owner, 'local_create');
+    });
+    f.bridge.generation = 'connected';
+    await f.bridge.syncSessions();
+    const uploads = f.request.mock.calls.filter(([, url, init]) => url.endsWith('/sync/imports') && init.method === 'POST');
+    expect(uploads.map(([, , init]) => JSON.parse(String(init.body)).localSessionId)).toEqual(['after-recovery']);
+    expect(f.store.sync('after-recovery')).toMatchObject({ needs_snapshot: 0, ack_seq: f.store.sync('after-recovery')?.source_seq });
+    expect(f.deps.execute).not.toHaveBeenCalled();
+  });
+  it('retains the original target settings policy for an existing identity recovery', async () => {
+    const f = fixture();
+    f.bridge.deps.requiresExplicitEnable = true;
+    f.store.put(RemoteHistoryRestore.NewTasksOnly, true);
+    saveCloudSyncStartupPreference(f.store, owner, f.deps.getApiBaseUrl(), { cloudSyncEnabled: true, remoteControlEnabled: false });
+    f.bridge.owner = null;
+    f.bridge.accountChanged();
+    await f.bridge.ensureRegistration();
+    expect(f.bridge.settings().enabled).toBe(false);
+  });
   it('reconnects after an address change but preserves verified same-service progress', async () => {
     const f = fixture(); f.seed();
     await f.bridge.ensureRegistration();

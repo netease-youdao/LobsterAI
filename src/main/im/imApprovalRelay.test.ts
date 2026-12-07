@@ -160,6 +160,22 @@ describe('ImApprovalRelay', () => {
     relay.dispose();
   });
 
+  test('denies the pending approval when access changes while acknowledging an IM reply', async () => {
+    const runtime = new FakeRelayRuntime();
+    let canAccess = true;
+    const sendReply = vi.fn(async () => {});
+    const relay = new ImApprovalRelay({ runtime, sendReply });
+    relay.registerActiveRoute({ sessionId: 'session-1', queueKey: 'queue', platform: 'feishu',
+      instanceId: 'bot', chatId: 'peer', chatType: 'direct', canAccess: () => canAccess });
+    const requestId = DSH_APPROVAL_REQUEST_ID_PREFIX + 'switch';
+    runtime.emit('permissionRequest', 'session-1', { requestId, toolName: 'bash', toolInput: {} });
+    sendReply.mockImplementationOnce(async () => { canAccess = false; });
+    const result = await relay.tryHandleInboundReply('queue', { text: '1' });
+    expect(result.decision).toBe(ImApprovalDecision.Deny);
+    expect(runtime.respondToPermission).toHaveBeenCalledWith(requestId, expect.objectContaining({ behavior: 'deny' }));
+    relay.dispose();
+  });
+
   test('notifies IM when resolved on desktop and auto-denies on timeout', async () => {
     vi.useFakeTimers();
     const runtime = new FakeRelayRuntime();

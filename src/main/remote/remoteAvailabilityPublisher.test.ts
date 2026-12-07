@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -7,7 +9,7 @@ import { RemoteSyncHealthStatus, RemoteSyncLaneStatus } from '../../shared/remot
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { remoteTelemetryHasRequired, sanitizeRemoteTelemetryFields } from '../../shared/remote/telemetry';
 import { AgentOwnerStore } from '../agentOwnership';
-import { payloadHash } from './canonical';
+import { payloadHash, stableJson } from './canonical';
 import { RemoteAgentCatalog, type RemoteExpertAvatars } from './remoteAgentCatalog';
 import { RemoteAnnotationDisplayVersion } from './remoteAnnotationText';
 import { type AvailabilityContext,RemoteAvailabilityPublisher } from './remoteAvailabilityPublisher';
@@ -72,6 +74,43 @@ function fixture() {
   const live = (): Promise<void> => (publisher as any).live(context);
   return { db, store, owner, context: context!, setContext: (value: AvailabilityContext | null) => { context = value; }, request, publisher, controls, live };
 }
+
+describe('live tool output wire hashing', () => {
+  it.each([false, true])('recovers legacy control escapes without replaying an immutable ID (attempted=%s)', async attempted => {
+    const f = fixture();
+    f.context.publicationResolutionSupported = true;
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    // Include both a real terminal escape and the literal text a command printed.
+    const text = '\u001b[31m red ' + String.raw`\u001b`;
+    f.store.transaction(() => f.db.prepare('UPDATE cowork_messages SET content=? WHERE id=?').run(text, 'message'));
+    const { revision } = f.db.prepare('SELECT revision FROM remote_live_revisions WHERE object_id=?').get('message') as { revision: number };
+    const oldId = 'legacy-esc', payload = { preview: text };
+    const body = { publicationId: oldId, objectKind: 'message', objectId: 'message', sourceObjectRevision: String(revision),
+      sessionId: state.sessionId, writerGeneration: state.writerGeneration, payload, payloadHash: payloadHash(payload) };
+    f.publisher.ledger.saveRequest({ key: oldId, scope: f.context.scope, localId: 'local', lane: 'live', body,
+      pathname: '/sync/live-projections', method: 'POST', version: 3, lookup: null, lookupVersion: 3, createdAt: 1, attempted });
+    const ordinary = f.request.getMockImplementation()!;
+    f.request.mockClear().mockImplementation(async (...args) => {
+      if (args[0].endsWith('/resolve')) {
+        const { mode: _mode, connectionGeneration: _generation, ...business } = args[2];
+        return { publicationId: oldId, sessionId: state.sessionId, writerGeneration: state.writerGeneration,
+          state: 'sealed_unpublished', sealId: 'seal', resolutionRequestHash: payloadHash({ ...business, publicationId: oldId }) };
+      }
+      return ordinary(...args);
+    });
+    for (let i = 0; i < 4; i++) { (f.publisher as any).liveScan.clear(); await f.live(); }
+    const posts = f.request.mock.calls.filter(([route]) => route === '/sync/live-projections');
+    expect(posts).toHaveLength(1);
+    const replacement = posts[0][2];
+    expect(replacement.publicationId).not.toBe(oldId);
+    expect(replacement.payload.preview).toBe(text);
+    const jackson = stableJson(replacement.payload).replaceAll(String.raw`\u001b[31m`, String.raw`\u001B[31m`);
+    expect(replacement.payloadHash).toBe(createHash('sha256').update(jackson).digest('hex'));
+    expect(f.publisher.ledger.hasPendingObject(f.context.scope, 'local', 'message', 'message')).toBe(false);
+    expect(f.request.mock.calls.filter(([route]) => route.endsWith('/resolve'))).toHaveLength(attempted ? 1 : 0);
+  });
+});
 
 describe('pre-upgrade publication privacy', () => {
   it.each([[false, true], [true, true], [false, false]])('reconciles a sealed live object with resolution support=%s and attempted=%s', async (supported, attempted) => {
@@ -962,6 +1001,130 @@ it('reconciles a superseded saved checkpoint by aborting the original recovery b
   expect(f.store.history.operation(historyContext,'old-recovery')?.state).toBe('complete');
   expect(f.store.history.pending(historyContext)).toEqual([]);
   expect(f.publisher.controlReady('local')).toBe(true);
+});
+
+describe('phone run evidence in the initial control checkpoint', () => {
+  const runId = 'reserved-phone-run';
+  function phoneActivation(f: ReturnType<typeof fixture>) {
+    const normal = f.request.getMockImplementation()!;
+    return async (...args: Parameters<typeof normal>) => args[0] === '/sync/mode-activations'
+      ? { ...await normal(...args), pendingRunIds: [runId] } : normal(...args);
+  }
+
+  it('waits for dispatch before freezing or sending the declared run', async () => {
+    const f = fixture();
+    f.store.beginRun('local', runId, 'phone-command');
+    f.request.mockImplementation(phoneActivation(f));
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    expect(f.publisher.ledger.request(`${state.operationId}:checkpoint`)).toBeNull();
+    expect(f.request.mock.calls.map(call => call[0])).toEqual(['/sync/mode-activations']);
+    f.store.markRunDispatched('local');
+    await f.controls();
+    expect(f.publisher.controlReady('local')).toBe(true);
+    const records = f.request.mock.calls.find(call => call[0].endsWith('/parts/0'))![2].records;
+    expect(records).toEqual(expect.arrayContaining([
+      expect.objectContaining({ eventType: 'run.updated', payload: expect.objectContaining({ run: expect.objectContaining({ runId }) }) }),
+    ]));
+  });
+
+  it('keeps an unclaimed command private without delaying unrelated control publication', async () => {
+    const f = fixture();
+    const normal = f.request.getMockImplementation()!;
+    f.store.beginRun('local', runId, 'phone-command');
+    f.request.mockImplementation(async (...args) => args[0] === '/sync/mode-activations'
+      ? { ...await normal(...args), pendingCommands: [{ runId, status: 'accepted', claimId: null }] }
+      : normal(...args));
+    await f.controls();
+    expect(f.publisher.controlReady('local')).toBe(true);
+    const begin = f.request.mock.calls.find(call => call[0] === '/control/bootstrap')![2];
+    expect(begin.pendingRunIds).toEqual([]);
+    const records = f.request.mock.calls.find(call => call[0].endsWith('/parts/0'))![2].records;
+    expect(records.map((record: { eventType: string }) => record.eventType)).toEqual(['session.upsert']);
+    expect(records[0].payload.session.run).toBeNull();
+  });
+
+  it('fences a pre-upgrade history intent that persisted an incomplete snapshot before bootstrap', async () => {
+    const f = fixture();
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    const context = { scope: state.scope, localId: state.localId, sessionId: state.sessionId,
+      writerGeneration: state.writerGeneration, owner: f.owner, deviceId: f.context.deviceId };
+    f.store.history.prepare(context);
+    const id = 'old-history-recovery';
+    f.store.history.sealOperation({ id, context, kind: 'recovery', request: {
+      checkpointState: { ...state, operationId: 'old-history-checkpoint', pendingRunIds: [runId] },
+      snapshot: { records: [], revision: '1' }, extra: {}, begin: { recoveryId: id },
+    } });
+    let recoveryId = 'another-recovery';
+    f.request.mockClear().mockImplementation(async path => {
+      expect(path).toBe(`/sync/recoveries/${id}/abort`);
+      return { recoveryId, state: 'aborted' };
+    });
+    await (f.publisher as any).history(f.context);
+    expect(f.store.history.pending(context).map(item => item.id)).toContain(id);
+    recoveryId = id;
+    (f.publisher as any).historyRetry.clear();
+    await (f.publisher as any).history(f.context);
+    expect(f.store.history.pending(context)).toEqual([]);
+    expect(f.request.mock.calls.map(call => call[0])).toEqual(Array(2).fill(`/sync/recoveries/${id}/abort`));
+    expect(f.publisher.controlReady('local')).toBe(true);
+  });
+
+  it.each(['aborted', 'committed'])('reconciles an old incomplete checkpoint after dispatch and a matching %s receipt', async terminal => {
+    const f = fixture();
+
+    const normal = f.request.getMockImplementation()!;
+    const conflict = Object.assign(new Error('missing run'), { httpStatus: 409, code: 47003,
+      data: { reasonDetail: 'PENDING_CONTROL_EVIDENCE_MISSING' } });
+    f.store.beginRun('local', runId, 'phone-command');
+    f.request.mockImplementation(async (...args) => {
+      if (args[0] === '/control/bootstrap') throw new TypeError('begin did not reach server');
+      return normal(...args);
+    });
+    await f.controls();
+    // Recreate the pre-upgrade ledger: begin declared the run but the sealed part omitted it.
+    const ledger = f.publisher.ledger, state = ledger.session(f.context.scope, 'local')!;
+    const old = state.operationId, begin = ledger.request(`${old}:begin`)!;
+    ledger.saveSession({ ...state, pendingRunIds: [runId], requiredRunIds: [runId] });
+    ledger.complete(begin.key);
+    ledger.saveRequest({ ...begin, body: { ...begin.body, pendingRunIds: [runId] } });
+    let receiptId = 'different-operation';
+    let committed: Awaited<ReturnType<typeof normal>> | undefined;
+    f.request.mockImplementation(async (...args) => {
+      if (args[0] === `/control/operations/${old}` && committed) return committed;
+      if (args[0] === `/control/bootstrap/${old}/abort`) {
+        if (receiptId === old && terminal === 'committed') {
+          committed = await normal(`/control/bootstrap/${old}/commit`, 'POST', args[2]);
+          return committed;
+        }
+        return { operationId: receiptId, sessionId: state.sessionId, state: 'aborted' };
+      }
+      if (args[0] === `/control/bootstrap/${old}/commit`) throw conflict;
+      if (args[0] === '/sync/mode-activations') return { ...await normal(...args), pendingRunIds: [runId] };
+      return normal(...args);
+    });
+    async function retry() {
+      (f.publisher as any).failures.clear();
+      await f.controls();
+    }
+    await retry();
+    expect(f.request.mock.calls.some(call => call[0].endsWith('/abort'))).toBe(false);
+    f.store.markRunDispatched('local');
+    await retry();
+    expect(ledger.session(f.context.scope, 'local')?.operationId).toBe(old);
+    expect(f.request.mock.calls.some(call => call[0].endsWith('/abort'))).toBe(true);
+    receiptId = old;
+    await retry();
+    if (terminal === 'aborted') {
+      expect(ledger.session(f.context.scope, 'local')?.phase).toBe('activating');
+      await retry();
+      expect(ledger.session(f.context.scope, 'local')?.operationId).not.toBe(old);
+    } else {
+      expect(ledger.session(f.context.scope, 'local')?.operationId).toBe(old);
+    }
+    expect(f.publisher.controlReady('local')).toBe(true);
+  });
 });
 
 it('reconciles an expired initial baseline and activates a new immutable checkpoint', async () => {

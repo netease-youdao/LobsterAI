@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 
 import { RemoteInitializationFailure, RemoteSecurityJournalFile } from '../../shared/remote/constants';
+import { decryptProfileValue } from './remoteProfileCipher';
 
 export interface RemoteIdentity {
   installationId: string; deviceKey: string; databaseId: string;
@@ -71,7 +72,7 @@ function encrypt(cipher: IdentityCipher, value: string): Buffer {
   catch { throw new RemoteIdentityError(RemoteInitializationFailure.SecureStorageUnavailable); }
 }
 
-function parseIdentity(value: string): RemoteIdentity {
+export function parseIdentity(value: string): RemoteIdentity {
   try {
     const parsed = JSON.parse(value) as RemoteIdentity;
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
@@ -85,7 +86,7 @@ function parseIdentity(value: string): RemoteIdentity {
   } catch { throw new RemoteIdentityError(RemoteInitializationFailure.IdentityInvalid); }
 }
 
-function identityDirectory(appData: string, userData: string): string {
+export function identityDirectory(appData: string, userData: string): string {
   try {
     const profile = createHash('sha256').update(fs.realpathSync(userData)).digest('hex');
     return path.join(appData, 'LobsterAI-remote-identity', profile);
@@ -175,9 +176,9 @@ export function matchesRestoreIdentity(appData: string, userData: string, cipher
       if (!anchor || anchor.pending !== null || anchor.committed?.sequence !== (core?.sequence ?? 0)
         || anchor.committed?.recordDigest !== (core?.recordDigest ?? '0'.repeat(64))) return false;
     }
-    return !!identity && parseIdentity(decrypt(cipher, identity)).databaseId === databaseId
+    return !!identity && parseIdentity(decryptProfileValue(dir, cipher, identity)).databaseId === databaseId
       && typeof checkpoint === 'number' && Number.isSafeInteger(checkpoint) && checkpoint >= 0
-      && (fence ? decrypt(cipher, fence) : '0') === String(checkpoint);
+      && (fence ? decryptProfileValue(dir, cipher, fence) : '0') === String(checkpoint);
   } catch { return false; }
 }
 

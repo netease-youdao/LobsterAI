@@ -5,7 +5,7 @@ import {
   type RemoteConnectionsSnapshot,
   type RemoteDeviceConnection,
 } from '../../shared/remote/connections';
-import { type RemoteSettingsApi, type RemoteSettingsState } from '../../shared/remote/constants';
+import { REMOTE_DEVICE_RETIRED_CODE, type RemoteSettingsApi, type RemoteSettingsState } from '../../shared/remote/constants';
 import { type RemoteSettingsService,remoteSettingsService } from './remoteSettings';
 
 type ConnectionAction = typeof ConnectionAction[keyof typeof ConnectionAction];
@@ -88,7 +88,8 @@ export class RemoteDeviceConnectionsService {
     const identity = state?.owner && state.accountEpoch
       ? JSON.stringify([state.accountEpoch, state.owner.userId, state.owner.scopeKey]) : '';
     const cloudSyncEnabled = Boolean(state?.cloudSyncEnabled ?? state?.enabled);
-    const enabled = Boolean(identity && cloudSyncEnabled && !state?.initializationFailure && state?.errorCode !== 401 && state?.errorCode !== 40100
+    const enabled = Boolean(identity && cloudSyncEnabled && !state?.initializationFailure
+      && state?.errorCode !== 401 && state?.errorCode !== 40100 && state?.errorCode !== REMOTE_DEVICE_RETIRED_CODE
       && state?.deviceConnectionManagementSupported !== false);
     const localConnection = JSON.stringify([state?.deviceId, state?.connected, state?.connectionReason, state?.enabled]);
     const connectionChanged = this.localConnection !== localConnection;

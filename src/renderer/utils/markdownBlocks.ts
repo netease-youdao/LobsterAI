@@ -1,9 +1,21 @@
-export const LARGE_MARKDOWN_PROGRESSIVE_CHAR_THRESHOLD = 150 * 1024;
-export const LARGE_MARKDOWN_PROGRESSIVE_BLOCK_THRESHOLD = 120;
-export const LARGE_MARKDOWN_INITIAL_BLOCKS = 40;
-export const LARGE_MARKDOWN_LOAD_MORE_STEP = 40;
+export const MARKDOWN_CHUNK_TARGET_BLOCKS = 16;
+export const MARKDOWN_CHUNK_TARGET_CHARS = 8 * 1024;
+export const MARKDOWN_STREAMING_CHUNK_BLOCKS = 16;
+export const MARKDOWN_DEFERRED_HYDRATION_CHAR_THRESHOLD = 80 * 1024;
+export const MARKDOWN_IDLE_HYDRATION_CHAR_LIMIT = 300 * 1024;
+export const MARKDOWN_DEFERRED_INITIAL_CHUNKS = 4;
+export const MARKDOWN_DEFERRED_STEP_CHUNKS = 4;
 export const LARGE_MARKDOWN_SINGLE_BLOCK_SPLIT_THRESHOLD = 32 * 1024;
 export const LARGE_MARKDOWN_SINGLE_BLOCK_CHUNK_SIZE = 8 * 1024;
+
+const ATX_HEADING_LINE_RE = /^ {0,3}#{1,6}(?:[ \t]|$)/;
+const ESTIMATED_CHARS_PER_VISUAL_LINE = 56;
+const ESTIMATED_LINE_HEIGHT_PX = 24;
+const ESTIMATED_COMPACT_LINE_HEIGHT_PX = 20;
+const ESTIMATED_BLOCK_GAP_PX = 12;
+const ESTIMATED_COMPACT_BLOCK_GAP_PX = 4;
+const MIN_CHUNK_INTRINSIC_HEIGHT_PX = 80;
+const MAX_CHUNK_INTRINSIC_HEIGHT_PX = 3200;
 
 const INCREMENTAL_TAIL_BLOCK_COUNT = 2;
 
@@ -27,6 +39,24 @@ export interface MarkdownBlock {
   start: number;
   end: number;
   content: string;
+}
+
+export interface MarkdownChunk {
+  /** Stable key anchored to the first block's start offset in the document. */
+  key: string;
+  blocks: readonly MarkdownBlock[];
+  content: string;
+  charCount: number;
+  /** Initial height estimate (px) for CSS `contain-intrinsic-block-size`. */
+  estimatedHeight: number;
+}
+
+export interface StreamingMarkdownChunk {
+  /** Stable key anchored to chunk slot and first block start offset. */
+  key: string;
+  blocks: readonly MarkdownBlock[];
+  /** Initial height estimate (px) for CSS `contain-intrinsic-block-size`. */
+  estimatedHeight: number;
 }
 
 export interface MarkdownMetadataSummary {
@@ -522,10 +552,135 @@ export const splitOversizedPlainBlocks = (blocks: MarkdownBlock[]): MarkdownBloc
   return result;
 };
 
-export const shouldUseProgressiveMarkdown = (
-  content: string,
-  blocks?: readonly MarkdownBlock[],
+const isSingleHeadingBlock = (blockContent: string): boolean => (
+  !blockContent.includes('\n') && ATX_HEADING_LINE_RE.test(blockContent)
+);
+
+/**
+ * Estimates the vertical pixel footprint of a batch of Markdown blocks so
+ * `content-visibility: auto` chunks reserve a realistic scrollbar height before
+ * first paint (`contain-intrinsic-block-size: auto <px>` replaces it with the
+ * measured height once laid out).
+ */
+export const estimateMarkdownBlocksHeight = (
+  blocks: readonly MarkdownBlock[],
+  compact = false,
+): number => {
+  if (blocks.length === 0) return MIN_CHUNK_INTRINSIC_HEIGHT_PX;
+
+  const lineHeight = compact ? ESTIMATED_COMPACT_LINE_HEIGHT_PX : ESTIMATED_LINE_HEIGHT_PX;
+  const blockGap = compact ? ESTIMATED_COMPACT_BLOCK_GAP_PX : ESTIMATED_BLOCK_GAP_PX;
+  let visualLines = 0;
+
+  for (const block of blocks) {
+    const text = block.content;
+    let lineStart = 0;
+    while (lineStart <= text.length) {
+      const nl = text.indexOf('\n', lineStart);
+      const lineEnd = nl === -1 ? text.length : nl;
+      const lineLen = lineEnd - lineStart;
+      visualLines += Math.max(1, Math.ceil(lineLen / ESTIMATED_CHARS_PER_VISUAL_LINE));
+      if (nl === -1) break;
+      lineStart = nl + 1;
+    }
+  }
+
+  const rawHeight = visualLines * lineHeight + Math.max(0, blocks.length - 1) * blockGap;
+  return Math.max(
+    MIN_CHUNK_INTRINSIC_HEIGHT_PX,
+    Math.min(MAX_CHUNK_INTRINSIC_HEIGHT_PX, rawHeight),
+  );
+};
+
+/**
+ * Batches settled top-level blocks into moderate chunks (~16 blocks / ~8 KB) so
+ * long documents pay far fewer parser invocations and can skip offscreen layout
+ * and paint via CSS `content-visibility: auto`.
+ */
+export const groupMarkdownBlocksIntoChunks = (
+  blocks: readonly MarkdownBlock[],
+  compact = false,
+): MarkdownChunk[] => {
+  if (blocks.length === 0) return [];
+
+  const chunks: MarkdownChunk[] = [];
+  let currentBlocks: MarkdownBlock[] = [];
+  let currentChars = 0;
+
+  const flushChunk = (): void => {
+    if (currentBlocks.length === 0) return;
+    const content = currentBlocks.length === 1
+      ? currentBlocks[0].content
+      : currentBlocks.map(block => block.content).join('\n\n');
+    chunks.push({
+      key: `chunk-${currentBlocks[0].start}`,
+      blocks: currentBlocks,
+      content,
+      charCount: content.length,
+      estimatedHeight: estimateMarkdownBlocksHeight(currentBlocks, compact),
+    });
+    currentBlocks = [];
+    currentChars = 0;
+  };
+
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i];
+    const nextChars = currentChars + (currentBlocks.length > 0 ? 2 : 0) + block.content.length;
+    const wouldExceedBlocks = currentBlocks.length >= MARKDOWN_CHUNK_TARGET_BLOCKS;
+    const wouldExceedChars = nextChars > MARKDOWN_CHUNK_TARGET_CHARS;
+
+    if (currentBlocks.length > 0 && (wouldExceedBlocks || wouldExceedChars)) {
+      const lastBlock = currentBlocks[currentBlocks.length - 1];
+      const keepHeadingWithBody = (
+        isSingleHeadingBlock(lastBlock.content)
+        && currentBlocks.length === MARKDOWN_CHUNK_TARGET_BLOCKS
+        && nextChars <= MARKDOWN_CHUNK_TARGET_CHARS * 1.5
+      );
+      if (!keepHeadingWithBody) {
+        flushChunk();
+      }
+    }
+
+    currentBlocks.push(block);
+    currentChars += (currentBlocks.length > 1 ? 2 : 0) + block.content.length;
+  }
+
+  flushChunk();
+  return chunks;
+};
+
+/**
+ * Groups live-streaming blocks into fixed-index slots of 16 blocks so earlier
+ * frozen blocks never change container or remount as new blocks stream in.
+ */
+export const groupStreamingBlocksIntoChunks = (
+  blocks: readonly MarkdownBlock[],
+  compact = false,
+): StreamingMarkdownChunk[] => {
+  if (blocks.length === 0) return [];
+
+  const chunks: StreamingMarkdownChunk[] = [];
+  for (let i = 0; i < blocks.length; i += MARKDOWN_STREAMING_CHUNK_BLOCKS) {
+    const slice = blocks.slice(i, i + MARKDOWN_STREAMING_CHUNK_BLOCKS);
+    chunks.push({
+      key: `stream-chunk-${i}-${slice[0].start}`,
+      blocks: slice,
+      estimatedHeight: estimateMarkdownBlocksHeight(slice, compact),
+    });
+  }
+  return chunks;
+};
+
+/**
+ * Whether a settled document is large enough to benefit from automatic
+ * background/viewport chunk mounting so initial paint stays responsive.
+ * Normal and long replies (including short-paragraph articles with 120+ blocks
+ * but small byte size) mount all chunks immediately with zero truncation.
+ */
+export const shouldDeferMarkdownChunks = (
+  contentLength: number,
+  chunkCount: number,
 ): boolean => (
-  content.length > LARGE_MARKDOWN_PROGRESSIVE_CHAR_THRESHOLD
-  || (blocks !== undefined && blocks.length > LARGE_MARKDOWN_PROGRESSIVE_BLOCK_THRESHOLD)
+  contentLength > MARKDOWN_DEFERRED_HYDRATION_CHAR_THRESHOLD
+  && chunkCount > MARKDOWN_DEFERRED_INITIAL_CHUNKS
 );

@@ -24,7 +24,7 @@ function setup() {
   const decisions = new DshRemoteInteractions({ remote: store, currentOwner: () => actor, getSession: () => ({ id: 's', cwd: process.cwd() }),
     isCurrentTurn: () => true, evidence: { binding: () => ({ remoteRunId: 'run' }) } as unknown as DshRemoteTurnEvidence, ready: () => true,
     client: () => null, emit });
-  decisions.configure({ enabled: true, projectionSupported: true });
+  decisions.configure({ enabled: true, projectionSupported: true, questionsEnabled: true });
   const req: PermissionRequest = { requestId: 'req', toolUseId: 'call', toolName: 'bash', toolInput: {} };
   const resolve = vi.fn();
   const delivery = Promise.withResolvers<DshWaterfallReceipt>();
@@ -35,6 +35,13 @@ function setup() {
     args: { command: '/bin/pwd', workdir: process.cwd() } } };
   return { decisions, live, delivery, resolve, actor, emit, abortController, store };
 }
+
+test.each([false, true])('command approval registration follows its own capability (enabled: %s)', enabled => {
+  const { decisions, live } = setup();
+  decisions.configure({ enabled, projectionSupported: true, questionsEnabled: !enabled });
+  expect(decisions.register(live, 'approval', 'turn')).toBe(enabled);
+  expect(Boolean(decisions.approvals.getState('req'))).toBe(enabled);
+});
 
 test('a phone only wins the original approved operation after the actual owner receipt', async () => {
   const { decisions, live, delivery, resolve } = setup();
@@ -181,6 +188,22 @@ test('a native free-text question with omitted options can be answered on mobile
   expect(decisions.register(live, 'user-questions', 'turn')).toBe(true);
   expect(decisions.questions.getState('req')).toMatchObject({ remoteAllowed: true,
     questions: [{ questionId: 'note', options: [], isOther: true }] });
+});
+
+test('disabling remote questions before dispatch leaves desktop answering available', async () => {
+  const { decisions, live, resolve, delivery } = setup();
+  live.request.toolInput = { questions: [{ id: 'cleanup', question: 'Cleanup?', options: [{ label: 'Cache' }] }] };
+  expect(decisions.register(live, 'user-questions', 'turn')).toBe(true);
+  const state = decisions.questions.getState('req')!;
+  const answer = { behavior: 'allow' as const, updatedInput: { answers: { cleanup: ['Cache'] } } };
+  const result = await decisions.submitQuestion('req', answer, { source: 'mobile', submissionId: 'phone',
+    expectedVersion: state.questionVersion, operationDigest: state.operationDigest,
+    beforeDispatch: () => decisions.configure({ enabled: true, projectionSupported: true, questionsEnabled: false }) });
+  expect(result.kind).toBe('known_not_applied');
+  expect(resolve).not.toHaveBeenCalled();
+  const desktop = decisions.submitQuestion('req', answer);
+  delivery.resolve(DshWaterfallReceipt.Applied);
+  expect((await desktop).kind).toBe('confirmed');
 });
 
 test('multi-question DSH forms with single-option items, snake_case multi_select, and non-canonical IDs sync and round-trip cleanly', async () => {

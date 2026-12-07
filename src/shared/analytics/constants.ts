@@ -150,6 +150,7 @@ export const LogReporterEntry = {
 
 export const LogReporterSource = {
   OpenClawChannel: 'openclaw_channel',
+  DshChannel: 'dsh_channel',
   SettingsExperimental: 'settings_experimental',
 } as const;
 

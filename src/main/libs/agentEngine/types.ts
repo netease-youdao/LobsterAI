@@ -1,7 +1,7 @@
 import type { OpenClawSessionPatch } from '../../../common/openclawSession';
 import type { UsageContext } from '../../../shared/analytics/usage';
 import type { CoworkStagedAttachmentInput } from '../../../shared/attachments/types';
-import type { ApprovalDecisionOptions, ApprovalDecisionOutcome, ApprovalReconcileOptions, ApprovalState, DualApprovalConfiguration } from '../../../shared/cowork/approval';
+import type { ApprovalDecisionOptions, ApprovalDecisionOutcome, ApprovalReconcileOptions, ApprovalState, RemoteInteractionConfiguration } from '../../../shared/cowork/approval';
 import type { CoworkBrowserAnnotationMessageBatch } from '../../../shared/cowork/browserAnnotations';
 import type {
   CoworkBtwAbortResponse,
@@ -13,6 +13,7 @@ import type { CoworkImageAttachmentPayload } from '../../../shared/cowork/imageA
 import type { CoworkMessageEditRequest, CoworkMessageVersionSwitchRequest } from '../../../shared/cowork/messageEdit';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import type { CoworkSteerResponse } from '../../../shared/cowork/steer';
+import type { RetainedImPlatform } from '../../../shared/dshEngine/hostConstants';
 import type {
   KitReference,
   ResolvedKitCapabilities,
@@ -75,7 +76,7 @@ export interface CoworkRuntimeEvents {
   permissionRequest: (sessionId: string, request: PermissionRequest) => void;
   permissionResolved: (sessionId: string, requestId: string) => void;
   permissionState: (sessionId: string, state: ApprovalState) => void;
-  runTermination: (sessionId: string, requestId: string, status: 'succeeded' | 'failed' | 'cancelled' | 'interrupted') => void;
+  runTermination: (sessionId: string, requestId: string, status: 'succeeded' | 'failed' | 'cancelled' | 'interrupted', failure?: string) => void;
   complete: (sessionId: string, claudeSessionId: string | null) => void;
   error: (sessionId: string, error: string) => void;
   sessionStopped: (sessionId: string, turn?: CoworkStoppedTurn) => void;
@@ -174,6 +175,7 @@ export interface CoworkRemoteTurnOptions {
 }
 
 export type CoworkStartOptions = {
+  imPlatform?: RetainedImPlatform;
   imSessionTitle?: string;
   imDeliveryInstruction?: string;
   remoteTurn?: CoworkRemoteTurnOptions;
@@ -206,6 +208,7 @@ export type CoworkStartOptions = {
 };
 
 export type CoworkContinueOptions = {
+  imPlatform?: RetainedImPlatform;
   imSessionTitle?: string;
   imDeliveryInstruction?: string;
   remoteTurn?: CoworkRemoteTurnOptions;
@@ -304,7 +307,7 @@ export interface CoworkRuntime {
   listPendingPermissions?(): Array<{ sessionId: string; request: PermissionRequest }>;
   getApprovalSubmission?(submissionId: string): ApprovalDecisionOutcome | null;
   reconcileApprovalSubmission?(submissionId: string, options?: ApprovalReconcileOptions): Promise<ApprovalDecisionOutcome | null>;
-  configureDualApproval?(configuration: DualApprovalConfiguration): void;
+  configureDualApproval?(configuration: RemoteInteractionConfiguration): void;
   supportsDualApproval?(): boolean;
   supportsRemoteTurns?(): boolean;
   supportsRemoteQuestions?(): boolean;

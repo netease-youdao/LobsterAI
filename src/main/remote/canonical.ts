@@ -11,6 +11,15 @@ export function stableJson(value: unknown): string {
   throw new Error('Remote payload must contain finite JSON values');
 }
 export const payloadHash = (value: unknown): string => createHash('sha256').update(stableJson(value), 'utf8').digest('hex');
+/** Wire digests use the sorted JSON emitted by the server’s Jackson encoder. */
+export function serverCanonicalJson(value: unknown): string {
+  // Consume escaped backslashes as pairs so literal text such as "\\u001b" stays intact.
+  return stableJson(value).replace(/\\\\|\\u(00[01][a-f])/gu, (escape: string, controlCode?: string) =>
+    controlCode ? `\\u${controlCode.toUpperCase()}` : escape);
+}
+
+export const serverPayloadHash = (value: unknown): string => createHash('sha256').update(serverCanonicalJson(value), 'utf8').digest('hex');
+
 export const sameOwner = (a: { userId: string; scopeKey: string } | null, b: { userId: string; scopeKey: string } | null): boolean =>
   a !== null && b !== null && a.userId === b.userId && a.scopeKey === b.scopeKey;
 

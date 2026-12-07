@@ -1,10 +1,13 @@
 import { expect, it, vi } from 'vitest';
 
-import { RemoteIpc } from '../../../shared/remote/constants';
+import { RemoteInitializationFailure, RemoteIpc, RemoteSettingsError } from '../../../shared/remote/constants';
 
 const { handle } = vi.hoisted(() => ({ handle: vi.fn() }));
 vi.mock('electron', () => ({ ipcMain: { handle, on: vi.fn() }, dialog: {} }));
 
+import { MobileRemoteAccountFence } from '../../libs/mobileRemoteAccountFence';
+import { RemoteAccountTransition } from '../../remote/remoteAccountTransition';
+import { RemoteInitializationError } from '../../remote/remoteInitialization';
 import { registerRemoteHandlers } from './handlers';
 
 it('requires the current epoch before an access decision and fences the result after a same-user re-login', async () => {
@@ -24,3 +27,89 @@ it('requires the current epoch before an access decision and fences the result a
   await expect(decide(event, 'id', 'approve', 'first')).rejects.toThrow('Account changed');
   expect(bridge.decide).toHaveBeenCalledOnce();
 });
+
+it('only explicit enable recovers unreadable credentials, and a changed account cannot configure the new bridge', async () => {
+  handle.mockClear();
+  let epoch = 'before';
+  const frame = {};
+  const sender = { isDestroyed: () => false, mainFrame: frame };
+  const event = { sender, senderFrame: frame };
+  const state = { enabled: false };
+  const configure = vi.fn(async () => {});
+  const recovery = vi.fn(async () => ({ configure }));
+  registerRemoteHandlers({
+    sender: () => sender, owner: () => ({ userId: 'A', scopeKey: 'personal' }), epoch: () => epoch,
+    bridge: () => { throw new RemoteInitializationError(RemoteInitializationFailure.IdentityUnreadable); },
+    recoverForEnable: recovery, state: () => state, controller: () => ({ state: () => state, notify: vi.fn(), restoreKeepAwake: vi.fn() }),
+    sampleDisplay: vi.fn(), disable: vi.fn(), retryAccount: vi.fn(),
+  } as unknown as Parameters<typeof registerRemoteHandlers>[0]);
+  const submit = handle.mock.calls.find(([name]) => name === RemoteIpc.Configure)![1];
+  await submit(event, { retry: true, expectedAccountEpoch: epoch });
+  expect(recovery).not.toHaveBeenCalled();
+  await submit(event, { cloudSyncEnabled: true, expectedAccountEpoch: epoch });
+  expect(configure).toHaveBeenCalledOnce();
+  recovery.mockImplementationOnce(async () => { epoch = 'after'; return { configure }; });
+  await expect(submit(event, { cloudSyncEnabled: true, expectedAccountEpoch: epoch })).rejects.toThrow();
+  expect(configure).toHaveBeenCalledOnce();
+
+  recovery.mockImplementationOnce(async () => {
+    await submit(event, { cloudSyncEnabled: false, expectedAccountEpoch: epoch });
+    return { configure };
+  });
+  await expect(submit(event, { cloudSyncEnabled: true, expectedAccountEpoch: epoch })).rejects.toThrow('superseded');
+  expect(configure).toHaveBeenCalledOnce();
+});
+
+it.each(['ready', 'switched again', 'failed', 'disabled'] as const)(
+  'waits for the actual account transition before enabling: %s', async outcome => {
+    handle.mockClear();
+    const frame = {};
+    const sender = { isDestroyed: () => false, mainFrame: frame };
+    const event = { sender, senderFrame: frame };
+    let epoch = 'first';
+    let finish!: () => void;
+    const isolation = new Promise<void>(resolve => { finish = resolve; });
+    const fence = new MobileRemoteAccountFence(new RemoteAccountTransition());
+    const configure = vi.fn();
+    const bridge = vi.fn(() => ({ configure }));
+    const disable = vi.fn();
+    const recoverForEnable = vi.fn();
+    const retryAccount = vi.fn(() => fence.retry());
+    const transition = vi.fn(async () => {
+      await isolation;
+      if (outcome === 'failed') throw new Error('Account configuration unavailable');
+    });
+    fence.change(transition);
+    try {
+      registerRemoteHandlers({
+        sender: () => sender, epoch: () => epoch, owner: () => ({ userId: 'A', scopeKey: 'personal' }),
+        bridge, disable, retryAccount, recoverForEnable,
+        controller: () => ({ state: () => ({ enabled: true }), notify: vi.fn() }),
+      } as unknown as Parameters<typeof registerRemoteHandlers>[0]);
+      const submit = handle.mock.calls.find(([name]) => name === RemoteIpc.Configure)![1];
+      const request = submit(event, { cloudSyncEnabled: true, remoteControlEnabled: true, expectedAccountEpoch: epoch });
+      expect(retryAccount).toHaveBeenCalledOnce();
+      expect(bridge).not.toHaveBeenCalled();
+      if (outcome === 'switched again') {
+        epoch = 'next';
+        fence.change(async () => {});
+      }
+      if (outcome === 'disabled') {
+        await submit(event, { cloudSyncEnabled: false, expectedAccountEpoch: epoch });
+        expect(disable).toHaveBeenCalledOnce();
+      }
+      finish();
+      if (outcome === 'ready') {
+        await request;
+        expect(transition).toHaveBeenCalledOnce();
+        expect(configure).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cloudSyncEnabled: true, remoteControlEnabled: true }));
+      } else {
+        const reason = outcome === 'switched again' ? RemoteSettingsError.AccountChanged
+          : outcome === 'failed' ? RemoteSettingsError.AccountNotReady : 'superseded';
+        await expect(request).rejects.toThrow(reason);
+        expect(bridge).not.toHaveBeenCalled();
+      }
+      expect(recoverForEnable).not.toHaveBeenCalled();
+    } finally { finish(); fence.dispose(); }
+  },
+);

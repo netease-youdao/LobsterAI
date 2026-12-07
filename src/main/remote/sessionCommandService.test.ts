@@ -9,6 +9,7 @@ import { RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteQuestion } from '../../shared/remote/questions';
 import { RemoteTelemetryEvent } from '../../shared/remote/telemetry';
 import type { CoworkStore } from '../coworkStore';
+import { t } from '../i18n';
 import { ApprovalDecisionService } from '../libs/agentEngine/approvalDecisionService';
 import { type CoworkRuntime,CoworkRuntimeDiagnosticEvent } from '../libs/agentEngine/types';
 import { OwnershipOperationGate } from '../ownershipOperationGate';
@@ -141,6 +142,16 @@ for (const confirmed of [false, true]) it(`does not mutate a replacement run whe
   expect(remote.run('local')).toEqual(replacement);
 });
 
+
+it('publishes a safe model connection failure only for the matching DSH request', () => {
+  const { remote, runtime } = fixture();
+  remote.put('gatewayRun:local', { runId: 'request', remoteRunId: 'server-run', sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION });
+  const failure = 'terminated: other side closed (UND_ERR_SOCKET) at https://private.example?token=private';
+  runtime.emit('runTermination', 'local', 'earlier-request', 'failed', failure);
+  expect(remote.run('local')?.status).not.toBe('failed');
+  runtime.emit('runTermination', 'local', 'request', 'failed', failure);
+  expect(remote.run('local')).toMatchObject({ status: 'failed', error: { message: t('remoteModelConnectionInterrupted') } });
+});
 
 it('settles only the matching DSH prompt after untagged UI completion, failure, stop or a late native event', () => {
   const { remote, runtime } = fixture();

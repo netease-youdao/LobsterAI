@@ -1,9 +1,9 @@
 import { randomUUID } from 'crypto';
 
-import { type RemoteOwner, type RemoteSyncLanes, RemoteSyncLaneStatus } from '../../shared/remote/constants';
+import { type RemoteOwner, RemoteRunStatus, type RemoteSyncLanes, RemoteSyncLaneStatus } from '../../shared/remote/constants';
 import { RemoteDeletion } from '../../shared/remote/deletions';
 import { getLanguage } from '../i18n';
-import { payloadHash, sameOwner, stableJson } from './canonical';
+import { payloadHash, sameOwner, serverPayloadHash, stableJson } from './canonical';
 import { annotationRepairCandidates } from './remoteAnnotationRepair';
 import { RemoteAnnotationDisplayVersion } from './remoteAnnotationText';
 import { type AvailabilityRecoveryIdentity, AvailabilityRecoveryLane, availabilityRecoveryMetadataValid, RemoteAvailabilityAutoRecovery } from './remoteAvailabilityAutoRecovery';
@@ -47,6 +47,8 @@ interface Dependencies {
 const recordKey = (record: { eventType: string; payload: Record<string, any> }): string => `${record.eventType}:${record.payload.run?.runId
   || record.payload.messageId || record.payload.approval?.approvalId || record.payload.question?.questionId || record.payload.session?.sessionId || ''}`;
 const CONTROL_TURN_YIELDED = 'REMOTE_CONTROL_TURN_YIELDED';
+const SEALED_HISTORY_RUN_MISSING = 'REMOTE_SEALED_HISTORY_RUN_MISSING';
+const BOOTSTRAP_RUN_SET_STALE = 'REMOTE_BOOTSTRAP_RUN_SET_STALE';
 const CONTEXT_CHANGED = 'REMOTE_AVAILABILITY_CONTEXT_CHANGED';
 const publisherEpoch = Symbol('publisherEpoch');
 const recoveredBootstrapReceipt = Symbol('recoveredBootstrapReceipt');
@@ -618,12 +620,18 @@ export class RemoteAvailabilityPublisher {
       mirrorAvailabilityDeletionIdentity(this.deps.store, context, state);
     rememberAvailabilityDeletionBinding(this.deps.store, context, state);
     if (state.phase === 'bootstrap') {
-      if (await this.replaceTaskCreditsBootstrap(context, state)) return;
+      if (await this.resumeBootstrapReplacement(context, state)) return;
       try { await this.bootstrap(context, state); }
       catch (error) {
         this.assertCurrent(context);
-        if (!(error instanceof Error && error.message === CONTROL_TURN_YIELDED))
-          this.ledger.db.prepare('INSERT OR IGNORE INTO availability_bootstrap_rechecks VALUES(?)').run(state.operationId);
+        if (error instanceof Error && error.message === CONTROL_TURN_YIELDED) throw error;
+        if (error instanceof Error && error.message === BOOTSTRAP_RUN_SET_STALE) {
+          // No checkpoint has been sealed. A rejected reservation can disappear
+          // from the server's pending set without ever becoming a public run.
+          state.phase = 'activating'; state.operationId = randomUUID(); this.ledger.saveSession(state);
+          throw error;
+        }
+        this.ledger.db.prepare('INSERT OR IGNORE INTO availability_bootstrap_rechecks VALUES(?)').run(state.operationId);
         const terminalReceipt = (error as { bootstrapReceipt?: { state?: string } }).bootstrapReceipt;
         if (terminalReceipt && ['aborted','expired','superseded'].includes(terminalReceipt.state || '')) {
           this.ledger.db.transaction(() => {
@@ -632,22 +640,23 @@ export class RemoteAvailabilityPublisher {
           })();
           return;
         }
-        const data = (error as { data?: { reasonDetail?: string; pendingCommandIds?: string[] } }).data;
-        if (data && ['COMMAND_LEDGER_CHANGED','CONTROL_LEDGER_CHANGED'].includes(data.reasonDetail || '')) {
-          const originalId = state.operationId;
-          const originalBegin = this.ledger.request(`${originalId}:begin`);
-          if (!originalBegin) throw new Error('REMOTE_BOOTSTRAP_BEGIN_EVIDENCE_MISSING');
-          const { mode: _mode, connectionGeneration: _generation, ...beginBusiness } = originalBegin.body;
-          const abort = this.save(context, state, `${originalId}:abort`, 'control', `/control/bootstrap/${originalId}/abort`,
-            { controlEpoch: state.controlEpoch, beginRequestHash: payloadHash(beginBusiness) }, 1, null);
-          const result = await this.send(context, abort);
-          this.assertCurrent(context);
-          if (result.state === 'committed') { await this.bootstrap(context, state); return; }
-          if (!['aborted', 'expired', 'superseded'].includes(result.state)) throw new Error('REMOTE_BOOTSTRAP_ABORT_UNRESOLVED');
-          this.ledger.db.transaction(() => {
-            this.ledger.archiveBootstrap(context.scope, state!.localId, originalId, result);
-            state!.phase = 'activating'; state!.operationId = randomUUID(); this.ledger.saveSession(state!);
-          })();
+        const failure = error as { httpStatus?: number; code?: number; data?: { reasonDetail?: string } };
+        const detail = failure.data?.reasonDetail || '';
+        const missingEvidence = failure.httpStatus === 409 && failure.code === 47003
+          && ['PENDING_CONTROL_EVIDENCE_MISSING', 'CLAIMED_EXECUTION_EVIDENCE_MISSING'].includes(detail);
+        if (missingEvidence) {
+          const frozen = this.ledger.request(`${state.operationId}:checkpoint`)?.body.recordHashes;
+          if (!frozen || !state.pendingRunIds.some(id => !Object.hasOwn(frozen, `run.updated:${id}`))) throw error;
+          // Confirm the replacement can supply the declared records before fencing an immutable upload.
+          const fresh = availabilityControlSnapshot(this.deps.store, state.localId, state.pendingRunIds, false,
+            { approvalIds: state.pendingApprovalIds, questionIds: state.pendingQuestionIds },
+            { paged: context.checkpointPagesSupported });
+          this.assertDeclaredRuns(state, fresh);
+        }
+        if (missingEvidence || ['COMMAND_LEDGER_CHANGED', 'CONTROL_LEDGER_CHANGED'].includes(detail)) {
+          const begin = this.ledger.request(`${state.operationId}:begin`);
+          if (!begin) throw new Error('REMOTE_BOOTSTRAP_BEGIN_EVIDENCE_MISSING');
+          if (await this.replaceBootstrap(context, state, begin) || missingEvidence) return;
         }
         throw error;
       }
@@ -658,25 +667,30 @@ export class RemoteAvailabilityPublisher {
     await this.facts(context, state);
     await this.repairDeletionIdentity(context, state);
   }
-  /** Fence an old-format bootstrap before rebuilding it; never rewrite an operation ID. */
-  private async replaceTaskCreditsBootstrap(context: AvailabilityContext, state: AvailabilitySession): Promise<boolean> {
-    if (context.taskCreditsSupported !== false) return false;
-    const checkpoint = this.ledger.request(`${state.operationId}:checkpoint`);
-    const containsUsage = hasTaskCreditsSnapshot(checkpoint?.body) || this.ledger.db.prepare(`SELECT 1 FROM availability_requests
+  private async resumeBootstrapReplacement(context: AvailabilityContext, state: AvailabilitySession): Promise<boolean> {
+    if (!this.ledger.request(`${state.operationId}:abort`)) {
+      if (context.taskCreditsSupported !== false) return false;
+      const checkpoint = this.ledger.request(`${state.operationId}:checkpoint`);
+      const containsUsage = hasTaskCreditsSnapshot(checkpoint?.body) || this.ledger.db.prepare(`SELECT 1 FROM availability_requests
       WHERE scope=? AND local_id=? AND key LIKE ? AND (instr(body,'"taskUsage"')>0 OR instr(body,'"turnUsage"')>0) LIMIT 1`)
-      .get(context.scope, state.localId, `${state.operationId}:part:%`);
-    if (!containsUsage) return false;
+        .get(context.scope, state.localId, `${state.operationId}:part:%`);
+      if (!containsUsage) return false;
+    }
     const begin = this.ledger.request(`${state.operationId}:begin`);
     // A crash between sealing and constructing begin is safe to resume once; begin
     // itself carries no usage, and a subsequent attempt has its cancellation identity.
     if (!begin) return false;
+    await this.replaceBootstrap(context, state, begin);
+    return true;
+  }
+  /** Fence the immutable begin. Return true if the original operation had already committed. */
+  private async replaceBootstrap(context: AvailabilityContext, state: AvailabilitySession, begin: AvailabilityRequest): Promise<boolean> {
     const { mode: _mode, connectionGeneration: _generation, ...business } = begin.body;
     const abort = this.save(context, state, `${state.operationId}:abort`, 'control', `/control/bootstrap/${state.operationId}/abort`,
       { controlEpoch: state.controlEpoch, beginRequestHash: payloadHash(business) }, 1, null);
     const receipt = await this.send(context, abort);
     this.assertCurrent(context);
-    if (receipt.operationId !== state.operationId || receipt.sessionId !== state.sessionId
-      || receipt.writerGeneration !== state.writerGeneration) throw new Error('REMOTE_BOOTSTRAP_ABORT_RECEIPT_INVALID');
+    this.validateBootstrapReceipt(receipt, begin);
     if (receipt.state === 'committed') {
       this.ledger.db.prepare('INSERT OR IGNORE INTO availability_bootstrap_rechecks VALUES(?)').run(state.operationId);
       await this.bootstrap(context, state);
@@ -687,7 +701,7 @@ export class RemoteAvailabilityPublisher {
       this.ledger.archiveBootstrap(context.scope, state.localId, state.operationId, receipt);
       state.phase = 'activating'; state.operationId = randomUUID(); this.ledger.saveSession(state);
     })();
-    return true;
+    return false;
   }
   private async repairDeletionIdentity(context: AvailabilityContext, state: AvailabilitySession): Promise<void> {
     if (!context.controlDeletionSupported || state.phase !== 'active'
@@ -733,6 +747,21 @@ export class RemoteAvailabilityPublisher {
     }
     if (committed && receipt.controlReady !== true) throw new Error('REMOTE_BOOTSTRAP_RECEIPT_INVALID');
   }
+  private assertDeclaredRuns(state: AvailabilitySession, snapshot: ControlSnapshot, sealedHistory = false, allowStaleReset = false): void {
+    if (!state.pendingRunIds.length) return;
+    const included = new Set(snapshot.records.filter(record => record.eventType === 'run.updated')
+      .map(record => record.payload.run.runId));
+    const missing = state.pendingRunIds.filter(id => !included.has(id));
+    if (!missing.length) return;
+    // An already sealed history intent cannot gain a record on the next retry.
+    if (sealedHistory) throw new Error(SEALED_HISTORY_RUN_MISSING);
+    const run = this.deps.store.run(state.localId);
+    // A phone command reserves its run before dispatch makes it publishable.
+    if (missing.length === 1 && run?.runId === missing[0] && run.status === RemoteRunStatus.Starting
+      && this.deps.store.get<boolean>(`runPublished:${run.runId}`) === false) throw new Error(CONTROL_TURN_YIELDED);
+    throw new Error(allowStaleReset ? BOOTSTRAP_RUN_SET_STALE : 'REMOTE_CONTROL_CORE_RUN_MISSING');
+  }
+
   private async bootstrap(context: AvailabilityContext, state: AvailabilitySession, options?: { snapshot: ControlSnapshot; extra: Record<string, unknown> }): Promise<void> {
     context = this.capture(context); this.assertCurrent(context);
     const telemetry = captureRemoteTelemetry({ remoteOwnerId: context.owner.userId, ownerScopeId: context.owner.scopeKey,
@@ -755,6 +784,7 @@ export class RemoteAvailabilityPublisher {
         { approvalIds: [...new Set([...(state.pendingApprovalIds || []), ...required.approvalIds])],
           questionIds: [...new Set([...(state.pendingQuestionIds || []), ...required.questionIds])], deletedMessageIds: required.deletedMessageIds },
         { paged: context.checkpointPagesSupported });
+      this.assertDeclaredRuns(state, snapshot, options !== undefined, options === undefined);
       const through = [snapshot.revision, state.factSeq, recovery?.body.lastFactSeq || '0']
         .map(value => BigInt(value)).reduce((left, right) => left > right ? left : right).toString();
       const covered = recovery ? recoverySourceManifest(events, snapshot, through) : null;
@@ -1093,6 +1123,7 @@ export class RemoteAvailabilityPublisher {
               [...new Set([...checkpointState.pendingRunIds,...required.runIds])],true,
               { approvalIds: [...new Set([...checkpointState.pendingApprovalIds!,...required.approvalIds])],
                 questionIds: [...new Set([...checkpointState.pendingQuestionIds!,...required.questionIds])],deletedMessageIds: required.deletedMessageIds });
+            this.assertDeclaredRuns(checkpointState, snapshot);
             this.checkpointRevision = { localId:state.localId,revision:snapshot.revision };
             const through = String(BigInt(snapshot.revision) > BigInt(latest.factSeq) ? BigInt(snapshot.revision) : BigInt(latest.factSeq));
             const sourceManifest = recoverySourceManifest(events,snapshot,through), frozen = events.at(-1)!.sourceSeq;
@@ -1123,6 +1154,12 @@ export class RemoteAvailabilityPublisher {
         const status = (error as { httpStatus?: number }).httpStatus;
         const terminal = (error as { bootstrapReceipt?: Record<string, any> }).bootstrapReceipt;
         const checkpoint = operation?.request.checkpointState as AvailabilitySession | undefined;
+        if (operation && error instanceof Error && error.message === SEALED_HISTORY_RUN_MISSING) {
+          // No bootstrap request has been sent for this checkpoint. Fence the persisted recovery
+          // before allowing history to capture a fresh intent under a new operation ID.
+          try { await this.abortRecovery(context, operation); continue; } catch { /* Retry the same recovery on uncertainty. */ }
+          if (!this.current(context)) return;
+        }
         if (operation && checkpoint && terminal && ['aborted', 'expired', 'superseded'].includes(terminal.state)
           && terminal.operationId === checkpoint.operationId && terminal.sessionId === operation.context.sessionId
           && (terminal.writerGeneration === undefined || terminal.writerGeneration === operation.context.writerGeneration)) {
@@ -1160,7 +1197,7 @@ export class RemoteAvailabilityPublisher {
       const result = await this.deps.request(`/sync/recoveries/${operation.id}/abort`,'POST',
         { ...this.body(context,state),connectionGeneration: context.generation,beginRequestHash: payloadHash(business) },3,this.checkpointTimeout());
       if (!this.current(context)) throw new Error('REMOTE_AVAILABILITY_CONTEXT_CHANGED');
-      if (!['aborted','expired','committed'].includes(result.state)) throw new Error('REMOTE_HISTORY_ABORT_UNKNOWN');
+      if (result.recoveryId !== operation.id || !['aborted','expired','committed'].includes(result.state)) throw new Error('REMOTE_HISTORY_ABORT_UNKNOWN');
       const previous = this.deps.store.history.session(operation.context)!;
       this.deps.store.history.completeOperation(operation.context,operation.id,result,result.state === 'committed'
         ? { historyGeneration: result.historyGeneration,resolvedSourceSeq: result.resolvedSourceSeq }
@@ -1392,10 +1429,15 @@ export class RemoteAvailabilityPublisher {
           }
           const request = item.value, key = `${taskKey}:${request.body.objectKind}:${request.body.objectId}`;
           if (!this.eligible(key) || !this.eligible(request.key)) continue;
-          const privacyRebuild = unsafePublication(request);
-          if (privacyRebuild && !request.attempted) {
+          const { payload, payloadHash: sealedHash } = request.body;
+          // An older writer hashed lower-case JSON control escapes. Retire its immutable
+          // operation before rebuilding from the current source, even after a restart.
+          const legacyHash = payload && typeof sealedHash === 'string'
+            && sealedHash !== serverPayloadHash(payload) && sealedHash === payloadHash(payload);
+          const rebuild = unsafePublication(request) || legacyHash;
+          if (rebuild && !request.attempted) {
             if (!this.recoveryCurrent(context, state.localId, state)) continue;
-            this.queuePrivateLiveReplacement(context, state, request, () => {
+            this.queueLiveReplacement(context, state, request, () => {
               const original = this.ledger.request(request.key);
               if (!original || original.attempted || payloadHash(original) !== payloadHash(request)) throw new Error('REMOTE_LIVE_RESOLUTION_IDENTITY_INVALID');
               this.ledger.confirmStep(original, { neverAttempted: true, publicationId: original.key, originalBodyHash: payloadHash(original.body) });
@@ -1403,10 +1445,10 @@ export class RemoteAvailabilityPublisher {
             });
             continue;
           }
-          if ((privacyRebuild || request.body.payload?.modelLabel !== undefined && !context.replyModelLabelSupported) && !context.publicationResolutionSupported) continue;
+          if ((rebuild || request.body.payload?.modelLabel !== undefined && !context.replyModelLabelSupported) && !context.publicationResolutionSupported) continue;
           sent++;
           try {
-            if (privacyRebuild) await this.resolveLive(context, state, request.key, request);
+            if (rebuild) await this.resolveLive(context, state, request.key, request);
             else if (request.body.payload?.modelLabel !== undefined && !context.replyModelLabelSupported) await this.resolveLive(context, state, request.key);
             else if (context.taskCreditsSupported === false && context.publicationResolutionSupported && hasTaskCreditsSnapshot(request.body))
               await this.resolveLive(context, state, request.key);
@@ -1538,7 +1580,7 @@ export class RemoteAvailabilityPublisher {
       } catch (error) { if (current()) this.fail(taskKey, error, context, row.local_id); }
     }
   }
-  private async resolveLive(context: AvailabilityContext, state: AvailabilitySession, publicationId: string, privacyRequest?: AvailabilityRequest): Promise<void> {
+  private async resolveLive(context: AvailabilityContext, state: AvailabilitySession, publicationId: string, rebuildRequest?: AvailabilityRequest): Promise<void> {
     context = this.capture(context);
     const epoch = this.timerEpoch;
     const guard = (): void => {
@@ -1547,9 +1589,9 @@ export class RemoteAvailabilityPublisher {
     if (!context.publicationResolutionSupported || !/^[A-Za-z0-9_-]{1,64}$/u.test(publicationId)) throw new Error('REMOTE_LIVE_RESOLUTION_IDENTITY_INVALID');
     guard();
     let expectedOriginalRequestHash: string | undefined;
-    if (privacyRequest) {
-      const { mode: _mode, connectionGeneration: _generation, ...business } = privacyRequest.body;
-      expectedOriginalRequestHash = payloadHash(business);
+    if (rebuildRequest) {
+      const { mode: _mode, connectionGeneration: _generation, ...business } = rebuildRequest.body;
+      expectedOriginalRequestHash = serverPayloadHash(business);
     }
     const body = this.ledger.sealResolution(context.scope, state.localId, publicationId,
       { ...this.body(context, state), ...(expectedOriginalRequestHash ? { expectedOriginalRequestHash } : {}) });
@@ -1566,7 +1608,7 @@ export class RemoteAvailabilityPublisher {
     if (receipt.state === 'sealed_unpublished') {
       const resolution: Record<string, unknown> = { ...body, publicationId };
       const { mode: _mode, connectionGeneration: _generation, ...business } = resolution;
-      if (!receipt.sealId || receipt.resolutionRequestHash !== payloadHash(business)) throw new Error('REMOTE_LIVE_RESOLUTION_RECEIPT_INVALID');
+      if (!receipt.sealId || receipt.resolutionRequestHash !== serverPayloadHash(business)) throw new Error('REMOTE_LIVE_RESOLUTION_RECEIPT_INVALID');
     } else if (receipt.state === 'original_terminal') {
       if (expectedOriginalRequestHash && receipt.originalRequestHash !== expectedOriginalRequestHash
         || !/^[a-f0-9]{64}$/u.test(String(receipt.originalRequestHash)) || !['accepted', 'superseded', 'rejected'].includes(receipt.receipt?.state)
@@ -1577,12 +1619,12 @@ export class RemoteAvailabilityPublisher {
     if (current?.writerGeneration !== state.writerGeneration || current.sessionId !== state.sessionId) throw new Error('REMOTE_LIVE_RESOLUTION_CONTEXT_INVALID');
     guard();
     const complete = (): void => this.ledger.completeResolution(context.scope, state.localId, publicationId, body, receipt);
-    if (privacyRequest) {
+    if (rebuildRequest) {
       if (!this.recoveryCurrent(context, state.localId, state)) throw new Error(CONTEXT_CHANGED);
-      this.queuePrivateLiveReplacement(context, state, privacyRequest, complete);
+      this.queueLiveReplacement(context, state, rebuildRequest, complete);
     } else complete();
   }
-  private queuePrivateLiveReplacement(context: AvailabilityContext, state: AvailabilitySession, original: AvailabilityRequest, retire: () => void): void {
+  private queueLiveReplacement(context: AvailabilityContext, state: AvailabilitySession, original: AvailabilityRequest, retire: () => void): void {
     // The old head may already be committed. A crash before the sidecar commit
     // cannot advance the source twice because the update compares the old revision.
     const { objectKind, objectId, sourceObjectRevision } = original.body;
@@ -1635,7 +1677,7 @@ export class RemoteAvailabilityPublisher {
       observeSyncCommit(telemetry, () => this.ledger.db.transaction(() => {
         this.save(context, state, publicationId, 'live', '/sync/live-projections', { publicationId, objectKind: 'message',
           objectId: request.body.objectId, sourceObjectRevision: request.body.sourceObjectRevision, representation: 'desktop_only',
-          policyVersion: '1', payload, payloadHash: payloadHash(payload) }, 3,
+          policyVersion: '1', payload, payloadHash: serverPayloadHash(payload) }, 3,
         `/sync/live-projections/${publicationId}?sessionId=${encodeURIComponent(state.sessionId)}&writerGeneration=${encodeURIComponent(state.writerGeneration)}`,
         3, 'POST', request.liveEncoderVersion, request.annotationDisplayVersion);
         this.ledger.completeObject(request, result);

@@ -98,6 +98,7 @@ import { deriveForkToolUseId } from './libs/coworkForkToolUseIds';
 import { CoworkMessageEditStore } from './libs/coworkMessageEditStore';
 import { CoworkMessageVersionStore } from './libs/coworkMessageVersionStore';
 import { readTranscriptPageRows } from './libs/dsh/dshTranscriptPageRows';
+import { LocalDshSessionDeletions } from './libs/dsh/localDshSessionDeletions';
 import { compactMessageMetadataMedia } from './libs/mediaMetadataCompaction';
 import {
   type SessionProjection,
@@ -936,6 +937,8 @@ export interface CoworkSessionContentSearchResult {
 const COWORK_SESSION_CONTENT_SEARCH_LIMIT = 50;
 
 export interface CreateCoworkSessionOptions {
+  /** Initial sidebar activity time when importing a historical session. */
+  updatedAt?: number;
   /** Only explicit authenticated creation/bound automation may provide an owner. */
   owner?: RemoteOwner | null;
   /** Whether a newly owned session should opt into cloud sync immediately. */
@@ -952,6 +955,7 @@ export interface CreateCoworkSessionOptions {
 
 export class CoworkStore {
   private db: Database.Database;
+  private readonly dshDeletions: LocalDshSessionDeletions;
   readonly remote: RemoteStore;
   readonly agentOwnership: AgentOwnerStore;
   remoteCreationOwner: () => RemoteOwner | null = () => null;
@@ -964,6 +968,7 @@ export class CoworkStore {
 
   constructor(db: Database.Database, options: { deferRemoteSynchronization?: boolean } = {}) {
     this.db = db;
+    this.dshDeletions = new LocalDshSessionDeletions(db);
     this.remote = new RemoteStore(db, {
       deferredProjection: true, deferSynchronization: true,
       canReadAnonymousSession: (id, actor) => this.canReadSession(id, actor),
@@ -1169,6 +1174,7 @@ export class CoworkStore {
   ): CoworkSession {
     const id = options.id || uuidv4();
     const now = Date.now();
+    const updatedAt = normalizeMessageTimestamp(options.updatedAt) ?? now;
     const scheduledTaskId = options.scheduledTaskId?.trim() || null;
     const thinkingLevel = options.thinkingLevel ?? '';
     const permissionPreset = parseDshPermissionPreset(options.permissionPreset);
@@ -1198,7 +1204,7 @@ export class CoworkStore {
           JSON.stringify(activeSkillIds),
           agentId,
           now,
-          now,
+          updatedAt,
         );
       if (source && this.hasCoworkSessionColumn('source')) {
         this.db.prepare('UPDATE cowork_sessions SET source = ? WHERE id = ?').run(source, id);
@@ -1242,7 +1248,7 @@ export class CoworkStore {
       forkGitBranch: null,
       forkGitBaseRef: null,
       createdAt: now,
-      updatedAt: now,
+      updatedAt,
     };
   }
 
@@ -1986,6 +1992,7 @@ export class CoworkStore {
   private deleteSessionRows(ids: string[]): string[] {
     if (ids.length === 0) return [];
     this.sessionProjectionNotifications.capture(ids);
+    this.dshDeletions.record(ids);
     for (const id of ids) recordRemoteSessionDeletion(this.remote, id);
     const placeholders = ids.map(() => '?').join(',');
     const affectedArtifactRows = this.getAll<{ artifact_id: string }>(

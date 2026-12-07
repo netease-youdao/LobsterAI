@@ -8,7 +8,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('electron', () => ({ app: { getAppPath: () => '/mock' } }));
 
 import { AgentId } from '../../shared/agent/constants';
+import { CoworkSessionStatusValue } from '../../shared/cowork/constants';
 import { DSH_SESSION_ID_PREFIX } from '../../shared/dshEngine/hostConstants';
+import { RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { CoworkStore } from '../coworkStore';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
@@ -17,7 +19,7 @@ import { createSessionFromHistory, historyRecoveryToken } from '../libs/cowork/h
 import { DshDesktopStop } from '../libs/dsh/dshDesktopStop';
 import { withLocalGoalCommand } from '../libs/dsh/dshGoalPrompt';
 import { applyDshTranscriptPage } from '../libs/dsh/dshRemoteTranscript';
-import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence } from '../libs/dsh/dshRemoteTurnEvidence';
+import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence, DshRemoteTurnStatus } from '../libs/dsh/dshRemoteTurnEvidence';
 import { DshSessionPermissionUpdate } from '../libs/dsh/dshSessionPermissionUpdate';
 import { ensureTranscriptPageIndexes } from '../libs/dsh/dshTranscriptPageRows';
 import type { DshTypertClient } from '../libs/dsh/dshTypertClient';
@@ -423,6 +425,66 @@ it('keeps a local steer attached to its original request across SQLite reopen an
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+it('admits a desktop follow-up after the completed stream has matching native success', async () => {
+  const { store, remote, runtime, service } = fixture();
+  const session = store.createSession('Queued follow-up', tmpdir(), '', 'local');
+  const id = session.id;
+  const run = remote.beginRun(id);
+  const requestId = 'original-request';
+  remote.markRunDispatched(id);
+  remote.updateRun(id, RemoteRunStatus.Running);
+  remote.put(`gatewayRun:${id}`, { gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+    sessionKey: 'native', runId: requestId, remoteRunId: run.runId });
+  store.updateSession(id, { status: CoworkSessionStatusValue.Completed });
+
+  const native = { sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+    runId: requestId, status: DshRemoteTurnStatus.Succeeded, hasActiveRun: false };
+  const query = vi.fn<NonNullable<CoworkRuntime['querySessionRecovery']>>()
+    .mockResolvedValueOnce({ ...native, runId: 'another-request' })
+    .mockResolvedValueOnce({ ...native, hasActiveRun: true })
+    .mockResolvedValueOnce(native);
+  runtime.querySessionRecovery = query;
+  const send = vi.fn(async () => {
+    expect(remote.run(id)?.status).toBe(RemoteRunStatus.Succeeded);
+    return { success: true };
+  });
+  const followUp = () => service.submit({ sessionId: id }, false, send);
+
+  expect((await followUp()).success).toBe(false);
+  expect((await followUp()).success).toBe(false);
+  expect(send).not.toHaveBeenCalled();
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.Running);
+  expect((await followUp()).success).toBe(true);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(query).toHaveBeenCalledWith(id, requestId, undefined);
+});
+
+it('acknowledges an engine-confirmed stop after committing the idle session and clearing the stop intent', async () => {
+  const { bridge, store, remote, db } = fixture();
+  await bridge.claim();
+  const id = remote.get<InboxEntry>('inbox:command-1')!.localSessionId!;
+  const requestId = 'original';
+  store.updateSession(id, { claudeSessionId: DSH_SESSION_ID_PREFIX + 'native', status: CoworkSessionStatusValue.Running });
+  remote.put(`gatewayRun:${id}`, { gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+    sessionKey: 'native', runId: requestId, remoteRunId: remote.run(id)!.runId });
+  const client = { callOps: vi.fn(async () => ({ status: DshRemoteTurnStatus.Cancelled, hasActiveRun: false })) } as unknown as DshTypertClient;
+  const onCommit = vi.fn();
+  const stop = new DshDesktopStop({
+    store: () => remote, runSessionTransaction: operation => store.runSessionTransaction(operation),
+    owner: () => owner, route: () => RemoteEnvironment.Test, client: () => client,
+    evidence: new DshRemoteTurnEvidence(() => store, () => client),
+    settle: (sessionId, _, status) => {
+      remote.updateRun(sessionId, status);
+      store.updateSession(sessionId, { status: CoworkSessionStatusValue.Idle });
+      remote.afterCommit(() => onCommit(db.inTransaction, remote.get(`desktopStop:${id}`), store.getSession(id, 0)?.status));
+    },
+  });
+
+  expect(await stop.request(id, requestId)).toBe(true);
+  expect(onCommit).toHaveBeenCalledExactlyOnceWith(false, null, CoworkSessionStatusValue.Idle);
+  expect(remote.run(id)?.status).toBe(DshRemoteTurnStatus.Cancelled);
+});
+
 it('persists a desktop stop while the Host is offline and rechecks the original owner and route before recovery', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'lobster-desktop-stop-'));
   const file = join(dir, 'cowork.sqlite');
@@ -435,6 +497,7 @@ it('persists a desktop stop while the Host is offline and rechecks the original 
     open.remote.put(`gatewayRun:${id}`, { gatewayBootId: DSH_REMOTE_BINDING_VERSION,
       sessionKey: 'native', runId: 'original', remoteRunId: open.remote.run(id)!.runId });
     const before = new DshDesktopStop({ store: () => open!.remote, owner: () => owner, route: () => 'old',
+      runSessionTransaction: operation => open!.store.runSessionTransaction(operation),
       client: () => null, evidence: new DshRemoteTurnEvidence(() => open!.store, () => null), settle: vi.fn() });
     expect(await before.request(id, 'original')).toBe(false);
     expect(open.remote.run(id)?.status).toBe('cancelling');
@@ -446,6 +509,7 @@ it('persists a desktop stop while the Host is offline and rechecks the original 
     const client = { callOps } as unknown as DshTypertClient;
     const settle = vi.fn();
     const after = new DshDesktopStop({ store: () => open!.remote, owner: () => owner, route: () => route,
+      runSessionTransaction: operation => open!.store.runSessionTransaction(operation),
       client: () => client, evidence: new DshRemoteTurnEvidence(() => open!.store, () => client), settle });
     after.recover();
     await new Promise<void>(resolve => setImmediate(resolve));

@@ -20,7 +20,10 @@ import {
   LegacyBatchModalMode,
   ownershipBatchService,
 } from '../../services/ownershipBatch';
+import { remoteSettingsService } from '../../services/remoteSettings';
 import Modal from '../common/Modal';
+import RemoteControlIcon from '../icons/RemoteControlIcon';
+import { RemoteCloudSyncReassuranceBox } from '../remote/RemoteCloudSyncConfirmCard';
 import {
   filterLegacyBatchGroups,
   getLegacyGroupSelectionState,
@@ -30,6 +33,11 @@ import {
 } from './legacyBatchFilter';
 
 const t = (key: string) => i18nService.t(key);
+
+function EnableSyncProgress() {
+  const { state } = useSyncExternalStore(remoteSettingsService.subscribe, remoteSettingsService.getSnapshot);
+  return <>{t(state?.accountTransitionPending ? 'remoteAccountTransitionWaiting' : 'cloudSyncBatchCommitting')}</>;
+}
 
 const formatCount = (key: string, values: Record<string, string | number>): string => {
   let text = t(key);
@@ -132,17 +140,21 @@ const LegacyHistorySyncModal: React.FC = () => {
     }
   };
 
+  const isConfirmEnableBoth = panel.mode === LegacyBatchModalMode.ConfirmEnableBoth;
   const titleKey = result
     ? (result.status === OwnershipBatchStatus.Completed && result.deferredAgentIds.length === 0
       ? 'cloudSyncBatchResultTitle'
       : 'cloudSyncBatchResultPartialTitle')
-    : panel.mode === LegacyBatchModalMode.EnableCloudSync
-      ? (panel.alsoEnableRemoteControl
-        ? 'cloudSyncBatchEnableBothModalTitle'
-        : 'cloudSyncBatchEnableModalTitle')
-      : 'cloudSyncBatchModalTitle';
+    : isConfirmEnableBoth
+      ? 'remoteRequiresCloudSyncTitle'
+      : panel.mode === LegacyBatchModalMode.EnableCloudSync
+        ? (panel.alsoEnableRemoteControl
+          ? 'cloudSyncBatchEnableBothModalTitle'
+          : 'cloudSyncBatchEnableModalTitle')
+        : 'cloudSyncBatchModalTitle';
 
-  const canSwitchScope = !result
+  const canSwitchScope = !isConfirmEnableBoth
+    && !result
     && !panel.committing
     && (panel.scope === OwnershipBatchScope.AllLegacy || panel.scope === OwnershipBatchScope.Recent30Days);
 
@@ -193,7 +205,7 @@ const LegacyHistorySyncModal: React.FC = () => {
       onClose={handleClose}
       onEscape={handleClose}
       overlayClassName="fixed inset-0 z-[95] flex items-center justify-center bg-black/40"
-      className="mx-4 flex max-h-[85vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-border bg-surface shadow-xl"
+      className={`mx-4 flex max-h-[85vh] w-full ${isConfirmEnableBoth ? 'max-w-md' : 'max-w-xl'} flex-col overflow-hidden rounded-2xl border border-border bg-surface shadow-xl`}
     >
       <div
         ref={dialog}
@@ -207,6 +219,8 @@ const LegacyHistorySyncModal: React.FC = () => {
         <div className="flex shrink-0 items-center gap-2.5 border-b border-border px-6 py-4">
           {result ? (
             <CheckCircleIcon className="h-5 w-5 shrink-0 text-emerald-500" aria-hidden="true" />
+          ) : isConfirmEnableBoth || panel.alsoEnableRemoteControl ? (
+            <RemoteControlIcon className="h-5 w-5 shrink-0 text-primary" />
           ) : (
             <CloudArrowUpIcon className="h-5 w-5 shrink-0 text-primary" aria-hidden="true" />
           )}
@@ -220,67 +234,89 @@ const LegacyHistorySyncModal: React.FC = () => {
             <p className="text-secondary">{t('loading')}</p>
           )}
 
-          {panel.committing && (
-            <div className="space-y-3 rounded-xl border border-border bg-surface-raised p-4">
-              <p className="font-medium text-foreground">{t('cloudSyncBatchCommitting')}</p>
-              {progress && progress.totalSessions > 0 && (
-                <>
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-border">
-                    <div
-                      className="h-full rounded-full bg-primary transition-[width] duration-200"
-                      style={{ width: `${progressPercent}%` }}
-                    />
-                  </div>
-                  <p className="text-xs text-secondary">
-                    {formatCount('cloudSyncBatchProgressLabel', {
-                      processed: progress.processedSessions,
-                      total: progress.totalSessions,
+          {isConfirmEnableBoth ? (
+            !panel.loading && (
+              <>
+                <p className="leading-6 text-secondary">
+                  {t('remoteRequiresCloudSyncDesc')}
+                </p>
+                <RemoteCloudSyncReassuranceBox summary={panel.summary ?? null} />
+                {reason && (
+                  <p role="alert" className="rounded-lg bg-destructive/[0.08] p-3 text-sm text-red-700 dark:text-red-300">
+                    {t(typeof reason === 'object' ? reason.messageKey : `ownershipError_${reason}`)}
+                  </p>
+                )}
+              </>
+            )
+          ) : (
+            <>
+              {panel.committing && (
+                <div className="space-y-3 rounded-xl border border-border bg-surface-raised p-4">
+                  <p className="font-medium text-foreground">{panel.mode === LegacyBatchModalMode.EnableCloudSync ? <EnableSyncProgress /> : t('cloudSyncBatchCommitting')}</p>
+                  {progress && progress.totalSessions > 0 && (
+                    <>
+                      <div className="h-2 w-full overflow-hidden rounded-full bg-border">
+                        <div
+                          className="h-full rounded-full bg-primary transition-[width] duration-200"
+                          style={{ width: `${progressPercent}%` }}
+                        />
+                      </div>
+                      <p className="text-xs text-secondary">
+                        {formatCount('cloudSyncBatchProgressLabel', {
+                          processed: progress.processedSessions,
+                          total: progress.totalSessions,
+                        })}
+                      </p>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {result && !panel.committing && (
+                <div className="space-y-3">
+                  <p className="leading-6 text-foreground">
+                    {formatCount('cloudSyncBatchResultSummary', {
+                      committed: result.committedSessionIds.length,
                     })}
                   </p>
-                </>
+                  {result.skippedBusySessionIds.length > 0 && (
+                    <p className="rounded-lg bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-800 dark:text-amber-300">
+                      {formatCount('cloudSyncBatchResultSkippedBusy', {
+                        count: result.skippedBusySessionIds.length,
+                      })}
+                    </p>
+                  )}
+                  {result.skippedIneligibleCount > 0 && (
+                    <p className="rounded-lg bg-surface-raised px-3 py-2 text-xs leading-5 text-secondary">
+                      {formatCount('cloudSyncBatchResultSkippedIneligible', {
+                        count: result.skippedIneligibleCount,
+                      })}
+                    </p>
+                  )}
+                  {result.deferredAgentIds.length > 0 && (
+                    <p className="rounded-lg bg-surface-raised px-3 py-2 text-xs leading-5 text-secondary">
+                      {formatCount('cloudSyncBatchResultDeferredAgents', {
+                        count: result.deferredAgentIds.length,
+                      })}
+                    </p>
+                  )}
+                  {result.status === OwnershipBatchStatus.AbortedAccountChanged && (
+                    <p role="alert" className="rounded-lg bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-800 dark:text-amber-300">
+                      {t('cloudSyncBatchResultAborted')}
+                    </p>
+                  )}
+                </div>
               )}
-            </div>
-          )}
 
-          {result && !panel.committing && (
-            <div className="space-y-3">
-              <p className="leading-6 text-foreground">
-                {formatCount('cloudSyncBatchResultSummary', {
-                  committed: result.committedSessionIds.length,
-                })}
-              </p>
-              {result.skippedBusySessionIds.length > 0 && (
-                <p className="rounded-lg bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-800 dark:text-amber-300">
-                  {formatCount('cloudSyncBatchResultSkippedBusy', {
-                    count: result.skippedBusySessionIds.length,
-                  })}
-                </p>
-              )}
-              {result.skippedIneligibleCount > 0 && (
-                <p className="rounded-lg bg-surface-raised px-3 py-2 text-xs leading-5 text-secondary">
-                  {formatCount('cloudSyncBatchResultSkippedIneligible', {
-                    count: result.skippedIneligibleCount,
-                  })}
-                </p>
-              )}
-              {result.deferredAgentIds.length > 0 && (
-                <p className="rounded-lg bg-surface-raised px-3 py-2 text-xs leading-5 text-secondary">
-                  {formatCount('cloudSyncBatchResultDeferredAgents', {
-                    count: result.deferredAgentIds.length,
-                  })}
-                </p>
-              )}
-              {result.status === OwnershipBatchStatus.AbortedAccountChanged && (
-                <p role="alert" className="rounded-lg bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-800 dark:text-amber-300">
-                  {t('cloudSyncBatchResultAborted')}
-                </p>
-              )}
-            </div>
-          )}
+              {!panel.loading && !panel.committing && !result && (
+                <>
+                  {panel.mode === LegacyBatchModalMode.EnableCloudSync && panel.alsoEnableRemoteControl && (
+                    <p className="text-xs leading-5 text-secondary">
+                      {t('cloudSyncBatchEnableBothNotice')}
+                    </p>
+                  )}
 
-          {!panel.loading && !panel.committing && !result && (
-            <>
-              {preview?.account && (
+                  {preview?.account && (
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-secondary">{t('cloudSyncBatchTargetAccount')}</span>
                   <strong className="break-words font-medium">{preview.account.label}</strong>
@@ -353,7 +389,14 @@ const LegacyHistorySyncModal: React.FC = () => {
               )}
 
               {reason && (
-                <p role="alert" className="rounded-lg bg-surface-raised p-3 text-sm text-foreground">
+                <p
+                  role="alert"
+                  className={
+                    reason === OwnershipErrorCode.NotAssociable && preview && preview.eligibleSessionCount === 0 && preview.eligibleAgentCount === 0
+                      ? 'rounded-lg bg-surface-raised p-3 text-sm text-foreground'
+                      : 'rounded-lg bg-destructive/[0.08] p-3 text-sm text-red-700 dark:text-red-300'
+                  }
+                >
                   {reason === OwnershipErrorCode.NotAssociable && preview && preview.eligibleSessionCount === 0 && preview.eligibleAgentCount === 0
                     ? t('cloudSyncBatchNoItems')
                     : t(typeof reason === 'object' ? reason.messageKey : `ownershipError_${reason}`)}
@@ -543,10 +586,31 @@ const LegacyHistorySyncModal: React.FC = () => {
               )}
             </>
           )}
+            </>
+          )}
         </div>
 
         <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-border px-6 py-4">
-          {result ? (
+          {isConfirmEnableBoth ? (
+            <>
+              <button
+                type="button"
+                disabled={panel.committing}
+                onClick={handleClose}
+                className="rounded-lg border border-border px-4 py-2 text-sm text-foreground disabled:opacity-40"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={panel.loading || panel.committing}
+                onClick={() => void ownershipBatchService.confirmEnableBoth()}
+                className="rounded-lg bg-primary px-4 py-2 text-sm text-white disabled:opacity-40"
+              >
+                {t(panel.committing ? 'saving' : 'remoteEnableBoth')}
+              </button>
+            </>
+          ) : result ? (
             <button
               type="button"
               onClick={handleClose}

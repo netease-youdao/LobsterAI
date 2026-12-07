@@ -608,6 +608,13 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     return;
   }
 
+  // The client can time out while net.fetch is still waiting for response headers.
+  const upstreamController = new AbortController();
+  const { signal } = upstreamController;
+  res.once('close', () => {
+    if (!res.writableFinished) upstreamController.abort();
+  });
+
   // Handle provider-scoped proxy routes `/v1/<providerId>/*` used by DSH's
   // in-memory provider bridge and Quick Answer one-shot calls. LobsterAI Plan
   // aliases (`lobster`, `lobsterai`, `lobsterai-server`, `youdao`) rewrite to
@@ -630,6 +637,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       const upstream = oauthProviderUpstreamResolver
         ? await oauthProviderUpstreamResolver(providerId)
         : null;
+      if (signal.aborted) return;
       if (upstream) {
         try {
           const body = await collectRequestBody(req);
@@ -643,7 +651,9 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
             ...(typeof req.headers.originator === 'string' ? { originator: req.headers.originator } : {}),
             ...upstream.headers,
           };
+          signal.throwIfAborted();
           const response = await net.fetch(targetUrl, {
+            signal,
             method: req.method || 'POST',
             headers,
             body: body.length > 0 ? new Uint8Array(body) : undefined,
@@ -677,6 +687,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
             res.end();
           }
         } catch (error) {
+          if (signal.aborted) return;
           console.warn('[OpenClawTokenProxy] OAuth upstream request failed for %s:', providerId, error);
           if (!res.headersSent) {
             res.writeHead(502, { 'Content-Type': 'application/json' });
@@ -781,6 +792,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       clientVersion,
       requestTrace.traceparent,
       requestModel,
+      signal,
     );
     if (!isProxySessionKeyCurrent(requestSessionKey, sessionKeyGetter)) {
       cancelUpstreamResult(result);
@@ -801,6 +813,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
           clientVersion,
           requestTrace.traceparent,
           requestModel,
+          signal,
         );
         if (!isProxySessionKeyCurrent(requestSessionKey, sessionKeyGetter)) {
           cancelUpstreamResult(result);
@@ -816,6 +829,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
 
       console.log('[OpenClawTokenProxy] received 401, attempting token refresh');
       const refreshResult = await tokenRefresher(AuthRefreshReason.OpenClawProxy);
+      signal.throwIfAborted();
       if (!isProxySessionKeyCurrent(requestSessionKey, sessionKeyGetter)) {
         writeAuthSessionChanged(res);
         finishProxyRequest(requestTrace, ProxyRequestOutcome.AuthSessionChanged);
@@ -831,6 +845,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
           clientVersion,
           requestTrace.traceparent,
           requestModel,
+          signal,
         );
         if (!isProxySessionKeyCurrent(requestSessionKey, sessionKeyGetter)) {
           cancelUpstreamResult(retryResult);
@@ -850,6 +865,10 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
 
     pipeResponse(result, res, inspectionContext, requestTrace);
   } catch (err) {
+    if (signal.aborted) {
+      finishProxyRequest(requestTrace, ProxyRequestOutcome.DownstreamClosed);
+      return;
+    }
     console.error('[OpenClawTokenProxy] request handling error:', err);
     finishProxyRequest(requestTrace, ProxyRequestOutcome.ProxyError);
     if (!res.headersSent) {
@@ -1401,7 +1420,9 @@ async function forwardRequest(
   clientVersion: string,
   traceparent: string,
   requestModel: unknown,
+  signal: AbortSignal,
 ): Promise<UpstreamResult> {
+  signal.throwIfAborted();
   let accountContextHeaders: Record<string, string> = {};
   try {
     accountContextHeaders = accountContextHeadersGetter?.() ?? {};
@@ -1418,6 +1439,7 @@ async function forwardRequest(
   );
 
   const resp = await net.fetch(url, {
+    signal,
     method,
     headers,
     body: body.length > 0 ? new Uint8Array(body) : undefined,
