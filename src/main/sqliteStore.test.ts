@@ -25,9 +25,13 @@ vi.mock('electron', () => ({
   },
 }));
 
+import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
 import { DB_FILENAME } from './appConstants';
 import { CoworkStore } from './coworkStore';
+import { buildExternalDshMessageId,DshExternalMessagePartKind } from './libs/agentEngine/dshExternalEventTranslator';
 import { deriveForkToolUseId } from './libs/coworkForkToolUseIds';
+import { LocalDshSessionBindingStore } from './libs/dsh/localDshSessionBindingStore';
+import { LocalDshSessionDeletions } from './libs/dsh/localDshSessionDeletions';
 import { EXTERNAL_SESSION_ORDER_REPAIR_KEY, FORK_TOOL_USE_ID_REPAIR_KEY, SqliteStore } from './sqliteStore';
 
 let tempDirs: string[] = [];
@@ -97,6 +101,61 @@ const createLegacyDatabase = (userDataPath: string): void => {
 
   db.close();
 };
+
+test.each(['unbound', 'compaction-only', 'continued'] as const)(
+  'repairs legacy DSH journal rediscovery without deleting native files or user messages (%s)',
+  async (state) => {
+    const dataPath = createTempUserDataPath();
+    const sqlite = await SqliteStore.create(dataPath);
+    const db = sqlite.getDatabase();
+    const store = new CoworkStore(db);
+    const bindings = new LocalDshSessionBindingStore(db);
+    const deletions = new LocalDshSessionDeletions(db);
+    try {
+      const retiredDshId = 'retired-journal';
+      const currentDshId = 'current-journal';
+      const original = store.createSession('Existing work', dataPath);
+      const historyId = buildExternalDshMessageId(retiredDshId, 6, DshExternalMessagePartKind.User);
+      store.addMessage(original.id, { type: 'user', content: 'Retained conversation' }, 1000, { id: historyId });
+      store.updateSession(original.id, { claudeSessionId: 'dsh:' + retiredDshId });
+      expect(store.suppressLegacyDshReimport(retiredDshId, [historyId], null)).toBe(false);
+      store.updateSession(original.id, { claudeSessionId: 'dsh:' + currentDshId });
+      bindings.upsertBinding({ coworkSessionId: original.id, dshSessionId: currentDshId });
+
+      let importedId: string | null = null;
+      if (state !== 'unbound') {
+        const imported = store.createSession('Old journal', dataPath, '', 'local', [], 'main', '', {
+          source: CoworkSessionSource.DshExternal,
+        });
+        importedId = imported.id;
+        store.updateSession(importedId, { claudeSessionId: 'dsh:' + retiredDshId });
+        bindings.upsertBinding({ coworkSessionId: importedId, dshSessionId: retiredDshId });
+        store.addMessage(importedId, { type: 'system', content: '', metadata: { kind: CoworkSystemMessageKind.ContextCompaction } });
+        if (state === 'continued') store.addMessage(importedId, { type: 'user', content: 'Independent follow-up' });
+      }
+
+      expect(store.suppressLegacyDshReimport(retiredDshId, [historyId], importedId)).toBe(state !== 'continued');
+      expect(deletions.has(retiredDshId)).toBe(state !== 'continued');
+      expect(bindings.getByDshSessionId(retiredDshId)?.coworkSessionId).toBe(state === 'continued' ? importedId : undefined);
+      expect(bindings.getByDshSessionId(currentDshId)?.coworkSessionId).toBe(original.id);
+      expect(store.getMessage(original.id, historyId)?.content).toBe('Retained conversation');
+      if (importedId) {
+        if (state === 'continued') {
+          expect(store.getSession(importedId)?.messages.at(-1)?.content).toBe('Independent follow-up');
+        } else {
+          expect(store.getSession(importedId)).toBeNull();
+        }
+      }
+      const removeFiles = vi.fn();
+      await deletions.cleanFiles(removeFiles);
+      await bindings.cleanExcludedFiles(removeFiles);
+      expect(bindings.listPendingFileCleanupSessionIds()).toEqual([]);
+      expect(removeFiles).not.toHaveBeenCalled();
+    } finally {
+      sqlite.close();
+    }
+  },
+);
 
 test('restores historical external session order once and preserves later conversations and pins', async () => {
   const dataPath = createTempUserDataPath();

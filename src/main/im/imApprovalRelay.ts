@@ -296,6 +296,33 @@ export class ImApprovalRelay {
     return this.pendingByQueue.has(queueKey);
   }
 
+  /**
+   * Cancel any pending approval prompt for `queueKey` (e.g. when the user
+   * triggers `/stop` or `/new`), notifying DSH with a deny result so the
+   * suspended turn unblocks immediately without sending a desktop-resolution
+   * notice back to the chat.
+   */
+  cancelPendingForQueue(queueKey: string, reason: string): boolean {
+    const pending = this.pendingByQueue.get(queueKey);
+    if (!pending) {
+      return false;
+    }
+    this.removePending(pending);
+    this.resolvedInternally.add(pending.requestId);
+    void Promise.resolve(
+      this.deps.runtime.respondToPermission(pending.requestId, {
+        behavior: 'deny',
+        message: reason,
+      }),
+    ).catch((error) => {
+      console.warn(
+        `[ImApprovalRelay] Failed to cancel pending approval request=${pending.requestId}:`,
+        error,
+      );
+    });
+    return true;
+  }
+
   async tryHandleInboundReply(
     queueKey: string,
     event: ImApprovalInboundCandidate,

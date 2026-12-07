@@ -12,6 +12,7 @@ import { RemoteRunStatus } from '../../../shared/remote/constants';
 import type { CoworkMessage } from '../../coworkStore';
 import {
   ensureLocalDshSessionBindingsTable,
+  LocalDshExcludedReason,
   LocalDshSessionBindingStore,
 } from '../dsh/localDshSessionBindingStore';
 import { SessionTitleGenerator } from '../sessionTitleGenerator';
@@ -31,6 +32,7 @@ interface InMemorySession {
   cwd: string;
   agentId: string;
   source: CoworkSessionSource | null;
+  updatedAt: number;
   messages: CoworkMessage[];
 }
 
@@ -38,6 +40,8 @@ function createHarness(options: {
   agents?: Array<{ id: string; workingDirectory?: string | null; enabled?: boolean }>;
   localActiveSessionIds?: Set<string>;
   internalDshSessionIds?: Set<string>;
+  deleteSessionFiles?: (dshSessionId: string) => Promise<Record<string, unknown> | void>;
+  cleanDeletedSessionFiles?: () => Promise<void>;
 } = {}) {
   const db = new Database(':memory:');
   db.exec(`
@@ -70,6 +74,7 @@ function createHarness(options: {
       cwd: session.cwd ?? '/work',
       agentId: session.agentId ?? 'main',
       source: session.source ?? CoworkSessionSource.Desktop,
+      updatedAt: session.updatedAt ?? Date.now(),
       messages: session.messages ? [...session.messages] : [],
     };
     sessions.set(full.id, full);
@@ -110,6 +115,9 @@ function createHarness(options: {
         metadata: message.metadata,
       };
       s.messages.push(created);
+      if (message.type === 'user') {
+        s.updatedAt = created.timestamp;
+      }
       return created;
     },
     updateMessageContent: (sessionId, messageId, content, metadata) => {
@@ -120,9 +128,16 @@ function createHarness(options: {
         if (metadata) target.metadata = { ...(target.metadata ?? {}), ...metadata };
       }
     },
-    updateSession: (sessionId, updates) => {
+    updateSession: (sessionId, updates, updateOptions) => {
       const s = sessions.get(sessionId);
       if (!s) return;
+      const shouldTouch =
+        updateOptions?.touchUpdatedAt !== undefined
+          ? updateOptions.touchUpdatedAt
+          : updates.status !== undefined && updates.status !== s.status;
+      if (shouldTouch) {
+        s.updatedAt = Date.now();
+      }
       if (updates.title !== undefined) s.title = updates.title;
       if (updates.claudeSessionId !== undefined) {
         s.claudeSessionId = updates.claudeSessionId;
@@ -130,7 +145,7 @@ function createHarness(options: {
       }
       if (updates.status !== undefined) s.status = updates.status;
     },
-    hasMessage: (sessionId, messageId) => Boolean(sessions.get(sessionId)?.messages.some((m) => m.id === messageId)),
+    hasStoredMessage: (messageId) => [...sessions.values()].some(s => s.messages.some(message => message.id === messageId)),
     getMaxMessageTimestamp: (sessionId) => {
       const msgs = sessions.get(sessionId)?.messages ?? [];
       if (msgs.length === 0) return null;
@@ -172,12 +187,14 @@ function createHarness(options: {
     notifySessionsChanged: (sessionIds) => emitted.sessionsChanged.push(sessionIds),
     registerExternalTurnUsageContext: (params) => emitted.registeredTurnUsages.push(params),
     settleExternalTurnUsage: (coworkSessionId) => emitted.settledTurnUsageSessionIds.push(coworkSessionId),
+    ...(options.deleteSessionFiles ? { deleteSessionFiles: options.deleteSessionFiles } : {}),
   };
 
   const sync = new DshExternalSessionSync({
     coworkStore,
     bindingStore,
     runtimeBridge,
+    ...(options.cleanDeletedSessionFiles ? { cleanDeletedSessionFiles: options.cleanDeletedSessionFiles } : {}),
     getDefaultCwd: () => '/default-work',
     getDefaultTitle: () => 'DSH Session',
   });
@@ -979,5 +996,218 @@ describe('DshExternalSessionSync', () => {
 
     expect(h.sessions.get('cw-gap')?.status).toBe(CoworkSessionStatusValue.Idle);
     expect(h.emitted.externalRunTerminations).toEqual([{ sessionId: 'cw-gap', status: RemoteRunStatus.Cancelled }]);
+  });
+
+  test('never re-imports excluded DSH sessions across restart and drains pending file cleanups on reconcile', async () => {
+    const deleteSessionFiles = vi
+      .fn<(id: string) => Promise<Record<string, unknown>>>()
+      .mockResolvedValueOnce({ skipped: true })
+      .mockResolvedValueOnce({ ok: true });
+    const h = createHarness({ deleteSessionFiles });
+    h.bindingStore.recordExcludedSession('dsh-rotated-sched', LocalDshExcludedReason.ScheduledRotation, {
+      coworkSessionId: 'cw-sched',
+    });
+
+    const client = new FakeDshClient();
+    client.listSessions.mockResolvedValue({
+      items: [{ sessionId: 'dsh-rotated-sched', cwd: '/work', running: false, blank: false, updatedAt: 5000 }],
+    });
+    client.getSessionEvents.mockResolvedValue({
+      records: [
+        {
+          event: {
+            seq: 1,
+            type: DshDurableEventType.UserMessage,
+            time: 5000,
+            data: { content: 'Daily digest', source: { kind: 'user', rpcId: 'run-1' } },
+          },
+        },
+      ],
+      hasMore: false,
+    });
+
+    // First sweep: deleteSessionFiles reports skipped=true, so pending cleanup remains queued,
+    // and the session is still excluded from import.
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks(12);
+    expect(deleteSessionFiles).toHaveBeenCalledTimes(1);
+    expect(deleteSessionFiles).toHaveBeenCalledWith('dsh-rotated-sched');
+    expect(h.bindingStore.listPendingFileCleanupSessionIds()).toEqual(['dsh-rotated-sched']);
+    expect(h.sessions.size).toBe(0);
+
+    // Second sweep after reconnect: deleteSessionFiles succeeds and marks cleanup completed.
+    client.emit('connected');
+    await flushMicrotasks(12);
+    expect(deleteSessionFiles).toHaveBeenCalledTimes(2);
+    expect(h.bindingStore.listPendingFileCleanupSessionIds()).toEqual([]);
+    expect(h.bindingStore.isExcludedSession('dsh-rotated-sched')).toBe(true);
+    expect(h.sessions.size).toBe(0);
+
+    // Live events for the excluded session are also ignored.
+    client.emit('remote:api-session/added', { sessionId: 'dsh-rotated-sched', blank: false, running: false });
+    client.emit('remote:api-session/activity', 'dsh-rotated-sched', 9000);
+    await flushMicrotasks(12);
+    expect(h.sessions.size).toBe(0);
+  });
+
+  test('excludes stale bindings whose Cowork session was deleted instead of resurrecting them as dsh-external', async () => {
+    const h = createHarness();
+    h.seedSession({ id: 'cw-deleted', claudeSessionId: 'dsh:dsh-deleted' });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'cw-deleted', dshSessionId: 'dsh-deleted', syncedSeq: 2 });
+    // Simulate Cowork row removed without removing the binding first.
+    h.sessions.delete('cw-deleted');
+
+    const client = new FakeDshClient();
+    client.listSessions.mockResolvedValue({
+      items: [{ sessionId: 'dsh-deleted', cwd: '/work', running: false, blank: false, updatedAt: 5000 }],
+    });
+    client.getSessionEvents.mockResolvedValue({
+      records: [
+        {
+          event: {
+            seq: 1,
+            type: DshDurableEventType.UserMessage,
+            time: 5000,
+            data: { content: 'Old desktop task', source: { kind: 'user', rpcId: 'desktop-1' } },
+          },
+        },
+      ],
+      hasMore: false,
+    });
+
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks(12);
+
+    expect(h.sessions.size).toBe(0);
+    expect(h.bindingStore.getByDshSessionId('dsh-deleted')).toBeNull();
+    expect(h.bindingStore.isExcludedSession('dsh-deleted')).toBe(true);
+  });
+
+  test('historical reconcile preserves the message timestamp when a past external turn ended in error', async () => {
+    const h = createHarness();
+    const historicalTs = 1_700_000_000_000;
+    const client = new FakeDshClient();
+    client.listSessions.mockResolvedValue({
+      items: [{ sessionId: 'dsh-old-err', cwd: '/work', running: false, blank: false, updatedAt: historicalTs }],
+    });
+    client.getSessionEvents.mockResolvedValue({
+      records: [
+        {
+          event: {
+            seq: 1,
+            type: DshDurableEventType.UserMessage,
+            time: historicalTs,
+            data: { content: 'Past failed prompt', source: { kind: 'user', rpcId: 'ext-err-1' } },
+          },
+        },
+        {
+          event: {
+            seq: 2,
+            type: DshDurableEventType.TurnEnd,
+            time: historicalTs + 1000,
+            data: { reason: { kind: 'error', error: { message: 'Upstream timeout' } } },
+          },
+        },
+      ],
+      hasMore: false,
+    });
+
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks(12);
+
+    const created = [...h.sessions.values()].find((s) => s.claudeSessionId === 'dsh:dsh-old-err');
+    expect(created).toBeDefined();
+    expect(created?.status).toBe(CoworkSessionStatusValue.Error);
+    expect(created?.updatedAt).toBe(historicalTs);
+  });
+
+  test('beginPendingBinding blocks importing a newly forked internal session until binding finishes', async () => {
+    const h = createHarness();
+    const client = new FakeDshClient();
+    client.getSessionEvents.mockResolvedValue({
+      records: [
+        {
+          event: {
+            seq: 1,
+            type: DshDurableEventType.UserMessage,
+            time: 1000,
+            data: { content: 'Parent inherited message', source: { kind: 'user' } },
+          },
+        },
+      ],
+      hasMore: false,
+    });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+
+    const finishBinding = h.sync.beginPendingBinding('dsh-parent');
+    client.emit('remote:api-session/added', { sessionId: 'dsh-sidechat-fork', blank: false, running: false });
+    await flushMicrotasks(12);
+    expect(h.sessions.size).toBe(0);
+
+    h.internalDsh.add('dsh-sidechat-fork');
+    finishBinding();
+    await flushMicrotasks(12);
+
+    expect(h.sessions.size).toBe(0);
+    expect(h.bindingStore.getByDshSessionId('dsh-sidechat-fork')).toBeNull();
+  });
+
+  test('runs deleted-session and excluded-session cleanups sequentially without starving live session owners', async () => {
+    const events: string[] = [];
+    let releaseDeletionCleanup!: () => void;
+    const deletionCleanupGate = new Promise<void>((resolve) => {
+      releaseDeletionCleanup = resolve;
+    });
+    const cleanDeletedSessionFiles = vi.fn(async () => {
+      events.push('deleted:start');
+      await deletionCleanupGate;
+      events.push('deleted:end');
+    });
+    const deleteSessionFiles = vi.fn(async (sid: string) => {
+      events.push(`excluded:${sid}`);
+      return { ok: true };
+    });
+
+    const h = createHarness({ cleanDeletedSessionFiles, deleteSessionFiles });
+    h.bindingStore.recordExcludedSession('dsh-side-1', LocalDshExcludedReason.SideChat);
+    // Even if a stale exclusion row exists for a DSH ID currently owned by a live session,
+    // external sync must still resolve the live owner and must not delete its files.
+    h.seedSession({ id: 'cw-live-owner', claudeSessionId: 'dsh:dsh-shared-live', status: CoworkSessionStatusValue.Completed });
+    h.bindingStore.recordExcludedSession('dsh-shared-live', LocalDshExcludedReason.SessionDeleted);
+
+    const client = new FakeDshClient();
+    client.listSessions.mockResolvedValue({
+      items: [
+        { sessionId: 'dsh-shared-live', cwd: '/work', running: false, blank: false, updatedAt: 5000 },
+      ],
+    });
+    client.getSessionEvents.mockResolvedValue({
+      records: [
+        {
+          event: {
+            seq: 1,
+            type: DshDurableEventType.UserMessage,
+            time: 5000,
+            data: { content: 'Live follow-up', source: { kind: 'user', rpcId: 'ext-live-1' } },
+          },
+        },
+      ],
+      hasMore: false,
+    });
+
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+    // Excluded cleanup must wait for deleted-session cleanup rather than racing concurrently.
+    expect(events).toEqual(['deleted:start']);
+    expect(deleteSessionFiles).not.toHaveBeenCalled();
+
+    releaseDeletionCleanup();
+    await flushMicrotasks(12);
+
+    expect(events).toEqual(['deleted:start', 'deleted:end', 'excluded:dsh-side-1']);
+    expect(deleteSessionFiles).toHaveBeenCalledTimes(1);
+    expect(deleteSessionFiles).not.toHaveBeenCalledWith('dsh-shared-live');
+    expect(h.sessions.get('cw-live-owner')?.messages.map((m) => m.content)).toEqual(['Live follow-up']);
   });
 });

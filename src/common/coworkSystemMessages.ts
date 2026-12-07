@@ -4,6 +4,7 @@ export const CoworkSystemMessageKind = {
   ForkCompactionSummary: 'fork_compaction_summary',
   ModelChanged: 'model_changed',
   ModelReconnect: 'model_reconnect',
+  SessionReset: 'session_reset',
 } as const;
 export type CoworkSystemMessageKind =
   typeof CoworkSystemMessageKind[keyof typeof CoworkSystemMessageKind];

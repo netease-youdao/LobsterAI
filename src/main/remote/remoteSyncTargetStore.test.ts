@@ -550,6 +550,25 @@ describe('per-session synchronization admission', () => {
     expect(f.store.sync('s')!.ack_seq).toBe(0);
     expect(f.store.get('syncRunTarget:local-run')).toBe(target.targetId);
   });
+
+  test('does not stamp syncRunTarget on local-only sessions so opting into cloud sync on another target succeeds', () => {
+    const f = fixture();
+    const first = f.activate(spaceA, { bootstrap: true });
+    f.store.transaction(() => {
+      f.db.prepare("INSERT INTO cowork_sessions(id,title,created_at,updated_at,status) VALUES ('local-only','Local only',1,1,'idle')").run();
+      f.store.assignNew('local-only', owner, 'local_create', undefined, undefined, false);
+    });
+    f.store.beginRun('local-only', 'local-only-run');
+    expect(f.store.get('syncRunTarget:local-only-run')).toBeNull();
+
+    const second = f.activate(spaceB, { bootstrap: true });
+    expect(second.targetId).not.toBe(first.targetId);
+    f.store.publicationOrigins.setRouteProvider(() => 'https://prod.example');
+    f.store.publicationOrigins.setCurrentTargetProvider(() => ({ owner, route: 'https://prod.example', dataSpaceId: spaceB.dataSpaceId }));
+    f.store.publicationOrigins.confirm(owner, 'https://prod.example', spaceB, second.targetId);
+    f.store.transaction(() => f.store.enableCloudSyncForOwned('local-only', owner));
+    expect(f.targets.isAdmitted(owner, second.deviceId, second.targetId, 'local-only')).toBe(true);
+  });
 });
 
 

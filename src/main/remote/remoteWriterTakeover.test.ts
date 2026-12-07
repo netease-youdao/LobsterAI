@@ -145,6 +145,37 @@ describe('persisted unallocated legacy import recovery', () => {
     expect(f.store.get(`${LEGACY_IMPORT_TAKEOVER_ARCHIVE_PREFIX}${f.saved.importId}`)).toBeNull();
     expect(f.publisher.candidates(f.context, 'live')).toEqual([]);
   });
+  it.each(['aborted', 'expired'] as const)('releases a verified uncommitted %s import after writer takeover', async state => {
+    const f = frozenFixture(true), before = f.store.sync('local');
+    const receipt = {
+      state, importId: f.saved.importId, sessionId: f.saved.sessionId, manifestHash: f.saved.manifest.manifestHash,
+      baseSourceSeq: f.saved.baseSourceSeq, expectedSourceSeq: f.saved.expectedSourceSeq, expectedServerSeq: f.saved.expectedServerSeq,
+      syncProtocolVersion: f.saved.syncProtocolVersion, expectedStreamEpoch: f.saved.expectedStreamEpoch,
+      targetStreamEpoch: 'epoch-1', streamEpoch: null, stateVersion: '2', committedSourceSeq: null, committedSeq: null,
+    };
+    f.server.beginResult = receipt;
+    await f.recover();
+    expect(f.store.sync('local')).toEqual({ ...before, migration_frozen: 0 });
+    expect(f.store.get('import:local')).toBeNull();
+    expect(f.store.get(`${LEGACY_IMPORT_TAKEOVER_ARCHIVE_PREFIX}${f.saved.importId}`)).toMatchObject({
+      importId: f.saved.importId, manifestHash: f.saved.manifest.manifestHash, savedImport: f.saved, receipt,
+      proof: state === 'aborted' ? 'begin_aborted_on_takeover' : 'begin_expired_on_takeover',
+    });
+    expect(f.publisher.candidates(f.context, 'control')).toHaveLength(1);
+  });
+  it.each(['committedSeq', 'committedSourceSeq', 'streamEpoch'] as const)('retains an aborted receipt with non-null %s', async field => {
+    const f = frozenFixture(true);
+    f.server.beginResult = {
+      state: 'aborted', importId: f.saved.importId, sessionId: f.saved.sessionId, manifestHash: f.saved.manifest.manifestHash,
+      baseSourceSeq: f.saved.baseSourceSeq, expectedSourceSeq: f.saved.expectedSourceSeq, expectedServerSeq: f.saved.expectedServerSeq,
+      syncProtocolVersion: f.saved.syncProtocolVersion, expectedStreamEpoch: f.saved.expectedStreamEpoch,
+      targetStreamEpoch: 'epoch-1', streamEpoch: null, stateVersion: '2', committedSourceSeq: null, committedSeq: null,
+      [field]: '1',
+    };
+    await f.recover();
+    expect(f.store.sync('local')?.migration_frozen).toBe(1);
+    expect(f.store.get('import:local')).toEqual(f.saved);
+  });
   it('rolls back the proof and freeze together, then retries independently after a storage failure', async () => {
     const f = frozenFixture();
     f.db.exec("CREATE TRIGGER reject_unfreeze BEFORE UPDATE OF migration_frozen ON remote_sync WHEN NEW.migration_frozen=0 BEGIN SELECT RAISE(ABORT,'storage unavailable'); END");

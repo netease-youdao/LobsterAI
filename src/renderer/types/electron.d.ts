@@ -178,6 +178,7 @@ import type {
   HtmlShareSourceType,
   HtmlShareStatus,
 } from '../../shared/htmlShare/constants';
+import type { ImCommandPolicyConfig } from '../../shared/im/commands';
 import type { ImageCreationCatalog, ImageExampleReference } from '../../shared/imageCreation/constants';
 import type {
   InstalledKitRecord,
@@ -3322,6 +3323,8 @@ interface WeixinOpenClawConfig {
 interface IMSettings {
   /** Per-platform agent binding. Key = platform name, value = agent ID. Absent or 'main' = default. */
   platformAgentBindings?: Record<string, string>;
+  /** Slash command authorization policy for IM chats (defaults to allowing all admitted senders). */
+  commandPolicy?: ImCommandPolicyConfig;
 }
 
 interface IMGatewayStatus {

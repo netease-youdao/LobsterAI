@@ -407,6 +407,29 @@ describe('task fault isolation persistence', () => {
     const next = f.state.candidates(context, 30);
     expect(next[0].local_id).toBe('task-51');
   });
+  it('skips availability-owned sessions in candidates and nextRetryAt so trailing legacy tasks are not starved', () => {
+    const f = fixture();
+    const v3Owned = new Set<string>();
+    for (let i = 0; i < 65; i++) {
+      const id = `v3-${String(i).padStart(2, '0')}`;
+      f.add(id);
+      v3Owned.add(id);
+    }
+    f.add('legacy-tail');
+    f.at(1000);
+    f.state.served(context, 'legacy-tail');
+    f.db.prepare('INSERT INTO remote_state VALUES (?,?)').run('import:legacy-tail', JSON.stringify({ importId: 'imp-tail' }));
+    const include = (id: string) => !v3Owned.has(id);
+    // Without filtering, the 50-row page is filled by v3 sessions with last_served_at=0.
+    expect(f.state.candidates(context, 50).some(row => row.local_id === 'legacy-tail')).toBe(false);
+    expect(f.state.candidates(context, 50, [], false, include).map(row => row.local_id)).toEqual(['legacy-tail']);
+    expect(f.state.candidates(context, 1, [], false, () => false)).toEqual([]);
+
+    f.state.defer(context, 'v3-00', 5000);
+    f.state.defer(context, 'legacy-tail', 20000);
+    expect(f.state.nextRetryAt(context, false, include)).toBe(f.now() + 20000);
+    expect(f.state.nextRetryAt(context, false, () => false)).toBeNull();
+  });
   it('bounds issue details and prevents stale ownership, device and target rows from leaking titles', () => {
     const f = fixture();
     for (let i = 0; i < 22; i++) { f.add(`own${i}`); f.state.fail(context, `own${i}`, transport); }

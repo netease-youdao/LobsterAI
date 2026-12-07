@@ -134,6 +134,8 @@
             name: '@deepseek-ai/dsh-tool-fs'
             config:
               applyPatch: false
+          - id: lobster-edit-progress
+            name: '@lobsterai/dsh-bundle/plugins/edit-progress.mjs'
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
             config:

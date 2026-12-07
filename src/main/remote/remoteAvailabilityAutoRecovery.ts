@@ -105,6 +105,24 @@ export function availabilityRecoveryMetadataValid(db: Database.Database, scope: 
   } catch { return false; }
 }
 /** Reader for display workers: never initializes, repairs, or writes either sidecar. */
+export function liveAutoRecoveryRetryable(db: Database.Database, scope: string, localId: string): boolean {
+  if (!availabilityRecoveryMetadataValid(db, scope, localId)) return false;
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='availability_auto_recovery'").get()
+    || !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='availability_requests'").get()) return false;
+  const rows = db.prepare(`SELECT CASE WHEN octet_length(r.body)<=2048 THEN r.body ELSE NULL END AS body,r.revision,r.next_probe_at
+    FROM availability_auto_recovery r
+    JOIN availability_requests q ON q.scope=r.scope AND q.local_id=r.local_id AND q.lane=r.lane AND q.key=r.object_key AND q.resolution_receipt IS NULL
+    WHERE r.scope=? AND r.local_id=? AND r.lane=? AND r.object_key<>? LIMIT ?`)
+    .all(scope, localId, AvailabilityRecoveryLane.Live, BudgetKey, MaxFaults + 1) as Row[];
+  if (!rows.length || rows.length > MaxFaults) return false;
+  try {
+    return rows.some(row => {
+      const value = fault(row);
+      return value.state === RemoteSyncRecoveryState.Blocked && value.failure.cause !== 'immutable_operation_conflict';
+    });
+  } catch { return false; }
+}
+/** Reader for display workers: never initializes, repairs, or writes either sidecar. */
 export function readAvailabilityRecoveryDisplay(db: Database.Database, scope: string, localId: string, now = Date.now(), lanes?: readonly AvailabilityRecoveryLane[]): RemoteSyncRecoveryDisplay | undefined {
   if (!availabilityRecoveryMetadataValid(db, scope, localId)) return { state: RemoteSyncRecoveryState.Blocked, reason: RemoteSyncRecoveryReason.Unavailable };
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='availability_auto_recovery'").get()) return undefined;
@@ -131,6 +149,38 @@ export class RemoteAvailabilityAutoRecovery {
   constructor(private readonly access: Access) {}
   has(identity: AvailabilityRecoveryIdentity): boolean {
     return this.access(db => { initializeAvailabilityRecovery(db); return !!readRow(db, identity); });
+  }
+  /** Releases blocked live auto-recovery rows so a manual retry can re-submit the exact sealed request. */
+  retryBlockedLive(scope: string, allowed: (localId: string) => boolean, localId?: string): Array<{ localId: string; objectKey: string }> {
+    return this.access(db => {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='availability_auto_recovery'").get()
+        || !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='availability_requests'").get()) return [];
+      return db.transaction(() => {
+        const rows = db.prepare(`SELECT r.local_id,r.object_key,CASE WHEN octet_length(r.body)<=2048 THEN r.body ELSE NULL END AS body,r.revision,r.next_probe_at
+          FROM availability_auto_recovery r
+          JOIN availability_requests q ON q.scope=r.scope AND q.local_id=r.local_id AND q.lane=r.lane AND q.key=r.object_key AND q.resolution_receipt IS NULL
+          WHERE r.scope=? ${localId ? 'AND r.local_id=?' : ''} AND r.lane=? AND r.object_key<>?
+          ORDER BY r.local_id,r.object_key LIMIT ?`)
+          .all(...[scope, ...(localId ? [localId] : []), AvailabilityRecoveryLane.Live, BudgetKey, MaxFaults]) as Array<Row & { local_id: string; object_key: string }>;
+        const retried: Array<{ localId: string; objectKey: string }> = [];
+        const permitted = new Map<string, boolean>();
+        for (const row of rows) {
+          let ok = permitted.get(row.local_id);
+          if (ok === undefined) {
+            ok = allowed(row.local_id);
+            permitted.set(row.local_id, ok);
+          }
+          if (!ok) continue;
+          let value: Fault;
+          try { value = fault(row); } catch { continue; }
+          if (value.state !== RemoteSyncRecoveryState.Blocked || value.failure.cause === 'immutable_operation_conflict') continue;
+          db.prepare('DELETE FROM availability_auto_recovery WHERE scope=? AND local_id=? AND lane=? AND object_key=?')
+            .run(scope, row.local_id, AvailabilityRecoveryLane.Live, row.object_key);
+          retried.push({ localId: row.local_id, objectKey: row.object_key });
+        }
+        return retried;
+      })();
+    });
   }
   record(identity: AvailabilityRecoveryIdentity, error: unknown, now = Date.now()): boolean {
     const failure = recoveryFailure(error);

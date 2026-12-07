@@ -1,0 +1,97 @@
+/* Inline approval dock rendered above the prompt input (aligned with QuestionDock and DSH/Codex/Claude Code). */
+.cowork-approval-dock {
+  container-type: inline-size;
+  margin: 0 0 12px;
+  min-width: 0;
+  animation: cowork-approval-dock-in 160ms ease-out;
+}
+
+.cowork-approval-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: 20px;
+  background: var(--lobster-surface);
+  color: var(--lobster-foreground);
+  box-shadow: var(--lobster-shadow-subtle, 0 2px 10px rgba(0, 0, 0, 0.05));
+}
+
+.cowork-approval-card.is-modal {
+  border-radius: 16px;
+}
+
+.cowork-approval-card button:focus-visible {
+  outline: 2px solid var(--lobster-primary);
+  outline-offset: 2px;
+}
+
+.cowork-approval-collapsed {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 14px;
+  border-radius: 18px;
+  text-align: left;
+  transition: background-color 120ms ease;
+}
+
+.cowork-approval-collapsed:hover {
+  background: var(--lobster-surface-raised);
+}
+
+.cowork-approval-body {
+  max-height: min(44vh, 360px);
+  overflow-y: auto;
+}
+
+.cowork-approval-card.is-modal .cowork-approval-body {
+  max-height: min(56vh, 460px);
+}
+
+.cowork-approval-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.cowork-approval-actions {
+  margin-left: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+@container (max-width: 480px) {
+  .cowork-approval-footer {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .cowork-approval-actions {
+    margin-left: 0;
+    justify-content: flex-end;
+  }
+}
+
+@keyframes cowork-approval-dock-in {
+  from {
+    opacity: 0.6;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cowork-approval-dock {
+    animation: none;
+  }
+}

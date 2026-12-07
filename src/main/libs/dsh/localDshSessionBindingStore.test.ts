@@ -1,11 +1,13 @@
 import Database from 'better-sqlite3';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 import { CoworkSessionSource } from '../../../shared/cowork/constants';
 import {
   ensureLocalDshSessionBindingsTable,
+  LocalDshExcludedReason,
   LocalDshSessionBindingStore,
 } from './localDshSessionBindingStore';
+import { LocalDshSessionDeletions } from './localDshSessionDeletions';
 
 function createTestDb(): Database.Database {
   const db = new Database(':memory:');
@@ -155,5 +157,72 @@ describe('LocalDshSessionBindingStore', () => {
     db.prepare('DELETE FROM cowork_sessions WHERE id = ?').run('cw-del');
     expect(store.getByCoworkSessionId('cw-del')).toBeNull();
     expect(store.getByDshSessionId('dsh-del')).toBeNull();
+  });
+
+  test('persists excluded DSH sessions and tracks pending file cleanup independently of bindings', () => {
+    const db = createTestDb();
+    const store = new LocalDshSessionBindingStore(db);
+
+    store.recordExcludedSession('dsh:sess-rotated', LocalDshExcludedReason.ScheduledRotation, {
+      coworkSessionId: 'cw-sched',
+    });
+    store.recordExcludedSession('sess-other', LocalDshExcludedReason.SessionDeleted, {
+      coworkSessionId: 'cw-other',
+    });
+
+    expect(store.isExcludedSession('sess-rotated')).toBe(true);
+    expect(store.isExcludedSession('dsh:sess-rotated')).toBe(true);
+    expect(store.listPendingFileCleanupSessionIds()).toEqual(['sess-rotated', 'sess-other']);
+    expect(store.listPendingFileCleanupSessionIds({ coworkSessionId: 'cw-sched' })).toEqual(['sess-rotated']);
+
+    expect(store.markFileCleanupCompleted('dsh:sess-rotated')).toBe(true);
+    // Exclusion persists even after disk files have been cleaned up.
+    expect(store.isExcludedSession('sess-rotated')).toBe(true);
+    expect(store.listPendingFileCleanupSessionIds()).toEqual(['sess-other']);
+  });
+
+  test('cleanExcludedFiles protects case-alias references, archived versions, retained journals, and unsafe directory names', async () => {
+    const db = createTestDb();
+    db.exec(`
+      CREATE TABLE cowork_message_versions (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        snapshot_json TEXT
+      );
+    `);
+    const deletions = new LocalDshSessionDeletions(db);
+    const store = new LocalDshSessionBindingStore(db);
+
+    // Live session owns lowercase alias and an archived version snapshot.
+    db.prepare('INSERT INTO cowork_sessions (id, claude_session_id, updated_at) VALUES (?, ?, ?)').run(
+      'cw-live',
+      'dsh:session-abc',
+      1000,
+    );
+    db.prepare('INSERT INTO cowork_message_versions (id, session_id, snapshot_json) VALUES (?, ?, ?)').run(
+      'ver-live',
+      'cw-live',
+      JSON.stringify({ storedSessionId: 'dsh:session-version' }),
+    );
+    // Retained detached journal must never have its files deleted.
+    deletions.retainJournal('retained-journal', null);
+
+    store.recordExcludedSession('session-ABC', LocalDshExcludedReason.ScheduledRotation);
+    store.recordExcludedSession('session-Version', LocalDshExcludedReason.ScheduledRotation);
+    store.recordExcludedSession('retained-journal', LocalDshExcludedReason.SessionDeleted);
+    // Even a pre-existing stale pending row for a retained journal must be cleared without deleting files.
+    db.prepare('UPDATE local_dsh_excluded_sessions SET needs_file_cleanup = 1 WHERE dsh_session_id = ?').run('retained-journal');
+    store.recordExcludedSession('../unsafe', LocalDshExcludedReason.SideChat);
+    store.recordExcludedSession('trailing-dot.', LocalDshExcludedReason.SideChat);
+    store.recordExcludedSession('safe-retired', LocalDshExcludedReason.SessionReset);
+
+    const remove = vi.fn(async (_id: string): Promise<Record<string, unknown>> => ({ ok: true }));
+    await store.cleanExcludedFiles(remove);
+
+    expect(remove.mock.calls).toEqual([['safe-retired']]);
+    expect(store.listPendingFileCleanupSessionIds()).not.toContain('safe-retired');
+    expect(store.listPendingFileCleanupSessionIds()).not.toContain('retained-journal');
+    expect(store.isExcludedSession('retained-journal')).toBe(true);
+    expect(store.isExcludedSession('safe-retired')).toBe(true);
   });
 });

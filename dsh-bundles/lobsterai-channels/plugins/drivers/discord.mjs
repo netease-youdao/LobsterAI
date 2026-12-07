@@ -146,6 +146,10 @@ export class DiscordChannelDriver extends BaseChannelDriver {
 
     const { text, attachments } = await this.extractInboundPayload(message, signal);
     if (!text && attachments.length === 0) return;
+    let commandText = String(message?.content || '').trim();
+    if (this.botUserId) {
+      commandText = commandText.replace(new RegExp(`<@!?${this.botUserId}>`, 'g'), '').trim();
+    }
     await this.onInbound({
       platform: 'discord',
       instanceId: this.instanceId,
@@ -153,6 +157,7 @@ export class DiscordChannelDriver extends BaseChannelDriver {
       senderId,
       senderName: message.author?.username || senderId,
       text,
+      ...(commandText !== text ? { commandText } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
       messageId: String(message.id || ''),
       chatType: message.guild_id ? 'group' : 'direct',

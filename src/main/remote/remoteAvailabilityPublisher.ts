@@ -54,6 +54,13 @@ const publisherEpoch = Symbol('publisherEpoch');
 const recoveredBootstrapReceipt = Symbol('recoveredBootstrapReceipt');
 type CapturedContext = AvailabilityContext & { [publisherEpoch]?: number };
 const backoff = [1000, 3000, 10000, 30000, 60000];
+const historyRateLimitBackoff = [30_000, 60_000, 120_000, 300_000, 600_000];
+function retryAfterHint(error: unknown): number {
+  const candidate = error as { retryAfterMs?: unknown; data?: { retryAfterMs?: unknown } } | null;
+  const values = [candidate?.retryAfterMs, candidate?.data?.retryAfterMs]
+    .filter((value): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0);
+  return values.length ? Math.max(...values) : 0;
+}
 
 /** Independent control and current-content lanes. Legacy history errors never own either lane's retry clock. */
 export class RemoteAvailabilityPublisher {
@@ -76,6 +83,7 @@ export class RemoteAvailabilityPublisher {
   private readonly taskCreditsCursors = new Map<string, string>();
   private checkpointRevision: { localId: string; revision: string } | null = null;
   private readonly historyRetry = new Map<string, number>();
+  private readonly historyRateLimitCounts = new Map<string, number>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private timerEpoch = 0;
   private stopped = false;
@@ -94,13 +102,30 @@ export class RemoteAvailabilityPublisher {
   retryLive(localId?: string): boolean {
     const context = this.deps.context();
     if (!context || !this.current(context)) return false;
-    const retried = this.liveRecovery.retry(context.scope, id => {
+    const allowed = (id: string): boolean => {
       const binding = this.deps.store.controlBinding(id);
       return !!binding && !binding.migration_frozen && binding.device_id === context.deviceId
         && sameOwner(this.deps.store.owner(id), context.owner) && this.deps.admitted(id)
         && !this.deps.store.isSyncClosed(id) && !this.deps.store.get(`${AvailabilityDeletion.Prefix}${id}`)
         && availabilityRecoveryMetadataValid(this.ledger.db, context.scope, id);
-    }, localId);
+    };
+    const retriedFaults = this.liveRecovery.retry(context.scope, allowed, localId);
+    const retriedAuto = this.autoRecovery.retryBlockedLive(
+      context.scope,
+      id => allowed(id) && this.ledger.session(context.scope, id)?.phase === 'active',
+      localId,
+    );
+    if (retriedAuto.length) {
+      this.failures.delete(`${context.scope}:live`);
+      const objectKeys = new Set(retriedAuto.map(item => item.objectKey));
+      const sessionPrefixes = [...new Set(retriedAuto.map(item => `${context.scope}:live:${item.localId}`))];
+      for (const key of [...this.failures.keys()]) {
+        if (objectKeys.has(key) || sessionPrefixes.some(prefix => key === prefix || key.startsWith(`${prefix}:`))) {
+          this.failures.delete(key);
+        }
+      }
+    }
+    const retried = retriedFaults + retriedAuto.length;
     if (retried) this.wake();
     return retried > 0;
   }
@@ -117,7 +142,7 @@ export class RemoteAvailabilityPublisher {
     this.timer = null; this.encoder.cancel();
     this.controlWork = null; this.liveWork = null; this.historyWork = null;
     this.checkpointDeadline = 0; this.checkpointRevision = null; this.controlDeadlines.clear();
-    this.contentRepresentations.clear(); this.historyRetry.clear(); this.pendingCursors.clear(); this.taskCreditsCursors.clear(); this.liveScan.clear();
+    this.contentRepresentations.clear(); this.historyRetry.clear(); this.historyRateLimitCounts.clear(); this.pendingCursors.clear(); this.taskCreditsCursors.clear(); this.liveScan.clear();
     this.scanOffsets.clear(); this.liveRecovery.reset(); this.failures.clear();
     this.wake();
   }
@@ -299,8 +324,8 @@ export class RemoteAvailabilityPublisher {
   private fail(key: string, error: unknown, context?: AvailabilityContext, localSessionId?: string, operationLane?: 'control' | 'live' | 'history', stage?: 'local_classification'): void {
     if (context && !this.current(context)) return;
     const previous = this.failures.get(key), count = (previous?.count || 0) + 1;
-    const retryAfter = Number((error as { retryAfterMs?: number })?.retryAfterMs);
-    const delay = Math.max(backoff[Math.min(count - 1, backoff.length - 1)], Number.isFinite(retryAfter) ? retryAfter : 0);
+    const retryAfter = retryAfterHint(error);
+    const delay = Math.max(backoff[Math.min(count - 1, backoff.length - 1)], retryAfter);
     if (this.failures.size >= 1024 && !this.failures.has(key)) this.failures.delete(this.failures.keys().next().value!);
     this.failures.set(key, { count, retryAt: Date.now() + delay });
     captureRemoteTelemetry().emit(SyncTelemetry.Event.Deferred, { stage: SyncTelemetry.Stage.Reconcile,
@@ -558,16 +583,25 @@ export class RemoteAvailabilityPublisher {
     const telemetry = captureRemoteTelemetry({ remoteOwnerId: context.owner.userId, ownerScopeId: context.owner.scopeKey,
       deviceId: context.deviceId, localSessionId: row.local_id, sessionId: row.session_id, lane: 'control' });
     let state = this.ledger.session(context.scope, row.local_id);
+    const targetEnvironment = context.targetId || context.environment || null;
+    const needsBinding = (!row.device_id || !row.sync_environment)
+      && (!row.device_id || row.device_id === context.deviceId)
+      && (!row.sync_environment || row.sync_environment === targetEnvironment);
     if (!state) {
       if (hasRemoteDeletionAdoption(this.deps.store, row.local_id, this.deletionContext(context, row, null)))
         throw new Error('REMOTE_CONTROL_ADOPTION_EVIDENCE_MISSING');
       if (this.deps.store.get(`${AvailabilityDeletion.Prefix}${row.local_id}`)) throw new Error('REMOTE_DELETION_BINDING_UNRESOLVED');
       if (!context.supported) return;
+      if (needsBinding) {
+        this.deps.store.bindRemote(row.local_id, row.session_id, context.deviceId, targetEnvironment);
+      }
       // Fence locally BEFORE the uncertain activation request. Never resume a legacy writer after this point.
       state = { scope: context.scope, localId: row.local_id, sessionId: row.session_id, writerGeneration: randomUUID(),
         controlEpoch: randomUUID(), phase: 'activating', operationId: randomUUID(), pendingCommandIds: [], pendingRunIds: [],
         controlRevision: '0', factSeq: '0', records: {} };
       this.ledger.saveSession(state);
+    } else if (state.phase === 'activating' && needsBinding && !this.deps.store.get(`${AvailabilityDeletion.Prefix}${row.local_id}`)) {
+      this.deps.store.bindRemote(row.local_id, row.session_id, context.deviceId, targetEnvironment);
     }
     if (context.targetId || row.sync_environment) {
       const deletionContext = this.deletionContext(context, row, state);
@@ -1036,7 +1070,7 @@ export class RemoteAvailabilityPublisher {
   private async history(context: AvailabilityContext): Promise<void> {
     context = this.capture(context);
     if (!this.current(context)) return;
-    if (!this.eligible(`${context.scope}:history`)) return;
+    if (!this.eligible(`${context.scope}:history`) || (this.historyRetry.get(`${context.scope}:history`) || 0) > Date.now()) return;
     for (const row of this.candidates(context, 'history')) {
       if (this.deps.store.db.prepare('SELECT 1 FROM remote_state WHERE key=?').get(`${AvailabilityDeletion.Prefix}${row.local_id}`)) continue;
       if (!this.current(context)) return;
@@ -1149,6 +1183,7 @@ export class RemoteAvailabilityPublisher {
         this.assertCurrent(context);
         this.releaseHistoryPayload(context,history.operation(historyContext,operation.id)!);
         this.historyRetry.delete(key);
+        this.historyRateLimitCounts.delete(`${context.scope}:history`);
       } catch (error) {
         if (!this.current(context)) return;
         const status = (error as { httpStatus?: number }).httpStatus;
@@ -1174,7 +1209,20 @@ export class RemoteAvailabilityPublisher {
         remoteDiagnosticLog('remote.history.deferred', { localSessionId: row.local_id, lane: 'history', error, reason: 'REQUEST_FAILED' }, 'warn');
         if (error instanceof SyntaxError || (error instanceof Error && /REMOTE_(RECOVERY|HISTORY)_.*(EVIDENCE|UNCOVERED|CONFLICT|MISSING|INVALID)/u.test(error.message)))
           this.ledger.objectFault(context.scope,row.local_id,'history-recovery',payloadHash(remoteSyncErrorMetadata(error)));
-        this.deferHistory(key,Date.now() + Math.max(recoveryFailure(error) ? 30_000 : status === 400 || status === 409 ? 30 * 60_000 : 60_000,Number((error as { retryAfterMs?: number }).retryAfterMs) || 0));
+        const retryAfterMs = retryAfterHint(error);
+        if (status === 429) {
+          const scopeKey = `${context.scope}:history`;
+          const count = (this.historyRateLimitCounts.get(scopeKey) || 0) + 1;
+          if (this.historyRateLimitCounts.size >= 128 && !this.historyRateLimitCounts.has(scopeKey)) {
+            this.historyRateLimitCounts.delete(this.historyRateLimitCounts.keys().next().value!);
+          }
+          this.historyRateLimitCounts.set(scopeKey, count);
+          const scopeDelay = Math.max(historyRateLimitBackoff[Math.min(count - 1, historyRateLimitBackoff.length - 1)], retryAfterMs);
+          this.deferHistory(key, Date.now() + Math.max(60_000, scopeDelay));
+          this.deferHistory(scopeKey, Date.now() + scopeDelay);
+          return;
+        }
+        this.deferHistory(key,Date.now() + Math.max(recoveryFailure(error) ? 30_000 : status === 400 || status === 409 ? 30 * 60_000 : 60_000,retryAfterMs));
       }
     }
   }

@@ -549,8 +549,9 @@ export class WeixinChannelDriver extends BaseChannelDriver {
             const items = Array.isArray(msg?.item_list) ? msg.item_list : [];
             const references = items.filter(item => item?.ref_msg).map(item => item.ref_msg);
             const quotes = references.map(ref => this.resolveQuote(senderId, ref));
+            const rawText = extractInboundText(items);
             const text = references.reduceRight((body, ref, index) => withQuote(body, ref, quotes[index].text),
-              extractInboundText(items));
+              rawText);
             // Index originals before awaiting downloads, preserving wire order within a poll.
             for (const item of items) {
               if (item?.msg_id && item.msg_id !== msg.message_id) this.rememberQuote(senderId, item.msg_id, [item]);
@@ -570,6 +571,7 @@ export class WeixinChannelDriver extends BaseChannelDriver {
               chatId: senderId,
               senderId,
               text,
+              ...(rawText !== text ? { commandText: rawText } : {}),
               ...(attachments.length > 0 ? { attachments } : {}),
               ...(quotedFileKeys.length ? { quotedFileKeys } : {}),
               messageId: String(msg?.message_id || ''),

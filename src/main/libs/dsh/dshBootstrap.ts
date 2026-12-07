@@ -216,7 +216,8 @@ export interface DshBootstrapOptions {
     createSession?: CoworkStore['createSession'];
     addExternalMessage?: DshExternalSyncCoworkStorePort['addMessage'];
     updateExternalSession?: DshExternalSyncCoworkStorePort['updateSession'];
-    hasMessage?: CoworkStore['hasMessage'];
+    hasStoredMessage?: CoworkStore['hasStoredMessage'];
+    suppressLegacyDshReimport?: CoworkStore['suppressLegacyDshReimport'];
     getMaxMessageTimestamp?: CoworkStore['getMaxMessageTimestamp'];
     listAgents?: CoworkStore['listAgents'];
     forkSession?: (options: CoworkForkSessionOptions) => CoworkSession;
@@ -717,6 +718,22 @@ export class DshBootstrap {
       ensureHostReadyClient: () => this.runtimeAdapter.ensureReadyClientForSideChat(),
       attachmentStageService: options.attachmentStageService,
       onTurnFinished: options.onSideChatTurnFinished,
+      beginPendingDshBinding: (sourceDshSessionId) => (
+        this.externalSessionSync?.beginPendingBinding(sourceDshSessionId) ?? (() => undefined)
+      ),
+      recordLocalBinding: (coworkSessionId, dshSessionId) => {
+        this.externalSessionSync?.recordLocalBinding(coworkSessionId, dshSessionId);
+      },
+      excludeDshSession: (dshSessionId, reason) => {
+        if (this.externalSessionSync) {
+          this.externalSessionSync.excludeDshSession(dshSessionId, reason);
+        } else {
+          this.localDshBindingStore?.recordExcludedSession(dshSessionId, reason);
+        }
+      },
+      markExcludedFileCleanupCompleted: (dshSessionId) => {
+        this.localDshBindingStore?.markFileCleanupCompleted(dshSessionId);
+      },
     });
     this.hostManager.setSubagentBindingHandler((request) => {
       if (request.action === 'delete') {
@@ -838,7 +855,8 @@ export class DshBootstrap {
             options.coworkStore.updateSession(sessionId, updates);
           }
         },
-        hasMessage: options.coworkStore.hasMessage,
+        hasStoredMessage: options.coworkStore.hasStoredMessage,
+        suppressLegacyDshReimport: options.coworkStore.suppressLegacyDshReimport,
         getMaxMessageTimestamp: options.coworkStore.getMaxMessageTimestamp,
         listAgents: options.coworkStore.listAgents,
       };
@@ -884,6 +902,7 @@ export class DshBootstrap {
           settleExternalTurnUsage: (coworkSessionId) => {
             options.onSettleExternalTurnUsage?.(coworkSessionId);
           },
+          deleteSessionFiles: (dshSessionId) => this.hostManager.deleteSessionFiles(dshSessionId),
         },
         getDefaultCwd: options.getDefaultCwd,
         getDefaultTitle: () => t('dshExternalSessionDefaultTitle'),
