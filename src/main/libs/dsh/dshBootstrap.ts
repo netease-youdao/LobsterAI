@@ -145,6 +145,7 @@ import { executeDshScheduledTask } from './dshScheduledTurn';
 import { DshSideChatManager, type DshSideChatTurnFinishedEvent } from './dshSideChatManager';
 import { DshSubagentSessions } from './dshSubagentSessions';
 import { LocalDshSessionBindingStore } from './localDshSessionBindingStore';
+import { LocalDshSessionDeletions } from './localDshSessionDeletions';
 
 export interface DshCompatEngineStatus {
   phase: OpenClawEnginePhase;
@@ -841,13 +842,16 @@ export class DshBootstrap {
         getMaxMessageTimestamp: options.coworkStore.getMaxMessageTimestamp,
         listAgents: options.coworkStore.listAgents,
       };
+      const deletions = new LocalDshSessionDeletions(options.db);
       this.externalSessionSync = new DshExternalSessionSync({
+        cleanDeletedSessionFiles: () => deletions.cleanFiles(id => this.hostManager.deleteSessionFiles(id)),
         coworkStore: externalStorePort,
         bindingStore: this.localDshBindingStore,
         runtimeBridge: {
           isLocallyActiveTurn: (coworkSessionId) => this.runtimeAdapter.isLocallyActiveTurn(coworkSessionId),
           isInternalDshSession: (dshSessionId) => (
             this.runtimeAdapter.isInternalDshSession(dshSessionId)
+            || deletions.has(dshSessionId)
             || this.isArchivedMessageVersionDshSession(dshSessionId)
           ),
           registerDshSessionMapping: (dshSessionId, coworkSessionId) => {

@@ -331,6 +331,8 @@ describe('DshExternalSessionSync', () => {
       internalDshSessionIds: new Set(['dsh-sidechat']),
     });
 
+    const createSession = vi.spyOn(h.coworkStore, 'createSession');
+    const updateSession = vi.spyOn(h.coworkStore, 'updateSession');
     const client = new FakeDshClient();
     client.listSessions.mockResolvedValue({
       items: [
@@ -386,6 +388,8 @@ describe('DshExternalSessionSync', () => {
     });
 
     const created = [...h.sessions.values()][0];
+    expect(createSession.mock.calls[0][7]?.updatedAt).toBe(2000);
+    expect(updateSession).toHaveBeenCalledWith(created.id, { status: CoworkSessionStatusValue.Completed }, { touchUpdatedAt: false });
     expect(created.title).toBe('Mobile Research');
     expect(created.agentId).toBe('research');
     expect(created.cwd).toBe('/work/research/paper');

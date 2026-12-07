@@ -88,7 +88,7 @@ export interface DshExternalSyncCoworkStorePort {
     activeSkillIds?: string[],
     agentId?: string,
     modelOverride?: string,
-    options?: { source?: CoworkSessionSource },
+    options?: { source?: CoworkSessionSource; updatedAt?: number },
   ): { id: string; title: string; cwd: string; agentId: string };
   addMessage(
     sessionId: string,
@@ -159,6 +159,7 @@ export interface DshExternalSessionSyncDeps {
   runtimeBridge: DshExternalSyncRuntimeBridge;
   getDefaultCwd: (agentId?: string) => string;
   getDefaultTitle: () => string;
+  cleanDeletedSessionFiles?: () => Promise<void>;
 }
 
 interface PassiveFollowState {
@@ -236,7 +237,10 @@ export class DshExternalSessionSync {
   }>();
   private disposed = false;
 
+  private readonly cleanDeletedSessionFiles?: () => Promise<void>;
+
   constructor(deps: DshExternalSessionSyncDeps) {
+    this.cleanDeletedSessionFiles = deps.cleanDeletedSessionFiles;
     this.coworkStore = deps.coworkStore;
     this.bindingStore = deps.bindingStore;
     this.runtimeBridge = deps.runtimeBridge;
@@ -462,6 +466,7 @@ export class DshExternalSessionSync {
 
   handleCoworkSessionDeleted(coworkSessionId: string): void {
     if (!coworkSessionId) return;
+    void this.cleanDeletedSessionFiles?.();
     for (const [sid, state] of this.passiveFollowers.entries()) {
       if (state.coworkSessionId === coworkSessionId) {
         this.passiveFollowers.delete(sid);
@@ -591,6 +596,7 @@ export class DshExternalSessionSync {
    */
   async reconcileAllSessions(client: DshExternalSyncClient): Promise<void> {
     if (this.disposed) return;
+    void this.cleanDeletedSessionFiles?.();
     let items: Array<Record<string, unknown>> = [];
     try {
       const response = await client.listSessions();
@@ -779,7 +785,9 @@ export class DshExternalSessionSync {
     if (lastTurnEnd && !running && !this.runtimeBridge.isLocallyActiveTurn(coworkSessionId)) {
       const current = this.coworkStore.getSession(coworkSessionId, 0);
       if (ingestedMessage || syncedSeq >= 0 || current?.status === CoworkSessionStatusValue.Running) {
-        this.applyExternalTurnEnd(coworkSessionId, lastTurnEnd);
+        // Replaying an external turn must not replace its prompt time with the import time.
+        const options = current?.source === CoworkSessionSource.DshExternal ? { touchUpdatedAt: false } : undefined;
+        this.applyExternalTurnEnd(coworkSessionId, lastTurnEnd, options);
       }
       if (ingestedMessage) {
         this.runtimeBridge.settleExternalTurnUsage?.(coworkSessionId);
@@ -791,11 +799,11 @@ export class DshExternalSessionSync {
     }
   }
 
-  private applyExternalTurnEnd(sessionId: string, end: ExternalTurnEnd): void {
+  private applyExternalTurnEnd(sessionId: string, end: ExternalTurnEnd, options?: { touchUpdatedAt: boolean }): void {
     const runStatus = end.error ? RemoteRunStatus.Failed
       : end.aborted ? RemoteRunStatus.Cancelled : RemoteRunStatus.Succeeded;
     const status = terminalSessionStatus[runStatus];
-    this.coworkStore.updateSession(sessionId, { status });
+    this.coworkStore.updateSession(sessionId, { status }, options);
     this.runtimeBridge.emitSessionStatus(sessionId, status);
     this.runtimeBridge.emitExternalRunTerminated(sessionId, runStatus);
   }
@@ -865,6 +873,9 @@ export class DshExternalSessionSync {
       translatedEvents,
       fallbackTitle: this.getDefaultTitle(),
     });
+    // DSH lists sessions by last prompt time. Older snapshots can omit the summary.
+    const firstMessage = translatedEvents.find(event => event.kind === 'messages' && event.messages.length > 0);
+    const updatedAt = summary?.updatedAt ?? (firstMessage?.kind === 'messages' ? firstMessage.messages[0].timestamp : undefined);
     const created = this.coworkStore.createSession(
       title,
       cwd,
@@ -873,7 +884,7 @@ export class DshExternalSessionSync {
       [],
       agentId,
       '',
-      { source: CoworkSessionSource.DshExternal },
+      { source: CoworkSessionSource.DshExternal, updatedAt },
     );
     this.coworkStore.updateSession(
       created.id,
