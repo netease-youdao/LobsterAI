@@ -56,6 +56,7 @@ import {
   getDisplayedCollaboratorIds,
   hasCollaborationChanged,
   isRestrictedCollaborationMode,
+  pruneUnavailableCollaboratorIds,
   resolveCollaborationPayloadOnSave,
   selectCollaborationScope,
   toggleCollaboratorAgent,
@@ -775,13 +776,21 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
       const finalIdentity = resolvedPersona.identity;
       const finalSystemPrompt = resolvedPersona.systemPrompt;
 
-      const resolvedCollaboration = resolveCollaborationPayloadOnSave({
+      const existingAgentIds = new Set(agents.map(candidate => candidate.id));
+      const rawCollaboration = resolveCollaborationPayloadOnSave({
         mode: subagentCollaborationMode,
         allowAgentIds: subagentAllowAgentIds,
         initialAllowAgentIds: initialValuesRef.current.subagentAllowAgentIds,
       });
+      const resolvedCollaboration = {
+        ...rawCollaboration,
+        subagentAllowAgentIds: pruneUnavailableCollaboratorIds(
+          rawCollaboration.subagentAllowAgentIds,
+          existingAgentIds,
+        ),
+      };
 
-      const result = await agentService.updateAgent(agentId, {
+      const updateResult = await agentService.updateAgentWithResult(agentId, {
         ...(changedFields.includes('name') ? { name: name.trim() } : {}),
         ...(changedFields.includes('description') ? { description: description.trim() } : {}),
         ...(changedFields.includes('systemPrompt') ? { systemPrompt: finalSystemPrompt.trim() } : {}),
@@ -800,14 +809,16 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
         ...(changedFields.includes('subagentCollaborationMode') || changedFields.includes('subagentAllowAgentIds')
           ? resolvedCollaboration : {}),
       });
-      if (!result) {
+      if (!updateResult.success) {
         reportAgentSettingsAction('save_failed', {
           changedFields,
           includeConfigDetails: true,
           isDirty: changedFields.length > 0,
           result: 'failed',
         });
-        window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('agentSaveFailed') }));
+        window.dispatchEvent(new CustomEvent('app:showToast', {
+          detail: updateResult.error || i18nService.t('agentSaveFailed'),
+        }));
         return;
       }
 

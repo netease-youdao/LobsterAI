@@ -349,3 +349,34 @@ test('migrating an older 8-column agent_ownership table adds cloud_sync_enabled 
     cloudSyncEnabled: false,
   });
 });
+
+test('deleteAgent cascades out of other agents subagent allowlists and updateAgent self-heals stale deleted IDs while rejecting foreign-owned IDs', () => {
+  const { db, store } = fixture();
+  const manager = new AgentManager(store, async () => createExpertCatalogFixture(), () => ownerA);
+
+  const keeper = store.createAgent({ name: 'Keeper' }, ownerA);
+  const doomed = store.createAgent({ name: 'Doomed' }, ownerA);
+  const coordinator = store.createAgent({
+    name: 'Coordinator',
+    subagentAllowAgentIds: [keeper.id, doomed.id],
+  }, ownerA);
+  const foreign = store.createAgent({ name: 'Foreign' }, ownerB);
+
+  expect(store.deleteAgent(doomed.id, ownerA)).toBe(true);
+  expect(store.getAgent(coordinator.id)?.subagentAllowAgentIds).toEqual([keeper.id]);
+  const snapshotRow = db.prepare('SELECT subagent_allow_agent_ids_snapshot FROM agents WHERE id = ?')
+    .get(coordinator.id) as { subagent_allow_agent_ids_snapshot: string };
+  expect(JSON.parse(snapshotRow.subagent_allow_agent_ids_snapshot)).toEqual([keeper.id]);
+
+  // Simulate a legacy DB that still carries a deleted agent ID in its allowlist:
+  // updateAgent must auto-prune the deleted ID so saving succeeds cleanly.
+  const healed = manager.updateAgent(coordinator.id, {
+    subagentAllowAgentIds: [keeper.id, doomed.id, 'never-existed-id'],
+  });
+  expect(healed?.subagentAllowAgentIds).toEqual([keeper.id]);
+
+  // An existing agent owned by another account MUST still be rejected with Unavailable.
+  expect(() => manager.updateAgent(coordinator.id, {
+    subagentAllowAgentIds: [keeper.id, foreign.id],
+  })).toThrow(expect.objectContaining({ code: AgentAccessErrorCode.Unavailable }));
+});

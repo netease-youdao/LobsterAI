@@ -185,13 +185,10 @@
             name: '@deepseek-ai/dsh-tool-subagent-control'
             config:
               interrupt: false
-          - id: tool-subagent
-            name: '@deepseek-ai/dsh-tool-subagent'
-            config:
-              provider: spawn
-              toolName: subagent
-              modelSelection: false
-              modelDiscovery: false
+          # Omit stock `@deepseek-ai/dsh-tool-subagent` in `preset-lobsterai`:
+          # `lobster-agent-delegation` registers the unified `subagent` tool
+          # (routing configured specialist agents via `agent_id` as well as
+          # same-agent subtasks, while preventing specialist impersonation).
           - id: tool-ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
           - id: tool-todo

@@ -30,6 +30,7 @@ const BUILTIN_TOOLS = new Set<string>([
   'glob',
   'grep',
   'apply_patch',
+  'subagent',
   'delegate_agent',
   'write',
   'edit',

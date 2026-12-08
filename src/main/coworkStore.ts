@@ -4317,6 +4317,29 @@ export class CoworkStore {
     return visible();
   }
 
+  private pruneDeletedCollaboratorReferences(deletedAgentId: string): void {
+    const rows = this.db.prepare(
+      'SELECT id, subagent_allow_agent_ids, subagent_allow_agent_ids_snapshot FROM agents',
+    ).all() as Array<{
+      id: string;
+      subagent_allow_agent_ids: string | null;
+      subagent_allow_agent_ids_snapshot: string | null;
+    }>;
+    const now = Date.now();
+    const updateStmt = this.db.prepare(
+      'UPDATE agents SET subagent_allow_agent_ids = ?, subagent_allow_agent_ids_snapshot = ?, updated_at = ? WHERE id = ?',
+    );
+    for (const row of rows) {
+      const currentIds = parseStringIdList(row.subagent_allow_agent_ids);
+      const snapshotIds = parseStringIdList(row.subagent_allow_agent_ids_snapshot);
+      const nextIds = currentIds.filter(agentId => agentId !== deletedAgentId);
+      const nextSnapshotIds = snapshotIds.filter(agentId => agentId !== deletedAgentId);
+      if (nextIds.length !== currentIds.length || nextSnapshotIds.length !== snapshotIds.length) {
+        updateStmt.run(JSON.stringify(nextIds), JSON.stringify(nextSnapshotIds), now, row.id);
+      }
+    }
+  }
+
   deleteAgent(id: string, actor: RemoteOwner | null = this.remoteCreationOwner()): boolean {
     if (id === AgentId.Main) return false; // Cannot delete default agent
 
@@ -4328,6 +4351,7 @@ export class CoworkStore {
         return false;
       }
 
+      this.pruneDeletedCollaboratorReferences(id);
       this.deleteSessionsForAgent(id);
       return true;
     }));

@@ -1673,7 +1673,7 @@ export class DshHostManager extends EventEmitter {
             : undefined;
         // Children inherit the boundary from the original registered root.
         let policySession = typeof body.sessionId === 'string' ? body.sessionId : undefined;
-        for (let depth = 0; policySession && depth < 2; depth++) {
+        for (let depth = 0; policySession && depth < 4; depth++) {
           const parent = this.lastSubagentBindings.get(policySession)?.parentDshSessionId;
           if (!parent) break;
           policySession = parent;
