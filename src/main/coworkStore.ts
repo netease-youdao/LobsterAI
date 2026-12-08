@@ -2355,6 +2355,32 @@ export class CoworkStore {
       `,
         )
         .run(now);
+      const subagentColumns = new Set(
+        (this.db.prepare('PRAGMA table_info(subagent_runs)').all() as Array<{ name: string }>).map(col => col.name),
+      );
+      if (subagentColumns.has('status')) {
+        if (subagentColumns.has('ended_at')) {
+          this.db
+            .prepare(
+              `
+            UPDATE subagent_runs
+            SET status = 'error', ended_at = COALESCE(ended_at, ?)
+            WHERE status = 'running'
+          `,
+            )
+            .run(now);
+        } else {
+          this.db
+            .prepare(
+              `
+            UPDATE subagent_runs
+            SET status = 'error'
+            WHERE status = 'running'
+          `,
+            )
+            .run();
+        }
+      }
       return result.changes;
     });
   }

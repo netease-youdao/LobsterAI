@@ -22,6 +22,7 @@ import {
 type OwnershipAssociationReceipt,   OwnershipAssociationStore, type OwnershipManifest,
 } from './ownershipAssociationStore';
 import { applyPublicationConfirmation, dirtyPublicationConfirmation, isPublicationConfirmationCandidate, type PublicationConfirmation, type PublicationTarget, readPublicationConfirmation } from './ownershipPublication';
+import { resolveSubagentExecutionAgentId } from './ownershipScopeResolver';
 import { payloadHash, sameOwner, stableJson } from './remote/canonical';
 import { RemotePublicationKind } from './remote/remotePublicationOrigins';
 import type { RemoteStore, SessionOwnershipRecord } from './remote/remoteStore';
@@ -344,16 +345,16 @@ export class OwnershipAssociationService {
       || (target.kind === OwnershipTargetKind.Agent && run.agent_id === agentId));
     for (const run of relevantRuns) {
       // An external execution reference must have a trustworthy visible parent too.
-      validate(run.parent_session_id);
+      const parentRow = validate(run.parent_session_id);
       if (run.child_cowork_session_id) validate(run.child_cowork_session_id);
-      // A rejected spawn may store taskName/label as agent_id even though no execution was created.
-      // Actual executions retain session_key when their local child is removed; never relax those references.
-      const failedBeforeExecution = run.status === SubagentTerminalStatus.Error
-        && run.session_key === null && run.child_cowork_session_id === null;
-      if (run.agent_id && !failedBeforeExecution) {
-        if (!this.agents.canView(run.agent_id, actor)) return blocked(OwnershipAssociationBlockReason.ExecutionAgentUnavailable);
-        agentIds.add(run.agent_id);
-      }
+      const parentAgentId = parentRow.agent_id?.trim() || AgentId.Main;
+      const executionAgentId = resolveSubagentExecutionAgentId(
+        run,
+        parentAgentId,
+        id => this.agents.canView(id, actor),
+      );
+      if (executionAgentId === null) return blocked(OwnershipAssociationBlockReason.ExecutionAgentUnavailable);
+      if (executionAgentId !== undefined) agentIds.add(executionAgentId);
       if (!completeSubagentRuns.has(run.status)) return fail(OwnershipErrorCode.ResourceBusy);
     }
     const sessions = [...selected.values()].sort((a, b) => a.id.localeCompare(b.id));

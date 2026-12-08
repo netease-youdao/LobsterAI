@@ -174,7 +174,7 @@ function fixture(sealedProducer = true, deliveries = false, fileName = 'report.m
       db.prepare("UPDATE library_local_artifacts SET updated_at=? WHERE id='local'").run(number);
     });
   };
-  return { store, db, source, cache, calls, bytes, references, uploads, tick, nextRun, health: () => sync.health(),
+  return { store, db, source, cache, calls, bytes, references, uploads, tick, nextRun, health: () => sync.health(), retryAll: () => sync.retryAll(),
     tickUnacknowledged: async () => { sync.tick(connection()); await sync.settled(); },
     prepareDelivery: (validEpoch = () => true) => sync.prepareRun('s', [fs.realpathSync(directory)], validEpoch),
     rotateConnection: () => { generation = String(Number(generation) + 1); },
@@ -1309,5 +1309,49 @@ describe('artifact delivery across transport reconnections', () => {
     f.nextRun(2, 'later run bytes'); f.rotateConnection(); await f.tick();
     f.store.updateRun('s', 'succeeded'); await f.tick();
     expect(f.uploads.size).toBe(0);
+  });
+});
+
+describe('file sync health stability and direct retry', () => {
+  it('treats an initial fallback artifact upload as pending rather than degraded while uploading', async () => {
+    const f = fixture(false);
+    await f.tick();
+    f.store.updateRun('s', 'succeeded');
+    let observedDuringUpload: { degraded: boolean; pending: number | null } | undefined;
+    f.hook(pathname => {
+      if (pathname.includes('/parts/')) observedDuringUpload = f.health();
+    });
+    await f.tick();
+    expect(observedDuringUpload).toEqual({ degraded: false, pending: 1 });
+    expect(f.health()).toEqual({ degraded: false, pending: 0 });
+  });
+
+  it('keeps degraded health steady across subsequent cycles instead of resetting to false mid-scan, and retryAll wakes backoff jobs', async () => {
+    const f = fixture();
+    await f.tick();
+    f.store.updateRun('s', 'succeeded');
+    f.hook(pathname => {
+      if (pathname.endsWith('/complete')) throw new Error('offline');
+    });
+    await f.tick();
+    expect(f.health()).toEqual({ degraded: true, pending: 1 });
+
+    // Start another cycle while the job is in backoff; health must never drop to degraded=false mid-cycle.
+    let midCycleHealth: { degraded: boolean; pending: number | null } | undefined;
+    const originalSessions = f.store.sessions.bind(f.store);
+    vi.spyOn(f.store, 'sessions').mockImplementation(ownerArg => {
+      midCycleHealth = f.health();
+      return originalSessions(ownerArg);
+    });
+    await f.tick();
+    expect(midCycleHealth).toEqual({ degraded: true, pending: 1 });
+    expect(f.health()).toEqual({ degraded: true, pending: 1 });
+
+    // Direct retryAll immediately wakes backoff jobs without disconnecting.
+    f.hook();
+    expect(f.retryAll()).toBe(true);
+    expect(f.retryAll()).toBe(false);
+    await f.tick();
+    expect(f.health()).toEqual({ degraded: false, pending: 0 });
   });
 });

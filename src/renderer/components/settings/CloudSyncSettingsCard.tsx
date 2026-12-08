@@ -56,6 +56,7 @@ export type SyncNoticeTone = typeof SyncNoticeTone[keyof typeof SyncNoticeTone];
 export const SyncNoticeAction = {
   Refresh: 'refresh',
   Reconnect: 'reconnect',
+  RetryFiles: 'retry_files',
 } as const;
 export type SyncNoticeAction = typeof SyncNoticeAction[keyof typeof SyncNoticeAction];
 
@@ -153,6 +154,7 @@ export function resolveCloudSyncCardStatus(
   const failureKey = remoteConnectionFailure(state);
   const syncDescKey = remoteSyncDescription(state);
   const pendingSessions = state?.syncHealth?.pendingSessions ?? 0;
+  const pendingFiles = state?.syncHealth?.pendingFiles ?? 0;
   const failedSessions = state?.syncHealth?.failedSessions ?? 0;
 
   if (signInRequired) {
@@ -234,14 +236,18 @@ export function resolveCloudSyncCardStatus(
     };
   }
 
-  if (online && state?.syncHealth?.status === RemoteSyncHealthStatus.Syncing && pendingSessions > 0) {
+  if (online && state?.syncHealth?.status === RemoteSyncHealthStatus.Syncing && (pendingSessions > 0 || pendingFiles > 0)) {
     return {
       ...channelBadge,
       syncNotice: {
         tone: SyncNoticeTone.Progress,
-        message: formatCount('cloudSyncQueueSyncingCount', {
-          pending: formatCountNumber(pendingSessions),
-        }),
+        message: pendingSessions > 0
+          ? formatCount('cloudSyncQueueSyncingCount', {
+            pending: formatCountNumber(pendingSessions),
+          })
+          : formatCount('cloudSyncQueueSyncingFilesCount', {
+            pending: formatCountNumber(pendingFiles),
+          }),
       },
     };
   }
@@ -252,7 +258,7 @@ export function resolveCloudSyncCardStatus(
       syncNotice: {
         tone: SyncNoticeTone.Amber,
         message: t(syncDescKey),
-        action: SyncNoticeAction.Reconnect,
+        action: SyncNoticeAction.RetryFiles,
       },
     };
   }
@@ -283,6 +289,29 @@ export function resolveCloudSyncCardStatus(
     ...channelBadge,
     syncNotice: null,
   };
+}
+
+/** Keeps an active progress status steady across transient same-account display snapshot refreshes. */
+export function stabilizeTransientSyncStatus(
+  previous: { identity: string; status: CloudSyncCardStatus } | null,
+  next: CloudSyncCardStatus,
+  state: RemoteSettingsState | null,
+  error: string | null,
+): { identity: string; status: CloudSyncCardStatus } | null {
+  const identity = state?.accountEpoch ? `${state.accountEpoch}:${remoteOwnerKey(state)}` : '';
+  if (!identity || !state || error || !isCloudSyncEnabled(state) || !isRemoteOnline(state) || remoteConnectionFailure(state)) {
+    return identity ? { identity, status: next } : null;
+  }
+  const transientRefresh = Boolean(state.syncHealth?.statisticsUnavailable) && next.syncNotice === null;
+  if (
+    transientRefresh
+    && previous
+    && previous.identity === identity
+    && (previous.status.syncNotice?.tone === SyncNoticeTone.Progress || previous.status.badgeTone === SettingsStatusTone.Progress)
+  ) {
+    return previous;
+  }
+  return { identity, status: next };
 }
 
 /** Returns true when cloud sync is enabled and has an actionable error or confirmed failed task. */
@@ -356,6 +385,7 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
   const [logsError, setLogsError] = useState(false);
   const mountedRef = useRef(true);
   const requestGenerationRef = useRef(0);
+  const lastStableStatusRef = useRef<{ identity: string; status: CloudSyncCardStatus } | null>(null);
 
   const cloudSyncOn = isCloudSyncEnabled(state);
   const remoteControlOn = isRemoteControlEnabled(state);
@@ -423,12 +453,35 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
       void remoteSettingsService.refresh();
       return;
     }
+    if (action === SyncNoticeAction.RetryFiles) {
+      void remoteSettingsService.submit({ retryFiles: true });
+      return;
+    }
     void remoteSettingsService.submit({ retry: true });
   };
 
-  const legacySessions = summary?.unassociatedSessionCount ?? 0;
-  const legacyAgents = summary?.unassociatedAgentCount ?? 0;
+  const legacySessions = summary?.syncableSessionCount ?? summary?.unassociatedSessionCount ?? 0;
+  const legacyAgents = summary?.syncableAgentCount ?? summary?.unassociatedAgentCount ?? 0;
+  const localOnlyOwnedSessions = summary?.localOnlyOwnedSessionCount ?? 0;
+  const localOnlyOwnedAgents = summary?.localOnlyOwnedAgentCount ?? 0;
+  const ineligibleTotal = (summary?.ineligibleSessionCount ?? 0) + (summary?.ineligibleAgentCount ?? 0);
   const showLegacyRow = !signInRequired && cloudSyncOn && (legacySessions > 0 || legacyAgents > 0);
+  const showIneligibleOnlyNote = !signInRequired && cloudSyncOn && !showLegacyRow && ineligibleTotal > 0;
+
+  const legacyRowHint = localOnlyOwnedSessions > 0 && localOnlyOwnedAgents > 0
+    ? formatCount('cloudSyncLegacyRowHintWithLocalOnlyBoth', {
+      sessions: formatCountNumber(localOnlyOwnedSessions),
+      agents: formatCountNumber(localOnlyOwnedAgents),
+    })
+    : localOnlyOwnedSessions > 0
+      ? formatCount('cloudSyncLegacyRowHintWithLocalOnlySessions', {
+        sessions: formatCountNumber(localOnlyOwnedSessions),
+      })
+      : localOnlyOwnedAgents > 0
+        ? formatCount('cloudSyncLegacyRowHintWithLocalOnlyAgents', {
+          agents: formatCountNumber(localOnlyOwnedAgents),
+        })
+        : t('cloudSyncLegacyRowHint');
 
   const legacyCountText = legacySessions > 0 && legacyAgents > 0
     ? formatCount('cloudSyncLegacyCountSessionsWithAgents', {
@@ -451,7 +504,10 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
     });
   };
 
-  const status = resolveCloudSyncCardStatus(state, error);
+  const resolvedStatus = resolveCloudSyncCardStatus(state, error);
+  const stabilizedStatus = stabilizeTransientSyncStatus(lastStableStatusRef.current, resolvedStatus, state, error);
+  lastStableStatusRef.current = stabilizedStatus;
+  const status = stabilizedStatus?.status ?? resolvedStatus;
   const contentSummary = status.syncNotice?.showTaskDetails ? remoteTaskContentSummary(state) : null;
 
   const openTaskOwnershipDetail = (sessionId: string) => {
@@ -748,7 +804,7 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
                   {legacyCountText}
                 </p>
                 <p className={`mt-1 ${SETTINGS_DESCRIPTION_TEXT} text-secondary`}>
-                  {t('cloudSyncLegacyRowHint')}
+                  {legacyRowHint}
                 </p>
               </div>
               <button
@@ -761,6 +817,14 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
               </button>
             </div>
           </SettingsRow>
+        )}
+
+        {showIneligibleOnlyNote && (
+          <div className="px-4 py-2.5 text-xs leading-5 text-secondary">
+            {formatCount('cloudSyncLegacyLocalOnlyNote', {
+              count: formatCountNumber(ineligibleTotal),
+            })}
+          </div>
         )}
 
         {status.syncNotice && (

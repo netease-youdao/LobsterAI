@@ -4,6 +4,7 @@ import {
   RemoteConnectionReason,
   RemoteConnectionStatus,
   type RemoteSettingsState,
+  RemoteSyncHealthReason,
   RemoteSyncHealthStatus,
   RemoteSyncLaneStatus,
   RemoteSyncStatus,
@@ -107,6 +108,7 @@ import CloudSyncSettingsCard, {
   hasCloudSyncAttention,
   resolveCloudSyncCardStatus,
   resolveFailedTaskSubtitle,
+  stabilizeTransientSyncStatus,
   SyncNoticeAction,
   SyncNoticeTone,
 } from './CloudSyncSettingsCard';
@@ -540,6 +542,84 @@ describe('CloudSyncSettingsCard', () => {
     expect(harness.submit).toHaveBeenCalledWith({ retry: true });
   });
 
+  test('shows file syncing progress when only files are uploading and retries files directly when degraded', () => {
+    const syncingFiles = resolveCloudSyncCardStatus(connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Syncing,
+        pendingSessions: 0,
+        pendingFiles: 2,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:00.000Z',
+      },
+    }), null);
+    expect(syncingFiles.badgeTone).toBe(SettingsStatusTone.Progress);
+    expect(syncingFiles.syncNotice).toEqual({
+      tone: SyncNoticeTone.Progress,
+      message: i18nService.t('cloudSyncQueueSyncingFilesCount').replace('{pending}', '2'),
+    });
+
+    harness.remoteSnapshot.state = connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Degraded,
+        reason: RemoteSyncHealthReason.Files,
+        pendingSessions: 0,
+        pendingFiles: 1,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:00.000Z',
+      },
+    });
+    const html = renderCard();
+    expect(html).toContain(i18nService.t('remoteFilesPending'));
+    const retryBtn = findButton(i18nService.t('retry'));
+    expect(retryBtn).toBeDefined();
+    retryBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+    expect(harness.submit).toHaveBeenCalledWith({ retryFiles: true });
+  });
+
+  test('stabilizeTransientSyncStatus preserves active progress during same-account snapshot refresh only', () => {
+    const syncingState = connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Syncing,
+        pendingSessions: 3,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:00.000Z',
+      },
+    });
+    const initial = stabilizeTransientSyncStatus(null, resolveCloudSyncCardStatus(syncingState, null), syncingState, null);
+    expect(initial?.status.syncNotice?.tone).toBe(SyncNoticeTone.Progress);
+
+    const refreshingState = connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Degraded,
+        reason: RemoteSyncHealthReason.StorageDependency,
+        statisticsUnavailable: true,
+        pendingSessions: null,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:01.000Z',
+      },
+    });
+    const stabilized = stabilizeTransientSyncStatus(initial, resolveCloudSyncCardStatus(refreshingState, null), refreshingState, null);
+    expect(stabilized?.status).toEqual(initial?.status);
+
+    // Settled idle or account epoch change immediately replaces previous progress.
+    const idleState = connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Idle,
+        pendingSessions: 0,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:02.000Z',
+      },
+    });
+    expect(stabilizeTransientSyncStatus(initial, resolveCloudSyncCardStatus(idleState, null), idleState, null)?.status.syncNotice).toBeNull();
+    const otherAccount = connectedState({ accountEpoch: 'epoch-2', syncHealth: refreshingState.syncHealth });
+    expect(stabilizeTransientSyncStatus(initial, resolveCloudSyncCardStatus(otherAccount, null), otherAccount, null)?.status.syncNotice).toBeNull();
+  });
+
   test('shows pending deletion diagnostics inside Data & Privacy and ignores clicks after epoch change', () => {
     const openFolder = vi.fn(async () => undefined);
     vi.stubGlobal('window', { electron: { log: { openFolder } } });
@@ -564,6 +644,64 @@ describe('CloudSyncSettingsCard', () => {
     harness.remoteSnapshot.state = connectedState({ accountEpoch: 'epoch-2', owner: { userId: 'u-2', scopeKey: 'personal' } });
     diagBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
     expect(openFolder).toHaveBeenCalledOnce();
+  });
+
+  test('displays syncable counts and replaces sync CTA with calm local-only note when only ineligible legacy records remain', () => {
+    harness.summarySnapshot.summary = legacySummary({
+      unassociatedSessionCount: 2457,
+      unassociatedAgentCount: 14,
+      syncableSessionCount: 2422,
+      syncableAgentCount: 8,
+      ineligibleSessionCount: 35,
+      ineligibleAgentCount: 6,
+    });
+    const htmlWithSyncable = renderCard();
+    expect(htmlWithSyncable).toContain('2,422');
+    expect(htmlWithSyncable).toContain('8');
+    expect(htmlWithSyncable).not.toContain('2,457');
+    expect(htmlWithSyncable).toContain(i18nService.t('cloudSyncLegacyRowAction'));
+
+    harness.summarySnapshot.summary = legacySummary({
+      unassociatedSessionCount: 35,
+      unassociatedAgentCount: 6,
+      syncableSessionCount: 0,
+      syncableAgentCount: 0,
+      ineligibleSessionCount: 35,
+      ineligibleAgentCount: 6,
+    });
+    const htmlIneligibleOnly = renderCard();
+    expect(htmlIneligibleOnly).not.toContain(i18nService.t('cloudSyncLegacyRowAction'));
+    expect(htmlIneligibleOnly).toContain(i18nService.t('cloudSyncLegacyLocalOnlyNote').replace('{count}', '41'));
+  });
+
+  test('explains tasks and custom Agents created while Cloud Sync was off in the legacy row hint', () => {
+    harness.summarySnapshot.summary = legacySummary({
+      unassociatedSessionCount: 15,
+      syncableSessionCount: 15,
+      unassociatedAgentCount: 2,
+      syncableAgentCount: 2,
+      localOnlyOwnedSessionCount: 9,
+      localOnlyOwnedAgentCount: 0,
+    });
+    const htmlSessionsOnly = renderCard();
+    expect(htmlSessionsOnly).toContain(
+      i18nService.t('cloudSyncLegacyRowHintWithLocalOnlySessions').replace('{sessions}', '9'),
+    );
+
+    harness.summarySnapshot.summary = legacySummary({
+      unassociatedSessionCount: 15,
+      syncableSessionCount: 15,
+      unassociatedAgentCount: 2,
+      syncableAgentCount: 2,
+      localOnlyOwnedSessionCount: 9,
+      localOnlyOwnedAgentCount: 1,
+    });
+    const htmlBoth = renderCard();
+    expect(htmlBoth).toContain(
+      i18nService.t('cloudSyncLegacyRowHintWithLocalOnlyBoth')
+        .replace('{sessions}', '9')
+        .replace('{agents}', '1'),
+    );
   });
 });
 

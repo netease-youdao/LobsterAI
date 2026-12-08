@@ -59,3 +59,5 @@ export function hasNoRemotePublicationAuthority(db: Database.Database, id: strin
   }
   return true;
 }
+
+export { hasNoRemoteAgentPublicationAuthority } from './remoteAgentPublicationEvidence';

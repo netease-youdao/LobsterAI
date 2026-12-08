@@ -1075,10 +1075,11 @@ export class RemoteStore {
       .get(prefix, `${prefix}\uffff`, Math.max(1, Math.min(1000, limit))) as { count: number }).count;
   }
   entries<T>(prefix: string, after?: string, limit?: number): Array<{ key: string; value: T }> {
+    const upperBound = `${prefix}\uffff`;
     const rows = after !== undefined || limit !== undefined
-      ? this.db.prepare('SELECT key,value FROM remote_state WHERE key LIKE ? AND key>? ORDER BY key LIMIT ?')
-        .all(`${prefix}%`, after || '', Math.max(1, Math.min(200, Number.isFinite(limit) ? Math.floor(limit!) : 50)))
-      : this.db.prepare('SELECT key,value FROM remote_state WHERE key LIKE ?').all(`${prefix}%`);
+      ? this.db.prepare('SELECT key,value FROM remote_state WHERE key>=? AND key<? AND key>? ORDER BY key LIMIT ?')
+        .all(prefix, upperBound, after || '', Math.max(1, Math.min(200, Number.isFinite(limit) ? Math.floor(limit!) : 50)))
+      : this.db.prepare('SELECT key,value FROM remote_state WHERE key>=? AND key<? ORDER BY key').all(prefix, upperBound);
     return (rows as any[])
       .map(row => ({ key: row.key, value: JSON.parse(row.value) as T }));
   }

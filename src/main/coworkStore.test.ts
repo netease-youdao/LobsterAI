@@ -2233,15 +2233,38 @@ test.each([true, false])('history replacement only notifies newer fractional use
   expect(listener).toHaveBeenCalledTimes(1);
 });
 
-test('resetRunningSessions batches changed projections and leaves no-op reset silent', () => {
+test('resetRunningSessions batches changed projections, resets stale running subagent runs, and leaves no-op reset silent', () => {
   insertSession('reset-a', 'main', 'A', 1);
   insertSession('reset-b', 'main', 'B', 1);
   db.prepare("UPDATE cowork_sessions SET status = 'running'").run();
+  db.exec(`
+    DROP TABLE subagent_runs;
+    CREATE TABLE subagent_runs (
+      id TEXT PRIMARY KEY,
+      parent_session_id TEXT,
+      child_cowork_session_id TEXT,
+      status TEXT,
+      ended_at INTEGER
+    );
+    INSERT INTO subagent_runs VALUES ('run-stale', 'reset-a', NULL, 'running', NULL);
+    INSERT INTO subagent_runs VALUES ('run-done', 'reset-b', NULL, 'done', 123);
+  `);
   const listener = vi.fn();
   store.onSessionProjectionChanges(listener);
   expect(store.resetRunningSessions()).toBe(2);
   expect(listener).toHaveBeenCalledTimes(1);
   expect(listener.mock.calls[0][0].changedSessionIds.sort()).toEqual(['reset-a', 'reset-b']);
+  const staleRun = db.prepare('SELECT status, ended_at FROM subagent_runs WHERE id = ?').get('run-stale') as {
+    status: string;
+    ended_at: number | null;
+  };
+  expect(staleRun.status).toBe('error');
+  expect(typeof staleRun.ended_at).toBe('number');
+  const doneRun = db.prepare('SELECT status, ended_at FROM subagent_runs WHERE id = ?').get('run-done') as {
+    status: string;
+    ended_at: number | null;
+  };
+  expect(doneRun).toEqual({ status: 'done', ended_at: 123 });
   expect(store.resetRunningSessions()).toBe(0);
   expect(listener).toHaveBeenCalledTimes(1);
 });

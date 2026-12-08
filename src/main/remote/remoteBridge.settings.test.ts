@@ -4,6 +4,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { AgentId } from '../../shared/agent/constants';
 import { REMOTE_PROTOCOL_VERSION, RemoteCapability, RemoteConnectionReason, RemoteConnectionStatus, RemoteHistoryRestore, RemoteSyncStatus } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteReplyCapability, RemoteReplyModelLabelCapability } from '../../shared/remote/reply';
@@ -11,8 +12,10 @@ import { resumeMobileRemoteOnWake } from '../libs/mobileRemoteStartup';
 import { RemoteApiError, RemoteBridge } from './remoteBridge';
 import { disableIntentKey, disableRemoteBeforeInitialization, readRemoteDisableIntent } from './remoteDisableIntent';
 import { collectRemoteDisplayHealth, RemoteDisplayHealthStatus } from './remoteDisplayHealth';
+import { RemotePublicationKind } from './remotePublicationOrigins';
 import { readRemoteStartupPreference } from './remoteStartupPreference';
 import { RemoteStore } from './remoteStore';
+import { RemoteSyncTargetStore } from './remoteSyncTargetStore';
 
 const disposables: Array<() => void> = [];
 const firstOwner = { userId: '10001', scopeKey: 'personal' };
@@ -734,5 +737,51 @@ describe('remote error recovery', () => {
     expect(bridge.state()).toMatchObject({ connected: false, errorCode: 47013, connectionReason: RemoteConnectionReason.DeviceUnavailable });
     expect(bridge.suspended).toBe(true);
     expect(socket.close).toHaveBeenCalled();
+  });
+
+  it('filters agentSettings.listAgents to current-space publishable and synced catalog agents', () => {
+    const { store, deps } = fixture();
+    const rawAgents = [
+      { agentId: AgentId.Main, name: 'Main' },
+      { agentId: 'synced-custom', name: 'Synced Custom' },
+      { agentId: 'unsynced-custom', name: 'Unsynced Custom' },
+      { agentId: 'foreign-custom', name: 'Foreign Custom' },
+    ];
+    const agentSettingsDeps = {
+      service: { read: vi.fn(), prepare: vi.fn(), apply: vi.fn(), recover: vi.fn() },
+      store: { get: vi.fn(() => undefined), set: vi.fn(), delete: vi.fn() },
+      available: () => true,
+      conversationReady: () => true,
+      listAgents: () => rawAgents,
+    };
+    const bridge: any = new RemoteBridge({ ...deps, agentSettings: agentSettingsDeps as any });
+    disposables.push(() => bridge.stop());
+
+    const targetStore = new RemoteSyncTargetStore(store);
+    const activeTarget = targetStore.activate({
+      owner: firstOwner,
+      deviceId: 'desktop',
+      syncTarget: { version: 1, dataSpaceId: 'space-a', dataGeneration: '1' },
+      bootstrap: true,
+      allowPartialLegacy: true,
+    });
+    store.publicationOrigins.confirm(firstOwner, 'https://example.com', { version: 1, dataSpaceId: 'space-a', dataGeneration: '1' }, activeTarget.targetId);
+    store.db.prepare('INSERT INTO remote_publication_origins VALUES (?,?,?,?,?,?)')
+      .run(RemotePublicationKind.Agent, 'synced-custom', 'https://example.com', 'space-a', firstOwner.userId, firstOwner.scopeKey);
+    store.db.prepare('INSERT INTO remote_publication_origins VALUES (?,?,?,?,?,?)')
+      .run(RemotePublicationKind.Agent, 'unsynced-custom', 'https://example.com', 'space-a', firstOwner.userId, firstOwner.scopeKey);
+    store.db.prepare('INSERT INTO remote_publication_origins VALUES (?,?,?,?,?,?)')
+      .run(RemotePublicationKind.Agent, 'foreign-custom', 'https://other.example', 'space-b', firstOwner.userId, firstOwner.scopeKey);
+
+    bridge.owner = firstOwner;
+    bridge.targetId = activeTarget.targetId;
+    bridge.registration = { deviceId: 'desktop', ...firstOwner, metadataVersion: '1' };
+    bridge.agentCapabilities = [RemoteCapability.AgentCatalog];
+    bridge.agentCatalog = {
+      isSynced: (_owner: unknown, _deviceId: string, agentId: string) => agentId === 'synced-custom',
+    };
+
+    const filtered = bridge.listPublishableSettingsAgents(() => rawAgents);
+    expect(filtered.map((item: { agentId: string }) => item.agentId)).toEqual([AgentId.Main, 'synced-custom']);
   });
 });

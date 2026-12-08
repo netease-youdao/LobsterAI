@@ -186,6 +186,17 @@ describe('historical ownership association', () => {
     expect(f.db.prepare('SELECT * FROM subagent_runs').all()).toEqual(before);
   });
 
+  it.each([agent(), task('parent')])('allows legacy inline subagent runs whose session_key matches the viewable parent agent: %s', target => {
+    const f = fixture(); f.create('parent');
+    f.link('parent', null, 'translate_bun_part1', 'done', 'agent:office:subagent:run-inline-1');
+    expect(f.service.preview(target)).toMatchObject({ eligible: true, anonymousTaskCount: 1 });
+    f.commit(target);
+    expect(f.remote.owner('parent')).toEqual(a);
+    if (target.kind === OwnershipTargetKind.Agent) {
+      expect(f.agents.get('office')?.owner).toEqual(a);
+    }
+  });
+
   it.each([
     { status: 'error', sessionKey: 'agent:unknown:subagent:run', child: null },
     { status: 'error', sessionKey: null, child: 'child' },

@@ -123,7 +123,7 @@ export interface RemoteSettingsState {
   accessRequests: Array<{ requestId: string; mobileDevice: { deviceId: string; name: string; platform: string }; permissions: string[]; expiresAt?: string }>;
 }
 export interface RemoteConfigureRequest {
-  expectedAccountEpoch?: string; reregister?: boolean; keepAwakeEnabled?: boolean; retry?: boolean; retrySessionId?: string;
+  expectedAccountEpoch?: string; reregister?: boolean; keepAwakeEnabled?: boolean; retry?: boolean; retryFiles?: boolean; retrySessionId?: string;
   enabled?: boolean; cloudSyncEnabled?: boolean; remoteControlEnabled?: boolean;
   name?: string; addWorkspace?: boolean; removeWorkspaceId?: string;
 }

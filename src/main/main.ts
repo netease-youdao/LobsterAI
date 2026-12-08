@@ -6504,6 +6504,12 @@ if (!gotTheLock) {
       },
       isBusy: resources => resources.sessionIds.some(id => getCoworkEngineRouter().isSessionActive(id))
         || getCoworkEngineRouter().listPendingPermissions().some(item => item.sessionId === SESSION_AGNOSTIC_PERMISSION_SESSION_ID),
+      waitingApprovalSessionIds: () => new Set(
+        getCoworkEngineRouter()
+          .listPendingPermissions()
+          .map(item => item.sessionId)
+          .filter(id => id !== SESSION_AGNOSTIC_PERMISSION_SESSION_ID),
+      ),
       isCloudSyncEnabled: () => {
         const state = readRemoteState();
         return Boolean(state.cloudSyncEnabled ?? state.enabled);

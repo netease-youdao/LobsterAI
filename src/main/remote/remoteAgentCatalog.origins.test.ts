@@ -4,11 +4,15 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, expect, it, vi } from 'vitest';
 
-import { AgentId } from '../../shared/agent/constants';
+import { AgentId, AgentOwnerKind } from '../../shared/agent/constants';
+import { OwnershipTargetKind } from '../../shared/ownership/constants';
 import type { RemoteAgentCatalogItem } from '../../shared/remote/constants';
 import type { RemoteSyncTargetIdentity } from '../../shared/remote/syncTarget';
 import { AgentOwnerStore } from '../agentOwnership';
+import { OwnershipAssociationStore } from '../ownershipAssociationStore';
+import { payloadHash, stableJson } from './canonical';
 import { RemoteAgentCatalog } from './remoteAgentCatalog';
+import { RemotePublicationKind } from './remotePublicationOrigins';
 import { RemoteStore } from './remoteStore';
 import { RemoteSyncTargetStore } from './remoteSyncTargetStore';
 
@@ -50,7 +54,7 @@ function fixture() {
     targetId = active.targetId;
     store.publicationOrigins.confirm(owner, route, null, targetId);
   };
-  return { db, store, catalog, activate, activateLegacy };
+  return { db, store, ownership, catalog, activate, activateLegacy };
 }
 
 it('keeps a test-created Agent out of production while publishing the default Agent', async () => {
@@ -172,4 +176,199 @@ it('retries pre-target migration after device registration becomes available', a
   f.activate(productionSpace, 'https://production.example', 'late-pc');
   f.store.publicationOrigins.inferLegacy(owner);
   expect((await f.catalog.refresh(owner, 'late-pc', () => true)).map(item => item.agentId)).toEqual(['main', 'test-agent']);
+});
+
+it('captures destination origin for historically associated Agents, blocks cross-env leaks, and preserves prior remote authority', async () => {
+  const f = fixture();
+  f.activate(testSpace, 'https://test.example', 'test-pc');
+  f.ownership.transaction(() => {
+    f.db.prepare("INSERT INTO agents VALUES('legacy-claimed','Legacy Claimed','',1,1,1)").run();
+    f.ownership.assignNew('legacy-claimed', null);
+    f.db.prepare("INSERT INTO agents VALUES('prior-authority','Prior Authority','',1,1,1)").run();
+    f.ownership.assignNew('prior-authority', null);
+  });
+  f.store.transaction(() => {
+    f.db.prepare("INSERT INTO cowork_sessions VALUES('legacy-task','Legacy Task',1,1,'idle','legacy-claimed')").run();
+    f.store.associateHistorical('legacy-task', owner, 100);
+  });
+  // Inject prior catalog authority for `prior-authority` so associateHistorical must fail closed for it.
+  f.store.put(`agentCatalog:${JSON.stringify(['other-target', owner.userId, owner.scopeKey, 'other-pc'])}`, {
+    catalogVersion: '1',
+    syncedItems: [{ agentId: 'prior-authority', name: 'Prior Authority', icon: null, kind: 'owned', version: '1', enabled: true, defaultWorkspaceId: null, workspaceAvailable: false, unavailableReason: null }],
+    pending: null,
+  });
+
+  f.ownership.transaction(() => {
+    f.ownership.associateHistorical('legacy-claimed', owner, 100);
+    f.ownership.associateHistorical('prior-authority', owner, 100);
+  });
+
+  const refreshed = await f.catalog.refresh(owner, 'test-pc', () => true);
+  expect(refreshed.map(item => item.agentId)).toEqual(['legacy-claimed', AgentId.Main, 'test-agent']);
+  expect(f.catalog.summary('legacy-task', owner)).toMatchObject({ agentId: 'legacy-claimed', kind: AgentOwnerKind.Owned });
+
+  // Must NOT leak to production-space
+  f.activate(productionSpace, 'https://production.example', 'production-pc');
+  expect((await f.catalog.refresh(owner, 'production-pc', () => true)).map(item => item.agentId)).toEqual([AgentId.Main]);
+  expect(f.catalog.summary('legacy-task', owner)).toBeNull();
+});
+
+it('self-heals damaged historically claimed Agents from atomic sibling session origins and reprojects tasks once', async () => {
+  const f = fixture();
+  const targetId = f.activate(testSpace, 'https://test.example', 'test-pc');
+  const receipts = new OwnershipAssociationStore(f.store);
+  f.ownership.transaction(() => {
+    f.db.prepare("INSERT INTO agents VALUES('damaged-agent','Damaged Agent','',1,1,1)").run();
+    f.ownership.assignNew('damaged-agent', null);
+    f.ownership.associateHistorical('damaged-agent', owner, 200);
+  });
+  f.store.transaction(() => {
+    f.db.prepare("INSERT INTO cowork_sessions VALUES('d-task-1','Task 1',1,1,'idle','damaged-agent')").run();
+    f.db.prepare("INSERT INTO cowork_sessions VALUES('d-task-2','Task 2',1,1,'idle','damaged-agent')").run();
+    f.store.associateHistorical('d-task-1', owner, 200);
+    f.store.associateHistorical('d-task-2', owner, 200);
+    receipts.save({
+      operation_id: 'op-damaged-1',
+      owner_user_id: owner.userId,
+      owner_scope_key: owner.scopeKey,
+      request_id: 'req-damaged-1',
+      commit_request_hash: 'hash-1',
+      manifest_hash: 'mhash-1',
+      target_kind: OwnershipTargetKind.Agent,
+      target_id: 'damaged-agent',
+      manifest_json: stableJson({
+        kind: OwnershipTargetKind.Agent,
+        targetId: 'damaged-agent',
+        agentId: 'damaged-agent',
+        agentVersion: '2',
+        associatedSessionIds: ['d-task-1', 'd-task-2'],
+        retainedSessionIds: [],
+        affectedAgentIds: ['damaged-agent'],
+      }),
+      associated_at: 200,
+      remote_admissions_json: '{}',
+    });
+  });
+
+  // Simulate pre-fix bug: agent origin row exists with route=NULL, data_space_id=NULL while sibling sessions have testSpace.
+  f.db.prepare("UPDATE remote_publication_origins SET route=NULL,data_space_id=NULL WHERE kind=? AND local_id='damaged-agent'")
+    .run(RemotePublicationKind.Agent);
+  f.db.prepare('DELETE FROM agent_ownership_dirty').run();
+  f.store.put(`agentCatalog:${JSON.stringify([targetId, owner.userId, owner.scopeKey, 'test-pc'])}`, {
+    catalogVersion: '1',
+    syncedItems: [{ agentId: AgentId.Main, name: 'Main', icon: null, kind: 'default', version: '1', enabled: true, defaultWorkspaceId: null, workspaceAvailable: true, unavailableReason: null }],
+    pending: null,
+  });
+
+  expect((await f.catalog.refresh(owner, 'test-pc', () => true)).map(item => item.agentId)).toEqual([AgentId.Main, 'test-agent']);
+  expect(f.catalog.summary('d-task-1', owner)).toBeNull();
+  const rev = () => (f.db.prepare("SELECT revision FROM remote_session_revisions WHERE session_id='d-task-1'").get() as { revision: number }).revision;
+  const before = rev();
+
+  f.store.publicationOrigins.inferLegacy(owner);
+
+  expect(f.db.prepare("SELECT 1 FROM agent_ownership_dirty WHERE agent_id='damaged-agent'").get()).toBeTruthy();
+  expect((await f.catalog.refresh(owner, 'test-pc', () => true)).map(item => item.agentId)).toEqual(['damaged-agent', AgentId.Main, 'test-agent']);
+  expect(f.catalog.summary('d-task-1', owner)).toMatchObject({ agentId: 'damaged-agent', kind: AgentOwnerKind.Owned });
+  expect(rev()).toBe(before + 1);
+
+  // Idempotent on subsequent runs
+  f.store.publicationOrigins.inferLegacy(owner);
+  expect(rev()).toBe(before + 1);
+
+  // Isolated from production-space
+  f.activate(productionSpace, 'https://production.example', 'production-pc');
+  expect((await f.catalog.refresh(owner, 'production-pc', () => true)).map(item => item.agentId)).toEqual([AgentId.Main]);
+});
+
+it('self-heals an empty damaged claimed Agent from unambiguous remote_admissions_json and fails closed on conflicts', async () => {
+  const f = fixture();
+  const targetId = f.activate(testSpace, 'https://test.example', 'test-pc');
+  const receipts = new OwnershipAssociationStore(f.store);
+  f.ownership.transaction(() => {
+    f.db.prepare("INSERT INTO agents VALUES('empty-claimed','Empty Claimed','',1,1,1)").run();
+    f.ownership.assignNew('empty-claimed', null);
+    f.ownership.associateHistorical('empty-claimed', owner, 300);
+    f.db.prepare("INSERT INTO agents VALUES('conflict-claimed','Conflict Claimed','',1,1,1)").run();
+    f.ownership.assignNew('conflict-claimed', null);
+    f.ownership.associateHistorical('conflict-claimed', owner, 300);
+  });
+  const admissionKey = payloadHash({ owner, environment: targetId, deviceId: 'test-pc' });
+  f.store.transaction(() => {
+    receipts.save({
+      operation_id: 'op-empty-1',
+      owner_user_id: owner.userId,
+      owner_scope_key: owner.scopeKey,
+      request_id: 'req-empty-1',
+      commit_request_hash: 'hash-empty',
+      manifest_hash: 'mhash-empty',
+      target_kind: OwnershipTargetKind.Agent,
+      target_id: 'empty-claimed',
+      manifest_json: stableJson({
+        kind: OwnershipTargetKind.Agent,
+        targetId: 'empty-claimed',
+        agentId: 'empty-claimed',
+        agentVersion: '2',
+        associatedSessionIds: [],
+        retainedSessionIds: [],
+        affectedAgentIds: ['empty-claimed'],
+      }),
+      associated_at: 300,
+      remote_admissions_json: stableJson({ [admissionKey]: { admittedAt: 300, capability: 'agent_ownership_claim_v1' } }),
+    });
+    receipts.save({
+      operation_id: 'op-conflict-1',
+      owner_user_id: owner.userId,
+      owner_scope_key: owner.scopeKey,
+      request_id: 'req-conflict-1',
+      commit_request_hash: 'hash-conflict',
+      manifest_hash: 'mhash-conflict',
+      target_kind: OwnershipTargetKind.Agent,
+      target_id: 'conflict-claimed',
+      manifest_json: stableJson({
+        kind: OwnershipTargetKind.Agent,
+        targetId: 'conflict-claimed',
+        agentId: 'conflict-claimed',
+        agentVersion: '2',
+        associatedSessionIds: [],
+        retainedSessionIds: [],
+        affectedAgentIds: ['conflict-claimed'],
+      }),
+      associated_at: 300,
+      remote_admissions_json: stableJson({
+        [admissionKey]: { admittedAt: 300, capability: 'agent_ownership_claim_v1' },
+        unknown_target_hash: { admittedAt: 301, capability: 'agent_ownership_claim_v1' },
+      }),
+    });
+  });
+
+  f.db.prepare("UPDATE remote_publication_origins SET route=NULL,data_space_id=NULL WHERE kind=? AND local_id IN ('empty-claimed','conflict-claimed')")
+    .run(RemotePublicationKind.Agent);
+
+  f.store.publicationOrigins.inferLegacy(owner);
+
+  const refreshed = await f.catalog.refresh(owner, 'test-pc', () => true);
+  expect(refreshed.map(item => item.agentId)).toEqual(['empty-claimed', AgentId.Main, 'test-agent']);
+});
+
+it('keeps anonymous Agent session summaries non-null under remote_publication_policy without publishing anonymous Agents', async () => {
+  const f = fixture();
+  f.activate(testSpace, 'https://test.example', 'test-pc');
+  f.ownership.transaction(() => {
+    f.db.prepare("INSERT INTO agents VALUES('anon-helper','Anon Helper','🤖',1,1,1)").run();
+    f.ownership.assignNew('anon-helper', null);
+  });
+  f.store.transaction(() => {
+    f.db.prepare("INSERT INTO cowork_sessions VALUES('anon-agent-task','Anon Task',1,1,'idle','anon-helper')").run();
+    f.store.assignNew('anon-agent-task', owner, 'local_create');
+  });
+
+  expect(f.db.prepare("SELECT * FROM remote_publication_origins WHERE kind=? AND local_id='anon-helper'").get(RemotePublicationKind.Agent)).toBeUndefined();
+  expect((await f.catalog.refresh(owner, 'test-pc', () => true)).map(item => item.agentId)).toEqual([AgentId.Main, 'test-agent']);
+  expect(f.catalog.summary('anon-agent-task', owner)).toMatchObject({
+    agentId: 'anon-helper',
+    name: 'Anon Helper',
+    icon: '🤖',
+    kind: AgentOwnerKind.Anonymous,
+  });
 });
