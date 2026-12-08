@@ -1203,6 +1203,13 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on(CoworkIpcChannel.MediaStatusPollUpdate, handler);
       return () => ipcRenderer.removeListener(CoworkIpcChannel.MediaStatusPollUpdate, handler);
     },
+    getSubmissionReceipt: (sessionId: string, submissionId: string) =>
+      ipcRenderer.invoke(CoworkIpcChannel.GetSubmissionReceipt, sessionId, submissionId),
+    onStreamSubmissionAccepted: (callback: (data: { sessionId: string; requestId: string }) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, data: { sessionId: string; requestId: string }) => callback(data);
+      ipcRenderer.on(CoworkIpcChannel.StreamSubmissionAccepted, handler);
+      return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamSubmissionAccepted, handler);
+    },
     onStreamSessionStatus: (callback: (data: { sessionId: string; status: string }) => void) => {
       const handler = (_event: any, data: { sessionId: string; status: string }) => callback(data);
       ipcRenderer.on('cowork:stream:sessionStatus', handler);

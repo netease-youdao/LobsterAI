@@ -6,12 +6,14 @@ import { getLocalFileProtocolPath } from '../../main/artifactLocalFileProtocol';
 import {
   MARKDOWN_DEFERRED_HYDRATION_CHAR_THRESHOLD,
 } from '../utils/markdownBlocks';
+import { clearSettledMessageMarkdown, getCachedMessageSpeechAvailability, getSettledMessageMarkdown } from '../utils/settledMessageMarkdown';
 import { parseUserMessageForDisplay } from '../utils/userMessageDisplay';
 import MarkdownContent, {
   convertLatexMathDelimiters,
   isInternalHref,
   MARKDOWN_COMPONENTS,
   normalizeMarkdownLocalFilePath,
+  prepareHistoryMarkdown,
   safeUrlTransform,
 } from './MarkdownContent';
 
@@ -21,6 +23,41 @@ const renderMarkdown = (content: string): string =>
 const countKatex = (html: string): number => html.split('class="katex"').length - 1;
 
 const texAnnotation = (tex: string): string => `<annotation encoding="application/x-tex">${tex}</annotation>`;
+
+test('history preparation and remount share sanitized syntax, including across chunks and message revisions', () => {
+  const messageId = 'prepared-answer';
+  const source = Array.from({ length: 36 }, (_, i) => `Paragraph ${i} [doc][ref]`).join('\n\n')
+    + '\n\n[ref]: https://example.com/old';
+  const render = (content: string) => renderToStaticMarkup(React.createElement(MarkdownContent, { messageId, content }));
+  const doc = getSettledMessageMarkdown(messageId, source)!;
+  expect(doc.blocks.length).toBeGreaterThan(1);
+  const work = prepareHistoryMarkdown(messageId, source);
+  work.next();
+  expect(doc.blocks[0].tree).toBeDefined();
+  expect(doc.blocks[1].tree).toBeUndefined();
+  Array.from(work);
+  const trees = doc.blocks.map(block => block.tree);
+  expect(render(source)).toBe(renderMarkdown(source));
+  expect(render(source)).toContain('href="https://example.com/old"');
+  doc.blocks.forEach((block, index) => expect(block.tree).toBe(trees[index]));
+  expect(getCachedMessageSpeechAvailability(messageId, source)).toBe(true);
+
+  const edited = '![only an image](https://example.com/img.png)';
+  expect(render(edited)).not.toContain('example.com/old');
+  expect(getCachedMessageSpeechAvailability(messageId, edited)).toBe(false);
+  expect(getCachedMessageSpeechAvailability(messageId, source)).toBeUndefined();
+  clearSettledMessageMarkdown();
+});
+
+test('the history cache evicts older syntax and leaves live tails and oversized documents out', () => {
+  const first = getSettledMessageMarkdown('old', 'x'.repeat(30_000));
+  for (let i = 0; i < 10; i++) getSettledMessageMarkdown(String(i), 'y'.repeat(30_000));
+  expect(getSettledMessageMarkdown('old', 'x'.repeat(30_000))).not.toBe(first);
+  expect(getSettledMessageMarkdown('giant', 'x'.repeat(100_000))).toBeUndefined();
+  renderToStaticMarkup(React.createElement(MarkdownContent, { content: 'still streaming', messageId: 'live', isStreaming: true }));
+  expect(getCachedMessageSpeechAvailability('live', 'still streaming')).toBeUndefined();
+  clearSettledMessageMarkdown();
+});
 
 test('normalizes macOS, Windows drive, and UNC file links for local actions', () => {
   expect(normalizeMarkdownLocalFilePath('file:///Users/test/My%20File.md'))

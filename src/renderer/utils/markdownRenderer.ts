@@ -93,28 +93,34 @@ const sanitizeHastTree = (
 };
 
 /**
- * Synchronously parses Markdown into React elements using pre-frozen singleton
- * unified processors while preserving react-markdown's HTML safety and URL
- * sanitization semantics.
+ * Build a sanitized syntax tree that can be reused independently of a React mount.
  */
-export const renderMarkdownToJsx = (
+export const parseMarkdownTree = (
   source: string,
-  options: RenderMarkdownOptions,
-): ReactElement => {
+  options: Omit<RenderMarkdownOptions, 'components'>,
+  onParsed?: (tree: ReturnType<typeof FULL_MARKDOWN_PROCESSOR.parse>) => void,
+): Root => {
   const processor = options.deferMath || !mightContainMath(source)
     ? NO_MATH_MARKDOWN_PROCESSOR
     : FULL_MARKDOWN_PROCESSOR;
   const mdast = processor.parse(source);
+  onParsed?.(mdast);
   const hast = processor.runSync(mdast) as Root;
   sanitizeHastTree(hast, options.urlTransform);
+  return hast;
+};
 
-  return toJsxRuntime(hast, {
+export const markdownTreeToJsx = (tree: Root, components: MarkdownComponents): ReactElement => (
+  toJsxRuntime(tree, {
     Fragment,
-    components: options.components as Partial<Components>,
+    components: components as Partial<Components>,
     ignoreInvalidStyle: true,
     jsx,
     jsxs,
     passKeys: true,
     passNode: true,
-  });
-};
+  })
+);
+
+export const renderMarkdownToJsx = (source: string, options: RenderMarkdownOptions): ReactElement =>
+  markdownTreeToJsx(parseMarkdownTree(source, options), options.components);

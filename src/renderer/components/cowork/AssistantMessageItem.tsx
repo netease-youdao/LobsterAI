@@ -315,11 +315,13 @@ export const AssistantMessageMeta: React.FC<{
   );
 };
 
-export const getAssistantMessageCopyContent = (content: string): string => {
+export const getAssistantMessageParts = (content: string) => {
   const proposedPlan = parseProposedPlanBlock(stripAssistantImageDiagnostic(content));
-  return [proposedPlan.visibleText.replace(MEDIA_TOKEN_DISPLAY_RE, '').trimEnd(), proposedPlan.planText]
-    .filter((part): part is string => Boolean(part)).join('\n\n');
+  const displayContent = proposedPlan.visibleText.replace(MEDIA_TOKEN_DISPLAY_RE, '').trimEnd();
+  return { proposedPlan, displayContent, copyContent: [displayContent, proposedPlan.planText].filter(Boolean).join('\n\n') };
 };
+
+export const getAssistantMessageCopyContent = (content: string): string => getAssistantMessageParts(content).copyContent;
 
 export const getGoalCompletionLabel = (completedGoal?: CoworkGoal | null): string | null => {
   const goalCompletionDuration = completedGoal
@@ -371,9 +373,7 @@ const AssistantMessageItemImpl: React.FC<{
   messageRef.current = message;
   const [previewGallery, setPreviewGallery] = useState<ImagePreviewGalleryState | null>(null);
   const rawContent = mapDisplayText ? mapDisplayText(message.content) : message.content;
-  const proposedPlan = parseProposedPlanBlock(stripAssistantImageDiagnostic(rawContent));
-  const displayContent = proposedPlan.visibleText.replace(MEDIA_TOKEN_DISPLAY_RE, '').trimEnd();
-  const copyContent = getAssistantMessageCopyContent(rawContent);
+  const { proposedPlan, displayContent, copyContent } = getAssistantMessageParts(rawContent);
   const goalCompletionLabel = getGoalCompletionLabel(completedGoal);
   const showPlanConfirmationActions = planConfirmationMessageId === message.id;
   const handleImageClick = useCallback((image: ImagePreviewSource, element?: HTMLImageElement) => {
@@ -427,6 +427,7 @@ const AssistantMessageItemImpl: React.FC<{
           <div>
             <MarkdownContent
               content={displayContent}
+              messageId={message.id}
               className="prose dark:prose-invert max-w-none"
               resolveLocalFilePath={resolveLocalFilePath}
               forceExpanded={forceSearchExpanded}

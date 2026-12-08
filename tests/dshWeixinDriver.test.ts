@@ -183,6 +183,32 @@ describe('DSH WeixinChannelDriver iLink protocol', () => {
     ] });
   });
 
+  test('retries only a failed CDN upload with the original ciphertext', async () => {
+    const { WeixinChannelDriver } = await import(DRIVER_PATH);
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ upload_param: 'ticket' }))
+      .mockResolvedValueOnce(new Response(null, { status: 500 }))
+      .mockResolvedValueOnce(new Response(null, { headers: { 'x-encrypted-param': 'image' } }))
+      .mockResolvedValueOnce(Response.json({ ret: 0 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const driver = new WeixinChannelDriver({ config: { botToken: 'test' } });
+    await driver.sendFile({ chatId: 'peer', file: { name: 'image.png', dataBase64: 'YQ==' } });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(fetchMock.mock.calls[2]).toEqual(fetchMock.mock.calls[1]);
+    expect(fetchMock.mock.calls[3][0]).toMatch(/sendmessage$/);
+  });
+
+  test.each([400, 500])('reports CDN HTTP %s without sending a chat message', async status => {
+    const { WeixinChannelDriver } = await import(DRIVER_PATH);
+    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json({ upload_param: 'ticket' }))
+      .mockImplementation(async () => new Response(null, { status }));
+    vi.stubGlobal('fetch', fetchMock);
+    const driver = new WeixinChannelDriver({ config: { botToken: 'test' } });
+    await expect(driver.sendFile({ chatId: 'peer', file: { name: 'image.png', dataBase64: 'YQ==' } }))
+      .rejects.toThrow(`HTTP ${status}`);
+    expect(fetchMock).toHaveBeenCalledTimes(status === 400 ? 2 : 4);
+  });
+
   test('restores the exact bot-sent image on a mobile quote after restart when CDN returns 400', async () => {
     const home = mkdtempSync(join(tmpdir(), 'weixin-sent-images-'));
     vi.stubEnv('DSH_HOME', home);

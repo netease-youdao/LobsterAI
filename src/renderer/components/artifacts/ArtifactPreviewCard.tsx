@@ -656,7 +656,7 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
             aria-label={t('nodeDeploymentProgressDeploy')}
             title={t('nodeDeploymentProgressDeploy')}
           >
-            <ServiceDeploymentIcon className="h-[14px] w-[14px] translate-y-px" />
+            <ServiceDeploymentIcon className="h-[14px] w-[14px]" />
             <span>{t('nodeDeploymentProgressDeploy')}</span>
           </button>
         )}

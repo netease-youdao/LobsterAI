@@ -10,7 +10,6 @@ import {
 } from '@heroicons/react/24/outline';
 import {
   OwnershipBatchBusyReason,
-  OwnershipBatchIneligibleReason,
   OwnershipBatchScope,
   OwnershipBatchStatus,
   OwnershipErrorCode,
@@ -19,7 +18,6 @@ import {
 import type {
   OwnershipBatchPreview,
   OwnershipBatchSkippedBusyItem,
-  OwnershipBatchSkippedIneligibleItem,
 } from '@shared/ownership/types';
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
@@ -92,70 +90,10 @@ const busyReasonLabel = (reason: OwnershipBatchBusyReason): string => {
   }
 };
 
-const ineligibleReasonLabel = (reason: OwnershipBatchIneligibleReason): string => {
-  switch (reason) {
-    case OwnershipBatchIneligibleReason.ForeignOwnership:
-      return t('cloudSyncBatchIneligibleReasonForeign');
-    case OwnershipBatchIneligibleReason.AgentUnavailable:
-      return t('cloudSyncBatchIneligibleReasonAgentUnavailable');
-    case OwnershipBatchIneligibleReason.CrossAgentDependency:
-      return t('cloudSyncBatchIneligibleReasonCrossAgent');
-    case OwnershipBatchIneligibleReason.IncompleteHistory:
-    default:
-      return t('cloudSyncBatchIneligibleReasonIncomplete');
-  }
-};
-
-const resolveSkippedCounts = (preview: OwnershipBatchPreview) => {
-  const skippedBusy = preview.skippedBusyCount;
-  const skippedIneligibleSessions = preview.skippedIneligibleSessionCount ?? preview.skippedIneligibleCount;
-  const skippedIneligibleAgents = preview.skippedIneligibleAgentCount ?? 0;
-  const skippedIneligibleTotal = skippedIneligibleSessions + skippedIneligibleAgents;
-  return {
-    skippedBusy,
-    skippedIneligibleSessions,
-    skippedIneligibleAgents,
-    skippedIneligibleTotal,
-    hasSkipped: skippedBusy > 0 || skippedIneligibleTotal > 0,
-  };
-};
-
-const buildSkippedSummaryLine = (
-  skippedBusy: number,
-  skippedIneligibleTotal: number,
-): string => {
-  if (skippedBusy > 0 && skippedIneligibleTotal > 0) {
-    return formatCount('cloudSyncBatchSkippedSummaryBoth', {
-      busy: formatCountNumber(skippedBusy),
-      ineligible: formatCountNumber(skippedIneligibleTotal),
-    });
-  }
-  if (skippedBusy > 0) {
-    return formatCount('cloudSyncBatchSkippedSummaryBusyOnly', {
-      busy: formatCountNumber(skippedBusy),
-    });
-  }
-  return formatCount('cloudSyncBatchSkippedSummaryIneligibleOnly', {
-    ineligible: formatCountNumber(skippedIneligibleTotal),
+const buildBusySkippedSummaryLine = (skippedBusy: number): string =>
+  formatCount('cloudSyncBatchSkippedSummaryBusyOnly', {
+    busy: formatCountNumber(skippedBusy),
   });
-};
-
-const buildIneligibleSectionTitle = (sessions: number, agents: number): string => {
-  if (sessions > 0 && agents > 0) {
-    return formatCount('cloudSyncBatchSkippedIneligibleSectionBoth', {
-      sessions: formatCountNumber(sessions),
-      agents: formatCountNumber(agents),
-    });
-  }
-  if (sessions > 0) {
-    return formatCount('cloudSyncBatchSkippedIneligibleSectionSessions', {
-      sessions: formatCountNumber(sessions),
-    });
-  }
-  return formatCount('cloudSyncBatchSkippedIneligibleSectionAgents', {
-    agents: formatCountNumber(agents),
-  });
-};
 
 const buildSummaryHeadline = (preview: OwnershipBatchPreview): string => {
   if (preview.eligibleSessionCount > 0 && preview.eligibleAgentCount > 0) {
@@ -188,7 +126,6 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
   const [visibleTaskLimits, setVisibleTaskLimits] = useState<Record<string, number>>({});
   const [showSkippedDetails, setShowSkippedDetails] = useState(false);
   const [skippedBusyLimit, setSkippedBusyLimit] = useState(SKIPPED_LIST_INITIAL_LIMIT);
-  const [skippedIneligibleLimit, setSkippedIneligibleLimit] = useState(SKIPPED_LIST_INITIAL_LIMIT);
   const [openingTaskId, setOpeningTaskId] = useState<string | null>(null);
   const [openTaskErrorId, setOpenTaskErrorId] = useState<string | null>(null);
 
@@ -210,7 +147,6 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
     setVisibleTaskLimits({});
     setShowSkippedDetails(!previewEligible);
     setSkippedBusyLimit(SKIPPED_LIST_INITIAL_LIMIT);
-    setSkippedIneligibleLimit(SKIPPED_LIST_INITIAL_LIMIT);
     setOpeningTaskId(null);
     setOpenTaskErrorId(null);
   }, [open, previewPlanId, previewEligible]);
@@ -356,10 +292,9 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
     ? Math.min(100, Math.round((progress.processedSessions / progress.totalSessions) * 100))
     : 0;
 
-  const skippedCounts = preview ? resolveSkippedCounts(preview) : null;
+  const skippedBusyCount = preview?.skippedBusyCount ?? 0;
   const skippedBusyItems = preview?.skippedBusyItems ?? [];
-  const skippedIneligibleItems = preview?.skippedIneligibleItems ?? [];
-  const isSkippedExpanded = showSkippedDetails || Boolean(preview && !preview.eligible && skippedCounts?.hasSkipped);
+  const isSkippedExpanded = showSkippedDetails || Boolean(preview && !preview.eligible && skippedBusyCount > 0);
 
   const renderBusyItem = (item: OwnershipBatchSkippedBusyItem) => {
     const label = item.title.trim() || t('cloudSyncBatchUntitledTask');
@@ -412,43 +347,11 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
     );
   };
 
-  const renderIneligibleItem = (item: OwnershipBatchSkippedIneligibleItem) => {
-    const label = item.title.trim() || t('cloudSyncBatchUntitledTask');
-    const isAgent = item.kind === OwnershipTargetKind.Agent;
-    const groupName = resolveLegacyGroupLabel(
-      { agentId: item.agentId, agentName: item.agentName },
-      defaultAgentLabel,
-    );
-    return (
-      <li
-        key={`${item.kind}:${item.id}`}
-        className="flex items-center justify-between gap-2 rounded-lg bg-surface px-2.5 py-1.5 text-xs"
-      >
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5">
-            {isAgent && (
-              <span className="shrink-0 rounded bg-surface-raised px-1.5 py-0.5 text-[10px] text-secondary">
-                {t('cloudSyncBatchKindAgentBadge')}
-              </span>
-            )}
-            <span className="truncate text-foreground">{label}</span>
-          </div>
-          <p className="mt-0.5 text-[11px] text-secondary">
-            {!isAgent ? `${groupName} · ${ineligibleReasonLabel(item.reason)}` : ineligibleReasonLabel(item.reason)}
-          </p>
-        </div>
-      </li>
-    );
-  };
-
   const renderSkippedDisclosure = () => {
-    if (!preview || !skippedCounts?.hasSkipped) return null;
+    if (!preview || skippedBusyCount <= 0) return null;
     const visibleBusyItems = skippedBusyItems.slice(0, skippedBusyLimit);
     const remainingBusyItems = Math.max(0, skippedBusyItems.length - visibleBusyItems.length);
-    const uncapturedBusyCount = Math.max(0, skippedCounts.skippedBusy - skippedBusyItems.length);
-    const visibleIneligibleItems = skippedIneligibleItems.slice(0, skippedIneligibleLimit);
-    const remainingIneligibleItems = Math.max(0, skippedIneligibleItems.length - visibleIneligibleItems.length);
-    const uncapturedIneligibleCount = Math.max(0, skippedCounts.skippedIneligibleTotal - skippedIneligibleItems.length);
+    const uncapturedBusyCount = Math.max(0, skippedBusyCount - skippedBusyItems.length);
 
     return (
       <div className="border-t border-border/70 pt-2.5">
@@ -459,7 +362,7 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
           className="flex w-full items-center justify-between gap-2 text-left text-xs text-secondary transition-colors hover:text-foreground"
         >
           <span className="leading-5">
-            {buildSkippedSummaryLine(skippedCounts.skippedBusy, skippedCounts.skippedIneligibleTotal)}
+            {buildBusySkippedSummaryLine(skippedBusyCount)}
           </span>
           <span className="inline-flex shrink-0 items-center gap-1 font-medium text-primary">
             {t(isSkippedExpanded ? 'cloudSyncBatchHideDetails' : 'cloudSyncBatchViewDetails')}
@@ -471,70 +374,35 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
 
         {isSkippedExpanded && (
           <div className="mt-2.5 space-y-3 rounded-lg border border-border/70 bg-surface/60 p-3">
-            {skippedCounts.skippedBusy > 0 && (
-              <div className="space-y-1.5">
-                <p className="text-xs font-medium text-amber-800 dark:text-amber-300">
-                  {formatCount('cloudSyncBatchSkippedBusySectionTitle', {
-                    count: formatCountNumber(skippedCounts.skippedBusy),
-                  })}
+            <div className="space-y-1.5">
+              <p className="text-xs font-medium text-amber-800 dark:text-amber-300">
+                {formatCount('cloudSyncBatchSkippedBusySectionTitle', {
+                  count: formatCountNumber(skippedBusyCount),
+                })}
+              </p>
+              <p className="text-[11px] leading-4 text-secondary">
+                {t('cloudSyncBatchSkippedBusySectionDesc')}
+              </p>
+              {visibleBusyItems.length > 0 && (
+                <ul className="max-h-40 space-y-1 overflow-auto pt-1">
+                  {visibleBusyItems.map(renderBusyItem)}
+                </ul>
+              )}
+              {remainingBusyItems > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSkippedBusyLimit(prev => prev + SKIPPED_LIST_PAGE_STEP)}
+                  className="text-xs font-medium text-primary hover:underline"
+                >
+                  {formatCount('cloudSyncBatchShowMore', { count: formatCountNumber(remainingBusyItems) })}
+                </button>
+              )}
+              {remainingBusyItems === 0 && uncapturedBusyCount > 0 && (
+                <p className="text-[11px] text-secondary">
+                  {formatCount('cloudSyncBatchSkippedMore', { count: formatCountNumber(uncapturedBusyCount) })}
                 </p>
-                <p className="text-[11px] leading-4 text-secondary">
-                  {t('cloudSyncBatchSkippedBusySectionDesc')}
-                </p>
-                {visibleBusyItems.length > 0 && (
-                  <ul className="max-h-40 space-y-1 overflow-auto pt-1">
-                    {visibleBusyItems.map(renderBusyItem)}
-                  </ul>
-                )}
-                {remainingBusyItems > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setSkippedBusyLimit(prev => prev + SKIPPED_LIST_PAGE_STEP)}
-                    className="text-xs font-medium text-primary hover:underline"
-                  >
-                    {formatCount('cloudSyncBatchShowMore', { count: formatCountNumber(remainingBusyItems) })}
-                  </button>
-                )}
-                {remainingBusyItems === 0 && uncapturedBusyCount > 0 && (
-                  <p className="text-[11px] text-secondary">
-                    {formatCount('cloudSyncBatchSkippedMore', { count: formatCountNumber(uncapturedBusyCount) })}
-                  </p>
-                )}
-              </div>
-            )}
-
-            {skippedCounts.skippedIneligibleTotal > 0 && (
-              <div className="space-y-1.5">
-                <p className="text-xs font-medium text-foreground">
-                  {buildIneligibleSectionTitle(
-                    skippedCounts.skippedIneligibleSessions,
-                    skippedCounts.skippedIneligibleAgents,
-                  )}
-                </p>
-                <p className="text-[11px] leading-4 text-secondary">
-                  {t('cloudSyncBatchSkippedIneligibleSectionDesc')}
-                </p>
-                {visibleIneligibleItems.length > 0 && (
-                  <ul className="max-h-40 space-y-1 overflow-auto pt-1">
-                    {visibleIneligibleItems.map(renderIneligibleItem)}
-                  </ul>
-                )}
-                {remainingIneligibleItems > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setSkippedIneligibleLimit(prev => prev + SKIPPED_LIST_PAGE_STEP)}
-                    className="text-xs font-medium text-primary hover:underline"
-                  >
-                    {formatCount('cloudSyncBatchShowMore', { count: formatCountNumber(remainingIneligibleItems) })}
-                  </button>
-                )}
-                {remainingIneligibleItems === 0 && uncapturedIneligibleCount > 0 && (
-                  <p className="text-[11px] text-secondary">
-                    {formatCount('cloudSyncBatchSkippedMore', { count: formatCountNumber(uncapturedIneligibleCount) })}
-                  </p>
-                )}
-              </div>
-            )}
+              )}
+            </div>
           </div>
         )}
       </div>
@@ -643,13 +511,6 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
                     <p className="rounded-lg bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-800 dark:text-amber-300">
                       {formatCount('cloudSyncBatchResultSkippedBusy', {
                         count: formatCountNumber(result.skippedBusySessionIds.length),
-                      })}
-                    </p>
-                  )}
-                  {result.skippedIneligibleCount > 0 && (
-                    <p className="rounded-lg bg-surface-raised px-3 py-2 text-xs leading-5 text-secondary">
-                      {formatCount('cloudSyncBatchResultSkippedIneligible', {
-                        count: formatCountNumber(result.skippedIneligibleCount),
                       })}
                     </p>
                   )}

@@ -6,7 +6,7 @@ import { classifyErrorKey, CoworkErrorI18nKey } from '../../common/coworkErrorCl
 import { AgentId, AgentOwnerKind } from '../../shared/agent/constants';
 import { explicitAgentModelSelection } from '../../shared/agent/modelSelection';
 import type { ApprovalDecisionOutcome, ApprovalState } from '../../shared/cowork/approval';
-import { CoworkSessionStatusValue } from '../../shared/cowork/constants';
+import { CoworkSessionStatusValue, desktopRequestId } from '../../shared/cowork/constants';
 import { modelPresetModelId, parseModelPresetId, parseModelPresetModelId } from '../../shared/modelPresets/constants';
 import { OpenClawProviderId } from '../../shared/providers/constants';
 import { parseModelThinkingLevel } from '../../shared/providers/modelThinking';
@@ -517,6 +517,7 @@ export class SessionCommandService {
     for (const pending of runtime.listPendingPermissions?.() || []) this.observeControl(pending.sessionId, () => this.permission(pending.sessionId, pending.request));
   }
   configure(start: (options: any) => Promise<any>, resume: (options: any) => Promise<any>): void { this.startHandler = start; this.continueHandler = resume; }
+  isSubmitting(id: string): boolean { return this.submitting.has(id) || this.recovering.has(id); }
   async submit(options: any, create: boolean, handler: (options: any) => Promise<any>): Promise<any> {
     const inherited = currentRemoteExecution();
     const actor = inherited ? inherited.owner : this.getOwner();
@@ -526,6 +527,10 @@ export class SessionCommandService {
       this.store.remote.assertNoDeletionEffect(id);
       this.store.remote.assertActor(id, actor);
       if (!inherited) {
+        if (!create && !options.retryMessageId && !options.editRequest && typeof options.submissionId === 'string') {
+          const prior = this.store.getMessage(id, options.submissionId);
+          if (prior?.type === 'user' && prior.metadata?.requestId === desktopRequestId(options.submissionId)) return { success: true };
+        }
         if (this.submitting.has(id) || this.configurationLane.has(id) || preparingLocalGoalCommand(id) || this.runtime.isSessionActive?.(id)) return { success: false, error: 'REMOTE_SESSION_BUSY' };
         await this.reconcileSession(id);
         if (generation !== this.ownershipOptions.getGeneration?.() || (actor ? !sameOwner(actor, this.getOwner()) : this.getOwner() !== null)) throw new RemoteInputError(RemoteInputReason.Account);

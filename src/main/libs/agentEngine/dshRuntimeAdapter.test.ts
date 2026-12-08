@@ -18,6 +18,7 @@ import {
   BrowserAnnotationScreenshotStatus,
   type CoworkBrowserAnnotationMessageBatch,
 } from '../../../shared/cowork/browserAnnotations';
+import { desktopRequestId } from '../../../shared/cowork/constants';
 import { type CoworkGoal, CoworkGoalStatus } from '../../../shared/cowork/goal';
 import { CoworkImageAttachmentRole } from '../../../shared/cowork/imageAttachments';
 import { getCoworkLlmTrace, isValidLlmTraceId } from '../../../shared/cowork/llmTurnUsage';
@@ -29,6 +30,7 @@ import { CoworkSteerStatus } from '../../../shared/cowork/steer';
 import {
   DSH_SESSION_ID_PREFIX,
   DshApprovalPermissionAction,
+  DshDeliveryOutcome,
   DshOpsAction,
   DshPermissionPreset,
   DshProgressiveCapability,
@@ -87,9 +89,9 @@ function createInMemoryStore(initialSession: DshAdapterSessionRecord): {
         ? [...messages].reverse().find((m) => m.type === 'user') ?? null
         : null
     ),
-    addMessage: (_sid, msg) => {
+    addMessage: (_sid, msg, _timestamp, options) => {
       const created: CoworkMessage = {
-        id: `msg-${++msgSeq}`,
+        id: options?.id ?? `msg-${++msgSeq}`,
         type: msg.type,
         content: msg.content,
         timestamp: Date.now(),
@@ -265,6 +267,56 @@ describe('dshRuntimeAdapter helpers', () => {
 });
 
 describe('DshRuntimeAdapter', () => {
+  test('prepares and stores a desktop follow-up while discovery runs, then activates DSH once the baseline is ready', async () => {
+    const { store, messages } = createInMemoryStore({ id: 'existing', cwd: '/tmp/work', claudeSessionId: DSH_SESSION_ID_PREFIX + 'native' });
+    const promptSession = vi.fn(async () => ({ accepted: true }));
+    const followSession = vi.fn(async function* () {
+      yield { type: 'event', event: { type: 'turn/end', seq: 1, data: { reason: { kind: 'completed' } } } };
+    });
+    const client = { promptSession, followSession, onWaterfall: () => () => {} } as unknown as DshTypertClient;
+    const bind = vi.fn(async () => ({}));
+    const adapter = new DshRuntimeAdapter({ store, hostManager: {
+      start: async () => {}, isReady: () => true, getClient: () => client, bindSessionContext: bind,
+    } as unknown as ConstructorParameters<typeof DshRuntimeAdapter>[0]['hostManager'] });
+    let release!: () => void;
+    const fileBaseline = new Promise<void>(done => { release = done; });
+    const id = '710503fe-80a0-416f-9e64-fa03a932a831';
+    const run = adapter.continueSession('existing', 'follow-up', { requestId: desktopRequestId(id), fileBaseline });
+    await vi.waitFor(() => expect(bind).toHaveBeenCalledOnce());
+    expect(messages[0]).toMatchObject({ id, type: 'user', metadata: { requestId: desktopRequestId(id) } });
+    expect(followSession).not.toHaveBeenCalled();
+    expect(promptSession).not.toHaveBeenCalled();
+    release();
+    await run;
+    expect(promptSession).toHaveBeenCalledOnce();
+  });
+
+  test.each([false, true])('keeps the stored follow-up recoverable when preparation or dispatch fails (reached native prompt=%s)', async reachedNative => {
+    const { store, messages } = createInMemoryStore({ id: 'existing', cwd: '/tmp/work', claudeSessionId: DSH_SESSION_ID_PREFIX + 'native' });
+    const failure = new Error('Follow-up failed');
+    const promptSession = vi.fn(async () => { throw failure; });
+    const client = { promptSession, followSession: async function* () {
+      yield { type: 'event', event: { type: 'turn/end', seq: 1, data: { reason: { kind: 'completed' } } } };
+    }, onWaterfall: () => () => {} } as unknown as DshTypertClient;
+    const bind = vi.fn(async () => ({}));
+    const adapter = new DshRuntimeAdapter({ store, hostManager: {
+      start: async () => {}, isReady: () => true, getClient: () => client, bindSessionContext: bind,
+    } });
+    adapter.on('error', () => {});
+    let rejectBaseline!: (error: Error) => void;
+    const fileBaseline = reachedNative ? undefined : new Promise<void>((_resolve, reject) => { rejectBaseline = reject; });
+    const run = adapter.continueSession('existing', 'follow-up', { requestId: desktopRequestId('710503fe-80a0-416f-9e64-fa03a932a831'),
+      submissionOwner: 'owner', fileBaseline });
+    const rejected = expect(run).rejects.toThrow(failure.message);
+    if (!reachedNative) {
+      await vi.waitFor(() => expect(bind).toHaveBeenCalledOnce());
+      rejectBaseline(failure);
+    }
+    await rejected;
+    expect(promptSession).toHaveBeenCalledTimes(reachedNative ? 1 : 0);
+    expect(messages[0].metadata?.dshDelivery).toBe(reachedNative ? DshDeliveryOutcome.Unconfirmed : DshDeliveryOutcome.Unsent);
+  });
+
   test('keeps the parent stream open across a native yield until the child result has been summarized', async () => {
     const { store, messages } = createInMemoryStore({ id: 'parent', cwd: '/tmp/work', messages: [] });
     const childId = DSH_SESSION_ID_PREFIX + 'child';

@@ -394,6 +394,7 @@ export interface CoworkTempJanitor {
 
 export function createCoworkTempJanitor(deps: CoworkTempJanitorDeps): CoworkTempJanitor {
   let running = false;
+  let inFlightPreview: Promise<CoworkTempPreview> | null = null;
 
   const listCandidates = (): Array<{
     cwd: string;
@@ -440,48 +441,59 @@ export function createCoworkTempJanitor(deps: CoworkTempJanitorDeps): CoworkTemp
 
   return {
     async preview(): Promise<CoworkTempPreview> {
-      const preview: CoworkTempPreview = {
-        dirs: [],
-        bytes: 0,
-        files: 0,
-        cleanableBytes: 0,
-        cleanableFiles: 0,
-        truncated: false,
-      };
-      for (const candidate of listCandidates()) {
-        if (!(await isRealDirectory(candidate.tempDir))) continue;
-        const usage: CoworkTempUsage =
-          candidate.kind === CoworkTempDirKind.LegacySqliteBackup
-            ? await sweepLegacyBackupDir(candidate.tempDir, { dryRun: true }).then(result => ({
-                bytes: result.totalBytes,
-                files: result.totalFiles,
-                cleanableBytes: result.freedBytes,
-                cleanableFiles: result.deletedFiles,
-                truncated: result.truncated,
-              }))
-            : await measureCoworkTempDir(candidate.tempDir);
-        if (usage.files === 0) continue;
-        const cleanableBytes = candidate.isActive ? 0 : usage.cleanableBytes;
-        const cleanableFiles = candidate.isActive ? 0 : usage.cleanableFiles;
-        preview.dirs.push({
-          cwd: candidate.cwd,
-          tempDir: candidate.tempDir,
-          kind: candidate.kind,
-          totalBytes: usage.bytes,
-          totalFiles: usage.files,
-          cleanableBytes,
-          cleanableFiles,
-          isActive: candidate.isActive,
-          truncated: usage.truncated,
-        });
-        preview.bytes += usage.bytes;
-        preview.files += usage.files;
-        preview.cleanableBytes += cleanableBytes;
-        preview.cleanableFiles += cleanableFiles;
-        preview.truncated = preview.truncated || usage.truncated;
+      if (inFlightPreview) return inFlightPreview;
+      const run = (async (): Promise<CoworkTempPreview> => {
+        const preview: CoworkTempPreview = {
+          dirs: [],
+          bytes: 0,
+          files: 0,
+          cleanableBytes: 0,
+          cleanableFiles: 0,
+          truncated: false,
+        };
+        for (const candidate of listCandidates()) {
+          if (!(await isRealDirectory(candidate.tempDir))) continue;
+          const usage: CoworkTempUsage =
+            candidate.kind === CoworkTempDirKind.LegacySqliteBackup
+              ? await sweepLegacyBackupDir(candidate.tempDir, { dryRun: true }).then(result => ({
+                  bytes: result.totalBytes,
+                  files: result.totalFiles,
+                  cleanableBytes: result.freedBytes,
+                  cleanableFiles: result.deletedFiles,
+                  truncated: result.truncated,
+                }))
+              : await measureCoworkTempDir(candidate.tempDir);
+          if (usage.files === 0) continue;
+          const cleanableBytes = candidate.isActive ? 0 : usage.cleanableBytes;
+          const cleanableFiles = candidate.isActive ? 0 : usage.cleanableFiles;
+          preview.dirs.push({
+            cwd: candidate.cwd,
+            tempDir: candidate.tempDir,
+            kind: candidate.kind,
+            totalBytes: usage.bytes,
+            totalFiles: usage.files,
+            cleanableBytes,
+            cleanableFiles,
+            isActive: candidate.isActive,
+            truncated: usage.truncated,
+          });
+          preview.bytes += usage.bytes;
+          preview.files += usage.files;
+          preview.cleanableBytes += cleanableBytes;
+          preview.cleanableFiles += cleanableFiles;
+          preview.truncated = preview.truncated || usage.truncated;
+        }
+        preview.dirs.sort((a, b) => b.cleanableBytes - a.cleanableBytes);
+        return preview;
+      })();
+      inFlightPreview = run;
+      try {
+        return await run;
+      } finally {
+        if (inFlightPreview === run) {
+          inFlightPreview = null;
+        }
       }
-      preview.dirs.sort((a, b) => b.cleanableBytes - a.cleanableBytes);
-      return preview;
     },
 
     async clean(selectedCwds?: string[]): Promise<CoworkTempCleanSummary> {
@@ -494,6 +506,7 @@ export function createCoworkTempJanitor(deps: CoworkTempJanitorDeps): CoworkTemp
       };
       if (running) return summary;
       running = true;
+      inFlightPreview = null;
       try {
         const selection = selectedCwds
           ? new Set(selectedCwds.map(normalizeCwdForCompare))
@@ -529,6 +542,7 @@ export function createCoworkTempJanitor(deps: CoworkTempJanitorDeps): CoworkTemp
         console.warn('[CoworkTempJanitor] clean failed:', error);
       } finally {
         running = false;
+        inFlightPreview = null;
       }
       return summary;
     },

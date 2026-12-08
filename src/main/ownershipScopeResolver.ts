@@ -190,7 +190,8 @@ export function buildSubagentGraph(remote: RemoteStore): SubagentGraph {
   );
   const runs = hasTable
     ? (remote.db.prepare(
-      'SELECT id,parent_session_id,child_cowork_session_id,agent_id,status,session_key FROM subagent_runs ORDER BY id',
+      // Unary `+` prevents SQLite from walking the TEXT PRIMARY KEY index via random rowid lookups on large DBs.
+      'SELECT id,parent_session_id,child_cowork_session_id,agent_id,status,session_key FROM subagent_runs ORDER BY +id',
     ).all() as OwnershipRunRow[])
     : [];
   const parents = new Map<string, Set<string>>();
@@ -251,7 +252,8 @@ export function buildOwnershipEvaluationSnapshot(
   const rawSessionIdsByAgent = new Map<string, string[]>();
   const runningSessionIds = new Set<string>();
   const sessionRows = db.prepare(
-    'SELECT id,title,agent_id,parent_session_id,status,created_at,updated_at FROM cowork_sessions ORDER BY id',
+    // Unary `+` forces a sequential table scan + in-memory sort instead of random UUID index lookups across a large DB.
+    'SELECT id,title,agent_id,parent_session_id,status,created_at,updated_at FROM cowork_sessions ORDER BY +id',
   ).all() as OwnershipSessionRow[];
   for (const row of sessionRows) {
     sessionsById.set(row.id, row);
@@ -543,29 +545,105 @@ const blocked = (reason: AssociationBlockReason, suppressWarn = false): never =>
   throw new OwnershipAssociationError(OwnershipErrorCode.NotAssociable, reason);
 };
 
-const INLINE_SUBAGENT_SESSION_KEY_PATTERN = /^agent:([^:]+):subagent:[^:]+$/u;
+const SubagentSessionKeyKind = {
+  Subagent: 'subagent',
+  Dashboard: 'dashboard',
+} as const;
+
+const SUBAGENT_SESSION_KEY_PATTERN = /^agent:([^:]+):(subagent|dashboard):[^:]+$/u;
+
+export function isNonForeignDeletedOrLegacyAgent(
+  record: AgentOwnershipRecord | null,
+  actor: RemoteOwner | null,
+): boolean {
+  if (!record) return true;
+  if (record.deletedAt === null) return false;
+  return record.ownerKind === AgentOwnerKind.Anonymous
+    || (record.ownerKind === AgentOwnerKind.Owned && record.owner !== null && sameOwnerValues(record.owner, actor));
+}
+
+/**
+ * Resolves the effective viewable agent for a session row, handling legacy completed `dashboard`
+ * child sessions whose `agent_id` stored a task slug while `subagent_runs.session_key` preserved
+ * `agent:<parentAgentId>:dashboard:<id>`. Never bypasses existing `agent_ownership` rows.
+ */
+export function resolveLegacyDashboardChildAgentId(
+  row: Pick<OwnershipSessionRow, 'id' | 'agent_id'>,
+  runsByChild: ReadonlyMap<string, OwnershipRunRow[]>,
+  getSessionRow: (id: string) => OwnershipSessionRow | null,
+  canViewAgent: (agentId: string) => boolean,
+  getAgent: (agentId: string) => AgentOwnershipRecord | null,
+): string | null {
+  const childAgent = row.agent_id?.trim() || AgentId.Main;
+  if (canViewAgent(childAgent)) return childAgent;
+  if (getAgent(childAgent) !== null) return null;
+  const childRuns = runsByChild.get(row.id);
+  if (!childRuns || childRuns.length !== 1) return null;
+  const run = childRuns[0];
+  if (!completeSubagentRuns.has(run.status) || !run.session_key) return null;
+  const match = SUBAGENT_SESSION_KEY_PATTERN.exec(run.session_key.trim());
+  if (!match || match[2] !== SubagentSessionKeyKind.Dashboard) return null;
+  const parentRow = getSessionRow(run.parent_session_id);
+  if (!parentRow) return null;
+  const parentAgentId = parentRow.agent_id?.trim() || AgentId.Main;
+  if (match[1] !== parentAgentId || !canViewAgent(parentAgentId)) return null;
+  return parentAgentId;
+}
 
 /**
  * Resolves the effective execution agent for a subagent run.
- * Returns `undefined` when no execution agent check is required (missing agent_id or failed-before-execution),
- * a viewable agent ID string when valid (including legacy inline subagents where `agent_id` held a task label
- * and `session_key` preserved `agent:<parentAgentId>:subagent:<id>`), or `null` when unavailable.
+ * Returns `undefined` when no active execution agent check is required (missing agent_id,
+ * failed-before-execution, or a completed childless delegation whose non-foreign agent was deleted),
+ * a viewable agent ID string when valid (including legacy inline/dashboard subagents where `agent_id`
+ * held a task label and `session_key` preserved `agent:<parentAgentId>:(subagent|dashboard):<id>`),
+ * or `null` when unavailable.
  */
 export function resolveSubagentExecutionAgentId(
   run: Pick<OwnershipRunRow, 'agent_id' | 'session_key' | 'child_cowork_session_id' | 'status'>,
   parentAgentId: string,
   canViewAgent: (agentId: string) => boolean,
+  getAgent?: (agentId: string) => AgentOwnershipRecord | null,
+  actor?: RemoteOwner | null,
 ): string | null | undefined {
   const failedBeforeExecution = run.status === SubagentTerminalStatus.Error
     && run.session_key === null && run.child_cowork_session_id === null;
   if (!run.agent_id || failedBeforeExecution) return undefined;
   if (canViewAgent(run.agent_id)) return run.agent_id;
-  if (run.child_cowork_session_id === null && typeof run.session_key === 'string') {
-    const match = INLINE_SUBAGENT_SESSION_KEY_PATTERN.exec(run.session_key.trim());
-    if (match && match[1] === parentAgentId && canViewAgent(parentAgentId)) {
-      return parentAgentId;
-    }
+
+  const rawSessionKey = typeof run.session_key === 'string' ? run.session_key.trim() : '';
+  const match = rawSessionKey ? SUBAGENT_SESSION_KEY_PATTERN.exec(rawSessionKey) : null;
+  if (!match) return null;
+
+  const sessionKeyAgentId = match[1];
+  const sessionKeyKind = match[2];
+  const isTerminal = completeSubagentRuns.has(run.status);
+  const record = getAgent ? getAgent(run.agent_id) : undefined;
+  const allowNonForeignDeletedOrLegacy = getAgent
+    ? isNonForeignDeletedOrLegacyAgent(record ?? null, actor ?? null)
+    : true;
+
+  if (
+    sessionKeyAgentId === parentAgentId
+    && canViewAgent(parentAgentId)
+    && allowNonForeignDeletedOrLegacy
+    && (
+      run.child_cowork_session_id === null
+      || (sessionKeyKind === SubagentSessionKeyKind.Dashboard && isTerminal && record === null)
+    )
+  ) {
+    return parentAgentId;
   }
+
+  if (
+    isTerminal
+    && run.child_cowork_session_id === null
+    && sessionKeyAgentId === run.agent_id
+    && getAgent !== undefined
+    && isNonForeignDeletedOrLegacyAgent(record ?? null, actor ?? null)
+  ) {
+    return undefined;
+  }
+
   return null;
 }
 
@@ -652,8 +730,14 @@ export function resolveOwnershipComponent(
       );
     }
     if (!owner && hasSync(id)) return blocked(OwnershipAssociationBlockReason.OrphanSync, suppressWarn);
-    const childAgent = row.agent_id || AgentId.Main;
-    if (!canViewAgent(childAgent)) return blocked(OwnershipAssociationBlockReason.AgentUnavailable, suppressWarn);
+    const childAgent = resolveLegacyDashboardChildAgentId(
+      row,
+      runsByChild,
+      getSessionRow,
+      canViewAgent,
+      getAgent,
+    );
+    if (!childAgent) return blocked(OwnershipAssociationBlockReason.AgentUnavailable, suppressWarn);
     references.set(id, row);
     agentIds.add(childAgent);
     const realParents = parents.get(id);
@@ -773,8 +857,14 @@ export function resolveOwnershipComponent(
   for (const run of relevantRuns) {
     const parentRow = validate(run.parent_session_id);
     if (run.child_cowork_session_id) validate(run.child_cowork_session_id);
-    const parentAgentId = parentRow.agent_id?.trim() || AgentId.Main;
-    const executionAgentId = resolveSubagentExecutionAgentId(run, parentAgentId, canViewAgent);
+    const parentAgentId = resolveLegacyDashboardChildAgentId(
+      parentRow,
+      runsByChild,
+      getSessionRow,
+      canViewAgent,
+      getAgent,
+    ) ?? (parentRow.agent_id?.trim() || AgentId.Main);
+    const executionAgentId = resolveSubagentExecutionAgentId(run, parentAgentId, canViewAgent, getAgent, actor);
     if (executionAgentId === null) {
       blocked(OwnershipAssociationBlockReason.ExecutionAgentUnavailable, suppressWarn);
     } else if (executionAgentId !== undefined) {

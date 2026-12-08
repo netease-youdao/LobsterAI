@@ -116,6 +116,8 @@ export interface BatchAssociationDependencies {
     isBusy(resources: OwnershipResources): boolean;
   };
   isBusy?(resources: OwnershipResources): boolean;
+  /** Optional per-evaluation busy checker factory to snapshot global checks once per batch scan. */
+  createBusyChecker?(): (resources: OwnershipResources) => boolean;
   waitingApprovalSessionIds?(): ReadonlySet<string>;
   isCloudSyncEnabled?(): boolean;
   isOwnershipClaimSupported?(): boolean;
@@ -295,9 +297,10 @@ export class OwnershipBatchAssociationService {
     }
 
     return this.remote.db.prepare(
+      // Unary `+` on updated_at keeps WHERE filters index-eligible while avoiding slow index-ordered random table seeks on full scans.
       `SELECT s.id,s.title,s.agent_id,s.updated_at FROM cowork_sessions s
        WHERE ${conditions.join(' AND ')}
-       ORDER BY s.updated_at DESC,s.id ASC`,
+       ORDER BY +s.updated_at DESC,s.id ASC`,
     ).all(...params) as CandidateSessionRow[];
   }
 
@@ -359,366 +362,6 @@ export class OwnershipBatchAssociationService {
     };
   }
 
-  private evaluateCandidatesSync(
-    owner: RemoteOwner,
-    snapshot: OwnershipEvaluationSnapshot,
-    candidateAgentIds: string[],
-    candidateSessions: CandidateSessionRow[],
-    options: {
-      allowCrossAgentElevation: boolean;
-      claimSupported: boolean;
-      collectDetails: boolean;
-      scopedSessionIds?: ReadonlySet<string>;
-      requirePlannedSessionForPartialFallback?: boolean;
-    },
-  ): BatchEvaluationOutcome {
-    const units: BatchUnit[] = [];
-    const coveredSessionIds = new Set<string>();
-    const plannedSessionIds = new Set<string>();
-    const deferredAgentIds: string[] = [];
-    const skippedBusyIds = new Set<string>();
-    const skippedBusyItemMap = new Map<string, OwnershipBatchSkippedBusyItem>();
-    const skippedIneligibleItems: OwnershipBatchSkippedIneligibleItem[] = [];
-    let skippedIneligibleSessionCount = 0;
-    let skippedIneligibleAgentCount = 0;
-    const step3DeferredAgents: DeferredAgentEntry[] = [];
-    const busyDeferredAgents: Array<{ agentId: string; reason: OwnershipBatchBusyReason; directIds: string[] }> = [];
-
-    const agentLabel = (agentId: string): string => snapshot.agentNames.get(agentId) || agentId;
-
-    const recordBusySession = (
-      sessionId: string,
-      reason: OwnershipBatchBusyReason,
-      fallbackRow?: Pick<CandidateSessionRow, 'title' | 'agent_id' | 'updated_at'>,
-    ): void => {
-      skippedBusyIds.add(sessionId);
-      if (!options.collectDetails) return;
-      if (skippedBusyItemMap.has(sessionId)) return;
-      if (skippedBusyItemMap.size >= MAX_SKIPPED_DETAIL_ITEMS) return;
-      const row = snapshot.sessionsById.get(sessionId);
-      const agentId = row?.agent_id || fallbackRow?.agent_id || AgentId.Main;
-      skippedBusyItemMap.set(sessionId, {
-        kind: OwnershipTargetKind.Task,
-        id: sessionId,
-        title: row?.title ?? fallbackRow?.title ?? '',
-        agentId,
-        agentName: agentLabel(agentId),
-        reason,
-        updatedAt: row?.updated_at ?? fallbackRow?.updated_at ?? 0,
-      });
-    };
-
-    const recordBusyAgent = (agentId: string, reason: OwnershipBatchBusyReason): void => {
-      const busyKey = `agent:${agentId}`;
-      skippedBusyIds.add(busyKey);
-      if (!options.collectDetails) return;
-      if (skippedBusyItemMap.has(busyKey) || skippedBusyItemMap.size >= MAX_SKIPPED_DETAIL_ITEMS) return;
-      const record = snapshot.agentRecords.get(agentId);
-      skippedBusyItemMap.set(busyKey, {
-        kind: OwnershipTargetKind.Agent,
-        id: agentId,
-        title: agentLabel(agentId),
-        agentId,
-        agentName: agentLabel(agentId),
-        reason,
-        updatedAt: record?.updatedAt ?? 0,
-      });
-    };
-
-    const recordIneligibleAgent = (agentId: string, reason: OwnershipBatchIneligibleReason): void => {
-      skippedIneligibleAgentCount += 1;
-      if (!options.collectDetails || skippedIneligibleItems.length >= MAX_SKIPPED_DETAIL_ITEMS) return;
-      const record = snapshot.agentRecords.get(agentId);
-      skippedIneligibleItems.push({
-        kind: OwnershipTargetKind.Agent,
-        id: agentId,
-        title: agentLabel(agentId),
-        agentId,
-        agentName: agentLabel(agentId),
-        reason,
-        updatedAt: record?.updatedAt ?? 0,
-      });
-    };
-
-    const recordIneligibleSession = (
-      row: { id: string; title: string; agent_id: string | null; updated_at: number },
-      reason: OwnershipBatchIneligibleReason,
-    ): void => {
-      skippedIneligibleSessionCount += 1;
-      if (!options.collectDetails || skippedIneligibleItems.length >= MAX_SKIPPED_DETAIL_ITEMS) return;
-      const agentId = row.agent_id || AgentId.Main;
-      skippedIneligibleItems.push({
-        kind: OwnershipTargetKind.Task,
-        id: row.id,
-        title: row.title,
-        agentId,
-        agentName: agentLabel(agentId),
-        reason,
-        updatedAt: row.updated_at,
-      });
-    };
-
-    const evaluateAgentUnit = (
-      agentId: string,
-      assumeOwnedSessionIds?: ReadonlySet<string>,
-      scopedSessionIds?: ReadonlySet<string>,
-      externalDepLayer?: number,
-    ): { ok: true; unit: BatchUnit; error?: undefined } | { ok: false; unit?: undefined; error: unknown } => {
-      try {
-        const resolved = resolveOwnershipComponent(
-          this.remote,
-          this.agents,
-          snapshot.graph,
-          { kind: OwnershipTargetKind.Agent, id: agentId },
-          owner,
-          { snapshot, assumeOwnedSessionIds, scopedSessionIds, suppressWarn: true },
-        );
-        assertOwnershipResourcesIdle(
-          this.remote,
-          OwnershipTargetKind.Agent,
-          agentId,
-          resolved.resources,
-          this.deps.isBusy,
-          snapshot,
-        );
-        if (this.deps.gate.isBusy(resolved.resources)) {
-          throw new OwnershipAssociationError(
-            OwnershipErrorCode.ResourceBusy,
-            undefined,
-            OwnershipBatchBusyReason.Running,
-          );
-        }
-        const associatedIds = resolved.associated.map(session => session.id);
-        const subtaskCount = resolved.associated.filter(session => resolved.children.has(session.id)).length;
-        const latestUpdatedAt = resolved.associated.reduce((max, s) => Math.max(max, s.updated_at), 0);
-        return {
-          ok: true,
-          unit: {
-            kind: OwnershipTargetKind.Agent,
-            targetId: agentId,
-            agentId,
-            rootId: agentId,
-            resources: resolved.resources,
-            associatedSessionIds: associatedIds,
-            retainedSessionIds: resolved.retained.map(session => session.id),
-            subtaskCount,
-            rootTitle: agentLabel(agentId),
-            rootUpdatedAt: latestUpdatedAt,
-            ...(scopedSessionIds ? { scopedSessionIds } : {}),
-            ...(externalDepLayer ? { externalDepLayer } : {}),
-          },
-        };
-      } catch (error) {
-        return { ok: false, error };
-      }
-    };
-
-    // Step 1: evaluate unsynced custom agents (only anonymous -> owned requires `agent_ownership_claim_v1`)
-    for (const agentId of candidateAgentIds) {
-      const isAnonymousAgent = snapshot.agentRecords.get(agentId)?.ownerKind === AgentOwnerKind.Anonymous;
-      if (isAnonymousAgent && !options.claimSupported) {
-        deferredAgentIds.push(agentId);
-        continue;
-      }
-      const attempt = evaluateAgentUnit(agentId, undefined, options.scopedSessionIds);
-      if (attempt.ok) {
-        units.push(attempt.unit);
-        for (const id of attempt.unit.associatedSessionIds) {
-          coveredSessionIds.add(id);
-          plannedSessionIds.add(id);
-        }
-      } else {
-        const error = attempt.error;
-        if (error instanceof OwnershipAssociationError && error.code === OwnershipErrorCode.ResourceBusy) {
-          const busyReason = error.busyReason ?? OwnershipBatchBusyReason.Running;
-          const direct = this.listVisibleUnownedSessionsFromSnapshot(snapshot, owner, { agentId });
-          if (!direct.length) {
-            recordBusyAgent(agentId, busyReason);
-          } else {
-            busyDeferredAgents.push({ agentId, reason: busyReason, directIds: direct.map(row => row.id) });
-          }
-        } else if (
-          options.allowCrossAgentElevation
-          && error instanceof OwnershipAssociationError
-          && error.blockReason === OwnershipAssociationBlockReason.ExternalAnonymousRoot
-        ) {
-          // Defer custom agent elevation until Step 2 identifies whether its external anonymous roots
-          // are being committed in this batch (across Step 1, Step 2, or an earlier Step 3 layer).
-          step3DeferredAgents.push({ agentId, kind: DeferredAgentReason.ExternalRoot, initialError: error });
-        } else if (
-          error instanceof OwnershipAssociationError
-          && error.blockReason
-          && PARTIAL_SESSION_FALLBACK_REASONS.has(error.blockReason)
-        ) {
-          step3DeferredAgents.push({ agentId, kind: DeferredAgentReason.PartialSession, initialError: error });
-        } else {
-          // Agent-level elevation blocked (e.g. mixed foreign tasks); individual anonymous task trees under it can still be checked below.
-          const reason = error instanceof OwnershipAssociationError
-            ? classifyAssociationBlockReason(error.blockReason)
-            : OwnershipBatchIneligibleReason.IncompleteHistory;
-          recordIneligibleAgent(agentId, reason);
-        }
-      }
-    }
-
-    // Step 2: evaluate remaining unowned sessions as independent task-tree components
-    for (const row of candidateSessions) {
-      if (coveredSessionIds.has(row.id)) continue;
-      let resolved: ResolvedComponent;
-      try {
-        resolved = resolveOwnershipComponent(
-          this.remote,
-          this.agents,
-          snapshot.graph,
-          { kind: OwnershipTargetKind.Task, id: row.id },
-          owner,
-          { snapshot, suppressWarn: true },
-        );
-      } catch (error) {
-        coveredSessionIds.add(row.id);
-        if (error instanceof OwnershipAssociationError && error.code === OwnershipErrorCode.ResourceBusy) {
-          recordBusySession(row.id, error.busyReason ?? OwnershipBatchBusyReason.Running, row);
-        } else {
-          const reason = error instanceof OwnershipAssociationError
-            ? classifyAssociationBlockReason(error.blockReason)
-            : OwnershipBatchIneligibleReason.IncompleteHistory;
-          recordIneligibleSession(row, reason);
-        }
-        continue;
-      }
-
-      const associated = resolved.associated.filter(session => !coveredSessionIds.has(session.id));
-      for (const session of resolved.sessions) coveredSessionIds.add(session.id);
-      if (!associated.length) continue;
-
-      try {
-        assertOwnershipResourcesIdle(
-          this.remote,
-          OwnershipTargetKind.Task,
-          resolved.agentId,
-          resolved.resources,
-          this.deps.isBusy,
-          snapshot,
-        );
-        if (this.deps.gate.isBusy(resolved.resources)) {
-          throw new OwnershipAssociationError(
-            OwnershipErrorCode.ResourceBusy,
-            undefined,
-            OwnershipBatchBusyReason.Running,
-          );
-        }
-      } catch (error) {
-        if (error instanceof OwnershipAssociationError && error.code === OwnershipErrorCode.ResourceBusy) {
-          const busyReason = error.busyReason ?? OwnershipBatchBusyReason.Running;
-          for (const session of associated) {
-            recordBusySession(session.id, busyReason, session);
-          }
-        } else {
-          const reason = error instanceof OwnershipAssociationError
-            ? classifyAssociationBlockReason(error.blockReason)
-            : OwnershipBatchIneligibleReason.IncompleteHistory;
-          for (const session of associated) {
-            recordIneligibleSession(session, reason);
-          }
-        }
-        continue;
-      }
-
-      const rootSession = resolved.sessions.find(session => session.id === resolved.rootId) ?? associated[0];
-      const subtaskCount = associated.filter(session => resolved.children.has(session.id)).length;
-      const associatedIds = associated.map(session => session.id);
-      for (const id of associatedIds) plannedSessionIds.add(id);
-      units.push({
-        kind: OwnershipTargetKind.Task,
-        targetId: rootSession.id,
-        agentId: rootSession.agent_id || AgentId.Main,
-        rootId: resolved.rootId,
-        resources: resolved.resources,
-        associatedSessionIds: associatedIds,
-        retainedSessionIds: resolved.retained.map(session => session.id),
-        subtaskCount,
-        rootTitle: rootSession.title,
-        rootUpdatedAt: associated.reduce((max, s) => Math.max(max, s.updated_at), rootSession.updated_at),
-      });
-    }
-
-    // Step 3: retry custom agents deferred due to ExternalAnonymousRoot or per-session defects in fixpoint layers
-    for (const entry of busyDeferredAgents) {
-      if (!entry.directIds.some(id => skippedBusyIds.has(id))) {
-        recordBusyAgent(entry.agentId, entry.reason);
-      }
-    }
-    let pendingDeferred = step3DeferredAgents;
-    let depLayer = 1;
-    while (pendingDeferred.length > 0) {
-      const nextDeferred: DeferredAgentEntry[] = [];
-      let progressed = false;
-      const roundPlannedSessions: string[] = [];
-      for (const entry of pendingDeferred) {
-        let attempt = entry.kind === DeferredAgentReason.ExternalRoot
-          ? evaluateAgentUnit(entry.agentId, plannedSessionIds, options.scopedSessionIds, depLayer)
-          : null;
-        if (!attempt || (
-          !attempt.ok
-          && attempt.error instanceof OwnershipAssociationError
-          && attempt.error.blockReason
-          && PARTIAL_SESSION_FALLBACK_REASONS.has(attempt.error.blockReason)
-        )) {
-          const directIds = snapshot.directSessionIdsByAgent.get(entry.agentId) ?? [];
-          const hasPlannedDirectSession = directIds.some(id => plannedSessionIds.has(id));
-          if (!options.requirePlannedSessionForPartialFallback || hasPlannedDirectSession) {
-            attempt = evaluateAgentUnit(entry.agentId, plannedSessionIds, EMPTY_SESSION_SET, depLayer);
-          } else if (!attempt) {
-            attempt = { ok: false, error: entry.initialError };
-          }
-        }
-        if (attempt.ok) {
-          units.push(attempt.unit);
-          for (const id of attempt.unit.associatedSessionIds) {
-            coveredSessionIds.add(id);
-            roundPlannedSessions.push(id);
-          }
-          progressed = true;
-        } else {
-          nextDeferred.push({ ...entry, initialError: attempt.error });
-        }
-      }
-      for (const id of roundPlannedSessions) plannedSessionIds.add(id);
-      if (!progressed) {
-        for (const entry of nextDeferred) {
-          const error = entry.initialError;
-          if (error instanceof OwnershipAssociationError && error.code === OwnershipErrorCode.ResourceBusy) {
-            recordBusyAgent(entry.agentId, error.busyReason ?? OwnershipBatchBusyReason.Running);
-          } else {
-            const reason = error instanceof OwnershipAssociationError
-              ? classifyAssociationBlockReason(error.blockReason)
-              : OwnershipBatchIneligibleReason.CrossAgentDependency;
-            recordIneligibleAgent(entry.agentId, reason);
-          }
-        }
-        break;
-      }
-      pendingDeferred = nextDeferred;
-      depLayer += 1;
-    }
-
-    const skippedBusyItems = [...skippedBusyItemMap.values()].sort(
-      (a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id),
-    );
-    skippedIneligibleItems.sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
-
-    return {
-      units,
-      deferredAgentIds,
-      skippedBusyIds,
-      skippedBusyItems,
-      skippedIneligibleSessionCount,
-      skippedIneligibleAgentCount,
-      skippedIneligibleItems,
-      abortedByAccountChange: false,
-    };
-  }
-
   private async evaluateCandidatesAsync(
     owner: RemoteOwner,
     expectedGeneration: string,
@@ -744,6 +387,7 @@ export class OwnershipBatchAssociationService {
     let skippedIneligibleAgentCount = 0;
     const step3DeferredAgents: DeferredAgentEntry[] = [];
     const busyDeferredAgents: Array<{ agentId: string; reason: OwnershipBatchBusyReason; directIds: string[] }> = [];
+    const isBusy = this.deps.createBusyChecker ? this.deps.createBusyChecker() : this.deps.isBusy;
 
     let processedSinceYield = 0;
     let sliceStart = Date.now();
@@ -852,7 +496,7 @@ export class OwnershipBatchAssociationService {
           OwnershipTargetKind.Agent,
           agentId,
           resolved.resources,
-          this.deps.isBusy,
+          isBusy,
           snapshot,
         );
         if (this.deps.gate.isBusy(resolved.resources)) {
@@ -981,7 +625,7 @@ export class OwnershipBatchAssociationService {
           OwnershipTargetKind.Task,
           resolved.agentId,
           resolved.resources,
-          this.deps.isBusy,
+          isBusy,
           snapshot,
         );
         if (this.deps.gate.isBusy(resolved.resources)) {
@@ -1137,7 +781,7 @@ export class OwnershipBatchAssociationService {
     return rows;
   }
 
-  getLegacySummary(): LegacyOwnershipSummary {
+  async getLegacySummary(): Promise<LegacyOwnershipSummary> {
     const actor = this.deps.actor();
     const account = this.account(actor);
     const isEnterpriseScope = this.isEnterprise(actor);
@@ -1176,8 +820,9 @@ export class OwnershipBatchAssociationService {
           localOnlyOwnedAgentCount += 1;
         }
       }
-      const evaluated = this.evaluateCandidatesSync(
+      const evaluated = await this.evaluateCandidatesAsync(
         actor.owner,
+        actor.generation,
         snapshot,
         candidateAgentIds,
         unowned,
@@ -1187,6 +832,13 @@ export class OwnershipBatchAssociationService {
           collectDetails: false,
         },
       );
+      if (evaluated.abortedByAccountChange) {
+        fail(OwnershipErrorCode.AccountChanged);
+      }
+      const latestActor = this.deps.actor();
+      if (latestActor.generation !== actor.generation || !sameOwner(latestActor.owner, actor.owner)) {
+        fail(OwnershipErrorCode.AccountChanged);
+      }
       ineligibleSessionCount = evaluated.skippedIneligibleSessionCount;
       ineligibleAgentCount = evaluated.skippedIneligibleAgentCount;
       syncableSessionCount = Math.max(0, unowned.length - ineligibleSessionCount);
@@ -1642,6 +1294,7 @@ export class OwnershipBatchAssociationService {
     const committedAgentIds: string[] = [];
     const skippedBusyIds = new Set<string>(plan.initialSkippedBusyIds);
     let skippedIneligibleCount = plan.initialSkippedIneligibleCount;
+    let runtimeSkippedIneligibleCount = 0;
     const totalSessions = plan.preview.eligibleSessionCount;
     let processedSessions = 0;
 
@@ -1812,7 +1465,9 @@ export class OwnershipBatchAssociationService {
               && Boolean(this.remote.sync(unit.targetId))) {
               // Already owned and opted into cloud sync by the same actor; treat cleanly as no-op.
             } else {
-              skippedIneligibleCount += Math.max(1, unit.associatedSessionIds.length);
+              const skippedCount = Math.max(1, unit.associatedSessionIds.length);
+              skippedIneligibleCount += skippedCount;
+              runtimeSkippedIneligibleCount += skippedCount;
             }
             continue;
           }
@@ -1831,7 +1486,9 @@ export class OwnershipBatchAssociationService {
             if (error instanceof OwnershipAssociationError && error.code === OwnershipErrorCode.ResourceBusy) {
               for (const id of unit.associatedSessionIds) skippedBusyIds.add(id);
             } else {
-              skippedIneligibleCount += Math.max(1, unit.associatedSessionIds.length);
+              const skippedCount = Math.max(1, unit.associatedSessionIds.length);
+              skippedIneligibleCount += skippedCount;
+              runtimeSkippedIneligibleCount += skippedCount;
             }
             continue;
           }
@@ -1902,7 +1559,7 @@ export class OwnershipBatchAssociationService {
 
       const finalStatus = abortedByAccountChange
         ? OwnershipBatchStatus.AbortedAccountChanged
-        : (skippedBusyIds.size > 0 || skippedIneligibleCount > 0 || plan.deferredAgentIds.length > 0)
+        : (skippedBusyIds.size > 0 || runtimeSkippedIneligibleCount > 0 || plan.deferredAgentIds.length > 0)
           ? OwnershipBatchStatus.Partial
           : OwnershipBatchStatus.Completed;
       syncReceiptFields(finalStatus);

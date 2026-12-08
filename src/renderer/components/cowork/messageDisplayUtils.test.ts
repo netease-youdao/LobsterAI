@@ -132,6 +132,21 @@ test('orphan turn IDs stay unique across paged windows', () => {
   expect(secondWindow[0].id).not.toBe(firstWindow[0].id);
 });
 
+test('a leading partial turn keeps the same presentation identity when its user arrives', () => {
+  const user: CoworkMessage = { id: 'user', type: 'user', content: 'question', timestamp: 1 };
+  const tool: CoworkMessage = { id: 'tool', type: 'tool_use', content: 'read', timestamp: 2 };
+  const answer: CoworkMessage = { id: 'answer', type: 'assistant', content: 'done', timestamp: 3 };
+  const context = { leadingTurnUsage: { userMessageId: user.id, turnUsage: null } };
+  for (const window of [[tool], [answer], [tool, answer], [user, tool, answer]]) {
+    const [turn] = buildConversationTurns(buildDisplayItems(window), context);
+    expect(turn.presentationId ?? turn.id).toBe(user.id);
+  }
+  const notice: CoworkMessage = { id: 'compact', type: 'system', content: '', timestamp: 4,
+    metadata: { kind: CoworkSystemMessageKind.ContextCompaction, mode: ContextCompactionMode.Manual } };
+  const split = buildConversationTurns(buildDisplayItems([answer, notice, { ...answer, id: 'after' }]), context);
+  expect(split.map(turn => turn.presentationId ?? turn.id)).toEqual([user.id, 'orphan-compact']);
+});
+
 test('tool result display still formats small JSON output', () => {
   const message = createToolResultMessage('{"ok":true,"count":2}');
 

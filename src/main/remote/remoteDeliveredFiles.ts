@@ -9,6 +9,7 @@ import { isRemotePreviewCandidate, REMOTE_ARTIFACT_MAX_BYTES } from '../../share
 import { type DeliveryRejectionDiagnostic, reportDeliveryRejection } from './remoteFileDiagnostics';
 
 const MAX_DIRECTORY_ENTRIES = 256;
+const BASELINE_BATCH_SIZE = 16;
 const MAX_ROOTS = 2;
 const MAX_DELIVERY_DEPTH = 32;
 export const REMOTE_DELIVERY_BASELINE_BUDGET_MS = 1000;
@@ -38,7 +39,8 @@ export async function captureDeliveryBaseline(roots: string[], current: () => bo
   const directories: Array<DeliveryDirectory | undefined> = [];
   const deadline = performance.now() + REMOTE_DELIVERY_BASELINE_BUDGET_MS;
   let accepting = true;
-  const active = (): boolean => accepting && performance.now() < deadline && permitted(current);
+  const withinBudget = (): boolean => accepting && performance.now() < deadline;
+  const active = (): boolean => withinBudget() && permitted(current);
   const predatesDispatch = (stat: fs.Stats): boolean => observedBefore === undefined || stat.mtimeMs <= observedBefore && stat.ctimeMs <= observedBefore;
   let timer: ReturnType<typeof setTimeout> | undefined;
   // Each root makes independent progress: a slow cwd must not starve Desktop.
@@ -56,19 +58,30 @@ export async function captureDeliveryBaseline(roots: string[], current: () => bo
       const existingNames = new Set<string>();
       let count = 0;
       let complete = true;
+      let batch: string[] = [];
+      // Check the account and run on both sides of each bounded metadata read.
+      // No partial batch or directory can become a publication baseline.
+      const readBatch = async (): Promise<boolean> => {
+        if (!active()) return false;
+        const names = batch.filter(isRemotePreviewCandidate);
+        const stats = await Promise.all(names.map(name => fs.promises.lstat(path.join(root, name))));
+        if (!active()) return false;
+        if (!stats.every(predatesDispatch)) {
+          reportDeliveryRejection(diagnostic, 'BASELINE_FILE_CHANGED_AFTER_DISPATCH'); return false;
+        }
+        stats.forEach((stat, i) => { files[names[i]] = stat.isFile() && !stat.isSymbolicLink() ? fileIdentity(stat) : null; });
+        batch = [];
+        return true;
+      };
       for await (const entry of directory) {
-        if (!active() || ++count > MAX_DIRECTORY_ENTRIES) {
+        if (!withinBudget() || ++count > MAX_DIRECTORY_ENTRIES) {
           reportDeliveryRejection(diagnostic, count > MAX_DIRECTORY_ENTRIES ? 'BASELINE_ENTRY_LIMIT' : 'BASELINE_BUDGET_OR_CONTEXT_EXPIRED'); complete = false; break;
         }
         existingNames.add(entry.name.normalize('NFC').toLowerCase());
-        if (!isRemotePreviewCandidate(entry.name)) continue;
-        const stat = await fs.promises.lstat(path.join(root, entry.name));
-        if (!active() || !predatesDispatch(stat)) {
-          reportDeliveryRejection(diagnostic, !active() ? 'BASELINE_BUDGET_OR_CONTEXT_EXPIRED' : 'BASELINE_FILE_CHANGED_AFTER_DISPATCH'); complete = false; break;
-        }
-        files[entry.name] = stat.isFile() && !stat.isSymbolicLink() ? fileIdentity(stat) : null;
+        batch.push(entry.name);
+        if (batch.length === BASELINE_BATCH_SIZE && !await readBatch()) { complete = false; break; }
       }
-      if (!complete || !active()) return;
+      if (!complete || (batch.length > 0 && !await readBatch()) || !active()) return;
       const after = await fs.promises.lstat(root);
       if (!active() || !after.isDirectory() || after.isSymbolicLink() || !predatesDispatch(after)
         || fileIdentity(before) !== fileIdentity(after) || await fs.promises.realpath(root) !== root || !active()) {

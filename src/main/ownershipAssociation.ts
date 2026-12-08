@@ -22,7 +22,7 @@ import {
 type OwnershipAssociationReceipt,   OwnershipAssociationStore, type OwnershipManifest,
 } from './ownershipAssociationStore';
 import { applyPublicationConfirmation, dirtyPublicationConfirmation, isPublicationConfirmationCandidate, type PublicationConfirmation, type PublicationTarget, readPublicationConfirmation } from './ownershipPublication';
-import { resolveSubagentExecutionAgentId } from './ownershipScopeResolver';
+import { resolveLegacyDashboardChildAgentId, resolveSubagentExecutionAgentId } from './ownershipScopeResolver';
 import { payloadHash, sameOwner, stableJson } from './remote/canonical';
 import { RemotePublicationKind } from './remote/remotePublicationOrigins';
 import type { RemoteStore, SessionOwnershipRecord } from './remote/remoteStore';
@@ -277,16 +277,23 @@ export class OwnershipAssociationService {
       ORDER BY id`).all() as RunRow[];
     const parents = new Map<string, Set<string>>();
     const descendants = new Map<string, Set<string>>();
+    const runsByChild = new Map<string, RunRow[]>();
     for (const run of runs) {
       if (!run.child_cowork_session_id) continue;
       const parentSet = parents.get(run.child_cowork_session_id) ?? new Set<string>();
       parentSet.add(run.parent_session_id); parents.set(run.child_cowork_session_id, parentSet);
       const childSet = descendants.get(run.parent_session_id) ?? new Set<string>();
       childSet.add(run.child_cowork_session_id); descendants.set(run.parent_session_id, childSet);
+      const childRuns = runsByChild.get(run.child_cowork_session_id);
+      if (childRuns) childRuns.push(run);
+      else runsByChild.set(run.child_cowork_session_id, [run]);
     }
     const selected = new Map<string, SessionRow>();
     const references = new Map<string, SessionRow>();
     const agentIds = new Set([agentId]);
+    const canViewAgent = (id: string): boolean => this.agents.canView(id, actor);
+    const getAgent = (id: string) => this.agents.get(id);
+    const getSessionRow = (id: string): SessionRow | null => this.session(id);
     const validate = (id: string): SessionRow => {
       const row = this.session(id);
       const owner = this.remote.ownershipRecord(id);
@@ -294,8 +301,8 @@ export class OwnershipAssociationService {
       if (!this.ownerMatches(owner, actor)) return blocked(owner?.ownership_status === 'confirmed'
         ? OwnershipAssociationBlockReason.ForeignOwnership : OwnershipAssociationBlockReason.UnconfirmedOwnership);
       if (!owner && this.remote.sync(id)) return blocked(OwnershipAssociationBlockReason.OrphanSync);
-      const childAgent = row.agent_id || AgentId.Main;
-      if (!this.agents.canView(childAgent, actor)) return blocked(OwnershipAssociationBlockReason.AgentUnavailable);
+      const childAgent = resolveLegacyDashboardChildAgentId(row, runsByChild, getSessionRow, canViewAgent, getAgent);
+      if (!childAgent) return blocked(OwnershipAssociationBlockReason.AgentUnavailable);
       references.set(id, row); agentIds.add(childAgent);
       const realParents = parents.get(id);
       if (realParents && realParents.size !== 1) return blocked(OwnershipAssociationBlockReason.MultipleParents);
@@ -347,11 +354,19 @@ export class OwnershipAssociationService {
       // An external execution reference must have a trustworthy visible parent too.
       const parentRow = validate(run.parent_session_id);
       if (run.child_cowork_session_id) validate(run.child_cowork_session_id);
-      const parentAgentId = parentRow.agent_id?.trim() || AgentId.Main;
+      const parentAgentId = resolveLegacyDashboardChildAgentId(
+        parentRow,
+        runsByChild,
+        getSessionRow,
+        canViewAgent,
+        getAgent,
+      ) ?? (parentRow.agent_id?.trim() || AgentId.Main);
       const executionAgentId = resolveSubagentExecutionAgentId(
         run,
         parentAgentId,
-        id => this.agents.canView(id, actor),
+        canViewAgent,
+        getAgent,
+        actor,
       );
       if (executionAgentId === null) return blocked(OwnershipAssociationBlockReason.ExecutionAgentUnavailable);
       if (executionAgentId !== undefined) agentIds.add(executionAgentId);

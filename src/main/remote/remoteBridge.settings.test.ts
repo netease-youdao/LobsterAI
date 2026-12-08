@@ -9,6 +9,7 @@ import { REMOTE_PROTOCOL_VERSION, RemoteCapability, RemoteConnectionReason, Remo
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteReplyCapability, RemoteReplyModelLabelCapability } from '../../shared/remote/reply';
 import { resumeMobileRemoteOnWake } from '../libs/mobileRemoteStartup';
+import { remoteWorkspaceProbe, WorkspaceProbeError, WorkspaceProbeErrorCode } from './defaultWorkspace';
 import { RemoteApiError, RemoteBridge } from './remoteBridge';
 import { disableIntentKey, disableRemoteBeforeInitialization, readRemoteDisableIntent } from './remoteDisableIntent';
 import { collectRemoteDisplayHealth, RemoteDisplayHealthStatus } from './remoteDisplayHealth';
@@ -494,6 +495,100 @@ describe('rollout and automatic workspace', () => {
     expect(bridge.state().workspaces[1]).toEqual({ workspaceId: 'old', name: 'Old', available: true });
     expect(bridge.state().connectionReason).toBe(RemoteConnectionReason.WorkspaceUnavailable);
     expect(store.get<any>('settings:10001:personal').workspaces[1].path).toBe(old);
+  });
+
+  it('preserves healthy workspace availability on transient probe timeouts/busy and degrades only after repeated timeouts', async () => {
+    const { bridge, store, request, deps } = fixture();
+    const root = mkdtempSync(join(tmpdir(), 'remote-workspace-hysteresis-'));
+    disposables.push(() => rmSync(root, { recursive: true }));
+    deps.getDefaultWorkspace = () => ({ path: root, name: 'Healthy' });
+    await bridge.ensureDefaultWorkspace();
+    await bridge.writeSettings();
+    request.mockClear();
+
+    const probeSpy = vi.spyOn(remoteWorkspaceProbe, 'check');
+    try {
+      // First two transient probe failures (timeout, busy) keep last-known-good state without patching settings.
+      probeSpy.mockRejectedValueOnce(new WorkspaceProbeError(WorkspaceProbeErrorCode.Timeout, 'Workspace check timed out'));
+      await bridge.ensureDefaultWorkspace();
+      expect(bridge.state().connectionReason).not.toBe(RemoteConnectionReason.WorkspaceUnavailable);
+      expect(store.get<any>('settings:10001:personal').createSessionAvailable).toBe(true);
+      expect(bridge.controls()).toEqual([]);
+
+      probeSpy.mockRejectedValueOnce(new WorkspaceProbeError(WorkspaceProbeErrorCode.Busy, 'Workspace check busy'));
+      await bridge.ensureDefaultWorkspace();
+      expect(bridge.state().connectionReason).not.toBe(RemoteConnectionReason.WorkspaceUnavailable);
+      expect(store.get<any>('settings:10001:personal').createSessionAvailable).toBe(true);
+      expect(bridge.controls()).toEqual([]);
+
+      // A successful probe resets the consecutive failure counter.
+      probeSpy.mockResolvedValueOnce({ path: root, name: 'Healthy', available: true });
+      await bridge.ensureDefaultWorkspace();
+      expect(bridge.state().connectionReason).not.toBe(RemoteConnectionReason.WorkspaceUnavailable);
+
+      // Three consecutive transient timeouts eventually degrade cleanly.
+      probeSpy.mockRejectedValueOnce(new WorkspaceProbeError(WorkspaceProbeErrorCode.Timeout, 'Workspace check timed out'));
+      probeSpy.mockRejectedValueOnce(new WorkspaceProbeError(WorkspaceProbeErrorCode.Timeout, 'Workspace check timed out'));
+      probeSpy.mockRejectedValueOnce(new WorkspaceProbeError(WorkspaceProbeErrorCode.Timeout, 'Workspace check timed out'));
+      await bridge.ensureDefaultWorkspace();
+      await bridge.ensureDefaultWorkspace();
+      expect(bridge.controls()).toEqual([]);
+      await bridge.ensureDefaultWorkspace();
+      expect(bridge.state().connectionReason).toBe(RemoteConnectionReason.WorkspaceUnavailable);
+      expect(store.get<any>('settings:10001:personal').createSessionAvailable).toBe(false);
+      expect(bridge.controls()).toHaveLength(1);
+    } finally {
+      probeSpy.mockRestore();
+    }
+  });
+
+  it('throttles routine workspace probes during tick while preserving healthy saved workspaces across transient probe errors', async () => {
+    vi.useFakeTimers();
+    const { bridge, store, deps } = fixture();
+    const root = mkdtempSync(join(tmpdir(), 'remote-workspace-throttle-'));
+    const secondary = mkdtempSync(join(tmpdir(), 'remote-workspace-secondary-'));
+    disposables.push(() => { rmSync(root, { recursive: true }); rmSync(secondary, { recursive: true }); });
+    store.put('settings:10001:personal', {
+      enabled: true,
+      name: 'host',
+      settingsVersion: '1',
+      createSessionAvailable: true,
+      workspaces: [
+        { workspaceId: 'w-root', path: root, name: 'Root', available: true },
+        { workspaceId: 'w-sec', path: secondary, name: 'Secondary', available: true },
+      ],
+    });
+    const probeSpy = vi.spyOn(remoteWorkspaceProbe, 'check');
+    try {
+      // Primary probe succeeds; secondary probe hits a transient timeout -> secondary stays available.
+      deps.getDefaultWorkspace = () => ({ path: root, name: 'Root', available: true });
+      probeSpy
+        .mockResolvedValueOnce({ path: root, name: 'Root', available: true })
+        .mockRejectedValueOnce(new WorkspaceProbeError(WorkspaceProbeErrorCode.Timeout, 'Workspace check timed out'));
+      await bridge.ensureDefaultWorkspace();
+      expect(bridge.state().workspaces).toEqual([
+        { workspaceId: 'w-root', name: 'Root', available: true },
+        { workspaceId: 'w-sec', name: 'Secondary', available: true },
+      ]);
+      expect(bridge.controls()).toEqual([]);
+
+      // Routine tick within 30s skips re-probing when the workspace is healthy.
+      const ensureSpy = vi.spyOn(bridge, 'ensureDefaultWorkspace').mockResolvedValue(undefined);
+      bridge.lastCapabilityCheck = Date.now();
+      bridge.writeSettings = vi.fn(async () => undefined);
+      bridge.connect = vi.fn(async () => undefined);
+      bridge.socket = { close: vi.fn() };
+      bridge.generation = '1';
+      await bridge.tick();
+      expect(ensureSpy).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(30001);
+      await bridge.tick();
+      expect(ensureSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      probeSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });
 
