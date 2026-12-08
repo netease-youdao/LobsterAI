@@ -83,6 +83,17 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // declares a string that must exist afterwards, so a silent no-op fails the
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
+  ...[
+    ['dsh-tool-fs', 'lobsteraiReadImage: true'],
+    ['dsh-llm', 'projectedMessages = projectRepeatedImageReads(projectedMessages)'],
+    ['dsh-token-meter', 'lobsteraiReadImage: _readImage, ...reference'],
+    ['dsh-compaction-image-offload', 'const targets = collectImageOffloadTargets(session, sourceEventSeqs, count)'],
+  ].map(([pkg, expect]) => ({
+    patch: '14-reuse-read-images.cjs',
+    file: `node_modules/@deepseek-ai/${pkg}/lib/index.js`,
+    expect,
+    occurrences: 1,
+  })),
   {
     patch: '13-edit-recovery.cjs',
     file: 'node_modules/@deepseek-ai/dsh-fs-local/lib/index.js',
