@@ -71,6 +71,40 @@ describe('dsh compaction-helpers', () => {
     expect(modelSwitchFallback.surfaceTokens).toBe(120_000);
   });
 
+  test('calibrates tool overhead only for the last unchanged request with sufficient reported input', async () => {
+    const { lastAssistantSurfaceTokens, evaluatePreStepPressure } = await loadHelpers();
+    const header = { config: { provider: 'custom', model: '8k' }, tools: [{ name: 'search' }] };
+    const usage = { inputTokens: 1_000, cacheReadTokens: 2_000, cacheWriteTokens: 1_000, outputTokens: 40 };
+    const assistant = { type: 'assistant/message', data: { usage } };
+    const measurement = {
+      baseline: { kind: 'estimated' }, surfaceDeltaTokens: 0,
+      surfaceTokens: 2_100, nodes: [{ seq: 0, tokens: 310 }],
+    };
+    const session = (events: { type: string; surfaceOp?: string }[]) => ({
+      seq: events.length, requestHeader: () => header, eventAt: (seq: number) => events[seq],
+    });
+    const completed = session([assistant, { type: 'turn/end' }]);
+    const reportedSurfaceTokens = lastAssistantSurfaceTokens(completed, header, measurement);
+    expect(reportedSurfaceTokens).toBe(4_310);
+    const step = {
+      surfaceMessages: [], incomingMessages: [{ role: 'user', content: 'continue' }],
+      thresholdTokens: 6_553, meteredMeasurement: { ...measurement, totalTokens: 7_000 },
+    };
+    expect(evaluatePreStepPressure(step).shouldCompact).toBe(true);
+    expect(evaluatePreStepPressure({ ...step, reportedSurfaceTokens }).shouldCompact).toBe(false);
+    const longReply = { ...assistant, data: { usage: { ...usage, outputTokens: 600 } } };
+    expect(lastAssistantSurfaceTokens(session([longReply]), header, measurement)).toBe(4_600);
+    expect(lastAssistantSurfaceTokens(completed, { ...header, tools: [] }, measurement)).toBeUndefined();
+    expect(lastAssistantSurfaceTokens(completed, header, { ...measurement, surfaceTokens: 12_000 })).toBeUndefined();
+    expect(lastAssistantSurfaceTokens(completed, header, { ...measurement, surfaceDeltaTokens: 1 })).toBeUndefined();
+    for (const event of [
+      { type: 'request/header' }, { type: 'assistant/attempt' }, { type: 'image/offload' },
+      { type: 'user/message', surfaceOp: 'append' },
+    ]) {
+      expect(lastAssistantSurfaceTokens(session([assistant, event]), header, measurement)).toBeUndefined();
+    }
+  });
+
   test('prices the selected surface span even after compaction puts a new checkpoint before older rows', async () => {
     const { nodesInSurfaceRange } = await loadHelpers();
     const nodes = [31, 16, 17, 35];

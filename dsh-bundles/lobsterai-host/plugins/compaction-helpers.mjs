@@ -736,6 +736,31 @@ export function shouldRetryAfterOverflowCompaction({
   };
 }
 
+// DSH can prefer its tool/schema estimate even when a completed provider call
+// reported fewer tokens. Reuse that count only while its request and visible
+// history still match. The next step's inputs are priced separately below.
+export function lastAssistantSurfaceTokens(session, header, measurement) {
+  if (measurement.baseline?.kind !== 'estimated' || measurement.surfaceDeltaTokens !== 0
+    || header !== session.requestHeader()) return undefined;
+  const tail = measurement.nodes.at(-1);
+  if (!tail) return undefined;
+  const last = session.eventAt(tail.seq);
+  if (last.type !== 'assistant/message' || !last.data.usage) return undefined;
+  const usage = last.data.usage;
+  const input = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+  const output = usage.outputTokens ?? 0;
+  // Calibrate the estimated tool overhead only if the count covers the actual
+  // messages in that request. A partial usage report must not hide long history.
+  if (!Number.isSafeInteger(input) || input <= 0 || input < measurement.surfaceTokens - tail.tokens) return undefined;
+  if (!Number.isSafeInteger(output) || output < 0) return undefined;
+  for (let seq = tail.seq + 1; seq < session.seq; seq++) {
+    const event = session.eventAt(seq);
+    if (event.surfaceOp || event.type === 'request/header' || event.type === 'assistant/attempt'
+      || event.type === 'image/offload') return undefined;
+  }
+  return input + Math.max(output, tail.tokens);
+}
+
 /**
  * Check whether existing session surface + incoming step messages exceed the
  * pressure threshold while staying faithful to DSH `tokenMeter`:
@@ -744,8 +769,9 @@ export function shouldRetryAfterOverflowCompaction({
  *   (`meteredMeasurement.baseline.kind === 'usage'`), trust its exact
  *   `totalTokens` for the existing surface so heuristic CJK estimation never
  *   overrides real server token counts and triggers premature compaction.
- * - When `tokenMeter` has no live `usage` anchor (e.g. model switch, tool
- *   table change, or first turn), take the max of `meteredMeasurement.totalTokens`,
+ * - A verified last response can also price an unchanged request whose native
+ *   baseline is estimated. Without either source (e.g. after a model or tool
+ *   change), take the max of `meteredMeasurement.totalTokens`,
  *   any compaction-adjusted `fallbackUsageTokens` from the previous header, and
  *   a lightweight CJK-aware surface estimate (`0.70` tok/non-ASCII).
  *
@@ -755,6 +781,7 @@ export function shouldRetryAfterOverflowCompaction({
  *   tools?: readonly unknown[];
  *   thresholdTokens: number;
  *   meteredMeasurement?: { baseline?: { kind?: string }; totalTokens?: number };
+ *   reportedSurfaceTokens?: number;
  *   fallbackUsageTokens?: number;
  * }} params
  */
@@ -765,6 +792,7 @@ export function evaluatePreStepPressure({
   model = '',
   thresholdTokens,
   meteredMeasurement,
+  reportedSurfaceTokens,
   fallbackUsageTokens = 0,
 }) {
   if (!Number.isInteger(thresholdTokens) || thresholdTokens <= 0) {
@@ -783,7 +811,7 @@ export function evaluatePreStepPressure({
 
   const surfaceTokens = hasUsageAnchor
     ? meteredTokens
-    : Math.max(
+    : reportedSurfaceTokens ?? Math.max(
         meteredTokens,
         safeFallbackUsage,
         estimateAssembledRequestTokens({ messages: surfaceMessages, tools, model }, 'pressure'),
