@@ -40,6 +40,7 @@ import {
   COMPACTION_INSTRUCTION,
   COMPACTION_TRIGGER,
   buildChunkSummaryPrompt,
+  estimateNodeRetainTokens,
   evaluatePostCompactionPressure,
   evaluatePreStepPressure,
   nodesInSurfaceRange,
@@ -47,6 +48,7 @@ import {
   resolveCompactionBudgets,
   resolveCompactionTarget,
   resolveRejectedOffFallback,
+  resolveRetainUnitScale,
   resolveSummaryReasoningEffort,
   selectOpenTurnHistory,
   shouldCompactHistoryRange,
@@ -228,11 +230,12 @@ function selectOverflowBalancedRange(session) {
 }
 
 /**
- * Select a balanced surface span using DSH `tokenMeter` per-node pricing
- * (including route image/file pricing), mirroring `@deepseek-ai/dsh-compaction-basic`'s
- * `selectCompactableRange`.
+ * Select a balanced surface span while retaining a realistic verbatim recent
+ * tail. Uses `Math.max(meteredTokens, preflightEstimate) * unitScale` per node
+ * so CJK/JSON conversations and route-priced images both respect `retainTokens`
+ * without retaining 1.5-2.8x more real tokens than budgeted.
  */
-function selectCompactableRangeFromMeasurement(session, measurement, retainTokens) {
+function selectCompactableRangeFromMeasurement(session, measurement, retainTokens, options = {}) {
   const pricedNodes = measurement?.nodes;
   if (!Array.isArray(pricedNodes) || pricedNodes.length === 0) return null;
   const surfaceNodes = session.surface.nodes;
@@ -242,11 +245,21 @@ function selectCompactableRangeFromMeasurement(session, measurement, retainToken
   ) {
     throw new Error('compaction: token-meter surface does not match the current session surface');
   }
+  const model = typeof options.model === 'string' ? options.model : '';
+  const unitScale = typeof options.unitScale === 'number' && Number.isFinite(options.unitScale)
+    ? options.unitScale
+    : 1;
   const firstIdx = session.eventAt(surfaceNodes[0]).type === 'system/message' ? 1 : 0;
   let accumulated = 0;
   let keepFromIdx = pricedNodes.length;
   for (let index = pricedNodes.length - 1; index >= 0; index -= 1) {
-    accumulated += pricedNodes[index].tokens;
+    const message = session.deriveEventMessage(session.eventAt(surfaceNodes[index]));
+    accumulated += estimateNodeRetainTokens({
+      meteredTokens: pricedNodes[index].tokens,
+      message,
+      model,
+      unitScale,
+    });
     keepFromIdx = index;
     if (accumulated >= retainTokens) break;
   }
@@ -667,6 +680,26 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
       ),
     );
     const initialUsageExcess = Math.max(0, pressure.surfaceTokens - initialHeuristicTotal);
+    const initialToolsPreflightEst = Array.isArray(header.tools) && header.tools.length > 0
+      ? estimateAssembledRequestTokens({ messages: [], tools: header.tools, model: target.model }, 'preflight')
+      : 0;
+    let initialRetainBaseSurfaceTotal = initialToolsPreflightEst;
+    for (let i = 0; i < prePricedNodes.length; i += 1) {
+      const node = prePricedNodes[i];
+      if (!node || typeof node.seq !== 'number') continue;
+      const msg = agent.session.deriveEventMessage(agent.session.eventAt(node.seq));
+      initialRetainBaseSurfaceTotal += estimateNodeRetainTokens({
+        meteredTokens: node.tokens,
+        message: msg,
+        model: target.model,
+      });
+    }
+    const retainUnitScale = measurement?.baseline?.kind === 'usage'
+      ? resolveRetainUnitScale({
+        surfaceTokens: pressure.surfaceTokens,
+        estimatedSurfaceTokens: initialRetainBaseSurfaceTotal,
+      })
+      : 1;
 
     const measureAfterCompaction = () => {
       const postMeasurement = useExplicitHeader
@@ -697,7 +730,10 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
         && pressure.incomingTokens >= Math.floor(budgets.thresholdTokens * 0.4);
       let range = compactAllHistory
         ? selectFullHistoryBalancedRange(agent.session)
-        : selectCompactableRangeFromMeasurement(agent.session, measurement, budgets.retainTokens);
+        : selectCompactableRangeFromMeasurement(agent.session, measurement, budgets.retainTokens, {
+          model: target.model,
+          unitScale: retainUnitScale,
+        });
       if (range === null && !compactAllHistory) {
         // If retaining the verbatim tail leaves nothing compactable (e.g. a
         // single completed prior turn already exceeded the threshold), compact

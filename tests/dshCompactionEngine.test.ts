@@ -410,4 +410,71 @@ describe('dsh compaction-helpers', () => {
       totalEstimatedTokens: 6_800,
     })).toMatchObject({ shouldCompact: true, reason: 'worthwhile' });
   });
+
+  test('caps default retainRatio budgets at MAX_DEFAULT_RETAIN_TOKENS on large windows while keeping small-window scaling and explicit retainTokens overrides', async () => {
+    const { MAX_DEFAULT_RETAIN_TOKENS, resolveCompactionBudgets } = await loadHelpers();
+    const defaultPolicy = { thresholdRatio: 0.8, headroomTokens: 8192, retainRatio: 0.16 };
+
+    // Small & medium windows preserve proportional 0.16 * messageBudget scaling.
+    expect(resolveCompactionBudgets({ contextWindow: 16_000, policy: defaultPolicy, reservedOutputTokens: 8_192 }))
+      .toMatchObject({ retainTokens: 2_176 });
+    expect(resolveCompactionBudgets({ contextWindow: 64_000, policy: defaultPolicy, reservedOutputTokens: 16_384 }))
+      .toMatchObject({ retainTokens: 8_704 });
+    expect(resolveCompactionBudgets({ contextWindow: 128_000, policy: defaultPolicy, reservedOutputTokens: 8_192 }))
+      .toMatchObject({ retainTokens: 19_169 });
+
+    // Large windows (200K / 400K / 600K / 1M) cap default retainTokens at 20K (OpenClaw baseline).
+    for (const contextWindow of [200_000, 400_000, 600_000, 1_000_000]) {
+      expect(resolveCompactionBudgets({ contextWindow, policy: defaultPolicy, reservedOutputTokens: 32_768 }))
+        .toMatchObject({ retainTokens: MAX_DEFAULT_RETAIN_TOKENS });
+    }
+
+    // Explicit policy.retainTokens overrides bypass the default ratio cap (clamped only to threshold - 1).
+    expect(resolveCompactionBudgets({
+      contextWindow: 400_000,
+      policy: { thresholdRatio: 0.8, headroomTokens: 8192, retainTokens: 35_000 },
+      reservedOutputTokens: 32_768,
+    })).toMatchObject({ retainTokens: 35_000 });
+  });
+
+  test('prices retained tail nodes with CJK-aware estimation, route image pricing preservation, and clamped provider-usage calibration', async () => {
+    const {
+      MAX_RETAIN_UNIT_SCALE,
+      estimateNodeRetainTokens,
+      resolveRetainUnitScale,
+    } = await loadHelpers();
+
+    // Chinese text (~1,000 CJK chars): tokenMeter's chars/4 reports ~258 tokens,
+    // while CJK-aware preflight estimates ~608 tokens (preventing ~2.4x over-retention).
+    const chineseMsg = { role: 'assistant', content: [{ type: 'text', text: '测试中文对话内容保留基线'.repeat(85) }] };
+    const cjkWeight = estimateNodeRetainTokens({
+      meteredTokens: 260,
+      message: chineseMsg,
+      model: 'deepseek-flash',
+    });
+    expect(cjkWeight).toBeGreaterThan(550);
+    expect(cjkWeight).toBeLessThan(700);
+
+    // Route-priced image node (meteredTokens > preflight heuristic) keeps its metered route price.
+    const imageMsg = { role: 'user', content: [{ type: 'image', mediaType: 'image/png', data: 'abc' }] };
+    expect(estimateNodeRetainTokens({
+      meteredTokens: 1_500,
+      message: imageMsg,
+      model: 'deepseek-flash',
+    })).toBe(1_500);
+
+    // Provider-usage calibration scales up when real usage exceeds local estimate and clamps to [1, 4].
+    expect(resolveRetainUnitScale({ surfaceTokens: 150_000, estimatedSurfaceTokens: 100_000 })).toBe(1.5);
+    expect(resolveRetainUnitScale({ surfaceTokens: 90_000, estimatedSurfaceTokens: 100_000 })).toBe(1);
+    expect(resolveRetainUnitScale({ surfaceTokens: 900_000, estimatedSurfaceTokens: 100_000 })).toBe(MAX_RETAIN_UNIT_SCALE);
+    expect(resolveRetainUnitScale({ surfaceTokens: 0, estimatedSurfaceTokens: 100_000 })).toBe(1);
+
+    const calibratedWeight = estimateNodeRetainTokens({
+      meteredTokens: 260,
+      message: chineseMsg,
+      model: 'deepseek-flash',
+      unitScale: 1.5,
+    });
+    expect(calibratedWeight).toBe(Math.ceil(cjkWeight * 1.5));
+  });
 });

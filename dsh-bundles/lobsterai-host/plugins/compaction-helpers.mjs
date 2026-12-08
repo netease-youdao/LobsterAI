@@ -22,6 +22,8 @@ export const COMPACTION_TRIGGER = Object.freeze({
 
 export const MAX_PRESSURE_OUTPUT_RESERVE_RATIO = 0.15;
 export const MAX_HEADROOM_WINDOW_RATIO = 0.1;
+export const MAX_DEFAULT_RETAIN_TOKENS = 20_000;
+export const MAX_RETAIN_UNIT_SCALE = 4;
 
 const THINKING_EFFORT_PRIORITY = Object.freeze([
   'off',
@@ -137,7 +139,10 @@ export function resolveCompactionBudgets({
 
   const rawRetainTokens = policy?.retainTokens !== undefined
     ? policy.retainTokens
-    : Math.floor(messageBudget * (typeof policy?.retainRatio === 'number' ? policy.retainRatio : 0.16));
+    : Math.min(
+      Math.floor(messageBudget * (typeof policy?.retainRatio === 'number' ? policy.retainRatio : 0.16)),
+      MAX_DEFAULT_RETAIN_TOKENS,
+    );
   const retainTokens = Math.max(0, Math.min(rawRetainTokens, thresholdTokens - 1));
   return {
     contextWindow,
@@ -148,6 +153,65 @@ export function resolveCompactionBudgets({
     thresholdTokens,
     retainTokens,
   };
+}
+
+/**
+ * Compute a safe provider-usage calibration multiplier for tail retention so
+ * scripts or dense payloads whose real BPE token count exceeds the local
+ * estimator still respect the real-token `retainTokens` cap.
+ *
+ * @param {{
+ *   surfaceTokens?: number;
+ *   estimatedSurfaceTokens?: number;
+ * }} params
+ * @returns {number}
+ */
+export function resolveRetainUnitScale({ surfaceTokens, estimatedSurfaceTokens }) {
+  if (
+    typeof surfaceTokens !== 'number'
+    || !Number.isFinite(surfaceTokens)
+    || surfaceTokens <= 0
+    || typeof estimatedSurfaceTokens !== 'number'
+    || !Number.isFinite(estimatedSurfaceTokens)
+    || estimatedSurfaceTokens <= 0
+  ) {
+    return 1;
+  }
+  return Math.min(MAX_RETAIN_UNIT_SCALE, Math.max(1, surfaceTokens / estimatedSurfaceTokens));
+}
+
+/**
+ * Estimate a single surface node's realistic token weight for verbatim-tail
+ * retention selection. Combines DSH `tokenMeter` route pricing (which covers
+ * images/attachments) with CJK-aware `preflight` estimation and optional
+ * provider-usage calibration so Chinese/JSON histories do not retain 1.5-2.8x
+ * more real tokens than `retainTokens`.
+ *
+ * @param {{
+ *   meteredTokens?: number;
+ *   message?: unknown;
+ *   model?: string;
+ *   unitScale?: number;
+ * }} params
+ * @returns {number}
+ */
+export function estimateNodeRetainTokens({
+  meteredTokens,
+  message,
+  model = '',
+  unitScale = 1,
+}) {
+  const safeMetered = typeof meteredTokens === 'number' && Number.isFinite(meteredTokens)
+    ? Math.max(0, meteredTokens)
+    : 0;
+  const heuristicTokens = message
+    ? estimateMessageTokens(message, 'preflight', model)
+    : 0;
+  const baseTokens = Math.max(safeMetered, heuristicTokens);
+  const scale = typeof unitScale === 'number' && Number.isFinite(unitScale) && unitScale > 1
+    ? Math.min(MAX_RETAIN_UNIT_SCALE, unitScale)
+    : 1;
+  return Math.ceil(baseTokens * scale);
 }
 
 function isRecord(value) {
