@@ -183,6 +183,7 @@ function sameDesktopAccount(left: RemoteOwner | null, right: RemoteOwner | null)
 interface ActiveImRun {
   sessionId: string | null;
   interrupted: boolean;
+  finishedWithoutStop?: boolean;
   discardOnStop?: boolean;
   isNewSessionBarrier?: boolean;
   dispatchedToRuntime: boolean;
@@ -506,23 +507,26 @@ export class DshImInboundHandler {
     return this.enqueueConversationEvent(queueKey, event, { interruptActiveRun: true });
   }
 
-  private requestStopSession(sessionId: string): boolean {
-    if (this.deps.runtime.stopDesktopSession) {
-      void this.deps.runtime.stopDesktopSession(sessionId).catch((): void => undefined);
-      return true;
+  private async requestStopSession(sessionId: string): Promise<ImStopOutcome> {
+    try {
+      if (this.deps.runtime.stopDesktopSession) {
+        if (await this.deps.runtime.stopDesktopSession(sessionId)) return ImStopOutcome.StopRequested;
+        console.warn(`[DshImInbound] Stop unconfirmed for session ${sessionId}`);
+      } else if (this.deps.runtime.stopSession) {
+        this.deps.runtime.stopSession(sessionId);
+        if (!this.deps.runtime.isSessionActive?.(sessionId)) return ImStopOutcome.StopRequested;
+      }
+    } catch (error) {
+      console.warn(`[DshImInbound] Failed to stop session ${sessionId}`, error);
     }
-    if (this.deps.runtime.stopSession) {
-      this.deps.runtime.stopSession(sessionId);
-      return true;
-    }
-    return false;
+    return ImStopOutcome.StopUnavailable;
   }
 
-  private stopConversationQueue(
+  private async stopConversationQueue(
     queueKey: string,
     fallbackSessionId: string | null,
     desktopOwner: RemoteOwner | null,
-  ): ImStopOutcome {
+  ): Promise<ImStopOutcome> {
     const cancelledApproval = Boolean(
       this.approvalRelay?.cancelPendingForQueue(queueKey, t('imCommandStopCancelledApprovalReason')),
     );
@@ -532,8 +536,7 @@ export class DshImInboundHandler {
         return ImStopOutcome.StoppedPending;
       }
       if (fallbackSessionId && this.deps.runtime.isSessionActive?.(fallbackSessionId)) {
-        if (!this.requestStopSession(fallbackSessionId)) return ImStopOutcome.StopUnavailable;
-        return ImStopOutcome.StopRequested;
+        return this.requestStopSession(fallbackSessionId);
       }
       return ImStopOutcome.NothingToStop;
     }
@@ -557,21 +560,19 @@ export class DshImInboundHandler {
         return ImStopOutcome.StoppedPending;
       }
       if (fallbackSessionId && this.deps.runtime.isSessionActive?.(fallbackSessionId)) {
-        if (!this.requestStopSession(fallbackSessionId)) return ImStopOutcome.StopUnavailable;
-        return ImStopOutcome.StopRequested;
+        return this.requestStopSession(fallbackSessionId);
       }
       return ImStopOutcome.NothingToStop;
     }
 
-    if (active.dispatchedToRuntime && !this.deps.runtime.stopDesktopSession && !this.deps.runtime.stopSession) {
-      return ImStopOutcome.StopUnavailable;
+    if (active.dispatchedToRuntime && active.sessionId) {
+      const queueOutcome = cancelledPending || cancelledApproval ? ImStopOutcome.StoppedPending : ImStopOutcome.NothingToStop;
+      if (active.finishedWithoutStop) return queueOutcome;
+      const outcome = await this.requestStopSession(active.sessionId);
+      return active.finishedWithoutStop ? queueOutcome : outcome;
     }
     active.discardOnStop = true;
     active.interrupted = true;
-    if (active.dispatchedToRuntime && active.sessionId) {
-      this.requestStopSession(active.sessionId);
-      return ImStopOutcome.StopRequested;
-    }
     return ImStopOutcome.StoppedPending;
   }
 
@@ -618,7 +619,7 @@ export class DshImInboundHandler {
           console.log(
             `[DshImInbound] Interrupting active turn for ${queueKey} session=${state.activeRun.sessionId} due to new inbound message`,
           );
-          this.requestStopSession(state.activeRun.sessionId);
+          void this.requestStopSession(state.activeRun.sessionId);
         }
       }
     } else if (!activeRun) {
@@ -1075,7 +1076,7 @@ export class DshImInboundHandler {
       instructions.push(FEISHU_HISTORY_INSTRUCTION);
     }
     try {
-      outcome = await this.runTurnAndAwaitOutcome(sessionId, modelPrompt, {
+      outcome = await this.runTurnAndAwaitOutcome(run, sessionId, modelPrompt, {
         turnOptions: { ...turnOptions, ...media }, isExistingSession, platform,
         imDeliveryInstruction: instructions.filter(Boolean).join('\n') || undefined,
         imSessionTitle,
@@ -1161,6 +1162,7 @@ export class DshImInboundHandler {
   }
 
   private runTurnAndAwaitOutcome(
+    run: ActiveImRun,
     sessionId: string,
     prompt: string,
     options: {
@@ -1181,6 +1183,7 @@ export class DshImInboundHandler {
       const finish = (outcome: ImTurnOutcome | Promise<ImTurnOutcome>) => {
         if (settled) return;
         settled = true;
+        if (!(outcome instanceof Promise)) run.finishedWithoutStop = outcome.kind !== 'stopped';
         clearTimeout(timer);
         this.deps.runtime.off('complete', onComplete);
         this.deps.runtime.off('error', onError);

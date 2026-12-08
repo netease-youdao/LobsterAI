@@ -43,7 +43,7 @@ import { t } from '../../i18n';
 import { MediaAttachmentKind } from '../../mediaGenerationReferences';
 import { RemoteStore } from '../../remote/remoteStore';
 import { inLocalGoalCommand } from '../dsh/dshGoalPrompt';
-import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence } from '../dsh/dshRemoteTurnEvidence';
+import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence, DshRemoteTurnStatus } from '../dsh/dshRemoteTurnEvidence';
 import {
   type DshSessionControlFrame,
   DshSessionControlFrameType,
@@ -1116,6 +1116,40 @@ describe('DshRuntimeAdapter', () => {
     } finally {
       evidence.mockRestore();
     }
+  });
+
+  test('settles a local turn on confirmed cancellation while its follow stream is silent', async () => {
+    const { store } = createInMemoryStore({ id: 'local', cwd: '/tmp/work', agentId: 'main' });
+    const client = {
+      createSession: vi.fn(async () => ({ sessionId: 'native' })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      callOps: vi.fn(async () => ({ status: DshRemoteTurnStatus.Cancelled, hasActiveRun: false })),
+      cancelSession: vi.fn(),
+      onWaterfall: vi.fn(() => () => undefined),
+      async *followSession(_input: unknown, signal: AbortSignal) {
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        yield* [];
+      },
+    };
+    const adapter = new DshRuntimeAdapter({
+      hostManager: { start: vi.fn(), isReady: () => true, getClient: () => client as unknown as DshTypertClient,
+        bindSessionContext: vi.fn(), deleteSessionFiles: vi.fn() }, store,
+    });
+    const stopped = vi.fn();
+    const status = vi.fn();
+    const update = vi.spyOn(store, 'updateSession');
+    adapter.on('sessionStopped', stopped);
+    adapter.on('sessionStatus', status);
+    const turn = adapter.startSession('local', 'hello', { requestId: 'original' });
+    await vi.waitFor(() => expect(client.promptSession).toHaveBeenCalledOnce());
+    expect(await adapter.stopDesktopSession('local')).toBe(true);
+    await turn;
+    expect(client.callOps).toHaveBeenCalledWith(DshOpsAction.CancelDesktopTurn,
+      { sessionId: 'native', requestId: 'original' }, expect.any(AbortSignal), expect.any(Function));
+    expect(client.cancelSession).not.toHaveBeenCalled();
+    expect(stopped).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith('local', { status: 'idle' });
+    expect(status).toHaveBeenLastCalledWith('local', 'idle');
   });
 
   test('a stop during prompt admission settles only the original declined request', async () => {
