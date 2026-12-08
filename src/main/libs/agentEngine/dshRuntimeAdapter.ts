@@ -2527,7 +2527,14 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     if (turn) {
       const result = await this.desktopStops.stopLiveTurn(turn, () => this.activeTurns.get(sessionId) === turn,
         () => { checkAccess?.(); turn.checkAccess?.(); });
-      return result && !this.isSessionActive(sessionId);
+      if ((result === DshRemoteTurnStatus.Cancelled || result === DshRemoteTurnStatus.Interrupted)
+        && this.activeTurns.get(sessionId) === turn) {
+        // HTTP can confirm cancellation while the follow stream is reconnecting.
+        checkAccess?.();
+        turn.checkAccess?.();
+        this.finishStoppedTurn(turn, result);
+      }
+      return result !== null && !this.isSessionActive(sessionId);
     }
     if (run && !this.startingTurns.has(sessionId) && this.store.getSession(sessionId, 0)?.status === 'running') return false;
     this.stopSession(sessionId);
@@ -2558,6 +2565,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       }
       return;
     }
+    this.finishStoppedTurn(turn);
+  }
+
+  private finishStoppedTurn(turn: ActiveTurnState, confirmed?: typeof DshRemoteTurnStatus.Cancelled | typeof DshRemoteTurnStatus.Interrupted): void {
+    const sessionId = turn.coworkSessionId;
     this.activeTurns.delete(sessionId);
     turn.abortController.abort(new Error('Session stopped by user'));
     this.finalizeActiveThinkingMessage(turn);
@@ -2573,14 +2585,19 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       lastSeenTurnNumber: turn.currentDshTurnNumber,
     });
 
-    if (turn.hasSubmissionEvidence && turn.requestId) {
-      this.emit(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, sessionId, turn.requestId);
+    if (confirmed) {
+      if (confirmed === DshRemoteTurnStatus.Interrupted) this.setDeliveryOutcome(sessionId, turn.userMessageId, DshDeliveryOutcome.Interrupted);
+      this.emit('runTermination', sessionId, turn.hasSubmissionEvidence ? turn.requestId : '', confirmed);
+    } else {
+      if (turn.hasSubmissionEvidence && turn.requestId) {
+        this.emit(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, sessionId, turn.requestId);
+      }
+      const cancelPromise = this.cancelDshTurn(turn).catch((): void => undefined);
+      this.pendingCancels.set(sessionId, cancelPromise);
+      void cancelPromise.finally(() => {
+        if (this.pendingCancels.get(sessionId) === cancelPromise) this.pendingCancels.delete(sessionId);
+      });
     }
-    const cancelPromise = this.cancelDshTurn(turn).catch((): void => undefined);
-    this.pendingCancels.set(sessionId, cancelPromise);
-    void cancelPromise.finally(() => {
-      if (this.pendingCancels.get(sessionId) === cancelPromise) this.pendingCancels.delete(sessionId);
-    });
 
     const stopped: CoworkStoppedTurn = {
       runIds: [turn.dshSessionId],

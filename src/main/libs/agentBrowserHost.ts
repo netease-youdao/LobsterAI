@@ -94,6 +94,7 @@ export const BrowserWindowOpenAction = {
 
 const DEFAULT_PAGE_URL = AgentBrowserPageUrl.Blank;
 const DEFAULT_OPERATION_TIMEOUT_MS = 30_000;
+const DOWNLOAD_HANDOFF_GRACE_MS = 500;
 const SCREENSHOT_CAPTURE_TIMEOUT_MS = 10_000;
 const MAX_OPERATION_TIMEOUT_MS = 60_000;
 const MAX_SNAPSHOT_NODES = 2_000;
@@ -762,17 +763,23 @@ export class AgentBrowserHost {
         const url = this.normalizeAddress(readString(args.url) || DEFAULT_PAGE_URL);
         const timeoutMs = readTimeout(args.timeout);
         const bootstrapPage = this.takeReusableBrowserToolBootstrapPage();
-        if (bootstrapPage) {
-          this.selectedPageId = bootstrapPage.pageId;
-          if ((bootstrapPage.view.webContents.getURL() || DEFAULT_PAGE_URL) !== url) {
-            await this.navigatePage(bootstrapPage, url, timeoutMs);
+        const page = bootstrapPage ?? this.createTopLevelPage();
+        this.selectedPageId = page.pageId;
+        let download: string | undefined;
+        if (!bootstrapPage || (page.view.webContents.getURL() || DEFAULT_PAGE_URL) !== url) {
+          try {
+            download = await this.navigateToolUrl(page, url, timeoutMs);
+          } catch (error) {
+            if (!bootstrapPage) {
+              this.lastError = error instanceof Error ? error.message : String(error);
+              this.emitState();
+            }
+            throw error;
           }
-          this.syncAttachment();
-          this.emitState();
-        } else {
-          await this.createPage(url, timeoutMs);
         }
-        return this.pagesResult();
+        this.syncAttachment();
+        this.emitState();
+        return this.pagesResult(download);
       }
       case BrowserMcpTool.SelectPage:
         this.selectPage(this.requirePageId(args.pageId));
@@ -790,7 +797,8 @@ export class AgentBrowserHost {
         if (type === AgentBrowserNavigation.Url) {
           const url = readString(args.url);
           if (!url) throw new Error('A URL is required for browser navigation.');
-          await this.navigatePage(page, this.normalizeAddress(url), timeout);
+          const download = await this.navigateToolUrl(page, this.normalizeAddress(url), timeout);
+          if (download) return textResult(download, { message: download });
         } else {
           await this.navigatePage(page, page.view.webContents.getURL(), timeout, undefined, type);
         }
@@ -870,12 +878,17 @@ export class AgentBrowserHost {
     }
   }
 
+  private createTopLevelPage(): LiveBrowserPage {
+    const page = this.createPageView();
+    this.reclaimIdleBackgroundPages(page.pageId);
+    return page;
+  }
+
   private async createPage(
     url: string,
     timeoutMs = DEFAULT_OPERATION_TIMEOUT_MS,
   ): Promise<LiveBrowserPage> {
-    const page = this.createPageView();
-    this.reclaimIdleBackgroundPages(page.pageId);
+    const page = this.createTopLevelPage();
     try {
       await this.navigatePage(page, url, timeoutMs);
     } catch (error) {
@@ -1056,6 +1069,39 @@ export class AgentBrowserHost {
     });
   }
 
+  private async navigateToolUrl(page: LiveBrowserPage, url: string, timeoutMs: number): Promise<string | undefined> {
+    const contents = page.view.webContents;
+    const requestedUrl = URL.canParse(url) ? new URL(url).href : url;
+    let started!: (filename: string) => void;
+    const download = new Promise<string>(resolve => { started = resolve; });
+    const onDownload = (event: Electron.Event, item: Electron.DownloadItem, source: Electron.WebContents) => {
+      if (source === contents && !event.defaultPrevented && item.getURLChain()[0] === requestedUrl) started(item.getFilename());
+    };
+    this.browserSession.on('will-download', onDownload);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await this.navigatePage(page, url, timeoutMs);
+    } catch (error) {
+      // Chromium rejects loadURL before delivering will-download for attachments.
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code !== 'ERR_FAILED' && code !== 'ERR_ABORTED') throw error;
+      const filename = await Promise.race([
+        download,
+        new Promise<undefined>(resolve => {
+          timer = setTimeout(() => resolve(undefined), DOWNLOAD_HANDOFF_GRACE_MS);
+        }),
+      ]);
+      if (!filename) throw error;
+      const message = `Download started for ${JSON.stringify(filename)}. Check the download before retrying.`;
+      if (this.lastError === `${code} (${url})`) this.lastError = undefined;
+      this.emitState();
+      return message;
+    } finally {
+      if (timer) clearTimeout(timer);
+      this.browserSession.removeListener('will-download', onDownload);
+    }
+  }
+
   private async navigatePage(
     page: LiveBrowserPage,
     url: string,
@@ -1072,10 +1118,27 @@ export class AgentBrowserHost {
     await this.passkeys.ready;
     const webContents = page.view.webContents;
     const history = webContents.navigationHistory;
+    const previousUrl = webContents.getURL();
+    let sameDocument = false;
+    const onStartNavigation = (_event: Electron.Event, _url: string, isInPlace: boolean, isMainFrame: boolean) => {
+      if (isMainFrame) sameDocument = isInPlace;
+    };
+    let stopped!: () => void;
+    const loadStopped = new Promise<void>(resolve => { stopped = resolve; });
     const start = (): Promise<void> | void => {
       switch (type) {
-        case AgentBrowserNavigation.Url:
-          return loadOptions ? webContents.loadURL(url, loadOptions) : webContents.loadURL(url);
+        case AgentBrowserNavigation.Url: {
+          const load = loadOptions ? webContents.loadURL(url, loadOptions) : webContents.loadURL(url);
+          return load.then(async () => {
+            // The previous document can finish after the next loadURL starts.
+            if (!documentCommitted && !sameDocument && previousUrl && previousUrl !== url && webContents.getURL() === previousUrl) {
+              await loadStopped;
+              if (!documentCommitted && webContents.getURL() === previousUrl) {
+                throw Object.assign(new Error('Navigation stopped before the document committed.'), { code: 'ERR_FAILED' });
+              }
+            }
+          });
+        }
         case AgentBrowserNavigation.Back:
         case AgentBrowserNavigation.Forward: {
           const offset = type === AgentBrowserNavigation.Back ? -1 : 1;
@@ -1106,7 +1169,10 @@ export class AgentBrowserHost {
     };
     webContents.on('did-navigate', onCommit);
     webContents.on('dom-ready', onDocumentReady);
-    if (type !== AgentBrowserNavigation.Url) {
+    if (type === AgentBrowserNavigation.Url) {
+      webContents.on('did-start-navigation', onStartNavigation);
+      webContents.on('did-stop-loading', stopped);
+    } else {
       webContents.on('did-navigate-in-page', onSameDocument);
       webContents.on('did-fail-load', onFailure);
     }
@@ -1123,6 +1189,8 @@ export class AgentBrowserHost {
       ]);
     } finally {
       if (timer) clearTimeout(timer);
+      webContents.removeListener('did-start-navigation', onStartNavigation);
+      webContents.removeListener('did-stop-loading', stopped);
       webContents.removeListener('did-navigate', onCommit);
       webContents.removeListener('dom-ready', onDocumentReady);
       webContents.removeListener('did-navigate-in-page', onSameDocument);
@@ -1203,7 +1271,7 @@ export class AgentBrowserHost {
     }
   }
 
-  private pagesResult(): BrowserToolResponse {
+  private pagesResult(message?: string): BrowserToolResponse {
     const pages = Array.from(this.pages.values()).map(page => ({
       id: page.pageId,
       url: (page.view && !page.view.webContents.isDestroyed()
@@ -1211,7 +1279,8 @@ export class AgentBrowserHost {
         : page.hibernatedSnapshot?.url) || DEFAULT_PAGE_URL,
       selected: page.pageId === this.selectedPageId,
     }));
-    return textResult(JSON.stringify({ pages }), { pages });
+    const result = message ? { pages, message } : { pages };
+    return textResult(JSON.stringify(result), result);
   }
 
   private async takeSnapshot(page: LiveBrowserPage): Promise<BrowserToolResponse> {

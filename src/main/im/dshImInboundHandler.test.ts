@@ -224,6 +224,53 @@ describe('DshImInboundHandler', () => {
     handler.dispose();
   });
 
+  test.each([true, false])('waits for the desktop stop result (%s) before replying on Feishu', async confirmed => {
+    const { handler, runtime, sendReply, pushMessage } = createFixture();
+    const stop = Promise.withResolvers<boolean>();
+    const stopDesktopSession = vi.fn(() => stop.promise);
+    Object.assign(runtime, { stopDesktopSession });
+    const event = { platform: RetainedImPlatform.Feishu, chatId: 'peer', text: 'start' };
+    const turn = handler.enqueue(event);
+    await vi.waitFor(() => expect(runtime.startSession).toHaveBeenCalledOnce());
+    const command = handler.enqueue({ ...event, text: '/stop' });
+    await vi.waitFor(() => expect(stopDesktopSession).toHaveBeenCalledOnce());
+    expect(sendReply).not.toHaveBeenCalled();
+    const sessionId = 'cowork-session-1';
+    if (confirmed) runtime.emit('sessionStopped', sessionId);
+    stop.resolve(confirmed);
+    await command;
+    expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({
+      text: t(confirmed ? 'imCommandStopRequested' : 'imCommandStopUnavailable'),
+    }));
+    if (!confirmed) {
+      pushMessage(sessionId, { id: 'reply', type: 'assistant', content: 'done' });
+      runtime.emit('complete', sessionId);
+    }
+    await turn;
+    if (!confirmed) expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'done' }));
+    handler.dispose();
+  });
+
+  test('delivers a natural completion that wins the race with a stop confirmation', async () => {
+    const { handler, runtime, sendReply, pushMessage } = createFixture();
+    const confirmation = Promise.withResolvers<boolean>();
+    const stopDesktopSession = vi.fn(() => confirmation.promise);
+    Object.assign(runtime, { stopDesktopSession });
+    const event = { platform: RetainedImPlatform.Feishu, chatId: 'peer', text: 'start' };
+    const turn = handler.enqueue(event);
+    await vi.waitFor(() => expect(runtime.startSession).toHaveBeenCalledOnce());
+    const command = handler.enqueue({ ...event, text: '/stop' });
+    await vi.waitFor(() => expect(stopDesktopSession).toHaveBeenCalledOnce());
+    pushMessage('cowork-session-1', { id: 'reply', type: 'assistant', content: 'finished' });
+    runtime.emit('complete', 'cowork-session-1');
+    confirmation.resolve(true);
+    await Promise.all([turn, command]);
+    expect(sendReply).toHaveBeenCalledTimes(2);
+    expect(sendReply).toHaveBeenCalledWith(expect.objectContaining({ text: 'finished' }));
+    expect(sendReply).toHaveBeenCalledWith(expect.objectContaining({ text: t('imCommandNothingToStop') }));
+    handler.dispose();
+  });
+
   test('stops the runtime before releasing a timed-out IM turn', async () => {
     const { handler, runtime, sendReply } = createFixture({ turnTimeoutMs: 20 });
     const stop = Promise.withResolvers<boolean>();

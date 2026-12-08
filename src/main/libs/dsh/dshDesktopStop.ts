@@ -57,9 +57,9 @@ export class DshDesktopStop {
   }
 
   async stopLiveTurn(turn: { dshSessionId: string; traceId: string; requestId?: string; currentDshTurnNumber: number | null; goalArmed: boolean },
-    active: () => boolean, check: () => void): Promise<boolean> {
+    active: () => boolean, check: () => void): Promise<End | null> {
     const client = this.deps.client();
-    if (!client) return false;
+    if (!client) return null;
     const signal = AbortSignal.timeout(5000);
     const guard = () => {
       signal.throwIfAborted();
@@ -72,10 +72,10 @@ export class DshDesktopStop {
         ? await client.callOps<Status>(DshOpsAction.CancelDesktopTurn, params, signal, guard)
         : { status: DshRemoteTurnStatus.Unknown };
       if (observed.status === DshRemoteTurnStatus.Unknown) {
-        if (!turn.goalArmed || turn.currentDshTurnNumber === null) return false;
+        if (!turn.goalArmed || turn.currentDshTurnNumber === null) return null;
         const target = { sessionId: turn.dshSessionId, traceId: turn.traceId, turn: turn.currentDshTurnNumber };
         const receipt = await client.callOps(DshOpsAction.CancelBoundDesktopTurn, target, signal, guard);
-        if (receipt.requested !== true) return false;
+        if (receipt.requested !== true) return null;
         do {
           await delay(100, undefined, { signal });
           check();
@@ -88,8 +88,10 @@ export class DshDesktopStop {
           observed = await client.callOps<Status>(DshOpsAction.InspectDesktopTurn, params, signal);
         }
       }
-      return terminal.includes(observed.status as End) && !observed.hasActiveRun;
-    } catch { return false; }
+      check();
+      if (this.deps.client() !== client || observed.hasActiveRun) return null;
+      return terminal.find(status => status === observed.status) ?? null;
+    } catch { return null; }
   }
 
   isPending(id: string): boolean {

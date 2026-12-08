@@ -58,7 +58,7 @@ export interface ImQueueSnapshot {
 
 export interface ImQueueControlPort {
   getQueueSnapshot(queueKey: string): ImQueueSnapshot;
-  stopQueue(queueKey: string, fallbackSessionId: string | null): ImStopOutcome;
+  stopQueue(queueKey: string, fallbackSessionId: string | null): Promise<ImStopOutcome>;
 }
 
 export interface ImModelSwitchResult {
@@ -470,13 +470,13 @@ export class ImCommandRouter {
     ].join('\n');
   }
 
-  private handleStop(
+  private async handleStop(
     event: ImCommandEvent,
     queueKey: string,
     queueControl: ImQueueControlPort,
-  ): CommandActionResult {
+  ): Promise<CommandActionResult> {
     const route = this.resolveRoute(event);
-    const outcome = queueControl.stopQueue(queueKey, route?.existingSession?.id ?? null);
+    const outcome = await queueControl.stopQueue(queueKey, route?.existingSession?.id ?? null);
     let replyText: string;
     switch (outcome) {
       case ImStopOutcome.StopRequested:

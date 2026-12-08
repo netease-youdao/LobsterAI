@@ -210,7 +210,7 @@ function createRouterHarness(overrides?: {
       hasPendingApproval: false,
       ...overrides?.queueSnapshot,
     })),
-    stopQueue: vi.fn(() => overrides?.stopOutcome ?? ImStopOutcome.NothingToStop),
+    stopQueue: vi.fn(async () => overrides?.stopOutcome ?? ImStopOutcome.NothingToStop),
   };
 
   const router = new ImCommandRouter({
