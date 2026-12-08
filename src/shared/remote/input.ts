@@ -38,7 +38,6 @@ export interface RemoteInputRequest {
 }
 export interface RemotePreparationClaim {
   preparationId: string; request: RemoteInputRequest; statusVersion: string; claimId: string; claimToken: string;
-  targetContext?: { agentId: string; workspaceId?: string | null };
   claimUntil: string; grantVersion?: string; expiresAt?: string; attachments?: RemoteInputAsset[];
 }
 

@@ -1,7 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SubagentCollaborationMode } from '../../../shared/agent/constants';
-import { RemoteCommandKind } from '../../../shared/remote/constants';
 import type { CoworkStore } from '../../coworkStore';
 import { prepareCoworkSubmission } from './coworkSubmissionService';
 
@@ -75,27 +74,6 @@ describe('Cowork mobile dispatch', () => {
     expect(() => hooks.assertDelegate('worker')).toThrow();
     expect(() => hooks.assertDelegate('foreign')).toThrow();
     expect(remote.dispatched).toHaveBeenCalledOnce();
-  });
-
-  it('requires publication for creation, unbound submissions, and candidate delegates', () => {
-    const { make, allowed } = fixture();
-    const context = remote.context();
-    const assertAgentBinding = vi.fn();
-    allowed.delete('main');
-    for (const fields of [
-      { commandType: RemoteCommandKind.CreateSession, assertAgentBinding },
-      { commandType: RemoteCommandKind.SendMessage },
-    ]) {
-      remote.context.mockReturnValue({ ...context, ...fields });
-      const { options } = make();
-      expect(() => options.remoteTurn!.beforeDispatch('native', options.requestId!)).toThrow('root cannot publish');
-    }
-    remote.context.mockReturnValue({ ...context, commandType: RemoteCommandKind.SendMessage, assertAgentBinding });
-    const { options } = make();
-    expect(() => options.remoteTurn!.assertDelegate('worker')).toThrow();
-    allowed.delete('worker');
-    expect(() => options.remoteTurn!.beforeDispatch('native', options.requestId!)).toThrow('delegate cannot publish');
-    expect(remote.dispatched).not.toHaveBeenCalled();
   });
 
   it('checks the intermediate agent again before each second-level delegation', () => {

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 
 import { SubagentCollaborationMode } from '../../../shared/agent/constants';
-import { RemoteCommandKind, type RemoteOwner } from '../../../shared/remote/constants';
+import type { RemoteOwner } from '../../../shared/remote/constants';
 import type { CoworkStore } from '../../coworkStore';
 import { sameOwner } from '../../remote/canonical';
 import { assertDesktopInputDispatchCurrent, desktopInputCaptureEnabled, waitForDesktopInputCapture } from '../../remote/desktopInputMetadata';
@@ -131,14 +131,8 @@ export function prepareCoworkSubmission(store: CoworkStore, sessionId: string,
       store.remote.assertNoDeletionEffect(sessionId);
       if (mobile) {
         for (const [id, version] of versions) {
-          const role = id === session.agentId ? 'root' : 'delegate';
-          if (!store.getAgent(id)?.enabled) throw new Error(`Agent authorization changed: ${role} missing or disabled`);
-          if (store.agentOwnership.get(id)?.version !== version) throw new Error(`Agent authorization changed: ${role} version changed`);
-          // checkBinding revalidates the admitted task and its fixed agent for a continuation.
-          const usesTaskGrant = id === session.agentId && source?.commandType === RemoteCommandKind.SendMessage && checkBinding;
-          if (!usesTaskGrant && !store.agentOwnership.canPublish(id, actor)) {
-            throw new Error(`Agent authorization changed: ${role} cannot publish`);
-          }
+          if (!store.getAgent(id)?.enabled || store.agentOwnership.get(id)?.version !== version
+            || !store.agentOwnership.canPublish(id, actor)) throw new Error('Agent authorization changed');
         }
       }
       const key = `gatewayRun:${sessionId}`;
