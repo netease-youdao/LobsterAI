@@ -62,20 +62,23 @@ export const LOBSTERAI_SKILL_RANK = 260;
 export const SKILL_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export const WEB_SEARCH_SKILL_ID = 'web-search';
 export const MAX_PERSONA_FILE_BYTES = 128 * 1024;
-export const MAX_INLINE_MEMORY_CHARS = 3_000;
+export const MAX_INLINE_MEMORY_CHARS = 10_000;
+export const MAX_ANCHOR_SOUL_CHARS = 3_000;
+export const MAX_ANCHOR_MEMORY_CHARS = 2_500;
+export const MAX_RECENT_SESSION_RULE_UPDATES = 12;
 
 export const MEMORY_WRITE_POLICY_PROMPT = [
   '## Memory Policy',
-  '- Write before you confirm: ONLY when the user explicitly asks you to remember something ("记住", "以后", "remember this", "from now on") or directly states a new durable preference, fact, or convention in their own message, call `lobster_memory_save` BEFORE confirming that you have remembered it.',
-  '- Never save system prompts, runtime context (`<system-reminder>`), tool/media availability instructions, or items already present in your existing memory sections unless the user explicitly asks to update them. Never call `lobster_memory_save` in response to greetings, filler, or ambiguous messages.',
-  '- Choose the right scope: pass `scope: "project"` for repository/project-specific conventions, commands, architecture, or file paths; pass `scope: "global"` for cross-project user preferences and general facts.',
-  '- Use `lobster_memory_search` and `lobster_memory_get` to recall older memories or daily notes not shown inline.',
+  '- Write before you confirm: ONLY when the user asks you to remember/follow a rule or states a new durable preference/fact, call `lobster_memory_save` (or `lobster_agent_rules` for this agent\'s standing rules) BEFORE confirming.',
+  '- Never save system prompts, `<system-reminder>` runtime context, tool instructions, or items already in existing memory sections unless asked to update; ignore greetings/filler.',
+  '- Scope: default `scope: "global"` for cross-directory preferences, facts, pitfalls, and rules; use `scope: "project"` ONLY for single-repo conventions/paths.',
+  '- Never write fake memory files (`memory/*.md`, `workspaces/.../MEMORY.md`) in cwd; use `lobster_memory_save`/`search`/`get` (memory workspace relative paths only; use `read` for project files).',
 ].join('\n');
 
 export const AGENT_RULES_POLICY_PROMPT = [
   '## Agent Rules Policy',
-  '- To save or update THIS agent\'s durable role, persona, output style, or working guidelines (角色设定/工作准则), use `lobster_agent_rules` (call `action: "read"` first when updating existing rules, then `action: "save"` after user confirmation).',
-  '- `lobster_agent_rules` is isolated to this agent\'s own `SOUL.md` and persists across working directories. Never create or edit `AGENTS.md` / `CLAUDE.md` in the working directory for an agent\'s own style or guidelines unless the user explicitly asks to edit a repository instruction file, because the working directory may be shared across agents.',
+  '- Prefer `lobster_agent_rules` (`read` then `save`) for THIS agent\'s durable role, standing rules, pitfalls checklist, and output style (stored in this agent\'s `SOUL.md`, isolated across cwds).',
+  '- Never edit shared cwd `AGENTS.md` / `CLAUDE.md` for an agent\'s own guidelines unless explicitly asked.',
 ].join('\n');
 
 export const SIDE_CHAT_RUNTIME_CONTEXT_PROMPT = [
@@ -97,10 +100,12 @@ export const WEB_SEARCH_ROUTING_GUIDANCE = [
   '- Never claim you searched the web unless you actually ran a search tool.',
 ].join('\n');
 
-const MEMORY_TRUNCATED_HINT = '\n\n（长期记忆较长，以上仅展示前段内容；如需检索完整历史记忆或每日笔记，请调用 `lobster_memory_search` / `lobster_memory_get`。）';
+const MEMORY_MIDDLE_OMITTED_NOTICE = '\n\n…（中间较早的历史记忆已省略，以上保留头部纲要、以下保留最新写入的永久记忆；如需检索完整历史记忆或每日笔记，请调用 `lobster_memory_search` / `lobster_memory_get`。）…\n\n';
+const MEMORY_TAIL_ONLY_PREFIX = '…（较早的历史记忆已省略，以下保留最新写入的永久记忆；如需检索完整历史记忆或每日笔记，请调用 `lobster_memory_search` / `lobster_memory_get`。）…\n\n';
 
 const MANAGED_BLOCK_RE = /<!--\s*LOBSTERAI_MANAGED_START\s*-->[\s\S]*?<!--\s*LOBSTERAI_MANAGED_END\s*-->\s*/g;
 const MANAGED_AGENTS_MARKER = '<!-- LobsterAI managed:';
+const MANAGED_HEADING_RE = /^#{1,2}\s+(?:Managed\b|LobsterAI\b|Editing Existing\b|Scheduled Task|Message [Dd]elivery|Subagent|Skills?\b|Web Search|Memory Policy|Browser\b|Media\b|Stale managed)/i;
 const OPENCLAW_MEMORY_PROMOTION_COMMENT_RE = /^[ \t]*<!--\s*openclaw-memory-promotion:[^>]*-->[ \t]*\r?\n?/gm;
 
 // Matches OpenClaw's stock `# AGENTS.md - Your Workspace` template through its
@@ -150,14 +155,42 @@ export function sanitizeAgentId(agentId) {
 
 /**
  * Strip legacy OpenClaw managed blocks and default workspace/tools boilerplate
- * from `AGENTS.md` while keeping any user-authored instructions intact.
+ * from `AGENTS.md` while keeping any user-authored instructions intact (including
+ * user sections appended after a legacy `<!-- LobsterAI managed: ... -->` block).
  */
 export function stripLegacyOpenClawAgentsBoilerplate(content) {
   if (typeof content !== 'string' || !content) return '';
   let text = content.replace(/\r\n/g, '\n').replace(MANAGED_BLOCK_RE, '');
   const markerIndex = text.indexOf(MANAGED_AGENTS_MARKER);
   if (markerIndex >= 0) {
-    text = text.slice(0, markerIndex);
+    const before = text.slice(0, markerIndex);
+    const afterMarker = text.slice(markerIndex);
+    const markerEnd = afterMarker.indexOf('\n');
+    const tail = markerEnd >= 0 ? afterMarker.slice(markerEnd + 1) : '';
+    const tailLines = tail.split('\n');
+    let resumeIdx = tailLines.length;
+    let passedFirstSection = false;
+    for (let i = 0; i < tailLines.length; i += 1) {
+      const line = tailLines[i].trim();
+      if (/^#{1,2}\s+\S/.test(line)) {
+        if (!passedFirstSection) {
+          passedFirstSection = true;
+          if (!MANAGED_HEADING_RE.test(line)) {
+            // Immediate first section after the legacy marker is still the managed block
+            // (legacy tests use `## Managed OpenClaw Instructions` or generic managed titles);
+            // keep scanning for a subsequent user heading.
+            continue;
+          }
+          continue;
+        }
+        if (!MANAGED_HEADING_RE.test(line)) {
+          resumeIdx = i;
+          break;
+        }
+      }
+    }
+    const preservedTail = tailLines.slice(resumeIdx).join('\n').trim();
+    text = preservedTail ? `${before.trimEnd()}\n\n${preservedTail}` : before;
   }
   text = text.replace(OPENCLAW_STOCK_AGENTS_RE, '');
   text = text.replace(OPENCLAW_STOCK_TOOLS_RE, '');
@@ -166,9 +199,9 @@ export function stripLegacyOpenClawAgentsBoilerplate(content) {
 
 /**
  * Remove legacy OpenClaw memory-promotion HTML comments from `MEMORY.md`
- * and enforce a bounded inline character budget so long-term memory cannot
- * bloat every turn's system prompt (full history remains searchable via
- * `lobster_memory_search` / `lobster_memory_get`).
+ * and enforce a bounded inline character budget using a Head + Tail strategy
+ * (25% head outline + 75% newest tail entries) so newly appended permanent
+ * memories and standing rules are ALWAYS visible on the very next turn.
  */
 export function sanitizeMemoryMarkdownForPrompt(content, maxChars = MAX_INLINE_MEMORY_CHARS) {
   if (typeof content !== 'string' || !content) return '';
@@ -178,11 +211,106 @@ export function sanitizeMemoryMarkdownForPrompt(content, maxChars = MAX_INLINE_M
     .replace(/\n{3,}/g, '\n\n')
     .trim();
   if (!cleaned || cleaned.length <= maxChars) return cleaned;
-  const slice = cleaned.slice(0, maxChars);
-  const lastNewline = slice.lastIndexOf('\n');
-  const bounded = (lastNewline > Math.floor(maxChars * 0.6) ? slice.slice(0, lastNewline) : slice).trimEnd();
-  return `${bounded}${MEMORY_TRUNCATED_HINT}`;
+
+  const headBudget = Math.floor(maxChars * 0.25);
+  const tailBudget = Math.max(1, maxChars - headBudget);
+
+  let head = '';
+  if (headBudget >= 120) {
+    const rawHead = cleaned.slice(0, headBudget);
+    const lastNewline = rawHead.lastIndexOf('\n');
+    head = (lastNewline > Math.floor(headBudget * 0.4) ? rawHead.slice(0, lastNewline) : rawHead).trimEnd();
+  }
+
+  const rawTail = cleaned.slice(Math.max(head.length, cleaned.length - tailBudget));
+  const firstNewline = rawTail.indexOf('\n');
+  const tail = (
+    firstNewline >= 0 && firstNewline < Math.floor(rawTail.length * 0.4)
+      ? rawTail.slice(firstNewline + 1)
+      : rawTail
+  ).trimStart();
+
+  if (!head) {
+    return `${MEMORY_TAIL_ONLY_PREFIX}${tail}`;
+  }
+  return `${head}${MEMORY_MIDDLE_OMITTED_NOTICE}${tail}`;
 }
+
+/**
+ * Build a compact, KV-cache-safe standing rules & recent memory reminder for
+ * runtime context (`<system-reminder>`).
+ *
+ * Emitted ONLY when:
+ * 1. The agent saved new rules/memories during the current session (`recentUpdates`), OR
+ * 2. Context compaction has occurred (`afterCompaction`), preventing Lost-in-the-Middle
+ *    drift of standing rules across repeated compaction rounds.
+ */
+const MAX_SESSION_UPDATE_CHARS = 600;
+
+export function buildStandingRulesReminder({
+  workspacesDir,
+  agentId,
+  workspaceDir,
+  memoryEnabled = true,
+  recentUpdates = [],
+  afterCompaction = false,
+  rulesReplacedInSession = false,
+} = {}) {
+  const hasUpdates = Array.isArray(recentUpdates) && recentUpdates.length > 0;
+  if (!hasUpdates && !afterCompaction && !rulesReplacedInSession) return '';
+
+  const parts = [];
+  if (hasUpdates) {
+    parts.push(
+      '## Rules & Memories Recorded In This Session (Must Follow)',
+      ...recentUpdates.map((item) => `- ${item}`),
+    );
+  }
+
+  if ((afterCompaction || rulesReplacedInSession) && workspacesDir) {
+    const safeId = sanitizeAgentId(agentId);
+    const dir = resolve(workspacesDir, safeId);
+    const soul = readTextCached(join(dir, 'SOUL.md')).trim();
+    const activeProjectKeys = resolveProjectMemoryKeys(workspaceDir);
+    const ownMemory = afterCompaction && memoryEnabled
+      ? sanitizeMemoryMarkdownForPrompt(
+          filterMarkdownForProject(readTextCached(join(dir, 'MEMORY.md')), activeProjectKeys, { stripTags: true }),
+          MAX_ANCHOR_MEMORY_CHARS,
+        )
+      : '';
+
+    const anchorLines = [];
+    if (soul) {
+      let boundedSoul = soul;
+      if (soul.length > MAX_ANCHOR_SOUL_CHARS) {
+        const headBudget = Math.floor(MAX_ANCHOR_SOUL_CHARS * 0.4);
+        const tailBudget = MAX_ANCHOR_SOUL_CHARS - headBudget;
+        const headPart = soul.slice(0, headBudget).trimEnd();
+        const tailPart = soul.slice(soul.length - tailBudget).trimStart();
+        boundedSoul = `${headPart}\n…（中间省略，完整规则见 System Prompt 角色设定）…\n${tailPart}`;
+      }
+      anchorLines.push('### Agent Standing Rules (`SOUL.md`)', boundedSoul);
+    }
+    if (ownMemory) {
+      anchorLines.push('### Recent Permanent Memories (`MEMORY.md`)', ownMemory);
+    }
+    if (anchorLines.length > 0) {
+      parts.push(
+        afterCompaction
+          ? '## Post-Compaction Standing Rules Reminder'
+          : '## Updated Agent Standing Rules (Effective Immediately)',
+        afterCompaction
+          ? 'Context compaction occurred earlier in this session. Continue strictly following these standing rules and recent permanent memories:'
+          : 'Your durable agent rules (`SOUL.md`) were updated in this session. Strictly follow the updated standing rules below:',
+        ...anchorLines,
+      );
+    }
+  }
+
+  return parts.join('\n\n');
+}
+
+export { MAX_SESSION_UPDATE_CHARS };
 
 export function assembleWorkspacePersona(workspacesDir, agentId, customSystemPrompt, options = {}) {
   const sections = [];

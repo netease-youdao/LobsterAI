@@ -117,11 +117,11 @@ const BUILTIN_HOST_TOOL_SPECS = [
   },
   {
     name: 'lobster_memory_get',
-    description: '按路径与行号读取记忆文件（如 MEMORY.md、memory/YYYY-MM-DD.md、global/MEMORY.md）。',
+    description: '按相对路径读取当前智能体记忆工作区文件（如 MEMORY.md、memory/YYYY-MM-DD.md；读项目文件用 `read`）。',
     inputSchema: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: '工作区相对路径。' },
+        path: { type: 'string', description: '记忆工作区相对路径（勿传项目绝对路径）。' },
         startLine: { type: 'integer', description: '起始行号（从 1 开始）。' },
         endLine: { type: 'integer', description: '结束行号（含）。' },
       },
@@ -131,11 +131,11 @@ const BUILTIN_HOST_TOOL_SPECS = [
   },
   {
     name: 'lobster_memory_save',
-    description: '保存长期记忆到 MEMORY.md 或追加到 memory/YYYY-MM-DD.md。仅在用户明确表达新的持久偏好/事实/约定时调用；禁止保存系统指令、<system-reminder> 或已有条目。',
+    description: '保存长期记忆到 MEMORY.md 或每日笔记（memory/YYYY-MM-DD.md）。跨目录规矩/偏好默认 scope="global"，单仓库约定用 scope="project"。',
     inputSchema: {
       type: 'object',
       properties: {
-        content: { type: 'string', description: '简洁事实内容。' },
+        content: { type: 'string', description: '简洁明确的规矩或事实。' },
         target: {
           type: 'string',
           enum: ['memory', 'daily'],
@@ -144,7 +144,7 @@ const BUILTIN_HOST_TOOL_SPECS = [
         scope: {
           type: 'string',
           enum: ['global', 'project'],
-          description: 'project 仅限当前项目，global 跨项目（默认）。',
+          description: 'global 跨目录生效（默认）；project 仅当前仓库生效。',
         },
         date: { type: 'string', description: 'daily 日期（YYYY-MM-DD）。' },
       },

@@ -14,6 +14,15 @@ type PersonaHelpers = {
   AGENT_RULES_POLICY_PROMPT: string;
   stripLegacyOpenClawAgentsBoilerplate: (content: string) => string;
   sanitizeMemoryMarkdownForPrompt: (content: string, maxChars?: number) => string;
+  buildStandingRulesReminder: (options?: {
+    workspacesDir?: string;
+    agentId?: string;
+    workspaceDir?: string;
+    memoryEnabled?: boolean;
+    recentUpdates?: string[];
+    afterCompaction?: boolean;
+    rulesReplacedInSession?: boolean;
+  }) => string;
   parseSkillFrontmatter: (markdown: string) => { meta: Record<string, string>; body: string };
   filterMarkdownForProject: (
     markdown: string,
@@ -127,6 +136,24 @@ describe('persona-helpers', () => {
     expect(stripLegacyOpenClawAgentsBoilerplate('# AGENTS.md — 业务规则\n- 保持中文')).toBe(
       '# AGENTS.md — 业务规则\n- 保持中文',
     );
+    // User sections appended AFTER a legacy `<!-- LobsterAI managed: ... -->` block must be preserved.
+    const mixedManagedAndUser = [
+      '# 团队规范',
+      '- 先校验再提交',
+      '',
+      '<!-- LobsterAI managed: do not edit below this line -->',
+      '## Managed OpenClaw Instructions',
+      'Legacy internal policy text',
+      '',
+      '## 本机实测踩坑清单',
+      '- git 仅 add 指定文件，禁止 add -A',
+    ].join('\n');
+    const strippedMixed = stripLegacyOpenClawAgentsBoilerplate(mixedManagedAndUser);
+    expect(strippedMixed).toContain('# 团队规范');
+    expect(strippedMixed).toContain('## 本机实测踩坑清单');
+    expect(strippedMixed).toContain('禁止 add -A');
+    expect(strippedMixed).not.toContain('Legacy internal policy text');
+
     expect(
       sanitizeMemoryMarkdownForPrompt('<!-- openclaw-memory-promotion:foo -->\n- 事实A'),
     ).toBe('- 事实A');
@@ -143,15 +170,15 @@ describe('persona-helpers', () => {
     expect(assembled).toContain('# 回复风格\n- 简洁直接');
   });
 
-  test('enforces inline MEMORY.md character budget and appends retrieval hint when truncated', async () => {
+  test('enforces inline MEMORY.md Head+Tail budget so newly appended tail memories stay visible', async () => {
     const { MAX_INLINE_MEMORY_CHARS, sanitizeMemoryMarkdownForPrompt } = await loadHelpers();
 
-    expect(MAX_INLINE_MEMORY_CHARS).toBe(3000);
+    expect(MAX_INLINE_MEMORY_CHARS).toBe(10_000);
 
     const shortContent = '# User Memories\n- 偏好中文回复\n- 使用 macOS';
     expect(sanitizeMemoryMarkdownForPrompt(shortContent)).toBe(shortContent);
 
-    const longLines = Array.from({ length: 120 }, (_, idx) => (
+    const longLines = Array.from({ length: 400 }, (_, idx) => (
       `- 记忆条目 ${String(idx + 1).padStart(3, '0')}：这是一条用于验证内联长度上限的历史长期记忆内容。`
     ));
     const longContent = longLines.join('\n');
@@ -160,10 +187,81 @@ describe('persona-helpers', () => {
     const truncated = sanitizeMemoryMarkdownForPrompt(longContent);
     expect(truncated).toContain('lobster_memory_search');
     expect(truncated).toContain('lobster_memory_get');
-    // Body before the truncation notice should stay within budget and break on a line boundary.
-    const [bodyPart] = truncated.split('\n\n（长期记忆较长');
-    expect(bodyPart.length).toBeLessThanOrEqual(MAX_INLINE_MEMORY_CHARS);
-    expect(bodyPart.endsWith('历史长期记忆内容。')).toBe(true);
+    // Both opening outline (Head 25%) and newest appended rules (Tail 75%) must be preserved,
+    // while middle entries are omitted cleanly on line boundaries.
+    expect(truncated).toContain('记忆条目 001');
+    expect(truncated).toContain('记忆条目 400');
+    expect(truncated).toContain('记忆条目 399');
+    expect(truncated).not.toContain('记忆条目 150');
+    const [headPart, tailPart] = truncated.split(/\n\n…（中间较早的历史记忆已省略[^\n]*\n\n/);
+    expect(headPart).toBeTruthy();
+    expect(tailPart).toBeTruthy();
+    expect(headPart.length + tailPart.length).toBeLessThanOrEqual(MAX_INLINE_MEMORY_CHARS);
+    expect(headPart.endsWith('历史长期记忆内容。')).toBe(true);
+    expect(tailPart.startsWith('- 记忆条目')).toBe(true);
+    expect(tailPart.endsWith('历史长期记忆内容。')).toBe(true);
+  });
+
+  test('builds KV-cache-safe standing rules reminders for in-session rule saves and post-compaction re-anchoring', async () => {
+    const { buildStandingRulesReminder } = await loadHelpers();
+
+    const wsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-anchor-'));
+    tempDirs.push(wsRoot);
+    const agentDir = path.join(wsRoot, 'dev');
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.writeFileSync(path.join(agentDir, 'SOUL.md'), '严禁 git add -A；html 使用 CRLF。', 'utf8');
+    fs.writeFileSync(path.join(agentDir, 'MEMORY.md'), '# User Memories\n- 踩坑：rg 看行号用 -n 不用 -r\n', 'utf8');
+
+    // No in-session saves and no compaction -> emits nothing (preserves prompt cache & zero noise).
+    expect(
+      buildStandingRulesReminder({
+        workspacesDir: wsRoot,
+        agentId: 'dev',
+        recentUpdates: [],
+        afterCompaction: false,
+      }),
+    ).toBe('');
+
+    // In-session rule/memory save -> injects saved entries immediately on the next turn.
+    const inSessionOnly = buildStandingRulesReminder({
+      workspacesDir: wsRoot,
+      agentId: 'dev',
+      recentUpdates: ['[Memory] 修改文件前先校验换行符'],
+      afterCompaction: false,
+    });
+    expect(inSessionOnly).toContain('Rules & Memories Recorded In This Session');
+    expect(inSessionOnly).toContain('修改文件前先校验换行符');
+    expect(inSessionOnly).not.toContain('Post-Compaction Standing Rules Reminder');
+
+    // After compaction -> re-anchors both SOUL.md and MEMORY.md (respecting memoryEnabled).
+    const afterCompaction = buildStandingRulesReminder({
+      workspacesDir: wsRoot,
+      agentId: 'dev',
+      afterCompaction: true,
+    });
+    expect(afterCompaction).toContain('Post-Compaction Standing Rules Reminder');
+    expect(afterCompaction).toContain('严禁 git add -A');
+    expect(afterCompaction).toContain('rg 看行号用 -n 不用 -r');
+
+    const afterCompactionNoMem = buildStandingRulesReminder({
+      workspacesDir: wsRoot,
+      agentId: 'dev',
+      memoryEnabled: false,
+      afterCompaction: true,
+    });
+    expect(afterCompactionNoMem).toContain('严禁 git add -A');
+    expect(afterCompactionNoMem).not.toContain('rg 看行号用 -n 不用 -r');
+
+    // In-session `lobster_agent_rules(save, mode: replace)` immediately anchors updated SOUL.md before compaction.
+    const replacedInSession = buildStandingRulesReminder({
+      workspacesDir: wsRoot,
+      agentId: 'dev',
+      rulesReplacedInSession: true,
+      afterCompaction: false,
+    });
+    expect(replacedInSession).toContain('Updated Agent Standing Rules (Effective Immediately)');
+    expect(replacedInSession).toContain('严禁 git add -A');
+    expect(replacedInSession).not.toContain('rg 看行号用 -n 不用 -r');
   });
 
   test('shares main global preferences with non-main experts while isolating expert private and foreign project memories', async () => {
