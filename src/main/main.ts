@@ -299,9 +299,10 @@ import { WorkspaceReviewSourceStore } from './conversation/reviewSource';
 import { isScopedReview, ScopedReviewStore } from './conversation/scopedReview';
 import { bindCoworkTurnOutcomes } from './conversation/turnOutcomes';
 import { type CoworkForkContextMessage, type CoworkMessage, type CoworkSession, CoworkStore } from './coworkStore';
+import { lookupConceptTask } from './desktopCompanion/companionConceptOrder';
 import { resolveCompanionEntryModel } from './desktopCompanion/companionPortraitDefault';
 import { companionConceptPreview, findGeneratedImage } from './desktopCompanion/companionPortraitLibrary';
-import { askCompanionConceptReview, preparePortraitImage, reservePortraitConcept } from './desktopCompanion/companionPortraitReview';
+import { askCompanionConceptReview, preparePortraitImage } from './desktopCompanion/companionPortraitReview';
 import { DesktopCompanionManager } from './desktopCompanion/desktopCompanionManager';
 import { CompanionLanguageClient } from './desktopCompanion/languageToolClient';
 import { CompanionQuickAnswerService } from './desktopCompanion/quickAnswerService';
@@ -4858,6 +4859,11 @@ const getSkinRuntimeController = (): SkinRuntimeController => {
       ),
       resolveConcept: (id, source) => findGeneratedImage(persistedGeneratedImageAssetsByUrl, id, source),
       reviewConcept: (key, source) => askCompanionConceptReview(key, companionConceptPreview(source), getMcpRuntime().askUserInternal.bind(getMcpRuntime())),
+      lookupConceptTask: (id, state) => {
+        const account = resolveCurrentMediaAccountScope();
+        return lookupConceptTask(id, state, getMediaTaskStore(), account ? { ...account, serverBaseUrl: getServerApiBaseUrl() } : undefined,
+          (session, call, task) => getCoworkStore().findMediaTaskMessages(session, call, task));
+      },
       repairCompanionPortrait: (id, args, isCurrent) => getCompanionPortraits().repair(id, args, isCurrent),
       saveCompanionPortrait: (id, args, isCurrent, files) => getCompanionPortraits().save(id, args, isCurrent, files),
       onChanged: notifySkinChanged,
@@ -7539,6 +7545,7 @@ if (!gotTheLock) {
         );
         let status = task.status as string;
         const statusTracker = getOwnedDurableMediaTask(taskId) ?? pendingMediaTasks.get(taskId);
+        skinRuntime.observeConceptTask(statusTracker?.sessionId ?? sessionId, statusTracker?.designAsset, task);
         const statusImageEdit = statusTracker?.imageEdit;
         const resultUrls = (task.resultUrls as string[]) || [];
         mediaUsage.observe(taskId, status, resultUrls.length);
@@ -7776,6 +7783,7 @@ if (!gotTheLock) {
       params = applyMediaDefaultParameters(params, automaticDefault, mediaType);
       const portrait = mediaType === MediaType.Image && !nativeRun ? skinRuntime.companionState(sessionId) : undefined;
       const designAsset = mediaType === MediaType.Image && !nativeRun ? await skinRuntime.imageOrder(sessionId, args.companionAsset, request.context.toolCallId) : undefined;
+      const retryOf = skinRuntime.conceptRetryRevision(sessionId, designAsset);
       const refs = !nativeRun && sessionId ? mediaReferencesBySession.get(sessionId) : undefined;
       const imageEditId = mediaType === MediaType.Image && !imageOperation ? refs?.find(ref => ref.imageEdit)?.imageEdit?.id : undefined;
       const imageEdit = imageEditId && sessionId ? imageEditing.resolve(sessionId, imageEditId) : undefined;
@@ -7947,16 +7955,17 @@ if (!gotTheLock) {
       const imageTurnApproved = mediaType === MediaType.Image && defaultImageBudget.isTurnApproved(
         selection?.imageDefault, selectedModel, mediaConfirmationQuote(imageConfirmationQuestions(modelCapability, t)));
       if (mediaType === MediaType.Image
-        && defaultImageBudget.needsConfirmation(selection?.imageDefault, request.context.toolCallId)
-        && (!imageTurnApproved || defaultImageBudget.wasDeclined(selection?.imageDefault))) {
+        && (retryOf || (defaultImageBudget.needsConfirmation(selection?.imageDefault, request.context.toolCallId)
+          && (!imageTurnApproved || defaultImageBudget.wasDeclined(selection?.imageDefault))))) {
         const declined = { behavior: ConfirmationBehavior.Deny, reason: MediaConfirmationReason.UserCancelled };
         if (defaultImageBudget.wasDeclined(selection?.imageDefault)) return imageConfirmationFailure(declined, t);
-        const question = t('mediaExtraImageConfirmDescription');
-        const response = await getMcpRuntime().askUserInternal(imageConfirmationQuestions(modelCapability, t), undefined, {
+        const questions = imageConfirmationQuestions(modelCapability, t, Boolean(retryOf));
+        const question = questions[0].question;
+        const response = await getMcpRuntime().askUserInternal(questions, undefined, {
           sessionKey: request.context.sessionKey,
           recoverableMedia: {
             kind: MediaConfirmationKind.Image,
-            turnGroup: defaultImageBudget.turnGroup(selection?.imageDefault, selectedModel),
+            turnGroup: retryOf ? undefined : defaultImageBudget.turnGroup(selection?.imageDefault, selectedModel),
             isCurrent: () => isRequestAccountCurrent() && serverBaseUrl === getServerApiBaseUrl(),
             signal: request.signal,
             onEvent: event => mediaUsage.confirmationEvent(request.context.toolCallId, event, selectedModel),
@@ -7965,7 +7974,7 @@ if (!gotTheLock) {
               const body = await response.json() as typeof modelBody;
               const model = body.code === 0 && body.data?.find(item => canonicalizeMediaModelId(item.modelId) === selectedModel);
               if (!response.ok || !model || !isRequestAccountCurrent()) throw new Error('Image confirmation refresh failed');
-              return imageConfirmationQuestions(model, t);
+              return imageConfirmationQuestions(model, t, Boolean(retryOf));
             },
           },
         });
@@ -7975,7 +7984,7 @@ if (!gotTheLock) {
           || !isMediaGenerationConfirmed(response, question, t('mediaVideoConfirmAccept'))) {
           return imageConfirmationFailure(defaultImageBudget.wasDeclined(selection?.imageDefault) ? declined : response, t);
         }
-        if (response.grant === MediaConfirmationGrant.Turn && response.quote
+        if (!retryOf && response.grant === MediaConfirmationGrant.Turn && response.quote
           && !defaultImageBudget.isTurnApproved(selection?.imageDefault, selectedModel, response.quote)) {
           defaultImageBudget.approveTurn(selection?.imageDefault, selectedModel, response.quote);
           console.log(`[MediaGeneration] user approved the remaining images of this turn for model ${selectedModel}`);
@@ -8038,9 +8047,9 @@ if (!gotTheLock) {
       if (mediaType === 'video' && request.signal?.aborted) {
         return videoConfirmationFailure({ behavior: ConfirmationBehavior.Deny, reason: MediaConfirmationReason.Interrupted }, t);
       }
-      if (portrait) reservePortraitConcept(portrait, args.companionAsset, turnUserMessageId ?? request.context.sessionKey, request.context.toolCallId);
-      skinRuntime.confirmImageOrder(sessionId, designAsset);
       const requestBody = JSON.stringify({ ...generateReq, ...(useDurableTasks ? { mediaType } : {}) });
+      skinRuntime.confirmImageOrder(sessionId, designAsset, turnUserMessageId ?? request.context.sessionKey,
+        { ownerAccountKey: requestAccountScope.ownerAccountKey, serverBaseUrl }, retryOf);
       const intent = useDurableTasks && sessionId ? getMediaTaskStore().beginIntent({
         callKey: `${sessionId}:${request.context.toolCallId}`,
         ownerAccountKey: requestAccountScope.ownerAccountKey,
@@ -8066,6 +8075,8 @@ if (!gotTheLock) {
       const body = await resp.json() as { code: number; data?: Record<string, unknown>; message?: string };
       if (intent && body.code !== 0 && resp.status < 500) getMediaTaskStore().saveIntent({ ...intent, rejected: true });
       if (intent && body.code === 0 && body.data?.taskId != null) getMediaTaskStore().saveIntent({ ...intent, taskId: String(body.data.taskId) });
+      if (body.code === 0 || resp.status < 500) skinRuntime.observeConceptTask(sessionId, designAsset,
+        body.code === 0 ? body.data ?? {} : { status: MediaTaskStatus.Failed, errorMessage: body.message });
       if (!isRequestAccountCurrent()) return staleAccountResult();
       if (handleEnterpriseAccountContextMismatch(body.code, requestAccountScope)) {
         return {
@@ -8427,6 +8438,7 @@ if (!gotTheLock) {
         if (handleEnterpriseAccountContextMismatch(body.code, trackerAccountScope)) continue;
         if (body.code !== 0) continue;
         const task = body.data!;
+        getSkinRuntimeController().observeConceptTask(tracker.sessionId, tracker.designAsset, task);
         if (tracker.protocolVersion === MediaProtocol.Durable && tracker.toolCallId) {
           // The server task carries results as inline data URLs; never store or send them as-is.
           const details = compactMediaDetails({ ...task, clientStartedAt: tracker.startedAt, ...(task.status === MediaTaskStatus.Succeeded ? { deliveryStatus: MediaDeliveryStatus.Pending } : {}), isMediaStatusPolling: true, taskId, mediaType: tracker.mediaType, pollCount: tracker.pollCount });

@@ -64,6 +64,12 @@ export class DesignRecords {
     })();
   }
 
+  latest(origin: DesignAssetOrigin): { taskId: string; sourcePath: string } | undefined {
+    return this.db.prepare(`SELECT task_id AS taskId, file_path AS sourcePath FROM design_image_outputs
+      WHERE design_id=? AND workflow=? AND revision=? AND role=? ORDER BY rowid DESC LIMIT 1`
+    ).get(origin.designId, origin.workflow, origin.revision, origin.role) as { taskId: string; sourcePath: string } | undefined;
+  }
+
   require(origin: DesignAssetOrigin, source: unknown): string {
     const matches = this.db.prepare(`SELECT file_key, file_path FROM design_image_outputs
       WHERE design_id=? AND workflow=? AND revision=? AND role=? ORDER BY rowid DESC`

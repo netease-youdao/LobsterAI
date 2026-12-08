@@ -1,12 +1,13 @@
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 import { PortraitAsset } from '../../shared/desktopCompanion/portraitAnimation';
 import { withPortraitImageDefault } from '../../shared/desktopCompanion/portraitModel';
 import { MediaPreferenceMode, MediaSelectionMode, MediaSelectionSource } from '../../shared/media/defaultPolicy';
 import { SkinWorkflowKind } from '../../shared/skin/constants';
+import { t } from '../i18n';
 import type { SkinWorkflowSessionState } from '../skins/skinWorkflowRegistry';
 import { preferredCompanionImageModel } from './companionPortraitKit';
-import { preparePortraitImage, reservePortraitConcept } from './companionPortraitReview';
+import { askCompanionConceptReview, ConceptDecision, preparePortraitImage } from './companionPortraitReview';
 
 const native = { parameterSpec: { background: { values: ['auto', 'transparent'] }, output_format: { values: ['png'] } } };
 const state = (): SkinWorkflowSessionState => ({ workflowKind: SkinWorkflowKind.CompanionPortrait, designId: 'design' });
@@ -18,15 +19,26 @@ describe('companion designer', () => {
     const options = { background: 'white' };
     expect(preparePortraitImage(workflow, PortraitAsset.Concept, native, options)).toMatch(/genuinely transparent/);
     expect(options).toMatchObject({ background: 'transparent', output_format: 'png', n: 1 });
-    reservePortraitConcept(workflow, PortraitAsset.Concept, 'first', 'a');
-    expect(() => reservePortraitConcept(workflow, PortraitAsset.Concept, 'first', 'a')).not.toThrow();
-    expect(() => reservePortraitConcept(workflow, PortraitAsset.Concept, 'first', 'b')).toThrow();
-    expect(() => reservePortraitConcept(workflow, PortraitAsset.Concept, 'revision', 'b')).not.toThrow();
     workflow.approvedConcept = '/generated/new-concept.png';
     const intro = { images: ['wrong.png'], background: 'transparent', output_format: 'png' };
     expect(preparePortraitImage(workflow, PortraitAsset.Intro, { parameterSpec: {} }, intro)).toMatch(/solid magenta/);
     expect(intro).toEqual({ images: [workflow.approvedConcept], n: 1, count: 1 });
     expect(() => preparePortraitImage(workflow, PortraitAsset.Concept, native, {})).toThrow();
+  });
+
+  test('accepts feedback in the preview card and distinguishes dismissal from an explicit stop', async () => {
+    const question = t('desktopCompanionConceptQuestion');
+    for (const [answer, expected] of [
+      ['  Q版一些  ', { decision: ConceptDecision.Revise, feedback: 'Q版一些' }],
+      [t('desktopCompanionConceptRevise'), { decision: ConceptDecision.Revise }],
+      [t('desktopCompanionConceptApprove'), { decision: ConceptDecision.Approve }],
+      [t('desktopCompanionConceptStop'), { decision: ConceptDecision.Stop }],
+      ['', { decision: ConceptDecision.Deferred }],
+    ] as const) {
+      const ask = vi.fn().mockResolvedValue({ behavior: 'allow', answers: { [question]: answer } });
+      expect(await askCompanionConceptReview('chat', 'preview', ask)).toEqual(expected);
+      expect(ask).toHaveBeenCalledWith([expect.objectContaining({ previewImage: 'preview', isOther: true })], expect.any(Number), { sessionKey: 'chat', localOnly: true });
+    }
   });
 
   test('applies only a valid catalog recommendation to inherited model preferences', () => {

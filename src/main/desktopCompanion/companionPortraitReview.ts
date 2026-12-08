@@ -5,21 +5,24 @@ import { t } from '../i18n';
 import type { McpRuntime } from '../mcp/mcpRuntime';
 import type { SkinWorkflowSessionState } from '../skins/skinWorkflowRegistry';
 
-export const ConceptDecision = { Approve: 'approve', Revise: 'revise', Stop: 'stop' } as const;
+export const ConceptDecision = { Approve: 'approve', Revise: 'revise', Stop: 'stop', Deferred: 'deferred' } as const;
 export type ConceptDecision = typeof ConceptDecision[keyof typeof ConceptDecision];
+export interface ConceptReview { decision: ConceptDecision; feedback?: string }
 
-export async function askCompanionConceptReview(sessionKey: string, preview: string, ask: McpRuntime['askUserInternal']): Promise<ConceptDecision> {
+export async function askCompanionConceptReview(sessionKey: string, preview: string, ask: McpRuntime['askUserInternal']): Promise<ConceptReview> {
   const question = t('desktopCompanionConceptQuestion');
   const approve = t('desktopCompanionConceptApprove');
   const revise = t('desktopCompanionConceptRevise');
   const response = await ask([{
-    question, subtitle: t('desktopCompanionConceptDetail'), previewImage: preview, isOther: false, allowSkip: false,
+    question, subtitle: t('desktopCompanionConceptDetail'), previewImage: preview, isOther: true, allowSkip: false,
     options: [{ label: approve }, { label: revise }, { label: t('desktopCompanionConceptStop') }],
   }], 10 * 60_000, { sessionKey, localOnly: true });
   const answer = response?.behavior === ConfirmationBehavior.Allow ? response.answers?.[question] : undefined;
-  if (answer === approve) return ConceptDecision.Approve;
-  if (answer === revise) return ConceptDecision.Revise;
-  return ConceptDecision.Stop;
+  if (answer === approve) return { decision: ConceptDecision.Approve };
+  if (answer === revise) return { decision: ConceptDecision.Revise };
+  if (answer === t('desktopCompanionConceptStop')) return { decision: ConceptDecision.Stop };
+  if (typeof answer === 'string' && answer.trim()) return { decision: ConceptDecision.Revise, feedback: answer.trim() };
+  return { decision: ConceptDecision.Deferred };
 }
 
 export function preparePortraitImage(state: SkinWorkflowSessionState, asset: unknown, model: Parameters<typeof supportsPortraitAlpha>[0], params: Record<string, unknown>, repair = false): string | undefined {
@@ -44,16 +47,4 @@ export function preparePortraitImage(state: SkinWorkflowSessionState, asset: unk
   return nativeAlpha
     ? 'Isolate the character on a genuinely transparent PNG canvas with clean alpha, including between the limbs. Do not paint a colored background, a checkerboard, shadows or lettering.'
     : 'Use one perfectly flat solid magenta background in every cell and gutter, or pure green if the character contains magenta. No gradients, shadows, lettering or texture on the background.';
-}
-
-export function reservePortraitConcept(state: SkinWorkflowSessionState, asset: unknown, turnId: string, callId: string): void {
-  if (asset !== PortraitAsset.Concept) {
-    if (!state.approvedConcept) throw new Error('A reviewed concept is required.');
-    return;
-  }
-  const existing = state.conceptOrder;
-  if (state.reviewing || state.approvedConcept || (existing?.turnId === turnId && existing.callId !== callId)) {
-    throw new Error('One concept at a time. Poll the existing task, show its image and request a design review.');
-  }
-  state.conceptOrder = { turnId, callId };
 }

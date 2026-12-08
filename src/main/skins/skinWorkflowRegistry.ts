@@ -9,6 +9,7 @@ import {
   DesignWorkflow, SkinWorkflowKind,
 } from '../../shared/skin/constants';
 import { SkinPackKitId } from '../../shared/skin/kit';
+import type { ConceptOrder } from '../desktopCompanion/companionConceptOrder';
 import {
   MediaSelectionMode,
   type MediaSelectionState,
@@ -21,7 +22,7 @@ export interface SkinWorkflowSessionState {
   draftSkinId?: string;
   preferredModel?: PortraitImageModel;
   approvedConcept?: string;
-  conceptOrder?: { turnId: string; callId: string };
+  conceptOrder?: ConceptOrder;
   reviewing?: boolean;
 }
 
@@ -204,6 +205,8 @@ export class SkinWorkflowRegistry {
   }
 
   handleRuntimeError(sessionId: string): void {
+    // A failed agent turn can resume a paid concept order or its review in the next turn.
+    if (this.resolve(sessionId)?.state.conceptOrder) return;
     this.handleSessionDeleted(sessionId);
   }
 

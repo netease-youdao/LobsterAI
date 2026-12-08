@@ -3,8 +3,10 @@ import type Database from 'better-sqlite3';
 import { PortraitAsset } from '../../shared/desktopCompanion/portraitAnimation';
 import { CompanionPortrait } from '../../shared/desktopCompanion/portraits';
 import type { InstalledKitRecord } from '../../shared/kit/constants';
+import { TERMINAL_MEDIA_TASK_STATUSES } from '../../shared/media/constants';
 import { SKIN_ASSET_SLOTS, SkinToolName, SkinWorkflowKind } from '../../shared/skin/constants';
 import { SkinPackKitId } from '../../shared/skin/kit';
+import { type ConceptScope, ConceptStage, conceptStatus, reserveConcept } from '../desktopCompanion/companionConceptOrder';
 import { MediaGenerationAction, MediaGenerationTool, type MediaSelectionState } from '../mediaGenerationPolicy';
 import type { MediaAttachmentRefMain } from '../mediaGenerationReferences';
 import { type DesignAssetOrigin, DesignRecords, portraitOrigin } from './designRecords';
@@ -29,6 +31,7 @@ export interface SkinRuntimeControllerOptions {
   repairCompanionPortrait?: SkinMediaBridgeOptions['repairCompanionPortrait'];
   resolveConcept?: SkinMediaBridgeOptions['resolveConcept'];
   reviewConcept?: SkinMediaBridgeOptions['reviewConcept'];
+  lookupConceptTask?: SkinMediaBridgeOptions['lookupConceptTask'];
   onChanged?: () => void;
 }
 
@@ -38,7 +41,7 @@ export class SkinRuntimeController {
   private readonly workflowRegistry: SkinWorkflowRegistry;
   private readonly mediaBridge: SkinMediaBridge;
 
-  constructor(options: SkinRuntimeControllerOptions) {
+  constructor(private readonly options: SkinRuntimeControllerOptions) {
     this.store = new SkinStore({ rootDir: options.rootDir });
     this.records = new DesignRecords(options.db);
     this.workflowRegistry = new SkinWorkflowRegistry({
@@ -57,6 +60,7 @@ export class SkinRuntimeController {
       repairCompanionPortrait: options.repairCompanionPortrait,
       resolveConcept: options.resolveConcept,
       reviewConcept: options.reviewConcept,
+      lookupConceptTask: options.lookupConceptTask,
       onChanged: options.onChanged,
     });
   }
@@ -87,11 +91,41 @@ export class SkinRuntimeController {
     return undefined;
   }
 
-  confirmImageOrder(sessionId: string | null, origin?: DesignAssetOrigin): void {
+  conceptRetryRevision(sessionId: string | null, origin?: DesignAssetOrigin): string | undefined {
+    if (origin?.role !== PortraitAsset.Concept) return undefined;
+    const design = this.workflowRegistry.resolve(sessionId);
+    if (design && conceptStatus(design.ownerSessionId, design.state, this.records, this.options.lookupConceptTask).stage === ConceptStage.Retry) {
+      return design.state.conceptOrder?.callId;
+    }
+    return undefined;
+  }
+
+  observeConceptTask(sessionId: string | null, origin: DesignAssetOrigin | undefined, task: Record<string, unknown>): void {
+    if (!sessionId || origin?.role !== PortraitAsset.Concept) return;
+    const state = this.companionState(sessionId);
+    const order = state?.conceptOrder;
+    if (!order || state?.designId !== origin.designId || order.callId !== origin.revision || order.revisionRequested || state.approvedConcept) return;
+    if (order.taskStatus && TERMINAL_MEDIA_TASK_STATUSES.has(order.taskStatus)) return;
+    const taskId = task.taskId == null ? order.taskId : String(task.taskId);
+    if (order.taskId && order.taskId !== taskId) return;
+    const status = typeof task.status === 'string' ? task.status : order.taskStatus;
+    const reason = typeof task.errorMessage === 'string' ? task.errorMessage : order.reason;
+    if (taskId === order.taskId && status === order.taskStatus && reason === order.reason) return;
+    Object.assign(order, { taskId, taskStatus: status, reason });
+    this.workflowRegistry.save(sessionId);
+  }
+
+  confirmImageOrder(sessionId: string | null, origin: DesignAssetOrigin | undefined, turnId: string, scope: ConceptScope, retryOf?: string): void {
     if (!sessionId || !origin) return;
-    const state = this.workflowRegistry.resolve(sessionId)?.state;
-    if (state?.designId !== origin.designId || (origin.workflow === SkinWorkflowKind.CompanionPortrait && state.conceptOrder?.callId !== origin.revision)) {
+    const design = this.workflowRegistry.resolve(sessionId);
+    if (!design || design.state.designId !== origin.designId) {
       throw new Error('The active design changed before this image order was submitted.');
+    }
+    if (origin.role === PortraitAsset.Concept) {
+      reserveConcept(design.state, conceptStatus(design.ownerSessionId, design.state, this.records, this.options.lookupConceptTask),
+        origin.revision, turnId, scope, retryOf);
+    } else if (origin.workflow === SkinWorkflowKind.CompanionPortrait && (!design.state.approvedConcept || design.state.conceptOrder?.callId !== origin.revision)) {
+      throw new Error('Action sheets require the currently approved concept.');
     }
     this.workflowRegistry.save(sessionId);
   }
