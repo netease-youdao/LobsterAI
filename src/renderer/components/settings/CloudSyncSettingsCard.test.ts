@@ -4,6 +4,10 @@ import {
   RemoteConnectionReason,
   RemoteConnectionStatus,
   type RemoteSettingsState,
+  type RemoteSyncFileIssue,
+  RemoteSyncFileIssueKind,
+  RemoteSyncFileIssueReason,
+  RemoteSyncFileIssueStatus,
   RemoteSyncHealthReason,
   RemoteSyncHealthStatus,
   RemoteSyncLaneStatus,
@@ -108,6 +112,7 @@ import CloudSyncSettingsCard, {
   hasCloudSyncAttention,
   resolveCloudSyncCardStatus,
   resolveFailedTaskSubtitle,
+  resolveFileIssueSubtitle,
   stabilizeTransientSyncStatus,
   SyncNoticeAction,
   SyncNoticeTone,
@@ -608,6 +613,155 @@ describe('CloudSyncSettingsCard', () => {
     expect(retryBtn).toBeDefined();
     retryBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
     expect(harness.submit).toHaveBeenCalledWith({ retryFiles: true });
+  });
+
+  test('lists unsynced file details with task links and hides retry when no file issue is retryable', () => {
+    const fileIssue = (overrides: Partial<RemoteSyncFileIssue>): RemoteSyncFileIssue => ({
+      id: 'artifact:s1:a1',
+      kind: RemoteSyncFileIssueKind.Artifact,
+      localSessionId: 's1',
+      sessionTitle: 'Quarterly report',
+      fileName: 'archive.bin',
+      status: RemoteSyncFileIssueStatus.Isolated,
+      reason: RemoteSyncFileIssueReason.TooLarge,
+      nextRetryAt: null,
+      retryable: false,
+      ...overrides,
+    });
+
+    harness.remoteSnapshot.state = connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Degraded,
+        reason: RemoteSyncHealthReason.Files,
+        pendingSessions: 0,
+        pendingFiles: 0,
+        failedFiles: 2,
+        fileIssues: [
+          fileIssue({ id: 'artifact:s1:a1', fileName: 'archive.bin', reason: RemoteSyncFileIssueReason.TooLarge }),
+          fileIssue({
+            id: 'input:s2:m1:0',
+            kind: RemoteSyncFileIssueKind.Input,
+            localSessionId: 's2',
+            sessionTitle: 'Design brief',
+            fileName: 'sample.exe',
+            status: RemoteSyncFileIssueStatus.Waiting,
+            reason: RemoteSyncFileIssueReason.TypeNotAllowed,
+          }),
+        ],
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:00.000Z',
+      },
+    });
+
+    const html = renderCard();
+    expect(html).toContain(i18nService.t('cloudSyncFilesPendingCount').replace('{count}', '2'));
+    expect(html).toContain('archive.bin');
+    expect(html).toContain('Quarterly report');
+    expect(html).toContain(i18nService.t('cloudSyncFileReasonTooLarge'));
+    expect(html).toContain('sample.exe');
+    expect(html).toContain(i18nService.t('cloudSyncFileReasonTypeNotAllowed'));
+    expect(findButton(i18nService.t('retry'))).toBeUndefined();
+
+    const taskBtn = harness.buttons.find(item => text(item.children).includes('archive.bin'));
+    expect(taskBtn).toBeDefined();
+    taskBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+    expect(harness.openOwnership).toHaveBeenCalledWith({
+      kind: OwnershipTargetKind.Task,
+      id: 's1',
+    });
+  });
+
+  test('shows retry button and feedback when file issues include retryable items, and expands long file lists', async () => {
+    const futureRetryAt = Date.now() + 90_000;
+    const makeIssue = (index: number, retryable: boolean): RemoteSyncFileIssue => ({
+      id: `artifact:s${index}:a${index}`,
+      kind: RemoteSyncFileIssueKind.Artifact,
+      localSessionId: `s${index}`,
+      sessionTitle: `Task ${index}`,
+      fileName: `file-${index}.png`,
+      status: retryable ? RemoteSyncFileIssueStatus.Retrying : RemoteSyncFileIssueStatus.Isolated,
+      reason: retryable ? RemoteSyncFileIssueReason.TransferBusy : RemoteSyncFileIssueReason.SourceChanged,
+      nextRetryAt: retryable ? futureRetryAt : null,
+      retryable,
+    });
+
+    harness.remoteSnapshot.state = connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Degraded,
+        reason: RemoteSyncHealthReason.Files,
+        pendingSessions: 0,
+        pendingFiles: 1,
+        failedFiles: 4,
+        fileIssuesTruncated: true,
+        fileIssues: [makeIssue(1, true), makeIssue(2, false), makeIssue(3, false), makeIssue(4, false)],
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:00.000Z',
+      },
+    });
+
+    const preview = renderCard();
+    expect(preview).toContain('file-1.png');
+    expect(preview).toContain('file-3.png');
+    expect(preview).not.toContain('file-4.png');
+    expect(preview).toContain(i18nService.t('cloudSyncFileIssuesTruncated'));
+
+    const retryBtn = findButton(i18nService.t('retry'));
+    expect(retryBtn).toBeDefined();
+    await retryBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+    expect(harness.submit).toHaveBeenCalledWith({ retryFiles: true });
+
+    const afterRetry = renderCard();
+    expect(afterRetry).toContain(i18nService.t('cloudSyncFileRetryScheduled'));
+
+    const showMoreBtn = findButton(i18nService.t('cloudSyncFailedShowMore').replace('{count}', '1'));
+    expect(showMoreBtn).toBeDefined();
+    showMoreBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+    const expanded = renderCard();
+    expect(expanded).toContain('file-4.png');
+    expect(expanded).toContain(i18nService.t('cloudSyncQueueHideDetails'));
+  });
+
+  test('resolveFileIssueSubtitle maps retrying, waiting, and desktop-only reasons cleanly', () => {
+    const now = 1_700_000_000_000;
+    const base: RemoteSyncFileIssue = {
+      id: 'artifact:s:a',
+      kind: RemoteSyncFileIssueKind.Artifact,
+      localSessionId: 's',
+      fileName: 'doc.pdf',
+      status: RemoteSyncFileIssueStatus.Retrying,
+      reason: RemoteSyncFileIssueReason.TransferBusy,
+      nextRetryAt: now + 60_000,
+      retryable: true,
+    };
+    expect(resolveFileIssueSubtitle(base, now)).toBe(
+      i18nService.t('cloudSyncFileStatusAutoRetryAt').replace('{time}', new Date(now + 60_000).toLocaleTimeString()),
+    );
+    expect(resolveFileIssueSubtitle({ ...base, nextRetryAt: null }, now)).toBe(
+      i18nService.t('cloudSyncFileStatusAutoRetryLater'),
+    );
+    expect(resolveFileIssueSubtitle({ ...base, reason: RemoteSyncFileIssueReason.ContextRequired }, now)).toBe(
+      i18nService.t('cloudSyncFileReasonContextRequired'),
+    );
+    expect(resolveFileIssueSubtitle({
+      ...base,
+      status: RemoteSyncFileIssueStatus.Waiting,
+      reason: RemoteSyncFileIssueReason.QuotaExceeded,
+      retryable: false,
+    }, now)).toBe(i18nService.t('cloudSyncFileReasonQuotaExceeded'));
+    expect(resolveFileIssueSubtitle({
+      ...base,
+      status: RemoteSyncFileIssueStatus.Isolated,
+      reason: RemoteSyncFileIssueReason.Missing,
+      retryable: false,
+    }, now)).toBe(i18nService.t('cloudSyncFileReasonMissing'));
+    expect(resolveFileIssueSubtitle({
+      ...base,
+      status: RemoteSyncFileIssueStatus.Isolated,
+      reason: RemoteSyncFileIssueReason.Unknown,
+      retryable: false,
+    }, now)).toBe(i18nService.t('cloudSyncFileStatusDesktopOnly'));
   });
 
   test('stabilizeTransientSyncStatus preserves active progress during same-account snapshot refresh only', () => {

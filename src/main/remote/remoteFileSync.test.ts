@@ -8,8 +8,13 @@ import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as XLSX from 'xlsx';
 
-import type { RemoteOwner } from '../../shared/remote/constants';
-import { RemoteCapability } from '../../shared/remote/constants';
+import {
+  RemoteCapability,
+  type RemoteOwner,
+  RemoteSyncFileIssueKind,
+  RemoteSyncFileIssueReason,
+  RemoteSyncFileIssueStatus,
+} from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { type RemoteFilePolicy, RemoteFileReason, remoteFileRule } from '../../shared/remote/files';
 import { RemoteFileCapability } from '../../shared/remote/files';
@@ -174,7 +179,7 @@ function fixture(sealedProducer = true, deliveries = false, fileName = 'report.m
       db.prepare("UPDATE library_local_artifacts SET updated_at=? WHERE id='local'").run(number);
     });
   };
-  return { store, db, source, cache, calls, bytes, references, uploads, tick, nextRun, health: () => sync.health(), retryAll: () => sync.retryAll(),
+  return { store, db, source, cache, calls, bytes, references, uploads, tick, nextRun, health: () => sync.health(), issueSummary: () => sync.issueSummary(), retryAll: () => sync.retryAll(),
     tickUnacknowledged: async () => { sync.tick(connection()); await sync.settled(); },
     prepareDelivery: (validEpoch = () => true) => sync.prepareRun('s', [fs.realpathSync(directory)], validEpoch),
     rotateConnection: () => { generation = String(Number(generation) + 1); },
@@ -1349,9 +1354,119 @@ describe('file sync health stability and direct retry', () => {
 
     // Direct retryAll immediately wakes backoff jobs without disconnecting.
     f.hook();
+    expect(f.issueSummary()).toMatchObject({
+      total: 1,
+      truncated: false,
+      issues: [expect.objectContaining({
+        kind: RemoteSyncFileIssueKind.Artifact,
+        localSessionId: 's',
+        sessionTitle: 'Task',
+        fileName: 'report.md',
+        status: RemoteSyncFileIssueStatus.Retrying,
+        reason: RemoteSyncFileIssueReason.TransferBusy,
+        retryable: true,
+      })],
+    });
     expect(f.retryAll()).toBe(true);
     expect(f.retryAll()).toBe(false);
     await f.tick();
     expect(f.health()).toEqual({ degraded: false, pending: 0 });
+    expect(f.issueSummary()).toEqual({ issues: [], total: 0, truncated: false });
+  });
+
+  it('ignores library re-indexing updated_at bumps and post-terminal local edits on an already published fallback artifact', async () => {
+    const f = fixture(false);
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    await f.tick();
+    f.store.updateRun('s', 'succeeded');
+    await f.tick();
+    expect(f.health()).toEqual({ degraded: false, pending: 0 });
+    expect(f.jobs()[0].reason).toBe(RemoteFileReason.Final);
+    expect(f.jobs()[0].dirtyAt).toBeUndefined();
+
+    // Simulate a legacy updated_at-prefixed signature and a subsequent library re-index.
+    const prefix = f.store.entries<any>('fileOutput:')[0];
+    f.store.put(prefix.key, { ...prefix.value, signature: `1:${prefix.value.signature}` });
+    f.db.prepare("UPDATE library_local_artifacts SET updated_at=? WHERE id='local'").run(now + 10_000);
+    now += 65_000;
+    await f.tick();
+    expect(f.jobs()[0].dirtyAt).toBeUndefined();
+    expect(f.health()).toEqual({ degraded: false, pending: 0 });
+
+    // A later manual local edit after the run already terminated must not poison file sync health.
+    fs.writeFileSync(f.source, 'edited locally after run completed');
+    now += 65_000;
+    await f.tick();
+    expect(f.jobs()[0].dirtyAt).toBeUndefined();
+    expect(f.health()).toEqual({ degraded: false, pending: 0 });
+    expect(f.issueSummary()).toEqual({ issues: [], total: 0, truncated: false });
+  });
+
+  it('self-heals persisted stale dirtyAt when disk bytes still match the published artifact, but retains warning when bytes differ', async () => {
+    const f = fixture(false);
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    await f.tick();
+    f.store.updateRun('s', 'succeeded');
+    await f.tick();
+    expect(f.health()).toEqual({ degraded: false, pending: 0 });
+
+    // Seed the persisted stale-dirty shape produced by older clients after library_local_artifacts.updated_at changed.
+    const entry = f.store.entries<any>('fileOutput:')[0];
+    f.store.put(entry.key, {
+      ...entry.value,
+      signature: `999999:${entry.value.signature}`,
+      dirtyAt: now - 5_000,
+      changedAt: now - 5_000,
+    });
+    now += 65_000;
+    await f.tick();
+    expect(f.jobs()[0].dirtyAt).toBeUndefined();
+    expect(f.health()).toEqual({ degraded: false, pending: 0 });
+    expect(f.issueSummary()).toEqual({ issues: [], total: 0, truncated: false });
+
+    // If the persisted dirtyAt corresponds to genuinely different bytes on disk, keep it degraded and non-retryable.
+    fs.writeFileSync(f.source, 'genuinely changed bytes');
+    const latestEntry = f.store.entries<any>('fileOutput:')[0];
+    f.store.put(latestEntry.key, {
+      ...latestEntry.value,
+      dirtyAt: now,
+      changedAt: now,
+    });
+    now += 65_000;
+    await f.tick();
+    expect(f.jobs()[0].dirtyAt).toBe(now - 65_000);
+    expect(f.health()).toEqual({ degraded: true, pending: 0 });
+    expect(f.issueSummary()).toMatchObject({
+      total: 1,
+      truncated: false,
+      issues: [expect.objectContaining({
+        kind: RemoteSyncFileIssueKind.Artifact,
+        localSessionId: 's',
+        sessionTitle: 'Task',
+        fileName: 'report.md',
+        status: RemoteSyncFileIssueStatus.Isolated,
+        reason: RemoteSyncFileIssueReason.FinalSnapshotUnavailable,
+        retryable: false,
+      })],
+    });
+    expect(f.retryAll()).toBe(false);
+  });
+
+  it('does not mark an already published terminal artifact degraded if the local file is later removed', async () => {
+    const f = fixture(false);
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    await f.tick();
+    f.store.updateRun('s', 'succeeded');
+    await f.tick();
+    expect(f.health()).toEqual({ degraded: false, pending: 0 });
+
+    fs.rmSync(f.source, { force: true });
+    now += 65_000;
+    await f.tick();
+    expect(f.health()).toEqual({ degraded: false, pending: 0 });
+    expect(f.issueSummary()).toEqual({ issues: [], total: 0, truncated: false });
   });
 });

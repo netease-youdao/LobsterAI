@@ -296,10 +296,14 @@ describe('ownershipBatchService', () => {
     expect(ownershipBatchService.getPanelSnapshot()?.result?.skippedBusySessionIds).toEqual(['s2']);
   });
 
-  it('re-previews Selected scope when user customizes selection before committing', async () => {
+  it('starts custom selection empty and re-previews Selected scope when user picks items before committing', async () => {
     await ownershipBatchService.openBatch({ mode: LegacyBatchModalMode.Manual, customizing: true });
-    ownershipBatchService.toggleTaskSelection('s1'); // unselect s1, keep s2 + writer
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedSessionIds).toEqual([]);
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual([]);
+
+    ownershipBatchService.toggleTaskSelection('s2'); // select s2 + its anonymous custom agent writer
     expect(ownershipBatchService.getPanelSnapshot()?.selectedSessionIds).toEqual(['s2']);
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual(['writer']);
 
     previewBatch.mockResolvedValueOnce({
       success: true,
@@ -315,7 +319,7 @@ describe('ownershipBatchService', () => {
     expect(commitBatch).toHaveBeenCalledWith(expect.objectContaining({ planId: 'plan-selected' }));
   });
 
-  it('toggles a zero-task custom agent group both off and back on', async () => {
+  it('toggles a zero-task custom agent group both on and back off from an empty custom default', async () => {
     previewBatch.mockResolvedValueOnce({
       success: true,
       data: makePreview({
@@ -336,6 +340,10 @@ describe('ownershipBatchService', () => {
       }),
     });
     await ownershipBatchService.openBatch({ mode: LegacyBatchModalMode.Manual, customizing: true });
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedSessionIds).toEqual([]);
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual([]);
+
+    ownershipBatchService.toggleAgentGroupSelection('solo');
     expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual(['solo']);
 
     ownershipBatchService.toggleAgentGroupSelection('solo');
@@ -461,6 +469,8 @@ describe('ownershipBatchService', () => {
         mode: LegacyBatchModalMode.EnableCloudSync,
         alsoEnableRemoteControl: true,
         loading: false,
+        selectedSessionIds: [],
+        selectedAgentIds: [],
         preview: expect.objectContaining({ planId: 'plan-1' }),
       });
     } finally {
@@ -534,25 +544,33 @@ describe('ownershipBatchService', () => {
     expect(previewBatch).toHaveBeenCalledTimes(2);
     expect(ownershipBatchService.getPanelSnapshot()?.preview?.planId).toBe('plan-all-summary');
 
-    // Entering custom selection loads items once, then switching Recent30d -> Custom hits cache!
+    // Entering custom selection loads items once with nothing pre-selected, then switching Recent30d -> Custom hits cache!
     await ownershipBatchService.switchScope(OwnershipBatchScope.AllLegacy, true);
     expect(previewBatch).toHaveBeenCalledTimes(3);
     expect(previewBatch).toHaveBeenLastCalledWith({
       scope: OwnershipBatchScope.AllLegacy,
       includeItems: true,
     });
-    expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual(['writer']);
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedSessionIds).toEqual([]);
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual([]);
 
-    // Unselecting writer's task also unselects writer from selectedAgentIds so it won't re-pull unselected tasks
+    // Selecting and unselecting writer's task keeps selectedAgentIds in sync
     ownershipBatchService.toggleTaskSelection('s2');
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedSessionIds).toEqual(['s2']);
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual(['writer']);
+    ownershipBatchService.toggleTaskSelection('s2');
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedSessionIds).toEqual([]);
     expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual([]);
     ownershipBatchService.toggleTaskSelection('s2');
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedSessionIds).toEqual(['s2']);
     expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual(['writer']);
 
-    // Switching to Recent30Days and back to Custom hits cache with zero extra IPC calls
+    // Switching to Recent30Days and back to Custom hits cache with zero extra IPC calls and preserves user selection
     await ownershipBatchService.switchScope(OwnershipBatchScope.Recent30Days, false);
     await ownershipBatchService.switchScope(OwnershipBatchScope.AllLegacy, true);
     expect(previewBatch).toHaveBeenCalledTimes(3);
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedSessionIds).toEqual(['s2']);
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual(['writer']);
   });
 
   it('treats permanently ineligible-only legacy history as not requiring the legacy consent modal', async () => {
@@ -604,9 +622,14 @@ describe('ownershipBatchService', () => {
       scope: OwnershipBatchScope.AllLegacy,
       customizing: true,
     });
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedSessionIds).toEqual([]);
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual([]);
+
+    // Select the whole custom agent group, then uncheck 1 of 2 tasks -> writer remains selected for w1
+    ownershipBatchService.toggleAgentGroupSelection('writer');
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedSessionIds).toEqual(['w1', 'w2']);
     expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual(['writer']);
 
-    // Uncheck 1 of 2 tasks -> writer remains selected so it elevates scoped to w1
     ownershipBatchService.toggleTaskSelection('w2');
     expect(ownershipBatchService.getPanelSnapshot()?.selectedSessionIds).toEqual(['w1']);
     expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual(['writer']);

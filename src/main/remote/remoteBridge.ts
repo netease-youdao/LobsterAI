@@ -672,6 +672,7 @@ export class RemoteBridge {
       const pending = health ? Math.max(health.legacy.pendingSessions + (availabilityHealth?.pendingSessions ?? 0), health.pendingDeletions ?? 0, transient.pending ? 1 : 0) : null;
       const recoveryRequired = this.deps.store.needsSecurityRecovery();
       const filesHealth = current ? this.files?.health() : undefined;
+      const fileIssueSummary = current ? this.files?.issueSummary?.() : undefined;
       const filesDegraded = filesHealth?.degraded === true;
       const storagePending = current && [...this.taskMemoryBlocks.values()].some(item => sameOwner(item.context.owner, this.owner)
         && item.context.target === this.remoteEnvironment() && item.context.deviceId === this.registration?.deviceId);
@@ -682,6 +683,11 @@ export class RemoteBridge {
       const syncHealth: RemoteSyncHealth = {
         ...taskHealth, lanes, countsTruncated: taskHealth?.countsTruncated || availabilityHealth?.countsTruncated,
         statisticsUnavailable: !health, pendingFiles: filesHealth?.pending ?? 0, admissionDeferred: current && this.admissionDeferred,
+        ...(fileIssueSummary && fileIssueSummary.total > 0 ? {
+          failedFiles: fileIssueSummary.total,
+          fileIssues: fileIssueSummary.issues,
+          ...(fileIssueSummary.truncated ? { fileIssuesTruncated: true } : {}),
+        } : {}),
         desktopOnlySessions: availabilityHealth?.desktopOnlySessions,
         pendingDeletions: health?.pendingDeletions,
         status: recoveryRequired || !currentOwner || !settings.enabled || current && (this.connectionRemoved || this.quotaBlocked) ? RemoteSyncHealthStatus.Paused
@@ -1260,16 +1266,22 @@ export class RemoteBridge {
       if (this.connectionManagementKnown && !this.generation) { this.backoff = 5000; return; }
       this.availability.wake();
       if (Date.now() >= Math.max(this.commandPollAt, this.commandRetryAt)) {
-        pollCommands = true;
         // Set the next deadline before awaiting: a notification during I/O must remain pending.
         this.commandPollAt = Date.now() + (this.hasActiveWork() ? ACTIVE_POLL_MS : COMMAND_IDLE_POLL_MS);
         // Shared execution evidence remains mandatory. Network recovery is independent
         // of claiming unrelated tasks and never supplies permission to the claim path.
         await remotePerformance.async(RemotePerformanceStage.CommandRecovery, () => this.deps.store.waitRunRecovery());
         if (signal.aborted) return;
-        if (!await remotePerformance.async(RemotePerformanceStage.CommandRecovery, () => this.deps.store.verifyExecutionDatabaseHealth())) throw new Error('REMOTE_EXECUTION_DATABASE_UNHEALTHY');
+        const databaseHealthy = await remotePerformance.async(RemotePerformanceStage.CommandRecovery, () => this.deps.store.verifyExecutionDatabaseHealth());
         if (signal.aborted) return;
-        this.startCommandReconciliation();
+        if (!databaseHealthy) {
+          this.commandRetryAt = Date.now() + ACTIVE_POLL_MS;
+          remoteLogMessage('warn', '[RemoteSync] Command polling deferred', { deviceId: this.registration?.deviceId ?? null,
+            connectionGeneration: this.generation, reason: 'REMOTE_EXECUTION_DATABASE_UNHEALTHY' });
+        } else {
+          pollCommands = true;
+          this.startCommandReconciliation();
+        }
       }
       if (pollCommands && this.generation) {
         const generation = this.generation;
@@ -1302,7 +1314,20 @@ export class RemoteBridge {
           this.inputWork = work;
         }
       }
-      if (this.generation) this.transportBackoff = 5000;
+      if (this.generation) {
+        this.transportBackoff = 5000;
+        // Clear non-request-scoped bridge cycle errors once a live tick completes cleanly;
+        // HTTP errors keep errorRequestKey and still require the failed endpoint to succeed.
+        if (!this.suspended && !this.connectionRemoved && !this.quotaBlocked && !this.errorRequestKey
+          && Date.now() >= this.commandRetryAt
+          && (this.error !== undefined || this.errorCode !== undefined
+            || this.connectionReason === RemoteConnectionReason.ServerUnavailable
+            || this.connectionReason === RemoteConnectionReason.ServerUpgradeRequired)) {
+          this.error = undefined;
+          this.errorCode = undefined;
+          this.connectionReason = RemoteConnectionReason.Connecting;
+        }
+      }
       this.backoff = this.hasActiveWork() ? ACTIVE_POLL_MS : COMMAND_IDLE_POLL_MS;
       this.commandPollAt = Math.min(this.commandPollAt, Date.now() + this.backoff);
       nextPollDelay = Math.min(this.backoff, Math.max(0, Math.max(this.commandPollAt, this.commandRetryAt) - Date.now()));
