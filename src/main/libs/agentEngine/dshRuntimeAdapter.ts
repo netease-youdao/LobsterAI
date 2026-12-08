@@ -2545,6 +2545,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     if (!turn) {
       this.streamUpdateThrottler.clearSession(sessionId);
       if (starting) {
+        this.emit('runTermination', sessionId, '', 'cancelled');
         this.store.updateSession(sessionId, { status: 'idle' });
         this.emit('sessionStatus', sessionId, 'idle');
         this.emit('sessionStopped', sessionId, { runIds: [], startedAt: Date.now() });
@@ -4454,6 +4455,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       }
       if (turn.turnAborted) {
         if (turn.replyInterrupted) this.setDeliveryOutcome(coworkSessionId, turn.userMessageId, DshDeliveryOutcome.Interrupted);
+        if (!turn.hasSubmissionEvidence) {
+          this.emit('runTermination', coworkSessionId, '', turn.replyInterrupted ? 'interrupted' : 'cancelled');
+        }
         this.store.updateSession(coworkSessionId, { status: 'idle' });
         this.emit('sessionStatus', coworkSessionId, 'idle');
         this.emit('sessionStopped', coworkSessionId, {

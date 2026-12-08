@@ -324,6 +324,7 @@ import { registerFeedbackIpc } from './feedback/feedbackIpc';
 import { getLanguage, setLanguage, t } from './i18n';
 import { IMGatewayConfig, IMGatewayManager } from './im';
 import { DshImInboundHandler, parseDshImInboundEvent } from './im/dshImInboundHandler';
+import type { ImCommandExecutionContext } from './im/imCommandRouter';
 import { assertImConnectivityAccess, assertImInstanceAccess, canManageImPlatform, visibleImStatus } from './im/imConfigOwnership';
 import {
   buildImModelCatalogEntries,
@@ -791,7 +792,11 @@ import { OwnershipAssociationService } from './ownershipAssociation';
 import { OwnershipBatchAssociationService } from './ownershipBatchAssociation';
 import { ownershipOperationGate } from './ownershipOperationGate';
 import { registerRendererPermissionHandler } from './permissions/rendererPermission';
-import { canUseAutomationSource, imAutomationSourceId } from './remote/automationOwnership';
+import {
+  assertImCommandSessionActor,
+  canUseAutomationSource,
+  imAutomationSourceId,
+} from './remote/automationOwnership';
 import { payloadHash, sameOwner } from './remote/canonical';
 import { captureDesktopInput, desktopInputCaptureEnabled } from './remote/desktopInputMetadata';
 import { RemoteIdentityError } from './remote/installationIdentity';
@@ -2351,8 +2356,16 @@ let imCommandModelBridge: {
   hasAuth: () => boolean;
   listPresets: () => Promise<AvailableModelPreset[]>;
   loadServerModels: () => Promise<ImServerModelInput[]>;
-  choosePreset: (sessionId: string, presetId: ModelPresetId) => Promise<CoworkSession | null>;
-  patchSessionModel: (sessionId: string, rawModel: string, sourceId: string) => Promise<CoworkSession>;
+  choosePreset: (
+    sessionId: string,
+    presetId: ModelPresetId,
+    context: ImCommandExecutionContext,
+  ) => Promise<CoworkSession | null>;
+  patchSessionModel: (
+    sessionId: string,
+    rawModel: string,
+    context: ImCommandExecutionContext,
+  ) => Promise<CoworkSession>;
 } | null = null;
 
 let dshBootstrap: DshBootstrap | null = null;
@@ -4283,9 +4296,9 @@ const getIMGatewayManager = () => {
           throw new Error('Model switching service is not initialized');
         }
         if (entry.presetId) {
-          await imCommandModelBridge.choosePreset(sessionId, entry.presetId);
+          await imCommandModelBridge.choosePreset(sessionId, entry.presetId, context);
         } else {
-          await imCommandModelBridge.patchSessionModel(sessionId, entry.ref, context.sourceId);
+          await imCommandModelBridge.patchSessionModel(sessionId, entry.ref, context);
         }
         BrowserWindow.getAllWindows().forEach(win => {
           if (!win.isDestroyed()) {
@@ -4298,7 +4311,7 @@ const getIMGatewayManager = () => {
         if (!imCommandModelBridge) {
           throw new Error('Model switching service is not initialized');
         }
-        await imCommandModelBridge.patchSessionModel(sessionId, '', context.sourceId);
+        await imCommandModelBridge.patchSessionModel(sessionId, '', context);
         BrowserWindow.getAllWindows().forEach(win => {
           if (!win.isDestroyed()) {
             win.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds: [sessionId] });
@@ -4307,9 +4320,8 @@ const getIMGatewayManager = () => {
       },
       getPermissionPreset: (sessionId) => getDshBootstrap().getPermissionPreset(sessionId).preset,
       setPermissionPreset: async (preset, sessionId, context) => {
-        const owner = store.remote.sourceOwner(context.sourceId);
         await getDshBootstrap().setPermissionPreset(preset, sessionId, () => {
-          store.remote.assertActor(sessionId, owner);
+          assertImCommandSessionActor(store, sessionId, context);
         });
       },
     });
@@ -9736,11 +9748,16 @@ if (!gotTheLock) {
     hasAuth: () => Boolean(getAuthTokens()),
     listPresets: () => modelPresetClient.available(),
     loadServerModels: () => loadAvailableServerModels({ reason: 'im-model-command', awaitConfigSync: false }),
-    choosePreset: (sessionId, presetId) => modelPresetSelection.choose(sessionId, presetId, false, false),
-    patchSessionModel: async (sessionId, rawModel, sourceId) => {
+    choosePreset: async (sessionId, presetId, context) => {
       const cowork = getCoworkStore();
-      const owner = cowork.remote.sourceOwner(sourceId);
-      cowork.remote.assertActor(sessionId, owner);
+      assertImCommandSessionActor(cowork, sessionId, context);
+      const result = await modelPresetSelection.choose(sessionId, presetId, false, false);
+      assertImCommandSessionActor(cowork, sessionId, context);
+      return result;
+    },
+    patchSessionModel: async (sessionId, rawModel, context) => {
+      const cowork = getCoworkStore();
+      assertImCommandSessionActor(cowork, sessionId, context);
       const previousSession = cowork.getSession(sessionId);
       const normalizedModel = rawModel.trim() ? normalizeOpenClawModelRef(rawModel.trim()) : '';
       const contextOwner = getContextWindowOwnerKey();
@@ -9774,7 +9791,7 @@ if (!gotTheLock) {
           contextWindowOwnerKey: contextOverride ? contextOwner : null,
         },
       );
-      cowork.remote.assertActor(sessionId, owner);
+      assertImCommandSessionActor(cowork, sessionId, context);
       const updated = cowork.getSession(sessionId);
       if (!updated) {
         throw new Error(`Session ${sessionId} not found`);
@@ -16155,11 +16172,16 @@ if (!gotTheLock) {
     installMainWindowZoom(mainWindow, { isMac });
 
     // 处理 window.open 请求（企微 SDK 授权弹窗等）
-    mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    mainWindow.webContents.setWindowOpenHandler(({ url, frameName }) => {
       if (isWecomAuthUrl(url)) {
         return {
           action: 'allow',
           overrideBrowserWindowOptions: {
+            ...(frameName === 'WecomAIBotAuthWindow' && {
+              parent: createdMainWindow,
+              modal: true,
+              show: true,
+            }),
             width: 950,
             height: 640,
             title: '企业微信授权',

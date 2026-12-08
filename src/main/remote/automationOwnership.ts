@@ -18,6 +18,26 @@ export function canUseAutomationSource(store: AutomationOwnershipPort, sourceId:
   return store.remote?.canUseSource(sourceId, store.remoteCreationOwner?.() ?? null) ?? true;
 }
 
+export function assertImCommandSessionActor(
+  store: AutomationOwnershipPort,
+  sessionId: string,
+  context: { sourceId: string; canResumeClaim?: () => boolean },
+): void {
+  const remote = store.remote;
+  if (!remote) return;
+  if (!canUseAutomationSource(store, context.sourceId)) {
+    throw new Error('Automation belongs to another account');
+  }
+  if (context.canResumeClaim) {
+    if (!context.canResumeClaim()) {
+      throw new Error('IM session ownership changed');
+    }
+    remote.assertActor(sessionId, store.remoteCreationOwner?.() ?? null);
+    return;
+  }
+  remote.assertActor(sessionId, remote.sourceOwner(context.sourceId));
+}
+
 export function automationSessionOptions(store: AutomationOwnershipPort, sourceId: string) {
   if (!canUseAutomationSource(store, sourceId)) throw new Error('Automation belongs to another account');
   return {

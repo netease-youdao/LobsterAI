@@ -133,7 +133,7 @@ export interface DshImInboundHandlerDeps extends DshImInboundCommandDeps {
   coworkStore: DshImInboundCoworkStorePort;
   imStore: DshImInboundIMStorePort;
   runtime: Pick<CoworkRuntime, 'startSession' | 'continueSession' | 'on' | 'off'>
-    & Partial<Pick<CoworkRuntime, 'stopSession' | 'respondToPermission' | 'isSessionActive' | 'compactContext' | 'getContextUsage' | 'resetSessionContext'>>;
+    & Partial<Pick<CoworkRuntime, 'stopSession' | 'stopDesktopSession' | 'respondToPermission' | 'isSessionActive' | 'compactContext' | 'getContextUsage' | 'resetSessionContext'>>;
   sendReply: (params: {
     platform: string;
     instanceId?: string;
@@ -492,6 +492,18 @@ export class DshImInboundHandler {
     return this.enqueueConversationEvent(queueKey, event, { interruptActiveRun: true });
   }
 
+  private requestStopSession(sessionId: string): boolean {
+    if (this.deps.runtime.stopDesktopSession) {
+      void this.deps.runtime.stopDesktopSession(sessionId).catch((): void => undefined);
+      return true;
+    }
+    if (this.deps.runtime.stopSession) {
+      this.deps.runtime.stopSession(sessionId);
+      return true;
+    }
+    return false;
+  }
+
   private stopConversationQueue(
     queueKey: string,
     fallbackSessionId: string | null,
@@ -506,8 +518,7 @@ export class DshImInboundHandler {
         return ImStopOutcome.StoppedPending;
       }
       if (fallbackSessionId && this.deps.runtime.isSessionActive?.(fallbackSessionId)) {
-        if (!this.deps.runtime.stopSession) return ImStopOutcome.StopUnavailable;
-        this.deps.runtime.stopSession(fallbackSessionId);
+        if (!this.requestStopSession(fallbackSessionId)) return ImStopOutcome.StopUnavailable;
         return ImStopOutcome.StopRequested;
       }
       return ImStopOutcome.NothingToStop;
@@ -532,20 +543,19 @@ export class DshImInboundHandler {
         return ImStopOutcome.StoppedPending;
       }
       if (fallbackSessionId && this.deps.runtime.isSessionActive?.(fallbackSessionId)) {
-        if (!this.deps.runtime.stopSession) return ImStopOutcome.StopUnavailable;
-        this.deps.runtime.stopSession(fallbackSessionId);
+        if (!this.requestStopSession(fallbackSessionId)) return ImStopOutcome.StopUnavailable;
         return ImStopOutcome.StopRequested;
       }
       return ImStopOutcome.NothingToStop;
     }
 
-    if (active.dispatchedToRuntime && !this.deps.runtime.stopSession) {
+    if (active.dispatchedToRuntime && !this.deps.runtime.stopDesktopSession && !this.deps.runtime.stopSession) {
       return ImStopOutcome.StopUnavailable;
     }
     active.discardOnStop = true;
     active.interrupted = true;
     if (active.dispatchedToRuntime && active.sessionId) {
-      this.deps.runtime.stopSession?.(active.sessionId);
+      this.requestStopSession(active.sessionId);
       return ImStopOutcome.StopRequested;
     }
     return ImStopOutcome.StoppedPending;
@@ -594,7 +604,7 @@ export class DshImInboundHandler {
           console.log(
             `[DshImInbound] Interrupting active turn for ${queueKey} session=${state.activeRun.sessionId} due to new inbound message`,
           );
-          this.deps.runtime.stopSession?.(state.activeRun.sessionId);
+          this.requestStopSession(state.activeRun.sessionId);
         }
       }
     } else if (!activeRun) {

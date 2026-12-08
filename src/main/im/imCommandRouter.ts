@@ -68,6 +68,7 @@ export interface ImModelSwitchResult {
 
 export interface ImCommandExecutionContext {
   sourceId: string;
+  canResumeClaim?: () => boolean;
 }
 
 export interface ImCommandRouterDeps {
@@ -445,6 +446,16 @@ export class ImCommandRouter {
     });
   }
 
+  private buildCommandExecutionContext(
+    route: ResolvedImConversationRoute,
+    reusedExistingSession: boolean,
+  ): ImCommandExecutionContext {
+    return {
+      sourceId: route.sourceId,
+      ...(reusedExistingSession && route.canResumeClaim ? { canResumeClaim: route.canResumeClaim } : {}),
+    };
+  }
+
   private buildHelpReply(): string {
     return [
       t('imCommandHelpTitle'),
@@ -660,7 +671,7 @@ export class ImCommandRouter {
           };
         }
         try {
-          await this.deps.resetModelToDefault(session.id, { sourceId: route!.sourceId });
+          await this.deps.resetModelToDefault(session.id, this.buildCommandExecutionContext(route!, true));
         } catch (error) {
           return {
             replyText: t('imCommandModelSwitchFailed', { error: formatErrorMessage(error) }),
@@ -718,7 +729,7 @@ export class ImCommandRouter {
       const result = await this.deps.applyModelSelection(
         targetSession.id,
         match.entry,
-        { sourceId: route.sourceId },
+        this.buildCommandExecutionContext(route, Boolean(session)),
       );
       const switchedLabel = (result ? result.displayLabel : undefined) || match.entry.label || match.entry.ref;
       const appliesNextTurn = result && result.appliesNextTurn !== undefined ? result.appliesNextTurn : isBusy;
@@ -830,7 +841,11 @@ export class ImCommandRouter {
     const isBusy = Boolean(snapshot.hasActiveRun || this.deps.runtime.isSessionActive?.(targetSession.id));
 
     try {
-      await this.deps.setPermissionPreset(preset, targetSession.id, { sourceId: route.sourceId });
+      await this.deps.setPermissionPreset(
+        preset,
+        targetSession.id,
+        this.buildCommandExecutionContext(route, Boolean(session)),
+      );
       this.deps.notifySessionsChanged?.(targetSession.id);
       const label = formatPermissionPresetLabel(preset);
       return {

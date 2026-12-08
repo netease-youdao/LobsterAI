@@ -4,7 +4,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { AgentId, AgentOwnerKind } from '../shared/agent/constants';
-import { RetainedImPlatform } from '../shared/dshEngine/hostConstants';
+import { DshPermissionPreset, RetainedImPlatform } from '../shared/dshEngine/hostConstants';
 import {
   OWNERSHIP_BATCH_SOURCE,
   OwnershipBatchScope,
@@ -25,7 +25,7 @@ import {
   OwnershipBatchAssociationService,
 } from './ownershipBatchAssociation';
 import { OwnershipOperationGate } from './ownershipOperationGate';
-import { imAutomationSourceId } from './remote/automationOwnership';
+import { assertImCommandSessionActor, imAutomationSourceId } from './remote/automationOwnership';
 import { RemoteStore } from './remote/remoteStore';
 import { RemoteTaskSyncState } from './remote/remoteTaskSyncState';
 
@@ -577,6 +577,112 @@ it.each([RetainedImPlatform.Feishu, RetainedImPlatform.WeCom, RetainedImPlatform
     await handler.enqueue(event);
     expect(runtime.continueSession).toHaveBeenCalledTimes(3);
     expect(sendReply).toHaveBeenCalledTimes(2);
+    handler.dispose();
+  },
+);
+
+it.each([
+  RetainedImPlatform.Popo,
+  RetainedImPlatform.WeCom,
+  RetainedImPlatform.Feishu,
+  RetainedImPlatform.DingTalk,
+  RetainedImPlatform.QQ,
+])(
+  'authorizes /model and /mode commands on claimed %s sessions only for the owning account',
+  async platform => {
+    const f = createFixture();
+    f.db.exec('CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT)');
+    const agentId = AgentId.Main;
+    const sessionId = 'claimed-im-command-session';
+    f.createSession(sessionId, { agentId });
+    const imStore = new IMStore(f.db);
+    const baseEvent = { platform, instanceId: 'bot', agentId, chatId: 'peer', text: '' };
+    imStore.createSessionMapping('direct:peer', `${platform}:bot`, sessionId, agentId);
+    const session: CoworkSession = {
+      id: sessionId, title: 'original', cwd: '/tmp', agentId, messages: [], status: 'idle',
+      pinned: false, systemPrompt: '', executionMode: 'auto', claudeSessionId: null,
+      activeSkillIds: [], createdAt: 1, updatedAt: 1,
+    };
+
+    const plan = f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
+    const result = await f.service.commitBatch({
+      planId: plan.planId,
+      planVersion: plan.planVersion,
+      accountGeneration: plan.accountGeneration,
+      requestId: `claim-im-command-${platform}`,
+    });
+    expect(result.committedSessionIds).toContain(sessionId);
+    expect(f.remote.sourceOwner(imAutomationSourceId(platform, 'bot'))).toBeNull();
+
+    let actor: RemoteOwner | null = alicePersonal;
+    let switchDuringModelPatch = false;
+    const coworkStore = {
+      remote: f.remote,
+      remoteCreationOwner: () => actor,
+      agentOwnership: f.agentOwnership,
+      getSession: (id: string) => (id === sessionId ? session : null),
+      createSession: vi.fn(),
+      updateSession: vi.fn(),
+    };
+    const appliedModels: string[] = [];
+    const resetCalls: string[] = [];
+    const appliedPresets: DshPermissionPreset[] = [];
+    const replies: string[] = [];
+    const handler = new DshImInboundHandler({
+      coworkStore,
+      imStore,
+      runtime: Object.assign(new EventEmitter(), {
+        startSession: vi.fn(),
+        continueSession: vi.fn(),
+      }),
+      sendReply: async params => {
+        replies.push(params.text);
+        return {};
+      },
+      getDefaultCwd: () => '/tmp',
+      listAvailableModels: () => [
+        { ref: 'lobsterai-server/yd-fast', label: '快速' },
+      ],
+      applyModelSelection: async (targetSessionId, entry, context) => {
+        assertImCommandSessionActor(coworkStore, targetSessionId, context);
+        if (switchDuringModelPatch) {
+          actor = bobPersonal;
+          assertImCommandSessionActor(coworkStore, targetSessionId, context);
+        }
+        appliedModels.push(entry.ref);
+        return { displayLabel: entry.label };
+      },
+      resetModelToDefault: async (targetSessionId, context) => {
+        assertImCommandSessionActor(coworkStore, targetSessionId, context);
+        resetCalls.push(targetSessionId);
+      },
+      setPermissionPreset: async (preset, targetSessionId, context) => {
+        assertImCommandSessionActor(coworkStore, targetSessionId, context);
+        appliedPresets.push(preset);
+      },
+    });
+
+    await handler.enqueue({ ...baseEvent, text: '/model yd-fast' });
+    expect(appliedModels).toEqual(['lobsterai-server/yd-fast']);
+
+    await handler.enqueue({ ...baseEvent, text: '/model default' });
+    expect(resetCalls).toEqual([sessionId]);
+
+    await handler.enqueue({ ...baseEvent, text: '/mode workspace-write' });
+    expect(appliedPresets).toEqual([DshPermissionPreset.WorkspaceWrite]);
+
+    // Switching account mid-command must reject the post-check.
+    switchDuringModelPatch = true;
+    await handler.enqueue({ ...baseEvent, text: '/model yd-fast' });
+    expect(appliedModels).toHaveLength(1);
+    expect(replies.at(-1)).toContain('IM session ownership changed');
+
+    // Another account cannot run /model on Alice's claimed session.
+    switchDuringModelPatch = false;
+    actor = bobPersonal;
+    await handler.enqueue({ ...baseEvent, text: '/model yd-fast' });
+    expect(appliedModels).toHaveLength(1);
+
     handler.dispose();
   },
 );
