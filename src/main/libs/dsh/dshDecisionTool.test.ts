@@ -22,6 +22,7 @@ import {
   TYPESAFE_SYSTEM_ONE_URL,
 } from '../decisionModelClient';
 import {
+  applyDecisionModelConfigUpdate,
   type DecisionModelConfig,
   DEFAULT_DECISION_MODEL_CONFIG,
   normalizeDecisionModelConfig,
@@ -160,13 +161,13 @@ describe('createDshDecisionToolProvider', () => {
       };
     };
 
-    const config: DecisionModelConfig = {
+    const config = normalizeDecisionModelConfig({
       enabled: true,
       provider: DecisionModelProvider.Compatible,
       endpoint: COMPATIBLE_ENDPOINT,
       apiKey: 'dm-secret-key-77',
       apiKeys: { [DecisionModelProvider.Compatible]: 'dm-secret-key-77' },
-    };
+    });
 
     const provider = createDshDecisionToolProvider({ getConfig: () => config, fetch });
     const response = await provider.execute(
@@ -233,13 +234,13 @@ describe('createDshDecisionToolProvider', () => {
       };
     };
 
-    let config: DecisionModelConfig = {
+    let config = normalizeDecisionModelConfig({
       enabled: true,
       provider: DecisionModelProvider.OpenRouter,
       endpoint: '',
       apiKey: 'sk-or-test',
       apiKeys: { [DecisionModelProvider.OpenRouter]: 'sk-or-test' },
-    };
+    });
     const provider = createDshDecisionToolProvider({ getConfig: () => config, fetch });
     const args = {
       state: 'Short context',
@@ -247,19 +248,41 @@ describe('createDshDecisionToolProvider', () => {
     };
 
     await provider.execute(DECISION_EVALUATE_TOOL_NAME, args, { agentId: 'main', sessionId: 'dsh-1' });
-    config = {
+    config = normalizeDecisionModelConfig({
       enabled: true,
       provider: DecisionModelProvider.TypeSafe,
       endpoint: '',
       apiKey: 'ts-test',
       apiKeys: { [DecisionModelProvider.TypeSafe]: 'ts-test' },
-    };
+    });
     await provider.execute(DECISION_EVALUATE_TOOL_NAME, args, { agentId: 'main', sessionId: 'dsh-1' });
 
     expect(requested).toEqual([
       { url: OPENROUTER_DECISIONS_URL, model: OPENROUTER_JEV_MODEL },
       { url: TYPESAFE_SYSTEM_ONE_URL, model: JEV_LATEST_MODEL },
     ]);
+  });
+
+  test('reads a newly selected Clef model on the next call while keeping the same host tool', async () => {
+    let config = normalizeDecisionModelConfig({
+      enabled: true, provider: DecisionModelProvider.Compatible, endpoint: COMPATIBLE_ENDPOINT, apiKey: 'key',
+    });
+    const requested: string[] = [];
+    const fetch: DecisionFetch = async (_url, init) => {
+      requested.push((JSON.parse(init.body) as { model: string }).model);
+      return { ok: true, status: 200, text: async () => JSON.stringify({ answers: { q: { type: 'noul', noul: 0.9 } } }) };
+    };
+    const provider = createDshDecisionToolProvider({ getConfig: () => config, fetch });
+    const args = { state: 'A short text', questions: [{ id: 'q', type: DecisionQuestionType.Boolean, instructions: 'Is it short?' }] };
+    const descriptor = provider.listDescriptors()[0];
+    await provider.execute(DECISION_EVALUATE_TOOL_NAME, args, { agentId: 'main', sessionId: 'session' });
+    config = applyDecisionModelConfigUpdate(config, { model: 'Clef' });
+    const result = await provider.execute(DECISION_EVALUATE_TOOL_NAME, args, { agentId: 'main', sessionId: 'session' }) as {
+      details: { model: string };
+    };
+    expect(requested).toEqual([JEV_LATEST_MODEL, 'Clef']);
+    expect(result.details.model).toBe('Clef');
+    expect(provider.listDescriptors()[0]).toBe(descriptor);
   });
 
   test('forwards AbortSignal cancellation and rejects unknown tool names', async () => {
@@ -340,6 +363,8 @@ describe('createDshDecisionToolProvider', () => {
       enabled: true,
       provider: DecisionModelProvider.Compatible,
       endpoint: COMPATIBLE_ENDPOINT,
+      model: JEV_LATEST_MODEL,
+      modelIds: { [DecisionModelProvider.Compatible]: JEV_LATEST_MODEL },
       apiKey: 'legacy-decision-key-42',
       apiKeys: { [DecisionModelProvider.Compatible]: 'legacy-decision-key-42' },
     });

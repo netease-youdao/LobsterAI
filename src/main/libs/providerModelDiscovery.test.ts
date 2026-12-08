@@ -385,6 +385,25 @@ describe('discoverProviderModels', () => {
       detail: 'Authentication Fails, Your api key: ****bad is invalid',
     });
 
+    const objectDetailRes = await discoverProviderModels(
+      {
+        baseUrl: 'https://api.typesafe.ai/v1',
+        apiProtocol: ProviderDiscoveryProtocol.OpenAICompletions,
+      },
+      {
+        fetch: async () => new Response(
+          JSON.stringify({ detail: { error_type: 'authentication_error', message: 'Must supply an API key!' } }),
+          { status: 403, headers: { 'content-type': 'application/json' } },
+        ),
+      },
+    );
+    expect(objectDetailRes).toMatchObject({
+      ok: false,
+      code: ModelDiscoveryErrorCode.AuthError,
+      status: 403,
+      detail: 'Must supply an API key!',
+    });
+
     const keyRes = await discoverProviderModels(
       {
         baseUrl: 'https://api.openai.com/v1',
