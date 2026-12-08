@@ -271,7 +271,6 @@ blockquote {
 
 .artifact-preview-split-btn {
   display: inline-flex;
-  align-items: stretch;
   flex-shrink: 0;
   height: 32px;
   overflow: hidden;
