@@ -133,6 +133,7 @@ import {
   CoworkIpcChannel,
   CoworkOnboardingMessageKind,
   CoworkSessionErrorCode,
+  desktopRequestId,
   SESSION_AGNOSTIC_PERMISSION_SESSION_ID,
 } from '../shared/cowork/constants';
 import { isEmbeddingProvider } from '../shared/cowork/embedding';
@@ -171,6 +172,7 @@ import {
   DSH_PROFILE_DIR_NAME,
   DSH_QUESTION_REQUEST_ID_PREFIX,
   DshHostIpc,
+  DshOpsAction,
   isDshApprovalRequestId,
 } from '../shared/dshEngine/hostConstants';
 import {
@@ -323,7 +325,7 @@ import {
 import { registerFeedbackIpc } from './feedback/feedbackIpc';
 import { getLanguage, setLanguage, t } from './i18n';
 import { IMGatewayConfig, IMGatewayManager } from './im';
-import { DshImInboundHandler, parseDshImInboundEvent } from './im/dshImInboundHandler';
+import { DshImInboundHandler, type DshImInboundHandlerDeps, parseDshImInboundEvent } from './im/dshImInboundHandler';
 import { createFeishuHistoryToolProvider } from './im/feishuHistoryTool';
 import type { ImCommandExecutionContext } from './im/imCommandRouter';
 import { assertImConnectivityAccess, assertImInstanceAccess, canManageImPlatform, visibleImStatus } from './im/imConfigOwnership';
@@ -372,6 +374,7 @@ import { registerContextCleanupHandlers } from './ipcHandlers/contextCleanup';
 import { registerCoworkHistoryRecoveryHandler } from './ipcHandlers/cowork/historyRecovery';
 import { registerCoworkMemoryHandlers } from './ipcHandlers/cowork/memory';
 import { registerCoworkPermissionHandlers } from './ipcHandlers/cowork/permissions';
+import { registerSubmissionReceipt } from './ipcHandlers/cowork/submissionReceipt';
 import { registerCoworkMessageEditHandlers } from './ipcHandlers/coworkMessageEdit/handlers';
 import { registerCoworkPinnedHandlers } from './ipcHandlers/coworkPinned';
 import { registerCoworkSideChatHandlers, wireCoworkSideChatEvents } from './ipcHandlers/coworkSideChat';
@@ -423,6 +426,7 @@ import {
 } from './libs/agentEngine';
 import { prepareMessageEdit, type PrepareMessageEditDeps } from './libs/agentEngine/prepareMessageEdit';
 import { getRetryableUserMessage } from './libs/agentEngine/prepareUnsentRetry';
+import { CoworkRuntimeDiagnosticEvent } from './libs/agentEngine/types';
 import { pickChangedAgentPersona, seedAgentPersonaFiles, writeAgentPersonaFiles } from './libs/agentPersonaFiles';
 import { createDshSettingsWriteLease } from './libs/agentSettingsConversation/runtime';
 import { assertAgentSettingsLocalWriteAllowed } from './libs/agentSettingsConversation/runtime';
@@ -2383,6 +2387,7 @@ const officeEditing = new OfficeEditing(MAIN_OFFICE_FORMATS);
 let skinRuntimeController: SkinRuntimeController | null = null;
 let imGatewayManager: IMGatewayManager | null = null;
 let imInboundHandler: DshImInboundHandler | undefined;
+let prepareImMediaTurn: DshImInboundHandlerDeps['prepareMediaTurn'];
 let storeInitPromise: Promise<SqliteStore> | null = null;
 let cachedSubscriptionStatus: string = AuthSubscriptionStatus.Free;
 let cachedMediaGenerationEntitled = false;
@@ -2595,7 +2600,7 @@ const getDshBootstrap = (): DshBootstrap => {
           modelOverride,
           options,
         ),
-        addMessage: (sessionId, message, timestamp) => storeInstance.addMessage(sessionId, message, timestamp),
+        addMessage: (...args) => storeInstance.addMessage(...args),
         addExternalMessage: (sessionId, message, timestamp, options) => (
           storeInstance.addMessage(sessionId, message, timestamp, options)
         ),
@@ -3679,6 +3684,15 @@ const bindCoworkRuntimeForwarder = (): void => {
     });
   });
 
+  runtime.on(CoworkRuntimeDiagnosticEvent.ExecutionAccepted, (sessionId, requestId) => {
+    if (!canViewCoworkSession(sessionId)) return;
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (win.isDestroyed()) continue;
+      try { win.webContents.send(CoworkIpcChannel.StreamSubmissionAccepted, { sessionId, requestId }); }
+      catch (error) { console.warn('[Cowork] Could not forward the submission receipt', error); }
+    }
+  });
+
   runtime.on('btwResult', (sessionId: string, result: CoworkBtwEntry) => {
     if (!canViewCoworkSession(sessionId)) return;
     const safeResult: CoworkBtwEntry = {
@@ -4173,6 +4187,7 @@ const getIMGatewayManager = () => {
       runtime,
       sendReply: (params) => getDshBootstrap().channelsBridge.sendProactiveMessage(params),
       replyFeedback: (request) => getDshBootstrap().channelsBridge.replyFeedback(request),
+      prepareMediaTurn: sessionId => prepareImMediaTurn?.(sessionId),
       getDefaultCwd: (agentId?: string) => resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
       getWeixinOwnerUserId: (instanceId) => {
         const weixin = imGatewayManager?.getConfig().weixin;
@@ -4639,6 +4654,12 @@ const activeStreamControllers = new Map<string, AbortController>();
 // Media generation selection and authenticated owner per session turn.
 const mediaSelectionBySession = new Map<string, AccountBoundValue<MediaSelectionState>>();
 const mediaTurnAccountScopeBySession = new Map<string, MediaAccountScope>();
+function bindSessionMediaTurn(sessionId: string, scope: MediaAccountScope | null, selection?: MediaSelectionState): void {
+  if (scope) mediaTurnAccountScopeBySession.set(sessionId, scope);
+  else mediaTurnAccountScopeBySession.delete(sessionId);
+  if (scope && selection) mediaSelectionBySession.set(sessionId, bindAccountValue(selection, scope));
+  else mediaSelectionBySession.delete(sessionId);
+}
 const mediaRunAccountScopes = new MediaRunAccountScopes();
 let resolveCurrentMediaAccountScope = (): MediaAccountScope | null => null;
 
@@ -6514,6 +6535,13 @@ if (!gotTheLock) {
       },
       isBusy: resources => resources.sessionIds.some(id => getCoworkEngineRouter().isSessionActive(id))
         || getCoworkEngineRouter().listPendingPermissions().some(item => item.sessionId === SESSION_AGNOSTIC_PERMISSION_SESSION_ID),
+      createBusyChecker: () => {
+        const router = getCoworkEngineRouter();
+        const hasSessionAgnosticPending = router
+          .listPendingPermissions()
+          .some(item => item.sessionId === SESSION_AGNOSTIC_PERMISSION_SESSION_ID);
+        return resources => hasSessionAgnosticPending || resources.sessionIds.some(id => router.isSessionActive(id));
+      },
       waitingApprovalSessionIds: () => new Set(
         getCoworkEngineRouter()
           .listPendingPermissions()
@@ -7260,6 +7288,7 @@ if (!gotTheLock) {
     fetch: fetchWithAuth,
   });
   const defaultImageBudget = new MediaDefaultImageBudget();
+  prepareImMediaTurn = sessionId => mediaDefaults.prepareImTurn((scope, selection) => bindSessionMediaTurn(sessionId, scope, selection));
 
   const mediaUsage = new MediaUsageAnalytics({
     store: new MediaUsageStore({ get: key => getStore().get(key), set: (key, value) => getStore().set(key, value) }),
@@ -11406,22 +11435,7 @@ if (!gotTheLock) {
           mediaGenerationEntitled: cachedMediaGenerationEntitled,
         });
         const { workflowKind, mediaSelection: normalizedMediaSelection } = skinTurn;
-        if (requestAccountScope) {
-          mediaTurnAccountScopeBySession.set(session.id, requestAccountScope);
-        } else {
-          mediaTurnAccountScopeBySession.delete(session.id);
-        }
-        if (
-          requestAccountScope
-          && normalizedMediaSelection
-        ) {
-          mediaSelectionBySession.set(
-            session.id,
-            bindAccountValue(normalizedMediaSelection, requestAccountScope),
-          );
-        } else {
-          mediaSelectionBySession.delete(session.id);
-        }
+        bindSessionMediaTurn(session.id, requestAccountScope, normalizedMediaSelection);
 
         const hydratedMediaReferences = await hydrateStagedMediaReferences(options.mediaReferences);
         if (hydratedMediaReferences?.length) {
@@ -11497,7 +11511,7 @@ if (!gotTheLock) {
           `Elapsed ${Date.now() - ipcStartedAtMs}ms.`,
         );
         assertRemoteExecutionPermit();
-        const submission = reservation.prepare(getCurrentRemoteOwner, options.submissionId ? `desktop-${options.submissionId}` : undefined, runtime.supportsRemoteTurns());
+        const submission = reservation.prepare(getCurrentRemoteOwner, options.submissionId ? desktopRequestId(options.submissionId) : undefined, runtime.supportsRemoteTurns());
         const completion = runtime
           .startSession(session.id, prompt, {
             submissionOwner: submissionOwner(requestAccountScope),
@@ -11570,6 +11584,19 @@ if (!gotTheLock) {
     };
 
   const preparingContinuations = new Map<string, AbortController>();
+  registerSubmissionReceipt(ipcMain, {
+    canRead: canViewCoworkSession, epoch: getRemoteAccountEpoch,
+    getMessage: (id, messageId) => getCoworkStore().getMessage(id, messageId),
+    preparing: id => !!remoteSessionCommands?.isSubmitting(id) || preparingContinuations.has(id) || !!dshBootstrap?.runtimeAdapter.isLocallyActiveTurn(id),
+    nativeAccepted: async (id, requestId) => {
+      const nativeSessionId = dshBootstrap?.runtimeAdapter.resolveExistingDshSessionId(id);
+      if (!nativeSessionId || !dshBootstrap?.hostManager.isReady()) return undefined;
+      const receipt = await dshBootstrap.hostManager.getClient().callOps(DshOpsAction.InspectRemoteTurn,
+        { sessionId: nativeSessionId, requestId }, AbortSignal.timeout(4_000));
+      return receipt.accepted === true;
+    },
+    sanitize: sanitizeCoworkMessageForIpc,
+  });
   const continueCoworkSession = async (
       options: {
         submissionId?: string;
@@ -11715,17 +11742,24 @@ if (!gotTheLock) {
             error: imageAttachmentValidation.error,
           };
         }
-        if (reservation.tracksPrompt && existingSession?.cwd && remoteBridge?.canCaptureRemoteFiles()) await prepareRemoteFileRun?.(options.sessionId, existingSession.cwd);
+        const turnIsPlan = containsPlanModePrompt(continuationSystemPrompt);
+        const fileBaseline = reservation.tracksPrompt && existingSession?.cwd && remoteBridge?.canCaptureRemoteFiles()
+          ? prepareRemoteFileRun?.(options.sessionId, existingSession.cwd) : undefined;
+        const deferBaseline = !options.editRequest && !execution?.commandId;
+        // DSH awaits the original promise before activation. A cancelled preparation may never reach DSH.
+        if (deferBaseline) void fileBaseline?.catch(() => {});
+        const [turnMediaSelection, hydratedContinueMediaReferences] = await Promise.all([
+          mediaDefaults.turn({
+            selection: normalizeMediaSelectionState(options.mediaSelection),
+            isPlan: turnIsPlan,
+            explicitSkillIds: options.activeSkillIds,
+            inheritedSkillIds: options.inheritedSkillIds,
+          }),
+          hydrateStagedMediaReferences(options.mediaReferences),
+          deferBaseline ? undefined : fileBaseline,
+        ]);
         assertDispatchCurrent();
         const imageAttachments = getCoworkImageOriginals().retain(options.sessionId, options.imageAttachments);
-
-        const turnIsPlan = containsPlanModePrompt(continuationSystemPrompt);
-        const turnMediaSelection = await mediaDefaults.turn({
-          selection: normalizeMediaSelectionState(options.mediaSelection),
-          isPlan: turnIsPlan,
-          explicitSkillIds: options.activeSkillIds,
-          inheritedSkillIds: options.inheritedSkillIds,
-        });
         if (!isMediaAccountScopeSnapshotCurrent(requestAccountScope, getCurrentMediaAccountScope())) {
           return { success: false, error: t('authAccountChanged') };
         }
@@ -11736,24 +11770,8 @@ if (!gotTheLock) {
           mediaGenerationEntitled: cachedMediaGenerationEntitled,
         });
         const { workflowKind, mediaSelection: normalizedMediaSelection } = skinTurn;
-        if (requestAccountScope) {
-          mediaTurnAccountScopeBySession.set(options.sessionId, requestAccountScope);
-        } else {
-          mediaTurnAccountScopeBySession.delete(options.sessionId);
-        }
-        if (
-          requestAccountScope
-          && normalizedMediaSelection
-        ) {
-          mediaSelectionBySession.set(
-            options.sessionId,
-            bindAccountValue(normalizedMediaSelection, requestAccountScope),
-          );
-        } else {
-          mediaSelectionBySession.delete(options.sessionId);
-        }
+        bindSessionMediaTurn(options.sessionId, requestAccountScope, normalizedMediaSelection);
 
-        const hydratedContinueMediaReferences = await hydrateStagedMediaReferences(options.mediaReferences);
         if (hydratedContinueMediaReferences?.length) {
           mediaReferencesBySession.set(options.sessionId, hydratedContinueMediaReferences);
         } else {
@@ -11809,18 +11827,19 @@ if (!gotTheLock) {
           return { success: true };
         }
         const previousUsage = getTaskUsageAnalytics().context(options.sessionId);
-        if (preparation.signal.aborted) return { success: !execution?.commandId };
+        if (preparation.signal.aborted) return { success: !execution?.commandId, cancelled: true };
         if (options.retryMessageId) {
           if (preparingContinuations.get(options.sessionId) !== preparation) return { success: false, error: t('coworkUnsentRetryUnavailable') };
           getRetryableUserMessage(coworkStoreInstance, options.sessionId, options.retryMessageId, submissionOwner(requestAccountScope));
         }
         assertRemoteExecutionPermit();
-        const submission = reservation.prepare(getCurrentRemoteOwner, retryRequestId ?? (options.submissionId ? `desktop-${options.submissionId}` : undefined), runtime.supportsRemoteTurns());
+        const submission = reservation.prepare(getCurrentRemoteOwner, retryRequestId ?? (options.submissionId ? desktopRequestId(options.submissionId) : undefined), runtime.supportsRemoteTurns());
         const completion = runtime
           .continueSession(options.sessionId, options.prompt, {
             submissionOwner: submissionOwner(requestAccountScope),
             checkAccount: reservation.tracksPrompt ? () => checkSubmissionAccount(requestAccountScope) : assertDispatchCurrent,
             ...submission.options,
+            fileBaseline: deferBaseline ? fileBaseline : undefined,
             skipInitialUserMessage: Boolean(retryRequestId),
             localMediaAttachments: options.localMediaAttachments,
             analytics: options.analytics,

@@ -179,11 +179,13 @@ export function createDshMediaGenerationProvider(
         context.signal?.throwIfAborted();
         const result = await submit(request);
         const status = result.details?.status;
-        if (video && args.action === MediaGenerationAction.Status && !result.isError
+        if (args.action === MediaGenerationAction.Status && !result.isError
           && status === MediaTaskStatus.Succeeded && result.details?.deliveryStatus === MediaDeliveryStatus.Saved) {
           return {
             ...result, details: compactMediaDetails(result.details),
-            content: [...result.content, { type: 'text', text: 'The desktop has saved this video. For a generation-only request, finish by sharing the file link above directly.' }],
+            content: [...result.content, { type: 'text', text: video
+              ? 'The desktop has saved this video. For a generation-only request, finish by sharing the file link above directly.'
+              : 'The desktop has verified and saved this image. For a generation-only request, finish now with the exact Markdown file link above. Only inspect or transform the file when the user asks for that additional work.' }],
           };
         }
         if (args.action !== MediaGenerationAction.Status || result.isError || typeof status !== 'string'

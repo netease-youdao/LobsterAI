@@ -543,6 +543,7 @@ describe('DshBootstrap.syncAllConfig', () => {
     expect(syncHostToolsSpy.mock.calls[0][0]).toEqual([]);
 
     config = {
+      ...DEFAULT_DECISION_MODEL_CONFIG,
       enabled: true,
       provider: DecisionModelProvider.Compatible,
       endpoint: 'http://127.0.0.1:41999/v1/systemone',

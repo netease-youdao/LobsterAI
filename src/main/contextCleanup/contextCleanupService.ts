@@ -20,6 +20,7 @@ import type {
   ContextCleanupTargetItem,
   ContextCleanupUndoResult,
 } from '../../shared/contextCleanup/types';
+import { t } from '../i18n';
 import type { CapabilityUsageKvStore, CapabilityUsageStore } from './capabilityUsageStore';
 import { makeUsageKey } from './capabilityUsageStore';
 import {
@@ -295,7 +296,7 @@ export class ContextCleanupService {
       });
     }
 
-    // 3. Experimental Jev Decision Model
+    // 3. Experimental decision model (the historical item ID is retained).
     if (decisionModelActive) {
       const idle = evaluateIdle(
         CleanupCapabilityKind.DecisionModel,
@@ -306,7 +307,7 @@ export class ContextCleanupService {
         candidates.push({
           kind: CleanupCapabilityKind.DecisionModel,
           id: DECISION_MODEL_JEV_ITEM_ID,
-          name: 'Jev (decision_evaluate)',
+          name: t('decisionModelDisplayName'),
           description: '',
           estimatedTokens: estimateDecisionEvaluateTokens(),
           lastUsedAt: idle.lastUsedAt,

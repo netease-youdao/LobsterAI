@@ -40,6 +40,27 @@ const fixture = () => {
 };
 
 describe('MediaDefaultPolicyManager', () => {
+  test('binds the same default selection at IM dispatch and rejects a later login', async () => {
+    const { manager, context } = fixture();
+    const bind = vi.fn();
+    const turn = await manager.prepareImTurn(bind);
+    expect(turn.mediaSelection.imageModelId).toBe('default-image');
+    expect(bind).not.toHaveBeenCalled();
+    turn.bindMediaTurn();
+    expect(bind).toHaveBeenCalledExactlyOnceWith(context.scope, turn.mediaSelection);
+    context.scope = { ...context.scope, accountGeneration: context.scope.accountGeneration + 1 };
+    expect(turn.bindMediaTurn).toThrow('Media account changed');
+    expect(bind).toHaveBeenCalledTimes(1);
+  });
+
+  test('respects an explicitly disabled image preference on IM', async () => {
+    const { manager } = fixture();
+    await manager.update(owner, MediaType.Image, { mode: MediaPreferenceMode.Off });
+    const { mediaSelection } = await manager.prepareImTurn(vi.fn());
+    expect(mediaSelection.imageModelId).toBeUndefined();
+    expect(mediaSelection.mode).toBe(MediaSelectionMode.Video);
+  });
+
   test('imports scoped preferences before either account opens the picker and preserves later edits', () => {
     const f = fixture();
     const other = 'enterprise:71:9';

@@ -227,7 +227,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const [agentHeroMetaRevision, setAgentHeroMetaRevision] = useState(0);
   // Track if we're starting/continuing a session to prevent duplicate submissions
   const isStartingRef = useRef(false);
-  const isContinuingRef = useRef(false);
+  const continuingSessions = useRef(new Set<string>());
   // Track pending start request so stop can cancel delayed startup.
   const pendingStartRef = useRef<{
     requestId: number;
@@ -737,6 +737,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     localInput?: CoworkLocalInput,
     titleInput?: string,
     stagedAttachments?: CoworkStagedAttachmentInput[],
+    submissionId?: string,
   ) => {
     if (!currentSession) return false;
     // A rejected start only exists in the optimistic UI, not in the database.
@@ -749,13 +750,14 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       );
     }
     // Prevent duplicate submissions
-    if (isContinuingRef.current) return false;
+    if (continuingSessions.current.has(currentSession.id)) return false;
     if (openClawStatus && !isOpenClawReadyForSession(openClawStatus)) {
       window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('coworkErrorEngineNotReady') }));
       return false;
     }
 
-    isContinuingRef.current = true;
+    // Tracked composer submissions already reserve their own ID before attachment preparation.
+    if (!submissionId) continuingSessions.current.add(currentSession.id);
     try {
       console.log('[CoworkView] handleContinueSession called', {
         hasImageAttachments: !!imageAttachments,
@@ -788,6 +790,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
       const sent = await coworkService.continueSession({
         sessionId: currentSession.id,
+        submissionId,
         prompt,
         systemPrompt: combinedSystemPrompt,
         activeSkillIds: displayDirectSkillIds.length > 0 ? displayDirectSkillIds : undefined,
@@ -804,15 +807,20 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         selectedTextSnippets,
         browserAnnotations,
       });
-      if (sent && (sessionSkillIds.length > 0 || sessionKitIds.length > 0)) {
-        dispatch(clearActiveSkills());
-        dispatch(clearActiveKits());
-        dispatch(setDraftKitIds({ draftKey: currentSession.id, kitIds: [] }));
-        dispatch(setDraftSkillIds({ draftKey: currentSession.id, skillIds: [] }));
+      const latest = store.getState();
+      if (sent && latest.cowork.currentSession?.id === currentSession.id) {
+        if (sessionSkillIds.length && latest.skill.activeSkillIds === activeSkillIds) {
+          dispatch(clearActiveSkills());
+          dispatch(setDraftSkillIds({ draftKey: currentSession.id, skillIds: [] }));
+        }
+        if (sessionKitIds.length && latest.kit.activeKitIds === activeKitIds) {
+          dispatch(clearActiveKits());
+          dispatch(setDraftKitIds({ draftKey: currentSession.id, kitIds: [] }));
+        }
       }
       return sent;
     } finally {
-      isContinuingRef.current = false;
+      if (!submissionId) continuingSessions.current.delete(currentSession.id);
     }
   };
 

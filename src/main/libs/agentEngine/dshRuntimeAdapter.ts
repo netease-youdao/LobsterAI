@@ -38,6 +38,7 @@ import { CoworkBtwStatus } from '../../../shared/cowork/btw';
 import {
   ASK_USER_QUESTION_TOOL_NAME,
   CoworkSessionSource,
+  desktopSubmissionMessageId,
 } from '../../../shared/cowork/constants';
 import {
   buildCoworkErrorDetail,
@@ -220,6 +221,7 @@ export interface DshCoworkStorePort {
       metadata?: Record<string, unknown>;
     },
     timestamp?: number,
+    options?: { id?: string },
   ): CoworkMessage;
   updateMessageContent(
     sessionId: string,
@@ -1301,6 +1303,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       imageAttachments: options.imageAttachments,
       stagedAttachments: options.stagedAttachments,
       mediaInstruction: buildDshMediaTurnInstruction(options.mediaSelection, options.mediaReferences, options.workflowKind),
+      bindMediaTurn: options.bindMediaTurn,
       mediaReferences: options.mediaReferences,
       localMediaAttachments: options.localMediaAttachments,
       agentId: options.agentId,
@@ -1315,6 +1318,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   ): Promise<void> {
     await withLocalGoalCommand(sessionId, prompt, () => this.runTurn(sessionId, prompt, {
       isContinue: true,
+      fileBaseline: options.fileBaseline,
       imSessionTitle: options.imSessionTitle,
       imDeliveryInstruction: options.imDeliveryInstruction,
       retryContext: this.retryContext(options),
@@ -1335,6 +1339,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       imageAttachments: options.imageAttachments,
       stagedAttachments: options.stagedAttachments,
       mediaInstruction: buildDshMediaTurnInstruction(options.mediaSelection, options.mediaReferences, options.workflowKind),
+      bindMediaTurn: options.bindMediaTurn,
       mediaReferences: options.mediaReferences,
       localMediaAttachments: options.localMediaAttachments,
     }));
@@ -3408,6 +3413,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     prompt: string,
     params: {
       isContinue: boolean;
+      fileBaseline?: Promise<void>;
       imSessionTitle?: string;
       imDeliveryInstruction?: string;
       remoteTurn?: CoworkStartOptions['remoteTurn'];
@@ -3429,6 +3435,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       imageAttachments?: CoworkStartOptions['imageAttachments'];
       stagedAttachments?: CoworkStagedAttachmentInput[];
       mediaInstruction?: string;
+      bindMediaTurn?: () => void;
       mediaReferences?: CoworkStartOptions['mediaReferences'];
       localMediaAttachments?: CoworkStartOptions['localMediaAttachments'];
       agentId?: string;
@@ -3441,6 +3448,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     this.messageEditing?.assertCanSend(sessionId, params.requestId);
     if (this.desktopStops.isPending(sessionId)) throw new Error(t('dshStopAwaitingConfirmation'));
     const requestId = params.requestId || randomUUID();
+    const desktopMessageId = params.isContinue ? desktopSubmissionMessageId(requestId) : undefined;
     const session = this.store.getSession(sessionId);
     if (!session) {
       throw new Error(`Cowork session "${sessionId}" not found`);
@@ -3538,7 +3546,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           type: 'user',
           content: persistedContent,
           metadata: userMetadata,
-        });
+        }, undefined, desktopMessageId ? { id: desktopMessageId } : undefined);
         this.emit('message', sessionId, turnUserMessage);
       } else {
         turnUserMessage = this.store.getLatestUserMessage?.(sessionId)
@@ -3981,7 +3989,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
       // A managed MCP package may have finished installing while we prepared
       // the session. Let DSH register its tools before the model samples them.
-      await this.waitForMcpConnections?.(abortController.signal);
+      await Promise.all([this.waitForMcpConnections?.(abortController.signal), params.fileBaseline]);
       if (abortController.signal.aborted) return;
 
       const turn = this.createActiveTurnState({
@@ -4036,6 +4044,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
       const clientTimeZone = resolveLocalTimeZone();
       const modelSupportsImage = modelSelection?.supportsImage !== false;
+      let accepted = false;
       try {
         const { admission, resolved: resolvedStaged } = await submitDshPromptWithStagedAttachments({
           stageService: this.attachmentStageService,
@@ -4054,6 +4063,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
               ...(clientTimeZone ? { clientTimeZone } : {}),
             }, () => this.ensureReadyClient(abortController.signal), abortController.signal, params.checkAccount, () => {
               assertAgentSettingsLocalWriteAllowed(agentId);
+              params.bindMediaTurn?.();
               return submissionEvidence?.beforeDispatch(dshSessionId, requestId);
             }, submissionEvidence && this.supportsRemoteTurns() ? async owner => {
               const proof = await owner.callOps(DshOpsAction.InspectRemoteTurn,
@@ -4065,6 +4075,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           },
         });
         if (abortController.signal.aborted) return;
+        accepted = admission.accepted === true;
         turn.admission = undefined;
         if (admission.accepted === false) {
           this.setDeliveryOutcome(sessionId, turn.userMessageId, DshDeliveryOutcome.Unsent);
@@ -4076,8 +4087,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           this.emit('sessionStopped', sessionId, { runIds: [], startedAt: turn.startedAt });
           return;
         }
-        if (submissionEvidence && admission.accepted === true) {
-          submissionEvidence.onAccepted(dshSessionId, requestId);
+        if (accepted) {
+          submissionEvidence?.onAccepted(dshSessionId, requestId);
           this.emit(CoworkRuntimeDiagnosticEvent.ExecutionAccepted, sessionId, requestId);
         }
         if (params.onAccepted && admission.accepted !== true) throw new Error('The DSH host did not accept the replacement message.');
@@ -4117,6 +4128,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           this.emit('sessionStopped', sessionId, { runIds: [], startedAt: turn.startedAt });
           return;
         }
+        if (desktopMessageId && !accepted) {
+          this.setDeliveryOutcome(sessionId, turn.userMessageId, turn.admission ? DshDeliveryOutcome.Unconfirmed : DshDeliveryOutcome.Unsent);
+        }
         const msg = error instanceof Error ? error.message : String(error);
         this.store.updateSession(sessionId, { status: 'error' });
         this.emit('sessionStatus', sessionId, 'error');
@@ -4145,6 +4159,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         this.emit('sessionStatus', sessionId, 'idle');
         this.emit('sessionStopped', sessionId, { runIds: [], startedAt: starting.since });
         return;
+      }
+      if (desktopMessageId && this.startingTurns.get(sessionId) === starting && !abortController.signal.aborted) {
+        this.setDeliveryOutcome(sessionId, starting.messageId, DshDeliveryOutcome.Unsent);
       }
       throw error;
     } finally {

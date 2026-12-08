@@ -225,6 +225,38 @@ describe('resolveCloudSyncCardStatus', () => {
     });
   });
 
+  test('renders calm reconnecting badge while a transient server-unavailable blip is settling, but never suppresses fatal errors', () => {
+    const settling = resolveCloudSyncCardStatus(
+      connectedState({
+        connected: false,
+        connectionStatus: RemoteConnectionStatus.Offline,
+        connectionReason: RemoteConnectionReason.ServerUnavailable,
+      }),
+      null,
+      { settling: true },
+    );
+    expect(settling).toEqual({
+      badgeTone: SettingsStatusTone.Progress,
+      badgeLabel: i18nService.t('remoteReconnecting'),
+      syncNotice: null,
+    });
+
+    const credentialInvalid = resolveCloudSyncCardStatus(
+      connectedState({
+        connected: false,
+        connectionStatus: RemoteConnectionStatus.Offline,
+        errorCode: 47013,
+      }),
+      null,
+      { settling: true },
+    );
+    expect(credentialInvalid.syncNotice).toEqual({
+      tone: SyncNoticeTone.Danger,
+      message: i18nService.t('remoteCredentialInvalid'),
+      action: SyncNoticeAction.Reconnect,
+    });
+  });
+
   test('describes unfinished auto-sync tasks calmly with count and detail toggle while keeping header active', () => {
     const status = resolveCloudSyncCardStatus(
       connectedState({
@@ -646,7 +678,7 @@ describe('CloudSyncSettingsCard', () => {
     expect(openFolder).toHaveBeenCalledOnce();
   });
 
-  test('displays syncable counts and replaces sync CTA with calm local-only note when only ineligible legacy records remain', () => {
+  test('displays syncable counts and hides the legacy sync row cleanly when only ineligible legacy records remain', () => {
     harness.summarySnapshot.summary = legacySummary({
       unassociatedSessionCount: 2457,
       unassociatedAgentCount: 14,
@@ -671,7 +703,7 @@ describe('CloudSyncSettingsCard', () => {
     });
     const htmlIneligibleOnly = renderCard();
     expect(htmlIneligibleOnly).not.toContain(i18nService.t('cloudSyncLegacyRowAction'));
-    expect(htmlIneligibleOnly).toContain(i18nService.t('cloudSyncLegacyLocalOnlyNote').replace('{count}', '41'));
+    expect(htmlIneligibleOnly).not.toContain(i18nService.t('cloudSyncLegacyLocalOnlyNote').replace('{count}', '41'));
   });
 
   test('explains tasks and custom Agents created while Cloud Sync was off in the legacy row hint', () => {

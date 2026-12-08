@@ -204,6 +204,7 @@ export type CoworkStartOptions = {
   localMediaAttachments?: CoworkLocalMediaAttachment[];
   agentId?: string;
   mediaSelection?: CoworkMediaSelection;
+  bindMediaTurn?: () => void;
   workflowKind?: SkinWorkflowKind;
   mediaReferences?: CoworkMediaAttachmentRef[];
   selectedTextSnippets?: CoworkSelectedTextSnippet[];
@@ -211,6 +212,8 @@ export type CoworkStartOptions = {
 };
 
 export type CoworkContinueOptions = {
+  /** Desktop file discovery must finish before the native turn can write to the workspace. */
+  fileBaseline?: Promise<void>;
   imPlatform?: RetainedImPlatform;
   imSessionTitle?: string;
   imDeliveryInstruction?: string;
@@ -237,6 +240,7 @@ export type CoworkContinueOptions = {
   stagedAttachments?: CoworkStagedAttachmentInput[];
   localMediaAttachments?: CoworkLocalMediaAttachment[];
   mediaSelection?: CoworkMediaSelection;
+  bindMediaTurn?: () => void;
   workflowKind?: SkinWorkflowKind;
   mediaReferences?: CoworkMediaAttachmentRef[];
   selectedTextSnippets?: CoworkSelectedTextSnippet[];

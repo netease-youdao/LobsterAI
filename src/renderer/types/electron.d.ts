@@ -1034,6 +1034,7 @@ interface IElectronAPI {
     getConfig: () => Promise<DecisionModelConfigView>;
     saveConfig: (update: DecisionModelConfigUpdate) => Promise<DecisionModelConfigView>;
     testConnection: (draft: DecisionModelConfigUpdate) => Promise<DecisionModelTestResult>;
+    discoverModels: (draft: DecisionModelConfigUpdate) => Promise<ProviderModelDiscoveryResult>;
   };
   contextCleanup: {
     scan: (options?: { idleDays?: number }) => Promise<{
@@ -1212,6 +1213,7 @@ interface IElectronAPI {
       session?: CoworkSession;
       error?: string;
       code?: string;
+      cancelled?: boolean;
       engineStatus?: OpenClawEngineStatus;
     }>;
     submitBtw: (options: CoworkBtwSubmitRequest) => Promise<CoworkBtwSubmitResponse>;
@@ -1547,6 +1549,10 @@ interface IElectronAPI {
     onMediaStatusPollUpdate?: (
       callback: (data: { sessionId: string; toolCallId: string; details: Record<string, unknown> }) => void,
     ) => () => void;
+    getSubmissionReceipt: (sessionId: string, submissionId: string) => Promise<{
+      state: import('../../shared/cowork/constants').CoworkSubmissionReceiptState; message?: CoworkMessage;
+    }>;
+    onStreamSubmissionAccepted?: (callback: (data: { sessionId: string; requestId: string }) => void) => () => void;
     onStreamSessionStatus: (
       callback: (data: { sessionId: string; status: CoworkSessionStatus }) => void,
     ) => () => void;

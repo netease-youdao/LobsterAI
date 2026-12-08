@@ -1,7 +1,5 @@
-// IPC + tool wiring for the experimental Jev decision model. The API key never
-// enters openclaw.json: OpenClaw reaches the model only through the loopback
-// bridge, and main makes the provider request. Keeps all decision model wiring
-// out of main.ts except one register call.
+// IPC + tool wiring for System One decision models. Provider requests and
+// credentials stay in main; DSH reaches the model through the host tool bridge.
 
 import { ipcMain, session } from 'electron';
 
@@ -19,6 +17,7 @@ import {
   normalizeDecisionModelConfig,
   toDecisionModelConfigView,
 } from '../../libs/decisionModelConfig';
+import { discoverDecisionModels } from '../../libs/decisionModelDiscovery';
 import { handleDecisionToolRequest } from '../../libs/decisionModelTool';
 import type { DecisionToolHandler } from '../../libs/mcpBridgeServer';
 
@@ -62,6 +61,9 @@ export function registerDecisionModelHandlers(deps: DecisionModelHandlerDeps): v
     if (!canSaveDecisionModelEndpoint(next, previous.endpoint)) {
       throw new Error(t('decisionModelErrorInvalidEndpoint'));
     }
+    if (next.enabled && !next.model) {
+      throw new Error(t('decisionModelErrorMissingModel'));
+    }
     store.set(DECISION_MODEL_CONFIG_STORE_KEY, next);
 
     // The key and provider are read on every call, so only switching the
@@ -81,5 +83,23 @@ export function registerDecisionModelHandlers(deps: DecisionModelHandlerDeps): v
   ipcMain.handle(DecisionModelIpcChannel.TestConnection, async (_event, draft: unknown) => {
     const candidate = applyDecisionModelConfigUpdate(readDecisionModelConfig(deps.getStore()), draft);
     return testDecisionModelConnection(candidate, { fetch: sessionFetch });
+  });
+
+  ipcMain.handle(DecisionModelIpcChannel.DiscoverModels, async (_event, draft: unknown) => {
+    const candidate = applyDecisionModelConfigUpdate(readDecisionModelConfig(deps.getStore()), draft);
+    const result = await discoverDecisionModels(candidate, {
+      fetch: (url, init) => session.defaultSession.fetch(url, init),
+    });
+    if (result.ok === true) {
+      console.log(
+        `[DecisionModel] discovered ${result.models.length} model(s) via ${candidate.provider}`,
+      );
+    } else if ('code' in result) {
+      const detailSuffix = result.detail ? ` — ${result.detail}` : '';
+      console.warn(
+        `[DecisionModel] model discovery failed via ${candidate.provider}: [${result.code}] ${result.message}${detailSuffix}`,
+      );
+    }
+    return result;
   });
 }

@@ -11,6 +11,7 @@ interface ConversationScrollAnchorOptions {
   messagesOffset: number;
   scrollContainerRef: RefObject<HTMLElement | null>;
   canRestore: () => boolean;
+  isPageReady?: () => boolean;
   loadMessages: (beforePrepend: (newOffset: number) => boolean) => Promise<boolean>;
 }
 
@@ -92,7 +93,9 @@ export function useConversationScrollAnchor(options: ConversationScrollAnchorOpt
     requestRef.current = request;
     if (automatic) automaticAttemptRef.current = request;
     isLoadingMoreMessagesRef.current = true;
-    setIsLoadingMoreMessages(true);
+    // A staged page can commit in this event. Rendering a loading row first would
+    // reconcile the whole transcript an extra time during the scroll gesture.
+    if (!current.isPageReady?.()) setIsLoadingMoreMessages(true);
     let loaded = false;
     try {
       loaded = await current.loadMessages((newOffset) => {
@@ -103,9 +106,8 @@ export function useConversationScrollAnchor(options: ConversationScrollAnchorOpt
         const container = latest.scrollContainerRef.current;
         request.anchor = container && latest.canRestore() ? captureConversationScrollAnchor(container) : null;
         readingAnchorRef.current = request.anchor;
-        // The leading partial turn can acquire a new React key during prepend.
-        // Keep the anchor's content mounted through that commit, even if its
-        // new wrapper initially lies outside the lazy-render viewport.
+        // Keep the anchor mounted even if inserting earlier turns moves its
+        // wrapper outside the lazy-render viewport before layout settles.
         setAnchorMessageId(request.anchor?.candidates[0]?.messageId ?? null);
         return true;
       });

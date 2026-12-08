@@ -627,6 +627,8 @@ contextBridge.exposeInMainWorld('electron', {
     saveConfig: (update: DecisionModelConfigUpdate) => ipcRenderer.invoke(DecisionModelIpcChannel.SaveConfig, update),
     testConnection: (draft: DecisionModelConfigUpdate) =>
       ipcRenderer.invoke(DecisionModelIpcChannel.TestConnection, draft),
+    discoverModels: (draft: DecisionModelConfigUpdate) =>
+      ipcRenderer.invoke(DecisionModelIpcChannel.DiscoverModels, draft),
   },
   contextCleanup: {
     scan: (options?: { idleDays?: number }) => ipcRenderer.invoke(ContextCleanupIpcChannel.Scan, options),
@@ -1195,6 +1197,13 @@ contextBridge.exposeInMainWorld('electron', {
       const handler = (_event: any, data: { sessionId: string; toolCallId: string; details: Record<string, unknown> }) => callback(data);
       ipcRenderer.on(CoworkIpcChannel.MediaStatusPollUpdate, handler);
       return () => ipcRenderer.removeListener(CoworkIpcChannel.MediaStatusPollUpdate, handler);
+    },
+    getSubmissionReceipt: (sessionId: string, submissionId: string) =>
+      ipcRenderer.invoke(CoworkIpcChannel.GetSubmissionReceipt, sessionId, submissionId),
+    onStreamSubmissionAccepted: (callback: (data: { sessionId: string; requestId: string }) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, data: { sessionId: string; requestId: string }) => callback(data);
+      ipcRenderer.on(CoworkIpcChannel.StreamSubmissionAccepted, handler);
+      return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamSubmissionAccepted, handler);
     },
     onStreamSessionStatus: (callback: (data: { sessionId: string; status: string }) => void) => {
       const handler = (_event: any, data: { sessionId: string; status: string }) => callback(data);

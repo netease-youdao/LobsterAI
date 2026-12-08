@@ -727,6 +727,7 @@ describe('wireDshHostBridge', () => {
 
     // 2. Enabled: syncDynamicHostTools registers decision_evaluate and fallback dispatches it.
     config = {
+      ...DEFAULT_DECISION_MODEL_CONFIG,
       enabled: true,
       provider: DecisionModelProvider.Compatible,
       endpoint: 'http://127.0.0.1:41999/v1/systemone',

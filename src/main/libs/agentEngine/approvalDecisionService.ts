@@ -148,10 +148,11 @@ export class ApprovalDecisionService {
   private readonly continuationTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private incompleteEvidence = false;
   private readonly unreadableSessions = new Set<string>();
+  private pendingRecords: Map<string, RecordEntry> | null = null;
 
   constructor(private readonly options: Options) {
     const records = this.records();
-    options.persistence.transaction(() => {
+    this.runTransaction(() => {
       for (const record of records) {
         if (record.state.status === 'pending' && record.state.resolution.phase === 'idle') {
           record.needsValidation = true;
@@ -166,6 +167,11 @@ export class ApprovalDecisionService {
         } else this.save(record, false);
       }
     });
+    const pending = new Map<string, RecordEntry>();
+    for (const record of records) {
+      if (record.state.status === 'pending') pending.set(record.pending.requestId, clone(record));
+    }
+    this.pendingRecords = pending;
   }
 
   supportsDualApproval(): boolean {
@@ -198,7 +204,7 @@ export class ApprovalDecisionService {
     const changed = configuration.enabled !== this.configuration.enabled || configuration.projectionSupported !== this.configuration.projectionSupported;
     this.configuration = configuration;
     if (!changed && !force) return;
-    this.options.persistence.transaction(() => {
+    this.runTransaction(() => {
       for (const record of this.records()) {
         if (record.state.status !== 'pending' || record.state.resolution.phase !== 'idle') continue;
         const allowed = this.canOfferRemote(record);
@@ -238,14 +244,19 @@ export class ApprovalDecisionService {
         status: 'pending', resolvedAt: null, resolution: { phase: 'idle', source: null, confirmedDecision: null, confirmedAt: null },
       } };
     record.state.remoteAllowed = this.canOfferRemote(record);
-    this.options.persistence.transaction(() => this.save(record, false));
+    this.runTransaction(() => this.save(record, false));
     return clone(record.state);
   }
 
   getState(requestId: string): ApprovalState | null { const r = this.read(requestId); return r ? clone(r.state) : null; }
   getPending(requestId: string): PendingApprovalEntry | null { return this.read(requestId)?.pending ?? null; }
   listPending(): Array<{ sessionId: string; request: PermissionRequest }> {
-    return this.records().filter(r => r.state.status === 'pending').map(r => ({ sessionId: r.pending.sessionId, request: { ...r.permission, approval: clone(r.state) } }));
+    const pendingMap = this.getPendingRecordMap();
+    const pending: Array<{ sessionId: string; request: PermissionRequest }> = [];
+    for (const record of pendingMap.values()) {
+      pending.push({ sessionId: record.pending.sessionId, request: { ...record.permission, approval: clone(record.state) } });
+    }
+    return pending;
   }
   getSubmission(submissionId: string): ApprovalDecisionOutcome | null {
     const index = this.options.persistence.get<SubmissionIndex>(`approvalSubmission:${submissionId}`);
@@ -271,7 +282,7 @@ export class ApprovalDecisionService {
     if (!record) return Promise.resolve({ kind: 'known_not_applied', reason: 'APPROVAL_STALE' });
     const failure = this.checkNewSubmission(record, opts);
     if (failure) return Promise.resolve(outcome('known_not_applied', this.read(requestId) ?? record, failure));
-    this.options.persistence.transaction(() => {
+    this.runTransaction(() => {
       record = this.read(requestId)!;
       const baseVersion = record.state.approvalVersion;
       record.submission = { id: opts.submissionId, source: opts.source, decision, contentHash: hash,
@@ -320,7 +331,7 @@ export class ApprovalDecisionService {
       if (!client && !this.options.native) return this.notSent(record, options.submissionId, 'GATEWAY_UNAVAILABLE');
       if (options.source === 'mobile' && (!this.configuration.enabled || !this.configuration.projectionSupported || !this.supportsDualApproval() || record.bootId !== (this.contract?.bootId ?? null) || this.options.isPolicyCurrent?.(record) === false)) return this.notSent(record, options.submissionId, 'GATEWAY_CHANGED');
       options.onDispatch?.();
-      this.options.persistence.transaction(() => {
+      this.runTransaction(() => {
         record = this.read(id)!;
         record.submission!.phase = 'dispatching'; record.submission!.dispatchedAt = nowIso();
         this.save(record, false);
@@ -329,7 +340,7 @@ export class ApprovalDecisionService {
       if (this.options.native) {
         const receipt = await this.options.native.dispatch(id, sub.decision, sub.id);
         if (receipt === 'unknown') throw new Error('DSH did not confirm the decision.');
-        this.options.persistence.transaction(() => {
+        this.runTransaction(() => {
           record = this.read(id)!;
           if (record.submission?.id !== options.submissionId) return;
           record.submission.applied = receipt === 'applied';
@@ -341,7 +352,7 @@ export class ApprovalDecisionService {
         const result = await client.request<{ applied: boolean; approval: unknown }>('approval.resolve', { id, kind: record.pending.kind, decision: sub.decision }, { timeoutMs: 5000 });
         const snapshot = this.parseSnapshot(record, result.approval);
         if (typeof result.applied !== 'boolean' || !snapshot || snapshot.status === 'pending') throw new Error('Unverified approval response');
-        this.options.persistence.transaction(() => {
+        this.runTransaction(() => {
           record = this.read(id)!;
           if (record.submission?.id === options.submissionId) record.submission.applied = result.applied && snapshot.decision === publicDecision(record.submission.decision);
           this.mergeSnapshot(record, snapshot, record.submission?.applied ? options.source : 'unknown');
@@ -357,7 +368,7 @@ export class ApprovalDecisionService {
     } catch (error) {
       const record = this.read(id)!;
       if (!sent) return this.notSent(record, options.submissionId, 'BEFORE_DISPATCH_REJECTED');
-      this.options.persistence.transaction(() => {
+      this.runTransaction(() => {
         if (record.submission?.id === options.submissionId && record.submission.applied === null) {
           record.submission.phase = 'unknown';
           if (record.state.status === 'pending') record.state.resolution.phase = 'unknown';
@@ -372,7 +383,7 @@ export class ApprovalDecisionService {
 
   private notSent(record: RecordEntry, submissionId: string, reason: string): ApprovalDecisionOutcome {
     let result: ApprovalDecisionOutcome;
-    this.options.persistence.transaction(() => {
+    this.runTransaction(() => {
       const index = this.options.persistence.get<SubmissionIndex>(`approvalSubmission:${submissionId}`);
       if (record.submission?.id === submissionId && record.submission.phase === 'reserved') {
         record.submission.applied = false;
@@ -410,7 +421,7 @@ export class ApprovalDecisionService {
     if (!record) return existing;
     if (this.options.native && record.submission?.dispatchedAt) {
       if (await this.options.native.reconcile(record.pending.requestId, submissionId)) {
-        this.options.persistence.transaction(() => {
+        this.runTransaction(() => {
           const current = this.read(record.pending.requestId)!;
           if (current.submission?.id !== submissionId) return;
           current.submission.applied = true;
@@ -459,7 +470,7 @@ export class ApprovalDecisionService {
         current.bootId = this.contract?.bootId ?? null;
         current.needsValidation = false; current.state.resolution.phase = 'idle';
         current.state.remoteAllowed = this.canOfferRemote(current);
-        this.options.persistence.transaction(() => this.save(current, true));
+        this.runTransaction(() => this.save(current, true));
       }
     } catch { /* Missing/expired request, timeout and unavailable query never prove non-execution. */ }
     finally { this.recovery.delete(record.pending.requestId); }
@@ -493,7 +504,7 @@ export class ApprovalDecisionService {
   }
 
   private confirm(record: RecordEntry, decision: 'approve' | 'deny', confirmedAt: string, source: ApprovalState['resolution']['source']): void {
-    this.options.persistence.transaction(() => {
+    this.runTransaction(() => {
       const previous = record.state.resolution.confirmedDecision;
       if (previous && previous !== decision) {
         record.conflict = true;
@@ -532,7 +543,7 @@ export class ApprovalDecisionService {
       if (lane && lane.phase !== 'confirmed') return;
       const members = records.filter(r => r.pending.sessionId === record.pending.sessionId
         && r.bindingHash === record.bindingHash && r.continuation === 'prepared').map(r => r.pending.requestId);
-      this.options.persistence.transaction(() => {
+      this.runTransaction(() => {
         this.options.persistence.put(laneKey, { phase: 'dispatching', bindingHash: record.bindingHash, members, dispatchedAt: nowIso() });
         for (const id of members) { const member = this.read(id)!; member.continuation = 'dispatching'; this.save(member, false); }
       });
@@ -544,12 +555,12 @@ export class ApprovalDecisionService {
           || evidence.some(r => r.pending.sessionId === current.pending.sessionId && r.state.status === 'pending')) throw new Error('Approval continuation binding changed');
       };
       void this.options.continueSession(record.pending.sessionId, record.state.resolution.confirmedDecision!, beforeDispatch).then(() => {
-        this.options.persistence.transaction(() => {
+        this.runTransaction(() => {
           this.options.persistence.put(laneKey, { phase: 'confirmed', bindingHash: record.bindingHash, members });
           for (const id of members) { const member = this.read(id)!; member.continuation = 'confirmed'; this.save(member, false); }
         });
       }).catch(() => {
-        this.options.persistence.transaction(() => {
+        this.runTransaction(() => {
           this.options.persistence.put(laneKey, { phase: 'unknown', bindingHash: record.bindingHash, members });
           for (const id of members) { const member = this.read(id)!; member.continuation = 'unknown'; this.save(member, false); }
         });
@@ -564,8 +575,11 @@ export class ApprovalDecisionService {
   dispose(): void { for (const timer of this.continuationTimers.values()) clearTimeout(timer); this.continuationTimers.clear(); }
 
   expire(now = Date.now()): void {
-    for (const record of this.records()) {
-      if (record.state.status !== 'pending' || record.expiresAtMs === null || record.expiresAtMs > now || record.submission?.dispatchedAt) continue;
+    const pendingMap = this.getPendingRecordMap();
+    if (pendingMap.size === 0) return;
+    for (const cached of [...pendingMap.values()]) {
+      const record = this.read(cached.pending.requestId);
+      if (!record || record.state.status !== 'pending' || record.expiresAtMs === null || record.expiresAtMs > now || record.submission?.dispatchedAt) continue;
       if (this.isNativeLive(record.pending.requestId)) this.expireRemoteAccess(record);
       else this.close(record, 'expired');
     }
@@ -580,7 +594,7 @@ export class ApprovalDecisionService {
       if (record.pending.sessionId !== sessionId || (runId !== null && record.binding.runId !== runId)) continue;
       if (['prepared', 'dispatching'].includes(record.continuation)) {
         record.continuationCancelled = true;
-        this.options.persistence.transaction(() => this.save(record, false));
+        this.runTransaction(() => this.save(record, false));
       }
       // A forwarded native response may already have taken effect. Its original receipt
       // decides the winner even if the run stops before the receipt reaches the desktop.
@@ -595,7 +609,7 @@ export class ApprovalDecisionService {
   private expireRemoteAccess(record: RecordEntry): void {
     if (record.state.status !== 'pending' || record.state.resolution.phase !== 'idle' || record.submission?.dispatchedAt) return;
     if (!record.state.remoteAllowed && record.state.requiresLocalAction) return;
-    this.options.persistence.transaction(() => {
+    this.runTransaction(() => {
       const current = this.read(record.pending.requestId);
       if (!current || current.state.status !== 'pending' || current.state.resolution.phase !== 'idle' || current.submission?.dispatchedAt) return;
       if (!current.state.remoteAllowed && current.state.requiresLocalAction) return;
@@ -606,7 +620,7 @@ export class ApprovalDecisionService {
   }
   private close(record: RecordEntry, status: 'cancelled' | 'expired' | 'superseded'): void {
     if (record.state.status !== 'pending') return;
-    this.options.persistence.transaction(() => {
+    this.runTransaction(() => {
       record.state.status = status; record.state.resolvedAt = nowIso(); record.state.remoteAllowed = false;
       record.state.resolution = { ...record.state.resolution, phase: 'finished', source: 'system' };
       this.save(record, true);
@@ -672,9 +686,30 @@ export class ApprovalDecisionService {
     }
     return result;
   }
+  private runTransaction<T>(operation: () => T): T {
+    try {
+      return this.options.persistence.transaction(operation);
+    } catch (error) {
+      this.pendingRecords = null;
+      throw error;
+    }
+  }
+  private getPendingRecordMap(): Map<string, RecordEntry> {
+    if (this.pendingRecords !== null) return this.pendingRecords;
+    const next = new Map<string, RecordEntry>();
+    for (const record of this.records()) {
+      if (record.state.status === 'pending') next.set(record.pending.requestId, clone(record));
+    }
+    this.pendingRecords = next;
+    return next;
+  }
   private save(record: RecordEntry, increment: boolean): void {
     if (increment) record.state.approvalVersion = String(BigInt(record.state.approvalVersion) + 1n);
     this.options.persistence.put(`${prefix}${record.pending.requestId}`, record);
+    if (this.pendingRecords !== null) {
+      if (record.state.status === 'pending') this.pendingRecords.set(record.pending.requestId, clone(record));
+      else this.pendingRecords.delete(record.pending.requestId);
+    }
     this.options.emitState(record.pending.sessionId, clone(record.state));
   }
   private saveInbox(record: RecordEntry): void {

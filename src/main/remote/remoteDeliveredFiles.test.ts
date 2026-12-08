@@ -24,6 +24,18 @@ afterEach(() => {
 });
 
 describe('remote delivered file evidence', () => {
+  it('validates bounded batches and detects an output created immediately after dispatch', async () => {
+    const root = directory();
+    for (let i = 0; i < 128; i++) fs.writeFileSync(path.join(root, i + '.md'), 'existing');
+    const valid = vi.fn(() => true);
+    const baseline = await captureDeliveryBaseline([root], valid);
+    expect(baseline.directories[0].existingNames?.size).toBe(128);
+    expect(valid.mock.calls.length).toBeLessThan(48);
+    const output = path.join(root, 'instant.md');
+    fs.writeFileSync(output, 'new');
+    expect(await changedDeliveredFile(baseline, output, Date.now() + 1, current)).toMatchObject({ filePath: output });
+  });
+
   it('a background scan cannot claim a directory or file changed after dispatch as its baseline', async () => {
     const root = directory(), beforeDispatch = Date.now() - 1000;
     fs.writeFileSync(path.join(root,'output.md'),'already generated after dispatch');

@@ -5,6 +5,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, expect, it, vi } from 'vitest';
 
+import { desktopRequestId } from '../../shared/cowork/constants';
 import { RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteQuestion } from '../../shared/remote/questions';
 import { RemoteTelemetryEvent } from '../../shared/remote/telemetry';
@@ -18,6 +19,19 @@ import type { InboxEntry } from './remoteBridge';
 import { RemoteStore } from './remoteStore';
 import * as telemetry from './remoteTelemetry';
 import { assertRemoteExecutionPermit, currentRemoteExecution, DSH_REMOTE_BINDING_VERSION, markRemoteExecutionDispatched, SessionCommandService } from './sessionCommandService';
+
+it('recognizes the stored desktop request before admitting a replay, including while the original is active', async () => {
+  const id = '710503fe-80a0-416f-9e64-fa03a932a831';
+  const runtime = Object.assign(new EventEmitter(), { isSessionActive: () => true });
+  const store = { remote: { setApprovalLifecycle: vi.fn(), assertNoDeletionEffect: vi.fn(), assertActor: vi.fn() },
+    getMessage: (_session: string, key: string) => key === id ? { type: 'user', metadata: { requestId: desktopRequestId(id) } } : null };
+  const service = new SessionCommandService(store as unknown as CoworkStore, runtime as unknown as CoworkRuntime, () => owner);
+  const send = vi.fn();
+  await expect(service.submit({ sessionId: 's', submissionId: id }, false, send)).resolves.toEqual({ success: true });
+  await expect(service.submit({ sessionId: 's', submissionId: 'new' }, false, send)).resolves.toMatchObject({ success: false });
+  expect(store.remote.assertActor).toHaveBeenCalledWith('s', owner);
+  expect(send).not.toHaveBeenCalled();
+});
 
 const owner = { userId: '10001', scopeKey: 'personal' };
 const testWorkspaceDir = realpathSync(tmpdir());
@@ -474,6 +488,26 @@ it('gives anonymous tasks distinct local runs and never lets an old approval con
   expect(f.first.remote.run('local')).toEqual(next);
   expect(f.first.continuation).not.toHaveBeenCalled();
   expect(f.first.remote.pending('local')).toEqual([]); expect(f.first.remote.sessions(owner)).toEqual([]);
+});
+it('serves ApprovalDecisionService.listPending from write-through pending cache without rescanning history', () => {
+  const f = persistentApprovalFixture();
+  const scanSpy = vi.spyOn(f.first.remote, 'scanEntries');
+  try {
+    expect(f.first.arbiter.listPending()).toHaveLength(1);
+    expect(f.first.arbiter.listPending()).toHaveLength(1);
+    expect(scanSpy).not.toHaveBeenCalled();
+
+    f.first.arbiter.cancelRequest('approval');
+    expect(f.first.arbiter.listPending()).toEqual([]);
+    expect(f.first.arbiter.listPending()).toEqual([]);
+    expect(scanSpy).not.toHaveBeenCalled();
+
+    // expire() skips full table scans when no approvals are pending
+    f.first.arbiter.expire(Date.now() + 86_400_000);
+    expect(scanSpy).not.toHaveBeenCalled();
+  } finally {
+    scanSpy.mockRestore();
+  }
 });
 
 
