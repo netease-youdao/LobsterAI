@@ -1213,6 +1213,16 @@ const App: React.FC = () => {
     setMainView(MainView.Cowork);
   }, []);
 
+  const handleOpenLegacyTask = useCallback(async (sessionId: string) => {
+    const generation = store.getState().auth.accountGeneration;
+    const sequence = ownershipBatchService.getSequence();
+    const isCurrent = () => generation === store.getState().auth.accountGeneration && sequence === ownershipBatchService.getSequence();
+    const session = await coworkService.loadSession(sessionId, { isCurrent });
+    if (!session || !isCurrent()) throw new Error('OWNERSHIP_TASK_UNAVAILABLE');
+    setShowSettings(false);
+    setMainView(MainView.Cowork);
+  }, []);
+
   const runUpdateCheck = useCallback(async (): Promise<boolean> => {
     try {
       const result = await window.electron.appUpdate.checkNow({ userId: authUser?.yid });
@@ -2265,7 +2275,7 @@ const App: React.FC = () => {
       )}
       {ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC && <>
         <OwnershipHost onOpenTask={handleOpenOwnershipTask} />
-        <LegacyHistorySyncModal />
+        <LegacyHistorySyncModal onOpenTask={handleOpenLegacyTask} />
       </>}
       <SubscriptionTrialCampaign
         privacyAgreed={privacyAgreed}

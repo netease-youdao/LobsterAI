@@ -27,7 +27,7 @@ const confirmsChanges = (state: RemoteSettingsState, changes: RemoteConfigureReq
   if ((changes.enabled === false || changes.cloudSyncEnabled === false) && state.localDisableUnsaved) return false;
   const fields = ['enabled', 'cloudSyncEnabled', 'remoteControlEnabled', 'keepAwakeEnabled', 'name'] as const;
   const changedFields = fields.filter(field => changes[field] !== undefined);
-  return changedFields.length > 0 && !changes.retry && !changes.retrySessionId && !changes.addWorkspace && !changes.removeWorkspaceId
+  return changedFields.length > 0 && !changes.retry && !changes.retryFiles && !changes.retrySessionId && !changes.addWorkspace && !changes.removeWorkspaceId
     && changedFields.every(field => {
       if (field === 'cloudSyncEnabled') return (state.cloudSyncEnabled ?? state.enabled) === changes.cloudSyncEnabled;
       if (field === 'remoteControlEnabled') return (state.remoteControlEnabled ?? state.enabled) === changes.remoteControlEnabled;
@@ -149,7 +149,7 @@ export class RemoteSettingsService {
     try { interactionId = crypto.randomUUID(); } catch { /* Settings remain available without analytics. */ }
     const enabling = changes.enabled === true || changes.cloudSyncEnabled === true || changes.remoteControlEnabled === true;
     const disabling = changes.enabled === false || changes.cloudSyncEnabled === false || changes.remoteControlEnabled === false;
-    const action = changes.retrySessionId ? RemoteTelemetryUiAction.RetryTask : changes.retry ? RemoteTelemetryUiAction.RetryConnection
+    const action = changes.retrySessionId || changes.retryFiles ? RemoteTelemetryUiAction.RetryTask : changes.retry ? RemoteTelemetryUiAction.RetryConnection
       : enabling ? RemoteTelemetryUiAction.Enable : disabling ? RemoteTelemetryUiAction.Disable
         : changes.keepAwakeEnabled !== undefined ? RemoteTelemetryUiAction.KeepAwake : RemoteTelemetryUiAction.Configure;
     this.telemetry(RemoteTelemetryUiSurface.Settings, action, RemoteTelemetryUiStage.Click, interactionId, undefined, initial.accountEpoch);
