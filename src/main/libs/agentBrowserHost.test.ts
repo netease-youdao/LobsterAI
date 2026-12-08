@@ -599,6 +599,65 @@ describe('AgentBrowserHost OpenClaw browser baseline', () => {
     }
   });
 
+  test.each([BrowserMcpTool.NavigatePage, BrowserMcpTool.NewPage])(
+    'reports an attachment download after %s rejects the navigation',
+    async tool => {
+      const host = createHost();
+      await host.handleToolRequest({ tool: BrowserMcpTool.ListPages, args: {} });
+      const contents = electronMocks.webContentsInstances[0];
+      const partition = electronMocks.fromPartition.mock.results.at(-1)!.value;
+      const url = 'https://example.com/attachment';
+      contents.loadURL.mockImplementationOnce(async () => {
+        const listener = partition.on.mock.calls.find(([event]: [string]) => event === 'will-download')[1];
+        setImmediate(() => listener({}, {
+          getURLChain: () => [url, 'https://cdn.example.com/document'],
+          getFilename: () => 'paper.docx',
+        }, contents));
+        throw Object.assign(new Error('Navigation failed'), { code: 'ERR_FAILED' });
+      });
+
+      const result = await host.handleToolRequest({ tool, args: { url } });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent?.message).toContain('Download started for "paper.docx"');
+      expect(partition.removeListener).toHaveBeenCalledWith('will-download', expect.any(Function));
+    },
+  );
+
+  test('waits for the attachment when the previous document finishes during a new navigation', async () => {
+    const host = createHost();
+    await host.navigate('https://example.com/previous');
+    const contents = electronMocks.webContentsInstances[0];
+    const partition = electronMocks.fromPartition.mock.results.at(-1)!.value;
+    const url = 'https://example.com/attachment';
+    contents.loadURL.mockImplementationOnce(async () => {
+      setImmediate(() => {
+        contents.emit('did-stop-loading');
+        const listener = partition.on.mock.calls.find(([event]: [string]) => event === 'will-download')[1];
+        listener({}, { getURLChain: () => [url], getFilename: () => 'paper.docx' }, contents);
+      });
+    });
+    const result = await host.handleToolRequest({ tool: BrowserMcpTool.NavigatePage, args: { url } });
+    expect(result.structuredContent?.message).toContain('Download started');
+  });
+
+  test('preserves ERR_FAILED when downloads belong to another tab or URL', async () => {
+    const host = createHost();
+    await host.newPage();
+    const contents = electronMocks.webContentsInstances[0];
+    const partition = electronMocks.fromPartition.mock.results.at(-1)!.value;
+    const url = 'https://example.com/attachment';
+    contents.loadURL.mockImplementationOnce(async () => {
+      const listener = partition.on.mock.calls.find(([event]: [string]) => event === 'will-download')[1];
+      listener({}, { getURLChain: () => [url] }, electronMocks.createWebContents());
+      listener({}, { getURLChain: () => ['https://other.example/', url] }, contents);
+      listener({ defaultPrevented: true }, { getURLChain: () => [url] }, contents);
+      throw Object.assign(new Error('ERR_FAILED'), { code: 'ERR_FAILED' });
+    });
+    const result = await host.handleToolRequest({ tool: BrowserMcpTool.NavigatePage, args: { url } });
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result)).toContain('ERR_FAILED');
+  });
+
   test('keeps a failed main-document navigation failed even if an error page becomes ready', async () => {
     const host = createHost();
     await host.newPage();
