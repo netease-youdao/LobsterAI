@@ -16,8 +16,12 @@ export type MemoryTelemetryTrigger = typeof MemoryTelemetryTrigger[keyof typeof 
 
 export const DEFAULT_MEMORY_TELEMETRY_INTERVAL_MS = 10 * 60_000;
 export const DEFAULT_MEMORY_HIGH_WATERMARK_MB = 1536;
+export const DEFAULT_HIGH_WATERMARK_COOLDOWN_MS = 30 * 60_000;
+export const DEFAULT_DSH_MUX_DISCONNECT_COOLDOWN_MS = 5 * 60_000;
+export const DEFAULT_REMOTE_PERIODIC_REPORT_INTERVAL_MS = 60 * 60_000;
+export const DEFAULT_REMOTE_PERIODIC_SAMPLE_RATE = 0.1;
+export const DEFAULT_DSH_TREE_POLL_INTERVAL_MS = 60 * 60_000;
 const MIN_MEMORY_TELEMETRY_INTERVAL_MS = 1_000;
-const HIGH_WATERMARK_COOLDOWN_MS = 5 * 60_000;
 
 export interface AppMetricMemoryLike {
   workingSetSize?: number;
@@ -93,6 +97,53 @@ export function resolveMemoryTelemetryIntervalMs(
     return fallbackMs;
   }
   return Math.round(parsed);
+}
+
+export function resolveRemotePeriodicReportIntervalMs(
+  env: NodeJS.ProcessEnv = process.env,
+  fallbackMs = DEFAULT_REMOTE_PERIODIC_REPORT_INTERVAL_MS,
+): number {
+  const raw = env.LOBSTERAI_MEMORY_REMOTE_REPORT_INTERVAL_MS?.trim();
+  if (!raw) return fallbackMs;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < MIN_MEMORY_TELEMETRY_INTERVAL_MS) {
+    return fallbackMs;
+  }
+  return Math.round(parsed);
+}
+
+export function resolveRemotePeriodicSampleRate(
+  env: NodeJS.ProcessEnv = process.env,
+  fallbackRate = DEFAULT_REMOTE_PERIODIC_SAMPLE_RATE,
+): number {
+  const raw = env.LOBSTERAI_MEMORY_REMOTE_SAMPLE_RATE?.trim();
+  if (!raw) return fallbackRate;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+    return fallbackRate;
+  }
+  return parsed;
+}
+
+/**
+ * Deterministic per-installation sampling via 32-bit FNV-1a hash so sampled
+ * installations emit continuous hourly trajectories while keeping fleet-wide
+ * remote periodic volume bounded.
+ */
+export function isInTelemetrySample(
+  sampleKey: string | null | undefined,
+  sampleRate: number,
+): boolean {
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0) return false;
+  if (sampleRate >= 1) return true;
+  const trimmed = sampleKey?.trim();
+  if (!trimmed) return false;
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < trimmed.length; index += 1) {
+    hash ^= trimmed.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0) / 0x1_0000_0000 < sampleRate;
 }
 
 export function summarizeProcessMemorySnapshot(input: {
@@ -180,8 +231,14 @@ export function formatMemoryTelemetryLine(
       `dshPid=${snapshot.dsh.pid ?? 'none'}`,
       `dshRssMb=${snapshot.dsh.rssMb ?? 'unknown'}`,
       `dshHeapMb=${snapshot.dsh.heapUsedMb ?? 'unknown'}`,
-      `dshTreeRssMb=${snapshot.dsh.treeRssMb ?? 'unknown'}`,
-      `dshTreeProcesses=${snapshot.dsh.treeProcesses ?? 'unknown'}`,
+    );
+    if (snapshot.dsh.treeRssMb !== null || snapshot.dsh.treeProcesses !== null) {
+      parts.push(
+        `dshTreeRssMb=${snapshot.dsh.treeRssMb ?? 'unknown'}`,
+        `dshTreeProcesses=${snapshot.dsh.treeProcesses ?? 'unknown'}`,
+      );
+    }
+    parts.push(
       `dshAgents=${snapshot.dsh.liveAgents ?? 'unknown'}`,
       `dshTerminals=${snapshot.dsh.liveTerminals ?? 'unknown'}`,
       `dshReaped=${snapshot.dsh.reapedTotal ?? 0}`,
@@ -195,11 +252,17 @@ export interface ProcessMemoryMonitorDeps {
   getMainMemoryUsage?: () => NodeJS.MemoryUsage;
   getDshMemoryStats?: () => Promise<DshRuntimeMemoryStats | null>;
   getDshTreeMemory?: (pid: number, appPids: ReadonlySet<number>) => Promise<ProcessTreeMemory | null>;
+  getSampleKey?: () => string | null | undefined;
   report?: (event: MainLogEventParams) => Promise<boolean>;
   logInfo?: (line: string) => void;
   logWarn?: (line: string) => void;
   intervalMs?: number;
   highWatermarkMb?: number;
+  highWatermarkCooldownMs?: number;
+  dshMuxDisconnectCooldownMs?: number;
+  remotePeriodicReportIntervalMs?: number;
+  remotePeriodicSampleRate?: number;
+  dshTreePollIntervalMs?: number;
   now?: () => number;
 }
 
@@ -212,6 +275,11 @@ export interface ProcessMemoryMonitor {
 export function createProcessMemoryMonitor(deps: ProcessMemoryMonitorDeps): ProcessMemoryMonitor {
   const intervalMs = deps.intervalMs ?? resolveMemoryTelemetryIntervalMs();
   const highWatermarkMb = deps.highWatermarkMb ?? DEFAULT_MEMORY_HIGH_WATERMARK_MB;
+  const highWatermarkCooldownMs = deps.highWatermarkCooldownMs ?? DEFAULT_HIGH_WATERMARK_COOLDOWN_MS;
+  const dshMuxDisconnectCooldownMs = deps.dshMuxDisconnectCooldownMs ?? DEFAULT_DSH_MUX_DISCONNECT_COOLDOWN_MS;
+  const remotePeriodicReportIntervalMs = deps.remotePeriodicReportIntervalMs ?? resolveRemotePeriodicReportIntervalMs();
+  const remotePeriodicSampleRate = deps.remotePeriodicSampleRate ?? resolveRemotePeriodicSampleRate();
+  const dshTreePollIntervalMs = deps.dshTreePollIntervalMs ?? DEFAULT_DSH_TREE_POLL_INTERVAL_MS;
   const getMainMemoryUsage = deps.getMainMemoryUsage ?? (() => process.memoryUsage());
   const logInfo = deps.logInfo ?? ((line: string) => console.log(line));
   const logWarn = deps.logWarn ?? ((line: string) => console.warn(line));
@@ -219,12 +287,27 @@ export function createProcessMemoryMonitor(deps: ProcessMemoryMonitorDeps): Proc
 
   let timer: ReturnType<typeof setInterval> | null = null;
   let inFlight: Promise<ProcessMemorySnapshot | null> | null = null;
-  let lastHighWatermarkLogAt = 0;
+  let lastHighWatermarkLogAt: number | null = null;
+  let lastDshMuxDisconnectAt: number | null = null;
+  let lastRemotePeriodicReportAt: number | null = null;
+  let lastDshTreePollAt: number | null = null;
 
   const captureSnapshot = async (trigger: MemoryTelemetryTrigger): Promise<ProcessMemorySnapshot | null> => {
     if (inFlight && trigger === MemoryTelemetryTrigger.Periodic) {
       return inFlight;
     }
+    const triggerNow = now();
+    if (
+      trigger === MemoryTelemetryTrigger.DshMuxDisconnect
+      && lastDshMuxDisconnectAt !== null
+      && triggerNow - lastDshMuxDisconnectAt < dshMuxDisconnectCooldownMs
+    ) {
+      return null;
+    }
+    if (trigger === MemoryTelemetryTrigger.DshMuxDisconnect) {
+      lastDshMuxDisconnectAt = triggerNow;
+    }
+
     const run = (async (): Promise<ProcessMemorySnapshot | null> => {
       try {
         const appMetrics = deps.getAppMetrics();
@@ -233,9 +316,25 @@ export function createProcessMemoryMonitor(deps: ProcessMemoryMonitorDeps): Proc
         if (deps.getDshMemoryStats) {
           dshStats = await deps.getDshMemoryStats().catch((): null => null);
         }
-        const dshTree = dshStats?.pid && deps.getDshTreeMemory
-          ? await deps.getDshTreeMemory(dshStats.pid, new Set(appMetrics.map(metric => metric.pid))).catch((): null => null)
-          : null;
+        const pollNow = now();
+        const shouldQueryDshTree = (() => {
+          if (!dshStats?.pid || !deps.getDshTreeMemory) return false;
+          if (trigger !== MemoryTelemetryTrigger.Periodic) return true;
+          const hostAlreadyCounted = appMetrics.some(metric => metric.pid === dshStats.pid);
+          const electronWsMb = appMetrics.reduce((sum, metric) => sum + kbToMb(metric.memory?.workingSetSize), 0);
+          const baseCombinedMb = electronWsMb + (hostAlreadyCounted ? 0 : bytesToMb(dshStats.rssBytes) ?? 0);
+          if (baseCombinedMb >= highWatermarkMb) return true;
+          if ((dshStats.liveTerminals ?? 0) > 0 || (dshStats.activeTurns ?? 0) > 0) return true;
+          return lastDshTreePollAt === null || pollNow - lastDshTreePollAt >= dshTreePollIntervalMs;
+        })();
+        let dshTree: ProcessTreeMemory | null = null;
+        if (shouldQueryDshTree && dshStats?.pid && deps.getDshTreeMemory) {
+          lastDshTreePollAt = pollNow;
+          dshTree = await deps.getDshTreeMemory(
+            dshStats.pid,
+            new Set(appMetrics.map(metric => metric.pid)),
+          ).catch((): null => null);
+        }
         const snapshot = summarizeProcessMemorySnapshot({
           appMetrics,
           mainMemoryUsage,
@@ -247,7 +346,7 @@ export function createProcessMemoryMonitor(deps: ProcessMemoryMonitorDeps): Proc
         if (
           trigger === MemoryTelemetryTrigger.Periodic
           && snapshot.combinedWorkingSetMb >= highWatermarkMb
-          && currentNow - lastHighWatermarkLogAt >= HIGH_WATERMARK_COOLDOWN_MS
+          && (lastHighWatermarkLogAt === null || currentNow - lastHighWatermarkLogAt >= highWatermarkCooldownMs)
         ) {
           lastHighWatermarkLogAt = currentNow;
           effectiveTrigger = MemoryTelemetryTrigger.HighWatermark;
@@ -255,27 +354,54 @@ export function createProcessMemoryMonitor(deps: ProcessMemoryMonitorDeps): Proc
         const log = effectiveTrigger === MemoryTelemetryTrigger.HighWatermark || effectiveTrigger === MemoryTelemetryTrigger.DshMuxDisconnect
           ? logWarn : logInfo;
         log(formatMemoryTelemetryLine(effectiveTrigger, snapshot));
-        void deps.report?.({
-          action: LogReporterAction.ProcessMemorySnapshot,
-          trigger: effectiveTrigger,
-          electron_ws_mb: snapshot.totalWorkingSetMb,
-          combined_ws_mb: snapshot.combinedWorkingSetMb,
-          main_rss_mb: snapshot.mainRssMb,
-          main_heap_mb: snapshot.mainHeapUsedMb,
-          browser_ws_mb: snapshot.byType.Browser?.workingSetMb ?? 0,
-          tab_count: snapshot.byType.Tab?.count ?? 0,
-          tab_ws_mb: snapshot.byType.Tab?.workingSetMb ?? 0,
-          gpu_ws_mb: snapshot.byType.GPU?.workingSetMb ?? 0,
-          utility_ws_mb: snapshot.byType.Utility?.workingSetMb ?? 0,
-          dsh_rss_mb: snapshot.dsh?.rssMb,
-          dsh_tree_rss_mb: snapshot.dsh?.treeRssMb,
-          dsh_tree_processes: snapshot.dsh?.treeProcesses,
-          dsh_live_agents: snapshot.dsh?.liveAgents,
-          dsh_live_sessions: snapshot.dsh?.liveSessions,
-          dsh_live_terminals: snapshot.dsh?.liveTerminals,
-          dsh_active_turns: snapshot.dsh?.activeTurns,
-          dsh_reaped_total: snapshot.dsh?.reapedTotal,
-        }).catch(() => {});
+
+        const shouldReportRemote = (() => {
+          if (!deps.report) return false;
+          if (effectiveTrigger === MemoryTelemetryTrigger.HighWatermark) {
+            lastRemotePeriodicReportAt = currentNow;
+            return true;
+          }
+          if (
+            effectiveTrigger === MemoryTelemetryTrigger.DshMuxDisconnect
+            || effectiveTrigger === MemoryTelemetryTrigger.LogExport
+          ) {
+            return true;
+          }
+          const inSample = isInTelemetrySample(deps.getSampleKey?.(), remotePeriodicSampleRate);
+          if (!inSample) return false;
+          if (
+            lastRemotePeriodicReportAt !== null
+            && currentNow - lastRemotePeriodicReportAt < remotePeriodicReportIntervalMs
+          ) {
+            return false;
+          }
+          lastRemotePeriodicReportAt = currentNow;
+          return true;
+        })();
+
+        if (shouldReportRemote) {
+          void deps.report?.({
+            action: LogReporterAction.ProcessMemorySnapshot,
+            trigger: effectiveTrigger,
+            electron_ws_mb: snapshot.totalWorkingSetMb,
+            combined_ws_mb: snapshot.combinedWorkingSetMb,
+            main_rss_mb: snapshot.mainRssMb,
+            main_heap_mb: snapshot.mainHeapUsedMb,
+            browser_ws_mb: snapshot.byType.Browser?.workingSetMb ?? 0,
+            tab_count: snapshot.byType.Tab?.count ?? 0,
+            tab_ws_mb: snapshot.byType.Tab?.workingSetMb ?? 0,
+            gpu_ws_mb: snapshot.byType.GPU?.workingSetMb ?? 0,
+            utility_ws_mb: snapshot.byType.Utility?.workingSetMb ?? 0,
+            dsh_rss_mb: snapshot.dsh?.rssMb,
+            dsh_tree_rss_mb: snapshot.dsh?.treeRssMb,
+            dsh_tree_processes: snapshot.dsh?.treeProcesses,
+            dsh_live_agents: snapshot.dsh?.liveAgents,
+            dsh_live_sessions: snapshot.dsh?.liveSessions,
+            dsh_live_terminals: snapshot.dsh?.liveTerminals,
+            dsh_active_turns: snapshot.dsh?.activeTurns,
+            dsh_reaped_total: snapshot.dsh?.reapedTotal,
+          }).catch(() => {});
+        }
         return snapshot;
       } catch (error) {
         logWarn(`[MemoryTelemetry] failed to capture snapshot (trigger=${trigger}): ${error instanceof Error ? error.message : String(error)}`);

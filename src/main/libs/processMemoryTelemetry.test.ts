@@ -3,10 +3,18 @@ import { describe, expect, test, vi } from 'vitest';
 import { LogReporterAction } from '../../shared/analytics/constants';
 import {
   createProcessMemoryMonitor,
+  DEFAULT_DSH_MUX_DISCONNECT_COOLDOWN_MS,
+  DEFAULT_DSH_TREE_POLL_INTERVAL_MS,
+  DEFAULT_HIGH_WATERMARK_COOLDOWN_MS,
   DEFAULT_MEMORY_TELEMETRY_INTERVAL_MS,
+  DEFAULT_REMOTE_PERIODIC_REPORT_INTERVAL_MS,
+  DEFAULT_REMOTE_PERIODIC_SAMPLE_RATE,
   formatMemoryTelemetryLine,
+  isInTelemetrySample,
   MemoryTelemetryTrigger,
   resolveMemoryTelemetryIntervalMs,
+  resolveRemotePeriodicReportIntervalMs,
+  resolveRemotePeriodicSampleRate,
   summarizeProcessMemorySnapshot,
 } from './processMemoryTelemetry';
 import { summarizeProcessTree } from './processTreeMemory';
@@ -129,5 +137,239 @@ describe('processMemoryTelemetry', () => {
 
     await monitor.captureSnapshot(MemoryTelemetryTrigger.LogExport);
     expect(logInfo).toHaveBeenCalledWith(expect.stringContaining('trigger=log_export'));
+  });
+
+  test('samples deterministic installation cohorts and resolves remote telemetry env overrides', () => {
+    expect(isInTelemetrySample('install-a', 0)).toBe(false);
+    expect(isInTelemetrySample('install-a', 1)).toBe(true);
+    expect(isInTelemetrySample(null, 0.1)).toBe(false);
+    expect(isInTelemetrySample('', 0.1)).toBe(false);
+    expect(isInTelemetrySample('install-a', 0.1)).toBe(isInTelemetrySample('install-a', 0.1));
+
+    let sampledCount = 0;
+    for (let index = 0; index < 1000; index += 1) {
+      if (isInTelemetrySample(`uuid-cohort-${index}`, DEFAULT_REMOTE_PERIODIC_SAMPLE_RATE)) {
+        sampledCount += 1;
+      }
+    }
+    expect(sampledCount).toBeGreaterThan(60);
+    expect(sampledCount).toBeLessThan(150);
+
+    expect(resolveRemotePeriodicReportIntervalMs({})).toBe(DEFAULT_REMOTE_PERIODIC_REPORT_INTERVAL_MS);
+    expect(resolveRemotePeriodicReportIntervalMs({ LOBSTERAI_MEMORY_REMOTE_REPORT_INTERVAL_MS: '120000' })).toBe(120_000);
+    expect(resolveRemotePeriodicReportIntervalMs({ LOBSTERAI_MEMORY_REMOTE_REPORT_INTERVAL_MS: '100' })).toBe(DEFAULT_REMOTE_PERIODIC_REPORT_INTERVAL_MS);
+    expect(resolveRemotePeriodicSampleRate({})).toBe(DEFAULT_REMOTE_PERIODIC_SAMPLE_RATE);
+    expect(resolveRemotePeriodicSampleRate({ LOBSTERAI_MEMORY_REMOTE_SAMPLE_RATE: '0.25' })).toBe(0.25);
+    expect(resolveRemotePeriodicSampleRate({ LOBSTERAI_MEMORY_REMOTE_SAMPLE_RATE: '0' })).toBe(0);
+    expect(resolveRemotePeriodicSampleRate({ LOBSTERAI_MEMORY_REMOTE_SAMPLE_RATE: '1.5' })).toBe(DEFAULT_REMOTE_PERIODIC_SAMPLE_RATE);
+    expect(resolveRemotePeriodicSampleRate({ LOBSTERAI_MEMORY_REMOTE_SAMPLE_RATE: '-0.1' })).toBe(DEFAULT_REMOTE_PERIODIC_SAMPLE_RATE);
+  });
+
+  test('decouples 10-minute local logging from 60-minute sampled remote periodic reporting while always reporting anomalies', async () => {
+    let sampledId = '';
+    let unsampledId = '';
+    for (let index = 0; index < 200; index += 1) {
+      const candidate = `install-test-${index}`;
+      if (!sampledId && isInTelemetrySample(candidate, 0.1)) sampledId = candidate;
+      if (!unsampledId && !isInTelemetrySample(candidate, 0.1)) unsampledId = candidate;
+      if (sampledId && unsampledId) break;
+    }
+
+    // 1) Unsampled installation: logs locally every tick, never reports normal Periodic,
+    //    but always reports LogExport, HighWatermark, and DshMuxDisconnect.
+    let currentTime = 1_000_000;
+    const unsampledReport = vi.fn().mockResolvedValue(true);
+    const unsampledLogInfo = vi.fn();
+    const unsampledLogWarn = vi.fn();
+    let wsKb = 200 * 1024;
+    const unsampledMonitor = createProcessMemoryMonitor({
+      getAppMetrics: () => [{ pid: 1, type: 'Browser', memory: { workingSetSize: wsKb } }],
+      getSampleKey: () => unsampledId,
+      report: unsampledReport,
+      logInfo: unsampledLogInfo,
+      logWarn: unsampledLogWarn,
+      highWatermarkMb: 500,
+      remotePeriodicSampleRate: 0.1,
+      now: () => currentTime,
+    });
+
+    await unsampledMonitor.captureSnapshot(MemoryTelemetryTrigger.Periodic);
+    currentTime += DEFAULT_REMOTE_PERIODIC_REPORT_INTERVAL_MS;
+    await unsampledMonitor.captureSnapshot(MemoryTelemetryTrigger.Periodic);
+    expect(unsampledLogInfo).toHaveBeenCalledTimes(2);
+    expect(unsampledReport).not.toHaveBeenCalled();
+
+    // High watermark reports 100% even for unsampled installations.
+    wsKb = 600 * 1024;
+    currentTime += 10 * 60_000;
+    await unsampledMonitor.captureSnapshot(MemoryTelemetryTrigger.Periodic);
+    expect(unsampledReport).toHaveBeenCalledTimes(1);
+    expect(unsampledReport).toHaveBeenLastCalledWith(expect.objectContaining({
+      trigger: MemoryTelemetryTrigger.HighWatermark,
+    }));
+
+    // LogExport and DshMuxDisconnect also report 100% for unsampled installations.
+    await unsampledMonitor.captureSnapshot(MemoryTelemetryTrigger.LogExport);
+    await unsampledMonitor.captureSnapshot(MemoryTelemetryTrigger.DshMuxDisconnect);
+    expect(unsampledReport).toHaveBeenCalledTimes(3);
+
+    // 2) Sampled installation: logs locally every 10m, reports Periodic at most once per 60m.
+    let sampledTime = 1_000_000;
+    const sampledReport = vi.fn().mockResolvedValue(true);
+    const sampledLogInfo = vi.fn();
+    const sampledMonitor = createProcessMemoryMonitor({
+      getAppMetrics: () => [{ pid: 1, type: 'Browser', memory: { workingSetSize: 200 * 1024 } }],
+      getSampleKey: () => sampledId,
+      report: sampledReport,
+      logInfo: sampledLogInfo,
+      logWarn: vi.fn(),
+      highWatermarkMb: 1500,
+      remotePeriodicSampleRate: 0.1,
+      now: () => sampledTime,
+    });
+
+    for (let tick = 0; tick < 6; tick += 1) {
+      await sampledMonitor.captureSnapshot(MemoryTelemetryTrigger.Periodic);
+      sampledTime += 10 * 60_000;
+    }
+    expect(sampledLogInfo).toHaveBeenCalledTimes(6);
+    expect(sampledReport).toHaveBeenCalledTimes(1);
+
+    // After full 60 minutes, the next Periodic tick reports remotely again.
+    await sampledMonitor.captureSnapshot(MemoryTelemetryTrigger.Periodic);
+    expect(sampledLogInfo).toHaveBeenCalledTimes(7);
+    expect(sampledReport).toHaveBeenCalledTimes(2);
+  });
+
+  test('enforces 30-minute high-watermark cooldown and 5-minute DSH mux disconnect cooldown', async () => {
+    let currentTime = 0;
+    const report = vi.fn().mockResolvedValue(true);
+    const logInfo = vi.fn();
+    const logWarn = vi.fn();
+    const monitor = createProcessMemoryMonitor({
+      getAppMetrics: () => [{ pid: 1, type: 'Browser', memory: { workingSetSize: 2000 * 1024 } }],
+      getSampleKey: () => 'unsampled',
+      report,
+      logInfo,
+      logWarn,
+      highWatermarkMb: 1500,
+      remotePeriodicSampleRate: 0,
+      now: () => currentTime,
+    });
+
+    // T=0: fires HighWatermark.
+    await monitor.captureSnapshot(MemoryTelemetryTrigger.Periodic);
+    expect(logWarn).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenCalledTimes(1);
+
+    // T=10m & T=20m: inside 30m cooldown -> falls back to Periodic local info log, no extra warn/report.
+    currentTime += 10 * 60_000;
+    await monitor.captureSnapshot(MemoryTelemetryTrigger.Periodic);
+    currentTime += 10 * 60_000;
+    await monitor.captureSnapshot(MemoryTelemetryTrigger.Periodic);
+    expect(logWarn).toHaveBeenCalledTimes(1);
+    expect(logInfo).toHaveBeenCalledTimes(2);
+    expect(report).toHaveBeenCalledTimes(1);
+
+    // T=30m: cooldown elapsed -> fires HighWatermark again.
+    currentTime = DEFAULT_HIGH_WATERMARK_COOLDOWN_MS;
+    await monitor.captureSnapshot(MemoryTelemetryTrigger.Periodic);
+    expect(logWarn).toHaveBeenCalledTimes(2);
+    expect(report).toHaveBeenCalledTimes(2);
+
+    // DshMuxDisconnect burst within 5m cooldown is suppressed completely.
+    const firstDisconnect = await monitor.captureSnapshot(MemoryTelemetryTrigger.DshMuxDisconnect);
+    expect(firstDisconnect).not.toBeNull();
+    expect(logWarn).toHaveBeenCalledTimes(3);
+    expect(report).toHaveBeenCalledTimes(3);
+
+    currentTime += 60_000;
+    const suppressedDisconnect = await monitor.captureSnapshot(MemoryTelemetryTrigger.DshMuxDisconnect);
+    expect(suppressedDisconnect).toBeNull();
+    expect(logWarn).toHaveBeenCalledTimes(3);
+    expect(report).toHaveBeenCalledTimes(3);
+
+    currentTime += DEFAULT_DSH_MUX_DISCONNECT_COOLDOWN_MS;
+    const nextDisconnect = await monitor.captureSnapshot(MemoryTelemetryTrigger.DshMuxDisconnect);
+    expect(nextDisconnect).not.toBeNull();
+    expect(logWarn).toHaveBeenCalledTimes(4);
+    expect(report).toHaveBeenCalledTimes(4);
+  });
+
+  test('gates expensive DSH process-tree queries on idle periodic ticks while still querying on active, high-watermark, or diagnostic triggers', async () => {
+    let currentTime = 0;
+    let liveTerminals = 0;
+    let activeTurns = 0;
+    let electronWsKb = 200 * 1024;
+    const getDshTreeMemory = vi.fn().mockResolvedValue({
+      count: 2,
+      rssBytes: 120 * MB,
+      additionalRssBytes: 120 * MB,
+    });
+    const logInfo = vi.fn();
+
+    const monitor = createProcessMemoryMonitor({
+      getAppMetrics: () => [{ pid: 1, type: 'Browser', memory: { workingSetSize: electronWsKb } }],
+      getDshMemoryStats: async () => ({
+        pid: 42,
+        rssBytes: 100 * MB,
+        liveAgents: 0,
+        liveTerminals,
+        activeTurns,
+      }),
+      getDshTreeMemory,
+      logInfo,
+      logWarn: vi.fn(),
+      highWatermarkMb: 1500,
+      now: () => currentTime,
+    });
+
+    // First idle periodic tick polls process tree once.
+    await monitor.captureSnapshot(MemoryTelemetryTrigger.Periodic);
+    expect(getDshTreeMemory).toHaveBeenCalledTimes(1);
+    expect(logInfo).toHaveBeenLastCalledWith(expect.stringContaining('dshTreeRssMb=120'));
+
+    // Next idle ticks within 60m skip process tree query and omit empty tree fields from the log line.
+    currentTime += 10 * 60_000;
+    await monitor.captureSnapshot(MemoryTelemetryTrigger.Periodic);
+    currentTime += 10 * 60_000;
+    await monitor.captureSnapshot(MemoryTelemetryTrigger.Periodic);
+    expect(getDshTreeMemory).toHaveBeenCalledTimes(1);
+    expect(logInfo).toHaveBeenLastCalledWith(expect.not.stringContaining('dshTreeRssMb='));
+
+    // Active terminal immediately triggers a tree query.
+    liveTerminals = 1;
+    currentTime += 10 * 60_000;
+    await monitor.captureSnapshot(MemoryTelemetryTrigger.Periodic);
+    expect(getDshTreeMemory).toHaveBeenCalledTimes(2);
+
+    // Idle again -> skipped until full 60m interval elapses.
+    liveTerminals = 0;
+    currentTime += 10 * 60_000;
+    await monitor.captureSnapshot(MemoryTelemetryTrigger.Periodic);
+    expect(getDshTreeMemory).toHaveBeenCalledTimes(2);
+
+    // High base memory immediately triggers tree query.
+    electronWsKb = 1600 * 1024;
+    currentTime += 10 * 60_000;
+    await monitor.captureSnapshot(MemoryTelemetryTrigger.Periodic);
+    expect(getDshTreeMemory).toHaveBeenCalledTimes(3);
+
+    // Back to idle; after 60m poll interval elapses, tree query runs again.
+    electronWsKb = 200 * 1024;
+    currentTime += DEFAULT_DSH_TREE_POLL_INTERVAL_MS;
+    await monitor.captureSnapshot(MemoryTelemetryTrigger.Periodic);
+    expect(getDshTreeMemory).toHaveBeenCalledTimes(4);
+
+    // Diagnostic triggers always query the process tree.
+    currentTime += 60_000;
+    await monitor.captureSnapshot(MemoryTelemetryTrigger.LogExport);
+    expect(getDshTreeMemory).toHaveBeenCalledTimes(5);
+
+    // Active turn also triggers a tree query.
+    activeTurns = 1;
+    currentTime += 60_000;
+    await monitor.captureSnapshot(MemoryTelemetryTrigger.Periodic);
+    expect(getDshTreeMemory).toHaveBeenCalledTimes(6);
   });
 });
