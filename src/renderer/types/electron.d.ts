@@ -991,6 +991,26 @@ interface IElectronAPI {
         sortOrder?: number | null;
       },
     ) => Promise<Agent>;
+    updateWithResult?: (
+      id: string,
+      updates: {
+        name?: string;
+        description?: string;
+        systemPrompt?: string;
+        identity?: string;
+        model?: string;
+        modelSelectionMode?: AgentModelSelectionMode;
+        thinkingLevel?: Agent['thinkingLevel'];
+        workingDirectory?: string;
+        icon?: string;
+        skillIds?: string[];
+        subagentCollaborationMode?: SubagentCollaborationMode;
+        subagentAllowAgentIds?: string[];
+        enabled?: boolean;
+        pinned?: boolean;
+        sortOrder?: number | null;
+      },
+    ) => Promise<{ success: true; agent: Agent } | { success: false; error?: string }>;
     reorder: (agentIds: string[]) => Promise<Agent[] | null>;
     cleanupLegacyIdentityBlock: (id: string) => Promise<AgentLegacyIdentityCleanupResult>;
     delete: (id: string) => Promise<boolean>;

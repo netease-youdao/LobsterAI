@@ -174,7 +174,7 @@ class AgentService {
     }
   }
 
-  async updateAgent(id: string, updates: {
+  async updateAgentWithResult(id: string, updates: {
     name?: string;
     description?: string;
     systemPrompt?: string;
@@ -190,11 +190,22 @@ class AgentService {
     enabled?: boolean;
     pinned?: boolean;
     sortOrder?: number | null;
-  }): Promise<Agent | null> {
+  }): Promise<{ success: true; agent: Agent } | { success: false; error?: string }> {
     try {
       const effectiveUpdates = updates.modelSelectionMode === AgentModelSelectionMode.Inherit
         ? { ...updates, ...captureExpertModelSelection(store.getState(), id) } : updates;
-      const agent = await accountBoundRequest(async () => window.electron?.agents?.update(id, effectiveUpdates));
+      let agent: Agent | null = null;
+      let failureError: string | undefined;
+      if (typeof window.electron?.agents?.updateWithResult === 'function') {
+        const res = await accountBoundRequest(async () => window.electron.agents.updateWithResult!(id, effectiveUpdates));
+        if (res && res.success) {
+          agent = res.agent;
+        } else {
+          failureError = res?.error;
+        }
+      } else {
+        agent = await accountBoundRequest(async () => window.electron?.agents?.update(id, effectiveUpdates)) ?? null;
+      }
       if (agent) {
         if (effectiveUpdates.model !== undefined) {
           store.dispatch(clearAgentSelectedModel(id));
@@ -228,13 +239,37 @@ class AgentService {
         if ('skillIds' in updates) {
           syncActiveSkillsForCurrentAgent(agent.id, skillIds);
         }
-        return agent;
+        return { success: true, agent };
       }
-      return null;
+      return { success: false, error: failureError };
     } catch (error) {
       console.error('Failed to update agent:', error);
-      return null;
+      return {
+        success: false,
+        error: error instanceof Error && error.message.trim() ? error.message : undefined,
+      };
     }
+  }
+
+  async updateAgent(id: string, updates: {
+    name?: string;
+    description?: string;
+    systemPrompt?: string;
+    identity?: string;
+    model?: string;
+    modelSelectionMode?: AgentModelSelectionMode;
+    thinkingLevel?: Agent['thinkingLevel'];
+    workingDirectory?: string;
+    icon?: string;
+    skillIds?: string[];
+    subagentCollaborationMode?: SubagentCollaborationMode;
+    subagentAllowAgentIds?: string[];
+    enabled?: boolean;
+    pinned?: boolean;
+    sortOrder?: number | null;
+  }): Promise<Agent | null> {
+    const result = await this.updateAgentWithResult(id, updates);
+    return result.success ? result.agent : null;
   }
 
   async reorderAgents(agentIds: string[]): Promise<boolean> {

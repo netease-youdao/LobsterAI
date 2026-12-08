@@ -65,7 +65,7 @@ import { getHostState } from './shared-state.mjs';
 
 const MAX_CHUNK_SPLIT_DEPTH = 2;
 // Change the record version if the rolling-summary prompt or payload becomes incompatible.
-const CHUNK_CHECKPOINT = 'plugin:lobsterai/compaction-chunk-v1';
+const CHUNK_CHECKPOINT = 'plugin:lobsterai/compaction-chunk-v2';
 
 function checkpointHash(parts) {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');

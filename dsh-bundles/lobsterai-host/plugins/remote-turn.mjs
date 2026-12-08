@@ -393,7 +393,7 @@ function originalChild(child, parentId, interaction) {
 }
 
 async function allChildrenEnded(ctx, parentId, childIds, depth = 1) {
-  if (!childIds?.length || depth > 2) return false;
+  if (!childIds?.length || depth > 4) return false;
   const agents = ctx.get('agents');
   const persistence = ctx.get('sessionPersistence');
   for (const id of childIds) {
@@ -433,7 +433,7 @@ function cancelOriginalChildren(ctx, rootId, root, childIds) {
   if (!subagents?.interrupt) return false;
   const visit = (parentId, id, depth) => {
     const state = originalChild(agents?.get(id), parentId);
-    if (!state || depth > 2) return false;
+    if (!state || depth > 4) return false;
     // Evaluate each sibling even when an earlier sibling has gone cold or was reused.
     let verified = true;
     for (const next of state.children) if (!visit(id, next, depth + 1)) verified = false;

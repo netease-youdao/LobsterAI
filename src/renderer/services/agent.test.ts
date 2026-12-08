@@ -215,6 +215,24 @@ describe('agentService.updateAgent', () => {
     expect(store.getState().agent.agents[0].systemPrompt).toBe('- 更新后的规则');
     expect(store.getState().agent.agents[0].identity).toBe('');
   });
+
+  test('updateAgentWithResult propagates backend error messages without mutating store', async () => {
+    store.dispatch(setAgents([makeAgent({ id: 'agent-1', name: 'Original' })]));
+    (globalThis as { window?: unknown }).window = {
+      electron: {
+        agents: {
+          updateWithResult: vi.fn().mockResolvedValue({
+            success: false,
+            error: '当前账号无权修改该智能体',
+          }),
+        },
+      },
+    };
+
+    const result = await agentService.updateAgentWithResult('agent-1', { name: 'Changed' });
+    expect(result).toEqual({ success: false, error: '当前账号无权修改该智能体' });
+    expect(store.getState().agent.agents[0].name).toBe('Original');
+  });
 });
 
 describe('agentService.switchAgent', () => {

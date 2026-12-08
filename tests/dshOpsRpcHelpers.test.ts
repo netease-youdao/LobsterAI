@@ -233,6 +233,14 @@ test('a remote request without a delegation list has no authorized collaborators
     expect(scope.remoteToolDenied({}, tool)).toBe(false);
   }
   expect(scope.remoteToolDenied(context, 'delegate_agent')).toBe(false);
+  const selfOnlyRemote = { ...context, agentId: 'main', remoteAllowedAgentIds: ['main'] };
+  expect(scope.remoteToolDenied(selfOnlyRemote, 'subagent')).toBe(true);
+  const authorizedRemote = { ...context, agentId: 'main', remoteAllowedAgentIds: ['main', 'dev'] };
+  expect(scope.remoteToolDenied(authorizedRemote, 'subagent')).toBe(false);
+  expect(scope.remoteToolDenied(authorizedRemote, 'subagent', {})).toBe(true);
+  expect(scope.remoteToolDenied(authorizedRemote, 'subagent', { agent_id: 'self' })).toBe(true);
+  expect(scope.remoteToolDenied(authorizedRemote, 'subagent', { agent_id: 'main' })).toBe(true);
+  expect(scope.remoteToolDenied(authorizedRemote, 'subagent', { agent_id: 'dev' })).toBe(false);
   const browserTool = 'mcp__lobster-browser__list_pages';
   expect(scope.remoteToolDenied(context, browserTool, {}, false)).toBe(true);
   expect(scope.remoteToolDenied(context, browserTool, {}, true)).toBe(false);

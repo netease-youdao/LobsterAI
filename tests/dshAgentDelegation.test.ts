@@ -60,6 +60,10 @@ describe('dsh agent-delegation helpers', () => {
       ok: true,
       agent: collaborators[0],
     });
+    expect(resolveTargetAgentInput(collaborators, '@博客自动发布')).toEqual({
+      ok: true,
+      agent: collaborators[0],
+    });
     expect(resolveTargetAgentInput(collaborators, '写作助手')).toMatchObject({
       ok: false,
       error: expect.stringContaining('Multiple collaborator agents share the name'),
@@ -70,7 +74,7 @@ describe('dsh agent-delegation helpers', () => {
     });
   });
 
-  test('deriveDelegationChildName validates explicit names, skips UUIDs, and deduplicates slugs', async () => {
+  test('deriveDelegationChildName sanitizes non-ASCII/uppercase/reserved names, skips UUIDs, and deduplicates slugs', async () => {
     const { deriveDelegationChildName } = await import(helpersUrl);
 
     expect(deriveDelegationChildName({ id: 'x' }, new Set(), 'blog-publisher')).toEqual({
@@ -78,8 +82,33 @@ describe('dsh agent-delegation helpers', () => {
       name: 'blog-publisher',
       explicit: true,
     });
-    expect(deriveDelegationChildName({ id: 'x' }, new Set(), 'lead')).toMatchObject({ ok: false });
-    expect(deriveDelegationChildName({ id: 'x' }, new Set(), 'Bad_Name')).toMatchObject({ ok: false });
+    // Repeated valid explicit name auto-suffixes cleanly instead of colliding.
+    expect(deriveDelegationChildName({ id: 'x' }, new Set(['blog-publisher']), 'blog-publisher')).toEqual({
+      ok: true,
+      name: 'blog-publisher-2',
+      explicit: false,
+    });
+    // Reserved, mixed-case, underscore, and CJK names auto-sanitize instead of throwing.
+    expect(deriveDelegationChildName({ id: 'x' }, new Set(), 'lead')).toEqual({
+      ok: true,
+      name: undefined,
+      explicit: false,
+    });
+    expect(deriveDelegationChildName({ id: 'x' }, new Set(), 'Bad_Name')).toEqual({
+      ok: true,
+      name: 'bad-name',
+      explicit: false,
+    });
+    expect(deriveDelegationChildName({ id: 'sqt-dev', name: '开发' }, new Set(), '开发')).toEqual({
+      ok: true,
+      name: 'sqt-dev',
+      explicit: false,
+    });
+    expect(deriveDelegationChildName({ id: 'sqt-dev', name: '开发' }, new Set(['sqt-dev']), 'SQT_DEV')).toEqual({
+      ok: true,
+      name: 'sqt-dev-2',
+      explicit: false,
+    });
 
     // Custom UUID agent with Chinese name falls back to undefined (DSH auto agent-N).
     expect(deriveDelegationChildName({
@@ -102,13 +131,93 @@ describe('dsh agent-delegation helpers', () => {
     });
   });
 
-  test('formatCollaboratorRosterPrompt renders skills and caps inline rows cleanly', async () => {
+  test('detectUnintendedSpecialistTarget catches missing agent_id when targeting a specialist without blocking generic subtasks', async () => {
+    const { detectUnintendedSpecialistTarget } = await import(helpersUrl);
+    const collaborators = [
+      { id: 'sqt-dev', name: '开发' },
+      { id: 'cloud-uuid-1234', name: '云服务' },
+      { id: 'relay-uuid-5678', name: '接力员' },
+      { id: 'skill-uuid-9999', name: 'SKILL' },
+      { id: 'main', name: '默认助手' },
+    ];
+
+    expect(detectUnintendedSpecialistTarget(collaborators, {
+      name: '开发',
+      description: '排查接口报错',
+      prompt: '检查登录逻辑',
+    })).toEqual(collaborators[0]);
+
+    expect(detectUnintendedSpecialistTarget(collaborators, {
+      description: '内联云服务排查部署异常',
+      prompt: '检查线上容器日志',
+    })).toEqual(collaborators[1]);
+
+    expect(detectUnintendedSpecialistTarget(collaborators, {
+      description: 'sqt-dev: 修复表格换行符问题',
+      prompt: '检查 tables.sql',
+    })).toEqual(collaborators[0]);
+
+    expect(detectUnintendedSpecialistTarget(collaborators, {
+      description: '任务交接整理',
+      prompt: '请接力员汇总本轮改动并输出台账',
+    })).toEqual(collaborators[2]);
+
+    // Generic exploration / verb-led subtask should NOT be falsely blocked.
+    expect(detectUnintendedSpecialistTarget(collaborators, {
+      name: 'code-explorer',
+      description: '检索仓库中的 SQL 迁移脚本',
+      prompt: '列出 src/main 下所有建表语句',
+    })).toBeNull();
+    expect(detectUnintendedSpecialistTarget(collaborators, {
+      description: '开发一个新的本地校验脚本',
+      prompt: '在 scripts 目录下写一个小工具',
+    })).toBeNull();
+    // Common ASCII agent names (e.g. "SKILL") must NOT false-positive on filenames or generic prose like `SKILL.md`.
+    expect(detectUnintendedSpecialistTarget(collaborators, {
+      description: '分析 SKILL.md 的 frontmatter 结构',
+      prompt: '读取项目里的 SKILL.md 并检查字段',
+    })).toBeNull();
+    expect(detectUnintendedSpecialistTarget(collaborators, {
+      description: '请 SKILL 统筹本次多 Agent 协作',
+      prompt: '拆分需求并协调各专家',
+    })).toEqual(collaborators[3]);
+    expect(detectUnintendedSpecialistTarget(collaborators, {
+      description: '排查部署脚本',
+      prompt: '先和 @SKILL 对齐一下方案',
+    })).toEqual(collaborators[3]);
+  });
+
+  test('buildUnifiedSubagentSectionPrompt and rewriteSubagentIdentityContext align prompts with unified subagent', async () => {
+    const {
+      buildUnifiedSubagentSectionPrompt,
+      DELEGATE_MAX_DEPTH,
+      rewriteSubagentIdentityContext,
+    } = await import(helpersUrl);
+
+    expect(DELEGATE_MAX_DEPTH).toBe(4);
+
+    const withSpecialists = buildUnifiedSubagentSectionPrompt({ hasCollaborators: true });
+    expect(withSpecialists).toContain('Specialist-first collaboration');
+    expect(withSpecialists).toContain('`agent_id`');
+
+    const withoutSpecialists = buildUnifiedSubagentSectionPrompt({ hasCollaborators: false });
+    expect(withoutSpecialists).not.toContain('Specialist-first collaboration');
+
+    const rawIdentity = 'You are the root agent. Your name is "lead".\n\nUse list_agents({}) to find your collaborator agents and their names.';
+    const rewritten = rewriteSubagentIdentityContext(rawIdentity, true);
+    expect(rewritten).toContain('does NOT list configured specialist agents');
+    expect(rewritten).toContain('Available Specialist Agents');
+    expect(rewritten).not.toContain('to find your collaborator agents');
+  });
+
+  test('formatCollaboratorRosterPrompt renders skills, cwd, and caps inline rows cleanly', async () => {
     const { formatCollaboratorRosterPrompt } = await import(helpersUrl);
     const collaborators = [
       {
         id: 'blog-uuid',
         name: '博客自动发布',
         description: '自动把文章发布到个人 Hugo 博客',
+        workingDirectory: '/Users/dev/my-blog',
         skillSummaries: [{ id: 'hugo-publish', name: 'Hugo 发布' }],
       },
       {
@@ -122,7 +231,9 @@ describe('dsh agent-delegation helpers', () => {
     const full = formatCollaboratorRosterPrompt(collaborators, { maxInline: 10 });
     expect(full).toContain('`blog-uuid` (博客自动发布)');
     expect(full).toContain('[skills: Hugo 发布]');
-    expect(full).toContain('`delegate_agent`');
+    expect(full).toContain('[cwd: my-blog]');
+    expect(full).toContain('`subagent`');
+    expect(full).toContain('`agent_id`');
     expect(full).not.toContain('list_collaborator_agents');
 
     const capped = formatCollaboratorRosterPrompt(collaborators, { maxInline: 1 });

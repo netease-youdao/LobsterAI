@@ -511,4 +511,18 @@ describe('dsh compaction-helpers', () => {
     });
     expect(calibratedWeight).toBe(Math.ceil(cjkWeight * 1.5));
   });
+
+  test('prioritizes verbatim Standing User Rules & Prohibitions in single-shot and chunked compaction prompts', async () => {
+    const { COMPACTION_INSTRUCTION, buildChunkSummaryPrompt } = await loadHelpers();
+
+    expect(COMPACTION_INSTRUCTION).toContain('## Standing User Rules & Prohibitions');
+    expect(COMPACTION_INSTRUCTION).toContain('VERBATIM in the user\'s original language');
+
+    const chunk1 = buildChunkSummaryPrompt(0, 3);
+    expect(chunk1).toContain('Standing User Rules & Prohibitions');
+    expect(chunk1).toContain('verbatim in the user\'s original language');
+    const chunk2 = buildChunkSummaryPrompt(1, 3, true);
+    expect(chunk2).toContain('Keep ALL still-valid Standing User Rules & Prohibitions verbatim');
+    expect(chunk2).toContain('9-section Markdown structure');
+  });
 });

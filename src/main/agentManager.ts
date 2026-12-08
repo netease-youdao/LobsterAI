@@ -49,6 +49,29 @@ export class AgentManager {
     ids?.forEach(id => this.store.assertAgentAccess(id, owner));
   }
 
+  /**
+   * Drop references to permanently deleted/non-existent agents so legacy DBs
+   * self-heal on save, while continuing to reject existing agents owned by
+   * another account or quarantined.
+   */
+  private sanitizeAndAssertSubagentAccess(
+    ids: string[] | undefined,
+    owner: RemoteOwner | null,
+  ): string[] | undefined {
+    if (ids === undefined) return undefined;
+    const validIds: string[] = [];
+    for (const rawId of ids) {
+      const id = rawId.trim();
+      if (!id) continue;
+      if (!this.store.getAgent(id)) {
+        continue;
+      }
+      this.store.assertAgentAccess(id, owner);
+      validIds.push(id);
+    }
+    return validIds;
+  }
+
   createAgent(request: CreateAgentRequest, defaultModel?: string): Agent {
     const owner = this.captureOwner();
     this.assertSubagentAccess(request.subagentAllowAgentIds, owner);
@@ -64,7 +87,7 @@ export class AgentManager {
     assertAgentProfileEditAllowed(agentId);
     const owner = this.captureOwner();
     this.store.assertAgentAccess(agentId, owner);
-    this.assertSubagentAccess(updates.subagentAllowAgentIds, owner);
+    const sanitizedAllowAgentIds = this.sanitizeAndAssertSubagentAccess(updates.subagentAllowAgentIds, owner);
     if (updates.modelSelectionMode !== undefined
       && !Object.values(AgentModelSelectionMode).includes(updates.modelSelectionMode)) {
       throw new Error('Invalid agent model selection mode.');
@@ -75,6 +98,7 @@ export class AgentManager {
     }
     return this.store.updateAgent(agentId, {
       ...updates,
+      ...(sanitizedAllowAgentIds !== undefined ? { subagentAllowAgentIds: sanitizedAllowAgentIds } : {}),
       // Explicit edits opt out; automatic preset refreshes write to the store
       // directly so they do not turn an inherited binding into a user choice.
       ...(updates.modelSelectionMode === undefined
