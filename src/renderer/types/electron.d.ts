@@ -1034,6 +1034,7 @@ interface IElectronAPI {
     getConfig: () => Promise<DecisionModelConfigView>;
     saveConfig: (update: DecisionModelConfigUpdate) => Promise<DecisionModelConfigView>;
     testConnection: (draft: DecisionModelConfigUpdate) => Promise<DecisionModelTestResult>;
+    discoverModels: (draft: DecisionModelConfigUpdate) => Promise<ProviderModelDiscoveryResult>;
   };
   contextCleanup: {
     scan: (options?: { idleDays?: number }) => Promise<{

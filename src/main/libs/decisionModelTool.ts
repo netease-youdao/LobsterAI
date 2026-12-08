@@ -16,11 +16,12 @@ export interface DecisionToolDeps {
 }
 
 // Both UI languages, so the agent can quote whichever the user sees.
-const SETTINGS_PATH = 'Settings → Experimental → Jev decision model (设置 → 实验功能 → Jev 判断模型)';
+const SETTINGS_PATH = 'Settings → Experimental → Decision model (设置 → 实验功能 → 决策模型)';
 
 // Written for the agent: what to do next after each failure.
 const FAILURE_GUIDANCE: Record<DecisionModelErrorCode, string> = {
   [DecisionModelErrorCode.MissingApiKey]: `Tell the user to add an API key under ${SETTINGS_PATH}.`,
+  [DecisionModelErrorCode.MissingModel]: `Tell the user to select or enter a model ID under ${SETTINGS_PATH}.`,
   [DecisionModelErrorCode.InvalidEndpoint]: `Tell the user to fix the endpoint URL under ${SETTINGS_PATH}.`,
   [DecisionModelErrorCode.InvalidInput]: 'Fix the arguments as described and call the tool again.',
   [DecisionModelErrorCode.Unauthorized]: `The API key was rejected. Tell the user to check it under ${SETTINGS_PATH}.`,
@@ -60,7 +61,7 @@ export async function handleDecisionToolRequest(
     return {
       content: toolText({
         status: 'unavailable',
-        reason: 'The Jev decision model is turned off or not configured in LobsterAI.',
+        reason: 'The decision model is turned off or not configured in LobsterAI.',
         guidance: DISABLED_GUIDANCE,
       }),
       isError: true,
