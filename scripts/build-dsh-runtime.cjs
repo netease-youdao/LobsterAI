@@ -83,6 +83,12 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // declares a string that must exist afterwards, so a silent no-op fails the
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
+  {
+    patch: '16-worktree-snapshot-filters.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-workspace-changes/lib/index.js',
+    expect: 'const added = await addWorkspaceFiles(git, workspace, env, pathspec, signal);',
+    occurrences: 1,
+  },
   ...[
     ['dsh-tool-fs', 'lobsteraiReadImage: true'],
     ['dsh-llm', 'projectedMessages = projectRepeatedImageReads(projectedMessages)'],
@@ -90,6 +96,21 @@ const PATCH_SENTINELS = [
     ['dsh-compaction-image-offload', 'const targets = collectImageOffloadTargets(session, sourceEventSeqs, count)'],
   ].map(([pkg, expect]) => ({
     patch: '14-reuse-read-images.cjs',
+    file: `node_modules/@deepseek-ai/${pkg}/lib/index.js`,
+    expect,
+    occurrences: 1,
+  })),
+  ...[
+    ['dsh-workspace-changes', 'await waitForWorkspaceSnapshot(recorder.settled(), exec.signal)'],
+    ['dsh-workspace-changes', 'await waitForWorkspaceSnapshot(recorders.get(agent.session)?.stopping(turn), signal)'],
+    ['dsh-workspace-changes', 'state.onlyWorkspaceReads === true'],
+    ['dsh-tool-fs', 'defineWorkspaceReadTool({\n\t\tname: "read",'],
+    ['dsh-tool-fs', 'defineWorkspaceReadTool({\n\t\tname: "read_image",'],
+    ['dsh-tool-fs-search', 'defineWorkspaceReadTool({\n\t\tname: "glob",'],
+    ['dsh-tool-fs-search', 'defineWorkspaceReadTool({\n\t\tname: "grep",'],
+    ['dsh-tool-skill', 'defineWorkspaceReadTool({\n\t\tname: "skill",'],
+  ].map(([pkg, expect]) => ({
+    patch: '14-cancellable-workspace-waits.cjs',
     file: `node_modules/@deepseek-ai/${pkg}/lib/index.js`,
     expect,
     occurrences: 1,

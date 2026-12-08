@@ -6323,6 +6323,11 @@ if (!gotTheLock) {
       expertEndpoint: getExpertStoreUrl, expertAvatar: url => getExpertStore().getRemoteAvatarKeys()?.get(url) ?? null,
       library: () => libraryIndexService, captureFile: captureLibraryFileAccess, hasLock: gotTheLock,
       disposeSecurity: close => { disposeRemoteSecurity = close; },
+      supportsQuestions: () => {
+        if (!accountRuntimeReady || !remoteCredentialsAllowed) return false;
+        const bootstrap = getDshBootstrap();
+        return bootstrap.isReadyForTurns() ? bootstrap.runtimeAdapter.remoteQuestionCapability() : undefined;
+      },
       supportsCommand: type => accountRuntimeReady && remoteCredentialsAllowed && getDshBootstrap().isReadyForTurns() && supportsMobileCommand(type),
       getAuthAccessPolicy: () => resolvedAuthAccessPolicy,
       getCloudSyncDefaultPolicy: () => resolvedCloudSyncDefaultPolicy,
@@ -12644,7 +12649,16 @@ if (!gotTheLock) {
       } else {
         console.warn(`[CoworkIPC] session ${sessionId} was not found during load.`);
       }
-      return { success: true, session: session && { ...session, legacyContinuationToken: readOnly ? undefined : legacyContinuationToken(store, session.id, getCurrentRemoteOwner(), getRemoteAccountEpoch()), historyRecoveryToken: historyRecoveryToken(store, session, getCurrentRemoteOwner(), getRemoteAccountEpoch()) } };
+      const owner = getCurrentRemoteOwner();
+      const epoch = getRemoteAccountEpoch();
+      return {
+        success: true,
+        session: session && {
+          ...session,
+          legacyContinuationToken: readOnly ? undefined : legacyContinuationToken(store, session.id, owner, epoch),
+          historyRecoveryToken: historyRecoveryToken(store, session, owner, epoch, coworkEngineRouter?.isSessionActive(sessionId)),
+        },
+      };
     } catch (error) {
       return {
         success: false,

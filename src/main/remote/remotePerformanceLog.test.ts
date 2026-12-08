@@ -30,6 +30,18 @@ describe('bounded remote performance diagnostics', () => {
     expect(f.logs().at(-1)).toMatchObject({ event: Event.Sync, syncMs: 0, outcome: Outcome.Failed });
     expect(JSON.stringify(f.logs())).not.toContain(original.message);
   });
+  it('attributes slow core writes to their caller in both transaction and event loop records', async () => {
+    const f = fixture(); f.tracker.start();
+    function transaction() { f.tracker.sync(Stage.CoreWrite, () => f.advance(80)); }
+    function rebuildHistory() { transaction(); }
+    rebuildHistory();
+    const caller = f.logs()[0].caller;
+    expect(caller).toMatch(/^rebuildHistory@\d+:\d+/u);
+    expect(f.logs()[0]).toMatchObject({ syncMs: 80 });
+    f.advance(1200); await vi.advanceTimersByTimeAsync(1000);
+    expect(f.logs().find(log => log.event === Event.EventLoopLag)?.recentSlow)
+      .toEqual([expect.objectContaining({ caller: expect.stringMatching(/^rebuildHistory@\d+:\d+$/u), syncMs: 80 })]);
+  });
   it('records asynchronous elapsed time rather than synchronous blocking and finishes a span only once', () => {
     const f = fixture();
     const fast = f.tracker.begin(Stage.NetworkRequest); f.advance(999); fast();

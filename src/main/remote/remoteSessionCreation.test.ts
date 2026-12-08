@@ -502,6 +502,12 @@ it('persists a desktop stop while the Host is offline and rechecks the original 
       client: () => null, evidence: new DshRemoteTurnEvidence(() => open!.store, () => null), settle: vi.fn() });
     expect(await before.request(id, 'original')).toBe(false);
     expect(open.remote.run(id)?.status).toBe(RemoteRunStatus.Reconciling);
+    const source = open.store.getSession(id)!;
+    expect(historyRecoveryToken(open.store, source, owner, 'epoch', true)).toBeUndefined();
+    expect(historyRecoveryToken(open.store, source, owner, 'epoch', false)).toEqual(expect.any(String));
+    open.remote.put(`inputFence:${id}`, { operationId: 'previous-operation', gatewayBootId: 'older-engine' });
+    expect(historyRecoveryToken(open.store, source, owner, 'epoch', true)).toEqual(expect.any(String));
+    open.remote.remove(`inputFence:${id}`);
     open.bridge.stop(); open.db.close();
 
     open = fixture(file);
