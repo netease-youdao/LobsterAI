@@ -325,7 +325,7 @@ import {
 import { registerFeedbackIpc } from './feedback/feedbackIpc';
 import { getLanguage, setLanguage, t } from './i18n';
 import { IMGatewayConfig, IMGatewayManager } from './im';
-import { DshImInboundHandler, parseDshImInboundEvent } from './im/dshImInboundHandler';
+import { DshImInboundHandler, type DshImInboundHandlerDeps, parseDshImInboundEvent } from './im/dshImInboundHandler';
 import { createFeishuHistoryToolProvider } from './im/feishuHistoryTool';
 import type { ImCommandExecutionContext } from './im/imCommandRouter';
 import { assertImConnectivityAccess, assertImInstanceAccess, canManageImPlatform, visibleImStatus } from './im/imConfigOwnership';
@@ -2387,6 +2387,7 @@ const officeEditing = new OfficeEditing(MAIN_OFFICE_FORMATS);
 let skinRuntimeController: SkinRuntimeController | null = null;
 let imGatewayManager: IMGatewayManager | null = null;
 let imInboundHandler: DshImInboundHandler | undefined;
+let prepareImMediaTurn: DshImInboundHandlerDeps['prepareMediaTurn'];
 let storeInitPromise: Promise<SqliteStore> | null = null;
 let cachedSubscriptionStatus: string = AuthSubscriptionStatus.Free;
 let cachedMediaGenerationEntitled = false;
@@ -4186,6 +4187,7 @@ const getIMGatewayManager = () => {
       runtime,
       sendReply: (params) => getDshBootstrap().channelsBridge.sendProactiveMessage(params),
       replyFeedback: (request) => getDshBootstrap().channelsBridge.replyFeedback(request),
+      prepareMediaTurn: sessionId => prepareImMediaTurn?.(sessionId),
       getDefaultCwd: (agentId?: string) => resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
       getWeixinOwnerUserId: (instanceId) => {
         const weixin = imGatewayManager?.getConfig().weixin;
@@ -4652,6 +4654,12 @@ const activeStreamControllers = new Map<string, AbortController>();
 // Media generation selection and authenticated owner per session turn.
 const mediaSelectionBySession = new Map<string, AccountBoundValue<MediaSelectionState>>();
 const mediaTurnAccountScopeBySession = new Map<string, MediaAccountScope>();
+function bindSessionMediaTurn(sessionId: string, scope: MediaAccountScope | null, selection?: MediaSelectionState): void {
+  if (scope) mediaTurnAccountScopeBySession.set(sessionId, scope);
+  else mediaTurnAccountScopeBySession.delete(sessionId);
+  if (scope && selection) mediaSelectionBySession.set(sessionId, bindAccountValue(selection, scope));
+  else mediaSelectionBySession.delete(sessionId);
+}
 const mediaRunAccountScopes = new MediaRunAccountScopes();
 let resolveCurrentMediaAccountScope = (): MediaAccountScope | null => null;
 
@@ -7280,6 +7288,7 @@ if (!gotTheLock) {
     fetch: fetchWithAuth,
   });
   const defaultImageBudget = new MediaDefaultImageBudget();
+  prepareImMediaTurn = sessionId => mediaDefaults.prepareImTurn((scope, selection) => bindSessionMediaTurn(sessionId, scope, selection));
 
   const mediaUsage = new MediaUsageAnalytics({
     store: new MediaUsageStore({ get: key => getStore().get(key), set: (key, value) => getStore().set(key, value) }),
@@ -11426,22 +11435,7 @@ if (!gotTheLock) {
           mediaGenerationEntitled: cachedMediaGenerationEntitled,
         });
         const { workflowKind, mediaSelection: normalizedMediaSelection } = skinTurn;
-        if (requestAccountScope) {
-          mediaTurnAccountScopeBySession.set(session.id, requestAccountScope);
-        } else {
-          mediaTurnAccountScopeBySession.delete(session.id);
-        }
-        if (
-          requestAccountScope
-          && normalizedMediaSelection
-        ) {
-          mediaSelectionBySession.set(
-            session.id,
-            bindAccountValue(normalizedMediaSelection, requestAccountScope),
-          );
-        } else {
-          mediaSelectionBySession.delete(session.id);
-        }
+        bindSessionMediaTurn(session.id, requestAccountScope, normalizedMediaSelection);
 
         const hydratedMediaReferences = await hydrateStagedMediaReferences(options.mediaReferences);
         if (hydratedMediaReferences?.length) {
@@ -11776,22 +11770,7 @@ if (!gotTheLock) {
           mediaGenerationEntitled: cachedMediaGenerationEntitled,
         });
         const { workflowKind, mediaSelection: normalizedMediaSelection } = skinTurn;
-        if (requestAccountScope) {
-          mediaTurnAccountScopeBySession.set(options.sessionId, requestAccountScope);
-        } else {
-          mediaTurnAccountScopeBySession.delete(options.sessionId);
-        }
-        if (
-          requestAccountScope
-          && normalizedMediaSelection
-        ) {
-          mediaSelectionBySession.set(
-            options.sessionId,
-            bindAccountValue(normalizedMediaSelection, requestAccountScope),
-          );
-        } else {
-          mediaSelectionBySession.delete(options.sessionId);
-        }
+        bindSessionMediaTurn(options.sessionId, requestAccountScope, normalizedMediaSelection);
 
         if (hydratedContinueMediaReferences?.length) {
           mediaReferencesBySession.set(options.sessionId, hydratedContinueMediaReferences);

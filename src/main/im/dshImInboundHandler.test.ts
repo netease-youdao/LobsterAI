@@ -38,6 +38,8 @@ class FakeRuntime extends EventEmitter {
 }
 
 function createFixture(options?: {
+  prepareMediaTurn?: DshImInboundHandlerDeps['prepareMediaTurn'];
+  turnTimeoutMs?: number;
   replyFeedback?: DshImInboundHandlerDeps['replyFeedback'];
   getWeixinOwnerUserId?: () => string | undefined;
   approvalTimeoutMs?: number;
@@ -177,6 +179,8 @@ function createFixture(options?: {
     coworkStore,
     imStore,
     runtime: runtime as never,
+    prepareMediaTurn: options?.prepareMediaTurn,
+    turnTimeoutMs: options?.turnTimeoutMs,
     sendReply,
     replyFeedback: options?.replyFeedback,
     getDefaultCwd: () => '/tmp/workspace',
@@ -203,6 +207,40 @@ function createFixture(options?: {
 }
 
 describe('DshImInboundHandler', () => {
+  test.each(Object.values(RetainedImPlatform))('%s prepares media for new and reset conversations', async platform => {
+    const media = { bindMediaTurn: vi.fn() };
+    const prepareMediaTurn = vi.fn(async () => media);
+    const { handler, runtime } = createFixture({ prepareMediaTurn });
+    const id = 'cowork-session-1';
+    const event = { platform, chatId: 'peer', text: 'draw a picture' };
+    runtime.startSession.mockImplementationOnce(async () => { runtime.emit('complete', id); });
+    await handler.enqueue(event);
+    await handler.enqueue({ ...event, text: '/new' });
+    runtime.continueSession.mockImplementationOnce(async () => { runtime.emit('complete', id); });
+    await handler.enqueue(event);
+    expect(prepareMediaTurn.mock.calls).toEqual([[id], [id]]);
+    expect(runtime.startSession).toHaveBeenCalledWith(id, expect.any(String), expect.objectContaining(media));
+    expect(runtime.continueSession).toHaveBeenCalledWith(id, expect.any(String), expect.objectContaining(media));
+    handler.dispose();
+  });
+
+  test('stops the runtime before releasing a timed-out IM turn', async () => {
+    const { handler, runtime, sendReply } = createFixture({ turnTimeoutMs: 20 });
+    const stop = Promise.withResolvers<boolean>();
+    const stopDesktopSession = vi.fn(() => {
+      runtime.emit('sessionStopped', 'cowork-session-1');
+      return stop.promise;
+    });
+    Object.assign(runtime, { stopDesktopSession });
+    const done = handler.enqueue({ platform: RetainedImPlatform.Popo, chatId: 'peer', text: 'draw' });
+    await vi.waitFor(() => expect(stopDesktopSession).toHaveBeenCalledTimes(1));
+    expect(sendReply).not.toHaveBeenCalled();
+    stop.resolve(true);
+    await done;
+    expect(sendReply).toHaveBeenCalledTimes(1);
+    handler.dispose();
+  });
+
   test('serializes an anonymous conversation across desktop account switches', async () => {
     const { handler, coworkStore, runtime } = createFixture();
     let userId = 'alice';

@@ -19,8 +19,10 @@ const IMAGE_FILENAME = /\.(?:png|jpe?g|gif|webp|bmp)$/i;
 const MAX_FILE_BYTES = 15 * 1024 * 1024;
 
 const IM_REPLY_INSTRUCTIONS = [
-  'When asked to send a file, image or screenshot here, put one MEDIA:./relative/path line per requested file in your final reply.',
+  'When asked to send a file, image or screenshot here, include its saved Markdown file link or one MEDIA:./relative/path line per requested file in your final reply.',
   'For a screenshot or web image requested in chat, capture or download the actual image before returning it.',
+  'For an image generation request, use the selected LobsterAI image tool. If it returns a task ID, use action="status", waitForResult=true. The saved Markdown file link can be returned unchanged: the host uploads that exact file to this chat.',
+  'For a generation-only request, finish as soon as the saved link is available. An original image means the file as generated. Inspect, copy, convert, edit or remove a watermark only when explicitly requested.',
   'Use a real file inside the session workspace. If needed and permitted, copy the requested file there first.',
   'Choose one copy for each deliverable. Plain paths and inline code are just text on the phone.',
   'The host uploads the files and handles authentication. No webhook, token, recipient lookup or separate messaging tool is needed for this chat.',

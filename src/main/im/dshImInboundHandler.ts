@@ -18,7 +18,7 @@ import { ImPeerKind } from '../../shared/platform';
 import type { RemoteOwner } from '../../shared/remote/constants';
 import type { CoworkMessage } from '../coworkStore';
 import { t } from '../i18n';
-import type { CoworkLocalMediaAttachment, CoworkRuntime } from '../libs/agentEngine/types';
+import type { CoworkLocalMediaAttachment, CoworkRuntime, CoworkStartOptions } from '../libs/agentEngine/types';
 import { isGoalCommandPrompt } from '../libs/dsh/dshGoalPrompt';
 import { buildChannelDisplayName } from '../libs/openclawChannelSessionSync';
 import { canUseAutomationSource, imAutomationSourceId, prepareAutomationTurn } from '../remote/automationOwnership';
@@ -147,6 +147,7 @@ export interface DshImInboundHandlerDeps extends DshImInboundCommandDeps {
     finishText?: (text: string) => Promise<boolean>;
   }) => Promise<unknown>;
   replyFeedback?: (request: ImReplyFeedbackRequest) => Promise<ImReplyFeedbackState>;
+  prepareMediaTurn?: (sessionId: string) => Promise<Pick<CoworkStartOptions, 'mediaSelection' | 'bindMediaTurn'>> | undefined;
   getDefaultCwd: (agentId?: string) => string;
   getWeixinOwnerUserId?: (instanceId: string) => string | undefined;
   notifySessionsChanged?: (sessionId: string) => void;
@@ -173,6 +174,7 @@ const DEFAULT_MAX_COALESCE_WAIT_MS = 4_000;
 const MAX_SEEN_MESSAGE_IDS = 512;
 
 type QueuedImEvent = DshImInboundEvent & { desktopOwner: RemoteOwner | null };
+type ImTurnOutcome = { kind: 'complete' } | { kind: 'stopped' } | { kind: 'error'; error: string };
 
 function sameDesktopAccount(left: RemoteOwner | null, right: RemoteOwner | null): boolean {
   return left === null ? right === null : sameOwner(left, right);
@@ -1029,6 +1031,12 @@ export class DshImInboundHandler {
     } : undefined;
     checkClaim?.();
     const turnOptions = checkClaim ? { checkAccount: checkClaim } : prepareAutomationTurn(store, sessionId, sourceId);
+    const preparingMedia = this.deps.prepareMediaTurn?.(sessionId);
+    const media = preparingMedia ? await preparingMedia : undefined;
+    if (preparingMedia) {
+      if (run.interrupted || !isCurrentAccount() || !canUseAutomationSource(store, sourceId)) return;
+      turnOptions.checkAccount?.();
+    }
     run.dispatchedToRuntime = true;
     this.approvalRelay?.registerActiveRoute({
       sessionId,
@@ -1047,7 +1055,7 @@ export class DshImInboundHandler {
       ? beginImReply(this.deps.runtime, sessionId, { platform, instanceId, chatId, replyContext: latestReplyContext }, async request =>
         canResumeClaim?.() === false ? {} : feedback(request))
       : undefined;
-    let outcome: { kind: 'complete' } | { kind: 'stopped' } | { kind: 'error'; error: string };
+    let outcome: ImTurnOutcome;
     const instructions = [imDeliveryInstruction(platform)];
     if (platform === RetainedImPlatform.Popo) instructions.push(popoScheduleInstruction(latestEvent));
     if (platform === RetainedImPlatform.Feishu && latestEvent.messageId) {
@@ -1068,7 +1076,7 @@ export class DshImInboundHandler {
     }
     try {
       outcome = await this.runTurnAndAwaitOutcome(sessionId, modelPrompt, {
-        turnOptions, isExistingSession, platform,
+        turnOptions: { ...turnOptions, ...media }, isExistingSession, platform,
         imDeliveryInstruction: instructions.filter(Boolean).join('\n') || undefined,
         imSessionTitle,
         agentId,
@@ -1156,7 +1164,7 @@ export class DshImInboundHandler {
     sessionId: string,
     prompt: string,
     options: {
-      turnOptions: ReturnType<typeof prepareAutomationTurn>;
+      turnOptions: ReturnType<typeof prepareAutomationTurn> & Pick<CoworkStartOptions, 'mediaSelection' | 'bindMediaTurn'>;
       platform: RetainedImPlatformType;
       imSessionTitle?: string;
       imDeliveryInstruction?: string;
@@ -1167,10 +1175,10 @@ export class DshImInboundHandler {
       localMediaAttachments?: CoworkLocalMediaAttachment[];
       userMessageContent?: string;
     },
-  ): Promise<{ kind: 'complete' } | { kind: 'stopped' } | { kind: 'error'; error: string }> {
+  ): Promise<ImTurnOutcome> {
     return new Promise((resolve) => {
       let settled = false;
-      const finish = (outcome: { kind: 'complete' } | { kind: 'stopped' } | { kind: 'error'; error: string }) => {
+      const finish = (outcome: ImTurnOutcome | Promise<ImTurnOutcome>) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -1191,7 +1199,22 @@ export class DshImInboundHandler {
       };
 
       const timer = setTimeout(() => {
-        finish({ kind: 'error', error: 'Response timed out' });
+        // Detach listeners before stopping. A synchronous sessionStopped must not hide the timeout,
+        // and the next queued turn must wait for the desktop cancellation attempt.
+        finish(Promise.resolve().then(async (): Promise<ImTurnOutcome> => {
+          try {
+            options.turnOptions.checkAccount?.();
+            if (this.deps.runtime.stopDesktopSession) {
+              const stopped = await this.deps.runtime.stopDesktopSession(sessionId, options.turnOptions.checkAccount);
+              if (!stopped) console.warn(`[DshImInbound] Stop unconfirmed for timed-out session ${sessionId}`);
+            } else {
+              this.deps.runtime.stopSession?.(sessionId);
+            }
+          } catch (error) {
+            console.warn(`[DshImInbound] Failed to stop timed-out session ${sessionId}`, error);
+          }
+          return { kind: 'error', error: 'Response timed out' };
+        }));
       }, this.turnTimeoutMs);
       timer.unref?.();
 

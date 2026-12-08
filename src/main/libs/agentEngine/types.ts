@@ -204,6 +204,7 @@ export type CoworkStartOptions = {
   localMediaAttachments?: CoworkLocalMediaAttachment[];
   agentId?: string;
   mediaSelection?: CoworkMediaSelection;
+  bindMediaTurn?: () => void;
   workflowKind?: SkinWorkflowKind;
   mediaReferences?: CoworkMediaAttachmentRef[];
   selectedTextSnippets?: CoworkSelectedTextSnippet[];
@@ -239,6 +240,7 @@ export type CoworkContinueOptions = {
   stagedAttachments?: CoworkStagedAttachmentInput[];
   localMediaAttachments?: CoworkLocalMediaAttachment[];
   mediaSelection?: CoworkMediaSelection;
+  bindMediaTurn?: () => void;
   workflowKind?: SkinWorkflowKind;
   mediaReferences?: CoworkMediaAttachmentRef[];
   selectedTextSnippets?: CoworkSelectedTextSnippet[];

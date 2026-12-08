@@ -1303,6 +1303,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       imageAttachments: options.imageAttachments,
       stagedAttachments: options.stagedAttachments,
       mediaInstruction: buildDshMediaTurnInstruction(options.mediaSelection, options.mediaReferences, options.workflowKind),
+      bindMediaTurn: options.bindMediaTurn,
       mediaReferences: options.mediaReferences,
       localMediaAttachments: options.localMediaAttachments,
       agentId: options.agentId,
@@ -1338,6 +1339,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       imageAttachments: options.imageAttachments,
       stagedAttachments: options.stagedAttachments,
       mediaInstruction: buildDshMediaTurnInstruction(options.mediaSelection, options.mediaReferences, options.workflowKind),
+      bindMediaTurn: options.bindMediaTurn,
       mediaReferences: options.mediaReferences,
       localMediaAttachments: options.localMediaAttachments,
     }));
@@ -3433,6 +3435,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       imageAttachments?: CoworkStartOptions['imageAttachments'];
       stagedAttachments?: CoworkStagedAttachmentInput[];
       mediaInstruction?: string;
+      bindMediaTurn?: () => void;
       mediaReferences?: CoworkStartOptions['mediaReferences'];
       localMediaAttachments?: CoworkStartOptions['localMediaAttachments'];
       agentId?: string;
@@ -4060,6 +4063,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
               ...(clientTimeZone ? { clientTimeZone } : {}),
             }, () => this.ensureReadyClient(abortController.signal), abortController.signal, params.checkAccount, () => {
               assertAgentSettingsLocalWriteAllowed(agentId);
+              params.bindMediaTurn?.();
               return submissionEvidence?.beforeDispatch(dshSessionId, requestId);
             }, submissionEvidence && this.supportsRemoteTurns() ? async owner => {
               const proof = await owner.callOps(DshOpsAction.InspectRemoteTurn,

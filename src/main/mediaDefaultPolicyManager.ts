@@ -14,7 +14,7 @@ import {
   parseMediaPreference,
   resolveMediaPreferences,
 } from '../shared/media/defaultPolicy';
-import { isMediaAccountScopeCurrent, type MediaAccountScope } from './mediaAccountIsolation';
+import { isMediaAccountScopeCurrent, isMediaAccountScopeSnapshotCurrent, type MediaAccountScope } from './mediaAccountIsolation';
 
 interface Dependencies {
   get: (key: string) => unknown;
@@ -131,6 +131,18 @@ export class MediaDefaultPolicyManager {
     }
     this.deps.set(`${MediaDefaultsProtocol.LegacyKey}:${owner}`, legacy);
     return this.state(owner);
+  }
+
+  async prepareImTurn(bind: (scope: MediaAccountScope | null, selection: MediaSelection) => void) {
+    const scope = this.deps.scope();
+    const mediaSelection = await this.turn({ isPlan: false });
+    return {
+      mediaSelection,
+      bindMediaTurn: () => {
+        if (!isMediaAccountScopeSnapshotCurrent(scope, this.deps.scope())) throw new Error('Media account changed');
+        bind(scope, mediaSelection);
+      },
+    };
   }
 
   async turn(input: { selection?: MediaSelection; isPlan: boolean; explicitSkillIds?: string[]; inheritedSkillIds?: string[] }): Promise<MediaSelection> {
