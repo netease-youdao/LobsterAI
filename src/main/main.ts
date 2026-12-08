@@ -16152,11 +16152,16 @@ if (!gotTheLock) {
     installMainWindowZoom(mainWindow, { isMac });
 
     // 处理 window.open 请求（企微 SDK 授权弹窗等）
-    mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    mainWindow.webContents.setWindowOpenHandler(({ url, frameName }) => {
       if (isWecomAuthUrl(url)) {
         return {
           action: 'allow',
           overrideBrowserWindowOptions: {
+            ...(frameName === 'WecomAIBotAuthWindow' && {
+              parent: createdMainWindow,
+              modal: true,
+              show: true,
+            }),
             width: 950,
             height: 640,
             title: '企业微信授权',
