@@ -16941,6 +16941,7 @@ if (!gotTheLock) {
       getAppMetrics: () => app.getAppMetrics(),
       getDshMemoryStats: () => dshBootstrap?.hostManager.getRuntimeMemoryStats() ?? Promise.resolve(null),
       getDshTreeMemory: readProcessTreeMemory,
+      getSampleKey: () => getStore().get<string>(LogReporterStoreKey.InstallationUuid) ?? null,
       report: event => getMainLogReporter().report(event),
     });
     processMemoryMonitor.start();
