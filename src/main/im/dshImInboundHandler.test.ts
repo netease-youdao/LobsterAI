@@ -1480,4 +1480,61 @@ describe('DshImInboundHandler', () => {
 
     handler.dispose();
   });
+
+  test('prefers stopDesktopSession over stopSession for /stop and inbound interruption when available', async () => {
+    const { handler, runtime, pushMessage } = createFixture();
+    const stopDesktopSession = vi.fn(async (sessionId: string) => {
+      runtime.emit('sessionStopped', sessionId);
+      return true;
+    });
+    (runtime as unknown as { stopDesktopSession: typeof stopDesktopSession }).stopDesktopSession = stopDesktopSession;
+
+    let releaseTurn1Started!: () => void;
+    const turn1Started = new Promise<void>(resolve => { releaseTurn1Started = resolve; });
+    runtime.startSession.mockImplementationOnce(async () => {
+      releaseTurn1Started();
+    });
+
+    const baseEvent: DshImInboundEvent = {
+      platform: RetainedImPlatform.DingTalk,
+      instanceId: 'dt-1',
+      chatId: 'chat-1',
+      senderId: 'user-1',
+      chatType: 'direct',
+      text: 'start long task',
+      messageId: 'm-1',
+    };
+
+    const turn1 = handler.enqueue(baseEvent);
+    await turn1Started;
+
+    await handler.enqueue({ ...baseEvent, text: '/stop', messageId: 'm-stop' });
+    await turn1;
+
+    expect(stopDesktopSession).toHaveBeenCalledExactlyOnceWith('cowork-session-1');
+    expect(runtime.stopSession).not.toHaveBeenCalled();
+
+    let releaseTurn2Started!: () => void;
+    const turn2Started = new Promise<void>(resolve => { releaseTurn2Started = resolve; });
+    runtime.continueSession
+      .mockImplementationOnce(async () => {
+        releaseTurn2Started();
+      })
+      .mockImplementationOnce(async (sessionId: string) => {
+        pushMessage(sessionId, { id: 'a-cont', type: 'assistant', content: 'continued' });
+        runtime.emit('complete', sessionId);
+      });
+
+    const turn2 = handler.enqueue({ ...baseEvent, text: 'task 2', messageId: 'm-2' });
+    await turn2Started;
+
+    const turn3 = handler.enqueue({ ...baseEvent, text: 'follow up', messageId: 'm-3' });
+    await Promise.all([turn2, turn3]);
+
+    expect(stopDesktopSession).toHaveBeenCalledTimes(2);
+    expect(stopDesktopSession).toHaveBeenLastCalledWith('cowork-session-1');
+    expect(runtime.stopSession).not.toHaveBeenCalled();
+
+    handler.dispose();
+  });
 });

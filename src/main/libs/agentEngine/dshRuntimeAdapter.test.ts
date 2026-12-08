@@ -1096,6 +1096,41 @@ describe('DshRuntimeAdapter', () => {
     expect(client.cancelSession).not.toHaveBeenCalled();
   });
 
+  test('emits passive runTermination before sessionStopped when a turn without submission evidence ends aborted', async () => {
+    const { store } = createInMemoryStore({ id: 'local', cwd: '/tmp/work', agentId: 'main' });
+    const client = {
+      createSession: vi.fn(async () => ({ sessionId: 'native' })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      cancelSession: vi.fn(),
+      onWaterfall: vi.fn(() => () => undefined),
+      async *followSession() {
+        yield {
+          type: 'event',
+          event: {
+            seq: 1,
+            type: 'turn/end',
+            data: { turn: 1, reason: { kind: 'aborted' } },
+          },
+        };
+      },
+    };
+    const adapter = new DshRuntimeAdapter({
+      hostManager: { start: vi.fn(), isReady: () => true, getClient: () => client as unknown as DshTypertClient,
+        bindSessionContext: vi.fn(), deleteSessionFiles: vi.fn() },
+      store, getBaseInstructions: () => '',
+    });
+    const events: string[] = [];
+    adapter.on('runTermination', (id, requestId, status) => events.push(`runTermination:${id}:${requestId}:${status}`));
+    adapter.on('sessionStopped', (id) => events.push(`sessionStopped:${id}`));
+
+    await adapter.startSession('local', 'hello');
+
+    expect(events).toEqual([
+      'runTermination:local::cancelled',
+      'sessionStopped:local',
+    ]);
+  });
+
   test('stopSession finalizes streaming message, awaits cancelSession before next prompt, and ignores stale aborted turn/end', async () => {
     const { store, messages } = createInMemoryStore({
       id: 'cw-interrupt',
