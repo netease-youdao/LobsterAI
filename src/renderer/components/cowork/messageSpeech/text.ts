@@ -53,6 +53,19 @@ const textOf = (node: SpeechNode): string => {
   }
 };
 
+/** Check the parsed Markdown without building the full string for playback. */
+export function hasMessageSpeechNode(node: SpeechNode): boolean {
+  // Links and hidden subtrees need the same label/URL and exclusion rules as playback.
+  if (node.type === NodeType.Link || !node.children || node.type === NodeType.FootnoteDefinition) {
+    return Boolean(textOf(node).trim());
+  }
+  return node.children.some(hasMessageSpeechNode);
+}
+
+export function hasMessageSpeechText(markdown: string): boolean {
+  return hasMessageSpeechNode(parser.parse(markdown));
+}
+
 /** Read answer prose, preserving link labels and inline identifiers without reading code or media. */
 export function getMessageSpeechText(markdown: string): string {
   return textOf(parser.parse(markdown) as SpeechNode)

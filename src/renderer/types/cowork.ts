@@ -500,6 +500,7 @@ export interface CoworkStartOptions {
 
 // Continue session options
 export interface CoworkContinueOptions {
+  submissionId?: string;
   localInput?: CoworkLocalInput;
   retryMessageId?: string;
   analytics?: UsageContext;

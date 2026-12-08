@@ -497,6 +497,36 @@ describe('coworkService.loadMessageWindowAroundIndex', () => {
 });
 
 describe('coworkService.loadMoreMessages', () => {
+  test('staging leaves the viewport alone, and consumption samples the anchor and prepends exactly once', async () => {
+    const messages = makeMessages(120);
+    store.dispatch(setCurrentSession(makeSession(messages.slice(70), 70, 120)));
+    const getSessionMessages = vi.fn(async () => ({ success: true, messages: messages.slice(20, 70) }));
+    vi.stubGlobal('window', { electron: { cowork: { getSessionMessages } } });
+    const page = await coworkService.prepareOlderMessages('session-1');
+    expect(page?.isCurrent()).toBe(true);
+    expect(store.getState().cowork.currentSession?.messagesOffset).toBe(70);
+    const anchor = vi.fn(() => store.getState().cowork.currentSession?.messagesOffset === 70);
+    expect(page?.prepend(anchor)).toBe(true);
+    expect(page?.prepend(anchor)).toBe(false);
+    expect(anchor).toHaveBeenCalledExactlyOnceWith(20);
+    expect(getSessionMessages).toHaveBeenCalledTimes(1);
+  });
+
+  test('a page prepared before a navigation cannot overwrite the replacement window', async () => {
+    const messages = makeMessages(120);
+    store.dispatch(setCurrentSession(makeSession(messages.slice(70), 70, 120)));
+    vi.stubGlobal('window', { electron: { cowork: { getSessionMessages: vi.fn(async () => ({
+      success: true, messages: messages.slice(20, 70),
+    })) } } });
+    const page = await coworkService.prepareOlderMessages('session-1');
+    store.dispatch(setCurrentSession(makeSession(messages.slice(10, 60), 10, 120)));
+    const anchor = vi.fn();
+    expect(page?.isCurrent()).toBe(false);
+    expect(page?.prepend(anchor)).toBe(false);
+    expect(anchor).not.toHaveBeenCalled();
+    expect(store.getState().cowork.currentSession?.messagesOffset).toBe(10);
+  });
+
   test('does not prepend when the view has cancelled its request', async () => {
     const allMessages = makeMessages(120);
     store.dispatch(setCurrentSession(makeSession(allMessages.slice(70), 70, 120)));

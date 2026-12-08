@@ -616,4 +616,31 @@ describe('ownershipBatchService', () => {
     expect(ownershipBatchService.getPanelSnapshot()?.selectedSessionIds).toEqual([]);
     expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual([]);
   });
+
+  it('coalesces concurrent refreshSummary calls while allowing forced refreshes', async () => {
+    let resolveFirst!: (value: { success: true; data: LegacyOwnershipSummary }) => void;
+    getLegacySummary.mockImplementationOnce(
+      () => new Promise(resolve => { resolveFirst = resolve; }),
+    );
+
+    const p1 = ownershipBatchService.refreshSummary();
+    const p2 = ownershipBatchService.refreshSummary();
+    expect(getLegacySummary).toHaveBeenCalledTimes(1);
+
+    resolveFirst({ success: true, data: makeSummary({ unassociatedSessionCount: 4 }) });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1?.unassociatedSessionCount).toBe(4);
+    expect(r2?.unassociatedSessionCount).toBe(4);
+
+    // Forced refresh starts a new IPC call even if another refresh is in flight
+    let resolveSecond!: (value: { success: true; data: LegacyOwnershipSummary }) => void;
+    getLegacySummary.mockImplementationOnce(
+      () => new Promise(resolve => { resolveSecond = resolve; }),
+    );
+    const p3 = ownershipBatchService.refreshSummary();
+    const p4 = ownershipBatchService.refreshSummary({ force: true });
+    expect(getLegacySummary).toHaveBeenCalledTimes(3);
+    resolveSecond({ success: true, data: makeSummary({ unassociatedSessionCount: 5 }) });
+    await Promise.all([p3, p4]);
+  });
 });

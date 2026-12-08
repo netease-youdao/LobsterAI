@@ -215,6 +215,80 @@ describe('historical ownership association', () => {
     expect(f.agents.get('office')?.ownerKind).toBe(AgentOwnerKind.Anonymous);
   });
 
+  it.each(['legacy-missing', 'deleted-anonymous', 'deleted-same-owner'] as const)(
+    'allows completed childless subagent delegation to a non-foreign deleted agent: %s',
+    kind => {
+      const f = fixture();
+      f.create('parent', 'main');
+      const deletedAgentId = `deleted-${kind}`;
+      if (kind !== 'legacy-missing') {
+        f.agents.transaction(() => {
+          f.db.prepare('INSERT INTO agents VALUES(?,?,?,?,?)').run(deletedAgentId, 'Deleted', 1, 1, '[]');
+          f.agents.assignNew(deletedAgentId, kind === 'deleted-same-owner' ? a : null);
+          f.db.prepare('DELETE FROM agents WHERE id=?').run(deletedAgentId);
+        });
+        expect(f.agents.get(deletedAgentId)?.deletedAt).not.toBeNull();
+      }
+      f.link('parent', null, deletedAgentId, 'done', `agent:${deletedAgentId}:subagent:run-1`);
+      expect(f.service.preview(task('parent'))).toMatchObject({ eligible: true, anonymousTaskCount: 1 });
+      f.commit(task('parent'));
+      expect(f.remote.owner('parent')).toEqual(a);
+    },
+  );
+
+  it.each(['foreign-alive', 'foreign-deleted', 'quarantined-alive', 'quarantined-deleted'] as const)(
+    'blocks completed subagent delegation when the execution agent is foreign or quarantined: %s',
+    kind => {
+      const f = fixture();
+      f.create('parent', 'main');
+      const restrictedAgentId = `restricted-${kind}`;
+      f.agents.transaction(() => {
+        f.db.prepare('INSERT INTO agents VALUES(?,?,?,?,?)').run(restrictedAgentId, 'Restricted', 1, 1, '[]');
+        if (kind.startsWith('foreign')) {
+          f.agents.assignNew(restrictedAgentId, b);
+        }
+        if (kind.endsWith('deleted')) {
+          f.db.prepare('DELETE FROM agents WHERE id=?').run(restrictedAgentId);
+        }
+      });
+      f.link('parent', null, restrictedAgentId, 'done', `agent:${restrictedAgentId}:subagent:run-1`);
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      expect(f.service.preview(task('parent'))).toMatchObject({ eligible: false, reason: OwnershipErrorCode.NotAssociable });
+      expect(warn).toHaveBeenCalledWith('[Ownership] Association blocked', { reason: OwnershipAssociationBlockReason.ExecutionAgentUnavailable });
+      expect(f.remote.owner('parent')).toBeNull();
+    },
+  );
+
+  it('allows legacy completed dashboard child sessions whose agent_id holds a task slug under a viewable parent agent', () => {
+    const f = fixture();
+    f.create('parent', 'office');
+    f.create('child', 'update-ai-timelines', null, 'parent');
+    f.link('parent', 'child', 'update-ai-timelines', 'done', 'agent:office:dashboard:run-dashboard-1');
+    expect(f.service.preview(agent())).toMatchObject({ eligible: true, anonymousTaskCount: 1, subtaskCount: 1 });
+    f.commit(agent());
+    expect(f.remote.owner('parent')).toEqual(a);
+    expect(f.remote.owner('child')).toEqual(a);
+    expect(f.agents.get('office')?.owner).toEqual(a);
+  });
+
+  it('keeps dashboard child sessions blocked when session_key mismatches parent or references a foreign agent', () => {
+    const f = fixture();
+    f.create('parent', 'office');
+    f.create('child', 'update-ai-timelines', null, 'parent');
+    f.link('parent', 'child', 'update-ai-timelines', 'done', 'agent:other:dashboard:run-mismatch');
+    expect(f.service.preview(task('parent'))).toMatchObject({ eligible: false, reason: OwnershipErrorCode.NotAssociable });
+
+    const f2 = fixture();
+    f2.agents.transaction(() => {
+      f2.db.prepare('INSERT INTO agents VALUES(?,?,?,?,?)').run('bob-agent', 'Bob Agent', 1, 1, '[]');
+      f2.agents.assignNew('bob-agent', b);
+    });
+    f2.create('parent', 'office');
+    f2.create('child', 'bob-agent', null, 'parent');
+    f2.link('parent', 'child', 'bob-agent', 'done', 'agent:office:dashboard:run-foreign');
+    expect(f2.service.preview(task('parent'))).toMatchObject({ eligible: false, reason: OwnershipErrorCode.NotAssociable });
+  });
+
   it.each(['foreign', 'missing'])('still checks the %s parent of a spawn that never created an execution', parent => {
     const f = fixture(); f.create('current');
     if (parent === 'foreign') f.create(parent, 'other', b);

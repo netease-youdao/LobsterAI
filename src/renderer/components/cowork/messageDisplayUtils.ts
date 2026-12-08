@@ -52,6 +52,8 @@ export type AssistantTurnItem =
 
 export type ConversationTurn = {
   id: string;
+  /** Owner of the leading partial turn, used for its React key and measured height. */
+  presentationId?: string;
   userMessage: CoworkMessage | null;
   assistantItems: AssistantTurnItem[];
   /** Usage for a turn whose user message is outside the loaded page. */
@@ -1001,6 +1003,15 @@ export const buildConversationTurns = (
   }
 
   if (options.leadingTurnUsage) {
+    const leading = turns[0];
+    const head = leading?.assistantItems[0];
+    const startsAtNotice = head?.type === 'system' && (
+      isModelChangeMessage(head.message) || isSessionResetMessage(head.message)
+      || (isContextCompactionMessage(head.message) && !isAutoContextCompactionMessage(head.message))
+    );
+    if (leading && !leading.userMessage && !startsAtNotice) {
+      leading.presentationId = options.leadingTurnUsage.userMessageId;
+    }
     let finalLeadingTurn: ConversationTurn | null = null;
     for (const turn of turns) {
       if (turn.userMessage) break;

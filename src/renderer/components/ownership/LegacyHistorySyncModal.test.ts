@@ -168,7 +168,7 @@ describe('LegacyHistorySyncModal unified enable-both flow', () => {
     expect(html).toContain(i18nService.t('cloudSyncBatchEnableBothNotice'));
   });
 
-  test('renders calm summary with collapsed skipped details when eligible, and auto-expands busy items with View task action when blocked', async () => {
+  test('shows busy skipped details with View task action while keeping permanently ineligible legacy records silent', async () => {
     harness.panel = {
       mode: LegacyBatchModalMode.Manual,
       scope: OwnershipBatchScope.AllLegacy,
@@ -223,15 +223,43 @@ describe('LegacyHistorySyncModal unified enable-both flow', () => {
     expect(html).toContain('8');
     expect(html).toContain(i18nService.t('cloudSyncBatchSummaryBackgroundReassurance'));
     expect(html).toContain(i18nService.t('cloudSyncBatchViewDetails'));
-    // Collapsed by default so users are not overwhelmed
+    expect(html).toContain(i18nService.t('cloudSyncBatchSkippedSummaryBusyOnly').replace('{busy}', '1'));
+    // Collapsed by default so users are not overwhelmed, and ineligible counts/items are never surfaced
     expect(html).not.toContain('Deploy Check');
+    expect(html).not.toContain('Legacy Helper');
+    expect(html).not.toContain(i18nService.t('cloudSyncBatchIneligibleReasonForeign'));
 
-    // When all items are blocked (eligible === false), skipped details auto-expand with a View task button
+    // When there are only ineligible records and no busy tasks, no skipped disclosure is shown at all
+    harness.panel = {
+      ...harness.panel,
+      preview: {
+        ...harness.panel.preview!,
+        skippedBusyCount: 0,
+        skippedBusyItems: [],
+      },
+    };
+    const ineligibleOnlyPreview = renderModal();
+    expect(ineligibleOnlyPreview.html).not.toContain(i18nService.t('cloudSyncBatchViewDetails'));
+    expect(ineligibleOnlyPreview.html).not.toContain('Legacy Helper');
+
+    // When all items are blocked by busy tasks (eligible === false), busy details auto-expand with a View task button
     const onOpenTask = vi.fn(async () => undefined);
     harness.panel = {
       ...harness.panel,
       preview: {
         ...harness.panel.preview!,
+        skippedBusyCount: 1,
+        skippedBusyItems: [
+          {
+            kind: OwnershipTargetKind.Task,
+            id: 'busy-1',
+            title: 'Deploy Check',
+            agentId: 'main',
+            agentName: 'main',
+            reason: OwnershipBatchBusyReason.WaitingApproval,
+            updatedAt: 1000,
+          },
+        ],
         eligible: false,
         eligibleSessionCount: 0,
         eligibleAgentCount: 0,
@@ -241,8 +269,8 @@ describe('LegacyHistorySyncModal unified enable-both flow', () => {
     const blocked = renderModal(onOpenTask);
     expect(blocked.html).toContain('Deploy Check');
     expect(blocked.html).toContain(i18nService.t('cloudSyncBatchBusyReasonWaitingApproval'));
-    expect(blocked.html).toContain('Legacy Helper');
-    expect(blocked.html).toContain(i18nService.t('cloudSyncBatchIneligibleReasonForeign'));
+    expect(blocked.html).not.toContain('Legacy Helper');
+    expect(blocked.html).not.toContain(i18nService.t('cloudSyncBatchIneligibleReasonForeign'));
     const viewBtn = blocked.button('cloudSyncBatchViewTask');
     expect(viewBtn).toBeDefined();
     await (viewBtn?.onClick as unknown as () => Promise<void>)();
@@ -305,10 +333,15 @@ describe('LegacyHistorySyncModal unified enable-both flow', () => {
         committedAgentIds: ['writer'],
         deferredAgentIds: [],
         skippedBusySessionIds: [],
-        skippedIneligibleCount: 0,
+        skippedIneligibleCount: 14,
       },
     };
     const resultView = renderModal();
+    expect(resultView.html).toContain(i18nService.t('cloudSyncBatchResultTitle'));
+    expect(resultView.html).not.toContain(i18nService.t('cloudSyncBatchResultPartialTitle'));
+    expect(resultView.html).not.toContain(
+      i18nService.t('cloudSyncBatchResultSkippedIneligible').replace('{count}', '14'),
+    );
     expect(resultView.html).toContain(
       i18nService.t('cloudSyncBatchResultSummaryWithAgents')
         .replace('{committed}', '2')

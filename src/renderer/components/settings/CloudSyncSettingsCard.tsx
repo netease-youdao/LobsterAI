@@ -74,6 +74,7 @@ export interface CloudSyncCardStatus {
 }
 
 const FAILED_TASK_PREVIEW_LIMIT = 3;
+const CONNECTION_SETTLE_MS = 15000;
 
 const PARTIAL_RETRY_FAILURES = new Set<string>([
   'remoteAgentCatalogSyncFailed',
@@ -147,6 +148,7 @@ function resolveChannelBadge(
 export function resolveCloudSyncCardStatus(
   state: RemoteSettingsState | null,
   error: string | null,
+  options?: { settling?: boolean },
 ): CloudSyncCardStatus {
   const signInRequired = needsRemoteSignIn(state);
   const cloudSyncOn = isCloudSyncEnabled(state);
@@ -194,6 +196,13 @@ export function resolveCloudSyncCardStatus(
   }
 
   if (failureKey) {
+    if (options?.settling && failureKey === 'remoteUnavailable') {
+      return {
+        badgeTone: SettingsStatusTone.Progress,
+        badgeLabel: t('remoteReconnecting'),
+        syncNotice: null,
+      };
+    }
     if (PARTIAL_RETRY_FAILURES.has(failureKey)) {
       return {
         ...channelBadge,
@@ -390,6 +399,17 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
   const cloudSyncOn = isCloudSyncEnabled(state);
   const remoteControlOn = isRemoteControlEnabled(state);
   const signInRequired = needsRemoteSignIn(state);
+  const transientUnavailable = Boolean(
+    !signInRequired
+    && cloudSyncOn
+    && !error
+    && !state?.initializationFailure
+    && remoteConnectionFailure(state) === 'remoteUnavailable',
+  );
+  // Show a service-unavailable notice immediately if already present on open,
+  // but absorb brief in-session reconnect blips for CONNECTION_SETTLE_MS (matching RemoteDeviceSettings).
+  const [transientFailureVisible, setTransientFailureVisible] = useState(transientUnavailable);
+  const settlingUnavailable = transientUnavailable && !transientFailureVisible;
   const pendingDeletions = Boolean(
     !state?.initializationFailure
     && cloudSyncOn
@@ -421,6 +441,16 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
     setLogsOpening(false);
     setLogsError(false);
   }, [state?.accountEpoch]);
+
+  useEffect(() => {
+    if (!transientUnavailable) {
+      setTransientFailureVisible(false);
+      return;
+    }
+    if (transientFailureVisible) return;
+    const timer = window.setTimeout(() => setTransientFailureVisible(true), CONNECTION_SETTLE_MS);
+    return () => window.clearTimeout(timer);
+  }, [transientUnavailable, transientFailureVisible]);
 
   const handleToggleCloudSync = () => {
     if (busy || !state) return;
@@ -464,9 +494,7 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
   const legacyAgents = summary?.syncableAgentCount ?? summary?.unassociatedAgentCount ?? 0;
   const localOnlyOwnedSessions = summary?.localOnlyOwnedSessionCount ?? 0;
   const localOnlyOwnedAgents = summary?.localOnlyOwnedAgentCount ?? 0;
-  const ineligibleTotal = (summary?.ineligibleSessionCount ?? 0) + (summary?.ineligibleAgentCount ?? 0);
   const showLegacyRow = !signInRequired && cloudSyncOn && (legacySessions > 0 || legacyAgents > 0);
-  const showIneligibleOnlyNote = !signInRequired && cloudSyncOn && !showLegacyRow && ineligibleTotal > 0;
 
   const legacyRowHint = localOnlyOwnedSessions > 0 && localOnlyOwnedAgents > 0
     ? formatCount('cloudSyncLegacyRowHintWithLocalOnlyBoth', {
@@ -504,7 +532,7 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
     });
   };
 
-  const resolvedStatus = resolveCloudSyncCardStatus(state, error);
+  const resolvedStatus = resolveCloudSyncCardStatus(state, error, { settling: settlingUnavailable });
   const stabilizedStatus = stabilizeTransientSyncStatus(lastStableStatusRef.current, resolvedStatus, state, error);
   lastStableStatusRef.current = stabilizedStatus;
   const status = stabilizedStatus?.status ?? resolvedStatus;
@@ -817,14 +845,6 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
               </button>
             </div>
           </SettingsRow>
-        )}
-
-        {showIneligibleOnlyNote && (
-          <div className="px-4 py-2.5 text-xs leading-5 text-secondary">
-            {formatCount('cloudSyncLegacyLocalOnlyNote', {
-              count: formatCountNumber(ineligibleTotal),
-            })}
-          </div>
         )}
 
         {status.syncNotice && (

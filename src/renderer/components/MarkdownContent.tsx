@@ -21,10 +21,12 @@ import {
   splitOversizedPlainBlocks,
 } from '../utils/markdownBlocks';
 import { transformMarkdownTextSegments } from '../utils/markdownCodeSegments';
-import { type MarkdownComponents, renderMarkdownToJsx } from '../utils/markdownRenderer';
+import { type MarkdownComponents, markdownTreeToJsx, parseMarkdownTree, renderMarkdownToJsx } from '../utils/markdownRenderer';
+import { getSettledMessageMarkdown, type SettledMarkdownBlock } from '../utils/settledMessageMarkdown';
 import CodeBlock from './CodeBlock';
 import LocalFileContextMenu from './common/LocalFileContextMenu';
 import { MARKDOWN_PREVIEW_IMAGE_ATTR } from './cowork/imagePreviewNavigation';
+import { hasMessageSpeechNode } from './cowork/messageSpeech/text';
 import { type MarkdownLinkOpener, useMarkdownLinkOpener } from './markdownLinkOpener';
 
 const SAFE_URL_PROTOCOLS = new Set(['http', 'https', 'mailto', 'tel', 'file', 'localfile', 'kit']);
@@ -866,11 +868,39 @@ const normalizeMarkdownContent = (content: string): string => {
     normalizeDisplayMath(convertSegmentLatexDelimiters(encodeFileUrlsInMarkdown(segment))));
 };
 
+const getMarkdownBlockSource = (content: string, referenceDefinitions: string) => {
+  const normalized = normalizeMarkdownContent(content);
+  return referenceDefinitions && normalized.includes('[') ? `${normalized}\n\n${referenceDefinitions}` : normalized;
+};
+
+function prepareSettledBlock(block: SettledMarkdownBlock) {
+  if (!block.tree) {
+    const source = getMarkdownBlockSource(block.content, block.referenceDefinitions);
+    block.tree = parseMarkdownTree(source, { urlTransform: safeUrlTransform }, tree => {
+      // Speech uses the original Markdown. Fall back to its own grammar for transformed math and URLs.
+      if (source === block.content || source === `${block.content}\n\n${block.referenceDefinitions}`) {
+        block.hasSpeech = hasMessageSpeechNode(tree);
+      }
+    });
+  }
+  return block.tree;
+}
+
+/** One syntax tree per idle slice, in the same layout that a settled assistant answer will mount. */
+export function* prepareHistoryMarkdown(messageId: string, content: string): Generator<void> {
+  const document = getSettledMessageMarkdown(messageId, content);
+  for (const block of document?.blocks ?? []) {
+    prepareSettledBlock(block);
+    yield;
+  }
+}
+
 interface MemoMarkdownBlockProps {
   content: string;
   referenceDefinitions: string;
   isStreamingBlock: boolean;
   deferMath: boolean;
+  preparedBlock?: SettledMarkdownBlock;
   wrapStreamingContext?: boolean;
 }
 
@@ -879,19 +909,18 @@ const MemoMarkdownBlock = memo<MemoMarkdownBlockProps>(({
   referenceDefinitions,
   isStreamingBlock,
   deferMath,
+  preparedBlock,
   wrapStreamingContext = false,
 }) => {
   const rendered = useMemo(() => {
-    const normalized = normalizeMarkdownContent(content);
-    const source = referenceDefinitions && normalized.includes('[')
-      ? `${normalized}\n\n${referenceDefinitions}`
-      : normalized;
+    if (preparedBlock) return markdownTreeToJsx(prepareSettledBlock(preparedBlock), MARKDOWN_COMPONENTS);
+    const source = getMarkdownBlockSource(content, referenceDefinitions);
     return renderMarkdownToJsx(source, {
       components: MARKDOWN_COMPONENTS,
       urlTransform: safeUrlTransform,
       deferMath,
     });
-  }, [content, referenceDefinitions, deferMath]);
+  }, [content, referenceDefinitions, deferMath, preparedBlock]);
 
   // Keep a stable provider wrapper in streaming layouts so flipping
   // `isStreamingBlock` from true to false never remounts stateful tail blocks.
@@ -908,6 +937,7 @@ MemoMarkdownBlock.displayName = 'MemoMarkdownBlock';
 
 interface MarkdownContentProps {
   content: string;
+  messageId?: string;
   className?: string;
   spacing?: MarkdownSpacing;
   resolveLocalFilePath?: (href: string, text: string) => string | null;
@@ -919,6 +949,7 @@ interface MarkdownContentProps {
 
 const MarkdownContentImpl: React.FC<MarkdownContentProps> = ({
   content,
+  messageId,
   className = '',
   spacing = 'normal',
   resolveLocalFilePath,
@@ -960,8 +991,12 @@ const MarkdownContentImpl: React.FC<MarkdownContentProps> = ({
     return false;
   }, [content, isStreaming]);
 
+  const prepared = useMemo(() => (
+    messageId && !useStreamingLayout && !compact && enableLargePreview
+      ? getSettledMessageMarkdown(messageId, content) : undefined
+  ), [messageId, useStreamingLayout, compact, enableLargePreview, content]);
   const rawBlocks = useMemo(() => {
-    if (!content) {
+    if (!content || prepared) {
       splitterRef.current?.reset();
       return [];
     }
@@ -969,11 +1004,12 @@ const MarkdownContentImpl: React.FC<MarkdownContentProps> = ({
       splitterRef.current = new IncrementalMarkdownBlockSplitter();
     }
     return splitterRef.current.update(content);
-  }, [content]);
+  }, [content, prepared]);
 
-  const metadata = useMemo(() => scanMarkdownDocumentMetadata(content), [content]);
+  const metadata = useMemo(() => prepared?.metadata ?? scanMarkdownDocumentMetadata(content), [content, prepared]);
 
   const settledChunks = useMemo(() => {
+    if (prepared) return prepared.chunks;
     if (useStreamingLayout || metadata.hasFootnotes || !enableLargePreview) {
       return null;
     }
@@ -981,7 +1017,7 @@ const MarkdownContentImpl: React.FC<MarkdownContentProps> = ({
       ? splitOversizedPlainBlocks(rawBlocks)
       : rawBlocks;
     return groupMarkdownBlocksIntoChunks(blocksForChunking, compact);
-  }, [compact, content.length, enableLargePreview, metadata.hasFootnotes, rawBlocks, useStreamingLayout]);
+  }, [compact, content.length, enableLargePreview, metadata.hasFootnotes, prepared, rawBlocks, useStreamingLayout]);
 
   const streamingChunks = useMemo(() => {
     if (!useStreamingLayout || metadata.hasFootnotes) {
@@ -1072,6 +1108,7 @@ const MarkdownContentImpl: React.FC<MarkdownContentProps> = ({
         <MemoMarkdownBlock
           content={content}
           referenceDefinitions=""
+          preparedBlock={prepared?.blocks[0]}
           isStreamingBlock={isStreaming}
           deferMath={isStreaming && hasUnclosedDisplayMath(content)}
           wrapStreamingContext={useStreamingLayout}
@@ -1115,6 +1152,7 @@ const MarkdownContentImpl: React.FC<MarkdownContentProps> = ({
         <MemoMarkdownBlock
           content={content}
           referenceDefinitions=""
+          preparedBlock={prepared?.blocks[0]}
           isStreamingBlock={false}
           deferMath={false}
         />
@@ -1130,7 +1168,7 @@ const MarkdownContentImpl: React.FC<MarkdownContentProps> = ({
 
     return (
       <>
-        {visibleChunks.map(chunk => (
+        {visibleChunks.map((chunk, index) => (
           <div
             key={chunk.key}
             className="markdown-content-chunk"
@@ -1138,6 +1176,7 @@ const MarkdownContentImpl: React.FC<MarkdownContentProps> = ({
           >
             <MemoMarkdownBlock
               content={chunk.content}
+              preparedBlock={prepared?.blocks[index]}
               referenceDefinitions={metadata.referenceDefinitions}
               isStreamingBlock={false}
               deferMath={false}
