@@ -43,18 +43,20 @@ test.skipIf(!existsSync(entry))('a resumed read finishes during a pending snapsh
     emit('session/event', session, { type: 'turn/end', data: { turn: 2 } });
 
     start(3);
+    await runTool(signal);
+    next.mockClear();
     // Same name and copied marker, different executable.
     definition = { ...definition, execute: vi.fn() };
     const cancelled = new AbortController();
     const waiting = runTool(cancelled.signal);
     cancelled.abort(new Error('stopped before execution'));
     await expect(waiting).rejects.toThrow('stopped before execution');
-    expect(next).toHaveBeenCalledTimes(1);
+    expect(next).not.toHaveBeenCalled();
 
     const writer = runTool(signal);
     git.reject(new Error('No Git in fixture'));
     await writer;
-    expect(next).toHaveBeenCalledTimes(2);
+    expect(next).toHaveBeenCalledTimes(1);
   } finally {
     git.reject(new Error('Fixture closed'));
     await dispose?.();

@@ -83,6 +83,12 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // declares a string that must exist afterwards, so a silent no-op fails the
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
+  {
+    patch: '16-worktree-snapshot-filters.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-workspace-changes/lib/index.js',
+    expect: 'const added = await addWorkspaceFiles(git, workspace, env, pathspec, signal);',
+    occurrences: 1,
+  },
   ...[
     ['dsh-tool-fs', 'lobsteraiReadImage: true'],
     ['dsh-llm', 'projectedMessages = projectRepeatedImageReads(projectedMessages)'],
