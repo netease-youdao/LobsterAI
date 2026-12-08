@@ -105,6 +105,10 @@ export function apply(ctx) {
             return jsonResponse({ ok: true, result: { cardMessageId: result.messageId, reactionId: result.reactionId } });
           }
 
+          case 'readFeishuHistory':
+            if (!superseded) await ready;
+            return jsonResponse({ ok: true, result: await manager.readFeishuHistory(payload, request.signal) });
+
           case 'replyFeedback':
             if (!superseded) await ready;
             return jsonResponse({ ok: true, result: await manager.replyFeedback(payload) });

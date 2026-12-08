@@ -324,6 +324,7 @@ import { registerFeedbackIpc } from './feedback/feedbackIpc';
 import { getLanguage, setLanguage, t } from './i18n';
 import { IMGatewayConfig, IMGatewayManager } from './im';
 import { DshImInboundHandler, parseDshImInboundEvent } from './im/dshImInboundHandler';
+import { createFeishuHistoryToolProvider } from './im/feishuHistoryTool';
 import type { ImCommandExecutionContext } from './im/imCommandRouter';
 import { assertImConnectivityAccess, assertImInstanceAccess, canManageImPlatform, visibleImStatus } from './im/imConfigOwnership';
 import {
@@ -2495,6 +2496,10 @@ const getDshBootstrap = (): DshBootstrap => {
     dshBootstrap = new DshBootstrap({
       resolvePopoScheduleGroup: (sessionId, group) => imInboundHandler?.resolvePopoScheduleGroup(sessionId, group),
       toolProviders: [
+        createFeishuHistoryToolProvider(
+          sessionId => imInboundHandler?.getFeishuHistory(sessionId),
+          () => getDshBootstrap().channelsBridge,
+        ),
         createDshRemoteAgentSettingsProvider(),
         createDshBrowserCredentialProvider({
           session: id => canViewCoworkSession(id) ? getCoworkStore().getSession(id, 0) : null,

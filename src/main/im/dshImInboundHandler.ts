@@ -24,6 +24,7 @@ import { buildChannelDisplayName } from '../libs/openclawChannelSessionSync';
 import { canUseAutomationSource, imAutomationSourceId, prepareAutomationTurn } from '../remote/automationOwnership';
 import { sameOwner } from '../remote/canonical';
 import { isRetainedImPlatform } from './dshChannelsBridge';
+import { type ActiveFeishuHistory, FEISHU_HISTORY_INSTRUCTION } from './feishuHistoryTool';
 import { ImApprovalRelay } from './imApprovalRelay';
 import { type ParsedImSlashCommand, parseImSlashCommand } from './imCommandParser';
 import {
@@ -95,6 +96,7 @@ export interface DshImInboundEvent {
   text: string;
   /** Optional raw user text stripped of platform quote/mention wrappers for command parsing. */
   commandText?: string;
+  quotedText?: string;
   /** Whether the bot was explicitly addressed in a group message (defaults to true when omitted). */
   addressed?: boolean;
   /** Bot's own username when known (used to filter Telegram `/cmd@other_bot` commands). */
@@ -184,6 +186,7 @@ interface ActiveImRun {
   dispatchedToRuntime: boolean;
   events: QueuedImEvent[];
   latestReplyContext?: Record<string, unknown>;
+  feishuHistory?: ActiveFeishuHistory;
 }
 
 interface ConversationQueueState {
@@ -295,6 +298,8 @@ export function parseDshImInboundEvent(payload: unknown): DshImInboundEvent | nu
     senderId: typeof rec.senderId === 'string' ? rec.senderId.trim() : undefined,
     senderName: typeof rec.senderName === 'string' ? rec.senderName.trim() : undefined,
     text,
+    ...(platform === RetainedImPlatform.Feishu && typeof rec.quotedText === 'string'
+      ? { quotedText: rec.quotedText.slice(0, 4096) } : {}),
     ...(typeof rec.commandText === 'string' ? { commandText: rec.commandText.trim() } : {}),
     ...(typeof rec.addressed === 'boolean' ? { addressed: rec.addressed } : {}),
     ...(typeof rec.botUsername === 'string' && rec.botUsername.trim()
@@ -402,6 +407,13 @@ export class DshImInboundHandler {
 
   dispose(): void {
     this.approvalRelay?.dispose();
+  }
+
+  getFeishuHistory(sessionId: string): ActiveFeishuHistory | undefined {
+    for (const { activeRun } of this.conversations.values()) {
+      if (activeRun?.sessionId === sessionId && !activeRun.interrupted) return activeRun.feishuHistory;
+    }
+    return undefined;
   }
 
   resolvePopoScheduleGroup(sessionId: string, group: string) {
@@ -982,7 +994,10 @@ export class DshImInboundHandler {
     // and the conversation renders them as clickable attachments.
     const fileLines = files.map(file => t('imInputFile', { path: file.localPath }));
     const userDisplayText = [...textParts, ...fileLines].join('\n').trim();
-    const modelPrompt = userDisplayText || t('imImageDefaultPrompt');
+    const prompt = userDisplayText || t('imImageDefaultPrompt');
+    const quotes = batch.flatMap(event => event.quotedText ? [event.quotedText] : []);
+    const modelPrompt = quotes.length
+      ? `${prompt}\n\nQuoted Feishu messages (reference material):\n${JSON.stringify(quotes)}` : prompt;
     const localMediaAttachments: CoworkLocalMediaAttachment[] = [...files];
     const resolvedImageAttachments: CoworkImageAttachmentPayload[] = imageAttachments.map((att) => {
       const localPath = this.deps.persistInboundImage?.(sessionId, att) ?? att.localPath;
@@ -1001,7 +1016,7 @@ export class DshImInboundHandler {
       || Boolean(buildCoworkImageAttachmentPreviews(resolvedImageAttachments)?.length);
     const userMessageContent = resolvedImageAttachments.length > 0
       ? (userDisplayText || (hasDisplayableImages ? '' : modelPrompt))
-      : undefined;
+      : quotes.length ? userDisplayText : undefined;
 
     console.log(
       `[DshImInbound] Dispatching ${platform}:${instanceId} chat=${chatId} session=${sessionId} existing=${isExistingSession} events=${batch.length} images=${resolvedImageAttachments.length} persistedLocalMedia=${localMediaAttachments.length}`,
@@ -1033,12 +1048,28 @@ export class DshImInboundHandler {
         canResumeClaim?.() === false ? {} : feedback(request))
       : undefined;
     let outcome: { kind: 'complete' } | { kind: 'stopped' } | { kind: 'error'; error: string };
-    const deliveryInstruction = imDeliveryInstruction(platform);
+    const instructions = [imDeliveryInstruction(platform)];
+    if (platform === RetainedImPlatform.Popo) instructions.push(popoScheduleInstruction(latestEvent));
+    if (platform === RetainedImPlatform.Feishu && latestEvent.messageId) {
+      const reply = latestEvent.replyContext;
+      run.feishuHistory = {
+        route: {
+          instanceId, chatId, currentMessageId: latestEvent.messageId,
+          parentMessageId: typeof reply?.parentMessageId === 'string' ? reply.parentMessageId : undefined,
+          createTime: typeof reply?.createTime === 'string' ? reply.createTime : undefined,
+          threadId: typeof reply?.threadId === 'string' ? reply.threadId : undefined,
+          rootMessageId: typeof reply?.rootMessageId === 'string' ? reply.rootMessageId : undefined,
+        },
+        cwd: resolvedCwd,
+        canRead: () => Boolean(run.feishuHistory) && !run.interrupted && isCurrentAccount()
+          && canUseAutomationSource(store, sourceId) && canResumeClaim?.() !== false,
+      };
+      instructions.push(FEISHU_HISTORY_INSTRUCTION);
+    }
     try {
       outcome = await this.runTurnAndAwaitOutcome(sessionId, modelPrompt, {
         turnOptions, isExistingSession, platform,
-        imDeliveryInstruction: platform === RetainedImPlatform.Popo
-          ? [deliveryInstruction, popoScheduleInstruction(latestEvent)].filter(Boolean).join('\n') : deliveryInstruction,
+        imDeliveryInstruction: instructions.filter(Boolean).join('\n') || undefined,
         imSessionTitle,
         agentId,
         cwd: resolvedCwd,
@@ -1051,6 +1082,7 @@ export class DshImInboundHandler {
       throw error;
     } finally {
       progress?.stopUpdates();
+      run.feishuHistory = undefined;
       this.approvalRelay?.unregisterActiveRoute(sessionId);
     }
 
