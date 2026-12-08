@@ -109,9 +109,17 @@ const initialState = (): AppUpdateRuntimeState => ({
   errorMessage: null,
 });
 
+const READY_FILE_HASH_TIMEOUT_MS = 60_000;
+const READY_FILE_HASH_SLOW_WARN_MS = 5_000;
+
+export interface AppUpdateCoordinatorOptions {
+  readyFileHashTimeoutMs?: number;
+}
+
 export class AppUpdateCoordinator {
   private state: AppUpdateRuntimeState = initialState();
   private readonly store: SqliteStore;
+  private readonly readyFileHashTimeoutMs: number;
   private readyWindowsInstallerTrust: ReadyWindowsInstallerTrust | null = null;
   private autoOpenReadyModal = false;
   private completedUpdateVersion: string | null = null;
@@ -119,8 +127,16 @@ export class AppUpdateCoordinator {
   private activeFlowId = 0;
   private activeFlowSource: AppUpdateSource | null = null;
 
-  constructor(store: SqliteStore, private readonly grayUpdates?: AppUpdateGrayClient) {
+  constructor(
+    store: SqliteStore,
+    private readonly grayUpdates?: AppUpdateGrayClient,
+    options?: AppUpdateCoordinatorOptions,
+  ) {
     this.store = store;
+    this.readyFileHashTimeoutMs =
+      typeof options?.readyFileHashTimeoutMs === 'number' && options.readyFileHashTimeoutMs > 0
+        ? options.readyFileHashTimeoutMs
+        : READY_FILE_HASH_TIMEOUT_MS;
     this.restoreStoredReadyState();
   }
 
@@ -1099,6 +1115,7 @@ export class AppUpdateCoordinator {
     filePath: string,
     expectedHash: string,
   ): Promise<boolean> {
+    const startedAt = Date.now();
     try {
       if (!this.isExpectedReadyInstallerPath(filePath)) {
         console.warn(
@@ -1114,31 +1131,57 @@ export class AppUpdateCoordinator {
         return false;
       }
       const actualHash = await this.computeFileHash(filePath);
+      const elapsedMs = Date.now() - startedAt;
+      if (elapsedMs >= READY_FILE_HASH_SLOW_WARN_MS) {
+        console.warn(
+          `[AppUpdate] ready file hash completed slowly: path=${filePath}, sizeBytes=${stat.size}, elapsedMs=${elapsedMs}`,
+        );
+      }
       if (actualHash !== expectedHash) {
         console.warn(
-          `[AppUpdate] ready file validation failed: hash mismatch, path=${filePath}, expectedHash=${expectedHash}, actualHash=${actualHash}`,
+          `[AppUpdate] ready file validation failed: hash mismatch, path=${filePath}, elapsedMs=${elapsedMs}, expectedHash=${expectedHash}, actualHash=${actualHash}`,
         );
       }
       return actualHash === expectedHash;
-    } catch {
+    } catch (error) {
+      const elapsedMs = Date.now() - startedAt;
       console.warn(
-        `[AppUpdate] ready file validation failed: stat/hash threw, path=${filePath}`,
+        `[AppUpdate] ready file validation failed: stat/hash threw, path=${filePath}, elapsedMs=${elapsedMs}, reason=${error instanceof Error ? error.message : String(error)}`,
       );
       return false;
     }
   }
 
   private async computeFileHash(filePath: string): Promise<string> {
+    const timeoutMs = this.readyFileHashTimeoutMs;
     return await new Promise((resolve, reject) => {
       const hash = crypto.createHash('sha256');
       const stream = fs.createReadStream(filePath);
+      let settled = false;
 
-      stream.on('error', reject);
+      const finish = (cb: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cb();
+      };
+
+      const timer = setTimeout(() => {
+        finish(() => {
+          stream.destroy();
+          reject(new Error(`Ready file hash timed out after ${timeoutMs}ms`));
+        });
+      }, timeoutMs);
+      timer.unref?.();
+
+      stream.on('error', err => {
+        finish(() => reject(err));
+      });
       stream.on('data', chunk => {
         hash.update(chunk);
       });
       stream.on('end', () => {
-        resolve(hash.digest('hex'));
+        finish(() => resolve(hash.digest('hex')));
       });
     });
   }

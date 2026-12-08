@@ -20,6 +20,11 @@ import type { RootState } from '../index';
 const DEFAULT_PANEL_WIDTH = 560;
 const MIN_PANEL_WIDTH = 180;
 const MAX_PANEL_WIDTH = 1000;
+// Keep the active session plus a small LRU window of recently visited sessions
+// warm so back-and-forth switching stays instant while browsing dozens of
+// historical sessions never accumulates unbounded artifact payloads in Redux.
+export const MAX_CACHED_ARTIFACT_SESSIONS = 4;
+export const MAX_INACTIVE_ARTIFACT_CONTENT_BYTES = 16 * 1024 * 1024;
 
 export const ArtifactContentView = {
   Preview: 'preview',
@@ -65,6 +70,8 @@ interface ArtifactState {
   previewTabsBySession: Record<string, ArtifactPreviewTab[]>;
   activePreviewTabIdBySession: Record<string, string | null>;
   panelOpenBySession: Record<string, boolean>;
+  activeSessionId: string | null;
+  sessionAccessOrder: string[];
   selectedArtifactId: string | null;
   isPanelOpen: boolean;
   panelWidth: number;
@@ -75,9 +82,70 @@ const initialState: ArtifactState = {
   previewTabsBySession: {},
   activePreviewTabIdBySession: {},
   panelOpenBySession: {},
+  activeSessionId: null,
+  sessionAccessOrder: [],
   selectedArtifactId: null,
   isPanelOpen: false,
   panelWidth: DEFAULT_PANEL_WIDTH,
+};
+
+const estimateSessionArtifactContentBytes = (artifacts: readonly Artifact[] | undefined): number => {
+  if (!artifacts || artifacts.length === 0) return 0;
+  let total = 0;
+  for (const item of artifacts) {
+    if (typeof item.content === 'string') {
+      total += item.content.length;
+    }
+  }
+  return total;
+};
+
+const touchSessionAccessOrder = (state: ArtifactState, sessionId: string): void => {
+  if (!sessionId) return;
+  const idx = state.sessionAccessOrder.indexOf(sessionId);
+  if (idx >= 0) {
+    state.sessionAccessOrder.splice(idx, 1);
+  }
+  state.sessionAccessOrder.push(sessionId);
+};
+
+const pruneInactiveSessionArtifacts = (state: ArtifactState, protectedSessionId?: string | null): void => {
+  const keepIds = new Set<string>();
+  if (protectedSessionId) keepIds.add(protectedSessionId);
+  if (state.activeSessionId) keepIds.add(state.activeSessionId);
+
+  // Sync access order with existing session keys.
+  const presentKeys = Object.keys(state.artifactsBySession);
+  for (const key of presentKeys) {
+    if (!state.sessionAccessOrder.includes(key)) {
+      state.sessionAccessOrder.unshift(key);
+    }
+  }
+  state.sessionAccessOrder = state.sessionAccessOrder.filter(key => key in state.artifactsBySession);
+
+  const countCached = () => Object.keys(state.artifactsBySession).length;
+  const countInactiveBytes = () => {
+    let bytes = 0;
+    for (const [sid, artifacts] of Object.entries(state.artifactsBySession)) {
+      if (keepIds.has(sid)) continue;
+      bytes += estimateSessionArtifactContentBytes(artifacts);
+    }
+    return bytes;
+  };
+
+  for (const candidateId of [...state.sessionAccessOrder]) {
+    if (keepIds.has(candidateId)) continue;
+    const overSessionLimit = countCached() > MAX_CACHED_ARTIFACT_SESSIONS;
+    const overByteBudget = countInactiveBytes() > MAX_INACTIVE_ARTIFACT_CONTENT_BYTES;
+    if (!overSessionLimit && !overByteBudget) break;
+    const evicted = state.artifactsBySession[candidateId];
+    delete state.artifactsBySession[candidateId];
+    const orderIdx = state.sessionAccessOrder.indexOf(candidateId);
+    if (orderIdx >= 0) state.sessionAccessOrder.splice(orderIdx, 1);
+    if (state.selectedArtifactId && evicted?.some(item => item.id === state.selectedArtifactId)) {
+      state.selectedArtifactId = null;
+    }
+  }
 };
 
 const getPreviewTabId = (artifactId: string): string => `artifact:${artifactId}`;
@@ -263,6 +331,7 @@ const artifactSlice = createSlice({
     setSessionArtifacts(state, action: PayloadAction<{ sessionId: string; artifacts: Artifact[] }>) {
       const artifacts = dedupeArtifactsWithinMessages(action.payload.artifacts);
       state.artifactsBySession[action.payload.sessionId] = artifacts;
+      touchSessionAccessOrder(state, action.payload.sessionId);
       const knownIds = new Set(artifacts.map(artifact => artifact.id));
       const tabs = state.previewTabsBySession[action.payload.sessionId] ?? [];
       state.previewTabsBySession[action.payload.sessionId] = tabs.filter(tab => knownIds.has(tab.artifactId));
@@ -273,6 +342,16 @@ const artifactSlice = createSlice({
           action.payload.sessionId,
           state.previewTabsBySession[action.payload.sessionId][0]?.id ?? null,
         );
+      }
+      pruneInactiveSessionArtifacts(state, action.payload.sessionId);
+    },
+
+    touchArtifactSession(state, action: PayloadAction<string>) {
+      const sessionId = action.payload;
+      state.activeSessionId = sessionId || null;
+      if (sessionId) {
+        touchSessionAccessOrder(state, sessionId);
+        pruneInactiveSessionArtifacts(state, sessionId);
       }
     },
 
@@ -363,6 +442,8 @@ const artifactSlice = createSlice({
         state.artifactsBySession[sessionId].push(artifact);
       }
       syncPreviewTabsToDisplayArtifacts(state, sessionId, defaultProjectDirectory);
+      touchSessionAccessOrder(state, sessionId);
+      pruneInactiveSessionArtifacts(state, sessionId);
     },
 
     /**
@@ -536,6 +617,10 @@ const artifactSlice = createSlice({
       delete state.previewTabsBySession[action.payload];
       delete state.activePreviewTabIdBySession[action.payload];
       delete state.panelOpenBySession[action.payload];
+      state.sessionAccessOrder = state.sessionAccessOrder.filter(id => id !== action.payload);
+      if (state.activeSessionId === action.payload) {
+        state.activeSessionId = null;
+      }
       state.selectedArtifactId = null;
     },
   },
@@ -546,6 +631,7 @@ const artifactSlice = createSlice({
 
 export const {
   setSessionArtifacts,
+  touchArtifactSession,
   addArtifact,
   addLinkedFileArtifact,
   syncMarkdownFileContent,

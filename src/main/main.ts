@@ -684,6 +684,12 @@ import {
 import { collectOpenWithArgv, findBundledPathArg, OpenWithPathQueue } from './libs/openWithPathQueue';
 import { applyCoverMediaPolicy } from './libs/pptCoverPolicy';
 import { PptCreationStore } from './libs/pptCreationStore';
+import {
+  createProcessMemoryMonitor,
+  MemoryTelemetryTrigger,
+  type ProcessMemoryMonitor,
+} from './libs/processMemoryTelemetry';
+import { readProcessTreeMemory } from './libs/processTreeMemory';
 import { buildProviderSelection } from './libs/providerSelection';
 import { ensurePythonRuntimeReady } from './libs/pythonRuntime';
 import { isAnalyticsEndpointUrl, sanitizeUrlForLog, serializeForLog } from './libs/sanitizeForLog';
@@ -2350,6 +2356,7 @@ let imCommandModelBridge: {
 } | null = null;
 
 let dshBootstrap: DshBootstrap | null = null;
+let processMemoryMonitor: ProcessMemoryMonitor | null = null;
 let coworkEngineRouter: CoworkEngineRouter | null = null;
 let agentBrowserHost: AgentBrowserHost | null = null;
 let externalBrowserHost: ExternalBrowserHost | null = null;
@@ -2807,6 +2814,9 @@ const getDshBootstrap = (): DshBootstrap => {
       if (token && !token.githubAppSlug) dshBootstrap.mcpOAuthManager.deleteToken(server.id);
     }
     dshBootstrap.hostManager.on('connectionChange', () => {
+      if (dshBootstrap?.hostManager.getDisconnectedAt() !== null) {
+        void processMemoryMonitor?.captureSnapshot(MemoryTelemetryTrigger.DshMuxDisconnect);
+      }
       for (const win of BrowserWindow.getAllWindows()) {
         if (!win.isDestroyed()) win.webContents.send(DshHostIpc.ConnectionChanged);
       }
@@ -5568,6 +5578,7 @@ if (!gotTheLock) {
       }
 
       const outputPath = ensureZipFileName(saveResult.filePath);
+      await processMemoryMonitor?.captureSnapshot(MemoryTelemetryTrigger.LogExport);
       const archiveResult = await exportLogsZip({
         outputPath,
         entries: getLogExportEntries(),
@@ -16030,6 +16041,15 @@ if (!gotTheLock) {
         return;
       }
 
+      // 跳过 Chromium 内置 PDF 查看器及其 chrome:// 资源，避免应用级 CSP 拦截 NativePdfSubRenderer
+      if (
+        details.url.startsWith('chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/')
+        || details.url.startsWith('chrome://')
+      ) {
+        callback({ responseHeaders: details.responseHeaders });
+        return;
+      }
+
       const devPort = process.env.ELECTRON_START_URL?.match(/:(\d+)/)?.[1] || '5175';
       // Local Word shaping needs WASM compilation, without enabling JavaScript eval.
       const wordWasmSource = wordPanel.isDocument(details.url, details.webContentsId)
@@ -16895,7 +16915,15 @@ if (!gotTheLock) {
         signal: AbortSignal.timeout(10_000),
       }),
     });
+    processMemoryMonitor = createProcessMemoryMonitor({
+      getAppMetrics: () => app.getAppMetrics(),
+      getDshMemoryStats: () => dshBootstrap?.hostManager.getRuntimeMemoryStats() ?? Promise.resolve(null),
+      getDshTreeMemory: readProcessTreeMemory,
+      report: event => getMainLogReporter().report(event),
+    });
+    processMemoryMonitor.start();
     app.once('before-quit', () => {
+      processMemoryMonitor?.stop();
       usageTitleSync.stop();
       capabilityUsageStore?.flush();
     });

@@ -46,7 +46,12 @@ import {
   resolveActiveEnterpriseQuotaSignal,
 } from '../../features/enterpriseAccount/quotaPromptState';
 import { selectEnterpriseAccountContext } from '../../features/enterpriseAccount/selectors';
-import { collectSessionArtifacts, loadDetectedFileArtifact } from '../../services/artifactDetection';
+import {
+  collectSessionArtifacts,
+  DEFAULT_ARTIFACT_LOAD_CONCURRENCY,
+  loadDetectedFileArtifact,
+  loadDetectedFileArtifactsBatch,
+} from '../../services/artifactDetection';
 import { findLocalServiceArtifactForUrl } from '../../services/artifactLinkOpen';
 import {
   dedupeArtifactsForDisplay,
@@ -106,6 +111,7 @@ import {
   selectIsPanelOpen,
   selectPanelWidth,
   togglePanel,
+  touchArtifactSession,
   updateLocalServiceProjectMetadata,
 } from '../../store/slices/artifactSlice';
 import {
@@ -4611,9 +4617,15 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   ]);
 
   useEffect(() => {
+    if (!sessionId) return;
+    dispatch(touchArtifactSession(sessionId));
+  }, [sessionId, dispatch]);
+
+  useEffect(() => {
     if (!sessionId || !currentSession?.messages?.length) return;
     if (isStreaming) return;
 
+    const controller = new AbortController();
     try {
       const cwd = currentSession.cwd;
       const detected = collectSessionArtifacts(currentSession.messages, sessionId, cwd);
@@ -4627,26 +4639,31 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       const toLoad = detected.filter(a => a.filePath && !loadedFileIdsRef.current.has(a.id));
       if (toLoad.length === 0) return;
 
-      // Load in parallel and add everything in one pass: one re-render instead of one per
-      // file, and an image gallery that appears complete and at its final size instead of
-      // growing tile by tile (which shifts the conversation while a task is being opened).
+      // Load with bounded concurrency and cancel cleanly on session switch so
+      // rapid historical browsing never floods main-process file I/O or commits
+      // stale session artifacts into Redux.
       const loadFiles = async () => {
-        const loadedArtifacts = await Promise.all(toLoad.map(async (artifact) => {
-          const loaded = await loadDetectedFileArtifact(artifact, cwd);
-          // Mark as loaded either way to avoid retrying missing files.
-          loadedFileIdsRef.current.add(artifact.id);
-          return loaded;
-        }));
-        const artifactsToAdd = loadedArtifacts.filter((artifact): artifact is Artifact => artifact !== null);
+        const artifactsToAdd = await loadDetectedFileArtifactsBatch(toLoad, cwd, {
+          concurrency: DEFAULT_ARTIFACT_LOAD_CONCURRENCY,
+          signal: controller.signal,
+          onItemSettled: (artifact) => {
+            loadedFileIdsRef.current.add(artifact.id);
+          },
+        });
+        if (controller.signal.aborted || artifactsToAdd.length === 0) return;
         await preloadInlineImages(artifactsToAdd);
+        if (controller.signal.aborted) return;
         for (const artifact of artifactsToAdd) {
           dispatch(addArtifact({ sessionId, artifact }));
         }
       };
-      loadFiles();
+      void loadFiles();
     } catch (err) {
       console.error('[ArtifactDetection] failed:', err);
     }
+    return () => {
+      controller.abort();
+    };
   // eslint-disable-next-line react-hooks/exhaustive-deps -- uses messagesLength as stable proxy for currentSession.messages
   }, [sessionId, messagesLength, isStreaming, dispatch]);
 
@@ -4793,10 +4810,13 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
       if (toLoad.length === 0) return;
 
+      const controller = new AbortController();
       const loadFiles = async () => {
         for (const artifact of toLoad) {
+          if (controller.signal.aborted) return;
           if (loadedFileIdsRef.current.has(artifact.id)) continue;
           const loaded = await loadDetectedFileArtifact(artifact, cwd);
+          if (controller.signal.aborted) return;
           // Mark as loaded either way to avoid retrying missing files.
           loadedFileIdsRef.current.add(artifact.id);
           if (loaded) {
@@ -4804,7 +4824,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           }
         }
       };
-      loadFiles();
+      void loadFiles();
+      return () => {
+        controller.abort();
+      };
     } catch (err) {
       console.error('[ArtifactDetection:midTurn] failed:', err);
     }

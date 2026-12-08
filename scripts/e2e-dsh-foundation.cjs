@@ -49,21 +49,21 @@ async function step(description, command, args, options = {}) {
   }
 }
 
-// How many top-level windows currently carry the dialog's title. The dialog is
-// a real OS window owned by a child process, so this is the only way to prove
-// from outside that it actually opened.
-function countPickerDialogs() {
-  const result = spawnSync(
-    'powershell',
-    [
-      '-NoProfile',
-      '-Command',
-      `(Get-Process | Where-Object { $_.MainWindowTitle -eq '${PICKER_DIALOG_TITLE}' } | Measure-Object).Count`,
-    ],
-    { encoding: 'utf8' }
-  );
-  const count = Number(String(result.stdout).trim());
-  return Number.isInteger(count) ? count : 0;
+// A native folder chooser is a dialog, and may not be its process's main window.
+function createPickerDialogCounter(runtimeDir) {
+  const koffi = require(path.join(runtimeDir, 'node_modules', 'koffi'));
+  const user32 = koffi.load('user32.dll');
+  const findNext = user32.func('__stdcall', 'FindWindowExW', 'void *', ['void *', 'void *', 'str16', 'str16']);
+  const isVisible = user32.func('__stdcall', 'IsWindowVisible', 'int', ['void *']);
+  return () => {
+    let count = 0;
+    let window = findNext(null, null, '#32770', PICKER_DIALOG_TITLE);
+    while (window) {
+      if (isVisible(window)) count += 1;
+      window = findNext(null, window, '#32770', PICKER_DIALOG_TITLE);
+    }
+    return count;
+  };
 }
 
 function countFiles(dir) {
@@ -157,7 +157,8 @@ function assertExternalPluginMarker(markerPath, launcher) {
 // the modal `Show`, and any breakage there (a missing worker file, a runtime
 // that cannot load koffi, a child that is not run as Node) surfaces as an
 // instant "worker exited before reporting a result" instead of a dialog.
-async function assertNativeDirectoryPicker(client) {
+async function assertNativeDirectoryPicker(client, runtimeDir) {
+  const countPickerDialogs = createPickerDialogCounter(runtimeDir);
   const baseline = countPickerDialogs();
   log('   a folder dialog will appear for a few seconds — the test closes it');
 
@@ -167,17 +168,24 @@ async function assertNativeDirectoryPicker(client) {
     () => { settled = true; }, () => { settled = true; },
   );
 
-  await delay(4_000);
-  if (settled) fail('The native directory picker exited before displaying a dialog');
-  const whileOpen = countPickerDialogs();
-  if (whileOpen !== baseline + 1) {
-    fail(`expected one "${PICKER_DIALOG_TITLE}" window while the pick is pending, saw ${whileOpen} (baseline ${baseline})`);
+  try {
+    const deadline = Date.now() + 20_000;
+    let whileOpen = countPickerDialogs();
+    while (!settled && whileOpen === baseline && Date.now() < deadline) {
+      await delay(250);
+      whileOpen = countPickerDialogs();
+    }
+    if (settled) fail('The native directory picker exited before displaying a dialog');
+    if (whileOpen !== baseline + 1) {
+      fail(`expected one "${PICKER_DIALOG_TITLE}" window while the pick is pending, saw ${whileOpen} (baseline ${baseline})`);
+    }
+    log('   native folder dialog is open on the host display');
+  } finally {
+    controller.abort();
   }
-  log('   native folder dialog is open on the host display');
 
   // Dropping the caller closes the dialog: the driver posts WM_CLOSE until the
   // worker unwinds. A dialog left behind would strand a modal window on screen.
-  controller.abort();
   for (let attempt = 0; attempt < 10; attempt += 1) {
     await delay(1_000);
     if (countPickerDialogs() === baseline) {
@@ -289,7 +297,7 @@ async function main() {
     if (process.platform === 'win32') {
       await step('bundled Git with no system Git', electron, [path.join(__dirname, 'verify-dsh-git-install.cjs'), layout.runtimeDir], { env: childEnv });
       await step('native picker paths', electron, [path.join(__dirname, 'verify-dsh-picker-path-read.cjs'), layout.runtimeDir], { env: childEnv });
-      await assertNativeDirectoryPicker(hosts[0].getClient());
+      await assertNativeDirectoryPicker(hosts[0].getClient(), layout.runtimeDir);
     }
   } finally {
     try { await Promise.all(hosts.map(host => host.stop())); } finally { removeTree(temp); }

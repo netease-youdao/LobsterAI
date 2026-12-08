@@ -1694,3 +1694,50 @@ export function applyLobsterRequestHeaders({
     }
   }
 }
+
+const FALLBACK_IMAGE_PATCH_PX = 28;
+const FALLBACK_IMAGE_MIN_TOKENS = 256;
+const FALLBACK_IMAGE_MAX_TOKENS = 4096;
+const FALLBACK_IMAGE_PIXEL_BUDGET = 2048 * 2048;
+
+/**
+ * Conservative visual token estimator used by `dsh-spill-policy` when a custom
+ * or third-party model route does not declare a vendor-specific image token
+ * calculator. Prevents spill-policy from failing and retaining raw inline
+ * screenshots in memory indefinitely.
+ */
+export function estimateFallbackImageVisualTokens(width, height) {
+  const safeW = typeof width === 'number' && Number.isFinite(width) && width > 0 ? width : 1024;
+  const safeH = typeof height === 'number' && Number.isFinite(height) && height > 0 ? height : 1024;
+  const pixels = safeW * safeH;
+  const scale = pixels > FALLBACK_IMAGE_PIXEL_BUDGET ? Math.sqrt(FALLBACK_IMAGE_PIXEL_BUDGET / pixels) : 1;
+  const effW = Math.max(1, Math.round(safeW * scale));
+  const effH = Math.max(1, Math.round(safeH * scale));
+  const estimated = Math.ceil(effW / FALLBACK_IMAGE_PATCH_PX) * Math.ceil(effH / FALLBACK_IMAGE_PATCH_PX);
+  return Math.max(FALLBACK_IMAGE_MIN_TOKENS, Math.min(FALLBACK_IMAGE_MAX_TOKENS, estimated));
+}
+
+/**
+ * Build a DSH `LlmImageRequestPricing` calculator for custom/PiAiAdapter model
+ * routes so `dsh-spill-policy` can price and spill oversized screenshot tool
+ * results cleanly.
+ */
+export function createFallbackImageRequestPricing({ formatOffloadedText } = {}) {
+  return {
+    priceImages(images) {
+      return images.map((entry) => {
+        const ref = entry?.attachment;
+        if (entry?.offloaded === true) {
+          return {
+            visualTokens: 0,
+            text: typeof formatOffloadedText === 'function' ? formatOffloadedText(ref) : '[Offloaded image]',
+          };
+        }
+        return {
+          visualTokens: estimateFallbackImageVisualTokens(ref?.width, ref?.height),
+          text: '',
+        };
+      });
+    },
+  };
+}

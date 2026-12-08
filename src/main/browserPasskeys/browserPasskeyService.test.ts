@@ -43,6 +43,20 @@ const setup = () => {
 beforeEach(() => { vi.clearAllMocks(); });
 
 describe('browser passkey lifecycle', () => {
+  test('page teardown stays silent when there is no passkey notice', () => {
+    const { service, contents, webContents, report, changed } = setup();
+    contents.emit('did-navigate');
+    expect(changed).not.toHaveBeenCalled();
+    report('pending', BrowserPasskeyStatus.Waiting);
+    expect(service.hasPendingRequest(webContents)).toBe(true);
+    contents.emit('did-navigate');
+    expect(service.hasPendingRequest(webContents)).toBe(false);
+    expect(changed).toHaveBeenCalledTimes(2);
+    contents.emit('destroyed');
+    expect(changed).toHaveBeenCalledTimes(2);
+    service.dispose();
+  });
+
   test('isolates request identity and rejects subframe status messages', async () => {
     const { service, webContents, contents, report } = setup();
     await service.ready;

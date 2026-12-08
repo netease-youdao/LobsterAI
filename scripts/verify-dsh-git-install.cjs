@@ -40,8 +40,8 @@ const tempBase = path.resolve(os.tmpdir());
 const workDir = fs.mkdtempSync(path.join(tempBase, 'dsh-git-install-'));
 assert.equal(path.dirname(workDir), tempBase);
 
-function run(command, args, env, cwd = workDir) {
-  const result = spawnSync(command, args, { cwd, env, windowsHide: true, encoding: 'utf8', timeout: 60_000 });
+function run(command, args, env, cwd = workDir, timeoutMs = 60_000) {
+  const result = spawnSync(command, args, { cwd, env, windowsHide: true, encoding: 'utf8', timeout: timeoutMs });
   if (result.error) throw result.error;
   return { status: result.status, output: `${result.stdout || ''}${result.stderr || ''}` };
 }
@@ -106,6 +106,9 @@ try {
     fs.writeFileSync(path.join(profileDir, 'package.json'), JSON.stringify({
       name: 'dsh-profile-git-probe', private: true, dsh: { profile: { bundles: [] } },
     }));
+    // This fixture installs a local Git repository. Registry retries would measure the network.
+    fs.writeFileSync(path.join(profileDir, '.npmrc'), 'registry=http://127.0.0.1:9/\n');
+    fs.writeFileSync(path.join(profileDir, 'pnpm-workspace.yaml'), 'fetchRetries: 0\nfetchTimeout: 2500\n');
     const manager = buildDshPackageManager({
       electronPath,
       pnpmEntry,
@@ -120,7 +123,7 @@ try {
     const result = run(electronPath, [
       ...DSH_NODE_EXEC_ARGV, launcherPath, 'plugin', '--profile', 'git-probe', 'add', spec,
       '--ignore-scripts', '--store-dir', path.join(dshHome, 'pnpm-store'),
-    ], { ...bareEnv, DSH_HOME: dshHome });
+    ], { ...bareEnv, DSH_HOME: dshHome }, workDir, 180_000); // Includes a cold pnpm store and Git checkout.
     if (!withGit) {
       assert.notEqual(result.status, 0, 'Negative control unexpectedly installed without Git');
       // cmd.exe's missing-command text is localized; pnpm's code is stable.

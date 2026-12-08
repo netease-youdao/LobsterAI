@@ -85,6 +85,7 @@ export function getHostState(ctx) {
         opsRpc: false,
         toolDisclosure: false,
         agentDelegation: false,
+        sessionReaper: false,
       },
       /** @type {((payload: unknown) => Promise<unknown>) | null} */
       syncProviders: null,
@@ -113,6 +114,12 @@ export function getHostState(ctx) {
       invalidateSkills: null,
       /** @type {((sessionId?: string) => void) | null} */
       reconcileToolDisclosure: null,
+      /** @type {((sessionId: string, reason?: string) => Promise<boolean>) | null} */
+      disposeLiveAgent: null,
+      /** @type {((options?: Record<string, unknown>) => Promise<Record<string, unknown>>) | null} */
+      reapIdleSessions: null,
+      /** @type {(() => Record<string, unknown>) | null} */
+      getMemoryStats: null,
     };
     rootStates.set(root, state);
   }

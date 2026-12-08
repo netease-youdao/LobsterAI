@@ -8,6 +8,8 @@ import artifactReducer, {
   activateArtifactPreviewTab,
   addArtifact,
   addLinkedFileArtifact,
+  MAX_CACHED_ARTIFACT_SESSIONS,
+  MAX_INACTIVE_ARTIFACT_CONTENT_BYTES,
   openArtifactPreviewTab,
   renameArtifactFile,
   selectActivePreviewTab,
@@ -15,6 +17,7 @@ import artifactReducer, {
   selectSessionArtifacts,
   setSessionArtifacts,
   syncMarkdownFileContent,
+  touchArtifactSession,
   updateLocalServiceProjectMetadata,
 } from './artifactSlice';
 
@@ -635,4 +638,47 @@ test('renameArtifactFile updates path, filename, and title while keeping open ta
     title: '项目方案.docx',
   });
   expect(selectActivePreviewTab({ artifact: renamed } as RootState, 'session-1')?.artifactId).toBe('doc-1');
+});
+
+test('touchArtifactSession evicts oldest inactive sessions beyond MAX_CACHED_ARTIFACT_SESSIONS while keeping active session', () => {
+  let state = artifactReducer(undefined, { type: '@@INIT' });
+  const totalSessions = MAX_CACHED_ARTIFACT_SESSIONS + 3;
+  for (let index = 1; index <= totalSessions; index += 1) {
+    const sessionId = `session-${index}`;
+    state = artifactReducer(state, touchArtifactSession(sessionId));
+    state = artifactReducer(state, setSessionArtifacts({
+      sessionId,
+      artifacts: [{
+        ...makeFileArtifact(`doc-${index}`, `/work/doc-${index}.md`, `m-${index}`, index),
+        sessionId,
+        content: `content-${index}`,
+      }],
+    }));
+  }
+
+  const cachedIds = Object.keys(state.artifactsBySession);
+  expect(cachedIds).toHaveLength(MAX_CACHED_ARTIFACT_SESSIONS);
+  expect(cachedIds).toContain(`session-${totalSessions}`);
+  expect(cachedIds).not.toContain('session-1');
+  expect(cachedIds).not.toContain('session-2');
+});
+
+test('setSessionArtifacts evicts inactive sessions when inactive content exceeds byte budget without evicting active session', () => {
+  let state = artifactReducer(undefined, { type: '@@INIT' });
+  const largePayload = 'x'.repeat(Math.ceil(MAX_INACTIVE_ARTIFACT_CONTENT_BYTES * 0.6));
+
+  for (const sessionId of ['session-a', 'session-b', 'session-c']) {
+    state = artifactReducer(state, touchArtifactSession(sessionId));
+    state = artifactReducer(state, setSessionArtifacts({
+      sessionId,
+      artifacts: [{
+        ...makeFileArtifact(`doc-${sessionId}`, `/work/${sessionId}.md`, 'm1', 1),
+        sessionId,
+        content: largePayload,
+      }],
+    }));
+  }
+
+  expect(state.artifactsBySession['session-c']).toHaveLength(1);
+  expect(state.artifactsBySession['session-a']).toBeUndefined();
 });

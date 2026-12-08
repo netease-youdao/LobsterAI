@@ -177,8 +177,9 @@ describe('spawn argument helpers', () => {
     ]);
   });
 
-  test('exec argv carries the loader internals flag', () => {
+  test('exec argv carries the loader internals flag and bounded V8 heap limit', () => {
     expect(DSH_NODE_EXEC_ARGV).toContain('--expose-internals');
+    expect(DSH_NODE_EXEC_ARGV).toContain('--max-old-space-size=2048');
   });
 });
 

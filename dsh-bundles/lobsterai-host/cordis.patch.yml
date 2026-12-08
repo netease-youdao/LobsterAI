@@ -235,6 +235,9 @@
     - id: lobster-ops-rpc
       name: './plugins/ops-rpc.mjs'
 
+    - id: lobster-session-reaper
+      name: './plugins/session-reaper.mjs'
+
     - id: lobster-embed-shell
       name: './plugins/embed-shell/host.mjs'
 

@@ -822,6 +822,36 @@ export function apply(ctx) {
             return jsonResponse({ ok: true, result: { skills } });
           }
 
+          case 'memoryStats': {
+            const stats = typeof state.getMemoryStats === 'function'
+              ? state.getMemoryStats()
+              : (() => {
+                  const mem = process.memoryUsage();
+                  const liveAgents = ctx.get('agents')?.list?.() ?? [];
+                  return {
+                    pid: process.pid,
+                    rssBytes: mem.rss,
+                    heapUsedBytes: mem.heapUsed,
+                    heapTotalBytes: mem.heapTotal,
+                    externalBytes: mem.external,
+                    liveAgents: liveAgents.length,
+                    liveSessions: liveAgents.length,
+                    liveTerminals: 0,
+                    activeTurns: liveAgents.filter((a) => a.status && a.status !== 'idle').length,
+                    reapedTotal: 0,
+                  };
+                })();
+            return jsonResponse({ ok: true, result: stats });
+          }
+
+          case 'reapIdleSessions': {
+            const p = payload && typeof payload === 'object' ? payload : {};
+            const result = typeof state.reapIdleSessions === 'function'
+              ? await state.reapIdleSessions(p)
+              : { checked: 0, reaped: [], reapedTotal: 0 };
+            return jsonResponse({ ok: true, result });
+          }
+
           case 'deleteSessionFiles': {
             const p = payload && typeof payload === 'object' ? payload : {};
             const sessionId = typeof p.sessionId === 'string' ? p.sessionId.trim() : '';
@@ -833,7 +863,8 @@ export function apply(ctx) {
             if (removedSession || removedDelegated) {
               state.invalidateSkills?.();
             }
-            // Stop live agent if running before deleting files.
+            // Stop and dispose live agent (releasing session memory, file locks,
+            // and any owner-scoped persistent shells) before deleting files.
             const liveAgent = ctx.get('agents')?.get(sessionId);
             if (liveAgent && typeof liveAgent.cancel === 'function') {
               try {
@@ -842,6 +873,7 @@ export function apply(ctx) {
                 // ignore if already idle
               }
             }
+            await state.disposeLiveAgent?.(sessionId, 'session-deleted');
             const removedPaths = await removeSessionDirectories(sessionId);
             return jsonResponse({ ok: true, result: { sessionId, removedPaths } });
           }
