@@ -70,6 +70,7 @@ version: 2.0.0
    - 用 `read_image` 检查网格图（重点看有无文字截断、重叠、大片空白或对比度不足）。
    - **克制返工**：如有问题，一次性集中修改相关 HTML 并重新运行校验，**视觉微调最多 1–2 轮**，不要逐页反复微调几十步。
 2. **构建并结构校验 `.pptx`**：
+   - 多页构建脚本在循环前调用一次 `const browser = await html2pptx.launchHeadlessBrowser()`，逐页传入 `html2pptx(htmlFile, pptx, { browser })`，并在整轮构建的 `finally` 中执行 `await browser.close()`。
    - 运行构建脚本输出最终 `.pptx`（确保 `html2pptx()` 零报错）。
    - 重新打开最终文件，按材料核对页数、关键数字、原生图表的数据点和对应的内嵌 Excel；有表格时核对单元格。
 3. **绝对红线（严禁弹窗）**：

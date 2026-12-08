@@ -15,7 +15,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { chromium } = require('playwright');
+const launchHeadlessBrowser = require('./launchHeadlessBrowser');
 const sharp = require('sharp');
 
 const DEFAULT_COLS = 3;
@@ -84,18 +84,6 @@ function escapeXml(str) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
-}
-
-async function launchHeadlessBrowser() {
-  const baseOptions = { headless: true };
-  if (process.platform === 'darwin') {
-    try {
-      return await chromium.launch({ ...baseOptions, channel: 'chrome' });
-    } catch {
-      // Fall back to bundled Playwright Chromium when system Chrome is absent.
-    }
-  }
-  return chromium.launch(baseOptions);
 }
 
 function buildLabelSvg(width, height, text, hasOverflow) {
