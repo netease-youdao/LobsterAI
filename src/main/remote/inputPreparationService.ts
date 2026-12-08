@@ -34,6 +34,8 @@ interface LocalAsset { preview?: InputImagePreview | null; assetId: string; vers
 export interface LocalPreparedInput {
   preparationId: string; owner: RemoteOwner; deviceId: string; requestHash: string; inputDigest: string;
   targetId?: string;
+  /** Fixed execution identity when the server represents a session's unpublished agent as main. */
+  localAgentId?: string;
   resolvedInput: RemoteResolvedInput; cwd: string; directoryIdentity: FileIdentity; runtimeRef: string;
   /** Local-only evidence for retaining an already bound preset during keep_session. */
   presetBinding?: { mode: 'keep_session'; presetId: ModelPresetId; physicalModel: { modelRef: string; version: string };
@@ -185,9 +187,15 @@ export class InputPreparationService {
       check();
       const request = claim.request;
       if (request.inputSchemaVersion !== 2 || request.preparationId !== claim.preparationId) throw new RemoteInputError(RemoteInputReason.Invalid);
+      const continuation = request.purpose === 'send_message';
+      const context = continuation ? claim.targetContext : undefined;
+      const checkSessionBinding = (agentId: string, workspaceId: string | null) => {
+        if (context && (context.agentId !== agentId || (context.workspaceId ?? null) !== workspaceId)) throw new RemoteInputError(RemoteInputReason.Stale);
+      };
       const previous = this.deps.store.remote.get<LocalPreparedInput>(this.key(claim.preparationId));
       if (previous) {
         if (previous.requestHash !== payloadHash(request) || previous.deviceId !== deviceId || !sameOwner(previous.owner, owner)) throw new RemoteInputError(RemoteInputReason.Stale);
+        checkSessionBinding(previous.resolvedInput.agentId, previous.resolvedInput.workspaceId);
         this.validate(previous, owner, deviceId, false);
         await this.validatePaths(previous, check);
         await this.validateFiles(previous, check);
@@ -198,7 +206,6 @@ export class InputPreparationService {
         return previous;
       }
       const store = this.deps.store;
-      const continuation = request.purpose === 'send_message';
       const sessionId = continuation ? store.remote.localSessionId(request.sessionId || '') : null;
       const session = sessionId ? store.getSession(sessionId, 0) : null;
       if (continuation && (!session || !sameOwner(store.remote.owner(session.id), owner))) throw new RemoteInputError(RemoteInputReason.Account);
@@ -224,6 +231,12 @@ export class InputPreparationService {
         workspaceId = item.defaultWorkspaceId;
         cwd = catalog!.resolve(owner, deviceId, agentId, item.version, workspaceId);
       }
+      // A synced task can outlive (or never have) a published Agent summary.
+      // The server freezes that task's public binding as main; execution stays on its local Agent.
+      const usesMainBinding = session && agentId !== AgentId.Main && context?.agentId === AgentId.Main
+        && !store.agentOwnership.canPublish(agentId, owner);
+      const publicAgentId = usesMainBinding ? AgentId.Main : agentId;
+      checkSessionBinding(publicAgentId, workspaceId);
       let directoryIdentity: FileIdentity;
       try { directoryIdentity = await inspectRemoteInputPath(cwd, true, true); }
       catch { check(); throw new RemoteInputError(RemoteInputReason.Workspace); }
@@ -279,7 +292,7 @@ export class InputPreparationService {
           mimeType: asset.mimeType, fileName: asset.fileName };
       });
       if (attachments.reduce((total, value) => total + Number(value.sizeBytes), 0) > maxTotalBytes) throw new RemoteInputError(RemoteInputReason.Invalid);
-      const resolvedInput: RemoteResolvedInput = { text, agentId, expectedAgentVersion: ownership.version, workspaceId,
+      const resolvedInput: RemoteResolvedInput = { text, agentId: publicAgentId, expectedAgentVersion: ownership.version, workspaceId,
         model: { modelRef: model.item.modelRef, version: model.item.version }, options: thinkingLevel ? { thinkingLevel } : {}, attachments };
       const folder = path.join(this.deps.cacheRoot, payloadHash([owner.userId, owner.scopeKey, deviceId]), randomUUID());
       phase = Telemetry.Write;
@@ -380,6 +393,7 @@ export class InputPreparationService {
         const prepared: LocalPreparedInput = { preparationId: claim.preparationId, owner, deviceId, requestHash: payloadHash(request),
           ...(targetId ? { targetId } : {}),
           inputDigest: payloadHash(resolvedInput), resolvedInput, cwd, directoryIdentity, runtimeRef: physical.local.runtimeRef,
+          ...(usesMainBinding ? { localAgentId: agentId } : {}),
           ...(presetBinding ? { presetBinding } : {}),
           ...(localThinking ? { inheritedThinking: localThinking } : {}),
           sessionId: session?.id || null, expectedInputVersion: request.expectedInputVersion || null, expectedControlVersion: request.expectedControlVersion || null,
@@ -452,12 +466,14 @@ export class InputPreparationService {
         || input.attachments.some(asset => asset.intent === RemoteInputIntent.Image && (!model.item.inputCapabilities.image || !physical.item.inputCapabilities.image)))
         throw new RemoteInputError(RemoteInputReason.ModelChanged);
     } else if (model.local.runtimeRef !== prepared.runtimeRef) throw new RemoteInputError(RemoteInputReason.ModelChanged);
-    this.assertAgentAccess(input.agentId, owner);
-    if (!this.deps.store.getAgent(input.agentId)?.enabled) throw new RemoteInputError(RemoteInputReason.AgentUnavailable);
+    const agentId = prepared.localAgentId ?? input.agentId;
+    if (prepared.localAgentId && (!prepared.sessionId || input.agentId !== AgentId.Main)) throw new RemoteInputError(RemoteInputReason.Stale);
+    this.assertAgentAccess(agentId, owner);
+    if (!this.deps.store.getAgent(agentId)?.enabled) throw new RemoteInputError(RemoteInputReason.AgentUnavailable);
     if (!bound && !prepared.sessionId && this.deps.store.agentOwnership.get(input.agentId)?.version !== input.expectedAgentVersion) throw new RemoteInputError(RemoteInputReason.AgentChanged);
     if (prepared.sessionId) {
       const session = this.deps.store.getSession(prepared.sessionId, 0);
-      if (!session || !sameOwner(this.deps.store.remote.owner(session.id), owner) || session.cwd !== prepared.cwd || session.agentId !== input.agentId) throw new RemoteInputError(RemoteInputReason.Stale);
+      if (!session || !sameOwner(this.deps.store.remote.owner(session.id), owner) || session.cwd !== prepared.cwd || session.agentId !== agentId) throw new RemoteInputError(RemoteInputReason.Stale);
       if (!bound && (this.sessionInputVersion(session.id) !== prepared.expectedInputVersion || this.deps.store.remote.controlVersion(session.id) !== prepared.expectedControlVersion)) throw new RemoteInputError(RemoteInputReason.Version);
     }
   }
@@ -479,7 +495,7 @@ export class InputPreparationService {
   }
   assertCurrentFiles(prepared: LocalPreparedInput, commandId: string): void {
     const stored = this.read(prepared.preparationId, prepared.owner, prepared.deviceId);
-    const evidence = (input: LocalPreparedInput): unknown => [input.inputDigest, input.requestHash, input.cwd, input.directoryIdentity,
+    const evidence = (input: LocalPreparedInput): unknown => [input.inputDigest, input.requestHash, input.localAgentId ?? null, input.cwd, input.directoryIdentity,
       input.files.map(file => [file.assetId, file.version, file.path, file.identity, file.imagePath ?? null, file.imageIdentity ?? null, file.imageMime ?? null])];
     if (stored.cacheCleanup || stored.boundCommandId && stored.boundCommandId !== commandId
       || payloadHash(evidence(stored)) !== payloadHash(evidence(prepared))) throw new RemoteInputError(RemoteInputReason.Stale);
