@@ -27,7 +27,7 @@ import { type CloudSyncStartupPreference, normalizeCloudSyncPreference } from '.
 import { OwnershipAssociationStore, type OwnershipClaimBlocks } from '../ownershipAssociationStore';
 import type { PublicationTarget } from '../ownershipPublication';
 import { payloadHash, remoteError, sameOwner, stableJson } from './canonical';
-import { remoteWorkspaceProbe } from './defaultWorkspace';
+import { isTransientWorkspaceProbeError, remoteWorkspaceProbe } from './defaultWorkspace';
 import { type InputPreparationService,RemoteAttachmentError } from './inputPreparationService';
 import type { RemoteIdentity } from './installationIdentity';
 import { type AgentWorkspace, RemoteAgentCatalog, RemoteAgentError, type RemoteExpertAvatars } from './remoteAgentCatalog';
@@ -172,6 +172,8 @@ const COMMAND_IDLE_POLL_MS = 30000;
 const ACTIVE_POLL_MS = 5000;
 const MAX_ACTIVE_IMPORTS = 2;
 const CATALOG_RECHECK_MS = 300000;
+const WORKSPACE_CHECK_INTERVAL_MS = 30000;
+const WORKSPACE_PROBE_FAILURE_THRESHOLD = 3;
 const InputResultConflict = { Model: 47042, State: 47043 } as const;
 export class RemoteBridge {
   private readonly agentSettings: RemoteAgentSettingsProtocol | null;
@@ -265,6 +267,8 @@ export class RemoteBridge {
   private retryGeneration = 0;
   private sameAccountAccess = false;
   private workspaceUnavailable = false;
+  private lastWorkspaceCheck = 0;
+  private consecutiveWorkspaceProbeTimeouts = 0;
   private readonly agentCatalog: RemoteAgentCatalog | null;
   private readonly ownershipAssociations: OwnershipAssociationStore;
   private ownershipClaimCapability: { environment: string; owner: RemoteOwner; enabled: boolean } | null = null;
@@ -899,6 +903,10 @@ export class RemoteBridge {
       this.agentSettings?.configure(true);
     }
     this.syncAgentSettingsCapability();
+    if (changes.retry || explicitCloudSync !== undefined || changes.workspace || changes.removeWorkspaceId) {
+      this.lastWorkspaceCheck = 0;
+      this.consecutiveWorkspaceProbeTimeouts = 0;
+    }
     if (changes.retry || explicitCloudSync !== undefined) {
       this.retryAfter = 0; this.transportRetryAt = 0; this.transportBackoff = 5000;
     }
@@ -977,7 +985,7 @@ export class RemoteBridge {
       this.connectionManagement = false; this.connectionManagementKnown = current ? this.savedConnectionState<boolean>(':supported') === true : false; this.connectionRemoved = false; this.quotaBlocked = false; this.connectionVersion = '0'; this.connectionPolicyCheckAt = 0;
       const connection = current ? this.savedConnectionState<{ state: string; version: string }>() : null;
       if (connection) { this.connectionRemoved = connection.state === RemoteDeviceConnectionState.Removed; this.connectionVersion = connection.version; }
-      this.sameAccountAccess = false; this.workspaceUnavailable = false; this.error = undefined; this.errorCode = undefined; this.errorRequestKey = undefined;
+      this.sameAccountAccess = false; this.workspaceUnavailable = false; this.lastWorkspaceCheck = 0; this.consecutiveWorkspaceProbeTimeouts = 0; this.error = undefined; this.errorCode = undefined; this.errorRequestKey = undefined;
       this.connectionReason = RemoteConnectionReason.Connecting;
       this.deps.store.setEnabledOwner(null); this.disconnect();
       this.declaredDualApproval = false; this.dualApprovalSupported = false; this.deps.store.setApprovalProjectionSupported(false);
@@ -1063,10 +1071,23 @@ export class RemoteBridge {
     const accountGeneration = this.accountGeneration;
     let directory: AgentWorkspace;
     try { directory = await remoteWorkspaceProbe.check(this.deps.getDefaultWorkspace); }
-    catch {
+    catch (error) {
       if (accountGeneration !== this.accountGeneration || !sameOwner(owner, this.owner) || !sameOwner(owner, this.deps.getOwner())) return;
-      this.workspaceUnavailable = true;
       const settings = this.settings();
+      const hasKnownAvailableWorkspace = !this.workspaceUnavailable
+        && settings.createSessionAvailable !== false
+        && settings.workspaces.some(item => item.available);
+      if (isTransientWorkspaceProbeError(error)) {
+        this.consecutiveWorkspaceProbeTimeouts += 1;
+        if (hasKnownAvailableWorkspace && this.consecutiveWorkspaceProbeTimeouts < WORKSPACE_PROBE_FAILURE_THRESHOLD) {
+          remoteLogMessage('debug', '[RemoteSync] Default workspace probe deferred; retaining last-known availability', {
+            reason: error.code,
+            attempts: this.consecutiveWorkspaceProbeTimeouts,
+          });
+          return;
+        }
+      }
+      this.workspaceUnavailable = true;
       if (settings.createSessionAvailable !== false) {
         settings.createSessionAvailable = false;
         this.deps.store.transaction(() => { this.deps.store.put(this.settingsKey(), settings); this.queueControl(settings); });
@@ -1074,6 +1095,7 @@ export class RemoteBridge {
       return;
     }
     if (accountGeneration !== this.accountGeneration || !sameOwner(owner, this.owner) || !sameOwner(owner, this.deps.getOwner())) return;
+    this.consecutiveWorkspaceProbeTimeouts = 0;
     const settings = this.settings();
     const previous = stableJson(settings.workspaces);
     const originalSettings = stableJson(settings);
@@ -1088,6 +1110,7 @@ export class RemoteBridge {
           this.deps.store.transaction(() => { this.deps.store.put(this.settingsKey(), settings); this.queueControl(settings); });
           this.settings();
         }
+        this.lastWorkspaceCheck = Date.now();
         return;
       }
       workspace = { workspaceId: randomUUID(), name: directory.name, path: normalized, available: true };
@@ -1096,10 +1119,17 @@ export class RemoteBridge {
     for (const item of settings.workspaces) {
       if (item.revoked || item.available === false && item.revoked === undefined && item !== workspace) continue;
       // Only a new availability probe can mark a previously authorized directory as temporarily offline.
+      const previouslyAvailable = item.available;
       try {
         item.available = item === workspace && directory.available !== undefined
           ? directory.available : await remoteWorkspaceProbe.check(async () => (await fs.stat(item.path)).isDirectory());
-      } catch { item.available = false; }
+      } catch (error) {
+        if (isTransientWorkspaceProbeError(error) && previouslyAvailable) {
+          item.available = true;
+        } else {
+          item.available = false;
+        }
+      }
       if (!item.available) item.revoked = false;
     }
     if (accountGeneration !== this.accountGeneration || !sameOwner(owner, this.deps.getOwner())
@@ -1113,6 +1143,7 @@ export class RemoteBridge {
       this.deps.store.transaction(() => { this.deps.store.put(this.settingsKey(), settings); this.queueControl(settings); });
       this.settings();
     }
+    this.lastWorkspaceCheck = Date.now();
   }
   private schedule(delay: number): void {
     if (this.stopped) return;
@@ -1179,7 +1210,15 @@ export class RemoteBridge {
       if (this.targetId && !this.settings().enabled && !this.controls().length && !this.deps.store.get(this.nameKey())) { this.backoff = 30000; return; }
       await remotePerformance.async(RemotePerformanceStage.Registration, () => this.ensureRegistration());
       if (signal.aborted) return;
-      if (this.settings().enabled) {
+      if (
+        this.settings().enabled
+        && (
+          this.lastWorkspaceCheck === 0
+          || this.workspaceUnavailable
+          || this.consecutiveWorkspaceProbeTimeouts > 0
+          || Date.now() - this.lastWorkspaceCheck >= WORKSPACE_CHECK_INTERVAL_MS
+        )
+      ) {
         try { await remotePerformance.async(RemotePerformanceStage.WriteSettings, () => this.ensureDefaultWorkspace()); }
         catch { this.workspaceUnavailable = true; }
       }
@@ -1995,7 +2034,7 @@ export class RemoteBridge {
             if (this.projectionVersion < 3) { this.files?.configure(false); this.deps.store.setFileProjectionSupported(false); }
           }
           if (this.handshake) clearTimeout(this.handshake); this.handshake = null;
-          this.quotaBlocked = false; this.retryAfter = 0;
+          this.quotaBlocked = false; this.retryAfter = 0; this.transportRetryAt = 0; this.transportBackoff = 5000;
           this.generation = String(frame.connectionGeneration); this.lastPong = Date.now();
           this.commandPollAt = 0; this.commandRetryAt = 0; this.inputPollAt = 0; this.inputRetryAt = 0;
           this.lastInputPublish = 0; this.agentCatalogRetryAt = 0;

@@ -355,4 +355,24 @@ describe('createCoworkTempJanitor', () => {
       fs.rmSync(userDataDir, { recursive: true, force: true });
     }
   });
+
+  test('coalesces concurrent preview calls into a single scan', async () => {
+    writeFileAged('scratch.txt', 0, 'hello');
+    let listCalls = 0;
+    const janitor = createCoworkTempJanitor({
+      listAllCwds: () => {
+        listCalls += 1;
+        return [workRoot];
+      },
+      listActiveCwds: () => [],
+    });
+
+    const [first, second] = await Promise.all([janitor.preview(), janitor.preview()]);
+    expect(listCalls).toBe(1);
+    expect(first).toEqual(second);
+    expect(first.files).toBe(1);
+
+    await janitor.preview();
+    expect(listCalls).toBe(2);
+  });
 });

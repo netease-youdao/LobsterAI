@@ -211,6 +211,8 @@ export type CoworkStartOptions = {
 };
 
 export type CoworkContinueOptions = {
+  /** Desktop file discovery must finish before the native turn can write to the workspace. */
+  fileBaseline?: Promise<void>;
   imPlatform?: RetainedImPlatform;
   imSessionTitle?: string;
   imDeliveryInstruction?: string;

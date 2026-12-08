@@ -79,6 +79,7 @@ let panel: BatchOwnershipPanelState | null = null;
 let summarySnapshot: LegacySummarySnapshot = { summary: null, loading: false };
 let sequence = 0;
 let summarySequence = 0;
+let inFlightSummary: { gen: number; promise: Promise<LegacyOwnershipSummary | null> } | null = null;
 let selectionInitialized = false;
 const previewCache = new Map<string, OwnershipBatchPreview>();
 const panelListeners = new Set<() => void>();
@@ -206,23 +207,36 @@ export const ownershipBatchService = {
   },
   getSummarySnapshot: (): LegacySummarySnapshot => summarySnapshot,
 
-  async refreshSummary(): Promise<LegacyOwnershipSummary | null> {
+  async refreshSummary(options: { force?: boolean } = {}): Promise<LegacyOwnershipSummary | null> {
     if (!window.electron?.ownership?.getLegacySummary) return null;
-    const reqSeq = ++summarySequence;
     const gen = currentGeneration();
+    if (!options.force && inFlightSummary && inFlightSummary.gen === gen) {
+      return inFlightSummary.promise;
+    }
+    const reqSeq = ++summarySequence;
     summarySnapshot = { ...summarySnapshot, loading: true };
     notifySummary();
+    const request = (async (): Promise<LegacyOwnershipSummary | null> => {
+      try {
+        const summary = unwrap(await window.electron.ownership.getLegacySummary());
+        if (reqSeq !== summarySequence || gen !== currentGeneration()) return null;
+        summarySnapshot = { summary, loading: false };
+        notifySummary();
+        return summary;
+      } catch {
+        if (reqSeq !== summarySequence || gen !== currentGeneration()) return null;
+        summarySnapshot = { ...summarySnapshot, loading: false };
+        notifySummary();
+        return null;
+      }
+    })();
+    inFlightSummary = { gen, promise: request };
     try {
-      const summary = unwrap(await window.electron.ownership.getLegacySummary());
-      if (reqSeq !== summarySequence || gen !== currentGeneration()) return null;
-      summarySnapshot = { summary, loading: false };
-      notifySummary();
-      return summary;
-    } catch {
-      if (reqSeq !== summarySequence || gen !== currentGeneration()) return null;
-      summarySnapshot = { ...summarySnapshot, loading: false };
-      notifySummary();
-      return null;
+      return await request;
+    } finally {
+      if (inFlightSummary?.promise === request) {
+        inFlightSummary = null;
+      }
     }
   },
 
@@ -305,7 +319,7 @@ export const ownershipBatchService = {
       && options.isStillValid?.() !== false
     );
 
-    const summary = await this.refreshSummary();
+    const summary = await this.refreshSummary({ force: true });
     if (!stillValid()) {
       return { outcome: EnableRemoteCloudSyncOutcome.Aborted, summary: null };
     }
@@ -370,7 +384,7 @@ export const ownershipBatchService = {
     if (options.requireConfirmation) {
       if (panel?.committing) return false;
       const reqSeq = ++sequence;
-      const summary = await this.refreshSummary();
+      const summary = await this.refreshSummary({ force: true });
       if (reqSeq !== sequence || gen !== currentGeneration()) return false;
       if (hasUndecidedLegacyHistory(summary)) {
         await this.openBatch({
@@ -396,7 +410,7 @@ export const ownershipBatchService = {
       return false;
     }
 
-    const summary = await this.refreshSummary();
+    const summary = await this.refreshSummary({ force: true });
     if (gen !== currentGeneration()) return false;
     if (hasUndecidedLegacyHistory(summary)) {
       await this.openBatch({
@@ -412,7 +426,7 @@ export const ownershipBatchService = {
       if (!previouslyRecovered && remoteSettingsService.getSnapshot().state?.recoveryNewTasksOnly) {
         showToast(i18nService.t('cloudSyncRecoveryNewTasksOnly'));
       }
-      void this.refreshSummary();
+      void this.refreshSummary({ force: true });
     }
     return saved;
   },
@@ -444,7 +458,7 @@ export const ownershipBatchService = {
       clearPreviewCache();
       panel = null;
       notifyPanel();
-      void this.refreshSummary();
+      void this.refreshSummary({ force: true });
       showToast(i18nService.t(current.alsoEnableRemoteControl ? 'remoteEnabledBothToast' : 'cloudSyncEnabledToast'));
       return true;
     } catch (error) {
@@ -619,7 +633,7 @@ export const ownershipBatchService = {
         ? 'remoteEnabledBothLegacyDismissedToast'
         : 'cloudSyncLegacyDismissedToast';
       showToast(i18nService.t(recovered ? 'cloudSyncRecoveryNewTasksOnly' : dismissedToast));
-      void this.refreshSummary();
+      void this.refreshSummary({ force: true });
     } catch (error) {
       if (reqSeq !== sequence || gen !== currentGeneration()) return;
       panel = { ...current, committing: false, error: toErrorCode(error) };
@@ -676,7 +690,7 @@ export const ownershipBatchService = {
         panel = null;
         notifyPanel();
         showToast(i18nService.t('cloudSyncRecoveryNewTasksOnly'));
-        void this.refreshSummary();
+        void this.refreshSummary({ force: true });
         return null;
       }
 
@@ -690,7 +704,7 @@ export const ownershipBatchService = {
       if (reqSeq !== sequence || gen !== currentGeneration()) return null;
 
       clearPreviewCache();
-      void this.refreshSummary();
+      void this.refreshSummary({ force: true });
 
       if (result.status === OwnershipBatchStatus.Completed && result.deferredAgentIds.length === 0) {
         panel = null;
@@ -743,18 +757,19 @@ export const ownershipBatchService = {
       if (currentGeneration() === gen) return;
       gen = currentGeneration();
       sequence += 1;
+      inFlightSummary = null;
       clearPreviewCache();
       panel = null;
       summarySnapshot = { summary: null, loading: false };
       notifyPanel();
       notifySummary();
       if (store.getState().auth.isLoggedIn) {
-        void this.refreshSummary();
+        void this.refreshSummary({ force: true });
       }
     });
     const unsubscribeChanged = window.electron?.ownership?.onChanged?.(() => {
       if (store.getState().auth.isLoggedIn) {
-        void this.refreshSummary();
+        void this.refreshSummary({ force: true });
       }
     });
     const unsubscribeProgress = window.electron?.ownership?.onBatchProgress?.(event => {

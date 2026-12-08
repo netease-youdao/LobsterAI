@@ -9,7 +9,6 @@ import {
 import { ArrowUpIcon } from '@heroicons/react/24/solid';
 import { AuthSubscriptionStatus } from '@shared/auth/constants';
 import {
-  BrowserAnnotationScreenshotStatus,
   type CoworkBrowserAnnotationBatch,
   type CoworkBrowserAnnotationMessageBatch,
   normalizeBrowserAnnotationBatches,
@@ -31,13 +30,13 @@ import {
   createCoworkBtwRunId,
   parseCoworkBtwCommand,
 } from '../../../shared/cowork/btw';
+import { COWORK_TEMP_SESSION_ID_PREFIX } from '../../../shared/cowork/constants';
 import {
   type CoworkGoal,
   CoworkGoalStatus,
   formatCoworkGoalUsage,
 } from '../../../shared/cowork/goal';
 import {
-  CoworkImageAttachmentRole,
   formatCoworkImageAttachmentLimit,
 } from '../../../shared/cowork/imageAttachments';
 import type { CoworkLocalInput } from '../../../shared/cowork/inputAttachments';
@@ -73,6 +72,7 @@ import {
 import { authService } from '../../services/auth';
 import { configService, ConfigServiceEvent } from '../../services/config';
 import { coworkService } from '../../services/cowork';
+import { prepareBrowserAnnotationPayload } from '../../services/coworkBrowserAnnotationPayload';
 import { buildCoworkCapabilitySelection } from '../../services/coworkCapabilitySelection';
 import {
   CoworkPromptPayloadFailureCode,
@@ -136,6 +136,7 @@ import {
   updateCurrentSessionModelOverride,
   updateSessionGoal,
 } from '../../store/slices/coworkSlice';
+import { beginFollowUp, type FollowUpDraft, FollowUpPhase, type FollowUpSubmission, isFollowUpSending, removeFollowUp, setFollowUpPhase } from '../../store/slices/followUpSlice';
 import { setActiveKitIds, toggleActiveKit } from '../../store/slices/kitSlice';
 import type { Model } from '../../store/slices/modelSlice';
 import { isSameModelIdentity } from '../../store/slices/modelSlice';
@@ -206,6 +207,7 @@ import MediaMentionPicker from './MediaMentionPicker';
 import {
   buildMediaMentionSegments,
   computeMediaLabels,
+  extractMediaReferencesFromPrompt,
   type MediaLabel,
   MediaMentionSegmentKind,
   resolveMediaMentionTrigger,
@@ -462,6 +464,8 @@ export interface CoworkPromptInputRef {
   setSelectedTextSnippets: (snippets: CoworkSelectedTextSnippet[]) => void;
   /** 追加粘贴文本卡片（用于重新编辑消息时还原大段粘贴） */
   addPastedTexts: (blocks: CoworkPastedTextBlock[]) => void;
+  retryFollowUp: (submission: FollowUpSubmission) => void;
+  editFollowUp: (submission: FollowUpSubmission) => void;
   /** 聚焦输入框 */
   focus: () => void;
   /** 以当前草稿（文本/附件/浏览器注释）触发一次提交，等价于点击发送按钮 */
@@ -481,7 +485,9 @@ interface CoworkPromptInputProps {
     localInput?: CoworkLocalInput,
     titleInput?: string,
     stagedAttachments?: CoworkStagedAttachmentInput[],
+    submissionId?: string,
   ) => boolean | void | Promise<boolean | void>;
+  onFollowUpBegin?: () => void;
   onStop?: () => void | Promise<void>;
   isStreaming?: boolean;
   placeholder?: string;
@@ -536,6 +542,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   (props, ref) => {
     const {
       onSubmit,
+      onFollowUpBegin,
       onStop,
       isStreaming = false,
       placeholder = 'Enter your task...',
@@ -655,6 +662,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const authAccountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
     const asrQuota = useSelector((state: RootState) => state.asrQuota);
     const [value, setValue] = useState(draftPrompt);
+    const currentDraft = useMemo<FollowUpDraft>(() => ({ text: value, attachments, selectedTextSnippets, browserAnnotationBatches }),
+      [value, attachments, selectedTextSnippets, browserAnnotationBatches]);
     const [steerValue, setSteerValue] = useState(steerDraft);
     const [steerInputActive, setSteerInputActive] = useState(false);
     const [showFolderMenu, setShowFolderMenu] = useState(false);
@@ -717,7 +726,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const promptHistoryBrowseRef = useRef<PromptHistoryBrowse | null>(null);
     // handleSubmit is declared later in this component; the ref lets the
     // imperative handle trigger it without depending on declaration order.
-    const handleSubmitRef = useRef<((submitMethod?: 'button' | 'keyboard' | 'voice') => Promise<void>) | null>(null);
+    const handleSubmitRef = useRef<((submitMethod?: 'button' | 'keyboard' | 'voice', retry?: FollowUpSubmission) => Promise<void>) | null>(null);
 
   // 暴露方法给父组件
   React.useImperativeHandle(ref, () => ({
@@ -756,6 +765,22 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       for (const block of blocks) {
         dispatch(addDraftAttachment({ draftKey, attachment: createPastedTextAttachment(block.text) }));
       }
+    },
+    retryFollowUp: submission => { void handleSubmitRef.current?.('button', submission); },
+    editFollowUp: submission => {
+      if (submission.sessionId !== sessionId || submission.phase !== FollowUpPhase.Failed) return;
+      const draft = submission.draft;
+      const text = [draft.text, value].filter(Boolean).join('\n\n');
+      setValue(text);
+      dispatch(setDraftPrompt({ sessionId: draftKey, draft: text }));
+      dispatch(setDraftAttachments({ draftKey, attachments: [...draft.attachments.filter(old =>
+        !attachments.some(item => item.path === old.path)), ...attachments] }));
+      dispatch(setDraftSelectedTextSnippets({ draftKey, snippets: [...draft.selectedTextSnippets.filter(old =>
+        !selectedTextSnippets.some(item => item.id === old.id)), ...selectedTextSnippets] }));
+      dispatch(setDraftBrowserAnnotationBatches({ draftKey, batches: [...draft.browserAnnotationBatches.filter(old =>
+        !browserAnnotationBatches.some(item => item.id === old.id)), ...browserAnnotationBatches] }));
+      dispatch(removeFollowUp(submission));
+      textareaRef.current?.focus();
     },
     focus: () => {
       textareaRef.current?.focus();
@@ -1540,7 +1565,21 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     reportPromptControl,
   ]);
 
-  const handleSubmit = useCallback(async (submitMethod: 'button' | 'keyboard' | 'voice' = 'button') => {
+  const clearSubmittedDraft = useCallback(() => {
+    setValue('');
+    dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
+    dispatch(clearDraftAttachments(draftKey));
+    dispatch(clearDraftSelectedTextSnippets(draftKey));
+    dispatch(clearDraftBrowserAnnotationBatches(draftKey));
+    draftStartedAnalyticsRef.current = false;
+    inputSourceOverrideRef.current = null;
+  }, [dispatch, draftKey]);
+
+  const handleSubmit = useCallback(async (submitMethod: 'button' | 'keyboard' | 'voice' = 'button', retry?: FollowUpSubmission) => {
+    const draft = retry?.draft ?? currentDraft;
+    const { text: value, attachments, selectedTextSnippets, browserAnnotationBatches } = draft;
+    if (retry && (retry.sessionId !== sessionId || retry.phase !== FollowUpPhase.Failed || isStreaming
+      || goalInputActive || steerInputActive || isVoiceRecording)) return;
     if (attachments.some(attachment => attachment.imageEdit) && !hasImageEditModel(queuedMediaSelection)) {
       showToast(i18nService.t('imageEditSelectModel'));
       return;
@@ -1706,15 +1745,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         showToast(i18nService.t('coworkSteerQueueFull'));
         return;
       }
-      const queuedPayload = await preparePromptPayload({
-        basePrompt: followUpText,
-        attachments,
-        selectedTextSnippets,
-        submitMethod: effectiveSubmitMethod,
-      });
-      if (!queuedPayload) {
-        return;
-      }
+      // The queue coordinator validates and prepares the frozen attachments before dispatch.
+      const queuedReferenceCount = extractMediaReferencesFromPrompt(followUpText, computeMediaLabels(attachments)).length;
       const queuedAttachments = attachments.map((attachment) => ({
         path: attachment.path,
         name: attachment.name,
@@ -1756,7 +1788,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         + `id=${queuedSteerId}; chars=${followUpText.length}; `
         + `attachments=${attachments.length}; `
         + `queuedAttachmentDataUrls=${queuedAttachments.filter(attachment => Boolean(attachment.dataUrl)).length}; `
-        + `mediaReferences=${queuedPayload.mediaReferences?.length ?? 0}.`,
+        + `mediaReferences=${queuedReferenceCount}.`,
       );
       dispatch(addPendingSteer({
         id: queuedSteerId,
@@ -1765,7 +1797,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         accountGeneration: authAccountGeneration,
         text: followUpText,
         attachments: queuedAttachments.length > 0 ? queuedAttachments : undefined,
-        selectedTextSnippets: queuedPayload.selectedTextSnippets,
+        selectedTextSnippets: selectedTextSnippets.length ? selectedTextSnippets : undefined,
         browserAnnotations: normalizeBrowserAnnotationBatches(browserAnnotationBatches),
         modelSupportsImage,
         skillPrompt: queuedSkillPrompt,
@@ -1788,22 +1820,16 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         createdAt: now,
         updatedAt: now,
       }));
-      setValue('');
-      dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
-      dispatch(clearDraftAttachments(draftKey));
-      dispatch(clearDraftSelectedTextSnippets(draftKey));
-      dispatch(clearDraftBrowserAnnotationBatches(draftKey));
-      draftStartedAnalyticsRef.current = false;
-      inputSourceOverrideRef.current = null;
+      clearSubmittedDraft();
       reportPromptSubmit({
         ...getPromptContextAnalyticsParams(),
         submitMethod: effectiveSubmitMethod,
         promptLength: followUpText.length,
         promptLineCount: followUpText.length > 0 ? followUpText.split('\n').length : 0,
-        hasPrompt: queuedPayload.finalPrompt.length > 0,
+        hasPrompt: followUpText.length > 0,
         params: {
           inputSource: 'queued_follow_up',
-          mediaReferenceCount: queuedPayload.mediaReferences?.length ?? 0,
+          mediaReferenceCount: queuedReferenceCount,
           selectedTextSnippetCount: selectedTextSnippets.length,
           effectiveCollaborationMode: CoworkCollaborationMode.Default,
         },
@@ -2014,84 +2040,60 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     }
 
     const goalCommandPrompt = goalInputActive ? `/goal ${goalInputMode} ${trimmedValue}` : trimmedValue;
-    const promptPayload = await preparePromptPayload({
-      basePrompt: goalCommandPrompt,
-      attachments,
-      selectedTextSnippets,
-      submitMethod: effectiveSubmitMethod,
-    });
-    if (!promptPayload) {
-      return;
+    const optimistic = onFollowUpBegin && sessionId && !sessionId.startsWith(COWORK_TEMP_SESSION_ID_PREFIX)
+      && !goalInputActive && !/^\s*\/goal(?:\s|$)/iu.test(goalCommandPrompt);
+    const submissionId = optimistic ? retry?.submissionId ?? crypto.randomUUID() : undefined;
+    const submission = submissionId && sessionId ? { sessionId, submissionId } : undefined;
+    if (submission) {
+      if (store.getState().followUps[submission.sessionId]?.some(isFollowUpSending)) return;
+      dispatch(beginFollowUp({ ...submission, draft: { ...draft, text: submitValue },
+        createdAt: retry?.createdAt ?? Date.now(), phase: FollowUpPhase.Preparing }));
+      if (!retry) clearSubmittedDraft();
+      onFollowUpBegin?.();
     }
+    const submit = async () => {
+      const promptPayload = await preparePromptPayload({
+        basePrompt: goalCommandPrompt,
+        attachments,
+        selectedTextSnippets,
+        submitMethod: effectiveSubmitMethod,
+      });
+      if (!promptPayload) return false;
 
-    const browserAnnotations = normalizeBrowserAnnotationBatches(browserAnnotationBatches);
-    const annotationImages: CoworkImageAttachment[] = [];
-    let transportImageIndex = promptPayload.imageAttachments?.length ?? 0;
-    const preparedBrowserAnnotations: CoworkBrowserAnnotationMessageBatch[] = [];
-    for (const batch of browserAnnotations) {
-      const preparedAnnotations: CoworkBrowserAnnotationMessageBatch['annotations'] = [];
-      for (const annotation of batch.annotations) {
-        if (annotation.screenshot.status !== BrowserAnnotationScreenshotStatus.Ready) {
-          preparedAnnotations.push(annotation);
-          continue;
-        }
-        const asset = await window.electron?.artifact?.readBrowserAnnotationAsset({
-          draftKey,
-          batchId: batch.id,
-          annotationId: annotation.id,
-          assetId: annotation.screenshot.asset.assetId,
-        });
-        if (!asset?.success || !asset.dataUrl) {
-          preparedAnnotations.push({
-            ...annotation,
-            screenshot: {
-              status: BrowserAnnotationScreenshotStatus.Failed,
-              reason: 'capture-failed' as const,
-              failedAt: Date.now(),
-            },
-          });
-          continue;
-        }
-        const separator = asset.dataUrl.indexOf(',');
-        if (separator < 0) {
-          preparedAnnotations.push(annotation);
-          continue;
-        }
-        transportImageIndex += 1;
-        annotationImages.push({
-          name: `${i18nService.t('artifactBrowserAnnotationImageName')}-${transportImageIndex}.png`,
-          mimeType: annotation.screenshot.asset.mimeType,
-          base64Data: asset.dataUrl.slice(separator + 1),
-          sizeBytes: asset.byteSize,
-          role: CoworkImageAttachmentRole.BrowserAnnotation,
-        });
-        preparedAnnotations.push({
-          ...annotation,
-          screenshot: {
-            ...annotation.screenshot,
-            asset: {
-              ...annotation.screenshot.asset,
-              transportImageIndex,
-            },
-          },
-        });
+      const { annotationImages, preparedBrowserAnnotations } = await prepareBrowserAnnotationPayload(
+        draftKey, browserAnnotationBatches, promptPayload.imageAttachments?.length ?? 0,
+      );
+      if (submission) {
+        const pending = store.getState().followUps[submission.sessionId]?.find(item => item.submissionId === submission.submissionId);
+        if (pending?.phase !== FollowUpPhase.Preparing) return false;
+        dispatch(setFollowUpPhase({ ...submission, phase: FollowUpPhase.Sending }));
       }
-      preparedBrowserAnnotations.push({ ...batch, annotations: preparedAnnotations });
+      const result = await onSubmit(
+        promptPayload.finalPrompt,
+        skillPrompt,
+        [...(promptPayload.imageAttachments ?? []), ...annotationImages],
+        promptPayload.mediaReferences,
+        promptPayload.selectedTextSnippets,
+        preparedBrowserAnnotations,
+        effectiveCollaborationMode,
+        promptPayload.localInput,
+        buildSessionTitleInput(goalCommandPrompt, attachments),
+        promptPayload.stagedAttachments,
+        submissionId,
+      );
+      if (result === false) return false;
+      return promptPayload;
+    };
+    let promptPayload: PreparedCoworkPromptPayload | false;
+    try {
+      promptPayload = await submit();
+    } catch (error) {
+      if (!submission) throw error;
+      console.warn('[CoworkPromptInput] follow-up submission failed', error);
+      promptPayload = false;
     }
-
-    const result = await onSubmit(
-      promptPayload.finalPrompt,
-      skillPrompt,
-      [...(promptPayload.imageAttachments ?? []), ...annotationImages],
-      promptPayload.mediaReferences,
-      promptPayload.selectedTextSnippets,
-      preparedBrowserAnnotations,
-      effectiveCollaborationMode,
-      promptPayload.localInput,
-      buildSessionTitleInput(goalCommandPrompt, attachments),
-      promptPayload.stagedAttachments,
-    );
-    if (result === false) {
+    if (!promptPayload) {
+      if (submission) dispatch(setFollowUpPhase({ ...submission, phase: FollowUpPhase.Failed }));
       reportPromptControl('submit_blocked', {
         blockedReason: 'submit_rejected',
         submitMethod: effectiveSubmitMethod,
@@ -2138,15 +2140,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     if (exitsPlanModeForImplementation) {
       dispatch(setDraftCollaborationMode({ draftKey, mode: CoworkCollaborationMode.Default }));
     }
-    setValue('');
-    dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
-    dispatch(clearDraftAttachments(draftKey));
-    dispatch(clearDraftSelectedTextSnippets(draftKey));
-    dispatch(clearDraftBrowserAnnotationBatches(draftKey));
-    resetGoalInput(false);
-    draftStartedAnalyticsRef.current = false;
-    inputSourceOverrideRef.current = null;
-  }, [value, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, submitDisabled, isPatchingModel, onSubmit, onGoalCommand, onBtwCommand, currentSession, agents, currentAgentId, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, attachments, browserAnnotationBatches, showFolderSelector, workingDirectory, dispatch, draftKey, selectedTextSnippets, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, narrow, isPlanMode, planConfirmation, reportPromptControl, getPromptCapabilityAnalyticsParams, getPromptContextAnalyticsParams, getPromptInputSource, goal, sessionId, preparePromptPayload, modelSupportsImage, queuedMediaSelection, authOwnerAccountKey, authAccountGeneration, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey]);
+    if (!submission) {
+      clearSubmittedDraft();
+      resetGoalInput(false);
+    }
+  }, [currentDraft, clearSubmittedDraft, onFollowUpBegin, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, submitDisabled, isPatchingModel, onSubmit, onGoalCommand, onBtwCommand, currentSession, agents, currentAgentId, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, showFolderSelector, workingDirectory, dispatch, draftKey, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, narrow, isPlanMode, planConfirmation, reportPromptControl, getPromptCapabilityAnalyticsParams, getPromptContextAnalyticsParams, getPromptInputSource, goal, sessionId, preparePromptPayload, modelSupportsImage, queuedMediaSelection, authOwnerAccountKey, authAccountGeneration, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey]);
   handleSubmitRef.current = handleSubmit;
   useImageEditSubmission({ sessionId, onSubmit, isStreaming, modelSupportsImage,
     blocked: disabled || submitDisabled || isPatchingModel || remoteManaged || isVoiceRecording

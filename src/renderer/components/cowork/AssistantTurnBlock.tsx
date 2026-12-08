@@ -698,11 +698,12 @@ const AssistantTurnBlock: React.FC<{
     retainedMediaPollCountsRef.current = retainedMediaPollCounts;
   }, [retainedMediaPollCounts]);
 
+  const presentationId = turn.presentationId ?? turn.id;
   useEffect(() => {
     setArtifactCardsExpanded(false);
     setProcessFilesExpanded(false);
     setProcessExpanded(false);
-  }, [turn.id]);
+  }, [presentationId]);
 
   const turnStartTimestamp = getTurnStartTimestamp(turn);
   const turnEndTimestamp = getTurnEndTimestamp(turn);
@@ -1199,7 +1200,7 @@ const AssistantTurnBlock: React.FC<{
             {hasTurnArtifacts && (
               <div className="space-y-2 pt-1">
                 <InlineVideoGallery
-                  key={turn.id}
+                  key={presentationId}
                   videos={mediaPartition.primaryVideos}
                   processVideos={mediaPartition.secondaryVideos}
                   processImages={mediaPartition.secondaryImages}
