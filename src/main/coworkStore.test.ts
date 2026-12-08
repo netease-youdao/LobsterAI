@@ -2233,15 +2233,38 @@ test.each([true, false])('history replacement only notifies newer fractional use
   expect(listener).toHaveBeenCalledTimes(1);
 });
 
-test('resetRunningSessions batches changed projections and leaves no-op reset silent', () => {
+test('resetRunningSessions batches changed projections, resets stale running subagent runs, and leaves no-op reset silent', () => {
   insertSession('reset-a', 'main', 'A', 1);
   insertSession('reset-b', 'main', 'B', 1);
   db.prepare("UPDATE cowork_sessions SET status = 'running'").run();
+  db.exec(`
+    DROP TABLE subagent_runs;
+    CREATE TABLE subagent_runs (
+      id TEXT PRIMARY KEY,
+      parent_session_id TEXT,
+      child_cowork_session_id TEXT,
+      status TEXT,
+      ended_at INTEGER
+    );
+    INSERT INTO subagent_runs VALUES ('run-stale', 'reset-a', NULL, 'running', NULL);
+    INSERT INTO subagent_runs VALUES ('run-done', 'reset-b', NULL, 'done', 123);
+  `);
   const listener = vi.fn();
   store.onSessionProjectionChanges(listener);
   expect(store.resetRunningSessions()).toBe(2);
   expect(listener).toHaveBeenCalledTimes(1);
   expect(listener.mock.calls[0][0].changedSessionIds.sort()).toEqual(['reset-a', 'reset-b']);
+  const staleRun = db.prepare('SELECT status, ended_at FROM subagent_runs WHERE id = ?').get('run-stale') as {
+    status: string;
+    ended_at: number | null;
+  };
+  expect(staleRun.status).toBe('error');
+  expect(typeof staleRun.ended_at).toBe('number');
+  const doneRun = db.prepare('SELECT status, ended_at FROM subagent_runs WHERE id = ?').get('run-done') as {
+    status: string;
+    ended_at: number | null;
+  };
+  expect(doneRun).toEqual({ status: 'done', ended_at: 123 });
   expect(store.resetRunningSessions()).toBe(0);
   expect(listener).toHaveBeenCalledTimes(1);
 });
@@ -2793,4 +2816,50 @@ test('sessions and forks created while cloud sync is off retain local owner isol
     syncEnabled: true,
   });
   expect(store.remote.sync(explicitSynced.id)).not.toBeNull();
+});
+
+test('deleteSession snapshots active, bound, and archived DSH session IDs into local_dsh_session_deletions and clears local bindings without duplicating into excluded sessions', () => {
+  const session = store.createSession('To Delete', '/work');
+  store.updateSession(session.id, { claudeSessionId: 'dsh:sess-del-active' });
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS local_dsh_session_bindings (
+      cowork_session_id TEXT PRIMARY KEY,
+      dsh_session_id TEXT NOT NULL UNIQUE,
+      synced_seq INTEGER NOT NULL DEFAULT -1,
+      title_seq INTEGER NOT NULL DEFAULT -1,
+      origin TEXT NOT NULL DEFAULT 'desktop',
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS local_dsh_excluded_sessions (
+      dsh_session_id TEXT PRIMARY KEY,
+      cowork_session_id TEXT,
+      reason TEXT NOT NULL,
+      needs_file_cleanup INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL
+    );
+  `);
+  db.prepare(
+    'INSERT INTO local_dsh_session_bindings (cowork_session_id, dsh_session_id, synced_seq, origin, updated_at) VALUES (?, ?, 3, ?, ?)',
+  ).run(session.id, 'sess-del-bound', 'desktop', 1000);
+  db.prepare(
+    `INSERT INTO cowork_message_versions (id, session_id, fork_key, ordinal, active, head_message_id, leaf_entry_id, snapshot_json)
+     VALUES (?, ?, ?, 1, 0, 'm-old', NULL, ?)`,
+  ).run('ver-del-1', session.id, 'fk-1', JSON.stringify({ storedSessionId: 'dsh:sess-del-archived', messages: [] }));
+
+  store.deleteSession(session.id);
+
+  const deletionRows = db
+    .prepare(
+      `SELECT dsh_session_id, files_pending
+       FROM local_dsh_session_deletions
+       ORDER BY dsh_session_id`,
+    )
+    .all() as Array<{ dsh_session_id: string; files_pending: number }>;
+  expect(deletionRows).toEqual([
+    { dsh_session_id: 'sess-del-active', files_pending: 1 },
+    { dsh_session_id: 'sess-del-archived', files_pending: 1 },
+    { dsh_session_id: 'sess-del-bound', files_pending: 1 },
+  ]);
+  expect(db.prepare('SELECT 1 FROM local_dsh_session_bindings WHERE cowork_session_id = ?').get(session.id)).toBeUndefined();
+  expect(db.prepare('SELECT 1 FROM local_dsh_excluded_sessions').get()).toBeUndefined();
 });

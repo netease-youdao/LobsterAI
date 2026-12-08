@@ -102,6 +102,7 @@ import {
   type CoworkMemoryStatusFilter,
   type CoworkSessionsChangedPayload,
 } from '../shared/cowork/constants';
+import type { ContextMaintenanceEvent } from '../shared/cowork/contextMaintenance';
 import type { CoworkTurnUsage } from '../shared/cowork/llmTurnUsage';
 import type { CoworkSearchMessageCursor } from '../shared/cowork/search';
 import type { CoworkSessionFilterQuery } from '../shared/cowork/sessionFilter';
@@ -1022,6 +1023,7 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.ReorderPinnedSessions, options),
     renameSession: (options: { sessionId: string; title: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.RenameSession, options),
+    continueLegacySession: (id: string, token: string) => ipcRenderer.invoke(CoworkIpcChannel.ContinueLegacySession, id, token),
     createFromHistory: (id: string, token: string) => ipcRenderer.invoke(CoworkIpcChannel.CreateFromHistory, id, token),
     forkSession: (options: {
       sessionId: string;
@@ -1064,8 +1066,8 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.GetSessionMessageRailIndex, sessionId),
     getContextUsage: (sessionId: string) =>
       ipcRenderer.invoke('cowork:session:contextUsage', sessionId),
-    compactContext: (sessionId: string) =>
-      ipcRenderer.invoke('cowork:session:compactContext', sessionId),
+    compactContext: (sessionId: string, startedAt?: number) =>
+      ipcRenderer.invoke(CoworkIpcChannel.CompactSessionContext, sessionId, startedAt),
     exportResultImage: (options: {
       rect: { x: number; y: number; width: number; height: number };
       defaultFileName?: string;
@@ -1237,11 +1239,11 @@ contextBridge.exposeInMainWorld('electron', {
       return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamBtwResult, handler);
     },
     onStreamContextMaintenance: (
-      callback: (data: { sessionId: string; active: boolean }) => void,
+      callback: (data: ContextMaintenanceEvent) => void,
     ) => {
-      const handler = (_event: any, data: { sessionId: string; active: boolean }) => callback(data);
-      ipcRenderer.on('cowork:stream:contextMaintenance', handler);
-      return () => ipcRenderer.removeListener('cowork:stream:contextMaintenance', handler);
+      const handler = (_event: Electron.IpcRendererEvent, data: ContextMaintenanceEvent) => callback(data);
+      ipcRenderer.on(CoworkIpcChannel.StreamContextMaintenance, handler);
+      return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamContextMaintenance, handler);
     },
     onStreamPermission: (callback: (data: { sessionId: string; request: any }) => void) => {
       const handler = (_event: any, data: { sessionId: string; request: any }) => callback(data);

@@ -6,7 +6,7 @@ import type { OwnershipContentSync, OwnershipTaskSync } from '../../shared/owner
 import { RemoteDeletion } from '../../shared/remote/deletions';
 import { mergeRecoveryDisplay } from '../../shared/remote/recovery';
 import { payloadHash } from './canonical';
-import { AvailabilityRecoveryLane, availabilityRecoveryMetadataValid, readAvailabilityRecoveryDisplay } from './remoteAvailabilityAutoRecovery';
+import { AvailabilityRecoveryLane, availabilityRecoveryMetadataValid, liveAutoRecoveryRetryable, readAvailabilityRecoveryDisplay } from './remoteAvailabilityAutoRecovery';
 import type { RemoteDisplayHealthInput } from './remoteDisplayHealth';
 import { readRemoteDisplayAdmission } from './remoteDisplayHealthAdmission';
 import { displayTaskCanRetry, displayTaskRecovery, displayTaskRecoveryBusy, TaskSyncPhase, type TaskSyncRecord } from './remoteDisplayHealthTask';
@@ -141,7 +141,8 @@ export function collectOwnershipContentSync(input: OwnershipContentSyncInput): O
         ...(number(historyFault.next_retry) > observedAt ? { nextRetryAt: historyFault.next_retry } : {}) }, controlPending);
       const otherFault = get(control, 'SELECT 1 FROM availability_faults WHERE scope=? AND local_id=? LIMIT 1', scope, id);
       if (recovery) return result({ state: historyRecoveryDisplay || readAvailabilityRecoveryDisplay(control, scope, id, observedAt, [AvailabilityRecoveryLane.Live]) ? State.Failed : State.Waiting,
-        reason: historyRecoveryDisplay ? Reason.History : Reason.Content, retryable: false, recovery }, controlPending);
+        reason: historyRecoveryDisplay ? Reason.History : Reason.Content,
+        retryable: !historyRecoveryDisplay && !displayTaskRecoveryBusy(recovery) && liveAutoRecoveryRetryable(control, scope, id), recovery }, controlPending);
       if (otherFault) return waiting();
       const hasAcks = exists(core, 'remote_availability_health_acks');
       const acks = hasAcks ? 'remote_availability_health_acks' : '(SELECT NULL scope,NULL session_id,NULL object_key,0 revision,NULL representation WHERE 0)';

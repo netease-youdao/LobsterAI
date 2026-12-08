@@ -701,6 +701,10 @@ export const isModelChangeMessage = (message: CoworkMessage): boolean => (
   && !!message.metadata.modelChange
 );
 
+export const isSessionResetMessage = (message: CoworkMessage): boolean => (
+  message.type === 'system' && message.metadata?.kind === CoworkSystemMessageKind.SessionReset
+);
+
 export const isForkCompactionSummaryMessage = (message: CoworkMessage): boolean => (
   message.type === 'system' && message.metadata?.kind === CoworkSystemMessageKind.ForkCompactionSummary
 );
@@ -722,6 +726,7 @@ const isRenderableAssistantOrSystemMessage = (message: CoworkMessage): boolean =
     return false;
   }
   if (isModelChangeMessage(message)) return true;
+  if (isSessionResetMessage(message)) return true;
   if (isContextCompactionMessage(message)) return true;
   if (hasText(message.content) || hasText(message.metadata?.error)) {
     return true;
@@ -954,7 +959,7 @@ export const buildConversationTurns = (
     }
 
     const message = item.message;
-    if (isModelChangeMessage(message)) {
+    if (isModelChangeMessage(message) || isSessionResetMessage(message)) {
       currentTurn = null;
       ensureTurn(message.id).assistantItems.push({ type: 'system', message });
       currentTurn = null;

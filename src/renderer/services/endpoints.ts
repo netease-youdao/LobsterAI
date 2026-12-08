@@ -40,10 +40,9 @@ const MOBILE_OFFICIAL_SITE_URL = 'https://lobsterai.youdao.com/';
 /**
  * H5 landing page encoded in the "Connect your phone" QR code. The page opens
  * the mobile app when it is installed and otherwise routes to the matching app
- * store. Leave empty until the page ships; the QR code then keeps pointing at
- * the official site. Must be an https URL.
+ * store.
  */
-const MOBILE_APP_LANDING_URL = '';
+const MOBILE_APP_LANDING_URL = 'https://c.youdao.com/dict/hardware/lobsterai/m-download.html';
 
 export const resolveMobileAppEntry = (landingUrl: string): Readonly<MobileAppEntry> => {
   const candidate = landingUrl.trim();

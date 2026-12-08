@@ -41,6 +41,7 @@ Examples:
 """
 
 import argparse
+import json
 import subprocess
 import sys
 import tempfile
@@ -87,6 +88,7 @@ def main():
         help="Outline text placeholders with a colored border",
     )
 
+    parser.add_argument("--slide", type=int, help="Render only this slide (1-based), at inspection size.")
     args = parser.parse_args()
 
     # Validate columns
@@ -119,7 +121,7 @@ def main():
                     print(f"Found placeholders on {len(placeholder_regions)} slides")
 
             # Convert slides to images
-            slide_images = convert_to_images(input_path, Path(temp_dir), CONVERSION_DPI)
+            slide_images = convert_to_images(input_path, Path(temp_dir), CONVERSION_DPI, args.slide)
             if not slide_images:
                 print("Error: No slides found")
                 sys.exit(1)
@@ -129,11 +131,12 @@ def main():
             # Create grids (max cols×(cols+1) images per grid)
             grid_files = create_grids(
                 slide_images,
-                cols,
-                THUMBNAIL_WIDTH,
+                1 if args.slide else cols,
+                900 if args.slide else THUMBNAIL_WIDTH,
                 output_path,
                 placeholder_regions,
                 slide_dimensions,
+                args.slide,
             )
 
             # Print saved files
@@ -194,7 +197,7 @@ def get_placeholder_regions(pptx_path):
     return placeholder_regions, (slide_width_inches, slide_height_inches)
 
 
-def convert_to_images(pptx_path, temp_dir, dpi):
+def convert_to_images(pptx_path, temp_dir, dpi, slide=None):
     """Convert PowerPoint to images via PDF, handling hidden slides."""
     # Detect hidden slides
     print("Analyzing presentation...")
@@ -212,16 +215,36 @@ def convert_to_images(pptx_path, temp_dir, dpi):
     if hidden_slides:
         print(f"Hidden slides: {sorted(hidden_slides)}")
 
+    export_format = "pdf"
+    if slide is not None:
+        if not 1 <= slide <= total_slides:
+            raise ValueError(f"Slide must be between 1 and {total_slides}")
+        options = {
+            "PageRange": {"type": "string", "value": str(slide)},
+            "ExportHiddenSlides": {"type": "boolean", "value": "true"},
+        }
+        export_format = "pdf:impress_pdf_Export:" + json.dumps(options)
+
     pdf_path = temp_dir / f"{pptx_path.stem}.pdf"
+
+    profile = temp_dir / "lo-profile"
+    # Headless LibreOffice on macOS can miss system CJK fonts even when the PDF contains Chinese text.
+    if sys.platform == "darwin":
+        fallback = Path("/System/Library/Fonts/Hiragino Sans GB.ttc")
+        if fallback.is_file():
+            fonts = profile / "user" / "fonts"
+            fonts.mkdir(parents=True, exist_ok=True)
+            (fonts / fallback.name).symlink_to(fallback)
 
     # Convert to PDF
     print("Converting to PDF...")
     result = subprocess.run(
         [
             "soffice",
+            f"-env:UserInstallation={profile.resolve().as_uri()}",
             "--headless",
             "--convert-to",
-            "pdf",
+            export_format,
             "--outdir",
             str(temp_dir),
             str(pptx_path),
@@ -243,6 +266,15 @@ def convert_to_images(pptx_path, temp_dir, dpi):
         raise RuntimeError("Image conversion failed")
 
     visible_images = sorted(temp_dir.glob("slide-*.jpg"))
+
+    if slide is not None:
+        if len(visible_images) != 1:
+            raise RuntimeError(f"Expected one rendered slide, got {len(visible_images)}")
+        return visible_images
+
+    expected = total_slides - len(hidden_slides)
+    if len(visible_images) != expected:
+        raise RuntimeError(f"Expected {expected} visible slides, rendered {len(visible_images)}")
 
     # Create full list with placeholders for hidden slides
     all_images = []
@@ -278,6 +310,7 @@ def create_grids(
     output_path,
     placeholder_regions=None,
     slide_dimensions=None,
+    selected_slide=None,
 ):
     """Create multiple thumbnail grids from slide images, max cols×(cols+1) images per grid."""
     # Maximum images per grid is cols × (cols + 1) for better proportions
@@ -297,7 +330,7 @@ def create_grids(
 
         # Create grid for this chunk
         grid = create_grid(
-            chunk_images, cols, width, start_idx, placeholder_regions, slide_dimensions
+            chunk_images, cols, width, start_idx, placeholder_regions, slide_dimensions, selected_slide
         )
 
         # Generate output filename
@@ -325,6 +358,7 @@ def create_grid(
     start_slide_num=0,
     placeholder_regions=None,
     slide_dimensions=None,
+    selected_slide=None,
 ):
     """Create thumbnail grid from slide images with optional placeholder outlining."""
     font_size = int(width * FONT_SIZE_RATIO)
@@ -361,7 +395,8 @@ def create_grid(
         )
 
         # Add label with actual slide number
-        label = f"{start_slide_num + i}"
+        slide_index = selected_slide - 1 if selected_slide else start_slide_num + i
+        label = str(selected_slide if selected_slide else slide_index)
         bbox = draw.textbbox((0, 0), label, font=font)
         text_w = bbox[2] - bbox[0]
         draw.text(
@@ -379,13 +414,13 @@ def create_grid(
             orig_w, orig_h = img.size
 
             # Apply placeholder outlines if enabled
-            if placeholder_regions and (start_slide_num + i) in placeholder_regions:
+            if placeholder_regions and slide_index in placeholder_regions:
                 # Convert to RGBA for transparency support
                 if img.mode != "RGBA":
                     img = img.convert("RGBA")
 
                 # Get the regions for this slide
-                regions = placeholder_regions[start_slide_num + i]
+                regions = placeholder_regions[slide_index]
 
                 # Calculate scale factors using actual slide dimensions
                 if slide_dimensions:

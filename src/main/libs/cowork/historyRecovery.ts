@@ -13,15 +13,16 @@ const terminal = new Set<string>([RemoteRunStatus.Succeeded, RemoteRunStatus.Fai
 const maxMessages = 40;
 const maxMessageChars = 24 * 1024;
 
-function recoveryIdentity(store: CoworkStore, source: CoworkSession, owner: RemoteOwner | null): string | null {
+function recoveryIdentity(store: CoworkStore, source: CoworkSession, owner: RemoteOwner | null, turnActive = false): string | null {
   if (!sameOwner(owner, store.remote.owner(source.id))) return null;
   const remote = store.remote;
   remote.assertNoDeletionEffect(source.id);
   const run = remote.run(source.id);
   const binding = remote.get<{ gatewayBootId?: string; remoteRunId?: string }>(`gatewayRun:${source.id}`);
   const fence = remote.get<{ gatewayBootId?: string; operationId?: string }>(`inputFence:${source.id}`);
+  const activeStop = turnActive && run && remote.get<{ runId: string }>(`desktopStop:${source.id}`)?.runId === run.runId;
   const oldRun = run && !terminal.has(run.status) && (
-    run.status === RemoteRunStatus.Reconciling || binding?.remoteRunId === run.runId && binding.gatewayBootId !== DSH_REMOTE_BINDING_VERSION
+    (!activeStop && run.status === RemoteRunStatus.Reconciling) || binding?.remoteRunId === run.runId && binding.gatewayBootId !== DSH_REMOTE_BINDING_VERSION
   );
   const staged = remote.get<{ identity?: string; nativeId?: string }>(`dshPendingModelBinding:${source.id}`);
   let staleBinding = false;
@@ -33,9 +34,9 @@ function recoveryIdentity(store: CoworkStore, source: CoworkSession, owner: Remo
   return payloadHash([owner, source.id, run?.runId ?? null, fence?.operationId ?? null, staged ?? null]);
 }
 
-export function historyRecoveryToken(store: CoworkStore, source: CoworkSession, owner: RemoteOwner | null, epoch: string): string | undefined {
+export function historyRecoveryToken(store: CoworkStore, source: CoworkSession, owner: RemoteOwner | null, epoch: string, turnActive = false): string | undefined {
   try {
-    const identity = recoveryIdentity(store, source, owner);
+    const identity = recoveryIdentity(store, source, owner, turnActive);
     return identity ? payloadHash([epoch, identity]) : undefined;
   } catch { return undefined; }
 }

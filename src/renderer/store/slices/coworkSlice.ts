@@ -11,6 +11,7 @@ import {
   type CoworkBtwThread,
 } from '../../../shared/cowork/btw';
 import { COWORK_TEMP_SESSION_ID_PREFIX } from '../../../shared/cowork/constants';
+import type { ContextMaintenanceEvent, ManualCompactionRequest } from '../../../shared/cowork/contextMaintenance';
 import type { CoworkGoal } from '../../../shared/cowork/goal';
 import type { CoworkTurnUsage, CoworkTurnUsageAnchor } from '../../../shared/cowork/llmTurnUsage';
 import {
@@ -119,6 +120,7 @@ interface CoworkState {
   isStreaming: boolean;
   contextUsageBySessionId: Record<string, CoworkContextUsage>;
   compactingSessionIds: string[];
+  manualMaintenanceBySession?: Partial<Record<string, ManualCompactionRequest[]>>;
   contextMaintenanceSessionIds: string[];
   notifiedCompactionBySessionId: Record<string, number>;
   messageRailIndexBySessionId: Record<string, CoworkMessageRailIndexItem[]>;
@@ -158,6 +160,11 @@ function mergePermissionState(state: CoworkState, incoming: ApprovalState): void
     item.submissionState = undefined;
     item.submissionError = undefined;
   }
+}
+
+export function getManualCompactionStartedAt(state: CoworkState, sessionId: string): number | undefined {
+  const requests = state.manualMaintenanceBySession?.[sessionId];
+  return requests?.length ? Math.max(...requests.map(request => request.startedAt)) : undefined;
 }
 
 const initialState: CoworkState = {
@@ -1310,8 +1317,21 @@ const coworkSlice = createSlice({
       }
     },
 
-    setContextMaintenance(state, action: PayloadAction<{ sessionId: string; active: boolean }>) {
-      const { sessionId, active } = action.payload;
+    setContextMaintenance(state, action: PayloadAction<ContextMaintenanceEvent>) {
+      const { sessionId, active, manualRequest } = action.payload;
+      if (manualRequest) {
+        const requests = state.manualMaintenanceBySession?.[sessionId] ?? [];
+        if (active) {
+          if (requests.some(request => request.requestId === manualRequest.requestId)) return;
+          state.manualMaintenanceBySession ??= {};
+          state.manualMaintenanceBySession[sessionId] = [...requests, manualRequest];
+        } else if (state.manualMaintenanceBySession) {
+          const remaining = requests.filter(request => request.requestId !== manualRequest.requestId);
+          if (remaining.length) state.manualMaintenanceBySession[sessionId] = remaining;
+          else delete state.manualMaintenanceBySession[sessionId];
+        }
+        return;
+      }
       const existing = state.contextMaintenanceSessionIds.includes(sessionId);
       if (active && !existing) {
         state.contextMaintenanceSessionIds.push(sessionId);

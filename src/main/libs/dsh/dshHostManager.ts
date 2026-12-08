@@ -208,6 +208,7 @@ export interface DshHostSessionContext {
   remoteRequestId?: string | null;
   sessionId: string;
   userQuestionsDisabled?: boolean;
+  skipTodoUpdates?: boolean;
   sideChat?: boolean;
   goalToolsEnabled?: boolean;
   agentId?: string;
@@ -1076,6 +1077,45 @@ export class DshHostManager extends EventEmitter {
     this.lastSessionPermissionPresets.delete(sessionId);
     if (!this.isReady()) return { skipped: true };
     return this.getClient().callOps(DshOpsAction.DeleteSessionFiles, { sessionId });
+  }
+
+  async getRuntimeMemoryStats(): Promise<{
+    pid: number | null;
+    rssBytes?: number;
+    heapUsedBytes?: number;
+    heapTotalBytes?: number;
+    externalBytes?: number;
+    liveAgents?: number;
+    liveSessions?: number;
+    liveTerminals?: number;
+    activeTurns?: number;
+    reapedTotal?: number;
+  } | null> {
+    const pid = this.child?.pid ?? null;
+    if (!this.isReady() && !this.hasLiveHost()) {
+      return pid !== null ? { pid } : null;
+    }
+    try {
+      const stats = await this.getClient().callOps<Record<string, unknown>>(
+        DshOpsAction.MemoryStats,
+        undefined,
+        AbortSignal.timeout(3_000),
+      );
+      return {
+        pid: typeof stats.pid === 'number' ? stats.pid : pid,
+        ...(typeof stats.rssBytes === 'number' ? { rssBytes: stats.rssBytes } : {}),
+        ...(typeof stats.heapUsedBytes === 'number' ? { heapUsedBytes: stats.heapUsedBytes } : {}),
+        ...(typeof stats.heapTotalBytes === 'number' ? { heapTotalBytes: stats.heapTotalBytes } : {}),
+        ...(typeof stats.externalBytes === 'number' ? { externalBytes: stats.externalBytes } : {}),
+        ...(typeof stats.liveAgents === 'number' ? { liveAgents: stats.liveAgents } : {}),
+        ...(typeof stats.liveSessions === 'number' ? { liveSessions: stats.liveSessions } : {}),
+        ...(typeof stats.liveTerminals === 'number' ? { liveTerminals: stats.liveTerminals } : {}),
+        ...(typeof stats.activeTurns === 'number' ? { activeTurns: stats.activeTurns } : {}),
+        ...(typeof stats.reapedTotal === 'number' ? { reapedTotal: stats.reapedTotal } : {}),
+      };
+    } catch {
+      return pid !== null ? { pid } : null;
+    }
   }
 
   async setPermissionPreset(

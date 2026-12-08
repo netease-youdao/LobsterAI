@@ -3,11 +3,11 @@ import { EventEmitter } from 'events';
 import { afterEach, expect, it, vi } from 'vitest';
 
 import { DSH_SESSION_ID_PREFIX, DshOpsAction } from '../../shared/dshEngine/hostConstants';
-import type { RemoteOwner } from '../../shared/remote/constants';
+import { type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteInputOperationPhase } from '../../shared/remote/input';
 import type { CoworkStore } from '../coworkStore';
 import type { CoworkModelOperationProof, CoworkRuntime, CoworkSessionRecoverySnapshot } from '../libs/agentEngine/types';
-import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence } from '../libs/dsh/dshRemoteTurnEvidence';
+import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence, DshRemoteTurnStatus } from '../libs/dsh/dshRemoteTurnEvidence';
 import type { DshTypertClient } from '../libs/dsh/dshTypertClient';
 import type { RemoteModelCatalog } from './remoteModelCatalog';
 import { RemoteStore } from './remoteStore';
@@ -80,6 +80,43 @@ it('recovers a persisted exact run terminal without replaying the original comma
   expect(f.onRecovered).toHaveBeenCalledWith('task');
   expect(nextSend).toHaveBeenCalledTimes(1); expect(f.runtime.patchSession).not.toHaveBeenCalled();
   expect(f.runtime.restoreSessionObservation).not.toHaveBeenCalled();
+});
+
+it('releases a previous desktop dispatch only after the Host confirms non-admission', async () => {
+  const f = fixture();
+  const run = f.remote.beginRun('task');
+  f.remote.prepareLocalDispatch('task');
+  f.remote.markExecutionDispatch('task', run.runId);
+  const binding = { runId: 'request', remoteRunId: run.runId, sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION };
+  f.remote.put('gatewayRun:task', binding);
+  const remote = new RemoteStore(f.db);
+  const missing = { status: DshRemoteTurnStatus.Unknown, accepted: false, turn: null, hasActiveRun: false };
+  const callOps = vi.fn().mockResolvedValueOnce(missing).mockResolvedValueOnce(missing).mockResolvedValueOnce({ ...missing, accepted: true, turn: 1 })
+    .mockResolvedValueOnce({ ...missing, hasActiveRun: true }).mockResolvedValueOnce(missing)
+    .mockResolvedValueOnce({ status: DshRemoteTurnStatus.Unknown }) // older Host
+    .mockResolvedValueOnce(missing).mockResolvedValueOnce({ requestNotReceived: true });
+  const evidence = new DshRemoteTurnEvidence(() => ({ remote,
+    getSession: () => ({ claudeSessionId: DSH_SESSION_ID_PREFIX + 'native' }),
+    runSessionTransaction: operation => remote.transaction(operation) }), () => ({ callOps }) as unknown as DshTypertClient);
+  f.runtime.querySessionRecovery.mockImplementation(() => evidence.query('task', 'request', () => {}));
+  const send = vi.fn(async () => ({ success: true }));
+  const followUp = () => f.service.submit({ sessionId: 'task' }, false, send);
+  expect(f.remote.isPriorDesktopDispatch('task', run.runId)).toBe(false);
+  // A truncated idle prefix looks exactly like non-admission. Legacy and sent
+  // bindings must stay blocked even when the first inspection reports no input.
+  expect(await followUp()).toMatchObject({ recoveryRequired: true });
+  f.remote.put('gatewayRun:task', { ...binding, transportStarted: true });
+  expect(await followUp()).toMatchObject({ recoveryRequired: true });
+  expect(callOps).toHaveBeenCalledTimes(2);
+  f.remote.put('gatewayRun:task', { ...binding, transportStarted: false });
+  for (let attempt = 0; attempt < 3; attempt++) expect(await followUp()).toMatchObject({ recoveryRequired: true });
+  expect(send).not.toHaveBeenCalled();
+  expect(await followUp()).toEqual({ success: true });
+  expect(send).toHaveBeenCalledOnce();
+  expect(remote.run('task')).toMatchObject({ runId: run.runId, status: DshRemoteTurnStatus.Failed });
+  expect(callOps).toHaveBeenLastCalledWith(DshOpsAction.InspectRemoteTurn, {
+    sessionId: 'native', requestId: 'request', confirmNotReceived: true,
+  }, expect.any(AbortSignal));
 });
 
 it('restores observation of the exact running task, without dispatching it again', async () => {
@@ -333,6 +370,20 @@ it('does not resume a stop intent from another service environment', async () =>
   vi.useFakeTimers(); const f = fixture(); f.pendingRun(); f.service.recovery.rememberStop('task');
   f.setTarget('other'); f.service.recovery.gatewayReady(); await vi.advanceTimersByTimeAsync(0);
   expect(f.runtime.cancelSessionConfirmed).not.toHaveBeenCalled();
+});
+
+it('rechecks a cancelling run when a stop receipt arrives after its deadline', async () => {
+  vi.useFakeTimers();
+  const f = fixture(); f.pendingRun();
+  f.remote.updateRun('task', RemoteRunStatus.Cancelling);
+  const response = Promise.withResolvers<boolean>();
+  f.runtime.cancelSessionConfirmed.mockReturnValue(response.promise);
+  const stopping = f.service.recovery.requestStop('task', 100);
+  await vi.advanceTimersByTimeAsync(101);
+  response.resolve(true);
+  expect(await stopping).toBe(false);
+  expect(f.remote.run('task')?.status).toBe(RemoteRunStatus.Reconciling);
+  expect(f.remote.get('pendingRunStop:task')).toMatchObject({ runId: 'original-run' });
 });
 
 it('bounds quit confirmation and retains intent for next startup without letting late results mutate state', async () => {

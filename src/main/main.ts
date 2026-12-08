@@ -229,7 +229,8 @@ import { mediaServerFailureFields } from '../shared/media/usage';
 import { hasLayerDecompositionWarning } from '../shared/media/warnings';
 import { canonicalizeMediaModelId, HAPPYHORSE_1_1_MODEL_ID, mediaModelDisplayName } from '../shared/mediaModelAliases';
 import {
-  type ModelPresetId,
+  type AvailableModelPreset,
+  ModelPresetId,
   modelPresetModelId,
   parseModelPresetId,
   parseModelPresetModelId,
@@ -297,7 +298,7 @@ import { MessageSpeechController } from './conversation/messageSpeechController'
 import { WorkspaceReviewSourceStore } from './conversation/reviewSource';
 import { isScopedReview, ScopedReviewStore } from './conversation/scopedReview';
 import { bindCoworkTurnOutcomes } from './conversation/turnOutcomes';
-import { type CoworkForkContextMessage, type CoworkMessage, CoworkStore } from './coworkStore';
+import { type CoworkForkContextMessage, type CoworkMessage, type CoworkSession, CoworkStore } from './coworkStore';
 import { resolveCompanionEntryModel } from './desktopCompanion/companionPortraitDefault';
 import { companionConceptPreview, findGeneratedImage } from './desktopCompanion/companionPortraitLibrary';
 import { askCompanionConceptReview, preparePortraitImage, reservePortraitConcept } from './desktopCompanion/companionPortraitReview';
@@ -326,7 +327,15 @@ import { registerFeedbackIpc } from './feedback/feedbackIpc';
 import { getLanguage, setLanguage, t } from './i18n';
 import { IMGatewayConfig, IMGatewayManager } from './im';
 import { DshImInboundHandler, parseDshImInboundEvent } from './im/dshImInboundHandler';
+import { createFeishuHistoryToolProvider } from './im/feishuHistoryTool';
+import type { ImCommandExecutionContext } from './im/imCommandRouter';
 import { assertImConnectivityAccess, assertImInstanceAccess, canManageImPlatform, visibleImStatus } from './im/imConfigOwnership';
+import {
+  buildImModelCatalogEntries,
+  type ImCustomProviderInput,
+  ImModelSourceKind,
+  type ImServerModelInput,
+} from './im/imModelCatalog';
 import {
   approvePairingCode,
   listPairingRequests,
@@ -494,8 +503,9 @@ import {
 } from './libs/copilotTokenManager';
 import { reserveCoworkInput } from './libs/cowork/coworkSubmissionService';
 import { historyRecoveryToken } from './libs/cowork/historyRecovery';
+import { legacyContinuationToken } from './libs/cowork/legacySessionContinuation';
 import { CoworkImageOriginalStore } from './libs/coworkImageOriginalStore';
-import { normalizeCoworkSystemPrompt } from './libs/coworkSystemPrompt';
+import { normalizeCoworkSystemPrompt, requestsNoTodoUpdates } from './libs/coworkSystemPrompt';
 import {
   type CoworkTempJanitor,
   createCoworkTempJanitor,
@@ -680,6 +690,12 @@ import {
 import { collectOpenWithArgv, findBundledPathArg, OpenWithPathQueue } from './libs/openWithPathQueue';
 import { applyCoverMediaPolicy } from './libs/pptCoverPolicy';
 import { PptCreationStore } from './libs/pptCreationStore';
+import {
+  createProcessMemoryMonitor,
+  MemoryTelemetryTrigger,
+  type ProcessMemoryMonitor,
+} from './libs/processMemoryTelemetry';
+import { readProcessTreeMemory } from './libs/processTreeMemory';
 import { buildProviderSelection } from './libs/providerSelection';
 import { ensurePythonRuntimeReady } from './libs/pythonRuntime';
 import { isAnalyticsEndpointUrl, sanitizeUrlForLog, serializeForLog } from './libs/sanitizeForLog';
@@ -781,7 +797,11 @@ import { OwnershipAssociationService } from './ownershipAssociation';
 import { OwnershipBatchAssociationService } from './ownershipBatchAssociation';
 import { ownershipOperationGate } from './ownershipOperationGate';
 import { registerRendererPermissionHandler } from './permissions/rendererPermission';
-import { canUseAutomationSource, imAutomationSourceId } from './remote/automationOwnership';
+import {
+  assertImCommandSessionActor,
+  canUseAutomationSource,
+  imAutomationSourceId,
+} from './remote/automationOwnership';
 import { payloadHash, sameOwner } from './remote/canonical';
 import { captureDesktopInput, desktopInputCaptureEnabled } from './remote/desktopInputMetadata';
 import { RemoteIdentityError } from './remote/installationIdentity';
@@ -2337,8 +2357,24 @@ let resolveVirtualModelPresetForSync:
 let createRealtimeAsrSessionForIm:
   | ((options?: AsrRealtimeSessionRequest) => Promise<AsrRealtimeSessionResult>)
   | null = null;
+let imCommandModelBridge: {
+  hasAuth: () => boolean;
+  listPresets: () => Promise<AvailableModelPreset[]>;
+  loadServerModels: () => Promise<ImServerModelInput[]>;
+  choosePreset: (
+    sessionId: string,
+    presetId: ModelPresetId,
+    context: ImCommandExecutionContext,
+  ) => Promise<CoworkSession | null>;
+  patchSessionModel: (
+    sessionId: string,
+    rawModel: string,
+    context: ImCommandExecutionContext,
+  ) => Promise<CoworkSession>;
+} | null = null;
 
 let dshBootstrap: DshBootstrap | null = null;
+let processMemoryMonitor: ProcessMemoryMonitor | null = null;
 let coworkEngineRouter: CoworkEngineRouter | null = null;
 let agentBrowserHost: AgentBrowserHost | null = null;
 let externalBrowserHost: ExternalBrowserHost | null = null;
@@ -2464,6 +2500,10 @@ const getDshBootstrap = (): DshBootstrap => {
     dshBootstrap = new DshBootstrap({
       resolvePopoScheduleGroup: (sessionId, group) => imInboundHandler?.resolvePopoScheduleGroup(sessionId, group),
       toolProviders: [
+        createFeishuHistoryToolProvider(
+          sessionId => imInboundHandler?.getFeishuHistory(sessionId),
+          () => getDshBootstrap().channelsBridge,
+        ),
         createDshRemoteAgentSettingsProvider(),
         createDshBrowserCredentialProvider({
           session: id => canViewCoworkSession(id) ? getCoworkStore().getSession(id, 0) : null,
@@ -2796,6 +2836,9 @@ const getDshBootstrap = (): DshBootstrap => {
       if (token && !token.githubAppSlug) dshBootstrap.mcpOAuthManager.deleteToken(server.id);
     }
     dshBootstrap.hostManager.on('connectionChange', () => {
+      if (dshBootstrap?.hostManager.getDisconnectedAt() !== null) {
+        void processMemoryMonitor?.captureSnapshot(MemoryTelemetryTrigger.DshMuxDisconnect);
+      }
       for (const win of BrowserWindow.getAllWindows()) {
         if (!win.isDestroyed()) win.webContents.send(DshHostIpc.ConnectionChanged);
       }
@@ -3693,7 +3736,7 @@ const bindCoworkRuntimeForwarder = (): void => {
     });
   });
 
-  runtime.on('contextMaintenance', (sessionId: string, active: boolean) => {
+  runtime.on('contextMaintenance', (sessionId, active, manualRequest) => {
     if (!canViewCoworkSession(sessionId)) return;
     const windows = BrowserWindow.getAllWindows();
     console.log(
@@ -3702,7 +3745,7 @@ const bindCoworkRuntimeForwarder = (): void => {
     windows.forEach(win => {
       if (win.isDestroyed()) return;
       try {
-        win.webContents.send(CoworkIpcChannel.StreamContextMaintenance, { sessionId, active });
+        win.webContents.send(CoworkIpcChannel.StreamContextMaintenance, { sessionId, active, manualRequest });
       } catch (error) {
         console.error('[CoworkRuntime] failed to forward context maintenance status:', error);
       }
@@ -4171,6 +4214,125 @@ const getIMGatewayManager = () => {
       },
       persistInboundImage: (sessionId, attachment) =>
         getCoworkImageOriginals().persistInboundImage(sessionId, attachment),
+      receiptStore: imGatewayManager.getIMStore().getCommandReceiptStore(),
+      getAgentName: (agentId) => store.getAgent(agentId)?.name,
+      listAvailableModels: async () => {
+        const hasAuth = Boolean(imCommandModelBridge?.hasAuth());
+        const [presets, serverModels] = hasAuth && imCommandModelBridge
+          ? await Promise.all([
+              imCommandModelBridge.listPresets().catch(() => [] as AvailableModelPreset[]),
+              imCommandModelBridge.loadServerModels().catch(() => getAllServerModelMetadata()),
+            ])
+          : [[] as AvailableModelPreset[], getAllServerModelMetadata()];
+
+        const customMap = new Map<string, ImCustomProviderInput>();
+        for (const provider of resolveAllEnabledProviderConfigs()) {
+          for (const model of provider.models) {
+            const selection = buildProviderSelection({
+              apiKey: provider.apiKey,
+              baseURL: provider.baseURL,
+              modelId: model.id,
+              apiType: provider.apiType,
+              providerName: provider.providerName,
+              authType: provider.authType,
+              codingPlanEnabled: provider.codingPlanEnabled,
+              supportsImage: model.supportsImage,
+              modelName: model.name,
+            });
+            let bucket = customMap.get(selection.providerId);
+            if (!bucket) {
+              bucket = {
+                providerKey: selection.providerId,
+                enabled: true,
+                apiKey: provider.apiKey || 'configured',
+                baseUrl: provider.baseURL,
+                authType: provider.authType,
+                models: [],
+              };
+              customMap.set(selection.providerId, bucket);
+            }
+            bucket.models!.push({ id: selection.sessionModelId, name: model.name });
+          }
+        }
+
+        return buildImModelCatalogEntries({
+          presets,
+          serverModels,
+          customProviders: Array.from(customMap.values()),
+        });
+      },
+      resolveEffectiveModel: (session, agentId) => {
+        if (session?.modelPresetId) {
+          const virtualId = modelPresetModelId(session.modelPresetId);
+          const presetLabel = session.modelPresetId === ModelPresetId.Balanced
+            ? t('imCommandModelPresetBalanced')
+            : t('imCommandModelPresetUltimate');
+          const override = session.modelOverride?.trim() || '';
+          const actualSuffix = override && !override.endsWith(`/${virtualId}`) ? ` → ${override}` : '';
+          return {
+            ref: override || `${OpenClawProviderId.LobsteraiServer}/${virtualId}`,
+            label: `${presetLabel} (${virtualId})${actualSuffix}`,
+            source: ImModelSourceKind.Session,
+            ...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
+          };
+        }
+        if (session?.modelOverride?.trim()) {
+          const ref = normalizeOpenClawModelRef(session.modelOverride.trim());
+          return {
+            ref,
+            label: ref,
+            source: ImModelSourceKind.Session,
+            ...(session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {}),
+          };
+        }
+        const agent = store.getAgent(agentId);
+        const agentModel = agent && agent.modelSelectionMode !== AgentModelSelectionMode.Inherit
+          ? agent.model?.trim()
+          : '';
+        if (agentModel) {
+          const ref = normalizeOpenClawModelRef(agentModel);
+          return { ref, label: ref, source: ImModelSourceKind.Agent };
+        }
+        const defaultRef = resolveDefaultAgentModelRef();
+        if (defaultRef) {
+          const ref = normalizeOpenClawModelRef(defaultRef);
+          return { ref, label: ref, source: ImModelSourceKind.Default };
+        }
+        return null;
+      },
+      applyModelSelection: async (sessionId, entry, context) => {
+        if (!imCommandModelBridge) {
+          throw new Error('Model switching service is not initialized');
+        }
+        if (entry.presetId) {
+          await imCommandModelBridge.choosePreset(sessionId, entry.presetId, context);
+        } else {
+          await imCommandModelBridge.patchSessionModel(sessionId, entry.ref, context);
+        }
+        BrowserWindow.getAllWindows().forEach(win => {
+          if (!win.isDestroyed()) {
+            win.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds: [sessionId] });
+          }
+        });
+        return { displayLabel: entry.label };
+      },
+      resetModelToDefault: async (sessionId, context) => {
+        if (!imCommandModelBridge) {
+          throw new Error('Model switching service is not initialized');
+        }
+        await imCommandModelBridge.patchSessionModel(sessionId, '', context);
+        BrowserWindow.getAllWindows().forEach(win => {
+          if (!win.isDestroyed()) {
+            win.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds: [sessionId] });
+          }
+        });
+      },
+      getPermissionPreset: (sessionId) => getDshBootstrap().getPermissionPreset(sessionId).preset,
+      setPermissionPreset: async (preset, sessionId, context) => {
+        await getDshBootstrap().setPermissionPreset(preset, sessionId, () => {
+          assertImCommandSessionActor(store, sessionId, context);
+        });
+      },
     });
     imInboundHandler = dshImInboundHandler;
 
@@ -5447,6 +5609,7 @@ if (!gotTheLock) {
       }
 
       const outputPath = ensureZipFileName(saveResult.filePath);
+      await processMemoryMonitor?.captureSnapshot(MemoryTelemetryTrigger.LogExport);
       const archiveResult = await exportLogsZip({
         outputPath,
         entries: getLogExportEntries(),
@@ -6174,6 +6337,11 @@ if (!gotTheLock) {
       expertEndpoint: getExpertStoreUrl, expertAvatar: url => getExpertStore().getRemoteAvatarKeys()?.get(url) ?? null,
       library: () => libraryIndexService, captureFile: captureLibraryFileAccess, hasLock: gotTheLock,
       disposeSecurity: close => { disposeRemoteSecurity = close; },
+      supportsQuestions: () => {
+        if (!accountRuntimeReady || !remoteCredentialsAllowed) return false;
+        const bootstrap = getDshBootstrap();
+        return bootstrap.isReadyForTurns() ? bootstrap.runtimeAdapter.remoteQuestionCapability() : undefined;
+      },
       supportsCommand: type => accountRuntimeReady && remoteCredentialsAllowed && getDshBootstrap().isReadyForTurns() && supportsMobileCommand(type),
       getAuthAccessPolicy: () => resolvedAuthAccessPolicy,
       getCloudSyncDefaultPolicy: () => resolvedCloudSyncDefaultPolicy,
@@ -6360,6 +6528,12 @@ if (!gotTheLock) {
       },
       isBusy: resources => resources.sessionIds.some(id => getCoworkEngineRouter().isSessionActive(id))
         || getCoworkEngineRouter().listPendingPermissions().some(item => item.sessionId === SESSION_AGNOSTIC_PERMISSION_SESSION_ID),
+      waitingApprovalSessionIds: () => new Set(
+        getCoworkEngineRouter()
+          .listPendingPermissions()
+          .map(item => item.sessionId)
+          .filter(id => id !== SESSION_AGNOSTIC_PERMISSION_SESSION_ID),
+      ),
       isCloudSyncEnabled: () => {
         const state = readRemoteState();
         return Boolean(state.cloudSyncEnabled ?? state.enabled);
@@ -9611,6 +9785,62 @@ if (!gotTheLock) {
     t,
   });
 
+  imCommandModelBridge = {
+    hasAuth: () => Boolean(getAuthTokens()),
+    listPresets: () => modelPresetClient.available(),
+    loadServerModels: () => loadAvailableServerModels({ reason: 'im-model-command', awaitConfigSync: false }),
+    choosePreset: async (sessionId, presetId, context) => {
+      const cowork = getCoworkStore();
+      assertImCommandSessionActor(cowork, sessionId, context);
+      const result = await modelPresetSelection.choose(sessionId, presetId, false, false);
+      assertImCommandSessionActor(cowork, sessionId, context);
+      return result;
+    },
+    patchSessionModel: async (sessionId, rawModel, context) => {
+      const cowork = getCoworkStore();
+      assertImCommandSessionActor(cowork, sessionId, context);
+      const previousSession = cowork.getSession(sessionId);
+      const normalizedModel = rawModel.trim() ? normalizeOpenClawModelRef(rawModel.trim()) : '';
+      const contextOwner = getContextWindowOwnerKey();
+      const targetProvider = normalizedModel && normalizedModel.includes('/')
+        ? canonicalizeDshProviderId(normalizedModel.slice(0, normalizedModel.indexOf('/')))
+        : '';
+      const isPlanTargetModel = targetProvider === OpenClawProviderId.LobsteraiServer;
+      const targetModelId = normalizedModel.includes('/')
+        ? normalizedModel.slice(normalizedModel.indexOf('/') + 1)
+        : '';
+      const contextOverride = normalizedModel
+        && isPlanTargetModel
+        && isManualContextWindowSession(previousSession ?? {})
+        ? rememberedContextWindow(
+            getStore(),
+            contextOwner,
+            targetModelId,
+            undefined,
+            selectableContextWindows(getServerModelMetadata(targetModelId)),
+          )
+        : null;
+      await remoteSessionCommands!.patchConfiguration(
+        sessionId,
+        {
+          model: normalizedModel,
+          contextWindow: contextOverride ? userContextWindowSelection(contextOverride) : null,
+        },
+        {
+          modelPresetId: null,
+          contextWindowOverride: contextOverride,
+          contextWindowOwnerKey: contextOverride ? contextOwner : null,
+        },
+      );
+      assertImCommandSessionActor(cowork, sessionId, context);
+      const updated = cowork.getSession(sessionId);
+      if (!updated) {
+        throw new Error(`Session ${sessionId} not found`);
+      }
+      return recordSessionModelChange(cowork, previousSession, updated);
+    },
+  };
+
   ipcMain.handle(AuthIpcChannel.GetModels, async () => {
     try {
       const tokens = getAuthTokens();
@@ -11302,6 +11532,7 @@ if (!gotTheLock) {
             analytics: options.analytics,
             skipInitialUserMessage: true,
             systemPrompt,
+            skipTodoUpdates: requestsNoTodoUpdates(options.systemPrompt),
             skillIds: runtimeSkillIds,
             messageSkillIds: options.activeSkillIds,
             kitIds: options.kitIds,
@@ -11586,6 +11817,7 @@ if (!gotTheLock) {
               if (captureEpoch !== getRemoteAccountEpoch() || !canViewCoworkSession(options.sessionId)) throw new Error(t('authAccountChanged'));
             },
             systemPrompt: continuationSystemPrompt,
+            skipTodoUpdates: requestsNoTodoUpdates(options.systemPrompt),
             skillIds: options.runtimeSkillIds ?? options.activeSkillIds,
             messageSkillIds: options.activeSkillIds,
             kitIds: options.kitIds,
@@ -11620,6 +11852,7 @@ if (!gotTheLock) {
             localMediaAttachments: options.localMediaAttachments,
             analytics: options.analytics,
             systemPrompt: continuationSystemPrompt,
+            skipTodoUpdates: requestsNoTodoUpdates(options.systemPrompt),
             skillIds: options.runtimeSkillIds ?? options.activeSkillIds,
             messageSkillIds: options.activeSkillIds,
             kitIds: options.kitIds,
@@ -12368,28 +12601,44 @@ if (!gotTheLock) {
           ? selected.seq : undefined;
         // An omitted native boundary means the parent's latest turn. Old and inherited
         // messages without a position in this log must use the copied local prefix.
-        const forkedDsh = (!forkedFromMessageId || atSeq !== undefined)
-          ? await runtime.forkDshSession(sessionId, atSeq, assertCurrent).catch((error: unknown): null => {
-            console.warn('[CoworkFork] Could not fork the native session at the selected boundary', error);
-            return null;
-          }) : null;
-        discardUnboundFork = forkedDsh?.discard;
-        assertCurrent();
-        const session = coworkStoreInstance.runSessionTransaction(() => {
-          const fork = coworkStoreInstance.forkSession({
-            sourceSessionId: sessionId,
-            forkMode: CoworkForkMode.Conversation,
-            forkedFromMessageId,
-            title: options?.title,
-            contextMessages: forkContextMessages,
+        const finishForkBinding = (!forkedFromMessageId || atSeq !== undefined)
+          ? dshBootstrap?.externalSessionSync?.beginPendingBinding(sourceSession.claudeSessionId ?? '')
+          : undefined;
+        let session: ReturnType<typeof coworkStoreInstance.forkSession>;
+        try {
+          const forkedDsh = (!forkedFromMessageId || atSeq !== undefined)
+            ? await runtime.forkDshSession(sessionId, atSeq, assertCurrent).catch((error: unknown): null => {
+              console.warn('[CoworkFork] Could not fork the native session at the selected boundary', error);
+              return null;
+            }) : null;
+          discardUnboundFork = forkedDsh?.discard;
+          assertCurrent();
+          session = coworkStoreInstance.runSessionTransaction(() => {
+            const fork = coworkStoreInstance.forkSession({
+              sourceSessionId: sessionId,
+              forkMode: CoworkForkMode.Conversation,
+              forkedFromMessageId,
+              title: options?.title,
+              contextMessages: forkContextMessages,
+            });
+            if (forkedDsh?.storedSessionId) {
+              coworkStoreInstance.updateSession(fork.id, { claudeSessionId: forkedDsh.storedSessionId }, { touchUpdatedAt: false });
+              fork.claudeSessionId = forkedDsh.storedSessionId;
+            }
+            return fork;
           });
-          if (forkedDsh?.storedSessionId) {
-            coworkStoreInstance.updateSession(fork.id, { claudeSessionId: forkedDsh.storedSessionId }, { touchUpdatedAt: false });
-            fork.claudeSessionId = forkedDsh.storedSessionId;
+          if (forkedDsh?.dshSessionId) {
+            dshBootstrap?.externalSessionSync?.recordLocalBinding(session.id, forkedDsh.dshSessionId);
           }
-          return fork;
-        });
-        discardUnboundFork = undefined;
+          discardUnboundFork = undefined;
+        } finally {
+          if (discardUnboundFork) {
+            const discard = discardUnboundFork;
+            discardUnboundFork = undefined;
+            void discard().catch(error => console.warn('[CoworkFork] Could not discard unbound native fork', error));
+          }
+          finishForkBinding?.();
+        }
         console.log(`[CoworkFork] created local conversation fork ${session.id} successfully`);
         return { success: true, session };
       } catch (error) {
@@ -12406,7 +12655,7 @@ if (!gotTheLock) {
   );
 
   registerCoworkHistoryRecoveryHandler(getCoworkStore, getCurrentRemoteOwner, getRemoteAccountEpoch,
-    () => resolveSessionWorkingDirectory({ agentId: AgentId.Main }), () => mainWindow?.webContents);
+    () => resolveSessionWorkingDirectory({ agentId: AgentId.Main }), () => mainWindow?.webContents, () => dshBootstrap);
 
   ipcMain.handle(CoworkIpcChannel.GetSession, async (_event, sessionId: string) => {
     try {
@@ -12427,7 +12676,16 @@ if (!gotTheLock) {
       } else {
         console.warn(`[CoworkIPC] session ${sessionId} was not found during load.`);
       }
-      return { success: true, session: session && { ...session, historyRecoveryToken: historyRecoveryToken(store, session, getCurrentRemoteOwner(), getRemoteAccountEpoch()) } };
+      const owner = getCurrentRemoteOwner();
+      const epoch = getRemoteAccountEpoch();
+      return {
+        success: true,
+        session: session && {
+          ...session,
+          legacyContinuationToken: readOnly ? undefined : legacyContinuationToken(store, session.id, owner, epoch),
+          historyRecoveryToken: historyRecoveryToken(store, session, owner, epoch, coworkEngineRouter?.isSessionActive(sessionId)),
+        },
+      };
     } catch (error) {
       return {
         success: false,
@@ -12660,10 +12918,10 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle(CoworkIpcChannel.CompactSessionContext, async (_event, sessionId: string) => {
+  ipcMain.handle(CoworkIpcChannel.CompactSessionContext, async (_event, sessionId: string, startedAt?: number) => {
     try {
       getCoworkStore().remote.assertActor(sessionId, getCurrentRemoteOwner());
-      const result = await getCoworkEngineRouter().compactContext(sessionId);
+      const result = await getCoworkEngineRouter().compactContext(sessionId, Number.isFinite(startedAt) ? startedAt : undefined);
       return { success: true, ...result };
     } catch (error) {
       console.warn(`[CoworkIPC] manual context compaction failed for session ${sessionId}:`, error);
@@ -15852,6 +16110,15 @@ if (!gotTheLock) {
         return;
       }
 
+      // 跳过 Chromium 内置 PDF 查看器及其 chrome:// 资源，避免应用级 CSP 拦截 NativePdfSubRenderer
+      if (
+        details.url.startsWith('chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/')
+        || details.url.startsWith('chrome://')
+      ) {
+        callback({ responseHeaders: details.responseHeaders });
+        return;
+      }
+
       const devPort = process.env.ELECTRON_START_URL?.match(/:(\d+)/)?.[1] || '5175';
       // Local Word shaping needs WASM compilation, without enabling JavaScript eval.
       const wordWasmSource = wordPanel.isDocument(details.url, details.webContentsId)
@@ -15957,11 +16224,16 @@ if (!gotTheLock) {
     installMainWindowZoom(mainWindow, { isMac });
 
     // 处理 window.open 请求（企微 SDK 授权弹窗等）
-    mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    mainWindow.webContents.setWindowOpenHandler(({ url, frameName }) => {
       if (isWecomAuthUrl(url)) {
         return {
           action: 'allow',
           overrideBrowserWindowOptions: {
+            ...(frameName === 'WecomAIBotAuthWindow' && {
+              parent: createdMainWindow,
+              modal: true,
+              show: true,
+            }),
             width: 950,
             height: 640,
             title: '企业微信授权',
@@ -16718,7 +16990,16 @@ if (!gotTheLock) {
         signal: AbortSignal.timeout(10_000),
       }),
     });
+    processMemoryMonitor = createProcessMemoryMonitor({
+      getAppMetrics: () => app.getAppMetrics(),
+      getDshMemoryStats: () => dshBootstrap?.hostManager.getRuntimeMemoryStats() ?? Promise.resolve(null),
+      getDshTreeMemory: readProcessTreeMemory,
+      getSampleKey: () => getStore().get<string>(LogReporterStoreKey.InstallationUuid) ?? null,
+      report: event => getMainLogReporter().report(event),
+    });
+    processMemoryMonitor.start();
     app.once('before-quit', () => {
+      processMemoryMonitor?.stop();
       usageTitleSync.stop();
       capabilityUsageStore?.flush();
     });

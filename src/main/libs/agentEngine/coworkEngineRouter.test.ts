@@ -94,6 +94,15 @@ describe('CoworkEngineRouter', () => {
       .emit('contextMaintenance', 'session-1', true);
 
     expect(listener).toHaveBeenCalledWith('session-1', true);
+
+    const manualRequest = { requestId: 'retry', startedAt: 131_000 };
+    const emitter = dshRuntime as CoworkRuntime & { emit: (event: string, ...args: unknown[]) => boolean };
+    emitter.emit('contextMaintenance', 'session-1', true, manualRequest);
+    emitter.emit('contextMaintenance', 'session-1', false, manualRequest);
+    expect(listener.mock.calls.slice(1)).toEqual([
+      ['session-1', true, manualRequest],
+      ['session-1', false, manualRequest],
+    ]);
   });
 
   test('preserves the stopped turn identity when forwarding the stop event', () => {

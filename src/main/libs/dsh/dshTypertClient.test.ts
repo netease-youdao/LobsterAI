@@ -56,7 +56,7 @@ class FakeWebSocket implements DshWebSocketLike {
 }
 
 describe('DshTypertClient', () => {
-  test('rechecks a guarded operation after peer renewal before posting the body again', async () => {
+  test.each(['cancel', 'prompt'])('rechecks the %s guard after peer renewal before posting again', async operation => {
     let permitted = true;
     let requests = 0;
     const socket = new FakeWebSocket();
@@ -74,9 +74,11 @@ describe('DshTypertClient', () => {
       await vi.waitFor(() => expect(socket.sent[0]?.endpoint).toBe('$events'));
       socket.triggerMessage({ type: 'item', streamId: socket.sent[0].streamId, value: { type: 'ready', clientId: 'first' } });
       await boot;
-      await expect(client.callOps(DshOpsAction.CancelRemoteTurn, { sessionId: 'native', requestId: 'request' }, undefined, () => {
-        if (!permitted) throw new Error('authority changed');
-      })).rejects.toThrow('authority changed');
+      const guard = () => { if (!permitted) throw new Error('authority changed'); };
+      const payload = { sessionId: 'native', requestId: 'request' };
+      const result = operation === 'prompt' ? client.promptSession({ ...payload, content: [] }, guard)
+        : client.callOps(DshOpsAction.CancelRemoteTurn, payload, undefined, guard);
+      await expect(result).rejects.toThrow('authority changed');
       expect(requests).toBe(1);
     } finally { await client.close(); }
   });

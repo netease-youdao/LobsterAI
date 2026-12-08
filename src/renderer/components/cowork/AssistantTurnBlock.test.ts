@@ -2,7 +2,7 @@ import { configureStore } from '@reduxjs/toolkit';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { Provider } from 'react-redux';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 
 import { buildCoworkTurnUsage, CoworkTurnUsageStatus } from '../../../shared/cowork/llmTurnUsage';
 import { ModelPresetId } from '../../../shared/modelPresets/constants';
@@ -18,6 +18,7 @@ const renderTurn = (
   isStreamingTurn: boolean,
   showActivityIndicator = false,
   options: {
+    activityStartedAt?: number;
     artifacts?: Artifact[];
     enableMessageSpeech?: boolean;
     showCopyButtons?: boolean;
@@ -38,6 +39,7 @@ const renderTurn = (
       turn,
       isStreamingTurn,
       showActivityIndicator,
+      activityStartedAt: options.activityStartedAt,
       artifacts: options.artifacts,
       enableMessageSpeech: options.enableMessageSpeech,
       showCopyButtons: options.showCopyButtons,
@@ -46,6 +48,24 @@ const renderTurn = (
     }),
   }));
 };
+
+test('times manual context compaction from its start after a long idle period', () => {
+  const startedAt = Date.UTC(2026, 11, 3, 13, 42);
+  const messages: CoworkMessage[] = [
+    { id: 'question', type: 'user', content: 'Hello', timestamp: startedAt - 8 * 3_600_000 },
+    { id: 'reply', type: 'assistant', content: 'Hi', timestamp: startedAt - 7 * 3_600_000 },
+  ];
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(startedAt);
+    const render = () => renderTurn(messages, false, true, { activityStartedAt: startedAt });
+    expect(render()).not.toContain('tabular-nums flex-shrink-0 animate-fade-in');
+    vi.advanceTimersByTime(2_000);
+    expect(render()).toContain('>2s</span>');
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 const toolMessages = (id: string, timestamp: number): CoworkMessage[] => [
   {

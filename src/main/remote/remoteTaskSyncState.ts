@@ -385,16 +385,16 @@ export class RemoteTaskSyncState {
     this.db.prepare(`UPDATE remote_sync_task_state SET repair_json=?
       WHERE owner_user_id=? AND owner_scope_key=? AND target_key=? AND device_id=? AND local_session_id=?`).run(JSON.stringify(ledger), ...this.args(context, id));
   }
-  candidates(context: TaskSyncContext, limit = 50, preferred: string[] = [], importsFull = false): SyncRow[] {
-    const rows = this.pendingCandidates(context, limit, false, preferred, importsFull);
+  candidates(context: TaskSyncContext, limit = 50, preferred: string[] = [], importsFull = false, include?: (sessionId: string) => boolean): SyncRow[] {
+    const rows = this.pendingCandidates(context, limit, false, preferred, importsFull, include);
     if (!preferred.length || importsFull) return rows;
     // Keep existing imports on the bounded page, then offer a free slot to a decision first.
     const priority = new Set(preferred);
     return rows.sort((a, b) => Number(priority.has(b.local_id)) - Number(priority.has(a.local_id)));
   }
   /** A future deadline uses the same pending/admission scope without granting early eligibility. */
-  nextRetryAt(context: TaskSyncContext, importsFull = false): number | null {
-    return this.pendingCandidates(context, 1, true, [], importsFull)[0]?.retry_at ?? null;
+  nextRetryAt(context: TaskSyncContext, importsFull = false, include?: (sessionId: string) => boolean): number | null {
+    return this.pendingCandidates(context, 1, true, [], importsFull, include)[0]?.retry_at ?? null;
   }
   private hasSessionUpdatedAtColumn = false;
   private hasSessionUpdatedAt(): boolean {
@@ -403,7 +403,7 @@ export class RemoteTaskSyncState {
     this.hasSessionUpdatedAtColumn = cols.some(col => col.name === 'updated_at');
     return this.hasSessionUpdatedAtColumn;
   }
-  private pendingCandidates(context: TaskSyncContext, limit: number, future: boolean, preferred: string[] = [], importsFull = false): Array<SyncRow & { retry_at: number }> {
+  private pendingCandidates(context: TaskSyncContext, limit: number, future: boolean, preferred: string[] = [], importsFull = false, include?: (sessionId: string) => boolean): Array<SyncRow & { retry_at: number }> {
     const admissionTables = this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('remote_sync_session_admissions','remote_sync_admission_evidence','remote_sync_targets')").all();
     const needsAdmission = admissionTables.length === 3 ? `OR EXISTS(SELECT 1 FROM remote_sync_session_admissions a
       JOIN remote_sync_targets target ON target.target_id=a.target_id AND target.owner_user_id=o.owner_user_id AND target.owner_scope_key=o.owner_scope_key
@@ -438,14 +438,31 @@ export class RemoteTaskSyncState {
     const savedImport = "EXISTS(SELECT 1 FROM remote_state i WHERE i.key='import:'||s.local_id)";
     const priority = preferred.length
       ? `CASE WHEN ${savedImport} THEN 0 WHEN s.local_id IN (SELECT value FROM json_each(?)) THEN 1 ELSE 2 END,` : '';
-    return this.db.prepare(`SELECT s.*,${deadline} AS retry_at FROM ${source}
+    const bounded = Math.max(1, Math.min(50, Number.isFinite(limit) ? Math.floor(limit) : 50));
+    const baseSql = `SELECT s.*,${deadline} AS retry_at FROM ${source}
       WHERE ${scope} AND o.ownership_status='confirmed' AND (${eligibility})
         AND (((s.needs_snapshot=1 OR s.source_seq>s.ack_seq OR EXISTS(SELECT 1 FROM remote_dirty d WHERE d.session_id=s.local_id)
           OR EXISTS(SELECT 1 FROM remote_state x WHERE x.key='import:'||s.local_id OR x.key='syncFailure:'||s.local_id))
           ${importsFull ? `AND (s.needs_snapshot=0 OR ${savedImport})` : ''})
           OR t.phase='reconciling' ${needsAdmission})
-      ORDER BY ${priority}${orderClause} LIMIT ?`)
-      .all(context.target, context.deviceId, context.owner.userId, context.owner.scopeKey, this.now(), future ? NEVER : this.now(), ...admissionArgs, ...(preferred.length ? [JSON.stringify(preferred)] : []), Math.max(1, Math.min(50, Number.isFinite(limit) ? Math.floor(limit) : 50))) as Array<SyncRow & { retry_at: number }>;
+      ORDER BY ${priority}${orderClause}`;
+    const args = [context.target, context.deviceId, context.owner.userId, context.owner.scopeKey, this.now(), future ? NEVER : this.now(), ...admissionArgs, ...(preferred.length ? [JSON.stringify(preferred)] : [])];
+    if (!include) {
+      return this.db.prepare(`${baseSql} LIMIT ?`).all(...args, bounded) as Array<SyncRow & { retry_at: number }>;
+    }
+    const pageSize = future ? 64 : Math.max(bounded, 100);
+    const statement = this.db.prepare(`${baseSql} LIMIT ? OFFSET ?`);
+    const results: Array<SyncRow & { retry_at: number }> = [];
+    for (let offset = 0; results.length < bounded; offset += pageSize) {
+      const page = statement.all(...args, pageSize, offset) as Array<SyncRow & { retry_at: number }>;
+      for (const row of page) {
+        if (!include(row.local_id)) continue;
+        results.push(row);
+        if (results.length >= bounded) break;
+      }
+      if (page.length < pageSize) break;
+    }
+    return results;
   }
   health(context: TaskSyncContext, admitted: (sessionId: string) => boolean = () => true,
     visible: (sessionId: string) => boolean = () => true): TaskSyncHealth {

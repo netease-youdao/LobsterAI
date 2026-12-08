@@ -173,5 +173,5 @@ export async function loadWorkspaceFileArtifact(
     }
   }
 
-  return loadDetectedFileArtifact(target.artifact, cwd);
+  return loadDetectedFileArtifact(target.artifact, cwd, stat);
 }

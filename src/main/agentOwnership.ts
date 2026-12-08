@@ -3,6 +3,7 @@ import type Database from 'better-sqlite3';
 import { AgentAccessErrorCode, AgentId, AgentOwnerKind } from '../shared/agent/constants';
 import { RemoteHistoryRestore, type RemoteOwner } from '../shared/remote/constants';
 import { t } from './i18n';
+import { hasNoRemoteAgentPublicationAuthority } from './remote/remoteAgentPublicationEvidence';
 import { RemotePublicationKind, RemotePublicationOrigins } from './remote/remotePublicationOrigins';
 
 export interface AgentOwnershipRecord {
@@ -242,7 +243,12 @@ export class AgentOwnerStore {
       || !record || record.deletedAt !== null || record.ownerKind !== AgentOwnerKind.Anonymous) {
       throw new AgentAccessError(AgentAccessErrorCode.IdentityReused);
     }
-    this.publicationOrigins.associate(RemotePublicationKind.Agent, agentId, actor);
+    this.publicationOrigins.associate(
+      RemotePublicationKind.Agent,
+      agentId,
+      actor,
+      hasNoRemoteAgentPublicationAuthority(this.db, agentId),
+    );
     this.db.prepare(`UPDATE agent_ownership SET owner_kind=?,owner_user_id=?,owner_scope_key=?,cloud_sync_enabled=1,
       version=version+1,updated_at=? WHERE agent_id=?`)
       .run(AgentOwnerKind.Owned, actor.userId, actor.scopeKey, associatedAt, agentId);
@@ -257,7 +263,12 @@ export class AgentOwnerStore {
     if (this.depth === 0 || !this.db.inTransaction || !this.isLocalOnlyOwned(agentId, actor)) {
       throw new AgentAccessError(AgentAccessErrorCode.IdentityReused);
     }
-    this.publicationOrigins.associate(RemotePublicationKind.Agent, agentId, actor, true);
+    this.publicationOrigins.associate(
+      RemotePublicationKind.Agent,
+      agentId,
+      actor,
+      hasNoRemoteAgentPublicationAuthority(this.db, agentId),
+    );
     this.db.prepare(`UPDATE agent_ownership SET cloud_sync_enabled=1,
       version=version+1,updated_at=? WHERE agent_id=?`)
       .run(enabledAt, agentId);

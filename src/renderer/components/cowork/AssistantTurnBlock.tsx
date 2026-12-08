@@ -100,6 +100,7 @@ import {
   isDuplicateGeneratedVideoAssistantMessage,
   isModelChangeMessage,
   isModelReconnectMessage,
+  isSessionResetMessage,
   resolveTurnModelMetadata,
   type ToolGroupItem,
 } from './messageDisplayUtils';
@@ -532,6 +533,7 @@ const AssistantTurnBlock: React.FC<{
   /** Replaces a tool_group's rendering entirely (e.g. subagent spawn cards). */
   renderToolGroupOverride?: (group: ToolGroupItem) => React.ReactNode;
   showActivityIndicator?: boolean;
+  activityStartedAt?: number;
   activityStatusOverride?: string | null;
   /** The session's start request is still in flight (optimistic temp session). */
   awaitingRunStart?: boolean;
@@ -566,6 +568,7 @@ const AssistantTurnBlock: React.FC<{
   onAdjustPlan,
   renderToolGroupOverride,
   showActivityIndicator = false,
+  activityStartedAt,
   activityStatusOverride = null,
   awaitingRunStart = false,
   showCopyButtons = true,
@@ -757,6 +760,17 @@ const AssistantTurnBlock: React.FC<{
   const renderSystemMessage = (message: CoworkMessage) => {
     if (isModelChangeMessage(message) && message.metadata?.modelChange) {
       return <ModelChangeDivider change={message.metadata.modelChange} />;
+    }
+    if (isSessionResetMessage(message)) {
+      return (
+        <div className="py-2 text-xs text-muted" role="status">
+          <div className="flex items-center gap-3">
+            <span className="h-px min-w-4 flex-1 bg-border-subtle" aria-hidden="true" />
+            <span className="truncate text-secondary">{i18nService.t('coworkSessionContextResetDivider')}</span>
+            <span className="h-px min-w-4 flex-1 bg-border-subtle" aria-hidden="true" />
+          </div>
+        </div>
+      );
     }
     if (message.id === hiddenSystemMessageId) {
       return null;
@@ -1175,7 +1189,7 @@ const AssistantTurnBlock: React.FC<{
             {showActivityIndicator && (activityStatusOverride || !isLiveMediaPlaceholder) && (
               <ActivityIndicator
                 fingerprint={getTurnActivityFingerprint(turn)}
-                startTimestamp={getTurnStartTimestamp(turn)}
+                startTimestamp={activityStartedAt ?? getTurnStartTimestamp(turn)}
                 statusTextOverride={activityStatusOverride}
                 liveStatusText={liveStatusText}
                 hasContent={visibleAssistantItems.length > 0}

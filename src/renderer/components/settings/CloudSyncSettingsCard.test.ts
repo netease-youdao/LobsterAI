@@ -4,10 +4,13 @@ import {
   RemoteConnectionReason,
   RemoteConnectionStatus,
   type RemoteSettingsState,
+  RemoteSyncHealthReason,
   RemoteSyncHealthStatus,
+  RemoteSyncLaneStatus,
   RemoteSyncStatus,
   RemoteSyncTaskIssueStatus,
 } from '@shared/remote/constants';
+import { RemoteSyncRecoveryReason, RemoteSyncRecoveryState } from '@shared/remote/recovery';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
@@ -104,6 +107,8 @@ import { i18nService } from '../../services/i18n';
 import CloudSyncSettingsCard, {
   hasCloudSyncAttention,
   resolveCloudSyncCardStatus,
+  resolveFailedTaskSubtitle,
+  stabilizeTransientSyncStatus,
   SyncNoticeAction,
   SyncNoticeTone,
 } from './CloudSyncSettingsCard';
@@ -197,7 +202,7 @@ describe('resolveCloudSyncCardStatus', () => {
     expect(status.badgeLabel).toBe(i18nService.t('remoteContentSyncing'));
     expect(status.badgeLabel).not.toContain('1,240');
     expect(status.syncNotice).toEqual({
-      tone: SyncNoticeTone.Amber,
+      tone: SyncNoticeTone.Progress,
       message: i18nService.t('cloudSyncQueueSyncingCount').replace('{pending}', '1,240'),
     });
   });
@@ -249,6 +254,99 @@ describe('resolveCloudSyncCardStatus', () => {
       message: i18nService.t('cloudSyncQueueUnfinishedCount').replace('{count}', '9'),
       showTaskDetails: true,
     });
+  });
+
+  test('hides unconfirmed sync status and transient backoff when no failed task is identified', () => {
+    const unavailable = resolveCloudSyncCardStatus(
+      connectedState({
+        syncHealth: {
+          status: RemoteSyncHealthStatus.Degraded,
+          statisticsUnavailable: true,
+          pendingSessions: null,
+          oldestPendingAt: null,
+          lastSuccessfulSyncAt: null,
+          observedAt: '2026-12-01T10:00:00.000Z',
+        },
+      }),
+      null,
+    );
+    expect(unavailable.badgeTone).toBe(SettingsStatusTone.Success);
+    expect(unavailable.syncNotice).toBeNull();
+
+    const liveBackoffOnly = resolveCloudSyncCardStatus(
+      connectedState({
+        sessionSyncStatus: RemoteSyncStatus.Error,
+        syncHealth: {
+          status: RemoteSyncHealthStatus.Degraded,
+          pendingSessions: 0,
+          lanes: { live: RemoteSyncLaneStatus.Backoff },
+          oldestPendingAt: null,
+          lastSuccessfulSyncAt: null,
+          observedAt: '2026-12-01T10:00:00.000Z',
+        },
+      }),
+      null,
+    );
+    expect(liveBackoffOnly.syncNotice).toBeNull();
+  });
+
+  test('offers reconnect retry instead of an empty details toggle when failedSessions has no issue list', () => {
+    const status = resolveCloudSyncCardStatus(
+      connectedState({
+        syncHealth: {
+          status: RemoteSyncHealthStatus.Degraded,
+          failedSessions: 2,
+          pendingSessions: 2,
+          taskIssues: [],
+          oldestPendingAt: null,
+          lastSuccessfulSyncAt: null,
+          observedAt: '2026-12-01T10:00:00.000Z',
+        },
+      }),
+      null,
+    );
+    expect(status.syncNotice).toEqual({
+      tone: SyncNoticeTone.Amber,
+      message: i18nService.t('cloudSyncQueueUnfinishedCount').replace('{count}', '2'),
+      action: SyncNoticeAction.Reconnect,
+    });
+  });
+});
+
+describe('resolveFailedTaskSubtitle', () => {
+  const baseIssue = {
+    localSessionId: 'session-1',
+    title: 'Task',
+    status: RemoteSyncTaskIssueStatus.Isolated,
+    retryable: false,
+  };
+
+  test('maps blocked recovery reasons and waiting states to plain user-facing copy', () => {
+    expect(resolveFailedTaskSubtitle({
+      ...baseIssue,
+      recovery: { state: RemoteSyncRecoveryState.Blocked, reason: RemoteSyncRecoveryReason.Conflict },
+    })).toBe(i18nService.t('cloudSyncTaskStatusConflict'));
+    expect(resolveFailedTaskSubtitle({
+      ...baseIssue,
+      recovery: { state: RemoteSyncRecoveryState.Blocked, reason: RemoteSyncRecoveryReason.Protocol },
+    })).toBe(i18nService.t('cloudSyncTaskStatusUpgradeRequired'));
+    expect(resolveFailedTaskSubtitle({
+      ...baseIssue,
+      recovery: { state: RemoteSyncRecoveryState.Blocked, reason: RemoteSyncRecoveryReason.Request },
+    })).toBe(i18nService.t('cloudSyncTaskStatusUnsupported'));
+    expect(resolveFailedTaskSubtitle({
+      ...baseIssue,
+      recovery: { state: RemoteSyncRecoveryState.Checking },
+    })).toBe(i18nService.t('cloudSyncTaskStatusAutoRetrying'));
+    expect(resolveFailedTaskSubtitle({
+      ...baseIssue,
+      recovery: { state: RemoteSyncRecoveryState.Waiting, nextProbeAt: 50 },
+    }, 100)).toBe(i18nService.t('cloudSyncTaskStatusAutoRetryLater'));
+    expect(resolveFailedTaskSubtitle({
+      ...baseIssue,
+      status: RemoteSyncTaskIssueStatus.Retrying,
+    })).toBe(i18nService.t('cloudSyncTaskStatusAutoRetryLater'));
+    expect(resolveFailedTaskSubtitle(baseIssue)).toBe(i18nService.t('cloudSyncTaskStatusFailed'));
   });
 });
 
@@ -346,12 +444,12 @@ describe('CloudSyncSettingsCard', () => {
     expect(findButton(i18nService.t('cloudSyncRetryAll'))).toBeUndefined();
   });
 
-  test('expands unfinished auto-sync task details and opens task ownership detail on click', () => {
+  test('shows failed tasks directly with inline retry and opens task detail on title click', async () => {
     harness.remoteSnapshot.state = connectedState({
       syncHealth: {
         status: RemoteSyncHealthStatus.Degraded,
-        failedSessions: 2,
-        pendingSessions: 2,
+        failedSessions: 1,
+        pendingSessions: 1,
         taskIssues: [
           {
             localSessionId: 'session-abc',
@@ -365,19 +463,21 @@ describe('CloudSyncSettingsCard', () => {
         observedAt: '2026-12-01T10:00:00.000Z',
       },
     });
+    harness.retryTasks.mockResolvedValueOnce({ scheduled: 1, failed: 0 });
 
-    const collapsed = renderCard();
-    expect(collapsed).toContain(i18nService.t('cloudSyncBadgeOn'));
-    expect(collapsed).toContain(i18nService.t('cloudSyncQueueUnfinishedCount').replace('{count}', '2'));
-    expect(collapsed).not.toContain('Weekly summary');
+    const html = renderCard();
+    expect(html).toContain(i18nService.t('cloudSyncBadgeOn'));
+    expect(html).toContain(i18nService.t('cloudSyncQueueUnfinishedCount').replace('{count}', '1'));
+    expect(html).toContain('Weekly summary');
+    expect(html).not.toContain(i18nService.t('remoteTaskContentViewDetails'));
+    // Single inline retryable task avoids showing a duplicate retry-all header button
+    expect(findButton(i18nService.t('cloudSyncRetryAll'))).toBeUndefined();
 
-    const toggleBtn = findButton(i18nService.t('remoteTaskContentViewDetails'));
-    expect(toggleBtn).toBeDefined();
-    toggleBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
-
-    const expanded = renderCard();
-    expect(expanded).toContain('Weekly summary');
-    expect(expanded).toContain(i18nService.t('cloudSyncQueueHideDetails'));
+    const retrySingle = findButton(i18nService.t('cloudSyncRetryTask'));
+    expect(retrySingle).toBeDefined();
+    await (retrySingle?.onClick as unknown as () => Promise<void>)();
+    expect(harness.retryTasks).toHaveBeenCalledExactlyOnceWith(['session-abc']);
+    expect(harness.openOwnership).not.toHaveBeenCalled();
 
     const taskBtn = harness.buttons.find(item => text(item.children).includes('Weekly summary'));
     expect(taskBtn).toBeDefined();
@@ -386,6 +486,40 @@ describe('CloudSyncSettingsCard', () => {
       kind: OwnershipTargetKind.Task,
       id: 'session-abc',
     });
+  });
+
+  test('previews first 3 failed tasks and toggles remaining items on demand', () => {
+    const issues = Array.from({ length: 5 }, (_, index) => ({
+      localSessionId: `session-${index + 1}`,
+      title: `Task ${index + 1}`,
+      status: RemoteSyncTaskIssueStatus.Isolated,
+      retryable: false,
+    }));
+    harness.remoteSnapshot.state = connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Degraded,
+        failedSessions: 5,
+        pendingSessions: 5,
+        taskIssues: issues,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:00.000Z',
+      },
+    });
+
+    const preview = renderCard();
+    expect(preview).toContain('Task 1');
+    expect(preview).toContain('Task 3');
+    expect(preview).not.toContain('Task 4');
+    const showMoreLabel = i18nService.t('cloudSyncFailedShowMore').replace('{count}', '2');
+    const showMoreBtn = findButton(showMoreLabel);
+    expect(showMoreBtn).toBeDefined();
+    showMoreBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+
+    const expanded = renderCard();
+    expect(expanded).toContain('Task 4');
+    expect(expanded).toContain('Task 5');
+    expect(expanded).toContain(i18nService.t('cloudSyncQueueHideDetails'));
   });
 
   test('places partial retry notice in a separate bottom row and retries via submit', () => {
@@ -406,6 +540,84 @@ describe('CloudSyncSettingsCard', () => {
     expect(retryBtn).toBeDefined();
     retryBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
     expect(harness.submit).toHaveBeenCalledWith({ retry: true });
+  });
+
+  test('shows file syncing progress when only files are uploading and retries files directly when degraded', () => {
+    const syncingFiles = resolveCloudSyncCardStatus(connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Syncing,
+        pendingSessions: 0,
+        pendingFiles: 2,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:00.000Z',
+      },
+    }), null);
+    expect(syncingFiles.badgeTone).toBe(SettingsStatusTone.Progress);
+    expect(syncingFiles.syncNotice).toEqual({
+      tone: SyncNoticeTone.Progress,
+      message: i18nService.t('cloudSyncQueueSyncingFilesCount').replace('{pending}', '2'),
+    });
+
+    harness.remoteSnapshot.state = connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Degraded,
+        reason: RemoteSyncHealthReason.Files,
+        pendingSessions: 0,
+        pendingFiles: 1,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:00.000Z',
+      },
+    });
+    const html = renderCard();
+    expect(html).toContain(i18nService.t('remoteFilesPending'));
+    const retryBtn = findButton(i18nService.t('retry'));
+    expect(retryBtn).toBeDefined();
+    retryBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+    expect(harness.submit).toHaveBeenCalledWith({ retryFiles: true });
+  });
+
+  test('stabilizeTransientSyncStatus preserves active progress during same-account snapshot refresh only', () => {
+    const syncingState = connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Syncing,
+        pendingSessions: 3,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:00.000Z',
+      },
+    });
+    const initial = stabilizeTransientSyncStatus(null, resolveCloudSyncCardStatus(syncingState, null), syncingState, null);
+    expect(initial?.status.syncNotice?.tone).toBe(SyncNoticeTone.Progress);
+
+    const refreshingState = connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Degraded,
+        reason: RemoteSyncHealthReason.StorageDependency,
+        statisticsUnavailable: true,
+        pendingSessions: null,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:01.000Z',
+      },
+    });
+    const stabilized = stabilizeTransientSyncStatus(initial, resolveCloudSyncCardStatus(refreshingState, null), refreshingState, null);
+    expect(stabilized?.status).toEqual(initial?.status);
+
+    // Settled idle or account epoch change immediately replaces previous progress.
+    const idleState = connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Idle,
+        pendingSessions: 0,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:02.000Z',
+      },
+    });
+    expect(stabilizeTransientSyncStatus(initial, resolveCloudSyncCardStatus(idleState, null), idleState, null)?.status.syncNotice).toBeNull();
+    const otherAccount = connectedState({ accountEpoch: 'epoch-2', syncHealth: refreshingState.syncHealth });
+    expect(stabilizeTransientSyncStatus(initial, resolveCloudSyncCardStatus(otherAccount, null), otherAccount, null)?.status.syncNotice).toBeNull();
   });
 
   test('shows pending deletion diagnostics inside Data & Privacy and ignores clicks after epoch change', () => {
@@ -433,6 +645,64 @@ describe('CloudSyncSettingsCard', () => {
     diagBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
     expect(openFolder).toHaveBeenCalledOnce();
   });
+
+  test('displays syncable counts and replaces sync CTA with calm local-only note when only ineligible legacy records remain', () => {
+    harness.summarySnapshot.summary = legacySummary({
+      unassociatedSessionCount: 2457,
+      unassociatedAgentCount: 14,
+      syncableSessionCount: 2422,
+      syncableAgentCount: 8,
+      ineligibleSessionCount: 35,
+      ineligibleAgentCount: 6,
+    });
+    const htmlWithSyncable = renderCard();
+    expect(htmlWithSyncable).toContain('2,422');
+    expect(htmlWithSyncable).toContain('8');
+    expect(htmlWithSyncable).not.toContain('2,457');
+    expect(htmlWithSyncable).toContain(i18nService.t('cloudSyncLegacyRowAction'));
+
+    harness.summarySnapshot.summary = legacySummary({
+      unassociatedSessionCount: 35,
+      unassociatedAgentCount: 6,
+      syncableSessionCount: 0,
+      syncableAgentCount: 0,
+      ineligibleSessionCount: 35,
+      ineligibleAgentCount: 6,
+    });
+    const htmlIneligibleOnly = renderCard();
+    expect(htmlIneligibleOnly).not.toContain(i18nService.t('cloudSyncLegacyRowAction'));
+    expect(htmlIneligibleOnly).toContain(i18nService.t('cloudSyncLegacyLocalOnlyNote').replace('{count}', '41'));
+  });
+
+  test('explains tasks and custom Agents created while Cloud Sync was off in the legacy row hint', () => {
+    harness.summarySnapshot.summary = legacySummary({
+      unassociatedSessionCount: 15,
+      syncableSessionCount: 15,
+      unassociatedAgentCount: 2,
+      syncableAgentCount: 2,
+      localOnlyOwnedSessionCount: 9,
+      localOnlyOwnedAgentCount: 0,
+    });
+    const htmlSessionsOnly = renderCard();
+    expect(htmlSessionsOnly).toContain(
+      i18nService.t('cloudSyncLegacyRowHintWithLocalOnlySessions').replace('{sessions}', '9'),
+    );
+
+    harness.summarySnapshot.summary = legacySummary({
+      unassociatedSessionCount: 15,
+      syncableSessionCount: 15,
+      unassociatedAgentCount: 2,
+      syncableAgentCount: 2,
+      localOnlyOwnedSessionCount: 9,
+      localOnlyOwnedAgentCount: 1,
+    });
+    const htmlBoth = renderCard();
+    expect(htmlBoth).toContain(
+      i18nService.t('cloudSyncLegacyRowHintWithLocalOnlyBoth')
+        .replace('{sessions}', '9')
+        .replace('{agents}', '1'),
+    );
+  });
 });
 
 describe('hasCloudSyncAttention', () => {
@@ -452,10 +722,33 @@ describe('hasCloudSyncAttention', () => {
     }), null)).toBe(false);
   });
 
-  test('returns true for actionable sync errors, task failures, unknown session errors, or pending deletions', () => {
+  test('returns false for unconfirmed statistics or transient backoff without failed tasks', () => {
+    expect(hasCloudSyncAttention(connectedState({
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Degraded,
+        statisticsUnavailable: true,
+        pendingSessions: null,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:00.000Z',
+      },
+    }), null)).toBe(false);
+    expect(hasCloudSyncAttention(connectedState({
+      sessionSyncStatus: RemoteSyncStatus.Error,
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Degraded,
+        pendingSessions: 0,
+        lanes: { live: RemoteSyncLaneStatus.Backoff },
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-01T10:00:00.000Z',
+      },
+    }), null)).toBe(false);
+  });
+
+  test('returns true for actionable sync errors, confirmed task failures, or pending deletions', () => {
     expect(hasCloudSyncAttention(connectedState(), 'remoteSettingsUnconfirmed')).toBe(true);
     expect(hasCloudSyncAttention(connectedState({ agentCatalogSyncStatus: RemoteSyncStatus.Error }), null)).toBe(true);
-    expect(hasCloudSyncAttention(connectedState({ sessionSyncStatus: RemoteSyncStatus.Error }), null)).toBe(true);
     expect(hasCloudSyncAttention(connectedState({
       syncHealth: {
         status: RemoteSyncHealthStatus.Degraded,

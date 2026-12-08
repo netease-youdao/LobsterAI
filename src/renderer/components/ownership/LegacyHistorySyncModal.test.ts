@@ -1,4 +1,11 @@
-import { OwnershipBatchScope } from '@shared/ownership/constants';
+import {
+  OwnershipBatchBusyReason,
+  OwnershipBatchIneligibleReason,
+  OwnershipBatchScope,
+  OwnershipBatchStatus,
+  OwnershipErrorCode,
+  OwnershipTargetKind,
+} from '@shared/ownership/constants';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
@@ -24,6 +31,7 @@ vi.mock('../../services/ownershipBatch', () => ({
     Manual: 'manual',
   },
   ownershipBatchService: {
+    getSequence: () => 1,
     subscribePanel: () => () => undefined,
     getPanelSnapshot: () => harness.panel,
     confirmEnableBoth: harness.confirmEnableBoth,
@@ -56,9 +64,9 @@ import { i18nService } from '../../services/i18n';
 import { LegacyBatchModalMode } from '../../services/ownershipBatch';
 import LegacyHistorySyncModal from './LegacyHistorySyncModal';
 
-const renderModal = () => {
+const renderModal = (onOpenTask?: (sessionId: string) => Promise<void> | void) => {
   harness.buttons.length = 0;
-  const html = renderToStaticMarkup(React.createElement(LegacyHistorySyncModal));
+  const html = renderToStaticMarkup(React.createElement(LegacyHistorySyncModal, { onOpenTask }));
   const button = (key: string) => harness.buttons.find(props => props.children === i18nService.t(key));
   return { html, button };
 };
@@ -158,5 +166,153 @@ describe('LegacyHistorySyncModal unified enable-both flow', () => {
     const { html } = renderModal();
     expect(html).toContain(i18nService.t('cloudSyncBatchEnableBothModalTitle'));
     expect(html).toContain(i18nService.t('cloudSyncBatchEnableBothNotice'));
+  });
+
+  test('renders calm summary with collapsed skipped details when eligible, and auto-expands busy items with View task action when blocked', async () => {
+    harness.panel = {
+      mode: LegacyBatchModalMode.Manual,
+      scope: OwnershipBatchScope.AllLegacy,
+      customizing: false,
+      selectedSessionIds: [],
+      selectedAgentIds: [],
+      loading: false,
+      committing: false,
+      preview: {
+        scope: OwnershipBatchScope.AllLegacy,
+        planId: 'plan-2',
+        planVersion: 'v2',
+        accountGeneration: '1',
+        expiresAt: Date.now() + 60_000,
+        account: { partition: 'p-1', label: '185****9128', scopeLabel: '个人空间' },
+        isEnterpriseScope: false,
+        eligible: true,
+        eligibleSessionCount: 2421,
+        eligibleSubtaskCount: 41,
+        eligibleAgentCount: 8,
+        deferredAgentCount: 0,
+        skippedBusyCount: 1,
+        skippedIneligibleCount: 41,
+        skippedIneligibleSessionCount: 35,
+        skippedIneligibleAgentCount: 6,
+        skippedBusyItems: [
+          {
+            kind: OwnershipTargetKind.Task,
+            id: 'busy-1',
+            title: 'Deploy Check',
+            agentId: 'main',
+            agentName: 'main',
+            reason: OwnershipBatchBusyReason.WaitingApproval,
+            updatedAt: 1000,
+          },
+        ],
+        skippedIneligibleItems: [
+          {
+            kind: OwnershipTargetKind.Agent,
+            id: 'agent-x',
+            title: 'Legacy Helper',
+            agentId: 'agent-x',
+            agentName: 'Legacy Helper',
+            reason: OwnershipBatchIneligibleReason.ForeignOwnership,
+            updatedAt: 900,
+          },
+        ],
+      },
+    };
+    const { html } = renderModal();
+    expect(html).toContain('2,421');
+    expect(html).toContain('8');
+    expect(html).toContain(i18nService.t('cloudSyncBatchSummaryBackgroundReassurance'));
+    expect(html).toContain(i18nService.t('cloudSyncBatchViewDetails'));
+    // Collapsed by default so users are not overwhelmed
+    expect(html).not.toContain('Deploy Check');
+
+    // When all items are blocked (eligible === false), skipped details auto-expand with a View task button
+    const onOpenTask = vi.fn(async () => undefined);
+    harness.panel = {
+      ...harness.panel,
+      preview: {
+        ...harness.panel.preview!,
+        eligible: false,
+        eligibleSessionCount: 0,
+        eligibleAgentCount: 0,
+        reason: OwnershipErrorCode.ResourceBusy,
+      },
+    };
+    const blocked = renderModal(onOpenTask);
+    expect(blocked.html).toContain('Deploy Check');
+    expect(blocked.html).toContain(i18nService.t('cloudSyncBatchBusyReasonWaitingApproval'));
+    expect(blocked.html).toContain('Legacy Helper');
+    expect(blocked.html).toContain(i18nService.t('cloudSyncBatchIneligibleReasonForeign'));
+    const viewBtn = blocked.button('cloudSyncBatchViewTask');
+    expect(viewBtn).toBeDefined();
+    await (viewBtn?.onClick as unknown as () => Promise<void>)();
+    expect(onOpenTask).toHaveBeenCalledWith('busy-1');
+    expect(harness.close).toHaveBeenCalledOnce();
+  });
+
+  test('reflects selected custom Agents in customizing summary/button and committed Agents in result summary', () => {
+    harness.panel = {
+      mode: LegacyBatchModalMode.Manual,
+      scope: OwnershipBatchScope.AllLegacy,
+      customizing: true,
+      selectedSessionIds: ['s1'],
+      selectedAgentIds: ['writer'],
+      loading: false,
+      committing: false,
+      preview: {
+        scope: OwnershipBatchScope.AllLegacy,
+        planId: 'plan-custom',
+        planVersion: 'v-custom',
+        accountGeneration: '1',
+        expiresAt: Date.now() + 60_000,
+        account: { partition: 'p-1', label: 'Alice', scopeLabel: 'Personal' },
+        isEnterpriseScope: false,
+        eligible: true,
+        eligibleSessionCount: 2,
+        eligibleSubtaskCount: 0,
+        eligibleAgentCount: 1,
+        deferredAgentCount: 0,
+        skippedBusyCount: 0,
+        skippedIneligibleCount: 0,
+        groups: [],
+      },
+    };
+    const both = renderModal();
+    expect(both.html).toContain(
+      i18nService.t('cloudSyncBatchSummarySelectedSessionsAndAgents')
+        .replace('{sessions}', '1')
+        .replace('{agents}', '1'),
+    );
+
+    harness.panel = { ...harness.panel, selectedSessionIds: [], selectedAgentIds: ['writer'] };
+    const agentsOnly = renderModal();
+    expect(agentsOnly.html).toContain(
+      i18nService.t('cloudSyncBatchSummarySelectedAgentsOnly').replace('{agents}', '1'),
+    );
+    expect(agentsOnly.html).toContain(
+      i18nService.t('cloudSyncBatchActionSyncSelectedAgents').replace('{count}', '1'),
+    );
+
+    harness.panel = {
+      ...harness.panel,
+      customizing: false,
+      result: {
+        status: OwnershipBatchStatus.Completed,
+        batchOperationId: 'batch-1',
+        requestId: 'req-1',
+        accountPartition: 'p-1',
+        committedSessionIds: ['s1', 's2'],
+        committedAgentIds: ['writer'],
+        deferredAgentIds: [],
+        skippedBusySessionIds: [],
+        skippedIneligibleCount: 0,
+      },
+    };
+    const resultView = renderModal();
+    expect(resultView.html).toContain(
+      i18nService.t('cloudSyncBatchResultSummaryWithAgents')
+        .replace('{committed}', '2')
+        .replace('{agents}', '1'),
+    );
   });
 });

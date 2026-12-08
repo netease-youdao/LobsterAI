@@ -18,6 +18,7 @@ interface NativeBinding {
   remoteRunId: string;
   sessionKey: string;
   gatewayBootId: string;
+  transportStarted?: boolean;
 }
 
 /** Reserve desktop work before asynchronous file preparation and preserve the mobile command's reservation. */
@@ -142,12 +143,21 @@ export function prepareCoworkSubmission(store: CoworkStore, sessionId: string,
           throw new Error('Native execution identity changed');
         }
         store.remote.markExecutionDispatch(sessionId, runId);
-        store.remote.put(key, { runId: nativeRequestId, remoteRunId: runId, sessionKey: nativeId,
-          gatewayBootId: DSH_REMOTE_BINDING_VERSION });
+        if (prior?.remoteRunId !== runId) {
+          store.remote.put(key, { runId: nativeRequestId, remoteRunId: runId, sessionKey: nativeId,
+            gatewayBootId: DSH_REMOTE_BINDING_VERSION, ...(!mobile && { transportStarted: false }) });
+        }
         store.remote.markRunDispatched(sessionId);
       });
       if (mobile && !sent) markRemoteExecutionDispatched();
       sent = true;
+      if (!mobile) return () => {
+        const binding = store.remote.get<NativeBinding>(key);
+        if (binding?.remoteRunId !== runId || binding.runId !== nativeRequestId || binding.sessionKey !== nativeId) {
+          throw new Error('Native execution identity changed before transport');
+        }
+        if (binding.transportStarted !== true) store.remote.put(key, { ...binding, transportStarted: true });
+      };
     },
     onAccepted(nativeId, nativeRequestId) {
       const binding = store.remote.get<NativeBinding>(`gatewayRun:${sessionId}`);

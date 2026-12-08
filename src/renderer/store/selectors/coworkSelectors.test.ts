@@ -58,21 +58,32 @@ describe('selectFirstCurrentSessionPendingPermission', () => {
     toolName: 'AskUserQuestion',
     toolInput: { questions: [{ question: 'Which?', options: [{ label: 'A' }, { label: 'B' }] }] },
   });
-  const approval: CoworkPermissionRequest = {
-    sessionId: 'a', requestId: 'approval', toolName: 'Bash', toolInput: { command: 'rm -rf build' },
+  const secretQuestion: CoworkPermissionRequest = {
+    sessionId: 'a',
+    requestId: 'secret-q',
+    toolName: 'AskUserQuestion',
+    toolInput: { questions: [{ question: 'Enter token', isSecret: true, options: [] }] },
   };
+  const approval = (requestId = 'approval', sessionId = 'a'): CoworkPermissionRequest => ({
+    sessionId,
+    requestId,
+    toolName: 'Bash',
+    toolInput: { command: 'rm -rf build' },
+  });
   const stateWith = (pendingPermissions: CoworkPermissionRequest[], currentSessionId: string | null = 'a') => ({
     cowork: { pendingPermissions, currentSessionId },
   } as unknown as RootState);
 
-  test('skips questions the inline dock renders and keeps approvals in the modal', () => {
-    expect(selectFirstCurrentSessionPendingPermission(stateWith([question('q1'), approval]))).toBe(approval);
-    expect(selectFirstCurrentSessionPendingPermission(stateWith([question('q1')]))).toBeNull();
+  test('skips questions and session-scoped approvals rendered by the inline docks', () => {
+    expect(selectFirstCurrentSessionPendingPermission(stateWith([question('q1'), approval()]))).toBeNull();
+    expect(selectFirstCurrentSessionPendingPermission(stateWith([question('q1'), approval(), secretQuestion]))).toBe(secretQuestion);
   });
 
-  test('still surfaces session-agnostic questions as the modal fallback', () => {
-    const agnostic = question('q2', SESSION_AGNOSTIC_PERMISSION_SESSION_ID);
-    expect(selectFirstCurrentSessionPendingPermission(stateWith([question('q1'), agnostic]))).toBe(agnostic);
-    expect(selectFirstCurrentSessionPendingPermission(stateWith([agnostic], null))).toBe(agnostic);
+  test('still surfaces session-agnostic approvals and questions in the global modal fallback', () => {
+    const agnosticQuestion = question('q2', SESSION_AGNOSTIC_PERMISSION_SESSION_ID);
+    const agnosticApproval = approval('a2', SESSION_AGNOSTIC_PERMISSION_SESSION_ID);
+    expect(selectFirstCurrentSessionPendingPermission(stateWith([question('q1'), agnosticQuestion]))).toBe(agnosticQuestion);
+    expect(selectFirstCurrentSessionPendingPermission(stateWith([approval(), agnosticApproval]))).toBe(agnosticApproval);
+    expect(selectFirstCurrentSessionPendingPermission(stateWith([agnosticApproval], null))).toBe(agnosticApproval);
   });
 });

@@ -41,7 +41,17 @@ export class DshDesktopStop {
       store.updateRun(id, RemoteRunStatus.Cancelling);
     });
     return this.resume(id, intent, checkAccess).then(settled => {
-      if (!settled) this.scheduleRecovery(0);
+      if (!settled) {
+        // Recheck the original authority before recording an unconfirmed stop.
+        try {
+          checkAccess?.();
+          this.check(id, intent, store);
+          if (store.run(id)?.status === RemoteRunStatus.Cancelling && store.get<Intent>(prefix + id)?.requestId === requestId) {
+            store.updateRun(id, RemoteRunStatus.Reconciling);
+          }
+        } catch { /* A successor or another owner may already control the session. */ }
+        this.scheduleRecovery(0);
+      }
       return settled;
     });
   }

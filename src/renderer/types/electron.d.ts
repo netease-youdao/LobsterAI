@@ -109,6 +109,7 @@ import type {
   CoworkSessionsChangedPayload,
   CoworkUserMemoryEntry as SharedCoworkUserMemoryEntry,
 } from '../../shared/cowork/constants';
+import type { ContextMaintenanceEvent } from '../../shared/cowork/contextMaintenance';
 import type { CoworkGoal } from '../../shared/cowork/goal';
 import type { CoworkTurnUsage, CoworkTurnUsageAnchor } from '../../shared/cowork/llmTurnUsage';
 import type { MessageSpeechBridge } from '../../shared/cowork/messageSpeech';
@@ -178,6 +179,7 @@ import type {
   HtmlShareSourceType,
   HtmlShareStatus,
 } from '../../shared/htmlShare/constants';
+import type { ImCommandPolicyConfig } from '../../shared/im/commands';
 import type { ImageCreationCatalog, ImageExampleReference } from '../../shared/imageCreation/constants';
 import type {
   InstalledKitRecord,
@@ -319,6 +321,7 @@ interface ShellActionResponse {
 
 // Cowork types for IPC
 interface CoworkSession {
+  legacyContinuationToken?: string;
   historyRecoveryToken?: string;
   id: string;
   title: string;
@@ -1267,6 +1270,7 @@ interface IElectronAPI {
       sessionId: string;
       title: string;
     }) => Promise<{ success: boolean; error?: string }>;
+    continueLegacySession: (id: string, token: string) => Promise<{ success: boolean; error?: string }>;
     createFromHistory: (id: string, token: string) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
     forkSession: (options: {
       sessionId: string;
@@ -1314,6 +1318,7 @@ interface IElectronAPI {
     }>;
     compactContext: (
       sessionId: string,
+      startedAt?: number,
     ) => Promise<{
       success: boolean;
       compacted?: boolean;
@@ -1558,7 +1563,7 @@ interface IElectronAPI {
       callback: (data: { sessionId: string; result: CoworkBtwEntry }) => void,
     ) => () => void;
     onStreamContextMaintenance?: (
-      callback: (data: { sessionId: string; active: boolean }) => void,
+      callback: (data: ContextMaintenanceEvent) => void,
     ) => () => void;
     onStreamPermission: (
       callback: (data: { sessionId: string; request: CoworkPermissionRequest }) => void,
@@ -3320,6 +3325,8 @@ interface WeixinOpenClawConfig {
 interface IMSettings {
   /** Per-platform agent binding. Key = platform name, value = agent ID. Absent or 'main' = default. */
   platformAgentBindings?: Record<string, string>;
+  /** Slash command authorization policy for IM chats (defaults to allowing all admitted senders). */
+  commandPolicy?: ImCommandPolicyConfig;
 }
 
 interface IMGatewayStatus {

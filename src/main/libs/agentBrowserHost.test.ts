@@ -34,6 +34,8 @@ const electronMocks = vi.hoisted(() => {
         canGoBack: vi.fn(() => false),
         canGoForward: vi.fn(() => false),
         getActiveIndex: vi.fn(() => 1),
+        getAllEntries: vi.fn<() => Electron.NavigationEntry[]>(() => []),
+        restore: vi.fn<(_options: Electron.RestoreOptions) => Promise<void>>().mockResolvedValue(undefined),
         getEntryAtIndex: vi.fn<(index: number) => { url: string } | null>(),
         goToOffset: vi.fn<(offset: number) => void>(),
         goBack: vi.fn(),
@@ -1260,5 +1262,105 @@ describe('AgentBrowserHost background page limit', () => {
 
     expect(host.getState().tabs).toHaveLength(AGENT_BROWSER_MAX_PAGES + 1);
     expect(electronMocks.webContentsInstances.every(webContents => !webContents.close.mock.calls.length)).toBe(true);
+  });
+});
+
+describe('AgentBrowserHost idle tab hibernation', () => {
+  test('hibernates detached idle tabs (including retained tabs) and transparently wakes on re-attach or tool call', async () => {
+    vi.useFakeTimers();
+    try {
+      const mainWindow = {
+        isVisible: () => true,
+        isDestroyed: () => false,
+        getContentBounds: () => ({ x: 0, y: 0, width: 1000, height: 700 }),
+        contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+      };
+      const emitState = vi.fn();
+      const host = createHost({ getMainWindow: () => mainWindow as unknown as Electron.BrowserWindow, emitState });
+      await host.handleToolRequest({
+        tool: BrowserMcpTool.NewPage,
+        args: { url: 'https://example.com/account' },
+      });
+      // Mark retained by attaching then hiding the browser panel.
+      host.setView({ visible: true });
+      host.setView({ visible: false, sessionId: 'other-session' });
+      const initialWebContents = electronMocks.webContentsInstances[0];
+      initialWebContents.navigationHistory.getAllEntries.mockReturnValue([
+        { url: 'https://example.com/previous', title: 'Previous', pageState: 'private form contents' },
+        { url: 'https://example.com/account', title: 'Account' },
+      ]);
+      expect(initialWebContents.close).not.toHaveBeenCalled();
+
+      // Advance past the idle hibernation TTL + sweep interval.
+      vi.advanceTimersByTime(AGENT_BROWSER_RECLAIM_MIN_IDLE_MS + 6 * 60_000);
+
+      // WebContentsView closed to release Chromium renderer memory, while tab metadata remains visible.
+      expect(initialWebContents.close).toHaveBeenCalledOnce();
+      const hibernatedState = host.getState();
+      expect(hibernatedState.tabs).toHaveLength(1);
+      expect(emitState.mock.lastCall?.[0]).not.toHaveProperty('sessionId');
+      expect(hibernatedState.tabs[0]).toMatchObject({
+        pageId: 1,
+        url: 'https://example.com/account',
+        canGoBack: true,
+      });
+      // Simulate Chromium firing 'destroyed' for the closed hibernated WebContents: tab must stay intact.
+      initialWebContents.emit('destroyed');
+      expect(host.getState().tabs).toHaveLength(1);
+
+      // Re-attaching the browser panel wakes a new WebContentsView and restores its URL.
+      host.setView({ visible: true });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(electronMocks.webContentsInstances).toHaveLength(2);
+      expect(electronMocks.webContentsInstances[1].navigationHistory.restore).toHaveBeenCalledWith({
+        entries: [
+          { url: 'https://example.com/previous', title: 'Previous' },
+          { url: 'https://example.com/account', title: 'Account' },
+        ],
+        index: 1,
+      });
+
+      await host.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('does not hibernate currently attached visible tab and closes hibernated tab without waking it', async () => {
+    vi.useFakeTimers();
+    try {
+      const mainWindow = {
+        isVisible: () => true,
+        isDestroyed: () => false,
+        getContentBounds: () => ({ x: 0, y: 0, width: 1000, height: 700 }),
+        contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+      };
+      const host = createHost({ getMainWindow: () => mainWindow as unknown as Electron.BrowserWindow });
+      await host.handleToolRequest({
+        tool: BrowserMcpTool.NewPage,
+        args: { url: 'https://example.com/tab-1' },
+      });
+      await host.handleToolRequest({
+        tool: BrowserMcpTool.NewPage,
+        args: { url: 'https://example.com/tab-2' },
+      });
+      host.setView({ visible: true });
+
+      vi.advanceTimersByTime(AGENT_BROWSER_RECLAIM_MIN_IDLE_MS + 6 * 60_000);
+
+      // Tab 1 (detached background tab) hibernates; tab 2 (attached visible tab) stays awake.
+      expect(electronMocks.webContentsInstances[0].close).toHaveBeenCalledOnce();
+      expect(electronMocks.webContentsInstances[1].close).not.toHaveBeenCalled();
+
+      const countBeforeClose = electronMocks.webContentsInstances.length;
+      host.closePage(1);
+      expect(electronMocks.webContentsInstances).toHaveLength(countBeforeClose);
+      expect(host.getState().tabs.map(tab => tab.pageId)).toEqual([2]);
+
+      await host.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

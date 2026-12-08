@@ -14,6 +14,7 @@
 
 import { messageEditTranslations } from '../shared/cowork/messageEdit';
 import { desktopCompanionTranslations } from '../shared/desktopCompanion/copy';
+import { imCommandTranslations } from '../shared/im/commandCopy';
 import { imageEditingTranslations } from '../shared/imageEditing/copy';
 import { mediaTranslations } from '../shared/media/copy';
 import { neteaseMailTranslations } from '../shared/neteaseMail/copy';
@@ -125,11 +126,14 @@ const translations: Record<LanguageType, Record<string, string>> = {
     modelPresetSessionBusy: '请等待当前回复结束后再切换模型。',
     modelPresetModelMismatch: '实际模型与所选模型不一致，请重新选择。',
     modelPresetAccountChanged: '账号已切换，请重新选择模型。',
+    coworkLegacyContinuationUnavailable: '暂时无法确认旧任务已停止。请稍后重试，或新建任务继续。',
+    coworkLegacyContinuationNote: '已保留历史并继续。上一轮的执行结果未确认，原请求未重新发送。',
     coworkHistoryRecoveryTitle: '从历史继续的任务',
     coworkHistoryRecoveryChanged: '原任务状态已更新，请重新打开任务后重试。',
     coworkSessionAdmissionFailed: '会话未能启动，请检查模型或运行环境后重试。',
 
     ...desktopCompanionTranslations.zh,
+    ...imCommandTranslations.zh,
     ...mediaTranslations.zh,
     ...neteaseMailTranslations.zh,
     ...modelContextWindowTranslations.zh,
@@ -734,11 +738,14 @@ const translations: Record<LanguageType, Record<string, string>> = {
     modelPresetSessionBusy: 'Wait for the current reply to finish before switching models.',
     modelPresetModelMismatch: 'The resolved model differs from your selection. Please select again.',
     modelPresetAccountChanged: 'The account changed. Please select a model again.',
+    coworkLegacyContinuationUnavailable: 'The previous task could still be active. Try again later or start a new task.',
+    coworkLegacyContinuationNote: 'Continued with history preserved. The previous outcome is unknown. Its request was not resent.',
     coworkHistoryRecoveryTitle: 'Task continued from history',
     coworkHistoryRecoveryChanged: 'The original task changed. Reopen it and try again.',
     coworkSessionAdmissionFailed: 'The session could not start. Check the model or runtime and try again.',
 
     ...desktopCompanionTranslations.en,
+    ...imCommandTranslations.en,
     ...mediaTranslations.en,
     ...neteaseMailTranslations.en,
     ...modelContextWindowTranslations.en,

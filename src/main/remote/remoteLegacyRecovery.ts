@@ -95,8 +95,8 @@ export class RemoteLegacyRecovery {
         const failureRecord = this.deps.store.get<PartFailureRecord>(`syncFailure:${id}`);
         const failure = recoveryFailure(failureRecord);
         const ledger = this.deps.tasks.recoveryLedger(initial);
-        if (!admitted) { this.deps.tasks.saveRecovery(context, initial, null, Math.max(initial.server_retry_at, this.now + 60000)); continue; }
         if (!failure || !ledger) { this.persist(context, row, captured, initial, null, NEVER); continue; }
+        if (!admitted) { this.deps.tasks.saveRecovery(context, initial, null, Math.max(initial.server_retry_at, this.now + 60000)); continue; }
         if (!initial.auto_probe_version) { this.deps.tasks.scheduleRecovery(context, id); continue; }
         const capabilityKey = recoveryCapabilityKey(failure, this.deps.capabilities(), saved ?? { syncProtocolVersion: row.sync_protocol_version });
         const deadlines = [saved?.expiresAt, saved?.absoluteExpiresAt].map(value => typeof value === 'string' ? Date.parse(value) : NaN).filter(Number.isFinite);

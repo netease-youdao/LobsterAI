@@ -46,7 +46,12 @@ import {
   resolveActiveEnterpriseQuotaSignal,
 } from '../../features/enterpriseAccount/quotaPromptState';
 import { selectEnterpriseAccountContext } from '../../features/enterpriseAccount/selectors';
-import { collectSessionArtifacts, loadDetectedFileArtifact } from '../../services/artifactDetection';
+import {
+  collectSessionArtifacts,
+  DEFAULT_ARTIFACT_LOAD_CONCURRENCY,
+  loadDetectedFileArtifact,
+  loadDetectedFileArtifactsBatch,
+} from '../../services/artifactDetection';
 import { findLocalServiceArtifactForUrl } from '../../services/artifactLinkOpen';
 import {
   dedupeArtifactsForDisplay,
@@ -106,10 +111,12 @@ import {
   selectIsPanelOpen,
   selectPanelWidth,
   togglePanel,
+  touchArtifactSession,
   updateLocalServiceProjectMetadata,
 } from '../../store/slices/artifactSlice';
 import {
   addDraftSelectedTextSnippet,
+  getManualCompactionStartedAt,
   PlanConfirmationState,
   setDraftCollaborationMode,
   setPlanConfirmationAwaiting,
@@ -270,8 +277,12 @@ import {
   getIMSessionPlatformLabel,
   getIMSessionPlatformLogo,
 } from './imSessionDisplay';
+import ApprovalDock from './interactions/ApprovalDock';
+import {
+  getSessionApprovalDockRequests,
+  isInlineDockedPermission,
+} from './interactions/approvalDockModel';
 import QuestionDock from './interactions/QuestionDock';
-import { isQuestionDockRequest } from './interactions/questionDockModel';
 import LazyRenderTurn from './LazyRenderTurn';
 import { buildMediaTaskPresentations } from './mediaTaskPresentation';
 import {
@@ -291,6 +302,7 @@ import {
   hasPendingConversationSearch,
   takePendingConversationSearch,
 } from './pendingConversationSearch';
+import { buildPermissionModalPresentation } from './permissionModalPresentation';
 import { parseProposedPlanBlock } from './proposedPlanParser';
 import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
 import { buildSelectedSkillRoutingPrompt } from './selectedSkillRoutingPrompt';
@@ -1442,9 +1454,13 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const isContextCompacting = useSelector((state: RootState) =>
     currentSession?.id ? state.cowork.compactingSessionIds.includes(currentSession.id) : false
   );
-  const isContextMaintenance = useSelector((state: RootState) =>
+  const isAutomaticMaintenance = useSelector((state: RootState) =>
     currentSession?.id ? state.cowork.contextMaintenanceSessionIds.includes(currentSession.id) : false
   );
+  const manualCompactionStartedAt = useSelector((state: RootState) =>
+    currentSession ? getManualCompactionStartedAt(state.cowork, currentSession.id) : undefined
+  );
+  const isContextMaintenance = isAutomaticMaintenance || manualCompactionStartedAt !== undefined;
   const isContextBusy = isContextCompacting || isContextMaintenance;
   const isSessionBusy = isStreaming || isContextMaintenance;
   const compactActionState = resolveContextCompactActionState({
@@ -1488,6 +1504,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   // AskUserQuestion is the agent asking for input, not a risky action awaiting
   // approval — style it neutrally instead of as an amber warning.
   const isMinimizedQuestionPermission = classifyWaitingNotificationKind(minimizedPermission?.toolName) === WaitingNotificationKind.Question;
+  const minimizedPermissionTitle = useMemo(() => {
+    if (!minimizedPermission || isMinimizedQuestionPermission) return '';
+    return buildPermissionModalPresentation(
+      minimizedPermission.toolName,
+      (minimizedPermission.toolInput ?? {}) as Record<string, unknown>,
+      (key) => i18nService.t(key),
+    ).title;
+  }, [isMinimizedQuestionPermission, minimizedPermission]);
   const handleDenyMinimizedPermission = useCallback(() => {
     onRespondToPermission?.({
       behavior: 'deny',
@@ -2670,6 +2694,25 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       window.removeEventListener('resize', updatePromptInputAreaHeight);
     };
   }, [currentSession?.id, updatePromptInputAreaHeight]);
+
+  // When an expanded artifact has collapsed the prompt area, surface it once a
+  // new session approval arrives so the user cannot miss a pending request.
+  const activeDockedApprovalId = useMemo(() => {
+    if (!currentSession?.id) return null;
+    return getSessionApprovalDockRequests(pendingPermissions, currentSession.id)[0]?.requestId ?? null;
+  }, [currentSession?.id, pendingPermissions]);
+  const lastRevealedApprovalIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!activeDockedApprovalId) {
+      lastRevealedApprovalIdRef.current = null;
+      return;
+    }
+    if (lastRevealedApprovalIdRef.current === activeDockedApprovalId) return;
+    lastRevealedApprovalIdRef.current = activeDockedApprovalId;
+    if (isArtifactPanelExpanded && isExpandedPromptInputHidden) {
+      setIsExpandedPromptInputHidden(false);
+    }
+  }, [activeDockedApprovalId, isArtifactPanelExpanded, isExpandedPromptInputHidden]);
 
   useEffect(() => {
     if (isPanelOpen) return;
@@ -4574,9 +4617,15 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   ]);
 
   useEffect(() => {
+    if (!sessionId) return;
+    dispatch(touchArtifactSession(sessionId));
+  }, [sessionId, dispatch]);
+
+  useEffect(() => {
     if (!sessionId || !currentSession?.messages?.length) return;
     if (isStreaming) return;
 
+    const controller = new AbortController();
     try {
       const cwd = currentSession.cwd;
       const detected = collectSessionArtifacts(currentSession.messages, sessionId, cwd);
@@ -4590,26 +4639,31 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       const toLoad = detected.filter(a => a.filePath && !loadedFileIdsRef.current.has(a.id));
       if (toLoad.length === 0) return;
 
-      // Load in parallel and add everything in one pass: one re-render instead of one per
-      // file, and an image gallery that appears complete and at its final size instead of
-      // growing tile by tile (which shifts the conversation while a task is being opened).
+      // Load with bounded concurrency and cancel cleanly on session switch so
+      // rapid historical browsing never floods main-process file I/O or commits
+      // stale session artifacts into Redux.
       const loadFiles = async () => {
-        const loadedArtifacts = await Promise.all(toLoad.map(async (artifact) => {
-          const loaded = await loadDetectedFileArtifact(artifact, cwd);
-          // Mark as loaded either way to avoid retrying missing files.
-          loadedFileIdsRef.current.add(artifact.id);
-          return loaded;
-        }));
-        const artifactsToAdd = loadedArtifacts.filter((artifact): artifact is Artifact => artifact !== null);
+        const artifactsToAdd = await loadDetectedFileArtifactsBatch(toLoad, cwd, {
+          concurrency: DEFAULT_ARTIFACT_LOAD_CONCURRENCY,
+          signal: controller.signal,
+          onItemSettled: (artifact) => {
+            loadedFileIdsRef.current.add(artifact.id);
+          },
+        });
+        if (controller.signal.aborted || artifactsToAdd.length === 0) return;
         await preloadInlineImages(artifactsToAdd);
+        if (controller.signal.aborted) return;
         for (const artifact of artifactsToAdd) {
           dispatch(addArtifact({ sessionId, artifact }));
         }
       };
-      loadFiles();
+      void loadFiles();
     } catch (err) {
       console.error('[ArtifactDetection] failed:', err);
     }
+    return () => {
+      controller.abort();
+    };
   // eslint-disable-next-line react-hooks/exhaustive-deps -- uses messagesLength as stable proxy for currentSession.messages
   }, [sessionId, messagesLength, isStreaming, dispatch]);
 
@@ -4756,10 +4810,13 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
       if (toLoad.length === 0) return;
 
+      const controller = new AbortController();
       const loadFiles = async () => {
         for (const artifact of toLoad) {
+          if (controller.signal.aborted) return;
           if (loadedFileIdsRef.current.has(artifact.id)) continue;
           const loaded = await loadDetectedFileArtifact(artifact, cwd);
+          if (controller.signal.aborted) return;
           // Mark as loaded either way to avoid retrying missing files.
           loadedFileIdsRef.current.add(artifact.id);
           if (loaded) {
@@ -4767,7 +4824,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           }
         }
       };
-      loadFiles();
+      void loadFiles();
+      return () => {
+        controller.abort();
+      };
     } catch (err) {
       console.error('[ArtifactDetection:midTurn] failed:', err);
     }
@@ -6978,10 +7038,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     !isViewportAtSessionBottom
     || (!shouldAutoScroll && !isConversationSearchOpen)
   );
-  // The question dock already separates the conversation from the prompt, so a
-  // short trailing spacer keeps the newest lines in the smaller viewport.
-  const hasDockedQuestion = pendingPermissions.some((permission) => (
-    permission.sessionId === currentSession.id && isQuestionDockRequest(permission)
+  // Inline interaction docks already separate the conversation from the prompt,
+  // so a short trailing spacer keeps the newest lines in the smaller viewport.
+  const hasDockedInteraction = pendingPermissions.some((permission) => (
+    permission.sessionId === currentSession.id && isInlineDockedPermission(permission)
   ));
   const expandedConversationPreview = getExpandedConversationPreview(currentSession.messages);
   const planConfirmationMessageId = (
@@ -7026,9 +7086,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             resolveLocalFilePath={resolveLocalFilePath}
             localServiceDirectory={currentSession?.cwd}
             showActivityIndicator={!recovery}
-            activityStatusOverride={
-              activityStatusOverride
-            }
+            activityStatusOverride={activityStatusOverride}
+            activityStartedAt={manualCompactionStartedAt}
             showCopyButtons={!isStreaming}
             completedGoal={
               currentSession.goal?.status === CoworkGoalStatus.Complete
@@ -7164,9 +7223,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                   );
                 }}
                 showActivityIndicator={showActivityIndicator}
-                activityStatusOverride={
-                  activityStatusOverride
-                }
+                activityStatusOverride={activityStatusOverride}
+                activityStartedAt={manualCompactionStartedAt}
                 awaitingRunStart={isAwaitingRunStart}
                 showCopyButtons={!isStreaming || !isLastTurn}
                 compactMeta={isArtifactPanelVisible && !isExportingImage}
@@ -7770,8 +7828,16 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         className="relative flex-1 flex flex-col h-full min-w-0"
         style={{ minWidth: isArtifactPanelExpanded ? 0 : COWORK_DETAIL_MIN_WIDTH }}
       >
-      {!remoteManaged && !currentSession.historyRecoveryToken && <WecomRecoveryNotice key={currentSession.id}
+      {!remoteManaged && !currentSession.historyRecoveryToken && !currentSession.legacyContinuationToken && <WecomRecoveryNotice key={currentSession.id}
         sessionId={currentSession.id} taskBusy={isSessionBusy} onContinue={handlePromptSubmit} />}
+      {currentSession.legacyContinuationToken && (
+        <div className="flex flex-wrap items-center gap-3 px-4 py-2 text-sm text-secondary">
+          <span>{i18nService.t('coworkLegacyContinuationNotice')}</span>
+          <button type="button" className="text-primary underline" onClick={() => {
+            if (currentSession.legacyContinuationToken) void coworkService.continueLegacySession(currentSession.id, currentSession.legacyContinuationToken);
+          }}>{i18nService.t('coworkLegacyContinuationButton')}</button>
+        </div>
+      )}
       {currentSession.historyRecoveryToken && (
         <div className="flex flex-wrap items-center gap-3 px-4 py-2 text-sm text-secondary">
           <span>{i18nService.t('coworkHistoryRecoveryNotice')}</span>
@@ -7838,7 +7904,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 </div>
               </div>
             )}
-            <div className={hasDockedQuestion ? 'h-4' : 'h-20'} />
+            <div className={hasDockedInteraction ? 'h-4' : 'h-20'} />
           </div>
         </div>
 
@@ -7909,6 +7975,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           </button>
         )}
         <div className={COWORK_DETAIL_CONTENT_CLASS}>
+          <ApprovalDock sessionId={currentSession.id} permissions={pendingPermissions} />
           <QuestionDock sessionId={currentSession.id} permissions={pendingPermissions} />
         </div>
         {minimizedPermission && (
@@ -7947,7 +8014,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 </span>
                 {!isMinimizedQuestionPermission && (
                   <span className="shrink-0 text-amber-700/80 dark:text-amber-200/75">
-                    {minimizedPermission.toolName}
+                    {minimizedPermissionTitle || minimizedPermission.toolName}
                   </span>
                 )}
                 <span

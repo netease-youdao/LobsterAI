@@ -44,6 +44,7 @@ export const name = 'lobster-tool-disclosure';
 export const inject = ['tools', 'agents'];
 
 const ENABLE_TOOLS_NAME = 'lobster_enable_tools';
+const TODO_WRITE = 'todo_write';
 const ASK_USER_QUESTION = 'ask_user_question';
 const GOAL_TOOL_NAME_SET = new Set(GOAL_TOOL_NAMES);
 
@@ -153,6 +154,7 @@ export function apply(ctx) {
     for (const name of restrictableNames) {
       if (remoteToolDenied(bound, name, undefined, state.remoteBrowserInApp) && !denyList.includes(name)) denyList.push(name);
     }
+    if (bound?.skipTodoUpdates && restrictableNames.has(TODO_WRITE)) denyList.push(TODO_WRITE);
     if (bound?.userQuestionsDisabled && restrictableNames.has(ASK_USER_QUESTION)) {
       denyList.push(ASK_USER_QUESTION);
     }
@@ -328,6 +330,9 @@ export function apply(ctx) {
     const sideChatBlock = evaluateSideChatToolGuard(toolName, bound?.sideChat === true);
     if (sideChatBlock) {
       return sideChatBlock;
+    }
+    if (toolName === TODO_WRITE && bound?.skipTodoUpdates) {
+      return { reason: 'Todo updates were explicitly skipped for this turn.' };
     }
     if (toolName === ASK_USER_QUESTION && bound?.userQuestionsDisabled) {
       return { reason: 'This session cannot receive interactive questions.' };

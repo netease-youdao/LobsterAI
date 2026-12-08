@@ -14,6 +14,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import {
   LlmError,
+  offloadedImageText,
   resolveImageAttachmentAccess,
   resolveRetryPolicy,
 } from '@deepseek-ai/dsh-llm';
@@ -23,6 +24,7 @@ import {
   applyLobsterRequestHeaders,
   canonicalizeProviderId,
   CONTEXT_WINDOW_EXCEEDED_CODE,
+  createFallbackImageRequestPricing,
   dispatchProviderStream,
   evaluatePreflightContextBudget,
   hasVerifiedModelThinkingLevels,
@@ -527,6 +529,28 @@ export function apply(ctx) {
       sessionId: options?.sessionId,
     };
     return runIterableInRequestContext(requestContextStorage, reqCtx, () => rawAdapterStream(options));
+  };
+
+  // Provide fallback image token pricing so `dsh-spill-policy` can prune and
+  // spill oversized screenshots for custom/third-party models instead of
+  // failing with "the current model has no image token calculator".
+  const rawImageRequestPricing = typeof adapter.imageRequestPricing === 'function'
+    ? adapter.imageRequestPricing.bind(adapter)
+    : null;
+  const fallbackImagePricing = createFallbackImageRequestPricing({
+    formatOffloadedText: (ref) => {
+      if (!ref) return '[Offloaded image]';
+      const attachments = ctx.get('attachments');
+      const fsService = ctx.get('fs');
+      const access = attachments && fsService
+        ? resolveImageAttachmentAccess(attachments, (hostPath) => fsService.processPathFromHostPath(hostPath), ref)
+        : undefined;
+      return offloadedImageText(ref, access);
+    },
+  });
+  adapter.imageRequestPricing = (provider, model) => {
+    const existing = rawImageRequestPricing?.(provider, model);
+    return existing ?? fallbackImagePricing;
   };
 
   const isModelThinkingVerified = (provider, model) => {

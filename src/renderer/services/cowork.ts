@@ -596,9 +596,10 @@ class CoworkService {
       this.streamListenerCleanups.push(btwResultCleanup);
     }
 
-    const contextMaintenanceCleanup = cowork.onStreamContextMaintenance?.(({ sessionId, active }) => {
+    const contextMaintenanceCleanup = cowork.onStreamContextMaintenance?.(event => {
+      const { sessionId, active } = event;
       console.log(`[CoworkService] received context maintenance ${active ? 'start' : 'end'} for session ${sessionId}.`);
-      store.dispatch(setContextMaintenance({ sessionId, active }));
+      store.dispatch(setContextMaintenance(event));
     });
     if (contextMaintenanceCleanup) {
       this.streamListenerCleanups.push(contextMaintenanceCleanup);
@@ -909,15 +910,17 @@ class CoworkService {
     }
 
     console.log(`[CoworkService] manual context compaction started for session ${sessionId}.`);
+    const startedAt = Date.now();
     store.dispatch(setContextCompacting({ sessionId, compacting: true }));
     this.clearContextCompactionWatchdog(sessionId);
-    this.contextCompactionWatchdogs.set(sessionId, setTimeout(() => {
+    const watchdog = setTimeout(() => {
       console.warn(`[CoworkService] manual context compaction watchdog cleared stale state for session ${sessionId}.`);
       store.dispatch(setContextCompacting({ sessionId, compacting: false }));
       this.contextCompactionWatchdogs.delete(sessionId);
-    }, MANUAL_CONTEXT_COMPACTION_WATCHDOG_MS));
+    }, MANUAL_CONTEXT_COMPACTION_WATCHDOG_MS);
+    this.contextCompactionWatchdogs.set(sessionId, watchdog);
     try {
-      const result = await accountBoundRequest(async () => cowork.compactContext(sessionId));
+      const result = await accountBoundRequest(async () => cowork.compactContext(sessionId, startedAt));
       if (result.success) {
         console.log(`[CoworkService] manual context compaction completed for session ${sessionId}, compacted=${result.compacted === true}.`);
         if (result.usage) {
@@ -962,8 +965,11 @@ class CoworkService {
       }));
       return false;
     } finally {
-      this.clearContextCompactionWatchdog(sessionId);
-      store.dispatch(setContextCompacting({ sessionId, compacting: false }));
+      // A retry after the timeout owns its own guard and click time.
+      if (this.contextCompactionWatchdogs.get(sessionId) === watchdog) {
+        this.clearContextCompactionWatchdog(sessionId);
+        store.dispatch(setContextCompacting({ sessionId, compacting: false }));
+      }
     }
   }
 
@@ -2057,6 +2063,18 @@ class CoworkService {
       }));
     }
     return result;
+  }
+
+  async continueLegacySession(id: string, token: string): Promise<void> {
+    try {
+      const result = await accountBoundRequest(() => window.electron.cowork.continueLegacySession(id, token));
+      if (!result.success) throw new Error(result.error || i18nService.t('coworkForkFailed'));
+      if (store.getState().cowork.currentSession?.id === id) {
+        await this.loadSession(id, { historyReplaced: true, isCurrent: () => store.getState().cowork.currentSession?.id === id });
+      }
+    } catch (error) {
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail: error instanceof Error ? error.message : i18nService.t('coworkForkFailed') }));
+    }
   }
 
   async createFromHistory(id: string, token: string): Promise<void> {

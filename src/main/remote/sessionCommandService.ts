@@ -285,7 +285,7 @@ export class SessionCommandService {
           });
         }
       }
-      const confirmedCompletion = confirmingCompletion && snapshot.status === RemoteRunStatus.Succeeded;
+      const confirmedCompletion = confirmingCompletion && terminal.has(snapshot.status);
       if (run && gatewayRunId && snapshot.runId === gatewayRunId
         && (run.status === RemoteRunStatus.Reconciling || confirmedCompletion)) {
         if (snapshot.status === 'running') {

@@ -95,9 +95,15 @@ export class SlidesPackage {
 
   private constructor(readonly codec: XmlCodec) {}
 
-  static open(bytes: Uint8Array, codec: XmlCodec): SlidesPackage {
+  static open(bytes: Uint8Array, codec: XmlCodec, maxExpandedBytes = Infinity): SlidesPackage {
     const pkg = new SlidesPackage(codec);
-    for (const [name, content] of Object.entries(unzipSync(bytes))) {
+    let expanded = 0;
+    const files = unzipSync(bytes, { filter: entry => {
+      expanded += entry.originalSize;
+      if (expanded > maxExpandedBytes) throw new Error('Package exceeds expanded size limit.');
+      return true;
+    } });
+    for (const [name, content] of Object.entries(files)) {
       if (name.endsWith('/')) continue;
       pkg.files.set(name, content);
       pkg.order.push(name);

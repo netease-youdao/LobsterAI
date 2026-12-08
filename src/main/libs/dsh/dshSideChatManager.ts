@@ -50,6 +50,7 @@ import type { DshHostManager, DshHostSessionContext } from './dshHostManager';
 import { DshStreamUpdateThrottler } from './dshStreamUpdateThrottler';
 import { record } from './dshSubagentHistory';
 import type { DshPromptPart, DshTypertClient, DshWaterfallEvent, DshWaterfallOutcome } from './dshTypertClient';
+import { LocalDshExcludedReason } from './localDshSessionBindingStore';
 
 const DEFAULT_SIDE_CHAT_TITLE_PREFIX = 'Side chat';
 const FALLBACK_PARENT_CONTEXT_MAX_MESSAGES = 12;
@@ -101,6 +102,10 @@ export interface DshSideChatManagerDeps {
   ensureHostReadyClient?: () => Promise<DshTypertClient>;
   attachmentStageService?: CoworkAttachmentStageService;
   onTurnFinished?: (event: DshSideChatTurnFinishedEvent) => void;
+  beginPendingDshBinding?: (sourceDshSessionId: string) => () => void;
+  recordLocalBinding?: (coworkSessionId: string, dshSessionId: string) => void;
+  excludeDshSession?: (dshSessionId: string, reason: LocalDshExcludedReason) => void;
+  markExcludedFileCleanupCompleted?: (dshSessionId: string) => void;
 }
 
 interface ActiveSideChatTurn {
@@ -315,6 +320,10 @@ export class DshSideChatManager extends EventEmitter {
   private readonly ensureHostReadyClient?: DshSideChatManagerDeps['ensureHostReadyClient'];
   private readonly attachmentStageService?: CoworkAttachmentStageService;
   private readonly onTurnFinished?: DshSideChatManagerDeps['onTurnFinished'];
+  private readonly beginPendingDshBinding?: DshSideChatManagerDeps['beginPendingDshBinding'];
+  private readonly recordLocalBinding?: DshSideChatManagerDeps['recordLocalBinding'];
+  private readonly excludeDshSession?: DshSideChatManagerDeps['excludeDshSession'];
+  private readonly markExcludedFileCleanupCompleted?: DshSideChatManagerDeps['markExcludedFileCleanupCompleted'];
 
   private readonly activeTurns = new Map<string, ActiveSideChatTurn>();
   private readonly dshToSideChat = new Map<string, { parentSessionId: string; sideChatId: string }>();
@@ -339,6 +348,10 @@ export class DshSideChatManager extends EventEmitter {
     this.ensureHostReadyClient = deps.ensureHostReadyClient;
     this.attachmentStageService = deps.attachmentStageService;
     this.onTurnFinished = deps.onTurnFinished;
+    this.beginPendingDshBinding = deps.beginPendingDshBinding;
+    this.recordLocalBinding = deps.recordLocalBinding;
+    this.excludeDshSession = deps.excludeDshSession;
+    this.markExcludedFileCleanupCompleted = deps.markExcludedFileCleanupCompleted;
     this.streamUpdateThrottler = new DshStreamUpdateThrottler({
       onPersist: ({ sessionId, messageId, content, metadata }) => {
         this.sideChatStore.updateMessageContent(sessionId, messageId, content, metadata);
@@ -641,7 +654,7 @@ export class DshSideChatManager extends EventEmitter {
 
     if (deleted.dshSessionId) {
       this.dshToSideChat.delete(deleted.dshSessionId);
-      await this.hostManager.deleteSessionFiles(deleted.dshSessionId).catch((): void => undefined);
+      await this.retireSideChatDshSession(deleted.dshSessionId);
     }
     this.emit('metaChanged', {
       parentSessionId: deleted.parentSessionId,
@@ -664,7 +677,7 @@ export class DshSideChatManager extends EventEmitter {
     for (const item of deleted) {
       if (item.dshSessionId) {
         this.dshToSideChat.delete(item.dshSessionId);
-        void this.hostManager.deleteSessionFiles(item.dshSessionId).catch((): void => undefined);
+        void this.retireSideChatDshSession(item.dshSessionId);
       }
       this.emit('metaChanged', {
         parentSessionId,
@@ -714,12 +727,15 @@ export class DshSideChatManager extends EventEmitter {
     }
 
     if (sideChat.dshSessionId) {
+      const finishBinding = this.beginPendingDshBinding?.(sideChat.dshSessionId);
+      let promotedDshId: string | null = null;
+      let bound = false;
       try {
         const client = await this.getReadyClient();
         checkAccess?.();
         const forked = await client.forkSession({ sessionId: sideChat.dshSessionId });
+        promotedDshId = forked.sessionId;
         checkAccess?.();
-        const promotedDshId = forked.sessionId;
         await this.hostManager.bindSessionContext({
           sessionId: promotedDshId,
           sideChat: false,
@@ -730,12 +746,19 @@ export class DshSideChatManager extends EventEmitter {
         checkAccess?.();
         const storedId = formatStoredDshId(promotedDshId);
         this.coworkStore.updateSession(promoted.id, { claudeSessionId: storedId }, { touchUpdatedAt: false });
+        this.recordLocalBinding?.(promoted.id, promotedDshId);
         promoted.claudeSessionId = storedId;
+        bound = true;
       } catch (error) {
         console.warn(
           `[DshSideChat] Failed to fork native DSH session when promoting ${sideChatId}; promoted session will resume from local history:`,
           error,
         );
+      } finally {
+        if (promotedDshId && !bound) {
+          void this.retireSideChatDshSession(promotedDshId);
+        }
+        finishBinding?.();
       }
     }
 
@@ -1122,6 +1145,18 @@ export class DshSideChatManager extends EventEmitter {
     return this.forkOrCreateSideChatDshSession(client, sideChat, parent);
   }
 
+  private async retireSideChatDshSession(dshSessionId: string): Promise<void> {
+    this.excludeDshSession?.(dshSessionId, LocalDshExcludedReason.SideChat);
+    try {
+      const result = await this.hostManager.deleteSessionFiles(dshSessionId);
+      if (!result || result.skipped !== true) {
+        this.markExcludedFileCleanupCompleted?.(dshSessionId);
+      }
+    } catch {
+      // Excluded record stays pending file cleanup and retries on next connect.
+    }
+  }
+
   private async forkOrCreateSideChatDshSession(
     client: DshTypertClient,
     sideChat: CoworkSideChat,
@@ -1134,53 +1169,62 @@ export class DshSideChatManager extends EventEmitter {
     let forkedAtSeq: number | null = sideChat.forkedAtSeq;
     let fallbackPreamble = '';
 
-    if (sourceDshId) {
-      try {
-        const forked = await client.forkSession({ sessionId: sourceDshId });
-        dshSessionId = forked.sessionId;
-      } catch (forkError) {
-        // When Turn 1 is still in progress there is no `turn/end` yet; try
-        // explicit `atSeq` at the latest logged event so DSH `buildForkSeed`
-        // closes the open turn cleanly.
-        if (isErrorCode(forkError, 'session/fork-unavailable')) {
-          try {
-            const events = await client.getSessionEvents(sourceDshId, { maxMessages: 20 });
-            const lastSeq = extractLastEventSeq(events);
-            if (lastSeq !== null) {
-              const forked = await client.forkSession({ sessionId: sourceDshId, atSeq: lastSeq });
-              dshSessionId = forked.sessionId;
-              forkedAtSeq = lastSeq;
+    const finishBinding = this.beginPendingDshBinding?.(sourceDshId ?? '');
+    try {
+      if (sourceDshId) {
+        try {
+          const forked = await client.forkSession({ sessionId: sourceDshId });
+          dshSessionId = forked.sessionId;
+        } catch (forkError) {
+          // When Turn 1 is still in progress there is no `turn/end` yet; try
+          // explicit `atSeq` at the latest logged event so DSH `buildForkSeed`
+          // closes the open turn cleanly.
+          if (isErrorCode(forkError, 'session/fork-unavailable')) {
+            try {
+              const events = await client.getSessionEvents(sourceDshId, { maxMessages: 20 });
+              const lastSeq = extractLastEventSeq(events);
+              if (lastSeq !== null) {
+                const forked = await client.forkSession({ sessionId: sourceDshId, atSeq: lastSeq });
+                dshSessionId = forked.sessionId;
+                forkedAtSeq = lastSeq;
+              }
+            } catch (openForkError) {
+              console.warn(
+                `[DshSideChat] Explicit atSeq fork fallback failed for parent ${parent.id}:`,
+                openForkError,
+              );
             }
-          } catch (openForkError) {
+          } else {
             console.warn(
-              `[DshSideChat] Explicit atSeq fork fallback failed for parent ${parent.id}:`,
-              openForkError,
+              `[DshSideChat] Fork failed for parent ${parent.id}; falling back to snapshot session:`,
+              forkError,
             );
           }
-        } else {
-          console.warn(
-            `[DshSideChat] Fork failed for parent ${parent.id}; falling back to snapshot session:`,
-            forkError,
-          );
         }
       }
-    }
 
-    if (!dshSessionId) {
-      const created = await client.createSession({ cwd: parent.cwd });
-      dshSessionId = created.sessionId;
-      fallbackPreamble = buildFallbackParentSnapshotPreamble(parent.messages);
-    }
+      if (!dshSessionId) {
+        const created = await client.createSession({ cwd: parent.cwd });
+        dshSessionId = created.sessionId;
+        fallbackPreamble = buildFallbackParentSnapshotPreamble(parent.messages);
+      }
 
-    const updated = this.sideChatStore.updateSideChat(sideChat.id, {
-      dshSessionId,
-      forkedAtSeq,
-    });
-    if (updated) {
-      this.emit('metaChanged', {
+      this.dshToSideChat.set(dshSessionId, {
         parentSessionId: sideChat.parentSessionId,
-        sideChat: updated,
+        sideChatId: sideChat.id,
       });
+      const updated = this.sideChatStore.updateSideChat(sideChat.id, {
+        dshSessionId,
+        forkedAtSeq,
+      });
+      if (updated) {
+        this.emit('metaChanged', {
+          parentSessionId: sideChat.parentSessionId,
+          sideChat: updated,
+        });
+      }
+    } finally {
+      finishBinding?.();
     }
 
     return { dshSessionId, fallbackPreamble };

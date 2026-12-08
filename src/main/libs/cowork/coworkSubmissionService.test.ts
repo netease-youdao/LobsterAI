@@ -102,6 +102,21 @@ describe('Cowork mobile dispatch', () => {
     expect(store.remote.settleUndispatchedRun).toHaveBeenCalledTimes(1);
   });
 
+  it('never resets the desktop transport marker on retry or steer', () => {
+    const { make, binding } = fixture();
+    remote.context.mockReturnValue(undefined);
+    const hooks = make().options.localTurnEvidence!;
+    const beforePost = hooks.beforeDispatch('native', 'request');
+    const current = () => binding.get('gatewayRun:local') as Record<string, unknown>;
+    expect(current().transportStarted).toBe(false);
+    if (!beforePost) throw new Error('Missing transport guard');
+    beforePost();
+    expect(current().transportStarted).toBe(true);
+    binding.set('gatewayRun:local', { ...current(), localSteerIds: ['steer'] });
+    hooks.beforeDispatch('native', 'request');
+    expect(current()).toMatchObject({ transportStarted: true, localSteerIds: ['steer'] });
+  });
+
   it('leaves an unconfirmed phone submission unknown and preserves the immediate desktop response', async () => {
     const { make } = fixture();
     await expect(make().awaitAdmission(Promise.resolve())).rejects.toThrow('could not be confirmed');

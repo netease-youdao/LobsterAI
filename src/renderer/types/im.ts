@@ -4,6 +4,7 @@
  */
 import type { Platform } from '@shared/platform';
 
+import type { ImCommandPolicyConfig } from '../../shared/im/commands';
 import type { WeixinAccountConfig } from '../../shared/im/weixin';
 
 // ==================== DingTalk Types ====================
@@ -585,6 +586,8 @@ export interface IMGatewayConfig {
 export interface IMSettings {
   /** Per-platform agent binding. Key = platform name, value = agent ID. Absent or 'main' = default. */
   platformAgentBindings?: Record<string, string>;
+  /** Slash command authorization policy for IM chats (defaults to allowing all admitted senders). */
+  commandPolicy?: ImCommandPolicyConfig;
 }
 
 export interface IMGatewayStatus {

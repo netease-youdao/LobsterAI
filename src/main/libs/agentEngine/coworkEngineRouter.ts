@@ -234,13 +234,24 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     return this.runtime.getContextUsage(sessionId);
   }
 
-  async compactContext(sessionId: string): Promise<{ compacted: boolean; reason?: string; usage?: CoworkContextUsage | null }> {
+  async compactContext(sessionId: string, startedAt?: number): Promise<{ compacted: boolean; reason?: string; usage?: CoworkContextUsage | null }> {
     const engine = this.safeResolveEngine();
     this.sessionEngine.set(sessionId, engine);
     if (!this.runtime.compactContext) {
       throw new Error(`Context compaction is not supported by engine: ${engine}`);
     }
-    return this.runtime.compactContext(sessionId);
+    return this.runtime.compactContext(sessionId, startedAt);
+  }
+
+  async resetSessionContext(
+    sessionId: string,
+  ): Promise<{ previousDshSessionId: string | null; nextDshSessionId: string | null }> {
+    const engine = this.safeResolveEngine();
+    this.sessionEngine.set(sessionId, engine);
+    if (!this.runtime.resetSessionContext) {
+      return { previousDshSessionId: null, nextDshSessionId: null };
+    }
+    return this.runtime.resetSessionContext(sessionId);
   }
 
   async getForkCompactionSummary(sessionId: string, beforeCreatedAt?: number): Promise<CoworkForkCompactionSummary | null> {
@@ -432,9 +443,9 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
       this.emit('contextUsageUpdate', sessionId, usage);
     });
 
-    runtime.on('contextMaintenance', (sessionId, active) => {
+    runtime.on('contextMaintenance', (sessionId, ...args) => {
       this.sessionEngine.set(sessionId, engine);
-      this.emit('contextMaintenance', sessionId, active);
+      this.emit('contextMaintenance', sessionId, ...args);
     });
 
     runtime.on('permissionRequest', (sessionId, request) => {

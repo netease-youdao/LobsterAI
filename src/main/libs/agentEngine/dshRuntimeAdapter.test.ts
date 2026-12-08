@@ -50,6 +50,7 @@ import {
   type DshWaterfallOutcome,
   DshWaterfallReceipt,
 } from '../dsh/dshTypertClient';
+import { LocalDshExcludedReason } from '../dsh/localDshSessionBindingStore';
 import { getLlmUsageHeaders, hasLlmUsageContext } from '../llmUsageContext';
 import { ContinuityCapsuleSource } from './coworkContinuityCapsule';
 import {
@@ -64,6 +65,7 @@ import {
   isDshBackedSessionId,
   resolveOfficeAgentPromptForTurn,
   resolveUnlockedCapabilitiesForTurn,
+  sliceMessagesAfterLastReset,
   translateLobsterGoalCommandToDsh,
 } from './dshRuntimeAdapter';
 import type { CoworkContextUsage } from './types';
@@ -1092,6 +1094,41 @@ describe('DshRuntimeAdapter', () => {
     await completion;
     await vi.waitFor(() => expect(terminal).toHaveBeenCalledWith('local', 'original', 'failed'));
     expect(client.cancelSession).not.toHaveBeenCalled();
+  });
+
+  test('emits passive runTermination before sessionStopped when a turn without submission evidence ends aborted', async () => {
+    const { store } = createInMemoryStore({ id: 'local', cwd: '/tmp/work', agentId: 'main' });
+    const client = {
+      createSession: vi.fn(async () => ({ sessionId: 'native' })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      cancelSession: vi.fn(),
+      onWaterfall: vi.fn(() => () => undefined),
+      async *followSession() {
+        yield {
+          type: 'event',
+          event: {
+            seq: 1,
+            type: 'turn/end',
+            data: { turn: 1, reason: { kind: 'aborted' } },
+          },
+        };
+      },
+    };
+    const adapter = new DshRuntimeAdapter({
+      hostManager: { start: vi.fn(), isReady: () => true, getClient: () => client as unknown as DshTypertClient,
+        bindSessionContext: vi.fn(), deleteSessionFiles: vi.fn() },
+      store, getBaseInstructions: () => '',
+    });
+    const events: string[] = [];
+    adapter.on('runTermination', (id, requestId, status) => events.push(`runTermination:${id}:${requestId}:${status}`));
+    adapter.on('sessionStopped', (id) => events.push(`sessionStopped:${id}`));
+
+    await adapter.startSession('local', 'hello');
+
+    expect(events).toEqual([
+      'runTermination:local::cancelled',
+      'sessionStopped:local',
+    ]);
   });
 
   test('stopSession finalizes streaming message, awaits cancelSession before next prompt, and ignores stale aborted turn/end', async () => {
@@ -2272,10 +2309,10 @@ describe('DshRuntimeAdapter', () => {
       store,
     });
 
-    const maintenanceEvents: boolean[] = [];
+    const maintenanceEvents = vi.fn();
     const usageUpdates: CoworkContextUsage[] = [];
     const streamedMessages: CoworkMessage[] = [];
-    adapter.on('contextMaintenance', (_sid, active) => maintenanceEvents.push(active));
+    adapter.on('contextMaintenance', maintenanceEvents);
     adapter.on('contextUsageUpdate', (_sid, usage) => usageUpdates.push(usage));
     adapter.on('message', (_sid, msg) => streamedMessages.push(msg));
 
@@ -2284,7 +2321,7 @@ describe('DshRuntimeAdapter', () => {
       commandId: 'cmd-noop',
       result: { kind: 'success', text: 'No compactable history yet.' },
     });
-    const noopRes = await adapter.compactContext('cw-compact');
+    const noopRes = await adapter.compactContext('cw-compact', 1234);
     expect(executeCommand).toHaveBeenCalledWith({
       agentId: 'dsh-compact-1',
       line: '/compact',
@@ -2294,7 +2331,12 @@ describe('DshRuntimeAdapter', () => {
     expect(noopRes.reason).toBe('No compactable history yet.');
     expect(noopRes.usage?.usedTokens).toBe(16_000);
     expect(messages).toHaveLength(0);
-    expect(maintenanceEvents).toEqual([true, false]);
+    const manualRequest = maintenanceEvents.mock.calls[0][2];
+    expect(manualRequest).toEqual({ requestId: expect.any(String), startedAt: 1234 });
+    expect(maintenanceEvents.mock.calls).toEqual([
+      ['cw-compact', true, manualRequest],
+      ['cw-compact', false, manualRequest],
+    ]);
 
     // Case 2: Actual compaction committed (sourceEventSeq returned).
     executeCommand.mockResolvedValueOnce({
@@ -2338,7 +2380,10 @@ describe('DshRuntimeAdapter', () => {
       },
     });
     await expect(adapter.compactContext('cw-compact')).rejects.toThrow(/active compaction/i);
-    expect(maintenanceEvents).toEqual([true, false, true, false, true, false]);
+    expect(maintenanceEvents.mock.calls.map(([, active]) => active)).toEqual([true, false, true, false, true, false]);
+    const requests = maintenanceEvents.mock.calls.map(([, , request]) => request);
+    expect(requests[4]).toEqual(requests[5]);
+    expect(new Set(requests.map(request => request.requestId)).size).toBe(3);
   });
 
   test('proactively emits contextUsageUpdate after assistant/message and persists ContextCompaction on auto compaction/end', async () => {
@@ -4488,5 +4533,281 @@ describe('DshRuntimeAdapter', () => {
     ];
     await adapter.continueSession('cw-ovf-rollback', 'multi-step turn');
     expect(forkSession).not.toHaveBeenCalled();
+  });
+
+  test('resetSessionContext rotates DSH thread in place, removes retired files, inserts divider, and prevents Lazy Context Bridge leak', async () => {
+    const messages: CoworkMessage[] = [
+      { id: 'u-old', type: 'user', content: 'old secret question', timestamp: 1 },
+      { id: 'a-old', type: 'assistant', content: 'old secret answer', timestamp: 2 },
+    ];
+    const session: DshAdapterSessionRecord = {
+      id: 'cw-im-reset',
+      cwd: '/tmp/im-reset',
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}dsh-old-1`,
+      modelOverride: 'deepseek/deepseek-reasoner',
+      permissionPreset: DshPermissionPreset.ReadOnly,
+      imPlatform: 'feishu',
+      goal: {
+        objective: 'old goal',
+        status: CoworkGoalStatus.Active,
+        createdAt: 1,
+        updatedAt: 2,
+      },
+      messages,
+    };
+
+    const deleteContinuityCapsules = vi.fn();
+    const resetStore: DshCoworkStorePort = {
+      runSessionTransaction: (op) => op(),
+      getSession: (id) => (id === session.id ? { ...session, messages: [...messages] } : null),
+      addMessage: (_sid, msg) => {
+        const created: CoworkMessage = {
+          id: `sys-${messages.length + 1}`,
+          type: msg.type,
+          content: msg.content,
+          timestamp: Date.now(),
+          metadata: msg.metadata,
+        };
+        messages.push(created);
+        return created;
+      },
+      updateMessageContent: () => undefined,
+      updateSession: (_id, updates) => {
+        if (updates.claudeSessionId !== undefined) session.claudeSessionId = updates.claudeSessionId;
+        if (updates.goal !== undefined) session.goal = updates.goal;
+        if (updates.status !== undefined) session.status = updates.status;
+      },
+      getContinuityCapsule: () => ({
+        sessionId: session.id,
+        version: 1,
+        revision: 1,
+        updatedAt: 2,
+        lastSource: ContinuityCapsuleSource.Compaction,
+        summary: 'stale summary that must not leak',
+      } as never),
+      deleteContinuityCapsules,
+    };
+
+    const createSession = vi.fn(async () => ({ sessionId: 'dsh-fresh-2' }));
+    const deleteSessionFiles = vi.fn(async () => ({ ok: true }));
+    const promptSession = vi.fn(async () => ({ accepted: true }));
+    const fakeClient = {
+      createSession,
+      selectModel: vi.fn(async () => ({ selected: {} })),
+      promptSession,
+      onWaterfall: vi.fn(() => () => undefined),
+      followSession: vi.fn(async function* () {
+        yield { type: 'event', event: { type: 'turn/end', seq: 1, data: { reason: { kind: 'completed' } } } };
+      }),
+    } as unknown as DshTypertClient;
+
+    let hostReady = true;
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => hostReady),
+        getClient: vi.fn(() => fakeClient),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles,
+      },
+      store: resetStore,
+    });
+
+    const emittedMessages: CoworkMessage[] = [];
+    const emittedUsages: Array<{ usedTokens?: number; percent?: number }> = [];
+    adapter.on('message', (_sid, msg) => emittedMessages.push(msg));
+    adapter.on('contextUsageUpdate', (_sid, usage) => emittedUsages.push(usage));
+
+    // 1. Online reset creates fresh DSH session immediately, deletes old files, clears goal/capsule, preserves model/permission.
+    const onlineResult = await adapter.resetSessionContext(session.id);
+    expect(onlineResult).toEqual({
+      previousDshSessionId: 'dsh-old-1',
+      nextDshSessionId: 'dsh-fresh-2',
+    });
+    expect(session.claudeSessionId).toBe(`${DSH_SESSION_ID_PREFIX}dsh-fresh-2`);
+    expect(session.goal).toBeNull();
+    expect(session.modelOverride).toBe('deepseek/deepseek-reasoner');
+    expect(session.permissionPreset).toBe(DshPermissionPreset.ReadOnly);
+    expect(deleteContinuityCapsules).toHaveBeenCalledWith([session.id]);
+    expect(deleteSessionFiles).toHaveBeenCalledWith('dsh-old-1');
+    expect(adapter.isInternalDshSession('dsh-old-1')).toBe(true);
+    expect(emittedMessages.at(-1)?.metadata).toMatchObject({
+      kind: CoworkSystemMessageKind.SessionReset,
+      previousDshSessionId: 'dsh-old-1',
+      dshSessionId: 'dsh-fresh-2',
+    });
+    expect(emittedUsages.at(-1)).toMatchObject({ usedTokens: 0, percent: 0 });
+
+    // 2. Offline reset sets claudeSessionId = null and sliceMessagesAfterLastReset blocks Lazy Context Bridge leak!
+    hostReady = false;
+    const offlineResult = await adapter.resetSessionContext(session.id);
+    expect(offlineResult).toEqual({
+      previousDshSessionId: 'dsh-fresh-2',
+      nextDshSessionId: null,
+    });
+    expect(session.claudeSessionId).toBeNull();
+    expect(sliceMessagesAfterLastReset(messages)).toEqual({
+      hasResetBoundary: true,
+      messages: [],
+    });
+
+    // When DSH comes back online for the next turn, prompt must NOT contain old history or stale capsule!
+    hostReady = true;
+    createSession.mockResolvedValueOnce({ sessionId: 'dsh-fresh-3' });
+    await adapter.continueSession(session.id, 'fresh prompt');
+    expect(promptSession).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: 'dsh-fresh-3',
+      content: [{ type: 'text', text: 'fresh prompt' }],
+    }));
+  });
+
+  test('scheduled task rotation persists exclusion and deletes the retired DSH session files', async () => {
+    const { store } = createInMemoryStore({
+      id: 'cw-sched-rotate',
+      scheduledTaskId: 'daily-brief',
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}native-prev-run`,
+      cwd: '/tmp/work',
+      title: 'Daily Brief',
+      messages: [
+        { id: 'u-sched', type: 'user', content: 'Run brief', timestamp: Date.now() },
+      ],
+    });
+
+    const deleteSessionFiles = vi.fn(async () => ({ ok: true }));
+    const fakeClient = {
+      createSession: vi.fn(async () => ({ sessionId: 'native-next-run' })),
+      selectModel: vi.fn(async () => ({ selected: {} })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      onWaterfall: vi.fn(() => () => undefined),
+      followSession: vi.fn(async function* () {
+        yield { type: 'event', event: { type: 'turn/end', seq: 1, data: {} } };
+      }),
+    } as unknown as DshTypertClient;
+
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => true),
+        getClient: vi.fn(() => fakeClient),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles,
+      },
+      store,
+      resolveModelSelection: () => ({ provider: 'lobsterai-server', model: 'yd-fast' }),
+    });
+
+    const excludeDshSession = vi.fn();
+    const markExcludedFileCleanupCompleted = vi.fn();
+    adapter.setExternalSessionSync({
+      attachClient: vi.fn(),
+      stopPassiveFollow: vi.fn(),
+      recordLocalBinding: vi.fn(),
+      recordLocalRequestId: vi.fn(),
+      recordCommittedSeq: vi.fn(),
+      excludeDshSession,
+      markExcludedFileCleanupCompleted,
+    } as unknown as Parameters<DshRuntimeAdapter['setExternalSessionSync']>[0]);
+
+    await adapter.startSession('cw-sched-rotate', 'Run brief', { skipInitialUserMessage: true });
+
+    expect(adapter.isInternalDshSession('native-prev-run')).toBe(true);
+    expect(excludeDshSession).toHaveBeenCalledWith('native-prev-run', LocalDshExcludedReason.ScheduledRotation, {
+      coworkSessionId: 'cw-sched-rotate',
+    });
+    expect(deleteSessionFiles).toHaveBeenCalledWith('native-prev-run');
+    await vi.waitFor(() => {
+      expect(markExcludedFileCleanupCompleted).toHaveBeenCalledWith('native-prev-run');
+    });
+  });
+
+  test('onSessionDeleted delegates disk cleanup through externalSessionSync without blind deleteSessionFiles calls', async () => {
+    const deleteSessionFiles = vi.fn(async () => ({ ok: true }));
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => true),
+        getClient: vi.fn(() => ({ onWaterfall: vi.fn(() => () => undefined) } as unknown as DshTypertClient)),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles,
+      },
+      store: {
+        getSession: () => null,
+        addMessage: vi.fn() as unknown as DshCoworkStorePort['addMessage'],
+        updateMessageContent: vi.fn(),
+        updateSession: vi.fn(),
+        runSessionTransaction: <T>(fn: () => T) => fn(),
+      },
+    });
+
+    const handleCoworkSessionDeleted = vi.fn();
+    const excludeDshSession = vi.fn();
+    adapter.setExternalSessionSync({
+      attachClient: vi.fn(),
+      handleCoworkSessionDeleted,
+      excludeDshSession,
+    } as unknown as Parameters<DshRuntimeAdapter['setExternalSessionSync']>[0]);
+
+    adapter.registerDshSessionMapping('dsh-shared-live', 'cw-already-gone');
+    adapter.onSessionDeleted('cw-already-gone');
+
+    expect(handleCoworkSessionDeleted).toHaveBeenCalledExactlyOnceWith('cw-already-gone');
+    // Must not bypass LocalDshSessionDeletions' reference/retainJournal guards.
+    expect(excludeDshSession).not.toHaveBeenCalled();
+    expect(deleteSessionFiles).not.toHaveBeenCalled();
+    expect(adapter.isInternalDshSession('dsh-shared-live')).toBe(false);
+  });
+
+  test('resetSessionContext persists SessionReset exclusion and skips file deletion when another session still references the history', async () => {
+    const session: DshAdapterSessionRecord = {
+      id: 'cw-reset-excl',
+      cwd: '/tmp/reset-excl',
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}dsh-reset-old`,
+      messages: [],
+    };
+    const deleteSessionFiles = vi.fn(async () => ({ ok: true }));
+    const fakeClient = {
+      createSession: vi.fn(async () => ({ sessionId: 'dsh-reset-new' })),
+      onWaterfall: vi.fn(() => () => undefined),
+    } as unknown as DshTypertClient;
+
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => true),
+        getClient: vi.fn(() => fakeClient),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles,
+      },
+      store: {
+        runSessionTransaction: <T>(fn: () => T) => fn(),
+        getSession: (id) => (id === session.id ? { ...session } : null),
+        addMessage: (_sid, msg) => ({ id: 'sys-1', type: msg.type, content: msg.content, timestamp: 1, metadata: msg.metadata }),
+        updateMessageContent: vi.fn(),
+        updateSession: (_id, updates) => {
+          if (updates.claudeSessionId !== undefined) session.claudeSessionId = updates.claudeSessionId;
+        },
+      },
+    });
+
+    const excludeDshSession = vi.fn();
+    const markExcludedFileCleanupCompleted = vi.fn();
+    const isDshHistoryStillReferenced = vi.fn(() => true);
+    adapter.setExternalSessionSync({
+      attachClient: vi.fn(),
+      stopPassiveFollow: vi.fn(),
+      recordLocalBinding: vi.fn(),
+      excludeDshSession,
+      markExcludedFileCleanupCompleted,
+      isDshHistoryStillReferenced,
+    } as unknown as Parameters<DshRuntimeAdapter['setExternalSessionSync']>[0]);
+
+    await adapter.resetSessionContext(session.id);
+
+    expect(excludeDshSession).toHaveBeenCalledWith('dsh-reset-old', LocalDshExcludedReason.SessionReset, {
+      coworkSessionId: session.id,
+    });
+    expect(isDshHistoryStillReferenced).toHaveBeenCalledWith('dsh-reset-old');
+    expect(deleteSessionFiles).not.toHaveBeenCalled();
+    expect(markExcludedFileCleanupCompleted).not.toHaveBeenCalled();
   });
 });

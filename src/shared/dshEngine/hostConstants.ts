@@ -149,6 +149,8 @@ export const DshOpsAction = {
   SyncWebAccessPolicy: 'syncWebAccessPolicy',
   SetPermissionPreset: 'setPermissionPreset',
   ListPluginSkills: 'listPluginSkills',
+  MemoryStats: 'memoryStats',
+  ReapIdleSessions: 'reapIdleSessions',
 } as const;
 export type DshOpsAction = typeof DshOpsAction[keyof typeof DshOpsAction];
 
@@ -157,6 +159,7 @@ export const DshChannelsAction = {
   SyncInstances: 'syncInstances',
   Send: 'send',
   ReplyFeedback: 'replyFeedback',
+  ReadFeishuHistory: 'readFeishuHistory',
   WeixinQrStart: 'weixinQrStart',
   WeixinQrPoll: 'weixinQrPoll',
 } as const;

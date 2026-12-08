@@ -78,7 +78,7 @@ export function registerRemoteHandlers(deps: {
     configureRemote: async changes => {
       const disablingSync = changes.enabled === false || changes.cloudSyncEnabled === false;
       if (disablingSync) disableRevision++;
-      if (disablingSync && changes.remoteControlEnabled !== true && changes.name === undefined && !changes.retry && !changes.workspace
+      if (disablingSync && changes.remoteControlEnabled !== true && changes.name === undefined && !changes.retry && !changes.retryFiles && !changes.workspace
         && !changes.removeWorkspaceId && !changes.reregister && !changes.retrySessionId) return deps.disable();
       try {
         const enabling = changes.cloudSyncEnabled === true || changes.enabled === true || changes.remoteControlEnabled === true;
@@ -108,7 +108,7 @@ export function registerRemoteHandlers(deps: {
         if (error instanceof RemoteInitializationError && changes.retry && changes.enabled === undefined
           && changes.cloudSyncEnabled === undefined && changes.remoteControlEnabled === undefined
           && changes.name === undefined && !changes.workspace && !changes.removeWorkspaceId
-          && !changes.reregister && !changes.retrySessionId) return Promise.resolve();
+          && !changes.retryFiles && !changes.reregister && !changes.retrySessionId) return Promise.resolve();
         throw error;
       }
     },

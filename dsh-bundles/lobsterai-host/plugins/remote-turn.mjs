@@ -511,6 +511,43 @@ async function inspectOverflowRollback(ctx, sessionId, successorId, requestId) {
 export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = false) {
   const { sessionId, requestId } = payload ?? {};
   if (typeof sessionId !== 'string' || !sessionId || typeof requestId !== 'string' || !requestId) return { status: UNKNOWN };
+  if ((payload.confirmNotReceived === true || payload.confirmContinuation === true) && !cancel && !desktopStop) {
+    // A normal read may race another Host's writer or reuse a replay window.
+    // Only attest absence in the complete log while holding the sole writer.
+    const persistence = ctx.get('sessionPersistence');
+    if (!persistence || ctx.get('agents')?.get(sessionId)) return { status: UNKNOWN };
+    let writer;
+    try {
+      writer = await persistence.open(sessionId, 'write');
+      const { events } = await writer.read(0);
+      if (ctx.get('agents')?.get(sessionId) || writer.id !== sessionId || writer.access !== 'write'
+        || !events.length || !events.every((event, index) => event.seq === index)
+        || events.some(({ type, data }) => type === 'user/message' && data?.source?.rpcId === requestId
+          || type === 'agent/inbox/spliced' && data.inserted?.some(item => item.source?.rpcId === requestId))) return { status: UNKNOWN };
+      const evidence = inspectRemoteTurn(events, writer.inheritedEventCount, requestId);
+      if (payload.confirmContinuation === true) {
+        // Fork only from a closed native turn. Outstanding background work or
+        // delegated sessions need separate lifecycle proof.
+        if (evidence.status !== UNKNOWN || evidence.accepted !== false || evidence.hasActiveRun !== false
+          || events.some(event => event.type === 'subagent/catalog')) return { status: UNKNOWN };
+        const jobs = new Set();
+        for (const event of events) {
+          if (event.type === 'job/registered') jobs.add(event.data.jobId);
+          if (event.type === 'job/settled') jobs.delete(event.data.jobId);
+        }
+        const end = events.findLast(event => event.type === 'turn/end');
+        if (jobs.size || !end || end.data.reason?.kind !== 'completed') return { status: UNKNOWN };
+        return { status: UNKNOWN, continuationBoundary: end.seq, journalRevision: prefixHash(events, events.length) };
+      }
+      return { status: UNKNOWN, requestNotReceived: evidence.status === UNKNOWN && evidence.accepted === false
+        && evidence.turn === null && evidence.hasActiveRun === false };
+    } catch (error) {
+      if (error?.name === 'SessionAlreadyOwnedError' || error?.name === 'SessionPersistenceNotFoundError') return { status: UNKNOWN };
+      throw error;
+    } finally {
+      await writer?.close();
+    }
+  }
   if (payload.overflowRollbackSession !== undefined) {
     if (cancel || desktopStop || payload.afterSeq !== undefined || payload.interaction) return { status: UNKNOWN };
     return inspectOverflowRollback(ctx, sessionId, payload.overflowRollbackSession, requestId);

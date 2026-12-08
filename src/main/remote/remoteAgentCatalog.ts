@@ -114,10 +114,10 @@ export class RemoteAgentCatalog {
     });
   }
   private agentSummary(agentId: string, actor: RemoteOwner): RemoteAgentSummary | null {
-    if (!this.canPublishHere(agentId, actor)) return null;
     const identity = this.ownership.get(agentId);
     if (!identity || identity.ownerKind === AgentOwnerKind.Quarantined
       || identity.ownerKind === AgentOwnerKind.Owned && !sameOwner(identity.owner, actor)) return null;
+    if (identity.ownerKind !== AgentOwnerKind.Anonymous && !this.canPublishHere(agentId, actor)) return null;
     const row = this.row(agentId);
     const cached = this.store.get<RemoteAgentSummary>(`agentSummary:${agentId}`);
     if (!row && !cached) return null;

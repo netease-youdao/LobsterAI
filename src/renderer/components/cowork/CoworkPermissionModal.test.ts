@@ -22,29 +22,31 @@ function render(phase: ApprovalState['resolution']['phase'], submissionState?: '
 
 test('permission decisions are locked while another end submits', () => {
   const html = render('submitting');
-  expect(html.match(/disabled=""/gu)).toHaveLength(4);
+  expect(html.match(/disabled=""/gu)).toHaveLength(3);
   expect(html).toContain('coworkApprovalSubmitting');
 });
 
 test('unknown results remain locked and show reconciliation instead of asking for another decision', () => {
   const html = render('unknown');
-  expect(html.match(/disabled=""/gu)).toHaveLength(4);
+  expect(html.match(/disabled=""/gu)).toHaveLength(3);
   expect(html).toContain('coworkApprovalUnknown');
 });
 
 test('the immediate local submission overlay prevents a second decision before its first state event', () => {
   const html = render('idle', 'submitting');
-  expect(html.match(/disabled=""/gu)).toHaveLength(4);
+  expect(html.match(/disabled=""/gu)).toHaveLength(3);
 });
 
-test('an idle desktop approval offers a labeled defer action and a single deny action', () => {
+test('an idle desktop approval offers a labeled defer action, single deny action, and never embeds full-access switching', () => {
   const html = render('idle');
   expect(html).not.toContain('disabled=""');
   expect(html).toContain('>coworkPermissionMinimize</button>');
   expect(html).toContain('>coworkDeny</button>');
   expect(html).not.toContain('coworkPermissionCancel');
+  expect(html).not.toContain('coworkApprovalSwitchFullAccess');
+  expect(html).not.toContain('<pre');
   expect(html).toContain('coworkApprovalAllowOnce');
-  expect(html).toContain('coworkApprovalWhyAskCaution');
+  expect(html).toContain('coworkApprovalBadgeCaution');
   expect(html).toContain('coworkApprovalRiskFileDelete');
 });
 

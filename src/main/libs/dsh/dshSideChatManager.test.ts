@@ -13,6 +13,7 @@ import { CoworkSideChatStore } from '../../coworkSideChatStore';
 import type { CoworkSession } from '../../coworkStore';
 import { type DshSideChatCoworkStorePort,DshSideChatManager } from './dshSideChatManager';
 import type { DshTypertClient, DshWaterfallEvent } from './dshTypertClient';
+import { LocalDshExcludedReason } from './localDshSessionBindingStore';
 
 const openDbs: Database.Database[] = [];
 
@@ -436,5 +437,72 @@ describe('DshSideChatManager', () => {
       traceId: expect.any(String),
     }));
     expect(saved?.messages[1]?.metadata?.resolvedModelId).toBe('gpt-5');
+  });
+
+  test('guards side-chat fork with beginPendingDshBinding until ownership is recorded and excludes on delete', async () => {
+    const db = new Database(':memory:');
+    openDbs.push(db);
+    const sideChatStore = new CoworkSideChatStore(db);
+
+    let releaseCount = 0;
+    let ownerAtRelease: { parentSessionId: string; sideChatId: string } | null = null;
+    const excludeDshSession = vi.fn();
+    const markExcludedFileCleanupCompleted = vi.fn();
+    const deleteSessionFiles = vi.fn(async () => ({ ok: true }));
+
+    const client = {
+      forkSession: vi.fn(async () => ({ sessionId: 'dsh-side-guarded-1' })),
+      createSession: vi.fn(),
+      getSessionEvents: vi.fn(),
+      selectModel: vi.fn(async () => ({ ok: true })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      cancelSession: vi.fn(async () => ({ accepted: true })),
+      followSession: vi.fn(async function* () {
+        yield { type: 'event', event: { type: 'turn/end', seq: 2, data: { reason: { kind: 'completed' } } } };
+      }),
+    } as unknown as DshTypertClient;
+
+    let manager!: DshSideChatManager;
+    const beginPendingDshBinding = vi.fn((_sourceId: string) => () => {
+      releaseCount += 1;
+      ownerAtRelease = manager.resolveSideChatOwner('dsh-side-guarded-1');
+    });
+
+    manager = new DshSideChatManager({
+      sideChatStore,
+      coworkStore: {
+        getSession: () => ({ id: 'parent-1', agentId: 'main', cwd: '/tmp/workspace', claudeSessionId: 'dsh:dsh-parent-1', messages: [] }),
+        addMessage: vi.fn(),
+        updateSession: vi.fn(),
+      },
+      hostManager: {
+        isReady: () => true,
+        hasLiveHost: () => true,
+        start: async () => undefined,
+        getClient: () => client,
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles,
+      },
+      beginPendingDshBinding,
+      excludeDshSession,
+      markExcludedFileCleanupCompleted,
+    });
+
+    const sc = manager.createSideChat({ parentSessionId: 'parent-1' });
+    await manager.sendMessage({
+      parentSessionId: 'parent-1',
+      sideChatId: sc.id,
+      prompt: 'Check guard ordering',
+    });
+    await flushAsync();
+
+    expect(beginPendingDshBinding).toHaveBeenCalledWith('dsh-parent-1');
+    expect(releaseCount).toBe(1);
+    expect(ownerAtRelease).toEqual({ parentSessionId: 'parent-1', sideChatId: sc.id });
+
+    await manager.deleteSideChat(sc.id);
+    expect(excludeDshSession).toHaveBeenCalledWith('dsh-side-guarded-1', LocalDshExcludedReason.SideChat);
+    expect(deleteSessionFiles).toHaveBeenCalledWith('dsh-side-guarded-1');
+    expect(markExcludedFileCleanupCompleted).toHaveBeenCalledWith('dsh-side-guarded-1');
   });
 });
