@@ -107,6 +107,21 @@ describe('LobsterAI media generation in dsh', () => {
     expect(submit.mock.calls.map(([request]) => request.args)).toEqual([args, args]);
   });
 
+  test('returns the verified image link directly once the file is saved', async () => {
+    const link = '[picture.png](file:///project/picture.png)';
+    const submit = vi.fn().mockResolvedValue({
+      content: [{ type: 'text', text: link }],
+      details: { status: MediaTaskStatus.Succeeded, deliveryStatus: MediaDeliveryStatus.Saved },
+    });
+    const result = await createDshMediaGenerationProvider(submit).execute(
+      MediaGenerationTool.Image, { action: MediaGenerationAction.Status, taskId: '1' }, context,
+    );
+    expect(result.content).toEqual([{ type: 'text', text: link }, {
+      type: 'text', text: expect.stringContaining('exact Markdown file link above'),
+    }]);
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
   test('includes the selected video model and mapped reference roles only when available', () => {
     const ref = { token: '@视频1', mediaType: 'video' as const, index: 0, fileId: 'v', fileName: 'v.mp4',
       mimeType: 'video/mp4', localPath: '/project/v.mp4', role: 'reference_video' as const };
