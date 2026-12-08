@@ -671,7 +671,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const [isDraggingFiles, setIsDraggingFiles] = useState(false);
     const [isAddingFile, setIsAddingFile] = useState(false);
     const [attachmentPermissionError, setAttachmentPermissionError] = useState<AttachmentIntakeError | null>(null);
-    const [isPatchingModel, setIsPatchingModel] = useState(false);
+    const [isPatchingSessionModel, setIsPatchingSessionModel] = useState(false);
     const [pendingModelSwitch, setPendingModelSwitch] = useState<{
       sessionId: string;
       selectedModel: Model;
@@ -816,6 +816,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     agentId: currentAgentId,
     syncDefaultModel: currentAgentId === 'main' || currentAgent?.isDefault === true,
   });
+  const modelChangePending = isPatchingSessionModel || isPersistingAgentModel;
+  const sessionModelBusy = Boolean(sessionId && (isStreaming
+    || (currentSession?.id === sessionId && currentSession.status === CoworkSessionStatusValue.Running)));
+  const modelSelectorDisabled = modelChangePending || sessionModelBusy;
   const {
     selectedModel: agentSelectedModel,
     hasInvalidExplicitModel: sessionModelIsInvalid,
@@ -1326,7 +1330,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
 
   useEffect(() => {
     modelPatchRequestIdRef.current += 1;
-    setIsPatchingModel(false);
+    setIsPatchingSessionModel(false);
     draftStartedAnalyticsRef.current = false;
   }, [sessionId]);
 
@@ -1610,7 +1614,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         showToast(i18nService.t('coworkBtwRequiresSession'));
         return;
       }
-      if (disabled || isPatchingModel) {
+      if (disabled || modelChangePending) {
         reportPromptControl('submit_blocked', {
           blockedReason: disabled ? 'disabled' : 'model_patching',
           submitMethod: effectiveSubmitMethod,
@@ -1664,7 +1668,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         return;
       }
       const steerText = (steerInputActive ? steerValue : value).trim();
-      if (!steerText || disabled || isPatchingModel) {
+      if (!steerText || disabled || modelChangePending) {
         reportPromptControl('submit_blocked', {
           blockedReason: !steerText ? 'empty_steer' : disabled ? 'disabled' : 'model_patching',
           submitMethod: effectiveSubmitMethod,
@@ -1718,7 +1722,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       && !remoteManaged;
     if (shouldQueueFollowUp) {
       const followUpText = value.trim();
-      if ((!followUpText && attachments.length === 0 && browserAnnotationBatches.length === 0) || disabled || isPatchingModel) {
+      if ((!followUpText && attachments.length === 0 && browserAnnotationBatches.length === 0) || disabled || modelChangePending) {
         reportPromptControl('submit_blocked', {
           blockedReason: !followUpText && attachments.length === 0 && browserAnnotationBatches.length === 0
             ? 'empty_follow_up'
@@ -1899,7 +1903,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       showToast(i18nService.t('coworkSessionStillRunning'));
       return;
     }
-    if ((!trimmedValue && attachments.length === 0 && browserAnnotationBatches.length === 0) || disabled || isPatchingModel) {
+    if ((!trimmedValue && attachments.length === 0 && browserAnnotationBatches.length === 0) || disabled || modelChangePending) {
       reportPromptControl('submit_blocked', {
         blockedReason: !trimmedValue && attachments.length === 0 && browserAnnotationBatches.length === 0
           ? 'empty'
@@ -2144,10 +2148,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       clearSubmittedDraft();
       resetGoalInput(false);
     }
-  }, [currentDraft, clearSubmittedDraft, onFollowUpBegin, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, submitDisabled, isPatchingModel, onSubmit, onGoalCommand, onBtwCommand, currentSession, agents, currentAgentId, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, showFolderSelector, workingDirectory, dispatch, draftKey, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, narrow, isPlanMode, planConfirmation, reportPromptControl, getPromptCapabilityAnalyticsParams, getPromptContextAnalyticsParams, getPromptInputSource, goal, sessionId, preparePromptPayload, modelSupportsImage, queuedMediaSelection, authOwnerAccountKey, authAccountGeneration, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey]);
+  }, [currentDraft, clearSubmittedDraft, onFollowUpBegin, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, submitDisabled, modelChangePending, onSubmit, onGoalCommand, onBtwCommand, currentSession, agents, currentAgentId, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, showFolderSelector, workingDirectory, dispatch, draftKey, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, narrow, isPlanMode, planConfirmation, reportPromptControl, getPromptCapabilityAnalyticsParams, getPromptContextAnalyticsParams, getPromptInputSource, goal, sessionId, preparePromptPayload, modelSupportsImage, queuedMediaSelection, authOwnerAccountKey, authAccountGeneration, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey]);
   handleSubmitRef.current = handleSubmit;
   useImageEditSubmission({ sessionId, onSubmit, isStreaming, modelSupportsImage,
-    blocked: disabled || submitDisabled || isPatchingModel || remoteManaged || isVoiceRecording
+    blocked: disabled || submitDisabled || modelChangePending || remoteManaged || isVoiceRecording
       || modelSelectionRefreshPending || !effectiveModelIsAvailable || !isLoggedIn,
     ownerAccountKey: authOwnerAccountKey, accountGeneration: authAccountGeneration,
     mediaSelection: queuedMediaSelection, queueLimit: COWORK_STEER_QUEUE_LIMIT });
@@ -2302,9 +2306,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       window.dispatchEvent(new CustomEvent('app:showToast', {
         detail: i18nService.t('coworkSessionStillRunning'),
       }));
-    } else if (isSendCombo && !disabled && !isPatchingModel) {
+    } else if (isSendCombo && !disabled) {
       event.preventDefault();
-      handleSubmit('keyboard');
+      if (!modelChangePending) void handleSubmit('keyboard');
     } else {
       // Any non-send Enter combo inserts a newline.
       // Shift+Enter inserts newline natively; for other combos use execCommand.
@@ -2993,7 +2997,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const canSubmit = !disabled
     && !submitDisabled
     && !isVoiceRecognizing
-    && !isPatchingModel
+    && !modelChangePending
     && !selectedModelUnavailable
     && (effectiveModelIsAvailable || resolveSubmitModelAccessPrompt() === ModelAccessPromptKind.Login)
     && (!!activeTextareaValue.trim() || (!steerInputActive && (hasAttachments || browserAnnotationBatches.length > 0)));
@@ -3040,7 +3044,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
 
   useEffect(() => {
     setPendingModelSwitch(null);
-  }, [sessionId]);
+  }, [sessionId, sessionModelBusy]);
 
   const applySessionModelSelection = async (
     targetSessionId: string,
@@ -3051,14 +3055,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       ? meta.thinkingLevel ?? ''
       : resolveModelThinkingLevel(selectedModel, meta.thinkingLevel) ?? '';
     if (selectedModel.presetId) {
-      setIsPatchingModel(true);
+      setIsPatchingSessionModel(true);
       try {
         await coworkService.selectSessionModelPreset(targetSessionId, selectedModel.presetId, nextThinkingLevel || undefined);
         void coworkService.refreshContextUsage(targetSessionId, { notifyCompaction: false });
       } catch (error) {
         window.dispatchEvent(new CustomEvent('app:showToast', { detail: error instanceof Error ? error.message : i18nService.t('coworkModelSwitchFailed') }));
       } finally {
-        setIsPatchingModel(false);
+        setIsPatchingSessionModel(false);
       }
       return;
     }
@@ -3075,7 +3079,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       ? currentSession.thinkingLevel ?? ''
       : '';
 
-    setIsPatchingModel(true);
+    setIsPatchingSessionModel(true);
     logPromptModelSelection(
       'debug',
       `switching session ${targetSessionId} to ${modelRef}; thinking level is ${nextThinkingLevel || 'default'}; selector group is ${meta.group}; server model is ${selectedModel.isServerModel === true}`,
@@ -3122,13 +3126,13 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       }
     } finally {
       if (requestId === modelPatchRequestIdRef.current) {
-        setIsPatchingModel(false);
+        setIsPatchingSessionModel(false);
       }
     }
   };
 
   const handleConfirmModelSwitch = async (dontAskAgain: boolean) => {
-    if (!pendingModelSwitch || isPatchingModel) return;
+    if (!pendingModelSwitch || modelSelectorDisabled) return;
     const nextPending = pendingModelSwitch;
     if (dontAskAgain) {
       setModelSwitchConfirmSkipped(true);
@@ -3149,12 +3153,15 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   };
 
   const largeModelSelector = showModelSelector ? (
-    <div className={`flex ${narrow ? 'shrink-0' : 'min-w-0'} flex-col items-start gap-1`}>
+    <div
+      className={`flex ${narrow ? 'shrink-0' : 'min-w-0'} flex-col items-start gap-1`}
+      title={sessionModelBusy ? i18nService.t('modelPresetSessionBusy') : undefined}
+    >
       <ModelSelector
         allowPresets
         allowContextWindowSelection={!sessionId || !!currentSession && isManualContextWindowSession(currentSession)}
         contextWindowSessionId={sessionId ?? undefined}
-        contextWindowDisabled={isStreaming || currentSession?.status === CoworkSessionStatusValue.Running}
+        contextWindowDisabled={sessionModelBusy}
         compact={useHomeContextLayout}
         iconOnly={narrow}
         anchorAccessPrompt={narrow}
@@ -3164,7 +3171,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         portal={showReadOnlyContext}
         triggerMaxWidthClassName={largeModelTriggerMaxWidthClassName}
         hideCustomProviderName={useLargeToolbarCompactLayout}
-        disabled={isPatchingModel || isPersistingAgentModel}
+        disabled={modelSelectorDisabled}
         thinkingLevel={effectiveThinkingLevel ?? null}
         value={selectedModelUnavailable && unavailableModelRef
           ? { id: invalidSessionPresetId ? modelPresetModelId(invalidSessionPresetId) : '__invalid__',
@@ -3174,7 +3181,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
               : unavailableModelRef.split('/').pop() || unavailableModelRef }
           : effectiveSelectedModel}
         onChange={async (nextModel, meta: ModelSelectorChangeMeta) => {
-          if (isPatchingModel || isPersistingAgentModel) return;
+          if (modelSelectorDisabled) return;
           if (!nextModel) return;
           // Reuse only a valid binding. Reselecting a stale preset must resolve it again.
           const keepsBoundPreset = !!(!sessionModelIsInvalid && sessionId && nextModel.presetId && currentSession && currentSession.id === sessionId
@@ -4440,7 +4447,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         isOpen={Boolean(pendingModelSwitch && pendingModelSwitch.sessionId === sessionId)}
         previousModelName={pendingModelSwitch?.previousModelName ?? ''}
         nextModelName={pendingModelSwitch?.nextModelName ?? ''}
-        confirming={isPatchingModel}
+        confirming={modelChangePending}
         onCancel={() => setPendingModelSwitch(null)}
         onConfirm={(dontAskAgain) => { void handleConfirmModelSwitch(dontAskAgain); }}
       />
