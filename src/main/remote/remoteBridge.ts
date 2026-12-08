@@ -132,7 +132,7 @@ export interface BridgeDependencies {
   agentOwnership?: AgentOwnerStore;
   /** Admission for new actions. Observing a previously accepted command remains possible. */
   supportsCommand?(type: string): boolean;
-  supportsQuestions?(): boolean;
+  supportsQuestions?(): boolean | undefined;
   reconcileQuestion?(entry: InboxEntry): Promise<QuestionDecisionOutcome | null>;
   supportsDualApproval?(): boolean;
   configureDualApproval?(options: RemoteInteractionConfiguration): void;
@@ -310,6 +310,7 @@ export class RemoteBridge {
   private taskCreditsSupported = false;
   private replyModelLabelSupported = false;
   private questionsSupported = false;
+  private questionProjectionSupported = false;
   private retentionSupported = false;
   private receiptsSupported = false;
   private capabilitiesKnown = false;
@@ -981,7 +982,7 @@ export class RemoteBridge {
       this.deps.store.setEnabledOwner(null); this.disconnect();
       this.declaredDualApproval = false; this.dualApprovalSupported = false; this.deps.store.setApprovalProjectionSupported(false);
       this.deletionSupported = false; this.controlDeletionSupported = false; this.deletionAvailable = false; this.deps.store.setDeletionProjectionSupported(false);
-      this.fileCapabilities = []; this.questionsSupported = false; this.deps.store.setQuestionProjectionSupported(false); this.replySupported = false; this.taskCreditsSupported = false; this.replyModelLabelSupported = false; this.deps.store.setReplyModelLabelSupported(false); this.replies.clear(); this.projectionVersion = 1; this.files?.configure(false);
+      this.fileCapabilities = []; this.questionsSupported = false; this.questionProjectionSupported = false; this.replySupported = false; this.taskCreditsSupported = false; this.replyModelLabelSupported = false; this.deps.store.setReplyModelLabelSupported(false); this.replies.clear(); this.projectionVersion = 1; this.files?.configure(false);
       this.retentionSupported = false; this.receiptsSupported = false; this.capabilitiesKnown = false; this.fenceCheckedAt = 0; this.retentionVerifiedAt.clear();
       this.configureRuntimeInteractions();
       this.deps.onAccountChange(previous, current); this.changed();
@@ -1624,12 +1625,18 @@ export class RemoteBridge {
     this.replySupported = support.projectionVersions?.includes(REMOTE_REPLY_PROJECTION_VERSION) === true && supported.includes(RemoteReplyCapability);
     this.replyModelLabelSupported = this.replySupported && supported.includes(RemoteReplyModelLabelCapability);
     this.taskCreditsSupported = this.replySupported && support.projectionVersions?.includes(RemoteTaskCredits.ReaderProjectionVersion) === true && supported.includes(RemoteTaskCredits.Capability);
-    this.questionsSupported = this.supportsCommand(RemoteQuestion.Command) && this.deps.supportsQuestions?.() === true && support.projectionVersions?.includes(RemoteQuestion.ProjectionVersion) === true && supported.includes(RemoteQuestion.Capability);
+    const serverSupportsQuestions = support.projectionVersions?.includes(RemoteQuestion.ProjectionVersion) === true && supported.includes(RemoteQuestion.Capability);
+    const runtimeQuestions = serverSupportsQuestions && this.isRemoteControlActive() && this.deps.supportsQuestions
+      ? this.deps.supportsQuestions() : false;
+    this.questionsSupported = runtimeQuestions === true && this.supportsCommand(RemoteQuestion.Command);
+    // A pending DSH probe closes command admission but does not invalidate this target's historical format.
+    this.questionProjectionSupported = this.questionsSupported || (runtimeQuestions === undefined && !!this.registration && !!this.targetId
+      && this.deps.store.savedQuestionProjection(this.targetId, this.owner!, this.registration.deviceId));
     this.retentionSupported = supported.includes(RemoteRetention.Capability) && support.syncRetention?.version === RemoteRetention.Version
       && support.syncRetention.eventIdAlgorithm === RemoteRetention.EventIdAlgorithm;
     this.receiptsSupported = supported.includes(RemoteRetention.Receipts);
     this.capabilitiesKnown = true;
-    this.projectionVersion = this.taskCreditsSupported ? RemoteTaskCredits.ReaderProjectionVersion : this.questionsSupported ? RemoteQuestion.ProjectionVersion : this.replySupported ? REMOTE_REPLY_PROJECTION_VERSION : fileSupported ? 3 : this.inputCapabilities.includes(RemoteInputCapability.Schema) ? 2 : 1;
+    this.projectionVersion = this.taskCreditsSupported ? RemoteTaskCredits.ReaderProjectionVersion : this.questionProjectionSupported ? RemoteQuestion.ProjectionVersion : this.replySupported ? REMOTE_REPLY_PROJECTION_VERSION : fileSupported ? 3 : this.inputCapabilities.includes(RemoteInputCapability.Schema) ? 2 : 1;
     this.files?.configure(fileSupported);
     if (this.socket && previousProjectionVersion !== this.projectionVersion) this.disconnect();
 
@@ -1683,7 +1690,7 @@ export class RemoteBridge {
     this.deps.store.setReplyProjectionSupported(this.replySupported);
     this.deps.store.setTaskCreditsProjectionSupported(this.taskCreditsSupported);
     this.deps.store.setReplyModelLabelSupported(this.replyModelLabelSupported);
-    this.deps.store.setQuestionProjectionSupported(this.questionsSupported);
+    this.deps.store.setQuestionProjectionSupported(this.questionProjectionSupported);
     const fileSupported = this.fileCapabilities.length === Object.values(RemoteFileCapability).length;
     this.deps.store.setFileProjectionSupported(fileSupported);
     this.deps.store.setInputProjectionSupported(fileSupported || this.inputCapabilities.includes(RemoteInputCapability.Schema));
@@ -1979,7 +1986,7 @@ export class RemoteBridge {
               this.taskCreditsSupported = false; this.deps.store.setTaskCreditsProjectionSupported(false);
             }
             if (this.projectionVersion < RemoteQuestion.ProjectionVersion) {
-              this.questionsSupported = false; this.deps.store.setQuestionProjectionSupported(false);
+              this.questionsSupported = false; this.questionProjectionSupported = false; this.deps.store.setQuestionProjectionSupported(false);
               this.configureRuntimeInteractions();
             }
             if (this.projectionVersion < REMOTE_REPLY_PROJECTION_VERSION) {
@@ -2582,9 +2589,11 @@ export class RemoteBridge {
     const route = this.deps.getApiBaseUrl();
     const routeEpoch = this.deps.getRouteEpoch?.() ?? 0;
     const environment = this.remoteEnvironment(), projection = this.projectionVersion, replyProjection = this.replySupported, modelLabel = this.replyModelLabelSupported;
+    const questionProjection = this.questionProjectionSupported;
     return () => !this.admissionDeferred && !this.deps.store.needsSecurityRecovery() && !this.stopped && generation === this.accountGeneration && sameOwner(owner, this.owner)
       && sameOwner(owner, this.deps.getOwner()) && routeEpoch === (this.deps.getRouteEpoch?.() ?? 0) && route === this.deps.getApiBaseUrl() && deviceId === this.registration?.deviceId
-      && environment === this.remoteEnvironment() && projection === this.projectionVersion && replyProjection === this.replySupported && modelLabel === this.replyModelLabelSupported && this.settings().enabled && !this.syncPaused()
+      && environment === this.remoteEnvironment() && projection === this.projectionVersion && replyProjection === this.replySupported
+      && questionProjection === this.questionProjectionSupported && modelLabel === this.replyModelLabelSupported && this.settings().enabled && !this.syncPaused()
       && (!this.connectionManagementKnown || this.generation !== null);
   }
   /** A renderer preview can show the route, but never supplies the destination authority. */
@@ -2860,7 +2869,8 @@ export class RemoteBridge {
     // format solely from the envelope. Legacy v5 manifests without this fact need one safe rebuild.
     const unknownReplyProjection = saved?.replyProjection === undefined && (saved?.projectionVersion || 0) >= RemoteQuestion.ProjectionVersion;
     const projectionChanged = Boolean(saved && (this.deps.store.needsPrivacyRebuild(row.local_id) || saved.projectionVersion !== undefined && saved.projectionVersion !== this.projectionVersion
-      || unknownReplyProjection || Boolean(importHasReplies) !== this.replySupported || saved.replyModelLabel === true && !this.replyModelLabelSupported));
+      || unknownReplyProjection || Boolean(importHasReplies) !== this.replySupported || saved.replyModelLabel === true && !this.replyModelLabelSupported
+      || !this.questionProjectionSupported && saved.manifest.recordCounts?.[RemoteQuestion.Event] > 0));
     const deleted = this.deps.store.db.prepare('SELECT id FROM cowork_sessions WHERE id=?').get(row.local_id) === undefined;
     const missingParts = saved?.fileSet ? !await this.importSnapshots.exists(saved.fileSet, saved.parts) : false;
     assertCurrent();

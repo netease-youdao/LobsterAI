@@ -6318,6 +6318,11 @@ if (!gotTheLock) {
       expertEndpoint: getExpertStoreUrl, expertAvatar: url => getExpertStore().getRemoteAvatarKeys()?.get(url) ?? null,
       library: () => libraryIndexService, captureFile: captureLibraryFileAccess, hasLock: gotTheLock,
       disposeSecurity: close => { disposeRemoteSecurity = close; },
+      supportsQuestions: () => {
+        if (!accountRuntimeReady || !remoteCredentialsAllowed) return false;
+        const bootstrap = getDshBootstrap();
+        return bootstrap.isReadyForTurns() ? bootstrap.runtimeAdapter.remoteQuestionCapability() : undefined;
+      },
       supportsCommand: type => accountRuntimeReady && remoteCredentialsAllowed && getDshBootstrap().isReadyForTurns() && supportsMobileCommand(type),
       getAuthAccessPolicy: () => resolvedAuthAccessPolicy,
       getCloudSyncDefaultPolicy: () => resolvedCloudSyncDefaultPolicy,

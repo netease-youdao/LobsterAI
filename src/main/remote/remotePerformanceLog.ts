@@ -1,3 +1,5 @@
+import { getCallSites } from 'node:util';
+
 import { enqueueRemoteLog } from './remoteLogSink';
 
 export const RemotePerformanceStage = {
@@ -47,7 +49,7 @@ const Limit = { SyncMs: 50, SpanMs: 1000, LagMs: 200, TickMs: 1000, SummaryMs: 6
   RateMs: 10000, GlobalLogs: 64, Active: 64, SummaryItems: 8, Number: 1e12 } as const;
 const bounded = (value: number): number => Math.round(Math.min(Limit.Number, Math.max(0, value)) * 100) / 100;
 interface Span { stage: RemotePerformanceStage; event: typeof Event.Sync | typeof Event.Span; spanId: number; start: number; epoch: number }
-interface Recent { span: Span; elapsed: number; outcome: RemotePerformanceOutcome; finished: number }
+interface Recent { span: Span; elapsed: number; outcome: RemotePerformanceOutcome; finished: number; caller?: string }
 interface Totals { count: number; syncCount: number; spanCount: number; failed: number; suppressed: number; syncMaxMs: number; spanMaxMs: number }
 interface Rate { at: number; used: boolean; suppressed: number }
 interface Options { now?: () => number; enqueue?: typeof enqueueRemoteLog }
@@ -133,9 +135,17 @@ export class RemotePerformanceTracker {
       else { totals.spanCount = bounded(totals.spanCount + 1); totals.spanMaxMs = Math.max(totals.spanMaxMs, elapsed); }
       if (elapsed < (synchronous ? Limit.SyncMs : Limit.SpanMs) && outcome !== Outcome.Failed) return;
       const recent = synchronous ? this.recentSync : this.recentAsync;
-      recent.push({ span, elapsed, outcome, finished: now });
+      // Capture only slow writes, while the outer transaction and its business caller are still on stack.
+      // Log symbol names and build coordinates only. Paths and arguments can contain user data.
+      const caller = synchronous && span.stage === Stage.CoreWrite && elapsed >= Limit.SyncMs
+        ? getCallSites(6).slice(3).map(frame => {
+          const name = /^[\w$.]{1,64}$/u.test(frame.functionName) ? frame.functionName : '<anonymous>';
+          return `${name}@${frame.lineNumber}:${frame.columnNumber}`;
+        }).join(' <- ')
+        : undefined;
+      recent.push({ span, elapsed, outcome, finished: now, caller });
       if (recent.length > Limit.SummaryItems) recent.shift();
-      this.emit(span.stage, span.event, { ...this.sanitize(extra), spanId: span.spanId, outcome,
+      this.emit(span.stage, span.event, { ...this.sanitize(extra), spanId: span.spanId, outcome, ...(caller && { caller }),
         ...(synchronous ? { syncMs: elapsed } : { elapsedMs: elapsed }) });
     } catch { /* Always preserve the original return value or exception. */ }
   }
@@ -186,7 +196,8 @@ export class RemotePerformanceTracker {
         recentSlow: [...this.recentSync.filter(item => now - item.finished <= Limit.SummaryMs).reverse(),
           ...this.recentAsync.filter(item => now - item.finished <= Limit.SummaryMs).reverse()].slice(0, Limit.SummaryItems)
           .map(item => ({ stage: item.span.stage, event: item.span.event, spanId: item.span.spanId, outcome: item.outcome,
-          ageMs: bounded(now - item.finished), ...(item.span.event === Event.Sync ? { syncMs: item.elapsed } : { elapsedMs: item.elapsed }) })) });
+          // The lag record can hold eight slow spans; keep only the immediate caller here.
+          ...(item.caller && { caller: item.caller.split(' <- ', 1)[0] }), ageMs: bounded(now - item.finished), ...(item.span.event === Event.Sync ? { syncMs: item.elapsed } : { elapsedMs: item.elapsed }) })) });
       if (now - this.lastSummary >= Limit.SummaryMs) {
         this.lastSummary = now;
         for (const [stage, totals] of this.totals) if (totals.count && this.emit(stage, Event.Summary, { ...totals })) this.totals.delete(stage);

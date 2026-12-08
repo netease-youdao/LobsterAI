@@ -65,6 +65,9 @@ export const LocalDispatchPhase = { Prepared: 'prepared', Dispatching: 'dispatch
 export const LocalDispatchOrigin = { Local: 'local', Mobile: 'mobile', Im: 'im', Cron: 'cron', Unknown: 'unknown' } as const;
 interface MobileOriginEvidence { inboxKey: string; deviceId: string; targetId: string | null; claimId: string; claimTokenHash: string; journal: RemoteSecurityCommit; operation: { owner: RemoteOwner; commandId: string; requestHash: string; sessionId: string; runId: string; phase: string; inboxKey: string } }
 const terminal = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
+const projectionModeKey = (environment: string, owner: RemoteOwner, deviceId: string): string =>
+  `projectionMode:${JSON.stringify([environment, owner.userId, owner.scopeKey, deviceId])}`;
+
 const pendingApprovalSql = `(key GLOB 'approval:*' OR key GLOB 'localApprovalBlocker:*')
   AND CASE WHEN json_valid(value) THEN json_extract(value,'$.status') END='pending'`;
 const preview = (text: string): string => Buffer.from(text).subarray(0, 3000).toString('utf8').replace(/\uFFFD$/u, '');
@@ -684,9 +687,12 @@ export class RemoteStore {
     this.markProjectionDirty(sessionId);
     ensureRecentDesktopInputJobs(this, sessionId);
   }
+  savedQuestionProjection(environment: string, owner: RemoteOwner, deviceId: string): boolean {
+    return this.get<boolean>(`questionProjectionMode:${projectionModeKey(environment, owner, deviceId)}`) === true;
+  }
   /** Called only after negotiation and registration confirm the exact projection identity. */
   setProjectionIdentity(environment: string, owner: RemoteOwner, deviceId: string): void {
-    const key = `projectionMode:${JSON.stringify([environment, owner.userId, owner.scopeKey, deviceId])}`;
+    const key = projectionModeKey(environment, owner, deviceId);
     if (this.projectionIdentity?.key === key) return;
     this.projectionCandidateOffset = 0;
     this.projectionIdentity = { key, environment, owner: { ...owner }, deviceId };

@@ -1071,7 +1071,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   private readonly sessionPermissionPresets = new Map<string, DshPermissionPreset>();
   private readonly sessionUnlockedCapabilities = new Map<string, Set<DshProgressiveCapability>>();
   private readonly sessionThinkingLevels = new Map<string, string>();
-  private receiptCapable = false;
+  private receiptCapable: boolean | undefined;
   private turnEvidenceCapable = false;
   private capabilityProbe?: Promise<boolean>;
   private capabilityRetry?: ReturnType<typeof setTimeout>;
@@ -2403,7 +2403,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     ]).then(([health, receipt]) => {
       if (this.wiredClient !== client) return false;
       const turns = health.status === 'fulfilled' && health.value?.remoteTurnEvidenceVersion === 1;
-      const decisions = receipt.status === 'fulfilled' && receipt.value;
+      const decisions = receipt.status === 'fulfilled' ? receipt.value : undefined;
       const changed = this.turnEvidenceCapable !== turns || this.receiptCapable !== decisions;
       this.turnEvidenceCapable = turns;
       this.receiptCapable = decisions;
@@ -2423,7 +2423,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     this.capabilityProbe = operation;
     return operation;
   }
-  supportsDualApproval(): boolean { return this.receiptCapable && this.hostManager.isReady(); }
+  remoteQuestionCapability(): boolean | undefined { return this.hostManager.isReady() ? this.receiptCapable : undefined; }
+  supportsDualApproval(): boolean { return this.remoteQuestionCapability() === true; }
   supportsRemoteQuestions(): boolean { return this.supportsDualApproval(); }
   configureDualApproval(configuration: RemoteInteractionConfiguration): void {
     this.dualConfiguration = configuration;
@@ -2984,7 +2985,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     this.stopProjectionControlStream();
     this.wiredClient = client;
     this.turnEvidenceCapable = false;
-    this.receiptCapable = false;
+    this.receiptCapable = undefined;
     this.emit(CoworkRuntimeLifecycleEvent.GatewayReady);
     clearTimeout(this.capabilityRetry);
     this.capabilityProbe = undefined;

@@ -61,6 +61,7 @@ interface MobileRemoteDependencies {
   hasLock: boolean;
   disposeSecurity(register: () => void): void;
   supportsCommand(type: string): boolean;
+  supportsQuestions(): boolean | undefined;
   getAuthAccessPolicy(): AuthAccessPolicy;
   getCloudSyncDefaultPolicy(): CloudSyncDefaultPolicy;
   changed(): void;
@@ -179,7 +180,7 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
       prepare: (command, owner, workspace) => commands.prepare(command, owner, workspace),
       execute: (entry, stillPermitted) => commands.execute(entry, stillPermitted),
       supportsCommand: deps.supportsCommand,
-      supportsQuestions: () => deps.supportsCommand(RemoteCommandKind.QuestionResponse),
+      supportsQuestions: deps.supportsQuestions,
       reconcileQuestion: entry => commands.reconcileQuestion(entry),
       supportsDualApproval: () => deps.supportsCommand(RemoteCommandKind.ApprovalResponse),
       configureDualApproval: options => deps.runtime().configureDualApproval?.(options),
