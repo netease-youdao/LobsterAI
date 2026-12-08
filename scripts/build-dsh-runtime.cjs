@@ -94,6 +94,21 @@ const PATCH_SENTINELS = [
     expect,
     occurrences: 1,
   })),
+  ...[
+    ['dsh-workspace-changes', 'await waitForWorkspaceSnapshot(recorder.settled(), exec.signal)'],
+    ['dsh-workspace-changes', 'await waitForWorkspaceSnapshot(recorders.get(agent.session)?.stopping(turn), signal)'],
+    ['dsh-workspace-changes', 'state.onlyWorkspaceReads === true'],
+    ['dsh-tool-fs', 'defineWorkspaceReadTool({\n\t\tname: "read",'],
+    ['dsh-tool-fs', 'defineWorkspaceReadTool({\n\t\tname: "read_image",'],
+    ['dsh-tool-fs-search', 'defineWorkspaceReadTool({\n\t\tname: "glob",'],
+    ['dsh-tool-fs-search', 'defineWorkspaceReadTool({\n\t\tname: "grep",'],
+    ['dsh-tool-skill', 'defineWorkspaceReadTool({\n\t\tname: "skill",'],
+  ].map(([pkg, expect]) => ({
+    patch: '14-cancellable-workspace-waits.cjs',
+    file: `node_modules/@deepseek-ai/${pkg}/lib/index.js`,
+    expect,
+    occurrences: 1,
+  })),
   {
     patch: '13-edit-recovery.cjs',
     file: 'node_modules/@deepseek-ai/dsh-fs-local/lib/index.js',
