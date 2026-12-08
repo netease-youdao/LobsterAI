@@ -1004,8 +1004,8 @@ interface IElectronAPI {
     dismissPresetUpdate: (agentId: string, revision: number) => Promise<boolean>;
     isExpertBusy: (agentId: string) => Promise<boolean>;
     addPreset: (presetId: string, modelSelection?: AgentModelSelection) => Promise<Agent>;
-    /** Another window changed agents; reload them. */
-    onChanged?: (callback: () => void) => () => void;
+    /** A model edit also invalidates this agent's cached picker selection. */
+    onChanged?: (callback: (modelChangedAgentId?: string) => void) => () => void;
   };
   api: {
     fetch: (options: {

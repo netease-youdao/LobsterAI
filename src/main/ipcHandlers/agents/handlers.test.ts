@@ -2,15 +2,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import Database from 'better-sqlite3';
 import { BrowserWindow, ipcMain } from 'electron';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
-import { AgentAccessErrorCode } from '../../../shared/agent/constants';
-import { AgentId, AgentIpcChannel } from '../../../shared/agent/constants';
+import { AgentAccessErrorCode, AgentId, AgentIpcChannel } from '../../../shared/agent/constants';
 import { AgentDraftErrorCode, AgentDraftMode } from '../../../shared/agent/draft';
 import { ExpertFixtureId } from '../../../shared/agent/expertCatalogFixture';
 import { ModelThinkingLevel } from '../../../shared/providers/modelThinking';
-import { AgentAccessError } from '../../agentOwnership';
+import { AgentAccessError, withTrustedAgentWrite } from '../../agentOwnership';
 import { type AgentHandlerDeps, notifyAgentsChanged, registerAgentHandlers } from './handlers';
 
 vi.mock('electron', () => ({
@@ -314,6 +314,43 @@ test('active runtime evidence rejects deletion even when the persisted session i
   await expect(handler({} as Electron.IpcMainInvokeEvent, 'agent')).resolves.toMatchObject({ success: false });
   expect(deleteAgent).not.toHaveBeenCalled();
   expect(stopSession).not.toHaveBeenCalled();
+});
+
+test('commits an agent model and its legacy preference cleanup before notifying other windows', async () => {
+  const db = new Database(':memory:');
+  try {
+    db.exec("CREATE TABLE choice(model TEXT, legacy INTEGER); INSERT INTO choice VALUES('plan/old', 1)");
+    const read = () => db.prepare('SELECT model, legacy FROM choice').get() as { model: string; legacy: number };
+    const getAgent = () => ({ id: AgentId.Main, model: read().model });
+    const updateAgent = (_id: string, updates: { model: string }) => {
+      db.prepare('UPDATE choice SET model = ?').run(updates.model);
+      return getAgent();
+    };
+    const clearLegacyModelPreference = vi.fn(() => db.exec('UPDATE choice SET legacy = 0'))
+      .mockImplementationOnce(() => { throw new Error('storage unavailable'); });
+    const send = vi.fn();
+    vi.mocked(BrowserWindow.getAllWindows).mockReturnValue([
+      { isDestroyed: () => false, webContents: { id: 2, send } },
+    ] as unknown as BrowserWindow[]);
+    registerAgentHandlers({
+      getAgentManager: () => ({ getAgent, updateAgent }),
+      getCoworkStore: () => ({ agentOwnership: { transaction: (work: () => unknown) => withTrustedAgentWrite(db, work) } }),
+      clearLegacyModelPreference,
+      syncOpenClawConfig: vi.fn().mockResolvedValue({ success: true }),
+    } as unknown as AgentHandlerDeps);
+    const handler = vi.mocked(ipcMain.handle).mock.calls.find(([channel]) => channel === AgentIpcChannel.Update)![1];
+    const event = { sender: { id: 1 } } as unknown as Electron.IpcMainInvokeEvent;
+    const save = () => handler(event, AgentId.Main, { model: 'custom/new' });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(save()).resolves.toMatchObject({ success: false });
+    expect(read()).toEqual({ model: 'plan/old', legacy: 1 });
+    expect(send).not.toHaveBeenCalled();
+    await expect(save()).resolves.toMatchObject({ success: true });
+    expect(read()).toEqual({ model: 'custom/new', legacy: 0 });
+    expect(send).toHaveBeenCalledExactlyOnceWith(AgentIpcChannel.Changed, AgentId.Main);
+  } finally {
+    db.close();
+  }
 });
 
 test('working directory change hot-reloads OpenClaw config without restarting the gateway', async () => {

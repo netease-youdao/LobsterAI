@@ -80,11 +80,11 @@ class AgentService {
     return catalog;
   }
 
-  async loadAgents(): Promise<void> {
+  async loadAgents(modelChangedAgentId?: string): Promise<void> {
     if (!this.watchingExternalChanges) {
       // Agents edited in another window (e.g. the desktop companion's composer) reload here too.
       this.watchingExternalChanges = true;
-      window.electron?.agents?.onChanged?.(() => { void this.loadAgents(); });
+      window.electron?.agents?.onChanged?.(agentId => { void this.loadAgents(agentId); });
     }
     store.dispatch(setLoading(true));
     try {
@@ -116,6 +116,7 @@ class AgentService {
           subagentAllowAgentIds: a.subagentAllowAgentIds ?? [],
         }));
         store.dispatch(setAgents(mappedAgents));
+        if (modelChangedAgentId) store.dispatch(clearAgentSelectedModel(modelChangedAgentId));
       }
     } catch (error) {
       console.error('Failed to load agents:', error);
@@ -196,9 +197,6 @@ class AgentService {
       const agent = await accountBoundRequest(async () => window.electron?.agents?.update(id, effectiveUpdates));
       if (agent) {
         if (effectiveUpdates.model !== undefined) {
-          // Agent.model is now authoritative for virtual models too.
-          const cleared = await accountBoundRequest(() => window.electron.modelPresets.setPreference(id, null));
-          if (!cleared.success) throw new Error(cleared.error || i18nService.t('agentSaveFailed'));
           store.dispatch(clearAgentSelectedModel(id));
         }
         const skillIds = agent.skillIds ?? [];

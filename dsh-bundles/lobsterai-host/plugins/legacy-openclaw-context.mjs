@@ -36,10 +36,11 @@ function legacyBinding(userData, nativeId) {
     const marker = db.prepare("SELECT value FROM kv WHERE key = 'engine.migration.v2.completed'").get();
     let backup;
     try { backup = JSON.parse(marker?.value ?? 'null')?.backupDir; } catch { /* Older boolean marker. */ }
-    if (typeof backup === 'string' && path.dirname(path.resolve(backup)) === path.join(userData, 'legacy-openclaw-backup')) {
-      const cached = ownedFile(userData, path.join(backup, 'openclaw-transcripts', 'openclaw-state'));
+    const directory = typeof backup === 'string' && path.isAbsolute(backup) ? ownedFile(userData, backup) : undefined;
+    if (directory && path.dirname(directory) === path.join(userData, 'legacy-openclaw-backup')) {
+      const cached = ownedFile(directory, path.join(directory, 'openclaw-transcripts', 'openclaw-state'));
       if (cached) states.push(cached);
-      const snapshot = ownedFile(userData, path.join(backup, 'lobsterai.pre-v2.sqlite'));
+      const snapshot = ownedFile(directory, path.join(directory, 'lobsterai.pre-v2.sqlite'));
       if (snapshot) {
         const original = readDatabase(snapshot, archive =>
           archive.prepare('SELECT claude_session_id FROM cowork_sessions WHERE id = ?').get(row.id)?.claude_session_id);

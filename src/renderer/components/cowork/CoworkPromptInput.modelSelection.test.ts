@@ -21,6 +21,7 @@ import { type CoworkSession, CoworkSessionStatusValue } from '../../types/cowork
 import ModelSelector, { ModelSelectorGroup } from '../ModelSelector';
 import CoworkPromptInput from './CoworkPromptInput';
 import { MODEL_SWITCH_CONFIRM_SKIP_STORAGE_KEY } from './modelSwitchConfirm';
+import * as agentModelPersistence from './usePersistAgentModelSelection';
 
 vi.hoisted(() => {
   vi.stubGlobal('navigator', { platform: 'MacIntel' });
@@ -88,14 +89,14 @@ function setup(options: { session?: CoworkSession; models?: Model[]; loadStatus?
       defaultSelectedModel: custom, selectedModelByAgent: {},
       serverModelLoadStatus: options.loadStatus ?? ServerModelLoadStatus.Ready },
     cowork: { ...base.cowork, currentSession: session, currentSessionId: session.id,
-      draftPrompts: { [session.id]: 'Continue' } },
+      draftPrompts: { [session.id]: 'Continue', __home__: 'New task' } },
   };
   const store = configureStore({ reducer: (state = initialState, action) => ({
     ...state, cowork: coworkReducer(state.cowork, action),
   }) });
-  const render = () => renderToStaticMarkup(React.createElement(Provider, {
+  const render = (props: Partial<React.ComponentProps<typeof CoworkPromptInput>> = {}) => renderToStaticMarkup(React.createElement(Provider, {
     store, children: React.createElement(CoworkPromptInput, {
-      sessionId: session.id, size: 'large', showModelSelector: true, onSubmit: vi.fn(),
+      sessionId: session.id, size: 'large', showModelSelector: true, onSubmit: vi.fn(), ...props,
     }),
   }));
   vi.mocked(coworkService.selectSessionModelPreset).mockImplementation(async (_id, presetId) => {
@@ -113,6 +114,34 @@ function setup(options: { session?: CoworkSession; models?: Model[]; loadStatus?
 }
 
 beforeEach(() => vi.clearAllMocks());
+
+describe('model switching while work is pending', () => {
+  test('keeps the home draft and blocks sending until the agent model is saved', () => {
+    const { render } = setup();
+    const props = { sessionId: undefined };
+    expect(sendButton(render(props))).not.toContain('disabled');
+    const pending = vi.spyOn(agentModelPersistence, 'usePersistAgentModelSelection').mockReturnValue({
+      isPersistingAgentModel: true, persistAgentModelSelection: vi.fn(),
+    });
+    try {
+      const html = render(props);
+      expect(html).toContain('New task');
+      expect(sendButton(html)).toContain('disabled');
+    } finally {
+      pending.mockRestore();
+    }
+  });
+
+  test('blocks session model changes during a turn and keeps the home picker available', async () => {
+    const { render } = setup({ session: { ...oldSession, status: CoworkSessionStatusValue.Running } });
+    render();
+    expect(selectorProps.disabled).toBe(true);
+    await selectorProps.onChange!(custom, { group: ModelSelectorGroup.User });
+    expect(coworkService.patchSession).not.toHaveBeenCalled();
+    render({ sessionId: undefined });
+    expect(selectorProps.disabled).toBe(false);
+  });
+});
 
 describe('old chat model recovery', () => {
   test('reselects Fast directly when its concrete model disappeared, without changing the agent default', async () => {

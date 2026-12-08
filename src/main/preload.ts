@@ -876,8 +876,8 @@ contextBridge.exposeInMainWorld('electron', {
       if (!result?.success) throw new Error(result?.error || 'Failed to add preset agent');
       return result.agent;
     },
-    onChanged: (callback: () => void) => {
-      const handler = () => callback();
+    onChanged: (callback: (modelChangedAgentId?: string) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, modelChangedAgentId?: string) => callback(modelChangedAgentId);
       ipcRenderer.on(AgentIpcChannel.Changed, handler);
       return () => ipcRenderer.removeListener(AgentIpcChannel.Changed, handler);
     },

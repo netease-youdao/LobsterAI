@@ -1052,12 +1052,15 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
       // Below threshold: must NOT prematurely compact.
       const t2 = await runPromptTurn(manager!, sid, `Turn 2 ${'b'.repeat(400)}`, `req-${c.id}-2`, 2);
       expect(t2.turnEndReason?.kind).toBe('completed');
-      expect(t2.compactionEvents).toHaveLength(0);
+      expect(t2.compactionEvents, c.model).toHaveLength(0);
+      const calls = callsByCoworkSession.get(c.id)!;
+      expect(calls.some(call => call.isCompaction), c.model).toBe(false);
 
       // Above ~75-80% threshold: MUST trigger pre-step compaction cleanly.
       const t3 = await runPromptTurn(manager!, sid, 'Turn 3 follow-up', `req-${c.id}-3`, 3);
       expect(t3.turnEndReason?.kind).toBe('completed');
-      expect(t3.compactionEvents.some((e) => e.type === 'compaction/end' && !e.hasError)).toBe(true);
+      expect(t3.compactionEvents.some((e) => e.type === 'compaction/end' && !e.hasError), c.model).toBe(true);
+      expect(calls.some(call => call.isCompaction), c.model).toBe(true);
     }
   }, 60_000);
 

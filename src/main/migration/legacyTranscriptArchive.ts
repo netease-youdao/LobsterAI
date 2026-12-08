@@ -15,16 +15,14 @@ export async function prepareArchivedLegacyTranscripts(userData: string, db: Dat
   if (!row) return;
   let marker: { backupDir?: string } | null;
   try { marker = JSON.parse(row.value); } catch { return; }
-  if (typeof marker?.backupDir !== 'string') return;
-  const backups = path.resolve(userData, LEGACY_OPENCLAW_BACKUP_DIR_NAME);
-  const directory = path.resolve(marker.backupDir);
-  if (path.dirname(directory) !== backups) return;
+  if (typeof marker?.backupDir !== 'string' || !path.isAbsolute(marker.backupDir)) return;
+  const backups = path.join(await fs.realpath(userData), LEGACY_OPENCLAW_BACKUP_DIR_NAME);
+  const directory = await fs.realpath(marker.backupDir).catch((): null => null);
+  if (!directory || path.dirname(directory) !== backups) return;
   const archive = path.join(directory, 'legacy-openclaw-state.tar.gz');
   const cache = path.join(directory, 'openclaw-transcripts');
   if (await fs.stat(cache).catch((): null => null) || !await fs.stat(archive).catch((): null => null)) return;
-  const actualDirectory = await fs.realpath(directory);
-  if (path.dirname(actualDirectory) !== await fs.realpath(backups)
-    || await fs.realpath(archive) !== path.join(actualDirectory, path.basename(archive))) return;
+  if (await fs.realpath(archive) !== archive) return;
 
   const temporary = await fs.mkdtemp(path.join(directory, '.openclaw-transcripts-'));
   try {

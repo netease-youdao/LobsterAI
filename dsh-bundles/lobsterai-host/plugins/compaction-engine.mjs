@@ -43,6 +43,7 @@ import {
   estimateNodeRetainTokens,
   evaluatePostCompactionPressure,
   evaluatePreStepPressure,
+  lastAssistantSurfaceTokens,
   nodesInSurfaceRange,
   planSummaryChunks,
   resolveCompactionBudgets,
@@ -600,14 +601,14 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
     const meter = this.ctx.tokenMeter;
     const incomingMessages = Array.isArray(extra.incomingMessages) ? extra.incomingMessages : [];
     const useExplicitHeader = !extra.isSyntheticHeader;
-    const hasLoggedHeader = agent.session.requestHeader() !== undefined;
+    const loggedHeader = agent.session.requestHeader();
 
     const measurePressure = () => {
       const measurement = useExplicitHeader
         ? meter.measure(agent.session, header)
         : meter.measure(agent.session);
       let fallbackUsageTokens = 0;
-      if (measurement.baseline?.kind !== 'usage' && useExplicitHeader && hasLoggedHeader) {
+      if (measurement.baseline?.kind !== 'usage' && useExplicitHeader && loggedHeader && header !== loggedHeader) {
         // When `header` differs from the logged header (e.g. model switch in
         // `agent/request`), `tokenMeter.measure(session, header)` drops the
         // previous model's usage anchor. Reading `meter.measure(session)`
@@ -617,7 +618,8 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
           fallbackUsageTokens = prevMeasurement.totalTokens;
         }
       }
-      const surfaceMessages = measurement.baseline?.kind === 'usage'
+      const reportedSurfaceTokens = lastAssistantSurfaceTokens(agent.session, header, measurement);
+      const surfaceMessages = measurement.baseline?.kind === 'usage' || reportedSurfaceTokens !== undefined
         ? []
         : deriveSurfaceMessages(agent.session);
       const pressure = evaluatePreStepPressure({
@@ -627,6 +629,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
         model: target.model,
         thresholdTokens: budgets.thresholdTokens,
         meteredMeasurement: measurement,
+        reportedSurfaceTokens,
         fallbackUsageTokens,
       });
       return { measurement, pressure };
