@@ -645,6 +645,7 @@ struct RemoteArtifactVersion: Codable, Equatable, Identifiable {
     var compatiblePreview: RemoteCompatiblePreview? = nil
     var previewOnly: RemotePreviewOnly? = nil
     var originalAvailable: Bool? = nil
+    var messageId: String? = nil
 
     var isPreviewOnly: Bool { originalAvailable == false && previewOnly != nil }
 
@@ -759,6 +760,7 @@ struct RemoteArtifact: Codable, Equatable, Identifiable {
     let pendingArtifactVersion: String?
     let selectedVersion: RemoteArtifactVersion?
     let updatedAt: String
+    var localArtifactId: String? = nil
 
     var id: String { artifactId }
 
@@ -768,6 +770,42 @@ struct RemoteArtifact: Codable, Equatable, Identifiable {
             return selectedVersion
         }
         return latest
+    }
+
+    /// Resolves the live session manifest corresponding to a message artifact block.
+    /// Matches server `artifactId` first, then falls back to `localArtifactId` for
+    /// unpublished placeholders emitted before desktop persisted the server UUID.
+    static func matchingManifest(
+        for block: RemoteContentBlock,
+        sessionId: String,
+        in manifests: [RemoteArtifact]
+    ) -> RemoteArtifact? {
+        guard let blockId = block.artifactId, !blockId.isEmpty else { return nil }
+        if let direct = manifests.first(where: { $0.sessionId == sessionId && $0.artifactId == blockId }) {
+            return direct
+        }
+        guard block.availability != "ready" else { return nil }
+        return manifests.first(where: { $0.sessionId == sessionId && $0.localArtifactId == blockId })
+    }
+
+    /// Whether a live server manifest can promote an unpublished placeholder block
+    /// to ready/openable before desktop's second `message.upsert` arrives.
+    func canPromotePlaceholder(_ block: RemoteContentBlock, inMessageIDs messageIDs: Set<String>) -> Bool {
+        let normalizedReason = block.reason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isPendingOrEmptyReason = normalizedReason == nil
+            || normalizedReason == ""
+            || normalizedReason == "upload_pending"
+            || normalizedReason == "sync_pending"
+        guard block.availability != "ready",
+              isPendingOrEmptyReason,
+              availability == "ready",
+              let latest = latest,
+              let latestMessageId = latest.messageId,
+              !latestMessageId.isEmpty,
+              messageIDs.contains(latestMessageId) else {
+            return false
+        }
+        return true
     }
 }
 
@@ -781,7 +819,7 @@ struct RemoteArtifactChanged: Codable, Equatable {
     let sessionId: String
     let artifactId: String
     let revision: String
-    let latestVersion: String
+    let latestVersion: String?
     let syncState: String
 }
 
@@ -891,6 +929,14 @@ struct RemoteModelCatalog: Codable, Equatable {
     let syncedAt: String?
     let items: [RemoteModelCatalogItem]
     let serverTime: String
+
+    func hasSameContent(as other: RemoteModelCatalog) -> Bool {
+        deviceId == other.deviceId
+            && catalogVersion == other.catalogVersion
+            && lastPublicationId == other.lastPublicationId
+            && syncStatus == other.syncStatus
+            && items == other.items
+    }
 }
 
 /// Tracks only submitted model drafts. Later edits invalidate the submission so
@@ -1330,6 +1376,17 @@ struct RemoteInputCapabilities: Codable, Equatable {
     let limits: RemoteInputLimits
     let models: [RemoteModelCatalogItem]
     let serverTime: String
+
+    func hasSameContent(as other: RemoteInputCapabilities) -> Bool {
+        deviceId == other.deviceId
+            && inputSchemaVersions == other.inputSchemaVersions
+            && modelCatalogVersion == other.modelCatalogVersion
+            && capabilities == other.capabilities
+            && purposes == other.purposes
+            && features == other.features
+            && limits == other.limits
+            && models == other.models
+    }
 }
 
 enum RemoteInputModelMode: String, Codable {
@@ -1434,6 +1491,15 @@ struct RemoteFilePolicy: Codable, Equatable {
     let usage: RemoteFilePolicyUsage
     let resetAt: String
     let serverTime: String
+
+    func hasSameContent(as other: RemoteFilePolicy) -> Bool {
+        policyVersion == other.policyVersion
+            && features == other.features
+            && types == other.types
+            && limits == other.limits
+            && usage == other.usage
+            && resetAt == other.resetAt
+    }
 }
 
 struct RemoteInputAssetCreateRequest: Codable, Equatable {
@@ -3269,6 +3335,22 @@ enum RemoteDetailRefreshPolicy {
         }
         guard run.runId == current.runId else { return false }
         return RemoteDecimalString.compare(run.statusVersion, current.statusVersion) == .orderedDescending
+    }
+
+    /// Ends the temporary post-command 6-second refresh boost as soon as the turn has
+    /// reached a terminal state with no active streaming output or unresolved command.
+    static func shouldClearRefreshBoost(
+        run: RemoteSessionRun?,
+        messages: [RemoteMessageItem],
+        awaitingProjection: Bool,
+        hasPendingRunCommand: Bool
+    ) -> Bool {
+        guard !awaitingProjection, !hasPendingRunCommand,
+              let status = run?.status,
+              ["succeeded", "failed", "cancelled", "interrupted"].contains(status) else {
+            return false
+        }
+        return interval(run: run, messages: messages, awaitingProjection: false) == nil
     }
 }
 
@@ -5986,6 +6068,50 @@ struct RemoteSessionCache: Equatable {
     var cacheGeneration: Int
     /// Process-local fence against writes from a cache cleared by the user.
     var storageEpoch: Int = 0
+
+    /// Projects a full snapshot into the exact in-memory cache shape that `RemoteStore`
+    /// would persist so identical background reconciles can short-circuit cleanly.
+    static func projectedSnapshot(
+        _ snapshot: RemoteSessionSnapshot,
+        preservingHistoryFrom previous: RemoteSessionCache?,
+        storageEpoch: Int
+    ) -> RemoteSessionCache {
+        var cache = RemoteSessionCache(
+            session: previous.map { $0.session.merged(with: snapshot.session) } ?? snapshot.session,
+            messages: RemoteSessionMerge.messages([], incoming: snapshot.messages.items),
+            tools: snapshot.tools,
+            approvals: RemoteSessionMerge.approvals(previous?.approvals ?? [], incoming: snapshot.pendingApprovals),
+            questions: snapshot.pendingQuestions ?? [],
+            messageTombstones: [:],
+            messagesBeforeCursor: snapshot.messages.beforeCursor,
+            toolsNextCursor: snapshot.toolsNextCursor,
+            approvalsNextCursor: snapshot.approvalsNextCursor,
+            questionsNextCursor: snapshot.questionsNextCursor,
+            lastAppliedSeq: snapshot.snapshotSeq,
+            cacheGeneration: previous?.cacheGeneration ?? 1,
+            storageEpoch: storageEpoch
+        )
+        if let previous, previous.storageEpoch == storageEpoch {
+            cache.retainEarlierHistory(from: previous)
+        }
+        return cache
+    }
+
+    /// Compares all rendered/control/sync state while ignoring storage bookkeeping
+    /// (`cacheGeneration`, `storageEpoch`) and non-displayed `session.syncedAt`.
+    func hasSameContent(as other: RemoteSessionCache) -> Bool {
+        session.hasSameContent(as: other.session)
+            && messages == other.messages
+            && tools == other.tools
+            && approvals == other.approvals
+            && questions == other.questions
+            && messageTombstones == other.messageTombstones
+            && messagesBeforeCursor == other.messagesBeforeCursor
+            && toolsNextCursor == other.toolsNextCursor
+            && approvalsNextCursor == other.approvalsNextCursor
+            && questionsNextCursor == other.questionsNextCursor
+            && lastAppliedSeq == other.lastAppliedSeq
+    }
 }
 
 enum RemoteSessionDesktopUnavailableReason: Equatable {
@@ -6283,8 +6409,10 @@ enum RemoteSessionEventReducer {
                 updated.session = updated.session.replacing(run: run, controlVersion: controlVersion)
             }
         case "artifact.changed":
+            // In-progress uploads (pending/uploading/validating/failed) can emit
+            // artifact.changed before any latestVersion has been published.
             guard event.payload.artifactId != nil, event.payload.revision != nil,
-                  event.payload.latestVersion != nil, event.payload.syncState != nil else {
+                  event.payload.syncState != nil else {
                 return .invalid
             }
         case "session.deleted": return .deleted
@@ -6440,6 +6568,36 @@ extension RemoteSessionSummary {
             syncStatus: syncStatus, syncedAt: syncedAt, run: run, summaryTruncated: summaryTruncated,
             agent: agent, deletionGuard: deletionGuard, taskUsage: taskUsage
         )
+    }
+
+    /// Compares all user-visible and control fields while ignoring non-displayed `syncedAt`.
+    func hasSameContent(as other: RemoteSessionSummary) -> Bool {
+        sessionId == other.sessionId
+            && deviceId == other.deviceId
+            && deviceName == other.deviceName
+            && deviceHostName == other.deviceHostName
+            && deviceInstanceLabel == other.deviceInstanceLabel
+            && devicePlatform == other.devicePlatform
+            && deviceAppVersion == other.deviceAppVersion
+            && deviceMetadataVersion == other.deviceMetadataVersion
+            && title == other.title
+            && origin == other.origin
+            && workspaceId == other.workspaceId
+            && preview == other.preview
+            && createdAt == other.createdAt
+            && updatedAt == other.updatedAt
+            && localStatus == other.localStatus
+            && controlVersion == other.controlVersion
+            && inputVersion == other.inputVersion
+            && inputModel == other.inputModel
+            && latestSeq == other.latestSeq
+            && syncStatus == other.syncStatus
+            && run == other.run
+            && summaryTruncated == other.summaryTruncated
+            && agent == other.agent
+            && deletionGuard == other.deletionGuard
+            && hasExplicitNullRun == other.hasExplicitNullRun
+            && taskUsage == other.taskUsage
     }
 }
 

@@ -162,7 +162,7 @@ struct RemoteDesktopList: Codable {
     let serverTime: String
 }
 
-struct RemoteDesktopDevice: Codable, Identifiable {
+struct RemoteDesktopDevice: Codable, Equatable, Identifiable {
     let deviceId: String
     let name: String
     let hostName: String?
@@ -270,6 +270,27 @@ struct RemoteDesktopDevice: Codable, Identifiable {
         remoteEnabled
             && capabilities.contains("session.read")
             && !supportsRemoteControlCommands
+    }
+
+    /// Ignores heartbeat `lastSeenAt` churn while a desktop remains online so
+    /// periodic device polls do not trigger needless conversation view redraws.
+    func hasSameInteractiveState(as other: RemoteDesktopDevice) -> Bool {
+        let compareLastSeen = connectionStatus != "online" || other.connectionStatus != "online"
+        return deviceId == other.deviceId
+            && name == other.name
+            && hostName == other.hostName
+            && instanceLabel == other.instanceLabel
+            && platform == other.platform
+            && appVersion == other.appVersion
+            && metadataVersion == other.metadataVersion
+            && protocolVersion == other.protocolVersion
+            && connectionStatus == other.connectionStatus
+            && connectionBlockReason == other.connectionBlockReason
+            && (!compareLastSeen || lastSeenAt == other.lastSeenAt)
+            && remoteEnabled == other.remoteEnabled
+            && syncStatus == other.syncStatus
+            && capabilities == other.capabilities
+            && grant == other.grant
     }
 }
 
@@ -412,7 +433,7 @@ struct RemoteDesktopQuota: Codable {
     let maxOnlineDesktops: Int
 }
 
-struct RemoteDeviceGrant: Codable {
+struct RemoteDeviceGrant: Codable, Equatable {
     let grantId: String
     let status: String
     let permissions: [String]
