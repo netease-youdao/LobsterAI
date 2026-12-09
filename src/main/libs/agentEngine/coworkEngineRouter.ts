@@ -227,6 +227,18 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     }) ?? false;
   }
 
+  async reconcileTerminalActiveTurn(
+    sessionId: string,
+    gatewayRunId: string,
+    status: 'succeeded' | 'failed' | 'cancelled' | 'interrupted',
+    beforeApply?: () => void,
+  ): Promise<boolean> {
+    this.assertSessionAccess(sessionId);
+    return this.runtime.reconcileTerminalActiveTurn?.(sessionId, gatewayRunId, status, () => {
+      this.assertSessionAccess(sessionId); beforeApply?.();
+    }) ?? false;
+  }
+
   async getContextUsage(sessionId: string): Promise<CoworkContextUsage | null> {
     if (!this.runtime.getContextUsage) {
       return null;

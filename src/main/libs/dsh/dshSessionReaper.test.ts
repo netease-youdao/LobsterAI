@@ -1,10 +1,14 @@
-import { describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 
 // Pure ESM helper modules from dsh-bundles/lobsterai-host (zero DSH peer deps).
 // @ts-expect-error ESM helper module without .d.ts
 import { createFallbackImageRequestPricing, estimateFallbackImageVisualTokens } from '../../../../dsh-bundles/lobsterai-host/plugins/model-bridge-helpers.mjs';
+// @ts-expect-error ESM plugin module without .d.ts
+import { apply as applySessionReaper } from '../../../../dsh-bundles/lobsterai-host/plugins/session-reaper.mjs';
 // @ts-expect-error ESM helper module without .d.ts
 import { DEFAULT_IDLE_TTL_MS, DEFAULT_MAX_LIVE_AGENTS, DEFAULT_OVERFLOW_MIN_IDLE_MS, DEFAULT_REAP_INTERVAL_MS, DEFAULT_WARM_IDLE_TTL_MS, DEFAULT_WARM_SESSIONS, isAgentSafeToReap, resolveSessionReaperConfig, selectIdleAgentsToReap } from '../../../../dsh-bundles/lobsterai-host/plugins/session-reaper-helpers.mjs';
+// @ts-expect-error ESM state module without .d.ts
+import { getHostState } from '../../../../dsh-bundles/lobsterai-host/plugins/shared-state.mjs';
 
 interface Candidate {
   sessionId: string;
@@ -15,6 +19,7 @@ interface Candidate {
   hasRunningJobs: boolean;
   hasPendingInteractions: boolean;
   hasActiveTerminalCommand: boolean;
+  hasArmedGoal?: boolean;
   hasLiveSubagentChild: boolean;
   hasLiveParentAgent: boolean;
 }
@@ -70,6 +75,7 @@ describe('session-reaper-helpers', () => {
     expect(isAgentSafeToReap(makeCandidate('s1', { hasRunningJobs: true }))).toBe(false);
     expect(isAgentSafeToReap(makeCandidate('s1', { hasPendingInteractions: true }))).toBe(false);
     expect(isAgentSafeToReap(makeCandidate('s1', { hasActiveTerminalCommand: true }))).toBe(false);
+    expect(isAgentSafeToReap(makeCandidate('s1', { hasArmedGoal: true }))).toBe(false);
     expect(isAgentSafeToReap(makeCandidate('s1', { hasLiveSubagentChild: true }))).toBe(false);
     expect(isAgentSafeToReap(makeCandidate('s1', { hasLiveParentAgent: true }))).toBe(false);
   });
@@ -111,6 +117,219 @@ describe('session-reaper-helpers', () => {
       maxLiveAgents: 3,
       overflowMinIdleMs: 5 * 60_000,
     })).toEqual(['idle-1', 'idle-2']);
+  });
+});
+
+interface FakeReaperAgent {
+  id: string;
+  status: string;
+  inbox?: { hasPending: boolean };
+  session?: { id: string; header?: { origin?: string; parentSession?: string } };
+}
+
+function createFakeReaperHarness() {
+  const agentsMap = new Map<string, FakeReaperAgent>();
+  const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>();
+  const cleanups: Array<() => void> = [];
+  const goalsMap = new Map<string, { phase: string; activation: string }>();
+  const rootMap = new Map<string, FakeReaperAgent>();
+
+  const agentsService = {
+    list: () => [...agentsMap.values()],
+    get: (id: string) => agentsMap.get(id),
+    create: async (agent: FakeReaperAgent) => {
+      agentsMap.set(agent.id, agent);
+      const dispose = vi.fn(async () => {
+        agentsMap.delete(agent.id);
+        for (const cb of listeners.get('agent/disposed') ?? []) cb({ agent });
+      });
+      return { agent, dispose };
+    },
+    resume: async (agent: FakeReaperAgent) => {
+      agentsMap.set(agent.id, agent);
+      const dispose = vi.fn(async () => {
+        agentsMap.delete(agent.id);
+        for (const cb of listeners.get('agent/disposed') ?? []) cb({ agent });
+      });
+      return { agent, dispose };
+    },
+  };
+
+  const services: Record<string, unknown> = {
+    agents: agentsService,
+    goals: { get: (agent: FakeReaperAgent) => goalsMap.get(agent.id) },
+    subagents: { rootOf: (agent: FakeReaperAgent) => rootMap.get(agent.id) ?? agent },
+  };
+
+  const ctx = {
+    agents: agentsService,
+    logger: { info: vi.fn(), warn: vi.fn() },
+    get: (key: string) => services[key],
+    on: (event: string, cb: (...args: unknown[]) => unknown) => {
+      const list = listeners.get(event) ?? [];
+      list.push(cb);
+      listeners.set(event, list);
+      return () => {
+        const idx = list.indexOf(cb);
+        if (idx >= 0) list.splice(idx, 1);
+      };
+    },
+    effect: (factory: () => (() => void) | void) => {
+      const cleanup = factory();
+      if (typeof cleanup === 'function') cleanups.push(cleanup);
+    },
+  };
+
+  applySessionReaper(ctx);
+  const state = getHostState(ctx);
+  const emit = (event: string, ...args: unknown[]) => {
+    for (const cb of listeners.get(event) ?? []) cb(...args);
+  };
+  return {
+    agentsService,
+    agentsMap,
+    goalsMap,
+    rootMap,
+    state,
+    emit,
+    dispose: () => { for (const fn of cleanups) fn(); },
+  };
+}
+
+describe('session-reaper plugin', () => {
+  const harnesses: Array<ReturnType<typeof createFakeReaperHarness>> = [];
+
+  afterEach(() => {
+    vi.useRealTimers();
+    while (harnesses.length > 0) harnesses.pop()?.dispose();
+  });
+
+  test('protects an idle parent with live native header.parentSession subagents even during maxLiveAgents overflow', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-09T15:20:00Z'));
+    const h = createFakeReaperHarness();
+    harnesses.push(h);
+
+    const parent = await h.agentsService.create({
+      id: 'session-parent',
+      status: 'idle',
+      session: { id: 'session-parent', header: {} },
+    });
+    const child = await h.agentsService.create({
+      id: 'session-child',
+      status: 'running',
+      session: { id: 'session-child', header: { origin: 'subagent', parentSession: 'session-parent' } },
+    });
+
+    // Later unrelated sessions push the parent out of warmSessions and exceed maxLiveAgents.
+    vi.setSystemTime(Date.now() + 6 * 60_000);
+    const other = await h.agentsService.create({
+      id: 'session-other',
+      status: 'idle',
+      session: { id: 'session-other', header: {} },
+    });
+    vi.setSystemTime(Date.now() + 6 * 60_000);
+    const warm = await h.agentsService.create({
+      id: 'session-warm',
+      status: 'idle',
+      session: { id: 'session-warm', header: {} },
+    });
+
+    const result = await h.state.reapIdleSessions({
+      warmSessions: 1,
+      maxLiveAgents: 2,
+      overflowMinIdleMs: 5 * 60_000,
+    });
+
+    expect(result.reaped).toEqual(['session-other']);
+    expect(parent.dispose).not.toHaveBeenCalled();
+    expect(child.dispose).not.toHaveBeenCalled();
+    expect(other.dispose).toHaveBeenCalledTimes(1);
+    expect(warm.dispose).not.toHaveBeenCalled();
+  });
+
+  test('walks nested depth-2 subagent ancestors and does not block reaping on ordinary forked user sessions', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-09T15:20:00Z'));
+    const h = createFakeReaperHarness();
+    harnesses.push(h);
+
+    const root = await h.agentsService.create({
+      id: 'root',
+      status: 'idle',
+      session: { id: 'root', header: {} },
+    });
+    const mid = await h.agentsService.create({
+      id: 'mid',
+      status: 'idle',
+      session: { id: 'mid', header: { origin: 'subagent', parentSession: 'root' } },
+    });
+    await h.agentsService.create({
+      id: 'leaf',
+      status: 'running',
+      session: { id: 'leaf', header: { origin: 'subagent', parentSession: 'mid' } },
+    });
+
+    // Ordinary user fork carries header.parentSession without origin === 'subagent'.
+    const forkSource = await h.agentsService.create({
+      id: 'fork-source',
+      status: 'idle',
+      session: { id: 'fork-source', header: {} },
+    });
+    const forkChild = await h.agentsService.create({
+      id: 'fork-child',
+      status: 'idle',
+      session: { id: 'fork-child', header: { parentSession: 'fork-source' } },
+    });
+
+    vi.setSystemTime(Date.now() + 40 * 60_000);
+    const result = await h.state.reapIdleSessions({
+      warmSessions: 0,
+      idleTtlMs: 30 * 60_000,
+    });
+
+    expect(result.reaped).toEqual(['fork-source', 'fork-child']);
+    expect(root.dispose).not.toHaveBeenCalled();
+    expect(mid.dispose).not.toHaveBeenCalled();
+    expect(forkSource.dispose).toHaveBeenCalledTimes(1);
+    expect(forkChild.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  test('protects parent during external subagent/start..subagent/end lifecycle and armed goals', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-09T15:20:00Z'));
+    const h = createFakeReaperHarness();
+    harnesses.push(h);
+
+    const parent = await h.agentsService.create({
+      id: 'ext-parent',
+      status: 'idle',
+      session: { id: 'ext-parent', header: {} },
+    });
+    const goalSession = await h.agentsService.create({
+      id: 'goal-session',
+      status: 'idle',
+      session: { id: 'goal-session', header: {} },
+    });
+    h.goalsMap.set('goal-session', { phase: 'active', activation: 'armed' });
+
+    h.emit('subagent/start', { runId: 'run-ext-1', id: 'ext-child', parentSessionId: 'ext-parent' });
+    vi.setSystemTime(Date.now() + 40 * 60_000);
+
+    const whileActive = await h.state.reapIdleSessions({ warmSessions: 0, idleTtlMs: 30 * 60_000 });
+    expect(whileActive.reaped).toEqual([]);
+    expect(parent.dispose).not.toHaveBeenCalled();
+    expect(goalSession.dispose).not.toHaveBeenCalled();
+
+    // Once external subagent ends (which touches parent) and TTL elapses, parent can be reaped.
+    h.emit('subagent/end', { runId: 'run-ext-1', id: 'ext-child', parentSessionId: 'ext-parent' });
+    const rightAfterEnd = await h.state.reapIdleSessions({ warmSessions: 0, idleTtlMs: 30 * 60_000 });
+    expect(rightAfterEnd.reaped).toEqual([]);
+
+    vi.setSystemTime(Date.now() + 31 * 60_000);
+    const afterTtl = await h.state.reapIdleSessions({ warmSessions: 0, idleTtlMs: 30 * 60_000 });
+    expect(afterTtl.reaped).toEqual(['ext-parent']);
+    expect(parent.dispose).toHaveBeenCalledTimes(1);
   });
 });
 

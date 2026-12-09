@@ -320,12 +320,38 @@ export class SessionCommandService {
           const observing = isDsh ? this.runtime.restoreSessionObservation?.(sessionId, run.runId, snapshot, assertCurrent)
             : this.runtime.restoreSessionObservation?.(sessionId, run.runId, snapshot);
           if (observing) this.store.remote.updateRun(sessionId, 'running');
-        } else if (!locallyActive && snapshot.hasActiveRun === false && terminal.has(snapshot.status)) {
-          this.store.runSessionTransaction(() => {
-            this.store.remote.updateRun(sessionId, snapshot.status as 'succeeded' | 'failed' | 'cancelled' | 'interrupted');
-            this.store.updateSession(sessionId, { status: snapshot.status === 'succeeded' ? 'completed' : snapshot.status === 'failed' ? 'error' : 'idle' }, { touchUpdatedAt: false });
-            changed = true;
-          });
+        } else if (snapshot.hasActiveRun === false && terminal.has(snapshot.status)) {
+          const terminalStatus = snapshot.status as 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
+          if (locallyActive && run.status === RemoteRunStatus.Reconciling && this.runtime.reconcileTerminalActiveTurn) {
+            const released = await this.runtime.reconcileTerminalActiveTurn(
+              sessionId,
+              gatewayRunId,
+              terminalStatus,
+              () => {
+                assertQueryCurrent();
+                if (payloadHash(this.store.remote.run(sessionId)) !== payloadHash(run)) {
+                  throw new Error('Recovery run state changed');
+                }
+              },
+            );
+            if (released) {
+              changed = true;
+            }
+          }
+          if (!changed && this.runtime.isSessionActive?.(sessionId) !== true) {
+            try {
+              assertQueryCurrent();
+            } catch {
+              return false;
+            }
+            if (payloadHash(this.store.remote.run(sessionId)) === payloadHash(run)) {
+              this.store.runSessionTransaction(() => {
+                this.store.remote.updateRun(sessionId, terminalStatus);
+                this.store.updateSession(sessionId, { status: terminalStatus === 'succeeded' ? 'completed' : terminalStatus === 'failed' ? 'error' : 'idle' }, { touchUpdatedAt: false });
+                changed = true;
+              });
+            }
+          }
         }
       }
       if (changed) {

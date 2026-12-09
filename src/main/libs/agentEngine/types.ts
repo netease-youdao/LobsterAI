@@ -303,6 +303,12 @@ export interface CoworkRuntime {
   getRecoveryGatewayProcessPid?(): number | undefined;
   querySessionRecovery?(sessionId: string, gatewayRunId?: string, writerPid?: number, beforeApply?: () => void): Promise<CoworkSessionRecoverySnapshot | null>;
   restoreSessionObservation?(sessionId: string, remoteRunId: string, snapshot: CoworkSessionRecoverySnapshot, beforeApply?: () => void): boolean;
+  reconcileTerminalActiveTurn?(
+    sessionId: string,
+    gatewayRunId: string,
+    status: 'succeeded' | 'failed' | 'cancelled' | 'interrupted',
+    beforeApply?: () => void,
+  ): Promise<boolean>;
   getContextUsage?(sessionId: string): Promise<CoworkContextUsage | null>;
   compactContext?(sessionId: string, startedAt?: number): Promise<{ compacted: boolean; reason?: string; usage?: CoworkContextUsage | null }>;
   /**

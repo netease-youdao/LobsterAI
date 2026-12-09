@@ -65,6 +65,7 @@ export function isAgentSafeToReap(candidate) {
   if (candidate.hasRunningJobs) return false;
   if (candidate.hasPendingInteractions) return false;
   if (candidate.hasActiveTerminalCommand) return false;
+  if (candidate.hasArmedGoal) return false;
   if (candidate.hasLiveSubagentChild) return false;
   if (candidate.hasLiveParentAgent) return false;
   return true;

@@ -510,6 +510,22 @@ test('settles a completed parent turn when all pending children have durably end
   };
   expect(await remoteTurnOperation(openCtx, { sessionId: 'parent', requestId: 'a' }, false))
     .toMatchObject({ status: 'running', hasActiveRun: true });
+
+  // Desktop stop (cancelDesktopTurn & inspectDesktopTurn) also settles when all children durably ended,
+  // both on a cold/reaped parent and on a live idle parent whose child already went cold.
+  expect(await remoteTurnOperation(coldCtx, { sessionId: 'parent', requestId: 'a' }, true, true))
+    .toMatchObject({ status: 'succeeded', hasActiveRun: false, canCancel: false, cancellableChildren: [] });
+  expect(await remoteTurnOperation(coldCtx, { sessionId: 'parent', requestId: 'a' }, false, true))
+    .toMatchObject({ status: 'succeeded', hasActiveRun: false, canCancel: false, cancellableChildren: [] });
+  expect(await remoteTurnOperation(liveCtx, { sessionId: 'parent', requestId: 'a' }, true, true))
+    .toMatchObject({ status: 'succeeded', hasActiveRun: false, canCancel: false, cancellableChildren: [] });
+  expect(await remoteTurnOperation(liveCtx, { sessionId: 'parent', requestId: 'a' }, false, true))
+    .toMatchObject({ status: 'succeeded', hasActiveRun: false, canCancel: false, cancellableChildren: [] });
+
+  // Cold parent + still-open child fails closed as unknown on desktop stop.
+  const coldOpenCtx = { get: (name: string) => name === 'sessionPersistence' ? makePersistence(openChildEvents) : undefined };
+  expect(await remoteTurnOperation(coldOpenCtx, { sessionId: 'parent', requestId: 'a' }, true, true))
+    .toMatchObject({ status: 'unknown' });
 });
 
 test('name-only activation requires a unique catalog entry from the current turn', () => {
