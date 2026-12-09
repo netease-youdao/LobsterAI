@@ -497,6 +497,16 @@ export const DshPluginEcosystemView: React.FC = () => {
     void dshHostService.openProfileDir();
   };
 
+  const handleOpenFullView = async () => {
+    setErrorMessage(null);
+    try {
+      const result = await dshHostService.openEcosystemView();
+      if (!result.ok) setErrorMessage(result.error || t('dshPluginsOpenFullViewFailed'));
+    } catch {
+      setErrorMessage(t('dshPluginsOpenFullViewFailed'));
+    }
+  };
+
   const hostHealthy = isHostPhaseHealthy(status?.phase);
   const statusDotClass =
     status?.phase === DshHostPhase.Ready
@@ -766,6 +776,7 @@ export const DshPluginEcosystemView: React.FC = () => {
                   const showPackageNameSub = title !== plugin.name;
                   const isHybrid = plugin.surface === DshPluginSurface.Hybrid;
                   const isWebOnly = plugin.surface === DshPluginSurface.WebOnly;
+                  const embeddedPanelId = plugin.isThemePlugin ? undefined : plugin.panelId;
                   const sidebarPlacement = sidebarPlacementByName[plugin.name];
                   const isRegistryUpdatable = isRegistryUpdatablePlugin(plugin);
                   const versionCheck = versionChecks[plugin.name];
@@ -938,13 +949,17 @@ export const DshPluginEcosystemView: React.FC = () => {
                                       <span>{t('dshPluginsVersionsToggle')}</span>
                                     </button>
                                   )}
-                                  {plugin.enabled && plugin.panelId && !plugin.isThemePlugin && (
+                                  {plugin.enabled && (embeddedPanelId || isWebOnly) && (
                                     <button
                                       type="button"
                                       onClick={() => {
+                                        if (!embeddedPanelId) {
+                                          void handleOpenFullView();
+                                          return;
+                                        }
                                         dispatchOpenEmbeddedPlugin({
                                           name: plugin.name,
-                                          panelId: plugin.panelId!,
+                                          panelId: embeddedPanelId,
                                           ...(plugin.panelKind ? { panelKind: plugin.panelKind } : {}),
                                           title,
                                           ...(plugin.icon ? { icon: plugin.icon } : {}),
@@ -952,7 +967,7 @@ export const DshPluginEcosystemView: React.FC = () => {
                                       }}
                                       className="inline-flex items-center gap-1 text-xs font-medium text-foreground underline underline-offset-2 transition-opacity hover:opacity-75"
                                     >
-                                      {t('dshPluginsOpenPluginPanel')}
+                                      {t(embeddedPanelId ? 'dshPluginsOpenPluginPanel' : 'dshPluginsEmbeddedOpenFullView')}
                                     </button>
                                   )}
                                 </div>
