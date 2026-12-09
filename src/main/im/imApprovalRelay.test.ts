@@ -63,7 +63,7 @@ describe('imApprovalRelay helpers', () => {
     expect(DEFAULT_IM_APPROVAL_TIMEOUT_MS).toBe(300_000);
     expect(prompt).toContain('bash: rm -rf ./tmp-cache');
     expect(prompt).toContain('300');
-    expect(prompt).toContain('1 或 同意');
+    expect(prompt).toContain('1（本次允许）');
   });
 });
 
@@ -88,12 +88,17 @@ describe('ImApprovalRelay', () => {
     const req1: PermissionRequest = {
       requestId: `${DSH_APPROVAL_REQUEST_ID_PREFIX}10`,
       toolName: 'bash',
-      toolInput: { command: 'git push', approvalScopeKey: 'shell:git-push' },
+      toolInput: {
+        command: 'git push origin sandbox',
+        reason: 'Potentially dangerous command requires confirmation (git-push): git push origin sandbox',
+        approvalScopeKey: 'shell:git-push',
+      },
     };
     runtime.emit('permissionRequest', 'session-1', req1);
 
     expect(relay.hasPendingApproval(queueKey)).toBe(true);
     expect(sendReply).toHaveBeenCalledTimes(1);
+    expect(sendReply).toHaveBeenCalledWith(expect.objectContaining({ text: expect.stringContaining('2 或 总是允许') }));
     expect(sendReply).toHaveBeenCalledWith(expect.objectContaining({
       platform: 'weixin',
       chatId: 'o9cq@im.wechat',
@@ -157,6 +162,31 @@ describe('ImApprovalRelay', () => {
       expect.objectContaining({ behavior: 'deny' }),
     );
 
+    relay.dispose();
+  });
+
+  test.each([
+    { approvalScopeKey: 'tool:write', reason: 'escalate sandbox to workspace-write: save screenshot script' },
+    { approvalScopeKey: 'tool:write', sandbox_permissions: 'workspace-write' },
+    { approvalScopeKey: 'shell:recursive-delete', dangerLevel: 'destructive' },
+    {},
+  ])('keeps one-time approval pending after a session reply', async (toolInput) => {
+    const runtime = new FakeRelayRuntime();
+    const sendReply = vi.fn(async () => {});
+    const relay = new ImApprovalRelay({ runtime, sendReply });
+    relay.registerActiveRoute({ sessionId: 'session-1', queueKey: 'queue', platform: 'popo',
+      instanceId: 'bot', chatId: 'peer', chatType: 'direct' });
+    const requestId = DSH_APPROVAL_REQUEST_ID_PREFIX + 'once';
+    runtime.emit('permissionRequest', 'session-1', { requestId, toolName: 'write', toolInput });
+    for (const reply of ['2', '总是允许']) {
+      expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({ text: expect.stringContaining('需逐次确认') }));
+      expect(sendReply).not.toHaveBeenLastCalledWith(expect.objectContaining({ text: expect.stringContaining('2 或') }));
+      await relay.tryHandleInboundReply('queue', { text: reply });
+      expect(relay.hasPendingApproval('queue')).toBe(true);
+      expect(runtime.respondToPermission).not.toHaveBeenCalled();
+    }
+    await relay.tryHandleInboundReply('queue', { text: '1' });
+    expect(runtime.respondToPermission).toHaveBeenCalledWith(requestId, { behavior: 'allow' });
     relay.dispose();
   });
 

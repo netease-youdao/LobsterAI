@@ -3,6 +3,7 @@
 // Feishu, DingTalk) while keeping desktop modal resolution and timeout
 // fail-closed guarantees in sync.
 
+import { canAllowApprovalForSession, isSandboxApproval } from '../../shared/cowork/approval';
 import {
   DSH_QUESTION_REQUEST_ID_PREFIX,
   DshApprovalPermissionAction,
@@ -208,6 +209,16 @@ export function formatImApprovalActionSummary(
   return { action, ...(reason ? { reason } : {}) };
 }
 
+function canAllowImApprovalForSession(request: PermissionRequest): boolean {
+  const input = request.toolInput;
+  const sandbox = readNonEmptyString(input?.sandboxPermissions) || readNonEmptyString(input?.sandbox_permissions);
+  return canAllowApprovalForSession(
+    readNonEmptyString(input?.approvalScopeKey),
+    input?.dangerLevel,
+    isSandboxApproval(sandbox, readNonEmptyString(input?.reason)),
+  );
+}
+
 export function formatImApprovalPrompt(
   request: PermissionRequest,
   timeoutMs: number,
@@ -224,7 +235,7 @@ export function formatImApprovalPrompt(
   }
   lines.push(
     '',
-    t('imApprovalReplyHint'),
+    t(canAllowImApprovalForSession(request) ? 'imApprovalReplyHint' : 'imApprovalOnceOnlyHint'),
     '',
     t('imApprovalTimeoutFooter', { seconds }),
   );
@@ -356,10 +367,11 @@ export class ImApprovalRelay {
     }
 
     let decision = parseImApprovalReply(event.text);
-    if (!decision) {
+    const canAllowSession = canAllowImApprovalForSession(pending.request);
+    if (!decision || (decision === ImApprovalDecision.AllowSession && !canAllowSession)) {
       await this.sendReplySafe(
         pending.route,
-        t('imApprovalInvalidReplyReminder'),
+        t(canAllowSession ? 'imApprovalInvalidReplyReminder' : 'imApprovalOnceOnlyHint'),
       );
       return {
         handled: true,

@@ -7,6 +7,7 @@ import {
   CommandDangerLevel,
   CommandDangerReason,
 } from '../../../common/commandDanger';
+import { canAllowApprovalForSession, isSandboxApproval } from '../../../shared/cowork/approval';
 import {
   DSH_AGENT_RULES_TOOL,
 } from '../../../shared/dshEngine/hostConstants';
@@ -266,10 +267,7 @@ export function buildPermissionModalPresentation(
   const workdir = readString(input, 'workdir', 'cwd')
     || (command ? extractCdDirectoryFromCommand(command) : '');
   const sandboxPermissions = readString(input, 'sandboxPermissions', 'sandbox_permissions');
-  const isSandboxEscalation = Boolean(
-    sandboxPermissions
-    || /sandbox|outside.*workspace|wider access/i.test(rawReason),
-  );
+  const isSandboxEscalation = isSandboxApproval(sandboxPermissions, rawReason);
 
   const detected = command
     ? analyzeCommandDanger(command)
@@ -363,9 +361,7 @@ export function buildPermissionModalPresentation(
     ? t('coworkApprovalAllowSessionHintScoped').replace('{scope}', dangerReasonText)
     : t('coworkApprovalAllowSessionHintGeneric');
 
-  const canAllowForSession = dangerLevel !== CommandDangerLevel.Destructive
-    && !isSandboxEscalation
-    && approvalScopeKey.length > 0;
+  const canAllowForSession = canAllowApprovalForSession(approvalScopeKey, dangerLevel, isSandboxEscalation);
 
   // One concise, non-redundant risk/context sentence for the approval card:
   // destructive/caution commands surface their specific consequence directly
