@@ -25,6 +25,7 @@ import { RemoteAgentError } from './remoteAgentCatalog';
 import { RemoteApprovalError } from './remoteApproval';
 import { type InboxEntry, RemoteApiError,RemoteBridge } from './remoteBridge';
 import { RemoteDisplayHealthFailure, type RemoteDisplayHealthResult, RemoteDisplayHealthStatus } from './remoteDisplayHealth';
+import { OwnershipClaimCapabilityState } from './remoteOwnershipClaimProbe';
 import { RemoteQuestionError } from './remoteQuestionService';
 import { RemoteStore } from './remoteStore';
 
@@ -588,6 +589,41 @@ describe('ownership association synchronization', () => {
     const { bridge } = claimed();
     bridge.owner = null;
     expect(bridge.associationSyncState({ kind: OwnershipTargetKind.Task, id: 'claimed-task' })).toBe(OwnershipSyncState.Pending);
+    bridge.stop();
+  });
+  it('decouples ownership claim capability snapshot from local cloudSync enabled flag while keeping remote admission gated', () => {
+    const { bridge, store } = claimed();
+    bridge.agentCatalog = {};
+    bridge.accountRoute = 'https://example.com';
+    bridge.accountRouteEpoch = 0;
+
+    // Before capabilities are fetched, snapshot is Unknown (do not misreport as server unsupported).
+    expect(bridge.getOwnershipClaimCapabilitySnapshot()).toEqual({
+      state: OwnershipClaimCapabilityState.Unknown,
+      fresh: false,
+    });
+    expect(bridge.isOwnershipClaimSupported()).toBe(true);
+    expect(bridge.ownershipSyncBlocked('claimed-task')).toBe(true);
+
+    // Once capabilities are verified as Supported, disabling local cloudSync still reports Supported
+    // for batch preview, while remote admission stays blocked.
+    bridge.ownershipClaimCapability = { environment: RemoteEnvironment.Test, owner, enabled: true };
+    bridge.lastCapabilityCheck = Date.now();
+    store.put(bridge.settingsKey(), { enabled: false, name: 'Desktop', settingsVersion: '1', workspaces: [] });
+    expect(bridge.getOwnershipClaimCapabilitySnapshot()).toEqual({
+      state: OwnershipClaimCapabilityState.Supported,
+      fresh: true,
+    });
+    expect(bridge.isOwnershipClaimSupported()).toBe(true);
+    expect(bridge.ownershipSyncBlocked('claimed-task')).toBe(true);
+
+    // Explicit server lack of agent_ownership_claim_v1 reports Unsupported.
+    bridge.ownershipClaimCapability = { environment: RemoteEnvironment.Test, owner, enabled: false };
+    expect(bridge.getOwnershipClaimCapabilitySnapshot()).toEqual({
+      state: OwnershipClaimCapabilityState.Unsupported,
+      fresh: true,
+    });
+    expect(bridge.isOwnershipClaimSupported()).toBe(false);
     bridge.stop();
   });
 });

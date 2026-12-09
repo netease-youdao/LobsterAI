@@ -813,6 +813,7 @@ import { RemoteInitializationError, RemoteInitializationRecovery } from './remot
 import { RemoteLocalGc } from './remote/remoteLocalGc';
 import { remoteNetworkBinaryDownload } from './remote/remoteNetworkProtocol';
 import { remoteNetworkTransport } from './remote/remoteNetworkTransport';
+import { RemoteOwnershipClaimProbe } from './remote/remoteOwnershipClaimProbe';
 import { remotePerformance, RemotePerformanceStage } from './remote/remotePerformanceLog';
 import { probeRemoteProfile } from './remote/remoteProfileProbe';
 import { normalizePublicationRoute } from './remote/remotePublicationOrigins';
@@ -6517,6 +6518,22 @@ if (!gotTheLock) {
         });
       },
     });
+    const ownershipClaimProbe = new RemoteOwnershipClaimProbe({
+      getOwner: () => (accountRuntimeReady ? getCurrentRemoteOwner() : null),
+      getApiBaseUrl: getServerApiBaseUrl,
+      getRouteEpoch: getRemoteRouteEpoch,
+      getBridgeCapability: ttlMs => remoteBridge?.getOwnershipClaimCapabilitySnapshot(ttlMs) ?? null,
+      request: async (owner, pathname, init) => {
+        if (!accountRuntimeReady || !sameOwner(owner, getCurrentRemoteOwner())) {
+          throw new Error('Account changed');
+        }
+        return fetchWithAuth(
+          `${getServerApiBaseUrl()}${pathname}`,
+          { ...init, headers: { ...getEnterpriseAccountHeaders(), ...init.headers } },
+          remoteNetworkTransport.queuedFetch,
+        );
+      },
+    });
     ownershipBatchAssociations = new OwnershipBatchAssociationService({
       store: getCoworkStore(),
       kv: getStore(),
@@ -6552,7 +6569,8 @@ if (!gotTheLock) {
         const state = readRemoteState();
         return Boolean(state.cloudSyncEnabled ?? state.enabled);
       },
-      isOwnershipClaimSupported: () => remoteBridge?.isOwnershipClaimSupported() ?? false,
+      isOwnershipClaimSupported: () => ownershipClaimProbe.isSupportedSync(),
+      probeOwnershipClaimSupported: () => ownershipClaimProbe.probeSupported(),
       onProgress: event => {
         if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
           mainWindow.webContents.send(OwnershipIpc.BatchProgress, event);
@@ -6588,6 +6606,7 @@ if (!gotTheLock) {
     let resumeHost = false;
     let resumeScheduler = false;
     const fence = (preserveCompanionLogin = false) => {
+      ownershipClaimProbe.reset();
       browserBridgeGeneration = crypto.randomUUID();
       desktopCompanionManager?.resetForAccountChange(preserveCompanionLogin);
       browserCredentialApprovalService?.clearAllGrants();

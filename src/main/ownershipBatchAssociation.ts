@@ -121,6 +121,7 @@ export interface BatchAssociationDependencies {
   waitingApprovalSessionIds?(): ReadonlySet<string>;
   isCloudSyncEnabled?(): boolean;
   isOwnershipClaimSupported?(): boolean;
+  probeOwnershipClaimSupported?(): Promise<boolean>;
   syncProgress?(): LegacySyncProgress | undefined;
   onProgress?(event: OwnershipBatchProgressEvent): void;
   afterChunkCommit?(sessionIds: string[]): void;
@@ -915,7 +916,6 @@ export class OwnershipBatchAssociationService {
     if (!actor.owner) return { ...base, reason: OwnershipErrorCode.AuthRequired };
 
     const owner = actor.owner;
-    const claimSupported = this.deps.isOwnershipClaimSupported?.() ?? true;
     const snapshot = this.createEvaluationSnapshot();
 
     let candidateAgentIds: string[] = [];
@@ -1002,6 +1002,22 @@ export class OwnershipBatchAssociationService {
             }
           }
         }
+      }
+    }
+
+    const hasAnonymousCandidateAgent = candidateAgentIds.some(
+      agentId => snapshot.agentRecords.get(agentId)?.ownerKind === AgentOwnerKind.Anonymous,
+    );
+    let claimSupported = this.deps.isOwnershipClaimSupported?.() ?? true;
+    if (hasAnonymousCandidateAgent && this.deps.probeOwnershipClaimSupported) {
+      try {
+        claimSupported = await this.deps.probeOwnershipClaimSupported();
+      } catch {
+        claimSupported = this.deps.isOwnershipClaimSupported?.() ?? true;
+      }
+      const latestActor = this.deps.actor();
+      if (latestActor.generation !== actor.generation || !sameOwner(latestActor.owner, owner)) {
+        return { ...base, reason: OwnershipErrorCode.AccountChanged };
       }
     }
 
