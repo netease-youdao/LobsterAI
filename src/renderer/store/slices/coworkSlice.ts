@@ -822,7 +822,7 @@ const coworkSlice = createSlice({
 
     setMessageTurnUsage(
       state,
-      action: PayloadAction<{ sessionId: string; messageId: string; turnUsage: CoworkTurnUsage }>,
+      action: PayloadAction<{ sessionId: string; messageId: string; turnUsage: CoworkTurnUsage | null }>,
     ) {
       const { sessionId, messageId, turnUsage } = action.payload;
       if (state.currentSession?.id !== sessionId) return;
@@ -832,6 +832,12 @@ const coworkSlice = createSlice({
         if (state.currentSession.leadingTurnUsage?.userMessageId === messageId) {
           state.currentSession.leadingTurnUsage.turnUsage = turnUsage;
         }
+        return;
+      }
+      if (turnUsage === null) {
+        if (!message.metadata) return;
+        const { turnUsage: _removed, ...rest } = message.metadata;
+        message.metadata = rest;
         return;
       }
       message.metadata = { ...message.metadata, turnUsage };

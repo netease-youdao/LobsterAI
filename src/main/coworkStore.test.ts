@@ -2863,3 +2863,93 @@ test('deleteSession snapshots active, bound, and archived DSH session IDs into l
   expect(db.prepare('SELECT 1 FROM local_dsh_session_bindings WHERE cowork_session_id = ?').get(session.id)).toBeUndefined();
   expect(db.prepare('SELECT 1 FROM local_dsh_excluded_sessions').get()).toBeUndefined();
 });
+
+test('reconcileStaleTurnUsages settles stopped partial snapshots and clears zero-billing failed placeholders idempotently', () => {
+  const sid = 'reconcile-stale-usage';
+  insertSession(sid);
+  const tracePartial = 'a'.repeat(32);
+  const traceFailed = 'b'.repeat(32);
+  const traceGenuineFailed = 'c'.repeat(32);
+
+  insertMessage('msg-partial', sid, 'user', 'stopped prompt', JSON.stringify({
+    llmTrace: { traceId: tracePartial, startedAt: 1_000 },
+    turnOutcome: 'stopped',
+    turnUsage: {
+      traceId: tracePartial,
+      status: 'partial',
+      billingScope: 'personal',
+      requestCount: 23,
+      failedRequestCount: 0,
+      models: ['deepseek-flash'],
+      creditsUsed: 51.428536,
+      displayCreditsUsed: 51.42,
+      uncachedInputTokens: 100,
+      cacheReadTokens: 200,
+      cacheWriteTokens: 0,
+      inputTokens: 300,
+      outputTokens: 50,
+      totalTokens: 350,
+      observedCompletedRequests: 23,
+      observedRequests: 24,
+      updatedAt: 10_000,
+    },
+  }), 1);
+
+  insertMessage('msg-failed-empty', sid, 'user', 'scheduled prompt', JSON.stringify({
+    llmTrace: { traceId: traceFailed, startedAt: 2_000 },
+    turnOutcome: 'failed',
+    turnUsage: {
+      traceId: traceFailed,
+      status: 'failed',
+      requestCount: 0,
+      failedRequestCount: 0,
+      models: [],
+      creditsUsed: 0,
+      uncachedInputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      observedCompletedRequests: 0,
+      updatedAt: 20_000,
+    },
+  }), 2);
+
+  insertMessage('msg-failed-real', sid, 'user', 'real prompt', JSON.stringify({
+    llmTrace: { traceId: traceGenuineFailed, startedAt: 3_000 },
+    turnOutcome: 'completed',
+    turnUsage: {
+      traceId: traceGenuineFailed,
+      status: 'failed',
+      requestCount: 0,
+      failedRequestCount: 0,
+      models: [],
+      creditsUsed: 0,
+      uncachedInputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      observedCompletedRequests: 2,
+      updatedAt: 30_000,
+    },
+  }), 3);
+
+  expect(store.reconcileStaleTurnUsages(200_000)).toEqual({ settled: 1, cleared: 1 });
+  expect(store.getMessage(sid, 'msg-partial')?.metadata?.turnUsage).toMatchObject({
+    status: 'settled',
+    requestCount: 23,
+    displayCreditsUsed: 51.42,
+  });
+  expect(store.getMessage(sid, 'msg-failed-empty')?.metadata?.turnUsage).toBeUndefined();
+  expect(store.getMessage(sid, 'msg-failed-empty')?.metadata?.llmTrace).toMatchObject({ traceId: traceFailed });
+  expect(store.getMessage(sid, 'msg-failed-real')?.metadata?.turnUsage).toMatchObject({
+    status: 'failed',
+    observedCompletedRequests: 2,
+  });
+
+  // Second run is a clean no-op.
+  expect(store.reconcileStaleTurnUsages(200_000)).toEqual({ settled: 0, cleared: 0 });
+});

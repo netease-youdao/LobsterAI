@@ -284,7 +284,11 @@ const sideChatSlice = createSlice({
       if (!target) return;
       target.content = content;
       if (metadata) {
-        target.metadata = { ...(target.metadata ?? {}), ...metadata };
+        const nextMetadata = { ...(target.metadata ?? {}), ...metadata };
+        if ('turnUsage' in metadata && (metadata.turnUsage === null || metadata.turnUsage === undefined)) {
+          delete nextMetadata.turnUsage;
+        }
+        target.metadata = nextMetadata;
       }
     },
 

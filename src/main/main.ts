@@ -3147,6 +3147,12 @@ const getCoworkStore = () => {
     if (cleaned > 0) {
       console.info(`[cowork-memory] Auto-deleted ${cleaned} non-personal/procedural memories`);
     }
+    const reconciledUsage = coworkStore.reconcileStaleTurnUsages();
+    if (reconciledUsage.settled > 0 || reconciledUsage.cleared > 0) {
+      console.log(
+        `[TurnUsage] Reconciled stale persisted usage snapshots: settled=${reconciledUsage.settled}, cleared=${reconciledUsage.cleared}.`,
+      );
+    }
   }
   return coworkStore;
 };
@@ -6796,6 +6802,15 @@ if (!gotTheLock) {
     };
   });
 
+  const isTraceOwnedByCurrentAccount = (message: CoworkMessage): boolean => {
+    const persisted = message.metadata?.llmTrace?.usageContext;
+    if (!persisted) return false;
+    const scope = getCurrentMediaAccountScope();
+    return Boolean(scope)
+      && persisted.ownerAccountKey === scope.ownerAccountKey
+      && persisted.serverBaseUrl === getServerApiBaseUrl();
+  };
+
   coworkTurnUsageService = new CoworkTurnUsageService({
     getStore: () => getCoworkStore(),
     captureSessionAccess: sessionId => {
@@ -6807,6 +6822,7 @@ if (!gotTheLock) {
     getSessionKey: getAuthSessionKey,
     isTurnActive: (sessionId, messageId) => Boolean(coworkEngineRouter?.isSessionActive(sessionId))
       && getCoworkStore().getLatestUserMessage(sessionId)?.id === messageId,
+    isTraceOwnedByCurrentAccount,
     buildServerUrl: pathWithQuery => appendKeyfromQuery(`${getServerApiBaseUrl()}${pathWithQuery}`),
     getTraceStats: getModelAuthProxyTraceStats,
     claimNativeRunTurnUsage,
@@ -6850,6 +6866,7 @@ if (!gotTheLock) {
     getSessionKey: getAuthSessionKey,
     isTurnActive: (sideChatId, messageId) => Boolean(dshBootstrap?.sideChatManager.isSideChatActive(sideChatId))
       && dshBootstrap?.sideChatStore.getLatestUserMessage(sideChatId)?.id === messageId,
+    isTraceOwnedByCurrentAccount,
     buildServerUrl: pathWithQuery => appendKeyfromQuery(`${getServerApiBaseUrl()}${pathWithQuery}`),
     getTraceStats: getModelAuthProxyTraceStats,
     emitTurnUsage: (event) => {

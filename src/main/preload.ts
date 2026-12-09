@@ -1250,11 +1250,11 @@ contextBridge.exposeInMainWorld('electron', {
       return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamGoal, handler);
     },
     onStreamTurnUsage: (
-      callback: (data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage }) => void,
+      callback: (data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage | null }) => void,
     ) => {
       const handler = (
         _event: Electron.IpcRendererEvent,
-        data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage },
+        data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage | null },
       ) => callback(data);
       ipcRenderer.on(CoworkIpcChannel.StreamTurnUsage, handler);
       return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamTurnUsage, handler);
