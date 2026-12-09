@@ -4,6 +4,34 @@
  */
 
 const MAX_DSH_TIMEOUT_MS = 2_147_483_647;
+const DEFAULT_MCP_RECONNECT = Object.freeze({
+  enabled: true,
+  initialDelayMs: 1_000,
+  maxDelayMs: 10_000,
+  maxAttempts: 3,
+});
+
+/**
+ * Normalize optional reconnect config into the exact shape accepted by
+ * `@deepseek-ai/dsh-mcp-client`'s `resolveReconnectPolicy`, falling back to
+ * bounded defaults so broken/unauthorized MCP servers do not churn for minutes.
+ * @param {unknown} raw
+ * @returns {{ enabled: boolean, initialDelayMs: number, maxDelayMs: number, maxAttempts: number }}
+ */
+function normalizeReconnectConfig(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...DEFAULT_MCP_RECONNECT };
+  }
+  const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_MCP_RECONNECT.enabled;
+  const initialDelayMs = normalizeTimeoutMs(raw.initialDelayMs) ?? DEFAULT_MCP_RECONNECT.initialDelayMs;
+  const rawMaxDelayMs = normalizeTimeoutMs(raw.maxDelayMs) ?? DEFAULT_MCP_RECONNECT.maxDelayMs;
+  const maxDelayMs = Math.max(initialDelayMs, rawMaxDelayMs);
+  const maxAttempts =
+    typeof raw.maxAttempts === 'number' && Number.isFinite(raw.maxAttempts) && raw.maxAttempts >= 1
+      ? Math.min(Math.floor(raw.maxAttempts), 10)
+      : DEFAULT_MCP_RECONNECT.maxAttempts;
+  return { enabled, initialDelayMs, maxDelayMs, maxAttempts };
+}
 
 /**
  * Normalize a positive finite timeout value to DSH's valid timer range.
@@ -68,6 +96,7 @@ export function normalizeMcpServerEntry(entry) {
   const transport = entry.transport === 'streamable-http' ? 'streamable-http' : 'stdio';
   const startupTimeoutMs = normalizeTimeoutMs(entry.startupTimeoutMs);
   const toolCallTimeoutMs = normalizeTimeoutMs(entry.toolCallTimeoutMs);
+  const reconnect = normalizeReconnectConfig(entry.reconnect);
 
   if (transport === 'stdio') {
     const command = String(entry.command || '').trim();
@@ -80,6 +109,7 @@ export function normalizeMcpServerEntry(entry) {
       args: Array.isArray(entry.args) ? entry.args.map(String) : [],
       env: normalizeStringRecord(entry.env),
       cwd: typeof entry.cwd === 'string' ? entry.cwd : '',
+      reconnect,
       ...(startupTimeoutMs !== undefined ? { startupTimeoutMs } : {}),
       ...(toolCallTimeoutMs !== undefined ? { toolCallTimeoutMs } : {}),
     };
@@ -100,6 +130,7 @@ export function normalizeMcpServerEntry(entry) {
     transport: 'streamable-http',
     url,
     headers: normalizeStringRecord(entry.headers),
+    reconnect,
     ...(startupTimeoutMs !== undefined ? { startupTimeoutMs } : {}),
     ...(toolCallTimeoutMs !== undefined ? { toolCallTimeoutMs } : {}),
   };
