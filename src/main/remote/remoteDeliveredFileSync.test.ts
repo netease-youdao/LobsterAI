@@ -101,6 +101,7 @@ function fixture() {
     resultError?: boolean;
     resultRunId?: string;
     toolName?: string;
+    toolResult?: string;
     withoutTools?: boolean;
     assistantText?: string;
     status?: 'succeeded' | 'failed';
@@ -110,7 +111,7 @@ function fixture() {
       message('tool-use', 'tool_use', 'Using tool: exec', {
         toolName: options.toolName ?? 'exec', toolUseId: 'exec-1', toolInput: { command: 'python generate_report.py' },
       });
-      message('tool-result', 'tool_result', 'Finished', {
+      message('tool-result', 'tool_result', options.toolResult ?? 'Finished', {
         toolUseId: 'exec-1', isFinal: options.resultFinal ?? true, isStreaming: false, isError: options.resultError ?? false,
         remoteRunId: options.resultRunId ?? 'run1',
         toolResultDetails: exitCode === null ? {} : { exitCode },
@@ -132,6 +133,60 @@ function fixture() {
 }
 
 describe('delivered files require live preparation and current successful-run evidence', () => {
+  test.each(['deliver', 'changed', 'no producer', 'later turn', 'reset', 'unrelated file', 'owner changed', 'damaged history'] as const)(
+    'handles a presentation linked after an unsuccessful turn (%s)', async scenario => {
+      const f = fixture();
+      const deck = path.join(f.workspace, '自我介绍.pptx');
+      const original = path.join(f.workspace, 'existing.pptx');
+      f.write('pre-existing', original);
+      await f.prepare();
+      f.write('generated slides', deck);
+      f.write('draft slides', path.join(f.workspace, 'draft.pptx'));
+      f.finish({ status: 'failed', withoutTools: scenario === 'no producer', assistantText: '',
+        toolResult: scenario === 'unrelated file' ? 'saved other-自我介绍.pptx' : 'saved 自我介绍.pptx' });
+      await f.collect();
+      expect(f.accept).not.toHaveBeenCalled();
+      if (scenario === 'damaged history') f.db.prepare("UPDATE remote_state SET value='{' WHERE key='runHistory:s:run1'").run();
+      if (scenario === 'owner changed') { f.switchAccount(otherOwner); f.switchAccount(owner); }
+      if (scenario === 'reset') f.sync.clear();
+      f.store.beginRun('s', 'next');
+      await f.prepare();
+      if (scenario === 'changed') {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        f.write('replaced slides', deck);
+      }
+      if (scenario === 'later turn') {
+        f.store.updateRun('s', 'succeeded');
+        f.store.beginRun('s', 'third');
+        await f.prepare();
+      }
+      const runId = f.store.run('s')!.runId;
+      f.message('reply', 'assistant', `[slides](${deck}) [existing](${original})`, { remoteRunId: runId });
+      f.store.updateRun('s', 'succeeded');
+      await f.collect({ ...policy, types: [{ ...policy.types[0], category: 'document', extensions: ['pptx'] }] });
+      expect(f.accept.mock.calls.map(call => call.slice(1, 4))).toEqual(scenario === 'deliver' ? [['reply', runId, deck]] : []);
+    });
+
+  test('a damaged previous run cannot interrupt ordinary current-run deliveries', async () => {
+    const f = fixture();
+    await f.prepare();
+    f.finish({ status: 'failed', assistantText: '' });
+    await f.collect();
+    f.store.beginRun('s', 'next');
+    await f.prepare();
+    f.db.prepare("UPDATE remote_state SET value='{' WHERE key='runHistory:s:run1'").run();
+    const deck = path.join(f.workspace, 'current.pptx');
+    f.write('current slides', deck);
+    f.write();
+    f.message('call2', 'tool_use', '', { remoteRunId: 'next', toolName: 'exec', toolUseId: 'build' });
+    f.message('result2', 'tool_result', '', { remoteRunId: 'next', toolUseId: 'build', isFinal: true, toolResultDetails: { exitCode: 0 } });
+    f.message('reply2', 'assistant', `[deck](${deck}) [notes](${f.source})`, { remoteRunId: 'next' });
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2);
+    try { f.store.updateRun('s', 'succeeded'); } finally { now.mockRestore(); }
+    await f.collect({ ...policy, types: [...policy.types, { ...policy.types[0], category: 'document', extensions: ['pptx'] }] });
+    expect(f.accept.mock.calls.map(call => call[3])).toEqual([deck, f.source]);
+  });
+
   test('collects only the linked image saved by the successful generation tool in this run', async () => {
     const f = fixture();
     await f.prepare();
