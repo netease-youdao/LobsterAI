@@ -4,9 +4,13 @@ final class RemoteMathPlaceholderProcessorTests: XCTestCase {
     func testRemoteFileStatusBeforeAndAfterPublication() {
         typealias Status = RemoteMarkdownArtifactLinkContext.Availability
         XCTAssertEqual(Status.remoteFile("desktop_only", reason: nil), .notSynced)
+        XCTAssertEqual(Status.remoteFile("desktop_only", reason: ""), .notSynced)
         XCTAssertEqual(Status.remoteFile("desktop_only", reason: "upload_pending"), .syncing)
-        for phase in ["pending", "uploading", "validating"] {
+        XCTAssertEqual(Status.remoteFile("desktop_only", reason: "UPLOAD_PENDING"), .syncing)
+        XCTAssertEqual(Status.remoteFile("desktop_only", reason: "SYNC_PENDING"), .syncing)
+        for phase in ["pending", "uploading", "validating", "UPLOADING"] {
             XCTAssertEqual(Status.remoteFile("desktop_only", reason: nil, syncState: phase), .syncing)
+            XCTAssertEqual(Status.remoteFile("desktop_only", reason: "", syncState: phase), .syncing)
         }
         XCTAssertEqual(Status.remoteFile("desktop_only", reason: "FILE_TYPE_NOT_ALLOWED"), .desktopOnly)
         XCTAssertEqual(Status.remoteFile("missing", reason: nil), .unavailable)

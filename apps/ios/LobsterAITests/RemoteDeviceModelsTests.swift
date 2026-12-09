@@ -520,6 +520,36 @@ final class RemoteDeviceModelsTests: XCTestCase {
         XCTAssertEqual(win.metadataSummary, "Windows · v2.0.0")
     }
 
+    func testDesktopDeviceHasSameInteractiveStateIgnoresOnlineLastSeenHeartbeat() {
+        let onlineA = RemoteDesktopDevice(
+            deviceId: "mac", name: "Work Mac", hostName: "MacBook-Pro.local", instanceLabel: "default",
+            platform: "darwin", appVersion: "1.4.2", metadataVersion: "1", protocolVersion: 1,
+            connectionStatus: "online", connectionBlockReason: nil, lastSeenAt: "2026-12-09T17:00:00Z",
+            remoteEnabled: true, syncStatus: "synced", capabilities: ["session.read", "session.continue"], grant: nil
+        )
+        let onlineB = RemoteDesktopDevice(
+            deviceId: "mac", name: "Work Mac", hostName: "MacBook-Pro.local", instanceLabel: "default",
+            platform: "darwin", appVersion: "1.4.2", metadataVersion: "1", protocolVersion: 1,
+            connectionStatus: "online", connectionBlockReason: nil, lastSeenAt: "2026-12-09T17:00:30Z",
+            remoteEnabled: true, syncStatus: "synced", capabilities: ["session.read", "session.continue"], grant: nil
+        )
+        let offlineA = RemoteDesktopDevice(
+            deviceId: "mac", name: "Work Mac", hostName: "MacBook-Pro.local", instanceLabel: "default",
+            platform: "darwin", appVersion: "1.4.2", metadataVersion: "1", protocolVersion: 1,
+            connectionStatus: "offline", connectionBlockReason: nil, lastSeenAt: "2026-12-09T17:00:00Z",
+            remoteEnabled: true, syncStatus: "synced", capabilities: ["session.read", "session.continue"], grant: nil
+        )
+        let offlineB = RemoteDesktopDevice(
+            deviceId: "mac", name: "Work Mac", hostName: "MacBook-Pro.local", instanceLabel: "default",
+            platform: "darwin", appVersion: "1.4.2", metadataVersion: "1", protocolVersion: 1,
+            connectionStatus: "offline", connectionBlockReason: nil, lastSeenAt: "2026-12-09T17:00:30Z",
+            remoteEnabled: true, syncStatus: "synced", capabilities: ["session.read", "session.continue"], grant: nil
+        )
+        XCTAssertTrue(onlineA.hasSameInteractiveState(as: onlineB))
+        XCTAssertFalse(onlineA.hasSameInteractiveState(as: offlineA))
+        XCTAssertFalse(offlineA.hasSameInteractiveState(as: offlineB))
+    }
+
     private func mobileSnapshot(
         used: Int?, limit: Int = 3, occupiesSlot: Bool = false,
         presenceAvailable: Bool = true, state: String = "not_connected"

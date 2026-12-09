@@ -2688,6 +2688,7 @@ private struct RemoteConversationDetail: View {
         showsFooter: Bool = true,
         responseHasTerminalContent: Bool = false,
         responseBlocks: [RemoteResponseBlock] = [],
+        responseMessageIDs: Set<String> = [],
         suppressedBlockIds: Set<String> = [],
         suppressStreamingIndicator: Bool = false,
         usage: RemoteTurnUsage? = nil
@@ -2770,7 +2771,14 @@ private struct RemoteConversationDetail: View {
                         }
                         if !artifacts.isEmpty {
                             let trailingText = assistantCopyText(value)
-                            artifactCards(artifacts, trailingReplyTexts: trailingText.isEmpty ? [] : [trailingText])
+                            let artifactMessageIDs = responseMessageIDs
+                                .union(responseBlocks.map(\.messageId))
+                                .union([value.messageId])
+                            artifactCards(
+                                artifacts,
+                                messageIDs: artifactMessageIDs,
+                                trailingReplyTexts: trailingText.isEmpty ? [] : [trailingText]
+                            )
                         }
                         if showsStreamingIndicator && !suppressStreamingIndicator { streamingLabel }
                     }
@@ -2810,12 +2818,14 @@ private struct RemoteConversationDetail: View {
             in: sections, isInProgress: responseInProgress, tools: tools, hasTerminalNotice: hasTerminalNotice
         )
         let lastMessageSectionID = presentation.trailingAnswerID
+        let turnMessageIDs = Set(items.map(\.id))
         return VStack(alignment: .leading, spacing: 2) {
             RemoteResponseProcessView(presentation: presentation,
                                       title: RemoteActivityPresentation.completedProcessTitle(
                                           duration: processDuration, includesProcessLabel: hasTerminalNotice
                                       )) { displayed, expandedProcess in
                 responseSections(displayed, responseBlocks: responseBlocks,
+                                 responseMessageIDs: turnMessageIDs,
                                  latestUser: latestUser, isActive: responseIsActive && !expandedProcess,
                                  responseHasTerminalContent: responseHasTerminalContent,
                                  lastMessageSectionID: expandedProcess ? nil : lastMessageSectionID,
@@ -2845,13 +2855,14 @@ private struct RemoteConversationDetail: View {
                 )
             }
             if lastMessageSectionID == nil && !artifacts.isEmpty {
-                artifactCards(artifacts, trailingReplyTexts: [])
+                artifactCards(artifacts, messageIDs: turnMessageIDs, trailingReplyTexts: [])
             }
         }
     }
 
     private func responseSections(
         _ sections: [RemoteResponseSection], responseBlocks: [RemoteResponseBlock],
+        responseMessageIDs: Set<String> = [],
         latestUser: RemoteMessage?, isActive: Bool,
         responseHasTerminalContent: Bool, lastMessageSectionID: String?,
         showsFooter: Bool,
@@ -2867,7 +2878,8 @@ private struct RemoteConversationDetail: View {
                 message(item, artifacts: section.id == lastMessageSectionID ? artifacts : [], latestUser: latestUser,
                         showsFooter: showsFooter && section.id == lastMessageSectionID,
                         responseHasTerminalContent: responseHasTerminalContent,
-                        responseBlocks: responseBlocks, suppressedBlockIds: suppressed,
+                        responseBlocks: responseBlocks, responseMessageIDs: responseMessageIDs,
+                        suppressedBlockIds: suppressed,
                         suppressStreamingIndicator: suppressStreamingIndicator,
                         usage: section.id == lastMessageSectionID ? usage : nil)
             } else {
@@ -3021,10 +3033,12 @@ private struct RemoteConversationDetail: View {
                 } ?? false
             )
             let blockArtifacts = responseBlocks.map { $0.block }.filter { $0.type == "artifact" }
+            let responseMessageIDs = Set(responseBlocks.map(\.messageId)).union([messageId])
             RemoteReplyBlockView(
                 viewModel: viewModel,
                 block: value,
                 responseArtifacts: blockArtifacts,
+                responseMessageIDs: responseMessageIDs,
                 pairedToolOutput: pairedOutput,
                 toolState: toolState,
                 allowsToolActivity: allowsToolActivity,
@@ -3036,65 +3050,131 @@ private struct RemoteConversationDetail: View {
                 prefersSmoothReveal: prefersSmoothReveal,
                 onExpansionChanged: onExpansionChanged,
                 onOpenArtifactLink: { artifactId in
-                    openArtifactFromMarkdownLink(artifactId, responseArtifacts: blockArtifacts)
+                    openArtifactFromMarkdownLink(
+                        artifactId,
+                        responseArtifacts: blockArtifacts,
+                        messageIDs: responseMessageIDs
+                    )
                 }
             )
         }
     }
 
-    private func deliverableStatusOverride(for artifact: RemoteContentBlock) -> String? {
-        if artifact.availability == "missing" { return L10n.text("artifact.status.missing") }
-        if artifact.availability != "ready" && (artifact.reason == "upload_failed" || artifact.reason == "storage_unavailable") {
+    private func deliverableStatusOverride(
+        for artifact: RemoteContentBlock,
+        manifest: RemoteArtifact? = nil
+    ) -> String? {
+        let nonReadyManifestAvailability = manifest?.availability == "ready" ? nil : manifest?.availability
+        let effectiveAvailability = (artifact.availability == "ready"
+            ? artifact.availability
+            : (nonReadyManifestAvailability ?? artifact.availability))?.lowercased()
+        if effectiveAvailability == "missing" { return L10n.text("artifact.status.missing") }
+        let normalizedReason = (manifest?.reason ?? artifact.reason)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if effectiveAvailability != "ready"
+            && (normalizedReason == "upload_failed" || normalizedReason == "storage_unavailable") {
             return L10n.text("artifact.status.syncUnavailable")
         }
         return nil
     }
 
-    private func remoteDeliverableItem(for artifact: RemoteContentBlock) -> ConversationDeliverableItem {
-        let manifest = artifact.artifactId.flatMap { id in
-            viewModel.artifacts.first { $0.sessionId == currentSession.sessionId && $0.artifactId == id }
+    private func resolvedManifest(for artifact: RemoteContentBlock) -> RemoteArtifact? {
+        RemoteArtifact.matchingManifest(
+            for: artifact,
+            sessionId: currentSession.sessionId,
+            in: viewModel.artifacts
+        )
+    }
+
+    private func promotedReadyManifest(for artifact: RemoteContentBlock, messageIDs: Set<String>) -> RemoteArtifact? {
+        guard let manifest = resolvedManifest(for: artifact),
+              manifest.canPromotePlaceholder(artifact, inMessageIDs: messageIDs) else {
+            return nil
         }
-        let sizeBytes = artifact.sizeBytes.flatMap(Int64.init) ?? manifest?.latest?.validatedSize
-        let mimeType = artifact.mimeType ?? manifest?.latest?.mimeType
-        let fileName = artifact.name ?? manifest?.latest?.fileName ?? manifest?.name ?? L10n.source("文件")
-        let canOpen = canReadArtifact(artifact)
+        return manifest
+    }
+
+    private func remoteDeliverableItem(
+        for artifact: RemoteContentBlock,
+        messageIDs: Set<String> = []
+    ) -> ConversationDeliverableItem {
+        let manifest = resolvedManifest(for: artifact)
+        let promoted = manifest.flatMap { $0.canPromotePlaceholder(artifact, inMessageIDs: messageIDs) ? $0 : nil }
+        let nonReadyManifestAvailability = manifest?.availability == "ready" ? nil : manifest?.availability
+        let effectiveAvailability = promoted != nil
+            ? "ready"
+            : (artifact.availability == "ready" ? "ready" : (nonReadyManifestAvailability ?? artifact.availability))
+        let effectiveReason = promoted != nil
+            ? nil
+            : (artifact.availability == "ready" ? artifact.reason : (manifest?.reason ?? artifact.reason))
+        let sizeBytes = promoted?.latest?.validatedSize ?? artifact.sizeBytes.flatMap(Int64.init) ?? manifest?.latest?.validatedSize
+        let mimeType = promoted?.latest?.mimeType ?? artifact.mimeType ?? manifest?.latest?.mimeType
+        let fileName = promoted?.latest?.fileName ?? artifact.name ?? manifest?.latest?.fileName ?? manifest?.name ?? L10n.source("文件")
+        let canOpen = canReadArtifact(artifact, messageIDs: messageIDs)
+        let transferState: RemoteArtifactTransferState?
+        if let promoted = promoted, let version = promoted.latest?.artifactVersion {
+            transferState = viewModel.artifactState(artifactId: promoted.artifactId, version: version)
+                ?? viewModel.artifactState(for: artifact)
+        } else {
+            transferState = viewModel.artifactState(for: artifact)
+        }
         return ConversationDeliverableItem(
             id: artifact.artifactId ?? artifact.id,
             fileName: fileName,
             mimeType: mimeType,
             sizeBytes: sizeBytes,
-            availability: .remoteFile(artifact.availability, reason: artifact.reason, syncState: manifest?.syncState),
-            statusText: deliverableStatusOverride(for: artifact),
+            availability: .remoteFile(
+                effectiveAvailability,
+                reason: effectiveReason,
+                syncState: manifest?.syncState
+            ),
+            statusText: promoted != nil ? nil : deliverableStatusOverride(for: artifact, manifest: manifest),
             canOpen: canOpen,
-            transferState: viewModel.artifactState(for: artifact)
+            transferState: transferState
         )
     }
 
-    private func artifactCards(_ values: [RemoteContentBlock], trailingReplyTexts: [String] = []) -> some View {
+    private func artifactCards(
+        _ values: [RemoteContentBlock],
+        messageIDs: Set<String> = [],
+        trailingReplyTexts: [String] = []
+    ) -> some View {
         let byID = Dictionary(values.map { ($0.artifactId ?? $0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let items = values.map(remoteDeliverableItem(for:))
+        let items = values.map { remoteDeliverableItem(for: $0, messageIDs: messageIDs) }
         return ConversationDeliverablesSection(
             items: items,
             trailingReplyTexts: trailingReplyTexts,
             exportingID: exportingArtifactID,
             onOpen: { item in
                 guard let block = byID[item.id] else { return }
-                guard canReadArtifact(block) else {
-                    showCommandToast(item.unavailableFeedbackMessage)
+                if canReadArtifactBlockDirectly(block) {
+                    present(block, latest: false)
                     return
                 }
-                present(block, latest: false)
+                if let manifest = promotedReadyManifest(for: block, messageIDs: messageIDs),
+                   viewModel.supportsArtifactDownload(for: currentSession) {
+                    present(manifest, entry: "message")
+                    return
+                }
+                showCommandToast(item.unavailableFeedbackMessage)
             },
             onExport: { item in
-                guard let block = byID[item.id], canReadArtifact(block) else { return }
-                exportArtifactBlock(block)
+                guard let block = byID[item.id] else { return }
+                if canReadArtifactBlockDirectly(block) {
+                    exportArtifactBlock(block)
+                    return
+                }
+                if let manifest = promotedReadyManifest(for: block, messageIDs: messageIDs),
+                   viewModel.supportsArtifactDownload(for: currentSession) {
+                    exportArtifactManifest(manifest, itemID: item.id)
+                }
             },
             loadImageThumbnail: { item, completion in
-                guard let block = byID[item.id], canReadArtifact(block) else {
+                guard let block = byID[item.id] else {
                     completion(nil)
                     return
                 }
-                viewModel.openArtifact(block, sessionId: currentSession.sessionId, latest: false) { result in
+                let decodeThumbnail: (Result<RemoteDownloadedArtifact, Error>) -> Void = { result in
                     guard case .success(let file) = result else {
                         completion(nil)
                         return
@@ -3104,38 +3184,47 @@ private struct RemoteConversationDetail: View {
                         DispatchQueue.main.async { completion(image) }
                     }
                 }
+                if canReadArtifactBlockDirectly(block) {
+                    viewModel.openArtifact(block, sessionId: currentSession.sessionId, latest: false, completion: decodeThumbnail)
+                } else if let manifest = promotedReadyManifest(for: block, messageIDs: messageIDs),
+                          viewModel.supportsArtifactDownload(for: currentSession) {
+                    viewModel.openArtifact(manifest, purpose: .content, completion: decodeThumbnail)
+                } else {
+                    completion(nil)
+                }
             }
         )
     }
 
-    private func openArtifactFromMarkdownLink(_ artifactId: String, responseArtifacts: [RemoteContentBlock]) {
+    private func openArtifactFromMarkdownLink(
+        _ artifactId: String,
+        responseArtifacts: [RemoteContentBlock],
+        messageIDs: Set<String> = []
+    ) {
         if let block = responseArtifacts.first(where: { $0.artifactId == artifactId || $0.id == artifactId }) {
-            let item = remoteDeliverableItem(for: block)
-            guard canReadArtifact(block) else {
-                showCommandToast(item.unavailableFeedbackMessage)
+            let item = remoteDeliverableItem(for: block, messageIDs: messageIDs)
+            if canReadArtifactBlockDirectly(block) {
+                present(block, latest: false, entry: "markdown_link")
                 return
             }
-            present(block, latest: false, entry: "markdown_link")
+            if let manifest = promotedReadyManifest(for: block, messageIDs: messageIDs),
+               viewModel.supportsArtifactDownload(for: currentSession) {
+                present(manifest, entry: "markdown_link")
+                return
+            }
+            showCommandToast(item.unavailableFeedbackMessage)
             return
         }
-        if let manifest = viewModel.artifacts.first(where: { $0.sessionId == currentSession.sessionId && $0.artifactId == artifactId }) {
+        if let manifest = viewModel.artifacts.first(where: {
+            $0.sessionId == currentSession.sessionId && ($0.artifactId == artifactId || $0.localArtifactId == artifactId)
+        }) {
             guard manifest.availability == "ready", manifest.latest != nil else {
                 showCommandToast(RemoteMarkdownArtifactLinkContext.Availability.remoteFile(
                     manifest.availability, reason: manifest.reason, syncState: manifest.syncState
                 ).linkFeedback)
                 return
             }
-            let analytics = AppAnalytics.beginUserAction(.file, [.operation: "preview", .page: "conversation",
-                .resourceSource: "artifact", .entry: "markdown_link", .versionMode: "latest"])
-            viewModel.openArtifact(manifest, purpose: .preview) { result in
-                analytics.finish(result, success: "ready")
-                switch result {
-                case .success(let file):
-                    presentPreview(ConversationArtifactPreviewItem(file: file), source: "markdown_link")
-                case .failure(let error):
-                    showCommandToast(error.localizedDescription)
-                }
-            }
+            present(manifest, entry: "markdown_link")
             return
         }
         showCommandToast(L10n.text("artifact.link.unavailable"))
@@ -3148,31 +3237,68 @@ private struct RemoteConversationDetail: View {
         let analytics = AppAnalytics.beginUserAction(.file, [.operation: "export", .page: "conversation",
             .resourceSource: "artifact", .entry: "message", .versionMode: block.referenceMode == "pinned" ? "pinned" : "latest"])
         viewModel.openArtifact(block, sessionId: currentSession.sessionId, latest: false, purpose: .export) { result in
-            switch result {
-            case .failure(let error):
-                analytics.fail(error)
+            finishArtifactExport(result, analytics: analytics)
+        }
+    }
+
+    private func exportArtifactManifest(_ manifest: RemoteArtifact, itemID: String) {
+        guard exportingArtifactID == nil else { return }
+        exportingArtifactID = itemID
+        let analytics = AppAnalytics.beginUserAction(.file, [.operation: "export", .page: "conversation",
+            .resourceSource: "artifact", .entry: "message", .versionMode: "latest"])
+        viewModel.openArtifact(manifest, purpose: .export) { result in
+            finishArtifactExport(result, analytics: analytics)
+        }
+    }
+
+    private func finishArtifactExport(
+        _ result: Result<RemoteDownloadedArtifact, Error>,
+        analytics: AnalyticsUserAction
+    ) {
+        switch result {
+        case .failure(let error):
+            analytics.fail(error)
+            exportingArtifactID = nil
+            showCommandToast(error.localizedDescription)
+        case .success(let file):
+            ConversationArtifactPreviewItem(file: file).prepareExport { exportResult in
+                analytics.finish(exportResult, success: "ready")
                 exportingArtifactID = nil
-                showCommandToast(error.localizedDescription)
-            case .success(let file):
-                ConversationArtifactPreviewItem(file: file).prepareExport { exportResult in
-                    analytics.finish(exportResult, success: "ready")
-                    exportingArtifactID = nil
-                    switch exportResult {
-                    case .success(let prepared):
-                        previewExportDirectory = prepared.directory
-                        previewExport = RemoteArtifactExport(url: prepared.url)
-                    case .failure(let error):
-                        showCommandToast(error.localizedDescription)
-                    }
+                switch exportResult {
+                case .success(let prepared):
+                    previewExportDirectory = prepared.directory
+                    previewExport = RemoteArtifactExport(url: prepared.url)
+                case .failure(let error):
+                    showCommandToast(error.localizedDescription)
                 }
             }
         }
     }
 
-    private func canReadArtifact(_ block: RemoteContentBlock) -> Bool {
+    private func canReadArtifactBlockDirectly(_ block: RemoteContentBlock) -> Bool {
         block.availability == "ready" && block.artifactId != nil
             && viewModel.supportsArtifactDownload(for: currentSession)
             && (block.referenceMode != "pinned" || block.artifactVersion != nil)
+    }
+
+    private func canReadArtifact(_ block: RemoteContentBlock, messageIDs: Set<String> = []) -> Bool {
+        if canReadArtifactBlockDirectly(block) { return true }
+        return viewModel.supportsArtifactDownload(for: currentSession)
+            && promotedReadyManifest(for: block, messageIDs: messageIDs) != nil
+    }
+
+    private func present(_ manifest: RemoteArtifact, entry: String) {
+        let analytics = AppAnalytics.beginUserAction(.file, [.operation: "preview", .page: "conversation",
+            .resourceSource: "artifact", .entry: entry, .versionMode: "latest"])
+        viewModel.openArtifact(manifest, purpose: .preview) { result in
+            analytics.finish(result, success: "ready")
+            switch result {
+            case .success(let file):
+                presentPreview(ConversationArtifactPreviewItem(file: file), source: entry == "markdown_link" ? "markdown_link" : "message_artifact")
+            case .failure(let error):
+                showCommandToast(error.localizedDescription)
+            }
+        }
     }
 
     private func present(_ block: RemoteContentBlock, latest: Bool, entry: String = "message") {
@@ -5874,6 +6000,7 @@ private struct RemoteReplyBlockView: View {
     @ObservedObject var viewModel: RemoteSessionsViewModel
     let block: RemoteContentBlock
     let responseArtifacts: [RemoteContentBlock]
+    let responseMessageIDs: Set<String>
     let pairedToolOutput: RemoteResponseBlock?
     let toolState: RemoteToolState?
     let allowsToolActivity: Bool
@@ -5893,6 +6020,7 @@ private struct RemoteReplyBlockView: View {
         viewModel: RemoteSessionsViewModel,
         block: RemoteContentBlock,
         responseArtifacts: [RemoteContentBlock],
+        responseMessageIDs: Set<String> = [],
         pairedToolOutput: RemoteResponseBlock?,
         toolState: RemoteToolState?,
         allowsToolActivity: Bool,
@@ -5908,6 +6036,7 @@ private struct RemoteReplyBlockView: View {
         self.viewModel = viewModel
         self.block = block
         self.responseArtifacts = responseArtifacts
+        self.responseMessageIDs = responseMessageIDs
         self.pairedToolOutput = pairedToolOutput
         self.toolState = toolState
         self.allowsToolActivity = allowsToolActivity
@@ -5995,6 +6124,7 @@ private struct RemoteReplyBlockView: View {
 
     private var markdownArtifactLinkContext: RemoteMarkdownArtifactLinkContext {
         let supportsDownload = viewModel.detail.map { viewModel.supportsArtifactDownload(for: $0.session) } == true
+        let turnMessageIDs = responseMessageIDs.union([messageId])
         var seen = Set<String>()
         var entries: [RemoteMarkdownArtifactLinkContext.Entry] = []
 
@@ -6002,14 +6132,27 @@ private struct RemoteReplyBlockView: View {
             guard let id = artifact.artifactId ?? (artifact.name != nil ? artifact.id : nil),
                   let name = artifact.name, !name.isEmpty,
                   seen.insert(id).inserted else { continue }
-            let manifest = viewModel.artifacts.first { $0.sessionId == sessionId && $0.artifactId == id }
+            let manifest = RemoteArtifact.matchingManifest(for: artifact, sessionId: sessionId, in: viewModel.artifacts)
+            let promoted = manifest.flatMap { $0.canPromotePlaceholder(artifact, inMessageIDs: turnMessageIDs) ? $0 : nil }
+            let nonReadyManifestAvailability = manifest?.availability == "ready" ? nil : manifest?.availability
+            let effectiveAvailability = promoted != nil
+                ? "ready"
+                : (artifact.availability == "ready" ? "ready" : (nonReadyManifestAvailability ?? artifact.availability))
+            let effectiveReason = promoted != nil
+                ? nil
+                : (artifact.availability == "ready" ? artifact.reason : (manifest?.reason ?? artifact.reason))
             let availability = RemoteMarkdownArtifactLinkContext.Availability.remoteFile(
-                artifact.availability, reason: artifact.reason, syncState: manifest?.syncState
+                effectiveAvailability, reason: effectiveReason, syncState: manifest?.syncState
             )
-            let canOpen = artifact.availability == "ready"
-                && artifact.artifactId != nil
-                && supportsDownload
-                && (artifact.referenceMode != "pinned" || artifact.artifactVersion != nil)
+            let canOpen = supportsDownload && (
+                promoted != nil
+                    || (artifact.availability == "ready"
+                        && artifact.artifactId != nil
+                        && (artifact.referenceMode != "pinned" || artifact.artifactVersion != nil))
+            )
+            if let manifest = manifest {
+                seen.insert(manifest.artifactId)
+            }
             entries.append(.init(id: id, fileName: name, availability: availability, canOpen: canOpen))
         }
 

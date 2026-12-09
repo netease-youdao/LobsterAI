@@ -282,18 +282,23 @@ struct RemoteMarkdownArtifactLinkContext: Equatable {
         case unavailable
 
         static func remoteFile(_ availability: String?, reason: String?, syncState: String? = nil) -> Self {
-            if availability == "ready" { return .ready }
-            if availability == "missing" || availability == "deleted" { return .unavailable }
-            if reason == "upload_pending" || reason == "sync_pending" { return .syncing }
-            if reason == nil {
-                switch syncState {
+            let normalizedAvailability = availability?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if normalizedAvailability == "ready" { return .ready }
+            if normalizedAvailability == "missing" || normalizedAvailability == "deleted" { return .unavailable }
+            let normalizedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let hasReason = normalizedReason?.isEmpty == false
+            if normalizedReason == "upload_pending" || normalizedReason == "sync_pending" { return .syncing }
+            let normalizedSyncState = syncState?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let hasSyncState = normalizedSyncState?.isEmpty == false
+            if !hasReason {
+                switch normalizedSyncState {
                 case "pending", "uploading", "validating": return .syncing
                 default: break
                 }
             }
-            if availability == "desktop_only" {
+            if normalizedAvailability == "desktop_only" {
                 // The desktop can project a local file before its publication job is visible.
-                return reason == nil && syncState == nil ? .notSynced : .desktopOnly
+                return !hasReason && !hasSyncState ? .notSynced : .desktopOnly
             }
             return .unavailable
         }

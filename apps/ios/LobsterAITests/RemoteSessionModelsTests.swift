@@ -5575,6 +5575,357 @@ final class RemoteSessionModelsTests: XCTestCase {
         let replyTexts = CloudTaskSnapshot.trailingReplyTexts(in: sections)
         XCTAssertEqual(replyTexts, ["Done! See 采购清单.xlsx."])
     }
+
+    func testRemoteArtifactDecodesOptionalLocalIdAndMessageIdAndMatchesPlaceholdersSafely() throws {
+        let legacyJSON = """
+        {
+          "artifactId": "srv-legacy",
+          "sessionId": "s1",
+          "name": "legacy.md",
+          "revision": "1",
+          "latestVersion": "1",
+          "lastCaptureSequence": "1",
+          "availability": "ready",
+          "syncState": "synced",
+          "reason": null,
+          "latest": {
+            "artifactVersion": "1",
+            "assetId": "asset-1",
+            "assetVersion": "1",
+            "fileName": "legacy.md",
+            "mimeType": "text/markdown",
+            "sizeBytes": "12",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "publishedAt": "2026-12-09T09:00:00Z"
+          },
+          "pendingArtifactVersion": null,
+          "selectedVersion": null,
+          "updatedAt": "2026-12-09T09:00:00Z"
+        }
+        """
+        let legacy = try JSONDecoder().decode(RemoteArtifact.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(legacy.localArtifactId)
+        XCTAssertNil(legacy.latest?.messageId)
+
+        let uploadingJSON = """
+        {
+          "artifactId": "srv-1",
+          "localArtifactId": "local-1",
+          "sessionId": "s1",
+          "name": "report.pdf",
+          "revision": "2",
+          "latestVersion": "0",
+          "lastCaptureSequence": "0",
+          "availability": "desktop_only",
+          "syncState": "uploading",
+          "reason": null,
+          "latest": null,
+          "pendingArtifactVersion": "1",
+          "selectedVersion": null,
+          "updatedAt": "2026-12-09T09:01:00Z"
+        }
+        """
+        let uploading = try JSONDecoder().decode(RemoteArtifact.self, from: Data(uploadingJSON.utf8))
+        XCTAssertEqual(uploading.localArtifactId, "local-1")
+
+        let readyJSON = """
+        {
+          "artifactId": "srv-1",
+          "localArtifactId": "local-1",
+          "sessionId": "s1",
+          "name": "report.pdf",
+          "revision": "3",
+          "latestVersion": "1",
+          "lastCaptureSequence": "1",
+          "availability": "ready",
+          "syncState": "synced",
+          "reason": null,
+          "latest": {
+            "artifactVersion": "1",
+            "assetId": "asset-2",
+            "assetVersion": "1",
+            "messageId": "m1",
+            "fileName": "report.pdf",
+            "mimeType": "application/pdf",
+            "sizeBytes": "2048",
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "publishedAt": "2026-12-09T09:01:05Z"
+          },
+          "pendingArtifactVersion": null,
+          "selectedVersion": null,
+          "updatedAt": "2026-12-09T09:01:05Z"
+        }
+        """
+        let ready = try JSONDecoder().decode(RemoteArtifact.self, from: Data(readyJSON.utf8))
+        XCTAssertEqual(ready.latest?.messageId, "m1")
+
+        let placeholder = try JSONDecoder().decode(RemoteContentBlock.self, from: Data("""
+        {"blockId":"b1","type":"artifact","artifactId":"local-1","name":"report.pdf","availability":"desktop_only"}
+        """.utf8))
+        let matchedUploading = RemoteArtifact.matchingManifest(for: placeholder, sessionId: "s1", in: [uploading])
+        XCTAssertEqual(matchedUploading?.artifactId, "srv-1")
+        XCTAssertEqual(
+            RemoteMarkdownArtifactLinkContext.Availability.remoteFile(
+                placeholder.availability, reason: placeholder.reason, syncState: matchedUploading?.syncState
+            ),
+            .syncing
+        )
+        XCTAssertFalse(uploading.canPromotePlaceholder(placeholder, inMessageIDs: ["m1"]))
+
+        // Once server publishes version for m1, placeholder in m1's turn promotes immediately; other turns or failed placeholders do not.
+        XCTAssertTrue(ready.canPromotePlaceholder(placeholder, inMessageIDs: ["m1", "m2"]))
+        XCTAssertFalse(ready.canPromotePlaceholder(placeholder, inMessageIDs: ["m0"]))
+        XCTAssertFalse(legacy.canPromotePlaceholder(placeholder, inMessageIDs: ["m1"]))
+
+        let failedPlaceholder = try JSONDecoder().decode(RemoteContentBlock.self, from: Data("""
+        {"blockId":"b2","type":"artifact","artifactId":"local-1","name":"report.pdf","availability":"desktop_only","reason":"FILE_TOO_LARGE"}
+        """.utf8))
+        XCTAssertFalse(ready.canPromotePlaceholder(failedPlaceholder, inMessageIDs: ["m1"]))
+
+        let uploadPendingPlaceholder = try JSONDecoder().decode(RemoteContentBlock.self, from: Data("""
+        {"blockId":"b3","type":"artifact","artifactId":"local-1","name":"report.pdf","availability":"desktop_only","reason":"UPLOAD_PENDING"}
+        """.utf8))
+        XCTAssertTrue(ready.canPromotePlaceholder(uploadPendingPlaceholder, inMessageIDs: ["m1"]))
+
+        // Case-insensitive upload/sync pending reason normalization.
+        XCTAssertEqual(
+            RemoteMarkdownArtifactLinkContext.Availability.remoteFile("desktop_only", reason: "UPLOAD_PENDING"),
+            .syncing
+        )
+        XCTAssertEqual(
+            RemoteMarkdownArtifactLinkContext.Availability.remoteFile("desktop_only", reason: "SYNC_PENDING"),
+            .syncing
+        )
+    }
+
+    func testArtifactChangedWithoutLatestVersionAdvancesWaterlineWithoutRebuild() throws {
+        let snapshot = try Self.snapshot()
+        let cache = RemoteSessionCache(
+            session: snapshot.session, messages: [], tools: [], approvals: [],
+            messageTombstones: [:], messagesBeforeCursor: nil, toolsNextCursor: nil,
+            approvalsNextCursor: nil, lastAppliedSeq: "10", cacheGeneration: 1
+        )
+        let uploadingEvent = try Self.event(
+            seq: "11", eventType: "artifact.changed",
+            payload: "{\"sessionId\":\"s1\",\"artifactId\":\"a1\",\"revision\":\"12\",\"latestVersion\":null,\"syncState\":\"uploading\"}"
+        )
+        guard case .applied(let updated) = RemoteSessionEventReducer.reduce(uploadingEvent, into: cache) else {
+            return XCTFail("In-progress artifact.changed without latestVersion must advance waterline without rebuilding")
+        }
+        XCTAssertEqual(updated.lastAppliedSeq, "11")
+    }
+
+    func testSessionCacheHasSameContentIgnoresBookkeepingAndSyncedAt() throws {
+        let firstSnapshot = try Self.snapshot()
+        let baseline = RemoteSessionCache.projectedSnapshot(
+            firstSnapshot, preservingHistoryFrom: nil, storageEpoch: 1
+        )
+        let resyncedSummary = RemoteSessionSummary(
+            sessionId: firstSnapshot.session.sessionId,
+            deviceId: firstSnapshot.session.deviceId,
+            deviceName: firstSnapshot.session.deviceName,
+            deviceHostName: firstSnapshot.session.deviceHostName,
+            deviceInstanceLabel: firstSnapshot.session.deviceInstanceLabel,
+            devicePlatform: firstSnapshot.session.devicePlatform,
+            deviceAppVersion: firstSnapshot.session.deviceAppVersion,
+            deviceMetadataVersion: firstSnapshot.session.deviceMetadataVersion,
+            title: firstSnapshot.session.title,
+            origin: firstSnapshot.session.origin,
+            workspaceId: firstSnapshot.session.workspaceId,
+            preview: firstSnapshot.session.preview,
+            createdAt: firstSnapshot.session.createdAt,
+            updatedAt: firstSnapshot.session.updatedAt,
+            localStatus: firstSnapshot.session.localStatus,
+            controlVersion: firstSnapshot.session.controlVersion,
+            inputVersion: firstSnapshot.session.inputVersion,
+            inputModel: firstSnapshot.session.inputModel,
+            latestSeq: firstSnapshot.session.latestSeq,
+            syncStatus: firstSnapshot.session.syncStatus,
+            syncedAt: "2026-12-09T18:10:00Z",
+            run: firstSnapshot.session.run,
+            summaryTruncated: firstSnapshot.session.summaryTruncated,
+            agent: firstSnapshot.session.agent,
+            deletionGuard: firstSnapshot.session.deletionGuard,
+            hasExplicitNullRun: firstSnapshot.session.hasExplicitNullRun,
+            taskUsage: firstSnapshot.session.taskUsage
+        )
+        let identicalSnapshot = RemoteSessionSnapshot(
+            session: resyncedSummary,
+            snapshotSeq: firstSnapshot.snapshotSeq,
+            messages: firstSnapshot.messages,
+            tools: firstSnapshot.tools,
+            toolsNextCursor: firstSnapshot.toolsNextCursor,
+            pendingApprovals: firstSnapshot.pendingApprovals,
+            approvalsNextCursor: firstSnapshot.approvalsNextCursor,
+            pendingQuestions: firstSnapshot.pendingQuestions,
+            questionsNextCursor: firstSnapshot.questionsNextCursor,
+            serverTime: "2026-12-09T18:10:01Z"
+        )
+        var projected = RemoteSessionCache.projectedSnapshot(
+            identicalSnapshot, preservingHistoryFrom: baseline, storageEpoch: 2
+        )
+        projected.cacheGeneration = baseline.cacheGeneration + 5
+        XCTAssertTrue(baseline.hasSameContent(as: projected))
+
+        var explicitNullChanged = projected
+        explicitNullChanged.session.hasExplicitNullRun.toggle()
+        XCTAssertFalse(baseline.hasSameContent(as: explicitNullChanged))
+
+        var advanced = projected
+        advanced.lastAppliedSeq = "11"
+        XCTAssertFalse(baseline.hasSameContent(as: advanced))
+    }
+
+    func testMetadataHasSameContentIgnoresServerTimeAndSyncedAt() throws {
+        let modelA = RemoteModelCatalog(
+            deviceId: "d1",
+            catalogVersion: "1",
+            lastPublicationId: "pub-1",
+            syncStatus: "ready",
+            syncedAt: "2026-12-09T18:00:00Z",
+            items: [],
+            serverTime: "2026-12-09T18:00:01Z"
+        )
+        let modelB = RemoteModelCatalog(
+            deviceId: "d1",
+            catalogVersion: "1",
+            lastPublicationId: "pub-1",
+            syncStatus: "ready",
+            syncedAt: "2026-12-09T18:05:00Z",
+            items: [],
+            serverTime: "2026-12-09T18:05:01Z"
+        )
+        let modelChanged = RemoteModelCatalog(
+            deviceId: "d1",
+            catalogVersion: "2",
+            lastPublicationId: "pub-1",
+            syncStatus: "ready",
+            syncedAt: "2026-12-09T18:05:00Z",
+            items: [],
+            serverTime: "2026-12-09T18:05:01Z"
+        )
+        XCTAssertTrue(modelA.hasSameContent(as: modelB))
+        XCTAssertFalse(modelA.hasSameContent(as: modelChanged))
+
+        let capabilitiesJSON: (String, String) -> Data = { version, serverTime in
+            Data("""
+            {
+              "deviceId": "d1",
+              "inputSchemaVersions": [1],
+              "modelCatalogVersion": "\(version)",
+              "capabilities": ["text"],
+              "purposes": {
+                "create_session": {"supported": true, "available": true},
+                "send_message": {"supported": true, "available": true}
+              },
+              "features": {
+                "textInput": true,
+                "fileUpload": true,
+                "agentSelection": true,
+                "modelSelection": true,
+                "workspaceSelection": false,
+                "expertSuiteSelection": false,
+                "generationModelSelection": false
+              },
+              "limits": {
+                "maxTextBytes": 65536,
+                "maxAttachments": 5,
+                "preparationLifetimeSeconds": 300,
+                "readyLifetimeSeconds": 300,
+                "claimLeaseSeconds": 60,
+                "attachments": null
+              },
+              "models": [],
+              "serverTime": "\(serverTime)"
+            }
+            """.utf8)
+        }
+        let decoder = JSONDecoder()
+        let capA = try decoder.decode(RemoteInputCapabilities.self, from: capabilitiesJSON("1", "2026-12-09T18:00:00Z"))
+        let capB = try decoder.decode(RemoteInputCapabilities.self, from: capabilitiesJSON("1", "2026-12-09T18:05:00Z"))
+        let capChanged = try decoder.decode(RemoteInputCapabilities.self, from: capabilitiesJSON("2", "2026-12-09T18:05:00Z"))
+        XCTAssertTrue(capA.hasSameContent(as: capB))
+        XCTAssertFalse(capA.hasSameContent(as: capChanged))
+
+        let policyJSON: (String, String) -> Data = { version, serverTime in
+            Data("""
+            {
+              "policyVersion": "\(version)",
+              "features": {
+                "htmlPreviewBundle": true,
+                "inputUpload": true,
+                "desktopInputSync": true,
+                "artifactPublish": true,
+                "artifactDownload": true
+              },
+              "types": [],
+              "limits": {
+                "partBytes": "4194304",
+                "maxInputCount": 5,
+                "maxInputBytes": "10485760",
+                "maxImageBytes": "10485760",
+                "maxImageFrameBytes": "2097152",
+                "maxTaskArtifactCount": 20,
+                "maxTaskArtifactBytes": "52428800",
+                "maxAccountStoredBytes": "104857600",
+                "maxAccountAssetCount": 100,
+                "maxUnboundBytes": "10485760",
+                "dailyUploadBytes": "104857600",
+                "dailyDownloadBytes": "104857600"
+              },
+              "usage": {
+                "storedBytes": "0",
+                "reservedBytes": "0",
+                "unboundBytes": "0",
+                "assetCount": 0,
+                "uploadRemainingBytes": "104857600",
+                "downloadRemainingBytes": "104857600"
+              },
+              "resetAt": "2026-12-10T00:00:00Z",
+              "serverTime": "\(serverTime)"
+            }
+            """.utf8)
+        }
+        let policyA = try decoder.decode(RemoteFilePolicy.self, from: policyJSON("1", "2026-12-09T18:00:00Z"))
+        let policyB = try decoder.decode(RemoteFilePolicy.self, from: policyJSON("1", "2026-12-09T18:05:00Z"))
+        let policyChanged = try decoder.decode(RemoteFilePolicy.self, from: policyJSON("2", "2026-12-09T18:05:00Z"))
+        XCTAssertTrue(policyA.hasSameContent(as: policyB))
+        XCTAssertFalse(policyA.hasSameContent(as: policyChanged))
+    }
+
+    func testDetailRefreshBoostClearsOnlyWhenTurnSettles() throws {
+        let terminalRun = RemoteSessionRun(
+            runId: "r1", status: "succeeded", statusVersion: "2",
+            startedAt: "2026-12-09T17:00:00Z", finishedAt: "2026-12-09T17:01:00Z", error: nil
+        )
+        let runningRun = RemoteSessionRun(
+            runId: "r1", status: "running", statusVersion: "1",
+            startedAt: "2026-12-09T17:00:00Z", finishedAt: nil, error: nil
+        )
+        let completeMessage = try JSONDecoder().decode(RemoteMessage.self, from: Data("""
+        {"messageId":"m2","ordinal":"2","revision":"2","runId":"r1","commandId":null,"role":"assistant","status":"complete","createdAt":"2026-12-09T17:01:00Z","blocks":[{"blockId":"b1","type":"markdown","text":"Done"}],"contentState":"complete","preview":"Done"}
+        """.utf8))
+        XCTAssertTrue(RemoteDetailRefreshPolicy.shouldClearRefreshBoost(
+            run: terminalRun, messages: [.message(completeMessage)],
+            awaitingProjection: false, hasPendingRunCommand: false
+        ))
+        XCTAssertFalse(RemoteDetailRefreshPolicy.shouldClearRefreshBoost(
+            run: terminalRun, messages: [.message(completeMessage)],
+            awaitingProjection: true, hasPendingRunCommand: false
+        ))
+        XCTAssertFalse(RemoteDetailRefreshPolicy.shouldClearRefreshBoost(
+            run: terminalRun, messages: [.message(completeMessage)],
+            awaitingProjection: false, hasPendingRunCommand: true
+        ))
+        XCTAssertFalse(RemoteDetailRefreshPolicy.shouldClearRefreshBoost(
+            run: runningRun, messages: [.message(completeMessage)],
+            awaitingProjection: false, hasPendingRunCommand: false
+        ))
+        XCTAssertFalse(RemoteDetailRefreshPolicy.shouldClearRefreshBoost(
+            run: nil, messages: [.message(completeMessage)],
+            awaitingProjection: false, hasPendingRunCommand: false
+        ))
+    }
 }
 
 // Sanitized v4 projection shape from the Shenyang weather turn (2026-10-29).
