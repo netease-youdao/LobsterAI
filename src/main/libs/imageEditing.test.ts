@@ -9,35 +9,70 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { imageEditMessageMetadata } from '../../shared/imageEditing/messageSnapshot';
 import { type ImageEditMessageSnapshot,ImageEditOperation } from '../../shared/imageEditing/types';
 import { ImageEditingService } from './imageEditing';
+import { imageEditingHeader } from './imageEditingHeader';
 
 vi.mock('electron', () => {
+  const isJpeg = (bytes: Buffer) => bytes[0] === 0xff && bytes[1] === 0xd8;
+  const readDims = (bytes: Buffer) => isJpeg(bytes)
+    ? { width: bytes.readUInt16BE(9), height: bytes.readUInt16BE(7) }
+    : { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+  const makeJpeg = (width: number, height: number) => {
+    const jpeg = Buffer.alloc(17);
+    jpeg[0] = 0xff; jpeg[1] = 0xd8;
+    jpeg[2] = 0xff; jpeg[3] = 0xc0;
+    jpeg.writeUInt16BE(11, 4);
+    jpeg[6] = 8;
+    jpeg.writeUInt16BE(height, 7);
+    jpeg.writeUInt16BE(width, 9);
+    jpeg[15] = 0xff; jpeg[16] = 0xd9;
+    return jpeg;
+  };
   const sized = (bytes: Buffer, width: number, height: number) => {
+    if (isJpeg(bytes)) return createFromBuffer(makeJpeg(width, height));
     const resized = Buffer.from(bytes.subarray(0, 33)); resized.writeUInt32BE(width, 16); resized.writeUInt32BE(height, 20);
+    if (bytes.toString('latin1', 37, 41) === 'oPQu') {
+      return createFromBuffer(Buffer.concat([resized, bytes.subarray(33)]));
+    }
     return createFromBuffer(resized);
   };
-  // Fake PNGs may carry a white mask rectangle in a private chunk, decoded into a BGRA bitmap.
+  // Fake PNGs may carry a white mask rectangle (`mRKt`) or opaque flag (`oPQu`) in private chunks.
   const toBitmap = (bytes: Buffer) => {
-    const width = bytes.readUInt32BE(16);
-    const pixels = Buffer.alloc(width * bytes.readUInt32BE(20) * 4);
-    if (bytes.toString('latin1', 37, 41) === 'mRKt') {
+    const { width, height } = readDims(bytes);
+    const opaque = isJpeg(bytes) || bytes.toString('latin1', 37, 41) === 'oPQu';
+    const pixels = Buffer.alloc(width * height * 4, opaque ? 255 : 0);
+    if (!isJpeg(bytes) && bytes.toString('latin1', 37, 41) === 'mRKt') {
       const [x, y, w, h] = [0, 1, 2, 3].map(i => bytes.readUInt32BE(41 + i * 4));
       for (let row = y; row < y + h; row++) pixels.fill(255, (row * width + x) * 4, (row * width + x + w) * 4);
     }
     return pixels;
   };
   const createFromBuffer = (bytes: Buffer): unknown => ({
-    getSize: () => ({ width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) }), isEmpty: () => false, toPNG: () => bytes,
+    getSize: () => readDims(bytes), isEmpty: () => false, toPNG: () => bytes,
+    toJPEG: () => {
+      const { width, height } = readDims(bytes);
+      return makeJpeg(width, height);
+    },
     resize: ({ width, height }: { width: number; height: number }) => {
+      if (isJpeg(bytes)) return createFromBuffer(makeJpeg(width, height));
       const resized = Buffer.from(bytes); resized.writeUInt32BE(width, 16); resized.writeUInt32BE(height, 20);
       return createFromBuffer(resized);
     },
     crop: ({ width, height }: { width: number; height: number }) => sized(bytes, width, height),
     toBitmap: () => toBitmap(bytes),
   });
-  const createFromBitmap = (_bitmap: Buffer, { width, height }: { width: number; height: number }) => {
+  const createFromBitmap = (bitmap: Buffer, { width, height }: { width: number; height: number }) => {
     const header = Buffer.alloc(33); Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(header);
     header.writeUInt32BE(13, 8); header.write('IHDR', 12);
-    return sized(header, width, height);
+    header.writeUInt32BE(width, 16); header.writeUInt32BE(height, 20);
+    let opaque = bitmap.length > 0;
+    for (let i = 3; i < bitmap.length; i += 4) {
+      if (bitmap[i] !== 255) { opaque = false; break; }
+    }
+    if (opaque) {
+      const chunk = Buffer.alloc(12); chunk.writeUInt32BE(0, 0); chunk.write('oPQu', 4, 'latin1');
+      return createFromBuffer(Buffer.concat([header, chunk]));
+    }
+    return createFromBuffer(header);
   };
   return { nativeImage: { createFromBuffer, createFromBitmap } };
 });
@@ -50,6 +85,11 @@ function fixture(width = 640, height = 480, mark?: { x: number; y: number; width
   const chunk = Buffer.alloc(28); chunk.writeUInt32BE(16, 0); chunk.write('mRKt', 4, 'latin1');
   [mark.x, mark.y, mark.width, mark.height].forEach((value, i) => chunk.writeUInt32BE(value, 8 + i * 4));
   return Buffer.concat([data, chunk]);
+}
+function opaqueFixture(width = 640, height = 480) {
+  const base = fixture(width, height);
+  const chunk = Buffer.alloc(12); chunk.writeUInt32BE(0, 0); chunk.write('oPQu', 4, 'latin1');
+  return Buffer.concat([base, chunk]);
 }
 const marked = (width = 640, height = 480) => fixture(width, height, { x: 300, y: 200, width: 40, height: 30 });
 const dataUrl = (bytes: Buffer) => `data:image/png;base64,${bytes.toString('base64')}`;
@@ -264,5 +304,62 @@ describe('immutable image versions and edit staging', () => {
       });
       expect(warn).toHaveBeenCalledTimes(2);
     } finally { warn.mockRestore(); }
+  });
+
+  test('opaque photos use JPEG for crops, generation output, saves, and erase compositions while keeping PNG for cutouts and masks', async () => {
+    const photo = path.join(directory, 'photo.png');
+    await fs.writeFile(photo, opaqueFixture(2496, 1664));
+    const edit = service();
+    const { version } = await edit.open({ sessionId: 'session', title: 'photo.png', filePath: photo });
+
+    const savedResize = await edit.save({
+      sessionId: 'session',
+      sourceId: version.id,
+      operation: ImageEditOperation.Resize,
+      dataUrl: dataUrl(opaqueFixture(1200, 800)),
+    });
+    expect(savedResize.filePath.endsWith('.jpg')).toBe(true);
+    expect(imageEditingHeader(await fs.readFile(savedResize.filePath))).toMatchObject({ width: 1200, height: 800, mime: 'image/jpeg' });
+
+    const eraseReq = await edit.stage({
+      sessionId: 'session',
+      sourceId: version.id,
+      operation: ImageEditOperation.Erase,
+      guideDataUrl: dataUrl(fixture(2496, 1664, { x: 2252, y: 1403, width: 95, height: 75 })),
+    });
+    expect(eraseReq.sourceHasAlpha).toBe(false);
+    expect(eraseReq.eraseCrop!.sourcePath.endsWith('-erase-source.jpg')).toBe(true);
+    expect(eraseReq.eraseCrop!.maskPath.endsWith('-erase-mask.png')).toBe(true);
+    expect(imageEditingHeader(await fs.readFile(eraseReq.eraseCrop!.sourcePath))).toMatchObject({ width: 512, height: 512, mime: 'image/jpeg' });
+
+    const eraseGen = edit.generation(eraseReq, { capabilities: 'image editing', parameterSpec: { images: { maxItems: 2 } } });
+    expect(eraseGen.params.output_format).toBe('jpeg');
+
+    const raw = path.join(await edit.downloadDirectory(eraseReq), 'raw.jpg');
+    await fs.writeFile(raw, opaqueFixture(2048, 2048));
+    const [savedErase] = await edit.finalize(eraseReq, 'task-opaque', [{
+      type: 'image', url: 'https://example.test/raw.jpg', originalUrl: 'https://example.test/raw.jpg',
+      mimeType: 'image/jpeg', filename: 'raw.jpg', filePath: raw, localPath: raw, outputIndex: 0,
+    }]);
+    expect(savedErase.filePath).toBe(path.join(directory, `image-erase-${eraseReq.id}-0.jpg`));
+    expect(savedErase.mimeType).toBe('image/jpeg');
+    expect(imageEditingHeader(await fs.readFile(savedErase.filePath))).toMatchObject({ width: 2496, height: 1664, mime: 'image/jpeg' });
+
+    const removeBgReq = await edit.stage({
+      sessionId: 'session',
+      sourceId: version.id,
+      operation: ImageEditOperation.RemoveBackground,
+    });
+    const removeBgGen = edit.generation(removeBgReq, { capabilities: 'image editing', parameterSpec: { images: { maxItems: 1 } } });
+    expect(removeBgGen.params.output_format).toBe('png');
+
+    const mattePath = path.join(await edit.downloadDirectory(removeBgReq), 'matte.png');
+    await fs.writeFile(mattePath, fixture(2496, 1664, { x: 100, y: 100, width: 400, height: 400 }));
+    const [savedCutout] = await edit.finalize(removeBgReq, 'task-cutout', [{
+      type: 'image', url: 'https://example.test/matte.png', originalUrl: 'https://example.test/matte.png',
+      mimeType: 'image/png', filename: 'matte.png', filePath: mattePath, localPath: mattePath, outputIndex: 0,
+    }]);
+    expect(savedCutout.filePath).toBe(path.join(directory, `image-cutout-${removeBgReq.id}-0.png`));
+    expect(savedCutout.mimeType).toBe('image/png');
   });
 });
