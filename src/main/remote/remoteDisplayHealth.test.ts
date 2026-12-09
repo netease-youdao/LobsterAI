@@ -486,4 +486,25 @@ describe('read-only display health collection', () => {
     const result = collectRemoteDisplayHealth(f.input);
     expect(result).toMatchObject({ status: Status.Known, pendingDeletions: 140 });
   });
+  it('skips locally orphaned or quarantined availability rows while still rejecting cross-owner conflicts', () => {
+    const f = fixture();
+    f.session('healthy'); f.available('healthy');
+    f.session('quarantined'); f.available('quarantined');
+    f.session('missing-local'); f.available('missing-local');
+    f.session('missing-binding'); f.available('missing-binding');
+    f.core.prepare("UPDATE cowork_session_ownership SET ownership_status='quarantined' WHERE session_id='quarantined'").run();
+    f.core.prepare("DELETE FROM cowork_sessions WHERE id='missing-local'").run();
+    f.core.prepare("DELETE FROM remote_sync WHERE local_id='missing-binding'").run();
+    expect(collectRemoteDisplayHealth(f.input)).toMatchObject({
+      status: Status.Known,
+      availability: { sessions: 1, pendingSessions: 0, degraded: false },
+    });
+    // Cross-owner conflict must still fail closed with explicit detail.
+    f.core.prepare("UPDATE cowork_session_ownership SET owner_user_id='foreign' WHERE session_id='healthy'").run();
+    expect(collectRemoteDisplayHealth(f.input)).toMatchObject({
+      status: Status.Unknown,
+      reason: 'REMOTE_DISPLAY_HEALTH_INCONSISTENT',
+      detail: RemoteDisplayHealthDetail.SessionOwnerMismatch,
+    });
+  });
 });

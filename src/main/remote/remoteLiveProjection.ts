@@ -188,8 +188,9 @@ export function projectLiveMessage(db: Database.Database, input: LiveProjectionI
     const inheritedFromFork = isInheritedTaskUsage(row.created_at, forkedAt);
     const ownRun = (id: string): boolean => readState(`run:${input.localId}`)?.runId === id
       || !!readState(`runHistory:${input.localId}:${id}`);
-    const inheritedRun = inheritedFromFork && !!metadata.remoteRunId && !ownRun(metadata.remoteRunId);
-    const runId = metadata.remoteRunId && !foreign.has(metadata.remoteRunId) && !inheritedRun ? metadata.remoteRunId : null;
+    const unownedRun = !!metadata.remoteRunId && !ownRun(metadata.remoteRunId)
+      && (inheritedFromFork || readState(`liveUnownedRun:${input.localId}:${metadata.remoteRunId}`) === true);
+    const runId = metadata.remoteRunId && !foreign.has(metadata.remoteRunId) && !unownedRun ? metadata.remoteRunId : null;
     if (runId && readState(`runPublished:${runId}`) === false) return null;
     let content = redactReplyText(row.content || '');
     const prepared = runId ? readState(`inputRun:${runId}`) : null;
@@ -305,10 +306,12 @@ function projectLiveTool(db: Database.Database, input: LiveProjectionInput): Liv
   }
   if (typeof name !== 'string' || !name) return null;
   const read = (key: string): any => { const row = db.prepare('SELECT value FROM remote_state WHERE key=?').get(key) as { value: string } | undefined; return row ? JSON.parse(row.value) : null; };
-  const inheritedToolRun = isInheritedTaskUsage(latest.created_at, taskUsageForkAt(db, input.localId))
-    && !!metadata.remoteRunId && read(`run:${input.localId}`)?.runId !== metadata.remoteRunId
-    && !read(`runHistory:${input.localId}:${metadata.remoteRunId}`);
-  const runId = !inheritedToolRun ? metadata.remoteRunId || null : null;
+  const ownToolRun = !!metadata.remoteRunId
+    && (read(`run:${input.localId}`)?.runId === metadata.remoteRunId || !!read(`runHistory:${input.localId}:${metadata.remoteRunId}`));
+  const unownedToolRun = !!metadata.remoteRunId && !ownToolRun
+    && (isInheritedTaskUsage(latest.created_at, taskUsageForkAt(db, input.localId))
+      || read(`liveUnownedRun:${input.localId}:${metadata.remoteRunId}`) === true);
+  const runId = !unownedToolRun ? metadata.remoteRunId || null : null;
   if (runId && (read(`runPublished:${runId}`) === false || (read(`syncTargetHistory:${input.localId}`)?.runIds || []).includes(runId))) return null;
   const status = replyToolState(latest.type, metadata);
   const payload: Record<string, any> = { toolCallId: input.objectId, runId, name: truncateRedactedChars(name, 128),

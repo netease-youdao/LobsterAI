@@ -2255,4 +2255,89 @@ describe('control retry, wire budget, privacy loop breaker, and stale live run r
     await f.live();
     expect(f.db.prepare("SELECT 1 FROM remote_control_pending WHERE session_id='local' AND object_key='run.updated:hist-run'").get()).toBeDefined();
   });
+
+  it('silently isolates non-actionable local control data errors without surfacing controlBackoff', async () => {
+    const f = fixture();
+    await f.controls();
+    // Inject a >32 KiB pending approval so availabilityControlSnapshot throws REMOTE_CONTROL_CHECKPOINT_BUDGET.
+    f.store.put('approval:local:oversized', { approvalId: 'oversized', runId: 'r1', status: 'pending', summary: 'x'.repeat(40000) });
+    f.store.db.prepare("INSERT OR REPLACE INTO remote_control_pending VALUES('local','approval.updated:oversized',99)").run();
+    f.store.db.prepare("UPDATE remote_control_revisions SET revision=99 WHERE session_id='local'").run();
+    await f.controls();
+    expect(f.publisher.displayTransientHealth(f.context.scope).controlBackoff).toBe(false);
+    expect(f.publisher.sessionHealth('local')?.lanes.recovery).toBe(RemoteSyncLaneStatus.Idle);
+  });
+
+  it('recovers unowned LIVE_RUN_FACT_REQUIRED without forked_at when resolution is supported, or backs off silently when unsupported', async () => {
+    const f = fixture();
+    f.context.publicationResolutionSupported = true;
+    f.store.transaction(() => f.db.prepare("UPDATE cowork_messages SET metadata=? WHERE id='message'")
+      .run(JSON.stringify({ remoteRunId: 'missing-run' })));
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    const rev = String((f.db.prepare("SELECT revision FROM remote_live_revisions WHERE object_id='message'").get() as { revision: number }).revision);
+    const stalePayload = { messageId: 'message', runId: 'missing-run', preview: 'Hello', blocks: [{ blockId: 'b1', type: 'markdown', text: 'Hello' }] };
+    f.publisher.ledger.saveRequest({
+      key: 'unowned-run-pub',
+      lane: 'live',
+      scope: f.context.scope,
+      localId: 'local',
+      method: 'POST',
+      pathname: '/sync/live-projections',
+      version: 3,
+      lookupVersion: 3,
+      attempted: true,
+      createdAt: Date.now(),
+      lookup: `/sync/live-projections/unowned-run-pub?sessionId=${encodeURIComponent(state.sessionId)}&writerGeneration=${encodeURIComponent(state.writerGeneration)}`,
+      body: {
+        mode: 'availability',
+        deviceId: f.context.deviceId,
+        sessionId: state.sessionId,
+        writerGeneration: state.writerGeneration,
+        publicationId: 'unowned-run-pub',
+        objectKind: 'message',
+        objectId: 'message',
+        sourceObjectRevision: rev,
+        representation: 'complete',
+        policyVersion: '1',
+        payload: stalePayload,
+        payloadHash: payloadHash(stalePayload),
+      },
+    });
+    const normal = f.request.getMockImplementation()!;
+    f.request.mockImplementation(async (...args) => {
+      const [pathname, , body] = args;
+      if (pathname === '/sync/live-projections' && body.publicationId === 'unowned-run-pub') {
+        throw Object.assign(new Error('run missing'), { httpStatus: 409, code: 47003, data: { reason: 'DEVICE_NOT_READY', reasonDetail: 'LIVE_RUN_FACT_REQUIRED' } });
+      }
+      if (pathname.endsWith('/resolve')) {
+        const { mode: _mode, connectionGeneration: _connection, ...business } = body;
+        const publicationId = pathname.split('/')[3];
+        return { publicationId, sessionId: body.sessionId, writerGeneration: body.writerGeneration,
+          state: 'sealed_unpublished', sealId: 'seal-unowned', resolutionRequestHash: payloadHash({ ...business, publicationId }) };
+      }
+      return normal(...args);
+    });
+    await f.live();
+    await f.live();
+    expect(f.request.mock.calls.some(call => call[0] === '/sync/live-projections/unowned-run-pub/resolve')).toBe(true);
+    const rebuilt = f.request.mock.calls.find(call => call[0] === '/sync/live-projections' && call[2].publicationId !== 'unowned-run-pub')?.[2];
+    expect(rebuilt?.payload.runId).toBeNull();
+
+    // Without publicationResolutionSupported, unowned 409 LIVE_RUN_FACT_REQUIRED backs off silently instead of raising liveBackoff.
+    const f2 = fixture();
+    f2.context.publicationResolutionSupported = false;
+    f2.store.transaction(() => f2.db.prepare("UPDATE cowork_messages SET metadata=? WHERE id='message'")
+      .run(JSON.stringify({ remoteRunId: 'missing-run-2' })));
+    await f2.controls();
+    const normal2 = f2.request.getMockImplementation()!;
+    f2.request.mockImplementation(async (...args) => {
+      if (args[0] === '/sync/live-projections') {
+        throw Object.assign(new Error('run missing'), { httpStatus: 409, code: 47003, data: { reason: 'DEVICE_NOT_READY', reasonDetail: 'LIVE_RUN_FACT_REQUIRED' } });
+      }
+      return normal2(...args);
+    });
+    await f2.live();
+    expect(f2.publisher.displayTransientHealth(f2.context.scope).liveBackoff).toBe(false);
+  });
 });
