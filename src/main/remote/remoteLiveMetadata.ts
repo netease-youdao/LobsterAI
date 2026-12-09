@@ -3,13 +3,13 @@ import type { RemoteReplyBlock } from '../../shared/remote/reply';
 import type { LanguageType } from '../i18n';
 import { stableJson } from './canonical';
 import { buildRemoteAnnotationText } from './remoteAnnotationText';
-import { isPublicReplyMessage, redactReplyText, replyBlocks, replyDisplay } from './remoteReplyProjection';
+import { isPublicReplyMessage, replyBlocks, replyDisplay, truncateRedactedChars } from './remoteReplyProjection';
 import { remoteTurnUsage } from './remoteTaskCredits';
 
 /** Local encoder policy only; this does not change the public projection protocol. */
-export const RemoteLiveEncoderVersion = 3;
+export const RemoteLiveEncoderVersion = 4;
 export const RemoteLiveEncodingLimits = {
-  RawMetadataBytes: 256 * 1024, MetadataBytes: 32 * 1024, InlineBytes: 48 * 1024,
+  RawMetadataBytes: 256 * 1024, HardRawMetadataBytes: 16 * 1024 * 1024, MetadataBytes: 32 * 1024, InlineBytes: 48 * 1024,
   ContentBytes: 128 * 1024, MetadataDepth: 32, MetadataNodes: 8192,
 } as const;
 export const RemoteLiveEncodingError = {
@@ -67,18 +67,9 @@ function displaySource(value: unknown): Record<string, unknown> {
   }
   return result;
 }
-/** Raw JSON is read only by the isolated worker; methods retain at most one bounded source object until encoding finishes. */
-export function normalizeLiveMetadata(raw: string | null, rawBytes: number | null,
-  mode: typeof RemoteLiveMetadataMode[keyof typeof RemoteLiveMetadataMode] = RemoteLiveMetadataMode.Message,
-  message?: Pick<Message, 'type' | 'content'>, annotationLanguage?: LanguageType, taskCreditsSupported = false): NormalizedLiveMetadata {
-  const bytes = rawBytes ?? 0;
-  if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > RemoteLiveEncodingLimits.RawMetadataBytes)
-    fail(RemoteLiveEncodingError.RawMetadataBudget);
-  if (typeof raw !== 'string' && bytes !== 0 || typeof raw === 'string' && Buffer.byteLength(raw) !== bytes)
-    fail(RemoteLiveEncodingError.MetadataInvalid);
-  let source: unknown;
-  try { source = JSON.parse(raw || '{}'); } catch { return fail(RemoteLiveEncodingError.MetadataInvalid); }
-  if (!record(source)) return fail(RemoteLiveEncodingError.MetadataInvalid);
+function normalizeCoreMetadata(source: Record<string, unknown>,
+  mode: typeof RemoteLiveMetadataMode[keyof typeof RemoteLiveMetadataMode],
+  message?: Pick<Message, 'type' | 'content'>, taskCreditsSupported = false): Record<string, any> {
   const metadata: Record<string, any> = {};
   if (taskCreditsSupported && mode === RemoteLiveMetadataMode.Message && message?.type === 'user') {
     const usage = remoteTurnUsage(source);
@@ -109,7 +100,7 @@ export function normalizeLiveMetadata(raw: string | null, rawBytes: number | nul
     if (typeof value !== 'string') return fail(RemoteLiveEncodingError.MetadataInvalid);
     if (key === 'toolName') {
       // This is a display label, not an identifier; retain the existing 128-character wire policy.
-      metadata[key] = redactReplyText(value).slice(0, 128).replace(/[\uD800-\uDBFF]$/u, '');
+      metadata[key] = truncateRedactedChars(value, 128);
     } else {
       if (Buffer.byteLength(value) > 4096) fail(RemoteLiveEncodingError.MetadataBudget);
       metadata[key] = value;
@@ -117,6 +108,11 @@ export function normalizeLiveMetadata(raw: string | null, rawBytes: number | nul
   }
   // Preserve error truthiness for tool state and system visibility without copying an arbitrary error object.
   metadata.error = Boolean(source.error);
+  return metadata;
+}
+function finalizeNormalizedMetadata(source: Record<string, unknown>, metadata: Record<string, any>,
+  mode: typeof RemoteLiveMetadataMode[keyof typeof RemoteLiveMetadataMode],
+  message?: Pick<Message, 'type' | 'content'>, annotationLanguage?: LanguageType, forcedPublicFieldsOmitted = false): NormalizedLiveMetadata {
   if (mode === RemoteLiveMetadataMode.Tool) {
     return { metadata, normalizedBytes: Buffer.byteLength(stableJson(metadata)), publicFieldsOmitted: false,
       isPublic: () => false, blocks: () => [] };
@@ -134,7 +130,7 @@ export function normalizeLiveMetadata(raw: string | null, rawBytes: number | nul
   const normalized: Record<string, any> = { ...metadata, display: replyDisplay(projection) ?? null };
   for (const key of ['toolInput', 'toolResult', 'error', 'errorDetail']) if (Object.hasOwn(projection, key)) normalized[key] = projection[key];
   if (annotationText) normalized.annotationText = annotationText;
-  const publicFieldsOmitted = Buffer.byteLength(stableJson(normalized)) > RemoteLiveEncodingLimits.MetadataBytes;
+  const publicFieldsOmitted = forcedPublicFieldsOmitted || Buffer.byteLength(stableJson(normalized)) > RemoteLiveEncodingLimits.MetadataBytes;
   const bounded = publicFieldsOmitted ? metadata : normalized;
   const normalizedBytes = Buffer.byteLength(stableJson(bounded));
   if (normalizedBytes > RemoteLiveEncodingLimits.MetadataBytes) fail(RemoteLiveEncodingError.MetadataBudget);
@@ -142,4 +138,26 @@ export function normalizeLiveMetadata(raw: string | null, rawBytes: number | nul
   return { metadata: bounded, normalizedBytes, publicFieldsOmitted, hasAnnotationText: Boolean(annotationText),
     isPublic: row => isPublicReplyMessage({ ...row, metadata: JSON.stringify({ kind: metadata.kind ?? null, error: metadata.error }) }),
     blocks: row => replyBlocks(row, projection, undefined, annotationText) };
+}
+/** Raw JSON is read only by the isolated worker; methods retain at most one bounded source object until encoding finishes. */
+export function normalizeLiveMetadata(raw: string | null, rawBytes: number | null,
+  mode: typeof RemoteLiveMetadataMode[keyof typeof RemoteLiveMetadataMode] = RemoteLiveMetadataMode.Message,
+  message?: Pick<Message, 'type' | 'content'>, annotationLanguage?: LanguageType, taskCreditsSupported = false): NormalizedLiveMetadata {
+  const bytes = rawBytes ?? 0;
+  if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > RemoteLiveEncodingLimits.RawMetadataBytes)
+    fail(RemoteLiveEncodingError.RawMetadataBudget);
+  if (typeof raw !== 'string' && bytes !== 0 || typeof raw === 'string' && Buffer.byteLength(raw) !== bytes)
+    fail(RemoteLiveEncodingError.MetadataInvalid);
+  let source: unknown;
+  try { source = JSON.parse(raw || '{}'); } catch { return fail(RemoteLiveEncodingError.MetadataInvalid); }
+  if (!record(source)) return fail(RemoteLiveEncodingError.MetadataInvalid);
+  const metadata = normalizeCoreMetadata(source, mode, message, taskCreditsSupported);
+  return finalizeNormalizedMetadata(source, metadata, mode, message, annotationLanguage, false);
+}
+/** Normalize bounded scalar fields extracted via SQLite JSON1 when raw metadata exceeds 256 KiB but stays within the 16 MiB hard cap. */
+export function normalizeBoundedScalarMetadata(source: Record<string, unknown>,
+  mode: typeof RemoteLiveMetadataMode[keyof typeof RemoteLiveMetadataMode] = RemoteLiveMetadataMode.Message,
+  options?: { message?: Pick<Message, 'type' | 'content'>; annotationLanguage?: LanguageType; taskCreditsSupported?: boolean; publicFieldsOmitted?: boolean }): NormalizedLiveMetadata {
+  const metadata = normalizeCoreMetadata(source, mode, options?.message, options?.taskCreditsSupported);
+  return finalizeNormalizedMetadata(source, metadata, mode, options?.message, options?.annotationLanguage, Boolean(options?.publicFieldsOmitted));
 }

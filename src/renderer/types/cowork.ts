@@ -253,6 +253,8 @@ export interface CoworkSession {
   leadingTurnStartTimestamp?: number | null;
   leadingTurnUsage?: CoworkTurnUsageAnchor | null;
   parentSessionId?: string | null;
+  parentSessionTitle?: string | null;
+  parentSessionAgentId?: string | null;
   forkedFromMessageId?: string | null;
   forkedAt?: number | null;
   forkMode?: CoworkForkMode;
@@ -432,6 +434,7 @@ export interface CoworkSessionSummary {
   imPlatform?: Platform | null;
   source?: CoworkSessionSource | null;
   parentSessionId?: string | null;
+  parentSessionTitle?: string | null;
   forkedAt?: number | null;
   forkMode?: CoworkForkMode;
   forkGitBranch?: string | null;

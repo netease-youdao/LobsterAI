@@ -23,7 +23,7 @@ import {
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { fileURLToPath, pathToFileURL } from 'url';
+import { pathToFileURL } from 'url';
 
 import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
 import { buildGoalSettingMessageMetadata } from '../common/goalCommandDisplay';
@@ -141,8 +141,6 @@ import {
   buildCoworkImageAttachmentPreviews,
   type CoworkImageAttachmentPreview,
   formatCoworkImageAttachmentLimit,
-  readImageDimensions,
-  sniffImageMimeType,
   validateCoworkImageAttachmentSize,
 } from '../shared/cowork/imageAttachments';
 import type { CoworkLocalInput } from '../shared/cowork/inputAttachments';
@@ -198,7 +196,7 @@ import { DEFAULT_IM_INSTANCE_ID } from '../shared/im/agentBinding';
 import { ImIpcChannel } from '../shared/im/constants';
 import { legacyWeixinAccountId } from '../shared/im/weixin';
 import { imageEditMessageMetadata } from '../shared/imageEditing/messageSnapshot';
-import { ImageEditingIpc, type ImageEditRequest } from '../shared/imageEditing/types';
+import { ImageEditingIpc, ImageEditOperation, type ImageEditRequest } from '../shared/imageEditing/types';
 import type {
   InstalledKitRecord,
   KitReference,
@@ -646,6 +644,12 @@ import { MediaDownloadCoordinator } from './libs/mediaDownloadCoordinator';
 import { formatMediaLayerLines } from './libs/mediaLayers';
 import { compactMediaDetails, compactMessageMetadataMedia, mediaSourceKey } from './libs/mediaMetadataCompaction';
 import { migrateInlineMediaMetadata } from './libs/mediaMetadataMigration';
+import { MediaReferenceError, type MediaReferenceImageCodec } from './libs/mediaReferenceNormalizer';
+import {
+  buildMediaReferenceFailureGuidance,
+  MEDIA_IMAGE_EDIT_ALREADY_FAILED_MESSAGE,
+  resolveMediaGenerationParamsReferences,
+} from './libs/mediaReferenceResolver';
 import {
   MEDIA_INTENT_RETRY_WINDOW_MS,
   MediaTaskStore,
@@ -3854,7 +3858,7 @@ const bindCoworkRuntimeForwarder = (): void => {
     mediaSelectionBySession.delete(sessionId);
     mediaTurnAccountScopeBySession.delete(sessionId);
     skinRuntimeController?.handleRuntimeComplete(sessionId);
-    mediaReferencesBySession.delete(sessionId);
+    clearSessionMediaReferences(sessionId);
     if (!canViewCoworkSession(sessionId)) return;
     getDesktopNotificationManager().handleComplete(sessionId);
     settleCoworkTurnUsage(sessionId, { runIds: runtime.getTurnRunIds(sessionId) });
@@ -3881,7 +3885,7 @@ const bindCoworkRuntimeForwarder = (): void => {
     mediaSelectionBySession.delete(sessionId);
     mediaTurnAccountScopeBySession.delete(sessionId);
     skinRuntimeController?.handleRuntimeError(sessionId);
-    mediaReferencesBySession.delete(sessionId);
+    clearSessionMediaReferences(sessionId);
     // A failed turn may still have consumed credits before it stopped.
     settleCoworkTurnUsage(sessionId, { runIds: runtime.getTurnRunIds(sessionId) });
     // Mark session as error in store so the .catch() fallback can detect duplicates.
@@ -4672,6 +4676,31 @@ let resolveCurrentMediaAccountScope = (): MediaAccountScope | null => null;
 
 // Media attachment references per session (for @ mentions, FR-9)
 const mediaReferencesBySession = new Map<string, MediaAttachmentRefMain[]>();
+const failedImageEditIdsBySession = new Map<string, Set<string>>();
+const electronMediaReferenceImageCodec: MediaReferenceImageCodec = {
+  decode: bytes => nativeImage.createFromBuffer(bytes),
+};
+const markImageEditFailedForSession = (targetSessionId: string | undefined, editId: string | undefined): void => {
+  if (!targetSessionId || !editId) return;
+  let failed = failedImageEditIdsBySession.get(targetSessionId);
+  if (!failed) {
+    failed = new Set<string>();
+    failedImageEditIdsBySession.set(targetSessionId, failed);
+  }
+  failed.add(editId);
+};
+const setSessionMediaReferences = (targetSessionId: string, refs: MediaAttachmentRefMain[]): void => {
+  mediaReferencesBySession.set(targetSessionId, refs);
+  failedImageEditIdsBySession.delete(targetSessionId);
+};
+const clearSessionMediaReferences = (targetSessionId: string): void => {
+  mediaReferencesBySession.delete(targetSessionId);
+  failedImageEditIdsBySession.delete(targetSessionId);
+};
+const clearAllSessionMediaReferences = (): void => {
+  mediaReferencesBySession.clear();
+  failedImageEditIdsBySession.clear();
+};
 
 let coworkImageOriginals: CoworkImageOriginalStore | null = null;
 const getCoworkImageOriginals = (): CoworkImageOriginalStore => {
@@ -5988,7 +6017,7 @@ if (!gotTheLock) {
     lastAuthGateSessionChangeReason = AuthSessionChangeReason.EnterpriseMembershipRevoked;
     mediaSelectionBySession.clear();
     mediaTurnAccountScopeBySession.clear();
-    mediaReferencesBySession.clear();
+    clearAllSessionMediaReferences();
     if (requestAccountScope) {
       clearMediaPollingStateForOwner(requestAccountScope.ownerAccountKey);
     }
@@ -6232,7 +6261,7 @@ if (!gotTheLock) {
         mediaTurnAccountScopeBySession.delete(sessionId);
         skinRuntimeController?.handleSessionDeleted(sessionId);
         getCoworkImageOriginals().deleteSession(sessionId);
-        mediaReferencesBySession.delete(sessionId);
+        clearSessionMediaReferences(sessionId);
         getDesktopNotificationManager().handleSessionDeleted(sessionId);
         // Remove any pending media tasks for this session
         for (const [taskId, tracker] of pendingMediaTasks) {
@@ -7498,6 +7527,7 @@ if (!gotTheLock) {
       }
     }
 
+    let activeImageEdit: ImageEditRequest | undefined;
     try {
       if (action === 'list') {
         const mediaType = tool === MediaGenerationTool.Image ? 'image' : 'video';
@@ -7606,6 +7636,18 @@ if (!gotTheLock) {
             taskId,
           );
         }
+        if (TERMINAL_MEDIA_TASK_STATUSES.has(status) && status !== MediaTaskStatus.Succeeded) {
+          console.warn('[MediaGeneration] media task ended without success:', serializeForLog({
+            taskId,
+            mediaType: statusMediaType,
+            model: outputModel,
+            status,
+            error: task.error,
+            errorMessage: task.errorMessage,
+            elapsedMs: statusTracker ? Date.now() - statusTracker.startedAt : undefined,
+          }));
+          markImageEditFailedForSession(sessionId, statusImageEdit?.id);
+        }
         const assets = resultUrls.map((url, outputIndex) => ({
           type: statusMediaType,
           url,
@@ -7666,6 +7708,15 @@ if (!gotTheLock) {
           ...formatMediaLayerLines(task.layers, savedImageAssets),
           ...(hasLayerDecompositionWarning(task.warnings) ? [t('mediaLayerDecompositionWarning')] : []),
           ...(task.errorMessage ? [`Error: ${task.errorMessage}`] : []),
+          ...((TERMINAL_MEDIA_TASK_STATUSES.has(status) && status !== MediaTaskStatus.Succeeded)
+            ? (() => {
+                const guidance = buildMediaReferenceFailureGuidance({
+                  errorMessage: typeof task.errorMessage === 'string' ? task.errorMessage : undefined,
+                  isImageEdit: Boolean(statusImageEdit),
+                });
+                return guidance ? [guidance] : [];
+              })()
+            : []),
         ];
         const details = compactMediaDetails({
           taskId: String(task.taskId),
@@ -7827,6 +7878,19 @@ if (!gotTheLock) {
       const refs = !nativeRun && sessionId ? mediaReferencesBySession.get(sessionId) : undefined;
       const imageEditId = mediaType === MediaType.Image && !imageOperation ? refs?.find(ref => ref.imageEdit)?.imageEdit?.id : undefined;
       const imageEdit = imageEditId && sessionId ? imageEditing.resolve(sessionId, imageEditId) : undefined;
+      activeImageEdit = imageEdit;
+      if (imageEdit && sessionId && failedImageEditIdsBySession.get(sessionId)?.has(imageEdit.id)) {
+        console.warn('[MediaGeneration] blocked repeated in-turn retry for failed imageEdit:', serializeForLog({
+          sessionId,
+          imageEditId: imageEdit.id,
+          operation: imageEdit.operation,
+        }));
+        return {
+          content: [{ type: 'text', text: MEDIA_IMAGE_EDIT_ALREADY_FAILED_MESSAGE }],
+          isError: true,
+          details: { status: MediaTaskStatus.Failed },
+        };
+      }
       const editGeneration = imageEdit ? imageEditing.generation(imageEdit, modelCapability ?? {}, prompt) : undefined;
       params = applyMediaReferencesToGenerationParams({
         mediaType: mediaType === MediaGenerationRequestType.Video
@@ -7845,103 +7909,29 @@ if (!gotTheLock) {
         delete params.count;
       }
 
-      // Convert local file paths to data URLs
-      const MEDIA_MIME: Record<string, string> = {
-        '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-        '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp',
-        '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm',
-        '.mp3': 'audio/mpeg', '.wav': 'audio/wav',
-      };
-      const maxImageBytes = 20 * 1024 * 1024;
-      const maxMediaBytes = 50 * 1024 * 1024;
       const sessionCwd = sessionId ? getCoworkStore().getSession(sessionId)?.cwd?.trim() : undefined;
-      const resolvedLocalFileBySource = new Map<string, string>();
-      const validateImage = (buf: Buffer) => {
-        if (buf.length > maxImageBytes) throw new Error(t('mediaTaskInputTooLarge'));
-        const decodedImage = nativeImage.createFromBuffer(buf);
-        const dimensions = decodedImage.isEmpty() ? readImageDimensions(buf) : decodedImage.getSize();
-        const minimum = selectedModel.toLowerCase().includes('wan') ? 240 : 2;
-        if (dimensions && (dimensions.width < minimum || dimensions.height < minimum)) {
-          throw new Error(t('mediaTaskImageTooSmall', { size: minimum }));
-        }
-      };
-      const resolveRef = async (ref: string): Promise<string> => {
-        // The free template path also accepts larger images. Apply the model's usual input checks
-        // to the exact bytes that failed the template check before starting a paid edit.
-        if (imageOperation === ImageProcessingOperation.EraseWatermark && ref?.startsWith('data:image/')) {
-          const offset = ref.indexOf(',') + 1;
-          if (!offset || !ref.slice(0, offset).endsWith(';base64,')) throw new Error(t('mediaImageProcessingSource'));
-          if (ref.length - offset > 4 * Math.ceil(maxImageBytes / 3)) throw new Error(t('mediaTaskInputTooLarge'));
-          validateImage(Buffer.from(ref.slice(offset), 'base64'));
-        }
-        if (!ref || ref.startsWith('http') || ref.startsWith('oss://') || ref.startsWith('data:')) return ref;
-        const filePath = ref.startsWith('file://')
-          ? fileURLToPath(ref)
-          : ref.startsWith(`${ArtifactPreviewProtocol.LocalFile}://`)
-            ? getLocalFileProtocolPath(ref)
-            : sessionCwd && !path.isAbsolute(ref)
-              ? path.resolve(sessionCwd, ref)
-              : path.resolve(ref);
-        const extensionMime = MEDIA_MIME[path.extname(filePath).toLowerCase()];
-        if (selectedModel.toLowerCase().includes('seedance') && extensionMime?.startsWith('video/')) {
-          throw new Error(t('mediaTaskVideoUrlRequired'));
-        }
-        const stat = await fs.promises.stat(filePath);
-        if (stat.size > (extensionMime?.startsWith('image/') ? maxImageBytes : maxMediaBytes)) {
-          throw new Error(t('mediaTaskInputTooLarge'));
-        }
-        const buf = await fs.promises.readFile(filePath);
-        // DSH stores attached images at content-addressed paths without extensions.
-        const mime = extensionMime ?? sniffImageMimeType(buf) ?? 'application/octet-stream';
-        if (mime.startsWith('image/')) validateImage(buf);
-        const dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
-        resolvedLocalFileBySource.set(dataUrl, filePath);
-        return dataUrl;
-      };
-      const resolveStringParam = async (name: string) => {
-        if (typeof params[name] === 'string') {
-          params[name] = await resolveRef(params[name] as string);
-        }
-      };
-      const resolveStringArrayParam = async (name: string) => {
-        if (Array.isArray(params[name])) {
-          params[name] = await Promise.all((params[name] as string[]).map(resolveRef));
-        }
-      };
-      const resolveMediaItem = async (item: unknown): Promise<unknown> => {
-        if (typeof item === 'string') {
-          return resolveRef(item);
-        }
-        if (!item || typeof item !== 'object' || Array.isArray(item)) {
-          return item;
-        }
-        const next: Record<string, unknown> = { ...(item as Record<string, unknown>) };
-        if (typeof next.url === 'string') {
-          next.url = await resolveRef(next.url);
-        }
-        for (const key of ['image_url', 'video_url', 'audio_url']) {
-          const nested = next[key];
-          if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-            const nestedRecord = nested as Record<string, unknown>;
-            if (typeof nestedRecord.url === 'string') {
-              next[key] = { ...nestedRecord, url: await resolveRef(nestedRecord.url) };
-            }
-          }
-        }
-        return next;
-      };
-      if (Array.isArray(params.images)) {
-        params.images = await Promise.all((params.images as string[]).map(resolveRef));
-      }
-      await resolveStringParam('firstFrame');
-      await resolveStringParam('lastFrame');
-      await resolveStringArrayParam('referenceImages');
-      if (Array.isArray(params.videos)) {
-        params.videos = await Promise.all((params.videos as string[]).map(resolveRef));
-      }
-      if (Array.isArray(params.media)) {
-        params.media = await Promise.all((params.media as unknown[]).map(resolveMediaItem));
-      }
+      const maskPaths = imageEdit?.operation === ImageEditOperation.Erase
+        ? [imageEdit.eraseCrop?.maskPath, imageEdit.guidePath].filter((value): value is string => typeof value === 'string' && value.length > 0)
+        : undefined;
+      const resolvedReferences = await resolveMediaGenerationParamsReferences({
+        params,
+        selectedModel,
+        modelCapability,
+        imageOperation,
+        sessionCwd,
+        maskPaths,
+        codec: electronMediaReferenceImageCodec,
+        resolveLocalFileProtocolPath: getLocalFileProtocolPath,
+        messages: {
+          inputTooLarge: t('mediaTaskInputTooLarge'),
+          imageTooSmall: size => t('mediaTaskImageTooSmall', { size }),
+          invalidSource: t('mediaImageProcessingSource'),
+          videoUrlRequired: t('mediaTaskVideoUrlRequired'),
+        },
+      });
+      params = resolvedReferences.params;
+      const resolvedLocalFileBySource = resolvedReferences.resolvedLocalFileBySource;
+      const referenceSummary = resolvedReferences.summary;
 
       const inferVideoGenerationType = (): string => {
         const normalizedModel = selectedModel.toLowerCase();
@@ -8055,6 +8045,9 @@ if (!gotTheLock) {
         if (confirmResponse?.behavior !== ConfirmationBehavior.Allow) return videoConfirmationFailure(confirmResponse, t);
       }
 
+      if (referenceSummary.length > 0) {
+        console.log('[MediaGeneration] normalized reference summary:', JSON.stringify(referenceSummary));
+      }
       console.log('[MediaGeneration] sending generate request to server:', serializeForLog({
         endpoint,
         mediaType,
@@ -8168,8 +8161,14 @@ if (!gotTheLock) {
       }
       if (body.code !== 0) {
         console.warn('[MediaGeneration] server rejected generate request:', serializeForLog({ mediaType, selectedModel, code: body.code, message: body.message }));
+        markImageEditFailedForSession(sessionId, activeImageEdit?.id);
+        const failureText = body.message || 'Media generation request failed.';
+        const guidance = buildMediaReferenceFailureGuidance({
+          errorMessage: failureText,
+          isImageEdit: Boolean(activeImageEdit),
+        });
         return {
-          content: [{ type: 'text', text: body.message || 'Media generation request failed.' }],
+          content: [{ type: 'text', text: guidance ? `${failureText}\n${guidance}` : failureText }],
           isError: true,
           details: { status: MediaTaskStatus.Failed, error: body.data?.error, warnings: [body.message || 'Unknown error'],
             submissionUnknown: Boolean(intent && resp.status >= 500) },
@@ -8340,7 +8339,14 @@ if (!gotTheLock) {
         };
       }
       console.error('[MediaGeneration] media generation request failed:', error);
-      return { content: [{ type: 'text', text: `Media generation error: ${msg}` }], isError: true };
+      markImageEditFailedForSession(sessionId, activeImageEdit?.id);
+      const guidance = buildMediaReferenceFailureGuidance({
+        errorMessage: msg,
+        isImageEdit: Boolean(activeImageEdit),
+        isReferenceError: error instanceof MediaReferenceError,
+      });
+      const errorText = guidance ? `Media generation error: ${msg}\n${guidance}` : `Media generation error: ${msg}`;
+      return { content: [{ type: 'text', text: errorText }], isError: true };
     }
   };
 
@@ -8491,6 +8497,18 @@ if (!gotTheLock) {
         }
 
         if (TERMINAL_MEDIA_TASK_STATUSES.has(status)) {
+          if (status !== MediaTaskStatus.Succeeded) {
+            console.warn('[MediaGeneration] background media task ended without success:', serializeForLog({
+              taskId,
+              mediaType: tracker.mediaType,
+              model: mediaModelIdForOutput(task.model, tracker.model),
+              status,
+              error: task.error,
+              errorMessage: task.errorMessage,
+              elapsedMs: Date.now() - tracker.startedAt,
+            }));
+            markImageEditFailedForSession(tracker.sessionId, tracker.imageEdit?.id);
+          }
           const resultUrls = (task.resultUrls as string[]) || [];
           mediaUsage.observe(taskId, status, resultUrls.length);
           const outputModel = mediaModelIdForOutput(task.model, tracker.model);
@@ -8981,7 +8999,7 @@ if (!gotTheLock) {
     authAccountGeneration += 1;
     mediaSelectionBySession.clear();
     mediaTurnAccountScopeBySession.clear();
-    mediaReferencesBySession.clear();
+    clearAllSessionMediaReferences();
     if (previousAccountScope) {
       clearMediaPollingStateForOwner(previousAccountScope.ownerAccountKey);
     }
@@ -9227,7 +9245,7 @@ if (!gotTheLock) {
       }
       mediaSelectionBySession.clear();
       mediaTurnAccountScopeBySession.clear();
-      mediaReferencesBySession.clear();
+      clearAllSessionMediaReferences();
       getStore().delete(remoteScopePendingKey);
       if (previousAccountScope) {
         clearMediaPollingStateForOwner(previousAccountScope.ownerAccountKey);
@@ -11475,9 +11493,9 @@ if (!gotTheLock) {
 
         const hydratedMediaReferences = await hydrateStagedMediaReferences(options.mediaReferences);
         if (hydratedMediaReferences?.length) {
-          mediaReferencesBySession.set(session.id, hydratedMediaReferences);
+          setSessionMediaReferences(session.id, hydratedMediaReferences);
         } else {
-          mediaReferencesBySession.delete(session.id);
+          clearSessionMediaReferences(session.id);
         }
 
         if (options.imageAttachments?.length) {
@@ -11809,9 +11827,9 @@ if (!gotTheLock) {
         bindSessionMediaTurn(options.sessionId, requestAccountScope, normalizedMediaSelection);
 
         if (hydratedContinueMediaReferences?.length) {
-          mediaReferencesBySession.set(options.sessionId, hydratedContinueMediaReferences);
+          setSessionMediaReferences(options.sessionId, hydratedContinueMediaReferences);
         } else {
-          mediaReferencesBySession.delete(options.sessionId);
+          clearSessionMediaReferences(options.sessionId);
         }
 
         if (options.imageAttachments?.length) {

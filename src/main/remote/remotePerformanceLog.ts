@@ -24,13 +24,34 @@ export type RemotePerformanceEvent = typeof RemotePerformanceEvent[keyof typeof 
 export const RemotePerformanceOutcome = { Succeeded: 'succeeded', Failed: 'failed', Cancelled: 'cancelled', Unknown: 'unknown' } as const;
 export type RemotePerformanceOutcome = typeof RemotePerformanceOutcome[keyof typeof RemotePerformanceOutcome];
 export const RemotePerformanceReason = {
-  None: 'none', Timeout: 'timeout', Aborted: 'aborted', Unavailable: 'unavailable', Budget: 'budget', WorkerExit: 'worker_exit', Stale: 'stale',
+  None: 'none', Timeout: 'timeout', Aborted: 'aborted', Unavailable: 'unavailable', Budget: 'budget', Inconsistent: 'inconsistent', WorkerExit: 'worker_exit', Stale: 'stale',
   Spawn: 'spawn', Ready: 'ready', Watchdog: 'watchdog', ParentDelay: 'parent_delay', ParentRecovered: 'parent_recovered', Dispose: 'dispose',
   MemoryLimit: 'memory_limit', InvalidResult: 'invalid_result', ContextChanged: 'context_changed', IpcError: 'ipc_error', ChildError: 'child_error',
 } as const;
 export type RemotePerformanceReason = typeof RemotePerformanceReason[keyof typeof RemotePerformanceReason];
+export const RemotePerformanceDetail = {
+  Unavailable: 'unavailable',
+  DurationBudget: 'duration_budget',
+  StateBudget: 'state_budget',
+  LegacyRowsBudget: 'legacy_rows_budget',
+  DeletedRowsBudget: 'deleted_rows_budget',
+  AdmissionBudget: 'admission_budget',
+  ResultBudget: 'result_budget',
+  InputInvalid: 'input_invalid',
+  SettingsInvalid: 'settings_invalid',
+  TargetMismatch: 'target_mismatch',
+  ControlLedgerMismatch: 'control_ledger_mismatch',
+  HistoryLedgerMismatch: 'history_ledger_mismatch',
+  SessionInvalid: 'session_invalid',
+  RequestInvalid: 'request_invalid',
+  HistorySessionInvalid: 'history_session_invalid',
+  AdmissionInvalid: 'admission_invalid',
+  DataVersionChanged: 'data_version_changed',
+  StateInvalid: 'state_invalid',
+} as const;
+export type RemotePerformanceDetail = typeof RemotePerformanceDetail[keyof typeof RemotePerformanceDetail];
 export interface RemotePerformanceFields {
-  outcome?: RemotePerformanceOutcome; reason?: RemotePerformanceReason;
+  outcome?: RemotePerformanceOutcome; reason?: RemotePerformanceReason; detail?: RemotePerformanceDetail;
   /** A supplied pid is normalized to workerPid; source pid can never be overwritten. */
   pid?: number; workerPid?: number; queueWaitMs?: number; workerWaitMs?: number; requestMs?: number; transportMs?: number; replyDeliveryMs?: number;
   exitWaitMs?: number; killToExitMs?: number; lastAliveAgeMs?: number; checkIntervalMs?: number; watchdogDelayMs?: number;
@@ -40,7 +61,7 @@ export interface RemotePerformanceFields {
 }
 const Stage = RemotePerformanceStage, Event = RemotePerformanceEvent, Outcome = RemotePerformanceOutcome;
 const stages = new Set<string>(Object.values(Stage)), events = new Set<string>(Object.values(Event));
-const outcomes = new Set<string>(Object.values(Outcome)), reasons = new Set<string>(Object.values(RemotePerformanceReason));
+const outcomes = new Set<string>(Object.values(Outcome)), reasons = new Set<string>(Object.values(RemotePerformanceReason)), details = new Set<string>(Object.values(RemotePerformanceDetail));
 const numberFields = ['workerPid', 'queueWaitMs', 'workerWaitMs', 'requestMs', 'transportMs', 'replyDeliveryMs', 'exitWaitMs', 'killToExitMs',
   'lastAliveAgeMs', 'checkIntervalMs', 'watchdogDelayMs', 'recoveryRemainingMs', 'elapsedMs', 'syncMs', 'activeCount', 'queuedCount',
   'bytes', 'rssBytes', 'exitCode', 'lagMs', 'items'] as const;
@@ -159,6 +180,7 @@ export class RemotePerformanceTracker {
     for (const key of booleanFields) if (typeof fields[key] === 'boolean') clean[key] = fields[key]!;
     if (typeof fields.outcome === 'string' && outcomes.has(fields.outcome)) clean.outcome = fields.outcome;
     if (typeof fields.reason === 'string' && reasons.has(fields.reason)) clean.reason = fields.reason;
+    if (typeof fields.detail === 'string' && details.has(fields.detail)) clean.detail = fields.detail;
     return clean;
   }
   private stageTotals(stage: RemotePerformanceStage): Totals {

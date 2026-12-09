@@ -102,10 +102,10 @@ describe('bounded live metadata recovery', () => {
     expect(f.store.sync('local')?.source_seq).toBe(f.store.sync('local')?.ack_seq);
   });
 
-  it('persists a single upgrade probe across restart and keeps oversized records isolated', async () => {
+  it('persists a single upgrade probe across restart and keeps malformed oversized records isolated', async () => {
     const f = metadataFixture();
     f.store.transaction(() => f.db.prepare("UPDATE cowork_messages SET metadata=? WHERE id='message'")
-      .run(JSON.stringify({ toolCallId: 'call', toolName: 'Edit', toolResultDetails: { diff: 'x'.repeat(270000) } })));
+      .run('{"toolCallId":"call","diff":"' + 'x'.repeat(270000)));
     const revision = (f.db.prepare("SELECT revision FROM remote_live_revisions WHERE object_id='message'").get() as { revision: number }).revision;
     const fingerprint = payloadHash({ kind: 'message', objectId: 'message', revision: String(revision) });
     await f.controls();
@@ -118,6 +118,23 @@ describe('bounded live metadata recovery', () => {
     await f.live();
     expect(f.publisher.ledger.db.prepare('SELECT attempts FROM availability_faults').get()).toEqual({ attempts: 2 });
     expect(f.request.mock.calls.filter(call => call[0] === '/sync/live-projections')).toHaveLength(0);
+  });
+
+  it('auto-heals previously quarantined >256 KiB metadata records after encoder upgrade', async () => {
+    const f = metadataFixture();
+    f.store.transaction(() => f.db.prepare("UPDATE cowork_messages SET metadata=? WHERE id='message'")
+      .run(JSON.stringify({ toolCallId: 'call', toolName: 'Edit', isFinal: true, toolResultDetails: { diff: 'x'.repeat(270000) } })));
+    const revision = (f.db.prepare("SELECT revision FROM remote_live_revisions WHERE object_id='message'").get() as { revision: number }).revision;
+    const fingerprint = payloadHash({ kind: 'message', objectId: 'message', revision: String(revision) });
+    await f.controls();
+    f.publisher.ledger.objectFault(f.context.scope, 'local', 'message:message', fingerprint);
+    f.publisher.ledger.db.prepare('UPDATE availability_faults SET next_retry=?').run(Date.now() + 86400000);
+    f.publisher.ledger.db.prepare('INSERT INTO availability_encoding_probes VALUES(?,?,?,?,?,?)')
+      .run(f.context.scope, 'local', 'message:message', fingerprint, RemoteLiveEncoderVersion - 1, Date.now());
+    await f.live();
+    const message = f.request.mock.calls.find(call => call[0] === '/sync/live-projections' && call[2].objectId === 'message')?.[2];
+    expect(message).toMatchObject({ sourceObjectRevision: String(revision), representation: 'complete', payload: { contentState: 'complete' } });
+    expect(f.publisher.ledger.db.prepare('SELECT count(*) AS n FROM availability_faults').get()).toEqual({ n: 0 });
   });
 
   it('pages old fault candidates and bounds manual retries without deleting faults', async () => {

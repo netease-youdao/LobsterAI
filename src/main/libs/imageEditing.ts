@@ -26,6 +26,7 @@ import { blendErasePatch, eraseCropRect, imageMaskBounds } from './imageEditingE
 import { imageEditingHeader } from './imageEditingHeader';
 import { applyForegroundMatte } from './imageEditingMatte';
 import type { PersistedGeneratedImageAsset } from './mediaAssetPersistence';
+import { hasTransparentPixels } from './mediaReferenceNormalizer';
 
 interface ImageEditingDependencies {
   directory: string;
@@ -40,8 +41,13 @@ interface ImageEditingDependencies {
   saveMessageMetadata?: (sessionId: string, messageId: string, metadata: Record<string, unknown>) => void;
 }
 const STORE_PREFIX = 'image-editing:';
+const IMAGE_EDIT_JPEG_QUALITY = 95;
 export class ImageEditResultError extends Error {}
 interface ImageEditingSession { versions: ImageVersion[]; requests: ImageEditRequest[] }
+
+function imageHasTransparency(info: { mime: string; image: NativeImage }): boolean {
+  return info.mime !== 'image/jpeg' && hasTransparentPixels(info.image.toBitmap());
+}
 
 function imageBytes(dataUrl: string): Buffer {
   if (typeof dataUrl !== 'string' || dataUrl.length > IMAGE_EDIT_MAX_BYTES * 1.4) throw new Error(t('imageEditTooLarge'));
@@ -161,10 +167,12 @@ export class ImageEditingService {
     if (input.operation !== ImageEditOperation.Markup && input.operation !== ImageEditOperation.Resize) throw new Error(t('imageEditFailed'));
     const source = this.version(input.sessionId, input.sourceId);
     const info = inspect(imageBytes(input.dataUrl));
+    const hasAlpha = imageHasTransparency(info);
     const id = crypto.randomUUID();
-    const filename = `image-${input.operation}-${id.slice(0, 8)}.png`;
+    const extension = hasAlpha ? 'png' : 'jpg';
+    const filename = `image-${input.operation}-${id.slice(0, 8)}.${extension}`;
     const filePath = path.join(this.deps.getCwd(input.sessionId)!, filename);
-    await fs.writeFile(filePath, info.image.toPNG(), { flag: 'wx' });
+    await fs.writeFile(filePath, hasAlpha ? info.image.toPNG() : info.image.toJPEG(IMAGE_EDIT_JPEG_QUALITY), { flag: 'wx' });
     assertCurrent?.();
     const version = this.record({ id, rootId: source.rootId, parentId: source.id, sessionId: input.sessionId,
       filePath, title: filename, width: info.width, height: info.height, operation: input.operation, createdAt: Date.now() });
@@ -184,6 +192,7 @@ export class ImageEditingService {
     const id = crypto.randomUUID();
     const sourceBytes = await this.readFile(source.filePath);
     const sourceInfo = inspect(sourceBytes);
+    const sourceHasAlpha = imageHasTransparency(sourceInfo);
     assertCurrent?.();
     const sourceSnapshot = await this.privateFile(input.sessionId, `${id}-source.${sourceInfo.extension}`, sourceBytes);
     let guidePath: string | undefined;
@@ -198,15 +207,31 @@ export class ImageEditingService {
         // Small marks get lost in a full-size image; the model receives a close-up instead.
         const rect = eraseCropRect(bounds, info);
         const full = rect.width === info.width && rect.height === info.height;
+        const cropSourceExt = sourceHasAlpha ? 'png' : 'jpg';
+        const cropSourceBytes = full
+          ? undefined
+          : sourceHasAlpha
+            ? sourceInfo.image.crop(rect).toPNG()
+            : sourceInfo.image.crop(rect).toJPEG(IMAGE_EDIT_JPEG_QUALITY);
         eraseCrop = { ...rect,
-          sourcePath: full ? sourceSnapshot : await this.privateFile(input.sessionId, `${id}-erase-source.png`, sourceInfo.image.crop(rect).toPNG()),
+          sourcePath: full ? sourceSnapshot : await this.privateFile(input.sessionId, `${id}-erase-source.${cropSourceExt}`, cropSourceBytes!),
           maskPath: full ? guidePath : await this.privateFile(input.sessionId, `${id}-erase-mask.png`, info.image.crop(rect).toPNG()) };
       }
     }
     assertCurrent?.();
-    const request: ImageEditRequest = { id, source: { ...source, filePath: sourceSnapshot, originalPath: source.originalPath ?? source.filePath }, operation: input.operation, regions, guidePath, eraseCrop,
+    const request: ImageEditRequest = {
+      id,
+      source: { ...source, filePath: sourceSnapshot, originalPath: source.originalPath ?? source.filePath },
+      sourceHasAlpha,
+      operation: input.operation,
+      regions,
+      guidePath,
+      eraseCrop,
       sourceVersionNumber: this.list({ sessionId: input.sessionId, rootId: source.rootId }).findIndex(v => v.id === source.id) + 1,
-      aspectRatio: input.aspectRatio, instruction: input.instruction?.slice(0, 4000), createdAt: Date.now() };
+      aspectRatio: input.aspectRatio,
+      instruction: input.instruction?.slice(0, 4000),
+      createdAt: Date.now(),
+    };
     imageEditPrompt(request); // Reject local-only/unknown operations before recording a request.
     const state = this.session(input.sessionId);
     state.requests.push(request);
@@ -284,22 +309,29 @@ export class ImageEditingService {
     // description of the image can only contradict them.
     const fixedPrompt = request.operation === ImageEditOperation.RemoveBackground || request.operation === ImageEditOperation.Erase;
     const crop = request.operation === ImageEditOperation.Erase ? request.eraseCrop : undefined;
+    const needsPngOutput = request.operation === ImageEditOperation.RemoveBackground
+      || (request.sourceHasAlpha ?? !/\.jpe?g$/i.test(request.source.filePath));
     return { prompt: imageEditPrompt(request) + (additionalPrompt && !fixedPrompt
       ? `\nAdditional instructions: ${additionalPrompt}` : ''), params: {
       images: crop ? [crop.sourcePath, crop.maskPath] : [request.source.filePath, ...(request.guidePath ? [request.guidePath] : [])],
       n: 1, size: crop ? imageGenerationSize(crop.width, crop.height) : imageGenerationSize(request.source.width, request.source.height, request.aspectRatio),
-      ...(request.aspectRatio ? { aspectRatio: request.aspectRatio } : {}), output_format: 'png', watermark: false,
+      ...(request.aspectRatio ? { aspectRatio: request.aspectRatio } : {}), output_format: needsPngOutput ? 'png' : 'jpeg', watermark: false,
     } };
   }
 
   /** Applies a raw model output to the immutable source: a matte becomes a cutout, an erase close-up is blended back. */
-  private async compose(request: ImageEditRequest, output: NativeImage, original: ReturnType<typeof inspect>): Promise<NativeImage> {
+  private async compose(
+    request: ImageEditRequest,
+    output: NativeImage,
+    original: ReturnType<typeof inspect>,
+  ): Promise<{ image: NativeImage; hasAlpha: boolean }> {
     const size = { width: original.width, height: original.height };
     let bytes: Uint8Array;
     if (request.operation === ImageEditOperation.RemoveBackground) {
       const matte = output.resize({ ...size, quality: 'best' });
       try { bytes = applyForegroundMatte(original.image.toBitmap(), matte.toBitmap(), original.width); }
       catch { throw new ImageEditResultError(t('imageEditMaskInvalid')); }
+      return { image: nativeImage.createFromBitmap(Buffer.from(bytes), size), hasAlpha: true };
     } else {
       if (!request.guidePath) throw new ImageEditResultError(t('imageEditFailed'));
       const mask = inspect(await this.readFile(request.guidePath));
@@ -308,8 +340,9 @@ export class ImageEditingService {
       const patch = output.resize({ width: crop.width, height: crop.height, quality: 'best' });
       try { bytes = blendErasePatch(original.image.toBitmap(), mask.image.toBitmap(), patch.toBitmap(), original.width, crop); }
       catch { throw new ImageEditResultError(t('imageEditFailed')); }
+      const hasAlpha = original.mime !== 'image/jpeg' && hasTransparentPixels(bytes);
+      return { image: nativeImage.createFromBitmap(Buffer.from(bytes), size), hasAlpha };
     }
-    return nativeImage.createFromBitmap(Buffer.from(bytes), size);
   }
 
   async finalize(request: ImageEditRequest, taskId: string, assets: PersistedGeneratedImageAsset[]) {
@@ -318,7 +351,11 @@ export class ImageEditingService {
     const composed = composesImageEditLocally(request.operation);
     const resultAsset = (asset: PersistedGeneratedImageAsset, filePath: string): PersistedGeneratedImageAsset => ({
       ...asset, filePath, localPath: filePath, filename: path.basename(filePath),
-      ...(composed ? { url: pathToFileURL(filePath).href, originalUrl: pathToFileURL(filePath).href, mimeType: 'image/png' } : {}),
+      ...(composed ? {
+        url: pathToFileURL(filePath).href,
+        originalUrl: pathToFileURL(filePath).href,
+        mimeType: /\.jpe?g$/i.test(filePath) ? 'image/jpeg' : 'image/png',
+      } : {}),
     });
     for (const [index, asset] of assets.entries()) {
       const existing = this.session(request.source.sessionId).versions.find(v => v.requestId === request.id && v.taskId === taskId && v.outputIndex === index);
@@ -327,11 +364,12 @@ export class ImageEditingService {
       let info = inspect(await this.readFile(filePath));
       if (composed) {
         const original = inspect(await this.readFile(request.source.filePath));
-        const image = await this.compose(request, info.image, original);
+        const { image, hasAlpha } = await this.compose(request, info.image, original);
         const kind = request.operation === ImageEditOperation.RemoveBackground ? 'cutout' : 'erase';
+        const extension = hasAlpha ? 'png' : 'jpg';
         assertCurrent?.();
-        filePath = path.join(this.deps.getCwd(request.source.sessionId)!, `image-${kind}-${request.id}-${index}.png`);
-        try { await fs.writeFile(filePath, image.toPNG(), { flag: 'wx' }); }
+        filePath = path.join(this.deps.getCwd(request.source.sessionId)!, `image-${kind}-${request.id}-${index}.${extension}`);
+        try { await fs.writeFile(filePath, hasAlpha ? image.toPNG() : image.toJPEG(IMAGE_EDIT_JPEG_QUALITY), { flag: 'wx' }); }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
         info = { ...original, image };
       }

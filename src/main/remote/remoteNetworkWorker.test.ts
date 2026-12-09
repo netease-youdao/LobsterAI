@@ -7,7 +7,7 @@ import os from 'os';
 import path from 'path';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
 
-import { RemoteNetworkFailure as Failure, RemoteNetworkLimit as Limit, RemoteNetworkMessage as Message, RemoteSocketCloseReason } from './remoteNetworkProtocol';
+import { RemoteNetworkBodyEncoding, RemoteNetworkFailure as Failure, RemoteNetworkLimit as Limit, RemoteNetworkMessage as Message, RemoteSocketCloseReason } from './remoteNetworkProtocol';
 
 let directory: string, bootstrap: string, child: ChildProcess;
 const base = 'https://example.invalid/api/remote';
@@ -190,4 +190,29 @@ it('reports sanitized websocket close diagnostics for invalid URL, upgrade rejec
     diagnostic: { opened: true, wasClean: true, reason: RemoteSocketCloseReason.Closed } });
 
   expect(JSON.stringify([invalid, upgrade, refused, rst, clean])).not.toMatch(/private-ticket|private-connect-error|private-rst/);
+});
+
+it('validates canonical base64 upload bodies without re-encoding allocations and preserves budget errors', async () => {
+  const url = base + '/v1/artifact-uploads/asset1/parts/1';
+  const validPayloads = [
+    Buffer.from('a').toString('base64'),
+    Buffer.from('ab').toString('base64'),
+    Buffer.from('abc').toString('base64'),
+    Buffer.from([0, 1, 254, 255]).toString('base64'),
+  ];
+  for (const body of validPayloads) {
+    const { result, started } = await request(url, 'PUT', { body, bodyEncoding: RemoteNetworkBodyEncoding.Base64 });
+    expect(result).toMatchObject({ type: Message.Result, status: 200 });
+    expect(started).toHaveLength(1);
+  }
+  // Non-canonical trailing bits ('AB==', 'AAA=' is canonical; 'AAB=' has non-zero low 2 bits; 'AB==' has non-zero low 4 bits)
+  for (const body of ['AB==', 'AAB=', 'ABC', 'A=AA', 'YWJj\n', 'YWJj!===', '====']) {
+    const { result, started } = await request(url, 'PUT', { body, bodyEncoding: RemoteNetworkBodyEncoding.Base64 });
+    expect(result.error).toBe(Failure.RequestInvalid);
+    expect(started).toHaveLength(0);
+  }
+  const oversized = Buffer.alloc(Limit.ArtifactPartBytes + 1, 1).toString('base64');
+  const budget = await request(url, 'PUT', { body: oversized, bodyEncoding: RemoteNetworkBodyEncoding.Base64 });
+  expect(budget.result.error).toBe(Failure.RequestBudget);
+  expect(budget.started).toHaveLength(0);
 });

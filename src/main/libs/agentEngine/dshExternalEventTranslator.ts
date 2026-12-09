@@ -28,6 +28,7 @@ export const DshDurableEventType = {
   ToolCall: 'tool/call',
   ToolResult: 'tool/result',
   SessionTitle: 'session/title',
+  SessionEndSeed: 'session/end-seed',
   TurnStart: 'turn/start',
   TurnEnd: 'turn/end',
 } as const;
@@ -459,6 +460,23 @@ export function translateDshDurableEvent(
     default:
       return { kind: 'ignore', seq };
   }
+}
+
+export function findInheritedForkSeedEndSeq(
+  rawEvents: readonly Record<string, unknown>[],
+): number | null {
+  let maxEndSeedSeq: number | null = null;
+  for (const ev of rawEvents) {
+    if (ev.type !== DshDurableEventType.SessionEndSeed) continue;
+    const seq = typeof ev.seq === 'number' ? ev.seq : -1;
+    if (seq < 0) continue;
+    const data = record(ev.data);
+    if (data.inherited !== true) continue;
+    if (maxEndSeedSeq === null || seq > maxEndSeedSeq) {
+      maxEndSeedSeq = seq;
+    }
+  }
+  return maxEndSeedSeq;
 }
 
 export function extractSessionTitleFromSummary(

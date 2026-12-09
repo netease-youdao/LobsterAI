@@ -724,6 +724,9 @@ export class DshBootstrap {
       recordLocalBinding: (coworkSessionId, dshSessionId) => {
         this.externalSessionSync?.recordLocalBinding(coworkSessionId, dshSessionId);
       },
+      syncSessionTitleToDsh: (coworkSessionId, title) => {
+        this.syncSessionTitleToDsh(coworkSessionId, title);
+      },
       excludeDshSession: (dshSessionId, reason) => {
         if (this.externalSessionSync) {
           this.externalSessionSync.excludeDshSession(dshSessionId, reason);

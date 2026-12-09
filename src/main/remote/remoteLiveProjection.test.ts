@@ -78,29 +78,37 @@ describe('live projections with bounded metadata', () => {
     expect(result.payload.originalContentBytes).not.toBe(String(Buffer.byteLength(JSON.stringify(metadata))));
   });
 
-  it('retains the inline block budget and does not invent a size when original content was not loaded', () => {
+  it('retains the inline block budget and degrades oversized content cleanly to desktop_only with a bounded redacted preview', () => {
     const f = fixture(); f.message({}, 'assistant', 'x'.repeat(Limits.InlineBytes));
     const projected = projectLiveMessage(f.db, f.input)!;
     expect(projected.representation).toBe('desktop_only');
     expect(Number(projected.payload.originalContentBytes)).toBeGreaterThan(Limits.InlineBytes);
-    f.db.prepare('UPDATE cowork_messages SET content=?').run('x'.repeat(Limits.ContentBytes + 1));
-    expect(() => projectLiveMessage(f.db, f.input)).toThrow(ErrorCode.ContentSizeUnknown);
+    const oversized = 'api_key=secret ' + 'y'.repeat(Limits.ContentBytes + 100);
+    f.db.prepare('UPDATE cowork_messages SET content=?').run(oversized);
+    const degraded = projectLiveMessage(f.db, f.input)!;
+    expect(degraded.representation).toBe('desktop_only');
+    expect(degraded.payload).toMatchObject({
+      contentState: 'desktop_only',
+      blocks: [],
+      contentUnavailableReason: 'CONTENT_LIMIT_EXCEEDED',
+    });
+    expect(Number(degraded.payload.originalContentBytes)).toBe(Buffer.byteLength(oversized));
+    expect(Buffer.byteLength(degraded.payload.preview)).toBeLessThanOrEqual(1000);
+    expect(degraded.payload.preview).not.toContain('secret');
+    expect(degraded.payload.preview).toContain('api_key=[redacted]');
   });
 
-  it.each([0, 1])('enforces raw metadata at exactly 256 KiB plus %i byte before parsing', extra => {
+  it.each([0, 1])('handles raw metadata across the 256 KiB boundary (+%i byte) via full parse or bounded scalar extraction', extra => {
     const f = fixture(), prefix = '中😀"\\\n';
     const baseline = JSON.stringify({ unused: prefix });
     const raw = JSON.stringify({ unused: prefix + 'x'.repeat(Limits.RawMetadataBytes - Buffer.byteLength(baseline) + extra) });
     expect(Buffer.byteLength(raw)).toBe(Limits.RawMetadataBytes + extra);
     f.message({}, 'assistant', 'Visible message');
     f.db.prepare('UPDATE cowork_messages SET metadata=?').run(raw);
-    if (extra) expect(() => projectLiveMessage(f.db, f.input)).toThrow(ErrorCode.RawMetadataBudget);
-    else {
-      const result = projectLiveMessage(f.db, f.input)!;
-      expect(result.representation).toBe('complete');
-      expect(result.encodingStats?.rawMetadataBytes).toBe(Limits.RawMetadataBytes);
-      expect(result.payload.blocks[0].text).toBe('Visible message');
-    }
+    const result = projectLiveMessage(f.db, f.input)!;
+    expect(result.representation).toBe('complete');
+    expect(result.encodingStats?.rawMetadataBytes).toBe(Limits.RawMetadataBytes + extra);
+    expect(result.payload.blocks[0].text).toBe('Visible message');
   });
 
   it.each([0, 1])('uses exact canonical inline-block bytes at 48 KiB plus %i byte with Unicode and escapes', extra => {
@@ -121,11 +129,30 @@ describe('live projections with bounded metadata', () => {
     else expect(result.payload).not.toHaveProperty('contentUnavailableReason');
   });
 
-  it('isolates oversized and malformed raw metadata instead of replacing it with empty metadata', () => {
-    const f = fixture(); f.message({ privateData: 'x'.repeat(Limits.RawMetadataBytes) });
-    expect(() => projectLiveMessage(f.db, f.input)).toThrow(ErrorCode.RawMetadataBudget);
-    f.db.prepare('UPDATE cowork_messages SET metadata=?').run('{"private":');
+  it('degrades valid >256 KiB metadata safely, rejects malformed JSON and enforces the 16 MiB hard cap', () => {
+    const f = fixture();
+    // Large private diff on tool_result stays complete via bounded scalar extraction.
+    f.message({ toolUseId: 'call', isFinal: true, privateData: 'x'.repeat(Limits.RawMetadataBytes) }, 'tool_result', 'Saved.');
+    const complete = projectLiveMessage(f.db, f.input)!;
+    expect(complete.representation).toBe('complete');
+    expect(complete.payload.blocks[0]).toMatchObject({ toolCallId: 'call', text: 'Saved.' });
+    // Large public toolInput on tool_use degrades cleanly to desktop_only.
+    f.db.prepare("UPDATE cowork_messages SET type='tool_use',content='Write',metadata=? WHERE id='message'")
+      .run(JSON.stringify({ toolUseId: 'call', toolName: 'Write', toolInput: { content: 'y'.repeat(Limits.RawMetadataBytes) } }));
+    const degraded = projectLiveMessage(f.db, f.input)!;
+    expect(degraded.representation).toBe('desktop_only');
+    expect(degraded.payload).toMatchObject({ contentState: 'desktop_only', blocks: [], contentUnavailableReason: 'CONTENT_LIMIT_EXCEEDED' });
+    // Hidden system message with >256 KiB metadata still stays hidden.
+    f.db.prepare("UPDATE cowork_messages SET type='system',content='internal',metadata=? WHERE id='message'")
+      .run(JSON.stringify({ kind: CoworkSystemMessageKind.ForkCompactionSummary, unused: 'z'.repeat(Limits.RawMetadataBytes) }));
+    expect(projectLiveMessage(f.db, f.input)).toBeNull();
+    // Malformed >256 KiB metadata still throws MetadataInvalid.
+    f.db.prepare("UPDATE cowork_messages SET type='tool_result',content='Saved.',metadata=? WHERE id='message'")
+      .run('{"private":"' + 'x'.repeat(Limits.RawMetadataBytes));
     expect(() => projectLiveMessage(f.db, f.input)).toThrow(ErrorCode.MetadataInvalid);
+    // Above the 16 MiB hard cap still throws RawMetadataBudget.
+    f.db.prepare('UPDATE cowork_messages SET metadata=? WHERE id=?').run(JSON.stringify({ unused: 'x'.repeat(Limits.HardRawMetadataBytes) }), 'message');
+    expect(() => projectLiveMessage(f.db, f.input)).toThrow(ErrorCode.RawMetadataBudget);
   });
 
   it('preserves public filtering, unpublished-run filtering, and current-owner guards', () => {
@@ -166,14 +193,25 @@ describe('live projections with bounded metadata', () => {
     expect(projectLiveMessage(f.db, { ...f.input, objectKind: 'tool', objectId: 'call' })).toBeNull();
   });
 
-  it('caps aggregate tool-source reads and rejects mismatched tool membership', () => {
+  it('reads aggregate >256 KiB tool sources via scalar extraction, rejects mismatched membership, and handles missing toolName cleanly', () => {
     const f = fixture();
     f.message({ toolUseId: 'call', toolName: 'Edit', unused: 'x'.repeat(140000) }, 'tool_use', '', 'use', 1); f.bindTool('use');
     f.message({ toolUseId: 'call', isFinal: true, unused: 'x'.repeat(140000) }); f.bindTool('message');
     const input = { ...f.input, objectKind: 'tool' as const, objectId: 'call' };
-    expect(() => projectLiveMessage(f.db, input)).toThrow(ErrorCode.RawMetadataBudget);
+    const result = projectLiveMessage(f.db, input)!;
+    expect(result.payload).toMatchObject({ toolCallId: 'call', name: 'Edit', status: 'succeeded' });
+    // Even if tool_use was not indexed in remote_live_tool_sources yet, fallback lookup finds toolName in cowork_messages.
+    f.db.prepare("DELETE FROM remote_live_tool_sources WHERE message_id='use'").run();
+    expect(projectLiveMessage(f.db, input)?.payload).toMatchObject({ toolCallId: 'call', name: 'Edit', status: 'succeeded' });
+    // If no source row anywhere has toolName, drop the incomplete tool summary as local_only instead of faulting forever.
+    f.db.prepare("DELETE FROM cowork_messages WHERE id='use'").run();
+    expect(projectLiveMessage(f.db, input)).toBeNull();
+    // Mismatched tool membership still throws IdentityInvalid.
     f.db.prepare('UPDATE cowork_messages SET metadata=? WHERE id=?').run(JSON.stringify({ toolUseId: 'other', toolName: 'Edit' }), 'message');
     expect(() => projectLiveMessage(f.db, input)).toThrow(ErrorCode.IdentityInvalid);
+    // Above the 16 MiB hard cap still throws RawMetadataBudget.
+    f.db.prepare('UPDATE cowork_messages SET metadata=? WHERE id=?').run(JSON.stringify({ toolUseId: 'call', toolName: 'Edit', unused: 'x'.repeat(Limits.HardRawMetadataBytes) }), 'message');
+    expect(() => projectLiveMessage(f.db, input)).toThrow(ErrorCode.RawMetadataBudget);
   });
 
   it('does not infer tool success from missing latest metadata or an invalid source type', () => {
@@ -248,8 +286,13 @@ describe('live projections with bounded metadata', () => {
         payload: { blocks: [{ text: 'Saved.' }] } });
       const raw = JSON.stringify({ toolUseId: 'call', toolResultDetails: { diff: 'x'.repeat(Limits.RawMetadataBytes) } });
       f.db.prepare('UPDATE cowork_messages SET metadata=?').run(raw);
-      await expect(job.project(f.db, f.input)).rejects.toThrow(ErrorCode.RawMetadataBudget);
-      expect(f.db.prepare('SELECT metadata FROM cowork_messages').get()).toEqual({ metadata: raw });
+      const scalarProjected = await job.project(f.db, f.input);
+      expect(scalarProjected).toMatchObject({ representation: 'complete', toolSource: { messageId: 'message', toolId: 'call', sourceRevision: '2' },
+        payload: { blocks: [{ text: 'Saved.' }] } });
+      const malformed = '{"toolUseId":"call","diff":"' + 'x'.repeat(Limits.RawMetadataBytes);
+      f.db.prepare('UPDATE cowork_messages SET metadata=?').run(malformed);
+      await expect(job.project(f.db, f.input)).rejects.toThrow(ErrorCode.MetadataInvalid);
+      expect(f.db.prepare('SELECT metadata FROM cowork_messages').get()).toEqual({ metadata: malformed });
     } finally { clearInterval(heartbeat); job.cancel(); }
   });
 

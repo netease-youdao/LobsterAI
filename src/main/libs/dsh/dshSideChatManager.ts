@@ -66,6 +66,7 @@ export interface DshSideChatCoworkStorePort {
       content: string;
       metadata?: Record<string, unknown>;
     },
+    timestamp?: number,
   ): CoworkMessage;
   updateSession(
     sessionId: string,
@@ -104,6 +105,7 @@ export interface DshSideChatManagerDeps {
   onTurnFinished?: (event: DshSideChatTurnFinishedEvent) => void;
   beginPendingDshBinding?: (sourceDshSessionId: string) => () => void;
   recordLocalBinding?: (coworkSessionId: string, dshSessionId: string) => void;
+  syncSessionTitleToDsh?: (coworkSessionId: string, title: string) => void;
   excludeDshSession?: (dshSessionId: string, reason: LocalDshExcludedReason) => void;
   markExcludedFileCleanupCompleted?: (dshSessionId: string) => void;
 }
@@ -322,6 +324,7 @@ export class DshSideChatManager extends EventEmitter {
   private readonly onTurnFinished?: DshSideChatManagerDeps['onTurnFinished'];
   private readonly beginPendingDshBinding?: DshSideChatManagerDeps['beginPendingDshBinding'];
   private readonly recordLocalBinding?: DshSideChatManagerDeps['recordLocalBinding'];
+  private readonly syncSessionTitleToDsh?: DshSideChatManagerDeps['syncSessionTitleToDsh'];
   private readonly excludeDshSession?: DshSideChatManagerDeps['excludeDshSession'];
   private readonly markExcludedFileCleanupCompleted?: DshSideChatManagerDeps['markExcludedFileCleanupCompleted'];
 
@@ -350,6 +353,7 @@ export class DshSideChatManager extends EventEmitter {
     this.onTurnFinished = deps.onTurnFinished;
     this.beginPendingDshBinding = deps.beginPendingDshBinding;
     this.recordLocalBinding = deps.recordLocalBinding;
+    this.syncSessionTitleToDsh = deps.syncSessionTitleToDsh;
     this.excludeDshSession = deps.excludeDshSession;
     this.markExcludedFileCleanupCompleted = deps.markExcludedFileCleanupCompleted;
     this.streamUpdateThrottler = new DshStreamUpdateThrottler({
@@ -715,7 +719,9 @@ export class DshSideChatManager extends EventEmitter {
       title: sideChat.title,
     });
 
-    for (const msg of sideChat.messages) {
+    const basePromotedMessageTimestamp = Math.max(Date.now(), (promoted.forkedAt ?? 0) + 1);
+    for (let index = 0; index < sideChat.messages.length; index += 1) {
+      const msg = sideChat.messages[index];
       const safeMeta = msg.metadata
         ? { ...msg.metadata, isStreaming: false }
         : undefined;
@@ -723,7 +729,7 @@ export class DshSideChatManager extends EventEmitter {
         type: msg.type,
         content: msg.content,
         metadata: safeMeta,
-      });
+      }, basePromotedMessageTimestamp + index);
     }
 
     if (sideChat.dshSessionId) {
@@ -747,6 +753,7 @@ export class DshSideChatManager extends EventEmitter {
         const storedId = formatStoredDshId(promotedDshId);
         this.coworkStore.updateSession(promoted.id, { claudeSessionId: storedId }, { touchUpdatedAt: false });
         this.recordLocalBinding?.(promoted.id, promotedDshId);
+        this.syncSessionTitleToDsh?.(promoted.id, promoted.title);
         promoted.claudeSessionId = storedId;
         bound = true;
       } catch (error) {
