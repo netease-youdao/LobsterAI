@@ -148,7 +148,10 @@ export function collectRemoteDisplayHealth(input: RemoteDisplayHealthInput): Rem
         const activeIds = control.prepare(
           "SELECT local_id FROM availability_sessions WHERE scope=? AND json_valid(body) AND json_extract(body,'$.phase')='active' LIMIT 16",
         ).all(scope) as Array<{ local_id: string }>;
-        if (activeIds.some(row => !scalar(core, 'SELECT 1 FROM remote_state WHERE key=?', `localGcDeleted:${row.local_id}`))) {
+        if (activeIds.some(row =>
+          !scalar(core, 'SELECT 1 FROM remote_state WHERE key=?', `localGcDeleted:${row.local_id}`)
+          && !!scalar(core, "SELECT 1 FROM cowork_sessions c JOIN cowork_session_ownership o ON o.session_id=c.id WHERE c.id=? AND o.ownership_status='confirmed'", row.local_id)
+        )) {
           openHistory();
         }
       }
@@ -208,24 +211,40 @@ export function collectRemoteDisplayHealth(input: RemoteDisplayHealthInput): Rem
         UNION SELECT local_id FROM availability_requests WHERE scope=? AND resolution_receipt IS NULL)`, scope, scope)?.total);
       let degraded = !!scalar(control, 'SELECT 1 FROM availability_faults WHERE scope=? LIMIT 1', scope);
       if (scalar(control, 'SELECT 1 FROM availability_sessions WHERE scope=? AND (octet_length(body)>? OR NOT json_valid(body)) LIMIT 1', scope, Limit.JsonBytes))
-        unknown(RemoteDisplayHealthFailure.Inconsistent, RemoteDisplayHealthDetail.SessionInvalid);
+        unknown(RemoteDisplayHealthFailure.Inconsistent, RemoteDisplayHealthDetail.SessionBodyInvalid);
       const rows = control.prepare(`SELECT local_id,CASE WHEN octet_length(body)<=? THEN body END AS body
         FROM availability_sessions WHERE scope=? ORDER BY local_id LIMIT ?`).all(Limit.JsonBytes, scope, Limit.Sessions + 1) as Array<{ local_id: string; body: string | null }>;
-      let pending = 0, desktopOnlySessions = 0, oldest: number | null = null;
+      let pending = 0, desktopOnlySessions = 0, oldest: number | null = null, skippedOrphans = 0, skippedPending = 0;
       const lanes: RemoteSyncLanes = {}, rank = [Lane.Idle, Lane.Pending, Lane.InFlight, Lane.Backoff, Lane.Degraded, Lane.Unknown];
       for (const row of rows.slice(0, Limit.Sessions)) {
         guard();
         const saved = jsonRecord(row.body);
+        if (saved.scope !== scope || saved.localId !== row.local_id || typeof saved.writerGeneration !== 'string'
+          || !['activating', 'bootstrap', 'active'].includes(String(saved.phase)) || !sequence(saved.controlRevision)) {
+          unknown(RemoteDisplayHealthFailure.Inconsistent, RemoteDisplayHealthDetail.SessionStateInvalid);
+        }
         const binding = scalar<{ session_id: string; device_id: string | null; migration_frozen: number; owner_user_id: string; owner_scope_key: string; ownership_status: string; title: string; local_exists: number }>(core, `SELECT s.session_id,s.device_id,s.migration_frozen,o.owner_user_id,o.owner_scope_key,o.ownership_status,substr(c.title,1,256) AS title,c.id IS NOT NULL AS local_exists
           FROM remote_sync s JOIN cowork_session_ownership o ON o.session_id=s.local_id LEFT JOIN cowork_sessions c ON c.id=s.local_id WHERE s.local_id=?`, row.local_id);
-        if (!binding || binding.owner_user_id !== input.owner.userId || binding.owner_scope_key !== input.owner.scopeKey || binding.ownership_status !== 'confirmed'
-          || !currentBinding(row.local_id) || binding.session_id !== saved.sessionId || binding.device_id !== input.deviceId || saved.scope !== scope || saved.localId !== row.local_id
-          || typeof saved.writerGeneration !== 'string' || !['activating','bootstrap','active'].includes(String(saved.phase)) || !sequence(saved.controlRevision))
-          unknown(RemoteDisplayHealthFailure.Inconsistent, RemoteDisplayHealthDetail.SessionInvalid);
+        const skipOrphan = (): void => {
+          skippedOrphans++;
+          if (saved.phase !== 'active' || scalar(control!, 'SELECT 1 FROM availability_requests WHERE scope=? AND local_id=? AND resolution_receipt IS NULL LIMIT 1', scope, row.local_id)) {
+            skippedPending++;
+          }
+        };
+        // Locally cleaned-up or quarantined sidecar rows are ignored by the publisher; skip them so one stale
+        // record cannot wipe out global display stats, while cross-owner/binding conflicts still fail closed.
+        if (!binding) { skipOrphan(); continue; }
+        if (binding.owner_user_id !== input.owner.userId || binding.owner_scope_key !== input.owner.scopeKey) {
+          unknown(RemoteDisplayHealthFailure.Inconsistent, RemoteDisplayHealthDetail.SessionOwnerMismatch);
+        }
+        if (binding.ownership_status !== 'confirmed') { skipOrphan(); continue; }
+        if (!currentBinding(row.local_id) || binding.session_id !== saved.sessionId || binding.device_id !== input.deviceId) {
+          unknown(RemoteDisplayHealthFailure.Inconsistent, RemoteDisplayHealthDetail.SessionEnvMismatch);
+        }
         const revision = scalar<{ revision: number }>(core, 'SELECT revision FROM remote_control_revisions WHERE session_id=?', row.local_id)?.revision || 1;
         const deletionValue = state(core, `localGcDeleted:${row.local_id}`);
-        const deletion = deletionValue === null ? null : object(deletionValue) ? deletionValue : unknown(RemoteDisplayHealthFailure.Inconsistent, RemoteDisplayHealthDetail.SessionInvalid);
-        if (!binding.local_exists && !deletion) unknown(RemoteDisplayHealthFailure.Inconsistent, RemoteDisplayHealthDetail.SessionInvalid);
+        const deletion = deletionValue === null ? null : object(deletionValue) ? deletionValue : unknown(RemoteDisplayHealthFailure.Inconsistent, RemoteDisplayHealthDetail.SessionStateInvalid);
+        if (!binding.local_exists && !deletion) { skipOrphan(); continue; }
         const deletionPending = !!deletion && (deletions.get(row.local_id)?.pending ?? true);
         const requests = control.prepare(`SELECT lane,MIN(CASE WHEN octet_length(body)<=? AND json_valid(body) THEN json_extract(body,'$.createdAt') END) AS oldest,
           SUM(CASE WHEN octet_length(body)>? OR NOT json_valid(body) THEN 1 ELSE 0 END) AS invalid FROM availability_requests
@@ -316,7 +335,11 @@ export function collectRemoteDisplayHealth(input: RemoteDisplayHealthInput): Rem
       const countsTruncated = rows.length > Limit.Sessions;
       if (countsTruncated) { degraded = true; lanes.recovery = Lane.Unknown; }
       const lastSuccess = timestamp(scalar<{ at: number | null }>(control, 'SELECT MAX(ack_at) AS at FROM availability_progress WHERE scope=?', scope)?.at);
-      availability = { sessions: total, pendingSessions: Math.max(pending, persistedPending), degraded, oldest, lastSuccess, lanes, countsTruncated, desktopOnlySessions };
+      availability = {
+        sessions: Math.max(0, total - skippedOrphans),
+        pendingSessions: Math.max(pending, Math.max(0, persistedPending - skippedPending)),
+        degraded, oldest, lastSuccess, lanes, countsTruncated, desktopOnlySessions,
+      };
     }
     guard();
     const taskHealth = input.deviceId ? readRemoteDisplayTaskHealth(core, { owner: input.owner, target: input.target, deviceId: input.deviceId }, admitted, visible, observedAt) : undefined;

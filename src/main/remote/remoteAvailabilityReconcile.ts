@@ -46,9 +46,9 @@ export class RemoteAvailabilityReconcile {
   /** Foreign entries are only shared scheduling hints; each target retains its own receipt/cursor. */
   pruneForeignPending(store: RemoteStore, localId: string, throughRevision: string): void {
     store.db.transaction(() => {
-      const readState = (key: string): Record<string, unknown> | null => {
-        const row = store.db.prepare('SELECT CASE WHEN octet_length(value)<=32768 THEN value END AS value FROM remote_state WHERE key=?')
-          .get(key) as { value: string | null } | undefined;
+      const readState = (key: string, maxBytes = 32768): Record<string, unknown> | null => {
+        const row = store.db.prepare('SELECT CASE WHEN octet_length(value)<=? THEN value END AS value FROM remote_state WHERE key=?')
+          .get(maxBytes, key) as { value: string | null } | undefined;
         if (!row) return null;
         if (row.value === null) throw new Error('REMOTE_CONTROL_RECONCILIATION_INVALID');
         const value = JSON.parse(row.value) as unknown;
@@ -67,7 +67,7 @@ export class RemoteAvailabilityReconcile {
             .run(localId, key, row.revision);
         }
       }
-      const history = readState(`syncTargetHistory:${localId}`);
+      const history = readState(`syncTargetHistory:${localId}`, 1024 * 1024);
       if (!Array.isArray(history?.runIds) || !history.runIds.every(id => typeof id === 'string')) return;
       const foreign = new Set(history.runIds);
       if (!foreign.size) return;

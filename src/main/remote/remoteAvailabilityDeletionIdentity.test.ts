@@ -333,7 +333,8 @@ describe('availability deletion identity', () => {
     await f.controls();
     expect(f.publisher.controlReady('local')).toBe(false);
     expect(f.store.sync('local')).toMatchObject({ device_id: '', sync_environment: 'other-target' });
-    expect(f.publisher.displayTransientHealth(f.context.scope).controlBackoff).toBe(true);
+    expect(f.request).not.toHaveBeenCalled();
+    expect(f.publisher.displayTransientHealth(f.context.scope).controlBackoff).toBe(false);
   });
 
   it('pauses remaining history recoveries in the same scope after a 429 RATE_LIMITED response', async () => {

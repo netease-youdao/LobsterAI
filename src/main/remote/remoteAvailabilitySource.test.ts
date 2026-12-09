@@ -101,6 +101,22 @@ describe('target-scoped control facts', () => {
     expect(() => availabilityControlSnapshot(store, 'task', [], true, { deletedMessageIds: ['missing'] }))
       .toThrow('REMOTE_CONTROL_DELETION_EVIDENCE_MISSING');
   });
+
+  test('bounds non-paged bootstrap tombstones, large local syncTargetHistory, and oversized resolved approvals without failing checkpoint budget', () => {
+    const { db, store } = fixture();
+    // Large local-only syncTargetHistory (>32 KiB) must not fail control snapshots.
+    const foreignRuns = Array.from({ length: 1200 }, (_, i) => `foreign-run-${String(i).padStart(4, '0')}-${'a'.repeat(16)}`);
+    store.put('syncTargetHistory:task', { targetId: 'old', runIds: foreignRuns });
+    // Large already-resolved historical approval (>32 KiB) must not be selected into bootstrap.
+    store.put('approval:task:old-big', { approvalId: 'old-big', runId: 'r1', status: 'approved', summary: 'x'.repeat(40000) });
+    // 80 deleted tombstones on non-paged bootstrap should fill the 63 remaining slots (plus session.upsert = 64) cleanly.
+    for (let i = 0; i < 80; i++) db.prepare("INSERT INTO remote_live_revisions VALUES('task',?,2,1)").run(`del-${String(i).padStart(3, '0')}`);
+    const snapshot = availabilityControlSnapshot(store, 'task', [], false, { deletedMessageIds: ['del-079'] }, { paged: false });
+    expect(snapshot.records).toHaveLength(64);
+    const deletedIds = snapshot.records.filter(record => record.eventType === 'message.deleted').map(record => record.payload.messageId);
+    expect(deletedIds).toHaveLength(63);
+    expect(deletedIds).toContain('del-079');
+  });
 });
 
 

@@ -17,7 +17,7 @@ import { hasRemoteDeletionAdoption, matchesRemoteDeletionAdoption, readRemoteDel
 import { ensureDesktopInputJobs } from './remoteDesktopInputJobs';
 import { type HistoryContext, type HistoryOperation,HistoryPreparation } from './remoteHistoryStore';
 import { recentLiveCandidates } from './remoteLiveCandidates';
-import { RemoteLiveEncoderVersion } from './remoteLiveMetadata';
+import { RemoteLiveEncoderVersion, RemoteLiveEncodingError } from './remoteLiveMetadata';
 import { RemoteLiveProjectionJob } from './remoteLiveProjectionJob';
 import { assertLiveReceipt } from './remoteLiveReceipt';
 import { type RecoveryCandidate,RemoteLiveRecovery } from './remoteLiveRecovery';
@@ -56,8 +56,42 @@ const SEALED_HISTORY_RUN_MISSING = 'REMOTE_SEALED_HISTORY_RUN_MISSING';
 const BOOTSTRAP_RUN_SET_STALE = 'REMOTE_BOOTSTRAP_RUN_SET_STALE';
 const CONTEXT_CHANGED = 'REMOTE_AVAILABILITY_CONTEXT_CHANGED';
 const CONTROL_WIRE_BUDGET_BYTES = 64 * 1024;
+const NON_ACTIONABLE_BACKOFF_MS = 30 * 60_000;
 const publisherEpoch = Symbol('publisherEpoch');
 const recoveredBootstrapReceipt = Symbol('recoveredBootstrapReceipt');
+const silentDataErrorFlag = Symbol('silentDataError');
+const silentControlErrors = new Set<string>([
+  RemoteAvailabilityDiagnosticError.ControlCheckpointBudget,
+  RemoteAvailabilityDiagnosticError.ControlFactObjectBudget,
+  RemoteAvailabilityDiagnosticError.ControlFactBatchBudget,
+  RemoteAvailabilityDiagnosticError.ControlRequestBudget,
+  RemoteAvailabilityDiagnosticError.ControlCoreSessionMissing,
+  RemoteAvailabilityDiagnosticError.ControlCoreSessionClosed,
+  RemoteAvailabilityDiagnosticError.ControlCoreRunMissing,
+  RemoteAvailabilityDiagnosticError.ControlDecisionEvidenceMissing,
+  RemoteAvailabilityDiagnosticError.ControlReconciliationInvalid,
+  RemoteAvailabilityDiagnosticError.DeletionBindingUnresolved,
+  RemoteAvailabilityDiagnosticError.CreditsRecoveryEvidenceMissing,
+  RemoteAvailabilityDiagnosticError.PrivacyCoverageInvalid,
+]);
+const silentLiveErrors = new Set<string>([
+  RemoteAvailabilityDiagnosticError.PublicationPrivacyRebuild,
+  RemoteLiveEncodingError.RawMetadataBudget,
+  RemoteLiveEncodingError.MetadataBudget,
+  RemoteLiveEncodingError.MetadataInvalid,
+  RemoteLiveEncodingError.MetadataStructureBudget,
+  RemoteLiveEncodingError.IdentityInvalid,
+  RemoteLiveEncodingError.ToolIdentityUnsupported,
+  RemoteLiveEncodingError.ContentSizeUnknown,
+  RemoteLiveEncodingError.ToolIdentityMissing,
+]);
+function isSilentDataError(lane: string | undefined, error: unknown): boolean {
+  if (error && typeof error === 'object' && (error as Record<symbol, unknown>)[silentDataErrorFlag] === true) return true;
+  if (!(error instanceof Error)) return false;
+  if (lane === 'control') return silentControlErrors.has(error.message);
+  if (lane === 'live') return silentLiveErrors.has(error.message);
+  return false;
+}
 type CapturedContext = AvailabilityContext & { [publisherEpoch]?: number };
 const backoff = [1000, 3000, 10000, 30000, 60000];
 const historyRateLimitBackoff = [30_000, 60_000, 120_000, 300_000, 600_000];
@@ -93,7 +127,7 @@ export class RemoteAvailabilityPublisher {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private timerEpoch = 0;
   private stopped = false;
-  private readonly failures = new Map<string, { count: number; retryAt: number }>();
+  private readonly failures = new Map<string, { count: number; retryAt: number; silent?: boolean }>();
   private readonly liveScan = new Map<string, number>();
   private recoveryFirst = false;
   private annotationFirst = false;
@@ -239,7 +273,8 @@ export class RemoteAvailabilityPublisher {
   displayTransientHealth(scope: string | null): { pending: boolean; degraded: boolean; controlInFlight: boolean; controlBackoff: boolean; liveBackoff: boolean } {
     let controlBackoff = false, liveBackoff = false, controlInFlight = false;
     if (scope) {
-      for (const key of this.failures.keys()) {
+      for (const [key, entry] of this.failures.entries()) {
+        if (entry.silent) continue;
         if (key === `${scope}:control` || key.startsWith(`${scope}:control:`)) controlBackoff = true;
         if (key === `${scope}:live` || key.startsWith(`${scope}:live:`)) liveBackoff = true;
         if (controlBackoff && liveBackoff) break;
@@ -286,7 +321,7 @@ export class RemoteAvailabilityPublisher {
       const deletion = this.deps.store.get<{ ackAt: number | null; deletedAt: number }>(`${AvailabilityDeletion.Prefix}${localId}`);
       const source = deletion ? { pending: 0, oldest: null, unavailable: false, desktopOnly: false } : availabilitySourceHealth(this.deps.store, context.scope, localId);
       const taskKeys = [`${context.scope}:control:${localId}`, `${context.scope}:live:${localId}`];
-      const backoff = [...this.failures.keys()].some(key => taskKeys.some(taskKey => key === taskKey || key.startsWith(`${taskKey}:`)));
+      const backoff = [...this.failures.entries()].some(([key, entry]) => !entry.silent && taskKeys.some(taskKey => key === taskKey || key.startsWith(`${taskKey}:`)));
       const faults = !!this.ledger.db.prepare('SELECT 1 FROM availability_faults WHERE scope=? AND local_id=? LIMIT 1').get(context.scope, localId);
       const controlPending = !deletion && (state.phase !== 'active' || state.controlRevision !== String(revision?.revision || 1)) || requests.some(row => row.lane === 'control');
       const lanes: RemoteSyncLanes = {
@@ -378,14 +413,16 @@ export class RemoteAvailabilityPublisher {
     if (context && !this.current(context)) return;
     const previous = this.failures.get(key), count = (previous?.count || 0) + 1;
     const retryAfter = retryAfterHint(error);
-    const delay = Math.max(backoff[Math.min(count - 1, backoff.length - 1)], retryAfter);
+    const lane = operationLane || context && ['control', 'live', 'history'].find(value => key === `${context.scope}:${value}` || key.startsWith(`${context.scope}:${value}:`));
+    const silent = Boolean(localSessionId) && isSilentDataError(lane, error);
+    const baseDelay = silent && count >= 2 ? NON_ACTIONABLE_BACKOFF_MS : backoff[Math.min(count - 1, backoff.length - 1)];
+    const delay = Math.max(baseDelay, retryAfter);
     if (this.failures.size >= 1024 && !this.failures.has(key)) this.failures.delete(this.failures.keys().next().value!);
-    this.failures.set(key, { count, retryAt: Date.now() + delay });
+    this.failures.set(key, { count, retryAt: Date.now() + delay, ...(silent ? { silent: true } : {}) });
     captureRemoteTelemetry().emit(SyncTelemetry.Event.Deferred, { stage: SyncTelemetry.Stage.Reconcile,
       outcome: SyncTelemetry.Outcome.Deferred, retryAfterMs: delay, failureCount: count,
       reason: error instanceof Error && /RECEIPT_INVALID$/u.test(error.message) ? SyncTelemetry.Reason.InvalidReceipt
         : error instanceof Error && /BUDGET$/u.test(error.message) ? SyncTelemetry.Reason.Budget : SyncTelemetry.Reason.RequestFailed });
-    const lane = operationLane || context && ['control', 'live', 'history'].find(value => key === `${context.scope}:${value}` || key.startsWith(`${context.scope}:${value}:`));
     if (!previous || count === 3) remoteDiagnosticLog('remote.sync.task_deferred', { operationId: /^[A-Za-z0-9_-]{1,64}$/u.test(key) ? key : undefined,
       ...(context ? { routeEpoch: context.routeEpoch, targetId: context.targetId || payloadHash(context.scope), lane: lane || undefined, localSessionId } : {}),
       stage, error, retryAfterMs: delay, reason: 'REQUEST_FAILED' }, 'warn');
@@ -1840,10 +1877,11 @@ export class RemoteAvailabilityPublisher {
     const targetHistory = this.deps.store.get<{ runIds?: string[] }>(`syncTargetHistory:${localId}`);
     if (Array.isArray(targetHistory?.runIds) && targetHistory.runIds.includes(runId)) return true;
     if (this.deps.store.get<boolean>(`runPublished:${runId}`) === false) return true;
-    const forkedAt = taskUsageForkAt(this.deps.store.db, localId);
-    if (forkedAt == null) return false;
     const own = this.deps.store.run(localId)?.runId === runId || !!this.deps.store.get(`runHistory:${localId}:${runId}`);
     if (own) return false;
+    if (this.deps.store.get<boolean>(`liveUnownedRun:${localId}:${runId}`) === true) return true;
+    const forkedAt = taskUsageForkAt(this.deps.store.db, localId);
+    if (forkedAt == null) return false;
     const createdAt = request.body.objectKind === 'message'
       ? (this.deps.store.db.prepare('SELECT created_at FROM cowork_messages WHERE session_id=? AND id=?').get(localId, request.body.objectId) as { created_at: number } | undefined)?.created_at
       : (this.deps.store.db.prepare(`SELECT m.created_at FROM remote_live_tool_sources t JOIN cowork_messages m ON m.id=t.message_id AND m.session_id=t.session_id
@@ -1880,7 +1918,13 @@ export class RemoteAvailabilityPublisher {
       if (failure.httpStatus === 409 && failure.code === 47003 && failure.data?.reasonDetail === 'LIVE_RUN_FACT_REQUIRED') {
         const runId = request.body.payload?.runId;
         if (typeof runId === 'string' && runId) {
-          if (this.staleLiveRunRequest(request.localId, request) && context.publicationResolutionSupported) {
+          if (this.hasVisibleLocalRun(request.localId, runId)) {
+            this.enqueueMissingControlRun(request.localId, runId);
+            throw error;
+          }
+          // Server rejected this runId and local core has no owned run/runHistory fact to publish.
+          if (context.publicationResolutionSupported) {
+            this.deps.store.put(`liveUnownedRun:${request.localId}:${runId}`, true);
             const state = this.ledger.session(context.scope, request.localId);
             if (state) {
               await this.resolveLive(context, state, request.key, request);
@@ -1888,8 +1932,10 @@ export class RemoteAvailabilityPublisher {
               return;
             }
           }
-          if (this.hasVisibleLocalRun(request.localId, runId)) {
-            this.enqueueMissingControlRun(request.localId, runId);
+          // Without server publication-resolution support, this immutable sealed request cannot be replaced locally;
+          // back off quietly without alarming the user.
+          if (error && typeof error === 'object') {
+            (error as Record<symbol, unknown>)[silentDataErrorFlag] = true;
           }
         }
         throw error;
