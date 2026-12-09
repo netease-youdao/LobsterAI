@@ -484,6 +484,11 @@ const RECENT_PROVIDER_MODEL_MIGRATIONS: Record<string, {
   models: ProviderModel[];
   position: 'start' | 'end';
 }> = {
+  [ProviderName.Minimax]: {
+    version: 2,
+    models: [{ id: 'MiniMax-M4', name: 'MiniMax M4', supportsImage: true, supportsVideo: true, supportsThinking: true, contextWindow: 1_000_000, maxTokens: 262_144 }],
+    position: 'start',
+  },
   [ProviderName.Moonshot]: {
     version: 2,
     models: [
