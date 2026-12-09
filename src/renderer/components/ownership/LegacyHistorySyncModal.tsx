@@ -112,6 +112,11 @@ const buildSummaryHeadline = (preview: OwnershipBatchPreview): string => {
   });
 };
 
+export const resolveSkippedDetailsExpanded = (
+  override: boolean | null,
+  preview: Pick<OwnershipBatchPreview, 'eligible' | 'skippedBusyCount'> | undefined,
+): boolean => override ?? Boolean(preview && !preview.eligible && preview.skippedBusyCount > 0);
+
 const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenTask }) => {
   const panel = useSyncExternalStore(
     ownershipBatchService.subscribePanel,
@@ -124,7 +129,7 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [visibleTaskLimits, setVisibleTaskLimits] = useState<Record<string, number>>({});
-  const [showSkippedDetails, setShowSkippedDetails] = useState(false);
+  const [showSkippedDetails, setShowSkippedDetails] = useState<boolean | null>(null);
   const [skippedBusyLimit, setSkippedBusyLimit] = useState(SKIPPED_LIST_INITIAL_LIMIT);
   const [openingTaskId, setOpeningTaskId] = useState<string | null>(null);
   const [openTaskErrorId, setOpenTaskErrorId] = useState<string | null>(null);
@@ -145,7 +150,7 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
     setSearchQuery('');
     setExpandedGroups({});
     setVisibleTaskLimits({});
-    setShowSkippedDetails(!previewEligible);
+    setShowSkippedDetails(null);
     setSkippedBusyLimit(SKIPPED_LIST_INITIAL_LIMIT);
     setOpeningTaskId(null);
     setOpenTaskErrorId(null);
@@ -294,7 +299,7 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
 
   const skippedBusyCount = preview?.skippedBusyCount ?? 0;
   const skippedBusyItems = preview?.skippedBusyItems ?? [];
-  const isSkippedExpanded = showSkippedDetails || Boolean(preview && !preview.eligible && skippedBusyCount > 0);
+  const isSkippedExpanded = resolveSkippedDetailsExpanded(showSkippedDetails, preview);
 
   const renderBusyItem = (item: OwnershipBatchSkippedBusyItem) => {
     const label = item.title.trim() || t('cloudSyncBatchUntitledTask');
@@ -358,7 +363,7 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
         <button
           type="button"
           aria-expanded={isSkippedExpanded}
-          onClick={() => setShowSkippedDetails(prev => !prev)}
+          onClick={() => setShowSkippedDetails(prev => !resolveSkippedDetailsExpanded(prev, preview))}
           className="flex w-full items-center justify-between gap-2 text-left text-xs text-secondary transition-colors hover:text-foreground"
         >
           <span className="leading-5">

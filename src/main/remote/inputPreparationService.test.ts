@@ -640,6 +640,68 @@ it('prepares and revalidates a published owned task without publishing its anony
   } finally { f.db.close(); }
 });
 
+it('keeps the public main binding separate from the fixed local Agent on continuation', async () => {
+  const f = publishedContinuationFixture();
+  try {
+    f.claim.targetContext = { agentId: 'main', workspaceId: null };
+    const prepared = await f.service.prepare(owner, 'pc', f.claim, vi.fn(), () => true);
+    expect(prepared.resolvedInput.agentId).toBe('main');
+    expect(prepared.localAgentId).toBe('anon');
+    expect(prepared.inputDigest).toBe(payloadHash(prepared.resolvedInput));
+    expect(f.deps.store.assertAgentAccess).toHaveBeenCalledWith('anon', owner);
+    const replay = await f.service.prepare(owner, 'pc', f.claim, vi.fn(), () => true);
+    expect(replay.localAgentId).toBe('anon');
+    vi.spyOn(f.deps.store, 'getSession').mockReturnValue({ ...f.deps.store.getSession('local', 0)!, agentId: 'main' });
+    expect(() => f.service.validate(replay, owner, 'pc', true)).toThrow(RemoteInputReason.Stale);
+  } finally { f.db.close(); }
+});
+
+it('accepts an omitted empty workspace on ordinary continuation and replay, but requires a bound workspace', async () => {
+  const f = fixture();
+  f.continueAnonymous();
+  vi.spyOn(f.deps.store.agentOwnership, 'canPublish').mockReturnValue(true);
+  f.claim.targetContext = { agentId: 'anon' };
+  f.values.set('workspace:local', 'bound-workspace');
+  await expect(f.service.prepare(owner, 'pc', f.claim, vi.fn(), () => true)).rejects.toThrow(RemoteInputReason.Stale);
+  f.values.delete('workspace:local');
+  const prepared = await f.service.prepare(owner, 'pc', f.claim, vi.fn(), () => true);
+  expect(prepared.localAgentId).toBeUndefined();
+  expect(prepared.resolvedInput).toMatchObject({ agentId: 'anon', workspaceId: null });
+  f.claim.targetContext.workspaceId = null;
+  const replay = await f.service.prepare(owner, 'pc', f.claim, vi.fn(), () => true);
+  expect(replay.inputDigest).toBe(prepared.inputDigest);
+});
+
+it('rejects cached pre-upgrade input when its local ID differs from the frozen public binding', async () => {
+  const f = publishedContinuationFixture();
+  try {
+    const old = await f.service.prepare(owner, 'pc', f.claim, vi.fn(), () => true);
+    f.claim.targetContext = { agentId: 'main', workspaceId: null };
+    await expect(f.service.prepare(owner, 'pc', f.claim, vi.fn(), () => true)).rejects.toThrow(RemoteInputReason.Stale);
+    expect(f.service.read(old.preparationId, owner, 'pc').inputDigest).toBe(old.inputDigest);
+  } finally { f.db.close(); }
+});
+
+it('rejects the main alias for a publishable Agent', async () => {
+  const f = publishedContinuationFixture();
+  try {
+    vi.spyOn(f.deps.store.agentOwnership, 'canPublish').mockReturnValue(true);
+    f.claim.targetContext = { agentId: 'main', workspaceId: null };
+    await expect(f.service.prepare(owner, 'pc', f.claim, vi.fn(), () => true)).rejects.toThrow(RemoteInputReason.Stale);
+  } finally { f.db.close(); }
+});
+
+it.each([
+  { agentId: 'other', workspaceId: null },
+  { agentId: 'main', workspaceId: 'other-workspace' },
+])('rejects a conflicting frozen session binding %o', async context => {
+  const f = publishedContinuationFixture();
+  try {
+    f.claim.targetContext = context;
+    await expect(f.service.prepare(owner, 'pc', f.claim, vi.fn(), () => true)).rejects.toThrow(RemoteInputReason.Stale);
+  } finally { f.db.close(); }
+});
+
 it.each(['admission', 'owner', 'source', 'access', 'disabled'] as const)(
   'rechecks %s before a cached anonymous-Agent continuation can execute', async boundary => {
     const f = publishedContinuationFixture();

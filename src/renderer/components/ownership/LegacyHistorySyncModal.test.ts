@@ -62,7 +62,7 @@ vi.mock('react/jsx-dev-runtime', async importOriginal => {
 
 import { i18nService } from '../../services/i18n';
 import { LegacyBatchModalMode } from '../../services/ownershipBatch';
-import LegacyHistorySyncModal from './LegacyHistorySyncModal';
+import LegacyHistorySyncModal, { resolveSkippedDetailsExpanded } from './LegacyHistorySyncModal';
 
 const renderModal = (onOpenTask?: (sessionId: string) => Promise<void> | void) => {
   harness.buttons.length = 0;
@@ -400,5 +400,24 @@ describe('LegacyHistorySyncModal unified enable-both flow', () => {
         .replace('{total}', '2'),
     );
     expect(submitButton?.disabled).toBe(true);
+  });
+
+  test('allows collapsing and re-expanding busy skipped details when preview is ineligible', () => {
+    const blockedPreview = { eligible: false, skippedBusyCount: 4 };
+    const eligiblePreview = { eligible: true, skippedBusyCount: 4 };
+
+    // Ineligible preview with busy items starts expanded by default, but can be collapsed and re-expanded
+    expect(resolveSkippedDetailsExpanded(null, blockedPreview)).toBe(true);
+    const afterCollapse = !resolveSkippedDetailsExpanded(null, blockedPreview);
+    expect(afterCollapse).toBe(false);
+    expect(resolveSkippedDetailsExpanded(afterCollapse, blockedPreview)).toBe(false);
+    const afterReExpand = !resolveSkippedDetailsExpanded(afterCollapse, blockedPreview);
+    expect(afterReExpand).toBe(true);
+    expect(resolveSkippedDetailsExpanded(afterReExpand, blockedPreview)).toBe(true);
+
+    // Eligible preview with busy items starts collapsed by default, and toggles normally
+    expect(resolveSkippedDetailsExpanded(null, eligiblePreview)).toBe(false);
+    expect(resolveSkippedDetailsExpanded(true, eligiblePreview)).toBe(true);
+    expect(resolveSkippedDetailsExpanded(false, eligiblePreview)).toBe(false);
   });
 });
