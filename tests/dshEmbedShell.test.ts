@@ -59,6 +59,30 @@ function createMockSettingsStore() {
   };
 }
 
+interface MockPluginsNavState {
+  tab: string;
+  view: { kind: string; name?: string; returnTab?: string };
+}
+
+function createMockPluginsNavigationStore() {
+  let snapshot: MockPluginsNavState = { tab: 'installed', view: { kind: 'list' } };
+  const instance = {
+    getSnapshot: () => snapshot,
+    actions: {
+      setTab: vi.fn((tab: string) => {
+        snapshot = { ...snapshot, tab };
+      }),
+      setView: vi.fn((view: { kind: string; name?: string; returnTab?: string }) => {
+        snapshot = { ...snapshot, view };
+      }),
+    },
+  };
+  return {
+    handle: { create: () => instance },
+    instance,
+  };
+}
+
 function createEmbedShellHarness(initialHash: string) {
   const storage = new Map<string, string>();
   const hashListeners = new Set<() => void>();
@@ -256,6 +280,77 @@ describe('lobster-embed-shell client.js', () => {
     harness.setHash('#lobster-embed=1&panel=dsh-pocket&panelKind=settings-section&theme=dark&lang=zh');
     expect(harness.dataset.lobsterEmbedMode).toBe('settings');
     expect(settingsShell.instance.getSnapshot()).toEqual({ open: true, activeId: 'pocket' });
+    expect(harness.dataset.lobsterEmbedReady).toBe('true');
+
+    harness.cleanup();
+  });
+
+  test('opens a plugins.tab plugin chromelessly and preserves open package details', () => {
+    const harness = createEmbedShellHarness(
+      '#lobster-embed=1&panel=dsh-market&panelKind=plugins-tab&theme=light&lang=zh',
+    );
+    const pluginsNav = createMockPluginsNavigationStore();
+
+    harness.apply();
+    expect(harness.dataset.lobsterEmbedMode).toBe('plugins-tab');
+    expect(harness.dataset.lobsterEmbedReady).toBe('false');
+    expect(harness.getStyleText()).toContain('[data-plugin-bar]');
+
+    // Mount built-in `plugins` main panel first; wait until target `plugins.tab` registers.
+    harness.setSlotEntries('main', [{ options: { key: 'plugins' }, store: pluginsNav.handle }]);
+    expect(harness.selectPanel).not.toHaveBeenCalled();
+    expect(harness.dataset.lobsterEmbedReady).toBe('false');
+
+    // Mount `plugins.tab` entry (`dsh-market`).
+    harness.setSlotEntries('plugins.tab', [{ options: { id: 'dsh-market' } }]);
+    expect(harness.selectPanel).toHaveBeenCalledWith('plugins');
+    expect(pluginsNav.instance.actions.setTab).toHaveBeenCalledWith('dsh-market');
+    expect(pluginsNav.instance.getSnapshot()).toEqual({ tab: 'dsh-market', view: { kind: 'list' } });
+    expect(harness.dataset.lobsterEmbedMode).toBe('plugins-tab');
+    expect(harness.dataset.lobsterEmbedReady).toBe('true');
+
+    // If user clicks into a package detail opened from `dsh-market`, unrelated slot updates preserve it.
+    pluginsNav.instance.actions.setTab('installed');
+    pluginsNav.instance.actions.setView({ kind: 'package', name: 'dsh-context', returnTab: 'dsh-market' });
+    pluginsNav.instance.actions.setTab.mockClear();
+    pluginsNav.instance.actions.setView.mockClear();
+
+    harness.setSlotEntries('plugins.tab', [
+      { options: { id: 'dsh-market' } },
+      { options: { id: 'discover' } },
+    ]);
+    expect(pluginsNav.instance.actions.setTab).not.toHaveBeenCalled();
+    expect(pluginsNav.instance.actions.setView).not.toHaveBeenCalled();
+
+    harness.cleanup();
+  });
+
+  test('falls back from main panel to plugins.tab when main slot is gated off (dshmarket default)', () => {
+    const harness = createEmbedShellHarness(
+      '#lobster-embed=1&panel=dsh-market&theme=dark&lang=zh',
+    );
+    const pluginsNav = createMockPluginsNavigationStore();
+
+    harness.setSlotEntries('main', [{ options: { key: 'plugins' }, store: pluginsNav.handle }]);
+    harness.setSlotEntries('plugins.tab', [{ options: { id: 'dsh-market' } }]);
+
+    harness.apply();
+    expect(harness.selectPanel).toHaveBeenCalledWith('plugins');
+    expect(pluginsNav.instance.getSnapshot()).toEqual({ tab: 'dsh-market', view: { kind: 'list' } });
+    expect(harness.dataset.lobsterEmbedMode).toBe('plugins-tab');
+    expect(harness.dataset.lobsterEmbedReady).toBe('true');
+
+    // Switching via hashchange to a dedicated main panel exits plugins-tab mode cleanly.
+    harness.setSlotEntries('main', [
+      { options: { key: 'plugins' }, store: pluginsNav.handle },
+      { options: { key: 'media-desk' } },
+    ]);
+    // Still steady on dsh-market while hash has not changed.
+    expect(harness.dataset.lobsterEmbedMode).toBe('plugins-tab');
+
+    harness.setHash('#lobster-embed=1&panel=media-desk&theme=dark&lang=zh');
+    expect(harness.dataset.lobsterEmbedMode).toBe('main');
+    expect(harness.selectPanel).toHaveBeenCalledWith('media-desk');
     expect(harness.dataset.lobsterEmbedReady).toBe('true');
 
     harness.cleanup();

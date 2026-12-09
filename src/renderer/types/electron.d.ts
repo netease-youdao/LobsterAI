@@ -2819,7 +2819,7 @@ interface DshHostPluginEntry {
   surface?: 'native' | 'hybrid' | 'web-only';
   isThemePlugin?: boolean;
   panelId?: string;
-  panelKind?: 'main' | 'settings-section';
+  panelKind?: 'main' | 'settings-section' | 'plugins-tab';
   panelLabel?: DshHostPluginLocalizedText;
   errorCode?: string;
   errorMessage?: string;

@@ -825,9 +825,220 @@ describe('classifyBundleSurface & buildEnrichedPluginEntries', () => {
     `;
     expect(extractPanelMetadataFromClientSource(reservedSettingsClient, 'custom-patch')).toEqual({});
 
-    // Non-panel client plugin (no main, sidebar.panellist, or settings.section slot) yields empty metadata.
+    // Non-panel client plugin (no main, sidebar.panellist, plugins.tab, or settings.section slot) yields empty metadata.
     const widgetOnly = `ctx.slots.register({ name: 'sidebar.footer.action', id: 'badge' }, Badge);`;
     expect(extractPanelMetadataFromClientSource(widgetOnly, 'widget-row')).toEqual({});
+
+    // plugins.tab plugin (e.g. plugin market / discovery catalog): extracts tab id and marks PluginsTab.
+    const pluginsTabClient = `
+      const NS = 'discover-market';
+      ctx.slots.inject('plugins.tab', () => ctx.slots.register({
+        name: 'plugins.tab',
+        id: NS,
+        order: -1,
+        label: () => '插件发现',
+      }, DiscoverTab));
+    `;
+    expect(extractPanelMetadataFromClientSource(pluginsTabClient, 'discover-row')).toEqual({
+      panelId: 'discover-market',
+      panelKind: DshPluginPanelKind.PluginsTab,
+      panelLabel: { en: '插件发现', zh: '插件发现' },
+    });
+
+    // Built-in reserved plugins.tab id (`installed`) is skipped.
+    const reservedPluginsTabClient = `
+      ctx.slots.register({ name: 'plugins.tab', id: 'installed' }, InstalledPatch);
+    `;
+    expect(extractPanelMetadataFromClientSource(reservedPluginsTabClient, 'custom-patch')).toEqual({});
+  });
+
+  test('does not misclassify theme-consuming dual-face plugins like dshmarket as Web Theme Only', () => {
+    const profileDir = createTempDir();
+    const pkgDir = path.join(profileDir, 'node_modules', 'dshmarket');
+    fs.mkdirSync(path.join(pkgDir, 'lib'), { recursive: true });
+    fs.mkdirSync(path.join(pkgDir, 'client'), { recursive: true });
+    fs.writeFileSync(
+      path.join(pkgDir, 'package.json'),
+      JSON.stringify({
+        name: 'dshmarket',
+        description: 'Visual plugin market inside DeepSeek Harness',
+        main: 'lib/index.js',
+        exports: {
+          '.': { default: './lib/index.js' },
+          './client': './client/client.js',
+        },
+        dsh: {
+          bundle: { patch: './cordis.patch.yml' },
+          client: {
+            platform: 'web',
+            inject: [
+              '@deepseek-ai/dsh-client-locale',
+              '@deepseek-ai/dsh-client-ui-settings',
+              '@deepseek-ai/dsh-client-ui-theme',
+            ],
+          },
+        },
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(pkgDir, 'cordis.patch.yml'),
+      '- insert:\n    - id: dsh-market\n      name: dshmarket\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(pkgDir, 'lib', 'index.js'),
+      'export function apply(ctx) { ctx.inject(["webServer"], (s) => s.webServer.register({ path: "/dsh-market" })); }',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(pkgDir, 'client', 'client.js'),
+      `
+        const NS = "dsh-market";
+        const SIDEBAR_PANEL_ID = "dsh-market";
+        const themeSnap = ctx.theme.getTheme();
+        ctx.slots.register({ name: "plugins.tab", id: NS, label: () => t("nav") }, MarketTab);
+        ctx.slots.register({ name: "main", key: SIDEBAR_PANEL_ID }, MarketPanel);
+      `,
+      'utf8',
+    );
+
+    expect(
+      classifyBundleSurface({
+        name: 'dshmarket',
+        rows: [{ rowId: 'dsh-market', moduleName: 'dshmarket' }],
+        profileDir,
+      }),
+    ).toEqual({
+      surface: DshPluginSurface.Hybrid,
+      hasHostCapability: true,
+      hasWebClient: true,
+      isThemePlugin: false,
+      panelId: 'dsh-market',
+      panelKind: DshPluginPanelKind.Main,
+    });
+  });
+
+  test('distinguishes pure-web theme providers from theme-consuming panel and overlay plugins', () => {
+    const profileDir = createTempDir();
+
+    // 1. Pure-web panel plugin injecting ui-theme only to read light/dark mode keeps its panel.
+    const panelDir = path.join(profileDir, 'node_modules', 'dsh-catalog-tab');
+    fs.mkdirSync(path.join(panelDir, 'client'), { recursive: true });
+    fs.writeFileSync(
+      path.join(panelDir, 'package.json'),
+      JSON.stringify({
+        name: 'dsh-catalog-tab',
+        description: 'Community catalog with dark mode support',
+        exports: { './client': './client/index.js' },
+        dsh: {
+          client: {
+            platform: 'web',
+            inject: ['@deepseek-ai/dsh-client-ui-theme'],
+          },
+        },
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(panelDir, 'client', 'index.js'),
+      `
+        const scheme = ctx.theme.getTheme().active.colorScheme;
+        ctx.slots.register({ name: "plugins.tab", id: "catalog-tab", label: () => "Catalog" }, CatalogView);
+      `,
+      'utf8',
+    );
+    expect(
+      classifyBundleSurface({
+        name: 'dsh-catalog-tab',
+        description: 'Community catalog with dark mode support',
+        rows: [{ rowId: 'catalog', moduleName: 'dsh-catalog-tab' }],
+        profileDir,
+      }),
+    ).toEqual({
+      surface: DshPluginSurface.WebOnly,
+      hasHostCapability: false,
+      hasWebClient: true,
+      isThemePlugin: false,
+      panelId: 'catalog-tab',
+      panelKind: DshPluginPanelKind.PluginsTab,
+      panelLabel: { en: 'Catalog', zh: 'Catalog' },
+    });
+
+    // 2. Real theme provider calling ctx.theme.register() is classified as Web Theme Only even without "theme" in name.
+    const themeDir = path.join(profileDir, 'node_modules', 'dsh-sakura');
+    fs.mkdirSync(path.join(themeDir, 'client'), { recursive: true });
+    fs.writeFileSync(
+      path.join(themeDir, 'package.json'),
+      JSON.stringify({
+        name: 'dsh-sakura',
+        description: 'Soft pink visual preset for DSH',
+        exports: { './client': './client/index.js' },
+        dsh: {
+          client: {
+            platform: 'web',
+            inject: ['@deepseek-ai/dsh-client-ui-theme'],
+          },
+        },
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(themeDir, 'client', 'index.js'),
+      `
+        ctx.theme.register({ id: 'sakura', colorScheme: 'light', tokens: {} });
+        ctx.slots.register({ name: 'settings.section', id: 'sakura-opts' }, SakuraOptions);
+      `,
+      'utf8',
+    );
+    expect(
+      classifyBundleSurface({
+        name: 'dsh-sakura',
+        rows: [{ rowId: 'sakura', moduleName: 'dsh-sakura' }],
+        profileDir,
+      }),
+    ).toEqual({
+      surface: DshPluginSurface.WebOnly,
+      hasHostCapability: false,
+      hasWebClient: true,
+      isThemePlugin: true,
+    });
+
+    // 3. shell.overlay-only companion (like dsh-plugin-whale-pet) stays WebOnly without panelId.
+    const overlayDir = path.join(profileDir, 'node_modules', 'dsh-plugin-whale-pet');
+    fs.mkdirSync(path.join(overlayDir, 'lib'), { recursive: true });
+    fs.writeFileSync(
+      path.join(overlayDir, 'package.json'),
+      JSON.stringify({
+        name: 'dsh-plugin-whale-pet',
+        main: 'lib/index.js',
+        exports: { '.': './lib/index.js', './client': './lib/client.js' },
+        dsh: { client: { platform: 'web', inject: ['@deepseek-ai/dsh-client-ui-layout'] } },
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(overlayDir, 'lib', 'index.js'),
+      'export const inject = ["agents"]; export function apply(ctx) { ctx.on("session/event", () => {}); }',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(overlayDir, 'lib', 'client.js'),
+      'ctx.slots.inject("shell.overlay", () => ctx.slots.register({ name: "shell.overlay", id: "whale-pet" }, Pet));',
+      'utf8',
+    );
+    expect(
+      classifyBundleSurface({
+        name: 'dsh-plugin-whale-pet',
+        rows: [{ rowId: 'whale-pet', moduleName: 'dsh-plugin-whale-pet' }],
+        profileDir,
+      }),
+    ).toEqual({
+      surface: DshPluginSurface.WebOnly,
+      hasHostCapability: false,
+      hasWebClient: true,
+      isThemePlugin: false,
+    });
   });
 
   test('classifies webServer dual-face plugin as Hybrid with extracted panel metadata', () => {

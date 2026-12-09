@@ -252,6 +252,7 @@ export type DshPluginSurface = typeof DshPluginSurface[keyof typeof DshPluginSur
 export const DshPluginPanelKind = {
   Main: 'main',
   SettingsSection: 'settings-section',
+  PluginsTab: 'plugins-tab',
 } as const;
 export type DshPluginPanelKind = typeof DshPluginPanelKind[keyof typeof DshPluginPanelKind];
 
