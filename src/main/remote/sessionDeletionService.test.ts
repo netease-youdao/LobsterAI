@@ -4,6 +4,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
 import type { CoworkStore } from '../coworkStore';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
+import { DSH_REMOTE_BINDING_VERSION } from '../libs/dsh/dshRemoteTurnEvidence';
 import { recordRemoteSessionDeletion } from './remoteLocalGc';
 import { RemoteStore } from './remoteStore';
 import { SessionDeletionService } from './sessionDeletionService';
@@ -167,4 +168,47 @@ test('keeps every batch task when a later stop remains unconfirmed', async () =>
   expect(f.remote.run('second')?.status).toBe(RemoteRunStatus.Reconciling);
   expect(f.deleteSession).not.toHaveBeenCalled();
   expect(f.cleanup).not.toHaveBeenCalled();
+});
+
+test('allows deleting an inactive task stuck on a retired OpenClaw reconciling run without forging Cancelled', async () => {
+  const f = fixture();
+  f.remote.put('gatewayRun:first', {
+    remoteRunId: 'run-first',
+    runId: 'gateway-old',
+    sessionKey: 'agent:main:lobsterai:first',
+    gatewayBootId: 'openclaw-boot-uuid',
+  });
+  f.runtime.cancelSessionConfirmed.mockResolvedValueOnce(false);
+
+  await f.service.deleteLocal('first');
+
+  expect(f.exists()).toBe(false);
+  expect(f.updateRun).not.toHaveBeenCalled();
+  expect(f.deletedRuns.get('first')?.status).toBe(RemoteRunStatus.Reconciling);
+  expect(f.cleanup).toHaveBeenCalledExactlyOnceWith('first');
+});
+
+test('still refuses deleting an unconfirmed DSH or active reconciling task when stop returns false', async () => {
+  const f = fixture();
+  f.remote.put('gatewayRun:first', {
+    remoteRunId: 'run-first',
+    runId: 'req-dsh',
+    sessionKey: 'session-live',
+    gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+  });
+  f.runtime.cancelSessionConfirmed.mockResolvedValueOnce(false);
+  await expect(f.service.deleteLocal('first')).rejects.toThrow();
+  expect(f.exists()).toBe(true);
+
+  // Even for a retired OpenClaw binding, an active runtime session still blocks deletion.
+  f.remote.put('gatewayRun:first', {
+    remoteRunId: 'run-first',
+    runId: 'gateway-old',
+    sessionKey: 'agent:main:lobsterai:first',
+    gatewayBootId: 'openclaw-boot-uuid',
+  });
+  f.runtime.isSessionActive.mockReturnValue(true);
+  f.runtime.cancelSessionConfirmed.mockResolvedValueOnce(false);
+  await expect(f.service.deleteLocal('first')).rejects.toThrow();
+  expect(f.exists()).toBe(true);
 });

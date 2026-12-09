@@ -2,6 +2,11 @@ import { type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants
 import type { CoworkStore } from '../coworkStore';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
 import { payloadHash, sameOwner } from './canonical';
+import {
+  classifyPersistedRunBinding,
+  LegacyRunClassification,
+  type PersistedGatewayRunBinding,
+} from './legacyRunEvidence';
 import type { RemoteRun } from './remoteStore';
 import { remoteLogMessage } from './remoteSyncLog';
 
@@ -128,6 +133,23 @@ export class RemoteRunRecovery {
     this.timer.unref?.();
   }
 
+  private canRecoverSession(id: string): boolean {
+    const currentOwner = this.options.owner();
+    const rowOwner = this.store.remote.owner(id);
+    if (sameActor(rowOwner, currentOwner)) return true;
+    // Signed-in users also view unassociated (anonymous) local sessions; allow recovering
+    // them while excluding foreign, unconfirmed, or hidden-agent records.
+    if (currentOwner === null || rowOwner !== null || this.store.remote.ownershipRecord(id) !== null) {
+      return false;
+    }
+    try {
+      this.store.remote.assertActor(id, currentOwner);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private async recover(): Promise<boolean> {
     await this.store.remote.waitRunRecovery();
     const generation = this.options.generation();
@@ -142,7 +164,7 @@ export class RemoteRunRecovery {
         const { key, value: run } = row;
         if (this.stopped || !this.options.canRecover() || generation !== this.options.generation()) return pending;
         const id = key.slice('run:'.length);
-        if (!sameActor(this.store.remote.owner(id), this.options.owner())) continue;
+        if (!this.canRecoverSession(id)) continue;
         if (terminal.has(run.status)) {
           if (this.store.remote.get<StopIntent>(stopKey(id))?.runId === run.runId) this.store.remote.remove(stopKey(id));
           continue;
@@ -162,8 +184,21 @@ export class RemoteRunRecovery {
           } else if (this.intent(id)) {
             await this.confirmStop(id, 5000);
           }
-          pending ||= this.store.remote.run(id)?.status === RemoteRunStatus.Reconciling || !!this.intent(id)
-            || Boolean(this.store.remote.get(`inputFence:${id}`));
+          const latestRun = this.store.remote.run(id);
+          const hasStopIntent = !!this.intent(id);
+          const hasInputFence = Boolean(this.store.remote.get(`inputFence:${id}`));
+          const stillReconciling = latestRun?.status === RemoteRunStatus.Reconciling;
+          const retiredOpenClaw = Boolean(
+            stillReconciling
+            && latestRun
+            && !hasStopIntent
+            && !hasInputFence
+            && classifyPersistedRunBinding(
+              this.store.remote.get<PersistedGatewayRunBinding>(`gatewayRun:${id}`),
+              latestRun.runId,
+            ) === LegacyRunClassification.RetiredOpenClawBinding,
+          );
+          pending ||= (stillReconciling && !retiredOpenClaw) || hasStopIntent || hasInputFence;
         } catch { pending = true; }
       }
       // Large terminal histories must not monopolize the Electron main thread.
@@ -178,7 +213,7 @@ export class RemoteRunRecovery {
         if (row.state !== 'valid') continue;
         if (this.stopped || !this.options.canRecover() || generation !== this.options.generation()) return pending;
         const id = row.key.slice('inputFence:'.length);
-        if (visited.has(id) || !sameActor(this.store.remote.owner(id), this.options.owner())) continue;
+        if (visited.has(id) || !this.canRecoverSession(id)) continue;
         try {
           remoteLogMessage('debug', '[RemoteRunRecovery] Recovering input fence after Gateway readiness', { sessionId: id });
           await this.options.reconcile(id);

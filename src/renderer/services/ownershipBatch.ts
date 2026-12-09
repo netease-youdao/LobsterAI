@@ -532,6 +532,48 @@ export const ownershipBatchService = {
     notifyPanel();
   },
 
+  async recheckPreview(): Promise<void> {
+    const current = panel;
+    if (!current || current.committing || current.loading || current.loadingItems) return;
+    if (current.mode === LegacyBatchModalMode.ConfirmEnableBoth) return;
+    const reqSeq = ++sequence;
+    const gen = currentGeneration();
+    clearPreviewCache();
+    const keepVisible = Boolean(current.preview);
+    panel = {
+      ...current,
+      loading: !keepVisible,
+      loadingItems: keepVisible,
+      error: undefined,
+    };
+    notifyPanel();
+
+    try {
+      const request: OwnershipBatchPreviewRequest = {
+        scope: current.scope,
+        ...(current.agentId ? { agentId: current.agentId } : {}),
+        ...(current.scope === OwnershipBatchScope.Selected && current.initialSessionIds
+          ? { sessionIds: current.initialSessionIds }
+          : {}),
+        includeItems: current.customizing,
+      };
+      const preview = unwrap(await window.electron.ownership.previewBatch(request));
+      if (reqSeq !== sequence || gen !== currentGeneration() || !panel) return;
+      storePreviewInCache(preview);
+      panel = {
+        ...panel,
+        loading: false,
+        loadingItems: false,
+        preview,
+        error: preview.eligible ? undefined : preview.reason,
+      };
+    } catch (error) {
+      if (reqSeq !== sequence || gen !== currentGeneration() || !panel) return;
+      panel = { ...panel, loading: false, loadingItems: false, error: toErrorCode(error) };
+    }
+    notifyPanel();
+  },
+
   setCustomizing(customizing: boolean): void {
     if (!panel || panel.committing) return;
     if (customizing) {

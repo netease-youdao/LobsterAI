@@ -1,4 +1,4 @@
-import { AgentId, AgentOwnerKind } from '../shared/agent/constants';
+import { AgentId, AgentOwnerKind, SubagentCollaborationMode } from '../shared/agent/constants';
 import {
   OwnershipBatchBusyReason,
   OwnershipBatchIneligibleReason,
@@ -8,6 +8,13 @@ import {
 import type { OwnershipResources, OwnershipTarget } from '../shared/ownership/types';
 import { type RemoteOwner, RemoteRunStatus } from '../shared/remote/constants';
 import type { AgentOwnershipRecord, AgentOwnerStore } from './agentOwnership';
+import {
+  isCompleteInboxEntry,
+  isNonLiveLegacyReconcilingRun,
+  isStalledUnknownInboxEntry,
+  type PersistedGatewayRunBinding,
+  type PersistedInboxSummary,
+} from './remote/legacyRunEvidence';
 import type { RemoteStore, SessionOwnershipRecord } from './remote/remoteStore';
 
 /** Internal diagnostics only. Never attach account, task, Agent or execution identifiers. */
@@ -49,11 +56,26 @@ export function classifyAssociationBlockReason(
   return OwnershipBatchIneligibleReason.IncompleteHistory;
 }
 
+/** Internal diagnostics only. Never attach account, task, Agent or execution identifiers. */
+export const OwnershipBusySource = {
+  DirectSession: 'direct_session',
+  DelegationSource: 'delegation_source',
+  SubagentRun: 'subagent_run',
+  InboxAgent: 'inbox_agent',
+  RuntimeBusy: 'runtime_busy',
+  OperationGate: 'operation_gate',
+  CorruptAllowlist: 'corrupt_allowlist',
+} as const;
+export type OwnershipBusySource =
+  typeof OwnershipBusySource[keyof typeof OwnershipBusySource];
+
 export class OwnershipAssociationError extends Error {
   constructor(
     readonly code: OwnershipErrorCode,
     readonly blockReason?: AssociationBlockReason,
     readonly busyReason?: OwnershipBatchBusyReason,
+    readonly blockingSessionId?: string,
+    readonly busySource?: OwnershipBusySource,
   ) {
     super(code);
     this.name = 'OwnershipAssociationError';
@@ -68,6 +90,7 @@ export interface OwnershipSessionRow {
   status: string;
   created_at: number;
   updated_at: number;
+  claude_session_id?: string | null;
 }
 
 export interface OwnershipRunRow {
@@ -110,11 +133,14 @@ export interface OwnershipEvaluationSnapshot {
   corruptSubagentAllowlist: boolean;
   pendingApprovalSessionIds: Set<string>;
   busyRunReasonBySession: Map<string, OwnershipBatchBusyReason>;
+  nonLiveLegacyReconcilingRunIdBySession: Map<string, string>;
   corruptRunSessionIds: Set<string>;
   busyInboxSessionIds: Set<string>;
+  stalledInboxSessionIds: Set<string>;
   busyInboxAgentIds: Set<string>;
   sessionPublicationOrigins: Map<string, SessionPublicationOriginRow>;
   busyReasonByRawAgent: Map<string, OwnershipBatchBusyReason>;
+  blockingSessionByRawAgent: Map<string, { sessionId: string; reason: OwnershipBatchBusyReason }>;
   corruptRunRawAgents: Set<string>;
 }
 
@@ -152,8 +178,79 @@ const waitingApprovalRunStatuses = new Set<string>([
 ]);
 const SubagentTerminalStatus = { Done: 'done', Error: 'error' } as const;
 const completeSubagentRuns = new Set<string>(Object.values(SubagentTerminalStatus));
-const completeInbox = new Set(['applied', 'rejected']);
-const completeCommands = new Set(['applied', 'rejected', 'expired']);
+
+function busyReasonPriority(reason: OwnershipBatchBusyReason): number {
+  switch (reason) {
+    case OwnershipBatchBusyReason.WaitingApproval:
+      return 4;
+    case OwnershipBatchBusyReason.Running:
+      return 3;
+    case OwnershipBatchBusyReason.PendingRecovery:
+      return 2;
+    case OwnershipBatchBusyReason.ActiveCommand:
+      return 1;
+  }
+}
+
+function classifyBusyRunReason(status: string): OwnershipBatchBusyReason {
+  if (waitingApprovalRunStatuses.has(status)) {
+    return OwnershipBatchBusyReason.WaitingApproval;
+  }
+  if (status === RemoteRunStatus.Reconciling) {
+    return OwnershipBatchBusyReason.PendingRecovery;
+  }
+  return OwnershipBatchBusyReason.Running;
+}
+
+export function hasCoworkSessionClaudeSessionIdColumn(remote: RemoteStore): boolean {
+  const columns = new Set(
+    (remote.db.prepare('PRAGMA table_info(cowork_sessions)').all() as Array<{ name: string }>).map(col => col.name),
+  );
+  return columns.has('claude_session_id');
+}
+
+/**
+ * Returns agent IDs configured to delegate to `targetAgentId` (ignoring sources whose
+ * `subagent_collaboration_mode` is explicitly `disabled`), or `null` if any enabled
+ * source has a corrupt `subagent_allow_agent_ids` JSON payload.
+ */
+export function readAgentDelegationSources(
+  remote: RemoteStore,
+  targetAgentId: string,
+): string[] | null {
+  if (!tableExists(remote, 'agents')) return [];
+  const columns = new Set(
+    (remote.db.prepare('PRAGMA table_info(agents)').all() as Array<{ name: string }>).map(col => col.name),
+  );
+  if (!columns.has('subagent_allow_agent_ids')) return [];
+  const hasCollaborationMode = columns.has('subagent_collaboration_mode');
+  const rows = remote.db.prepare(
+    hasCollaborationMode
+      ? 'SELECT id,subagent_allow_agent_ids,subagent_collaboration_mode FROM agents'
+      : 'SELECT id,subagent_allow_agent_ids FROM agents',
+  ).all() as Array<{
+    id: string;
+    subagent_allow_agent_ids: string | null;
+    subagent_collaboration_mode?: string | null;
+  }>;
+  const result: string[] = [];
+  for (const row of rows) {
+    if (hasCollaborationMode && row.subagent_collaboration_mode === SubagentCollaborationMode.Disabled) {
+      continue;
+    }
+    let allowed: unknown;
+    try {
+      allowed = JSON.parse(row.subagent_allow_agent_ids || '[]');
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(allowed)) return null;
+    if (allowed.includes(targetAgentId)) {
+      result.push(row.id);
+    }
+  }
+  return result;
+}
 
 export const sortedIds = (ids: Iterable<string>): string[] => [...new Set(ids)].sort();
 
@@ -172,9 +269,15 @@ export function ownershipRecordMatchesActor(
   );
 }
 
-export function readOwnershipSessionRow(remote: RemoteStore, id: string): OwnershipSessionRow | null {
+export function readOwnershipSessionRow(
+  remote: RemoteStore,
+  id: string,
+  includeClaudeSessionId = false,
+): OwnershipSessionRow | null {
   return remote.db.prepare(
-    'SELECT id,title,agent_id,parent_session_id,status,created_at,updated_at FROM cowork_sessions WHERE id=?',
+    includeClaudeSessionId
+      ? 'SELECT id,title,agent_id,parent_session_id,status,created_at,updated_at,claude_session_id FROM cowork_sessions WHERE id=?'
+      : 'SELECT id,title,agent_id,parent_session_id,status,created_at,updated_at FROM cowork_sessions WHERE id=?',
   ).get(id) as OwnershipSessionRow | undefined ?? null;
 }
 
@@ -251,9 +354,12 @@ export function buildOwnershipEvaluationSnapshot(
   const directSessionIdsByAgent = new Map<string, string[]>();
   const rawSessionIdsByAgent = new Map<string, string[]>();
   const runningSessionIds = new Set<string>();
+  const hasClaudeSessionIdColumn = hasCoworkSessionClaudeSessionIdColumn(remote);
   const sessionRows = db.prepare(
     // Unary `+` forces a sequential table scan + in-memory sort instead of random UUID index lookups across a large DB.
-    'SELECT id,title,agent_id,parent_session_id,status,created_at,updated_at FROM cowork_sessions ORDER BY +id',
+    hasClaudeSessionIdColumn
+      ? 'SELECT id,title,agent_id,parent_session_id,status,created_at,updated_at,claude_session_id FROM cowork_sessions ORDER BY +id'
+      : 'SELECT id,title,agent_id,parent_session_id,status,created_at,updated_at FROM cowork_sessions ORDER BY +id',
   ).all() as OwnershipSessionRow[];
   for (const row of sessionRows) {
     sessionsById.set(row.id, row);
@@ -324,14 +430,27 @@ export function buildOwnershipEvaluationSnapshot(
       (db.prepare('PRAGMA table_info(agents)').all() as Array<{ name: string }>).map(col => col.name),
     );
     const hasAllowlist = agentColumns.has('subagent_allow_agent_ids');
+    const hasCollaborationMode = agentColumns.has('subagent_collaboration_mode');
+    const agentSelectColumns = [
+      'id',
+      'name',
+      ...(hasAllowlist ? ['subagent_allow_agent_ids'] : []),
+      ...(hasCollaborationMode ? ['subagent_collaboration_mode'] : []),
+    ];
     const rows = db.prepare(
-      hasAllowlist
-        ? 'SELECT id,name,subagent_allow_agent_ids FROM agents'
-        : 'SELECT id,name FROM agents',
-    ).all() as Array<{ id: string; name: string | null; subagent_allow_agent_ids?: string | null }>;
+      `SELECT ${agentSelectColumns.join(',')} FROM agents`,
+    ).all() as Array<{
+      id: string;
+      name: string | null;
+      subagent_allow_agent_ids?: string | null;
+      subagent_collaboration_mode?: string | null;
+    }>;
     for (const row of rows) {
       agentNames.set(row.id, row.name ?? '');
       if (!hasAllowlist) continue;
+      if (hasCollaborationMode && row.subagent_collaboration_mode === SubagentCollaborationMode.Disabled) {
+        continue;
+      }
       let allowed: unknown;
       try {
         allowed = JSON.parse(row.subagent_allow_agent_ids || '[]');
@@ -354,8 +473,11 @@ export function buildOwnershipEvaluationSnapshot(
 
   const pendingApprovalSessionIds = new Set<string>();
   const busyRunReasonBySession = new Map<string, OwnershipBatchBusyReason>();
+  const nonLiveLegacyReconcilingRunIdBySession = new Map<string, string>();
+  const liveRunSessionIds = new Set<string>();
   const corruptRunSessionIds = new Set<string>();
   const busyInboxSessionIds = new Set<string>();
+  const stalledInboxSessionIds = new Set<string>();
   const busyInboxAgentIds = new Set<string>();
 
   if (tableExists(remote, 'remote_run_isolation')) {
@@ -375,6 +497,23 @@ export function buildOwnershipEvaluationSnapshot(
     for (const row of approvalRows) {
       const sessionId = extractSessionIdFromPrefixedKey(row.key);
       if (sessionId) pendingApprovalSessionIds.add(sessionId);
+    }
+
+    const gatewayRunBySession = new Map<string, PersistedGatewayRunBinding>();
+    const gatewayRunRows = db.prepare(
+      "SELECT key,value FROM remote_state WHERE key>='gatewayRun:' AND key<'gatewayRun:\uffff'",
+    ).all() as Array<{ key: string; value: string }>;
+    for (const row of gatewayRunRows) {
+      const sessionId = row.key.slice('gatewayRun:'.length);
+      if (!sessionId) continue;
+      try {
+        const parsed = JSON.parse(row.value) as PersistedGatewayRunBinding | null;
+        if (parsed && typeof parsed === 'object') {
+          gatewayRunBySession.set(sessionId, parsed);
+        }
+      } catch {
+        // Malformed gatewayRun entries are treated as missing bindings.
+      }
     }
 
     const runRows = db.prepare(
@@ -403,12 +542,18 @@ export function buildOwnershipEvaluationSnapshot(
           continue;
         }
         if (!terminalRuns.has(parsed.status)) {
-          busyRunReasonBySession.set(
-            sessionId,
-            waitingApprovalRunStatuses.has(parsed.status)
-              ? OwnershipBatchBusyReason.WaitingApproval
-              : OwnershipBatchBusyReason.Running,
-          );
+          busyRunReasonBySession.set(sessionId, classifyBusyRunReason(parsed.status));
+          if (isNonLiveLegacyReconcilingRun(
+            parsed.status,
+            gatewayRunBySession.get(sessionId),
+            parsed.runId,
+            sessionsById.get(sessionId)?.claude_session_id,
+            hasClaudeSessionIdColumn,
+          )) {
+            nonLiveLegacyReconcilingRunIdBySession.set(sessionId, parsed.runId);
+          } else {
+            liveRunSessionIds.add(sessionId);
+          }
         }
       } catch {
         corruptRunSessionIds.add(sessionId);
@@ -420,21 +565,28 @@ export function buildOwnershipEvaluationSnapshot(
     ).all() as Array<{ value: string }>;
     for (const row of inboxRows) {
       try {
-        const value = JSON.parse(row.value) as {
-          localSessionId?: string;
-          state?: string;
-          executionTarget?: { agentId?: string };
-          command?: { status?: string; request?: { payload?: { agentId?: string } } };
-        } | null;
-        if (!value || typeof value !== 'object') continue;
-        if (!completeInbox.has(value.state ?? '') || !completeCommands.has(value.command?.status ?? '')) {
-          if (typeof value.localSessionId === 'string' && value.localSessionId) {
-            busyInboxSessionIds.add(value.localSessionId);
+        const value = JSON.parse(row.value) as PersistedInboxSummary | null;
+        if (!value || typeof value !== 'object' || isCompleteInboxEntry(value)) continue;
+        const localSessionId = typeof value.localSessionId === 'string' && value.localSessionId
+          ? value.localSessionId
+          : null;
+        if (isStalledUnknownInboxEntry(
+          value,
+          nonLiveLegacyReconcilingRunIdBySession,
+          liveRunSessionIds,
+          runningSessionIds,
+        )) {
+          if (localSessionId) {
+            stalledInboxSessionIds.add(localSessionId);
           }
-          const targetAgentId = value.executionTarget?.agentId ?? value.command?.request?.payload?.agentId;
-          if (typeof targetAgentId === 'string' && targetAgentId) {
-            busyInboxAgentIds.add(targetAgentId);
-          }
+          continue;
+        }
+        if (localSessionId) {
+          busyInboxSessionIds.add(localSessionId);
+        }
+        const targetAgentId = value.executionTarget?.agentId ?? value.command?.request?.payload?.agentId;
+        if (typeof targetAgentId === 'string' && targetAgentId) {
+          busyInboxAgentIds.add(targetAgentId);
         }
       } catch {
         // Ignore corrupt unrelated inbox entries when scanning batch readiness.
@@ -458,24 +610,36 @@ export function buildOwnershipEvaluationSnapshot(
   }
 
   // Precompute per-raw-agent busy / corrupt flags so delegation source checks stay O(1).
+  // Non-live legacy reconciling runs and stalled unknown inbox zombies on a delegation source
+  // cannot spawn new subagent runs and therefore do not block associating target custom agents.
   const busyReasonByRawAgent = new Map<string, OwnershipBatchBusyReason>();
+  const blockingSessionByRawAgent = new Map<string, { sessionId: string; reason: OwnershipBatchBusyReason }>();
   const corruptRunRawAgents = new Set<string>();
-  const recordRawAgentBusy = (agentId: string, reason: OwnershipBatchBusyReason): void => {
+  const recordRawAgentBusy = (
+    agentId: string,
+    sessionId: string,
+    reason: OwnershipBatchBusyReason,
+  ): void => {
     const existing = busyReasonByRawAgent.get(agentId);
-    if (!existing || (existing !== OwnershipBatchBusyReason.WaitingApproval && reason === OwnershipBatchBusyReason.WaitingApproval)) {
+    if (!existing || busyReasonPriority(reason) > busyReasonPriority(existing)) {
       busyReasonByRawAgent.set(agentId, reason);
+      blockingSessionByRawAgent.set(agentId, { sessionId, reason });
     }
   };
   for (const [rawAgentId, ids] of rawSessionIdsByAgent) {
     for (const id of ids) {
       if (corruptRunSessionIds.has(id)) corruptRunRawAgents.add(rawAgentId);
       if (pendingApprovalSessionIds.has(id)) {
-        recordRawAgentBusy(rawAgentId, OwnershipBatchBusyReason.WaitingApproval);
+        recordRawAgentBusy(rawAgentId, id, OwnershipBatchBusyReason.WaitingApproval);
       } else {
         const runReason = busyRunReasonBySession.get(id);
-        if (runReason) recordRawAgentBusy(rawAgentId, runReason);
-        else if (runningSessionIds.has(id)) recordRawAgentBusy(rawAgentId, OwnershipBatchBusyReason.Running);
-        else if (busyInboxSessionIds.has(id)) recordRawAgentBusy(rawAgentId, OwnershipBatchBusyReason.ActiveCommand);
+        if (runReason && !nonLiveLegacyReconcilingRunIdBySession.has(id)) {
+          recordRawAgentBusy(rawAgentId, id, runReason);
+        } else if (runningSessionIds.has(id)) {
+          recordRawAgentBusy(rawAgentId, id, OwnershipBatchBusyReason.Running);
+        } else if (busyInboxSessionIds.has(id)) {
+          recordRawAgentBusy(rawAgentId, id, OwnershipBatchBusyReason.ActiveCommand);
+        }
       }
     }
   }
@@ -494,11 +658,14 @@ export function buildOwnershipEvaluationSnapshot(
     corruptSubagentAllowlist,
     pendingApprovalSessionIds,
     busyRunReasonBySession,
+    nonLiveLegacyReconcilingRunIdBySession,
     corruptRunSessionIds,
     busyInboxSessionIds,
+    stalledInboxSessionIds,
     busyInboxAgentIds,
     sessionPublicationOrigins,
     busyReasonByRawAgent,
+    blockingSessionByRawAgent,
     corruptRunRawAgents,
   };
 }
@@ -838,6 +1005,8 @@ export function resolveOwnershipComponent(
               OwnershipErrorCode.ResourceBusy,
               undefined,
               OwnershipBatchBusyReason.Running,
+              run.child_cowork_session_id ?? run.parent_session_id,
+              OwnershipBusySource.SubagentRun,
             );
           }
           const parentOwner = getOwnership(run.parent_session_id);
@@ -875,6 +1044,8 @@ export function resolveOwnershipComponent(
         OwnershipErrorCode.ResourceBusy,
         undefined,
         OwnershipBatchBusyReason.Running,
+        run.child_cowork_session_id ?? run.parent_session_id,
+        OwnershipBusySource.SubagentRun,
       );
     }
   }
@@ -914,38 +1085,64 @@ export function assertOwnershipResourcesIdle(
   resources: OwnershipResources,
   isBusy?: (resources: OwnershipResources) => boolean,
   snapshot?: OwnershipEvaluationSnapshot,
+  retainedSessionIds?: ReadonlySet<string>,
 ): void {
   if (snapshot) {
-    assertOwnershipResourcesIdleFromSnapshot(snapshot, targetKind, agentId, resources, isBusy);
+    assertOwnershipResourcesIdleFromSnapshot(
+      snapshot,
+      targetKind,
+      agentId,
+      resources,
+      isBusy,
+      retainedSessionIds,
+    );
     return;
   }
+  const directSessions = new Set(resources.sessionIds);
   const sessions = new Set(resources.sessionIds);
   const agents = new Set(resources.agentIds);
   if (targetKind === OwnershipTargetKind.Agent) {
-    const sources = remote.db.prepare('SELECT id,subagent_allow_agent_ids FROM agents').all() as
-      Array<{ id: string; subagent_allow_agent_ids: string | null }>;
-    for (const source of sources) {
-      let allowed: unknown;
-      try {
-        allowed = JSON.parse(source.subagent_allow_agent_ids || '[]');
-      } catch {
-        throw new OwnershipAssociationError(OwnershipErrorCode.ResourceBusy, undefined, OwnershipBatchBusyReason.Running);
-      }
-      if (!Array.isArray(allowed)) {
-        throw new OwnershipAssociationError(OwnershipErrorCode.ResourceBusy, undefined, OwnershipBatchBusyReason.Running);
-      }
-      if (!allowed.includes(agentId)) continue;
-      agents.add(source.id);
-      const sourceSessions = remote.db.prepare('SELECT id FROM cowork_sessions WHERE agent_id=?').all(source.id) as { id: string }[];
+    const sources = readAgentDelegationSources(remote, agentId);
+    if (sources === null) {
+      throw new OwnershipAssociationError(
+        OwnershipErrorCode.ResourceBusy,
+        undefined,
+        OwnershipBatchBusyReason.Running,
+        undefined,
+        OwnershipBusySource.CorruptAllowlist,
+      );
+    }
+    for (const sourceId of sources) {
+      agents.add(sourceId);
+      const sourceSessions = remote.db.prepare('SELECT id FROM cowork_sessions WHERE agent_id=?').all(sourceId) as { id: string }[];
       sourceSessions.forEach(session => sessions.add(session.id));
     }
   }
+  const hasClaudeSessionIdColumn = hasCoworkSessionClaudeSessionIdColumn(remote);
+  const nonLiveLegacyReconcilingRunIdBySession = new Map<string, string>();
+  const liveRunSessionIds = new Set<string>();
+  const runningSessionIds = new Set<string>();
   // Check specific approval/waiting states before generic runtime isBusy so UI surfaces accurate reasons.
-  let detectedBusyReason: OwnershipBatchBusyReason | null = null;
+  let detectedBusy: { reason: OwnershipBatchBusyReason; sessionId: string; source: OwnershipBusySource } | null = null;
+  const recordDetectedBusy = (
+    reason: OwnershipBatchBusyReason,
+    sessionId: string,
+    source: OwnershipBusySource,
+  ): void => {
+    if (!detectedBusy || busyReasonPriority(reason) > busyReasonPriority(detectedBusy.reason)) {
+      detectedBusy = { reason, sessionId, source };
+    }
+  };
   for (const id of sessions) {
-    const task = readOwnershipSessionRow(remote, id);
+    const isBeingAssociated = directSessions.has(id)
+      && !(targetKind === OwnershipTargetKind.Agent && Boolean(retainedSessionIds?.has(id)));
+    const source = directSessions.has(id)
+      ? OwnershipBusySource.DirectSession
+      : OwnershipBusySource.DelegationSource;
+    const task = readOwnershipSessionRow(remote, id, hasClaudeSessionIdColumn);
     if (!task || task.status === RemoteRunStatus.Running) {
-      detectedBusyReason ??= OwnershipBatchBusyReason.Running;
+      if (task?.status === RemoteRunStatus.Running) runningSessionIds.add(id);
+      recordDetectedBusy(OwnershipBatchBusyReason.Running, id, source);
     }
     const run = remote.run(id);
     if (run && !terminalRuns.has(run.status)) {
@@ -954,9 +1151,28 @@ export function assertOwnershipResourcesIdle(
           OwnershipErrorCode.ResourceBusy,
           undefined,
           OwnershipBatchBusyReason.WaitingApproval,
+          id,
+          source,
         );
       }
-      detectedBusyReason ??= OwnershipBatchBusyReason.Running;
+      const gatewayRun = run.status === RemoteRunStatus.Reconciling
+        ? remote.get<PersistedGatewayRunBinding>(`gatewayRun:${id}`)
+        : null;
+      const isNonLiveLegacy = isNonLiveLegacyReconcilingRun(
+        run.status,
+        gatewayRun,
+        run.runId,
+        task?.claude_session_id,
+        hasClaudeSessionIdColumn,
+      );
+      if (isNonLiveLegacy) {
+        nonLiveLegacyReconcilingRunIdBySession.set(id, run.runId);
+      } else {
+        liveRunSessionIds.add(id);
+      }
+      if (isBeingAssociated || !isNonLiveLegacy) {
+        recordDetectedBusy(classifyBusyRunReason(run.status), id, source);
+      }
     }
     const approvals = [
       ...remote.entries<Record<string, unknown>>(`approval:${id}:`),
@@ -967,24 +1183,89 @@ export function assertOwnershipResourcesIdle(
         OwnershipErrorCode.ResourceBusy,
         undefined,
         OwnershipBatchBusyReason.WaitingApproval,
+        id,
+        source,
       );
     }
   }
-  if (detectedBusyReason) {
-    throw new OwnershipAssociationError(OwnershipErrorCode.ResourceBusy, undefined, detectedBusyReason);
+  if (detectedBusy) {
+    const busy = detectedBusy as { reason: OwnershipBatchBusyReason; sessionId: string; source: OwnershipBusySource };
+    throw new OwnershipAssociationError(
+      OwnershipErrorCode.ResourceBusy,
+      undefined,
+      busy.reason,
+      busy.sessionId,
+      busy.source,
+    );
   }
   if (isBusy?.({ agentIds: sortedIds(agents), sessionIds: sortedIds(sessions) })) {
-    throw new OwnershipAssociationError(OwnershipErrorCode.ResourceBusy, undefined, OwnershipBatchBusyReason.Running);
+    throw new OwnershipAssociationError(
+      OwnershipErrorCode.ResourceBusy,
+      undefined,
+      OwnershipBatchBusyReason.Running,
+      undefined,
+      OwnershipBusySource.RuntimeBusy,
+    );
   }
-  for (const { value } of remote.entries<any>('inbox:')) {
-    const id = value.localSessionId;
-    const targetAgentId = value.executionTarget?.agentId ?? value.command?.request?.payload?.agentId;
-    if ((sessions.has(id) || agents.has(targetAgentId))
-      && (!completeInbox.has(value.state) || !completeCommands.has(value.command?.status))) {
+  for (const { value } of remote.entries<PersistedInboxSummary>('inbox:')) {
+    if (isCompleteInboxEntry(value)) continue;
+    const id = typeof value.localSessionId === 'string' && value.localSessionId ? value.localSessionId : null;
+    const targetAgentId = typeof value.executionTarget?.agentId === 'string' && value.executionTarget.agentId
+      ? value.executionTarget.agentId
+      : (typeof value.command?.request?.payload?.agentId === 'string' && value.command.request.payload.agentId
+        ? value.command.request.payload.agentId
+        : null);
+    if (id && !sessions.has(id) && !nonLiveLegacyReconcilingRunIdBySession.has(id) && !liveRunSessionIds.has(id)) {
+      const otherTask = readOwnershipSessionRow(remote, id, hasClaudeSessionIdColumn);
+      if (otherTask?.status === RemoteRunStatus.Running) runningSessionIds.add(id);
+      const otherRun = remote.run(id);
+      if (otherRun && !terminalRuns.has(otherRun.status)) {
+        const otherGateway = otherRun.status === RemoteRunStatus.Reconciling
+          ? remote.get<PersistedGatewayRunBinding>(`gatewayRun:${id}`)
+          : null;
+        if (isNonLiveLegacyReconcilingRun(
+          otherRun.status,
+          otherGateway,
+          otherRun.runId,
+          otherTask?.claude_session_id,
+          hasClaudeSessionIdColumn,
+        )) {
+          nonLiveLegacyReconcilingRunIdBySession.set(id, otherRun.runId);
+        } else {
+          liveRunSessionIds.add(id);
+        }
+      }
+    }
+    const stalled = isStalledUnknownInboxEntry(
+      value,
+      nonLiveLegacyReconcilingRunIdBySession,
+      liveRunSessionIds,
+      runningSessionIds,
+    );
+    if (stalled) {
+      const isBeingAssociated = Boolean(
+        id && directSessions.has(id) && !(targetKind === OwnershipTargetKind.Agent && retainedSessionIds?.has(id)),
+      );
+      if (isBeingAssociated && id) {
+        throw new OwnershipAssociationError(
+          OwnershipErrorCode.ResourceBusy,
+          undefined,
+          OwnershipBatchBusyReason.PendingRecovery,
+          id,
+          OwnershipBusySource.DirectSession,
+        );
+      }
+      continue;
+    }
+    if ((id && sessions.has(id)) || (targetAgentId && agents.has(targetAgentId))) {
       throw new OwnershipAssociationError(
         OwnershipErrorCode.ResourceBusy,
         undefined,
         OwnershipBatchBusyReason.ActiveCommand,
+        id && sessions.has(id) ? id : undefined,
+        id && directSessions.has(id)
+          ? OwnershipBusySource.DirectSession
+          : (id && sessions.has(id) ? OwnershipBusySource.DelegationSource : OwnershipBusySource.InboxAgent),
       );
     }
   }
@@ -996,13 +1277,20 @@ function assertOwnershipResourcesIdleFromSnapshot(
   agentId: string,
   resources: OwnershipResources,
   isBusy?: (resources: OwnershipResources) => boolean,
+  retainedSessionIds?: ReadonlySet<string>,
 ): void {
   const agents = new Set(resources.agentIds);
   const delegationSources = targetKind === OwnershipTargetKind.Agent
     ? snapshot.delegationSourcesByTargetAgent.get(agentId)
     : undefined;
   if (targetKind === OwnershipTargetKind.Agent && snapshot.corruptSubagentAllowlist) {
-    throw new OwnershipAssociationError(OwnershipErrorCode.ResourceBusy, undefined, OwnershipBatchBusyReason.Running);
+    throw new OwnershipAssociationError(
+      OwnershipErrorCode.ResourceBusy,
+      undefined,
+      OwnershipBatchBusyReason.Running,
+      undefined,
+      OwnershipBusySource.CorruptAllowlist,
+    );
   }
   if (delegationSources) {
     for (const sourceId of delegationSources) {
@@ -1012,12 +1300,24 @@ function assertOwnershipResourcesIdleFromSnapshot(
       }
       const sourceBusy = snapshot.busyReasonByRawAgent.get(sourceId);
       if (sourceBusy) {
-        throw new OwnershipAssociationError(OwnershipErrorCode.ResourceBusy, undefined, sourceBusy);
+        const blocker = snapshot.blockingSessionByRawAgent.get(sourceId);
+        throw new OwnershipAssociationError(
+          OwnershipErrorCode.ResourceBusy,
+          undefined,
+          sourceBusy,
+          blocker?.sessionId,
+          OwnershipBusySource.DelegationSource,
+        );
       }
     }
   }
 
-  let detectedBusyReason: OwnershipBatchBusyReason | null = null;
+  let detectedBusy: { reason: OwnershipBatchBusyReason; sessionId: string } | null = null;
+  const recordDetected = (reason: OwnershipBatchBusyReason, sessionId: string): void => {
+    if (!detectedBusy || busyReasonPriority(reason) > busyReasonPriority(detectedBusy.reason)) {
+      detectedBusy = { reason, sessionId };
+    }
+  };
   for (const id of resources.sessionIds) {
     if (snapshot.corruptRunSessionIds.has(id)) {
       throw new Error('REMOTE_RUN_EVIDENCE_INVALID');
@@ -1027,28 +1327,43 @@ function assertOwnershipResourcesIdleFromSnapshot(
         OwnershipErrorCode.ResourceBusy,
         undefined,
         OwnershipBatchBusyReason.WaitingApproval,
+        id,
+        OwnershipBusySource.DirectSession,
       );
     }
+    const exemptNonLiveLegacy = targetKind === OwnershipTargetKind.Agent
+      && Boolean(retainedSessionIds?.has(id));
     const runReason = snapshot.busyRunReasonBySession.get(id);
     if (runReason === OwnershipBatchBusyReason.WaitingApproval) {
       throw new OwnershipAssociationError(
         OwnershipErrorCode.ResourceBusy,
         undefined,
         OwnershipBatchBusyReason.WaitingApproval,
+        id,
+        OwnershipBusySource.DirectSession,
       );
     }
-    if (runReason) {
-      detectedBusyReason ??= runReason;
+    if (runReason && !(exemptNonLiveLegacy && snapshot.nonLiveLegacyReconcilingRunIdBySession.has(id))) {
+      recordDetected(runReason, id);
     }
     if (!snapshot.sessionsById.has(id) || snapshot.runningSessionIds.has(id)) {
-      detectedBusyReason ??= OwnershipBatchBusyReason.Running;
+      recordDetected(OwnershipBatchBusyReason.Running, id);
     }
     if (snapshot.busyInboxSessionIds.has(id)) {
-      detectedBusyReason ??= OwnershipBatchBusyReason.ActiveCommand;
+      recordDetected(OwnershipBatchBusyReason.ActiveCommand, id);
+    } else if (!exemptNonLiveLegacy && snapshot.stalledInboxSessionIds.has(id)) {
+      recordDetected(OwnershipBatchBusyReason.PendingRecovery, id);
     }
   }
-  if (detectedBusyReason) {
-    throw new OwnershipAssociationError(OwnershipErrorCode.ResourceBusy, undefined, detectedBusyReason);
+  if (detectedBusy) {
+    const busy = detectedBusy as { reason: OwnershipBatchBusyReason; sessionId: string };
+    throw new OwnershipAssociationError(
+      OwnershipErrorCode.ResourceBusy,
+      undefined,
+      busy.reason,
+      busy.sessionId,
+      OwnershipBusySource.DirectSession,
+    );
   }
   for (const id of agents) {
     if (snapshot.busyInboxAgentIds.has(id)) {
@@ -1056,6 +1371,8 @@ function assertOwnershipResourcesIdleFromSnapshot(
         OwnershipErrorCode.ResourceBusy,
         undefined,
         OwnershipBatchBusyReason.ActiveCommand,
+        undefined,
+        OwnershipBusySource.InboxAgent,
       );
     }
   }
@@ -1070,7 +1387,13 @@ function assertOwnershipResourcesIdleFromSnapshot(
       })()
       : resources.sessionIds;
     if (isBusy({ agentIds: sortedIds(agents), sessionIds: checkSessions })) {
-      throw new OwnershipAssociationError(OwnershipErrorCode.ResourceBusy, undefined, OwnershipBatchBusyReason.Running);
+      throw new OwnershipAssociationError(
+        OwnershipErrorCode.ResourceBusy,
+        undefined,
+        OwnershipBatchBusyReason.Running,
+        undefined,
+        OwnershipBusySource.RuntimeBusy,
+      );
     }
   }
 }

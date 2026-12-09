@@ -84,16 +84,21 @@ const busyReasonLabel = (reason: OwnershipBatchBusyReason): string => {
       return t('cloudSyncBatchBusyReasonWaitingApproval');
     case OwnershipBatchBusyReason.ActiveCommand:
       return t('cloudSyncBatchBusyReasonActiveCommand');
+    case OwnershipBatchBusyReason.PendingRecovery:
+      return t('cloudSyncBatchBusyReasonPendingRecovery');
     case OwnershipBatchBusyReason.Running:
     default:
       return t('cloudSyncBatchBusyReasonRunning');
   }
 };
 
-const buildBusySkippedSummaryLine = (skippedBusy: number): string =>
-  formatCount('cloudSyncBatchSkippedSummaryBusyOnly', {
-    busy: formatCountNumber(skippedBusy),
-  });
+const buildBusySkippedSummaryLine = (skippedBusy: number, eligible: boolean): string =>
+  formatCount(
+    eligible ? 'cloudSyncBatchSkippedSummaryBusyOnly' : 'cloudSyncBatchBlockedSummaryBusyOnly',
+    {
+      busy: formatCountNumber(skippedBusy),
+    },
+  );
 
 const buildSummaryHeadline = (preview: OwnershipBatchPreview): string => {
   if (preview.eligibleSessionCount > 0 && preview.eligibleAgentCount > 0) {
@@ -190,22 +195,22 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
     ownershipBatchService.close();
   };
 
-  const handleOpenBusyTask = async (item: OwnershipBatchSkippedBusyItem) => {
-    if (!onOpenTask || openingTaskId || panel.committing || item.kind !== OwnershipTargetKind.Task) return;
+  const handleOpenBusyTask = async (sessionId: string, itemKey: string) => {
+    if (!onOpenTask || openingTaskId || panel.committing || !sessionId) return;
     const reqSeq = ownershipBatchService.getSequence();
-    setOpeningTaskId(item.id);
+    setOpeningTaskId(itemKey);
     setOpenTaskErrorId(null);
     try {
-      await onOpenTask(item.id);
+      await onOpenTask(sessionId);
       if (ownershipBatchService.getSequence() === reqSeq) {
         ownershipBatchService.close();
       }
     } catch {
       if (ownershipBatchService.getSequence() === reqSeq) {
-        setOpenTaskErrorId(item.id);
+        setOpenTaskErrorId(itemKey);
       }
     } finally {
-      setOpeningTaskId(current => (current === item.id ? null : current));
+      setOpeningTaskId(current => (current === itemKey ? null : current));
     }
   };
 
@@ -308,10 +313,13 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
       defaultAgentLabel,
     );
     const isTask = item.kind === OwnershipTargetKind.Task;
-    const isOpening = openingTaskId === item.id;
+    const itemKey = `${item.kind}:${item.id}`;
+    const openableSessionId = isTask ? item.id : item.blockingSessionId;
+    const blockerTitle = item.blockingSessionTitle?.trim() || t('cloudSyncBatchUntitledTask');
+    const isOpening = openingTaskId === itemKey;
     return (
       <li
-        key={`${item.kind}:${item.id}`}
+        key={itemKey}
         className="flex flex-col gap-1 rounded-lg bg-surface px-2.5 py-2 text-xs"
       >
         <div className="flex items-center justify-between gap-2">
@@ -330,20 +338,28 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
               <span className="font-medium text-amber-700 dark:text-amber-400">
                 {busyReasonLabel(item.reason)}
               </span>
+              {!isTask && item.blockingSessionId && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="truncate">
+                    {formatCount('cloudSyncBatchBlockedByTask', { title: blockerTitle })}
+                  </span>
+                </>
+              )}
             </div>
           </div>
-          {isTask && onOpenTask && (
+          {openableSessionId && onOpenTask && (
             <button
               type="button"
               disabled={Boolean(openingTaskId)}
-              onClick={() => void handleOpenBusyTask(item)}
+              onClick={() => void handleOpenBusyTask(openableSessionId, itemKey)}
               className="shrink-0 rounded-md border border-border bg-surface px-2 py-1 text-[11px] font-medium text-primary transition-colors hover:bg-surface-raised disabled:opacity-50"
             >
               {isOpening ? t('cloudSyncBatchOpeningTask') : t('cloudSyncBatchViewTask')}
             </button>
           )}
         </div>
-        {openTaskErrorId === item.id && (
+        {openTaskErrorId === itemKey && (
           <p role="alert" className="text-[11px] text-red-600 dark:text-red-400">
             {t('cloudSyncBatchOpenTaskFailed')}
           </p>
@@ -367,7 +383,7 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
           className="flex w-full items-center justify-between gap-2 text-left text-xs text-secondary transition-colors hover:text-foreground"
         >
           <span className="leading-5">
-            {buildBusySkippedSummaryLine(skippedBusyCount)}
+            {buildBusySkippedSummaryLine(skippedBusyCount, preview.eligible)}
           </span>
           <span className="inline-flex shrink-0 items-center gap-1 font-medium text-primary">
             {t(isSkippedExpanded ? 'cloudSyncBatchHideDetails' : 'cloudSyncBatchViewDetails')}
@@ -386,7 +402,7 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
                 })}
               </p>
               <p className="text-[11px] leading-4 text-secondary">
-                {t('cloudSyncBatchSkippedBusySectionDesc')}
+                {t(preview.eligible ? 'cloudSyncBatchSkippedBusySectionDesc' : 'cloudSyncBatchBlockedBusySectionDesc')}
               </p>
               {visibleBusyItems.length > 0 && (
                 <ul className="max-h-40 space-y-1 overflow-auto pt-1">
@@ -924,6 +940,16 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
                   className="rounded-lg bg-primary px-4 py-2 text-sm text-white"
                 >
                   {t('ownershipLogin')}
+                </button>
+              )}
+
+              {!authRequired && !preview?.eligible && reason === OwnershipErrorCode.ResourceBusy && !panel.loading && !loadingItems && !panel.committing && (
+                <button
+                  type="button"
+                  onClick={() => void ownershipBatchService.recheckPreview()}
+                  className="rounded-lg border border-border px-4 py-2 text-sm text-foreground transition-colors hover:bg-surface-raised"
+                >
+                  {t('cloudSyncBatchActionRecheck')}
                 </button>
               )}
 
