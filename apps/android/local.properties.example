@@ -1,0 +1,10 @@
+# Copy to local.properties and set the local Android SDK path.
+# Never commit local.properties or signing keys. Internal signing is configured
+# only for -Plobster.build=internal; see the sibling private repository.
+sdk.dir=/absolute/path/to/Android/sdk
+# Mobile AppID used by internal builds in both server environments.
+# LOBSTER_WECHAT_TEST_APP_ID=<WeChat Open Platform mobile AppID>
+# Optional overrides; LobsterAI's approved URLs are already defaults.
+# LOBSTER_TERMS_URL=https://c.youdao.com/dict/hardware/law/service_agreement.html
+# LOBSTER_PRIVACY_URL=https://c.youdao.com/dict/hardware/law/personal_information_processing.html
+# LOBSTER_THIRD_PARTY_SHARING_URL=https://c.youdao.com/dict/hardware/law/lobsterai-sdk.html

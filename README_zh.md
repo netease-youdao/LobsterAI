@@ -151,6 +151,10 @@ flowchart LR
 
 ## 构建与打包
 
+iOS 客户端的构建和模拟器运行步骤见 [iOS 开发指南](apps/ios/README_zh.md)。
+
+Android 客户端的构建和测试步骤见 [Android 开发指南](apps/android/README_zh.md)。
+
 ### 环境要求
 
 - Node.js `>=24.15.0 <25`

@@ -1,0 +1,123 @@
+package com.youdao.lobsterai
+
+import android.os.SystemClock
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.IOException
+
+@RunWith(AndroidJUnit4::class)
+class WechatCheckoutContractTest {
+    @Test fun recoversOriginalOrderAndKeepsAgreementCancellationSeparate() = runBlocking {
+        assumeTrue(BuildConfig.WECHAT_TEST_APP_ID.isNotBlank())
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val original = AppConfiguration.environment
+        AppConfiguration.select(AppEnvironment.TEST)
+        val account = LoginUser("checkout-fixture", null, null, null)
+        val calls = mutableListOf<Pair<String, JSONObject?>>()
+        val quote = JSONObject().put("quoteId", "quote-example").put("termsVersion", "v1")
+            .put("renewalAmountFen", 1990).put("termsUrl", "https://example.org/terms")
+        val order = JSONObject().put("orderNo", "test-order").put("signStatus", "not_started")
+        val transport = WechatPaymentTransport { path, body ->
+            calls.add(path to body)
+            when (path) {
+                "quote" -> quote
+                "orders" -> {
+                    if (calls.count { it.first == path } == 1) throw IOException("Lost response")
+                    order
+                }
+                "orders/test-order" -> order
+                "orders/test-order/action" -> when (calls.count { it.first == path }) {
+                    1 -> throw IOException("Signing response lost")
+                    2 -> throw CheckoutError("presign_rejected")
+                    else -> JSONObject().put("actionStatus", "processing")
+                }
+                "cancel" -> JSONObject().put("item", JSONObject().put("cancellationStatus", "pending"))
+                else -> error("Unexpected fixture route")
+            }
+        }
+        fun client() = WechatSubscriptionApi(context, account, transport = transport)
+        val first = client()
+        try {
+            for (operation in listOf("purchase", "upgrade")) {
+                first.quote("3", operation)
+                assertEquals(operation, calls.last().second!!.getString("operation"))
+            }
+            assertTrue(runCatching { first.create(quote) }.exceptionOrNull() is IOException)
+            val retry = client()
+            retry.create(quote)
+            val bodies = calls.filter { it.first == "orders" }.map { it.second!! }
+            assertEquals(bodies[0].getString("requestId"), bodies[1].getString("requestId"))
+            assertTrue(bodies[1].getBoolean("agreementAccepted"))
+            assertEquals("test-order", client().savedOrder())
+            assertEquals(1990L, client().acceptedTerms("test-order")!!.getLong("renewalAmountFen"))
+            assertEquals("v1", client().acceptedTerms("test-order")!!.getString("termsVersion"))
+            assertNull(client().acceptedTerms("another-order"))
+            assertEquals("test-order", retry.order("test-order").getString("orderNo"))
+            assertTrue(runCatching { retry.action("test-order") }.exceptionOrNull() is IOException)
+            val firstSigningId = calls.last().second!!.getString("requestId")
+            assertEquals("presign_rejected", (runCatching { retry.action("test-order") }.exceptionOrNull() as CheckoutError).reason)
+            assertEquals(firstSigningId, calls.last().second!!.getString("requestId"))
+            assertEquals("processing", retry.action("test-order").getString("actionStatus"))
+            assertNotEquals(firstSigningId, calls.last().second!!.getString("requestId"))
+            assertNotEquals(bodies[1].getString("requestId"), calls.last().second!!.getString("requestId"))
+            retry.cancelRenewal("agreement-fixture")
+            assertEquals("agreement-fixture", calls.last().second!!.getString("managementId"))
+            retry.rememberOrder("another-order")
+            assertNull(client().acceptedTerms("another-order"))
+        } finally {
+            first.rememberOrder(null)
+            AppConfiguration.select(original)
+        }
+    }
+
+    @Test fun signingActionRequiresOurAppFreshDeadlineAndExplicitReady() {
+        val start = SystemClock.elapsedRealtime()
+        val args = JSONObject().put("appId", BuildConfig.WECHAT_TEST_APP_ID).put("type", "wechat_app_sign")
+            .put("userName", "gh_fixture").put("path", "pages/sign?test=fixture").put("miniProgramType", 0)
+            .put("firstLaunchBefore", "2026-11-19T00:01:30Z")
+        val data = JSONObject().put("actionStatus", "ready").put("serverTime", "2026-11-19T00:00:00Z").put("paymentAction", args)
+        assertEquals("pages/sign?test=fixture", WechatOpenSdk.signingRequest(data, start).path)
+        assertTrue(runCatching { WechatOpenSdk.signingRequest(data, start - 90_000) }.isFailure)
+        assertTrue(runCatching { WechatOpenSdk.signingRequest(data.put("actionStatus", "processing"), start) }.isFailure)
+        data.put("actionStatus", "ready")
+        args.put("appId", "different-app")
+        assertTrue(runCatching { WechatOpenSdk.signingRequest(data, start) }.isFailure)
+    }
+
+    @Test fun paymentReceiptAndWechatReturnCannotGrantMembership() {
+        val state = JSONObject().put("signStatus", "signed").put("paymentStatus", "succeeded").put("fulfillmentStatus", "granted")
+        val delivered = wechatOrderMessage(state)
+        assertNotEquals(delivered, wechatOrderMessage(state.put("fulfillmentStatus", "not_granted")))
+        assertNotEquals(delivered, wechatOrderMessage(state.put("paymentStatus", "processing")))
+        assertNotEquals(delivered, wechatOrderMessage(state.put("fulfillmentStatus", "needs_support")))
+    }
+
+    @Test fun checkoutTraceIncludesReconciliationFieldsAndOmitsLaunchCredentials() {
+        val response = JSONObject().put("orderNo", "T-42").put("cancellationReason", "needs_support")
+            .put("supportReference", "APP-42").put("canPrepareSign", false)
+            .put("actionStatus", "ready").put("paymentAction", JSONObject().put("path", "private-launch-path"))
+            .put("message", "private message")
+        val summary = WechatCheckoutLog.summary("orders/T-42/action", response)
+        assertTrue(summary.contains("orderNo=T-42"))
+        assertTrue(summary.contains("cancellationReason=needs_support"))
+        assertTrue(summary.contains("canPrepareSign=false"))
+        assertFalse(summary.contains("private"))
+        assertEquals("-", WechatCheckoutLog.safe("two\nlines"))
+    }
+
+    @Test fun checkoutAmountsRequireWholeNonNegativeFen() {
+        val data = JSONObject()
+        assertNull(data.amountFen("amountFen"))
+        for (invalid in listOf(JSONObject.NULL, "invalid", -1, 69.5, "9223372036854775808")) {
+            assertNull(data.put("amountFen", invalid).amountFen("amountFen"))
+        }
+        assertEquals(0L, data.put("amountFen", 0).amountFen("amountFen"))
+        assertEquals(6900L, data.put("amountFen", "6900").amountFen("amountFen"))
+    }
+}

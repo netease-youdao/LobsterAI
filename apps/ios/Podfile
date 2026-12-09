@@ -1,0 +1,46 @@
+platform :ios, "15.0"
+
+build_mode = ENV.fetch("LOBSTER_BUILD", "public").strip.downcase
+unless %w[public internal].include?(build_mode)
+  raise Pod::Informative, "LOBSTER_BUILD must be public or internal"
+end
+
+internal_build = build_mode == "internal"
+internal_root = nil
+
+if internal_build
+  extension_root = ENV.fetch("LOBSTER_EXTENSION_ROOT", "").strip
+  if extension_root.empty?
+    raise Pod::Informative,
+          "Internal build requires LOBSTER_EXTENSION_ROOT to point to the private extension repository"
+  end
+
+  internal_root = File.expand_path(extension_root, __dir__)
+  internal_podfile = File.join(internal_root, "Podfile.native.rb")
+  unless File.file?(internal_podfile)
+    raise Pod::Informative, "Internal build requires the private login Podfile"
+  end
+  eval(File.read(internal_podfile), binding, internal_podfile)
+end
+source "https://cdn.cocoapods.org/"
+
+use_frameworks! :linkage => :static
+inhibit_all_warnings!
+install! "cocoapods", :deterministic_uuids => false, :disable_input_output_paths => true
+
+target "LobsterAI" do
+  pod "Down", "~> 0.11.0"
+  pod "Toaster", :git => "https://github.com/devxoul/Toaster.git", :branch => "master"
+
+  if internal_build
+    lobster_native_login_pods(internal_root)
+  end
+end
+
+post_install do |installer|
+  installer.pods_project.targets.each do |target|
+    target.build_configurations.each do |config|
+      config.build_settings["IPHONEOS_DEPLOYMENT_TARGET"] = "15.0"
+    end
+  end
+end

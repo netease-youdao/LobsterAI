@@ -1,0 +1,2556 @@
+"language.preference.system" = "System Default";
+"language.preference.simplified_chinese" = "Simplified Chinese";
+"language.selection.selected" = "Selected";
+
+"common.cancel" = "Cancel";
+"common.done" = "Done";
+"common.close" = "Close";
+"common.confirm" = "OK";
+"common.retry" = "Retry";
+"common.reload" = "Reload";
+"common.back" = "Back";
+
+"login.title" = "Phone Sign-In";
+"login.headline" = "Welcome to LobsterAI";
+"login.phone.placeholder" = "Phone number";
+"login.code.placeholder" = "Verification code";
+"login.code.send" = "Send code";
+"login.code.resend" = "Resend code";
+"login.consent.unchecked" = "○ I have read and agree to the Service Agreement and Personal Information Processing Rules";
+"login.consent.checked" = "● I have read and agree to the Service Agreement and Personal Information Processing Rules";
+"login.action" = "Sign In";
+"login.error.unavailable" = "Sign-in is unavailable. Please try again later.";
+"login.error.invalid_response" = "Unexpected sign-in response. Please try again.";
+"login.error.rejected" = "Account verification failed. Please try again.";
+"login.error.consent" = "Please agree to the Service Agreement and Personal Information Processing Rules first.";
+"login.error.code" = "Enter a valid verification code.";
+"login.error.phone" = "Enter a valid phone number.";
+"login.method.subtitle" = "The Work Agent Loved by Millions";
+"login.method.phone" = "Sign In with Phone";
+"login.capability.app.title" = "App Development";
+"login.capability.app.summary" = "Turn one request into a working app.";
+"login.capability.data.title" = "Data Analysis";
+"login.capability.data.summary" = "Turn raw data into a clear report.";
+"login.capability.schedule.title" = "Scheduled Tasks";
+"login.capability.schedule.summary" = "Get your daily updates right on time.";
+"login.capability.research.title" = "Research Reports";
+"login.capability.research.summary" = "Go from research to a finished report.";
+"login.capability.web.title" = "Web Tasks";
+"login.capability.web.summary" = "Hand off repetitive work in your browser.";
+"login.capability.documents.title" = "Document Processing";
+"login.capability.documents.summary" = "Bring order to stacks of documents.";
+"login.capability.memory.title" = "Long-Term Memory";
+"login.capability.memory.summary" = "Keep your preferences without repeating.";
+"login.phone.subtitle" = "A new account will be created after your first phone verification";
+"login.code.title" = "Enter 6-digit code";
+"login.code.sent_to" = "Code sent to %@";
+"login.code.resend_after" = "Resend in %lds";
+"login.help" = "Help";
+"login.help.contact" = "Contact support";
+"login.help.email" = "Support email: yddictservice@163.com";
+"login.help.copy" = "Copy email";
+"login.consent.accessibility" = "I agree to the Personal Information Processing Rules and Service Agreement";
+"login.agreement.prefix" = "I have read and agree to ";
+"login.agreement.separator" = " and ";
+
+"app.protocol_block.title" = "Remote Control Unavailable";
+"app.protocol_block.later" = "Later";
+"app.launch.headline" = "I'm LobsterAI";
+"app.launch.subtitle" = "All-in-One Work Assistant Agent";
+"app.launch_ad.badge" = "Ad";
+"app.launch_ad.skip" = "Skip";
+"app.launch_ad.skip_countdown" = "Skip %lds";
+"app.launch_ad.countdown" = "%lds";
+"app.launch_ad.accessibility_label" = "Sponsored launch banner";
+
+"profile.title" = "Profile";
+"profile.load_failed" = "Couldn't load your profile. Please reload.";
+"profile.language.title" = "Language";
+"profile.privacy.title" = "Privacy & Permissions";
+"profile.privacy.usage_analytics.title" = "Help improve LobsterAI";
+"profile.privacy.usage_analytics.description" = "Allow basic usage analytics to help improve the product. Chat content, file content, and API keys are not uploaded.";
+"profile.about.test_mode" = "Test Mode";
+"profile.about.title" = "About Us";
+"profile.avatar.default" = "Default\nAvatar";
+"profile.logout.action" = "Log Out";
+"profile.logout.progress" = "Logging Out...";
+"profile.logout.message" = "You'll need to log in again to sync tasks and devices.";
+"profile.document.unconfigured" = "This document is not available yet.";
+"profile.permission.photos" = "Photos";
+"profile.permission.camera" = "Camera";
+"profile.permission.microphone" = "Microphone";
+"profile.permission.settings" = "Open Settings";
+"profile.about.version_format" = "Version %@";
+"profile.document.user_agreement" = "Service Agreement";
+"profile.document.privacy_policy" = "Personal Information Processing Rules";
+"profile.document.personal_information" = "Personal Information Collection";
+"profile.document.third_party_sharing" = "Third-Party Data Sharing";
+
+"home.headline" = "What can I do for you?";
+"home.input.placeholder" = "Assign a task or ask anything";
+"home.generation_notice" = "AI-generated content, for reference only";
+"home.header.sign_in" = "Sign In";
+"home.header.credits_accessibility" = "Credits balance %@. Tap to view or top up";
+"home.header.credits_empty_accessibility" = "View credits and usage";
+"home.composer.switch_agent" = "Switch or configure Agent";
+"home.composer.cloud_expert" = "Cloud Expert";
+"home.capability.data_analysis" = "Data Analysis";
+"home.capability.data_analysis.subtitle" = "Data tables & visual charts";
+"home.capability.deep_research" = "Deep Research";
+"home.capability.deep_research.subtitle" = "Multi-source research & briefs";
+"home.capability.create_website" = "Create Website";
+"home.capability.create_website.subtitle" = "Web pages & handy tools";
+"home.capability.image_creation" = "Image Creation";
+"home.capability.image_creation.subtitle" = "Covers, posters & slide visuals";
+"home.capability.daily_work" = "Everyday Work";
+"home.capability.daily_work.subtitle" = "Files, plans & action items";
+"home.capability.explore_more" = "Explore More";
+"home.cases.library_title" = "Use Cases";
+"home.cases.tap_to_fill" = "Tap to insert";
+"home.cases.section_title" = "Featured Cases";
+"home.cases.scope.desktop" = "For Computer";
+"home.cases.scope.cloud" = "For Cloud";
+"home.cases.shuffle" = "Shuffle";
+"home.case.tag.chart_report" = "Chart Report";
+"home.case.tag.insight" = "Model";
+"home.case.tag.summary" = "Trends";
+"home.case.tag.comparison" = "Matrix";
+"home.case.tag.research_report" = "Buying Guide";
+"home.case.tag.briefing" = "Briefing";
+"home.case.tag.web_page" = "Web Tool";
+"home.case.tag.landing_page" = "Landing Page";
+"home.case.tag.prototype" = "Resume Page";
+"home.case.tag.poster" = "Poster";
+"home.case.tag.visuals" = "Cover";
+"home.case.tag.storyboard" = "Slide Visual";
+"home.case.tag.local_files" = "Local Files";
+"home.case.tag.work_plan" = "Work Plan";
+"home.case.tag.action_items" = "Action Items";
+"home.case.data.1.title" = "Quarterly Earnings Comparison";
+"home.case.data.1.summary" = "Compare 4 quarters of revenue, profit, and margins with charts";
+"home.case.data.1.prompt" = "Gather the last 4 quarters of public revenue, net income, and gross margin data for Apple, Microsoft, and NVIDIA, build a comparison table, plot trend charts, and summarize 3 key shifts.";
+"home.case.data.2.title" = "Mortgage & Prepayment Model";
+"home.case.data.2.summary" = "Compare amortization schedules and early-payoff interest savings";
+"home.case.data.2.prompt" = "Model a $400,000 30-year mortgage at a 6.2% rate, compare standard payments against a $50,000 extra principal payment in year 3 (shorter term vs. lower payment), and output a breakdown table with charts.";
+"home.case.data.3.title" = "Global EV Market Share Analysis";
+"home.case.data.3.summary" = "Aggregate 3-year EV delivery trends and leading-brand shares";
+"home.case.data.3.prompt" = "Collect public global EV sales and leading-brand market share data over the past 3 years, organize it into a clean table, plot trend and share charts, and summarize competitive shifts.";
+"home.case.research.1.title" = "Knowledge Base Tool Comparison";
+"home.case.research.1.summary" = "Compare collaboration, offline access, AI features, and pricing";
+"home.case.research.1.prompt" = "Compare Notion, Confluence, and Obsidian across team collaboration, offline support, AI capabilities, and pricing in a clear matrix, with recommendations for solo users and small teams.";
+"home.case.research.2.title" = "Ultrabook Buying Guide";
+"home.case.research.2.summary" = "Compare battery life, display, weight, and performance by workflow";
+"home.case.research.2.prompt" = "Research leading ultrabooks in the $1,000–$1,500 range, compare battery life, display, performance, and portability in a table, and recommend the best fit for office work, coding, and travel.";
+"home.case.research.3.title" = "AI Agent Industry Briefing";
+"home.case.research.3.summary" = "Track major releases and shifts from the past 3 months with sources";
+"home.case.research.3.prompt" = "Research major AI Agent and foundation model releases over the past 3 months, distill 5 key trends with cited sources, and deliver a concise one-page briefing.";
+"home.case.web.1.title" = "Pomodoro & Daily Task Web App";
+"home.case.web.1.summary" = "Single-file HTML timer with task list, focus stats, and local save";
+"home.case.web.1.prompt" = "Build a standalone single-file HTML Pomodoro timer and daily to-do app with a 25-minute countdown, add/check/delete tasks, daily focus counter, and automatic localStorage saving.";
+"home.case.web.2.title" = "Product & Pricing Landing Page";
+"home.case.web.2.summary" = "Hero highlights, monthly/annual pricing toggle, and FAQ accordion";
+"home.case.web.2.prompt" = "Build a minimal responsive product landing page in a single HTML file with key highlights, a three-tier pricing table with a monthly/annual toggle, and an interactive FAQ accordion.";
+"home.case.web.3.title" = "Responsive Portfolio & Resume Page";
+"home.case.web.3.summary" = "Bio, timeline, project cards, dark mode, and print-ready PDF CSS";
+"home.case.web.3.prompt" = "Create a clean single-file responsive portfolio and online resume HTML page with a bio header, experience timeline, project cards, light/dark toggle, and print-to-PDF styling.";
+"home.case.image.1.title" = "Product Promo Vertical Poster";
+"home.case.image.1.summary" = "3:4 studio-lit product visual with clean top space for headlines";
+"home.case.image.1.prompt" = "Generate a 3:4 vertical product promo image of matte-white wireless headphones on a warm oak desk, soft natural side lighting, editorial photography style, with clean top space for copy and no text.";
+"home.case.image.2.title" = "Editorial Article Cover Image";
+"home.case.image.2.summary" = "Clean 16:9 minimal illustration with generous whitespace, no text";
+"home.case.image.2.prompt" = "Generate a 16:9 landscape editorial cover illustration themed around AI boosting everyday productivity in a minimal modern style, off-white backdrop with restrained deep blue accents, ample whitespace, and no text.";
+"home.case.image.3.title" = "Presentation Slide Illustration";
+"home.case.image.3.summary" = "16:9 flat-vector visual ready to drop into business decks";
+"home.case.image.3.prompt" = "Generate a 16:9 modern flat-vector illustration for a business slide showing data organization, analysis, and team collaboration in clean geometric forms, muted slate and deep blue palette, slide-ready with no text.";
+"home.case.daily.1.title" = "Organize This Week's Documents";
+"home.case.daily.1.summary" = "Scan recent local files by folder, modified time, and file size";
+"home.case.daily.1.prompt" = "Find documents created on my computer this week, organize them by filename, folder, and modified time, and flag unusually large files.";
+"home.case.daily.2.title" = "Weekly Priority Work Plan";
+"home.case.daily.2.summary" = "Monday–Friday milestones with deliverables and tracking status";
+"home.case.daily.2.prompt" = "Create a focused Monday-through-Friday work plan listing daily priorities, expected deliverables, and a clear status tracker.";
+"home.case.daily.3.title" = "Meeting Notes to Action List";
+"home.case.daily.3.summary" = "Extract owners, deadlines, priorities, and key risks in one pass";
+"home.case.daily.3.prompt" = "Turn the meeting notes below into an actionable to-do list with owners, deadlines, priorities, and key risks highlighted.";
+"home.recommendation.daily_work" = "Everyday Work";
+"home.recommendation.content" = "Content Creation";
+"home.recommendation.research" = "Research & Analysis";
+"home.recommendation.creative" = "Design & Creativity";
+"home.quick_action.connect_computer" = "Connect a Computer";
+"home.menu.new_task" = "New Task";
+"home.menu.search_task" = "Search Tasks";
+"home.menu.skills" = "Expert Kits · Skills";
+"home.menu.devices" = "Devices";
+"home.plan.free" = "Free";
+"home.example.daily.1" = "Find documents created on my computer this week and list their names, folders, and modification times.";
+"home.example.daily.2" = "Create a work plan for this week with priorities and completion status for Monday through Friday.";
+"home.example.daily.3" = "Turn the meeting notes below into a to-do list with owners, deadlines, and priorities.";
+"home.example.content.1" = "Write a roughly 200-word product introduction for an AI productivity tool, highlighting three core benefits.";
+"home.example.content.2" = "Write a relaxed social post for a weekend outing, including a title, body, and five hashtags.";
+"home.example.content.3" = "Write an event invitation email with the theme, time, location, agenda, and registration details.";
+"home.example.research.1" = "Research three popular project-management tools and compare their core features, use cases, strengths, and weaknesses in a table.";
+"home.example.research.2" = "Research three popular note-taking apps and compare their platforms, sync methods, key features, and ideal users.";
+"home.example.research.3" = "Analyze the feedback below, identify common issues, and recommend three priority improvements.";
+"home.example.creative.1" = "Create a poster concept for a neighborhood coffee shop, including a headline, tagline, colors, and visual direction.";
+"home.example.creative.2" = "Recommend a clean visual direction for a portfolio website, including typography, colors, and layout.";
+"home.example.creative.3" = "Design a home-page structure for a productivity app with header information, shortcuts, a task list, and a bottom input area.";
+
+"%@ · %@" = "%@ · %@";
+"%lld秒" = "%llds";
+"%lld分%lld秒" = "%lldm %llds";
+"%lld时%lld分%lld秒" = "%lldh %lldm %llds";
+"Agent 列表 · %lld" = "Agents · %lld";
+"LobsterAI" = "LobsterAI";
+"·" = "·";
+"浙ICP备2023037206号-67A" = "浙ICP备2023037206号-67A";
+"仅显示当前账号可同步的会话；旧版未关联账号的历史仍保留在电脑端。" = "Only conversations synced to this account are shown. Older unlinked history remains on your computer.";
+"会话创建中，稍后即可继续发送" = "Creating the conversation. You can continue sending shortly.";
+"保留草稿并放弃恢复" = "Keep Draft and Stop Recovery";
+"停止当前任务" = "Stop Current Task";
+"允许" = "Allow";
+"关闭" = "Close";
+"关闭图片预览" = "Close Image Preview";
+"关闭推荐示例" = "Close Suggestions";
+"内容由 AI 生成，仅供参考" = "AI-generated content, for reference only";
+"分享" = "Share";
+"切换到语音输入" = "Switch to Voice Input";
+"切换到键盘输入" = "Switch to Keyboard Input";
+"删除%@" = "Delete %@";
+"会话操作" = "Conversation actions";
+"重命名" = "Rename";
+"删除" = "Delete";
+"任务名称" = "Task name";
+"请输入任务名称" = "Enter a task name";
+"确定" = "Confirm";
+"取消" = "Cancel";
+"删除任务？" = "Delete task?";
+"停止并删除任务？" = "Stop and delete task?";
+"停止并删除" = "Stop and delete";
+"提交中…" = "Submitting…";
+"将同步删除手机和电脑上的任务记录，电脑中的文件会保留。" = "This removes the task from your phone and computer. Files on the computer are kept.";
+"当前电脑或服务暂不支持从手机删除任务。" = "This computer or service does not support deleting tasks from your phone yet.";
+"服务返回的删除任务不匹配，请刷新后重试。" = "The service returned a mismatched deletion. Refresh and try again.";
+"远程重命名尚未由服务端和电脑端开放。" = "Remote rename is not available from the service and desktop yet.";
+"刷新电脑列表" = "Refresh Computers";
+"刷新远程会话" = "Refresh Conversations";
+"加载失败，点击重试" = "Couldn't load. Tap to retry.";
+"加载完整内容" = "Load Full Content";
+"加载更多待确认" = "Load More Approvals";
+"加载更多文件" = "Load More Files";
+"加载更早内容" = "Load Earlier Content";
+"发送" = "Send";
+"填入输入框：%@" = "Insert into input: %@";
+"复制回复" = "Copy Response";
+"复制消息" = "Copy Message";
+"重新编辑消息" = "Edit and Resend";
+"请先处理当前草稿" = "Finish your current draft first";
+"完成" = "Done";
+"对话模型" = "Conversation Model";
+"已复制" = "Copied";
+"已登记 %lld/%lld 台 · 远控在线名额已用 %@/%lld（可能含重连保留）" = "%lld of %lld registered · %@ of %lld remote slots used (may include reconnect reservations)";
+"当前 Agent 没有可用的默认模型，请选择一个模型。" = "This agent has no available default model. Choose a model.";
+"当前显示离线缓存，连接恢复后会自动更新。" = "Showing offline data. It will update when the connection returns.";
+"思考中" = "Thinking";
+"思考强度" = "Reasoning Effort";
+"思考模式" = "Reasoning Mode";
+"我的电脑" = "My Computers";
+"打开个人中心" = "Open Profile";
+"打开菜单" = "Open Menu";
+"拍照" = "Take Photo";
+"拒绝" = "Deny";
+"按住说话" = "Hold to Talk";
+"搜索 Agent" = "Search Agents";
+"搜索结果 · %lld" = "Results · %lld";
+"新任务发送到 · %@" = "New task on · %@";
+"暂无可同步会话" = "No conversations to sync";
+"暂未开放" = "Coming Soon";
+"最近" = "Recent";
+"查看" = "View";
+"查看全部" = "View All";
+"查看图片" = "View Image";
+"查看最新版" = "View Latest";
+"正在停止当前任务" = "Stopping Current Task";
+"正在准备输入" = "Preparing input…";
+"正在加载" = "Loading";
+"正在加载…" = "Loading…";
+"正在加载更多…" = "Loading More…";
+"正在处理" = "Processing";
+"设备加载中" = "Loading Devices";
+"正在生成" = "Generating";
+"正文加载中" = "Loading Content";
+"没有匹配的 Agent" = "No Matching Agents";
+"添加" = "Add";
+"添加技能或套件" = "Add a Skill or Kit";
+"添加附件" = "Add Attachment";
+"电脑查看" = "View on Computer";
+"登录" = "Log In";
+"知道了" = "OK";
+"继续" = "Continue";
+"语音输入不可用" = "Voice Input Unavailable";
+"请先在上方选择一台电脑" = "Choose a computer above first";
+"生成文件" = "Generated Files";
+"远程会话" = "Remote Conversations";
+"连接电脑" = "Connect a Computer";
+"选择 Agent" = "Choose Agent";
+"选择会话模型，当前为%@" = "Choose conversation model. Current: %@";
+"选择模型" = "Choose Model";
+"重新加载" = "Reload";
+"重试" = "Retry";
+"长按录音，上滑选择取消或编辑，松开发送" = "Hold to record, swipe up to cancel or edit, and release to send";
+"需要确认" = "Approval Required";
+"图片" = "Image";
+"无法读取所选附件，请重新选择。" = "The selected attachment couldn't be read. Choose it again.";
+"无法添加附件" = "Couldn't Add Attachment";
+"主 Agent" = "Primary Agent";
+"Agent 信息待刷新" = "Agent Information Pending";
+"Agent 默认 · %@" = "Agent Default · %@";
+"模型信息暂不可用" = "Model Information Unavailable";
+"请稍后重试。" = "Try again later.";
+"Agent 目录正在同步，请稍后重试。" = "The agent catalog is syncing. Try again shortly.";
+"尚未连接电脑" = "No Computer Connected";
+"请先连接并选择一台电脑。" = "Connect and choose a computer first.";
+"模型目录仍在同步，请稍后重试。" = "The model catalog is still syncing. Try again shortly.";
+"请先连接并选择一台可远程控制的电脑。" = "Connect and choose a computer with remote control enabled.";
+"附件过多" = "Too Many Attachments";
+"当前电脑最多允许选择 %lld 个附件。" = "This computer allows up to %lld attachments.";
+"无法读取附件" = "Couldn't Read Attachment";
+"附件已变化" = "Attachments Changed";
+"请确认当前附件后重新发送。" = "Review the current attachments and send again.";
+"任务未提交" = "Task Not Submitted";
+"请刷新电脑和 Agent 状态后重试。" = "Refresh the computer and agent status, then try again.";
+"Agent 已停用" = "Agent Disabled";
+"默认工作区不可用" = "Default Workspace Unavailable";
+"当前不可用" = "Currently Unavailable";
+"极低" = "Minimal";
+"低" = "Low";
+"中" = "Medium";
+"高" = "High";
+"超高" = "Extra High";
+"最大" = "Maximum";
+"松开 取消" = "Release to Cancel";
+"松开 去编辑" = "Release to Edit";
+"松开 发送" = "Release to Send";
+"正在识别…" = "Transcribing…";
+"voice.input.start" = "Voice input";
+"voice.input.cancel" = "Cancel recording";
+"voice.input.finish" = "Finish recording";
+"voice.input.listening" = "Listening";
+"未命名会话" = "Untitled Conversation";
+"正在同步任务…" = "Syncing Tasks…";
+"任务同步失败" = "Task sync failed";
+"暂无可同步任务" = "No Tasks to Sync";
+"登录中..." = "Logging In...";
+"登录未完成，请重试" = "Login wasn't completed. Try again.";
+"登录后同步任务" = "Log in to sync tasks";
+"已登录" = "Logged In";
+"未获得麦克风权限，请在系统设置中允许 LobsterAI 使用麦克风。" = "Microphone access is off. Allow LobsterAI to use the microphone in Settings.";
+"语音识别服务暂不可用，请检查网络后重试。" = "Speech recognition is unavailable. Check your connection and try again.";
+"当前无法获取麦克风输入，请检查音频设备后重试。" = "Microphone input is unavailable. Check your audio device and try again.";
+"录音启动失败，请稍后重试。" = "Recording couldn't start. Try again later.";
+"没有识别到有效语音，请重新说一遍。" = "No speech was recognized. Try speaking again.";
+"请先登录，再使用语音输入。" = "Sign in to use voice input.";
+"当前账号暂时无法使用语音输入。" = "Voice input is unavailable for this account.";
+"今日语音识别额度已用完，请明天再试。" = "Today's speech recognition allowance has been used. Try again tomorrow.";
+"录音格式异常，请重新录制。" = "The recording format was invalid. Record again.";
+"录音已被系统中断，请重新录制。" = "Recording was interrupted. Record again.";
+"开源版本暂不提供账号登录能力。" = "Account login isn't included in the open-source build yet.";
+"登录未完成，请稍后重试。" = "Login wasn't completed. Try again later.";
+"退出登录失败，请检查网络后重试。" = "Couldn't log out. Check your connection and try again.";
+"远程服务地址配置无效。" = "The remote service address is invalid.";
+"请求参数处理失败。" = "The request couldn't be prepared.";
+"网络不可用，请检查网络连接。" = "Network unavailable. Please check your connection.";
+"请求超时，请稍后重试。" = "The request timed out. Try again later.";
+"网络请求失败，请稍后重试。" = "The network request failed. Try again later.";
+"服务返回异常，请稍后重试。" = "The service returned an error. Try again later.";
+"服务返回内容过大。" = "The service response is too large.";
+"服务暂时不可用。" = "The service is temporarily unavailable.";
+"登录状态已过期，请重新登录。" = "Your login has expired. Log in again.";
+"当前账号无权执行此操作。" = "This account isn't allowed to perform this action.";
+"远程服务接口暂不可用。" = "The remote service endpoint is unavailable.";
+"请求过于频繁，请稍后重试。" = "Too many requests. Try again later.";
+"当前空间 App 连接数已达上限，请断开其他设备后重试。" = "This space has reached its App connection limit. Disconnect another device and try again.";
+"设备连接正在断开或等待恢复，请稍后重试。" = "The device connection is closing or waiting to recover. Try again later.";
+"远程服务暂时不可用，请稍后重试。" = "The remote service is temporarily unavailable. Try again later.";
+"安全凭证初始化失败，请稍后重试。" = "Security credentials couldn't be initialized. Try again later.";
+"服务尚未就绪，请稍后重试。" = "The service isn't ready yet. Try again shortly.";
+"电脑列表分页异常，请稍后重试。" = "The computer list couldn't be loaded correctly. Try again later.";
+"远程缓存暂不可用。" = "The remote cache is unavailable.";
+"远程缓存版本暂不兼容。" = "The remote cache version isn't compatible.";
+"命令标识与已保存请求不一致。" = "The command ID doesn't match the saved request.";
+"删除请求标识与已保存内容不一致。" = "The deletion request ID doesn't match the saved request.";
+"连接操作标识与已保存内容不一致。" = "The connection operation ID doesn't match the saved request.";
+"远控环境版本未就绪，请更新服务端和桌面端后重试。" = "The remote-control environment isn't ready. Update the server and desktop app, then try again.";
+"远程实时服务协议异常。" = "The remote realtime protocol returned an error.";
+"远程实时消息过大。" = "The remote realtime message is too large.";
+"远程实时连接暂不可用。" = "The remote realtime connection is unavailable.";
+"命令内容无效，请刷新后重试。" = "The command is invalid. Refresh and try again.";
+"输入内容过长，请精简后重试。" = "The input is too long. Shorten it and try again.";
+"会话标识无效，请刷新后重试。" = "The conversation ID is invalid. Refresh and try again.";
+"当前环境尚未开启附件上传。" = "Attachment uploads aren't enabled in this environment.";
+"所选附件类型暂不支持。" = "The selected attachment type isn't supported.";
+"附件数量、大小或上传额度超过当前限制。" = "The attachments exceed the current count, size, or upload limit.";
+"附件上传状态异常，请重新选择后重试。" = "The attachment upload status is invalid. Select the attachment again and retry.";
+"该产物当前不可下载。" = "This output can't be downloaded right now.";
+"该历史附件当前不可下载。" = "This previous attachment can't be downloaded right now.";
+"会话内容已更新，请重新打开。" = "The conversation has changed. Open it again.";
+"未命名电脑" = "Unnamed Computer";
+"已连接" = "Connected";
+"已连接 · 正在同步" = "Connected · Syncing";
+"已连接 · 同步有延迟" = "Connected · Sync Delayed";
+"已连接 · 同步异常" = "Connected · Sync Error";
+"未连接" = "Not Connected";
+"等待电脑确认" = "Waiting for Computer Approval";
+"电脑离线" = "Computer Offline";
+"远控已关闭" = "Remote Control Off";
+"状态未知" = "Status Unknown";
+"所选模型当前不可用，请重新选择模型或在电脑端检查 Agent 配置。" = "The selected model is unavailable. Choose another model or check the agent configuration on your computer.";
+"当前模型或输入格式不受支持，请更换模型或移除附件后重试。" = "The current model or input format isn't supported. Change the model or remove attachments and try again.";
+"附件尚未准备完成，请确认电脑在线后重试。" = "The attachments aren't ready. Make sure the computer is online and try again.";
+"电脑上的工作区当前不可用，请回电脑检查后重试。" = "The workspace on your computer is unavailable. Check it on the computer and try again.";
+"会话内容已更新，请刷新后重新发送。" = "The conversation has changed. Refresh and send again.";
+"电脑端准备输入失败，请检查电脑状态后重试。" = "The computer couldn't prepare this input. Check the computer and try again.";
+"当前 Agent 不可用，请在电脑端检查访问权限和启用状态后重试。" = "This Agent is unavailable. Check its access permissions and enabled status on the computer, then try again.";
+"输入准备失败，请重试。" = "The input couldn't be prepared. Try again.";
+"文件信息校验失败，请刷新后重试。" = "File information couldn't be verified. Refresh and try again.";
+"设备可用空间不足，无法下载该文件。" = "There isn't enough storage to download this file.";
+"文件完整性校验失败，请重新下载。" = "The file integrity check failed. Download it again.";
+"文件暂时无法保存，请稍后重试。" = "The file can't be saved right now. Try again later.";
+"电脑列表加载失败，请稍后重试。" = "The computer list couldn't be loaded. Try again later.";
+"连接申请失败，请稍后重试。" = "The connection request failed. Try again later.";
+"撤销手机授权失败，请稍后重试。" = "Mobile access couldn't be revoked. Try again later.";
+"移除设备失败，请稍后重试。" = "The device couldn't be removed. Try again later.";
+"电脑拒绝了连接申请。" = "The computer denied the connection request.";
+"连接申请已过期，请重新申请。" = "The connection request expired. Request access again.";
+"连接申请返回了未知状态，请刷新后重试。" = "The connection request returned an unknown status. Refresh and try again.";
+"连接状态查询失败。" = "The connection status couldn't be checked.";
+"电脑离线 · 已授权" = "Computer Offline · Authorized";
+"模型目录正在同步，请稍后重试。" = "The model catalog is syncing. Try again shortly.";
+"请刷新电脑、Agent 和模型状态后重试。" = "Refresh the computer, agent, and model status, then try again.";
+"Agent 未知" = "Unknown Agent";
+"提交中" = "Submitting";
+"会话暂不可用" = "Conversation Unavailable";
+"暂无可显示内容" = "No Content to Display";
+"回复内容超过同步限制，请在电脑查看" = "This response exceeds the sync limit. View it on your computer.";
+"耗时 %lld 秒" = "Took %lld sec";
+"耗时 %lld 分钟" = "Took %lld min";
+"耗时 %lld 分 %lld 秒" = "Took %lld min %lld sec";
+"文件" = "File";
+"版本 %@ · %@ · 新版本 %@ 正在同步" = "Version %@ · %@ · New version %@ syncing";
+"版本 %@ · %@" = "Version %@ · %@";
+"文件同步受限" = "File Sync Restricted";
+"文件同步失败" = "File Sync Failed";
+"等待电脑同步" = "Waiting for Computer Sync";
+"%@ · 文件已不可用" = "%@ · File Unavailable";
+"%@ · 请在电脑查看" = "%@ · View on Computer";
+"%@ · 文件状态异常，请刷新重试" = "%@ · File status is invalid. Refresh and try again.";
+"电脑离线，草稿会保留" = "Computer offline. Your draft will be kept.";
+"电脑准备输入超时，草稿已保留，请稍后重试。" = "The computer took too long to prepare the input. Your draft was kept; try again later.";
+"正在停止当前任务，草稿会保留" = "Stopping the current task. Your draft will be kept.";
+"当前任务执行中，可先输入下一步" = "The current task is running. You can enter the next step.";
+"当前会话暂不可控制" = "This conversation can't be controlled right now.";
+"请刷新电脑和模型状态后重试。" = "Refresh the computer and model status, then try again.";
+"正在提交" = "Submitting";
+"等待电脑接收" = "Waiting for Computer";
+"电脑已接收" = "Received by Computer";
+"命令已应用，等待任务状态更新" = "Command applied. Waiting for task status.";
+"结果待核对" = "Verifying Result";
+"未能执行，草稿已保留" = "Couldn't execute. Draft kept.";
+"%@，草稿已保留" = "%@. Draft kept.";
+"命令已过期，草稿已保留" = "Command expired. Draft kept.";
+"正在创建会话…" = "Creating Conversation…";
+"空闲" = "Idle";
+"正在启动" = "Starting";
+"执行中" = "Running";
+"等待确认" = "Waiting for Approval";
+"待确认" = "Needs Confirmation";
+"待回答" = "Needs Your Answer";
+"请在电脑操作" = "Action Required on Computer";
+"正在停止" = "Stopping";
+"正在核对" = "Verifying";
+"已完成" = "Completed";
+"执行失败" = "Failed";
+"已停止" = "Stopped";
+"已中断" = "Interrupted";
+"未知状态" = "Unknown Status";
+"已同步" = "Synced";
+"同步中" = "Syncing";
+"同步异常" = "Sync Error";
+"同步状态未知" = "Sync Status Unknown";
+"已取消" = "Cancelled";
+"状态更新中" = "Updating Status";
+"时间未知" = "Time Unknown";
+"思考过程" = "Reasoning";
+"执行出错" = "Execution Error";
+"已申请停止当前任务" = "Stop request submitted";
+"正在提交允许操作" = "Submitting approval";
+"正在提交拒绝操作" = "Submitting denial";
+"Agent 信息暂不可用" = "Agent Information Unavailable";
+"Agent 目录仍在同步，请稍后再试。" = "The agent catalog is still syncing. Try again shortly.";
+"Agent 选择能力暂不可用，请刷新后重试。" = "Agent selection is unavailable. Refresh and try again.";
+"、" = ", ";
+"上传附件 %lld%%" = "Uploading Attachments %lld%%";
+"产物清单校验失败，请刷新后重试。" = "The output list couldn't be verified. Refresh and try again.";
+"任务仍在运行，请稍后再试。" = "The task is still running. Try again later.";
+"会话内容已更新，正在同步最新状态，请稍后重试。" = "The conversation changed. Syncing the latest state—try again shortly.";
+"会话状态已变化，请确认最新内容后再次提交。" = "The conversation status changed. Review the latest content and submit again.";
+"单个附件大小超过当前电脑允许的上限。" = "An attachment exceeds the size limit for this computer.";
+"原电脑或访问授权当前不可用，已保留草稿。" = "The original computer or its access is unavailable. Your draft was kept.";
+"命令一致性校验失败，请重新发起操作。" = "The command consistency check failed. Start the action again.";
+"图片总大小超过当前电脑允许的上限。" = "The total image size exceeds this computer's limit.";
+"审批已失效" = "Approval Expired";
+"已允许" = "Allowed";
+"已拒绝" = "Denied";
+"已添加 %lld 个附件" = "%lld Attachments Added";
+"当前 Agent" = "Current Agent";
+"当前 Agent 没有可用的默认模型，请先选择一个模型。" = "The current agent has no available default model. Choose a model first.";
+"当前服务端环境尚未开启模型选择能力。" = "Model selection isn't enabled in this server environment.";
+"当前模型不支持图片输入。" = "The current model doesn't support image input.";
+"当前模型不支持图片输入，请更换模型或移除图片。" = "The current model doesn't support images. Change the model or remove the images.";
+"当前环境尚未开启附件上传，请保留附件稍后重试。" = "Attachment uploads aren't enabled here. Keep the attachments and try again later.";
+"当前环境暂不支持手机审批" = "Mobile Approval Unsupported";
+"当前电脑不支持此处选择模型。" = "This computer doesn't support model selection here.";
+"当前电脑仅支持旧版文本输入，无法发送附件。" = "This computer only supports legacy text input and can't receive attachments.";
+"当前电脑尚未完成新版输入能力注册，请重启桌面客户端后重试。" = "This computer hasn't registered the new input capability. Restart the desktop app and try again.";
+"思考中…" = "Thinking…";
+"恢复未发送的消息" = "Recover Unsent Message";
+"恢复未完成的新任务" = "Recover Unfinished New Task";
+"所选 Agent 信息已失效，请刷新目录后重试。" = "The selected agent information expired. Refresh the catalog and try again.";
+"所选 Agent 当前不可用于新任务。" = "The selected agent isn't available for new tasks.";
+"所选图片格式不受当前电脑支持。" = "The selected image format isn't supported by this computer.";
+"执行中…" = "Running…";
+"执行过程" = "Execution";
+"新任务未能执行，草稿已保留。" = "The new task couldn't run. Your draft was kept.";
+"新任务未能执行，请检查电脑状态后重试。" = "The new task couldn't run. Check the computer status and try again.";
+"无法保存输入恢复状态，请稍后重试。" = "The input recovery state couldn't be saved. Try again later.";
+"无法保存附件恢复副本，请重新选择附件。" = "The attachment recovery copy couldn't be saved. Select the attachment again.";
+"服务端当前使用 projection 1，暂不支持模型选择。" = "The server is using projection 1, which doesn't support model selection.";
+"服务端未返回会话信息，请稍后重试。" = "The server didn't return conversation information. Try again later.";
+"服务端确认的执行 Agent 与所选不一致，请核对任务状态。" = "The server-confirmed agent differs from the selected agent. Check the task status.";
+"模型选择暂不可用，请确认电脑在线、Agent 和模型目录已同步。" = "Model selection is unavailable. Make sure the computer is online and the agent and model catalogs are synced.";
+"模型选择能力尚未生效，请刷新后重试。" = "Model selection isn't active yet. Refresh and try again.";
+"正在使用 %@" = "Using %@";
+"正在同步模型能力…" = "Syncing Model Capabilities…";
+"正在启动子 Agent" = "Starting a subagent";
+"问题状态正在同步，可在电脑上回答" = "Question status is syncing. You can answer on your computer.";
+"正在核对处理结果" = "Verifying Result";
+"正在核对输入准备" = "Verifying Input Preparation";
+"正在等待子 Agent 完成" = "Waiting for subagents";
+"由手机确认" = "Confirmed on Mobile";
+"由电脑确认" = "Confirmed on Computer";
+"由系统确认" = "Confirmed by System";
+"电脑当前尚未准备好。" = "The computer isn't ready yet.";
+"电脑离线，草稿已保留。" = "The computer is offline. Your draft was kept.";
+"继续这个会话" = "Continue this conversation";
+"该会话已删除或当前账号无权访问。" = "This conversation was deleted or this account can't access it.";
+"该审批已处理或内容已变化。" = "This approval was handled or its content changed.";
+"请在电脑处理" = "Handle on Computer";
+"问题已过期" = "Question Expired";
+"请选择模型后再发送。" = "Choose a model before sending.";
+"输入尚未创建；确认后将复用原 preparationId。" = "The input hasn't been created. After confirmation, the original preparation ID will be reused.";
+"输入已绑定原命令，正在核对命令状态。" = "The input is linked to the original command. Verifying command status.";
+"这台电脑的访问授权已失效。" = "Access to this computer has expired.";
+"远程会话加载失败，请稍后重试。" = "The remote conversation couldn't be loaded. Try again later.";
+"远程控制授权已失效。" = "Remote-control access has expired.";
+"远程操作失败，请稍后重试。" = "The remote operation failed. Try again later.";
+"附件上传暂不可用。" = "Attachment uploads are unavailable.";
+"附件总大小超过当前电脑允许的上限。" = "The total attachment size exceeds this computer's limit.";
+"附件数量超过当前电脑允许的上限。" = "The attachment count exceeds this computer's limit.";
+"%lld 个附件" = "%lld Attachments";
+"Markdown 内容" = "Markdown Content";
+"仍要移除" = "Remove Anyway";
+"从账号移除" = "Remove from Account";
+"使用主 Agent" = "Using Primary Agent";
+"全部" = "All";
+"原 Agent、模型或输入版本已变化，请保留草稿并重新选择。" = "The original agent, model, or input version changed. Keep the draft and choose again.";
+"原会话版本信息不完整，请重新发送。" = "The original conversation version is incomplete. Send again.";
+"去编辑" = "Edit";
+"发现原 commandId，将只核对或重试同一条命令。" = "The original command ID was found. Only that command will be checked or retried.";
+"取消发送" = "Cancel Send";
+"可读图" = "Vision";
+"命令结果尚未确认，将使用原 commandId 继续核对。" = "The command result isn't confirmed. The original command ID will be checked again.";
+"图片数量已达上限" = "Image Limit Reached";
+"套餐模型" = "Plan Models";
+"完整内容请在电脑查看" = "View the full content on your computer";
+"完整回复暂不可用，请在电脑查看" = "The full response is unavailable. View it on your computer.";
+"工具参数" = "Tool Input";
+"当前不可连接" = "Can't Connect";
+"当前有其他页面正在显示，请稍后重试。" = "Another screen is currently open. Try again shortly.";
+"当前电脑尚未提供新任务附件能力。" = "This computer doesn't support attachments for new tasks yet.";
+"当前电脑暂不支持在会话中发送附件。" = "This computer doesn't support sending attachments in a conversation.";
+"当前电脑未开放 Agent 选择，新任务将使用主 Agent。" = "This computer doesn't allow agent selection. The new task will use the primary agent.";
+"当前设备不支持相机。" = "This device doesn't support the camera.";
+"待办已关闭，后续确认先前已允许" = "The approval was closed; a later update confirmed it had been allowed";
+"待办已关闭，后续确认先前已拒绝" = "The approval was closed; a later update confirmed it had been denied";
+"思考%@" = "Reasoning: %@";
+"所选照片无法读取，请重新选择。" = "The selected photo couldn't be read. Choose it again.";
+"执行结果" = "Result";
+"拍摄" = "Camera";
+"撤销" = "Revoke";
+"撤销后，这台手机将无法继续读取或控制“%@”。" = "After revoking access, this phone can no longer read or control “%@”.";
+"撤销手机授权" = "Revoke Mobile Access";
+"撤销手机授权？" = "Revoke Mobile Access?";
+"支持工具" = "Tools";
+"新任务" = "New Task";
+"新建远程任务" = "Create a Remote Task";
+"无法使用照片" = "Couldn't Use Photo";
+"无法保存命令恢复状态，请稍后重试。" = "The command recovery state couldn't be saved. Try again later.";
+"无法打开相机" = "Couldn't Open Camera";
+"未获得相机权限，请在系统设置中允许 LobsterAI 使用相机。" = "Camera access is off. Allow LobsterAI to use the camera in Settings.";
+"无法打开选择器" = "Couldn't Open Picker";
+"无法读取照片" = "Couldn't Read Photo";
+"暂不支持的内容类型" = "Unsupported Content Type";
+"暂不支持附件" = "Attachments Unsupported";
+"暂时无法加载电脑" = "Couldn't Load Computers";
+"暂时无法核对恢复状态，请稍后重试。" = "The recovery state can't be checked right now. Try again later.";
+"最多可添加 %lld 张图片。" = "You can add up to %lld images.";
+"模型能力同步失败，点击重试。" = "Model capabilities couldn't sync. Tap to retry.";
+"正在写入" = "Writing";
+"正在写入文件" = "Writing a file";
+"正在加载文件…" = "Loading Files…";
+"正在同步会话…" = "Syncing Conversations…";
+"正在编辑" = "Editing";
+"正在编辑文件" = "Editing File";
+"正在读取" = "Reading";
+"正在加载对话…" = "Loading conversation…";
+"正在读取文件" = "Reading a file";
+"正在运行" = "Running";
+"正在运行命令" = "Running a command";
+"正文加载失败，请重试。" = "The content couldn't be loaded. Try again.";
+"正文引用无效，请在电脑查看。" = "The content reference is invalid. View it on your computer.";
+"正文权限或版本已变化，请重试。" = "Content access or version changed. Try again.";
+"正文校验失败，请重试。" = "The content couldn't be verified. Try again.";
+"正文过大，请在电脑查看。" = "The content is too large. View it on your computer.";
+"永久移除此电脑？" = "Permanently Remove This Computer?";
+"没有读取到有效的照片，请重新拍摄或选择。" = "No valid photo was found. Take or choose another photo.";
+"消息未发送" = "Message Not Sent";
+"消息未能发送，请检查电脑状态后重试。" = "The message couldn't be sent. Check the computer status and try again.";
+"照片处理失败，请重新拍摄或选择。" = "The photo couldn't be processed. Take or choose another photo.";
+"电脑" = "Computer";
+"模型" = "Model";
+"电脑仍在准备输入；这里只核对状态，不会自动启动任务。" = "The computer is still preparing the input. This only checks status and won't start the task.";
+"相册" = "Photos";
+"自定义 Agent" = "Custom Agent";
+"自定义模型" = "Custom Models";
+"自定义" = "Custom";
+"设备已移除" = "Device Removed";
+"请先选择一台可远程控制的电脑。" = "Choose a computer with remote control enabled first.";
+"请在电脑版 LobsterAI 登录同一账号，并打开“手机控制电脑”。" = "Log in to the same account in LobsterAI on your computer and turn on Mobile Control.";
+"读取了 %lld 个文件" = "Read %lld files";
+"调用了 %lld 次工具" = "Used tools %lld times";
+"跟随 Agent 默认配置" = "Use Agent Default";
+"输入准备状态尚未确认，可再次核对。" = "Input preparation isn't confirmed. You can check again.";
+"输入准备状态尚未确认，可稍后继续核对。" = "Input preparation isn't confirmed. You can check again later.";
+"输入已绑定原 commandId，正在核对原命令。" = "The input is linked to the original command ID. Checking the original command.";
+"输入恢复状态已变化，请重新确认草稿。" = "The input recovery state changed. Review the draft again.";
+"运行了 %lld 个命令" = "Ran %lld commands";
+"还没有可用电脑" = "No Computers Available";
+"这不是撤销当前手机连接。移除后，该电脑的所有手机授权都会失效，且必须在电脑端重新登记才能再次连接；本地任务不会被删除。" = "This doesn't just revoke this phone. Removing the computer invalidates all mobile access, and it must be registered again on the computer before reconnecting. Local tasks won't be deleted.";
+"进行了 %lld 次编辑" = "Made %lld edits";
+"远控在线数量已达上限" = "Remote Computer Limit Reached";
+"连接" = "Connect";
+"附件上传未完成，可稍后从已确认分片继续。" = "The attachment upload isn't complete. It can resume later from confirmed parts.";
+"附件上传未完成；确认后将复用原 uploadRequestId 续传。" = "The attachment upload isn't complete. After confirmation, the original upload request will resume.";
+"附件和输入已准备完成。确认后才会启动任务。" = "Attachments and input are ready. The task starts only after confirmation.";
+"附件安全副本缺失或内容已变化，请重新选择附件。" = "The attachment backup is missing or changed. Select the attachment again.";
+"未知" = "Unknown";
+"默认" = "Default";
+"默认模型 · %@" = "Default Model · %@";
+"home.recent.word_plugin" = "Configure the Word search-and-paste plugin";
+"home.recent.stock_sectors" = "Analyze strong A-share sectors from the past three days";
+"需要你选择" = "Your input is needed";
+"其他回答" = "Other answer";
+"取消问题" = "Cancel question";
+"提交回答" = "Submit answer";
+"此题可跳过" = "You can skip this question";
+"提交" = "Submit";
+"暂未确认问题处理结果，请稍后重试" = "The question result could not be confirmed yet. Please try again shortly.";
+"正在提交回答" = "Submitting answer";
+"正在取消问题" = "Cancelling question";
+"加载更多待回答问题" = "Load more questions";
+"移除连接" = "Disconnect Computer";
+"正在移除连接" = "Disconnecting Computer";
+"移除此电脑连接？" = "Disconnect this computer?";
+"移除后会暂停该电脑的远程同步与控制，但不会退出账号、停止本地任务或删除历史。需要在目标电脑上主动恢复。" = "This pauses remote sync and control without signing out, stopping local tasks, or deleting history. It must be resumed on the target computer.";
+"移除连接失败，请刷新后重试。" = "Couldn't disconnect the computer. Refresh and try again.";
+"连接名额状态加载失败，请稍后重试。" = "Couldn't load connection capacity. Try again later.";
+"当前连接名额 %@/%lld" = "Connection slots %@/%lld";
+"连接名额暂不可用" = "Connection capacity is temporarily unavailable";
+"%@ · 正在同步" = "%@ · Syncing";
+"%@ · 同步暂不可用" = "%@ · Sync temporarily unavailable";
+"删除任务需要再次确认" = "Confirm task deletion again";
+"任务正在删除" = "Task deletion in progress";
+"确认删除" = "Confirm Deletion";
+"撤回申请" = "Withdraw Request";
+"电脑上出现了新的活动，请确认是否按最新状态停止并删除任务。" = "New activity was detected on the computer. Confirm whether to stop and delete the latest task state.";
+"删除暂时受阻。你可以稍后重试，或在安全时撤回申请。" = "Deletion is temporarily blocked. Try again later, or withdraw the request when it is safe.";
+"正在核对电脑上的删除结果，请勿重复发起。" = "Checking the deletion result on the computer. Do not submit another request.";
+"删除请求已受理，正在等待电脑确认结果。" = "The deletion request was accepted and is waiting for confirmation from the computer.";
+"App 连接管理" = "App Connections";
+"当前空间 App 连接 %@/%lld" = "App connections in this space: %@/%lld";
+"App 连接状态暂不可用" = "App connection status is temporarily unavailable";
+"App 连接列表暂不可用。" = "The app connection list is temporarily unavailable.";
+"正在加载 App 连接…" = "Loading app connections…";
+"在线" = "Online";
+"正在连接" = "Connecting";
+"暂时断线，等待恢复" = "Temporarily offline, waiting to recover";
+"正在断开" = "Disconnecting";
+"尚未连接，不占名额" = "Not connected and not using a slot";
+"状态未知" = "Status unknown";
+"当前设备 · %@" = "Current device · %@";
+"断开此 App 连接" = "Disconnect This App";
+"断开此 App 连接？" = "Disconnect this app connection?";
+"将断开“%@”（%@）的实时连接，但不会退出账号、停止电脑任务或删除历史。" = "This disconnects the live connection for “%@” (%@) without signing out, stopping computer tasks, or deleting history.";
+"断开连接" = "Disconnect";
+"断开连接失败，请稍后重试。" = "Couldn't disconnect the connection. Try again later.";
+"连接仍在断开，可稍后刷新查看结果。" = "The connection is still disconnecting. Refresh later to check the result.";
+"连接操作回执异常，请刷新后重试。" = "The connection operation response was invalid. Refresh and try again.";
+"当前空间的连接数已满（%lld/%lld）。选择一个设备断开连接后，可在此设备继续使用。" = "This space has reached its connection limit (%lld/%lld). Disconnect a device to continue on this one.";
+"电脑连接操作标识与已保存内容不一致。" = "The desktop connection operation ID conflicts with the saved request.";
+"连接仍在移除，可稍后刷新查看结果。" = "The computer is still disconnecting. Refresh later to check the result.";
+"连接已在其他设备上断开" = "Connection disconnected on another device";
+"实时同步已暂停。仅在你确认后才会尝试重新连接。" = "Live sync is paused. It will reconnect only after you confirm.";
+"重新连接" = "Reconnect";
+"稍后" = "Later";
+"当前系统无法预览此文件格式。" = "This file format can't be previewed on this device.";
+"全部产物" = "All Outputs";
+"产物" = "Outputs";
+"暂无产物" = "No outputs yet";
+"加载更多" = "Load More";
+"预览" = "Preview";
+"下载或分享" = "Download or Share";
+"无法打开产物" = "Can't Open Output";
+"%@ 文件" = "%@ File";
+"%@ · 暂不可用" = "%@ · Unavailable";
+"服务数据已更新，正在重新连接。" = "Service data changed. Reconnecting…";
+"服务数据身份校验失败，请稍后重试。" = "The service data identity could not be verified. Try again later.";
+"purchase.title" = "Plans & Credits";
+"purchase.entry.title" = "View plans";
+"purchase.balance.title" = "Available credits";
+"purchase.balance.unavailable" = "Balance unavailable";
+"purchase.category.membership" = "Subscriptions";
+"purchase.category.pack" = "Credit packs";
+"purchase.membership.heading" = "Choose your plan";
+"purchase.membership.subtitle" = "Renews monthly. Cancel anytime.";
+"purchase.pack.heading" = "Top up when you need to";
+"purchase.pack.subtitle" = "One-time purchase. Credits can be used alongside a subscription.";
+"purchase.pack.validity" = "Credit packs can be used with a subscription and are valid for 365 days after delivery.";
+"purchase.price.per_month" = " / month";
+"purchase.points.monthly" = "%@ credits each month";
+"purchase.points.bonus" = "%@ bonus credits";
+"purchase.points.amount" = "%@ credits";
+"purchase.benefits.heading" = "Plan benefits";
+"purchase.benefits.models" = "Access to leading models";
+"purchase.benefits.media" = "Image and video generation";
+"purchase.benefits.voice" = "200 minutes of voice input daily";
+"purchase.benefits.share" = "Share up to %d files during the subscription";
+"purchase.benefits.deploy" = "Deploy up to %d websites during the subscription";
+"purchase.plan.standard" = "Standard";
+"purchase.plan.advanced" = "Advanced";
+"purchase.plan.professional" = "Professional";
+"purchase.plan.excellent" = "Excellent";
+"purchase.action.subscribe" = "Subscribe now";
+"purchase.action.buy" = "Buy now";
+"purchase.agreement.prefix" = "I have read and agree to";
+"purchase.agreement.title" = "Subscription Terms of Service";
+"purchase.agreement.renewal_note" = "Membership Auto-Renewal Rules";
+"purchase.agreement.accept" = "Agree to the subscription terms and membership auto-renewal rules";
+"purchase.agreement.accepted" = "Agreed";
+"purchase.agreement.not_accepted" = "Not agreed";
+"purchase.unavailable.title" = "Purchase unavailable";
+"purchase.unavailable.message" = "This purchase can't be completed right now. Please try again later.";
+
+"电脑当前离线，请上线后重试。" = "The computer is offline. Bring it online and try again.";
+
+"验证码正在发送，请稍候。" = "A verification code is being sent. Please wait.";
+
+"短信验证码发送受限，请稍后重试。" = "SMS verification is currently restricted. Please try again later.";
+
+"需要发送短信以获取验证码。" = "Send an SMS to receive a verification code.";
+
+"验证码错误次数过多，请稍后重试。" = "Too many incorrect verification attempts. Please try again later.";
+
+"验证码不正确，请重新输入。" = "Incorrect verification code. Please try again.";
+
+
+"网络连接异常，请稍后重试。" = "Network connection failed. Please try again later.";
+
+"短信验证" = "SMS Verification";
+
+
+"我已发送" = "I have sent it";
+
+"验证码发送次数已达上限，请使用当前手机号向 %@ 发送短信 %@，发送后点击“我已发送”继续验证。" = "The SMS limit has been reached. From your current phone number, send %@ the message “%@”, then tap “I have sent it” to continue verification.";
+
+"账号受限，请前往账号安全中心恢复。" = "Your account is restricted. Visit the Account Security Center to restore access.";
+
+"登录服务暂不可用，请稍后重试。" = "The login service is temporarily unavailable. Please try again later.";
+
+"账号受限" = "Account Restricted";
+
+"前往安全中心" = "Open Security Center";
+
+"账号安全中心" = "Account Security Center";
+
+"尚未确认收到您发送的短信，请确认发送成功后稍候重试。" = "Your SMS has not been confirmed yet. Check that it was sent successfully, then try again shortly.";
+
+"重新验证" = "Verify again";
+
+// Apple monthly subscription
+"iap.heading" = "Personal monthly subscription";
+"iap.subtitle" = "Renews monthly with membership benefits and credits each period.";
+"iap.error.unavailable" = "Subscriptions are not available yet. Please try again later.";
+"iap.error.response" = "Unexpected subscription response. Refresh or contact support.";
+"iap.error.verification" = "Purchase verification failed. Try Restore Purchases.";
+"iap.error.ownership" = "This transaction belongs to another account. Sign in to the original account to restore it.";
+"iap.error.storage" = "Purchase recovery information could not be saved securely. Please try later.";
+"iap.error.login" = "Your session expired. Sign in again and restore purchases.";
+"iap.error.overlap" = "An active subscription exists on another channel. Manage it before subscribing.";
+"iap.error.personal" = "Switch to a personal account to subscribe.";
+"iap.error.rate" = "Too many requests. Please try again later.";
+"iap.error.network" = "The operation could not finish. Check your connection, then refresh or restore. Do not pay again.";
+"iap.pending.apple" = "Waiting for Apple approval or payment confirmation. Do not purchase again.";
+"iap.pending.server" = "Your subscription is being confirmed. Check back or restore purchases later; do not pay again.";
+"iap.cancelled" = "Purchase cancelled.";
+"iap.restore.checked" = "Restore check completed. See the latest membership and credit balance.";
+"iap.restore.previous_request" = "To check a previous purchase, tap Restore Purchases below.";
+"iap.restore.unconfirmed_request" = "Your previous purchase is not confirmed. Tap Restore Purchases below to check its status.";
+"iap.synced.history" = "Historical transaction reconciled. Current membership refreshed.";
+"iap.synced" = "Transaction confirmed. Membership refreshed.";
+"iap.support" = "This transaction needs review. Contact support with reference:";
+"iap.membership.active" = "Membership active";
+"iap.membership.inactive" = "No active membership";
+"iap.credits.remaining" = "Remaining membership credits: %@";
+"iap.credits.period" = "%@ credits per subscription period";
+"iap.loading" = "Processing subscription";
+"iap.renewal.terms" = "Subscriptions last one month and are billed to your Apple Account. They renew automatically unless cancelled at least 24 hours before the current period ends. Manage or cancel in Apple subscriptions. Period credits and benefits follow the confirmed subscription terms.";
+"iap.agreement" = "I have read and agree to the subscription terms and membership auto-renewal rules";
+"iap.privacy" = "Personal Information Processing Rules";
+"iap.restore" = "Restore Purchases";
+"iap.restore.loading" = "Restoring purchases...";
+"iap.restore.success" = "Active subscription restored";
+"iap.restore.active_with_history" = "Your Apple subscription is active. An earlier purchase still needs review.";
+"iap.restore.account_active" = "No active subscription was found to restore for this Apple Account. Your LobsterAI membership is still active.";
+"iap.restore.empty" = "No active subscription";
+"iap.restore.failed_title" = "Could not restore purchases";
+"iap.restore.failed" = "Unable to confirm your subscription status. Please try again later.";
+"iap.refresh" = "Refresh subscription information";
+"iap.manage" = "Manage Apple Subscriptions";
+"iap.support.retry" = "This transaction needs support review. Restore Purchases after it is resolved.";
+"iap.support.copy" = "Copy Support Reference";
+"iap.support.help" = "Provide this reference through official LobsterAI support. Restore Purchases after resolution; do not pay again.";
+"iap.preview.notice" = "Plan preview. Actual products, prices and benefits will be shown when purchasing becomes available.";
+
+"暂时无法加载会话" = "Unable to load conversations";
+
+"暂时无法加载消息" = "Unable to load messages";
+
+"网络不可用，联网后将自动加载。" = "Network unavailable. Content will load automatically when you reconnect.";
+
+"网络不可用，草稿已保留" = "Network unavailable. Your draft has been saved.";
+
+"当前显示已保存内容，连接恢复后会自动更新。" = "Showing saved content. It will update automatically when the connection is restored.";
+
+
+"网络未连接，请检查网络连接后重试。" = "No network connection. Check your connection and try again.";
+
+"电脑未连接，请确认电脑在线并重新连接后重试。" = "Computer not connected. Make sure it is online, reconnect, and try again.";
+
+"连接中断，任务状态暂未更新。" = "Connection interrupted. Task status has not been updated.";
+"消息同步中断，任务状态暂未更新。" = "Message sync interrupted. Task status has not been updated.";
+"正在核对任务状态，请稍候。" = "Checking task status. Please wait.";
+"暂未收到新的任务进展，等待状态更新。" = "No new task progress received. Waiting for a status update.";
+
+"已提交" = "Submitted";
+
+"当前任务尚未结束" = "This task is still in progress.";
+
+"暂无设备" = "No Device";
+
+"当前空间 App 已连接 %lld 台（最多 %lld 台）" = "App connections in this space: %lld (maximum %lld)";
+
+"连接中、等待恢复和正在断开的 App 也占用名额。" = "Apps connecting, waiting to reconnect, or disconnecting also occupy slots.";
+
+"电脑连接已占用 %lld 台（最多 %lld 台，含断线重连保留）" = "Computer connection slots used: %lld (maximum %lld, including reconnect reservations)";
+
+"当前模型" = "The current model";
+
+"%@ 不支持图片输入，请更换为标有“可读图”的模型或移除图片。" = "%@ does not support image input. Choose a model labeled “Vision” or remove the images.";
+
+"电脑端未能读取或验证附件，请确认电脑在线后重试。" = "The computer could not read or verify the attachments. Make sure it is online and try again.";
+
+"附件格式或内容无法处理，请更换附件后重试。" = "The attachment format or content could not be processed. Replace the attachments and try again.";
+
+"iap.catalog.preview" = "Plan preview: subscriptions are currently unavailable. Refresh to try again.";
+"iap.membership.title" = "Current plan";
+"iap.membership.none" = "No active membership";
+"iap.membership.credits" = "Membership period credits remaining: %@";
+"iap.membership.source" = "%@ · %@";
+"iap.membership.grace" = "In billing grace period";
+"iap.membership.expired" = "Expired";
+"iap.membership.revoked" = "Refunded or revoked";
+"iap.membership.retry" = "Renewal payment retry; benefits unavailable";
+"iap.membership.renewal_on" = "Automatic renewal is on";
+"iap.membership.renewal_off" = "Automatic renewal is off; current benefits remain active";
+"iap.membership.valid_until" = "Benefits available until %@";
+"iap.membership.ended_on" = "Benefits end date: %@";
+"iap.error.product_unavailable" = "This plan is temporarily unavailable. Please try again later.";
+"iap.error.disabled" = "New subscriptions are currently disabled. Existing benefits remain available.";
+"iap.error.environment" = "Purchase environments do not match. Restore using the app for the matching environment.";
+
+"iap.purchase.requesting" = "Requesting App Store...";
+"iap.purchase.success" = "Subscription successful";
+"iap.purchase.failed" = "Subscription failed";
+"iap.purchase.failed_retry" = "This subscription could not be completed. Please try again.";
+"iap.purchase.checking" = "Subscription awaiting confirmation";
+"iap.purchase.unconfirmed" = "The purchase or benefits are not confirmed yet. Check back later or restore purchases. Do not pay again.";
+"iap.membership.free" = "Free";
+"iap.benefit.models" = "Access to plan models";
+"iap.benefit.premium" = "Access to premium models";
+"iap.benefit.priority" = "Priority responses";
+"iap.benefit.support" = "Dedicated support";
+"iap.benefit.unavailable" = "Detailed benefits are unavailable. Please check back later.";
+
+"composer.expand" = "Expand input";
+"composer.collapse" = "Collapse input";
+
+"composer.select" = "Select";
+
+"composer.select_all" = "Select All";
+
+"composer.newline" = "New Line";
+
+"会话历史" = "Session History";
+
+"conversation.scroll_to_bottom" = "Scroll to bottom";
+
+"iap.catalog.unavailable" = "Subscription plans could not be loaded. Please try again.";
+"iap.benefit.details" = "View details";
+
+"login.session.expired" = "Your session has expired. Please sign in again.";
+"login.session.unavailable" = "Sign-in is temporarily unavailable. Please try again.";
+"login.session.changed" = "The account changed. Please try again.";
+
+/* Appearance settings */
+"profile.theme.title" = "Theme";
+"profile.font_size.title" = "Font Size";
+"appearance.theme.system" = "System";
+"appearance.theme.light" = "Light";
+"appearance.theme.dark" = "Dark";
+"appearance.font.preview_prompt" = "Find a font size that feels right";
+"appearance.font.preview_body" = "Here is how your text will look. Move the slider below to preview and apply your preferred reading size immediately.";
+"appearance.font.follow_system" = "Use System Font Size";
+"appearance.font.follow_system_hint" = "Match the text size set on your device";
+"appearance.font.standard" = "Standard";
+
+"appearance.font.confirm" = "Confirm";
+
+// Subscription channel conflict and profile availability
+"profile.service_unavailable" = "The profile service is temporarily unavailable. Please reload later.";
+"iap.conflict.title" = "Subscription unavailable";
+"iap.conflict.apple_active" = "Your subscription is managed by Apple. Cancel automatic renewal and wait for your paid entitlement to expire before switching channels.";
+"iap.conflict.in_progress" = "A subscription payment is in progress. Check again later to avoid paying twice.";
+"iap.conflict.payment" = "A subscription payment needs review. Contact support before making another payment.";
+"iap.conflict.recheck" = "Check again";
+"iap.change.multiple_apple_plans" = "Your LobsterAI account has %1$@ and is linked to multiple active Apple subscriptions. Open Apple to view or change the subscription for your current Apple Account.";
+"iap.change.separate_apple_plan" = "Your LobsterAI account has %1$@. This Apple Account pays for %2$@. You can view or change that subscription with Apple.";
+"iap.conflict.manage_apple" = "Manage Apple subscription";
+
+/* Checkout stages share the existing primary action and restore link. */
+"iap.purchase.preparing" = "Preparing subscription…";
+"iap.purchase.confirming" = "Confirming subscription…";
+"iap.purchase.waiting" = "Subscription pending";
+"iap.purchase.approval" = "Awaiting Apple approval";
+"iap.purchase.review" = "Subscription needs review";
+"iap.purchase.loading" = "Loading subscriptions…";
+
+// Device management confirmations
+"devices.confirm.retire.title" = "Remove This Computer from Your Account?";
+"devices.confirm.retire.message" = "All phones will lose access to this computer. Register it again on the computer to reconnect. Local tasks are unaffected.";
+"devices.confirm.removeConnection.message" = "Remote sync and control will pause. Resume them on the computer; the app cannot reconnect it directly yet. Your sign-in, local tasks, and history are unaffected.";
+"devices.select.hint" = "Select this computer for remote sessions.";
+
+"正在刷新会话…" = "Refreshing sessions…";
+
+"离线" = "Offline";
+
+"连接状态未知" = "Unknown connection status";
+
+"iap.restore.pending" = "Your subscription is still being confirmed. We’ll check again later. Please don’t pay again.";
+
+"iap.purchase.subscribed" = "Subscribed";
+
+"iap.change.action" = "Change plan";
+"iap.change.selected" = "Your selected plan";
+"iap.change.success" = "Plan change confirmed";
+"iap.change.scheduled" = "Your %@ plan remains active. %@ starts at the next renewal.";
+"iap.change.scheduled_date" = "Your %@ plan remains active. %@ starts at the next renewal (%@).";
+"iap.change.upgrade_hint" = "If you use the same Apple Account, your upgrade takes effect as soon as Apple confirms it.";
+"iap.change.downgrade_hint" = "If you use the same Apple Account, your downgrade takes effect at the next renewal. Your %@ plan stays active until then.";
+"iap.change.generic_hint" = "Check the Apple confirmation screen for when your plan change takes effect and its price.";
+"iap.change.next_renewal" = "Starts at next renewal";
+
+"暂未能停止任务，正在刷新状态，请稍后重试。" = "Unable to stop the task yet. Refreshing its status; please try again shortly.";
+
+"等待电脑确认" = "Waiting for Computer";
+
+"停止结果尚未确认，可重试停止；输入内容已保留。" = "Stopping has not been confirmed. You can retry stopping; your draft is saved.";
+"devices.connection.removed" = "Disconnected · Resume on the computer";
+"devices.connection.recovery.title" = "How to Reconnect";
+"devices.connection.recovery.action" = "Recovery Help";
+"devices.connection.recovery.message" = "Open LobsterAI on this computer and resume the remote connection in the phone control settings. Then return to the app and tap Refresh in the top-right corner to check the connection status. The app cannot reconnect the computer directly yet.";
+"devices.connection.recovery.upgradeMessage" = "First update LobsterAI on this computer to a version that supports resuming connections. Then resume the remote connection in the phone control settings. Return to the app and tap Refresh in the top-right corner to check the connection status.";
+"devices.connection.recovery.dismiss" = "Got It";
+"devices.connection.recovery.summary" = "Remote sync and control are paused. Resume on the computer, then refresh this list.";
+"devices.connection.recovery.checkSummary" = "Check the network and remote connection on the computer.";
+"devices.connection.recovery.checkMessage" = "Make sure the computer is online and check the phone control settings in LobsterAI. If you previously disconnected it, resume the connection on the computer. Update the desktop app if prompted. Then return here and tap Refresh in the top-right corner.";
+"devices.management.title" = "Device Management";
+"devices.management.expanded" = "Expanded";
+"devices.management.collapsed" = "Collapsed";
+"devices.management.revokeHint" = "Revoking access affects only this phone. Request access again when the computer is online.";
+"devices.management.retireHint" = "Removes the computer registration and all mobile access. Register again on the computer to use it again.";
+
+/* Conversation error card */
+"remote.error.lobsterPlan" = "LobsterAI Plan";
+"remote.error.model" = "Model: %@";
+"remote.error.details" = "Technical details";
+"remote.error.expanded" = "Expanded";
+"remote.error.collapsed" = "Collapsed";
+
+"网络不可用" = "Network unavailable";
+
+"请检查网络连接，恢复后即可发送。草稿已保留。" = "Check your connection to send messages. Your draft is saved.";
+
+"请确认电脑已联网并打开客户端。草稿已保留，可继续编辑。" = "Make sure your computer is online and the desktop app is open. Your draft is saved and you can keep editing.";
+
+"继续输入，草稿会保留" = "Keep typing. Your draft will be saved.";
+
+"停止结果尚未确认" = "Stop not yet confirmed";
+
+"可重试停止，输入内容已保留。" = "Try stopping again. Your draft is saved.";
+
+"草稿已保留，请稍候。" = "Your draft is saved. Please wait.";
+
+"草稿已保留，请稍后重试。" = "Your draft is saved. Please try again later.";
+
+"连接状态" = "Connection status";
+
+"重试停止" = "Retry stop";
+
+"服务暂时不可用，请稍后重试。" = "The service is temporarily unavailable. Please try again later.";
+
+/* Account deletion */
+"closure.entry" = "Delete account";
+"closure.loading" = "Checking your account…";
+"closure.network_error" = "Unable to connect. Please try again later.";
+"closure.changed_error" = "Your sign-in status has changed. Please reopen account deletion.";
+"closure.balance_error" = "Your account still has a balance or active paid services and cannot be deleted yet.";
+"closure.success_title" = "Account deleted";
+"closure.success_message" = "Your account has been deleted. You can sign in again.";
+"closure.login" = "Sign in again";
+"closure.login_progress" = "Signing in…";
+"closure.blocked_title" = "Unable to delete account";
+"closure.blocked_message" = "Account balances or paid services may prevent account deletion.";
+"closure.dict" = "Youdao Dictionary";
+"closure.trans" = "Youdao Translator";
+"closure.course" = "Youdao Courses";
+"closure.lobster" = "NetEase Youdao LobsterAI";
+"closure.balance_reason" = "The account balance must be withdrawn before deletion.";
+"closure.course_reason" = "Active paid courses or a remaining balance prevent deletion. Use your balance before applying again.";
+"closure.manual" = "View assisted deletion instructions";
+"closure.manual_title" = "Assisted account deletion";
+"closure.risk_title" = "Before you delete your account";
+"closure.child_admin" = "Lose super administrator access to your child’s account";
+"closure.child_binding" = "Lose the link to your child’s account (any tablet linked to that account will be signed out)";
+"closure.related_data" = "Lose associated data";
+"closure.dict_risk" = "Lose membership benefits and account balance";
+"closure.balance_risk" = "Lose account balance";
+"closure.course_risk" = "Lose purchased courses and learning data";
+"closure.course_note" = "The data and balance above will be removed and cannot be recovered.";
+"closure.notice" = "Deleting your account will discard all data and account balances, including data in Youdao Dictionary and other Youdao products. Account deletion cannot be reversed. Please proceed carefully and contact customer support if you have questions.";
+"closure.submit" = "Request account deletion";
+"closure.submitting" = "Deleting account…";
+"closure.accept" = "I agree to and accept the Account Deletion Notice";
+"closure.notice_title" = "Account Deletion Notice";
+"closure.read_notice" = "Read the Account Deletion Notice";
+"closure.accept_error" = "Please agree to the Account Deletion Notice.";
+"closure.selected" = "Selected";
+"closure.unselected" = "Not selected";
+"closure.confirm_title" = "Delete account";
+"closure.confirm_message" = "Account deletion cannot be reversed. All data and balances will be discarded. Do you want to continue?";
+"closure.confirm_final_title" = "Confirm account deletion";
+"closure.confirm_final_message" = "Please confirm once more that you want to give up all account data and balances and delete your account.";
+"closure.continue" = "Continue deletion";
+"closure.confirm_final" = "Confirm deletion";
+"closure.course_count" = "… %d courses in total";
+"closure.coin_balance" = "%.2f coins";
+
+"closure.wisdom" = "Youdao Smart Learning";
+"closure.lobster_benefits" = "Lose membership benefits and account balance";
+
+"closure.echo" = "Hi Echo";
+"closure.translate" = "Youdao Translate";
+"closure.doc_fm" = "Youdao Document FM";
+"closure.scholar" = "Scholar";
+"closure.earbuds" = "Youdao AI Earbuds";
+"closure.membership_risk" = "Lose membership benefits";
+"closure.cloud_local_data" = "Lose cloud and local data";
+
+"closure.lobster_credits_reason" = "Remaining account credits prevent deletion.";
+
+"closure.lobster_subscription_reason" = "An unexpired subscription prevents deletion.";
+
+"closure.lobster_both_reason" = "Remaining credits and an unexpired subscription prevent deletion.";
+
+/* Device download introduction */
+"devices.download.message" = "Install LobsterAI on your computer. Send tasks from your phone and check results on the go.";
+"devices.download.copy" = "Copy desktop download website";
+"devices.download.copied" = "Website address copied";
+"devices.download.share" = "Share desktop download website";
+"devices.mobileCode.copy" = "Copy device code";
+"devices.mobileCode.copied" = "Device code copied";
+"devices.badge.current" = "In Use";
+"devices.approval.waitingHint" = "Please confirm the request on your computer.";
+"devices.hero.badge" = "Remote PC Control";
+"devices.hero.title" = "Turn Your Computer into a Mobile AI Workstation";
+"devices.hero.subtitle" = "Send tasks from your phone to run directly on your computer and review results anytime.";
+"devices.hero.feature1.title" = "Access local files & repositories";
+"devices.hero.feature1.subtitle" = "Read and edit documents, spreadsheets, and project folders directly on your computer";
+"devices.hero.feature2.title" = "Run local tools & environments";
+"devices.hero.feature2.subtitle" = "Execute commands, scripts, and desktop workflows right on your machine";
+"devices.hero.feature3.title" = "Background runs with mobile approval";
+"devices.hero.feature3.subtitle" = "Track long tasks away from your desk and approve steps from your phone";
+"devices.download.sendToComputer" = "Send Download Link to Computer";
+"devices.download.shareMessage" = "Open on your computer to install LobsterAI and control it remotely from your phone:";
+"devices.download.copyShort" = "Copy link";
+"devices.download.copiedShort" = "Copied";
+"devices.steps.title" = "Connect in 3 Steps";
+"devices.steps.1.title" = "Install LobsterAI on your computer";
+"devices.steps.1.detail" = "Open lobsterai.youdao.com in your computer browser to download";
+"devices.steps.2.title" = "Sign in & enable Phone Control";
+"devices.steps.2.detail" = "Sign in with the same account and turn on Phone Control in desktop settings";
+"devices.steps.3.title" = "Return here to start controlling";
+"devices.steps.3.detail" = "Your computer connects automatically so you can switch and dispatch tasks anytime";
+"devices.steps.checkConnection" = "I've enabled it — Check Connection";
+"devices.steps.checking" = "Checking for computers…";
+"devices.onlineSlot.summary" = "%lld / %lld online";
+"devices.onlineSlot.count" = "%lld online";
+"devices.quota.normal" = "Up to %lld computers can stay online simultaneously";
+"devices.status.ready" = "Online · Ready";
+"devices.status.syncing" = "Online · Syncing…";
+"devices.status.syncError" = "Online · History sync issue";
+"devices.status.needsAccess" = "Online · Needs authorization";
+"devices.sync.stale.summary" = "Ready for new tasks; recent history may take a moment to sync.";
+"devices.sync.stale.syncOnlySummary" = "Recent desktop history may take a moment to sync.";
+"devices.sync.refreshAction" = "Refresh";
+"devices.sync.error.summary" = "You can still send tasks, but recent desktop history hasn’t updated.";
+"devices.sync.error.syncOnlySummary" = "Recent desktop history hasn’t updated yet.";
+"devices.sync.error.action" = "Details";
+"devices.sync.error.helpTitle" = "History Sync Issue";
+"devices.sync.error.helpMessage" = "Your computer is online and you can still send new tasks, but syncing conversation history failed. Check your computer’s network connection, make sure LobsterAI is running on the desktop, then return here and tap Refresh.";
+"devices.sync.error.syncOnlyHelpMessage" = "Your computer is online, but syncing conversation history failed. Check your computer’s network connection, make sure LobsterAI is running on the desktop, then return here and tap Refresh.";
+"devices.action.useComputer" = "Use This Computer";
+"devices.action.startTask" = "Start a Task on This Computer";
+"devices.action.connect" = "Connect This Computer";
+"devices.menu.accessibility" = "Manage this computer";
+"devices.menu.switchTo" = "Switch to This Computer";
+"devices.menu.openWorkspace" = "Go to This Computer";
+"devices.menu.requestAccess" = "Request Access";
+"devices.menu.recoveryHelp" = "Recovery Help";
+"devices.menu.removeConnection" = "Pause Remote Connection";
+"devices.menu.revoke" = "Revoke Phone Access";
+"devices.menu.retire" = "Remove Computer from Account";
+"devices.addAnother.title" = "Connect Another Computer";
+"devices.addAnother.subtitle" = "Install on work or home computers to manage them together";
+"devices.addAnother.hint" = "Install LobsterAI on your computer, sign in with the same account, and enable Phone Control. Return here and refresh to connect.";
+"devices.mobileFooter.label" = "This phone: %@ · Code %@";
+"deviceSwitcher.connect.title" = "Connect Your Computer";
+"deviceSwitcher.connect.subtitle" = "Command your computer remotely to work with local files and tools";
+"deviceSwitcher.manage.action" = "Manage or Connect Computers";
+
+"remote.credits.exhausted.title" = "Credits used up. Please recharge.";
+"remote.credits.exhausted.message" = "You have reached the usage limit. Purchase tokens to continue.";
+"remote.credits.purchase" = "Buy a plan";
+
+// First-launch consent
+"consent.welcome" = "Welcome to LobsterAI";
+"consent.introduction" = "Thank you for choosing LobsterAI. Your privacy and the security of your personal information matter to us.";
+"consent.read" = "Before getting started, please read and understand the ";
+"consent.agreement" = "LobsterAI Service Agreement";
+"consent.privacy" = "LobsterAI Personal Information Processing Rules";
+"consent.and" = " and ";
+"consent.period" = ".";
+"consent.details" = "These documents describe what LobsterAI offers, the rules for using it, and how personal information is collected, used, stored, protected and shared. They also explain how you can manage your information and exercise your rights.";
+"consent.authorization" = "By tapping Agree, you accept these documents and consent to the processing of personal information necessary to provide our basic services. If a feature needs additional data processing or device permissions, we will explain why and ask for your consent before you use it.";
+"consent.decline" = "Disagree";
+"consent.accept" = "Agree";
+"consent.link_error" = "Unable to open the link. Please try again later.";
+
+// Inline subscription support details
+"iap.support.previous_title" = "Earlier purchase needs review";
+"iap.support.previous_conflict" = "This purchase couldn’t be applied to your current app account. Please don’t buy it again. Contact support to check which account it belongs to.";
+"iap.support.inline_reason" = "This transaction needs review. Contact support and provide the reference below.";
+"iap.support.reference_label" = "Reference: ";
+"iap.support.reference_missing" = "No reference is available yet. Please try again later.";
+"iap.support.copy_short" = "Copy";
+"iap.support.copied" = "Copied";
+
+"暂无远程会话" = "No Remote Conversations";
+
+"电脑端同步的会话会显示在这里" = "Conversations synced from your computer appear here.";
+
+"请稍后重试" = "Please try again later.";
+
+// Credits and usage
+"usage.title" = "Credits & Usage";
+"usage.refresh" = "Refresh";
+"usage.today_credits" = "Today's Usage";
+"usage.today_tokens" = "Today's Token Usage";
+"usage.expires" = "Expires %@";
+"usage.no_expiry" = "No expiry date";
+"usage.no_credits" = "No available credits";
+"usage.credit_details" = "Credit breakdown";
+"usage.activity" = "Token activity";
+"usage.year" = "Past year";
+"usage.share" = "Share";
+"usage.share_brand" = "LobsterAI";
+"usage.share_total" = "lifetime tokens";
+"usage.share_peak" = "peak day";
+"usage.activity_mode" = "Activity display";
+"usage.mode.daily" = "Daily";
+"usage.mode.weekly" = "Weekly";
+"usage.mode.cumulative" = "Cumulative";
+"usage.cumulative_hint" = "Cumulative tokens from the start of this one-year window.";
+"usage.weekly_hint" = "Weekly token totals; partial weeks include only dates in the window.";
+"usage.daily_hint" = "Colors show daily tokens. Swipe to explore the year.";
+"usage.total_tokens" = "Tokens · past year";
+"usage.peak_tokens" = "Peak daily tokens";
+"usage.current_streak" = "Current streak";
+"usage.longest_streak" = "Longest streak";
+"usage.days" = "%d days";
+"usage.recent" = "Usage details";
+"usage.seven_days" = "Last 7 days";
+"usage.records_web_hint" = "For complete usage information, visit your personal center on the web.";
+"usage.show_titles" = "Show task titles";
+"usage.hide_titles" = "Hide task titles";
+"usage.records_hint" = "Usage grouped by conversation. Tap for model call details.";
+"usage.empty" = "No usage in the last 7 days";
+"usage.hidden" = "****************";
+"usage.calls" = "%d calls";
+"usage.more" = "Load more";
+"usage.loading_more" = "Loading…";
+"usage.all_loaded" = "All data loaded~";
+"usage.retry" = "Retry";
+"usage.login" = "Log in";
+"usage.unlinked" = "Unlinked records · %d";
+"usage.model_call" = "Model call";
+"usage.session_fallback" = "Conversation %@";
+"usage.source.scheduled" = "Scheduled task";
+"usage.source.im" = "IM conversation";
+"usage.source.im_platform" = "IM · %@";
+"usage.platform.weixin" = "WeChat";
+"usage.platform.dingtalk" = "DingTalk";
+"usage.platform.feishu" = "Feishu";
+"usage.platform.wecom" = "WeCom";
+"usage.platform.qq" = "QQ";
+"usage.platform.nim" = "NetEase Yunxin";
+"usage.platform.netease-bee" = "NetEase Bee";
+"usage.platform.popo" = "NetEase POPO";
+"usage.platform.telegram" = "Telegram";
+"usage.platform.discord" = "Discord";
+"usage.platform.email" = "Email";
+"usage.untitled" = "Untitled conversation";
+"usage.token_detail" = "Input %@ · Output %@ tokens";
+"usage.previous_day" = "Previous day";
+"usage.next_day" = "Next day";
+"usage.less" = "Less";
+"usage.more_intense" = "More";
+"usage.credits" = "credits";
+"usage.turns" = "Conversation turns";
+"usage.turn_number" = "Turn %d";
+"usage.expanded" = "Expanded";
+"usage.collapsed" = "Collapsed";
+"usage.details" = "Usage details";
+"usage.model_calls" = "Model calls";
+"usage.done" = "Done";
+"usage.share_preview" = "Share preview";
+"usage.share_image" = "Share image";
+"usage.ten_thousand" = "0K";
+
+"usage.tokens_unit" = "Tokens";
+"usage.activity_consumption" = "%@ used %@ tokens";
+"usage.activity_week_consumption" = "%@ used %@ tokens that week";
+"usage.hundred_million" = " hundred million";
+"usage.overview.total" = "Total Tokens";
+"usage.overview.peak" = "Peak Tokens";
+"usage.overview.current" = "Current Streak";
+"usage.overview.longest" = "Longest Streak";
+"usage.overview.peak_hint" = "Highest single-day token consumption in the past year";
+"usage.day_unit" = "days";
+
+/* Feedback */
+"feedback.title" = "Feedback";
+"feedback.category.issue" = "Report an issue";
+"feedback.category.suggestion" = "Suggest a feature";
+"feedback.category.ai_report" = "Report AI content";
+"feedback.type" = "Feedback type";
+"feedback.description" = "Description";
+"feedback.placeholder" = "Describe your issue or suggestion. Include steps, the expected result, or screenshots to help us investigate.";
+"feedback.placeholder.report" = "Describe the AI content you are reporting and why. Include relevant screenshots to help us review it.";
+"feedback.character_count" = "%d of 10,000 characters";
+"feedback.images" = "Images (optional)";
+"feedback.preview" = "Preview image %d";
+"feedback.remove" = "Remove";
+"feedback.remove_image" = "Remove image %d";
+"feedback.images.add" = "Add images";
+"feedback.images.loading" = "Reading images…";
+"feedback.images.preview" = "Image preview";
+"feedback.images.hint" = "Up to 10 images, no more than 5 MB each";
+"feedback.logs.title" = "Include diagnostic logs";
+"feedback.logs.notice" = "Logs include app status, device information and subscription diagnostics for troubleshooting (up to 50 MB). See";
+"feedback.logs.privacy_link" = "%@";
+"feedback.login" = "Sign in again";
+"feedback.submit" = "Submit feedback";
+"feedback.stage.preparing" = "Preparing…";
+"feedback.stage.logs" = "Preparing diagnostic logs…";
+"feedback.stage.uploading" = "Submitting feedback…";
+"feedback.success.title" = "Feedback submitted";
+"feedback.success.message" = "Thank you for your feedback. We will review it carefully.";
+"feedback.reference" = "Reference: %@";
+"feedback.discard.title" = "Discard this feedback?";
+"feedback.discard.keep" = "Keep editing";
+"feedback.discard.confirm" = "Discard";
+"feedback.discard.message" = "Your description and selected images will not be saved.";
+"feedback.error.invalid" = "Enter a description before submitting.";
+"feedback.error.login" = "Your session has expired. Sign in again to submit.";
+"feedback.error.accountChanged" = "Your account changed. This draft was cleared; please start again.";
+"feedback.error.rateLimited" = "Too many submissions or today’s upload limit has been reached. Try again later.";
+"feedback.error.failed" = "Could not submit feedback. Your draft is saved on this page. Try again later.";
+"feedback.error.offline" = "You are offline. Check your connection and try again. Your draft is still here.";
+"feedback.error.timeout" = "The request timed out. Check your connection and try again. Your draft is still here.";
+"feedback.error.imageCount" = "You can add up to 10 images. Select fewer images.";
+"feedback.error.imageSize" = "An image exceeds 5 MB. Compress or replace it. This selection was not added.";
+"feedback.error.imageTotal" = "Images exceed 20 MB in total. Remove some and try again. This selection was not added.";
+"feedback.error.imageType" = "Unsupported image format. Choose JPG, PNG, GIF, WebP or HEIC. This selection was not added.";
+"feedback.error.imageRead" = "Could not read the image. It may be damaged or unavailable in iCloud. Choose another image or try again later.";
+"feedback.error.logsSize" = "Diagnostic logs exceed 50 MB. Turn off “Include diagnostic logs” and submit again.";
+"feedback.error.logsFailed" = "Could not prepare diagnostic logs. Try again, or turn off “Include diagnostic logs” and submit.";
+"feedback.error.textLimit" = "The description is limited to 10,000 characters. Extra characters were not kept.";
+
+"feedback.error.pickerUnavailable" = "Unable to open the photo picker. Please try again.";
+
+"remote.deletion.network_unavailable" = "Connect to the internet to delete this task.";
+"remote.deletion.service_loading" = "Connecting to the service. Deletion is temporarily unavailable.";
+"remote.deletion.service_unsupported" = "This service does not currently support deleting tasks from your phone.";
+"remote.deletion.service_disabled" = "Task deletion is currently disabled by the service.";
+"remote.deletion.device_unavailable" = "Computer information is unavailable. Deletion permission cannot be verified.";
+"remote.deletion.device_unsupported" = "This computer does not currently support deleting tasks from your phone.";
+"remote.deletion.control_denied" = "Task control permission is required to delete tasks on this computer.";
+"remote.deletion.baseline_unavailable" = "Deletion verification data has not synced for this task. Deletion is temporarily unavailable.";
+
+"深度思考" = "Thought process";
+"运行了命令" = "Ran a command";
+"正在读取 %@" = "Reading %@";
+"读取了 %@" = "Read %@";
+"读取了文件" = "Read a file";
+"正在写入 %@" = "Writing %@";
+"写入了 %@" = "Wrote %@";
+"写入了文件" = "Wrote a file";
+"正在编辑 %@" = "Editing %@";
+"修改了 %@" = "Edited %@";
+"修改了文件" = "Edited a file";
+"启动了子 Agent" = "Started a subagent";
+"使用了 %@" = "Used %@";
+
+"正在读取网页" = "Reading a web page";
+"读取了网页" = "Read a web page";
+"正在读取网页 %@" = "Reading %@";
+"读取了网页 %@" = "Read %@";
+
+"remote.session.completed_unread" = "Completed, not viewed";
+
+/* Latest remote input and Apple subscription preflight */
+"remote.model.selection_changed" = "The selected model has changed or is unavailable. Select it again before sending. Your draft is saved.";
+"remote.model.thinking_changed" = "The selected thinking level has changed. Select it again before sending. Your draft is saved.";
+"iap.preflight.checking" = "Checking subscription";
+"iap.preflight.title" = "Subscription check";
+"iap.preflight.history_unavailable" = "Your Apple subscription history could not be fully checked. Please try again later. No purchase was started.";
+"iap.preflight.history_rejected" = "A previous Apple purchase could not be verified. Try Restore Purchases. If the issue continues, contact support. No new purchase was started.";
+"iap.preflight.history_limit" = "Your Apple subscription history could not be checked. Please contact support. No purchase was started.";
+"iap.preflight.recheck" = "Subscription information has changed or the check has expired. Tap subscribe again. No purchase was started.";
+"iap.preflight.account_conflict" = "This Apple subscription is linked to another LobsterAI account. Sign in to the original account or contact support. No purchase was started.";
+"iap.preflight.review_required" = "We could not confirm which account owns this Apple subscription. Tap Restore Purchases to sync your subscription history. If the issue persists, contact support. No purchase was started.";
+"iap.preflight.unavailable" = "The subscription check is temporarily unavailable. Please try again later. No purchase was started.";
+"iap.support.account_conflict" = "Apple reported a successful purchase, but an account ownership conflict is preventing activation. Do not purchase again. Contact support with the reference below.";
+"iap.support.unverified" = "Subscription ownership has not been confirmed, so benefits are not yet active. Do not purchase again. Contact support with the reference below.";
+"iap.support.verification" = "Your subscription needs further verification before benefits can be activated. Do not purchase again. Contact support with the reference below.";
+
+"任务状态暂未更新，请稍后查看。" = "Task status has not been updated yet. Please check again shortly.";
+"尚未获取错误详情，请在电脑查看。" = "Error details are not available yet. Please check your computer.";
+
+/* Task activity window */
+"remote.activity.showEarlier" = "Show %lld earlier steps";
+"remote.activity.hideEarlier" = "Hide earlier steps";
+"remote.activity.showEarlierThinking" = "Show earlier thinking";
+"remote.activity.thinking" = "Thinking";
+"remote.activity.thinkingPhases" = "Thinking|Analyzing|Sorting out the details|Planning the next step|Moving ahead";
+"remote.activity.waitingLong" = "The model is still responding. This may take a little longer…";
+"remote.activity.waitEngineReady" = "Waiting for the AI engine to be ready…";
+"remote.activity.executing" = "Working";
+
+/* Activity context notices */
+"remote.activity.compaction.running" = "Compacting context";
+"remote.activity.compaction.retrying" = "Retrying context compaction";
+"remote.activity.compaction.failed" = "Context compaction failed";
+"remote.activity.compaction.completed" = "Context compacted";
+"remote.activity.compaction.notice" = "Context compaction";
+
+/* Remote historical status and read recovery */
+"状态待确认" = "Awaiting status confirmation";
+
+/* Conversation status fallbacks */
+"本次任务已停止" = "This task has stopped";
+"已生成的内容已保留。" = "Generated content has been kept.";
+"任务正在等待确认" = "This task is waiting for confirmation";
+"请在电脑端查看并处理确认事项。" = "Open the desktop app to review and handle the confirmation.";
+"正在获取确认内容，请稍候；也可在电脑端查看。" = "Retrieving confirmation details. Please wait, or check the desktop app.";
+"暂时无法确认任务状态" = "Unable to confirm the task status";
+"请稍后查看，或在电脑端确认任务进展。" = "Check again shortly, or check progress in the desktop app.";
+
+"login.consent.title" = "Terms and Privacy";
+"login.consent.accept_login" = "Agree and Log In";
+"login.consent.decline" = "Disagree";
+
+// Model pricing catalog
+"pricing.title" = "Models & pricing";
+"pricing.category" = "Model category";
+"pricing.text" = "Text";
+"pricing.image" = "Images";
+"pricing.video" = "Video";
+"pricing.load_failed" = "Unable to load the model catalog. Please retry.";
+"pricing.empty" = "No models available";
+"pricing.conversion" = "Rate: ¥1 = %@ credits";
+"pricing.vision" = "Image input";
+"pricing.thinking" = "Reasoning";
+"pricing.priority" = "Subscription priority";
+"pricing.free" = "Limited-time free";
+"pricing.timed" = "Time-based pricing";
+"pricing.tiered" = "Tiered pricing";
+"pricing.token_unit" = "Credits / million tokens";
+"pricing.peak" = "Peak period";
+"pricing.offpeak" = "Off-peak period";
+"pricing.input" = "Input";
+"pricing.output" = "Output";
+"pricing.cache" = "Cache hit";
+"pricing.amount" = "%@ credits / %@";
+"pricing.unspecified_unit" = "unit unavailable";
+"pricing.audio" = "With audio";
+"pricing.no_audio" = "Without audio";
+"pricing.reference" = "With reference";
+"pricing.video_input" = "With video input";
+"pricing.no_video_input" = "Without video input";
+"pricing.day.MONDAY" = "Monday";
+"pricing.day.TUESDAY" = "Tuesday";
+"pricing.day.WEDNESDAY" = "Wednesday";
+"pricing.day.THURSDAY" = "Thursday";
+"pricing.day.FRIDAY" = "Friday";
+"pricing.day.SATURDAY" = "Saturday";
+"pricing.day.SUNDAY" = "Sunday";
+"pricing.headline" = "Choose the right model for you";
+"pricing.subtitle" = "Compare the capabilities and prices of LobsterAI text, image, and video models to find the right fit for your workflow.";
+
+"pricing.current" = "Current";
+"pricing.range" = "%@ < Input ≤ %@ tokens";
+"pricing.range_open" = "Input > %@ tokens";
+"pricing.range_first" = "Input ≤ %@ tokens";
+
+// Daily check-in
+"checkin.title" = "Daily credit gift";
+"checkin.claim" = "Claim now";
+"checkin.claiming" = "Claiming…";
+"checkin.claimed" = "Claimed today";
+"checkin.failed" = "Unable to claim credits. Please try again.";
+"checkin.changed" = "The activity has changed or ended. Please try again.";
+
+"pricing.default_tier" = "Standard";
+"checkin.login" = "Log in to claim daily credits";
+"checkin.unavailable" = "No reward is currently available.";
+"checkin.received" = "Reward received";
+
+"checkin.reward" = "+%@ credits";
+
+"checkin.validity_days" = "Valid for %@ days";
+
+"checkin.already_claimed" = "Already claimed today";
+
+"remote.model.change.warning" = "Switching models during a conversation may affect response quality and increase credit usage.";
+
+
+"remote.model.change.pending" = "Model changed from %@ to %@";
+
+"修改内容" = "Changes";
+
+"remote.model.change.hint" = "Switching models may invalidate the context cache and increase credit usage. A different context window may require compressing conversation history, which can affect response quality.";
+
+"收起键盘" = "Hide keyboard";
+
+"正在确认删除请求的处理结果，请稍候。" = "Checking the deletion request. Please wait.";
+"删除请求已受理，电脑将自动执行，无需在电脑上确认。" = "Deletion requested. Your computer will process it automatically; no confirmation on the computer is needed.";
+
+"任务状态已变化，删除尚未完成。" = "The task state changed. Deletion has not completed.";
+
+"任务已删除" = "Task deleted";
+
+"删除暂时受阻，尚未完成。" = "Deletion is currently blocked and has not completed.";
+"删除未能完成，请重试。" = "Deletion did not complete. Please try again.";
+
+// Photo library media import
+"attachment.album" = "Photos & videos";
+"attachment.import.title" = "Importing photos and videos";
+"attachment.import.message" = "Reading your selection. Items in iCloud may need to download. Please wait, or cancel and select again.";
+"attachment.import.failedTitle" = "Some items could not be imported";
+"attachment.import.failed" = "%lld items could not be read or timed out. Successfully imported items were kept. Check your connection and device storage, then select those items again.";
+"attachment.import.allFailedTitle" = "Could not import your selection";
+"attachment.import.allFailed" = "The selected items could not be read or timed out. Check your connection and device storage, then select them again.";
+
+// Local task search
+"search.placeholder" = "Search tasks";
+"search.clear" = "Clear search";
+"search.recent" = "Recent tasks";
+"search.results" = "Search results";
+"search.scope" = "Searches tasks synced to this device";
+"search.no_recent" = "No local tasks yet";
+"search.no_results" = "No matching tasks";
+"search.no_results_hint" = "Try different keywords or separate multiple terms with spaces.";
+"search.retry" = "Retry";
+"search.failed" = "Could not read local tasks. Try again.";
+"search.unavailable" = "Local tasks are unavailable. Try again later.";
+"search.open_failed" = "Unable to open task";
+"search.removed" = "This task was deleted or is no longer available.";
+
+/* Agent groups in the drawer */
+"drawer.agent.empty" = "No tasks yet";
+"drawer.agent.showMore" = "Show more";
+"drawer.agent.retry" = "Retry";
+"drawer.agent.collapsed" = "Collapsed";
+"drawer.agent.expanded" = "Expanded";
+
+"收起代码" = "Collapse code";
+
+"展开代码" = "Expand code";
+
+"自动换行" = "Word wrap";
+
+"全屏阅读" = "Full-screen reader";
+
+"复制代码" = "Copy code";
+
+"代码" = "Code";
+
+"选择设备" = "Select computer";
+
+"网络不可用，显示上次同步的电脑状态" = "Offline. Showing the last synced computer status.";
+
+"正在刷新电脑列表…" = "Refreshing computers…";
+
+"暂无电脑，请先在设备管理中连接电脑" = "No computers yet. Connect one in device management.";
+
+"设备信息正在同步，请稍后重试" = "Computer information is syncing. Please try again shortly.";
+
+"电脑尚未同步所选 Agent 的新建任务配置。请在电脑端确认该 Agent 可用并完成同步后重试。" = "The computer has not synced the selected Agent’s new-task configuration. Check that the Agent is available on the computer and let it finish syncing, then try again.";
+
+"Agent 目录尚未同步完成，请稍后重试。" = "The Agent catalog has not finished syncing. Please try again shortly.";
+
+/* Agent settings (local UI) */
+"助手身份" = "Assistant Identity";
+"助手性格" = "Assistant Personality";
+"协作" = "Collaboration";
+"关于你" = "About You";
+"定义助手是谁，包括名字、角色定位和能力范围。" = "Define who the assistant is, including its name, role, and capabilities.";
+"助手的性格、语气和行为准则。会强制助手遵循此设定。" = "The assistant’s personality, tone, and behavioral rules. The assistant is required to follow these settings.";
+"关于你自己的信息（姓名、偏好等），助手会记住你。" = "Information about you (name, preferences, etc.) that the assistant will remember.";
+"选中后，当前 Agent 可以把任务交给这些 Agent 协助完成。" = "The current Agent can delegate tasks to the Agents selected here.";
+"未保存的更改" = "Unsaved Changes";
+"离开后，当前 Agent 设置中的修改将丢失。" = "Your Agent setting changes will be lost if you leave.";
+"放弃更改" = "Discard Changes";
+"继续编辑" = "Keep Editing";
+"允许调用的 Agent" = "Allowed Agents";
+"支持 Markdown 格式，可用中文或英文书写" = "Supports Markdown. Write in Chinese or English.";
+"暂无其他已启用 Agent" = "No other enabled Agents";
+"保存" = "Save";
+
+"暂无可用模型，请连接电脑并刷新模型列表。" = "No models available. Connect to your computer and refresh the model list.";
+
+/* Storage maintenance */
+"storage.title" = "Storage";
+"storage.available" = "Available to clean";
+"storage.scope" = "Only app data that can be safely cleaned on this device, excluding the app itself.";
+"storage.files" = "File cache";
+"storage.files.detail" = "Local copies of task outputs and conversation attachments. Downloading again may require the source device to be online and the original file to remain available.";
+"storage.temporary" = "Temporary files";
+"storage.temporary.detail" = "Expired sharing, feedback upload and media transfer files.";
+"storage.logs" = "Diagnostic logs";
+"storage.logs.detail" = "Used to troubleshoot connection, runtime and payment issues. Automatically rotated with a 7-day retention policy.";
+"storage.logs.clear" = "Clear logs";
+"storage.cache.clear" = "Clear cache";
+"storage.working" = "Working…";
+"storage.calculating" = "Calculating…";
+"storage.unknown" = "Unavailable";
+"storage.logs.confirm" = "Clearing existing logs may affect troubleshooting.";
+"storage.cache.confirm" = "Files will need to be downloaded again. Drafts and pending content are preserved.";
+"storage.freed" = "Cleaned %@";
+"storage.clear.partial" = "Some files could not be cleared. Please try again later.";
+"storage.clear.failed" = "Logs could not be fully cleared. Please try again later.";
+"storage.logs.busy" = "Logs are being shared or used for feedback. Try again when that finishes.";
+"storage.scan.failed" = "Some storage could not be measured. Please try again.";
+
+"就绪" = "Ready";
+
+"等待执行" = "Waiting to run";
+
+"正在回复" = "Responding";
+
+"等待同步或确认" = "Waiting for sync or confirmation";
+
+"storage.temporary.confirm" = "Expired temporary files will be cleared without affecting normal use.";
+
+"storage.clear" = "Clear";
+
+"storage.logs.action" = "Clear";
+
+"storage.conversations" = "Conversation cache";
+"storage.conversations.clear" = "Clear conversation cache";
+"storage.conversations.detail" = "Locally saved messages and execution records. Opening a conversation again requires syncing.";
+"storage.conversations.confirm" = "Clear local conversation cache without deleting remote records. Viewing it again requires syncing.";
+"storage.all.clear" = "Clear all caches";
+"storage.all.confirm" = "Clear local conversation and file caches. Remote records, drafts and pending content are preserved.";
+"storage.conversations.failed" = "Conversation cache could not be cleared. Please try again later.";
+"storage.conversations.compaction" = "Conversation cache was cleared. Some database space has not yet been reclaimed.";
+
+"pricing.multiplier_accessibility" = "Cost multiplier %@";
+
+/* Help & Feedback */
+"help.title" = "Help & Feedback";
+"help.resources" = "Get Help";
+"help.manual" = "User Manual";
+"help.manual.description" = "Learn about LobsterAI features and how to use them";
+"help.community" = "Official Community";
+"help.community.description" = "Join the official community and share tips with other users";
+"help.contact" = "Contact Us";
+"help.feedback.description" = "Tell us about issues you encounter and help improve LobsterAI";
+"help.email" = "Contact Email";
+"help.email.description" = "Email us with other questions or partnership inquiries";
+"help.copy" = "Copy";
+"help.copied" = "Copied";
+"help.copy_email" = "Copy contact email";
+"help.external_hint" = "Opens in your browser";
+"help.open_failed" = "Unable to open the link. Please try again later.";
+
+"请在电脑端授权此手机查看 Agent 设置。" = "Authorize this phone to view Agent settings on your computer.";
+
+"当前环境暂不支持查看设置，请更新电脑端后重试。" = "Settings are not available in this environment. Update the desktop app and try again.";
+
+"电脑已离线，请连接电脑后重试。" = "Your computer is offline. Connect it and try again.";
+
+"读取过于频繁，请稍后重试。" = "Too many requests. Please try again later.";
+
+"电脑正在处理其他操作，请稍后重试。" = "Your computer is busy. Please try again later.";
+
+"此项设置需要在电脑端查看或处理。" = "View or manage this setting on your computer.";
+
+"内容较长，请在电脑端查看。" = "This content is too long to display here. View it on your computer.";
+
+"暂时无法读取设置，请稍后重试。" = "Unable to load settings. Please try again later.";
+
+"请连接电脑后查看 Agent 设置。" = "Connect your computer to view Agent settings.";
+
+"读取超时，请确认电脑在线后重试。" = "The request timed out. Check that your computer is online and try again.";
+
+"内容已过期，请刷新查看。" = "This content has expired. Refresh to view it again.";
+
+"查看电脑端设置，如需修改请前往电脑端。" = "View your desktop settings here. Make changes on your computer.";
+
+"正在从电脑读取…" = "Loading from your computer…";
+
+"主助手使用这台电脑的共享配置。" = "The main Agent uses shared settings on this computer.";
+
+"读取时间" = "Read at";
+
+"更新时间" = "Updated at";
+
+"助手记忆" = "Agent memory";
+
+"尚未配置默认模型" = "No default model configured";
+
+"默认模型暂不可用，请在电脑端查看。" = "The default model is unavailable. Check it on your computer.";
+
+"已配置默认模型，请在电脑端查看详情。" = "A default model is configured. View its details on your computer.";
+
+"继承电脑端默认配置" = "Uses the desktop defaults";
+
+"思考等级" = "Thinking level";
+
+"不可用的 Agent" = "Unavailable Agent";
+
+"尚未配置协作 Agent" = "No collaborating Agents configured";
+
+"需在电脑端管理" = "Manage on your computer";
+
+"协作成员暂无法显示" = "Collaborators cannot be shown";
+
+"部分协作成员暂不可见" = "Some collaborators are hidden";
+
+"已配置协作，但部分成员暂不可见。请在电脑端查看完整配置。" = "Collaboration is configured, but some members are hidden. View the full configuration on your computer.";
+
+"部分协作配置需要在电脑端查看或处理。" = "Some collaboration settings need to be viewed or managed on your computer.";
+
+"电脑端尚未创建此项内容。" = "This content has not been created on your computer.";
+
+"此项内容为空。" = "This content is empty.";
+
+"刷新" = "Refresh";
+
+"当前服务尚未开放设置同步。你仍可在电脑端查看，服务就绪后再刷新。" = "Settings sync is not available on the service yet. View settings on your computer and refresh once the service is ready.";
+
+"这台电脑尚未启用设置同步。请在电脑端更新并重新连接。" = "Settings sync is not enabled on this computer. Update the desktop app and reconnect.";
+
+"正在连接电脑。请稍后刷新，或返回首页检查连接状态。" = "Connecting to your computer. Refresh shortly, or return home to check the connection.";
+
+"设置同步暂不可用，请在电脑端查看。" = "Settings sync is unavailable. View settings on your computer.";
+
+"设置同步尚未开放" = "Settings sync is not available yet";
+
+"电脑端尚未就绪" = "Desktop is not ready";
+
+"等待电脑连接" = "Waiting for your computer";
+
+"需要电脑授权" = "Computer authorization required";
+"设备识别码" = "Device code";
+"设备识别码 %@" = "Device code %@";
+"此设备" = "This device";
+
+"暂时无法读取" = "Unable to load right now";
+
+"电脑端设置 · 只读" = "Desktop settings · Read only";
+"查看此 Agent 在电脑上的设置。" = "View this agent’s settings from your computer.";
+"电脑端设置" = "Desktop settings";
+"仅授权查看" = "View access only";
+"已授权直接设置" = "Direct changes authorized";
+"已授权通过对话修改" = "Changes through chat authorized";
+
+"重新检查" = "Check again";
+
+"本轮积分" = "Turn credits";
+
+"任务积分" = "Task credits";
+
+"已统计" = "Recorded";
+
+"部分统计" = "Partially recorded";
+
+"暂未统计" = "Not yet recorded";
+
+"统计中" = "Updating";
+
+"统计未完成" = "Recording incomplete";
+
+"暂无可展示的积分记录" = "No credit records available yet";
+
+"离线 · 显示上次同步结果" = "Offline · Last synced result";
+
+"积分由电脑端同步，统计可能延迟。个人与团队积分分别展示。" = "Credits sync from your desktop and may be delayed. Personal and team credits are shown separately.";
+
+"个人积分" = "Personal credits";
+
+"团队积分" = "Team credits";
+
+"积分来源待确认" = "Credit source unconfirmed";
+
+"profile.haptics.title" = "Haptic Feedback";
+"在与此 Agent 的对话中提出修改，完成后重新打开此页。" = "Ask for changes in a chat with this agent, then reopen this screen.";
+"正在等待电脑确认保存…" = "Waiting for your computer to confirm the save…";
+"设置已保存" = "Settings saved";
+"设置未保存，请刷新后重试。" = "Settings were not saved. Refresh and try again.";
+"保存结果尚未确认，请刷新以继续检查。" = "The save is unconfirmed. Refresh to check again.";
+"设置已在电脑端更新，请刷新后再保存。" = "Settings changed on your computer. Refresh before saving.";
+"编辑" = "Edit";
+"请选择模型" = "Select a model";
+"默认模型" = "Default model";
+"更改模型" = "Change model";
+"协作成员" = "Collaborators";
+"管理协作" = "Manage collaborators";
+"选择要参与协作的 Agent。" = "Select the agents that can collaborate.";
+"恢复默认" = "Use default";
+"暂无可选的协作成员" = "No collaborators available";
+
+/* Desktop execution step labels */
+"正在搜索「%@」" = "Searching \"%@\"";
+"搜索了「%@」" = "Searched \"%@\"";
+"正在更新任务清单" = "Updating the task list";
+"更新了任务进度" = "Updated progress";
+"更新了任务进度 %lld/%lld" = "Updated progress %lld/%lld";
+"正在等待命令输出" = "Waiting for command output";
+"查看了命令输出" = "Checked command output";
+"正在操作后台命令" = "Managing a background command";
+"操作了后台命令" = "Managed a background command";
+"正在查看 %lld 张图片" = "Viewing %lld images";
+"查看了 %lld 张图片" = "Viewed %lld images";
+"正在查看图片 %@" = "Viewing %@";
+"查看了图片 %@" = "Viewed %@";
+"正在查看图片" = "Viewing an image";
+"查看了图片" = "Viewed an image";
+"生成了视频" = "Generated a video";
+"生成了图片" = "Generated an image";
+"视频生成中..." = "Generating video...";
+"图片生成中..." = "Generating image...";
+"等待子 Agent 完成" = "Waiting for subagents";
+
+"正在修改 %@" = "Editing %@";
+"正在修改文件" = "Editing a file";
+
+/* Conversation image sharing */
+"conversation.share.unavailable" = "Full content is unavailable. Go back and try again.";
+"conversation.share.changed" = "The conversation has changed. Go back and select again.";
+"conversation.share.timeout" = "Preparing the image timed out. Go back and try again.";
+"conversation.share.failed" = "Could not generate the image. Go back and try again.";
+"conversation.share.too_large" = "This selection is too large. Go back, select fewer messages, and try again.";
+"conversation.share.image_failed" = "Could not load an image. Go back and try again.";
+"conversation.share.generating" = "Creating image";
+"conversation.share.preparing" = "Preparing content";
+"conversation.share.rendering" = "Preparing layout";
+"conversation.share.share" = "Share image";
+"conversation.share.wait" = "Longer conversations may take a moment.";
+"conversation.share.cancel_generation" = "Cancel";
+"conversation.share.generate" = "Create image";
+"conversation.share.select_title" = "Select content";
+"conversation.share.preview_title" = "Share preview";
+"conversation.share.selected_count" = "%d messages selected";
+"conversation.share.select_all" = "Select all";
+"conversation.share.select_message" = "Select message";
+"conversation.share.selected" = "Selected";
+"conversation.share.unselected" = "Not selected";
+"conversation.share.full_content" = "Full content will be loaded when creating the image";
+"conversation.share.not_available" = "This message is not available for sharing yet";
+"conversation.share.image_preview" = "Conversation image preview";
+"conversation.share.disclaimer" = "AI-generated content, for reference only";
+"conversation.share.entry" = "Share conversation";
+"conversation.share.me" = "Me";
+"conversation.share.back" = "Back";
+
+"conversation.share.assistant" = "LobsterAI";
+"conversation.share.detail_title" = "View image";
+"conversation.share.selection_hint" = "Only selected content is shared. Questions and answers can be selected separately.";
+"conversation.share.scroll_hint" = "Scroll to view the full image";
+"conversation.share.zoom_hint" = "Zoom in";
+"conversation.share.preparation_hint" = "Longer conversations may take a moment.";
+"conversation.share.step_content" = "Prepare content";
+"conversation.share.step_layout" = "Prepare layout";
+"conversation.share.step_image" = "Create image";
+"conversation.share.step_done" = "Done";
+"conversation.share.step_active" = "In progress";
+"conversation.share.step_failed" = "Incomplete";
+"conversation.share.step_waiting" = "Waiting";
+"conversation.share.cancel_hint" = "You can cancel at any time. Your selection will be kept.";
+"conversation.share.export_date" = "%@ · Shared conversation";
+
+"iap.status.processing" = "Purchase in progress";
+"iap.status.check" = "Refresh purchase status";
+"iap.status.checking" = "Checking status…";
+"iap.status.pending" = "The subscription is still being processed or reviewed. Please check again later.";
+"iap.status.updated" = "Subscription status updated.";
+"iap.membership.status_stale" = "Your membership status hasn't been updated yet.";
+"iap.change.check_schedule" = "Refresh subscription status";
+"iap.change.check_renewal" = "Refresh subscription status";
+"iap.change.renewal_pending" = "Checking renewal status";
+"iap.change.renewal_syncing" = "Your plan will appear here once your renewal is confirmed.";
+"iap.change.schedule_syncing" = "We’re checking which plan will renew next. You can keep using your current plan.";
+"iap.change.schedule_unavailable" = "We couldn’t confirm which plan will renew next. Refresh later or check your subscriptions in the App Store.";
+
+"iap.restore.account_conflict" = "Some subscriptions are linked to another app account and could not be restored to this account. Sign in to the original app account to restore them.";
+
+/* Agent settings connection and conversation changes */
+"暂时无法连接设置" = "Cannot connect to settings yet";
+"请确认手机和电脑登录了同一账号，并保持电脑端在线，然后重试。若仍无法连接，请更新电脑端；旧版电脑如有手机授权提示，请先完成确认。" = "Make sure your phone and computer are signed in to the same account and the desktop app is online, then try again. If this continues, update the desktop app. Older versions may ask you to approve phone access on your computer.";
+"正在连接电脑上的设置…" = "Connecting to settings on your computer…";
+"正在读取设置…" = "Loading settings…";
+"已保存" = "Saved";
+"未保存" = "Not saved";
+"查看和修改此助手在电脑上的设置。" = "View and change this assistant’s settings on your computer.";
+"助手设置" = "Assistant Settings";
+"电脑端助手" = "Desktop Assistant";
+"角色与规则" = "Role & Rules";
+"基础配置" = "Basic Settings";
+"记忆与画像" = "Memory & Profile";
+"查看定位、做事方式与输出风格" = "View role, workflow, and output style";
+"新建对话时默认使用" = "Default model for new chats";
+"允许参与协作的其他助手" = "Other assistants this agent can work with";
+"助手在长期协作中记住的内容" = "Facts and preferences remembered over time";
+"你的身份背景与偏好设置" = "Your background and communication preferences";
+"未配置" = "Not set";
+"agentSettings.collaboratorCount" = "%d selected";
+
+"如需修改，请在与这个 Agent 的对话中告诉它你的要求。" = "To make changes, tell this Agent what you need in your conversation with it.";
+
+/* Model picker access */
+"remote.model.subscription_required" = "Unlock with a subscription";
+"remote.model.subscription_message" = "This model requires an active subscription. You can also continue with another available model.";
+"remote.model.access_required" = "Model unavailable";
+"remote.model.access_message" = "Your account currently cannot use “%@”. View subscription plans or choose another available model.";
+"remote.model.view_subscription" = "View plans";
+"remote.model.choose_another" = "Switch model";
+"remote.model.locked" = "Locked";
+"remote.model.subscription_hint" = "Show subscription information without changing the current model.";
+
+/* Billing and invoices */
+"billing.title" = "Billing & invoices";
+"billing.available" = "Available to invoice";
+"billing.paid" = "Total paid";
+"billing.issuedOrders" = "Invoiced orders";
+"billing.records" = "Payment history";
+"billing.batch" = "Batch invoice";
+"billing.empty" = "No billing records yet";
+"billing.helpTitle" = "About invoices";
+"billing.scope" = "Request invoices here for orders paid through Youdao. For questions about App Store subscription invoices, contact Apple Support.";
+"billing.appleHistory" = "View Apple purchase history";
+"billing.appleSupport" = "Contact Apple Support";
+"billing.applePhone" = "Apple Support %@";
+"billing.selectAll" = "Select all";
+"billing.continue" = "Request invoice";
+"billing.selectedCount" = "Selected: %d";
+"billing.partiallySelected" = "Partially selected";
+"billing.orderNumber" = "Order %@";
+"billing.first50" = "Select first 50";
+"billing.checkout" = "Request invoice (%d orders · %@)";
+"billing.unissued" = "Not invoiced";
+"billing.processing" = "Processing";
+"billing.issued" = "Issued";
+"billing.failed" = "Invoice failed";
+"billing.unknown" = "Status unconfirmed";
+"billing.order" = "Payment";
+"billing.apply" = "Request invoice";
+"billing.detail" = "Invoice details";
+"billing.form" = "Invoice information";
+"billing.amount" = "Invoice amount";
+"billing.orderCount" = "Orders included: %d";
+"billing.headerType" = "Bill to";
+"billing.personal" = "Individual";
+"billing.enterprise" = "Business";
+"billing.invoiceType" = "Invoice type";
+"billing.ordinary" = "Standard invoice";
+"billing.special" = "Special VAT invoice";
+"billing.header" = "Invoice title";
+"billing.nameHint" = "Full name";
+"billing.companyHint" = "Registered company name";
+"billing.tax" = "Tax identification number";
+"billing.taxHint" = "15–20 letters or digits";
+"billing.email" = "Delivery email";
+"billing.emailHint" = "Email address";
+"billing.submit" = "Submit invoice request";
+"billing.submitted" = "Invoice request submitted";
+"billing.delivery" = "Your invoice will be sent to the email address you provided once issued.";
+"billing.invoiceNo" = "Invoice request number";
+"billing.refresh" = "Return and refresh bills";
+"billing.invalid.orders" = "Refresh your bills and select eligible orders again.";
+"billing.invalid.name" = "Enter an invoice title of up to 200 characters.";
+"billing.invalid.tax" = "Enter a tax ID containing 15–20 letters or digits.";
+"billing.invalid.email" = "Enter a valid email address.";
+"billing.nameTooLong" = "Enter an invoice title of up to 200 characters.";
+"billing.taxRequired" = "Enter the business tax ID.";
+"billing.loginExpired" = "Your session has expired. Return to billing and sign in again.";
+"billing.resultUnknown" = "We couldn’t confirm whether your request was received. Check the order status before trying again.";
+"billing.verify" = "Check order status";
+"billing.verifying" = "Checking orders…";
+"billing.submitting" = "Submitting…";
+"billing.canResubmit" = "The selected orders are still eligible. You can submit your request again.";
+"billing.originalPrice" = "Original price";
+"billing.discountPrice" = "Discounted price";
+"billing.totalInvoiceable" = "Total eligible amount";
+
+"iap.preflight.sync_action" = "Check purchases and continue";
+"iap.preflight.check_history" = "Check Apple Purchase History";
+"iap.preflight.incomplete_notice" = "Some Apple purchases could not be verified. Sync your purchase history, then choose whether to subscribe.";
+"iap.preflight.sync_notice" = "After we check your purchases, the App Store will ask you to confirm.";
+
+"drawer.logged_out.title" = "Sign in to sync tasks";
+"drawer.logged_out.subtitle" = "Sync progress and run remote tasks anytime.";
+"drawer.logged_out.action" = "Sign In";
+"cloud.target.picker" = "Select execution location";
+"cloud.target.title" = "Run in cloud";
+"cloud.target.subtitle" = "No computer connection needed";
+"cloud.admission.unavailable" = "New cloud tasks are temporarily unavailable";
+"cloud.auth.unavailable" = "Cloud sign-in is temporarily unavailable";
+"cloud.skills.title" = "Skills";
+"cloud.model.title" = "Cloud models";
+"cloud.picker.loadingChip" = "Loading models";
+"cloud.location.unsupported" = "Cloud execution isn’t available in this environment";
+"cloud.location.connecting" = "Connecting to the cloud…";
+"cloud.location.refresh" = "Refresh locations";
+"cloud.picker.unavailableChip" = "Models unavailable";
+"cloud.picker.historyAvailable" = "View cloud tasks";
+"cloud.picker.loading" = "Loading cloud options…";
+"cloud.picker.offline" = "Couldn’t connect";
+"cloud.picker.offlineHint" = "Check your connection and try again";
+"cloud.picker.auth" = "Sign-in required";
+"cloud.picker.authHint" = "Sign in again and retry";
+"cloud.picker.service" = "Cloud service unavailable";
+"cloud.picker.serviceHint" = "Please try again later";
+"cloud.picker.empty" = "No models available";
+"cloud.picker.emptyHint" = "Your account currently has no models available for cloud chats";
+"cloud.picker.refreshFailed" = "Refresh failed. Showing the last loaded list";
+"cloud.picker.refreshModels" = "Refresh model list";
+"cloud.picker.sendFailed" = "Cloud request incomplete";
+"cloud.picker.reviewModel" = "The available models changed. Check your selection and send again.";
+"cloud.picker.tryLater" = "Please try again later.";
+"cloud.picker.noUpload" = "Attachments are unavailable for this cloud configuration. Remove them to send.";
+"cloud.model.empty" = "No models are available for this agent";
+"cloud.history.title" = "Cloud tasks";
+"cloud.history.empty" = "No cloud tasks yet";
+"drawer.cloud.emptySubtitle" = "Start a chat on Home to create a task.";
+"cloud.history.emptySubtitle" = "Start a conversation on Home and your cloud tasks will appear here.";
+"cloud.history.more" = "Load more";
+"cloud.history.messages" = "Messages";
+"cloud.history.tools" = "Tool calls";
+"cloud.history.questions" = "Questions";
+"cloud.history.artifacts" = "Files";
+"cloud.history.search" = "Search loaded cloud tasks";
+"cloud.history.full" = "Load full content";
+"cloud.delete.message" = "After deletion, you can no longer view this cloud task’s conversation history.";
+"cloud.control.stop" = "Stop this run";
+"cloud.turn.followup" = "Continue this task";
+"cloud.turn.send" = "Send";
+"cloud.answer.input" = "Enter your answer";
+"cloud.answer.submit" = "Submit";
+"cloud.files.originals" = "View original attachments";
+"cloud.files.remove" = "Remove %@";
+"cloud.files.preparing" = "Preparing attachments…";
+"cloud.files.uploading" = "Uploading attachment %lld of %lld…";
+"cloud.files.unusable" = "The upload is no longer available. Try sending again.";
+"cloud.files.tooLarge" = "“%1$@” exceeds the %2$@ per-file limit. Remove or replace it.";
+"cloud.files.totalTooLarge" = "The files exceed the %@ total limit. Remove some files and try again.";
+"cloud.turn.changed" = "The task or its options changed. Review your selections and try again.";
+"cloud.turn.sending" = "Sending…";
+"表格" = "Table";
+"复制表格" = "Copy table";
+"下载表格" = "Download table";
+"本地保存" = "Save to Files";
+"转存图片" = "Save as Image";
+"其他" = "More";
+"已保存到相册" = "Saved to Photos";
+"保存图片失败，请检查相册权限" = "Couldn't save image. Check Photos permission.";
+"cloud.run.queued" = "Queued";
+"cloud.queue.starting" = "Getting ready to start your task";
+"cloud.queue.recovering" = "Waiting for the cloud service to recover";
+"cloud.queue.oneAhead" = "1 of your tasks is ahead in the queue";
+"cloud.queue.ahead" = "%ld of your tasks are ahead in the queue";
+"cloud.queue.otherTasks" = "Waiting for another task to finish";
+"cloud.queue.busy" = "Cloud service is busy. Your task is queued.";
+"cloud.run.stopping" = "Stopping";
+"cloud.more.messages" = "Show earlier messages";
+"cloud.more.tools" = "Show more tool calls";
+"cloud.more.questions" = "Show more questions";
+"cloud.more.artifacts" = "Show more files";
+"cloud.detail.unavailable" = "Couldn’t load the task. Try again later";
+"cloud.detail.missing" = "This task is no longer available";
+"cloud.action.failed" = "Couldn’t complete the action. Try again later";
+"cloud.run.preparing" = "Preparing";
+"cloud.run.reconciling" = "Checking the result";
+"cloud.tool.read" = "Read file";
+"cloud.tool.write" = "Update file";
+"cloud.tool.unknown" = "Result unconfirmed";
+"cloud.tool.ended" = "Task ended before the tool result was confirmed";
+"cloud.list.unavailable" = "Couldn’t load tasks. Try again later";
+
+"cloud.answer.changed" = "This question has changed. Check the latest question before answering";
+"cloud.run.persisting" = "Saving";
+"cloud.turn.historyOnly" = "You can view this conversation. Start a new task to continue.";
+"cloud.turn.queueTimeout" = "This task timed out in the queue. Start a new task to try again.";
+"cloud.turn.historyLimit" = "This task reached its storage limit. Start a new task to continue";
+
+"history.source.cloud" = "Cloud";
+"cloud.search.scope" = "Search covers loaded cloud tasks";
+"history.source.switch" = "Switch history source";
+
+"云端沙箱就绪" = "Cloud sandbox ready";
+"今天" = "Today";
+"同步中…" = "Syncing…";
+"在线 · 管理电脑" = "Online · Manage computers";
+"展开回答" = "Answer";
+"收起查看上下文" = "Collapse to view chat";
+"昨天" = "Yesterday";
+"更早" = "Earlier";
+"最近 7 天" = "Last 7 Days";
+"点击连接或管理电脑" = "Tap to connect or manage computers";
+"用量明细" = "Usage";
+"离线 · 管理电脑" = "Offline · Manage computers";
+"设备管理" = "Devices";
+"进行中" = "In Progress";
+"连接电脑或切换云端开始任务" = "Connect a computer or switch to Cloud";
+"选择工作空间" = "Select Workspace";
+"需要你的确认" = "Action Needed";
+"偏好设置" = "Preferences";
+"升级" = "Upgrade";
+"升级解锁更多积分与权益" = "Upgrade for more credits and benefits";
+"展开全部 (%lld)" = "Show all (%lld)";
+"收起" = "Collapse";
+"暂无消耗记录" = "No usage records yet";
+
+/* Clear cache confirmation modal */
+"storage.clear_dialog.summary" = "Clears the following local cache data (%@ total):";
+"storage.clear_dialog.empty_summary" = "No local cache to clear right now. The following data can be cleared here when stored:";
+"storage.clear_dialog.scanning_summary" = "Calculating cache size. Clearing covers the following local data:";
+"storage.clear_dialog.conversations_hint" = "Locally cached messages and run records; re-syncs when reopened";
+"storage.clear_dialog.files_hint" = "Local copies of task outputs and attachments; re-downloads when needed";
+"storage.clear_dialog.temporary_hint" = "Expired share, feedback upload, and media transfer files";
+"storage.clear_dialog.preserved_note" = "Cloud and remote records, sign-in state, drafts, and pending content are preserved.";
+"storage.clear_dialog.confirm" = "Clear Cache";
+"storage.clear_dialog.done_detail" = "Cleaned %@ (conversation, file & temp cache)";
+
+/* Privacy & Permissions */
+"profile.permission.section_title" = "System Permissions";
+"profile.permission.section_footer" = "Manage permissions anytime in iOS Settings.";
+"profile.permission.photos.hint" = "Send photos, videos, and feedback screenshots";
+"profile.permission.camera.hint" = "Take and send photos in chats";
+"profile.permission.microphone.hint" = "Voice input and speech-to-text";
+"profile.permission.status.allowed" = "Allowed";
+"profile.permission.status.limited" = "Limited";
+"profile.permission.status.denied" = "Off";
+"profile.privacy.analytics_section_title" = "Data & Privacy";
+
+/* Drawer Agents, Timeline & Agent Space */
+"drawer.workspace.cloudReady" = "Ready";
+"drawer.workspace.unconnected" = "Not Connected";
+"drawer.agents.sectionTitle" = "My Agents";
+"drawer.agents.allCount" = "All (%lld)";
+"drawer.agents.showMoreCount" = "View %lld more agents";
+"drawer.agents.allTitle" = "My Agents";
+"drawer.agents.searchPlaceholder" = "Search agents";
+"drawer.agents.searchEmpty" = "No matching agents";
+"drawer.agents.pinnedSection" = "Pinned";
+"drawer.agents.otherSection" = "Other Agents";
+"drawer.agents.historySection" = "History Only";
+"drawer.agent.pin" = "Pin Agent";
+"drawer.agent.unpin" = "Unpin Agent";
+"drawer.agent.settings" = "Agent Settings";
+"drawer.agent.defaultRole" = "Default Agent";
+"drawer.timeline.inProgress" = "In Progress";
+"drawer.timeline.today" = "Today";
+"drawer.timeline.yesterday" = "Yesterday";
+"drawer.timeline.twoToSevenDaysAgo" = "2–7 Days Ago";
+"drawer.timeline.earlier" = "Earlier";
+"drawer.timeline.showMore" = "Show more";
+"drawer.timeline.emptySubtitle" = "Start a task on Home and it will appear here.";
+"drawer.time.justNow" = "Now";
+"drawer.time.minutes" = "%lldm";
+"drawer.time.hours" = "%lldh";
+"drawer.time.yesterday" = "Yest";
+"drawer.time.days" = "%lldd";
+"agentSpace.customRole" = "Custom Agent";
+"agentSpace.pin" = "Pin";
+"agentSpace.pinned" = "Pinned";
+"agentSpace.tasksTitle" = "Tasks";
+"agentSpace.cannotCreate" = "This agent can’t start new tasks right now";
+"agentAvailability.short.disabled" = "Agent disabled";
+"agentAvailability.short.workspaceUnavailable" = "Default workspace unavailable";
+"agentAvailability.short.missingWorkspace" = "Default workspace not set";
+"agentAvailability.short.localOnly" = "Local only · History";
+"agentAvailability.short.deleted" = "Deleted · History";
+"agentAvailability.short.notSynced" = "Not synced · History";
+"agentAvailability.short.unavailable" = "Unavailable";
+"agentAvailability.banner.disabled" = "This agent is disabled on your computer. Re-enable it there to start new tasks.";
+"agentAvailability.banner.workspaceUnavailable" = "The default workspace is unavailable. Check the folder on your computer and try again.";
+"agentAvailability.banner.missingWorkspace" = "No default workspace is configured. Set one on your computer and try again.";
+"agentAvailability.banner.localOnly" = "This agent is stored only on your computer. Sync it in Settings → Data & Privacy → Sync history to start new tasks.";
+"agentAvailability.banner.deleted" = "This agent was deleted on your computer. You can still view its past tasks.";
+"agentAvailability.banner.notSynced" = "This agent isn’t synced to the cloud yet. Sync it in Settings → Data & Privacy → Sync history on your computer, then retry.";
+"agentAvailability.action.refresh" = "Refresh";
+"agentAvailability.action.switchAgent" = "Switch Agent";
+"agentSpace.composer.placeholder" = "Message %@…";
+"agentSpace.empty.title" = "Start a task with %@";
+"agentSpace.empty.subtitle" = "Chats, memory, and preferences stay dedicated to this agent";
+"agentSpace.loadMore" = "Load More Tasks";
+"drawer.timeline.needsAttention" = "Needs You";
+"drawer.status.waitingConfirmation" = "Waiting for confirmation";
+"drawer.status.pendingConfirmation" = "Confirm";
+"drawer.status.running" = "Running";
+"drawer.agents.scopeAll" = "All";
+"drawer.agent.openSpace" = "Open Home";
+"drawer.agent.startFirst" = "New task with %@";
+"modelPicker.search.placeholder" = "Models...";
+"modelPicker.search.clear" = "Clear search";
+"modelPicker.search.emptyTitle" = "No matching models";
+"modelPicker.search.emptyHint" = "Try another model name or provider";
+"modelPicker.section.active" = "Active";
+"modelPicker.section.more" = "More";
+"modelPicker.section.smartModes" = "Smart Modes";
+"modelPicker.section.allModels" = "All Models";
+"modelPicker.section.customModels" = "Custom Models";
+"modelPicker.section.searchResults" = "Search Results";
+"modelPicker.preset.fastHint" = "Fast for everyday tasks";
+"modelPicker.preset.ultraHint" = "Deepest reasoning & quality";
+"modelPicker.legend.vision" = "Vision";
+"modelPicker.legend.thinking" = "Thinking";
+"modelPicker.default.badge" = "Default";
+"modelPicker.default.binding" = "Uses %@";
+"modelPicker.inlineEffort" = "%@";
+"modelPicker.params.entry" = "Parameters";
+"modelPicker.params.thinkingSummary" = "Thinking · %@";
+"modelPicker.params.accessibility" = "Configure %@ parameters";
+"modelPicker.params.back" = "Models";
+"modelPicker.params.thinkingTitle" = "Reasoning Depth";
+"modelPicker.params.thinkingToggle" = "Thinking";
+"modelPicker.params.effort" = "Effort";
+"modelPicker.params.defaultOption" = "%@ (Default)";
+"modelPicker.thinking.desc.off" = "Direct reply with fastest response time";
+"modelPicker.thinking.desc.minimal" = "Light reasoning with minimal latency";
+"modelPicker.thinking.desc.low" = "Basic reasoning balancing speed and accuracy";
+"modelPicker.thinking.desc.medium" = "Balanced reasoning for most everyday tasks";
+"modelPicker.thinking.desc.high" = "Deep reasoning for complex coding and analysis";
+"modelPicker.thinking.desc.xhigh" = "Extended reasoning using more time and credits";
+"modelPicker.thinking.desc.max" = "Maximum thinking budget for the hardest problems";
+"modelPicker.cloud.subtitle" = "Tap to switch immediately";
+"agentPicker.section.allAgents" = "All Agents";
+"agentPicker.search.emptyHint" = "Try another agent name";
+"agentPicker.settings.accessibility" = "Configure %@";
+
+/* Execution process alignment with desktop client */
+"remote.activity.showEarlierOne" = "Show %lld earlier step";
+"remote.activity.hideEarlierOne" = "Hide %lld earlier step";
+"remote.activity.hideEarlierSteps" = "Hide %lld earlier steps";
+"remote.activity.segment.command" = "ran %lld command";
+"remote.activity.segment.commands" = "ran %lld commands";
+"remote.activity.segment.fileRead" = "read %lld file";
+"remote.activity.segment.filesRead" = "read %lld files";
+"remote.activity.segment.edit" = "made %lld edit";
+"remote.activity.segment.edits" = "made %lld edits";
+"remote.activity.segment.fileModified" = "modified %lld file";
+"remote.activity.segment.filesModified" = "modified %lld files";
+"remote.activity.segment.editFailed" = "%lld edit failed";
+"remote.activity.segment.editsFailed" = "%lld edits failed";
+"remote.activity.segment.incompleteEdit" = "file changes not completed";
+"remote.activity.segment.tool" = "used %lld tool";
+"remote.activity.segment.tools" = "used %lld tools";
+"remote.activity.segment.separator" = ", ";
+"remote.activity.done.write" = "Wrote %@";
+"remote.activity.done.writeGeneric" = "Wrote a file";
+"remote.activity.done.edit" = "Edited %@";
+"remote.activity.done.editGeneric" = "Edited a file";
+"remote.activity.failed.edit" = "Could not modify %@";
+"remote.activity.failed.editGeneric" = "File change failed";
+"remote.activity.incomplete.edit" = "Change to %@ not completed";
+"remote.activity.incomplete.editGeneric" = "File changes not completed";
+"remote.activity.status.processing" = "Working";
+"remote.activity.status.replying" = "Writing the reply";
+"remote.activity.status.readingSkill" = "Reading skill instructions";
+"remote.activity.status.searchingFiles" = "Searching files";
+"remote.activity.status.searchingWeb" = "Searching the web";
+"remote.activity.status.browser" = "Using the browser";
+"remote.activity.status.memory" = "Searching memory";
+"remote.activity.status.asking" = "Preparing a question";
+"remote.activity.status.cron" = "Setting up a scheduled task";
+"remote.activity.status.subagentIo" = "Talking to a subagent";
+"remote.activity.status.messaging" = "Sending a message";
+"remote.activity.status.tool" = "Using a tool";
+"conversation.action.copy" = "Copy";
+"conversation.footer.more" = "More Info";
+"conversation.footer.credits" = "Credits";
+"remote.process.duration.title" = "Worked for %@";
+"remote.process.duration.labeledTitle" = "Execution steps · %@";
+"remote.process.duration.seconds" = "%llds";
+"remote.process.duration.minutes" = "%lldm %llds";
+"remote.process.duration.hours" = "%lldh %lldm";
+
+"cloud.tool.search" = "Web search";
+"cloud.tool.fetch" = "Read webpage";
+"cloud.tool.ask" = "Ask user";
+"cloud.tool.command" = "Run command";
+"cloud.tool.notStarted" = "Did not start";
+"cloud.tool.process" = "Execution · %lld steps";
+"cloud.tool.processFailures" = "Execution · %lld steps, %lld failed";
+"cloud.answer.answered" = "Answered";
+"正在思考" = "Thinking";
+"正在分析" = "Analyzing";
+"正在梳理要点" = "Sorting out the details";
+"正在规划下一步" = "Planning the next step";
+"正在推进" = "Moving ahead";
+"模型仍在响应，请耐心等待…" = "The model is still responding. This may take a little longer…";
+"正在生成回复" = "Writing the reply";
+"正在搜索网页" = "Searching the web";
+"正在准备提问" = "Preparing a question";
+"正在调用工具" = "Using a tool";
+"conversation.question.title" = "Question";
+"conversation.question.replyPlaceholder" = "Reply...";
+"conversation.question.skip" = "Skip";
+"conversation.question.next" = "Next";
+"conversation.question.previous" = "Previous question";
+"conversation.question.nextQuestion" = "Next question";
+"conversation.question.collapse" = "Collapse question";
+"conversation.question.multiSelect" = "Multi-select";
+"conversation.question.jumpToUnanswered" = "Answer Q%lld";
+"conversation.question.progress" = "Question %lld of %lld";
+"conversation.mediaConfirm.imageTitle" = "Generate another image?";
+"conversation.mediaConfirm.videoTitle" = "Generate this video?";
+"conversation.mediaConfirm.expand" = "Review";
+"conversation.mediaConfirm.collapse" = "Collapse confirmation";
+"conversation.mediaConfirm.summary" = "Generation starts once you confirm and continues if you switch conversations; the result appears in the conversation.";
+"conversation.mediaConfirm.promptLabel" = "Description";
+"conversation.mediaConfirm.showMore" = "Show more";
+"conversation.mediaConfirm.showLess" = "Show less";
+"conversation.mediaConfirm.videoFinePrint" = "Generation usually cannot be cancelled once started. Results are also available on your profile.";
+"conversation.mediaConfirm.submitting" = "Confirming generation";
+"电脑端有待回答的问题" = "Question waiting on desktop";
+"请在电脑端查看并回复。" = "View and answer it on your computer.";
+"conversation.approval.headerTitle" = "Approval Required";
+"conversation.approval.headerTitle.destructive" = "High-Risk Approval";
+"conversation.approval.collapse" = "Collapse approval";
+"conversation.approval.expand" = "Review";
+"conversation.approval.previous" = "Previous approval";
+"conversation.approval.next" = "Next approval";
+"conversation.approval.progress" = "Approval %lld of %lld";
+"conversation.approval.loadMore" = "Load more";
+"conversation.approval.deny" = "Deny";
+"conversation.approval.allowOnce" = "Allow once";
+"conversation.approval.modelNoteLabel" = "What the agent is doing";
+"conversation.approval.targetDir" = "Directory";
+"conversation.approval.targetFile" = "Target file";
+"conversation.approval.targetWorkspace" = "Workspace";
+"conversation.approval.deleteTargets" = "Items to delete";
+"conversation.approval.targetHost" = "Host";
+"conversation.approval.targetSection" = "Section";
+"conversation.approval.commandLabel" = "Command to run";
+"conversation.approval.diffPreviewLabel" = "Proposed changes";
+"conversation.approval.commandExpand" = "Show all (%lld lines)";
+"conversation.approval.commandCollapse" = "Collapse";
+"conversation.approval.truncatedNotice" = "Some details were truncated. Review the full operation on your computer.";
+"conversation.approval.triggeredLineLabel" = "Triggered at line %lld";
+"conversation.approval.triggeredSnippetLabel" = "Triggered command segment";
+"conversation.approval.whyAsk.destructive" = "High risk · %@";
+"conversation.approval.whyAsk.caution" = "Why confirmation is needed · %@";
+"conversation.approval.dangerReason.recursiveDelete" = "Recursive file deletion";
+"conversation.approval.dangerReason.gitForcePush" = "Git force push";
+"conversation.approval.dangerReason.gitResetHard" = "Git hard reset";
+"conversation.approval.dangerReason.diskOverwrite" = "Disk write operation";
+"conversation.approval.dangerReason.diskFormat" = "Disk formatting";
+"conversation.approval.dangerReason.fileDelete" = "File deletion";
+"conversation.approval.dangerReason.gitPush" = "Git push";
+"conversation.approval.dangerReason.processKill" = "Process termination";
+"conversation.approval.dangerReason.permissionChange" = "Permission change";
+"conversation.approval.dangerReason.privilegeEscalation" = "Administrator privileges";
+"conversation.approval.dangerReason.sandboxEscalation" = "Relaxed sandbox restrictions";
+"conversation.approval.dangerReason.moveToTrash" = "Move to Trash";
+"conversation.approval.risk.recursiveDelete" = "Permanently deletes the entire folder and all files inside it; this cannot be undone.";
+"conversation.approval.risk.gitForcePush" = "Overwrites remote Git history and may discard commits already pushed to the repository.";
+"conversation.approval.risk.gitResetHard" = "Permanently discards all uncommitted local file changes in this workspace.";
+"conversation.approval.risk.diskOverwrite" = "Writes directly at the block level and can corrupt disk data if the target is wrong.";
+"conversation.approval.risk.diskFormat" = "Formats the target disk partition and erases all data on it.";
+"conversation.approval.risk.fileDelete" = "Deletes files or directories directly from disk and usually cannot be undone.";
+"conversation.approval.risk.gitPush" = "Uploads local commits to the remote repository where others may see or pull them.";
+"conversation.approval.risk.processKill" = "Forcefully stops running processes; any unsaved work in those processes may be lost.";
+"conversation.approval.risk.permissionChange" = "Changes file or folder permissions or ownership, which may broaden access or make files executable.";
+"conversation.approval.risk.privilegeEscalation" = "Runs with administrator privileges and can modify system files, software, or settings.";
+"conversation.approval.risk.sandboxEscalation" = "This command will run with relaxed sandbox restrictions and may access locations outside the workspace. Review the full command before allowing.";
+"conversation.approval.risk.trashOverwrite" = "An existing item with the same name in Trash may be overwritten.";
+"conversation.approval.title.gitPush" = "Confirm Git push";
+"conversation.approval.title.gitForcePush" = "Confirm force push";
+"conversation.approval.title.gitResetHard" = "Confirm hard reset";
+"conversation.approval.title.fileDelete" = "Confirm file deletion";
+"conversation.approval.title.recursiveDelete" = "Confirm recursive folder deletion";
+"conversation.approval.title.processKill" = "Confirm stopping process";
+"conversation.approval.title.permissionChange" = "Confirm permission change";
+"conversation.approval.title.privilegeEscalation" = "Confirm administrator command";
+"conversation.approval.title.scriptWithDanger" = "Run script (includes %@)";
+"conversation.approval.title.diskOp" = "Confirm low-level disk operation";
+"conversation.approval.title.sandboxEscalation" = "Confirm access outside workspace";
+"conversation.approval.title.shellCommand" = "Confirm running command";
+"conversation.approval.summary.gitPush" = "The agent wants to push local commits to the remote repository.";
+"conversation.approval.summary.gitForcePush" = "The agent wants to force-push and overwrite remote Git history.";
+"conversation.approval.summary.gitResetHard" = "The agent wants to discard uncommitted local changes with git reset --hard.";
+"conversation.approval.summary.fileDelete" = "The agent wants to delete local files or directories.";
+"conversation.approval.summary.recursiveDelete" = "The agent wants to recursively delete a folder and all of its contents.";
+"conversation.approval.summary.processKill" = "The agent wants to terminate a running process.";
+"conversation.approval.summary.permissionChange" = "The agent wants to change local file or directory permissions.";
+"conversation.approval.summary.privilegeEscalation" = "The agent wants to run a system command with administrator (sudo) privileges.";
+"conversation.approval.summary.scriptWithDanger" = "The agent wants to run a multi-step command or script that includes “%@”. Review the highlighted trigger below before continuing.";
+"conversation.approval.summary.diskOp" = "The agent wants to run a low-level command that can overwrite disk data.";
+"conversation.approval.summary.sandboxEscalation" = "The agent is requesting access outside the current workspace.";
+"conversation.approval.summary.alsoSandboxEscalation" = "This also requests relaxed workspace sandbox restrictions.";
+"conversation.approval.summary.shellCommand" = "The agent wants to run the following command on your computer.";
+"conversation.approval.summary.toolAction" = "The agent is requesting to perform this action to continue the task.";
+"conversation.approval.summary.desktopFileDelete" = "The agent wants to permanently delete this desktop file. Review the path before confirming.";
+"conversation.approval.summary.trashEscalation" = "The agent wants to operate outside the workspace and move this item to Trash.";
+"conversation.approval.summary.trashMove" = "The agent wants to move this item to Trash.";
+"conversation.approval.summary.agentSettings" = "The agent wants to update these assistant settings (− removed, + added).";
+"conversation.approval.fileContentLabel" = "File content";
+"conversation.approval.patchPreviewLabel" = "Patch content";
+"conversation.approval.title.fileWrite" = "Confirm file write";
+"conversation.approval.title.fileEdit" = "Confirm file edit";
+"conversation.approval.title.applyPatch" = "Confirm file patch";
+"conversation.approval.summary.fileWrite" = "The agent wants to create or overwrite this file. Review the path and content before continuing.";
+"conversation.approval.summary.fileEdit" = "The agent wants to edit this file. Review the path and changes before continuing.";
+"conversation.approval.summary.applyPatch" = "The agent wants to apply a patch to these files. Review the paths and changes before continuing.";
+"conversation.approval.risk.fileSandboxEscalation" = "This action relaxes sandbox restrictions and can modify files outside the workspace. Verify the target path before confirming.";
+"drawer.account.credits_hint" = "View credits details";
+"drawer.settings.open" = "Settings";
+"artifact.kind.spreadsheet" = "Spreadsheet";
+"artifact.kind.document" = "Document";
+"artifact.kind.presentation" = "Presentation";
+"artifact.kind.webPage" = "Web page";
+"artifact.kind.image" = "Image";
+"artifact.kind.video" = "Video";
+"artifact.kind.audio" = "Audio";
+"artifact.kind.code" = "Code";
+"artifact.kind.archive" = "Archive";
+"artifact.kind.text" = "Text";
+"artifact.kind.file" = "File";
+"artifact.status.downloading" = "Downloading…";
+"artifact.status.downloadingProgress" = "Downloading %d%%";
+"artifact.status.syncing" = "Syncing to the cloud";
+"artifact.status.notSynced" = "Not yet synced to this phone";
+"artifact.link.notSynced" = "This file hasn’t synced to your phone yet. You can view it on your computer.";
+"artifact.status.desktopOnly" = "View on computer";
+"artifact.status.unavailable" = "Unavailable";
+"artifact.status.missing" = "File unavailable";
+"artifact.status.syncUnavailable" = "Sync unavailable";
+"artifact.action.preview" = "Preview";
+"artifact.action.saveToFiles" = "Save to Files";
+"artifact.action.share" = "Share";
+"artifact.action.savePhoto" = "Save to Photos";
+"artifact.action.copyFileName" = "Copy file name";
+"artifact.action.openOtherApp" = "Open in another app";
+"artifact.action.more" = "More actions";
+"artifact.action.showMore" = "Show %d more files";
+"artifact.action.showLess" = "Show less";
+"artifact.processFiles.one" = "Working file (1)";
+"artifact.processFiles.many" = "Working files (%d)";
+"artifact.link.localServiceCopied" = "Local services are only accessible on your computer. Link copied.";
+"artifact.link.desktopOnly" = "This file is only available on your computer";
+"artifact.link.syncing" = "File is syncing. Try again shortly.";
+"artifact.link.unavailable" = "This file is currently unavailable";
+"artifact.preview.rendered" = "Rendered";
+"artifact.preview.source" = "Source";
+"artifact.preview.unsupportedTitle" = "In-app preview unavailable";
+"artifact.preview.unsupportedMessage" = "You can save this file to Files or open it in another app.";
+"artifact.preview.loadFailed" = "Unable to read file content";
+"artifact.preview.copied" = "Copied";
+"artifact.preview.savedToFiles" = "Saved to Files";
+"电脑已离线" = "Computer Offline";
+"电脑已关闭远程控制" = "Remote Control Disabled";
+"电脑已移除" = "Computer Removed";
+"该任务记录暂未同步。在电脑上打开 LobsterAI 并保持联网，上线后将自动加载。" = "This task hasn't synced yet. Keep LobsterAI open and online on your computer — messages will load automatically once it's back.";
+"该任务记录暂未同步。请在电脑端开启远程控制后重新查看。" = "This task hasn't synced yet. Enable Remote Control on your computer to view it here.";
+"该电脑已从账号中移除，无法继续加载未同步的消息。" = "This computer was removed from your account. Unsynced messages can no longer be loaded.";
+"最近在线 %@" = "Last seen %@";
+"检查中…" = "Checking…";
+"电脑仍未上线" = "Computer is still offline";
+"电脑端仍未开启远程控制" = "Remote Control is still disabled on this computer";
+"remote.syncOnly.controlNotice.title" = "Remote control is off on this computer";
+"remote.syncOnly.controlNotice.detail" = "Cloud sync is on and your draft is saved. In LobsterAI on your computer, click “Connect your phone” in the bottom-left and turn on “Allow phone access”, or enable it in Settings → Device management.";
+"remote.syncOnly.controlNotice.refresh" = "Refresh";
+"remote.syncOnly.controlNotice.refreshing" = "Refreshing…";
+"remote.syncOnly.compactStatus" = "Remote control is off (sync only) · Tap to refresh";
+"remote.syncOnly.inputGuide" = "Remote control is off on this computer. In LobsterAI on your computer, click “Connect your phone” in the bottom-left and turn on “Allow phone access”, or enable it in Settings → Device management, then try again.";
+"remote.syncOnly.createGuide" = "This computer currently has cloud sync on without remote control. In LobsterAI on your computer, click “Connect your phone” in the bottom-left and turn on “Allow phone access” (or enable it in Settings → Device management), then send your task again.";
+"remote.syncOnly.stillDisabledToast" = "Remote control is still off on this computer";
+"devices.status.syncOnly" = "Online · Sync only (remote control off)";
+"devices.action.viewTasks" = "View Synced Tasks";
+"devices.syncOnly.guide" = "Only synced tasks are visible right now. To send tasks or continue chats from your phone, click “Connect your phone” in the bottom-left of LobsterAI on your computer and turn on “Allow phone access” (or enable it in Settings → Device management).";
+"cloud.error.copyDiagnostics" = "Copy diagnostics";
+"cloud.turn.budgetExceeded" = "This run has used all of its execution time.";
+"cloud.turn.externalResultUnconfirmed" = "This reply could not be saved completely.";
+"cloud.turn.toolOutcomeUnknown" = "The file write outcome could not be confirmed.";
+"cloud.run.reconcilingDependencyUnavailable" = "Result verification is temporarily unavailable. Waiting to recover.";
+"cloud.run.reconcilingBounded" = "Expected to finish checking within about %lld min";
+
+"artifact.preview.copyOnly" = "Preview copy only";
+"artifact.preview.unsupportedVideo" = "This device cannot play this video codec.";
+"电脑已接收，正在同步进度" = "Desktop received the task. Syncing progress…";
+"正在核对任务状态" = "Checking task status…";
+"已提交，等待电脑接收" = "Submitted. Waiting for the desktop…";
+
+"cloud.image.title" = "Generate image";
+"cloud.image.quote" = "Up to %@ credits. Quote expires at %@.";
+"cloud.image.approve" = "Approve generation";
+"cloud.image.decline" = "Decline";
+"cloud.image.claim" = "Claim image";
+"cloud.image.cancel" = "Cancel generation";
+"cloud.image.retry" = "Refresh status";
+"cloud.image.awaiting_confirmation" = "Awaiting approval";
+"cloud.image.expired" = "Quote expired";
+"cloud.image.declined" = "Declined";
+"cloud.image.queued" = "Queued";
+"cloud.image.processing" = "Generating";
+"cloud.image.verifying" = "Verifying submission";
+"cloud.image.succeeded" = "Generated";
+"cloud.image.failed" = "Image generation failed";
+"cloud.image.timeout" = "Generation timed out";
+"cloud.image.cancelled" = "Cancelled";
+"cloud.image.unknown" = "Status pending";
+"cloud.image.insufficient" = "Add credits and approve again before the quote expires.";
+"cloud.image.accountChanged" = "The billing account changed. Start a new request with the current account.";
+"cloud.image.changed" = "The quote or operation has changed. Review the latest status.";
+"cloud.image.refunded" = "Credits refunded";
+"cloud.image.delivering" = "Generated. Delivering image…";
+"cloud.image.deliveryFailed" = "Image delivery failed";
+"暂无消息" = "No messages yet";
+
+"deviceSwitcher.status.offlineHistory" = "Offline · History available";
+"deviceSwitcher.status.syncOnlyHistory" = "Sync only · History available";
+"deviceSwitcher.status.remoteDisabledHistory" = "Remote control off · History available";
+"deviceSwitcher.status.readOnlyHistory" = "History only";
+"deviceSwitcher.status.unavailableHistory" = "%@ · History available";
+"devices.action.viewHistory" = "View history";
+"devices.action.useForHistory" = "Switch to view history";
+"home.desktopStatus.offline.title" = "Computer is offline";
+"home.desktopStatus.offline.subtitleCloud" = "Switch to Run in cloud or browse history";
+"home.desktopStatus.offline.subtitleCloudOrDesktop" = "Switch to Run in cloud or another online computer";
+"home.desktopStatus.offline.subtitleDesktop" = "Switch to another online computer";
+"home.desktopStatus.offline.subtitleHistoryOnly" = "History is still readable. Come online to send tasks.";
+"home.desktopStatus.syncOnly.title" = "Remote control is off";
+"home.desktopStatus.syncOnly.subtitleCloud" = "History synced. Switch to Run in cloud to send tasks.";
+"home.desktopStatus.syncOnly.subtitleDesktop" = "History synced. Switch to another online computer.";
+"home.desktopStatus.syncOnly.subtitleHistoryOnly" = "History synced. Enable remote control on desktop.";
+"home.desktopStatus.remoteDisabled.title" = "Remote control disabled";
+"home.desktopStatus.remoteDisabled.subtitleCloud" = "Enable on desktop or switch to Run in cloud";
+"home.desktopStatus.remoteDisabled.subtitleHistoryOnly" = "History is readable. Enable remote control on desktop.";
+"home.desktopStatus.remoteDisabled.submitError" = "Remote control is disabled on this computer. Enable it on desktop and try again.";
+"home.desktopStatus.networkOffline.title" = "No network connection";
+"home.desktopStatus.networkOffline.subtitle" = "Check your connection. Cached history remains readable.";
+"home.desktopStatus.noDevice.subtitleCloud" = "Connect a computer or switch to Run in cloud";
+"home.desktopStatus.noDevice.subtitleOnly" = "Sign in with the same account on desktop to connect";
+"home.desktopStatus.unavailable.title" = "Computer unavailable";
+"home.desktopStatus.unavailable.subtitleCloud" = "History is readable, or switch to Run in cloud";
+"home.desktopStatus.unavailable.subtitleDesktop" = "History is readable, or switch to another online computer";
+"home.desktopStatus.unavailable.subtitleHistoryOnly" = "History is still readable. Try refreshing later.";
+"home.desktopStatus.action.switch" = "Switch";
+"home.desktopStatus.action.retry" = "Retry";
+"home.desktopStatus.action.connect" = "Connect";
+"home.desktopStatus.toast.online" = "Computer is back online";
+"home.desktopStatus.toast.stillOffline" = "Computer is still offline";
+"home.desktopStatus.toast.stillUnavailable" = "Computer is not ready yet. Please try again later.";
+"home.desktopStatus.recommendationBlockedCloudToast" = "This computer cannot start tasks right now. Switch to Run in cloud.";
+"home.desktopStatus.recommendationBlockedToast" = "This computer cannot start tasks right now. Try again once it is online.";
+"home.composer.status.syncOnly" = "Sync only";
+"home.composer.status.unavailable" = "Unavailable";
+"home.composer.locked.offline" = "Computer offline. Unable to start a task.";
+"home.composer.locked.syncOnly" = "Remote control is off. Unable to start a task.";
+"home.composer.locked.remoteDisabled" = "Remote control disabled on computer.";
+"home.composer.locked.networkOffline" = "No network connection.";
+"home.composer.locked.noDevice" = "Connect a computer or switch to Run in cloud.";
+"home.composer.locked.unavailable" = "Computer is currently unavailable.";
+"conversation.composer.locked.offline" = "Computer offline. Unable to continue.";
+"conversation.composer.locked.syncOnly" = "Remote control is off. Unable to continue.";
+"conversation.composer.locked.remoteDisabled" = "Remote control disabled. Unable to continue.";
+"conversation.composer.locked.networkOffline" = "No network connection. Unable to continue.";
+"drawer.devices.onlineCount" = "%lld online";
+"drawer.devices.allOffline" = "All offline";
+"drawer.filter.all" = "All";
+"drawer.filter.cloud" = "Cloud";
+"drawer.filter.desktop" = "Computer";
+"drawer.filter.allDesktops" = "All computers";
+"drawer.agent.filteredHeader" = "Tasks by %@";
+"drawer.agent.clearFilter" = "Show all";
+"drawer.partialError.cloud" = "Cloud tasks failed to sync";
+"drawer.partialError.desktop" = "Computer tasks failed to sync";
+"drawer.tasks.sectionTitle" = "Recent tasks";
+"drawer.filter.sourceHeading" = "Source";
+"drawer.filter.activePrefix" = "Filtered: ";
+"drawer.filter.clear" = "Clear filter";
+"drawer.filter.clearShort" = "Clear";
+"drawer.filter.accessibilityLabel" = "Filter tasks";
