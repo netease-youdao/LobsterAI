@@ -338,7 +338,7 @@ import {
   isDefaultSideChatTitle,
 } from './sideChatHelpers';
 import SubagentSpawnCard from './SubagentSpawnCard';
-import { getConversationTurnUsage } from './turnUsageDisplay';
+import { getDisplayableConversationTurnUsage } from './turnUsageDisplay';
 import { useConversationEntrySettle } from './useConversationEntrySettle';
 import { useConversationScrollAnchor } from './useConversationScrollAnchor';
 import { useConversationSessionRestore } from './useConversationSessionRestore';
@@ -7159,7 +7159,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       const local = followUps?.find(item => item.submissionId === turn.userMessage?.id);
       const canAct = isLastTurn && !isSessionBusy && !remoteManaged && !isExportingImage && !messageEdit.editing && !messageEdit.pending;
       const showActivityIndicator = isSessionBusy && isLastTurn && !phase && !outcome && !local;
-      const showAssistantBlock = turn.assistantItems.length > 0 || showActivityIndicator || Boolean(getConversationTurnUsage(turn));
+      const showAssistantBlock = turn.assistantItems.length > 0
+        || showActivityIndicator
+        || Boolean(getDisplayableConversationTurnUsage(turn));
       // Always render last 3 turns (needed for streaming, auto-scroll, and smooth UX).
       // While exporting the conversation image, force-render every turn:
       // lazy placeholders have no export anchors and capture as blank blocks.

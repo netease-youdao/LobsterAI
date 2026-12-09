@@ -17,6 +17,7 @@ export const DshExternalMessagePartKind = {
   Assistant: 'assistant',
   ToolUse: 'tool_use',
   ToolResult: 'tool_result',
+  TurnError: 'turn_error',
 } as const;
 export type DshExternalMessagePartKind =
   typeof DshExternalMessagePartKind[keyof typeof DshExternalMessagePartKind];
@@ -63,7 +64,7 @@ export type TranslatedDshDurableEvent =
   | { kind: 'messages'; seq: number; messages: TranslatedExternalMessage[] }
   | { kind: 'title'; seq: number; title: string }
   | { kind: 'turnStart'; seq: number }
-  | { kind: 'turnEnd'; seq: number; error: string | null; aborted: boolean }
+  | { kind: 'turnEnd'; seq: number; error: string | null; aborted: boolean; timestamp?: number }
   | { kind: 'ignore'; seq: number };
 
 export interface DshExternalSessionSummaryLike {
@@ -450,6 +451,9 @@ export function translateDshDurableEvent(
         seq,
         error: extractExternalTurnEndError(data.reason),
         aborted: isExternalAbortedTurnEndReason(data.reason),
+        ...(typeof event.time === 'number' && Number.isFinite(event.time) && event.time > 0
+          ? { timestamp: event.time }
+          : {}),
       };
 
     default:

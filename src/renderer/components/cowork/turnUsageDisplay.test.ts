@@ -14,10 +14,12 @@ import {
   formatTurnCredits,
   formatTurnTokens,
   formatTurnUsageCredits,
+  getDisplayableConversationTurnUsage,
   getTurnCacheHitRate,
   getTurnCreditsLabelKey,
   getTurnModelUsage,
   getTurnUsageChipState,
+  isEmptyZeroCompletionFailedTurnUsage,
   shortenTraceId,
   TurnUsageChipState,
   TurnUsageTokenRowKey,
@@ -179,5 +181,36 @@ describe('turn usage chip', () => {
     expect(getTurnCreditsLabelKey(usage())).toBe('coworkTurnUsageCredits');
     expect(getTurnCreditsLabelKey(usage({ billingScope: CoworkTurnUsageBillingScope.Enterprise })))
       .toBe('coworkTurnUsageTeamCredits');
+  });
+
+  test('hides empty zero-completion failed usage when the turn has no assistant or tool work', () => {
+    const emptyFailed = usage({
+      status: CoworkTurnUsageStatus.Failed,
+      requestCount: 0,
+      creditsUsed: 0,
+      totalTokens: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      uncachedInputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      observedCompletedRequests: 0,
+      observedRequests: undefined,
+      modelUsage: [],
+    });
+    expect(isEmptyZeroCompletionFailedTurnUsage(emptyFailed)).toBe(true);
+    expect(getDisplayableConversationTurnUsage({
+      id: 'u-1',
+      userMessage: { id: 'u-1', type: 'user', content: 'hi', timestamp: 1, metadata: { turnUsage: emptyFailed } },
+      assistantItems: [],
+    })).toBeNull();
+    // A user-stopped turn retains observedRequests so the user can still retry its usage lookup.
+    const stoppedEmptyFailed = { ...emptyFailed, observedRequests: 1 };
+    expect(isEmptyZeroCompletionFailedTurnUsage(stoppedEmptyFailed)).toBe(false);
+    expect(getDisplayableConversationTurnUsage({
+      id: 'u-2',
+      userMessage: { id: 'u-2', type: 'user', content: 'hi', timestamp: 1, metadata: { turnUsage: stoppedEmptyFailed } },
+      assistantItems: [],
+    })).toEqual(stoppedEmptyFailed);
   });
 });

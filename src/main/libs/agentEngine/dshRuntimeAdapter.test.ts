@@ -850,8 +850,198 @@ describe('DshRuntimeAdapter', () => {
 
     expect(completed).toEqual([]);
     expect(errors).toEqual(['model "deepseek-flash" returned a completed response with no visible text or tool calls']);
-    // Failed attempt's placeholder thinking row must be deleted cleanly.
-    expect(messages.map((m) => m.type)).toEqual(['user']);
+    // Failed attempt's placeholder thinking row must be deleted cleanly, while the turn failure is persisted.
+    expect(messages.map((m) => m.type)).toEqual(['user', 'system']);
+    expect(messages[1]).toMatchObject({
+      type: 'system',
+      content: '',
+      metadata: {
+        error: 'model "deepseek-flash" returned a completed response with no visible text or tool calls',
+        errorDetail: {
+          providerErrorType: 'EMPTY_RESPONSE',
+        },
+      },
+    });
+  });
+
+  test('tracks transport llm/retry progress and persists stream-interrupted error when retries exhaust', async () => {
+    const { store, messages } = createInMemoryStore({
+      id: 'cw-reconnect-fail',
+      cwd: '/tmp/work',
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}dsh-reconnect-fail`,
+      modelOverride: 'lobsterai-server/gpt-6.1-sol-hc-YoudaoInner',
+    });
+
+    const fakeClient = {
+      selectModel: vi.fn(async () => ({ selected: {} })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      onWaterfall: vi.fn(() => () => undefined),
+      followSession: vi.fn(async function* () {
+        yield {
+          type: 'event',
+          event: {
+            type: 'llm/retry',
+            seq: 20,
+            data: {
+              retry: 1,
+              maxRetries: 3,
+              delayMs: 500,
+              failure: { code: 'TRANSPORT', message: 'terminated: other side closed (UND_ERR_SOCKET)' },
+            },
+          },
+        };
+        yield {
+          type: 'event',
+          event: {
+            type: 'llm/retry',
+            seq: 21,
+            data: {
+              retry: 2,
+              maxRetries: 3,
+              delayMs: 1000,
+              failure: { code: 'TRANSPORT', message: 'terminated: other side closed (UND_ERR_SOCKET)' },
+            },
+          },
+        };
+        yield {
+          type: 'event',
+          event: {
+            type: 'llm/retry',
+            seq: 22,
+            data: {
+              retry: 3,
+              maxRetries: 3,
+              delayMs: 2000,
+              failure: { code: 'TRANSPORT', message: 'terminated: other side closed (UND_ERR_SOCKET)' },
+            },
+          },
+        };
+        yield {
+          type: 'event',
+          event: {
+            type: 'turn/end',
+            seq: 23,
+            data: {
+              reason: {
+                kind: 'error',
+                error: { code: 'TRANSPORT', message: 'terminated: other side closed (UND_ERR_SOCKET)' },
+              },
+            },
+          },
+        };
+      }),
+    } as unknown as DshTypertClient;
+
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => true),
+        getClient: vi.fn(() => fakeClient),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles: vi.fn(async () => ({ ok: true })),
+      },
+      store,
+    });
+
+    const errors: string[] = [];
+    const updates: Array<{ messageId: string; metadata?: Record<string, unknown> }> = [];
+    adapter.on('error', (_sid, err) => errors.push(err));
+    adapter.on('messageUpdate', (_sid, messageId, _content, metadata) => updates.push({ messageId, metadata }));
+
+    await adapter.continueSession('cw-reconnect-fail', '科普一下');
+
+    const reconnectMessages = messages.filter(
+      (m) => m.type === 'system' && m.metadata?.kind === CoworkSystemMessageKind.ModelReconnect,
+    );
+    expect(reconnectMessages).toHaveLength(1);
+    expect(reconnectMessages[0].metadata).toMatchObject({
+      kind: CoworkSystemMessageKind.ModelReconnect,
+      status: 'failed',
+      attempt: 3,
+      maxAttempts: 3,
+    });
+    expect(updates.some((u) => u.metadata?.attempt === 2 && u.metadata?.status === 'retrying')).toBe(true);
+    expect(updates.some((u) => u.metadata?.attempt === 3 && u.metadata?.status === 'failed')).toBe(true);
+
+    const errorMessages = messages.filter((m) => m.type === 'system' && typeof m.metadata?.error === 'string');
+    expect(errorMessages).toHaveLength(1);
+    expect(errorMessages[0].metadata).toMatchObject({
+      error: errors[0],
+      modelStreamInterrupted: true,
+      errorDetail: {
+        provider: 'lobsterai-server',
+        model: 'gpt-6.1-sol-hc-YoudaoInner',
+        modelSource: 'lobsterai-plan',
+        providerErrorType: 'TRANSPORT',
+      },
+    });
+    expect((errorMessages[0].metadata?.errorDetail as { rawErrorMessage?: string })?.rawErrorMessage)
+      .toContain('reconnectAttempts=3/3');
+  });
+
+  test('settles transport reconnect row to recovered when a later attempt streams output', async () => {
+    const { store, messages } = createInMemoryStore({
+      id: 'cw-reconnect-ok',
+      cwd: '/tmp/work',
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}dsh-reconnect-ok`,
+    });
+
+    const fakeClient = {
+      selectModel: vi.fn(async () => ({ selected: {} })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      onWaterfall: vi.fn(() => () => undefined),
+      followSession: vi.fn(async function* () {
+        yield {
+          type: 'event',
+          event: {
+            type: 'llm/retry',
+            seq: 30,
+            data: {
+              retry: 1,
+              maxRetries: 3,
+              delayMs: 500,
+              failure: { code: 'TRANSPORT', message: 'terminated' },
+            },
+          },
+        };
+        yield { type: 'assistant-stream', frame: { type: 'start' } };
+        yield { type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'text-delta', index: 0, text: '恢复成功' } } };
+        yield { type: 'assistant-stream', frame: { type: 'end', outcome: { kind: 'committed', eventType: 'assistant/message', seq: 31 } } };
+        yield {
+          type: 'event',
+          event: {
+            type: 'assistant/message',
+            seq: 31,
+            data: { message: { role: 'assistant', content: [{ type: 'text', text: '恢复成功' }] } },
+          },
+        };
+        yield { type: 'event', event: { type: 'turn/end', seq: 32, data: { reason: { kind: 'completed' } } } };
+      }),
+    } as unknown as DshTypertClient;
+
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => true),
+        getClient: vi.fn(() => fakeClient),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles: vi.fn(async () => ({ ok: true })),
+      },
+      store,
+    });
+
+    await adapter.continueSession('cw-reconnect-ok', 'hello');
+
+    const reconnectMsg = messages.find(
+      (m) => m.type === 'system' && m.metadata?.kind === CoworkSystemMessageKind.ModelReconnect,
+    );
+    expect(reconnectMsg?.metadata).toMatchObject({
+      kind: CoworkSystemMessageKind.ModelReconnect,
+      status: 'recovered',
+      attempt: 1,
+      maxAttempts: 3,
+    });
+    expect(messages.some((m) => m.type === 'assistant' && m.content === '恢复成功')).toBe(true);
   });
 
   test('enriches approval requests with cached args and honors allow-session and full-access switch', async () => {

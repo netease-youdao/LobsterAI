@@ -895,6 +895,9 @@ export class DshExternalSessionSync {
     if (lastTurnEnd && !running && !this.runtimeBridge.isLocallyActiveTurn(coworkSessionId)) {
       const current = this.coworkStore.getSession(coworkSessionId, 0);
       if (ingestedMessage || syncedSeq >= 0 || current?.status === CoworkSessionStatusValue.Running) {
+        if (lastTurnEnd.error && this.persistExternalTurnError(dshSessionId, coworkSessionId, lastTurnEnd)) {
+          ingestedAny = true;
+        }
         // Replaying an external turn must not replace its prompt time with the import time.
         this.applyExternalTurnEnd(coworkSessionId, lastTurnEnd, { touchUpdatedAt: false });
       }
@@ -906,6 +909,34 @@ export class DshExternalSessionSync {
     if (ingestedAny) {
       this.runtimeBridge.notifySessionsChanged([coworkSessionId]);
     }
+  }
+
+  private persistExternalTurnError(
+    dshSessionId: string,
+    coworkSessionId: string,
+    end: ExternalTurnEnd,
+  ): boolean {
+    const errorText = end.error?.trim();
+    if (!errorText) return false;
+    const messageId = buildExternalDshMessageId(dshSessionId, end.seq, DshExternalMessagePartKind.TurnError);
+    if (this.coworkStore.hasStoredMessage?.(messageId)) return false;
+    const created = this.coworkStore.addMessage(
+      coworkSessionId,
+      {
+        type: 'system',
+        content: '',
+        metadata: {
+          error: errorText,
+          seq: end.seq,
+          dshSessionId,
+          externalSource: CoworkSessionSource.DshExternal,
+        },
+      },
+      end.timestamp,
+      { id: messageId },
+    );
+    this.runtimeBridge.emitMessage(coworkSessionId, created);
+    return true;
   }
 
   private applyExternalTurnEnd(
@@ -1506,6 +1537,9 @@ export class DshExternalSessionSync {
       this.finalizePassiveThinking(state);
       this.finalizePassiveAssistant(state);
       this.bindingStore.advanceSyncedSeq(state.dshSessionId, translated.seq);
+      if (translated.error) {
+        this.persistExternalTurnError(state.dshSessionId, state.coworkSessionId, translated);
+      }
       this.applyExternalTurnEnd(state.coworkSessionId, translated);
       if (translated.error) {
         this.runtimeBridge.emitError(state.coworkSessionId, translated.error);

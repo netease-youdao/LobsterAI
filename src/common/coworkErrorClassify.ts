@@ -115,7 +115,7 @@ const ERROR_RULES: Array<[RegExp, string | null]> = [
   [/LLM (?:idle timeout|request timed out)|no response from model|model response (?:timeout|timed out)/i, CoworkErrorI18nKey.ModelResponseTimeout],
   // Network errors. Must precede server errors: a proxy-relayed connection failure
   // arrives as HTTP 502 but never reached the server.
-  [new RegExp(`${UNAVAILABLE_NETWORK_CODE_PATTERN}|${CHROMIUM_NET_ERROR_PATTERN}|fetch failed|ConnectTimeoutError|network request failed|socket (?:hang up|closed|reset)|connection.*(?:refused|reset|aborted|closed|timeout|timed out)|could not connect|network.*error|request.*timed out`, 'i'), CoworkErrorI18nKey.NetworkError],
+  [new RegExp(`${UNAVAILABLE_NETWORK_CODE_PATTERN}|${CHROMIUM_NET_ERROR_PATTERN}|fetch failed|ConnectTimeoutError|network request failed|socket (?:hang up|closed|reset)|connection.*(?:refused|reset|aborted|closed|timeout|timed out)|could not connect|network.*error|request.*timed out|stream ended (?:before|without)\\b|other side closed|premature close|\\bterminated\\b`, 'i'), CoworkErrorI18nKey.NetworkError],
   // Server errors: HTTP 500/502/503
   [/internal.server.error|bad.gateway|service.unavailable|\b50[023]\b/i, CoworkErrorI18nKey.ServerError],
   // Unknown / unclassified errors from upstream (OpenClaw wraps unrecognized errors)

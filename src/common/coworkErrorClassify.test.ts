@@ -385,6 +385,16 @@ test('network: socket hang up', () => {
   expect(classifyError('request failed: socket hang up')).toBe('coworkErrorNetworkError');
 });
 
+test.each([
+  'terminated',
+  'terminated: other side closed',
+  'Premature close',
+  'Stream ended without finish_reason',
+  'Anthropic stream ended before message_stop',
+])('network: truncated stream transport error maps to network error (%s)', (error) => {
+  expect(classifyError(error)).toBe(CoworkErrorI18nKey.NetworkError);
+});
+
 test('network: Chromium net error relayed by the token proxy as HTTP 502', () => {
   expect(classifyError(
     'HTTP 502: LobsterAI proxy upstream request failed: net::ERR_HTTP2_PING_FAILED',

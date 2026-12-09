@@ -20,7 +20,7 @@ import {
   getLastMessageSpeechTurnIndex,
   isMessageSpeechTurnCompleted,
 } from './messageSpeech/eligibility';
-import { getConversationTurnUsage } from './turnUsageDisplay';
+import { getDisplayableConversationTurnUsage } from './turnUsageDisplay';
 import UserMessageItem from './UserMessageItem';
 
 export interface ConversationTurnsViewProps {
@@ -104,7 +104,9 @@ const ConversationTurnsView: React.FC<ConversationTurnsViewProps> = ({
       {turns.map((turn, index) => {
         const isLastTurn = index === turns.length - 1;
         const showActivityIndicator = isStreaming && isLastTurn;
-        const showAssistantBlock = turn.assistantItems.length > 0 || showActivityIndicator || Boolean(getConversationTurnUsage(turn));
+        const showAssistantBlock = turn.assistantItems.length > 0
+          || showActivityIndicator
+          || Boolean(getDisplayableConversationTurnUsage(turn));
         const alwaysRender = index >= turns.length - 3;
 
         // Compute per-turn artifacts

@@ -77,6 +77,16 @@ type SettleMode = {
   afterStop?: boolean;
 };
 
+const UsageFetchOutcome = {
+  Ready: 'ready',
+  Empty: 'empty',
+  Error: 'error',
+} as const;
+type UsageFetchResult =
+  | { kind: typeof UsageFetchOutcome.Ready; usage: CoworkTurnUsage }
+  | { kind: typeof UsageFetchOutcome.Empty }
+  | { kind: typeof UsageFetchOutcome.Error };
+
 type TurnUsageObservation = Pick<CoworkTurnUsage, 'observedCompletedRequests' | 'observedRequests'>;
 
 /**
@@ -267,6 +277,13 @@ export class CoworkTurnUsageService {
       ...(observedCompletedRequests !== undefined ? { observedCompletedRequests } : {}),
       ...(observedRequests !== undefined ? { observedRequests } : {}),
     };
+    const mediaTaskIds = message.metadata?.turnMediaTaskIds ?? [];
+    const isZeroCompletionNonStop =
+      !mode.afterStop
+      && !previous
+      && stats !== null
+      && stats.completed === 0
+      && mediaTaskIds.length === 0;
     // Keep the stop's request count across reloads and late request callbacks.
     // A successful earlier request alone does not settle a cancelled stream.
     if (previous && observedRequests !== undefined) {
@@ -279,7 +296,7 @@ export class CoworkTurnUsageService {
       this.persist(sessionId, messageId, previous);
       this.deps.emitTurnUsage({ sessionId, messageId, turnUsage: previous });
     }
-    if (mode.afterTurn && !previous) {
+    if (mode.afterTurn && !previous && !isZeroCompletionNonStop) {
       const pending = this.buildEmptyUsage(trace, CoworkTurnUsageStatus.Pending, observation);
       this.persist(sessionId, messageId, pending);
       this.deps.emitTurnUsage({
@@ -289,9 +306,16 @@ export class CoworkTurnUsageService {
       });
     }
 
-    const mediaTaskIds = message.metadata?.turnMediaTaskIds ?? [];
-    let usage = await this.fetchUsage(trace, observation, mediaTaskIds, isCurrent);
+    const initialFetch = await this.fetchUsage(trace, observation, mediaTaskIds, isCurrent);
     if (!isCurrent()) return null;
+    if (isZeroCompletionNonStop && initialFetch.kind !== UsageFetchOutcome.Ready) {
+      console.debug(
+        `[TurnUsage] skipped empty zero-completion turn for session ${sessionId} message ${messageId}`
+        + ` trace ${trace.traceId}: fetch=${initialFetch.kind}.`,
+      );
+      return null;
+    }
+    let usage = initialFetch.kind === UsageFetchOutcome.Ready ? initialFetch.usage : null;
     const retryDelays = mode.afterStop ? STOPPED_TURN_RETRY_DELAYS_MS : [PARTIAL_RETRY_DELAY_MS];
     for (const delay of mode.afterTurn ? retryDelays : []) {
       if (usage && usage.status !== CoworkTurnUsageStatus.Partial
@@ -303,7 +327,8 @@ export class CoworkTurnUsageService {
       }
       await this.sleep(delay);
       if (!isCurrent()) return null;
-      const refreshed = await this.fetchUsage(trace, observation, mediaTaskIds, isCurrent);
+      const refreshedFetch = await this.fetchUsage(trace, observation, mediaTaskIds, isCurrent);
+      const refreshed = refreshedFetch.kind === UsageFetchOutcome.Ready ? refreshedFetch.usage : null;
       if (refreshed && (!usage || refreshed.requestCount >= usage.requestCount)) usage = refreshed;
     }
     if (!isCurrent()) return null;
@@ -337,18 +362,18 @@ export class CoworkTurnUsageService {
     observation: TurnUsageObservation,
     mediaTaskIds: string[],
     isCurrent: () => boolean,
-  ): Promise<CoworkTurnUsage | null> {
-    if (!isCurrent()) return null;
+  ): Promise<UsageFetchResult> {
+    if (!isCurrent()) return { kind: UsageFetchOutcome.Error };
     if (!this.deps.hasAuthTokens()) {
       console.warn(`[TurnUsage] cannot fetch trace ${trace.traceId}: not signed in.`);
-      return null;
+      return { kind: UsageFetchOutcome.Error };
     }
     const summaries: unknown[] = [];
     for (const [index, traceId] of getCoworkLlmTraceIds(trace).entries()) {
-      if (!isCurrent()) return null;
+      if (!isCurrent()) return { kind: UsageFetchOutcome.Error };
       // Media costs are keyed by task, not trace; add them once.
       const summary = await this.fetchTraceSummary(traceId, trace.startedAt, index === 0 ? mediaTaskIds : [], isCurrent);
-      if (!summary) return null;
+      if (!summary) return { kind: UsageFetchOutcome.Error };
       summaries.push(summary.data);
     }
     const usage = buildCoworkTurnUsage(mergeLlmTraceUsageSummaries(trace.traceId, summaries), {
@@ -358,15 +383,16 @@ export class CoworkTurnUsageService {
     });
     if (!usage) {
       console.warn(`[TurnUsage] summary response for trace ${trace.traceId} was not usable.`);
+      return { kind: UsageFetchOutcome.Error };
     }
     // An empty ledger can belong to a different signed-in account. It is not
     // evidence that this local turn cost zero; keep its persisted snapshot.
     // Zero-credit requests and media-only summaries still contain ledger rows.
-    if (usage && usage.requestCount === 0 && usage.creditsUsed === 0 && usage.totalTokens === 0
+    if (usage.requestCount === 0 && usage.creditsUsed === 0 && usage.totalTokens === 0
       && !usage.modelUsage?.length && !usage.mediaPending) {
-      return null;
+      return { kind: UsageFetchOutcome.Empty };
     }
-    return usage;
+    return { kind: UsageFetchOutcome.Ready, usage };
   }
 
   private async fetchTraceSummary(
