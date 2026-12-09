@@ -17,7 +17,7 @@ import { IM_REPLY_FEEDBACK_PLATFORMS, type ImReplyFeedbackRequest, type ImReplyF
 import { ImPeerKind } from '../../shared/platform';
 import type { RemoteOwner } from '../../shared/remote/constants';
 import type { CoworkMessage } from '../coworkStore';
-import { t } from '../i18n';
+import { lookupTranslation, t } from '../i18n';
 import type { CoworkLocalMediaAttachment, CoworkRuntime, CoworkStartOptions } from '../libs/agentEngine/types';
 import { isGoalCommandPrompt } from '../libs/dsh/dshGoalPrompt';
 import { buildChannelDisplayName } from '../libs/openclawChannelSessionSync';
@@ -324,8 +324,8 @@ export function formatImTurnErrorReply(rawError: string, provider?: string): str
   const trimmed = rawError.trim();
   const key = trimmed ? classifyErrorKey(trimmed, provider) : null;
   if (key) {
-    const translated = t(key);
-    if (translated && translated !== key) {
+    const translated = lookupTranslation(key);
+    if (translated) {
       return `⚠️ ${translated}`;
     }
   }

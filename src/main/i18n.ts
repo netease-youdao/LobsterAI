@@ -1321,6 +1321,21 @@ export function getLanguage(): LanguageType {
 }
 
 /**
+ * Look up a translation key without falling back to the raw key string.
+ */
+export function lookupTranslation(key: string): string | undefined {
+  const primary = translations[currentLanguage];
+  if (Object.prototype.hasOwnProperty.call(primary, key)) {
+    return primary[key];
+  }
+  const fallback = translations[currentLanguage === 'zh' ? 'en' : 'zh'];
+  if (Object.prototype.hasOwnProperty.call(fallback, key)) {
+    return fallback[key];
+  }
+  return undefined;
+}
+
+/**
  * Look up a translation key and optionally interpolate `{param}` placeholders.
  * Returns the key itself if no translation exists.
  *
@@ -1328,10 +1343,7 @@ export function getLanguage(): LanguageType {
  *   // => "缺少必要配置项: appId, appSecret"
  */
 export function t(key: string, params?: Record<string, string | number>): string {
-  let text =
-    translations[currentLanguage][key] ??
-    translations[currentLanguage === 'zh' ? 'en' : 'zh'][key] ??
-    key;
+  let text = lookupTranslation(key) ?? key;
   if (params) {
     for (const [k, v] of Object.entries(params)) {
       text = text.replace(`{${k}}`, String(v));

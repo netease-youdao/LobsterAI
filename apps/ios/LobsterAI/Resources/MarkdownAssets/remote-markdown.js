@@ -194,7 +194,7 @@
     var rows = extractTableRows(table);
     if (!rows.length) return '';
     var colCount = rows.reduce(function (max, r) { return Math.max(max, r.length); }, 0);
-    var escapeCell = function (v) { return String(v || '').replace(/\|/g, '\\|'); };
+    var escapeCell = function (v) { return String(v || '').replace(/\\/g, '\\\\').replace(/\|/g, '\\|'); };
     var formatRow = function (r) {
       var padded = [];
       for (var i = 0; i < colCount; i++) padded.push(escapeCell(r[i] || ''));

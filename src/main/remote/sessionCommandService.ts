@@ -15,7 +15,7 @@ import { RemoteInputOperationPhase, RemoteInputReason } from '../../shared/remot
 import { type QuestionDecisionOutcome, RemoteQuestion } from '../../shared/remote/questions';
 import { RemoteTelemetryEvent } from '../../shared/remote/telemetry';
 import type { CoworkStore } from '../coworkStore';
-import { t } from '../i18n';
+import { lookupTranslation, t } from '../i18n';
 import { type CoworkModelOperationProof, type CoworkModelProjection, type CoworkRuntime, CoworkRuntimeDiagnosticEvent, type PermissionRequest } from '../libs/agentEngine/types';
 import { inLocalGoalCommand, isGoalCommandPrompt, preparingLocalGoalCommand } from '../libs/dsh/dshGoalPrompt';
 import { DSH_REMOTE_BINDING_VERSION } from '../libs/dsh/dshRemoteTurnEvidence';
@@ -81,8 +81,8 @@ function remoteRunFailureMessage(failure?: string): string {
   const key = failure && classifyErrorKey(failure);
   if (key === CoworkErrorI18nKey.NetworkError) return t('remoteModelConnectionInterrupted');
   if (key) {
-    const message = t(key);
-    if (message !== key && !message.includes('{')) return message;
+    const message = lookupTranslation(key);
+    if (message && !message.includes('{')) return message;
   }
   return t('remoteExecutionFailed');
 }
