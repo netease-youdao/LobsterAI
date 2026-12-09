@@ -116,10 +116,10 @@ test('defaultConfig defaults to DeepSeek V4 Flash instead of the retired deepsee
   expect(defaultConfig.providers?.[ProviderName.DeepSeek]?.models?.map(model => model.id)).not.toContain('deepseek-reasoner');
 });
 
-test('defaultConfig puts MiniMax M3 first with 1M context', () => {
+test('defaultConfig puts MiniMax M4 first with 1M context', () => {
   expect(defaultConfig.providers?.[ProviderName.Minimax]?.models?.[0]).toMatchObject({
-    id: 'MiniMax-M3',
-    name: 'MiniMax M3',
+    id: 'MiniMax-M4',
+    name: 'MiniMax M4',
     contextWindow: 1_000_000,
   });
 });

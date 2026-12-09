@@ -394,6 +394,7 @@ const PROVIDER_DEFINITIONS = [
     region: 'china',
     enPriority: 0,
     defaultModels: [
+      { id: 'MiniMax-M4', name: 'MiniMax M4', supportsImage: true, supportsVideo: true, supportsThinking: true, contextWindow: 1_000_000, maxTokens: 262_144 },
       { id: 'MiniMax-M3', name: 'MiniMax M3', supportsImage: true, supportsThinking: true, contextWindow: 1_000_000 },
       { id: 'MiniMax-M2.7', name: 'MiniMax M2.7', supportsImage: false, contextWindow: 204_800 },
       { id: 'MiniMax-M2.7-highspeed', name: 'MiniMax M2.7 Highspeed', supportsImage: false, contextWindow: 204_800 },

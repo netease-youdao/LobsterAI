@@ -76,7 +76,7 @@ describe('ProviderRegistry', () => {
       'kimi-k3',
       'qwen3.8-max',
       'glm-5.3',
-      'MiniMax-M3',
+      'MiniMax-M4',
       'mimo-v2.6-pro',
     ]);
   });
@@ -105,11 +105,11 @@ describe('ProviderRegistry', () => {
     expect(ProviderRegistry.getKnownModelContextWindow('MiniMax-M2.5')).toBe(204_800);
   });
 
-  test('minimax defaults to MiniMax M3 with 1M context first', () => {
+  test('minimax defaults to MiniMax M4 with 1M context first', () => {
     const minimax = ProviderRegistry.get(ProviderName.Minimax);
     expect(minimax?.defaultModels[0]).toMatchObject({
-      id: 'MiniMax-M3',
-      name: 'MiniMax M3',
+      id: 'MiniMax-M4',
+      name: 'MiniMax M4',
       contextWindow: 1_000_000,
     });
   });
