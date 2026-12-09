@@ -1,0 +1,46 @@
+pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+def localBuildConfig = new Properties()
+def localBuildConfigFile = file('.local/build.properties')
+if (localBuildConfigFile.isFile()) {
+    localBuildConfigFile.withInputStream { localBuildConfig.load(it) }
+}
+def buildSetting = { name, fallback ->
+    providers.gradleProperty(name).getOrElse(localBuildConfig.getProperty(name, fallback)).trim()
+}
+def buildMode = buildSetting('lobster.build', 'public')
+def internalBuild = buildMode == 'internal'
+if (!['public', 'internal'].contains(buildMode)) {
+    throw new GradleException('lobster.build must be public or internal')
+}
+gradle.ext.lobsterBuildMode = buildMode
+def extensionRoot = null
+def extensionAuth = null
+def extensionRepositories = null
+def extensionApp = null
+if (internalBuild) {
+    def requiredProperty = { name ->
+        def value = buildSetting(name, '')
+        if (!value) throw new GradleException("Internal build requires -P${name}=<path>")
+        value
+    }
+    extensionRoot = file(requiredProperty('lobster.extension.root'))
+    extensionAuth = new File(extensionRoot, requiredProperty('lobster.extension.auth'))
+    extensionRepositories = new File(extensionRoot, requiredProperty('lobster.extension.repositories'))
+    extensionApp = new File(extensionRoot, requiredProperty('lobster.extension.app'))
+    if (!new File(extensionAuth, 'build.gradle').isFile() ||
+        !extensionRepositories.isFile() || !extensionApp.isFile()) {
+        throw new GradleException('Internal build extension is incomplete')
+    }
+    gradle.ext.lobsterAppExtension = extensionApp.absolutePath
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+if (internalBuild) apply from: extensionRepositories
+rootProject.name = 'lobsterai-android'
+include ':app', ':auth-api', ':auth'
+project(':auth').projectDir = internalBuild ? extensionAuth : file('auth-public')

@@ -1481,15 +1481,22 @@ class AuthService {
     );
   }
 
-  private applyLoadedServerModels(
+  private async applyLoadedServerModels(
     rawModels: Parameters<typeof mapAvailableServerModelsToModels>[0],
-    preferences: { success?: boolean; data?: Record<string, unknown> } | null | undefined,
-  ): number {
+    account: AuthAccountRequestSnapshot,
+  ): Promise<number | null> {
+    // A pick made while the catalog was loading may already have cleared a legacy preset.
+    const selectionsBeforeRead = store.getState().model.selectedModelByAgent;
+    const preferences = await window.electron.modelPresets?.getPreferences().catch(() => null);
+    const current = store.getState();
+    if (!isAuthAccountRequestCurrent(account, current.auth)) return null;
     const serverModels = mapAvailableServerModelsToModels(rawModels);
     const presetModels = serverModels.filter(model => model.presetId);
     store.dispatch(setServerModels(serverModels));
     if (preferences?.success) {
       for (const [agentId, rawPreference] of Object.entries(preferences.data ?? {})) {
+        // A more recent local selection also wins if it finished during the preference IPC.
+        if (selectionsBeforeRead[agentId] !== current.model.selectedModelByAgent[agentId]) continue;
         const preference = parseModelPresetPreference(rawPreference);
         if (!preference) continue;
         const model = presetModels.find(item => item.presetId === preference.presetId && item.accessible !== false);
@@ -1545,14 +1552,8 @@ class AuthService {
               cachedEnterpriseContext,
             );
             if (Array.isArray(snapshot.cachedModels) && snapshot.cachedModels.length > 0) {
-              const preferences = await window.electron.modelPresets
-                ?.getPreferences()
-                .catch(() => ({ success: false, data: {} }));
-              const count = this.applyLoadedServerModels(snapshot.cachedModels, preferences);
-              writeAuthRendererLog(
-                'debug',
-                `hydrated ${count} cached server model(s) into renderer state`,
-              );
+              const count = await this.applyLoadedServerModels(snapshot.cachedModels, store.getState().auth);
+              if (count !== null) writeAuthRendererLog('debug', `hydrated ${count} cached server model(s) into renderer state`);
             }
           } catch (error) {
             writeAuthRendererLog('debug', 'skipped cached auth hydration due to incomplete context', error);
@@ -1570,16 +1571,14 @@ class AuthService {
     requestSnapshot: AuthAccountRequestSnapshot,
   ): Promise<ServerModelLoadOutcome> {
     try {
-      const [modelsResult, preferences] = await Promise.all([
-        window.electron.auth.getModels(),
-        window.electron.modelPresets?.getPreferences().catch(() => ({ success: false, data: {} })),
-      ]);
+      const modelsResult = await window.electron.auth.getModels();
       if (!isAuthAccountRequestCurrent(requestSnapshot, store.getState().auth)) {
         writeAuthRendererLog('debug', 'discarded stale server model response after auth state changed');
         return ServerModelLoadOutcome.Abandoned;
       }
       if (modelsResult.success && Array.isArray(modelsResult.models)) {
-        const count = this.applyLoadedServerModels(modelsResult.models, preferences);
+        const count = await this.applyLoadedServerModels(modelsResult.models, requestSnapshot);
+        if (count === null) return ServerModelLoadOutcome.Abandoned;
         writeAuthRendererLog(
           'debug',
           `loaded ${count} server model(s) into renderer state`,

@@ -100,6 +100,7 @@ import {
   isDuplicateGeneratedVideoAssistantMessage,
   isModelChangeMessage,
   isModelReconnectMessage,
+  isSessionResetMessage,
   resolveTurnModelMetadata,
   type ToolGroupItem,
 } from './messageDisplayUtils';
@@ -108,7 +109,7 @@ import ModelReconnectStatusLine from './ModelReconnectStatusLine';
 import ThinkingBlock from './ThinkingBlock';
 import ToolCallGroup from './ToolCallGroup';
 import TurnUsageChip from './TurnUsageChip';
-import { getConversationTurnUsage } from './turnUsageDisplay';
+import { getDisplayableConversationTurnUsage } from './turnUsageDisplay';
 import { useStreamStall } from './useStreamStall';
 
 // ── ContextCompressionIcon ───────────────────────────────────────────────────
@@ -532,6 +533,7 @@ const AssistantTurnBlock: React.FC<{
   /** Replaces a tool_group's rendering entirely (e.g. subagent spawn cards). */
   renderToolGroupOverride?: (group: ToolGroupItem) => React.ReactNode;
   showActivityIndicator?: boolean;
+  activityStartedAt?: number;
   activityStatusOverride?: string | null;
   /** The session's start request is still in flight (optimistic temp session). */
   awaitingRunStart?: boolean;
@@ -566,6 +568,7 @@ const AssistantTurnBlock: React.FC<{
   onAdjustPlan,
   renderToolGroupOverride,
   showActivityIndicator = false,
+  activityStartedAt,
   activityStatusOverride = null,
   awaitingRunStart = false,
   showCopyButtons = true,
@@ -695,11 +698,12 @@ const AssistantTurnBlock: React.FC<{
     retainedMediaPollCountsRef.current = retainedMediaPollCounts;
   }, [retainedMediaPollCounts]);
 
+  const presentationId = turn.presentationId ?? turn.id;
   useEffect(() => {
     setArtifactCardsExpanded(false);
     setProcessFilesExpanded(false);
     setProcessExpanded(false);
-  }, [turn.id]);
+  }, [presentationId]);
 
   const turnStartTimestamp = getTurnStartTimestamp(turn);
   const turnEndTimestamp = getTurnEndTimestamp(turn);
@@ -707,7 +711,7 @@ const AssistantTurnBlock: React.FC<{
     ? turnEndTimestamp - turnStartTimestamp
     : null;
   // The user message may be outside the loaded page of a long turn.
-  const turnUsage = isStreamingTurn ? null : getConversationTurnUsage(turn);
+  const turnUsage = isStreamingTurn ? null : getDisplayableConversationTurnUsage(turn);
   const turnUsageMessageId = turn.userMessage?.id ?? turn.inheritedTurnUsage?.userMessageId;
   const turnUsageSlot = showCopyButtons && turnUsage && turnUsageMessageId ? (
     <TurnUsageChip
@@ -757,6 +761,17 @@ const AssistantTurnBlock: React.FC<{
   const renderSystemMessage = (message: CoworkMessage) => {
     if (isModelChangeMessage(message) && message.metadata?.modelChange) {
       return <ModelChangeDivider change={message.metadata.modelChange} />;
+    }
+    if (isSessionResetMessage(message)) {
+      return (
+        <div className="py-2 text-xs text-muted" role="status">
+          <div className="flex items-center gap-3">
+            <span className="h-px min-w-4 flex-1 bg-border-subtle" aria-hidden="true" />
+            <span className="truncate text-secondary">{i18nService.t('coworkSessionContextResetDivider')}</span>
+            <span className="h-px min-w-4 flex-1 bg-border-subtle" aria-hidden="true" />
+          </div>
+        </div>
+      );
     }
     if (message.id === hiddenSystemMessageId) {
       return null;
@@ -1175,7 +1190,7 @@ const AssistantTurnBlock: React.FC<{
             {showActivityIndicator && (activityStatusOverride || !isLiveMediaPlaceholder) && (
               <ActivityIndicator
                 fingerprint={getTurnActivityFingerprint(turn)}
-                startTimestamp={getTurnStartTimestamp(turn)}
+                startTimestamp={activityStartedAt ?? getTurnStartTimestamp(turn)}
                 statusTextOverride={activityStatusOverride}
                 liveStatusText={liveStatusText}
                 hasContent={visibleAssistantItems.length > 0}
@@ -1185,7 +1200,7 @@ const AssistantTurnBlock: React.FC<{
             {hasTurnArtifacts && (
               <div className="space-y-2 pt-1">
                 <InlineVideoGallery
-                  key={turn.id}
+                  key={presentationId}
                   videos={mediaPartition.primaryVideos}
                   processVideos={mediaPartition.secondaryVideos}
                   processImages={mediaPartition.secondaryImages}

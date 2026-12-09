@@ -64,11 +64,14 @@ export function getLegacyGroupSelectionState(
   for (const task of group.tasks) {
     if (selectedSessionSet.has(task.id)) selectedTaskCount += 1;
   }
+  const agentOnlySelected = selectedTaskCount === 0
+    && group.willAssociateAgent
+    && selectedAgentSet.has(group.agentId);
   return {
     selectedTaskCount,
     totalTaskCount,
     checked: selectedTaskCount === totalTaskCount,
-    indeterminate: selectedTaskCount > 0 && selectedTaskCount < totalTaskCount,
+    indeterminate: (selectedTaskCount > 0 && selectedTaskCount < totalTaskCount) || agentOnlySelected,
   };
 }
 

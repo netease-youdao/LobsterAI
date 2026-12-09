@@ -9,7 +9,7 @@ interface ConfigureDependencies {
   configureRemote(changes: {
     enabled?: boolean; cloudSyncEnabled?: boolean; remoteControlEnabled?: boolean;
     name?: string; workspace?: { name: string; path: string };
-    removeWorkspaceId?: string; retry?: boolean; reregister?: boolean; retrySessionId?: string;
+    removeWorkspaceId?: string; retry?: boolean; retryFiles?: boolean; reregister?: boolean; retrySessionId?: string;
   }): Promise<unknown>;
 }
 
@@ -29,6 +29,7 @@ export async function configureRemoteSettings(
   if (input.cloudSyncEnabled === false && input.remoteControlEnabled === true) throw new Error(RemoteSettingsError.CloudSyncRequired);
   if (input.enabled === false && input.remoteControlEnabled === true) throw new Error(RemoteSettingsError.CloudSyncRequired);
   if (input.retry !== undefined && typeof input.retry !== 'boolean') throw new Error('Invalid retry setting');
+  if (input.retryFiles !== undefined && typeof input.retryFiles !== 'boolean') throw new Error('Invalid file retry setting');
   if (input.retrySessionId !== undefined && (!input.expectedAccountEpoch || typeof input.retrySessionId !== 'string'
     || !/^[A-Za-z0-9_-]{1,128}$/.test(input.retrySessionId))) throw new Error('Invalid task retry setting');
   if (input.reregister !== undefined && (typeof input.reregister !== 'boolean' || !input.expectedAccountEpoch)) throw new Error('Invalid registration recovery request');
@@ -56,13 +57,14 @@ export async function configureRemoteSettings(
     if (input.keepAwakeEnabled !== undefined && input.enabled === undefined
       && input.cloudSyncEnabled === undefined && input.remoteControlEnabled === undefined
       && input.name === undefined
-      && !input.retry && !input.reregister && !input.retrySessionId && !input.addWorkspace && !input.removeWorkspaceId) return controller.state();
+      && !input.retry && !input.retryFiles && !input.reregister && !input.retrySessionId && !input.addWorkspace && !input.removeWorkspaceId) return controller.state();
     await deps.configureRemote({
       enabled: input.enabled,
       ...(input.cloudSyncEnabled !== undefined ? { cloudSyncEnabled: input.cloudSyncEnabled } : {}),
       ...(input.remoteControlEnabled !== undefined ? { remoteControlEnabled: input.remoteControlEnabled } : {}),
       name: input.name, workspace,
       removeWorkspaceId: input.removeWorkspaceId, retry: input.retry,
+      ...(input.retryFiles ? { retryFiles: true } : {}),
       ...(input.reregister ? { reregister: true } : {}),
       ...(input.retrySessionId !== undefined ? { retrySessionId: input.retrySessionId } : {}),
     });

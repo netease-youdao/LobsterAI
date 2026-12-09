@@ -21,6 +21,7 @@ interface DshMessageEditDeps {
   fork: (id: string, atSeq: number) => Promise<string>;
   send: (id: string, prompt: string, options: CoworkContinueOptions) => Promise<void>;
   bindingChanged: (id: string) => void;
+  beginPendingBinding?: (sourceDshSessionId: string) => () => void;
 }
 
 export class DshMessageEditCoordinator {
@@ -61,24 +62,31 @@ export class DshMessageEditCoordinator {
       const atSeq = originalSessionId?.startsWith(DSH_SESSION_ID_PREFIX)
         ? edits.getDshForkSequence(sessionId, messageId, originalSessionId)
         : undefined;
-      // Legacy and inherited messages can resume through the existing local-history bridge.
-      const forkedSessionId = atSeq === undefined ? null : await this.deps.fork(sessionId, atSeq);
-      operation = {
-        operationId: randomUUID(),
-        sessionId,
-        sessionKey: '',
-        messageId,
-        prompt,
-        removedImageIndexes,
-        phase: CoworkMessageEditPhase.Prepared,
-        runId: randomUUID(),
-        prefixEntryIds: [],
-        dsh: { originalSessionId, forkedSessionId },
-      };
-      options.checkAccount?.();
-      edits.prepare(operation);
-      edits.truncate(operation);
-      this.deps.bindingChanged(sessionId);
+      const finishBinding = atSeq === undefined
+        ? undefined
+        : this.deps.beginPendingBinding?.(originalSessionId ?? '');
+      try {
+        // Legacy and inherited messages can resume through the existing local-history bridge.
+        const forkedSessionId = atSeq === undefined ? null : await this.deps.fork(sessionId, atSeq);
+        operation = {
+          operationId: randomUUID(),
+          sessionId,
+          sessionKey: '',
+          messageId,
+          prompt,
+          removedImageIndexes,
+          phase: CoworkMessageEditPhase.Prepared,
+          runId: randomUUID(),
+          prefixEntryIds: [],
+          dsh: { originalSessionId, forkedSessionId },
+        };
+        options.checkAccount?.();
+        edits.prepare(operation);
+        edits.truncate(operation);
+        this.deps.bindingChanged(sessionId);
+      } finally {
+        finishBinding?.();
+      }
       await this.sendReplacement(operation, options);
     } catch (error) {
       const pending = edits.pending(sessionId);

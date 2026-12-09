@@ -8,16 +8,23 @@ import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as XLSX from 'xlsx';
 
-import type { RemoteOwner } from '../../shared/remote/constants';
-import { RemoteCapability } from '../../shared/remote/constants';
+import {
+  RemoteCapability,
+  type RemoteOwner,
+  RemoteSyncFileIssueKind,
+  RemoteSyncFileIssueReason,
+  RemoteSyncFileIssueStatus,
+} from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { type RemoteFilePolicy, RemoteFileReason, remoteFileRule } from '../../shared/remote/files';
 import { RemoteFileCapability } from '../../shared/remote/files';
 import type { LibraryIndexedFile } from '../library/libraryLocalStore';
 import { AuthSessionManager } from '../libs/authSessionManager';
+import { buildBlankSlidesBytes } from '../office/blankDocuments';
 import { captureDesktopInput } from './desktopInputMetadata';
 import { RemoteBridge } from './remoteBridge';
-import { RemoteFileContextRequired, RemoteFileRetryPhase } from './remoteFileRetry';
+import * as documentPreviewOnly from './remoteDocumentPreviewOnly';
+import { RemoteFileContextRequired, RemoteFileRetryPhase, RemoteFileWriterStale } from './remoteFileRetry';
 import { captureRemoteFileSnapshot, remoteFileCacheDirectory, verifyRemoteFileSnapshot } from './remoteFileSnapshots';
 import { RemoteFileSync } from './remoteFileSync';
 import { projectLiveMessage } from './remoteLiveProjection';
@@ -61,6 +68,8 @@ function fixture(sealedProducer = true, deliveries = false, fileName = 'report.m
   const uploads = new Map<string, any>(), bytes = new Map<string, Buffer>(), references: any[] = [], chunks = new Map<string, Map<number, Buffer>>();
   const latestByArtifact = new Map<string, any>(), artifactIds = new Map<string, string>();
   let responseHook: ((pathname: string) => Response | void) | undefined, loseVersionReceipt = false, manifestOverrides: Record<string, unknown> = {};
+  let contextSyncedCheck: ((sessionId: string, messageId: string, runId: string) => boolean) | undefined;
+  let wakeAvailabilityHook: (() => void) | undefined;
   const connection = () => ({ owner, environment, deviceId, generation, routeEpoch });
   const request = vi.fn(async (con, pathname, init) => {
     const body = init.body && init.method !== 'PUT' ? JSON.parse(String(init.body)) : null;
@@ -140,6 +149,8 @@ function fixture(sealedProducer = true, deliveries = false, fileName = 'report.m
   });
   const deps = { store, cacheRoot: cache, owner: () => actor, environment: () => connection().environment, enabled: () => true,
     access: () => ({ assertAllowed: () => { if (actor !== owner) throw new Error('hidden'); } }), request,
+    isMessageContextSynced: (sessionId: string, messageId: string, runId: string) => contextSyncedCheck ? contextSyncedCheck(sessionId, messageId, runId) : true,
+    wakeAvailability: () => { wakeAvailabilityHook?.(); },
     recordArtifact: deliveries ? async (candidate: { filePath: string; messageId?: string; relationKind?: string }, _owner: RemoteOwner, assert: () => void, validate: (file: LibraryIndexedFile) => void) => {
       assert();
       const stat = fs.statSync(candidate.filePath);
@@ -173,7 +184,7 @@ function fixture(sealedProducer = true, deliveries = false, fileName = 'report.m
       db.prepare("UPDATE library_local_artifacts SET updated_at=? WHERE id='local'").run(number);
     });
   };
-  return { store, db, source, cache, calls, bytes, references, uploads, tick, nextRun, health: () => sync.health(),
+  return { store, db, source, cache, calls, bytes, references, uploads, tick, nextRun, health: () => sync.health(), issueSummary: () => sync.issueSummary(), retryAll: () => sync.retryAll(),
     tickUnacknowledged: async () => { sync.tick(connection()); await sync.settled(); },
     prepareDelivery: (validEpoch = () => true) => sync.prepareRun('s', [fs.realpathSync(directory)], validEpoch),
     rotateConnection: () => { generation = String(Number(generation) + 1); },
@@ -188,6 +199,9 @@ function fixture(sealedProducer = true, deliveries = false, fileName = 'report.m
     expireUpload: () => { const item = uploads.get('asset1'); item.status = 'deleted'; item.publicationStatus = 'deleted'; },
     manifestOverride: (values: Record<string, unknown>) => { manifestOverrides = values; },
     reconnect: () => { generation = String(Number(generation) + 1); sync = new RemoteFileSync(deps); sync.configure(true); },
+    setContextSyncedCheck: (check?: (sessionId: string, messageId: string, runId: string) => boolean) => { contextSyncedCheck = check; },
+    setWakeAvailability: (hook?: () => void) => { wakeAvailabilityHook = hook; },
+    wake: async () => { sync.wake(); await sync.settled(); },
     jobs: () => store.entries<any>('fileOutput:').map(row => row.value) };
 }
 describe('video artifact uploads', () => {
@@ -270,7 +284,15 @@ describe('remote files policy and immutable snapshots', () => {
     fs.writeFileSync(path.join(directory, 'data.json'), '{"version":1}');
     fs.writeFileSync(path.join(directory, 'private.json'), '{}');
     const deployed = { ...policy, features: { ...policy.features, htmlPreviewBundle: true }, artifactPreview: { version: '1', types: [{ previewKind: 'html', extensions: ['html', 'htm'], maxFileBytes: '5242880' }] } };
-    const hook = (route: string) => route.startsWith('/file-policy') ? ok(deployed) : undefined;
+    let interrupted = false;
+    const hook = (route: string) => {
+      if (route.startsWith('/file-policy')) return ok(deployed);
+      if (!interrupted && route === '/artifact-uploads/asset1/preview-bundle/parts/2') {
+        interrupted = true;
+        throw new Error('offline');
+      }
+      return undefined;
+    };
     f.hook(hook);
     let now = Date.now();
     vi.spyOn(Date, 'now').mockImplementation(() => now);
@@ -279,7 +301,7 @@ describe('remote files policy and immutable snapshots', () => {
     expect(f.uploads.get('asset1').previewBundle.sha256).toMatch(/^[a-f0-9]{64}$/u);
     expect(f.jobs()[0].queue[0].previewBundle.cacheIdentity).toBeTruthy();
     fs.writeFileSync(path.join(directory, 'data.json'), '{"version":2}');
-    f.reconnect(); f.hook(hook);
+    f.reconnect(); f.hook(hook); now += 61_000;
     for (let i = 0; i < 24 && f.jobs()[0]?.latest?.assetId !== 'asset1'; i++) await f.tick();
     const first = unzipSync(f.bytes.get('asset1-preview')!);
     expect(Object.keys(first).sort()).toEqual(['assets/app.css', 'data.json', 'main.mjs', 'page.HTM']);
@@ -971,18 +993,32 @@ describe('artifact sync durable boundaries and protocol', () => {
     expect(f.db.prepare('SELECT value FROM remote_state WHERE key=?').get(key)).toEqual({ value: '{broken' });
     expect(f.db.prepare('SELECT value FROM remote_corrupt_state WHERE key=?').get(key)).toEqual({ value: '{broken' });
   });
-  it('yields multipart artifacts after each new part and resumes the original publication after restart', async () => {
+  it('uploads multipart artifacts continuously in one cycle and resumes interrupted publications after restart', async () => {
+    const continuous = fixture(true, false, 'report.md', 2);
+    await continuous.tick(); continuous.store.updateRun('s', 'succeeded'); await continuous.tick();
+    expect(continuous.calls.filter(call => call.pathname.includes('/parts/')).map(call => call.pathname)).toEqual([
+      '/artifact-uploads/asset1/parts/1', '/artifact-uploads/asset1/parts/2', '/artifact-uploads/asset1/parts/3',
+    ]);
+    expect(continuous.calls.some(call => call.pathname.endsWith('/complete'))).toBe(true);
+    expect(continuous.bytes.get('asset1')?.toString()).toBe('first');
+    expect(continuous.jobs()[0].queue).toHaveLength(0);
+
     const f = fixture(true, false, 'report.md', 2);
+    let failed = false;
+    f.hook(pathname => { if (pathname === '/artifact-uploads/asset1/parts/2' && !failed) { failed = true; throw new Error('offline'); } });
     await f.tick(); f.store.updateRun('s', 'succeeded'); await f.tick();
     const original = f.jobs()[0].queue[0];
-    expect(f.calls.filter(call => call.pathname.includes('/parts/')).map(call => call.pathname)).toEqual(['/artifact-uploads/asset1/parts/1']);
-    expect(f.calls.some(call => call.pathname.endsWith('/complete'))).toBe(false);
-    f.reconnect(); await f.tick();
     expect(f.calls.filter(call => call.pathname.includes('/parts/')).map(call => call.pathname)).toEqual([
       '/artifact-uploads/asset1/parts/1', '/artifact-uploads/asset1/parts/2',
     ]);
-    expect(f.jobs()[0].queue[0].publicationId).toBe(original.publicationId);
+    expect(f.calls.some(call => call.pathname.endsWith('/complete'))).toBe(false);
+    f.hook(); f.reconnect();
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
     await f.tick();
+    expect(f.calls.filter(call => call.pathname.includes('/parts/')).map(call => call.pathname)).toEqual([
+      '/artifact-uploads/asset1/parts/1', '/artifact-uploads/asset1/parts/2', '/artifact-uploads/asset1/parts/2', '/artifact-uploads/asset1/parts/3',
+    ]);
+    expect(f.references[0].requestId).toBe(original.publicationId);
     expect(f.bytes.get('asset1')?.toString()).toBe('first');
     expect(f.jobs()[0].queue).toHaveLength(0);
     expect(f.uploads.size).toBe(1);
@@ -1163,6 +1199,41 @@ describe('artifact delivery across transport reconnections', () => {
     return message?.payload.message.blocks.find((block: { type: string }) => block.type === 'artifact');
   }
 
+  it.each(['汇报.pptx', '海报.png'])('publishes the nested generated file %s and replaces its desktop-only card', async name => {
+    const f = await prepared(name);
+    expect(card(f)).toMatchObject({ name, availability: 'desktop_only' });
+    const isImage = name.endsWith('.png');
+    const bytes = isImage
+      ? Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6SAAAAABJRU5ErkJggg==', 'base64')
+      : Buffer.from(buildBlankSlidesBytes());
+    const folder = path.join(path.dirname(f.source), '项目输出');
+    const file = path.join(folder, name);
+    fs.mkdirSync(folder);
+    fs.writeFileSync(file, bytes);
+    f.store.transaction(() => {
+      f.db.prepare("UPDATE library_local_artifacts SET file_path=? WHERE id='local'").run(file);
+      f.db.prepare("UPDATE cowork_messages SET content=?,sequence=3 WHERE id='m1'").run(`[下载](./项目输出/${name})`);
+      const insert = f.db.prepare("INSERT INTO cowork_messages VALUES(?,'s',?,'',?,1,?)");
+      insert.run('tool', 'tool_use', JSON.stringify({ remoteRunId: 'run1', toolUseId: 't',
+        toolName: isImage ? 'lobsterai_image_generate' : 'bash', toolInput: isImage ? { action: 'generate' } : { command: 'generate deck' } }), 1);
+      const details = isImage ? { status: 'succeeded', deliveryStatus: 'saved', assets: [{ type: 'image', filePath: file }] } : { exitCode: 0 };
+      insert.run('result', 'tool_result', JSON.stringify({ remoteRunId: 'run1', toolUseId: 't', isFinal: true, toolResultDetails: details }), 2);
+    });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2);
+    try { f.store.updateRun('s', 'succeeded'); } finally { clock.mockRestore(); }
+    await f.tick(); await f.tick();
+    expect(f.bytes.get('asset1')).toEqual(bytes);
+    expect(f.uploads.get('asset1')).toMatchObject({ published: true, sha256: createHash('sha256').update(bytes).digest('hex') });
+    const expected = { name, availability: 'ready', artifactId: 'remote', artifactVersion: '1', assetId: 'asset1', assetVersion: '1' };
+    expect(card(f)).toMatchObject(expected);
+    const { revision } = f.db.prepare("SELECT revision FROM remote_live_revisions WHERE session_id='s' AND object_id='m1'").get() as { revision: number };
+    const live = projectLiveMessage(f.db, { database: '', localId: 's', sessionId: f.store.sync('s')!.session_id,
+      deviceId: 'pc', owner, objectId: 'm1', revision: String(revision), environment: 'https://example.invalid' });
+    expect(live?.payload.blocks.filter((block: { type: string }) => block.type === 'artifact')).toEqual([expect.objectContaining(expected)]);
+    await f.tick();
+    expect(f.uploads.size).toBe(1);
+  });
+
   it.each(['build.gradle', 'Dockerfile', 'notes.custom'])('publishes a declared UTF-8 file and its ready card for %s', async name => {
     const f = fixture(false, true, name);
     f.db.prepare("UPDATE library_artifact_sessions SET relation_kind='referenced'").run();
@@ -1274,4 +1345,515 @@ describe('artifact delivery across transport reconnections', () => {
     f.store.updateRun('s', 'succeeded'); await f.tick();
     expect(f.uploads.size).toBe(0);
   });
+});
+
+describe('file sync health stability and direct retry', () => {
+  it('treats an initial fallback artifact upload as pending rather than degraded while uploading', async () => {
+    const f = fixture(false);
+    await f.tick();
+    f.store.updateRun('s', 'succeeded');
+    let observedDuringUpload: { degraded: boolean; pending: number | null } | undefined;
+    f.hook(pathname => {
+      if (pathname.includes('/parts/')) observedDuringUpload = f.health();
+    });
+    await f.tick();
+    expect(observedDuringUpload).toEqual({ degraded: false, pending: 1 });
+    expect(f.health()).toEqual({ degraded: false, pending: 0 });
+  });
+
+  it('keeps degraded health steady across subsequent cycles instead of resetting to false mid-scan, and retryAll wakes backoff jobs', async () => {
+    const f = fixture();
+    await f.tick();
+    f.store.updateRun('s', 'succeeded');
+    f.hook(pathname => {
+      if (pathname.endsWith('/complete')) throw new Error('offline');
+    });
+    await f.tick();
+    expect(f.health()).toEqual({ degraded: true, pending: 1 });
+
+    // Start another cycle while the job is in backoff; health must never drop to degraded=false mid-cycle.
+    let midCycleHealth: { degraded: boolean; pending: number | null } | undefined;
+    const originalSessions = f.store.sessions.bind(f.store);
+    vi.spyOn(f.store, 'sessions').mockImplementation(ownerArg => {
+      midCycleHealth = f.health();
+      return originalSessions(ownerArg);
+    });
+    await f.tick();
+    expect(midCycleHealth).toEqual({ degraded: true, pending: 1 });
+    expect(f.health()).toEqual({ degraded: true, pending: 1 });
+
+    // Direct retryAll immediately wakes backoff jobs without disconnecting.
+    f.hook();
+    expect(f.issueSummary()).toMatchObject({
+      total: 1,
+      truncated: false,
+      issues: [expect.objectContaining({
+        kind: RemoteSyncFileIssueKind.Artifact,
+        localSessionId: 's',
+        sessionTitle: 'Task',
+        fileName: 'report.md',
+        status: RemoteSyncFileIssueStatus.Retrying,
+        reason: RemoteSyncFileIssueReason.TransferBusy,
+        retryable: true,
+      })],
+    });
+    expect(f.retryAll()).toBe(true);
+    expect(f.retryAll()).toBe(false);
+    await f.tick();
+    expect(f.health()).toEqual({ degraded: false, pending: 0 });
+    expect(f.issueSummary()).toEqual({ issues: [], total: 0, truncated: false });
+  });
+
+  it('ignores library re-indexing updated_at bumps and post-terminal local edits on an already published fallback artifact', async () => {
+    const f = fixture(false);
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    await f.tick();
+    f.store.updateRun('s', 'succeeded');
+    await f.tick();
+    expect(f.health()).toEqual({ degraded: false, pending: 0 });
+    expect(f.jobs()[0].reason).toBe(RemoteFileReason.Final);
+    expect(f.jobs()[0].dirtyAt).toBeUndefined();
+
+    // Simulate a legacy updated_at-prefixed signature and a subsequent library re-index.
+    const prefix = f.store.entries<any>('fileOutput:')[0];
+    f.store.put(prefix.key, { ...prefix.value, signature: `1:${prefix.value.signature}` });
+    f.db.prepare("UPDATE library_local_artifacts SET updated_at=? WHERE id='local'").run(now + 10_000);
+    now += 65_000;
+    await f.tick();
+    expect(f.jobs()[0].dirtyAt).toBeUndefined();
+    expect(f.health()).toEqual({ degraded: false, pending: 0 });
+
+    // A later manual local edit after the run already terminated must not poison file sync health.
+    fs.writeFileSync(f.source, 'edited locally after run completed');
+    now += 65_000;
+    await f.tick();
+    expect(f.jobs()[0].dirtyAt).toBeUndefined();
+    expect(f.health()).toEqual({ degraded: false, pending: 0 });
+    expect(f.issueSummary()).toEqual({ issues: [], total: 0, truncated: false });
+  });
+
+  it('self-heals persisted stale dirtyAt when disk bytes still match the published artifact, but retains warning when bytes differ', async () => {
+    const f = fixture(false);
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    await f.tick();
+    f.store.updateRun('s', 'succeeded');
+    await f.tick();
+    expect(f.health()).toEqual({ degraded: false, pending: 0 });
+
+    // Seed the persisted stale-dirty shape produced by older clients after library_local_artifacts.updated_at changed.
+    const entry = f.store.entries<any>('fileOutput:')[0];
+    f.store.put(entry.key, {
+      ...entry.value,
+      signature: `999999:${entry.value.signature}`,
+      dirtyAt: now - 5_000,
+      changedAt: now - 5_000,
+    });
+    now += 65_000;
+    await f.tick();
+    expect(f.jobs()[0].dirtyAt).toBeUndefined();
+    expect(f.health()).toEqual({ degraded: false, pending: 0 });
+    expect(f.issueSummary()).toEqual({ issues: [], total: 0, truncated: false });
+
+    // If the persisted dirtyAt corresponds to genuinely different bytes on disk, keep it degraded and non-retryable.
+    fs.writeFileSync(f.source, 'genuinely changed bytes');
+    const latestEntry = f.store.entries<any>('fileOutput:')[0];
+    f.store.put(latestEntry.key, {
+      ...latestEntry.value,
+      dirtyAt: now,
+      changedAt: now,
+    });
+    now += 65_000;
+    await f.tick();
+    expect(f.jobs()[0].dirtyAt).toBe(now - 65_000);
+    expect(f.health()).toEqual({ degraded: true, pending: 0 });
+    expect(f.issueSummary()).toMatchObject({
+      total: 1,
+      truncated: false,
+      issues: [expect.objectContaining({
+        kind: RemoteSyncFileIssueKind.Artifact,
+        localSessionId: 's',
+        sessionTitle: 'Task',
+        fileName: 'report.md',
+        status: RemoteSyncFileIssueStatus.Isolated,
+        reason: RemoteSyncFileIssueReason.FinalSnapshotUnavailable,
+        retryable: false,
+      })],
+    });
+    expect(f.retryAll()).toBe(false);
+  });
+
+  it('does not mark an already published terminal artifact degraded if the local file is later removed', async () => {
+    const f = fixture(false);
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    await f.tick();
+    f.store.updateRun('s', 'succeeded');
+    await f.tick();
+    expect(f.health()).toEqual({ degraded: false, pending: 0 });
+
+    fs.rmSync(f.source, { force: true });
+    now += 65_000;
+    await f.tick();
+    expect(f.health()).toEqual({ degraded: false, pending: 0 });
+    expect(f.issueSummary()).toEqual({ issues: [], total: 0, truncated: false });
+  });
+
+  it('retires a rejected PPTX with FILE_CONTENT_INVALID when preview-only PDF conversion yields nothing', async () => {
+    const f = fixture(true, false, 'deck.pptx');
+    vi.spyOn(documentPreviewOnly, 'captureDocumentPreviewOnly').mockResolvedValue(undefined);
+    const advertised = {
+      ...policy,
+      artifactPreview: {
+        version: '1',
+        previewOnly: true,
+        types: [{ previewKind: 'document', extensions: ['pptx', 'pdf'], maxFileBytes: '31457280' }],
+      },
+    };
+    f.hook(route => {
+      if (route.startsWith('/file-policy')) return ok(advertised);
+      if (route === '/artifact-uploads/asset1/complete') {
+        Object.assign(f.uploads.get('asset1'), {
+          status: 'expired',
+          publicationStatus: 'expired',
+          rejection: { reason: RemoteSyncFileIssueReason.ContentInvalid, representation: 'original' },
+        });
+        return new Response(JSON.stringify({ code: 47104, data: { reason: RemoteSyncFileIssueReason.ContentInvalid } }), { status: 415 });
+      }
+    });
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    await f.tick();
+    f.store.updateRun('s', 'succeeded');
+    for (let index = 0; index < 4; index++) {
+      now += 120_000;
+      await f.tick();
+    }
+    const job = f.jobs()[0];
+    expect(job.queue).toEqual([]);
+    expect(job.retry).toBeUndefined();
+    expect(job.rejectedMessages.m1).toMatchObject({ name: 'deck.pptx', reason: RemoteSyncFileIssueReason.ContentInvalid });
+    const refused = f.store.snapshot('s').records.find(record => record.payload.message?.messageId === 'm1')!.payload.message;
+    expect(refused.blocks).toContainEqual(expect.objectContaining({
+      type: 'artifact',
+      name: 'deck.pptx',
+      availability: 'desktop_only',
+      reason: RemoteSyncFileIssueReason.ContentInvalid,
+    }));
+  });
+
+  it('preserves an existing queued failure reason instead of overwriting it with FINAL_SNAPSHOT_UNAVAILABLE on run completion', async () => {
+    const f = fixture(false);
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    await f.tick();
+    f.hook(route => route === '/devices/pc/artifacts'
+      ? new Response(JSON.stringify({ code: 50000 }), { status: 500 })
+      : undefined);
+    // Trigger mid-run capture so the publication is queued and hits a transfer retry error before run1 finishes.
+    now += 2_500;
+    await f.tick();
+    expect(f.jobs()[0].queue).toHaveLength(1);
+    expect(f.jobs()[0].reason).toBe(RemoteFileReason.Transfer);
+
+    f.store.updateRun('s', 'succeeded');
+    now += 1_000;
+    await f.tick();
+    expect(f.jobs()[0].queue).toHaveLength(1);
+    expect(f.jobs()[0].reason).toBe(RemoteFileReason.Transfer);
+  });
+
+  it('defers artifact registration until message context is synced, wakes on ACK, and falls back after 15s', async () => {
+    const f = fixture(false);
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    vi.spyOn(f.store, 'isIndependentControlReady').mockReturnValue(true);
+    let synced = false;
+    const wakeAvailability = vi.fn();
+    f.setContextSyncedCheck(() => synced);
+    f.setWakeAvailability(wakeAvailability);
+    await f.tick();
+    f.store.updateRun('s', 'succeeded');
+    await f.tick();
+    expect(f.calls.some(call => call.pathname === '/devices/pc/artifacts')).toBe(false);
+    expect(wakeAvailability).toHaveBeenCalled();
+
+    synced = true;
+    await f.wake();
+    expect(f.calls.some(call => call.pathname === '/devices/pc/artifacts')).toBe(true);
+    expect(f.bytes.get('asset1')?.toString()).toBe('first');
+
+    // Verify 15s safety-valve fallback when context check never flips true.
+    vi.restoreAllMocks();
+    const fallback = fixture(false);
+    let fallbackNow = Date.now() + 5_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => fallbackNow);
+    vi.spyOn(fallback.store, 'isIndependentControlReady').mockReturnValue(true);
+    fallback.setContextSyncedCheck(() => false);
+    await fallback.tick();
+    fallback.store.updateRun('s', 'succeeded');
+    await fallback.tick();
+    expect(fallback.calls.some(call => call.pathname === '/devices/pc/artifacts')).toBe(false);
+    fallbackNow += 15_001;
+    await fallback.tick();
+    expect(fallback.calls.some(call => call.pathname === '/devices/pc/artifacts')).toBe(true);
+  });
+
+  it('prioritizes newly queued pending artifacts ahead of >50 historical fileOutput rows', async () => {
+    const f = fixture();
+    await f.tick();
+    const realEntry = f.store.entries<any>('fileOutput:')[0];
+    const prefix = realEntry.key.slice(0, realEntry.key.indexOf(':s:local') + 1);
+    // Seed 65 idle historical rows that sort lexicographically before `s:local`.
+    f.store.transaction(() => {
+      for (let index = 0; index < 65; index++) {
+        const key = `${prefix}aaa-old-${String(index).padStart(3, '0')}:old`;
+        f.store.put(key, {
+          ...realEntry.value,
+          localSessionId: `aaa-old-${String(index).padStart(3, '0')}`,
+          localArtifactId: 'old',
+          queue: [],
+          references: {},
+          terminalRuns: [],
+        });
+      }
+    });
+    f.store.updateRun('s', 'succeeded');
+    // Without pendingArtifactKeys priority, `fileEntriesPage` LIMIT 50 would scan only `aaa-old-000..049` on tick 1.
+    await f.tick();
+    expect(f.bytes.get('asset1')?.toString()).toBe('first');
+    expect(f.jobs().find(job => job.localSessionId === 's')?.queue).toEqual([]);
+  });
+
+  it('clears FILE_WRITER_STALE backoff immediately on connection_rebound', async () => {
+    const f = fixture();
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    await f.tick();
+    f.store.updateRun('s', 'succeeded');
+    let staleOnce = true;
+    f.hook(pathname => {
+      if (pathname.includes('/parts/') && staleOnce) {
+        staleOnce = false;
+        return new Response(JSON.stringify({ code: 47003, data: { reason: RemoteFileWriterStale } }), { status: 403 });
+      }
+      return undefined;
+    });
+    await f.tick();
+    expect(f.jobs()[0].reason).toBe(RemoteFileWriterStale);
+    expect(f.jobs()[0].retry?.phase).toBe(RemoteFileRetryPhase.Backoff);
+    expect(f.jobs()[0].retry!.nextRetryAt).toBeGreaterThan(now);
+
+    // Same scope with rotated transport generation triggers connection_rebound and clears FILE_WRITER_STALE backoff immediately.
+    f.rotateConnection();
+    await f.tick();
+    expect(f.bytes.get('asset1')?.toString()).toBe('first');
+    expect(f.jobs()[0].queue).toEqual([]);
+  });
+
+  it.each([RemoteFileReason.Final, 'Document preview timed out'])(
+    'restores a legacy isolated PPTX preview-fallback publication (reason=%s) and publishes preview-only PDF',
+    async legacyReason => {
+      const f = fixture(true, false, 'deck.pptx');
+      const advertised = {
+        ...policy,
+        artifactPreview: {
+          version: '1',
+          previewOnly: true,
+          types: [{ previewKind: 'document', extensions: ['pptx', 'pdf'], maxFileBytes: '31457280' }],
+        },
+      };
+      // First simulate the pre-fix crash: upload rejected with FILE_CONTENT_INVALID while preview throws a raw Error.
+      const previewSpy = vi.spyOn(documentPreviewOnly, 'captureDocumentPreviewOnly')
+        .mockRejectedValueOnce(new Error('Cannot read properties of undefined (reading slideMaster2)'));
+      f.hook(route => {
+        if (route.startsWith('/file-policy')) return ok(advertised);
+        if (route === '/artifact-uploads/asset1/complete') {
+          Object.assign(f.uploads.get('asset1'), {
+            status: 'expired',
+            publicationStatus: 'expired',
+            rejection: { reason: RemoteSyncFileIssueReason.ContentInvalid, representation: 'original' },
+          });
+          return new Response(JSON.stringify({ code: 47104, data: { reason: RemoteSyncFileIssueReason.ContentInvalid } }), { status: 415 });
+        }
+      });
+      await f.tick();
+      f.store.updateRun('s', 'succeeded');
+      await f.tick();
+      expect(f.jobs()[0].retry.phase).toBe(RemoteFileRetryPhase.Isolated);
+      expect(f.jobs()[0].queue).toHaveLength(1);
+      expect(f.jobs()[0].queue[0].assetId).toBe('asset1');
+
+      // Seed the persisted legacy shape (including stale dirtyAt and optional FINAL_SNAPSHOT_UNAVAILABLE overwrite).
+      const entry = f.store.entries<any>('fileOutput:')[0];
+      f.store.put(entry.key, {
+        ...entry.value,
+        reason: legacyReason,
+        dirtyAt: Date.now() - 5_000,
+      });
+
+      // After upgrade, preview-only conversion succeeds and returns a sealed PDF snapshot in the cache.
+      const pdfSource = path.join(path.dirname(f.source), 'rendered.preview.pdf');
+      fs.writeFileSync(pdfSource, '%PDF-1.4\npreview\n%%EOF\n');
+      previewSpy.mockImplementation(async (_name, _snapshot, context) =>
+        captureRemoteFileSnapshot(pdfSource, context.cacheRoot, context.owner, 1024 * 1024, context.assert));
+
+      // Tick 1 restores legacy isolation (clearing job.reason updates the pending-registered
+      // artifact projection, advancing source_seq in legacy sync mode); tick 2 converts to
+      // preview-only PDF; tick 3 uploads and publishes deck.preview.pdf.
+      f.reconnect();
+      await f.tick();
+      await f.tick();
+      await f.tick();
+
+      const job = f.jobs()[0];
+      expect(job.queue).toEqual([]);
+      expect(job.retry).toBeUndefined();
+      expect(job.reason).toBeUndefined();
+      expect(job.latest).toMatchObject({
+        fileName: 'deck.preview.pdf',
+        originalAvailable: false,
+        previewOnly: {
+          originalName: 'deck.pptx',
+          originalSha256: createHash('sha256').update('first').digest('hex'),
+        },
+      });
+      expect(f.health()).toEqual({ degraded: false, pending: 0 });
+      expect(f.issueSummary()).toEqual({ issues: [], total: 0, truncated: false });
+    },
+  );
+
+  it('retires a restored legacy isolated PPTX with FILE_CONTENT_INVALID when preview conversion returns nothing', async () => {
+    const f = fixture(true, false, 'deck.pptx');
+    const advertised = {
+      ...policy,
+      artifactPreview: {
+        version: '1',
+        previewOnly: true,
+        types: [{ previewKind: 'document', extensions: ['pptx', 'pdf'], maxFileBytes: '31457280' }],
+      },
+    };
+    const previewSpy = vi.spyOn(documentPreviewOnly, 'captureDocumentPreviewOnly')
+      .mockRejectedValueOnce(new Error('Document preview timed out'));
+    f.hook(route => {
+      if (route.startsWith('/file-policy')) return ok(advertised);
+      if (route === '/artifact-uploads/asset1/complete') {
+        Object.assign(f.uploads.get('asset1'), {
+          status: 'expired',
+          publicationStatus: 'expired',
+          rejection: { reason: RemoteSyncFileIssueReason.ContentInvalid, representation: 'original' },
+        });
+        return new Response(JSON.stringify({ code: 47104, data: { reason: RemoteSyncFileIssueReason.ContentInvalid } }), { status: 415 });
+      }
+    });
+    await f.tick();
+    f.store.updateRun('s', 'succeeded');
+    await f.tick();
+    expect(f.jobs()[0].retry.phase).toBe(RemoteFileRetryPhase.Isolated);
+
+    previewSpy.mockResolvedValue(undefined);
+    f.reconnect();
+    await f.tick();
+    await f.tick();
+
+    const job = f.jobs()[0];
+    expect(job.queue).toEqual([]);
+    expect(job.retry).toBeUndefined();
+    expect(job.reason).toBe(RemoteSyncFileIssueReason.ContentInvalid);
+    expect(job.rejectedMessages.m1).toMatchObject({ name: 'deck.pptx', reason: RemoteSyncFileIssueReason.ContentInvalid });
+    expect(f.issueSummary()).toMatchObject({
+      total: 1,
+      issues: [expect.objectContaining({
+        fileName: 'deck.pptx',
+        status: RemoteSyncFileIssueStatus.Isolated,
+        reason: RemoteSyncFileIssueReason.ContentInvalid,
+        retryable: false,
+      })],
+    });
+  });
+
+  it('restores a legacy isolated preview-fallback publication at most once if publish keeps failing', async () => {
+    const f = fixture(true, false, 'deck.pptx');
+    const advertised = {
+      ...policy,
+      artifactPreview: {
+        version: '1',
+        previewOnly: true,
+        types: [{ previewKind: 'document', extensions: ['pptx', 'pdf'], maxFileBytes: '31457280' }],
+      },
+    };
+    vi.spyOn(documentPreviewOnly, 'captureDocumentPreviewOnly')
+      .mockRejectedValueOnce(new Error('Document preview timed out'));
+    let statusCalls = 0;
+    f.hook(route => {
+      if (route.startsWith('/file-policy')) return ok(advertised);
+      if (route === '/artifact-uploads/asset1/complete') {
+        Object.assign(f.uploads.get('asset1'), {
+          status: 'expired',
+          publicationStatus: 'expired',
+          rejection: { reason: RemoteSyncFileIssueReason.ContentInvalid, representation: 'original' },
+        });
+        return new Response(JSON.stringify({ code: 47104, data: { reason: RemoteSyncFileIssueReason.ContentInvalid } }), { status: 415 });
+      }
+      if (route === '/artifact-uploads/asset1') {
+        statusCalls++;
+        if (statusCalls >= 2) {
+          return new Response(JSON.stringify({ code: 40000, data: { reason: 'UNEXPECTED_PERMANENT_ERROR' } }), { status: 400 });
+        }
+      }
+    });
+    await f.tick();
+    f.store.updateRun('s', 'succeeded');
+    await f.tick();
+    expect(f.jobs()[0].retry.phase).toBe(RemoteFileRetryPhase.Isolated);
+
+    // Reconnect triggers the single legacy recovery attempt; tick 1 restores and projects the
+    // cleared error state, and tick 2 hits 400 and stays isolated with previewRecoveryAttempted=true.
+    f.reconnect();
+    await f.tick();
+    await f.tick();
+    expect(statusCalls).toBe(2);
+    expect(f.jobs()[0].retry.phase).toBe(RemoteFileRetryPhase.Isolated);
+    expect(f.jobs()[0].queue[0].previewRecoveryAttempted).toBe(true);
+
+    // Subsequent ticks and reconnects must not retry again.
+    await f.tick();
+    f.reconnect();
+    await f.tick();
+    await f.tick();
+    expect(statusCalls).toBe(2);
+  });
+
+  it.each([RemoteFileReason.Access, RemoteFileReason.Source])(
+    'keeps legitimately isolated PPTX publications isolated (reason=%s)',
+    async terminalReason => {
+      const f = fixture(true, false, 'deck.pptx');
+      const advertised = {
+        ...policy,
+        artifactPreview: {
+          version: '1',
+          previewOnly: true,
+          types: [{ previewKind: 'document', extensions: ['pptx', 'pdf'], maxFileBytes: '31457280' }],
+        },
+      };
+      f.hook(route => {
+        if (route.startsWith('/file-policy')) return ok(advertised);
+        if (route === '/artifact-uploads/asset1/complete') {
+          return new Response(JSON.stringify({ code: 47100, data: { reason: terminalReason } }), { status: 403 });
+        }
+      });
+      await f.tick();
+      f.store.updateRun('s', 'succeeded');
+      await f.tick();
+      expect(f.jobs()[0].retry.phase).toBe(RemoteFileRetryPhase.Isolated);
+      expect(f.jobs()[0].reason).toBe(terminalReason);
+
+      const uploadCallsBefore = f.calls.filter(call => call.pathname === '/artifact-uploads/asset1').length;
+      f.reconnect();
+      await f.tick();
+      expect(f.calls.filter(call => call.pathname === '/artifact-uploads/asset1')).toHaveLength(uploadCallsBefore);
+      expect(f.jobs()[0].queue[0].previewRecoveryAttempted).toBeUndefined();
+    },
+  );
 });

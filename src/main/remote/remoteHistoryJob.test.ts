@@ -122,4 +122,29 @@ describe('content-free history worker performance diagnostics', () => {
     expect(events).toContainEqual(expect.objectContaining({ event: PerformanceEvent.Instant, fields: expect.objectContaining({ reason: PerformanceReason.Aborted, outcome: PerformanceOutcome.Cancelled }) }));
     expect(JSON.stringify(events)).not.toContain('private-');
   });
+  it('reuses a keep-alive worker across healthy jobs, retires on maxJobs/error, and terminates on dispose', async () => {
+    const filename = script("let n=0; process.on('message', req => { if (req.input && req.input.fail) { process.send({jobId:req.jobId,error:'REMOTE_PROJECTION_FAILED'}); return; } process.send({jobId:req.jobId,result:{pid:process.pid,count:++n}}); });");
+    const job = new RemoteHistoryJob();
+    try {
+      const opts = { ...options, prefix: 'REMOTE_PROJECTION' as const, keepAliveMs: 5_000, maxJobs: 2 };
+      const r1 = await job.run<{ pid: number; count: number }>(filename, {}, opts);
+      const r2 = await job.run<{ pid: number; count: number }>(filename, {}, opts);
+      expect(r2.pid).toBe(r1.pid);
+      expect(r2.count).toBe(2);
+      // maxJobs=2 retired the worker after r2, so r3 spawns a fresh process.
+      stopped(r1.pid);
+      const r3 = await job.run<{ pid: number; count: number }>(filename, {}, opts);
+      expect(r3.pid).not.toBe(r1.pid);
+      expect(r3.count).toBe(1);
+      // Any error retires the worker immediately instead of reusing it.
+      await expect(job.run(filename, { fail: true }, opts)).rejects.toThrow('REMOTE_PROJECTION_FAILED');
+      stopped(r3.pid);
+      const r4 = await job.run<{ pid: number; count: number }>(filename, {}, opts);
+      expect(r4.pid).not.toBe(r3.pid);
+      await job.dispose();
+      stopped(r4.pid);
+    } finally {
+      await job.dispose();
+    }
+  });
 });

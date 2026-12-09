@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { RemoteFileReason } from '../../shared/remote/files';
-import { fileRetryAllowed, nextFileRetry, RemoteFileContextRequired, RemoteFileRequestError, RemoteFileRetryPhase } from './remoteFileRetry';
+import { fileRetryAllowed, nextFileRetry, RemoteFileContextRequired, RemoteFileRequestError, RemoteFileRetryPhase, RemoteFileWriterStale } from './remoteFileRetry';
 
 describe('persistent resource retry policy', () => {
   it('backs off for an explicit missing server context without relaxing other permission failures', () => {
@@ -50,5 +50,26 @@ describe('persistent resource retry policy', () => {
     expect(delayed.nextRetryAt).toBe(8_640_000_000);
     expect(nextFileRetry(undefined, new RemoteFileRequestError('offline', 503, 'invalid'), 0, '1').phase).toBe(RemoteFileRetryPhase.Backoff);
     expect(nextFileRetry(undefined, new Error(RemoteFileReason.Transfer), 0, '1').phase).toBe(RemoteFileRetryPhase.Backoff);
+  });
+  it('uses short backoff ladders for FILE_CONTEXT_REQUIRED and FILE_WRITER_STALE while keeping Retry-After precedence', () => {
+    let now = 1_000, contextState;
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      contextState = nextFileRetry(contextState, new RemoteFileRequestError(RemoteFileContextRequired, 403, null, RemoteFileContextRequired), now, '1', () => 0);
+      expect(contextState.phase).toBe(RemoteFileRetryPhase.Backoff);
+      expect(contextState.nextRetryAt - now).toBe([1_200, 2_400, 4_000, 8_000][attempt - 1]);
+      now = contextState.nextRetryAt;
+    }
+    const withRetryAfter = nextFileRetry(undefined, new RemoteFileRequestError(RemoteFileContextRequired, 403, '20', RemoteFileContextRequired), 1_000, '1', () => 0);
+    expect(withRetryAfter.nextRetryAt).toBe(21_000);
+
+    let staleNow = 2_000, staleState;
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      staleState = nextFileRetry(staleState, new RemoteFileRequestError(RemoteFileWriterStale, 403, null, RemoteFileWriterStale), staleNow, '1', () => 0);
+      expect(staleState.phase).toBe(RemoteFileRetryPhase.Backoff);
+      expect(staleState.nextRetryAt - staleNow).toBe([800, 1_600, 3_200, 6_400][attempt - 1]);
+      staleNow = staleState.nextRetryAt;
+    }
+    expect(nextFileRetry(undefined, new Error(RemoteFileWriterStale), 5_000, '1', () => 0).nextRetryAt).toBe(5_800);
+    expect(nextFileRetry(undefined, new RemoteFileRequestError(RemoteFileWriterStale, 404, null, RemoteFileWriterStale), 5_000, '1').phase).toBe(RemoteFileRetryPhase.Isolated);
   });
 });

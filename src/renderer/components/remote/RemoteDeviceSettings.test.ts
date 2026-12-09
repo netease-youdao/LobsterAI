@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { type RemoteConnectionsSnapshot, RemoteDeviceAdmissionState, RemoteDeviceConnectionState } from '../../../shared/remote/connections';
-import { RemoteConnectionReason, RemoteConnectionStatus, RemoteInitializationFailure, type RemoteSettingsState, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus, RemoteSyncTaskIssueStatus } from '../../../shared/remote/constants';
+import { REMOTE_DEVICE_RETIRED_CODE, RemoteConnectionReason, RemoteConnectionStatus, RemoteInitializationFailure, type RemoteSettingsState, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus, RemoteSyncTaskIssueStatus } from '../../../shared/remote/constants';
 import { i18nService } from '../../services/i18n';
 import ComposeIcon from '../icons/ComposeIcon';
 import RemoteDeviceSettings from './RemoteDeviceSettings';
@@ -11,7 +11,10 @@ import RemoteDeviceSettings from './RemoteDeviceSettings';
 const harness = vi.hoisted(() => ({
   snapshot: { state: null as RemoteSettingsState | null, busy: false, error: null as string | null },
   submit: vi.fn(async () => true),
-  requestEnableCloudSync: vi.fn(async () => true),
+  prepareEnableRemoteWithCloudSync: vi.fn(async (_options?: {
+    isStillValid?: () => boolean;
+  }) => ({ outcome: 'needs_inline_confirm', summary: null })),
+  refreshSummary: vi.fn(async () => null),
   refresh: vi.fn(async () => undefined),
   management: { accountEpoch: null as string | null, data: null as RemoteConnectionsSnapshot | null, loading: false, error: null as string | null, operations: {} },
   resume: vi.fn(async () => true),
@@ -27,8 +30,14 @@ vi.mock('../../services/remoteDeviceConnections', () => ({ remoteDeviceConnectio
   getSnapshot: () => harness.management, subscribe: () => () => undefined, refresh: harness.refresh, resume: harness.resume,
 } }));
 vi.mock('../../services/ownershipBatch', () => ({
+  EnableRemoteCloudSyncOutcome: {
+    LegacyModalOpened: 'legacy_modal_opened',
+    NeedsInlineConfirm: 'needs_inline_confirm',
+    Aborted: 'aborted',
+  },
   ownershipBatchService: {
-    requestEnableCloudSync: harness.requestEnableCloudSync,
+    prepareEnableRemoteWithCloudSync: harness.prepareEnableRemoteWithCloudSync,
+    refreshSummary: harness.refreshSummary,
   },
 }));
 vi.mock('react-redux', () => ({ useSelector: () => 1 }));
@@ -63,7 +72,11 @@ const click = (button: React.ButtonHTMLAttributes<HTMLButtonElement> | undefined
 beforeEach(() => {
   harness.snapshot = { state: connected, busy: false, error: null };
   harness.submit.mockClear(); harness.refresh.mockClear(); harness.resume.mockClear();
-  harness.requestEnableCloudSync.mockClear();
+  harness.prepareEnableRemoteWithCloudSync.mockReset().mockResolvedValue({
+    outcome: 'needs_inline_confirm',
+    summary: null,
+  });
+  harness.refreshSummary.mockClear();
   harness.management = { accountEpoch: null, data: null, loading: false, error: null, operations: {} };
   const logError = console.error;
   vi.spyOn(console, 'error').mockImplementation((message: unknown, ...args: unknown[]) => {
@@ -74,14 +87,14 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('current remote device settings', () => {
-  test('shows the online device without a turn-off action, and offers to save only a pending local disable', () => {
+  test('shows the online device with a phone-access switch, and offers to save only a pending local disable', () => {
     const online = render();
     expect(online.html).toContain(i18nService.t('remoteOnline'));
-    expect(online.html).not.toMatch(/关闭手机连接|Turn off phone access/u);
+    expect(online.button('remoteAllowConnection')?.['aria-checked']).toBe(true);
     expect(online.button('remoteRetrySaveDisable')).toBeUndefined();
 
     harness.snapshot.state = { ...connected, enabled: false, connected: false };
-    expect(render().button('remoteEnableConnection')).toBeDefined();
+    expect(render().button('remoteAllowConnection')?.['aria-checked']).toBe(false);
     expect(render().button('remoteRetrySaveDisable')).toBeUndefined();
 
     harness.snapshot.state = { ...harness.snapshot.state, localDisableUnsaved: true };
@@ -122,16 +135,19 @@ describe('current remote device settings', () => {
     expect(html).not.toContain(i18nService.t('dataPrivacyTab'));
   });
 
-  test('shows the current device, public QR banner and identity without duplicating preference switches', () => {
+  test('shows the current device, public QR banner, identity and its phone-access switches', () => {
     const { html, button } = render();
     expect(html).toContain('Private alias');
     expect(html).toContain(i18nService.t('remoteCurrentDevice'));
     expect(html).toContain(i18nService.t('remoteOnline'));
     expect(html).toContain(i18nService.t('remoteDevicesBannerTitle'));
-    expect(html).not.toContain('role="switch"');
-    expect(html).toContain(i18nService.t('remoteQrOfficialSite'));
-    expect(html).toContain('https://lobsterai.youdao.com/');
-    expect(html).not.toContain(i18nService.t('remoteAllowConnection'));
+    expect(html).toContain(i18nService.t('remoteDevicesBannerDownloadDescription'));
+    expect(html).toContain(i18nService.t('remoteQrAppDownload'));
+    expect(html).toContain('https://c.youdao.com/dict/hardware/lobsterai/m-download.html');
+    expect(html).not.toContain(i18nService.t('remoteDevicesBannerBenefits'));
+    expect(html).not.toContain(i18nService.t('remoteQrAppDownloadHint'));
+    expect(html).toContain(i18nService.t('remoteAllowConnection'));
+    expect(html).toContain(i18nService.t('remoteKeepAwake'));
     expect(html).not.toContain('<h2');
     const renameButton = button('remoteRenameDevice');
     expect(renameButton?.disabled).toBe(false);
@@ -350,13 +366,36 @@ describe('current remote device settings', () => {
     expect(harness.submit).not.toHaveBeenCalled();
   });
 
-  test('shows pending local changes and online workspace or lock explanations', () => {
+  test('hides self-resolving sync hints but keeps online workspace or lock explanations', () => {
     harness.snapshot.state = { ...connected, nameSyncStatus: RemoteSyncStatus.Pending, settingsSyncStatus: RemoteSyncStatus.Error,
       connectionReason: RemoteConnectionReason.WorkspaceUnavailable, screenLocked: true };
     const { html } = render();
-    for (const key of ['remoteNamePending', 'remoteSavedPending', 'remoteWorkspaceUnavailable', 'remoteScreenLocked']) {
+    for (const key of ['remoteWorkspaceUnavailable', 'remoteScreenLocked']) {
       expect(html).toContain(i18nService.t(key));
     }
+    for (const key of ['remoteNamePending', 'remoteSavedPending', 'remoteDisabledPending']) {
+      expect(html).not.toContain(i18nService.t(key));
+    }
+  });
+
+  test('still explains a local disable that has not reached the cloud', () => {
+    harness.snapshot.state = { ...connected, enabled: false, connected: false, settingsSyncStatus: RemoteSyncStatus.Pending };
+    expect(render().html).toContain(i18nService.t('remoteDisabledPending'));
+  });
+
+  test('does not show a stale retained-slot hint once this computer is online', () => {
+    const currentDevice = { deviceId: 'this', name: 'Private alias', connectionVersion: '1', connectionState: RemoteDeviceConnectionState.Allowed,
+      admissionState: RemoteDeviceAdmissionState.Reconnecting, slotOccupied: true };
+    harness.snapshot.state = { ...connected, remoteControlEnabled: true, deviceConnectionManagementSupported: true };
+    harness.management = { accountEpoch: 'epoch-a', data: { supported: true, observedAt: '', presenceAvailable: true,
+      quota: { maxOnlineDesktops: 5, onlineSlotsUsed: 1, scope: 'account_scope' }, currentDevice, connections: [] }, loading: false, error: null, operations: {} };
+    const online = render().html;
+    expect(online).toContain(i18nService.t('remoteOnline'));
+    expect(online).not.toContain(i18nService.t('remoteReconnectSlotRetained'));
+
+    harness.snapshot.state = { ...harness.snapshot.state, connected: false, connectionStatus: RemoteConnectionStatus.Offline,
+      connectionReason: RemoteConnectionReason.Reconnecting };
+    expect(render().html).toContain(i18nService.t('remoteReconnectSlotRetained'));
   });
 
   test('requires a trusted epoch for rename without repeating help in the page body', () => {
@@ -390,22 +429,96 @@ describe('current remote device settings', () => {
     expect(harness.submit).not.toHaveBeenCalled();
   });
 
+  test('enabling remote access from device settings shows upfront cloud-sync hint and prepares inline confirmation when cloud sync is off, and submits directly when cloud sync is on', () => {
+    harness.snapshot.state = {
+      ...connected,
+      enabled: false,
+      cloudSyncEnabled: false,
+      remoteControlEnabled: false,
+      connected: false,
+    };
+    const offView = render();
+    expect(offView.html).not.toContain(i18nService.t('remoteRequiresCloudSyncTitle'));
+    expect(offView.html).toContain(i18nService.t('remoteAllowCloudSyncHint'));
+    expect(offView.html).not.toContain(i18nService.t('dataPrivacyTab'));
+    expect(offView.button('remoteAllowConnection')?.['aria-checked']).toBe(false);
+    click(offView.button('remoteAllowConnection'));
+    expect(harness.prepareEnableRemoteWithCloudSync).toHaveBeenCalledOnce();
+    expect(harness.prepareEnableRemoteWithCloudSync.mock.calls[0]?.[0]?.isStillValid?.()).toBe(true);
+    expect(harness.submit).not.toHaveBeenCalled();
+
+    harness.prepareEnableRemoteWithCloudSync.mockClear();
+    harness.snapshot.state = {
+      ...connected,
+      enabled: true,
+      cloudSyncEnabled: true,
+      remoteControlEnabled: false,
+      connected: true,
+    };
+    const cloudOnly = render();
+    expect(cloudOnly.html).toContain(i18nService.t('remoteDisabled'));
+    expect(cloudOnly.html).toContain(i18nService.t('remoteAllowDescription'));
+    click(cloudOnly.button('remoteAllowConnection'));
+    expect(harness.submit).toHaveBeenCalledWith({ remoteControlEnabled: true });
+    expect(harness.prepareEnableRemoteWithCloudSync).not.toHaveBeenCalled();
+  });
+
+  test('phone access and keep awake can be switched off from device settings without showing a cloud-sync toast', async () => {
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal('window', { dispatchEvent });
+    harness.snapshot.state = { ...connected, cloudSyncEnabled: true, remoteControlEnabled: true };
+    harness.submit.mockImplementationOnce(async () => {
+      harness.snapshot.state = { ...connected, cloudSyncEnabled: true, remoteControlEnabled: false };
+      return true;
+    });
+    const view = render();
+    expect(view.button('remoteAllowConnection')?.['aria-checked']).toBe(true);
+    click(view.button('remoteAllowConnection'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(harness.submit).toHaveBeenLastCalledWith({ remoteControlEnabled: false });
+    expect(dispatchEvent).not.toHaveBeenCalled();
+    expect(view.button('remoteKeepAwake')?.['aria-checked']).toBe(true);
+    click(view.button('remoteKeepAwake'));
+    expect(harness.submit).toHaveBeenLastCalledWith({ keepAwakeEnabled: false });
+  });
+
+  test('switches stay disabled while sign-in is required', () => {
+    harness.snapshot.state = { ...connected, connected: false, errorCode: 401 };
+    const { button } = render();
+    expect(button('remoteAllowConnection')?.disabled).toBe(true);
+    expect(button('remoteKeepAwake')?.disabled).toBe(true);
+  });
+
 });
 
 
-test.each([true, false])('offers explicit registration recovery for retired devices (enabled=%s), never resume', enabled => {
-  harness.snapshot.state = { ...connected, enabled, connected: false, errorCode: 47023, connectionReason: RemoteConnectionReason.Removed };
+test.each([true, false])('offers prominent registration recovery for retired devices (enabled=%s), hides stale connection management, and never resumes', enabled => {
+  harness.snapshot.state = { ...connected, enabled, connected: false, deviceConnectionManagementSupported: true, errorCode: REMOTE_DEVICE_RETIRED_CODE, connectionReason: RemoteConnectionReason.Removed };
+  harness.management = {
+    accountEpoch: connected.accountEpoch!,
+    data: null,
+    loading: false,
+    error: 'remoteConnectionsUnavailable',
+    operations: {},
+  };
   const { html, button } = render();
   expect(html).toContain(i18nService.t('remoteDeviceRetired'));
+  expect(html).toContain(i18nService.t('remoteReregisterTitle'));
   expect(html).toContain(i18nService.t('remoteReregisterHelp'));
+  expect(html).not.toContain(i18nService.t('remoteConnectionsUnavailable'));
+  expect(button('remoteRefreshConnections')).toBeUndefined();
   expect(button('remoteReconnect')).toBeUndefined();
-  click(button('remoteReregister'));
+  expect(button('remoteRenameDevice')?.disabled).toBe(true);
+  const reregister = button('remoteReregister');
+  expect(reregister?.className).toContain('bg-action');
+  click(reregister);
   expect(harness.submit.mock.calls).toEqual([[{ reregister: true }]]);
   expect(harness.resume).not.toHaveBeenCalled();
 });
 
 test('disables registration recovery while a settings operation is pending', () => {
-  harness.snapshot.state = { ...connected, connected: false, errorCode: 47023 };
+  harness.snapshot.state = { ...connected, connected: false, errorCode: REMOTE_DEVICE_RETIRED_CODE };
   harness.snapshot.busy = true;
   expect(render().button('remoteReregister')?.disabled).toBe(true);
 });

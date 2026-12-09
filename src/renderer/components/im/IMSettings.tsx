@@ -11,7 +11,6 @@ import { RetainedImPlatform } from '@shared/dshEngine/hostConstants';
 import { weixinCredentialErrorKey } from '@shared/im/weixin';
 import type { Platform } from '@shared/platform';
 import { PlatformRegistry } from '@shared/platform';
-import WecomAIBotSDK from '@wecom/wecom-aibot-sdk';
 import { QRCodeSVG } from 'qrcode.react';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
@@ -19,6 +18,7 @@ import { useDispatch, useSelector } from 'react-redux';
 import { i18nService } from '../../services/i18n';
 import { imService } from '../../services/im';
 import { LogReporterAction, reportYdAnalyzer } from '../../services/logReporter';
+import { authorizeWecomBot } from '../../services/wecomBotAuthorization';
 import { RootState } from '../../store';
 import { clearError, setDingTalkConfig, setDingTalkInstanceConfig, setDiscordConfig, setDiscordInstanceConfig, setEmailInstanceConfig, setFeishuConfig, setFeishuInstanceConfig, setNeteaseBeeChanConfig, setNimConfig, setNimInstanceConfig, setPopoInstanceConfig, setQQConfig, setQQInstanceConfig, setTelegramInstanceConfig, setTelegramOpenClawConfig, setWecomConfig, setWecomInstanceConfig, setWeixinConfig } from '../../store/slices/imSlice';
 import type { EmailInstanceConfig, IMConnectivityCheck, IMConnectivityTestResult, IMGatewayConfig } from '../../types/im';
@@ -2963,7 +2963,7 @@ const IMSettings: React.FC<IMSettingsProps> = ({
                     setWecomQuickSetupStatus('pending');
                     setWecomQuickSetupError('');
                     try {
-                      const bot = await WecomAIBotSDK.openBotInfoAuthWindow({ source: 'lobster-ai' });
+                      const bot = await authorizeWecomBot();
                       if (!isMountedRef.current) return;
                       dispatch(clearError());
                       const quickSetupSaved = await imService.updateWecomInstanceConfig(

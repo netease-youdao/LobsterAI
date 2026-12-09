@@ -25,7 +25,7 @@
  *   { slide, placeholders } where placeholders is an array of { id, x, y, w, h }
  */
 
-const { chromium } = require('playwright');
+const launchHeadlessBrowser = require('./launchHeadlessBrowser');
 const path = require('path');
 const sharp = require('sharp');
 
@@ -900,22 +900,16 @@ async function html2pptx(htmlFile, pres, options = {}) {
   } = options;
 
   try {
-    // Use Chrome on macOS, default Chromium on Unix
-    const launchOptions = { env: { TMPDIR: tmpDir } };
-    if (process.platform === 'darwin') {
-      launchOptions.channel = 'chrome';
-    }
-
-    const browser = await chromium.launch(launchOptions);
-
     let bodyDimensions;
     let slideData;
 
     const filePath = path.isAbsolute(htmlFile) ? htmlFile : path.join(process.cwd(), htmlFile);
     const validationErrors = [];
 
+    const browser = options.browser || await launchHeadlessBrowser({ env: { TMPDIR: tmpDir } });
+    let page;
     try {
-      const page = await browser.newPage();
+      page = await browser.newPage();
       page.on('console', (msg) => {
         // Log the message text to your test runner's console
         console.log(`Browser console: ${msg.text()}`);
@@ -932,7 +926,8 @@ async function html2pptx(htmlFile, pres, options = {}) {
 
       slideData = await extractSlideData(page);
     } finally {
-      await browser.close();
+      if (options.browser) await page?.close();
+      else await browser.close();
     }
 
     // Collect all validation errors
@@ -977,3 +972,4 @@ async function html2pptx(htmlFile, pres, options = {}) {
 }
 
 module.exports = html2pptx;
+module.exports.launchHeadlessBrowser = launchHeadlessBrowser;

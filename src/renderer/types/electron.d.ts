@@ -109,6 +109,7 @@ import type {
   CoworkSessionsChangedPayload,
   CoworkUserMemoryEntry as SharedCoworkUserMemoryEntry,
 } from '../../shared/cowork/constants';
+import type { ContextMaintenanceEvent } from '../../shared/cowork/contextMaintenance';
 import type { CoworkGoal } from '../../shared/cowork/goal';
 import type { CoworkTurnUsage, CoworkTurnUsageAnchor } from '../../shared/cowork/llmTurnUsage';
 import type { MessageSpeechBridge } from '../../shared/cowork/messageSpeech';
@@ -178,6 +179,7 @@ import type {
   HtmlShareSourceType,
   HtmlShareStatus,
 } from '../../shared/htmlShare/constants';
+import type { ImCommandPolicyConfig } from '../../shared/im/commands';
 import type { ImageCreationCatalog, ImageExampleReference } from '../../shared/imageCreation/constants';
 import type {
   InstalledKitRecord,
@@ -319,6 +321,7 @@ interface ShellActionResponse {
 
 // Cowork types for IPC
 interface CoworkSession {
+  legacyContinuationToken?: string;
   historyRecoveryToken?: string;
   id: string;
   title: string;
@@ -988,6 +991,26 @@ interface IElectronAPI {
         sortOrder?: number | null;
       },
     ) => Promise<Agent>;
+    updateWithResult?: (
+      id: string,
+      updates: {
+        name?: string;
+        description?: string;
+        systemPrompt?: string;
+        identity?: string;
+        model?: string;
+        modelSelectionMode?: AgentModelSelectionMode;
+        thinkingLevel?: Agent['thinkingLevel'];
+        workingDirectory?: string;
+        icon?: string;
+        skillIds?: string[];
+        subagentCollaborationMode?: SubagentCollaborationMode;
+        subagentAllowAgentIds?: string[];
+        enabled?: boolean;
+        pinned?: boolean;
+        sortOrder?: number | null;
+      },
+    ) => Promise<{ success: true; agent: Agent } | { success: false; error?: string }>;
     reorder: (agentIds: string[]) => Promise<Agent[] | null>;
     cleanupLegacyIdentityBlock: (id: string) => Promise<AgentLegacyIdentityCleanupResult>;
     delete: (id: string) => Promise<boolean>;
@@ -1001,8 +1024,8 @@ interface IElectronAPI {
     dismissPresetUpdate: (agentId: string, revision: number) => Promise<boolean>;
     isExpertBusy: (agentId: string) => Promise<boolean>;
     addPreset: (presetId: string, modelSelection?: AgentModelSelection) => Promise<Agent>;
-    /** Another window changed agents; reload them. */
-    onChanged?: (callback: () => void) => () => void;
+    /** A model edit also invalidates this agent's cached picker selection. */
+    onChanged?: (callback: (modelChangedAgentId?: string) => void) => () => void;
   };
   api: {
     fetch: (options: {
@@ -1031,6 +1054,7 @@ interface IElectronAPI {
     getConfig: () => Promise<DecisionModelConfigView>;
     saveConfig: (update: DecisionModelConfigUpdate) => Promise<DecisionModelConfigView>;
     testConnection: (draft: DecisionModelConfigUpdate) => Promise<DecisionModelTestResult>;
+    discoverModels: (draft: DecisionModelConfigUpdate) => Promise<ProviderModelDiscoveryResult>;
   };
   contextCleanup: {
     scan: (options?: { idleDays?: number }) => Promise<{
@@ -1209,6 +1233,7 @@ interface IElectronAPI {
       session?: CoworkSession;
       error?: string;
       code?: string;
+      cancelled?: boolean;
       engineStatus?: OpenClawEngineStatus;
     }>;
     submitBtw: (options: CoworkBtwSubmitRequest) => Promise<CoworkBtwSubmitResponse>;
@@ -1267,6 +1292,7 @@ interface IElectronAPI {
       sessionId: string;
       title: string;
     }) => Promise<{ success: boolean; error?: string }>;
+    continueLegacySession: (id: string, token: string) => Promise<{ success: boolean; error?: string }>;
     createFromHistory: (id: string, token: string) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
     forkSession: (options: {
       sessionId: string;
@@ -1314,6 +1340,7 @@ interface IElectronAPI {
     }>;
     compactContext: (
       sessionId: string,
+      startedAt?: number,
     ) => Promise<{
       success: boolean;
       compacted?: boolean;
@@ -1542,6 +1569,10 @@ interface IElectronAPI {
     onMediaStatusPollUpdate?: (
       callback: (data: { sessionId: string; toolCallId: string; details: Record<string, unknown> }) => void,
     ) => () => void;
+    getSubmissionReceipt: (sessionId: string, submissionId: string) => Promise<{
+      state: import('../../shared/cowork/constants').CoworkSubmissionReceiptState; message?: CoworkMessage;
+    }>;
+    onStreamSubmissionAccepted?: (callback: (data: { sessionId: string; requestId: string }) => void) => () => void;
     onStreamSessionStatus: (
       callback: (data: { sessionId: string; status: CoworkSessionStatus }) => void,
     ) => () => void;
@@ -1552,13 +1583,13 @@ interface IElectronAPI {
       callback: (data: { sessionId: string; goal: CoworkGoal | null }) => void,
     ) => () => void;
     onStreamTurnUsage?: (
-      callback: (data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage }) => void,
+      callback: (data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage | null }) => void,
     ) => () => void;
     onStreamBtwResult?: (
       callback: (data: { sessionId: string; result: CoworkBtwEntry }) => void,
     ) => () => void;
     onStreamContextMaintenance?: (
-      callback: (data: { sessionId: string; active: boolean }) => void,
+      callback: (data: ContextMaintenanceEvent) => void,
     ) => () => void;
     onStreamPermission: (
       callback: (data: { sessionId: string; request: CoworkPermissionRequest }) => void,
@@ -2788,7 +2819,7 @@ interface DshHostPluginEntry {
   surface?: 'native' | 'hybrid' | 'web-only';
   isThemePlugin?: boolean;
   panelId?: string;
-  panelKind?: 'main' | 'settings-section';
+  panelKind?: 'main' | 'settings-section' | 'plugins-tab';
   panelLabel?: DshHostPluginLocalizedText;
   errorCode?: string;
   errorMessage?: string;
@@ -3320,6 +3351,8 @@ interface WeixinOpenClawConfig {
 interface IMSettings {
   /** Per-platform agent binding. Key = platform name, value = agent ID. Absent or 'main' = default. */
   platformAgentBindings?: Record<string, string>;
+  /** Slash command authorization policy for IM chats (defaults to allowing all admitted senders). */
+  commandPolicy?: ImCommandPolicyConfig;
 }
 
 interface IMGatewayStatus {

@@ -62,6 +62,23 @@ export const OwnershipBatchStatus = {
 } as const;
 export type OwnershipBatchStatus = typeof OwnershipBatchStatus[keyof typeof OwnershipBatchStatus];
 
+export const OwnershipBatchBusyReason = {
+  Running: 'running',
+  WaitingApproval: 'waiting_approval',
+  ActiveCommand: 'active_command',
+  PendingRecovery: 'pending_recovery',
+} as const;
+export type OwnershipBatchBusyReason = typeof OwnershipBatchBusyReason[keyof typeof OwnershipBatchBusyReason];
+
+export const OwnershipBatchIneligibleReason = {
+  ForeignOwnership: 'foreign_ownership',
+  AgentUnavailable: 'agent_unavailable',
+  CrossAgentDependency: 'cross_agent_dependency',
+  IncompleteHistory: 'incomplete_history',
+} as const;
+export type OwnershipBatchIneligibleReason =
+  typeof OwnershipBatchIneligibleReason[keyof typeof OwnershipBatchIneligibleReason];
+
 export const OWNERSHIP_MANUAL_SOURCE = 'manual_claim';
 export const OWNERSHIP_BATCH_SOURCE = 'legacy_batch_claim';
 export const OWNERSHIP_PLAN_TTL_MS = 5 * 60 * 1000;

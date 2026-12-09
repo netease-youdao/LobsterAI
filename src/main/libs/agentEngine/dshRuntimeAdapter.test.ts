@@ -18,6 +18,7 @@ import {
   BrowserAnnotationScreenshotStatus,
   type CoworkBrowserAnnotationMessageBatch,
 } from '../../../shared/cowork/browserAnnotations';
+import { desktopRequestId } from '../../../shared/cowork/constants';
 import { type CoworkGoal, CoworkGoalStatus } from '../../../shared/cowork/goal';
 import { CoworkImageAttachmentRole } from '../../../shared/cowork/imageAttachments';
 import { getCoworkLlmTrace, isValidLlmTraceId } from '../../../shared/cowork/llmTurnUsage';
@@ -29,6 +30,7 @@ import { CoworkSteerStatus } from '../../../shared/cowork/steer';
 import {
   DSH_SESSION_ID_PREFIX,
   DshApprovalPermissionAction,
+  DshDeliveryOutcome,
   DshOpsAction,
   DshPermissionPreset,
   DshProgressiveCapability,
@@ -41,6 +43,7 @@ import { t } from '../../i18n';
 import { MediaAttachmentKind } from '../../mediaGenerationReferences';
 import { RemoteStore } from '../../remote/remoteStore';
 import { inLocalGoalCommand } from '../dsh/dshGoalPrompt';
+import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence, DshRemoteTurnStatus } from '../dsh/dshRemoteTurnEvidence';
 import {
   type DshSessionControlFrame,
   DshSessionControlFrameType,
@@ -49,6 +52,7 @@ import {
   type DshWaterfallOutcome,
   DshWaterfallReceipt,
 } from '../dsh/dshTypertClient';
+import { LocalDshExcludedReason } from '../dsh/localDshSessionBindingStore';
 import { getLlmUsageHeaders, hasLlmUsageContext } from '../llmUsageContext';
 import { ContinuityCapsuleSource } from './coworkContinuityCapsule';
 import {
@@ -63,6 +67,7 @@ import {
   isDshBackedSessionId,
   resolveOfficeAgentPromptForTurn,
   resolveUnlockedCapabilitiesForTurn,
+  sliceMessagesAfterLastReset,
   translateLobsterGoalCommandToDsh,
 } from './dshRuntimeAdapter';
 import type { CoworkContextUsage } from './types';
@@ -84,9 +89,9 @@ function createInMemoryStore(initialSession: DshAdapterSessionRecord): {
         ? [...messages].reverse().find((m) => m.type === 'user') ?? null
         : null
     ),
-    addMessage: (_sid, msg) => {
+    addMessage: (_sid, msg, _timestamp, options) => {
       const created: CoworkMessage = {
-        id: `msg-${++msgSeq}`,
+        id: options?.id ?? `msg-${++msgSeq}`,
         type: msg.type,
         content: msg.content,
         timestamp: Date.now(),
@@ -262,6 +267,56 @@ describe('dshRuntimeAdapter helpers', () => {
 });
 
 describe('DshRuntimeAdapter', () => {
+  test('prepares and stores a desktop follow-up while discovery runs, then activates DSH once the baseline is ready', async () => {
+    const { store, messages } = createInMemoryStore({ id: 'existing', cwd: '/tmp/work', claudeSessionId: DSH_SESSION_ID_PREFIX + 'native' });
+    const promptSession = vi.fn(async () => ({ accepted: true }));
+    const followSession = vi.fn(async function* () {
+      yield { type: 'event', event: { type: 'turn/end', seq: 1, data: { reason: { kind: 'completed' } } } };
+    });
+    const client = { promptSession, followSession, onWaterfall: () => () => {} } as unknown as DshTypertClient;
+    const bind = vi.fn(async () => ({}));
+    const adapter = new DshRuntimeAdapter({ store, hostManager: {
+      start: async () => {}, isReady: () => true, getClient: () => client, bindSessionContext: bind,
+    } as unknown as ConstructorParameters<typeof DshRuntimeAdapter>[0]['hostManager'] });
+    let release!: () => void;
+    const fileBaseline = new Promise<void>(done => { release = done; });
+    const id = '710503fe-80a0-416f-9e64-fa03a932a831';
+    const run = adapter.continueSession('existing', 'follow-up', { requestId: desktopRequestId(id), fileBaseline });
+    await vi.waitFor(() => expect(bind).toHaveBeenCalledOnce());
+    expect(messages[0]).toMatchObject({ id, type: 'user', metadata: { requestId: desktopRequestId(id) } });
+    expect(followSession).not.toHaveBeenCalled();
+    expect(promptSession).not.toHaveBeenCalled();
+    release();
+    await run;
+    expect(promptSession).toHaveBeenCalledOnce();
+  });
+
+  test.each([false, true])('keeps the stored follow-up recoverable when preparation or dispatch fails (reached native prompt=%s)', async reachedNative => {
+    const { store, messages } = createInMemoryStore({ id: 'existing', cwd: '/tmp/work', claudeSessionId: DSH_SESSION_ID_PREFIX + 'native' });
+    const failure = new Error('Follow-up failed');
+    const promptSession = vi.fn(async () => { throw failure; });
+    const client = { promptSession, followSession: async function* () {
+      yield { type: 'event', event: { type: 'turn/end', seq: 1, data: { reason: { kind: 'completed' } } } };
+    }, onWaterfall: () => () => {} } as unknown as DshTypertClient;
+    const bind = vi.fn(async () => ({}));
+    const adapter = new DshRuntimeAdapter({ store, hostManager: {
+      start: async () => {}, isReady: () => true, getClient: () => client, bindSessionContext: bind,
+    } });
+    adapter.on('error', () => {});
+    let rejectBaseline!: (error: Error) => void;
+    const fileBaseline = reachedNative ? undefined : new Promise<void>((_resolve, reject) => { rejectBaseline = reject; });
+    const run = adapter.continueSession('existing', 'follow-up', { requestId: desktopRequestId('710503fe-80a0-416f-9e64-fa03a932a831'),
+      submissionOwner: 'owner', fileBaseline });
+    const rejected = expect(run).rejects.toThrow(failure.message);
+    if (!reachedNative) {
+      await vi.waitFor(() => expect(bind).toHaveBeenCalledOnce());
+      rejectBaseline(failure);
+    }
+    await rejected;
+    expect(promptSession).toHaveBeenCalledTimes(reachedNative ? 1 : 0);
+    expect(messages[0].metadata?.dshDelivery).toBe(reachedNative ? DshDeliveryOutcome.Unconfirmed : DshDeliveryOutcome.Unsent);
+  });
+
   test('keeps the parent stream open across a native yield until the child result has been summarized', async () => {
     const { store, messages } = createInMemoryStore({ id: 'parent', cwd: '/tmp/work', messages: [] });
     const childId = DSH_SESSION_ID_PREFIX + 'child';
@@ -795,8 +850,198 @@ describe('DshRuntimeAdapter', () => {
 
     expect(completed).toEqual([]);
     expect(errors).toEqual(['model "deepseek-flash" returned a completed response with no visible text or tool calls']);
-    // Failed attempt's placeholder thinking row must be deleted cleanly.
-    expect(messages.map((m) => m.type)).toEqual(['user']);
+    // Failed attempt's placeholder thinking row must be deleted cleanly, while the turn failure is persisted.
+    expect(messages.map((m) => m.type)).toEqual(['user', 'system']);
+    expect(messages[1]).toMatchObject({
+      type: 'system',
+      content: '',
+      metadata: {
+        error: 'model "deepseek-flash" returned a completed response with no visible text or tool calls',
+        errorDetail: {
+          providerErrorType: 'EMPTY_RESPONSE',
+        },
+      },
+    });
+  });
+
+  test('tracks transport llm/retry progress and persists stream-interrupted error when retries exhaust', async () => {
+    const { store, messages } = createInMemoryStore({
+      id: 'cw-reconnect-fail',
+      cwd: '/tmp/work',
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}dsh-reconnect-fail`,
+      modelOverride: 'lobsterai-server/gpt-6.1-sol-hc-YoudaoInner',
+    });
+
+    const fakeClient = {
+      selectModel: vi.fn(async () => ({ selected: {} })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      onWaterfall: vi.fn(() => () => undefined),
+      followSession: vi.fn(async function* () {
+        yield {
+          type: 'event',
+          event: {
+            type: 'llm/retry',
+            seq: 20,
+            data: {
+              retry: 1,
+              maxRetries: 3,
+              delayMs: 500,
+              failure: { code: 'TRANSPORT', message: 'terminated: other side closed (UND_ERR_SOCKET)' },
+            },
+          },
+        };
+        yield {
+          type: 'event',
+          event: {
+            type: 'llm/retry',
+            seq: 21,
+            data: {
+              retry: 2,
+              maxRetries: 3,
+              delayMs: 1000,
+              failure: { code: 'TRANSPORT', message: 'terminated: other side closed (UND_ERR_SOCKET)' },
+            },
+          },
+        };
+        yield {
+          type: 'event',
+          event: {
+            type: 'llm/retry',
+            seq: 22,
+            data: {
+              retry: 3,
+              maxRetries: 3,
+              delayMs: 2000,
+              failure: { code: 'TRANSPORT', message: 'terminated: other side closed (UND_ERR_SOCKET)' },
+            },
+          },
+        };
+        yield {
+          type: 'event',
+          event: {
+            type: 'turn/end',
+            seq: 23,
+            data: {
+              reason: {
+                kind: 'error',
+                error: { code: 'TRANSPORT', message: 'terminated: other side closed (UND_ERR_SOCKET)' },
+              },
+            },
+          },
+        };
+      }),
+    } as unknown as DshTypertClient;
+
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => true),
+        getClient: vi.fn(() => fakeClient),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles: vi.fn(async () => ({ ok: true })),
+      },
+      store,
+    });
+
+    const errors: string[] = [];
+    const updates: Array<{ messageId: string; metadata?: Record<string, unknown> }> = [];
+    adapter.on('error', (_sid, err) => errors.push(err));
+    adapter.on('messageUpdate', (_sid, messageId, _content, metadata) => updates.push({ messageId, metadata }));
+
+    await adapter.continueSession('cw-reconnect-fail', '科普一下');
+
+    const reconnectMessages = messages.filter(
+      (m) => m.type === 'system' && m.metadata?.kind === CoworkSystemMessageKind.ModelReconnect,
+    );
+    expect(reconnectMessages).toHaveLength(1);
+    expect(reconnectMessages[0].metadata).toMatchObject({
+      kind: CoworkSystemMessageKind.ModelReconnect,
+      status: 'failed',
+      attempt: 3,
+      maxAttempts: 3,
+    });
+    expect(updates.some((u) => u.metadata?.attempt === 2 && u.metadata?.status === 'retrying')).toBe(true);
+    expect(updates.some((u) => u.metadata?.attempt === 3 && u.metadata?.status === 'failed')).toBe(true);
+
+    const errorMessages = messages.filter((m) => m.type === 'system' && typeof m.metadata?.error === 'string');
+    expect(errorMessages).toHaveLength(1);
+    expect(errorMessages[0].metadata).toMatchObject({
+      error: errors[0],
+      modelStreamInterrupted: true,
+      errorDetail: {
+        provider: 'lobsterai-server',
+        model: 'gpt-6.1-sol-hc-YoudaoInner',
+        modelSource: 'lobsterai-plan',
+        providerErrorType: 'TRANSPORT',
+      },
+    });
+    expect((errorMessages[0].metadata?.errorDetail as { rawErrorMessage?: string })?.rawErrorMessage)
+      .toContain('reconnectAttempts=3/3');
+  });
+
+  test('settles transport reconnect row to recovered when a later attempt streams output', async () => {
+    const { store, messages } = createInMemoryStore({
+      id: 'cw-reconnect-ok',
+      cwd: '/tmp/work',
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}dsh-reconnect-ok`,
+    });
+
+    const fakeClient = {
+      selectModel: vi.fn(async () => ({ selected: {} })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      onWaterfall: vi.fn(() => () => undefined),
+      followSession: vi.fn(async function* () {
+        yield {
+          type: 'event',
+          event: {
+            type: 'llm/retry',
+            seq: 30,
+            data: {
+              retry: 1,
+              maxRetries: 3,
+              delayMs: 500,
+              failure: { code: 'TRANSPORT', message: 'terminated' },
+            },
+          },
+        };
+        yield { type: 'assistant-stream', frame: { type: 'start' } };
+        yield { type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'text-delta', index: 0, text: '恢复成功' } } };
+        yield { type: 'assistant-stream', frame: { type: 'end', outcome: { kind: 'committed', eventType: 'assistant/message', seq: 31 } } };
+        yield {
+          type: 'event',
+          event: {
+            type: 'assistant/message',
+            seq: 31,
+            data: { message: { role: 'assistant', content: [{ type: 'text', text: '恢复成功' }] } },
+          },
+        };
+        yield { type: 'event', event: { type: 'turn/end', seq: 32, data: { reason: { kind: 'completed' } } } };
+      }),
+    } as unknown as DshTypertClient;
+
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => true),
+        getClient: vi.fn(() => fakeClient),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles: vi.fn(async () => ({ ok: true })),
+      },
+      store,
+    });
+
+    await adapter.continueSession('cw-reconnect-ok', 'hello');
+
+    const reconnectMsg = messages.find(
+      (m) => m.type === 'system' && m.metadata?.kind === CoworkSystemMessageKind.ModelReconnect,
+    );
+    expect(reconnectMsg?.metadata).toMatchObject({
+      kind: CoworkSystemMessageKind.ModelReconnect,
+      status: 'recovered',
+      attempt: 1,
+      maxAttempts: 3,
+    });
+    expect(messages.some((m) => m.type === 'assistant' && m.content === '恢复成功')).toBe(true);
   });
 
   test('enriches approval requests with cached args and honors allow-session and full-access switch', async () => {
@@ -1030,6 +1275,73 @@ describe('DshRuntimeAdapter', () => {
     expect(emitted[2].metadata?.imageEdits).toEqual(messages[2].metadata?.imageEdits);
   });
 
+  test('forwards the transport error from the DSH stream with the confirmed failed request ID', async () => {
+    const { store } = createInMemoryStore({ id: 'local', cwd: '/tmp/work', claudeSessionId: DSH_SESSION_ID_PREFIX + 'native' });
+    const message = 'terminated: other side closed (UND_ERR_SOCKET)';
+    const client = {
+      selectModel: vi.fn(async () => ({ selected: {} })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      onWaterfall: vi.fn(() => () => undefined),
+      async *followSession() {
+        yield { type: 'event', event: { type: 'turn/end', seq: 1, data: {
+          reason: { kind: 'error', error: { code: 'TRANSPORT', message } },
+        } } };
+      },
+    };
+    const adapter = new DshRuntimeAdapter({
+      hostManager: { start: vi.fn(), isReady: () => true, getClient: () => client as unknown as DshTypertClient,
+        bindSessionContext: vi.fn(), deleteSessionFiles: vi.fn() }, store,
+    });
+    const evidence = vi.spyOn(DshRemoteTurnEvidence.prototype, 'query').mockResolvedValueOnce({
+      status: 'failed', runId: 'request', sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+    });
+    const terminal = vi.fn();
+    adapter.on('error', vi.fn());
+    adapter.on('runTermination', terminal);
+    try {
+      await adapter.continueSession('local', 'hello', { requestId: 'request',
+        localTurnEvidence: { beforeDispatch: vi.fn(), onAccepted: vi.fn() } });
+      expect(evidence).toHaveBeenCalledWith('local', 'request');
+      expect(terminal).toHaveBeenCalledWith('local', 'request', 'failed', message);
+    } finally {
+      evidence.mockRestore();
+    }
+  });
+
+  test('settles a local turn on confirmed cancellation while its follow stream is silent', async () => {
+    const { store } = createInMemoryStore({ id: 'local', cwd: '/tmp/work', agentId: 'main' });
+    const client = {
+      createSession: vi.fn(async () => ({ sessionId: 'native' })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      callOps: vi.fn(async () => ({ status: DshRemoteTurnStatus.Cancelled, hasActiveRun: false })),
+      cancelSession: vi.fn(),
+      onWaterfall: vi.fn(() => () => undefined),
+      async *followSession(_input: unknown, signal: AbortSignal) {
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        yield* [];
+      },
+    };
+    const adapter = new DshRuntimeAdapter({
+      hostManager: { start: vi.fn(), isReady: () => true, getClient: () => client as unknown as DshTypertClient,
+        bindSessionContext: vi.fn(), deleteSessionFiles: vi.fn() }, store,
+    });
+    const stopped = vi.fn();
+    const status = vi.fn();
+    const update = vi.spyOn(store, 'updateSession');
+    adapter.on('sessionStopped', stopped);
+    adapter.on('sessionStatus', status);
+    const turn = adapter.startSession('local', 'hello', { requestId: 'original' });
+    await vi.waitFor(() => expect(client.promptSession).toHaveBeenCalledOnce());
+    expect(await adapter.stopDesktopSession('local')).toBe(true);
+    await turn;
+    expect(client.callOps).toHaveBeenCalledWith(DshOpsAction.CancelDesktopTurn,
+      { sessionId: 'native', requestId: 'original' }, expect.any(AbortSignal), expect.any(Function));
+    expect(client.cancelSession).not.toHaveBeenCalled();
+    expect(stopped).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith('local', { status: 'idle' });
+    expect(status).toHaveBeenLastCalledWith('local', 'idle');
+  });
+
   test('a stop during prompt admission settles only the original declined request', async () => {
     const { store } = createInMemoryStore({ id: 'local', cwd: '/tmp/work', agentId: 'main' });
     const reply = Promise.withResolvers<{ accepted: boolean }>();
@@ -1058,6 +1370,41 @@ describe('DshRuntimeAdapter', () => {
     await completion;
     await vi.waitFor(() => expect(terminal).toHaveBeenCalledWith('local', 'original', 'failed'));
     expect(client.cancelSession).not.toHaveBeenCalled();
+  });
+
+  test('emits passive runTermination before sessionStopped when a turn without submission evidence ends aborted', async () => {
+    const { store } = createInMemoryStore({ id: 'local', cwd: '/tmp/work', agentId: 'main' });
+    const client = {
+      createSession: vi.fn(async () => ({ sessionId: 'native' })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      cancelSession: vi.fn(),
+      onWaterfall: vi.fn(() => () => undefined),
+      async *followSession() {
+        yield {
+          type: 'event',
+          event: {
+            seq: 1,
+            type: 'turn/end',
+            data: { turn: 1, reason: { kind: 'aborted' } },
+          },
+        };
+      },
+    };
+    const adapter = new DshRuntimeAdapter({
+      hostManager: { start: vi.fn(), isReady: () => true, getClient: () => client as unknown as DshTypertClient,
+        bindSessionContext: vi.fn(), deleteSessionFiles: vi.fn() },
+      store, getBaseInstructions: () => '',
+    });
+    const events: string[] = [];
+    adapter.on('runTermination', (id, requestId, status) => events.push(`runTermination:${id}:${requestId}:${status}`));
+    adapter.on('sessionStopped', (id) => events.push(`sessionStopped:${id}`));
+
+    await adapter.startSession('local', 'hello');
+
+    expect(events).toEqual([
+      'runTermination:local::cancelled',
+      'sessionStopped:local',
+    ]);
   });
 
   test('stopSession finalizes streaming message, awaits cancelSession before next prompt, and ignores stale aborted turn/end', async () => {
@@ -2238,10 +2585,10 @@ describe('DshRuntimeAdapter', () => {
       store,
     });
 
-    const maintenanceEvents: boolean[] = [];
+    const maintenanceEvents = vi.fn();
     const usageUpdates: CoworkContextUsage[] = [];
     const streamedMessages: CoworkMessage[] = [];
-    adapter.on('contextMaintenance', (_sid, active) => maintenanceEvents.push(active));
+    adapter.on('contextMaintenance', maintenanceEvents);
     adapter.on('contextUsageUpdate', (_sid, usage) => usageUpdates.push(usage));
     adapter.on('message', (_sid, msg) => streamedMessages.push(msg));
 
@@ -2250,7 +2597,7 @@ describe('DshRuntimeAdapter', () => {
       commandId: 'cmd-noop',
       result: { kind: 'success', text: 'No compactable history yet.' },
     });
-    const noopRes = await adapter.compactContext('cw-compact');
+    const noopRes = await adapter.compactContext('cw-compact', 1234);
     expect(executeCommand).toHaveBeenCalledWith({
       agentId: 'dsh-compact-1',
       line: '/compact',
@@ -2260,7 +2607,12 @@ describe('DshRuntimeAdapter', () => {
     expect(noopRes.reason).toBe('No compactable history yet.');
     expect(noopRes.usage?.usedTokens).toBe(16_000);
     expect(messages).toHaveLength(0);
-    expect(maintenanceEvents).toEqual([true, false]);
+    const manualRequest = maintenanceEvents.mock.calls[0][2];
+    expect(manualRequest).toEqual({ requestId: expect.any(String), startedAt: 1234 });
+    expect(maintenanceEvents.mock.calls).toEqual([
+      ['cw-compact', true, manualRequest],
+      ['cw-compact', false, manualRequest],
+    ]);
 
     // Case 2: Actual compaction committed (sourceEventSeq returned).
     executeCommand.mockResolvedValueOnce({
@@ -2304,7 +2656,10 @@ describe('DshRuntimeAdapter', () => {
       },
     });
     await expect(adapter.compactContext('cw-compact')).rejects.toThrow(/active compaction/i);
-    expect(maintenanceEvents).toEqual([true, false, true, false, true, false]);
+    expect(maintenanceEvents.mock.calls.map(([, active]) => active)).toEqual([true, false, true, false, true, false]);
+    const requests = maintenanceEvents.mock.calls.map(([, , request]) => request);
+    expect(requests[4]).toEqual(requests[5]);
+    expect(new Set(requests.map(request => request.requestId)).size).toBe(3);
   });
 
   test('proactively emits contextUsageUpdate after assistant/message and persists ContextCompaction on auto compaction/end', async () => {
@@ -3515,14 +3870,14 @@ describe('DshRuntimeAdapter', () => {
     expect(controlAborted).toBe(true);
   });
 
-  test('transitions remote run status back to running after confirmed DSH questions resolve across multiple prompts', async () => {
+  test.each([false, true])('resumes DSH questions across multiple prompts (restore question capability: %s)', async restoreQuestions => {
     const db = new Database(':memory:');
     db.exec(`CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,title TEXT,created_at INTEGER,updated_at INTEGER,status TEXT);
       CREATE TABLE cowork_messages(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,content TEXT,metadata TEXT,created_at INTEGER,sequence INTEGER);`);
     const remote = new RemoteStore(db);
     const owner = { userId: 'u-1', scopeKey: 'personal' };
     remote.setEnabledOwner(owner);
-    remote.setQuestionProjectionSupported(true);
+    remote.setQuestionProjectionSupported(!restoreQuestions);
     remote.transaction(() => {
       db.exec("INSERT INTO cowork_sessions VALUES('cw-q-resume','Question Resume',1,1,'idle')");
       remote.assignNew('cw-q-resume', owner, 'local_create');
@@ -3599,7 +3954,7 @@ describe('DshRuntimeAdapter', () => {
       remote.updateLocalApprovalBlocker(id, req.requestId, remote.run(id)?.runId ?? null, true);
     });
 
-    adapter.configureDualApproval({ enabled: true, projectionSupported: true });
+    adapter.configureDualApproval({ enabled: restoreQuestions, projectionSupported: restoreQuestions, questionsEnabled: !restoreQuestions });
     adapter.syncHostConnection();
     await vi.waitFor(() => {
       expect(adapter.supportsRemoteQuestions()).toBe(true);
@@ -3639,10 +3994,10 @@ describe('DshRuntimeAdapter', () => {
       request: {
         callId: 'call-q1',
         questions: [{
-          id: 'topic',
-          header: 'Topic',
-          question: 'Pick a topic',
-          options: [{ label: 'Research' }, { label: 'Code' }],
+          id: 'cleanup',
+          question: '选择要清理的项目',
+          multiSelect: true,
+          options: [{ label: '临时文件' }, { label: '浏览器缓存' }, { label: '回收站' }],
         }],
       },
       signal: new AbortController().signal,
@@ -3654,11 +4009,22 @@ describe('DshRuntimeAdapter', () => {
     });
     expect(remote.run('cw-q-resume')?.status).toBe('waiting_local');
 
+    if (restoreQuestions) {
+      expect(remote.snapshot('cw-q-resume').records.some(record => record.eventType === 'question.updated')).toBe(false);
+      expect(adapter.getQuestionState(q1Requests[0])?.status).toBe('pending');
+      adapter.configureDualApproval({ enabled: true, projectionSupported: true, questionsEnabled: true });
+      remote.setQuestionProjectionSupported(true);
+    }
+
     // Answer Q1; once DSH confirms delivery, remote run transitions back to running immediately.
-    const q1Submit = adapter.respondToQuestionConfirmed(q1Requests[0], {
+    const question = remote.snapshot('cw-q-resume').records.find(record => record.eventType === 'question.updated')?.payload.question;
+    expect(question).toMatchObject({ remoteAllowed: true, questions: [{ questionId: 'cleanup', multiSelect: true,
+      options: [{ label: '临时文件' }, { label: '浏览器缓存' }, { label: '回收站' }] }] });
+    const q1Submit = adapter.respondToQuestionConfirmed(question.questionId, {
       behavior: 'allow',
-      updatedInput: { answers: [{ id: 'topic', selected: ['Research'] }] },
-    });
+      updatedInput: { answers: { cleanup: ['临时文件', '浏览器缓存'] } },
+    }, { source: 'mobile', submissionId: 'phone-submit', expectedVersion: question.questionVersion,
+      operationDigest: question.operationDigest, beforeDispatch: async () => {} });
     await vi.waitFor(() => {
       expect(q1Promise).toBeDefined();
     });
@@ -3667,13 +4033,13 @@ describe('DshRuntimeAdapter', () => {
     expect(q1Outcome.kind).toBe('confirmed');
     expect(await q1Promise).toEqual({
       kind: 'result',
-      value: { answers: [{ id: 'topic', selected: ['Research'] }] },
+      value: { answers: [{ id: 'cleanup', selected: ['临时文件', '浏览器缓存'] }] },
     });
     expect(remote.run('cw-q-resume')?.status).toBe('running');
     expect(runningSignals).toHaveLength(2);
 
     // Follow-up streaming and tool execution stay running without emitting redundant running statuses.
-    pushFollow({ type: 'event', event: { type: 'tool/result', seq: 1, data: { callId: 'call-q1', content: 'Research' } } });
+    pushFollow({ type: 'event', event: { type: 'tool/result', seq: 1, data: { callId: 'call-q1', content: '临时文件、浏览器缓存' } } });
     pushFollow({ type: 'assistant-stream', frame: { type: 'start', turn: 1 } });
     pushFollow({ type: 'assistant-stream', frame: { type: 'chunk', turn: 1, chunk: { type: 'text-delta', delta: 'Got it.' } } });
     await vi.waitFor(() => {
@@ -4443,5 +4809,441 @@ describe('DshRuntimeAdapter', () => {
     ];
     await adapter.continueSession('cw-ovf-rollback', 'multi-step turn');
     expect(forkSession).not.toHaveBeenCalled();
+  });
+
+  test('resetSessionContext rotates DSH thread in place, removes retired files, inserts divider, and prevents Lazy Context Bridge leak', async () => {
+    const messages: CoworkMessage[] = [
+      { id: 'u-old', type: 'user', content: 'old secret question', timestamp: 1 },
+      { id: 'a-old', type: 'assistant', content: 'old secret answer', timestamp: 2 },
+    ];
+    const session: DshAdapterSessionRecord = {
+      id: 'cw-im-reset',
+      cwd: '/tmp/im-reset',
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}dsh-old-1`,
+      modelOverride: 'deepseek/deepseek-reasoner',
+      permissionPreset: DshPermissionPreset.ReadOnly,
+      imPlatform: 'feishu',
+      goal: {
+        objective: 'old goal',
+        status: CoworkGoalStatus.Active,
+        createdAt: 1,
+        updatedAt: 2,
+      },
+      messages,
+    };
+
+    const deleteContinuityCapsules = vi.fn();
+    const resetStore: DshCoworkStorePort = {
+      runSessionTransaction: (op) => op(),
+      getSession: (id) => (id === session.id ? { ...session, messages: [...messages] } : null),
+      addMessage: (_sid, msg) => {
+        const created: CoworkMessage = {
+          id: `sys-${messages.length + 1}`,
+          type: msg.type,
+          content: msg.content,
+          timestamp: Date.now(),
+          metadata: msg.metadata,
+        };
+        messages.push(created);
+        return created;
+      },
+      updateMessageContent: () => undefined,
+      updateSession: (_id, updates) => {
+        if (updates.claudeSessionId !== undefined) session.claudeSessionId = updates.claudeSessionId;
+        if (updates.goal !== undefined) session.goal = updates.goal;
+        if (updates.status !== undefined) session.status = updates.status;
+      },
+      getContinuityCapsule: () => ({
+        sessionId: session.id,
+        version: 1,
+        revision: 1,
+        updatedAt: 2,
+        lastSource: ContinuityCapsuleSource.Compaction,
+        summary: 'stale summary that must not leak',
+      } as never),
+      deleteContinuityCapsules,
+    };
+
+    const createSession = vi.fn(async () => ({ sessionId: 'dsh-fresh-2' }));
+    const deleteSessionFiles = vi.fn(async () => ({ ok: true }));
+    const promptSession = vi.fn(async () => ({ accepted: true }));
+    const fakeClient = {
+      createSession,
+      selectModel: vi.fn(async () => ({ selected: {} })),
+      promptSession,
+      onWaterfall: vi.fn(() => () => undefined),
+      followSession: vi.fn(async function* () {
+        yield { type: 'event', event: { type: 'turn/end', seq: 1, data: { reason: { kind: 'completed' } } } };
+      }),
+    } as unknown as DshTypertClient;
+
+    let hostReady = true;
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => hostReady),
+        getClient: vi.fn(() => fakeClient),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles,
+      },
+      store: resetStore,
+    });
+
+    const emittedMessages: CoworkMessage[] = [];
+    const emittedUsages: Array<{ usedTokens?: number; percent?: number }> = [];
+    adapter.on('message', (_sid, msg) => emittedMessages.push(msg));
+    adapter.on('contextUsageUpdate', (_sid, usage) => emittedUsages.push(usage));
+
+    // 1. Online reset creates fresh DSH session immediately, deletes old files, clears goal/capsule, preserves model/permission.
+    const onlineResult = await adapter.resetSessionContext(session.id);
+    expect(onlineResult).toEqual({
+      previousDshSessionId: 'dsh-old-1',
+      nextDshSessionId: 'dsh-fresh-2',
+    });
+    expect(session.claudeSessionId).toBe(`${DSH_SESSION_ID_PREFIX}dsh-fresh-2`);
+    expect(session.goal).toBeNull();
+    expect(session.modelOverride).toBe('deepseek/deepseek-reasoner');
+    expect(session.permissionPreset).toBe(DshPermissionPreset.ReadOnly);
+    expect(deleteContinuityCapsules).toHaveBeenCalledWith([session.id]);
+    expect(deleteSessionFiles).toHaveBeenCalledWith('dsh-old-1');
+    expect(adapter.isInternalDshSession('dsh-old-1')).toBe(true);
+    expect(emittedMessages.at(-1)?.metadata).toMatchObject({
+      kind: CoworkSystemMessageKind.SessionReset,
+      previousDshSessionId: 'dsh-old-1',
+      dshSessionId: 'dsh-fresh-2',
+    });
+    expect(emittedUsages.at(-1)).toMatchObject({ usedTokens: 0, percent: 0 });
+
+    // 2. Offline reset sets claudeSessionId = null and sliceMessagesAfterLastReset blocks Lazy Context Bridge leak!
+    hostReady = false;
+    const offlineResult = await adapter.resetSessionContext(session.id);
+    expect(offlineResult).toEqual({
+      previousDshSessionId: 'dsh-fresh-2',
+      nextDshSessionId: null,
+    });
+    expect(session.claudeSessionId).toBeNull();
+    expect(sliceMessagesAfterLastReset(messages)).toEqual({
+      hasResetBoundary: true,
+      messages: [],
+    });
+
+    // When DSH comes back online for the next turn, prompt must NOT contain old history or stale capsule!
+    hostReady = true;
+    createSession.mockResolvedValueOnce({ sessionId: 'dsh-fresh-3' });
+    await adapter.continueSession(session.id, 'fresh prompt');
+    expect(promptSession).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: 'dsh-fresh-3',
+      content: [{ type: 'text', text: 'fresh prompt' }],
+    }));
+  });
+
+  test('scheduled task rotation persists exclusion and deletes the retired DSH session files', async () => {
+    const { store } = createInMemoryStore({
+      id: 'cw-sched-rotate',
+      scheduledTaskId: 'daily-brief',
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}native-prev-run`,
+      cwd: '/tmp/work',
+      title: 'Daily Brief',
+      messages: [
+        { id: 'u-sched', type: 'user', content: 'Run brief', timestamp: Date.now() },
+      ],
+    });
+
+    const deleteSessionFiles = vi.fn(async () => ({ ok: true }));
+    const fakeClient = {
+      createSession: vi.fn(async () => ({ sessionId: 'native-next-run' })),
+      selectModel: vi.fn(async () => ({ selected: {} })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      onWaterfall: vi.fn(() => () => undefined),
+      followSession: vi.fn(async function* () {
+        yield { type: 'event', event: { type: 'turn/end', seq: 1, data: {} } };
+      }),
+    } as unknown as DshTypertClient;
+
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => true),
+        getClient: vi.fn(() => fakeClient),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles,
+      },
+      store,
+      resolveModelSelection: () => ({ provider: 'lobsterai-server', model: 'yd-fast' }),
+    });
+
+    const excludeDshSession = vi.fn();
+    const markExcludedFileCleanupCompleted = vi.fn();
+    adapter.setExternalSessionSync({
+      attachClient: vi.fn(),
+      stopPassiveFollow: vi.fn(),
+      recordLocalBinding: vi.fn(),
+      recordLocalRequestId: vi.fn(),
+      recordCommittedSeq: vi.fn(),
+      excludeDshSession,
+      markExcludedFileCleanupCompleted,
+    } as unknown as Parameters<DshRuntimeAdapter['setExternalSessionSync']>[0]);
+
+    await adapter.startSession('cw-sched-rotate', 'Run brief', { skipInitialUserMessage: true });
+
+    expect(adapter.isInternalDshSession('native-prev-run')).toBe(true);
+    expect(excludeDshSession).toHaveBeenCalledWith('native-prev-run', LocalDshExcludedReason.ScheduledRotation, {
+      coworkSessionId: 'cw-sched-rotate',
+    });
+    expect(deleteSessionFiles).toHaveBeenCalledWith('native-prev-run');
+    await vi.waitFor(() => {
+      expect(markExcludedFileCleanupCompleted).toHaveBeenCalledWith('native-prev-run');
+    });
+  });
+
+  test('onSessionDeleted delegates disk cleanup through externalSessionSync without blind deleteSessionFiles calls', async () => {
+    const deleteSessionFiles = vi.fn(async () => ({ ok: true }));
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => true),
+        getClient: vi.fn(() => ({ onWaterfall: vi.fn(() => () => undefined) } as unknown as DshTypertClient)),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles,
+      },
+      store: {
+        getSession: () => null,
+        addMessage: vi.fn() as unknown as DshCoworkStorePort['addMessage'],
+        updateMessageContent: vi.fn(),
+        updateSession: vi.fn(),
+        runSessionTransaction: <T>(fn: () => T) => fn(),
+      },
+    });
+
+    const handleCoworkSessionDeleted = vi.fn();
+    const excludeDshSession = vi.fn();
+    adapter.setExternalSessionSync({
+      attachClient: vi.fn(),
+      handleCoworkSessionDeleted,
+      excludeDshSession,
+    } as unknown as Parameters<DshRuntimeAdapter['setExternalSessionSync']>[0]);
+
+    adapter.registerDshSessionMapping('dsh-shared-live', 'cw-already-gone');
+    adapter.onSessionDeleted('cw-already-gone');
+
+    expect(handleCoworkSessionDeleted).toHaveBeenCalledExactlyOnceWith('cw-already-gone');
+    // Must not bypass LocalDshSessionDeletions' reference/retainJournal guards.
+    expect(excludeDshSession).not.toHaveBeenCalled();
+    expect(deleteSessionFiles).not.toHaveBeenCalled();
+    expect(adapter.isInternalDshSession('dsh-shared-live')).toBe(false);
+  });
+
+  test('resetSessionContext persists SessionReset exclusion and skips file deletion when another session still references the history', async () => {
+    const session: DshAdapterSessionRecord = {
+      id: 'cw-reset-excl',
+      cwd: '/tmp/reset-excl',
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}dsh-reset-old`,
+      messages: [],
+    };
+    const deleteSessionFiles = vi.fn(async () => ({ ok: true }));
+    const fakeClient = {
+      createSession: vi.fn(async () => ({ sessionId: 'dsh-reset-new' })),
+      onWaterfall: vi.fn(() => () => undefined),
+    } as unknown as DshTypertClient;
+
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => true),
+        getClient: vi.fn(() => fakeClient),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles,
+      },
+      store: {
+        runSessionTransaction: <T>(fn: () => T) => fn(),
+        getSession: (id) => (id === session.id ? { ...session } : null),
+        addMessage: (_sid, msg) => ({ id: 'sys-1', type: msg.type, content: msg.content, timestamp: 1, metadata: msg.metadata }),
+        updateMessageContent: vi.fn(),
+        updateSession: (_id, updates) => {
+          if (updates.claudeSessionId !== undefined) session.claudeSessionId = updates.claudeSessionId;
+        },
+      },
+    });
+
+    const excludeDshSession = vi.fn();
+    const markExcludedFileCleanupCompleted = vi.fn();
+    const isDshHistoryStillReferenced = vi.fn(() => true);
+    adapter.setExternalSessionSync({
+      attachClient: vi.fn(),
+      stopPassiveFollow: vi.fn(),
+      recordLocalBinding: vi.fn(),
+      excludeDshSession,
+      markExcludedFileCleanupCompleted,
+      isDshHistoryStillReferenced,
+    } as unknown as Parameters<DshRuntimeAdapter['setExternalSessionSync']>[0]);
+
+    await adapter.resetSessionContext(session.id);
+
+    expect(excludeDshSession).toHaveBeenCalledWith('dsh-reset-old', LocalDshExcludedReason.SessionReset, {
+      coworkSessionId: session.id,
+    });
+    expect(isDshHistoryStillReferenced).toHaveBeenCalledWith('dsh-reset-old');
+    expect(deleteSessionFiles).not.toHaveBeenCalled();
+    expect(markExcludedFileCleanupCompleted).not.toHaveBeenCalled();
+  });
+
+  test('stopDesktopSession releases a stalled bound turn when CancelDesktopTurn confirms durable completion', async () => {
+    const { store, session } = createInMemoryStore({
+      id: 'stalled-subagent',
+      cwd: '/tmp/work',
+      agentId: 'main',
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}native`,
+    });
+    const db = new Database(':memory:');
+    try {
+      db.exec(`CREATE TABLE cowork_sessions (id TEXT PRIMARY KEY, title TEXT, created_at INTEGER, updated_at INTEGER, status TEXT, agent_id TEXT);
+        CREATE TABLE cowork_messages (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, content TEXT, metadata TEXT, created_at INTEGER, sequence INTEGER)`);
+      const remote = new RemoteStore(db);
+      store.remote = remote;
+      store.remoteCreationOwner = () => ({ userId: 'owner', scopeKey: 'personal' });
+      store.desktopStopRoute = () => 'https://example.test';
+      store.runSessionTransaction = <T>(fn: () => T) => remote.transaction(fn);
+      remote.transaction(() => {
+        db.prepare('INSERT INTO cowork_sessions VALUES (?, ?, 1, 1, ?, ?)').run(session.id, 'Novel', 'running', 'main');
+        remote.assignNew(session.id, { userId: 'owner', scopeKey: 'personal' }, 'local_create');
+        const run = remote.beginRun(session.id, 'run-stalled-1');
+        remote.put(`gatewayRun:${session.id}`, {
+          gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+          sessionKey: 'native',
+          runId: 'req-stalled',
+          remoteRunId: run.runId,
+        });
+      });
+
+      const client = {
+        createSession: vi.fn(async () => ({ sessionId: 'native' })),
+        promptSession: vi.fn(async () => ({ accepted: true })),
+        callOps: vi.fn(async () => ({ status: DshRemoteTurnStatus.Succeeded, hasActiveRun: false })),
+        cancelSession: vi.fn(),
+        onWaterfall: vi.fn(() => () => undefined),
+        async *followSession(_input: unknown, signal: AbortSignal) {
+          // Simulate parent spawning a child and ending its turn while subagent-settled never arrives.
+          yield { type: 'event', event: { seq: 1, type: 'subagent/catalog', data: { childId: 'child-1', name: 'writer-1' } } };
+          yield { type: 'event', event: { seq: 2, type: 'tool/call', data: { callId: 'c1', name: 'subagent', arguments: '{"prompt":"write ch 2-7"}' } } };
+          yield { type: 'event', event: { seq: 3, type: 'tool/result', data: { callId: 'c1', meta: { kind: 'activation', childId: 'child-1', name: 'writer-1' } } } };
+          yield { type: 'event', event: { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } };
+          await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        },
+      };
+
+      const adapter = new DshRuntimeAdapter({
+        hostManager: {
+          start: vi.fn(),
+          isReady: () => true,
+          getClient: () => client as unknown as DshTypertClient,
+          bindSessionContext: vi.fn(),
+          deleteSessionFiles: vi.fn(),
+        },
+        store,
+      });
+
+      const statuses: string[] = [];
+      const completed = vi.fn();
+      const updateSession = vi.spyOn(store, 'updateSession');
+      adapter.on('sessionStatus', (_sid, status) => statuses.push(status));
+      adapter.on('complete', completed);
+
+      const turnPromise = adapter.continueSession(session.id, 'write 100k novel', {
+        requestId: 'req-stalled',
+        localTurnEvidence: { beforeDispatch: vi.fn(), onAccepted: vi.fn() },
+      });
+      await vi.waitFor(() => expect(client.promptSession).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(adapter.isSessionActive(session.id)).toBe(true));
+
+      expect(await adapter.stopDesktopSession(session.id)).toBe(true);
+      await turnPromise;
+
+      expect(adapter.isSessionActive(session.id)).toBe(false);
+      expect(remote.run(session.id)?.status).toBe(DshRemoteTurnStatus.Succeeded);
+      expect(updateSession).toHaveBeenCalledWith(session.id, { status: 'completed' });
+      expect(statuses.at(-1)).toBe('completed');
+      expect(completed).toHaveBeenCalledTimes(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('stopDesktopSession preserves a natural completion arriving on the follow stream during the grace window', async () => {
+    const { store, session, messages } = createInMemoryStore({
+      id: 'race-natural',
+      cwd: '/tmp/work',
+      agentId: 'main',
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}native`,
+    });
+    const db = new Database(':memory:');
+    try {
+      db.exec(`CREATE TABLE cowork_sessions (id TEXT PRIMARY KEY, title TEXT, created_at INTEGER, updated_at INTEGER, status TEXT, agent_id TEXT);
+        CREATE TABLE cowork_messages (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, content TEXT, metadata TEXT, created_at INTEGER, sequence INTEGER)`);
+      const remote = new RemoteStore(db);
+      store.remote = remote;
+      store.remoteCreationOwner = () => ({ userId: 'owner', scopeKey: 'personal' });
+      store.desktopStopRoute = () => 'https://example.test';
+      store.runSessionTransaction = <T>(fn: () => T) => remote.transaction(fn);
+      remote.transaction(() => {
+        db.prepare('INSERT INTO cowork_sessions VALUES (?, ?, 1, 1, ?, ?)').run(session.id, 'Race', 'running', 'main');
+        remote.assignNew(session.id, { userId: 'owner', scopeKey: 'personal' }, 'local_create');
+        const run = remote.beginRun(session.id, 'run-race-1');
+        remote.put(`gatewayRun:${session.id}`, {
+          gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+          sessionKey: 'native',
+          runId: 'req-race',
+          remoteRunId: run.runId,
+        });
+      });
+
+      const releaseFinalFrames = Promise.withResolvers<void>();
+      const client = {
+        createSession: vi.fn(async () => ({ sessionId: 'native' })),
+        promptSession: vi.fn(async () => ({ accepted: true })),
+        callOps: vi.fn(async () => {
+          setTimeout(() => releaseFinalFrames.resolve(), 25);
+          return { status: DshRemoteTurnStatus.Succeeded, hasActiveRun: false };
+        }),
+        cancelSession: vi.fn(),
+        onWaterfall: vi.fn(() => () => undefined),
+        async *followSession(_input: unknown, signal: AbortSignal) {
+          await Promise.race([
+            releaseFinalFrames.promise,
+            new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })),
+          ]);
+          if (signal.aborted) return;
+          yield { type: 'event', event: { seq: 1, type: 'assistant/message', data: { content: 'Final answer delivered' } } };
+          yield { type: 'event', event: { seq: 2, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } };
+        },
+      };
+
+      const adapter = new DshRuntimeAdapter({
+        hostManager: {
+          start: vi.fn(),
+          isReady: () => true,
+          getClient: () => client as unknown as DshTypertClient,
+          bindSessionContext: vi.fn(),
+          deleteSessionFiles: vi.fn(),
+        },
+        store,
+      });
+      const completed = vi.fn();
+      adapter.on('complete', completed);
+
+      const turnPromise = adapter.continueSession(session.id, 'hello', {
+        requestId: 'req-race',
+        localTurnEvidence: { beforeDispatch: vi.fn(), onAccepted: vi.fn() },
+      });
+      await vi.waitFor(() => expect(client.promptSession).toHaveBeenCalledOnce());
+
+      expect(await adapter.stopDesktopSession(session.id)).toBe(true);
+      await turnPromise;
+
+      expect(adapter.isSessionActive(session.id)).toBe(false);
+      expect(messages.some(msg => msg.type === 'assistant' && msg.content.includes('Final answer delivered'))).toBe(true);
+      expect(completed).toHaveBeenCalledTimes(1);
+    } finally {
+      db.close();
+    }
   });
 });

@@ -1,6 +1,6 @@
 import { AuthRefreshFailureKind, AuthSessionStatus } from '../../shared/auth/constants';
 import { AuthSessionRequestError } from '../libs/authSessionManager';
-import { type RemoteNetworkFailure, remoteNetworkFailureValue } from './remoteNetworkProtocol';
+import { type RemoteNetworkFailure, remoteNetworkFailureValue, remoteTransportSystemCode } from './remoteNetworkProtocol';
 
 export class RemoteNetworkError extends Error {
   constructor(readonly code: RemoteNetworkFailure) { super(code); this.name = 'RemoteNetworkError'; }
@@ -16,8 +16,6 @@ export function remoteNetworkFailureCode(error: unknown): RemoteNetworkFailure |
   // Plain local Errors from older/injected transports retain their exact finite identity. A RemoteApiError is excluded.
   return cause instanceof Error && cause.constructor === Error ? remoteNetworkFailureValue(cause.message) : null;
 }
-const systemCodes = new Set(['ECONNREFUSED','ECONNRESET','ETIMEDOUT','ENOTFOUND','EAI_AGAIN','ERR_INVALID_URL',
-  'UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_SOCKET']);
 /** Fixed diagnostics only; originalError/cause may contain URLs, tokens and machine paths. */
 export function remoteTransportErrorMetadata(error: unknown): Record<string, unknown> {
   const metadata: Record<string, unknown> = {};
@@ -32,8 +30,7 @@ export function remoteTransportErrorMetadata(error: unknown): Record<string, unk
     metadata.transportErrorType = ['Error','TypeError','AbortError','TimeoutError','RemoteNetworkError'].includes(cause.name) ? cause.name : 'Error';
   }
   const value = cause as { code?: unknown; cause?: { code?: unknown } } | null;
-  const code = typeof value?.code === 'string' && systemCodes.has(value.code) ? value.code
-    : typeof value?.cause?.code === 'string' && systemCodes.has(value.cause.code) ? value.cause.code : null;
+  const code = remoteTransportSystemCode(value?.code) ?? remoteTransportSystemCode(value?.cause?.code);
   if (code) metadata.transportSystemCode = code;
   return metadata;
 }

@@ -1,3 +1,15 @@
+import { CommandDangerLevel } from '../../common/commandDanger';
+
+export function isSandboxApproval(sandboxPermissions: string, reason: string): boolean {
+  // Command warnings include the command text, which can itself mention the sandbox.
+  const isCommandWarning = /^(?:Potentially dangerous|Destructive) command requires confirmation \([^)]+\):/i.test(reason);
+  return Boolean(sandboxPermissions || (!isCommandWarning && /sandbox|outside.*workspace|wider access/i.test(reason)));
+}
+
+export function canAllowApprovalForSession(scope: string, dangerLevel: unknown, sandboxEscalation: boolean): boolean {
+  return Boolean(scope) && dangerLevel !== CommandDangerLevel.Destructive && !sandboxEscalation;
+}
+
 /** The local Gateway must route both approval kinds to the desktop operator connection. */
 export const OPENCLAW_DESKTOP_GATEWAY_CAPS = ['tool-events', 'approvals'] as const;
 
@@ -43,3 +55,4 @@ export interface ApprovalDecisionOutcome {
 
 export interface ApprovalReconcileOptions { canProveNeverDispatched?: boolean }
 export interface DualApprovalConfiguration { enabled: boolean; projectionSupported: boolean }
+export interface RemoteInteractionConfiguration extends DualApprovalConfiguration { questionsEnabled: boolean }

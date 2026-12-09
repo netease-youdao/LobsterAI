@@ -4,12 +4,130 @@ import { createHash } from 'crypto';
 import { isConversationArtifactFileName } from '../../shared/artifactPreview/displayPolicy';
 import type { RemoteOwner } from '../../shared/remote/constants';
 import type { LanguageType } from '../i18n';
-import { payloadHash, sameOwner, stableJson } from './canonical';
+import { payloadHash, sameOwner, serverPayloadHash, stableJson } from './canonical';
 import { type ArtifactProjectionJob, projectRemoteArtifacts, type RemoteArtifactProjection } from './remoteArtifactProjection';
-import { liveMetadataToolId, normalizeLiveMetadata, RemoteLiveEncodingError, RemoteLiveEncodingLimits, RemoteLiveMetadataMode } from './remoteLiveMetadata';
+import { isLiveIdentityValid, liveMetadataToolId, normalizeBoundedScalarMetadata, type NormalizedLiveMetadata, normalizeLiveMetadata, RemoteLiveEncodingError, RemoteLiveEncodingLimits, RemoteLiveMetadataMode } from './remoteLiveMetadata';
 import { replyInputModel, replyMessageModelLabel, replyModelLabel, type ReplyModelPresetNames } from './remoteReplyModel';
-import { redactReplyText, replyToolState } from './remoteReplyProjection';
+import { redactReplyText, replyToolState, truncateRedactedBytes, truncateRedactedChars } from './remoteReplyProjection';
 import { hasTaskUsageRunOrigin, isInheritedTaskUsage, readTaskUsageState, taskUsageForkAt, taskUsageVisible } from './remoteTaskCredits';
+
+const SCALAR_ID_KEYS = ['remoteRunId', 'remoteCommandId', 'toolUseId', 'toolCallId'] as const;
+const SCALAR_BOOL_KEYS = ['isStreaming', 'isFinal', 'isError', 'isCancelled', 'isThinking'] as const;
+const SCALAR_LABEL_KEYS = ['kind', 'status', 'model', 'resolvedModelId', 'modelPresetId', 'toolName'] as const;
+const SCALAR_PUBLIC_FIELD_BYTES = 16 * 1024;
+const SCALAR_ERROR_BYTES = 8 * 1024;
+const OVERSIZED_METADATA_SELECT_SQL = [
+  'json_valid(metadata) AS valid',
+  'CASE WHEN json_valid(metadata) THEN json_type(metadata) END AS root_type',
+  ...SCALAR_ID_KEYS.flatMap(key => [
+    `CASE WHEN json_valid(metadata) THEN json_type(metadata,'$.${key}') END AS ${key}_type`,
+    `CASE WHEN json_valid(metadata) AND json_type(metadata,'$.${key}')='text' THEN octet_length(json_extract(metadata,'$.${key}')) END AS ${key}_len`,
+    `CASE WHEN json_valid(metadata) AND json_type(metadata,'$.${key}')='text' AND octet_length(json_extract(metadata,'$.${key}'))<=128 THEN json_extract(metadata,'$.${key}') END AS ${key}_val`,
+  ]),
+  ...SCALAR_BOOL_KEYS.map(key => `CASE WHEN json_valid(metadata) THEN json_type(metadata,'$.${key}') END AS ${key}_type`),
+  ...SCALAR_LABEL_KEYS.flatMap(key => key === 'toolName' ? [
+    "CASE WHEN json_valid(metadata) THEN json_type(metadata,'$.toolName') END AS toolName_type",
+    "CASE WHEN json_valid(metadata) AND json_type(metadata,'$.toolName')='text' THEN substr(json_extract(metadata,'$.toolName'),1,512) END AS toolName_val",
+  ] : [
+    `CASE WHEN json_valid(metadata) THEN json_type(metadata,'$.${key}') END AS ${key}_type`,
+    `CASE WHEN json_valid(metadata) AND json_type(metadata,'$.${key}')='text' THEN octet_length(json_extract(metadata,'$.${key}')) END AS ${key}_len`,
+    `CASE WHEN json_valid(metadata) AND json_type(metadata,'$.${key}')='text' AND octet_length(json_extract(metadata,'$.${key}'))<=4096 THEN json_extract(metadata,'$.${key}') END AS ${key}_val`,
+  ]),
+  "CASE WHEN json_valid(metadata) THEN json_type(metadata,'$.error') END AS error_type",
+  "CASE WHEN json_valid(metadata) AND json_type(metadata,'$.error')='text' THEN octet_length(json_extract(metadata,'$.error')) END AS error_len",
+  `CASE WHEN json_valid(metadata) AND json_type(metadata,'$.error')='text' AND octet_length(json_extract(metadata,'$.error'))<=${SCALAR_ERROR_BYTES} THEN json_extract(metadata,'$.error') END AS error_text`,
+  "CASE WHEN json_valid(metadata) AND json_type(metadata,'$.error') IN ('integer','real') THEN json_extract(metadata,'$.error') END AS error_num",
+  "CASE WHEN json_valid(metadata) THEN json_type(metadata,'$.toolInput') END AS toolInput_type",
+  `CASE WHEN json_valid(metadata) AND json_type(metadata,'$.toolInput') IN ('object','array','text','integer','real','true','false') AND octet_length(json_extract(metadata,'$.toolInput'))<=${SCALAR_PUBLIC_FIELD_BYTES} THEN json_extract(metadata,'$.toolInput') END AS toolInput_val`,
+  "CASE WHEN json_valid(metadata) THEN json_type(metadata,'$.toolResult') END AS toolResult_type",
+  `CASE WHEN json_valid(metadata) AND json_type(metadata,'$.toolResult')='text' AND octet_length(json_extract(metadata,'$.toolResult'))<=${SCALAR_PUBLIC_FIELD_BYTES} THEN json_extract(metadata,'$.toolResult') END AS toolResult_val`,
+  "CASE WHEN json_valid(metadata) THEN json_type(metadata,'$.browserAnnotations') END AS browserAnnotations_type",
+  "CASE WHEN json_valid(metadata) THEN json_type(metadata,'$.imageEdits') END AS imageEdits_type",
+  "CASE WHEN json_valid(metadata) THEN json_type(metadata,'$.errorDetail') END AS errorDetail_type",
+  "CASE WHEN json_valid(metadata) AND json_type(metadata,'$.turnUsage')='object' AND octet_length(json_extract(metadata,'$.turnUsage'))<=4096 THEN json_extract(metadata,'$.turnUsage') END AS turnUsage_json",
+].join(', ');
+
+function readOversizedMetadataScalars(
+  db: Database.Database,
+  localId: string,
+  messageId: string,
+  mode: typeof RemoteLiveMetadataMode[keyof typeof RemoteLiveMetadataMode],
+  options?: { message?: { type: string; content: string }; annotationLanguage?: LanguageType; taskCreditsSupported?: boolean },
+): NormalizedLiveMetadata {
+  const row = db.prepare(`SELECT ${OVERSIZED_METADATA_SELECT_SQL} FROM cowork_messages WHERE session_id=? AND id=?`)
+    .get(localId, messageId) as Record<string, any> | undefined;
+  if (!row || row.valid !== 1 || row.root_type !== 'object') throw new Error(RemoteLiveEncodingError.MetadataInvalid);
+  const source: Record<string, unknown> = {};
+  for (const key of SCALAR_ID_KEYS) {
+    const type = row[`${key}_type`];
+    if (type === null || type === undefined) continue;
+    if (type === 'null') { source[key] = null; continue; }
+    if (type !== 'text') { source[key] = 42; continue; }
+    source[key] = typeof row[`${key}_val`] === 'string' ? row[`${key}_val`] : 'x'.repeat(65);
+  }
+  for (const key of SCALAR_BOOL_KEYS) {
+    const type = row[`${key}_type`];
+    if (type === null || type === undefined) continue;
+    if (type === 'true') source[key] = true;
+    else if (type === 'false') source[key] = false;
+    else source[key] = 'invalid';
+  }
+  for (const key of SCALAR_LABEL_KEYS) {
+    const type = row[`${key}_type`];
+    if (type === null || type === undefined || type === 'null') continue;
+    if (type !== 'text') { source[key] = 42; continue; }
+    if (key !== 'toolName' && (typeof row[`${key}_len`] !== 'number' || row[`${key}_len`] > 4096)) {
+      throw new Error(RemoteLiveEncodingError.MetadataBudget);
+    }
+    source[key] = row[`${key}_val`];
+  }
+  let publicFieldsOmitted = false;
+  const errorType = row.error_type;
+  if (errorType === 'text') {
+    if (typeof row.error_text === 'string') source.error = row.error_text;
+    else {
+      source.error = (row.error_len || 0) > 0;
+      if (mode === RemoteLiveMetadataMode.Message && (options?.message?.type === 'tool_result' || options?.message?.type === 'system')) {
+        publicFieldsOmitted = true;
+      }
+    }
+  } else if (errorType === 'integer' || errorType === 'real') {
+    source.error = Boolean(row.error_num);
+  } else if (errorType === 'true' || errorType === 'object' || errorType === 'array') {
+    source.error = true;
+  }
+  if (mode === RemoteLiveMetadataMode.Message) {
+    const messageType = options?.message?.type;
+    if (messageType === 'tool_use' && row.toolInput_type && row.toolInput_type !== 'null') {
+      if (row.toolInput_type === 'true') source.toolInput = true;
+      else if (row.toolInput_type === 'false') source.toolInput = false;
+      else if ((row.toolInput_type === 'object' || row.toolInput_type === 'array') && typeof row.toolInput_val === 'string') {
+        try { source.toolInput = JSON.parse(row.toolInput_val); } catch { publicFieldsOmitted = true; }
+      } else if (row.toolInput_val !== null && row.toolInput_val !== undefined) {
+        source.toolInput = row.toolInput_val;
+      } else {
+        publicFieldsOmitted = true;
+      }
+    }
+    if (messageType === 'tool_result' && !options?.message?.content && row.toolResult_type === 'text') {
+      if (typeof row.toolResult_val === 'string') source.toolResult = row.toolResult_val;
+      else publicFieldsOmitted = true;
+    }
+    if (messageType === 'user') {
+      if ((row.browserAnnotations_type && row.browserAnnotations_type !== 'null')
+        || (row.imageEdits_type && row.imageEdits_type !== 'null')) {
+        publicFieldsOmitted = true;
+      }
+      if (options?.taskCreditsSupported && typeof row.turnUsage_json === 'string') {
+        try { source.turnUsage = JSON.parse(row.turnUsage_json); } catch { /* Ignore unreadable optional turn usage. */ }
+      }
+    }
+    if (messageType === 'system' && row.errorDetail_type && row.errorDetail_type !== 'null') {
+      publicFieldsOmitted = true;
+    }
+  }
+  return normalizeBoundedScalarMetadata(source, mode, { ...options, publicFieldsOmitted });
+}
 
 export interface LiveProjectionInput { replyModelLabelSupported?: boolean; annotationLanguage?: LanguageType; database: string; localId: string; sessionId: string; deviceId: string; owner: RemoteOwner; objectId: string; revision: string; objectKind?: 'message' | 'tool'; environment?: string; modelPresetNames?: ReplyModelPresetNames; taskCreditsSupported?: boolean }
 export interface LiveToolSource { messageId: string; toolId: string; sourceRevision: string }
@@ -28,16 +146,33 @@ export function projectLiveMessage(db: Database.Database, input: LiveProjectionI
     if (!revision || revision.deleted || String(revision.revision) !== input.revision) return null;
     const row = db.prepare(`SELECT id,session_id,type,created_at,sequence,
       length(CAST(content AS BLOB)) AS content_bytes,length(CAST(metadata AS BLOB)) AS metadata_bytes,
-      CASE WHEN octet_length(content)<=${RemoteLiveEncodingLimits.ContentBytes} THEN content ELSE NULL END AS content,
+      CASE WHEN octet_length(content)<=${RemoteLiveEncodingLimits.ContentBytes} THEN content ELSE substr(content,1,1024) END AS content,
       CASE WHEN octet_length(metadata)<=${RemoteLiveEncodingLimits.RawMetadataBytes} THEN metadata ELSE NULL END AS metadata
       FROM cowork_messages WHERE session_id=? AND id=?`).get(input.localId, input.objectId) as any;
     if (!row || !['user', 'assistant', 'system', 'tool_use', 'tool_result'].includes(row.type)) return null;
-    // Missing source bytes cannot be reported as a truthful canonical public-content size.
-    if (row.content_bytes > RemoteLiveEncodingLimits.ContentBytes) throw new Error(RemoteLiveEncodingError.ContentSizeUnknown);
-    const normalized = normalizeLiveMetadata(row.metadata, row.metadata_bytes, RemoteLiveMetadataMode.Message, row, input.annotationLanguage, input.taskCreditsSupported);
+    const contentBytes = row.content_bytes ?? 0;
+    if (!Number.isSafeInteger(contentBytes) || contentBytes < 0) throw new Error(RemoteLiveEncodingError.ContentSizeUnknown);
+    const contentOversized = contentBytes > RemoteLiveEncodingLimits.ContentBytes;
+    const metadataBytes = row.metadata_bytes ?? 0;
+    if (!Number.isSafeInteger(metadataBytes) || metadataBytes < 0 || metadataBytes > RemoteLiveEncodingLimits.HardRawMetadataBytes) {
+      throw new Error(RemoteLiveEncodingError.RawMetadataBudget);
+    }
+    const isToolMessage = row.type === 'tool_use' || row.type === 'tool_result';
+    let normalized: NormalizedLiveMetadata;
+    try {
+      normalized = metadataBytes > RemoteLiveEncodingLimits.RawMetadataBytes
+        ? readOversizedMetadataScalars(db, input.localId, row.id, RemoteLiveMetadataMode.Message, {
+          message: row, annotationLanguage: input.annotationLanguage, taskCreditsSupported: input.taskCreditsSupported,
+        })
+        : normalizeLiveMetadata(row.metadata, row.metadata_bytes, RemoteLiveMetadataMode.Message, row, input.annotationLanguage, input.taskCreditsSupported);
+    } catch (error) {
+      // Legacy nested or provider-specific tool call IDs cannot enter the wire contract; drop the process step as local_only.
+      if (isToolMessage && error instanceof Error && error.message === RemoteLiveEncodingError.ToolIdentityUnsupported) return null;
+      throw error;
+    }
     const metadata = normalized.metadata;
     if (!normalized.isPublic(row)) return null;
-    const toolSource = row.type === 'tool_use' || row.type === 'tool_result'
+    const toolSource = isToolMessage
       ? { messageId: row.id, toolId: liveMetadataToolId(metadata, row.id), sourceRevision: input.revision } : undefined;
     const readState = (key: string): any => {
       const value = db.prepare('SELECT value FROM remote_state WHERE key=?').get(key) as { value: string } | undefined;
@@ -49,21 +184,29 @@ export function projectLiveMessage(db: Database.Database, input: LiveProjectionI
       ? readState(`inbox:${targetHistory.targetId}:${metadata.remoteCommandId}`) || readState(`inbox:${metadata.remoteCommandId}`) : null;
     const foreignMessage = foreign.has(metadata.remoteRunId)
       || !!(targetHistory?.targetId && metadata.remoteCommandId && !metadata.remoteRunId && command?.targetId !== targetHistory.targetId);
-    const runId = metadata.remoteRunId && !foreign.has(metadata.remoteRunId) ? metadata.remoteRunId : null;
+    const forkedAt = taskUsageForkAt(db, input.localId);
+    const inheritedFromFork = isInheritedTaskUsage(row.created_at, forkedAt);
+    const ownRun = (id: string): boolean => readState(`run:${input.localId}`)?.runId === id
+      || !!readState(`runHistory:${input.localId}:${id}`);
+    const unownedRun = !!metadata.remoteRunId && !ownRun(metadata.remoteRunId)
+      && (inheritedFromFork || readState(`liveUnownedRun:${input.localId}:${metadata.remoteRunId}`) === true);
+    const runId = metadata.remoteRunId && !foreign.has(metadata.remoteRunId) && !unownedRun ? metadata.remoteRunId : null;
     if (runId && readState(`runPublished:${runId}`) === false) return null;
     let content = redactReplyText(row.content || '');
     const prepared = runId ? readState(`inputRun:${runId}`) : null;
     const desktop = runId ? readState(`desktopInputRun:${runId}`) : null;
     const model = prepared?.inputModel ?? (desktop && sameOwner(desktop.owner, input.owner) ? desktop.inputModel : null);
+    let contentOverridden = false;
     if (row.type === 'user' && runId) {
-      if (prepared) content = redactReplyText(prepared.input.text);
-      else if (desktop && sameOwner(desktop.owner, input.owner)) content = redactReplyText(desktop.text);
+      if (prepared) { content = redactReplyText(prepared.input.text); contentOverridden = true; }
+      else if (desktop && sameOwner(desktop.owner, input.owner)) { content = redactReplyText(desktop.text); contentOverridden = true; }
     }
-    const blocks: Record<string, any>[] = normalized.blocks({ ...row, content });
-    if (row.type === 'user') content = blocks[0]?.text || content;
-    if (row.type === 'user' && prepared) for (const asset of prepared.input.attachments || []) blocks.push({ type: 'attachment',
+    const effectiveContentOversized = contentOversized && !contentOverridden;
+    const blocks: Record<string, any>[] = effectiveContentOversized ? [] : normalized.blocks({ ...row, content });
+    if (row.type === 'user' && !effectiveContentOversized) content = blocks[0]?.text || content;
+    if (!effectiveContentOversized && row.type === 'user' && prepared) for (const asset of prepared.input.attachments || []) blocks.push({ type: 'attachment',
       assetId: asset.assetId, version: asset.version, name: asset.fileName, mimeType: asset.mimeType, sizeBytes: asset.sizeBytes, availability: 'ready', intent: asset.intent });
-    if (row.type === 'user' && desktop && sameOwner(desktop.owner, input.owner)) for (const [index, source] of (desktop.attachments || []).entries()) {
+    if (!effectiveContentOversized && row.type === 'user' && desktop && sameOwner(desktop.owner, input.owner)) for (const [index, source] of (desktop.attachments || []).entries()) {
       const job = readState(`desktopAsset:${row.id}:${index}`);
       if (job?.availability === 'ready' && job.uploadedAsset && job.environment === input.environment) {
         const asset = job.uploadedAsset; blocks.push({ type: 'attachment', assetId: asset.assetId, version: asset.version, name: asset.fileName,
@@ -71,11 +214,16 @@ export function projectLiveMessage(db: Database.Database, input: LiveProjectionI
       } else blocks.push({ type: 'artifact', artifactId: job?.uploadRequestId || payloadHash([row.id,index]), name: source.fileName,
         mimeType: source.mimeType, sizeBytes: source.sizeBytes, availability: 'desktop_only' });
     }
-    blocks.push(...liveArtifactBlocks(db, input, row.id));
-    const originalBytes = Buffer.byteLength(stableJson(blocks));
-    const omitted = normalized.publicFieldsOmitted || originalBytes > RemoteLiveEncodingLimits.InlineBytes;
+    if (!effectiveContentOversized) blocks.push(...liveArtifactBlocks(db, input, row.id));
+    const blockBytes = Buffer.byteLength(stableJson(blocks));
+    const originalBytes = effectiveContentOversized
+      ? Math.max(blockBytes, contentBytes)
+      : normalized.publicFieldsOmitted && metadataBytes > RemoteLiveEncodingLimits.RawMetadataBytes
+        ? Math.max(blockBytes, metadataBytes)
+        : blockBytes;
+    const omitted = effectiveContentOversized || normalized.publicFieldsOmitted || originalBytes > RemoteLiveEncodingLimits.InlineBytes;
     let usageVisible = false;
-    if (input.taskCreditsSupported && row.type === 'user' && metadata.turnUsage && !isInheritedTaskUsage(row.created_at, taskUsageForkAt(db, input.localId))) {
+    if (input.taskCreditsSupported && row.type === 'user' && metadata.turnUsage && !inheritedFromFork) {
       try { usageVisible = taskUsageVisible(metadata, readTaskUsageState(db, `syncTargetHistory:${input.localId}`),
         key => readTaskUsageState(db, key), id => hasTaskUsageRunOrigin(db, input.localId, id)); } catch { /* Invalid optional attribution cannot expose a usage snapshot. */ }
     }
@@ -89,7 +237,7 @@ export function projectLiveMessage(db: Database.Database, input: LiveProjectionI
       role: row.type.startsWith('tool_') ? 'tool' : row.type === 'system' ? 'notice' : row.type, status: metadata.isStreaming ? 'streaming' : 'complete',
       createdAt: new Date(row.created_at).toISOString(), projectionVersion: 4,
       displayOrdinal: String(Math.max(1, row.sequence || 1)), contentState: omitted ? 'desktop_only' : 'complete',
-      preview: Buffer.from(content).subarray(0, 1000).toString('utf8').replace(/\uFFFD$/u, ''),
+      preview: truncateRedactedBytes(content, 1000),
       originalContentBytes: String(originalBytes),
       blocks: omitted ? [] : blocks,
       ...(usageVisible ? { turnUsage: metadata.turnUsage } : {}),
@@ -100,30 +248,41 @@ export function projectLiveMessage(db: Database.Database, input: LiveProjectionI
     return { objectKind: 'message', objectId: row.id, sourceObjectRevision: input.revision,
       ...(row.type === 'user' && normalized.hasAnnotationText ? { hasAnnotationText: true } : {}),
       ...(resolvedModelLabel ? { resolvedModelLabel } : {}), ...(toolSource ? { toolSource } : {}),
-      encodingStats: { rawMetadataBytes: row.metadata_bytes ?? 0, normalizedMetadataBytes: normalized.normalizedBytes },
-      representation: omitted ? 'desktop_only' : 'complete', payloadHash: payloadHash(payload), payload };
+      encodingStats: { rawMetadataBytes: metadataBytes, normalizedMetadataBytes: normalized.normalizedBytes },
+      representation: omitted ? 'desktop_only' : 'complete', payloadHash: serverPayloadHash(payload), payload };
   })();
 }
 
 function projectLiveTool(db: Database.Database, input: LiveProjectionInput): LiveProjection | null {
   const revision = db.prepare('SELECT revision FROM remote_live_tools WHERE session_id=? AND tool_id=?').get(input.localId, input.objectId) as { revision: number } | undefined;
   if (!revision || String(revision.revision) !== input.revision) return null;
-  // Select sizes before payloads; at most 256 KiB is parsed across all 16 candidate sources.
+  if (!isLiveIdentityValid(input.objectId)) return null;
+  // Select sizes before payloads; at most 256 KiB is parsed in JS while oversized valid JSON rows use SQLite scalar extraction up to the 16 MiB hard cap.
   const rows = db.prepare(`SELECT m.id,m.type,m.created_at,m.sequence,octet_length(m.metadata) AS metadata_bytes
     FROM remote_live_tool_sources t JOIN cowork_messages m ON m.id=t.message_id AND m.session_id=t.session_id
     WHERE t.session_id=? AND t.tool_id=? ORDER BY m.sequence DESC LIMIT 16`).all(input.localId, input.objectId) as any[];
   if (!rows.length) return null;
-  let remaining: number = RemoteLiveEncodingLimits.RawMetadataBytes;
+  let remainingParse: number = RemoteLiveEncodingLimits.RawMetadataBytes;
+  let rawMetadataBytes = 0;
   let normalizedBytes = 0;
   const readMetadata = (row: any): Record<string, any> => {
     if (!['tool_use', 'tool_result'].includes(row.type)) throw new Error(RemoteLiveEncodingError.IdentityInvalid);
-    if (row.metadata_bytes !== null && (!Number.isSafeInteger(row.metadata_bytes) || row.metadata_bytes < 0 || row.metadata_bytes > remaining))
+    const rowBytes = row.metadata_bytes ?? 0;
+    if (row.metadata_bytes !== null && (!Number.isSafeInteger(rowBytes) || rowBytes < 0
+      || rawMetadataBytes + rowBytes > RemoteLiveEncodingLimits.HardRawMetadataBytes)) {
       throw new Error(RemoteLiveEncodingError.RawMetadataBudget);
-    const source = db.prepare(`SELECT CASE WHEN octet_length(metadata)<=? THEN metadata ELSE NULL END AS metadata
-      FROM cowork_messages WHERE session_id=? AND id=?`).get(remaining, input.localId, row.id) as { metadata: string | null } | undefined;
-    if (!source) throw new Error(RemoteLiveEncodingError.IdentityInvalid);
-    const normalized = normalizeLiveMetadata(source.metadata, row.metadata_bytes, RemoteLiveMetadataMode.Tool);
-    remaining -= row.metadata_bytes ?? 0;
+    }
+    let normalized: NormalizedLiveMetadata;
+    if (rowBytes <= remainingParse) {
+      const source = db.prepare(`SELECT CASE WHEN octet_length(metadata)<=? THEN metadata ELSE NULL END AS metadata
+        FROM cowork_messages WHERE session_id=? AND id=?`).get(remainingParse, input.localId, row.id) as { metadata: string | null } | undefined;
+      if (!source) throw new Error(RemoteLiveEncodingError.IdentityInvalid);
+      normalized = normalizeLiveMetadata(source.metadata, row.metadata_bytes, RemoteLiveMetadataMode.Tool);
+      remainingParse -= rowBytes;
+    } else {
+      normalized = readOversizedMetadataScalars(db, input.localId, row.id, RemoteLiveMetadataMode.Tool);
+    }
+    rawMetadataBytes += rowBytes;
     normalizedBytes += normalized.normalizedBytes;
     if (liveMetadataToolId(normalized.metadata, row.id) !== input.objectId) throw new Error(RemoteLiveEncodingError.IdentityInvalid);
     return normalized.metadata;
@@ -133,17 +292,34 @@ function projectLiveTool(db: Database.Database, input: LiveProjectionInput): Liv
   const metadata = readMetadata(latest);
   let name = metadata.toolName;
   if (!name) for (const row of rows.slice(1)) { name = readMetadata(row).toolName; if (name) break; }
-  if (typeof name !== 'string' || !name) throw new Error(RemoteLiveEncodingError.ToolIdentityMissing);
+  if (!name) {
+    const fallback = db.prepare(`SELECT id,type,created_at,sequence,octet_length(metadata) AS metadata_bytes
+      FROM cowork_messages
+      WHERE session_id=? AND type IN ('tool_use','tool_result')
+        AND octet_length(metadata)<=${RemoteLiveEncodingLimits.HardRawMetadataBytes}
+        AND json_valid(metadata)
+        AND COALESCE(json_extract(metadata,'$.toolUseId'),json_extract(metadata,'$.toolCallId'),id)=?
+        AND json_type(metadata,'$.toolName')='text'
+        AND length(json_extract(metadata,'$.toolName'))>0
+      ORDER BY sequence DESC LIMIT 1`).get(input.localId, input.objectId) as any;
+    if (fallback) name = readMetadata(fallback).toolName;
+  }
+  if (typeof name !== 'string' || !name) return null;
   const read = (key: string): any => { const row = db.prepare('SELECT value FROM remote_state WHERE key=?').get(key) as { value: string } | undefined; return row ? JSON.parse(row.value) : null; };
-  const runId = metadata.remoteRunId || null;
+  const ownToolRun = !!metadata.remoteRunId
+    && (read(`run:${input.localId}`)?.runId === metadata.remoteRunId || !!read(`runHistory:${input.localId}:${metadata.remoteRunId}`));
+  const unownedToolRun = !!metadata.remoteRunId && !ownToolRun
+    && (isInheritedTaskUsage(latest.created_at, taskUsageForkAt(db, input.localId))
+      || read(`liveUnownedRun:${input.localId}:${metadata.remoteRunId}`) === true);
+  const runId = !unownedToolRun ? metadata.remoteRunId || null : null;
   if (runId && (read(`runPublished:${runId}`) === false || (read(`syncTargetHistory:${input.localId}`)?.runIds || []).includes(runId))) return null;
   const status = replyToolState(latest.type, metadata);
-  const payload: Record<string, any> = { toolCallId: input.objectId, runId, name: redactReplyText(name).slice(0, 128).replace(/[\uD800-\uDBFF]$/u, ''),
+  const payload: Record<string, any> = { toolCallId: input.objectId, runId, name: truncateRedactedChars(name, 128),
     status, summary: '', startedAt: new Date(rows.at(-1).created_at).toISOString(),
     finishedAt: ['succeeded','failed','cancelled'].includes(status) ? new Date(latest.created_at).toISOString() : null, error: null };
   return { objectKind: 'tool', objectId: input.objectId, sourceObjectRevision: input.revision, representation: 'complete',
-    encodingStats: { rawMetadataBytes: RemoteLiveEncodingLimits.RawMetadataBytes - remaining, normalizedMetadataBytes: normalizedBytes },
-    payloadHash: payloadHash(payload), payload };
+    encodingStats: { rawMetadataBytes, normalizedMetadataBytes: normalizedBytes },
+    payloadHash: serverPayloadHash(payload), payload };
 }
 
 function liveArtifactBlocks(db: Database.Database, input: LiveProjectionInput, messageId: string): Record<string, unknown>[] {

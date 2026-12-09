@@ -1,9 +1,11 @@
 import type Database from 'better-sqlite3';
 
 import { AgentId } from '../../shared/agent/constants';
+import { OwnershipTargetKind } from '../../shared/ownership/constants';
 import type { RemoteAgentCatalogItem, RemoteOwner } from '../../shared/remote/constants';
 import type { RemoteSyncTargetIdentity } from '../../shared/remote/syncTarget';
 import { payloadHash } from './canonical';
+import { hasNoRemoteAgentPublicationAuthority } from './remoteAgentPublicationEvidence';
 
 export const RemotePublicationKind = { Session: 'session', Agent: 'agent', Source: 'source' } as const;
 type Kind = typeof RemotePublicationKind[keyof typeof RemotePublicationKind];
@@ -252,16 +254,25 @@ export class RemotePublicationOrigins {
         }
       } catch { damagedCatalog = true; /* Missing evidence cannot establish a sole source. */ }
     }
+    let repairedWithRouteOnly = false;
     for (const { agent_id: id } of agents) {
       const spaces = agentSpaces.get(id) || new Set<string>();
-      const space = !damagedCatalog && !unresolvedAgents.has(id) && spaces.size === 1 ? [...spaces][0] : null;
+      const catalogSpace = !damagedCatalog && !unresolvedAgents.has(id) && spaces.size === 1 ? [...spaces][0] : null;
+      const claimed = !catalogSpace && !damagedCatalog && !unresolvedAgents.has(id) && spaces.size === 0
+        && hasNoRemoteAgentPublicationAuthority(this.db, id)
+        ? this.inferClaimedAgentOrigin(owner, id)
+        : null;
+      const space = catalogSpace ?? claimed?.dataSpaceId ?? null;
+      const claimedRoute = catalogSpace ? null : claimed?.route ?? null;
       this.db.transaction(() => {
         this.db.prepare('INSERT OR IGNORE INTO remote_publication_origins VALUES(?,?,?,NULL,?,?)')
           .run(RemotePublicationKind.Agent, id, damagedCatalog || unresolvedAgents.has(id) && !awaitingLegacyTargets.has(id) || spaces.size > 1 ? '' : null, owner.userId, owner.scopeKey);
-        if (!space) return;
-        const repaired = this.db.prepare(`UPDATE remote_publication_origins SET data_space_id=? WHERE kind='agent' AND local_id=?
-          AND route IS NULL AND data_space_id IS NULL AND owner_user_id=? AND owner_scope_key=?`)
-          .run(space, id, owner.userId, owner.scopeKey).changes;
+        if (!space && !claimedRoute) return;
+        const repaired = this.db.prepare(`UPDATE remote_publication_origins
+          SET route=COALESCE(route,?),data_space_id=COALESCE(data_space_id,?)
+          WHERE kind='agent' AND local_id=? AND route IS NULL AND data_space_id IS NULL AND owner_user_id=? AND owner_scope_key=?`)
+          .run(claimedRoute, space, id, owner.userId, owner.scopeKey).changes;
+        if (repaired && !space && claimedRoute) repairedWithRouteOnly = true;
         // Re-project existing tasks as well as publishing the recovered catalog.
         // Atomic durable revisions survive a crash before the next sync tick.
         if (repaired && exists(this.db, 'remote_session_revisions')) {
@@ -271,8 +282,79 @@ export class RemotePublicationOrigins {
             ON CONFLICT(session_id) DO UPDATE SET revision=revision+1,dirty_at=excluded.dirty_at`)
             .run(Date.now(), id, owner.userId, owner.scopeKey);
         }
+        if (repaired && exists(this.db, 'agent_ownership_dirty')) {
+          this.db.prepare('INSERT OR IGNORE INTO agent_ownership_dirty VALUES (?)').run(id);
+        }
       })();
     }
+    if (repairedWithRouteOnly) this.promote(owner);
+  }
+  private inferClaimedAgentOrigin(owner: RemoteOwner, agentId: string): { route: string | null; dataSpaceId: string | null } | null {
+    if (!exists(this.db, 'ownership_association_operations')) return null;
+    const receipts = this.db.prepare(`SELECT manifest_json, remote_admissions_json FROM ownership_association_operations
+      WHERE owner_user_id=? AND owner_scope_key=? AND target_kind=? AND target_id=? ORDER BY associated_at, operation_id`)
+      .all(owner.userId, owner.scopeKey, OwnershipTargetKind.Agent, agentId) as Array<{ manifest_json: string; remote_admissions_json: string }>;
+    if (!receipts.length) return null;
+    const sessionIds = new Set<string>();
+    const admissionKeys = new Set<string>();
+    for (const receipt of receipts) {
+      let manifest: { agentId?: unknown; associatedSessionIds?: unknown };
+      let admissions: Record<string, unknown>;
+      try {
+        manifest = JSON.parse(receipt.manifest_json);
+        admissions = JSON.parse(receipt.remote_admissions_json);
+      } catch { return null; }
+      if (!manifest || typeof manifest !== 'object' || manifest.agentId !== agentId
+        || !Array.isArray(manifest.associatedSessionIds)
+        || !admissions || typeof admissions !== 'object' || Array.isArray(admissions)) {
+        return null;
+      }
+      for (const sid of manifest.associatedSessionIds) {
+        if (typeof sid !== 'string' || !sid) return null;
+        sessionIds.add(sid);
+      }
+      for (const key of Object.keys(admissions)) admissionKeys.add(key);
+    }
+    if (sessionIds.size > 0) {
+      const spaces = new Set<string>();
+      const routes = new Set<string>();
+      for (const sessionId of sessionIds) {
+        const origin = this.get(RemotePublicationKind.Session, sessionId);
+        if (!origin || origin.owner_user_id !== owner.userId || origin.owner_scope_key !== owner.scopeKey) return null;
+        if (origin.route === '') return null;
+        if (!origin.data_space_id && !origin.route) return null;
+        if (origin.data_space_id) spaces.add(origin.data_space_id);
+        if (origin.route) {
+          try { routes.add(normalize(origin.route)); } catch { return null; }
+        }
+      }
+      if (spaces.size === 1) {
+        return { route: routes.size === 1 ? [...routes][0] : null, dataSpaceId: [...spaces][0] };
+      }
+      if (spaces.size === 0 && routes.size === 1) {
+        return { route: [...routes][0], dataSpaceId: null };
+      }
+      return null;
+    }
+    if (admissionKeys.size > 0 && exists(this.db, 'remote_sync_targets')) {
+      const targets = this.db.prepare('SELECT target_id, device_id FROM remote_sync_targets WHERE owner_user_id=? AND owner_scope_key=?')
+        .all(owner.userId, owner.scopeKey) as Array<{ target_id: string; device_id: string }>;
+      const matchedSpaces = new Set<string>();
+      for (const key of admissionKeys) {
+        let matched = false;
+        for (const target of targets) {
+          if (payloadHash({ owner, environment: target.target_id, deviceId: target.device_id }) === key) {
+            matched = true;
+            const space = remotePublicationTargetSpace(this.db, target.target_id);
+            if (!space) return null;
+            matchedSpaces.add(space);
+          }
+        }
+        if (!matched) return null;
+      }
+      if (matchedSpaces.size === 1) return { route: null, dataSpaceId: [...matchedSpaces][0] };
+    }
+    return null;
   }
   claimLegacyAgents(owner: RemoteOwner, deviceId: string, targetId: string, items: RemoteAgentCatalogItem[]): void {
     if (!enabled(this.db)) return;

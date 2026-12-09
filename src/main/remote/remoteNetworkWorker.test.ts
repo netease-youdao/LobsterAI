@@ -7,7 +7,7 @@ import os from 'os';
 import path from 'path';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
 
-import { RemoteNetworkFailure as Failure, RemoteNetworkLimit as Limit, RemoteNetworkMessage as Message } from './remoteNetworkProtocol';
+import { RemoteNetworkBodyEncoding, RemoteNetworkFailure as Failure, RemoteNetworkLimit as Limit, RemoteNetworkMessage as Message, RemoteSocketCloseReason } from './remoteNetworkProtocol';
 
 let directory: string, bootstrap: string, child: ChildProcess;
 const base = 'https://example.invalid/api/remote';
@@ -16,10 +16,56 @@ beforeAll(() => {
   const worker = path.join(directory, 'network.cjs'); bootstrap = path.join(directory, 'bootstrap.cjs');
   buildSync({ entryPoints: [path.join(__dirname, 'remoteNetworkWorker.ts')], outfile: worker, bundle: true, platform: 'node', format: 'cjs' });
   fs.writeFileSync(bootstrap, `
+    const dc = require('diagnostics_channel');
     global.fetch = async (url, init) => {
       if (String(url).endsWith('?fail=true')) throw new Error('private-fetch-error');
       if (String(url).includes('/input-assets/')) return new Response(new Uint8Array([1,2,3,4]));
       return new Response(JSON.stringify({ url: String(url), method: init.method, redirect: init.redirect, workerPid: process.pid }));
+    };
+    const RealWebSocket = global.WebSocket;
+    global.WebSocket = class FakeWebSocket extends EventTarget {
+      constructor(url) {
+        super();
+        const parsed = new URL(String(url));
+        if (parsed.hostname !== 'mock-ws.invalid') return new RealWebSocket(url);
+        this.readyState = 0;
+        const mode = parsed.searchParams.get('mode') || 'clean';
+        queueMicrotask(() => {
+          const req = { path: parsed.pathname + parsed.search, headers: ['sec-websocket-key', 'dGVzdA=='] };
+          dc.channel('undici:request:create').publish({ request: req });
+          if (mode === 'upgrade502') {
+            dc.channel('undici:request:headers').publish({
+              request: req,
+              response: {
+                statusCode: 502,
+                headers: [Buffer.from('X-Remote-Request-Id'), Buffer.from('11111111-2222-4333-8444-555555555555')],
+              },
+            });
+            this.dispatchEvent(new Event('error'));
+            return;
+          }
+          if (mode === 'refused') {
+            dc.channel('undici:request:error').publish({
+              request: req,
+              error: Object.assign(new Error('private-connect-error'), { code: 'ECONNREFUSED' }),
+            });
+            this.dispatchEvent(new Event('error'));
+            return;
+          }
+          this.readyState = 1;
+          this.dispatchEvent(new Event('open'));
+          if (mode === 'rst') {
+            dc.channel('undici:websocket:socket_error').publish(Object.assign(new Error('private-rst'), { code: 'ECONNRESET' }));
+            this.dispatchEvent(new Event('error'));
+          } else {
+            const close = new Event('close');
+            close.code = 1001; close.wasClean = true;
+            this.dispatchEvent(close);
+          }
+        });
+      }
+      close() { this.readyState = 3; }
+      send() {}
     };
     require(${JSON.stringify(worker)});
   `);
@@ -107,4 +153,66 @@ it('includes child timings on the final streamed response after all bytes are co
   });
   expect(end).toMatchObject({ type: Message.StreamEnd, bytes: 4 }); expectWorkerTiming(end);
   expect(Buffer.concat(chunks.map(chunk => Buffer.from(chunk, 'base64')))).toEqual(Buffer.from([1,2,3,4]));
+});
+
+async function openSocket(url: string) {
+  const id = randomUUID();
+  return new Promise<any>((resolve, reject) => {
+    const receive = (message: any): void => {
+      if (message.id !== id) return;
+      if (message.type === Message.SocketClosed) { child.off('message', receive); resolve(message); }
+    };
+    child.on('message', receive);
+    child.send({ type: Message.Socket, id, url }, error => { if (error) reject(error); });
+  });
+}
+
+it('reports sanitized websocket close diagnostics for invalid URL, upgrade rejection, transport error, live reset and clean close', async () => {
+  const invalid = await openSocket('ws://example.invalid/api/remote/v1/ws?token=private-ticket');
+  expect(invalid).toMatchObject({ type: Message.SocketClosed, code: 1002,
+    diagnostic: { opened: false, wasClean: false, reason: RemoteSocketCloseReason.InvalidUrl } });
+
+  const upgrade = await openSocket('wss://mock-ws.invalid/api/remote/v1/ws?mode=upgrade502&token=private-ticket');
+  expect(upgrade).toMatchObject({ type: Message.SocketClosed, code: 1006,
+    diagnostic: { opened: false, wasClean: false, reason: RemoteSocketCloseReason.UpgradeRejected,
+      httpStatus: 502, requestId: '11111111-2222-4333-8444-555555555555' } });
+
+  const refused = await openSocket('wss://mock-ws.invalid/api/remote/v1/ws?mode=refused&token=private-ticket');
+  expect(refused).toMatchObject({ type: Message.SocketClosed, code: 1006,
+    diagnostic: { opened: false, wasClean: false, reason: RemoteSocketCloseReason.TransportError, systemCode: 'ECONNREFUSED' } });
+
+  const rst = await openSocket('wss://mock-ws.invalid/api/remote/v1/ws?mode=rst&token=private-ticket');
+  expect(rst).toMatchObject({ type: Message.SocketClosed, code: 1006,
+    diagnostic: { opened: true, wasClean: false, reason: RemoteSocketCloseReason.TransportError, systemCode: 'ECONNRESET' } });
+
+  const clean = await openSocket('wss://mock-ws.invalid/api/remote/v1/ws?mode=clean&token=private-ticket');
+  expect(clean).toMatchObject({ type: Message.SocketClosed, code: 1001,
+    diagnostic: { opened: true, wasClean: true, reason: RemoteSocketCloseReason.Closed } });
+
+  expect(JSON.stringify([invalid, upgrade, refused, rst, clean])).not.toMatch(/private-ticket|private-connect-error|private-rst/);
+});
+
+it('validates canonical base64 upload bodies without re-encoding allocations and preserves budget errors', async () => {
+  const url = base + '/v1/artifact-uploads/asset1/parts/1';
+  const validPayloads = [
+    Buffer.from('a').toString('base64'),
+    Buffer.from('ab').toString('base64'),
+    Buffer.from('abc').toString('base64'),
+    Buffer.from([0, 1, 254, 255]).toString('base64'),
+  ];
+  for (const body of validPayloads) {
+    const { result, started } = await request(url, 'PUT', { body, bodyEncoding: RemoteNetworkBodyEncoding.Base64 });
+    expect(result).toMatchObject({ type: Message.Result, status: 200 });
+    expect(started).toHaveLength(1);
+  }
+  // Non-canonical trailing bits ('AB==', 'AAA=' is canonical; 'AAB=' has non-zero low 2 bits; 'AB==' has non-zero low 4 bits)
+  for (const body of ['AB==', 'AAB=', 'ABC', 'A=AA', 'YWJj\n', 'YWJj!===', '====']) {
+    const { result, started } = await request(url, 'PUT', { body, bodyEncoding: RemoteNetworkBodyEncoding.Base64 });
+    expect(result.error).toBe(Failure.RequestInvalid);
+    expect(started).toHaveLength(0);
+  }
+  const oversized = Buffer.alloc(Limit.ArtifactPartBytes + 1, 1).toString('base64');
+  const budget = await request(url, 'PUT', { body: oversized, bodyEncoding: RemoteNetworkBodyEncoding.Base64 });
+  expect(budget.result.error).toBe(Failure.RequestBudget);
+  expect(budget.started).toHaveLength(0);
 });

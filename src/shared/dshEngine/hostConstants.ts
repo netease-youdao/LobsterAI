@@ -51,7 +51,7 @@ export const HTML_RENDER_LIMITS = {
   DefaultTimeoutMs: 60_000,
 } as const;
 export const DSH_DELEGATE_AGENT_TOOL = 'delegate_agent';
-export const DSH_DELEGATE_MAX_DEPTH = 2;
+export const DSH_DELEGATE_MAX_DEPTH = 4;
 export const DSH_BRIDGE_SUBAGENT_BINDING_PATH = '/dsh-bridge/subagent-binding';
 export const DSH_BRIDGE_WEB_SEARCH_PATH = '/dsh-bridge/web-search';
 
@@ -149,6 +149,8 @@ export const DshOpsAction = {
   SyncWebAccessPolicy: 'syncWebAccessPolicy',
   SetPermissionPreset: 'setPermissionPreset',
   ListPluginSkills: 'listPluginSkills',
+  MemoryStats: 'memoryStats',
+  ReapIdleSessions: 'reapIdleSessions',
 } as const;
 export type DshOpsAction = typeof DshOpsAction[keyof typeof DshOpsAction];
 
@@ -157,6 +159,7 @@ export const DshChannelsAction = {
   SyncInstances: 'syncInstances',
   Send: 'send',
   ReplyFeedback: 'replyFeedback',
+  ReadFeishuHistory: 'readFeishuHistory',
   WeixinQrStart: 'weixinQrStart',
   WeixinQrPoll: 'weixinQrPoll',
 } as const;
@@ -249,6 +252,7 @@ export type DshPluginSurface = typeof DshPluginSurface[keyof typeof DshPluginSur
 export const DshPluginPanelKind = {
   Main: 'main',
   SettingsSection: 'settings-section',
+  PluginsTab: 'plugins-tab',
 } as const;
 export type DshPluginPanelKind = typeof DshPluginPanelKind[keyof typeof DshPluginPanelKind];
 

@@ -3,7 +3,23 @@ import { randomUUID } from 'crypto';
 
 import { RemoteTelemetryEvent as TelemetryEvent } from '../../shared/remote/telemetry';
 import { RemoteNetworkError } from './remoteNetworkError';
-import { remoteNetworkBinaryDownload, RemoteNetworkBodyEncoding, remoteNetworkCapacities as capacities, RemoteNetworkFailure as Failure, remoteNetworkFailureValue, type RemoteNetworkLane as Lane, RemoteNetworkLimit as Limit, RemoteNetworkMessage as Message, type RemoteNetworkRequestBody, remoteNetworkRequestLane as requestLane, remoteNetworkUploadBytes, type RemoteSocket } from './remoteNetworkProtocol';
+import {
+  remoteNetworkBinaryDownload,
+  RemoteNetworkBodyEncoding,
+  remoteNetworkCapacities as capacities,
+  RemoteNetworkFailure as Failure,
+  remoteNetworkFailureValue,
+  type RemoteNetworkLane as Lane,
+  RemoteNetworkLimit as Limit,
+  RemoteNetworkMessage as Message,
+  type RemoteNetworkRequestBody,
+  remoteNetworkRequestLane as requestLane,
+  remoteNetworkUploadBytes,
+  type RemoteSocket,
+  type RemoteSocketCloseDiagnostic,
+  RemoteSocketCloseReason,
+  sanitizeRemoteSocketCloseDiagnostic,
+} from './remoteNetworkProtocol';
 import { remotePerformance, RemotePerformanceEvent as PerformanceEvent, RemotePerformanceOutcome as PerformanceOutcome, RemotePerformanceReason as PerformanceReason, RemotePerformanceStage as PerformanceStage } from './remotePerformanceLog';
 import { remoteDiagnosticLog } from './remoteSyncLog';
 import { captureRemoteTelemetry, type RemoteTelemetryRequestTracker } from './remoteTelemetry';
@@ -57,6 +73,7 @@ function responseFromWorker(message: any): Response {
 }
 class NetworkSocket implements RemoteSocket {
   readyState = 0;
+  closeDiagnostic?: RemoteSocketCloseDiagnostic;
   readonly id = randomUUID();
   private readonly listeners = new Map<string, Array<(event: any) => void>>();
   constructor(private readonly transport: RemoteNetworkTransport) {}
@@ -190,7 +207,11 @@ export class RemoteNetworkTransport {
     this.pending.clear();
     for (const request of [...this.queue]) request.cancel();
     const socket = this.currentSocket; this.currentSocket = null;
-    if (socket && socket.readyState !== 3) { socket.readyState = 3; socket.dispatch('close', { code: 1006 }); }
+    if (socket && socket.readyState !== 3) {
+      socket.closeDiagnostic = { opened: socket.readyState === 1, wasClean: false, reason: RemoteSocketCloseReason.WorkerExit };
+      socket.readyState = 3;
+      socket.dispatch('close', { code: 1006 });
+    }
     remoteDiagnosticLog(TelemetryEvent.WorkerExit, { lane: 'transport', reason: 'DEPENDENCY_UNAVAILABLE' }, 'warn');
   }
   private finishRetirement(child: ChildProcess): void {
@@ -333,9 +354,10 @@ export class RemoteNetworkTransport {
     }
     const socket = this.currentSocket;
     if (!socket || socket.id !== message.id || socket.readyState === 3) return;
-    if (message.type === Message.SocketOpened) socket.readyState = 1;
+    if (message.type === Message.SocketOpened) { socket.readyState = 1; socket.dispatch('open', {}); }
     else if (message.type === Message.SocketClosed) {
       this.currentSocket = null; socket.readyState = 3;
+      socket.closeDiagnostic = sanitizeRemoteSocketCloseDiagnostic(message.diagnostic);
       socket.dispatch('close', { code: Number.isInteger(message.code) ? message.code : 1006 });
     } else if (message.type === Message.Frame) {
       try {
@@ -435,7 +457,14 @@ export class RemoteNetworkTransport {
     const socket = new NetworkSocket(this); this.currentSocket = socket;
     void this.ensure().then(() => {
       if (this.currentSocket === socket && socket.readyState !== 3) this.send({ type: Message.Socket, id: socket.id, url });
-    }).catch(() => { if (this.currentSocket === socket) { this.currentSocket = null; socket.readyState = 3; socket.dispatch('close', { code: 1006 }); } });
+    }).catch(() => {
+      if (this.currentSocket === socket) {
+        this.currentSocket = null;
+        socket.closeDiagnostic = { opened: false, wasClean: false, reason: RemoteSocketCloseReason.WorkerUnavailable };
+        socket.readyState = 3;
+        socket.dispatch('close', { code: 1006 });
+      }
+    });
     return socket;
   }
   closeSocket(socket: NetworkSocket): void {

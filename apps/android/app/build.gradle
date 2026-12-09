@@ -1,0 +1,161 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+    id 'org.jetbrains.kotlin.plugin.compose'
+}
+
+def localConfig = new Properties()
+def localFile = rootProject.file('local.properties')
+if (localFile.exists()) localFile.withInputStream { localConfig.load(it) }
+def setting = { name -> (localConfig.getProperty(name) ?: providers.gradleProperty(name).getOrElse('')).trim() }
+def quoted = { value -> '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"' }
+def internalBuild = gradle.ext.lobsterBuildMode == 'internal'
+
+def testApiOrigin = setting('LOBSTER_TEST_API_ORIGIN') ?: 'https://example.invalid'
+def originError = 'LOBSTER_TEST_API_ORIGIN must be an HTTPS origin without credentials, path, query or fragment'
+def origin
+try {
+    origin = new URI(testApiOrigin).parseServerAuthority()
+} catch (URISyntaxException ignored) {
+    throw new GradleException(originError)
+}
+if (origin.scheme != 'https' || !origin.host || origin.rawUserInfo != null ||
+        origin.rawPath || origin.rawQuery != null || origin.rawFragment != null ||
+        origin.port == 0 || origin.port > 65535) {
+    throw new GradleException(originError)
+}
+
+// Channels can opt out of subscription checkout with -Plobster.subscriptions.enabled=false.
+def subscriptionsEnabled = providers.gradleProperty('lobster.subscriptions.enabled').getOrElse('true') == 'true'
+
+android {
+    sourceSets.main.java.srcDir(subscriptionsEnabled ? 'src/wechat/java' : 'src/noCheckout/java')
+    if (subscriptionsEnabled) sourceSets.androidTest.java.srcDir('src/wechatAndroidTest/java')
+    namespace 'com.youdao.lobsterai'
+    compileSdk 36
+    buildTypes {
+        debug {
+            buildConfigField 'String', 'API_ENVIRONMENT', '"production"'
+        }
+        release {
+            buildConfigField 'String', 'API_ENVIRONMENT', '"production"'
+        }
+    }
+    defaultConfig {
+        applicationId 'com.example.lobsterai'
+        buildConfigField 'boolean', 'SUBSCRIPTIONS_ENABLED', subscriptionsEnabled.toString()
+        buildConfigField 'String', 'WECHAT_TEST_APP_ID', quoted(subscriptionsEnabled && internalBuild ? setting('LOBSTER_WECHAT_TEST_APP_ID') : '')
+        buildConfigField 'String', 'TEST_API_ORIGIN', quoted(testApiOrigin)
+        minSdk 24
+        targetSdk 36
+        versionCode 5
+        versionName '1.0.1'
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+        buildConfigField 'String', 'TERMS_URL', quoted(setting('LOBSTER_TERMS_URL') ?: 'https://c.youdao.com/dict/hardware/law/service_agreement.html')
+        buildConfigField 'String', 'PRIVACY_URL', quoted(setting('LOBSTER_PRIVACY_URL') ?: 'https://c.youdao.com/dict/hardware/law/personal_information_processing.html')
+        buildConfigField 'String', 'THIRD_PARTY_SHARING_URL', quoted(setting('LOBSTER_THIRD_PARTY_SHARING_URL') ?: 'https://c.youdao.com/dict/hardware/law/lobsterai-sdk.html')
+        buildConfigField 'String', 'PERSONAL_INFORMATION_URL', quoted(setting('LOBSTER_PERSONAL_INFORMATION_URL') ?: 'https://c.youdao.com/dict/hardware/law/personal_information.html')
+        // Internal builds override these values from the private extension.
+        buildConfigField 'boolean', 'RLOG_ENABLED', 'false'
+        buildConfigField 'String', 'RLOG_CHANNEL', '"unknown"'
+        buildConfigField 'boolean', 'UMENG_ENABLED', 'false'
+        buildConfigField 'String', 'UMENG_APP_KEY', '""'
+        buildConfigField 'String', 'UMENG_CHANNEL', '"official"'
+        manifestPlaceholders.umengIntegrationScheme = 'lobsterai-umeng-disabled'
+    }
+    buildFeatures { buildConfig true; compose true }
+    packagingOptions {
+        jniLibs { useLegacyPackaging true }
+    }
+    compileOptions {
+        coreLibraryDesugaringEnabled true
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+    kotlinOptions { jvmTarget = '1.8' }
+}
+
+if (internalBuild) apply from: file(gradle.ext.lobsterAppExtension)
+
+// Apply after the private extension so its defaults cannot override the channel.
+def releaseChannel = providers.gradleProperty('lobster.channel').getOrElse('official').trim()
+if (!(releaseChannel ==~ /[a-z][a-z0-9_-]*/)) {
+    throw new GradleException('lobster.channel must contain lowercase letters, digits, underscores or hyphens')
+}
+android.defaultConfig.buildConfigField 'String', 'UMENG_CHANNEL', quoted(releaseChannel)
+// Rlog consumes the explicit package channel; public builds remain disabled.
+android.defaultConfig.buildConfigField 'String', 'RLOG_CHANNEL', quoted(releaseChannel)
+if (providers.gradleProperty('lobster.analytics.disabled').getOrElse('false') == 'true') {
+    android.defaultConfig.buildConfigField 'boolean', 'RLOG_ENABLED', 'false'
+}
+
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def checkoutSources = subscriptionsEnabled ? 'wechat' : 'noCheckout'
+    variant.sources.manifests.addStaticManifestFile("src/${checkoutSources}/AndroidManifest.xml")
+}
+
+android.applicationVariants.all { variant ->
+    if (variant.buildType.name == 'release') {
+        variant.outputs.all { output ->
+            output.outputFileName = "LobsterAI-${variant.versionName}-${variant.versionCode}-${releaseChannel}-release.apk"
+        }
+        tasks.register('packageChannelRelease') {
+            dependsOn 'assembleRelease'
+            doLast {
+                if (!internalBuild || !variant.signingReady) {
+                    throw new GradleException('Channel packages require an internal build with release signing configured')
+                }
+                def destination = layout.buildDirectory.dir("distributions/${releaseChannel}").get().asFile
+                variant.outputs.each { output ->
+                    copy {
+                        from output.outputFile
+                        into destination
+                    }
+                    logger.lifecycle("Release APK: ${new File(destination, output.outputFileName)}")
+                }
+            }
+        }
+    }
+}
+
+dependencies {
+    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
+    // Compatible with the project's AGP 8.9 / compileSdk 36 toolchain.
+    implementation platform('androidx.compose:compose-bom:2025.03.00')
+    implementation 'androidx.compose.ui:ui'
+    implementation 'androidx.compose.foundation:foundation'
+    implementation 'androidx.compose.material3:material3'
+    implementation 'androidx.compose.ui:ui-tooling-preview'
+    implementation 'androidx.activity:activity-compose:1.10.1'
+    debugImplementation 'androidx.compose.ui:ui-tooling'
+    implementation 'androidx.core:core-ktx:1.15.0'
+    implementation 'androidx.activity:activity-ktx:1.10.1'
+    implementation 'androidx.lifecycle:lifecycle-process:2.8.3'
+    implementation 'io.noties.markwon:core:4.6.2'
+    implementation('io.noties.markwon:syntax-highlight:4.6.2') {
+        exclude group: 'org.jetbrains', module: 'annotations-java5'
+    }
+    implementation('io.noties:prism4j:2.0.0') {
+        exclude group: 'org.jetbrains', module: 'annotations-java5'
+    }
+    annotationProcessor 'io.noties:prism4j-bundler:2.0.0'
+    implementation 'io.noties.markwon:ext-tables:4.6.2'
+    implementation 'io.noties.markwon:ext-latex:4.6.2'
+    implementation 'io.noties.markwon:inline-parser:4.6.2'
+    implementation 'com.squareup.okhttp3:okhttp:4.9.3'
+    if (subscriptionsEnabled) implementation 'com.tencent.mm.opensdk:wechat-sdk-android:6.8.40'
+    // Umeng shared foundation (declared once) and U-APM.
+    implementation 'com.umeng.umsdk:common:9.9.10'
+    implementation 'com.umeng.umsdk:asms:1.8.7.2'
+    implementation 'com.umeng.umsdk:apm:2.1.0'
+    implementation project(':auth-api')
+    implementation(project(':auth')) {
+        // The account SDK bundles Firebase Analytics via firebase-core, but this
+        // app does not use it. Keep Firebase Auth for the SDK's login classes.
+        exclude group: 'com.google.firebase', module: 'firebase-core'
+    }
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20231013'
+    androidTestImplementation 'androidx.test:runner:1.6.2'
+    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+}

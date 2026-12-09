@@ -110,6 +110,21 @@ export function resolveCollaborationPayloadOnSave(input: {
   };
 }
 
+export function pruneUnavailableCollaboratorIds(
+  allowAgentIds: readonly string[],
+  validAgentIds: ReadonlySet<string>,
+): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const id of allowAgentIds) {
+    if (!seen.has(id) && validAgentIds.has(id)) {
+      seen.add(id);
+      result.push(id);
+    }
+  }
+  return result;
+}
+
 export function countSelectedCollaborators(
   displayedAllowAgentIds: readonly string[],
   availableCandidateIds: ReadonlySet<string>,

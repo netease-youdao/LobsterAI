@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { enqueueRemoteLog } from './remoteLogSink';
-import { RemotePerformanceEvent as Event, type RemotePerformanceFields, RemotePerformanceOutcome as Outcome,
+import { RemotePerformanceDetail as Detail, RemotePerformanceEvent as Event, type RemotePerformanceFields, RemotePerformanceOutcome as Outcome,
   RemotePerformanceReason as Reason, RemotePerformanceStage as Stage, RemotePerformanceTracker } from './remotePerformanceLog';
 
 vi.mock('./remoteLogSink', () => ({ enqueueRemoteLog: vi.fn() }));
@@ -29,6 +29,18 @@ describe('bounded remote performance diagnostics', () => {
     expect(() => f.tracker.sync(Stage.Registration, () => { throw original; })).toThrow(original);
     expect(f.logs().at(-1)).toMatchObject({ event: Event.Sync, syncMs: 0, outcome: Outcome.Failed });
     expect(JSON.stringify(f.logs())).not.toContain(original.message);
+  });
+  it('attributes slow core writes to their caller in both transaction and event loop records', async () => {
+    const f = fixture(); f.tracker.start();
+    function transaction() { f.tracker.sync(Stage.CoreWrite, () => f.advance(80)); }
+    function rebuildHistory() { transaction(); }
+    rebuildHistory();
+    const caller = f.logs()[0].caller;
+    expect(caller).toMatch(/^rebuildHistory@\d+:\d+/u);
+    expect(f.logs()[0]).toMatchObject({ syncMs: 80 });
+    f.advance(1200); await vi.advanceTimersByTimeAsync(1000);
+    expect(f.logs().find(log => log.event === Event.EventLoopLag)?.recentSlow)
+      .toEqual([expect.objectContaining({ caller: expect.stringMatching(/^rebuildHistory@\d+:\d+$/u), syncMs: 80 })]);
   });
   it('records asynchronous elapsed time rather than synchronous blocking and finishes a span only once', () => {
     const f = fixture();
@@ -122,6 +134,11 @@ describe('bounded remote performance diagnostics', () => {
     expect(f.logs().at(-1)).not.toHaveProperty('replyDeliveryMs');
     f.tracker.event(Stage.NetworkRequest, Event.Exit, { replyDeliveryMs: 1e99 });
     expect(f.logs().at(-1)).toMatchObject({ replyDeliveryMs: 1e12 });
+    f.tracker.event(Stage.DisplaySnapshot, Event.Instant, { outcome: Outcome.Unknown, reason: Reason.Inconsistent, detail: Detail.DataVersionChanged });
+    expect(f.logs().at(-1)).toMatchObject({ outcome: Outcome.Unknown, reason: Reason.Inconsistent, detail: Detail.DataVersionChanged });
+    f.tracker.event(Stage.DisplaySnapshot, Event.Ready, { outcome: Outcome.Unknown, reason: Reason.Budget, detail: 'private-secret' } as unknown as RemotePerformanceFields);
+    expect(f.logs().at(-1)).toMatchObject({ outcome: Outcome.Unknown, reason: Reason.Budget });
+    expect(f.logs().at(-1)).not.toHaveProperty('detail');
   });
   it('summarizes stage counts, maxima, failures and suppression every sixty seconds', async () => {
     const f = fixture(); f.tracker.start();

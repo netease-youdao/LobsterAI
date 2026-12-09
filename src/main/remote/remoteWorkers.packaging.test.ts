@@ -55,6 +55,21 @@ async function invoke(filename: typeof RemoteWorkerFile[keyof typeof RemoteWorke
 }
 
 describe('independent packaged remote workers', () => {
+  it('uses tsc file workers when a running development build loses its bundled entries', () => {
+    const directory = path.join(root, 'development', 'dist-electron');
+    const compiled = path.join(directory, 'main', 'remote');
+    fs.mkdirSync(compiled, { recursive: true });
+    for (const filename of [RemoteWorkerFile.FileSnapshot, RemoteWorkerFile.WorkbookPreview]) {
+      const bundled = path.join(directory, filename);
+      const fallback = path.join(compiled, filename);
+      fs.writeFileSync(fallback, '');
+      expect(remoteWorkerPath(filename, directory, true)).toBe(fallback);
+      expect(remoteWorkerPath(filename, directory, false)).toBe(bundled);
+      fs.writeFileSync(bundled, '');
+      expect(remoteWorkerPath(filename, directory, true)).toBe(bundled);
+    }
+  });
+
   it('emits a standalone worker that writes a values-only workbook', async () => {
     const source = path.join(root, 'workbook-original'), target = path.join(root, 'workbook-preview');
     const workbook = XLSX.utils.book_new();

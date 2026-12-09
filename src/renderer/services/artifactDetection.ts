@@ -19,6 +19,7 @@ import {
   toAbsoluteArtifactPath,
 } from './artifactParser';
 import { parseLocalServiceArtifactsFromMessages } from './localServiceContextParser';
+import { isDelimitedTextFile } from './office/sheet/sheetPreview';
 
 /**
  * Detect artifacts from a session transcript.
@@ -230,7 +231,10 @@ export function collectSessionArtifacts(
   return detected;
 }
 
-async function statExistingFile(filePath: string): Promise<{ mtimeMs?: number } | null> {
+export const EAGER_TEXT_ARTIFACT_MAX_BYTES = 512 * 1024;
+export const DEFAULT_ARTIFACT_LOAD_CONCURRENCY = 4;
+
+async function statExistingFile(filePath: string): Promise<{ mtimeMs?: number; size?: number } | null> {
   try {
     const stat = await window.electron.dialog.statFile(filePath);
     return stat?.success && stat.isFile ? stat : null;
@@ -242,14 +246,20 @@ async function statExistingFile(filePath: string): Promise<{ mtimeMs?: number } 
 
 /**
  * Resolve a detected file artifact against disk: verify the file exists and
- * hydrate its content, returning the display-ready artifact or null when the
- * file is missing/unreadable. Videos are returned without reading (players
- * stream from the file path directly). Images and HTML are only checked for
- * existence: they render from the file itself, so their content stays empty.
+ * hydrate its content when small enough, returning the display-ready artifact
+ * or null when the file is missing/unreadable.
+ *
+ * Videos stream directly from disk. Images, HTML, and binary Documents (PDF,
+ * DOCX, XLSX, PPTX, etc.) are only checked for existence — their renderers and
+ * Office editors load from `filePath` on demand, avoiding multi-megabyte Base64
+ * duplication inside Redux when users browse historical sessions. Large text
+ * artifacts (> 512 KB, e.g. service logs) also defer content loading until
+ * previewed.
  */
 export async function loadDetectedFileArtifact(
   artifact: Artifact,
   cwd?: string,
+  previewStat?: { mtimeMs?: number; size?: number },
 ): Promise<Artifact | null> {
   if (!artifact.filePath) return null;
   const absPath = toAbsoluteArtifactPath(artifact.filePath, cwd);
@@ -259,7 +269,12 @@ export async function loadDetectedFileArtifact(
   if (artifact.explicitDelivery && (artifact.type === 'code' || artifact.type === 'text')) {
     const result = await window.electron.dialog.readTextFile(absPath, true).catch(() => null);
     if (!result?.success || !result.validUtf8Text) return null;
-    return { ...artifact, filePath: absPath, content: result.truncated ? '' : result.content || '' };
+    const oversize = typeof result.size === 'number' && result.size > EAGER_TEXT_ARTIFACT_MAX_BYTES;
+    return {
+      ...artifact,
+      filePath: absPath,
+      content: result.truncated || oversize ? '' : result.content || '',
+    };
   }
 
   if (artifact.type === ArtifactTypeValue.Video) {
@@ -271,26 +286,66 @@ export async function loadDetectedFileArtifact(
     return stat ? { ...artifact, content: '', filePath: absPath, contentVersion: Date.now() } : null;
   }
 
-  // The file's mtime versions the image URL: reopening a task reuses the decoded
-  // image, while a file changed on disk is fetched again.
-  if (artifact.type === ArtifactTypeValue.Image) {
+  // Images and binary documents (PDF/DOCX/XLSX/PPTX) render on demand from
+  // `filePath`. Recording mtime keeps cache invalidation accurate when a file
+  // changes on disk without reading multi-megabyte Base64 payloads into Redux.
+  if (
+    artifact.type === ArtifactTypeValue.Image
+    || artifact.type === ArtifactTypeValue.Document
+  ) {
+    const stat = previewStat ?? await statExistingFile(absPath);
+    if (!stat) return null;
+    let content = '';
+    // Keep the original encoding of small, explicitly opened spreadsheets for tab reuse.
+    // History detection supplies no preview stat and never reads these bytes.
+    if (previewStat && isDelimitedTextFile(fileName) && (stat.size ?? 0) <= EAGER_TEXT_ARTIFACT_MAX_BYTES) {
+      const result = await window.electron.dialog.readFileAsDataUrl(absPath).catch(() => null);
+      const dataUrl = result?.success ? result.dataUrl : undefined;
+      if (dataUrl && dataUrl.length - dataUrl.indexOf(',') - 1 <= 4 * Math.ceil(EAGER_TEXT_ARTIFACT_MAX_BYTES / 3)) {
+        content = dataUrl;
+      }
+    }
+    return { ...artifact, content, filePath: absPath, contentVersion: stat.mtimeMs };
+  }
+
+  const supportsLazyFileLoad =
+    artifact.type === ArtifactTypeValue.Text
+    || artifact.type === ArtifactTypeValue.Code
+    || artifact.type === ArtifactTypeValue.Markdown;
+
+  if (typeof window.electron?.dialog?.statFile === 'function') {
     const stat = await statExistingFile(absPath);
-    return stat ? { ...artifact, content: '', filePath: absPath, contentVersion: stat.mtimeMs } : null;
+    if (!stat) return null;
+    if (supportsLazyFileLoad && typeof stat.size === 'number' && stat.size > EAGER_TEXT_ARTIFACT_MAX_BYTES) {
+      return { ...artifact, content: '', filePath: absPath, contentVersion: stat.mtimeMs };
+    }
+    if (typeof window.electron?.dialog?.readTextFile === 'function') {
+      try {
+        const result = await window.electron.dialog.readTextFile(absPath);
+        if (result?.success && typeof result.content === 'string') {
+          return {
+            ...artifact,
+            content: result.truncated ? '' : result.content,
+            filePath: absPath,
+            ...(stat.mtimeMs !== undefined ? { contentVersion: stat.mtimeMs } : {}),
+          };
+        }
+      } catch {
+        // Fall through to legacy readFileAsDataUrl fallback below.
+      }
+    }
   }
 
   try {
     const result = await window.electron.dialog.readFileAsDataUrl(absPath);
     if (result?.success && result.dataUrl) {
-      const isTextType = artifact.type !== ArtifactTypeValue.Document;
       let content = result.dataUrl;
-      if (isTextType) {
-        try {
-          const base64 = result.dataUrl.split(',')[1] || '';
-          const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
-          content = new TextDecoder('utf-8').decode(bytes);
-        } catch {
-          content = result.dataUrl;
-        }
+      try {
+        const base64 = result.dataUrl.split(',')[1] || '';
+        const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+        content = new TextDecoder('utf-8').decode(bytes);
+      } catch {
+        content = result.dataUrl;
       }
       return { ...artifact, content, filePath: absPath };
     }
@@ -298,4 +353,43 @@ export async function loadDetectedFileArtifact(
     // File unreadable or missing.
   }
   return null;
+}
+
+export interface LoadDetectedFileArtifactsBatchOptions {
+  concurrency?: number;
+  signal?: AbortSignal;
+  onItemSettled?: (artifact: Artifact, loaded: Artifact | null) => void;
+}
+
+/**
+ * Resolve a batch of detected file artifacts with bounded concurrency and
+ * cancellation support so switching rapidly across historical sessions never
+ * floods main-process file I/O or commits stale session results.
+ */
+export async function loadDetectedFileArtifactsBatch(
+  artifacts: readonly Artifact[],
+  cwd?: string,
+  options?: LoadDetectedFileArtifactsBatchOptions,
+): Promise<Artifact[]> {
+  if (artifacts.length === 0 || options?.signal?.aborted) return [];
+  const concurrency = Math.max(1, Math.min(options?.concurrency ?? DEFAULT_ARTIFACT_LOAD_CONCURRENCY, artifacts.length));
+  const results: Array<Artifact | null> = new Array(artifacts.length).fill(null);
+  let nextIndex = 0;
+
+  const worker = async () => {
+    while (!options?.signal?.aborted) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= artifacts.length) return;
+      const item = artifacts[index];
+      const loaded = await loadDetectedFileArtifact(item, cwd);
+      if (options?.signal?.aborted) return;
+      results[index] = loaded;
+      options?.onItemSettled?.(item, loaded);
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  if (options?.signal?.aborted) return [];
+  return results.filter((artifact): artifact is Artifact => artifact !== null);
 }

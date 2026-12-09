@@ -84,6 +84,62 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
   {
+    patch: '17-continue-truncated-step.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js',
+    expect: 'return continueTruncatedStep(this, decision, message, signal);',
+    occurrences: 1,
+  },
+  {
+    patch: '17-file-reference-dispose-guard.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-file-reference-local/lib/index.js',
+    expect: 'const task = Promise.resolve(fiber.dispose()).catch((error) => {',
+    occurrences: 1,
+  },
+  {
+    patch: '16-worktree-snapshot-filters.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-workspace-changes/lib/index.js',
+    expect: 'const added = await addWorkspaceFiles(git, workspace, env, pathspec, signal);',
+    occurrences: 1,
+  },
+  ...[
+    ['dsh-tool-fs', 'lobsteraiReadImage: true'],
+    ['dsh-llm', 'projectedMessages = projectRepeatedImageReads(projectedMessages)'],
+    ['dsh-token-meter', 'lobsteraiReadImage: _readImage, ...reference'],
+    ['dsh-compaction-image-offload', 'const targets = collectImageOffloadTargets(session, sourceEventSeqs, count)'],
+  ].map(([pkg, expect]) => ({
+    patch: '14-reuse-read-images.cjs',
+    file: `node_modules/@deepseek-ai/${pkg}/lib/index.js`,
+    expect,
+    occurrences: 1,
+  })),
+  ...[
+    ['dsh-workspace-changes', 'await waitForWorkspaceSnapshot(recorder.settled(), exec.signal)'],
+    ['dsh-workspace-changes', 'await waitForWorkspaceSnapshot(recorders.get(agent.session)?.stopping(turn), signal)'],
+    ['dsh-workspace-changes', 'state.onlyWorkspaceReads === true'],
+    ['dsh-tool-fs', 'defineWorkspaceReadTool({\n\t\tname: "read",'],
+    ['dsh-tool-fs', 'defineWorkspaceReadTool({\n\t\tname: "read_image",'],
+    ['dsh-tool-fs-search', 'defineWorkspaceReadTool({\n\t\tname: "glob",'],
+    ['dsh-tool-fs-search', 'defineWorkspaceReadTool({\n\t\tname: "grep",'],
+    ['dsh-tool-skill', 'defineWorkspaceReadTool({\n\t\tname: "skill",'],
+  ].map(([pkg, expect]) => ({
+    patch: '14-cancellable-workspace-waits.cjs',
+    file: `node_modules/@deepseek-ai/${pkg}/lib/index.js`,
+    expect,
+    occurrences: 1,
+  })),
+  {
+    patch: '13-edit-recovery.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-fs-local/lib/index.js',
+    expect: 'editMismatchHint(content, oldNorm)',
+    occurrences: 1,
+  },
+  {
+    patch: '13-edit-recovery.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-fs/lib/index.js',
+    expect: 'No content changed in',
+    occurrences: 1,
+  },
+  {
     patch: '12-win32-job-no-console.cjs',
     file: 'node_modules/@deepseek-ai/dsh-win32-process/lib/index.js',
     expect: '1028 | 0x08000000, environment',

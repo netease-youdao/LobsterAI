@@ -2,10 +2,12 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { activateLegacyTestTarget } from '../../../tests/helpers/remoteLegacyRegistration';
+import { REMOTE_PROTOCOL_VERSION, RemoteConnectionReason } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteApiError, RemoteBridge } from './remoteBridge';
+import { type RemoteSocket, type RemoteSocketCloseDiagnostic, RemoteSocketCloseReason, RemoteSocketStage } from './remoteNetworkProtocol';
 import { RemoteStore } from './remoteStore';
-import { REMOTE_SYNC_REQUEST_ID_HEADER, remoteSyncRequestId } from './remoteSyncLog';
+import { REMOTE_SYNC_REQUEST_ID_HEADER, RemoteConnectionDiagnostic, remoteSyncRequestId } from './remoteSyncLog';
 import { configureRemoteTelemetry, shutdownRemoteTelemetry } from './remoteTelemetry';
 import { currentRemoteTelemetryRequest } from './remoteTelemetryTransport';
 
@@ -285,5 +287,135 @@ describe('remote request upload contract', () => {
     expect(events.some(event => event.get('event_name') === 'remote.request.completed' && event.get('result') === 'response_rejected'
       && event.get('http_status') === '200' && event.get('request_id'))).toBe(true);
     expect(JSON.stringify(upload.mock.calls)).not.toContain(privateText);
+  });
+});
+
+class FakeDiagnosticSocket implements RemoteSocket {
+  readyState = 0;
+  closeDiagnostic?: RemoteSocketCloseDiagnostic;
+  private readonly listeners = new Map<string, Array<(event: any) => void>>();
+  addEventListener(type: string, listener: (event: any) => void): void {
+    const items = this.listeners.get(type) || []; items.push(listener); this.listeners.set(type, items);
+  }
+  send(): void {}
+  close(): void { this.readyState = 3; }
+  emit(type: string, event: any = {}): void {
+    if (type === 'open') this.readyState = 1;
+    if (type === 'close') this.readyState = 3;
+    for (const listener of this.listeners.get(type) || []) listener(event);
+  }
+}
+
+describe('remote websocket connection diagnostic logging', () => {
+  it('logs handshake success, server reconnect requests, graceful restarts, upgrade rejections, live resets and timeouts without leaking ticket URLs', async () => {
+    vi.useFakeTimers();
+    try {
+      const sockets: FakeDiagnosticSocket[] = [];
+      const db = new Database(':memory:'); databases.push(db);
+      db.exec(`CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,title TEXT,created_at INTEGER,updated_at INTEGER,status TEXT);
+        CREATE TABLE cowork_messages(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,content TEXT,metadata TEXT,created_at INTEGER,sequence INTEGER);`);
+      const store = new RemoteStore(db);
+      const request = vi.fn(async (_owner, pathname): Promise<Response> => {
+        if (pathname.endsWith('/connection-tickets')) {
+          return new Response(JSON.stringify({ code: 0, data: { wsUrl: `wss://example.com/api/remote/v1/ws?ticket=${encodeURIComponent(privateText)}` } }));
+        }
+        return new Response(JSON.stringify({ code: 0, data: {} }));
+      });
+      const bridge: any = new RemoteBridge({
+        store, identity: { installationId: 'instance', deviceKey: privateText, databaseId: 'db' },
+        runSessionTransaction: <T>(operation: () => T) => store.transaction(operation),
+        getOwner: () => owner, getEnvironment: () => RemoteEnvironment.Test, getApiBaseUrl: () => 'https://example.com', request,
+        createSocket: () => { const s = new FakeDiagnosticSocket(); sockets.push(s); return s; },
+        metadata: { name: 'Desktop', hostName: 'host', platform: 'macos', appVersion: '1', instanceLabel: 'default' },
+        prepare: vi.fn(), execute: vi.fn(), onAccountChange: vi.fn(),
+      });
+      bridge.owner = owner; bridge.registration = { deviceId: 'desktop-ws-log', ...owner, metadataVersion: '1' };
+      bridge.targetId = 'target-ws-log'; bridge.sameAccountAccess = true;
+      store.put(`settings:target-ws-log:${owner.userId}:${owner.scopeKey}`, { enabled: true, name: 'Desktop', settingsVersion: '1', workspaces: [] });
+      bridges.push(bridge); store.setWake(() => {}); store.setEnabledOwner(owner);
+      const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+      const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      vi.spyOn(console, 'debug').mockImplementation(() => {});
+
+      // 1. Upgrade rejection before open
+      await bridge.connect();
+      const s1 = sockets.at(-1)!;
+      const upgradeRequestId = '22222222-3333-4444-8555-666666666666';
+      s1.closeDiagnostic = { opened: false, wasClean: false, reason: RemoteSocketCloseReason.UpgradeRejected, httpStatus: 502, requestId: upgradeRequestId };
+      s1.emit('close', { code: 1006, wasClean: false });
+      expect(warning.mock.calls.at(-1)).toEqual(['[RemoteDiagnostic]', expect.objectContaining({
+        event: RemoteConnectionDiagnostic.Event, lane: 'transport', deviceId: 'desktop-ws-log', targetId: 'target-ws-log',
+        stage: RemoteSocketStage.Connect, result: 'failed', reason: RemoteSocketCloseReason.UpgradeRejected,
+        closeCode: 1006, opened: false, wasClean: false, httpStatus: 502, requestId: upgradeRequestId,
+        connectionReason: RemoteConnectionReason.ServerUnavailable,
+      })]);
+
+      // 2. Handshake timeout after open (before hello)
+      await bridge.connect();
+      const s2 = sockets.at(-1)!;
+      s2.emit('open');
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(warning.mock.calls.at(-1)).toEqual(['[RemoteDiagnostic]', expect.objectContaining({
+        event: RemoteConnectionDiagnostic.Event, stage: RemoteSocketStage.Handshake, result: 'failed',
+        reason: RemoteSocketCloseReason.HandshakeTimeout, closeCode: 1006,
+        connectionReason: RemoteConnectionReason.ServerUnavailable,
+      })]);
+
+      // 3. Connected (hello) -> live TCP reset -> graceful restart -> reconnect.required -> heartbeat timeout
+      await bridge.connect();
+      const s3 = sockets.at(-1)!;
+      s3.emit('open');
+      s3.emit('message', { data: JSON.stringify({ type: 'hello', protocolVersion: REMOTE_PROTOCOL_VERSION, connectionGeneration: '42', heartbeatIntervalSeconds: 20, heartbeatTimeoutSeconds: 20 }) });
+      expect(info.mock.calls.at(-1)).toEqual(['[RemoteDiagnostic]', expect.objectContaining({
+        event: RemoteConnectionDiagnostic.Event, stage: RemoteSocketStage.Online, status: 'active', result: 'success',
+        connectionGeneration: '42',
+      })]);
+
+      s3.closeDiagnostic = { opened: true, wasClean: false, reason: RemoteSocketCloseReason.TransportError, systemCode: 'ECONNRESET' };
+      s3.emit('close', { code: 1006, wasClean: false });
+      expect(warning.mock.calls.at(-1)).toEqual(['[RemoteDiagnostic]', expect.objectContaining({
+        event: RemoteConnectionDiagnostic.Event, stage: RemoteSocketStage.Online, result: 'failed',
+        connectionGeneration: '42', reason: RemoteSocketCloseReason.TransportError, closeCode: 1006,
+        opened: true, wasClean: false, transportSystemCode: 'ECONNRESET',
+        connectionReason: RemoteConnectionReason.ServerUnavailable,
+      })]);
+
+      await bridge.connect();
+      const s4 = sockets.at(-1)!;
+      s4.emit('open');
+      s4.emit('message', { data: JSON.stringify({ type: 'hello', protocolVersion: REMOTE_PROTOCOL_VERSION, connectionGeneration: '43', heartbeatIntervalSeconds: 20, heartbeatTimeoutSeconds: 20 }) });
+      s4.closeDiagnostic = { opened: true, wasClean: true, reason: RemoteSocketCloseReason.Closed };
+      s4.emit('close', { code: 1001, wasClean: true });
+      expect(info.mock.calls.at(-1)).toEqual(['[RemoteDiagnostic]', expect.objectContaining({
+        event: RemoteConnectionDiagnostic.Event, stage: RemoteSocketStage.Online, result: 'deferred',
+        connectionGeneration: '43', reason: RemoteSocketCloseReason.Closed, closeCode: 1001,
+        opened: true, wasClean: true, connectionReason: RemoteConnectionReason.Reconnecting,
+      })]);
+
+      await bridge.connect();
+      const s5 = sockets.at(-1)!;
+      s5.emit('open');
+      s5.emit('message', { data: JSON.stringify({ type: 'hello', protocolVersion: REMOTE_PROTOCOL_VERSION, connectionGeneration: '44', heartbeatIntervalSeconds: 20, heartbeatTimeoutSeconds: 20 }) });
+      s5.emit('message', { data: JSON.stringify({ type: 'reconnect.required' }) });
+      expect(info.mock.calls.at(-1)).toEqual(['[RemoteDiagnostic]', expect.objectContaining({
+        event: RemoteConnectionDiagnostic.Event, stage: RemoteSocketStage.Online, result: 'deferred',
+        connectionGeneration: '44', reason: RemoteSocketCloseReason.ReconnectRequired,
+      })]);
+
+      await bridge.connect();
+      const s6 = sockets.at(-1)!;
+      s6.emit('open');
+      s6.emit('message', { data: JSON.stringify({ type: 'hello', protocolVersion: REMOTE_PROTOCOL_VERSION, connectionGeneration: '45', heartbeatIntervalSeconds: 20, heartbeatTimeoutSeconds: 20 }) });
+      await vi.advanceTimersByTimeAsync(20000);
+      expect(warning.mock.calls.at(-1)).toEqual(['[RemoteDiagnostic]', expect.objectContaining({
+        event: RemoteConnectionDiagnostic.Event, stage: RemoteSocketStage.Online, result: 'failed',
+        connectionGeneration: '45', reason: RemoteSocketCloseReason.HeartbeatTimeout, closeCode: 4408,
+      })]);
+
+      expect(JSON.stringify([...info.mock.calls, ...warning.mock.calls])).not.toContain(privateText);
+      expect(JSON.stringify([...info.mock.calls, ...warning.mock.calls])).not.toContain(encodeURIComponent(privateText));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -56,6 +56,7 @@ import {
   getDisplayedCollaboratorIds,
   hasCollaborationChanged,
   isRestrictedCollaborationMode,
+  pruneUnavailableCollaboratorIds,
   resolveCollaborationPayloadOnSave,
   selectCollaborationScope,
   toggleCollaboratorAgent,
@@ -153,6 +154,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
   const [subagentAllowAgentIds, setSubagentAllowAgentIds] = useState<string[]>([]);
   const [nameTouched, setNameTouched] = useState(false);
   const [saving, setSaving] = useState(false);
+  const committedFieldsRef = useRef(new Set<string>());
   const [polishing, setPolishing] = useState(false);
   const [polishStreaming, setPolishStreaming] = useState(false);
   const [activePolishDirective, setActivePolishDirective] = useState<AgentRulePolishDirective | null>(null);
@@ -283,7 +285,9 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
     if (boundKeys.size !== initialBoundKeys.size || [...boundKeys].some(k => !initialBoundKeys.has(k))) {
       changedFields.push('imBindings');
     }
-    return changedFields;
+    // A previous attempt may have committed the database or some workspace files.
+    // Retry those fields even if the user has since restored the original value.
+    return [...new Set([...changedFields, ...committedFieldsRef.current])];
   }, [
     agent?.modelSelectionMode,
     boundKeys,
@@ -373,6 +377,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
   useEffect(() => {
     if (!agentId) return;
     let cancelled = false;
+    committedFieldsRef.current = new Set();
     polishSeqRef.current += 1;
     if (activePolishRequestIdRef.current) {
       void agentService.cancelGenerateDraft(activePolishRequestIdRef.current);
@@ -759,6 +764,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
   const handleSave = async () => {
     if (!name.trim() || saving) return;
     const changedFields = getChangedFields();
+    const committedFields = committedFieldsRef.current;
     reportAgentSettingsAction('save_submit', {
       changedFields,
       includeConfigDetails: true,
@@ -770,17 +776,25 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
       const finalIdentity = resolvedPersona.identity;
       const finalSystemPrompt = resolvedPersona.systemPrompt;
 
-      const resolvedCollaboration = resolveCollaborationPayloadOnSave({
+      const existingAgentIds = new Set(agents.map(candidate => candidate.id));
+      const rawCollaboration = resolveCollaborationPayloadOnSave({
         mode: subagentCollaborationMode,
         allowAgentIds: subagentAllowAgentIds,
         initialAllowAgentIds: initialValuesRef.current.subagentAllowAgentIds,
       });
+      const resolvedCollaboration = {
+        ...rawCollaboration,
+        subagentAllowAgentIds: pruneUnavailableCollaboratorIds(
+          rawCollaboration.subagentAllowAgentIds,
+          existingAgentIds,
+        ),
+      };
 
-      const result = await agentService.updateAgent(agentId, {
-        name: name.trim(),
-        description: description.trim(),
-        systemPrompt: finalSystemPrompt.trim(),
-        identity: finalIdentity.trim(),
+      const updateResult = await agentService.updateAgentWithResult(agentId, {
+        ...(changedFields.includes('name') ? { name: name.trim() } : {}),
+        ...(changedFields.includes('description') ? { description: description.trim() } : {}),
+        ...(changedFields.includes('systemPrompt') ? { systemPrompt: finalSystemPrompt.trim() } : {}),
+        ...(changedFields.includes('identity') ? { identity: finalIdentity.trim() } : {}),
         ...(!isMainAgent && agent?.source === AgentSource.Preset
           && (changedFields.includes('modelSelectionMode') || modelOverride !== undefined)
           ? { modelSelectionMode }
@@ -789,27 +803,30 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
         ...(modelOverride !== undefined && modelRef !== storedModelRef
           ? { thinkingLevel: resolveThinkingLevelForModel(model) }
           : {}),
-        workingDirectory: workingDirectory.trim(),
+        ...(changedFields.includes('workingDirectory') ? { workingDirectory: workingDirectory.trim() } : {}),
         ...(icon.trim() !== initialValuesRef.current.icon ? { icon: icon.trim() } : {}),
-        ...(!isMainAgent ? { skillIds: effectiveSkillIds } : {}),
-        subagentCollaborationMode: resolvedCollaboration.subagentCollaborationMode,
-        subagentAllowAgentIds: resolvedCollaboration.subagentAllowAgentIds,
+        ...(changedFields.includes('skillIds') ? { skillIds: effectiveSkillIds } : {}),
+        ...(changedFields.includes('subagentCollaborationMode') || changedFields.includes('subagentAllowAgentIds')
+          ? resolvedCollaboration : {}),
       });
-      if (!result) {
+      if (!updateResult.success) {
         reportAgentSettingsAction('save_failed', {
           changedFields,
           includeConfigDetails: true,
           isDirty: changedFields.length > 0,
           result: 'failed',
         });
-        window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('agentSaveFailed') }));
+        window.dispatchEvent(new CustomEvent('app:showToast', {
+          detail: updateResult.error || i18nService.t('agentSaveFailed'),
+        }));
         return;
       }
 
+      changedFields.forEach(field => committedFields.add(field));
       const bootstrapSaved = await Promise.all([
-        coworkService.writeBootstrapFile('IDENTITY.md', finalIdentity, { agentId }),
-        coworkService.writeBootstrapFile('SOUL.md', finalSystemPrompt, { agentId }),
-        coworkService.writeBootstrapFile('USER.md', userInfo, { agentId }),
+        !changedFields.includes('identity') || coworkService.writeBootstrapFile('IDENTITY.md', finalIdentity, { agentId }),
+        !changedFields.includes('systemPrompt') || coworkService.writeBootstrapFile('SOUL.md', finalSystemPrompt, { agentId }),
+        !changedFields.includes('userInfo') || coworkService.writeBootstrapFile('USER.md', userInfo, { agentId }),
       ]);
       if (bootstrapSaved.some(saved => !saved)) {
         reportAgentSettingsAction('save_failed', {

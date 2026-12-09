@@ -12,6 +12,7 @@ export const NS = {
   rel: 'http://schemas.openxmlformats.org/package/2006/relationships',
   ct: 'http://schemas.openxmlformats.org/package/2006/content-types',
   dsp: 'http://schemas.microsoft.com/office/drawing/2008/diagram',
+  s: 'http://schemas.openxmlformats.org/spreadsheetml/2006/main',
   c: 'http://schemas.openxmlformats.org/drawingml/2006/chart',
 } as const;
 type Prefix = keyof typeof NS;

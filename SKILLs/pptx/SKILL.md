@@ -15,8 +15,10 @@ version: 2.0.0
 1. **编辑已有 `.pptx`（改文字、样式、坐标、增删/排序页面、改备注、选区"改这里"）**
    - **优先使用 LobsterAI 实时编辑工具 `ppt_read` + `ppt_edit`**（若工具未挂载，调用 `lobster_enable_tools({ capabilities: ["ppt"] })` 或已随本技能自动解锁）。
    - 修改会在右侧编辑器实时生效、保留原有主题/动画/未改动元素并自动保存：
-     1. 先调 `ppt_read({ path, slides? })` 获取 `revision`、版式列表、各页 shape `id` 及用户当前 `selection`。
-     2. 再调 `ppt_edit({ path, expectedRevision, edits })`，支持 `replace_text`、`set_text`、`set_table_cell`、`format_text`、`format_paragraph`、`set_bounds`、`add_text_box`、`delete_shape`、`add_slide`、`duplicate_slide`、`move_slide`、`delete_slide`、`set_notes`。
+     1. 先调 `ppt_read({ path, slides? })` 获取 `revision`、各页内容形状 `shapeId`、图表系列和数据点（含类别、数值）及用户当前 `selection`。
+     - 修订数据、摘要或说明时，默认读取全稿内容并保护版式；若也要求左图右结论，通过图表的 `textShapeIdsToRight` 核对右侧文字。已满足布局时在 `ppt_edit` 同样传 `preserveLayout: true`，原位更新指标卡。需修改格式、移动形状或增删页面时，读写显式传 `preserveLayout: false`；可按页读取完整坐标。对核实无关的同值引用，可在第一次批改时一并给出精确的 `keepReferences`。
+     2. 再调 `ppt_edit({ path, expectedRevision, edits })`，支持 `replace_text`、`set_text`、`set_chart_value`（按系列及数据点编号修改数值，同步内嵌工作簿；散点图和气泡图用 `coordinate` 指定 `x`、`y` 或气泡大小 `size`）、`set_table_cell`、`format_text`、`format_paragraph`、`set_bounds`、`add_text_box`、`delete_shape`、`add_slide`、`duplicate_slide`、`move_slide`、`delete_slide`、`set_notes`。
+     - 若返回同值核对清单，逐项判断其余引用。确认都应保留时，单独发送 `ppt_edit({ path, expectedRevision, reviewId, keepReferences })`；有漏项时补全原批次。
      3. 若报 `revision` 冲突则重新 `ppt_read` 后重试；编辑成功后的返回结果即已包含最新状态，无需重复 `ppt_read`。
    - 仅当涉及图片替换、复杂图表或只读文件等实时工具不支持的操作时，再按需局部查阅同目录 `ooxml.md` 并使用 `ooxml/scripts/unpack.py` / `pack.py`。
 
@@ -68,11 +70,13 @@ version: 2.0.0
    - 用 `read_image` 检查网格图（重点看有无文字截断、重叠、大片空白或对比度不足）。
    - **克制返工**：如有问题，一次性集中修改相关 HTML 并重新运行校验，**视觉微调最多 1–2 轮**，不要逐页反复微调几十步。
 2. **构建并结构校验 `.pptx`**：
+   - 多页构建脚本在循环前调用一次 `const browser = await html2pptx.launchHeadlessBrowser()`，逐页传入 `html2pptx(htmlFile, pptx, { browser })`，并在整轮构建的 `finally` 中执行 `await browser.close()`。
    - 运行构建脚本输出最终 `.pptx`（确保 `html2pptx()` 零报错）。
-   - 用 `ppt_read` 或 Python 标准库 `zipfile` 快速复核总页数（`ppt/slides/slide*.xml`）与关键标题/图表是否存在即可。
+   - 重新打开最终文件，按材料核对页数、关键数字、原生图表的数据点和对应的内嵌 Excel；有表格时核对单元格。
 3. **绝对红线（严禁弹窗）**：
    - **严禁使用 `osascript`、`open -a`、`computer-use` 或任何命令启动 Keynote、PowerPoint、WPS 或图形界面 LibreOffice 来预览或导出 PDF**。
-   - 仅当用户明确要求导出 PDF 且本机存在可用的 `soffice --headless` 时，才可调用 `soffice --headless --convert-to pdf`；否则直接跳过 PDF 导出，只交付 `.pptx`。
+   - 验收已有稿的换版效果时，可用 `python "<skill_dir>/scripts/thumbnail.py" "<文件.pptx>" "<临时目录>/page" --slide N` 只渲染改动页（页码从 1 开始），检查越界、遮挡和文字换行。
+   - 新建演示文稿时，若本机可用 `soffice` 和 `pdftoppm`，运行一次 `python "<skill_dir>/scripts/thumbnail.py" "<最终文件.pptx>" "<临时目录>/final"`，检查最终页图中的文字、图表和标签。用户要求跳过视觉检查时遵从；缺少渲染依赖时说明已完成的结构核对。临时 PDF 仅用于渲染，用户要求时才交付 PDF。
 4. **干净交付**：
    - 将最终 `.pptx` 放在用户工作目录的清晰路径下，清理多余临时文件（或留在临时目录，不向用户交付中间脚本与过程图）。
    - 回复中用 `[演示文稿名称.pptx](file:///绝对路径)` 给出可点击链接，并简述总页数与核心结构。

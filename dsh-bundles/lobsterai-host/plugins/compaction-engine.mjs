@@ -17,6 +17,8 @@
  *   single oversized turn input that still exceeds the context window
  */
 
+import { createHash } from 'node:crypto';
+
 import {
   isCompactCheckpointSource,
   toolPairingBalancedAfter,
@@ -29,23 +31,32 @@ import {
   LlmError,
   contentHasImage,
   errorChain,
+  isAgentLoopRequest,
+  markAgentLoopRequest,
 } from '@deepseek-ai/dsh-llm';
+import { appendPluginRecord } from '@deepseek-ai/dsh-session';
+
 import {
   COMPACTION_INSTRUCTION,
   COMPACTION_TRIGGER,
   buildChunkSummaryPrompt,
+  estimateNodeRetainTokens,
   evaluatePostCompactionPressure,
   evaluatePreStepPressure,
+  lastAssistantSurfaceTokens,
   nodesInSurfaceRange,
   planSummaryChunks,
   resolveCompactionBudgets,
   resolveCompactionTarget,
   resolveRejectedOffFallback,
+  resolveRetainUnitScale,
   resolveSummaryReasoningEffort,
   selectOpenTurnHistory,
   shouldCompactHistoryRange,
   shouldRetryAfterOverflowCompaction,
 } from './compaction-helpers.mjs';
+import { expandLegacyCheckpoints } from './legacy-context-messages.mjs';
+import { restoreLegacyContext } from './legacy-context-repair.mjs';
 import {
   estimateAssembledRequestTokens,
   evaluatePreflightContextBudget,
@@ -53,6 +64,28 @@ import {
 import { getHostState } from './shared-state.mjs';
 
 const MAX_CHUNK_SPLIT_DEPTH = 2;
+// Change the record version if the rolling-summary prompt or payload becomes incompatible.
+const CHUNK_CHECKPOINT = 'plugin:lobsterai/compaction-chunk-v2';
+
+function checkpointHash(parts) {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+function readChunkCheckpoints(session) {
+  const checkpoints = new Map();
+  for (let seq = session.seq - 1; seq >= session.inheritedEventCount; seq--) {
+    const event = session.eventAt(seq);
+    // A committed surface replacement already carries the authoritative summary.
+    if (event.type === 'compaction/summary') break;
+    if (event.type !== CHUNK_CHECKPOINT || !event.ignorable) continue;
+    const { key, summary } = event.data ?? {};
+    if (typeof key === 'string' && Array.isArray(summary) && summary.length
+      && summary.every(block => block?.type === 'text' && typeof block.text === 'string')
+      && !checkpoints.has(key)) checkpoints.set(key, summary);
+  }
+  return checkpoints;
+}
+
 const SUMMARY_OUTPUT_LIMIT = 'MAX_TOKENS';
 
 function getRoutedTarget(session) {
@@ -198,11 +231,12 @@ function selectOverflowBalancedRange(session) {
 }
 
 /**
- * Select a balanced surface span using DSH `tokenMeter` per-node pricing
- * (including route image/file pricing), mirroring `@deepseek-ai/dsh-compaction-basic`'s
- * `selectCompactableRange`.
+ * Select a balanced surface span while retaining a realistic verbatim recent
+ * tail. Uses `Math.max(meteredTokens, preflightEstimate) * unitScale` per node
+ * so CJK/JSON conversations and route-priced images both respect `retainTokens`
+ * without retaining 1.5-2.8x more real tokens than budgeted.
  */
-function selectCompactableRangeFromMeasurement(session, measurement, retainTokens) {
+function selectCompactableRangeFromMeasurement(session, measurement, retainTokens, options = {}) {
   const pricedNodes = measurement?.nodes;
   if (!Array.isArray(pricedNodes) || pricedNodes.length === 0) return null;
   const surfaceNodes = session.surface.nodes;
@@ -212,11 +246,21 @@ function selectCompactableRangeFromMeasurement(session, measurement, retainToken
   ) {
     throw new Error('compaction: token-meter surface does not match the current session surface');
   }
+  const model = typeof options.model === 'string' ? options.model : '';
+  const unitScale = typeof options.unitScale === 'number' && Number.isFinite(options.unitScale)
+    ? options.unitScale
+    : 1;
   const firstIdx = session.eventAt(surfaceNodes[0]).type === 'system/message' ? 1 : 0;
   let accumulated = 0;
   let keepFromIdx = pricedNodes.length;
   for (let index = pricedNodes.length - 1; index >= 0; index -= 1) {
-    accumulated += pricedNodes[index].tokens;
+    const message = session.deriveEventMessage(session.eventAt(surfaceNodes[index]));
+    accumulated += estimateNodeRetainTokens({
+      meteredTokens: pricedNodes[index].tokens,
+      message,
+      model,
+      unitScale,
+    });
     keepFromIdx = index;
     if (accumulated >= retainTokens) break;
   }
@@ -260,7 +304,7 @@ function selectFullHistoryBalancedRange(session) {
 }
 
 export class LobsterCompactionEngine extends BasicCompactionEngine {
-  static inject = ['llm', 'tokenMeter', 'sessions', 'agents'];
+  static inject = ['llm', 'tokenMeter', 'sessions', 'agents', 'attachments'];
   static Config = BasicCompactionEngine.Config;
 
   constructor(ctx, config = {}) {
@@ -271,6 +315,19 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
     /** @type {Map<string, string>} */
     this._activeTriggers = new Map();
     this._truncatedPreSteps = new WeakSet();
+    ctx.on('llm/stream', (options, next) => {
+      const messages = expandLegacyCheckpoints(options.messages);
+      if (messages === options.messages) return next();
+      const replay = Object.freeze({ ...options, messages: Object.freeze(messages) });
+      return ctx.llm.stream(isAgentLoopRequest(options) ? markAgentLoopRequest(replay) : replay);
+    }, { prepend: true });
+    ctx.on('agent/created', async ({ agent }) => {
+      try {
+        await restoreLegacyContext(ctx, agent.session);
+      } catch (error) {
+        ctx.logger.warn('Could not restore the OpenClaw context boundary for %s: %s', agent.session.id, error?.message);
+      }
+    });
     if (this._autoEnabled) {
       this._installAutomaticCompaction();
     }
@@ -544,14 +601,14 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
     const meter = this.ctx.tokenMeter;
     const incomingMessages = Array.isArray(extra.incomingMessages) ? extra.incomingMessages : [];
     const useExplicitHeader = !extra.isSyntheticHeader;
-    const hasLoggedHeader = agent.session.requestHeader() !== undefined;
+    const loggedHeader = agent.session.requestHeader();
 
     const measurePressure = () => {
       const measurement = useExplicitHeader
         ? meter.measure(agent.session, header)
         : meter.measure(agent.session);
       let fallbackUsageTokens = 0;
-      if (measurement.baseline?.kind !== 'usage' && useExplicitHeader && hasLoggedHeader) {
+      if (measurement.baseline?.kind !== 'usage' && useExplicitHeader && loggedHeader && header !== loggedHeader) {
         // When `header` differs from the logged header (e.g. model switch in
         // `agent/request`), `tokenMeter.measure(session, header)` drops the
         // previous model's usage anchor. Reading `meter.measure(session)`
@@ -561,7 +618,8 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
           fallbackUsageTokens = prevMeasurement.totalTokens;
         }
       }
-      const surfaceMessages = measurement.baseline?.kind === 'usage'
+      const reportedSurfaceTokens = lastAssistantSurfaceTokens(agent.session, header, measurement);
+      const surfaceMessages = measurement.baseline?.kind === 'usage' || reportedSurfaceTokens !== undefined
         ? []
         : deriveSurfaceMessages(agent.session);
       const pressure = evaluatePreStepPressure({
@@ -571,6 +629,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
         model: target.model,
         thresholdTokens: budgets.thresholdTokens,
         meteredMeasurement: measurement,
+        reportedSurfaceTokens,
         fallbackUsageTokens,
       });
       return { measurement, pressure };
@@ -624,6 +683,26 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
       ),
     );
     const initialUsageExcess = Math.max(0, pressure.surfaceTokens - initialHeuristicTotal);
+    const initialToolsPreflightEst = Array.isArray(header.tools) && header.tools.length > 0
+      ? estimateAssembledRequestTokens({ messages: [], tools: header.tools, model: target.model }, 'preflight')
+      : 0;
+    let initialRetainBaseSurfaceTotal = initialToolsPreflightEst;
+    for (let i = 0; i < prePricedNodes.length; i += 1) {
+      const node = prePricedNodes[i];
+      if (!node || typeof node.seq !== 'number') continue;
+      const msg = agent.session.deriveEventMessage(agent.session.eventAt(node.seq));
+      initialRetainBaseSurfaceTotal += estimateNodeRetainTokens({
+        meteredTokens: node.tokens,
+        message: msg,
+        model: target.model,
+      });
+    }
+    const retainUnitScale = measurement?.baseline?.kind === 'usage'
+      ? resolveRetainUnitScale({
+        surfaceTokens: pressure.surfaceTokens,
+        estimatedSurfaceTokens: initialRetainBaseSurfaceTotal,
+      })
+      : 1;
 
     const measureAfterCompaction = () => {
       const postMeasurement = useExplicitHeader
@@ -654,7 +733,10 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
         && pressure.incomingTokens >= Math.floor(budgets.thresholdTokens * 0.4);
       let range = compactAllHistory
         ? selectFullHistoryBalancedRange(agent.session)
-        : selectCompactableRangeFromMeasurement(agent.session, measurement, budgets.retainTokens);
+        : selectCompactableRangeFromMeasurement(agent.session, measurement, budgets.retainTokens, {
+          model: target.model,
+          unitScale: retainUnitScale,
+        });
       if (range === null && !compactAllHistory) {
         // If retaining the verbatim tail leaves nothing compactable (e.g. a
         // single completed prior turn already exceeded the threshold), compact
@@ -898,6 +980,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
 
   async _runChunkedSummary({
     target,
+    session,
     input,
     contextWindow,
     maxTokens,
@@ -919,12 +1002,21 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
       throw new Error('compaction chunk planner produced no chunks to summarize');
     }
 
+    const checkpoints = readChunkCheckpoints(session);
+    let prefix = checkpointHash([target.provider, target.model, contextWindow, maxTokens, plan.systemMessage]);
     let rollingSummaryText = '';
     let lastResult = null;
     let totalUsage;
 
     for (let idx = 0; idx < plan.chunks.length; idx += 1) {
       signal?.throwIfAborted();
+      // A tail append may change the total chunk count. Only identical prefixes
+      // with the same intermediate/final role can reuse a paid checkpoint.
+      const isFinal = idx === plan.chunks.length - 1;
+      if (!isFinal) prefix = checkpointHash([prefix, rollingSummaryText, plan.chunks[idx], false]);
+      // DSH validates the final result against the selected surface before it commits it.
+      // Caching it here could replay a rejected (e.g. oversized) summary on every retry.
+      const saved = isFinal ? undefined : checkpoints.get(prefix);
       const chunkMessages = [];
       if (plan.systemMessage) {
         chunkMessages.push(plan.systemMessage);
@@ -948,7 +1040,11 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
       });
 
       try {
-        const res = await runSummaryCall(chunkMessages);
+        const res = saved ? { summary: saved } : await runSummaryCall(chunkMessages);
+        if (!isFinal && !saved) {
+          appendPluginRecord(session, CHUNK_CHECKPOINT, { key: prefix, summary: res.summary });
+          await this.ctx.sessions.flush(session);
+        }
         lastResult = res;
         totalUsage = mergeUsage(totalUsage, res.usage);
         rollingSummaryText = res.summary.map((b) => b.text).join('\n').trim();
@@ -959,6 +1055,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
             + `"${target.provider}/${target.model}"; retrying with smaller chunk budget (depth ${depth + 1})`,
           );
           return this._runChunkedSummary({
+            session,
             target,
             input,
             contextWindow,
@@ -1089,6 +1186,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
             + `(${errorChain(error)}); falling back to Map-Reduce chunked summarization`,
           );
           return this._runChunkedSummary({
+            session: agent.session,
             target,
             input,
             contextWindow,
@@ -1108,6 +1206,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
       + `on "${target.provider}/${target.model}"`,
     );
     return this._runChunkedSummary({
+      session: agent.session,
       target,
       input,
       contextWindow,

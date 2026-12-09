@@ -3,7 +3,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { RemoteConnectionReason, RemoteConnectionStatus, type RemoteSettingsState, RemoteSyncHealthStatus, RemoteSyncStatus } from '../../../shared/remote/constants';
+import { REMOTE_DEVICE_RETIRED_CODE, RemoteConnectionReason, RemoteConnectionStatus, type RemoteSettingsState, RemoteSyncHealthStatus, RemoteSyncStatus } from '../../../shared/remote/constants';
 import * as endpoints from '../../services/endpoints';
 import { i18nService } from '../../services/i18n';
 import { getRemotePopoverPosition, RemoteControlPopover } from './RemoteControlPopover';
@@ -11,7 +11,11 @@ import { getRemotePopoverPosition, RemoteControlPopover } from './RemoteControlP
 const harness = vi.hoisted(() => ({
   snapshot: { state: null as RemoteSettingsState | null, busy: false, error: null as string | null },
   submit: vi.fn(async () => true),
-  requestEnableCloudSync: vi.fn(async () => true),
+  prepareEnableRemoteWithCloudSync: vi.fn(async (_options?: {
+    isStillValid?: () => boolean;
+    onBeforeOpenModal?: () => void;
+  }) => ({ outcome: 'needs_inline_confirm', summary: null })),
+  refreshSummary: vi.fn(async () => null),
   buttons: [] as React.ButtonHTMLAttributes<HTMLButtonElement>[],
   switches: [] as Array<{ checked: boolean; disabled?: boolean; onClick: () => void | Promise<void> }>,
 }));
@@ -22,8 +26,14 @@ vi.mock('../../services/remoteSettings', () => ({ remoteSettingsService: {
   refresh: vi.fn(async () => undefined),
 } }));
 vi.mock('../../services/ownershipBatch', () => ({
+  EnableRemoteCloudSyncOutcome: {
+    LegacyModalOpened: 'legacy_modal_opened',
+    NeedsInlineConfirm: 'needs_inline_confirm',
+    Aborted: 'aborted',
+  },
   ownershipBatchService: {
-    requestEnableCloudSync: harness.requestEnableCloudSync,
+    prepareEnableRemoteWithCloudSync: harness.prepareEnableRemoteWithCloudSync,
+    refreshSummary: harness.refreshSummary,
   },
 }));
 vi.mock('../settings/SettingsSwitch', () => ({ default: (props: {
@@ -61,7 +71,11 @@ beforeEach(() => {
   harness.snapshot = { state: connected, busy: false, error: null };
   harness.switches = []; harness.buttons = [];
   harness.submit.mockClear();
-  harness.requestEnableCloudSync.mockClear();
+  harness.prepareEnableRemoteWithCloudSync.mockReset().mockResolvedValue({
+    outcome: 'needs_inline_confirm',
+    summary: null,
+  });
+  harness.refreshSummary.mockClear();
   const logError = console.error;
   vi.spyOn(console, 'error').mockImplementation((message: unknown, ...args: unknown[]) => {
     if (typeof message === 'string' && message.includes('useLayoutEffect does nothing on the server')) return;
@@ -76,7 +90,7 @@ describe('mobile connection popover', () => {
     const { html } = render();
     const qr = renderToStaticMarkup(React.createElement(QRCodeSVG, {
       value: entry.url, size: 160, marginSize: 4, bgColor: '#FFFFFF', fgColor: '#000000',
-      title: `${i18nService.t('remoteQrOfficialSite')}: ${entry.url}`,
+      title: `${i18nService.t('remoteQrAppDownload')}: ${entry.url}`,
     }));
     expect(html).toContain(qr);
     expect(html).not.toContain('<a ');
@@ -85,7 +99,7 @@ describe('mobile connection popover', () => {
     expect(html).not.toContain(i18nService.t('remoteHowItWorks'));
     expect(html).not.toContain(i18nService.t('remoteAllowDescription'));
     expect(html).not.toContain(i18nService.t('remoteKeepAwakeDescription'));
-    expect(html).not.toContain(i18nService.t('remoteQrAppDownloadHint'));
+    expect(html).toContain(i18nService.t('remoteQrAppDownloadHint'));
   });
 
   test('one entry configuration switches both formal download copy and QR target', () => {
@@ -125,7 +139,7 @@ describe('mobile connection popover', () => {
     expect(harness.submit.mock.calls).toEqual([[{ remoteControlEnabled: true }], [{ keepAwakeEnabled: true }]]);
   });
 
-  test('turning on mobile remote access when cloud sync is off requires confirmation instead of submitting directly', () => {
+  test('turning on mobile remote access when cloud sync is off keeps popover open for inline confirmation and closes only if legacy modal opens', () => {
     harness.snapshot.state = {
       ...connected,
       enabled: false,
@@ -133,10 +147,44 @@ describe('mobile connection popover', () => {
       remoteControlEnabled: false,
       keepAwakeEnabled: false,
     };
-    render();
+    const { html, onClose } = render();
+    expect(html).not.toContain(i18nService.t('remoteRequiresCloudSyncTitle'));
     expect(harness.switches.map(control => control.checked)).toEqual([false, false]);
     void harness.switches[0].onClick();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(harness.prepareEnableRemoteWithCloudSync).toHaveBeenCalledOnce();
+    const callOptions = harness.prepareEnableRemoteWithCloudSync.mock.calls[0]?.[0];
+    expect(callOptions?.isStillValid?.()).toBe(true);
+    callOptions?.onBeforeOpenModal?.();
+    expect(onClose).toHaveBeenCalledOnce();
     expect(harness.submit).not.toHaveBeenCalled();
+  });
+
+  test('turning off phone connection does not show a toast even when cloud sync remains enabled', async () => {
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal('window', { dispatchEvent });
+    harness.snapshot.state = {
+      ...connected,
+      enabled: true,
+      cloudSyncEnabled: true,
+      remoteControlEnabled: true,
+    };
+    harness.submit.mockImplementationOnce(async () => {
+      harness.snapshot.state = {
+        ...connected,
+        enabled: true,
+        cloudSyncEnabled: true,
+        remoteControlEnabled: false,
+      };
+      return true;
+    });
+    render();
+    void harness.switches[0].onClick();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(harness.submit).toHaveBeenCalledWith({ remoteControlEnabled: false });
+    expect(dispatchEvent).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
   });
 
   test('a stale account callback cannot submit using the new account epoch', () => {
@@ -181,6 +229,15 @@ describe('mobile connection popover', () => {
     harness.snapshot.state = { ...connected, connected: false, errorCode: 47022 };
     const { html } = render();
     expect(html).toContain(i18nService.t('remoteQuotaAttention'));
+    expect(html).toContain(i18nService.t('remoteDeviceManagement'));
+    expect(html).not.toContain('Private alias');
+  });
+
+  test('retired device surfaces status and an immediate management link', () => {
+    harness.snapshot.state = { ...connected, connected: false, errorCode: REMOTE_DEVICE_RETIRED_CODE };
+    const { html } = render();
+    expect(html).toContain(i18nService.t('remoteDeviceRetired'));
+    expect(html).toContain(i18nService.t('remoteRetiredAttention'));
     expect(html).toContain(i18nService.t('remoteDeviceManagement'));
     expect(html).not.toContain('Private alias');
   });

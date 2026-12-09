@@ -358,6 +358,27 @@ export class RemoteAvailabilityStore {
     if (request) completeAvailabilityRecovery(this.db, request.scope, request.localId, request.lane, key, resolved);
     this.db.prepare('DELETE FROM availability_requests WHERE key=?').run(key);
   }
+  /** Retires unresolved sidecar work for a session whose deletion is already proven by the server. */
+  retireDeletedSession(scope: string, localId: string): boolean {
+    const rows = this.db.prepare('SELECT key,lane FROM availability_requests WHERE scope=? AND local_id=? AND resolution_receipt IS NULL')
+      .all(scope, localId) as Array<{ key: string; lane: string }>;
+    const hasExtras = !!this.db.prepare('SELECT 1 FROM availability_faults WHERE scope=? AND local_id=? LIMIT 1').get(scope, localId)
+      || !!this.db.prepare('SELECT 1 FROM availability_encoding_probes WHERE scope=? AND local_id=? LIMIT 1').get(scope, localId)
+      || !!this.db.prepare('SELECT 1 FROM availability_tool_refresh WHERE scope=? AND local_id=? LIMIT 1').get(scope, localId);
+    if (!rows.length && !hasExtras) return false;
+    this.db.transaction(() => {
+      for (const row of rows) {
+        if (row.lane === AvailabilityRecoveryLane.Control || row.lane === AvailabilityRecoveryLane.Live) {
+          completeAvailabilityRecovery(this.db, scope, localId, row.lane, row.key, true);
+        }
+        this.db.prepare('DELETE FROM availability_requests WHERE key=?').run(row.key);
+      }
+      this.db.prepare('DELETE FROM availability_faults WHERE scope=? AND local_id=?').run(scope, localId);
+      this.db.prepare('DELETE FROM availability_encoding_probes WHERE scope=? AND local_id=?').run(scope, localId);
+      this.db.prepare('DELETE FROM availability_tool_refresh WHERE scope=? AND local_id=?').run(scope, localId);
+    })();
+    return true;
+  }
   object(scope: string, localId: string, objectId: string): { sourceRevision: string; result: Record<string, any> } | null {
     const row = this.db.prepare('SELECT source_revision,result FROM availability_objects WHERE scope=? AND local_id=? AND object_id=?').get(scope, localId, objectId) as { source_revision: string; result: string } | undefined;
     return row ? { sourceRevision: row.source_revision, result: JSON.parse(row.result) } : null;
@@ -379,8 +400,16 @@ export class RemoteAvailabilityStore {
   }
   skipObject(scope: string, localId: string, objectKey: string, sourceRevision: string): void {
     assertRemoteSidecarHeadroom(this.db.name, Buffer.byteLength(objectKey) + 256, RECEIPT_RESERVE_BYTES);
-    this.db.prepare(`INSERT INTO availability_objects VALUES(?,?,?,?,?) ON CONFLICT(scope,local_id,object_id)
-      DO UPDATE SET source_revision=excluded.source_revision,result=excluded.result`).run(scope, localId, objectKey, sourceRevision, stableJson({ state: 'local_only' }));
+    this.db.transaction(() => {
+      this.db.prepare(`INSERT INTO availability_objects VALUES(?,?,?,?,?) ON CONFLICT(scope,local_id,object_id)
+        DO UPDATE SET source_revision=excluded.source_revision,result=excluded.result`)
+        .run(scope, localId, objectKey, sourceRevision, stableJson({ state: 'local_only', representation: 'local_only' }));
+      this.db.prepare('DELETE FROM availability_faults WHERE scope=? AND local_id=? AND object_key=?').run(scope, localId, objectKey);
+      this.db.prepare('DELETE FROM availability_encoding_probes WHERE scope=? AND local_id=? AND object_key=?').run(scope, localId, objectKey);
+      if (objectKey.startsWith('tool:')) {
+        this.db.prepare('DELETE FROM availability_tool_refresh WHERE scope=? AND local_id=? AND tool_id=?').run(scope, localId, objectKey.slice(5));
+      }
+    })();
   }
   completeObject(request: AvailabilityRequest, result: Record<string, any>): void {
     const telemetry = captureRemoteTelemetry({ localSessionId: request.localId, sessionId: request.body.sessionId,

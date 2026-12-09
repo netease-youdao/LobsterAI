@@ -1,9 +1,11 @@
 import type { OfficeEditorId, OfficeEditorSpec } from '../../../shared/office/core/officeEditor';
-import type { OfficeAgentRequest, OfficeAgentToolResult } from '../../../shared/office/core/officeFile';
+import { type OfficeAgentRequest, OfficeAgentSignal, type OfficeAgentToolResult } from '../../../shared/office/core/officeFile';
 import { type OfficeBridges, officeEditorForPath, SHEET_EDITOR, SLIDES_EDITOR, WORD_EDITOR } from '../../../shared/office/editors';
+import { SLIDES_AGENT_TIMEOUT_MS, SlidesAgentTool } from '../../../shared/office/slides/slidesAgent';
 import { WordPanelSessionAction } from '../../../shared/office/word/constants';
 import { normalizeShellFilePath } from '../shellAppsCache';
 
+const receivedSlideReads = new Set<string>();
 const pendingAutoFocusPaths = new Set<string>();
 
 /** Request one-shot caret focus the next time this Office document mounts (e.g. newly created blank doc). */
@@ -74,7 +76,13 @@ export function installOfficeAgentBridges(): () => void {
     if (format.spec === WORD_EDITOR && window.electron?.artifact?.wordPanel) return () => undefined;
     const bridge = officeBridge(format.spec.id);
     if (!bridge?.onAgentRequest) return () => undefined;
-    return bridge.onAgentRequest(request => {
+    const stop = bridge.onAgentRequest(request => {
+      if (request.tool === SlidesAgentTool.Read) {
+        bridge.respondAgent({ signal: OfficeAgentSignal.Received, requestId: request.requestId });
+        if (receivedSlideReads.has(request.requestId)) return;
+        receivedSlideReads.add(request.requestId);
+        setTimeout(() => receivedSlideReads.delete(request.requestId), SLIDES_AGENT_TIMEOUT_MS);
+      }
       void format.loadAgent()
         .then(handle => handle(request))
         .catch((error: unknown): OfficeAgentToolResult => {
@@ -84,6 +92,8 @@ export function installOfficeAgentBridges(): () => void {
         })
         .then(result => bridge.respondAgent({ requestId: request.requestId, result }));
     });
+    if (format.spec === SLIDES_EDITOR) bridge.respondAgent({ signal: OfficeAgentSignal.Ready });
+    return stop;
   });
   return () => { for (const stop of stops) stop(); };
 }

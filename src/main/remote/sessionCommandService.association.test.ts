@@ -9,12 +9,13 @@ import { AgentOwnerKind } from '../../shared/agent/constants';
 import { AgentOwnerStore } from '../agentOwnership';
 import type { CoworkStore } from '../coworkStore';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
+import { prepareCoworkSubmission } from '../libs/cowork/coworkSubmissionService';
 import type { InputPreparationService } from './inputPreparationService';
 import type { InboxEntry, RemoteCommand } from './remoteBridge';
 import type { RemoteModelCatalog } from './remoteModelCatalog';
 import { RemotePublicationKind } from './remotePublicationOrigins';
 import { RemoteStore } from './remoteStore';
-import { assertRemoteExecutionPermit, markRemoteExecutionDispatched, SessionCommandService } from './sessionCommandService';
+import { assertRemoteExecutionPermit, SessionCommandService } from './sessionCommandService';
 
 const owner = { userId: 'account', scopeKey: 'personal' };
 const cleanups: Array<() => void> = [];
@@ -45,19 +46,27 @@ function fixture() {
   remote.setTaskAdmission(id => id === 'local' && admitted);
   const store = { remote, agentOwnership: agents, getConfig: () => ({ systemPrompt: '' }),
     assertAgentAccess: (id: string, actor: typeof owner | null) => agents.assertAccess(id, actor),
+    listVisibleAgents: () => [],
     getAgent: (id: string) => db.prepare('SELECT * FROM agents WHERE id=?').get(id),
     getSession: (id: string) => db.prepare('SELECT id,agent_id AS agentId,cwd FROM cowork_sessions WHERE id=?').get(id),
   } as unknown as CoworkStore;
   const service = new SessionCommandService(store, new EventEmitter() as CoworkRuntime, () => owner);
   service.configureInput({ preparations: {} as InputPreparationService, models: {} as RemoteModelCatalog,
     getDeviceId: () => 'pc', getTargetId: () => 'target' });
-  const send = vi.fn(async () => { assertRemoteExecutionPermit(); markRemoteExecutionDispatched(); return { success: true }; });
+  const beforeDispatch = vi.fn();
+  const send = vi.fn(async () => {
+    const { options } = prepareCoworkSubmission(store, 'local', () => owner);
+    beforeDispatch();
+    options.remoteTurn!.beforeDispatch('native', options.requestId!);
+    options.remoteTurn!.onAccepted('native', options.requestId!);
+    return { success: true };
+  });
   service.configure(send, options => service.submit(options, false, send));
   const command: RemoteCommand = { commandId: 'cmd', type: 'send_message', sessionId: 'remote', runId: 'run',
     status: 'claimed', statusVersion: '1', requestHash: 'hash', expiresAt: new Date(Date.now() + 60000).toISOString(),
     request: { commandId: 'cmd', type: 'send_message', sessionId: 'remote', expectedControlVersion: remote.controlVersion('local'), payload: { text: 'continue' } } };
   const prepare = (): InboxEntry => ({ command, owner, ...remote.transaction(() => service.prepare(command, owner, null)), state: 'executing', result: null });
-  return { db, remote, agents, service, send, command, prepare, revokeAdmission: () => { admitted = false; } };
+  return { db, remote, agents, service, send, beforeDispatch, command, prepare, revokeAdmission: () => { admitted = false; } };
 }
 
 it('continues only the admitted owned task without claiming its anonymous Agent or sibling task', async () => {
@@ -70,6 +79,30 @@ it('continues only the admitted owned task without claiming its anonymous Agent 
   expect(f.remote.sync('unrelated')).toBeNull();
   expect(f.db.prepare("SELECT * FROM remote_publication_origins WHERE kind='agent'").get()).toEqual(origin);
 });
+
+it('continues an admitted task on its local-only owned Agent without publishing the Agent', async () => {
+  const f = fixture();
+  f.db.prepare(`UPDATE agent_ownership SET owner_kind='owned', owner_user_id=?, owner_scope_key=?,
+    cloud_sync_enabled=0 WHERE agent_id='anon'`).run(owner.userId, owner.scopeKey);
+  expect(f.agents.canPublish('anon', owner)).toBe(false);
+  await expect(f.service.execute(f.prepare(), () => true)).resolves.toEqual({ outcome: 'started' });
+  expect(f.remote.get('gatewayRun:local')).toBeDefined();
+  expect(f.agents.canPublish('anon', owner)).toBe(false);
+});
+
+it.each(['admission', 'version', 'enabled'] as const)(
+  'rechecks %s just before native dispatch on a continued task', async boundary => {
+    const f = fixture();
+    f.beforeDispatch.mockImplementation(() => {
+      if (boundary === 'admission') f.revokeAdmission();
+      if (boundary === 'version') f.agents.transaction(() => f.db.prepare("UPDATE agents SET name='Renamed' WHERE id='anon'").run());
+      if (boundary === 'enabled') f.agents.transaction(() => f.db.prepare("UPDATE agents SET enabled=0 WHERE id='anon'").run());
+    });
+    await expect(f.service.execute(f.prepare(), () => true)).rejects.toThrow();
+    expect(f.beforeDispatch).toHaveBeenCalledOnce();
+    expect(f.remote.get('gatewayRun:local')).toBeNull();
+  },
+);
 
 it.each(['admission', 'source', 'foreign-agent', 'quarantined-agent', 'deleted-agent', 'disabled-agent'] as const)(
   'rejects %s both during command preparation and before execution', async boundary => {

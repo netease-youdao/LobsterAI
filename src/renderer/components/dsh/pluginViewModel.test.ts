@@ -11,10 +11,13 @@ import { type DshPluginEntry, sanitizeDshPluginOrder } from '../../services/dshH
 import {
   buildDshEmbeddedPluginHash,
   buildDshEmbeddedPluginUrl,
+  canOpenEmbeddedPluginPanel,
+  canOpenInFullDshView,
   formatPluginVersion,
   formatRegistryDisplayName,
   getDshPluginPanelKey,
   getSidebarPluginPanels,
+  hasEmbeddablePluginPanel,
   isHostPhaseHealthy,
   isWebOnlyOrThemeInspection,
   MAX_VISIBLE_SIDEBAR_PLUGIN_PANELS,
@@ -319,6 +322,15 @@ describe('pluginViewModel', () => {
     ).toBe('lobster-embed=1&panel=pocket&panelKind=settings-section&theme=light&lang=zh');
 
     expect(
+      buildDshEmbeddedPluginHash({
+        panelId: 'dsh-market',
+        panelKind: DshPluginPanelKind.PluginsTab,
+        theme: 'dark',
+        language: 'zh',
+      }),
+    ).toBe('lobster-embed=1&panel=dsh-market&panelKind=plugins-tab&theme=dark&lang=zh');
+
+    expect(
       buildDshEmbeddedPluginUrl('http://127.0.0.1:4321/?token=abc123', {
         panelId: 'media-desk',
         theme: 'light',
@@ -373,6 +385,9 @@ describe('pluginViewModel', () => {
     expect(
       getDshPluginPanelKey({ panelId: 'pocket', panelKind: DshPluginPanelKind.SettingsSection }),
     ).toBe('settings-section:pocket');
+    expect(
+      getDshPluginPanelKey({ panelId: 'dsh-market', panelKind: DshPluginPanelKind.PluginsTab }),
+    ).toBe('plugins-tab:dsh-market');
 
     expect(getSidebarPluginPanels(plugins, 'zh', identityT)).toEqual([
       {
@@ -392,5 +407,67 @@ describe('pluginViewModel', () => {
       'dsh-pocket': SidebarPluginPlacement.Pinned,
       'dsh-pocket-main': SidebarPluginPlacement.Pinned,
     });
+  });
+
+  test('computes embedded panel vs full DSH view actions accurately across plugin surfaces', () => {
+    const marketHybrid: DshPluginEntry = {
+      name: 'dshmarket',
+      specifier: '^1.85.1',
+      managed: false,
+      enabled: true,
+      surface: DshPluginSurface.Hybrid,
+      isThemePlugin: false,
+      panelId: 'dsh-market',
+      panelKind: DshPluginPanelKind.Main,
+    };
+    const webOnlyPanel: DshPluginEntry = {
+      name: 'dsh-catalog-tab',
+      specifier: '^1.0.0',
+      managed: false,
+      enabled: true,
+      surface: DshPluginSurface.WebOnly,
+      isThemePlugin: false,
+      panelId: 'catalog-tab',
+      panelKind: DshPluginPanelKind.PluginsTab,
+    };
+    const whaleOverlay: DshPluginEntry = {
+      name: 'dsh-plugin-whale-pet',
+      specifier: '^0.2.9',
+      managed: false,
+      enabled: true,
+      surface: DshPluginSurface.WebOnly,
+      isThemePlugin: false,
+    };
+    const webTheme: DshPluginEntry = {
+      name: 'dsh-sakura',
+      specifier: '^1.0.0',
+      managed: false,
+      enabled: true,
+      surface: DshPluginSurface.WebOnly,
+      isThemePlugin: true,
+    };
+    const disabledOverlay: DshPluginEntry = {
+      ...whaleOverlay,
+      enabled: false,
+    };
+
+    expect(hasEmbeddablePluginPanel(marketHybrid)).toBe(true);
+    expect(canOpenEmbeddedPluginPanel(marketHybrid)).toBe(true);
+    expect(canOpenInFullDshView(marketHybrid)).toBe(false);
+
+    expect(hasEmbeddablePluginPanel(webOnlyPanel)).toBe(true);
+    expect(canOpenEmbeddedPluginPanel(webOnlyPanel)).toBe(true);
+    expect(canOpenInFullDshView(webOnlyPanel)).toBe(false);
+
+    expect(hasEmbeddablePluginPanel(whaleOverlay)).toBe(false);
+    expect(canOpenEmbeddedPluginPanel(whaleOverlay)).toBe(false);
+    expect(canOpenInFullDshView(whaleOverlay)).toBe(true);
+
+    expect(hasEmbeddablePluginPanel(webTheme)).toBe(false);
+    expect(canOpenEmbeddedPluginPanel(webTheme)).toBe(false);
+    expect(canOpenInFullDshView(webTheme)).toBe(true);
+
+    expect(canOpenEmbeddedPluginPanel(disabledOverlay)).toBe(false);
+    expect(canOpenInFullDshView(disabledOverlay)).toBe(false);
   });
 });

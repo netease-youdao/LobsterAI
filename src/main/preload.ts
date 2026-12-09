@@ -102,6 +102,7 @@ import {
   type CoworkMemoryStatusFilter,
   type CoworkSessionsChangedPayload,
 } from '../shared/cowork/constants';
+import type { ContextMaintenanceEvent } from '../shared/cowork/contextMaintenance';
 import type { CoworkTurnUsage } from '../shared/cowork/llmTurnUsage';
 import type { CoworkSearchMessageCursor } from '../shared/cowork/search';
 import type { CoworkSessionFilterQuery } from '../shared/cowork/sessionFilter';
@@ -626,6 +627,8 @@ contextBridge.exposeInMainWorld('electron', {
     saveConfig: (update: DecisionModelConfigUpdate) => ipcRenderer.invoke(DecisionModelIpcChannel.SaveConfig, update),
     testConnection: (draft: DecisionModelConfigUpdate) =>
       ipcRenderer.invoke(DecisionModelIpcChannel.TestConnection, draft),
+    discoverModels: (draft: DecisionModelConfigUpdate) =>
+      ipcRenderer.invoke(DecisionModelIpcChannel.DiscoverModels, draft),
   },
   contextCleanup: {
     scan: (options?: { idleDays?: number }) => ipcRenderer.invoke(ContextCleanupIpcChannel.Scan, options),
@@ -811,6 +814,35 @@ contextBridge.exposeInMainWorld('electron', {
       const result = await ipcRenderer.invoke(AgentIpcChannel.Update, id, updates);
       return result?.success ? result.agent : null;
     },
+    updateWithResult: async (
+      id: string,
+      updates: {
+        name?: string;
+        description?: string;
+        systemPrompt?: string;
+        identity?: string;
+        model?: string;
+        modelSelectionMode?: AgentModelSelectionMode;
+        thinkingLevel?: string;
+        workingDirectory?: string;
+        icon?: string;
+        skillIds?: string[];
+        subagentCollaborationMode?: SubagentCollaborationMode;
+        subagentAllowAgentIds?: string[];
+        enabled?: boolean;
+        pinned?: boolean;
+        sortOrder?: number | null;
+      },
+    ) => {
+      const result = await ipcRenderer.invoke(AgentIpcChannel.Update, id, updates);
+      if (result?.success && result.agent) {
+        return { success: true as const, agent: result.agent };
+      }
+      return {
+        success: false as const,
+        error: typeof result?.error === 'string' && result.error.trim() ? result.error : undefined,
+      };
+    },
     reorder: async (agentIds: string[]) => {
       const result = await ipcRenderer.invoke(AgentIpcChannel.Reorder, agentIds);
       return result?.success ? result.agents : null;
@@ -873,8 +905,8 @@ contextBridge.exposeInMainWorld('electron', {
       if (!result?.success) throw new Error(result?.error || 'Failed to add preset agent');
       return result.agent;
     },
-    onChanged: (callback: () => void) => {
-      const handler = () => callback();
+    onChanged: (callback: (modelChangedAgentId?: string) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, modelChangedAgentId?: string) => callback(modelChangedAgentId);
       ipcRenderer.on(AgentIpcChannel.Changed, handler);
       return () => ipcRenderer.removeListener(AgentIpcChannel.Changed, handler);
     },
@@ -1015,6 +1047,7 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.ReorderPinnedSessions, options),
     renameSession: (options: { sessionId: string; title: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.RenameSession, options),
+    continueLegacySession: (id: string, token: string) => ipcRenderer.invoke(CoworkIpcChannel.ContinueLegacySession, id, token),
     createFromHistory: (id: string, token: string) => ipcRenderer.invoke(CoworkIpcChannel.CreateFromHistory, id, token),
     forkSession: (options: {
       sessionId: string;
@@ -1057,8 +1090,8 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.GetSessionMessageRailIndex, sessionId),
     getContextUsage: (sessionId: string) =>
       ipcRenderer.invoke('cowork:session:contextUsage', sessionId),
-    compactContext: (sessionId: string) =>
-      ipcRenderer.invoke('cowork:session:compactContext', sessionId),
+    compactContext: (sessionId: string, startedAt?: number) =>
+      ipcRenderer.invoke(CoworkIpcChannel.CompactSessionContext, sessionId, startedAt),
     exportResultImage: (options: {
       rect: { x: number; y: number; width: number; height: number };
       defaultFileName?: string;
@@ -1194,6 +1227,13 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on(CoworkIpcChannel.MediaStatusPollUpdate, handler);
       return () => ipcRenderer.removeListener(CoworkIpcChannel.MediaStatusPollUpdate, handler);
     },
+    getSubmissionReceipt: (sessionId: string, submissionId: string) =>
+      ipcRenderer.invoke(CoworkIpcChannel.GetSubmissionReceipt, sessionId, submissionId),
+    onStreamSubmissionAccepted: (callback: (data: { sessionId: string; requestId: string }) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, data: { sessionId: string; requestId: string }) => callback(data);
+      ipcRenderer.on(CoworkIpcChannel.StreamSubmissionAccepted, handler);
+      return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamSubmissionAccepted, handler);
+    },
     onStreamSessionStatus: (callback: (data: { sessionId: string; status: string }) => void) => {
       const handler = (_event: any, data: { sessionId: string; status: string }) => callback(data);
       ipcRenderer.on('cowork:stream:sessionStatus', handler);
@@ -1210,11 +1250,11 @@ contextBridge.exposeInMainWorld('electron', {
       return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamGoal, handler);
     },
     onStreamTurnUsage: (
-      callback: (data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage }) => void,
+      callback: (data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage | null }) => void,
     ) => {
       const handler = (
         _event: Electron.IpcRendererEvent,
-        data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage },
+        data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage | null },
       ) => callback(data);
       ipcRenderer.on(CoworkIpcChannel.StreamTurnUsage, handler);
       return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamTurnUsage, handler);
@@ -1230,11 +1270,11 @@ contextBridge.exposeInMainWorld('electron', {
       return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamBtwResult, handler);
     },
     onStreamContextMaintenance: (
-      callback: (data: { sessionId: string; active: boolean }) => void,
+      callback: (data: ContextMaintenanceEvent) => void,
     ) => {
-      const handler = (_event: any, data: { sessionId: string; active: boolean }) => callback(data);
-      ipcRenderer.on('cowork:stream:contextMaintenance', handler);
-      return () => ipcRenderer.removeListener('cowork:stream:contextMaintenance', handler);
+      const handler = (_event: Electron.IpcRendererEvent, data: ContextMaintenanceEvent) => callback(data);
+      ipcRenderer.on(CoworkIpcChannel.StreamContextMaintenance, handler);
+      return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamContextMaintenance, handler);
     },
     onStreamPermission: (callback: (data: { sessionId: string; request: any }) => void) => {
       const handler = (_event: any, data: { sessionId: string; request: any }) => callback(data);

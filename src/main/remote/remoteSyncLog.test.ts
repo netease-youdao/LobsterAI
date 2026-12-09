@@ -1,12 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AuthRefreshFailureKind, AuthSessionStatus } from '../../shared/auth/constants';
+import { RemoteConnectionReason } from '../../shared/remote/constants';
 import { RemoteImportValidation } from '../../shared/remote/retention';
 import { AuthSessionRequestError } from '../libs/authSessionManager';
 import { RemoteLiveEncodingError } from './remoteLiveMetadata';
 import { RemoteNetworkError } from './remoteNetworkError';
-import { RemoteNetworkFailure } from './remoteNetworkProtocol';
+import { RemoteNetworkFailure, RemoteSocketCloseReason, RemoteSocketStage } from './remoteNetworkProtocol';
 import {
+  RemoteAvailabilityDiagnosticError,
+  RemoteConnectionDiagnostic,
   remoteDiagnosticLog,
   remoteDiagnosticRoute,
   RemoteInputDiagnostic,
@@ -223,3 +226,59 @@ it.each(['Unverified legacy session has no original mapping', 'Persisted synchro
     expect(remoteSyncErrorMetadata(new Error(message)).validation).toBe(message);
     expect(remoteSyncErrorMetadata(new Error(message + ' /Users/private/file.pdf token=secret')).validation).toBeNull();
   });
+
+describe('safe websocket connection diagnostics', () => {
+  it('retains allowlisted websocket failure fields while rejecting arbitrary or private values', () => {
+    remoteDiagnosticLog(RemoteConnectionDiagnostic.Event, {
+      lane: 'transport', deviceId: 'desktop-ws', targetId: 'target-ws', routeEpoch: 3,
+      stage: RemoteSocketStage.Connect, result: 'failed', reason: RemoteSocketCloseReason.UpgradeRejected,
+      closeCode: 1006, opened: false, wasClean: false, httpStatus: 502, requestId,
+      transportSystemCode: 'ECONNRESET', connectionReason: RemoteConnectionReason.ServerUnavailable,
+      elapsedMs: 120, retryAfterMs: 10000, wsUrl: privateText, token: privateText, rawReason: privateText,
+    }, 'warn');
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toMatchObject({
+      event: RemoteConnectionDiagnostic.Event, lane: 'transport', deviceId: 'desktop-ws', targetId: 'target-ws',
+      routeEpoch: 3, stage: RemoteSocketStage.Connect, result: 'failed', reason: RemoteSocketCloseReason.UpgradeRejected,
+      closeCode: 1006, opened: false, wasClean: false, httpStatus: 502, requestId,
+      transportSystemCode: 'ECONNRESET', connectionReason: RemoteConnectionReason.ServerUnavailable,
+      elapsedMs: 120, retryAfterMs: 10000,
+    });
+    remoteDiagnosticLog(RemoteConnectionDiagnostic.Event, {
+      lane: 'transport', stage: privateText, reason: privateText, closeCode: -1,
+      opened: privateText, wasClean: 'yes', transportSystemCode: privateText,
+      connectionReason: privateText, requestId: privateText,
+    }, 'info');
+    expect(logged[1]).not.toHaveProperty('stage');
+    expect(logged[1]).not.toHaveProperty('reason');
+    expect(logged[1]).not.toHaveProperty('closeCode');
+    expect(logged[1]).not.toHaveProperty('opened');
+    expect(logged[1]).not.toHaveProperty('wasClean');
+    expect(logged[1]).not.toHaveProperty('transportSystemCode');
+    expect(logged[1]).not.toHaveProperty('connectionReason');
+    expect(logged[1]).not.toHaveProperty('requestId');
+    expect(JSON.stringify(logged)).not.toContain(privateText);
+  });
+
+  it('does not deduplicate distinct websocket close codes, HTTP statuses, or system error codes', () => {
+    const base = {
+      lane: 'transport', deviceId: 'desktop-dedup', targetId: 'target-dedup', routeEpoch: 1,
+      stage: RemoteSocketStage.Connect, result: 'failed', reason: RemoteSocketCloseReason.TransportError,
+      closeCode: 1006,
+    };
+    remoteDiagnosticLog(RemoteConnectionDiagnostic.Event, { ...base, transportSystemCode: 'ECONNRESET' }, 'warn');
+    remoteDiagnosticLog(RemoteConnectionDiagnostic.Event, { ...base, transportSystemCode: 'ECONNRESET' }, 'warn');
+    remoteDiagnosticLog(RemoteConnectionDiagnostic.Event, { ...base, transportSystemCode: 'ETIMEDOUT' }, 'warn');
+    remoteDiagnosticLog(RemoteConnectionDiagnostic.Event, { ...base, reason: RemoteSocketCloseReason.UpgradeRejected, httpStatus: 502 }, 'warn');
+    remoteDiagnosticLog(RemoteConnectionDiagnostic.Event, { ...base, reason: RemoteSocketCloseReason.UpgradeRejected, httpStatus: 503 }, 'warn');
+    remoteDiagnosticLog(RemoteConnectionDiagnostic.Event, { ...base, stage: RemoteSocketStage.Online, closeCode: 4408, reason: RemoteSocketCloseReason.HeartbeatTimeout }, 'warn');
+    expect(logged).toHaveLength(5);
+  });
+
+  it('retains fixed availability and control diagnostic error codes while rejecting appended private text', () => {
+    for (const code of Object.values(RemoteAvailabilityDiagnosticError)) {
+      expect(remoteSyncErrorMetadata(new Error(code))).toMatchObject({ validation: code });
+      expect(remoteSyncErrorMetadata(new Error(`${code}: ${privateText}`))).toMatchObject({ validation: null });
+    }
+  });
+});

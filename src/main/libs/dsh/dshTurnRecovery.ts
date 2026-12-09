@@ -29,16 +29,16 @@ export class DshAdmissionUnconfirmedError extends Error {}
 /** A lost HTTP response leaves admission unknown. The Host journals this requestId. */
 export async function admitDshPrompt(
   client: DshTypertClient, params: Parameters<DshTypertClient['promptSession']>[0],
-  ready: ReadyClient, signal: AbortSignal, checkAccount?: () => void, beforeDispatch?: () => void,
+  ready: ReadyClient, signal: AbortSignal, checkAccount?: () => void, beforeDispatch?: () => void | (() => void),
   confirmAcceptance?: (client: DshTypertClient) => Promise<boolean>, verifyFilesBeforeDispatch?: () => Promise<void>,
 ): ReturnType<DshTypertClient['promptSession']> {
   for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted();
     if (verifyFilesBeforeDispatch) { await verifyFilesBeforeDispatch(); signal.throwIfAborted(); }
     checkAccount?.();
-    beforeDispatch?.();
+    const beforeSend = beforeDispatch?.();
     try {
-      return await client.promptSession(params);
+      return await (beforeSend ? client.promptSession(params, beforeSend) : client.promptSession(params));
     } catch (error) {
       if (!isDshTransportError(error) || signal.aborted) throw error;
       await delay(Math.min(4_000, 250 * 2 ** attempt), undefined, { signal });

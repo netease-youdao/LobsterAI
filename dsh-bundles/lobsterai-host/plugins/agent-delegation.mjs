@@ -1,16 +1,25 @@
 /**
- * @lobsterai/dsh-bundle — Cross-Agent Collaboration & Specialist Delegation Plugin
+ * @lobsterai/dsh-bundle — Unified Subagent & Specialist Delegation Plugin
  *
- * Bridges LobsterAI's configured specialist Agent roster (`state.agents`) directly
- * onto DSH's native `ctx.subagents` runtime (`provider: 'spawn'`):
- * 1. Injects a compact collaborator roster into runtime context so an agent can
- *    discover other enabled LobsterAI agents immediately (zero discovery turn).
- * 2. Registers `delegate_agent`, which pre-reserves `childId`, binds the target
- *    agent's identity (`state.delegatedChildAgents`) + persists it via Electron
- *    Main's local bridge for cold resume, preflights any explicit target model
- *    route, and starts a native continuable DSH subagent (`maxDepth: 2`).
- * 3. Registers `list_collaborator_agents` only when the roster exceeds the
- *    inline cap (> 20 collaborators).
+ * Replaces stock `dsh-tool-subagent` in `preset-lobsterai` with a single
+ * unified `subagent` tool (mirroring Claude Code's `Agent(subagent_type)` and
+ * Codex's `spawn_agent(agent_type)`):
+ * 1. When `agent_id` is passed (and !== `"self"`), routes to that configured
+ *    LobsterAI specialist agent (with its own persona, long-term memory,
+ *    skills, working directory, and model), binds `delegatedChildAgents` +
+ *    persists via Electron Main's bridge for cold resume, and enforces remote
+ *    allowlist authorization.
+ * 2. When `agent_id` is omitted (or `"self"`), runs a same-agent parallel
+ *    subtask while guarding against accidental specialist impersonation when
+ *    `name`/`description`/`prompt` targets a configured specialist.
+ * 3. Always pre-reserves `childId` and emits it in `presentationMeta`, giving
+ *    `remote-turn.mjs` deterministic child tracking for every subagent run.
+ * 4. Keeps `delegate_agent` visible ONLY on resumed legacy sessions whose
+ *    `requestHeader().tools` already admitted it (zero KV-cache regression).
+ * 5. Registers the authoritative `tool:subagent` system prompt section,
+ *    rewrites `subagent:identity` via `system-prompt/assemble` so `list_agents`
+ *    is never mistaken for the specialist roster, and injects the required
+ *    `lobsterai:collaborators` runtime context right after `subagent:identity`.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -18,16 +27,23 @@ import { existsSync, statSync } from 'node:fs';
 import { delegationDepthOf } from '@deepseek-ai/dsh-subagent';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import {
+  buildUnifiedSubagentSectionPrompt,
   DELEGATE_AGENT_TOOL_NAME,
   DELEGATE_MAX_DEPTH,
   deriveDelegationChildName,
+  detectUnintendedSpecialistTarget,
   formatCollaboratorRosterPrompt,
+  isExplicitSelfAgentId,
   LIST_COLLABORATORS_TOOL_NAME,
   MAX_INLINE_COLLABORATORS,
   resolveCollaboratorDescription,
   resolveCollaborators,
   resolveTargetAgentInput,
+  rewriteSubagentIdentityContext,
+  SELF_AGENT_ID,
+  SUBAGENT_TOOL_NAME,
 } from './agent-delegation-helpers.mjs';
+import { isDefaultLobsterAgentPreset, resolveAssemblyAgentPresetId } from './persona-helpers.mjs';
 import { callLobsterBridge, getHostState, resolveSessionContext, resolveSessionId } from './shared-state.mjs';
 
 export const name = 'lobster-agent-delegation';
@@ -170,17 +186,291 @@ export function apply(ctx) {
     const ancestors = collectAncestorAgentIds(ctx, state, agent);
     const collaborators = resolveCollaborators(state.agents, state.agentOrder, currentAgentId, ancestors);
     const allowed = resolveSessionContext(ctx, state, resolveSessionId(agent))?.remoteAllowedAgentIds;
-    return Array.isArray(allowed) ? collaborators.filter(target => allowed.includes(target.id)) : collaborators;
+    return Array.isArray(allowed) ? collaborators.filter((target) => allowed.includes(target.id)) : collaborators;
   };
 
-  const delegateTool = defineTool({
+  async function executeSpecialistDelegation(args, exec, rawAgentId) {
+    const parent = exec.agent;
+    if (!parent) {
+      throw new Error('subagent requires a calling agent (exec.agent was undefined)');
+    }
+
+    const depth = delegationDepthOf(parent);
+    if (depth >= DELEGATE_MAX_DEPTH) {
+      throw new Error(
+        `Delegation depth ${depth + 1} exceeds maximum allowed delegation depth (${DELEGATE_MAX_DEPTH}). Complete the task directly or report back to your parent agent.`,
+      );
+    }
+
+    const collaborators = getAvailableCollaboratorsForAgent(parent);
+    const targetResolution = resolveTargetAgentInput(collaborators, rawAgentId);
+    if (!targetResolution.ok) {
+      throw new Error(targetResolution.error);
+    }
+    const targetAgent = targetResolution.agent;
+
+    const takenNames = collectTakenChildNames(parent);
+    const nameResolution = deriveDelegationChildName(targetAgent, takenNames, args.name);
+
+    const explicitCwd = typeof args.cwd === 'string' && args.cwd.trim().length > 0
+      ? args.cwd.trim()
+      : undefined;
+    let resolvedCwd = explicitCwd;
+    if (!resolvedCwd && typeof targetAgent.workingDirectory === 'string' && targetAgent.workingDirectory.trim().length > 0) {
+      if (isExistingDirectory(targetAgent.workingDirectory.trim())) {
+        resolvedCwd = targetAgent.workingDirectory.trim();
+      } else {
+        ctx.logger.warn(
+          `[LobsterAI:AgentDelegation] target agent "${targetAgent.id}" workingDirectory does not exist: "${targetAgent.workingDirectory}"; inheriting parent cwd`,
+        );
+      }
+    }
+
+    const remoteScope = resolveSessionContext(ctx, state, resolveSessionId(parent));
+    if (Array.isArray(remoteScope?.remoteAllowedAgentIds) && explicitCwd) {
+      throw new Error('Remote delegation requires an authorized agent workspace.');
+    }
+    const targetModelOptions = await resolveTargetAgentModelOptions(ctx, targetAgent, exec.signal);
+    exec.signal.throwIfAborted();
+
+    const parentSessionId = resolveSessionId(parent);
+    const parentBound = resolveSessionContext(ctx, state, parentSessionId);
+    if (!getAvailableCollaboratorsForAgent(parent).some((target) => target.id === targetAgent.id)) {
+      throw new Error('The delegated agent is no longer available.');
+    }
+    const childId = randomUUID();
+
+    state.delegatedChildAgents.set(childId, {
+      targetAgentId: targetAgent.id,
+      ...(parentBound?.remoteRequestId ? { remoteRequestId: parentBound.remoteRequestId } : {}),
+      ...(parentSessionId ? { parentDshSessionId: parentSessionId } : {}),
+      ...(parentBound?.coworkSessionId ? { rootCoworkSessionId: parentBound.coworkSessionId } : {}),
+      ...(resolvedCwd ? { workspaceDir: resolvedCwd } : {}),
+    });
+
+    const persistBinding = async (action) => {
+      const requireGuard = action === 'set' && Array.isArray(parentBound?.remoteAllowedAgentIds);
+      if (requireGuard && (!state.bridgeUrl || !parentSessionId || !parentBound?.coworkSessionId || !parentBound?.remoteRequestId)) {
+        throw new Error('Remote delegation guard unavailable.');
+      }
+      if (!state.bridgeUrl || !parentSessionId || !parentBound?.coworkSessionId) return;
+      try {
+        const reply = await callLobsterBridge(
+          state,
+          SUBAGENT_BINDING_BRIDGE_PATH,
+          action === 'delete'
+            ? { action: 'delete', childSessionId: childId }
+            : {
+                action: 'set',
+                ...(requireGuard ? { remoteRequestId: parentBound.remoteRequestId } : {}),
+                childSessionId: childId,
+                parentDshSessionId: parentSessionId,
+                rootCoworkSessionId: parentBound.coworkSessionId,
+                targetAgentId: targetAgent.id,
+              },
+          action === 'delete' ? undefined : exec.signal,
+        );
+        if (reply.error === 'SETTINGS_OPERATION_PENDING') throw new Error(reply.error);
+        if (requireGuard && (!reply.ok || reply.data?.ok !== true)) throw new Error('Remote delegation authorization failed.');
+      } catch (error) {
+        if (requireGuard || error?.message === 'SETTINGS_OPERATION_PENDING') throw error;
+        ctx.logger.warn(
+          `[LobsterAI:AgentDelegation] failed to ${action} durable subagent binding for "${childId}": ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    };
+
+    const startWithName = (candidateName) => ctx.subagents.startActivation({
+      provider: 'spawn',
+      childId,
+      parent,
+      label: args.description,
+      ...(candidateName !== undefined ? { name: candidateName } : {}),
+      ...(resolvedCwd !== undefined ? { cwd: resolvedCwd } : {}),
+      prompt: [{ type: 'text', text: args.prompt }],
+      ...(targetModelOptions !== undefined ? { agentOptions: targetModelOptions } : {}),
+      maxDepth: DELEGATE_MAX_DEPTH,
+      signal: exec.signal,
+      delivery: 'parent',
+    });
+
+    try {
+      await persistBinding('set');
+      exec.signal.throwIfAborted();
+      if (!getAvailableCollaboratorsForAgent(parent).some((target) => target.id === targetAgent.id)) {
+        throw new Error('The delegated agent is no longer available.');
+      }
+      let started;
+      try {
+        started = await startWithName(nameResolution.name);
+      } catch (error) {
+        const isDuplicateAutoName = !nameResolution.explicit
+          && nameResolution.name !== undefined
+          && error && typeof error === 'object'
+          && error.code === 'DUPLICATE_AGENT_NAME';
+        if (!isDuplicateAutoName) throw error;
+        started = await startWithName(undefined);
+      }
+
+      return {
+        kind: 'activation',
+        name: started.name,
+        childId: started.childId,
+        agentId: targetAgent.id,
+        agentName: targetAgent.name,
+      };
+    } catch (error) {
+      state.delegatedChildAgents.delete(childId);
+      await persistBinding('delete');
+      throw error;
+    }
+  }
+
+  async function executeSelfSubagent(args, exec, { explicitSelf }) {
+    const parent = exec.agent;
+    if (!parent) {
+      throw new Error('subagent requires a calling agent (exec.agent was undefined)');
+    }
+
+    const depth = delegationDepthOf(parent);
+    if (depth >= DELEGATE_MAX_DEPTH) {
+      throw new Error(
+        `Delegation depth ${depth + 1} exceeds maximum allowed delegation depth (${DELEGATE_MAX_DEPTH}). Complete the task directly or report back to your parent agent.`,
+      );
+    }
+
+    const parentSessionId = resolveSessionId(parent);
+    const remoteScope = resolveSessionContext(ctx, state, parentSessionId);
+    if (Array.isArray(remoteScope?.remoteAllowedAgentIds)) {
+      throw new Error('Remote delegation requires specifying an authorized specialist `agent_id`.');
+    }
+
+    if (!explicitSelf) {
+      const collaborators = getAvailableCollaboratorsForAgent(parent);
+      const unintended = detectUnintendedSpecialistTarget(collaborators, {
+        name: args.name,
+        description: args.description,
+        prompt: args.prompt,
+      });
+      if (unintended) {
+        throw new Error(
+          `Target "${unintended.name}" (agent_id: "${unintended.id}") is a configured specialist agent. `
+          + `Re-call \`${SUBAGENT_TOOL_NAME}\` with \`agent_id: "${unintended.id}"\` so the task runs with "${unintended.name}"'s own persona, memory, skills, working directory, and model. `
+          + `Only pass \`agent_id: "${SELF_AGENT_ID}"\` if you intentionally want a generic subtask under your own identity.`,
+        );
+      }
+    }
+
+    const takenNames = collectTakenChildNames(parent);
+    const nameResolution = deriveDelegationChildName(null, takenNames, args.name);
+    const explicitCwd = typeof args.cwd === 'string' && args.cwd.trim().length > 0
+      ? args.cwd.trim()
+      : undefined;
+    const childId = randomUUID();
+
+    const startWithName = (candidateName) => ctx.subagents.startActivation({
+      provider: 'spawn',
+      childId,
+      parent,
+      label: args.description,
+      ...(candidateName !== undefined ? { name: candidateName } : {}),
+      ...(explicitCwd !== undefined ? { cwd: explicitCwd } : {}),
+      prompt: [{ type: 'text', text: args.prompt }],
+      maxDepth: DELEGATE_MAX_DEPTH,
+      signal: exec.signal,
+      delivery: 'parent',
+    });
+
+    let started;
+    try {
+      started = await startWithName(nameResolution.name);
+    } catch (error) {
+      const isDuplicateAutoName = !nameResolution.explicit
+        && nameResolution.name !== undefined
+        && error && typeof error === 'object'
+        && error.code === 'DUPLICATE_AGENT_NAME';
+      if (!isDuplicateAutoName) throw error;
+      started = await startWithName(undefined);
+    }
+
+    return {
+      kind: 'activation',
+      name: started.name,
+      childId: started.childId,
+    };
+  }
+
+  const unifiedSubagentTool = defineTool({
+    name: SUBAGENT_TOOL_NAME,
+    description:
+      'Delegate a self-contained task to a configured specialist agent (pass `agent_id` from "Available Specialist Agents" so it runs with its own persona, memory, skills, cwd, and model) or a generic same-agent subagent (omit `agent_id` or pass `"self"`). '
+      + 'Returns immediately with its name; its completion notice is delivered automatically when done. Use `send_message` for follow-ups.',
+    parameters: {
+      agent_id: {
+        type: 'string',
+        description: 'Target specialist `agent_id` (or display name) from "Available Specialist Agents". Always set for specialists; omit or `"self"` only for generic same-agent subtasks.',
+      },
+      description: {
+        type: 'string',
+        required: true,
+        description: 'Short (3-8 word) task summary in the user\'s language.',
+      },
+      prompt: {
+        type: 'string',
+        required: true,
+        description: 'Complete, self-contained task prompt with absolute file paths and required context.',
+      },
+      cwd: {
+        type: 'string',
+        description: 'Optional working directory override (defaults to the specialist\'s configured cwd or yours).',
+      },
+      name: {
+        type: 'string',
+        description: 'Optional short name for this run (auto-normalized if non-ASCII/invalid; `lead` is reserved).',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          kind: { type: 'string', required: true, const: 'activation' },
+          name: { type: 'string', required: true },
+          childId: { type: 'string', required: true },
+          agentId: { type: 'string' },
+          agentName: { type: 'string' },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.agentId
+          ? `delegated task to specialist agent "${value.agentName || value.agentId}" (${value.agentId}) as subagent ${value.name}`
+          : `started subagent ${value.name}`,
+      }],
+      presentationMeta: (_args, value) => ({
+        kind: value.kind,
+        name: value.name,
+        childId: value.childId,
+        ...(value.agentId ? { agentId: value.agentId } : {}),
+      }),
+    },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const rawAgentId = typeof args.agent_id === 'string' ? args.agent_id.trim() : '';
+      if (!rawAgentId || isExplicitSelfAgentId(rawAgentId)) {
+        return executeSelfSubagent(args, exec, { explicitSelf: isExplicitSelfAgentId(rawAgentId) });
+      }
+      return executeSpecialistDelegation(args, exec, rawAgentId);
+    },
+  });
+
+  // Backward-compatible thin alias kept ONLY for historical sessions whose
+  // logged `requestHeader().tools` already admitted `delegate_agent`.
+  const legacyDelegateTool = defineTool({
     name: DELEGATE_AGENT_TOOL_NAME,
     description:
       'Delegate a self-contained task to another configured LobsterAI specialist agent '
-      + '(running with that specialist\'s own workspace persona, long-term memory, skills, working directory, and model). '
-      + 'Starts an independently managed continuable subagent and immediately returns its name. '
-      + 'If you are still online when it finishes, the runtime automatically delivers its completion notice with its final answer. '
-      + 'Use `send_message` to steer it while running or continue its conversation after it finishes.',
+      + '(legacy alias for `subagent` with `agent_id`).',
     parameters: {
       agent_id: {
         type: 'string',
@@ -207,7 +497,7 @@ export function apply(ctx) {
       name: {
         type: 'string',
         description:
-          'Optional unique name for this delegated run within your children: 1-32 lower-case letters, digits, or hyphens starting with a letter, other than `lead`.',
+          'Optional unique name for this delegated run within your children.',
       },
     },
     output: {
@@ -234,149 +524,15 @@ export function apply(ctx) {
       }),
     },
     isConcurrencySafe: () => true,
-    async execute(args, exec) {
-      const parent = exec.agent;
-      if (!parent) {
-        throw new Error('delegate_agent requires a calling agent (exec.agent was undefined)');
-      }
-
-      const depth = delegationDepthOf(parent);
-      if (depth >= DELEGATE_MAX_DEPTH) {
-        throw new Error(
-          `Delegation depth ${depth + 1} exceeds maximum allowed cross-agent delegation depth (${DELEGATE_MAX_DEPTH}). Complete the task directly or report back to your parent agent.`,
-        );
-      }
-
-      const collaborators = getAvailableCollaboratorsForAgent(parent);
-      const targetResolution = resolveTargetAgentInput(collaborators, args.agent_id);
-      if (!targetResolution.ok) {
-        throw new Error(targetResolution.error);
-      }
-      const targetAgent = targetResolution.agent;
-
-      const takenNames = collectTakenChildNames(parent);
-      const nameResolution = deriveDelegationChildName(targetAgent, takenNames, args.name);
-      if (!nameResolution.ok) {
-        throw new Error(nameResolution.error);
-      }
-
-      const explicitCwd = typeof args.cwd === 'string' && args.cwd.trim().length > 0
-        ? args.cwd.trim()
-        : undefined;
-      let resolvedCwd = explicitCwd;
-      if (!resolvedCwd && typeof targetAgent.workingDirectory === 'string' && targetAgent.workingDirectory.trim().length > 0) {
-        if (isExistingDirectory(targetAgent.workingDirectory.trim())) {
-          resolvedCwd = targetAgent.workingDirectory.trim();
-        } else {
-          ctx.logger.warn(
-            `[LobsterAI:AgentDelegation] target agent "${targetAgent.id}" workingDirectory does not exist: "${targetAgent.workingDirectory}"; inheriting parent cwd`,
-          );
-        }
-      }
-
-      const remoteScope = resolveSessionContext(ctx, state, resolveSessionId(parent));
-      if (Array.isArray(remoteScope?.remoteAllowedAgentIds) && explicitCwd) throw new Error('Remote delegation requires an authorized agent workspace.');
-      const targetModelOptions = await resolveTargetAgentModelOptions(ctx, targetAgent, exec.signal);
-      exec.signal.throwIfAborted();
-
-      const parentSessionId = resolveSessionId(parent);
-      const parentBound = resolveSessionContext(ctx, state, parentSessionId);
-      if (!getAvailableCollaboratorsForAgent(parent).some(target => target.id === targetAgent.id)) {
-        throw new Error('The delegated agent is no longer available.');
-      }
-      const childId = randomUUID();
-
-      state.delegatedChildAgents.set(childId, {
-        targetAgentId: targetAgent.id,
-        ...(parentBound?.remoteRequestId ? { remoteRequestId: parentBound.remoteRequestId } : {}),
-        ...(parentSessionId ? { parentDshSessionId: parentSessionId } : {}),
-        ...(parentBound?.coworkSessionId ? { rootCoworkSessionId: parentBound.coworkSessionId } : {}),
-        ...(resolvedCwd ? { workspaceDir: resolvedCwd } : {}),
-      });
-
-      const persistBinding = async (action) => {
-        const requireGuard = action === 'set' && Array.isArray(parentBound?.remoteAllowedAgentIds);
-        if (requireGuard && (!state.bridgeUrl || !parentSessionId || !parentBound?.coworkSessionId || !parentBound?.remoteRequestId)) {
-          throw new Error('Remote delegation guard unavailable.');
-        }
-        if (!state.bridgeUrl || !parentSessionId || !parentBound?.coworkSessionId) return;
-        try {
-          const reply = await callLobsterBridge(
-            state,
-            SUBAGENT_BINDING_BRIDGE_PATH,
-            action === 'delete'
-              ? { action: 'delete', childSessionId: childId }
-              : {
-                  action: 'set',
-                  ...(requireGuard ? { remoteRequestId: parentBound.remoteRequestId } : {}),
-                  childSessionId: childId,
-                  parentDshSessionId: parentSessionId,
-                  rootCoworkSessionId: parentBound.coworkSessionId,
-                  targetAgentId: targetAgent.id,
-                },
-            action === 'delete' ? undefined : exec.signal,
-          );
-          if (reply.error === 'SETTINGS_OPERATION_PENDING') throw new Error(reply.error);
-          if (requireGuard && (!reply.ok || reply.data?.ok !== true)) throw new Error('Remote delegation authorization failed.');
-        } catch (error) {
-          if (requireGuard || error?.message === 'SETTINGS_OPERATION_PENDING') throw error;
-          ctx.logger.warn(
-            `[LobsterAI:AgentDelegation] failed to ${action} durable subagent binding for "${childId}": ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
-      };
-
-      const startWithName = (candidateName) => ctx.subagents.startActivation({
-        provider: 'spawn',
-        childId,
-        parent,
-        label: args.description,
-        ...(candidateName !== undefined ? { name: candidateName } : {}),
-        ...(resolvedCwd !== undefined ? { cwd: resolvedCwd } : {}),
-        prompt: [{ type: 'text', text: args.prompt }],
-        ...(targetModelOptions !== undefined ? { agentOptions: targetModelOptions } : {}),
-        maxDepth: DELEGATE_MAX_DEPTH,
-        signal: exec.signal,
-        delivery: 'parent',
-      });
-
-      try {
-        await persistBinding('set');
-        exec.signal.throwIfAborted();
-        if (!getAvailableCollaboratorsForAgent(parent).some(target => target.id === targetAgent.id)) {
-          throw new Error('The delegated agent is no longer available.');
-        }
-        let started;
-        try {
-          started = await startWithName(nameResolution.name);
-        } catch (error) {
-          const isDuplicateAutoName = !nameResolution.explicit
-            && nameResolution.name !== undefined
-            && error && typeof error === 'object'
-            && error.code === 'DUPLICATE_AGENT_NAME';
-          if (!isDuplicateAutoName) throw error;
-          started = await startWithName(undefined);
-        }
-
-        return {
-          kind: 'activation',
-          name: started.name,
-          childId: started.childId,
-          agentId: targetAgent.id,
-          agentName: targetAgent.name,
-        };
-      } catch (error) {
-        state.delegatedChildAgents.delete(childId);
-        await persistBinding('delete');
-        throw error;
-      }
+    execute(args, exec) {
+      return executeSpecialistDelegation(args, exec, args.agent_id);
     },
   });
 
   const listCollaboratorsTool = defineTool({
     name: LIST_COLLABORATORS_TOOL_NAME,
     description:
-      'List all configured LobsterAI specialist agents that this agent is allowed to delegate tasks to via `delegate_agent`.',
+      `List all configured LobsterAI specialist agents that this agent is allowed to delegate tasks to via \`${SUBAGENT_TOOL_NAME}\` (with \`agent_id\`).`,
     parameters: {},
     isConcurrencySafe: () => true,
     output: {
@@ -390,6 +546,7 @@ export function apply(ctx) {
             name: { type: 'string', required: true },
             description: { type: 'string' },
             skills: { type: 'array', items: { type: 'string' } },
+            working_directory: { type: 'string' },
           },
         },
       },
@@ -398,7 +555,7 @@ export function apply(ctx) {
         text: entries.length === 0
           ? 'No collaborator specialist agents are available.'
           : entries.map((e) => (
-              `${e.agent_id} (${e.name})${e.description ? `: ${e.description}` : ''}${e.skills?.length ? ` [skills: ${e.skills.join(', ')}]` : ''}`
+              `${e.agent_id} (${e.name})${e.description ? `: ${e.description}` : ''}${e.skills?.length ? ` [skills: ${e.skills.join(', ')}]` : ''}${e.working_directory ? ` [cwd: ${e.working_directory}]` : ''}`
             )).join('\n'),
       }],
     },
@@ -413,43 +570,79 @@ export function apply(ctx) {
           ...(Array.isArray(agent.skillSummaries) && agent.skillSummaries.length > 0
             ? { skills: agent.skillSummaries.map((s) => s.name || s.id) }
             : {}),
+          ...(typeof agent.workingDirectory === 'string' && agent.workingDirectory.trim()
+            ? { working_directory: agent.workingDirectory.trim() }
+            : {}),
         };
       });
     },
   });
 
-  const disposeDelegateTool = ctx.tools.register(delegateTool, {
+  const disposeUnifiedTool = ctx.tools.register(unifiedSubagentTool, {
     when: ({ agent }) => {
       if (!agent) return false;
-      if (hasToolInRequestHeader(agent, DELEGATE_AGENT_TOOL_NAME)) return true;
+      if (hasToolInRequestHeader(agent, SUBAGENT_TOOL_NAME)) return true;
+      if (!isDefaultLobsterAgentPreset(resolveAssemblyAgentPresetId(ctx, { agent }))) return false;
       if (!ctx.subagents.getProvider('spawn')) return false;
       if (delegationDepthOf(agent) >= DELEGATE_MAX_DEPTH) return false;
-      return getAvailableCollaboratorsForAgent(agent).length > 0;
+      const bound = resolveSessionContext(ctx, state, resolveSessionId(agent));
+      if (Array.isArray(bound?.remoteAllowedAgentIds)) {
+        return getAvailableCollaboratorsForAgent(agent).length > 0;
+      }
+      return true;
     },
+  });
+
+  const disposeLegacyDelegateTool = ctx.tools.register(legacyDelegateTool, {
+    when: ({ agent }) => Boolean(agent && hasToolInRequestHeader(agent, DELEGATE_AGENT_TOOL_NAME)),
   });
 
   const disposeListTool = ctx.tools.register(listCollaboratorsTool, {
     when: ({ agent }) => {
       if (!agent) return false;
       if (hasToolInRequestHeader(agent, LIST_COLLABORATORS_TOOL_NAME)) return true;
+      if (!isDefaultLobsterAgentPreset(resolveAssemblyAgentPresetId(ctx, { agent }))) return false;
       if (!ctx.subagents.getProvider('spawn')) return false;
       if (delegationDepthOf(agent) >= DELEGATE_MAX_DEPTH) return false;
       return getAvailableCollaboratorsForAgent(agent).length > MAX_INLINE_COLLABORATORS;
     },
   });
 
-  ctx.systemPrompt.context({
+  const disposeSubagentSection = ctx.systemPrompt.section({
+    name: `tool:${SUBAGENT_TOOL_NAME}`,
+    order: ctx.systemPrompt.getSectionOrder('TOOL_SUBAGENT'),
+    text: (assemblyCtx) => {
+      const agent = assemblyCtx?.agent;
+      if (!agent) return '';
+      if (ctx.tools.get(SUBAGENT_TOOL_NAME, assemblyCtx.scope, assemblyCtx.toolSet) !== unifiedSubagentTool) {
+        return '';
+      }
+      const collaborators = getAvailableCollaboratorsForAgent(agent);
+      const bound = resolveSessionContext(ctx, state, resolveSessionId(agent));
+      return buildUnifiedSubagentSectionPrompt({
+        hasCollaborators: collaborators.length > 0,
+        remoteOnlySpecialists: Array.isArray(bound?.remoteAllowedAgentIds),
+      });
+    },
+  });
+
+  const disposeCollaboratorsContext = ctx.systemPrompt.context({
     name: 'lobsterai:collaborators',
-    order: ctx.systemPrompt.getContextOrder('SUBAGENT_DELEGATION'),
+    order: ctx.systemPrompt.getContextOrder('SUBAGENT_DELEGATION') + 1,
+    required: true,
     interpolate: false,
     text: (assemblyCtx) => {
       const agent = assemblyCtx?.agent;
       if (!agent) return '';
+      if (!isDefaultLobsterAgentPreset(resolveAssemblyAgentPresetId(ctx, assemblyCtx))) return '';
       if (!ctx.subagents.getProvider('spawn')) return '';
       const depth = delegationDepthOf(agent);
       if (depth >= DELEGATE_MAX_DEPTH) {
-        if (hasToolInRequestHeader(agent, DELEGATE_AGENT_TOOL_NAME)) {
-          return `Cross-agent delegation depth for \`${DELEGATE_AGENT_TOOL_NAME}\`: current ${depth}, maximum ${DELEGATE_MAX_DEPTH}, remaining levels 0. Do not call \`${DELEGATE_AGENT_TOOL_NAME}\` at this depth; carry out the work directly.`;
+        if (
+          hasToolInRequestHeader(agent, SUBAGENT_TOOL_NAME)
+          || hasToolInRequestHeader(agent, DELEGATE_AGENT_TOOL_NAME)
+        ) {
+          return `Delegation depth for \`${SUBAGENT_TOOL_NAME}\`: current ${depth}, maximum ${DELEGATE_MAX_DEPTH}, remaining levels 0. Do not call \`${SUBAGENT_TOOL_NAME}\` at this depth; carry out the work directly.`;
         }
         return '';
       }
@@ -458,9 +651,29 @@ export function apply(ctx) {
     },
   });
 
+  const disposeIdentityRewrite = ctx.on('system-prompt/assemble', async (assembly, context, next) => {
+    const result = await next();
+    const agent = context?.agent;
+    if (!agent || !Array.isArray(result?.contexts)) return result;
+    if (ctx.tools.get(SUBAGENT_TOOL_NAME, context.scope, context.toolSet) !== unifiedSubagentTool) {
+      return result;
+    }
+    const hasCollaborators = getAvailableCollaboratorsForAgent(agent).length > 0;
+    for (const entry of result.contexts) {
+      if (entry && entry.name === 'subagent:identity' && typeof entry.text === 'string') {
+        entry.text = rewriteSubagentIdentityContext(entry.text, hasCollaborators);
+      }
+    }
+    return result;
+  });
+
   ctx.effect(() => () => {
-    disposeDelegateTool();
+    disposeUnifiedTool();
+    disposeLegacyDelegateTool();
     disposeListTool();
+    disposeSubagentSection();
+    disposeCollaboratorsContext();
+    disposeIdentityRewrite();
     state.pluginsReady.agentDelegation = false;
   }, 'lobster-agent-delegation cleanup');
 

@@ -3,7 +3,7 @@ import { EventEmitter } from 'events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AuthSessionManager, AuthSessionRequestError } from '../libs/authSessionManager';
-import { RemoteNetworkBodyEncoding, RemoteNetworkFailure, RemoteNetworkLimit as Limit, RemoteNetworkMessage as Message } from './remoteNetworkProtocol';
+import { RemoteNetworkBodyEncoding, RemoteNetworkFailure, RemoteNetworkLimit as Limit, RemoteNetworkMessage as Message, RemoteSocketCloseReason } from './remoteNetworkProtocol';
 import { RemoteNetworkTransport, remoteResponseJson } from './remoteNetworkTransport';
 import { remotePerformance, RemotePerformanceEvent as PerformanceEvent, RemotePerformanceOutcome as PerformanceOutcome, RemotePerformanceReason as PerformanceReason, RemotePerformanceStage as PerformanceStage } from './remotePerformanceLog';
 import { remoteSyncErrorMetadata } from './remoteSyncLog';
@@ -613,11 +613,72 @@ describe('worker-owned timing diagnostic compatibility', () => {
   it('records final child timing for streamed downloads', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(2000);
     const events = capturePerformanceDiagnostics(), { transport, children } = fixture();
-    const pending = request(transport, '/input-assets/asset/content'); await settle();
+    const pending = request(transport, '/input-assets/asset-1/content'); await settle();
     const child = children[0], id = child.request().id;
     child.reply({ type: Message.StreamStart, id, status: 200, headers: {} });
     const reader = (await pending).body!.getReader(), read = reader.read(); await settle();
     child.reply({ type: Message.StreamEnd, id, bytes: 0, transportMs: 5, sentAtEpochMs: 1900 }); expect((await read).done).toBe(true);
     expect(events.filter(event => event.stage === PerformanceStage.NetworkRequest).at(-1)).toMatchObject({ fields: { transportMs: 5, replyDeliveryMs: 100 } });
+  });
+});
+
+describe('sanitized websocket close diagnostics', () => {
+  it('sanitizes child close diagnostics while preserving the close event contract and open notification', async () => {
+    const { transport, children } = fixture();
+    const socket = transport.socket('wss://example.com/api/remote/v1/ws?ticket=secret');
+    const opened = vi.fn();
+    const closed = vi.fn();
+    socket.addEventListener('open', opened);
+    socket.addEventListener('close', closed);
+    await settle();
+    const child = children[0];
+    const id = child.messages.find(message => message.type === Message.Socket).id;
+    child.reply({ type: Message.SocketOpened, id });
+    expect(opened).toHaveBeenCalledTimes(1);
+    const requestId = '11111111-2222-4333-8444-555555555555';
+    child.reply({
+      type: Message.SocketClosed, id, code: 1006,
+      diagnostic: {
+        opened: true, wasClean: false, reason: RemoteSocketCloseReason.TransportError,
+        httpStatus: 502, requestId, systemCode: 'ECONNRESET',
+        extra: 'private-secret',
+      },
+    });
+    expect(closed).toHaveBeenCalledWith({ code: 1006 });
+    expect(socket.closeDiagnostic).toEqual({
+      opened: true, wasClean: false, reason: RemoteSocketCloseReason.TransportError,
+      httpStatus: 502, requestId, systemCode: 'ECONNRESET',
+    });
+
+    const bad = transport.socket('wss://example.com/api/remote/v1/ws');
+    await settle();
+    const badId = child.messages.filter(message => message.type === Message.Socket).at(-1).id;
+    child.reply({
+      type: Message.SocketClosed, id: badId, code: 1006,
+      diagnostic: {
+        opened: 'yes', wasClean: 1, reason: 'PRIVATE_REASON',
+        httpStatus: 999, requestId: 'not-a-uuid', systemCode: 'PRIVATE_CODE',
+      },
+    });
+    expect(bad.closeDiagnostic).toBeUndefined();
+  });
+
+  it('records worker exit and worker unavailable diagnostics on socket failure', async () => {
+    const { transport, children } = fixture();
+    const socket = transport.socket('wss://example.com/api/remote/v1/ws');
+    await settle();
+    const id = children[0].messages.find(message => message.type === Message.Socket).id;
+    children[0].reply({ type: Message.SocketOpened, id });
+    children[0].exit();
+    expect(socket.closeDiagnostic).toEqual({ opened: true, wasClean: false, reason: RemoteSocketCloseReason.WorkerExit });
+
+    const unavailable = new RemoteNetworkTransport((() => { throw new Error('spawn failed'); }) as unknown as typeof fork, '/worker.js');
+    transports.push(unavailable);
+    const failedSocket = unavailable.socket('wss://example.com/api/remote/v1/ws');
+    const closed = vi.fn();
+    failedSocket.addEventListener('close', closed);
+    await settle();
+    expect(closed).toHaveBeenCalledWith({ code: 1006 });
+    expect(failedSocket.closeDiagnostic).toEqual({ opened: false, wasClean: false, reason: RemoteSocketCloseReason.WorkerUnavailable });
   });
 });

@@ -20,6 +20,9 @@ const QR_LONG_POLL_TIMEOUT_MS = 35_000;
 const API_TIMEOUT_MS = 15_000;
 const NOTIFY_TIMEOUT_MS = 5_000;
 const CDN_DOWNLOAD_TIMEOUT_MS = 30_000;
+const CDN_UPLOAD_TIMEOUT_MS = 30_000;
+const CDN_UPLOAD_ATTEMPTS = 3;
+const RETRYABLE_CDN_UPLOAD_STATUSES = new Set([500, 502, 503, 504]);
 const MAX_INBOUND_MEDIA_BYTES = 15 * 1024 * 1024;
 
 const MESSAGE_ITEM_TYPE = Object.freeze({
@@ -91,6 +94,31 @@ function messageReferenceKeys(account, peer, ids) {
     }
   }
   return [...keys];
+}
+
+async function uploadEncryptedFile(url, encrypted, connectionSignal) {
+  const timeout = AbortSignal.timeout(CDN_UPLOAD_TIMEOUT_MS);
+  const signal = connectionSignal ? AbortSignal.any([timeout, connectionSignal]) : timeout;
+  for (let attempt = 1; ; attempt++) {
+    let response;
+    try {
+      response = await fetch(url, {
+        method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: encrypted, signal,
+      });
+    } catch (error) {
+      if (signal.aborted || !(error instanceof TypeError) || attempt === CDN_UPLOAD_ATTEMPTS) throw error;
+    }
+    if (response) {
+      const param = response.headers.get('x-encrypted-param');
+      await response.body?.cancel();
+      if (response.ok && param) return param;
+      if (!RETRYABLE_CDN_UPLOAD_STATUSES.has(response.status) || attempt === CDN_UPLOAD_ATTEMPTS) {
+        throw new Error(`Weixin CDN upload failed (HTTP ${response.status})`);
+      }
+    }
+    await sleepAbortable(300 * attempt, signal);
+    signal.throwIfAborted();
+  }
 }
 
 function normalizeOrigin(baseUrl) {
@@ -549,8 +577,9 @@ export class WeixinChannelDriver extends BaseChannelDriver {
             const items = Array.isArray(msg?.item_list) ? msg.item_list : [];
             const references = items.filter(item => item?.ref_msg).map(item => item.ref_msg);
             const quotes = references.map(ref => this.resolveQuote(senderId, ref));
+            const rawText = extractInboundText(items);
             const text = references.reduceRight((body, ref, index) => withQuote(body, ref, quotes[index].text),
-              extractInboundText(items));
+              rawText);
             // Index originals before awaiting downloads, preserving wire order within a poll.
             for (const item of items) {
               if (item?.msg_id && item.msg_id !== msg.message_id) this.rememberQuote(senderId, item.msg_id, [item]);
@@ -570,6 +599,7 @@ export class WeixinChannelDriver extends BaseChannelDriver {
               chatId: senderId,
               senderId,
               text,
+              ...(rawText !== text ? { commandText: rawText } : {}),
               ...(attachments.length > 0 ? { attachments } : {}),
               ...(quotedFileKeys.length ? { quotedFileKeys } : {}),
               messageId: String(msg?.message_id || ''),
@@ -629,6 +659,7 @@ export class WeixinChannelDriver extends BaseChannelDriver {
   }
 
   async sendFile({ chatId, file, replyContext }) {
+    const connectionSignal = this.abortController?.signal;
     const target = this.resolveRecipient(chatId, replyContext);
     const bytes = Buffer.from(file.dataBase64, 'base64');
     if (bytes.length > MAX_INBOUND_MEDIA_BYTES) throw new Error('Weixin file exceeds 15 MiB');
@@ -652,12 +683,8 @@ export class WeixinChannelDriver extends BaseChannelDriver {
     }
     const url = info.upload_full_url ||
       `${this.cdnBaseUrl}/upload?encrypted_query_param=${encodeURIComponent(info.upload_param)}&filekey=${filekey}`;
-    const upload = await fetch(url, {
-      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: encrypted,
-      signal: AbortSignal.timeout(CDN_DOWNLOAD_TIMEOUT_MS),
-    });
-    const param = upload.headers.get('x-encrypted-param');
-    if (!upload.ok || !param) throw new Error(`Weixin CDN upload failed (HTTP ${upload.status})`);
+    const param = await uploadEncryptedFile(url, encrypted, connectionSignal);
+    connectionSignal?.throwIfAborted();
     const media = { encrypt_query_param: param, aes_key: Buffer.from(key.toString('hex')).toString('base64'), encrypt_type: 1 };
     const item = isImage
       ? { type: MESSAGE_ITEM_TYPE.IMAGE, image_item: { media, mid_size: encrypted.length } }

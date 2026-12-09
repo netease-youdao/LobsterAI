@@ -2,7 +2,7 @@ import { configureStore } from '@reduxjs/toolkit';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { Provider } from 'react-redux';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 
 import { buildCoworkTurnUsage, CoworkTurnUsageStatus } from '../../../shared/cowork/llmTurnUsage';
 import { ModelPresetId } from '../../../shared/modelPresets/constants';
@@ -18,6 +18,7 @@ const renderTurn = (
   isStreamingTurn: boolean,
   showActivityIndicator = false,
   options: {
+    activityStartedAt?: number;
     artifacts?: Artifact[];
     enableMessageSpeech?: boolean;
     showCopyButtons?: boolean;
@@ -38,6 +39,7 @@ const renderTurn = (
       turn,
       isStreamingTurn,
       showActivityIndicator,
+      activityStartedAt: options.activityStartedAt,
       artifacts: options.artifacts,
       enableMessageSpeech: options.enableMessageSpeech,
       showCopyButtons: options.showCopyButtons,
@@ -46,6 +48,24 @@ const renderTurn = (
     }),
   }));
 };
+
+test('times manual context compaction from its start after a long idle period', () => {
+  const startedAt = Date.UTC(2026, 11, 3, 13, 42);
+  const messages: CoworkMessage[] = [
+    { id: 'question', type: 'user', content: 'Hello', timestamp: startedAt - 8 * 3_600_000 },
+    { id: 'reply', type: 'assistant', content: 'Hi', timestamp: startedAt - 7 * 3_600_000 },
+  ];
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(startedAt);
+    const render = () => renderTurn(messages, false, true, { activityStartedAt: startedAt });
+    expect(render()).not.toContain('tabular-nums flex-shrink-0 animate-fade-in');
+    vi.advanceTimersByTime(2_000);
+    expect(render()).toContain('>2s</span>');
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 const toolMessages = (id: string, timestamp: number): CoworkMessage[] => [
   {
@@ -170,10 +190,45 @@ test('keeps usage hidden while the turn is streaming', () => {
 test.each([
   { status: CoworkTurnUsageStatus.Pending, label: '积分计算中' },
   { status: CoworkTurnUsageStatus.Partial, label: '≥12.5 积分' },
-  { status: CoworkTurnUsageStatus.Failed, label: '积分消耗' },
+  { status: CoworkTurnUsageStatus.Failed, label: '积分获取失败' },
 ])('renders the $status usage entry without a reply', ({ status, label }) => {
   const html = renderTurn([{ ...userWithUsage, metadata: { turnUsage: { ...usage, status } } }], false);
   expect(html).toContain(label);
+});
+
+test('suppresses the orphan credit footer for a zero-completion failed turn without assistant output', () => {
+  const emptyFailedUsage = {
+    traceId,
+    status: CoworkTurnUsageStatus.Failed,
+    requestCount: 0,
+    failedRequestCount: 0,
+    models: [],
+    creditsUsed: 0,
+    uncachedInputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    observedCompletedRequests: 0,
+    updatedAt: 60_000,
+  };
+  const failedUser: CoworkMessage = {
+    id: 'failed-user-1',
+    type: 'user',
+    content: '还在吗',
+    timestamp: 1_000,
+    metadata: { model: 'lobsterai-server/gpt-6.1-sol-hc-YoudaoInner', turnUsage: emptyFailedUsage },
+  };
+  expect(renderTurn([failedUser], false)).toBe('');
+
+  const htmlWithError = renderTurn([
+    failedUser,
+    { id: 'err-1', type: 'system', content: '', timestamp: 2_000, metadata: { error: 'terminated' } },
+  ], false);
+  expect(htmlWithError).not.toContain('积分消耗');
+  expect(htmlWithError).not.toContain('积分获取失败');
+  expect(htmlWithError).not.toContain('class="cowork-message-meta ');
 });
 
 test('mounts a conversation turn containing only the user message and persisted usage', () => {
@@ -189,6 +244,36 @@ test('mounts a conversation turn containing only the user message and persisted 
     }),
   }));
   expect(html).toContain('12.5 积分');
+});
+
+test('does not mount a ghost assistant block for a zero-request failed usage placeholder', () => {
+  const store = configureStore({ reducer: {
+    auth: () => ({ creditQuotaSnapshot: null }),
+    enterpriseAccount: () => ({ context: null }),
+    kit: () => ({ installedKits: [] }),
+    cowork: () => ({ isStreaming: false }),
+  } });
+  const emptyFailedUser: CoworkMessage = {
+    ...userWithUsage,
+    metadata: {
+      turnOutcome: 'failed',
+      turnUsage: {
+        ...usage,
+        status: CoworkTurnUsageStatus.Failed,
+        requestCount: 0,
+        creditsUsed: 0,
+        totalTokens: 0,
+        observedCompletedRequests: 0,
+      },
+    },
+  };
+  const html = renderToStaticMarkup(React.createElement(Provider, { store,
+    children: React.createElement(ConversationTurnsView, {
+      messages: [emptyFailedUser], scrollContainerRef: React.createRef<HTMLDivElement>(),
+    }),
+  }));
+  expect(html).not.toContain('data-export-role="assistant-block"');
+  expect(html).not.toContain('积分获取失败');
 });
 
 test('a finished turn folds its process behind a duration line that keeps its arrow', () => {

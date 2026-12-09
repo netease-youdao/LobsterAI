@@ -27,6 +27,7 @@ export const LogReporterAction = {
   AboutAction: 'lobsterai_about_action',
   AccountMenuAction: 'lobsterai_account_menu_action',
   AppStarted: 'lobsterai_app_started',
+  ProcessMemorySnapshot: 'lobsterai_process_memory_snapshot',
   AppUninstalled: 'lobsterai_app_uninstalled',
   AppearanceSettingChanged: 'lobsterai_appearance_setting_changed',
   ArtifactPreviewAction: 'lobsterai_artifact_preview_action',
@@ -104,7 +105,6 @@ export const LogReporterAction = {
   PromptTemplateAction: 'lobsterai_prompt_template_action',
   ShortcutSettingChanged: 'lobsterai_shortcut_setting_changed',
   SidebarAction: 'lobsterai_sidebar_action',
-  SubscriptionTrialUnlockClick: 'lobsterai_subscription_trial_unlock_click',
   SkillAction: 'lobsterai_skill_action',
   SkillEnabled: 'lobsterai_skill_enabled',
   ScheduledTaskAction: 'lobsterai_scheduled_task_action',
@@ -150,6 +150,7 @@ export const LogReporterEntry = {
 
 export const LogReporterSource = {
   OpenClawChannel: 'openclaw_channel',
+  DshChannel: 'dsh_channel',
   SettingsExperimental: 'settings_experimental',
 } as const;
 

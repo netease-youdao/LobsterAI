@@ -7,19 +7,23 @@ import {
   CommandDangerLevel,
   CommandDangerReason,
 } from '../../../common/commandDanger';
+import { canAllowApprovalForSession, isSandboxApproval } from '../../../shared/cowork/approval';
 import {
   DSH_AGENT_RULES_TOOL,
-  DshApprovalPermissionAction,
-  DshPermissionPreset,
 } from '../../../shared/dshEngine/hostConstants';
-import type { DshPermissionPresetChangedDetail } from '../../services/dshHost';
-import type { CoworkPermissionResult } from '../../types/cowork';
 
 export type ApprovalDangerLevel = CommandDangerLevel;
+
+export interface CommandHighlightParts {
+  before: string;
+  match: string;
+  after: string;
+}
 
 export interface PermissionModalPresentation {
   title: string;
   summary: string;
+  riskNotice: string;
   modelNote: string;
   modelNoteLabel: string;
   targetLabel: string;
@@ -36,7 +40,6 @@ export interface PermissionModalPresentation {
   allowSessionLabel: string;
   allowSessionHint: string;
   canAllowForSession: boolean;
-  canSwitchFullAccess: boolean;
   technicalDetails: string;
 }
 
@@ -109,6 +112,62 @@ export function detectDangerFromCommand(command: string): {
 } {
   const { level, reason } = analyzeCommandDanger(command);
   return { level, reason };
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Locate the triggering dangerous segment inside a single-line command so the
+ * approval card can highlight it inline instead of repeating it in a separate
+ * warning box.
+ */
+export function splitCommandHighlight(
+  command: string,
+  snippet: string,
+): CommandHighlightParts | null {
+  if (!command || !snippet) return null;
+  const trimmed = snippet.trim();
+  if (!trimmed) return null;
+
+  const exactIndex = command.indexOf(trimmed);
+  if (exactIndex >= 0) {
+    return {
+      before: command.slice(0, exactIndex),
+      match: command.slice(exactIndex, exactIndex + trimmed.length),
+      after: command.slice(exactIndex + trimmed.length),
+    };
+  }
+
+  // `analyzeCommandDanger` clips very long snippets with a trailing ellipsis
+  // and collapses internal whitespace runs into single spaces.
+  const withoutEllipsis = trimmed.endsWith('…') ? trimmed.slice(0, -1).trimEnd() : trimmed;
+  if (withoutEllipsis.length >= 6) {
+    const prefixIndex = command.indexOf(withoutEllipsis);
+    if (prefixIndex >= 0) {
+      return {
+        before: command.slice(0, prefixIndex),
+        match: command.slice(prefixIndex, prefixIndex + withoutEllipsis.length),
+        after: command.slice(prefixIndex + withoutEllipsis.length),
+      };
+    }
+
+    const tokens = withoutEllipsis.split(/\s+/).filter(Boolean);
+    if (tokens.length > 1) {
+      const pattern = new RegExp(tokens.map(escapeRegExp).join('\\s+'));
+      const matched = pattern.exec(command);
+      if (matched && matched.index >= 0) {
+        return {
+          before: command.slice(0, matched.index),
+          match: matched[0],
+          after: command.slice(matched.index + matched[0].length),
+        };
+      }
+    }
+  }
+
+  return null;
 }
 
 function readString(input: Record<string, unknown>, ...keys: string[]): string {
@@ -208,10 +267,7 @@ export function buildPermissionModalPresentation(
   const workdir = readString(input, 'workdir', 'cwd')
     || (command ? extractCdDirectoryFromCommand(command) : '');
   const sandboxPermissions = readString(input, 'sandboxPermissions', 'sandbox_permissions');
-  const isSandboxEscalation = Boolean(
-    sandboxPermissions
-    || /sandbox|outside.*workspace|wider access/i.test(rawReason),
-  );
+  const isSandboxEscalation = isSandboxApproval(sandboxPermissions, rawReason);
 
   const detected = command
     ? analyzeCommandDanger(command)
@@ -305,15 +361,21 @@ export function buildPermissionModalPresentation(
     ? t('coworkApprovalAllowSessionHintScoped').replace('{scope}', dangerReasonText)
     : t('coworkApprovalAllowSessionHintGeneric');
 
-  const currentPreset = readString(input, 'permissionPreset');
-  const canAllowForSession = dangerLevel !== CommandDangerLevel.Destructive
-    && !isSandboxEscalation
-    && approvalScopeKey.length > 0;
-  const canSwitchFullAccess = !isAgentRulesTool && currentPreset !== DshPermissionPreset.FullAccess;
+  const canAllowForSession = canAllowApprovalForSession(approvalScopeKey, dangerLevel, isSandboxEscalation);
+
+  // One concise, non-redundant risk/context sentence for the approval card:
+  // destructive/caution commands surface their specific consequence directly
+  // instead of repeating the danger title across header and footer boxes.
+  const riskNotice = dangerLevel === CommandDangerLevel.Destructive
+    ? (dangerDetailText || t('coworkDestructiveOperation'))
+    : dangerLevel === CommandDangerLevel.Caution
+      ? (dangerDetailText || t('coworkCautionOperation'))
+      : summary;
 
   return {
     title,
     summary,
+    riskNotice,
     modelNote,
     modelNoteLabel,
     targetLabel,
@@ -330,58 +392,6 @@ export function buildPermissionModalPresentation(
     allowSessionLabel,
     allowSessionHint,
     canAllowForSession,
-    canSwitchFullAccess,
     technicalDetails: command ? '' : buildSanitizedTechnicalDetails(input),
   };
-}
-
-/**
- * Build the approval response and renderer preset-change event for clicking
- * "Switch to Full Access" inside `CoworkPermissionModal`.
- * Always scopes to the requesting session when `sessionId` is present so
- * `danger-full-access` never bleeds into other sessions or the global default.
- */
-export function buildSwitchFullAccessAction(
-  sessionId: string | null | undefined,
-  toolInput: unknown,
-): {
-  eventDetail: DshPermissionPresetChangedDetail;
-  response: CoworkPermissionResult;
-} {
-  const targetSessionId = typeof sessionId === 'string' && sessionId.trim()
-    ? sessionId.trim()
-    : undefined;
-  return {
-    eventDetail: {
-      preset: DshPermissionPreset.FullAccess,
-      ...(targetSessionId
-        ? { sessionId: targetSessionId }
-        : { defaultPreset: DshPermissionPreset.FullAccess }),
-    },
-    response: {
-      behavior: 'allow',
-      updatedInput: toolInput && typeof toolInput === 'object'
-        ? (toolInput as Record<string, unknown>)
-        : {},
-      updatedPermissions: [
-        {
-          type: DshApprovalPermissionAction.SetPermissionPreset,
-          preset: DshPermissionPreset.FullAccess,
-          ...(targetSessionId ? { sessionId: targetSessionId } : { global: true }),
-        },
-      ],
-    },
-  };
-}
-
-/** The winning response and the actual applied preset are independent confirmations. */
-export async function confirmFullAccessPreset(
-  action: ReturnType<typeof buildSwitchFullAccessAction>,
-  respond: (result: CoworkPermissionResult) => void | boolean | Promise<boolean>,
-  readPreset: (id?: string) => Promise<{ ok: boolean; preset: DshPermissionPreset; defaultPreset: DshPermissionPreset }>,
-): Promise<DshPermissionPresetChangedDetail | null> {
-  if (!await respond(action.response)) return null;
-  const actual = await readPreset(action.eventDetail.sessionId).catch(() => null);
-  return actual?.ok && actual.preset === DshPermissionPreset.FullAccess
-    ? { ...action.eventDetail, preset: actual.preset, defaultPreset: actual.defaultPreset } : null;
 }

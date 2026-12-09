@@ -70,6 +70,7 @@ describe('mcp-sync-helpers', () => {
         command: 'node',
         args: ['server.js'],
         env: { A: '1', B: '2' },
+        reconnect: { enabled: true, initialDelayMs: 1_000, maxDelayMs: 10_000, maxAttempts: 3 },
         startupTimeoutMs: 15_000,
         toolCallTimeoutMs: 90_000,
       });

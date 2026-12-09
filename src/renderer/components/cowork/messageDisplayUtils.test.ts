@@ -56,6 +56,7 @@ import {
   isActivityItemLive,
   isBashLikeToolName,
   isProcessOutputCheck,
+  isSessionResetMessage,
   isToolGroupSettled,
   isTransientActivityItem,
   parseActivityPlan,
@@ -129,6 +130,21 @@ test('orphan turn IDs stay unique across paged windows', () => {
   expect(firstWindow[0].id).toBe('orphan-assistant-window-one');
   expect(secondWindow[0].id).toBe('orphan-assistant-window-two');
   expect(secondWindow[0].id).not.toBe(firstWindow[0].id);
+});
+
+test('a leading partial turn keeps the same presentation identity when its user arrives', () => {
+  const user: CoworkMessage = { id: 'user', type: 'user', content: 'question', timestamp: 1 };
+  const tool: CoworkMessage = { id: 'tool', type: 'tool_use', content: 'read', timestamp: 2 };
+  const answer: CoworkMessage = { id: 'answer', type: 'assistant', content: 'done', timestamp: 3 };
+  const context = { leadingTurnUsage: { userMessageId: user.id, turnUsage: null } };
+  for (const window of [[tool], [answer], [tool, answer], [user, tool, answer]]) {
+    const [turn] = buildConversationTurns(buildDisplayItems(window), context);
+    expect(turn.presentationId ?? turn.id).toBe(user.id);
+  }
+  const notice: CoworkMessage = { id: 'compact', type: 'system', content: '', timestamp: 4,
+    metadata: { kind: CoworkSystemMessageKind.ContextCompaction, mode: ContextCompactionMode.Manual } };
+  const split = buildConversationTurns(buildDisplayItems([answer, notice, { ...answer, id: 'after' }]), context);
+  expect(split.map(turn => turn.presentationId ?? turn.id)).toEqual([user.id, 'orphan-compact']);
 });
 
 test('tool result display still formats small JSON output', () => {
@@ -1426,4 +1442,29 @@ test('recognizes DSH job_output, job_list, and job_kill tools alongside legacy p
     windowEntry(3, activityToolItem('pwsh-2', 'pwsh', undefined, { command: 'curl http://localhost:5173' })),
   ]);
   expect(liveWindow.recent.map((entry) => entry.index)).toEqual([0, 3]);
+});
+
+test('SessionReset system message renders as its own standalone divider turn', () => {
+  const resetMessage: CoworkMessage = {
+    id: 'sys-reset-1',
+    type: 'system',
+    content: '',
+    timestamp: 3,
+    metadata: { kind: CoworkSystemMessageKind.SessionReset },
+  };
+  expect(isSessionResetMessage(resetMessage)).toBe(true);
+
+  const turns = buildConversationTurns(buildDisplayItems([
+    { id: 'u1', type: 'user', content: 'before', timestamp: 1 },
+    { id: 'a1', type: 'assistant', content: 'reply before', timestamp: 2 },
+    resetMessage,
+    { id: 'u2', type: 'user', content: 'after', timestamp: 4 },
+    { id: 'a2', type: 'assistant', content: 'reply after', timestamp: 5 },
+  ]));
+
+  expect(turns).toHaveLength(3);
+  expect(turns[1].userMessage).toBeNull();
+  expect(getVisibleAssistantItems(turns[1].assistantItems)).toEqual([
+    { type: 'system', message: resetMessage },
+  ]);
 });

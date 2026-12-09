@@ -213,6 +213,13 @@ export class TelegramChannelDriver extends BaseChannelDriver {
     const { text, attachments } = await this.extractInboundPayload(msg, signal);
     if (!text && attachments.length === 0) return;
 
+    const botUsername = String(this.botInfo?.username || '').trim();
+    let commandText = String(msg?.text || msg?.caption || '').trim();
+    if (botUsername && commandText) {
+      const mentionPrefix = new RegExp(`^@${botUsername.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\s+|$)`, 'i');
+      commandText = commandText.replace(mentionPrefix, '').trim();
+    }
+
     // A regular group's reply can also carry message_thread_id. Only a
     // forum topic has its own conversation identity in OpenClaw.
     const isForum = isGroup && (msg.chat.is_forum || msg.is_topic_message);
@@ -224,6 +231,8 @@ export class TelegramChannelDriver extends BaseChannelDriver {
       senderId,
       senderName: msg.from?.username || msg.from?.first_name || senderId,
       text,
+      ...(commandText !== text ? { commandText } : {}),
+      ...(botUsername ? { botUsername } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
       // Telegram allocates message numbers independently in each chat.
       messageId: msg.message_id == null ? undefined : `${chatId}:${msg.message_id}`,

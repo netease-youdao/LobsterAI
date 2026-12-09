@@ -7,14 +7,12 @@
 import { randomUUID } from 'crypto';
 import { EventEmitter } from 'events';
 
-import {
-  ContextOverflowFailureCode,
-  ContextOverflowRecoveryOutcome,
-} from '../../../common/coworkErrorClassify';
+import { ContextOverflowFailureCode } from '../../../common/coworkErrorClassify';
 import {
   ContextCompactionMode,
   ContextCompactionStatus,
   CoworkSystemMessageKind,
+  ModelReconnectStatus,
 } from '../../../common/coworkSystemMessages';
 import type { OpenClawSessionPatch } from '../../../common/openclawSession';
 import { StagedAttachmentKind } from '../../../shared/attachments/constants';
@@ -23,7 +21,7 @@ import {
   CleanupCapabilityKind,
   DECISION_MODEL_JEV_ITEM_ID,
 } from '../../../shared/contextCleanup/constants';
-import type { ApprovalDecisionOptions, ApprovalReconcileOptions, DualApprovalConfiguration } from '../../../shared/cowork/approval';
+import type { ApprovalDecisionOptions, ApprovalReconcileOptions, RemoteInteractionConfiguration } from '../../../shared/cowork/approval';
 import {
   BrowserAnnotationScreenshotStatus,
   buildBrowserAnnotationPromptSection,
@@ -38,11 +36,8 @@ import { CoworkBtwStatus } from '../../../shared/cowork/btw';
 import {
   ASK_USER_QUESTION_TOOL_NAME,
   CoworkSessionSource,
+  desktopSubmissionMessageId,
 } from '../../../shared/cowork/constants';
-import {
-  buildCoworkErrorDetail,
-  type CoworkErrorDetail,
-} from '../../../shared/cowork/errorDetail';
 import type { CoworkGoal } from '../../../shared/cowork/goal';
 import { CoworkGoalStatus } from '../../../shared/cowork/goal';
 import {
@@ -107,8 +102,10 @@ import {
   submitDshPromptWithStagedAttachments,
 } from '../attachments/dshPromptAttachmentHelper';
 import { analyzeCommandDanger } from '../commandSafety';
+import { retiredDesktopSessionKey } from '../cowork/legacySessionContinuation';
 import type { CoworkMessageEditStore } from '../coworkMessageEditStore';
 import type { CoworkMessageVersionStore } from '../coworkMessageVersionStore';
+import { requestsNoTodoUpdates } from '../coworkSystemPrompt';
 import { resolveSelectedSkillIdsForTurn } from '../dsh/dshAgentSync';
 import { DshDesktopStop } from '../dsh/dshDesktopStop';
 import { isGoalCommandPrompt, withLocalGoalCommand } from '../dsh/dshGoalPrompt';
@@ -123,7 +120,7 @@ import type {
 } from '../dsh/dshHostManager';
 import { buildDshMediaTurnInstruction } from '../dsh/dshMediaGenerationTool';
 import { pendingModelBinding } from '../dsh/dshPendingModelBinding';
-import { DshRemoteInteractions } from '../dsh/dshRemoteInteractions';
+import { canRegisterDshInteraction, DshRemoteInteractions } from '../dsh/dshRemoteInteractions';
 import { dshCommittedReplyMetadata, dshToolResultMetadata } from '../dsh/dshRemoteResultMetadata';
 import { applyDshTranscriptPage } from '../dsh/dshRemoteTranscript';
 import { DshRemoteTurnEvidence, DshRemoteTurnStatus } from '../dsh/dshRemoteTurnEvidence';
@@ -145,6 +142,8 @@ import {
   type DshWaterfallEvent,
   type DshWaterfallOutcome,
 } from '../dsh/dshTypertClient';
+import { LocalDshExcludedReason } from '../dsh/localDshSessionBindingStore';
+import { isSafeDshSessionDirName } from '../dsh/localDshSessionDeletions';
 import { createCoworkLlmTrace } from '../llmTrace';
 import { registerLlmUsageContext } from '../llmUsageContext';
 import {
@@ -153,7 +152,22 @@ import {
 } from './coworkContinuityCapsule';
 import type { DshExternalSessionSync } from './dshExternalSessionSync';
 import { DshMessageEditCoordinator } from './dshMessageEdit';
+import {
+  buildPersistedDshErrorMetadata,
+  DSH_CONTEXT_OVERFLOW_MESSAGE_PATTERN,
+  formatDshTurnFailure,
+  type FormattedDshTurnFailure,
+  parseDshLlmRetryEvent,
+  shouldSettleDshReconnectAsFailed,
+  TurnAutoCompactionOutcome,
+} from './dshTurnFailure';
 import { toPersistedMediaReferences } from './messageEditMedia';
+import {
+  applyModelRetryEvent,
+  buildModelReconnectMetadata,
+  getModelReconnectContent,
+  type ModelReconnectState,
+} from './modelReconnect';
 import type { CoworkSteerDispatch } from './types';
 import type {
   CoworkContextUsage,
@@ -216,6 +230,7 @@ export interface DshCoworkStorePort {
       metadata?: Record<string, unknown>;
     },
     timestamp?: number,
+    options?: { id?: string },
   ): CoworkMessage;
   updateMessageContent(
     sessionId: string,
@@ -236,6 +251,7 @@ export interface DshCoworkStorePort {
     },
   ): void;
   getContinuityCapsule?(sessionId: string): CoworkContinuityCapsule | null;
+  deleteContinuityCapsules?(sessionIds: string[]): void;
 }
 
 export interface DshModelSelection {
@@ -318,68 +334,33 @@ export interface TranslatedDshGoalCommand {
   objective?: string;
 }
 
-const TurnAutoCompactionOutcome = {
-  None: 'none',
-  Completed: 'completed',
-  Failed: 'failed',
-} as const;
-type TurnAutoCompactionOutcome =
-  typeof TurnAutoCompactionOutcome[keyof typeof TurnAutoCompactionOutcome];
-
-const DSH_CONTEXT_OVERFLOW_MESSAGE_PATTERN =
-  /context[_ ]?overflow|context_window_exceeded|lobsterai context preflight|lobster-preflight-context-overflow/i;
-
 interface ExtractedTurnEndError {
   message: string;
   code?: string;
 }
 
-export function formatDshTurnFailure(params: {
-  message: string;
-  code?: string | null;
-  autoCompactionOutcome: TurnAutoCompactionOutcome;
-  autoCompactionError?: string | null;
-}): { errorText: string; errorDetail?: CoworkErrorDetail } {
-  const rawMessage = params.message.trim();
-  const normalizedCode = typeof params.code === 'string' && params.code.trim().length > 0
-    ? params.code.trim()
-    : undefined;
-  const isContextOverflow =
-    normalizedCode === ContextOverflowFailureCode.ContextWindowExceeded
-    || DSH_CONTEXT_OVERFLOW_MESSAGE_PATTERN.test(rawMessage);
-  if (!isContextOverflow) {
-    return { errorText: rawMessage };
-  }
+export { formatDshTurnFailure };
 
-  let errorText: string;
-  let failoverReason: string;
-  if (params.autoCompactionOutcome === TurnAutoCompactionOutcome.Failed) {
-    errorText = `[${ContextOverflowFailureCode.ContextWindowExceeded}:${ContextOverflowRecoveryOutcome.CompactionFailed}] ${rawMessage}`;
-    failoverReason = ContextOverflowRecoveryOutcome.CompactionFailed;
-  } else if (params.autoCompactionOutcome === TurnAutoCompactionOutcome.Completed) {
-    errorText = `[${ContextOverflowFailureCode.ContextWindowExceeded}:${ContextOverflowRecoveryOutcome.StillTooLarge}] ${rawMessage}`;
-    failoverReason = ContextOverflowRecoveryOutcome.StillTooLarge;
-  } else {
-    errorText = `[${ContextOverflowFailureCode.ContextWindowExceeded}] ${rawMessage}`;
-    failoverReason = ContextOverflowFailureCode.ContextWindowExceeded;
-  }
+const DSH_SETTLED_ACTIVE_TURN_GRACE_MS = 500;
+const DSH_TERMINAL_TURN_STATUSES = new Set<string>([
+  DshRemoteTurnStatus.Succeeded,
+  DshRemoteTurnStatus.Failed,
+  DshRemoteTurnStatus.Cancelled,
+  DshRemoteTurnStatus.Interrupted,
+]);
+type DshTerminalTurnStatus =
+  | typeof DshRemoteTurnStatus.Succeeded
+  | typeof DshRemoteTurnStatus.Failed
+  | typeof DshRemoteTurnStatus.Cancelled
+  | typeof DshRemoteTurnStatus.Interrupted;
+const isDshTerminalTurnStatus = (status: unknown): status is DshTerminalTurnStatus =>
+  typeof status === 'string' && DSH_TERMINAL_TURN_STATUSES.has(status);
 
-  const compactionErrorPreview =
-    typeof params.autoCompactionError === 'string' && params.autoCompactionError.trim().length > 0
-      ? params.autoCompactionError.trim().slice(0, 200)
-      : undefined;
-
-  const errorDetail = buildCoworkErrorDetail({
-    rawErrorMessage: rawMessage,
-    displayMessage: errorText,
-    metadata: {
-      providerErrorType: normalizedCode ?? ContextOverflowFailureCode.ContextWindowExceeded,
-      failoverReason,
-      ...(compactionErrorPreview ? { providerErrorMessagePreview: compactionErrorPreview } : {}),
-    },
-  });
-
-  return { errorText, errorDetail };
+interface PendingSettledRelease {
+  checks: Array<() => void>;
+  removeDesktopStop: boolean;
+  emitRunTermination: boolean;
+  promise: Promise<boolean>;
 }
 
 interface ActiveTurnState {
@@ -426,6 +407,9 @@ interface ActiveTurnState {
   turnCompleted: boolean;
   turnError: string | null;
   turnErrorCode: string | null;
+  provider?: string;
+  model?: string;
+  modelReconnect?: ModelReconnectState;
   autoCompactionOutcome: TurnAutoCompactionOutcome;
   autoCompactionError: string | null;
   /** Earliest durable seq where this turn's prompt entered DSH (`agent/inbox/spliced`). */
@@ -447,6 +431,9 @@ interface ActiveTurnState {
   awaitingInteractionResume?: boolean;
   /** Latest in-flight context usage refresh kicked off by assistant/message or compaction/end. */
   pendingContextUsageRefresh: Promise<void> | null;
+  streamFinished: Promise<void>;
+  resolveStreamFinished: () => void;
+  releasingSettlement?: PendingSettledRelease;
 }
 
 interface CancelledTurnRecord {
@@ -876,6 +863,21 @@ function truncateBridgeText(text: string, maxChars: number): string {
   return text.slice(0, maxChars).trimEnd();
 }
 
+export function sliceMessagesAfterLastReset(
+  messages: readonly CoworkMessage[] | undefined,
+): { hasResetBoundary: boolean; messages: CoworkMessage[] } {
+  if (!messages || messages.length === 0) {
+    return { hasResetBoundary: false, messages: [] };
+  }
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (msg.type === 'system' && msg.metadata?.kind === CoworkSystemMessageKind.SessionReset) {
+      return { hasResetBoundary: true, messages: messages.slice(i + 1) };
+    }
+  }
+  return { hasResetBoundary: false, messages: [...messages] };
+}
+
 /**
  * Build a compact one-time context bridge prefix when resuming a historical
  * OpenClaw session inside DSH for the first time ("Lazy Context Bridge").
@@ -1051,12 +1053,12 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   private readonly sessionPermissionPresets = new Map<string, DshPermissionPreset>();
   private readonly sessionUnlockedCapabilities = new Map<string, Set<DshProgressiveCapability>>();
   private readonly sessionThinkingLevels = new Map<string, string>();
-  private receiptCapable = false;
+  private receiptCapable: boolean | undefined;
   private turnEvidenceCapable = false;
   private capabilityProbe?: Promise<boolean>;
   private capabilityRetry?: ReturnType<typeof setTimeout>;
   private decisions?: DshRemoteInteractions;
-  private dualConfiguration: DualApprovalConfiguration = { enabled: false, projectionSupported: false };
+  private dualConfiguration: RemoteInteractionConfiguration = { enabled: false, projectionSupported: false, questionsEnabled: false };
   private readonly remoteEvidence = new DshRemoteTurnEvidence(
     () => this.store, () => this.hostManager.isReady() || this.hostManager.hasLiveHost?.() ? this.hostManager.getClient() : null,
     (id, nativeId, requestId, events) => {
@@ -1071,6 +1073,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   );
   private readonly desktopStops = new DshDesktopStop({
     store: () => this.store.remote, owner: () => this.store.remoteCreationOwner?.() ?? null,
+    runSessionTransaction: operation => this.store.runSessionTransaction(operation),
     client: () => this.hostManager.isReady() || this.hostManager.hasLiveHost?.() ? this.hostManager.getClient() : null,
     route: () => this.store.desktopStopRoute?.() ?? '',
     evidence: this.remoteEvidence,
@@ -1081,18 +1084,28 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       this.store.remote!.updateRun(id, status);
       // A natural completion can beat the stop. The original stream must still
       // commit its remaining content and usage before the UI releases the turn.
+      // Schedule a bounded fallback release in case the local follow stream is
+      // orphaned (e.g. waiting on a subagent notice that will never arrive).
       if (turn && local !== 'idle') {
-        this.store.remote!.afterCommit(() => this.emit('runTermination', id, requestId, status));
+        this.store.remote!.afterCommit(() => {
+          this.emit('runTermination', id, requestId, status);
+          void this.releaseSettledActiveTurn(turn, status, {
+            beforeCommit: () => turn.checkAccess?.(),
+          }).catch((): void => undefined);
+        });
         return;
       }
       this.store.updateSession(id, { status: local });
       this.store.remote!.afterCommit(() => {
         if (turn && this.activeTurns.get(id) === turn) {
           this.activeTurns.delete(id);
+          turn.disarmedBetweenRounds = false;
           turn.abortController.abort();
+          turn.resolveStreamFinished();
           this.finalizeActiveThinkingMessage(turn);
           this.finalizeActiveAssistantMessage(turn);
           this.discardReusableMessages(turn);
+          this.streamUpdateThrottler.clearSession(id);
           this.cancelPendingInteractionsForSession(id);
           this.decisions?.closeTurn(id, requestId);
           if (local === 'idle') this.emit('sessionStopped', id, { runIds: [turn.dshSessionId], startedAt: turn.startedAt,
@@ -1147,6 +1160,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         fork: async (id, atSeq) => (await this.forkDshSession(id, atSeq)).storedSessionId,
         send: (id, prompt, options) => this.continueSession(id, prompt, options),
         bindingChanged: id => this.refreshMessageVersionBinding(id),
+        beginPendingBinding: sourceDshSessionId => (
+          this.externalSessionSync?.beginPendingBinding(sourceDshSessionId) ?? (() => undefined)
+        ),
       });
     }
   }
@@ -1271,11 +1287,13 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       selectedTextSnippets: options.selectedTextSnippets,
       browserAnnotations: options.browserAnnotations,
       systemPrompt: options.systemPrompt,
+      skipTodoUpdates: options.skipTodoUpdates,
       confirmationMode: options.confirmationMode ?? 'modal',
       autoApprove: options.autoApprove,
       imageAttachments: options.imageAttachments,
       stagedAttachments: options.stagedAttachments,
       mediaInstruction: buildDshMediaTurnInstruction(options.mediaSelection, options.mediaReferences, options.workflowKind),
+      bindMediaTurn: options.bindMediaTurn,
       mediaReferences: options.mediaReferences,
       localMediaAttachments: options.localMediaAttachments,
       agentId: options.agentId,
@@ -1290,6 +1308,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   ): Promise<void> {
     await withLocalGoalCommand(sessionId, prompt, () => this.runTurn(sessionId, prompt, {
       isContinue: true,
+      fileBaseline: options.fileBaseline,
       imSessionTitle: options.imSessionTitle,
       imDeliveryInstruction: options.imDeliveryInstruction,
       retryContext: this.retryContext(options),
@@ -1305,10 +1324,12 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       selectedTextSnippets: options.selectedTextSnippets,
       browserAnnotations: options.browserAnnotations,
       systemPrompt: options.systemPrompt,
+      skipTodoUpdates: options.skipTodoUpdates,
       confirmationMode: 'modal',
       imageAttachments: options.imageAttachments,
       stagedAttachments: options.stagedAttachments,
       mediaInstruction: buildDshMediaTurnInstruction(options.mediaSelection, options.mediaReferences, options.workflowKind),
+      bindMediaTurn: options.bindMediaTurn,
       mediaReferences: options.mediaReferences,
       localMediaAttachments: options.localMediaAttachments,
     }));
@@ -1331,6 +1352,13 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
   hasPendingMessageEdit(sessionId: string): boolean {
     return this.messageEditing?.pending(sessionId) ?? false;
+  }
+
+  bindContinuedDesktopSession(id: string, oldNative: string): void {
+    this.remoteEvidence.stopObservation(id);
+    this.externalSessionSync?.stopPassiveFollow(oldNative);
+    this.liveProjectionsByDshSession.delete(oldNative);
+    this.refreshMessageVersionBinding(id);
   }
 
   private refreshMessageVersionBinding(sessionId: string): void {
@@ -1361,6 +1389,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     if (!sid) return false;
     return (
       this.internalDshSessionIds.has(sid)
+      || Boolean(this.store.remote?.get(retiredDesktopSessionKey(sid)))
       || this.remoteEvidence.isRollbackSource(sid)
       || Boolean(this.sideChatManager?.resolveSideChatOwner(sid))
       || Boolean(this.subagentSessions?.getOwningSessionId(sid))
@@ -1381,6 +1410,20 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       const oldest = this.internalDshSessionIds.values().next().value;
       if (typeof oldest === 'string') this.internalDshSessionIds.delete(oldest);
       else break;
+    }
+  }
+
+  private async deleteRetiredDshSessionFiles(dshSessionId: string): Promise<void> {
+    const sid = stripDshSessionPrefix(dshSessionId).trim();
+    if (!sid || !isSafeDshSessionDirName(sid)) return;
+    if (this.externalSessionSync?.isDshHistoryStillReferenced?.(sid)) return;
+    try {
+      const result = await this.hostManager.deleteSessionFiles(sid);
+      if (!result || result.skipped !== true) {
+        this.externalSessionSync?.markExcludedFileCleanupCompleted(sid);
+      }
+    } catch {
+      // Excluded record remains pending cleanup and will retry on next connect.
     }
   }
 
@@ -1552,7 +1595,10 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     });
     if (!res.sessionId || res.sessionId === sourceDshId) throw new Error('DSH returned an invalid fork identity');
     const discard = async () => {
+      this.trackInternalDshSessionId(res.sessionId);
+      this.externalSessionSync?.excludeDshSession(res.sessionId, LocalDshExcludedReason.SessionDeleted);
       await client.callOps(DshOpsAction.DeleteSessionFiles, { sessionId: res.sessionId }, AbortSignal.timeout(4_000));
+      this.externalSessionSync?.markExcludedFileCleanupCompleted(res.sessionId);
     };
     return {
       discard,
@@ -1851,13 +1897,15 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
   async compactContext(
     sessionId: string,
+    startedAt = Date.now(),
   ): Promise<{ compacted: boolean; reason?: string; usage?: CoworkContextUsage | null }> {
     const dshSessionId = this.resolveExistingDshSessionId(sessionId);
     if (!dshSessionId) {
       return { compacted: false, reason: 'Session has no active DSH history yet' };
     }
     const client = await this.ensureReadyClient();
-    this.emit('contextMaintenance', sessionId, true);
+    const manualRequest = { requestId: randomUUID(), startedAt };
+    this.emit('contextMaintenance', sessionId, true, manualRequest);
     try {
       const execution = await client.executeCommand({
         agentId: dshSessionId,
@@ -1909,7 +1957,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
       return { compacted: true, usage };
     } finally {
-      this.emit('contextMaintenance', sessionId, false);
+      this.emit('contextMaintenance', sessionId, false, manualRequest);
     }
   }
 
@@ -1970,14 +2018,15 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         staged.clear(nativeId);
       });
 
+      const resetSlice = sliceMessagesAfterLastReset(priorMessages);
       const hasLegacyHistory = Boolean(
-        priorMessages.length > 0
+        resetSlice.messages.length > 0
         || session.goal
-        || (session.claudeSessionId && !isDshBackedSessionId(session.claudeSessionId)),
+        || (!resetSlice.hasResetBoundary && session.claudeSessionId && !isDshBackedSessionId(session.claudeSessionId)),
       );
       if (hasLegacyHistory) {
-        const capsule = this.store.getContinuityCapsule?.(sessionId) ?? null;
-        lazyBridgePrefix = buildLazyContextBridgePrefix(capsule, priorMessages, session.goal);
+        const capsule = resetSlice.hasResetBoundary ? null : (this.store.getContinuityCapsule?.(sessionId) ?? null);
+        lazyBridgePrefix = buildLazyContextBridgePrefix(capsule, resetSlice.messages, session.goal);
       }
       boundFreshSession = true;
     }
@@ -2021,12 +2070,14 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       && !this.activeTurns.has(sessionId);
 
     let llmTraceId = '';
+    let goalModelSelection: DshModelSelection | null = null;
     if (boundFreshSession || willStartGoalTurn) {
       const llmTrace = createCoworkLlmTrace();
       llmTraceId = llmTrace.traceId;
       const modelSelection = this.resolveModelSelection
         ? await this.resolveModelSelection(sessionId, session.modelOverride, undefined, checkAccess)
         : null;
+      goalModelSelection = modelSelection;
       checkAccess?.();
       if (!modelSelection?.isDshPluginModel) {
         registerLlmUsageContext(llmTrace.traceId, sessionId, translated.line, {
@@ -2100,6 +2151,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         cancelledDshTurnNumber: cancelledTurnNumber,
         goalArmed: true, checkAccess,
         currentGoal: currentDshGoal,
+        provider: goalModelSelection?.provider,
+        model: goalModelSelection?.model,
       });
       this.activeTurns.set(sessionId, turn);
       this.store.updateSession(sessionId, { status: 'running' });
@@ -2196,10 +2249,20 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     const createdAt = Date.now();
 
     void (async () => {
+      let btwSessionId: string | null = null;
+      let cleanedUpBtwFiles = false;
       try {
-        const forked = await client.forkSession({ sessionId: sourceDshId });
-        const btwSessionId = forked.sessionId;
-        this.trackInternalDshSessionId(btwSessionId);
+        const finishBinding = this.externalSessionSync?.beginPendingBinding(sourceDshId);
+        try {
+          const forked = await client.forkSession({ sessionId: sourceDshId });
+          btwSessionId = forked.sessionId;
+          this.trackInternalDshSessionId(btwSessionId);
+          this.externalSessionSync?.excludeDshSession(btwSessionId, LocalDshExcludedReason.Btw, {
+            coworkSessionId: sessionId,
+          });
+        } finally {
+          finishBinding?.();
+        }
         const chunks: string[] = [];
         const followStream = client.followSession<Record<string, unknown>>(
           {
@@ -2247,7 +2310,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
             }
           }
         }
-        await this.hostManager.deleteSessionFiles(btwSessionId).catch((): void => undefined);
+        cleanedUpBtwFiles = true;
+        await this.deleteRetiredDshSessionFiles(btwSessionId);
         this.emit('btwResult', sessionId, {
           runId,
           sessionId,
@@ -2271,6 +2335,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           completedAt: Date.now(),
         });
       } finally {
+        if (btwSessionId && !cleanedUpBtwFiles) {
+          void this.deleteRetiredDshSessionFiles(btwSessionId);
+        }
         this.btwAbortControllers.delete(runId);
       }
     })();
@@ -2335,7 +2402,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     ]).then(([health, receipt]) => {
       if (this.wiredClient !== client) return false;
       const turns = health.status === 'fulfilled' && health.value?.remoteTurnEvidenceVersion === 1;
-      const decisions = receipt.status === 'fulfilled' && receipt.value;
+      const decisions = receipt.status === 'fulfilled' ? receipt.value : undefined;
       const changed = this.turnEvidenceCapable !== turns || this.receiptCapable !== decisions;
       this.turnEvidenceCapable = turns;
       this.receiptCapable = decisions;
@@ -2355,9 +2422,10 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     this.capabilityProbe = operation;
     return operation;
   }
-  supportsDualApproval(): boolean { return this.receiptCapable && this.hostManager.isReady(); }
+  remoteQuestionCapability(): boolean | undefined { return this.hostManager.isReady() ? this.receiptCapable : undefined; }
+  supportsDualApproval(): boolean { return this.remoteQuestionCapability() === true; }
   supportsRemoteQuestions(): boolean { return this.supportsDualApproval(); }
-  configureDualApproval(configuration: DualApprovalConfiguration): void {
+  configureDualApproval(configuration: RemoteInteractionConfiguration): void {
     this.dualConfiguration = configuration;
     this.decisions?.configure(configuration);
   }
@@ -2434,6 +2502,155 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     }, () => this.emit(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, sessionId, snapshot.runId!), beforeApply);
   }
 
+  async reconcileTerminalActiveTurn(
+    sessionId: string,
+    gatewayRunId: string,
+    status: DshTerminalTurnStatus,
+    beforeApply?: () => void,
+  ): Promise<boolean> {
+    const turn = this.activeTurns.get(sessionId);
+    if (!turn || turn.requestId !== gatewayRunId) return false;
+    try {
+      return await this.releaseSettledActiveTurn(turn, status, {
+        beforeCommit: () => {
+          beforeApply?.();
+          turn.checkAccess?.();
+        },
+        removeDesktopStop: true,
+        emitRunTermination: true,
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  private async releaseSettledActiveTurn(
+    turn: ActiveTurnState,
+    status: DshTerminalTurnStatus,
+    options?: {
+      beforeCommit?: () => void;
+      removeDesktopStop?: boolean;
+      emitRunTermination?: boolean;
+    },
+  ): Promise<boolean> {
+    const sessionId = turn.coworkSessionId;
+    if (this.activeTurns.get(sessionId) !== turn) return false;
+    if (turn.releasingSettlement) {
+      if (options?.beforeCommit) turn.releasingSettlement.checks.push(options.beforeCommit);
+      if (options?.removeDesktopStop) turn.releasingSettlement.removeDesktopStop = true;
+      if (options?.emitRunTermination) turn.releasingSettlement.emitRunTermination = true;
+      return turn.releasingSettlement.promise;
+    }
+    const pending: PendingSettledRelease = {
+      checks: options?.beforeCommit ? [options.beforeCommit] : [],
+      removeDesktopStop: Boolean(options?.removeDesktopStop),
+      emitRunTermination: Boolean(options?.emitRunTermination),
+      promise: Promise.resolve(false),
+    };
+    pending.promise = (async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          turn.streamFinished,
+          new Promise<void>(resolve => {
+            timer = setTimeout(resolve, DSH_SETTLED_ACTIVE_TURN_GRACE_MS);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (this.activeTurns.get(sessionId) !== turn) return false;
+      const runChecks = () => {
+        for (const check of pending.checks) check();
+      };
+      runChecks();
+      if (this.activeTurns.get(sessionId) !== turn) return false;
+      this.settleStalledActiveTurn(turn, status, {
+        beforeCommit: runChecks,
+        removeDesktopStop: pending.removeDesktopStop,
+        emitRunTermination: pending.emitRunTermination,
+      });
+      return true;
+    })().finally(() => {
+      if (turn.releasingSettlement === pending) {
+        turn.releasingSettlement = undefined;
+      }
+    });
+    turn.releasingSettlement = pending;
+    return pending.promise;
+  }
+
+  private settleStalledActiveTurn(
+    turn: ActiveTurnState,
+    status: DshTerminalTurnStatus,
+    options?: {
+      beforeCommit?: () => void;
+      removeDesktopStop?: boolean;
+      emitRunTermination?: boolean;
+    },
+  ): void {
+    const sessionId = turn.coworkSessionId;
+    const local: CoworkSessionStatus = status === DshRemoteTurnStatus.Succeeded
+      ? 'completed'
+      : status === DshRemoteTurnStatus.Failed
+        ? 'error'
+        : 'idle';
+    const finalize = () => {
+      if (this.activeTurns.get(sessionId) === turn) {
+        this.activeTurns.delete(sessionId);
+        turn.disarmedBetweenRounds = false;
+        turn.abortController.abort(new Error('Turn settled from durable host state'));
+        turn.resolveStreamFinished();
+        this.finalizeActiveThinkingMessage(turn);
+        this.finalizeActiveAssistantMessage(turn);
+        this.discardReusableMessages(turn);
+        this.streamUpdateThrottler.clearSession(sessionId);
+        this.cancelPendingInteractionsForSession(sessionId);
+        this.decisions?.closeTurn(sessionId, turn.requestId);
+        if (status === DshRemoteTurnStatus.Interrupted) {
+          this.setDeliveryOutcome(sessionId, turn.userMessageId, DshDeliveryOutcome.Interrupted);
+        }
+      }
+      this.emit('sessionStatus', sessionId, local);
+      if (local === 'completed') {
+        this.emit('complete', sessionId, formatStoredDshSessionId(turn.dshSessionId));
+      } else if (local === 'error') {
+        this.emit('error', sessionId, turn.turnError ?? t('remoteExecutionFailed'));
+      } else {
+        this.emit('sessionStopped', sessionId, {
+          runIds: [turn.dshSessionId],
+          startedAt: turn.startedAt,
+          ...(turn.userMessageId ? { userMessageId: turn.userMessageId } : {}),
+          traceId: turn.traceId,
+        });
+      }
+      if (options?.emitRunTermination) {
+        this.emit('runTermination', sessionId, turn.hasSubmissionEvidence ? (turn.requestId ?? '') : '', status);
+      }
+    };
+    this.store.runSessionTransaction(() => {
+      options?.beforeCommit?.();
+      if (this.activeTurns.get(sessionId) !== turn) throw new Error('Active turn already settled');
+      if (this.store.remote) {
+        this.store.remote.updateRun(sessionId, status);
+        if (options?.removeDesktopStop && turn.requestId) {
+          const stopIntent = this.store.remote.get<{ requestId?: string }>(`desktopStop:${sessionId}`);
+          if (stopIntent?.requestId === turn.requestId) {
+            this.store.remote.remove(`desktopStop:${sessionId}`);
+          }
+        }
+      }
+      this.store.updateSession(sessionId, { status: local });
+      if (this.store.remote) {
+        this.store.remote.afterCommit(finalize);
+      }
+    });
+    if (!this.store.remote) {
+      finalize();
+    }
+  }
+
   querySessionRecovery(sessionId: string, requestId?: string, _writerPid?: number, beforeApply?: () => void) {
     return this.remoteEvidence.query(sessionId, requestId, this.activeTurns.has(sessionId) ? undefined : beforeApply, true);
   }
@@ -2446,14 +2663,33 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     const turn = this.activeTurns.get(sessionId);
     const run = this.store.remote?.run(sessionId);
     const binding = this.remoteEvidence.binding(sessionId, turn?.requestId);
-    if (binding && (turn?.hasSubmissionEvidence || run && !([DshRemoteTurnStatus.Succeeded, DshRemoteTurnStatus.Cancelled, DshRemoteTurnStatus.Failed, DshRemoteTurnStatus.Interrupted] as string[]).includes(run.status))) {
+    if (binding && (turn?.hasSubmissionEvidence || run && !isDshTerminalTurnStatus(run.status))) {
       const settled = await this.desktopStops.request(sessionId, binding.runId, checkAccess);
+      if (settled && turn && this.activeTurns.get(sessionId) === turn) {
+        const terminalStatus = this.store.remote?.run(sessionId)?.status;
+        if (isDshTerminalTurnStatus(terminalStatus)) {
+          await this.releaseSettledActiveTurn(turn, terminalStatus, {
+            beforeCommit: () => { checkAccess?.(); turn.checkAccess?.(); },
+          });
+        }
+      }
       return settled && !this.isSessionActive(sessionId);
     }
     if (turn) {
       const result = await this.desktopStops.stopLiveTurn(turn, () => this.activeTurns.get(sessionId) === turn,
         () => { checkAccess?.(); turn.checkAccess?.(); });
-      return result && !this.isSessionActive(sessionId);
+      if ((result === DshRemoteTurnStatus.Cancelled || result === DshRemoteTurnStatus.Interrupted)
+        && this.activeTurns.get(sessionId) === turn) {
+        // HTTP can confirm cancellation while the follow stream is reconnecting.
+        checkAccess?.();
+        turn.checkAccess?.();
+        this.finishStoppedTurn(turn, result);
+      } else if (result && this.activeTurns.get(sessionId) === turn) {
+        await this.releaseSettledActiveTurn(turn, result, {
+          beforeCommit: () => { checkAccess?.(); turn.checkAccess?.(); },
+        });
+      }
+      return result !== null && !this.isSessionActive(sessionId);
     }
     if (run && !this.startingTurns.has(sessionId) && this.store.getSession(sessionId, 0)?.status === 'running') return false;
     this.stopSession(sessionId);
@@ -2477,14 +2713,22 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     if (!turn) {
       this.streamUpdateThrottler.clearSession(sessionId);
       if (starting) {
+        this.emit('runTermination', sessionId, '', 'cancelled');
         this.store.updateSession(sessionId, { status: 'idle' });
         this.emit('sessionStatus', sessionId, 'idle');
         this.emit('sessionStopped', sessionId, { runIds: [], startedAt: Date.now() });
       }
       return;
     }
+    this.finishStoppedTurn(turn);
+  }
+
+  private finishStoppedTurn(turn: ActiveTurnState, confirmed?: typeof DshRemoteTurnStatus.Cancelled | typeof DshRemoteTurnStatus.Interrupted): void {
+    const sessionId = turn.coworkSessionId;
     this.activeTurns.delete(sessionId);
+    turn.disarmedBetweenRounds = false;
     turn.abortController.abort(new Error('Session stopped by user'));
+    turn.resolveStreamFinished();
     this.finalizeActiveThinkingMessage(turn);
     this.finalizeActiveAssistantMessage(turn);
     this.discardReusableMessages(turn);
@@ -2498,14 +2742,19 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       lastSeenTurnNumber: turn.currentDshTurnNumber,
     });
 
-    if (turn.hasSubmissionEvidence && turn.requestId) {
-      this.emit(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, sessionId, turn.requestId);
+    if (confirmed) {
+      if (confirmed === DshRemoteTurnStatus.Interrupted) this.setDeliveryOutcome(sessionId, turn.userMessageId, DshDeliveryOutcome.Interrupted);
+      this.emit('runTermination', sessionId, turn.hasSubmissionEvidence ? turn.requestId : '', confirmed);
+    } else {
+      if (turn.hasSubmissionEvidence && turn.requestId) {
+        this.emit(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, sessionId, turn.requestId);
+      }
+      const cancelPromise = this.cancelDshTurn(turn).catch((): void => undefined);
+      this.pendingCancels.set(sessionId, cancelPromise);
+      void cancelPromise.finally(() => {
+        if (this.pendingCancels.get(sessionId) === cancelPromise) this.pendingCancels.delete(sessionId);
+      });
     }
-    const cancelPromise = this.cancelDshTurn(turn).catch((): void => undefined);
-    this.pendingCancels.set(sessionId, cancelPromise);
-    void cancelPromise.finally(() => {
-      if (this.pendingCancels.get(sessionId) === cancelPromise) this.pendingCancels.delete(sessionId);
-    });
 
     const stopped: CoworkStoppedTurn = {
       runIds: [turn.dshSessionId],
@@ -2660,9 +2909,137 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     return this.activeTurns.get(sessionId)?.confirmationMode ?? null;
   }
 
-  onSessionDeleted(sessionId: string): void {
+  async resetSessionContext(
+    sessionId: string,
+  ): Promise<{ previousDshSessionId: string | null; nextDshSessionId: string | null }> {
+    const session = this.store.getSession(sessionId, 0);
+    if (!session) {
+      return { previousDshSessionId: null, nextDshSessionId: null };
+    }
+
+    const previousDshSessionId = this.resolveExistingDshSessionId(sessionId);
+
     this.remoteEvidence.stopObservation(sessionId);
     this.stopSession(sessionId);
+    const pendingCancel = this.pendingCancels.get(sessionId);
+    if (pendingCancel) {
+      await pendingCancel.catch((): void => undefined);
+    }
+
+    // Clear ephemeral runtime state while preserving model, thinking level,
+    // context window preference, and permission preset on the session.
+    this.lastCancelledTurnBySession.delete(sessionId);
+    this.sessionAllowedScopes.delete(sessionId);
+    this.sessionUnlockedCapabilities.delete(sessionId);
+    this.sessionResolvedContextTokens.delete(sessionId);
+    this.sessionBoundModels.delete(sessionId);
+
+    if (previousDshSessionId) {
+      this.trackInternalDshSessionId(previousDshSessionId);
+      this.externalSessionSync?.stopPassiveFollow(previousDshSessionId);
+      this.dshToCoworkSession.delete(previousDshSessionId);
+      this.liveProjectionsByDshSession.delete(previousDshSessionId);
+    }
+
+    let nextDshSessionId: string | null = null;
+    if (this.hostManager.isReady()) {
+      try {
+        const client = this.hostManager.getClient();
+        const requestedAgentPreset = session.dshAgentPreset?.trim();
+        const created = await client.createSession({
+          cwd: session.cwd,
+          ...(requestedAgentPreset && requestedAgentPreset !== DEFAULT_DSH_AGENT_PRESET_ID
+            ? { agentPreset: requestedAgentPreset }
+            : {}),
+        });
+        nextDshSessionId = created.sessionId;
+      } catch (error) {
+        console.warn(
+          `[DshRuntime] Failed to create replacement DSH session during reset for ${sessionId}:`,
+          error,
+        );
+      }
+    }
+
+    let dividerMessage: CoworkMessage | null = null;
+    this.store.runSessionTransaction(() => {
+      this.store.updateSession(sessionId, {
+        claudeSessionId: nextDshSessionId ? formatStoredDshSessionId(nextDshSessionId) : null,
+        goal: null,
+        ...(session.status === 'running' ? { status: 'idle' } : {}),
+      });
+      this.store.deleteContinuityCapsules?.([sessionId]);
+      dividerMessage = this.store.addMessage(sessionId, {
+        type: 'system',
+        content: '',
+        metadata: {
+          kind: CoworkSystemMessageKind.SessionReset,
+          ...(previousDshSessionId ? { previousDshSessionId } : {}),
+          ...(nextDshSessionId ? { dshSessionId: nextDshSessionId } : {}),
+        },
+      });
+    });
+
+    if (previousDshSessionId) {
+      // Persist exclusion and remove retired DSH transcript files on disk so a
+      // subsequent restart cannot re-ingest the old DSH session as an external
+      // sidebar session. Full history remains preserved in `cowork_messages`.
+      this.externalSessionSync?.excludeDshSession(
+        previousDshSessionId,
+        LocalDshExcludedReason.SessionReset,
+        { coworkSessionId: sessionId },
+      );
+      void this.deleteRetiredDshSessionFiles(previousDshSessionId);
+    }
+
+    if (nextDshSessionId) {
+      this.dshToCoworkSession.set(nextDshSessionId, sessionId);
+      this.externalSessionSync?.stopPassiveFollow(nextDshSessionId);
+      this.externalSessionSync?.recordLocalBinding(
+        sessionId,
+        nextDshSessionId,
+        session.scheduledTaskId
+          ? CoworkSessionSource.Scheduled
+          : session.imPlatform
+            ? CoworkSessionSource.Im
+            : (session.source ?? CoworkSessionSource.Desktop),
+      );
+    } else if (!previousDshSessionId) {
+      this.externalSessionSync?.handleCoworkSessionDeleted(sessionId);
+    }
+
+    if (dividerMessage) {
+      this.emit('message', sessionId, dividerMessage);
+    }
+
+    this.emit('contextUsageUpdate', sessionId, {
+      sessionId,
+      usedTokens: 0,
+      percent: 0,
+      status: 'normal',
+      updatedAt: Date.now(),
+    });
+
+    console.log(
+      `[DshRuntime] Reset context in-place for session=${sessionId} oldDsh=${previousDshSessionId ?? 'none'} newDsh=${nextDshSessionId ?? 'lazy'}`,
+    );
+
+    return { previousDshSessionId, nextDshSessionId };
+  }
+
+  onSessionDeleted(sessionId: string): void {
+    const dshSessionIds = new Set<string>();
+    const existingDshId = this.resolveExistingDshSessionId(sessionId);
+    if (existingDshId) dshSessionIds.add(existingDshId);
+    for (const [dshId, ownerId] of this.dshToCoworkSession.entries()) {
+      if (ownerId === sessionId) dshSessionIds.add(dshId);
+    }
+
+    this.remoteEvidence.stopObservation(sessionId);
+    this.stopSession(sessionId);
+    // CoworkStore.deleteSessionRows already committed safe deletion receipts
+    // into local_dsh_session_deletions (preserving retained journals and shared
+    // or case-alias references); delegate disk cleanup through that single path.
     this.externalSessionSync?.handleCoworkSessionDeleted(sessionId);
     void this.sideChatManager?.deleteSideChatsForParent(sessionId).catch((): void => undefined);
     this.lastCancelledTurnBySession.delete(sessionId);
@@ -2673,11 +3050,17 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     this.sessionContextWindows.delete(sessionId);
     this.sessionResolvedContextTokens.delete(sessionId);
     this.sessionBoundModels.delete(sessionId);
-    const dshSessionId = this.resolveExistingDshSessionId(sessionId);
-    if (dshSessionId) {
+
+    for (const dshSessionId of dshSessionIds) {
       this.dshToCoworkSession.delete(dshSessionId);
       this.liveProjectionsByDshSession.delete(dshSessionId);
-      void this.hostManager.deleteSessionFiles(dshSessionId).catch((): void => undefined);
+    }
+    if (!this.externalSessionSync) {
+      for (const dshSessionId of dshSessionIds) {
+        if (isSafeDshSessionDirName(dshSessionId)) {
+          void this.hostManager.deleteSessionFiles(dshSessionId).catch((): void => undefined);
+        }
+      }
     }
   }
 
@@ -2781,7 +3164,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     this.stopProjectionControlStream();
     this.wiredClient = client;
     this.turnEvidenceCapable = false;
-    this.receiptCapable = false;
+    this.receiptCapable = undefined;
     this.emit(CoworkRuntimeLifecycleEvent.GatewayReady);
     clearTimeout(this.capabilityRetry);
     this.capabilityProbe = undefined;
@@ -3047,14 +3430,18 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           this.emit('permissionResolved', coworkSessionId, requestId);
         },
       }, kind, turn?.requestId) ?? false;
-      const offer = (owned: boolean) => {
+      const offer = (localReason?: string) => {
         if (evt.signal.aborted || this.pendingInteractions.get(requestId) !== pending) return;
-        try { pending.localOnly = !(owned && register()); }
+        try { pending.localOnly = Boolean(localReason) || !register(); }
         catch {
           // Registration did not return a live dispatcher. Only the original waterfall can resume it.
           pending.localOnly = true;
-          console.warn('[DSH] Could not register remote interaction');
+          localReason = 'registration_error';
+          console.warn('[DSH] Could not register remote interaction', { sessionId: coworkSessionId, requestId });
         }
+        if (pending.localOnly) console.debug('[DSH] Keeping interaction on desktop', {
+          sessionId: coworkSessionId, requestId, kind, hasCallId: Boolean(callId), reason: localReason ?? 'registration_declined',
+        });
         this.emit('permissionRequest', coworkSessionId, permissionRequest);
       };
 
@@ -3067,13 +3454,15 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       };
       evt.signal.addEventListener('abort', onAbort, { once: true });
 
-      if (!this.supportsDualApproval() || !this.dualConfiguration.enabled || !turn?.requestId) { offer(false); return; }
+      if (!canRegisterDshInteraction(this.dualConfiguration, kind)) { offer('capability_disabled'); return; }
+      if (!this.supportsDualApproval() || !turn?.requestId) { offer('runtime_or_turn_unavailable'); return; }
       const child = evt.agentId !== turn.dshSessionId ? this.subagentSessions?.getRemoteBinding?.(evt.agentId) : undefined;
       if (evt.agentId !== turn.dshSessionId && (child?.remoteRequestId !== turn.requestId || child.rootCoworkSessionId !== coworkSessionId)) {
-        offer(false); return;
+        offer('child_binding_mismatch'); return;
       }
       void this.remoteEvidence.ownsInteraction(coworkSessionId, turn.requestId, evt.agentId, kind === 'user-questions' ? 'ask_user_question' : toolName, callId)
-        .then(owned => offer(owned && this.activeTurns.get(coworkSessionId) === turn), () => offer(false));
+        .then(owned => offer(owned && this.activeTurns.get(coworkSessionId) === turn ? undefined : 'unverified_turn'),
+          () => offer('ownership_check_failed'));
     });
   }
 
@@ -3198,6 +3587,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     prompt: string,
     params: {
       isContinue: boolean;
+      fileBaseline?: Promise<void>;
       imSessionTitle?: string;
       imDeliveryInstruction?: string;
       remoteTurn?: CoworkStartOptions['remoteTurn'];
@@ -3213,11 +3603,13 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       selectedTextSnippets?: CoworkStartOptions['selectedTextSnippets'];
       browserAnnotations?: CoworkStartOptions['browserAnnotations'];
       systemPrompt?: string;
+      skipTodoUpdates?: boolean;
       confirmationMode: 'modal' | 'text';
       autoApprove?: boolean;
       imageAttachments?: CoworkStartOptions['imageAttachments'];
       stagedAttachments?: CoworkStagedAttachmentInput[];
       mediaInstruction?: string;
+      bindMediaTurn?: () => void;
       mediaReferences?: CoworkStartOptions['mediaReferences'];
       localMediaAttachments?: CoworkStartOptions['localMediaAttachments'];
       agentId?: string;
@@ -3230,6 +3622,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     this.messageEditing?.assertCanSend(sessionId, params.requestId);
     if (this.desktopStops.isPending(sessionId)) throw new Error(t('dshStopAwaitingConfirmation'));
     const requestId = params.requestId || randomUUID();
+    const desktopMessageId = params.isContinue ? desktopSubmissionMessageId(requestId) : undefined;
     const session = this.store.getSession(sessionId);
     if (!session) {
       throw new Error(`Cowork session "${sessionId}" not found`);
@@ -3327,7 +3720,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           type: 'user',
           content: persistedContent,
           metadata: userMetadata,
-        });
+        }, undefined, desktopMessageId ? { id: desktopMessageId } : undefined);
         this.emit('message', sessionId, turnUserMessage);
       } else {
         turnUserMessage = this.store.getLatestUserMessage?.(sessionId)
@@ -3417,7 +3810,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       let dshSessionId = existingDshSessionId;
       let lazyBridgePrefix = '';
       if (!dshSessionId) {
-        const staged = pendingModelBinding(this.store.remote, sessionId, session.claudeSessionId);
+        const previousClaudeSessionId = session.claudeSessionId;
+        const staged = pendingModelBinding(this.store.remote, sessionId, previousClaudeSessionId);
         const requestedAgentPreset = session.dshAgentPreset?.trim();
         const nativeId = staged.read() ?? (await client.createSession({
           cwd: params.workspaceRoot || session.cwd,
@@ -3427,7 +3821,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         })).sessionId;
         if (abortController.signal.aborted) return;
         params.checkAccount?.();
-        if (this.store.getSession(sessionId, 0)?.claudeSessionId !== session.claudeSessionId) throw new Error('Original session history changed');
+        if (this.store.getSession(sessionId, 0)?.claudeSessionId !== previousClaudeSessionId) throw new Error('Original session history changed');
         dshSessionId = nativeId;
         this.store.runSessionTransaction(() => {
           this.store.updateSession(sessionId, { claudeSessionId: formatStoredDshSessionId(nativeId) });
@@ -3435,23 +3829,29 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         });
         if (isolatedScheduledRun) {
           this.sessionUnlockedCapabilities.delete(sessionId);
-          if (session.claudeSessionId && isDshBackedSessionId(session.claudeSessionId)) {
-            const previousId = stripDshSessionPrefix(session.claudeSessionId);
+          if (previousClaudeSessionId && isDshBackedSessionId(previousClaudeSessionId)) {
+            const previousId = stripDshSessionPrefix(previousClaudeSessionId);
             this.trackInternalDshSessionId(previousId);
-            this.externalSessionSync?.stopPassiveFollow(previousId);
+            this.externalSessionSync?.excludeDshSession(
+              previousId,
+              LocalDshExcludedReason.ScheduledRotation,
+              { coworkSessionId: sessionId },
+            );
             this.dshToCoworkSession.delete(previousId);
             this.liveProjectionsByDshSession.delete(previousId);
+            void this.deleteRetiredDshSessionFiles(previousId);
           }
         }
 
+        const resetSlice = sliceMessagesAfterLastReset(priorMessages);
         const hasLegacyHistory = Boolean(
-          priorMessages.length > 0
+          resetSlice.messages.length > 0
           || session.goal
-          || (session.claudeSessionId && !isDshBackedSessionId(session.claudeSessionId)),
+          || (!resetSlice.hasResetBoundary && previousClaudeSessionId && !isDshBackedSessionId(previousClaudeSessionId)),
         );
         if (!isolatedScheduledRun && hasLegacyHistory) {
-          const capsule = this.store.getContinuityCapsule?.(sessionId) ?? null;
-          lazyBridgePrefix = buildLazyContextBridgePrefix(capsule, priorMessages, session.goal);
+          const capsule = resetSlice.hasResetBoundary ? null : (this.store.getContinuityCapsule?.(sessionId) ?? null);
+          lazyBridgePrefix = buildLazyContextBridgePrefix(capsule, resetSlice.messages, session.goal);
         }
       }
 
@@ -3582,6 +3982,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         allowedSkillIds,
         selectedSkillIds: resolveSelectedSkillIdsForTurn(persistedContent, params.messageSkillIds),
         customSystemPrompt: boundCustomSystemPrompt,
+        skipTodoUpdates: params.skipTodoUpdates === true || requestsNoTodoUpdates(prompt),
         ...(officeAgentPrompt ? { officeAgentPrompt } : {}),
         mediaTurnInstruction: params.mediaInstruction ?? '',
         imDeliveryInstruction: params.imDeliveryInstruction ?? '',
@@ -3702,6 +4103,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           cancelledDshTurnNumber: cancelledTurnNumber,
           goalArmed: true, checkAccess: params.checkAccount,
           currentGoal: currentDshGoal,
+          provider: modelSelection?.provider,
+          model: modelSelection?.model,
         });
         clearStartingAbort();
         this.activeTurns.set(sessionId, turn);
@@ -3762,7 +4165,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
       // A managed MCP package may have finished installing while we prepared
       // the session. Let DSH register its tools before the model samples them.
-      await this.waitForMcpConnections?.(abortController.signal);
+      await Promise.all([this.waitForMcpConnections?.(abortController.signal), params.fileBaseline]);
       if (abortController.signal.aborted) return;
 
       const turn = this.createActiveTurnState({
@@ -3778,6 +4181,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         cancelledDshTurnNumber: cancelledTurnNumber,
         goalArmed: false,
         currentGoal: session.goal ?? null,
+        provider: modelSelection?.provider,
+        model: modelSelection?.model,
       });
       clearStartingAbort();
       this.activeTurns.set(sessionId, turn);
@@ -3817,6 +4222,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
       const clientTimeZone = resolveLocalTimeZone();
       const modelSupportsImage = modelSelection?.supportsImage !== false;
+      let accepted = false;
       try {
         const { admission, resolved: resolvedStaged } = await submitDshPromptWithStagedAttachments({
           stageService: this.attachmentStageService,
@@ -3835,7 +4241,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
               ...(clientTimeZone ? { clientTimeZone } : {}),
             }, () => this.ensureReadyClient(abortController.signal), abortController.signal, params.checkAccount, () => {
               assertAgentSettingsLocalWriteAllowed(agentId);
-              submissionEvidence?.beforeDispatch(dshSessionId, requestId);
+              params.bindMediaTurn?.();
+              return submissionEvidence?.beforeDispatch(dshSessionId, requestId);
             }, submissionEvidence && this.supportsRemoteTurns() ? async owner => {
               const proof = await owner.callOps(DshOpsAction.InspectRemoteTurn,
                 { sessionId: dshSessionId, requestId }, abortController.signal);
@@ -3846,6 +4253,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           },
         });
         if (abortController.signal.aborted) return;
+        accepted = admission.accepted === true;
         turn.admission = undefined;
         if (admission.accepted === false) {
           this.setDeliveryOutcome(sessionId, turn.userMessageId, DshDeliveryOutcome.Unsent);
@@ -3857,8 +4265,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           this.emit('sessionStopped', sessionId, { runIds: [], startedAt: turn.startedAt });
           return;
         }
-        if (submissionEvidence && admission.accepted === true) {
-          submissionEvidence.onAccepted(dshSessionId, requestId);
+        if (accepted) {
+          submissionEvidence?.onAccepted(dshSessionId, requestId);
           this.emit(CoworkRuntimeDiagnosticEvent.ExecutionAccepted, sessionId, requestId);
         }
         if (params.onAccepted && admission.accepted !== true) throw new Error('The DSH host did not accept the replacement message.');
@@ -3898,6 +4306,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           this.emit('sessionStopped', sessionId, { runIds: [], startedAt: turn.startedAt });
           return;
         }
+        if (desktopMessageId && !accepted) {
+          this.setDeliveryOutcome(sessionId, turn.userMessageId, turn.admission ? DshDeliveryOutcome.Unconfirmed : DshDeliveryOutcome.Unsent);
+        }
         const msg = error instanceof Error ? error.message : String(error);
         this.store.updateSession(sessionId, { status: 'error' });
         this.emit('sessionStatus', sessionId, 'error');
@@ -3910,7 +4321,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         const evidence = await this.remoteEvidence.query(sessionId, requestId).catch((): null => null);
         if (evidence?.status === DshRemoteTurnStatus.Succeeded || evidence?.status === DshRemoteTurnStatus.Failed
           || evidence?.status === DshRemoteTurnStatus.Cancelled || evidence?.status === DshRemoteTurnStatus.Interrupted) {
-          this.emit('runTermination', sessionId, requestId, evidence.status);
+          if (evidence.status === DshRemoteTurnStatus.Failed && turn.turnError) {
+            this.emit('runTermination', sessionId, requestId, evidence.status, turn.turnError);
+          } else {
+            this.emit('runTermination', sessionId, requestId, evidence.status);
+          }
         } else this.emit(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, sessionId, requestId);
       }
     } catch (error) {
@@ -3922,6 +4337,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         this.emit('sessionStatus', sessionId, 'idle');
         this.emit('sessionStopped', sessionId, { runIds: [], startedAt: starting.since });
         return;
+      }
+      if (desktopMessageId && this.startingTurns.get(sessionId) === starting && !abortController.signal.aborted) {
+        this.setDeliveryOutcome(sessionId, starting.messageId, DshDeliveryOutcome.Unsent);
       }
       throw error;
     } finally {
@@ -3943,7 +4361,10 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     cancelledDshTurnNumber: number | null;
     goalArmed: boolean;
     currentGoal: CoworkGoal | null;
+    provider?: string;
+    model?: string;
   }): ActiveTurnState {
+    const streamFinished = Promise.withResolvers<void>();
     return {
       checkAccess: params.checkAccess,
       coworkSessionId: params.coworkSessionId,
@@ -3983,6 +4404,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       turnCompleted: false,
       turnError: null,
       turnErrorCode: null,
+      provider: params.provider,
+      model: params.model,
       autoCompactionOutcome: TurnAutoCompactionOutcome.None,
       autoCompactionError: null,
       inboxSplicedSeq: null,
@@ -3994,6 +4417,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       turnAborted: false,
       ignoreStaleAbortedTurnEnd: params.ignoreStaleAbortedTurnEnd,
       pendingContextUsageRefresh: null,
+      streamFinished: streamFinished.promise,
+      resolveStreamFinished: streamFinished.resolve,
     };
   }
 
@@ -4041,6 +4466,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   ): void {
     const abortController = new AbortController();
     const session = this.store.getSession(sessionId);
+    const wokenModel = session?.modelOverride ? parseProviderModelRef(session.modelOverride) : null;
     const turn = this.createActiveTurnState({
       coworkSessionId: sessionId,
       dshSessionId,
@@ -4053,6 +4479,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       cancelledDshTurnNumber: null,
       goalArmed: false,
       currentGoal: session?.goal ?? null,
+      provider: wokenModel?.provider,
+      model: wokenModel?.model,
     });
     this.activeTurns.set(sessionId, turn);
     this.store.updateSession(sessionId, { status: 'running' });
@@ -4198,7 +4626,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         }
       }
 
-      if (!authorized() || turn.abortController.signal.aborted && !turn.disarmedBetweenRounds) return;
+      if (!authorized()) return;
+      if (turn.abortController.signal.aborted && !turn.disarmedBetweenRounds) {
+        this.settleModelReconnect(turn, ModelReconnectStatus.Stopped);
+        return;
+      }
 
       this.finalizeActiveThinkingMessage(turn);
       this.finalizeActiveAssistantMessage(turn);
@@ -4208,23 +4640,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         this.activeTurns.delete(coworkSessionId);
       }
       if (turn.turnError) {
-        const formatted = formatDshTurnFailure({
-          message: turn.turnError,
-          code: turn.turnErrorCode,
-          autoCompactionOutcome: turn.autoCompactionOutcome,
-          autoCompactionError: turn.autoCompactionError,
-        });
-        if (formatted.errorDetail) {
-          const errorMessage = this.store.addMessage(coworkSessionId, {
-            type: 'system',
-            content: '',
-            metadata: {
-              error: formatted.errorText,
-              errorDetail: formatted.errorDetail,
-            },
-          });
-          this.emit('message', coworkSessionId, errorMessage);
-        }
+        const formatted = this.persistTurnFailure(turn, turn.turnError, turn.turnErrorCode);
         await this.rollbackRejectedOversizedTurn(turn);
         this.store.updateSession(coworkSessionId, { status: 'error' });
         this.emit('sessionStatus', coworkSessionId, 'error');
@@ -4232,7 +4648,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         return;
       }
       if (turn.turnAborted) {
+        this.settleModelReconnect(turn, ModelReconnectStatus.Stopped);
         if (turn.replyInterrupted) this.setDeliveryOutcome(coworkSessionId, turn.userMessageId, DshDeliveryOutcome.Interrupted);
+        if (!turn.hasSubmissionEvidence) {
+          this.emit('runTermination', coworkSessionId, '', turn.replyInterrupted ? 'interrupted' : 'cancelled');
+        }
         this.store.updateSession(coworkSessionId, { status: 'idle' });
         this.emit('sessionStatus', coworkSessionId, 'idle');
         this.emit('sessionStopped', coworkSessionId, {
@@ -4253,7 +4673,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       this.emit('sessionStatus', coworkSessionId, 'completed');
       this.emit('complete', coworkSessionId, formatStoredDshSessionId(dshSessionId));
     } catch (error) {
-      if (!authorized() || turn.abortController.signal.aborted && !turn.disarmedBetweenRounds) return;
+      if (!authorized()) return;
+      if (turn.abortController.signal.aborted && !turn.disarmedBetweenRounds) {
+        this.settleModelReconnect(turn, ModelReconnectStatus.Stopped);
+        return;
+      }
       if (turn.disarmedBetweenRounds) {
         this.finalizeActiveThinkingMessage(turn);
         this.finalizeActiveAssistantMessage(turn);
@@ -4272,10 +4696,97 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         this.activeTurns.delete(coworkSessionId);
       }
       const message = error instanceof Error ? error.message : String(error);
+      turn.turnError ??= message;
+      const formatted = this.persistTurnFailure(turn, message, turn.turnErrorCode);
       this.store.updateSession(coworkSessionId, { status: 'error' });
       this.emit('sessionStatus', coworkSessionId, 'error');
-      this.emit('error', coworkSessionId, message);
+      this.emit('error', coworkSessionId, formatted.errorText);
+    } finally {
+      turn.resolveStreamFinished();
     }
+  }
+
+  private handleDshLlmRetry(
+    turn: ActiveTurnState,
+    data: Record<string, unknown>,
+    seq?: number,
+  ): void {
+    const retryEvent = parseDshLlmRetryEvent(data);
+    if (!retryEvent) return;
+    const now = Date.now();
+    const nextState = applyModelRetryEvent(turn.modelReconnect, retryEvent, now);
+    const metadata = {
+      ...buildModelReconnectMetadata(nextState, turn.dshSessionId, now),
+      ...(seq !== undefined ? { seq } : {}),
+    };
+    const content = getModelReconnectContent(nextState);
+    if (nextState.messageId) {
+      this.store.updateMessageContent(turn.coworkSessionId, nextState.messageId, content, metadata);
+      this.emit('messageUpdate', turn.coworkSessionId, nextState.messageId, content, metadata);
+      turn.modelReconnect = nextState;
+      return;
+    }
+    const msg = this.store.addMessage(turn.coworkSessionId, {
+      type: 'system',
+      content,
+      metadata,
+    });
+    turn.modelReconnect = { ...nextState, messageId: msg.id };
+    this.emit('message', turn.coworkSessionId, msg);
+  }
+
+  private settleModelReconnect(
+    turn: ActiveTurnState,
+    status: Exclude<ModelReconnectStatus, typeof ModelReconnectStatus.Retrying>,
+  ): void {
+    const state = turn.modelReconnect;
+    if (!state || state.status !== ModelReconnectStatus.Retrying) return;
+    const now = Date.now();
+    const settled: ModelReconnectState = { ...state, status };
+    turn.modelReconnect = settled;
+    if (!settled.messageId) return;
+    const content = getModelReconnectContent(settled);
+    const metadata = buildModelReconnectMetadata(settled, turn.dshSessionId, now);
+    this.store.updateMessageContent(turn.coworkSessionId, settled.messageId, content, metadata);
+    this.emit('messageUpdate', turn.coworkSessionId, settled.messageId, content, metadata);
+  }
+
+  private persistTurnFailure(
+    turn: ActiveTurnState,
+    rawMessage: string,
+    errorCode: string | null,
+  ): FormattedDshTurnFailure {
+    if (turn.modelReconnect?.status === ModelReconnectStatus.Retrying) {
+      this.settleModelReconnect(
+        turn,
+        shouldSettleDshReconnectAsFailed(turn.modelReconnect, errorCode, rawMessage)
+          ? ModelReconnectStatus.Failed
+          : ModelReconnectStatus.Stopped,
+      );
+    }
+    const formatted = formatDshTurnFailure({
+      message: rawMessage,
+      code: errorCode,
+      autoCompactionOutcome: turn.autoCompactionOutcome,
+      autoCompactionError: turn.autoCompactionError,
+      provider: turn.provider,
+      model: turn.model,
+      reconnectState: turn.modelReconnect,
+    });
+    console.error(
+      `[DSH] Turn failed for session ${turn.coworkSessionId}: code=${errorCode ?? 'none'} `
+      + `model=${turn.provider && turn.model ? `${turn.provider}/${turn.model}` : (turn.model ?? 'unknown')} `
+      + `message=${rawMessage}`,
+    );
+    if (formatted.errorText) {
+      const errorMessage = this.store.addMessage(turn.coworkSessionId, {
+        type: 'system',
+        content: '',
+        metadata: buildPersistedDshErrorMetadata(formatted),
+      });
+      this.emit('message', turn.coworkSessionId, errorMessage);
+    }
+    return formatted;
   }
 
   private hasPendingInteractionForSession(sessionId: string): boolean {
@@ -4366,6 +4877,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         if (!chunk) return false;
         const deltaText = extractStreamChunkDelta(chunk);
         if (chunk.type === 'text-delta' && deltaText) {
+          this.settleModelReconnect(turn, ModelReconnectStatus.Recovered);
           if (turn.currentThinkingMessageId) {
             this.finalizeActiveThinkingMessage(turn);
           }
@@ -4382,6 +4894,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           (chunk.type === 'reasoning-delta' || chunk.type === 'thinking-delta')
           && deltaText
         ) {
+          this.settleModelReconnect(turn, ModelReconnectStatus.Recovered);
           const msgId = this.ensureThinkingMessage(turn);
           turn.currentThinkingText += deltaText;
           const meta = { isThinking: true, isStreaming: true };
@@ -4568,6 +5081,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         }
         turn.ignoreStaleAbortedTurnEnd = false;
         turn.waitingForNextGoalRound = false;
+        this.settleModelReconnect(turn, ModelReconnectStatus.Recovered);
         this.emitResumedRunningStatus(turn);
         turn.producedTurnProgress = true;
         turn.suppressedPreSteerAssistantText = null;
@@ -4684,6 +5198,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         }
         turn.ignoreStaleAbortedTurnEnd = false;
         turn.waitingForNextGoalRound = false;
+        this.settleModelReconnect(turn, ModelReconnectStatus.Recovered);
         this.emitResumedRunningStatus(turn);
         turn.producedTurnProgress = true;
         const messageObj = data.message as Record<string, unknown> | undefined;
@@ -4787,6 +5302,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         if (!this.controlStreamRunning) {
           turn.pendingContextUsageRefresh = this.refreshAndEmitContextUsage(coworkSessionId, turn.checkAccess);
         }
+        return false;
+      }
+
+      if (evType === 'llm/retry') {
+        this.handleDshLlmRetry(turn, data, typeof ev.seq === 'number' ? ev.seq : undefined);
         return false;
       }
 
@@ -5241,6 +5761,9 @@ function extractTurnEndError(reason: unknown): ExtractedTurnEndError | null {
     const code = typeof record.error.code === 'string' && record.error.code.trim()
       ? record.error.code.trim()
       : undefined;
+    if (code === 'LOBSTER_EDIT_REPEATED_FAILURE') return { message: t('coworkEditRepeatedFailure'), code };
+    if (code === 'LOBSTER_EDIT_NO_PROGRESS') return { message: t('coworkEditNoProgress'), code };
+    if (code === 'LOBSTER_OUTPUT_NO_PROGRESS') return { message: t('coworkOutputNoProgress'), code };
     if (typeof record.error.message === 'string' && record.error.message.trim()) {
       return { message: record.error.message.trim(), ...(code ? { code } : {}) };
     }

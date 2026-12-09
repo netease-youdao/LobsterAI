@@ -119,6 +119,8 @@ export const UsageFailureCode = {
   Network: 'network', Model: 'model', Unknown: 'unknown', ApiUnavailable: 'api_unavailable',
   Http: 'http_error', ToolArguments: 'tool_arguments', TargetUnavailable: 'target_unavailable',
   Script: 'script_error', BrowserBridge: 'browser_bridge', Policy: 'policy_blocked',
+  EditNoMatch: 'edit_no_match', EditAmbiguousMatch: 'edit_ambiguous_match',
+  FileChanged: 'file_changed', FileNotRead: 'file_not_read',
 } as const;
 export type UsageFailureCode = typeof UsageFailureCode[keyof typeof UsageFailureCode];
 
@@ -154,7 +156,7 @@ function usageErrorText(error: unknown): string {
   return text.slice(0, MAX_ERROR_PREFIX_LENGTH).trim().replace(/^(?:Error:\s*)+/i, '');
 }
 
-function classifyUsageErrorText(text: string): UsageFailureCode {
+function classifyUsageErrorText(text: string, toolOutput: boolean): UsageFailureCode {
   if (text === UsageFailureCode.ApiUnavailable) return UsageFailureCode.ApiUnavailable;
   if (/^Chrome MCP (?:subprocess|process|existing-session attach failed)/i.test(text))
     return UsageFailureCode.BrowserBridge;
@@ -174,6 +176,16 @@ function classifyUsageErrorText(text: string): UsageFailureCode {
   // much later by "browser is unavailable" on the same line.
   if (/^(?:ENGINE_NOT_READY\b|(?:OpenClaw\s+)?gateway\s+(?:is\s+)?(?:not\s+ready|unavailable))/i.test(text))
     return UsageFailureCode.EngineNotReady;
+  if (toolOutput) {
+    // DSH tools (including custom MCPs) can return arbitrary file or command output.
+    // Only classify a diagnostic at its start. Never scan the body for account errors.
+    if (/^(?:permission denied\b|EACCES\b|EPERM\b)/i.test(text)) return UsageFailureCode.Permission;
+    if (/^sandbox-local: windows-acl workspace grant failed: Win32Error: \w+ failed \(Win32 5\)/.test(text))
+      return UsageFailureCode.Permission;
+    if (/^(?:timed out\b|ETIMEDOUT\b)/i.test(text)) return UsageFailureCode.Timeout;
+    if (/^(?:ECONNRESET|ECONNREFUSED|ENOTFOUND)\b/.test(text)) return UsageFailureCode.Network;
+    return UsageFailureCode.Unknown;
+  }
   if (/40204|quota|insufficient.*credit|余额|额度/i.test(text)) return UsageFailureCode.Quota;
   if (/40203|subscription|订阅/i.test(text)) return UsageFailureCode.Subscription;
   if (/401|unauthorized|not.*logged|登录/i.test(text)) return UsageFailureCode.Auth;
@@ -186,14 +198,14 @@ function classifyUsageErrorText(text: string): UsageFailureCode {
   return UsageFailureCode.Unknown;
 }
 
-export function usageFailureDetails(error: unknown): { failureCode: UsageFailureCode; httpStatus?: number } {
+export function usageFailureDetails(error: unknown, toolOutput = false): { failureCode: UsageFailureCode; httpStatus?: number } {
   const text = usageErrorText(error);
   const httpFailure = /^Web fetch failed \(([45]\d{2})\):/i.exec(text);
   if (httpFailure) {
     // Never inspect an external error page for our account or engine status.
     return { failureCode: UsageFailureCode.Http, httpStatus: Number(httpFailure[1]) };
   }
-  return { failureCode: classifyUsageErrorText(text) };
+  return { failureCode: classifyUsageErrorText(text, toolOutput) };
 }
 
 export function usageFailureCode(error: unknown): UsageFailureCode {

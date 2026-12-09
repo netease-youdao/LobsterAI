@@ -14,6 +14,7 @@
 
 import { messageEditTranslations } from '../shared/cowork/messageEdit';
 import { desktopCompanionTranslations } from '../shared/desktopCompanion/copy';
+import { imCommandTranslations } from '../shared/im/commandCopy';
 import { imageEditingTranslations } from '../shared/imageEditing/copy';
 import { mediaTranslations } from '../shared/media/copy';
 import { neteaseMailTranslations } from '../shared/neteaseMail/copy';
@@ -25,6 +26,9 @@ export type LanguageType = 'zh' | 'en';
 
 const translations: Record<LanguageType, Record<string, string>> = {
   zh: {
+    coworkEditRepeatedFailure: '相同的编辑已连续失败，本轮已暂停。请核对文件中的目标文字，然后在对话中继续。',
+    coworkEditNoProgress: '文件反复回到了相同状态，本轮编辑已暂停。请查看当前文件，在对话中说明还需修改的部分后继续。',
+    coworkOutputNoProgress: '模型续写时再次达到输出上限，仍未生成答复，本轮已停止。',
     remoteDecisionDesktopTitle: '需要确认操作',
     remoteDecisionDesktopSummary: '请在电脑查看完整操作并处理。',
     remoteDecisionReadDirectoryTitle: '查看当前工作目录',
@@ -84,6 +88,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     agentDeleteBusy: '此 Agent 仍有运行中任务或待核对的操作，请结束并完成同步后再删除。',
     agentAccountChanged: '账号已切换，请重新操作。',
     remoteExecutionFailed: '任务执行异常，请在电脑查看详情。',
+    remoteModelConnectionInterrupted: '与模型服务的连接中断，请检查电脑网络后重试。',
     sessionDeletionStopUnconfirmed: '尚未确认任务已停止，暂未删除。请稍后重试。',
     sessionDeletionTargetChanged: '任务已变化，请刷新后重新确认删除。',
     coworkSessionCommandBusy: '当前任务正在处理其他操作，请稍后重试。',
@@ -122,11 +127,14 @@ const translations: Record<LanguageType, Record<string, string>> = {
     modelPresetSessionBusy: '请等待当前回复结束后再切换模型。',
     modelPresetModelMismatch: '实际模型与所选模型不一致，请重新选择。',
     modelPresetAccountChanged: '账号已切换，请重新选择模型。',
+    coworkLegacyContinuationUnavailable: '暂时无法确认旧任务已停止。请稍后重试，或新建任务继续。',
+    coworkLegacyContinuationNote: '已保留历史并继续。上一轮的执行结果未确认，原请求未重新发送。',
     coworkHistoryRecoveryTitle: '从历史继续的任务',
     coworkHistoryRecoveryChanged: '原任务状态已更新，请重新打开任务后重试。',
     coworkSessionAdmissionFailed: '会话未能启动，请检查模型或运行环境后重试。',
 
     ...desktopCompanionTranslations.zh,
+    ...imCommandTranslations.zh,
     ...mediaTranslations.zh,
     ...neteaseMailTranslations.zh,
     ...modelContextWindowTranslations.zh,
@@ -387,6 +395,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     dataMigrationPhaseCompleted: '导入完成，正在重启应用...',
 
     decisionModelErrorInvalidEndpoint: '请输入有效的 HTTP 或 HTTPS 接口地址。',
+    decisionModelErrorMissingModel: '请选择或填写模型 ID。',
+    decisionModelDisplayName: '决策模型',
 
     // ── IM connectivity test messages ───────────────────────────────────
     // Common
@@ -516,6 +526,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     imReplyFilesSent: '文件已发送',
     popoScheduleGroupUnavailable: '请在目标泡泡群里创建提醒，或在机器人私聊中指定它已接入的群号。',
     popoScheduleInvalidMention: '请提供要 @ 的泡泡账号邮箱或数字 AppID。',
+    imReplyCompleted: '已完成',
+    imReplyElapsed: '耗时 {seconds}s',
     imReplyThinking: '思考中…',
     imReplyStopped: '已停止回复',
     imImageDefaultPrompt: '请查看这张图片。',
@@ -523,6 +535,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     imApprovalPromptHeader: '⚠️ 需要你的确认才能继续执行',
     imApprovalActionLabel: '操作：{action}',
     imApprovalReasonLabel: '说明：{reason}',
+    imApprovalOnceOnlyHint: '此操作需逐次确认，请回复 1（本次允许）或 0（拒绝）。',
     imApprovalReplyHint: '请直接回复：\n• 1 或 同意 — 本次允许\n• 2 或 总是允许 — 本次会话不再询问此类操作\n• 0 或 拒绝 — 拒绝本次操作',
     imApprovalTimeoutFooter: '（{seconds} 秒内未回复将自动拒绝，也可在电脑端弹窗操作）',
     imApprovalAllowedOnceAck: '✅ 已允许本次操作，继续执行…',
@@ -629,6 +642,9 @@ const translations: Record<LanguageType, Record<string, string>> = {
     'enterprise.updateBlocked': '版本更新由企业统一管理',
   },
   en: {
+    coworkEditRepeatedFailure: 'The same edit failed repeatedly, so this turn was paused. Check the target text and send a message to continue.',
+    coworkEditNoProgress: 'Edits repeatedly returned the file to the same state, so this turn was paused. Review the file and describe the remaining changes to continue.',
+    coworkOutputNoProgress: 'The model reached the output limit again while continuing. This turn stopped without an answer.',
     remoteDecisionDesktopTitle: 'Confirm this action',
     remoteDecisionDesktopSummary: 'Review and respond to the full request on your computer.',
     remoteDecisionReadDirectoryTitle: 'Read current directory',
@@ -688,6 +704,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     agentDeleteBusy: 'This Agent has active tasks or unresolved operations. Finish and synchronize them before deleting.',
     agentAccountChanged: 'The account has changed. Please try again.',
     remoteExecutionFailed: 'Task execution failed; see the desktop for details.',
+    remoteModelConnectionInterrupted: 'The connection to the model service was interrupted. Check the desktop network connection and try again.',
     sessionDeletionStopUnconfirmed: 'The task has not been confirmed stopped and was not deleted. Try again shortly.',
     sessionDeletionTargetChanged: 'The task changed. Refresh and confirm deletion again.',
     coworkSessionCommandBusy: 'The task is processing another operation. Try again shortly.',
@@ -726,11 +743,14 @@ const translations: Record<LanguageType, Record<string, string>> = {
     modelPresetSessionBusy: 'Wait for the current reply to finish before switching models.',
     modelPresetModelMismatch: 'The resolved model differs from your selection. Please select again.',
     modelPresetAccountChanged: 'The account changed. Please select a model again.',
+    coworkLegacyContinuationUnavailable: 'The previous task could still be active. Try again later or start a new task.',
+    coworkLegacyContinuationNote: 'Continued with history preserved. The previous outcome is unknown. Its request was not resent.',
     coworkHistoryRecoveryTitle: 'Task continued from history',
     coworkHistoryRecoveryChanged: 'The original task changed. Reopen it and try again.',
     coworkSessionAdmissionFailed: 'The session could not start. Check the model or runtime and try again.',
 
     ...desktopCompanionTranslations.en,
+    ...imCommandTranslations.en,
     ...mediaTranslations.en,
     ...neteaseMailTranslations.en,
     ...modelContextWindowTranslations.en,
@@ -1013,6 +1033,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     dataMigrationPhaseCompleted: 'Import complete. Restarting LobsterAI...',
 
     decisionModelErrorInvalidEndpoint: 'Enter a valid HTTP or HTTPS endpoint URL.',
+    decisionModelErrorMissingModel: 'Select or enter a model ID.',
+    decisionModelDisplayName: 'Decision model',
 
     // ── IM connectivity test messages ───────────────────────────────────
     // Common
@@ -1163,6 +1185,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     imReplyFilesSent: 'File sent',
     popoScheduleGroupUnavailable: 'Create the reminder in the target POPO group, or send this bot a known group number in a direct chat.',
     popoScheduleInvalidMention: 'Provide a POPO account email or numeric AppID for each mention.',
+    imReplyCompleted: 'Completed',
+    imReplyElapsed: 'Elapsed {seconds}s',
     imReplyThinking: 'Thinking…',
     imReplyStopped: 'Reply stopped',
     imImageDefaultPrompt: 'Please inspect this image.',
@@ -1170,6 +1194,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     imApprovalPromptHeader: '⚠️ Confirmation required to continue',
     imApprovalActionLabel: 'Action: {action}',
     imApprovalReasonLabel: 'Reason: {reason}',
+    imApprovalOnceOnlyHint: 'This action needs confirmation each time. Reply 1 (allow once) or 0 (deny).',
     imApprovalReplyHint: 'Reply directly:\n• 1 or yes — Allow once\n• 2 or always — Allow similar actions in this session\n• 0 or no — Deny',
     imApprovalTimeoutFooter: '(Auto-denied in {seconds}s if unanswered; you can also respond on desktop)',
     imApprovalAllowedOnceAck: '✅ Allowed once. Continuing…',
@@ -1296,6 +1321,21 @@ export function getLanguage(): LanguageType {
 }
 
 /**
+ * Look up a translation key without falling back to the raw key string.
+ */
+export function lookupTranslation(key: string): string | undefined {
+  const primary = translations[currentLanguage];
+  if (Object.prototype.hasOwnProperty.call(primary, key)) {
+    return primary[key];
+  }
+  const fallback = translations[currentLanguage === 'zh' ? 'en' : 'zh'];
+  if (Object.prototype.hasOwnProperty.call(fallback, key)) {
+    return fallback[key];
+  }
+  return undefined;
+}
+
+/**
  * Look up a translation key and optionally interpolate `{param}` placeholders.
  * Returns the key itself if no translation exists.
  *
@@ -1303,10 +1343,7 @@ export function getLanguage(): LanguageType {
  *   // => "缺少必要配置项: appId, appSecret"
  */
 export function t(key: string, params?: Record<string, string | number>): string {
-  let text =
-    translations[currentLanguage][key] ??
-    translations[currentLanguage === 'zh' ? 'en' : 'zh'][key] ??
-    key;
+  let text = lookupTranslation(key) ?? key;
   if (params) {
     for (const [k, v] of Object.entries(params)) {
       text = text.replace(`{${k}}`, String(v));

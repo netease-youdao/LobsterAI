@@ -34,6 +34,7 @@ export const MEMORY_DAILY_DIR_NAME = 'memory';
 export const MEMORY_FTS_DB_NAME = 'memory-fts.sqlite';
 const MEMORY_FTS_SCHEMA_VERSION = 2;
 const MANAGED_AGENTS_MARKER = '<!-- LobsterAI managed:';
+const MANAGED_HEADING_RE = /^#{1,2}\s+(?:Managed\b|LobsterAI\b|Editing Existing\b|Scheduled Task|Message [Dd]elivery|Subagent|Skills?\b|Web Search|Memory Policy|Browser\b|Media\b|Stale managed)/i;
 const MEMORY_HEADER = '# User Memories';
 
 const TOP_BULLET_RE = /^-\s+\S/;
@@ -558,7 +559,28 @@ export function stripManagedAgentsSection(content: string): string {
   let text = content.replace(/\r\n/g, '\n').replace(MANAGED_BLOCK_RE, '');
   const markerIndex = text.indexOf(MANAGED_AGENTS_MARKER);
   if (markerIndex >= 0) {
-    text = text.slice(0, markerIndex);
+    const before = text.slice(0, markerIndex);
+    const afterMarker = text.slice(markerIndex);
+    const markerEnd = afterMarker.indexOf('\n');
+    const tail = markerEnd >= 0 ? afterMarker.slice(markerEnd + 1) : '';
+    const tailLines = tail.split('\n');
+    let resumeIdx = tailLines.length;
+    let passedFirstSection = false;
+    for (let i = 0; i < tailLines.length; i += 1) {
+      const line = tailLines[i].trim();
+      if (/^#{1,2}\s+\S/.test(line)) {
+        if (!passedFirstSection) {
+          passedFirstSection = true;
+          continue;
+        }
+        if (!MANAGED_HEADING_RE.test(line)) {
+          resumeIdx = i;
+          break;
+        }
+      }
+    }
+    const preservedTail = tailLines.slice(resumeIdx).join('\n').trim();
+    text = preservedTail ? `${before.trimEnd()}\n\n${preservedTail}` : before;
   }
   text = text.replace(OPENCLAW_STOCK_AGENTS_RE, '');
   text = text.replace(OPENCLAW_STOCK_TOOLS_RE, '');
@@ -905,7 +927,10 @@ export class LobsterMemoryService {
     const resolved = path.resolve(workspaceDir, normalizedRel);
     const relativeCheck = path.relative(workspaceDir, resolved);
     if (relativeCheck.startsWith('..') || path.isAbsolute(relativeCheck)) {
-      throw new Error(`Refusing path outside agent workspace: ${relPath}`);
+      throw new Error(
+        `Refusing path outside agent workspace: ${relPath}. `
+        + 'lobster_memory_get only reads relative paths inside the agent memory workspace (e.g. MEMORY.md, memory/YYYY-MM-DD.md, global/MEMORY.md); use the `read` tool for project files.',
+      );
     }
     if (!fs.existsSync(resolved)) return null;
     const rawContent = fs.readFileSync(resolved, 'utf8');

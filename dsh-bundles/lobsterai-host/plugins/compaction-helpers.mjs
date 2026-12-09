@@ -22,6 +22,8 @@ export const COMPACTION_TRIGGER = Object.freeze({
 
 export const MAX_PRESSURE_OUTPUT_RESERVE_RATIO = 0.15;
 export const MAX_HEADROOM_WINDOW_RATIO = 0.1;
+export const MAX_DEFAULT_RETAIN_TOKENS = 20_000;
+export const MAX_RETAIN_UNIT_SCALE = 4;
 
 const THINKING_EFFORT_PRIORITY = Object.freeze([
   'off',
@@ -39,14 +41,18 @@ export const MIN_CHUNK_BUDGET_TOKENS = 1024;
 export const MAX_CHUNK_SYSTEM_RATIO = 0.25;
 
 /**
- * Matches DSH `@deepseek-ai/dsh-compaction-basic`'s 8-section structured
- * checkpoint instruction so single-shot and final consolidated chunk summaries
- * produce identical durable checkpoints.
+ * Structured 9-section checkpoint instruction extending DSH
+ * `@deepseek-ai/dsh-compaction-basic` with a top-priority verbatim
+ * `Standing User Rules & Prohibitions` section so user rules, checklists, and
+ * corrections survive repeated compaction rounds without distortion or loss.
  */
 export const COMPACTION_INSTRUCTION = [
   'You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE into a structured checkpoint that lets another model resume the work with no loss of essential context.',
   '',
   'Output EXACTLY the Markdown structure below: keep every section, in order. Use terse bullets, not prose paragraphs. Write "(none)" for an empty section — never drop a section.',
+  '',
+  '## Standing User Rules & Prohibitions',
+  '- [EVERY explicit rule, prohibition ("不要/禁止/必须"), workflow convention, pitfall checklist item, formatting/line-ending constraint, or user correction stated in this conversation — preserve VERBATIM in the user\'s original language; carry forward all still-valid rules from any prior checkpoint without merging or dropping them unless the user explicitly rescinded them]',
   '',
   '## Primary Request and Intent',
   '- [the user\'s original and evolving goals; quote verbatim where the exact wording matters]',
@@ -73,11 +79,11 @@ export const COMPACTION_INSTRUCTION = [
   '- [decisions and their rationale, constraints, user preferences, open questions, data needed to continue]',
   '',
   'Rules:',
-  '- Write concise English engineering prose. Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures, and syntax fragments.',
-  '- Capture user feedback and explicit instructions faithfully, especially corrections.',
+  '- Write concise engineering prose while keeping the user\'s original language verbatim for Standing User Rules & Prohibitions, domain terms, UI labels, and direct quotes. Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures, and syntax fragments.',
+  '- Capture user feedback and explicit instructions faithfully, especially corrections and "do not repeat this mistake" directives.',
   '- Do NOT mention this summarization request or that the context was compacted.',
   '- Output only the checkpoint text: do not call any tool or take any other action.',
-  '- If the conversation already contains a <compacted-summary> block, it is a PRIOR checkpoint. Do not copy it forward verbatim: preserve still-true facts, drop stale ones, and merge newer information into a single consolidated summary under the same structure.',
+  '- If the conversation already contains a <compacted-summary> block, it is a PRIOR checkpoint. Preserve EVERY still-valid rule in `Standing User Rules & Prohibitions` without generalizing it away; for other sections, keep still-true facts, drop stale ones, and merge newer information into a single consolidated summary under the same structure.',
 ].join('\n');
 
 const COMPACTION_INSTRUCTION_TOKENS = estimateTextTokens(COMPACTION_INSTRUCTION, 'chunk') + 16;
@@ -137,7 +143,10 @@ export function resolveCompactionBudgets({
 
   const rawRetainTokens = policy?.retainTokens !== undefined
     ? policy.retainTokens
-    : Math.floor(messageBudget * (typeof policy?.retainRatio === 'number' ? policy.retainRatio : 0.16));
+    : Math.min(
+      Math.floor(messageBudget * (typeof policy?.retainRatio === 'number' ? policy.retainRatio : 0.16)),
+      MAX_DEFAULT_RETAIN_TOKENS,
+    );
   const retainTokens = Math.max(0, Math.min(rawRetainTokens, thresholdTokens - 1));
   return {
     contextWindow,
@@ -148,6 +157,65 @@ export function resolveCompactionBudgets({
     thresholdTokens,
     retainTokens,
   };
+}
+
+/**
+ * Compute a safe provider-usage calibration multiplier for tail retention so
+ * scripts or dense payloads whose real BPE token count exceeds the local
+ * estimator still respect the real-token `retainTokens` cap.
+ *
+ * @param {{
+ *   surfaceTokens?: number;
+ *   estimatedSurfaceTokens?: number;
+ * }} params
+ * @returns {number}
+ */
+export function resolveRetainUnitScale({ surfaceTokens, estimatedSurfaceTokens }) {
+  if (
+    typeof surfaceTokens !== 'number'
+    || !Number.isFinite(surfaceTokens)
+    || surfaceTokens <= 0
+    || typeof estimatedSurfaceTokens !== 'number'
+    || !Number.isFinite(estimatedSurfaceTokens)
+    || estimatedSurfaceTokens <= 0
+  ) {
+    return 1;
+  }
+  return Math.min(MAX_RETAIN_UNIT_SCALE, Math.max(1, surfaceTokens / estimatedSurfaceTokens));
+}
+
+/**
+ * Estimate a single surface node's realistic token weight for verbatim-tail
+ * retention selection. Combines DSH `tokenMeter` route pricing (which covers
+ * images/attachments) with CJK-aware `preflight` estimation and optional
+ * provider-usage calibration so Chinese/JSON histories do not retain 1.5-2.8x
+ * more real tokens than `retainTokens`.
+ *
+ * @param {{
+ *   meteredTokens?: number;
+ *   message?: unknown;
+ *   model?: string;
+ *   unitScale?: number;
+ * }} params
+ * @returns {number}
+ */
+export function estimateNodeRetainTokens({
+  meteredTokens,
+  message,
+  model = '',
+  unitScale = 1,
+}) {
+  const safeMetered = typeof meteredTokens === 'number' && Number.isFinite(meteredTokens)
+    ? Math.max(0, meteredTokens)
+    : 0;
+  const heuristicTokens = message
+    ? estimateMessageTokens(message, 'preflight', model)
+    : 0;
+  const baseTokens = Math.max(safeMetered, heuristicTokens);
+  const scale = typeof unitScale === 'number' && Number.isFinite(unitScale) && unitScale > 1
+    ? Math.min(MAX_RETAIN_UNIT_SCALE, unitScale)
+    : 1;
+  return Math.ceil(baseTokens * scale);
 }
 
 function isRecord(value) {
@@ -586,10 +654,10 @@ export function buildChunkSummaryPrompt(chunkIndex, totalChunks, hasPriorSummary
   return [
     `This is segment ${chunkIndex + 1} of ${totalChunks} of a long conversation being compacted incrementally.`,
     hasPriorSummary
-      ? 'Update and merge the prior rolling summary (<prior-checkpoint>) with all still-relevant facts from this segment. Drop obsolete or superseded details while preserving exact file paths, commands, identifiers, error strings, user corrections, and decisions.'
-      : 'Summarize the key facts, goals, files, code changes, errors, fixes, pending tasks, and user instructions from this segment so subsequent segments can be merged into it.',
+      ? 'Update and merge the prior rolling summary (<prior-checkpoint>) with all still-relevant facts from this segment. Keep ALL still-valid Standing User Rules & Prohibitions verbatim in the user\'s original language; drop obsolete details while preserving exact file paths, commands, identifiers, error strings, user corrections, and decisions.'
+      : 'Summarize the key facts, goals, files, code changes, errors, fixes, pending tasks, and ALL explicit user rules/prohibitions/corrections (verbatim in the user\'s original language) from this segment so subsequent segments can be merged into it.',
     '',
-    'Use the same 8-section Markdown structure (Primary Request and Intent, Key Technical Concepts, Files and Code, Errors and Fixes, Pending Jobs, Current Work, Next Step, Critical Context). Write "(none)" for empty sections. Output only the summary text and do not call any tool.',
+    'Use the same 9-section Markdown structure (Standing User Rules & Prohibitions, Primary Request and Intent, Key Technical Concepts, Files and Code, Errors and Fixes, Pending Jobs, Current Work, Next Step, Critical Context). Write "(none)" for empty sections. Output only the summary text and do not call any tool.',
   ].join('\n');
 }
 
@@ -672,6 +740,31 @@ export function shouldRetryAfterOverflowCompaction({
   };
 }
 
+// DSH can prefer its tool/schema estimate even when a completed provider call
+// reported fewer tokens. Reuse that count only while its request and visible
+// history still match. The next step's inputs are priced separately below.
+export function lastAssistantSurfaceTokens(session, header, measurement) {
+  if (measurement.baseline?.kind !== 'estimated' || measurement.surfaceDeltaTokens !== 0
+    || header !== session.requestHeader()) return undefined;
+  const tail = measurement.nodes.at(-1);
+  if (!tail) return undefined;
+  const last = session.eventAt(tail.seq);
+  if (last.type !== 'assistant/message' || !last.data.usage) return undefined;
+  const usage = last.data.usage;
+  const input = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+  const output = usage.outputTokens ?? 0;
+  // Calibrate the estimated tool overhead only if the count covers the actual
+  // messages in that request. A partial usage report must not hide long history.
+  if (!Number.isSafeInteger(input) || input <= 0 || input < measurement.surfaceTokens - tail.tokens) return undefined;
+  if (!Number.isSafeInteger(output) || output < 0) return undefined;
+  for (let seq = tail.seq + 1; seq < session.seq; seq++) {
+    const event = session.eventAt(seq);
+    if (event.surfaceOp || event.type === 'request/header' || event.type === 'assistant/attempt'
+      || event.type === 'image/offload') return undefined;
+  }
+  return input + Math.max(output, tail.tokens);
+}
+
 /**
  * Check whether existing session surface + incoming step messages exceed the
  * pressure threshold while staying faithful to DSH `tokenMeter`:
@@ -680,8 +773,9 @@ export function shouldRetryAfterOverflowCompaction({
  *   (`meteredMeasurement.baseline.kind === 'usage'`), trust its exact
  *   `totalTokens` for the existing surface so heuristic CJK estimation never
  *   overrides real server token counts and triggers premature compaction.
- * - When `tokenMeter` has no live `usage` anchor (e.g. model switch, tool
- *   table change, or first turn), take the max of `meteredMeasurement.totalTokens`,
+ * - A verified last response can also price an unchanged request whose native
+ *   baseline is estimated. Without either source (e.g. after a model or tool
+ *   change), take the max of `meteredMeasurement.totalTokens`,
  *   any compaction-adjusted `fallbackUsageTokens` from the previous header, and
  *   a lightweight CJK-aware surface estimate (`0.70` tok/non-ASCII).
  *
@@ -691,6 +785,7 @@ export function shouldRetryAfterOverflowCompaction({
  *   tools?: readonly unknown[];
  *   thresholdTokens: number;
  *   meteredMeasurement?: { baseline?: { kind?: string }; totalTokens?: number };
+ *   reportedSurfaceTokens?: number;
  *   fallbackUsageTokens?: number;
  * }} params
  */
@@ -701,6 +796,7 @@ export function evaluatePreStepPressure({
   model = '',
   thresholdTokens,
   meteredMeasurement,
+  reportedSurfaceTokens,
   fallbackUsageTokens = 0,
 }) {
   if (!Number.isInteger(thresholdTokens) || thresholdTokens <= 0) {
@@ -719,7 +815,7 @@ export function evaluatePreStepPressure({
 
   const surfaceTokens = hasUsageAnchor
     ? meteredTokens
-    : Math.max(
+    : reportedSurfaceTokens ?? Math.max(
         meteredTokens,
         safeFallbackUsage,
         estimateAssembledRequestTokens({ messages: surfaceMessages, tools, model }, 'pressure'),

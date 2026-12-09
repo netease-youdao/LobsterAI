@@ -49,6 +49,16 @@
 - id: deliverable-file-references
   disabled: true
 
+# LobsterAI computes workspace diffs on demand via `scopedReview.ts` and does
+# not render DSH's changed-files turn card (`ui-deliverables`). Disabling both
+# prevents `@deepseek-ai/dsh-workspace-changes` from running full `git add`
+# worktree snapshots twice per turn (which can stall tool calls up to 30s).
+- id: ui-deliverables
+  disabled: true
+
+- id: workspace-changes
+  disabled: true
+
 # LobsterAI owns scheduled tasks via SQLite `LobsterScheduler` (+ IM delivery &
 # sidebar UI) and exposes them through the compact `lobster_schedule` tool.
 - id: schedule
@@ -134,6 +144,8 @@
             name: '@deepseek-ai/dsh-tool-fs'
             config:
               applyPatch: false
+          - id: lobster-edit-progress
+            name: '@lobsterai/dsh-bundle/plugins/edit-progress.mjs'
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
             config:
@@ -183,13 +195,10 @@
             name: '@deepseek-ai/dsh-tool-subagent-control'
             config:
               interrupt: false
-          - id: tool-subagent
-            name: '@deepseek-ai/dsh-tool-subagent'
-            config:
-              provider: spawn
-              toolName: subagent
-              modelSelection: false
-              modelDiscovery: false
+          # Omit stock `@deepseek-ai/dsh-tool-subagent` in `preset-lobsterai`:
+          # `lobster-agent-delegation` registers the unified `subagent` tool
+          # (routing configured specialist agents via `agent_id` as well as
+          # same-agent subtasks, while preventing specialist impersonation).
           - id: tool-ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
           - id: tool-todo
@@ -232,6 +241,9 @@
 
     - id: lobster-ops-rpc
       name: './plugins/ops-rpc.mjs'
+
+    - id: lobster-session-reaper
+      name: './plugins/session-reaper.mjs'
 
     - id: lobster-embed-shell
       name: './plugins/embed-shell/host.mjs'

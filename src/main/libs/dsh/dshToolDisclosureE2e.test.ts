@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
+import Database from 'better-sqlite3';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
@@ -9,7 +10,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { DshOpsAction, DshPermissionPreset, DshSearchPolicy } from '../../../shared/dshEngine/hostConstants';
 import { userContextWindowSelection } from '../../../shared/providers/modelContextWindow';
-import type { RemoteStore } from '../../remote/remoteStore';
+import { RemoteStore } from '../../remote/remoteStore';
 import { DshHostManager } from './dshHostManager';
 import { DshRemoteInteractions } from './dshRemoteInteractions';
 import type { DshRemoteTurnEvidence } from './dshRemoteTurnEvidence';
@@ -305,7 +306,8 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host correlates admission, cancellatio
       if (last?.role === 'tool') return sendSseChunks(res, makeFinalTextSse('Decision recorded'));
       if (JSON.stringify(body.messages).includes('wait-for-cancellation')) return;
       sendSseChunks(res, makeToolCallSse('ask-first', 'ask_user_question', {
-        questions: [{ id: 'q', question: 'Which?', options: [{ label: 'Blue', description: 'Blue' }] }],
+        questions: [{ id: 'cleanup', question: '选择要清理的项目', multi_select: true,
+          options: [{ label: '临时文件' }, { label: '浏览器缓存' }, { label: '回收站' }] }],
       }));
     });
   })).origin;
@@ -351,10 +353,39 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host correlates admission, cancellatio
     expect(await prompt('a', '/evidence-check ask-first')).toEqual({ accepted: true });
     expect(await prompt('b', 'wait-for-cancellation')).toEqual({ accepted: true });
     expect(await inspect('b')).toMatchObject({ status: 'queued' });
-    const delivery = event.confirmDelivery!();
-    const outcome: DshWaterfallOutcome = { kind: 'result', value: { answers: [{ id: 'q', selected: ['Blue'] }] } };
-    answer.resolve(outcome);
-    expect(await delivery).toBe(DshWaterfallReceipt.Applied);
+    const db = new Database(':memory:');
+    const outcome: DshWaterfallOutcome = { kind: 'result', value: { answers: [{ id: 'cleanup', selected: ['临时文件', '浏览器缓存'] }] } };
+    try {
+      db.exec(`CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,title TEXT,created_at INTEGER,updated_at INTEGER,status TEXT);
+        CREATE TABLE cowork_messages(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,content TEXT,metadata TEXT,created_at INTEGER,sequence INTEGER);`);
+      const remote = new RemoteStore(db);
+      const owner = { userId: 'test-owner', scopeKey: 'personal' };
+      remote.setEnabledOwner(owner);
+      remote.setQuestionProjectionSupported(true);
+      remote.transaction(() => {
+        db.exec("INSERT INTO cowork_sessions VALUES('cw','Cleanup',1,1,'running')");
+        remote.assignNew('cw', owner, 'local_create');
+      });
+      const run = remote.beginRun('cw');
+      const decisions = new DshRemoteInteractions({ remote, currentOwner: () => owner,
+        getSession: () => ({ id: 'cw', cwd: temp }), isCurrentTurn: (id, request) => id === 'cw' && request === 'a',
+        evidence: { binding: () => ({ remoteRunId: run.runId, runId: 'a' }) } as unknown as DshRemoteTurnEvidence,
+        ready: () => true, client: () => client, emit: () => {} });
+      decisions.configure({ enabled: false, projectionSupported: false, questionsEnabled: true });
+      expect(decisions.register({ event, resolve: answer.resolve, sessionId: 'cw', request: {
+        requestId: 'dsh-question:' + event.eventId, toolUseId: String(callId), toolName: 'ask_user_question', toolInput: event.request,
+      } }, 'user-questions', 'a')).toBe(true);
+      const question = remote.pending('cw').find(record => record.eventType === 'question.updated')?.payload.question;
+      expect(question).toMatchObject({ status: 'pending', remoteAllowed: true, questions: [{ multiSelect: true,
+        options: [{ label: '临时文件' }, { label: '浏览器缓存' }, { label: '回收站' }] }] });
+      const mobileAnswers = { cleanup: ['临时文件', '浏览器缓存'] };
+      const receipt = await decisions.submitQuestion(question.questionId, { behavior: 'allow', updatedInput: { answers: mobileAnswers } },
+        { source: 'mobile', submissionId: 'phone-answer', expectedVersion: question.questionVersion,
+          operationDigest: question.operationDigest, beforeDispatch: async () => {} });
+      expect(receipt).toMatchObject({ kind: 'confirmed', status: 'answered' });
+      expect(await answer.promise).toEqual(outcome);
+      expect(remote.questionStates('cw')[0].resolution).toMatchObject({ source: 'mobile', answers: mobileAnswers });
+    } finally { db.close(); }
     const stream = client.openStream<{ clientId: string }>('$events', {});
     try {
       const ready = await stream.next();
@@ -583,7 +614,7 @@ test.skipIf(!HAS_DSH_RUNTIME || process.platform !== 'darwin').each(['direct', '
       getSession: () => ({ id: 'cw', cwd: proof!.effectiveWorkdir! }), isCurrentTurn: () => true,
       evidence: { binding: () => ({ remoteRunId: 'run', runId: 'turn' }) } as unknown as DshRemoteTurnEvidence,
       ready: () => true, client: () => client, emit: () => {} });
-    decisions.configure({ enabled: true, projectionSupported: true });
+    decisions.configure({ enabled: true, projectionSupported: true, questionsEnabled: true });
     const requestId = 'dsh-approval-' + event.eventId;
     expect(decisions.register({ request: { requestId, toolUseId: 'trash-call', toolName: 'bash', toolInput: {} },
       event, nativeApproval: proof, sessionId: 'cw', resolve: answer.resolve }, 'approval', 'turn')).toBe(true);
@@ -729,7 +760,7 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host exposes attested write sandbox es
       client: () => client,
       emit: () => {},
     });
-    decisions.configure({ enabled: true, projectionSupported: true });
+    decisions.configure({ enabled: true, projectionSupported: true, questionsEnabled: true });
     const requestId = 'dsh-approval-' + event.eventId;
     expect(decisions.register({
       request: { requestId, toolUseId: 'write-call', toolName: 'write', toolInput: {} },

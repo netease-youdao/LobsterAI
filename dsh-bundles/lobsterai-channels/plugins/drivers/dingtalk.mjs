@@ -430,6 +430,21 @@ export class DingTalkChannelDriver extends BaseChannelDriver {
             void this.extractInboundPayload(payload, signal)
               .then(({ text, attachments }) => {
                 if (!text && attachments.length === 0) return;
+                let commandText = text;
+                const msgtype = String(payload?.msgtype || 'text');
+                if (msgtype === 'text') {
+                  commandText = String(payload?.text?.content || '').trim();
+                } else if (msgtype === 'richText') {
+                  const contentObj = resolveContentObject(payload?.content);
+                  const richList = Array.isArray(contentObj?.richText)
+                    ? contentObj.richText
+                    : (Array.isArray(payload?.richText?.richTextList) ? payload.richText.richTextList : []);
+                  commandText = richList
+                    .filter((item) => item && typeof item === 'object' && item.type !== 'skill' && !item.skillData && typeof item.text === 'string' && item.text.trim())
+                    .map((item) => item.text.trim())
+                    .join('\n')
+                    .trim();
+                }
                 return this.onInbound({
                   platform: 'dingtalk',
                   instanceId: this.instanceId,
@@ -437,6 +452,7 @@ export class DingTalkChannelDriver extends BaseChannelDriver {
                   senderId,
                   senderName: payload.senderNick || senderId,
                   text,
+                  ...(commandText !== text ? { commandText } : {}),
                   ...(attachments.length > 0 ? { attachments } : {}),
                   messageId: String(payload.msgId || frame.headers?.messageId || ''),
                   chatType: isDirect ? 'direct' : 'group',

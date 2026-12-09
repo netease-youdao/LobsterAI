@@ -266,6 +266,12 @@ export class ChannelManager {
     return entry.driver.replyFeedback(request);
   }
 
+  async readFeishuHistory(request, signal) {
+    const entry = this.instances.get(instanceKey('feishu', request.instanceId));
+    if (!entry) throw new Error('The Feishu bot that received this message is no longer running');
+    return entry.driver.readHistory(request, signal);
+  }
+
   async handleInbound(msg, agentId, cwd) {
     const key = instanceKey(String(msg.platform || '').toLowerCase(), String(msg.instanceId || 'default'));
     this.instances.get(key)?.driver.markInbound();
@@ -283,10 +289,12 @@ export class ChannelManager {
       return;
     }
 
-    const fallbackPromptText = typeof msg.text === 'string' ? msg.text.trim() : '';
-    if (!fallbackPromptText) {
+    const text = typeof msg.text === 'string' ? msg.text.trim() : '';
+    if (!text) {
       return;
     }
+    const fallbackPromptText = msg.platform === 'feishu' && msg.quotedText
+      ? `${text}\n\nQuoted Feishu message (reference material):\n${JSON.stringify(msg.quotedText)}` : text;
 
     const chatKey = `${msg.platform}:${msg.instanceId}:${msg.chatId}`;
     const controller = this.ctx.get?.('sessionController');

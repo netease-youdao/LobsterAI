@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 
 import { analyzeCommandDanger,CommandDangerReason } from '../../../common/commandDanger';
-import type { ApprovalDecisionOptions, ApprovalReconcileOptions, DualApprovalConfiguration } from '../../../shared/cowork/approval';
+import type { ApprovalDecisionOptions, ApprovalReconcileOptions, RemoteInteractionConfiguration } from '../../../shared/cowork/approval';
 import { DshOpsAction } from '../../../shared/dshEngine/hostConstants';
 import type { RemoteOwner } from '../../../shared/remote/constants';
 import { parseRemoteQuestionItems, type QuestionAnswers, type QuestionDecisionOptions, type QuestionStatus, type RemoteQuestionItem } from '../../../shared/remote/questions';
@@ -358,6 +358,12 @@ function describeNativeFileOperation(toolName: string, args: Record<string, unkn
   return undefined;
 }
 
+// Keep pending questions registered locally across protocol downgrades. Publication
+// and mobile submission still require the negotiated question capability.
+export function canRegisterDshInteraction(config: RemoteInteractionConfiguration, kind: 'approval' | 'user-questions'): boolean {
+  return config.enabled || (kind === 'user-questions' && config.questionsEnabled);
+}
+
 export class DshRemoteInteractions {
   readonly questions: RemoteQuestionService;
   readonly approvals: ApprovalDecisionService;
@@ -368,7 +374,7 @@ export class DshRemoteInteractions {
     question: boolean;
     wireIdByRawId?: Map<string, string>;
   }>();
-  private configuration: DualApprovalConfiguration = { enabled: false, projectionSupported: false };
+  private configuration: RemoteInteractionConfiguration = { enabled: false, projectionSupported: false, questionsEnabled: false };
 
   constructor(private readonly deps: Deps) {
     const binding = (id: string) => {
@@ -404,7 +410,7 @@ export class DshRemoteInteractions {
     });
   }
 
-  configure(configuration: DualApprovalConfiguration): void {
+  configure(configuration: RemoteInteractionConfiguration): void {
     this.configuration = configuration;
     this.approvals.configure(configuration);
   }
@@ -457,7 +463,7 @@ export class DshRemoteInteractions {
 
   register(item: LiveDecision, kind: 'approval' | 'user-questions', rootRequestId: string | undefined): boolean {
     const { event, request, sessionId } = item;
-    if (!this.deps.ready() || !this.configuration.enabled || !rootRequestId || !event.confirmDelivery
+    if (!this.deps.ready() || !canRegisterDshInteraction(this.configuration, kind) || !rootRequestId || !event.confirmDelivery
       || event.signal.aborted || !request.toolUseId || !this.deps.isCurrentTurn(sessionId, rootRequestId)) return false;
     const binding = this.deps.evidence.binding(sessionId, rootRequestId);
     const owner = this.deps.remote.owner(sessionId);
@@ -572,7 +578,7 @@ export class DshRemoteInteractions {
     const guard = options.beforeDispatch;
     return this.questions.submit(id, result, !guard ? options : { ...options, beforeDispatch: async () => {
       await guard();
-      if (!this.configuration.enabled || !this.deps.ready()) throw new Error('QUESTION_UNAVAILABLE');
+      if (!this.configuration.questionsEnabled || !this.deps.ready()) throw new Error('QUESTION_UNAVAILABLE');
     } });
   }
   submitApproval(id: string, result: PermissionResult, options?: ApprovalDecisionOptions) {

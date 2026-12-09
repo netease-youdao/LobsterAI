@@ -4,15 +4,19 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { AgentId } from '../../shared/agent/constants';
 import { REMOTE_PROTOCOL_VERSION, RemoteCapability, RemoteConnectionReason, RemoteConnectionStatus, RemoteHistoryRestore, RemoteSyncStatus } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteReplyCapability, RemoteReplyModelLabelCapability } from '../../shared/remote/reply';
 import { resumeMobileRemoteOnWake } from '../libs/mobileRemoteStartup';
+import { remoteWorkspaceProbe, WorkspaceProbeError, WorkspaceProbeErrorCode } from './defaultWorkspace';
 import { RemoteApiError, RemoteBridge } from './remoteBridge';
 import { disableIntentKey, disableRemoteBeforeInitialization, readRemoteDisableIntent } from './remoteDisableIntent';
 import { collectRemoteDisplayHealth, RemoteDisplayHealthStatus } from './remoteDisplayHealth';
+import { RemotePublicationKind } from './remotePublicationOrigins';
 import { readRemoteStartupPreference } from './remoteStartupPreference';
 import { RemoteStore } from './remoteStore';
+import { RemoteSyncTargetStore } from './remoteSyncTargetStore';
 
 const disposables: Array<() => void> = [];
 const firstOwner = { userId: '10001', scopeKey: 'personal' };
@@ -492,6 +496,100 @@ describe('rollout and automatic workspace', () => {
     expect(bridge.state().connectionReason).toBe(RemoteConnectionReason.WorkspaceUnavailable);
     expect(store.get<any>('settings:10001:personal').workspaces[1].path).toBe(old);
   });
+
+  it('preserves healthy workspace availability on transient probe timeouts/busy and degrades only after repeated timeouts', async () => {
+    const { bridge, store, request, deps } = fixture();
+    const root = mkdtempSync(join(tmpdir(), 'remote-workspace-hysteresis-'));
+    disposables.push(() => rmSync(root, { recursive: true }));
+    deps.getDefaultWorkspace = () => ({ path: root, name: 'Healthy' });
+    await bridge.ensureDefaultWorkspace();
+    await bridge.writeSettings();
+    request.mockClear();
+
+    const probeSpy = vi.spyOn(remoteWorkspaceProbe, 'check');
+    try {
+      // First two transient probe failures (timeout, busy) keep last-known-good state without patching settings.
+      probeSpy.mockRejectedValueOnce(new WorkspaceProbeError(WorkspaceProbeErrorCode.Timeout, 'Workspace check timed out'));
+      await bridge.ensureDefaultWorkspace();
+      expect(bridge.state().connectionReason).not.toBe(RemoteConnectionReason.WorkspaceUnavailable);
+      expect(store.get<any>('settings:10001:personal').createSessionAvailable).toBe(true);
+      expect(bridge.controls()).toEqual([]);
+
+      probeSpy.mockRejectedValueOnce(new WorkspaceProbeError(WorkspaceProbeErrorCode.Busy, 'Workspace check busy'));
+      await bridge.ensureDefaultWorkspace();
+      expect(bridge.state().connectionReason).not.toBe(RemoteConnectionReason.WorkspaceUnavailable);
+      expect(store.get<any>('settings:10001:personal').createSessionAvailable).toBe(true);
+      expect(bridge.controls()).toEqual([]);
+
+      // A successful probe resets the consecutive failure counter.
+      probeSpy.mockResolvedValueOnce({ path: root, name: 'Healthy', available: true });
+      await bridge.ensureDefaultWorkspace();
+      expect(bridge.state().connectionReason).not.toBe(RemoteConnectionReason.WorkspaceUnavailable);
+
+      // Three consecutive transient timeouts eventually degrade cleanly.
+      probeSpy.mockRejectedValueOnce(new WorkspaceProbeError(WorkspaceProbeErrorCode.Timeout, 'Workspace check timed out'));
+      probeSpy.mockRejectedValueOnce(new WorkspaceProbeError(WorkspaceProbeErrorCode.Timeout, 'Workspace check timed out'));
+      probeSpy.mockRejectedValueOnce(new WorkspaceProbeError(WorkspaceProbeErrorCode.Timeout, 'Workspace check timed out'));
+      await bridge.ensureDefaultWorkspace();
+      await bridge.ensureDefaultWorkspace();
+      expect(bridge.controls()).toEqual([]);
+      await bridge.ensureDefaultWorkspace();
+      expect(bridge.state().connectionReason).toBe(RemoteConnectionReason.WorkspaceUnavailable);
+      expect(store.get<any>('settings:10001:personal').createSessionAvailable).toBe(false);
+      expect(bridge.controls()).toHaveLength(1);
+    } finally {
+      probeSpy.mockRestore();
+    }
+  });
+
+  it('throttles routine workspace probes during tick while preserving healthy saved workspaces across transient probe errors', async () => {
+    vi.useFakeTimers();
+    const { bridge, store, deps } = fixture();
+    const root = mkdtempSync(join(tmpdir(), 'remote-workspace-throttle-'));
+    const secondary = mkdtempSync(join(tmpdir(), 'remote-workspace-secondary-'));
+    disposables.push(() => { rmSync(root, { recursive: true }); rmSync(secondary, { recursive: true }); });
+    store.put('settings:10001:personal', {
+      enabled: true,
+      name: 'host',
+      settingsVersion: '1',
+      createSessionAvailable: true,
+      workspaces: [
+        { workspaceId: 'w-root', path: root, name: 'Root', available: true },
+        { workspaceId: 'w-sec', path: secondary, name: 'Secondary', available: true },
+      ],
+    });
+    const probeSpy = vi.spyOn(remoteWorkspaceProbe, 'check');
+    try {
+      // Primary probe succeeds; secondary probe hits a transient timeout -> secondary stays available.
+      deps.getDefaultWorkspace = () => ({ path: root, name: 'Root', available: true });
+      probeSpy
+        .mockResolvedValueOnce({ path: root, name: 'Root', available: true })
+        .mockRejectedValueOnce(new WorkspaceProbeError(WorkspaceProbeErrorCode.Timeout, 'Workspace check timed out'));
+      await bridge.ensureDefaultWorkspace();
+      expect(bridge.state().workspaces).toEqual([
+        { workspaceId: 'w-root', name: 'Root', available: true },
+        { workspaceId: 'w-sec', name: 'Secondary', available: true },
+      ]);
+      expect(bridge.controls()).toEqual([]);
+
+      // Routine tick within 30s skips re-probing when the workspace is healthy.
+      const ensureSpy = vi.spyOn(bridge, 'ensureDefaultWorkspace').mockResolvedValue(undefined);
+      bridge.lastCapabilityCheck = Date.now();
+      bridge.writeSettings = vi.fn(async () => undefined);
+      bridge.connect = vi.fn(async () => undefined);
+      bridge.socket = { close: vi.fn() };
+      bridge.generation = '1';
+      await bridge.tick();
+      expect(ensureSpy).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(30001);
+      await bridge.tick();
+      expect(ensureSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      probeSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });
 
 class FakeSocket extends EventTarget {
@@ -693,6 +791,76 @@ describe('remote error recovery', () => {
     expect(bridge.state()).toMatchObject({ error: undefined, errorCode: undefined });
   });
 
+  it('defers command polling without marking the remote service unavailable when local database health fails', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('WebSocket', FakeSocket);
+    const { bridge, store, request } = fixture();
+    await bridge.connect();
+    const socket = FakeSocket.instances.at(-1)!;
+    socket.frame({ type: 'hello', protocolVersion: REMOTE_PROTOCOL_VERSION, connectionGeneration: '1' });
+    bridge.lastCapabilityCheck = Date.now();
+    request.mockClear();
+
+    const healthSpy = vi.spyOn(store, 'verifyExecutionDatabaseHealth')
+      .mockResolvedValueOnce(false)
+      .mockResolvedValue(true);
+
+    await bridge.tick();
+    expect(healthSpy).toHaveBeenCalledTimes(1);
+    expect(bridge.state()).toMatchObject({
+      connected: true,
+      error: undefined,
+      errorCode: undefined,
+      connectionReason: RemoteConnectionReason.Connecting,
+    });
+    expect(request.mock.calls.some(([, pathname]) => pathname.includes('/commands'))).toBe(false);
+    expect(socket.close).not.toHaveBeenCalled();
+
+    vi.setSystemTime(Math.max(bridge.commandPollAt, bridge.commandRetryAt));
+    await bridge.tick();
+    expect(healthSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(request.mock.calls.some(([, pathname]) => pathname.endsWith('/commands/claim'))).toBe(true);
+    expect(bridge.state()).toMatchObject({
+      connected: true,
+      error: undefined,
+      errorCode: undefined,
+      connectionReason: RemoteConnectionReason.Connecting,
+    });
+  });
+
+  it('clears a non-request-scoped bridge cycle error once a live tick succeeds without reconnecting WS', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('WebSocket', FakeSocket);
+    const { bridge, deps } = fixture();
+    await bridge.connect();
+    const socket = FakeSocket.instances.at(-1)!;
+    socket.frame({ type: 'hello', protocolVersion: REMOTE_PROTOCOL_VERSION, connectionGeneration: '1' });
+    bridge.lastCapabilityCheck = Date.now();
+    (deps as any).security = {
+      available: vi.fn()
+        .mockRejectedValueOnce(new Error('transient local recovery'))
+        .mockResolvedValue(undefined),
+    };
+
+    await bridge.tick();
+    expect(bridge.state()).toMatchObject({
+      connected: true,
+      error: 'Remote connection is temporarily unavailable',
+      errorCode: undefined,
+      connectionReason: RemoteConnectionReason.ServerUnavailable,
+    });
+
+    vi.setSystemTime(bridge.retryAfter);
+    await bridge.tick();
+    expect(bridge.state()).toMatchObject({
+      connected: true,
+      error: undefined,
+      errorCode: undefined,
+      connectionReason: RemoteConnectionReason.Connecting,
+    });
+    expect(socket.close).not.toHaveBeenCalled();
+  });
+
   it('keeps Agent synchronization failure separate from WS health until catalog publication succeeds', async () => {
     vi.stubGlobal('WebSocket', FakeSocket);
     const { bridge, store } = fixture();
@@ -734,5 +902,51 @@ describe('remote error recovery', () => {
     expect(bridge.state()).toMatchObject({ connected: false, errorCode: 47013, connectionReason: RemoteConnectionReason.DeviceUnavailable });
     expect(bridge.suspended).toBe(true);
     expect(socket.close).toHaveBeenCalled();
+  });
+
+  it('filters agentSettings.listAgents to current-space publishable and synced catalog agents', () => {
+    const { store, deps } = fixture();
+    const rawAgents = [
+      { agentId: AgentId.Main, name: 'Main' },
+      { agentId: 'synced-custom', name: 'Synced Custom' },
+      { agentId: 'unsynced-custom', name: 'Unsynced Custom' },
+      { agentId: 'foreign-custom', name: 'Foreign Custom' },
+    ];
+    const agentSettingsDeps = {
+      service: { read: vi.fn(), prepare: vi.fn(), apply: vi.fn(), recover: vi.fn() },
+      store: { get: vi.fn(() => undefined), set: vi.fn(), delete: vi.fn() },
+      available: () => true,
+      conversationReady: () => true,
+      listAgents: () => rawAgents,
+    };
+    const bridge: any = new RemoteBridge({ ...deps, agentSettings: agentSettingsDeps as any });
+    disposables.push(() => bridge.stop());
+
+    const targetStore = new RemoteSyncTargetStore(store);
+    const activeTarget = targetStore.activate({
+      owner: firstOwner,
+      deviceId: 'desktop',
+      syncTarget: { version: 1, dataSpaceId: 'space-a', dataGeneration: '1' },
+      bootstrap: true,
+      allowPartialLegacy: true,
+    });
+    store.publicationOrigins.confirm(firstOwner, 'https://example.com', { version: 1, dataSpaceId: 'space-a', dataGeneration: '1' }, activeTarget.targetId);
+    store.db.prepare('INSERT INTO remote_publication_origins VALUES (?,?,?,?,?,?)')
+      .run(RemotePublicationKind.Agent, 'synced-custom', 'https://example.com', 'space-a', firstOwner.userId, firstOwner.scopeKey);
+    store.db.prepare('INSERT INTO remote_publication_origins VALUES (?,?,?,?,?,?)')
+      .run(RemotePublicationKind.Agent, 'unsynced-custom', 'https://example.com', 'space-a', firstOwner.userId, firstOwner.scopeKey);
+    store.db.prepare('INSERT INTO remote_publication_origins VALUES (?,?,?,?,?,?)')
+      .run(RemotePublicationKind.Agent, 'foreign-custom', 'https://other.example', 'space-b', firstOwner.userId, firstOwner.scopeKey);
+
+    bridge.owner = firstOwner;
+    bridge.targetId = activeTarget.targetId;
+    bridge.registration = { deviceId: 'desktop', ...firstOwner, metadataVersion: '1' };
+    bridge.agentCapabilities = [RemoteCapability.AgentCatalog];
+    bridge.agentCatalog = {
+      isSynced: (_owner: unknown, _deviceId: string, agentId: string) => agentId === 'synced-custom',
+    };
+
+    const filtered = bridge.listPublishableSettingsAgents(() => rawAgents);
+    expect(filtered.map((item: { agentId: string }) => item.agentId)).toEqual([AgentId.Main, 'synced-custom']);
   });
 });

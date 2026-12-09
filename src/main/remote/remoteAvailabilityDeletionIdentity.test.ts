@@ -302,4 +302,112 @@ describe('availability deletion identity', () => {
     await bridge.refreshCapabilities(support);
     expect(bridge.advertisedCapabilities()).not.toContain(RemoteDeletion.ControlCapability);
   });
+
+  it('binds unbound legacy-claimed sessions before recording deletion adoption and recovers stuck activating rows', async () => {
+    const f = fixture();
+    // Simulate a newly associated / legacy-batch-claimed session whose remote_sync has empty device_id and null sync_environment
+    f.db.prepare("UPDATE remote_sync SET device_id='',sync_environment=NULL WHERE local_id='local'").run();
+    await f.controls();
+    expect(f.publisher.controlReady('local')).toBe(true);
+    expect(f.publisher.displayTransientHealth(f.context.scope).controlBackoff).toBe(false);
+    expect(f.store.sync('local')).toMatchObject({ device_id: 'desktop', sync_environment: RemoteEnvironment.Test });
+
+    // Also verify recovery when an earlier run already persisted phase='activating' with empty binding
+    const f2 = fixture();
+    f2.db.prepare("UPDATE remote_sync SET device_id='',sync_environment=NULL WHERE local_id='local'").run();
+    f2.publisher.ledger.saveSession({
+      scope: f2.context.scope, localId: 'local', sessionId: f2.sessionId,
+      writerGeneration: 'stuck-writer', controlEpoch: 'stuck-epoch',
+      phase: 'activating', operationId: 'stuck-op',
+      pendingCommandIds: [], pendingRunIds: [], controlRevision: '0', factSeq: '0', records: {},
+    });
+    await f2.controls();
+    expect(f2.publisher.controlReady('local')).toBe(true);
+    expect(f2.publisher.displayTransientHealth(f2.context.scope).controlBackoff).toBe(false);
+    expect(f2.store.sync('local')).toMatchObject({ device_id: 'desktop', sync_environment: RemoteEnvironment.Test });
+  });
+
+  it('does not overwrite a foreign sync_environment when activating an unbound session', async () => {
+    const f = fixture();
+    f.db.prepare("UPDATE remote_sync SET device_id='',sync_environment='other-target' WHERE local_id='local'").run();
+    await f.controls();
+    expect(f.publisher.controlReady('local')).toBe(false);
+    expect(f.store.sync('local')).toMatchObject({ device_id: '', sync_environment: 'other-target' });
+    expect(f.request).not.toHaveBeenCalled();
+    expect(f.publisher.displayTransientHealth(f.context.scope).controlBackoff).toBe(false);
+  });
+
+  it('pauses remaining history recoveries in the same scope after a 429 RATE_LIMITED response', async () => {
+    const f = fixture();
+    f.setContext({ ...f.context, historySupported: true });
+    f.store.transaction(() => {
+      f.db.prepare("INSERT INTO cowork_sessions VALUES('second','Second task',2,2,'idle',NULL,NULL)").run();
+      f.store.assignNew('second', f.owner, 'local_create');
+    });
+    const secondId = f.store.sync('second')!.session_id;
+    f.store.bindRemote('second', secondId, 'desktop');
+    const outbox = JSON.stringify({ sourceSeq: '1', eventId: 'evt-1', eventType: 'message.upsert', occurredAt: new Date().toISOString(), payload: { message: { id: 'm1' } } });
+    f.db.prepare('INSERT INTO remote_outbox VALUES(?,?,?)').run('local', 1, outbox);
+    f.db.prepare('INSERT INTO remote_outbox VALUES(?,?,?)').run('second', 1, outbox);
+    f.db.prepare("UPDATE remote_sync SET source_seq=1,ack_seq=0 WHERE local_id IN ('local','second')").run();
+    const ordinary = f.request.getMockImplementation()!;
+    let recoveryPosts = 0;
+    f.request.mockImplementation(async (pathname, method, body) => {
+      if (pathname === '/sync/mode-activations') {
+        return { sessionId: body.sessionId, writerGeneration: body.writerGeneration, state: f.publisher.controlReady(body.localSessionId) ? 'active' : 'fenced', streamEpoch: 'server-stream', pendingCommandIds: [], pendingCommands: [] };
+      }
+      if (pathname === '/control/bootstrap' || pathname === '/control/bootstrap/paged') {
+        return { state: 'uploading', operationId: body.operationId, sessionId: body.sessionId, writerGeneration: body.writerGeneration };
+      }
+      if (pathname.endsWith('/commit')) {
+        const begin = f.request.mock.calls.find(call => (call[0] === '/control/bootstrap' || call[0] === '/control/bootstrap/paged') && call[2].operationId === pathname.split('/')[3])?.[2];
+        return { state: 'committed', controlReady: true, operationId: begin.operationId, sessionId: body.sessionId, writerGeneration: body.writerGeneration,
+          controlEpoch: body.controlEpoch, manifestHash: begin.manifestHash, coreCheckpointId: begin.coreCheckpointId, throughFactSeq: begin.throughFactSeq,
+          ...(begin.sourceManifestHash ? { sourceManifestHash: begin.sourceManifestHash, frozenThroughSourceSeq: begin.frozenThroughSourceSeq, expectedResolvedSourceSeq: begin.expectedResolvedSourceSeq } : {}) };
+      }
+      if (pathname.startsWith('/sync/state?')) {
+        const query = new URLSearchParams(pathname.split('?')[1]);
+        const localId = query.get('localSessionId')!;
+        return { sessionId: query.get('sessionId'), writerGeneration: query.get('writerGeneration'), state: 'active', controlReady: true,
+          controlEpoch: f.publisher.ledger.session(f.context.scope, localId)!.controlEpoch, streamEpoch: 'server-stream',
+          historyGeneration: '0', historyResolvedSourceSeq: '0' };
+      }
+      if (pathname.startsWith('/sync/recoveries/') && method === 'GET') {
+        throw Object.assign(new Error('Not found'), { httpStatus: 404 });
+      }
+      if (pathname === '/sync/recoveries' && method === 'POST') {
+        recoveryPosts++;
+        throw Object.assign(new Error('Rate limited'), { httpStatus: 429, code: 47011, data: { reason: 'RATE_LIMITED', retryAfterMs: 120_000 } });
+      }
+      return ordinary(pathname, method, body);
+    });
+    await f.controls();
+    expect(f.publisher.controlReady('local')).toBe(true);
+    expect(f.publisher.controlReady('second')).toBe(true);
+    const startedAt = Date.now();
+    await (f.publisher as any).history({ ...f.context, historySupported: true });
+    expect(recoveryPosts).toBe(1);
+    const scopeRetryAt = (f.publisher as any).historyRetry.get(`${f.context.scope}:history`) as number;
+    expect(scopeRetryAt - startedAt).toBeGreaterThanOrEqual(119_000);
+    // A second immediate tick stays paused by scope-level 429 cooldown
+    await (f.publisher as any).history({ ...f.context, historySupported: true });
+    expect(recoveryPosts).toBe(1);
+    // Repeated 429 without a longer server hint escalates backoff beyond 30s (60s -> 120s)
+    (f.publisher as any).historyRetry.clear();
+    f.request.mockImplementationOnce(async () => { throw Object.assign(new Error('Not found'), { httpStatus: 404 }); });
+    const nextStart = Date.now();
+    (f.publisher as any).historyRateLimitCounts.set(`${f.context.scope}:history`, 2);
+    f.request.mockImplementation(async (pathname, method, body) => {
+      if (pathname.startsWith('/sync/recoveries/') && method === 'GET') throw Object.assign(new Error('Not found'), { httpStatus: 404 });
+      if (pathname === '/sync/recoveries' && method === 'POST') {
+        recoveryPosts++;
+        throw Object.assign(new Error('Rate limited'), { httpStatus: 429, code: 47011, data: { reason: 'RATE_LIMITED' } });
+      }
+      return ordinary(pathname, method, body);
+    });
+    await (f.publisher as any).history({ ...f.context, historySupported: true });
+    expect(recoveryPosts).toBe(2);
+    const escalatedAt = (f.publisher as any).historyRetry.get(`${f.context.scope}:history`) as number;
+    expect(escalatedAt - nextStart).toBeGreaterThanOrEqual(119_000);
+  });
 });

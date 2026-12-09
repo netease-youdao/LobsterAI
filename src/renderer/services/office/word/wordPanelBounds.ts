@@ -7,7 +7,16 @@ export function observeWordPanelBounds(element: HTMLElement, send: (bounds: Word
   const measure = () => {
     frame = 0;
     const rect = element.getBoundingClientRect();
-    const { left, right, top, bottom, width, height } = rect;
+    const { right, top, bottom, height } = rect;
+    let left = rect.left;
+    // The preview splitter and, in expanded mode, the sidebar splitter extend
+    // their drag targets into the document. Keep that strip in the host window.
+    const edge = document.elementFromPoint(left + 1, (top + bottom) / 2);
+    const splitter = edge?.closest('[role="separator"][aria-orientation="vertical"]');
+    if (edge && splitter && !element.contains(splitter)) {
+      left = Math.max(left, splitter.getBoundingClientRect().right, edge.getBoundingClientRect().right);
+    }
+    const width = right - left;
     const overlays = document.querySelectorAll<HTMLElement>('[role="menu"], [role="dialog"], [aria-modal="true"], [data-local-file-context-menu] > div');
     const covered = Array.from(overlays).some(overlay => {
       if (overlay.contains(element) || element.contains(overlay)) return false;

@@ -8,16 +8,19 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('electron', () => ({ app: { getAppPath: () => '/mock' } }));
 
 import { AgentId } from '../../shared/agent/constants';
+import { CoworkSessionStatusValue } from '../../shared/cowork/constants';
 import { DSH_SESSION_ID_PREFIX } from '../../shared/dshEngine/hostConstants';
+import { RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { CoworkStore } from '../coworkStore';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
 import { reserveCoworkInput } from '../libs/cowork/coworkSubmissionService';
 import { createSessionFromHistory, historyRecoveryToken } from '../libs/cowork/historyRecovery';
+import { continueLegacySession, legacyContinuationToken, retiredDesktopSessionKey } from '../libs/cowork/legacySessionContinuation';
 import { DshDesktopStop } from '../libs/dsh/dshDesktopStop';
 import { withLocalGoalCommand } from '../libs/dsh/dshGoalPrompt';
 import { applyDshTranscriptPage } from '../libs/dsh/dshRemoteTranscript';
-import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence } from '../libs/dsh/dshRemoteTurnEvidence';
+import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence, DshRemoteTurnStatus } from '../libs/dsh/dshRemoteTurnEvidence';
 import { DshSessionPermissionUpdate } from '../libs/dsh/dshSessionPermissionUpdate';
 import { ensureTranscriptPageIndexes } from '../libs/dsh/dshTranscriptPageRows';
 import type { DshTypertClient } from '../libs/dsh/dshTypertClient';
@@ -423,6 +426,66 @@ it('keeps a local steer attached to its original request across SQLite reopen an
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+it.each([DshRemoteTurnStatus.Succeeded, DshRemoteTurnStatus.Interrupted])('admits a desktop follow-up after the completed stream has a matching %s outcome', async status => {
+  const { store, remote, runtime, service } = fixture();
+  const session = store.createSession('Queued follow-up', tmpdir(), '', 'local');
+  const id = session.id;
+  const run = remote.beginRun(id);
+  const requestId = 'original-request';
+  remote.markRunDispatched(id);
+  remote.updateRun(id, RemoteRunStatus.Running);
+  remote.put(`gatewayRun:${id}`, { gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+    sessionKey: 'native', runId: requestId, remoteRunId: run.runId });
+  store.updateSession(id, { status: CoworkSessionStatusValue.Completed });
+
+  const native = { sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+    runId: requestId, status, hasActiveRun: false };
+  const query = vi.fn<NonNullable<CoworkRuntime['querySessionRecovery']>>()
+    .mockResolvedValueOnce({ ...native, runId: 'another-request' })
+    .mockResolvedValueOnce({ ...native, hasActiveRun: true })
+    .mockResolvedValueOnce(native);
+  runtime.querySessionRecovery = query;
+  const send = vi.fn(async () => {
+    expect(remote.run(id)?.status).toBe(status);
+    return { success: true };
+  });
+  const followUp = () => service.submit({ sessionId: id }, false, send);
+
+  expect((await followUp()).success).toBe(false);
+  expect((await followUp()).success).toBe(false);
+  expect(send).not.toHaveBeenCalled();
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.Running);
+  expect((await followUp()).success).toBe(true);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(query).toHaveBeenCalledWith(id, requestId, undefined);
+});
+
+it('acknowledges an engine-confirmed stop after committing the idle session and clearing the stop intent', async () => {
+  const { bridge, store, remote, db } = fixture();
+  await bridge.claim();
+  const id = remote.get<InboxEntry>('inbox:command-1')!.localSessionId!;
+  const requestId = 'original';
+  store.updateSession(id, { claudeSessionId: DSH_SESSION_ID_PREFIX + 'native', status: CoworkSessionStatusValue.Running });
+  remote.put(`gatewayRun:${id}`, { gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+    sessionKey: 'native', runId: requestId, remoteRunId: remote.run(id)!.runId });
+  const client = { callOps: vi.fn(async () => ({ status: DshRemoteTurnStatus.Cancelled, hasActiveRun: false })) } as unknown as DshTypertClient;
+  const onCommit = vi.fn();
+  const stop = new DshDesktopStop({
+    store: () => remote, runSessionTransaction: operation => store.runSessionTransaction(operation),
+    owner: () => owner, route: () => RemoteEnvironment.Test, client: () => client,
+    evidence: new DshRemoteTurnEvidence(() => store, () => client),
+    settle: (sessionId, _, status) => {
+      remote.updateRun(sessionId, status);
+      store.updateSession(sessionId, { status: CoworkSessionStatusValue.Idle });
+      remote.afterCommit(() => onCommit(db.inTransaction, remote.get(`desktopStop:${id}`), store.getSession(id, 0)?.status));
+    },
+  });
+
+  expect(await stop.request(id, requestId)).toBe(true);
+  expect(onCommit).toHaveBeenCalledExactlyOnceWith(false, null, CoworkSessionStatusValue.Idle);
+  expect(remote.run(id)?.status).toBe(DshRemoteTurnStatus.Cancelled);
+});
+
 it('persists a desktop stop while the Host is offline and rechecks the original owner and route before recovery', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'lobster-desktop-stop-'));
   const file = join(dir, 'cowork.sqlite');
@@ -435,9 +498,16 @@ it('persists a desktop stop while the Host is offline and rechecks the original 
     open.remote.put(`gatewayRun:${id}`, { gatewayBootId: DSH_REMOTE_BINDING_VERSION,
       sessionKey: 'native', runId: 'original', remoteRunId: open.remote.run(id)!.runId });
     const before = new DshDesktopStop({ store: () => open!.remote, owner: () => owner, route: () => 'old',
+      runSessionTransaction: operation => open!.store.runSessionTransaction(operation),
       client: () => null, evidence: new DshRemoteTurnEvidence(() => open!.store, () => null), settle: vi.fn() });
     expect(await before.request(id, 'original')).toBe(false);
-    expect(open.remote.run(id)?.status).toBe('cancelling');
+    expect(open.remote.run(id)?.status).toBe(RemoteRunStatus.Reconciling);
+    const source = open.store.getSession(id)!;
+    expect(historyRecoveryToken(open.store, source, owner, 'epoch', true)).toBeUndefined();
+    expect(historyRecoveryToken(open.store, source, owner, 'epoch', false)).toEqual(expect.any(String));
+    open.remote.put(`inputFence:${id}`, { operationId: 'previous-operation', gatewayBootId: 'older-engine' });
+    expect(historyRecoveryToken(open.store, source, owner, 'epoch', true)).toEqual(expect.any(String));
+    open.remote.remove(`inputFence:${id}`);
     open.bridge.stop(); open.db.close();
 
     open = fixture(file);
@@ -446,6 +516,7 @@ it('persists a desktop stop while the Host is offline and rechecks the original 
     const client = { callOps } as unknown as DshTypertClient;
     const settle = vi.fn();
     const after = new DshDesktopStop({ store: () => open!.remote, owner: () => owner, route: () => route,
+      runSessionTransaction: operation => open!.store.runSessionTransaction(operation),
       client: () => client, evidence: new DshRemoteTurnEvidence(() => open!.store, () => client), settle });
     after.recover();
     await new Promise<void>(resolve => setImmediate(resolve));
@@ -600,5 +671,56 @@ it.each([true, false])('recovers Turn 3 after failed follow-ups only when its ow
 
     f.bridge.stop();
     f.db.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('continues an old desktop run in place only after the native boundary is revalidated', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'legacy-continue-'));
+  const file = join(dir, 'test.sqlite');
+  try {
+    let f = fixture(file);
+    const { id } = f.store.createSession('old', tmpdir(), '', 'local', [], AgentId.Main, '', { owner });
+    const original = f.store.addMessage(id, { type: 'user', content: 'previous input' });
+    f.store.updateSession(id, { claudeSessionId: DSH_SESSION_ID_PREFIX + 'native' });
+    const run = f.remote.beginRun(id);
+    f.remote.prepareLocalDispatch(id);
+    f.remote.markExecutionDispatch(id, run.runId);
+    f.remote.put(`gatewayRun:${id}`, { sessionKey: 'native', runId: 'request', remoteRunId: run.runId, gatewayBootId: DSH_REMOTE_BINDING_VERSION });
+    expect(legacyContinuationToken(f.store, id, owner, 'epoch')).toBeUndefined();
+    f.bridge.stop(); f.db.close();
+    f = fixture(file);
+    await f.remote.waitRunRecovery();
+    const token = legacyContinuationToken(f.store, id, owner, 'epoch')!;
+    expect(f.remote.run(id)?.status).toBe(RemoteRunStatus.Reconciling);
+    expect(f.remote.isPriorDesktopDispatch(id, run.runId)).toBe(true);
+    expect(() => f.store.assertAgentAccess(AgentId.Main, owner)).not.toThrow();
+    expect(token).toEqual(expect.any(String));
+    const proof = { continuationBoundary: 7, journalRevision: 'digest' };
+    const callOps = vi.fn().mockResolvedValueOnce(proof).mockResolvedValueOnce({ ...proof, journalRevision: 'changed' }).mockResolvedValue(proof);
+    const discard = vi.fn(async () => {});
+    const deps = { owner: () => owner, epoch: () => 'epoch', busy: () => false, client: { callOps } as unknown as DshTypertClient,
+      fork: vi.fn(async () => ({ storedSessionId: 'dsh:successor', discard })), beginBinding: () => vi.fn(),
+      persistBinding: vi.fn(), rebound: vi.fn() };
+    await expect(continueLegacySession(f.store, id, token, deps)).rejects.toThrow();
+    expect(discard).toHaveBeenCalledOnce();
+    expect(f.remote.run(id)?.runId).toBe(run.runId);
+    await expect(continueLegacySession(f.store, id, token, { ...deps, busy: () => true })).rejects.toThrow();
+    expect(deps.fork).toHaveBeenCalledOnce();
+    deps.persistBinding.mockImplementationOnce(() => { throw new Error('binding write failed'); });
+    await expect(continueLegacySession(f.store, id, token, deps)).rejects.toThrow('binding write failed');
+    expect(discard).toHaveBeenCalledTimes(2);
+    expect(f.remote.get(retiredDesktopSessionKey('native'))).toBeNull();
+    expect(f.remote.run(id)?.runId).toBe(run.runId);
+    expect(f.store.getSession(id)?.claudeSessionId).toBe('dsh:native');
+    expect(f.store.getSession(id)?.messages).toEqual([original]);
+    await continueLegacySession(f.store, id, token, deps);
+    expect(f.store.getSession(id)?.messages[0]).toEqual(original);
+    expect(f.store.getSession(id)?.claudeSessionId).toBe('dsh:successor');
+    expect(f.remote.get(retiredDesktopSessionKey('native'))).toMatchObject({ sessionId: id });
+    expect(f.remote.get(`runHistory:${id}:${run.runId}`)).toMatchObject({ status: RemoteRunStatus.Reconciling });
+    expect(f.remote.run(id)).toBeNull();
+    await expect(continueLegacySession(f.store, id, token, deps)).rejects.toThrow();
+    expect(deps.fork).toHaveBeenCalledTimes(3);
+    f.bridge.stop(); f.db.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

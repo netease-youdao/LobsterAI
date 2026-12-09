@@ -16,12 +16,14 @@ import type { LibraryIndexService } from '../library/libraryIndexService';
 import { sameOwner } from '../remote/canonical';
 import { prepareDefaultWorkspace } from '../remote/defaultWorkspace';
 import { InputPreparationService } from '../remote/inputPreparationService';
-import { createRemoteDatabaseFence,loadRemoteIdentity, remoteIdentityRoot } from '../remote/installationIdentity';
+import { createRemoteDatabaseFence,identityDirectory, loadRemoteIdentity, remoteIdentityRoot } from '../remote/installationIdentity';
 import { RemoteBridge } from '../remote/remoteBridge';
+import { hasIdentityEvidence } from '../remote/remoteIdentityRecovery';
 import { RemoteImageDecoder } from '../remote/remoteImageDecoder';
 import { listRemoteInputModels } from '../remote/remoteInputModels';
 import { RemoteModelCatalog } from '../remote/remoteModelCatalog';
 import { remoteNetworkTransport } from '../remote/remoteNetworkTransport';
+import { profileCipher } from '../remote/remoteProfileCipher';
 import { RemoteRegistrationIdentityStore } from '../remote/remoteRegistrationIdentity';
 import { RemoteSecurityCoordinator } from '../remote/remoteSecurityCoordinator';
 import { RemoteSecurityJournal, RemoteSecurityJournalWorkerIo } from '../remote/remoteSecurityJournal';
@@ -59,6 +61,7 @@ interface MobileRemoteDependencies {
   hasLock: boolean;
   disposeSecurity(register: () => void): void;
   supportsCommand(type: string): boolean;
+  supportsQuestions(): boolean | undefined;
   getAuthAccessPolicy(): AuthAccessPolicy;
   getCloudSyncDefaultPolicy(): CloudSyncDefaultPolicy;
   changed(): void;
@@ -73,13 +76,11 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
     getCoworkStore().remote.initializeSynchronization();
     // Missing ciphertext is not a fresh installation when the database already has security evidence.
     const remoteStore = getCoworkStore().remote;
-    const hasIdentityEvidence = Boolean(remoteStore.db.prepare(`SELECT 1 FROM remote_state WHERE key IN
-      ('databaseInstance','databaseCheckpoint','securityJournalMigrated','securityJournalHead','securityJournalConflict')
-      OR key LIKE 'ownershipProof:%' LIMIT 1`).get());
     const namespace = remoteStore.get<string>(RemoteHistoryRestore.NamespaceKey);
     const identityRoot = remoteIdentityRoot(app.getPath('appData'), namespace);
-    const identity = loadRemoteIdentity(identityRoot, app.getPath('userData'), safeStorage, !hasIdentityEvidence);
-    const fence = createRemoteDatabaseFence(identityRoot, app.getPath('userData'), safeStorage, identity);
+    const cipher = profileCipher(identityDirectory(identityRoot, app.getPath('userData')), safeStorage);
+    const identity = loadRemoteIdentity(identityRoot, app.getPath('userData'), cipher, !hasIdentityEvidence(remoteStore));
+    const fence = createRemoteDatabaseFence(identityRoot, app.getPath('userData'), cipher, identity);
     const profile = crypto.createHash('sha256').update(fs.realpathSync(app.getPath('userData'))).digest('hex');
     const journal = new RemoteSecurityJournal(identity, new RemoteSecurityJournalWorkerIo(path.join(identityRoot, 'LobsterAI-remote-identity', profile, 'security-v1')), deps.hasLock);
     cleanup.push(() => journal.close());
@@ -109,6 +110,7 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
       getTargetId: () => remoteBridge?.getSyncTargetId() ?? null });
     remoteBridge = new RemoteBridge({
       security, requiresExplicitEnable: !!namespace,
+      recoveredStartupHistory: !!namespace && remoteStore.get(RemoteHistoryRestore.StartupHistoryRecovered) === true,
       getAuthAccessPolicy: deps.getAuthAccessPolicy,
       getCloudSyncDefaultPolicy: deps.getCloudSyncDefaultPolicy,
       defaultRemoteControlEnabled: false,
@@ -142,7 +144,7 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
         getEndpoint: deps.expertEndpoint,
         resolveIcon: url => deps.expertAvatar(url),
       },
-      registrationIdentities: new RemoteRegistrationIdentityStore(identityRoot, app.getPath('userData'), safeStorage, identity),
+      registrationIdentities: new RemoteRegistrationIdentityStore(identityRoot, app.getPath('userData'), cipher, identity),
       store: getCoworkStore().remote, identity, getOwner: getCurrentRemoteOwner, getDisplayOwner: deps.displayOwner, getApiBaseUrl: getServerApiBaseUrl,
       getRouteEpoch: deps.routeEpoch,
       metadata: { name: os.hostname(), hostName: os.hostname(), instanceLabel: path.basename(app.getPath('userData')),
@@ -178,7 +180,7 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
       prepare: (command, owner, workspace) => commands.prepare(command, owner, workspace),
       execute: (entry, stillPermitted) => commands.execute(entry, stillPermitted),
       supportsCommand: deps.supportsCommand,
-      supportsQuestions: () => deps.supportsCommand(RemoteCommandKind.QuestionResponse),
+      supportsQuestions: deps.supportsQuestions,
       reconcileQuestion: entry => commands.reconcileQuestion(entry),
       supportsDualApproval: () => deps.supportsCommand(RemoteCommandKind.ApprovalResponse),
       configureDualApproval: options => deps.runtime().configureDualApproval?.(options),

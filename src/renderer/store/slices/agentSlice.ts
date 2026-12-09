@@ -93,7 +93,13 @@ const agentSlice = createSlice({
     },
 
     removeAgent(state, action: PayloadAction<string>) {
-      state.agents = state.agents.filter((a) => a.id !== action.payload);
+      state.agents = state.agents
+        .filter((a) => a.id !== action.payload)
+        .map((a) => (
+          a.subagentAllowAgentIds.includes(action.payload)
+            ? { ...a, subagentAllowAgentIds: a.subagentAllowAgentIds.filter((id) => id !== action.payload) }
+            : a
+        ));
       if (state.sidebarRevealAgentId === action.payload) {
         state.sidebarRevealAgentId = null;
       }

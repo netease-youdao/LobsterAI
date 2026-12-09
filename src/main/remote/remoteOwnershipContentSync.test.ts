@@ -6,6 +6,7 @@ import path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { OwnershipContentSyncReason as Reason, OwnershipContentSyncState as State, OwnershipSyncState } from '../../shared/ownership/constants';
+import { RemoteSyncTaskIssueSource } from '../../shared/remote/constants';
 import { RemoteDeletion } from '../../shared/remote/deletions';
 import { RemoteSyncRecoveryReason, RemoteSyncRecoveryState } from '../../shared/remote/recovery';
 import { payloadHash } from './canonical';
@@ -349,6 +350,38 @@ it('does not offer a v3 manual retry when its lane recovery budget is damaged', 
   const health = collectRemoteDisplayHealth(f.input);
   expect(health.status).toBe(RemoteDisplayHealthStatus.Known);
   if (health.status === RemoteDisplayHealthStatus.Known) expect(health.taskHealth?.taskIssues[0]).toMatchObject({ retryable: false, recovery: { state: RemoteSyncRecoveryState.Blocked } });
+  expect(f.ledger.db.prepare('SELECT total_changes() AS n').get()).toEqual(before);
+});
+
+it('offers manual retry consistently across views for a blocked live auto-recovery with an unresolved live request', async () => {
+  const f = fixture(); f.activate();
+  const sessionId = f.store.sync('task-99')!.session_id;
+  f.ledger.saveRequest({
+    key: 'live-conflict', scope: f.input.availabilityScope!, localId: 'task-99', lane: 'live', method: 'POST',
+    pathname: '/sync/live-projections', version: 3, lookupVersion: 3, lookup: '/sync/live-projections/live-conflict',
+    createdAt: 1, attempted: true, body: { publicationId: 'live-conflict', sessionId, objectKind: 'message', objectId: 'm1' },
+  });
+  const recovery = new RemoteAvailabilityAutoRecovery(action => action(f.ledger.db));
+  const identity = {
+    scope: f.input.availabilityScope!, localId: 'task-99', lane: AvailabilityRecoveryLane.Live, objectKey: 'live-conflict',
+    contextKey: payloadHash('context'), operationKey: payloadHash('operation'),
+  };
+  recovery.record(identity, { code: 47100, httpStatus: 409, data: { reason: 'ARTIFACT_VERSION_CONFLICT' } }, Date.now() - 31_000);
+  await expect(recovery.probe(identity, {}, new RemoteRecoveryLimiter(), () => true,
+    async () => { throw { httpStatus: 404 }; }, () => {})).rejects.toMatchObject({ httpStatus: 404 });
+  const before = f.ledger.db.prepare('SELECT total_changes() AS n').get();
+  expect(f.read().contentSync).toMatchObject({
+    state: State.Failed, reason: Reason.Content, retryable: true,
+    recovery: { state: RemoteSyncRecoveryState.Blocked, reason: RemoteSyncRecoveryReason.Conflict },
+  });
+  const health = collectRemoteDisplayHealth(f.input);
+  expect(health.status).toBe(RemoteDisplayHealthStatus.Known);
+  if (health.status === RemoteDisplayHealthStatus.Known) {
+    expect(health.taskHealth?.taskIssues[0]).toMatchObject({
+      localSessionId: 'task-99', source: RemoteSyncTaskIssueSource.Live, retryable: true,
+      recovery: { state: RemoteSyncRecoveryState.Blocked, reason: RemoteSyncRecoveryReason.Conflict },
+    });
+  }
   expect(f.ledger.db.prepare('SELECT total_changes() AS n').get()).toEqual(before);
 });
 

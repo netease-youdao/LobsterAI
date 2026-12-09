@@ -24,6 +24,18 @@ afterEach(() => {
 });
 
 describe('remote delivered file evidence', () => {
+  it('validates bounded batches and detects an output created immediately after dispatch', async () => {
+    const root = directory();
+    for (let i = 0; i < 128; i++) fs.writeFileSync(path.join(root, i + '.md'), 'existing');
+    const valid = vi.fn(() => true);
+    const baseline = await captureDeliveryBaseline([root], valid);
+    expect(baseline.directories[0].existingNames?.size).toBe(128);
+    expect(valid.mock.calls.length).toBeLessThan(48);
+    const output = path.join(root, 'instant.md');
+    fs.writeFileSync(output, 'new');
+    expect(await changedDeliveredFile(baseline, output, Date.now() + 1, current)).toMatchObject({ filePath: output });
+  });
+
   it('a background scan cannot claim a directory or file changed after dispatch as its baseline', async () => {
     const root = directory(), beforeDispatch = Date.now() - 1000;
     fs.writeFileSync(path.join(root,'output.md'),'already generated after dispatch');
@@ -240,6 +252,14 @@ describe('explicit delivered file links', () => {
     const root = directory(), file = path.join(root, '口算题100道.md'), spaced = path.join(root, 'with spaces.md');
     expect(deliveredFileLinks(`[file](${pathToFileURL(file)})\n[again](${file})\n[spaces](<${spaced}>)`)).toEqual([file, spaced]);
     expect(deliveredFileLinks(`[local](file://localhost${file})`)).toEqual([file]);
+  });
+  it('accepts unescaped spaces in local file URL Markdown links without admitting remote hosts or malformed titles', () => {
+    const deck = '/Users/demo/Obsidian Vault/iPhone 18 系列解析.pptx';
+    const quoted = '/Users/demo/Alice\'s Vault/Q4 Deck.pptx';
+    expect(deliveredFileLinks(`[slides](file://${deck})`)).toEqual([deck]);
+    expect(deliveredFileLinks(`[slides](file://${deck} "Deck Title") and [second](file://${quoted})`)).toEqual([deck, quoted]);
+    expect(deliveredFileLinks('[remote](file://example.com/Obsidian Vault/deck.pptx) [junk](file:///tmp/a.pptx "title" extra) '
+      + '[slash](file:///tmp/Obsidian Vault/a%2fb.pptx) [null](file:///tmp/Obsidian Vault/a%00.pptx)')).toEqual([]);
   });
   it('ignores bare paths, relative links, remote hosts, invalid escapes, and control characters', () => {
     expect(deliveredFileLinks('/tmp/bare.md [relative](out.md) [web](https://example.com/out.md) '

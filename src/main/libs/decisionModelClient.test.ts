@@ -8,6 +8,7 @@ import {
   type DecisionHttpResponse,
   DecisionLimits,
   DecisionModelError,
+  DecisionQuestionType,
   evaluateDecision,
   JEV_LATEST_MODEL,
   OPENROUTER_DECISIONS_URL,
@@ -16,17 +17,16 @@ import {
   testDecisionModelConnection,
   TYPESAFE_SYSTEM_ONE_URL,
 } from './decisionModelClient';
-import { type DecisionModelConfig, DEFAULT_DECISION_MODEL_CONFIG } from './decisionModelConfig';
+import { normalizeDecisionModelConfig } from './decisionModelConfig';
 
 const API_KEY = 'sk-or-v1-secret-key-123456';
 const RELAY_ENDPOINT = 'https://relay.example.com/typesafe/v1/systemone';
 
-const openRouterConfig: DecisionModelConfig = {
-  ...DEFAULT_DECISION_MODEL_CONFIG,
+const openRouterConfig = normalizeDecisionModelConfig({
   enabled: true,
   provider: DecisionModelProvider.OpenRouter,
   apiKey: API_KEY,
-};
+});
 
 const ticketInput: DecisionEvaluateInput = {
   state: { ticket: 'My checkout page shows a blank screen after I click Pay.' },
@@ -205,7 +205,9 @@ describe('buildDecisionRequest', () => {
   });
 
   test('uses the moving alias for TypeSafe and compatible endpoints', () => {
-    const typeSafe = buildDecisionRequest({ ...openRouterConfig, provider: DecisionModelProvider.TypeSafe }, ticketInput);
+    const typeSafe = buildDecisionRequest({
+      ...openRouterConfig, provider: DecisionModelProvider.TypeSafe, model: JEV_LATEST_MODEL,
+    }, ticketInput);
     expect(typeSafe.url).toBe(TYPESAFE_SYSTEM_ONE_URL);
     expect(typeSafe.headers['HTTP-Referer']).toBeUndefined();
     expect(JSON.parse(typeSafe.body).model).toBe(JEV_LATEST_MODEL);
@@ -214,13 +216,88 @@ describe('buildDecisionRequest', () => {
       ...openRouterConfig,
       provider: DecisionModelProvider.Compatible,
       endpoint: RELAY_ENDPOINT,
+      model: JEV_LATEST_MODEL,
     }, ticketInput);
     expect(relay.url).toBe(RELAY_ENDPOINT);
     expect(JSON.parse(relay.body).model).toBe(JEV_LATEST_MODEL);
   });
+
+  test.each([
+    [DecisionModelProvider.TypeSafe, 'custom-decision-v2', TYPESAFE_SYSTEM_ONE_URL],
+    [DecisionModelProvider.OpenRouter, 'cloudflare/clef-flash', OPENROUTER_DECISIONS_URL],
+    [DecisionModelProvider.Compatible, 'Clef', RELAY_ENDPOINT],
+  ])('passes the configured model ID through for %s', (provider, model, endpoint) => {
+    const config = normalizeDecisionModelConfig({ provider, endpoint, model, apiKey: API_KEY });
+    const request = buildDecisionRequest(config, ticketInput);
+    expect(request.url).toBe(endpoint);
+    expect(JSON.parse(request.body).model).toBe(model);
+    expect(Object.keys(JSON.parse(request.body))).toEqual(['model', 'state', 'questions']);
+  });
 });
 
 describe('evaluateDecision', () => {
+  test('accepts the documented Clef invoice response for all three question types', async () => {
+    const config = normalizeDecisionModelConfig({
+      provider: DecisionModelProvider.Compatible, endpoint: RELAY_ENDPOINT, model: 'Clef', apiKey: API_KEY,
+    });
+    const input: DecisionEvaluateInput = {
+      state: { invoice: { vendor: 'Acme', total: 1250, currency: 'USD', status: 'overdue' } },
+      questions: [
+        {
+          id: 'status', type: DecisionQuestionType.Choice, instructions: 'What is the invoice status?',
+          options: [{ name: 'paid' }, { name: 'overdue' }, { name: 'draft' }],
+        },
+        { id: 'large', type: DecisionQuestionType.Boolean, instructions: 'Is the total above 1000 USD?' },
+        {
+          id: 'urgency', type: DecisionQuestionType.Score, instructions: 'How urgent is follow-up?',
+          levels: ['Can wait', 'This week', 'Today'],
+        },
+      ],
+    };
+    const { fetch, calls } = recordingFetch(jsonResponse(200, {
+      model: 'Clef',
+      answers: {
+        status: {
+          type: 'choice', choice: 'overdue', confidence: 0.9895,
+          probabilities: { paid: 0.0041, overdue: 0.9930, draft: 0.0029 },
+        },
+        large: { type: 'noul', noul: 0.9934 },
+        urgency: {
+          type: 'score', score: 1.5326, confidence: 0.2989,
+          legend: { 0: 'Can wait', 1: 'This week', 2: 'Today' },
+          probabilities: { 0: 0.0575, 1: 0.3524, 2: 0.5901 },
+        },
+      },
+      usage: { input_tokens: 340, output_tokens: 0 },
+    }));
+    const result = await evaluateDecision(config, input, { fetch });
+    expect(JSON.parse(calls[0].body).model).toBe('Clef');
+    expect(result).toMatchObject({
+      model: 'Clef',
+      usage: { inputTokens: 340, outputTokens: 0, costUsd: null },
+      answers: {
+        status: {
+          type: DecisionQuestionType.Choice, choice: 'overdue', confidence: 0.9895,
+          probabilities: { paid: 0.0041, overdue: 0.993, draft: 0.0029 },
+        },
+        large: { type: DecisionQuestionType.Boolean, probability: 0.9934 },
+        urgency: { type: DecisionQuestionType.Score, score: 1.53, level: 'Today', confidence: 0.2989 },
+      },
+    });
+  });
+
+  test('uses the configured model when an otherwise valid response omits its model field', async () => {
+    const config = { ...openRouterConfig, model: 'cloudflare/clef-flash' };
+    const { fetch } = recordingFetch(jsonResponse(200, { answers: typeSafeAnswers.answers }));
+    expect((await evaluateDecision(config, ticketInput, { fetch })).model).toBe('cloudflare/clef-flash');
+  });
+
+  test('rejects an empty model before making a provider request', async () => {
+    const { fetch, calls } = recordingFetch(jsonResponse(200, typeSafeAnswers));
+    await expect(errorCodeOf(evaluateDecision({ ...openRouterConfig, model: '' }, ticketInput, { fetch })))
+      .resolves.toBe(DecisionModelErrorCode.MissingModel);
+    expect(calls).toHaveLength(0);
+  });
   test('normalizes TypeSafe answers into typed, rounded results', async () => {
     const { fetch, calls } = recordingFetch(jsonResponse(200, typeSafeAnswers));
     let clock = 1_000;
@@ -343,6 +420,45 @@ describe('evaluateDecision', () => {
 });
 
 describe('testDecisionModelConnection', () => {
+  test('tests the unsaved Clef model without enabling it and rejects chat responses', async () => {
+    const config = normalizeDecisionModelConfig({
+      provider: DecisionModelProvider.Compatible, endpoint: RELAY_ENDPOINT, model: 'Clef', apiKey: API_KEY,
+    });
+    const { fetch, calls } = recordingFetch(jsonResponse(200, {
+      answers: { connection_check: { type: 'noul', noul: 0.97 } },
+    }));
+    expect(await testDecisionModelConnection(config, { fetch })).toMatchObject({ ok: true, model: 'Clef' });
+    expect(JSON.parse(calls[0].body).model).toBe('Clef');
+    expect(await testDecisionModelConnection(config, recordingFetch(jsonResponse(200, {
+      choices: [{ message: { content: 'Yes' } }],
+    })))).toMatchObject({ ok: false, errorCode: DecisionModelErrorCode.InvalidResponse });
+    expect(await testDecisionModelConnection(config, recordingFetch(jsonResponse(200, { answers: {} }))))
+      .toMatchObject({ ok: false, errorCode: DecisionModelErrorCode.InvalidResponse });
+  });
+
+  test('extracts redacted inline error details from JSON and FastAPI validation errors', async () => {
+    const config = normalizeDecisionModelConfig({
+      provider: DecisionModelProvider.Compatible, endpoint: RELAY_ENDPOINT, model: 'clef', apiKey: API_KEY,
+    });
+    const notFound = await testDecisionModelConnection(config, recordingFetch(jsonResponse(404, {
+      error: { message: `Model "clef" not found for ${API_KEY}` },
+    })));
+    expect(notFound).toMatchObject({
+      ok: false,
+      errorCode: DecisionModelErrorCode.InvalidEndpoint,
+      detail: 'Model "clef" not found for ***',
+    });
+
+    const validation = await testDecisionModelConnection(config, recordingFetch(jsonResponse(422, {
+      detail: [{ loc: ['body', 'model'], msg: 'Unknown model ID' }],
+    })));
+    expect(validation).toMatchObject({
+      ok: false,
+      errorCode: DecisionModelErrorCode.InvalidInput,
+      detail: 'body.model: Unknown model ID',
+    });
+  });
+
   test('reports the resolved model and latency on success', async () => {
     const { fetch } = recordingFetch(jsonResponse(200, {
       model: 'typesafe/jev-1.13-20260917',

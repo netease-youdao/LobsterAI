@@ -9,6 +9,7 @@ export const RemoteIpc = {
 } as const;
 export const RemoteSettingsError = {
   AccountChanged: 'remoteAccountChanged',
+  AccountNotReady: 'remoteAccountNotReady',
   CloudSyncRequired: 'remoteCloudSyncRequired',
 } as const;
 export const REMOTE_DEVICE_RETIRED_CODE = 47023;
@@ -22,7 +23,7 @@ export const RemoteRunStatus = {
 } as const;
 export type RemoteRunStatusValue = typeof RemoteRunStatus[keyof typeof RemoteRunStatus];
 export const RemoteSecurityJournalFile = { Current: 'security-journal.json', Previous: 'security-journal.previous.json' } as const;
-export const RemoteHistoryRestore = { ReadOnly: 'restored_readonly', NamespaceKey: 'restoredHistoryNamespace' } as const;
+export const RemoteHistoryRestore = { ReadOnly: 'restored_readonly', NamespaceKey: 'restoredHistoryNamespace', NewTasksOnly: 'remoteRecoveryNewTasksOnly', StartupHistoryRecovered: 'remoteStartupHistoryRecovered', PendingDetach: 'remoteIdentityDetachPending' } as const;
 export const CloudSyncDefaultPolicy = {
   FreshDefaultOn: 'fresh_default_on',
   LegacyDefaultOff: 'legacy_default_off',
@@ -72,6 +73,45 @@ export interface RemoteSyncTaskIssue {
   nextRetryAt?: number | null;
   retryable: boolean;
 }
+export const RemoteSyncFileIssueKind = {
+  Artifact: 'artifact',
+  Input: 'input',
+} as const;
+export type RemoteSyncFileIssueKind = typeof RemoteSyncFileIssueKind[keyof typeof RemoteSyncFileIssueKind];
+export const RemoteSyncFileIssueStatus = {
+  Retrying: 'retrying',
+  Waiting: 'waiting_dependency',
+  Isolated: 'isolated',
+} as const;
+export type RemoteSyncFileIssueStatus = typeof RemoteSyncFileIssueStatus[keyof typeof RemoteSyncFileIssueStatus];
+export const RemoteSyncFileIssueReason = {
+  TypeNotAllowed: 'FILE_TYPE_NOT_ALLOWED',
+  TooLarge: 'FILE_TOO_LARGE',
+  InputTotalTooLarge: 'INPUT_TOTAL_TOO_LARGE',
+  ContentInvalid: 'FILE_CONTENT_INVALID',
+  SourceChanged: 'FILE_SOURCE_CHANGED',
+  FinalSnapshotUnavailable: 'FINAL_SNAPSHOT_UNAVAILABLE',
+  Missing: 'FILE_MISSING',
+  AccessDenied: 'FILE_ACCESS_DENIED',
+  ContextRequired: 'FILE_CONTEXT_REQUIRED',
+  PolicyChanged: 'FILE_POLICY_CHANGED',
+  TransferBusy: 'FILE_TRANSFER_BUSY',
+  QuotaExceeded: 'QUOTA_EXCEEDED',
+  StorageUnavailable: 'STORAGE_UNAVAILABLE',
+  Unknown: 'UNKNOWN',
+} as const;
+export type RemoteSyncFileIssueReason = typeof RemoteSyncFileIssueReason[keyof typeof RemoteSyncFileIssueReason];
+export interface RemoteSyncFileIssue {
+  id: string;
+  kind: RemoteSyncFileIssueKind;
+  localSessionId: string;
+  sessionTitle?: string;
+  fileName: string;
+  status: RemoteSyncFileIssueStatus;
+  reason: RemoteSyncFileIssueReason;
+  nextRetryAt?: number | null;
+  retryable: boolean;
+}
 export const RemoteSyncLaneStatus = { Idle: 'idle', Pending: 'pending', InFlight: 'in_flight', Backoff: 'backoff', Degraded: 'degraded', Unknown: 'unknown' } as const;
 export type RemoteSyncLanes = Partial<Record<'control' | 'live' | 'history' | 'deletion' | 'recovery', typeof RemoteSyncLaneStatus[keyof typeof RemoteSyncLaneStatus]>>;
 export interface RemoteSyncHealth {
@@ -85,12 +125,15 @@ export interface RemoteSyncHealth {
   retryingSessions?: number;
   isolatedSessions?: number;
   pendingFiles?: number;
+  failedFiles?: number;
   /** Deleted local tasks whose current remote binding still needs reconciliation. */
   pendingDeletions?: number;
   /** Current-revision ACKs with content intentionally available only on this desktop. */
   desktopOnlySessions?: number;
   taskIssues?: RemoteSyncTaskIssue[];
   taskIssuesTruncated?: boolean;
+  fileIssues?: RemoteSyncFileIssue[];
+  fileIssuesTruncated?: boolean;
   status: typeof RemoteSyncHealthStatus[keyof typeof RemoteSyncHealthStatus];
   reason?: typeof RemoteSyncHealthReason[keyof typeof RemoteSyncHealthReason];
   pendingSessions: number | null;
@@ -100,6 +143,8 @@ export interface RemoteSyncHealth {
 }
 export const RemoteSyncConflict = { RunMapping: 'Changing the current run must advance controlVersion' } as const;
 export interface RemoteSettingsState {
+  recoveryNewTasksOnly?: boolean;
+  accountTransitionPending?: boolean;
   syncHealth?: RemoteSyncHealth;
   localDisableUnsaved?: boolean;
   deviceConnectionManagementSupported?: boolean; deviceConnectionManagementEnabled?: boolean; deviceConnectionManagementClusterReady?: boolean;
@@ -120,7 +165,7 @@ export interface RemoteSettingsState {
   accessRequests: Array<{ requestId: string; mobileDevice: { deviceId: string; name: string; platform: string }; permissions: string[]; expiresAt?: string }>;
 }
 export interface RemoteConfigureRequest {
-  expectedAccountEpoch?: string; reregister?: boolean; keepAwakeEnabled?: boolean; retry?: boolean; retrySessionId?: string;
+  expectedAccountEpoch?: string; reregister?: boolean; keepAwakeEnabled?: boolean; retry?: boolean; retryFiles?: boolean; retrySessionId?: string;
   enabled?: boolean; cloudSyncEnabled?: boolean; remoteControlEnabled?: boolean;
   name?: string; addWorkspace?: boolean; removeWorkspaceId?: string;
 }

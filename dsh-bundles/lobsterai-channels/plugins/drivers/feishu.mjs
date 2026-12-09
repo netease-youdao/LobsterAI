@@ -1,5 +1,6 @@
 import { BaseChannelDriver, ReplyPhase, sleepAbortable } from './base-driver.mjs';
 import { formatCardMarkdown } from './card-markdown.mjs';
+import { extractPostContent, getFeishuHistory, messageContent, describeMessage } from './feishu-history.mjs';
 import { FeishuFileCaptions } from './feishu-file-captions.mjs';
 import {
   createTimeoutSignal,
@@ -179,55 +180,6 @@ function cleanFeishuText(rawText, mentions) {
   return out.replace(/@_user_\d+/g, '').trim();
 }
 
-function extractPostContent(parsedContent) {
-  const textParts = [];
-  const resources = new Map();
-  // Feishu post content may be { title, content: [[...]] } or locale-keyed { zh_cn: { title, content } }
-  let postObj = parsedContent;
-  if (postObj && !Array.isArray(postObj.content) && !Array.isArray(postObj.content_v2)) {
-    const firstLocale = Object.values(postObj).find(
-      (v) => v && typeof v === 'object' && (Array.isArray(v.content) || Array.isArray(v.content_v2) || Array.isArray(v.files)),
-    );
-    if (firstLocale) postObj = firstLocale;
-  }
-  if (typeof postObj?.title === 'string' && postObj.title.trim()) {
-    textParts.push(postObj.title.trim());
-  }
-  const paragraphs = postObj?.content_v2?.length ? postObj.content_v2 : postObj?.content ?? [];
-  for (const row of Array.isArray(paragraphs) ? paragraphs : []) {
-    if (!Array.isArray(row)) continue;
-    const lineParts = [];
-    for (const elem of row) {
-      if (!elem || typeof elem !== 'object') continue;
-      if (['text', 'a', 'md'].includes(elem.tag) && typeof elem.text === 'string') {
-        lineParts.push(elem.text);
-      } else if (elem.tag === 'img' && typeof elem.image_key === 'string' && elem.image_key.trim()) {
-        const key = elem.image_key.trim();
-        resources.set(key, { key, type: 'image' });
-      } else if ((elem.tag === 'file' || elem.tag === 'media') && typeof elem.file_key === 'string' && elem.file_key.trim()) {
-        const key = elem.file_key.trim();
-        resources.set(key, { key, type: 'file', name: typeof elem.file_name === 'string' ? elem.file_name.trim() : undefined });
-      }
-    }
-    const line = lineParts.join('').trim();
-    if (line) textParts.push(line);
-  }
-  // Desktop clients put captioned documents beside the rich-text paragraphs.
-  const fileLists = postObj === parsedContent ? [postObj?.files] : [postObj?.files, parsedContent?.files];
-  for (const files of fileLists) {
-    if (!Array.isArray(files)) continue;
-    for (const file of files) {
-      const key = typeof file?.file_key === 'string' ? file.file_key.trim() : '';
-      if (!key || file.is_folder === true) continue;
-      const existing = resources.get(key);
-      if (!existing || (existing.type === 'file' && !existing.name)) {
-        resources.set(key, { key, type: 'file', name: typeof file.file_name === 'string' ? file.file_name.trim() : undefined });
-      }
-    }
-  }
-  return { text: textParts.join('\n').trim(), resources: [...resources.values()] };
-}
-
 function buildReplyCard(text) {
   return {
     schema: '2.0',
@@ -320,28 +272,30 @@ export class FeishuChannelDriver extends BaseChannelDriver {
     return attachments;
   }
 
-  async fetchMessageById(messageId, signal) {
-    const token = await this.getTenantAccessToken(signal);
+  async getMessageData(path, signal) {
     const reqAbort = createTimeoutSignal(API_TIMEOUT_MS, signal);
     try {
-      const res = await fetch(
-        `${this.baseUrl}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`,
-        {
-          method: 'GET',
-          headers: { authorization: `Bearer ${token}` },
-          signal: reqAbort.signal,
-        },
-      );
-      if (!res.ok) return null;
-      const data = await res.json();
-      if (data?.code !== 0) return null;
-      const items = data?.data?.items;
-      return Array.isArray(items) && items.length > 0 ? items[0] : null;
-    } catch {
-      return null;
+      const token = await this.getTenantAccessToken(reqAbort.signal);
+      const res = await fetch(`${this.baseUrl}/open-apis/im/v1/messages${path}`, {
+        headers: { authorization: `Bearer ${token}` },
+        signal: reqAbort.signal,
+      });
+      const body = await res.json();
+      if (!res.ok || body.code !== 0) {
+        throw new Error(`Feishu IM read failed (${body.code ?? res.status}): ${body.msg || res.statusText}`);
+      }
+      return body.data;
     } finally {
       reqAbort.cleanup();
     }
+  }
+
+  async fetchMessageById(messageId, signal) {
+    return (await this.getMessageData('/' + encodeURIComponent(messageId), signal))?.items?.[0] ?? null;
+  }
+
+  async readHistory(request, signal) {
+    return getFeishuHistory(this, request, signal);
   }
 
   async isThreadGroup(chatId, signal) {
@@ -476,22 +430,19 @@ export class FeishuChannelDriver extends BaseChannelDriver {
 
     // Resolve media on the quoted message using its own resource namespace.
     const parentId = String(message.parent_id || '').trim();
-    if (attachments.length === 0 && parentId) {
+    let quotedText;
+    if (parentId) {
       const fetchParent = () => this.fetchMessageById(parentId, signal);
       const hasCaption = msgType === 'text' && !!text;
       const parentMsg = hasCaption
         ? await this.fileCaptions.resolveParent(chatId, senderId, parentId, fetchParent)
-        : await fetchParent();
-      const parentType = String(parentMsg?.msg_type || '').trim();
-      let parentContent = {};
-      if (typeof parentMsg?.body?.content === 'string' && parentMsg.body.content.trim()) {
-        try {
-          parentContent = JSON.parse(parentMsg.body.content);
-        } catch {
-          parentContent = {};
-        }
-      }
-      if (parentType === 'image' && typeof parentContent.image_key === 'string' && parentContent.image_key.trim()) {
+        : await fetchParent().catch(() => null);
+      const parent = !parentMsg?.chat_id || parentMsg.chat_id === chatId ? parentMsg : null;
+      const parentType = parent?.deleted ? undefined : parent?.msg_type;
+      const parentContent = messageContent(parent);
+      const reference = describeMessage(parentType, parentContent);
+      quotedText = reference.text;
+      if (!attachments.length && parentType === 'image' && typeof parentContent.image_key === 'string' && parentContent.image_key.trim()) {
         try {
           const { buffer, contentType } = await this.downloadMessageResource(
             parentId,
@@ -510,10 +461,9 @@ export class FeishuChannelDriver extends BaseChannelDriver {
         } catch (err) {
           console.warn('[FeishuChannelDriver] quoted image download failed:', err instanceof Error ? err.message : String(err));
         }
-      } else if (parentType === 'post') {
-        const parentPost = extractPostContent(parentContent);
-        attachments.push(...await this.downloadPostResources(parentPost, parentId, signal));
-      } else if (parentType === 'file') {
+      } else if (!attachments.length && parentType === 'post') {
+        attachments.push(...await this.downloadPostResources(reference, parentId, signal));
+      } else if (!attachments.length && parentType === 'file') {
         const fileKey = String(parentContent.file_key || '').trim();
         const fileName = String(parentContent.file_name || '').trim();
         if (fileKey) {
@@ -537,6 +487,7 @@ export class FeishuChannelDriver extends BaseChannelDriver {
       chatId,
       senderId,
       text,
+      ...(quotedText ? { quotedText: quotedText.slice(0, 4096) } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
       messageId,
       chatType: isGroup ? 'group' : 'direct',
@@ -544,6 +495,8 @@ export class FeishuChannelDriver extends BaseChannelDriver {
         receiveIdType: 'chat_id',
         isGroup,
         replyToMessageId: messageId,
+        ...(parentId ? { parentMessageId: parentId } : {}),
+        ...(message.create_time ? { createTime: message.create_time } : {}),
         ...(threadId ? { threadId, rootMessageId: rootMessageId || undefined, replyInThread: true } : {}),
       },
     });

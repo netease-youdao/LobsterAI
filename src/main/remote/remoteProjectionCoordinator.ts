@@ -38,10 +38,11 @@ export class RemoteProjectionCoordinator {
       CREATE TABLE IF NOT EXISTS remote_projection_rechecks(session_id TEXT PRIMARY KEY,next_retry INTEGER NOT NULL);`);
   }
   settled(): Promise<void> { return this.running || Promise.resolve(); }
-  close(): Promise<void> {
+  async close(): Promise<void> {
     this.closed = true;
     this.encoder.cancel();
-    return this.settled();
+    await this.settled();
+    await this.encoder.dispose();
   }
   flush(): Promise<void> {
     if (this.closed) return Promise.resolve();
@@ -52,6 +53,7 @@ export class RemoteProjectionCoordinator {
   private work(input: ProjectionWork, current: () => boolean): Promise<Materialization> {
     return this.encoder.run<Materialization>(this.workerPath, input, {
       timeoutMs: 125_000, memoryMb: 256, prefix: 'REMOTE_PROJECTION',
+      keepAliveMs: 30_000, maxJobs: 32,
       current: () => !this.closed && current(),
     });
   }

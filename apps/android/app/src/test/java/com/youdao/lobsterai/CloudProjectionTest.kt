@@ -1,0 +1,278 @@
+package com.youdao.lobsterai
+
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import java.net.URL
+import java.time.Instant
+
+class CloudProjectionTest {
+    @Test fun replyModelLabelsUseTheirOwnRun() {
+        val ref = cloudObject("modelRef" to "model", "displayName" to "快速", "presetId" to "balanced")
+        val direct = cloudObject("modelRef" to "direct", "displayName" to "Direct")
+        fun run(model: JSONObject) = cloudObject("selection" to cloudObject("model" to model))
+        val first = run(JSONObject(ref.toString()).put("resolvedModelLabel", "one"))
+        val second = run(JSONObject(ref.toString()).put("resolvedModelLabel", "two"))
+        assertEquals("快速（one）", first.cloudReplyModel("old"))
+        assertEquals("快速（two）", second.cloudReplyModel(null))
+        assertEquals("快速", run(ref).cloudReplyModel("old"))
+        assertEquals("old", run(direct).cloudReplyModel("old"))
+        assertEquals("resolved", run(direct.put("resolvedModelLabel", "resolved")).cloudReplyModel("old"))
+    }
+
+    @Test fun cloudPickerIncludesDisabledPresets() {
+        val ref = cloudObject("modelRef" to "model", "displayName" to "快速", "presetId" to "balanced")
+        val missing = cloudObject("displayName" to "旗舰", "presetId" to "ultimate", "reason" to "不可用")
+        val direct = cloudObject("modelRef" to "direct", "displayName" to "Direct")
+        val options = cloudObject("models" to org.json.JSONArray(listOf(direct, ref)),
+            "unavailablePresets" to org.json.JSONArray(listOf(missing, cloudObject("presetId" to "balanced", "displayName" to "Old"))))
+        assertEquals(listOf(ref, missing, direct), options.cloudPickerRows())
+    }
+
+    @Test fun quotesExpireAndCompletedOperationsStayVisibleOnlyWhenActionableOrRefunded() {
+        val expires = Instant.parse("2026-12-08T05:00:00Z")
+        val json = cloudObject("operationId" to "o", "version" to "1", "state" to "awaiting_confirmation",
+            "deliveryStatus" to "none", "quote" to cloudObject("expiresAt" to expires.toString()))
+        val op = CloudImageOperation(json)
+        assertTrue(op.permits("approve", expires.minusMillis(1)))
+        assertFalse(op.permits("approve", expires))
+        assertFalse(op.permits("decline", expires.plusSeconds(1)))
+        assertFalse(op.permits("cancel"))
+        json.put("state", "succeeded").put("deliveryStatus", "pending")
+        assertTrue(CloudImageOperation(json).pending)
+        json.put("deliveryStatus", "ready")
+        assertFalse(CloudImageOperation(json).visible)
+        for (flag in listOf("canClaim", "canCancel")) {
+            assertTrue(CloudImageOperation(json.put(flag, true)).visible)
+            json.remove(flag)
+        }
+        assertTrue(CloudImageOperation(json.put("billingStatus", "refunded")).visible)
+    }
+
+    @Test fun executionBudgetFailureUsesLocalizedCopyForReasonOrCode() {
+        val reason = cloudObject("status" to "failed", "reason" to "RUN_BUDGET_EXCEEDED", "budgetSeconds" to 1800)
+        val code = cloudObject("status" to "failed", "error" to cloudObject("code" to "RUN_BUDGET_EXCEEDED",
+            "message" to "server detail", "businessCode" to 123))
+        for (run in listOf(reason, code)) {
+            val failure = requireNotNull(run.runFailure())
+            assertEquals("本轮执行时间已用完。", failure.displayMessage { L10n.source(it, AppLanguage.SIMPLIFIED_CHINESE) })
+            assertEquals("This run has used all of its execution time.", failure.displayMessage { L10n.source(it, AppLanguage.ENGLISH) })
+            assertFalse(failure.billing)
+        }
+        assertEquals(123, code.runFailure()?.businessCode)
+        assertNull(reason.put("status", "running").runFailure())
+        assertNull(reason.put("status", "failed").put("reason", "QUEUE_TIMEOUT").runFailure())
+    }
+
+    @Test fun storageAdmissionAndHistoryStatusUseSeparateSignals() {
+        assertTrue(cloudObject("available" to false,"reason" to "STORAGE_NOT_READY").permitsCloud())
+        assertFalse(cloudObject("available" to false,"reason" to "CAPACITY_EXHAUSTED").permitsCloud())
+        listOf("queued","starting_sandbox","running","waiting_user","persisting","cancelling").forEach {
+            assertTrue(cloudObject("status" to it).cloudActive())
+        }
+        listOf("failed","cancelled","succeeded").forEach { assertFalse(cloudObject("status" to it).cloudActive()) }
+    }
+    @Test fun snapshotTextUsesSameMarkdownAndCopyAsComputerReplies() {
+        val message = JSONObject("""{"messageId":"m","role":"assistant","revision":"1","blocks":[{"text":"**你好**"},{"text":"下一行"}]}""").cloudMessage("GLM")
+        assertEquals("markdown", message.blocks.single().type)
+        assertEquals("**你好**\n下一行", message.blocks.single().text)
+        val plain = JSONObject("""{"messageId":"m","role":"assistant","text":"Plain response"}""").cloudMessage()
+        assertEquals("Plain response", plain.blocks.single().text)
+        assertEquals("GLM",message.modelDisplayName)
+        assertTrue(RemoteConversationTimeline.copyText(message).contains("你好"))
+    }
+    @Test fun linkedArtifactsAppearOnceUnderTheirAssistantMessage() {
+        val snapshot = JSONObject("""{"messages":{"items":[{"messageId":"m","role":"assistant","firstSeq":"2"}]},
+            "artifacts":{"items":[{"artifactId":"a","messageId":"m","version":"1","firstSeq":"4"},
+            {"artifactId":"a","messageId":"m","version":"2","firstSeq":"5"},
+            {"artifactId":"pending","runId":"r","firstSeq":"1","version":"1"},
+            {"artifactId":"loose","version":"1","firstSeq":"1"}]}}""")
+        val rows = snapshot.cloudTimeline()
+        assertEquals(listOf("artifacts/pending/1", "messages/m", "artifacts/loose/1"), rows.map { it.key })
+        assertEquals(listOf("1", "2"), rows[1].files.map { it.field("version") })
+    }
+
+    @Test fun questionsCheckRunExpiryAndInputPolicy() {
+        val run = cloudObject("id" to "r", "status" to "waiting_user")
+        val question = JSONObject("""{"runId":"r","questionId":"q","version":"1","status":"pending","expiresAt":"2030-01-01T00:00:00Z",
+            "options":[{"id":"b"},{"id":"a"}]}""")
+        assertTrue(question.cloudQuestionPending(run, Instant.EPOCH))
+        assertFalse(question.cloudQuestionPending(run, Instant.parse("2030-01-01T00:00:00Z")))
+        assertFalse(question.cloudQuestionPending(run.put("id", "previous"), Instant.EPOCH))
+        val answer = question.cloudAnswer("  yes  ", setOf("b", "a"))!!
+        assertEquals("yes", answer.getString("text"))
+        assertEquals("a", answer.getJSONArray("optionIds").getString(0))
+        assertNull(question.cloudAnswer("", setOf("unknown")))
+        question.put("inputPolicy", cloudObject("multiple" to false, "allowText" to false))
+        assertNull(question.cloudAnswer("", setOf("a", "b")))
+        assertNull(question.cloudAnswer("no", emptySet()))
+        assertNull(question.cloudAnswer("  ", emptySet()))
+        assertNotNull(question.cloudAnswer("", setOf("b")))
+    }
+
+    @Test fun toolGroupsPreserveMessagesRunBoundariesAndActiveCalls() {
+        fun tool(seq: Int, run: String = "r", status: String = "failed") =
+            cloudObject("firstSeq" to seq.toString(), "toolCallId" to seq.toString(), "runId" to run,
+                "name" to "cloud_web_fetch", "status" to status)
+        val uncertain = tool(6, status = "running").put("outcome", "unknown").put("summary", "Outcome awaiting reconciliation")
+        val snapshot = cloudObject(
+            "run" to cloudObject("id" to "r", "status" to "running"),
+            "tools" to cloudObject("items" to org.json.JSONArray(listOf(tool(1, "old"), tool(2), tool(3), tool(5),
+                uncertain, tool(7, status = "running")))),
+            "messages" to cloudObject("items" to org.json.JSONArray().put(cloudObject("firstSeq" to "4",
+                "messageId" to "answer", "runId" to "r", "role" to "assistant", "text" to "answer")))
+        )
+        val rows = snapshot.cloudTimelineEntries()
+        assertEquals(listOf("activity/tools/1", "activity/tools/2", "messages/answer", "activity/tools/5"), rows.map { it.key })
+        assertEquals(listOf("2", "3"), rows[1].steps.map { it.item.field("toolCallId") })
+        assertEquals(listOf("5", "6", "7"), rows.last().steps.map { it.item.field("toolCallId") })
+        assertEquals("读取网页 · 结果待核对", uncertain.cloudToolTitle(snapshot.getJSONObject("run")) { it })
+        assertTrue(uncertain.cloudToolDetails().isEmpty())
+        assertFalse(uncertain.isExecutingCloudTool())
+        assertTrue(rows.last().steps.last().item.isExecutingCloudTool())
+    }
+
+    @Test fun liveActivityBelongsToResponseEvenWhenLooseFilesFollowIt() {
+        val run = cloudObject("id" to "r", "status" to "running")
+        val snapshot = JSONObject("""{"tools":{"items":[
+            {"runId":"r","toolCallId":"done","status":"succeeded","firstSeq":"2"},
+            {"runId":"r","toolCallId":"busy","status":"running","firstSeq":"3"}]},
+            "artifacts":{"items":[{"artifactId":"loose","version":"1"}]}}""").put("run", run)
+        val entries = snapshot.cloudTimelineEntries()
+        assertEquals(listOf("activity"), entries.map { it.section })
+        assertTrue(entries.first().liveActivity)
+        run.put("status", "succeeded")
+        assertFalse(snapshot.cloudTimelineEntries().first().liveActivity)
+    }
+
+    @Test fun completedThoughtsFoldBeforeAnswerAndNeverLeakIntoCopy() {
+        val snapshot = JSONObject("""{"run":{"id":"r","status":"succeeded"},
+            "messages":{"items":[{"runId":"r","messageId":"m","role":"assistant","blocks":[
+            {"type":"thinking","text":"thought"},{"type":"text","text":"answer"}]}]}}""")
+        val rows = snapshot.cloudTimelineEntries()
+        assertEquals(listOf("process", "messages"), rows.map { it.section })
+        assertEquals("thought", rows.first().folded.single().steps.single().item.field("text"))
+        assertEquals("answer", rows.last().item.cloudMessage().body)
+    }
+
+    @Test fun nonTextAnswersSurviveTheCloudAnswerContentFilter() {
+        val snapshot = JSONObject("""{"messages":{"items":[
+            {"role":"assistant","messageId":"blank","text":"  "},
+            {"role":"assistant","messageId":"file"},
+            {"role":"assistant","messageId":"input","assets":[{"assetId":"a","version":"1"}]},
+            {"role":"assistant","messageId":"ref","contentRef":{"url":"/body"}}
+        ]},"artifacts":{"items":[{"artifactId":"report","messageId":"file","version":"1","fileName":"report.pdf"}]}}""")
+        val rows = snapshot.cloudTimelineEntries()
+        assertEquals(listOf("messages/file", "messages/input", "messages/ref"), rows.map { it.key })
+        assertEquals("report.pdf", rows.first().files.single().field("fileName"))
+    }
+
+    @Test fun filesMoveFromProcessAndRunToTheFinalAnswer() {
+        val snapshot = JSONObject("""{"messages":{"items":[
+            {"role":"assistant","messageId":"early","runId":"r","firstSeq":"1","text":"working"},
+            {"role":"assistant","messageId":"answer","runId":"r","firstSeq":"4","text":"done"}]},
+            "artifacts":{"items":[{"artifactId":"doc","messageId":"early","version":"1"},
+            {"artifactId":"img","runId":"r","firstSeq":"2","version":"1"}]},
+            "tools":{"nextCursor":"more"}}""")
+        val rows = snapshot.cloudTimelineEntries()
+        assertEquals(listOf("messages/early", "messages/answer"), rows.map { it.key })
+        assertTrue(rows.first().files.isEmpty())
+        assertEquals(listOf("doc", "img"), rows.last().files.map { it.field("artifactId") })
+        assertEquals("tools", snapshot.nextCloudHistorySection())
+    }
+
+    @Test fun upgradeUsesExactTicketOriginAndDoesNotAlterQuery() {
+        val origin = URL("https://cloud.example")
+        val raw = "wss://cloud.example/api/cloud/v1/ws?protocolVersion=1&ticket=short-test"
+        val ticket = cloudObject("protocolVersion" to 1,"wsUrl" to raw, "expiresAt" to Instant.now().plusSeconds(60).toString())
+        assertEquals(raw, validCloudSocket(ticket, origin))
+        assertTrue(runCatching { validCloudSocket(ticket, URL("http://cloud.example")) }.isFailure)
+        assertTrue(runCatching { validCloudSocket(ticket, URL("https://cloud.example:8443")) }.isFailure)
+        for (url in listOf(raw.replace("cloud.example", "other.example"), raw + "&foo=1",raw.replace("/ws?", "/else?"))) {
+            assertTrue(runCatching { validCloudSocket(ticket.put("wsUrl",url),origin) }.isFailure)
+        }
+        assertTrue(runCatching { validCloudSocket(ticket.put("wsUrl",raw).put("expiresAt",Instant.EPOCH.toString()), origin) }.isFailure)
+        assertTrue(runCatching { cloudId("../other-account") }.isFailure)
+    }
+
+    @Test fun cloudRecoveryHintAndFallbackFailures() {
+        val depError = JSONObject("""{"id":"r1","status":"reconciling","recovery":{"state":"checking","effectCheckUntil":"2026-12-02T12:05:00+08:00","checkError":{"code":"RECOVERY_DEPENDENCY_UNAVAILABLE","message":"核对服务暂不可用"}}}""")
+        assertEquals("核对服务暂不可用", depError.cloudRecoveryHint({ it }))
+
+        val bounded = JSONObject("""{"id":"r2","status":"reconciling","recovery":{"state":"checking","effectCheckUntil":"2026-12-02T12:05:00+08:00"}}""")
+        val now = java.time.OffsetDateTime.parse("2026-12-02T12:01:30+08:00").toInstant()
+        assertEquals("预计最多约 4 分钟内完成核对", bounded.cloudRecoveryHint({ it }, now = now))
+
+        val externalUnconfirmed = JSONObject("""{"id":"r3","status":"failed","reason":"EXTERNAL_RESULT_UNCONFIRMED"}""")
+        assertEquals("本次回复未能完整保存。", externalUnconfirmed.runFailure()?.displayMessage { it })
+
+        val toolUnknown = JSONObject("""{"id":"r4","status":"failed","reason":"TOOL_OUTCOME_UNKNOWN"}""")
+        assertEquals("写入结果未能确认。", toolUnknown.runFailure()?.displayMessage { it })
+    }
+
+    @Test fun cloudLastVisibleAssistantKeyByRunMapsOnlyLastVisibleAnswer() {
+        val snapshot = JSONObject("""{
+            "run":{"id":"run_2","status":"failed","reason":"TOOL_OUTCOME_UNKNOWN"},
+            "messages":{"items":[
+                {"messageId":"m1","runId":"run_1","firstSeq":"1","role":"user","text":"hi"},
+                {"messageId":"m2","runId":"run_1","firstSeq":"2","role":"assistant","text":"first"},
+                {"messageId":"m3","runId":"run_1","firstSeq":"3","role":"assistant","text":"final"},
+                {"messageId":"m4","runId":"run_2","firstSeq":"4","role":"user","text":"next"}
+            ]},
+            "tools":{"items":[]},
+            "questions":{"items":[]},
+            "artifacts":{"items":[]}
+        }""")
+        val entries = snapshot.cloudTimelineEntries()
+        val map = snapshot.cloudLastVisibleAssistantKeyByRun(entries)
+        assertEquals("messages/m3", map["run_1"])
+        assertNull(map["run_2"])
+    }
+
+    @Test fun thinkingSummarySuppressesActivityBlocksAndStructuredToolsWork() {
+        val withSummary = JSONObject("""{
+            "run":{"id":"r1","status":"running"},
+            "messages":{"items":[
+                {"messageId":"m1","runId":"r1","firstSeq":"1","role":"assistant","blocks":[
+                    {"blockId":"t1","type":"thinking","displayKind":"activity","text":"正在分析"},
+                    {"blockId":"t2","type":"thinking","displayKind":"summary","text":"先核对接口字段"},
+                    {"blockId":"answer","type":"markdown","text":"结果如下"}
+                ]}
+            ]},
+            "tools":{"items":[
+                {"toolCallId":"c1","runId":"r1","firstSeq":"2","name":"read","status":"succeeded","revision":"1",
+                 "inputSummary":"old input","outputSummary":"old output",
+                 "blocks":[
+                    {"type":"tool_input","toolCallId":"c1","text":"new input"},
+                    {"type":"tool_output","toolCallId":"c1","text":"new output","contentRef":{"url":"/api/cloud/v1/tasks/t/runs/r1/tools/c1/output/content?revision=1","version":"1","format":"text","sizeBytes":"100","sha256":"aaaa"}}
+                 ]}
+            ]},
+            "questions":{"items":[]},
+            "artifacts":{"items":[]}
+        }""")
+        val entries = withSummary.cloudTimelineEntries()
+        val thinkingSteps = entries.first { it.section == "activity" }.steps
+        assertEquals(1, thinkingSteps.size)
+        assertEquals("summary", thinkingSteps.first().item.field("displayKind"))
+        assertEquals("先核对接口字段", thinkingSteps.first().item.field("text"))
+
+        val tool = withSummary.getJSONObject("tools").getJSONArray("items").getJSONObject(0)
+        assertEquals("new input", tool.cloudToolInputText())
+        assertEquals("new output", tool.cloudToolOutputText())
+        assertNotNull(tool.cloudToolContentRef("output"))
+        assertNull(tool.cloudToolContentRef("input"))
+
+        val activityOnly = JSONObject("""{
+            "run":{"id":"r2","status":"running"},
+            "messages":{"items":[
+                {"messageId":"m2","runId":"r2","firstSeq":"1","role":"assistant","blocks":[
+                    {"blockId":"t1","type":"thinking","displayKind":"activity","text":"正在分析"}
+                ]}
+            ]},
+            "tools":{"items":[]},"questions":{"items":[]},"artifacts":{"items":[]}
+        }""")
+        val activitySteps = activityOnly.cloudTimelineEntries().first { it.section == "activity" }.steps
+        assertEquals(1, activitySteps.size)
+        assertEquals("activity", activitySteps.first().item.field("displayKind"))
+    }
+}

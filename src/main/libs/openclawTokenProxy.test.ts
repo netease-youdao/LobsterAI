@@ -85,6 +85,93 @@ test.each([true, false])('observer exceptions do not change the request result (
   } finally { stopOpenClawTokenProxy(); }
 });
 
+test.each([
+  { path: '/v1/lobsterai-server/chat/completions', oauth: false },
+  { path: '/v1/openai-codex/responses', oauth: true },
+])('disconnect before headers cancels only the active request on $path', async ({ path, oauth }) => {
+  const started = vi.fn();
+  const closed = vi.fn();
+  const stream = 'data: [DONE]\n\n';
+  const upstream = http.createServer((_req, res) => {
+    started();
+    if (started.mock.calls.length === 1) {
+      res.once('close', closed);
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(stream);
+  });
+  await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  const address = upstream.address();
+  if (!address || typeof address === 'string') throw new Error('Expected a TCP listener');
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  vi.mocked(net.fetch).mockImplementation((url, init) => fetch(url, init));
+  const finished = vi.fn();
+  const { port } = await startOpenClawTokenProxy({
+    getAuthTokens: () => ({ accessToken: 'access', refreshToken: 'refresh' }), refreshToken: vi.fn(),
+    getServerBaseUrl: () => baseUrl, getClientVersion: () => 'test',
+    resolveOAuthProviderUpstream: () => ({ baseUrl, headers: {} }), observeRequest: () => finished,
+  });
+  const url = `http://127.0.0.1:${port}${path}`;
+  const client = new AbortController();
+  const request = fetch(url, { method: 'POST', body: '{}', signal: client.signal }).catch(() => {});
+  try {
+    await vi.waitFor(() => expect(started).toHaveBeenCalledOnce());
+    client.abort();
+    await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce());
+    if (!oauth) {
+      await vi.waitFor(() => expect(finished).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ outcome: 'downstream_closed' }),
+      ));
+    }
+    const retry = await fetch(url, { method: 'POST', body: '{}' });
+    expect(retry.status).toBe(200);
+    expect(await retry.text()).toBe(stream);
+    expect(started).toHaveBeenCalledTimes(2);
+  } finally {
+    client.abort();
+    upstream.close();
+    upstream.closeAllConnections();
+    stopOpenClawTokenProxy();
+    await request;
+    vi.mocked(net.fetch).mockReset();
+  }
+});
+
+test('disconnect during token refresh skips the authenticated replay', async () => {
+  const refresh = Promise.withResolvers<void>();
+  const refreshToken = vi.fn(async () => {
+    await refresh.promise;
+    return { outcome: AuthRefreshOutcome.Success, accessToken: 'renewed' };
+  });
+  const upstream = vi.mocked(net.fetch).mockReset();
+  upstream.mockResolvedValueOnce(new Response('expired', { status: 401 }));
+  const finished = vi.fn();
+  const { port } = await startOpenClawTokenProxy({
+    getAuthTokens: () => ({ accessToken: 'access', refreshToken: 'refresh' }), refreshToken,
+    getServerBaseUrl: () => 'https://server.example', getClientVersion: () => 'test', observeRequest: () => finished,
+  });
+  const client = new AbortController();
+  const request = fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    method: 'POST', body: '{}', signal: client.signal,
+  }).catch(() => {});
+  try {
+    await vi.waitFor(() => expect(refreshToken).toHaveBeenCalledOnce());
+    client.abort();
+    await vi.waitFor(() => expect(upstream.mock.calls[0][1]?.signal?.aborted).toBe(true));
+    refresh.resolve();
+    await vi.waitFor(() => expect(finished).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ outcome: 'downstream_closed' }),
+    ));
+    expect(upstream).toHaveBeenCalledOnce();
+  } finally {
+    refresh.resolve();
+    client.abort();
+    stopOpenClawTokenProxy();
+    await request;
+  }
+});
+
 test('401 refresh remains one observed logical request with the same generated trace', async () => {
   vi.mocked(net.fetch).mockReset();
   vi.mocked(net.fetch)
@@ -903,7 +990,40 @@ test('stream that ends without a terminal packet fails the traced request', asyn
   });
   expect(getOpenClawTokenProxyTraceStats(TURN_TRACE_ID)).toMatchObject({ requests: 1, completed: 0, failed: 1 });
   expect(errorSpy.mock.calls.some(([line]) => typeof line === 'string'
-    && line.includes('outcome=unexpected_eof') && line.includes(`trace=${TURN_TRACE_ID}`))).toBe(true);
+    && line.includes('outcome=unexpected_eof')
+    && line.includes(`trace=${TURN_TRACE_ID}`)
+    && line.includes('lastEvent=none')
+    && line.includes('lastShape=keys=choices;delta=content')
+    && !line.includes('partial'))).toBe(true);
+  errorSpy.mockRestore();
+  warnSpy.mockRestore();
+});
+
+test('non-zero code SSE error envelope passes through as upstream_error instead of unexpected_eof', async () => {
+  testUtils.resetTraceStats();
+  const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const trace = testUtils.createProxyRequestTrace(traceparentFor('ddddddddddddddde'), '/v1/chat/completions', Date.now());
+  testUtils.recordProxyRequestStarted(trace, 1);
+  const res = createMockProxyResponse();
+  const upstream = new PassThrough();
+
+  testUtils.pipeNodeReadableResponseWithQuotaScan(
+    upstream,
+    asServerResponse(res),
+    testUtils.createProxySSEStreamScanState(Date.now(), undefined, trace),
+  );
+  upstream.end('data: {"code":50001,"message":"upstream channel unavailable"}\n\n');
+
+  await vi.waitFor(() => {
+    expect(res.end).toHaveBeenCalledTimes(1);
+  });
+  expect(res.destroy).not.toHaveBeenCalled();
+  expect(getOpenClawTokenProxyTraceStats(TURN_TRACE_ID)).toMatchObject({ requests: 1, completed: 0, failed: 1 });
+  expect(warnSpy.mock.calls.some(([line]) => typeof line === 'string'
+    && line.includes('outcome=upstream_error')
+    && line.includes('terminal=error'))).toBe(true);
+  expect(errorSpy).not.toHaveBeenCalled();
   errorSpy.mockRestore();
   warnSpy.mockRestore();
 });
@@ -951,6 +1071,76 @@ test('a client that closes before any terminal packet fails the traced request',
 
   expect(getOpenClawTokenProxyTraceStats(TURN_TRACE_ID)).toMatchObject({ requests: 1, completed: 0, failed: 1 });
   debugSpy.mockRestore();
+  warnSpy.mockRestore();
+});
+
+test('distinguishes billed completions and unbilled failures in trace stats', async () => {
+  testUtils.resetTraceStats();
+  const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+  const billed = testUtils.createProxyRequestTrace(traceparentFor('1111111111111111'), '/v1/chat/completions', 1_000);
+  billed.serverTraceId = 'srv-billed';
+  billed.status = 200;
+  testUtils.recordProxyRequestStarted(billed, 10);
+  const billedRes = createMockProxyResponse();
+  const billedUpstream = new PassThrough();
+  testUtils.pipeNodeReadableResponseWithQuotaScan(
+    billedUpstream,
+    asServerResponse(billedRes),
+    testUtils.createProxySSEStreamScanState(1_000, undefined, billed),
+  );
+  billedUpstream.end(
+    'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":30}}\n\ndata: [DONE]\n\n',
+  );
+  await vi.waitFor(() => {
+    expect(billedRes.end).toHaveBeenCalledTimes(1);
+  });
+
+  const zeroToken = testUtils.createProxyRequestTrace(traceparentFor('2222222222222222'), '/v1/chat/completions', 2_000);
+  zeroToken.serverTraceId = 'srv-zero';
+  zeroToken.status = 200;
+  testUtils.recordProxyRequestStarted(zeroToken, 10);
+  const zeroRes = createMockProxyResponse();
+  const zeroUpstream = new PassThrough();
+  testUtils.pipeNodeReadableResponseWithQuotaScan(
+    zeroUpstream,
+    asServerResponse(zeroRes),
+    testUtils.createProxySSEStreamScanState(2_000, undefined, zeroToken),
+  );
+  zeroUpstream.end('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  await vi.waitFor(() => {
+    expect(zeroRes.end).toHaveBeenCalledTimes(1);
+  });
+
+  const networkError = testUtils.createProxyRequestTrace(traceparentFor('3333333333333333'), '/v1/chat/completions', 3_000);
+  testUtils.recordProxyRequestStarted(networkError, 10);
+  testUtils.finishProxyRequest(networkError, testUtils.ProxyRequestOutcome.ProxyError);
+
+  const http403 = testUtils.createProxyRequestTrace(traceparentFor('4444444444444444'), '/v1/chat/completions', 4_000);
+  http403.status = 403;
+  testUtils.recordProxyRequestStarted(http403, 10);
+  testUtils.finishProxyRequest(http403, testUtils.ProxyRequestOutcome.HttpError);
+
+  const preHeaderClose = testUtils.createProxyRequestTrace(traceparentFor('5555555555555555'), '/v1/chat/completions', 5_000);
+  testUtils.recordProxyRequestStarted(preHeaderClose, 10);
+  testUtils.finishProxyRequest(preHeaderClose, testUtils.ProxyRequestOutcome.DownstreamClosed);
+
+  const cancelled200 = testUtils.createProxyRequestTrace(traceparentFor('6666666666666666'), '/v1/chat/completions', 6_000);
+  cancelled200.status = 200;
+  cancelled200.serverTraceId = 'srv-cancel';
+  testUtils.recordProxyRequestStarted(cancelled200, 10);
+  testUtils.finishProxyRequest(cancelled200, testUtils.ProxyRequestOutcome.DownstreamClosed);
+
+  expect(getOpenClawTokenProxyTraceStats(TURN_TRACE_ID)).toMatchObject({
+    requests: 6,
+    completed: 2,
+    completedBilled: 1,
+    failed: 4,
+    unbilledFailed: 3,
+  });
+
+  logSpy.mockRestore();
   warnSpy.mockRestore();
 });
 

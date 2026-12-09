@@ -1,3 +1,5 @@
+import { getCallSites } from 'node:util';
+
 import { enqueueRemoteLog } from './remoteLogSink';
 
 export const RemotePerformanceStage = {
@@ -22,13 +24,38 @@ export type RemotePerformanceEvent = typeof RemotePerformanceEvent[keyof typeof 
 export const RemotePerformanceOutcome = { Succeeded: 'succeeded', Failed: 'failed', Cancelled: 'cancelled', Unknown: 'unknown' } as const;
 export type RemotePerformanceOutcome = typeof RemotePerformanceOutcome[keyof typeof RemotePerformanceOutcome];
 export const RemotePerformanceReason = {
-  None: 'none', Timeout: 'timeout', Aborted: 'aborted', Unavailable: 'unavailable', Budget: 'budget', WorkerExit: 'worker_exit', Stale: 'stale',
+  None: 'none', Timeout: 'timeout', Aborted: 'aborted', Unavailable: 'unavailable', Budget: 'budget', Inconsistent: 'inconsistent', WorkerExit: 'worker_exit', Stale: 'stale',
   Spawn: 'spawn', Ready: 'ready', Watchdog: 'watchdog', ParentDelay: 'parent_delay', ParentRecovered: 'parent_recovered', Dispose: 'dispose',
   MemoryLimit: 'memory_limit', InvalidResult: 'invalid_result', ContextChanged: 'context_changed', IpcError: 'ipc_error', ChildError: 'child_error',
 } as const;
 export type RemotePerformanceReason = typeof RemotePerformanceReason[keyof typeof RemotePerformanceReason];
+export const RemotePerformanceDetail = {
+  Unavailable: 'unavailable',
+  DurationBudget: 'duration_budget',
+  StateBudget: 'state_budget',
+  LegacyRowsBudget: 'legacy_rows_budget',
+  DeletedRowsBudget: 'deleted_rows_budget',
+  AdmissionBudget: 'admission_budget',
+  ResultBudget: 'result_budget',
+  InputInvalid: 'input_invalid',
+  SettingsInvalid: 'settings_invalid',
+  TargetMismatch: 'target_mismatch',
+  ControlLedgerMismatch: 'control_ledger_mismatch',
+  HistoryLedgerMismatch: 'history_ledger_mismatch',
+  SessionInvalid: 'session_invalid',
+  SessionBodyInvalid: 'session_body_invalid',
+  SessionOwnerMismatch: 'session_owner_mismatch',
+  SessionEnvMismatch: 'session_env_mismatch',
+  SessionStateInvalid: 'session_state_invalid',
+  RequestInvalid: 'request_invalid',
+  HistorySessionInvalid: 'history_session_invalid',
+  AdmissionInvalid: 'admission_invalid',
+  DataVersionChanged: 'data_version_changed',
+  StateInvalid: 'state_invalid',
+} as const;
+export type RemotePerformanceDetail = typeof RemotePerformanceDetail[keyof typeof RemotePerformanceDetail];
 export interface RemotePerformanceFields {
-  outcome?: RemotePerformanceOutcome; reason?: RemotePerformanceReason;
+  outcome?: RemotePerformanceOutcome; reason?: RemotePerformanceReason; detail?: RemotePerformanceDetail;
   /** A supplied pid is normalized to workerPid; source pid can never be overwritten. */
   pid?: number; workerPid?: number; queueWaitMs?: number; workerWaitMs?: number; requestMs?: number; transportMs?: number; replyDeliveryMs?: number;
   exitWaitMs?: number; killToExitMs?: number; lastAliveAgeMs?: number; checkIntervalMs?: number; watchdogDelayMs?: number;
@@ -38,7 +65,7 @@ export interface RemotePerformanceFields {
 }
 const Stage = RemotePerformanceStage, Event = RemotePerformanceEvent, Outcome = RemotePerformanceOutcome;
 const stages = new Set<string>(Object.values(Stage)), events = new Set<string>(Object.values(Event));
-const outcomes = new Set<string>(Object.values(Outcome)), reasons = new Set<string>(Object.values(RemotePerformanceReason));
+const outcomes = new Set<string>(Object.values(Outcome)), reasons = new Set<string>(Object.values(RemotePerformanceReason)), details = new Set<string>(Object.values(RemotePerformanceDetail));
 const numberFields = ['workerPid', 'queueWaitMs', 'workerWaitMs', 'requestMs', 'transportMs', 'replyDeliveryMs', 'exitWaitMs', 'killToExitMs',
   'lastAliveAgeMs', 'checkIntervalMs', 'watchdogDelayMs', 'recoveryRemainingMs', 'elapsedMs', 'syncMs', 'activeCount', 'queuedCount',
   'bytes', 'rssBytes', 'exitCode', 'lagMs', 'items'] as const;
@@ -47,7 +74,7 @@ const Limit = { SyncMs: 50, SpanMs: 1000, LagMs: 200, TickMs: 1000, SummaryMs: 6
   RateMs: 10000, GlobalLogs: 64, Active: 64, SummaryItems: 8, Number: 1e12 } as const;
 const bounded = (value: number): number => Math.round(Math.min(Limit.Number, Math.max(0, value)) * 100) / 100;
 interface Span { stage: RemotePerformanceStage; event: typeof Event.Sync | typeof Event.Span; spanId: number; start: number; epoch: number }
-interface Recent { span: Span; elapsed: number; outcome: RemotePerformanceOutcome; finished: number }
+interface Recent { span: Span; elapsed: number; outcome: RemotePerformanceOutcome; finished: number; caller?: string }
 interface Totals { count: number; syncCount: number; spanCount: number; failed: number; suppressed: number; syncMaxMs: number; spanMaxMs: number }
 interface Rate { at: number; used: boolean; suppressed: number }
 interface Options { now?: () => number; enqueue?: typeof enqueueRemoteLog }
@@ -133,9 +160,17 @@ export class RemotePerformanceTracker {
       else { totals.spanCount = bounded(totals.spanCount + 1); totals.spanMaxMs = Math.max(totals.spanMaxMs, elapsed); }
       if (elapsed < (synchronous ? Limit.SyncMs : Limit.SpanMs) && outcome !== Outcome.Failed) return;
       const recent = synchronous ? this.recentSync : this.recentAsync;
-      recent.push({ span, elapsed, outcome, finished: now });
+      // Capture only slow writes, while the outer transaction and its business caller are still on stack.
+      // Log symbol names and build coordinates only. Paths and arguments can contain user data.
+      const caller = synchronous && span.stage === Stage.CoreWrite && elapsed >= Limit.SyncMs
+        ? getCallSites(6).slice(3).map(frame => {
+          const name = /^[\w$.]{1,64}$/u.test(frame.functionName) ? frame.functionName : '<anonymous>';
+          return `${name}@${frame.lineNumber}:${frame.columnNumber}`;
+        }).join(' <- ')
+        : undefined;
+      recent.push({ span, elapsed, outcome, finished: now, caller });
       if (recent.length > Limit.SummaryItems) recent.shift();
-      this.emit(span.stage, span.event, { ...this.sanitize(extra), spanId: span.spanId, outcome,
+      this.emit(span.stage, span.event, { ...this.sanitize(extra), spanId: span.spanId, outcome, ...(caller && { caller }),
         ...(synchronous ? { syncMs: elapsed } : { elapsedMs: elapsed }) });
     } catch { /* Always preserve the original return value or exception. */ }
   }
@@ -149,6 +184,7 @@ export class RemotePerformanceTracker {
     for (const key of booleanFields) if (typeof fields[key] === 'boolean') clean[key] = fields[key]!;
     if (typeof fields.outcome === 'string' && outcomes.has(fields.outcome)) clean.outcome = fields.outcome;
     if (typeof fields.reason === 'string' && reasons.has(fields.reason)) clean.reason = fields.reason;
+    if (typeof fields.detail === 'string' && details.has(fields.detail)) clean.detail = fields.detail;
     return clean;
   }
   private stageTotals(stage: RemotePerformanceStage): Totals {
@@ -186,7 +222,8 @@ export class RemotePerformanceTracker {
         recentSlow: [...this.recentSync.filter(item => now - item.finished <= Limit.SummaryMs).reverse(),
           ...this.recentAsync.filter(item => now - item.finished <= Limit.SummaryMs).reverse()].slice(0, Limit.SummaryItems)
           .map(item => ({ stage: item.span.stage, event: item.span.event, spanId: item.span.spanId, outcome: item.outcome,
-          ageMs: bounded(now - item.finished), ...(item.span.event === Event.Sync ? { syncMs: item.elapsed } : { elapsedMs: item.elapsed }) })) });
+          // The lag record can hold eight slow spans; keep only the immediate caller here.
+          ...(item.caller && { caller: item.caller.split(' <- ', 1)[0] }), ageMs: bounded(now - item.finished), ...(item.span.event === Event.Sync ? { syncMs: item.elapsed } : { elapsedMs: item.elapsed }) })) });
       if (now - this.lastSummary >= Limit.SummaryMs) {
         this.lastSummary = now;
         for (const [stage, totals] of this.totals) if (totals.count && this.emit(stage, Event.Summary, { ...totals })) this.totals.delete(stage);

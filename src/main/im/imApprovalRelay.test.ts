@@ -63,7 +63,7 @@ describe('imApprovalRelay helpers', () => {
     expect(DEFAULT_IM_APPROVAL_TIMEOUT_MS).toBe(300_000);
     expect(prompt).toContain('bash: rm -rf ./tmp-cache');
     expect(prompt).toContain('300');
-    expect(prompt).toContain('1 或 同意');
+    expect(prompt).toContain('1（本次允许）');
   });
 });
 
@@ -88,12 +88,17 @@ describe('ImApprovalRelay', () => {
     const req1: PermissionRequest = {
       requestId: `${DSH_APPROVAL_REQUEST_ID_PREFIX}10`,
       toolName: 'bash',
-      toolInput: { command: 'git push', approvalScopeKey: 'shell:git-push' },
+      toolInput: {
+        command: 'git push origin sandbox',
+        reason: 'Potentially dangerous command requires confirmation (git-push): git push origin sandbox',
+        approvalScopeKey: 'shell:git-push',
+      },
     };
     runtime.emit('permissionRequest', 'session-1', req1);
 
     expect(relay.hasPendingApproval(queueKey)).toBe(true);
     expect(sendReply).toHaveBeenCalledTimes(1);
+    expect(sendReply).toHaveBeenCalledWith(expect.objectContaining({ text: expect.stringContaining('2 或 总是允许') }));
     expect(sendReply).toHaveBeenCalledWith(expect.objectContaining({
       platform: 'weixin',
       chatId: 'o9cq@im.wechat',
@@ -157,6 +162,47 @@ describe('ImApprovalRelay', () => {
       expect.objectContaining({ behavior: 'deny' }),
     );
 
+    relay.dispose();
+  });
+
+  test.each([
+    { approvalScopeKey: 'tool:write', reason: 'escalate sandbox to workspace-write: save screenshot script' },
+    { approvalScopeKey: 'tool:write', sandbox_permissions: 'workspace-write' },
+    { approvalScopeKey: 'shell:recursive-delete', dangerLevel: 'destructive' },
+    {},
+  ])('keeps one-time approval pending after a session reply', async (toolInput) => {
+    const runtime = new FakeRelayRuntime();
+    const sendReply = vi.fn(async () => {});
+    const relay = new ImApprovalRelay({ runtime, sendReply });
+    relay.registerActiveRoute({ sessionId: 'session-1', queueKey: 'queue', platform: 'popo',
+      instanceId: 'bot', chatId: 'peer', chatType: 'direct' });
+    const requestId = DSH_APPROVAL_REQUEST_ID_PREFIX + 'once';
+    runtime.emit('permissionRequest', 'session-1', { requestId, toolName: 'write', toolInput });
+    for (const reply of ['2', '总是允许']) {
+      expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({ text: expect.stringContaining('需逐次确认') }));
+      expect(sendReply).not.toHaveBeenLastCalledWith(expect.objectContaining({ text: expect.stringContaining('2 或') }));
+      await relay.tryHandleInboundReply('queue', { text: reply });
+      expect(relay.hasPendingApproval('queue')).toBe(true);
+      expect(runtime.respondToPermission).not.toHaveBeenCalled();
+    }
+    await relay.tryHandleInboundReply('queue', { text: '1' });
+    expect(runtime.respondToPermission).toHaveBeenCalledWith(requestId, { behavior: 'allow' });
+    relay.dispose();
+  });
+
+  test('denies the pending approval when access changes while acknowledging an IM reply', async () => {
+    const runtime = new FakeRelayRuntime();
+    let canAccess = true;
+    const sendReply = vi.fn(async () => {});
+    const relay = new ImApprovalRelay({ runtime, sendReply });
+    relay.registerActiveRoute({ sessionId: 'session-1', queueKey: 'queue', platform: 'feishu',
+      instanceId: 'bot', chatId: 'peer', chatType: 'direct', canAccess: () => canAccess });
+    const requestId = DSH_APPROVAL_REQUEST_ID_PREFIX + 'switch';
+    runtime.emit('permissionRequest', 'session-1', { requestId, toolName: 'bash', toolInput: {} });
+    sendReply.mockImplementationOnce(async () => { canAccess = false; });
+    const result = await relay.tryHandleInboundReply('queue', { text: '1' });
+    expect(result.decision).toBe(ImApprovalDecision.Deny);
+    expect(runtime.respondToPermission).toHaveBeenCalledWith(requestId, expect.objectContaining({ behavior: 'deny' }));
     relay.dispose();
   });
 
@@ -334,6 +380,45 @@ describe('ImApprovalRelay', () => {
     }));
 
     coworkHandler.destroy();
+    relay.dispose();
+  });
+
+  test('cancelPendingForQueue denies the pending approval without sending a desktop-resolved notice', () => {
+    const runtime = new FakeRelayRuntime();
+    const sendReply = vi.fn(async () => ({ delivered: true }));
+    const relay = new ImApprovalRelay({ runtime, sendReply, timeoutMs: 30_000 });
+
+    const queueKey = 'feishu:bot-1:oc_chat:main';
+    relay.registerActiveRoute({
+      sessionId: 'session-cancel',
+      queueKey,
+      platform: 'feishu',
+      instanceId: 'bot-1',
+      chatId: 'oc_chat',
+      chatType: 'direct',
+    });
+
+    const requestId = `${DSH_APPROVAL_REQUEST_ID_PREFIX}cancel-1`;
+    runtime.emit('permissionRequest', 'session-cancel', {
+      requestId,
+      toolName: 'bash',
+      toolInput: { command: 'rm -rf tmp' },
+    });
+    expect(relay.hasPendingApproval(queueKey)).toBe(true);
+    expect(sendReply).toHaveBeenCalledTimes(1);
+
+    expect(relay.cancelPendingForQueue(queueKey, 'Stopped via /stop')).toBe(true);
+    expect(relay.hasPendingApproval(queueKey)).toBe(false);
+    expect(relay.cancelPendingForQueue(queueKey, 'Stopped via /stop')).toBe(false);
+    expect(runtime.respondToPermission).toHaveBeenCalledWith(requestId, {
+      behavior: 'deny',
+      message: 'Stopped via /stop',
+    });
+
+    // When runtime emits permissionResolved for the cancelled request, IM must NOT receive a desktop notice.
+    runtime.emit('permissionResolved', 'session-cancel', requestId);
+    expect(sendReply).toHaveBeenCalledTimes(1);
+
     relay.dispose();
   });
 });

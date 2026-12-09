@@ -4,7 +4,7 @@ import path from 'node:path';
 import { dialog, ipcMain, type WebContents } from 'electron';
 
 import type { RemoteConnectionOperationRequest, RemoteConnectionRemoveRequest, RemoteConnectionResumeRequest, RemoteConnectionsRequest } from '../../../shared/remote/connections';
-import { type RemoteConfigureRequest, RemoteIpc, type RemoteOwner, type RemoteSettingsState } from '../../../shared/remote/constants';
+import { type RemoteConfigureRequest, RemoteInitializationFailure, RemoteIpc, type RemoteOwner, RemoteSettingsError, type RemoteSettingsState } from '../../../shared/remote/constants';
 import { RemoteTelemetryEvent, RemoteTelemetryIpc } from '../../../shared/remote/telemetry';
 import { validRemoteTelemetryUi } from '../../../shared/remote/telemetryUi';
 import { sameOwner } from '../../remote/canonical';
@@ -26,10 +26,12 @@ export function registerRemoteHandlers(deps: {
   disable(): Promise<void>;
   controller(): RemoteSettingsController | null;
   bridge(retry?: boolean): RemoteBridge;
+  recoverForEnable(): Promise<RemoteBridge>;
   hasBridge?(): boolean;
   retryAccount(): Promise<void>;
 }): void {
   const { owner: getCurrentRemoteOwner, epoch: getRemoteAccountEpoch, state: readRemoteState, bridge: initializeRemoteBridge } = deps;
+  let disableRevision = 0;
   const handle = mainWindowHandler(deps.sender);
   handle(RemoteIpc.State, (_event, details?: boolean) => {
     if (details === true) deps.sampleDisplay();
@@ -75,22 +77,38 @@ export function registerRemoteHandlers(deps: {
     },
     configureRemote: async changes => {
       const disablingSync = changes.enabled === false || changes.cloudSyncEnabled === false;
-      if (disablingSync && changes.remoteControlEnabled !== true && changes.name === undefined && !changes.retry && !changes.workspace
+      if (disablingSync) disableRevision++;
+      if (disablingSync && changes.remoteControlEnabled !== true && changes.name === undefined && !changes.retry && !changes.retryFiles && !changes.workspace
         && !changes.removeWorkspaceId && !changes.reregister && !changes.retrySessionId) return deps.disable();
       try {
-        if (changes.retry) {
+        const enabling = changes.cloudSyncEnabled === true || changes.enabled === true || changes.remoteControlEnabled === true;
+        const revision = disableRevision;
+        if (changes.retry || enabling) {
           const epoch = getRemoteAccountEpoch();
-          await deps.retryAccount();
-          if (epoch !== getRemoteAccountEpoch()) throw new Error('Account changed');
+          const owner = getCurrentRemoteOwner();
+          // Join the in-flight account isolation, or retry its last failed attempt on this user action.
+          try { await deps.retryAccount(); }
+          catch { throw new Error(RemoteSettingsError.AccountNotReady); }
+          if (epoch !== getRemoteAccountEpoch() || !sameOwner(owner, getCurrentRemoteOwner())) throw new Error(RemoteSettingsError.AccountChanged);
+          if (enabling && revision !== disableRevision) throw new Error('Remote enable superseded');
         }
-        const bridge = remotePerformance.sync(RemotePerformanceStage.RemoteInitialize, () => initializeRemoteBridge(changes.retry === true));
+        const configureEpoch = getRemoteAccountEpoch();
+        let bridge: RemoteBridge;
+        try { bridge = remotePerformance.sync(RemotePerformanceStage.RemoteInitialize, () => initializeRemoteBridge(changes.retry === true)); }
+        catch (error) {
+          if (!(error instanceof RemoteInitializationError) || error.failure !== RemoteInitializationFailure.IdentityUnreadable
+            || !(changes.cloudSyncEnabled === true || changes.enabled === true)) throw error;
+          bridge = await deps.recoverForEnable();
+          if (configureEpoch !== getRemoteAccountEpoch()) throw new Error(RemoteSettingsError.AccountChanged);
+        }
+        if (enabling && revision !== disableRevision) throw new Error('Remote enable superseded');
         return remotePerformance.async(RemotePerformanceStage.RemoteConfigure, () => bridge.configure(changes));
       } catch (error) {
         // A failed pure recheck returns the precise offline state, never a successful reconnect.
         if (error instanceof RemoteInitializationError && changes.retry && changes.enabled === undefined
           && changes.cloudSyncEnabled === undefined && changes.remoteControlEnabled === undefined
           && changes.name === undefined && !changes.workspace && !changes.removeWorkspaceId
-          && !changes.reregister && !changes.retrySessionId) return Promise.resolve();
+          && !changes.retryFiles && !changes.reregister && !changes.retrySessionId) return Promise.resolve();
         throw error;
       }
     },

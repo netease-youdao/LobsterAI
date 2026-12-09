@@ -52,6 +52,8 @@ export type AssistantTurnItem =
 
 export type ConversationTurn = {
   id: string;
+  /** Owner of the leading partial turn, used for its React key and measured height. */
+  presentationId?: string;
   userMessage: CoworkMessage | null;
   assistantItems: AssistantTurnItem[];
   /** Usage for a turn whose user message is outside the loaded page. */
@@ -701,6 +703,10 @@ export const isModelChangeMessage = (message: CoworkMessage): boolean => (
   && !!message.metadata.modelChange
 );
 
+export const isSessionResetMessage = (message: CoworkMessage): boolean => (
+  message.type === 'system' && message.metadata?.kind === CoworkSystemMessageKind.SessionReset
+);
+
 export const isForkCompactionSummaryMessage = (message: CoworkMessage): boolean => (
   message.type === 'system' && message.metadata?.kind === CoworkSystemMessageKind.ForkCompactionSummary
 );
@@ -722,6 +728,7 @@ const isRenderableAssistantOrSystemMessage = (message: CoworkMessage): boolean =
     return false;
   }
   if (isModelChangeMessage(message)) return true;
+  if (isSessionResetMessage(message)) return true;
   if (isContextCompactionMessage(message)) return true;
   if (hasText(message.content) || hasText(message.metadata?.error)) {
     return true;
@@ -954,7 +961,7 @@ export const buildConversationTurns = (
     }
 
     const message = item.message;
-    if (isModelChangeMessage(message)) {
+    if (isModelChangeMessage(message) || isSessionResetMessage(message)) {
       currentTurn = null;
       ensureTurn(message.id).assistantItems.push({ type: 'system', message });
       currentTurn = null;
@@ -996,6 +1003,15 @@ export const buildConversationTurns = (
   }
 
   if (options.leadingTurnUsage) {
+    const leading = turns[0];
+    const head = leading?.assistantItems[0];
+    const startsAtNotice = head?.type === 'system' && (
+      isModelChangeMessage(head.message) || isSessionResetMessage(head.message)
+      || (isContextCompactionMessage(head.message) && !isAutoContextCompactionMessage(head.message))
+    );
+    if (leading && !leading.userMessage && !startsAtNotice) {
+      leading.presentationId = options.leadingTurnUsage.userMessageId;
+    }
     let finalLeadingTurn: ConversationTurn | null = null;
     for (const turn of turns) {
       if (turn.userMessage) break;

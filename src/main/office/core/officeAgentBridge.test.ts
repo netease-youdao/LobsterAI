@@ -1,8 +1,9 @@
 import type { BrowserWindow } from 'electron';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import type { OfficeAgentRequest } from '../../../shared/office/core/officeFile';
-import { OFFICE_EDITORS } from '../../../shared/office/editors';
+import { type OfficeAgentRequest, OfficeAgentSignal } from '../../../shared/office/core/officeFile';
+import { OFFICE_EDITORS, SLIDES_EDITOR } from '../../../shared/office/editors';
+import { SlidesAgentTool } from '../../../shared/office/slides/slidesAgent';
 import { OfficeAgentBridge } from './officeAgentBridge';
 
 function fakeWindow() {
@@ -60,4 +61,42 @@ describe.each(OFFICE_EDITORS.map(editor => [editor.editorName, editor] as const)
     bridge.cancelAll('reloaded');
     await expect(pending).resolves.toEqual({ content: [{ type: 'text', text: 'reloaded' }], isError: true });
   });
+});
+
+test('redelivers an unacknowledged slide read once when ready; an acknowledgement suppresses redelivery', async () => {
+  vi.useFakeTimers();
+  try {
+    const { window, webContents, mainFrame, sent } = fakeWindow();
+    const editor = SLIDES_EDITOR;
+    const read = SlidesAgentTool.Read;
+    const bridge = new OfficeAgentBridge({
+      getContents: () => window.webContents, tools: [read, SlidesAgentTool.Edit], acknowledgedReadTool: read,
+      requestChannel: editor.channels.AgentRequest, timeoutMs: editor.agent.timeoutMs, editorName: editor.editorName, logTag: '[SlidesTest]',
+    });
+    const event = { sender: webContents, senderFrame: mainFrame } as never;
+    const first = bridge.call(read, {});
+    vi.advanceTimersByTime(2000);
+    expect(sent).toHaveLength(1);
+    bridge.handleResponse(event, { signal: OfficeAgentSignal.Ready });
+    bridge.handleResponse(event, { signal: OfficeAgentSignal.Ready });
+    expect(sent).toHaveLength(2);
+    expect(sent[1].request).toEqual(sent[0].request);
+    const result = { content: [{ type: 'text', text: 'ok' }] };
+    bridge.handleResponse(event, { requestId: sent[0].request.requestId, result });
+    await expect(first).resolves.toEqual(result);
+    const second = bridge.call(read, {});
+    const requestId = sent[2].request.requestId;
+    bridge.handleResponse(event, { signal: OfficeAgentSignal.Received, requestId });
+    vi.advanceTimersByTime(2000);
+    expect(sent).toHaveLength(3);
+    bridge.handleResponse(event, { requestId, result });
+    await expect(second).resolves.toEqual(result);
+    const edit = bridge.call(SlidesAgentTool.Edit, {});
+    vi.advanceTimersByTime(2000);
+    expect(sent).toHaveLength(4);
+    bridge.handleResponse(event, { requestId: sent[3].request.requestId, result });
+    await expect(edit).resolves.toEqual(result);
+  } finally {
+    vi.useRealTimers();
+  }
 });

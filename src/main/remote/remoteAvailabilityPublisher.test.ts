@@ -1,22 +1,27 @@
+import { createHash } from 'node:crypto';
+
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { remoteConnectionFailure, remoteTaskContentSummary } from '../../renderer/components/settings/remoteControlState';
 import { RemoteExpertAvatar } from '../../shared/agent/avatar';
 import { RemoteSyncHealthStatus, RemoteSyncLaneStatus } from '../../shared/remote/constants';
+import { RemoteDeletion } from '../../shared/remote/deletions';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { remoteTelemetryHasRequired, sanitizeRemoteTelemetryFields } from '../../shared/remote/telemetry';
 import { AgentOwnerStore } from '../agentOwnership';
-import { payloadHash } from './canonical';
+import { payloadHash, stableJson } from './canonical';
 import { RemoteAgentCatalog, type RemoteExpertAvatars } from './remoteAgentCatalog';
 import { RemoteAnnotationDisplayVersion } from './remoteAnnotationText';
 import { type AvailabilityContext,RemoteAvailabilityPublisher } from './remoteAvailabilityPublisher';
 import { ReplyModelDisplayVersion } from './remoteAvailabilityStore';
 import { RemoteBridge } from './remoteBridge';
+import { readRemoteDisplayDeletionHealth } from './remoteDisplayDeletionHealth';
 import { RemoteDisplayHealthStatus } from './remoteDisplayHealth';
 import { RemoteLiveEncoderVersion } from './remoteLiveMetadata';
-import { recordRemoteSessionDeletion } from './remoteLocalGc';
+import { acknowledgeRemoteDeletionCompletion, recordRemoteSessionDeletion } from './remoteLocalGc';
 import { RemoteStore } from './remoteStore';
+import { RemoteSyncTargetStore } from './remoteSyncTargetStore';
 import { SyncTelemetry } from './remoteSyncTelemetry';
 
 const telemetryEvents = vi.hoisted(() => [] as Array<{ event: string; fields: Record<string, unknown> }>);
@@ -72,6 +77,43 @@ function fixture() {
   const live = (): Promise<void> => (publisher as any).live(context);
   return { db, store, owner, context: context!, setContext: (value: AvailabilityContext | null) => { context = value; }, request, publisher, controls, live };
 }
+
+describe('live tool output wire hashing', () => {
+  it.each([false, true])('recovers legacy control escapes without replaying an immutable ID (attempted=%s)', async attempted => {
+    const f = fixture();
+    f.context.publicationResolutionSupported = true;
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    // Include both a real terminal escape and the literal text a command printed.
+    const text = '\u001b[31m red ' + String.raw`\u001b`;
+    f.store.transaction(() => f.db.prepare('UPDATE cowork_messages SET content=? WHERE id=?').run(text, 'message'));
+    const { revision } = f.db.prepare('SELECT revision FROM remote_live_revisions WHERE object_id=?').get('message') as { revision: number };
+    const oldId = 'legacy-esc', payload = { preview: text };
+    const body = { publicationId: oldId, objectKind: 'message', objectId: 'message', sourceObjectRevision: String(revision),
+      sessionId: state.sessionId, writerGeneration: state.writerGeneration, payload, payloadHash: payloadHash(payload) };
+    f.publisher.ledger.saveRequest({ key: oldId, scope: f.context.scope, localId: 'local', lane: 'live', body,
+      pathname: '/sync/live-projections', method: 'POST', version: 3, lookup: null, lookupVersion: 3, createdAt: 1, attempted });
+    const ordinary = f.request.getMockImplementation()!;
+    f.request.mockClear().mockImplementation(async (...args) => {
+      if (args[0].endsWith('/resolve')) {
+        const { mode: _mode, connectionGeneration: _generation, ...business } = args[2];
+        return { publicationId: oldId, sessionId: state.sessionId, writerGeneration: state.writerGeneration,
+          state: 'sealed_unpublished', sealId: 'seal', resolutionRequestHash: payloadHash({ ...business, publicationId: oldId }) };
+      }
+      return ordinary(...args);
+    });
+    for (let i = 0; i < 4; i++) { (f.publisher as any).liveScan.clear(); await f.live(); }
+    const posts = f.request.mock.calls.filter(([route]) => route === '/sync/live-projections');
+    expect(posts).toHaveLength(1);
+    const replacement = posts[0][2];
+    expect(replacement.publicationId).not.toBe(oldId);
+    expect(replacement.payload.preview).toBe(text);
+    const jackson = stableJson(replacement.payload).replaceAll(String.raw`\u001b[31m`, String.raw`\u001B[31m`);
+    expect(replacement.payloadHash).toBe(createHash('sha256').update(jackson).digest('hex'));
+    expect(f.publisher.ledger.hasPendingObject(f.context.scope, 'local', 'message', 'message')).toBe(false);
+    expect(f.request.mock.calls.filter(([route]) => route.endsWith('/resolve'))).toHaveLength(attempted ? 1 : 0);
+  });
+});
 
 describe('pre-upgrade publication privacy', () => {
   it.each([[false, true], [true, true], [false, false]])('reconciles a sealed live object with resolution support=%s and attempted=%s', async (supported, attempted) => {
@@ -964,6 +1006,130 @@ it('reconciles a superseded saved checkpoint by aborting the original recovery b
   expect(f.publisher.controlReady('local')).toBe(true);
 });
 
+describe('phone run evidence in the initial control checkpoint', () => {
+  const runId = 'reserved-phone-run';
+  function phoneActivation(f: ReturnType<typeof fixture>) {
+    const normal = f.request.getMockImplementation()!;
+    return async (...args: Parameters<typeof normal>) => args[0] === '/sync/mode-activations'
+      ? { ...await normal(...args), pendingRunIds: [runId] } : normal(...args);
+  }
+
+  it('waits for dispatch before freezing or sending the declared run', async () => {
+    const f = fixture();
+    f.store.beginRun('local', runId, 'phone-command');
+    f.request.mockImplementation(phoneActivation(f));
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    expect(f.publisher.ledger.request(`${state.operationId}:checkpoint`)).toBeNull();
+    expect(f.request.mock.calls.map(call => call[0])).toEqual(['/sync/mode-activations']);
+    f.store.markRunDispatched('local');
+    await f.controls();
+    expect(f.publisher.controlReady('local')).toBe(true);
+    const records = f.request.mock.calls.find(call => call[0].endsWith('/parts/0'))![2].records;
+    expect(records).toEqual(expect.arrayContaining([
+      expect.objectContaining({ eventType: 'run.updated', payload: expect.objectContaining({ run: expect.objectContaining({ runId }) }) }),
+    ]));
+  });
+
+  it('keeps an unclaimed command private without delaying unrelated control publication', async () => {
+    const f = fixture();
+    const normal = f.request.getMockImplementation()!;
+    f.store.beginRun('local', runId, 'phone-command');
+    f.request.mockImplementation(async (...args) => args[0] === '/sync/mode-activations'
+      ? { ...await normal(...args), pendingCommands: [{ runId, status: 'accepted', claimId: null }] }
+      : normal(...args));
+    await f.controls();
+    expect(f.publisher.controlReady('local')).toBe(true);
+    const begin = f.request.mock.calls.find(call => call[0] === '/control/bootstrap')![2];
+    expect(begin.pendingRunIds).toEqual([]);
+    const records = f.request.mock.calls.find(call => call[0].endsWith('/parts/0'))![2].records;
+    expect(records.map((record: { eventType: string }) => record.eventType)).toEqual(['session.upsert']);
+    expect(records[0].payload.session.run).toBeNull();
+  });
+
+  it('fences a pre-upgrade history intent that persisted an incomplete snapshot before bootstrap', async () => {
+    const f = fixture();
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    const context = { scope: state.scope, localId: state.localId, sessionId: state.sessionId,
+      writerGeneration: state.writerGeneration, owner: f.owner, deviceId: f.context.deviceId };
+    f.store.history.prepare(context);
+    const id = 'old-history-recovery';
+    f.store.history.sealOperation({ id, context, kind: 'recovery', request: {
+      checkpointState: { ...state, operationId: 'old-history-checkpoint', pendingRunIds: [runId] },
+      snapshot: { records: [], revision: '1' }, extra: {}, begin: { recoveryId: id },
+    } });
+    let recoveryId = 'another-recovery';
+    f.request.mockClear().mockImplementation(async path => {
+      expect(path).toBe(`/sync/recoveries/${id}/abort`);
+      return { recoveryId, state: 'aborted' };
+    });
+    await (f.publisher as any).history(f.context);
+    expect(f.store.history.pending(context).map(item => item.id)).toContain(id);
+    recoveryId = id;
+    (f.publisher as any).historyRetry.clear();
+    await (f.publisher as any).history(f.context);
+    expect(f.store.history.pending(context)).toEqual([]);
+    expect(f.request.mock.calls.map(call => call[0])).toEqual(Array(2).fill(`/sync/recoveries/${id}/abort`));
+    expect(f.publisher.controlReady('local')).toBe(true);
+  });
+
+  it.each(['aborted', 'committed'])('reconciles an old incomplete checkpoint after dispatch and a matching %s receipt', async terminal => {
+    const f = fixture();
+
+    const normal = f.request.getMockImplementation()!;
+    const conflict = Object.assign(new Error('missing run'), { httpStatus: 409, code: 47003,
+      data: { reasonDetail: 'PENDING_CONTROL_EVIDENCE_MISSING' } });
+    f.store.beginRun('local', runId, 'phone-command');
+    f.request.mockImplementation(async (...args) => {
+      if (args[0] === '/control/bootstrap') throw new TypeError('begin did not reach server');
+      return normal(...args);
+    });
+    await f.controls();
+    // Recreate the pre-upgrade ledger: begin declared the run but the sealed part omitted it.
+    const ledger = f.publisher.ledger, state = ledger.session(f.context.scope, 'local')!;
+    const old = state.operationId, begin = ledger.request(`${old}:begin`)!;
+    ledger.saveSession({ ...state, pendingRunIds: [runId], requiredRunIds: [runId] });
+    ledger.complete(begin.key);
+    ledger.saveRequest({ ...begin, body: { ...begin.body, pendingRunIds: [runId] } });
+    let receiptId = 'different-operation';
+    let committed: Awaited<ReturnType<typeof normal>> | undefined;
+    f.request.mockImplementation(async (...args) => {
+      if (args[0] === `/control/operations/${old}` && committed) return committed;
+      if (args[0] === `/control/bootstrap/${old}/abort`) {
+        if (receiptId === old && terminal === 'committed') {
+          committed = await normal(`/control/bootstrap/${old}/commit`, 'POST', args[2]);
+          return committed;
+        }
+        return { operationId: receiptId, sessionId: state.sessionId, state: 'aborted' };
+      }
+      if (args[0] === `/control/bootstrap/${old}/commit`) throw conflict;
+      if (args[0] === '/sync/mode-activations') return { ...await normal(...args), pendingRunIds: [runId] };
+      return normal(...args);
+    });
+    async function retry() {
+      (f.publisher as any).failures.clear();
+      await f.controls();
+    }
+    await retry();
+    expect(f.request.mock.calls.some(call => call[0].endsWith('/abort'))).toBe(false);
+    f.store.markRunDispatched('local');
+    await retry();
+    expect(ledger.session(f.context.scope, 'local')?.operationId).toBe(old);
+    expect(f.request.mock.calls.some(call => call[0].endsWith('/abort'))).toBe(true);
+    receiptId = old;
+    await retry();
+    if (terminal === 'aborted') {
+      expect(ledger.session(f.context.scope, 'local')?.phase).toBe('activating');
+      await retry();
+      expect(ledger.session(f.context.scope, 'local')?.operationId).not.toBe(old);
+    } else {
+      expect(ledger.session(f.context.scope, 'local')?.operationId).toBe(old);
+    }
+    expect(f.publisher.controlReady('local')).toBe(true);
+  });
+});
+
 it('reconciles an expired initial baseline and activates a new immutable checkpoint', async () => {
   const f=fixture(); vi.spyOn(console,'warn').mockImplementation(() => {});
   const normal=f.request.getMockImplementation()!; let lose=true;
@@ -1258,6 +1424,146 @@ describe('persistent control progress and desktop deletions', () => {
     f.context.historySupported = true;
     expect(f.publisher.sessionHealth('local')).toMatchObject({ ready: true, lanes: { history: 'unknown' } });
   });
+  it('does not seal a control deletion batch while a remote execution deletion is in flight', async () => {
+    const f = await deletionFixture();
+    f.db.prepare("UPDATE remote_sync SET stream_epoch='stream-1' WHERE local_id='local'").run();
+    const guard = f.store.deletionGuard('local');
+    f.store.transaction(() => {
+      f.store.put(`${RemoteDeletion.Closed}local`, {
+        operationId: 'remote-del-op', deletionVersion: '1', receiptId: 'receipt-1',
+        receiptDigest: 'digest-1', sourceHighWatermark: f.store.sync('local')!.source_seq, ackSourceSeq: f.store.sync('local')!.ack_seq,
+      });
+      f.store.put(`${RemoteDeletion.Fence}local`, {
+        operationId: 'remote-del-op', deletionVersion: '1', localFenceId: 'fence-1', phase: RemoteDeletion.Deleted,
+      });
+      recordRemoteSessionDeletion(f.store, 'local');
+      f.db.prepare("DELETE FROM cowork_messages WHERE session_id='local'").run();
+      f.db.prepare("DELETE FROM cowork_sessions WHERE id='local'").run();
+    });
+    expect(guard).toBeDefined();
+    f.request.mockClear();
+    await f.controls();
+    expect(f.request).not.toHaveBeenCalled();
+    expect(f.publisher.ledger.pending(f.context.scope, 'control', 'local')).toEqual([]);
+    expect(f.publisher.displayTransientHealth(f.context.scope).controlBackoff).toBe(false);
+  });
+
+  it('retires orphaned sidecar requests and faults after a remote execution deletion settles instead of looping 410s', async () => {
+    const f = await deletionFixture();
+    new RemoteSyncTargetStore(f.store);
+    f.db.prepare("INSERT OR REPLACE INTO remote_sync_targets VALUES('test','1','personal','desktop',NULL)").run();
+    f.db.prepare("INSERT OR REPLACE INTO remote_sync_target_active VALUES('1','personal','test',1)").run();
+    f.db.prepare("UPDATE remote_sync SET stream_epoch='stream-1' WHERE local_id='local'").run();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    const sync = f.store.sync('local')!;
+    const guard = f.store.deletionGuard('local');
+    const receipt = {
+      kind: RemoteDeletion.Deleted, permitId: 'permit-1', localReceiptId: 'receipt-1', localFenceId: 'fence-1',
+      sessionId: sync.session_id, localSessionId: 'local', deviceId: 'desktop', streamEpoch: 'stream-1', guard,
+      localDeletionRevision: '2', closedSourceHighWatermark: String(sync.source_seq), lastAcknowledgedSourceSeq: String(sync.ack_seq),
+      deletedAt: new Date(2000).toISOString(), executionSettlementDigest: 'settle-digest', permitToken: 'token-1', receiptDigest: 'digest-1',
+    };
+    f.store.transaction(() => {
+      f.store.put(`${RemoteDeletion.Closed}local`, {
+        operationId: 'remote-del-op', deletionVersion: '1', receiptId: receipt.localReceiptId,
+        receiptDigest: receipt.receiptDigest, sourceHighWatermark: sync.source_seq, ackSourceSeq: sync.ack_seq,
+      });
+      recordRemoteSessionDeletion(f.store, 'local', 2000);
+      f.db.prepare("DELETE FROM cowork_messages WHERE session_id='local'").run();
+      f.db.prepare("DELETE FROM cowork_sessions WHERE id='local'").run();
+    });
+    // Simulate a pre-fix orphaned control session.deleted batch, a stale live request, and a live fault.
+    f.publisher.ledger.saveRequest({
+      key: 'orphan-delete-batch', lane: 'control', scope: f.context.scope, localId: 'local', method: 'POST',
+      pathname: '/control/facts/batches', version: 1, lookup: '/control/operations/orphan-delete-batch', lookupVersion: 1,
+      attempted: true, createdAt: 2000,
+      body: {
+        batchId: 'orphan-delete-batch', sessionId: state.sessionId, writerGeneration: state.writerGeneration,
+        controlEpoch: state.controlEpoch, firstFactSeq: '34', lastFactSeq: '34',
+        facts: [{ eventType: 'session.deleted', eventId: 'ev-1', factSeq: '34', payload: { deletedAt: new Date(2000).toISOString() } }],
+      },
+    });
+    f.publisher.ledger.saveRequest({
+      key: 'orphan-live', lane: 'live', scope: f.context.scope, localId: 'local', method: 'POST',
+      pathname: '/sync/live-projections', version: 3, lookup: '/sync/live-projections/orphan-live', lookupVersion: 3,
+      attempted: true, createdAt: 2000,
+      body: { publicationId: 'orphan-live', sessionId: state.sessionId, objectKind: 'message', objectId: 'message', sourceObjectRevision: '1' },
+    });
+    f.publisher.ledger.objectFault(f.context.scope, 'local', 'message:message', 'fp');
+    const completion = {
+      operationId: 'remote-del-op', deletionVersion: '1', proofKind: 'remote_execution' as const, owner: f.owner,
+      serviceScope: 'test', localReceiptId: receipt.localReceiptId, receiptDigest: receipt.receiptDigest,
+      deviceId: 'desktop', sessionId: sync.session_id, localSessionId: 'local', streamEpoch: 'stream-1', guard,
+      localDeletionRevision: receipt.localDeletionRevision, closedSourceHighWatermark: receipt.closedSourceHighWatermark,
+      committedDeletionSeq: '9', completedAt: new Date(2500).toISOString(),
+    };
+    const claim = {
+      operation: { operationId: 'remote-del-op', sessionId: sync.session_id, deviceId: 'desktop', deletionVersion: '1', stateVersion: '1', state: 'processing', action: RemoteDeletion.Delete, approvedGuard: guard },
+      target: { ...f.owner, serviceScope: 'test', deviceId: 'desktop', sessionId: sync.session_id, localSessionId: 'local', streamEpoch: 'stream-1' },
+      claim: { claimId: 'claim-1', claimToken: 'claim-token', deletionVersion: '1', leaseUntil: new Date(30000).toISOString() },
+      receipt,
+    };
+    expect(acknowledgeRemoteDeletionCompletion(f.store, claim, completion, 2500)).toBe(true);
+    const displayBefore = readRemoteDisplayDeletionHealth(f.db, f.publisher.ledger.db, {
+      owner: f.owner, targetId: 'test', deviceId: 'desktop', scope: f.context.scope,
+    }, 'local');
+    expect(displayBefore).toEqual({ confirmed: true, pending: true });
+
+    f.request.mockClear();
+    await f.controls();
+    expect(f.request).not.toHaveBeenCalled();
+    expect(f.publisher.ledger.pending(f.context.scope, 'control', 'local')).toEqual([]);
+    expect(f.publisher.ledger.pending(f.context.scope, 'live', 'local')).toEqual([]);
+    expect(f.publisher.ledger.db.prepare('SELECT 1 FROM availability_faults WHERE scope=? AND local_id=?').get(f.context.scope, 'local')).toBeUndefined();
+    expect(f.publisher.displayTransientHealth(f.context.scope).controlBackoff).toBe(false);
+    const displayAfter = readRemoteDisplayDeletionHealth(f.db, f.publisher.ledger.db, {
+      owner: f.owner, targetId: 'test', deviceId: 'desktop', scope: f.context.scope,
+    }, 'local');
+    expect(displayAfter).toEqual({ confirmed: true, pending: false });
+  });
+
+  it('reconciles a message restored with the same ID after version switch without REMOTE_CONTROL_DELETION_EVIDENCE_MISSING', async () => {
+    const f = fixture();
+    await f.controls();
+    // Edit branch: delete the original message so control facts record message.deleted:message.
+    f.store.transaction(() => f.db.prepare("DELETE FROM cowork_messages WHERE session_id='local' AND id='message'").run());
+    await f.controls();
+    const afterDelete = f.publisher.ledger.session(f.context.scope, 'local')!;
+    expect(Object.hasOwn(afterDelete.records, 'message.deleted:message')).toBe(true);
+
+    // Switch version back: re-insert the message with the exact same ID (sets deleted=0).
+    f.store.transaction(() => f.db.prepare("INSERT INTO cowork_messages VALUES('message','local','user','Restored',NULL,1,1)").run());
+    expect(f.db.prepare("SELECT 1 FROM remote_control_pending WHERE session_id='local' AND object_key='message.deleted:message'").get()).toBeUndefined();
+    // Also seed a legacy stale pending row as if the restore happened before the trigger fix.
+    f.db.prepare("INSERT INTO remote_control_pending VALUES('local','message.deleted:message',1)").run();
+
+    // Force a fresh reconciliation pass (as happens on app restart).
+    f.setContext({ ...f.context, routeEpoch: 2 });
+    f.request.mockClear();
+    for (let turn = 0; turn < 8; turn++) await f.controls();
+    expect(f.publisher.displayTransientHealth(f.context.scope).controlBackoff).toBe(false);
+    expect(f.db.prepare("SELECT 1 FROM remote_control_pending WHERE session_id='local' AND object_key='message.deleted:message'").get()).toBeUndefined();
+    expect(f.publisher.ledger.db.prepare('SELECT phase FROM availability_control_reconcile WHERE scope=? AND local_id=?')
+      .get(f.context.scope, 'local')).toEqual({ phase: 'complete' });
+
+    // Switching forward again deletes the message at a newer sourceObjectRevision and publishes it.
+    f.store.transaction(() => f.db.prepare("DELETE FROM cowork_messages WHERE session_id='local' AND id='message'").run());
+    f.request.mockClear();
+    for (let turn = 0; turn < 8; turn++) await f.controls();
+    const deletedFacts = f.request.mock.calls
+      .filter(call => call[0] === '/control/facts/batches')
+      .flatMap(call => call[2].facts)
+      .filter((fact: any) => fact.eventType === 'message.deleted' && fact.payload.messageId === 'message');
+    expect(deletedFacts).toHaveLength(1);
+    expect(deletedFacts[0].payload.sourceObjectRevision).toBe('4');
+
+    // Genuinely missing deletion evidence (no live row and no revision row) still fails closed.
+    f.db.prepare("DELETE FROM remote_live_revisions WHERE session_id='local' AND object_id='message'").run();
+    f.setContext({ ...f.context, routeEpoch: 3 });
+    await f.controls();
+    expect(f.publisher.displayTransientHealth(f.context.scope).controlBackoff).toBe(true);
+  });
+
   it('does not turn a recreated local ID or a changed remote target into a deletion proof', async () => {
     const f = await deletionFixture(); f.remove();
     f.db.prepare("UPDATE remote_sync SET session_id='another-task' WHERE local_id='local'").run();
@@ -1749,5 +2055,289 @@ describe('Agent icon availability facts', () => {
     expect(latest.batchId).not.toBe(pending.body.batchId);
     expect(agent.icon).toBeNull();
     expect(BigInt(agent.version)).toBeGreaterThan(BigInt(pendingAgent.version));
+  });
+});
+
+describe('control retry, wire budget, privacy loop breaker, and stale live run recovery', () => {
+  it('retryControl clears control backoff failures and wakes the publisher', async () => {
+    const f = fixture();
+    const normal = f.request.getMockImplementation()!;
+    f.request.mockImplementation(async (...args) => {
+      if (args[0] === '/sync/mode-activations') throw new Error('Offline');
+      return normal(...args);
+    });
+    await f.controls();
+    expect(f.publisher.displayTransientHealth(f.context.scope).controlBackoff).toBe(true);
+    const wake = vi.spyOn(f.publisher, 'wake');
+    expect(f.publisher.retryControl()).toBe(true);
+    expect(f.publisher.displayTransientHealth(f.context.scope).controlBackoff).toBe(false);
+    expect(wake).toHaveBeenCalledTimes(1);
+    expect(f.publisher.retryControl()).toBe(false);
+    f.request.mockImplementation(normal);
+    await f.controls();
+    expect(f.publisher.controlReady('local')).toBe(true);
+  });
+
+  it('enforces the 64 KiB control wire budget and retires unattempted oversized control fact batches', async () => {
+    const f = fixture();
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    // Pre-upgrade unattempted control batch exceeding the 64 KiB wire budget retires locally and repacks cleanly.
+    const hugeFacts = Array.from({ length: 12 }, (_, index) => ({
+      factSeq: String(index + 1),
+      eventType: 'run.updated',
+      payload: { run: { runId: `run-${index}`, status: 'failed', error: { code: 1, reason: 'FAILED', message: 'x'.repeat(6000) } } },
+    }));
+    f.publisher.ledger.saveRequest({
+      key: 'oversized-batch',
+      lane: 'control',
+      scope: f.context.scope,
+      localId: 'local',
+      method: 'POST',
+      pathname: '/control/facts/batches',
+      version: 3,
+      lookupVersion: 3,
+      attempted: false,
+      createdAt: Date.now(),
+      lookup: `/control/facts/batches/oversized-batch?sessionId=${encodeURIComponent(state.sessionId)}&writerGeneration=${encodeURIComponent(state.writerGeneration)}`,
+      body: {
+        mode: 'availability',
+        deviceId: f.context.deviceId,
+        sessionId: state.sessionId,
+        writerGeneration: state.writerGeneration,
+        controlEpoch: state.controlEpoch,
+        batchId: 'oversized-batch',
+        firstFactSeq: '1',
+        lastFactSeq: '12',
+        facts: hugeFacts,
+      },
+    });
+    f.request.mockClear();
+    await f.controls();
+    expect(f.publisher.ledger.request('oversized-batch')).toBeNull();
+    for (const call of f.request.mock.calls.filter(item => item[0] === '/control/facts/batches')) {
+      expect(Buffer.byteLength(JSON.stringify(call[2]))).toBeLessThanOrEqual(64 * 1024);
+    }
+    expect(f.publisher.displayTransientHealth(f.context.scope).controlBackoff).toBe(false);
+  });
+
+  it('quarantines a freshly encoded unsafe live projection without sealing or bumping revision infinitely', async () => {
+    const f = fixture();
+    await f.controls();
+    const beforeRev = (f.db.prepare("SELECT revision FROM remote_live_revisions WHERE object_id='message'").get() as { revision: number }).revision;
+    vi.spyOn((f.publisher as any).encoder, 'project').mockResolvedValue({
+      objectKind: 'message',
+      objectId: 'message',
+      sourceObjectRevision: String(beforeRev),
+      representation: 'complete',
+      payloadHash: '0'.repeat(64),
+      payload: { messageId: 'message', preview: 'api_key=raw-secret-leak', blocks: [{ blockId: 'b1', type: 'markdown', text: 'api_key=raw-secret-leak' }] },
+    });
+    await f.live();
+    await f.live();
+    const afterRev = (f.db.prepare("SELECT revision FROM remote_live_revisions WHERE object_id='message'").get() as { revision: number }).revision;
+    expect(afterRev).toBe(beforeRev);
+    expect(f.publisher.ledger.pending(f.context.scope, 'live', 'local')).toHaveLength(0);
+    expect(f.publisher.ledger.db.prepare("SELECT count(*) AS n FROM availability_faults WHERE object_key='message:message'").get()).toEqual({ n: 1 });
+    expect(f.request.mock.calls.filter(call => call[0] === '/sync/live-projections')).toHaveLength(0);
+  });
+
+  it('rebuilds a pre-upgrade sealed message containing quoted credentials once and publishes cleanly', async () => {
+    const f = fixture();
+    f.store.transaction(() => f.db.prepare("UPDATE cowork_messages SET content=? WHERE id='message'")
+      .run('{"api_key": "sk-secret", "model": "gpt-4"}'));
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    const rev = String((f.db.prepare("SELECT revision FROM remote_live_revisions WHERE object_id='message'").get() as { revision: number }).revision);
+    // Simulate a pre-upgrade sealed unattempted request produced by the old quote-stripping redactor.
+    const oldPayload = { messageId: 'message', preview: '{"api_key": [redacted], "model": "gpt-4"}', blocks: [{ blockId: 'b1', type: 'markdown', text: '{"api_key": [redacted], "model": "gpt-4"}' }] };
+    f.publisher.ledger.saveRequest({
+      key: 'legacy-quoted-pub',
+      lane: 'live',
+      scope: f.context.scope,
+      localId: 'local',
+      method: 'POST',
+      pathname: '/sync/live-projections',
+      version: 3,
+      lookupVersion: 3,
+      attempted: false,
+      createdAt: Date.now(),
+      lookup: `/sync/live-projections/legacy-quoted-pub?sessionId=${encodeURIComponent(state.sessionId)}&writerGeneration=${encodeURIComponent(state.writerGeneration)}`,
+      body: {
+        mode: 'availability',
+        deviceId: f.context.deviceId,
+        sessionId: state.sessionId,
+        writerGeneration: state.writerGeneration,
+        publicationId: 'legacy-quoted-pub',
+        objectKind: 'message',
+        objectId: 'message',
+        sourceObjectRevision: rev,
+        representation: 'complete',
+        policyVersion: '1',
+        payload: oldPayload,
+        payloadHash: payloadHash(oldPayload),
+      },
+    });
+    await f.live();
+    await f.live();
+    const published = f.request.mock.calls.find(call => call[0] === '/sync/live-projections')?.[2];
+    expect(published).toBeDefined();
+    expect(published.payload.preview).toBe('{"api_key": "[redacted]", "model": "gpt-4"}');
+    expect(f.publisher.ledger.db.prepare('SELECT count(*) AS n FROM availability_faults').get()).toEqual({ n: 0 });
+  });
+
+  it('resolves pre-upgrade sealed fork-inherited runId requests and requeues missing owned historical runs on LIVE_RUN_FACT_REQUIRED', async () => {
+    const f = fixture();
+    f.context.publicationResolutionSupported = true;
+    f.db.exec('ALTER TABLE cowork_sessions ADD COLUMN forked_at INTEGER;');
+    f.store.transaction(() => {
+      f.db.prepare("UPDATE cowork_sessions SET forked_at=10 WHERE id='local'").run();
+      f.db.prepare("UPDATE cowork_messages SET metadata=? WHERE id='message'").run(JSON.stringify({ remoteRunId: 'parent-run' }));
+    });
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    const rev = String((f.db.prepare("SELECT revision FROM remote_live_revisions WHERE object_id='message'").get() as { revision: number }).revision);
+    const stalePayload = { messageId: 'message', runId: 'parent-run', preview: 'Hello', blocks: [{ blockId: 'b1', type: 'markdown', text: 'Hello' }] };
+    f.publisher.ledger.saveRequest({
+      key: 'stale-fork-pub',
+      lane: 'live',
+      scope: f.context.scope,
+      localId: 'local',
+      method: 'POST',
+      pathname: '/sync/live-projections',
+      version: 3,
+      lookupVersion: 3,
+      attempted: true,
+      createdAt: Date.now(),
+      lookup: `/sync/live-projections/stale-fork-pub?sessionId=${encodeURIComponent(state.sessionId)}&writerGeneration=${encodeURIComponent(state.writerGeneration)}`,
+      body: {
+        mode: 'availability',
+        deviceId: f.context.deviceId,
+        sessionId: state.sessionId,
+        writerGeneration: state.writerGeneration,
+        publicationId: 'stale-fork-pub',
+        objectKind: 'message',
+        objectId: 'message',
+        sourceObjectRevision: rev,
+        representation: 'complete',
+        policyVersion: '1',
+        payload: stalePayload,
+        payloadHash: payloadHash(stalePayload),
+      },
+    });
+    const normal = f.request.getMockImplementation()!;
+    f.request.mockImplementation(async (...args) => {
+      const [pathname, , body] = args;
+      if (pathname.endsWith('/resolve')) {
+        const { mode: _mode, connectionGeneration: _connection, ...business } = body;
+        const publicationId = pathname.split('/')[3];
+        return { publicationId, sessionId: body.sessionId, writerGeneration: body.writerGeneration,
+          state: 'sealed_unpublished', sealId: 'seal-1', resolutionRequestHash: payloadHash({ ...business, publicationId }) };
+      }
+      return normal(...args);
+    });
+    await f.live();
+    await f.live();
+    expect(f.request.mock.calls.some(call => call[0] === '/sync/live-projections/stale-fork-pub/resolve')).toBe(true);
+    const rebuilt = f.request.mock.calls.find(call => call[0] === '/sync/live-projections')?.[2];
+    expect(rebuilt?.payload.runId).toBeNull();
+
+    // Locally owned historical run missing on server: 409 LIVE_RUN_FACT_REQUIRED enqueues run.updated into remote_control_pending.
+    f.store.put('runHistory:local:hist-run', { runId: 'hist-run', status: 'succeeded', startedAt: new Date(15).toISOString(), finishedAt: new Date(16).toISOString() });
+    f.store.transaction(() => f.db.prepare("INSERT INTO cowork_messages VALUES('m2','local','assistant','Done',?,20,2)")
+      .run(JSON.stringify({ remoteRunId: 'hist-run' })));
+    f.request.mockImplementation(async (...args) => {
+      if (args[0] === '/sync/live-projections' && args[2].objectId === 'm2') {
+        throw Object.assign(new Error('run missing'), { httpStatus: 409, code: 47003, data: { reason: 'DEVICE_NOT_READY', reasonDetail: 'LIVE_RUN_FACT_REQUIRED' } });
+      }
+      return normal(...args);
+    });
+    await f.live();
+    expect(f.db.prepare("SELECT 1 FROM remote_control_pending WHERE session_id='local' AND object_key='run.updated:hist-run'").get()).toBeDefined();
+  });
+
+  it('silently isolates non-actionable local control data errors without surfacing controlBackoff', async () => {
+    const f = fixture();
+    await f.controls();
+    // Inject a >32 KiB pending approval so availabilityControlSnapshot throws REMOTE_CONTROL_CHECKPOINT_BUDGET.
+    f.store.put('approval:local:oversized', { approvalId: 'oversized', runId: 'r1', status: 'pending', summary: 'x'.repeat(40000) });
+    f.store.db.prepare("INSERT OR REPLACE INTO remote_control_pending VALUES('local','approval.updated:oversized',99)").run();
+    f.store.db.prepare("UPDATE remote_control_revisions SET revision=99 WHERE session_id='local'").run();
+    await f.controls();
+    expect(f.publisher.displayTransientHealth(f.context.scope).controlBackoff).toBe(false);
+    expect(f.publisher.sessionHealth('local')?.lanes.recovery).toBe(RemoteSyncLaneStatus.Idle);
+  });
+
+  it('recovers unowned LIVE_RUN_FACT_REQUIRED without forked_at when resolution is supported, or backs off silently when unsupported', async () => {
+    const f = fixture();
+    f.context.publicationResolutionSupported = true;
+    f.store.transaction(() => f.db.prepare("UPDATE cowork_messages SET metadata=? WHERE id='message'")
+      .run(JSON.stringify({ remoteRunId: 'missing-run' })));
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    const rev = String((f.db.prepare("SELECT revision FROM remote_live_revisions WHERE object_id='message'").get() as { revision: number }).revision);
+    const stalePayload = { messageId: 'message', runId: 'missing-run', preview: 'Hello', blocks: [{ blockId: 'b1', type: 'markdown', text: 'Hello' }] };
+    f.publisher.ledger.saveRequest({
+      key: 'unowned-run-pub',
+      lane: 'live',
+      scope: f.context.scope,
+      localId: 'local',
+      method: 'POST',
+      pathname: '/sync/live-projections',
+      version: 3,
+      lookupVersion: 3,
+      attempted: true,
+      createdAt: Date.now(),
+      lookup: `/sync/live-projections/unowned-run-pub?sessionId=${encodeURIComponent(state.sessionId)}&writerGeneration=${encodeURIComponent(state.writerGeneration)}`,
+      body: {
+        mode: 'availability',
+        deviceId: f.context.deviceId,
+        sessionId: state.sessionId,
+        writerGeneration: state.writerGeneration,
+        publicationId: 'unowned-run-pub',
+        objectKind: 'message',
+        objectId: 'message',
+        sourceObjectRevision: rev,
+        representation: 'complete',
+        policyVersion: '1',
+        payload: stalePayload,
+        payloadHash: payloadHash(stalePayload),
+      },
+    });
+    const normal = f.request.getMockImplementation()!;
+    f.request.mockImplementation(async (...args) => {
+      const [pathname, , body] = args;
+      if (pathname === '/sync/live-projections' && body.publicationId === 'unowned-run-pub') {
+        throw Object.assign(new Error('run missing'), { httpStatus: 409, code: 47003, data: { reason: 'DEVICE_NOT_READY', reasonDetail: 'LIVE_RUN_FACT_REQUIRED' } });
+      }
+      if (pathname.endsWith('/resolve')) {
+        const { mode: _mode, connectionGeneration: _connection, ...business } = body;
+        const publicationId = pathname.split('/')[3];
+        return { publicationId, sessionId: body.sessionId, writerGeneration: body.writerGeneration,
+          state: 'sealed_unpublished', sealId: 'seal-unowned', resolutionRequestHash: payloadHash({ ...business, publicationId }) };
+      }
+      return normal(...args);
+    });
+    await f.live();
+    await f.live();
+    expect(f.request.mock.calls.some(call => call[0] === '/sync/live-projections/unowned-run-pub/resolve')).toBe(true);
+    const rebuilt = f.request.mock.calls.find(call => call[0] === '/sync/live-projections' && call[2].publicationId !== 'unowned-run-pub')?.[2];
+    expect(rebuilt?.payload.runId).toBeNull();
+
+    // Without publicationResolutionSupported, unowned 409 LIVE_RUN_FACT_REQUIRED backs off silently instead of raising liveBackoff.
+    const f2 = fixture();
+    f2.context.publicationResolutionSupported = false;
+    f2.store.transaction(() => f2.db.prepare("UPDATE cowork_messages SET metadata=? WHERE id='message'")
+      .run(JSON.stringify({ remoteRunId: 'missing-run-2' })));
+    await f2.controls();
+    const normal2 = f2.request.getMockImplementation()!;
+    f2.request.mockImplementation(async (...args) => {
+      if (args[0] === '/sync/live-projections') {
+        throw Object.assign(new Error('run missing'), { httpStatus: 409, code: 47003, data: { reason: 'DEVICE_NOT_READY', reasonDetail: 'LIVE_RUN_FACT_REQUIRED' } });
+      }
+      return normal2(...args);
+    });
+    await f2.live();
+    expect(f2.publisher.displayTransientHealth(f2.context.scope).liveBackoff).toBe(false);
   });
 });

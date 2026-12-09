@@ -1,25 +1,39 @@
+import { EventEmitter } from 'node:events';
+
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { AgentId, AgentOwnerKind } from '../shared/agent/constants';
+import { AgentId, AgentOwnerKind, SubagentCollaborationMode } from '../shared/agent/constants';
+import { DshPermissionPreset, RetainedImPlatform } from '../shared/dshEngine/hostConstants';
 import {
   OWNERSHIP_BATCH_SOURCE,
+  OwnershipBatchBusyReason,
+  OwnershipBatchIneligibleReason,
   OwnershipBatchScope,
   OwnershipBatchStatus,
   OwnershipErrorCode,
   OwnershipLegacyPromptDecision,
+  OwnershipTargetKind,
 } from '../shared/ownership/constants';
 import type { OwnershipBatchProgressEvent } from '../shared/ownership/types';
-import type { RemoteOwner } from '../shared/remote/constants';
+import { RemoteHistoryRestore, type RemoteOwner, RemoteRunStatus } from '../shared/remote/constants';
 import { AgentOwnerStore } from './agentOwnership';
+import type { CoworkMessage, CoworkSession } from './coworkStore';
+import { DshImAttachmentKind, DshImInboundHandler } from './im/dshImInboundHandler';
+import { IMStore } from './im/imStore';
+import type { CoworkContinueOptions } from './libs/agentEngine/types';
+import { DSH_REMOTE_BINDING_VERSION } from './libs/dsh/dshRemoteTurnEvidence';
 import {
   type BatchAssociationKvPort,
   type BatchOwnershipActor,
   OwnershipBatchAssociationService,
 } from './ownershipBatchAssociation';
 import { OwnershipOperationGate } from './ownershipOperationGate';
+import { assertImCommandSessionActor, imAutomationSourceId } from './remote/automationOwnership';
 import { RemoteStore } from './remote/remoteStore';
 import { RemoteTaskSyncState } from './remote/remoteTaskSyncState';
+
+vi.mock('electron', () => ({ app: { getAppPath: () => process.cwd(), getPath: () => '/tmp' } }));
 
 const alicePersonal: RemoteOwner = { userId: 'alice', scopeKey: 'personal' };
 const aliceEnterprise: RemoteOwner = { userId: 'alice', scopeKey: 'enterprise:42' };
@@ -31,7 +45,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function createFixture() {
+function createFixture(options: { probeOwnershipClaimSupported?: () => Promise<boolean> } = {}) {
   const db = new Database(':memory:');
   databases.push(db);
   db.exec(`
@@ -79,6 +93,9 @@ function createFixture() {
     gate,
     isCloudSyncEnabled: () => cloudSyncEnabled,
     isOwnershipClaimSupported: () => ownershipClaimSupported,
+    ...(options.probeOwnershipClaimSupported
+      ? { probeOwnershipClaimSupported: options.probeOwnershipClaimSupported }
+      : {}),
     onProgress: event => { progressEvents.push(event); },
     afterChunkCommit,
     afterBatchCommit,
@@ -136,7 +153,7 @@ function createFixture() {
 }
 
 describe('OwnershipBatchAssociationService', () => {
-  it('computes legacy summary counts, gates shouldPrompt on cloudSyncEnabled, and isolates prompt decisions per account/space', () => {
+  it('computes legacy summary counts, gates shouldPrompt on cloudSyncEnabled, and isolates prompt decisions per account/space', async () => {
     const f = createFixture();
     const now = f.getNow();
     f.createSession('recent-main', { agentId: AgentId.Main, updatedAt: now - 5 * 86_400_000 });
@@ -145,7 +162,7 @@ describe('OwnershipBatchAssociationService', () => {
     f.createSession('already-owned', { agentId: AgentId.Main, owner: alicePersonal, updatedAt: now - 1000 });
     f.createSession('foreign-owned', { agentId: AgentId.Main, owner: bobPersonal, updatedAt: now - 1000 });
 
-    const summary = f.service.getLegacySummary();
+    const summary = await f.service.getLegacySummary();
     expect(summary).toMatchObject({
       unassociatedSessionCount: 3,
       recent30DaysSessionCount: 2,
@@ -155,18 +172,18 @@ describe('OwnershipBatchAssociationService', () => {
     });
 
     f.setCloudSyncEnabled(false);
-    expect(f.service.getLegacySummary().shouldPrompt).toBe(false);
+    expect((await f.service.getLegacySummary()).shouldPrompt).toBe(false);
     f.setCloudSyncEnabled(true);
 
     // Dismissing personal space only affects personal space, NOT enterprise space
     f.service.dismissLegacyPrompt({ accountGeneration: 'gen-1' });
-    expect(f.service.getLegacySummary()).toMatchObject({
+    expect(await f.service.getLegacySummary()).toMatchObject({
       decision: OwnershipLegacyPromptDecision.Dismissed,
       shouldPrompt: false,
     });
 
     f.setActor({ owner: aliceEnterprise, generation: 'gen-2', scopeLabel: 'Enterprise', isEnterpriseScope: true });
-    expect(f.service.getLegacySummary()).toMatchObject({
+    expect(await f.service.getLegacySummary()).toMatchObject({
       decision: null,
       shouldPrompt: true,
     });
@@ -178,7 +195,7 @@ describe('OwnershipBatchAssociationService', () => {
     f.createSession('m2', { agentId: AgentId.Main });
     f.createSession('w1', { agentId: 'writer' });
 
-    const preview = f.service.previewBatch({
+    const preview = await f.service.previewBatch({
       scope: OwnershipBatchScope.AgentTasks,
       agentId: AgentId.Main,
       includeItems: true,
@@ -211,7 +228,7 @@ describe('OwnershipBatchAssociationService', () => {
     f.createSession('old-1', { agentId: AgentId.Main, updatedAt: now - 45 * 86_400_000 });
     f.createSession('old-2', { agentId: AgentId.Main, updatedAt: now - 90 * 86_400_000 });
 
-    const recentPreview = f.service.previewBatch({ scope: OwnershipBatchScope.Recent30Days });
+    const recentPreview = await f.service.previewBatch({ scope: OwnershipBatchScope.Recent30Days });
     expect(recentPreview).toMatchObject({ eligible: true, eligibleSessionCount: 1 });
     const recentResult = await f.service.commitBatch({
       planId: recentPreview.planId,
@@ -222,7 +239,7 @@ describe('OwnershipBatchAssociationService', () => {
     expect(recentResult.committedSessionIds).toEqual(['recent-1']);
     expect(f.remote.owner('old-1')).toBeNull();
 
-    const selectedPreview = f.service.previewBatch({
+    const selectedPreview = await f.service.previewBatch({
       scope: OwnershipBatchScope.Selected,
       sessionIds: ['old-2'],
     });
@@ -252,10 +269,20 @@ describe('OwnershipBatchAssociationService', () => {
     expect(release).not.toBeNull();
 
     try {
-      const preview = f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
+      const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
       expect(preview.eligible).toBe(true);
       expect(preview.skippedBusyCount).toBe(2);
       expect(preview.skippedIneligibleCount).toBe(1);
+      expect(preview.skippedIneligibleSessionCount).toBe(1);
+      expect(preview.skippedIneligibleAgentCount).toBe(0);
+      expect(preview.skippedBusyItems?.map(item => item.id).sort()).toEqual(['busy-gated', 'busy-running']);
+      expect(preview.skippedIneligibleItems).toEqual([
+        expect.objectContaining({
+          kind: OwnershipTargetKind.Task,
+          id: 'orphan',
+          reason: OwnershipBatchIneligibleReason.IncompleteHistory,
+        }),
+      ]);
 
       const result = await f.service.commitBatch({
         planId: preview.planId,
@@ -283,7 +310,7 @@ describe('OwnershipBatchAssociationService', () => {
     f.createSession('w-task-1', { agentId: 'writer' });
     f.createSession('m-task-1', { agentId: AgentId.Main });
 
-    const preview = f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy, includeItems: true });
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy, includeItems: true });
     expect(preview).toMatchObject({
       eligible: true,
       eligibleSessionCount: 2,
@@ -305,6 +332,79 @@ describe('OwnershipBatchAssociationService', () => {
     expect(f.agentOwnership.get('writer')?.ownerKind).toBe(AgentOwnerKind.Anonymous);
   });
 
+  it('probes server capability during previewBatch when anonymous custom agents exist and commits them when supported', async () => {
+    const probe = vi.fn(async () => true);
+    const f = createFixture({ probeOwnershipClaimSupported: probe });
+    f.setCloudSyncEnabled(false);
+    f.setOwnershipClaimSupported(false); // sync check stale/false, async probe confirms server supports it
+    f.createSession('w-task-1', { agentId: 'writer' });
+    f.createSession('m-task-1', { agentId: AgentId.Main });
+
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy, includeItems: true });
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(preview).toMatchObject({
+      eligible: true,
+      eligibleSessionCount: 2,
+      eligibleAgentCount: 2, // writer + empty-agent
+      deferredAgentCount: 0,
+    });
+
+    const result = await f.service.commitBatch({
+      planId: preview.planId,
+      planVersion: preview.planVersion,
+      accountGeneration: preview.accountGeneration,
+      requestId: 'req-probed-1',
+    });
+    expect(result.status).toBe(OwnershipBatchStatus.Completed);
+    expect(result.deferredAgentIds).toEqual([]);
+    expect(result.committedAgentIds.sort()).toEqual(['empty-agent', 'writer']);
+    expect(result.committedSessionIds.sort()).toEqual(['m-task-1', 'w-task-1']);
+  });
+
+  it('skips capability probe when scope contains no anonymous custom agents', async () => {
+    const probe = vi.fn(async () => true);
+    const f = createFixture({ probeOwnershipClaimSupported: probe });
+    f.createSession('m-task-1', { agentId: AgentId.Main });
+
+    const preview = await f.service.previewBatch({
+      scope: OwnershipBatchScope.AgentTasks,
+      agentId: AgentId.Main,
+    });
+    expect(preview.eligible).toBe(true);
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it('aborts previewBatch with AccountChanged if actor switches while probing capability', async () => {
+    let resolveProbe!: (supported: boolean) => void;
+    const probe = vi.fn(() => new Promise<boolean>(resolve => { resolveProbe = resolve; }));
+    const f = createFixture({ probeOwnershipClaimSupported: probe });
+    f.createSession('w-task-1', { agentId: 'writer' });
+
+    const pending = f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
+    await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(1));
+    f.setActor({ owner: bobPersonal, generation: 'gen-2' });
+    resolveProbe(true);
+
+    const preview = await pending;
+    expect(preview.eligible).toBe(false);
+    expect(preview.reason).toBe(OwnershipErrorCode.AccountChanged);
+  });
+
+  it('falls back to sync claim support if probeOwnershipClaimSupported rejects', async () => {
+    const probe = vi.fn(async () => { throw new Error('probe failed'); });
+    const f = createFixture({ probeOwnershipClaimSupported: probe });
+    f.setOwnershipClaimSupported(true);
+    f.createSession('w-task-1', { agentId: 'writer' });
+
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(preview).toMatchObject({
+      eligible: true,
+      eligibleAgentCount: 2,
+      deferredAgentCount: 0,
+    });
+  });
+
   it('commits >25 sessions across multiple chunks, emits progress, replays idempotently, and aborts remaining chunks on account change', async () => {
     const f = createFixture();
     const now = f.getNow();
@@ -315,7 +415,7 @@ describe('OwnershipBatchAssociationService', () => {
       });
     }
 
-    const preview = f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
     expect(preview.eligibleSessionCount).toBe(30);
 
     const result = await f.service.commitBatch({
@@ -351,7 +451,7 @@ describe('OwnershipBatchAssociationService', () => {
     f2.afterChunkCommit.mockImplementationOnce(() => {
       f2.setActor({ owner: bobPersonal, generation: 'gen-bob' });
     });
-    const preview2 = f2.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
+    const preview2 = await f2.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
     const aborted = await f2.service.commitBatch({
       planId: preview2.planId,
       planVersion: preview2.planVersion,
@@ -368,10 +468,20 @@ describe('OwnershipBatchAssociationService', () => {
     expect(remainingAnonymous).toBe(5);
   });
 
+  it('rejects a history plan previewed before the installation identity was detached', async () => {
+    const f = createFixture();
+    f.createSession('old', { agentId: AgentId.Main });
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
+    f.remote.put(RemoteHistoryRestore.NamespaceKey, 'new-installation');
+    await expect(f.service.commitBatch({ planId: preview.planId, planVersion: preview.planVersion,
+      accountGeneration: preview.accountGeneration, requestId: 'before-recovery' })).rejects.toThrow(OwnershipErrorCode.PlanChanged);
+    expect(f.remote.owner('old')).toBeNull();
+  });
+
   it('rejects commitBatch when accountGeneration has changed since preview', async () => {
     const f = createFixture();
     f.createSession('m1', { agentId: AgentId.Main });
-    const preview = f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
     f.setActor({ generation: 'gen-2' });
     await expect(f.service.commitBatch({
       planId: preview.planId,
@@ -438,7 +548,7 @@ describe('OwnershipBatchAssociationService', () => {
       f.remote.assignNew('alice-synced', alicePersonal, 'local_create', undefined, null, true);
     });
 
-    const summary = f.service.getLegacySummary();
+    const summary = await f.service.getLegacySummary();
     expect(summary).toMatchObject({
       unassociatedSessionCount: 2, // alice-local-main + alice-local-agent-task (not bob-local-task, not alice-synced)
       unassociatedAgentCount: 3, // writer + empty-agent (anonymous) + local-agent (local-only owned by Alice)
@@ -451,7 +561,7 @@ describe('OwnershipBatchAssociationService', () => {
     // Even when server does NOT support agent_ownership_claim_v1, already-owned local-only custom agents
     // can be opted into cloud sync directly, while truly anonymous agents (writer, empty-agent) stay deferred.
     f.setOwnershipClaimSupported(false);
-    const preview = f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy, includeItems: true });
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy, includeItems: true });
     expect(preview).toMatchObject({
       eligible: true,
       eligibleSessionCount: 2,
@@ -480,5 +590,718 @@ describe('OwnershipBatchAssociationService', () => {
     // Bob's local-only data stays untouched.
     expect(f.remote.sync('bob-local-task')).toBeNull();
     expect(f.agentOwnership.get('bob-local-agent')?.cloudSyncEnabled).toBe(false);
+  });
+
+  it('separates ineligible agents from ineligible sessions, classifies busy approval states, and resolves cross-agent subtasks in AllLegacy', async () => {
+    const f = createFixture();
+    // Main root spawns a child under anonymous custom agent `writer` -> AllLegacy should elevate both!
+    f.createSession('main-root', { agentId: AgentId.Main, title: 'Main Root' });
+    f.createSession('writer-child', { agentId: 'writer', parentId: 'main-root', title: 'Writer Child' });
+    f.linkSubagent('main-root', 'writer-child', 'writer');
+    f.createSession('writer-own', { agentId: 'writer', title: 'Writer Own' });
+
+    // A separate anonymous custom agent `broken-agent` owns a session belonging to Bob -> agent blocked with ForeignOwnership
+    f.agentOwnership.transaction(() => {
+      f.db.prepare("INSERT INTO agents VALUES('broken-agent', 'Broken Agent', 1, 1, '[]')").run();
+      f.agentOwnership.assignNew('broken-agent', null);
+    });
+    f.createSession('broken-bob', { agentId: 'broken-agent', owner: bobPersonal, title: 'Bob Task' });
+    f.createSession('broken-anon', { agentId: 'broken-agent', title: 'Anon Under Broken' });
+
+    // Session waiting for approval via remote_state pending approval
+    f.createSession('waiting-approval', { agentId: AgentId.Main, title: 'Need Approval' });
+    f.remote.put('approval:waiting-approval:req-1', { status: 'pending', runId: 'run-1' });
+
+    // Orphan session -> IncompleteHistory
+    f.createSession('orphan-1', { agentId: AgentId.Main, title: 'Orphan Task' });
+    f.db.prepare("INSERT INTO remote_sync(local_id, session_id) VALUES ('orphan-1', 'srv-orphan-1')").run();
+
+    const summary = await f.service.getLegacySummary();
+    expect(summary.ineligibleSessionCount).toBe(1);
+    expect(summary.ineligibleAgentCount).toBe(1);
+    expect(summary.syncableSessionCount).toBe(summary.unassociatedSessionCount - 1);
+    expect(summary.syncableAgentCount).toBe(summary.unassociatedAgentCount - 1);
+
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy, includeItems: true });
+    expect(preview.eligible).toBe(true);
+    expect(preview.eligibleAgentCount).toBe(2); // writer (resolved via AllLegacy cross-agent) + empty-agent
+    expect(preview.skippedBusyCount).toBe(1);
+    expect(preview.skippedBusyItems).toEqual([
+      expect.objectContaining({
+        kind: OwnershipTargetKind.Task,
+        id: 'waiting-approval',
+        title: 'Need Approval',
+        reason: OwnershipBatchBusyReason.WaitingApproval,
+      }),
+    ]);
+    expect(preview.skippedIneligibleSessionCount).toBe(1);
+    expect(preview.skippedIneligibleAgentCount).toBe(1);
+    expect(preview.skippedIneligibleCount).toBe(2);
+    expect(preview.skippedIneligibleItems).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        kind: OwnershipTargetKind.Agent,
+        id: 'broken-agent',
+        reason: OwnershipBatchIneligibleReason.ForeignOwnership,
+      }),
+      expect.objectContaining({
+        kind: OwnershipTargetKind.Task,
+        id: 'orphan-1',
+        reason: OwnershipBatchIneligibleReason.IncompleteHistory,
+      }),
+    ]));
+
+    // Committing AllLegacy commits main-root + writer-child first, then elevates writer cleanly!
+    const result = await f.service.commitBatch({
+      planId: preview.planId,
+      planVersion: preview.planVersion,
+      accountGeneration: preview.accountGeneration,
+      requestId: 'req-cross-agent-1',
+    });
+    expect(result.committedAgentIds.sort()).toEqual(['empty-agent', 'writer']);
+    expect(result.committedSessionIds).toEqual(expect.arrayContaining(['main-root', 'writer-child', 'writer-own', 'broken-anon']));
+    expect(f.agentOwnership.get('writer')?.ownerKind).toBe(AgentOwnerKind.Owned);
+  });
+
+  it('does not truncate custom preview groups at 500 items and evaluates 2,000+ legacy sessions quickly with delegation allowlists', async () => {
+    const f = createFixture();
+    const now = f.getNow();
+    const customAgents: string[] = [];
+    f.agentOwnership.transaction(() => {
+      for (let a = 0; a < 10; a += 1) {
+        const id = `custom-${a}`;
+        customAgents.push(id);
+        f.db.prepare("INSERT INTO agents VALUES(?, ?, 1, 1, '[]')").run(id, `Custom ${a}`);
+        f.agentOwnership.assignNew(id, null);
+      }
+    });
+    // Main delegates to all 10 custom agents (previously caused 10 * 2000 * 2 full scans of remote_state!)
+    f.db.prepare('UPDATE agents SET subagent_allow_agent_ids=? WHERE id=?')
+      .run(JSON.stringify(customAgents), AgentId.Main);
+
+    f.remote.transaction(() => {
+      const insertSession = f.db.prepare('INSERT INTO cowork_sessions VALUES (?,?,?,?,?,?,?,?)');
+      const insertState = f.db.prepare('INSERT INTO remote_state VALUES (?,?)');
+      for (let i = 0; i < 2000; i += 1) {
+        const sid = `bulk-${String(i).padStart(4, '0')}`;
+        const agentId = i < 1800 ? AgentId.Main : customAgents[i % customAgents.length];
+        insertSession.run(sid, `Task ${i}`, agentId, null, 'idle', now - i * 1000, now - i * 1000, '/workspace');
+        if (i < 500) {
+          insertState.run(`control:${sid}`, JSON.stringify({ v: 1 }));
+        }
+      }
+    });
+
+    const start = Date.now();
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy, includeItems: true });
+    const elapsedMs = Date.now() - start;
+
+    expect(preview.eligible).toBe(true);
+    expect(preview.eligibleSessionCount).toBe(2000);
+    const totalListedTasks = (preview.groups ?? []).reduce((sum, group) => sum + group.tasks.length, 0);
+    expect(totalListedTasks).toBe(2000);
+    expect(elapsedMs).toBeLessThan(2000);
+  });
+
+  it('sets shouldPrompt to false when only permanently ineligible legacy records exist', async () => {
+    const f = createFixture();
+    // Remove default anonymous custom agents from fixture so only the orphan session remains
+    f.agentOwnership.transaction(() => {
+      f.db.prepare("UPDATE agent_ownership SET deleted_at=1 WHERE agent_id IN ('writer', 'empty-agent')").run();
+    });
+    f.createSession('only-orphan', { agentId: AgentId.Main });
+    f.db.prepare("INSERT INTO remote_sync(local_id, session_id) VALUES ('only-orphan', 'srv-only-orphan')").run();
+
+    const summary = await f.service.getLegacySummary();
+    expect(summary.unassociatedSessionCount).toBe(1);
+    expect(summary.syncableSessionCount).toBe(0);
+    expect(summary.ineligibleSessionCount).toBe(1);
+    expect(summary.shouldPrompt).toBe(false);
+  });
+
+  it('elevates multi-agent cross-agent chains with legacy inline subagents and flushes agent-only chunks', async () => {
+    const f = createFixture();
+    f.agentOwnership.transaction(() => {
+      f.db.prepare("INSERT INTO agents VALUES('translator', 'Translator', 1, 1, '[]')").run();
+      f.agentOwnership.assignNew('translator', null);
+      f.db.prepare("INSERT INTO agents VALUES('publisher', 'Publisher', 1, 1, '[]')").run();
+      f.agentOwnership.assignNew('publisher', null);
+    });
+    // Translator has a legacy inline subagent run (`child_cowork_session_id = NULL`, task label in `agent_id`)
+    // AND spawns a cross-agent child session under `publisher`.
+    f.createSession('t-root', { agentId: 'translator', title: 'Translate Article' });
+    f.db.prepare(`INSERT INTO subagent_runs (id, parent_session_id, child_cowork_session_id, agent_id, status, session_key)
+      VALUES ('inline-1', 't-root', NULL, 'translate_bun_part1', 'done', 'agent:translator:subagent:uuid-1')`).run();
+    f.createSession('p-child', { agentId: 'publisher', parentId: 't-root', title: 'Publish Blog' });
+    f.linkSubagent('t-root', 'p-child', 'publisher');
+
+    const flushedAgents: string[] = [];
+    const unsubscribe = f.agentOwnership.subscribe(agentId => flushedAgents.push(agentId));
+    try {
+      const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy, includeItems: true });
+      expect(preview.eligible).toBe(true);
+      expect(preview.skippedIneligibleCount).toBe(0);
+      expect(preview.eligibleAgentCount).toBe(4); // translator + publisher + writer + empty-agent
+
+      const result = await f.service.commitBatch({
+        planId: preview.planId,
+        planVersion: preview.planVersion,
+        accountGeneration: preview.accountGeneration,
+        requestId: 'req-multi-agent-chain',
+      });
+      expect(result.status).toBe(OwnershipBatchStatus.Completed);
+      expect(result.committedAgentIds).toEqual(expect.arrayContaining(['translator', 'publisher']));
+      expect(result.committedSessionIds.sort()).toEqual(['p-child', 't-root']);
+      expect(f.agentOwnership.get('translator')?.ownerKind).toBe(AgentOwnerKind.Owned);
+      expect(f.agentOwnership.get('publisher')?.ownerKind).toBe(AgentOwnerKind.Owned);
+      // Even though `publisher` commits in its own layer-1 chunk with 0 new sessions, flushChanges() must fire!
+      expect(flushedAgents).toEqual(expect.arrayContaining(['translator', 'publisher']));
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('elevates custom agents scoped to Recent30Days and partial Selected sessions without pulling unselected older tasks', async () => {
+    const f = createFixture();
+    const now = f.getNow();
+    f.createSession('w-recent', { agentId: 'writer', title: 'Recent Writer', updatedAt: now - 2 * 86_400_000 });
+    f.createSession('w-old', { agentId: 'writer', title: 'Old Writer', updatedAt: now - 60 * 86_400_000 });
+
+    const recentPreview = await f.service.previewBatch({ scope: OwnershipBatchScope.Recent30Days, includeItems: true });
+    expect(recentPreview).toMatchObject({
+      eligible: true,
+      eligibleSessionCount: 1,
+      eligibleAgentCount: 1, // writer elevated without pulling w-old!
+    });
+    const recentResult = await f.service.commitBatch({
+      planId: recentPreview.planId,
+      planVersion: recentPreview.planVersion,
+      accountGeneration: recentPreview.accountGeneration,
+      requestId: 'req-recent-scoped-agent',
+    });
+    expect(recentResult.committedSessionIds).toEqual(['w-recent']);
+    expect(recentResult.committedAgentIds).toEqual(['writer']);
+    expect(f.remote.owner('w-recent')).toEqual(alicePersonal);
+    expect(f.remote.owner('w-old')).toBeNull();
+    expect(f.agentOwnership.get('writer')?.ownerKind).toBe(AgentOwnerKind.Owned);
+
+    // Partial Selected scope with a second custom agent: selecting 1 of 2 tasks elevates the agent without pulling the 2nd task
+    f.agentOwnership.transaction(() => {
+      f.db.prepare("INSERT INTO agents VALUES('designer', 'Designer', 1, 1, '[]')").run();
+      f.agentOwnership.assignNew('designer', null);
+    });
+    f.createSession('d-1', { agentId: 'designer', title: 'Design 1', updatedAt: now - 40 * 86_400_000 });
+    f.createSession('d-2', { agentId: 'designer', title: 'Design 2', updatedAt: now - 50 * 86_400_000 });
+
+    const selectedPreview = await f.service.previewBatch({
+      scope: OwnershipBatchScope.Selected,
+      sessionIds: ['d-1'],
+      agentIds: ['designer'],
+      includeItems: true,
+    });
+    expect(selectedPreview).toMatchObject({
+      eligible: true,
+      eligibleSessionCount: 1,
+      eligibleAgentCount: 1,
+    });
+    const selectedResult = await f.service.commitBatch({
+      planId: selectedPreview.planId,
+      planVersion: selectedPreview.planVersion,
+      accountGeneration: selectedPreview.accountGeneration,
+      requestId: 'req-selected-scoped-agent',
+    });
+    expect(selectedResult.committedSessionIds).toEqual(['d-1']);
+    expect(selectedResult.committedAgentIds).toEqual(['designer']);
+    expect(f.remote.owner('d-1')).toEqual(alicePersonal);
+    expect(f.remote.owner('d-2')).toBeNull();
+    expect(f.agentOwnership.get('designer')?.ownerKind).toBe(AgentOwnerKind.Owned);
+  });
+
+  it('elevates a custom agent and its healthy sessions when an unrelated sibling session is corrupt/orphan', async () => {
+    const f = createFixture();
+    f.createSession('w-healthy', { agentId: 'writer', title: 'Healthy Task' });
+    f.createSession('w-orphan', { agentId: 'writer', title: 'Corrupt Orphan' });
+    f.db.prepare("INSERT INTO remote_sync(local_id, session_id) VALUES ('w-orphan', 'srv-w-orphan')").run();
+
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy, includeItems: true });
+    expect(preview.eligible).toBe(true);
+    expect(preview.eligibleSessionCount).toBe(1);
+    expect(preview.eligibleAgentCount).toBe(2); // writer + empty-agent
+    expect(preview.skippedIneligibleSessionCount).toBe(1);
+    expect(preview.skippedIneligibleAgentCount).toBe(0);
+
+    const result = await f.service.commitBatch({
+      planId: preview.planId,
+      planVersion: preview.planVersion,
+      accountGeneration: preview.accountGeneration,
+      requestId: 'req-partial-corrupt-agent',
+    });
+    expect(result.status).toBe(OwnershipBatchStatus.Completed);
+    expect(result.skippedIneligibleCount).toBe(1);
+    expect(result.committedSessionIds).toEqual(['w-healthy']);
+    expect(result.committedAgentIds.sort()).toEqual(['empty-agent', 'writer']);
+    expect(f.remote.owner('w-healthy')).toEqual(alicePersonal);
+    expect(f.remote.owner('w-orphan')).toBeNull();
+    expect(f.agentOwnership.get('writer')?.ownerKind).toBe(AgentOwnerKind.Owned);
+  });
+
+  it('reports localOnlyOwnedSessionCount and localOnlyOwnedAgentCount in getLegacySummary', async () => {
+    const f = createFixture();
+    f.agentOwnership.transaction(() => {
+      f.db.prepare("INSERT INTO agents VALUES('local-off-agent', 'Local Off Agent', 1, 1, '[]')").run();
+      f.agentOwnership.assignNew('local-off-agent', alicePersonal, { syncEnabled: false });
+    });
+    f.createSession('anon-task', { agentId: AgentId.Main });
+    const now = f.getNow();
+    f.remote.transaction(() => {
+      f.db.prepare('INSERT INTO cowork_sessions VALUES (?,?,?,?,?,?,?,?)')
+        .run('local-off-1', 'Local Off 1', AgentId.Main, null, 'idle', now - 1100, now - 1000, '/workspace');
+      f.remote.assignNew('local-off-1', alicePersonal, 'local_create', undefined, undefined, false);
+      f.db.prepare('INSERT INTO cowork_sessions VALUES (?,?,?,?,?,?,?,?)')
+        .run('local-off-2', 'Local Off 2', 'local-off-agent', null, 'idle', now - 1100, now - 1000, '/workspace');
+      f.remote.assignNew('local-off-2', alicePersonal, 'local_create', undefined, undefined, false);
+    });
+
+    const summary = await f.service.getLegacySummary();
+    expect(summary.unassociatedSessionCount).toBe(3);
+    expect(summary.localOnlyOwnedSessionCount).toBe(2);
+    expect(summary.localOnlyOwnedAgentCount).toBe(1);
+  });
+
+  it('commits legacy deleted-subagent delegations and dashboard task-slug children while still blocking foreign deleted subagents', async () => {
+    const f = createFixture();
+    f.agentOwnership.transaction(() => {
+      f.db.prepare("INSERT INTO agents VALUES('deleted-anon', 'Deleted Anon', 1, 1, '[]')").run();
+      f.agentOwnership.assignNew('deleted-anon', null);
+      f.db.prepare("DELETE FROM agents WHERE id='deleted-anon'").run();
+
+      f.db.prepare("INSERT INTO agents VALUES('bob-deleted', 'Bob Deleted', 1, 1, '[]')").run();
+      f.agentOwnership.assignNew('bob-deleted', bobPersonal);
+      f.db.prepare("DELETE FROM agents WHERE id='bob-deleted'").run();
+    });
+
+    // 1. Pre-ownership deleted custom agent delegation under main (no row in agent_ownership)
+    f.createSession('main-pre-ownership', { agentId: AgentId.Main, title: 'Pre-ownership Deleted Subagent' });
+    f.db.prepare(`INSERT INTO subagent_runs (id, parent_session_id, child_cowork_session_id, agent_id, status, session_key)
+      VALUES ('run-pre', 'main-pre-ownership', NULL, '13138723-1ee0-43cf-8ea8-82cbd20bcfd0', 'done', 'agent:13138723-1ee0-43cf-8ea8-82cbd20bcfd0:subagent:uuid-1')`).run();
+
+    // 2. Post-ownership deleted anonymous custom agent delegation under main
+    f.createSession('main-deleted-anon', { agentId: AgentId.Main, title: 'Deleted Anonymous Subagent' });
+    f.db.prepare(`INSERT INTO subagent_runs (id, parent_session_id, child_cowork_session_id, agent_id, status, session_key)
+      VALUES ('run-anon', 'main-deleted-anon', NULL, 'deleted-anon', 'done', 'agent:deleted-anon:subagent:uuid-2')`).run();
+
+    // 3. Legacy dashboard child session whose agent_id holds a task slug under custom agent `writer`
+    f.createSession('writer-parent', { agentId: 'writer', title: 'Update AI Timelines' });
+    f.createSession('writer-child', { agentId: 'update-ai-timelines', parentId: 'writer-parent', title: 'Dashboard Child' });
+    f.db.prepare(`INSERT INTO subagent_runs (id, parent_session_id, child_cowork_session_id, agent_id, status, session_key)
+      VALUES ('run-dash', 'writer-parent', 'writer-child', 'update-ai-timelines', 'done', 'agent:writer:dashboard:uuid-3')`).run();
+
+    // 4. Foreign deleted custom agent delegation must remain strictly blocked
+    f.createSession('main-foreign-deleted', { agentId: AgentId.Main, title: 'Foreign Deleted Subagent' });
+    f.db.prepare(`INSERT INTO subagent_runs (id, parent_session_id, child_cowork_session_id, agent_id, status, session_key)
+      VALUES ('run-bob', 'main-foreign-deleted', NULL, 'bob-deleted', 'done', 'agent:bob-deleted:subagent:uuid-4')`).run();
+
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy, includeItems: true });
+    expect(preview.eligible).toBe(true);
+    expect(preview.eligibleSessionCount).toBe(4); // main-pre-ownership, main-deleted-anon, writer-parent, writer-child
+    expect(preview.eligibleAgentCount).toBe(2); // writer, empty-agent
+    expect(preview.skippedIneligibleSessionCount).toBe(1);
+    expect(preview.skippedIneligibleItems).toEqual([
+      expect.objectContaining({
+        id: 'main-foreign-deleted',
+        reason: OwnershipBatchIneligibleReason.AgentUnavailable,
+      }),
+    ]);
+
+    const result = await f.service.commitBatch({
+      planId: preview.planId,
+      planVersion: preview.planVersion,
+      accountGeneration: preview.accountGeneration,
+      requestId: 'req-legacy-subagents',
+    });
+    // Pre-excluded ineligible records do not downgrade a clean commit of all planned items to Partial.
+    expect(result.status).toBe(OwnershipBatchStatus.Completed);
+    expect(result.committedSessionIds.sort()).toEqual([
+      'main-deleted-anon',
+      'main-pre-ownership',
+      'writer-child',
+      'writer-parent',
+    ]);
+    expect(result.skippedIneligibleCount).toBe(1);
+    expect(f.remote.owner('main-foreign-deleted')).toBeNull();
+  });
+
+  it('snapshots createBusyChecker once per batch evaluation instead of repeating global busy checks per task', async () => {
+    const f = createFixture();
+    for (let i = 0; i < 8; i += 1) {
+      f.createSession(`main-task-${i}`, { agentId: AgentId.Main });
+    }
+    const perCheck = vi.fn((resources: { sessionIds: string[] }) => resources.sessionIds.includes('main-task-2'));
+    const createBusyChecker = vi.fn(() => perCheck);
+    const liveIsBusy = vi.fn(() => false);
+    const batchService = new OwnershipBatchAssociationService({
+      store: {
+        remote: f.remote,
+        agentOwnership: f.agentOwnership,
+        runSessionTransaction: <T>(op: () => T): T => f.remote.transaction(op),
+      },
+      kv: { get: () => undefined, set: () => undefined },
+      actor: () => ({
+        owner: alicePersonal,
+        generation: 'gen-1',
+        label: 'Alice',
+        scopeLabel: 'Personal',
+        isEnterpriseScope: false,
+      }),
+      gate: f.gate,
+      isBusy: liveIsBusy,
+      createBusyChecker,
+      isCloudSyncEnabled: () => true,
+      isOwnershipClaimSupported: () => true,
+    });
+
+    const summary = await batchService.getLegacySummary();
+    expect(summary.unassociatedSessionCount).toBe(8);
+    expect(summary.syncableSessionCount).toBe(8);
+    expect(createBusyChecker).toHaveBeenCalledTimes(1);
+    expect(liveIsBusy).not.toHaveBeenCalled();
+
+    const preview = await batchService.previewBatch({ scope: OwnershipBatchScope.AllLegacy, includeItems: false });
+    expect(preview.eligibleSessionCount).toBe(7);
+    expect(preview.skippedBusyCount).toBe(1);
+    expect(createBusyChecker).toHaveBeenCalledTimes(2);
+    expect(liveIsBusy).not.toHaveBeenCalled();
+  });
+
+  it('sorts zero-task custom agents by agent updatedAt and supports agent-only Selected commits', async () => {
+    const f = createFixture();
+    f.db.prepare('UPDATE agent_ownership SET updated_at=? WHERE agent_id=?').run(500, 'writer');
+    f.db.prepare('UPDATE agent_ownership SET updated_at=? WHERE agent_id=?').run(9_000, 'empty-agent');
+    f.createSession('writer-old', { agentId: 'writer', updatedAt: 1_000 });
+
+    const allPreview = await f.service.previewBatch({
+      scope: OwnershipBatchScope.AllLegacy,
+      includeItems: true,
+    });
+    expect(allPreview.eligible).toBe(true);
+    expect(allPreview.groups?.map(group => group.agentId)).toEqual(['empty-agent', 'writer']);
+
+    // Selecting ONLY the custom agent without its unassociated tasks syncs the agent config alone
+    const agentOnlyPreview = await f.service.previewBatch({
+      scope: OwnershipBatchScope.Selected,
+      sessionIds: [],
+      agentIds: ['writer'],
+      includeItems: false,
+    });
+    expect(agentOnlyPreview.eligible).toBe(true);
+    expect(agentOnlyPreview.eligibleAgentCount).toBe(1);
+    expect(agentOnlyPreview.eligibleSessionCount).toBe(0);
+
+    const result = await f.service.commitBatch({
+      planId: agentOnlyPreview.planId,
+      planVersion: agentOnlyPreview.planVersion,
+      accountGeneration: agentOnlyPreview.accountGeneration,
+      requestId: 'req-agent-only-selected',
+    });
+    expect(result.status).toBe(OwnershipBatchStatus.Completed);
+    expect(result.committedAgentIds).toEqual(['writer']);
+    expect(result.committedSessionIds).toEqual([]);
+    expect(f.agentOwnership.get('writer')?.ownerKind).toBe(AgentOwnerKind.Owned);
+    expect(f.agentOwnership.get('writer')?.cloudSyncEnabled).toBe(true);
+    expect(f.remote.owner('writer-old')).toBeNull();
+  });
+});
+
+
+it.each([RetainedImPlatform.Feishu, RetainedImPlatform.WeCom, RetainedImPlatform.Popo])(
+  'resumes the original %s route after a batch claim only in its owning account and space',
+  async platform => {
+    const f = createFixture();
+    const agentId = platform === RetainedImPlatform.Feishu ? AgentId.Main : 'writer';
+    const sessionId = 'existing-im-session';
+    f.createSession(sessionId, { agentId });
+    const imStore = new IMStore(f.db);
+    const event = { platform, instanceId: 'bot', agentId, chatId: 'peer', text: 'continue' };
+    imStore.createSessionMapping('direct:peer', `${platform}:bot`, sessionId, agentId);
+    const messages: CoworkMessage[] = [];
+    const session: CoworkSession = {
+      id: sessionId, title: 'original', cwd: '/tmp', agentId, messages, status: 'idle',
+      pinned: false, systemPrompt: '', executionMode: 'auto', claudeSessionId: null,
+      activeSkillIds: [], createdAt: 1, updatedAt: 1,
+    };
+    let actor: RemoteOwner | null = alicePersonal;
+    let switchDuringTurn = false;
+    const runtime = Object.assign(new EventEmitter(), {
+      startSession: vi.fn(),
+      continueSession: vi.fn(async (id: string, _prompt: string, options?: CoworkContinueOptions) => {
+        options?.checkAccount?.();
+        messages.push({ id: String(messages.length), type: 'assistant', content: 'reply', timestamp: 1 });
+        if (switchDuringTurn) {
+          actor = bobPersonal;
+          expect(() => options?.checkAccount?.()).toThrow();
+        }
+        runtime.emit('complete', id);
+      }),
+    });
+    const createSession = vi.fn();
+    const sendReply = vi.fn(async () => ({}));
+    const handler = new DshImInboundHandler({
+      coworkStore: { remote: f.remote, remoteCreationOwner: () => actor, agentOwnership: f.agentOwnership,
+        getSession: id => id === sessionId ? session : null, createSession, updateSession: vi.fn() },
+      imStore, runtime, sendReply, getDefaultCwd: () => '/tmp',
+      transcribeVoice: async () => {
+        imStore.deleteSessionMapping('direct:peer', `${platform}:bot`, agentId);
+        return 'transcribed';
+      },
+    });
+    await handler.enqueue(event);
+    expect(sendReply).toHaveBeenCalledTimes(1);
+
+    const plan = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
+    const result = await f.service.commitBatch({ planId: plan.planId, planVersion: plan.planVersion,
+      accountGeneration: plan.accountGeneration, requestId: 'claim-im-history' });
+    expect(result.committedSessionIds).toContain(sessionId);
+    for (actor of [bobPersonal, aliceEnterprise, null]) await handler.enqueue(event);
+    expect(runtime.continueSession).toHaveBeenCalledTimes(1);
+    actor = alicePersonal;
+    await handler.enqueue(event);
+    expect(runtime.continueSession).toHaveBeenLastCalledWith(sessionId, event.text,
+      expect.objectContaining({ checkAccount: expect.any(Function) }));
+    expect(sendReply).toHaveBeenCalledTimes(2);
+    expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({ chatId: event.chatId, text: 'reply' }));
+
+    switchDuringTurn = true;
+    await handler.enqueue(event);
+    expect(runtime.continueSession).toHaveBeenCalledTimes(3);
+    expect(sendReply).toHaveBeenCalledTimes(2);
+    expect(createSession).not.toHaveBeenCalled();
+    const sourceId = imAutomationSourceId(platform, event.instanceId);
+    expect(f.remote.sourceOwner(sourceId)).toBeNull();
+    actor = alicePersonal;
+    await handler.enqueue({ ...event, text: '', attachments: [{ kind: DshImAttachmentKind.Voice, dataBase64: 'YQ==' }] });
+    expect(createSession).not.toHaveBeenCalled();
+    expect(runtime.continueSession).toHaveBeenCalledTimes(3);
+    imStore.createSessionMapping('direct:peer', `${platform}:bot`, sessionId, agentId);
+    f.remote.bindSource(sourceId, bobPersonal);
+    await handler.enqueue(event);
+    expect(runtime.continueSession).toHaveBeenCalledTimes(3);
+    expect(sendReply).toHaveBeenCalledTimes(2);
+    handler.dispose();
+  },
+);
+
+it.each([
+  RetainedImPlatform.Popo,
+  RetainedImPlatform.WeCom,
+  RetainedImPlatform.Feishu,
+  RetainedImPlatform.DingTalk,
+  RetainedImPlatform.QQ,
+])(
+  'authorizes /model and /mode commands on claimed %s sessions only for the owning account',
+  async platform => {
+    const f = createFixture();
+    f.db.exec('CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT)');
+    const agentId = AgentId.Main;
+    const sessionId = 'claimed-im-command-session';
+    f.createSession(sessionId, { agentId });
+    const imStore = new IMStore(f.db);
+    const baseEvent = { platform, instanceId: 'bot', agentId, chatId: 'peer', text: '' };
+    imStore.createSessionMapping('direct:peer', `${platform}:bot`, sessionId, agentId);
+    const session: CoworkSession = {
+      id: sessionId, title: 'original', cwd: '/tmp', agentId, messages: [], status: 'idle',
+      pinned: false, systemPrompt: '', executionMode: 'auto', claudeSessionId: null,
+      activeSkillIds: [], createdAt: 1, updatedAt: 1,
+    };
+
+    const plan = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
+    const result = await f.service.commitBatch({
+      planId: plan.planId,
+      planVersion: plan.planVersion,
+      accountGeneration: plan.accountGeneration,
+      requestId: `claim-im-command-${platform}`,
+    });
+    expect(result.committedSessionIds).toContain(sessionId);
+    expect(f.remote.sourceOwner(imAutomationSourceId(platform, 'bot'))).toBeNull();
+
+    let actor: RemoteOwner | null = alicePersonal;
+    let switchDuringModelPatch = false;
+    const coworkStore = {
+      remote: f.remote,
+      remoteCreationOwner: () => actor,
+      agentOwnership: f.agentOwnership,
+      getSession: (id: string) => (id === sessionId ? session : null),
+      createSession: vi.fn(),
+      updateSession: vi.fn(),
+    };
+    const appliedModels: string[] = [];
+    const resetCalls: string[] = [];
+    const appliedPresets: DshPermissionPreset[] = [];
+    const replies: string[] = [];
+    const handler = new DshImInboundHandler({
+      coworkStore,
+      imStore,
+      runtime: Object.assign(new EventEmitter(), {
+        startSession: vi.fn(),
+        continueSession: vi.fn(),
+      }),
+      sendReply: async params => {
+        replies.push(params.text);
+        return {};
+      },
+      getDefaultCwd: () => '/tmp',
+      listAvailableModels: () => [
+        { ref: 'lobsterai-server/yd-fast', label: '快速' },
+      ],
+      applyModelSelection: async (targetSessionId, entry, context) => {
+        assertImCommandSessionActor(coworkStore, targetSessionId, context);
+        if (switchDuringModelPatch) {
+          actor = bobPersonal;
+          assertImCommandSessionActor(coworkStore, targetSessionId, context);
+        }
+        appliedModels.push(entry.ref);
+        return { displayLabel: entry.label };
+      },
+      resetModelToDefault: async (targetSessionId, context) => {
+        assertImCommandSessionActor(coworkStore, targetSessionId, context);
+        resetCalls.push(targetSessionId);
+      },
+      setPermissionPreset: async (preset, targetSessionId, context) => {
+        assertImCommandSessionActor(coworkStore, targetSessionId, context);
+        appliedPresets.push(preset);
+      },
+    });
+
+    await handler.enqueue({ ...baseEvent, text: '/model yd-fast' });
+    expect(appliedModels).toEqual(['lobsterai-server/yd-fast']);
+
+    await handler.enqueue({ ...baseEvent, text: '/model default' });
+    expect(resetCalls).toEqual([sessionId]);
+
+    await handler.enqueue({ ...baseEvent, text: '/mode workspace-write' });
+    expect(appliedPresets).toEqual([DshPermissionPreset.WorkspaceWrite]);
+
+    // Switching account mid-command must reject the post-check.
+    switchDuringModelPatch = true;
+    await handler.enqueue({ ...baseEvent, text: '/model yd-fast' });
+    expect(appliedModels).toHaveLength(1);
+    expect(replies.at(-1)).toContain('IM session ownership changed');
+
+    // Another account cannot run /model on Alice's claimed session.
+    switchDuringModelPatch = false;
+    actor = bobPersonal;
+    await handler.enqueue({ ...baseEvent, text: '/model yd-fast' });
+    expect(appliedModels).toHaveLength(1);
+
+    handler.dispose();
+  },
+);
+
+describe('legacy reconciling runs and delegation-source idle attribution', () => {
+  it('does not let retired OpenClaw reconciling runs or stalled unknown inbox entries on main or retained agent sessions block custom agents', async () => {
+    const f = createFixture();
+    // Main delegates to writer and empty-agent, and holds an already-owned historical OpenClaw reconciling run + unknown inbox zombie.
+    f.db.prepare('UPDATE agents SET subagent_allow_agent_ids=? WHERE id=?')
+      .run(JSON.stringify(['writer', 'empty-agent']), AgentId.Main);
+    f.createSession('legacy-main', { agentId: AgentId.Main, owner: alicePersonal, title: 'Old Main Task' });
+    f.remote.beginRun('legacy-main', 'run-openclaw-main', 'cmd-openclaw-main');
+    f.remote.updateRun('legacy-main', RemoteRunStatus.Reconciling);
+    f.remote.put('gatewayRun:legacy-main', {
+      remoteRunId: 'run-openclaw-main',
+      runId: 'gateway-old',
+      sessionKey: 'agent:main:lobsterai:legacy-main',
+      gatewayBootId: 'openclaw-retired-boot-uuid',
+    });
+    f.remote.put('inbox:cmd-openclaw-main', {
+      owner: alicePersonal,
+      localSessionId: 'legacy-main',
+      remoteSessionId: 'srv-legacy-main',
+      runId: 'run-openclaw-main',
+      state: 'executing',
+      executionTarget: { agentId: AgentId.Main },
+      command: { commandId: 'cmd-openclaw-main', status: 'unknown', statusVersion: '3' },
+    });
+
+    // Writer also has an already-owned retained session with a retired OpenClaw reconciling run.
+    f.createSession('retained-writer', { agentId: 'writer', owner: alicePersonal, title: 'Retained Writer Task' });
+    f.remote.beginRun('retained-writer', 'run-openclaw-writer');
+    f.remote.updateRun('retained-writer', RemoteRunStatus.Reconciling);
+    f.remote.put('gatewayRun:retained-writer', {
+      remoteRunId: 'run-openclaw-writer',
+      runId: 'gateway-writer-old',
+      sessionKey: 'agent:writer:lobsterai:retained-writer',
+      gatewayBootId: 'openclaw-retired-boot-uuid',
+    });
+
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy, includeItems: true });
+    expect(preview.eligible).toBe(true);
+    expect(preview.eligibleAgentCount).toBe(2);
+    expect(preview.skippedBusyCount).toBe(0);
+
+    const committed = await f.service.commitBatch({
+      planId: preview.planId,
+      planVersion: preview.planVersion,
+      accountGeneration: preview.accountGeneration,
+      requestId: 'req-retired-openclaw-unblocked',
+    });
+    expect(committed.status).toBe(OwnershipBatchStatus.Completed);
+    expect(committed.committedAgentIds.sort()).toEqual(['empty-agent', 'writer']);
+  });
+
+  it('ignores stale subagent_allow_agent_ids on delegation sources whose collaboration mode is disabled', async () => {
+    const f = createFixture();
+    f.db.exec(`ALTER TABLE agents ADD COLUMN subagent_collaboration_mode TEXT NOT NULL DEFAULT '${SubagentCollaborationMode.All}'`);
+    f.db.prepare('UPDATE agents SET subagent_allow_agent_ids=?, subagent_collaboration_mode=? WHERE id=?')
+      .run(JSON.stringify(['writer', 'empty-agent']), SubagentCollaborationMode.Disabled, AgentId.Main);
+
+    // Even with an actively running session on main, disabled collaboration means main cannot delegate to writer/empty-agent.
+    f.createSession('active-main', { agentId: AgentId.Main, owner: alicePersonal, status: 'running', title: 'Live Main Task' });
+    f.remote.beginRun('active-main', 'run-live-main');
+
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy, includeItems: true });
+    expect(preview.eligible).toBe(true);
+    expect(preview.eligibleAgentCount).toBe(2);
+    expect(preview.skippedBusyCount).toBe(0);
+  });
+
+  it('classifies live DSH reconciling runs as PendingRecovery and attributes the blocking session on blocked custom agents', async () => {
+    const f = createFixture();
+    f.db.prepare('UPDATE agents SET subagent_allow_agent_ids=? WHERE id=?')
+      .run(JSON.stringify(['writer', 'empty-agent']), AgentId.Main);
+    f.createSession('dsh-reconciling', { agentId: AgentId.Main, owner: alicePersonal, title: 'Pending DSH Task' });
+    f.db.exec('ALTER TABLE cowork_sessions ADD COLUMN claude_session_id TEXT');
+    f.remote.transaction(() => {
+      f.db.prepare('UPDATE cowork_sessions SET claude_session_id=? WHERE id=?')
+        .run('dsh:session-live-1', 'dsh-reconciling');
+    });
+    f.remote.beginRun('dsh-reconciling', 'run-dsh-live');
+    f.remote.updateRun('dsh-reconciling', RemoteRunStatus.Reconciling);
+    f.remote.put('gatewayRun:dsh-reconciling', {
+      remoteRunId: 'run-dsh-live',
+      runId: 'req-dsh-1',
+      sessionKey: 'session-live-1',
+      gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+    });
+
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy, includeItems: true });
+    expect(preview.eligible).toBe(false);
+    expect(preview.reason).toBe(OwnershipErrorCode.ResourceBusy);
+    expect(preview.skippedBusyCount).toBe(2);
+    expect(preview.skippedBusyItems).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        kind: OwnershipTargetKind.Agent,
+        id: 'writer',
+        reason: OwnershipBatchBusyReason.PendingRecovery,
+        blockingSessionId: 'dsh-reconciling',
+        blockingSessionTitle: 'Pending DSH Task',
+        blockingAgentId: AgentId.Main,
+      }),
+      expect.objectContaining({
+        kind: OwnershipTargetKind.Agent,
+        id: 'empty-agent',
+        reason: OwnershipBatchBusyReason.PendingRecovery,
+        blockingSessionId: 'dsh-reconciling',
+        blockingSessionTitle: 'Pending DSH Task',
+        blockingAgentId: AgentId.Main,
+      }),
+    ]));
   });
 });

@@ -14,6 +14,7 @@ import {
   encodeAgentAvatarIcon,
   SubagentCollaborationMode,
 } from '../shared/agent';
+import { CoworkSessionSource } from '../shared/cowork/constants';
 import { OpenClawCronRunMetadataKey } from '../shared/cowork/openclawCronSessionKey';
 import { ModelThinkingLevel } from '../shared/providers/modelThinking';
 
@@ -24,10 +25,14 @@ vi.mock('electron', () => ({
   },
 }));
 
+import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
 import { DB_FILENAME } from './appConstants';
 import { CoworkStore } from './coworkStore';
+import { buildExternalDshMessageId,DshExternalMessagePartKind } from './libs/agentEngine/dshExternalEventTranslator';
 import { deriveForkToolUseId } from './libs/coworkForkToolUseIds';
-import { FORK_TOOL_USE_ID_REPAIR_KEY, SqliteStore } from './sqliteStore';
+import { LocalDshSessionBindingStore } from './libs/dsh/localDshSessionBindingStore';
+import { LocalDshSessionDeletions } from './libs/dsh/localDshSessionDeletions';
+import { EXTERNAL_SESSION_ORDER_REPAIR_KEY, FORK_TOOL_USE_ID_REPAIR_KEY, SqliteStore } from './sqliteStore';
 
 let tempDirs: string[] = [];
 
@@ -96,6 +101,140 @@ const createLegacyDatabase = (userDataPath: string): void => {
 
   db.close();
 };
+
+test.each(['unbound', 'compaction-only', 'continued'] as const)(
+  'repairs legacy DSH journal rediscovery without deleting native files or user messages (%s)',
+  async (state) => {
+    const dataPath = createTempUserDataPath();
+    const sqlite = await SqliteStore.create(dataPath);
+    const db = sqlite.getDatabase();
+    const store = new CoworkStore(db);
+    const bindings = new LocalDshSessionBindingStore(db);
+    const deletions = new LocalDshSessionDeletions(db);
+    try {
+      const retiredDshId = 'retired-journal';
+      const currentDshId = 'current-journal';
+      const original = store.createSession('Existing work', dataPath);
+      const historyId = buildExternalDshMessageId(retiredDshId, 6, DshExternalMessagePartKind.User);
+      store.addMessage(original.id, { type: 'user', content: 'Retained conversation' }, 1000, { id: historyId });
+      store.updateSession(original.id, { claudeSessionId: 'dsh:' + retiredDshId });
+      expect(store.suppressLegacyDshReimport(retiredDshId, [historyId], null)).toBe(false);
+      store.updateSession(original.id, { claudeSessionId: 'dsh:' + currentDshId });
+      bindings.upsertBinding({ coworkSessionId: original.id, dshSessionId: currentDshId });
+
+      let importedId: string | null = null;
+      if (state !== 'unbound') {
+        const imported = store.createSession('Old journal', dataPath, '', 'local', [], 'main', '', {
+          source: CoworkSessionSource.DshExternal,
+        });
+        importedId = imported.id;
+        store.updateSession(importedId, { claudeSessionId: 'dsh:' + retiredDshId });
+        bindings.upsertBinding({ coworkSessionId: importedId, dshSessionId: retiredDshId });
+        store.addMessage(importedId, { type: 'system', content: '', metadata: { kind: CoworkSystemMessageKind.ContextCompaction } });
+        if (state === 'continued') store.addMessage(importedId, { type: 'user', content: 'Independent follow-up' });
+      }
+
+      expect(store.suppressLegacyDshReimport(retiredDshId, [historyId], importedId)).toBe(state !== 'continued');
+      expect(deletions.has(retiredDshId)).toBe(state !== 'continued');
+      expect(bindings.getByDshSessionId(retiredDshId)?.coworkSessionId).toBe(state === 'continued' ? importedId : undefined);
+      expect(bindings.getByDshSessionId(currentDshId)?.coworkSessionId).toBe(original.id);
+      expect(store.getMessage(original.id, historyId)?.content).toBe('Retained conversation');
+      if (importedId) {
+        if (state === 'continued') {
+          expect(store.getSession(importedId)?.messages.at(-1)?.content).toBe('Independent follow-up');
+        } else {
+          expect(store.getSession(importedId)).toBeNull();
+        }
+      }
+      const removeFiles = vi.fn();
+      await deletions.cleanFiles(removeFiles);
+      await bindings.cleanExcludedFiles(removeFiles);
+      expect(bindings.listPendingFileCleanupSessionIds()).toEqual([]);
+      expect(removeFiles).not.toHaveBeenCalled();
+    } finally {
+      sqlite.close();
+    }
+  },
+);
+
+test('restores historical external session order once and preserves later conversations and pins', async () => {
+  const dataPath = createTempUserDataPath();
+  const initial = await SqliteStore.create(dataPath);
+  const db = initial.getDatabase();
+  const store = new CoworkStore(db);
+  const create = (title: string, source: CoworkSessionSource, updatedAt?: number) =>
+    store.createSession(title, dataPath, '', 'local', [], 'main', '', { source, updatedAt });
+
+  const historical = create('Imported', CoworkSessionSource.DshExternal);
+  store.addMessage(historical.id, { type: 'user', content: 'first' }, 1000);
+  store.addMessage(historical.id, { type: 'user', content: 'second' }, 2000);
+  store.addMessage(historical.id, { type: 'assistant', content: 'reply' }, 2100);
+  store.updateSession(historical.id, { status: 'error' });
+  store.setSessionPinned(historical.id, true);
+  const pinOrder = store.getSession(historical.id)?.pinOrder;
+
+  const continued = create('Continued', CoworkSessionSource.DshExternal);
+  const later = continued.createdAt + 86_400_000;
+  store.addMessage(continued.id, { type: 'user', content: 'follow-up' }, later);
+  const desktop = create('Desktop', CoworkSessionSource.Desktop);
+  store.addMessage(desktop.id, { type: 'user', content: 'old prompt' }, 1500);
+  store.updateSession(desktop.id, { status: 'completed' });
+  const desktopTime = store.getSession(desktop.id)?.updatedAt;
+  const freshImport = create('New import', CoworkSessionSource.DshExternal, 3000);
+  expect(store.getSession(freshImport.id)?.updatedAt).toBe(3000);
+  initial.delete(EXTERNAL_SESSION_ORDER_REPAIR_KEY);
+  initial.close();
+
+  const upgraded = await SqliteStore.create(dataPath);
+  const repaired = new CoworkStore(upgraded.getDatabase());
+  expect(repaired.getSession(historical.id)).toMatchObject({
+    updatedAt: 2000, status: 'error', pinned: true, pinOrder, totalMessages: 3,
+  });
+  expect(repaired.getSession(continued.id)?.updatedAt).toBe(later);
+  expect(repaired.getSession(desktop.id)?.updatedAt).toBe(desktopTime);
+  const byActivity = repaired.listSessions(10, 0, 'main', { pinnedFirst: false }).map(row => row.id);
+  expect(byActivity).toEqual([continued.id, desktop.id, freshImport.id, historical.id]);
+  expect(repaired.listSessions()[0]?.id).toBe(historical.id);
+  expect(upgraded.get(EXTERNAL_SESSION_ORDER_REPAIR_KEY)).toBe('1');
+  repaired.updateSession(historical.id, { status: 'running' });
+  const liveTime = repaired.getSession(historical.id)?.updatedAt;
+  expect(liveTime).toBeGreaterThan(2000);
+  upgraded.close();
+
+  const reopened = await SqliteStore.create(dataPath);
+  expect(new CoworkStore(reopened.getDatabase()).getSession(historical.id)?.updatedAt).toBe(liveTime);
+  reopened.close();
+});
+
+test('keeps startup available and retries a rolled-back external order repair', async () => {
+  const dataPath = createTempUserDataPath();
+  const initial = await SqliteStore.create(dataPath);
+  const cowork = new CoworkStore(initial.getDatabase());
+  const session = cowork.createSession('Imported', dataPath, '', 'local', [], 'main', '', {
+    source: CoworkSessionSource.DshExternal,
+  });
+  cowork.addMessage(session.id, { type: 'user', content: 'history' }, 1000);
+  cowork.updateSession(session.id, { status: 'error' });
+  const previousTime = cowork.getSession(session.id)?.updatedAt;
+  initial.delete(EXTERNAL_SESSION_ORDER_REPAIR_KEY);
+  initial.getDatabase().exec(`
+    CREATE TRIGGER fail_order_marker BEFORE INSERT ON kv
+    WHEN NEW.key = '${EXTERNAL_SESSION_ORDER_REPAIR_KEY}'
+    BEGIN SELECT RAISE(ABORT, 'interrupted repair'); END
+  `);
+  initial.close();
+
+  const interrupted = await SqliteStore.create(dataPath);
+  expect(interrupted.get(EXTERNAL_SESSION_ORDER_REPAIR_KEY)).toBeUndefined();
+  expect(new CoworkStore(interrupted.getDatabase()).getSession(session.id)?.updatedAt).toBe(previousTime);
+  interrupted.getDatabase().exec('DROP TRIGGER fail_order_marker');
+  interrupted.close();
+
+  const retried = await SqliteStore.create(dataPath);
+  expect(retried.get(EXTERNAL_SESSION_ORDER_REPAIR_KEY)).toBe('1');
+  expect(new CoworkStore(retried.getDatabase()).getSession(session.id)?.updatedAt).toBe(1000);
+  retried.close();
+});
 
 test('model inheritance migration preserves legacy expert choices and survives a restart after opting in', async () => {
   const userDataPath = createTempUserDataPath();

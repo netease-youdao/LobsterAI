@@ -1,6 +1,6 @@
 import { CoworkTurnOutcome, getCoworkTurnOutcome } from '../../../../shared/cowork/turnOutcome';
 import { type CoworkSessionStatus, CoworkSessionStatusValue } from '../../../types/cowork';
-import { type ConversationTurn, isModelChangeMessage } from '../messageDisplayUtils';
+import { type ConversationTurn, isModelChangeMessage, isSessionResetMessage } from '../messageDisplayUtils';
 
 interface TurnSpeechContext {
   isLastTurn: boolean;
@@ -15,7 +15,7 @@ export function getLastMessageSpeechTurnIndex(turns: ConversationTurn[]): number
   for (let index = turns.length - 1; index >= 0; index -= 1) {
     const turn = turns[index];
     if (turn.userMessage || turn.assistantItems.length === 0
-      || !turn.assistantItems.every(item => item.type === 'system' && isModelChangeMessage(item.message))) return index;
+      || !turn.assistantItems.every(item => item.type === 'system' && (isModelChangeMessage(item.message) || isSessionResetMessage(item.message)))) return index;
   }
   return -1;
 }

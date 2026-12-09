@@ -13,10 +13,13 @@ import { isSkillName } from '@deepseek-ai/dsh-skill';
 import {
   AGENT_RULES_POLICY_PROMPT,
   assembleWorkspacePersona,
+  buildStandingRulesReminder,
   buildWebSearchRoutingGuidance,
   DEFAULT_AGENT_ID,
   discoverLobsterSkills,
   isDefaultLobsterAgentPreset,
+  MAX_RECENT_SESSION_RULE_UPDATES,
+  MAX_SESSION_UPDATE_CHARS,
   MEMORY_WRITE_POLICY_PROMPT,
   parseSkillFrontmatter,
   readTextCached,
@@ -35,6 +38,61 @@ export const inject = ['systemPrompt', 'skills'];
 
 export function apply(ctx) {
   const state = getHostState(ctx);
+  /** @type {WeakMap<object, string[]>} */
+  const sessionRuleUpdates = new WeakMap();
+  /** @type {WeakSet<object>} */
+  const sessionRulesReplaced = new WeakSet();
+
+  const recordSessionRuleUpdate = (session, summary) => {
+    if (!session || typeof summary !== 'string') return;
+    const compact = summary.replace(/\s+/g, ' ').trim();
+    if (!compact) return;
+    const bounded = compact.length > MAX_SESSION_UPDATE_CHARS
+      ? `${compact.slice(0, MAX_SESSION_UPDATE_CHARS - 1)}…`
+      : compact;
+    const list = sessionRuleUpdates.get(session) ?? [];
+    const existingIdx = list.indexOf(bounded);
+    if (existingIdx >= 0) list.splice(existingIdx, 1);
+    list.push(bounded);
+    while (list.length > MAX_RECENT_SESSION_RULE_UPDATES) {
+      list.shift();
+    }
+    sessionRuleUpdates.set(session, list);
+  };
+
+  const sessionHasCompactionCheckpoint = (session) => {
+    const nodes = session?.surface?.nodes;
+    if (!Array.isArray(nodes) || typeof session.eventAt !== 'function') return false;
+    for (let i = nodes.length - 1; i >= 0; i -= 1) {
+      const ev = session.eventAt(nodes[i]);
+      if (
+        ev?.type === 'compaction/summary'
+        || (ev?.type === 'user/message' && ev?.data?.source?.kind === 'compact-checkpoint')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Track successful in-session memory/rule saves so newly recorded rules are
+  // immediately anchored via KV-cache-safe runtime context on the next step.
+  ctx.on('tools/result', (exec, result) => {
+    if (!exec?.agent?.session || result?.isError) return;
+    const args = exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : null;
+    if (!args) return;
+    if (exec.name === 'lobster_memory_save' && typeof args.content === 'string' && args.content.trim()) {
+      recordSessionRuleUpdate(exec.agent.session, `[memory] ${args.content.trim()}`);
+    } else if (exec.name === 'lobster_agent_rules' && args.action === 'save') {
+      const savedRules = typeof args.rules === 'string' ? args.rules.trim() : '';
+      if (!savedRules) return;
+      if (args.mode === 'append') {
+        recordSessionRuleUpdate(exec.agent.session, `[agent rules appended] ${savedRules}`);
+      } else {
+        sessionRulesReplaced.add(exec.agent.session);
+      }
+    }
+  });
 
   // A child's persona can replace deployment:persona-prefix. The host identity
   // must still precede that persona and the editable workspace documents.
@@ -143,6 +201,44 @@ export function apply(ctx) {
         ?? resolveSessionId(assemblyCtx?.agent);
       const bound = resolveSessionContext(ctx, state, sessionId);
       return bound?.sideChat === true ? SIDE_CHAT_RUNTIME_CONTEXT_PROMPT : '';
+    },
+  });
+
+  // 1d. Anchor newly recorded in-session rules/memories and re-anchor standing
+  // rules right after context compaction via KV-cache-safe runtime context.
+  ctx.systemPrompt.context({
+    name: 'lobsterai:standing-rules-anchor',
+    order: ctx.systemPrompt.getContextOrder('APPROVAL_POLICY') + 3,
+    interpolate: false,
+    required: true,
+    text: (assemblyCtx) => {
+      const agent = assemblyCtx?.agent;
+      const session = agent?.session;
+      if (!agent || !session) return '';
+      if (!isDefaultLobsterAgentPreset(resolveAssemblyAgentPresetId(ctx, assemblyCtx))) {
+        return '';
+      }
+      const sessionId = resolveSessionId(assemblyCtx?.scope) ?? resolveSessionId(agent);
+      const bound = resolveSessionContext(ctx, state, sessionId);
+      if (bound?.sideChat === true) return '';
+      const recentUpdates = sessionRuleUpdates.get(session) ?? [];
+      const afterCompaction = sessionHasCompactionCheckpoint(session);
+      const rulesReplacedInSession = sessionRulesReplaced.has(session);
+      if (recentUpdates.length === 0 && !afterCompaction && !rulesReplacedInSession) return '';
+      const agentId = bound && typeof bound.agentId === 'string' ? bound.agentId : DEFAULT_AGENT_ID;
+      const workspaceDir = resolveSessionWorkspaceDir(ctx, state, sessionId, bound, agent);
+      const memoryEnabled = typeof bound?.memoryEnabled === 'boolean'
+        ? bound.memoryEnabled
+        : state.memoryEnabled !== false;
+      return buildStandingRulesReminder({
+        workspacesDir: state.workspacesDir,
+        agentId,
+        workspaceDir,
+        memoryEnabled,
+        recentUpdates,
+        afterCompaction,
+        rulesReplacedInSession,
+      });
     },
   });
 

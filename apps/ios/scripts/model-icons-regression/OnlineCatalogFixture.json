@@ -1,0 +1,175 @@
+{
+  "data": {
+    "value": {
+      "doubao-seed-2-0-pro-260215": {
+        "modelId": "doubao-seed-2-0-pro-260215",
+        "displayName": "Doubao-Seed-2.0-pro",
+        "iconKey": "Volcengine",
+        "providers": {
+          "volcengine": {
+            "displayName": "Doubao-Seed-2.0-pro",
+            "iconKey": "Volcengine"
+          }
+        }
+      },
+      "minimax-m2.5": {
+        "modelId": "minimax-m2.5",
+        "displayName": "MiniMax M2.5",
+        "iconKey": "Qianfan",
+        "providers": {
+          "qianfan": {
+            "displayName": "MiniMax M2.5",
+            "iconKey": "Qianfan"
+          }
+        }
+      },
+      "kimi-k2.7-code": {
+        "modelId": "kimi-k2.7-code",
+        "displayName": "Kimi K2.7 Code",
+        "iconKey": "Moonshot",
+        "providers": {
+          "moonshot": {
+            "displayName": "Kimi K2.7 Code",
+            "iconKey": "Moonshot"
+          }
+        }
+      },
+      "yd-ultra": {
+        "modelId": "yd-ultra",
+        "displayName": "旗舰",
+        "iconKey": "UltimateModel",
+        "providers": {
+          "lobsterai-server": {
+            "displayName": "旗舰",
+            "iconKey": "UltimateModel"
+          }
+        }
+      },
+      "MiniMax-M3": {
+        "modelId": "MiniMax-M3",
+        "displayName": "MiniMax M3",
+        "iconKey": "MiniMax",
+        "providers": {
+          "minimax": {
+            "displayName": "MiniMax M3",
+            "iconKey": "MiniMax"
+          }
+        }
+      },
+      "doubao-seed-2-0-mini-260215": {
+        "modelId": "doubao-seed-2-0-mini-260215",
+        "displayName": "Doubao-Seed-2.0-mini",
+        "iconKey": "Volcengine",
+        "providers": {
+          "volcengine": {
+            "displayName": "Doubao-Seed-2.0-mini",
+            "iconKey": "Volcengine"
+          }
+        }
+      },
+      "kimi-k3": {
+        "modelId": "kimi-k3",
+        "displayName": "Kimi K3",
+        "iconKey": "Moonshot",
+        "providers": {
+          "moonshot": {
+            "displayName": "Kimi K3",
+            "iconKey": "Moonshot"
+          }
+        }
+      },
+      "kimi-for-coding": {
+        "modelId": "kimi-for-coding",
+        "displayName": "Kimi K2.5",
+        "iconKey": "Moonshot",
+        "providers": {
+          "moonshot": {
+            "displayName": "Kimi K2.5",
+            "iconKey": "Moonshot"
+          }
+        }
+      },
+      "MiniMax-M2.7": {
+        "modelId": "MiniMax-M2.7",
+        "displayName": "MiniMax M2.7",
+        "iconKey": "MiniMax",
+        "providers": {
+          "minimax": {
+            "displayName": "MiniMax M2.7",
+            "iconKey": "MiniMax"
+          }
+        }
+      },
+      "doubao-seed-2-0-lite-260215": {
+        "modelId": "doubao-seed-2-0-lite-260215",
+        "displayName": "Doubao-Seed-2.0-lite",
+        "iconKey": "Volcengine",
+        "providers": {
+          "volcengine": {
+            "displayName": "Doubao-Seed-2.0-lite",
+            "iconKey": "Volcengine"
+          }
+        }
+      },
+      "MiniMax-M2.5": {
+        "modelId": "MiniMax-M2.5",
+        "displayName": "MiniMax M2.5",
+        "iconKey": "MiniMax",
+        "providers": {
+          "minimax": {
+            "displayName": "MiniMax M2.5",
+            "iconKey": "MiniMax"
+          }
+        }
+      },
+      "MiniMax-M2.7-highspeed": {
+        "modelId": "MiniMax-M2.7-highspeed",
+        "displayName": "MiniMax M2.7 Highspeed",
+        "iconKey": "MiniMax",
+        "providers": {
+          "minimax": {
+            "displayName": "MiniMax M2.7 Highspeed",
+            "iconKey": "MiniMax"
+          }
+        }
+      },
+      "kimi-k2.5": {
+        "modelId": "kimi-k2.5",
+        "displayName": "Kimi K2.5",
+        "requiresProviderKey": true,
+        "providers": {
+          "qianfan": {
+            "displayName": "Kimi K2.5",
+            "iconKey": "Qianfan"
+          },
+          "moonshot": {
+            "displayName": "Kimi K2.5",
+            "iconKey": "Moonshot"
+          }
+        }
+      },
+      "kimi-k2.6": {
+        "modelId": "kimi-k2.6",
+        "displayName": "Kimi K2.6",
+        "iconKey": "Moonshot",
+        "providers": {
+          "moonshot": {
+            "displayName": "Kimi K2.6",
+            "iconKey": "Moonshot"
+          }
+        }
+      },
+      "yd-fast": {
+        "modelId": "yd-fast",
+        "displayName": "快速",
+        "iconKey": "BalancedModel",
+        "providers": {
+          "lobsterai-server": {
+            "displayName": "快速",
+            "iconKey": "BalancedModel"
+          }
+        }
+      }
+    }
+  }
+}

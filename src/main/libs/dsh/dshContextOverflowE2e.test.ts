@@ -42,6 +42,8 @@ function sendSse(
   params: {
     model: string;
     text: string;
+    reasoning?: string;
+    toolCall?: { id: string; name: string; arguments: string };
     promptTokens: number;
     completionTokens?: number;
     finishReason?: string;
@@ -53,10 +55,14 @@ function sendSse(
     created: Math.floor(Date.now() / 1000),
     model: params.model,
   };
+  const toolCalls = params.toolCall && [{
+    index: 0, id: params.toolCall.id, type: 'function',
+    function: { name: params.toolCall.name, arguments: params.toolCall.arguments },
+  }];
   const payloads: Array<Record<string, unknown> | '[DONE]'> = [
     {
       ...base,
-      choices: [{ index: 0, delta: { role: 'assistant', content: params.text }, finish_reason: null }],
+      choices: [{ index: 0, delta: { role: 'assistant', content: params.text, reasoning_content: params.reasoning, tool_calls: toolCalls }, finish_reason: null }],
     },
     {
       ...base,
@@ -113,6 +119,7 @@ function isCompactionRequest(messages: Array<{ role?: string; content?: unknown 
 interface TurnRunResult {
   turnEndReason: Record<string, unknown> | null;
   assistantTexts: string[];
+  toolCallCount: number;
   compactionEvents: Array<{ type: string; hasError: boolean; error?: unknown }>;
 }
 
@@ -128,6 +135,7 @@ async function runPromptTurn(
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(new Error(`Turn ${requestId} (turn=${expectedTurn}) timed out`)), timeoutMs);
   const assistantTexts: string[] = [];
+  let toolCallCount = 0;
   const compactionEvents: Array<{ type: string; hasError: boolean; error?: unknown }> = [];
   let turnEndReason: Record<string, unknown> | null = null;
 
@@ -149,6 +157,8 @@ async function runPromptTurn(
           const msg = ev.data?.message as { content?: unknown } | undefined;
           const msgText = extractMessageText(msg?.content ?? ev.data?.content);
           if (msgText) assistantTexts.push(msgText);
+        } else if (ev.type === 'tool/call') {
+          toolCallCount++;
         } else if (ev.type === 'compaction/start' || ev.type === 'compaction/end') {
           const err = ev.data?.error;
           compactionEvents.push({
@@ -177,7 +187,7 @@ async function runPromptTurn(
     ac.abort();
   }
 
-  return { turnEndReason, assistantTexts, compactionEvents };
+  return { turnEndReason, assistantTexts, toolCallCount, compactionEvents };
 }
 
 describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & LobsterCompactionEngine', () => {
@@ -628,6 +638,112 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
     }
   }, 40_000);
 
+  test.each([true, false])('reuses a completed summary after host restart (interrupt second chunk first: %s)', async (interrupt) => {
+    const cwId = `cw-durable-compaction-${interrupt}`;
+    const finalSummary = 'Consolidated checkpoint: preserve the violet project.';
+    const partialSummary = 'Rolling checkpoint: retain the violet project.';
+    const chunks: string[] = [];
+    const secondRequest = Promise.withResolvers<void>();
+    let seedReply = true;
+    const sid = await createBoundSession({
+      coworkSessionId: cwId, provider: 'lobsterai-server', model: 'deepseek-small-20k',
+      responder: (call, res) => {
+        if (!call.isCompaction) {
+          sendSse(res, { model: call.model, text: seedReply ? 'a'.repeat(100_000) : 'OK',
+            promptTokens: seedReply ? 18_500 : 2_000 });
+          seedReply = false;
+          return;
+        }
+        const instruction = extractMessageText(call.messages.at(-1)?.content);
+        chunks.push(instruction);
+        if (interrupt && chunks.length === 2) {
+          secondRequest.resolve();
+          return;
+        }
+        sendSse(res, { model: call.model, text: instruction.includes('final segment') ? finalSummary : partialSummary,
+          promptTokens: 2_000 });
+      },
+    });
+    const seed = await runPromptTurn(manager!, sid, 'Record project history', 'seed-long-history');
+    expect(seed.turnEndReason?.kind).toBe('completed');
+    const restartHost = async () => {
+      await manager!.stop();
+      await manager!.start();
+      await manager!.syncProviders(buildProvidersPayload());
+      await manager!.bindSessionContext({
+        sessionId: sid, agentId: 'main', coworkSessionId: cwId, permissionPreset: DshPermissionPreset.WorkspaceWrite,
+        executionMode: 'auto', userQuestionsDisabled: true,
+      });
+    };
+    let turn = 2;
+    if (interrupt) {
+      const interrupted = runPromptTurn(manager!, sid, 'Continue', 'interrupt-compaction', turn++);
+      await Promise.race([secondRequest.promise, interrupted.then(() => { throw new Error('Expected a second summary request'); })]);
+      expect((await manager!.getClient().cancelSession(sid)).accepted).toBe(true);
+      await interrupted;
+      await restartHost();
+    }
+    const completed = await runPromptTurn(manager!, sid, 'Continue', 'finish-compaction', turn++);
+    expect(completed.turnEndReason?.kind).toBe('completed');
+    expect(chunks.at(-1)).toContain('final segment');
+    if (interrupt) {
+      expect(chunks[1]).toMatch(/^This is segment 2 of /);
+      expect(chunks[2]).toMatch(/^This is segment 2 of /);
+      expect(chunks.filter(chunk => chunk.startsWith('This is segment 1 of '))).toHaveLength(1);
+      const resumed = callsByCoworkSession.get(cwId)!.filter(call => call.isCompaction)[2];
+      expect(resumed.messages.some(message => extractMessageText(message.content).includes(partialSummary))).toBe(true);
+    }
+    await restartHost();
+    const calls = callsByCoworkSession.get(cwId)!;
+    const beforeContinue = calls.length;
+    const next = await runPromptTurn(manager!, sid, 'Continue the project', 'after-restart', turn);
+    expect(next.turnEndReason?.kind).toBe('completed');
+    expect(calls.slice(beforeContinue)).toHaveLength(1);
+    const prompt = calls[beforeContinue].messages.map(message => extractMessageText(message.content)).join(' ');
+    expect(prompt).toContain(finalSummary);
+    expect(prompt).not.toContain('a'.repeat(1_000));
+  }, 40_000);
+
+  test('retries a rejected final summary without repeating accepted intermediate chunks', async () => {
+    const cwId = 'cw-rejected-final-summary';
+    let intermediateCalls = 0;
+    let finalCalls = 0;
+    const sid = await createBoundSession({
+      coworkSessionId: cwId, provider: 'lobsterai-server', model: 'deepseek-flash',
+      responder: (call, res) => {
+        let text = 'OK';
+        if (call.isCompaction) {
+          if (extractMessageText(call.messages.at(-1)?.content).includes('final segment')) {
+            finalCalls++;
+            text = finalCalls === 1 ? 'oversized summary '.repeat(30_000) : 'Accepted final summary';
+          } else {
+            intermediateCalls++;
+            text = 'Intermediate summary';
+          }
+        }
+        sendSse(res, { model: call.model, text, promptTokens: 2_000 });
+      },
+    });
+    expect((await runPromptTurn(manager!, sid, 'source material '.repeat(20_000), 'seed')).turnEndReason?.kind).toBe('completed');
+    await manager!.bindSessionContext({
+      sessionId: sid, coworkSessionId: cwId, agentId: 'main', contextWindowOverride: 64_000,
+      permissionPreset: DshPermissionPreset.WorkspaceWrite,
+    });
+    const compact = () => manager!.getClient().executeCommand({ agentId: sid, line: '/compact' });
+    // Retry the same idle-session range so its input and chunk boundaries stay identical.
+    expect((await compact())?.result?.kind).toBe('error');
+    expect(finalCalls).toBe(1);
+    const acceptedChunks = intermediateCalls;
+    expect(acceptedChunks).toBeGreaterThan(0);
+    expect((await compact())?.result?.kind).toBe('success');
+    expect(finalCalls).toBe(2);
+    expect(intermediateCalls).toBe(acceptedChunks);
+    const next = await runPromptTurn(manager!, sid, 'Continue', 'after-retry', 2);
+    expect(next.turnEndReason?.kind).toBe('completed');
+    const prompt = callsByCoworkSession.get(cwId)!.at(-1)!.messages;
+    expect(prompt.some(message => extractMessageText(message.content).includes('Accepted final summary'))).toBe(true);
+  });
+
   test('an explicit off rejection retries the same summary at an allowed level and preserves the conversation effort', async () => {
     const cwId = 'cw-summary-reasoning';
     let mainCalls = 0;
@@ -917,10 +1033,12 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
       { id: 's8-64k-64k', model: 'custom-64k-64k', window: 64_000, belowTokens: 40_000, triggerTokens: 52_000 },
       { id: 's8-32k-16k', model: 'custom-32k-16k', window: 32_000, belowTokens: 12_000, triggerTokens: 26_000 },
       { id: 's8-16k-8k', model: 'custom-16k-8k', window: 16_000, belowTokens: 8_000, triggerTokens: 13_500 },
-      { id: 's8-8k-auto', model: 'custom-8k-auto', window: 8_192, belowTokens: 4_000, triggerTokens: 6_800 },
+      // Include the system prompt and tool schemas in mock usage so DSH can use the provider anchor.
+      { id: 's8-8k-auto', model: 'custom-8k-auto', window: 8_192, belowTokens: 6_100, triggerTokens: 6_800 },
     ];
 
     for (const c of cases) {
+      const smallWindow = c.window === 8_192;
       let mainCount = 0;
       const sid = await createBoundSession({
         coworkSessionId: c.id,
@@ -933,11 +1051,11 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
           }
           mainCount += 1;
           const pt = mainCount === 1 ? c.belowTokens : mainCount === 2 ? c.triggerTokens : 2_000;
-          sendSse(res, { model: call.model, text: `Reply ${mainCount} ${'r'.repeat(1_200)}`, promptTokens: pt });
+          sendSse(res, { model: call.model, text: `Reply ${mainCount} ${smallWindow ? '' : 'r'.repeat(1_200)}`, promptTokens: pt });
         },
       });
 
-      const t1 = await runPromptTurn(manager!, sid, `Turn 1 ${'a'.repeat(1_500)}`, `req-${c.id}-1`, 1);
+      const t1 = await runPromptTurn(manager!, sid, smallWindow ? 'Turn 1' : `Turn 1 ${'a'.repeat(1_500)}`, `req-${c.id}-1`, 1);
       expect(t1.turnEndReason?.kind).toBe('completed');
       const proj = await manager!.getClient().getSessionProjections(sid);
       const cp = (proj?.values as Record<string, Record<string, unknown>> | undefined)?.contextPressure;
@@ -946,12 +1064,15 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
       // Below threshold: must NOT prematurely compact.
       const t2 = await runPromptTurn(manager!, sid, `Turn 2 ${'b'.repeat(400)}`, `req-${c.id}-2`, 2);
       expect(t2.turnEndReason?.kind).toBe('completed');
-      expect(t2.compactionEvents).toHaveLength(0);
+      expect(t2.compactionEvents, c.model).toHaveLength(0);
+      const calls = callsByCoworkSession.get(c.id)!;
+      expect(calls.some(call => call.isCompaction), c.model).toBe(false);
 
       // Above ~75-80% threshold: MUST trigger pre-step compaction cleanly.
       const t3 = await runPromptTurn(manager!, sid, 'Turn 3 follow-up', `req-${c.id}-3`, 3);
       expect(t3.turnEndReason?.kind).toBe('completed');
-      expect(t3.compactionEvents.some((e) => e.type === 'compaction/end' && !e.hasError)).toBe(true);
+      expect(t3.compactionEvents.some((e) => e.type === 'compaction/end' && !e.hasError), c.model).toBe(true);
+      expect(calls.some(call => call.isCompaction), c.model).toBe(true);
     }
   }, 60_000);
 
@@ -1179,7 +1300,7 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
     if (previousAvailable) expect(compCalls[0].lobsteraiOptions?.thinking?.level).toBe('off');
   }, 40_000);
 
-  test('Scenario 13: 400K default on 1M-authorized plan model detects zero-output 99% length overflow while keeping partial-output length intact', async () => {
+  test('Scenario 13: distinguishes near-window zero-output overflow from recoverable partial output', async () => {
     const sidOverflow = await createBoundSession({
       coworkSessionId: 'cw-s13-zero',
       provider: 'lobsterai-server',
@@ -1199,11 +1320,17 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
     const errObj = tOverflow.turnEndReason?.error as { code?: string } | undefined;
     expect(errObj?.code).toBe(ContextOverflowFailureCode.ContextWindowExceeded);
 
+    let partialSent = false;
     const sidPartial = await createBoundSession({
       coworkSessionId: 'cw-s13-partial',
       provider: 'lobsterai-server',
       model: 'deepseek-flash',
       responder: (call, res) => {
+        if (partialSent) {
+          sendSse(res, { model: call.model, text: 'Finished.', promptTokens: 500 });
+          return;
+        }
+        partialSent = true;
         sendSse(res, {
           model: call.model,
           text: 'Partial output',
@@ -1214,8 +1341,90 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
       },
     });
     const tPartial = await runPromptTurn(manager!, sidPartial, '简短问题', 'req-s13-2', 1);
-    expect(tPartial.turnEndReason?.kind).toBe('max-tokens');
+    expect(tPartial.turnEndReason?.kind).toBe('completed');
     expect(tPartial.assistantTexts.join('')).toContain('Partial output');
+  }, 40_000);
+
+  test.each(['finish', 'cancel', 'no-progress'] as const)('continues a truncated response in the same turn: %s', async (outcome) => {
+    const coworkSessionId = 'cw-output-continuation-' + outcome;
+    const model = 'deepseek-flash';
+    const streaming = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    let requests = 0;
+    const sid = await createBoundSession({
+      coworkSessionId, provider: 'lobsterai-server', model,
+      responder: (call, res) => {
+        requests++;
+        if (requests === 2 && outcome === 'cancel') {
+          res.once('close', closed.resolve);
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.write(': continuation started\n\n');
+          streaming.resolve();
+          return;
+        }
+        const truncated = requests === 1 || requests === 2;
+        const reasoningOnly = truncated && (requests === 1 || outcome === 'no-progress');
+        sendSse(res, {
+          model: call.model, promptTokens: 500, finishReason: truncated ? 'length' : 'stop',
+          text: reasoningOnly ? '' : truncated ? 'Partial answer' : 'Final sentence',
+          reasoning: reasoningOnly ? 'Thinking about the task' : undefined,
+        });
+      },
+    });
+    const pending = runPromptTurn(manager!, sid, 'Complete the task', coworkSessionId);
+    if (outcome === 'cancel') {
+      await Promise.race([streaming.promise, pending.then(() => { throw new Error('Continuation never started'); })]);
+      expect((await manager!.getClient().cancelSession(sid)).accepted).toBe(true);
+      expect((await pending).turnEndReason?.kind).toBe('aborted');
+      await closed.promise;
+    } else {
+      const result = await pending;
+      expect(result.turnEndReason).toMatchObject(outcome === 'finish'
+        ? { kind: 'completed' }
+        : { kind: 'error', error: { code: 'LOBSTER_OUTPUT_NO_PROGRESS' } });
+      if (outcome === 'finish') {
+        expect(result.assistantTexts.join(' ')).toContain('Final sentence');
+        const thirdCall = callsByCoworkSession.get(coworkSessionId)![2];
+        expect(thirdCall.messages.some(m => m.role === 'assistant' && extractMessageText(m.content).includes('Partial answer'))).toBe(true);
+      }
+    }
+    const calls = callsByCoworkSession.get(coworkSessionId)!;
+    expect(calls).toHaveLength(outcome === 'finish' ? 3 : 2);
+    expect(calls.every(call => call.model === model)).toBe(true);
+
+    const previousRequests = calls.length;
+    const nextPrompt = 'Answer this new question.';
+    const next = await runPromptTurn(manager!, sid, nextPrompt, coworkSessionId + '-next', 2);
+    expect(next.turnEndReason?.kind).toBe('completed');
+    expect(calls).toHaveLength(previousRequests + 1);
+    const lastInput = calls.at(-1)!.messages.filter(message => message.role === 'user').at(-1);
+    expect(extractMessageText(lastInput?.content)).toContain(nextPrompt);
+  }, 40_000);
+
+  test('a truncated tool call is never executed or replayed without a tool result', async () => {
+    const coworkSessionId = 'cw-truncated-tool';
+    const id = 'call_cutoff';
+    let requests = 0;
+    const sid = await createBoundSession({
+      coworkSessionId, provider: 'lobsterai-server', model: 'deepseek-flash',
+      responder: (call, res) => {
+        requests++;
+        sendSse(res, requests === 1 ? {
+          model: call.model, text: '', promptTokens: 500, finishReason: 'length',
+          toolCall: { id, name: 'read_file', arguments: '{"path":' },
+        } : { model: call.model, text: 'Finished.', promptTokens: 500 });
+      },
+    });
+    const result = await runPromptTurn(manager!, sid, 'Read the file', coworkSessionId);
+    expect(result.turnEndReason?.kind).toBe('completed');
+    expect(result.toolCallCount).toBe(0);
+    const calls = callsByCoworkSession.get(coworkSessionId)!;
+    expect(calls).toHaveLength(2);
+    const history = calls[1].messages as Array<{
+      role?: string; tool_calls?: Array<{ id: string }>; tool_call_id?: string;
+    }>;
+    const toolMessage = history.findIndex(msg => msg.tool_calls?.some(call => call.id === id));
+    if (toolMessage >= 0) expect(history[toolMessage + 1]).toMatchObject({ role: 'tool', tool_call_id: id });
   }, 40_000);
 
   test('Scenario 14: numbered Chinese & Base64 SHA-256 manifests are blocked locally at 400K/1M with 0 HTTP and 0 wasted compactions, while fitting inputs pass', async () => {

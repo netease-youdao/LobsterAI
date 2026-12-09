@@ -11,10 +11,11 @@ import {
   EnterpriseQuotaReason,
 } from '../../shared/enterpriseAccount/constants';
 import type { EnterpriseAccountContext } from '../../shared/enterpriseAccount/types';
+import { ModelPresetId, modelPresetModelId } from '../../shared/modelPresets/constants';
 import { setEnterpriseAccountContext } from '../features/enterpriseAccount/enterpriseAccountSlice';
 import { store } from '../store';
 import { setLoggedIn, setLoggedOut } from '../store/slices/authSlice';
-import { clearServerModels, ServerModelLoadStatus, setServerModels } from '../store/slices/modelSlice';
+import { clearServerModels, ServerModelLoadStatus, setAvailableModels, setSelectedModel, setServerModels } from '../store/slices/modelSlice';
 import {
   authService,
   isAuthAccountRequestCurrent,
@@ -812,6 +813,41 @@ describe('server model loading', () => {
   const planModelIds = (): string[] => store.getState().model.availableModels
     .filter(model => model.isServerModel)
     .map(model => model.id);
+
+  test.each(['catalog', 'preferences'] as const)('preserves a custom pick made while waiting for the %s response', async delayed => {
+    signIn();
+    const preset = { ...serverModel, modelId: modelPresetModelId(ModelPresetId.Balanced), presetId: ModelPresetId.Balanced };
+    const custom = { id: serverModel.modelId, name: 'Own API', providerKey: ProviderName.OpenAI };
+    let resume!: () => void;
+    const pending = new Promise<void>(resolve => { resume = resolve; });
+    const preferences: Record<string, string> = { main: ModelPresetId.Balanced, expert: ModelPresetId.Balanced };
+    const getPreferences = vi.fn(async () => {
+      const data = { ...preferences };
+      if (delayed === 'preferences') await pending;
+      return { success: true, data };
+    });
+    vi.stubGlobal('window', { electron: {
+      auth: { getModels: async () => {
+        if (delayed === 'catalog') await pending;
+        return { success: true, models: [preset] };
+      } },
+      modelPresets: { getPreferences },
+    } });
+    const originalModels = store.getState().model.availableModels.filter(model => !model.isServerModel && !model.isDshPluginModel);
+    try {
+      store.dispatch(setAvailableModels([custom]));
+      const refresh = authService.refreshServerModels();
+      if (delayed === 'preferences') await vi.waitFor(() => expect(getPreferences).toHaveBeenCalledOnce());
+      delete preferences.main;
+      store.dispatch(setSelectedModel({ agentId: 'main', model: custom }));
+      resume();
+      await expect(refresh).resolves.toBe(true);
+      expect(store.getState().model.selectedModelByAgent.main).toMatchObject(custom);
+      expect(store.getState().model.selectedModelByAgent.expert?.presetId).toBe(ModelPresetId.Balanced);
+    } finally {
+      store.dispatch(setAvailableModels(originalModels));
+    }
+  });
 
   test('retries in the background after a transient failure', async () => {
     vi.useFakeTimers();

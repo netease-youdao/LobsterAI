@@ -55,3 +55,26 @@ test('the resource salt persists locally and is independent of the public instal
   expect(salt).toMatch(/^[\da-f-]{36}$/i);
   expect(values.has('installation_uuid')).toBe(false);
 });
+
+test('attributes DSH MCP names to the longest registered server and keeps legacy IDs comparable', () => {
+  const names = () => ['db', 'db__east', 'other'];
+  const server = (name: string) => classifyCapability(name, {}, [], 'salt', names).serverId;
+  expect(server('mcp__db__query')).toBe(server('db__query'));
+  expect(server('mcp__db__query')).not.toBe(server('mcp__other__query'));
+  expect(server('mcp__db__east__query')).not.toBe(server('mcp__db__query'));
+  expect(server('mcp__db__east__query')).toBe(server('mcp__db__east__list__all'));
+});
+
+test('names native tools and links a native skill loader and file read without exposing private skill names', () => {
+  const skillPath = path.resolve('private', 'SKILL.md');
+  const skills = [{ id: 'docx', name: 'Document Writer', isBuiltIn: true, skillPath }];
+  const fields = classifyCapability('skill', { name: skills[0].name }, skills, 'salt');
+  expect(fields).toEqual(classifyCapability('read', { path: skillPath }, skills, 'salt'));
+  const custom = classifyCapability('skill', { name: 'private skill' }, [], 'salt');
+  expect(custom.capabilityKind).toBe('skill_load');
+  expect(custom.capabilityId).toMatch(/^[\da-f]{32}$/);
+  expect(JSON.stringify(custom)).not.toContain('private');
+  for (const name of ['bash', 'pwsh', 'glob', 'grep', 'apply_patch', 'subagent', 'delegate_agent']) {
+    expect(classifyCapability(name, {}, [], 'salt').toolName).toBe(name);
+  }
+});

@@ -774,11 +774,12 @@ export class DshTypertClient extends EventEmitter {
     endpoint: string,
     args: Record<string, unknown> = {},
     signal?: AbortSignal,
+    beforeSend?: () => void,
   ): Promise<TResult> {
     const rpcId = randomUUID();
     const res = await this.postWithPeer(`/api/${endpoint}`, JSON.stringify({
       type: 'client-request', rpcId, method: endpoint, payload: { args },
-    }), signal);
+    }), signal, beforeSend);
 
     if (res.status < 200 || res.status >= 300) {
       if (res.status === 401) {
@@ -915,8 +916,8 @@ export class DshTypertClient extends EventEmitter {
     return this.call('session/create', { request: params });
   }
 
-  promptSession(params: DshSessionPromptParams): Promise<{ accepted: boolean }> {
-    return this.call('session/prompt', { request: params });
+  promptSession(params: DshSessionPromptParams, beforeSend?: () => void): Promise<{ accepted: boolean }> {
+    return this.call('session/prompt', { request: params }, undefined, beforeSend);
   }
 
   cancelSession(sessionId: string): Promise<{ accepted: boolean }> {

@@ -9,6 +9,7 @@ import { isRemotePreviewCandidate, REMOTE_ARTIFACT_MAX_BYTES } from '../../share
 import { type DeliveryRejectionDiagnostic, reportDeliveryRejection } from './remoteFileDiagnostics';
 
 const MAX_DIRECTORY_ENTRIES = 256;
+const BASELINE_BATCH_SIZE = 16;
 const MAX_ROOTS = 2;
 const MAX_DELIVERY_DEPTH = 32;
 export const REMOTE_DELIVERY_BASELINE_BUDGET_MS = 1000;
@@ -38,7 +39,8 @@ export async function captureDeliveryBaseline(roots: string[], current: () => bo
   const directories: Array<DeliveryDirectory | undefined> = [];
   const deadline = performance.now() + REMOTE_DELIVERY_BASELINE_BUDGET_MS;
   let accepting = true;
-  const active = (): boolean => accepting && performance.now() < deadline && permitted(current);
+  const withinBudget = (): boolean => accepting && performance.now() < deadline;
+  const active = (): boolean => withinBudget() && permitted(current);
   const predatesDispatch = (stat: fs.Stats): boolean => observedBefore === undefined || stat.mtimeMs <= observedBefore && stat.ctimeMs <= observedBefore;
   let timer: ReturnType<typeof setTimeout> | undefined;
   // Each root makes independent progress: a slow cwd must not starve Desktop.
@@ -56,19 +58,30 @@ export async function captureDeliveryBaseline(roots: string[], current: () => bo
       const existingNames = new Set<string>();
       let count = 0;
       let complete = true;
+      let batch: string[] = [];
+      // Check the account and run on both sides of each bounded metadata read.
+      // No partial batch or directory can become a publication baseline.
+      const readBatch = async (): Promise<boolean> => {
+        if (!active()) return false;
+        const names = batch.filter(isRemotePreviewCandidate);
+        const stats = await Promise.all(names.map(name => fs.promises.lstat(path.join(root, name))));
+        if (!active()) return false;
+        if (!stats.every(predatesDispatch)) {
+          reportDeliveryRejection(diagnostic, 'BASELINE_FILE_CHANGED_AFTER_DISPATCH'); return false;
+        }
+        stats.forEach((stat, i) => { files[names[i]] = stat.isFile() && !stat.isSymbolicLink() ? fileIdentity(stat) : null; });
+        batch = [];
+        return true;
+      };
       for await (const entry of directory) {
-        if (!active() || ++count > MAX_DIRECTORY_ENTRIES) {
+        if (!withinBudget() || ++count > MAX_DIRECTORY_ENTRIES) {
           reportDeliveryRejection(diagnostic, count > MAX_DIRECTORY_ENTRIES ? 'BASELINE_ENTRY_LIMIT' : 'BASELINE_BUDGET_OR_CONTEXT_EXPIRED'); complete = false; break;
         }
         existingNames.add(entry.name.normalize('NFC').toLowerCase());
-        if (!isRemotePreviewCandidate(entry.name)) continue;
-        const stat = await fs.promises.lstat(path.join(root, entry.name));
-        if (!active() || !predatesDispatch(stat)) {
-          reportDeliveryRejection(diagnostic, !active() ? 'BASELINE_BUDGET_OR_CONTEXT_EXPIRED' : 'BASELINE_FILE_CHANGED_AFTER_DISPATCH'); complete = false; break;
-        }
-        files[entry.name] = stat.isFile() && !stat.isSymbolicLink() ? fileIdentity(stat) : null;
+        batch.push(entry.name);
+        if (batch.length === BASELINE_BATCH_SIZE && !await readBatch()) { complete = false; break; }
       }
-      if (!complete || !active()) return;
+      if (!complete || (batch.length > 0 && !await readBatch()) || !active()) return;
       const after = await fs.promises.lstat(root);
       if (!active() || !after.isDirectory() || after.isSymbolicLink() || !predatesDispatch(after)
         || fileIdentity(before) !== fileIdentity(after) || await fs.promises.realpath(root) !== root || !active()) {
@@ -94,9 +107,9 @@ export function newWebsiteDirectory(baseline: DeliveryBaseline, dir: string): bo
   return Boolean(root?.existingNames && !name.startsWith('.') && !root.existingNames.has(name.normalize('NFC').toLowerCase()));
 }
 
-/** A receipt proves current stable bytes, never historical terminal bytes. Only an explicit MEDIA declaration may retain an unchanged baseline file. */
+/** A nested output needs evidence for the named file because the baseline does not scan subdirectories. */
 export async function changedDeliveredFile(baseline: DeliveryBaseline, filePath: string, finishedAt: number,
-  current: () => boolean, allowUnchanged = false, diagnostic?: DeliveryRejectionDiagnostic, website = false): Promise<{
+  current: () => boolean, allowUnchanged = false, diagnostic?: DeliveryRejectionDiagnostic, nested?: 'created' | 'written'): Promise<{
     filePath: string; identity: string; sizeBytes: string; directories: Array<{ path: string; identity: string }>;
   } | null> {
   const active = (): boolean => permitted(baseline.current) && permitted(current);
@@ -104,20 +117,19 @@ export async function changedDeliveredFile(baseline: DeliveryBaseline, filePath:
     return reportDeliveryRejection(diagnostic, 'RECEIPT_CONTEXT_OR_ARGUMENT_INVALID');
   const resolved = path.resolve(filePath), root = path.dirname(resolved), name = path.basename(resolved);
   const directory = baseline.directories.find(item => item.path === root)
-    ?? (website && !allowUnchanged && /^index\.html$/i.test(name) && newWebsiteDirectory(baseline, root)
-      ? baseline.directories.find(item => item.path === path.dirname(root)) : undefined)
-    ?? (allowUnchanged ? baseline.directories.find(item => {
+    ?? (allowUnchanged || nested ? baseline.directories.find(item => {
       const relative = path.relative(item.path, root);
       return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
     }) : undefined);
   const limit = isRemotePreviewCandidate(name) ? REMOTE_ARTIFACT_MAX_BYTES : 0;
   if (!directory || !limit) return reportDeliveryRejection(diagnostic, !limit ? 'FILE_TYPE_NOT_ALLOWED' : 'FILE_OUTSIDE_CAPTURED_BASELINE');
   try {
-    // Explicit MEDIA names one file; inspect only its ancestor chain, never scan a subtree.
-    // Ordinary links still need the original direct-file baseline as producer evidence.
+    // Inspect only the ancestry of this particular delivery.
     const relative = path.relative(directory.path, root);
     const parts = relative ? relative.split(path.sep) : [];
     if (parts.length > MAX_DELIVERY_DEPTH) return reportDeliveryRejection(diagnostic, 'DIRECTORY_DEPTH_LIMIT');
+    if (parts.length && !allowUnchanged && [name, ...parts].some(part => part.startsWith('.')))
+      return reportDeliveryRejection(diagnostic, 'FILE_OUTSIDE_CAPTURED_BASELINE');
     const directories: Array<{ path: string; identity: string }> = [];
     let parent = directory.path;
     for (let index = 0; index <= parts.length; index++) {
@@ -133,8 +145,14 @@ export async function changedDeliveredFile(baseline: DeliveryBaseline, filePath:
       || stat.size < 1 || stat.size > limit || stat.mtimeMs > finishedAt || stat.ctimeMs > finishedAt)
       return reportDeliveryRejection(diagnostic, !active() ? 'RECEIPT_CONTEXT_EXPIRED' : stat.size < 1 || stat.size > limit ? 'FILE_SIZE_INVALID'
         : stat.mtimeMs > finishedAt || stat.ctimeMs > finishedAt ? 'FILE_CHANGED_AFTER_FINISH' : 'FILE_NOT_PLAIN_REGULAR');
-    if (website && !allowUnchanged && directory.path !== root && (stat.nlink !== 1 || stat.birthtimeMs < (directory.scannedAt ?? Infinity)))
-      return reportDeliveryRejection(diagnostic, 'LINK_FILE_UNCHANGED');
+    if (parts.length && !allowUnchanged) {
+      const start = directory.scannedAt ?? Infinity;
+      const newDirectory = directory.existingNames && !directory.existingNames.has(parts[0].normalize('NFC').toLowerCase());
+      // An existing directory has no per-file baseline. Reject ambiguous creation times in the dispatch millisecond.
+      const created = stat.birthtimeMs <= finishedAt && (newDirectory ? stat.birthtimeMs >= start : Math.floor(stat.birthtimeMs) > start);
+      const written = nested === 'written' && Math.floor(stat.mtimeMs) > start;
+      if (stat.nlink !== 1 || !(created || written)) return reportDeliveryRejection(diagnostic, 'LINK_FILE_UNCHANGED');
+    }
     const identity = fileIdentity(stat);
     if (directory.path === root && Object.prototype.hasOwnProperty.call(directory.files, name)
       && (directory.files[name] === null || !allowUnchanged && directory.files[name] === identity))
@@ -150,7 +168,7 @@ export async function changedDeliveredFile(baseline: DeliveryBaseline, filePath:
   } catch { return reportDeliveryRejection(diagnostic, 'RECEIPT_IO_FAILED'); }
 }
 
-function localDeliveryPath(target: string, markdown: boolean, cwd?: string): string | null {
+export function localDeliveryPath(target: string, markdown: boolean, cwd?: string): string | null {
   try {
     if (markdown && /%2f|%5c/iu.test(target)) return null;
     let filePath: string;
@@ -172,8 +190,8 @@ function localDeliveryPath(target: string, markdown: boolean, cwd?: string): str
   } catch { return null; }
 }
 
-export function deliveredFileDeclarations(content: string, cwd?: string): RemoteFileDelivery[] {
-  return declaredArtifactFiles(content, cwd, localDeliveryPath);
+export function deliveredFileDeclarations(content: string, cwd?: string, visibleOnly = false): RemoteFileDelivery[] {
+  return declaredArtifactFiles(content, cwd, localDeliveryPath, visibleOnly);
 }
 
 export function deliveredFileLinks(content: string, cwd?: string): string[] {

@@ -4,7 +4,7 @@ import { EventEmitter } from 'events';
 
 import type { OpenClawSessionPatch } from '../../../common/openclawSession';
 import { UsageOutcome } from '../../../shared/analytics/usage';
-import type { ApprovalDecisionOptions, ApprovalDecisionOutcome, ApprovalReconcileOptions, ApprovalState, DualApprovalConfiguration } from '../../../shared/cowork/approval';
+import type { ApprovalDecisionOptions, ApprovalDecisionOutcome, ApprovalReconcileOptions, ApprovalState, RemoteInteractionConfiguration } from '../../../shared/cowork/approval';
 import type {
   CoworkBtwAbortResponse,
   CoworkBtwSubmitResponse,
@@ -227,6 +227,18 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     }) ?? false;
   }
 
+  async reconcileTerminalActiveTurn(
+    sessionId: string,
+    gatewayRunId: string,
+    status: 'succeeded' | 'failed' | 'cancelled' | 'interrupted',
+    beforeApply?: () => void,
+  ): Promise<boolean> {
+    this.assertSessionAccess(sessionId);
+    return this.runtime.reconcileTerminalActiveTurn?.(sessionId, gatewayRunId, status, () => {
+      this.assertSessionAccess(sessionId); beforeApply?.();
+    }) ?? false;
+  }
+
   async getContextUsage(sessionId: string): Promise<CoworkContextUsage | null> {
     if (!this.runtime.getContextUsage) {
       return null;
@@ -234,13 +246,24 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     return this.runtime.getContextUsage(sessionId);
   }
 
-  async compactContext(sessionId: string): Promise<{ compacted: boolean; reason?: string; usage?: CoworkContextUsage | null }> {
+  async compactContext(sessionId: string, startedAt?: number): Promise<{ compacted: boolean; reason?: string; usage?: CoworkContextUsage | null }> {
     const engine = this.safeResolveEngine();
     this.sessionEngine.set(sessionId, engine);
     if (!this.runtime.compactContext) {
       throw new Error(`Context compaction is not supported by engine: ${engine}`);
     }
-    return this.runtime.compactContext(sessionId);
+    return this.runtime.compactContext(sessionId, startedAt);
+  }
+
+  async resetSessionContext(
+    sessionId: string,
+  ): Promise<{ previousDshSessionId: string | null; nextDshSessionId: string | null }> {
+    const engine = this.safeResolveEngine();
+    this.sessionEngine.set(sessionId, engine);
+    if (!this.runtime.resetSessionContext) {
+      return { previousDshSessionId: null, nextDshSessionId: null };
+    }
+    return this.runtime.resetSessionContext(sessionId);
   }
 
   async getForkCompactionSummary(sessionId: string, beforeCreatedAt?: number): Promise<CoworkForkCompactionSummary | null> {
@@ -291,7 +314,7 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
   getPermissionState(id: string): ApprovalState | null { return this.runtime.getPermissionState?.(id) ?? null; }
   getApprovalSubmission(id: string): ApprovalDecisionOutcome | null { return this.runtime.getApprovalSubmission?.(id) ?? null; }
   reconcileApprovalSubmission(id: string, options?: ApprovalReconcileOptions): Promise<ApprovalDecisionOutcome | null> { return this.runtime.reconcileApprovalSubmission?.(id, options) ?? Promise.resolve(null); }
-  configureDualApproval(configuration: DualApprovalConfiguration): void { this.runtime.configureDualApproval?.(configuration); }
+  configureDualApproval(configuration: RemoteInteractionConfiguration): void { this.runtime.configureDualApproval?.(configuration); }
   supportsRemoteTurns(): boolean { return this.runtime.supportsRemoteTurns?.() ?? false; }
   supportsRemoteQuestions(): boolean { return this.runtime.supportsRemoteQuestions?.() ?? false; }
   probeRemoteDecisions(): Promise<boolean> { return this.runtime.probeRemoteDecisions?.() ?? Promise.resolve(false); }
@@ -402,7 +425,7 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     runtime.on(CoworkRuntimeDiagnosticEvent.ExecutionAccepted, (id, requestId) => this.emit(CoworkRuntimeDiagnosticEvent.ExecutionAccepted, id, requestId));
     runtime.on(CoworkRuntimeLifecycleEvent.GatewayReady, () => this.emit(CoworkRuntimeLifecycleEvent.GatewayReady));
     runtime.on('permissionState', (id, state) => this.emit('permissionState', id, state));
-    runtime.on('runTermination', (id, requestId, status) => this.emit('runTermination', id, requestId, status));
+    runtime.on('runTermination', (...args) => this.emit('runTermination', ...args));
     runtime.on('message', (sessionId, message, beforeMessageId) => {
       this.analytics?.message(sessionId, message);
       this.sessionEngine.set(sessionId, engine);
@@ -432,9 +455,9 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
       this.emit('contextUsageUpdate', sessionId, usage);
     });
 
-    runtime.on('contextMaintenance', (sessionId, active) => {
+    runtime.on('contextMaintenance', (sessionId, ...args) => {
       this.sessionEngine.set(sessionId, engine);
-      this.emit('contextMaintenance', sessionId, active);
+      this.emit('contextMaintenance', sessionId, ...args);
     });
 
     runtime.on('permissionRequest', (sessionId, request) => {

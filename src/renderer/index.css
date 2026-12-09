@@ -95,11 +95,47 @@ blockquote {
   contain-intrinsic-size: 500px;
 }
 
+/* Edge-trim outer Markdown document boundaries and nested containers without
+   collapsing top margins across multi-chunk content-visibility seams. */
+.markdown-content > :first-child,
+.markdown-content > .markdown-content-chunk:first-child > :first-child,
+.markdown-content > .markdown-content-chunk-live:first-child > :first-child,
+.markdown-content :is(blockquote, details > div) > :first-child,
+.markdown-content li > :first-child:not(ul):not(ol) {
+  margin-top: 0;
+}
+
+.markdown-content > :last-child,
+.markdown-content > .markdown-content-chunk:last-child > :last-child,
+.markdown-content > .markdown-content-chunk-live:last-child > :last-child,
+.markdown-content > .markdown-content-chunk:not(:last-child) > :last-child,
+.markdown-content > .markdown-content-chunk-live:not(:last-child) > :last-child,
+.markdown-content :is(blockquote, li, details > div) > :last-child {
+  margin-bottom: 0;
+}
+
+/* Skip offscreen layout/style/paint for chunked long Markdown replies while
+   keeping every node searchable (Cmd+F / conversation search) and copyable. */
+.markdown-content-chunk {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 320px;
+}
+
 /* While exporting the conversation as an image, hide the scrollbar so the
    programmatic scrolling does not bake scrollbar thumbs into the capture.
    scrollbar-gutter keeps the reserved width, so layout does not shift. */
 .cowork-export-capturing::-webkit-scrollbar {
   display: none;
+}
+
+.cowork-export-capturing .markdown-content-chunk {
+  content-visibility: visible;
+}
+
+@media print {
+  .markdown-content-chunk {
+    content-visibility: visible;
+  }
 }
 
 .artifact-preview-card-group {
@@ -235,7 +271,6 @@ blockquote {
 
 .artifact-preview-split-btn {
   display: inline-flex;
-  align-items: stretch;
   flex-shrink: 0;
   height: 32px;
   overflow: hidden;
@@ -630,6 +665,35 @@ select::-ms-expand {
       transparent 70%
     ),
     var(--lobster-surface);
+}
+
+/* Horizontal counterpart of .remote-control-popover-hero for Settings → Device management. */
+.remote-devices-banner {
+  background:
+    radial-gradient(
+      58% 140% at 90% 50%,
+      color-mix(in srgb, var(--lobster-primary) 9%, transparent) 0%,
+      transparent 72%
+    ),
+    linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--lobster-surface-raised) 65%, var(--lobster-surface)) 0%,
+      var(--lobster-surface) 100%
+    );
+}
+
+.dark .remote-devices-banner {
+  background:
+    radial-gradient(
+      58% 140% at 90% 50%,
+      color-mix(in srgb, var(--lobster-primary) 15%, transparent) 0%,
+      transparent 74%
+    ),
+    linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--lobster-surface-raised) 45%, var(--lobster-surface)) 0%,
+      var(--lobster-surface) 100%
+    );
 }
 
 @keyframes remote-control-popover-in {

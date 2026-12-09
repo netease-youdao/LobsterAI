@@ -9,6 +9,7 @@ window.__ModuleLoader__.load({
     const FALLBACK_READY_TIMEOUT_MS = 4000;
     const PANEL_KIND_MAIN = 'main';
     const PANEL_KIND_SETTINGS_SECTION = 'settings-section';
+    const PANEL_KIND_PLUGINS_TAB = 'plugins-tab';
     const PANEL_KIND_SESSION_VIEW = 'session-view';
     const CONVERSATION_STORE_KEY = 'dsh.conversation';
     const ALLOWED_SESSION_VIEWS = new Set(['trajectory', 'stats']);
@@ -16,6 +17,7 @@ window.__ModuleLoader__.load({
     function normalizePanelKind(value) {
       const normalized = String(value || '').trim().toLowerCase();
       if (normalized === PANEL_KIND_SETTINGS_SECTION) return PANEL_KIND_SETTINGS_SECTION;
+      if (normalized === PANEL_KIND_PLUGINS_TAB) return PANEL_KIND_PLUGINS_TAB;
       if (normalized === PANEL_KIND_SESSION_VIEW) return PANEL_KIND_SESSION_VIEW;
       return PANEL_KIND_MAIN;
     }
@@ -177,6 +179,16 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="settings"] [data-shortc
   overflow-y: auto !important;
 }
 
+html[data-lobster-embed="true"][data-lobster-embed-mode="plugins-tab"] [data-plugin-bar] {
+  display: none !important;
+  pointer-events: none !important;
+}
+
+html[data-lobster-embed="true"][data-lobster-embed-mode="plugins-tab"] [data-plugin-body]:has(> [data-plugin-bar]) {
+  padding-top: 20px !important;
+  gap: 0 !important;
+}
+
 html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] header:has(> [data-conversation-header-leading]),
 html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-composer-seat] {
   display: none !important;
@@ -215,6 +227,10 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
         document.documentElement.dataset.lobsterEmbedMode = 'settings';
         return;
       }
+      if (currentState && currentState.panelKind === PANEL_KIND_PLUGINS_TAB) {
+        document.documentElement.dataset.lobsterEmbedMode = 'plugins-tab';
+        return;
+      }
       if (currentState && currentState.panelKind === PANEL_KIND_SESSION_VIEW) {
         document.documentElement.dataset.lobsterEmbedMode = 'session-view';
         return;
@@ -245,7 +261,7 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
 
       const keys = entries
         .map((entry) => entry && entry.options && entry.options.key)
-        .filter((key) => typeof key === 'string' && key.length > 0 && key !== 'conversation');
+        .filter((key) => typeof key === 'string' && key.length > 0 && key !== 'conversation' && key !== 'plugins');
 
       if (keys.includes(targetPanelId)) {
         return targetPanelId;
@@ -253,6 +269,46 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
       const normalizedTarget = normalizePanelKey(targetPanelId);
       const fuzzy = keys.find((key) => normalizePanelKey(key) === normalizedTarget);
       return fuzzy || null;
+    }
+
+    function findMatchingPluginsTabId(ctx, targetTabId) {
+      if (!targetTabId || !ctx.slots) return null;
+      const entries = readSlotEntries(ctx, 'plugins.tab');
+      if (entries.length === 0) return null;
+
+      const ids = entries
+        .map((entry) => entry && entry.options && entry.options.id)
+        .filter((id) => typeof id === 'string' && id.length > 0 && id !== 'installed');
+
+      if (ids.includes(targetTabId)) {
+        return targetTabId;
+      }
+      const normalizedTarget = normalizePanelKey(targetTabId);
+      const fuzzy = ids.find((id) => normalizePanelKey(id) === normalizedTarget);
+      return fuzzy || null;
+    }
+
+    function resolvePluginsNavigationStore(ctx) {
+      const entries = readSlotEntries(ctx, 'main');
+      for (const entry of entries) {
+        if (!entry || !entry.options || entry.options.key !== 'plugins') continue;
+        const handle = entry.store;
+        if (!handle || typeof handle.create !== 'function') continue;
+        try {
+          const instance = handle.create();
+          if (
+            instance
+            && instance.actions
+            && typeof instance.actions.setTab === 'function'
+            && typeof instance.actions.setView === 'function'
+          ) {
+            return instance;
+          }
+        } catch {
+          // Try next registration if present.
+        }
+      }
+      return null;
     }
 
     function findMatchingSettingsSectionId(ctx, targetSectionId) {
@@ -376,6 +432,7 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
       let enablingDeveloperTools = false;
       let openSessionRequestedForId = '';
       let lastOpenSessionCallAt = 0;
+      let activePluginsTabTarget = '';
 
       const removeStyles = installEmbedStyles();
       syncEmbedModeAttribute(state);
@@ -474,7 +531,12 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
         guardedSettingsStore = settingsStore;
         if (typeof settingsStore.subscribe === 'function') {
           unsubscribeSettingsStore = settingsStore.subscribe(() => {
-            if (!state || state.panelKind !== PANEL_KIND_SETTINGS_SECTION || !state.panel) return;
+            const isSettingsMode =
+              state
+              && (state.panelKind === PANEL_KIND_SETTINGS_SECTION
+                || (typeof document !== 'undefined'
+                  && document.documentElement.dataset.lobsterEmbedMode === 'settings'));
+            if (!isSettingsMode || !state.panel) return;
             const currentMatched = findMatchingSettingsSectionId(ctx, state.panel);
             if (!currentMatched) return;
             ensureSettingsSectionOpen(settingsStore, currentMatched);
@@ -648,38 +710,68 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
         }
       };
 
-      const trySelectTargetPanel = () => {
-        syncEmbedModeAttribute(state);
-        if (!state) {
-          closeSettingsShellIfOpen();
-          markReady();
-          return true;
-        }
-        if (state.panelKind === PANEL_KIND_SESSION_VIEW) {
-          return trySelectSessionView();
-        }
-        if (!state.panel) {
-          closeSettingsShellIfOpen();
-          markReady();
-          return true;
-        }
-        if (state.panelKind === PANEL_KIND_SETTINGS_SECTION) {
-          const matchedSectionId = findMatchingSettingsSectionId(ctx, state.panel);
-          const settingsStore = resolveSettingsShellStore(ctx);
-          if (!matchedSectionId || !settingsStore) return false;
-          try {
-            attachSettingsGuard(settingsStore);
-            ensureSettingsSectionOpen(settingsStore, matchedSectionId);
-            markReady();
-            return true;
-          } catch {
-            return false;
-          }
-        }
+      const activatePluginsTab = (targetPanelId, forceResetView) => {
+        const matchedTabId = findMatchingPluginsTabId(ctx, targetPanelId);
+        const navStore = resolvePluginsNavigationStore(ctx);
+        if (!matchedTabId || !navStore) return false;
         closeSettingsShellIfOpen();
-        const matchedKey = findMatchingMainPanelKey(ctx, state.panel);
+        try {
+          const activeId = ctx.layout.panelInfo?.getSnapshot?.()?.activePanelId ?? null;
+          if (activeId !== 'plugins') {
+            ctx.layout.selectPanel('plugins');
+          }
+          const snap = typeof navStore.getSnapshot === 'function' ? navStore.getSnapshot() : null;
+          const viewingDetailFromTab =
+            snap
+            && snap.view
+            && (snap.view.kind === 'package' || snap.view.kind === 'row')
+            && snap.view.returnTab === matchedTabId;
+          if (forceResetView || !viewingDetailFromTab) {
+            if (!snap || snap.tab !== matchedTabId) {
+              navStore.actions.setTab(matchedTabId);
+            }
+            if (snap && snap.view && snap.view.kind !== 'list') {
+              navStore.actions.setView({ kind: 'list' });
+            }
+          }
+          if (typeof document !== 'undefined') {
+            document.documentElement.dataset.lobsterEmbedMode = 'plugins-tab';
+          }
+          activePluginsTabTarget = targetPanelId;
+          markReady();
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
+      const activateSettingsSection = (targetPanelId) => {
+        const matchedSectionId = findMatchingSettingsSectionId(ctx, targetPanelId);
+        const settingsStore = resolveSettingsShellStore(ctx);
+        if (!matchedSectionId || !settingsStore) return false;
+        try {
+          activePluginsTabTarget = '';
+          if (typeof document !== 'undefined') {
+            document.documentElement.dataset.lobsterEmbedMode = 'settings';
+          }
+          attachSettingsGuard(settingsStore);
+          ensureSettingsSectionOpen(settingsStore, matchedSectionId);
+          markReady();
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
+      const activateMainPanel = (targetPanelId) => {
+        closeSettingsShellIfOpen();
+        const matchedKey = findMatchingMainPanelKey(ctx, targetPanelId);
         if (!matchedKey) return false;
         try {
+          activePluginsTabTarget = '';
+          if (typeof document !== 'undefined') {
+            document.documentElement.dataset.lobsterEmbedMode = 'main';
+          }
           const activeId = ctx.layout.panelInfo?.getSnapshot?.()?.activePanelId ?? null;
           if (activeId !== matchedKey) {
             ctx.layout.selectPanel(matchedKey);
@@ -689,6 +781,47 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
         } catch {
           return false;
         }
+      };
+
+      const trySelectTargetPanel = (options) => {
+        const forceResetView = Boolean(options && options.forceResetView);
+        syncEmbedModeAttribute(state);
+        if (!state) {
+          activePluginsTabTarget = '';
+          closeSettingsShellIfOpen();
+          markReady();
+          return true;
+        }
+        if (state.panelKind === PANEL_KIND_SESSION_VIEW) {
+          activePluginsTabTarget = '';
+          return trySelectSessionView();
+        }
+        if (!state.panel) {
+          activePluginsTabTarget = '';
+          closeSettingsShellIfOpen();
+          markReady();
+          return true;
+        }
+        if (state.panelKind === PANEL_KIND_SETTINGS_SECTION) {
+          return activateSettingsSection(state.panel);
+        }
+        if (state.panelKind === PANEL_KIND_PLUGINS_TAB) {
+          if (activatePluginsTab(state.panel, forceResetView)) return true;
+          if (activateMainPanel(state.panel)) return true;
+          return activateSettingsSection(state.panel);
+        }
+        // Main panel: if already settled on a `plugins.tab` fallback for the same target
+        // (e.g. `dshmarket`, whose `main` slot is gated off by default while `plugins.tab`
+        // is active), stay steady instead of remounting mid-session.
+        if (
+          activePluginsTabTarget === state.panel
+          && !forceResetView
+          && findMatchingPluginsTabId(ctx, state.panel)
+        ) {
+          return activatePluginsTab(state.panel, false);
+        }
+        if (activateMainPanel(state.panel)) return true;
+        return activatePluginsTab(state.panel, forceResetView);
       };
 
       // Optional service injections for theme, locale, and session-view navigation.
@@ -779,7 +912,8 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
         syncEmbedModeAttribute(state);
         syncThemeAndLocale(state);
         if (targetChanged && hasPendingEmbedTarget(state)) {
-          const alreadyMatched = trySelectTargetPanel();
+          activePluginsTabTarget = '';
+          const alreadyMatched = trySelectTargetPanel({ forceResetView: true });
           if (!alreadyMatched && !stayingInSessionView) {
             document.documentElement.dataset.lobsterEmbedReady = 'false';
             armReadyFallback();
@@ -800,6 +934,9 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
           trySelectTargetPanel();
         });
         const offSettingsSection = ctx.slots.subscribe('settings.section', () => {
+          trySelectTargetPanel();
+        });
+        const offPluginsTab = ctx.slots.subscribe('plugins.tab', () => {
           trySelectTargetPanel();
         });
         const offConversationView = ctx.slots.subscribe('conversation.view', () => {
@@ -824,6 +961,7 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
           window.removeEventListener('hashchange', handleHashChange);
           offConversationSession();
           offConversationView();
+          offPluginsTab();
           offSettingsSection();
           offSidebarSettings();
           offSidebar();

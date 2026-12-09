@@ -117,6 +117,14 @@ function matchesJobNotice(message, jobId) {
     && typeof message.content[0].text === 'string' && message.content[0].text.includes(jobId);
 }
 
+function parseSendMessageTarget(raw) {
+  let args = raw;
+  if (typeof raw === 'string') {
+    try { args = JSON.parse(raw); } catch { return undefined; }
+  }
+  return args && typeof args === 'object' && typeof args.agent === 'string' && args.agent.trim() ? args.agent.trim() : undefined;
+}
+
 export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, interaction, localSteerIds, desktopStop = false, recordLimit = PAGE_SIZE) {
   const linkedSteers = new Set(Array.isArray(localSteerIds) ? localSteerIds : []);
   const replay = Number.isSafeInteger(afterSeq) && afterSeq >= -1;
@@ -134,6 +142,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   const pendingChildren = new Set();
   const externalChildren = new Set();
   const pendingCalls = new Map();
+  const pendingSendMessages = new Map();
   const claimedMessages = new Set();
   const originalInputs = new Set();
   let accepted = false;
@@ -146,6 +155,8 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   let ambiguousChildren = false;
   let turnChildren = new Set();
   const catalogByName = new Map();
+  const sessionCatalogById = new Map();
+  const sessionCatalogByName = new Map();
   let status = UNKNOWN;
   let parentTerminal = null;
   const sourceId = message => ['user', 'retry'].includes(message?.source?.kind) ? message.source.rpcId : undefined;
@@ -222,7 +233,14 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
     previous = inherited ? undefined : event;
     if (replacement) continue;
     if (!inherited) rememberContext(event, passiveIds, requestId);
-    if (type === 'turn/start') pendingCalls.clear();
+    if (type === 'turn/start') { pendingCalls.clear(); pendingSendMessages.clear(); }
+    if (!inherited && type === 'subagent/catalog' && typeof data?.childId === 'string' && data.childId) {
+      sessionCatalogById.set(data.childId, { mode: data.mode });
+      if (typeof data.name === 'string' && data.name) {
+        const previousId = sessionCatalogByName.get(data.name);
+        sessionCatalogByName.set(data.name, previousId === undefined || previousId === data.childId ? data.childId : null);
+      }
+    }
     if (!inherited && openTurn !== null && (ownedTurn === openTurn || consumedLocalSteer)
       && (type === 'subagent/catalog' || type === 'tool/result' && data.meta?.kind === 'activation')) {
       const childId = data.childId ?? data.meta?.childId;
@@ -242,7 +260,30 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       }
     }
     if (!inherited && openTurn !== null && ownedTurn === openTurn && type === 'tool/call') pendingCalls.set(data.callId, data.name);
-    if (type === 'tool/result') pendingCalls.delete(data.callId ?? data.message?.toolCallId ?? data.message?.callId);
+    if (!inherited && openTurn !== null && (ownedTurn === openTurn || consumedLocalSteer) && type === 'tool/call'
+      && data.name === 'send_message' && typeof data.callId === 'string' && data.callId) {
+      const target = parseSendMessageTarget(data.arguments);
+      if (target) pendingSendMessages.set(data.callId, target);
+    }
+    if (type === 'tool/result') {
+      const resultCallId = data.callId ?? data.message?.toolCallId ?? data.message?.callId;
+      pendingCalls.delete(resultCallId);
+      const sendTarget = pendingSendMessages.get(resultCallId);
+      if (sendTarget !== undefined) {
+        pendingSendMessages.delete(resultCallId);
+        const isError = Boolean(data.isError || data.message?.isError || data.error || data.meta?.lobsterToolResult?.isError);
+        if (!inherited && !isError && openTurn !== null && (ownedTurn === openTurn || consumedLocalSteer)) {
+          const childId = sessionCatalogByName.has(sendTarget)
+            ? sessionCatalogByName.get(sendTarget)
+            : (sessionCatalogById.has(sendTarget) ? sendTarget : null);
+          if (childId) {
+            if (ownedTurn === openTurn) pendingChildren.add(childId);
+            turnChildren.add(childId);
+            if (sessionCatalogById.get(childId)?.mode === 'external') externalChildren.add(childId);
+          }
+        }
+      }
+    }
     if (type === 'agent/inbox/spliced') {
       const queue = queues[data.target];
       const count = data.removedCount ?? 0;
@@ -393,7 +434,7 @@ function originalChild(child, parentId, interaction) {
 }
 
 async function allChildrenEnded(ctx, parentId, childIds, depth = 1) {
-  if (!childIds?.length || depth > 2) return false;
+  if (!childIds?.length || depth > 4) return false;
   const agents = ctx.get('agents');
   const persistence = ctx.get('sessionPersistence');
   for (const id of childIds) {
@@ -433,7 +474,7 @@ function cancelOriginalChildren(ctx, rootId, root, childIds) {
   if (!subagents?.interrupt) return false;
   const visit = (parentId, id, depth) => {
     const state = originalChild(agents?.get(id), parentId);
-    if (!state || depth > 2) return false;
+    if (!state || depth > 4) return false;
     // Evaluate each sibling even when an earlier sibling has gone cold or was reused.
     let verified = true;
     for (const next of state.children) if (!visit(id, next, depth + 1)) verified = false;
@@ -511,6 +552,43 @@ async function inspectOverflowRollback(ctx, sessionId, successorId, requestId) {
 export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = false) {
   const { sessionId, requestId } = payload ?? {};
   if (typeof sessionId !== 'string' || !sessionId || typeof requestId !== 'string' || !requestId) return { status: UNKNOWN };
+  if ((payload.confirmNotReceived === true || payload.confirmContinuation === true) && !cancel && !desktopStop) {
+    // A normal read may race another Host's writer or reuse a replay window.
+    // Only attest absence in the complete log while holding the sole writer.
+    const persistence = ctx.get('sessionPersistence');
+    if (!persistence || ctx.get('agents')?.get(sessionId)) return { status: UNKNOWN };
+    let writer;
+    try {
+      writer = await persistence.open(sessionId, 'write');
+      const { events } = await writer.read(0);
+      if (ctx.get('agents')?.get(sessionId) || writer.id !== sessionId || writer.access !== 'write'
+        || !events.length || !events.every((event, index) => event.seq === index)
+        || events.some(({ type, data }) => type === 'user/message' && data?.source?.rpcId === requestId
+          || type === 'agent/inbox/spliced' && data.inserted?.some(item => item.source?.rpcId === requestId))) return { status: UNKNOWN };
+      const evidence = inspectRemoteTurn(events, writer.inheritedEventCount, requestId);
+      if (payload.confirmContinuation === true) {
+        // Fork only from a closed native turn. Outstanding background work or
+        // delegated sessions need separate lifecycle proof.
+        if (evidence.status !== UNKNOWN || evidence.accepted !== false || evidence.hasActiveRun !== false
+          || events.some(event => event.type === 'subagent/catalog')) return { status: UNKNOWN };
+        const jobs = new Set();
+        for (const event of events) {
+          if (event.type === 'job/registered') jobs.add(event.data.jobId);
+          if (event.type === 'job/settled') jobs.delete(event.data.jobId);
+        }
+        const end = events.findLast(event => event.type === 'turn/end');
+        if (jobs.size || !end || end.data.reason?.kind !== 'completed') return { status: UNKNOWN };
+        return { status: UNKNOWN, continuationBoundary: end.seq, journalRevision: prefixHash(events, events.length) };
+      }
+      return { status: UNKNOWN, requestNotReceived: evidence.status === UNKNOWN && evidence.accepted === false
+        && evidence.turn === null && evidence.hasActiveRun === false };
+    } catch (error) {
+      if (error?.name === 'SessionAlreadyOwnedError' || error?.name === 'SessionPersistenceNotFoundError') return { status: UNKNOWN };
+      throw error;
+    } finally {
+      await writer?.close();
+    }
+  }
   if (payload.overflowRollbackSession !== undefined) {
     if (cancel || desktopStop || payload.afterSeq !== undefined || payload.interaction) return { status: UNKNOWN };
     return inspectOverflowRollback(ctx, sessionId, payload.overflowRollbackSession, requestId);
@@ -547,23 +625,33 @@ export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = fa
       if (item?.source?.rpcId === requestId) agent.inbox.remove(item.id);
       return stripInternal(inspect());
     }
+    const settleEndedChildrenLive = async (current) => {
+      if (!payload.interaction && current.status === 'running'
+        && current._parentTerminal && current._pendingChildren?.length
+        && agent.status !== 'running' && !agent.inbox?.hasPending) {
+        const seqBefore = agent.session.seq;
+        if (await allChildrenEnded(ctx, sessionId, current._pendingChildren)) {
+          const liveNow = ctx.get('agents')?.get(sessionId);
+          if (agent.status !== 'running' && !agent.inbox?.hasPending && agent.session.seq === seqBefore
+            && (!liveNow || (liveNow.status !== 'running' && !liveNow.inbox?.hasPending && liveNow.session.seq === seqBefore))) {
+            return { ...current, status: current._parentTerminal, hasActiveRun: false, canCancel: false, cancellableChildren: [] };
+          }
+        }
+      }
+      return current;
+    };
     if (cancel && evidence.status === 'running' && evidence.cancellableChildren?.length) {
-      if (!cancelOriginalChildren(ctx, sessionId, agent, evidence.cancellableChildren)) return stripInternal({ ...evidence, canCancel: false });
+      if (!cancelOriginalChildren(ctx, sessionId, agent, evidence.cancellableChildren)) {
+        const settled = await settleEndedChildrenLive(evidence);
+        return stripInternal(settled !== evidence ? settled : { ...evidence, canCancel: false });
+      }
     }
     if (cancel && evidence.canCancel && evidence.status === 'running') {
       // No await between the conditional proof and cancellation on the host event loop.
       agent.cancel({ kind: 'user' }, { keepInbox: true });
     }
-    if (!cancel && !desktopStop && !payload.interaction && evidence.status === 'running'
-      && evidence._parentTerminal && evidence._pendingChildren?.length
-      && agent.status !== 'running' && !agent.inbox?.hasPending) {
-      const seqBefore = agent.session.seq;
-      if (await allChildrenEnded(ctx, sessionId, evidence._pendingChildren)
-        && agent.status !== 'running' && !agent.inbox?.hasPending && agent.session.seq === seqBefore) {
-        evidence = { ...evidence, status: evidence._parentTerminal, hasActiveRun: false, canCancel: false, cancellableChildren: [] };
-      }
-    }
-    return stripInternal(cancel ? inspect() : evidence);
+    const result = await settleEndedChildrenLive(cancel ? inspect() : evidence);
+    return stripInternal(result);
   }
   const persistence = ctx.get('sessionPersistence');
   if (!persistence) return { status: UNKNOWN };
@@ -580,7 +668,7 @@ export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = fa
     let evidence = inspectRemoteTurn(events, handle.inheritedEventCount, requestId, cancel ? undefined : payload.afterSeq,
       payload.interaction, (!cancel || desktopStop) && !payload.interaction ? payload.localSteerIds : undefined, desktopStop,
       revision !== undefined ? WINDOW_SIZE : PAGE_SIZE);
-    if (!cancel && !desktopStop && !payload.interaction && evidence.status === 'running'
+    if (!payload.interaction && evidence.status === 'running'
       && evidence._parentTerminal && evidence._pendingChildren?.length
       && await allChildrenEnded(ctx, sessionId, evidence._pendingChildren)
       && !ctx.get('agents')?.get(sessionId)) {

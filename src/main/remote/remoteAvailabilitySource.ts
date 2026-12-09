@@ -5,7 +5,7 @@ import { stableJson } from './canonical';
 import { replaceCoreTrigger } from './remoteCoreTriggers';
 import { questionSessionSql, questionStatusSql } from './remoteQuestionEvidence';
 import { ReplyModelMetadataBytes } from './remoteReplyModel';
-import { redactReplyText } from './remoteReplyProjection';
+import { truncateRedactedChars } from './remoteReplyProjection';
 import { fitExpertSessionPreview } from './remoteSessionPreview';
 import type { ProjectionRecord, RemoteRun, RemoteStore } from './remoteStore';
 
@@ -69,9 +69,13 @@ export function initializeAvailabilitySource(db: Database.Database): void {
     replaceCoreTrigger(db, `CREATE TRIGGER remote_live_message_${operation.toLowerCase()} AFTER ${operation} ON cowork_messages BEGIN
       INSERT INTO remote_live_revisions VALUES(${ref}.session_id,${ref}.id,1,${operation === 'DELETE' ? 1 : 0})
       ON CONFLICT(session_id,object_id) DO UPDATE SET revision=revision+1,deleted=excluded.deleted;
-      ${operation === 'DELETE' ? `INSERT INTO remote_control_revisions VALUES(OLD.session_id,1) ON CONFLICT(session_id) DO UPDATE SET revision=revision+1;
+      ${operation === 'INSERT'
+        ? "DELETE FROM remote_control_pending WHERE session_id=NEW.session_id AND object_key='message.deleted:'||NEW.id;"
+        : operation === 'DELETE'
+          ? `INSERT INTO remote_control_revisions VALUES(OLD.session_id,1) ON CONFLICT(session_id) DO UPDATE SET revision=revision+1;
         INSERT INTO remote_control_pending SELECT OLD.session_id,'message.deleted:'||OLD.id,revision FROM remote_control_revisions WHERE session_id=OLD.session_id
-        ON CONFLICT(session_id,object_key) DO UPDATE SET revision=excluded.revision;` : ''} END;`);
+        ON CONFLICT(session_id,object_key) DO UPDATE SET revision=excluded.revision;`
+          : ''} END;`);
     replaceCoreTrigger(db, `CREATE TRIGGER remote_control_session_${operation.toLowerCase()} AFTER ${operation} ON cowork_sessions BEGIN
       INSERT INTO remote_control_revisions VALUES(${ref}.id,1)
       ON CONFLICT(session_id) DO UPDATE SET revision=revision+1; END;`);
@@ -102,16 +106,19 @@ export interface ControlSnapshot { revision: string; records: ProjectionRecord[]
 export function availabilityControlSnapshot(store: RemoteStore, localId: string, pendingRunIds: string[] = [], includeDirtyRuns = true, required: { approvalIds?: string[]; questionIds?: string[]; deletedMessageIds?: string[] } = {}, options: { incremental?: boolean; paged?: boolean } = {}): ControlSnapshot {
   return store.db.transaction(() => {
     let capturedBytes = 0;
-    const boundedState = (key: string): void => {
+    const boundedState = (key: string, maxBytes = 32 * 1024, countTowardsWire = true): void => {
       const header = store.db.prepare('SELECT octet_length(value) AS bytes FROM remote_state WHERE key=?').get(key) as { bytes: number } | undefined;
-      const bytes = header?.bytes || 0; capturedBytes += bytes;
-      if (bytes > 32 * 1024 || capturedBytes > 1024 * 1024) throw new Error('REMOTE_CONTROL_CHECKPOINT_BUDGET');
+      const bytes = header?.bytes || 0;
+      if (countTowardsWire) capturedBytes += bytes;
+      if (bytes > maxBytes || capturedBytes > 1024 * 1024) throw new Error('REMOTE_CONTROL_CHECKPOINT_BUDGET');
     };
     const session = store.db.prepare('SELECT substr(title,1,128) AS title,created_at,updated_at,status FROM cowork_sessions WHERE id=?').get(localId) as Record<string, any> | undefined;
     if (!session) throw new Error('REMOTE_CONTROL_CORE_SESSION_MISSING');
     const binding = store.controlBinding(localId);
     if (!binding || store.isSyncClosed(localId)) throw new Error('REMOTE_CONTROL_CORE_SESSION_CLOSED');
-    for (const key of ['syncTargetHistory','run','origin','workspace','inputModel','inputFence','deletionGuard']) boundedState(`${key}:${localId}`);
+    // Local-only foreign-run filter never enters wire payloads; allow up to 1 MiB so long-lived sessions stay controllable.
+    boundedState(`syncTargetHistory:${localId}`, 1024 * 1024, false);
+    for (const key of ['run','origin','workspace','inputModel','inputFence','deletionGuard']) boundedState(`${key}:${localId}`);
     const targetHistory = store.get<{ runIds: string[] }>(`syncTargetHistory:${localId}`);
     const foreignRuns = new Set(targetHistory?.runIds || []);
     const visible = (runId: string): boolean => !foreignRuns.has(runId) && store.get<boolean>(`runPublished:${runId}`) !== false;
@@ -129,7 +136,7 @@ export function availabilityControlSnapshot(store: RemoteStore, localId: string,
       if (ids.length > 64) throw new Error('REMOTE_CONTROL_CHECKPOINT_BUDGET');
       const prefix = `${kind}:${localId}:`;
       const rows = store.db.prepare(`SELECT key,octet_length(value) AS bytes FROM remote_state WHERE key>=? AND key<?
-        AND (key IN (SELECT ?||value FROM json_each(?)) ${options.incremental ? '' : "OR CASE WHEN octet_length(value)>32768 THEN 1 WHEN json_valid(value) THEN json_extract(value,'$.status')='pending' ELSE 1 END"})
+        AND (key IN (SELECT ?||value FROM json_each(?)) ${options.incremental ? '' : "OR CASE WHEN octet_length(value)>1048576 THEN 1 WHEN json_valid(value) THEN json_extract(value,'$.status')='pending' ELSE 1 END"})
         ORDER BY key LIMIT ?`).all(prefix, `${prefix}\uffff`, prefix, JSON.stringify(ids), limit) as Array<{ key: string; bytes: number }>;
       capturedBytes += rows.reduce((sum, row) => sum + row.bytes, 0);
       if (rows.length > 64 || rows.some(row => row.bytes > 32768) || capturedBytes > 1024 * 1024) throw new Error('REMOTE_CONTROL_CHECKPOINT_BUDGET');
@@ -172,8 +179,8 @@ export function availabilityControlSnapshot(store: RemoteStore, localId: string,
     const inputVersion = store.inputVersion(localId);
     const recent = store.db.prepare("SELECT substr(content,1,512) AS content FROM cowork_messages WHERE session_id=? AND type IN ('user','assistant') ORDER BY sequence DESC LIMIT 1").get(localId) as { content: string } | undefined;
     const summary = fitExpertSessionPreview({
-      sessionId: binding.session_id, title: redactReplyText(String(session.title || '')).slice(0, 128).replace(/[\uD800-\uDBFF]$/u, ''), origin: store.get(`origin:${localId}`) || 'desktop',
-      workspaceId: store.get(`workspace:${localId}`), preview: redactReplyText(recent?.content || '').slice(0, 512), createdAt: new Date(session.created_at).toISOString(),
+      sessionId: binding.session_id, title: truncateRedactedChars(String(session.title || ''), 128), origin: store.get(`origin:${localId}`) || 'desktop',
+      workspaceId: store.get(`workspace:${localId}`), preview: truncateRedactedChars(recent?.content || '', 512), createdAt: new Date(session.created_at).toISOString(),
       updatedAt: new Date(session.updated_at).toISOString(), localStatus: session.status, controlVersion, run,
       ...(store.currentTaskUsage(localId) ? { taskUsage: store.currentTaskUsage(localId) } : {}),
       agent: store.currentAgentSummary(localId), deletionGuard: store.deletionGuard(localId), inputVersion, inputModel: store.get(`inputModel:${localId}`),
@@ -192,19 +199,26 @@ export function availabilityControlSnapshot(store: RemoteStore, localId: string,
     const deletedIds = [...new Set([...requiredDeletedIds, ...(options.incremental
       ? pending.filter(item => item.object_key.startsWith('message.deleted:')).map(item => item.object_key.slice('message.deleted:'.length)) : [])])];
     if (deletedIds.length > 64) throw new Error('REMOTE_CONTROL_CHECKPOINT_BUDGET');
-    const deletedLimit = options.incremental ? deletedIds.length : options.paged ? 4097 : includeDirtyRuns ? 24 : 65;
+    const maxRecords = options.paged ? 4096 : 64;
+    const deletedLimit = options.incremental
+      ? deletedIds.length
+      : includeDirtyRuns
+        ? 24
+        : Math.max(0, maxRecords - records.length);
     if (requiredDeletedIds.length > deletedLimit) throw new Error('REMOTE_CONTROL_CHECKPOINT_BUDGET');
     const prioritizeRequired = !options.incremental && requiredDeletedIds.length > 0;
-    // A reconciliation page must contain every required source object. The publisher separately
-    // limits wire batches and advances this page only after all changed records are acknowledged.
-    const deleted = store.db.prepare(`SELECT object_id,revision FROM remote_live_revisions r WHERE session_id=? AND deleted=1
+    // A reconciliation page must contain every required source object. Extra historical tombstones
+    // beyond the checkpoint budget are left for incremental reconciliation after activation.
+    const deleted = !options.incremental && deletedLimit === 0
+      ? []
+      : store.db.prepare(`SELECT object_id,revision FROM remote_live_revisions r WHERE session_id=? AND deleted=1
       ${options.incremental ? 'AND object_id IN (SELECT value FROM json_each(?))' : includeDirtyRuns ? `AND (EXISTS(SELECT 1 FROM remote_control_pending p WHERE p.session_id=r.session_id AND p.object_key='message.deleted:'||r.object_id)
         OR object_id IN (SELECT value FROM json_each(?)))` : ''} ORDER BY ${prioritizeRequired ? 'CASE WHEN object_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END,' : ''}object_id LIMIT ${deletedLimit}`)
-      .all(localId,...(includeDirtyRuns || options.incremental ? [JSON.stringify(deletedIds)] : []),
-        ...(prioritizeRequired ? [JSON.stringify(requiredDeletedIds)] : [])) as Array<{ object_id: string; revision: number }>;
+        .all(localId,...(includeDirtyRuns || options.incremental ? [JSON.stringify(deletedIds)] : []),
+          ...(prioritizeRequired ? [JSON.stringify(requiredDeletedIds)] : [])) as Array<{ object_id: string; revision: number }>;
     if (requiredDeletedIds.some(id => !deleted.some(item => item.object_id === id))) throw new Error('REMOTE_CONTROL_DELETION_EVIDENCE_MISSING');
     records.push(...deleted.map(item => ({ eventType: 'message.deleted', payload: { messageId: item.object_id, sourceObjectRevision: String(item.revision) } })));
-    if (records.length > (options.paged ? 4096 : 64) || Buffer.byteLength(stableJson(records)) > (options.paged ? 16 * 1024 * 1024 : 240 * 1024)) throw new Error('REMOTE_CONTROL_CHECKPOINT_BUDGET');
+    if (records.length > maxRecords || Buffer.byteLength(stableJson(records)) > (options.paged ? 16 * 1024 * 1024 : 240 * 1024)) throw new Error('REMOTE_CONTROL_CHECKPOINT_BUDGET');
     const revision = (store.db.prepare('SELECT revision FROM remote_control_revisions WHERE session_id=?').get(localId) as { revision: number } | undefined)?.revision || 1;
     // hash is calculated by the caller after this small core transaction.
     return { revision: String(revision), records, hash: '' };

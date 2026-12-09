@@ -45,6 +45,7 @@ import { CoworkStore } from './coworkStore';
 import { setLanguage, t } from './i18n';
 import { buildCoworkContinuityCapsule, ContinuityCapsuleSource } from './libs/agentEngine/coworkContinuityCapsule';
 import { deriveForkToolUseId } from './libs/coworkForkToolUseIds';
+import { LocalDshSessionDeletions } from './libs/dsh/localDshSessionDeletions';
 import type { SessionProjectionChanges } from './libs/sessionProjectionNotifications';
 import { ownershipOperationGate } from './ownershipOperationGate';
 import { replyInputModel } from './remote/remoteReplyModel';
@@ -1660,7 +1661,7 @@ test('forkSession copies stable history and records fork metadata', () => {
     sid,
     'assistant',
     'finished answer',
-    '{"toolUseId":"tool-done","requestId":"req-1","keep":"yes"}',
+    '{"toolUseId":"tool-done","requestId":"req-1","remoteRunId":"parent-run-1","remoteCommandId":"parent-cmd-1","keep":"yes"}',
     3,
     3000,
   );
@@ -1671,10 +1672,12 @@ test('forkSession copies stable history and records fork metadata', () => {
   });
 
   expect(fork.id).not.toBe(sid);
-  expect(fork.title).toBe('test (fork)');
+  expect(fork.title).toBe('test (1)');
   expect(fork.cwd).toBe('/tmp');
   expect(fork.status).toBe('idle');
   expect(fork.parentSessionId).toBe(sid);
+  expect(fork.parentSessionTitle).toBe('test');
+  expect(fork.parentSessionAgentId).toBe('main');
   expect(fork.forkedFromMessageId).toBe('msg-assistant');
   expect(fork.forkMode).toBe(CoworkForkMode.Conversation);
   expect(fork.messages).toHaveLength(2);
@@ -1693,6 +1696,36 @@ test('forkSession copies stable history and records fork metadata', () => {
     { content: 'start here', sequence: 1 },
     { content: 'finished answer', sequence: 3 },
   ]);
+});
+
+test('forkSession increments trailing fork numbers without collisions and exposes live parent title', () => {
+  const source = store.createSession('周报整理', '/tmp');
+  const firstFork = store.forkSession({ sourceSessionId: source.id });
+  const secondFork = store.forkSession({ sourceSessionId: source.id });
+  const nestedFork = store.forkSession({ sourceSessionId: firstFork.id });
+
+  expect(firstFork.title).toBe('周报整理 (1)');
+  expect(secondFork.title).toBe('周报整理 (2)');
+  expect(nestedFork.title).toBe('周报整理 (3)');
+  expect(firstFork.parentSessionTitle).toBe('周报整理');
+  expect(nestedFork.parentSessionTitle).toBe('周报整理 (1)');
+
+  const fullWidthSource = store.createSession('需求评审（1）', '/tmp');
+  const fullWidthFork = store.forkSession({ sourceSessionId: fullWidthSource.id });
+  expect(fullWidthFork.title).toBe('需求评审（2）');
+
+  const summaries = store.listSessions();
+  const firstSummary = summaries.find((item) => item.id === firstFork.id);
+  expect(firstSummary?.parentSessionId).toBe(source.id);
+  expect(firstSummary?.parentSessionTitle).toBe('周报整理');
+
+  store.updateSession(source.id, { title: '周报整理（已定稿）' });
+  expect(store.getSession(firstFork.id, 0)?.parentSessionTitle).toBe('周报整理（已定稿）');
+  expect(store.listSessions().find((item) => item.id === firstFork.id)?.parentSessionTitle).toBe('周报整理（已定稿）');
+
+  store.deleteSession(source.id);
+  expect(store.getSession(firstFork.id, 0)?.parentSessionTitle).toBeNull();
+  expect(store.listSessions().find((item) => item.id === firstFork.id)?.parentSessionTitle).toBeNull();
 });
 
 test('forkSession keeps parallel tool results paired with their calls', () => {
@@ -2232,15 +2265,38 @@ test.each([true, false])('history replacement only notifies newer fractional use
   expect(listener).toHaveBeenCalledTimes(1);
 });
 
-test('resetRunningSessions batches changed projections and leaves no-op reset silent', () => {
+test('resetRunningSessions batches changed projections, resets stale running subagent runs, and leaves no-op reset silent', () => {
   insertSession('reset-a', 'main', 'A', 1);
   insertSession('reset-b', 'main', 'B', 1);
   db.prepare("UPDATE cowork_sessions SET status = 'running'").run();
+  db.exec(`
+    DROP TABLE subagent_runs;
+    CREATE TABLE subagent_runs (
+      id TEXT PRIMARY KEY,
+      parent_session_id TEXT,
+      child_cowork_session_id TEXT,
+      status TEXT,
+      ended_at INTEGER
+    );
+    INSERT INTO subagent_runs VALUES ('run-stale', 'reset-a', NULL, 'running', NULL);
+    INSERT INTO subagent_runs VALUES ('run-done', 'reset-b', NULL, 'done', 123);
+  `);
   const listener = vi.fn();
   store.onSessionProjectionChanges(listener);
   expect(store.resetRunningSessions()).toBe(2);
   expect(listener).toHaveBeenCalledTimes(1);
   expect(listener.mock.calls[0][0].changedSessionIds.sort()).toEqual(['reset-a', 'reset-b']);
+  const staleRun = db.prepare('SELECT status, ended_at FROM subagent_runs WHERE id = ?').get('run-stale') as {
+    status: string;
+    ended_at: number | null;
+  };
+  expect(staleRun.status).toBe('error');
+  expect(typeof staleRun.ended_at).toBe('number');
+  const doneRun = db.prepare('SELECT status, ended_at FROM subagent_runs WHERE id = ?').get('run-done') as {
+    status: string;
+    ended_at: number | null;
+  };
+  expect(doneRun).toEqual({ status: 'done', ended_at: 123 });
   expect(store.resetRunningSessions()).toBe(0);
   expect(listener).toHaveBeenCalledTimes(1);
 });
@@ -2361,6 +2417,60 @@ test.each([false, true])('single and batch deletions publish unique artifact/ses
     deletedSessionIds: batch ? ['delete-a', 'delete-b'] : ['delete-a'],
     affectedArtifactIds: ['shared-file'],
   });
+});
+
+test('commits DSH deletion receipts with the session and retries pending files on restart', async () => {
+  insertSession('deleted');
+  insertSession('retained');
+  store.updateSession('deleted', { claudeSessionId: 'dsh:target' });
+  store.updateSession('retained', { claudeSessionId: 'dsh:shared' });
+  const addVersion = db.prepare(`INSERT INTO cowork_message_versions
+    (id, session_id, fork_key, ordinal, active, head_message_id, snapshot_json)
+    VALUES (?, 'deleted', 'fork', 0, 0, 'head', ?)`);
+  for (const id of ['previous', 'shared']) addVersion.run(id, JSON.stringify({ storedSessionId: 'dsh:' + id }));
+  const receipts = new LocalDshSessionDeletions(db);
+  expect(() => store.runSessionTransaction(() => {
+    store.deleteSession('deleted');
+    throw new Error('rollback');
+  })).toThrow('rollback');
+  expect(receipts.has('target')).toBe(false);
+
+  store.deleteSession('deleted');
+  await receipts.cleanFiles(async () => ({ skipped: true }));
+  const restarted = new LocalDshSessionDeletions(db);
+  const removed: string[] = [];
+  const remove = async (id: string) => { removed.push(id); return {}; };
+  await Promise.all([restarted.cleanFiles(remove), restarted.cleanFiles(remove)]);
+  await restarted.cleanFiles(remove);
+  expect(removed.sort()).toEqual(['previous', 'target']);
+  expect(restarted.has('target')).toBe(true);
+  expect(restarted.has('shared')).toBe(false);
+  expect(store.getSession('retained')?.claudeSessionId).toBe('dsh:shared');
+});
+
+test('keeps case-alias history owned by another session and retries a locked history file', async () => {
+  for (const id of ['deleted', 'retained', 'archived', 'locked']) insertSession(id);
+  store.updateSession('deleted', { claudeSessionId: 'dsh:session-ABC' });
+  store.updateSession('retained', { claudeSessionId: 'dsh:session-abc' });
+  store.updateSession('locked', { claudeSessionId: 'dsh:session-locked' });
+  store.updateSession('archived', { claudeSessionId: 'dsh:session-Version' });
+  db.prepare(`INSERT INTO cowork_message_versions
+    (id, session_id, fork_key, ordinal, active, head_message_id, snapshot_json)
+    VALUES ('old', 'retained', 'fork', 0, 0, 'head', ?)`).run(JSON.stringify({ storedSessionId: 'dsh:session-version' }));
+  store.deleteSessions(['deleted', 'archived', 'locked']);
+  const receipts = new LocalDshSessionDeletions(db);
+  const remove = vi.fn(async (_id: string): Promise<Record<string, unknown>> => ({}));
+  remove.mockRejectedValueOnce(Object.assign(new Error('File is in use'), { code: 'EBUSY' }));
+  await receipts.cleanFiles(remove);
+  expect(remove.mock.calls).toEqual([['session-locked']]);
+  expect(receipts.has('session-ABC')).toBe(true);
+  expect(receipts.has('session-abc')).toBe(false);
+
+  const restarted = new LocalDshSessionDeletions(db);
+  await restarted.cleanFiles(remove);
+  await restarted.cleanFiles(remove);
+  expect(remove.mock.calls).toEqual([['session-locked'], ['session-locked']]);
+  expect(store.getSession('retained')?.claudeSessionId).toBe('dsh:session-abc');
 });
 
 test('agent transaction preserves deleted artifact IDs after commit', () => {
@@ -2738,4 +2848,140 @@ test('sessions and forks created while cloud sync is off retain local owner isol
     syncEnabled: true,
   });
   expect(store.remote.sync(explicitSynced.id)).not.toBeNull();
+});
+
+test('deleteSession snapshots active, bound, and archived DSH session IDs into local_dsh_session_deletions and clears local bindings without duplicating into excluded sessions', () => {
+  const session = store.createSession('To Delete', '/work');
+  store.updateSession(session.id, { claudeSessionId: 'dsh:sess-del-active' });
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS local_dsh_session_bindings (
+      cowork_session_id TEXT PRIMARY KEY,
+      dsh_session_id TEXT NOT NULL UNIQUE,
+      synced_seq INTEGER NOT NULL DEFAULT -1,
+      title_seq INTEGER NOT NULL DEFAULT -1,
+      origin TEXT NOT NULL DEFAULT 'desktop',
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS local_dsh_excluded_sessions (
+      dsh_session_id TEXT PRIMARY KEY,
+      cowork_session_id TEXT,
+      reason TEXT NOT NULL,
+      needs_file_cleanup INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL
+    );
+  `);
+  db.prepare(
+    'INSERT INTO local_dsh_session_bindings (cowork_session_id, dsh_session_id, synced_seq, origin, updated_at) VALUES (?, ?, 3, ?, ?)',
+  ).run(session.id, 'sess-del-bound', 'desktop', 1000);
+  db.prepare(
+    `INSERT INTO cowork_message_versions (id, session_id, fork_key, ordinal, active, head_message_id, leaf_entry_id, snapshot_json)
+     VALUES (?, ?, ?, 1, 0, 'm-old', NULL, ?)`,
+  ).run('ver-del-1', session.id, 'fk-1', JSON.stringify({ storedSessionId: 'dsh:sess-del-archived', messages: [] }));
+
+  store.deleteSession(session.id);
+
+  const deletionRows = db
+    .prepare(
+      `SELECT dsh_session_id, files_pending
+       FROM local_dsh_session_deletions
+       ORDER BY dsh_session_id`,
+    )
+    .all() as Array<{ dsh_session_id: string; files_pending: number }>;
+  expect(deletionRows).toEqual([
+    { dsh_session_id: 'sess-del-active', files_pending: 1 },
+    { dsh_session_id: 'sess-del-archived', files_pending: 1 },
+    { dsh_session_id: 'sess-del-bound', files_pending: 1 },
+  ]);
+  expect(db.prepare('SELECT 1 FROM local_dsh_session_bindings WHERE cowork_session_id = ?').get(session.id)).toBeUndefined();
+  expect(db.prepare('SELECT 1 FROM local_dsh_excluded_sessions').get()).toBeUndefined();
+});
+
+test('reconcileStaleTurnUsages settles stopped partial snapshots and clears zero-billing failed placeholders idempotently', () => {
+  const sid = 'reconcile-stale-usage';
+  insertSession(sid);
+  const tracePartial = 'a'.repeat(32);
+  const traceFailed = 'b'.repeat(32);
+  const traceGenuineFailed = 'c'.repeat(32);
+
+  insertMessage('msg-partial', sid, 'user', 'stopped prompt', JSON.stringify({
+    llmTrace: { traceId: tracePartial, startedAt: 1_000 },
+    turnOutcome: 'stopped',
+    turnUsage: {
+      traceId: tracePartial,
+      status: 'partial',
+      billingScope: 'personal',
+      requestCount: 23,
+      failedRequestCount: 0,
+      models: ['deepseek-flash'],
+      creditsUsed: 51.428536,
+      displayCreditsUsed: 51.42,
+      uncachedInputTokens: 100,
+      cacheReadTokens: 200,
+      cacheWriteTokens: 0,
+      inputTokens: 300,
+      outputTokens: 50,
+      totalTokens: 350,
+      observedCompletedRequests: 23,
+      observedRequests: 24,
+      updatedAt: 10_000,
+    },
+  }), 1);
+
+  insertMessage('msg-failed-empty', sid, 'user', 'scheduled prompt', JSON.stringify({
+    llmTrace: { traceId: traceFailed, startedAt: 2_000 },
+    turnOutcome: 'failed',
+    turnUsage: {
+      traceId: traceFailed,
+      status: 'failed',
+      requestCount: 0,
+      failedRequestCount: 0,
+      models: [],
+      creditsUsed: 0,
+      uncachedInputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      observedCompletedRequests: 0,
+      updatedAt: 20_000,
+    },
+  }), 2);
+
+  insertMessage('msg-failed-real', sid, 'user', 'real prompt', JSON.stringify({
+    llmTrace: { traceId: traceGenuineFailed, startedAt: 3_000 },
+    turnOutcome: 'completed',
+    turnUsage: {
+      traceId: traceGenuineFailed,
+      status: 'failed',
+      requestCount: 0,
+      failedRequestCount: 0,
+      models: [],
+      creditsUsed: 0,
+      uncachedInputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      observedCompletedRequests: 2,
+      updatedAt: 30_000,
+    },
+  }), 3);
+
+  expect(store.reconcileStaleTurnUsages(200_000)).toEqual({ settled: 1, cleared: 1 });
+  expect(store.getMessage(sid, 'msg-partial')?.metadata?.turnUsage).toMatchObject({
+    status: 'settled',
+    requestCount: 23,
+    displayCreditsUsed: 51.42,
+  });
+  expect(store.getMessage(sid, 'msg-failed-empty')?.metadata?.turnUsage).toBeUndefined();
+  expect(store.getMessage(sid, 'msg-failed-empty')?.metadata?.llmTrace).toMatchObject({ traceId: traceFailed });
+  expect(store.getMessage(sid, 'msg-failed-real')?.metadata?.turnUsage).toMatchObject({
+    status: 'failed',
+    observedCompletedRequests: 2,
+  });
+
+  // Second run is a clean no-op.
+  expect(store.reconcileStaleTurnUsages(200_000)).toEqual({ settled: 0, cleared: 0 });
 });

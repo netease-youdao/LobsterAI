@@ -15,6 +15,7 @@ import {
 import { setSidebarRevealAgentId } from '../../store/slices/agentSlice';
 import type { CoworkSessionSummary } from '../../types/cowork';
 import { CoworkSessionSource, CoworkSessionStatusValue } from '../../types/cowork';
+import { isForkedSession } from '../cowork/forkDisplay';
 import {
   AgentSidebarIndicator,
   AgentSidebarPageSize,
@@ -84,6 +85,7 @@ const hasSessionChanged = (
     || previous.imPlatform !== next.imPlatform
     || (previous.source ?? null) !== (next.source ?? null)
     || previous.parentSessionId !== next.parentSessionId
+    || (previous.parentSessionTitle ?? null) !== (next.parentSessionTitle ?? null)
     || previous.updatedAt !== next.updatedAt
     || previous.createdAt !== next.createdAt
     || normalizeAgentId(previous.agentId) !== normalizeAgentId(next.agentId);
@@ -201,6 +203,8 @@ export const reconcilePinnedSidebarSessions = (
       ...existing,
       ...live,
       cwd: live.cwd || existing?.cwd || '',
+      parentSessionId: live.parentSessionId !== undefined ? live.parentSessionId : (existing?.parentSessionId ?? null),
+      parentSessionTitle: live.parentSessionTitle !== undefined ? live.parentSessionTitle : (existing?.parentSessionTitle ?? null),
       forkGitBranch: live.forkGitBranch !== undefined ? live.forkGitBranch : (existing?.forkGitBranch ?? null),
       imPlatform: live.imPlatform !== undefined ? live.imPlatform : (existing?.imPlatform ?? null),
       source: live.source !== undefined ? live.source : (existing?.source ?? null),
@@ -245,6 +249,9 @@ export const toAgentSidebarTaskNode = (
     pinned: session.pinned,
     pinOrder: session.pinOrder ?? null,
     cwd: session.cwd?.trim() || '',
+    parentSessionId: session.parentSessionId ?? null,
+    parentSessionTitle: session.parentSessionTitle?.trim() || null,
+    isForkedTask: isForkedSession(session.parentSessionId),
     forkGitBranch: session.forkGitBranch ?? null,
     imPlatform: session.imPlatform ?? null,
     isExternalDshSession: session.source === CoworkSessionSource.DshExternal,
@@ -279,8 +286,18 @@ export const removeAgentSidebarTaskPreviews = (
   const next = { ...previewsByAgentId };
 
   Object.entries(previewsByAgentId).forEach(([agentId, tasks]) => {
-    if (!tasks.some((task) => sessionIdSet.has(task.id))) return;
-    next[agentId] = tasks.filter((task) => !sessionIdSet.has(task.id));
+    const hasDeletedSelf = tasks.some((task) => sessionIdSet.has(task.id));
+    const hasDeletedParent = tasks.some(
+      (task) => Boolean(task.parentSessionId && sessionIdSet.has(task.parentSessionId) && task.parentSessionTitle),
+    );
+    if (!hasDeletedSelf && !hasDeletedParent) return;
+    next[agentId] = tasks
+      .filter((task) => !sessionIdSet.has(task.id))
+      .map((task) => (
+        task.parentSessionId && sessionIdSet.has(task.parentSessionId) && task.parentSessionTitle
+          ? { ...task, parentSessionTitle: null }
+          : task
+      ));
     changed = true;
   });
 
@@ -663,6 +680,12 @@ export const useAgentSidebarState = () => {
           ...existing,
           ...session,
           cwd: session.cwd || existing.cwd || '',
+          parentSessionId: session.parentSessionId !== undefined
+            ? session.parentSessionId
+            : (existing.parentSessionId ?? null),
+          parentSessionTitle: session.parentSessionTitle !== undefined
+            ? session.parentSessionTitle
+            : (existing.parentSessionTitle ?? null),
           forkGitBranch: session.forkGitBranch !== undefined
             ? session.forkGitBranch
             : (existing.forkGitBranch ?? null),
@@ -841,15 +864,23 @@ export const useAgentSidebarState = () => {
       let changed = false;
       const next = { ...previous };
       Object.entries(previous).forEach(([agentId, tasks]) => {
-        const index = tasks.findIndex((task) => task.id === sessionId);
-        if (index === -1) return;
-        const updatedTasks = [...tasks];
-        updatedTasks[index] = {
-          ...updatedTasks[index],
-          ...updates,
-          updatedAt: options.preserveUpdatedAt ? updatedTasks[index].updatedAt : Date.now(),
-        };
-        next[agentId] = updatedTasks;
+        const hasTarget = tasks.some((task) => task.id === sessionId);
+        const hasChild = updates.title !== undefined
+          && tasks.some((task) => task.parentSessionId === sessionId && task.parentSessionTitle !== updates.title);
+        if (!hasTarget && !hasChild) return;
+        next[agentId] = tasks.map((task) => {
+          if (task.id === sessionId) {
+            return {
+              ...task,
+              ...updates,
+              updatedAt: options.preserveUpdatedAt ? task.updatedAt : Date.now(),
+            };
+          }
+          if (updates.title !== undefined && task.parentSessionId === sessionId) {
+            return { ...task, parentSessionTitle: updates.title };
+          }
+          return task;
+        });
         changed = true;
       });
       return changed ? next : previous;
@@ -863,16 +894,30 @@ export const useAgentSidebarState = () => {
       }
 
       if (index !== -1) {
-        const updated = [...previous];
-        updated[index] = {
-          ...updated[index],
-          ...updates,
-          updatedAt: options.preserveUpdatedAt ? updated[index].updatedAt : Date.now(),
-        };
-        return updated;
+        return previous.map((task) => {
+          if (task.id === sessionId) {
+            return {
+              ...task,
+              ...updates,
+              updatedAt: options.preserveUpdatedAt ? task.updatedAt : Date.now(),
+            };
+          }
+          if (updates.title !== undefined && task.parentSessionId === sessionId) {
+            return { ...task, parentSessionTitle: updates.title };
+          }
+          return task;
+        });
       }
 
       if (updates.pinned !== true) {
+        if (
+          updates.title !== undefined
+          && previous.some((task) => task.parentSessionId === sessionId && task.parentSessionTitle !== updates.title)
+        ) {
+          return previous.map((task) => (
+            task.parentSessionId === sessionId ? { ...task, parentSessionTitle: updates.title } : task
+          ));
+        }
         return previous;
       }
 
@@ -897,6 +942,8 @@ export const useAgentSidebarState = () => {
           agentId: fallback.agentId,
           imPlatform: fallback.imPlatform ?? null,
           source: fallback.isExternalDshSession ? CoworkSessionSource.DshExternal : null,
+          parentSessionId: fallback.parentSessionId ?? null,
+          parentSessionTitle: fallback.parentSessionTitle ?? null,
           forkGitBranch: fallback.forkGitBranch ?? null,
           createdAt: fallback.createdAt,
           updatedAt: fallback.updatedAt,
@@ -922,11 +969,19 @@ export const useAgentSidebarState = () => {
     setTaskPreviewsByAgentId((previous) => {
       return removeAgentSidebarTaskPreviews(previous, [sessionId]);
     });
-    setPinnedSessions((previous) => (
-      previous.some((session) => session.id === sessionId)
-        ? previous.filter((session) => session.id !== sessionId)
-        : previous
-    ));
+    setPinnedSessions((previous) => {
+      const hasMatch = previous.some(
+        (session) => session.id === sessionId || (session.parentSessionId === sessionId && session.parentSessionTitle),
+      );
+      if (!hasMatch) return previous;
+      return previous
+        .filter((session) => session.id !== sessionId)
+        .map((session) => (
+          session.parentSessionId === sessionId && session.parentSessionTitle
+            ? { ...session, parentSessionTitle: null }
+            : session
+        ));
+    });
   }, []);
 
   const removeTaskPreviews = useCallback((sessionIds: string[]) => {
@@ -935,11 +990,20 @@ export const useAgentSidebarState = () => {
     });
     if (sessionIds.length > 0) {
       const idSet = new Set(sessionIds);
-      setPinnedSessions((previous) => (
-        previous.some((session) => idSet.has(session.id))
-          ? previous.filter((session) => !idSet.has(session.id))
-          : previous
-      ));
+      setPinnedSessions((previous) => {
+        const hasMatch = previous.some(
+          (session) => idSet.has(session.id)
+            || Boolean(session.parentSessionId && idSet.has(session.parentSessionId) && session.parentSessionTitle),
+        );
+        if (!hasMatch) return previous;
+        return previous
+          .filter((session) => !idSet.has(session.id))
+          .map((session) => (
+            session.parentSessionId && idSet.has(session.parentSessionId) && session.parentSessionTitle
+              ? { ...session, parentSessionTitle: null }
+              : session
+          ));
+      });
     }
   }, []);
 

@@ -1,5 +1,6 @@
 import {
   ArrowPathIcon,
+  ArrowTopRightOnSquareIcon,
   CheckCircleIcon,
   ChevronDownIcon,
   ChevronLeftIcon,
@@ -55,6 +56,8 @@ import {
   shouldShowMinimumReleaseAgeNotice,
 } from './pluginInstallViewModel';
 import {
+  canOpenEmbeddedPluginPanel,
+  canOpenInFullDshView,
   isWebOnlyOrThemeInspection,
   resolvePluginDisplayTitle,
 } from './pluginViewModel';
@@ -1285,7 +1288,12 @@ export const DshPluginInstallModal: React.FC<DshPluginInstallModalProps> = ({
   const canOpenPanel =
     isDone
     && !installResult?.restartRequired
-    && Boolean(installedPluginEntry?.enabled && installedPluginEntry?.panelId && !installedPluginEntry?.isThemePlugin);
+    && canOpenEmbeddedPluginPanel(installedPluginEntry);
+  const canOpenFullDshView =
+    isDone
+    && !installResult?.restartRequired
+    && !canOpenPanel
+    && canOpenInFullDshView(installedPluginEntry);
 
   return (
     <Modal
@@ -1558,6 +1566,19 @@ export const DshPluginInstallModal: React.FC<DshPluginInstallModalProps> = ({
                 className="inline-flex h-10 flex-1 items-center justify-center rounded-xl border border-border bg-surface text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"
               >
                 {t('dshPluginsOpenPluginPanel')}
+              </button>
+            )}
+            {canOpenFullDshView && (
+              <button
+                type="button"
+                onClick={() => {
+                  void dshHostService.openEcosystemView();
+                  handleCloseButton();
+                }}
+                className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl border border-border bg-surface text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"
+              >
+                <span>{t('dshPluginsEmbeddedOpenFullView')}</span>
+                <ArrowTopRightOnSquareIcon className="h-4 w-4 shrink-0" />
               </button>
             )}
             <button

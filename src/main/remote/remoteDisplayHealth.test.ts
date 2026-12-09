@@ -13,7 +13,7 @@ import { payloadHash } from './canonical';
 import { acknowledgeAvailabilityDeletion, availabilityDeletion, deletionRequestHash, rememberAvailabilityDeletionBinding } from './remoteAvailabilityDeletion';
 import type { AvailabilityContext } from './remoteAvailabilityPublisher';
 import { RemoteAvailabilityStore } from './remoteAvailabilityStore';
-import { collectRemoteDisplayHealth, type RemoteDisplayHealthInput, type RemoteDisplayHealthResult, RemoteDisplayHealthStatus as Status } from './remoteDisplayHealth';
+import { collectRemoteDisplayHealth, RemoteDisplayHealthDetail, type RemoteDisplayHealthInput, type RemoteDisplayHealthResult, RemoteDisplayHealthStatus as Status } from './remoteDisplayHealth';
 import { readRemoteDisplayAdmission } from './remoteDisplayHealthAdmission';
 import { acknowledgeRemoteSessionDeletion, recordRemoteSessionDeletion, RemoteLocalGc } from './remoteLocalGc';
 import { RemoteStore } from './remoteStore';
@@ -401,7 +401,7 @@ describe('read-only display health collection', () => {
       }
       return prepare.call(this, sql);
     });
-    try { expect(collectRemoteDisplayHealth(f.input)).toMatchObject({ status: Status.Unknown, reason: 'REMOTE_DISPLAY_HEALTH_INCONSISTENT' }); }
+    try { expect(collectRemoteDisplayHealth(f.input)).toMatchObject({ status: Status.Unknown, reason: 'REMOTE_DISPLAY_HEALTH_INCONSISTENT', detail: RemoteDisplayHealthDetail.DataVersionChanged }); }
     finally { spy.mockRestore(); }
     expect(committed).toBe(true);
   });
@@ -472,5 +472,39 @@ describe('read-only display health collection', () => {
     finally { clearInterval(timer); child.kill('SIGKILL'); await ended; }
     expect(returned).toBe(false); expect(ticks).toBeGreaterThan(5);
     expect(() => process.kill(child.pid!, 0)).toThrow();
+  });
+  it('handles more than 128 deleted session tombstones without tripping the display budget', () => {
+    const f = fixture();
+    f.core.transaction(() => {
+      for (let i = 0; i < 140; i++) {
+        const id = `deleted-${i}`;
+        f.session(id);
+        f.state(`localGcDeleted:${id}`, { deletedAt: 1000 + i, ackAt: null });
+      }
+      f.core.prepare('DELETE FROM cowork_sessions').run();
+    })();
+    const result = collectRemoteDisplayHealth(f.input);
+    expect(result).toMatchObject({ status: Status.Known, pendingDeletions: 140 });
+  });
+  it('skips locally orphaned or quarantined availability rows while still rejecting cross-owner conflicts', () => {
+    const f = fixture();
+    f.session('healthy'); f.available('healthy');
+    f.session('quarantined'); f.available('quarantined');
+    f.session('missing-local'); f.available('missing-local');
+    f.session('missing-binding'); f.available('missing-binding');
+    f.core.prepare("UPDATE cowork_session_ownership SET ownership_status='quarantined' WHERE session_id='quarantined'").run();
+    f.core.prepare("DELETE FROM cowork_sessions WHERE id='missing-local'").run();
+    f.core.prepare("DELETE FROM remote_sync WHERE local_id='missing-binding'").run();
+    expect(collectRemoteDisplayHealth(f.input)).toMatchObject({
+      status: Status.Known,
+      availability: { sessions: 1, pendingSessions: 0, degraded: false },
+    });
+    // Cross-owner conflict must still fail closed with explicit detail.
+    f.core.prepare("UPDATE cowork_session_ownership SET owner_user_id='foreign' WHERE session_id='healthy'").run();
+    expect(collectRemoteDisplayHealth(f.input)).toMatchObject({
+      status: Status.Unknown,
+      reason: 'REMOTE_DISPLAY_HEALTH_INCONSISTENT',
+      detail: RemoteDisplayHealthDetail.SessionOwnerMismatch,
+    });
   });
 });

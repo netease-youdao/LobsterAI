@@ -28,6 +28,17 @@ export const ASK_USER_QUESTION_TIMEOUT_MS = 15 * 60_000;
  */
 export const COWORK_TEMP_SESSION_ID_PREFIX = 'temp-';
 
+export const desktopRequestId = (submissionId: string): string => `desktop-${submissionId}`;
+
+/** New desktop follow-ups keep the same UUID in the composer and in SQLite. */
+export const desktopSubmissionMessageId = (requestId: string): string | undefined =>
+  /^desktop-([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/iu.exec(requestId)?.[1];
+
+export const CoworkSubmissionReceiptState = {
+  Missing: 'missing', Pending: 'pending', Stored: 'stored', Accepted: 'accepted', Unknown: 'unknown',
+} as const;
+export type CoworkSubmissionReceiptState = typeof CoworkSubmissionReceiptState[keyof typeof CoworkSubmissionReceiptState];
+
 export const CoworkSessionStatusValue = {
   Idle: 'idle',
   Running: 'running',
@@ -106,6 +117,8 @@ export type CoworkTempDirKind = typeof CoworkTempDirKind[keyof typeof CoworkTemp
 export const CoworkIpcChannel = {
   StreamMessage: 'cowork:stream:message',
   StreamMessageUpdate: 'cowork:stream:messageUpdate',
+  StreamSubmissionAccepted: 'cowork:stream:submissionAccepted',
+  GetSubmissionReceipt: 'cowork:session:submissionReceipt',
   StreamSessionStatus: 'cowork:stream:sessionStatus',
   StreamContextUsage: 'cowork:stream:contextUsage',
   StreamContextMaintenance: 'cowork:stream:contextMaintenance',
@@ -140,6 +153,7 @@ export const CoworkIpcChannel = {
   SetMediaPreference: 'media:setPreference',
   MediaStatusPollUpdate: 'cowork:media:statusPollUpdate',
   ForkSession: 'cowork:session:fork',
+  ContinueLegacySession: 'cowork:session:continueLegacy',
   CreateFromHistory: 'cowork:session:createFromHistory',
   DeleteSession: 'cowork:session:delete',
   DeleteSessions: 'cowork:session:deleteBatch',

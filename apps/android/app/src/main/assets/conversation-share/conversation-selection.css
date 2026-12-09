@@ -1,0 +1,18 @@
+html,body{width:100%;height:auto;background:var(--surface);color:var(--text);overflow:auto;font-size:var(--body-size);line-height:1.85}
+#capture{width:100%;max-width:720px;margin:0 auto;padding:24px 20px 12px 10px}
+.selection-row{position:relative;scroll-margin-top:24px;margin:0 0 24px;padding-left:44px;min-height:44px;cursor:pointer;outline-offset:3px;-webkit-tap-highlight-color:transparent;user-select:none}
+.selection-row .message{margin:0;display:flow-root}
+.selection-row .question{width:fit-content;max-width:100%;margin-left:auto;padding:16px;background:var(--question);border-radius:18px}
+.selection-row .answer{width:100%;padding:0;border:0}
+.selection-row [data-share-block]:first-child>:first-child{margin-top:0}
+.selection-row .math-display{background:var(--formula-surface);padding:18px 6px}
+.selection-row .check{position:absolute;left:10px;top:5px;width:24px;height:24px;border:1px solid var(--check-outline);border-radius:50%;box-sizing:border-box}
+.selection-row[aria-checked=true] .check{background:var(--accent);border-color:var(--accent)}
+.selection-row[aria-checked=true] .check:after{content:'';position:absolute;left:7px;top:3px;width:6px;height:11px;border:solid var(--check-mark);border-width:0 2px 2px 0;transform:rotate(45deg)}
+.selection-row[aria-disabled=true]{opacity:.45;cursor:default}
+.selection-row a{pointer-events:none;color:inherit}
+.selection-row pre,.selection-row th,.selection-row .file{background:var(--question)}
+
+.selection-row:last-child{margin-bottom:0}
+
+.selection-row .attachment{max-width:min(240px,100%);max-height:260px;object-fit:contain}

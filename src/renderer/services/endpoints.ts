@@ -40,10 +40,9 @@ const MOBILE_OFFICIAL_SITE_URL = 'https://lobsterai.youdao.com/';
 /**
  * H5 landing page encoded in the "Connect your phone" QR code. The page opens
  * the mobile app when it is installed and otherwise routes to the matching app
- * store. Leave empty until the page ships; the QR code then keeps pointing at
- * the official site. Must be an https URL.
+ * store.
  */
-const MOBILE_APP_LANDING_URL = '';
+const MOBILE_APP_LANDING_URL = 'https://c.youdao.com/dict/hardware/lobsterai/m-download.html';
 
 export const resolveMobileAppEntry = (landingUrl: string): Readonly<MobileAppEntry> => {
   const candidate = landingUrl.trim();
@@ -153,7 +152,12 @@ export const getPortalTurnUsageUrl = (traceId: string) => {
 export const getPortalCreditsDetailUrl = () => `${getPortalBase()}/profile/detail`;
 export const getPortalRechargeUrl = () => `${getPortalBase()}/`;
 export const getPortalInvitationUrl = () => `${getPortalBase()}/invitation`;
-export const getPortalPennyActivityUrl = () => `${getPortalBase()}/activity/penny?keyfrom=client_menu`;
+export const getPortalPennyActivityUrl = () => {
+  const url = new URL(getPortalBase());
+  url.searchParams.set('keyfrom', 'client_menu');
+  url.hash = `/${url.search}&banner=${PENNY_BANNER_TARGET}&tab=subscription`;
+  return url.href;
+};
 export const getPortalCreditsResetActivityUrl = (campaignCode?: string) => (
   `${getPortalBase()}/profile?activity=credits_reset${campaignCode ? `&campaignCode=${encodeURIComponent(campaignCode)}` : ''}`
 );

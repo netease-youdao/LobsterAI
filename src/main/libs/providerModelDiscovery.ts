@@ -31,6 +31,8 @@ export interface DiscoverProviderModelsOptions {
   fetch: DiscoveryFetch;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Optional predicate on raw listing entries before mapping to DiscoveredModel. */
+  filterEntry?: (raw: unknown) => boolean;
 }
 
 const ANTHROPIC_VERSION = '2023-06-01';
@@ -420,7 +422,7 @@ async function readErrorDetail(response: Response): Promise<string | undefined> 
       const parsed = JSON.parse(trimmed) as {
         error?: { message?: unknown } | string;
         message?: unknown;
-        detail?: unknown;
+        detail?: { message?: unknown } | string;
       };
       if (typeof parsed?.error === 'string') {
         extracted = parsed.error;
@@ -430,6 +432,8 @@ async function readErrorDetail(response: Response): Promise<string | undefined> 
         extracted = parsed.message;
       } else if (typeof parsed?.detail === 'string') {
         extracted = parsed.detail;
+      } else if (parsed?.detail && typeof parsed.detail === 'object' && typeof parsed.detail.message === 'string') {
+        extracted = parsed.detail.message;
       }
     } catch {
       // Non-JSON error bodies (e.g. HTML gateway pages) are not shown verbatim.
@@ -499,7 +503,10 @@ async function readBoundedResponseText(response: Response, url: string): Promise
  * Parse OpenAI-compatible, Anthropic Messages, enriched gateway map, or
  * array-under-`models` (e.g. Ollama `/api/tags`) listing replies.
  */
-export function parseOpenAIOrAnthropicListing(body: unknown): DiscoveredModel[] {
+export function parseOpenAIOrAnthropicListing(
+  body: unknown,
+  filterEntry?: (raw: unknown) => boolean,
+): DiscoveredModel[] {
   const listing = body && typeof body === 'object'
     ? body as { data?: unknown; models?: unknown }
     : null;
@@ -522,6 +529,7 @@ export function parseOpenAIOrAnthropicListing(body: unknown): DiscoveredModel[] 
 
   const models: DiscoveredModel[] = [];
   for (const { key, raw } of listed) {
+    if (filterEntry && !filterEntry(raw)) continue;
     const entry = raw && typeof raw === 'object' && !Array.isArray(raw)
       ? raw as ListingEntry
       : null;
@@ -760,7 +768,7 @@ export async function discoverProviderModels(
 
       const rawModels = request.apiProtocol === ProviderDiscoveryProtocol.GoogleGenerativeAI
         ? parseGeminiListing(body)
-        : parseOpenAIOrAnthropicListing(body);
+        : parseOpenAIOrAnthropicListing(body, options.filterEntry);
 
       return {
         ok: true,

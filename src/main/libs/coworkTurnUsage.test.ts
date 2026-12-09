@@ -42,13 +42,14 @@ type Harness = {
   updateMessage: ReturnType<typeof vi.fn>;
   sleep: ReturnType<typeof vi.fn>;
   getStore: ReturnType<typeof vi.fn>;
-  stats: { requests: number; completed: number } | null;
-  statsByTrace?: Record<string, { requests: number; completed: number }>;
+  stats: { requests: number; completed: number; completedBilled?: number; unbilledFailed?: number } | null;
+  statsByTrace?: Record<string, { requests: number; completed: number; completedBilled?: number; unbilledFailed?: number }>;
   conversation?: CoworkMessage[];
   owner: string;
   active?: boolean;
   isForkCopy?: boolean;
   latestMessage?: CoworkMessage;
+  traceOwnedByCurrentAccount?: boolean;
   claimNativeRunTurnUsage: ReturnType<typeof vi.fn<(runIds: string[]) => NativeRunTurnUsage | null>>;
 };
 
@@ -102,6 +103,7 @@ const createHarness = (options: {
     hasAuthTokens: () => options.signedIn ?? true,
     getSessionKey: () => harness.owner,
     isTurnActive: () => harness.active === true,
+    isTraceOwnedByCurrentAccount: () => harness.traceOwnedByCurrentAccount === true,
     buildServerUrl: pathWithQuery => `https://server.test${pathWithQuery}&keyfrom=lobsterai`,
     getTraceStats: traceId => (harness.statsByTrace ? harness.statsByTrace[traceId] ?? null : harness.stats),
     emitTurnUsage: event => events.push(event),
@@ -137,7 +139,7 @@ describe('CoworkTurnUsageService', () => {
       `https://server.test/api/usage/llm-traces/${TRACE_ID}?since=1790000000000&keyfrom=lobsterai`,
       expect.objectContaining({ method: 'GET' }),
     );
-    expect(harness.events.map(event => event.turnUsage.status)).toEqual([
+    expect(harness.events.map(event => event.turnUsage?.status)).toEqual([
       CoworkTurnUsageStatus.Pending,
       CoworkTurnUsageStatus.Settled,
     ]);
@@ -184,7 +186,7 @@ describe('CoworkTurnUsageService', () => {
     });
 
     expect(harness.fetchWithAuth).toHaveBeenCalledTimes(1);
-    expect(harness.events.map(event => event.turnUsage.status)).toEqual([
+    expect(harness.events.map(event => event.turnUsage?.status)).toEqual([
       CoworkTurnUsageStatus.Pending, CoworkTurnUsageStatus.Settled,
     ]);
     expect(harness.message.metadata).toMatchObject({
@@ -208,7 +210,7 @@ describe('CoworkTurnUsageService', () => {
     await settling;
 
     expect(harness.sleep.mock.calls).toEqual([[1_500], [3_000]]);
-    expect(harness.events.some(event => event.turnUsage.status === CoworkTurnUsageStatus.Partial
+    expect(harness.events.some(event => event.turnUsage?.status === CoworkTurnUsageStatus.Partial
       && event.turnUsage.creditsUsed === 8)).toBe(true);
     expect(harness.message.metadata?.turnUsage).toMatchObject({
       status: CoworkTurnUsageStatus.Settled, requestCount: 3, creditsUsed: 12.5,
@@ -216,7 +218,7 @@ describe('CoworkTurnUsageService', () => {
     });
   });
 
-  test('bounds stop retries and keeps the missing request count for refresh after restart', async () => {
+  test('bounds stop retries and settles to confirmed completed requests when cancelled stream is unbilled', async () => {
     const harness = createHarness();
     harness.stats = { requests: 3, completed: 2 };
     harness.fetchWithAuth
@@ -228,19 +230,80 @@ describe('CoworkTurnUsageService', () => {
 
     expect(harness.fetchWithAuth).toHaveBeenCalledTimes(4);
     expect(harness.sleep.mock.calls).toEqual([[1_500], [3_000], [5_000]]);
+    expect(harness.events.filter(event => event.turnUsage?.status === CoworkTurnUsageStatus.Partial)
+      .every(event => event.turnUsage?.requestCount === 2)).toBe(true);
     expect(harness.message.metadata?.turnUsage).toMatchObject({
-      status: CoworkTurnUsageStatus.Partial, requestCount: 2, observedRequests: 3,
+      status: CoworkTurnUsageStatus.Settled, requestCount: 2, observedCompletedRequests: 2, observedRequests: 3,
     });
-    expect(harness.events.filter(event => event.turnUsage.status === CoworkTurnUsageStatus.Partial)
-      .every(event => event.turnUsage.requestCount === 2)).toBe(true);
+
+    // Even after restart with no in-memory stats, refreshing stays Settled and still picks up a late 3rd row.
     harness.stats = null;
     await harness.service.refresh(SESSION_ID, MESSAGE_ID);
-    expect(harness.message.metadata?.turnUsage?.status).toBe(CoworkTurnUsageStatus.Partial);
+    expect(harness.message.metadata?.turnUsage?.status).toBe(CoworkTurnUsageStatus.Settled);
 
     harness.fetchWithAuth.mockResolvedValueOnce(jsonResponse({ code: 0, data: summary(3) }));
     await harness.service.refresh(SESSION_ID, MESSAGE_ID);
     expect(harness.message.metadata?.turnUsage).toMatchObject({
       status: CoworkTurnUsageStatus.Settled, requestCount: 3, observedRequests: 3,
+    });
+  });
+
+  test('keeps stopped turn partial after retries when a completed request is still missing from the ledger', async () => {
+    const harness = createHarness();
+    harness.stats = { requests: 3, completed: 2 };
+    harness.fetchWithAuth.mockImplementation(async () => jsonResponse({ code: 0, data: summary(1) }));
+
+    await harness.service.settleStoppedTurn(SESSION_ID);
+
+    expect(harness.fetchWithAuth).toHaveBeenCalledTimes(4);
+    expect(harness.message.metadata?.turnUsage).toMatchObject({
+      status: CoworkTurnUsageStatus.Partial, requestCount: 1, observedCompletedRequests: 2, observedRequests: 3,
+    });
+    harness.stats = null;
+    await harness.service.refresh(SESSION_ID, MESSAGE_ID);
+    expect(harness.message.metadata?.turnUsage?.status).toBe(CoworkTurnUsageStatus.Partial);
+
+    harness.fetchWithAuth.mockResolvedValueOnce(jsonResponse({ code: 0, data: summary(2) }));
+    await harness.service.refresh(SESSION_ID, MESSAGE_ID);
+    expect(harness.message.metadata?.turnUsage).toMatchObject({
+      status: CoworkTurnUsageStatus.Settled, requestCount: 2, observedCompletedRequests: 2,
+    });
+  });
+
+  test('skips settlement when every request failed before billing and clears unbilled stop ledgers', async () => {
+    const failedHarness = createHarness();
+    failedHarness.stats = { requests: 4, completed: 0, completedBilled: 0, unbilledFailed: 4 };
+
+    await failedHarness.service.settleLatestTurn(SESSION_ID);
+
+    expect(failedHarness.fetchWithAuth).not.toHaveBeenCalled();
+    expect(failedHarness.events).toEqual([]);
+    expect(failedHarness.message.metadata?.turnUsage).toBeUndefined();
+
+    // A stopped turn with historical unbilled retries only waits on billable candidates, not failed retries.
+    const retriedStop = createHarness();
+    retriedStop.stats = { requests: 5, completed: 2, completedBilled: 2, unbilledFailed: 3 };
+    retriedStop.fetchWithAuth.mockResolvedValueOnce(jsonResponse({ code: 0, data: summary(2) }));
+
+    await retriedStop.service.settleStoppedTurn(SESSION_ID);
+
+    expect(retriedStop.fetchWithAuth).toHaveBeenCalledTimes(1);
+    expect(retriedStop.sleep).not.toHaveBeenCalled();
+    expect(retriedStop.message.metadata?.turnUsage).toMatchObject({
+      status: CoworkTurnUsageStatus.Settled, requestCount: 2, observedCompletedRequests: 2, observedRequests: 2,
+    });
+  });
+
+  test('settles when zero-token completions are skipped by the personal server ledger', async () => {
+    const harness = createHarness();
+    harness.stats = { requests: 3, completed: 3, completedBilled: 2, unbilledFailed: 0 };
+    harness.fetchWithAuth.mockResolvedValueOnce(jsonResponse({ code: 0, data: summary(2) }));
+
+    await harness.service.settleLatestTurn(SESSION_ID);
+
+    expect(harness.fetchWithAuth).toHaveBeenCalledTimes(1);
+    expect(harness.message.metadata?.turnUsage).toMatchObject({
+      status: CoworkTurnUsageStatus.Settled, requestCount: 2, observedCompletedRequests: 2,
     });
   });
 
@@ -304,7 +367,7 @@ describe('CoworkTurnUsageService', () => {
     });
   });
 
-  test('does not report zero credits when a stop has no ledger rows yet', async () => {
+  test('clears temporary pending usage when a first-request stop confirms an empty ledger, and still accepts late completion', async () => {
     const harness = createHarness();
     harness.stats = { requests: 1, completed: 0 };
     harness.fetchWithAuth.mockImplementation(async () => jsonResponse({ code: 0, data: {
@@ -313,12 +376,43 @@ describe('CoworkTurnUsageService', () => {
 
     await harness.service.settleStoppedTurn(SESSION_ID);
 
-    expect(harness.message.metadata?.turnUsage).toMatchObject({
-      status: CoworkTurnUsageStatus.Failed, observedRequests: 1,
-    });
+    expect(harness.fetchWithAuth).toHaveBeenCalledTimes(4);
+    expect(harness.message.metadata?.turnUsage).toBeUndefined();
+    expect(harness.message.metadata?.llmTrace).toMatchObject({ traceId: TRACE_ID });
+    expect(harness.events.at(-1)?.turnUsage).toBeNull();
+
     harness.fetchWithAuth.mockResolvedValueOnce(jsonResponse({ code: 0, data: summary(1) }));
     await harness.service.refreshExactTrace({ traceId: TRACE_ID, sessionId: SESSION_ID, owner: harness.owner });
     expect(harness.message.metadata?.turnUsage?.status).toBe(CoworkTurnUsageStatus.Settled);
+  });
+
+  test('persists failed on server error for a first-request stop and clears on same-account empty retry only', async () => {
+    const harness = createHarness();
+    harness.stats = { requests: 1, completed: 0 };
+    harness.fetchWithAuth.mockImplementation(async () => jsonResponse({ code: 5000 }, 500));
+
+    await harness.service.settleStoppedTurn(SESSION_ID);
+    expect(harness.message.metadata?.turnUsage).toMatchObject({
+      status: CoworkTurnUsageStatus.Failed, observedCompletedRequests: 0, observedRequests: 1,
+    });
+
+    // Cross-account / unknown ownership empty ledger must not clear the Failed placeholder.
+    harness.stats = null;
+    harness.traceOwnedByCurrentAccount = false;
+    harness.fetchWithAuth.mockResolvedValueOnce(jsonResponse({ code: 0, data: {
+      traceId: TRACE_ID, requestCount: 0, creditsUsed: 0,
+    } }));
+    await harness.service.refresh(SESSION_ID, MESSAGE_ID);
+    expect(harness.message.metadata?.turnUsage?.status).toBe(CoworkTurnUsageStatus.Failed);
+
+    // Owned trace returning an empty ledger clears the stale Failed placeholder.
+    harness.traceOwnedByCurrentAccount = true;
+    harness.fetchWithAuth.mockResolvedValueOnce(jsonResponse({ code: 0, data: {
+      traceId: TRACE_ID, requestCount: 0, creditsUsed: 0,
+    } }));
+    await expect(harness.service.refresh(SESSION_ID, MESSAGE_ID)).resolves.toBeNull();
+    expect(harness.message.metadata?.turnUsage).toBeUndefined();
+    expect(harness.events.at(-1)?.turnUsage).toBeNull();
   });
 
   test('skips a stop before any package-model request was sent', async () => {
@@ -580,7 +674,7 @@ describe('CoworkTurnUsageService', () => {
 
     expect(refreshed?.status).toBe(CoworkTurnUsageStatus.Settled);
     expect(harness.updateMessage).not.toHaveBeenCalled();
-    expect(harness.events.at(-1)?.turnUsage.status).toBe(CoworkTurnUsageStatus.Settled);
+    expect(harness.events.at(-1)?.turnUsage?.status).toBe(CoworkTurnUsageStatus.Settled);
   });
 
   test('does not request the server without a signed-in account', async () => {
@@ -675,7 +769,7 @@ describe('CoworkTurnUsageService', () => {
     expect(harness.fetchWithAuth).toHaveBeenCalledTimes(1);
     expect(harness.updateMessage).toHaveBeenCalledTimes(1);
     expect(harness.updateMessage.mock.calls[0][2].metadata.turnUsage.status).toBe(CoworkTurnUsageStatus.Pending);
-    expect(harness.events.map(event => event.turnUsage.status)).toEqual([CoworkTurnUsageStatus.Pending]);
+    expect(harness.events.map(event => event.turnUsage?.status)).toEqual([CoworkTurnUsageStatus.Pending]);
   });
 
   test('media-only usage includes task ids and keeps the access fence during an empty-ledger retry', async () => {
@@ -695,7 +789,7 @@ describe('CoworkTurnUsageService', () => {
     expect(harness.fetchWithAuth).toHaveBeenCalledTimes(1);
     expect(harness.updateMessage).toHaveBeenCalledTimes(1);
     expect(harness.updateMessage.mock.calls[0][2].metadata.turnUsage.status).toBe(CoworkTurnUsageStatus.Pending);
-    expect(harness.events.map(event => event.turnUsage.status)).toEqual([CoworkTurnUsageStatus.Pending]);
+    expect(harness.events.map(event => event.turnUsage?.status)).toEqual([CoworkTurnUsageStatus.Pending]);
     harness.service.recordMediaTask(SESSION_ID, MESSAGE_ID, '456');
     expect(harness.message.metadata?.turnMediaTaskIds).toEqual(['123']);
   });
@@ -723,7 +817,7 @@ describe('CoworkTurnUsageService', () => {
     await expect(joinedRequest).resolves.toMatchObject({ creditsUsed: 20 });
     expect(harness.fetchWithAuth).toHaveBeenCalledTimes(2);
     expect(harness.updateMessage).toHaveBeenCalledTimes(1);
-    expect(harness.events.map(event => event.turnUsage.creditsUsed)).toEqual([20]);
+    expect(harness.events.map(event => event.turnUsage?.creditsUsed)).toEqual([20]);
   });
 
   test('ignores refresh requests for unknown or non-user messages', async () => {
@@ -815,7 +909,38 @@ describe('CoworkTurnUsageService', () => {
 
     expect(harness.updateMessage).toHaveBeenCalledTimes(1);
     expect(harness.updateMessage.mock.calls[0][2].metadata.turnUsage.status).toBe(CoworkTurnUsageStatus.Pending);
-    expect(harness.events.map(event => event.turnUsage.status)).toEqual([CoworkTurnUsageStatus.Pending]);
+    expect(harness.events.map(event => event.turnUsage?.status)).toEqual([CoworkTurnUsageStatus.Pending]);
     expect(harness.fetchWithAuth).toHaveBeenCalledTimes(1);
+  });
+
+  test('skips persisting failed empty usage when a non-stop turn had zero completed requests and an empty ledger', async () => {
+    const harness = createHarness();
+    harness.stats = { requests: 4, completed: 0 };
+    harness.fetchWithAuth.mockResolvedValueOnce(jsonResponse({ code: 0, data: {
+      traceId: TRACE_ID, requestCount: 0, creditsUsed: 0, totalTokens: 0,
+    } }));
+
+    await harness.service.settleLatestTurn(SESSION_ID);
+
+    expect(harness.fetchWithAuth).toHaveBeenCalledTimes(1);
+    expect(harness.sleep).not.toHaveBeenCalled();
+    expect(harness.updateMessage).not.toHaveBeenCalled();
+    expect(harness.events).toEqual([]);
+    expect(harness.message.metadata?.turnUsage).toBeUndefined();
+  });
+
+  test('still settles billed credits when a zero-completion turn has non-empty server ledger rows', async () => {
+    const harness = createHarness();
+    harness.stats = { requests: 2, completed: 0 };
+    harness.fetchWithAuth.mockResolvedValueOnce(jsonResponse({ code: 0, data: summary(1, 2.5) }));
+
+    await harness.service.settleLatestTurn(SESSION_ID);
+
+    expect(harness.message.metadata?.turnUsage).toMatchObject({
+      status: CoworkTurnUsageStatus.Settled,
+      requestCount: 1,
+      creditsUsed: 2.5,
+      observedCompletedRequests: 0,
+    });
   });
 });

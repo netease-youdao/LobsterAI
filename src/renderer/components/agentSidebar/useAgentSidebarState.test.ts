@@ -273,12 +273,14 @@ test('toAgentSidebarTaskNode marks sessions linked to scheduled tasks', () => {
     .toBe(false);
 });
 
-test('toAgentSidebarTaskNode carries IM platform, cwd, and forkGitBranch for display', () => {
+test('toAgentSidebarTaskNode carries IM platform, cwd, fork lineage, and forkGitBranch for display', () => {
   const task = toAgentSidebarTaskNode(
     {
       ...makeSession('im-session', 100),
       imPlatform: 'weixin',
       cwd: '/Users/demo/Dev/lobsterai',
+      parentSessionId: 'parent-session',
+      parentSessionTitle: '原任务标题',
       forkGitBranch: 'feat/sidebar-pin',
     },
     null,
@@ -288,6 +290,9 @@ test('toAgentSidebarTaskNode carries IM platform, cwd, and forkGitBranch for dis
 
   expect(task.imPlatform).toBe('weixin');
   expect(task.cwd).toBe('/Users/demo/Dev/lobsterai');
+  expect(task.parentSessionId).toBe('parent-session');
+  expect(task.parentSessionTitle).toBe('原任务标题');
+  expect(task.isForkedTask).toBe(true);
   expect(task.forkGitBranch).toBe('feat/sidebar-pin');
 });
 
@@ -295,11 +300,16 @@ test('collapseAgentSidebarTaskList resets one agent history list to preview mode
   expect(collapseAgentSidebarTaskList(['agent-1', 'agent-2'], 'agent-1')).toEqual(['agent-2']);
 });
 
-test('removeAgentSidebarTaskPreviews removes selected tasks across loaded agents', () => {
+test('removeAgentSidebarTaskPreviews removes selected tasks across loaded agents and clears deleted parent titles', () => {
   const previews = {
     'agent-1': [
       makeSession('keep-1', 100),
       makeSession('remove-1', 200),
+      {
+        ...makeSession('child-of-remove-1', 250),
+        parentSessionId: 'remove-1',
+        parentSessionTitle: 'remove-1',
+      },
     ],
     'agent-2': [
       makeSession('remove-2', 300),
@@ -308,8 +318,9 @@ test('removeAgentSidebarTaskPreviews removes selected tasks across loaded agents
   };
 
   const next = removeAgentSidebarTaskPreviews(previews, ['remove-1', 'remove-2']);
+  expect(next['agent-1'].find((item) => item.id === 'child-of-remove-1')?.parentSessionTitle).toBeNull();
 
-  expect(next['agent-1'].map((session) => session.id)).toEqual(['keep-1']);
+  expect(next['agent-1'].map((session) => session.id)).toEqual(['keep-1', 'child-of-remove-1']);
   expect(next['agent-2'].map((session) => session.id)).toEqual(['keep-2']);
 });
 

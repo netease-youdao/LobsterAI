@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 
-import { RemoteSyncConflict } from '../../shared/remote/constants';
+import { RemoteConnectionReason, RemoteSyncConflict } from '../../shared/remote/constants';
 import { RemoteInputReason } from '../../shared/remote/input';
 import { RemoteQuestion } from '../../shared/remote/questions';
 import { RemoteReply } from '../../shared/remote/reply';
@@ -9,7 +9,7 @@ import { RemoteDeletionReason } from './remoteDeletionSyncPolicy';
 import { RemoteLiveEncodingError } from './remoteLiveMetadata';
 import { enqueueRemoteLog } from './remoteLogSink';
 import { remoteTransportErrorMetadata } from './remoteNetworkError';
-import { RemoteNetworkFailure } from './remoteNetworkProtocol';
+import { RemoteNetworkFailure, RemoteSocketCloseReason, RemoteSocketStage, remoteTransportSystemCode } from './remoteNetworkProtocol';
 import { RecoveryImmutableErrors } from './remoteSyncRecoveryPolicy';
 
 /** Diagnostic metadata only. Never pass raw requests, responses or errors to the logger. */
@@ -22,10 +22,53 @@ const SyncOperation = {
 const eventTypes = new Set(['session.upsert', 'session.deleted', 'message.upsert', 'message.delta', 'message.deleted', 'tool.upsert', 'run.updated', 'approval.updated']);
 const manifestEventTypes = [...eventTypes].filter(type => type !== RemoteReply.DeltaEvent).concat(RemoteQuestion.Event);
 const lifecycleStates = new Set(['starting', 'running', 'waiting_approval', 'waiting_local', 'cancelling', 'reconciling', 'succeeded', 'failed', 'cancelled', 'interrupted', 'pending', 'approved', 'rejected', 'expired', 'streaming', 'complete', 'error', 'queued', 'waiting_user', 'unavailable', 'uploading', 'committed', 'aborted']);
+export const RemoteAvailabilityDiagnosticError = {
+  PublicationPrivacyRebuild: 'REMOTE_PUBLICATION_PRIVACY_REBUILD',
+  ControlCoreSessionMissing: 'REMOTE_CONTROL_CORE_SESSION_MISSING',
+  ControlCoreSessionClosed: 'REMOTE_CONTROL_CORE_SESSION_CLOSED',
+  ControlCoreRunMissing: 'REMOTE_CONTROL_CORE_RUN_MISSING',
+  ControlDecisionEvidenceMissing: 'REMOTE_CONTROL_DECISION_EVIDENCE_MISSING',
+  ControlCheckpointBudget: 'REMOTE_CONTROL_CHECKPOINT_BUDGET',
+  ControlFactObjectBudget: 'REMOTE_CONTROL_FACT_OBJECT_BUDGET',
+  ControlFactBatchBudget: 'REMOTE_CONTROL_FACT_BATCH_BUDGET',
+  ControlRequestBudget: 'REMOTE_CONTROL_REQUEST_BUDGET',
+  ControlReconciliationInvalid: 'REMOTE_CONTROL_RECONCILIATION_INVALID',
+  ControlPartReceiptInvalid: 'REMOTE_CONTROL_PART_RECEIPT_INVALID',
+  ControlFactReceiptInvalid: 'REMOTE_CONTROL_FACT_RECEIPT_INVALID',
+  ActivationReceiptInvalid: 'REMOTE_ACTIVATION_RECEIPT_INVALID',
+  BootstrapReceiptInvalid: 'REMOTE_BOOTSTRAP_RECEIPT_INVALID',
+  BootstrapTerminal: 'REMOTE_BOOTSTRAP_TERMINAL',
+  BootstrapRunSetStale: 'REMOTE_BOOTSTRAP_RUN_SET_STALE',
+  BootstrapBeginEvidenceMissing: 'REMOTE_BOOTSTRAP_BEGIN_EVIDENCE_MISSING',
+  BootstrapAbortUnresolved: 'REMOTE_BOOTSTRAP_ABORT_UNRESOLVED',
+  CreditsRecoveryEvidenceMissing: 'REMOTE_CREDITS_RECOVERY_EVIDENCE_MISSING',
+  PrivacyCoverageInvalid: 'REMOTE_PRIVACY_COVERAGE_INVALID',
+  DeletionBindingUnresolved: 'REMOTE_DELETION_BINDING_UNRESOLVED',
+  DeletionIdentityUnresolved: 'REMOTE_DELETION_IDENTITY_UNRESOLVED',
+  DeletionIdentityConflict: 'REMOTE_DELETION_IDENTITY_CONFLICT',
+  DeletionEvidenceInvalid: 'REMOTE_DELETION_EVIDENCE_INVALID',
+  DeletionReceiptInvalid: 'REMOTE_DELETION_RECEIPT_INVALID',
+  AvailabilityRecordInvalid: 'REMOTE_AVAILABILITY_RECORD_INVALID',
+  AvailabilityStateMissing: 'REMOTE_AVAILABILITY_STATE_MISSING',
+  AvailabilitySessionBudget: 'REMOTE_AVAILABILITY_SESSION_BUDGET',
+  AvailabilityQueueBudget: 'REMOTE_AVAILABILITY_QUEUE_BUDGET',
+  AutoRecoveryRecordInvalid: 'REMOTE_AUTO_RECOVERY_RECORD_INVALID',
+  AutoRecoveryEvidenceInvalid: 'REMOTE_AUTO_RECOVERY_EVIDENCE_INVALID',
+  AutoRecoveryDeferred: 'REMOTE_AUTO_RECOVERY_DEFERRED',
+  LiveResolutionIdentityInvalid: 'REMOTE_LIVE_RESOLUTION_IDENTITY_INVALID',
+  LiveResolutionContextInvalid: 'REMOTE_LIVE_RESOLUTION_CONTEXT_INVALID',
+  LiveResolutionReceiptInvalid: 'REMOTE_LIVE_RESOLUTION_RECEIPT_INVALID',
+  LiveEncoderContextChanged: 'REMOTE_LIVE_ENCODER_CONTEXT_CHANGED',
+  LiveEncoderBusy: 'REMOTE_LIVE_ENCODER_BUSY',
+  LiveEncoderBudget: 'REMOTE_LIVE_ENCODER_BUDGET',
+  LiveEncoderTimeout: 'REMOTE_LIVE_ENCODER_TIMEOUT',
+  LiveEncoderWorkerExit: 'REMOTE_LIVE_ENCODER_WORKER_EXIT',
+} as const;
 const validationMessages = new Set([
   ...RecoveryImmutableErrors,
   ...Object.values(RemoteDeletionReason),
   ...Object.values(RemoteNetworkFailure), ...Object.values(RemoteLiveEncodingError),
+  ...Object.values(RemoteAvailabilityDiagnosticError),
   'Unverified legacy session has no original mapping', 'Persisted synchronization safety block requires task review',
   'Remote ACK outside durable local bounds', 'Remote batch ACK identity mismatch',
   'Remote import receipt identity mismatch', 'Import receipt identity mismatch', 'Import abortion is not confirmed',
@@ -41,6 +84,7 @@ const validationMessages = new Set([
   'REMOTE_CONTROL_ADOPTION_EVIDENCE_MISSING',
   'REMOTE_CONTROL_RECONCILIATION_INVALID',
   'REMOTE_CONTROL_DELETION_EVIDENCE_MISSING',
+  'Remote ticket URL origin is not trusted',
 ]);
 const object = (value: unknown): Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {};
 const id = (value: unknown): string | null => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/u.test(value) ? value : null;
@@ -160,15 +204,22 @@ function remoteOperationMetadata(pathname: string, raw: unknown): Record<string,
     exactSourcePrefix: sequence(body.exactSourcePrefix), resolvedSourceSeq: sequence(body.resolvedSourceSeq) };
 }
 
+export const RemoteConnectionDiagnostic = {
+  Event: 'remote.connection.changed',
+} as const;
 export const RemoteInputDiagnostic = {
   Event: 'remote.input.preparation',
   SizeMismatch: 'CONTENT_SIZE_MISMATCH', HashMismatch: 'CONTENT_HASH_MISMATCH',
   DownloadRejected: 'ASSET_DOWNLOAD_REJECTED', ImageInvalid: 'IMAGE_DECODE_INVALID',
 } as const;
-const inputStages = new Set(['download', 'validate', 'decode', 'write', 'local_commit', 'local_ready', 'server_ready', 'prepare', 'transport', 'response', 'local_classification', 'persist']);
+const inputStages = new Set([
+  'download', 'validate', 'decode', 'write', 'local_commit', 'local_ready', 'server_ready',
+  'prepare', 'transport', 'response', 'local_classification', 'persist',
+  ...Object.values(RemoteSocketStage),
+]);
 const diagnosticEvents = new Set([
   RemoteInputDiagnostic.Event,
-  'remote.connection.changed', 'remote.request.completed', 'remote.record.quarantined', 'remote.record.probe', 'remote.record.recovered',
+  RemoteConnectionDiagnostic.Event, 'remote.request.completed', 'remote.record.quarantined', 'remote.record.probe', 'remote.record.recovered',
   'remote.publication.sealed', 'remote.publication.acknowledged', 'remote.publication.unknown',
   'remote.sync.round', 'remote.sync.task_deferred', 'remote.history.recovery_started', 'remote.history.committed', 'remote.history.deferred',
   'remote.worker.exit', 'remote.worker.restart', 'remote.worker.circuit_changed',
@@ -179,9 +230,11 @@ const diagnosticEvents = new Set([
 ]);
 const diagnosticIds = new Set(['requestId','connectionId','connectionGeneration','generation','targetId','deviceId','localSessionId','sessionId','commandId','runId','operationId','writerGeneration','objectId','revision','jobId','transitionId','preparationId','assetId','transportRequestId']);
 const diagnosticEncodingNumbers = new Set(['encoderVersion','rawMetadataBytes','normalizedMetadataBytes']);
-const diagnosticNumbers = new Set(['routeEpoch','apiVersion','httpStatus','durationMs','elapsedMs','count','bytes','retryAttempt','nextRetryAt','retryAfterMs','scanned','processed','isolated','firstSeenAt','lastSeenAt','actualBytes','expectedBytes']);
+const diagnosticNumbers = new Set(['routeEpoch','apiVersion','httpStatus','closeCode','durationMs','elapsedMs','count','bytes','retryAttempt','nextRetryAt','retryAfterMs','scanned','processed','isolated','firstSeenAt','lastSeenAt','actualBytes','expectedBytes']);
+const diagnosticBooleans = new Set(['wasClean', 'opened']);
+const diagnosticConnectionReasons = new Set<string>(Object.values(RemoteConnectionReason));
 const diagnosticValues = new Set(['desktop','mobile','im','cron','control','live','history','files','transport','success','failed','unknown','deferred','corrupt','active','ready','blocked','fencing','stopping','validating','recovery_required','prepared','executing','applied','rejected','accepted','superseded','starting','running','waiting_approval','waiting_local','waiting_user','succeeded','cancelled','interrupted','complete','error']);
-const diagnosticReasons = new Set([...Object.values(RemoteDeletionReason), ...Object.values(RemoteInputReason), RemoteInputDiagnostic.SizeMismatch, RemoteInputDiagnostic.HashMismatch, RemoteInputDiagnostic.DownloadRejected, RemoteInputDiagnostic.ImageInvalid, 'LOCAL_IO_FAILED', 'FILE_OPERATION_FAILED','RECORD_INVALID','ENCODING_FAILED','STORAGE_UNAVAILABLE','REQUEST_FAILED','CONTEXT_CHANGED','EXECUTION_UNKNOWN','DEPENDENCY_UNAVAILABLE','STATE_CHANGED','REMOTE_AVAILABILITY_RECORD_INVALID']);
+const diagnosticReasons = new Set([...Object.values(RemoteDeletionReason), ...Object.values(RemoteInputReason), ...Object.values(RemoteSocketCloseReason), RemoteInputDiagnostic.SizeMismatch, RemoteInputDiagnostic.HashMismatch, RemoteInputDiagnostic.DownloadRejected, RemoteInputDiagnostic.ImageInvalid, 'LOCAL_IO_FAILED', 'FILE_OPERATION_FAILED','RECORD_INVALID','ENCODING_FAILED','STORAGE_UNAVAILABLE','REQUEST_FAILED','CONTEXT_CHANGED','EXECUTION_UNKNOWN','DEPENDENCY_UNAVAILABLE','STATE_CHANGED','REMOTE_AVAILABILITY_RECORD_INVALID']);
 const diagnosticWindows = new Map<string, { at: number; count: number }>();
 /** Never let diagnostic output or an injected logger change a committed business result. */
 export function remoteLogMessage(level: 'debug' | 'warn' | 'error' | 'info', message: string, fields: Record<string, unknown>): void {
@@ -202,16 +255,20 @@ export function remoteDiagnosticLog(event: string, fields: Record<string, unknow
     if (diagnosticIds.has(key)) { const safe = key === 'requestId' || key === 'transportRequestId' ? remoteSyncRequestId(value) : id(value); if (safe) clean[key] = safe; }
     else if (diagnosticEncodingNumbers.has(key) && typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 1024 * 1024 * 1024) clean[key] = value;
     else if (diagnosticNumbers.has(key) && typeof value === 'number' && Number.isFinite(value) && value >= 0) clean[key] = value;
+    else if (diagnosticBooleans.has(key) && typeof value === 'boolean') clean[key] = value;
     else if (['origin','lane','status','result'].includes(key) && typeof value === 'string' && diagnosticValues.has(value)) clean[key] = value;
     else if (key === 'stage' && typeof value === 'string' && inputStages.has(value)) clean[key] = value;
     else if (key === 'reason' && typeof value === 'string' && diagnosticReasons.has(value)) clean[key] = value;
+    else if (key === 'connectionReason' && typeof value === 'string' && diagnosticConnectionReasons.has(value)) clean[key] = value;
+    else if (key === 'transportSystemCode') { const code = remoteTransportSystemCode(value); if (code) clean[key] = code; }
     else if (key === 'routeTemplate' && typeof value === 'string' && diagnosticRouteTemplates.has(value)) clean[key] = value;
     else if (key === 'method' && ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(String(value))) clean[key] = value;
     else if (key === 'error') clean.error = remoteSyncErrorMetadata(value);
   }
   if (level === 'warn' || event === 'remote.record.quarantined') {
     const key = createHash('sha256').update(JSON.stringify({ event, routeEpoch: clean.routeEpoch, targetId: clean.targetId, deviceId: clean.deviceId,
-      lane: clean.lane, routeTemplate: clean.routeTemplate, method: clean.method, apiVersion: clean.apiVersion, error: clean.error && {
+      lane: clean.lane, routeTemplate: clean.routeTemplate, method: clean.method, apiVersion: clean.apiVersion,
+      closeCode: clean.closeCode, httpStatus: clean.httpStatus, transportSystemCode: clean.transportSystemCode, error: clean.error && {
         code: object(clean.error).code, httpStatus: object(clean.error).httpStatus, validation: object(clean.error).validation,
         reason: object(clean.error).reason, authFailureKind: object(clean.error).authFailureKind }, sessionId: clean.localSessionId ?? clean.sessionId,
       preparationId: clean.preparationId, assetId: clean.assetId, stage: clean.stage,

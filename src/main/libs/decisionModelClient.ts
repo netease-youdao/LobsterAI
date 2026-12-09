@@ -3,14 +3,11 @@ import {
   DecisionModelProvider,
   type DecisionModelTestResult,
 } from '../../shared/decisionModel/constants';
+import { resolveDecisionModelEndpoint } from '../../shared/decisionModel/endpoint';
 import { type DecisionModelConfig, isValidDecisionEndpoint } from './decisionModelConfig';
 
-export const TYPESAFE_SYSTEM_ONE_URL = 'https://api.typesafe.ai/v1/systemone';
-export const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
-// TypeSafe and System One-compatible endpoints resolve the moving alias.
-// OpenRouter has no redirecting "latest" slug, so it is pinned there.
-export const JEV_LATEST_MODEL = 'jev-latest';
-export const OPENROUTER_JEV_MODEL = 'typesafe/jev-1.13';
+export { JEV_LATEST_MODEL, OPENROUTER_JEV_MODEL } from '../../shared/decisionModel/constants';
+export { OPENROUTER_DECISIONS_URL, TYPESAFE_SYSTEM_ONE_URL } from '../../shared/decisionModel/endpoint';
 
 // OpenRouter attributes requests to the calling app through these headers.
 const OPENROUTER_APP_REFERER = 'https://lobsterai.youdao.com';
@@ -19,6 +16,7 @@ const OPENROUTER_APP_TITLE = 'LobsterAI';
 export const DEFAULT_DECISION_TIMEOUT_MS = 30_000;
 const CONNECTION_TEST_TIMEOUT_MS = 20_000;
 const ERROR_DETAIL_MAX_CHARS = 300;
+const INLINE_ERROR_DETAIL_MAX_CHARS = 180;
 
 export const DecisionLimits = {
   MaxQuestions: 200,
@@ -93,12 +91,14 @@ export interface DecisionEvaluateResult {
 export class DecisionModelError extends Error {
   readonly code: DecisionModelErrorCode;
   readonly status?: number;
+  readonly detail?: string;
 
-  constructor(code: DecisionModelErrorCode, message: string, status?: number) {
+  constructor(code: DecisionModelErrorCode, message: string, status?: number, detail?: string) {
     super(message);
     this.name = 'DecisionModelError';
     this.code = code;
     this.status = status;
+    this.detail = detail;
   }
 }
 
@@ -261,15 +261,11 @@ export function buildDecisionRequest(config: DecisionModelConfig, input: Decisio
     Accept: 'application/json',
     Authorization: `Bearer ${config.apiKey}`,
   };
-  let url = config.endpoint;
-  let model = JEV_LATEST_MODEL;
+  const url = resolveDecisionModelEndpoint(config);
+  const model = config.model.trim();
   if (config.provider === DecisionModelProvider.OpenRouter) {
-    url = OPENROUTER_DECISIONS_URL;
-    model = OPENROUTER_JEV_MODEL;
     headers['HTTP-Referer'] = OPENROUTER_APP_REFERER;
     headers['X-Title'] = OPENROUTER_APP_TITLE;
-  } else if (config.provider === DecisionModelProvider.TypeSafe) {
-    url = TYPESAFE_SYSTEM_ONE_URL;
   }
   const questions = Object.fromEntries(input.questions.map(question => [question.id, toWireQuestion(question)]));
   return { url, headers, body: JSON.stringify({ model, state: input.state, questions }) };
@@ -363,27 +359,108 @@ const redactSecret = (text: string, secret: string): string =>
 const summarizeErrorBody = (text: string, apiKey: string): string =>
   redactSecret(text, apiKey).replace(/\s+/g, ' ').trim().slice(0, ERROR_DETAIL_MAX_CHARS);
 
-function errorForStatus(status: number, detail: string, provider: DecisionModelProvider): DecisionModelError {
+function extractInlineErrorDetail(text: string, apiKey: string): string | undefined {
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+
+  let extracted: string | undefined;
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      error?: { message?: unknown } | string;
+      message?: unknown;
+      detail?: { message?: unknown } | string | Array<{ msg?: unknown; loc?: unknown }>;
+    };
+    if (typeof parsed?.error === 'string') {
+      extracted = parsed.error;
+    } else if (parsed?.error && typeof parsed.error === 'object' && typeof parsed.error.message === 'string') {
+      extracted = parsed.error.message;
+    } else if (typeof parsed?.message === 'string') {
+      extracted = parsed.message;
+    } else if (typeof parsed?.detail === 'string') {
+      extracted = parsed.detail;
+    } else if (Array.isArray(parsed?.detail)) {
+      const first = parsed.detail.find(item => item && typeof item === 'object' && typeof item.msg === 'string');
+      if (first && typeof first.msg === 'string') {
+        const loc = Array.isArray(first.loc) ? first.loc.map(String).join('.') : '';
+        extracted = loc ? `${loc}: ${first.msg}` : first.msg;
+      }
+    } else if (parsed?.detail && typeof parsed.detail === 'object' && typeof parsed.detail.message === 'string') {
+      extracted = parsed.detail.message;
+    }
+  } catch {
+    if (!trimmed.startsWith('<')) {
+      extracted = trimmed;
+    }
+  }
+
+  const cleaned = extracted ? redactSecret(extracted, apiKey).replace(/\s+/g, ' ').trim() : '';
+  if (!cleaned) return undefined;
+  return cleaned.length > INLINE_ERROR_DETAIL_MAX_CHARS
+    ? `${cleaned.slice(0, INLINE_ERROR_DETAIL_MAX_CHARS)}...`
+    : cleaned;
+}
+
+function errorForStatus(
+  status: number,
+  detail: string,
+  inlineDetail: string | undefined,
+  provider: DecisionModelProvider,
+): DecisionModelError {
   const suffix = detail ? `: ${detail}` : '';
   if (status === 401 || status === 403) {
-    return new DecisionModelError(DecisionModelErrorCode.Unauthorized, `The API key was rejected (HTTP ${status})${suffix}`, status);
+    return new DecisionModelError(
+      DecisionModelErrorCode.Unauthorized,
+      `The API key was rejected (HTTP ${status})${suffix}`,
+      status,
+      inlineDetail,
+    );
   }
   if (status === 402) {
-    return new DecisionModelError(DecisionModelErrorCode.InsufficientCredits, `The provider account has insufficient credits (HTTP 402)${suffix}`, status);
+    return new DecisionModelError(
+      DecisionModelErrorCode.InsufficientCredits,
+      `The provider account has insufficient credits (HTTP 402)${suffix}`,
+      status,
+      inlineDetail,
+    );
   }
   if (status === 429) {
-    return new DecisionModelError(DecisionModelErrorCode.RateLimited, `The decision model is rate limited (HTTP 429)${suffix}`, status);
+    return new DecisionModelError(
+      DecisionModelErrorCode.RateLimited,
+      `The decision model is rate limited (HTTP 429)${suffix}`,
+      status,
+      inlineDetail,
+    );
   }
   if (status === 408 || status === 504 || status === 524) {
-    return new DecisionModelError(DecisionModelErrorCode.Timeout, `The decision model timed out (HTTP ${status})${suffix}`, status);
+    return new DecisionModelError(
+      DecisionModelErrorCode.Timeout,
+      `The decision model timed out (HTTP ${status})${suffix}`,
+      status,
+      inlineDetail,
+    );
   }
   if (status === 400 || status === 413 || status === 422) {
-    return new DecisionModelError(DecisionModelErrorCode.InvalidInput, `The decision model rejected the request (HTTP ${status})${suffix}`, status);
+    return new DecisionModelError(
+      DecisionModelErrorCode.InvalidInput,
+      `The decision model rejected the request (HTTP ${status})${suffix}`,
+      status,
+      inlineDetail,
+    );
   }
   if (status === 404 && provider === DecisionModelProvider.Compatible) {
-    return new DecisionModelError(DecisionModelErrorCode.InvalidEndpoint, `The endpoint was not found (HTTP 404)${suffix}`, status);
+    return new DecisionModelError(
+      DecisionModelErrorCode.InvalidEndpoint,
+      `The endpoint was not found (HTTP 404)${suffix}`,
+      status,
+      inlineDetail,
+    );
   }
-  return new DecisionModelError(DecisionModelErrorCode.UpstreamError, `The decision model failed (HTTP ${status})${suffix}`, status);
+  return new DecisionModelError(
+    DecisionModelErrorCode.UpstreamError,
+    `The decision model failed (HTTP ${status})${suffix}`,
+    status,
+    inlineDetail,
+  );
 }
 
 export async function evaluateDecision(
@@ -391,8 +468,11 @@ export async function evaluateDecision(
   input: DecisionEvaluateInput,
   options: EvaluateDecisionOptions,
 ): Promise<DecisionEvaluateResult> {
-  if (!config.apiKey) {
+  if (!config.apiKey.trim()) {
     throw new DecisionModelError(DecisionModelErrorCode.MissingApiKey, 'No API key is configured for the decision model.');
+  }
+  if (!config.model.trim()) {
+    throw new DecisionModelError(DecisionModelErrorCode.MissingModel, 'No model ID is configured for the decision model.');
   }
   if (config.provider === DecisionModelProvider.Compatible && !isValidDecisionEndpoint(config.endpoint)) {
     throw new DecisionModelError(DecisionModelErrorCode.InvalidEndpoint, 'The decision model endpoint is not a valid http(s) URL.');
@@ -449,7 +529,12 @@ export async function evaluateDecision(
     }
 
     if (!response.ok) {
-      throw errorForStatus(response.status, summarizeErrorBody(text, config.apiKey), config.provider);
+      throw errorForStatus(
+        response.status,
+        summarizeErrorBody(text, config.apiKey),
+        extractInlineErrorDetail(text, config.apiKey),
+        config.provider,
+      );
     }
 
     let body: unknown;
@@ -465,8 +550,7 @@ export async function evaluateDecision(
 
     return {
       provider: config.provider,
-      model: readText(body.model)
-        || (config.provider === DecisionModelProvider.OpenRouter ? OPENROUTER_JEV_MODEL : JEV_LATEST_MODEL),
+      model: readText(body.model) || config.model.trim(),
       elapsedMs: Math.max(0, Math.round(now() - startedAt)),
       usage: readUsage(body.usage),
       answers: Object.fromEntries(
@@ -509,7 +593,12 @@ export async function testDecisionModelConnection(
     return { ok: true, model: result.model, elapsedMs: result.elapsedMs };
   } catch (error) {
     if (error instanceof DecisionModelError) {
-      return { ok: false, errorCode: error.code, error: error.message };
+      return {
+        ok: false,
+        errorCode: error.code,
+        error: error.message,
+        ...(error.detail ? { detail: error.detail } : {}),
+      };
     }
     return {
       ok: false,

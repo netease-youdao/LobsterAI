@@ -1,13 +1,32 @@
-// Session discovery and native subagent controllers bypass the scoped delegate_agent entry.
+// Session discovery and native subagent controllers remain local-only.
+// Unified `subagent` is permitted in remote sessions ONLY when authorized
+// collaborator agents exist and execution targets an explicit specialist `agent_id`.
 const localOnly = new Set([
-  'workflow', 'subagent', 'subagent_fork', 'list_agents', 'wait_agent', 'send_message', 'interrupt_agent',
+  'workflow', 'subagent_fork', 'list_agents', 'wait_agent', 'send_message', 'interrupt_agent',
   'team_task_create', 'team_task_list', 'team_task_get', 'team_task_update',
   'session_search', 'session_event_search', 'session_trace', 'session_event_trace', 'session_event_read',
   'lobster_agent_rules', 'lobster_skill_install', 'create_goal', 'get_goal', 'update_goal', 'list_subagent_models',
 ]);
 
+function isRemoteSubagentDenied(bound, args) {
+  if (!Array.isArray(bound?.remoteAllowedAgentIds) || bound.remoteAllowedAgentIds.length === 0) {
+    return true;
+  }
+  const currentAgentId = typeof bound?.agentId === 'string' ? bound.agentId.trim() : '';
+  const hasRemoteSpecialist = bound.remoteAllowedAgentIds.some(
+    (id) => typeof id === 'string' && id.trim().length > 0 && (!currentAgentId || id.trim() !== currentAgentId),
+  );
+  if (!hasRemoteSpecialist) return true;
+  if (args === undefined) return false;
+  const rawId = typeof args?.agent_id === 'string' ? args.agent_id.trim() : '';
+  if (!rawId || rawId.toLowerCase() === 'self') return true;
+  if (currentAgentId && rawId === currentAgentId) return true;
+  return false;
+}
+
 export function remoteToolDenied(bound, toolName, args, browserInApp) {
   return Array.isArray(bound?.remoteAllowedAgentIds) && (localOnly.has(toolName)
+    || (toolName === 'subagent' && isRemoteSubagentDenied(bound, args))
     || (toolName?.startsWith('mcp__lobster-browser__') && browserInApp !== true)
     || (toolName === 'lobster_schedule' && args !== undefined && args?.action !== 'list'));
 }

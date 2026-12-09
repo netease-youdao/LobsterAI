@@ -1,6 +1,9 @@
+import { strToU8, zipSync } from 'fflate';
 import { describe, expect, test } from 'vitest';
 
 import { makeSlidesFixture, nodeXmlCodec, SLIDES_FIXTURE_PARTS } from '../../../../../tests/fixtures/slides';
+import { ChartCoordinate, SlidesEditType } from '../../../../shared/office/slides/slidesAgent';
+import { applySlidesEdits, readSlides, slidesContent } from './slidesAgentOperations';
 import { buildSlideChartOption, renderSlideChartSvg } from './slidesChartRender';
 import { formatChartNumber, SlideChartGrouping, SlideChartPlotType } from './slidesCharts';
 import { buildSlideView, fontsOf, ShapeViewKind } from './slidesModel';
@@ -362,4 +365,112 @@ describe('slide chart parsing and SVG rendering', () => {
       label: 'chart',
     });
   });
+});
+
+async function openWorkbookChart(chart: string) {
+  const relationships = (id: string, target: string, type: string) => `<Relationships xmlns="${NS.rel}"><Relationship Id="${id}" Type="${OFFICE_REL}/${type}" Target="${target}"/></Relationships>`;
+  const bytes = await slideWithChart(chart, { chartRels: relationships('book', '../embeddings/data.xlsx', 'package') });
+  const pkg = SlidesPackage.open(bytes, nodeXmlCodec);
+  const embedded = 'ppt/embeddings/data.xlsx';
+  pkg.put(embedded, zipSync({
+    '_rels/.rels': strToU8(relationships('book', 'xl/workbook.xml', 'officeDocument')),
+    'xl/workbook.xml': strToU8(`<workbook xmlns="${NS.s}" xmlns:r="${NS.r}"><sheets><sheet name="Q1's sales" r:id="sheet"/></sheets></workbook>`),
+    'xl/_rels/workbook.xml.rels': strToU8(relationships('sheet', 'worksheets/data.xml', 'worksheet')),
+    'xl/worksheets/data.xml': strToU8(`<worksheet xmlns="${NS.s}"><sheetData><row r="8"><c r="C8"><v>30</v></c><c r="D8"><v>40</v></c></row></sheetData></worksheet>`),
+  }));
+  return { pkg, embedded };
+}
+
+test('a mixed edit updates the chart cache and horizontal workbook range together, with rollback and undo', async () => {
+  const chart = `<c:chartSpace ${CHART_NS}><c:chart><c:plotArea><c:barChart><c:ser><c:val><c:numRef>
+    <c:f>'Q1''s sales'!$C$8:$D$8</c:f><c:numCache><c:pt idx="0"><c:v>30</c:v></c:pt><c:pt idx="1"><c:v>40</c:v></c:pt></c:numCache>
+    </c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart><c:externalData r:id="book"/></c:chartSpace>`;
+  const { pkg, embedded } = await openWorkbookChart(chart);
+  const values = (source: SlidesPackage) => {
+    const shape = readSlides(source).slides[0].shapes[0];
+    const book = SlidesPackage.open(source.bytes(embedded)!, nodeXmlCodec);
+    return [shape.chart![0].points.map(pt => pt.value), Array.from(book.xml('xl/worksheets/data.xml').getElementsByTagNameNS(NS.s, 'v'), n => Number(n.textContent))];
+  };
+  const edits = [
+    { type: SlidesEditType.SetText, slide: 2, shape: 2, text: 'Revised' },
+    { type: SlidesEditType.SetChartValue, slide: 1, shape: 10, series: 1, point: 2, value: 42 },
+  ];
+  const original = pkg.toBytes();
+  const implicit = { ...edits[1], shape: undefined };
+  const { change: inferred } = pkg.transaction(() => applySlidesEdits(pkg, [implicit]));
+  expect(values(pkg)).toEqual([[30, 42], [30, 42]]);
+  pkg.undo(inferred);
+  expect(() => pkg.transaction(() => {
+    const doc = pkg.edit(SLIDES_FIXTURE_PARTS.slide1);
+    const frame = doc.getElementsByTagNameNS(NS.p, 'graphicFrame')[0];
+    const copy = frame.cloneNode(true) as Element;
+    copy.getElementsByTagNameNS(NS.p, 'cNvPr')[0].setAttribute('id', '11');
+    frame.parentNode!.appendChild(copy);
+    applySlidesEdits(pkg, [implicit]);
+  })).toThrow('10, 11');
+  expect(readSlides(pkg).slides[0].shapes[0].chart![0].sourceRange).toBe("'Q1''s sales'!$C$8:$D$8");
+  expect(() => pkg.transaction(() => applySlidesEdits(pkg, [{ ...edits[1], expectedValue: 41 }]))).toThrow('expected numeric value');
+  expect(pkg.toBytes()).toEqual(original);
+  expect(() => pkg.transaction(() => applySlidesEdits(pkg, [...edits, { ...edits[1], point: 3 }]))).toThrow('point');
+  expect(pkg.toBytes()).toEqual(original);
+  const { change } = pkg.transaction(() => applySlidesEdits(pkg, edits));
+  expect(values(SlidesPackage.open(pkg.toBytes(), nodeXmlCodec))).toEqual([[30, 42], [30, 42]]);
+  pkg.undo(change);
+  expect(pkg.toBytes()).toEqual(original);
+});
+
+test('a table-only correction reports each unchanged chart point by series and category', async () => {
+  const chart = `<c:chartSpace ${CHART_NS}><c:chart><c:plotArea><c:barChart><c:ser>
+    <c:tx><c:v>华东</c:v></c:tx><c:cat><c:strLit>
+    <c:pt idx="0"><c:v>一季度</c:v></c:pt><c:pt idx="1"><c:v>二季度</c:v></c:pt>
+    </c:strLit></c:cat><c:val><c:numLit><c:pt idx="0"><c:v>1200</c:v></c:pt>
+    <c:pt idx="1"><c:v>1200</c:v></c:pt></c:numLit></c:val>
+    </c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>`;
+  const { pkg } = await openSlideWithChart(chart);
+  const edits = [{ type: SlidesEditType.SetTableCell, slide: 2, shape: 6, row: 2, column: 2, text: '1350' }];
+  const before = pkg.toBytes();
+  const apply = (keep: string[]) => pkg.transaction(() => applySlidesEdits(pkg, edits, keep));
+  expect(() => apply([])).toThrow(/1\/10\/series\/1\/point\/1\/1200.*华东 \/ 一季度.*\n.*point\/2\/1200.*华东 \/ 二季度/);
+  expect(() => apply(['1/10/series/1/point/1/1200'])).toThrow('point/2/1200');
+  expect(pkg.toBytes()).toEqual(before);
+  expect(() => apply(['1/10/series/1/point/1/1200', '1/10/series/1/point/2/1200'])).not.toThrow();
+});
+
+test('scatter and bubble coordinates retain their point indices and update their own embedded cells', async () => {
+  const axis = (name: string, col: string, value: number) => `<c:${name}><c:numRef><c:f>'Q1''s sales'!$${col}$8</c:f><c:numCache><c:pt idx="0"><c:v>${value}</c:v></c:pt></c:numCache></c:numRef></c:${name}>`;
+  for (const kind of ['scatterChart', 'bubbleChart']) {
+    const bubble = kind === 'bubbleChart';
+    const chart = `<c:chartSpace ${CHART_NS}><c:chart><c:plotArea><c:${kind}><c:ser>`
+      + axis('xVal', 'C', 30) + axis('yVal', 'D', 40)
+      + (bubble ? '<c:bubbleSize><c:numLit><c:pt idx="0"><c:v>5</c:v></c:pt></c:numLit></c:bubbleSize>' : '')
+      + `</c:ser></c:${kind}></c:plotArea></c:chart><c:externalData r:id="book"/></c:chartSpace>`;
+    const { pkg, embedded } = await openWorkbookChart(chart);
+    const edit = { type: SlidesEditType.SetChartValue, slide: 1, shapeId: 10, series: 1, point: 1 };
+    const batch = [{ ...edit, coordinate: ChartCoordinate.X, expectedValue: 30, value: 31 }, { ...edit, expectedValue: 40, value: 42 }];
+    pkg.transaction(() => applySlidesEdits(pkg, batch));
+    const reopened = SlidesPackage.open(pkg.toBytes(), nodeXmlCodec);
+    expect(readSlides(reopened).slides[0].shapes[0].chart![0].points).toMatchObject([{ point: 1, x: 31, value: 42, ...(bubble ? { size: 5 } : {}) }]);
+    const point = slidesContent(readSlides(reopened)).slides[0].shapes[0].chart![0].points[0];
+    expect(point.xReviewKey).toBe('1/10/series/1/point/1/x/31');
+    if (bubble) expect(point.sizeReviewKey).toBe('1/10/series/1/point/1/size/5');
+    const book = SlidesPackage.open(reopened.bytes(embedded)!, nodeXmlCodec);
+    expect(Array.from(book.xml('xl/worksheets/data.xml').getElementsByTagNameNS(NS.s, 'v'), n => n.textContent)).toEqual(['31', '42']);
+    expect(() => pkg.transaction(() => applySlidesEdits(pkg, [{ ...edit, coordinate: ChartCoordinate.Size, value: 9 }]))).toThrow('no referenced numeric point');
+  }
+});
+
+test('a point edit refuses shared source cells and shared workbooks before changing either copy', async () => {
+  const data = `<c:numRef><c:f>'Q1''s sales'!$C$8</c:f><c:numCache><c:pt idx="0"><c:v>30</c:v></c:pt></c:numCache></c:numRef>`;
+  const chart = `<c:chartSpace ${CHART_NS}><c:chart><c:plotArea><c:scatterChart><c:ser><c:xVal>${data}</c:xVal>`
+    + `<c:yVal>${data}</c:yVal></c:ser></c:scatterChart></c:plotArea></c:chart><c:externalData r:id="book"/></c:chartSpace>`;
+  const { pkg } = await openWorkbookChart(chart);
+  const change = () => pkg.transaction(() => applySlidesEdits(pkg, [{ type: SlidesEditType.SetChartValue, slide: 1, series: 1, point: 1, coordinate: ChartCoordinate.X, value: 32 }]));
+  const before = pkg.toBytes();
+  expect(change).toThrow('shares this worksheet cell');
+  expect(pkg.toBytes()).toEqual(before);
+  pkg.put('ppt/charts/chart2.xml', strToU8(chart), 'application/vnd.openxmlformats-officedocument.drawingml.chart+xml');
+  pkg.put('ppt/charts/_rels/chart2.xml.rels', pkg.bytes('ppt/charts/_rels/chart1.xml.rels')!);
+  const shared = pkg.toBytes();
+  expect(change).toThrow('shared by multiple charts');
+  expect(pkg.toBytes()).toEqual(shared);
 });

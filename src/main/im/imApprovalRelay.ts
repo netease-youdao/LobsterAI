@@ -3,6 +3,7 @@
 // Feishu, DingTalk) while keeping desktop modal resolution and timeout
 // fail-closed guarantees in sync.
 
+import { canAllowApprovalForSession, isSandboxApproval } from '../../shared/cowork/approval';
 import {
   DSH_QUESTION_REQUEST_ID_PREFIX,
   DshApprovalPermissionAction,
@@ -81,6 +82,7 @@ const DENY_REPLIES = new Set([
 ]);
 
 export interface ActiveImApprovalRoute {
+  canAccess?: () => boolean;
   sessionId: string;
   queueKey: string;
   platform: string;
@@ -207,6 +209,16 @@ export function formatImApprovalActionSummary(
   return { action, ...(reason ? { reason } : {}) };
 }
 
+function canAllowImApprovalForSession(request: PermissionRequest): boolean {
+  const input = request.toolInput;
+  const sandbox = readNonEmptyString(input?.sandboxPermissions) || readNonEmptyString(input?.sandbox_permissions);
+  return canAllowApprovalForSession(
+    readNonEmptyString(input?.approvalScopeKey),
+    input?.dangerLevel,
+    isSandboxApproval(sandbox, readNonEmptyString(input?.reason)),
+  );
+}
+
 export function formatImApprovalPrompt(
   request: PermissionRequest,
   timeoutMs: number,
@@ -223,7 +235,7 @@ export function formatImApprovalPrompt(
   }
   lines.push(
     '',
-    t('imApprovalReplyHint'),
+    t(canAllowImApprovalForSession(request) ? 'imApprovalReplyHint' : 'imApprovalOnceOnlyHint'),
     '',
     t('imApprovalTimeoutFooter', { seconds }),
   );
@@ -295,6 +307,33 @@ export class ImApprovalRelay {
     return this.pendingByQueue.has(queueKey);
   }
 
+  /**
+   * Cancel any pending approval prompt for `queueKey` (e.g. when the user
+   * triggers `/stop` or `/new`), notifying DSH with a deny result so the
+   * suspended turn unblocks immediately without sending a desktop-resolution
+   * notice back to the chat.
+   */
+  cancelPendingForQueue(queueKey: string, reason: string): boolean {
+    const pending = this.pendingByQueue.get(queueKey);
+    if (!pending) {
+      return false;
+    }
+    this.removePending(pending);
+    this.resolvedInternally.add(pending.requestId);
+    void Promise.resolve(
+      this.deps.runtime.respondToPermission(pending.requestId, {
+        behavior: 'deny',
+        message: reason,
+      }),
+    ).catch((error) => {
+      console.warn(
+        `[ImApprovalRelay] Failed to cancel pending approval request=${pending.requestId}:`,
+        error,
+      );
+    });
+    return true;
+  }
+
   async tryHandleInboundReply(
     queueKey: string,
     event: ImApprovalInboundCandidate,
@@ -303,6 +342,8 @@ export class ImApprovalRelay {
     if (!pending) {
       return { handled: false };
     }
+
+    if (pending.route.canAccess?.() === false) return { handled: true };
 
     // In group chats, only the user who triggered the active turn may approve/deny it.
     if (
@@ -325,11 +366,12 @@ export class ImApprovalRelay {
       event.onReplyContextUpdated?.(event.replyContext);
     }
 
-    const decision = parseImApprovalReply(event.text);
-    if (!decision) {
+    let decision = parseImApprovalReply(event.text);
+    const canAllowSession = canAllowImApprovalForSession(pending.request);
+    if (!decision || (decision === ImApprovalDecision.AllowSession && !canAllowSession)) {
       await this.sendReplySafe(
         pending.route,
-        t('imApprovalInvalidReplyReminder'),
+        t(canAllowSession ? 'imApprovalInvalidReplyReminder' : 'imApprovalOnceOnlyHint'),
       );
       return {
         handled: true,
@@ -349,6 +391,7 @@ export class ImApprovalRelay {
         : t('imApprovalDeniedAck');
     await this.sendReplySafe(pending.route, ackText);
 
+    if (pending.route.canAccess?.() === false) decision = ImApprovalDecision.Deny;
     const permissionResult = this.buildPermissionResult(pending.request, decision);
     try {
       await this.deps.runtime.respondToPermission(pending.requestId, permissionResult);
@@ -396,7 +439,7 @@ export class ImApprovalRelay {
       return;
     }
     const route = this.activeRoutesBySession.get(sessionId);
-    if (!route) {
+    if (!route || route.canAccess?.() === false) {
       return;
     }
 
@@ -480,6 +523,7 @@ export class ImApprovalRelay {
   }
 
   private async sendReplySafe(route: ActiveImApprovalRoute, text: string): Promise<void> {
+    if (route.canAccess?.() === false) return;
     try {
       await this.deps.sendReply({
         platform: route.platform,

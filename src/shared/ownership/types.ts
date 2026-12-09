@@ -1,6 +1,8 @@
 import type { RemoteSyncRecoveryDisplay } from '../remote/recovery';
 import type {
   OwnershipAction,
+  OwnershipBatchBusyReason,
+  OwnershipBatchIneligibleReason,
   OwnershipBatchScope,
   OwnershipBatchStatus,
   OwnershipContentSyncReason,
@@ -64,6 +66,12 @@ export interface LegacyOwnershipSummary {
   unassociatedSessionCount: number;
   recent30DaysSessionCount: number;
   unassociatedAgentCount: number;
+  syncableSessionCount?: number;
+  syncableAgentCount?: number;
+  ineligibleSessionCount?: number;
+  ineligibleAgentCount?: number;
+  localOnlyOwnedSessionCount?: number;
+  localOnlyOwnedAgentCount?: number;
   decision: OwnershipLegacyPromptDecision | null;
   shouldPrompt: boolean;
   syncProgress?: LegacySyncProgress;
@@ -93,6 +101,28 @@ export interface OwnershipBatchPreviewAgentGroup {
   taskCount: number;
   tasks: OwnershipBatchPreviewItem[];
 }
+export interface OwnershipBatchSkippedBusyItem {
+  kind: OwnershipTargetKind;
+  id: string;
+  title: string;
+  agentId: string;
+  agentName: string;
+  reason: OwnershipBatchBusyReason;
+  updatedAt: number;
+  blockingSessionId?: string;
+  blockingSessionTitle?: string;
+  blockingAgentId?: string;
+  blockingAgentName?: string;
+}
+export interface OwnershipBatchSkippedIneligibleItem {
+  kind: OwnershipTargetKind;
+  id: string;
+  title: string;
+  agentId: string;
+  agentName: string;
+  reason: OwnershipBatchIneligibleReason;
+  updatedAt: number;
+}
 export interface OwnershipBatchPreview {
   scope: OwnershipBatchScope;
   planId: string;
@@ -109,6 +139,10 @@ export interface OwnershipBatchPreview {
   deferredAgentCount: number;
   skippedBusyCount: number;
   skippedIneligibleCount: number;
+  skippedIneligibleSessionCount?: number;
+  skippedIneligibleAgentCount?: number;
+  skippedBusyItems?: OwnershipBatchSkippedBusyItem[];
+  skippedIneligibleItems?: OwnershipBatchSkippedIneligibleItem[];
   groups?: OwnershipBatchPreviewAgentGroup[];
 }
 export interface OwnershipBatchCommitRequest {

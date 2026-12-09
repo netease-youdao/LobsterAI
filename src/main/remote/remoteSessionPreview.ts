@@ -1,4 +1,5 @@
 import { isRemoteExpertImageKey, RemoteExpertAvatar } from '../../shared/agent/avatar';
+import { trimTrailingUnsafeReplyText } from './remoteTextRedaction';
 
 const SESSION_SUMMARY_BYTES = 8 * 1024;
 // The server fills in the device ID. Reserving its maximum even after binding keeps a sealed revision stable.
@@ -16,5 +17,5 @@ export function fitExpertSessionPreview<T extends { sessionId?: string; preview:
     // Exclude the two JSON string quotes: only this code point is removed from the preview.
     excess -= Buffer.byteLength(JSON.stringify(points.pop())) - 2;
   }
-  return { ...summary, preview: points.join('') };
+  return { ...summary, preview: trimTrailingUnsafeReplyText(points.join('')) };
 }

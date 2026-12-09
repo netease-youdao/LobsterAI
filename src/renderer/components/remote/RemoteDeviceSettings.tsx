@@ -1,4 +1,5 @@
-import { ComputerDesktopIcon, InformationCircleIcon } from '@heroicons/react/24/outline';
+import { ComputerDesktopIcon, ExclamationTriangleIcon, InformationCircleIcon } from '@heroicons/react/24/outline';
+import type { LegacyOwnershipSummary } from '@shared/ownership/types';
 import { QRCodeSVG } from 'qrcode.react';
 import React, { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useSelector } from 'react-redux';
@@ -8,14 +9,23 @@ import { REMOTE_DEVICE_RETIRED_CODE, type RemoteConfigureRequest, RemoteConnecti
 import { RemoteTelemetryUiAction, RemoteTelemetryUiStage, RemoteTelemetryUiSurface } from '../../../shared/remote/telemetryUi';
 import { getMobileAppEntry, MobileAppEntryKind } from '../../services/endpoints';
 import { i18nService } from '../../services/i18n';
-import { ownershipBatchService } from '../../services/ownershipBatch';
+import { EnableRemoteCloudSyncOutcome, ownershipBatchService } from '../../services/ownershipBatch';
 import { remoteDeviceConnectionsService } from '../../services/remoteDeviceConnections';
 import { remoteSettingsService } from '../../services/remoteSettings';
 import type { RootState } from '../../store';
 import Modal from '../common/Modal';
 import ComposeIcon from '../icons/ComposeIcon';
-import RemoteControlIcon from '../icons/RemoteControlIcon';
-import { isCloudSyncEnabled, isMobileRemoteOnline, isRemoteControlEnabled, needsRemoteSignIn, normalizeRemoteDeviceName, remoteConnectionDescription, remoteConnectionFailure } from '../settings/remoteControlState';
+import { isCloudSyncEnabled, isMobileRemoteOnline, isRemoteControlEnabled, needsRemoteSignIn, normalizeRemoteDeviceName, remoteConnectionDescription, remoteConnectionFailure, remoteSettingsSwitchChecked } from '../settings/remoteControlState';
+import { SETTINGS_ACTION_BUTTON_CLASS, SETTINGS_PRIMARY_BUTTON_CLASS, SettingsItem, SettingsSwitch } from '../settings/SettingsLayout';
+import { SETTINGS_DESCRIPTION_TEXT, SETTINGS_SECTION_TITLE_TEXT } from '../settings/settingsTypography';
+import {
+  RemoteCloudSyncConfirmCard,
+  RemoteConfirmVariant,
+} from './RemoteCloudSyncConfirmCard';
+import {
+  notifyRemoteEnabledWithCloudSync,
+  resolveEnableRemoteErrorKey,
+} from './remoteCloudSyncFlow';
 import { RemoteDeviceConnectionList, RemoteDeviceConnectionSummary } from './RemoteDeviceConnectionList';
 
 interface RemoteDeviceSettingsProps {
@@ -24,9 +34,12 @@ interface RemoteDeviceSettingsProps {
 }
 
 const t = (key: string) => i18nService.t(key);
-const DeviceAction = { Reregister: 'reregister', Rename: 'rename', Retry: 'retry', Enable: 'enable', SaveDisable: 'saveDisable' } as const;
+const DeviceAction = { Reregister: 'reregister', Rename: 'rename', Retry: 'retry', Enable: 'enable', Disable: 'disable', KeepAwake: 'keepAwake', SaveDisable: 'saveDisable' } as const;
 type DeviceAction = typeof DeviceAction[keyof typeof DeviceAction];
-const ACTION_CLASS = 'text-primary hover:underline disabled:cursor-not-allowed disabled:opacity-50';
+/** Inline text actions under the device card; neutral like the rest of Settings instead of the theme accent. */
+const ACTION_CLASS = 'font-medium text-foreground underline-offset-2 hover:underline disabled:cursor-not-allowed disabled:no-underline disabled:opacity-50';
+/** Connecting, reconnecting and first-sync hiccups usually clear on their own; surface them only if they persist (same delay as the popover). */
+const CONNECTION_SETTLE_MS = 15000;
 
 export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSettingsProps): React.ReactElement {
   const { state, busy, error } = useSyncExternalStore(
@@ -47,14 +60,16 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
   const renameButton = useRef<HTMLButtonElement>(null);
   const renameDialog = useRef<HTMLDivElement>(null);
   const nameInput = useRef<HTMLInputElement>(null);
-  const mounted = useRef(false);
+  const unmounted = useRef(false);
   const requestGeneration = useRef(0);
   const previousAccountGeneration = useRef(accountGeneration);
   const [renameOpen, setRenameOpen] = useState(false);
-  const [confirmEnableBoth, setConfirmEnableBoth] = useState(false);
   const [nameDraft, setNameDraft] = useState('');
   const [nameError, setNameError] = useState('');
   const [activeAction, setActiveAction] = useState<DeviceAction | null>(null);
+  const [checkingCloudSync, setCheckingCloudSync] = useState(false);
+  const [inlineConfirm, setInlineConfirm] = useState<{ summary: LegacyOwnershipSummary | null } | null>(null);
+  const [confirmError, setConfirmError] = useState('');
   const [feedback, setFeedback] = useState('');
   const [actionError, setActionError] = useState('');
   const identity = JSON.stringify([accountGeneration, state?.accountEpoch, state?.owner?.userId, state?.owner?.scopeKey]);
@@ -63,48 +78,75 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
   const online = isMobileRemoteOnline(state);
   const signInRequired = needsRemoteSignIn(state);
   const initializationFailed = Boolean(state?.initializationFailure);
+  const retired = !initializationFailed && state?.errorCode === REMOTE_DEVICE_RETIRED_CODE;
   const admissionDeferred = Boolean(!initializationFailed && state?.owner && state.enabled && !signInRequired && state.syncHealth?.admissionDeferred);
   const connectionFailure = remoteConnectionFailure(state);
   const displayName = state?.owner ? state.name || state.hostName : state?.hostName;
-  const connections = !initializationFailed && state?.accountEpoch === management.accountEpoch ? management.data : null;
-  const showConnections = Boolean(!initializationFailed && state?.owner && !signInRequired && (state.deviceConnectionManagementSupported || connections?.supported) && management.accountEpoch === state.accountEpoch);
+  const connections = !initializationFailed && !retired && state?.accountEpoch === management.accountEpoch ? management.data : null;
+  const showConnections = Boolean(!initializationFailed && !retired && state?.owner && !signInRequired && (state.deviceConnectionManagementSupported || connections?.supported) && management.accountEpoch === state.accountEpoch);
   const currentConnection = connections?.currentDevice;
   const observedSlots = connections?.presenceAvailable && !management.error ? connections.quota.onlineSlotsUsed : null;
   const slotAvailable = observedSlots !== null && observedSlots !== undefined && observedSlots < (connections?.quota.maxOnlineDesktops ?? 0);
-  const retired = !initializationFailed && state?.errorCode === REMOTE_DEVICE_RETIRED_CODE;
   const removed = Boolean(!initializationFailed && !retired && state?.owner && state.enabled && (state.connectionReason === RemoteConnectionReason.Removed
     || state.errorCode === 47121 || currentConnection?.connectionState === RemoteDeviceConnectionState.Removed));
   const quotaBlocked = Boolean(!initializationFailed && !retired && !online && !removed && state?.owner && state.enabled && (state.errorCode === 47022
     || state.connectionReason === RemoteConnectionReason.QuotaBlocked || currentConnection?.admissionState === RemoteDeviceAdmissionState.QuotaBlocked));
+  const connectionIssue = Boolean(!initializationFailed && state?.owner && remoteControlOn && !signInRequired && !removed && !quotaBlocked && !retired
+    && (!online || connectionFailure || admissionDeferred));
+  // An issue already present when the page opens is shown right away; one that starts while the page is open
+  // (e.g. right after turning phone access on) waits until it has persisted for CONNECTION_SETTLE_MS.
+  const [issueVisible, setIssueVisible] = useState(connectionIssue);
+  const settling = connectionIssue && !issueVisible;
   const statusKey = state?.owner && signInRequired ? 'remoteLoginExpired' : removed ? 'remoteConnectionRemoved'
     : quotaBlocked ? 'remoteWaitingForConnection'
-      : !initializationFailed && !retired && cloudSyncOn && !remoteControlOn ? 'remoteCloudSyncOnlyHint'
-        : online ? 'remoteOnline' : remoteConnectionDescription(state);
+      : !initializationFailed && !retired && state?.owner && !remoteControlOn ? 'remoteDisabled'
+        : online ? 'remoteOnline' : settling ? 'remoteConnecting' : remoteConnectionDescription(state);
+  const connectionChecked = remoteSettingsSwitchChecked(state, 'remoteControlEnabled');
+  const keepAwakeChecked = remoteSettingsSwitchChecked(state, 'keepAwakeEnabled');
+  const showSwitches = Boolean(state?.owner && !initializationFailed && !retired);
+  const switchesDisabled = busy || checkingCloudSync || !state?.accountEpoch || signInRequired;
   const [retryCooldown, setRetryCooldown] = useState(false);
   const retryTimer = useRef<ReturnType<typeof setTimeout>>();
-  const namePending = !initializationFailed && (state?.nameSyncStatus === RemoteSyncStatus.Pending || state?.nameSyncStatus === RemoteSyncStatus.Error);
-  const settingsPending = (state?.settingsSyncStatus === RemoteSyncStatus.Pending || state?.settingsSyncStatus === RemoteSyncStatus.Error);
+  // Queued name/settings uploads resolve on their own once connected; only a local disable that has not reached
+  // the cloud yet is worth surfacing, because phones may still see this computer until it syncs.
+  const disablePending = Boolean(state && !state.enabled && !state.localDisableUnsaved
+    && (state.settingsSyncStatus === RemoteSyncStatus.Pending || state.settingsSyncStatus === RemoteSyncStatus.Error));
   const displayedError = error || actionError;
-  const canRename = Boolean(!initializationFailed && state?.owner && state.accountEpoch && !busy && !signInRequired && !displayedError);
+  const canRename = Boolean(!initializationFailed && !retired && state?.owner && state.accountEpoch && !busy && !signInRequired && !displayedError);
 
   useLayoutEffect(() => {
     requestGeneration.current++;
-    setRenameOpen(false); setConfirmEnableBoth(false); setNameDraft(''); setNameError('');
+    setRenameOpen(false); setNameDraft(''); setNameError('');
     setFeedback(''); setActionError(''); setActiveAction(null);
+    setCheckingCloudSync(false); setInlineConfirm(null); setConfirmError('');
     clearTimeout(retryTimer.current); setRetryCooldown(false);
   }, [identity]);
 
   useEffect(() => {
-    mounted.current = true;
+    unmounted.current = false;
     requestGeneration.current++;
-    return () => { mounted.current = false; clearTimeout(retryTimer.current); };
+    return () => { unmounted.current = true; clearTimeout(retryTimer.current); };
   }, []);
+
+  useEffect(() => {
+    if (!cloudSyncOn && !signInRequired) return;
+    setCheckingCloudSync(false);
+    setInlineConfirm(null);
+    setConfirmError('');
+  }, [cloudSyncOn, signInRequired]);
 
   useEffect(() => {
     if (previousAccountGeneration.current === accountGeneration) return;
     previousAccountGeneration.current = accountGeneration;
     void remoteSettingsService.refresh();
   }, [accountGeneration]);
+
+  useEffect(() => {
+    if (!connectionIssue) { setIssueVisible(false); return; }
+    if (issueVisible) return;
+    const timer = window.setTimeout(() => setIssueVisible(true), CONNECTION_SETTLE_MS);
+    return () => window.clearTimeout(timer);
+  }, [connectionIssue, issueVisible]);
 
   useEffect(() => {
     if (!feedback) return;
@@ -147,7 +189,7 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
     try {
       const saved = await remoteSettingsService.submit(changes);
       const current = remoteSettingsService.getSnapshot().state;
-      if (!mounted.current || generation !== requestGeneration.current || epoch !== current?.accountEpoch) return false;
+      if (unmounted.current || generation !== requestGeneration.current || epoch !== current?.accountEpoch) return false;
       if (saved && action === DeviceAction.Rename) {
         const pending = current?.nameSyncStatus === RemoteSyncStatus.Pending || current?.nameSyncStatus === RemoteSyncStatus.Error;
         setFeedback(pending ? 'remoteNamePending' : 'remoteNameSaved');
@@ -155,10 +197,10 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
       if (saved && action === DeviceAction.Reregister) setFeedback('remoteReregisterRequested');
       return saved;
     } catch {
-      if (mounted.current && generation === requestGeneration.current) setActionError('remoteSaveFailed');
+      if (!unmounted.current && generation === requestGeneration.current) setActionError('remoteSaveFailed');
       return false;
     } finally {
-      if (mounted.current && generation === requestGeneration.current) setActiveAction(null);
+      if (!unmounted.current && generation === requestGeneration.current) setActiveAction(null);
     }
   };
 
@@ -173,22 +215,105 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
     if (!currentConnection || !state?.accountEpoch || state.accountEpoch !== remoteSettingsService.getSnapshot().state?.accountEpoch) return;
     const epoch = state.accountEpoch;
     const saved = await remoteDeviceConnectionsService.resume(currentConnection, epoch);
-    if (mounted.current && epoch === remoteSettingsService.getSnapshot().state?.accountEpoch && saved) setFeedback('remoteResumeRequested');
+    if (!unmounted.current && epoch === remoteSettingsService.getSnapshot().state?.accountEpoch && saved) setFeedback('remoteResumeRequested');
+  };
+
+  const startEnableWithCloudSync = async (): Promise<void> => {
+    const snapshot = remoteSettingsService.getSnapshot();
+    if (busy || snapshot.busy || checkingCloudSync || !state?.accountEpoch || state.accountEpoch !== snapshot.state?.accountEpoch) return;
+    const generation = requestGeneration.current;
+    const epoch = state.accountEpoch;
+    const isStillValid = () => (
+      !unmounted.current
+      && generation === requestGeneration.current
+      && epoch === remoteSettingsService.getSnapshot().state?.accountEpoch
+    );
+    setCheckingCloudSync(true);
+    setActiveAction(DeviceAction.Enable);
+    setActionError('');
+    setConfirmError('');
+    try {
+      const prep = await ownershipBatchService.prepareEnableRemoteWithCloudSync({ isStillValid });
+      if (!isStillValid()) return;
+      if (prep.outcome === EnableRemoteCloudSyncOutcome.NeedsInlineConfirm) {
+        setInlineConfirm({ summary: prep.summary });
+      }
+    } catch {
+      if (isStillValid()) setActionError('remoteSaveFailed');
+    } finally {
+      if (!unmounted.current && generation === requestGeneration.current) {
+        setCheckingCloudSync(false);
+        setActiveAction(null);
+      }
+    }
+  };
+
+  const confirmInlineEnable = async (): Promise<void> => {
+    const snapshot = remoteSettingsService.getSnapshot();
+    if (busy || snapshot.busy || !state?.owner || !state.accountEpoch || state.accountEpoch !== snapshot.state?.accountEpoch) return;
+    const generation = requestGeneration.current;
+    const epoch = state.accountEpoch;
+    setActiveAction(DeviceAction.Enable);
+    setConfirmError('');
+    try {
+      const saved = await remoteSettingsService.submit({
+        cloudSyncEnabled: true,
+        remoteControlEnabled: true,
+      });
+      if (unmounted.current || generation !== requestGeneration.current || epoch !== remoteSettingsService.getSnapshot().state?.accountEpoch) {
+        return;
+      }
+      if (!saved) {
+        setConfirmError(resolveEnableRemoteErrorKey());
+        return;
+      }
+      setInlineConfirm(null);
+      setConfirmError('');
+      void ownershipBatchService.refreshSummary();
+      notifyRemoteEnabledWithCloudSync();
+    } catch {
+      if (!unmounted.current && generation === requestGeneration.current) {
+        setConfirmError('remoteSaveFailed');
+      }
+    } finally {
+      if (!unmounted.current && generation === requestGeneration.current) {
+        setActiveAction(null);
+      }
+    }
+  };
+
+  const toggleConnection = () => {
+    if (connectionChecked) { void submit({ remoteControlEnabled: false }, DeviceAction.Disable); return; }
+    if (cloudSyncOn) { void submit({ remoteControlEnabled: true }, DeviceAction.Enable); return; }
+    if (inlineConfirm) {
+      if (!busy && !checkingCloudSync) {
+        setInlineConfirm(null);
+        setConfirmError('');
+      }
+      return;
+    }
+    void startEnableWithCloudSync();
   };
 
   return <div className="space-y-6">
-    <div className="flex min-h-[116px] items-center gap-4 rounded-xl border border-border bg-surface px-4 py-[7px]">
-      <div className="shrink-0 text-center">
-        <div className="overflow-hidden rounded-lg border border-border bg-white"><QRCodeSVG value={entry.url} size={78} marginSize={2} bgColor="#FFFFFF" fgColor="#000000" title={`${t(isDownload ? 'remoteQrAppDownload' : 'remoteQrOfficialSite')}: ${entry.url}`} /></div>
-        <p className="mt-[3px] max-w-20 text-[11px] leading-4 text-secondary">{t(isDownload ? 'remoteQrAppDownload' : 'remoteQrOfficialSiteCompact')}</p>
+    <div className="remote-devices-banner flex items-center justify-between gap-5 rounded-xl border border-border px-5 py-4">
+      <div className="min-w-0 max-w-[440px] flex-1">
+        <p className={`${SETTINGS_SECTION_TITLE_TEXT} font-semibold tracking-[-0.01em] text-foreground`}>
+          {t('remoteDevicesBannerTitle')}
+        </p>
+        <p className={`mt-1.5 ${SETTINGS_DESCRIPTION_TEXT} text-secondary`}>
+          {t(isDownload ? 'remoteDevicesBannerDownloadDescription' : 'remoteDevicesBannerWebsiteDescription')}
+        </p>
       </div>
-      <div className="min-w-0 flex-1">
-        <p className="mb-2 text-sm font-semibold">{t('remoteDevicesBannerTitle')}</p>
-        <p className="text-xs leading-5 text-secondary">{t('remoteDevicesBannerBenefits')}</p>
-        {isDownload && <p className="mt-1 text-[11px] leading-4 text-secondary">{t('remoteQrAppDownloadHint')}</p>}
-      </div>
-      <div aria-hidden="true" className="hidden h-20 w-20 shrink-0 items-center justify-center rounded-full bg-primary/5 text-primary/25 lg:flex">
-        <RemoteControlIcon className="h-12 w-12" />
+      <div className="shrink-0 rounded-xl bg-white p-1.5 shadow-[0_2px_10px_-2px_rgba(15,23,42,0.09),0_1px_2px_rgba(15,23,42,0.05)] ring-1 ring-black/[0.06] dark:shadow-[0_4px_16px_-4px_rgba(0,0,0,0.55),0_1px_2px_rgba(0,0,0,0.35)] dark:ring-white/10 motion-safe:transition-transform motion-safe:duration-150 motion-safe:hover:scale-[1.03]">
+        <QRCodeSVG
+          value={entry.url}
+          size={72}
+          marginSize={1}
+          bgColor="#FFFFFF"
+          fgColor="#000000"
+          title={`${t(isDownload ? 'remoteQrAppDownload' : 'remoteQrOfficialSite')}: ${entry.url}`}
+        />
       </div>
     </div>
     <section aria-labelledby={`${id}-computer`}>
@@ -196,61 +321,117 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
         <h3 id={`${id}-computer`} className="text-xs font-medium">{t('remoteThisComputer')}</h3>
         {showConnections && <RemoteDeviceConnectionSummary snapshot={management} />}
       </div>
-      <div className="flex min-h-16 items-center gap-3 rounded-xl border border-border bg-surface px-3.5 py-2.5">
-        <span className="relative flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full border border-border">
-          <ComputerDesktopIcon className="h-4 w-4 text-secondary" aria-hidden="true" />
-          <span aria-hidden="true" className={`absolute -right-px -top-px h-1.5 w-1.5 rounded-full ring-2 ring-surface ${quotaBlocked ? 'bg-amber-500' : online && !signInRequired && !removed ? 'bg-emerald-500' : 'bg-gray-400'}`} />
-        </span>
-        <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-medium leading-5" title={displayName} data-remote-device-name="true">{displayName || t('remoteThisComputer')}</p>
-          <p className="mt-0.5 text-xs leading-4 text-secondary" role="status">
-            <span className={quotaBlocked ? 'text-amber-700 dark:text-amber-400' : connectionFailure === statusKey ? 'text-destructive' : undefined}>{t(statusKey)}</span>
-            {` · ${t('remoteCurrentDevice')}`}
-          </p>
+      <div className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-surface">
+        <div className="flex min-h-16 items-center gap-3 px-4 py-3">
+          <span className="relative flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full border border-border">
+            <ComputerDesktopIcon className="h-4 w-4 text-secondary" aria-hidden="true" />
+            <span aria-hidden="true" className={`absolute -right-px -top-px h-1.5 w-1.5 rounded-full ring-2 ring-surface ${quotaBlocked ? 'bg-amber-500' : retired ? 'bg-red-500' : online && !signInRequired && !removed ? 'bg-emerald-500' : settling ? 'animate-pulse bg-amber-400' : 'bg-gray-400'}`} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-sm font-medium leading-5" title={displayName} data-remote-device-name="true">{displayName || t('remoteThisComputer')}</p>
+            <p className="mt-0.5 text-xs leading-4 text-secondary" role="status">
+              <span className={quotaBlocked ? 'text-amber-700 dark:text-amber-400' : retired || connectionFailure === statusKey ? 'text-destructive' : undefined}>{t(statusKey)}</span>
+              {` · ${t('remoteCurrentDevice')}`}
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-2 text-xs">
+            {quotaBlocked && showConnections && <button type="button" className={SETTINGS_ACTION_BUTTON_CLASS} onClick={() => { connectionsSection.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); connectionsSection.current?.focus(); }}>{t('remoteManageConnections')}</button>}
+            {state && signInRequired && loginAllowed && <button type="button" disabled={busy} className={SETTINGS_ACTION_BUTTON_CLASS} onClick={() => { if (!busy) onLogin(); }}>{t('login')}</button>}
+            {removed && !signInRequired && currentConnection && <button type="button" disabled={state?.deviceConnectionManagementClusterReady === false || currentConnection.canResume === false || Boolean(management.operations[currentConnection.deviceId]?.busy)} className={SETTINGS_ACTION_BUTTON_CLASS} onClick={() => { void resume(); }}>{t('remoteReconnect')}</button>}
+            <button ref={renameButton} type="button" title={t('remoteRenameDevice')} aria-label={t('remoteRenameDevice')} disabled={!canRename}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-secondary hover:bg-surface-raised disabled:opacity-40"
+              onClick={() => { if (!canRename) return; setNameDraft(displayName || ''); setNameError(''); setRenameOpen(true); }}>
+              <ComposeIcon className="h-4 w-4" />
+            </button>
+          </div>
         </div>
-        <div className="flex shrink-0 items-center gap-2 text-xs">
-          {quotaBlocked && showConnections && <button type="button" className={`${ACTION_CLASS} min-h-7`} onClick={() => { connectionsSection.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); connectionsSection.current?.focus(); }}>{t('remoteManageConnections')}</button>}
-          {state && signInRequired && loginAllowed && <button type="button" disabled={busy} className={`${ACTION_CLASS} min-h-7`} onClick={() => { if (!busy) onLogin(); }}>{t('login')}</button>}
-          {!initializationFailed && state?.owner && !retired && !remoteControlOn && !signInRequired && <button type="button" disabled={busy} className={`${ACTION_CLASS} min-h-7`} onClick={() => {
-            if (cloudSyncOn) {
-              void submit({ remoteControlEnabled: true }, DeviceAction.Enable);
-            } else {
-              setConfirmEnableBoth(true);
-            }
-          }}>{t('remoteEnableConnection')}</button>}
-          {removed && !signInRequired && currentConnection && <button type="button" disabled={state?.deviceConnectionManagementClusterReady === false || currentConnection.canResume === false || Boolean(management.operations[currentConnection.deviceId]?.busy)} className={`${ACTION_CLASS} min-h-7`} onClick={() => { void resume(); }}>{t('remoteReconnect')}</button>}
-          <button ref={renameButton} type="button" title={t('remoteRenameDevice')} aria-label={t('remoteRenameDevice')} disabled={!canRename}
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-secondary hover:bg-surface-raised disabled:opacity-40"
-            onClick={() => { if (!canRename) return; setNameDraft(displayName || ''); setNameError(''); setRenameOpen(true); }}>
-            <ComposeIcon className="h-4 w-4" />
-          </button>
-        </div>
+        {retired && state?.owner && !signInRequired && (
+          <div
+            role="alert"
+            className="flex flex-col gap-3 bg-amber-500/[0.06] px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div className="flex min-w-0 items-start gap-2.5">
+              <ExclamationTriangleIcon
+                className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400"
+                aria-hidden="true"
+              />
+              <div className="min-w-0 space-y-1">
+                <p className="text-xs font-medium leading-5 text-foreground">
+                  {t('remoteReregisterTitle')}
+                </p>
+                <p className="text-xs leading-5 text-secondary">
+                  {t('remoteReregisterHelp')}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={busy}
+              className={`${SETTINGS_PRIMARY_BUTTON_CLASS} self-start sm:self-center`}
+              onClick={() => { void submit({ reregister: true }, DeviceAction.Reregister); }}
+            >
+              {t(busy && activeAction === DeviceAction.Reregister ? 'remoteReregistering' : 'remoteReregister')}
+            </button>
+          </div>
+        )}
+        {showSwitches && (
+          <div>
+            <SettingsItem
+              title={t('remoteAllowConnection')}
+              description={t(cloudSyncOn ? 'remoteAllowDescription' : 'remoteAllowCloudSyncHint')}
+              control={(
+                <SettingsSwitch
+                  label={t('remoteAllowConnection')}
+                  checked={connectionChecked}
+                  disabled={switchesDisabled}
+                  onClick={toggleConnection}
+                />
+              )}
+            />
+            {inlineConfirm && (
+              <div className="px-4 pb-3.5">
+                <RemoteCloudSyncConfirmCard
+                  variant={RemoteConfirmVariant.Settings}
+                  summary={inlineConfirm.summary}
+                  submitting={busy && activeAction === DeviceAction.Enable}
+                  error={confirmError || undefined}
+                  onConfirm={() => { void confirmInlineEnable(); }}
+                  onCancel={() => {
+                    if (busy) return;
+                    setInlineConfirm(null);
+                    setConfirmError('');
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        )}
+        {showSwitches && <SettingsItem title={t('remoteKeepAwake')} description={t('remoteKeepAwakeDescription')}
+          control={<SettingsSwitch label={t('remoteKeepAwake')} checked={keepAwakeChecked} disabled={switchesDisabled}
+            onClick={() => { void submit({ keepAwakeEnabled: !keepAwakeChecked }, DeviceAction.KeepAwake); }} />} />}
       </div>
       <div className="mt-2 space-y-1.5 text-xs leading-5 empty:hidden">
         {quotaBlocked && <p className="flex items-start gap-1.5 text-amber-700 dark:text-amber-400">
           <InformationCircleIcon className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>{t(slotAvailable ? 'remoteQuotaSlotAvailable' : 'remoteQuotaPausedWithoutCount')} {t('remoteLocalTasksUnaffected')}</span>
         </p>}
-        {retired && state?.owner && !signInRequired && <div role="alert" className="space-y-1.5">
-          <p className="text-secondary">{t('remoteReregisterHelp')}</p>
-          <button type="button" disabled={busy} className={`${ACTION_CLASS} min-h-11`} onClick={() => { void submit({ reregister: true }, DeviceAction.Reregister); }}>
-            {t(busy && activeAction === DeviceAction.Reregister ? 'remoteReregistering' : 'remoteReregister')}
-          </button>
-        </div>}
         {removed && <p className="text-secondary">{t('remoteRemovedCompactHelp')}</p>}
-        {admissionDeferred && <p role="status" className="text-amber-700 dark:text-amber-400">{t('remoteHistoryAdmissionDeferred')}</p>}
-        {!removed && !quotaBlocked && currentConnection?.slotOccupied && currentConnection.admissionState === RemoteDeviceAdmissionState.Reconnecting && <p className="text-secondary">{t('remoteReconnectSlotRetained')}</p>}
-        {!removed && !quotaBlocked && connectionFailure && connectionFailure !== statusKey && <p role="alert" className="text-red-600 dark:text-red-400">{t(connectionFailure)}</p>}
+        {admissionDeferred && !settling && <p role="status" className="text-amber-700 dark:text-amber-400">{t('remoteHistoryAdmissionDeferred')}</p>}
+        {!online && !settling && !removed && !quotaBlocked && currentConnection?.slotOccupied && currentConnection.admissionState === RemoteDeviceAdmissionState.Reconnecting && <p className="text-secondary">{t('remoteReconnectSlotRetained')}</p>}
+        {!settling && !removed && !quotaBlocked && connectionFailure && connectionFailure !== statusKey && <p role="alert" className="text-red-600 dark:text-red-400">{t(connectionFailure)}</p>}
         {online && state?.connectionReason === RemoteConnectionReason.WorkspaceUnavailable && <p className="text-secondary">{t('remoteWorkspaceUnavailable')}</p>}
         {online && state?.screenLocked && <p className="text-secondary">{t('remoteScreenLocked')}</p>}
-        {namePending && <p className="text-secondary">{t('remoteNamePending')}</p>}
+        {state?.owner && state.keepAwakeError && <p role="alert" className="text-amber-700 dark:text-amber-400">
+          {t(state.keepAwakeEnabled ? 'remoteKeepAwakeFailed' : 'remoteKeepAwakeDisableFailed')}
+          {!signInRequired && <>{' '}<button type="button" disabled={busy} className={ACTION_CLASS} onClick={() => { void submit({ keepAwakeEnabled: state.keepAwakeEnabled ?? true }, DeviceAction.KeepAwake); }}>{t('retry')}</button></>}
+        </p>}
         {state?.owner && state.localDisableUnsaved && <div className="space-y-1">
           <p role="alert" className="text-destructive">{t('remoteLocalDisableUnsaved')}</p>
           <button type="button" disabled={busy} className={ACTION_CLASS} onClick={() => { void submit({ enabled: false }, DeviceAction.SaveDisable); }}>
             {t('remoteRetrySaveDisable')}
           </button>
         </div>}
-        {settingsPending && !state?.localDisableUnsaved && <p className="text-secondary">{t(state?.enabled ? 'remoteSavedPending' : 'remoteDisabledPending')}</p>}
+        {disablePending && <p className="text-secondary">{t('remoteDisabledPending')}</p>}
         {feedback && <p role="status" className="text-secondary">{t(feedback)}</p>}
         {state && signInRequired && !loginAllowed && <p className="text-secondary">{t('remoteLoginUnavailable')}</p>}
         {removed && management.error && !showConnections && <p role="alert" className="text-amber-700 dark:text-amber-400">{t(management.error)}</p>}
@@ -261,7 +442,7 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
           && <button type="button" disabled={busy} className={ACTION_CLASS} onClick={() => { void submit({ retry: true }, DeviceAction.Retry); }}>
             {t(busy && activeAction === DeviceAction.Retry ? 'remoteLocalRechecking' : 'remoteLocalRecheck')}
           </button>}
-        {!initializationFailed && state?.owner && remoteControlOn && !signInRequired && !removed && !retired
+        {!initializationFailed && state?.owner && remoteControlOn && !signInRequired && !removed && !retired && !settling
           && (online ? Boolean(connectionFailure) || admissionDeferred : state.connectionReason !== RemoteConnectionReason.Connecting)
           && <button type="button" disabled={busy || retryCooldown} className={ACTION_CLASS} onClick={() => { void submit({ retry: true }, DeviceAction.Retry); }}>
             {t(busy && activeAction === DeviceAction.Retry ? 'remoteReconnecting' : online && !admissionDeferred ? 'retry' : 'remoteReconnect')}
@@ -300,34 +481,8 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
           <p>{t(displayedError)}</p><button type="button" disabled={busy} onClick={refresh} className={ACTION_CLASS}>{t('retry')}</button>
         </div>}
         <div className="mt-5 flex justify-end gap-2">
-          <button type="button" onClick={closeRename} className="rounded-lg border border-border px-3 py-1.5 text-xs hover:bg-surface-raised">{t('cancel')}</button>
-          <button type="button" disabled={!canRename} onClick={() => { void saveName(); }} className="rounded-lg bg-primary px-3 py-1.5 text-xs text-white hover:bg-primary-hover disabled:opacity-50">{t(busy ? 'saving' : 'save')}</button>
-        </div>
-      </div>
-    </Modal>
-    <Modal
-      isOpen={confirmEnableBoth}
-      onClose={() => setConfirmEnableBoth(false)}
-      onEscape={() => setConfirmEnableBoth(false)}
-      overlayClassName="fixed inset-0 z-[60] modal-backdrop flex items-center justify-center p-4"
-      className="w-full max-w-md rounded-xl border border-border bg-background p-5 shadow-modal"
-    >
-      <div role="dialog" aria-modal="true" aria-labelledby={`${id}-enable-both-title`}>
-        <h3 id={`${id}-enable-both-title`} className="text-base font-semibold">{t('remoteRequiresCloudSyncTitle')}</h3>
-        <p className="mt-2 text-xs leading-5 text-secondary">{t('remoteRequiresCloudSyncDesc')}</p>
-        <div className="mt-5 flex justify-end gap-2">
-          <button type="button" onClick={() => setConfirmEnableBoth(false)} className="rounded-lg border border-border px-3 py-1.5 text-xs hover:bg-surface-raised">{t('cancel')}</button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => {
-              setConfirmEnableBoth(false);
-              void ownershipBatchService.requestEnableCloudSync({ alsoEnableRemoteControl: true });
-            }}
-            className="rounded-lg bg-primary px-3 py-1.5 text-xs text-white hover:bg-primary-hover disabled:opacity-50"
-          >
-            {t('remoteEnableBoth')}
-          </button>
+          <button type="button" onClick={closeRename} className={SETTINGS_ACTION_BUTTON_CLASS}>{t('cancel')}</button>
+          <button type="button" disabled={!canRename} onClick={() => { void saveName(); }} className={SETTINGS_PRIMARY_BUTTON_CLASS}>{t(busy ? 'saving' : 'save')}</button>
         </div>
       </div>
     </Modal>

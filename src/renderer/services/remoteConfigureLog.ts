@@ -2,16 +2,16 @@ import type { RemoteConfigureRequest, RemoteSettingsApi, RemoteSettingsState } f
 
 const Stage = { Requested: 'requested', Response: 'response', Failed: 'failed' } as const;
 type Stage = typeof Stage[keyof typeof Stage];
-const Scope = { Task: 'task', Connection: 'connection' } as const;
+const Scope = { Task: 'task', Files: 'files', Connection: 'connection' } as const;
 let sequence = 0;
 let windowStarted = 0;
 let attempts = 0;
 
 /** User-initiated retries only. No polling logs, account data, paths, or raw errors. */
 export async function configureRemoteWithRetryLog(api: Pick<RemoteSettingsApi, 'configure'>, changes: RemoteConfigureRequest): Promise<RemoteSettingsState> {
-  if (!changes.retrySessionId && !changes.retry) return api.configure(changes);
+  if (!changes.retrySessionId && !changes.retry && !changes.retryFiles) return api.configure(changes);
   const request = sequence = sequence % 1_000_000_000 + 1;
-  const scope = changes.retrySessionId ? Scope.Task : Scope.Connection;
+  const scope = changes.retrySessionId ? Scope.Task : changes.retryFiles ? Scope.Files : Scope.Connection;
   const sessionId = typeof changes.retrySessionId === 'string' && /^[A-Za-z0-9_-]{1,64}$/u.test(changes.retrySessionId) ? changes.retrySessionId : null;
   const write = (stage: Stage, result?: RemoteSettingsState): void => {
     try {

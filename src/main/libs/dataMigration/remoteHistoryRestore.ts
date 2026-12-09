@@ -42,7 +42,10 @@ export function prepareRestoredRemoteHistory(db: Database.Database, targetDbPath
     } catch { targetHasRemote = true; } finally { target?.close(); }
   }
   if (!sourceHasRemote && !targetHasRemote && !crossMachine) return;
-  const namespace = randomUUID();
+  return detachRemoteHistory(db, randomUUID(), true);
+}
+
+export function detachRemoteHistory(db: Database.Database, namespace: string, detachNativeSessions: boolean): string {
   db.transaction(() => {
     db.pragma('defer_foreign_keys = ON');
     db.exec('CREATE TABLE IF NOT EXISTS remote_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
@@ -50,7 +53,7 @@ export function prepareRestoredRemoteHistory(db: Database.Database, targetDbPath
       db.prepare("UPDATE cowork_session_ownership SET ownership_status=? WHERE ownership_status='confirmed'")
         .run(RemoteHistoryRestore.ReadOnly);
       const columns = db.pragma('table_info(cowork_sessions)') as { name: string }[];
-      if (columns.some(row => row.name === 'claude_session_id')) withTrustedMigrationWrite(db, TrustedWriteContext.Session, () => {
+      if (detachNativeSessions && columns.some(row => row.name === 'claude_session_id')) withTrustedMigrationWrite(db, TrustedWriteContext.Session, () => {
         const restored = 'id IN (SELECT session_id FROM cowork_session_ownership)';
         db.prepare(`UPDATE cowork_sessions SET claude_session_id=NULL WHERE claude_session_id IS NOT NULL AND ${restored}`).run();
         if (columns.some(row => row.name === 'status')) {

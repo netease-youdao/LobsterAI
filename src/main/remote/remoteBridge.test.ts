@@ -2,18 +2,30 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { OwnershipSyncState, OwnershipTargetKind } from '../../shared/ownership/constants';
-import { RemoteAgentIcon, RemoteCapability, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus } from '../../shared/remote/constants';
+import {
+  RemoteAgentIcon,
+  RemoteCapability,
+  RemoteSyncFileIssueKind,
+  RemoteSyncFileIssueReason,
+  RemoteSyncFileIssueStatus,
+  RemoteSyncHealthReason,
+  RemoteSyncHealthStatus,
+  RemoteSyncLaneStatus,
+  RemoteSyncStatus,
+} from '../../shared/remote/constants';
 import { RemoteDeletion } from '../../shared/remote/deletions';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteInputCapability } from '../../shared/remote/input';
 import { RemoteQuestion } from '../../shared/remote/questions';
 import { RemoteReply } from '../../shared/remote/reply';
+import { RemoteTaskCredits } from '../../shared/remote/taskCredits';
 import { OwnershipAssociationStore } from '../ownershipAssociationStore';
 import { payloadHash, stableJson } from './canonical';
 import { RemoteAgentError } from './remoteAgentCatalog';
 import { RemoteApprovalError } from './remoteApproval';
 import { type InboxEntry, RemoteApiError,RemoteBridge } from './remoteBridge';
 import { RemoteDisplayHealthFailure, type RemoteDisplayHealthResult, RemoteDisplayHealthStatus } from './remoteDisplayHealth';
+import { OwnershipClaimCapabilityState } from './remoteOwnershipClaimProbe';
 import { RemoteQuestionError } from './remoteQuestionService';
 import { RemoteStore } from './remoteStore';
 
@@ -495,8 +507,32 @@ describe('device synchronization health', () => {
     try {
       bridge.files = { health: () => ({ pending: 1, degraded: false }), pause: (): void => undefined };
       expect(bridge.state().syncHealth.status).toBe(RemoteSyncHealthStatus.Syncing);
-      bridge.files = { health: () => ({ pending: 1, degraded: true }), pause: (): void => undefined };
-      expect(bridge.state().syncHealth).toMatchObject({ status: RemoteSyncHealthStatus.Degraded, reason: RemoteSyncHealthReason.Files });
+      bridge.files = {
+        health: () => ({ pending: 1, degraded: true }),
+        issueSummary: () => ({
+          total: 21,
+          truncated: true,
+          issues: [{
+            id: 'artifact:s:a',
+            kind: RemoteSyncFileIssueKind.Artifact,
+            localSessionId: 's',
+            sessionTitle: 'Report Task',
+            fileName: 'report.pdf',
+            status: RemoteSyncFileIssueStatus.Retrying,
+            reason: RemoteSyncFileIssueReason.TransferBusy,
+            nextRetryAt: Date.now() + 30_000,
+            retryable: true,
+          }],
+        }),
+        pause: (): void => undefined,
+      };
+      expect(bridge.state().syncHealth).toMatchObject({
+        status: RemoteSyncHealthStatus.Degraded,
+        reason: RemoteSyncHealthReason.Files,
+        failedFiles: 21,
+        fileIssuesTruncated: true,
+        fileIssues: [expect.objectContaining({ id: 'artifact:s:a', fileName: 'report.pdf', retryable: true })],
+      });
       bridge.sessionSyncFailed = true;
       expect(bridge.state().syncHealth).toMatchObject({ status: RemoteSyncHealthStatus.Degraded, reason: RemoteSyncHealthReason.Projection });
     } finally { bridge.stop(); }
@@ -553,6 +589,41 @@ describe('ownership association synchronization', () => {
     const { bridge } = claimed();
     bridge.owner = null;
     expect(bridge.associationSyncState({ kind: OwnershipTargetKind.Task, id: 'claimed-task' })).toBe(OwnershipSyncState.Pending);
+    bridge.stop();
+  });
+  it('decouples ownership claim capability snapshot from local cloudSync enabled flag while keeping remote admission gated', () => {
+    const { bridge, store } = claimed();
+    bridge.agentCatalog = {};
+    bridge.accountRoute = 'https://example.com';
+    bridge.accountRouteEpoch = 0;
+
+    // Before capabilities are fetched, snapshot is Unknown (do not misreport as server unsupported).
+    expect(bridge.getOwnershipClaimCapabilitySnapshot()).toEqual({
+      state: OwnershipClaimCapabilityState.Unknown,
+      fresh: false,
+    });
+    expect(bridge.isOwnershipClaimSupported()).toBe(true);
+    expect(bridge.ownershipSyncBlocked('claimed-task')).toBe(true);
+
+    // Once capabilities are verified as Supported, disabling local cloudSync still reports Supported
+    // for batch preview, while remote admission stays blocked.
+    bridge.ownershipClaimCapability = { environment: RemoteEnvironment.Test, owner, enabled: true };
+    bridge.lastCapabilityCheck = Date.now();
+    store.put(bridge.settingsKey(), { enabled: false, name: 'Desktop', settingsVersion: '1', workspaces: [] });
+    expect(bridge.getOwnershipClaimCapabilitySnapshot()).toEqual({
+      state: OwnershipClaimCapabilityState.Supported,
+      fresh: true,
+    });
+    expect(bridge.isOwnershipClaimSupported()).toBe(true);
+    expect(bridge.ownershipSyncBlocked('claimed-task')).toBe(true);
+
+    // Explicit server lack of agent_ownership_claim_v1 reports Unsupported.
+    bridge.ownershipClaimCapability = { environment: RemoteEnvironment.Test, owner, enabled: false };
+    expect(bridge.getOwnershipClaimCapabilitySnapshot()).toEqual({
+      state: OwnershipClaimCapabilityState.Unsupported,
+      fresh: true,
+    });
+    expect(bridge.isOwnershipClaimSupported()).toBe(false);
     bridge.stop();
   });
 });
@@ -1276,13 +1347,13 @@ it('advertises verified dual approval support once and preserves projection/reco
   } })));
   await bridge.refreshCapabilities();
   expect(bridge.advertisedCapabilities()).toContain(RemoteCapability.DualApproval);
-  expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: true, projectionSupported: true });
+  expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: true, projectionSupported: true, questionsEnabled: false });
   store.put('controlQueue:10001:personal', []);
   await bridge.refreshCapabilities();
   expect(store.get<any[]>('controlQueue:10001:personal')).toEqual([]);
   enabled = false; await bridge.refreshCapabilities();
   expect(bridge.advertisedCapabilities()).not.toContain(RemoteCapability.DualApproval);
-  expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: false, projectionSupported: true });
+  expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: false, projectionSupported: true, questionsEnabled: false });
   expect(store.get<any[]>('controlQueue:10001:personal')).toHaveLength(1);
   bridge.stop();
 });
@@ -1296,19 +1367,19 @@ it('waits for verified Gateway readiness and discovers it automatically without 
   } })));
   await bridge.refreshCapabilities();
   expect(bridge.advertisedCapabilities()).not.toContain(RemoteCapability.DualApproval);
-  expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: false, projectionSupported: false });
+  expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: false, projectionSupported: false, questionsEnabled: false });
   bridge.writeSettings = vi.fn(async () => {}); bridge.reconcile = vi.fn(async () => {});
   bridge.syncSessions = vi.fn(async () => {}); bridge.claim = vi.fn(async () => {});
   bridge.socket = { close: vi.fn() };
   ready = true; bridge.lastCapabilityCheck = Date.now() - 45001;
   await bridge.tick();
   expect(bridge.advertisedCapabilities()).toContain(RemoteCapability.DualApproval);
-  expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: true, projectionSupported: true });
+  expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: true, projectionSupported: true, questionsEnabled: false });
   // Losing the Host closes new admission while existing approvals retain their projection.
   ready = false; bridge.lastCapabilityCheck = Date.now() - 45001;
   await bridge.tick();
   expect(bridge.advertisedCapabilities()).not.toContain(RemoteCapability.DualApproval);
-  expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: false, projectionSupported: true });
+  expect(bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: false, projectionSupported: true, questionsEnabled: false });
   bridge.stop();
 });
 
@@ -1464,17 +1535,88 @@ describe('independent reply format inside question projection v5', () => {
     expect(store.get('import:switch')).toBeNull(); expect(store.sync('switch')?.needs_snapshot).toBe(1);
     bridge.stop();
   });
+  it('retains the verified target history format until the DSH question probe settles', async () => {
+    const { bridge, store } = fixture();
+    bridge.targetId = RemoteEnvironment.Test;
+    const support = { enabled: true, protocolVersions: [1], projectionVersions: [1, 4, 5],
+      capabilities: [RemoteCapability.SameAccountAccess, RemoteReply.Capability, RemoteQuestion.Capability] };
+    let runtime: boolean | undefined = true;
+    bridge.deps.supportsQuestions = () => runtime;
+    await bridge.refreshCapabilities(support);
+    store.db.exec("INSERT INTO cowork_sessions VALUES ('task','Task',1,1,'idle')");
+    store.transaction(() => { store.assignNew('task', owner, 'local_create'); store.bindRemote('task', 'remote-task', 'desktop', bridge.targetId); });
+    const rebuild = vi.spyOn(store, 'requireSnapshot');
+    runtime = undefined;
+    await bridge.refreshCapabilities(support);
+    expect(bridge.advertisedCapabilities()).not.toContain(RemoteQuestion.Capability);
+    expect(bridge.projectionVersion).toBe(RemoteQuestion.ProjectionVersion);
+    runtime = true;
+    await bridge.refreshCapabilities(support);
+    expect(bridge.advertisedCapabilities()).toContain(RemoteQuestion.Capability);
+    expect(rebuild).not.toHaveBeenCalled();
+    runtime = false;
+    await bridge.refreshCapabilities(support);
+    await bridge.refreshCapabilities(support);
+    expect(bridge.projectionVersion).toBe(4);
+    expect(rebuild).toHaveBeenCalledExactlyOnceWith('task', 'question_projection_changed');
+    bridge.stop();
+  });
+  it('uses only the registered target’s saved format and honors server downgrade during startup', async () => {
+    const { bridge, store } = fixture();
+    const support = { enabled: true, protocolVersions: [1], projectionVersions: [1, 4, 5],
+      capabilities: [RemoteCapability.SameAccountAccess, RemoteReply.Capability, RemoteQuestion.Capability] };
+    bridge.targetId = 'original';
+    bridge.deps.supportsQuestions = () => true;
+    await bridge.refreshCapabilities(support);
+    bridge.deps.supportsQuestions = () => undefined;
+    bridge.targetId = 'other';
+    await bridge.refreshCapabilities(support);
+    expect(bridge.projectionVersion).toBe(4);
+    expect(store.savedQuestionProjection('original', owner, 'desktop')).toBe(true);
+    bridge.targetId = 'original';
+    await bridge.refreshCapabilities({ ...support, projectionVersions: [1, 4] });
+    expect(bridge.projectionVersion).toBe(4);
+    expect(store.savedQuestionProjection('original', owner, 'desktop')).toBe(false);
+    bridge.stop();
+  });
   it('withdraws question admission after the server switches it off', async () => {
     const f = fixture(); f.bridge.deps.supportsQuestions = () => true;
+    f.bridge.deps.configureDualApproval = vi.fn();
     let admitted = true;
     f.requestApi.mockImplementation(async () => new Response(JSON.stringify({ code: 0, data: {
       enabled: true, protocolVersions: [1], projectionVersions: [1, 2, 3, 4, 5],
       capabilities: [RemoteCapability.SameAccountAccess, ...(admitted ? [RemoteQuestion.Capability] : [])],
     } })));
     await f.bridge.refreshCapabilities(); expect(f.bridge.questionsSupported).toBe(true);
+    expect(f.bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: false, projectionSupported: false, questionsEnabled: true });
     admitted = false; await f.bridge.refreshCapabilities();
+    expect(f.bridge.deps.configureDualApproval).toHaveBeenLastCalledWith({ enabled: false, projectionSupported: false, questionsEnabled: false });
     expect(f.bridge.questionsSupported).toBe(false); expect(f.bridge.advertisedCapabilities()).not.toContain(RemoteQuestion.Capability);
     f.bridge.stop();
+  });
+  it('stops an in-flight v6 publication and discards its unsent question records after a downgrade', async () => {
+    const { bridge, store, requestApi } = fixture();
+    bridge.projectionVersion = RemoteTaskCredits.ReaderProjectionVersion;
+    bridge.replySupported = true;
+    bridge.questionProjectionSupported = true;
+    const current = bridge.syncContext();
+    expect(current()).toBe(true);
+    bridge.questionProjectionSupported = false;
+    expect(current()).toBe(false);
+
+    store.db.exec("INSERT INTO cowork_sessions VALUES ('downgrade','Task',1,1,'idle')");
+    store.transaction(() => {
+      store.assignNew('downgrade', owner, 'local_create');
+      store.bindRemote('downgrade', 'remote-downgrade', 'desktop');
+    });
+    const saved = { importId: 'old-questions', sessionId: 'remote-downgrade', projectionVersion: RemoteTaskCredits.ReaderProjectionVersion,
+      replyProjection: true, beginAttempted: false, snapshotEpoch: 1, parts: [], manifest: { recordCounts: { [RemoteQuestion.Event]: 1 } } };
+    store.put('import:downgrade', saved);
+    await bridge.importSession(store.sync('downgrade'), saved);
+    expect(requestApi).not.toHaveBeenCalled();
+    expect(store.get('import:downgrade')).toBeNull();
+    expect(store.sync('downgrade')?.needs_snapshot).toBe(1);
+    bridge.stop();
   });
   it('invalidates an in-flight sync context when only the inner reply format changes', () => {
     const { bridge } = fixture(); bridge.projectionVersion = 5; bridge.replySupported = true;
@@ -1677,4 +1819,60 @@ it('quit prioritizes only owned bound sessions and removes local delays without 
   expect(sync.mock.calls.map(args => (args[0] as { local_id: string }).local_id)).toEqual(['quitting']);
   expect(f.execute).not.toHaveBeenCalled();
   f.bridge.stop(); expect(f.bridge.quittingSessionIds.size).toBe(0);
+});
+
+it('applies cooldown to unchanged server-acknowledged unknown command reconciles and resumes when statusVersion changes', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture();
+    await f.bridge.claim();
+    const saved = f.store.get<InboxEntry>('inbox:command-1')!;
+    const unknownCommand = { ...saved.command, status: 'unknown', statusVersion: '3' };
+    f.store.put('inbox:command-1', { ...saved, state: 'executing', command: unknownCommand });
+    let serverVersion = '3';
+    const reconcilePosts: string[] = [];
+    const original = f.requestApi.getMockImplementation()!;
+    f.requestApi.mockImplementation(async (reqOwner, pathname, init) => {
+      if (pathname.includes('/commands?state=unresolved') || pathname.includes('/commands/unresolved?')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            items: [{ ...f.envelope, command: { ...unknownCommand, statusVersion: serverVersion }, status: 'unknown', statusVersion: serverVersion }],
+            unresolvedItems: [],
+            nextCursor: null,
+            scanComplete: true,
+          },
+        }));
+      }
+      if (pathname.endsWith('/commands/command-1/reconcile')) {
+        reconcilePosts.push(serverVersion);
+        return new Response(JSON.stringify({
+          code: 0,
+          data: { command: { ...unknownCommand, status: 'unknown', statusVersion: serverVersion } },
+        }));
+      }
+      return original(reqOwner, pathname, init);
+    });
+
+    await f.bridge.reconcile();
+    expect(reconcilePosts).toEqual(['3']);
+
+    // Polling again within the 10-minute cooldown with unchanged statusVersion skips redundant POST.
+    await vi.advanceTimersByTimeAsync(60_000);
+    await f.bridge.reconcile();
+    expect(reconcilePosts).toEqual(['3']);
+
+    // Server version change breaks cooldown immediately.
+    serverVersion = '4';
+    await f.bridge.reconcile();
+    expect(reconcilePosts).toEqual(['3', '4']);
+
+    // After the 10-minute cooldown elapses, unchanged version probes once again.
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000 + 1);
+    await f.bridge.reconcile();
+    expect(reconcilePosts).toEqual(['3', '4', '4']);
+    f.bridge.stop();
+  } finally {
+    vi.useRealTimers();
+  }
 });

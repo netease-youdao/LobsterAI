@@ -76,7 +76,7 @@ const deferred = () => {
 
 let resize: () => void;
 
-function makeFixture() {
+function makeFixture(pageReady = false) {
   let messageTop = 0;
   let canRestore = true;
   let anchorMounted = true;
@@ -108,6 +108,7 @@ function makeFixture() {
     messagesOffset: 50,
     scrollContainerRef: { current: container },
     canRestore: () => canRestore,
+    isPageReady: () => pageReady,
     loadMessages,
   };
   const render = () => {
@@ -161,6 +162,17 @@ afterEach(() => {
 });
 
 describe('conversation history scroll lifecycle', () => {
+  test('a ready page keeps the loading guard without rendering an intermediate loading row', async () => {
+    const fixture = makeFixture(true);
+    const pending = fixture.render().loadOlderMessages();
+    expect(fixture.render().isLoadingMoreMessages).toBe(false);
+    expect(fixture.render().isLoadingMoreMessagesRef.current).toBe(true);
+    fixture.capture();
+    fixture.options.messagesOffset = 0;
+    fixture.page.resolve(true);
+    await pending;
+    expect(fixture.render().isLoadingMoreMessagesRef.current).toBe(false);
+  });
   test('captures the current reading position when the page arrives, not when its request starts', async () => {
     const fixture = makeFixture();
     const pending = fixture.render().loadOlderMessages();

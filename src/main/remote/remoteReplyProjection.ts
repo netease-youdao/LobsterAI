@@ -5,9 +5,9 @@ import { formatCoworkErrorDetailText, parseCoworkErrorDetail } from '../../share
 import { RemoteReply, type RemoteReplyBlock,RemoteReplyBlockType } from '../../shared/remote/reply';
 import { stableJson } from './canonical';
 import { buildRemoteAnnotationText } from './remoteAnnotationText';
-import { redactReplyText, redactReplyValue } from './remoteTextRedaction';
+import { redactReplyText, redactReplyValue, truncateRedactedChars } from './remoteTextRedaction';
 
-export { redactReplyText, redactReplyValue } from './remoteTextRedaction';
+export { redactReplyText, redactReplyValue, trimTrailingUnsafeReplyText, truncateRedactedBytes, truncateRedactedChars } from './remoteTextRedaction';
 
 /** Match the renderer's hidden runtime notices rather than exposing internal compaction input. */
 export function isPublicReplyMessage(row: { type: string; content: string; metadata?: string | null }): boolean {
@@ -32,7 +32,7 @@ export function replyDisplay(metadata: Record<string, any>): RemoteReplyBlock['d
   const display: NonNullable<RemoteReplyBlock['display']> = {};
   for (const key of displayFields) {
     const value = source[key];
-    if (['kind', 'status', 'mediaType', 'taskId', 'upstreamTaskId', 'mode'].includes(key) && typeof value === 'string') display[key] = redactReplyText(value).slice(0, 256);
+    if (['kind', 'status', 'mediaType', 'taskId', 'upstreamTaskId', 'mode'].includes(key) && typeof value === 'string') display[key] = truncateRedactedChars(value, 256);
     else if (key === 'isMediaStatusPolling' && typeof value === 'boolean') display[key] = value;
     else if (['pollCount', 'progress', 'startedAt', 'completedAt'].includes(key) && typeof value === 'number' && Number.isFinite(value) && value >= 0 && (key !== 'progress' || value <= 100)) display[key] = value;
   }

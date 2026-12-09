@@ -1,0 +1,46 @@
+package com.youdao.lobsterai
+
+import androidx.compose.ui.unit.*
+import com.youdao.lobsterai.RemoteDeviceMenuAction.*
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class RemoteDeviceMenuTest {
+    private val desktop = RemoteDesktop("mac", "Mac", null, null, "online", null, true, true,
+        hasReadAccess = true, grantId = "grant", capabilities = emptySet())
+
+    @Test fun offlineAuthorizedComputerOffersSwitchBeforeRecovery() {
+        assertEquals(listOf(SWITCH, HELP, RETIRE), remoteDeviceMenuActions(
+            desktop.copy(connectionStatus = "offline"), selected = false, needsAccess = false, needsHelp = true))
+    }
+
+    @Test fun currentConnectedComputerOffersWorkspaceAndRetirement() {
+        assertEquals(listOf(OPEN, RETIRE), remoteDeviceMenuActions(
+            desktop, selected = true, needsAccess = false, needsHelp = false))
+    }
+
+    @Test fun accessAndRecoveryDependOnDeviceAvailability() {
+        val unauthorized = desktop.copy(hasReadAccess = false, grantId = null)
+        assertEquals(listOf(REQUEST, RETIRE), remoteDeviceMenuActions(unauthorized, false, true, false))
+        assertEquals(listOf(HELP, RETIRE), remoteDeviceMenuActions(unauthorized, false, false, true))
+        assertEquals(listOf(SWITCH, RETIRE), remoteDeviceMenuActions(desktop.copy(grantId = null), false, false, false))
+    }
+
+    @Test fun menuPlacementUsesMeasuredHeightForMiddleAnchorsAndMirrorsTrailingEdge() {
+        val position = DeviceMenuPosition(circleInset = 5, margin = 16)
+        val anchor = IntRect(240, 400, 284, 444)
+        val window = IntSize(500, 800)
+        fun place(height: Int, direction: LayoutDirection) = position.calculatePosition(
+            anchor, window, direction, IntSize(200, height))
+        assertEquals(IntOffset(84, 405), place(379, LayoutDirection.Ltr))
+        assertEquals(IntOffset(84, 59), place(380, LayoutDirection.Ltr))
+        assertEquals(IntOffset(240, 59), place(380, LayoutDirection.Rtl))
+        assertEquals(16, place(768, LayoutDirection.Ltr).y)
+    }
+
+    @Test fun insetWindowUsesActualSafeFrameOriginForBottomAnchor() {
+        val placement = DeviceMenuPosition(13, 42) { IntRect(0, 132, 1080, 2274) }
+        assertEquals(IntOffset(408, 1693), placement.calculatePosition(IntRect(922, 2116, 1038, 2232),
+            IntSize(1080, 2142), LayoutDirection.Ltr, IntSize(630, 526)))
+    }
+}

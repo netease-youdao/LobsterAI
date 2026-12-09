@@ -34,6 +34,8 @@ const electronMocks = vi.hoisted(() => {
         canGoBack: vi.fn(() => false),
         canGoForward: vi.fn(() => false),
         getActiveIndex: vi.fn(() => 1),
+        getAllEntries: vi.fn<() => Electron.NavigationEntry[]>(() => []),
+        restore: vi.fn<(_options: Electron.RestoreOptions) => Promise<void>>().mockResolvedValue(undefined),
         getEntryAtIndex: vi.fn<(index: number) => { url: string } | null>(),
         goToOffset: vi.fn<(offset: number) => void>(),
         goBack: vi.fn(),
@@ -595,6 +597,65 @@ describe('AgentBrowserHost OpenClaw browser baseline', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  test.each([BrowserMcpTool.NavigatePage, BrowserMcpTool.NewPage])(
+    'reports an attachment download after %s rejects the navigation',
+    async tool => {
+      const host = createHost();
+      await host.handleToolRequest({ tool: BrowserMcpTool.ListPages, args: {} });
+      const contents = electronMocks.webContentsInstances[0];
+      const partition = electronMocks.fromPartition.mock.results.at(-1)!.value;
+      const url = 'https://example.com/attachment';
+      contents.loadURL.mockImplementationOnce(async () => {
+        const listener = partition.on.mock.calls.find(([event]: [string]) => event === 'will-download')[1];
+        setImmediate(() => listener({}, {
+          getURLChain: () => [url, 'https://cdn.example.com/document'],
+          getFilename: () => 'paper.docx',
+        }, contents));
+        throw Object.assign(new Error('Navigation failed'), { code: 'ERR_FAILED' });
+      });
+
+      const result = await host.handleToolRequest({ tool, args: { url } });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent?.message).toContain('Download started for "paper.docx"');
+      expect(partition.removeListener).toHaveBeenCalledWith('will-download', expect.any(Function));
+    },
+  );
+
+  test('waits for the attachment when the previous document finishes during a new navigation', async () => {
+    const host = createHost();
+    await host.navigate('https://example.com/previous');
+    const contents = electronMocks.webContentsInstances[0];
+    const partition = electronMocks.fromPartition.mock.results.at(-1)!.value;
+    const url = 'https://example.com/attachment';
+    contents.loadURL.mockImplementationOnce(async () => {
+      setImmediate(() => {
+        contents.emit('did-stop-loading');
+        const listener = partition.on.mock.calls.find(([event]: [string]) => event === 'will-download')[1];
+        listener({}, { getURLChain: () => [url], getFilename: () => 'paper.docx' }, contents);
+      });
+    });
+    const result = await host.handleToolRequest({ tool: BrowserMcpTool.NavigatePage, args: { url } });
+    expect(result.structuredContent?.message).toContain('Download started');
+  });
+
+  test('preserves ERR_FAILED when downloads belong to another tab or URL', async () => {
+    const host = createHost();
+    await host.newPage();
+    const contents = electronMocks.webContentsInstances[0];
+    const partition = electronMocks.fromPartition.mock.results.at(-1)!.value;
+    const url = 'https://example.com/attachment';
+    contents.loadURL.mockImplementationOnce(async () => {
+      const listener = partition.on.mock.calls.find(([event]: [string]) => event === 'will-download')[1];
+      listener({}, { getURLChain: () => [url] }, electronMocks.createWebContents());
+      listener({}, { getURLChain: () => ['https://other.example/', url] }, contents);
+      listener({ defaultPrevented: true }, { getURLChain: () => [url] }, contents);
+      throw Object.assign(new Error('ERR_FAILED'), { code: 'ERR_FAILED' });
+    });
+    const result = await host.handleToolRequest({ tool: BrowserMcpTool.NavigatePage, args: { url } });
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result)).toContain('ERR_FAILED');
   });
 
   test('keeps a failed main-document navigation failed even if an error page becomes ready', async () => {
@@ -1260,5 +1321,105 @@ describe('AgentBrowserHost background page limit', () => {
 
     expect(host.getState().tabs).toHaveLength(AGENT_BROWSER_MAX_PAGES + 1);
     expect(electronMocks.webContentsInstances.every(webContents => !webContents.close.mock.calls.length)).toBe(true);
+  });
+});
+
+describe('AgentBrowserHost idle tab hibernation', () => {
+  test('hibernates detached idle tabs (including retained tabs) and transparently wakes on re-attach or tool call', async () => {
+    vi.useFakeTimers();
+    try {
+      const mainWindow = {
+        isVisible: () => true,
+        isDestroyed: () => false,
+        getContentBounds: () => ({ x: 0, y: 0, width: 1000, height: 700 }),
+        contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+      };
+      const emitState = vi.fn();
+      const host = createHost({ getMainWindow: () => mainWindow as unknown as Electron.BrowserWindow, emitState });
+      await host.handleToolRequest({
+        tool: BrowserMcpTool.NewPage,
+        args: { url: 'https://example.com/account' },
+      });
+      // Mark retained by attaching then hiding the browser panel.
+      host.setView({ visible: true });
+      host.setView({ visible: false, sessionId: 'other-session' });
+      const initialWebContents = electronMocks.webContentsInstances[0];
+      initialWebContents.navigationHistory.getAllEntries.mockReturnValue([
+        { url: 'https://example.com/previous', title: 'Previous', pageState: 'private form contents' },
+        { url: 'https://example.com/account', title: 'Account' },
+      ]);
+      expect(initialWebContents.close).not.toHaveBeenCalled();
+
+      // Advance past the idle hibernation TTL + sweep interval.
+      vi.advanceTimersByTime(AGENT_BROWSER_RECLAIM_MIN_IDLE_MS + 6 * 60_000);
+
+      // WebContentsView closed to release Chromium renderer memory, while tab metadata remains visible.
+      expect(initialWebContents.close).toHaveBeenCalledOnce();
+      const hibernatedState = host.getState();
+      expect(hibernatedState.tabs).toHaveLength(1);
+      expect(emitState.mock.lastCall?.[0]).not.toHaveProperty('sessionId');
+      expect(hibernatedState.tabs[0]).toMatchObject({
+        pageId: 1,
+        url: 'https://example.com/account',
+        canGoBack: true,
+      });
+      // Simulate Chromium firing 'destroyed' for the closed hibernated WebContents: tab must stay intact.
+      initialWebContents.emit('destroyed');
+      expect(host.getState().tabs).toHaveLength(1);
+
+      // Re-attaching the browser panel wakes a new WebContentsView and restores its URL.
+      host.setView({ visible: true });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(electronMocks.webContentsInstances).toHaveLength(2);
+      expect(electronMocks.webContentsInstances[1].navigationHistory.restore).toHaveBeenCalledWith({
+        entries: [
+          { url: 'https://example.com/previous', title: 'Previous' },
+          { url: 'https://example.com/account', title: 'Account' },
+        ],
+        index: 1,
+      });
+
+      await host.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('does not hibernate currently attached visible tab and closes hibernated tab without waking it', async () => {
+    vi.useFakeTimers();
+    try {
+      const mainWindow = {
+        isVisible: () => true,
+        isDestroyed: () => false,
+        getContentBounds: () => ({ x: 0, y: 0, width: 1000, height: 700 }),
+        contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+      };
+      const host = createHost({ getMainWindow: () => mainWindow as unknown as Electron.BrowserWindow });
+      await host.handleToolRequest({
+        tool: BrowserMcpTool.NewPage,
+        args: { url: 'https://example.com/tab-1' },
+      });
+      await host.handleToolRequest({
+        tool: BrowserMcpTool.NewPage,
+        args: { url: 'https://example.com/tab-2' },
+      });
+      host.setView({ visible: true });
+
+      vi.advanceTimersByTime(AGENT_BROWSER_RECLAIM_MIN_IDLE_MS + 6 * 60_000);
+
+      // Tab 1 (detached background tab) hibernates; tab 2 (attached visible tab) stays awake.
+      expect(electronMocks.webContentsInstances[0].close).toHaveBeenCalledOnce();
+      expect(electronMocks.webContentsInstances[1].close).not.toHaveBeenCalled();
+
+      const countBeforeClose = electronMocks.webContentsInstances.length;
+      host.closePage(1);
+      expect(electronMocks.webContentsInstances).toHaveLength(countBeforeClose);
+      expect(host.getState().tabs.map(tab => tab.pageId)).toEqual([2]);
+
+      await host.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

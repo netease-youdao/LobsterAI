@@ -10,6 +10,7 @@
   "files": [
     "package.json",
     "resources/SYSTEM_PROMPT.md",
+    "resources/desktop-entry.cjs",
     {
       "from": "dist",
       "to": "dist",

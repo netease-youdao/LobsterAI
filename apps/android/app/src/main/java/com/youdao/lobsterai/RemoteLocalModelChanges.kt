@@ -1,0 +1,38 @@
+package com.youdao.lobsterai
+
+import java.util.UUID
+
+/** Screen-local presentation only. Never saved or included in a command payload. */
+internal data class RemoteLocalModelChanges(
+    val notices: List<Notice> = emptyList(),
+    private val pendingId: String? = null,
+) {
+    data class Selection(val ref: String, val source: String, val name: String) {
+        fun matches(other: Selection) = ref == other.ref && source == other.source
+    }
+    data class Notice(
+        val id: String, val previous: Selection, val next: Selection,
+        val afterOrdinal: String, val latestUserId: String?,
+    )
+
+    fun record(previous: Selection, next: Selection, afterOrdinal: String, latestUserId: String?): RemoteLocalModelChanges {
+        if (previous.matches(next)) return this
+        val pending = notices.lastOrNull()?.takeIf { it.id == pendingId && it.latestUserId == latestUserId }
+        val original = pending?.previous ?: previous
+        val remaining = if (pending == null) notices else notices.dropLast(1)
+        if (original.matches(next)) return RemoteLocalModelChanges(remaining)
+        val notice = Notice(UUID.randomUUID().toString(), original, next,
+            pending?.afterOrdinal ?: afterOrdinal, latestUserId)
+        return RemoteLocalModelChanges(remaining + notice, notice.id)
+    }
+
+    fun seal() = copy(pendingId = null)
+
+    companion object {
+        fun compareOrdinal(left: String, right: String): Int {
+            val a = left.trimStart('0').ifEmpty { "0" }
+            val b = right.trimStart('0').ifEmpty { "0" }
+            return if (a.length != b.length) a.length.compareTo(b.length) else a.compareTo(b)
+        }
+    }
+}

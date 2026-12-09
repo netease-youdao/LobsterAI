@@ -34,7 +34,7 @@ import { hasNoRemotePublicationAuthority } from './remotePublicationEvidence';
 import { RemotePublicationKind, RemotePublicationOrigins } from './remotePublicationOrigins';
 import { type QuestionEvidenceAuthenticator,questionIdSql,questionSessionSql, RemoteQuestionEvidence, remoteQuestionEvidenceDigest } from './remoteQuestionEvidence';
 import { replyInputModel, replyMessageModelLabel, type ReplyModelPresetNames,replyModelPresetNames } from './remoteReplyModel';
-import { isPublicReplyMessage, redactReplyText,replyAppendDelta, replyBlockId, replyBlocks, replyChunks, replyToolCallId, replyToolState, replyUserText } from './remoteReplyProjection';
+import { isPublicReplyMessage, redactReplyText, replyAppendDelta, replyBlockId, replyBlocks, replyChunks, replyToolCallId, replyToolState, replyUserText, trimTrailingUnsafeReplyText } from './remoteReplyProjection';
 import { RemoteSyncStateError, retentionEventId, retentionSequence, safeSourceSequence } from './remoteRetention';
 import type { RemoteSecurityCommit } from './remoteSecurityJournal';
 import { fitExpertSessionPreview } from './remoteSessionPreview';
@@ -65,15 +65,18 @@ export const LocalDispatchPhase = { Prepared: 'prepared', Dispatching: 'dispatch
 export const LocalDispatchOrigin = { Local: 'local', Mobile: 'mobile', Im: 'im', Cron: 'cron', Unknown: 'unknown' } as const;
 interface MobileOriginEvidence { inboxKey: string; deviceId: string; targetId: string | null; claimId: string; claimTokenHash: string; journal: RemoteSecurityCommit; operation: { owner: RemoteOwner; commandId: string; requestHash: string; sessionId: string; runId: string; phase: string; inboxKey: string } }
 const terminal = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
+const projectionModeKey = (environment: string, owner: RemoteOwner, deviceId: string): string =>
+  `projectionMode:${JSON.stringify([environment, owner.userId, owner.scopeKey, deviceId])}`;
+
 const pendingApprovalSql = `(key GLOB 'approval:*' OR key GLOB 'localApprovalBlocker:*')
   AND CASE WHEN json_valid(value) THEN json_extract(value,'$.status') END='pending'`;
-const preview = (text: string): string => Buffer.from(text).subarray(0, 3000).toString('utf8').replace(/\uFFFD$/u, '');
+const preview = (text: string): string => trimTrailingUnsafeReplyText(Buffer.from(text).subarray(0, 3000).toString('utf8').replace(/\uFFFD$/u, ''));
 const iso = (value: number): string => new Date(value).toISOString();
 const publicMessage = (row: any): boolean => {
   if (!['user', 'assistant', 'tool_use', 'tool_result'].includes(row.type)) return false;
   try { return JSON.parse(row.metadata || '{}').isThinking !== true; } catch { return row.type === 'user'; }
 };
-const shortName = (value: unknown): string => String(value || '').slice(0, 128).replace(/[\uD800-\uDBFF]$/u, '');
+const shortName = (value: unknown): string => trimTrailingUnsafeReplyText(String(value || '').slice(0, 128));
 const publicText = (value: unknown): string => redactReplyText(String(value || '').replace(/<think(?:ing)?>[\s\S]*?(<\/think(?:ing)?>|$)/gi, '').replace(/(?:file|lobster-artifact):\/\/[^\s)]+/gi, '[desktop file]'));
 
 const desktopInputReason = (job: { reason?: unknown; snapshot?: unknown }, captureReason?: unknown): string => {
@@ -684,9 +687,12 @@ export class RemoteStore {
     this.markProjectionDirty(sessionId);
     ensureRecentDesktopInputJobs(this, sessionId);
   }
+  savedQuestionProjection(environment: string, owner: RemoteOwner, deviceId: string): boolean {
+    return this.get<boolean>(`questionProjectionMode:${projectionModeKey(environment, owner, deviceId)}`) === true;
+  }
   /** Called only after negotiation and registration confirm the exact projection identity. */
   setProjectionIdentity(environment: string, owner: RemoteOwner, deviceId: string): void {
-    const key = `projectionMode:${JSON.stringify([environment, owner.userId, owner.scopeKey, deviceId])}`;
+    const key = projectionModeKey(environment, owner, deviceId);
     if (this.projectionIdentity?.key === key) return;
     this.projectionCandidateOffset = 0;
     this.projectionIdentity = { key, environment, owner: { ...owner }, deviceId };
@@ -933,6 +939,27 @@ export class RemoteStore {
     ).get(sessionId, runId, LocalDispatchOrigin.Unknown);
   }
 
+  detachPriorDesktopRun(id: string, runId: string): void {
+    this.transaction(() => {
+      const run = this.run(id);
+      if (run?.runId !== runId || run.status !== RemoteRunStatus.Reconciling || !this.isPriorDesktopDispatch(id, runId)) {
+        throw new Error('Desktop recovery binding changed');
+      }
+      this.remove(`run:${id}`);
+      this.remove(`gatewayRun:${id}`);
+      this.db.prepare('DELETE FROM local_execution_dispatch WHERE session_id=? AND run_id=?').run(id, runId);
+      this.bumpControl(id);
+      this.markProjectionDirty(id);
+    });
+  }
+
+  isPriorDesktopDispatch(sessionId: string, runId: string): boolean {
+    return !!this.db.prepare(
+      `SELECT 1 FROM local_execution_dispatch WHERE session_id=? AND run_id=? AND origin=?
+        AND owner_hash=? AND phase=? AND boot_id<>?`,
+    ).get(sessionId, runId, LocalDispatchOrigin.Local, payloadHash(this.owner(sessionId)), LocalDispatchPhase.Dispatching, this.dispatchBootId);
+  }
+
   refreshApprovalRunState(sessionId: string, engineRunning = false): void {
     const run = this.run(sessionId);
     if (!run || terminal.has(run.status)) return;
@@ -1054,10 +1081,11 @@ export class RemoteStore {
       .get(prefix, `${prefix}\uffff`, Math.max(1, Math.min(1000, limit))) as { count: number }).count;
   }
   entries<T>(prefix: string, after?: string, limit?: number): Array<{ key: string; value: T }> {
+    const upperBound = `${prefix}\uffff`;
     const rows = after !== undefined || limit !== undefined
-      ? this.db.prepare('SELECT key,value FROM remote_state WHERE key LIKE ? AND key>? ORDER BY key LIMIT ?')
-        .all(`${prefix}%`, after || '', Math.max(1, Math.min(200, Number.isFinite(limit) ? Math.floor(limit!) : 50)))
-      : this.db.prepare('SELECT key,value FROM remote_state WHERE key LIKE ?').all(`${prefix}%`);
+      ? this.db.prepare('SELECT key,value FROM remote_state WHERE key>=? AND key<? AND key>? ORDER BY key LIMIT ?')
+        .all(prefix, upperBound, after || '', Math.max(1, Math.min(200, Number.isFinite(limit) ? Math.floor(limit!) : 50)))
+      : this.db.prepare('SELECT key,value FROM remote_state WHERE key>=? AND key<? ORDER BY key').all(prefix, upperBound);
     return (rows as any[])
       .map(row => ({ key: row.key, value: JSON.parse(row.value) as T }));
   }
@@ -1327,11 +1355,11 @@ export class RemoteStore {
   localSessionId(remoteSessionId: string): string | null {
     return (this.db.prepare('SELECT local_id FROM remote_sync WHERE session_id=?').get(remoteSessionId) as any)?.local_id || null;
   }
-  bindRemote(sessionId: string, remoteId: string, deviceId: string): void {
+  bindRemote(sessionId: string, remoteId: string, deviceId: string, environment?: string | null): void {
     const row = this.sync(sessionId);
     if (row?.sync_protocol_version === RemoteRetention.Version && (row.session_id !== remoteId || row.device_id !== deviceId)) throw new RemoteSyncStateError('Cannot rebind an active synchronization stream');
     this.db.prepare('UPDATE remote_sync SET session_id=?,device_id=?,sync_environment=COALESCE(sync_environment,?) WHERE local_id=?')
-      .run(remoteId, deviceId, this.projectionIdentity?.environment || null, sessionId);
+      .run(remoteId, deviceId, this.projectionIdentity?.environment || environment || null, sessionId);
   }
   setDeletionProjectionSupported(supported: boolean): void {
     if (this.deletionProjectionSupported === supported) return;
@@ -1359,9 +1387,7 @@ export class RemoteStore {
   reconcileDeletionSync(sessionId: string, context?: RemoteDeletionSyncContext) {
     return reconcileRemoteDeletionSync(this, sessionId, context);
   }
-  isSyncClosed(sessionId: string): boolean {
-    if (this.db.prepare("SELECT 1 FROM remote_state WHERE key='localGcDeleted:'||?").get(sessionId)
-      && isRemoteDeletionSettled(this, sessionId)) return true;
+  isExecutionDeletionClosed(sessionId: string): boolean {
     if (!this.get(`${RemoteDeletion.Closed}${sessionId}`)) return false;
     const row = this.sync(sessionId), owner = this.owner(sessionId);
     const deleted = this.get<{ owner: RemoteOwner; sessionId: string; deviceId: string; environment: string | null; streamEpoch: string | null }>(`localGcDeleted:${sessionId}`);
@@ -1370,6 +1396,11 @@ export class RemoteStore {
     return row.session_id === deleted.sessionId && row.device_id === deleted.deviceId && row.stream_epoch === deleted.streamEpoch
       && (!row.sync_environment || !deleted.environment
         || samePersistedRemoteEnvironment(this, { owner, deviceId: row.device_id }, row.sync_environment, deleted.environment));
+  }
+  isSyncClosed(sessionId: string): boolean {
+    if (this.db.prepare("SELECT 1 FROM remote_state WHERE key='localGcDeleted:'||?").get(sessionId)
+      && isRemoteDeletionSettled(this, sessionId)) return true;
+    return this.isExecutionDeletionClosed(sessionId);
   }
   advanceDeletionGuard(sessionId: string, runId?: string | null): void {
     this.assertNoDeletionEffect(sessionId);
@@ -1420,7 +1451,7 @@ export class RemoteStore {
       this.put(`run:${sessionId}`, run);
       this.put(`runHistory:${sessionId}:${runId}`, run);
       const owner = this.owner(sessionId);
-      const target = owner ? activeRemoteSyncTargetContext(this, owner) : null;
+      const target = owner && (commandId !== null || this.sync(sessionId)) ? activeRemoteSyncTargetContext(this, owner) : null;
       if (target) this.put(`syncRunTarget:${runId}`, target.targetId);
       this.put(`runCommand:${sessionId}`, commandId);
       this.put(`runPublished:${runId}`, commandId === null);

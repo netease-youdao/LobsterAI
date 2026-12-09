@@ -44,6 +44,7 @@ export interface AgentHandlerDeps {
   reportPresetPreparation?: (fields: UsageParams) => void;
   getAgentManager: () => AgentManager;
   getCoworkStore: () => CoworkStore;
+  clearLegacyModelPreference: (agentId: string) => void;
   getCoworkEngineRouter: () => CoworkEngineRouter;
   hasPendingMediaTask?: (sessionId: string) => boolean;
   getIMGatewayManager: () => IMGatewayManager | null;
@@ -118,11 +119,12 @@ function writeNewAgentPersonaFiles(
 }
 
 /** Lets renderer windows reload agents after a change; omit excludeSender to broadcast to all windows. */
-export function notifyAgentsChanged(excludeSender?: WebContents): void {
+export function notifyAgentsChanged(excludeSender?: WebContents, modelChangedAgentId?: string): void {
   for (const win of BrowserWindow.getAllWindows()) {
     try {
       if (win.isDestroyed() || win.webContents.isDestroyed?.() || win.webContents.id === excludeSender?.id) continue;
-      win.webContents.send(AgentIpcChannel.Changed);
+      if (modelChangedAgentId) win.webContents.send(AgentIpcChannel.Changed, modelChangedAgentId);
+      else win.webContents.send(AgentIpcChannel.Changed);
     } catch (error) {
       console.warn('[Agents] Failed to notify a window of agent changes:', error);
     }
@@ -206,7 +208,12 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
           updates.workingDirectory !== undefined
           && previousAgent !== null
           && previousWorkingDirectory !== nextWorkingDirectory;
-        const agent = getAgentManager().updateAgent(id, updates);
+        const saveAgent = () => getAgentManager().updateAgent(id, updates);
+        const agent = updates.model === undefined ? saveAgent() : getCoworkStore().agentOwnership.transaction(() => {
+          const updated = saveAgent();
+          if (updated) deps.clearLegacyModelPreference(id);
+          return updated;
+        });
         if (workingDirectoryChanged && agent) {
           refreshImSessionWorkingDirectoriesForAgent(agent.id);
         }
@@ -229,9 +236,10 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
             updates,
           });
         }
-        notifyAgentsChanged(event.sender);
+        notifyAgentsChanged(event.sender, agent && updates.model !== undefined ? id : undefined);
         return { success: true, agent };
       } catch (error) {
+        console.error('[Agents] Failed to update agent:', id, error);
         return {
           success: false,
           error: error instanceof Error ? error.message : 'Failed to update agent',

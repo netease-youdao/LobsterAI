@@ -41,6 +41,7 @@ import {
   type CoworkTurnUsageAnchor,
   getCoworkTurnUsage,
   isValidLlmTraceId,
+  reconcileStaleTurnUsage,
 } from '../shared/cowork/llmTurnUsage';
 import { mergeCoworkMessageMetadata } from '../shared/cowork/messageMetadata';
 import type { CoworkModelChange } from '../shared/cowork/modelChange';
@@ -94,10 +95,12 @@ import {
   type CoworkContinuityCapsule,
 } from './libs/agentEngine/coworkContinuityCapsule';
 import { VISIBLE_COWORK_SESSION_SQL as VISIBLE_SUBAGENT_SESSION_SQL } from './libs/agentEngine/subagent/sessionVisibility';
+import { buildIncreasedForkTitle } from './libs/coworkForkTitle';
 import { deriveForkToolUseId } from './libs/coworkForkToolUseIds';
 import { CoworkMessageEditStore } from './libs/coworkMessageEditStore';
 import { CoworkMessageVersionStore } from './libs/coworkMessageVersionStore';
 import { readTranscriptPageRows } from './libs/dsh/dshTranscriptPageRows';
+import { LocalDshSessionDeletions } from './libs/dsh/localDshSessionDeletions';
 import { compactMessageMetadataMedia } from './libs/mediaMetadataCompaction';
 import {
   type SessionProjection,
@@ -663,6 +666,8 @@ export interface CoworkSession {
   leadingTurnStartTimestamp?: number | null;
   leadingTurnUsage?: CoworkTurnUsageAnchor | null;
   parentSessionId?: string | null;
+  parentSessionTitle?: string | null;
+  parentSessionAgentId?: string | null;
   forkedFromMessageId?: string | null;
   forkedAt?: number | null;
   forkMode?: CoworkForkModeType;
@@ -697,6 +702,7 @@ export interface CoworkSessionSummary {
   agentId: string;
   imPlatform?: Platform | null;
   parentSessionId?: string | null;
+  parentSessionTitle?: string | null;
   forkedAt?: number | null;
   forkMode?: CoworkForkModeType;
   forkGitBranch?: string | null;
@@ -907,6 +913,7 @@ interface CoworkSessionSummaryRow {
   im_platform?: string | null;
   source?: string | null;
   parent_session_id?: string | null;
+  parent_session_title?: string | null;
   forked_at?: number | null;
   fork_mode?: string | null;
   fork_git_branch?: string | null;
@@ -936,6 +943,8 @@ export interface CoworkSessionContentSearchResult {
 const COWORK_SESSION_CONTENT_SEARCH_LIMIT = 50;
 
 export interface CreateCoworkSessionOptions {
+  /** Initial sidebar activity time when importing a historical session. */
+  updatedAt?: number;
   /** Only explicit authenticated creation/bound automation may provide an owner. */
   owner?: RemoteOwner | null;
   /** Whether a newly owned session should opt into cloud sync immediately. */
@@ -952,6 +961,7 @@ export interface CreateCoworkSessionOptions {
 
 export class CoworkStore {
   private db: Database.Database;
+  private readonly dshDeletions: LocalDshSessionDeletions;
   readonly remote: RemoteStore;
   readonly agentOwnership: AgentOwnerStore;
   remoteCreationOwner: () => RemoteOwner | null = () => null;
@@ -964,6 +974,7 @@ export class CoworkStore {
 
   constructor(db: Database.Database, options: { deferRemoteSynchronization?: boolean } = {}) {
     this.db = db;
+    this.dshDeletions = new LocalDshSessionDeletions(db);
     this.remote = new RemoteStore(db, {
       deferredProjection: true, deferSynchronization: true,
       canReadAnonymousSession: (id, actor) => this.canReadSession(id, actor),
@@ -1080,6 +1091,14 @@ export class CoworkStore {
           LIMIT 1
         ) AS im_platform`
       : 'NULL AS im_platform';
+    const parentSessionTitleColumn = this.hasCoworkSessionColumn('parent_session_id')
+      ? `(
+          SELECT p.title
+          FROM cowork_sessions p
+          WHERE p.id = ${sessionAlias}.parent_session_id
+          LIMIT 1
+        ) AS parent_session_title`
+      : 'NULL AS parent_session_title';
     const forkGitBranchColumn = this.hasCoworkSessionColumn('fork_git_branch')
       ? `${sessionAlias}.fork_git_branch`
       : 'NULL AS fork_git_branch';
@@ -1090,7 +1109,7 @@ export class CoworkStore {
     return `${sessionAlias}.id, ${sessionAlias}.title, ${sessionAlias}.scheduled_task_id,
       ${sessionAlias}.status, ${sessionAlias}.pinned, ${sessionAlias}.pin_order,
       ${sessionAlias}.cwd, ${sessionAlias}.agent_id, ${imPlatformColumn}, ${sourceColumn},
-      ${sessionAlias}.parent_session_id, ${sessionAlias}.forked_at, ${sessionAlias}.fork_mode,
+      ${sessionAlias}.parent_session_id, ${parentSessionTitleColumn}, ${sessionAlias}.forked_at, ${sessionAlias}.fork_mode,
       ${forkGitBranchColumn}, ${sessionAlias}.goal_json,
       ${sessionAlias}.created_at, ${sessionAlias}.updated_at`;
   }
@@ -1136,6 +1155,7 @@ export class CoworkStore {
       imPlatform: this.normalizeIMPlatform(row.im_platform),
       source: this.normalizeSessionSource(row.source),
       parentSessionId: row.parent_session_id ?? null,
+      parentSessionTitle: row.parent_session_title?.trim() || null,
       forkedAt: row.forked_at ?? null,
       forkMode: (row.fork_mode as CoworkForkModeType | undefined) ?? CoworkForkMode.None,
       forkGitBranch: row.fork_git_branch?.trim() || null,
@@ -1169,6 +1189,7 @@ export class CoworkStore {
   ): CoworkSession {
     const id = options.id || uuidv4();
     const now = Date.now();
+    const updatedAt = normalizeMessageTimestamp(options.updatedAt) ?? now;
     const scheduledTaskId = options.scheduledTaskId?.trim() || null;
     const thinkingLevel = options.thinkingLevel ?? '';
     const permissionPreset = parseDshPermissionPreset(options.permissionPreset);
@@ -1198,7 +1219,7 @@ export class CoworkStore {
           JSON.stringify(activeSkillIds),
           agentId,
           now,
-          now,
+          updatedAt,
         );
       if (source && this.hasCoworkSessionColumn('source')) {
         this.db.prepare('UPDATE cowork_sessions SET source = ? WHERE id = ?').run(source, id);
@@ -1235,6 +1256,8 @@ export class CoworkStore {
       messagesOffset: 0,
       totalMessages: 0,
       parentSessionId: null,
+      parentSessionTitle: null,
+      parentSessionAgentId: null,
       forkedFromMessageId: null,
       forkedAt: null,
       forkMode: CoworkForkMode.None,
@@ -1242,7 +1265,7 @@ export class CoworkStore {
       forkGitBranch: null,
       forkGitBaseRef: null,
       createdAt: now,
-      updatedAt: now,
+      updatedAt,
     };
   }
 
@@ -1469,6 +1492,8 @@ export class CoworkStore {
   private getSessionForkMetadata(id: string): Pick<
     CoworkSession,
     | 'parentSessionId'
+    | 'parentSessionTitle'
+    | 'parentSessionAgentId'
     | 'forkedFromMessageId'
     | 'forkedAt'
     | 'forkMode'
@@ -1480,15 +1505,20 @@ export class CoworkStore {
       const row = this.db
         .prepare(
           `
-          SELECT parent_session_id, forked_from_message_id, forked_at, fork_mode,
-                 fork_workspace_path, fork_git_branch, fork_git_base_ref
-          FROM cowork_sessions
-          WHERE id = ?
+          SELECT s.parent_session_id, s.forked_from_message_id, s.forked_at, s.fork_mode,
+                 s.fork_workspace_path, s.fork_git_branch, s.fork_git_base_ref,
+                 p.title AS parent_session_title,
+                 p.agent_id AS parent_session_agent_id
+          FROM cowork_sessions s
+          LEFT JOIN cowork_sessions p ON p.id = s.parent_session_id
+          WHERE s.id = ?
         `,
         )
         .get(id) as
         | {
             parent_session_id?: string | null;
+            parent_session_title?: string | null;
+            parent_session_agent_id?: string | null;
             forked_from_message_id?: string | null;
             forked_at?: number | null;
             fork_mode?: string | null;
@@ -1500,6 +1530,8 @@ export class CoworkStore {
 
       return {
         parentSessionId: row?.parent_session_id ?? null,
+        parentSessionTitle: row?.parent_session_title?.trim() || null,
+        parentSessionAgentId: row?.parent_session_agent_id?.trim() || null,
         forkedFromMessageId: row?.forked_from_message_id ?? null,
         forkedAt: row?.forked_at ?? null,
         forkMode: (row?.fork_mode as CoworkForkModeType | undefined) ?? CoworkForkMode.None,
@@ -1510,6 +1542,8 @@ export class CoworkStore {
     } catch {
       return {
         parentSessionId: null,
+        parentSessionTitle: null,
+        parentSessionAgentId: null,
         forkedFromMessageId: null,
         forkedAt: null,
         forkMode: CoworkForkMode.None,
@@ -1518,6 +1552,16 @@ export class CoworkStore {
         forkGitBaseRef: null,
       };
     }
+  }
+
+  private getTakenSessionTitles(): Set<string> {
+    const rows = this.getAll<{ title?: string | null }>('SELECT title FROM cowork_sessions');
+    const titles = new Set<string>();
+    for (const row of rows) {
+      const trimmed = row.title?.trim();
+      if (trimmed) titles.add(trimmed);
+    }
+    return titles;
   }
 
   forkSession(options: CoworkForkSessionOptions): CoworkSession {
@@ -1532,7 +1576,7 @@ export class CoworkStore {
     const forkMode = options.forkMode ?? CoworkForkMode.Conversation;
     const id = uuidv4();
     const now = Date.now();
-    const title = options.title?.trim() || `${source.title} (fork)`;
+    const title = options.title?.trim() || buildIncreasedForkTitle(source.title, this.getTakenSessionTitles());
     const cwd = options.cwdOverride ?? source.cwd;
     const forkedFromMessageId = options.forkedFromMessageId?.trim() || null;
     const forkBoundary = forkedFromMessageId
@@ -1829,10 +1873,17 @@ export class CoworkStore {
       } else {
         delete sanitized.toolUseId;
       }
+      if (typeof sanitized.toolCallId === 'string' && sanitized.toolCallId.trim()) {
+        sanitized.toolCallId = deriveForkToolUseId(forkSessionId, sanitized.toolCallId);
+      } else {
+        delete sanitized.toolCallId;
+      }
       delete sanitized.mediaStatusDetails;
       delete sanitized.pendingApproval;
       delete sanitized.requestId;
       delete sanitized.runId;
+      delete sanitized.remoteRunId;
+      delete sanitized.remoteCommandId;
       delete sanitized.turnToken;
       delete sanitized.openClawRunId;
       delete sanitized.openClawSessionKey;
@@ -1986,6 +2037,7 @@ export class CoworkStore {
   private deleteSessionRows(ids: string[]): string[] {
     if (ids.length === 0) return [];
     this.sessionProjectionNotifications.capture(ids);
+    this.dshDeletions.record(ids);
     for (const id of ids) recordRemoteSessionDeletion(this.remote, id);
     const placeholders = ids.map(() => '?').join(',');
     const affectedArtifactRows = this.getAll<{ artifact_id: string }>(
@@ -2020,6 +2072,19 @@ export class CoworkStore {
     }
     this.deleteSessionRows(sessionIds);
     return sessionIds;
+  }
+
+  suppressLegacyDshReimport(dshSessionId: string, messageIds: readonly string[], coworkSessionId: string | null): boolean {
+    return this.runSessionTransaction(() => {
+      if (!this.dshDeletions.hasDetachedJournalMessages(dshSessionId, messageIds, coworkSessionId)) return false;
+      if (coworkSessionId && (
+        this.remote.owner(coworkSessionId) || this.remote.run(coworkSessionId)
+        || !this.dshDeletions.isUnmaterializedExternalSession(coworkSessionId, dshSessionId)
+      )) return false;
+      this.dshDeletions.retainJournal(dshSessionId, coworkSessionId);
+      if (coworkSessionId) this.deleteSession(coworkSessionId);
+      return true;
+    });
   }
 
   deleteSession(id: string): string[] {
@@ -2335,6 +2400,32 @@ export class CoworkStore {
       `,
         )
         .run(now);
+      const subagentColumns = new Set(
+        (this.db.prepare('PRAGMA table_info(subagent_runs)').all() as Array<{ name: string }>).map(col => col.name),
+      );
+      if (subagentColumns.has('status')) {
+        if (subagentColumns.has('ended_at')) {
+          this.db
+            .prepare(
+              `
+            UPDATE subagent_runs
+            SET status = 'error', ended_at = COALESCE(ended_at, ?)
+            WHERE status = 'running'
+          `,
+            )
+            .run(now);
+        } else {
+          this.db
+            .prepare(
+              `
+            UPDATE subagent_runs
+            SET status = 'error'
+            WHERE status = 'running'
+          `,
+            )
+            .run();
+        }
+      }
       return result.changes;
     });
   }
@@ -2796,6 +2887,10 @@ export class CoworkStore {
       'SELECT 1 AS found FROM cowork_messages WHERE session_id = ? AND id = ?',
       [sessionId, messageId],
     ) !== undefined;
+  }
+
+  hasStoredMessage(messageId: string): boolean {
+    return this.getOne('SELECT 1 FROM cowork_messages WHERE id = ?', [messageId]) !== undefined;
   }
 
   getMaxMessageTimestamp(sessionId: string): number | null {
@@ -3775,6 +3870,52 @@ export class CoworkStore {
     return deleted;
   }
 
+  reconcileStaleTurnUsages(now = Date.now()): { settled: number; cleared: number } {
+    const rows = this.getAll<{ id: string; session_id: string; metadata: string }>(
+      `
+      SELECT id, session_id, metadata
+      FROM cowork_messages
+      WHERE type = 'user'
+        AND metadata LIKE '%"turnUsage"%'
+        AND (metadata LIKE '%"partial"%' OR metadata LIKE '%"failed"%')
+    `,
+    );
+    if (rows.length === 0) return { settled: 0, cleared: 0 };
+
+    let settled = 0;
+    let cleared = 0;
+    this.remote.transaction(() => {
+      const updateStmt = this.db.prepare(
+        'UPDATE cowork_messages SET metadata = ? WHERE id = ? AND session_id = ?',
+      );
+      for (const row of rows) {
+        let metadata: Record<string, unknown> | null = null;
+        try {
+          const parsed: unknown = JSON.parse(row.metadata);
+          metadata = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            ? parsed as Record<string, unknown>
+            : null;
+        } catch {
+          continue;
+        }
+        if (!metadata) continue;
+        const reconciled = reconcileStaleTurnUsage(metadata, now);
+        if (!reconciled.changed) continue;
+
+        const nextMetadata: Record<string, unknown> = { ...metadata };
+        if (reconciled.turnUsage === null) {
+          delete nextMetadata.turnUsage;
+          cleared += 1;
+        } else {
+          nextMetadata.turnUsage = reconciled.turnUsage;
+          settled += 1;
+        }
+        updateStmt.run(serializeMessageMetadata(nextMetadata as CoworkMessageMetadata), row.id, row.session_id);
+      }
+    });
+    return { settled, cleared };
+  }
+
   markMemorySourcesInactiveBySession(sessionId: string): void {
     this.db
       .prepare(
@@ -4267,6 +4408,29 @@ export class CoworkStore {
     return visible();
   }
 
+  private pruneDeletedCollaboratorReferences(deletedAgentId: string): void {
+    const rows = this.db.prepare(
+      'SELECT id, subagent_allow_agent_ids, subagent_allow_agent_ids_snapshot FROM agents',
+    ).all() as Array<{
+      id: string;
+      subagent_allow_agent_ids: string | null;
+      subagent_allow_agent_ids_snapshot: string | null;
+    }>;
+    const now = Date.now();
+    const updateStmt = this.db.prepare(
+      'UPDATE agents SET subagent_allow_agent_ids = ?, subagent_allow_agent_ids_snapshot = ?, updated_at = ? WHERE id = ?',
+    );
+    for (const row of rows) {
+      const currentIds = parseStringIdList(row.subagent_allow_agent_ids);
+      const snapshotIds = parseStringIdList(row.subagent_allow_agent_ids_snapshot);
+      const nextIds = currentIds.filter(agentId => agentId !== deletedAgentId);
+      const nextSnapshotIds = snapshotIds.filter(agentId => agentId !== deletedAgentId);
+      if (nextIds.length !== currentIds.length || nextSnapshotIds.length !== snapshotIds.length) {
+        updateStmt.run(JSON.stringify(nextIds), JSON.stringify(nextSnapshotIds), now, row.id);
+      }
+    }
+  }
+
   deleteAgent(id: string, actor: RemoteOwner | null = this.remoteCreationOwner()): boolean {
     if (id === AgentId.Main) return false; // Cannot delete default agent
 
@@ -4278,6 +4442,7 @@ export class CoworkStore {
         return false;
       }
 
+      this.pruneDeletedCollaboratorReferences(id);
       this.deleteSessionsForAgent(id);
       return true;
     }));
