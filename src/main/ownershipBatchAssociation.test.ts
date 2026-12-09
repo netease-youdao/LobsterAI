@@ -44,7 +44,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function createFixture() {
+function createFixture(options: { probeOwnershipClaimSupported?: () => Promise<boolean> } = {}) {
   const db = new Database(':memory:');
   databases.push(db);
   db.exec(`
@@ -92,6 +92,9 @@ function createFixture() {
     gate,
     isCloudSyncEnabled: () => cloudSyncEnabled,
     isOwnershipClaimSupported: () => ownershipClaimSupported,
+    ...(options.probeOwnershipClaimSupported
+      ? { probeOwnershipClaimSupported: options.probeOwnershipClaimSupported }
+      : {}),
     onProgress: event => { progressEvents.push(event); },
     afterChunkCommit,
     afterBatchCommit,
@@ -326,6 +329,79 @@ describe('OwnershipBatchAssociationService', () => {
     expect(result.deferredAgentIds.sort()).toEqual(['empty-agent', 'writer']);
     expect(f.remote.owner('w-task-1')).toEqual(alicePersonal);
     expect(f.agentOwnership.get('writer')?.ownerKind).toBe(AgentOwnerKind.Anonymous);
+  });
+
+  it('probes server capability during previewBatch when anonymous custom agents exist and commits them when supported', async () => {
+    const probe = vi.fn(async () => true);
+    const f = createFixture({ probeOwnershipClaimSupported: probe });
+    f.setCloudSyncEnabled(false);
+    f.setOwnershipClaimSupported(false); // sync check stale/false, async probe confirms server supports it
+    f.createSession('w-task-1', { agentId: 'writer' });
+    f.createSession('m-task-1', { agentId: AgentId.Main });
+
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy, includeItems: true });
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(preview).toMatchObject({
+      eligible: true,
+      eligibleSessionCount: 2,
+      eligibleAgentCount: 2, // writer + empty-agent
+      deferredAgentCount: 0,
+    });
+
+    const result = await f.service.commitBatch({
+      planId: preview.planId,
+      planVersion: preview.planVersion,
+      accountGeneration: preview.accountGeneration,
+      requestId: 'req-probed-1',
+    });
+    expect(result.status).toBe(OwnershipBatchStatus.Completed);
+    expect(result.deferredAgentIds).toEqual([]);
+    expect(result.committedAgentIds.sort()).toEqual(['empty-agent', 'writer']);
+    expect(result.committedSessionIds.sort()).toEqual(['m-task-1', 'w-task-1']);
+  });
+
+  it('skips capability probe when scope contains no anonymous custom agents', async () => {
+    const probe = vi.fn(async () => true);
+    const f = createFixture({ probeOwnershipClaimSupported: probe });
+    f.createSession('m-task-1', { agentId: AgentId.Main });
+
+    const preview = await f.service.previewBatch({
+      scope: OwnershipBatchScope.AgentTasks,
+      agentId: AgentId.Main,
+    });
+    expect(preview.eligible).toBe(true);
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it('aborts previewBatch with AccountChanged if actor switches while probing capability', async () => {
+    let resolveProbe!: (supported: boolean) => void;
+    const probe = vi.fn(() => new Promise<boolean>(resolve => { resolveProbe = resolve; }));
+    const f = createFixture({ probeOwnershipClaimSupported: probe });
+    f.createSession('w-task-1', { agentId: 'writer' });
+
+    const pending = f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
+    await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(1));
+    f.setActor({ owner: bobPersonal, generation: 'gen-2' });
+    resolveProbe(true);
+
+    const preview = await pending;
+    expect(preview.eligible).toBe(false);
+    expect(preview.reason).toBe(OwnershipErrorCode.AccountChanged);
+  });
+
+  it('falls back to sync claim support if probeOwnershipClaimSupported rejects', async () => {
+    const probe = vi.fn(async () => { throw new Error('probe failed'); });
+    const f = createFixture({ probeOwnershipClaimSupported: probe });
+    f.setOwnershipClaimSupported(true);
+    f.createSession('w-task-1', { agentId: 'writer' });
+
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(preview).toMatchObject({
+      eligible: true,
+      eligibleAgentCount: 2,
+      deferredAgentCount: 0,
+    });
   });
 
   it('commits >25 sessions across multiple chunks, emits progress, replays idempotently, and aborts remaining chunks on account change', async () => {

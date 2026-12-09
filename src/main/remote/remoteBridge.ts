@@ -53,6 +53,11 @@ import { RemoteLegacyRecovery } from './remoteLegacyRecovery';
 import { RemoteInputError, type RemoteModelCatalog } from './remoteModelCatalog';
 import { type RemoteSocket, RemoteSocketCloseReason, RemoteSocketStage } from './remoteNetworkProtocol';
 import { remoteResponseJson } from './remoteNetworkTransport';
+import {
+  OWNERSHIP_CLAIM_PROBE_TTL_MS,
+  type OwnershipClaimCapabilitySnapshot,
+  OwnershipClaimCapabilityState,
+} from './remoteOwnershipClaimProbe';
 import { RemoteOwnershipContentCache } from './remoteOwnershipContentCache';
 import { type OwnershipContentSyncSnapshot, unknownOwnershipContentSync } from './remoteOwnershipContentSync';
 import { remotePerformance, RemotePerformanceEvent, RemotePerformanceOutcome, RemotePerformanceReason, RemotePerformanceStage } from './remotePerformanceLog';
@@ -2814,7 +2819,38 @@ export class RemoteBridge {
     this.displaySnapshot.invalidate(); this.changed(); this.schedule(0);
   }
   getSyncTargetId(): string | null { return this.targetId; }
-  isOwnershipClaimSupported(): boolean { return this.canAdmitOwnershipClaim(); }
+  getOwnershipClaimCapabilitySnapshot(ttlMs = OWNERSHIP_CLAIM_PROBE_TTL_MS): OwnershipClaimCapabilitySnapshot {
+    if (!this.agentCatalog) {
+      return { state: OwnershipClaimCapabilityState.Unsupported, fresh: true };
+    }
+    const currentOwner = this.deps.getOwner();
+    if (!currentOwner) {
+      return { state: OwnershipClaimCapabilityState.Unknown, fresh: false };
+    }
+    const route = this.deps.getApiBaseUrl();
+    const routeEpoch = this.deps.getRouteEpoch?.() ?? 0;
+    const verified = this.ownershipClaimCapability;
+    if (
+      verified
+      && sameOwner(verified.owner, currentOwner)
+      && sameOwner(this.owner, currentOwner)
+      && this.accountRoute === route
+      && this.accountRouteEpoch === routeEpoch
+      && verified.environment === this.remoteEnvironment()
+    ) {
+      const fresh = this.lastCapabilityCheck > 0 && Date.now() - this.lastCapabilityCheck <= ttlMs;
+      return {
+        state: verified.enabled
+          ? OwnershipClaimCapabilityState.Supported
+          : OwnershipClaimCapabilityState.Unsupported,
+        fresh,
+      };
+    }
+    return { state: OwnershipClaimCapabilityState.Unknown, fresh: false };
+  }
+  isOwnershipClaimSupported(): boolean {
+    return this.getOwnershipClaimCapabilitySnapshot().state !== OwnershipClaimCapabilityState.Unsupported;
+  }
   private remoteEnvironment(): string { return this.targetId ?? this.deps.getEnvironment?.() ?? 'unresolved'; }
   private canAdmitOwnershipClaim(): boolean {
     const capability = this.ownershipClaimCapability;
