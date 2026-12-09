@@ -558,11 +558,19 @@ export class RemoteAvailabilityPublisher {
     if (!this.current(context)) return;
     if (!this.eligible(`${context.scope}:control`)) return;
     const roundDeadline = Date.now() + 2000, rows = this.candidates(context, 'control');
-    let cursor = 0;
+    let cursor = 0, scanned = 0, turnStarted = performance.now();
+    const yieldIfNeeded = (): Promise<void> | null => {
+      if (scanned < 8 && performance.now() - turnStarted < 8) return null;
+      return new Promise(resolve => setImmediate(() => { scanned = 0; turnStarted = performance.now(); resolve(); }));
+    };
     // Two tasks may await I/O independently; reserve the third transport slot for commands.
     const worker = async (): Promise<void> => {
       while (cursor < rows.length && this.current(context) && Date.now() < roundDeadline) {
+        const pause = yieldIfNeeded();
+        if (pause) await pause;
+        if (!this.current(context) || Date.now() >= roundDeadline || cursor >= rows.length) return;
         const row = rows[cursor++], key = `${context.scope}:control:${row.local_id}`;
+        scanned++;
         if (!this.eligible(key) || this.controlDeadlines.has(key)) continue;
         const deadline = { until: Date.now() + 1000 };
         this.controlDeadlines.set(key, deadline);
@@ -1071,7 +1079,16 @@ export class RemoteAvailabilityPublisher {
     context = this.capture(context);
     if (!this.current(context)) return;
     if (!this.eligible(`${context.scope}:history`) || (this.historyRetry.get(`${context.scope}:history`) || 0) > Date.now()) return;
+    let scanned = 0, turnStarted = performance.now();
+    const yieldIfNeeded = (): Promise<void> | null => {
+      if (scanned < 8 && performance.now() - turnStarted < 8) return null;
+      return new Promise(resolve => setImmediate(() => { scanned = 0; turnStarted = performance.now(); resolve(); }));
+    };
     for (const row of this.candidates(context, 'history')) {
+      const pause = yieldIfNeeded();
+      if (pause) await pause;
+      if (!this.current(context)) return;
+      scanned++;
       if (this.deps.store.db.prepare('SELECT 1 FROM remote_state WHERE key=?').get(`${AvailabilityDeletion.Prefix}${row.local_id}`)) continue;
       if (!this.current(context)) return;
       const key = `${context.scope}:${row.local_id}`;
