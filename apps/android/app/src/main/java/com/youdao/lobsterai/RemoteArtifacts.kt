@@ -15,6 +15,7 @@ internal data class RemoteArtifactVersion(
     val previewKind: String? = null,
     val compatiblePreview: RemoteCompatiblePreview? = null,
     val isPreviewOnly: Boolean = false,
+    val messageId: String? = null,
 ) {
     val validatedSize: Long? get() = sizeBytes.takeIf { it.matches(Regex("^[1-9][0-9]*$")) }
         ?.toLongOrNull()?.takeIf { it in 1..256L * 1024 * 1024 }
@@ -33,6 +34,7 @@ internal data class RemoteArtifact(
     val latest: RemoteArtifactVersion?,
     val pendingVersion: String?,
     val selectedVersion: RemoteArtifactVersion?,
+    val localArtifactId: String? = null,
 ) {
     fun selected(requested: String?): RemoteArtifactVersion? =
         if (requested == null) latest else selectedVersion?.takeIf { it.version == requested }
@@ -132,6 +134,49 @@ internal object RemoteInputAttachmentPolicy {
 }
 
 internal object RemoteArtifactPolicy {
+    fun matchingManifest(block: RemoteContentBlock, sessionId: String, manifests: List<RemoteArtifact>): RemoteArtifact? {
+        val id = block.artifactId?.takeIf(String::isNotEmpty) ?: return null
+        return manifests.firstOrNull { it.sessionId == sessionId && it.id == id }
+            ?: if (block.availability == "ready") null else manifests.firstOrNull {
+                it.sessionId == sessionId && it.localArtifactId == id
+            }
+    }
+
+    fun resolve(block: RemoteContentBlock, manifest: RemoteArtifact?, messageIds: Set<String>): RemoteContentBlock {
+        if (manifest == null) return block
+        val latest = manifest.latest
+        val ready = block.availability == "ready"
+        if (ready && block.referenceMode == "pinned" && block.artifactVersion != latest?.version) return block
+        val promoted = !ready && block.reason.orEmpty().trim().lowercase() in setOf("", "upload_pending", "sync_pending") &&
+            manifest.availability == "ready" && !latest?.messageId.isNullOrEmpty() && latest?.messageId in messageIds
+        return block.copy(
+            availability = when {
+                ready || promoted -> "ready"
+                manifest.availability != "ready" -> manifest.availability
+                else -> block.availability
+            },
+            reason = when {
+                promoted -> null
+                ready -> block.reason
+                else -> manifest.reason ?: block.reason
+            },
+            artifactId = if (promoted) manifest.id else block.artifactId,
+            artifactVersion = if (promoted) latest?.version else block.artifactVersion,
+            artifactReplyMessageIds = if (promoted) messageIds else block.artifactReplyMessageIds,
+            referenceMode = if (promoted) "latest" else block.referenceMode,
+            name = (if (promoted) latest?.fileName else null) ?: block.name ?: latest?.fileName ?: manifest.name,
+            sizeBytes = (if (promoted) latest?.validatedSize?.toString() else null) ?: block.sizeBytes ?: latest?.validatedSize?.toString(),
+            mimeType = (if (promoted) latest?.mimeType else null) ?: block.mimeType ?: latest?.mimeType,
+        )
+    }
+
+    fun versionForBlock(block: RemoteContentBlock, artifact: RemoteArtifact): RemoteArtifactVersion? {
+        val requested = RemoteArtifactPresentation.requestedVersion(block.artifactVersion, block.referenceMode)
+        return artifact.selected(requested)?.takeIf { version ->
+            block.artifactReplyMessageIds?.let { version.messageId in it } != false
+        }
+    }
+
     fun enabled(server: RemoteControlCapabilities, desktop: RemoteDesktop): Boolean =
         server.projectionVersion >= 4 && server.artifactDownload && desktop.hasReadAccess &&
             "file_sync_v1" in server.capabilities && "artifact_versions_v1" in server.capabilities &&
@@ -193,15 +238,20 @@ internal object RemoteArtifactPresentation {
         Missing("文件已不可用", "该文件当前不可打开")
     }
 
-    fun displayState(availability: String?, reason: String?, syncState: String? = null): DisplayState = when {
-        availability == "ready" -> DisplayState.Ready
-        availability == "missing" -> DisplayState.Missing
-        availability == "deleted" -> DisplayState.Unavailable
-        reason == "upload_pending" || reason == "sync_pending" -> DisplayState.Syncing
-        reason == null && syncState in setOf("pending", "uploading", "validating") -> DisplayState.Syncing
-        availability == "desktop_only" && reason == null && syncState == null -> DisplayState.NotSynced
-        availability == "desktop_only" -> DisplayState.DesktopOnly
-        else -> DisplayState.Unavailable
+    fun displayState(availability: String?, reason: String?, syncState: String? = null): DisplayState {
+        val state = availability?.trim()?.lowercase()
+        val cause = reason?.trim()?.lowercase()?.ifEmpty { null }
+        val sync = syncState?.trim()?.lowercase()?.ifEmpty { null }
+        return when {
+            state == "ready" -> DisplayState.Ready
+            state == "missing" -> DisplayState.Missing
+            state == "deleted" -> DisplayState.Unavailable
+            cause == "upload_pending" || cause == "sync_pending" -> DisplayState.Syncing
+            cause == null && sync in setOf("pending", "uploading", "validating") -> DisplayState.Syncing
+            state == "desktop_only" && cause == null && sync == null -> DisplayState.NotSynced
+            state == "desktop_only" -> DisplayState.DesktopOnly
+            else -> DisplayState.Unavailable
+        }
     }
 
     fun metadataReadable(artifactId: String?, artifactVersion: String?, referenceMode: String?): Boolean =

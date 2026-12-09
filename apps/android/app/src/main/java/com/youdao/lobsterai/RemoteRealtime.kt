@@ -24,7 +24,9 @@ import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 /** One foreground socket. WS is an invalidation and replay signal; HTTP snapshots remain authoritative. */
-internal class RemoteRealtime(context: Context, private val invalidate: (String, String?, String?, String?) -> Unit) {
+internal class RemoteRealtime(context: Context,
+    private val refreshArtifact: ((String, String, String) -> Boolean)? = null,
+    private val invalidate: (String, String?, String?, String?) -> Unit) {
     private fun emit(type: String, sessionId: String?, deviceId: String?, resource: String? = null) {
         invalidate(type, sessionId, deviceId, resource)
     }
@@ -261,7 +263,19 @@ internal class RemoteRealtime(context: Context, private val invalidate: (String,
                 if (frame.optString("type") == "device.connection.changed") {
                     Log.d("LobsterRemote", "Realtime connection invalidation received")
                 }
-                if (ready) emit(frame.optString("type"), data.optString("sessionId").ifBlank { null },
+                val eventType = data.optString("eventType").ifEmpty { data.optJSONObject("event")?.optString("type") }
+                val type = if (frame.optString("type") == "session.event" && eventType == "artifact.changed")
+                    "artifact.changed" else frame.optString("type")
+                val event = data.optJSONObject("event") ?: data
+                val payload = event.optJSONObject("payload") ?: event
+                if (ready && type == "artifact.changed") {
+                    val session = data.optString("sessionId")
+                    val artifact = payload.optString("artifactId")
+                    val revision = payload.optString("revision")
+                    if (session.isNotBlank() && artifact.isNotBlank() && revision.toBigIntegerOrNull() != null &&
+                        refreshArtifact?.invoke(session, artifact, revision) == true) return
+                }
+                if (ready) emit(type, data.optString("sessionId").ifBlank { null },
                     data.optString("deviceId").ifBlank { null }, data.optString("resource").ifBlank { null })
             }
             "resync.required" -> if (ready) {

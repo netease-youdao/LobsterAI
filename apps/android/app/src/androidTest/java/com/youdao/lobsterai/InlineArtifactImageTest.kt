@@ -26,6 +26,7 @@ class InlineArtifactImageTest {
         val activity = foregroundUiTestActivity()
         val file = File.createTempFile("portrait", ".png", activity.cacheDir)
         val opened = CountDownLatch(1)
+        val shared = CountDownLatch(1)
         try {
             val bitmap = Bitmap.createBitmap(400, 600, Bitmap.Config.ARGB_8888)
             file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
@@ -33,7 +34,7 @@ class InlineArtifactImageTest {
             inst.runOnMainSync {
                 activity.setContent {
                     Column(Modifier.fillMaxWidth()) {
-                        activity.InlineArtifactImage(file, "portrait.png", { file }, { opened.countDown() })
+                        activity.InlineArtifactImage(file, "portrait.png", { file }, { opened.countDown() }, { shared.countDown() })
                     }
                 }
             }
@@ -53,6 +54,21 @@ class InlineArtifactImageTest {
             assertEquals(280f, bounds.height() / activity.resources.displayMetrics.density, 1f)
             assertTrue(target.performAction(AccessibilityNodeInfo.ACTION_CLICK))
             assertTrue(opened.await(3, TimeUnit.SECONDS))
+            assertTrue(target.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK))
+            fun shareAction(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+                if (node == null || node.text?.toString() == L10n.source("分享文件")) return node
+                return (0 until node.childCount).firstNotNullOfOrNull { shareAction(node.getChild(it)) }
+            }
+            val menuDeadline = SystemClock.uptimeMillis() + 5_000
+            var action = shareAction(inst.uiAutomation.rootInActiveWindow)
+            while (action == null && SystemClock.uptimeMillis() < menuDeadline) {
+                SystemClock.sleep(100)
+                action = shareAction(inst.uiAutomation.rootInActiveWindow)
+            }
+            var clickable = requireNotNull(action)
+            while (!clickable.isClickable) clickable = requireNotNull(clickable.parent)
+            assertTrue(clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            assertTrue(shared.await(3, TimeUnit.SECONDS))
         } finally {
             inst.runOnMainSync { activity.finish() }
             file.delete()
