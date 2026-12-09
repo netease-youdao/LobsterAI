@@ -42,6 +42,7 @@ vi.mock('../../services/ownershipBatch', () => ({
     switchScope: vi.fn(),
     setCustomizing: vi.fn(),
     toggleAgentGroupSelection: vi.fn(),
+    toggleAgentOnlySelection: vi.fn(),
     toggleTaskSelection: vi.fn(),
   },
 }));
@@ -419,5 +420,97 @@ describe('LegacyHistorySyncModal unified enable-both flow', () => {
     expect(resolveSkippedDetailsExpanded(null, eligiblePreview)).toBe(false);
     expect(resolveSkippedDetailsExpanded(true, eligiblePreview)).toBe(true);
     expect(resolveSkippedDetailsExpanded(false, eligiblePreview)).toBe(false);
+  });
+
+  test('surfaces deferred custom agents notice when eligible is false due to missing server capability', () => {
+    harness.panel = {
+      mode: LegacyBatchModalMode.Manual,
+      scope: OwnershipBatchScope.AllLegacy,
+      customizing: false,
+      selectedSessionIds: [],
+      selectedAgentIds: [],
+      loading: false,
+      committing: false,
+      preview: {
+        scope: OwnershipBatchScope.AllLegacy,
+        planId: '',
+        planVersion: '',
+        accountGeneration: '1',
+        expiresAt: Date.now() + 60_000,
+        account: { partition: 'p-1', label: 'Alice', scopeLabel: 'Personal' },
+        isEnterpriseScope: false,
+        eligible: false,
+        reason: OwnershipErrorCode.NotAssociable,
+        eligibleSessionCount: 0,
+        eligibleSubtaskCount: 0,
+        eligibleAgentCount: 0,
+        deferredAgentCount: 2,
+        skippedBusyCount: 0,
+        skippedIneligibleCount: 0,
+      },
+    };
+    const { html } = renderModal();
+    expect(html).toContain(
+      i18nService.t('cloudSyncBatchDeferredAgentsOnlyHint').replace('{count}', '2'),
+    );
+    expect(html).not.toContain(i18nService.t('cloudSyncBatchNoItems'));
+  });
+
+  test('renders agent-only label for zero-task custom agents and agent-only option for custom agents with tasks', () => {
+    harness.panel = {
+      mode: LegacyBatchModalMode.Manual,
+      scope: OwnershipBatchScope.AllLegacy,
+      customizing: true,
+      selectedSessionIds: [],
+      selectedAgentIds: ['writer'],
+      loading: false,
+      committing: false,
+      preview: {
+        scope: OwnershipBatchScope.AllLegacy,
+        planId: 'plan-custom-agents',
+        planVersion: 'v-custom-agents',
+        accountGeneration: '1',
+        expiresAt: Date.now() + 60_000,
+        account: { partition: 'p-1', label: 'Alice', scopeLabel: 'Personal' },
+        isEnterpriseScope: false,
+        eligible: true,
+        eligibleSessionCount: 1,
+        eligibleSubtaskCount: 0,
+        eligibleAgentCount: 2,
+        deferredAgentCount: 0,
+        skippedBusyCount: 0,
+        skippedIneligibleCount: 0,
+        groups: [
+          {
+            agentId: 'blog',
+            agentName: '博客自动发布',
+            isDefault: false,
+            isAnonymousAgent: true,
+            willAssociateAgent: true,
+            deferredByCapability: false,
+            taskCount: 0,
+            tasks: [],
+          },
+          {
+            agentId: 'writer',
+            agentName: '写作助手',
+            isDefault: false,
+            isAnonymousAgent: true,
+            willAssociateAgent: true,
+            deferredByCapability: false,
+            taskCount: 1,
+            tasks: [
+              { id: 'w1', title: 'Draft 1', agentId: 'writer', agentName: '写作助手', updatedAt: 200, subtaskCount: 0 },
+            ],
+          },
+        ],
+      },
+    };
+    const { html } = renderModal();
+    expect(html).toContain('博客自动发布');
+    expect(html).toContain(i18nService.t('cloudSyncBatchAgentConfigOnly'));
+    expect(html).toContain(i18nService.t('cloudSyncBatchKindAgentBadge'));
+    expect(html).toContain(i18nService.t('cloudSyncBatchAgentOnlyOption'));
+    expect(html).toContain(i18nService.t('cloudSyncBatchAgentOnlySelected'));
   });
 });

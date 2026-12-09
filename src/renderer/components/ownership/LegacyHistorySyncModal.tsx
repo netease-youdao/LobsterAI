@@ -641,7 +641,11 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
                             && preview
                             && preview.eligibleSessionCount === 0
                             && preview.eligibleAgentCount === 0
-                              ? t('cloudSyncBatchNoItems')
+                              ? (preview.deferredAgentCount > 0
+                                ? formatCount('cloudSyncBatchDeferredAgentsOnlyHint', {
+                                  count: formatCountNumber(preview.deferredAgentCount),
+                                })
+                                : t('cloudSyncBatchNoItems'))
                               : t(typeof reason === 'object' ? reason.messageKey : `ownershipError_${reason}`)}
                           </p>
                           {preview && !preview.eligible && renderSkippedDisclosure()}
@@ -733,12 +737,19 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
                                     const limit = visibleTaskLimits[group.agentId] ?? LEGACY_BATCH_GROUP_PAGE_SIZE;
                                     const visibleTasks = group.tasks.slice(0, limit);
                                     const remainingTasks = Math.max(0, group.tasks.length - visibleTasks.length);
+                                    const isAgentOnlySelected = group.willAssociateAgent
+                                      && selection.selectedTaskCount === 0
+                                      && selectedAgentSet.has(group.agentId);
                                     const countText = selection.totalTaskCount > 0
-                                      ? formatCount('cloudSyncBatchAgentGroupSelectedTasks', {
-                                        selected: formatCountNumber(selection.selectedTaskCount),
-                                        total: formatCountNumber(selection.totalTaskCount),
-                                      })
-                                      : formatCount('cloudSyncBatchAgentGroupTasks', { count: 0 });
+                                      ? (isAgentOnlySelected
+                                        ? t('cloudSyncBatchAgentOnlySelected')
+                                        : formatCount('cloudSyncBatchAgentGroupSelectedTasks', {
+                                          selected: formatCountNumber(selection.selectedTaskCount),
+                                          total: formatCountNumber(selection.totalTaskCount),
+                                        }))
+                                      : (group.willAssociateAgent
+                                        ? t('cloudSyncBatchAgentConfigOnly')
+                                        : formatCount('cloudSyncBatchAgentGroupTasks', { count: 0 }));
                                     return (
                                       <div key={group.agentId} className="space-y-1">
                                         <div className="flex items-center justify-between gap-2 rounded-lg bg-surface-raised/70 px-2.5 py-1.5 text-xs font-medium text-foreground">
@@ -771,7 +782,7 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
                                               <span className="truncate">{groupLabel}</span>
                                               {group.willAssociateAgent && (
                                                 <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[10px] text-primary">
-                                                  {t('cloudSyncBatchAgentWillLink')}
+                                                  {t(group.tasks.length === 0 ? 'cloudSyncBatchKindAgentBadge' : 'cloudSyncBatchAgentWillLink')}
                                                 </span>
                                               )}
                                             </button>
@@ -782,6 +793,19 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
                                         </div>
                                         {isExpanded && group.tasks.length > 0 && (
                                           <div className="space-y-1 pl-4">
+                                            {group.willAssociateAgent && (
+                                              <label className="flex cursor-pointer items-center justify-between gap-2 rounded px-1.5 py-1 text-xs text-secondary hover:bg-surface-raised hover:text-foreground">
+                                                <span className="flex min-w-0 items-center gap-2">
+                                                  <input
+                                                    type="checkbox"
+                                                    checked={isAgentOnlySelected}
+                                                    onChange={() => ownershipBatchService.toggleAgentOnlySelection(group.agentId)}
+                                                    className="h-3.5 w-3.5 shrink-0 rounded border-border accent-primary"
+                                                  />
+                                                  <span className="truncate">{t('cloudSyncBatchAgentOnlyOption')}</span>
+                                                </span>
+                                              </label>
+                                            )}
                                             <ul className="space-y-0.5">
                                               {visibleTasks.map(task => (
                                                 <li key={task.id}>

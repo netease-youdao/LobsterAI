@@ -92,6 +92,13 @@ describe('legacyBatchFilter', () => {
       indeterminate: false,
     });
 
+    expect(getLegacyGroupSelectionState(group, new Set(), new Set(['writer']))).toEqual({
+      selectedTaskCount: 0,
+      totalTaskCount: 2,
+      checked: false,
+      indeterminate: true,
+    });
+
     const emptyAgent = makeGroup('solo', 'Solo Agent', []);
     expect(getLegacyGroupSelectionState(emptyAgent, new Set(), new Set(['solo']))).toEqual({
       selectedTaskCount: 0,

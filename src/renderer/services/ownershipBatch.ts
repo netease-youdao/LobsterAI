@@ -587,6 +587,27 @@ export const ownershipBatchService = {
     notifyPanel();
   },
 
+  toggleAgentOnlySelection(agentId: string): void {
+    if (!panel || panel.committing || !panel.preview?.groups) return;
+    const group = panel.preview.groups.find(item => item.agentId === agentId);
+    if (!group || !group.willAssociateAgent) return;
+    const taskIds = group.tasks.map(task => task.id);
+    const selectedSet = new Set(panel.selectedSessionIds);
+    const agentSet = new Set(panel.selectedAgentIds);
+    const hasSelectedTaskInGroup = taskIds.some(id => selectedSet.has(id));
+    const isAgentOnlySelected = agentSet.has(agentId) && !hasSelectedTaskInGroup;
+    for (const id of taskIds) {
+      selectedSet.delete(id);
+    }
+    if (isAgentOnlySelected) {
+      agentSet.delete(agentId);
+    } else {
+      agentSet.add(agentId);
+    }
+    panel = { ...panel, selectedSessionIds: [...selectedSet], selectedAgentIds: [...agentSet] };
+    notifyPanel();
+  },
+
   async enableWithoutHistory(): Promise<void> {
     const current = panel;
     if (!current || current.committing || current.loading) return;
@@ -696,10 +717,18 @@ export const ownershipBatchService = {
       if (result.status === OwnershipBatchStatus.Completed && result.deferredAgentIds.length === 0) {
         panel = null;
         notifyPanel();
-        showToast(
-          i18nService.t('cloudSyncBatchCompletedToast')
-            .replace('{count}', String(result.committedSessionIds.length)),
-        );
+        const committedSessions = result.committedSessionIds.length;
+        const committedAgents = result.committedAgentIds.length;
+        const toastMessage = committedSessions > 0 && committedAgents > 0
+          ? i18nService.t('cloudSyncBatchCompletedToastWithAgents')
+            .replace('{count}', String(committedSessions))
+            .replace('{agents}', String(committedAgents))
+          : committedSessions === 0 && committedAgents > 0
+            ? i18nService.t('cloudSyncBatchCompletedToastAgentsOnly')
+              .replace('{agents}', String(committedAgents))
+            : i18nService.t('cloudSyncBatchCompletedToast')
+              .replace('{count}', String(committedSessions));
+        showToast(toastMessage);
       } else {
         panel = {
           ...current,

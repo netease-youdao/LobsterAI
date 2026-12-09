@@ -1215,8 +1215,14 @@ export class OwnershipBatchAssociationService {
 
     return [...groupMap.values()].sort((a, b) => {
       if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
-      const latestA = a.tasks[0]?.updatedAt ?? 0;
-      const latestB = b.tasks[0]?.updatedAt ?? 0;
+      const latestA = Math.max(
+        a.tasks[0]?.updatedAt ?? 0,
+        a.willAssociateAgent ? (snapshot.agentRecords.get(a.agentId)?.updatedAt ?? 0) : 0,
+      );
+      const latestB = Math.max(
+        b.tasks[0]?.updatedAt ?? 0,
+        b.willAssociateAgent ? (snapshot.agentRecords.get(b.agentId)?.updatedAt ?? 0) : 0,
+      );
       return latestB - latestA || a.agentId.localeCompare(b.agentId);
     });
   }
