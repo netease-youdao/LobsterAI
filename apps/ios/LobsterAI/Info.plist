@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>LobsterAnalyticsEnabled</key>
+	<string>$(LOBSTER_ANALYTICS_ENABLED)</string>
+	<key>LobsterAnalyticsChannel</key>
+	<string>$(LOBSTER_ANALYTICS_CHANNEL)</string>
+	<key>LobsterAPIEnvironment</key>
+	<string>$(LOBSTER_API_ENVIRONMENT)</string>
+	<key>ProfileUserAgreementURL</key>
+	<string>https://c.youdao.com/dict/hardware/law/service_agreement.html</string>
+	<key>ProfilePrivacyPolicyURL</key>
+	<string>https://c.youdao.com/dict/hardware/law/personal_information_processing.html</string>
+	<key>ProfilePersonalInformationListURL</key>
+	<string>https://c.youdao.com/dict/hardware/law/personal_information.html</string>
+	<key>ProfileThirdPartySharingListURL</key>
+	<string>https://c.youdao.com/dict/hardware/law/lobsterai-sdk.html</string>
+	<key>AppIdentifierPrefix</key>
+	<string>$(AppIdentifierPrefix)</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleDisplayName</key>
+	<string>LobsterAI</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>zh-Hans</string>
+	</array>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>lobsterai</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>lobsterai</string>
+			</array>
+		</dict>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>UILaunchStoryboardName</key>
+	<string>LaunchScreen</string>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneConfigurationName</key>
+					<string>Default Configuration</string>
+					<key>UISceneDelegateClassName</key>
+					<string>$(PRODUCT_MODULE_NAME).SceneDelegate</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
+	<key>UIRequiresFullScreen</key>
+	<true/>
+	<key>UIRequiresFullScreenIgnoredStartingWithVersion~iphone</key>
+	<string>27.1</string>
+	<key>NSCameraUsageDescription</key>
+	<string>用于聊天中拍摄和发送照片，支持 AI 图片分析处理、图片文字提取和内容总结。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于发现和连接同一网络下的服务。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>用于语音输入，将你口述的内容通过在线语音识别转换为文字，供 AI 助手理解和处理。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>用于将分享图片保存到照片图库。</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>用于聊天中发送照片或视频，供 AI 助手分析处理，以及添加问题反馈截图。</string>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+	</array>
+</dict>
+</plist>

@@ -1,0 +1,37 @@
+
+        * { box-sizing:border-box; animation:none!important; transition:none!important; }
+        html,body { margin:0; padding:0; width:540px; background:#fff; color:#30323a; overflow:hidden; }
+        body { font:18px -apple-system,BlinkMacSystemFont,sans-serif; line-height:1.85; overflow-wrap:anywhere; }
+        #capture { width:540px; padding:40px; display:flow-root; transform-origin:top left; }
+        .brand { display:flex; align-items:center; gap:8px; font-size:18px; font-weight:600; margin-bottom:22px; }
+        .logo { width:36px; height:36px; border-radius:8px; } h1 { font-size:28px; line-height:1.5; margin:0; }
+        .date { font-size:13px; color:#626570; margin:7px 0 22px; }
+        section { margin:24px 0; display:flow-root; } .question { width:fit-content; max-width:calc(100% - 18px); margin-left:auto; margin-right:0; padding:12px 14px; background:#f0f0f6; border-radius:18px 18px 4px 18px; }
+        .answer+.answer { border-top:1px solid #e5e5e9; padding-top:24px; }
+        [data-share-block]+[data-share-block] { margin-top:16px; }
+        p { margin:0 0 14px; } p:last-child { margin-bottom:0; }
+        h2,h3,h4,h5,h6 { line-height:1.4; margin:24px 0 12px; } h2 { font-size:23px; } h3 { font-size:21px; }
+        .plain,pre { white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; }
+        pre { font:14px/1.6 ui-monospace,Menlo,monospace; padding:14px; background:#f5f5f8; border-radius:10px; }
+        code { font-family:ui-monospace,Menlo,monospace; font-size:.88em; } pre code { font-size:inherit; }
+        a { color:#4547d6; overflow-wrap:anywhere; } ul,ol { padding-left:26px; }
+        blockquote { margin:14px 0; border-left:3px solid #c8cad4; padding-left:14px; }
+        table { width:100%; table-layout:fixed; border-collapse:collapse; margin:18px 0; font-size:15px; }
+        td,th { border:1px solid #dfe1e8; padding:8px; vertical-align:top; overflow-wrap:anywhere; word-break:break-word; }
+        th { background:#f3f4f7; } .table-label { font-size:13px; color:#626570; }
+        img { max-width:100%; height:auto; } .attachment { display:block; border-radius:10px; }
+        .file { padding:12px; background:#f5f5f8; border-radius:8px; }
+        details { border-left:2px solid #dfe1e8; padding-left:12px; } summary { font-weight:600; }
+        .math-inline { display:inline-block; max-width:100%; }
+        .math-inline.math-fallback { display:inline; }
+        .math-display { display:block; margin:18px 0; padding:26px 10px; background:#f7f7f9; border-radius:12px; max-width:100%; }
+        .katex-display { margin:0; text-align:center; } .katex { font-size:1.1em; }
+        /* Measure intrinsic math width; wrap only at KaTeX's legal break points. */
+        .katex-display > .katex { display:inline-block; }
+        .math-wrap > .katex, .math-wrap > .katex-display > .katex { display:inline-block; max-width:100%; }
+        .math-wrap > .katex > .katex-html, .math-wrap > .katex-display > .katex > .katex-html {
+          white-space:normal; overflow-wrap:normal; line-height:1.8;
+        }
+        .math-fallback { white-space:pre-wrap; overflow-wrap:anywhere; font-family:ui-monospace,Menlo,monospace; font-size:.9em; }
+        footer { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:30px; border-top:1px solid #e5e5e9; padding-top:14px; font-size:12px; color:#626570; }
+        .website-qr { width:78px; height:78px; flex:none; image-rendering:pixelated; }

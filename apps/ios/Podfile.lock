@@ -1,0 +1,29 @@
+PODS:
+  - Down (0.11.0)
+  - Toaster (2.3.0)
+
+DEPENDENCIES:
+  - Down (~> 0.11.0)
+  - Toaster (from `https://github.com/devxoul/Toaster.git`, branch `master`)
+
+SPEC REPOS:
+  trunk:
+    - Down
+
+EXTERNAL SOURCES:
+  Toaster:
+    :branch: master
+    :git: https://github.com/devxoul/Toaster.git
+
+CHECKOUT OPTIONS:
+  Toaster:
+    :commit: db7f2f5096b642c711dcdcedceb450382bbc5abe
+    :git: https://github.com/devxoul/Toaster.git
+
+SPEC CHECKSUMS:
+  Down: b6ba1bc985c9d2f4e15e3b293d2207766fa12612
+  Toaster: c3473963c78e8cabbf6ea6f11ad0fdaae6f54987
+
+PODFILE CHECKSUM: 00e7b05fe974b8e21cb5857e0904a8db0a106d6b
+
+COCOAPODS: 1.12.1

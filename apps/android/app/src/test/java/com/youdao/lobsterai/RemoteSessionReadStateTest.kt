@@ -1,0 +1,371 @@
+package com.youdao.lobsterai
+
+import java.time.Instant
+import java.util.concurrent.Executor
+import org.junit.Assert.*
+import org.junit.Test
+
+class RemoteSessionReadStateTest {
+    private val baseline = Instant.parse("2026-10-27T00:00:00Z")
+    private fun session(id: String = "s", status: String = "succeeded", seq: String = "10", run: String = "r", version: String = "2") =
+        RemoteSessionSummary(id, "d", "Computer", "Task", "", "", status, runId = run,
+            runFinishedAt = "2026-10-27T00:01:00Z", runStatusVersion = version, controlVersion = "2", latestSeq = seq)
+    private fun message(id: String = "m", ordinal: String = "2") = RemoteMessageItem(id, ordinal, "1", "assistant", "answer", false,
+        status = "complete", contentState = "complete", runId = "r")
+    private fun state() = RemoteSessionReadState(baseline)
+
+    @Test fun firstInstallDoesNotFloodHistoricalCompletions() {
+        val state = state()
+        state.observe(session().copy(runFinishedAt = "2026-10-26T00:00:00Z"))
+        state.observe(session("equal").copy(runFinishedAt = baseline.toString()))
+        state.observe(session("unknown").copy(runFinishedAt = "bad"))
+        assertTrue(state.unreadIDs.isEmpty())
+        state.observe(session("new"))
+        assertEquals(setOf("new"), state.unreadIDs)
+    }
+
+    @Test fun firstLegacyCompletionUsesCreationEvidenceAndStaysReadAfterOpening() {
+        val state = state()
+        val old = session("old").copy(runStatus = null, runId = null, runFinishedAt = null,
+            localStatus = "completed", createdAt = baseline.minusSeconds(1).toString(),
+            updatedAt = baseline.plusSeconds(5).toString())
+        val local = old.copy(id = "local")
+        state.observe(old)
+        state.observe(old.copy(id = "new", createdAt = baseline.plusSeconds(1).toString()))
+        state.observe(session("newRun").copy(runFinishedAt = null, runStartedAt = baseline.plusSeconds(1).toString()))
+        state.observe(local, locallyCreated = true)
+        assertEquals(setOf("new", "newRun", "local"), state.unreadIDs)
+        state.observe(local, read = true)
+        state.observe(local, locallyCreated = true)
+        assertFalse("local" in state.unreadIDs)
+    }
+
+    @Test fun addingRunDetailsToAnAcknowledgedLegacyResultKeepsItRead() {
+        for ((local, terminal) in listOf("completed" to "succeeded", "error" to "failed")) {
+            val state = state()
+            val full = session(status = terminal).copy(runPresence = RemoteRunPresence.PRESENT)
+            val legacy = full.copy(runStatus = null, runId = null, runStatusVersion = null,
+                runPresence = RemoteRunPresence.MISSING, localStatus = local)
+            state.observe(legacy)
+            state.observe(legacy, read = true)
+            state.observe(full)
+            assertEquals(full.runId, state.entries[full.id]?.runId)
+            assertTrue(state.unreadIDs.isEmpty())
+            assertTrue(state.failedUnreadIDs.isEmpty())
+        }
+    }
+
+    @Test fun observedRunningCompletionAndNewRunRequireAReadAgain() {
+        val state = state()
+        state.observe(session(status = "running", version = "1"))
+        state.observe(session().copy(runFinishedAt = null))
+        assertEquals(setOf("s"), state.unreadIDs)
+        state.observe(session(), read = true)
+        assertTrue(state.unreadIDs.isEmpty())
+        assertNull(state.observe(session()))
+        val next = session(run = "r2", status = "running", seq = "20", version = "1").copy(controlVersion = "3")
+        state.observe(next)
+        state.observe(next.copy(runStatus = "succeeded", runStatusVersion = "2"))
+        assertEquals(setOf("s"), state.unreadIDs)
+        assertNull(state.observe(session(), read = true))
+        assertEquals(setOf("s"), state.unreadIDs)
+    }
+
+    @Test fun failedCancelledAndRunningTasksHaveNoCompletionDot() {
+        for (status in listOf("failed", "cancelled", "interrupted", "rejected", "running", "queued")) {
+            val state = state()
+            state.observe(session(status = status))
+            assertTrue(status, state.unreadIDs.isEmpty())
+        }
+    }
+
+    @Test fun abnormalTerminationHasIndependentWatermarkAndClearsWhenViewedOrRetried() {
+        for (status in listOf("failed", "interrupted", "timed_out")) {
+            val state = state()
+            val failure = session(status = status)
+            state.observe(failure)
+            assertEquals(setOf("s"), state.failedUnreadIDs)
+            assertTrue(state.unreadIDs.isEmpty())
+            assertTrue(RemoteSessionReadState.canMarkDisplayed(failure, emptyList(), "10", true, true, false))
+            state.observe(failure, read = true)
+            assertTrue(state.failedUnreadIDs.isEmpty())
+            val retry = session(run = "r2", seq = "11", version = "1", status = "running")
+            state.observe(retry)
+            state.observe(retry.copy(runStatus = status, runStatusVersion = "2"))
+            assertEquals(setOf("s"), state.failedUnreadIDs)
+            state.observe(retry.copy(runId = "r3", latestSeq = "12"))
+            assertTrue(state.failedUnreadIDs.isEmpty())
+        }
+    }
+
+    @Test fun delayedAndMalformedSummariesCannotRegressACompletion() {
+        val state = state()
+        state.observe(session())
+        listOf(session(status = "running"), session(seq = "9"), session(version = "1"),
+            session().copy(controlVersion = "bad"), session(seq = "-1"), session(version = "bad"),
+            session().copy(runId = null), session().copy(deviceId = "other"), session(run = "old")).forEach {
+            assertNull(state.observe(it))
+        }
+        assertEquals(setOf("s"), state.unreadIDs)
+    }
+
+    @Test fun sequenceOnlyUpdatesDoNotWriteAndHugeDecimalVersionsRemainOrdered() {
+        val state = state()
+        state.observe(session())
+        assertNull(state.observe(session(seq = "9999999999999999999999999999999999999999")))
+        assertEquals("10", state.entries["s"]?.latestSeq)
+        assertEquals(1, RemoteSessionReadState.compare("10000000000000000000000000000000000000000", "9999999999999999999999999999999999999999"))
+        assertEquals(0, RemoteSessionReadState.compare("0002", "2"))
+        assertNull(RemoteSessionReadState.decimal("٢"))
+    }
+
+    @Test fun paginationAndEmptyRefreshNeverRemoveUnreadSessions() {
+        val state = state()
+        (1..50).forEach { state.observe(session(it.toString())) }
+        (1..5).forEach { state.observe(session(it.toString()), read = true) }
+        assertEquals(45, state.unreadIDs.size)
+        assertTrue("50" in state.unreadIDs)
+    }
+
+    @Test fun displayedCacheCannotCreateReadStateOrAcknowledgeUnobservedRun() {
+        val state = state()
+        assertNull(state.observe(session(), read = true))
+        state.observe(session(status = "running", version = "1"))
+        assertNull(state.observe(session(), read = true))
+    }
+
+    @Test fun legacyCompletionRequiresObservedTransition() {
+        val state = state()
+        val legacy = session().copy(runId = null, runStatus = null, runStatusVersion = null, localStatus = "running")
+        state.observe(legacy)
+        state.observe(legacy.copy(localStatus = "completed", controlVersion = "3"))
+        assertEquals(setOf("s"), state.unreadIDs)
+    }
+
+    private fun displayed(messages: List<RemoteMessageItem> = listOf(message()), visible: Boolean = true,
+                          foreground: Boolean = true, partial: Boolean = false, seq: String? = "10",
+                          loaded: Boolean = false) = RemoteSessionReadState.canMarkDisplayed(
+        session(), messages, seq, visible, foreground, partial) { loaded }
+
+    @Test fun backgroundHiddenPartialOrStaleContentCannotBeMarkedRead() {
+        assertTrue(displayed())
+        assertFalse(displayed(visible = false))
+        assertFalse(displayed(foreground = false))
+        assertFalse(displayed(partial = true))
+        assertFalse(displayed(seq = "9"))
+        assertFalse(displayed(seq = null))
+        assertFalse(displayed(seq = "bad"))
+        assertFalse(displayed(emptyList()))
+    }
+
+    @Test fun partialLegacyReplyRequiresCompletionOrCurrentRunEvidence() {
+        val reply = message().copy(runId = null)
+        val legacy = session().copy(runId = null, runStatus = null, runPresence = RemoteRunPresence.EXPLICIT_NULL,
+            localStatus = "completed")
+        fun readable(summary: RemoteSessionSummary, result: RemoteMessageItem = reply,
+                     earlier: List<RemoteMessageItem> = emptyList()) = RemoteSessionReadState.canMarkDisplayed(
+            summary, earlier + result, "10", true, true, true, result)
+        assertTrue(readable(legacy))
+        assertFalse(readable(legacy.copy(runPresence = RemoteRunPresence.MISSING)))
+        assertFalse(readable(legacy.copy(localStatus = "running")))
+        assertFalse(readable(session()))
+        assertTrue(readable(session(), earlier = listOf(message("user","1").copy(role = "user"))))
+        val started = session().copy(runStartedAt = "2026-10-27T00:00:00Z")
+        assertTrue(readable(started, reply.copy(createdAt = "2026-10-27T00:00:01Z")))
+        assertFalse(readable(started, reply.copy(createdAt = "2026-10-26T23:59:59Z")))
+    }
+
+    @Test fun partialViewCanAcknowledgeOnlyTheVerifiedVisibleReply() {
+        val reply = message()
+        fun canRead(messages: List<RemoteMessageItem>, foreground: Boolean = true) =
+            RemoteSessionReadState.canMarkDisplayed(session(), messages, "10", true, foreground, true, reply)
+        assertEquals(reply, RemoteSessionReadState.latestReplyOnPage(listOf(reply, message().copy(role = "tool"))))
+        assertNull(RemoteSessionReadState.latestReplyOnPage(listOf(reply, message().copy(isReference = true))))
+        assertNull(RemoteSessionReadState.latestReplyOnPage(listOf(reply, message().copy(role = "user"))))
+        assertTrue(canRead(listOf(reply)))
+        assertFalse(canRead(listOf(reply), foreground = false))
+        assertFalse(canRead(listOf(reply.copy(revision = "2"))))
+        assertFalse(canRead(listOf(reply, message("newer", "3").copy(isReference = true))))
+    }
+
+    @Test fun unreadBodyReferenceMustLoadAndStreamingCannotAcknowledge() {
+        val ref = RemoteReplyContentReference("content", "1", "10", "hash", "markdown")
+        val response = message().copy(blocks = listOf(RemoteContentBlock("markdown", null, null, contentRef = ref)))
+        assertFalse(displayed(listOf(response)))
+        assertTrue(displayed(listOf(response), loaded = true))
+        assertFalse(displayed(listOf(message().copy(status = "streaming"))))
+        assertFalse(displayed(listOf(message().copy(contentState = "desktop_only"))))
+        assertFalse(displayed(listOf(message(), message("ref", "3").copy(isReference = true))))
+    }
+
+    @Test fun oldRunThinkingToolOnlyAndOldAnswerDoNotCount() {
+        assertFalse(displayed(listOf(message().copy(runId = "old"))))
+        assertFalse(displayed(listOf(message(), message("user", "3").copy(role = "user"))))
+        assertFalse(displayed(listOf(message().copy(ordinal = "bad"))))
+        for (type in listOf("thinking", "tool")) {
+            assertFalse(displayed(listOf(message().copy(blocks = listOf(RemoteContentBlock(type, "working", null))))))
+        }
+        assertTrue(displayed(listOf(message().copy(blocks = listOf(RemoteContentBlock("artifact", null, null, artifactId = "a"))))))
+    }
+
+    private class Queue : Executor {
+        val tasks = ArrayDeque<Runnable>()
+        override fun execute(command: Runnable) { tasks.addLast(command) }
+        fun drain() { while (tasks.isNotEmpty()) tasks.removeFirst().run() }
+    }
+    private class Store : RemoteSessionReadStoring {
+        val states = mutableMapOf<String, RemoteSessionReadState>()
+        var loads = 0
+        var writes = 0
+        var failSave = false
+        var failLoad = false
+        var failDelete = false
+        override fun load(scope: String): RemoteSessionReadState {
+            check(!failLoad)
+            loads++
+            val saved = states[scope] ?: return RemoteSessionReadState()
+            return RemoteSessionReadState(saved.baseline, saved.entries.toMutableMap())
+        }
+        override fun save(scope: String, baseline: Instant, entries: List<RemoteSessionReadState.Entry>) {
+            check(!failSave)
+            writes++
+            val state = states.getOrPut(scope) { RemoteSessionReadState(baseline) }
+            entries.forEach { state.entries[it.sessionId] = it }
+        }
+        override fun delete(scope: String, sessionId: String?, deviceId: String?) {
+            check(!failDelete)
+            if (sessionId == null && deviceId == null) states.remove(scope)
+            else states[scope]?.entries?.values?.removeAll { (sessionId == null || it.sessionId == sessionId) && (deviceId == null || it.deviceId == deviceId) }
+        }
+    }
+
+    @Test fun readWriteQueuesImmediatelyWithoutMainThreadCallbacksAndSurvivesReset() {
+        val store = Store(); val queue = Queue(); val tracker = RemoteSessionReadTracker(store, queue)
+        tracker.configure("owner")
+        tracker.observe("owner", listOf(session()), baseline.toString())
+        tracker.markDisplayed("owner", session())
+        tracker.configure(null)
+        queue.drain()
+        assertFalse(store.states["owner"]!!.entries["s"]!!.unread)
+        assertTrue(tracker.unreadIDs.value.isEmpty())
+    }
+
+    @Test fun newerReadSupersedesFailedUnreadWrite() {
+        val store = Store(); val tracker = RemoteSessionReadTracker(store, Executor { it.run() })
+        tracker.configure("owner")
+        store.failSave = true
+        tracker.observe("owner", listOf(session()), baseline.toString())
+        tracker.markDisplayed("owner", session())
+        store.failSave = false
+        tracker.retryPersistence()
+        assertFalse(store.states["owner"]!!.entries["s"]!!.unread)
+        val writes = store.writes
+        tracker.observe("owner", listOf(session(seq = "11")), baseline.toString())
+        assertEquals(writes, store.writes)
+    }
+
+    @Test fun scopeSwitchDoesNotPublishOrAcknowledgeOtherAccounts() {
+        val store = Store(); val queue = Queue(); val tracker = RemoteSessionReadTracker(store, queue)
+        tracker.configure("A")
+        tracker.observe("A", listOf(session()), baseline.toString())
+        tracker.configure("B")
+        tracker.markDisplayed("A", session())
+        queue.drain()
+        assertTrue(tracker.unreadIDs.value.isEmpty())
+        assertTrue(store.states["A"]!!.entries["s"]!!.unread)
+        tracker.configure("A"); queue.drain()
+        assertEquals(setOf("s"), tracker.unreadIDs.value)
+    }
+
+    @Test fun revokeOrDeleteCannotResurrectDirtyUnreadWrites() {
+        val store = Store(); val tracker = RemoteSessionReadTracker(store, Executor { it.run() })
+        tracker.configure("owner"); store.failSave = true
+        tracker.observe("owner", listOf(session(), session("other").copy(deviceId = "d2")), baseline.toString())
+        tracker.forget("owner", deviceId = "d")
+        store.failSave = false; tracker.retryPersistence()
+        assertEquals(setOf("other"), tracker.unreadIDs.value)
+        assertNull(store.states["owner"]?.entries?.get("s"))
+        tracker.forget("owner"); tracker.configure(null)
+        assertNull(store.states["owner"])
+    }
+
+    @Test fun storageLoadFailureOnlyDisablesIndicatorsAndInvalidClockDoesNotCreateBaseline() {
+        val store = Store(); store.failLoad = true
+        val tracker = RemoteSessionReadTracker(store, Executor { it.run() })
+        tracker.configure("owner"); tracker.observe("owner", listOf(session()), baseline.toString())
+        assertTrue(tracker.unreadIDs.value.isEmpty()); assertEquals(0, store.writes)
+        store.failLoad = false; tracker.configure(null); tracker.configure("owner")
+        tracker.observe("owner", listOf(session()), "bad")
+        assertEquals(0, store.writes)
+    }
+    @Test fun replacementClientCannotRestoreUnreadAfterOldClientMarksRead() {
+        val store = Store(); val queue = Queue(); val old = RemoteSessionReadTracker(store, queue)
+        old.configure("A"); old.observe("A", listOf(session()), baseline.toString()); queue.drain()
+        val replacement = old.newClient()
+        replacement.configure("A"); queue.drain()
+        store.failSave = true
+        old.markDisplayed("A", session()); old.configure(null); queue.drain()
+        assertTrue(replacement.unreadIDs.value.isEmpty())
+        store.failSave = false
+        replacement.observe("A", listOf(session()), baseline.toString()); queue.drain()
+        assertFalse(store.states["A"]!!.entries["s"]!!.unread)
+        assertTrue(replacement.unreadIDs.value.isEmpty())
+    }
+
+    @Test fun failedDeletionRetriesWithoutRestoringUnreadAndLoadFailureCanRecover() {
+        val store = Store(); val tracker = RemoteSessionReadTracker(store, Executor { it.run() })
+        store.failLoad = true; tracker.configure("A")
+        store.failLoad = false; tracker.retryPersistence()
+        tracker.observe("A", listOf(session()), baseline.toString())
+        assertEquals(setOf("s"), tracker.unreadIDs.value)
+        store.failDelete = true; tracker.forget("A", sessionId = "s")
+        assertTrue(tracker.unreadIDs.value.isEmpty())
+        store.failDelete = false; tracker.retryPersistence()
+        assertTrue(store.states["A"]!!.entries.isEmpty())
+    }
+
+    @Test fun inactiveCleanCachesAreEvictedAndReloadFromDiskWithoutLosingRead() {
+        val store = Store(); val events = mutableListOf<String>()
+        val tracker = RemoteSessionReadTracker(store, Executor { it.run() }, reportEvent = { events.add(it) })
+        repeat(12) {
+            val scope = "owner-$it"
+            tracker.configure(scope)
+            tracker.observe(scope, listOf(session()), baseline.toString())
+            tracker.markDisplayed(scope, session())
+        }
+        val loads = store.loads
+        tracker.configure("owner-0")
+        assertEquals(loads + 1, store.loads)
+        assertTrue(tracker.unreadIDs.value.isEmpty())
+        assertTrue(events.any { it.startsWith("cache_evicted") })
+        assertTrue(events.none { it.contains("owner-") || it.contains("Task") })
+    }
+
+    @Test fun inactiveDirtyCacheIsRetainedUntilWriteCanBeRetried() {
+        val store = Store(); val tracker = RemoteSessionReadTracker(store, Executor { it.run() })
+        tracker.configure("unsaved"); store.failSave = true
+        tracker.observe("unsaved", listOf(session()), baseline.toString())
+        store.failSave = false
+        repeat(12) { tracker.configure("other-$it") }
+        tracker.configure("unsaved"); tracker.retryPersistence()
+        assertTrue(store.states["unsaved"]!!.entries["s"]!!.unread)
+    }
+
+    @Test fun badgeDiagnosticsDescribeCompletionReadAndScopeResetWithoutChangingReadState() {
+        val events = mutableListOf<BadgeDiagnostic>()
+        val tracker = RemoteSessionReadTracker(Store(), Executor { it.run() }, reportDiagnostic = { events.add(it) })
+        tracker.configure("private-scope")
+        tracker.observe("private-scope", listOf(session()), baseline.toString())
+        assertEquals(1, tracker.unreadIDs.value.size)
+        tracker.markDisplayed("private-scope", session())
+        assertTrue(tracker.unreadIDs.value.isEmpty())
+        tracker.configure(null)
+        val completed = events.first { it.reason == BadgeDiagnostic.Reason.COMPLETION_OBSERVED }
+        assertEquals(0, completed.previous); assertEquals(1, completed.count)
+        val read = events.first { it.reason == BadgeDiagnostic.Reason.MARKED_READ }
+        assertEquals(1, read.previous); assertEquals(0, read.count)
+        assertEquals(BadgeDiagnostic.Reason.SCOPE_CHANGED, events.last().reason)
+        assertTrue(events.none { it.fields.contains("private-scope") })
+    }
+
+}

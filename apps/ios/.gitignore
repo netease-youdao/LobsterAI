@@ -1,0 +1,12 @@
+.DS_Store
+.bundle/
+DerivedData/
+build/
+Pods/
+vendor/bundle/
+*.xcuserstate
+xcuserdata/
+*.xcuserdatad/
+*.xcworkspace/xcuserdata/
+/Config/Local.xcconfig
+/Config/Local-Info.plist

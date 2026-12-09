@@ -151,6 +151,10 @@ flowchart LR
 
 ## Build and package
 
+For the iOS client, see the [Xcode setup and simulator instructions](apps/ios/README.md).
+
+For Android, see the [Android build and test instructions](apps/android/README.md).
+
 ### Prerequisites
 
 - Node.js `>=24.15.0 <25`

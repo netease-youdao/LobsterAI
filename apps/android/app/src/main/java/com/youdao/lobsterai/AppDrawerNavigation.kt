@@ -1,0 +1,14 @@
+package com.youdao.lobsterai
+
+/** Shared sidebar destinations; a history drill-down keeps native back semantics. */
+internal object AppDrawerNavigation {
+    fun showsMenu(route: String, detailFromHistory: Boolean = false): Boolean =
+        route in setOf("HOME", "DEVICES") ||
+            route == "SESSION_DETAIL" && !detailFromHistory
+
+    fun selectedMenu(route: String, detailFromHistory: Boolean = false): String? = when (route) {
+        "HOME", "SESSIONS", "DEVICES" -> route
+        "SESSION_DETAIL" -> if (detailFromHistory) "SESSIONS" else null
+        else -> null
+    }
+}

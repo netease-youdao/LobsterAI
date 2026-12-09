@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="com.hihonor.android.launcher.permission.CHANGE_BADGE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Account SDKs declare optional device/location and legacy shared-storage access.
+         LobsterAI uses SMS-code login, system pickers and app-owned storage instead. -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" tools:node="remove" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" tools:node="remove" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" tools:node="remove" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" tools:node="remove" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" tools:node="remove" />
+    <uses-permission android:name="android.permission.MOUNT_UNMOUNT_FILESYSTEMS" tools:node="remove" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+    <queries>
+        <package android:name="com.heytap.openid" />
+        <package android:name="com.hihonor.android.launcher" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.HOME" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.DEFAULT" />
+            <data android:scheme="content" android:mimeType="*/*" />
+        </intent>
+    </queries>
+    <application android:name=".LobsterApplication" android:allowBackup="false" android:extractNativeLibs="true"
+        android:icon="@mipmap/ic_launcher" android:label="LobsterAI"
+        android:localeConfig="@xml/locales_config"
+        android:roundIcon="@mipmap/ic_launcher_round" android:theme="@style/LobsterTheme" android:usesCleartextTraffic="false"
+        tools:replace="android:label,android:allowBackup">
+        <service android:name=".RemoteBackgroundSyncService" android:exported="false"
+            android:stopWithTask="true" android:foregroundServiceType="shortService" />
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+        <activity android:name=".ConversationShareSaveActivity" android:exported="false"
+            android:screenOrientation="portrait" android:theme="@style/LobsterTheme" />
+        <activity android:name=".RemoteFilePreviewActivity" android:exported="false"
+            android:enableOnBackInvokedCallback="true"
+            android:theme="@style/LobsterTranslucentTheme" />
+        <activity android:name=".ConsentActivity" android:exported="false"
+            android:theme="@style/LobsterTheme" />
+        <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait"
+            android:enableOnBackInvokedCallback="true"
+            android:theme="@style/LobsterLaunchTheme"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
