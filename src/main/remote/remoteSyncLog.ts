@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 
-import { RemoteSyncConflict } from '../../shared/remote/constants';
+import { RemoteConnectionReason, RemoteSyncConflict } from '../../shared/remote/constants';
 import { RemoteInputReason } from '../../shared/remote/input';
 import { RemoteQuestion } from '../../shared/remote/questions';
 import { RemoteReply } from '../../shared/remote/reply';
@@ -9,7 +9,7 @@ import { RemoteDeletionReason } from './remoteDeletionSyncPolicy';
 import { RemoteLiveEncodingError } from './remoteLiveMetadata';
 import { enqueueRemoteLog } from './remoteLogSink';
 import { remoteTransportErrorMetadata } from './remoteNetworkError';
-import { RemoteNetworkFailure } from './remoteNetworkProtocol';
+import { RemoteNetworkFailure, RemoteSocketCloseReason, RemoteSocketStage, remoteTransportSystemCode } from './remoteNetworkProtocol';
 import { RecoveryImmutableErrors } from './remoteSyncRecoveryPolicy';
 
 /** Diagnostic metadata only. Never pass raw requests, responses or errors to the logger. */
@@ -41,6 +41,7 @@ const validationMessages = new Set([
   'REMOTE_CONTROL_ADOPTION_EVIDENCE_MISSING',
   'REMOTE_CONTROL_RECONCILIATION_INVALID',
   'REMOTE_CONTROL_DELETION_EVIDENCE_MISSING',
+  'Remote ticket URL origin is not trusted',
 ]);
 const object = (value: unknown): Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {};
 const id = (value: unknown): string | null => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/u.test(value) ? value : null;
@@ -160,15 +161,22 @@ function remoteOperationMetadata(pathname: string, raw: unknown): Record<string,
     exactSourcePrefix: sequence(body.exactSourcePrefix), resolvedSourceSeq: sequence(body.resolvedSourceSeq) };
 }
 
+export const RemoteConnectionDiagnostic = {
+  Event: 'remote.connection.changed',
+} as const;
 export const RemoteInputDiagnostic = {
   Event: 'remote.input.preparation',
   SizeMismatch: 'CONTENT_SIZE_MISMATCH', HashMismatch: 'CONTENT_HASH_MISMATCH',
   DownloadRejected: 'ASSET_DOWNLOAD_REJECTED', ImageInvalid: 'IMAGE_DECODE_INVALID',
 } as const;
-const inputStages = new Set(['download', 'validate', 'decode', 'write', 'local_commit', 'local_ready', 'server_ready', 'prepare', 'transport', 'response', 'local_classification', 'persist']);
+const inputStages = new Set([
+  'download', 'validate', 'decode', 'write', 'local_commit', 'local_ready', 'server_ready',
+  'prepare', 'transport', 'response', 'local_classification', 'persist',
+  ...Object.values(RemoteSocketStage),
+]);
 const diagnosticEvents = new Set([
   RemoteInputDiagnostic.Event,
-  'remote.connection.changed', 'remote.request.completed', 'remote.record.quarantined', 'remote.record.probe', 'remote.record.recovered',
+  RemoteConnectionDiagnostic.Event, 'remote.request.completed', 'remote.record.quarantined', 'remote.record.probe', 'remote.record.recovered',
   'remote.publication.sealed', 'remote.publication.acknowledged', 'remote.publication.unknown',
   'remote.sync.round', 'remote.sync.task_deferred', 'remote.history.recovery_started', 'remote.history.committed', 'remote.history.deferred',
   'remote.worker.exit', 'remote.worker.restart', 'remote.worker.circuit_changed',
@@ -179,9 +187,11 @@ const diagnosticEvents = new Set([
 ]);
 const diagnosticIds = new Set(['requestId','connectionId','connectionGeneration','generation','targetId','deviceId','localSessionId','sessionId','commandId','runId','operationId','writerGeneration','objectId','revision','jobId','transitionId','preparationId','assetId','transportRequestId']);
 const diagnosticEncodingNumbers = new Set(['encoderVersion','rawMetadataBytes','normalizedMetadataBytes']);
-const diagnosticNumbers = new Set(['routeEpoch','apiVersion','httpStatus','durationMs','elapsedMs','count','bytes','retryAttempt','nextRetryAt','retryAfterMs','scanned','processed','isolated','firstSeenAt','lastSeenAt','actualBytes','expectedBytes']);
+const diagnosticNumbers = new Set(['routeEpoch','apiVersion','httpStatus','closeCode','durationMs','elapsedMs','count','bytes','retryAttempt','nextRetryAt','retryAfterMs','scanned','processed','isolated','firstSeenAt','lastSeenAt','actualBytes','expectedBytes']);
+const diagnosticBooleans = new Set(['wasClean', 'opened']);
+const diagnosticConnectionReasons = new Set<string>(Object.values(RemoteConnectionReason));
 const diagnosticValues = new Set(['desktop','mobile','im','cron','control','live','history','files','transport','success','failed','unknown','deferred','corrupt','active','ready','blocked','fencing','stopping','validating','recovery_required','prepared','executing','applied','rejected','accepted','superseded','starting','running','waiting_approval','waiting_local','waiting_user','succeeded','cancelled','interrupted','complete','error']);
-const diagnosticReasons = new Set([...Object.values(RemoteDeletionReason), ...Object.values(RemoteInputReason), RemoteInputDiagnostic.SizeMismatch, RemoteInputDiagnostic.HashMismatch, RemoteInputDiagnostic.DownloadRejected, RemoteInputDiagnostic.ImageInvalid, 'LOCAL_IO_FAILED', 'FILE_OPERATION_FAILED','RECORD_INVALID','ENCODING_FAILED','STORAGE_UNAVAILABLE','REQUEST_FAILED','CONTEXT_CHANGED','EXECUTION_UNKNOWN','DEPENDENCY_UNAVAILABLE','STATE_CHANGED','REMOTE_AVAILABILITY_RECORD_INVALID']);
+const diagnosticReasons = new Set([...Object.values(RemoteDeletionReason), ...Object.values(RemoteInputReason), ...Object.values(RemoteSocketCloseReason), RemoteInputDiagnostic.SizeMismatch, RemoteInputDiagnostic.HashMismatch, RemoteInputDiagnostic.DownloadRejected, RemoteInputDiagnostic.ImageInvalid, 'LOCAL_IO_FAILED', 'FILE_OPERATION_FAILED','RECORD_INVALID','ENCODING_FAILED','STORAGE_UNAVAILABLE','REQUEST_FAILED','CONTEXT_CHANGED','EXECUTION_UNKNOWN','DEPENDENCY_UNAVAILABLE','STATE_CHANGED','REMOTE_AVAILABILITY_RECORD_INVALID']);
 const diagnosticWindows = new Map<string, { at: number; count: number }>();
 /** Never let diagnostic output or an injected logger change a committed business result. */
 export function remoteLogMessage(level: 'debug' | 'warn' | 'error' | 'info', message: string, fields: Record<string, unknown>): void {
@@ -202,16 +212,20 @@ export function remoteDiagnosticLog(event: string, fields: Record<string, unknow
     if (diagnosticIds.has(key)) { const safe = key === 'requestId' || key === 'transportRequestId' ? remoteSyncRequestId(value) : id(value); if (safe) clean[key] = safe; }
     else if (diagnosticEncodingNumbers.has(key) && typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 1024 * 1024 * 1024) clean[key] = value;
     else if (diagnosticNumbers.has(key) && typeof value === 'number' && Number.isFinite(value) && value >= 0) clean[key] = value;
+    else if (diagnosticBooleans.has(key) && typeof value === 'boolean') clean[key] = value;
     else if (['origin','lane','status','result'].includes(key) && typeof value === 'string' && diagnosticValues.has(value)) clean[key] = value;
     else if (key === 'stage' && typeof value === 'string' && inputStages.has(value)) clean[key] = value;
     else if (key === 'reason' && typeof value === 'string' && diagnosticReasons.has(value)) clean[key] = value;
+    else if (key === 'connectionReason' && typeof value === 'string' && diagnosticConnectionReasons.has(value)) clean[key] = value;
+    else if (key === 'transportSystemCode') { const code = remoteTransportSystemCode(value); if (code) clean[key] = code; }
     else if (key === 'routeTemplate' && typeof value === 'string' && diagnosticRouteTemplates.has(value)) clean[key] = value;
     else if (key === 'method' && ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(String(value))) clean[key] = value;
     else if (key === 'error') clean.error = remoteSyncErrorMetadata(value);
   }
   if (level === 'warn' || event === 'remote.record.quarantined') {
     const key = createHash('sha256').update(JSON.stringify({ event, routeEpoch: clean.routeEpoch, targetId: clean.targetId, deviceId: clean.deviceId,
-      lane: clean.lane, routeTemplate: clean.routeTemplate, method: clean.method, apiVersion: clean.apiVersion, error: clean.error && {
+      lane: clean.lane, routeTemplate: clean.routeTemplate, method: clean.method, apiVersion: clean.apiVersion,
+      closeCode: clean.closeCode, httpStatus: clean.httpStatus, transportSystemCode: clean.transportSystemCode, error: clean.error && {
         code: object(clean.error).code, httpStatus: object(clean.error).httpStatus, validation: object(clean.error).validation,
         reason: object(clean.error).reason, authFailureKind: object(clean.error).authFailureKind }, sessionId: clean.localSessionId ?? clean.sessionId,
       preparationId: clean.preparationId, assetId: clean.assetId, stage: clean.stage,

@@ -46,6 +46,7 @@ vi.mock('./remoteSettings', () => ({
   },
 }));
 
+import { i18nService } from './i18n';
 import {
   EnableRemoteCloudSyncOutcome,
   LegacyBatchModalMode,
@@ -638,6 +639,54 @@ describe('ownershipBatchService', () => {
     ownershipBatchService.toggleTaskSelection('w1');
     expect(ownershipBatchService.getPanelSnapshot()?.selectedSessionIds).toEqual([]);
     expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual([]);
+
+    // Toggle agent-only selection -> keeps tasks empty while selecting only writer
+    ownershipBatchService.toggleAgentOnlySelection('writer');
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedSessionIds).toEqual([]);
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual(['writer']);
+
+    // Toggling agent-only again deselects writer cleanly
+    ownershipBatchService.toggleAgentOnlySelection('writer');
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedSessionIds).toEqual([]);
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual([]);
+
+    // Switching from full group selection to agent-only clears group tasks and retains writer
+    ownershipBatchService.toggleAgentGroupSelection('writer');
+    ownershipBatchService.toggleAgentOnlySelection('writer');
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedSessionIds).toEqual([]);
+    expect(ownershipBatchService.getPanelSnapshot()?.selectedAgentIds).toEqual(['writer']);
+  });
+
+  it('shows agent-specific completion toast when committing custom agents without tasks or alongside tasks', async () => {
+    commitBatch.mockResolvedValueOnce({
+      success: true,
+      data: makeCommitResult({
+        committedSessionIds: [],
+        committedAgentIds: ['blog-publisher'],
+      }),
+    });
+    await ownershipBatchService.openBatch({ mode: LegacyBatchModalMode.Manual });
+    await ownershipBatchService.commit();
+    const firstToast = dispatchEvent.mock.calls[dispatchEvent.mock.calls.length - 1]?.[0] as CustomEvent<{ message: string }> | undefined;
+    expect(firstToast?.detail.message).toBe(
+      i18nService.t('cloudSyncBatchCompletedToastAgentsOnly').replace('{agents}', '1'),
+    );
+
+    commitBatch.mockResolvedValueOnce({
+      success: true,
+      data: makeCommitResult({
+        committedSessionIds: ['s1', 's2'],
+        committedAgentIds: ['blog-publisher'],
+      }),
+    });
+    await ownershipBatchService.openBatch({ mode: LegacyBatchModalMode.Manual });
+    await ownershipBatchService.commit();
+    const secondToast = dispatchEvent.mock.calls[dispatchEvent.mock.calls.length - 1]?.[0] as CustomEvent<{ message: string }> | undefined;
+    expect(secondToast?.detail.message).toBe(
+      i18nService.t('cloudSyncBatchCompletedToastWithAgents')
+        .replace('{count}', '2')
+        .replace('{agents}', '1'),
+    );
   });
 
   it('coalesces concurrent refreshSummary calls while allowing forced refreshes', async () => {

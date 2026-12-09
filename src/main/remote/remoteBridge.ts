@@ -51,7 +51,7 @@ import { LEGACY_IMPORT_TAKEOVER_ARCHIVE_PREFIX, RemoteImportSnapshotError, Remot
 import type { ImportPartIndex } from './remoteImportSnapshotWorker';
 import { RemoteLegacyRecovery } from './remoteLegacyRecovery';
 import { RemoteInputError, type RemoteModelCatalog } from './remoteModelCatalog';
-import type { RemoteSocket } from './remoteNetworkProtocol';
+import { type RemoteSocket, RemoteSocketCloseReason, RemoteSocketStage } from './remoteNetworkProtocol';
 import { remoteResponseJson } from './remoteNetworkTransport';
 import { RemoteOwnershipContentCache } from './remoteOwnershipContentCache';
 import { type OwnershipContentSyncSnapshot, unknownOwnershipContentSync } from './remoteOwnershipContentSync';
@@ -67,7 +67,7 @@ import { RemoteSessionDeletionClient, type SessionDeletionDependencies } from '.
 import { hasExplicitCloudSyncStartupPreference, readCloudSyncStartupPreference, saveCloudSyncStartupPreference } from './remoteStartupPreference';
 import { type ProjectionRecord, RemoteStore, type SyncRow } from './remoteStore';
 import { RemoteSyncAdmissionBudgetError } from './remoteSyncAdmission';
-import { REMOTE_SYNC_REQUEST_ID_HEADER, remoteDiagnosticLog, remoteDiagnosticRoute, RemoteInputDiagnostic, remoteLogMessage, remoteSyncErrorMetadata, remoteSyncRequestId, remoteSyncRequestMetadata, remoteSyncResultMetadata } from './remoteSyncLog';
+import { REMOTE_SYNC_REQUEST_ID_HEADER, RemoteConnectionDiagnostic, remoteDiagnosticLog, remoteDiagnosticRoute, RemoteInputDiagnostic, remoteLogMessage, remoteSyncErrorMetadata, remoteSyncRequestId, remoteSyncRequestMetadata, remoteSyncResultMetadata } from './remoteSyncLog';
 import { recoveryDisplay,RemoteRecoveryLimiter } from './remoteSyncRecoveryLedger';
 import { recoveryFailure } from './remoteSyncRecoveryPolicy';
 import { RemoteSyncTargetActivationKind, RemoteSyncTargetStore } from './remoteSyncTargetStore';
@@ -1472,9 +1472,29 @@ export class RemoteBridge {
     this.retryAfter = Math.max(this.retryAfter, Date.now() + this.backoff);
     this.transportRetryAt = this.retryAfter;
   }
-  private failSocket(code: number, message: string): void {
+  private logConnectionDiagnostic(level: 'info' | 'warn', fields: Record<string, unknown>): void {
+    remoteDiagnosticLog(RemoteConnectionDiagnostic.Event, {
+      lane: 'transport',
+      deviceId: this.registration?.deviceId,
+      targetId: this.targetId,
+      routeEpoch: this.accountGeneration,
+      ...fields,
+    }, level);
+  }
+  private failSocket(code: number, message: string, reason: RemoteSocketCloseReason, stage: RemoteSocketStage, elapsedMs?: number): void {
+    const previousGeneration = this.generation;
     this.deferTransport();
     this.recordConnectionFailure(new RemoteApiError(code, message));
+    this.logConnectionDiagnostic('warn', {
+      connectionGeneration: previousGeneration,
+      stage,
+      result: 'failed',
+      reason,
+      closeCode: code,
+      ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+      retryAfterMs: this.backoff,
+      connectionReason: this.connectionReason,
+    });
     this.disconnect(); this.schedule(this.backoff);
   }
   private async api(pathname: string, method = 'GET', body?: unknown, registrationRequired = true, version = 1, encodedBody?: string, timeoutMs?: number): Promise<any> {
@@ -2030,15 +2050,38 @@ export class RemoteBridge {
     const url = new URL(ticket.wsUrl);
     const apiBase = new URL(this.deps.getApiBaseUrl());
     if (url.protocol !== 'wss:' || url.host !== apiBase.host || !url.pathname.startsWith('/api/remote/v1/')) throw new Error('Remote ticket URL origin is not trusted');
+    const connectStartedAt = performance.now();
+    let socketOpened = false;
+    let connectedAt: number | null = null;
     const socket = this.deps.createSocket?.(url.toString()) ?? new WebSocket(url.toString());
-    this.handshake = setTimeout(() => { if (this.socket === socket && !this.generation) this.failSocket(SocketFailureCode.Transport, 'Remote WebSocket handshake timed out'); }, 15000);
+    this.handshake = setTimeout(() => {
+      if (this.socket === socket && !this.generation) {
+        this.failSocket(
+          SocketFailureCode.Transport,
+          'Remote WebSocket handshake timed out',
+          RemoteSocketCloseReason.HandshakeTimeout,
+          socketOpened ? RemoteSocketStage.Handshake : RemoteSocketStage.Connect,
+          performance.now() - connectStartedAt,
+        );
+      }
+    }, 15000);
     this.handshake.unref?.();
     this.socket = socket; this.changed();
+    socket.addEventListener('open', () => { if (this.socket === socket) socketOpened = true; });
     socket.addEventListener('message', event => {
       if (this.socket !== socket) return;
       if (!sameOwner(owner, this.deps.getOwner()) || !sameOwner(owner, this.owner)) { this.accountChanged(); return; }
       const data = String(event.data);
-      if (Buffer.byteLength(data) > 65536) { this.failSocket(SocketFailureCode.PayloadTooLarge, 'Remote WebSocket frame is too large'); return; }
+      if (Buffer.byteLength(data) > 65536) {
+        this.failSocket(
+          SocketFailureCode.PayloadTooLarge,
+          'Remote WebSocket frame is too large',
+          RemoteSocketCloseReason.PayloadTooLarge,
+          this.generation ? RemoteSocketStage.Online : RemoteSocketStage.Handshake,
+          performance.now() - (connectedAt ?? connectStartedAt),
+        );
+        return;
+      }
       try {
         const frame = event.parsedFrame ?? JSON.parse(data);
         if (frame.type === 'hello') {
@@ -2061,16 +2104,42 @@ export class RemoteBridge {
           if (this.handshake) clearTimeout(this.handshake); this.handshake = null;
           this.quotaBlocked = false; this.retryAfter = 0; this.transportRetryAt = 0; this.transportBackoff = 5000;
           this.generation = String(frame.connectionGeneration); this.lastPong = Date.now();
+          connectedAt = performance.now(); socketOpened = true;
           this.commandPollAt = 0; this.commandRetryAt = 0; this.inputPollAt = 0; this.inputRetryAt = 0;
           this.lastInputPublish = 0; this.agentCatalogRetryAt = 0;
           this.heartbeatTimeout = Math.min(90000, Math.max(20000, (Number(frame.heartbeatTimeoutSeconds) || 75) * 1000));
           this.error = undefined; this.errorCode = undefined; this.errorRequestKey = undefined;
           this.connectionReason = RemoteConnectionReason.Connecting;
+          this.logConnectionDiagnostic('info', {
+            connectionGeneration: this.generation,
+            stage: RemoteSocketStage.Online,
+            status: 'active',
+            result: 'success',
+            retryAttempt: attempt,
+            elapsedMs: connectedAt - connectStartedAt,
+          });
           if (this.heartbeat) clearInterval(this.heartbeat);
           this.heartbeat = setInterval(() => {
-            if (Date.now() - this.lastPong >= this.heartbeatTimeout) { this.failSocket(SocketFailureCode.HeartbeatTimeout, 'Remote WebSocket heartbeat timed out'); return; }
+            if (Date.now() - this.lastPong >= this.heartbeatTimeout) {
+              this.failSocket(
+                SocketFailureCode.HeartbeatTimeout,
+                'Remote WebSocket heartbeat timed out',
+                RemoteSocketCloseReason.HeartbeatTimeout,
+                RemoteSocketStage.Online,
+                performance.now() - (connectedAt ?? connectStartedAt),
+              );
+              return;
+            }
             try { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'ping', id: randomUUID() })); }
-            catch { this.failSocket(SocketFailureCode.Transport, 'Remote WebSocket heartbeat failed'); }
+            catch {
+              this.failSocket(
+                SocketFailureCode.Transport,
+                'Remote WebSocket heartbeat failed',
+                RemoteSocketCloseReason.HeartbeatFailed,
+                RemoteSocketStage.Online,
+                performance.now() - (connectedAt ?? connectStartedAt),
+              );
+            }
           }, Math.max(10000, Math.min(30000, (Number(frame.heartbeatIntervalSeconds) || 25) * 1000)));
           this.heartbeat.unref?.(); this.changed(); this.schedule(0);
         } else if (frame.type === 'pong' && this.generation) {
@@ -2080,6 +2149,14 @@ export class RemoteBridge {
         }
         else if (frame.type === 'reconnect.required' || frame.type === 'access.changed') {
           if (!this.error) this.connectionReason = RemoteConnectionReason.Reconnecting;
+          this.logConnectionDiagnostic('info', {
+            connectionGeneration: this.generation,
+            stage: RemoteSocketStage.Online,
+            result: 'deferred',
+            reason: frame.type === 'access.changed' ? RemoteSocketCloseReason.AccessChanged : RemoteSocketCloseReason.ReconnectRequired,
+            elapsedMs: performance.now() - (connectedAt ?? connectStartedAt),
+            connectionReason: this.connectionReason,
+          });
           this.disconnect(); this.schedule(0);
         }
         else if (frame.type === 'device.connection.changed' && this.connectionManagement) {
@@ -2090,11 +2167,20 @@ export class RemoteBridge {
         else if (frame.type === 'commands.available' || frame.type === 'access.requested') { this.commandPollAt = 0; this.schedule(0); }
         else if (frame.type === 'input.preparations.available') { this.inputPollAt = 0; this.inputRetryAt = 0; this.schedule(0); }
         else if (frame.type === 'input.preparation.updated') { this.inputPollAt = 0; this.schedule(0); }
-      } catch { this.failSocket(SocketFailureCode.Protocol, 'Invalid remote WebSocket message'); }
+      } catch {
+        this.failSocket(
+          SocketFailureCode.Protocol,
+          'Invalid remote WebSocket message',
+          RemoteSocketCloseReason.ProtocolError,
+          this.generation ? RemoteSocketStage.Online : RemoteSocketStage.Handshake,
+          performance.now() - (connectedAt ?? connectStartedAt),
+        );
+      }
     });
     socket.addEventListener('close', event => {
       if (this.socket !== socket) return;
-      const restarting = this.generation !== null && [1000, 1001, 1012].includes(event.code);
+      const previousGeneration = this.generation;
+      const restarting = previousGeneration !== null && [1000, 1001, 1012].includes(event.code);
       if (!restarting) {
         this.recordConnectionFailure(new RemoteApiError(event.code, `Remote connection closed (${event.code})`));
         this.deferTransport();
@@ -2102,11 +2188,39 @@ export class RemoteBridge {
       else if (!this.error) this.connectionReason = RemoteConnectionReason.Reconnecting;
       if ([4403, 4409, 4410].includes(event.code) && (this.connectionManagement || this.connectionManagementKnown)) void this.connections.query().catch((): void => undefined);
       if ([4403, 4409, 4410].includes(event.code)) { this.suspended = true; this.error = `Remote connection closed (${event.code})`; this.errorCode = event.code; this.connectionReason = RemoteConnectionReason.DeviceUnavailable; }
+      const diagnostic = 'closeDiagnostic' in socket ? socket.closeDiagnostic : undefined;
+      const opened = diagnostic?.opened ?? (socketOpened || previousGeneration !== null);
+      const stage = previousGeneration !== null ? RemoteSocketStage.Online : opened ? RemoteSocketStage.Handshake : RemoteSocketStage.Connect;
+      const wasClean = typeof diagnostic?.wasClean === 'boolean' ? diagnostic.wasClean
+        : typeof event?.wasClean === 'boolean' ? event.wasClean : undefined;
+      this.logConnectionDiagnostic(restarting ? 'info' : 'warn', {
+        connectionGeneration: previousGeneration,
+        stage,
+        result: restarting ? 'deferred' : 'failed',
+        reason: diagnostic?.reason ?? RemoteSocketCloseReason.Closed,
+        closeCode: Number.isInteger(event?.code) ? event.code : SocketFailureCode.Transport,
+        opened,
+        ...(wasClean !== undefined ? { wasClean } : {}),
+        ...(diagnostic?.httpStatus !== undefined ? { httpStatus: diagnostic.httpStatus } : {}),
+        ...(diagnostic?.requestId ? { requestId: diagnostic.requestId } : {}),
+        ...(diagnostic?.systemCode ? { transportSystemCode: diagnostic.systemCode } : {}),
+        elapsedMs: performance.now() - (connectedAt ?? connectStartedAt),
+        ...(restarting ? {} : { retryAfterMs: this.backoff }),
+        connectionReason: this.connectionReason,
+      });
       this.disconnect();
       this.changed(); this.schedule(this.backoff);
     });
     socket.addEventListener('error', () => {
-      if (this.socket === socket) this.failSocket(SocketFailureCode.Transport, 'Remote WebSocket connection failed');
+      if (this.socket === socket) {
+        this.failSocket(
+          SocketFailureCode.Transport,
+          'Remote WebSocket connection failed',
+          RemoteSocketCloseReason.TransportError,
+          this.generation ? RemoteSocketStage.Online : socketOpened ? RemoteSocketStage.Handshake : RemoteSocketStage.Connect,
+          performance.now() - (connectedAt ?? connectStartedAt),
+        );
+      }
     });
   }
   private disconnect(): void {

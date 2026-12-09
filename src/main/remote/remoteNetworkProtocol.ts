@@ -26,8 +26,67 @@ export function remoteNetworkUploadBytes(url: string, method = 'GET'): number {
   if (match[1] === 'artifact-uploads') return RemoteNetworkLimit.ArtifactPartBytes;
   return match[2] ? 0 : RemoteNetworkLimit.InputPartBytes;
 }
+export const RemoteSocketStage = {
+  Connect: 'connect',
+  Handshake: 'handshake',
+  Online: 'online',
+} as const;
+export type RemoteSocketStage = typeof RemoteSocketStage[keyof typeof RemoteSocketStage];
+export const RemoteSocketCloseReason = {
+  Closed: 'SOCKET_CLOSED',
+  UpgradeRejected: 'SOCKET_UPGRADE_REJECTED',
+  TransportError: 'SOCKET_TRANSPORT_ERROR',
+  HandshakeTimeout: 'SOCKET_HANDSHAKE_TIMEOUT',
+  HeartbeatTimeout: 'SOCKET_HEARTBEAT_TIMEOUT',
+  HeartbeatFailed: 'SOCKET_HEARTBEAT_FAILED',
+  ProtocolError: 'SOCKET_PROTOCOL_ERROR',
+  PayloadTooLarge: 'SOCKET_PAYLOAD_TOO_LARGE',
+  RateLimited: 'SOCKET_RATE_LIMITED',
+  InvalidUrl: 'SOCKET_INVALID_URL',
+  SendFailed: 'SOCKET_SEND_FAILED',
+  WorkerExit: 'SOCKET_WORKER_EXIT',
+  WorkerUnavailable: 'SOCKET_WORKER_UNAVAILABLE',
+  ReconnectRequired: 'SOCKET_RECONNECT_REQUIRED',
+  AccessChanged: 'SOCKET_ACCESS_CHANGED',
+} as const;
+export type RemoteSocketCloseReason = typeof RemoteSocketCloseReason[keyof typeof RemoteSocketCloseReason];
+export interface RemoteSocketCloseDiagnostic {
+  opened?: boolean;
+  wasClean?: boolean;
+  reason?: RemoteSocketCloseReason;
+  httpStatus?: number;
+  requestId?: string;
+  systemCode?: string;
+}
+const transportSystemCodes = new Set([
+  'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE',
+  'EHOSTUNREACH', 'ENETUNREACH', 'ECONNABORTED', 'EPROTO', 'ERR_INVALID_URL', 'ERR_SOCKET_CLOSED',
+  'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_SOCKET',
+  'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'ERR_TLS_CERT_ALTNAME_INVALID',
+  'ERR_TLS_HANDSHAKE_TIMEOUT', 'ERR_SSL_WRONG_VERSION_NUMBER',
+]);
+const socketCloseReasons = new Set<string>(Object.values(RemoteSocketCloseReason));
+const uuidPattern = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
+export function remoteTransportSystemCode(value: unknown): string | null {
+  return typeof value === 'string' && transportSystemCodes.has(value) ? value : null;
+}
+export function sanitizeRemoteSocketCloseDiagnostic(raw: unknown): RemoteSocketCloseDiagnostic | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  const clean: RemoteSocketCloseDiagnostic = {};
+  if (typeof value.opened === 'boolean') clean.opened = value.opened;
+  if (typeof value.wasClean === 'boolean') clean.wasClean = value.wasClean;
+  if (typeof value.reason === 'string' && socketCloseReasons.has(value.reason)) clean.reason = value.reason as RemoteSocketCloseReason;
+  if (typeof value.httpStatus === 'number' && Number.isInteger(value.httpStatus) && value.httpStatus >= 100 && value.httpStatus <= 599) clean.httpStatus = value.httpStatus;
+  if (typeof value.requestId === 'string' && uuidPattern.test(value.requestId)) clean.requestId = value.requestId;
+  const systemCode = remoteTransportSystemCode(value.systemCode);
+  if (systemCode) clean.systemCode = systemCode;
+  return Object.keys(clean).length ? clean : undefined;
+}
 export interface RemoteSocket {
   readonly readyState: number;
+  readonly closeDiagnostic?: RemoteSocketCloseDiagnostic;
   send(data: string): void;
   close(): void;
   addEventListener(type: string, listener: (event: any) => void): void;

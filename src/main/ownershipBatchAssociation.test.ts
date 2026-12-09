@@ -894,6 +894,44 @@ describe('OwnershipBatchAssociationService', () => {
     expect(createBusyChecker).toHaveBeenCalledTimes(2);
     expect(liveIsBusy).not.toHaveBeenCalled();
   });
+
+  it('sorts zero-task custom agents by agent updatedAt and supports agent-only Selected commits', async () => {
+    const f = createFixture();
+    f.db.prepare('UPDATE agent_ownership SET updated_at=? WHERE agent_id=?').run(500, 'writer');
+    f.db.prepare('UPDATE agent_ownership SET updated_at=? WHERE agent_id=?').run(9_000, 'empty-agent');
+    f.createSession('writer-old', { agentId: 'writer', updatedAt: 1_000 });
+
+    const allPreview = await f.service.previewBatch({
+      scope: OwnershipBatchScope.AllLegacy,
+      includeItems: true,
+    });
+    expect(allPreview.eligible).toBe(true);
+    expect(allPreview.groups?.map(group => group.agentId)).toEqual(['empty-agent', 'writer']);
+
+    // Selecting ONLY the custom agent without its unassociated tasks syncs the agent config alone
+    const agentOnlyPreview = await f.service.previewBatch({
+      scope: OwnershipBatchScope.Selected,
+      sessionIds: [],
+      agentIds: ['writer'],
+      includeItems: false,
+    });
+    expect(agentOnlyPreview.eligible).toBe(true);
+    expect(agentOnlyPreview.eligibleAgentCount).toBe(1);
+    expect(agentOnlyPreview.eligibleSessionCount).toBe(0);
+
+    const result = await f.service.commitBatch({
+      planId: agentOnlyPreview.planId,
+      planVersion: agentOnlyPreview.planVersion,
+      accountGeneration: agentOnlyPreview.accountGeneration,
+      requestId: 'req-agent-only-selected',
+    });
+    expect(result.status).toBe(OwnershipBatchStatus.Completed);
+    expect(result.committedAgentIds).toEqual(['writer']);
+    expect(result.committedSessionIds).toEqual([]);
+    expect(f.agentOwnership.get('writer')?.ownerKind).toBe(AgentOwnerKind.Owned);
+    expect(f.agentOwnership.get('writer')?.cloudSyncEnabled).toBe(true);
+    expect(f.remote.owner('writer-old')).toBeNull();
+  });
 });
 
 
