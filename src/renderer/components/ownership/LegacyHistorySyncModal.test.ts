@@ -348,4 +348,57 @@ describe('LegacyHistorySyncModal unified enable-both flow', () => {
         .replace('{agents}', '1'),
     );
   });
+
+  test('renders 0 selected summary and disables submit when customizing starts unselected', () => {
+    harness.panel = {
+      mode: LegacyBatchModalMode.Manual,
+      scope: OwnershipBatchScope.AllLegacy,
+      customizing: true,
+      selectedSessionIds: [],
+      selectedAgentIds: [],
+      loading: false,
+      committing: false,
+      preview: {
+        scope: OwnershipBatchScope.AllLegacy,
+        planId: 'plan-custom-empty',
+        planVersion: 'v-custom-empty',
+        accountGeneration: '1',
+        expiresAt: Date.now() + 60_000,
+        account: { partition: 'p-1', label: 'Alice', scopeLabel: 'Personal' },
+        isEnterpriseScope: false,
+        eligible: true,
+        eligibleSessionCount: 2,
+        eligibleSubtaskCount: 0,
+        eligibleAgentCount: 1,
+        deferredAgentCount: 0,
+        skippedBusyCount: 0,
+        skippedIneligibleCount: 0,
+        groups: [
+          {
+            agentId: 'main',
+            agentName: 'main',
+            isDefault: true,
+            isAnonymousAgent: false,
+            willAssociateAgent: false,
+            deferredByCapability: false,
+            taskCount: 2,
+            tasks: [
+              { id: 's1', title: 'Task 1', agentId: 'main', agentName: 'main', updatedAt: 200, subtaskCount: 0 },
+              { id: 's2', title: 'Task 2', agentId: 'main', agentName: 'main', updatedAt: 100, subtaskCount: 0 },
+            ],
+          },
+        ],
+      },
+    };
+    const { html } = renderModal();
+    const zeroSelectedButtonLabel = i18nService.t('cloudSyncBatchActionSyncSelected').replace('{count}', '0');
+    const submitButton = harness.buttons.find(props => props.children === zeroSelectedButtonLabel);
+    expect(html).toContain(i18nService.t('cloudSyncBatchSummarySelectedCount').replace('{count}', '0'));
+    expect(html).toContain(
+      i18nService.t('cloudSyncBatchAgentGroupSelectedTasks')
+        .replace('{selected}', '0')
+        .replace('{total}', '2'),
+    );
+    expect(submitButton?.disabled).toBe(true);
+  });
 });

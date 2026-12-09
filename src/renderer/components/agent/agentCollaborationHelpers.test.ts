@@ -6,6 +6,7 @@ import {
   getDisplayedCollaboratorIds,
   hasCollaborationChanged,
   isRestrictedCollaborationMode,
+  pruneUnavailableCollaboratorIds,
   resolveCollaborationPayloadOnSave,
   selectCollaborationScope,
   toggleCollaboratorAgent,
@@ -133,5 +134,11 @@ describe('agentCollaborationHelpers', () => {
     const candidates = new Set(['main', 'translator', 'writer']);
     expect(countSelectedCollaborators(['translator', 'deleted-id', 'translator'], candidates)).toBe(1);
     expect(countSelectedCollaborators([], candidates)).toBe(0);
+  });
+
+  test('pruneUnavailableCollaboratorIds removes deleted IDs and preserves unique existing order', () => {
+    const existing = new Set(['main', 'dev', 'cloud']);
+    expect(pruneUnavailableCollaboratorIds(['dev', 'deleted-1', 'cloud', 'dev'], existing)).toEqual(['dev', 'cloud']);
+    expect(pruneUnavailableCollaboratorIds(['deleted-1'], existing)).toEqual([]);
   });
 });

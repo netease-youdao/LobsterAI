@@ -2,7 +2,17 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { OwnershipSyncState, OwnershipTargetKind } from '../../shared/ownership/constants';
-import { RemoteAgentIcon, RemoteCapability, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus } from '../../shared/remote/constants';
+import {
+  RemoteAgentIcon,
+  RemoteCapability,
+  RemoteSyncFileIssueKind,
+  RemoteSyncFileIssueReason,
+  RemoteSyncFileIssueStatus,
+  RemoteSyncHealthReason,
+  RemoteSyncHealthStatus,
+  RemoteSyncLaneStatus,
+  RemoteSyncStatus,
+} from '../../shared/remote/constants';
 import { RemoteDeletion } from '../../shared/remote/deletions';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteInputCapability } from '../../shared/remote/input';
@@ -496,8 +506,32 @@ describe('device synchronization health', () => {
     try {
       bridge.files = { health: () => ({ pending: 1, degraded: false }), pause: (): void => undefined };
       expect(bridge.state().syncHealth.status).toBe(RemoteSyncHealthStatus.Syncing);
-      bridge.files = { health: () => ({ pending: 1, degraded: true }), pause: (): void => undefined };
-      expect(bridge.state().syncHealth).toMatchObject({ status: RemoteSyncHealthStatus.Degraded, reason: RemoteSyncHealthReason.Files });
+      bridge.files = {
+        health: () => ({ pending: 1, degraded: true }),
+        issueSummary: () => ({
+          total: 21,
+          truncated: true,
+          issues: [{
+            id: 'artifact:s:a',
+            kind: RemoteSyncFileIssueKind.Artifact,
+            localSessionId: 's',
+            sessionTitle: 'Report Task',
+            fileName: 'report.pdf',
+            status: RemoteSyncFileIssueStatus.Retrying,
+            reason: RemoteSyncFileIssueReason.TransferBusy,
+            nextRetryAt: Date.now() + 30_000,
+            retryable: true,
+          }],
+        }),
+        pause: (): void => undefined,
+      };
+      expect(bridge.state().syncHealth).toMatchObject({
+        status: RemoteSyncHealthStatus.Degraded,
+        reason: RemoteSyncHealthReason.Files,
+        failedFiles: 21,
+        fileIssuesTruncated: true,
+        fileIssues: [expect.objectContaining({ id: 'artifact:s:a', fileName: 'report.pdf', retryable: true })],
+      });
       bridge.sessionSyncFailed = true;
       expect(bridge.state().syncHealth).toMatchObject({ status: RemoteSyncHealthStatus.Degraded, reason: RemoteSyncHealthReason.Projection });
     } finally { bridge.stop(); }

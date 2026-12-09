@@ -74,7 +74,7 @@ test('names native tools and links a native skill loader and file read without e
   expect(custom.capabilityKind).toBe('skill_load');
   expect(custom.capabilityId).toMatch(/^[\da-f]{32}$/);
   expect(JSON.stringify(custom)).not.toContain('private');
-  for (const name of ['bash', 'pwsh', 'glob', 'grep', 'apply_patch', 'delegate_agent']) {
+  for (const name of ['bash', 'pwsh', 'glob', 'grep', 'apply_patch', 'subagent', 'delegate_agent']) {
     expect(classifyCapability(name, {}, [], 'salt').toolName).toBe(name);
   }
 });

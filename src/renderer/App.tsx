@@ -64,7 +64,6 @@ import { SkillsAndConnectorsView, SkillsConnectorsSection } from './components/s
 import SkinBackdrop, { SkinBackdropVariant } from './components/skin/SkinBackdrop';
 import SkinPresentationScope from './components/skin/SkinPresentationScope';
 import StartupCreditCampaign from './components/StartupCreditCampaign';
-import SubscriptionTrialCampaign from './components/SubscriptionTrialCampaign';
 import Toast, {
   APP_SHOW_TOAST_EVENT,
   resolveToastDurationMs,
@@ -272,7 +271,6 @@ const App: React.FC = () => {
   // Start blocked on mount so secondary startup pop-ups wait until LaunchAdModal
   // finishes its initial eligibility check (or settles via its guard timer).
   const [isLaunchAdBlocking, setIsLaunchAdBlocking] = useState(true);
-  const [trialTaskCreatedSignal, setTrialTaskCreatedSignal] = useState(0);
   const [isNewUserOnboardingDismissed, setIsNewUserOnboardingDismissed] = useState(false);
   const [enterpriseConfig, setEnterpriseConfig] = useState<{
     ui?: Record<string, 'hide' | 'disable' | 'readonly'>;
@@ -1076,7 +1074,6 @@ const App: React.FC = () => {
   }, [isSidebarCollapsed, mainView]);
 
   const handleNewChat = useCallback(() => {
-    setTrialTaskCreatedSignal(value => value + 1);
     // Only clear when already on home (no session) — preserve __home__ draft when returning from a session
     const shouldClearInput = mainView === MainView.Cowork && !currentSessionId;
     coworkService.clearSession({ restoreAgentSkills: true });
@@ -2277,11 +2274,6 @@ const App: React.FC = () => {
         <OwnershipHost onOpenTask={handleOpenOwnershipTask} />
         <LegacyHistorySyncModal onOpenTask={handleOpenLegacyTask} />
       </>}
-      <SubscriptionTrialCampaign
-        privacyAgreed={privacyAgreed}
-        taskCreatedSignal={trialTaskCreatedSignal}
-        enabled={privacyAgreed === true && !isOverlayActive && !isLaunchAdBlocking}
-      />
       <LaunchAdModal
         enabled={privacyAgreed === true && !isOverlayActive}
         onBlockingChange={setIsLaunchAdBlocking}

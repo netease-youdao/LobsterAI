@@ -814,6 +814,35 @@ contextBridge.exposeInMainWorld('electron', {
       const result = await ipcRenderer.invoke(AgentIpcChannel.Update, id, updates);
       return result?.success ? result.agent : null;
     },
+    updateWithResult: async (
+      id: string,
+      updates: {
+        name?: string;
+        description?: string;
+        systemPrompt?: string;
+        identity?: string;
+        model?: string;
+        modelSelectionMode?: AgentModelSelectionMode;
+        thinkingLevel?: string;
+        workingDirectory?: string;
+        icon?: string;
+        skillIds?: string[];
+        subagentCollaborationMode?: SubagentCollaborationMode;
+        subagentAllowAgentIds?: string[];
+        enabled?: boolean;
+        pinned?: boolean;
+        sortOrder?: number | null;
+      },
+    ) => {
+      const result = await ipcRenderer.invoke(AgentIpcChannel.Update, id, updates);
+      if (result?.success && result.agent) {
+        return { success: true as const, agent: result.agent };
+      }
+      return {
+        success: false as const,
+        error: typeof result?.error === 'string' && result.error.trim() ? result.error : undefined,
+      };
+    },
     reorder: async (agentIds: string[]) => {
       const result = await ipcRenderer.invoke(AgentIpcChannel.Reorder, agentIds);
       return result?.success ? result.agents : null;
@@ -876,8 +905,8 @@ contextBridge.exposeInMainWorld('electron', {
       if (!result?.success) throw new Error(result?.error || 'Failed to add preset agent');
       return result.agent;
     },
-    onChanged: (callback: () => void) => {
-      const handler = () => callback();
+    onChanged: (callback: (modelChangedAgentId?: string) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, modelChangedAgentId?: string) => callback(modelChangedAgentId);
       ipcRenderer.on(AgentIpcChannel.Changed, handler);
       return () => ipcRenderer.removeListener(AgentIpcChannel.Changed, handler);
     },

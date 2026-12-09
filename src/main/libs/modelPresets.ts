@@ -86,6 +86,16 @@ export function registerModelPresetIpc(dependencies: {
     if (!owner) throw new Error(t('modelPresetLoginRequired'));
     return modelPresetPreferenceKey(owner);
   };
+  const clearLegacyPreference = (agentId: string): void => {
+    const owner = dependencies.ownerAccountKey();
+    if (!owner) return;
+    const key = modelPresetPreferenceKey(owner);
+    const saved = dependencies.getStore().get<Record<string, unknown>>(key);
+    if (!saved || !Object.hasOwn(saved, agentId)) return;
+    const remaining = { ...saved };
+    delete remaining[agentId];
+    dependencies.getStore().set(key, remaining);
+  };
   const result = async <T>(operation: () => Promise<T>) => {
     try { return { success: true, data: await operation() }; }
     catch (error) { return { success: false, error: error instanceof Error ? error.message : String(error) }; }
@@ -172,11 +182,13 @@ export function registerModelPresetIpc(dependencies: {
     const thinkingLevel = parseModelThinkingLevel(rawThinkingLevel);
     if (rawThinkingLevel !== undefined && !thinkingLevel) throw new Error(t('modelPresetInvalidSession'));
     if (rawPresetId !== null && !presetId) throw new Error(t('modelPresetInvalidSession'));
-    if (!presetId && !dependencies.ownerAccountKey()) return null;
+    if (!presetId) {
+      clearLegacyPreference(agentId);
+      return null;
+    }
     const key = preferenceKey();
     const saved = { ...dependencies.getStore().get<Record<string, unknown>>(key) };
-    if (presetId) saved[agentId] = { presetId, thinkingLevel };
-    else delete saved[agentId];
+    saved[agentId] = { presetId, thinkingLevel };
     dependencies.getStore().set(key, saved);
     return presetId;
   }));
@@ -187,5 +199,5 @@ export function registerModelPresetIpc(dependencies: {
     if (typeof sessionId !== 'string' || !presetId) throw new Error(t('modelPresetInvalidSession'));
     return choose(sessionId, presetId, false, false, thinkingLevel);
   }));
-  return { choose };
+  return { choose, clearLegacyPreference };
 }

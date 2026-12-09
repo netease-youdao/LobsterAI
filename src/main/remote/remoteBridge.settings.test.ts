@@ -791,6 +791,76 @@ describe('remote error recovery', () => {
     expect(bridge.state()).toMatchObject({ error: undefined, errorCode: undefined });
   });
 
+  it('defers command polling without marking the remote service unavailable when local database health fails', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('WebSocket', FakeSocket);
+    const { bridge, store, request } = fixture();
+    await bridge.connect();
+    const socket = FakeSocket.instances.at(-1)!;
+    socket.frame({ type: 'hello', protocolVersion: REMOTE_PROTOCOL_VERSION, connectionGeneration: '1' });
+    bridge.lastCapabilityCheck = Date.now();
+    request.mockClear();
+
+    const healthSpy = vi.spyOn(store, 'verifyExecutionDatabaseHealth')
+      .mockResolvedValueOnce(false)
+      .mockResolvedValue(true);
+
+    await bridge.tick();
+    expect(healthSpy).toHaveBeenCalledTimes(1);
+    expect(bridge.state()).toMatchObject({
+      connected: true,
+      error: undefined,
+      errorCode: undefined,
+      connectionReason: RemoteConnectionReason.Connecting,
+    });
+    expect(request.mock.calls.some(([, pathname]) => pathname.includes('/commands'))).toBe(false);
+    expect(socket.close).not.toHaveBeenCalled();
+
+    vi.setSystemTime(Math.max(bridge.commandPollAt, bridge.commandRetryAt));
+    await bridge.tick();
+    expect(healthSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(request.mock.calls.some(([, pathname]) => pathname.endsWith('/commands/claim'))).toBe(true);
+    expect(bridge.state()).toMatchObject({
+      connected: true,
+      error: undefined,
+      errorCode: undefined,
+      connectionReason: RemoteConnectionReason.Connecting,
+    });
+  });
+
+  it('clears a non-request-scoped bridge cycle error once a live tick succeeds without reconnecting WS', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('WebSocket', FakeSocket);
+    const { bridge, deps } = fixture();
+    await bridge.connect();
+    const socket = FakeSocket.instances.at(-1)!;
+    socket.frame({ type: 'hello', protocolVersion: REMOTE_PROTOCOL_VERSION, connectionGeneration: '1' });
+    bridge.lastCapabilityCheck = Date.now();
+    (deps as any).security = {
+      available: vi.fn()
+        .mockRejectedValueOnce(new Error('transient local recovery'))
+        .mockResolvedValue(undefined),
+    };
+
+    await bridge.tick();
+    expect(bridge.state()).toMatchObject({
+      connected: true,
+      error: 'Remote connection is temporarily unavailable',
+      errorCode: undefined,
+      connectionReason: RemoteConnectionReason.ServerUnavailable,
+    });
+
+    vi.setSystemTime(bridge.retryAfter);
+    await bridge.tick();
+    expect(bridge.state()).toMatchObject({
+      connected: true,
+      error: undefined,
+      errorCode: undefined,
+      connectionReason: RemoteConnectionReason.Connecting,
+    });
+    expect(socket.close).not.toHaveBeenCalled();
+  });
+
   it('keeps Agent synchronization failure separate from WS health until catalog publication succeeds', async () => {
     vi.stubGlobal('WebSocket', FakeSocket);
     const { bridge, store } = fixture();

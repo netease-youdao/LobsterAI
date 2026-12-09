@@ -12947,6 +12947,7 @@ if (!gotTheLock) {
   registerPptCreationHandlers(pptCreationStore);
   registerCoworkPinnedHandlers({ getCoworkStore });
   registerAgentHandlers({
+    clearLegacyModelPreference: modelPresetSelection.clearLegacyPreference,
     captureAccount: () => captureCoworkPermissionAccount(),
     reportPresetPreparation: fields => { void getMainLogReporter().report({ action: LogReporterAction.ExpertJourney,
       schemaVersion: UsageAnalytics.SchemaVersion, stage: UsageStage.Prepare, ...fields }); },

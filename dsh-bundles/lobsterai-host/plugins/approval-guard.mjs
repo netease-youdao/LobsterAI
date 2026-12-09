@@ -65,7 +65,7 @@ export function apply(ctx) {
   const preflightPolicy = new WeakMap();
   const policyOwner = (exec) => {
     let id = resolveSessionId(exec);
-    for (let depth = 0; id && depth <= 2; depth++) {
+    for (let depth = 0; id && depth <= 4; depth++) {
       const root = state.sessionContexts.get(id);
       if (root) return root;
       id = ctx.get('agents')?.get(id)?.session?.header?.parentSession;

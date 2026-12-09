@@ -71,6 +71,40 @@ describe('dsh compaction-helpers', () => {
     expect(modelSwitchFallback.surfaceTokens).toBe(120_000);
   });
 
+  test('calibrates tool overhead only for the last unchanged request with sufficient reported input', async () => {
+    const { lastAssistantSurfaceTokens, evaluatePreStepPressure } = await loadHelpers();
+    const header = { config: { provider: 'custom', model: '8k' }, tools: [{ name: 'search' }] };
+    const usage = { inputTokens: 1_000, cacheReadTokens: 2_000, cacheWriteTokens: 1_000, outputTokens: 40 };
+    const assistant = { type: 'assistant/message', data: { usage } };
+    const measurement = {
+      baseline: { kind: 'estimated' }, surfaceDeltaTokens: 0,
+      surfaceTokens: 2_100, nodes: [{ seq: 0, tokens: 310 }],
+    };
+    const session = (events: { type: string; surfaceOp?: string }[]) => ({
+      seq: events.length, requestHeader: () => header, eventAt: (seq: number) => events[seq],
+    });
+    const completed = session([assistant, { type: 'turn/end' }]);
+    const reportedSurfaceTokens = lastAssistantSurfaceTokens(completed, header, measurement);
+    expect(reportedSurfaceTokens).toBe(4_310);
+    const step = {
+      surfaceMessages: [], incomingMessages: [{ role: 'user', content: 'continue' }],
+      thresholdTokens: 6_553, meteredMeasurement: { ...measurement, totalTokens: 7_000 },
+    };
+    expect(evaluatePreStepPressure(step).shouldCompact).toBe(true);
+    expect(evaluatePreStepPressure({ ...step, reportedSurfaceTokens }).shouldCompact).toBe(false);
+    const longReply = { ...assistant, data: { usage: { ...usage, outputTokens: 600 } } };
+    expect(lastAssistantSurfaceTokens(session([longReply]), header, measurement)).toBe(4_600);
+    expect(lastAssistantSurfaceTokens(completed, { ...header, tools: [] }, measurement)).toBeUndefined();
+    expect(lastAssistantSurfaceTokens(completed, header, { ...measurement, surfaceTokens: 12_000 })).toBeUndefined();
+    expect(lastAssistantSurfaceTokens(completed, header, { ...measurement, surfaceDeltaTokens: 1 })).toBeUndefined();
+    for (const event of [
+      { type: 'request/header' }, { type: 'assistant/attempt' }, { type: 'image/offload' },
+      { type: 'user/message', surfaceOp: 'append' },
+    ]) {
+      expect(lastAssistantSurfaceTokens(session([assistant, event]), header, measurement)).toBeUndefined();
+    }
+  });
+
   test('prices the selected surface span even after compaction puts a new checkpoint before older rows', async () => {
     const { nodesInSurfaceRange } = await loadHelpers();
     const nodes = [31, 16, 17, 35];
@@ -409,5 +443,86 @@ describe('dsh compaction-helpers', () => {
       compactableTokens: 2_500,
       totalEstimatedTokens: 6_800,
     })).toMatchObject({ shouldCompact: true, reason: 'worthwhile' });
+  });
+
+  test('caps default retainRatio budgets at MAX_DEFAULT_RETAIN_TOKENS on large windows while keeping small-window scaling and explicit retainTokens overrides', async () => {
+    const { MAX_DEFAULT_RETAIN_TOKENS, resolveCompactionBudgets } = await loadHelpers();
+    const defaultPolicy = { thresholdRatio: 0.8, headroomTokens: 8192, retainRatio: 0.16 };
+
+    // Small & medium windows preserve proportional 0.16 * messageBudget scaling.
+    expect(resolveCompactionBudgets({ contextWindow: 16_000, policy: defaultPolicy, reservedOutputTokens: 8_192 }))
+      .toMatchObject({ retainTokens: 2_176 });
+    expect(resolveCompactionBudgets({ contextWindow: 64_000, policy: defaultPolicy, reservedOutputTokens: 16_384 }))
+      .toMatchObject({ retainTokens: 8_704 });
+    expect(resolveCompactionBudgets({ contextWindow: 128_000, policy: defaultPolicy, reservedOutputTokens: 8_192 }))
+      .toMatchObject({ retainTokens: 19_169 });
+
+    // Large windows (200K / 400K / 600K / 1M) cap default retainTokens at 20K (OpenClaw baseline).
+    for (const contextWindow of [200_000, 400_000, 600_000, 1_000_000]) {
+      expect(resolveCompactionBudgets({ contextWindow, policy: defaultPolicy, reservedOutputTokens: 32_768 }))
+        .toMatchObject({ retainTokens: MAX_DEFAULT_RETAIN_TOKENS });
+    }
+
+    // Explicit policy.retainTokens overrides bypass the default ratio cap (clamped only to threshold - 1).
+    expect(resolveCompactionBudgets({
+      contextWindow: 400_000,
+      policy: { thresholdRatio: 0.8, headroomTokens: 8192, retainTokens: 35_000 },
+      reservedOutputTokens: 32_768,
+    })).toMatchObject({ retainTokens: 35_000 });
+  });
+
+  test('prices retained tail nodes with CJK-aware estimation, route image pricing preservation, and clamped provider-usage calibration', async () => {
+    const {
+      MAX_RETAIN_UNIT_SCALE,
+      estimateNodeRetainTokens,
+      resolveRetainUnitScale,
+    } = await loadHelpers();
+
+    // Chinese text (~1,000 CJK chars): tokenMeter's chars/4 reports ~258 tokens,
+    // while CJK-aware preflight estimates ~608 tokens (preventing ~2.4x over-retention).
+    const chineseMsg = { role: 'assistant', content: [{ type: 'text', text: '测试中文对话内容保留基线'.repeat(85) }] };
+    const cjkWeight = estimateNodeRetainTokens({
+      meteredTokens: 260,
+      message: chineseMsg,
+      model: 'deepseek-flash',
+    });
+    expect(cjkWeight).toBeGreaterThan(550);
+    expect(cjkWeight).toBeLessThan(700);
+
+    // Route-priced image node (meteredTokens > preflight heuristic) keeps its metered route price.
+    const imageMsg = { role: 'user', content: [{ type: 'image', mediaType: 'image/png', data: 'abc' }] };
+    expect(estimateNodeRetainTokens({
+      meteredTokens: 1_500,
+      message: imageMsg,
+      model: 'deepseek-flash',
+    })).toBe(1_500);
+
+    // Provider-usage calibration scales up when real usage exceeds local estimate and clamps to [1, 4].
+    expect(resolveRetainUnitScale({ surfaceTokens: 150_000, estimatedSurfaceTokens: 100_000 })).toBe(1.5);
+    expect(resolveRetainUnitScale({ surfaceTokens: 90_000, estimatedSurfaceTokens: 100_000 })).toBe(1);
+    expect(resolveRetainUnitScale({ surfaceTokens: 900_000, estimatedSurfaceTokens: 100_000 })).toBe(MAX_RETAIN_UNIT_SCALE);
+    expect(resolveRetainUnitScale({ surfaceTokens: 0, estimatedSurfaceTokens: 100_000 })).toBe(1);
+
+    const calibratedWeight = estimateNodeRetainTokens({
+      meteredTokens: 260,
+      message: chineseMsg,
+      model: 'deepseek-flash',
+      unitScale: 1.5,
+    });
+    expect(calibratedWeight).toBe(Math.ceil(cjkWeight * 1.5));
+  });
+
+  test('prioritizes verbatim Standing User Rules & Prohibitions in single-shot and chunked compaction prompts', async () => {
+    const { COMPACTION_INSTRUCTION, buildChunkSummaryPrompt } = await loadHelpers();
+
+    expect(COMPACTION_INSTRUCTION).toContain('## Standing User Rules & Prohibitions');
+    expect(COMPACTION_INSTRUCTION).toContain('VERBATIM in the user\'s original language');
+
+    const chunk1 = buildChunkSummaryPrompt(0, 3);
+    expect(chunk1).toContain('Standing User Rules & Prohibitions');
+    expect(chunk1).toContain('verbatim in the user\'s original language');
+    const chunk2 = buildChunkSummaryPrompt(1, 3, true);
+    expect(chunk2).toContain('Keep ALL still-valid Standing User Rules & Prohibitions verbatim');
+    expect(chunk2).toContain('9-section Markdown structure');
   });
 });

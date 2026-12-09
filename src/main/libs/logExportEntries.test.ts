@@ -5,7 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { DSH_PROFILE_DIR_NAME } from '../../shared/dshEngine/hostConstants';
-import { exportLogsZip } from './logExport';
+import { DEFAULT_LOG_EXPORT_TIMEOUT_MS, exportLogsZip } from './logExport';
 
 vi.mock('electron', () => ({ app: { getPath: vi.fn(() => '') } }));
 vi.mock('../logger', () => ({ getRecentMainLogEntries: vi.fn(() => []) }));
@@ -116,5 +116,25 @@ describe('buildLogExportEntries', () => {
       platform: 'win32',
     });
     expect(entries).toEqual([]);
+  });
+
+  test('uses 120s default timeout and cleans up partial zip after stream close on timeout', async () => {
+    expect(DEFAULT_LOG_EXPORT_TIMEOUT_MS).toBe(120_000);
+
+    const root = createTempDir();
+    const bigLog = path.join(root, 'big.log');
+    // 8 MiB of incompressible-ish data so a 1ms timeout reliably triggers cleanup.
+    fs.writeFileSync(bigLog, Buffer.alloc(8 * 1024 * 1024, 0x41));
+    const zipPath = path.join(root, 'partial.zip');
+
+    await expect(
+      exportLogsZip({
+        outputPath: zipPath,
+        entries: [{ archiveName: 'big.log', filePath: bigLog }],
+        timeoutMs: 1,
+      }),
+    ).rejects.toThrow('Log export timed out');
+
+    expect(fs.existsSync(zipPath)).toBe(false);
   });
 });

@@ -1,12 +1,17 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, test } from 'vitest';
 
 import { convertLegacyMessage, expandLegacyCheckpoints, packLegacyCheckpoint, sameLegacyMessage } from '../dsh-bundles/lobsterai-host/plugins/legacy-context-messages.mjs';
 import { readLegacyContext } from '../dsh-bundles/lobsterai-host/plugins/legacy-openclaw-context.mjs';
+import { prepareArchivedLegacyTranscripts } from '../src/main/migration/legacyTranscriptArchive';
+import { collectDirectoryTarEntries, writeTarGzArchive } from '../src/main/migration/tarGzUtil';
+import { LEGACY_OPENCLAW_BACKUP_DIR_NAME } from '../src/shared/dshEngine/hostConstants';
+import { MIGRATION_V2_COMPLETED_KV_KEY } from '../src/shared/migration/constants';
 
 const roots: string[] = [];
 const key = 'agent:main:lobsterai:chat';
@@ -116,18 +121,32 @@ describe('OpenClaw working context', () => {
     expect(await readLegacyContext(dir, 'native')).toEqual({ summary: '', messages: [call, result, after.message] });
   });
 
-  test('finds an IM session by its original snapshot binding and rejects a different chat', async () => {
-    const dir = root(), backup = path.join(dir, 'legacy-openclaw-backup', 'old');
+  test.each([false, true])('finds the original IM binding through a profile alias and rejects a different chat (archived=%s)', async archivedState => {
+    const dir = realpathSync(root());
+    const aliasRoot = mkdtempSync(path.join(tmpdir(), 'dsh-profile-alias-'));
+    roots.push(aliasRoot);
+    const alias = path.join(aliasRoot, 'profile');
+    symlinkSync(dir, alias, 'junction');
+    const backup = path.join(alias, LEGACY_OPENCLAW_BACKUP_DIR_NAME, 'old');
     mkdirSync(backup, { recursive: true });
     const snapshot = new DatabaseSync(path.join(backup, 'lobsterai.pre-v2.sqlite'));
     snapshot.exec("CREATE TABLE cowork_sessions(id TEXT,claude_session_id TEXT); INSERT INTO cowork_sessions VALUES('chat','agent:main:feishu:room')");
     snapshot.close();
-    const app = new DatabaseSync(path.join(dir, 'lobsterai.sqlite'));
-    app.prepare('INSERT INTO kv VALUES (?,?)').run('engine.migration.v2.completed', JSON.stringify({ backupDir: backup }));
-    app.close();
     jsonl(dir, [archived, retained, boundary, after], 'agent:main:feishu:room');
-    expect((await readLegacyContext(dir, 'native')).messages).toHaveLength(2);
-    jsonl(dir, [archived, retained, boundary, after], key);
+    const app = new Database(path.join(dir, 'lobsterai.sqlite'));
+    let state = path.join(dir, 'openclaw', 'state');
+    try {
+      app.prepare('INSERT INTO kv VALUES (?,?)').run(MIGRATION_V2_COMPLETED_KV_KEY, JSON.stringify({ backupDir: backup }));
+      if (archivedState) {
+        writeTarGzArchive(path.join(backup, 'legacy-openclaw-state.tar.gz'), collectDirectoryTarEntries(state, 'openclaw-state'));
+        rmSync(state, { recursive: true });
+        await prepareArchivedLegacyTranscripts(dir, app);
+        state = path.join(backup, 'openclaw-transcripts', 'openclaw-state');
+      }
+    } finally { app.close(); }
+    expect((await readLegacyContext(dir, 'native'))?.messages).toEqual([retained.message, after.message]);
+    const index = path.join(state, 'agents', 'main', 'sessions', 'sessions.json');
+    writeFileSync(index, JSON.stringify({ [key]: { sessionId: 'old' } }));
     expect(await readLegacyContext(dir, 'native')).toBeUndefined();
   });
 });

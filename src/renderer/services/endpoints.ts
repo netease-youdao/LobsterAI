@@ -152,7 +152,12 @@ export const getPortalTurnUsageUrl = (traceId: string) => {
 export const getPortalCreditsDetailUrl = () => `${getPortalBase()}/profile/detail`;
 export const getPortalRechargeUrl = () => `${getPortalBase()}/`;
 export const getPortalInvitationUrl = () => `${getPortalBase()}/invitation`;
-export const getPortalPennyActivityUrl = () => `${getPortalBase()}/activity/penny?keyfrom=client_menu`;
+export const getPortalPennyActivityUrl = () => {
+  const url = new URL(getPortalBase());
+  url.searchParams.set('keyfrom', 'client_menu');
+  url.hash = `/${url.search}&banner=${PENNY_BANNER_TARGET}&tab=subscription`;
+  return url.href;
+};
 export const getPortalCreditsResetActivityUrl = (campaignCode?: string) => (
   `${getPortalBase()}/profile?activity=credits_reset${campaignCode ? `&campaignCode=${encodeURIComponent(campaignCode)}` : ''}`
 );

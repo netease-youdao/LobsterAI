@@ -991,6 +991,26 @@ interface IElectronAPI {
         sortOrder?: number | null;
       },
     ) => Promise<Agent>;
+    updateWithResult?: (
+      id: string,
+      updates: {
+        name?: string;
+        description?: string;
+        systemPrompt?: string;
+        identity?: string;
+        model?: string;
+        modelSelectionMode?: AgentModelSelectionMode;
+        thinkingLevel?: Agent['thinkingLevel'];
+        workingDirectory?: string;
+        icon?: string;
+        skillIds?: string[];
+        subagentCollaborationMode?: SubagentCollaborationMode;
+        subagentAllowAgentIds?: string[];
+        enabled?: boolean;
+        pinned?: boolean;
+        sortOrder?: number | null;
+      },
+    ) => Promise<{ success: true; agent: Agent } | { success: false; error?: string }>;
     reorder: (agentIds: string[]) => Promise<Agent[] | null>;
     cleanupLegacyIdentityBlock: (id: string) => Promise<AgentLegacyIdentityCleanupResult>;
     delete: (id: string) => Promise<boolean>;
@@ -1004,8 +1024,8 @@ interface IElectronAPI {
     dismissPresetUpdate: (agentId: string, revision: number) => Promise<boolean>;
     isExpertBusy: (agentId: string) => Promise<boolean>;
     addPreset: (presetId: string, modelSelection?: AgentModelSelection) => Promise<Agent>;
-    /** Another window changed agents; reload them. */
-    onChanged?: (callback: () => void) => () => void;
+    /** A model edit also invalidates this agent's cached picker selection. */
+    onChanged?: (callback: (modelChangedAgentId?: string) => void) => () => void;
   };
   api: {
     fetch: (options: {

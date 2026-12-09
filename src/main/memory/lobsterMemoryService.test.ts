@@ -607,6 +607,26 @@ describe('stripManagedAgentsSection', () => {
     expect(stripManagedAgentsSection(raw)).toBe('# My Custom Rules\nAlways format tables cleanly.');
   });
 
+  test('preserves user-authored headings appended after a legacy LobsterAI managed block', () => {
+    const raw = [
+      '# My Custom Rules',
+      'Always format tables cleanly.',
+      '',
+      '<!-- LobsterAI managed: do not edit below this line -->',
+      '## Managed OpenClaw Instructions',
+      'Internal policy text',
+      '',
+      '## 本机实测踩坑清单',
+      '- git 仅 add 指定文件，禁止 add -A',
+    ].join('\n');
+
+    const result = stripManagedAgentsSection(raw);
+    expect(result).toContain('# My Custom Rules');
+    expect(result).toContain('## 本机实测踩坑清单');
+    expect(result).toContain('禁止 add -A');
+    expect(result).not.toContain('Internal policy text');
+  });
+
   test('strips OpenClaw stock AGENTS.md workspace boilerplate while preserving trailing user rules', () => {
     const stock = [
       '# AGENTS.md - Your Workspace',

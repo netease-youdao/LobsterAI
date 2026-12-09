@@ -1,6 +1,9 @@
 import { OwnershipBatchScope, OwnershipTargetKind } from '@shared/ownership/constants';
 import {
   type RemoteSettingsState,
+  type RemoteSyncFileIssue,
+  RemoteSyncFileIssueReason,
+  RemoteSyncFileIssueStatus,
   RemoteSyncHealthStatus,
   type RemoteSyncTaskIssue,
   RemoteSyncTaskIssueStatus,
@@ -65,6 +68,7 @@ export interface CloudSyncNotice {
   message: string;
   action?: SyncNoticeAction;
   showTaskDetails?: boolean;
+  showFileDetails?: boolean;
 }
 
 export interface CloudSyncCardStatus {
@@ -262,12 +266,23 @@ export function resolveCloudSyncCardStatus(
   }
 
   if (syncDescKey === 'remoteFilesPending') {
+    const fileIssues = state?.syncHealth?.fileIssues ?? [];
+    const failedFiles = state?.syncHealth?.failedFiles ?? 0;
+    const fileIssueCount = Math.max(failedFiles, fileIssues.length);
+    const hasRetryableFiles = fileIssues.length === 0
+      || Boolean(state?.syncHealth?.fileIssuesTruncated)
+      || fileIssues.some(issue => issue.retryable);
     return {
       ...channelBadge,
       syncNotice: {
         tone: SyncNoticeTone.Amber,
-        message: t(syncDescKey),
-        action: SyncNoticeAction.RetryFiles,
+        message: fileIssueCount > 0
+          ? formatCount('cloudSyncFilesPendingCount', {
+            count: formatCountNumber(fileIssueCount),
+          })
+          : t(syncDescKey),
+        ...(hasRetryableFiles ? { action: SyncNoticeAction.RetryFiles } : {}),
+        ...(fileIssues.length > 0 ? { showFileDetails: true } : {}),
       },
     };
   }
@@ -372,6 +387,52 @@ export function resolveFailedTaskSubtitle(issue: RemoteSyncTaskIssue, now = Date
   return t('cloudSyncTaskStatusFailed');
 }
 
+export function resolveFileIssueSubtitle(issue: RemoteSyncFileIssue, now = Date.now()): string {
+  if (issue.status === RemoteSyncFileIssueStatus.Retrying) {
+    if (issue.reason === RemoteSyncFileIssueReason.ContextRequired) {
+      return t('cloudSyncFileReasonContextRequired');
+    }
+    if (issue.reason === RemoteSyncFileIssueReason.StorageUnavailable) {
+      return t('cloudSyncFileReasonStorageUnavailable');
+    }
+    const at = issue.nextRetryAt;
+    if (Number.isSafeInteger(at) && at! > now && at! <= 8_640_000_000_000_000) {
+      return formatCount('cloudSyncFileStatusAutoRetryAt', {
+        time: new Date(at!).toLocaleTimeString(),
+      });
+    }
+    return t('cloudSyncFileStatusAutoRetryLater');
+  }
+  switch (issue.reason) {
+    case RemoteSyncFileIssueReason.TooLarge:
+    case RemoteSyncFileIssueReason.InputTotalTooLarge:
+      return t('cloudSyncFileReasonTooLarge');
+    case RemoteSyncFileIssueReason.TypeNotAllowed:
+      return t('cloudSyncFileReasonTypeNotAllowed');
+    case RemoteSyncFileIssueReason.ContentInvalid:
+      return t('cloudSyncFileReasonContentInvalid');
+    case RemoteSyncFileIssueReason.SourceChanged:
+    case RemoteSyncFileIssueReason.FinalSnapshotUnavailable:
+      return t('cloudSyncFileReasonSourceChanged');
+    case RemoteSyncFileIssueReason.Missing:
+      return t('cloudSyncFileReasonMissing');
+    case RemoteSyncFileIssueReason.AccessDenied:
+      return t('cloudSyncFileReasonAccessDenied');
+    case RemoteSyncFileIssueReason.ContextRequired:
+      return t('cloudSyncFileReasonContextRequired');
+    case RemoteSyncFileIssueReason.PolicyChanged:
+      return t('cloudSyncFileReasonPolicyChanged');
+    case RemoteSyncFileIssueReason.QuotaExceeded:
+      return t('cloudSyncFileReasonQuotaExceeded');
+    case RemoteSyncFileIssueReason.StorageUnavailable:
+      return t('cloudSyncFileReasonStorageUnavailable');
+    default:
+      return issue.status === RemoteSyncFileIssueStatus.Waiting
+        ? t('cloudSyncFileStatusWaiting')
+        : t('cloudSyncFileStatusDesktopOnly');
+  }
+}
+
 const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
   onLogin,
   loginAllowed,
@@ -388,7 +449,9 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
   );
   const [confirmDisableOpen, setConfirmDisableOpen] = useState(false);
   const [showAllFailedTasks, setShowAllFailedTasks] = useState(false);
+  const [showAllFileIssues, setShowAllFileIssues] = useState(false);
   const [retryResult, setRetryResult] = useState<RemoteTaskRetryResult | null>(null);
+  const [fileRetryScheduled, setFileRetryScheduled] = useState(false);
   const [retryingTaskId, setRetryingTaskId] = useState<string | null>(null);
   const [logsOpening, setLogsOpening] = useState(false);
   const [logsError, setLogsError] = useState(false);
@@ -436,7 +499,9 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
   useEffect(() => {
     requestGenerationRef.current += 1;
     setShowAllFailedTasks(false);
+    setShowAllFileIssues(false);
     setRetryResult(null);
+    setFileRetryScheduled(false);
     setRetryingTaskId(null);
     setLogsOpening(false);
     setLogsError(false);
@@ -477,14 +542,24 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
     });
   };
 
-  const handleNoticeAction = (action: SyncNoticeAction) => {
+  const handleNoticeAction = async (action: SyncNoticeAction) => {
     if (busy) return;
     if (action === SyncNoticeAction.Refresh) {
       void remoteSettingsService.refresh();
       return;
     }
     if (action === SyncNoticeAction.RetryFiles) {
-      void remoteSettingsService.submit({ retryFiles: true });
+      const generation = requestGenerationRef.current;
+      const epoch = state?.accountEpoch;
+      const ok = await remoteSettingsService.submit({ retryFiles: true });
+      if (
+        ok
+        && mountedRef.current
+        && generation === requestGenerationRef.current
+        && epoch === remoteSettingsService.getSnapshot().state?.accountEpoch
+      ) {
+        setFileRetryScheduled(true);
+      }
       return;
     }
     void remoteSettingsService.submit({ retry: true });
@@ -537,6 +612,15 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
   lastStableStatusRef.current = stabilizedStatus;
   const status = stabilizedStatus?.status ?? resolvedStatus;
   const contentSummary = status.syncNotice?.showTaskDetails ? remoteTaskContentSummary(state) : null;
+  const fileIssues = status.syncNotice?.showFileDetails ? (state?.syncHealth?.fileIssues ?? []) : [];
+  const fileIssuesTruncated = Boolean(status.syncNotice?.showFileDetails && state?.syncHealth?.fileIssuesTruncated);
+  const showingFileNotice = Boolean(status.syncNotice?.showFileDetails || status.syncNotice?.action === SyncNoticeAction.RetryFiles);
+
+  useEffect(() => {
+    if (!showingFileNotice && fileRetryScheduled) {
+      setFileRetryScheduled(false);
+    }
+  }, [showingFileNotice, fileRetryScheduled]);
 
   const openTaskOwnershipDetail = (sessionId: string) => {
     const current = remoteSettingsService.getSnapshot().state;
@@ -558,6 +642,11 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
     ? failedIssues
     : failedIssues.slice(0, FAILED_TASK_PREVIEW_LIMIT);
   const hiddenIssueCount = Math.max(0, failedIssues.length - visibleIssues.length);
+
+  const visibleFileIssues = showAllFileIssues
+    ? fileIssues
+    : fileIssues.slice(0, FAILED_TASK_PREVIEW_LIMIT);
+  const hiddenFileIssueCount = Math.max(0, fileIssues.length - visibleFileIssues.length);
 
   const retryableTaskIds = failedIssues
     .filter(issue => issue.retryable)
@@ -638,6 +727,8 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
     const isDanger = notice.tone === SyncNoticeTone.Danger;
     const isProgress = notice.tone === SyncNoticeTone.Progress;
     const hasFailedList = Boolean(notice.showTaskDetails && failedIssues.length > 0);
+    const hasFileList = Boolean(notice.showFileDetails && fileIssues.length > 0);
+    const showFileRetryFeedback = Boolean(fileRetryScheduled && (notice.showFileDetails || notice.action === SyncNoticeAction.RetryFiles));
     const dotClass = isDanger
       ? 'bg-red-500'
       : isProgress
@@ -680,7 +771,7 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => handleNoticeAction(notice.action!)}
+                onClick={() => void handleNoticeAction(notice.action!)}
                 className="font-medium text-primary transition-opacity hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {t('retry')}
@@ -691,6 +782,10 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
 
         {retryResultMessage && (
           <p role="status" className="text-xs leading-5 text-secondary">{retryResultMessage}</p>
+        )}
+
+        {showFileRetryFeedback && (
+          <p role="status" className="text-xs leading-5 text-secondary">{t('cloudSyncFileRetryScheduled')}</p>
         )}
 
         {hasFailedList && (
@@ -743,6 +838,55 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
             )}
             {contentSummary?.truncated && (
               <p className="px-2 pt-1.5 text-[11px] text-secondary">{t('cloudSyncTaskIssuesTruncated')}</p>
+            )}
+          </div>
+        )}
+
+        {hasFileList && (
+          <div className="rounded-lg bg-surface-raised/60 p-2 text-xs text-secondary">
+            <ul className="max-h-56 divide-y divide-border/70 overflow-auto">
+              {visibleFileIssues.map(issue => (
+                <li
+                  key={issue.id}
+                  className="flex items-center justify-between gap-2 px-2 py-1.5"
+                >
+                  <button
+                    type="button"
+                    disabled={!state?.accountEpoch}
+                    onClick={() => openTaskOwnershipDetail(issue.localSessionId)}
+                    className="min-w-0 flex-1 rounded text-left transition-colors hover:text-foreground disabled:opacity-50"
+                  >
+                    <span className="block truncate font-medium text-foreground" title={issue.fileName}>
+                      {issue.fileName || t('cloudSyncFileUnnamed')}
+                    </span>
+                    {issue.sessionTitle && (
+                      <span className="mt-0.5 block truncate text-[11px] text-secondary" title={issue.sessionTitle}>
+                        {formatCount('cloudSyncFileTaskLabel', { task: issue.sessionTitle })}
+                      </span>
+                    )}
+                    <span className="mt-0.5 block text-[11px] text-secondary">
+                      {resolveFileIssueSubtitle(issue)}
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+            {(hiddenFileIssueCount > 0 || (showAllFileIssues && fileIssues.length > FAILED_TASK_PREVIEW_LIMIT)) && (
+              <div className="border-t border-border/70 px-2 pt-1.5">
+                <button
+                  type="button"
+                  aria-expanded={showAllFileIssues}
+                  onClick={() => setShowAllFileIssues(prev => !prev)}
+                  className="font-medium text-primary transition-opacity hover:opacity-80"
+                >
+                  {showAllFileIssues
+                    ? t('cloudSyncQueueHideDetails')
+                    : formatCount('cloudSyncFailedShowMore', { count: formatCountNumber(hiddenFileIssueCount) })}
+                </button>
+              </div>
+            )}
+            {fileIssuesTruncated && (
+              <p className="px-2 pt-1.5 text-[11px] text-secondary">{t('cloudSyncFileIssuesTruncated')}</p>
             )}
           </div>
         )}

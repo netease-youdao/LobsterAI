@@ -521,6 +521,19 @@ test('name-only activation requires a unique catalog entry from the current turn
   }
 });
 
+test('unified subagent activations with explicit childId stay deterministic even with repeated names in one turn', () => {
+  const base = [inbox(0, [input('request')]), start(1, 1), inbox(2, [], 1)];
+  const events = [
+    ...base,
+    row(3, 'subagent/catalog', { name: 'worker', childId: 'child-1' }),
+    row(4, 'tool/result', { callId: 'c1', meta: { kind: 'activation', name: 'worker', childId: 'child-1' } }),
+    row(5, 'subagent/catalog', { name: 'worker', childId: 'child-2' }),
+    row(6, 'tool/result', { callId: 'c2', meta: { kind: 'activation', name: 'worker', childId: 'child-2' } }),
+    end(7, 1),
+  ];
+  expect(inspectRemoteTurn(events, 0, 'request')).toMatchObject({ status: 'running', hasActiveRun: true });
+});
+
 test('crash repair closes an abandoned turn that received a verified approval policy notice', async () => {
   const policy = (seq: number, value: string) => row(seq, 'approval/policy', { policy: value });
   const notice = { id: 'policy-notice', role: 'user', source: { kind: 'user-approval' },

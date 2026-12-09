@@ -4,7 +4,12 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { RemoteOwner } from '../../shared/remote/constants';
+import {
+  type RemoteOwner,
+  RemoteSyncFileIssueKind,
+  RemoteSyncFileIssueReason,
+  RemoteSyncFileIssueStatus,
+} from '../../shared/remote/constants';
 import { type RemoteFilePolicy, RemoteFileReason } from '../../shared/remote/files';
 import { captureDesktopInput } from './desktopInputMetadata';
 import { RemoteFileSync } from './remoteFileSync';
@@ -257,6 +262,47 @@ describe('desktop input capture and upload admission', () => {
     f.setOwner(null); expect(f.sync.canCaptureInput()).toBe(false);
     f.setOwner(owner); f.setEnabled(false); expect(f.sync.canCaptureInput()).toBe(false);
     f.setEnabled(true); f.sync.configure(false); expect(f.sync.canCaptureInput()).toBe(false);
+  });
+
+  it('reports retryable and non-retryable input file issues in issueSummary and clears after recovery', async () => {
+    const f = fixture(); await f.capture();
+    f.request.mockResolvedValueOnce(ok(policy)).mockRejectedValueOnce(new Error('temporary transfer failure'));
+    await f.tick();
+    expect(f.sync.health()).toEqual({ degraded: true, pending: 1 });
+    expect(f.sync.issueSummary()).toMatchObject({
+      total: 1,
+      truncated: false,
+      issues: [expect.objectContaining({
+        kind: RemoteSyncFileIssueKind.Input,
+        localSessionId: 's',
+        sessionTitle: 'Task',
+        fileName: 'photo.png',
+        status: RemoteSyncFileIssueStatus.Retrying,
+        reason: RemoteSyncFileIssueReason.TransferBusy,
+        retryable: true,
+      })],
+    });
+    expect(f.sync.retryAll()).toBe(true);
+    await f.tick();
+    expect(f.sync.health()).toEqual({ degraded: false, pending: 0 });
+    expect(f.sync.issueSummary()).toEqual({ issues: [], total: 0, truncated: false });
+
+    const unsupported = fixture(); await unsupported.capture('exe');
+    await unsupported.tick();
+    expect(unsupported.sync.health()).toEqual({ degraded: true, pending: 1 });
+    expect(unsupported.sync.issueSummary()).toMatchObject({
+      total: 1,
+      truncated: false,
+      issues: [expect.objectContaining({
+        kind: RemoteSyncFileIssueKind.Input,
+        localSessionId: 's',
+        fileName: 'selected.exe',
+        status: RemoteSyncFileIssueStatus.Waiting,
+        reason: RemoteSyncFileIssueReason.TypeNotAllowed,
+        retryable: false,
+      })],
+    });
+    expect(unsupported.sync.retryAll()).toBe(false);
   });
 });
 
