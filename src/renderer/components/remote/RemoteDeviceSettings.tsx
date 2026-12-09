@@ -15,9 +15,9 @@ import { remoteSettingsService } from '../../services/remoteSettings';
 import type { RootState } from '../../store';
 import Modal from '../common/Modal';
 import ComposeIcon from '../icons/ComposeIcon';
-import RemoteControlIcon from '../icons/RemoteControlIcon';
 import { isCloudSyncEnabled, isMobileRemoteOnline, isRemoteControlEnabled, needsRemoteSignIn, normalizeRemoteDeviceName, remoteConnectionDescription, remoteConnectionFailure, remoteSettingsSwitchChecked } from '../settings/remoteControlState';
 import { SETTINGS_ACTION_BUTTON_CLASS, SETTINGS_PRIMARY_BUTTON_CLASS, SettingsItem, SettingsSwitch } from '../settings/SettingsLayout';
+import { SETTINGS_DESCRIPTION_TEXT, SETTINGS_SECTION_TITLE_TEXT } from '../settings/settingsTypography';
 import {
   RemoteCloudSyncConfirmCard,
   RemoteConfirmVariant,
@@ -296,18 +296,24 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
   };
 
   return <div className="space-y-6">
-    <div className="flex min-h-[116px] items-center gap-4 rounded-xl border border-border bg-surface px-4 py-[7px]">
-      <div className="shrink-0 text-center">
-        <div className="overflow-hidden rounded-lg border border-border bg-white"><QRCodeSVG value={entry.url} size={78} marginSize={2} bgColor="#FFFFFF" fgColor="#000000" title={`${t(isDownload ? 'remoteQrAppDownload' : 'remoteQrOfficialSite')}: ${entry.url}`} /></div>
-        <p className="mt-[3px] max-w-20 text-[11px] leading-4 text-secondary">{t(isDownload ? 'remoteQrAppDownload' : 'remoteQrOfficialSiteCompact')}</p>
+    <div className="remote-devices-banner flex items-center justify-between gap-5 rounded-xl border border-border px-5 py-4">
+      <div className="min-w-0 max-w-[440px] flex-1">
+        <p className={`${SETTINGS_SECTION_TITLE_TEXT} font-semibold tracking-[-0.01em] text-foreground`}>
+          {t('remoteDevicesBannerTitle')}
+        </p>
+        <p className={`mt-1.5 ${SETTINGS_DESCRIPTION_TEXT} text-secondary`}>
+          {t(isDownload ? 'remoteDevicesBannerDownloadDescription' : 'remoteDevicesBannerWebsiteDescription')}
+        </p>
       </div>
-      <div className="min-w-0 flex-1">
-        <p className="mb-2 text-sm font-semibold">{t('remoteDevicesBannerTitle')}</p>
-        <p className="text-xs leading-5 text-secondary">{t('remoteDevicesBannerBenefits')}</p>
-        {isDownload && <p className="mt-1 text-[11px] leading-4 text-secondary">{t('remoteQrAppDownloadHint')}</p>}
-      </div>
-      <div aria-hidden="true" className="hidden h-20 w-20 shrink-0 items-center justify-center rounded-full bg-surface-raised text-foreground/20 lg:flex">
-        <RemoteControlIcon className="h-12 w-12" />
+      <div className="shrink-0 rounded-xl bg-white p-1.5 shadow-[0_2px_10px_-2px_rgba(15,23,42,0.09),0_1px_2px_rgba(15,23,42,0.05)] ring-1 ring-black/[0.06] dark:shadow-[0_4px_16px_-4px_rgba(0,0,0,0.55),0_1px_2px_rgba(0,0,0,0.35)] dark:ring-white/10 motion-safe:transition-transform motion-safe:duration-150 motion-safe:hover:scale-[1.03]">
+        <QRCodeSVG
+          value={entry.url}
+          size={72}
+          marginSize={1}
+          bgColor="#FFFFFF"
+          fgColor="#000000"
+          title={`${t(isDownload ? 'remoteQrAppDownload' : 'remoteQrOfficialSite')}: ${entry.url}`}
+        />
       </div>
     </div>
     <section aria-labelledby={`${id}-computer`}>
