@@ -609,3 +609,165 @@ test('a verified idle job settlement notice preserves the next turn outcome with
     });
   }
 });
+
+test('send_message waking a previously settled subagent preserves turn settlement in both same-turn and follow-up turns', () => {
+  const step = (seq: number, inserted: object[], removedCount = 0) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted });
+  const settled1 = { id: 'settled-1', source: { kind: 'subagent-settled', senderSessionId: 'child-1' } };
+  const relay2 = { id: 'relay-2', source: { kind: 'agent-message', senderSessionId: 'child-1' } };
+  const settled2 = { id: 'settled-2', source: { kind: 'subagent-settled', senderSessionId: 'child-1' } };
+
+  // Earlier turn creates and settles child-1
+  const history = [
+    inbox(0, [input('req-1')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-1')),
+    row(4, 'subagent/catalog', { version: 3, mode: 'continuable', name: 'worker', childId: 'child-1' }),
+    end(5, 1),
+    inbox(6, [settled1]),
+    start(7, 2),
+    inbox(8, [], 1),
+    row(9, 'user/message', settled1),
+    end(10, 2),
+  ];
+
+  // Follow-up turn wakes child-1 via send_message; child relays and settles within the same turn
+  const sameTurn = [
+    ...history,
+    inbox(11, [input('req-2')]),
+    start(12, 3),
+    inbox(13, [], 1),
+    row(14, 'user/message', input('req-2')),
+    row(15, 'tool/call', { callId: 'sm-1', name: 'send_message', arguments: JSON.stringify({ agent: 'worker', message: 'continue' }) }),
+    row(16, 'tool/result', { callId: 'sm-1', message: { callId: 'sm-1', content: [{ type: 'text', text: 'message delivered to agent worker' }] } }),
+    step(17, [relay2]),
+    step(18, [], 1),
+    row(19, 'user/message', relay2),
+    step(20, [settled2]),
+    step(21, [], 1),
+    row(22, 'user/message', settled2),
+    row(23, 'assistant/message', { content: 'all done' }),
+    end(24, 3),
+  ];
+  expect(inspectRemoteTurn(sameTurn, 0, 'req-2', -1)).toMatchObject({
+    status: 'succeeded', accepted: true, hasActiveRun: false, turn: 3,
+  });
+
+  // Follow-up turn wakes child-1 by childId and ends before child settles; stays running until next turn receives subagent-settled
+  const beforeSettle = [
+    ...history,
+    inbox(11, [input('req-3')]),
+    start(12, 3),
+    inbox(13, [], 1),
+    row(14, 'user/message', input('req-3')),
+    row(15, 'tool/call', { callId: 'sm-2', name: 'send_message', arguments: JSON.stringify({ agent: 'child-1', message: 'continue' }) }),
+    row(16, 'tool/result', { callId: 'sm-2', message: { callId: 'sm-2', content: [{ type: 'text', text: 'message delivered to agent child-1' }] } }),
+    end(17, 3),
+  ];
+  expect(inspectRemoteTurn(beforeSettle, 0, 'req-3')).toMatchObject({
+    status: 'running', accepted: true, hasActiveRun: true, turn: 3,
+  });
+  const afterSettle = [
+    ...beforeSettle,
+    inbox(18, [settled2]),
+    start(19, 4),
+    inbox(20, [], 1),
+    row(21, 'user/message', settled2),
+    end(22, 4),
+  ];
+  expect(inspectRemoteTurn(afterSettle, 0, 'req-3')).toMatchObject({
+    status: 'succeeded', accepted: true, hasActiveRun: false, turn: 4,
+  });
+});
+
+test('send_message fails closed on error results, inherited/unknown children, shared turns, and remote child interaction', async () => {
+  const step = (seq: number, inserted: object[], removedCount = 0) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted });
+  const settled = { id: 'settled-2', source: { kind: 'subagent-settled', senderSessionId: 'child-1' } };
+  const catalog = row(0, 'subagent/catalog', { version: 3, mode: 'continuable', name: 'worker', childId: 'child-1' });
+
+  // 1. Failed send_message must not authorize subsequent subagent-settled
+  const failedSend = [
+    catalog,
+    inbox(1, [input('req-fail')]),
+    start(2, 1),
+    inbox(3, [], 1),
+    row(4, 'user/message', input('req-fail')),
+    row(5, 'tool/call', { callId: 'sm-err', name: 'send_message', arguments: JSON.stringify({ agent: 'worker', message: 'hi' }) }),
+    row(6, 'tool/result', { callId: 'sm-err', isError: true, message: { callId: 'sm-err', isError: true } }),
+    step(7, [settled]),
+    step(8, [], 1),
+    row(9, 'user/message', settled),
+    end(10, 1),
+  ];
+  expect(inspectRemoteTurn(failedSend, 0, 'req-fail')).toMatchObject({ status: 'unknown', hasActiveRun: false });
+
+  // 2. Inherited subagent/catalog entry must not be attributed to this session
+  const inheritedCatalog = [
+    catalog,
+    inbox(1, [input('req-inh')]),
+    start(2, 1),
+    inbox(3, [], 1),
+    row(4, 'user/message', input('req-inh')),
+    row(5, 'tool/call', { callId: 'sm-inh', name: 'send_message', arguments: JSON.stringify({ agent: 'worker', message: 'hi' }) }),
+    row(6, 'tool/result', { callId: 'sm-inh', message: { callId: 'sm-inh' } }),
+    step(7, [settled]),
+    step(8, [], 1),
+    row(9, 'user/message', settled),
+    end(10, 1),
+  ];
+  expect(inspectRemoteTurn(inheritedCatalog, 1, 'req-inh')).toMatchObject({ status: 'unknown', hasActiveRun: false });
+
+  // 3. Shared turn with foreign input calling send_message still fails closed
+  const shared = [
+    catalog,
+    inbox(1, [input('req-shared'), input('foreign')]),
+    start(2, 1),
+    inbox(3, [], 2),
+    row(4, 'user/message', input('req-shared')),
+    row(5, 'user/message', input('foreign')),
+    row(6, 'tool/call', { callId: 'sm-sh', name: 'send_message', arguments: JSON.stringify({ agent: 'worker', message: 'hi' }) }),
+    row(7, 'tool/result', { callId: 'sm-sh', message: { callId: 'sm-sh' } }),
+    step(8, [settled]),
+    step(9, [], 1),
+    row(10, 'user/message', settled),
+    end(11, 1),
+  ];
+  expect(inspectRemoteTurn(shared, 0, 'req-shared')).toMatchObject({ status: 'unknown', hasActiveRun: false });
+
+  // 4. Continued child woken by send_message does not grant remote interactionOwned via originalChild
+  const parentOpen = [
+    catalog,
+    inbox(1, [input('req-mob')]),
+    start(2, 1),
+    inbox(3, [], 1),
+    row(4, 'user/message', input('req-mob')),
+    row(5, 'tool/call', { callId: 'sm-mob', name: 'send_message', arguments: JSON.stringify({ agent: 'worker', message: 'hi' }) }),
+    row(6, 'tool/result', { callId: 'sm-mob', message: { callId: 'sm-mob' } }),
+    end(7, 1),
+  ];
+  const continuedChildEvents = [
+    inbox(0, [{ id: 'act-1', source: { kind: 'user' } }]),
+    start(1, 1),
+    inbox(2, [], 1),
+    end(3, 1),
+    inbox(4, [{ id: 'relay-in', source: { kind: 'agent-message', form: 'relay', senderSessionId: 'parent' } }]),
+    start(5, 2),
+    inbox(6, [], 1),
+    row(7, 'user/message', { id: 'relay-in', source: { kind: 'agent-message', form: 'relay', senderSessionId: 'parent' } }),
+    row(8, 'tool/call', { callId: 'child-bash', name: 'bash' }),
+  ];
+  const liveCtx = {
+    get: (name: string) => name === 'agents'
+      ? new Map([
+          ['parent', { status: 'idle', session: { seq: parentOpen.length, inheritedEventCount: 0, snapshotEvents: () => parentOpen } }],
+          ['child-1', { status: 'running', session: { seq: continuedChildEvents.length, inheritedEventCount: 0, header: { origin: 'subagent', parentSession: 'parent' }, snapshotEvents: () => continuedChildEvents } }],
+        ])
+      : undefined,
+  };
+  const interactionCheck = await remoteTurnOperation(liveCtx, {
+    sessionId: 'parent', requestId: 'req-mob', interaction: { childId: 'child-1', toolName: 'bash', callId: 'child-bash' },
+  }, false);
+  expect(interactionCheck.interactionOwned).toBe(false);
+});

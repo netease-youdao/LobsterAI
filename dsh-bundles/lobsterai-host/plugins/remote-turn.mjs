@@ -117,6 +117,14 @@ function matchesJobNotice(message, jobId) {
     && typeof message.content[0].text === 'string' && message.content[0].text.includes(jobId);
 }
 
+function parseSendMessageTarget(raw) {
+  let args = raw;
+  if (typeof raw === 'string') {
+    try { args = JSON.parse(raw); } catch { return undefined; }
+  }
+  return args && typeof args === 'object' && typeof args.agent === 'string' && args.agent.trim() ? args.agent.trim() : undefined;
+}
+
 export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, interaction, localSteerIds, desktopStop = false, recordLimit = PAGE_SIZE) {
   const linkedSteers = new Set(Array.isArray(localSteerIds) ? localSteerIds : []);
   const replay = Number.isSafeInteger(afterSeq) && afterSeq >= -1;
@@ -134,6 +142,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   const pendingChildren = new Set();
   const externalChildren = new Set();
   const pendingCalls = new Map();
+  const pendingSendMessages = new Map();
   const claimedMessages = new Set();
   const originalInputs = new Set();
   let accepted = false;
@@ -146,6 +155,8 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   let ambiguousChildren = false;
   let turnChildren = new Set();
   const catalogByName = new Map();
+  const sessionCatalogById = new Map();
+  const sessionCatalogByName = new Map();
   let status = UNKNOWN;
   let parentTerminal = null;
   const sourceId = message => ['user', 'retry'].includes(message?.source?.kind) ? message.source.rpcId : undefined;
@@ -222,7 +233,14 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
     previous = inherited ? undefined : event;
     if (replacement) continue;
     if (!inherited) rememberContext(event, passiveIds, requestId);
-    if (type === 'turn/start') pendingCalls.clear();
+    if (type === 'turn/start') { pendingCalls.clear(); pendingSendMessages.clear(); }
+    if (!inherited && type === 'subagent/catalog' && typeof data?.childId === 'string' && data.childId) {
+      sessionCatalogById.set(data.childId, { mode: data.mode });
+      if (typeof data.name === 'string' && data.name) {
+        const previousId = sessionCatalogByName.get(data.name);
+        sessionCatalogByName.set(data.name, previousId === undefined || previousId === data.childId ? data.childId : null);
+      }
+    }
     if (!inherited && openTurn !== null && (ownedTurn === openTurn || consumedLocalSteer)
       && (type === 'subagent/catalog' || type === 'tool/result' && data.meta?.kind === 'activation')) {
       const childId = data.childId ?? data.meta?.childId;
@@ -242,7 +260,30 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       }
     }
     if (!inherited && openTurn !== null && ownedTurn === openTurn && type === 'tool/call') pendingCalls.set(data.callId, data.name);
-    if (type === 'tool/result') pendingCalls.delete(data.callId ?? data.message?.toolCallId ?? data.message?.callId);
+    if (!inherited && openTurn !== null && (ownedTurn === openTurn || consumedLocalSteer) && type === 'tool/call'
+      && data.name === 'send_message' && typeof data.callId === 'string' && data.callId) {
+      const target = parseSendMessageTarget(data.arguments);
+      if (target) pendingSendMessages.set(data.callId, target);
+    }
+    if (type === 'tool/result') {
+      const resultCallId = data.callId ?? data.message?.toolCallId ?? data.message?.callId;
+      pendingCalls.delete(resultCallId);
+      const sendTarget = pendingSendMessages.get(resultCallId);
+      if (sendTarget !== undefined) {
+        pendingSendMessages.delete(resultCallId);
+        const isError = Boolean(data.isError || data.message?.isError || data.error || data.meta?.lobsterToolResult?.isError);
+        if (!inherited && !isError && openTurn !== null && (ownedTurn === openTurn || consumedLocalSteer)) {
+          const childId = sessionCatalogByName.has(sendTarget)
+            ? sessionCatalogByName.get(sendTarget)
+            : (sessionCatalogById.has(sendTarget) ? sendTarget : null);
+          if (childId) {
+            if (ownedTurn === openTurn) pendingChildren.add(childId);
+            turnChildren.add(childId);
+            if (sessionCatalogById.get(childId)?.mode === 'external') externalChildren.add(childId);
+          }
+        }
+      }
+    }
     if (type === 'agent/inbox/spliced') {
       const queue = queues[data.target];
       const count = data.removedCount ?? 0;
