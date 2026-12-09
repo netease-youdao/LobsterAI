@@ -189,10 +189,10 @@
 
 1. **「设置 → 数据与隐私」作为账号数据云端同步唯一控制台（置顶卡片）**：
    - 主开关：「同步任务记录与助手到云端」（显示当前同步到的账号与空间）；
-   - 同步状态摘要：已同步 / 同步中（后台待上传任务数）/ 同步暂停 / 部分任务异常（支持「全部重试同步」、点击展开异常列表及单条详情/重试/发布目标确认）/ 已删除任务等待同步（打开日志诊断）；
+   - 同步状态摘要：已开启 / 同步中（后台待上传任务或文件数）/ 同步暂停（仅在断网或账号、设备级阻断时展示）；单任务失败/版本冲突、文件跳过明细与已删除任务待确认均在后台静默处理与遥测上报，不在设置页展示焦虑型失败清单或“打开诊断日志”按钮（统一收口至应用公用的日志导出）；
    - 未同步历史行（当云端同步已开启且 `unassociatedSessionCount > 0 || unassociatedAgentCount > 0` 时展示）：`本机历史数据 · [同步历史]`，弹窗自定义选择支持按助手/任务标题搜索、按助手折叠/整组勾选及每组增量展开；
    - 依赖说明：当手机远程访问已上线且开启时，标注“已联动手机远程访问”；
-   - 异常轻感知：当云端同步已开启且存在待处理同步异常时，在设置侧栏「数据与隐私」Tab 上展示轻量提示点。
+   - 异常轻感知：仅当云端同步已开启且存在需要用户介入的账号/设备/版本级硬阻断（如登录过期、设备被移除/注销、安全存储不可用、版本需升级、保存失败）时，在设置侧栏「数据与隐私」Tab 上展示轻量提示点。
 2. **高频主路径零侵入**：
    - 侧栏 Agent 菜单、Agent 悬停浮卡、Agent 设置弹窗、单条任务菜单、任务悬停浮卡、侧栏多选底栏及聊天详情页（含标题栏与聊天顶部）均不露出同步或归属入口。
 3. **连接手机与设备管理边界清晰**：
@@ -309,8 +309,8 @@ flowchart TD
 
 1. **云端同步设置卡片（`src/renderer/components/settings/CloudSyncSettingsCard.tsx`）**：
    - 挂载于 `DataPrivacySettingsSection`（[src/renderer/components/Settings.tsx](file:///Users/wangning/Dev/lobsterai/src/renderer/components/Settings.tsx)「数据与隐私」页顶部）；
-   - 提供「同步任务记录与助手到云端」总开关、当前同步账号/空间、同步状态与异常明细（含全部重试与待同步删除诊断）、本机历史数据补同步入口，以及「关闭云端同步将联动关闭手机远程访问」二次确认弹窗；
-   - 同步异常时通过 `hasCloudSyncAttention()` 在设置侧栏「数据与隐私」Tab 展示轻量提示点。
+   - 提供「同步任务记录与助手到云端」总开关、当前同步账号/空间、精简同步状态（已开启/同步中/同步暂停及账号或设备级阻断提示）、本机历史数据补同步入口，以及「关闭云端同步将联动关闭手机远程访问」二次确认弹窗；不向普通用户展示单任务/文件失败清单、删除待确认提示或打开诊断日志入口；
+   - 仅在发生需要用户介入的账号/设备/版本级硬阻断时，通过 `hasCloudSyncAttention()` 在设置侧栏「数据与隐私」Tab 展示轻量提示点。
 2. **远程设备页与连接手机弹层解耦（[src/renderer/components/remote/RemoteDeviceSettings.tsx](file:///Users/wangning/Dev/lobsterai/src/renderer/components/remote/RemoteDeviceSettings.tsx) 与 [RemoteControlPopover.tsx](file:///Users/wangning/Dev/lobsterai/src/renderer/components/remote/RemoteControlPopover.tsx)）**：
    - 开关明确控制 `remoteControlEnabled`；若 `cloudSyncEnabled === false`，点击开启先引导确认「同时开启云端同步与手机远程访问」；
    - 移除重复的待同步进度、历史同步提醒与任务内容异常列表；设备管理仅保留单向轻量链接跳转至「数据与隐私」。
