@@ -12,6 +12,62 @@ class RemoteArtifactPolicyTest {
     private val artifact = RemoteArtifact("artifact", "session", "报告", "2", "2", "ready", "ready", null,
         version, null, null)
 
+    private val placeholder = RemoteContentBlock("artifact", null, "draft.pdf", artifactId = "local",
+        availability = "desktop_only", reason = "  UPLOAD_PENDING  ")
+    private val published = artifact.copy(localArtifactId = "local", latest = version.copy(messageId = "m2"))
+
+    @Test fun localPlaceholderPromotesAcrossMessagesInOneReplyAndOpensLatest() {
+        val match = RemoteArtifactPolicy.matchingManifest(placeholder, "session", listOf(published))
+        val file = RemoteArtifactPolicy.resolve(placeholder, match, setOf("m1", "m2"))
+        assertEquals("ready", file.availability)
+        assertNull(file.reason)
+        assertEquals("artifact", file.artifactId)
+        assertEquals("report.pdf", file.name)
+        assertEquals("application/pdf", file.mimeType)
+        assertEquals("3", file.sizeBytes)
+        assertNull(RemoteArtifactPresentation.requestedVersion(file.artifactVersion, file.referenceMode))
+    }
+
+    @Test fun downloadRechecksReplyOwnershipAfterTheCardWasRendered() {
+        val file = RemoteArtifactPolicy.resolve(placeholder, published, setOf("m1", "m2"))
+        val next = version.copy(version = "3", messageId = "m1")
+        assertEquals(next, RemoteArtifactPolicy.versionForBlock(file, published.copy(latest = next)))
+        assertNull(RemoteArtifactPolicy.versionForBlock(file, published.copy(latest = next.copy(messageId = "another-turn"))))
+        assertNull(RemoteArtifactPolicy.versionForBlock(file, published.copy(latest = version)))
+        val ordinary = placeholder.copy(availability = "ready", referenceMode = "latest")
+        assertEquals(version, RemoteArtifactPolicy.versionForBlock(ordinary, artifact))
+    }
+
+    @Test fun otherRepliesMissingOwnershipAndFailedUploadsCannotPromote() {
+        for ((block, manifest) in listOf(
+            placeholder to published.copy(latest = version.copy(messageId = "previous")),
+            placeholder to published.copy(latest = version),
+            placeholder to published.copy(latest = null),
+            placeholder.copy(reason = "upload_failed") to published,
+        )) {
+            val file = RemoteArtifactPolicy.resolve(block, manifest, setOf("m2"))
+            assertEquals("desktop_only", file.availability)
+            assertEquals("local", file.artifactId)
+        }
+        assertNull(RemoteArtifactPolicy.matchingManifest(placeholder, "other", listOf(published)))
+        val missing = RemoteArtifactPolicy.resolve(placeholder, published.copy(availability = "missing"), setOf("m2"))
+        assertEquals(RemoteArtifactPresentation.DisplayState.Missing,
+            RemoteArtifactPresentation.displayState(missing.availability, missing.reason))
+    }
+
+    @Test fun directIdWinsAndReadyPinnedBlocksKeepTheirVersion() {
+        val direct = published.copy(id = "local")
+        assertEquals(direct, RemoteArtifactPolicy.matchingManifest(placeholder, "session", listOf(published, direct)))
+        val pinned = placeholder.copy(availability = "ready", referenceMode = "pinned", artifactVersion = "1", reason = null)
+        assertNull(RemoteArtifactPolicy.matchingManifest(pinned, "session", listOf(published)))
+        val file = RemoteArtifactPolicy.resolve(pinned, direct, setOf("m2"))
+        assertEquals(pinned, file)
+        assertEquals("draft.pdf", file.name)
+        assertEquals("1", RemoteArtifactPresentation.requestedVersion(file.artifactVersion, file.referenceMode))
+        assertEquals(RemoteArtifactPresentation.DisplayState.Syncing,
+            RemoteArtifactPresentation.displayState(" DESKTOP_ONLY ", " ", " Validating "))
+    }
+
     @Test fun compatiblePreviewAndExportUseDistinctBytesOfTheSelectedVersion() {
         val png = RemoteCompatiblePreview("image/png", "5", "1".repeat(64))
         val bmp = version.copy(mimeType = "image/bmp", compatiblePreview = png)

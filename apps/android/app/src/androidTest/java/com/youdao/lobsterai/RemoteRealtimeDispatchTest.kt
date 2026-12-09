@@ -28,6 +28,19 @@ class RemoteRealtimeDispatchTest {
         } finally { realtime.stop() }
     }
 
+    @Test fun artifactEventWithoutLatestVersionRefreshesTheExactRevision() {
+        val events = mutableListOf<List<String>>()
+        val realtime = RemoteRealtime(InstrumentationRegistry.getInstrumentation().targetContext,
+            { session, artifact, revision -> events.add(listOf(session, artifact, revision)); true }
+        ) { _, _, _, _ -> fail("A handled artifact update should not reload the whole session") }
+        try {
+            RemoteRealtime::class.java.getDeclaredField("ready").apply { isAccessible = true }.setBoolean(realtime, true)
+            RemoteRealtime::class.java.getDeclaredMethod("handle", String::class.java).apply { isAccessible = true }
+                .invoke(realtime, """{"type":"session.event","eventType":"artifact.changed","sessionId":"s","payload":{"artifactId":"a","revision":"7","syncState":"uploading"}}""")
+            assertEquals(listOf(listOf("s", "a", "7")), events)
+        } finally { realtime.stop() }
+    }
+
     @Test fun sessionAndRecoveryEventsRemainIndependentOfCatalogHints() {
         val events = mutableListOf<List<String?>>()
         val realtime = RemoteRealtime(InstrumentationRegistry.getInstrumentation().targetContext) { type, session, device, resource ->
@@ -38,14 +51,15 @@ class RemoteRealtimeDispatchTest {
         try {
             ready.setBoolean(realtime, true)
             handle.invoke(realtime, """{"type":"session.event","data":{"sessionId":"s","deviceId":"d","event":{"type":"session.reset"}}}""")
+            handle.invoke(realtime, """{"type":"session.event","eventType":"artifact.changed","sessionId":"s","deviceId":"d","payload":{"syncState":"uploading"}}""")
             handle.invoke(realtime, """{"type":"command.changed","sessionId":"s","deviceId":"d"}""")
             handle.invoke(realtime, """{"type":"resync.required","code":"SEQ_GAP","sessionId":"s","deviceId":"d"}""")
             handle.invoke(realtime, """{"type":"resync.required","code":"ACCESS_REVOKED","sessionId":"s","deviceId":"d"}""")
-            assertEquals(listOf("session.event", "command.changed", "resync.required", "access.revoked"), events.map { it[0] })
+            assertEquals(listOf("session.event", "artifact.changed", "command.changed", "resync.required", "access.revoked"), events.map { it[0] })
             assertTrue(events.all { it[1] == "s" && it[2] == "d" && it[3] == null })
             realtime.stop()
             handle.invoke(realtime, """{"type":"session.event","sessionId":"s","deviceId":"d"}""")
-            assertEquals(4, events.size)
+            assertEquals(5, events.size)
         } finally { realtime.stop() }
     }
 }

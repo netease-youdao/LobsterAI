@@ -45,6 +45,7 @@ import androidx.core.content.ContextCompat
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -419,7 +420,15 @@ class MainActivity : ComponentActivity() {
     private var showLeaveConfirmation by mutableStateOf(false)
     // Login enables same-account synchronization, matching the iOS bootstrap.
     private val remoteSyncEnabled: Boolean get() = user != null
-    private var remoteSnapshot by mutableStateOf<RemoteDesktopSnapshot?>(null)
+    private var remoteSnapshot by mutableStateOf<RemoteDesktopSnapshot?>(null, object : androidx.compose.runtime.SnapshotMutationPolicy<RemoteDesktopSnapshot?> {
+        override fun equivalent(a: RemoteDesktopSnapshot?, b: RemoteDesktopSnapshot?): Boolean {
+            if (a == null || b == null) return a == b
+            return a.copy(items = b.items) == b && a.items.size == b.items.size &&
+                a.items.zip(b.items).all { (old, new) ->
+                    if (old.isOnline && new.isOnline) old.copy(lastSeenAt = new.lastSeenAt) == new else old == new
+                }
+        }
+    })
     private var confirmedDisconnections by mutableStateOf<Map<String, String>>(emptyMap())
     private var remoteConnectionSnapshot by mutableStateOf<RemoteDeviceConnectionSnapshot?>(null)
     private var remoteMobileConnectionSnapshot by mutableStateOf<RemoteMobileConnectionSnapshot?>(null)
@@ -529,7 +538,10 @@ class MainActivity : ComponentActivity() {
     private var remoteSessionsLoaded by mutableStateOf(false)
     private var remoteHistoryCatalogDirty by mutableStateOf(false)
     private var remoteSessionsError by mutableStateOf<String?>(null)
-    private var selectedSession by mutableStateOf<RemoteSessionSummary?>(null)
+    private var selectedSession by mutableStateOf<RemoteSessionSummary?>(null, object : androidx.compose.runtime.SnapshotMutationPolicy<RemoteSessionSummary?> {
+        override fun equivalent(a: RemoteSessionSummary?, b: RemoteSessionSummary?) =
+            if (a == null || b == null) a == b else a.copy(syncedAt = b.syncedAt) == b
+    })
     private var showRemoteSessionMenu by mutableStateOf(false)
     private var showRemoteDeleteConfirmation by mutableStateOf(false)
     // Confirmed deletions must also disappear from already-mounted Agent pages.
@@ -567,6 +579,8 @@ class MainActivity : ComponentActivity() {
     private val remoteTurnCredits by derivedStateOf { RemoteTaskCredits.byAssistantID(remoteMessages) }
     private var remoteMessagesCursor by mutableStateOf<String?>(null)
     private var remoteHistoryLoaded = false
+    private var backgroundMessageGeneration: Int? = null
+    private val messageReadInFlight get() = remoteMessagesLoading || backgroundMessageGeneration == remoteMessageGeneration
     private var remoteMessagesLoading by mutableStateOf(false)
     private var remoteHistoryLoading by mutableStateOf(false)
     private var remoteMessagesResolvingShortHistory by mutableStateOf(false)
@@ -581,6 +595,9 @@ class MainActivity : ComponentActivity() {
     private var remoteQuestionBusyId by mutableStateOf<String?>(null)
     private var remoteArtifacts by mutableStateOf<List<RemoteArtifact>>(emptyList())
     private var remoteArtifactsCursor by mutableStateOf<String?>(null)
+    private var artifactListDirty = true
+    private var queuedArtifactRefresh = false
+    private val hydratedArtifactIds = mutableSetOf<String>()
     private var remoteArtifactsLoading by mutableStateOf(false)
     private var showRemoteArtifactsSheet by mutableStateOf(false)
     private var inAppToastMessage by mutableStateOf<String?>(null)
@@ -630,7 +647,7 @@ class MainActivity : ComponentActivity() {
     private var readWindowFocused by mutableStateOf(false)
     private var partialReadReply by mutableStateOf<Pair<RemoteSessionSummary, RemoteMessageItem>?>(null)
     private var displayedReadSeq by mutableStateOf<String?>(null)
-    private val remoteRealtime: RemoteRealtime by lazy { RemoteRealtime(this) { type, sessionId, deviceId, resource ->
+    private val remoteRealtime: RemoteRealtime by lazy { RemoteRealtime(this, ::refreshChangedArtifact) { type, sessionId, deviceId, resource ->
         if (user == null || !remoteSyncEnabled) return@RemoteRealtime
         when (type) {
             "access.revoked" -> {
@@ -690,7 +707,15 @@ class MainActivity : ComponentActivity() {
             "session.event", "resync.required", "artifact.changed" -> {
                 if (sessionId == selectedSession?.id) {
                     snapshotRetry.resetPartial()
-                    scheduleRemoteRealtimeRefresh(detail = true)
+                    if (type == "artifact.changed" || type == "resync.required") artifactListDirty = true
+                    val session = selectedSession
+                    val client = remoteClient
+                    val owner = user?.userId
+                    if (type == "artifact.changed" && session != null && client != null && owner != null &&
+                        screen == Screen.SESSION_DETAIL && hasCurrentRemoteReadBaseline() && !remoteControlStateStale &&
+                        remoteDetailStaleSessionId != session.id) {
+                        refreshRemoteArtifacts(session, client, owner)
+                    } else scheduleRemoteRealtimeRefresh(detail = true)
                 } else {
                     remoteCatalogPlan = remoteCatalogPlan.merged(RemoteCatalogRefreshPlan.hint(deviceId, "sessions", sessionId))
                     scheduleRemoteRealtimeRefresh()
@@ -700,10 +725,13 @@ class MainActivity : ComponentActivity() {
                 reconcileRemotePendingSend()
                 if (remoteOptimisticCreate?.sessionId == selectedSession?.id) scheduleRemoteRealtimeRefresh(detail = true)
             }
-            "reconcile" -> scheduleRemoteRealtimeRefresh(
-                devices = true, sessions = true, metadata = true,
-                detail = screen == Screen.SESSION_DETAIL,
-            )
+            "reconcile" -> {
+                artifactListDirty = true
+                scheduleRemoteRealtimeRefresh(
+                    devices = true, sessions = true, metadata = true,
+                    detail = screen == Screen.SESSION_DETAIL,
+                )
+            }
         }
     } }
     private val remoteRefreshHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -1194,7 +1222,7 @@ class MainActivity : ComponentActivity() {
             }
             refreshRemoteCatalogMetadata(plan, refreshMetadata)
             if (refreshDetail && screen == Screen.SESSION_DETAIL) {
-                if (remoteMessagesLoading) scheduleRemoteRealtimeRefresh(detail = true)
+                if (messageReadInFlight) scheduleRemoteRealtimeRefresh(detail = true)
                 else fetchRemoteMessages(silent = true)
             }
         }
@@ -7654,7 +7682,7 @@ class MainActivity : ComponentActivity() {
                                                 responseIsActive = live, activityAvailable = allowsLiveActivity) }
                                         } else section.blocks.forEach { row ->
                                             val owner = entry.values.first { it.id == row.messageId }
-                                            RemoteReplyBlock(owner, row.block, session.id, responseArtifacts = responseBlocks.map { it.block }.filter { it.type == "artifact" })
+                                            RemoteReplyBlock(owner, row.block, session.id, responseBlocks = responseBlocks)
                                         }
                                     }
                                 }
@@ -7671,7 +7699,7 @@ class MainActivity : ComponentActivity() {
                             render(partition.visible)
                             val artifacts = RemoteConversationArtifacts.blocks(entry.values)
                             // Reuse the original message for full-answer copy/model metadata and file actions.
-                            if (artifacts.isNotEmpty()) RemoteArtifactBlockCards(session.id, artifacts, entry.values.last().body)
+                            if (artifacts.isNotEmpty()) RemoteArtifactBlockCards(session.id, artifacts, entry.values.last().body, entry.values.map { it.id }.toSet())
                             RemoteActivityLayout.footerMessage(partition.visible, inProgress)?.let { last ->
                                 RemoteConversationMessage(last, session.id, responseBlocks = responseBlocks,
                                     suppressedBlocks = last.blocks.map { RemoteResponseBlock(last.id, it) }.toSet(),
@@ -7990,13 +8018,13 @@ class MainActivity : ComponentActivity() {
                                         !RemoteConversationTimeline.hasTerminalResponseContent(message),
                                     toolState = block.toolCallId?.let { id -> remoteTools.firstOrNull { it.id == id } },
                                     allowsToolActivity = activityAvailable && responseIsActive,
-                                    responseArtifacts = responseBlocks.map { it.block }.filter { it.type == "artifact" },
+                                    responseBlocks = responseBlocks,
                                 )
                             }
                         }
                 }
                 generatedFiles?.invoke()
-                if (artifacts.isNotEmpty()) RemoteArtifactBlockCards(sessionId, artifacts, message.body)
+                if (artifacts.isNotEmpty()) RemoteArtifactBlockCards(sessionId, artifacts, message.body, responseBlocks.map { it.messageId }.toSet() + message.id)
                 if (activityAvailable && responseIsActive && message.status == "streaming") RemoteGeneratingLabel()
             }
             if (showFooter && !responseIsActive && message.role == "assistant" && !message.isReference) {
@@ -8066,22 +8094,27 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun RemoteArtifactBlockCards(sessionId: String, artifacts: List<RemoteContentBlock>, reply: String) {
+    internal fun RemoteArtifactBlockCards(sessionId: String, artifacts: List<RemoteContentBlock>, reply: String, messageIds: Set<String>) {
         ConversationGeneratedFiles {
             val session = selectedSession?.takeIf { it.id == sessionId }
             val client = remoteClient
-            DeliverableRows(artifacts, reply, { it.name.orEmpty() },
+            val files = artifacts.map { resolveArtifactBlock(sessionId, it, messageIds) }
+            DeliverableRows(files, reply, { it.name.orEmpty() },
                 { session != null && canReadRemoteArtifactBlock(session, it, allowWhileBusy = true) && inlineDeliverable(it.name, it.mimeType, it.sizeBytes?.toLongOrNull()) },
                 { block -> InlineArtifactImage(listOf(user?.userId, sessionId, block), block.name.orEmpty(),
                     load = { withContext(Dispatchers.IO) { downloadConversationBlock(requireNotNull(client), sessionId, block, purpose = ArtifactPurpose.CONTENT).second.file } },
-                    open = { session?.let { openRemoteArtifactBlock(it, block) } }) }) { block ->
+                    open = { session?.let { openRemoteArtifactBlock(it, block) } },
+                    share = { session?.let { openRemoteArtifactBlock(it, block, share = true) } }) }) { block ->
                 RemoteArtifactBlockCard(sessionId, block)
             }
         }
     }
 
+    private fun resolveArtifactBlock(sessionId: String, block: RemoteContentBlock, messageIds: Set<String>) =
+        RemoteArtifactPolicy.resolve(block, RemoteArtifactPolicy.matchingManifest(block, sessionId, remoteArtifacts), messageIds)
+
     private fun artifactDisplayState(sessionId: String, block: RemoteContentBlock): RemoteArtifactPresentation.DisplayState {
-        val manifest = remoteArtifacts.firstOrNull { it.sessionId == sessionId && it.id == block.artifactId }
+        val manifest = RemoteArtifactPolicy.matchingManifest(block, sessionId, remoteArtifacts)
         return RemoteArtifactPresentation.displayState(block.availability, block.reason, manifest?.syncState)
     }
 
@@ -8093,7 +8126,7 @@ class MainActivity : ComponentActivity() {
         val state = when {
             remoteArtifactBusyId != null && remoteArtifactBusyId == block.artifactId -> t("正在下载…")
             block.availability == "ready" -> null
-            block.availability != "missing" && block.reason in setOf("upload_failed", "storage_unavailable") -> t("同步暂不可用")
+            block.availability != "missing" && block.reason?.trim()?.lowercase() in setOf("upload_failed", "storage_unavailable") -> t("同步暂不可用")
             else -> display.subtitle?.let { t(it) }
         }
         ConversationFileCard(block.name ?: t("文件"), block.sizeBytes?.toLongOrNull(), state, mimeType = block.mimeType, remoteState = display,
@@ -8123,7 +8156,7 @@ class MainActivity : ComponentActivity() {
                         pairedToolOutput = if (row.block.type == "tool_input" && row.block.toolCallId != null) all.firstOrNull { it.block.type == "tool_output" && it.block.toolCallId == row.block.toolCallId } else null,
                         isThinkingActive = live && row == rows.lastOrNull() && row.block.type == "thinking",
                         toolState = remoteTools.firstOrNull { it.id == row.block.toolCallId },
-                        isNestedThinking = true, allowsToolActivity = live)
+                        isNestedThinking = true, allowsToolActivity = live, responseBlocks = all)
                 }
             }
         }
@@ -8437,11 +8470,13 @@ class MainActivity : ComponentActivity() {
         toolState: RemoteToolState? = null,
         isNestedThinking: Boolean = false,
         allowsToolActivity: Boolean = false,
-        responseArtifacts: List<RemoteContentBlock> = emptyList(),
+        responseBlocks: List<RemoteResponseBlock> = message.blocks.map { RemoteResponseBlock(message.id, it) },
         streamMarkdown: Boolean = message.status == "streaming",
     ) {
         val key = "${message.id}:${block.blockId ?: block.type}"
         val contentKey = remoteReplyContentKey(sessionId, block)
+        val responseArtifacts = responseBlocks.map { it.block }.filter { it.type == "artifact" }
+        val messageIds = responseBlocks.map { it.messageId }.toSet() + message.id
         val resolvedText = RemoteGeneratedImagePresentation.text(
             block.text ?: contentKey?.let(remoteReplyContent::get).orEmpty(),
             block.type, responseArtifacts,
@@ -8463,20 +8498,27 @@ class MainActivity : ComponentActivity() {
                     if (LocalConversationLinkHandler.current != null) RemoteMarkdownText(resolvedText, isStreaming = streamMarkdown)
                     else {
                         // Resolve local links against this reply first, then the session’s known files.
+                        val reserved = mutableSetOf<String>()
+                        val replyFiles = responseArtifacts.map { block ->
+                            val manifest = RemoteArtifactPolicy.matchingManifest(block, sessionId, remoteArtifacts)
+                            manifest?.id?.let(reserved::add)
+                            block.artifactId?.let(reserved::add)
+                            RemoteArtifactPolicy.resolve(block, manifest, messageIds).copy(name = block.name)
+                        }
                         val manifests = remoteArtifacts.filter { manifest ->
-                            manifest.sessionId == sessionId && responseArtifacts.none { it.artifactId == manifest.id }
+                            manifest.sessionId == sessionId && manifest.id !in reserved
                         }.map { manifest ->
                             RemoteContentBlock("artifact", null, manifest.latest?.fileName ?: manifest.name,
                                 artifactId = manifest.id, referenceMode = "latest",
                                 availability = manifest.availability, reason = manifest.reason)
                         }
-                        val links = responseArtifacts + manifests.filter { manifest ->
+                        val links = replyFiles + manifests.filter { manifest ->
                             responseArtifacts.none { it.name.equals(manifest.name, ignoreCase = true) }
                         }
                         val selected = selectedSession?.takeIf { it.id == sessionId }
                         fun readable(file: RemoteContentBlock): Boolean = selected != null &&
                             canReadRemoteArtifactBlock(selected, file, allowWhileBusy = true) &&
-                            (file in responseArtifacts || remoteArtifacts.any {
+                            (file in replyFiles || remoteArtifacts.any {
                                 it.id == file.artifactId && it.sessionId == sessionId && it.latest != null
                             })
                         val readableNames = links.filter(::readable).mapNotNull { it.name }.toSet()
@@ -8542,7 +8584,7 @@ class MainActivity : ComponentActivity() {
                 })
             }
             "attachment" -> RemoteUserAttachment(block, sessionId, message.id)
-            "artifact" -> RemoteArtifactBlockCard(sessionId, block)
+            "artifact" -> RemoteArtifactBlockCard(sessionId, resolveArtifactBlock(sessionId, block, messageIds))
             "tool" -> Unit
             else -> RemoteIconText(LobsterIconName.HelpSquare, "暂不支持的内容类型",
                 MaterialTheme.colorScheme.onSurfaceVariant)
@@ -9352,6 +9394,39 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun refreshChangedArtifact(sessionId: String, id: String, revision: String): Boolean {
+        val session = selectedSession?.takeIf { it.id == sessionId } ?: return false
+        val client = remoteClient ?: return false
+        val owner = user?.userId ?: return false
+        val capabilities = client.controlCapabilities ?: return false
+        val desktop = remoteSnapshot?.items?.firstOrNull { it.id == session.deviceId } ?: return false
+        if (!remoteSyncEnabled || screen != Screen.SESSION_DETAIL || !hasCurrentRemoteReadBaseline() ||
+            remoteControlStateStale || remoteDetailStaleSessionId == sessionId ||
+            !RemoteArtifactPolicy.enabled(capabilities, desktop)) return false
+        val expected = revision.toBigIntegerOrNull() ?: return false
+        val known = remoteArtifacts.firstOrNull { it.id == id && it.sessionId == sessionId }?.revision?.toBigIntegerOrNull()
+        if (known != null && known >= expected) return true
+        val epoch = remoteDetailEpoch
+        val connection = client.connectionEpoch
+        lifecycleScope.launch {
+            val result = runCatching { withContext(Dispatchers.IO) { client.artifact(sessionId, id) } }
+            if (epoch != remoteDetailEpoch || selectedSession?.id != sessionId || owner != user?.userId ||
+                remoteClient !== client || client.connectionEpoch != connection) return@launch
+            val value = result.getOrNull()
+            if (value != null && value.id == id && value.sessionId == sessionId &&
+                value.revision.toBigIntegerOrNull()?.let { it >= expected } == true) {
+                remoteArtifacts = RemoteArtifactPolicy.merge(remoteArtifacts, listOf(value))
+            } else {
+                if (result.exceptionOrNull()?.let(RemoteCachePolicy::accessRevoked) == true) {
+                    remoteArtifacts = remoteArtifacts.filterNot { it.id == id && it.sessionId == sessionId }
+                }
+                artifactListDirty = true
+                scheduleRemoteRealtimeRefresh(detail = true)
+            }
+        }
+        return true
+    }
+
     private fun refreshRemoteArtifacts(session: RemoteSessionSummary, client: RemoteDevicesClient, ownerId: String) {
         val capabilities = client.controlCapabilities ?: return
         val desktop = remoteSnapshot?.items?.firstOrNull { it.id == session.deviceId } ?: return
@@ -9368,7 +9443,12 @@ class MainActivity : ComponentActivity() {
             )
             return
         }
-        if (remoteArtifactsLoading) return
+        if (remoteArtifactsLoading) {
+            queuedArtifactRefresh = true
+            return
+        }
+        artifactListDirty = false
+        queuedArtifactRefresh = false
         remoteArtifactsLoading = true
         val epoch = remoteDetailEpoch
         lifecycleScope.launch {
@@ -9381,6 +9461,7 @@ class MainActivity : ComponentActivity() {
                 auditArtifactManifests(page.items)
                 if (page.items.any { it.sessionId != session.id }) {
                     Log.e("LobsterRemote", "Artifact list rejected reason=session_mismatch")
+                    artifactListDirty = true
                     remoteArtifactError = "产物清单校验失败，请刷新后重试。"
                 } else {
                     remoteArtifacts = RemoteArtifactPolicy.merge(remoteArtifacts, page.items)
@@ -9389,8 +9470,10 @@ class MainActivity : ComponentActivity() {
                 }
             }.onFailure {
                 Log.e("LobsterRemote", "Artifact list failed type=${it.javaClass.simpleName}")
+                artifactListDirty = true
                 remoteArtifactError = it.message ?: "产物列表加载失败"
             }
+            if (queuedArtifactRefresh) refreshRemoteArtifacts(session, client, ownerId)
         }
     }
 
@@ -9415,6 +9498,7 @@ class MainActivity : ComponentActivity() {
                     remoteArtifactsCursor = page.nextCursor
                 }
             }.onFailure { remoteArtifactError = it.message ?: "产物列表加载失败" }
+            if (queuedArtifactRefresh) refreshRemoteArtifacts(session, client, ownerId)
         }
     }
 
@@ -9488,15 +9572,17 @@ class MainActivity : ComponentActivity() {
         val id = requireNotNull(block.artifactId)
         val requested = RemoteArtifactPresentation.requestedVersion(block.artifactVersion, block.referenceMode)
         val artifact = client.artifact(sessionId, id, requested)
-        val version = artifact.selected(requested)
+        val version = RemoteArtifactPolicy.versionForBlock(block, artifact)
         check(artifact.id == id && artifact.sessionId == sessionId && version != null &&
             (requested == null || version.version == requested)) { "文件信息校验失败，请刷新后重试。" }
         if (purpose == ArtifactPurpose.CONTENT) check((version.validatedSize ?: 0L) in 1L..10_485_760L)
         return artifact to client.downloadArtifact(sessionId, artifact, version, purpose, progress)
     }
 
+    @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
     @Composable
-    internal fun InlineArtifactImage(identity: Any, name: String, load: suspend () -> File, open: () -> Unit) {
+    internal fun InlineArtifactImage(identity: Any, name: String, load: suspend () -> File, open: () -> Unit,
+        share: (() -> Unit)? = null) {
         val grid = LocalImageGridTile.current
         val shape = RoundedCornerShape(if (grid) 12.dp else 16.dp)
         var failed by remember(identity) { mutableStateOf(false) }
@@ -9519,10 +9605,18 @@ class MainActivity : ComponentActivity() {
         if (image != null) {
             val ratio = image.width.toFloat() / image.height
             val frame = if (grid) Modifier.fillMaxSize() else Modifier.widthIn(max = 280.dp * ratio).aspectRatio(ratio)
-            Image(image.asImageBitmap(), name, frame.clip(shape)
-                .border(.5.dp, drawerPalette().separator, shape).clickable(onClick = open),
-                contentScale = if (grid) ContentScale.Crop else ContentScale.Fit)
-        } else if (failed) ConversationFileCard(name, null, onOpen = open)
+            var menu by remember(identity) { mutableStateOf(false) }
+            Box {
+                Image(image.asImageBitmap(), name, frame.clip(shape)
+                    .border(.5.dp, drawerPalette().separator, shape)
+                    .combinedClickable(onClick = open, onLongClick = if (share == null) null else ({ menu = true })),
+                    contentScale = if (grid) ContentScale.Crop else ContentScale.Fit)
+                if (share != null) LobsterActionMenu(menu, { menu = false }) {
+                    LobsterActionMenuItem(t("预览文件"), LobsterIconName.DocumentText) { menu = false; open() }
+                    LobsterActionMenuItem(t("分享文件"), LobsterIconName.Share) { menu = false; share() }
+                }
+            }
+        } else if (failed) ConversationFileCard(name, null, onShare = share, onOpen = open)
         else Box((if (grid) Modifier.fillMaxSize() else Modifier.widthIn(max = 260.dp).fillMaxWidth().height(176.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant, shape).clip(shape).clickable(onClick = open),
             contentAlignment = Alignment.Center) { LobsterActivityIndicator(Modifier.size(18.dp)) }
@@ -9845,6 +9939,9 @@ class MainActivity : ComponentActivity() {
         remoteQuestions = emptyList()
         remoteQuestionBusyId = null
         remoteArtifacts = emptyList()
+        artifactListDirty = true
+        queuedArtifactRefresh = false
+        hydratedArtifactIds.clear()
         remoteArtifactsCursor = null
         remoteArtifactsLoading = false
         showRemoteArtifactsSheet = false
@@ -10024,6 +10121,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private var detailMetadataRequest: Triple<Int, String, RemoteDevicesClient>? = null
+
     private fun refreshRemoteDetailMetadata() {
         val session = selectedSession ?: return
         if (session.id.startsWith("pending:")) return
@@ -10032,12 +10131,17 @@ class MainActivity : ComponentActivity() {
         val client = remoteClient ?: return
         val ownerId = user?.userId ?: return
         val epoch = remoteDetailEpoch
+        val request = Triple(epoch, session.id, client)
+        if (detailMetadataRequest == request) return
+        detailMetadataRequest = request
         val requiresInputMetadata = client.controlCapabilities?.projectionVersion?.let { it >= 2 } == true &&
             "input_schema_v2" in device.capabilities
-        remoteDetailMetadataLoading = true
+        remoteDetailMetadataLoading = remoteDetailMetadata == null
         lifecycleScope.launch {
             val result = runCatching { withContext(Dispatchers.IO) { client.homeMetadata(device) } }
             if (epoch != remoteDetailEpoch || selectedSession?.id != session.id || user?.userId != ownerId) return@launch
+            if (detailMetadataRequest != request) return@launch
+            detailMetadataRequest = null
             remoteDetailMetadataLoading = false
             result.onSuccess { metadata ->
                 if (!requiresInputMetadata || metadata.input != null || remoteDetailMetadata?.input == null) {
@@ -10855,7 +10959,7 @@ class MainActivity : ComponentActivity() {
             Log.d("LobsterRenderer", "Snapshot retry coalesced")
             return
         }
-        if (remoteMessagesLoading) return
+        if (messageReadInFlight) return
         val generation = ++remoteMessageGeneration
         val subscriptionToken = remoteRealtime.snapshotToken()
         val expectedConnectivityRevision = connectivityRevision
@@ -10863,7 +10967,8 @@ class MainActivity : ComponentActivity() {
         val stopKey = currentRemoteRun(session)?.let { session.id to it.id }
         val stopRequest = stopKey?.let(remoteStopRequests::get)?.takeIf { it.needsConfirmation }
         val createRequest = remoteOptimisticCreate?.takeIf { it.sessionId == session.id && it.commandStatus != "applied" }
-        remoteMessagesLoading = true
+        if (silent && hasCurrentRemoteReadBaseline() && remoteMessages.isNotEmpty()) backgroundMessageGeneration = generation
+        else remoteMessagesLoading = true
         if (!silent) remoteMessagesError = null
         lifecycleScope.launch {
             val result = runCatching { withContext(Dispatchers.IO) {
@@ -10910,6 +11015,7 @@ class MainActivity : ComponentActivity() {
                 Triple(Triple(page, runCatching { client.devices() }.getOrNull(), readView), stopResult, createResult)
             } }
             if (generation != remoteMessageGeneration || user?.userId != ownerId || selectedSession?.id != session.id) return@launch
+            backgroundMessageGeneration = null
             remoteMessagesLoading = false
             if (connectivityRevision != expectedConnectivityRevision) {
                 Log.i("LobsterRenderer", "Message read reply ignored reason=connectivity_changed")
@@ -10979,7 +11085,15 @@ class MainActivity : ComponentActivity() {
                         remoteQuestionBusyId = null
                     }
                 }
-                refreshRemoteArtifacts(session, client, ownerId)
+                val pendingIds = remoteMessages.flatMap { it.blocks }.filter {
+                    it.type == "artifact" && it.availability != "ready" &&
+                        RemoteArtifactPolicy.matchingManifest(it, session.id, remoteArtifacts) == null
+                }.mapNotNull { it.artifactId }.filter(String::isNotEmpty)
+                val pollingArtifacts = remoteRealtime.needsHttpRecovery || !remoteRealtime.isWatchingSession(session.id)
+                if (!silent || pollingArtifacts || artifactListDirty || !hydratedArtifactIds.containsAll(pendingIds)) {
+                    hydratedArtifactIds.addAll(pendingIds)
+                    refreshRemoteArtifacts(session, client, ownerId)
+                }
                 page.session?.let {
                     selectedSession = it.copy(
                         taskUsage = RemoteTaskCredits.newer(session.taskUsage, it.taskUsage),
@@ -11120,7 +11234,7 @@ class MainActivity : ComponentActivity() {
         if (!isCurrent()) return
         snapshotRetry.wait(key, retryAfterMs, partial) {
             if (isCurrent()) {
-                if (remoteMessagesLoading) {
+                if (messageReadInFlight) {
                     // Keep the retry alive while a history page owns the shared read slot.
                     scheduleRemoteSnapshotRetry(client, key, 500, partial)
                 } else {
@@ -11175,7 +11289,7 @@ class MainActivity : ComponentActivity() {
             if (epoch != remoteDetailEpoch || selectedSession?.id != sessionId ||
                 user?.userId != ownerId || remoteClient !== client ||
                 client?.connectionEpoch != connectionEpoch || screen != Screen.SESSION_DETAIL) return@launch
-            if (remoteMessagesLoading) scheduleRemoteHistoryContinuation()
+            if (messageReadInFlight) scheduleRemoteHistoryContinuation()
             else loadOlderRemoteMessages(automatically = true)
         }
     }
@@ -11190,7 +11304,7 @@ class MainActivity : ComponentActivity() {
         val cursor = remoteMessagesCursor?.takeIf(String::isNotBlank) ?: return
         val client = remoteClient ?: run { refreshRemoteMessages(); return }
         val ownerId = user?.userId ?: return
-        if (remoteMessagesLoading || !networkAvailable || !remoteSyncEnabled ||
+        if (messageReadInFlight || !networkAvailable || !remoteSyncEnabled ||
             screen != Screen.SESSION_DETAIL || remotePartialReadSessionId != null ||
             !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
         if (!hasCurrentRemoteReadBaseline()) { recoverRemoteHistoryBaseline(); return }
@@ -12132,6 +12246,9 @@ class MainActivity : ComponentActivity() {
         remoteControlStateStale = false
         remoteMessages = emptyList()
         remoteArtifacts = emptyList()
+        artifactListDirty = true
+        queuedArtifactRefresh = false
+        hydratedArtifactIds.clear()
         remoteArtifactsCursor = null
         remoteArtifactsLoading = false
         showRemoteArtifactsSheet = false

@@ -366,6 +366,8 @@ internal data class RemoteContentBlock(
     val reason: String? = null,
     val displayStatus: String? = null,
     val displayMode: String? = null,
+    // Set only on UI placeholders resolved from a live manifest.
+    val artifactReplyMessageIds: Set<String>? = null,
 )
 
 internal object RemoteProjectionPolicy {
@@ -1708,6 +1710,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         latest = item.optJSONObject("latest")?.let(::parseArtifactVersion),
         pendingVersion = item.nullableString("pendingArtifactVersion"),
         selectedVersion = item.optJSONObject("selectedVersion")?.let(::parseArtifactVersion),
+        localArtifactId = item.nullableString("localArtifactId"),
     )
 
     private fun parseArtifactVersion(item: JSONObject) = RemoteArtifactVersion(
@@ -1721,6 +1724,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             RemoteCompatiblePreview(it.requiredString("mimeType"), it.requiredString("sizeBytes"), it.requiredString("sha256"))
         },
         item.opt("originalAvailable") == false && item.optJSONObject("previewOnly") != null,
+        messageId = item.nullableString("messageId"),
     )
 
     fun olderMessages(sessionId: String, beforeCursor: String): RemoteMessagePage {
