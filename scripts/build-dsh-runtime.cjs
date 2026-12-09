@@ -84,6 +84,12 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
   {
+    patch: '17-continue-truncated-step.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js',
+    expect: 'return continueTruncatedStep(this, decision, message, signal);',
+    occurrences: 1,
+  },
+  {
     patch: '16-worktree-snapshot-filters.cjs',
     file: 'node_modules/@deepseek-ai/dsh-workspace-changes/lib/index.js',
     expect: 'const added = await addWorkspaceFiles(git, workspace, env, pathspec, signal);',
