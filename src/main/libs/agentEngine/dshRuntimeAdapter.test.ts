@@ -5086,4 +5086,164 @@ describe('DshRuntimeAdapter', () => {
     expect(deleteSessionFiles).not.toHaveBeenCalled();
     expect(markExcludedFileCleanupCompleted).not.toHaveBeenCalled();
   });
+
+  test('stopDesktopSession releases a stalled bound turn when CancelDesktopTurn confirms durable completion', async () => {
+    const { store, session } = createInMemoryStore({
+      id: 'stalled-subagent',
+      cwd: '/tmp/work',
+      agentId: 'main',
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}native`,
+    });
+    const db = new Database(':memory:');
+    try {
+      db.exec(`CREATE TABLE cowork_sessions (id TEXT PRIMARY KEY, title TEXT, created_at INTEGER, updated_at INTEGER, status TEXT, agent_id TEXT);
+        CREATE TABLE cowork_messages (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, content TEXT, metadata TEXT, created_at INTEGER, sequence INTEGER)`);
+      const remote = new RemoteStore(db);
+      store.remote = remote;
+      store.remoteCreationOwner = () => ({ userId: 'owner', scopeKey: 'personal' });
+      store.desktopStopRoute = () => 'https://example.test';
+      store.runSessionTransaction = <T>(fn: () => T) => remote.transaction(fn);
+      remote.transaction(() => {
+        db.prepare('INSERT INTO cowork_sessions VALUES (?, ?, 1, 1, ?, ?)').run(session.id, 'Novel', 'running', 'main');
+        remote.assignNew(session.id, { userId: 'owner', scopeKey: 'personal' }, 'local_create');
+        const run = remote.beginRun(session.id, 'run-stalled-1');
+        remote.put(`gatewayRun:${session.id}`, {
+          gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+          sessionKey: 'native',
+          runId: 'req-stalled',
+          remoteRunId: run.runId,
+        });
+      });
+
+      const client = {
+        createSession: vi.fn(async () => ({ sessionId: 'native' })),
+        promptSession: vi.fn(async () => ({ accepted: true })),
+        callOps: vi.fn(async () => ({ status: DshRemoteTurnStatus.Succeeded, hasActiveRun: false })),
+        cancelSession: vi.fn(),
+        onWaterfall: vi.fn(() => () => undefined),
+        async *followSession(_input: unknown, signal: AbortSignal) {
+          // Simulate parent spawning a child and ending its turn while subagent-settled never arrives.
+          yield { type: 'event', event: { seq: 1, type: 'subagent/catalog', data: { childId: 'child-1', name: 'writer-1' } } };
+          yield { type: 'event', event: { seq: 2, type: 'tool/call', data: { callId: 'c1', name: 'subagent', arguments: '{"prompt":"write ch 2-7"}' } } };
+          yield { type: 'event', event: { seq: 3, type: 'tool/result', data: { callId: 'c1', meta: { kind: 'activation', childId: 'child-1', name: 'writer-1' } } } };
+          yield { type: 'event', event: { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } };
+          await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        },
+      };
+
+      const adapter = new DshRuntimeAdapter({
+        hostManager: {
+          start: vi.fn(),
+          isReady: () => true,
+          getClient: () => client as unknown as DshTypertClient,
+          bindSessionContext: vi.fn(),
+          deleteSessionFiles: vi.fn(),
+        },
+        store,
+      });
+
+      const statuses: string[] = [];
+      const completed = vi.fn();
+      const updateSession = vi.spyOn(store, 'updateSession');
+      adapter.on('sessionStatus', (_sid, status) => statuses.push(status));
+      adapter.on('complete', completed);
+
+      const turnPromise = adapter.continueSession(session.id, 'write 100k novel', {
+        requestId: 'req-stalled',
+        localTurnEvidence: { beforeDispatch: vi.fn(), onAccepted: vi.fn() },
+      });
+      await vi.waitFor(() => expect(client.promptSession).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(adapter.isSessionActive(session.id)).toBe(true));
+
+      expect(await adapter.stopDesktopSession(session.id)).toBe(true);
+      await turnPromise;
+
+      expect(adapter.isSessionActive(session.id)).toBe(false);
+      expect(remote.run(session.id)?.status).toBe(DshRemoteTurnStatus.Succeeded);
+      expect(updateSession).toHaveBeenCalledWith(session.id, { status: 'completed' });
+      expect(statuses.at(-1)).toBe('completed');
+      expect(completed).toHaveBeenCalledTimes(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('stopDesktopSession preserves a natural completion arriving on the follow stream during the grace window', async () => {
+    const { store, session, messages } = createInMemoryStore({
+      id: 'race-natural',
+      cwd: '/tmp/work',
+      agentId: 'main',
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}native`,
+    });
+    const db = new Database(':memory:');
+    try {
+      db.exec(`CREATE TABLE cowork_sessions (id TEXT PRIMARY KEY, title TEXT, created_at INTEGER, updated_at INTEGER, status TEXT, agent_id TEXT);
+        CREATE TABLE cowork_messages (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, content TEXT, metadata TEXT, created_at INTEGER, sequence INTEGER)`);
+      const remote = new RemoteStore(db);
+      store.remote = remote;
+      store.remoteCreationOwner = () => ({ userId: 'owner', scopeKey: 'personal' });
+      store.desktopStopRoute = () => 'https://example.test';
+      store.runSessionTransaction = <T>(fn: () => T) => remote.transaction(fn);
+      remote.transaction(() => {
+        db.prepare('INSERT INTO cowork_sessions VALUES (?, ?, 1, 1, ?, ?)').run(session.id, 'Race', 'running', 'main');
+        remote.assignNew(session.id, { userId: 'owner', scopeKey: 'personal' }, 'local_create');
+        const run = remote.beginRun(session.id, 'run-race-1');
+        remote.put(`gatewayRun:${session.id}`, {
+          gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+          sessionKey: 'native',
+          runId: 'req-race',
+          remoteRunId: run.runId,
+        });
+      });
+
+      const releaseFinalFrames = Promise.withResolvers<void>();
+      const client = {
+        createSession: vi.fn(async () => ({ sessionId: 'native' })),
+        promptSession: vi.fn(async () => ({ accepted: true })),
+        callOps: vi.fn(async () => {
+          setTimeout(() => releaseFinalFrames.resolve(), 25);
+          return { status: DshRemoteTurnStatus.Succeeded, hasActiveRun: false };
+        }),
+        cancelSession: vi.fn(),
+        onWaterfall: vi.fn(() => () => undefined),
+        async *followSession(_input: unknown, signal: AbortSignal) {
+          await Promise.race([
+            releaseFinalFrames.promise,
+            new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })),
+          ]);
+          if (signal.aborted) return;
+          yield { type: 'event', event: { seq: 1, type: 'assistant/message', data: { content: 'Final answer delivered' } } };
+          yield { type: 'event', event: { seq: 2, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } };
+        },
+      };
+
+      const adapter = new DshRuntimeAdapter({
+        hostManager: {
+          start: vi.fn(),
+          isReady: () => true,
+          getClient: () => client as unknown as DshTypertClient,
+          bindSessionContext: vi.fn(),
+          deleteSessionFiles: vi.fn(),
+        },
+        store,
+      });
+      const completed = vi.fn();
+      adapter.on('complete', completed);
+
+      const turnPromise = adapter.continueSession(session.id, 'hello', {
+        requestId: 'req-race',
+        localTurnEvidence: { beforeDispatch: vi.fn(), onAccepted: vi.fn() },
+      });
+      await vi.waitFor(() => expect(client.promptSession).toHaveBeenCalledOnce());
+
+      expect(await adapter.stopDesktopSession(session.id)).toBe(true);
+      await turnPromise;
+
+      expect(adapter.isSessionActive(session.id)).toBe(false);
+      expect(messages.some(msg => msg.type === 'assistant' && msg.content.includes('Final answer delivered'))).toBe(true);
+      expect(completed).toHaveBeenCalledTimes(1);
+    } finally {
+      db.close();
+    }
+  });
 });

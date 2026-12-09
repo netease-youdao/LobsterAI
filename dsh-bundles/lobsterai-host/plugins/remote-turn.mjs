@@ -625,23 +625,33 @@ export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = fa
       if (item?.source?.rpcId === requestId) agent.inbox.remove(item.id);
       return stripInternal(inspect());
     }
+    const settleEndedChildrenLive = async (current) => {
+      if (!payload.interaction && current.status === 'running'
+        && current._parentTerminal && current._pendingChildren?.length
+        && agent.status !== 'running' && !agent.inbox?.hasPending) {
+        const seqBefore = agent.session.seq;
+        if (await allChildrenEnded(ctx, sessionId, current._pendingChildren)) {
+          const liveNow = ctx.get('agents')?.get(sessionId);
+          if (agent.status !== 'running' && !agent.inbox?.hasPending && agent.session.seq === seqBefore
+            && (!liveNow || (liveNow.status !== 'running' && !liveNow.inbox?.hasPending && liveNow.session.seq === seqBefore))) {
+            return { ...current, status: current._parentTerminal, hasActiveRun: false, canCancel: false, cancellableChildren: [] };
+          }
+        }
+      }
+      return current;
+    };
     if (cancel && evidence.status === 'running' && evidence.cancellableChildren?.length) {
-      if (!cancelOriginalChildren(ctx, sessionId, agent, evidence.cancellableChildren)) return stripInternal({ ...evidence, canCancel: false });
+      if (!cancelOriginalChildren(ctx, sessionId, agent, evidence.cancellableChildren)) {
+        const settled = await settleEndedChildrenLive(evidence);
+        return stripInternal(settled !== evidence ? settled : { ...evidence, canCancel: false });
+      }
     }
     if (cancel && evidence.canCancel && evidence.status === 'running') {
       // No await between the conditional proof and cancellation on the host event loop.
       agent.cancel({ kind: 'user' }, { keepInbox: true });
     }
-    if (!cancel && !desktopStop && !payload.interaction && evidence.status === 'running'
-      && evidence._parentTerminal && evidence._pendingChildren?.length
-      && agent.status !== 'running' && !agent.inbox?.hasPending) {
-      const seqBefore = agent.session.seq;
-      if (await allChildrenEnded(ctx, sessionId, evidence._pendingChildren)
-        && agent.status !== 'running' && !agent.inbox?.hasPending && agent.session.seq === seqBefore) {
-        evidence = { ...evidence, status: evidence._parentTerminal, hasActiveRun: false, canCancel: false, cancellableChildren: [] };
-      }
-    }
-    return stripInternal(cancel ? inspect() : evidence);
+    const result = await settleEndedChildrenLive(cancel ? inspect() : evidence);
+    return stripInternal(result);
   }
   const persistence = ctx.get('sessionPersistence');
   if (!persistence) return { status: UNKNOWN };
@@ -658,7 +668,7 @@ export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = fa
     let evidence = inspectRemoteTurn(events, handle.inheritedEventCount, requestId, cancel ? undefined : payload.afterSeq,
       payload.interaction, (!cancel || desktopStop) && !payload.interaction ? payload.localSteerIds : undefined, desktopStop,
       revision !== undefined ? WINDOW_SIZE : PAGE_SIZE);
-    if (!cancel && !desktopStop && !payload.interaction && evidence.status === 'running'
+    if (!payload.interaction && evidence.status === 'running'
       && evidence._parentTerminal && evidence._pendingChildren?.length
       && await allChildrenEnded(ctx, sessionId, evidence._pendingChildren)
       && !ctx.get('agents')?.get(sessionId)) {

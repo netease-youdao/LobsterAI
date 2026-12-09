@@ -617,3 +617,43 @@ it('stops startup retry loops after one attempt when a reconciling run is explic
   expect(f.runtime.querySessionRecovery).toHaveBeenCalledTimes(1);
   expect(f.remote.run('task')?.status).toBe(RemoteRunStatus.Reconciling);
 });
+
+it('releases an orphaned locally active turn when recovery confirms a reconciling run is durably terminal', async () => {
+  const f = fixture();
+  f.pendingRun();
+  let active = true;
+  Object.assign(f.runtime, {
+    isSessionActive: () => active,
+    reconcileTerminalActiveTurn: vi.fn(async (_sid: string, gatewayRunId: string, status: string, beforeApply?: () => void) => {
+      expect(gatewayRunId).toBe('gateway-run');
+      expect(status).toBe('succeeded');
+      beforeApply?.();
+      f.store.runSessionTransaction(() => {
+        f.remote.updateRun('task', 'succeeded');
+        f.store.updateSession('task', { status: 'completed' }, { touchUpdatedAt: false });
+      });
+      active = false;
+      return true;
+    }),
+  });
+  f.runtime.querySessionRecovery.mockResolvedValue(f.snapshot({ status: 'succeeded', hasActiveRun: false }));
+
+  await expect(f.service.reconcileSession('task')).resolves.toBe(true);
+  expect(f.remote.run('task')?.status).toBe(RemoteRunStatus.Succeeded);
+  expect(f.store.getSession('task', 0)?.status).toBe('completed');
+  expect(f.onRecovered).toHaveBeenCalledWith('task');
+});
+
+it('keeps a reconciling run unsettled when reconcileTerminalActiveTurn declines because another turn is active', async () => {
+  const f = fixture();
+  f.pendingRun();
+  Object.assign(f.runtime, {
+    isSessionActive: () => true,
+    reconcileTerminalActiveTurn: vi.fn(async () => false),
+  });
+  f.runtime.querySessionRecovery.mockResolvedValue(f.snapshot({ status: 'succeeded', hasActiveRun: false }));
+
+  await expect(f.service.reconcileSession('task')).resolves.toBe(false);
+  expect(f.remote.run('task')?.status).toBe(RemoteRunStatus.Reconciling);
+  expect(f.onRecovered).not.toHaveBeenCalled();
+});

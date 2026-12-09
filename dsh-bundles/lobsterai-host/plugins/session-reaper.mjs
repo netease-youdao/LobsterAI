@@ -77,6 +77,31 @@ function countLiveTerminals(ctx) {
   return 0;
 }
 
+function hasArmedGoal(ctx, agent) {
+  try {
+    const goals = ctx.get('goals');
+    if (!goals || typeof goals.get !== 'function') return false;
+    const goal = goals.get(agent);
+    return Boolean(goal && goal.phase === 'active' && goal.activation === 'armed');
+  } catch {
+    return false;
+  }
+}
+
+function resolveDirectParentSessionId(agent, state) {
+  const delegated = state?.delegatedChildAgents?.get?.(agent?.id);
+  if (typeof delegated?.parentDshSessionId === 'string' && delegated.parentDshSessionId) {
+    return delegated.parentDshSessionId;
+  }
+  // Only treat header.parentSession as a subagent relationship when origin === 'subagent';
+  // ordinary forked user sessions also record header.parentSession.
+  const header = agent?.session?.header;
+  if (header?.origin === 'subagent' && typeof header.parentSession === 'string' && header.parentSession) {
+    return header.parentSession;
+  }
+  return null;
+}
+
 export function apply(ctx) {
   const state = getHostState(ctx);
   const config = resolveSessionReaperConfig(process.env);
@@ -86,6 +111,8 @@ export function apply(ctx) {
   const lastActivityBySession = new Map();
   /** @type {Set<string>} */
   const disposingIds = new Set();
+  /** @type {Map<string, Set<string>>} */
+  const activeSubagentRuns = new Map();
   let reapedTotal = 0;
   let sweepInFlight = null;
 
@@ -159,6 +186,57 @@ export function apply(ctx) {
     if (typeof session?.id === 'string') touch(session.id);
   });
 
+  ctx.on('subagent/start', (info) => {
+    if (!info || typeof info.runId !== 'string' || !info.runId) return;
+    const protectedIds = new Set();
+    const parentId = typeof info.parentSessionId === 'string' && info.parentSessionId ? info.parentSessionId : null;
+    if (parentId) {
+      protectedIds.add(parentId);
+      touch(parentId);
+      const visited = new Set([parentId]);
+      let cursor = parentId;
+      while (cursor) {
+        const parentAgent = agentsService?.get?.(cursor);
+        const nextParent = parentAgent
+          ? resolveDirectParentSessionId(parentAgent, state)
+          : (state.delegatedChildAgents.get(cursor)?.parentDshSessionId ?? null);
+        if (!nextParent || visited.has(nextParent)) break;
+        visited.add(nextParent);
+        protectedIds.add(nextParent);
+        touch(nextParent);
+        cursor = nextParent;
+      }
+      try {
+        const parentAgent = agentsService?.get?.(parentId);
+        const root = parentAgent ? ctx.get('subagents')?.rootOf?.(parentAgent) : null;
+        if (typeof root?.id === 'string' && root.id) {
+          protectedIds.add(root.id);
+          touch(root.id);
+        }
+      } catch {
+        // ignore if subagent root lookup is unavailable
+      }
+    }
+    if (typeof info.id === 'string' && info.id) {
+      touch(info.id);
+    }
+    activeSubagentRuns.set(info.runId, protectedIds);
+  }, { global: true });
+
+  ctx.on('subagent/end', (info) => {
+    if (!info) return;
+    const protectedIds = typeof info.runId === 'string' ? activeSubagentRuns.get(info.runId) : null;
+    if (typeof info.runId === 'string') {
+      activeSubagentRuns.delete(info.runId);
+    }
+    if (protectedIds) {
+      for (const id of protectedIds) touch(id);
+    }
+    if (typeof info.parentSessionId === 'string' && info.parentSessionId) {
+      touch(info.parentSessionId);
+    }
+  }, { global: true });
+
   const disposeLiveAgent = async (sessionId, reason = 'idle-reap') => {
     if (typeof sessionId !== 'string' || !sessionId || disposingIds.has(sessionId)) return false;
     const disposer = agentDisposers.get(sessionId);
@@ -183,29 +261,82 @@ export function apply(ctx) {
     }
   };
 
-  const buildCandidates = () => {
-    const liveAgents = typeof agentsService?.list === 'function' ? agentsService.list() : [];
-    const liveIds = new Set(liveAgents.map((a) => a.id));
-
-    // Identify parents that have a live subagent child currently loaded.
-    const parentsWithLiveChild = new Set();
-    for (const [childId, binding] of state.delegatedChildAgents.entries()) {
-      if (liveIds.has(childId) && binding?.parentDshSessionId) {
-        parentsWithLiveChild.add(binding.parentDshSessionId);
+  const collectSubagentLinks = (liveAgents) => {
+    const liveById = new Map();
+    for (const agent of liveAgents) {
+      if (agent && typeof agent.id === 'string' && agent.id) {
+        liveById.set(agent.id, agent);
       }
     }
-    for (const agent of liveAgents) {
-      const parentId = agent.session?.header?.parentSessionId;
+    const parentsWithLiveChild = new Set();
+    const subagentWithLiveParent = new Set();
+
+    // 1. Active subagent runs observed via subagent/start .. subagent/end
+    //    (covers both in-process and external subagents through settlement).
+    for (const protectedIds of activeSubagentRuns.values()) {
+      for (const ancestorId of protectedIds) {
+        parentsWithLiveChild.add(ancestorId);
+      }
+    }
+
+    // 2. Delegated child bindings in shared state.
+    for (const [childId, binding] of state.delegatedChildAgents.entries()) {
+      if (!liveById.has(childId)) continue;
+      const parentId = binding?.parentDshSessionId;
       if (typeof parentId === 'string' && parentId) {
         parentsWithLiveChild.add(parentId);
+        if (liveById.has(parentId)) {
+          subagentWithLiveParent.add(childId);
+        }
       }
     }
+
+    // 3. Live in-process subagents: walk the full ancestor chain via
+    //    header.parentSession (origin === 'subagent') and subagents.rootOf().
+    const subagentsService = ctx.get('subagents');
+    for (const agent of liveAgents) {
+      const id = agent.id;
+      const directParent = resolveDirectParentSessionId(agent, state);
+      const isSubagent = agent.session?.header?.origin === 'subagent' || state.delegatedChildAgents.has(id);
+      if (!isSubagent && !directParent) continue;
+
+      const visited = new Set([id]);
+      let cursor = directParent;
+      while (cursor && !visited.has(cursor)) {
+        visited.add(cursor);
+        parentsWithLiveChild.add(cursor);
+        if (liveById.has(cursor)) {
+          subagentWithLiveParent.add(id);
+        }
+        const ancestorAgent = liveById.get(cursor);
+        cursor = ancestorAgent
+          ? resolveDirectParentSessionId(ancestorAgent, state)
+          : (state.delegatedChildAgents.get(cursor)?.parentDshSessionId ?? null);
+      }
+      if (subagentsService && typeof subagentsService.rootOf === 'function') {
+        try {
+          const root = subagentsService.rootOf(agent);
+          if (root && typeof root.id === 'string' && root.id && root.id !== id) {
+            parentsWithLiveChild.add(root.id);
+            if (liveById.has(root.id)) {
+              subagentWithLiveParent.add(id);
+            }
+          }
+        } catch {
+          // ignore if agent is not registered in a subagent tree
+        }
+      }
+    }
+
+    return { parentsWithLiveChild, subagentWithLiveParent };
+  };
+
+  const buildCandidates = () => {
+    const liveAgents = typeof agentsService?.list === 'function' ? agentsService.list() : [];
+    const { parentsWithLiveChild, subagentWithLiveParent } = collectSubagentLinks(liveAgents);
 
     return liveAgents.map((agent) => {
       const id = agent.id;
-      const delegated = state.delegatedChildAgents.get(id);
-      const parentId = delegated?.parentDshSessionId ?? agent.session?.header?.parentSessionId;
-      const isSubagent = agent.session?.header?.origin === 'subagent' || Boolean(delegated);
       return {
         sessionId: id,
         status: agent.status ?? 'unknown',
@@ -214,8 +345,9 @@ export function apply(ctx) {
         hasRunningJobs: hasRunningBackgroundJobs(ctx, id),
         hasPendingInteractions: hasPendingInteractions(ctx, id),
         hasActiveTerminalCommand: hasActiveTerminalCommand(ctx, agent),
+        hasArmedGoal: hasArmedGoal(ctx, agent),
         hasLiveSubagentChild: parentsWithLiveChild.has(id),
-        hasLiveParentAgent: Boolean(isSubagent && typeof parentId === 'string' && liveIds.has(parentId)),
+        hasLiveParentAgent: subagentWithLiveParent.has(id),
         lastActivityAt: lastActivityBySession.get(id) ?? state.bootedAt,
       };
     });
@@ -236,10 +368,19 @@ export function apply(ctx) {
       });
       const reaped = [];
       for (const sessionId of toReap) {
-        // Re-verify agent is still idle right before disposing.
+        // Re-verify agent is still idle and has no active work/subagent links right before disposing.
         const live = agentsService?.get?.(sessionId);
         if (!live || live.status !== 'idle' || live.inbox?.hasPending) continue;
-        if (hasRunningBackgroundJobs(ctx, sessionId) || hasPendingInteractions(ctx, sessionId) || hasActiveTerminalCommand(ctx, live)) {
+        const liveAgentsNow = typeof agentsService?.list === 'function' ? agentsService.list() : [];
+        const linksNow = collectSubagentLinks(liveAgentsNow);
+        if (
+          hasRunningBackgroundJobs(ctx, sessionId)
+          || hasPendingInteractions(ctx, sessionId)
+          || hasActiveTerminalCommand(ctx, live)
+          || hasArmedGoal(ctx, live)
+          || linksNow.parentsWithLiveChild.has(sessionId)
+          || linksNow.subagentWithLiveParent.has(sessionId)
+        ) {
           continue;
         }
         if (await disposeLiveAgent(sessionId, 'idle-reap')) {
@@ -298,6 +439,7 @@ export function apply(ctx) {
     agentDisposers.clear();
     lastActivityBySession.clear();
     disposingIds.clear();
+    activeSubagentRuns.clear();
     state.disposeLiveAgent = null;
     state.reapIdleSessions = null;
     state.getMemoryStats = null;
