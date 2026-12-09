@@ -667,6 +667,35 @@ select::-ms-expand {
     var(--lobster-surface);
 }
 
+/* Horizontal counterpart of .remote-control-popover-hero for Settings → Device management. */
+.remote-devices-banner {
+  background:
+    radial-gradient(
+      58% 140% at 90% 50%,
+      color-mix(in srgb, var(--lobster-primary) 9%, transparent) 0%,
+      transparent 72%
+    ),
+    linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--lobster-surface-raised) 65%, var(--lobster-surface)) 0%,
+      var(--lobster-surface) 100%
+    );
+}
+
+.dark .remote-devices-banner {
+  background:
+    radial-gradient(
+      58% 140% at 90% 50%,
+      color-mix(in srgb, var(--lobster-primary) 15%, transparent) 0%,
+      transparent 74%
+    ),
+    linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--lobster-surface-raised) 45%, var(--lobster-surface)) 0%,
+      var(--lobster-surface) 100%
+    );
+}
+
 @keyframes remote-control-popover-in {
   from {
     opacity: 0;

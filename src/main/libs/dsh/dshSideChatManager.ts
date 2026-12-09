@@ -372,7 +372,7 @@ export class DshSideChatManager extends EventEmitter {
     return this.activeTurns.has(sideChatId);
   }
 
-  emitTurnUsageUpdate(sideChatId: string, messageId: string, turnUsage: CoworkTurnUsage): void {
+  emitTurnUsageUpdate(sideChatId: string, messageId: string, turnUsage: CoworkTurnUsage | null): void {
     const summary = this.sideChatStore.getSideChatSummary(sideChatId);
     const message = this.sideChatStore.getMessage(sideChatId, messageId);
     if (!summary || !message) return;

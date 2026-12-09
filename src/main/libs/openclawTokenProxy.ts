@@ -170,7 +170,11 @@ export type OpenClawTokenProxyTraceStats = {
   requests: number;
   /** Responses that ended with a terminal success packet or a 2xx body. */
   completed: number;
+  /** Completed requests expected to produce a server ledger row (excludes zero-token completions). */
+  completedBilled: number;
   failed: number;
+  /** Failed requests that never entered server billing (network errors, non-2xx HTTP, pre-header close). */
+  unbilledFailed: number;
   lastSeenAt: number;
 };
 
@@ -194,6 +198,10 @@ type ProxyRequestTrace = {
   /** Prompt prefix compared with the previous request of the same conversation. */
   promptPrefix?: { key: string; observation: PromptPrefixObservation };
   promptUsage?: PromptUsage;
+  /** Whether a response chunk/body reported positive token usage. */
+  sawBilledUsage: boolean;
+  /** Whether the response payload was inspected for token usage. */
+  usageInspected: boolean;
   onObservedFinish?: (result: ProxyRequestResult) => void;
 };
 
@@ -306,6 +314,8 @@ function createProxyRequestTrace(
     serverTraceId: null,
     status: null,
     finished: false,
+    sawBilledUsage: false,
+    usageInspected: false,
   };
 }
 
@@ -319,7 +329,14 @@ function pruneTraceStats(): void {
 
 function recordProxyRequestStarted(trace: ProxyRequestTrace, bodyBytes: number): void {
   if (!trace.generated && isValidLlmTraceId(trace.traceId)) {
-    const stats = traceStatsById.get(trace.traceId) ?? { requests: 0, completed: 0, failed: 0, lastSeenAt: 0 };
+    const stats = traceStatsById.get(trace.traceId) ?? {
+      requests: 0,
+      completed: 0,
+      completedBilled: 0,
+      failed: 0,
+      unbilledFailed: 0,
+      lastSeenAt: 0,
+    };
     stats.requests += 1;
     stats.lastSeenAt = trace.startedAt;
     traceStatsById.delete(trace.traceId);
@@ -330,6 +347,28 @@ function recordProxyRequestStarted(trace: ProxyRequestTrace, bodyBytes: number):
     `[OpenClawTokenProxy] LLM request started trace=${trace.traceId} span=${trace.spanId}`
     + `${trace.generated ? ' traceSource=generated' : ''} path=${trace.path} bytes=${bodyBytes}`,
   );
+}
+
+function isUnbilledProxyFailure(trace: ProxyRequestTrace, outcome: ProxyRequestOutcomeValue): boolean {
+  switch (outcome) {
+    case ProxyRequestOutcome.ProxyError:
+    case ProxyRequestOutcome.HttpError:
+    case ProxyRequestOutcome.AuthSessionChanged:
+    case ProxyRequestOutcome.AuthRefreshUnavailable:
+      return true;
+    case ProxyRequestOutcome.DownstreamClosed:
+      return trace.status === null && trace.serverTraceId === null;
+    default:
+      return false;
+  }
+}
+
+function isCompletedBilledRequest(trace: ProxyRequestTrace): boolean {
+  // lobsterai-server skips api_call_logs on Protocol 1 when a completion reports zero tokens.
+  if (trace.usageInspected && trace.serverTraceId !== null && !trace.sawBilledUsage) {
+    return false;
+  }
+  return true;
 }
 
 function finishProxyRequest(
@@ -345,8 +384,14 @@ function finishProxyRequest(
   if (stats) {
     if (completed) {
       stats.completed += 1;
+      if (isCompletedBilledRequest(trace)) {
+        stats.completedBilled += 1;
+      }
     } else {
       stats.failed += 1;
+      if (isUnbilledProxyFailure(trace, outcome)) {
+        stats.unbilledFailed += 1;
+      }
     }
     stats.lastSeenAt = now;
   }
@@ -418,10 +463,43 @@ function observePromptPrefix(trace: ProxyRequestTrace, body: unknown, bodyBytes:
   }
 }
 
+const POSITIVE_USAGE_TOKEN_FIELDS = [
+  'prompt_tokens',
+  'input_tokens',
+  'output_tokens',
+  'completion_tokens',
+  'total_tokens',
+  'cache_creation_input_tokens',
+  'cache_read_input_tokens',
+] as const;
+
+function hasPositiveTokenUsage(parsed: unknown): boolean {
+  if (!isRecord(parsed)) return false;
+  const usage = isRecord(parsed.usage)
+    ? parsed.usage
+    : isRecord(parsed.message) && isRecord(parsed.message.usage)
+      ? parsed.message.usage
+      : isRecord(parsed.response) && isRecord(parsed.response.usage)
+        ? parsed.response.usage
+        : null;
+  if (!usage) return false;
+  return POSITIVE_USAGE_TOKEN_FIELDS.some(field => {
+    const value = usage[field];
+    return typeof value === 'number' && Number.isFinite(value) && value > 0;
+  });
+}
+
 function recordPromptUsageFromPayload(trace: ProxyRequestTrace | undefined, payload: string): void {
-  if (!trace?.promptPrefix || !payload.includes('"usage"')) return;
+  if (!trace) return;
+  trace.usageInspected = true;
+  if (!payload.includes('"usage"')) return;
   try {
-    const usage = extractPromptUsage(JSON.parse(payload) as unknown);
+    const parsed = JSON.parse(payload) as unknown;
+    if (hasPositiveTokenUsage(parsed)) {
+      trace.sawBilledUsage = true;
+    }
+    if (!trace.promptPrefix) return;
+    const usage = extractPromptUsage(parsed);
     if (usage) trace.promptUsage = mergePromptUsage(trace.promptUsage, usage);
   } catch {
     // Non-JSON packets carry no usage.

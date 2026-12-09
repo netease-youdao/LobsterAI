@@ -1583,7 +1583,7 @@ interface IElectronAPI {
       callback: (data: { sessionId: string; goal: CoworkGoal | null }) => void,
     ) => () => void;
     onStreamTurnUsage?: (
-      callback: (data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage }) => void,
+      callback: (data: { sessionId: string; messageId: string; turnUsage: CoworkTurnUsage | null }) => void,
     ) => () => void;
     onStreamBtwResult?: (
       callback: (data: { sessionId: string; result: CoworkBtwEntry }) => void,

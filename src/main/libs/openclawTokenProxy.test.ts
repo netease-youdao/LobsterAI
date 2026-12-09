@@ -1074,6 +1074,76 @@ test('a client that closes before any terminal packet fails the traced request',
   warnSpy.mockRestore();
 });
 
+test('distinguishes billed completions and unbilled failures in trace stats', async () => {
+  testUtils.resetTraceStats();
+  const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+  const billed = testUtils.createProxyRequestTrace(traceparentFor('1111111111111111'), '/v1/chat/completions', 1_000);
+  billed.serverTraceId = 'srv-billed';
+  billed.status = 200;
+  testUtils.recordProxyRequestStarted(billed, 10);
+  const billedRes = createMockProxyResponse();
+  const billedUpstream = new PassThrough();
+  testUtils.pipeNodeReadableResponseWithQuotaScan(
+    billedUpstream,
+    asServerResponse(billedRes),
+    testUtils.createProxySSEStreamScanState(1_000, undefined, billed),
+  );
+  billedUpstream.end(
+    'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":30}}\n\ndata: [DONE]\n\n',
+  );
+  await vi.waitFor(() => {
+    expect(billedRes.end).toHaveBeenCalledTimes(1);
+  });
+
+  const zeroToken = testUtils.createProxyRequestTrace(traceparentFor('2222222222222222'), '/v1/chat/completions', 2_000);
+  zeroToken.serverTraceId = 'srv-zero';
+  zeroToken.status = 200;
+  testUtils.recordProxyRequestStarted(zeroToken, 10);
+  const zeroRes = createMockProxyResponse();
+  const zeroUpstream = new PassThrough();
+  testUtils.pipeNodeReadableResponseWithQuotaScan(
+    zeroUpstream,
+    asServerResponse(zeroRes),
+    testUtils.createProxySSEStreamScanState(2_000, undefined, zeroToken),
+  );
+  zeroUpstream.end('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  await vi.waitFor(() => {
+    expect(zeroRes.end).toHaveBeenCalledTimes(1);
+  });
+
+  const networkError = testUtils.createProxyRequestTrace(traceparentFor('3333333333333333'), '/v1/chat/completions', 3_000);
+  testUtils.recordProxyRequestStarted(networkError, 10);
+  testUtils.finishProxyRequest(networkError, testUtils.ProxyRequestOutcome.ProxyError);
+
+  const http403 = testUtils.createProxyRequestTrace(traceparentFor('4444444444444444'), '/v1/chat/completions', 4_000);
+  http403.status = 403;
+  testUtils.recordProxyRequestStarted(http403, 10);
+  testUtils.finishProxyRequest(http403, testUtils.ProxyRequestOutcome.HttpError);
+
+  const preHeaderClose = testUtils.createProxyRequestTrace(traceparentFor('5555555555555555'), '/v1/chat/completions', 5_000);
+  testUtils.recordProxyRequestStarted(preHeaderClose, 10);
+  testUtils.finishProxyRequest(preHeaderClose, testUtils.ProxyRequestOutcome.DownstreamClosed);
+
+  const cancelled200 = testUtils.createProxyRequestTrace(traceparentFor('6666666666666666'), '/v1/chat/completions', 6_000);
+  cancelled200.status = 200;
+  cancelled200.serverTraceId = 'srv-cancel';
+  testUtils.recordProxyRequestStarted(cancelled200, 10);
+  testUtils.finishProxyRequest(cancelled200, testUtils.ProxyRequestOutcome.DownstreamClosed);
+
+  expect(getOpenClawTokenProxyTraceStats(TURN_TRACE_ID)).toMatchObject({
+    requests: 6,
+    completed: 2,
+    completedBilled: 1,
+    failed: 4,
+    unbilledFailed: 3,
+  });
+
+  logSpy.mockRestore();
+  warnSpy.mockRestore();
+});
+
 test('accepts only loopback Host headers', () => {
   expect(testUtils.isLoopbackHostHeader('127.0.0.1:54061')).toBe(true);
   expect(testUtils.isLoopbackHostHeader('localhost:54061')).toBe(true);

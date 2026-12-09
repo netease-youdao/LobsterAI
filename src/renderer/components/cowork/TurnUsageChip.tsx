@@ -219,7 +219,8 @@ const TurnUsageChip: React.FC<TurnUsageChipProps> = ({ userMessageId, turnUsage,
     );
   }
 
-  const chipLabel = chipState === TurnUsageChipState.Failed ? i18nService.t('coworkTurnUsageLabel')
+  const isFailed = chipState === TurnUsageChipState.Failed;
+  const chipLabel = isFailed ? i18nService.t('coworkTurnUsageFailedShort')
     : i18nService.t(getTurnCreditsLabelKey(turnUsage)).replace('{credits}', formatTurnUsageCredits(turnUsage));
   const refreshButton = sessionId ? (
     <button
@@ -242,8 +243,10 @@ const TurnUsageChip: React.FC<TurnUsageChipProps> = ({ userMessageId, turnUsage,
         aria-haspopup="dialog"
         aria-controls={open ? popoverId : undefined}
         title={i18nService.t('coworkTurnUsageViewDetails')}
-        className={`inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-lg -mx-2 px-2 [font:inherit] transition-colors hover:bg-surface-raised hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 ${
-          open ? 'bg-surface-raised text-foreground' : 'text-secondary'
+        className={`inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-lg -mx-2 px-2 [font:inherit] transition-colors hover:bg-surface-raised focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 ${
+          isFailed
+            ? (open ? 'bg-surface-raised text-warning' : 'text-warning/80 hover:text-warning')
+            : (open ? 'bg-surface-raised text-foreground' : 'text-secondary hover:text-foreground')
         }`}
       >
         <CreditsIcon className="h-4 w-4 shrink-0" />

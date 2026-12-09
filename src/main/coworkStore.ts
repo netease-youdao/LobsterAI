@@ -41,6 +41,7 @@ import {
   type CoworkTurnUsageAnchor,
   getCoworkTurnUsage,
   isValidLlmTraceId,
+  reconcileStaleTurnUsage,
 } from '../shared/cowork/llmTurnUsage';
 import { mergeCoworkMessageMetadata } from '../shared/cowork/messageMetadata';
 import type { CoworkModelChange } from '../shared/cowork/modelChange';
@@ -3823,6 +3824,52 @@ export class CoworkStore {
     }
 
     return deleted;
+  }
+
+  reconcileStaleTurnUsages(now = Date.now()): { settled: number; cleared: number } {
+    const rows = this.getAll<{ id: string; session_id: string; metadata: string }>(
+      `
+      SELECT id, session_id, metadata
+      FROM cowork_messages
+      WHERE type = 'user'
+        AND metadata LIKE '%"turnUsage"%'
+        AND (metadata LIKE '%"partial"%' OR metadata LIKE '%"failed"%')
+    `,
+    );
+    if (rows.length === 0) return { settled: 0, cleared: 0 };
+
+    let settled = 0;
+    let cleared = 0;
+    this.remote.transaction(() => {
+      const updateStmt = this.db.prepare(
+        'UPDATE cowork_messages SET metadata = ? WHERE id = ? AND session_id = ?',
+      );
+      for (const row of rows) {
+        let metadata: Record<string, unknown> | null = null;
+        try {
+          const parsed: unknown = JSON.parse(row.metadata);
+          metadata = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            ? parsed as Record<string, unknown>
+            : null;
+        } catch {
+          continue;
+        }
+        if (!metadata) continue;
+        const reconciled = reconcileStaleTurnUsage(metadata, now);
+        if (!reconciled.changed) continue;
+
+        const nextMetadata: Record<string, unknown> = { ...metadata };
+        if (reconciled.turnUsage === null) {
+          delete nextMetadata.turnUsage;
+          cleared += 1;
+        } else {
+          nextMetadata.turnUsage = reconciled.turnUsage;
+          settled += 1;
+        }
+        updateStmt.run(serializeMessageMetadata(nextMetadata as CoworkMessageMetadata), row.id, row.session_id);
+      }
+    });
+    return { settled, cleared };
   }
 
   markMemorySourcesInactiveBySession(sessionId: string): void {

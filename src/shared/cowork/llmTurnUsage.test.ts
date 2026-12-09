@@ -11,9 +11,12 @@ import {
   isValidLlmTraceId,
   mergeLlmTraceUsageSummaries,
   parseLlmTraceparent,
+  reconcileStaleTurnUsage,
+  STALE_STOPPED_PARTIAL_GRACE_MS,
   TurnUsageModelType,
   TurnUsagePricingPeriod,
 } from './llmTurnUsage';
+import { CoworkTurnOutcome } from './turnOutcome';
 
 const TRACE_ID = '4bf92f3577b34da6a3ce929d0e0e4736';
 const SPAN_ID = '00f067aa0ba902b7';
@@ -125,6 +128,10 @@ describe('buildCoworkTurnUsage', () => {
   test('marks the summary partial when the ledger lags the client', () => {
     expect(buildCoworkTurnUsage(summary, { traceId: TRACE_ID, observedCompletedRequests: 7, now: 1 })?.status)
       .toBe(CoworkTurnUsageStatus.Partial);
+    expect(buildCoworkTurnUsage(summary, { traceId: TRACE_ID, expectedRequests: 7, observedRequests: 7, now: 1 })?.status)
+      .toBe(CoworkTurnUsageStatus.Partial);
+    expect(buildCoworkTurnUsage(summary, { traceId: TRACE_ID, observedCompletedRequests: 6, observedRequests: 7, now: 1 })?.status)
+      .toBe(CoworkTurnUsageStatus.Settled);
     expect(buildCoworkTurnUsage(summary, { traceId: TRACE_ID, now: 1 })?.status)
       .toBe(CoworkTurnUsageStatus.Settled);
   });
@@ -295,5 +302,85 @@ describe('mergeLlmTraceUsageSummaries', () => {
 
     expect(buildCoworkTurnUsage(merged, { traceId: TRACE_ID, now: 1 })?.modelUsage?.[0].tokenCreditEstimate)
       .toBeUndefined();
+  });
+});
+
+describe('reconcileStaleTurnUsage', () => {
+  const basePartial = {
+    traceId: TRACE_ID,
+    status: CoworkTurnUsageStatus.Partial,
+    billingScope: CoworkTurnUsageBillingScope.Personal,
+    requestCount: 23,
+    failedRequestCount: 0,
+    models: ['deepseek-flash'],
+    creditsUsed: 51.428536,
+    displayCreditsUsed: 51.42,
+    uncachedInputTokens: 100,
+    cacheReadTokens: 200,
+    cacheWriteTokens: 0,
+    inputTokens: 300,
+    outputTokens: 50,
+    totalTokens: 350,
+    observedCompletedRequests: 23,
+    observedRequests: 24,
+    updatedAt: 10_000,
+  };
+
+  test('settles stale stopped-turn partial snapshots once the grace window passes', () => {
+    expect(reconcileStaleTurnUsage({ turnUsage: basePartial }, 10_000 + STALE_STOPPED_PARTIAL_GRACE_MS - 1))
+      .toEqual({ changed: false });
+    expect(reconcileStaleTurnUsage({ turnUsage: basePartial }, 10_000 + STALE_STOPPED_PARTIAL_GRACE_MS))
+      .toEqual({
+        changed: true,
+        turnUsage: { ...basePartial, status: CoworkTurnUsageStatus.Settled },
+      });
+  });
+
+  test('keeps partial snapshots when completed requests or media are still missing', () => {
+    expect(reconcileStaleTurnUsage({
+      turnUsage: { ...basePartial, requestCount: 22 },
+    }, 10_000 + STALE_STOPPED_PARTIAL_GRACE_MS)).toEqual({ changed: false });
+    expect(reconcileStaleTurnUsage({
+      turnUsage: { ...basePartial, mediaPending: true },
+    }, 10_000 + STALE_STOPPED_PARTIAL_GRACE_MS)).toEqual({ changed: false });
+  });
+
+  test('clears stale zero-billing failed placeholders while preserving genuine failed summaries', () => {
+    const emptyFailed = {
+      traceId: TRACE_ID,
+      status: CoworkTurnUsageStatus.Failed,
+      requestCount: 0,
+      failedRequestCount: 0,
+      models: [],
+      creditsUsed: 0,
+      uncachedInputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      observedCompletedRequests: 0,
+      updatedAt: 10_000,
+    };
+
+    expect(reconcileStaleTurnUsage({ turnOutcome: CoworkTurnOutcome.Failed, turnUsage: emptyFailed }, 20_000))
+      .toEqual({ changed: true, turnUsage: null });
+    expect(reconcileStaleTurnUsage({ turnUsage: emptyFailed }, 20_000))
+      .toEqual({ changed: true, turnUsage: null });
+    expect(reconcileStaleTurnUsage({
+      turnOutcome: CoworkTurnOutcome.Failed,
+      turnMediaTaskIds: ['123'],
+      turnUsage: emptyFailed,
+    }, 20_000)).toEqual({ changed: false });
+    expect(reconcileStaleTurnUsage({
+      turnUsage: { ...emptyFailed, observedCompletedRequests: 1 },
+    }, 20_000)).toEqual({ changed: false });
+    expect(reconcileStaleTurnUsage({
+      turnUsage: { ...emptyFailed, observedCompletedRequests: undefined },
+    }, 20_000)).toEqual({ changed: false });
+    expect(reconcileStaleTurnUsage({
+      turnOutcome: CoworkTurnOutcome.Stopped,
+      turnUsage: { ...emptyFailed, observedRequests: 1 },
+    }, 20_000)).toEqual({ changed: false });
   });
 });
