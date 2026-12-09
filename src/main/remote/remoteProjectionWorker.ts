@@ -99,7 +99,7 @@ function materialize(work: ProjectionWork): { revision: number; sourceSeq: numbe
     })();
     source.close(); budget();
     target.exec('CREATE TABLE projection_original_state AS SELECT * FROM remote_state');
-    if (work.annotationLanguage) setLanguage(work.annotationLanguage);
+    setLanguage(work.annotationLanguage || 'zh');
     const store = new RemoteStore(target, { deferredProjection: true, restoreRuns: false });
     store.configureDetachedProjection({ ...work, taskCreditsSourceVersion: String(Math.max(1, revision)) });
     for (const row of target.prepare("SELECT object_key,revision,record_json FROM remote_object_state WHERE session_id=? AND object_key NOT LIKE 'question:%'").all(work.sessionId) as Iterable<{ object_key: string; revision: number; record_json: string }>) {
@@ -126,9 +126,10 @@ if (parentPort) {
 }
 
 // Retain worker-thread entry compatibility for existing packaged-worker diagnostics.
-// Production uses one bounded IPC job in an independently terminable child process.
+// Production runs bounded IPC jobs in an independently terminable child process
+// that may be briefly reused across consecutive projections and SIGKILLed on idle/error.
 if (!parentPort && process.send) {
-  process.once('message', (request: { type?: string; jobId?: string; input?: unknown }) => {
+  process.on('message', (request: { type?: string; jobId?: string; input?: unknown }) => {
     if (request.type !== 'remote.history.job' || typeof request.jobId !== 'string' || !/^[a-f0-9-]{36}$/u.test(request.jobId)) {
       process.disconnect(); return;
     }
