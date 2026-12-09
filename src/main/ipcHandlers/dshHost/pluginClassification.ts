@@ -141,6 +141,7 @@ export interface DshPluginUpdateOutcome {
 const THEME_SERVICE_PACKAGE = '@deepseek-ai/dsh-client-ui-theme';
 const THEME_HINT_PATTERN =
   /\b(?:theme|themes|skin|skins|palette|color-?scheme|dark-?mode|light-?mode)\b|皮肤|主题|配色|换肤/i;
+const THEME_REGISTRATION_PATTERN = /\btheme\s*\??\.\s*(?:register|overrideTokens)\s*\(/;
 const WEB_UI_ONLY_NAME_PATTERN = /(?:^|[/-])(?:client-ui|web-ui|web-theme|ui-theme|ui-skin)(?:[/-]|$)/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -196,6 +197,7 @@ const HOST_ENTRY_SIGNAL_PATTERN =
 
 const MAX_CLIENT_BUNDLE_INSPECT_BYTES = 4 * 1024 * 1024;
 const RESERVED_MAIN_PANEL_IDS = new Set(['conversation', 'plugins']);
+const RESERVED_PLUGINS_TAB_IDS = new Set(['installed']);
 const RESERVED_SETTINGS_SECTION_IDS = new Set([
   'general',
   'account',
@@ -343,8 +345,40 @@ export function extractPanelMetadataFromClientSource(
     panelKind = DshPluginPanelKind.Main;
     panelLabel = extractSlotLabel(sidebarBlock);
   } else {
-    // 3. Inspect `settings.section` registration block for plugins whose dedicated
-    //    UI is contributed as a DSH Settings tab (e.g. `dsh-pocket`).
+    // 3. Inspect `plugins.tab` registration block for marketplace / plugin-directory
+    //    tabs contributed to DSH's Plugins page (e.g. `dshmarket` or `ui-plugin-market`).
+    const pluginsTabEntryMatch =
+      /\{[^{}]{0,200}\bname\s*:\s*(['"`])plugins\.tab\1[^}]{0,400}/.exec(source)
+      ?? /\bname\s*:\s*(['"`])plugins\.tab\1[^}]{0,400}/.exec(source);
+    const pluginsTabBlock = pluginsTabEntryMatch?.[0] ?? '';
+
+    const rawPluginsTabId = pluginsTabBlock
+      ? extractSlotPropertyString(source, pluginsTabBlock, 'id')
+      : null;
+    if (rawPluginsTabId) {
+      panelId = normalizeValidPanelId(rawPluginsTabId, RESERVED_PLUGINS_TAB_IDS);
+    }
+
+    const hasPluginsTabRegistration =
+      Boolean(panelId)
+      || (!rawPluginsTabId && (
+        Boolean(pluginsTabBlock)
+        || /\bslots\.inject\s*\(\s*(['"`])plugins\.tab\1/.test(source)
+      ));
+
+    if (!panelId && hasPluginsTabRegistration && fallbackRowId) {
+      panelId = normalizeValidPanelId(fallbackRowId, RESERVED_PLUGINS_TAB_IDS);
+    }
+
+    if (panelId) {
+      panelKind = DshPluginPanelKind.PluginsTab;
+      panelLabel = extractSlotLabel(pluginsTabBlock);
+    }
+  }
+
+  if (!panelId) {
+    // 4. Inspect `settings.section` registration block for plugins whose dedicated
+    //    UI is contributed as a DSH Settings tab (e.g. `dsh-pocket`, `dsh-our-free-model`).
     const settingsEntryMatch =
       /\{[^{}]{0,200}\bname\s*:\s*(['"`])settings\.section\1[^}]{0,400}/.exec(source)
       ?? /\bname\s*:\s*(['"`])settings\.section\1[^}]{0,400}/.exec(source);
@@ -380,26 +414,37 @@ export function extractPanelMetadataFromClientSource(
   };
 }
 
-function detectClientPanelMetadata(
+function readClientEntrySource(
   pkgDir: string | null,
   manifest: Record<string, unknown>,
-  fallbackRowId?: string,
-): DshPluginPanelMetadata {
-  if (!pkgDir) return {};
+): string | null {
+  if (!pkgDir) return null;
   const clientRel = resolveClientEntryRelPath(manifest);
-  if (!clientRel) return {};
+  if (!clientRel) return null;
   const clientPath = path.resolve(pkgDir, clientRel);
-  if (!clientPath.startsWith(path.resolve(pkgDir))) return {};
+  if (!clientPath.startsWith(path.resolve(pkgDir))) return null;
   try {
-    if (!fs.existsSync(clientPath)) return {};
+    if (!fs.existsSync(clientPath)) return null;
     const stat = fs.statSync(clientPath);
     if (!stat.isFile() || stat.size === 0 || stat.size > MAX_CLIENT_BUNDLE_INSPECT_BYTES) {
-      return {};
+      return null;
     }
-    const source = fs.readFileSync(clientPath, 'utf8');
-    return extractPanelMetadataFromClientSource(source, fallbackRowId);
+    return fs.readFileSync(clientPath, 'utf8');
   } catch {
-    return {};
+    return null;
+  }
+}
+
+function getPanelKindPriority(kind: DshPluginPanelKind | undefined): number {
+  switch (kind) {
+    case DshPluginPanelKind.Main:
+      return 3;
+    case DshPluginPanelKind.PluginsTab:
+      return 2;
+    case DshPluginPanelKind.SettingsSection:
+      return 1;
+    default:
+      return 0;
   }
 }
 
@@ -454,10 +499,12 @@ function readPackageFromRoots(
 function inspectPackageManifestSurface(
   manifest: Record<string, unknown>,
   pkgDir: string | null = null,
+  fallbackRowId?: string,
 ): {
   hasWebClient: boolean;
   hasHostCapability: boolean;
   isThemePlugin: boolean;
+  panelMeta: DshPluginPanelMetadata;
 } {
   const dsh = isRecord(manifest.dsh) ? manifest.dsh : null;
   const client = dsh && isRecord(dsh.client) ? dsh.client : null;
@@ -477,14 +524,37 @@ function inspectPackageManifestSurface(
 
   const pkgName = typeof manifest.name === 'string' ? manifest.name : '';
   const pkgDesc = typeof manifest.description === 'string' ? manifest.description : '';
-  const isThemePlugin =
-    hasWebClient
-    && (referencesThemeService || THEME_HINT_PATTERN.test(pkgName) || THEME_HINT_PATTERN.test(pkgDesc));
+  const hasThemeNameOrDescHint =
+    THEME_HINT_PATTERN.test(pkgName) || THEME_HINT_PATTERN.test(pkgDesc);
 
-  const hasHostCapability = !hasWebClient
-    || (!isThemePlugin && detectHostEntryCapability(pkgDir, manifest));
+  const hasHostEntry = hasWebClient ? detectHostEntryCapability(pkgDir, manifest) : true;
+  const clientSource = hasWebClient ? readClientEntrySource(pkgDir, manifest) : null;
+  const panelMeta = clientSource
+    ? extractPanelMetadataFromClientSource(clientSource, fallbackRowId)
+    : {};
+  const registersTheme = clientSource !== null && THEME_REGISTRATION_PATTERN.test(clientSource);
 
-  return { hasWebClient, hasHostCapability, isThemePlugin };
+  // Distinguish actual theme providers (`ctx.theme.register` / `overrideTokens`) from
+  // UI plugins (such as `dshmarket`) that only inject `@deepseek-ai/dsh-client-ui-theme`
+  // to read the active light/dark palette. When client source is absent (manifest-only
+  // stub), fall back to package metadata heuristics.
+  let isThemePlugin = false;
+  if (hasWebClient && !hasHostEntry) {
+    if (clientSource !== null) {
+      isThemePlugin = registersTheme || (hasThemeNameOrDescHint && !panelMeta.panelId);
+    } else {
+      isThemePlugin = referencesThemeService || hasThemeNameOrDescHint;
+    }
+  }
+
+  const hasHostCapability = !hasWebClient || (!isThemePlugin && hasHostEntry);
+
+  return {
+    hasWebClient,
+    hasHostCapability,
+    isThemePlugin,
+    panelMeta: isThemePlugin ? {} : panelMeta,
+  };
 }
 
 function extractPatchRowSpecs(
@@ -631,20 +701,20 @@ export function classifyBundleSurface(options: {
       : (bundleManifest ? { dir: bundleDir ?? '', manifest: bundleManifest } : null);
 
     if (resolved) {
-      const info = inspectPackageManifestSurface(resolved.manifest, resolved.dir || null);
+      const info = inspectPackageManifestSurface(
+        resolved.manifest,
+        resolved.dir || null,
+        rowSpec.rowId,
+      );
       if (info.hasWebClient) {
         hasWebClient = true;
         if (info.isThemePlugin) {
           isThemePlugin = true;
-        } else if (!panelId || panelKind === DshPluginPanelKind.SettingsSection) {
-          const panelMeta = detectClientPanelMetadata(
-            resolved.dir || null,
-            resolved.manifest,
-            rowSpec.rowId,
-          );
+        } else {
+          const { panelMeta } = info;
           const shouldAdopt =
             Boolean(panelMeta.panelId)
-            && (!panelId || panelMeta.panelKind === DshPluginPanelKind.Main);
+            && (!panelId || getPanelKindPriority(panelMeta.panelKind) > getPanelKindPriority(panelKind));
           if (shouldAdopt && panelMeta.panelId) {
             panelId = panelMeta.panelId;
             panelKind = panelMeta.panelKind;
@@ -673,7 +743,7 @@ export function classifyBundleSurface(options: {
       isThemePlugin = selfInfo.isThemePlugin;
       inspectedConcreteRows = true;
       if (!selfInfo.isThemePlugin) {
-        const panelMeta = detectClientPanelMetadata(bundleDir, bundleManifest);
+        const { panelMeta } = selfInfo;
         if (panelMeta.panelId) {
           panelId = panelMeta.panelId;
           panelKind = panelMeta.panelKind;
@@ -708,8 +778,10 @@ export function classifyBundleSurface(options: {
   if (hasWebClient && !hasHostCapability) {
     const themeFlag =
       isThemePlugin
-      || THEME_HINT_PATTERN.test(options.name ?? '')
-      || THEME_HINT_PATTERN.test(options.description ?? '');
+      || (!panelId && (
+        THEME_HINT_PATTERN.test(options.name ?? '')
+        || THEME_HINT_PATTERN.test(options.description ?? '')
+      ));
     return {
       surface: DshPluginSurface.WebOnly,
       hasHostCapability: false,

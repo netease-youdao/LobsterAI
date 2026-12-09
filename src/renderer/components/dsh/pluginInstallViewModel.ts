@@ -22,7 +22,7 @@ export type InstallRegistryChoice = PersistedInstallRegistryChoice;
 
 export const OFFICIAL_NPM_HOST = 'registry.npmjs.org';
 export const NPMMIRROR_HOST = 'registry.npmmirror.com';
-export const INSTALL_EXAMPLE_PACKAGE = 'dsh-plugin-whale-pet';
+export const INSTALL_EXAMPLE_PACKAGE = 'dsh-media-desk';
 export const INSTALL_GIT_TEMPLATE = 'https://github.com/author/dsh-plugin';
 export const INSTALL_PATH_TEMPLATE = '/Users/name/my-plugin';
 export const INSTALL_TERMINAL_MAX_LINES = 12;

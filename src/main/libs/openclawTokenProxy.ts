@@ -1131,6 +1131,8 @@ type ProxySSEStreamScanState = {
   sawTerminalPacket: boolean;
   terminalKind: ProxySSETerminalKindValue | null;
   eventCount: number;
+  lastEventName: string | null;
+  lastPayloadShape: string | null;
   startedAt: number;
   downstreamClosedAt: number | null;
   downstreamCancellationRequested: boolean;
@@ -1149,6 +1151,8 @@ function createProxySSEStreamScanState(
     sawTerminalPacket: false,
     terminalKind: null,
     eventCount: 0,
+    lastEventName: null,
+    lastPayloadShape: null,
     startedAt: now,
     downstreamClosedAt: null,
     downstreamCancellationRequested: false,
@@ -1156,6 +1160,46 @@ function createProxySSEStreamScanState(
     inspectionContext,
     membershipRevocationNotified: false,
   };
+}
+
+function summarizeProxySSEPayloadShape(payload: string): string {
+  const trimmed = payload.trim();
+  if (!trimmed) {
+    return 'empty';
+  }
+  if (trimmed === '[DONE]') {
+    return 'done';
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!isRecord(parsed)) {
+      return Array.isArray(parsed) ? 'json-array' : typeof parsed;
+    }
+    const keys = Object.keys(parsed).sort().slice(0, 8);
+    const parts: string[] = [`keys=${keys.join(',') || 'none'}`];
+    if (typeof parsed.type === 'string' && /^[a-zA-Z0-9_.:-]{1,40}$/.test(parsed.type)) {
+      parts.push(`type=${parsed.type}`);
+    }
+    const code = getErrorCode(parsed);
+    if (code !== undefined && /^[a-zA-Z0-9_.:-]{1,40}$/.test(String(code))) {
+      parts.push(`code=${String(code)}`);
+    }
+    const choices = toArray(parsed.choices);
+    if (choices.length > 0 && isRecord(choices[0])) {
+      const firstChoice = choices[0];
+      const delta = toOptionalRecord(firstChoice.delta);
+      if (delta) {
+        const deltaKeys = Object.keys(delta).sort().slice(0, 6);
+        parts.push(`delta=${deltaKeys.join(',') || 'empty'}`);
+      }
+      if (typeof firstChoice.finish_reason === 'string' && /^[a-zA-Z0-9_.:-]{1,40}$/.test(firstChoice.finish_reason)) {
+        parts.push(`finish=${firstChoice.finish_reason}`);
+      }
+    }
+    return parts.join(';');
+  } catch {
+    return 'non-json';
+  }
 }
 
 function classifyTerminalProxySSEPacket(
@@ -1182,7 +1226,12 @@ function classifyTerminalProxySSEPacket(
     if (!isRecord(parsed)) {
       return null;
     }
-    if (parsed.type === 'error' || parsed.error != null) {
+    const code = getErrorCode(parsed);
+    if (
+      parsed.type === 'error'
+      || parsed.error != null
+      || (!event && code !== undefined && String(code) !== '0')
+    ) {
       return ProxySSETerminalKind.Error;
     }
     if (parsed.type === 'message_stop') {
@@ -1346,6 +1395,8 @@ function inspectProxySSEPacket(
 
   if (parsed.event || parsed.payload) {
     scanState.eventCount += 1;
+    scanState.lastEventName = parsed.event || null;
+    scanState.lastPayloadShape = summarizeProxySSEPayloadShape(parsed.payload);
   }
   recordPromptUsageFromPayload(scanState.requestTrace, parsed.payload);
   const terminalKind = classifyTerminalProxySSEPacket(parsed);
@@ -1607,12 +1658,16 @@ function formatProxySSEOutcome(
     ? 'none'
     : Math.max(0, scanState.downstreamClosedAt - scanState.startedAt);
   const trace = scanState.requestTrace;
+  const diagnosticShape = !scanState.sawTerminalPacket
+    ? ` lastEvent=${scanState.lastEventName ?? 'none'} lastShape=${scanState.lastPayloadShape ?? 'none'}`
+    : '';
   return `[OpenClawTokenProxy] upstream SSE outcome=${outcome}`
     + (trace ? ` trace=${trace.traceId} span=${trace.spanId} serverTrace=${trace.serverTraceId ?? 'none'}` : '')
     + ` terminal=${scanState.terminalKind ?? 'none'}`
     + ` events=${scanState.eventCount}`
     + ` durationMs=${durationMs}`
-    + ` downstreamClosedAfterMs=${downstreamClosedAfterMs}`;
+    + ` downstreamClosedAfterMs=${downstreamClosedAfterMs}`
+    + diagnosticShape;
 }
 
 // A client that closes after the terminal packet still received the whole answer.

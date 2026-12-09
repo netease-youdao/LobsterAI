@@ -196,6 +196,40 @@ test.each([
   expect(html).toContain(label);
 });
 
+test('suppresses the orphan credit footer for a zero-completion failed turn without assistant output', () => {
+  const emptyFailedUsage = {
+    traceId,
+    status: CoworkTurnUsageStatus.Failed,
+    requestCount: 0,
+    failedRequestCount: 0,
+    models: [],
+    creditsUsed: 0,
+    uncachedInputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    observedCompletedRequests: 0,
+    updatedAt: 60_000,
+  };
+  const failedUser: CoworkMessage = {
+    id: 'failed-user-1',
+    type: 'user',
+    content: '还在吗',
+    timestamp: 1_000,
+    metadata: { model: 'lobsterai-server/gpt-6.1-sol-hc-YoudaoInner', turnUsage: emptyFailedUsage },
+  };
+  expect(renderTurn([failedUser], false)).toBe('');
+
+  const htmlWithError = renderTurn([
+    failedUser,
+    { id: 'err-1', type: 'system', content: '', timestamp: 2_000, metadata: { error: 'terminated' } },
+  ], false);
+  expect(htmlWithError).not.toContain('积分消耗');
+  expect(htmlWithError).not.toContain('class="cowork-message-meta ');
+});
+
 test('mounts a conversation turn containing only the user message and persisted usage', () => {
   const store = configureStore({ reducer: {
     auth: () => ({ creditQuotaSnapshot: null }),

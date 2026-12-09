@@ -240,8 +240,8 @@ export function buildDshEmbeddedPluginHash(options: {
   const entries: Record<string, string> = {
     'lobster-embed': '1',
     panel: options.panelId,
-    ...(options.panelKind === DshPluginPanelKind.SettingsSection
-      ? { panelKind: DshPluginPanelKind.SettingsSection }
+    ...(options.panelKind && options.panelKind !== DshPluginPanelKind.Main
+      ? { panelKind: options.panelKind }
       : {}),
     theme: options.theme,
     lang: options.language,
@@ -306,6 +306,28 @@ export function resolveHostPhaseLabelKey(phase: string | undefined): string {
     default:
       return 'dshPluginsEngineStopped';
   }
+}
+
+export function canOpenEmbeddedPluginPanel(
+  plugin: Pick<DshPluginEntry, 'enabled' | 'panelId' | 'isThemePlugin'> | null | undefined,
+): boolean {
+  return Boolean(plugin?.enabled && plugin.panelId?.trim() && !plugin.isThemePlugin);
+}
+
+export function hasEmbeddablePluginPanel(
+  plugin: Pick<DshPluginEntry, 'panelId' | 'isThemePlugin'> | null | undefined,
+): boolean {
+  return Boolean(plugin?.panelId?.trim() && !plugin.isThemePlugin);
+}
+
+export function canOpenInFullDshView(
+  plugin: Pick<DshPluginEntry, 'enabled' | 'surface' | 'panelId' | 'isThemePlugin'> | null | undefined,
+): boolean {
+  return Boolean(
+    plugin?.enabled
+    && plugin.surface === DshPluginSurface.WebOnly
+    && !hasEmbeddablePluginPanel(plugin),
+  );
 }
 
 export function isWebOnlyOrThemeInspection(result: DshPluginInspectResult | null): boolean {

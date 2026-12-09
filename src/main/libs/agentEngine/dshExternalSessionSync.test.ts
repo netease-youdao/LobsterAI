@@ -1119,6 +1119,16 @@ describe('DshExternalSessionSync', () => {
     expect(created).toBeDefined();
     expect(created?.status).toBe(CoworkSessionStatusValue.Error);
     expect(created?.updatedAt).toBe(historicalTs);
+    expect(created?.messages).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: 'system',
+        content: '',
+        metadata: expect.objectContaining({
+          error: 'Upstream timeout',
+          seq: 2,
+        }),
+      }),
+    ]));
   });
 
   test('beginPendingBinding blocks importing a newly forked internal session until binding finishes', async () => {

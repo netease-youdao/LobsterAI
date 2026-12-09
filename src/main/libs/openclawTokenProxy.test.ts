@@ -990,7 +990,40 @@ test('stream that ends without a terminal packet fails the traced request', asyn
   });
   expect(getOpenClawTokenProxyTraceStats(TURN_TRACE_ID)).toMatchObject({ requests: 1, completed: 0, failed: 1 });
   expect(errorSpy.mock.calls.some(([line]) => typeof line === 'string'
-    && line.includes('outcome=unexpected_eof') && line.includes(`trace=${TURN_TRACE_ID}`))).toBe(true);
+    && line.includes('outcome=unexpected_eof')
+    && line.includes(`trace=${TURN_TRACE_ID}`)
+    && line.includes('lastEvent=none')
+    && line.includes('lastShape=keys=choices;delta=content')
+    && !line.includes('partial'))).toBe(true);
+  errorSpy.mockRestore();
+  warnSpy.mockRestore();
+});
+
+test('non-zero code SSE error envelope passes through as upstream_error instead of unexpected_eof', async () => {
+  testUtils.resetTraceStats();
+  const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const trace = testUtils.createProxyRequestTrace(traceparentFor('ddddddddddddddde'), '/v1/chat/completions', Date.now());
+  testUtils.recordProxyRequestStarted(trace, 1);
+  const res = createMockProxyResponse();
+  const upstream = new PassThrough();
+
+  testUtils.pipeNodeReadableResponseWithQuotaScan(
+    upstream,
+    asServerResponse(res),
+    testUtils.createProxySSEStreamScanState(Date.now(), undefined, trace),
+  );
+  upstream.end('data: {"code":50001,"message":"upstream channel unavailable"}\n\n');
+
+  await vi.waitFor(() => {
+    expect(res.end).toHaveBeenCalledTimes(1);
+  });
+  expect(res.destroy).not.toHaveBeenCalled();
+  expect(getOpenClawTokenProxyTraceStats(TURN_TRACE_ID)).toMatchObject({ requests: 1, completed: 0, failed: 1 });
+  expect(warnSpy.mock.calls.some(([line]) => typeof line === 'string'
+    && line.includes('outcome=upstream_error')
+    && line.includes('terminal=error'))).toBe(true);
+  expect(errorSpy).not.toHaveBeenCalled();
   errorSpy.mockRestore();
   warnSpy.mockRestore();
 });

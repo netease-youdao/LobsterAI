@@ -16,6 +16,7 @@ import {
 import {
   ArrowDownTrayIcon,
   ArrowPathIcon,
+  ArrowTopRightOnSquareIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   EllipsisHorizontalIcon,
@@ -80,7 +81,10 @@ import {
   summarizeBatchUpdateCheck,
 } from './pluginUpdateViewModel';
 import {
+  canOpenEmbeddedPluginPanel,
+  canOpenInFullDshView,
   formatPluginVersion,
+  hasEmbeddablePluginPanel,
   isHostPhaseHealthy,
   MAX_VISIBLE_SIDEBAR_PLUGIN_PANELS,
   partitionPlugins,
@@ -766,6 +770,10 @@ export const DshPluginEcosystemView: React.FC = () => {
                   const showPackageNameSub = title !== plugin.name;
                   const isHybrid = plugin.surface === DshPluginSurface.Hybrid;
                   const isWebOnly = plugin.surface === DshPluginSurface.WebOnly;
+                  const hasEmbeddedPanel = hasEmbeddablePluginPanel(plugin);
+                  const showWebOnlyBadge = isWebOnly && !hasEmbeddedPanel;
+                  const showOpenEmbeddedPanel = canOpenEmbeddedPluginPanel(plugin);
+                  const showOpenFullDshView = canOpenInFullDshView(plugin);
                   const sidebarPlacement = sidebarPlacementByName[plugin.name];
                   const isRegistryUpdatable = isRegistryUpdatablePlugin(plugin);
                   const versionCheck = versionChecks[plugin.name];
@@ -882,7 +890,7 @@ export const DshPluginEcosystemView: React.FC = () => {
                                       {t('dshPluginsSidebarOverflowBadge')}
                                     </span>
                                   )}
-                                  {isHybrid && Boolean(plugin.panelId) && (
+                                  {(isHybrid || isWebOnly) && hasEmbeddedPanel && (
                                     <span
                                       title={t('dshPluginsHybridTooltip')}
                                       className="rounded-full bg-surface-raised px-2 py-0.5 text-[11px] font-medium text-secondary"
@@ -890,7 +898,7 @@ export const DshPluginEcosystemView: React.FC = () => {
                                       {t('dshPluginsBadgeHybrid')}
                                     </span>
                                   )}
-                                  {isWebOnly && (
+                                  {showWebOnlyBadge && (
                                     <span
                                       title={t('dshPluginsWebOnlyTooltip')}
                                       className="rounded-full bg-amber-400/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
@@ -938,7 +946,7 @@ export const DshPluginEcosystemView: React.FC = () => {
                                       <span>{t('dshPluginsVersionsToggle')}</span>
                                     </button>
                                   )}
-                                  {plugin.enabled && plugin.panelId && !plugin.isThemePlugin && (
+                                  {showOpenEmbeddedPanel && (
                                     <button
                                       type="button"
                                       onClick={() => {
@@ -953,6 +961,16 @@ export const DshPluginEcosystemView: React.FC = () => {
                                       className="inline-flex items-center gap-1 text-xs font-medium text-foreground underline underline-offset-2 transition-opacity hover:opacity-75"
                                     >
                                       {t('dshPluginsOpenPluginPanel')}
+                                    </button>
+                                  )}
+                                  {showOpenFullDshView && hostHealthy && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void dshHostService.openEcosystemView()}
+                                      className="inline-flex items-center gap-1 text-xs font-medium text-foreground underline underline-offset-2 transition-opacity hover:opacity-75"
+                                    >
+                                      <span>{t('dshPluginsEmbeddedOpenFullView')}</span>
+                                      <ArrowTopRightOnSquareIcon className="h-3 w-3 shrink-0" />
                                     </button>
                                   )}
                                 </div>
