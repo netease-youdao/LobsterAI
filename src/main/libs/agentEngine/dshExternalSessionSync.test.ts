@@ -32,6 +32,8 @@ interface InMemorySession {
   cwd: string;
   agentId: string;
   source: CoworkSessionSource | null;
+  parentSessionId?: string | null;
+  forkedAt?: number | null;
   updatedAt: number;
   messages: CoworkMessage[];
 }
@@ -74,6 +76,8 @@ function createHarness(options: {
       cwd: session.cwd ?? '/work',
       agentId: session.agentId ?? 'main',
       source: session.source ?? CoworkSessionSource.Desktop,
+      parentSessionId: session.parentSessionId ?? null,
+      forkedAt: session.forkedAt ?? null,
       updatedAt: session.updatedAt ?? Date.now(),
       messages: session.messages ? [...session.messages] : [],
     };
@@ -776,6 +780,69 @@ describe('DshExternalSessionSync', () => {
     expect(h.sessions.get('cw-title-only')!.title).toBe('Projected Title');
     expect(h.emitted.statuses).toEqual([]);
     expect(h.emitted.settledTurnUsageSessionIds).toEqual([]);
+  });
+
+  test('reconcileByCoworkSessionId preserves a forked desktop title when replaying inherited parent title events', async () => {
+    const h = createHarness();
+    h.seedSession({
+      id: 'cw-fork',
+      claudeSessionId: 'dsh:dsh-fork',
+      title: '周报整理 (1)',
+      parentSessionId: 'cw-parent',
+      forkedAt: 6000,
+      status: CoworkSessionStatusValue.Idle,
+      messages: [
+        { id: 'copied-u', type: 'user', content: '整理周报', timestamp: 5000 },
+      ],
+    });
+    h.sync.recordLocalBinding('cw-fork', 'dsh-fork');
+
+    const client = new FakeDshClient();
+    client.getSessionEvents.mockResolvedValue({
+      records: [
+        {
+          event: {
+            seq: 1,
+            type: DshDurableEventType.SessionTitle,
+            time: 5005,
+            data: { title: '周报整理' },
+          },
+        },
+        {
+          event: {
+            seq: 2,
+            type: DshDurableEventType.SessionEndSeed,
+            time: 5005,
+            data: { inherited: true },
+          },
+        },
+      ],
+      hasMore: false,
+    });
+
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+
+    await h.sync.reconcileByCoworkSessionId('cw-fork');
+    expect(h.sessions.get('cw-fork')!.title).toBe('周报整理 (1)');
+
+    // A later external rename AFTER session/end-seed still updates the forked session title.
+    client.getSessionEvents.mockResolvedValue({
+      records: [
+        {
+          event: {
+            seq: 3,
+            type: DshDurableEventType.SessionTitle,
+            time: 7000,
+            data: { title: '周报整理 - 方案B' },
+          },
+        },
+      ],
+      hasMore: false,
+    });
+
+    await h.sync.reconcileByCoworkSessionId('cw-fork');
+    expect(h.sessions.get('cw-fork')!.title).toBe('周报整理 - 方案B');
   });
 
   test('reconcileByCoworkSessionId still settles a running session on turnEnd without new messages', async () => {

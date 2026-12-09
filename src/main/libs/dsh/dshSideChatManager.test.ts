@@ -120,10 +120,12 @@ function createTestHarness(options?: {
     deleteSessionFiles: vi.fn(async () => ({ ok: true })),
   };
 
+  const syncSessionTitleToDsh = vi.fn();
   const manager = new DshSideChatManager({
     sideChatStore,
     coworkStore,
     hostManager,
+    syncSessionTitleToDsh,
     resolveModelSelection: () => ({
       provider: 'deepseek',
       model: 'deepseek-reasoner',
@@ -132,7 +134,16 @@ function createTestHarness(options?: {
     resolveAllowedSkillIds: () => ['web-search'],
   });
 
-  return { manager, sideChatStore, coworkStore, hostManager, client, promotedMessages, promotedSession };
+  return {
+    manager,
+    sideChatStore,
+    coworkStore,
+    hostManager,
+    client,
+    promotedMessages,
+    promotedSession,
+    syncSessionTitleToDsh,
+  };
 }
 
 async function flushAsync(): Promise<void> {
@@ -283,7 +294,7 @@ describe('DshSideChatManager', () => {
     const forkMock = vi.fn()
       .mockResolvedValueOnce({ sessionId: 'dsh-side-1' })
       .mockResolvedValueOnce({ sessionId: 'dsh-promoted-1' });
-    const { manager, hostManager, coworkStore, promotedMessages, promotedSession } = createTestHarness({
+    const { manager, hostManager, coworkStore, promotedMessages, promotedSession, syncSessionTitleToDsh } = createTestHarness({
       forkSession: forkMock,
     });
 
@@ -309,6 +320,7 @@ describe('DshSideChatManager', () => {
       coworkSessionId: promoted.id,
     }));
     expect(promoted.claudeSessionId).toBe('dsh:dsh-promoted-1');
+    expect(syncSessionTitleToDsh).toHaveBeenCalledWith(promoted.id, promoted.title);
   });
 
   test('stops running side chat via cancelSession and deletes DSH files on parent deletion', async () => {

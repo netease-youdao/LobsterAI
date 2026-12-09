@@ -40,6 +40,7 @@ import {
   type ExternalCwdAgentCandidate,
   extractExternalStreamChunkDelta,
   extractSessionTitleFromSummary,
+  findInheritedForkSeedEndSeq,
   isEligibleExternalDshSummary,
   isExternalFailedAssistantOutcome,
   resolveAgentIdForExternalCwd,
@@ -81,6 +82,8 @@ export interface DshExternalSyncCoworkStorePort {
     cwd: string;
     agentId: string;
     source?: CoworkSessionSource | null;
+    parentSessionId?: string | null;
+    forkedAt?: number | null;
   } | null | undefined;
   getSessionIdByClaudeSessionId?(claudeSessionId: string): string | null;
   createSession(
@@ -888,7 +891,17 @@ export class DshExternalSessionSync {
     }
 
     if (latestTitle) {
-      this.handleTitleProjection(dshSessionId, latestTitle.title, { isBaseline: false, seq: latestTitle.seq });
+      const isInheritedForkTitle = this.isInheritedForkTitleEvent(
+        coworkSessionId,
+        latestTitle.seq,
+        rawEvents,
+        syncedSeq,
+        binding !== null,
+      );
+      this.handleTitleProjection(dshSessionId, latestTitle.title, {
+        isBaseline: isInheritedForkTitle,
+        seq: latestTitle.seq,
+      });
     }
 
     const running = this.summaryCache.get(dshSessionId)?.running ?? summary?.running;
@@ -909,6 +922,32 @@ export class DshExternalSessionSync {
     if (ingestedAny) {
       this.runtimeBridge.notifySessionsChanged([coworkSessionId]);
     }
+  }
+
+  private isInheritedForkTitleEvent(
+    coworkSessionId: string,
+    titleSeq: number,
+    rawEvents: readonly Record<string, unknown>[],
+    syncedSeq: number,
+    hasExistingBinding: boolean,
+  ): boolean {
+    const inheritedEndSeedSeq = findInheritedForkSeedEndSeq(rawEvents);
+    if (inheritedEndSeedSeq !== null && titleSeq <= inheritedEndSeedSeq) {
+      return true;
+    }
+    if (syncedSeq >= 0 || !hasExistingBinding) {
+      return false;
+    }
+    const session = this.coworkStore.getSession(coworkSessionId, 0);
+    if (!session?.parentSessionId && session?.forkedAt == null) {
+      return false;
+    }
+    if (typeof session.forkedAt !== 'number') {
+      return true;
+    }
+    const titleEvent = rawEvents.find((ev) => ev.seq === titleSeq);
+    const eventTime = typeof titleEvent?.time === 'number' ? titleEvent.time : null;
+    return eventTime === null || eventTime <= session.forkedAt;
   }
 
   private persistExternalTurnError(
@@ -1424,7 +1463,17 @@ export class DshExternalSessionSync {
       this.bindingStore.advanceSyncedSeq(state.dshSessionId, maxSeq);
     }
     if (latestTitle) {
-      this.handleTitleProjection(state.dshSessionId, latestTitle.title, { isBaseline: false, seq: latestTitle.seq });
+      const isInheritedForkTitle = this.isInheritedForkTitleEvent(
+        state.coworkSessionId,
+        latestTitle.seq,
+        events,
+        syncedSeq,
+        binding !== null,
+      );
+      this.handleTitleProjection(state.dshSessionId, latestTitle.title, {
+        isBaseline: isInheritedForkTitle,
+        seq: latestTitle.seq,
+      });
     }
     const snapshotTitle = extractSessionTitleFromSummary(mergedSummary);
     if (snapshotTitle) {

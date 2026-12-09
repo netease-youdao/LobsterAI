@@ -28,6 +28,9 @@ export interface AgentSidebarTaskNode {
   pinned: boolean;
   pinOrder?: number | null;
   cwd?: string;
+  parentSessionId?: string | null;
+  parentSessionTitle?: string | null;
+  isForkedTask?: boolean;
   forkGitBranch?: string | null;
   imPlatform?: Platform | null;
   isExternalDshSession?: boolean;

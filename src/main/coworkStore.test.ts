@@ -1672,10 +1672,12 @@ test('forkSession copies stable history and records fork metadata', () => {
   });
 
   expect(fork.id).not.toBe(sid);
-  expect(fork.title).toBe('test (fork)');
+  expect(fork.title).toBe('test (1)');
   expect(fork.cwd).toBe('/tmp');
   expect(fork.status).toBe('idle');
   expect(fork.parentSessionId).toBe(sid);
+  expect(fork.parentSessionTitle).toBe('test');
+  expect(fork.parentSessionAgentId).toBe('main');
   expect(fork.forkedFromMessageId).toBe('msg-assistant');
   expect(fork.forkMode).toBe(CoworkForkMode.Conversation);
   expect(fork.messages).toHaveLength(2);
@@ -1694,6 +1696,36 @@ test('forkSession copies stable history and records fork metadata', () => {
     { content: 'start here', sequence: 1 },
     { content: 'finished answer', sequence: 3 },
   ]);
+});
+
+test('forkSession increments trailing fork numbers without collisions and exposes live parent title', () => {
+  const source = store.createSession('周报整理', '/tmp');
+  const firstFork = store.forkSession({ sourceSessionId: source.id });
+  const secondFork = store.forkSession({ sourceSessionId: source.id });
+  const nestedFork = store.forkSession({ sourceSessionId: firstFork.id });
+
+  expect(firstFork.title).toBe('周报整理 (1)');
+  expect(secondFork.title).toBe('周报整理 (2)');
+  expect(nestedFork.title).toBe('周报整理 (3)');
+  expect(firstFork.parentSessionTitle).toBe('周报整理');
+  expect(nestedFork.parentSessionTitle).toBe('周报整理 (1)');
+
+  const fullWidthSource = store.createSession('需求评审（1）', '/tmp');
+  const fullWidthFork = store.forkSession({ sourceSessionId: fullWidthSource.id });
+  expect(fullWidthFork.title).toBe('需求评审（2）');
+
+  const summaries = store.listSessions();
+  const firstSummary = summaries.find((item) => item.id === firstFork.id);
+  expect(firstSummary?.parentSessionId).toBe(source.id);
+  expect(firstSummary?.parentSessionTitle).toBe('周报整理');
+
+  store.updateSession(source.id, { title: '周报整理（已定稿）' });
+  expect(store.getSession(firstFork.id, 0)?.parentSessionTitle).toBe('周报整理（已定稿）');
+  expect(store.listSessions().find((item) => item.id === firstFork.id)?.parentSessionTitle).toBe('周报整理（已定稿）');
+
+  store.deleteSession(source.id);
+  expect(store.getSession(firstFork.id, 0)?.parentSessionTitle).toBeNull();
+  expect(store.listSessions().find((item) => item.id === firstFork.id)?.parentSessionTitle).toBeNull();
 });
 
 test('forkSession keeps parallel tool results paired with their calls', () => {

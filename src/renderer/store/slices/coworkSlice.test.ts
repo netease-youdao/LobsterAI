@@ -1358,3 +1358,27 @@ test('manual maintenance keeps its click time across navigation and watchdog cle
   expect(getManualCompactionStartedAt(state, sessionId)).toBeUndefined();
   expect(state.contextMaintenanceSessionIds).toEqual(['automatic']);
 });
+
+test('renaming or deleting a parent session updates parentSessionTitle on forked sessions', () => {
+  const parent = makeSession({ id: 'parent-1', title: '原始会话' });
+  const fork = makeSession({
+    id: 'fork-1',
+    title: '原始会话 (1)',
+    parentSessionId: 'parent-1',
+    parentSessionTitle: '原始会话',
+    parentSessionAgentId: 'main',
+  });
+
+  let state = coworkReducer(undefined, addSession(parent));
+  state = coworkReducer(state, addSession(fork));
+  expect(state.sessions.find((session) => session.id === 'fork-1')?.parentSessionTitle).toBe('原始会话');
+
+  state = coworkReducer(state, updateSessionTitle({ sessionId: 'parent-1', title: '原始会话（重命名）' }));
+  expect(state.sessions.find((session) => session.id === 'fork-1')?.parentSessionTitle).toBe('原始会话（重命名）');
+  expect(state.currentSession?.parentSessionTitle).toBe('原始会话（重命名）');
+
+  state = coworkReducer(state, deleteSession('parent-1'));
+  expect(state.sessions.find((session) => session.id === 'fork-1')?.parentSessionTitle).toBeNull();
+  expect(state.currentSession?.parentSessionTitle).toBeNull();
+  expect(state.currentSession?.parentSessionAgentId).toBeNull();
+});

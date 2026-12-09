@@ -95,6 +95,7 @@ import {
   type CoworkContinuityCapsule,
 } from './libs/agentEngine/coworkContinuityCapsule';
 import { VISIBLE_COWORK_SESSION_SQL as VISIBLE_SUBAGENT_SESSION_SQL } from './libs/agentEngine/subagent/sessionVisibility';
+import { buildIncreasedForkTitle } from './libs/coworkForkTitle';
 import { deriveForkToolUseId } from './libs/coworkForkToolUseIds';
 import { CoworkMessageEditStore } from './libs/coworkMessageEditStore';
 import { CoworkMessageVersionStore } from './libs/coworkMessageVersionStore';
@@ -665,6 +666,8 @@ export interface CoworkSession {
   leadingTurnStartTimestamp?: number | null;
   leadingTurnUsage?: CoworkTurnUsageAnchor | null;
   parentSessionId?: string | null;
+  parentSessionTitle?: string | null;
+  parentSessionAgentId?: string | null;
   forkedFromMessageId?: string | null;
   forkedAt?: number | null;
   forkMode?: CoworkForkModeType;
@@ -699,6 +702,7 @@ export interface CoworkSessionSummary {
   agentId: string;
   imPlatform?: Platform | null;
   parentSessionId?: string | null;
+  parentSessionTitle?: string | null;
   forkedAt?: number | null;
   forkMode?: CoworkForkModeType;
   forkGitBranch?: string | null;
@@ -909,6 +913,7 @@ interface CoworkSessionSummaryRow {
   im_platform?: string | null;
   source?: string | null;
   parent_session_id?: string | null;
+  parent_session_title?: string | null;
   forked_at?: number | null;
   fork_mode?: string | null;
   fork_git_branch?: string | null;
@@ -1086,6 +1091,14 @@ export class CoworkStore {
           LIMIT 1
         ) AS im_platform`
       : 'NULL AS im_platform';
+    const parentSessionTitleColumn = this.hasCoworkSessionColumn('parent_session_id')
+      ? `(
+          SELECT p.title
+          FROM cowork_sessions p
+          WHERE p.id = ${sessionAlias}.parent_session_id
+          LIMIT 1
+        ) AS parent_session_title`
+      : 'NULL AS parent_session_title';
     const forkGitBranchColumn = this.hasCoworkSessionColumn('fork_git_branch')
       ? `${sessionAlias}.fork_git_branch`
       : 'NULL AS fork_git_branch';
@@ -1096,7 +1109,7 @@ export class CoworkStore {
     return `${sessionAlias}.id, ${sessionAlias}.title, ${sessionAlias}.scheduled_task_id,
       ${sessionAlias}.status, ${sessionAlias}.pinned, ${sessionAlias}.pin_order,
       ${sessionAlias}.cwd, ${sessionAlias}.agent_id, ${imPlatformColumn}, ${sourceColumn},
-      ${sessionAlias}.parent_session_id, ${sessionAlias}.forked_at, ${sessionAlias}.fork_mode,
+      ${sessionAlias}.parent_session_id, ${parentSessionTitleColumn}, ${sessionAlias}.forked_at, ${sessionAlias}.fork_mode,
       ${forkGitBranchColumn}, ${sessionAlias}.goal_json,
       ${sessionAlias}.created_at, ${sessionAlias}.updated_at`;
   }
@@ -1142,6 +1155,7 @@ export class CoworkStore {
       imPlatform: this.normalizeIMPlatform(row.im_platform),
       source: this.normalizeSessionSource(row.source),
       parentSessionId: row.parent_session_id ?? null,
+      parentSessionTitle: row.parent_session_title?.trim() || null,
       forkedAt: row.forked_at ?? null,
       forkMode: (row.fork_mode as CoworkForkModeType | undefined) ?? CoworkForkMode.None,
       forkGitBranch: row.fork_git_branch?.trim() || null,
@@ -1242,6 +1256,8 @@ export class CoworkStore {
       messagesOffset: 0,
       totalMessages: 0,
       parentSessionId: null,
+      parentSessionTitle: null,
+      parentSessionAgentId: null,
       forkedFromMessageId: null,
       forkedAt: null,
       forkMode: CoworkForkMode.None,
@@ -1476,6 +1492,8 @@ export class CoworkStore {
   private getSessionForkMetadata(id: string): Pick<
     CoworkSession,
     | 'parentSessionId'
+    | 'parentSessionTitle'
+    | 'parentSessionAgentId'
     | 'forkedFromMessageId'
     | 'forkedAt'
     | 'forkMode'
@@ -1487,15 +1505,20 @@ export class CoworkStore {
       const row = this.db
         .prepare(
           `
-          SELECT parent_session_id, forked_from_message_id, forked_at, fork_mode,
-                 fork_workspace_path, fork_git_branch, fork_git_base_ref
-          FROM cowork_sessions
-          WHERE id = ?
+          SELECT s.parent_session_id, s.forked_from_message_id, s.forked_at, s.fork_mode,
+                 s.fork_workspace_path, s.fork_git_branch, s.fork_git_base_ref,
+                 p.title AS parent_session_title,
+                 p.agent_id AS parent_session_agent_id
+          FROM cowork_sessions s
+          LEFT JOIN cowork_sessions p ON p.id = s.parent_session_id
+          WHERE s.id = ?
         `,
         )
         .get(id) as
         | {
             parent_session_id?: string | null;
+            parent_session_title?: string | null;
+            parent_session_agent_id?: string | null;
             forked_from_message_id?: string | null;
             forked_at?: number | null;
             fork_mode?: string | null;
@@ -1507,6 +1530,8 @@ export class CoworkStore {
 
       return {
         parentSessionId: row?.parent_session_id ?? null,
+        parentSessionTitle: row?.parent_session_title?.trim() || null,
+        parentSessionAgentId: row?.parent_session_agent_id?.trim() || null,
         forkedFromMessageId: row?.forked_from_message_id ?? null,
         forkedAt: row?.forked_at ?? null,
         forkMode: (row?.fork_mode as CoworkForkModeType | undefined) ?? CoworkForkMode.None,
@@ -1517,6 +1542,8 @@ export class CoworkStore {
     } catch {
       return {
         parentSessionId: null,
+        parentSessionTitle: null,
+        parentSessionAgentId: null,
         forkedFromMessageId: null,
         forkedAt: null,
         forkMode: CoworkForkMode.None,
@@ -1525,6 +1552,16 @@ export class CoworkStore {
         forkGitBaseRef: null,
       };
     }
+  }
+
+  private getTakenSessionTitles(): Set<string> {
+    const rows = this.getAll<{ title?: string | null }>('SELECT title FROM cowork_sessions');
+    const titles = new Set<string>();
+    for (const row of rows) {
+      const trimmed = row.title?.trim();
+      if (trimmed) titles.add(trimmed);
+    }
+    return titles;
   }
 
   forkSession(options: CoworkForkSessionOptions): CoworkSession {
@@ -1539,7 +1576,7 @@ export class CoworkStore {
     const forkMode = options.forkMode ?? CoworkForkMode.Conversation;
     const id = uuidv4();
     const now = Date.now();
-    const title = options.title?.trim() || `${source.title} (fork)`;
+    const title = options.title?.trim() || buildIncreasedForkTitle(source.title, this.getTakenSessionTitles());
     const cwd = options.cwdOverride ?? source.cwd;
     const forkedFromMessageId = options.forkedFromMessageId?.trim() || null;
     const forkBoundary = forkedFromMessageId

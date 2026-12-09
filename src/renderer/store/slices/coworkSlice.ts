@@ -526,6 +526,7 @@ const toSessionSummary = (session: CoworkSession): CoworkSessionSummary => ({
   cwd: session.cwd,
   agentId: session.agentId,
   parentSessionId: session.parentSessionId ?? null,
+  parentSessionTitle: session.parentSessionTitle ?? null,
   forkedAt: session.forkedAt ?? null,
   forkMode: session.forkMode,
   forkGitBranch: session.forkGitBranch ?? null,
@@ -1039,19 +1040,39 @@ const coworkSlice = createSlice({
     },
 
     deleteSession(state, action: PayloadAction<string>) {
-      removeSessionFromState(state, action.payload);
-      delete state.btwThreadsBySessionId[action.payload];
-      delete state.planConfirmations[action.payload];
-      delete state.steerDrafts[action.payload];
-      delete state.pendingSteers[action.payload];
-      delete state.rejectedSteers[action.payload];
-      delete state.messageRailIndexBySessionId[action.payload];
-      delete state.messageRailIndexLoadingBySessionId[action.payload];
-      delete state.detachedTailMessagesBySessionId[action.payload];
+      const deletedId = action.payload;
+      removeSessionFromState(state, deletedId);
+      state.sessions.forEach((session) => {
+        if (session.parentSessionId === deletedId) {
+          session.parentSessionTitle = null;
+        }
+      });
+      if (state.currentSession?.parentSessionId === deletedId) {
+        state.currentSession.parentSessionTitle = null;
+        state.currentSession.parentSessionAgentId = null;
+      }
+      delete state.btwThreadsBySessionId[deletedId];
+      delete state.planConfirmations[deletedId];
+      delete state.steerDrafts[deletedId];
+      delete state.pendingSteers[deletedId];
+      delete state.rejectedSteers[deletedId];
+      delete state.messageRailIndexBySessionId[deletedId];
+      delete state.messageRailIndexLoadingBySessionId[deletedId];
+      delete state.detachedTailMessagesBySessionId[deletedId];
     },
 
     deleteSessions(state, action: PayloadAction<string[]>) {
+      const deletedIdSet = new Set(action.payload);
       removeSessionsFromState(state, action.payload);
+      state.sessions.forEach((session) => {
+        if (session.parentSessionId && deletedIdSet.has(session.parentSessionId)) {
+          session.parentSessionTitle = null;
+        }
+      });
+      if (state.currentSession?.parentSessionId && deletedIdSet.has(state.currentSession.parentSessionId)) {
+        state.currentSession.parentSessionTitle = null;
+        state.currentSession.parentSessionAgentId = null;
+      }
       for (const sessionId of action.payload) {
         delete state.btwThreadsBySessionId[sessionId];
         delete state.planConfirmations[sessionId];
@@ -1377,8 +1398,16 @@ const coworkSlice = createSlice({
       if (sessionIndex !== -1) {
         state.sessions[sessionIndex].title = title;
       }
+      state.sessions.forEach((session) => {
+        if (session.parentSessionId === sessionId) {
+          session.parentSessionTitle = title;
+        }
+      });
       if (state.currentSession?.id === sessionId) {
         state.currentSession.title = title;
+      }
+      if (state.currentSession?.parentSessionId === sessionId) {
+        state.currentSession.parentSessionTitle = title;
       }
     },
 

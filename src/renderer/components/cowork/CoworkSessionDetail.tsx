@@ -46,6 +46,7 @@ import {
   resolveActiveEnterpriseQuotaSignal,
 } from '../../features/enterpriseAccount/quotaPromptState';
 import { selectEnterpriseAccountContext } from '../../features/enterpriseAccount/selectors';
+import { agentService } from '../../services/agent';
 import {
   collectSessionArtifacts,
   DEFAULT_ARTIFACT_LOAD_CONCURRENCY,
@@ -277,6 +278,8 @@ import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInpu
 import { DshMessageDelivery, useDshMessageRecovery } from './DshMessageDelivery';
 import DshSessionObservabilityView from './DshSessionObservabilityView';
 import { FollowUpDelivery } from './FollowUpDelivery';
+import ForkBoundaryDivider from './ForkBoundaryDivider';
+import { findForkBoundaryTurnIndex, isForkedSession } from './forkDisplay';
 import {
   getIMSessionDisplayTitle,
   getIMSessionPlatformIconClassName,
@@ -326,6 +329,7 @@ import {
   type CoworkTextExportFormat as CoworkTextExportFormatValue,
   mergeCoworkTextExportMessages,
 } from './sessionExport';
+import SessionForkBadge from './SessionForkBadge';
 import SessionLiveTelemetryPill from './SessionLiveTelemetryPill';
 import {
   CoworkSessionViewMode,
@@ -2091,6 +2095,34 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       forkedFromMessageId: messageId,
     });
   }, [currentSession?.id, currentSession?.status, isStreaming]);
+
+  const handleOpenParentSession = useCallback(() => {
+    const parentId = currentSession?.parentSessionId?.trim();
+    if (!parentId) return;
+    const targetAgentId = currentSession?.parentSessionAgentId?.trim() || null;
+    void (async () => {
+      try {
+        if (targetAgentId && targetAgentId !== currentAgentId) {
+          agentService.switchAgent(targetAgentId, { targetSessionId: parentId });
+          await coworkService.loadSessions(targetAgentId);
+        }
+        window.dispatchEvent(new CustomEvent(CoworkUiEvent.SelectSubagent, { detail: null }));
+        const loaded = await coworkService.loadSession(parentId);
+        if (!loaded) {
+          window.dispatchEvent(new CustomEvent('app:showToast', {
+            detail: i18nService.t('coworkForkOpenSourceFailed'),
+          }));
+        }
+      } catch (error) {
+        console.warn('[CoworkFork] failed to navigate to parent session:', error);
+        window.dispatchEvent(new CustomEvent('app:showToast', {
+          detail: i18nService.t('coworkForkOpenSourceFailed'),
+        }));
+      } finally {
+        coworkService.finishSessionNavigation(parentId);
+      }
+    })();
+  }, [currentAgentId, currentSession?.parentSessionAgentId, currentSession?.parentSessionId]);
 
   const handleConfirmPlan = useCallback(async (messageId: string) => {
     if (!currentSession?.id || !latestProposedPlan || latestProposedPlan.messageId !== messageId) return;
@@ -7149,6 +7181,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     }
 
     const lastMessageSpeechTurnIndex = getLastMessageSpeechTurnIndex(turns);
+    const hasNewerMessages =
+      (currentSession.messagesOffset ?? 0) + currentSession.messages.length
+      < (currentSession.totalMessages ?? currentSession.messages.length);
+    const forkBoundaryTurnIndex = findForkBoundaryTurnIndex(turns, {
+      parentSessionId: currentSession.parentSessionId,
+      forkedAt: currentSession.forkedAt,
+      hasNewerMessages,
+    });
     return turns.map((turn, index) => {
       const isLastTurn = index === turns.length - 1;
       const turnMessageIds = getTurnMessageIds(turn);
@@ -7166,6 +7206,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       // While exporting the conversation image, force-render every turn:
       // lazy placeholders have no export anchors and capture as blank blocks.
       const alwaysRender = index >= turns.length - 3
+        || index === forkBoundaryTurnIndex
         || index === forcedRailTurnIndex
         || index === editingTurnIndex
         || index === messageVersionSwitch?.turnIndex
@@ -7305,6 +7346,12 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           )}
           {(outcome || phase) && <DshMessageDelivery reply outcome={outcome} phase={phase}
             onContinue={canAct ? () => promptInputRef.current?.focus() : undefined} />}
+          {index === forkBoundaryTurnIndex && (
+            <ForkBoundaryDivider
+              parentSessionTitle={currentSession.parentSessionTitle}
+              onOpenParentSession={currentSession.parentSessionTitle ? handleOpenParentSession : undefined}
+            />
+          )}
         </LazyRenderTurn>
       );
     });
@@ -7371,9 +7418,13 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
               icon: '',
             };
             const sessionWorkingDirectory = currentSession.cwd?.trim() || '';
+            const isForkedCurrentSession = isForkedSession(currentSession.parentSessionId);
+            const openParentHandler = isForkedCurrentSession && currentSession.parentSessionTitle
+              ? handleOpenParentSession
+              : undefined;
             return (
               <>
-                <div className="flex min-w-0 items-center gap-1.5 max-w-[360px]">
+                <div className="flex min-w-0 items-center gap-1.5 max-w-[520px]">
                   {headerLogo && headerLabel && (
                     <span
                       className="inline-flex h-4 w-4 shrink-0 items-center justify-center"
@@ -7389,9 +7440,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                       />
                     </span>
                   )}
-                  <h1 className="text-sm leading-5 font-medium text-foreground truncate">
+                  <h1 className="min-w-0 max-w-[360px] text-sm leading-5 font-medium text-foreground truncate">
                     {headerTitle}
                   </h1>
+                  <SessionForkBadge
+                    parentSessionId={currentSession.parentSessionId}
+                    parentSessionTitle={currentSession.parentSessionTitle}
+                    onOpenParentSession={openParentHandler}
+                  />
                 </div>
                 {!isArtifactPanelExpanded && (
                   <div className={`ml-auto flex shrink-0 items-center gap-2 ${isArtifactPanelVisible ? 'pr-2' : 'pr-1'}`}>
@@ -7430,6 +7486,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                       sessionId={currentSession.id}
                       agent={sessionContextAgent}
                       cwd={sessionWorkingDirectory || null}
+                      isForkedTask={isForkedCurrentSession}
+                      parentSessionTitle={currentSession.parentSessionTitle}
                       forkGitBranch={currentSession.forkGitBranch}
                       isScheduledTask={isScheduledSession}
                       imPlatformLabel={headerLabel}
@@ -7437,6 +7495,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                       usage={contextUsage}
                       isPerformancePinned={isLiveTelemetryVisible}
                       onTogglePerformancePin={handleToggleLiveTelemetryVisible}
+                      onOpenParentSession={openParentHandler}
                       onOpenWorkingDirectory={sessionWorkingDirectory
                         ? () => { void openWorkspaceDirectoryInSystem(sessionWorkingDirectory); }
                         : undefined}
