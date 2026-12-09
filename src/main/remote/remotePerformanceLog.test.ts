@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { enqueueRemoteLog } from './remoteLogSink';
-import { RemotePerformanceEvent as Event, type RemotePerformanceFields, RemotePerformanceOutcome as Outcome,
+import { RemotePerformanceDetail as Detail, RemotePerformanceEvent as Event, type RemotePerformanceFields, RemotePerformanceOutcome as Outcome,
   RemotePerformanceReason as Reason, RemotePerformanceStage as Stage, RemotePerformanceTracker } from './remotePerformanceLog';
 
 vi.mock('./remoteLogSink', () => ({ enqueueRemoteLog: vi.fn() }));
@@ -134,6 +134,11 @@ describe('bounded remote performance diagnostics', () => {
     expect(f.logs().at(-1)).not.toHaveProperty('replyDeliveryMs');
     f.tracker.event(Stage.NetworkRequest, Event.Exit, { replyDeliveryMs: 1e99 });
     expect(f.logs().at(-1)).toMatchObject({ replyDeliveryMs: 1e12 });
+    f.tracker.event(Stage.DisplaySnapshot, Event.Instant, { outcome: Outcome.Unknown, reason: Reason.Inconsistent, detail: Detail.DataVersionChanged });
+    expect(f.logs().at(-1)).toMatchObject({ outcome: Outcome.Unknown, reason: Reason.Inconsistent, detail: Detail.DataVersionChanged });
+    f.tracker.event(Stage.DisplaySnapshot, Event.Ready, { outcome: Outcome.Unknown, reason: Reason.Budget, detail: 'private-secret' } as unknown as RemotePerformanceFields);
+    expect(f.logs().at(-1)).toMatchObject({ outcome: Outcome.Unknown, reason: Reason.Budget });
+    expect(f.logs().at(-1)).not.toHaveProperty('detail');
   });
   it('summarizes stage counts, maxima, failures and suppression every sixty seconds', async () => {
     const f = fixture(); f.tracker.start();

@@ -10,7 +10,7 @@ import { type AvailabilityRecoveryIdentity, AvailabilityRecoveryLane, availabili
 import { acknowledgeAvailabilityDeletion, AvailabilityDeletion, availabilityDeletion, mirrorAvailabilityDeletionIdentity, rememberAvailabilityDeletionBinding } from './remoteAvailabilityDeletion';
 import { availabilitySourceHealth, recordAvailabilityObjectHealth } from './remoteAvailabilityHealth';
 import { type ControlReconciliationPage,RemoteAvailabilityReconcile } from './remoteAvailabilityReconcile';
-import { availabilityControlSnapshot,type ControlSnapshot } from './remoteAvailabilitySource';
+import { availabilityControlSnapshot, type ControlSnapshot, markAvailabilityControl, touchAvailabilityControl } from './remoteAvailabilitySource';
 import { AvailabilityReadState, type AvailabilityRequest, type AvailabilitySession, RemoteAvailabilityStore, ReplyModelDisplayVersion } from './remoteAvailabilityStore';
 import { RemoteDeletionProtocol, RemoteDeletionSyncKind } from './remoteDeletionSyncPolicy';
 import { hasRemoteDeletionAdoption, matchesRemoteDeletionAdoption, readRemoteDeletionSync, reconcileRemoteDeletionSync, rememberRemoteDeletionAdoption, type RemoteDeletionSyncContext } from './remoteDeletionSyncState';
@@ -26,11 +26,11 @@ import { unsafePublication } from './remotePublicationPrivacy';
 import { recoveryEvents, recoveryRequired, recoverySourceManifest } from './remoteRecoveryProof';
 import { replyModelPresetNames } from './remoteReplyModel';
 import type { CoreRemoteBinding, RemoteStore } from './remoteStore';
-import { remoteDiagnosticLog, remoteSyncErrorMetadata } from './remoteSyncLog';
+import { RemoteAvailabilityDiagnosticError, remoteDiagnosticLog, remoteSyncErrorMetadata } from './remoteSyncLog';
 import type { RemoteRecoveryLimiter } from './remoteSyncRecoveryLedger';
 import { recoveryFailure } from './remoteSyncRecoveryPolicy';
 import { observeSyncCommit, SyncTelemetry } from './remoteSyncTelemetry';
-import { hasTaskCreditsSnapshot } from './remoteTaskCredits';
+import { hasTaskCreditsSnapshot, isInheritedTaskUsage, taskUsageForkAt } from './remoteTaskCredits';
 import { captureRemoteTelemetry } from './remoteTelemetry';
 
 export interface AvailabilityContext { environment?: string; targetId?: string; routeEpoch?: number; scope: string; owner: RemoteOwner; deviceId: string; generation: string; supported: boolean; controlDeletionSupported?: boolean; taskCreditsSupported?: boolean; replyModelLabelSupported?: boolean; historySupported?: boolean; checkpointPagesSupported?: boolean; publicationResolutionSupported?: boolean; recoveryCapabilities?: readonly string[]; recoveryDependencyEpoch?: number | null }
@@ -43,13 +43,19 @@ interface Dependencies {
   admitted(localId: string): boolean;
   recoveryLimiter?: RemoteRecoveryLimiter;
   request(path: string, method: string, body: unknown, version: number, timeoutMs?: number): Promise<any>;
+  onLiveObjectAcknowledged?(localId: string, objectKind: 'message' | 'tool', objectId: string): void;
 }
+const LIVE_MAX_SENT_PER_TURN = 2;
+const LIVE_MAX_SENT_PER_SESSION = 1;
+const LIVE_MAX_ENCODED_PER_TURN = 4;
+const LIVE_BACKLOG_RESCHEDULE_MS = 150;
 const recordKey = (record: { eventType: string; payload: Record<string, any> }): string => `${record.eventType}:${record.payload.run?.runId
   || record.payload.messageId || record.payload.approval?.approvalId || record.payload.question?.questionId || record.payload.session?.sessionId || ''}`;
 const CONTROL_TURN_YIELDED = 'REMOTE_CONTROL_TURN_YIELDED';
 const SEALED_HISTORY_RUN_MISSING = 'REMOTE_SEALED_HISTORY_RUN_MISSING';
 const BOOTSTRAP_RUN_SET_STALE = 'REMOTE_BOOTSTRAP_RUN_SET_STALE';
 const CONTEXT_CHANGED = 'REMOTE_AVAILABILITY_CONTEXT_CHANGED';
+const CONTROL_WIRE_BUDGET_BYTES = 64 * 1024;
 const publisherEpoch = Symbol('publisherEpoch');
 const recoveredBootstrapReceipt = Symbol('recoveredBootstrapReceipt');
 type CapturedContext = AvailabilityContext & { [publisherEpoch]?: number };
@@ -93,6 +99,7 @@ export class RemoteAvailabilityPublisher {
   private annotationFirst = false;
   private readonly scanOffsets = new Map<string, number>();
   private readonly contentRepresentations = new Map<string, string>();
+  private readonly requeuedControlRuns = new Set<string>();
   constructor(private readonly deps: Dependencies) {
     this.ledger = new RemoteAvailabilityStore(deps.store.db);
     this.liveRecovery = new RemoteLiveRecovery(this.ledger);
@@ -129,6 +136,33 @@ export class RemoteAvailabilityPublisher {
     if (retried) this.wake();
     return retried > 0;
   }
+  retryControl(localId?: string): boolean {
+    const context = this.deps.context();
+    if (!context || !this.current(context)) return false;
+    let cleared = false;
+    const scopeKey = `${context.scope}:control`;
+    if (!localId) {
+      if (this.failures.delete(scopeKey)) cleared = true;
+      for (const key of [...this.failures.keys()]) {
+        if (key.startsWith(`${scopeKey}:`)) {
+          this.failures.delete(key);
+          cleared = true;
+        }
+      }
+      if (cleared) this.scanOffsets.delete(scopeKey);
+    } else {
+      const taskKey = `${scopeKey}:${localId}`;
+      if (this.failures.delete(taskKey)) cleared = true;
+      for (const key of [...this.failures.keys()]) {
+        if (key.startsWith(`${taskKey}:`)) {
+          this.failures.delete(key);
+          cleared = true;
+        }
+      }
+    }
+    if (cleared) this.wake();
+    return cleared;
+  }
   private deferHistory(key: string, until: number): void {
     for (const [entry, expiry] of this.historyRetry) if (expiry <= Date.now()) this.historyRetry.delete(entry);
     if (this.historyRetry.size >= 1024 && !this.historyRetry.has(key)) this.historyRetry.delete(this.historyRetry.keys().next().value!);
@@ -143,13 +177,27 @@ export class RemoteAvailabilityPublisher {
     this.controlWork = null; this.liveWork = null; this.historyWork = null;
     this.checkpointDeadline = 0; this.checkpointRevision = null; this.controlDeadlines.clear();
     this.contentRepresentations.clear(); this.historyRetry.clear(); this.historyRateLimitCounts.clear(); this.pendingCursors.clear(); this.taskCreditsCursors.clear(); this.liveScan.clear();
-    this.scanOffsets.clear(); this.liveRecovery.reset(); this.failures.clear();
+    this.scanOffsets.clear(); this.requeuedControlRuns.clear(); this.liveRecovery.reset(); this.failures.clear();
     this.wake();
   }
   dispose(): Promise<void> { this.stop(); this.ledger.dispose(); return this.encoder.dispose(); }
   ownsHistory(localId: string): boolean {
     const context = this.deps.context();
     return !!context && this.ledger.hasSession(context.scope, localId);
+  }
+  isMessageContextSynced(localId: string, messageId: string): boolean {
+    const context = this.deps.context();
+    if (!context || !this.current(context)) return false;
+    try {
+      const state = this.ledger.session(context.scope, localId);
+      if (!state || state.phase !== 'active') return false;
+      const acknowledged = this.ledger.object(context.scope, localId, `message:${messageId}`);
+      if (!acknowledged) return false;
+      return acknowledged.result.state === 'accepted'
+        || acknowledged.result.state === 'superseded' && acknowledged.result.reason === 'ALREADY_REPRESENTED';
+    } catch {
+      return false;
+    }
   }
   historyOwnership(localId: string): HistoryOwnershipResult {
     const context = this.deps.context();
@@ -265,6 +313,11 @@ export class RemoteAvailabilityPublisher {
     } catch { return { ready: false, pending: true, degraded: true, oldest: null, lanes: { recovery: RemoteSyncLaneStatus.Unknown } }; }
   }
   wake(): void { this.schedule(200); }
+  private rescheduleSoon(delay: number): void {
+    if (this.stopped) return;
+    if (this.timer) { clearTimeout(this.timer); this.timer = null; }
+    this.schedule(delay);
+  }
   private schedule(delay: number): void {
     if (this.stopped || this.timer) return;
     const epoch = this.timerEpoch;
@@ -340,6 +393,10 @@ export class RemoteAvailabilityPublisher {
   private body(context: AvailabilityContext, state: AvailabilitySession): Record<string, any> {
     return { owner: context.owner, deviceId: context.deviceId, sessionId: state.sessionId, localSessionId: state.localId,
       mode: 'online', writerGeneration: state.writerGeneration };
+  }
+  private controlWireBytes(context: AvailabilityContext, state: AvailabilitySession, payload: Record<string, unknown>): number {
+    const generation = context.generation.length >= 32 ? context.generation : '9'.repeat(32);
+    return Buffer.byteLength(stableJson({ ...this.body(context, state), ...payload, connectionGeneration: generation }));
   }
   private save(context: AvailabilityContext, state: AvailabilitySession, key: string, lane: 'control' | 'live', path: string,
     body: Record<string, any>, version: number, lookup: string | null, lookupVersion = version, method = 'POST', liveEncoderVersion?: number, annotationDisplayVersion?: number): AvailabilityRequest {
@@ -502,7 +559,7 @@ export class RemoteAvailabilityPublisher {
     if (unsafePublication(request)) throw new Error('REMOTE_PUBLICATION_PRIVACY_REBUILD');
     this.ledger.attempted(request);
     const { coreRevision: _coreRevision, ackCoreRevision: _ackCoreRevision, knownCheckpointId: _knownCheckpointId, controlReconciliation: _reconciliation, ...body } = request.body;
-    if (request.pathname.startsWith('/control/') && Buffer.byteLength(stableJson({ ...body, connectionGeneration: context.generation })) > 64 * 1024)
+    if (request.pathname.startsWith('/control/') && Buffer.byteLength(stableJson({ ...body, connectionGeneration: context.generation })) > CONTROL_WIRE_BUDGET_BYTES)
       throw new Error('REMOTE_CONTROL_REQUEST_BUDGET');
     guard();
     let result: any;
@@ -862,10 +919,14 @@ export class RemoteAvailabilityPublisher {
       const parts: Array<{ records: typeof snapshot.records; payloadHash: string }> = [];
       for (const record of snapshot.records) {
         let part = parts.at(-1);
-        if (!part || part.records.length >= 64 || Buffer.byteLength(stableJson([...part.records, record])) > 60 * 1024) {
+        const nextRecords = part ? [...part.records, record] : [record];
+        const fits = !!part && part.records.length < 64
+          && Buffer.byteLength(stableJson(nextRecords)) <= 60 * 1024
+          && this.controlWireBytes(context, state, { controlEpoch: state.controlEpoch, records: nextRecords, payloadHash: '0'.repeat(64) }) <= CONTROL_WIRE_BUDGET_BYTES;
+        if (!fits) {
           part = { records: [], payloadHash: '' }; parts.push(part);
         }
-        part.records.push(record); part.payloadHash = payloadHash(part.records);
+        part!.records.push(record); part!.payloadHash = payloadHash(part!.records);
       }
       const paged = snapshot.records.length > 64 || parts.length > 4;
       if (parts.length > (context.checkpointPagesSupported ? 256 : 4) || paged && !context.checkpointPagesSupported) throw new Error('REMOTE_CONTROL_CHECKPOINT_BUDGET');
@@ -1000,6 +1061,18 @@ export class RemoteAvailabilityPublisher {
       operationKind: SyncTelemetry.Kind.Facts, publicationKind: SyncTelemetry.Kind.Facts, writerGeneration: state.writerGeneration,
       controlEpoch: state.controlEpoch });
     let request = this.ledger.pending(context.scope, 'control', state.localId).find(value => value.pathname === '/control/facts/batches');
+    if (request && !request.attempted) {
+      const { coreRevision: _coreRevision, ackCoreRevision: _ackCoreRevision, knownCheckpointId: _knownCheckpointId, controlReconciliation: _reconciliation, ...wireBody } = request.body;
+      if (Buffer.byteLength(stableJson({ ...wireBody, connectionGeneration: context.generation })) > CONTROL_WIRE_BUDGET_BYTES) {
+        this.ledger.db.transaction(() => {
+          const original = this.ledger.request(request!.key);
+          if (!original || original.attempted || payloadHash(original) !== payloadHash(request)) return;
+          this.ledger.confirmStep(original, { neverAttempted: true, oversizeWireBytes: true, originalBodyHash: payloadHash(original.body) });
+          this.ledger.complete(original.key, false);
+        })();
+        request = undefined;
+      }
+    }
     if (request && unsafePublication(request) && !request.body.facts.some((fact: any) => fact.eventType === 'session.deleted')) {
       state.privacyRecoveryBatchId = request.key;
       state.phase = 'activating'; state.operationId = randomUUID();
@@ -1037,10 +1110,19 @@ export class RemoteAvailabilityPublisher {
           this.deps.store.db.prepare('DELETE FROM remote_control_pending WHERE session_id=? AND object_key=? AND revision<=?')
             .run(state.localId, recordKey(record), snapshot.revision);
       })();
+      const batchId = randomUUID(), occurredAt = new Date().toISOString();
       const records: typeof changed = [];
+      const facts: Array<Record<string, any>> = [];
       for (const record of changed) {
-        if (records.length >= 16 || Buffer.byteLength(stableJson([...records, record])) > 60 * 1024) break;
+        if (records.length >= 16) break;
+        const fact = { ...record, factSeq: String(BigInt(state.factSeq) + BigInt(records.length + 1)), eventId: randomUUID(), occurredAt };
+        const nextRecords = [...records, record];
+        const nextFacts = [...facts, fact];
+        if (Buffer.byteLength(stableJson(nextRecords)) > 60 * 1024
+          || this.controlWireBytes(context, state, { batchId, controlEpoch: state.controlEpoch,
+            firstFactSeq: nextFacts[0].factSeq, lastFactSeq: fact.factSeq, facts: nextFacts }) > CONTROL_WIRE_BUDGET_BYTES) break;
         records.push(record);
+        facts.push(fact);
       }
       if (!records.length) {
         if (changed.length) throw new Error('REMOTE_CONTROL_FACT_OBJECT_BUDGET');
@@ -1052,9 +1134,6 @@ export class RemoteAvailabilityPublisher {
         return;
       }
       if (records.length > 16 || Buffer.byteLength(stableJson(records)) > 60 * 1024) throw new Error('REMOTE_CONTROL_FACT_BATCH_BUDGET');
-      const batchId = randomUUID();
-      const facts = records.map((record, index) => ({ ...record, factSeq: String(BigInt(state.factSeq) + BigInt(index + 1)),
-        eventId: randomUUID(), occurredAt: new Date().toISOString() }));
       request = this.save(context, state, batchId, 'control', '/control/facts/batches', {
         batchId, controlEpoch: state.controlEpoch, firstFactSeq: facts[0].factSeq, lastFactSeq: facts.at(-1)!.factSeq, facts,
       }, 1, `/control/operations/${batchId}`);
@@ -1451,13 +1530,14 @@ export class RemoteAvailabilityPublisher {
       return next?.phase === 'active' && next.sessionId === state.sessionId && next.sessionId === row.session_id
         && next.writerGeneration === state.writerGeneration && next.controlEpoch === state.controlEpoch;
     };
-    let sent = 0, encoded = 0;
+    let sent = 0, encoded = 0, hasBacklog = false;
     sessions: for (const row of this.candidates(context, 'live')) {
       const pause = yieldIfNeeded();
       if (pause) await pause;
       if (!current()) return;
       if (this.deps.store.db.prepare('SELECT 1 FROM remote_state WHERE key=?').get(`${AvailabilityDeletion.Prefix}${row.local_id}`)) continue;
-      if (!current() || sent >= 2 || encoded >= 4) return;
+      if (!current()) return;
+      if (sent >= LIVE_MAX_SENT_PER_TURN || encoded >= LIVE_MAX_ENCODED_PER_TURN) { hasBacklog = true; break; }
       const taskKey = `${context.scope}:live:${row.local_id}`;
       const telemetry = captureRemoteTelemetry({ remoteOwnerId: context.owner.userId, ownerScopeId: context.owner.scopeKey,
         deviceId: context.deviceId, localSessionId: row.local_id, sessionId: row.session_id, lane: 'live',
@@ -1499,7 +1579,8 @@ export class RemoteAvailabilityPublisher {
         this.failures.delete(taskKey);
         if (page.nextCursor) this.pendingCursors.set(taskKey, page.nextCursor); else this.pendingCursors.delete(taskKey);
         for (const item of page.rows) {
-          if (sent > rowStart || sent >= 2 || !current()) break;
+          if (!current()) break;
+          if (sent > rowStart || sent >= LIVE_MAX_SENT_PER_TURN) { hasBacklog = true; break; }
           const pause = yieldIfNeeded();
           if (pause) {
             await pause;
@@ -1527,7 +1608,8 @@ export class RemoteAvailabilityPublisher {
           // operation before rebuilding from the current source, even after a restart.
           const legacyHash = payload && typeof sealedHash === 'string'
             && sealedHash !== serverPayloadHash(payload) && sealedHash === payloadHash(payload);
-          const rebuild = unsafePublication(request) || legacyHash;
+          const staleRun = this.staleLiveRunRequest(row.local_id, request);
+          const rebuild = unsafePublication(request) || legacyHash || staleRun;
           if (rebuild && !request.attempted) {
             if (!this.recoveryCurrent(context, state.localId, state)) continue;
             this.queueLiveReplacement(context, state, request, () => {
@@ -1549,8 +1631,13 @@ export class RemoteAvailabilityPublisher {
             if (current()) { this.failures.delete(key); this.failures.delete(request.key); }
           } catch (error) { if (current()) this.fail(key, error, context, row.local_id); }
         }
+        const pendingSent = sent - rowStart;
         for (const candidate of candidates) {
-          if (sent > rowStart || sent >= 2 || encoded >= 4 || !current()) break;
+          if (!current()) break;
+          if (pendingSent > 0 || sent - rowStart >= LIVE_MAX_SENT_PER_SESSION || sent >= LIVE_MAX_SENT_PER_TURN || encoded >= LIVE_MAX_ENCODED_PER_TURN) {
+            hasBacklog = true;
+            break;
+          }
           const pause = yieldIfNeeded();
           if (pause) {
             await pause;
@@ -1646,7 +1733,7 @@ export class RemoteAvailabilityPublisher {
             const publicationId = randomUUID();
             // Encoder evidence and the format marker remain local. A same-source change uses the server's CAS repair.
             const { hasAnnotationText: _hasAnnotationText, resolvedModelLabel: _resolvedModelLabel, toolSource: _toolSource, encodingStats: _encodingStats, ...wireProjection } = projection;
-            const request = this.ledger.saveRequest({ key: publicationId, lane: 'live', scope: context.scope, localId: state.localId,
+            const draftRequest: AvailabilityRequest = { key: publicationId, lane: 'live', scope: context.scope, localId: state.localId,
               method: 'POST', pathname: '/sync/live-projections', version: 3, lookupVersion: 3, attempted: false, createdAt: Date.now(),
               lookup: `/sync/live-projections/${publicationId}?sessionId=${encodeURIComponent(row.session_id)}&writerGeneration=${encodeURIComponent(state.writerGeneration)}`,
               replyModelDisplayVersion: ReplyModelDisplayVersion, ...(context.replyModelLabelSupported ? { replyModelLabelChecked: true } : {}),
@@ -1654,7 +1741,12 @@ export class RemoteAvailabilityPublisher {
               ...(repairAnnotation ? { annotationRepair: true } : {}),
               ...(recoveryPublication || repairAnnotation ? { liveEncoderVersion: RemoteLiveEncoderVersion } : {}),
               body: { ...this.body(context, state), publicationId, ...wireProjection, policyVersion: '1',
-                ...(repairModelLabel || repairAnnotation || repairTool ? { representation: 'repair', expectedProjectionRevision: acknowledged.result.projectionRevision } : {}) } });
+                ...(repairModelLabel || repairAnnotation || repairTool ? { representation: 'repair', expectedProjectionRevision: acknowledged.result.projectionRevision } : {}) } };
+            if (unsafePublication(draftRequest)) {
+              encoding = true;
+              throw new Error(RemoteAvailabilityDiagnosticError.PublicationPrivacyRebuild);
+            }
+            const request = this.ledger.saveRequest(draftRequest);
             remoteDiagnosticLog('remote.publication.sealed', { operationId: publicationId, localSessionId: row.local_id, objectId: candidate.object_id, lane: 'live' });
             sent++; await this.publishLive(context, request); if (current()) this.failures.delete(key);
           } catch (error) {
@@ -1675,6 +1767,7 @@ export class RemoteAvailabilityPublisher {
         }
       } catch (error) { if (current()) this.fail(taskKey, error, context, row.local_id); }
     }
+    if (hasBacklog && current()) this.rescheduleSoon(LIVE_BACKLOG_RESCHEDULE_MS);
   }
   private async resolveLive(context: AvailabilityContext, state: AvailabilitySession, publicationId: string, rebuildRequest?: AvailabilityRequest): Promise<void> {
     context = this.capture(context);
@@ -1735,6 +1828,44 @@ export class RemoteAvailabilityPublisher {
       retire();
     })();
   }
+  private hasVisibleLocalRun(localId: string, runId: string): boolean {
+    const targetHistory = this.deps.store.get<{ runIds?: string[] }>(`syncTargetHistory:${localId}`);
+    if (Array.isArray(targetHistory?.runIds) && targetHistory.runIds.includes(runId)) return false;
+    if (this.deps.store.get<boolean>(`runPublished:${runId}`) === false) return false;
+    return this.deps.store.run(localId)?.runId === runId || !!this.deps.store.get(`runHistory:${localId}:${runId}`);
+  }
+  private staleLiveRunRequest(localId: string, request: AvailabilityRequest): boolean {
+    const runId = request.body.payload?.runId;
+    if (typeof runId !== 'string' || !runId) return false;
+    const targetHistory = this.deps.store.get<{ runIds?: string[] }>(`syncTargetHistory:${localId}`);
+    if (Array.isArray(targetHistory?.runIds) && targetHistory.runIds.includes(runId)) return true;
+    if (this.deps.store.get<boolean>(`runPublished:${runId}`) === false) return true;
+    const forkedAt = taskUsageForkAt(this.deps.store.db, localId);
+    if (forkedAt == null) return false;
+    const own = this.deps.store.run(localId)?.runId === runId || !!this.deps.store.get(`runHistory:${localId}:${runId}`);
+    if (own) return false;
+    const createdAt = request.body.objectKind === 'message'
+      ? (this.deps.store.db.prepare('SELECT created_at FROM cowork_messages WHERE session_id=? AND id=?').get(localId, request.body.objectId) as { created_at: number } | undefined)?.created_at
+      : (this.deps.store.db.prepare(`SELECT m.created_at FROM remote_live_tool_sources t JOIN cowork_messages m ON m.id=t.message_id AND m.session_id=t.session_id
+        WHERE t.session_id=? AND t.tool_id=? ORDER BY m.sequence DESC LIMIT 1`).get(localId, request.body.objectId) as { created_at: number } | undefined)?.created_at;
+    return createdAt !== undefined && isInheritedTaskUsage(createdAt, forkedAt);
+  }
+  private enqueueMissingControlRun(localId: string, runId: string): void {
+    const objectKey = `run.updated:${runId}`;
+    const alreadyPending = this.deps.store.db.prepare(
+      'SELECT 1 FROM remote_control_pending WHERE session_id=? AND object_key=?',
+    ).get(localId, objectKey);
+    if (alreadyPending) return;
+    const dedupeKey = `${localId}:${runId}`;
+    if (this.requeuedControlRuns.has(dedupeKey)) return;
+    if (this.requeuedControlRuns.size >= 512) this.requeuedControlRuns.delete(this.requeuedControlRuns.keys().next().value!);
+    this.requeuedControlRuns.add(dedupeKey);
+    this.deps.store.db.transaction(() => {
+      touchAvailabilityControl(this.deps.store.db, localId);
+      markAvailabilityControl(this.deps.store.db, localId, objectKey);
+    })();
+    this.wake();
+  }
   private async publishLive(context: AvailabilityContext, request: AvailabilityRequest): Promise<void> {
     context = this.capture(context); this.assertCurrent(context);
     const telemetry = captureRemoteTelemetry({ remoteOwnerId: context.owner.userId, ownerScopeId: context.owner.scopeKey,
@@ -1745,7 +1876,25 @@ export class RemoteAvailabilityPublisher {
     try { result = await this.send(context, request); this.assertCurrent(context); }
     catch (error) {
       this.assertCurrent(context);
-      if (request.body.representation !== 'repair' || !context.publicationResolutionSupported || (error as { httpStatus?: number }).httpStatus !== 409) throw error;
+      const failure = error as { httpStatus?: number; code?: number; data?: { reasonDetail?: unknown } };
+      if (failure.httpStatus === 409 && failure.code === 47003 && failure.data?.reasonDetail === 'LIVE_RUN_FACT_REQUIRED') {
+        const runId = request.body.payload?.runId;
+        if (typeof runId === 'string' && runId) {
+          if (this.staleLiveRunRequest(request.localId, request) && context.publicationResolutionSupported) {
+            const state = this.ledger.session(context.scope, request.localId);
+            if (state) {
+              await this.resolveLive(context, state, request.key, request);
+              this.assertCurrent(context);
+              return;
+            }
+          }
+          if (this.hasVisibleLocalRun(request.localId, runId)) {
+            this.enqueueMissingControlRun(request.localId, runId);
+          }
+        }
+        throw error;
+      }
+      if (request.body.representation !== 'repair' || !context.publicationResolutionSupported || failure.httpStatus !== 409) throw error;
       const state = this.ledger.session(context.scope, request.localId);
       if (!state) throw new Error('REMOTE_AVAILABILITY_STATE_MISSING');
       // A changed cloud head cannot justify rewriting this CAS request. Seal its original ID,
@@ -1806,5 +1955,13 @@ export class RemoteAvailabilityPublisher {
           businessStatus: result.state, representation, contentUnavailableReason: request.body.payload?.contentUnavailableReason });
     }
     remoteDiagnosticLog('remote.publication.acknowledged', { operationId: request.key, localSessionId: request.localId, objectId: request.body.objectId, lane: 'live', result: result.state });
+    if (result.state === 'accepted' || result.state === 'superseded' && result.reason === 'ALREADY_REPRESENTED') {
+      const objectKind = request.body.objectKind;
+      const objectId = request.body.objectId;
+      if ((objectKind === 'message' || objectKind === 'tool') && typeof objectId === 'string') {
+        try { this.deps.onLiveObjectAcknowledged?.(request.localId, objectKind, objectId); }
+        catch { /* Post-ack notification cannot fail a committed live publication. */ }
+      }
+    }
   }
 }

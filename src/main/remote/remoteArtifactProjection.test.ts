@@ -105,6 +105,24 @@ describe('remote artifact projection', () => {
     };
     expect(projectRemoteArtifacts([job], 'message')).toEqual([]);
   });
+
+  it('projects server artifactId with sealed size while a registered publication is queued without errors', () => {
+    const job: ArtifactProjectionJob = {
+      localArtifactId: 'local', artifactId: 'remote-art-1', name: 'stale-name.md', sizeBytes: '5',
+      messageId: 'message',
+      queue: [{ messageId: 'message', fileName: 'report.md', snapshot: { sizeBytes: '42' } }],
+      references: {},
+    };
+    expect(projectRemoteArtifacts([job], 'message')).toEqual([{
+      localArtifactId: 'local',
+      block: {
+        type: 'artifact', artifactId: 'remote-art-1', name: 'report.md',
+        mimeType: 'application/octet-stream', sizeBytes: '42', availability: 'desktop_only',
+      },
+    }]);
+    expect(projectRemoteArtifacts([job], 'other-message')).toEqual([]);
+    expect(projectRemoteArtifacts([{ ...job, artifactId: undefined }], 'message')).toEqual([]);
+  });
 });
 
 describe('remote artifact sync health', () => {

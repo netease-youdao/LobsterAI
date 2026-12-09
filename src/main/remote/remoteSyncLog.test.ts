@@ -8,6 +8,7 @@ import { RemoteLiveEncodingError } from './remoteLiveMetadata';
 import { RemoteNetworkError } from './remoteNetworkError';
 import { RemoteNetworkFailure, RemoteSocketCloseReason, RemoteSocketStage } from './remoteNetworkProtocol';
 import {
+  RemoteAvailabilityDiagnosticError,
   RemoteConnectionDiagnostic,
   remoteDiagnosticLog,
   remoteDiagnosticRoute,
@@ -272,5 +273,12 @@ describe('safe websocket connection diagnostics', () => {
     remoteDiagnosticLog(RemoteConnectionDiagnostic.Event, { ...base, reason: RemoteSocketCloseReason.UpgradeRejected, httpStatus: 503 }, 'warn');
     remoteDiagnosticLog(RemoteConnectionDiagnostic.Event, { ...base, stage: RemoteSocketStage.Online, closeCode: 4408, reason: RemoteSocketCloseReason.HeartbeatTimeout }, 'warn');
     expect(logged).toHaveLength(5);
+  });
+
+  it('retains fixed availability and control diagnostic error codes while rejecting appended private text', () => {
+    for (const code of Object.values(RemoteAvailabilityDiagnosticError)) {
+      expect(remoteSyncErrorMetadata(new Error(code))).toMatchObject({ validation: code });
+      expect(remoteSyncErrorMetadata(new Error(`${code}: ${privateText}`))).toMatchObject({ validation: null });
+    }
   });
 });

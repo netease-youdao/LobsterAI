@@ -2,7 +2,7 @@ import { BrowserAnnotationElementChangeProperty } from '../../shared/cowork/brow
 import { ImageEditOperation } from '../../shared/imageEditing/types';
 import { remoteAnnotationPropertyLabels, remoteAnnotationTranslations } from '../../shared/remote/annotationCopy';
 import { getLanguage, type LanguageType } from '../i18n';
-import { redactReplyText } from './remoteTextRedaction';
+import { redactReplyText, trimTrailingUnsafeReplyText } from './remoteTextRedaction';
 
 /** Local display policy only; the public text-block protocol is unchanged. */
 export const RemoteAnnotationDisplayVersion = 1;
@@ -20,12 +20,13 @@ export function buildRemoteAnnotationText(metadata: Record<string, unknown>, lan
     if (typeof value !== 'string') return '';
     const text = redactReplyText(value);
     if (text.length > limit) truncated = true;
-    return text.slice(0, limit).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/gu, '').replace(/[\uD800-\uDBFF]$/u, '').replace(/[\uD800-\uDFFF]/gu, '\uFFFD').trim();
+    const cleaned = text.slice(0, limit).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/gu, '').replace(/[\uD800-\uDBFF]$/u, '').replace(/[\uD800-\uDFFF]/gu, '\uFFFD').trim();
+    return trimTrailingUnsafeReplyText(cleaned).trimEnd();
   };
   const name = (value: unknown): string => {
     if (typeof value !== 'string') return copy.remoteAnnotationUnnamed;
     // Titles can themselves be paths/URLs. Keep at most a display basename, never a URL query or authority.
-    let title = redactReplyText(value).slice(0, 512).replace(/[\u0000-\u001f\u007f]/gu, '').trim().split(/[?#]/u)[0];
+    let title = trimTrailingUnsafeReplyText(redactReplyText(value).slice(0, 512)).replace(/[\u0000-\u001f\u007f]/gu, '').trim().split(/[?#]/u)[0];
     if (/^[a-z][a-z0-9+.-]*:/iu.test(title) && !/^[a-z]:[\\/]/iu.test(title)) {
       if (!/^(?:https?|file):\/\//iu.test(title)) return copy.remoteAnnotationUnnamed;
       try { title = new URL(title).pathname; } catch { return copy.remoteAnnotationUnnamed; }
@@ -82,7 +83,7 @@ export function buildRemoteAnnotationText(metadata: Record<string, unknown>, lan
     const bytes = Buffer.from(text);
     let end = RemoteAnnotationTextLimits.Bytes - Buffer.byteLength(suffix);
     while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
-    text = bytes.subarray(0, end).toString('utf8').trimEnd(); truncated = true;
+    text = trimTrailingUnsafeReplyText(bytes.subarray(0, end).toString('utf8').trimEnd()).trimEnd(); truncated = true;
   }
   return text + (truncated ? suffix : '');
 }

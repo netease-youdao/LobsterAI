@@ -5,6 +5,7 @@ export type RejectedArtifactMessage = { name: string; sizeBytes: string; reason:
 export interface ArtifactProjectionJob {
   rejectedMessages?: Record<string, RejectedArtifactMessage>;
   localArtifactId: string; artifactId?: string; name: string; sizeBytes?: string; messageId?: string; reason?: string; dirtyAt?: number;
+  queue?: ReadonlyArray<{ messageId: string; fileName?: string; snapshot?: { sizeBytes: string }; explicitDelivery?: true }>;
   references: Record<string, { latest: NonNullable<RemoteArtifactManifest['latest']>; pinned: boolean; explicitDelivery?: true }>;
 }
 /** A null block retains this message's identity so the current library name cannot revive a hidden version. */
@@ -22,11 +23,26 @@ export function projectRemoteArtifacts(jobs: ArtifactProjectionJob[], messageId:
       return [{ localArtifactId: job.localArtifactId, block: { type: 'artifact', artifactId: job.artifactId || job.localArtifactId,
         name: rejected.name, mimeType: 'application/octet-stream', sizeBytes: rejected.sizeBytes, availability: 'desktop_only', reason: rejected.reason } }];
     }
-    if (!published && !(job.messageId === messageId && job.reason && remoteArtifactReasons.has(job.reason))) return [];
-    const name = published && (reference.pinned || reference.latest.previewOnly) ? reference.latest.fileName || job.name : job.name;
-    if (!isConversationArtifactFileName(name) && !(published && reference.explicitDelivery)) return [{ localArtifactId: job.localArtifactId, block: null }];
+    let pendingItem: NonNullable<ArtifactProjectionJob['queue']>[number] | undefined;
+    if (!published && Boolean(job.artifactId) && !job.reason && job.queue) {
+      for (let index = job.queue.length - 1; index >= 0; index--) {
+        if (job.queue[index].messageId === messageId) {
+          pendingItem = job.queue[index];
+          break;
+        }
+      }
+    }
+    const pendingRegistered = Boolean(pendingItem);
+    const hasSafeReason = job.messageId === messageId && Boolean(job.reason) && remoteArtifactReasons.has(job.reason!);
+    if (!published && !hasSafeReason && !pendingRegistered) return [];
+    const name = published && (reference.pinned || reference.latest.previewOnly)
+      ? reference.latest.fileName || job.name
+      : pendingItem?.fileName || job.name;
+    const explicitPending = Boolean(pendingItem?.explicitDelivery);
+    if (!isConversationArtifactFileName(name) && !(published && reference.explicitDelivery) && !explicitPending) return [{ localArtifactId: job.localArtifactId, block: null }];
     if (!published) return [{ localArtifactId: job.localArtifactId, block: { type: 'artifact', artifactId: job.artifactId || job.localArtifactId,
-      name, mimeType: 'application/octet-stream', sizeBytes: job.sizeBytes || null, availability: 'desktop_only', reason: job.reason } }];
+      name, mimeType: 'application/octet-stream', sizeBytes: pendingItem?.snapshot?.sizeBytes || job.sizeBytes || null, availability: 'desktop_only',
+      ...(hasSafeReason ? { reason: job.reason } : {}) } }];
     // Local capture failures remain on the job; published references cannot carry a failure reason.
     return [{ localArtifactId: job.localArtifactId, block: { type: 'artifact', artifactId: job.artifactId,
       name, mimeType: reference.latest.mimeType,

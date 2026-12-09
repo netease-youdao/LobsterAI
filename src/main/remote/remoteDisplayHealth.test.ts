@@ -13,7 +13,7 @@ import { payloadHash } from './canonical';
 import { acknowledgeAvailabilityDeletion, availabilityDeletion, deletionRequestHash, rememberAvailabilityDeletionBinding } from './remoteAvailabilityDeletion';
 import type { AvailabilityContext } from './remoteAvailabilityPublisher';
 import { RemoteAvailabilityStore } from './remoteAvailabilityStore';
-import { collectRemoteDisplayHealth, type RemoteDisplayHealthInput, type RemoteDisplayHealthResult, RemoteDisplayHealthStatus as Status } from './remoteDisplayHealth';
+import { collectRemoteDisplayHealth, RemoteDisplayHealthDetail, type RemoteDisplayHealthInput, type RemoteDisplayHealthResult, RemoteDisplayHealthStatus as Status } from './remoteDisplayHealth';
 import { readRemoteDisplayAdmission } from './remoteDisplayHealthAdmission';
 import { acknowledgeRemoteSessionDeletion, recordRemoteSessionDeletion, RemoteLocalGc } from './remoteLocalGc';
 import { RemoteStore } from './remoteStore';
@@ -401,7 +401,7 @@ describe('read-only display health collection', () => {
       }
       return prepare.call(this, sql);
     });
-    try { expect(collectRemoteDisplayHealth(f.input)).toMatchObject({ status: Status.Unknown, reason: 'REMOTE_DISPLAY_HEALTH_INCONSISTENT' }); }
+    try { expect(collectRemoteDisplayHealth(f.input)).toMatchObject({ status: Status.Unknown, reason: 'REMOTE_DISPLAY_HEALTH_INCONSISTENT', detail: RemoteDisplayHealthDetail.DataVersionChanged }); }
     finally { spy.mockRestore(); }
     expect(committed).toBe(true);
   });
@@ -472,5 +472,18 @@ describe('read-only display health collection', () => {
     finally { clearInterval(timer); child.kill('SIGKILL'); await ended; }
     expect(returned).toBe(false); expect(ticks).toBeGreaterThan(5);
     expect(() => process.kill(child.pid!, 0)).toThrow();
+  });
+  it('handles more than 128 deleted session tombstones without tripping the display budget', () => {
+    const f = fixture();
+    f.core.transaction(() => {
+      for (let i = 0; i < 140; i++) {
+        const id = `deleted-${i}`;
+        f.session(id);
+        f.state(`localGcDeleted:${id}`, { deletedAt: 1000 + i, ackAt: null });
+      }
+      f.core.prepare('DELETE FROM cowork_sessions').run();
+    })();
+    const result = collectRemoteDisplayHealth(f.input);
+    expect(result).toMatchObject({ status: Status.Known, pendingDeletions: 140 });
   });
 });

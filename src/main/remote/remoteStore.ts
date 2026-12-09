@@ -34,7 +34,7 @@ import { hasNoRemotePublicationAuthority } from './remotePublicationEvidence';
 import { RemotePublicationKind, RemotePublicationOrigins } from './remotePublicationOrigins';
 import { type QuestionEvidenceAuthenticator,questionIdSql,questionSessionSql, RemoteQuestionEvidence, remoteQuestionEvidenceDigest } from './remoteQuestionEvidence';
 import { replyInputModel, replyMessageModelLabel, type ReplyModelPresetNames,replyModelPresetNames } from './remoteReplyModel';
-import { isPublicReplyMessage, redactReplyText,replyAppendDelta, replyBlockId, replyBlocks, replyChunks, replyToolCallId, replyToolState, replyUserText } from './remoteReplyProjection';
+import { isPublicReplyMessage, redactReplyText, replyAppendDelta, replyBlockId, replyBlocks, replyChunks, replyToolCallId, replyToolState, replyUserText, trimTrailingUnsafeReplyText } from './remoteReplyProjection';
 import { RemoteSyncStateError, retentionEventId, retentionSequence, safeSourceSequence } from './remoteRetention';
 import type { RemoteSecurityCommit } from './remoteSecurityJournal';
 import { fitExpertSessionPreview } from './remoteSessionPreview';
@@ -70,13 +70,13 @@ const projectionModeKey = (environment: string, owner: RemoteOwner, deviceId: st
 
 const pendingApprovalSql = `(key GLOB 'approval:*' OR key GLOB 'localApprovalBlocker:*')
   AND CASE WHEN json_valid(value) THEN json_extract(value,'$.status') END='pending'`;
-const preview = (text: string): string => Buffer.from(text).subarray(0, 3000).toString('utf8').replace(/\uFFFD$/u, '');
+const preview = (text: string): string => trimTrailingUnsafeReplyText(Buffer.from(text).subarray(0, 3000).toString('utf8').replace(/\uFFFD$/u, ''));
 const iso = (value: number): string => new Date(value).toISOString();
 const publicMessage = (row: any): boolean => {
   if (!['user', 'assistant', 'tool_use', 'tool_result'].includes(row.type)) return false;
   try { return JSON.parse(row.metadata || '{}').isThinking !== true; } catch { return row.type === 'user'; }
 };
-const shortName = (value: unknown): string => String(value || '').slice(0, 128).replace(/[\uD800-\uDBFF]$/u, '');
+const shortName = (value: unknown): string => trimTrailingUnsafeReplyText(String(value || '').slice(0, 128));
 const publicText = (value: unknown): string => redactReplyText(String(value || '').replace(/<think(?:ing)?>[\s\S]*?(<\/think(?:ing)?>|$)/gi, '').replace(/(?:file|lobster-artifact):\/\/[^\s)]+/gi, '[desktop file]'));
 
 const desktopInputReason = (job: { reason?: unknown; snapshot?: unknown }, captureReason?: unknown): string => {

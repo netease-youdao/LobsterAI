@@ -2057,3 +2057,202 @@ describe('Agent icon availability facts', () => {
     expect(BigInt(agent.version)).toBeGreaterThan(BigInt(pendingAgent.version));
   });
 });
+
+describe('control retry, wire budget, privacy loop breaker, and stale live run recovery', () => {
+  it('retryControl clears control backoff failures and wakes the publisher', async () => {
+    const f = fixture();
+    const normal = f.request.getMockImplementation()!;
+    f.request.mockImplementation(async (...args) => {
+      if (args[0] === '/sync/mode-activations') throw new Error('Offline');
+      return normal(...args);
+    });
+    await f.controls();
+    expect(f.publisher.displayTransientHealth(f.context.scope).controlBackoff).toBe(true);
+    const wake = vi.spyOn(f.publisher, 'wake');
+    expect(f.publisher.retryControl()).toBe(true);
+    expect(f.publisher.displayTransientHealth(f.context.scope).controlBackoff).toBe(false);
+    expect(wake).toHaveBeenCalledTimes(1);
+    expect(f.publisher.retryControl()).toBe(false);
+    f.request.mockImplementation(normal);
+    await f.controls();
+    expect(f.publisher.controlReady('local')).toBe(true);
+  });
+
+  it('enforces the 64 KiB control wire budget and retires unattempted oversized control fact batches', async () => {
+    const f = fixture();
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    // Pre-upgrade unattempted control batch exceeding the 64 KiB wire budget retires locally and repacks cleanly.
+    const hugeFacts = Array.from({ length: 12 }, (_, index) => ({
+      factSeq: String(index + 1),
+      eventType: 'run.updated',
+      payload: { run: { runId: `run-${index}`, status: 'failed', error: { code: 1, reason: 'FAILED', message: 'x'.repeat(6000) } } },
+    }));
+    f.publisher.ledger.saveRequest({
+      key: 'oversized-batch',
+      lane: 'control',
+      scope: f.context.scope,
+      localId: 'local',
+      method: 'POST',
+      pathname: '/control/facts/batches',
+      version: 3,
+      lookupVersion: 3,
+      attempted: false,
+      createdAt: Date.now(),
+      lookup: `/control/facts/batches/oversized-batch?sessionId=${encodeURIComponent(state.sessionId)}&writerGeneration=${encodeURIComponent(state.writerGeneration)}`,
+      body: {
+        mode: 'availability',
+        deviceId: f.context.deviceId,
+        sessionId: state.sessionId,
+        writerGeneration: state.writerGeneration,
+        controlEpoch: state.controlEpoch,
+        batchId: 'oversized-batch',
+        firstFactSeq: '1',
+        lastFactSeq: '12',
+        facts: hugeFacts,
+      },
+    });
+    f.request.mockClear();
+    await f.controls();
+    expect(f.publisher.ledger.request('oversized-batch')).toBeNull();
+    for (const call of f.request.mock.calls.filter(item => item[0] === '/control/facts/batches')) {
+      expect(Buffer.byteLength(JSON.stringify(call[2]))).toBeLessThanOrEqual(64 * 1024);
+    }
+    expect(f.publisher.displayTransientHealth(f.context.scope).controlBackoff).toBe(false);
+  });
+
+  it('quarantines a freshly encoded unsafe live projection without sealing or bumping revision infinitely', async () => {
+    const f = fixture();
+    await f.controls();
+    const beforeRev = (f.db.prepare("SELECT revision FROM remote_live_revisions WHERE object_id='message'").get() as { revision: number }).revision;
+    vi.spyOn((f.publisher as any).encoder, 'project').mockResolvedValue({
+      objectKind: 'message',
+      objectId: 'message',
+      sourceObjectRevision: String(beforeRev),
+      representation: 'complete',
+      payloadHash: '0'.repeat(64),
+      payload: { messageId: 'message', preview: 'api_key=raw-secret-leak', blocks: [{ blockId: 'b1', type: 'markdown', text: 'api_key=raw-secret-leak' }] },
+    });
+    await f.live();
+    await f.live();
+    const afterRev = (f.db.prepare("SELECT revision FROM remote_live_revisions WHERE object_id='message'").get() as { revision: number }).revision;
+    expect(afterRev).toBe(beforeRev);
+    expect(f.publisher.ledger.pending(f.context.scope, 'live', 'local')).toHaveLength(0);
+    expect(f.publisher.ledger.db.prepare("SELECT count(*) AS n FROM availability_faults WHERE object_key='message:message'").get()).toEqual({ n: 1 });
+    expect(f.request.mock.calls.filter(call => call[0] === '/sync/live-projections')).toHaveLength(0);
+  });
+
+  it('rebuilds a pre-upgrade sealed message containing quoted credentials once and publishes cleanly', async () => {
+    const f = fixture();
+    f.store.transaction(() => f.db.prepare("UPDATE cowork_messages SET content=? WHERE id='message'")
+      .run('{"api_key": "sk-secret", "model": "gpt-4"}'));
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    const rev = String((f.db.prepare("SELECT revision FROM remote_live_revisions WHERE object_id='message'").get() as { revision: number }).revision);
+    // Simulate a pre-upgrade sealed unattempted request produced by the old quote-stripping redactor.
+    const oldPayload = { messageId: 'message', preview: '{"api_key": [redacted], "model": "gpt-4"}', blocks: [{ blockId: 'b1', type: 'markdown', text: '{"api_key": [redacted], "model": "gpt-4"}' }] };
+    f.publisher.ledger.saveRequest({
+      key: 'legacy-quoted-pub',
+      lane: 'live',
+      scope: f.context.scope,
+      localId: 'local',
+      method: 'POST',
+      pathname: '/sync/live-projections',
+      version: 3,
+      lookupVersion: 3,
+      attempted: false,
+      createdAt: Date.now(),
+      lookup: `/sync/live-projections/legacy-quoted-pub?sessionId=${encodeURIComponent(state.sessionId)}&writerGeneration=${encodeURIComponent(state.writerGeneration)}`,
+      body: {
+        mode: 'availability',
+        deviceId: f.context.deviceId,
+        sessionId: state.sessionId,
+        writerGeneration: state.writerGeneration,
+        publicationId: 'legacy-quoted-pub',
+        objectKind: 'message',
+        objectId: 'message',
+        sourceObjectRevision: rev,
+        representation: 'complete',
+        policyVersion: '1',
+        payload: oldPayload,
+        payloadHash: payloadHash(oldPayload),
+      },
+    });
+    await f.live();
+    await f.live();
+    const published = f.request.mock.calls.find(call => call[0] === '/sync/live-projections')?.[2];
+    expect(published).toBeDefined();
+    expect(published.payload.preview).toBe('{"api_key": "[redacted]", "model": "gpt-4"}');
+    expect(f.publisher.ledger.db.prepare('SELECT count(*) AS n FROM availability_faults').get()).toEqual({ n: 0 });
+  });
+
+  it('resolves pre-upgrade sealed fork-inherited runId requests and requeues missing owned historical runs on LIVE_RUN_FACT_REQUIRED', async () => {
+    const f = fixture();
+    f.context.publicationResolutionSupported = true;
+    f.db.exec('ALTER TABLE cowork_sessions ADD COLUMN forked_at INTEGER;');
+    f.store.transaction(() => {
+      f.db.prepare("UPDATE cowork_sessions SET forked_at=10 WHERE id='local'").run();
+      f.db.prepare("UPDATE cowork_messages SET metadata=? WHERE id='message'").run(JSON.stringify({ remoteRunId: 'parent-run' }));
+    });
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    const rev = String((f.db.prepare("SELECT revision FROM remote_live_revisions WHERE object_id='message'").get() as { revision: number }).revision);
+    const stalePayload = { messageId: 'message', runId: 'parent-run', preview: 'Hello', blocks: [{ blockId: 'b1', type: 'markdown', text: 'Hello' }] };
+    f.publisher.ledger.saveRequest({
+      key: 'stale-fork-pub',
+      lane: 'live',
+      scope: f.context.scope,
+      localId: 'local',
+      method: 'POST',
+      pathname: '/sync/live-projections',
+      version: 3,
+      lookupVersion: 3,
+      attempted: true,
+      createdAt: Date.now(),
+      lookup: `/sync/live-projections/stale-fork-pub?sessionId=${encodeURIComponent(state.sessionId)}&writerGeneration=${encodeURIComponent(state.writerGeneration)}`,
+      body: {
+        mode: 'availability',
+        deviceId: f.context.deviceId,
+        sessionId: state.sessionId,
+        writerGeneration: state.writerGeneration,
+        publicationId: 'stale-fork-pub',
+        objectKind: 'message',
+        objectId: 'message',
+        sourceObjectRevision: rev,
+        representation: 'complete',
+        policyVersion: '1',
+        payload: stalePayload,
+        payloadHash: payloadHash(stalePayload),
+      },
+    });
+    const normal = f.request.getMockImplementation()!;
+    f.request.mockImplementation(async (...args) => {
+      const [pathname, , body] = args;
+      if (pathname.endsWith('/resolve')) {
+        const { mode: _mode, connectionGeneration: _connection, ...business } = body;
+        const publicationId = pathname.split('/')[3];
+        return { publicationId, sessionId: body.sessionId, writerGeneration: body.writerGeneration,
+          state: 'sealed_unpublished', sealId: 'seal-1', resolutionRequestHash: payloadHash({ ...business, publicationId }) };
+      }
+      return normal(...args);
+    });
+    await f.live();
+    await f.live();
+    expect(f.request.mock.calls.some(call => call[0] === '/sync/live-projections/stale-fork-pub/resolve')).toBe(true);
+    const rebuilt = f.request.mock.calls.find(call => call[0] === '/sync/live-projections')?.[2];
+    expect(rebuilt?.payload.runId).toBeNull();
+
+    // Locally owned historical run missing on server: 409 LIVE_RUN_FACT_REQUIRED enqueues run.updated into remote_control_pending.
+    f.store.put('runHistory:local:hist-run', { runId: 'hist-run', status: 'succeeded', startedAt: new Date(15).toISOString(), finishedAt: new Date(16).toISOString() });
+    f.store.transaction(() => f.db.prepare("INSERT INTO cowork_messages VALUES('m2','local','assistant','Done',?,20,2)")
+      .run(JSON.stringify({ remoteRunId: 'hist-run' })));
+    f.request.mockImplementation(async (...args) => {
+      if (args[0] === '/sync/live-projections' && args[2].objectId === 'm2') {
+        throw Object.assign(new Error('run missing'), { httpStatus: 409, code: 47003, data: { reason: 'DEVICE_NOT_READY', reasonDetail: 'LIVE_RUN_FACT_REQUIRED' } });
+      }
+      return normal(...args);
+    });
+    await f.live();
+    expect(f.db.prepare("SELECT 1 FROM remote_control_pending WHERE session_id='local' AND object_key='run.updated:hist-run'").get()).toBeDefined();
+  });
+});

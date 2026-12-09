@@ -90,6 +90,19 @@ try {
     socketDiagnostic.reason = RemoteSocketCloseReason.TransportError;
   });
 } catch { /* Diagnostics never alter worker behavior. */ }
+function isCanonicalBase64(value: string): boolean {
+  if (value.length % 4 !== 0) return false;
+  if (!value.length) return true;
+  const end = value.endsWith('==') ? value.length - 2 : value.endsWith('=') ? value.length - 1 : value.length;
+  for (let index = 0; index < end; index++) {
+    const code = value.charCodeAt(index);
+    const valid = code >= 65 && code <= 90 || code >= 97 && code <= 122 || code >= 48 && code <= 57 || code === 43 || code === 47;
+    if (!valid) return false;
+  }
+  if (end === value.length - 2) return 'AQgw'.includes(value[end - 1]);
+  if (end === value.length - 1) return 'AEIMQUYcgkosw048'.includes(value[end - 1]);
+  return true;
+}
 function boundedJson(value: unknown): boolean {
   const pending: Array<{ value: unknown; depth: number }> = [{ value, depth: 0 }]; let nodes = 0;
   while (pending.length) {
@@ -182,10 +195,11 @@ async function fetchRequest(message: any): Promise<void> {
     let requestBody: RequestInit['body'] = message.body;
     if (message.bodyEncoding !== undefined) {
       if (message.bodyEncoding !== RemoteNetworkBodyEncoding.Base64 || !uploadBytes || typeof message.body !== 'string') throw new Error(Failure.RequestInvalid);
-      if (message.body.length > 4 * Math.ceil(uploadBytes / 3)) throw new Error(Failure.RequestBudget);
-      const decoded = Buffer.from(message.body, 'base64');
+      const raw = message.body;
+      if (raw.length > 4 * Math.ceil(uploadBytes / 3)) throw new Error(Failure.RequestBudget);
+      if (!isCanonicalBase64(raw)) throw new Error(Failure.RequestInvalid);
+      const decoded = Buffer.from(raw, 'base64');
       if (decoded.length > uploadBytes) throw new Error(Failure.RequestBudget);
-      if (decoded.toString('base64') !== message.body) throw new Error(Failure.RequestInvalid);
       requestBody = decoded;
     } else if (message.body !== undefined && typeof message.body !== 'string') throw new Error(Failure.RequestInvalid);
     else if (Buffer.byteLength(message.body || '') > Limit.BodyBytes) throw new Error(Failure.RequestBudget);

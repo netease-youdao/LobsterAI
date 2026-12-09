@@ -17,6 +17,7 @@ export class RemoteLiveProjectionJob {
     try {
       return await this.encoder.run<LiveProjection | null>(this.workerPath,input, {
         timeoutMs: this.timeoutMs,memoryMb: 96,current: () => db.open,prefix: 'REMOTE_LIVE_ENCODER',resultLimitBytes: 128 * 1024,
+        keepAliveMs: 30_000, maxJobs: 32,
       });
     } finally { this.running = false; }
   }

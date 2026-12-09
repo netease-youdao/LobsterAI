@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
 import { RemoteReply } from '../../shared/remote/reply';
-import { isPublicReplyMessage, redactReplyText, redactReplyValue, replyAppendDelta, replyBlockId, replyBlocks, replyChunks, replyToolState } from './remoteReplyProjection';
+import { isPublicReplyMessage, redactReplyText, redactReplyValue, replyAppendDelta, replyBlockId, replyBlocks, replyChunks, replyToolState, truncateRedactedBytes, truncateRedactedChars } from './remoteReplyProjection';
+import { fitExpertSessionPreview } from './remoteSessionPreview';
+import { hasUnmaskedReplyText } from './remoteTextRedaction';
 
 const row = { id: 'message', type: 'assistant', content: '正文' };
 describe('public reply projection', () => {
@@ -71,5 +73,70 @@ describe('public reply projection', () => {
     expect(replyAppendDelta(previous, next)).toMatchObject({ baseRevision: '1', revision: '2', offsetBytes: '3', text: '😀' });
     expect(replyAppendDelta(previous, { ...next, blocks: [{ ...next.blocks[0], text: 'rewritten' }] })).toBeNull();
     expect(replyAppendDelta(previous, { ...next, blocks: [{ ...next.blocks[0], text: '中' + '\u0001'.repeat(7000) }] })).toBeNull();
+  });
+
+  it('preserves quotes on credential redaction and validates serialized tool input without false positives', () => {
+    const quotedJson = redactReplyText('{"api_key": "sk-123", "model": "gpt-4"}');
+    expect(quotedJson).toBe('{"api_key": "[redacted]", "model": "gpt-4"}');
+    expect(hasUnmaskedReplyText(quotedJson)).toBe(false);
+
+    const singleQuoted = redactReplyText("password='secret' model='gpt-4'");
+    expect(singleQuoted).toBe("password='[redacted]' model='gpt-4'");
+    expect(hasUnmaskedReplyText(singleQuoted)).toBe(false);
+
+    const unfinished = redactReplyText('{"client_secret":"PRIVATE');
+    expect(unfinished).not.toContain('PRIVATE');
+    expect(hasUnmaskedReplyText(unfinished)).toBe(false);
+
+    const toolBlocks = replyBlocks({ ...row, type: 'tool_use', content: '' }, {
+      toolUseId: 'call',
+      toolInput: {
+        command: 'curl -H "Set-Cookie: sid=PRIVATE" -H "Authorization: Bearer tok123" https://example.com',
+        headers: { 'X-Api-Key': 'sk-header', 'deepseek-api-key': 'sk-ds', Authorization: 'Bearer priv' },
+        content: 'api_key="sk-inline" foo=1\npassword: pwd\nnext line',
+        nestedJson: JSON.stringify({ api_key: 'sk-nested', ok: true }),
+        'api_key=leaked-key': 'value',
+      },
+    }, 'Bash');
+    expect(toolBlocks[0].text).not.toContain('PRIVATE');
+    expect(toolBlocks[0].text).not.toContain('tok123');
+    expect(toolBlocks[0].text).not.toContain('sk-header');
+    expect(toolBlocks[0].text).not.toContain('sk-ds');
+    expect(toolBlocks[0].text).not.toContain('sk-inline');
+    expect(toolBlocks[0].text).not.toContain('sk-nested');
+    expect(toolBlocks[0].text).not.toContain('leaked-key');
+    expect(hasUnmaskedReplyText(toolBlocks[0].text)).toBe(false);
+
+    for (const leaked of [
+      '{"api_key": "sk-real", "model": "gpt-4"}',
+      '{"headers": {"X-Api-Key": "sk-real"}}',
+      '{"command": "Set-Cookie: sid=real"}',
+      '{"api_key": ""}',
+      'Bearer sk-real',
+      'api_key: [red',
+    ]) {
+      expect(hasUnmaskedReplyText(leaked)).toBe(true);
+    }
+  });
+
+  it('never leaves a partial redaction marker when truncating by chars, bytes, or expert session budget', () => {
+    const text = 'a'.repeat(506) + 'api_key=secret';
+    const byChars = truncateRedactedChars(text, 512);
+    expect(byChars.length).toBeLessThanOrEqual(512);
+    expect(hasUnmaskedReplyText(byChars)).toBe(false);
+
+    const longText = '中'.repeat(330) + 'password: secret';
+    const byBytes = truncateRedactedBytes(longText, 1000);
+    expect(Buffer.byteLength(byBytes)).toBeLessThanOrEqual(1000);
+    expect(hasUnmaskedReplyText(byBytes)).toBe(false);
+
+    const preview = 'x'.repeat(7950) + 'api_key=secret';
+    const redactedPreview = redactReplyText(preview);
+    const fitted = fitExpertSessionPreview({
+      preview: redactedPreview,
+      agent: { icon: 'agent-avatar-svg:default' },
+    });
+    expect(hasUnmaskedReplyText(fitted.preview)).toBe(false);
+    expect(redactedPreview.startsWith(fitted.preview)).toBe(true);
   });
 });

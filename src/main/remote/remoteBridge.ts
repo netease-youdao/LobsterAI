@@ -48,7 +48,7 @@ import { matchesRemoteDeletionAdoption } from './remoteDeletionSyncState';
 import { registrationLabels } from './remoteDeviceMetadata';
 import { remoteDiagnostics } from './remoteDiagnostics';
 import { disableIntentKey, disableRemoteBeforeInitialization, readRemoteDisableIntent, type RemoteDisableIntent } from './remoteDisableIntent';
-import { type RemoteDisplayHealthInput, type RemoteDisplayHealthResult, RemoteDisplayHealthStatus } from './remoteDisplayHealth';
+import { RemoteDisplayHealthFailure, type RemoteDisplayHealthInput, type RemoteDisplayHealthResult, RemoteDisplayHealthStatus } from './remoteDisplayHealth';
 import { RemoteDisplaySnapshot } from './remoteDisplaySnapshot';
 import { remoteFileDiagnostic } from './remoteFileDiagnostics';
 import { RemoteFileSync, type RemoteFileSyncDependencies } from './remoteFileSync';
@@ -367,7 +367,18 @@ export class RemoteBridge {
             timeoutMs: 5000, memoryMb: 96, resultLimitBytes: 64 * 1024, prefix: 'REMOTE_DISPLAY_HEALTH',
             current: () => !signal.aborted && key === this.displayKey(),
           });
-          if (result.status === 'unknown') remotePerformance.event(RemotePerformanceStage.DisplaySnapshot, RemotePerformanceEvent.Instant, { outcome: RemotePerformanceOutcome.Unknown, reason: RemotePerformanceReason.Unavailable });
+          if (result.status === RemoteDisplayHealthStatus.Unknown) {
+            const reason = result.reason === RemoteDisplayHealthFailure.Budget
+              ? RemotePerformanceReason.Budget
+              : result.reason === RemoteDisplayHealthFailure.Inconsistent
+                ? RemotePerformanceReason.Inconsistent
+                : RemotePerformanceReason.Unavailable;
+            remotePerformance.event(RemotePerformanceStage.DisplaySnapshot, RemotePerformanceEvent.Instant, {
+              outcome: RemotePerformanceOutcome.Unknown,
+              reason,
+              ...(result.detail ? { detail: result.detail } : {}),
+            });
+          }
           return result;
         } finally { signal.removeEventListener('abort', cancel); }
       },
@@ -409,6 +420,9 @@ export class RemoteBridge {
       } : null,
       admitted: id => this.sessionAdmitted(id),
       request: (path, method, body, version, timeoutMs) => this.api(path, method, body, true, version, undefined, timeoutMs),
+      onLiveObjectAcknowledged: (localId, objectKind) => {
+        if (objectKind === 'message' && this.files?.hasPendingForSession(localId)) this.files.wake();
+      },
     });
     deps.store.setIndependentControlReady(sessionId => this.availability.controlReady(sessionId));
     deps.store.setTaskAdmission(sessionId => this.sessionAdmitted(sessionId));
@@ -466,6 +480,8 @@ export class RemoteBridge {
     this.files = deps.files ? new RemoteFileSync({ store: deps.store, ...deps.files, owner: deps.getOwner,
       environment: () => this.remoteEnvironment(), enabled: () => this.accountRoute === deps.getApiBaseUrl()
         && this.settings().enabled && !this.stopped && !this.syncPaused(),
+      isMessageContextSynced: (sessionId, messageId) => this.availability.isMessageContextSynced(sessionId, messageId),
+      wakeAvailability: () => this.availability.wake(),
       request: async (connection, pathname, init) => {
         const epoch = this.accountGeneration, route = deps.getApiBaseUrl();
         if (route !== this.accountRoute || !this.registration || connection.deviceId !== this.registration.deviceId || connection.generation !== this.generation
@@ -936,6 +952,8 @@ export class RemoteBridge {
       this.error = undefined; this.errorCode = undefined; this.errorRequestKey = undefined;
       this.connectionReason = RemoteConnectionReason.Reconnecting;
       if (changes.retry) {
+        try { this.availability.retryControl(); }
+        catch (error) { remoteDiagnosticLog('remote.sync.task_deferred', { lane: 'control', reason: 'STORAGE_UNAVAILABLE', error }, 'warn'); }
         try { this.availability.retryLive(); }
         catch (error) { remoteDiagnosticLog('remote.sync.task_deferred', { lane: 'live', reason: 'STORAGE_UNAVAILABLE', error }, 'warn'); }
         try { this.files?.retryAll(); }
