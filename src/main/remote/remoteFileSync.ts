@@ -922,13 +922,21 @@ export class RemoteFileSync {
                   && stat.mtimeMs <= Date.parse(boundary.finishedAt) + 1 && stat.birthtimeMs <= Date.parse(boundary.finishedAt) + 1;
                 if (admitted) {
                   try {
-                    if (!this.captureProducerVersion(connection, source, job)) { job.reason = RemoteFileReason.Final; await this.capture(connection, source, job); }
-                  } catch { job.reason = RemoteFileReason.Final; }
+                    if (!this.captureProducerVersion(connection, source, job)) {
+                      if (!job.queue.length) {
+                        job.reason = RemoteFileReason.Final;
+                        await this.capture(connection, source, job);
+                      } else if (!job.reason) {
+                        job.reason = RemoteFileReason.Final;
+                      }
+                    }
+                  } catch { if (!job.queue.length || !job.reason) job.reason = RemoteFileReason.Final; }
                 }
-                else job.reason = RemoteFileReason.Final;
+                else if (!job.queue.length || !job.reason) job.reason = RemoteFileReason.Final;
                 job.terminalRuns.push(latestRun.runId);
               } else if (latestRun?.runId !== source.run_id && !job.terminalRuns.includes(source.run_id)) {
-                job.reason = RemoteFileReason.Final; job.terminalRuns.push(source.run_id);
+                if (!job.queue.length || !job.reason) job.reason = RemoteFileReason.Final;
+                job.terminalRuns.push(source.run_id);
               } else if (job.dirtyAt && !job.queue.length && latestRun?.runId === source.run_id && (!terminal.has(latestRun.status) || dependencyChange)
                 && (Date.now() - (job.changedAt || 0) >= 2_000 || Date.now() - job.dirtyAt >= 10_000)) await this.capture(connection, source, job);
             } catch (error) {
@@ -972,8 +980,8 @@ export class RemoteFileSync {
       if (job.terminalRuns.includes(runId)) continue;
       try {
         if (this.captureProducerVersion(connection, source, job)) job.terminalRuns.push(runId);
-        else job.reason = RemoteFileReason.Final;
-      } catch { job.reason = RemoteFileReason.Final; job.terminalRuns.push(runId); }
+        else if (!job.queue.length || !job.reason) job.reason = RemoteFileReason.Final;
+      } catch { if (!job.queue.length || !job.reason) job.reason = RemoteFileReason.Final; job.terminalRuns.push(runId); }
       this.save(connection, key, job);
     }
   }

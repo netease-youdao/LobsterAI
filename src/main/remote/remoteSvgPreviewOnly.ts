@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import type { RemoteOwner } from '../../shared/remote/constants';
+import { RemoteFileReason } from '../../shared/remote/files';
 import { captureRemoteFileSnapshot, remoteFileCacheDirectory, type RemoteFileSnapshot } from './remoteFileSnapshots';
 
 interface RasterContext { cacheRoot: string; owner: RemoteOwner; maxOutputBytes?: number; assert(): void }
@@ -51,10 +52,17 @@ export async function captureRasterPreview(name: string, snapshot: RemoteFileSna
         return canvas.toDataURL('image/png');
       })()`) as Promise<string | null>;
     };
-    const png = await Promise.race([render(), new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error('Image decoding timed out')), 15000);
-      guard = setInterval(() => { try { context.assert(); } catch (error) { reject(error); } }, 250);
-    })]);
+    let png: string | null;
+    try {
+      png = await Promise.race([render(), new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Image decoding timed out')), 15000);
+        guard = setInterval(() => { try { context.assert(); } catch (error) { reject(error); } }, 250);
+      })]);
+    } catch (error) {
+      context.assert();
+      if (error instanceof Error && error.message === RemoteFileReason.Access) throw error;
+      return;
+    }
     const limit = Math.min(maxRasterBytes, context.maxOutputBytes ?? maxRasterBytes);
     if (!png?.startsWith('data:image/png;base64,') || png.length > 4 * Math.ceil(limit / 3) + 22) return;
     const pixels = Buffer.from(png.slice(22), 'base64');

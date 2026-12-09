@@ -253,6 +253,14 @@ describe('explicit delivered file links', () => {
     expect(deliveredFileLinks(`[file](${pathToFileURL(file)})\n[again](${file})\n[spaces](<${spaced}>)`)).toEqual([file, spaced]);
     expect(deliveredFileLinks(`[local](file://localhost${file})`)).toEqual([file]);
   });
+  it('accepts unescaped spaces in local file URL Markdown links without admitting remote hosts or malformed titles', () => {
+    const deck = '/Users/demo/Obsidian Vault/iPhone 18 系列解析.pptx';
+    const quoted = '/Users/demo/Alice\'s Vault/Q4 Deck.pptx';
+    expect(deliveredFileLinks(`[slides](file://${deck})`)).toEqual([deck]);
+    expect(deliveredFileLinks(`[slides](file://${deck} "Deck Title") and [second](file://${quoted})`)).toEqual([deck, quoted]);
+    expect(deliveredFileLinks('[remote](file://example.com/Obsidian Vault/deck.pptx) [junk](file:///tmp/a.pptx "title" extra) '
+      + '[slash](file:///tmp/Obsidian Vault/a%2fb.pptx) [null](file:///tmp/Obsidian Vault/a%00.pptx)')).toEqual([]);
+  });
   it('ignores bare paths, relative links, remote hosts, invalid escapes, and control characters', () => {
     expect(deliveredFileLinks('/tmp/bare.md [relative](out.md) [web](https://example.com/out.md) '
       + '[host](file://example.com/out.md) [unc](//example.com/out.md) [bad](file:///tmp/%GG.md) '

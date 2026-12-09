@@ -338,4 +338,80 @@ describe('recovery scheduling and durable ACK regressions', () => {
     expect(f.publisher.ledger.object(f.context.scope, 'local', 'message:message')).toBeNull();
     expect(f.publisher.ledger.db.prepare('SELECT count(*) AS n FROM availability_faults').get()).toEqual({ n: 1 });
   });
+
+  it('skips nested OpenClaw tool identities as local_only, keeps inputs and outputs synced, and stays healthy across ticks', async () => {
+    const f = fixture();
+    f.context.historySupported = false;
+    const nestedId1 = 'tool_search_code:call_00_ET_BVDMMoyRZpb4Yw0ouH6D3104:lobsterai_image_generate:1';
+    const nestedId2 = 'tool_search_code:call_00_8wnEe9E3Sd3ZUQwa4nEi1753:lobsterai_image_generate:2';
+    f.store.transaction(() => {
+      f.db.prepare("DELETE FROM cowork_messages WHERE id='message'").run();
+      f.db.prepare('INSERT INTO cowork_messages VALUES(?,?,?,?,?,?,?)').run('u1', 'local', 'user', '生成小猫图', '{}', 2, 1);
+      f.db.prepare('INSERT INTO cowork_messages VALUES(?,?,?,?,?,?,?)').run('tu1', 'local', 'tool_use', '', JSON.stringify({ toolUseId: nestedId1, toolName: 'lobsterai_image_generate' }), 3, 2);
+      f.db.prepare('INSERT INTO cowork_messages VALUES(?,?,?,?,?,?,?)').run('tr1', 'local', 'tool_result', 'Task created', JSON.stringify({ toolUseId: nestedId1, isFinal: true }), 4, 3);
+      f.db.prepare('INSERT INTO cowork_messages VALUES(?,?,?,?,?,?,?)').run('tu2', 'local', 'tool_use', '', JSON.stringify({ toolUseId: nestedId2, toolName: 'lobsterai_image_generate' }), 5, 4);
+      f.db.prepare('INSERT INTO cowork_messages VALUES(?,?,?,?,?,?,?)').run('tr2', 'local', 'tool_result', 'Saved image', JSON.stringify({ toolUseId: nestedId2, isFinal: true }), 6, 5);
+      f.db.prepare('INSERT INTO cowork_messages VALUES(?,?,?,?,?,?,?)').run('a1', 'local', 'assistant', '小猫图生成好了', '{}', 7, 6);
+    });
+    await f.controls();
+    for (let tick = 0; tick < 6; tick++) {
+      (f.publisher as any).liveScan.clear();
+      await f.live();
+    }
+    const publishedIds = f.request.mock.calls.filter(call => call[0] === '/sync/live-projections').map(call => call[2].objectId).sort();
+    expect(publishedIds).toEqual(['a1', 'u1']);
+    expect(f.publisher.ledger.db.prepare('SELECT count(*) AS n FROM availability_faults').get()).toEqual({ n: 0 });
+    for (const objectKey of ['message:tu1', 'message:tr1', 'message:tu2', 'message:tr2', `tool:${nestedId1}`, `tool:${nestedId2}`]) {
+      expect(f.publisher.ledger.object(f.context.scope, 'local', objectKey)?.result).toEqual({ state: 'local_only', representation: 'local_only' });
+      expect(f.db.prepare('SELECT representation FROM remote_availability_health_acks WHERE scope=? AND session_id=? AND object_key=?')
+        .get(f.context.scope, 'local', objectKey)).toEqual({ representation: 'local_only' });
+    }
+    // Simulate a legacy skipped record without an explicit representation field and verify a subsequent scan keeps health as local_only.
+    f.publisher.ledger.db.prepare("UPDATE availability_objects SET result=? WHERE object_id='message:tu1'").run(JSON.stringify({ state: 'local_only' }));
+    (f.publisher as any).liveScan.clear();
+    await f.live();
+    expect(f.db.prepare("SELECT representation FROM remote_availability_health_acks WHERE scope=? AND session_id='local' AND object_key='message:tu1'")
+      .get(f.context.scope)).toEqual({ representation: 'local_only' });
+    expect(f.publisher.sessionHealth('local')).toMatchObject({ degraded: false, pending: false, desktopOnly: false, lanes: { live: 'idle' } });
+  });
+
+  it('auto-heals previously quarantined nested tool faults outside the recent window after encoder upgrade', async () => {
+    const f = fixture();
+    f.context.historySupported = false;
+    const nestedId = 'tool_search_code:call_00_d37CuMp8dSGdTWSCutK58240:lobsterai_image_generate:1';
+    f.store.transaction(() => {
+      f.db.prepare('INSERT INTO cowork_messages VALUES(?,?,?,?,?,?,?)').run('tu-old', 'local', 'tool_use', '', JSON.stringify({ toolUseId: nestedId, toolName: 'lobsterai_image_generate' }), 3, 2);
+      f.db.prepare('INSERT INTO cowork_messages VALUES(?,?,?,?,?,?,?)').run('tr-old', 'local', 'tool_result', 'Done', JSON.stringify({ toolUseId: nestedId, isFinal: true }), 4, 3);
+      for (let index = 0; index < 70; index++) {
+        f.db.prepare('INSERT INTO cowork_messages VALUES(?,?,?,?,?,?,?)').run(`newer-${index}`, 'local', 'assistant', 'Later reply', '{}', 10 + index, 10 + index);
+      }
+    });
+    await f.controls();
+    const tuRev = (f.db.prepare("SELECT revision FROM remote_live_revisions WHERE object_id='tu-old'").get() as { revision: number }).revision;
+    const trRev = (f.db.prepare("SELECT revision FROM remote_live_revisions WHERE object_id='tr-old'").get() as { revision: number }).revision;
+    const toolRev = (f.db.prepare('SELECT revision FROM remote_live_tools WHERE tool_id=?').get(nestedId) as { revision: number }).revision;
+    const seeded: Array<[string, string]> = [
+      ['message:tu-old', payloadHash({ kind: 'message', objectId: 'tu-old', revision: String(tuRev) })],
+      ['message:tr-old', payloadHash({ kind: 'message', objectId: 'tr-old', revision: String(trRev) })],
+      [`tool:${nestedId}`, payloadHash({ kind: 'tool', objectId: nestedId, revision: String(toolRev) })],
+    ];
+    for (const [objectKey, fingerprint] of seeded) {
+      f.publisher.ledger.objectFault(f.context.scope, 'local', objectKey, fingerprint);
+      f.publisher.ledger.db.prepare('UPDATE availability_faults SET next_retry=? WHERE object_key=?').run(Date.now() + 86400000, objectKey);
+      f.publisher.ledger.db.prepare('INSERT INTO availability_encoding_probes VALUES(?,?,?,?,?,?)')
+        .run(f.context.scope, 'local', objectKey, fingerprint, RemoteLiveEncoderVersion - 1, Date.now());
+    }
+    for (let tick = 0; tick < 6; tick++) {
+      (f.publisher as any).liveScan.clear();
+      await f.live();
+    }
+    expect(f.publisher.ledger.db.prepare('SELECT count(*) AS n FROM availability_faults').get()).toEqual({ n: 0 });
+    expect(f.publisher.ledger.db.prepare('SELECT count(*) AS n FROM availability_encoding_probes').get()).toEqual({ n: 0 });
+    for (const [objectKey] of seeded) {
+      expect(f.publisher.ledger.object(f.context.scope, 'local', objectKey)?.result).toEqual({ state: 'local_only', representation: 'local_only' });
+      expect(f.db.prepare('SELECT representation FROM remote_availability_health_acks WHERE scope=? AND session_id=? AND object_key=?')
+        .get(f.context.scope, 'local', objectKey)).toEqual({ representation: 'local_only' });
+    }
+    expect(f.publisher.sessionHealth('local')).toMatchObject({ degraded: false });
+  });
 });

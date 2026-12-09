@@ -7,7 +7,7 @@ import { isPublicReplyMessage, redactReplyText, replyBlocks, replyDisplay } from
 import { remoteTurnUsage } from './remoteTaskCredits';
 
 /** Local encoder policy only; this does not change the public projection protocol. */
-export const RemoteLiveEncoderVersion = 2;
+export const RemoteLiveEncoderVersion = 3;
 export const RemoteLiveEncodingLimits = {
   RawMetadataBytes: 256 * 1024, MetadataBytes: 32 * 1024, InlineBytes: 48 * 1024,
   ContentBytes: 128 * 1024, MetadataDepth: 32, MetadataNodes: 8192,
@@ -18,6 +18,7 @@ export const RemoteLiveEncodingError = {
   MetadataInvalid: 'REMOTE_LIVE_METADATA_INVALID',
   MetadataStructureBudget: 'REMOTE_LIVE_METADATA_STRUCTURE_BUDGET',
   IdentityInvalid: 'REMOTE_LIVE_METADATA_IDENTITY_INVALID',
+  ToolIdentityUnsupported: 'REMOTE_LIVE_TOOL_IDENTITY_UNSUPPORTED',
   ContentSizeUnknown: 'REMOTE_LIVE_CONTENT_SIZE_UNKNOWN',
   ToolIdentityMissing: 'REMOTE_LIVE_TOOL_IDENTITY_MISSING',
   OwnerChanged: 'REMOTE_LIVE_OWNER_CHANGED',
@@ -32,15 +33,17 @@ export interface NormalizedLiveMetadata {
   isPublic(row: Message): boolean;
   blocks(row: Message): RemoteReplyBlock[];
 }
-const identities = ['remoteRunId', 'remoteCommandId', 'toolUseId', 'toolCallId'] as const;
+const runIdentities = ['remoteRunId', 'remoteCommandId'] as const;
+const toolIdentities = ['toolUseId', 'toolCallId'] as const;
 const booleans = ['isStreaming', 'isFinal', 'isError', 'isCancelled', 'isThinking'] as const;
 const labels = ['kind', 'status', 'model', 'resolvedModelId', 'modelPresetId', 'toolName'] as const;
 const displayKeys = ['kind', 'status', 'mediaType', 'taskId', 'upstreamTaskId', 'pollCount', 'progress', 'isMediaStatusPolling', 'mode', 'startedAt', 'completedAt'] as const;
 const fail = (code: typeof RemoteLiveEncodingError[keyof typeof RemoteLiveEncodingError]): never => { throw new Error(code); };
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
+export const isLiveIdentityValid = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/u.test(value);
 export function liveMetadataToolId(metadata: Record<string, unknown>, messageId: string): string {
   const value = metadata.toolUseId || metadata.toolCallId || messageId;
-  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/u.test(value)) return fail(RemoteLiveEncodingError.IdentityInvalid);
+  if (!isLiveIdentityValid(value)) return fail(RemoteLiveEncodingError.IdentityInvalid);
   return value;
 }
 function checkStructure(value: unknown): void {
@@ -81,10 +84,18 @@ export function normalizeLiveMetadata(raw: string | null, rawBytes: number | nul
     const usage = remoteTurnUsage(source);
     if (usage) metadata.turnUsage = usage;
   }
-  for (const key of identities) {
+  for (const key of runIdentities) {
     const value = source[key];
-    if (value != null && value !== '' && (typeof value !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/u.test(value)))
+    if (value != null && value !== '' && !isLiveIdentityValid(value))
       fail(RemoteLiveEncodingError.IdentityInvalid);
+    if (Object.hasOwn(source, key)) metadata[key] = value;
+  }
+  for (const key of toolIdentities) {
+    const value = source[key];
+    if (value != null && value !== '') {
+      if (typeof value !== 'string') fail(RemoteLiveEncodingError.IdentityInvalid);
+      if (!isLiveIdentityValid(value)) fail(RemoteLiveEncodingError.ToolIdentityUnsupported);
+    }
     if (Object.hasOwn(source, key)) metadata[key] = value;
   }
   for (const key of booleans) {

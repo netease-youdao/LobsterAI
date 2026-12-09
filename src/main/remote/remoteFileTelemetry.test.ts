@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { AuthRefreshFailureKind, AuthSessionStatus } from '../../shared/auth/constants';
+import { RemoteSyncFileIssueReason } from '../../shared/remote/constants';
 import { RemoteFileReason } from '../../shared/remote/files';
 import { RemoteInputReason } from '../../shared/remote/input';
 import { RemoteTelemetryEvent as E, remoteTelemetryHasRequired, sanitizeRemoteTelemetryFields } from '../../shared/remote/telemetry';
@@ -24,10 +25,14 @@ describe('remote file telemetry metadata', () => {
     expect(remoteFileTelemetryReason(Object.assign(new Error('/private/file'), { code: 'ENOSPC' }))).toBe(RemoteFileTelemetry.LocalIo);
     expect(remoteFileRequestFailure({ reason: RemoteInputReason.Account })).toBe('context_changed');
   });
-  it('retains the explicit missing-context reason through telemetry sanitization', () => {
+  it('retains the explicit missing-context and content-invalid reasons through telemetry sanitization', () => {
     const reason = remoteFileTelemetryReason(new RemoteFileRequestError(RemoteFileContextRequired, 403, null, RemoteFileContextRequired));
     expect(sanitizeRemoteTelemetryFields({ reason, retry_phase: 'backoff', from_state: 'isolated' }))
       .toEqual({ reason: RemoteFileContextRequired, retry_phase: 'backoff', from_state: 'isolated' });
+    const invalid = remoteFileTelemetryReason(new Error(RemoteSyncFileIssueReason.ContentInvalid));
+    expect(invalid).toBe(RemoteSyncFileIssueReason.ContentInvalid);
+    expect(sanitizeRemoteTelemetryFields({ reason: invalid }))
+      .toEqual({ reason: RemoteSyncFileIssueReason.ContentInvalid });
   });
   it('uses fixed route names without retaining object IDs or query strings', () => {
     expect(remoteFileRequestOperation('/api/remote/v1/input-assets/private-id/parts/123?token=secret')).toBe('file_part');

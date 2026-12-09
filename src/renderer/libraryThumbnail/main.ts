@@ -374,6 +374,8 @@ const renderPptx = async (
   bytes: Uint8Array,
 ): Promise<Partial<LibraryThumbnailRenderMetrics>> => {
   const pptxPreview = await import('pptx-preview');
+  const { sanitizePptxForPreview } = await import('./pptxPreviewSanitizer');
+  const normalized = await sanitizePptxForPreview(toArrayBuffer(bytes));
   const {
     previewer,
     slide,
@@ -383,7 +385,7 @@ const renderPptx = async (
   } = await renderPptxFirstSlide(
     pptxPreview,
     root,
-    toArrayBuffer(bytes),
+    normalized,
     640,
   );
   activeCleanup = () => previewer.destroy();

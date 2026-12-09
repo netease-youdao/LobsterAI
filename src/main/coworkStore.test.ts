@@ -1661,7 +1661,7 @@ test('forkSession copies stable history and records fork metadata', () => {
     sid,
     'assistant',
     'finished answer',
-    '{"toolUseId":"tool-done","requestId":"req-1","keep":"yes"}',
+    '{"toolUseId":"tool-done","requestId":"req-1","remoteRunId":"parent-run-1","remoteCommandId":"parent-cmd-1","keep":"yes"}',
     3,
     3000,
   );

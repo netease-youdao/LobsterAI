@@ -23,6 +23,7 @@ import { AuthSessionManager } from '../libs/authSessionManager';
 import { buildBlankSlidesBytes } from '../office/blankDocuments';
 import { captureDesktopInput } from './desktopInputMetadata';
 import { RemoteBridge } from './remoteBridge';
+import * as documentPreviewOnly from './remoteDocumentPreviewOnly';
 import { RemoteFileContextRequired, RemoteFileRetryPhase } from './remoteFileRetry';
 import { captureRemoteFileSnapshot, remoteFileCacheDirectory, verifyRemoteFileSnapshot } from './remoteFileSnapshots';
 import { RemoteFileSync } from './remoteFileSync';
@@ -1468,5 +1469,69 @@ describe('file sync health stability and direct retry', () => {
     await f.tick();
     expect(f.health()).toEqual({ degraded: false, pending: 0 });
     expect(f.issueSummary()).toEqual({ issues: [], total: 0, truncated: false });
+  });
+
+  it('retires a rejected PPTX with FILE_CONTENT_INVALID when preview-only PDF conversion yields nothing', async () => {
+    const f = fixture(true, false, 'deck.pptx');
+    vi.spyOn(documentPreviewOnly, 'captureDocumentPreviewOnly').mockResolvedValue(undefined);
+    const advertised = {
+      ...policy,
+      artifactPreview: {
+        version: '1',
+        previewOnly: true,
+        types: [{ previewKind: 'document', extensions: ['pptx', 'pdf'], maxFileBytes: '31457280' }],
+      },
+    };
+    f.hook(route => {
+      if (route.startsWith('/file-policy')) return ok(advertised);
+      if (route === '/artifact-uploads/asset1/complete') {
+        Object.assign(f.uploads.get('asset1'), {
+          status: 'expired',
+          publicationStatus: 'expired',
+          rejection: { reason: RemoteSyncFileIssueReason.ContentInvalid, representation: 'original' },
+        });
+        return new Response(JSON.stringify({ code: 47104, data: { reason: RemoteSyncFileIssueReason.ContentInvalid } }), { status: 415 });
+      }
+    });
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    await f.tick();
+    f.store.updateRun('s', 'succeeded');
+    for (let index = 0; index < 4; index++) {
+      now += 120_000;
+      await f.tick();
+    }
+    const job = f.jobs()[0];
+    expect(job.queue).toEqual([]);
+    expect(job.retry).toBeUndefined();
+    expect(job.rejectedMessages.m1).toMatchObject({ name: 'deck.pptx', reason: RemoteSyncFileIssueReason.ContentInvalid });
+    const refused = f.store.snapshot('s').records.find(record => record.payload.message?.messageId === 'm1')!.payload.message;
+    expect(refused.blocks).toContainEqual(expect.objectContaining({
+      type: 'artifact',
+      name: 'deck.pptx',
+      availability: 'desktop_only',
+      reason: RemoteSyncFileIssueReason.ContentInvalid,
+    }));
+  });
+
+  it('preserves an existing queued failure reason instead of overwriting it with FINAL_SNAPSHOT_UNAVAILABLE on run completion', async () => {
+    const f = fixture(false);
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    await f.tick();
+    f.hook(route => route === '/devices/pc/artifacts'
+      ? new Response(JSON.stringify({ code: 50000 }), { status: 500 })
+      : undefined);
+    // Trigger mid-run capture so the publication is queued and hits a transfer retry error before run1 finishes.
+    now += 2_500;
+    await f.tick();
+    expect(f.jobs()[0].queue).toHaveLength(1);
+    expect(f.jobs()[0].reason).toBe(RemoteFileReason.Transfer);
+
+    f.store.updateRun('s', 'succeeded');
+    now += 1_000;
+    await f.tick();
+    expect(f.jobs()[0].queue).toHaveLength(1);
+    expect(f.jobs()[0].reason).toBe(RemoteFileReason.Transfer);
   });
 });

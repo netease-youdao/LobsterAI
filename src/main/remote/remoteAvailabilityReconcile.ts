@@ -10,6 +10,9 @@ const boundedKey = (value: unknown): string => {
   if (typeof value !== 'string' || Buffer.byteLength(value) > 1024) throw new Error('REMOTE_CONTROL_RECONCILIATION_INVALID');
   return value;
 };
+const restoredMessage = (db: Database.Database, localId: string, messageId: string): boolean =>
+  !!db.prepare('SELECT 1 FROM remote_live_revisions WHERE session_id=? AND object_id=? AND deleted=0').get(localId, messageId)
+  && !!db.prepare('SELECT 1 FROM cowork_messages WHERE session_id=? AND id=?').get(localId, messageId);
 interface Cursor {
   pass: string; revision: string; phase: typeof Phase[keyof typeof Phase]; cursor: string;
 }
@@ -51,13 +54,23 @@ export class RemoteAvailabilityReconcile {
         const value = JSON.parse(row.value) as unknown;
         return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
       };
+      const pending = store.db.prepare(`SELECT CASE WHEN octet_length(object_key)<=1024 THEN object_key END AS object_key,revision
+        FROM remote_control_pending WHERE session_id=? AND revision<=? ORDER BY revision,object_key LIMIT 16`)
+        .all(localId, throughRevision) as Array<{ object_key: string | null; revision: number }>;
+      if (!pending.length) return;
+      for (const row of pending) {
+        const key = boundedKey(row.object_key);
+        if (!key.startsWith('message.deleted:')) continue;
+        const messageId = key.slice('message.deleted:'.length);
+        if (restoredMessage(store.db, localId, messageId)) {
+          store.db.prepare('DELETE FROM remote_control_pending WHERE session_id=? AND object_key=? AND revision<=?')
+            .run(localId, key, row.revision);
+        }
+      }
       const history = readState(`syncTargetHistory:${localId}`);
       if (!Array.isArray(history?.runIds) || !history.runIds.every(id => typeof id === 'string')) return;
       const foreign = new Set(history.runIds);
       if (!foreign.size) return;
-      const pending = store.db.prepare(`SELECT CASE WHEN octet_length(object_key)<=1024 THEN object_key END AS object_key,revision
-        FROM remote_control_pending WHERE session_id=? AND revision<=? ORDER BY revision,object_key LIMIT 16`)
-        .all(localId, throughRevision) as Array<{ object_key: string | null; revision: number }>;
       for (const row of pending) {
         const key = boundedKey(row.object_key);
         let runId: unknown;
@@ -106,7 +119,10 @@ export class RemoteAvailabilityReconcile {
         if (key.startsWith('run.updated:')) selection.runIds.push(key.slice('run.updated:'.length));
         if (key.startsWith('approval.updated:')) selection.approvalIds.push(key.slice('approval.updated:'.length));
         if (key.startsWith('question.updated:')) selection.questionIds.push(key.slice('question.updated:'.length));
-        if (key.startsWith('message.deleted:')) selection.deletedMessageIds.push(key.slice('message.deleted:'.length));
+        if (key.startsWith('message.deleted:')) {
+          const messageId = key.slice('message.deleted:'.length);
+          if (!restoredMessage(store.db, state.localId, messageId)) selection.deletedMessageIds.push(messageId);
+        }
       }
     } else if (cursor.phase === Phase.PrivateQuestion) {
       const rows = store.db.prepare(`SELECT CASE WHEN octet_length(key)<=1024 THEN key END AS key,

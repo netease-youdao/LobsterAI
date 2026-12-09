@@ -1387,9 +1387,7 @@ export class RemoteStore {
   reconcileDeletionSync(sessionId: string, context?: RemoteDeletionSyncContext) {
     return reconcileRemoteDeletionSync(this, sessionId, context);
   }
-  isSyncClosed(sessionId: string): boolean {
-    if (this.db.prepare("SELECT 1 FROM remote_state WHERE key='localGcDeleted:'||?").get(sessionId)
-      && isRemoteDeletionSettled(this, sessionId)) return true;
+  isExecutionDeletionClosed(sessionId: string): boolean {
     if (!this.get(`${RemoteDeletion.Closed}${sessionId}`)) return false;
     const row = this.sync(sessionId), owner = this.owner(sessionId);
     const deleted = this.get<{ owner: RemoteOwner; sessionId: string; deviceId: string; environment: string | null; streamEpoch: string | null }>(`localGcDeleted:${sessionId}`);
@@ -1398,6 +1396,11 @@ export class RemoteStore {
     return row.session_id === deleted.sessionId && row.device_id === deleted.deviceId && row.stream_epoch === deleted.streamEpoch
       && (!row.sync_environment || !deleted.environment
         || samePersistedRemoteEnvironment(this, { owner, deviceId: row.device_id }, row.sync_environment, deleted.environment));
+  }
+  isSyncClosed(sessionId: string): boolean {
+    if (this.db.prepare("SELECT 1 FROM remote_state WHERE key='localGcDeleted:'||?").get(sessionId)
+      && isRemoteDeletionSettled(this, sessionId)) return true;
+    return this.isExecutionDeletionClosed(sessionId);
   }
   advanceDeletionGuard(sessionId: string, runId?: string | null): void {
     this.assertNoDeletionEffect(sessionId);
