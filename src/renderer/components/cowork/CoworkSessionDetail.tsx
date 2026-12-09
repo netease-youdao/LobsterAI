@@ -243,7 +243,10 @@ import { resolveRailTurnTimestamp } from './conversationRailTooltip';
 import { captureConversationScrollAnchor } from './conversationScrollAnchor';
 import {
   canScrollElementInWheelDirection,
+  CONVERSATION_AUTO_SCROLL_REATTACH_THRESHOLD,
+  type ConversationScrollPosition,
   isAtConversationSessionBottom,
+  isMovingTowardConversationBottom,
   isWheelScrollingAwayFromBottom,
   shouldAutoScrollForPosition,
   shouldKeepBottomOnViewportResize,
@@ -1484,6 +1487,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const [shouldAutoScroll, setShouldAutoScroll] = useState(true);
   const shouldAutoScrollRef = useRef(true);
   const userDetachedFromBottomRef = useRef(false);
+  const previousScrollPositionRef = useRef<ConversationScrollPosition | null>(null);
   const [isViewportAtSessionBottom, setIsViewportAtSessionBottom] = useState(true);
   const [hasNewProgressBelow, setHasNewProgressBelow] = useState(false);
   const unreadProgressBaselineRef = useRef<{
@@ -1542,6 +1546,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     if (userDetachedFromBottomRef.current && !hadScrollToBottomIntent) return;
 
     userDetachedFromBottomRef.current = true;
+    previousScrollPositionRef.current = null;
     scrollToBottomIntentRef.current = false;
     clearScrollToBottomSettleTimers();
     updateShouldAutoScroll(false);
@@ -1793,6 +1798,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     const lastMessage = loadedCount > 0 ? activeSession?.messages[loadedCount - 1] : undefined;
 
     userDetachedFromBottomRef.current = restoringReading;
+    previousScrollPositionRef.current = null;
     isLoadingNewerMessagesRef.current = false;
     newerMessagesLoadRequestRef.current += 1;
     scrollToBottomRequestRef.current += 1;
@@ -5360,10 +5366,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     })();
   };
 
-  const handleMessagesScroll = useCallback(() => {
+  const syncMessagesScroll = useCallback((downwardWheel = false) => {
     const container = scrollContainerRef.current;
     if (!container) return;
-    const distanceToBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
+    const scrollTop = container.scrollTop;
+    const distanceToBottom = container.scrollHeight - scrollTop - container.clientHeight;
+    const position = { top: scrollTop, distanceToBottom };
+    const movingTowardBottom = downwardWheel || isMovingTowardConversationBottom(previousScrollPositionRef.current, position);
+    previousScrollPositionRef.current = position;
     const loadedMessageCount = currentSession?.messages.length ?? 0;
     const loadedMessageOffset = currentSession?.messagesOffset ?? 0;
     const totalMessageCount = currentSession?.totalMessages ?? loadedMessageCount;
@@ -5393,6 +5403,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         || !hasLoadedSessionEnd
         || isNavigatingRef.current
         || isRestoringSessionScrollRef.current,
+      movingTowardBottom,
     );
     if (userDetachedFromBottomRef.current && nextShouldAutoScroll) {
       userDetachedFromBottomRef.current = false;
@@ -5480,7 +5491,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     }
 
     // Find current turn based on turn element offsetTop
-    const scrollTop = container.scrollTop;
     let currentTurn = 0;
     for (let i = 0; i < turnEls.length; i++) {
       if (turnEls[i].offsetTop <= scrollTop + 80) {
@@ -5523,14 +5533,24 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     updateShouldAutoScroll,
   ]);
 
+  const handleMessagesScroll = useCallback(() => syncMessagesScroll(), [syncMessagesScroll]);
+
+  const updateWheelFollowIntent = useCallback((container: HTMLElement, deltaY: number, source: AutoScrollDetachSource) => {
+    if (isWheelScrollingAwayFromBottom(deltaY)) {
+      detachAutoScrollForUserIntent(source);
+    } else if (deltaY > 0 && userDetachedFromBottomRef.current
+      && container.scrollHeight - container.scrollTop - container.clientHeight <= CONVERSATION_AUTO_SCROLL_REATTACH_THRESHOLD) {
+      // A downward wheel at the clamped bottom may have no scroll event.
+      syncMessagesScroll(true);
+    }
+  }, [detachAutoScrollForUserIntent, syncMessagesScroll]);
+
   const handleMessagesWheel = useCallback((event: React.WheelEvent<HTMLDivElement>) => {
     if (event.deltaY === 0) return;
     if (isWheelHandledByNestedScroller(event.target, event.currentTarget, event.deltaY)) return;
     markConversationSearchViewportAsManual();
-    if (!isWheelScrollingAwayFromBottom(event.deltaY)) return;
-    if (userDetachedFromBottomRef.current && !scrollToBottomIntentRef.current) return;
-    detachAutoScrollForUserIntent(AutoScrollDetachSource.ConversationWheel);
-  }, [detachAutoScrollForUserIntent, markConversationSearchViewportAsManual]);
+    updateWheelFollowIntent(event.currentTarget, event.deltaY, AutoScrollDetachSource.ConversationWheel);
+  }, [markConversationSearchViewportAsManual, updateWheelFollowIntent]);
 
   const handleScrollToBottom = useCallback(() => {
     const container = scrollContainerRef.current;
@@ -5670,9 +5690,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       cancelSessionRestore();
       markConversationSearchViewportAsManual();
     }
-    if (isWheelScrollingAwayFromBottom(event.deltaY)) {
-      detachAutoScrollForUserIntent(AutoScrollDetachSource.ScrollToBottomControlWheel);
-    }
+    updateWheelFollowIntent(container, event.deltaY, AutoScrollDetachSource.ScrollToBottomControlWheel);
     const deltaMultiplier = event.deltaMode === WheelEvent.DOM_DELTA_LINE
       ? WHEEL_DELTA_LINE_HEIGHT
       : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
@@ -5684,7 +5702,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       top: event.deltaY * deltaMultiplier,
       behavior: 'auto',
     });
-  }, [cancelSessionRestore, detachAutoScrollForUserIntent, markConversationSearchViewportAsManual]);
+  }, [cancelSessionRestore, markConversationSearchViewportAsManual, updateWheelFollowIntent]);
 
   // Extend the active window if its content does not fill the viewport, because
   // no scroll event can reach either pagination edge in that state.
