@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { AgentId, AgentOwnerKind } from '../shared/agent/constants';
+import { AgentId, AgentOwnerKind, SubagentCollaborationMode } from '../shared/agent/constants';
 import { DshPermissionPreset, RetainedImPlatform } from '../shared/dshEngine/hostConstants';
 import {
   OWNERSHIP_BATCH_SOURCE,
@@ -16,12 +16,13 @@ import {
   OwnershipTargetKind,
 } from '../shared/ownership/constants';
 import type { OwnershipBatchProgressEvent } from '../shared/ownership/types';
-import { RemoteHistoryRestore, type RemoteOwner } from '../shared/remote/constants';
+import { RemoteHistoryRestore, type RemoteOwner, RemoteRunStatus } from '../shared/remote/constants';
 import { AgentOwnerStore } from './agentOwnership';
 import type { CoworkMessage, CoworkSession } from './coworkStore';
 import { DshImAttachmentKind, DshImInboundHandler } from './im/dshImInboundHandler';
 import { IMStore } from './im/imStore';
 import type { CoworkContinueOptions } from './libs/agentEngine/types';
+import { DSH_REMOTE_BINDING_VERSION } from './libs/dsh/dshRemoteTurnEvidence';
 import {
   type BatchAssociationKvPort,
   type BatchOwnershipActor,
@@ -1193,3 +1194,114 @@ it.each([
     handler.dispose();
   },
 );
+
+describe('legacy reconciling runs and delegation-source idle attribution', () => {
+  it('does not let retired OpenClaw reconciling runs or stalled unknown inbox entries on main or retained agent sessions block custom agents', async () => {
+    const f = createFixture();
+    // Main delegates to writer and empty-agent, and holds an already-owned historical OpenClaw reconciling run + unknown inbox zombie.
+    f.db.prepare('UPDATE agents SET subagent_allow_agent_ids=? WHERE id=?')
+      .run(JSON.stringify(['writer', 'empty-agent']), AgentId.Main);
+    f.createSession('legacy-main', { agentId: AgentId.Main, owner: alicePersonal, title: 'Old Main Task' });
+    f.remote.beginRun('legacy-main', 'run-openclaw-main', 'cmd-openclaw-main');
+    f.remote.updateRun('legacy-main', RemoteRunStatus.Reconciling);
+    f.remote.put('gatewayRun:legacy-main', {
+      remoteRunId: 'run-openclaw-main',
+      runId: 'gateway-old',
+      sessionKey: 'agent:main:lobsterai:legacy-main',
+      gatewayBootId: 'openclaw-retired-boot-uuid',
+    });
+    f.remote.put('inbox:cmd-openclaw-main', {
+      owner: alicePersonal,
+      localSessionId: 'legacy-main',
+      remoteSessionId: 'srv-legacy-main',
+      runId: 'run-openclaw-main',
+      state: 'executing',
+      executionTarget: { agentId: AgentId.Main },
+      command: { commandId: 'cmd-openclaw-main', status: 'unknown', statusVersion: '3' },
+    });
+
+    // Writer also has an already-owned retained session with a retired OpenClaw reconciling run.
+    f.createSession('retained-writer', { agentId: 'writer', owner: alicePersonal, title: 'Retained Writer Task' });
+    f.remote.beginRun('retained-writer', 'run-openclaw-writer');
+    f.remote.updateRun('retained-writer', RemoteRunStatus.Reconciling);
+    f.remote.put('gatewayRun:retained-writer', {
+      remoteRunId: 'run-openclaw-writer',
+      runId: 'gateway-writer-old',
+      sessionKey: 'agent:writer:lobsterai:retained-writer',
+      gatewayBootId: 'openclaw-retired-boot-uuid',
+    });
+
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy, includeItems: true });
+    expect(preview.eligible).toBe(true);
+    expect(preview.eligibleAgentCount).toBe(2);
+    expect(preview.skippedBusyCount).toBe(0);
+
+    const committed = await f.service.commitBatch({
+      planId: preview.planId,
+      planVersion: preview.planVersion,
+      accountGeneration: preview.accountGeneration,
+      requestId: 'req-retired-openclaw-unblocked',
+    });
+    expect(committed.status).toBe(OwnershipBatchStatus.Completed);
+    expect(committed.committedAgentIds.sort()).toEqual(['empty-agent', 'writer']);
+  });
+
+  it('ignores stale subagent_allow_agent_ids on delegation sources whose collaboration mode is disabled', async () => {
+    const f = createFixture();
+    f.db.exec(`ALTER TABLE agents ADD COLUMN subagent_collaboration_mode TEXT NOT NULL DEFAULT '${SubagentCollaborationMode.All}'`);
+    f.db.prepare('UPDATE agents SET subagent_allow_agent_ids=?, subagent_collaboration_mode=? WHERE id=?')
+      .run(JSON.stringify(['writer', 'empty-agent']), SubagentCollaborationMode.Disabled, AgentId.Main);
+
+    // Even with an actively running session on main, disabled collaboration means main cannot delegate to writer/empty-agent.
+    f.createSession('active-main', { agentId: AgentId.Main, owner: alicePersonal, status: 'running', title: 'Live Main Task' });
+    f.remote.beginRun('active-main', 'run-live-main');
+
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy, includeItems: true });
+    expect(preview.eligible).toBe(true);
+    expect(preview.eligibleAgentCount).toBe(2);
+    expect(preview.skippedBusyCount).toBe(0);
+  });
+
+  it('classifies live DSH reconciling runs as PendingRecovery and attributes the blocking session on blocked custom agents', async () => {
+    const f = createFixture();
+    f.db.prepare('UPDATE agents SET subagent_allow_agent_ids=? WHERE id=?')
+      .run(JSON.stringify(['writer', 'empty-agent']), AgentId.Main);
+    f.createSession('dsh-reconciling', { agentId: AgentId.Main, owner: alicePersonal, title: 'Pending DSH Task' });
+    f.db.exec('ALTER TABLE cowork_sessions ADD COLUMN claude_session_id TEXT');
+    f.remote.transaction(() => {
+      f.db.prepare('UPDATE cowork_sessions SET claude_session_id=? WHERE id=?')
+        .run('dsh:session-live-1', 'dsh-reconciling');
+    });
+    f.remote.beginRun('dsh-reconciling', 'run-dsh-live');
+    f.remote.updateRun('dsh-reconciling', RemoteRunStatus.Reconciling);
+    f.remote.put('gatewayRun:dsh-reconciling', {
+      remoteRunId: 'run-dsh-live',
+      runId: 'req-dsh-1',
+      sessionKey: 'session-live-1',
+      gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+    });
+
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy, includeItems: true });
+    expect(preview.eligible).toBe(false);
+    expect(preview.reason).toBe(OwnershipErrorCode.ResourceBusy);
+    expect(preview.skippedBusyCount).toBe(2);
+    expect(preview.skippedBusyItems).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        kind: OwnershipTargetKind.Agent,
+        id: 'writer',
+        reason: OwnershipBatchBusyReason.PendingRecovery,
+        blockingSessionId: 'dsh-reconciling',
+        blockingSessionTitle: 'Pending DSH Task',
+        blockingAgentId: AgentId.Main,
+      }),
+      expect.objectContaining({
+        kind: OwnershipTargetKind.Agent,
+        id: 'empty-agent',
+        reason: OwnershipBatchBusyReason.PendingRecovery,
+        blockingSessionId: 'dsh-reconciling',
+        blockingSessionTitle: 'Pending DSH Task',
+        blockingAgentId: AgentId.Main,
+      }),
+    ]));
+  });
+});

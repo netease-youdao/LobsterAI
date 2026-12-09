@@ -30,6 +30,13 @@ import { payloadHash, remoteError, sameOwner, stableJson } from './canonical';
 import { isTransientWorkspaceProbeError, remoteWorkspaceProbe } from './defaultWorkspace';
 import { type InputPreparationService,RemoteAttachmentError } from './inputPreparationService';
 import type { RemoteIdentity } from './installationIdentity';
+import {
+  classifyPersistedRunBinding,
+  LegacyRunClassification,
+  type PersistedGatewayRunBinding,
+  RemoteCommandStatus,
+  RemoteInboxState,
+} from './legacyRunEvidence';
 import { type AgentWorkspace, RemoteAgentCatalog, RemoteAgentError, type RemoteExpertAvatars } from './remoteAgentCatalog';
 import type { RemoteAgentSettingsConnection } from './remoteAgentSettingsAccess';
 import { type RemoteAgentSettingsDependencies,RemoteAgentSettingsProtocol } from './remoteAgentSettingsProtocol';
@@ -174,6 +181,7 @@ const SocketFailureCode = { Transport: 1006, Protocol: 1002, PayloadTooLarge: 10
 const CONNECTION_REMOVED_CODE = 47121;
 const IDLE_POLL_MS = 60000;
 const COMMAND_IDLE_POLL_MS = 30000;
+const UNKNOWN_RECONCILE_COOLDOWN_MS = 10 * 60 * 1000;
 const ACTIVE_POLL_MS = 5000;
 const MAX_ACTIVE_IMPORTS = 2;
 const CATALOG_RECHECK_MS = 300000;
@@ -260,6 +268,7 @@ export class RemoteBridge {
   private unresolvedContext = '';
   private commandRecoveryFallbackUntil = 0;
   private readonly runEvidenceScans = new Map<string, { cursor?: string; changes: number }>();
+  private readonly unknownReconcileCooldowns = new Map<string, { statusVersion: string; nextAt: number }>();
   readonly connections: RemoteConnectionClient;
   private connectionReason: RemoteConnectionReasonValue = RemoteConnectionReason.Connecting;
   private backoff = 5000;
@@ -553,7 +562,7 @@ export class RemoteBridge {
     this.running = false;
     this.tickRequested = false;
     if (this.registrationPending) { this.registration = null; this.registrationPending = null; }
-    this.quittingSessionIds.clear(); this.deps.store.prioritizeProjections([]); this.contentSnapshot.stop(); this.displaySnapshot.stop(); this.availability.stop(); this.importSnapshots.cancel(); remoteDiagnostics.stop(); this.deps.input?.preparations.stopCleanup?.(); if (this.timer) clearTimeout(this.timer); this.timer = null;
+    this.quittingSessionIds.clear(); this.unknownReconcileCooldowns.clear(); this.deps.store.prioritizeProjections([]); this.contentSnapshot.stop(); this.displaySnapshot.stop(); this.availability.stop(); this.importSnapshots.cancel(); remoteDiagnostics.stop(); this.deps.input?.preparations.stopCleanup?.(); if (this.timer) clearTimeout(this.timer); this.timer = null;
     if (this.fileTimer) clearInterval(this.fileTimer); this.fileTimer = null; this.files?.pause(); this.disconnect(); }
   async dispose(): Promise<void> {
     this.disposed = true;
@@ -972,7 +981,7 @@ export class RemoteBridge {
       this.agentSettings?.configure(false); this.agentSettingsCapability = false;
       this.accountRouteEpoch = routeEpoch;
       this.availability.invalidateContext();
-      this.accountGeneration++; this.commandTaskRetryAt.clear(); this.reconcileRetryAt = 0; this.runEvidenceScans.clear(); this.unresolvedCursor = null; this.receiptCursor = undefined; this.activityCursor = undefined; this.activityOffset = 0; this.importSnapshots.cancel(); this.verifiedImports.clear(); this.sessionChecks.clear(); this.taskMemoryBlocks.clear();
+      this.accountGeneration++; this.commandTaskRetryAt.clear(); this.reconcileRetryAt = 0; this.runEvidenceScans.clear(); this.unknownReconcileCooldowns.clear(); this.unresolvedCursor = null; this.receiptCursor = undefined; this.activityCursor = undefined; this.activityOffset = 0; this.importSnapshots.cancel(); this.verifiedImports.clear(); this.sessionChecks.clear(); this.taskMemoryBlocks.clear();
       this.admissionDeferred = false;
       this.historyTransportFailures = []; this.historyCircuitProbe = false; this.historyCircuitDelay = 30000; this.historyRetryAt = 0;
       this.accountRoute = route; this.targetId = null; this.discoveredTarget = null;
@@ -1442,12 +1451,39 @@ export class RemoteBridge {
       const page = this.deps.store.scanEntries<InboxEntry>('inbox:', { after: this.activityCursor, limit: 50,
         validate: (value): value is InboxEntry => this.validInbox(value) });
       this.activityCursor = page.nextCursor ?? undefined;
-      let active = page.rows.some(row => row.state === 'corrupt' || this.isEntryCurrent(row.value) && ['prepared', 'executing', 'unknown'].includes(row.value.state));
+      let active = page.rows.some(row => {
+        if (row.state === 'corrupt') return true;
+        if (!this.isEntryCurrent(row.value)) return false;
+        if (![RemoteInboxState.Prepared, RemoteInboxState.Executing, RemoteInboxState.Unknown].includes(row.value.state as never)) {
+          return false;
+        }
+        if (
+          row.value.state !== RemoteInboxState.Prepared
+          && row.value.command.status === RemoteCommandStatus.Unknown
+          && this.isUnknownReconcileCoolingDown(row.value.command.commandId, row.value.command.statusVersion)
+        ) {
+          return false;
+        }
+        return true;
+      });
       if (this.owner) {
         const sessions = this.deps.store.controlBindings(this.owner, 50, this.activityOffset);
         this.activityOffset = sessions.length < 50 ? 0 : this.activityOffset + sessions.length;
         for (const row of sessions) {
-          try { const run = this.deps.store.run(row.local_id); if (run && !['succeeded', 'failed', 'cancelled', 'interrupted'].includes(run.status)) active = true; }
+          try {
+            const run = this.deps.store.run(row.local_id);
+            if (!run || ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(run.status)) continue;
+            if (
+              run.status === 'reconciling'
+              && classifyPersistedRunBinding(
+                this.deps.store.get<PersistedGatewayRunBinding>(`gatewayRun:${row.local_id}`),
+                run.runId,
+              ) === LegacyRunClassification.RetiredOpenClawBinding
+            ) {
+              continue;
+            }
+            active = true;
+          }
           catch (error) { active = true; remoteDiagnosticLog('remote.record.quarantined', { localSessionId: row.local_id, lane: 'control', reason: 'RECORD_INVALID', error }, 'warn'); }
         }
       }
@@ -3795,6 +3831,24 @@ export class RemoteBridge {
       entry.state = 'unknown'; entry.result = null;
     }
   }
+  private isUnknownReconcileCoolingDown(commandId: string, statusVersion: string): boolean {
+    const record = this.unknownReconcileCooldowns.get(commandId);
+    if (!record) return false;
+    if (record.statusVersion !== statusVersion || Date.now() >= record.nextAt) {
+      this.unknownReconcileCooldowns.delete(commandId);
+      return false;
+    }
+    return true;
+  }
+  private recordUnknownReconcileCooldown(commandId: string, statusVersion: string): void {
+    if (this.unknownReconcileCooldowns.size >= 512 && !this.unknownReconcileCooldowns.has(commandId)) {
+      this.unknownReconcileCooldowns.delete(this.unknownReconcileCooldowns.keys().next().value!);
+    }
+    this.unknownReconcileCooldowns.set(commandId, {
+      statusVersion,
+      nextAt: Date.now() + UNKNOWN_RECONCILE_COOLDOWN_MS,
+    });
+  }
   private async reconcilePaused(): Promise<void> {
     if (!this.registration || !this.owner) return;
     const epoch = this.accountGeneration, targetId = this.targetId, route = this.deps.getApiBaseUrl();
@@ -3823,16 +3877,33 @@ export class RemoteBridge {
           if (!current() || !this.isEntryCurrent(entry) || !sameOwner(entry.owner, this.deps.getOwner()) || !this.syncPaused()) return;
           if (outcome) { this.mergeQuestionOutcome(entry, outcome); this.deps.store.put(key, entry); }
         }
+        const observedExecution = entry.state === 'applied' ? 'applied' : entry.state === 'rejected' ? 'not_applied' : 'unknown';
+        if (
+          observedExecution === 'unknown'
+          && entry.command.status === RemoteCommandStatus.Unknown
+          && this.isUnknownReconcileCoolingDown(entry.command.commandId, entry.command.statusVersion)
+        ) {
+          continue;
+        }
         const result = await this.api(`/commands/${entry.command.commandId}/reconcile`, 'POST', { mode: 'recovery',
           expectedStatusVersion: entry.command.statusVersion, claimId: entry.command.claimId,
           ...(entry.command.claimToken ? { claimToken: entry.command.claimToken } : {}), sessionId: entry.remoteSessionId, runId: entry.runId,
-          observedExecution: entry.state === 'applied' ? 'applied' : entry.state === 'rejected' ? 'not_applied' : 'unknown',
+          observedExecution,
           result: entry.state === 'applied' ? entry.result : null, error: entry.state === 'rejected' ? entry.result : null,
           requestExecutionPermit: false });
         entry.command = { ...entry.command, ...result.command };
         if (['applied', 'rejected', 'expired'].includes(entry.command.status)) {
           entry.state = entry.command.status === 'applied' ? 'applied' : 'rejected';
           entry.result = result.command.result || result.command.error || entry.result;
+        }
+        if (
+          observedExecution === 'unknown'
+          && result.command.status === RemoteCommandStatus.Unknown
+          && typeof result.command.statusVersion === 'string'
+        ) {
+          this.recordUnknownReconcileCooldown(entry.command.commandId, result.command.statusVersion);
+        } else {
+          this.unknownReconcileCooldowns.delete(entry.command.commandId);
         }
         this.deps.store.put(key, entry);
         this.commandReceipt(entry, result.command, result, telemetry);
@@ -3947,10 +4018,26 @@ export class RemoteBridge {
           }
         }
         if (!entry) {
-          if (command.status !== 'accepted') await this.api(`/commands/${command.commandId}/reconcile`, 'POST', {
-            ...this.transport(), expectedStatusVersion: command.statusVersion, sessionId: command.sessionId || null,
-            runId: command.runId || null, observedExecution: 'unknown', result: null, error: null, requestExecutionPermit: false,
-          });
+          if (
+            command.status === RemoteCommandStatus.Unknown
+            && this.isUnknownReconcileCoolingDown(command.commandId, command.statusVersion)
+          ) {
+            return;
+          }
+          if (command.status !== 'accepted') {
+            const reconciled = await this.api(`/commands/${command.commandId}/reconcile`, 'POST', {
+              ...this.transport(), expectedStatusVersion: command.statusVersion, sessionId: command.sessionId || null,
+              runId: command.runId || null, observedExecution: 'unknown', result: null, error: null, requestExecutionPermit: false,
+            });
+            if (
+              reconciled?.command?.status === RemoteCommandStatus.Unknown
+              && typeof reconciled.command.statusVersion === 'string'
+            ) {
+              this.recordUnknownReconcileCooldown(command.commandId, reconciled.command.statusVersion);
+            } else {
+              this.unknownReconcileCooldowns.delete(command.commandId);
+            }
+          }
           return;
         }
         const telemetry = this.commandTelemetry(entry);
@@ -3968,6 +4055,15 @@ export class RemoteBridge {
         const observedExecution = entry.state === 'applied' ? 'applied' : entry.state === 'rejected' ? 'not_applied'
           : this.commandAdmitted(entry.command, entry.localSessionId) && !['approval_response', RemoteQuestion.Command].includes(entry.command.type) && entry.state === 'prepared' && this.deps.store.hasCompleteExecutionHistory()
             && (!entry.runId || this.deps.store.get<boolean>(`runPublished:${entry.runId}`) !== true) ? 'not_started' : 'unknown';
+        if (
+          observedExecution === 'unknown'
+          && command.status === RemoteCommandStatus.Unknown
+          && entry.command.status === RemoteCommandStatus.Unknown
+          && command.statusVersion === entry.command.statusVersion
+          && this.isUnknownReconcileCoolingDown(command.commandId, command.statusVersion)
+        ) {
+          return;
+        }
         const reconciled = await this.api(`/commands/${command.commandId}/reconcile`, 'POST', { ...this.transport(),
           expectedStatusVersion: command.statusVersion, claimId: entry.command.claimId, ...(entry.command.claimToken ? { claimToken: entry.command.claimToken } : {}),
           sessionId: entry.remoteSessionId, runId: entry.runId, observedExecution, result: entry.state === 'applied' ? entry.result : null,
@@ -3983,6 +4079,15 @@ export class RemoteBridge {
             && this.deps.store.get<boolean>(`runPublished:${entry.runId}`) === false) this.deps.store.updateRun(entry.localSessionId, 'failed');
         }
         if (reconciled.executionPermit) entry.command = { ...entry.command, ...reconciled.executionPermit };
+        if (
+          observedExecution === 'unknown'
+          && reconciled.command.status === RemoteCommandStatus.Unknown
+          && typeof reconciled.command.statusVersion === 'string'
+        ) {
+          this.recordUnknownReconcileCooldown(command.commandId, reconciled.command.statusVersion);
+        } else {
+          this.unknownReconcileCooldowns.delete(command.commandId);
+        }
         this.deps.store.put(this.inboxKey(entry), entry);
         this.commandReceipt(entry, reconciled.command, reconciled, telemetry);
         if (this.commandAdmitted(entry.command, entry.localSessionId) && !['approval_response', RemoteQuestion.Command].includes(entry.command.type) && reconciled.executionPermit && this.generation && !['applied', 'rejected', 'expired'].includes(entry.command.status)) {

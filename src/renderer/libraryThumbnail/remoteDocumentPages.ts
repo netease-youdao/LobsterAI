@@ -1,4 +1,5 @@
 import { getDocxExpectedPageCount, repaginateDocx, waitForDocxLayout } from '../components/artifacts/renderers/office/word/docxPagination';
+import { sanitizePptxForPreview } from './pptxPreviewSanitizer';
 import { renderPptxFirstSlide, waitForPptxSlideLayout, waitForPptxSlideReady } from './pptxThumbnailRenderer';
 
 const root = document.getElementById('pages')!;
@@ -42,7 +43,8 @@ async function prepare(extension: string, encoded: string): Promise<number> {
   }
   if (extension === '.pptx') {
     const pptx = await import('pptx-preview');
-    const { previewer, slideCount } = await renderPptxFirstSlide(pptx, root, input.buffer, 1200);
+    const normalized = await sanitizePptxForPreview(input.buffer);
+    const { previewer, slideCount } = await renderPptxFirstSlide(pptx, root, normalized, 1200);
     selectPage = async index => {
       previewer.renderSingleSlide(index);
       const slide = previewer.wrapper.querySelector<HTMLElement>(`.pptx-preview-slide-wrapper-${index}`) || previewer.wrapper.firstElementChild as HTMLElement;

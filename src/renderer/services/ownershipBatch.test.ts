@@ -715,4 +715,50 @@ describe('ownershipBatchService', () => {
     resolveSecond({ success: true, data: makeSummary({ unassociatedSessionCount: 5 }) });
     await Promise.all([p3, p4]);
   });
+
+  it('recheckPreview bypasses preview cache and refreshes a blocked preview to eligible', async () => {
+    previewBatch
+      .mockResolvedValueOnce({
+        success: true,
+        data: makePreview({
+          scope: OwnershipBatchScope.AllLegacy,
+          planId: '',
+          planVersion: '',
+          eligible: false,
+          reason: OwnershipErrorCode.ResourceBusy,
+          eligibleSessionCount: 0,
+          eligibleAgentCount: 0,
+          skippedBusyCount: 2,
+          groups: undefined,
+        }),
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        data: makePreview({
+          scope: OwnershipBatchScope.AllLegacy,
+          planId: 'plan-fresh',
+          planVersion: 'v-fresh',
+          eligible: true,
+          eligibleSessionCount: 0,
+          eligibleAgentCount: 2,
+          skippedBusyCount: 0,
+          groups: undefined,
+        }),
+      });
+
+    await ownershipBatchService.openBatch({ mode: LegacyBatchModalMode.Manual });
+    expect(ownershipBatchService.getPanelSnapshot()).toMatchObject({
+      error: OwnershipErrorCode.ResourceBusy,
+      preview: expect.objectContaining({ eligible: false, skippedBusyCount: 2 }),
+    });
+
+    await ownershipBatchService.recheckPreview();
+    expect(previewBatch).toHaveBeenCalledTimes(2);
+    expect(ownershipBatchService.getPanelSnapshot()).toMatchObject({
+      error: undefined,
+      loading: false,
+      loadingItems: false,
+      preview: expect.objectContaining({ eligible: true, planId: 'plan-fresh', eligibleAgentCount: 2 }),
+    });
+  });
 });

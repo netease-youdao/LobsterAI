@@ -1820,3 +1820,59 @@ it('quit prioritizes only owned bound sessions and removes local delays without 
   expect(f.execute).not.toHaveBeenCalled();
   f.bridge.stop(); expect(f.bridge.quittingSessionIds.size).toBe(0);
 });
+
+it('applies cooldown to unchanged server-acknowledged unknown command reconciles and resumes when statusVersion changes', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture();
+    await f.bridge.claim();
+    const saved = f.store.get<InboxEntry>('inbox:command-1')!;
+    const unknownCommand = { ...saved.command, status: 'unknown', statusVersion: '3' };
+    f.store.put('inbox:command-1', { ...saved, state: 'executing', command: unknownCommand });
+    let serverVersion = '3';
+    const reconcilePosts: string[] = [];
+    const original = f.requestApi.getMockImplementation()!;
+    f.requestApi.mockImplementation(async (reqOwner, pathname, init) => {
+      if (pathname.includes('/commands?state=unresolved') || pathname.includes('/commands/unresolved?')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            items: [{ ...f.envelope, command: { ...unknownCommand, statusVersion: serverVersion }, status: 'unknown', statusVersion: serverVersion }],
+            unresolvedItems: [],
+            nextCursor: null,
+            scanComplete: true,
+          },
+        }));
+      }
+      if (pathname.endsWith('/commands/command-1/reconcile')) {
+        reconcilePosts.push(serverVersion);
+        return new Response(JSON.stringify({
+          code: 0,
+          data: { command: { ...unknownCommand, status: 'unknown', statusVersion: serverVersion } },
+        }));
+      }
+      return original(reqOwner, pathname, init);
+    });
+
+    await f.bridge.reconcile();
+    expect(reconcilePosts).toEqual(['3']);
+
+    // Polling again within the 10-minute cooldown with unchanged statusVersion skips redundant POST.
+    await vi.advanceTimersByTimeAsync(60_000);
+    await f.bridge.reconcile();
+    expect(reconcilePosts).toEqual(['3']);
+
+    // Server version change breaks cooldown immediately.
+    serverVersion = '4';
+    await f.bridge.reconcile();
+    expect(reconcilePosts).toEqual(['3', '4']);
+
+    // After the 10-minute cooldown elapses, unchanged version probes once again.
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000 + 1);
+    await f.bridge.reconcile();
+    expect(reconcilePosts).toEqual(['3', '4', '4']);
+    f.bridge.stop();
+  } finally {
+    vi.useRealTimers();
+  }
+});

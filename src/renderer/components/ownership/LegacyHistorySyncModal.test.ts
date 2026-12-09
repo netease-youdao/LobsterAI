@@ -19,6 +19,7 @@ const harness = vi.hoisted(() => ({
   dismissOrClose: vi.fn(async () => undefined),
   commit: vi.fn(async () => null),
   enableWithoutHistory: vi.fn(async () => undefined),
+  recheckPreview: vi.fn(async () => undefined),
   buttons: [] as React.ButtonHTMLAttributes<HTMLButtonElement>[],
 }));
 
@@ -39,6 +40,7 @@ vi.mock('../../services/ownershipBatch', () => ({
     dismissOrClose: harness.dismissOrClose,
     commit: harness.commit,
     enableWithoutHistory: harness.enableWithoutHistory,
+    recheckPreview: harness.recheckPreview,
     switchScope: vi.fn(),
     setCustomizing: vi.fn(),
     toggleAgentGroupSelection: vi.fn(),
@@ -512,5 +514,70 @@ describe('LegacyHistorySyncModal unified enable-both flow', () => {
     expect(html).toContain(i18nService.t('cloudSyncBatchKindAgentBadge'));
     expect(html).toContain(i18nService.t('cloudSyncBatchAgentOnlyOption'));
     expect(html).toContain(i18nService.t('cloudSyncBatchAgentOnlySelected'));
+  });
+
+  test('renders non-contradictory blocked copy, PendingRecovery label, agent blocker attribution with View task, and Recheck button when fully blocked', async () => {
+    const onOpenTask = vi.fn(async () => undefined);
+    harness.panel = {
+      mode: LegacyBatchModalMode.Manual,
+      scope: OwnershipBatchScope.AllLegacy,
+      customizing: false,
+      selectedSessionIds: [],
+      selectedAgentIds: [],
+      loading: false,
+      committing: false,
+      error: OwnershipErrorCode.ResourceBusy,
+      preview: {
+        scope: OwnershipBatchScope.AllLegacy,
+        planId: '',
+        planVersion: '',
+        accountGeneration: '1',
+        expiresAt: Date.now() + 60_000,
+        account: { partition: 'p-1', label: '186****4819', scopeLabel: '个人空间' },
+        isEnterpriseScope: false,
+        eligible: false,
+        reason: OwnershipErrorCode.ResourceBusy,
+        eligibleSessionCount: 0,
+        eligibleSubtaskCount: 0,
+        eligibleAgentCount: 0,
+        deferredAgentCount: 0,
+        skippedBusyCount: 1,
+        skippedIneligibleCount: 0,
+        skippedBusyItems: [
+          {
+            kind: OwnershipTargetKind.Agent,
+            id: 'cyber-cat',
+            title: '赛博铲屎官',
+            agentId: 'cyber-cat',
+            agentName: '赛博铲屎官',
+            reason: OwnershipBatchBusyReason.PendingRecovery,
+            updatedAt: 1000,
+            blockingSessionId: 'sess-blocker-1',
+            blockingSessionTitle: '旧版未确认任务',
+            blockingAgentId: 'main',
+            blockingAgentName: 'Main',
+          },
+        ],
+      },
+    };
+
+    const { html, button } = renderModal(onOpenTask);
+    expect(html).toContain(i18nService.t('cloudSyncBatchBlockedSummaryBusyOnly').replace('{busy}', '1'));
+    expect(html).toContain(i18nService.t('cloudSyncBatchBlockedBusySectionDesc'));
+    expect(html).not.toContain(i18nService.t('cloudSyncBatchSkippedSummaryBusyOnly').replace('{busy}', '1'));
+    expect(html).not.toContain(i18nService.t('cloudSyncBatchSkippedBusySectionDesc'));
+    expect(html).toContain(i18nService.t('cloudSyncBatchBusyReasonPendingRecovery'));
+    expect(html).toContain(i18nService.t('cloudSyncBatchBlockedByTask').replace('{title}', '旧版未确认任务'));
+
+    const viewBtn = button('cloudSyncBatchViewTask');
+    expect(viewBtn).toBeDefined();
+    await (viewBtn?.onClick as unknown as () => Promise<void>)();
+    expect(onOpenTask).toHaveBeenCalledWith('sess-blocker-1');
+    expect(harness.close).toHaveBeenCalledOnce();
+
+    const recheckBtn = button('cloudSyncBatchActionRecheck');
+    expect(recheckBtn).toBeDefined();
+    recheckBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+    expect(harness.recheckPreview).toHaveBeenCalledOnce();
   });
 });

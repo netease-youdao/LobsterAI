@@ -570,3 +570,50 @@ it('retries the remaining legacy input fence after its run settles during the sa
   expect(f.remote.get('inputFence:task')).toBeNull();
   expect(f.remote.get('inputOperation:legacy')).toMatchObject({ phase: 'reconciled' });
 });
+
+it('recovers visible anonymous reconciling sessions while signed in without touching foreign sessions', async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  f.remote.transaction(() => {
+    f.db.prepare("INSERT INTO cowork_sessions VALUES('anon', 'Anon Task', 1, 1, 'idle', 'main', 'provider/old', 'low')").run();
+    f.db.prepare("INSERT INTO cowork_sessions VALUES('foreign', 'Foreign Task', 1, 1, 'idle', 'main', 'provider/old', 'low')").run();
+    f.remote.assignNew('foreign', { userId: 'B', scopeKey: 'personal' }, 'local_create');
+    f.remote.beginRun('anon', 'anon-run');
+    f.remote.put('gatewayRun:anon', { runId: 'gw-anon', remoteRunId: 'anon-run', sessionKey: 'native-anon', gatewayBootId: DSH_REMOTE_BINDING_VERSION });
+    f.remote.updateRun('anon', RemoteRunStatus.Reconciling);
+    f.remote.beginRun('foreign', 'foreign-run');
+    f.remote.put('gatewayRun:foreign', { runId: 'gw-foreign', remoteRunId: 'foreign-run', sessionKey: 'native-foreign', gatewayBootId: DSH_REMOTE_BINDING_VERSION });
+    f.remote.updateRun('foreign', RemoteRunStatus.Reconciling);
+  });
+  f.runtime.querySessionRecovery.mockImplementation(async (sessionId: string) => (
+    sessionId === 'anon'
+      ? f.snapshot({ runId: 'gw-anon', sessionKey: 'native-anon', gatewayBootId: DSH_REMOTE_BINDING_VERSION, status: 'succeeded', hasActiveRun: false })
+      : null
+  ));
+
+  f.service.recovery.gatewayReady();
+  await vi.advanceTimersByTimeAsync(0);
+
+  expect(f.remote.run('anon')?.status).toBe(RemoteRunStatus.Succeeded);
+  expect(f.remote.run('foreign')?.status).toBe(RemoteRunStatus.Reconciling);
+  expect(f.runtime.querySessionRecovery).not.toHaveBeenCalledWith('foreign', expect.anything(), expect.anything(), expect.anything());
+});
+
+it('stops startup retry loops after one attempt when a reconciling run is explicitly bound to retired OpenClaw', async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  f.pendingRun();
+  f.remote.put('gatewayRun:task', {
+    runId: 'gateway-run',
+    remoteRunId: 'original-run',
+    sessionKey: 'agent:main:lobsterai:task',
+    gatewayBootId: 'openclaw-retired-boot-uuid',
+  });
+  f.runtime.querySessionRecovery.mockResolvedValue(null);
+
+  f.service.recovery.gatewayReady();
+  await vi.advanceTimersByTimeAsync(60000);
+
+  expect(f.runtime.querySessionRecovery).toHaveBeenCalledTimes(1);
+  expect(f.remote.run('task')?.status).toBe(RemoteRunStatus.Reconciling);
+});

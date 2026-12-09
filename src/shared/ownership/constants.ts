@@ -66,6 +66,7 @@ export const OwnershipBatchBusyReason = {
   Running: 'running',
   WaitingApproval: 'waiting_approval',
   ActiveCommand: 'active_command',
+  PendingRecovery: 'pending_recovery',
 } as const;
 export type OwnershipBatchBusyReason = typeof OwnershipBatchBusyReason[keyof typeof OwnershipBatchBusyReason];
 

@@ -127,12 +127,12 @@ function mediaDeliveries(content: string, resolve: DeliveryPathResolver): string
 export function declaredArtifactFiles(content: string, cwd: string | undefined, resolve: DeliveryPathResolver, visibleOnly = false): RemoteFileDelivery[] {
   const declarations = new Map<string, RemoteFileDelivery>();
   for (const filePath of mediaDeliveries(content, resolve)) declarations.set(filePath, { filePath, kind: RemoteFileDeliveryKind.Media });
-  const markdownLink = /(?<![!\\])(!?)\[[^\]\r\n]*\]\(\s*(?:<([^>\r\n]+)>|([^\s)]+))(?:\s+["'][^"'\r\n]*["'])?\s*\)/gu;
+  const markdownLink = /(?<![!\\])(!?)\[[^\]\r\n]*\]\(\s*(?:<([^>\r\n]+)>|(file:\/\/[^\r\n)"<>]+?)|([^\s)]+))(?:\s+["'][^"'\r\n]*["'])?\s*\)/giu;
   const visibleRelativeLinks = new Set(cwd
     ? [...relativeDeliveryText(content).matchAll(markdownLink)].map(match => match[0]) : []);
   for (const match of (visibleOnly ? relativeDeliveryText(content) : withoutCode(content)).matchAll(markdownLink)) {
     if (declarations.size >= MAX_DELIVERED_FILES) break;
-    const target = match[2] || match[3];
+    const target = match[2] || match[3] || match[4];
     const filePath = resolve(target, true, visibleRelativeLinks.has(match[0]) ? cwd : undefined);
     if (!filePath || match[1] && !IMAGE_DELIVERY_EXTENSIONS.has(filePath.match(/\.[^./\\]+$/u)?.[0].toLowerCase() || '')) continue;
     if (!declarations.has(filePath)) declarations.set(filePath, { filePath, kind: RemoteFileDeliveryKind.Link });

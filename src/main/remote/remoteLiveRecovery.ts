@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3';
 
 import type { RemoteAvailabilityStore } from './remoteAvailabilityStore';
 import type { RemoteLiveCandidate } from './remoteLiveCandidates';
-import { RemoteLiveEncoderVersion } from './remoteLiveMetadata';
+import { isLiveIdentityValid, RemoteLiveEncoderVersion } from './remoteLiveMetadata';
 import type { LiveToolSource } from './remoteLiveProjection';
 import { assertRemoteSidecarHeadroom } from './remoteSidecarHeadroom';
 
@@ -45,16 +45,18 @@ export class RemoteLiveRecovery {
     const result: RecoveryCandidate[] = [];
     for (const row of [...rows, ...tools.map(tool => ({ object_key: `tool:${tool.tool_id}`, repair: true }))]) {
       const colon = row.object_key.indexOf(':'), kind = row.object_key.slice(0, colon), id = row.object_key.slice(colon + 1);
-      if (!/^[A-Za-z0-9_-]{1,64}$/u.test(id)) continue;
       if (kind === 'message') {
+        if (!isLiveIdentityValid(id)) continue;
         const source = prepare(core, `SELECT r.revision,m.sequence AS position FROM remote_live_revisions r
           JOIN cowork_messages m ON m.session_id=r.session_id AND m.id=r.object_id
           WHERE r.session_id=? AND r.object_id=? AND r.deleted=0`).get(localId, id) as { revision: number; position: number } | undefined;
         if (source) result.push({ object_id: id, kind, ...source });
       } else if (kind === 'tool') {
+        const repair = 'repair' in row;
+        if (repair ? !isLiveIdentityValid(id) : !id || Buffer.byteLength(id) > 32768) continue;
         const source = prepare(core, 'SELECT revision FROM remote_live_tools WHERE session_id=? AND tool_id=?')
           .get(localId, id) as { revision: number } | undefined;
-        if (source) result.push({ object_id: id, kind, revision: source.revision, position: 0, ...('repair' in row ? { repair: true } : {}) });
+        if (source) result.push({ object_id: id, kind, revision: source.revision, position: 0, ...(repair ? { repair: true } : {}) });
       }
     }
     const merged = new Map<string, RecoveryCandidate>();

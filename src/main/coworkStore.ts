@@ -1836,10 +1836,17 @@ export class CoworkStore {
       } else {
         delete sanitized.toolUseId;
       }
+      if (typeof sanitized.toolCallId === 'string' && sanitized.toolCallId.trim()) {
+        sanitized.toolCallId = deriveForkToolUseId(forkSessionId, sanitized.toolCallId);
+      } else {
+        delete sanitized.toolCallId;
+      }
       delete sanitized.mediaStatusDetails;
       delete sanitized.pendingApproval;
       delete sanitized.requestId;
       delete sanitized.runId;
+      delete sanitized.remoteRunId;
+      delete sanitized.remoteCommandId;
       delete sanitized.turnToken;
       delete sanitized.openClawRunId;
       delete sanitized.openClawSessionKey;

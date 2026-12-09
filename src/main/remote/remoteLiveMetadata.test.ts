@@ -86,9 +86,18 @@ describe('bounded live metadata', () => {
     expect(result.blocks(row)[0].text).toBe(row.content);
   });
 
-  it.each(['remoteRunId', 'remoteCommandId', 'toolUseId', 'toolCallId'])('rejects invalid %s without truncating or inventing an identity', key => {
+  it.each(['remoteRunId', 'remoteCommandId'])('rejects invalid %s without truncating or inventing an identity', key => {
     for (const value of ['x'.repeat(65), 'id/private', 42, { id: 'run' }])
       expect(() => normalize({ [key]: value })).toThrow(ErrorCode.IdentityInvalid);
+    expect(normalize({ [key]: 'x'.repeat(64) }).metadata[key]).toBe('x'.repeat(64));
+  });
+
+  it.each(['toolUseId', 'toolCallId'])('rejects invalid or unsupported %s without truncating or inventing an identity', key => {
+    for (const value of [42, { id: 'run' }])
+      expect(() => normalize({ [key]: value })).toThrow(ErrorCode.IdentityInvalid);
+    for (const value of ['x'.repeat(65), 'id/private', 'tool_search_code:call_00_d37CuMp8dSGdTWSCutK58240:lobsterai_image_generate:1'])
+      expect(() => normalize({ [key]: value })).toThrow(ErrorCode.ToolIdentityUnsupported);
+    expect(() => normalize({ remoteRunId: 'bad/run', [key]: 'tool_search_code:call_00_1:img:1' })).toThrow(ErrorCode.IdentityInvalid);
     expect(normalize({ [key]: 'x'.repeat(64) }).metadata[key]).toBe('x'.repeat(64));
     expect(liveMetadataToolId({ toolUseId: null, toolCallId: 'fallback' }, 'message')).toBe('fallback');
     expect(() => liveMetadataToolId({}, 'bad/id')).toThrow(ErrorCode.IdentityInvalid);

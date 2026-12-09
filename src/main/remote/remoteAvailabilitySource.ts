@@ -69,9 +69,13 @@ export function initializeAvailabilitySource(db: Database.Database): void {
     replaceCoreTrigger(db, `CREATE TRIGGER remote_live_message_${operation.toLowerCase()} AFTER ${operation} ON cowork_messages BEGIN
       INSERT INTO remote_live_revisions VALUES(${ref}.session_id,${ref}.id,1,${operation === 'DELETE' ? 1 : 0})
       ON CONFLICT(session_id,object_id) DO UPDATE SET revision=revision+1,deleted=excluded.deleted;
-      ${operation === 'DELETE' ? `INSERT INTO remote_control_revisions VALUES(OLD.session_id,1) ON CONFLICT(session_id) DO UPDATE SET revision=revision+1;
+      ${operation === 'INSERT'
+        ? "DELETE FROM remote_control_pending WHERE session_id=NEW.session_id AND object_key='message.deleted:'||NEW.id;"
+        : operation === 'DELETE'
+          ? `INSERT INTO remote_control_revisions VALUES(OLD.session_id,1) ON CONFLICT(session_id) DO UPDATE SET revision=revision+1;
         INSERT INTO remote_control_pending SELECT OLD.session_id,'message.deleted:'||OLD.id,revision FROM remote_control_revisions WHERE session_id=OLD.session_id
-        ON CONFLICT(session_id,object_key) DO UPDATE SET revision=excluded.revision;` : ''} END;`);
+        ON CONFLICT(session_id,object_key) DO UPDATE SET revision=excluded.revision;`
+          : ''} END;`);
     replaceCoreTrigger(db, `CREATE TRIGGER remote_control_session_${operation.toLowerCase()} AFTER ${operation} ON cowork_sessions BEGIN
       INSERT INTO remote_control_revisions VALUES(${ref}.id,1)
       ON CONFLICT(session_id) DO UPDATE SET revision=revision+1; END;`);

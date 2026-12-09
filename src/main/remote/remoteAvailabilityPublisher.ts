@@ -12,7 +12,7 @@ import { availabilitySourceHealth, recordAvailabilityObjectHealth } from './remo
 import { type ControlReconciliationPage,RemoteAvailabilityReconcile } from './remoteAvailabilityReconcile';
 import { availabilityControlSnapshot,type ControlSnapshot } from './remoteAvailabilitySource';
 import { AvailabilityReadState, type AvailabilityRequest, type AvailabilitySession, RemoteAvailabilityStore, ReplyModelDisplayVersion } from './remoteAvailabilityStore';
-import { RemoteDeletionSyncKind } from './remoteDeletionSyncPolicy';
+import { RemoteDeletionProtocol, RemoteDeletionSyncKind } from './remoteDeletionSyncPolicy';
 import { hasRemoteDeletionAdoption, matchesRemoteDeletionAdoption, readRemoteDeletionSync, reconcileRemoteDeletionSync, rememberRemoteDeletionAdoption, type RemoteDeletionSyncContext } from './remoteDeletionSyncState';
 import { ensureDesktopInputJobs } from './remoteDesktopInputJobs';
 import { type HistoryContext, type HistoryOperation,HistoryPreparation } from './remoteHistoryStore';
@@ -527,14 +527,40 @@ export class RemoteAvailabilityPublisher {
     const state = this.ledger.session(context.scope, row.local_id);
     const classification = reconcileRemoteDeletionSync(this.deps.store, row.local_id, this.deletionContext(context, row, state));
     if (classification.kind === RemoteDeletionSyncKind.Blocked) throw new Error(classification.reason);
-    if (classification.kind === RemoteDeletionSyncKind.ControlDelete) return true;
-    if (classification.kind === RemoteDeletionSyncKind.Settled || classification.kind === RemoteDeletionSyncKind.LegacyDelete) {
-      this.failures.delete(`${context.scope}:control:${row.local_id}`);
-      if (classification.kind === RemoteDeletionSyncKind.Settled) {
-        // Core ACK can commit before sidecar cleanup. Finish that exact sealed operation after a restart.
-        return !!state && this.ledger.pending(context.scope, 'control', row.local_id).some(request => request.pathname === '/control/facts/batches'
-          && request.body.facts.some((fact: { eventType: string }) => fact.eventType === 'session.deleted'));
+    if (classification.kind === RemoteDeletionSyncKind.ControlDelete) {
+      if (this.deps.store.isExecutionDeletionClosed(row.local_id)) {
+        // Remote execution deletion already closed this stream; await its completion receipt instead of sealing control_facts.
+        this.failures.delete(`${context.scope}:control:${row.local_id}`);
+        return false;
       }
+      return true;
+    }
+    if (classification.kind === RemoteDeletionSyncKind.Settled || classification.kind === RemoteDeletionSyncKind.LegacyDelete) {
+      if (classification.kind === RemoteDeletionSyncKind.Settled) {
+        if (classification.protocol === RemoteDeletionProtocol.Execution) {
+          if (state && state.sessionId === row.session_id) {
+            this.ledger.retireDeletedSession(context.scope, row.local_id);
+          }
+          this.failures.delete(`${context.scope}:control:${row.local_id}`);
+          return false;
+        }
+        if (classification.protocol === RemoteDeletionProtocol.Control && state) {
+          // Core ACK can commit before sidecar cleanup. Finish that exact sealed operation after a restart.
+          const pendingDelete = this.ledger.pending(context.scope, 'control', row.local_id)
+            .find(request => request.pathname === '/control/facts/batches'
+              && request.body.facts.some((fact: { eventType: string }) => fact.eventType === 'session.deleted'));
+          if (pendingDelete) {
+            if (this.ledger.stepReceipt(pendingDelete)) {
+              this.failures.delete(`${context.scope}:control:${row.local_id}`);
+            }
+            return true;
+          }
+          if (state.sessionId === row.session_id) {
+            this.ledger.retireDeletedSession(context.scope, row.local_id);
+          }
+        }
+      }
+      this.failures.delete(`${context.scope}:control:${row.local_id}`);
     }
     return false;
   }
@@ -982,7 +1008,8 @@ export class RemoteAvailabilityPublisher {
     }
     const deletion = !request || request.body.facts.some((fact: any) => fact.eventType === 'session.deleted')
       ? availabilityDeletion(this.deps.store, context, state, this.ledger.operationReceipt(state.operationId)) : null;
-    if (!request && deletion?.availabilityAck) return;
+    if (deletion && this.deps.store.isExecutionDeletionClosed(state.localId)) return;
+    if (!request && (deletion?.availabilityAck || deletion?.completionReceipt)) return;
     if (!request && deletion) {
       const batchId = randomUUID(), factSeq = String(BigInt(state.factSeq) + 1n);
       request = this.save(context, state, batchId, 'control', '/control/facts/batches', {
@@ -1062,6 +1089,7 @@ export class RemoteAvailabilityPublisher {
       }
       if (state.taskCreditsRecoveryBatchId === request!.key) delete state.taskCreditsRecoveryBatchId;
       this.ledger.saveSession(state); this.ledger.complete(request!.key);
+      if (deletes) this.ledger.retireDeletedSession(context.scope, state.localId);
       this.ledger.recordProgress(context.scope, state.localId, 'control');
     })());
     telemetry.emit(SyncTelemetry.Event.Acknowledged, { operationId: request.body.batchId,
@@ -1560,7 +1588,9 @@ export class RemoteAvailabilityPublisher {
               .get(context.scope, row.local_id, objectKey);
             const retryRejected = sameSource && acknowledged.result.state === 'rejected' && !!fault;
             if (sameSource && !repairModelLabel && !repairAnnotation && !repairTool && !retryRejected) {
-              recordAvailabilityObjectHealth(this.deps.store, context.scope, row.local_id, objectKey, String(candidate.revision), acknowledged.result.representation || 'unknown');
+              const representation = acknowledged.result.representation
+                || (acknowledged.result.state === 'local_only' ? 'local_only' : 'unknown');
+              recordAvailabilityObjectHealth(this.deps.store, context.scope, row.local_id, objectKey, String(candidate.revision), representation);
               continue;
             }
             if (this.ledger.hasPendingObject(context.scope, row.local_id, candidate.kind, candidate.object_id)) continue;
@@ -1604,6 +1634,7 @@ export class RemoteAvailabilityPublisher {
             if (!projection) {
               this.ledger.skipObject(context.scope, row.local_id, objectKey, String(candidate.revision));
               recordAvailabilityObjectHealth(this.deps.store, context.scope, row.local_id, objectKey, String(candidate.revision), 'local_only');
+              this.failures.delete(key);
               telemetry.emit(SyncTelemetry.Event.Stage, { stage: SyncTelemetry.Stage.Projection, outcome: SyncTelemetry.Outcome.Skipped,
                 objectId: candidate.object_id, objectRevision: String(candidate.revision), reason: SyncTelemetry.Reason.LocalOnly });
               continue;

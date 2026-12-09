@@ -6,7 +6,7 @@ import type { RemoteOwner } from '../../shared/remote/constants';
 import type { LanguageType } from '../i18n';
 import { payloadHash, sameOwner, serverPayloadHash, stableJson } from './canonical';
 import { type ArtifactProjectionJob, projectRemoteArtifacts, type RemoteArtifactProjection } from './remoteArtifactProjection';
-import { liveMetadataToolId, normalizeLiveMetadata, RemoteLiveEncodingError, RemoteLiveEncodingLimits, RemoteLiveMetadataMode } from './remoteLiveMetadata';
+import { isLiveIdentityValid, liveMetadataToolId, type NormalizedLiveMetadata, normalizeLiveMetadata, RemoteLiveEncodingError, RemoteLiveEncodingLimits, RemoteLiveMetadataMode } from './remoteLiveMetadata';
 import { replyInputModel, replyMessageModelLabel, replyModelLabel, type ReplyModelPresetNames } from './remoteReplyModel';
 import { redactReplyText, replyToolState } from './remoteReplyProjection';
 import { hasTaskUsageRunOrigin, isInheritedTaskUsage, readTaskUsageState, taskUsageForkAt, taskUsageVisible } from './remoteTaskCredits';
@@ -34,10 +34,18 @@ export function projectLiveMessage(db: Database.Database, input: LiveProjectionI
     if (!row || !['user', 'assistant', 'system', 'tool_use', 'tool_result'].includes(row.type)) return null;
     // Missing source bytes cannot be reported as a truthful canonical public-content size.
     if (row.content_bytes > RemoteLiveEncodingLimits.ContentBytes) throw new Error(RemoteLiveEncodingError.ContentSizeUnknown);
-    const normalized = normalizeLiveMetadata(row.metadata, row.metadata_bytes, RemoteLiveMetadataMode.Message, row, input.annotationLanguage, input.taskCreditsSupported);
+    const isToolMessage = row.type === 'tool_use' || row.type === 'tool_result';
+    let normalized: NormalizedLiveMetadata;
+    try {
+      normalized = normalizeLiveMetadata(row.metadata, row.metadata_bytes, RemoteLiveMetadataMode.Message, row, input.annotationLanguage, input.taskCreditsSupported);
+    } catch (error) {
+      // Legacy nested or provider-specific tool call IDs cannot enter the wire contract; drop the process step as local_only.
+      if (isToolMessage && error instanceof Error && error.message === RemoteLiveEncodingError.ToolIdentityUnsupported) return null;
+      throw error;
+    }
     const metadata = normalized.metadata;
     if (!normalized.isPublic(row)) return null;
-    const toolSource = row.type === 'tool_use' || row.type === 'tool_result'
+    const toolSource = isToolMessage
       ? { messageId: row.id, toolId: liveMetadataToolId(metadata, row.id), sourceRevision: input.revision } : undefined;
     const readState = (key: string): any => {
       const value = db.prepare('SELECT value FROM remote_state WHERE key=?').get(key) as { value: string } | undefined;
@@ -49,7 +57,12 @@ export function projectLiveMessage(db: Database.Database, input: LiveProjectionI
       ? readState(`inbox:${targetHistory.targetId}:${metadata.remoteCommandId}`) || readState(`inbox:${metadata.remoteCommandId}`) : null;
     const foreignMessage = foreign.has(metadata.remoteRunId)
       || !!(targetHistory?.targetId && metadata.remoteCommandId && !metadata.remoteRunId && command?.targetId !== targetHistory.targetId);
-    const runId = metadata.remoteRunId && !foreign.has(metadata.remoteRunId) ? metadata.remoteRunId : null;
+    const forkedAt = taskUsageForkAt(db, input.localId);
+    const inheritedFromFork = isInheritedTaskUsage(row.created_at, forkedAt);
+    const ownRun = (id: string): boolean => readState(`run:${input.localId}`)?.runId === id
+      || !!readState(`runHistory:${input.localId}:${id}`);
+    const inheritedRun = inheritedFromFork && !!metadata.remoteRunId && !ownRun(metadata.remoteRunId);
+    const runId = metadata.remoteRunId && !foreign.has(metadata.remoteRunId) && !inheritedRun ? metadata.remoteRunId : null;
     if (runId && readState(`runPublished:${runId}`) === false) return null;
     let content = redactReplyText(row.content || '');
     const prepared = runId ? readState(`inputRun:${runId}`) : null;
@@ -75,7 +88,7 @@ export function projectLiveMessage(db: Database.Database, input: LiveProjectionI
     const originalBytes = Buffer.byteLength(stableJson(blocks));
     const omitted = normalized.publicFieldsOmitted || originalBytes > RemoteLiveEncodingLimits.InlineBytes;
     let usageVisible = false;
-    if (input.taskCreditsSupported && row.type === 'user' && metadata.turnUsage && !isInheritedTaskUsage(row.created_at, taskUsageForkAt(db, input.localId))) {
+    if (input.taskCreditsSupported && row.type === 'user' && metadata.turnUsage && !inheritedFromFork) {
       try { usageVisible = taskUsageVisible(metadata, readTaskUsageState(db, `syncTargetHistory:${input.localId}`),
         key => readTaskUsageState(db, key), id => hasTaskUsageRunOrigin(db, input.localId, id)); } catch { /* Invalid optional attribution cannot expose a usage snapshot. */ }
     }
@@ -108,6 +121,7 @@ export function projectLiveMessage(db: Database.Database, input: LiveProjectionI
 function projectLiveTool(db: Database.Database, input: LiveProjectionInput): LiveProjection | null {
   const revision = db.prepare('SELECT revision FROM remote_live_tools WHERE session_id=? AND tool_id=?').get(input.localId, input.objectId) as { revision: number } | undefined;
   if (!revision || String(revision.revision) !== input.revision) return null;
+  if (!isLiveIdentityValid(input.objectId)) return null;
   // Select sizes before payloads; at most 256 KiB is parsed across all 16 candidate sources.
   const rows = db.prepare(`SELECT m.id,m.type,m.created_at,m.sequence,octet_length(m.metadata) AS metadata_bytes
     FROM remote_live_tool_sources t JOIN cowork_messages m ON m.id=t.message_id AND m.session_id=t.session_id
@@ -135,7 +149,10 @@ function projectLiveTool(db: Database.Database, input: LiveProjectionInput): Liv
   if (!name) for (const row of rows.slice(1)) { name = readMetadata(row).toolName; if (name) break; }
   if (typeof name !== 'string' || !name) throw new Error(RemoteLiveEncodingError.ToolIdentityMissing);
   const read = (key: string): any => { const row = db.prepare('SELECT value FROM remote_state WHERE key=?').get(key) as { value: string } | undefined; return row ? JSON.parse(row.value) : null; };
-  const runId = metadata.remoteRunId || null;
+  const inheritedToolRun = isInheritedTaskUsage(latest.created_at, taskUsageForkAt(db, input.localId))
+    && !!metadata.remoteRunId && read(`run:${input.localId}`)?.runId !== metadata.remoteRunId
+    && !read(`runHistory:${input.localId}:${metadata.remoteRunId}`);
+  const runId = !inheritedToolRun ? metadata.remoteRunId || null : null;
   if (runId && (read(`runPublished:${runId}`) === false || (read(`syncTargetHistory:${input.localId}`)?.runIds || []).includes(runId))) return null;
   const status = replyToolState(latest.type, metadata);
   const payload: Record<string, any> = { toolCallId: input.objectId, runId, name: redactReplyText(name).slice(0, 128).replace(/[\uD800-\uDBFF]$/u, ''),

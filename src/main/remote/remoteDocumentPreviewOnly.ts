@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 
 import type { RemoteOwner } from '../../shared/remote/constants';
+import { RemoteFileReason } from '../../shared/remote/files';
 import { captureRemoteFileSnapshot, remoteFileCacheDirectory, type RemoteFileSnapshot } from './remoteFileSnapshots';
 import { RemoteWorkerFile, remoteWorkerPath } from './remoteWorkerPath';
 
@@ -120,10 +121,17 @@ export async function captureDocumentPreviewOnly(name: string, snapshot: RemoteF
       }
       return documentRasterPdf(pages);
     };
-    const pdf = await Promise.race([render(), new Promise<never>((_, reject) => {
-      timeout = setTimeout(() => reject(new Error('Document preview timed out')), 45_000);
-      guard = setInterval(() => { try { context.assert(); } catch (error) { reject(error); } }, 100);
-    })]);
+    let pdf: Buffer | undefined;
+    try {
+      pdf = await Promise.race([render(), new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error('Document preview timed out')), 45_000);
+        guard = setInterval(() => { try { context.assert(); } catch (error) { reject(error); } }, 100);
+      })]);
+    } catch (error) {
+      context.assert();
+      if (error instanceof Error && error.message === RemoteFileReason.Access) throw error;
+      return;
+    }
     if (!pdf || pdf.length > maxBytes) return;
     context.assert();
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'lobster-document-preview-'));

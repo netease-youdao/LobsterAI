@@ -16,13 +16,18 @@ import type {
   OwnershipAccount, OwnershipCommitRequest, OwnershipCommitResult, OwnershipDetail, OwnershipDisplay,
   OwnershipPreview, OwnershipPreviewRequest, OwnershipResources, OwnershipResult, OwnershipTarget, OwnershipTaskSync,
 } from '../shared/ownership/types';
-import { type RemoteOwner,RemoteRunStatus } from '../shared/remote/constants';
+import type { RemoteOwner } from '../shared/remote/constants';
 import { type AgentOwnerStore, sessionVisibilitySql } from './agentOwnership';
 import {
-type OwnershipAssociationReceipt,   OwnershipAssociationStore, type OwnershipManifest,
+  type OwnershipAssociationReceipt, OwnershipAssociationStore, type OwnershipManifest,
 } from './ownershipAssociationStore';
 import { applyPublicationConfirmation, dirtyPublicationConfirmation, isPublicationConfirmationCandidate, type PublicationConfirmation, type PublicationTarget, readPublicationConfirmation } from './ownershipPublication';
-import { resolveLegacyDashboardChildAgentId, resolveSubagentExecutionAgentId } from './ownershipScopeResolver';
+import {
+  assertOwnershipResourcesIdle,
+  OwnershipAssociationError as ScopeAssociationError,
+  resolveLegacyDashboardChildAgentId,
+  resolveSubagentExecutionAgentId,
+} from './ownershipScopeResolver';
 import { payloadHash, sameOwner, stableJson } from './remote/canonical';
 import { RemotePublicationKind } from './remote/remotePublicationOrigins';
 import type { RemoteStore, SessionOwnershipRecord } from './remote/remoteStore';
@@ -72,13 +77,8 @@ interface Scope {
 }
 interface Plan { preview: OwnershipPreview; owner: RemoteOwner; scope: Scope }
 
-const terminalRuns = new Set<string>([
-  RemoteRunStatus.Succeeded, RemoteRunStatus.Failed, RemoteRunStatus.Cancelled, RemoteRunStatus.Interrupted,
-]);
 const SubagentTerminalStatus = { Done: 'done', Error: 'error' } as const;
 const completeSubagentRuns = new Set<string>(Object.values(SubagentTerminalStatus));
-const completeInbox = new Set(['applied', 'rejected']);
-const completeCommands = new Set(['applied', 'rejected', 'expired']);
 const fail = (code: OwnershipErrorCode): never => { throw new OwnershipAssociationError(code); };
 const logBlocked = (reason: AssociationBlockReason): void => {
   try { console.warn('[Ownership] Association blocked', { reason }); }
@@ -392,38 +392,22 @@ export class OwnershipAssociationService {
   }
 
   private assertIdle(scope: Scope): void {
-    const sessions = new Set(scope.resources.sessionIds);
-    const agents = new Set(scope.resources.agentIds);
-    if (scope.target.kind === OwnershipTargetKind.Agent) {
-      // A source may not have materialized a subagent run yet. Its configured target
-      // reservation and active sessions still prevent changing the target's owner.
-      const sources = this.remote.db.prepare('SELECT id,subagent_allow_agent_ids FROM agents').all() as
-        Array<{ id: string; subagent_allow_agent_ids: string | null }>;
-      for (const source of sources) {
-        let allowed: unknown;
-        try { allowed = JSON.parse(source.subagent_allow_agent_ids || '[]'); } catch { return fail(OwnershipErrorCode.ResourceBusy); }
-        if (!Array.isArray(allowed)) return fail(OwnershipErrorCode.ResourceBusy);
-        if (!allowed.includes(scope.agentId)) continue;
-        agents.add(source.id);
-        const sourceSessions = this.remote.db.prepare('SELECT id FROM cowork_sessions WHERE agent_id=?').all(source.id) as { id: string }[];
-        sourceSessions.forEach(session => sessions.add(session.id));
-      }
-    }
-    if (this.deps.isBusy?.({ agentIds: sorted(agents), sessionIds: sorted(sessions) })) fail(OwnershipErrorCode.ResourceBusy);
-    for (const id of sessions) {
-      const task = this.session(id);
-      if (!task || task.status === RemoteRunStatus.Running) fail(OwnershipErrorCode.ResourceBusy);
-      const run = this.remote.run(id);
-      if (run && !terminalRuns.has(run.status)) fail(OwnershipErrorCode.ResourceBusy);
-      const approvals = [...this.remote.entries<Record<string, unknown>>(`approval:${id}:`),
-        ...this.remote.entries<Record<string, unknown>>(`localApprovalBlocker:${id}:`)];
-      if (approvals.some(row => row.value.status === 'pending')) fail(OwnershipErrorCode.ResourceBusy);
-    }
-    for (const { value } of this.remote.entries<any>('inbox:')) {
-      const id = value.localSessionId;
-      const agentId = value.executionTarget?.agentId ?? value.command?.request?.payload?.agentId;
-      if ((sessions.has(id) || agents.has(agentId))
-        && (!completeInbox.has(value.state) || !completeCommands.has(value.command?.status))) fail(OwnershipErrorCode.ResourceBusy);
+    const retainedSessionIds = scope.target.kind === OwnershipTargetKind.Agent
+      ? new Set(scope.retained.map(session => session.id))
+      : undefined;
+    try {
+      assertOwnershipResourcesIdle(
+        this.remote,
+        scope.target.kind,
+        scope.agentId,
+        scope.resources,
+        this.deps.isBusy,
+        undefined,
+        retainedSessionIds,
+      );
+    } catch (error) {
+      if (error instanceof ScopeAssociationError) return fail(error.code);
+      throw error;
     }
   }
 

@@ -22,6 +22,7 @@ import { DSH_REMOTE_BINDING_VERSION } from '../libs/dsh/dshRemoteTurnEvidence';
 import { type OwnershipOperationGate, ownershipOperationGate } from '../ownershipOperationGate';
 import { payloadHash, sameOwner } from './canonical';
 import { inputOperationKey, type InputPreparationService, type LocalPreparedInput, preparedThinkingLevel } from './inputPreparationService';
+import { classifyPersistedRunBinding, type PersistedGatewayRunBinding } from './legacyRunEvidence';
 import { RemoteAgentError, remoteAgentFailure } from './remoteAgentCatalog';
 import { RemoteApprovalError } from './remoteApproval';
 import type { InboxEntry, RemoteCommand } from './remoteBridge';
@@ -226,11 +227,21 @@ export class SessionCommandService {
         return !current || terminal.has(current.status);
       }
       // The desktop already consumed the completed stream. Only DSH recovery needs transcript replay.
+      let queryFailed = false;
+      let timedOut = false;
       const snapshot = await Promise.race([
         (isDsh && !confirmingCompletion
           ? this.runtime.querySessionRecovery(sessionId, gatewayRunId, fence?.gatewayProcessPid, assertQueryCurrent)
-          : this.runtime.querySessionRecovery(sessionId, gatewayRunId, fence?.gatewayProcessPid)).catch((): null => null),
-        new Promise<null>(resolve => { timeout = setTimeout(() => resolve(null), 4500); }),
+          : this.runtime.querySessionRecovery(sessionId, gatewayRunId, fence?.gatewayProcessPid)).catch((): null => {
+          queryFailed = true;
+          return null;
+        }),
+        new Promise<null>(resolve => {
+          timeout = setTimeout(() => {
+            timedOut = true;
+            resolve(null);
+          }, 4500);
+        }),
       ]);
       if (!snapshot) {
         // Retired OpenClaw local model-switch fences have no tool side effects and cannot be queried on DSH.
@@ -257,6 +268,23 @@ export class SessionCommandService {
           const current = this.store.remote.run(sessionId);
           return !this.store.remote.get(`inputFence:${sessionId}`) && (!current || terminal.has(current.status));
         }
+        const sessionNativeId = this.store.getSession(sessionId, 0)?.claudeSessionId;
+        remoteLogMessage('debug', '[SessionCommand] Recovery query returned no snapshot', {
+          sessionId,
+          runId: run?.runId ?? null,
+          runStatus: run?.status ?? null,
+          bindingKind: run
+            ? classifyPersistedRunBinding(
+              mapping as PersistedGatewayRunBinding | null,
+              run.runId,
+              sessionNativeId,
+              typeof sessionNativeId === 'string',
+            )
+            : null,
+          hasInputFence: Boolean(fence),
+          queryFailed,
+          timedOut,
+        });
         return false;
       }
       if (generation !== this.ownershipOptions.getGeneration?.()

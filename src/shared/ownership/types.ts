@@ -109,6 +109,10 @@ export interface OwnershipBatchSkippedBusyItem {
   agentName: string;
   reason: OwnershipBatchBusyReason;
   updatedAt: number;
+  blockingSessionId?: string;
+  blockingSessionTitle?: string;
+  blockingAgentId?: string;
+  blockingAgentName?: string;
 }
 export interface OwnershipBatchSkippedIneligibleItem {
   kind: OwnershipTargetKind;

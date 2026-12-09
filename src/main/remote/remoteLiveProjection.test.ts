@@ -189,10 +189,35 @@ describe('live projections with bounded metadata', () => {
   });
 
   it('does not truncate malformed source identities or return stale source evidence', () => {
-    const f = fixture(); f.message({ toolCallId: 'x'.repeat(65) });
+    const f = fixture(); f.message({ remoteRunId: 'x'.repeat(65) });
+    expect(() => projectLiveMessage(f.db, f.input)).toThrow(ErrorCode.IdentityInvalid);
+    f.db.prepare('UPDATE cowork_messages SET metadata=? WHERE id=?').run(JSON.stringify({ toolCallId: 42 }), 'message');
     expect(() => projectLiveMessage(f.db, f.input)).toThrow(ErrorCode.IdentityInvalid);
     f.db.prepare('UPDATE remote_live_revisions SET revision=3').run();
     expect(projectLiveMessage(f.db, f.input)).toBeNull();
+  });
+
+  it('drops tool process records with unsupported tool call identities as local_only while preserving inputs and outputs', () => {
+    const f = fixture();
+    const nestedId = 'tool_search_code:call_00_d37CuMp8dSGdTWSCutK58240:lobsterai_image_generate:1';
+    f.message({}, 'user', 'Generate a poster', 'u1', 1);
+    f.message({ toolUseId: nestedId, toolName: 'lobsterai_image_generate' }, 'tool_use', '', 't1', 2);
+    f.message({ toolCallId: 'x'.repeat(65), isFinal: true }, 'tool_result', 'Saved.', 't2', 3);
+    f.message({}, 'assistant', 'Poster is ready.', 'a1', 4);
+    f.db.prepare('INSERT INTO remote_live_tools VALUES(?,?,2)').run('local', nestedId);
+    f.db.prepare('INSERT INTO remote_live_tool_sources VALUES(?,?,?)').run('local', 't1', nestedId);
+
+    expect(projectLiveMessage(f.db, { ...f.input, objectId: 'u1' })?.payload.blocks[0].text).toBe('Generate a poster');
+    expect(projectLiveMessage(f.db, { ...f.input, objectId: 't1' })).toBeNull();
+    expect(projectLiveMessage(f.db, { ...f.input, objectId: 't2' })).toBeNull();
+    expect(projectLiveMessage(f.db, { ...f.input, objectKind: 'tool', objectId: nestedId })).toBeNull();
+    expect(projectLiveMessage(f.db, { ...f.input, objectId: 'a1' })?.payload.blocks[0].text).toBe('Poster is ready.');
+
+    // Invalid run identity or non-tool message with unsupported tool metadata must still fail loudly.
+    f.db.prepare('UPDATE cowork_messages SET metadata=? WHERE id=?').run(JSON.stringify({ remoteRunId: 'bad/run', toolUseId: nestedId }), 't1');
+    expect(() => projectLiveMessage(f.db, { ...f.input, objectId: 't1' })).toThrow(ErrorCode.IdentityInvalid);
+    f.db.prepare('UPDATE cowork_messages SET metadata=? WHERE id=?').run(JSON.stringify({ toolUseId: nestedId }), 'a1');
+    expect(() => projectLiveMessage(f.db, { ...f.input, objectId: 'a1' })).toThrow(ErrorCode.ToolIdentityUnsupported);
   });
 
   it('preserves the existing character-based tool name display policy for long Unicode names', () => {
@@ -226,6 +251,30 @@ describe('live projections with bounded metadata', () => {
       await expect(job.project(f.db, f.input)).rejects.toThrow(ErrorCode.RawMetadataBudget);
       expect(f.db.prepare('SELECT metadata FROM cowork_messages').get()).toEqual({ metadata: raw });
     } finally { clearInterval(heartbeat); job.cancel(); }
+  });
+
+  it('omits inherited parent remoteRunId and remoteCommandId on forked messages while keeping runs owned by the fork', () => {
+    const f = fixture();
+    f.db.exec('CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,forked_at INTEGER); INSERT INTO cowork_sessions VALUES(\'local\',10);');
+    // Inherited message (created_at=1 <= forked_at=10) still carrying parent remoteRunId/remoteCommandId.
+    f.message({ remoteRunId: 'parent-run', remoteCommandId: 'parent-cmd' }, 'user', 'Inherited prompt', 'inherited-msg', 1);
+    const inherited = projectLiveMessage(f.db, { ...f.input, objectId: 'inherited-msg', revision: '2' })!;
+    expect(inherited.payload.runId).toBeNull();
+    expect(inherited.payload.commandId).toBeNull();
+
+    // Inherited tool message (created_at=1 <= forked_at=10) carrying parent remoteRunId.
+    f.message({ remoteRunId: 'parent-run', toolUseId: 'call', toolName: 'Read' }, 'tool_result', 'ok', 'inherited-tool', 2);
+    f.bindTool('inherited-tool');
+    const inheritedTool = projectLiveMessage(f.db, { ...f.input, objectKind: 'tool', objectId: 'call', revision: '2' })!;
+    expect(inheritedTool.payload.runId).toBeNull();
+
+    // Post-fork message (created_at=20 > forked_at=10) with the fork's own run keeps runId & commandId.
+    f.db.prepare('INSERT INTO cowork_messages VALUES(?,?,?,20,?,?,?)')
+      .run('own-msg', 'local', 'user', 3, 'New prompt', JSON.stringify({ remoteRunId: 'fork-run', remoteCommandId: 'fork-cmd' }));
+    f.db.prepare('INSERT INTO remote_live_revisions VALUES(?,?,2,0)').run('local', 'own-msg');
+    const own = projectLiveMessage(f.db, { ...f.input, objectId: 'own-msg', revision: '2' })!;
+    expect(own.payload.runId).toBe('fork-run');
+    expect(own.payload.commandId).toBe('fork-cmd');
   });
 
 });

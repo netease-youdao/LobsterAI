@@ -1,10 +1,10 @@
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { AgentOwnerKind } from '../shared/agent/constants';
+import { AgentOwnerKind, SubagentCollaborationMode } from '../shared/agent/constants';
 import { OwnershipAction, OwnershipErrorCode, OwnershipResultStatus, OwnershipSyncState, OwnershipTargetKind } from '../shared/ownership/constants';
 import type { OwnershipCommitRequest, OwnershipPreview, OwnershipTarget } from '../shared/ownership/types';
-import type { RemoteOwner } from '../shared/remote/constants';
+import { type RemoteOwner, RemoteRunStatus } from '../shared/remote/constants';
 import { AgentOwnerStore } from './agentOwnership';
 import { type OwnershipActor, OwnershipAssociationBlockReason, OwnershipAssociationService } from './ownershipAssociation';
 import { OwnershipAssociationStore } from './ownershipAssociationStore';
@@ -766,5 +766,38 @@ describe('local-only owned tasks and custom agents created while cloud sync is o
     );
     expect(blocked.blockedAgentIds.has('local-agent')).toBe(false);
     expect(blocked.blockedSessionIds.has('t-local')).toBe(false);
+  });
+
+  it('allows single-agent association when delegation source has only a retired OpenClaw reconciling run or disabled collaboration mode', () => {
+    const f = fixture();
+    f.db.exec(`ALTER TABLE agents ADD COLUMN subagent_collaboration_mode TEXT NOT NULL DEFAULT '${SubagentCollaborationMode.All}'`);
+    f.db.prepare("UPDATE agents SET subagent_allow_agent_ids='[\"office\"]' WHERE id='other'").run();
+    f.create('legacy-ext', 'other', a);
+    f.remote.beginRun('legacy-ext', 'run-legacy-ext', 'cmd-legacy-ext');
+    f.remote.updateRun('legacy-ext', RemoteRunStatus.Reconciling);
+    f.remote.put('gatewayRun:legacy-ext', {
+      remoteRunId: 'run-legacy-ext',
+      runId: 'gw-old',
+      sessionKey: 'agent:other:lobsterai:legacy-ext',
+      gatewayBootId: 'openclaw-boot-1',
+    });
+    f.remote.put('inbox:cmd-legacy-ext', {
+      localSessionId: 'legacy-ext',
+      runId: 'run-legacy-ext',
+      state: 'executing',
+      executionTarget: { agentId: 'other' },
+      command: { status: 'unknown' },
+    });
+
+    expect(f.service.preview(agent())).toMatchObject({ eligible: true, agentWillAssociate: true });
+
+    // A live starting run on 'other' blocks while enabled, but stops blocking when collaboration is disabled.
+    f.create('live-ext', 'other', a);
+    f.remote.beginRun('live-ext');
+    expect(f.service.preview(agent())).toMatchObject({ eligible: false, reason: OwnershipErrorCode.ResourceBusy });
+
+    f.db.prepare('UPDATE agents SET subagent_collaboration_mode=? WHERE id=?')
+      .run(SubagentCollaborationMode.Disabled, 'other');
+    expect(f.service.preview(agent())).toMatchObject({ eligible: true, agentWillAssociate: true });
   });
 });

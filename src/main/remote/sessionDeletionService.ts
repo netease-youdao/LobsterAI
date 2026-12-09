@@ -5,6 +5,11 @@ import type { CoworkStore } from '../coworkStore';
 import { t } from '../i18n';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
 import { sameOwner } from './canonical';
+import {
+  classifyPersistedRunBinding,
+  LegacyRunClassification,
+  type PersistedGatewayRunBinding,
+} from './legacyRunEvidence';
 import { captureRemoteTelemetry } from './remoteTelemetry';
 
 /** Shared local record deletion; remote authorization belongs to the deletion control lane. */
@@ -55,8 +60,22 @@ export class SessionDeletionService {
         const confirmed = await this.runtime.cancelSessionConfirmed?.(sessionId);
         // A stop response must not mutate a replaced run or a later account generation.
         assertCurrentTargets();
-        if (!confirmed) throw new Error(t('sessionDeletionStopUnconfirmed'));
         const currentRun = this.store.remote.run(sessionId);
+        if (!confirmed) {
+          // A retired pre-DSH OpenClaw reconciling run cannot be queried or stopped on DSH.
+          // When not active in this runtime, allow user-initiated deletion without forging a
+          // synthetic Cancelled status on the historical run record.
+          const retiredOpenClaw = Boolean(
+            this.runtime.isSessionActive?.(sessionId) !== true
+            && currentRun?.status === RemoteRunStatus.Reconciling
+            && classifyPersistedRunBinding(
+              this.store.remote.get<PersistedGatewayRunBinding>(`gatewayRun:${sessionId}`),
+              currentRun.runId,
+            ) === LegacyRunClassification.RetiredOpenClawBinding,
+          );
+          if (!retiredOpenClaw) throw new Error(t('sessionDeletionStopUnconfirmed'));
+          continue;
+        }
         if (currentRun && !terminal.has(currentRun.status)) this.store.remote.updateRun(sessionId, RemoteRunStatus.Cancelled);
       }
     }

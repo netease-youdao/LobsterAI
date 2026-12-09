@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { remoteConnectionFailure, remoteTaskContentSummary } from '../../renderer/components/settings/remoteControlState';
 import { RemoteExpertAvatar } from '../../shared/agent/avatar';
 import { RemoteSyncHealthStatus, RemoteSyncLaneStatus } from '../../shared/remote/constants';
+import { RemoteDeletion } from '../../shared/remote/deletions';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { remoteTelemetryHasRequired, sanitizeRemoteTelemetryFields } from '../../shared/remote/telemetry';
 import { AgentOwnerStore } from '../agentOwnership';
@@ -15,10 +16,12 @@ import { RemoteAnnotationDisplayVersion } from './remoteAnnotationText';
 import { type AvailabilityContext,RemoteAvailabilityPublisher } from './remoteAvailabilityPublisher';
 import { ReplyModelDisplayVersion } from './remoteAvailabilityStore';
 import { RemoteBridge } from './remoteBridge';
+import { readRemoteDisplayDeletionHealth } from './remoteDisplayDeletionHealth';
 import { RemoteDisplayHealthStatus } from './remoteDisplayHealth';
 import { RemoteLiveEncoderVersion } from './remoteLiveMetadata';
-import { recordRemoteSessionDeletion } from './remoteLocalGc';
+import { acknowledgeRemoteDeletionCompletion, recordRemoteSessionDeletion } from './remoteLocalGc';
 import { RemoteStore } from './remoteStore';
+import { RemoteSyncTargetStore } from './remoteSyncTargetStore';
 import { SyncTelemetry } from './remoteSyncTelemetry';
 
 const telemetryEvents = vi.hoisted(() => [] as Array<{ event: string; fields: Record<string, unknown> }>);
@@ -1421,6 +1424,146 @@ describe('persistent control progress and desktop deletions', () => {
     f.context.historySupported = true;
     expect(f.publisher.sessionHealth('local')).toMatchObject({ ready: true, lanes: { history: 'unknown' } });
   });
+  it('does not seal a control deletion batch while a remote execution deletion is in flight', async () => {
+    const f = await deletionFixture();
+    f.db.prepare("UPDATE remote_sync SET stream_epoch='stream-1' WHERE local_id='local'").run();
+    const guard = f.store.deletionGuard('local');
+    f.store.transaction(() => {
+      f.store.put(`${RemoteDeletion.Closed}local`, {
+        operationId: 'remote-del-op', deletionVersion: '1', receiptId: 'receipt-1',
+        receiptDigest: 'digest-1', sourceHighWatermark: f.store.sync('local')!.source_seq, ackSourceSeq: f.store.sync('local')!.ack_seq,
+      });
+      f.store.put(`${RemoteDeletion.Fence}local`, {
+        operationId: 'remote-del-op', deletionVersion: '1', localFenceId: 'fence-1', phase: RemoteDeletion.Deleted,
+      });
+      recordRemoteSessionDeletion(f.store, 'local');
+      f.db.prepare("DELETE FROM cowork_messages WHERE session_id='local'").run();
+      f.db.prepare("DELETE FROM cowork_sessions WHERE id='local'").run();
+    });
+    expect(guard).toBeDefined();
+    f.request.mockClear();
+    await f.controls();
+    expect(f.request).not.toHaveBeenCalled();
+    expect(f.publisher.ledger.pending(f.context.scope, 'control', 'local')).toEqual([]);
+    expect(f.publisher.displayTransientHealth(f.context.scope).controlBackoff).toBe(false);
+  });
+
+  it('retires orphaned sidecar requests and faults after a remote execution deletion settles instead of looping 410s', async () => {
+    const f = await deletionFixture();
+    new RemoteSyncTargetStore(f.store);
+    f.db.prepare("INSERT OR REPLACE INTO remote_sync_targets VALUES('test','1','personal','desktop',NULL)").run();
+    f.db.prepare("INSERT OR REPLACE INTO remote_sync_target_active VALUES('1','personal','test',1)").run();
+    f.db.prepare("UPDATE remote_sync SET stream_epoch='stream-1' WHERE local_id='local'").run();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    const sync = f.store.sync('local')!;
+    const guard = f.store.deletionGuard('local');
+    const receipt = {
+      kind: RemoteDeletion.Deleted, permitId: 'permit-1', localReceiptId: 'receipt-1', localFenceId: 'fence-1',
+      sessionId: sync.session_id, localSessionId: 'local', deviceId: 'desktop', streamEpoch: 'stream-1', guard,
+      localDeletionRevision: '2', closedSourceHighWatermark: String(sync.source_seq), lastAcknowledgedSourceSeq: String(sync.ack_seq),
+      deletedAt: new Date(2000).toISOString(), executionSettlementDigest: 'settle-digest', permitToken: 'token-1', receiptDigest: 'digest-1',
+    };
+    f.store.transaction(() => {
+      f.store.put(`${RemoteDeletion.Closed}local`, {
+        operationId: 'remote-del-op', deletionVersion: '1', receiptId: receipt.localReceiptId,
+        receiptDigest: receipt.receiptDigest, sourceHighWatermark: sync.source_seq, ackSourceSeq: sync.ack_seq,
+      });
+      recordRemoteSessionDeletion(f.store, 'local', 2000);
+      f.db.prepare("DELETE FROM cowork_messages WHERE session_id='local'").run();
+      f.db.prepare("DELETE FROM cowork_sessions WHERE id='local'").run();
+    });
+    // Simulate a pre-fix orphaned control session.deleted batch, a stale live request, and a live fault.
+    f.publisher.ledger.saveRequest({
+      key: 'orphan-delete-batch', lane: 'control', scope: f.context.scope, localId: 'local', method: 'POST',
+      pathname: '/control/facts/batches', version: 1, lookup: '/control/operations/orphan-delete-batch', lookupVersion: 1,
+      attempted: true, createdAt: 2000,
+      body: {
+        batchId: 'orphan-delete-batch', sessionId: state.sessionId, writerGeneration: state.writerGeneration,
+        controlEpoch: state.controlEpoch, firstFactSeq: '34', lastFactSeq: '34',
+        facts: [{ eventType: 'session.deleted', eventId: 'ev-1', factSeq: '34', payload: { deletedAt: new Date(2000).toISOString() } }],
+      },
+    });
+    f.publisher.ledger.saveRequest({
+      key: 'orphan-live', lane: 'live', scope: f.context.scope, localId: 'local', method: 'POST',
+      pathname: '/sync/live-projections', version: 3, lookup: '/sync/live-projections/orphan-live', lookupVersion: 3,
+      attempted: true, createdAt: 2000,
+      body: { publicationId: 'orphan-live', sessionId: state.sessionId, objectKind: 'message', objectId: 'message', sourceObjectRevision: '1' },
+    });
+    f.publisher.ledger.objectFault(f.context.scope, 'local', 'message:message', 'fp');
+    const completion = {
+      operationId: 'remote-del-op', deletionVersion: '1', proofKind: 'remote_execution' as const, owner: f.owner,
+      serviceScope: 'test', localReceiptId: receipt.localReceiptId, receiptDigest: receipt.receiptDigest,
+      deviceId: 'desktop', sessionId: sync.session_id, localSessionId: 'local', streamEpoch: 'stream-1', guard,
+      localDeletionRevision: receipt.localDeletionRevision, closedSourceHighWatermark: receipt.closedSourceHighWatermark,
+      committedDeletionSeq: '9', completedAt: new Date(2500).toISOString(),
+    };
+    const claim = {
+      operation: { operationId: 'remote-del-op', sessionId: sync.session_id, deviceId: 'desktop', deletionVersion: '1', stateVersion: '1', state: 'processing', action: RemoteDeletion.Delete, approvedGuard: guard },
+      target: { ...f.owner, serviceScope: 'test', deviceId: 'desktop', sessionId: sync.session_id, localSessionId: 'local', streamEpoch: 'stream-1' },
+      claim: { claimId: 'claim-1', claimToken: 'claim-token', deletionVersion: '1', leaseUntil: new Date(30000).toISOString() },
+      receipt,
+    };
+    expect(acknowledgeRemoteDeletionCompletion(f.store, claim, completion, 2500)).toBe(true);
+    const displayBefore = readRemoteDisplayDeletionHealth(f.db, f.publisher.ledger.db, {
+      owner: f.owner, targetId: 'test', deviceId: 'desktop', scope: f.context.scope,
+    }, 'local');
+    expect(displayBefore).toEqual({ confirmed: true, pending: true });
+
+    f.request.mockClear();
+    await f.controls();
+    expect(f.request).not.toHaveBeenCalled();
+    expect(f.publisher.ledger.pending(f.context.scope, 'control', 'local')).toEqual([]);
+    expect(f.publisher.ledger.pending(f.context.scope, 'live', 'local')).toEqual([]);
+    expect(f.publisher.ledger.db.prepare('SELECT 1 FROM availability_faults WHERE scope=? AND local_id=?').get(f.context.scope, 'local')).toBeUndefined();
+    expect(f.publisher.displayTransientHealth(f.context.scope).controlBackoff).toBe(false);
+    const displayAfter = readRemoteDisplayDeletionHealth(f.db, f.publisher.ledger.db, {
+      owner: f.owner, targetId: 'test', deviceId: 'desktop', scope: f.context.scope,
+    }, 'local');
+    expect(displayAfter).toEqual({ confirmed: true, pending: false });
+  });
+
+  it('reconciles a message restored with the same ID after version switch without REMOTE_CONTROL_DELETION_EVIDENCE_MISSING', async () => {
+    const f = fixture();
+    await f.controls();
+    // Edit branch: delete the original message so control facts record message.deleted:message.
+    f.store.transaction(() => f.db.prepare("DELETE FROM cowork_messages WHERE session_id='local' AND id='message'").run());
+    await f.controls();
+    const afterDelete = f.publisher.ledger.session(f.context.scope, 'local')!;
+    expect(Object.hasOwn(afterDelete.records, 'message.deleted:message')).toBe(true);
+
+    // Switch version back: re-insert the message with the exact same ID (sets deleted=0).
+    f.store.transaction(() => f.db.prepare("INSERT INTO cowork_messages VALUES('message','local','user','Restored',NULL,1,1)").run());
+    expect(f.db.prepare("SELECT 1 FROM remote_control_pending WHERE session_id='local' AND object_key='message.deleted:message'").get()).toBeUndefined();
+    // Also seed a legacy stale pending row as if the restore happened before the trigger fix.
+    f.db.prepare("INSERT INTO remote_control_pending VALUES('local','message.deleted:message',1)").run();
+
+    // Force a fresh reconciliation pass (as happens on app restart).
+    f.setContext({ ...f.context, routeEpoch: 2 });
+    f.request.mockClear();
+    for (let turn = 0; turn < 8; turn++) await f.controls();
+    expect(f.publisher.displayTransientHealth(f.context.scope).controlBackoff).toBe(false);
+    expect(f.db.prepare("SELECT 1 FROM remote_control_pending WHERE session_id='local' AND object_key='message.deleted:message'").get()).toBeUndefined();
+    expect(f.publisher.ledger.db.prepare('SELECT phase FROM availability_control_reconcile WHERE scope=? AND local_id=?')
+      .get(f.context.scope, 'local')).toEqual({ phase: 'complete' });
+
+    // Switching forward again deletes the message at a newer sourceObjectRevision and publishes it.
+    f.store.transaction(() => f.db.prepare("DELETE FROM cowork_messages WHERE session_id='local' AND id='message'").run());
+    f.request.mockClear();
+    for (let turn = 0; turn < 8; turn++) await f.controls();
+    const deletedFacts = f.request.mock.calls
+      .filter(call => call[0] === '/control/facts/batches')
+      .flatMap(call => call[2].facts)
+      .filter((fact: any) => fact.eventType === 'message.deleted' && fact.payload.messageId === 'message');
+    expect(deletedFacts).toHaveLength(1);
+    expect(deletedFacts[0].payload.sourceObjectRevision).toBe('4');
+
+    // Genuinely missing deletion evidence (no live row and no revision row) still fails closed.
+    f.db.prepare("DELETE FROM remote_live_revisions WHERE session_id='local' AND object_id='message'").run();
+    f.setContext({ ...f.context, routeEpoch: 3 });
+    await f.controls();
+    expect(f.publisher.displayTransientHealth(f.context.scope).controlBackoff).toBe(true);
+  });
+
   it('does not turn a recreated local ID or a changed remote target into a deletion proof', async () => {
     const f = await deletionFixture(); f.remove();
     f.db.prepare("UPDATE remote_sync SET session_id='another-task' WHERE local_id='local'").run();
