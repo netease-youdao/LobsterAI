@@ -49,6 +49,16 @@
 - id: deliverable-file-references
   disabled: true
 
+# LobsterAI computes workspace diffs on demand via `scopedReview.ts` and does
+# not render DSH's changed-files turn card (`ui-deliverables`). Disabling both
+# prevents `@deepseek-ai/dsh-workspace-changes` from running full `git add`
+# worktree snapshots twice per turn (which can stall tool calls up to 30s).
+- id: ui-deliverables
+  disabled: true
+
+- id: workspace-changes
+  disabled: true
+
 # LobsterAI owns scheduled tasks via SQLite `LobsterScheduler` (+ IM delivery &
 # sidebar UI) and exposes them through the compact `lobster_schedule` tool.
 - id: schedule
