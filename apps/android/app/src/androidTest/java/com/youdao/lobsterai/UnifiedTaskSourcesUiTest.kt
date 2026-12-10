@@ -58,6 +58,37 @@ class UnifiedTaskSourcesUiTest {
         fail("Row remained visible after filtering: " + label)
     }
 
+    @Test fun selectedAgentUsesDockOrStandaloneClearAsDirectoryChanges() {
+        val activity = foregroundUiTestActivity(separateTask = true)
+        val showDock = mutableStateOf(true)
+        val agent = mutableStateOf<String?>("Agent A")
+        val filter = mutableStateOf(DrawerSourceFilter())
+        val clear = L10n.source("清除")
+        try {
+            inst.runOnMainSync {
+                activity.setContent { LobsterTheme {
+                    DrawerFilterHeader(filter.value, emptyList(), true, agent.value, null,
+                        if (showDock.value) ({}) else null, {}, {
+                            filter.value = it
+                            agent.value = null
+                        })
+                } }
+            }
+            click(L10n.source("我的 Agent"))
+            assertRowHidden("Agent A")
+            assertRowHidden(clear)
+            inst.runOnMainSync { filter.value = DrawerSourceFilter(TaskSource.DESKTOP) }
+            click(clear)
+            assertEquals(DrawerSourceFilter(), filter.value)
+            inst.runOnMainSync { agent.value = "Agent A"; showDock.value = false }
+            click(clear)
+            assertNull(agent.value)
+            assertRowHidden(clear)
+        } finally {
+            inst.runOnMainSync { activity.finish() }
+        }
+    }
+
     @Test fun drawerFilterPopupDismissesAndCanBeReopenedToSelectAComputer() {
         val activity = foregroundUiTestActivity(separateTask = true)
         val desktop = RemoteDesktop("desk", "Office Mac", null, null, "online", null, true, true, true,

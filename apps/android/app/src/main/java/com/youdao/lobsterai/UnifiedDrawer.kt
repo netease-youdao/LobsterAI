@@ -36,13 +36,14 @@ internal data class DrawerSourceFilter(val source: TaskSource = TaskSource.ALL, 
 internal fun DrawerFilterHeader(filter: DrawerSourceFilter, devices: List<RemoteDesktop>, hasCloud: Boolean,
     agent: String?, agentDevice: RemoteDesktop?, directory: (() -> Unit)?, selectAgentDevice: (String) -> Unit, change: (DrawerSourceFilter) -> Unit) {
     var menu by remember { mutableStateOf(false) }
-    val filtered = filter.source != TaskSource.ALL || agent != null
+    val standaloneAgent = agent.takeIf { directory == null }
+    val filtered = filter.source != TaskSource.ALL || standaloneAgent != null
     val colors = drawerPalette()
     val view = LocalView.current
     val deviceName = devices.find { it.id == filter.deviceId }?.displayName?.compactDrawerDeviceName()
     val showsFilter = (devices.isNotEmpty() && hasCloud) || devices.size > 1
     val label = when {
-        agent != null -> agent
+        standaloneAgent != null -> standaloneAgent
         filter.source != TaskSource.DESKTOP -> L10n.source(filter.source.label)
         devices.size == 1 -> L10n.source("电脑")
         deviceName != null -> deviceName
