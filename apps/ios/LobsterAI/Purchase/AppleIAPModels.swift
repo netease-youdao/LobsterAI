@@ -127,6 +127,7 @@ struct IAPProductPresentation: Decodable {
     let subscriptionText: String
     let credits: Credits
     let benefits: [Benefit]
+    let nextChangeAtEpochMs: Int64?
 }
 
 struct IAPPurchaseHistory: Codable, Equatable {
