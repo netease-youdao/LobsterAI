@@ -207,6 +207,7 @@ private struct HomeMainContent: View {
     @State private var preparingDesktopAttachments = false
     @State private var preparingCloudIdentity: UUID?
     @State private var statusBannerHighlightToken = 0
+    @State private var retryBannerAvailability: RemoteDesktopHomeAvailability?
 
     private var isPreparingAttachments: Bool {
         preparingDesktopAttachments || preparingCloudIdentity == cloud.identityGeneration
@@ -220,9 +221,10 @@ private struct HomeMainContent: View {
         remoteSessionsViewModel.homeDesktopAvailability
     }
 
-    private var showsDesktopStatusBanner: Bool {
-        guard isLoggedIn, !cloud.isCloud, !awaitingCloudInitialTarget else { return false }
-        return desktopAvailability.showsStatusBanner
+    private var desktopBannerAvailability: RemoteDesktopHomeAvailability? {
+        guard isLoggedIn, !cloud.isCloud, !awaitingCloudInitialTarget else { return nil }
+        if desktopAvailability == .loading { return retryBannerAvailability }
+        return desktopAvailability.showsStatusBanner ? desktopAvailability : nil
     }
 
     private var desktopInputLockedPlaceholder: String? {
@@ -325,12 +327,12 @@ private struct HomeMainContent: View {
                     let canSwitchAgent = selectedDevice.map {
                         remoteSessionsViewModel.supportsAgentSelection(on: $0)
                     } ?? false
-                    if self.showsDesktopStatusBanner {
+                    if let bannerAvailability = self.desktopBannerAvailability {
                         HomeDesktopStatusBanner(
-                            availability: self.desktopAvailability,
+                            availability: bannerAvailability,
                             hasCloudOption: self.hasCloudSwitchOption,
                             hasOtherOnlineDesktop: self.remoteSessionsViewModel.hasOtherAvailableDesktop,
-                            isRetrying: self.remoteSessionsViewModel.isRefreshingDesktopStatus,
+                            isRetrying: self.remoteSessionsViewModel.isRefreshingDesktopStatus || self.desktopAvailability == .loading,
                             highlightToken: self.statusBannerHighlightToken,
                             onSwitch: self.hasAnySwitchOption ? self.openDevices : nil,
                             onConnect: self.openConnectComputer ?? self.openDevices,
@@ -510,7 +512,10 @@ private struct HomeMainContent: View {
             os_log("Home new task composer reset", log: AppLog.renderer, type: .info)
         }
         .onChange(of: isLoggedIn) { loggedIn in
-            if !loggedIn { activeConfigurationPicker = nil }
+            if !loggedIn {
+                activeConfigurationPicker = nil
+                retryBannerAvailability = nil
+            }
         }
         .onAppear { refreshHomeFallbackMetadata() }
         .onChange(of: remoteSessionsViewModel.selectedCreateDevice?.deviceId) { _ in
@@ -520,6 +525,7 @@ private struct HomeMainContent: View {
             }
         }
         .onChange(of: desktopAvailability) { next in
+            if next != .loading { retryBannerAvailability = nil }
             if !next.canSendTask,
                activeConfigurationPicker == .agent || activeConfigurationPicker == .model {
                 activeConfigurationPicker = nil
@@ -1001,6 +1007,7 @@ private struct HomeMainContent: View {
     }
 
     private func retryDesktopStatus() {
+        let previousAvailability = desktopAvailability
         LobsterHaptics.play(.selectionChanged)
         let targetDeviceId = remoteSessionsViewModel.selectedCreateDevice?.deviceId
         remoteSessionsViewModel.refreshDesktopStatus(for: targetDeviceId) { outcome in
@@ -1020,6 +1027,8 @@ private struct HomeMainContent: View {
                 Toast(text: message ?? L10n.text("home.desktopStatus.toast.stillUnavailable"), duration: 2.0).show()
             }
         }
+        // A retry without a session context restarts bootstrap synchronously.
+        if desktopAvailability == .loading { retryBannerAvailability = previousAvailability }
     }
 
     private var headerAgent: HomeActiveAgentInfo {
@@ -1459,7 +1468,7 @@ private struct HomeDesktopStatusBanner: View {
                     .padding(.vertical, 6)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(LobsterScalePressStyle())
+                .buttonStyle(LobsterScalePressStyle(scale: 1))
                 .disabled(isRetrying)
                 .accessibilityLabel(Text(isRetrying
                     ? L10n.source("检查中…")
