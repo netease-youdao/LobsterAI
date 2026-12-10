@@ -212,17 +212,45 @@ class RemoteQuestionOverlayAppearanceTest {
             assertEquals("custom answer", freeTextAnswer.getJSONObject("answers").getJSONArray("q").getString(0))
             inst.runOnMainSync { set(activity, "remoteQuestionBusyId", null) }
 
+            val prompt = "海浪从远处涌来，镜头缓缓靠近岸边。".repeat(3) + "\n切换到灯塔。\n画面淡出。"
             val media = question.copy(id = "video-confirm", title = "确认生成视频？", items = listOf(
                 question.items.single().copy(id = "media_confirm_video", header = "价格已更新", allowSkip = false,
-                    question = "预计 120 积分\n\n模型：测试模型\n时长：5 秒\n\n生成描述：海浪",
+                    question = "预计 120 积分\n\n模型：测试模型\n时长：5 秒\n\n生成描述：$prompt",
                     options = listOf(RemoteQuestionOption("确认生成", null), RemoteQuestionOption("本轮全部继续", null)))))
             inst.runOnMainSync { set(activity, "remoteQuestions", listOf(media)) }
-            await { node("价格已更新") != null && node("海浪") != null }
+            await { node("价格已更新") != null && node(prompt) != null }
+            tap("展开")
+            tap("收起")
+            await { node("展开") != null }
             tap("收起确认")
             tap("展开确认")
             tap("本轮全部继续")
             val mediaAnswer = checkNotNull(commands.poll(5, TimeUnit.SECONDS)).getJSONObject("payload")
             assertEquals("本轮全部继续", mediaAnswer.getJSONObject("answers").getJSONArray("media_confirm_video").getString(0))
+            inst.runOnMainSync { set(activity, "remoteQuestionBusyId", null) }
+
+            val shortVideo = media.copy(id = "short-video", items = listOf(
+                media.items.single().copy(question = "生成描述：海浪")))
+            inst.runOnMainSync { set(activity, "remoteQuestions", listOf(shortVideo)) }
+            await { node("海浪") != null }
+            assertNull(node("展开"))
+            tap("取消")
+            val cancelled = checkNotNull(commands.poll(5, TimeUnit.SECONDS)).getJSONObject("payload")
+            assertEquals(shortVideo.id, cancelled.getString("questionId"))
+            assertEquals("cancel", cancelled.getString("action"))
+
+            val image = media.copy(id = "image-confirm", title = "继续生成图片？", items = listOf(
+                media.items.single().copy(id = "media_confirm_image", question = "绘制海边灯塔")))
+            inst.runOnMainSync {
+                set(activity, "remoteQuestionBusyId", null)
+                set(activity, "remoteQuestions", listOf(image))
+            }
+            await { node("绘制海边灯塔") != null }
+            assertNull(node("生成描述"))
+            assertNull(node("展开"))
+            tap("确认生成")
+            val imageAnswer = checkNotNull(commands.poll(5, TimeUnit.SECONDS)).getJSONObject("payload")
+            assertEquals("确认生成", imageAnswer.getJSONObject("answers").getJSONArray("media_confirm_image").getString(0))
             inst.runOnMainSync { set(activity, "remoteQuestionBusyId", null) }
 
             val labels = (1..8).map { "选项 $it" }

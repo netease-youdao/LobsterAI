@@ -142,6 +142,7 @@ internal enum class LobsterIconName(@DrawableRes val drawable: Int, val mirrorsI
     Clock(R.drawable.tabler_clock),
     Tool(R.drawable.tabler_tool),
     UserFilled(R.drawable.tabler_user_filled),
+    Film(R.drawable.film),
     Video(R.drawable.tabler_video),
     HapticFeedback(R.drawable.haptic_feedback),
     Waveform(R.drawable.tabler_waveform),
