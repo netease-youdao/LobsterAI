@@ -1,12 +1,14 @@
-import { SparklesIcon } from '@heroicons/react/24/outline';
-import React, { useEffect } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 
 import { type AppUpdateRuntimeState, AppUpdateStatus } from '../../../shared/appUpdate/constants';
 import { i18nService } from '../../services/i18n';
+import ReleaseNoteText from './ReleaseNoteText';
 
 interface AppUpdateBlockingPanelProps {
   updateState: AppUpdateRuntimeState;
 }
+
+const SCROLL_BOTTOM_THRESHOLD_PX = 6;
 
 const logBlockingPanelStatus = (status: string, version: string): void => {
   const message = `blocking panel rendered status=${status} version=${version}`;
@@ -33,74 +35,146 @@ const AppUpdateBlockingPanel: React.FC<AppUpdateBlockingPanelProps> = ({ updateS
   const releaseNotes = (currentLog?.content ?? []).filter(
     (item): item is string => typeof item === 'string' && item.trim().length > 0,
   );
-  const notesLabel = currentLog?.title?.trim() || i18nService.t('updateReleaseNotesLabel');
+  const customNotesTitle = currentLog?.title?.trim() ?? '';
+  const hasReleaseNotesSection = updateInfo != null
+    && (customNotesTitle.length > 0 || releaseNotes.length > 0);
+  const notesLabel = customNotesTitle || i18nService.t('updateReleaseNotesLabel');
+  const notesCountLabel = releaseNotes.length === 1
+    ? i18nService.t('updateReleaseNotesCountSingle')
+    : i18nService.t('updateReleaseNotesCount').replace('{count}', String(releaseNotes.length));
   const version = updateInfo?.latestVersion ?? 'unknown';
-  const versionText = updateInfo
-    ? `v${updateInfo.latestVersion}${updateInfo.date ? ` · ${updateInfo.date}` : ''}`
-    : null;
+
+  const notesListRef = useRef<HTMLUListElement>(null);
+  const [showBottomFade, setShowBottomFade] = useState(false);
+
+  const updateScrollFade = useCallback(() => {
+    const list = notesListRef.current;
+    if (!list) {
+      setShowBottomFade(false);
+      return;
+    }
+    const remaining = list.scrollHeight - list.scrollTop - list.clientHeight;
+    setShowBottomFade(remaining > SCROLL_BOTTOM_THRESHOLD_PX);
+  }, []);
 
   useEffect(() => {
     logBlockingPanelStatus(updateState.status, version);
   }, [updateState.status, version]);
 
+  useEffect(() => {
+    const list = notesListRef.current;
+    updateScrollFade();
+    if (!list || typeof ResizeObserver === 'undefined') return undefined;
+
+    const observer = new ResizeObserver(updateScrollFade);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [releaseNotes.length, updateScrollFade]);
+
   return (
     <section
-      className="mx-auto flex max-h-full w-full max-w-[420px] animate-fade-in-up flex-col items-center"
+      className="mx-auto flex max-h-full w-full max-w-[480px] animate-fade-in-up motion-reduce:animate-none flex-col overflow-hidden rounded-2xl border border-border bg-surface shadow-elevated"
       aria-label={updateInfo ? `${title} v${updateInfo.latestVersion}` : title}
       aria-busy="true"
       aria-modal="true"
       role="dialog"
     >
-      {/* logo with breathing glow */}
-      <div className="relative mb-5 shrink-0">
-        <div className="absolute -inset-2 animate-pulse rounded-3xl bg-primary/20 blur-xl" aria-hidden="true" />
-        <img
-          src="logo.png"
-          alt="LobsterAI"
-          width={72}
-          height={72}
-          className="relative select-none rounded-2xl"
-          draggable={false}
-        />
-      </div>
-
-      <h2 className="shrink-0 text-center text-2xl font-bold text-foreground">{title}</h2>
-      <p className="mt-2 shrink-0 text-balance text-center text-sm leading-relaxed text-secondary">{hint}</p>
-
-      {/* indeterminate shimmer: the installer takes over from here */}
-      <div className="mt-8 h-1.5 w-full shrink-0 overflow-hidden rounded-full bg-primary/15">
-        <div className="relative h-full overflow-hidden">
-          <div
-            className="absolute inset-0 animate-shimmer bg-gradient-to-r from-transparent via-primary to-transparent"
-            aria-hidden="true"
+      {/* Upper status section */}
+      <div className={`shrink-0 px-6 pt-6 ${hasReleaseNotesSection ? 'pb-5' : 'pb-6'}`}>
+        <div className="flex items-start gap-3.5">
+          <img
+            src="logo.png"
+            alt="LobsterAI"
+            width={44}
+            height={44}
+            className="mt-0.5 h-11 w-11 shrink-0 select-none rounded-[12px] shadow-subtle ring-1 ring-border"
+            draggable={false}
           />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center justify-between gap-2.5">
+              <h2 className="min-w-0 truncate text-[17px] font-semibold leading-6 tracking-[-0.01em] text-foreground">
+                {title}
+              </h2>
+              {updateInfo && (
+                <span className="shrink-0 rounded-md border border-border bg-surface-raised px-2 py-0.5 text-xs font-medium tabular-nums text-secondary">
+                  v{updateInfo.latestVersion}
+                </span>
+              )}
+            </div>
+            <p className="mt-1 text-[13px] leading-[1.55] text-secondary">{hint}</p>
+          </div>
+        </div>
+
+        {/* Monochrome indeterminate progress: the installer takes over from here */}
+        <div className="mt-5">
+          <div
+            className="app-update-progress"
+            role="progressbar"
+            aria-label={title}
+          />
+          <div className="mt-2.5 flex items-center justify-between gap-3 text-xs text-muted">
+            <span className="inline-flex min-w-0 items-center gap-1.5">
+              <svg
+                className="h-3.5 w-3.5 shrink-0 animate-spin text-secondary motion-reduce:animate-none"
+                xmlns="http://www.w3.org/2000/svg"
+                fill="none"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <circle className="opacity-20" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3.5" />
+                <path className="opacity-85" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+              </svg>
+              <span className="truncate">{i18nService.t('updateInstallingShort')}</span>
+            </span>
+            {updateInfo?.date && (
+              <span className="shrink-0 tabular-nums">{updateInfo.date}</span>
+            )}
+          </div>
         </div>
       </div>
 
-      {/* release notes, styled like the startup tips card */}
-      {updateInfo && (
-        <div className="mt-8 flex min-h-0 w-full flex-col rounded-xl border border-border-subtle bg-surface-raised/60 px-4 py-3">
+      {/* Split lower release-notes section */}
+      {hasReleaseNotesSection && (
+        <div className="app-update-notes-surface flex min-h-0 flex-1 flex-col border-t border-border px-6 py-4">
           <div className="flex shrink-0 items-center justify-between gap-3">
-            <span className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-primary">
-              <SparklesIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span className="truncate">{notesLabel}</span>
+            <span className="min-w-0 truncate text-[13px] font-medium text-foreground">
+              {notesLabel}
             </span>
-            {versionText && (
-              <span className="shrink-0 text-xs tabular-nums text-muted">{versionText}</span>
+            {releaseNotes.length > 0 && (
+              <span className="shrink-0 text-xs tabular-nums text-muted">
+                {notesCountLabel}
+              </span>
             )}
           </div>
           {releaseNotes.length > 0 && (
-            <ul className="mt-2 min-h-0 space-y-1.5 overflow-y-auto pr-1">
-              {releaseNotes.map((item, index) => (
-                <li key={index} className="flex items-start gap-2 text-sm leading-relaxed text-secondary">
-                  <span
-                    className="mt-[9px] h-1 w-1 shrink-0 rounded-full bg-primary/60"
-                    aria-hidden="true"
-                  />
-                  <span className="min-w-0 break-words">{item}</span>
-                </li>
-              ))}
-            </ul>
+            <div className="relative mt-2.5 flex min-h-0 flex-1 flex-col">
+              <ul
+                ref={notesListRef}
+                onScroll={updateScrollFade}
+                className="min-h-0 max-h-[min(280px,40vh)] space-y-2 overflow-y-auto pr-1.5 pb-3"
+              >
+                {releaseNotes.map((item, index) => (
+                  <li
+                    key={index}
+                    className="flex items-start gap-2.5 text-[13px] leading-[1.65] text-foreground/80"
+                  >
+                    <span
+                      className="mt-[9px] h-1 w-1 shrink-0 rounded-full bg-muted"
+                      aria-hidden="true"
+                    />
+                    <span className="min-w-0 break-words">
+                      <ReleaseNoteText text={item} />
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              {showBottomFade && (
+                <div
+                  className="app-update-notes-fade pointer-events-none absolute inset-x-0 bottom-0 h-8"
+                  aria-hidden="true"
+                />
+              )}
+            </div>
           )}
         </div>
       )}
