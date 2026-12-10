@@ -502,6 +502,7 @@ import {
 import { reserveCoworkInput } from './libs/cowork/coworkSubmissionService';
 import { historyRecoveryToken } from './libs/cowork/historyRecovery';
 import { legacyContinuationToken } from './libs/cowork/legacySessionContinuation';
+import { CoworkTurnErrorFallbackTracker } from './libs/cowork/turnErrorFallback';
 import { CoworkImageOriginalStore } from './libs/coworkImageOriginalStore';
 import { normalizeCoworkSystemPrompt, requestsNoTodoUpdates } from './libs/coworkSystemPrompt';
 import {
@@ -2397,6 +2398,7 @@ let storeInitPromise: Promise<SqliteStore> | null = null;
 let cachedSubscriptionStatus: string = AuthSubscriptionStatus.Free;
 let cachedMediaGenerationEntitled = false;
 let coworkRuntimeForwarderBound = false;
+const coworkTurnErrorFallback = new CoworkTurnErrorFallbackTracker();
 let preventSleepBlockerId: number | null = null;
 let remoteSessionCommands: SessionCommandService | null = null;
 let remoteSettingsController: RemoteSettingsController | null = null;
@@ -3882,13 +3884,14 @@ const bindCoworkRuntimeForwarder = (): void => {
   });
 
   runtime.on('error', (sessionId: string, error: string) => {
+    coworkTurnErrorFallback.recordRuntimeError(sessionId);
     mediaSelectionBySession.delete(sessionId);
     mediaTurnAccountScopeBySession.delete(sessionId);
     skinRuntimeController?.handleRuntimeError(sessionId);
     clearSessionMediaReferences(sessionId);
     // A failed turn may still have consumed credits before it stopped.
     settleCoworkTurnUsage(sessionId, { runIds: runtime.getTurnRunIds(sessionId) });
-    // Mark session as error in store so the .catch() fallback can detect duplicates.
+    // Persist the error status so reloads and recovery reflect the failed turn.
     try {
       getCoworkStore().updateSession(sessionId, { status: 'error' });
     } catch {
@@ -11566,6 +11569,7 @@ if (!gotTheLock) {
         );
         assertRemoteExecutionPermit();
         const submission = reservation.prepare(getCurrentRemoteOwner, options.submissionId ? desktopRequestId(options.submissionId) : undefined, runtime.supportsRemoteTurns());
+        const errorEpochBeforeStart = coworkTurnErrorFallback.captureEpoch(session.id);
         const completion = runtime
           .startSession(session.id, prompt, {
             submissionOwner: submissionOwner(requestAccountScope),
@@ -11595,17 +11599,21 @@ if (!gotTheLock) {
         void completion.catch(error => {
             console.error('[Cowork] session error:', error);
             try {
-              if (!canViewCoworkSession(session.id)) return;
-              const existing = coworkStoreInstance.getSession(session.id);
-              if (existing?.status === 'error') return;
-              const errorMessage = error instanceof Error ? error.message : String(error);
-              const windows = BrowserWindow.getAllWindows();
-              windows.forEach(win => {
-                if (win.isDestroyed()) return;
-                win.webContents.send(CoworkIpcChannel.StreamError, {
-                  sessionId: session.id,
-                  error: errorMessage,
-                });
+              coworkTurnErrorFallback.emitFallback(session.id, errorEpochBeforeStart, error, {
+                canViewSession: canViewCoworkSession,
+                getSessionStatus: id => coworkStoreInstance.getSession(id, 0)?.status,
+                updateSessionStatus: (id, status) => { coworkStoreInstance.updateSession(id, { status }); },
+                isSessionActive: id => runtime.isSessionActive(id),
+                sendStreamError: (id, errorMessage) => {
+                  const windows = BrowserWindow.getAllWindows();
+                  windows.forEach(win => {
+                    if (win.isDestroyed()) return;
+                    win.webContents.send(CoworkIpcChannel.StreamError, {
+                      sessionId: id,
+                      error: errorMessage,
+                    });
+                  });
+                },
               });
             } catch (handlerError) {
               console.error(
@@ -11888,6 +11896,7 @@ if (!gotTheLock) {
         }
         assertRemoteExecutionPermit();
         const submission = reservation.prepare(getCurrentRemoteOwner, retryRequestId ?? (options.submissionId ? desktopRequestId(options.submissionId) : undefined), runtime.supportsRemoteTurns());
+        const errorEpochBeforeContinue = coworkTurnErrorFallback.captureEpoch(options.sessionId);
         const completion = runtime
           .continueSession(options.sessionId, options.prompt, {
             submissionOwner: submissionOwner(requestAccountScope),
@@ -11916,17 +11925,21 @@ if (!gotTheLock) {
         void completion.catch(error => {
             console.error('[Cowork] continue error:', error);
             try {
-              if (!canViewCoworkSession(options.sessionId)) return;
-              const existing = getCoworkStore().getSession(options.sessionId);
-              if (existing?.status === 'error') return;
-              const errorMessage = error instanceof Error ? error.message : String(error);
-              const windows = BrowserWindow.getAllWindows();
-              windows.forEach(win => {
-                if (win.isDestroyed()) return;
-                win.webContents.send(CoworkIpcChannel.StreamError, {
-                  sessionId: options.sessionId,
-                  error: errorMessage,
-                });
+              coworkTurnErrorFallback.emitFallback(options.sessionId, errorEpochBeforeContinue, error, {
+                canViewSession: canViewCoworkSession,
+                getSessionStatus: id => getCoworkStore().getSession(id, 0)?.status,
+                updateSessionStatus: (id, status) => { getCoworkStore().updateSession(id, { status }); },
+                isSessionActive: id => runtime.isSessionActive(id),
+                sendStreamError: (id, errorMessage) => {
+                  const windows = BrowserWindow.getAllWindows();
+                  windows.forEach(win => {
+                    if (win.isDestroyed()) return;
+                    win.webContents.send(CoworkIpcChannel.StreamError, {
+                      sessionId: id,
+                      error: errorMessage,
+                    });
+                  });
+                },
               });
             } catch (handlerError) {
               console.error(

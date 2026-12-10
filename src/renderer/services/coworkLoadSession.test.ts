@@ -20,6 +20,8 @@ import {
   setCurrentSession,
   setDraftPrompt,
   setMessageWindow,
+  setStreaming,
+  updateSessionStatus,
 } from '../store/slices/coworkSlice';
 import {
   type CoworkContextUsage,
@@ -280,6 +282,101 @@ describe('coworkService.loadSession', () => {
     expect(result?.messages).toHaveLength(40);
     expect(result?.totalMessages).toBe(40);
     expect(store.getState().cowork.currentSession?.messages).toHaveLength(40);
+  });
+
+  test('reconciles persisted non-running status when keeping a larger in-memory window that did not advance in flight', async () => {
+    const persistedMessages = makeMessages(39);
+    const inMemoryWithClientError: CoworkMessage[] = [
+      ...persistedMessages,
+      { id: 'error-1', type: 'system', content: 'Connection error.', timestamp: 40 },
+      { id: 'error-2', type: 'system', content: 'Connection error.', timestamp: 41 },
+    ];
+    store.dispatch(setCurrentSession({
+      ...makeSession(inMemoryWithClientError, 0, inMemoryWithClientError.length),
+      status: CoworkSessionStatusValue.Running,
+    }));
+    store.dispatch(setStreaming(true));
+
+    const persistedSession: CoworkSession = {
+      ...makeSession(persistedMessages.slice(9), 9, 39),
+      status: CoworkSessionStatusValue.Error,
+    };
+
+    vi.stubGlobal('window', {
+      electron: {
+        cowork: {
+          getSession: vi.fn(async () => ({ success: true, session: persistedSession })),
+          getSessionMessages: vi.fn(async () => ({
+            success: true,
+            messages: persistedMessages,
+            offset: 0,
+            total: 39,
+          })),
+          remoteManaged: vi.fn(async () => ({ remoteManaged: false })),
+        },
+      },
+    });
+
+    const result = await coworkService.loadSession('session-1', {
+      preserveLoadedRange: true,
+    });
+
+    expect(result?.messages).toHaveLength(41);
+    expect(result?.status).toBe(CoworkSessionStatusValue.Error);
+    expect(store.getState().cowork.currentSession?.messages).toHaveLength(41);
+    expect(store.getState().cowork.currentSession?.status).toBe(CoworkSessionStatusValue.Error);
+    expect(store.getState().cowork.isStreaming).toBe(false);
+  });
+
+  test('does not clobber a newly started running status when history advances while a preserved page is loading', async () => {
+    const persistedMessages = makeMessages(39);
+    const messagesWithNewTurn = makeMessages(40);
+    store.dispatch(setCurrentSession({
+      ...makeSession(persistedMessages, 0, 39),
+      status: CoworkSessionStatusValue.Error,
+    }));
+    store.dispatch(setStreaming(false));
+
+    const staleSession: CoworkSession = {
+      ...makeSession(persistedMessages.slice(9), 9, 39),
+      status: CoworkSessionStatusValue.Error,
+    };
+
+    vi.stubGlobal('window', {
+      electron: {
+        cowork: {
+          getSession: vi.fn(async () => ({ success: true, session: staleSession })),
+          getSessionMessages: vi.fn(async () => {
+            store.dispatch(updateSessionStatus({
+              sessionId: 'session-1',
+              status: CoworkSessionStatusValue.Running,
+            }));
+            store.dispatch(setMessageWindow({
+              sessionId: 'session-1',
+              messages: messagesWithNewTurn,
+              messagesOffset: 0,
+              totalMessages: 40,
+            }));
+            return {
+              success: true,
+              messages: persistedMessages,
+              offset: 0,
+              total: 39,
+            };
+          }),
+          remoteManaged: vi.fn(async () => ({ remoteManaged: false })),
+        },
+      },
+    });
+
+    const result = await coworkService.loadSession('session-1', {
+      preserveLoadedRange: true,
+    });
+
+    expect(result?.messages).toHaveLength(40);
+    expect(result?.status).toBe(CoworkSessionStatusValue.Running);
+    expect(store.getState().cowork.currentSession?.status).toBe(CoworkSessionStatusValue.Running);
+    expect(store.getState().cowork.isStreaming).toBe(true);
   });
 });
 

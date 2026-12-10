@@ -36,6 +36,7 @@ import { CoworkBtwStatus } from '../../../shared/cowork/btw';
 import {
   ASK_USER_QUESTION_TOOL_NAME,
   CoworkSessionSource,
+  CoworkSessionStatusValue,
   desktopSubmissionMessageId,
 } from '../../../shared/cowork/constants';
 import type { CoworkGoal } from '../../../shared/cowork/goal';
@@ -2691,8 +2692,28 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       }
       return result !== null && !this.isSessionActive(sessionId);
     }
-    if (run && !this.startingTurns.has(sessionId) && this.store.getSession(sessionId, 0)?.status === 'running') return false;
+    if (
+      run
+      && !isDshTerminalTurnStatus(run.status)
+      && !this.startingTurns.has(sessionId)
+      && this.store.getSession(sessionId, 0)?.status === CoworkSessionStatusValue.Running
+    ) {
+      return false;
+    }
+    const hadStarting = this.startingTurns.has(sessionId);
     this.stopSession(sessionId);
+    if (!hadStarting && !this.isSessionActive(sessionId)) {
+      const persisted = this.store.getSession(sessionId, 0);
+      if (persisted) {
+        if (persisted.status === CoworkSessionStatusValue.Running) {
+          checkAccess?.();
+          this.store.updateSession(sessionId, { status: CoworkSessionStatusValue.Idle });
+          this.emit('sessionStatus', sessionId, CoworkSessionStatusValue.Idle);
+        } else {
+          this.emit('sessionStatus', sessionId, persisted.status);
+        }
+      }
+    }
     return !this.isSessionActive(sessionId);
   }
 
@@ -3643,6 +3664,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     const starting = { controller: abortController, since: Date.now(), notDispatched: params.localTurnEvidence?.notDispatched, messageId: undefined as string | undefined };
     this.startingTurns.set(sessionId, starting);
     let waitingForOwner = false;
+    let markedRunningBeforeTurn = false;
     const clearStartingAbort = () => {
       if (this.startingTurns.get(sessionId) === starting) {
         this.startingTurns.delete(sessionId);
@@ -3745,8 +3767,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       starting.messageId = turnUserMessage?.id;
       waitingForOwner = !this.hostManager.isReady();
       if (waitingForOwner) {
-        this.store.updateSession(sessionId, { status: 'running' });
-        this.emit('sessionStatus', sessionId, 'running');
+        this.store.updateSession(sessionId, { status: CoworkSessionStatusValue.Running });
+        this.emit('sessionStatus', sessionId, CoworkSessionStatusValue.Running);
+        markedRunningBeforeTurn = true;
       }
       const client = await this.ensureReadyClient(abortController.signal).catch((error): null => {
         if (!abortController.signal.aborted) throw error;
@@ -4338,8 +4361,14 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         this.emit('sessionStopped', sessionId, { runIds: [], startedAt: starting.since });
         return;
       }
-      if (desktopMessageId && this.startingTurns.get(sessionId) === starting && !abortController.signal.aborted) {
-        this.setDeliveryOutcome(sessionId, starting.messageId, DshDeliveryOutcome.Unsent);
+      if (this.startingTurns.get(sessionId) === starting && !abortController.signal.aborted) {
+        if (desktopMessageId) {
+          this.setDeliveryOutcome(sessionId, starting.messageId, DshDeliveryOutcome.Unsent);
+        }
+        if (markedRunningBeforeTurn) {
+          this.store.updateSession(sessionId, { status: CoworkSessionStatusValue.Error });
+          this.emit('sessionStatus', sessionId, CoworkSessionStatusValue.Error);
+        }
       }
       throw error;
     } finally {
