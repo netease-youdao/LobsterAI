@@ -619,9 +619,12 @@ export function scheduleToPlanInfo(schedule: Schedule): PlanInfo {
   }
 
   const parts = schedule.expr.trim().split(/\s+/);
-  if (parts.length !== 5) return { ...DEFAULT_PLAN_INFO, planType: 'advanced' };
+  const [minRaw, hourRaw, domRaw, monthRaw, dowRaw] = parts;
+  // Basic plans cannot represent month restrictions or an explicit timezone.
+  if (parts.length !== 5 || monthRaw !== '*' || schedule.tz) {
+    return { ...DEFAULT_PLAN_INFO, planType: 'advanced' };
+  }
 
-  const [minRaw, hourRaw, domRaw, , dowRaw] = parts;
   const min = parseField(minRaw);
   const hour = parseField(hourRaw);
   const dom = parseField(domRaw);
@@ -632,7 +635,7 @@ export function scheduleToPlanInfo(schedule: Schedule): PlanInfo {
   }
 
   // Hourly: M * * * *
-  if (hour && hour.type === 'any' && dom && dom.type === 'any') {
+  if (hour && hour.type === 'any' && dom && dom.type === 'any' && dowRaw === '*') {
     return { ...DEFAULT_PLAN_INFO, planType: 'hourly', minute: min.value };
   }
 

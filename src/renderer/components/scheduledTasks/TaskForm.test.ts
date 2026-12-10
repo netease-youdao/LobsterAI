@@ -86,6 +86,29 @@ describe('createScheduledTaskFormState', () => {
     expect(form.modelId).toBe('');
   });
 
+  test.each([
+    { expr: '0 9 * 1 *', tz: undefined },
+    { expr: '0 9 * * *', tz: 'America/New_York' },
+    { expr: '15 * * * 1-5', tz: undefined },
+  ])('keeps $expr ($tz) in advanced mode when editing', ({ expr, tz }) => {
+    const task = makeTask({ schedule: { kind: ScheduleKind.Cron, expr, tz } });
+
+    expect(createScheduledTaskFormState(task, fallbackModelRef)).toMatchObject({
+      planType: 'advanced',
+      cronExpr: expr,
+      cronTz: tz ?? '',
+    });
+  });
+
+  test.each([
+    { expr: '0 9 * * *', planType: 'daily' },
+    { expr: '15 * * * *', planType: 'hourly' },
+  ])('keeps unrestricted $expr in $planType mode when editing', ({ expr, planType }) => {
+    const task = makeTask({ schedule: { kind: ScheduleKind.Cron, expr } });
+
+    expect(createScheduledTaskFormState(task, fallbackModelRef).planType).toBe(planType);
+  });
+
   test('applies template defaults for new tasks', () => {
     const template = SCHEDULED_TASK_TEMPLATES.find(
       item => item.id === ScheduledTaskTemplateId.TechBriefing,
