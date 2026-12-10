@@ -48,8 +48,8 @@ android {
         buildConfigField 'String', 'TEST_API_ORIGIN', quoted(testApiOrigin)
         minSdk 24
         targetSdk 36
-        versionCode 5
-        versionName '1.0.1'
+        versionCode 6
+        versionName '1.0.2'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
         buildConfigField 'String', 'TERMS_URL', quoted(setting('LOBSTER_TERMS_URL') ?: 'https://c.youdao.com/dict/hardware/law/service_agreement.html')
         buildConfigField 'String', 'PRIVACY_URL', quoted(setting('LOBSTER_PRIVACY_URL') ?: 'https://c.youdao.com/dict/hardware/law/personal_information_processing.html')
