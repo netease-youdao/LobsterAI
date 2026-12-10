@@ -363,8 +363,9 @@ struct UnifiedTaskSearchView: View {
                 selectDesktop(session)
             } label: {
                 TaskSearchResultLabel(
-                    title: session.title,
+                    title: session.displayTitle,
                     subtitle: subtitle,
+                    isForked: session.isForked,
                     timeText: timeText,
                     displayedTokens: displayedTokens,
                     opening: openingID == session.sessionId,
@@ -780,7 +781,7 @@ struct RemoteTaskSearchView: View {
     private func row(_ session: RemoteSessionSummary) -> some View {
         let subtitle = [session.deviceName, session.agent?.displayName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         let timeText = RemoteISO8601.date(from: session.updatedAt).map { RemoteSessionTimeFormatter.string(from: $0) }
-        return TaskSearchResultLabel(title: session.title, subtitle: subtitle, timeText: timeText,
+        return TaskSearchResultLabel(title: session.displayTitle, subtitle: subtitle, isForked: session.isForked, timeText: timeText,
                                      displayedTokens: displayedTokens, opening: openingID == session.sessionId)
     }
 
@@ -1029,6 +1030,7 @@ struct TaskSearchHeader: View {
 
 struct TaskSearchResultLabel: View {
     let title, subtitle: String
+    var isForked = false
     let timeText: String?
     let displayedTokens: [String]
     var opening = false
@@ -1044,6 +1046,7 @@ struct TaskSearchResultLabel: View {
                     .lineLimit(sizeCategory.isAccessibilityCategory ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .sessionForkIndicator(isForked && sourceIsCloud == nil)
                 if opening { LobsterActivityIndicator() }
             }
             if sizeCategory.isAccessibilityCategory {
@@ -1084,6 +1087,7 @@ struct TaskSearchResultLabel: View {
                     .foregroundColor(LobsterTheme.Colors.tertiaryText)
                     .accessibilityHidden(true)
             }
+            if isForked && sourceIsCloud != nil { SessionForkIcon(tint: LobsterTheme.Colors.tertiaryText) }
             Text(subtitle)
                 .lineLimit(sizeCategory.isAccessibilityCategory ? nil : 2)
                 .fixedSize(horizontal: false, vertical: true)

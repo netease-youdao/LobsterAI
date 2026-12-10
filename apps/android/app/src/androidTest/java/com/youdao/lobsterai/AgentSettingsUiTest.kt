@@ -156,6 +156,25 @@ class AgentSettingsUiTest {
             click(save)
             assertEquals(models.last().key to null, savedModel)
 
+            savedModel = null
+            open("model")
+            val configure = L10n.source("配置参数") + " · " + currentModel
+            val toggle = L10n.text("modelPicker.params.thinkingToggle", language)
+            click(configure)
+            assertTrue(button(toggle).isChecked)
+            click(toggle)
+            click(L10n.source("关闭"))
+            assertFalse(button(save).isEnabled)
+            click(configure)
+            assertTrue(button(toggle).isChecked)
+            click(toggle)
+            click(L10n.source("恢复默认"))
+            assertTrue(button(toggle).isChecked)
+            click(L10n.source("完成"))
+            assertNull(savedModel)
+            click(save)
+            assertEquals(models.first().key to null, savedModel)
+
             open("collaboration")
             assertFalse(button(save).isEnabled)
             assertTrue(button("研究助手").isChecked)

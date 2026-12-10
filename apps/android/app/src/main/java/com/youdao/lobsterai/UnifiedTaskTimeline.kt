@@ -15,6 +15,13 @@ internal fun mergeTaskSources(cloud: List<RemoteSessionSummary>, desktop: List<R
         .distinctBy { it.key }
         .sortedWith(compareByDescending<SourcedTask> { it.date }.thenByDescending { it.session.id }.thenBy { it.cloud })
 
+/** Defer older rows from the other source until its position in the merged timeline is known. */
+internal fun chronologicalDrawerRows(merged: List<SourcedTask>, unfinishedCloudTail: Instant?,
+    unfinishedDesktopTail: Instant?): List<SourcedTask> = merged.filter { row ->
+    val otherTail = if (row.cloud) unfinishedDesktopTail else unfinishedCloudTail
+    otherTail == null || (row.date?.let { it >= otherTail } ?: row.session.activeInDrawer)
+}
+
 internal fun nextTaskPages(cloudMore: Boolean, cloudTail: Instant?, desktopMore: Boolean, desktopTail: Instant?): Pair<Boolean, Boolean> {
     if (!cloudMore || !desktopMore || cloudTail == null || desktopTail == null ||
         Duration.between(cloudTail, desktopTail).abs() <= Duration.ofDays(1)) return cloudMore to desktopMore

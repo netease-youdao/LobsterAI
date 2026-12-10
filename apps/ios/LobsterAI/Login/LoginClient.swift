@@ -72,6 +72,10 @@ final class UnavailableLoginProvider: LoginProviding {
     }
 }
 
+#if LOBSTER_REQUIRE_ACCOUNT_LOGIN && (!canImport(LobsterNativeLogin) || REMOTE_UNIT_TESTS)
+#error("This build requires the native account provider. Install the account extension and build the app workspace.")
+#endif
+
 enum LoginProviderFactory {
     static func makeProvider() -> LoginProviding {
         #if canImport(LobsterNativeLogin) && !REMOTE_UNIT_TESTS

@@ -19,7 +19,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
@@ -33,6 +32,8 @@ import androidx.compose.ui.window.DialogProperties
 
 /** Device-management colors mirror iOS RemoteDevicesView and LobsterTheme. */
 internal object RemoteDevicePalette {
+    val secondarySurface: Color @Composable get() =
+        if (isLobsterInDarkTheme()) Color(0xFF141720) else Color(0xFFF5F6FA)
     val supporting: Color @Composable get() =
         if (isLobsterInDarkTheme()) Color(0x99EBEBF5) else Color(0x993C3C43)
     val tertiary: Color @Composable get() =
@@ -85,6 +86,7 @@ internal fun RemoteDeviceButton(
         RemoteDeviceButtonStyle.DESTRUCTIVE -> RemoteDevicePalette.destructive
     }
     val background = if (style == RemoteDeviceButtonStyle.PRIMARY) RemoteDevicePalette.actionSurface
+        else if (trailingArrow) RemoteDevicePalette.secondarySurface
         else MaterialTheme.colorScheme.background.copy(alpha = 0.6f)
     Surface(onClick = onClick, modifier = modifier, enabled = enabled, shape = RoundedCornerShape(12.dp),
         color = background, contentColor = foreground.copy(alpha = if (enabled) 1f else 0.45f),
@@ -95,8 +97,8 @@ internal fun RemoteDeviceButton(
             verticalAlignment = Alignment.CenterVertically) {
             if (leadingIcon != null) LobsterIcon(leadingIcon, 16.dp, tint = foreground)
             Text(title, modifier = if (trailingArrow) Modifier.weight(1f) else Modifier,
-                style = LobsterTypography.ButtonLabel)
-            if (trailingArrow) LobsterIcon(LobsterIconName.ArrowRight, 16.dp, tint = foreground)
+                style = if (trailingArrow) LobsterTypography.Emphasis else LobsterTypography.ButtonLabel)
+            if (trailingArrow) LobsterIcon(LobsterIconName.ArrowRight, 12.dp, tint = foreground)
         }
     }
 }
@@ -115,22 +117,22 @@ internal fun RemoteDeviceSummary(
     onSelect: (() -> Unit)? = null,
     isOnline: Boolean = false,
     badgeLabel: String? = null,
+    dotColor: Color = statusColor,
 ) {
-    val narrowCard = !mobile && LocalConfiguration.current.screenWidthDp < 400
     val selection = if (onSelect == null) Modifier else Modifier
         .clickable(role = Role.Button, onClick = onSelect)
         .semantics { this.selected = selected }
-    val iconBg = if (isOnline) RemoteDevicePalette.homeAuxiliarySurface else MaterialTheme.colorScheme.background
+    val iconBg = if (!mobile) RemoteDevicePalette.secondarySurface else if (isOnline) RemoteDevicePalette.homeAuxiliarySurface else MaterialTheme.colorScheme.background
     val iconTint = if (isOnline) MaterialTheme.colorScheme.onSurface else RemoteDevicePalette.supportingIcon
     Row(Modifier.fillMaxWidth().then(selection), verticalAlignment = Alignment.Top,
-        horizontalArrangement = Arrangement.spacedBy(if (narrowCard) 8.dp else 12.dp)) {
-        Box(Modifier.size(if (narrowCard) 36.dp else 44.dp)) {
+        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Box(Modifier.size(44.dp)) {
             Box(Modifier.fillMaxSize().background(iconBg, RoundedCornerShape(12.dp)),
                 contentAlignment = Alignment.Center) {
-                LobsterIcon(icon, 22.dp, tint = iconTint)
+                LobsterIcon(icon, if (mobile) 22.dp else 19.dp, tint = iconTint)
             }
             Box(Modifier.align(Alignment.TopEnd).offset(x = 2.dp, y = (-2).dp).size(9.dp)
-                .background(statusColor, CircleShape)
+                .background(dotColor, CircleShape)
                 .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape))
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -162,6 +164,34 @@ internal fun RemoteDeviceSummary(
         if (busy) LobsterActivityIndicator()
         else if (selected) LobsterIcon(LobsterIconName.CheckCircleFilled, 20.dp,
             contentDescription = selectedLabel, tint = MaterialTheme.colorScheme.onSurface)
+    }
+}
+
+@Composable
+internal fun RemoteDeviceNotice(summary: String, action: String, refresh: Boolean = false,
+    enabled: Boolean = true, onClick: () -> Unit) {
+    val label: @Composable (Modifier) -> Unit = { modifier ->
+        Text(summary, modifier, color = RemoteDevicePalette.secondary, style = LobsterTypography.Caption)
+    }
+    val button: @Composable () -> Unit = {
+        val color = RemoteDevicePalette.helpLink.copy(alpha = if (enabled) 1f else .45f)
+        Row(Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .heightIn(min = 36.dp).widthIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.End)) {
+            if (refresh) LobsterIcon(LobsterIconName.Refresh, 12.dp, tint = color)
+            Text(action, color = color, style = LobsterTypography.Caption, fontWeight = FontWeight.Medium)
+            if (!refresh) LobsterIcon(LobsterIconName.ChevronRight, 10.dp, tint = color)
+        }
+    }
+    val bar = Modifier.fillMaxWidth().background(RemoteDevicePalette.secondarySurface, RoundedCornerShape(12.dp))
+        .padding(horizontal = 12.dp, vertical = 6.dp)
+    if (LocalDensity.current.fontScale >= 1.5f) {
+        Column(bar, verticalArrangement = Arrangement.spacedBy(4.dp)) { label(Modifier); button() }
+    } else {
+        Row(bar, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            label(Modifier.weight(1f))
+            button()
+        }
     }
 }
 

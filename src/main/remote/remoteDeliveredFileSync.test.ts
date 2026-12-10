@@ -133,39 +133,62 @@ function fixture() {
 }
 
 describe('delivered files require live preparation and current successful-run evidence', () => {
-  test.each(['deliver', 'changed', 'no producer', 'later turn', 'reset', 'unrelated file', 'owner changed', 'damaged history'] as const)(
-    'handles a presentation linked after an unsuccessful turn (%s)', async scenario => {
-      const f = fixture();
-      const deck = path.join(f.workspace, '自我介绍.pptx');
-      const original = path.join(f.workspace, 'existing.pptx');
-      f.write('pre-existing', original);
-      await f.prepare();
-      f.write('generated slides', deck);
-      f.write('draft slides', path.join(f.workspace, 'draft.pptx'));
-      f.finish({ status: 'failed', withoutTools: scenario === 'no producer', assistantText: '',
-        toolResult: scenario === 'unrelated file' ? 'saved other-自我介绍.pptx' : 'saved 自我介绍.pptx' });
-      await f.collect();
-      expect(f.accept).not.toHaveBeenCalled();
-      if (scenario === 'damaged history') f.db.prepare("UPDATE remote_state SET value='{' WHERE key='runHistory:s:run1'").run();
-      if (scenario === 'owner changed') { f.switchAccount(otherOwner); f.switchAccount(owner); }
-      if (scenario === 'reset') f.sync.clear();
-      f.store.beginRun('s', 'next');
-      await f.prepare();
-      if (scenario === 'changed') {
-        await new Promise(resolve => setTimeout(resolve, 10));
-        f.write('replaced slides', deck);
-      }
-      if (scenario === 'later turn') {
-        f.store.updateRun('s', 'succeeded');
-        f.store.beginRun('s', 'third');
+  describe.each([1, 2])('with %i unsuccessful turns', turns => {
+    test.each(['deliver', 'changed', 'no producer', 'later turn', 'reset', 'unrelated file', 'owner changed', 'damaged history'] as const)(
+      'handles a presentation linked after an unsuccessful turn (%s)', async scenario => {
+        const f = fixture();
+        const deck = path.join(f.workspace, '自我介绍.pptx');
+        const original = path.join(f.workspace, 'existing.pptx');
+        f.write('pre-existing', original);
         await f.prepare();
-      }
-      const runId = f.store.run('s')!.runId;
-      f.message('reply', 'assistant', `[slides](${deck}) [existing](${original})`, { remoteRunId: runId });
-      f.store.updateRun('s', 'succeeded');
-      await f.collect({ ...policy, types: [{ ...policy.types[0], category: 'document', extensions: ['pptx'] }] });
-      expect(f.accept.mock.calls.map(call => call.slice(1, 4))).toEqual(scenario === 'deliver' ? [['reply', runId, deck]] : []);
-    });
+        f.write('generated slides', deck);
+        f.write('draft slides', path.join(f.workspace, 'draft.pptx'));
+        f.finish({ status: 'failed', withoutTools: scenario === 'no producer', assistantText: '',
+          toolResult: scenario === 'unrelated file' ? 'saved other-自我介绍.pptx' : 'saved 自我介绍.pptx' });
+        await f.collect();
+        expect(f.accept).not.toHaveBeenCalled();
+        if (scenario === 'damaged history') f.db.prepare("UPDATE remote_state SET value='{' WHERE key='runHistory:s:run1'").run();
+        if (scenario === 'owner changed') { f.switchAccount(otherOwner); f.switchAccount(owner); }
+        if (scenario === 'reset') f.sync.clear();
+        f.store.beginRun('s', 'next');
+        await f.prepare();
+        if (turns === 2 || scenario === 'later turn') {
+          f.store.updateRun('s', scenario === 'later turn' ? 'succeeded' : 'cancelled');
+          await f.collect();
+          f.store.beginRun('s', 'third');
+          await f.prepare();
+        }
+        if (scenario === 'changed') {
+          await new Promise(resolve => setTimeout(resolve, 10));
+          f.write('replaced slides', deck);
+        }
+        const runId = f.store.run('s')!.runId;
+        f.message('reply', 'assistant', `[slides](${deck}) [existing](${original})`, { remoteRunId: runId });
+        f.store.updateRun('s', 'succeeded');
+        await f.collect({ ...policy, types: [{ ...policy.types[0], category: 'document', extensions: ['pptx'] }] });
+        expect(f.accept.mock.calls.map(call => call.slice(1, 4))).toEqual(scenario === 'deliver' ? [['reply', runId, deck]] : []);
+      });
+  });
+
+  test.each([8, 9])('limits presentation recovery after %i interrupted runs to the retained window', async turns => {
+    const f = fixture();
+    const deck = path.join(f.workspace, 'slides.pptx');
+    await f.prepare();
+    f.write('slides', deck);
+    f.write();
+    f.finish({ status: 'failed', assistantText: '', toolResult: 'saved slides.pptx and report.md' });
+    for (let turn = 1; turn < turns; turn++) {
+      f.store.beginRun('s', `interruption-${turn}`);
+      await f.prepare();
+      f.store.updateRun('s', 'cancelled');
+    }
+    f.store.beginRun('s', 'delivery');
+    await f.prepare();
+    f.message('reply', 'assistant', '[deck](slides.pptx) [notes](report.md)', { remoteRunId: 'delivery' });
+    f.store.updateRun('s', 'succeeded');
+    await f.collect({ ...policy, types: [...policy.types, { ...policy.types[0], category: 'document', extensions: ['pptx'] }] });
+    expect(f.accept.mock.calls.map(call => call[3])).toEqual(turns === 8 ? [deck] : []);
+  });
 
   test('a damaged previous run cannot interrupt ordinary current-run deliveries', async () => {
     const f = fixture();

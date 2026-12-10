@@ -9,6 +9,18 @@ const browser = (comment = '把按钮改成点我') => ({ browserAnnotations: [{
     screenshot: { status: 'ready', asset: { assetId: 'private-asset' } } }] }] });
 
 describe('remote annotation text', () => {
+  it.each(['引用原文', 'Quoted text'])('preserves literal %s headings and separates genuine excerpts from other notes', heading => {
+    const question = `Question\n\n${heading}\nLiteral user text`;
+    const row = { id: 'm', type: 'user', content: question };
+    expect(replyBlocks(row, {})).toMatchObject([{ blockId: expect.not.stringMatching(/^quote_/u), text: question }]);
+    const metadata = { ...browser(), selectedTextSnippets: [{ text: 'A' }, { text: 'B' }] };
+    const [body, quote] = replyBlocks(row, metadata);
+    expect(body.text).toContain(question);
+    expect(body.text).toContain('把按钮改成点我');
+    expect(quote.blockId).toMatch(/^quote_/u);
+    expect(quote.text).toMatch(/\nA\n\nB$/u);
+    expect(quote.text).not.toContain('把按钮改成点我');
+  });
   it('retains user requests in a compatible text block and never copies reference metadata', () => {
     const output = replyBlocks({ id: 'm', type: 'user', content: '' }, browser());
     expect(output).toHaveLength(1); expect(output[0].type).toBe('text');

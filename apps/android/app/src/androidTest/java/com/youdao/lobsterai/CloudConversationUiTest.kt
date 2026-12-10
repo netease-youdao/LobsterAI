@@ -657,9 +657,6 @@ class CloudConversationUiTest {
             run.put("queueInfo", cloudObject("aheadInScope" to 2))
             runBlocking { ws.refresh("cloud-ui") }
             item(L10n.source("你还有 %d 个任务排在前面").format(2))
-            item(L10n.source("查看原始附件"))
-            capture("queue-and-original")
-            tap(L10n.source("查看原始附件"))
             item(L10n.source("请求超时，请稍后重试"))
             val retryBounds = android.graphics.Rect().also { item(L10n.source("请求超时，请稍后重试")).getBoundsInScreen(it) }
             val replyBounds = android.graphics.Rect().also { item("Hello Android").getBoundsInScreen(it) }
@@ -669,7 +666,6 @@ class CloudConversationUiTest {
             fixtureMessages.put(cloudObject("messageId" to "m3", "role" to "user", "text" to "Second attachment",
                 "assets" to JSONArray().put(cloudObject("assetId" to "other")), "firstSeq" to "3", "revision" to "1"))
             runBlocking { ws.refresh("cloud-ui") }
-            tap(L10n.source("查看原始附件"))
             item("other.txt")
             item(L10n.source("请求超时，请稍后重试"))
             fixtureMessages.remove(fixtureMessages.length() - 1)

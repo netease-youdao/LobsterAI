@@ -1,9 +1,16 @@
 package com.youdao.lobsterai
 
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.sp
@@ -38,7 +45,7 @@ internal data class MediaConfirmation(val video: Boolean, val body: String, val 
             return MediaConfirmation(video, details.joinToString("\n\n"), cost, prompt, specs)
         }
     }
-    val icon get() = if (video) LobsterIconName.Video else LobsterIconName.Photo
+    val icon get() = if (video) LobsterIconName.Film else LobsterIconName.Photo
     fun title(question: RemoteQuestion) = question.title.ifBlank { L10n.source(if (video) "确认生成视频？" else "继续生成图片？") }
 }
 
@@ -91,10 +98,36 @@ internal fun MediaConfirmationCard(media: MediaConfirmation, question: RemoteQue
             }
         }
         if (media.body.isNotBlank()) Text(media.body, style = LobsterTypography.Body.copy(fontSize = 15.sp))
-        media.prompt?.let {
-            Text(L10n.source("生成描述"), style = LobsterTypography.Caption)
-            Text(it, style = LobsterTypography.SecondaryBody, maxLines = if (expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis)
-            if (it.length > 90 || it.lines().size > 3) TextButton(onClick = { expanded = !expanded }) { Text(L10n.source(if (expanded) "收起" else "展开")) }
+        media.prompt?.takeIf { it.isNotEmpty() }?.let { prompt ->
+            var truncated by remember(question.id, prompt) { mutableStateOf(false) }
+            val caption = LobsterTypography.Caption.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            Column(
+                Modifier.fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Text(L10n.source("生成描述"), style = caption, color = secondary)
+                Text(
+                    prompt, Modifier.fillMaxWidth().animateContentSize(tween(160, easing = LinearOutSlowInEasing)),
+                    style = LobsterTypography.SecondaryBody,
+                    maxLines = if (expanded) Int.MAX_VALUE else 3,
+                    overflow = TextOverflow.Ellipsis,
+                    onTextLayout = { if (!expanded) truncated = it.hasVisualOverflow },
+                )
+                if (truncated || prompt.length > 90 || prompt.lines().size > 3) {
+                    Row(
+                        Modifier.fillMaxWidth().clickable(role = Role.Button) { expanded = !expanded }
+                            .padding(top = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(L10n.source(if (expanded) "收起" else "展开"), style = caption, color = secondary)
+                        LobsterIcon(LobsterIconName.ChevronDown, 10.dp,
+                            modifier = Modifier.rotate(if (expanded) 180f else 0f), tint = secondary)
+                    }
+                }
+            }
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             media.specs.forEach { Surface(shape = RoundedCornerShape(8.dp), border = BorderStroke(.5.dp, drawerPalette().separator), color = MaterialTheme.colorScheme.surfaceVariant) {

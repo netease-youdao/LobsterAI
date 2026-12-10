@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
-import { extractUserMessageFileAttachments } from './userMessageFileAttachments';
+import { extractRemoteMessageFileAttachments, extractUserMessageFileAttachments, getUserMessageDisplayParts, type UserMessageFileAttachment } from './userMessageFileAttachments';
 
 // ─── Passthrough ────────────────────────────────────────────
 
@@ -127,5 +127,50 @@ describe('file attachment extraction', () => {
     const result = extractUserMessageFileAttachments(content);
     expect(result.text).toBe(content);
     expect(result.attachments).toEqual([]);
+  });
+});
+
+describe('mobile file attachment display', () => {
+  const folder = `remote-inputs/${'a'.repeat(64)}/344bf80f-a6a1-4a77-b875-6f484f1a50a6`;
+  const id = 'f04a415a-5f64-4636-bc16-2702260faab9';
+  const video = { name: '485.mp4', path: `C:/Users/me/${folder}/${id}.mp4`.replace(/\//gu, '\\'), isDirectory: false };
+  const document = { name: '报告 ] "终稿".pdf', path: `/Users/me/Application Support/${folder}/${id}.pdf`, isDirectory: false };
+  const reference = (file: UserMessageFileAttachment) => `[File: ${JSON.stringify(file.name)}] ${JSON.stringify(file.path)}`;
+
+  test('keeps a verbatim mobile reference in a desktop message', () => {
+    const content = reference(video);
+    expect(getUserMessageDisplayParts(content, { remoteRunId: 'local-run' })).toEqual({
+      text: content, attachments: [], pastedTexts: [],
+    });
+  });
+
+  test.each([{ remoteCommandId: 'command' }, { isForkedRemoteUserMessage: true }])(
+    'keeps quoted desktop labels in the caption of a mobile file', metadata => {
+      const caption = '输入文件: /tmp/example.txt';
+      expect(getUserMessageDisplayParts(caption + '\n\n' + reference(video), metadata)).toEqual({
+        text: caption, attachments: [video], pastedTexts: [],
+      });
+    },
+  );
+
+  test('shows the original filename for an attachment-only Windows message', () => {
+    expect(extractRemoteMessageFileAttachments(reference(video))).toEqual({ text: '', attachments: [video] });
+  });
+
+  test('keeps the caption, image fallback and file order across platforms', () => {
+    const fallback = '[File: "大图.jpg"]';
+    const content = ['总结一下', reference(document), fallback, reference(video)].join('\n\n');
+    expect(extractRemoteMessageFileAttachments(content)).toEqual({
+      text: `总结一下\n\n${fallback}`, attachments: [document, video],
+    });
+  });
+
+  test.each([
+    reference(document) + '\n\n这是一个示例',
+    '[File: "example.pdf"] "/tmp/example.pdf"',
+    '[File: "broken.pdf"] "C:\\invalid"',
+    '[File: "large.png"]',
+  ])('preserves ordinary text, malformed references and standalone image fallbacks', content => {
+    expect(extractRemoteMessageFileAttachments(content)).toEqual({ text: content, attachments: [] });
   });
 });

@@ -50,8 +50,7 @@ private enum class InvoiceAction(val key: String) { SUBMIT("submit"), VERIFY("ve
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true,
         confirmValueChange = { it != SheetValue.Hidden || !busyNow })
     val sticky = LocalConfiguration.current.screenHeightDp >= 480 && LocalDensity.current.fontScale <= 1.3f
-    LobsterBottomSheet(onDismissRequest = { if (!busy) onDismiss() }, sheetState = state, dragHandle = null,
-        containerColor = profileCanvas()) {
+    LobsterBottomSheet(onDismissRequest = { if (!busy) onDismiss() }, sheetState = state, dragHandle = null) {
         val focus = LocalFocusManager.current
         Column(Modifier.fillMaxWidth().fillMaxHeight(.94f).imePadding()
             .pointerInput(focus) { detectTapGestures { focus.clearFocus() } },

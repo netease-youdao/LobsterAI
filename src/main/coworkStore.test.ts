@@ -1644,6 +1644,7 @@ test('forkSession copies stable history and records fork metadata', () => {
   insertSession(sid);
   insertMessage('msg-user', sid, 'user', 'start here', JSON.stringify({
     keep: true,
+    remoteCommandId: 'parent-cmd-1',
     [OpenClawCronRunMetadataKey.SessionKey]: 'agent:main:cron:job-1:run:run-1',
     [OpenClawCronRunMetadataKey.EntryIndex]: 0,
   }), 1, 1000);
@@ -1683,7 +1684,7 @@ test('forkSession copies stable history and records fork metadata', () => {
   expect(fork.messages).toHaveLength(2);
   expect(fork.messages.map((message) => message.content)).toEqual(['start here', 'finished answer']);
   expect(fork.messages.every((message) => !['msg-user', 'msg-assistant'].includes(message.id))).toBe(true);
-  expect(fork.messages[0].metadata).toEqual({ keep: true });
+  expect(fork.messages[0].metadata).toEqual({ keep: true, isForkedRemoteUserMessage: true });
   expect(fork.messages[1].metadata).toEqual({
     keep: 'yes',
     toolUseId: deriveForkToolUseId(fork.id, 'tool-done'),

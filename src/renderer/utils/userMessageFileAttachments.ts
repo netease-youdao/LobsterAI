@@ -8,6 +8,10 @@
  * DISPLAY ONLY — does not affect what was sent to the AI model.
  */
 
+import { extractPastedTextBlocks } from '../../shared/cowork/pastedText';
+import type { CoworkMessageMetadata } from '../types/cowork';
+import { parseUserMessageForDisplay } from './userMessageDisplay';
+
 // Labels ever produced by the payload builder (i18n `inputFileLabel` /
 // `inputFolderLabel`, plus the pre-i18n hardcoded value). Longest-first so
 // "输入文件夹" wins over its prefix "输入文件".
@@ -91,4 +95,56 @@ export function extractUserMessageFileAttachments(
     text: lines.slice(0, attachmentStart).join('\n').trim(),
     attachments,
   };
+}
+
+// InputPreparationService appends one JSON-quoted file reference per paragraph.
+// Parse only its trailing block and local cache paths, including in saved chats.
+const REMOTE_REFERENCE = /^\[File: ("(?:[^"\\]|\\.)*")\](?: ("(?:[^"\\]|\\.)*"))?$/u;
+const REMOTE_CACHE_FILE = /^(?:\/|[a-z]:\/).*\/remote-inputs\/[a-f0-9]{64}\/[a-f0-9-]{36}\/[a-f0-9-]{36}(?:\.[a-z0-9.]*)?$/iu;
+
+export function extractRemoteMessageFileAttachments(content: string): ExtractedUserMessageFileAttachments {
+  const attachments: UserMessageFileAttachment[] = [];
+  if (!content.includes('[File: "')) return { text: content, attachments };
+
+  const paragraphs = content.split(/\r?\n\r?\n/u);
+  const imageFallbacks: string[] = [];
+  let start = paragraphs.length;
+  while (start > 0) {
+    const paragraph = paragraphs[start - 1];
+    const reference = REMOTE_REFERENCE.exec(paragraph);
+    if (!reference) break;
+    try {
+      const name: string = JSON.parse(reference[1]);
+      if (reference[2]) {
+        const path: string = JSON.parse(reference[2]);
+        if (!REMOTE_CACHE_FILE.test(path.replace(/\\/gu, '/'))) break;
+        attachments.push({ name, path, isDirectory: false });
+      } else {
+        // An oversized image without a thumbnail still needs its visible filename.
+        imageFallbacks.push(paragraph);
+      }
+    } catch {
+      break;
+    }
+    start--;
+  }
+  if (!attachments.length) return { text: content, attachments };
+  return {
+    text: [...paragraphs.slice(0, start), ...imageFallbacks.reverse()].join('\n\n'),
+    attachments: attachments.reverse(),
+  };
+}
+
+export function getUserMessageDisplayParts(content: string, metadata?: CoworkMessageMetadata) {
+  const isRemote = Boolean(metadata?.remoteCommandId) || metadata?.isForkedRemoteUserMessage === true;
+  const remote = isRemote ? extractRemoteMessageFileAttachments(content) : { text: content, attachments: [] };
+  const { text, blocks } = extractPastedTextBlocks(remote.text);
+  const displayText = parseUserMessageForDisplay(text, {
+    localMediaAttachments: Array.isArray(metadata?.localMediaAttachments) ? metadata.localMediaAttachments : [],
+  });
+  // A remote file's caption is user-authored, even if its last line quotes a desktop file label.
+  const files = remote.attachments.length
+    ? { text: displayText, attachments: remote.attachments }
+    : extractUserMessageFileAttachments(displayText);
+  return { ...files, pastedTexts: blocks };
 }

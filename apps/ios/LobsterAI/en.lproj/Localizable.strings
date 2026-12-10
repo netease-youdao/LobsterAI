@@ -334,6 +334,7 @@
 "voice.input.cancel" = "Cancel recording";
 "voice.input.finish" = "Finish recording";
 "voice.input.listening" = "Listening";
+"分叉" = "Fork";
 "未命名会话" = "Untitled Conversation";
 "正在同步任务…" = "Syncing Tasks…";
 "任务同步失败" = "Task sync failed";

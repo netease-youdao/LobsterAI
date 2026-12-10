@@ -334,6 +334,7 @@
 "voice.input.cancel" = "取消录音";
 "voice.input.finish" = "完成录音";
 "voice.input.listening" = "正在收音";
+"分叉" = "分叉";
 "未命名会话" = "未命名会话";
 "正在同步任务…" = "正在同步任务…";
 "任务同步失败" = "任务同步失败";

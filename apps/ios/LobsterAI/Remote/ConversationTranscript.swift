@@ -438,6 +438,23 @@ struct ConversationUserMessageText: View {
     }
 }
 
+/// The projection reserves quote_ block IDs for selected text. Ordinary messages stay verbatim.
+struct ConversationDesktopQuote: View {
+    let source: String
+
+    var body: some View {
+        Text(verbatim: source.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).last.map(String.init) ?? source)
+            .lobsterFont(.secondaryBody)
+            .foregroundColor(LobsterTheme.Colors.secondaryText)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.leading, 9)
+            .overlay(alignment: .leading) {
+                Capsule().fill(LobsterTheme.Colors.secondaryText.opacity(0.5)).frame(width: 2)
+            }
+            .accessibilityLabel(Text(verbatim: source))
+    }
+}
+
 struct ConversationUserBubble<Content: View>: View {
     let onCopy: (() -> Void)?
     @ViewBuilder let content: () -> Content
@@ -1270,6 +1287,7 @@ struct ConversationArtifactPreviewItem: Identifiable, Equatable {
     let mimeType: String?
     let sizeBytes: Int64?
 
+    var videoHistoryKey: String?
     var previewKind: String?
     var isPreviewOnly = false
     var representationName: String?
@@ -1302,7 +1320,8 @@ struct ConversationArtifactPreviewItem: Identifiable, Equatable {
         }
     }
 
-    init(url: URL, name: String, mimeType: String? = nil, sizeBytes: Int64? = nil) {
+    init(url: URL, name: String, mimeType: String? = nil, sizeBytes: Int64? = nil, videoHistoryKey: String? = nil) {
+        self.videoHistoryKey = videoHistoryKey
         self.url = url
         self.name = name
         self.mimeType = mimeType
@@ -1391,6 +1410,45 @@ struct ConversationArtifactPreviewPush: View {
 /// Routes Markdown, Code/Text, HTML, Images, Office/PDF (QuickLook), and unsupported
 /// binary archives to the best mobile reader or direct export sheet.
 struct ConversationArtifactPreviewPage: View {
+    let item: ConversationArtifactPreviewItem
+    let back: () -> Void
+
+    @State private var checkedURL: URL?
+    @State private var verified: WrappedVideoFile?
+
+    var body: some View {
+        Group {
+            if WrappedVideoFile.candidate(item.name) == nil || item.representationName != nil {
+                ConversationArtifactReader(item: item, back: back)
+            } else if checkedURL == item.url {
+                ConversationArtifactReader(item: resolvedItem, back: back)
+            } else {
+                VStack { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+                    .lobsterTopBar { HStack { LobsterNavigationBackButton(action: back); Spacer() } }
+            }
+        }
+        .task(id: item.url) {
+            guard WrappedVideoFile.candidate(item.name) != nil, item.representationName == nil else { return }
+            let file = await WrappedVideoFile.resolve(item.url, name: item.name)
+            guard !Task.isCancelled else { return }
+            verified = file
+            if let key = item.videoHistoryKey { UserDefaults.standard.set(file != nil, forKey: key) }
+            checkedURL = item.url
+        }
+    }
+
+    private var resolvedItem: ConversationArtifactPreviewItem {
+        guard let verified else { return item }
+        var result = ConversationArtifactPreviewItem(url: verified.url, name: verified.url.lastPathComponent,
+                                                    mimeType: verified.mimeType, sizeBytes: item.sizeBytes)
+        result.previewKind = "video"
+        result.loadOriginal = item.loadOriginal
+        result.isPreviewOnly = item.isPreviewOnly
+        return result
+    }
+}
+
+private struct ConversationArtifactReader: View {
     let item: ConversationArtifactPreviewItem
     let back: () -> Void
 
@@ -1582,7 +1640,7 @@ struct ConversationArtifactPreviewPage: View {
             ArtifactZoomableImageView(fileURL: item.url)
 
         case .quickLook:
-            if item.previewKind == "video" {
+            if item.previewKind == "video" || descriptor.iconStyle == .video {
                 ArtifactVideoReader(url: item.url) { unsupportedExportView }
             } else if QLPreviewController.canPreview(item.url as NSURL) {
                 RemoteQuickLookPreview(url: item.url)
@@ -2014,6 +2072,7 @@ private struct ConversationHeaderStatusDot: View {
 /// Unified floating header pill for Cloud and Desktop conversation screens.
 struct ConversationHeaderPill<Leading: View>: View {
     let title: String
+    var isForked = false
     var subtitle: String? = nil
     var status: ConversationHeaderStatus = .idle
     var isVisible = true
@@ -2046,6 +2105,7 @@ struct ConversationHeaderPill<Leading: View>: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .multilineTextAlignment(.center)
+                    .sessionForkIndicator(isForked)
                 if let subtitle, !subtitle.isEmpty {
                     HStack(spacing: 5) {
                         if status == .active {

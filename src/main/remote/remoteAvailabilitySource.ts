@@ -6,7 +6,7 @@ import { replaceCoreTrigger } from './remoteCoreTriggers';
 import { questionSessionSql, questionStatusSql } from './remoteQuestionEvidence';
 import { ReplyModelMetadataBytes } from './remoteReplyModel';
 import { truncateRedactedChars } from './remoteReplyProjection';
-import { fitExpertSessionPreview } from './remoteSessionPreview';
+import { fitExpertSessionPreview, syncedSessionTitle } from './remoteSessionPreview';
 import type { ProjectionRecord, RemoteRun, RemoteStore } from './remoteStore';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
@@ -112,7 +112,8 @@ export function availabilityControlSnapshot(store: RemoteStore, localId: string,
       if (countTowardsWire) capturedBytes += bytes;
       if (bytes > maxBytes || capturedBytes > 1024 * 1024) throw new Error('REMOTE_CONTROL_CHECKPOINT_BUDGET');
     };
-    const session = store.db.prepare('SELECT substr(title,1,128) AS title,created_at,updated_at,status FROM cowork_sessions WHERE id=?').get(localId) as Record<string, any> | undefined;
+    const session = store.db.prepare(`SELECT substr(title,1,128) AS title,created_at,updated_at,status,
+      ${store.hasForkParentColumn ? 'parent_session_id' : 'NULL'} AS parent_session_id FROM cowork_sessions WHERE id=?`).get(localId) as Record<string, any> | undefined;
     if (!session) throw new Error('REMOTE_CONTROL_CORE_SESSION_MISSING');
     const binding = store.controlBinding(localId);
     if (!binding || store.isSyncClosed(localId)) throw new Error('REMOTE_CONTROL_CORE_SESSION_CLOSED');
@@ -179,7 +180,7 @@ export function availabilityControlSnapshot(store: RemoteStore, localId: string,
     const inputVersion = store.inputVersion(localId);
     const recent = store.db.prepare("SELECT substr(content,1,512) AS content FROM cowork_messages WHERE session_id=? AND type IN ('user','assistant') ORDER BY sequence DESC LIMIT 1").get(localId) as { content: string } | undefined;
     const summary = fitExpertSessionPreview({
-      sessionId: binding.session_id, title: truncateRedactedChars(String(session.title || ''), 128), origin: store.get(`origin:${localId}`) || 'desktop',
+      sessionId: binding.session_id, title: syncedSessionTitle(truncateRedactedChars(String(session.title || ''), 128), Boolean(session.parent_session_id?.trim())), origin: store.get(`origin:${localId}`) || 'desktop',
       workspaceId: store.get(`workspace:${localId}`), preview: truncateRedactedChars(recent?.content || '', 512), createdAt: new Date(session.created_at).toISOString(),
       updatedAt: new Date(session.updated_at).toISOString(), localStatus: session.status, controlVersion, run,
       ...(store.currentTaskUsage(localId) ? { taskUsage: store.currentTaskUsage(localId) } : {}),

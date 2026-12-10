@@ -80,6 +80,13 @@ internal enum class RemoteDeviceMenuAction(val label: String, val icon: LobsterI
     RETIRE("从账号移除此电脑", LobsterIconName.SystemTrash, true),
 }
 
+internal fun RemoteDesktop.cardActionLabel(selected: Boolean, needsRecovery: Boolean): String = when {
+    needsRecovery -> if (selected) "查看历史任务" else "切换到此电脑 · 查看历史"
+    !selected -> RemoteDeviceMenuAction.SWITCH.label
+    isSyncOnly -> "查看同步任务"
+    else -> RemoteDeviceMenuAction.OPEN.label
+}
+
 internal fun remoteDeviceMenuActions(
     device: RemoteDesktop,
     selected: Boolean,
