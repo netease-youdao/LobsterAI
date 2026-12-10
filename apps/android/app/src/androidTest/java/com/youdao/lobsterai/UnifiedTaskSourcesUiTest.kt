@@ -4,6 +4,8 @@ import android.content.Context
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
@@ -83,6 +85,59 @@ class UnifiedTaskSourcesUiTest {
             click("Office Mac")
             assertEquals(DrawerSourceFilter(TaskSource.DESKTOP, "desk"), filter.value)
             assertRowHidden("Home Mac")
+        } finally {
+            inst.runOnMainSync { activity.finish() }
+        }
+    }
+
+    @Test fun showMoreKeepsScrollPositionThroughTwoCachedPages() {
+        val activity = foregroundUiTestActivity(separateTask = true)
+        val client = RemoteDevicesClient(inst.targetContext)
+        val device = RemoteDesktop("desk", "Mac", null, null, "offline", null, true, true, true,
+            capabilities = emptySet())
+        val start = java.time.Instant.now()
+        val rows = List(57) { index ->
+            RemoteSessionSummary("d$index", device.id, device.name, "Task $index", "",
+                start.minusSeconds(index * 12 * 3600L).toString(), "succeeded")
+        }
+        val scroll = ScrollState(0)
+        fun atBottom() {
+            inst.runOnMainSync { scroll.dispatchRawDelta(scroll.maxValue.toFloat()) }
+            inst.waitForIdleSync()
+        }
+        fun rowTop(title: String): Int {
+            val deadline = SystemClock.uptimeMillis() + 5000
+            do {
+                if (android.os.Build.VERSION.SDK_INT >= 33) inst.uiAutomation.clearCache()
+                val node = find(inst.uiAutomation.rootInActiveWindow, title)
+                if (node != null && node.isVisibleToUser) {
+                    return android.graphics.Rect().also { node.getBoundsInScreen(it) }.top
+                }
+                SystemClock.sleep(50)
+            } while (SystemClock.uptimeMillis() < deadline)
+            error("Missing $title at scroll offset ${scroll.value} of ${scroll.maxValue}")
+        }
+        try {
+            inst.runOnMainSync { activity.setContent { LobsterTheme {
+                Column(Modifier.fillMaxSize().verticalScroll(scroll)) {
+                    UnifiedDrawerTasks("paging-fixture", DrawerSourceFilter(), listOf(device), client, null, rows,
+                        true, true, false, 0, emptySet(), emptySet(), emptySet(), null, null, false, {}, {}, {})
+                }
+            } } }
+            val more = L10n.source("显示更多")
+            for (last in listOf(24, 49)) {
+                atBottom()
+                val y = rowTop("Task $last")
+                val previousMax = scroll.maxValue
+                click(more)
+                val deadline = SystemClock.uptimeMillis() + 5000
+                while (scroll.maxValue == previousMax && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(50)
+                assertTrue("Loading more must extend the list", scroll.maxValue > previousMax)
+                assertEquals(y, rowTop("Task $last"))
+            }
+            atBottom()
+            rowTop("Task 56")
+            assertRowHidden(more)
         } finally {
             inst.runOnMainSync { activity.finish() }
         }
