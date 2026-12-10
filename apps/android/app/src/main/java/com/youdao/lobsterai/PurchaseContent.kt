@@ -348,8 +348,8 @@ internal fun PurchaseContent(balance: String?, planName: String = "—",
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalAlignment = Alignment.CenterVertically) {
                                         Text(plan.name, color = ink, style = LobsterTypography.CardTitle)
-                                        val validity = if (plan.hasMonthlyPresentation) plan.monthlyPresentation?.validityText
-                                        else if (english) "Valid for 1 month" else "当前订阅周期内有效"
+                                        val validity = if (plan.hasMonthlyPresentation) plan.monthlyPresentation?.compactValidityText
+                                        else if (english) "Valid for 1 month" else "有效期1个月"
                                         if (!validity.isNullOrBlank()) {
                                             PurchaseBadge(validity, highlighted = false)
                                         }

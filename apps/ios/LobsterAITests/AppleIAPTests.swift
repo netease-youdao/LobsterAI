@@ -2183,6 +2183,39 @@ import Combine
         model.configure(user: nil)
     }
 
+    func testPresentationFormatsCompactValidityAndCheckInMatchingPortal() throws {
+        var zhPresentation = IAPFixture.presentation(order: 1)
+        zhPresentation["locale"] = "zh-CN"
+        zhPresentation["credits"] = [
+            "mainText": "7,000积分每月",
+            "bonusText": "加赠700积分",
+            "validityText": "当前订阅周期内有效"
+        ]
+        zhPresentation["benefits"] = [
+            ["code": "member_model_discount", "text": "模型折扣", "tooltip": NSNull()],
+            ["code": "daily_check_in", "text": "每日在客户端签到可领 100 积分，签到 30 天共 3,000 积分", "tooltip": NSNull()]
+        ]
+        let zhDecoded = try JSONDecoder().decode(IAPProductPresentation.self, from: JSONSerialization.data(withJSONObject: zhPresentation))
+        XCTAssertEqual(zhDecoded.displayValidityText, "有效期1个月")
+        XCTAssertEqual(zhDecoded.displayCheckInText, "签到得3,000积分每月")
+        XCTAssertEqual(zhDecoded.displayBenefits.map(\.code), ["member_model_discount"])
+
+        var enPresentation = IAPFixture.presentation(order: 1)
+        enPresentation["locale"] = "en"
+        enPresentation["credits"] = [
+            "mainText": "7,000 credits per month",
+            "bonusText": "700 bonus credits",
+            "validityText": "Valid for the current subscription period"
+        ]
+        enPresentation["benefits"] = [
+            ["code": "daily_check_in", "text": "Check in daily in the app to claim 100 credits, or 3,000 credits for 30 check-ins", "tooltip": NSNull()]
+        ]
+        let enDecoded = try JSONDecoder().decode(IAPProductPresentation.self, from: JSONSerialization.data(withJSONObject: enPresentation))
+        XCTAssertEqual(enDecoded.displayValidityText, "Valid for 1 month")
+        XCTAssertEqual(enDecoded.displayCheckInText, "Check in for 3,000 credits per month")
+        XCTAssertTrue(enDecoded.displayBenefits.isEmpty)
+    }
+
     /// Real HTTP decoding + coordinator + StoreKit spy: a stale purchasable catalog cannot bypass prepare.
     func testWebSubscriptionBlocksCatalogAndPurchaseContextWithoutApplePayment() async throws {
         for catalogAllowed in [false, true] {

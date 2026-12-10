@@ -25,11 +25,42 @@ internal data class ServerMonthlyPresentation(
     val benefits: List<PurchasePlanBenefit>,
     val nextChangeAtEpochMs: Long?,
 ) {
+    val compactValidityText: String
+        get() = when (validityText) {
+            "当前订阅周期内有效" -> "有效期1个月"
+            "Valid for the current subscription period" -> "Valid for 1 month"
+            else -> validityText
+        }
+
     val checkInText: String?
-        get() = benefits.firstOrNull { it.code == "daily_check_in" }?.text
+        get() = benefits.firstOrNull { it.code == "daily_check_in" }?.text?.let { formatCompactCheckIn(it, locale) }
 
     val displayBenefits: List<PurchasePlanBenefit>
         get() = benefits.filterNot { it.code == "daily_check_in" }
+}
+
+private val ZH_MONTHLY_CHECKIN_REGEX = Regex("签到\\s*30\\s*天共\\s*([0-9,]+)\\s*积分")
+private val ZH_DAILY_CHECKIN_REGEX = Regex("每日在客户端签到可领\\s*([0-9,]+)\\s*积分")
+private val EN_MONTHLY_CHECKIN_REGEX = Regex("([0-9,]+)\\s+credits\\s+for\\s+30\\s+check-ins", RegexOption.IGNORE_CASE)
+private val EN_DAILY_CHECKIN_REGEX = Regex("Check in daily in the app to claim\\s+([0-9,]+)\\s+credits", RegexOption.IGNORE_CASE)
+
+private fun formatCompactCheckIn(raw: String, locale: String): String {
+    if (locale.startsWith("en", ignoreCase = true)) {
+        EN_MONTHLY_CHECKIN_REGEX.find(raw)?.groupValues?.getOrNull(1)?.let {
+            return "Check in for $it credits per month"
+        }
+        EN_DAILY_CHECKIN_REGEX.find(raw)?.groupValues?.getOrNull(1)?.let {
+            return "Check in daily for $it credits"
+        }
+        return raw
+    }
+    ZH_MONTHLY_CHECKIN_REGEX.find(raw)?.groupValues?.getOrNull(1)?.let {
+        return "签到得${it}积分每月"
+    }
+    ZH_DAILY_CHECKIN_REGEX.find(raw)?.groupValues?.getOrNull(1)?.let {
+        return "每日签到得${it}积分"
+    }
+    return raw
 }
 
 internal data class PurchasePlan(
