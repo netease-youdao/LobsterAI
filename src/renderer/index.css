@@ -1226,6 +1226,39 @@ select::-ms-expand {
   animation: context-compaction-slide 1.1s ease-in-out infinite;
 }
 
+/* Neutral monochrome indeterminate progress bar & split notes surface for app update install */
+.app-update-progress {
+  position: relative;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--lobster-foreground) 8%, transparent);
+}
+
+.app-update-progress::before {
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  width: 38%;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--lobster-foreground) 85%, transparent);
+  animation: app-update-progress-slide 1.75s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.app-update-notes-surface {
+  --app-update-notes-bg: color-mix(
+    in srgb,
+    var(--lobster-surface-raised) 52%,
+    var(--lobster-surface)
+  );
+  background-color: var(--app-update-notes-bg);
+}
+
+.app-update-notes-fade {
+  background: linear-gradient(to bottom, transparent, var(--app-update-notes-bg));
+}
+
 /* Search hits use a fixed blue (matching the task search modal), not the theme primary. */
 ::highlight(cowork-conversation-search-match) {
   color: inherit;
@@ -1261,12 +1294,25 @@ select::-ms-expand {
   100% { left: 100%; }
 }
 
+@keyframes app-update-progress-slide {
+  0% { transform: translateX(-110%); }
+  60% { transform: translateX(175%); }
+  100% { transform: translateX(280%); }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .persistence-operation-progress::before {
     left: 0;
     width: 100%;
     animation: none;
     opacity: 0.65;
+  }
+
+  .app-update-progress::before {
+    width: 100%;
+    transform: none;
+    animation: none;
+    opacity: 0.45;
   }
 }
 

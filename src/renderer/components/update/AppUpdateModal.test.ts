@@ -75,4 +75,15 @@ describe('AppUpdateModal', () => {
     expect(html).toContain('更新包文件校验失败');
     expect(html).toContain('重试');
   });
+
+  test('renders inline backtick code snippets inside release notes', () => {
+    const state = createState(AppUpdateStatus.Ready);
+    state.info!.changeLog.zh.content = ['IM 渠道全面支持 `/stop` 与 `/model` 指令'];
+
+    const html = renderModal(state);
+
+    expect(html).toContain('<code');
+    expect(html).toContain('>/stop</code>');
+    expect(html).toContain('>/model</code>');
+  });
 });
