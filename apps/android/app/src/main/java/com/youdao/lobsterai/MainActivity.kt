@@ -6955,6 +6955,9 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(session.id, remotePendingSend?.id) {
             if (remotePendingSend?.sessionId == session.id) localModelChanges = localModelChanges.seal()
         }
+        val displayedTurnMessages = remember(continuation, remoteMessages) {
+            continuation?.messagesForDisplay(remoteMessages) ?: remoteMessages
+        }
         val placementResponseId = remember(continuation, remoteMessages) { continuation?.placementResponseId(remoteMessages) }
         val entries = remember(remoteMessages, remoteTools, localModelChanges.notices, optimistic, continuation) {
             val pendingUser = when {
@@ -6965,10 +6968,11 @@ class MainActivity : ComponentActivity() {
                         continuation.text.trim(), continuation.attachmentCount, isCreate = false)
                 else -> null
             }
-            RemoteConversationTimeline.entries(remoteMessages, remoteTools, localModelChanges.notices, pendingUser, placementResponseId)
+            RemoteConversationTimeline.entries(displayedTurnMessages, remoteTools, localModelChanges.notices, pendingUser, placementResponseId)
         }
         val awaitingUserProjection = continuation != null && continuation.projectedUser(remoteMessages) == null &&
-            (placementResponseId != null || continuation.hasResponse(remoteMessages) || continuation.hasTerminalRun(session, remoteMessages))
+            (displayedTurnMessages.size != remoteMessages.size || placementResponseId != null ||
+                continuation.hasResponse(remoteMessages) || continuation.hasTerminalRun(session, remoteMessages))
         var refreshedProjectionSeq by remember(continuation?.submissionId) { mutableStateOf<Pair<String, String?>?>(null) }
         LaunchedEffect(session.id, continuation?.submissionId, displayedReadSeq, awaitingUserProjection,
             networkAvailable, remoteSyncEnabled, remoteMessagesLoading) {

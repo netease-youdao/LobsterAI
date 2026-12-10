@@ -4388,7 +4388,7 @@ private struct RemoteConversationDetail: View {
         let hasMatchedOrOrphanResponse = continuation.hasResponse(in: cache.messages)
             || continuation.placementResponseMessageID(in: cache.messages) != nil
         if continuation.projectedUser(in: cache.messages) == nil,
-           hasMatchedOrOrphanResponse || terminal {
+           hasMatchedOrOrphanResponse || terminal || cache.messages.contains(where: continuation.deferredUntilUser) {
             let key = "\(continuation.id.uuidString):\(cache.lastAppliedSeq)"
             if continuationRefreshKey != key {
                 continuationRefreshKey = key
@@ -4505,7 +4505,9 @@ private struct RemoteConversationDetail: View {
         !message.blocks.isEmpty && message.blocks.allSatisfy { $0.type == "tool" }
     }
     private func conversationEntries(_ cache: RemoteSessionCache) -> [RemoteConversationEntry] {
-        let groupedMessages = RemoteActivityTimingStore.groups(cache.messages)
+        let responseID = matchingOptimisticContinuation?.placementResponseMessageID(in: cache.messages)
+        let displayedMessages = matchingOptimisticContinuation?.messagesForDisplay(cache.messages) ?? cache.messages
+        let groupedMessages = RemoteActivityTimingStore.groups(displayedMessages, startingResponseAt: responseID)
         let entries = groupedMessages.map { items -> RemoteConversationEntry in
             let artifacts = RemoteConversationArtifacts.blocks(in: items)
             // Keep the response row and its expansion state stable as thinking
@@ -4541,7 +4543,7 @@ private struct RemoteConversationDetail: View {
         }
         if let continuation = matchingOptimisticContinuation,
            !cacheContainsOptimisticUserMessage(cache, continuation: continuation) {
-            if let responseID = continuation.placementResponseMessageID(in: cache.messages),
+            if let responseID,
                let responseIndex = result.firstIndex(where: { $0.messageIDs.contains(responseID) }) {
                 result.insert(.optimisticContinuation(continuation), at: responseIndex)
             } else {

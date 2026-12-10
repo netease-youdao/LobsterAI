@@ -3493,16 +3493,31 @@ struct RemoteOptimisticContinuation: Equatable {
         }
     }
 
+    // The server's user row supplies the turn boundary for anonymous fragments.
+    // Only defer new fragments for display; the sync cache retains every revision.
+    private func deferredUntilUser(_ message: RemoteMessage) -> Bool {
+        guard message.role != "user", message.runId == nil, message.commandId == nil,
+              !baselineResponseMessageIds.contains(message.messageId) else { return false }
+        guard let baselineDisplayOrdinal else { return true }
+        return RemoteDecimalString.compare(message.effectiveDisplayOrdinal, baselineDisplayOrdinal) == .orderedDescending
+    }
+
+    func deferredUntilUser(_ item: RemoteMessageItem) -> Bool {
+        guard case .message(let message) = item else { return false }
+        return deferredUntilUser(message)
+    }
+
+    func messagesForDisplay(_ messages: [RemoteMessageItem]) -> [RemoteMessageItem] {
+        guard projectedUser(in: messages) == nil else { return messages }
+        return messages.filter { !deferredUntilUser($0) }
+    }
+
     /// Identifies the first visible projected response message belonging to this
     /// continuation while its user message is still unprojected, so the optimistic
     /// user bubble renders immediately above that response instead of underneath it.
     func placementResponseMessageID(in messages: [RemoteMessageItem]) -> String? {
         guard projectedUser(in: messages) == nil else { return nil }
-        if let response = authoritativeResponse(in: messages, visibleOnly: true) {
-            return response.messageId
-        }
-        // Before command receipt supplies runId, an unowned post-baseline response
-        // with no preceding non-baseline user message belongs to this continuation.
+        if let linked = authoritativeResponse(in: messages, visibleOnly: true) { return linked.messageId }
         guard effectiveRunId(in: messages) == nil else { return nil }
         let nonBaselineUsers = messages.compactMap { item -> RemoteMessage? in
             guard case .message(let message) = item, message.role == "user",
@@ -3512,7 +3527,7 @@ struct RemoteOptimisticContinuation: Equatable {
         let orphanResponses = messages.compactMap { item -> RemoteMessage? in
             guard case .message(let message) = item, message.role != "user",
                   RemoteConversationVisibility.isVisible(item),
-                  !isPreviousResponse(message) else { return nil }
+                  !isPreviousResponse(message), !deferredUntilUser(message) else { return nil }
             if let commandId, let projectedCommandId = message.commandId, commandId != projectedCommandId {
                 return nil
             }

@@ -63,7 +63,7 @@ internal object RemoteConversationTimeline {
         visible.forEach { message ->
             val previous = groups.lastOrNull()?.lastOrNull()
             val groupRun = groups.lastOrNull()?.firstNotNullOfOrNull { it.runId }
-            val sameResponse = previous != null && !previous.isReference && !message.isReference &&
+            val sameResponse = message.id != placementResponseId && previous != null && !previous.isReference && !message.isReference &&
                 previous.role != "user" && message.role != "user" &&
                 (groupRun == null || message.runId == null || groupRun == message.runId)
             if (sameResponse) {

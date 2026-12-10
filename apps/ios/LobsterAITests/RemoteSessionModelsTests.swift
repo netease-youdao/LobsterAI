@@ -4687,6 +4687,49 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertNil(continuation.placementResponseMessageID(in: [.message(user), .message(hiddenTool), .message(reply)]))
     }
 
+    func testContinuationDefersAnonymousLateAndCurrentFragmentsUntilUserProjection() throws {
+        var turn = continuationFixture()
+        turn.baselineDisplayOrdinal = "2"
+        let baseline = try activityFixture(id: "weather", ordinal: "2", role: "assistant", runId: nil)
+        let late = try activityFixture(id: "backfilled", ordinal: "3", role: "assistant", runId: nil)
+        let current = try activityFixture(id: "fragment", ordinal: "5", role: "assistant", runId: nil)
+        let linked = try activityFixture(id: "linked", ordinal: "6", role: "assistant", runId: "aqi-run")
+        let user = try activityFixture(id: "question", ordinal: "4", role: "user", runId: "aqi-run",
+                                       commandId: "send-aqi")
+        let unowned: [RemoteMessageItem] = [.message(baseline), .message(late), .message(current)]
+        for runID: String? in [nil, "aqi-run"] {
+            turn.runId = runID
+            XCTAssertEqual(turn.messagesForDisplay(unowned).map(\.id), ["weather"])
+            XCTAssertNil(turn.placementResponseMessageID(in: unowned))
+            XCTAssertFalse(turn.hasResponse(in: unowned))
+            let messages = unowned + [.message(linked)]
+            let boundary = turn.placementResponseMessageID(in: messages)
+            XCTAssertEqual(boundary, "linked")
+            XCTAssertEqual(RemoteActivityTimingStore.groups(turn.messagesForDisplay(messages),
+                startingResponseAt: boundary).map { $0.map(\.id) }, [["weather"], ["linked"]])
+            let projected: [RemoteMessageItem] = [.message(baseline), .message(late), .message(user),
+                                                  .message(current), .message(linked)]
+            XCTAssertNil(turn.placementResponseMessageID(in: projected))
+            XCTAssertEqual(RemoteActivityTimingStore.groups(turn.messagesForDisplay(projected)).map { $0.map(\.id) },
+                           [["weather", "backfilled"], ["question"], ["fragment", "linked"]])
+        }
+        let foreign = try activityFixture(id: "other", ordinal: "5", role: "assistant", runId: "foreign")
+        XCTAssertNil(turn.placementResponseMessageID(in: [.message(foreign)]))
+    }
+
+    func testContinuationPlacesBubbleAtCommandMatchedReplyDespiteEarlierUnownedRun() throws {
+        var turn = continuationFixture()
+        turn.runId = nil
+        let foreign = try activityFixture(id: "other-reply", ordinal: "3", role: "assistant", runId: "other-run")
+        let own = try activityFixture(id: "own-reply", ordinal: "5", role: "assistant",
+                                      runId: nil, commandId: turn.commandId)
+        let messages: [RemoteMessageItem] = [.message(foreign), .message(own)]
+        let boundary = turn.placementResponseMessageID(in: messages)
+        XCTAssertEqual(boundary, own.messageId)
+        XCTAssertEqual(RemoteActivityTimingStore.groups(turn.messagesForDisplay(messages),
+            startingResponseAt: boundary).map { $0.map(\.id) }, [["other-reply"], ["own-reply"]])
+    }
+
     func testContinuationPlacesBubbleBeforeOrphanResponseBeforeReceiptRunId() throws {
         var continuation = continuationFixture()
         continuation.runId = nil

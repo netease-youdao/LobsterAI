@@ -147,7 +147,7 @@ class RemoteOptimisticContinuationTest {
         }
     }
 
-    @Test fun delayedUserBubblePrecedesIntactResponseGroupAndDisappearsOnProjection() {
+    @Test fun delayedUserBubbleSeparatesAdjacentResponseGroupsAndDisappearsOnProjection() {
         val p = pending()
         val old = message("old", "2")
         val hidden = reply().copy(id = "tool", ordinal = "3", blocks = listOf(RemoteContentBlock("tool", null, null)))
@@ -156,11 +156,49 @@ class RemoteOptimisticContinuationTest {
         assertEquals("reply", anchor)
         val bubble = RemoteConversationEntry.PendingUser("pending", "s", p.text, 0, false)
         val rows = RemoteConversationTimeline.entries(messages, emptyList(), pendingUser = bubble, placementResponseId = anchor)
-        assertEquals(listOf(bubble.key, "response:old"), rows.map { it.key })
-        assertEquals(listOf("old", "reply"), rows.last().messageIds)
+        assertEquals(listOf("response:old", bubble.key, "response:reply"), rows.map { it.key })
+        assertEquals(listOf("reply"), rows.last().messageIds)
         assertNull(p.placementResponseId(messages + user()))
         val create = bubble.copy(isCreate = true)
         assertEquals(create, RemoteConversationTimeline.entries(messages, emptyList(), pendingUser = create).first())
+    }
+
+    @Test fun anonymousLateAndCurrentFragmentsWaitForProjectedTurnBoundary() {
+        val pending = pending()
+        val baseline = message("weather", "2")
+        val old = message("backfilled", "3")
+        val current = message("fragment", "5")
+        val linked = reply().copy(ordinal = "6")
+        val bubble = RemoteConversationEntry.PendingUser("pending", "s", pending.text, 0, false)
+        fun rows(turn: RemoteOptimisticContinuation, messages: List<RemoteMessageItem>) =
+            RemoteConversationTimeline.entries(turn.messagesForDisplay(messages), emptyList(),
+                pendingUser = bubble.takeIf { turn.projectedUser(messages) == null },
+                placementResponseId = turn.placementResponseId(messages))
+                .flatMap { if (it == bubble) listOf(bubble.key) else it.messageIds }
+
+        for (turn in listOf(pending.copy(runId = null), pending)) {
+            val unowned = listOf(baseline, old, current)
+            assertEquals(listOf("weather", "pending"), rows(turn, unowned))
+            assertNull(turn.placementResponseId(unowned))
+            assertFalse(turn.hasResponse(unowned))
+            assertEquals(listOf("weather", "pending", "reply"), rows(turn, unowned + linked))
+            assertEquals(listOf("weather", "backfilled", "question", "fragment", "reply"),
+                rows(turn, listOf(baseline, old, user(), current, linked)))
+        }
+        assertNull(pending.placementResponseId(listOf(current.copy(runId = "foreign"))))
+    }
+
+    @Test fun commandMatchedReplyTakesPrecedenceOverEarlierUnownedRun() {
+        val turn = pending().copy(runId = null)
+        val foreign = message("other-reply", "3", run = "other-run")
+        val own = message("own-reply", "5", command = turn.commandId)
+        val messages = listOf(foreign, own)
+        val anchor = turn.placementResponseId(messages)
+        assertEquals(own.id, anchor)
+        val bubble = RemoteConversationEntry.PendingUser("pending", "s", turn.text, 0, false)
+        val rows = RemoteConversationTimeline.entries(turn.messagesForDisplay(messages), emptyList(),
+            pendingUser = bubble, placementResponseId = anchor)
+        assertEquals(listOf("response:other-reply", "pending", "response:own-reply"), rows.map { it.key })
     }
 
     @Test fun preReceiptPlacementSkipsOldAndOtherDeviceTurns() {
