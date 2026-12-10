@@ -72,6 +72,33 @@ const DEFAULT_CRON_BUILDER: CronBuilder = {
   dow: '*',
 };
 
+const CRON_BUILDER_MINUTE_STEPS = ['*/5', '*/10', '*/15', '*/30'] as const;
+const CRON_BUILDER_HOUR_STEPS = ['*/2', '*/4', '*/6', '*/12'] as const;
+const CRON_BUILDER_MINUTE_VALUES = new Set<string>([
+  '*',
+  ...Array.from({ length: 60 }, (_, i) => String(i)),
+  ...CRON_BUILDER_MINUTE_STEPS,
+]);
+const CRON_BUILDER_HOUR_VALUES = new Set<string>([
+  '*',
+  ...Array.from({ length: 24 }, (_, i) => String(i)),
+  ...CRON_BUILDER_HOUR_STEPS,
+]);
+const CRON_BUILDER_DOM_VALUES = new Set<string>([
+  '*',
+  ...Array.from({ length: 31 }, (_, i) => String(i + 1)),
+]);
+const CRON_BUILDER_MONTH_VALUES = new Set<string>([
+  '*',
+  ...Array.from({ length: 12 }, (_, i) => String(i + 1)),
+]);
+const CRON_BUILDER_DOW_VALUES = new Set<string>([
+  '*',
+  ...Array.from({ length: 7 }, (_, i) => String(i)),
+  '1-5',
+  '0,6',
+]);
+
 function cronBuilderToExpr(b: CronBuilder): string {
   return `${b.minute} ${b.hour} ${b.dom} ${b.month} ${b.dow}`;
 }
@@ -82,6 +109,16 @@ function exprToCronBuilder(expr: string): CronBuilder | null {
   if (parts.length !== 5) return null;
   const [minute, hour, dom, month, dow] = parts;
   return { minute, hour, dom, month, dow };
+}
+
+function isBuilderCompatibleCron(builder: CronBuilder): boolean {
+  return (
+    CRON_BUILDER_MINUTE_VALUES.has(builder.minute) &&
+    CRON_BUILDER_HOUR_VALUES.has(builder.hour) &&
+    CRON_BUILDER_DOM_VALUES.has(builder.dom) &&
+    CRON_BUILDER_MONTH_VALUES.has(builder.month) &&
+    CRON_BUILDER_DOW_VALUES.has(builder.dow)
+  );
 }
 
 interface FormState {
@@ -184,9 +221,10 @@ export function createScheduledTaskFormState(
   const planInfo = scheduleToPlanInfo(task.schedule);
   const rawCronExpr =
     planInfo.cronExpr ?? (task.schedule.kind === ScheduleKind.Cron ? task.schedule.expr : '');
-  const parsedBuilder = rawCronExpr
-    ? (exprToCronBuilder(rawCronExpr) ?? { ...DEFAULT_CRON_BUILDER })
-    : { ...DEFAULT_CRON_BUILDER };
+  const parsedBuilder = rawCronExpr ? exprToCronBuilder(rawCronExpr) : null;
+  const builderCompatible = parsedBuilder !== null && isBuilderCompatibleCron(parsedBuilder);
+  const cronMode: 'builder' | 'raw' = !rawCronExpr || builderCompatible ? 'builder' : 'raw';
+  const cronBuilder = builderCompatible ? parsedBuilder : { ...DEFAULT_CRON_BUILDER };
   const taskModelRef = task.payload.kind === PayloadKind.AgentTurn
     ? (task.payload.model?.trim() || fallbackModelRef)
     : '';
@@ -209,11 +247,48 @@ export function createScheduledTaskFormState(
     popoMentions: task.delivery.popoAtUids?.join(', ') || '',
     cronExpr: rawCronExpr,
     cronTz: planInfo.cronTz ?? (task.schedule.kind === ScheduleKind.Cron ? (task.schedule.tz ?? '') : ''),
-    cronMode: 'builder',
-    cronBuilder: parsedBuilder,
+    cronMode,
+    cronBuilder,
     notifyAccountId: task.delivery.accountId,
     modelId: taskModelRef,
   };
+}
+
+export function serializeScheduleFormState(form: FormState): string {
+  return JSON.stringify({
+    planType: form.planType,
+    year: form.year,
+    month: form.month,
+    day: form.day,
+    hour: form.hour,
+    minute: form.minute,
+    second: form.second,
+    weekdays: form.weekdays,
+    monthDay: form.monthDay,
+    cronExpr: form.cronExpr,
+    cronTz: form.cronTz,
+    cronMode: form.cronMode,
+    cronBuilder: form.cronBuilder,
+  });
+}
+
+export function resolveSubmittedSchedule(
+  form: FormState,
+  existingTask?: ScheduledTask,
+  initialScheduleSnapshot?: string,
+): ScheduledTaskInput['schedule'] {
+  if (existingTask) {
+    if (form.planType === 'advanced') {
+      return existingTask.schedule;
+    }
+    if (
+      initialScheduleSnapshot !== undefined &&
+      serializeScheduleFormState(form) === initialScheduleSnapshot
+    ) {
+      return existingTask.schedule;
+    }
+  }
+  return buildScheduleInput(form);
 }
 
 function buildScheduleInput(form: FormState): ScheduledTaskInput['schedule'] {
@@ -270,13 +345,21 @@ const formContentClass = 'mx-auto w-full max-w-[760px]';
 // Returns the human-readable cron description, or null if the expression is
 // syntactically invalid (wrong number of fields, parse error).
 // Distinguishes from an empty/blank expression which returns null without error.
-function previewCron(expr: string): { ok: true; label: string } | { ok: false } | null {
+function previewCron(
+  expr: string,
+  tz?: string,
+): { ok: true; label: string } | { ok: false } | null {
   const trimmed = expr.trim();
   if (!trimmed) return null;
   const parts = trimmed.split(/\s+/);
   if (parts.length !== 5) return { ok: false };
   try {
-    const label = formatScheduleLabel({ kind: ScheduleKind.Cron, expr: trimmed });
+    const trimmedTz = tz?.trim();
+    const label = formatScheduleLabel({
+      kind: ScheduleKind.Cron,
+      expr: trimmed,
+      ...(trimmedTz ? { tz: trimmedTz } : {}),
+    });
     return { ok: true, label };
   } catch {
     return { ok: false };
@@ -306,9 +389,9 @@ const TaskForm: React.FC<TaskFormProps> = ({
       mode === 'create' ? initialTemplate : null,
     )
   );
-  const initialFormRef = useRef<string>(
-    JSON.stringify(createScheduledTaskFormState(task, fallbackModelRef)),
-  );
+  const initialCleanForm = createScheduledTaskFormState(task, fallbackModelRef);
+  const initialFormRef = useRef<string>(JSON.stringify(initialCleanForm));
+  const initialScheduleRef = useRef<string>(serializeScheduleFormState(initialCleanForm));
   const [channelOptions, setChannelOptions] = useState<ScheduledTaskChannelOption[]>(() => {
     const base: ScheduledTaskChannelOption[] = [];
     const savedChannel = task?.delivery.channel;
@@ -370,6 +453,7 @@ const TaskForm: React.FC<TaskFormProps> = ({
       mode === 'create' ? initialTemplate : null,
     );
     initialFormRef.current = JSON.stringify(cleanForm);
+    initialScheduleRef.current = serializeScheduleFormState(cleanForm);
     setForm(nextForm);
     setAppliedTemplate(mode === 'create' ? initialTemplate : null);
   }, [task, fallbackModelRef, initialTemplate, mode]);
@@ -453,8 +537,8 @@ const TaskForm: React.FC<TaskFormProps> = ({
       return;
     }
     const expr = form.cronMode === 'builder' ? cronBuilderToExpr(form.cronBuilder) : form.cronExpr;
-    setCronPreview(previewCron(expr));
-  }, [isCron, form.cronMode, form.cronExpr, form.cronBuilder]);
+    setCronPreview(previewCron(expr, form.cronTz));
+  }, [isCron, form.cronMode, form.cronExpr, form.cronBuilder, form.cronTz]);
 
   const updateForm = (patch: Partial<FormState>) => {
     setForm(current => ({ ...current, ...patch }));
@@ -622,7 +706,11 @@ const TaskForm: React.FC<TaskFormProps> = ({
     setSubmitting(true);
     setSubmitError(null);
     try {
-      const schedule = isAdvanced && task ? task.schedule : buildScheduleInput(form);
+      const schedule = resolveSubmittedSchedule(
+        form,
+        mode === 'edit' ? task : undefined,
+        mode === 'edit' ? initialScheduleRef.current : undefined,
+      );
       const submitActionType = mode === 'create' ? 'create_submit' : 'edit_submit';
       reportScheduledTaskAction(submitActionType, {
         source: 'scheduled_task_form',
@@ -678,6 +766,7 @@ const TaskForm: React.FC<TaskFormProps> = ({
         onSaved();
       }
       initialFormRef.current = JSON.stringify(form);
+      initialScheduleRef.current = serializeScheduleFormState(form);
       onDirtyChange?.(false);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -738,12 +827,14 @@ const TaskForm: React.FC<TaskFormProps> = ({
       form.cronMode === 'builder' ? cronBuilderToExpr(form.cronBuilder) : form.cronExpr;
 
     const handleSwitchToRaw = () => {
+      if (form.cronMode === 'raw') return;
       updateForm({ cronMode: 'raw', cronExpr: cronBuilderToExpr(form.cronBuilder) });
     };
 
     const handleSwitchToBuilder = () => {
+      if (form.cronMode === 'builder') return;
       const parsed = exprToCronBuilder(form.cronExpr);
-      if (parsed) {
+      if (parsed && isBuilderCompatibleCron(parsed)) {
         updateForm({ cronMode: 'builder', cronBuilder: parsed });
       } else {
         updateForm({ cronMode: 'builder' });
@@ -812,10 +903,11 @@ const TaskForm: React.FC<TaskFormProps> = ({
                     {String(i).padStart(2, '0')}
                   </option>
                 ))}
-                <option value="*/5">*/5</option>
-                <option value="*/10">*/10</option>
-                <option value="*/15">*/15</option>
-                <option value="*/30">*/30</option>
+                {CRON_BUILDER_MINUTE_STEPS.map(step => (
+                  <option key={step} value={step}>
+                    {step}
+                  </option>
+                ))}
               </select>
               {/* Hour */}
               <select
@@ -831,10 +923,11 @@ const TaskForm: React.FC<TaskFormProps> = ({
                     {String(i).padStart(2, '0')}
                   </option>
                 ))}
-                <option value="*/2">*/2</option>
-                <option value="*/4">*/4</option>
-                <option value="*/6">*/6</option>
-                <option value="*/12">*/12</option>
+                {CRON_BUILDER_HOUR_STEPS.map(step => (
+                  <option key={step} value={step}>
+                    {step}
+                  </option>
+                ))}
               </select>
               {/* DOM (day of month) */}
               <select
@@ -966,7 +1059,8 @@ const TaskForm: React.FC<TaskFormProps> = ({
                     const parsed = exprToCronBuilder(expr);
                     updateForm({
                       cronExpr: expr,
-                      cronBuilder: parsed ?? form.cronBuilder,
+                      cronBuilder:
+                        parsed && isBuilderCompatibleCron(parsed) ? parsed : form.cronBuilder,
                     });
                   }}
                   className={`px-2 py-0.5 rounded-md text-xs border transition-colors ${
@@ -1010,18 +1104,28 @@ const TaskForm: React.FC<TaskFormProps> = ({
     if (isAdvanced) {
       const existingExpr = task?.schedule.kind === ScheduleKind.Cron ? task.schedule.expr : '';
       const existingTz = task?.schedule.kind === ScheduleKind.Cron ? (task.schedule.tz ?? '') : '';
+      const canEditAsCron =
+        Boolean(existingExpr.trim()) && existingExpr.trim().split(/\s+/).length === 5;
       return (
         <div>
           <label className={labelClass}>{i18nService.t('scheduledTasksFormScheduleType')}</label>
           <div className="rounded-lg bg-surface-raised/30 p-3 border border-border/50">
             <p className="text-sm text-secondary">{formatScheduleLabel(task!.schedule)}</p>
-            {existingExpr && (
+            {canEditAsCron && (
               <div className="flex items-center justify-end mt-2">
                 <button
                   type="button"
-                  onClick={() =>
-                    updateForm({ planType: 'cron', cronExpr: existingExpr, cronTz: existingTz })
-                  }
+                  onClick={() => {
+                    const parsed = exprToCronBuilder(existingExpr);
+                    const useBuilder = parsed !== null && isBuilderCompatibleCron(parsed);
+                    updateForm({
+                      planType: 'cron',
+                      cronExpr: existingExpr,
+                      cronTz: existingTz,
+                      cronMode: useBuilder ? 'builder' : 'raw',
+                      ...(useBuilder ? { cronBuilder: parsed } : {}),
+                    });
+                  }}
                   className="text-xs text-foreground hover:text-foreground/80 font-medium transition-colors shrink-0"
                 >
                   {i18nService.t(
