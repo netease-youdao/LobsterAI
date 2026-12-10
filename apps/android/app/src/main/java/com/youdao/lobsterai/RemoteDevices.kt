@@ -449,7 +449,7 @@ internal data class RemoteReadViewResult(
 ) {
     val isPartial get() = !state.complete
 
-    fun acceptsApprovalPage(next: RemoteReadViewResult): Boolean =
+    fun acceptsDecisionPage(next: RemoteReadViewResult): Boolean =
         next.state.decisionsReady && routeGeneration == next.routeGeneration && version == next.version
 }
 

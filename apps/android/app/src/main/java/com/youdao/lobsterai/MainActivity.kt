@@ -3727,12 +3727,7 @@ class MainActivity : ComponentActivity() {
             result.onSuccess { (loaded, deviceId) ->
                 remoteControlStateStale = false
                 val (snapshot, metadata, client) = loaded
-                if (remoteClient !== client) {
-                    remoteMessageGeneration++
-                    remoteClient?.clearSession()
-                    remoteClient = client
-                    activateRemoteRealtime(client)
-                }
+                if (installRemoteClient(client)) activateRemoteRealtime(client)
                 remoteSnapshot = snapshot
                 resetHomeAgentForComputerSwitch(owner.userId, selectedRemoteDeviceId, deviceId)
                 selectedRemoteDeviceId = deviceId
@@ -11032,6 +11027,26 @@ class MainActivity : ComponentActivity() {
                 val readView = client.readView(session.id, session.deviceId)
                 var page = readView.page
                 if (readView.state.decisionsReady) {
+                    if (readView.approvalsNextCursor != null || page.questionsNextCursor != null) {
+                        // Publish the verified messages without committing incomplete decisions or advancing the cursor.
+                        withContext(Dispatchers.Main.immediate) {
+                            if (generation == remoteMessageGeneration && user?.userId == ownerId &&
+                                screen == Screen.SESSION_DETAIL && selectedSession?.id == session.id &&
+                                remoteClient === client && client.connectionEpoch == connectionEpoch &&
+                                client.readRouteGeneration == readView.routeGeneration &&
+                                connectivityRevision == expectedConnectivityRevision) {
+                                decisionReadySessionId = null
+                                remoteDetailStaleSessionId = session.id
+                                remotePartialReadSessionId = session.id
+                                displayedReadSeq = null
+                                partialReadReply = null
+                                // Check overlap before provisional rows can make a gap appear continuous.
+                                remoteHistoryLoaded = !readView.isPartial && hasCurrentRemoteReadBaseline() &&
+                                    RemoteMessageMerge.hasContinuousHistory(remoteMessages, readView.page, remoteHistoryLoaded)
+                                remoteMessages = RemoteMessageMerge.readView(remoteMessages, readView.page)
+                            }
+                        }
+                    }
                     var approvalsCursor = readView.approvalsNextCursor
                     val seenApprovalCursors = mutableSetOf<String>()
                     var pages = 0
@@ -11039,7 +11054,7 @@ class MainActivity : ComponentActivity() {
                         val cursor = checkNotNull(approvalsCursor)
                         check(seenApprovalCursors.add(cursor)) { "审批分页游标重复" }
                         val next = client.readView(session.id, session.deviceId, approvalsCursor = cursor, expectedReadGeneration = readView.routeGeneration)
-                        check(readView.acceptsApprovalPage(next)) { "审批状态正在同步，请稍后重试" }
+                        check(readView.acceptsDecisionPage(next)) { "审批状态正在同步，请稍后重试" }
                         page = page.copy(approvals = RemoteApprovalPolicy.merge(page.approvals, next.page.approvals))
                         approvalsCursor = next.approvalsNextCursor
                         pages++
@@ -11053,7 +11068,7 @@ class MainActivity : ComponentActivity() {
                         val cursor = checkNotNull(questionsCursor)
                         check(seenQuestionCursors.add(cursor)) { "问题分页游标重复" }
                         val next = client.readView(session.id, session.deviceId, questionsCursor = cursor, expectedReadGeneration = readView.routeGeneration)
-                        check(next.state.decisionsReady) { "问题状态正在同步，请稍后重试" }
+                        check(readView.acceptsDecisionPage(next)) { "问题状态正在同步，请稍后重试" }
                         page = page.copy(questions = RemoteQuestionPolicy.merge(page.questions, next.page.questions))
                         questionsCursor = next.page.questionsNextCursor
                         pages++
@@ -11305,8 +11320,24 @@ class MainActivity : ComponentActivity() {
     private fun hasCurrentRemoteReadBaseline(): Boolean = remoteReadBaselineGeneration != null &&
         remoteReadBaselineGeneration == remoteClient?.readRouteGeneration
 
+    private fun installRemoteClient(client: RemoteDevicesClient): Boolean {
+        if (remoteClient === client) return false
+        remoteClient?.clearSession()
+        remoteClient = client
+        // Retry keys and read-route generations are local to a client instance.
+        snapshotRetry.cancel()
+        invalidateRemoteReadBaseline()
+        if (screen == Screen.SESSION_DETAIL && selectedSession != null) fetchRemoteMessages(silent = true)
+        return true
+    }
+
     private fun rebuildRemoteReadBaseline() {
         if (selectedSession?.id?.startsWith("pending:") == true) return
+        invalidateRemoteReadBaseline()
+        fetchRemoteMessages(silent = true)
+    }
+
+    private fun invalidateRemoteReadBaseline() {
         decisionReadySessionId = null
         remoteReadBaselineGeneration = null
         partialReadReply = null
@@ -11325,8 +11356,7 @@ class MainActivity : ComponentActivity() {
         remoteToolsLoading = false
         remoteMessagesResolvingShortHistory = false
         remoteHistoryLoading = false
-        Log.i("LobsterRenderer", "Read endpoint changed; rebuilding baseline and discarding cursors")
-        fetchRemoteMessages(silent = true)
+        backgroundMessageGeneration = null
     }
 
     private fun scheduleRemoteHistoryContinuation() {
@@ -11669,12 +11699,7 @@ class MainActivity : ComponentActivity() {
                 if (!onlyCatalog) remoteControlStateStale = false
                 val (devices, page, client) = loaded
                 val (deviceId, catalog, agentFilterAvailable) = filter
-                val clientChanged = remoteClient !== client
-                if (clientChanged) {
-                    remoteMessageGeneration++
-                    remoteClient?.clearSession()
-                }
-                remoteClient = client
+                val clientChanged = installRemoteClient(client)
                 if (!onlyCatalog) activateRemoteRealtime(client)
                 remoteSnapshot = devices
                 val globalDeviceId = RemoteDeviceSelection.resolvedDeviceId(selectedRemoteDeviceId, devices.items)
@@ -11702,8 +11727,7 @@ class MainActivity : ComponentActivity() {
                 refreshRemoteRecentSessions(refreshAgentGroups = refreshAgentGroups)
                 if (!onlyCatalog && screen == Screen.SESSION_DETAIL && selectedSession != null) {
                     remoteMessagesNeedAuthentication = false
-                    remoteMessagesLoading = false
-                    rebuildRemoteReadBaseline()
+                    if (!clientChanged) rebuildRemoteReadBaseline()
                     refreshRemoteDetailMetadata()
                 }
             }.onFailure {
@@ -12000,12 +12024,7 @@ class MainActivity : ComponentActivity() {
             result.onSuccess { (snapshot, client, connectionResults) ->
                 val (connections, mobileConnections) = connectionResults
                 remoteControlStateStale = false
-                val clientChanged = remoteClient !== client
-                if (clientChanged) {
-                    remoteMessageGeneration++
-                    remoteClient?.clearSession()
-                }
-                remoteClient = client
+                val clientChanged = installRemoteClient(client)
                 activateRemoteRealtime(client)
                 if ((screen == Screen.DEVICES || showHomeDevicePicker) &&
                     lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
@@ -12034,8 +12053,8 @@ class MainActivity : ComponentActivity() {
                     if (controlsRestored) refreshRemoteDetailMetadata()
                     val readError = detailReadErrorCode?.takeIf { remoteMessagesError != null && it.first == session.id }?.second
                     val needsSnapshot = !hasCurrentRemoteReadBaseline() || remoteDetailStaleSessionId == session.id || remoteMessagesError != null
-                    if (shouldRecoverDesktopRead(previousDetailDevice, updated, readError, needsSnapshot) ||
-                        controlsRestored && previousDetailDevice?.isSyncOnly == true) {
+                    if (!clientChanged && (shouldRecoverDesktopRead(previousDetailDevice, updated, readError, needsSnapshot) ||
+                        controlsRestored && previousDetailDevice?.isSyncOnly == true)) {
                         refreshRemoteMessages()
                     }
                 }
