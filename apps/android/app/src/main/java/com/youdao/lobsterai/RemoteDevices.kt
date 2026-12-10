@@ -474,6 +474,8 @@ internal data class RemoteReadViewState(
 }
 internal data class RemoteMessageDetail(val message: RemoteMessageItem?, val tools: List<RemoteToolState>, val toolsNextCursor: String?)
 internal data class RemoteToolPage(val items: List<RemoteToolState>, val nextCursor: String?)
+internal fun remoteReconcileIntervalSeconds(configured: Int?): Int = (configured ?: 30).coerceIn(30, 60)
+
 internal data class RemoteControlCapabilities(
     val canSendText: Boolean,
     val maxTextBytes: Int,
@@ -485,7 +487,7 @@ internal data class RemoteControlCapabilities(
     val sessionControl: Boolean = false,
     val remoteApproval: Boolean = false,
     val artifactDownload: Boolean = false,
-    val reconcileIntervalSeconds: Int = 45,
+    val reconcileIntervalSeconds: Int = remoteReconcileIntervalSeconds(null),
     val deviceConnectionPolicy: RemoteDeviceConnectionPolicy? = null,
     val mobileConnectionPolicy: RemoteMobileConnectionPolicy? = null,
     val sessionDeletion: RemoteSessionDeletionAvailability? = null,
@@ -874,7 +876,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             features?.optBoolean("sessionControl") == true,
             features?.optBoolean("remoteApproval") == true,
             features?.optBoolean("artifactDownload") == true,
-            capability.optJSONObject("limits")?.optInt("reconcileIntervalSeconds")?.takeIf { it in 30..60 } ?: 45,
+            remoteReconcileIntervalSeconds(capability.optJSONObject("limits")?.optInt("reconcileIntervalSeconds")),
             connectionPolicy,
             mobileConnectionPolicy,
             sessionDeletion,

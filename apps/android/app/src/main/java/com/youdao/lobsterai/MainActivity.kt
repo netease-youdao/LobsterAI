@@ -5,6 +5,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.lifecycle.withResumed
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.ui.semantics.disabled
+import android.icu.text.RelativeDateTimeFormatter
+import android.icu.text.RelativeDateTimeFormatter.RelativeUnit
 import android.Manifest
 import android.content.Intent
 import android.content.ClipData
@@ -6000,6 +6002,7 @@ class MainActivity : ComponentActivity() {
         retry: (() -> Unit)? = null,
         scrollable: Boolean = true,
         icon: LobsterIconName = LobsterIconName.WifiOff,
+        retryEnabled: Boolean = true,
     ) {
         LaunchedEffect(screen, retry != null) {
             Log.i("LobsterRenderer", "Remote empty state displayed page=${screen.name} " +
@@ -6008,7 +6011,7 @@ class MainActivity : ComponentActivity() {
         Box(modifier, contentAlignment = Alignment.Center) {
             RemoteReadStateContent(title, message, icon,
                 modifier = if (scrollable) Modifier.verticalScroll(rememberScrollState()) else Modifier,
-                retry = retry)
+                retry = retry, retryEnabled = retryEnabled)
         }
     }
 
@@ -6046,7 +6049,20 @@ class MainActivity : ComponentActivity() {
         DisposableEffect(Unit) {
             onDispose { resetRemotePresenceDisplay() }
         }
-        // Preserve help and rows during background refresh.
+        var pullRequested by remember { mutableStateOf(false) }
+        var refreshThrottled by remember { mutableStateOf(false) }
+        LaunchedEffect(remoteLoading) { if (!remoteLoading) pullRequested = false }
+        LaunchedEffect(refreshThrottled) {
+            if (refreshThrottled) { delay(3_000); refreshThrottled = false }
+        }
+        val canRefresh = networkAvailable && !remoteLoading && !refreshThrottled
+        fun refreshManually(entry: String) {
+            if (!networkAvailable || remoteLoading || refreshThrottled) return
+            refreshThrottled = true
+            pullRequested = entry == "devices_pull"
+            AppAnalytics.record(RLogAction.DEVICE, "operation" to "refresh", "entry" to entry)
+            refreshRemoteDevices()
+        }
         var recoveryMessage by remember { mutableStateOf<String?>(null) }
         var syncHelp by remember { mutableStateOf(false) }
         recoveryMessage?.let { message ->
@@ -6062,13 +6078,13 @@ class MainActivity : ComponentActivity() {
                     navigationIcon = { Box(Modifier.padding(start = 8.dp)) { IconButton(onClick = openDrawer, modifier = Modifier.size(48.dp)) {
                         DrawerMenuIcon(t("打开菜单"))
                     } } },
-                    actions = { IconButton(onClick = { AppAnalytics.record(RLogAction.DEVICE, "operation" to "refresh", "entry" to "devices"); refreshRemoteDevices() }, enabled = networkAvailable && !remoteLoading,
+                    actions = { IconButton(onClick = { refreshManually("devices") }, enabled = canRefresh,
                         modifier = Modifier.size(44.dp)) {
                         if (remoteLoading) {
                             LobsterActivityIndicator()
                         } else {
                             LobsterIcon(LobsterIconName.Refresh, 18.dp, contentDescription = t("刷新电脑列表"),
-                                tint = MaterialTheme.colorScheme.onSurface.copy(alpha = if (networkAvailable) 1f else 0.38f))
+                                tint = MaterialTheme.colorScheme.onSurface.copy(alpha = if (canRefresh) 1f else 0.45f))
                         }
                     } },
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
@@ -6078,20 +6094,15 @@ class MainActivity : ComponentActivity() {
             val devices = remoteSnapshot?.items.orEmpty()
             LobsterPullToRefresh(
                 headerHeight = padding.calculateTopPadding(),
-                enabled = networkAvailable && !remoteLoading,
-                isRefreshing = remoteLoading && remoteDevicesSnapshotLoaded,
-                onRefresh = {
-                    if (networkAvailable && !remoteLoading) {
-                        AppAnalytics.record(RLogAction.DEVICE, "operation" to "refresh", "entry" to "devices_pull")
-                        refreshRemoteDevices()
-                    }
-                },
+                enabled = canRefresh,
+                isRefreshing = pullRequested && remoteLoading,
+                onRefresh = { refreshManually("devices_pull") },
                 modifier = Modifier.fillMaxSize().padding(bottom = padding.calculateBottomPadding()),
             ) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                     Column(Modifier.widthIn(max = 720.dp).fillMaxSize().verticalScroll(rememberScrollState())
                         .padding(start = 16.dp, end = 16.dp, top = padding.calculateTopPadding() + 8.dp, bottom = 32.dp),
-                        verticalArrangement = Arrangement.spacedBy(20.dp)) {
+                        verticalArrangement = Arrangement.spacedBy(16.dp)) {
                         if (!networkAvailable && devices.isEmpty()) RemoteReadState(
                             "暂时无法加载电脑", "网络不可用，请检查网络连接。",
                             Modifier.fillMaxWidth(), scrollable = false,
@@ -6116,26 +6127,23 @@ class MainActivity : ComponentActivity() {
                                 RemoteReadState(
                                     "暂时无法加载电脑", checkNotNull(remoteError),
                                     Modifier.fillMaxWidth(),
-                                    retry = {
-                                        AppAnalytics.record(RLogAction.DEVICE, "operation" to "refresh", "entry" to "devices")
-                                        refreshRemoteDevices()
-                                    },
+                                    retry = { refreshManually("devices") }, retryEnabled = canRefresh,
                                     scrollable = false,
                                     icon = LobsterIconName.WifiOff,
                                 )
                             }
                             if (devices.isEmpty() && remoteError == null && remoteDevicesSnapshotLoaded) {
                                 RemoteDeviceDownloadCard(languageStore.language, loading = remoteLoading,
-                                    onCheck = { refreshRemoteDevices() })
+                                    checkEnabled = canRefresh, onCheck = { refreshManually("devices_empty_check") })
                             }
                             if (devices.isNotEmpty()) {
-                                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                                     val connections = remoteConnectionSnapshot
                                     val onlineSlotUsed = when {
                                         connections != null && connections.presenceAvailable -> connections.onlineSlotsUsed
                                         else -> remoteSnapshot?.onlineSlotsUsed
                                     }
-                                    val onlineSlotMax = connections?.maxOnlineDesktops ?: remoteSnapshot?.maxOnlineDesktops
+                                    val onlineSlotMax = connections?.takeIf { it.presenceAvailable }?.maxOnlineDesktops ?: remoteSnapshot?.maxOnlineDesktops
                                     val onlineSlotCount = onlineSlotUsed ?: devices.count { it.isOnline }
                                     Row(
                                         modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
@@ -6190,13 +6198,16 @@ class MainActivity : ComponentActivity() {
                                             presentation == RemoteDesktopVisualState.OFFLINE ||
                                                 presentation == RemoteDesktopVisualState.OFFLINE_AUTHORIZED -> {
                                                 val base = t(presentation.title)
-                                                val lastSeen = formatDeviceLastSeen(device.lastSeenAt, languageStore.language)
+                                                val lastSeen = formatDeviceLastSeen(device.lastSeenAt, languageStore.language, useCalendarUnits = true)
                                                 if (lastSeen != null) "$base · $lastSeen" else base
                                             }
-                                            device.isSyncOnly && isOnlineConnected -> t("在线 · 仅云端同步（未开远控）")
+                                            presentation == RemoteDesktopVisualState.AVAILABLE || presentation == RemoteDesktopVisualState.STALE ->
+                                                t(if (device.isSyncOnly) "在线 · 仅云端同步（未开远控）" else "在线可用")
+                                            presentation == RemoteDesktopVisualState.SYNC_ERROR -> t("在线 · 记录同步异常")
                                             else -> t(presentation.title)
                                         }
                                         fun useDevice() {
+                                            LobsterHaptics.play(window.decorView, LobsterHaptics.Event.SelectionChanged)
                                             cancelVoiceInput()
                                             if (workspace?.cloud == true) discardCloudUploads()
                                             workspace?.select(false)
@@ -6216,7 +6227,7 @@ class MainActivity : ComponentActivity() {
                                                 else -> "请确认电脑已联网，并在 LobsterAI 中检查“手机控制电脑”相关设置。如果此前断开过电脑连接，请先在电脑端恢复；若提示需要更新，请先更新电脑版。完成后回到 App，点击右上角刷新。"
                                             }
                                         }
-                                        val cardShape = RoundedCornerShape(16.dp)
+                                        val cardShape = RoundedCornerShape(18.dp)
                                         Surface(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -6224,8 +6235,8 @@ class MainActivity : ComponentActivity() {
                                             shape = cardShape,
                                             color = MaterialTheme.colorScheme.surface,
                                             border = BorderStroke(
-                                                if (isCurrentSelected) 1.dp else 0.75.dp,
-                                                if (isCurrentSelected) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.18f)
+                                                if (isCurrentSelected) .75.dp else .5.dp,
+                                                if (isCurrentSelected) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)
                                                 else MaterialTheme.colorScheme.outline,
                                             ),
                                         ) {
@@ -6237,17 +6248,19 @@ class MainActivity : ComponentActivity() {
                                                             status = statusText,
                                                             statusColor = if (waitingForApproval) RemoteDevicePalette.waiting else presentationColor,
                                                             icon = if (device.platformLabel == "macOS") LobsterIconName.Laptop else LobsterIconName.Computer,
-                                                            busy = remoteBusyDeviceId == device.id, selected = false,
+                                                            dotColor = if (isOnlineConnected && presentation != RemoteDesktopVisualState.SYNC_ERROR) RemoteDevicePalette.online
+                                                                else if (waitingForApproval || presentation == RemoteDesktopVisualState.SYNC_ERROR) RemoteDevicePalette.waiting else RemoteDevicePalette.supporting,
+                                                            busy = waitingForApproval || remoteBusyDeviceId == device.id, selected = false,
                                                             selectedLabel = t("已选择"),
                                                             onSelect = null,
                                                             isOnline = isOnlineConnected,
                                                             badgeLabel = if (isCurrentSelected) t("当前使用") else null,
                                                         )
                                                     }
-                                                    if (remoteBusyDeviceId != device.id) Box {
+                                                    if (!waitingForApproval && remoteBusyDeviceId != device.id) Box {
                                                         IconButton(modifier = Modifier.size(44.dp), enabled = networkAvailable && remoteBusyDeviceId == null,
                                                             onClick = { managementExpanded = true }) {
-                                                            Box(Modifier.size(34.dp).background(RemoteDevicePalette.homeAuxiliarySurface, CircleShape),
+                                                            Box(Modifier.size(34.dp).background(RemoteDevicePalette.secondarySurface, CircleShape),
                                                                 contentAlignment = Alignment.Center) {
                                                                 LobsterIcon(LobsterIconName.MoreHorizontal, 16.dp, tint = RemoteDevicePalette.secondary,
                                                                     contentDescription = t("管理此电脑"))
@@ -6263,8 +6276,7 @@ class MainActivity : ComponentActivity() {
                                                                 if (index > 0 && action.destructive != ordered[index - 1].destructive)
                                                                     LobsterActionMenuDivider()
                                                                 val opensWorkspace = action == RemoteDeviceMenuAction.SWITCH || action == RemoteDeviceMenuAction.OPEN
-                                                                val label = if (opensWorkspace && device.isSyncOnly) "查看同步任务" else action.label
-                                                                LobsterActionMenuItem(t(label), action.icon,
+                                                                LobsterActionMenuItem(t(action.label), action.icon,
                                                                     enabled = !opensWorkspace || (!cloudSubmitting && !remoteHomeSubmitting),
                                                                     destructive = action.destructive) {
                                                                     if (!managementExpanded) return@LobsterActionMenuItem
@@ -6284,22 +6296,14 @@ class MainActivity : ComponentActivity() {
                                                 if (presentation == RemoteDesktopVisualState.STALE || presentation == RemoteDesktopVisualState.SYNC_ERROR) {
                                                     val stale = presentation == RemoteDesktopVisualState.STALE
                                                     val canSend = device.availableForHomeTask
-                                                    Text(t(when {
+                                                    RemoteDeviceNotice(t(when {
                                                         stale && canSend -> "可正常发任务，最新记录可能稍后同步"
                                                         stale -> "电脑端最新记录可能稍后同步"
                                                         canSend -> "仍可发任务，但电脑端最近记录未更新"
                                                         else -> "电脑端最近记录暂未更新"
-                                                    }), style = LobsterTypography.Caption)
-                                                    TextButton(onClick = {
-                                                        if (stale) refreshRemoteDevices() else openSyncErrorHelp()
-                                                    }) {
-                                                        if (stale) LobsterIcon(LobsterIconName.Refresh, 12.dp)
-                                                        if (stale) Spacer(Modifier.width(3.dp))
-                                                        Text(t(if (stale) "刷新" else "查看原因"))
-                                                        if (!stale) {
-                                                            Spacer(Modifier.width(3.dp))
-                                                            LobsterIcon(LobsterIconName.ChevronRight, 10.dp)
-                                                        }
+                                                    }), t(if (stale) "刷新" else "查看原因"), refresh = stale,
+                                                        enabled = !stale || canRefresh) {
+                                                        if (stale) refreshManually("devices_sync_stale") else openSyncErrorHelp()
                                                     }
                                                 }
                                                 if (waitingForApproval) {
@@ -6311,41 +6315,8 @@ class MainActivity : ComponentActivity() {
                                                 } else if (needsHelp || presentation == RemoteDesktopVisualState.NEEDS_ACCESS || !device.hasReadAccess) {
                                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                                         if (needsHelp) {
-                                                            val summary: @Composable (Modifier) -> Unit = { modifier ->
-                                                                Text(t(if (removed) "远程同步与控制已暂停。请在电脑端恢复后刷新此列表。"
-                                                                    else "请检查电脑网络与远程连接"),
-                                                                    modifier = modifier,
-                                                                    color = RemoteDevicePalette.secondary,
-                                                                    style = LobsterTypography.SecondaryBody)
-                                                            }
-                                                            val helpButton: @Composable () -> Unit = {
-                                                                TextButton(onClick = {
-                                                                    openRecoveryHelp()
-                                                                }, modifier = Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp),
-                                                                    contentPadding = PaddingValues(horizontal = 4.dp)) {
-                                                                    Text(t("恢复帮助"),
-                                                                        color = RemoteDevicePalette.helpLink,
-                                                                        style = LobsterTypography.SecondaryBody)
-                                                                    Spacer(Modifier.width(4.dp))
-                                                                    LobsterIcon(LobsterIconName.ChevronRight, 12.dp,
-                                                                        tint = RemoteDevicePalette.helpLink)
-                                                                }
-                                                            }
-                                                            val helpModifier = Modifier.fillMaxWidth()
-                                                                .background(MaterialTheme.colorScheme.background, RoundedCornerShape(8.dp))
-                                                                .padding(horizontal = 12.dp, vertical = 4.dp)
-                                                            if (LocalDensity.current.fontScale >= 1.5f) {
-                                                                Column(helpModifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                                                    summary(Modifier.fillMaxWidth())
-                                                                    helpButton()
-                                                                }
-                                                            } else {
-                                                                Row(helpModifier, verticalAlignment = Alignment.CenterVertically,
-                                                                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                                                    summary(Modifier.weight(1f))
-                                                                    helpButton()
-                                                                }
-                                                            }
+                                                            RemoteDeviceNotice(t(if (removed) "远程同步与控制已暂停。请在电脑端恢复后刷新此列表。"
+                                                                else "请检查电脑网络与远程连接"), t("恢复帮助")) { openRecoveryHelp() }
                                                         }
                                                         if (presentation == RemoteDesktopVisualState.NEEDS_ACCESS) {
                                                             RemoteDeviceActionButton(if (remoteBusyDeviceId == device.id) "连接中…" else "连接",
@@ -6356,7 +6327,7 @@ class MainActivity : ComponentActivity() {
                                                 }
                                                 if (!waitingForApproval && device.hasReadAccess && (needsHelp || isOnlineConnected)) {
                                                     if (!needsHelp && device.isSyncOnly) Text(t("若要发送任务，请在电脑端开启“允许手机连接此电脑”。"), style = LobsterTypography.Caption)
-                                                    RemoteDeviceButton(t(if (!device.availableForHomeTask && !isCurrentSelected) "切换到此电脑 · 查看历史" else if (!device.availableForHomeTask) "查看历史任务" else if (isCurrentSelected) "向此电脑发任务" else "切换到此电脑"),
+                                                    RemoteDeviceButton(t(device.cardActionLabel(isCurrentSelected, needsHelp)),
                                                         if (isCurrentSelected && !needsHelp) RemoteDeviceButtonStyle.PRIMARY else RemoteDeviceButtonStyle.SECONDARY, Modifier.fillMaxWidth(),
                                                         trailingArrow = true, enabled = remoteBusyDeviceId == null && !cloudSubmitting && !remoteHomeSubmitting) {
                                                         useDevice()
@@ -6390,7 +6361,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun formatDeviceLastSeen(raw: String?, language: AppLanguage): String? {
+    private fun formatDeviceLastSeen(raw: String?, language: AppLanguage, useCalendarUnits: Boolean = false): String? {
         if (raw.isNullOrBlank()) return null
         val instant = runCatching { java.time.Instant.parse(raw) }.getOrNull() ?: return null
         val now = java.time.Instant.now()
@@ -6408,8 +6379,17 @@ class MainActivity : ComponentActivity() {
                 if (zh) "${h}小时前" else "${h}h ago"
             }
             else -> {
-                val d = seconds / 86400
-                if (zh) "${d}天前" else "${d}d ago"
+                val days = seconds / 86400
+                if (!useCalendarUnits) return if (zh) "${days}天前" else "${days}d ago"
+                val (count, unit) = when {
+                    days >= 365 -> days / 365 to RelativeUnit.YEARS
+                    days >= 30 -> days / 30 to RelativeUnit.MONTHS
+                    days >= 7 -> days / 7 to RelativeUnit.WEEKS
+                    else -> days to RelativeUnit.DAYS
+                }
+                RelativeDateTimeFormatter.getInstance(
+                    if (zh) java.util.Locale.SIMPLIFIED_CHINESE else java.util.Locale.ENGLISH
+                ).format(count.toDouble(), RelativeDateTimeFormatter.Direction.LAST, unit)
             }
         }
     }
@@ -6587,8 +6567,8 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun remoteDeviceStatusColor(state: RemoteDesktopVisualState): Color = when (state) {
-        RemoteDesktopVisualState.AVAILABLE, RemoteDesktopVisualState.SYNCING -> RemoteDevicePalette.online
-        RemoteDesktopVisualState.STALE, RemoteDesktopVisualState.SYNC_ERROR -> RemoteDevicePalette.waiting
+        RemoteDesktopVisualState.AVAILABLE, RemoteDesktopVisualState.SYNCING, RemoteDesktopVisualState.STALE -> RemoteDevicePalette.success
+        RemoteDesktopVisualState.SYNC_ERROR -> RemoteDevicePalette.waiting
         RemoteDesktopVisualState.NEEDS_ACCESS -> RemoteDevicePalette.unconnected
         RemoteDesktopVisualState.OFFLINE, RemoteDesktopVisualState.OFFLINE_AUTHORIZED,
         RemoteDesktopVisualState.REMOTE_DISABLED, RemoteDesktopVisualState.ONLINE_LIMIT,

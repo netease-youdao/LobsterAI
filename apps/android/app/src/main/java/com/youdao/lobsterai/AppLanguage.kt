@@ -449,6 +449,7 @@ internal object L10n {
         "在线可用" to "Online · Ready",
         "在线 · 同步中…" to "Online · Syncing…",
         "在线 · 同步延迟" to "Online · Sync delayed",
+        "在线 · 记录同步异常" to "Online · History sync issue",
         "在线 · 同步异常" to "Online · Sync issue",
         "在线 · 待授权连接" to "Online · Needs authorization",
         "切换到此电脑" to "Switch to This Computer",

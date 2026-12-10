@@ -3,6 +3,8 @@ package com.youdao.lobsterai
 import androidx.compose.ui.unit.*
 import com.youdao.lobsterai.RemoteDeviceMenuAction.*
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RemoteDeviceMenuTest {
@@ -17,6 +19,26 @@ class RemoteDeviceMenuTest {
     @Test fun currentConnectedComputerOffersWorkspaceAndRetirement() {
         assertEquals(listOf(OPEN, RETIRE), remoteDeviceMenuActions(
             desktop, selected = true, needsAccess = false, needsHelp = false))
+    }
+
+    @Test fun recoveryCardAndMenuKeepTheirOwnLabelsEvenIfDeviceStillSupportsTasks() {
+        val online = desktop.copy(protocolVersion = 1, hasControlAccess = true, capabilities = setOf("session.create"))
+        assertEquals("查看历史任务", online.cardActionLabel(selected = true, needsRecovery = true))
+        assertEquals("切换到此电脑 · 查看历史", online.cardActionLabel(selected = false, needsRecovery = true))
+        assertEquals("向此电脑发任务", remoteDeviceMenuActions(online, true, false, true).first().label)
+        assertEquals("切换到此电脑", remoteDeviceMenuActions(online, false, false, true).first().label)
+        assertTrue(online.availableForHomeTask)
+    }
+
+    @Test fun currentReadableComputerKeepsMenuLabelAcrossDifferentCapabilities() {
+        val syncOnly = desktop.copy(capabilities = setOf("session.read"))
+        assertEquals("查看同步任务", syncOnly.cardActionLabel(selected = true, needsRecovery = false))
+        assertEquals("切换到此电脑", syncOnly.cardActionLabel(selected = false, needsRecovery = false))
+        assertEquals("向此电脑发任务", desktop.cardActionLabel(selected = true, needsRecovery = false))
+        for (device in listOf(syncOnly, desktop)) {
+            assertEquals("向此电脑发任务", remoteDeviceMenuActions(device, true, false, false).first().label)
+            assertFalse(device.availableForHomeTask)
+        }
     }
 
     @Test fun accessAndRecoveryDependOnDeviceAvailability() {
