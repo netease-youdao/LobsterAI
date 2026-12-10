@@ -24,7 +24,13 @@ class ModelPickerParityTest {
   fun matches(node: AccessibilityNodeInfo, label: String) =
    node.text?.lines()?.any { it.trim() == label } == true || node.contentDescription?.toString() == label
   fun click(label: String) {
-   var node = all().first { matches(it, label) }
+   val deadline = SystemClock.uptimeMillis() + 5000
+   var match = all().firstOrNull { matches(it, label) }
+   while (match == null && SystemClock.uptimeMillis() < deadline) {
+    SystemClock.sleep(50)
+    match = all().firstOrNull { matches(it, label) }
+   }
+   var node = requireNotNull(match) { "Missing '$label' in: " + all().mapNotNull { it.contentDescription ?: it.text } }
    while (!node.isClickable) node = node.parent ?: error(label)
    assertTrue(node.performAction(AccessibilityNodeInfo.ACTION_CLICK))
    inst.waitForIdleSync()
