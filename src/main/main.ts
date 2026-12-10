@@ -299,6 +299,10 @@ import { WorkspaceReviewSourceStore } from './conversation/reviewSource';
 import { isScopedReview, ScopedReviewStore } from './conversation/scopedReview';
 import { bindCoworkTurnOutcomes } from './conversation/turnOutcomes';
 import { type CoworkForkContextMessage, type CoworkMessage, type CoworkSession, CoworkStore } from './coworkStore';
+import { lookupConceptTask } from './desktopCompanion/companionConceptOrder';
+import { resolveCompanionEntryModel } from './desktopCompanion/companionPortraitDefault';
+import { companionConceptPreview, findGeneratedImage } from './desktopCompanion/companionPortraitLibrary';
+import { askCompanionConceptReview, preparePortraitImage } from './desktopCompanion/companionPortraitReview';
 import { DesktopCompanionManager } from './desktopCompanion/desktopCompanionManager';
 import { CompanionLanguageClient } from './desktopCompanion/languageToolClient';
 import { CompanionQuickAnswerService } from './desktopCompanion/quickAnswerService';
@@ -368,6 +372,7 @@ import {
 import { registerAttachmentHandlers } from './ipcHandlers/attachments';
 import { registerAuthGateHandlers } from './ipcHandlers/authGate';
 import { registerBrowserCredentialHandlers } from './ipcHandlers/browserCredentials/handlers';
+import { CompanionPortraitIntegration } from './ipcHandlers/companionPortraits';
 import { registerContextCleanupHandlers } from './ipcHandlers/contextCleanup';
 import { registerCoworkHistoryRecoveryHandler } from './ipcHandlers/cowork/historyRecovery';
 import { registerCoworkMemoryHandlers } from './ipcHandlers/cowork/memory';
@@ -4886,9 +4891,15 @@ const resolveMediaTurnAccountScopeForSession = (
   return null;
 };
 
+let companionPortraits: CompanionPortraitIntegration | undefined;
+const getCompanionPortraits = () => companionPortraits ??= new CompanionPortraitIntegration(
+  getStore().getDatabase(), () => mainWindow, () => desktopCompanionManager, persistedGeneratedImageAssetsByUrl,
+);
+
 const getSkinRuntimeController = (): SkinRuntimeController => {
   if (!skinRuntimeController) {
     skinRuntimeController = new SkinRuntimeController({
+      db: getStore().getDatabase(),
       rootDir: path.join(app.getPath('userData'), 'skins'),
       getInstalledKits: () => (
         getStore().get<Record<string, InstalledKitRecord>>(KitStoreKey.Installed) ?? {}
@@ -4903,6 +4914,15 @@ const getSkinRuntimeController = (): SkinRuntimeController => {
       resolveMediaReferences: sessionId => (
         sessionId ? mediaReferencesBySession.get(sessionId) : undefined
       ),
+      resolveConcept: (id, source) => findGeneratedImage(persistedGeneratedImageAssetsByUrl, id, source),
+      reviewConcept: (key, source) => askCompanionConceptReview(key, companionConceptPreview(source), getMcpRuntime().askUserInternal.bind(getMcpRuntime())),
+      lookupConceptTask: (id, state) => {
+        const account = resolveCurrentMediaAccountScope();
+        return lookupConceptTask(id, state, getMediaTaskStore(), account ? { ...account, serverBaseUrl: getServerApiBaseUrl() } : undefined,
+          (session, call, task) => getCoworkStore().findMediaTaskMessages(session, call, task));
+      },
+      repairCompanionPortrait: (id, args, isCurrent) => getCompanionPortraits().repair(id, args, isCurrent),
+      saveCompanionPortrait: (id, args, isCurrent, files) => getCompanionPortraits().save(id, args, isCurrent, files),
       onChanged: notifySkinChanged,
     });
   }
@@ -7475,7 +7495,7 @@ if (!gotTheLock) {
     }
     const selection: MediaSelectionState | undefined = nativeRun
       ? { mode: MediaSelectionMode.Auto }
-      : resolveMediaSelectionForSession(ownerSessionId);
+      : skinRuntime.selectionForTool(sessionId, tool, action, args.companionAsset, resolveMediaSelectionForSession(ownerSessionId));
     const prompt = typeof args.prompt === 'string' ? args.prompt : '';
     const explicitModel = canonicalizeMediaModelId(typeof args.model === 'string' ? args.model : '');
     const resolvedModelFromSelection = tool === MediaGenerationTool.Image
@@ -7488,6 +7508,7 @@ if (!gotTheLock) {
       const skinPreflight = await skinRuntime.preflightLobsterImageGeneration(
         sessionId,
         selection,
+        args.companionAsset,
       );
       if (!isRequestAccountCurrent()) return staleAccountResult();
       if (skinPreflight) return skinPreflight;
@@ -7619,6 +7640,7 @@ if (!gotTheLock) {
         );
         let status = task.status as string;
         const statusTracker = getOwnedDurableMediaTask(taskId) ?? pendingMediaTasks.get(taskId);
+        skinRuntime.observeConceptTask(statusTracker?.sessionId ?? sessionId, statusTracker?.designAsset, task);
         const statusImageEdit = statusTracker?.imageEdit;
         const resultUrls = (task.resultUrls as string[]) || [];
         mediaUsage.observe(taskId, status, resultUrls.length);
@@ -7660,7 +7682,7 @@ if (!gotTheLock) {
         let savedCount = 0;
         let savedImageAssets: PersistedGeneratedImageAsset[] = [];
         if (status === 'succeeded' && statusMediaType === 'image' && ownerSessionId) {
-          const persistResult = await persistGeneratedImages(ownerSessionId, assets, statusImageEdit, String(task.taskId));
+          const persistResult = await persistGeneratedImages(ownerSessionId, assets, statusImageEdit, String(task.taskId), statusTracker?.designAsset);
           if (!isRequestAccountCurrent()) return staleAccountResult();
           mediaUsage.save(String(args.taskId), persistResult?.saved.length ?? 0, assets.length);
           if (persistResult && persistResult.saved.length > 0) {
@@ -7875,6 +7897,9 @@ if (!gotTheLock) {
 
       const automaticDefault = mediaType === MediaType.Image ? selection?.imageDefault : selection?.videoDefault;
       params = applyMediaDefaultParameters(params, automaticDefault, mediaType);
+      const portrait = mediaType === MediaType.Image && !nativeRun ? skinRuntime.companionState(sessionId) : undefined;
+      const designAsset = mediaType === MediaType.Image && !nativeRun ? await skinRuntime.imageOrder(sessionId, args.companionAsset, request.context.toolCallId) : undefined;
+      const retryOf = skinRuntime.conceptRetryRevision(sessionId, designAsset);
       const refs = !nativeRun && sessionId ? mediaReferencesBySession.get(sessionId) : undefined;
       const imageEditId = mediaType === MediaType.Image && !imageOperation ? refs?.find(ref => ref.imageEdit)?.imageEdit?.id : undefined;
       const imageEdit = imageEditId && sessionId ? imageEditing.resolve(sessionId, imageEditId) : undefined;
@@ -7901,6 +7926,7 @@ if (!gotTheLock) {
         preferExplicitImageInputs: Boolean(imageOperation) || (Boolean(refs?.length) && skinRuntime.isSkinWorkflow(sessionId)),
       });
       if (editGeneration) params = editGeneration.params;
+      const portraitBackground = portrait ? preparePortraitImage(portrait, args.companionAsset, modelCapability, params, Boolean(imageOperation)) : undefined;
       if (imageOperation) {
         if (!Array.isArray(params.images) || params.images.length !== 1) {
           return { content: [{ type: 'text', text: t('mediaImageProcessingSource') }], isError: true };
@@ -7969,13 +7995,14 @@ if (!gotTheLock) {
       const agent = agentId ? getCoworkStore().getAgent(agentId) : undefined;
       const generateReq = {
         ...(agent?.source === AgentSource.Preset && agent.presetId ? { expertPresetId: agent.presetId } : {}),
+        ...(mediaType === MediaType.Image && !nativeRun && { kitId: skinRuntime.imageKitId(sessionId) }),
         ...(imageOperation ? { imageOperation } : {}),
         usageContext,
         model: selectedModel,
         type: mediaType === 'video'
           ? (happyHorse11Selection?.type ?? inferVideoGenerationType())
           : mediaType,
-        prompt: editGeneration?.prompt ?? prompt,
+        prompt: portraitBackground ? [editGeneration?.prompt ?? prompt, portraitBackground].join('\n') : editGeneration?.prompt ?? prompt,
         params,
       };
 
@@ -7983,16 +8010,17 @@ if (!gotTheLock) {
       const imageTurnApproved = mediaType === MediaType.Image && defaultImageBudget.isTurnApproved(
         selection?.imageDefault, selectedModel, mediaConfirmationQuote(imageConfirmationQuestions(modelCapability, t)));
       if (mediaType === MediaType.Image
-        && defaultImageBudget.needsConfirmation(selection?.imageDefault, request.context.toolCallId)
-        && (!imageTurnApproved || defaultImageBudget.wasDeclined(selection?.imageDefault))) {
+        && (retryOf || (defaultImageBudget.needsConfirmation(selection?.imageDefault, request.context.toolCallId)
+          && (!imageTurnApproved || defaultImageBudget.wasDeclined(selection?.imageDefault))))) {
         const declined = { behavior: ConfirmationBehavior.Deny, reason: MediaConfirmationReason.UserCancelled };
         if (defaultImageBudget.wasDeclined(selection?.imageDefault)) return imageConfirmationFailure(declined, t);
-        const question = t('mediaExtraImageConfirmDescription');
-        const response = await getMcpRuntime().askUserInternal(imageConfirmationQuestions(modelCapability, t), undefined, {
+        const questions = imageConfirmationQuestions(modelCapability, t, Boolean(retryOf));
+        const question = questions[0].question;
+        const response = await getMcpRuntime().askUserInternal(questions, undefined, {
           sessionKey: request.context.sessionKey,
           recoverableMedia: {
             kind: MediaConfirmationKind.Image,
-            turnGroup: defaultImageBudget.turnGroup(selection?.imageDefault, selectedModel),
+            turnGroup: retryOf ? undefined : defaultImageBudget.turnGroup(selection?.imageDefault, selectedModel),
             isCurrent: () => isRequestAccountCurrent() && serverBaseUrl === getServerApiBaseUrl(),
             signal: request.signal,
             onEvent: event => mediaUsage.confirmationEvent(request.context.toolCallId, event, selectedModel),
@@ -8001,7 +8029,7 @@ if (!gotTheLock) {
               const body = await response.json() as typeof modelBody;
               const model = body.code === 0 && body.data?.find(item => canonicalizeMediaModelId(item.modelId) === selectedModel);
               if (!response.ok || !model || !isRequestAccountCurrent()) throw new Error('Image confirmation refresh failed');
-              return imageConfirmationQuestions(model, t);
+              return imageConfirmationQuestions(model, t, Boolean(retryOf));
             },
           },
         });
@@ -8011,7 +8039,7 @@ if (!gotTheLock) {
           || !isMediaGenerationConfirmed(response, question, t('mediaVideoConfirmAccept'))) {
           return imageConfirmationFailure(defaultImageBudget.wasDeclined(selection?.imageDefault) ? declined : response, t);
         }
-        if (response.grant === MediaConfirmationGrant.Turn && response.quote
+        if (!retryOf && response.grant === MediaConfirmationGrant.Turn && response.quote
           && !defaultImageBudget.isTurnApproved(selection?.imageDefault, selectedModel, response.quote)) {
           defaultImageBudget.approveTurn(selection?.imageDefault, selectedModel, response.quote);
           console.log(`[MediaGeneration] user approved the remaining images of this turn for model ${selectedModel}`);
@@ -8078,10 +8106,13 @@ if (!gotTheLock) {
         return videoConfirmationFailure({ behavior: ConfirmationBehavior.Deny, reason: MediaConfirmationReason.Interrupted }, t);
       }
       const requestBody = JSON.stringify({ ...generateReq, ...(useDurableTasks ? { mediaType } : {}) });
+      skinRuntime.confirmImageOrder(sessionId, designAsset, turnUserMessageId ?? request.context.sessionKey,
+        { ownerAccountKey: requestAccountScope.ownerAccountKey, serverBaseUrl }, retryOf);
       const intent = useDurableTasks && sessionId ? getMediaTaskStore().beginIntent({
         callKey: `${sessionId}:${request.context.toolCallId}`,
         ownerAccountKey: requestAccountScope.ownerAccountKey,
         serverBaseUrl, sessionId, mediaType, model: selectedModel, toolCallId: request.context.toolCallId,
+        designAsset,
         imageEdit,
         requestBody,
       }) : undefined;
@@ -8102,6 +8133,8 @@ if (!gotTheLock) {
       const body = await resp.json() as { code: number; data?: Record<string, unknown>; message?: string };
       if (intent && body.code !== 0 && resp.status < 500) getMediaTaskStore().saveIntent({ ...intent, rejected: true });
       if (intent && body.code === 0 && body.data?.taskId != null) getMediaTaskStore().saveIntent({ ...intent, taskId: String(body.data.taskId) });
+      if (body.code === 0 || resp.status < 500) skinRuntime.observeConceptTask(sessionId, designAsset,
+        body.code === 0 ? body.data ?? {} : { status: MediaTaskStatus.Failed, errorMessage: body.message });
       if (!isRequestAccountCurrent()) return staleAccountResult();
       if (handleEnterpriseAccountContextMismatch(body.code, requestAccountScope)) {
         return {
@@ -8236,7 +8269,7 @@ if (!gotTheLock) {
       ];
 
       if (status === 'succeeded' && mediaType === 'image' && ownerSessionId) {
-        const persistResult = await persistGeneratedImages(ownerSessionId, assets, imageEdit, String(task.taskId));
+        const persistResult = await persistGeneratedImages(ownerSessionId, assets, imageEdit, String(task.taskId), intent?.designAsset ?? designAsset);
         if (!isRequestAccountCurrent()) return staleAccountResult();
           mediaUsage.save(request.context.toolCallId, persistResult?.saved.length ?? 0, assets.length);
         if (persistResult && persistResult.saved.length > 0) {
@@ -8278,6 +8311,7 @@ if (!gotTheLock) {
             : MEDIA_TASK_DEFAULT_TIMEOUT_MS;
           registerMediaTaskForPolling({
             taskId: String(task.taskId),
+            designAsset: intent?.designAsset ?? designAsset,
             imageEdit,
             protocolVersion: useDurableTasks ? MediaProtocol.Durable : MediaProtocol.Legacy,
             serverBaseUrl, toolCallId: request.context.toolCallId,
@@ -8475,6 +8509,7 @@ if (!gotTheLock) {
         if (handleEnterpriseAccountContextMismatch(body.code, trackerAccountScope)) continue;
         if (body.code !== 0) continue;
         const task = body.data!;
+        getSkinRuntimeController().observeConceptTask(tracker.sessionId, tracker.designAsset, task);
         if (tracker.protocolVersion === MediaProtocol.Durable && tracker.toolCallId) {
           // The server task carries results as inline data URLs; never store or send them as-is.
           const details = compactMediaDetails({ ...task, clientStartedAt: tracker.startedAt, ...(task.status === MediaTaskStatus.Succeeded ? { deliveryStatus: MediaDeliveryStatus.Pending } : {}), isMediaStatusPolling: true, taskId, mediaType: tracker.mediaType, pollCount: tracker.pollCount });
@@ -8528,7 +8563,7 @@ if (!gotTheLock) {
           if (tracker.protocolVersion === MediaProtocol.Durable) {
             const saved = status === MediaTaskStatus.Succeeded
               ? await (tracker.mediaType === 'image'
-                ? persistGeneratedImages(tracker.sessionId, assets, tracker.imageEdit, taskId)
+                ? persistGeneratedImages(tracker.sessionId, assets, tracker.imageEdit, taskId, tracker.designAsset)
                 : persistGeneratedVideos(tracker.sessionId, assets))
               : null;
             if (!isMediaAccountScopeCurrent(trackerAccountScope, getCurrentMediaAccountScope())) continue;
@@ -8562,7 +8597,7 @@ if (!gotTheLock) {
             continue;
           }
           if (status === 'succeeded' && tracker.mediaType === 'image') {
-            const persistResult = await persistGeneratedImages(tracker.sessionId, assets, tracker.imageEdit, taskId);
+            const persistResult = await persistGeneratedImages(tracker.sessionId, assets, tracker.imageEdit, taskId, tracker.designAsset);
             if (!isMediaAccountScopeCurrent(trackerAccountScope, getCurrentMediaAccountScope())) {
               continue;
             }
@@ -8744,6 +8779,7 @@ if (!gotTheLock) {
         if (!tracked) registerMediaTaskForPolling({
           taskId: intent.taskId, sessionId: intent.sessionId, mediaType: intent.mediaType, model: intent.model,
           imageEdit: intent.imageEdit,
+          designAsset: intent.designAsset,
           ownerAccountKey: intent.ownerAccountKey, accountGeneration: scope.accountGeneration,
           startedAt: intent.createdAt, pollCount: 0, timeoutMs: MEDIA_TASK_DEFAULT_TIMEOUT_MS,
           protocolVersion: MediaProtocol.Durable, serverBaseUrl, toolCallId: intent.toolCallId,
@@ -8842,10 +8878,11 @@ if (!gotTheLock) {
     }),
   });
   registerImageEditingHandlers(() => mainWindow, imageEditing);
-  const persistGeneratedImages = (sessionId: string, assets: RemoteGeneratedMediaAsset[], edit?: ImageEditRequest, taskId = '') => mediaDownloads.run(
+  const persistGeneratedImages = (sessionId: string, assets: RemoteGeneratedMediaAsset[], edit?: ImageEditRequest, taskId = '', designAsset?: MediaTaskTracker['designAsset']) => mediaDownloads.run(
     `${sessionId}:image:${edit?.id ?? ''}:${taskId}:${JSON.stringify(assets.map(asset => mediaSourceKey(asset.url)))}`, async () => {
       const result = await persistGeneratedImagesImpl(sessionId, assets, edit);
       if (result && edit) result.saved = await imageEditing.finalize(edit, taskId, result.saved);
+      if (designAsset && result) getSkinRuntimeController().records.record(designAsset, taskId, result.saved);
       return result;
     },
   );
@@ -11485,6 +11522,7 @@ if (!gotTheLock) {
         const skinTurn = turnIsPlan ? { mediaSelection: turnMediaSelection } : getSkinRuntimeController().prepareTurn({
           sessionId: session.id,
           kitIds: options.kitIds,
+          preferredModel: await resolveCompanionEntryModel(options.kitIds, turnMediaSelection, fetchWithAuth),
           mediaSelection: turnMediaSelection,
           mediaGenerationEntitled: cachedMediaGenerationEntitled,
         });
@@ -11820,6 +11858,7 @@ if (!gotTheLock) {
         const skinTurn = turnIsPlan ? { mediaSelection: turnMediaSelection } : getSkinRuntimeController().prepareTurn({
           sessionId: options.sessionId,
           kitIds: options.kitIds,
+          preferredModel: await resolveCompanionEntryModel(options.kitIds, turnMediaSelection, fetchWithAuth),
           mediaSelection: turnMediaSelection,
           mediaGenerationEntitled: cachedMediaGenerationEntitled,
         });
@@ -16949,7 +16988,6 @@ if (!gotTheLock) {
         .then(removed => { if (removed > 0) console.log(`[LocalImageThumbnails] removed ${removed} expired thumbnails.`); })
         .catch(error => console.warn('[LocalImageThumbnails] pruning failed:', error));
     }, 60_000);
-    registerSkinElectronIntegration(getSkinRuntimeController().store);
 
     profiler.mark('legacyOpenClawMigrationV2');
     runPreBootLegacyOpenClawMigration({
@@ -16961,6 +16999,8 @@ if (!gotTheLock) {
     profiler.mark('initStore');
     console.log('[Main] initApp: starting initStore()');
     store = await initStore();
+    registerSkinElectronIntegration(getSkinRuntimeController().store, request => getCompanionPortraits().library.imageResponse(request));
+    getCompanionPortraits().registerHandlers();
     refreshEndpointsTestMode(store);
     profiler.measure('initStore');
     console.log('[Main] initApp: store initialized');
@@ -17454,6 +17494,8 @@ if (!gotTheLock) {
     createWindow();
     profiler.measure('createWindow');
     desktopCompanionManager = new DesktopCompanionManager({
+      hasPortrait: id => getCompanionPortraits().library.has(id),
+      listPortraits: () => getCompanionPortraits().library.list(),
       enginePhase: getDshBootstrap().getEngineStatus().phase,
       authGateBlocked: isAuthGateBlocked(),
       reportAnalytics: event => getMainLogReporter().report(event),

@@ -1,8 +1,12 @@
 export const SkinWorkflowKind = {
   SkinPack: 'skin_pack',
+  CompanionPortrait: 'companion_portrait',
 } as const;
 
 export type SkinWorkflowKind = typeof SkinWorkflowKind[keyof typeof SkinWorkflowKind];
+
+export const DesignWorkflow = { ...SkinWorkflowKind, Choose: 'choose_design' } as const;
+export type DesignWorkflow = typeof DesignWorkflow[keyof typeof DesignWorkflow];
 
 export const SkinAssetSlot = {
   WorkspaceBackdrop: 'workspace.backdrop',
@@ -107,6 +111,9 @@ export type SkinToolName = typeof SkinToolName[keyof typeof SkinToolName];
 
 export const SkinToolAction = {
   CreateDraft: 'create_draft',
+  ReviewCompanionConcept: 'review_companion_concept',
+  SaveCompanionPortrait: 'save_companion_portrait',
+  RepairCompanionPortrait: 'repair_companion_portrait',
   RegisterAsset: 'register_asset',
   Status: 'status',
   Apply: 'apply',

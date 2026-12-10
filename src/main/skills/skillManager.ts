@@ -14,6 +14,7 @@ import {
 } from '../../shared/skills/constants';
 import { SkinPackSkillId } from '../../shared/skin/kit';
 import { isComputerUseKitInstalled } from '../computerUse/computerUseKit';
+import { refreshCompanionPortraitSkill } from '../desktopCompanion/companionPortraitSkill';
 import { cpRecursiveSync } from '../fsCompat';
 import { t } from '../i18n';
 import { getElectronNodeRuntimePath } from '../libs/coworkUtil';
@@ -1755,6 +1756,7 @@ export class SkillManager {
 
     if (!onlySkillId) {
       syncSkinCreatorSkillOnStartup(userRoot, this.getStore());
+      refreshCompanionPortraitSkill(userRoot, this.getStore());
     }
     console.log('[skills] syncBundledSkillsToUserData: done');
   }

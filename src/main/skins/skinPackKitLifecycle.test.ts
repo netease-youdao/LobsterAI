@@ -8,6 +8,7 @@ vi.mock('electron', () => ({
   app: { getPath: () => '', getAppPath: () => '', isPackaged: false },
 }));
 
+import { CompanionPortrait } from '../../shared/desktopCompanion/portraits';
 import { KitStoreKey } from '../../shared/kit/constants';
 import { SkinWorkflowKind } from '../../shared/skin/constants';
 import {
@@ -111,6 +112,7 @@ describe('AI Skin Designer kit lifecycle', () => {
     expect(catalog.kits.map(kit => kit.id)).toEqual([
       'remote-kit',
       SkinPackKitId.BuiltIn,
+      CompanionPortrait.KitId,
       additionalKit.id,
     ]);
     expect(catalog.kits.filter(kit => kit.id === SkinPackKitId.BuiltIn)).toHaveLength(1);
@@ -122,7 +124,7 @@ describe('AI Skin Designer kit lifecycle', () => {
     const response = lifecycle.buildOfflineStoreResponse();
     const envelope = JSON.parse(response) as { data: { value: { kits: Array<{ id: string }> } } };
 
-    expect(envelope.data.value.kits.map(kit => kit.id)).toEqual([SkinPackKitId.BuiltIn]);
+    expect(envelope.data.value.kits.map(kit => kit.id)).toEqual([SkinPackKitId.BuiltIn, CompanionPortrait.KitId]);
   });
 
   test('installs the trusted record by copying skin-creator from resources and enabling it', async () => {

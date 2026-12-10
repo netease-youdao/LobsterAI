@@ -16,13 +16,14 @@ export function isMediaGenerationConfirmed(response: unknown, question: string, 
 export function imageConfirmationQuestions(
   model: { pricingDescription?: string; pricing?: Record<string, unknown> },
   t: Translate,
+  conceptRetry = false,
 ): AskUserRequest['questions'] {
   const price = model.pricing?.costYuan;
   const rate = model.pricing?.billingUnit === ImageBillingUnit.PerImage && !model.pricing.tiers
     && typeof price === 'number' && Number.isFinite(price) && price >= 0
     ? t('mediaImageConfirmUnitPrice', { credits: Math.round(price * 10000) / 100 }) : undefined;
   return [{
-    question: t('mediaExtraImageConfirmDescription'),
+    question: t(conceptRetry ? 'desktopCompanionConceptRetryCharge' : 'mediaExtraImageConfirmDescription'),
     title: t('mediaExtraImageConfirmTitle'),
     subtitle: [rate, model.pricingDescription?.trim()].filter(Boolean).join('\n') || t('mediaImageConfirmCostUnknown'),
     quoteKey: JSON.stringify(model.pricing ?? null),

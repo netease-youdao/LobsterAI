@@ -8,12 +8,14 @@ interface SkinDeleteConfirmDialogProps {
   skinName: string;
   isActive: boolean;
   isDeleting: boolean;
+  companionPortrait?: boolean;
   onCancel: () => void;
   onConfirm: () => void;
 }
 
 const SkinDeleteConfirmDialog: React.FC<SkinDeleteConfirmDialogProps> = ({
   skinName,
+  companionPortrait,
   isActive,
   isDeleting,
   onCancel,
@@ -43,16 +45,16 @@ const SkinDeleteConfirmDialog: React.FC<SkinDeleteConfirmDialogProps> = ({
           </div>
           <div className="min-w-0">
             <h2 id={titleId} className="text-base font-semibold text-foreground">
-              {i18nService.t('aiSkinDeleteConfirmTitle')}
+              {i18nService.t(companionPortrait ? 'desktopCompanionPortraitDeleteTitle' : 'aiSkinDeleteConfirmTitle')}
             </h2>
             <div id={descriptionId} className="mt-1.5 space-y-2 text-sm leading-5 text-secondary">
-              <p>{i18nService.t('aiSkinDeleteConfirmMessage').replace('{name}', skinName)}</p>
+              <p>{i18nService.t(companionPortrait ? 'desktopCompanionPortraitDeleteMessage' : 'aiSkinDeleteConfirmMessage').replace('{name}', skinName)}</p>
               {isActive && (
                 <p className="font-medium text-foreground">
-                  {i18nService.t('aiSkinDeleteActiveWarning')}
+                  {i18nService.t(companionPortrait ? 'desktopCompanionPortraitDeleteActive' : 'aiSkinDeleteActiveWarning')}
                 </p>
               )}
-              <p className="text-xs">{i18nService.t('aiSkinDeleteManagedCopyNote')}</p>
+              <p className="text-xs">{i18nService.t(companionPortrait ? 'desktopCompanionPortraitDeleteNote' : 'aiSkinDeleteManagedCopyNote')}</p>
             </div>
           </div>
         </div>

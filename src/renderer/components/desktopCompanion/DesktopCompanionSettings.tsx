@@ -10,6 +10,7 @@ import {
 import { COMPANION_SKINS, type CompanionSkin, CompanionSkinKind } from '../../../shared/desktopCompanion/skins';
 import { i18nService } from '../../services/i18n';
 import { SETTINGS_DESCRIPTION_TEXT, SETTINGS_ITEM_TITLE_TEXT } from '../settings/settingsTypography';
+import CompanionPortraitSettings from './CompanionPortraitSettings';
 import LobsterMark from './mascot/LobsterMark';
 import SelectionToolbarSettings from './SelectionToolbarSettings';
 import { useDesktopCompanionState } from './useDesktopCompanionState';
@@ -31,7 +32,7 @@ function SettingsGroup({ title, children }: { title: string; children: ReactNode
   );
 }
 
-export default function DesktopCompanionSettings() {
+export default function DesktopCompanionSettings({ onStartPortrait }: { onStartPortrait?: (text: string, kitId: string) => void }) {
   const { state, error: loadError } = useDesktopCompanionState();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -127,6 +128,8 @@ export default function DesktopCompanionSettings() {
             })}
           </div>
         </div>
+        <CompanionPortraitSettings activeId={preferences?.skin} disabled={!state || saving}
+          onApply={id => update({ skin: id })} onStart={onStartPortrait} />
       </SettingsGroup>
       <SettingsGroup title={t('desktopCompanionGroupFeatures')}>
         {toggle('selectionToolbar', 'desktopCompanionSelection', 'desktopCompanionSelectionDescription', (

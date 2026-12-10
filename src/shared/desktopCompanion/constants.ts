@@ -10,6 +10,7 @@ import type { CompanionFileKind } from './fileKinds';
 import type { LanguageToolResume, LanguageToolsBridge, SpeechStatus } from './languageTools';
 import type { CompanionLauncherAction } from './launcher';
 import type { CompanionPermissionGuideBridge } from './permissionGuide';
+import type { CompanionPortraitSummary } from './portraits';
 import type { CompanionResultsBridge, CompanionResultState } from './results';
 import type { CompanionScreenshotBridge } from './screenshot';
 import type { CompanionSelectionAction } from './selectionActions';
@@ -20,6 +21,9 @@ import { type CompanionToolbarItem, DEFAULT_COMPANION_TOOLBAR_ORDER } from './se
 export const DesktopCompanionIpc = {
   ReportAnalytics: 'desktop-companion:report-analytics',
   GetState: 'desktop-companion:get-state',
+  ListPortraits: 'desktop-companion:list-portraits',
+  DeletePortrait: 'desktop-companion:delete-portrait',
+  PortraitsChanged: 'desktop-companion:portraits-changed',
   SetPreferences: 'desktop-companion:set-preferences',
   GetSelectionExcludedApps: 'desktop-companion:get-selection-excluded-apps',
   SetDraft: 'desktop-companion:set-draft',
@@ -345,6 +349,9 @@ export interface DesktopCompanionBridge extends LanguageToolsBridge, CompanionSc
   startLogin(request: DesktopCompanionLoginStart): Promise<void>;
   getState(): Promise<DesktopCompanionState>;
   setPreferences(patch: Partial<DesktopCompanionPreferences>): Promise<DesktopCompanionResult>;
+  listPortraits(): Promise<CompanionPortraitSummary[]>;
+  deletePortrait(id: string): Promise<void>;
+  onPortraitsChanged(callback: () => void): () => void;
   getSelectionExcludedApps(): Promise<CompanionSelectionApp[]>;
   setDraft(draft: DesktopCompanionDraft): Promise<DesktopCompanionState>;
   selectSession(sessionId: string | null): Promise<DesktopCompanionState>;

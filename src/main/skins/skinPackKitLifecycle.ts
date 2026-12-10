@@ -1,3 +1,4 @@
+import { CompanionPortrait } from '../../shared/desktopCompanion/portraits';
 import type { InstalledKitRecord } from '../../shared/kit/constants';
 import { KitStoreKey } from '../../shared/kit/constants';
 import {
@@ -5,6 +6,8 @@ import {
   SkinPackKitId,
   SkinPackSkillId,
 } from '../../shared/skin/kit';
+import { companionPortraitKit, preferredCompanionImageModel } from '../desktopCompanion/companionPortraitKit';
+import { installCompanionPortraitSkill } from '../desktopCompanion/companionPortraitSkill';
 import {
   buildInstalledSkinPackKitRecord,
   buildSkinPackMarketplaceKit,
@@ -80,6 +83,7 @@ function appendToStoreResponse(
   const kits = Array.isArray(value.kits) ? value.kits : [];
   const builtInKits = [
     buildSkinPackMarketplaceKit(),
+    { ...companionPortraitKit, preferredImageModelId: preferredCompanionImageModel(value.companionPortraitGeneration) },
     ...additionalBuiltInKits,
   ];
   const builtInKitIds = new Set(builtInKits.map(kit => kit.id));
@@ -141,6 +145,16 @@ export function createSkinPackKitLifecycle(
   const installIfHandled = async (
     request: SkinPackKitInstallRequest,
   ): Promise<{ success: true; skillIds: string[] } | undefined> => {
+    if (request.kitId === CompanionPortrait.KitId) {
+      if (request.bundleUrl !== CompanionPortrait.Bundle) throw new Error('Invalid companion portrait kit bundle');
+      return withPausedSkillWatcher(async manager => {
+        const skillId = installCompanionPortraitSkill(manager.getSkillsRoot(), deps.getStore());
+        manager.setSkillEnabled(skillId, true);
+        const result = await deps.syncOpenClawConfig({ reason: 'companion-portrait-kit-installed' });
+        if (!result.success) throw new Error(result.error || 'Could not sync companion designer skill');
+        return { success: true, skillIds: [skillId] };
+      });
+    }
     if (request.kitId !== SkinPackKitId.BuiltIn) {
       return undefined;
     }

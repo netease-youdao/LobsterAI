@@ -16,6 +16,14 @@ export type CompanionMenuEntry =
   | { label: string; click: () => unknown; checked?: boolean }
   | { label: string; submenu: CompanionMenuEntry[] };
 
+const VISIBLE_CHARACTERS_PER_GROUP = 3;
+
+export function compactCharacterChoices(entries: CompanionMenuEntry[], moreLabel: string): CompanionMenuEntry[] {
+  if (entries.length <= VISIBLE_CHARACTERS_PER_GROUP) return entries;
+  return [...entries.slice(0, VISIBLE_CHARACTERS_PER_GROUP),
+    { label: moreLabel, submenu: entries.slice(VISIBLE_CHARACTERS_PER_GROUP) }];
+}
+
 interface ContextMenuHost {
   createWindow(): BrowserWindow;
   /** The orb the menu opens beside, or null to open it from the pointer. */
@@ -28,10 +36,11 @@ interface ContextMenuHost {
 }
 
 function nativeTemplate(entries: CompanionMenuEntry[]): MenuItemConstructorOptions[] {
+  // Electron auto-selects a radio in every group. Only the saved character, across all submenus, gets a tick.
   return entries.map((entry): MenuItemConstructorOptions => {
     if ('type' in entry) return { type: 'separator' };
     if ('submenu' in entry) return { label: entry.label, submenu: nativeTemplate(entry.submenu) };
-    return { label: entry.label, click: entry.click, ...(entry.checked === undefined ? {} : { type: 'radio', checked: entry.checked }) };
+    return { label: entry.label, click: entry.click, ...(entry.checked === undefined ? {} : { type: 'checkbox', checked: entry.checked }) };
   });
 }
 

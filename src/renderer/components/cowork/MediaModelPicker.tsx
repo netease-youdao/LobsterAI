@@ -13,6 +13,8 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 
+import { usesCompanionEntryModel } from '../../../shared/desktopCompanion/portraitModel';
+import { CompanionPortrait } from '../../../shared/desktopCompanion/portraits';
 import { type MediaPreference, MediaPreferenceMode } from '../../../shared/media/defaultPolicy';
 import { EnterpriseQuotaPrompt } from '../../features/enterpriseAccount/components/EnterpriseQuotaPrompt';
 import {
@@ -22,6 +24,7 @@ import {
 } from '../../features/enterpriseAccount/mediaAccess';
 import { getProviderIcon, ProviderIconId } from '../../providers/uiRegistry';
 import { authService } from '../../services/auth';
+import { selectCompanionDraftMedia } from '../../services/companionPortraitModel';
 import { i18nService } from '../../services/i18n';
 import { LogReporterAction, reportYdAnalyzer } from '../../services/logReporter';
 import {
@@ -665,7 +668,10 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
     : EMPTY_MEDIA_MODELS;
   const mediaModelsRef = useRef(mediaModels);
   mediaModelsRef.current = mediaModels;
-  const selection = useSelector((state: RootState) => state.cowork.mediaSelection[draftKey]);
+  const selection = useSelector((state: RootState) => selectCompanionDraftMedia(state, draftKey));
+  const hasPortraitRecommendation = useSelector((state: RootState) =>
+    usesCompanionEntryModel(state.cowork.draftKitIds[draftKey] ?? state.kit.activeKitIds)
+    && state.kit.marketplaceKits.some(kit => kit.id === CompanionPortrait.KitId && !!kit.preferredImageModelId));
 
   const fetchModels = useCallback(async () => {
     if (!ownerAccountKey) return;
@@ -735,8 +741,8 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
     && mediaModels.image.length === 0
     && mediaModels.video.length === 0;
   useEffect(() => {
-    if (needsModelNames && canUseMediaGeneration) void fetchModels();
-  }, [canUseMediaGeneration, fetchModels, needsModelNames]);
+    if ((needsModelNames || (hasPortraitRecommendation && !mediaModels.image.length)) && canUseMediaGeneration) void fetchModels();
+  }, [canUseMediaGeneration, fetchModels, hasPortraitRecommendation, mediaModels.image.length, needsModelNames]);
 
   useLayoutEffect(() => {
     // A submenu's side is set by the add menu.

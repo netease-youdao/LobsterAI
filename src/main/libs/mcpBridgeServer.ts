@@ -49,6 +49,7 @@ export type AskUserRequest = {
     header?: string;
     title?: string;
     subtitle?: string;
+    previewImage?: string;
     /** Catalogue pricing fingerprint, so unchanged prose cannot hide a price change. */
     quoteKey?: string;
     options: Array<{ label: string; description?: string }>;

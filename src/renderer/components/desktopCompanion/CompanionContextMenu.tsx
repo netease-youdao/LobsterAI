@@ -36,7 +36,7 @@ function MenuCard({ items, at, width, active, expanded = -1, onItemEnter, onItem
     <div
       className="ctx-card"
       role="menu"
-      style={{ left: at.x, top: at.y, width }}
+      style={{ left: at.x, top: at.y, width, maxHeight: `calc(100% - ${at.y}px - 4px)`, overflowY: 'auto' }}
       // Keep focus on the surface, which handles the keyboard for both cards.
       onMouseDown={event => event.preventDefault()}
       onMouseEnter={onEnter}
@@ -71,13 +71,15 @@ function ContextMenu({ menu }: { menu: CompanionContextMenuState }) {
   const api = window.electron.desktopCompanion;
   const surfaceRef = useRef<HTMLDivElement>(null);
   const closeTimer = useRef<ReturnType<typeof setTimeout>>();
-  const [active, setActive] = useState(-1);
-  const [open, setOpen] = useState(-1);
-  // A highlighted submenu choice puts the keyboard in the submenu.
-  const [subActive, setSubActive] = useState(-1);
-  const submenu = open >= 0 ? menu.items[open].submenu ?? [] : [];
+  const [branch, setBranch] = useState<number[]>([]);
+  const [focus, setFocus] = useState({ depth: 0, index: -1 });
+  const cards = [{ id: COMPANION_CONTEXT_MENU_ROOT as string, items: menu.items }];
+  for (const index of branch) {
+    const owner = cards[cards.length - 1].items[index];
+    if (!owner?.submenu?.length || !menu.cards[owner.id]) break;
+    cards.push({ id: owner.id, items: owner.submenu });
+  }
 
-  // The window is shown only after this opening has painted, so it never flashes a previous menu.
   useLayoutEffect(() => {
     surfaceRef.current?.focus();
     let frame = requestAnimationFrame(() => {
@@ -89,102 +91,74 @@ function ContextMenu({ menu }: { menu: CompanionContextMenuState }) {
     return () => { cancelAnimationFrame(frame); clearTimeout(closeTimer.current); };
   }, [api, menu.id]);
 
-  const run = (id: string) => {
-    void api.runContextMenuItem(id).catch(error => console.error('[CompanionContextMenu] Menu action failed', error));
-  };
-  const dismiss = () => { void api.dismissContextMenu(); };
-  const openSubmenu = (index: number, selectChoice: boolean) => {
+  const highlight = (depth: number, index: number) => setFocus({ depth, index });
+  const enter = (depth: number, index: number, keyboard: boolean) => {
     clearTimeout(closeTimer.current);
-    setActive(index);
-    setOpen(index);
-    const choices = menu.items[index].submenu ?? [];
-    setSubActive(selectChoice ? Math.max(0, choices.findIndex(item => item.checked)) : -1);
+    const item = cards[depth].items[index];
+    if (!item.submenu?.length) {
+      void api.runContextMenuItem(item.id).catch(error => console.error('[CompanionContextMenu] Menu action failed', error));
+      return;
+    }
+    setBranch([...branch.slice(0, depth), index]);
+    if (keyboard) highlight(depth + 1, Math.max(0, item.submenu.findIndex(choice => choice.checked)));
+    else highlight(depth, index);
   };
-  const closeSubmenu = () => {
+  const hover = (depth: number, index: number) => {
     clearTimeout(closeTimer.current);
-    setOpen(-1);
-    setSubActive(-1);
+    if (cards[depth].items[index].submenu?.length) { enter(depth, index, false); return; }
+    highlight(depth, index);
+    if (branch.length > depth) closeTimer.current = setTimeout(() => setBranch(prev => prev.slice(0, depth)), SUBMENU_CLOSE_DELAY_MS);
   };
-  const activate = (index: number, fromKeyboard: boolean) => {
-    const item = menu.items[index];
-    if (item.submenu) openSubmenu(index, fromKeyboard);
-    else run(item.id);
+  const back = () => {
+    if (!branch.length) { void api.dismissContextMenu(); return; }
+    const depth = branch.length - 1;
+    highlight(depth, branch[depth]);
+    setBranch(branch.slice(0, depth));
   };
-  const hoverItem = (index: number) => {
-    setActive(index);
-    setSubActive(-1);
-    if (menu.items[index].submenu) { openSubmenu(index, false); return; }
-    if (open < 0) return;
-    clearTimeout(closeTimer.current);
-    closeTimer.current = setTimeout(closeSubmenu, SUBMENU_CLOSE_DELAY_MS);
-  };
-
   const onKeyDown = (event: React.KeyboardEvent) => {
-    const inSubmenu = subActive >= 0;
-    const list = inSubmenu ? submenu : menu.items;
-    const current = inSubmenu ? subActive : active;
+    clearTimeout(closeTimer.current);
+    const depth = Math.min(focus.depth, cards.length - 1);
+    const items = cards[depth].items;
+    const index = focus.index;
     switch (event.key) {
       case 'ArrowDown':
       case 'ArrowUp': {
         const delta = event.key === 'ArrowDown' ? 1 : -1;
-        const next = current < 0 ? (delta > 0 ? 0 : list.length - 1) : (current + delta + list.length) % list.length;
-        if (inSubmenu) setSubActive(next);
-        else { setActive(next); if (open >= 0) closeSubmenu(); }
+        const next = index < 0 ? (delta > 0 ? 0 : items.length - 1) : (index + delta + items.length) % items.length;
+        setBranch(branch.slice(0, depth));
+        highlight(depth, next);
+        surfaceRef.current?.querySelectorAll('[role="menu"]')[depth]?.querySelectorAll('button')[next]?.scrollIntoView({ block: 'nearest' });
         break;
       }
       case 'ArrowRight':
-        if (!inSubmenu && active >= 0 && menu.items[active].submenu) openSubmenu(active, true);
+        if (items[index]?.submenu) enter(depth, index, true);
         break;
       case 'ArrowLeft':
-        if (open >= 0) closeSubmenu();
+        if (branch.length) back();
         break;
-      case 'Escape':
-        if (open >= 0) closeSubmenu();
-        else dismiss();
-        break;
+      case 'Escape': back(); break;
       case 'Enter':
       case ' ':
-        if (inSubmenu) run(submenu[subActive].id);
-        else if (active >= 0) activate(active, true);
+        if (items[index]) enter(depth, index, true);
         break;
-      default:
-        return;
+      default: return;
     }
     event.preventDefault();
+    event.stopPropagation();
   };
 
   return (
-    <div
-      ref={surfaceRef}
-      className="ctx-surface"
-      tabIndex={-1}
-      onKeyDown={onKeyDown}
-      // The transparent room around the cards is outside the menu.
-      onMouseDown={event => { if (event.target === event.currentTarget) dismiss(); }}
-      onContextMenu={event => event.preventDefault()}
-    >
-      <MenuCard
-        items={menu.items}
-        at={menu.cards[COMPANION_CONTEXT_MENU_ROOT]}
-        width={CompanionContextMenuSize.Width}
-        active={active}
-        expanded={open}
-        onItemEnter={hoverItem}
-        onItemClick={index => activate(index, false)}
-        onLeave={() => { if (open < 0) setActive(-1); }}
-      />
-      {open >= 0 && submenu.length > 0 && menu.cards[menu.items[open].id] && (
-        <MenuCard
-          items={submenu}
-          at={menu.cards[menu.items[open].id]}
-          width={CompanionContextMenuSize.SubmenuWidth}
-          active={subActive}
-          onItemEnter={setSubActive}
-          onItemClick={index => run(submenu[index].id)}
-          onEnter={() => { clearTimeout(closeTimer.current); setActive(open); }}
-          onLeave={() => setSubActive(-1)}
-        />
-      )}
+    <div ref={surfaceRef} className="ctx-surface" tabIndex={-1} onKeyDown={onKeyDown}
+      onMouseDown={event => { if (event.target === event.currentTarget) void api.dismissContextMenu(); }}
+      onContextMenu={event => event.preventDefault()}>
+      {cards.map((card, depth) => (
+        <MenuCard key={card.id} items={card.items} at={menu.cards[card.id]}
+          width={depth === 0 ? CompanionContextMenuSize.Width : CompanionContextMenuSize.SubmenuWidth}
+          active={focus.depth === depth ? focus.index : branch[depth] ?? -1} expanded={branch[depth]}
+          onItemEnter={index => hover(depth, index)} onItemClick={index => enter(depth, index, false)}
+          onEnter={() => clearTimeout(closeTimer.current)}
+          onLeave={() => { if (branch.length === depth) highlight(depth, -1); }} />
+      ))}
     </div>
   );
 }

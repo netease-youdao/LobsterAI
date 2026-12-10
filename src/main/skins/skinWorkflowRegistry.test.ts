@@ -58,6 +58,19 @@ describe('skin workflow registry', () => {
     });
   });
 
+  test('switching to another kit stops the exemption for that session and leaves its parent active', () => {
+    const registry = createRegistry({ child: 'parent' });
+    const common = { mediaGenerationEntitled: true };
+    registry.prepareTurn({ ...common, sessionId: 'parent', kitIds: [SkinPackKitId.BuiltIn] });
+    registry.prepareTurn({ ...common, sessionId: 'child', kitIds: ['another-kit'] });
+    expect(registry.resolve('child')).toBeUndefined();
+    expect(registry.resolve('parent')?.state.workflowKind).toBe(SkinWorkflowKind.SkinPack);
+    registry.prepareTurn({ ...common, sessionId: 'parent', kitIds: ['another-kit'] });
+    expect(registry.resolve('parent')).toBeUndefined();
+    registry.prepareTurn({ ...common, sessionId: 'child', kitIds: [SkinPackKitId.BuiltIn] });
+    expect(registry.resolve('child')?.ownerSessionId).toBe('child');
+  });
+
   test('uses the native image route when subscription generation is unavailable', () => {
     const registry = createRegistry();
 

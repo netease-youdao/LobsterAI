@@ -17,7 +17,7 @@ export const SkinPackKitBundle = {
 } as const;
 
 export const SkinPackKitMetadata = {
-  Version: '0.3.0',
+  Version: '0.3.1',
   IconUrl: 'https://ydhardwarecommon.nosdn.127.net/2f862627ac5bd30d4292f9752e7828e6.png',
   WorkflowKind: SkinWorkflowKind.SkinPack,
 } as const;

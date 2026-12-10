@@ -1,8 +1,8 @@
 ---
 name: skin-creator
-description: Create and apply a LobsterAI visual skin from the user's style description or directly from an attached landscape image. Use only when the AI Skin Designer kit supplies the structured skin_pack workflow marker; do not use for ordinary theme or image requests.
+description: Create and apply a LobsterAI visual skin from a style description or an attached landscape image. Use in the skin_pack workflow, or when both design kits are selected and the user asks to customize the app background, emblem or palette.
 official: true
-version: 0.4.0
+version: 0.4.1
 ---
 
 # LobsterAI Skin Creator

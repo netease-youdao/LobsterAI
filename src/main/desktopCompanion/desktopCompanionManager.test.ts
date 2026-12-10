@@ -172,7 +172,8 @@ let requestScreenAccess: ReturnType<typeof vi.fn>;
 let contextInspector: CompanionContextInspector | undefined;
 
 function create(languageClient?: CompanionLanguageClient, enginePhase: OpenClawEnginePhase = OpenClawEnginePhase.Running,
-  loadSelectionHook: () => SelectionHookModule | null = () => null, authGateBlocked = false) {
+  loadSelectionHook: () => SelectionHookModule | null = () => null, authGateBlocked = false,
+  portraits: Array<{ id: string; name: string }> = []) {
   reportAnalytics = vi.fn();
   guideOpenSettings = vi.fn(() => Promise.resolve());
   requestScreenAccess = vi.fn();
@@ -195,6 +196,8 @@ function create(languageClient?: CompanionLanguageClient, enginePhase: OpenClawE
       get: <T>(key: string) => values.get(key) as T | undefined,
       set: (key, value) => { values.set(key, value); },
     },
+    listPortraits: () => portraits,
+    hasPortrait: id => portraits.some(p => p.id === id),
     preloadPath: '/preload.js',
     rendererDirectory: '/dist',
     getMainWindow: () => main,
@@ -1162,12 +1165,17 @@ describe('desktop companion lifecycle', () => {
     expect(manager.getState().preferences).toMatchObject({ skin: DEFAULT_COMPANION_SKIN, contextHints: false });
     expect(orb().bounds).toMatchObject(DesktopCompanionSize.BrandOrb);
     const skins = menu().find(item => item.label === 'desktopCompanionChangeSkin')!.submenu as MenuItemConstructorOptions[];
-    expect(skins.map(item => item.label)).toEqual([
+    expect(skins.filter(item => item.checked !== undefined).map(item => item.label)).toEqual([
       'desktopCompanionSkinLobster', 'desktopCompanionSkinRuanruanxia', 'desktopCompanionSkinXingxingxing',
+    ]);
+    const more = skins.find(item => item.label === 'desktopCompanionMoreOfficialCharacters')!.submenu as MenuItemConstructorOptions[];
+    expect(more.map(item => item.label)).toEqual([
       'desktopCompanionSkinShaee', 'desktopCompanionSkinZhangduoduo', 'desktopCompanionSkinJingyiming',
       'desktopCompanionSkinLiuliuyu', 'desktopCompanionSkinDanpapa', 'desktopCompanionSkinQingqingpiao',
     ]);
     expect(skins[0].checked).toBe(true);
+    more[0].click!(null as never, undefined, {} as never);
+    expect(manager.getState().preferences.skin).toBe('shaee');
   });
 
   test('the brand mark fits its orb, and switching skins keeps the orb centered', () => {
@@ -2782,8 +2790,12 @@ describe('orb menu on macOS', () => {
       'desktopCompanionChangeSkin', 'desktopCompanionSnoozeToday', 'desktopCompanionSettings',
     ]);
     expect(state.items.filter(item => item.divided).map(item => item.label)).toEqual(['desktopCompanionSettings']);
-    expect(state.items[0].submenu!.map(item => item.checked)).toEqual([true, false, false, false, false, false, false, false, false]);
-    expect(state.cards).toEqual({ root: expect.any(Object), [state.items[0].id]: expect.any(Object) });
+    const choices = state.items[0].submenu!;
+    expect(choices.filter(item => item.checked !== undefined).map(item => item.checked)).toEqual([true, false, false]);
+    const category = choices.find(item => item.label === 'desktopCompanionMoreOfficialCharacters')!;
+    expect(category.submenu).toHaveLength(6);
+    expect(choices.at(-1)).toMatchObject({ label: 'desktopCompanionPortraitOpenSettings', divided: true });
+    expect(state.cards).toEqual({ root: expect.any(Object), [state.items[0].id]: expect.any(Object), [category.id]: expect.any(Object) });
     // Beside the orb in the lower right, rising from its middle, wherever the pointer is.
     const menuHeight = CompanionContextMenuSize.Chrome * 2 + CompanionContextMenuSize.Item * 3 + CompanionContextMenuSize.Divider;
     expect(window.bounds.x + state.cards.root.x + CompanionContextMenuSize.Width).toBe(orb().bounds.x);
@@ -2817,6 +2829,30 @@ describe('orb menu on macOS', () => {
     expect(orb().bounds).toMatchObject(DesktopCompanionSize.Orb);
     second.run(second.state.items[1].id);
     expect(manager.getState().snooze).toBeNull();
+  });
+
+  test('shows the first three saved characters directly and refreshes overflow and selection on reopen', () => {
+    const portraits = ['Whale', 'Crab', 'Cloud', 'Fish'].map((name, i) => ({
+      id: 'portrait-animated-' + String(i).repeat(64), name,
+    }));
+    create(undefined, undefined, undefined, false, portraits);
+    const opened = openMenu();
+    const entries = opened.state.items[0].submenu!;
+    expect(entries.slice(-4).map(item => item.label)).toEqual(['Whale', 'Crab', 'Cloud', 'desktopCompanionMoreMyCharacters']);
+    expect(entries.at(-4)!.divided).toBe(true);
+    expect(entries.at(-1)!.submenu).toMatchObject([{ label: 'Fish', checked: false }]);
+    opened.run(entries.at(-1)!.submenu![0].id);
+    expect(manager.getState().preferences.skin).toBe(portraits[3].id);
+    const selected = openMenu().state.items[0].submenu!;
+    expect(selected.some(item => item.checked)).toBe(false);
+    expect(selected.at(-1)!.submenu).toMatchObject([{ label: 'Fish', checked: true }]);
+    portraits.shift();
+    const remaining = openMenu();
+    expect(remaining.state.items[0].submenu!.slice(-3)).toMatchObject([
+      { label: 'Crab', checked: false }, { label: 'Cloud', checked: false }, { label: 'Fish', checked: true },
+    ]);
+    remaining.run(remaining.state.items[0].submenu!.at(-2)!.id);
+    expect(manager.getState().preferences.skin).toBe(portraits[1].id);
   });
 
   test('only the menu window can run or dismiss its items', () => {

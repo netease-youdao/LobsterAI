@@ -5,6 +5,7 @@ import { CompanionAppCategory, knownCompanionAppId } from './appCategories';
 import { DesktopCompanionSnoozeMode, DesktopCompanionSurface } from './constants';
 import { CompanionDropAction, CompanionFileKind } from './fileKinds';
 import { LanguageTool, LanguageToolCode, LanguageToolErrorReason } from './languageTools';
+import { CompanionPortrait, isCompanionPortraitId } from './portraits';
 import { CompanionSelectionAction } from './selectionActions';
 import { COMPANION_SKINS } from './skins';
 
@@ -155,7 +156,7 @@ const enumFields = {
   failureCode: Object.values(CompanionTaskFailureCode), failureStage: Object.values(CompanionTaskFailureStage),
   blockedReason: Object.values(CompanionTaskBlockedReason),
   topic: Object.values(CompanionAppCategory), dropAction: Object.values(CompanionDropAction),
-  snoozeMode: Object.values(DesktopCompanionSnoozeMode), skin: COMPANION_SKINS.map(skin => skin.id),
+  snoozeMode: Object.values(DesktopCompanionSnoozeMode), skin: [...COMPANION_SKINS.map(skin => skin.id), CompanionPortrait.AnalyticsId],
   selectionMethod: Object.values(CompanionSelectionMethod), positionLevel: Object.values(CompanionSelectionPosition),
 };
 
@@ -168,6 +169,7 @@ export function normalizeCompanionAnalyticsEvent(input: unknown): CompanionAnaly
     if (typeof value[key] === 'string' && (values as readonly string[]).includes(value[key])) event[key] = value[key];
   }
   if (!event.action || !event.source) return null;
+  if (isCompanionPortraitId(value.skin)) event.skin = CompanionPortrait.AnalyticsId;
   for (const key of ['callId', 'journeyId', 'taskId', 'turnId']) {
     if (isUsageId(value[key])) event[key] = value[key];
   }
