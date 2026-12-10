@@ -104,7 +104,7 @@ internal object L10n {
         configuredLanguage = language
     }
 
-    fun text(key: String, language: AppLanguage): String = when (language) {
+    fun text(key: String, language: AppLanguage = configuredLanguage): String = when (language) {
         AppLanguage.SIMPLIFIED_CHINESE -> chinese[key] ?: key
         AppLanguage.ENGLISH -> english[key] ?: key
     }
@@ -156,6 +156,8 @@ internal object L10n {
     private val placeholder = Regex("%(?:lld|@)")
 
     private val chinese = mapOf(
+        "modelPicker.params.thinkingToggle" to "深度思考",
+        "modelPicker.params.effort" to "思考深度",
         "profile.theme.title" to "主题",
         "profile.font_size.title" to "字体大小",
         "appearance.theme.system" to "跟随系统",
@@ -175,6 +177,8 @@ internal object L10n {
     )
 
     private val english = mapOf(
+        "modelPicker.params.thinkingToggle" to "Thinking",
+        "modelPicker.params.effort" to "Effort",
         "profile.theme.title" to "Theme",
         "profile.font_size.title" to "Font Size",
         "appearance.theme.system" to "System",
@@ -194,6 +198,7 @@ internal object L10n {
     )
 
     private val englishSource = mapOf(
+        "跟随 Agent 默认配置" to "Use agent default",
         "可正常发任务，最新记录可能稍后同步" to "Ready for new tasks; recent history may take a moment to sync.",
         "电脑端最新记录可能稍后同步" to "Recent desktop history may take a moment to sync.",
         "刷新" to "Refresh",
@@ -765,6 +770,9 @@ internal object L10n {
         "积分额度" to "Credits",
         "可用积分" to "Available credits",
         "查看套餐" to "View plans",
+        "换个模型" to "Switch model",
+        "查看订阅" to "View plans",
+        "当前账号暂时无法使用「%s」。你可以查看订阅套餐，或选择其他可用模型。" to "Your account currently cannot use “%s”. View subscription plans or choose another available model.",
         "订阅解锁此模型" to "Unlock with a subscription",
         "此模型仅限有效订阅用户使用，也可以切换其他可用模型继续。" to "This model requires an active subscription. You can also continue with another available model.",
         "已锁定" to "Locked",

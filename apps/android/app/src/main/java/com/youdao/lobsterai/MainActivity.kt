@@ -2637,12 +2637,15 @@ class MainActivity : ComponentActivity() {
             ModelPickerSheet(
                 models = metadata?.models.orEmpty().filter { it.isVisibleInPicker },
                 initialModelKey = modelKey,
-                initialThinking = options.thinking.value,
+                initialThinking = if (modelKey == "__inherit_agent__") {
+                    selectedAgent?.defaultThinking?.takeIf { it in defaultModel?.thinkingOptions.orEmpty() }
+                } else options.thinking.value,
                 aliasKey = "__inherit_agent__",
-                aliasTitle = "跟随 Agent 默认配置",
+                aliasTitle = if (modelKey == "__inherit_agent__") null else "跟随 Agent 默认配置",
                 aliasAvailable = defaultModel != null,
                 aliasUnavailableMessage = "当前 Agent 没有可用的默认模型，请选择一个模型。",
                 resolvedAliasModel = defaultModel,
+                aliasSelectsResolvedModel = true,
                 onDismiss = { showHomeModelPicker = false },
                 onCommit = commit@{ modelKey, thinking ->
                     if (modelKey == "__inherit_agent__") {
@@ -2927,7 +2930,7 @@ class MainActivity : ComponentActivity() {
         val initialModel = (if (initialModelKey == aliasKey) resolvedAliasModel
             else models.firstOrNull { it.key == initialModelKey })?.takeIf { it.available }
         var restrictedModelKey by remember { mutableStateOf<String?>(null) }
-        var selectedSource by remember(initialModelKey, models) {
+        var selectedSource by remember(initialModelKey, models, initialModel?.source) {
             mutableStateOf(initialModel?.source ?: if (agentSettings) {
                 models.firstOrNull { it.source == RemoteModelSource.SUBSCRIPTION }?.source
                     ?: RemoteModelSource.CUSTOM
@@ -2940,7 +2943,7 @@ class MainActivity : ComponentActivity() {
         } else {
             initialModelKey
         }
-        val draftThinkingLevels = remember(initialModelKey, initialThinking) {
+        val draftThinkingLevels = remember(initialModelKey, initialThinking, thinkingKey) {
             mutableStateMapOf<String, String>().apply {
                 initialThinking?.let { this[thinkingKey] = it }
             }
@@ -2969,14 +2972,14 @@ class MainActivity : ComponentActivity() {
                 "selection_mode" to if (key == "__keep_session__") "keep" else if (key == aliasKey) "inherit" else "selected")
             onCommit(key, level)
         }
-        val pickerAuxiliarySurface = if (isLobsterInDarkTheme()) {
-            LobsterColors.DarkHomeAuxiliarySurface
-        } else {
-            LobsterColors.HomeAuxiliarySurface
-        }
+        val tabTrack = if (isLobsterInDarkTheme()) Color(0xFF151821) else Color(0xFFF1F2F7)
 
         LobsterBottomSheet(onDismissRequest = onDismiss,
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), dragHandle = null) {
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), dragHandle = {
+                Box(Modifier.fillMaxWidth().height(14.dp), contentAlignment = Alignment.Center) {
+                    Spacer(Modifier.size(40.dp, 4.dp).background(modalBorderColor(), CircleShape))
+                }
+            }) {
             Column(Modifier.fillMaxWidth().fillMaxHeight(.94f)) {
                 if (agentSettings) {
                     val changed = draftModelKey != initialModelKey ||
@@ -2996,8 +2999,8 @@ class MainActivity : ComponentActivity() {
                 if (hasCustomModels) {
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)
-                            .background(pickerAuxiliarySurface, RoundedCornerShape(11.dp))
-                            .padding(4.dp),
+                            .background(tabTrack, CircleShape)
+                            .padding(horizontal = 3.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         ModelSourceTab("套餐模型", RemoteModelSource.SUBSCRIPTION, selectedSource,
@@ -3008,15 +3011,14 @@ class MainActivity : ComponentActivity() {
                 }
                 Column(
                     Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
-                        .padding(start = 16.dp, end = 16.dp, top = if (hasCustomModels) 4.dp else 16.dp,
+                        .padding(top = if (hasCustomModels) 4.dp else 16.dp,
                             bottom = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     if (largeModelText && (visibleModels.size >= 4 || search.isNotEmpty())) ModelSearchField(search, { search = it })
                     if (tokens.isNotEmpty() && displayedModels.isEmpty()) ModelSearchEmpty { search = "" }
-                    else if (tokens.isNotEmpty()) Text(t("搜索结果"),
+                    else if (tokens.isNotEmpty()) Text(t("搜索结果"), Modifier.padding(horizontal = 20.dp).semantics { heading() },
                         color = MaterialTheme.colorScheme.onSurfaceVariant, style = LobsterTypography.Emphasis)
-                    if (models.isEmpty()) Text(t("暂无可用模型，请连接电脑并刷新模型列表。"), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (models.isEmpty()) Text(t("暂无可用模型，请连接电脑并刷新模型列表。"), Modifier.padding(horizontal = 20.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (tokens.isEmpty() && selectedSource == RemoteModelSource.SUBSCRIPTION && aliasKey != null) {
                         if (aliasTitle != null && aliasAvailable) {
                             ModelPickerChoice(
@@ -3025,20 +3027,21 @@ class MainActivity : ComponentActivity() {
                                 onSelect = { draftModelKey = aliasKey; if (!agentSettings) commit(aliasKey, null) },
                             )
                         } else if (!aliasAvailable && aliasUnavailableMessage != null) {
-                            Text(aliasUnavailableMessage,
+                            Text(aliasUnavailableMessage, Modifier.padding(horizontal = 20.dp),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 style = LobsterTypography.SecondaryBody)
                         }
                     }
                     displayedModels.forEachIndexed { index, model ->
                         val selected = model.available && model.key == activeKey
-                        if (tokens.isEmpty() && (index == 0 || displayedModels[index - 1].key == activeKey)) {
-                            Text(t(if (selected) "当前使用" else if (index == 0) "全部模型" else if (agentSettings) "更多" else "更多模型"),
+                        val followsSelected = index == 1 && displayedModels.first().let { it.available && it.key == activeKey }
+                        if (tokens.isEmpty() && (index == 0 || followsSelected)) {
+                            Text(t(if (selected) "当前使用" else if (index != 0) "更多" else if (model.source == RemoteModelSource.CUSTOM) "自定义模型" else "全部模型"),
+                                modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = if (index == 0) 0.dp else 18.dp, bottom = 4.dp).semantics { heading() },
                                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = LobsterTypography.Emphasis)
                         }
                         ModelPickerChoice(
                             title = model.displayName,
-                            subtitle = model.providerLabel,
                             model = model,
                             pricing = pricing.metadata(model),
                             onConfigure = if (showsThinkingControls && model.available && model.enabledThinkingOptions.isNotEmpty()) ({ parameterKey = model.key }) else null,
@@ -3054,6 +3057,13 @@ class MainActivity : ComponentActivity() {
                                 if (!agentSettings) commit(model.key, model.effectiveThinkingLevel(draftThinkingLevels[model.key]))
                             },
                         )
+                        if (index < displayedModels.lastIndex && (!selected || tokens.isNotEmpty())) {
+                            HorizontalDivider(
+                                Modifier.padding(horizontal = 20.dp),
+                                thickness = 1.dp,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = .16f),
+                            )
+                        }
                     }
                 }
             }
@@ -3061,51 +3071,78 @@ class MainActivity : ComponentActivity() {
         models.firstOrNull { it.key == parameterKey && it.available }?.let { model ->
             var level by remember(model.key, model.thinkingOptions) { mutableStateOf(model.effectiveThinkingLevel(draftThinkingLevels[model.key])) }
             var lastEnabled by remember(model.key) { mutableStateOf(level?.takeUnless { it == "off" } ?: model.preferredEnabledThinkingLevel) }
-            LobsterBottomSheet(onDismissRequest = { parameterKey = null }) {
-                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        LobsterSheetCloseButton(t("取消"), { parameterKey = null })
-                        Text(model.displayName, Modifier.weight(1f), style = LobsterTypography.NavigationTitle)
-                        RemotePickerDoneButton(enabled = true, onClick = {
-                            val applied = level
-                            if (applied == null) draftThinkingLevels.remove(model.key)
-                            else draftThinkingLevels[model.key] = applied
-                            draftModelKey = model.key
-                            confirmedModel = true
-                            parameterKey = null
-                            if (!agentSettings) commit(model.key, level)
-                        })
-                    }
+            LobsterBottomSheet(
+                onDismissRequest = { parameterKey = null },
+                shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp),
+                dragHandle = null,
+            ) {
+                Box(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 10.dp), contentAlignment = Alignment.Center) {
+                    LobsterSheetCloseButton(t("关闭"), { parameterKey = null }, Modifier.align(Alignment.CenterStart))
+                    androidx.compose.material3.Text(model.displayName, Modifier.fillMaxWidth().padding(horizontal = 72.dp).semantics { heading() }, textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis, style = LobsterTypography.NavigationTitle)
+                    RemotePickerDoneButton(modifier = Modifier.align(Alignment.CenterEnd), enabled = true, onClick = {
+                        val applied = level
+                        if (applied == null) draftThinkingLevels.remove(model.key)
+                        else draftThinkingLevels[model.key] = applied
+                        draftModelKey = model.key
+                        confirmedModel = true
+                        parameterKey = null
+                        if (!agentSettings) commit(model.key, level)
+                    })
+                }
+                Column(
+                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                        .padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 64.dp),
+                ) {
                     if (model.supportsThinkingToggle) {
                         val enabled = model.effectiveThinkingLevel(level) != "off"
-                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(enabled, role = Role.Switch) {
+                        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).toggleable(enabled, role = Role.Switch) {
                             level = if (it) lastEnabled ?: model.preferredEnabledThinkingLevel else "off"
                         }, verticalAlignment = Alignment.CenterVertically) {
-                            Text(t("思考模式"), Modifier.weight(1f))
-                            LobsterSwitchTrack(enabled, compact = true)
+                            Text(L10n.text("modelPicker.params.thinkingToggle", languageStore.language), Modifier.weight(1f), style = LobsterTypography.Body)
+                            LobsterSwitchTrack(enabled)
                         }
                     }
                     if (model.enabledThinkingOptions.isNotEmpty() &&
                         (model.enabledThinkingOptions.size > 1 || !model.supportsThinkingToggle)) {
+                        if (model.supportsThinkingToggle) HorizontalDivider(thickness = .5.dp, color = MaterialTheme.colorScheme.outlineVariant)
                         ThinkingLevelControl(model, model.effectiveThinkingLevel(level)) {
                             level = it
                             lastEnabled = it
                         }
                     }
-                    if (agentSettings && model.key in draftThinkingLevels) TextButton(onClick = { level = null }) { Text(t("恢复默认")) }
+                    if (agentSettings && model.key == activeKey) {
+                        HorizontalDivider(thickness = .5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                        Box(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(role = Role.Button) {
+                            level = null
+                            lastEnabled = model.preferredEnabledThinkingLevel
+                        }, contentAlignment = Alignment.CenterStart) { Text(t("恢复默认")) }
+                    }
                 }
             }
         }
         models.firstOrNull { it.key == restrictedModelKey && it.isSubscriptionLocked }?.let { model ->
             val subscriptionOnly = pricing.metadata(model)?.priority == true
-            LobsterNoticeDialog(
-                title = t(if (subscriptionOnly) "订阅解锁此模型" else "模型暂不可用"),
-                message = if (subscriptionOnly) t("此模型仅限有效订阅用户使用，也可以切换其他可用模型继续。")
-                    else t("当前账号暂时无法使用「%s」。请选择其他可用模型。").format(model.displayName),
-                confirmTitle = t("确定"),
-                dismiss = { restrictedModelKey = null },
-            )
+            val title = t(if (subscriptionOnly) "订阅解锁此模型" else "模型暂不可用")
+            val message = when {
+                subscriptionOnly -> t("此模型仅限有效订阅用户使用，也可以切换其他可用模型继续。")
+                BuildConfig.SUBSCRIPTIONS_ENABLED -> t("当前账号暂时无法使用「%s」。你可以查看订阅套餐，或选择其他可用模型。").format(model.displayName)
+                else -> t("当前账号暂时无法使用「%s」。请选择其他可用模型。").format(model.displayName)
+            }
+            if (BuildConfig.SUBSCRIPTIONS_ENABLED) {
+                LobsterConfirmationDialog(
+                    title = title, message = message,
+                    cancelTitle = t("换个模型"), confirmTitle = t("查看订阅"),
+                    onCancel = { restrictedModelKey = null },
+                    onConfirm = {
+                        purchaseReturnScreen = screen
+                        restrictedModelKey = null
+                        onDismiss()
+                        requireLogin(Screen.PROFILE_PURCHASE)
+                    },
+                )
+            } else {
+                LobsterNoticeDialog(title, message, t("确定"), dismiss = { restrictedModelKey = null })
+            }
         }
     }
 
@@ -3120,7 +3157,7 @@ class MainActivity : ComponentActivity() {
         val hapticView = androidx.compose.ui.platform.LocalView.current
         val selected = source == selectedSource
         val dark = isLobsterInDarkTheme()
-        val accent = if (dark) LobsterColors.DarkCatalogAccent else LobsterColors.CatalogAccent
+        val activeSurface = if (dark) Color(0xFF262B38) else Color.White
         Surface(
             modifier = modifier.clickable(
                 interactionSource = remember { MutableInteractionSource() },
@@ -3129,29 +3166,30 @@ class MainActivity : ComponentActivity() {
             ) {
                 if (!selected) LobsterHaptics.play(hapticView, LobsterHaptics.Event.SelectionChanged)
                 onSelect(source)
-            }.semantics { this.selected = selected },
-            shape = RoundedCornerShape(8.dp),
-            color = if (selected) MaterialTheme.colorScheme.surface else Color.Transparent,
+            }.semantics { this.selected = selected }.padding(vertical = 6.dp),
+            shape = CircleShape,
+            border = if (selected) BorderStroke(.5.dp, modalBorderColor()) else null,
+            color = if (selected) activeSurface else Color.Transparent,
         ) {
             Box(
-                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(vertical = 10.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 32.dp).padding(horizontal = 6.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(title,
                     textAlign = TextAlign.Center,
                     color = if (selected) MaterialTheme.colorScheme.onSurface
                         else MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = LobsterTypography.SecondaryBody)
+                    style = if (selected) LobsterTypography.Emphasis else LobsterTypography.SecondaryBody)
             }
         }
     }
 
     @Composable
+    @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
     private fun ModelPickerChoice(
         title: String,
         selected: Boolean,
         onSelect: () -> Unit,
-        subtitle: String? = null,
         model: RemoteModelCatalogItem? = null,
         pricing: ModelPickerPrice? = null,
         onConfigure: (() -> Unit)? = null,
@@ -3166,40 +3204,49 @@ class MainActivity : ComponentActivity() {
         val darkTheme = isLobsterInDarkTheme()
         val secondaryText = if (darkTheme) LobsterColors.DarkCatalogSecondaryText else LobsterColors.CatalogSecondaryText
         val lockedDescription = t("已锁定")
-        val iconBaselineOffset = with(LocalDensity.current) { 3.dp.roundToPx() }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f).clickable(role = Role.Button, onClick = selectWithFeedback)
-                .semantics(mergeDescendants = true) {
-                    this.selected = selected
-                    if (locked) stateDescription = lockedDescription
-                }, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
-                            model?.let {
-                                ModelBrandIcon(ModelIconIdentity(it.displayName, it.providerLabel, it.modelId),
-                                    modifier = Modifier.alignBy { measured -> measured.measuredHeight - iconBaselineOffset })
+        val largeText = LocalDensity.current.fontScale >= 1.5f
+        val focus = LocalFocusManager.current
+        Row(Modifier.fillMaxWidth().alpha(if (locked) .62f else 1f)
+            .clickable(role = Role.Button) {
+                focus.clearFocus()
+                selectWithFeedback()
+            }.semantics {
+                this.selected = selected
+                if (locked) stateDescription = lockedDescription
+            }, verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f).heightIn(min = 54.dp)
+                .padding(start = 20.dp, end = if (onConfigure == null) 18.dp else 4.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(11.dp)) {
+                model?.let { ModelBrandIcon(ModelIconIdentity(it.displayName, it.providerLabel, it.modelId), 20.dp) }
+                Column(Modifier.weight(1f)) {
+                    androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        androidx.compose.material3.Text(if (model == null) t(title) else title,
+                            Modifier.align(Alignment.CenterVertically),
+                            style = LobsterTypography.Body, color = if (locked) secondaryText else MaterialTheme.colorScheme.onSurface,
+                            maxLines = if (largeText) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis)
+                        if (!largeText && pricing?.hasBadges == true) {
+                            Box(Modifier.align(Alignment.CenterVertically)) {
+                                ModelPickerPriceLabel(pricing, languageStore.language, badgesOnly = true)
                             }
-                            androidx.compose.material3.Text(if (model == null) t(title) else title,
-                                modifier = Modifier.alignByBaseline(), color = if (locked) secondaryText else MaterialTheme.colorScheme.onSurface,
-                                style = LobsterTypography.CardTitle)
-                        }
-                        subtitle?.takeIf { it.isNotBlank() && !it.trim().equals("LobsterAI", ignoreCase = true) }?.let {
-                            Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = LobsterTypography.Caption)
                         }
                     }
-                    pricing?.let { ModelPickerPriceLabel(it, languageStore.language, priceOnly = true) }
-                    if (locked) LobsterIcon(LobsterIconName.ModelLock, 15.dp, tint = secondaryText)
-                    else RemotePickerSelectionIndicator(selected)
+                    if (largeText && pricing != null) ModelPickerPriceLabel(pricing, languageStore.language)
                 }
-                pricing?.takeIf { it.free || it.priority }?.let {
-                    ModelPickerPriceLabel(it, languageStore.language, badgesOnly = true)
-                }
+                if (!largeText && pricing?.label != null) ModelPickerPriceLabel(pricing, languageStore.language, priceOnly = true)
+                if (locked) LobsterIcon(LobsterIconName.ModelLock, 15.dp, tint = secondaryText)
+                else if (selected && onConfigure == null) LobsterIcon(LobsterIconName.Check, 18.dp)
             }
-            if (onConfigure != null) IconButton(onClick = onConfigure) {
-                LobsterIcon(LobsterIconName.MoreHorizontal, 16.dp, contentDescription = t("配置参数") + " · " + title, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (onConfigure != null) {
+                IconButton(onClick = {
+                    focus.clearFocus()
+                    LobsterHaptics.play(hapticView, LobsterHaptics.Event.SelectionChanged)
+                    onConfigure()
+                }) {
+                    LobsterIcon(LobsterIconName.MoreHorizontal, 16.dp, contentDescription = t("配置参数") + " · " + title, tint = secondaryText)
+                }
+                if (selected) LobsterIcon(LobsterIconName.Check, 18.dp)
+                Spacer(Modifier.width(if (selected) 18.dp else 8.dp))
             }
         }
     }
@@ -3217,7 +3264,7 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun ThinkingLevelControl(model: RemoteModelCatalogItem, current: String?, onSelect: (String) -> Unit) {
         var expanded by remember(model.key) { mutableStateOf(false) }
-        val title = t("思考强度")
+        val title = L10n.text("modelPicker.params.effort", languageStore.language)
         val value = t(remoteThinkingLevelLabel(current ?: "off"))
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
             Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(role = Role.Button) { expanded = true }
