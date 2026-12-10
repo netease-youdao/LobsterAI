@@ -712,6 +712,7 @@ struct HistoryPageFooter<Indicator: View>: View {
 
 struct TaskHistoryCard<Content: View>: View {
     let title: String
+    var isForked = false
     var preview = ""
     var isCompletedUnread = false
     var isFailedUnread = false
@@ -728,6 +729,7 @@ struct TaskHistoryCard<Content: View>: View {
                     .lineLimit(sizeCategory.isAccessibilityCategory ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .sessionForkIndicator(isForked)
                 // Center the accessories in the first title line, including wrapped titles.
                 HStack(spacing: 12) {
                     if isFailedUnread { LobsterStatusErrorBadge(size: 13) }
@@ -772,7 +774,7 @@ private struct RemoteSessionRow: View {
     let connectionStatus: String?
     @Environment(\.sizeCategory) private var sizeCategory
     var body: some View {
-        TaskHistoryCard(title: session.title, preview: session.preview, isCompletedUnread: isCompletedUnread, isFailedUnread: isFailedUnread) {
+        TaskHistoryCard(title: session.displayTitle, isForked: session.isForked, preview: session.preview, isCompletedUnread: isCompletedUnread, isFailedUnread: isFailedUnread) {
             // Stack source labels at accessibility sizes rather than splitting long names into narrow columns.
             if sizeCategory.isAccessibilityCategory {
                 VStack(alignment: .leading, spacing: 8) {
@@ -2280,7 +2282,7 @@ private struct RemoteConversationDetail: View {
         let device = viewModel.devices.first { $0.deviceId == currentSession.deviceId }
         let deviceName = (device?.displayName ?? currentSession.deviceName)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let titleText = currentSession.title.isEmpty ? L10n.source("未命名会话") : currentSession.title
+        let titleText = currentSession.displayTitle
         let agent = headerAgentIdentity
         let idleFallback = deviceName.isEmpty ? agent.name : deviceName
         let headerStatus = activity.phase.headerStatus(completedHighlight: headerCompletionHighlighted)
@@ -2300,6 +2302,7 @@ private struct RemoteConversationDetail: View {
 
             ConversationHeaderPill(
                 title: titleText,
+                isForked: currentSession.isForked,
                 subtitle: subtitleText,
                 status: headerStatus,
                 isVisible: isActive
@@ -2315,7 +2318,7 @@ private struct RemoteConversationDetail: View {
             }
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)
-            .accessibilityLabel(Text(titleText))
+            .accessibilityLabel(Text(currentSession.isForked ? L10n.source("分叉") + "，" + titleText : titleText))
             .accessibilityValue(Text(activity.detailLabel ?? activity.phase.label))
             .accessibilityIdentifier("conversation.currentAgent")
 

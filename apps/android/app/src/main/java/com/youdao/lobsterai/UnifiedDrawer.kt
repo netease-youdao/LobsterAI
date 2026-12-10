@@ -258,7 +258,7 @@ internal fun UnifiedDrawerTasks(owner: String, filter: DrawerSourceFilter, reada
             } else {
                 val loadingTask = RemoteDrawerActivity.isPendingLoading(pending[session.id], now.toEpochMilli()) ||
                     (activities[session.id] ?: RemoteDrawerActivity.initial(session)).isLoading(now.toEpochMilli())
-                DrawerRecentTaskRow(session.title.ifBlank { L10n.source("未命名会话") }, session.id == selectedRemote,
+                DrawerRecentTaskRow(session.displayTitle, session.id == selectedRemote,
                     completedUnread = session.id in unread, failedUnread = session.id in failedUnread,
                     loading = loadingTask, needsAttention = session.needsDrawerAttention, session = session, active = active,
                     source = TaskSource.DESKTOP.takeIf { showSource }) { openRemote(session) }

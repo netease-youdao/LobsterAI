@@ -59,7 +59,7 @@ internal fun ConversationNavigationBar(showsMenu: Boolean, onLeading: () -> Unit
 @Composable
 internal fun ConversationAgentTitle(title: String, icon: String?, mainAgent: Boolean,
     sessionId: String = "", activity: RemoteAgentActivitySnapshot = RemoteAgentActivitySnapshot(null, RemoteAgentActivityPhase.IDLE),
-    idleSubtitle: String = "", cloud: Boolean = false, openAgent: (() -> Unit)? = null) {
+    idleSubtitle: String = "", cloud: Boolean = false, isForked: Boolean = false, openAgent: (() -> Unit)? = null) {
     val shape = RoundedCornerShape(50)
     var highlighted by remember(sessionId) { mutableStateOf(false) }
     val phase = activity.phase
@@ -82,9 +82,12 @@ internal fun ConversationAgentTitle(title: String, icon: String?, mainAgent: Boo
         horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
         key(sessionId) { RemoteAgentActivityAvatar(icon, mainAgent, activity, cloud) { highlighted = it } }
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp)) {
-            Text(title, style = TextStyle(fontSize = 15.sp, lineHeight = 17.sp, fontWeight = FontWeight.SemiBold,
-                platformStyle = PlatformTextStyle(includeFontPadding = false)),
-                color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (isForked) SessionForkIcon()
+                Text(title, style = TextStyle(fontSize = 15.sp, lineHeight = 17.sp, fontWeight = FontWeight.SemiBold,
+                    platformStyle = PlatformTextStyle(includeFontPadding = false)),
+                    color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
             if (subtitle.isNotBlank()) Row(verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 if (phase.moving) Box(Modifier.size(6.dp).background(tint, CircleShape))

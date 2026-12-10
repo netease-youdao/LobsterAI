@@ -2072,6 +2072,7 @@ private struct ConversationHeaderStatusDot: View {
 /// Unified floating header pill for Cloud and Desktop conversation screens.
 struct ConversationHeaderPill<Leading: View>: View {
     let title: String
+    var isForked = false
     var subtitle: String? = nil
     var status: ConversationHeaderStatus = .idle
     var isVisible = true
@@ -2104,6 +2105,7 @@ struct ConversationHeaderPill<Leading: View>: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .multilineTextAlignment(.center)
+                    .sessionForkIndicator(isForked)
                 if let subtitle, !subtitle.isEmpty {
                     HStack(spacing: 5) {
                         if status == .active {

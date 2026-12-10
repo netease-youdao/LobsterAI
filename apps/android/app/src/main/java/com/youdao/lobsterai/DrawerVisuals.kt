@@ -169,10 +169,12 @@ internal fun DrawerRecentTaskRow(
                 .then(interaction)
                 .padding(horizontal = 10.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (session?.isForked == true) 6.dp else 12.dp),
         ) {
+            val iconTint = if (selected || source == null) colors.secondary else colors.tertiary
             if (source != null) LobsterIcon(if (source == TaskSource.CLOUD) LobsterIconName.Cloud else LobsterIconName.Computer,
-                12.5.dp, tint = if (selected) colors.secondary else colors.tertiary, contentDescription = L10n.source(source.label))
+                12.5.dp, tint = iconTint, contentDescription = L10n.source(source.label))
+            if (session?.isForked == true) SessionForkIcon(tint = iconTint)
             Text(title,
                 modifier = Modifier.weight(1f),
                 color = colors.primary,

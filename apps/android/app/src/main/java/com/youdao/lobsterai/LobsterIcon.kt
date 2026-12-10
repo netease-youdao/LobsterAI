@@ -17,6 +17,7 @@ import androidx.compose.ui.unit.dp
 /** Semantic names generated from the same Tabler 3.46 manifest used by iOS. */
 internal enum class LobsterIconName(@DrawableRes val drawable: Int, val mirrorsInRtl: Boolean = false) {
     // Same vector paths as iOS and desktop execution steps.
+    ForkBranch(R.drawable.fork_branch),
     ActivityCommand(R.drawable.activity_command),
     ActivityRead(R.drawable.activity_read),
     ActivityEdit(R.drawable.activity_edit),
@@ -167,6 +168,12 @@ internal fun LobsterIcon(
         ),
         tint = tint,
     )
+}
+
+@Composable
+internal fun SessionForkIcon(tint: Color = MaterialTheme.colorScheme.onSurfaceVariant) {
+    LobsterIcon(LobsterIconName.ForkBranch, 16.dp,
+        tint = tint, contentDescription = L10n.source("分叉"))
 }
 
 @Composable

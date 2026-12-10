@@ -185,7 +185,7 @@ internal fun DrawerAgentSection(
                     } else null
                     val isLoading = RemoteDrawerActivity.isPendingLoading(pendingUpdatedAt, nowMs) ||
                         (activity[session.id] ?: RemoteDrawerActivity.initial(session)).isLoading(nowMs)
-                    DrawerRecentTaskRow(session.title.ifBlank { text("未命名会话") },
+                    DrawerRecentTaskRow(session.displayTitle,
                         selected = session.id == selectedSessionId, completedUnread = session.id in unreadIds,
                         loading = isLoading,
                         session = session, active = active) { onOpen(session) }

@@ -209,7 +209,7 @@ internal fun RemoteDrawerTimeline(client: RemoteDevicesClient, owner: String, de
             val latest = activities[session.id]?.session ?: session
             val loading = RemoteDrawerActivity.isPendingLoading(pending[session.id], now.toEpochMilli()) ||
                 (activities[session.id] ?: RemoteDrawerActivity.initial(session)).isLoading(now.toEpochMilli())
-            DrawerRecentTaskRow(session.title.ifBlank { L10n.source("未命名会话") }, selected = selected == session.id,
+            DrawerRecentTaskRow(session.displayTitle, selected = selected == session.id,
                 completedUnread = session.id in unread, failedUnread = session.id in failedUnread,
                 needsAttention = latest.needsDrawerAttention, loading = loading, session = session, active = active) { open(session) }
         }

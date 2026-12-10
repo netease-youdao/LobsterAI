@@ -6814,11 +6814,12 @@ struct AgentSpaceView: View {
         let previewText = cleanPreview(session.preview, title: session.title)
         return HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(session.title.isEmpty ? L10n.source("未命名会话") : session.title)
+                Text(session.displayTitle)
                     .lobsterFont(size: 15, weight: .medium)
                     .foregroundColor(LobsterTheme.Colors.titleText)
                     .lineLimit(sizeCategory.isAccessibilityCategory ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
+                    .sessionForkIndicator(session.isForked)
                 if !previewText.isEmpty {
                     Text(previewText)
                         .lobsterFont(size: 13, weight: .regular)

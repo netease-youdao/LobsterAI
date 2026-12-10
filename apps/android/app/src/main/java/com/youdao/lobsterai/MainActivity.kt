@@ -6830,7 +6830,8 @@ class MainActivity : ComponentActivity() {
             border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outline)) {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(session.title.ifBlank { "未命名会话" },
+                    if (session.isForked) SessionForkIcon()
+                    Text(session.displayTitle,
                         modifier = Modifier.weight(1f),
                         maxLines = if (largeText) Int.MAX_VALUE else 2,
                         overflow = TextOverflow.Ellipsis,
@@ -7423,9 +7424,9 @@ class MainActivity : ComponentActivity() {
                     val headerAgent = agentCatalog?.items?.firstOrNull { it.id == headerId }
                     val headerIcon = if (session.agentId == null && session.agentIcon != null) session.agentIcon else
                         AgentAvatarSelection.icon(session.deviceId, headerId, headerAgent, listOf(session), supportsMultiAgent = agentCatalog != null)
-                    ConversationAgentTitle(session.title.ifBlank { t("未命名会话") },
+                    ConversationAgentTitle(session.displayTitle,
                         headerIcon, headerId == defaultId || headerId == "main" || headerAgent?.isMainAgent == true,
-                        sessionId = session.id,
+                        sessionId = session.id, isForked = session.isForked,
                         activity = remoteAgentActivitySnapshot(session, remoteMessages, remoteTools, continuation,
                             pendingProjection = awaitingInputRun || optimistic != null && (optimistic.commandId == null || deliveryLabel != null),
                             interrupted = !networkAvailable || detailDevice?.connectionStatus == "offline" ||

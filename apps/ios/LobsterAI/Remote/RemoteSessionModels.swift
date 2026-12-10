@@ -249,6 +249,12 @@ struct RemoteSessionSummary: Codable, Equatable, Identifiable {
     // Only a decoded, explicit null permits historical display fallback. This is
     // presentation evidence, never a synthetic Run or a command precondition.
     var hasExplicitNullRun: Bool = false
+    private static let forkPrefix = "⑂·"
+    private static let literalPrefix = "⑂="
+    var isForked = false
+    var displayTitle: String {
+        title.isEmpty ? L10n.source("未命名会话") : title
+    }
     var taskUsage: RemoteTaskUsage? = nil
 
     var id: String { sessionId }
@@ -267,7 +273,7 @@ struct RemoteSessionSummary: Codable, Equatable, Identifiable {
 // caches omitted nil fields; they remain unknown until an authoritative refresh.
 extension RemoteSessionSummary {
     private enum CodingKeys: String, CodingKey {
-        case sessionId, deviceId, deviceName, deviceHostName, deviceInstanceLabel, devicePlatform, deviceAppVersion, deviceMetadataVersion, title, origin, workspaceId, preview, createdAt, updatedAt, localStatus, controlVersion, inputVersion, inputModel, latestSeq, syncStatus, syncedAt, run, summaryTruncated, agent, deletionGuard, taskUsage
+        case sessionId, deviceId, deviceName, deviceHostName, deviceInstanceLabel, devicePlatform, deviceAppVersion, deviceMetadataVersion, title, origin, workspaceId, preview, createdAt, updatedAt, localStatus, controlVersion, inputVersion, inputModel, latestSeq, syncStatus, syncedAt, run, summaryTruncated, agent, deletionGuard, taskUsage, isForked
     }
 
     init(from decoder: Decoder) throws {
@@ -280,7 +286,19 @@ extension RemoteSessionSummary {
         devicePlatform = try values.decode(String.self, forKey: .devicePlatform)
         deviceAppVersion = try values.decode(String.self, forKey: .deviceAppVersion)
         deviceMetadataVersion = try values.decode(String.self, forKey: .deviceMetadataVersion)
-        title = try values.decode(String.self, forKey: .title)
+        let wireTitle = try values.decode(String.self, forKey: .title)
+        if let cachedFork = try values.decodeIfPresent(Bool.self, forKey: .isForked) {
+            // Disk summaries store the decoded title and flag separately.
+            title = wireTitle
+            isForked = cachedFork
+        } else if wireTitle.unicodeScalars.starts(with: Self.forkPrefix.unicodeScalars) {
+            title = String(wireTitle.unicodeScalars.dropFirst(Self.forkPrefix.unicodeScalars.count))
+            isForked = true
+        } else if wireTitle.unicodeScalars.starts(with: Self.literalPrefix.unicodeScalars) {
+            title = String(wireTitle.unicodeScalars.dropFirst(Self.literalPrefix.unicodeScalars.count))
+        } else {
+            title = wireTitle
+        }
         origin = try values.decode(String.self, forKey: .origin)
         workspaceId = try values.decodeIfPresent(String.self, forKey: .workspaceId)
         preview = try values.decode(String.self, forKey: .preview)
@@ -328,6 +346,7 @@ extension RemoteSessionSummary {
         try values.encodeIfPresent(summaryTruncated, forKey: .summaryTruncated)
         try values.encodeIfPresent(agent, forKey: .agent)
         try values.encodeIfPresent(deletionGuard, forKey: .deletionGuard)
+        try values.encode(isForked, forKey: .isForked)
         try values.encodeIfPresent(taskUsage, forKey: .taskUsage)
         if run == nil, hasExplicitNullRun { try values.encodeNil(forKey: .run) }
     }
@@ -6569,7 +6588,7 @@ extension RemoteSessionSummary {
             summaryTruncated: content.summaryTruncated,
             agent: RemoteAgentSummary.newer(agent, incoming: incoming.agent),
             deletionGuard: content.deletionGuard, hasExplicitNullRun: content.hasExplicitNullRun,
-            taskUsage: RemoteTaskUsage.newer(taskUsage, incoming.taskUsage)
+            isForked: content.isForked, taskUsage: RemoteTaskUsage.newer(taskUsage, incoming.taskUsage)
         )
     }
 
@@ -6583,7 +6602,7 @@ extension RemoteSessionSummary {
             localStatus: localStatus, controlVersion: controlVersion, inputVersion: inputVersion,
             inputModel: inputModel, latestSeq: latestSeq,
             syncStatus: syncStatus, syncedAt: syncedAt, run: run, summaryTruncated: summaryTruncated,
-            agent: agent, deletionGuard: deletionGuard, taskUsage: taskUsage
+            agent: agent, deletionGuard: deletionGuard, isForked: isForked, taskUsage: taskUsage
         )
     }
 
@@ -6597,6 +6616,7 @@ extension RemoteSessionSummary {
             && devicePlatform == other.devicePlatform
             && deviceAppVersion == other.deviceAppVersion
             && deviceMetadataVersion == other.deviceMetadataVersion
+            && isForked == other.isForked
             && title == other.title
             && origin == other.origin
             && workspaceId == other.workspaceId

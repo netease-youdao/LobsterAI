@@ -37,7 +37,7 @@ import { replyInputModel, replyMessageModelLabel, type ReplyModelPresetNames,rep
 import { isPublicReplyMessage, redactReplyText, replyAppendDelta, replyBlockId, replyBlocks, replyChunks, replyToolCallId, replyToolState, replyUserText, trimTrailingUnsafeReplyText } from './remoteReplyProjection';
 import { RemoteSyncStateError, retentionEventId, retentionSequence, safeSourceSequence } from './remoteRetention';
 import type { RemoteSecurityCommit } from './remoteSecurityJournal';
-import { fitExpertSessionPreview } from './remoteSessionPreview';
+import { fitExpertSessionPreview, SessionTitlePrefix, syncedSessionTitle } from './remoteSessionPreview';
 import { remoteDiagnosticLog, remoteLogMessage, remoteSyncErrorMetadata } from './remoteSyncLog';
 import { activeRemoteSyncTargetContext } from './remoteSyncTargetStore';
 import { hasTaskUsageRunOrigin, isInheritedTaskUsage, readTaskUsageState, remoteTaskUsage, remoteTurnUsage, taskUsageVisible } from './remoteTaskCredits';
@@ -701,6 +701,24 @@ export class RemoteStore {
     this.replyProjectionSupported = this.get<boolean>(key) ?? this.get<boolean>('replyProjectionMode') ?? false;
     this.questionProjectionSupported = this.get<boolean>(`questionProjectionMode:${key}`) ?? false;
     this.taskCreditsProjectionSupported = this.get<boolean>(`taskCreditsProjectionMode:${key}`) ?? false;
+    this.refreshForkTitles(key);
+  }
+  private forkParentColumn?: boolean;
+  get hasForkParentColumn(): boolean {
+    return this.forkParentColumn ??= (this.db.prepare('PRAGMA table_info(cowork_sessions)').all() as Array<{ name: string }>)
+      .some(column => column.name === 'parent_session_id');
+  }
+  private refreshForkTitles(key: string): void {
+    const migrationKey = `forkTitleV1:${key}`;
+    if (!this.hasForkParentColumn || this.get<boolean>(migrationKey)) return;
+    this.transaction(() => {
+      const affected = this.db.prepare(`SELECT 1 FROM cowork_sessions WHERE id=?
+        AND (trim(parent_session_id)<>'' OR substr(title,1,2) IN (?,?))`);
+      for (const { session_id } of this.projectionSessions()) {
+        if (affected.get(session_id, SessionTitlePrefix.Fork, SessionTitlePrefix.Literal)) this.bumpControl(session_id);
+      }
+      this.put(migrationKey, true);
+    });
   }
   private projectionSessions(): Array<{ session_id: string }> {
     const owner = this.projectionIdentity?.owner || this.enabledOwner;
@@ -1849,7 +1867,7 @@ export class RemoteStore {
     const deferred: Array<{ key: string; record: ProjectionRecord }> = [];
     const recordState = (key: string, record: ProjectionRecord): void => { if (deferTerminal) deferred.push({ key, record }); else this.record(sessionId, key, record); };
     const summary = fitExpertSessionPreview({
-      sessionId: this.sync(sessionId)?.session_id, title: shortName(publicText(s.title)), origin: this.get(`origin:${sessionId}`) || 'desktop',
+      sessionId: this.sync(sessionId)?.session_id, title: syncedSessionTitle(publicText(s.title), Boolean(s.parent_session_id?.trim())), origin: this.get(`origin:${sessionId}`) || 'desktop',
       workspaceId: this.get(`workspace:${sessionId}`), preview: summaryOnly ? redactReplyText(JSON.parse(previous!.record_json).payload.session.preview || '') : preview(publicText(latestText)), createdAt: iso(s.created_at), updatedAt: iso(s.updated_at),
       ...(this.deletionProjectionSupported ? { deletionGuard: this.deletionGuard(sessionId) } : {}),
       localStatus: s.status, controlVersion: this.controlVersion(sessionId), run,

@@ -198,6 +198,7 @@ internal object L10n {
     )
 
     private val englishSource = mapOf(
+        "分叉" to "Fork",
         "跟随 Agent 默认配置" to "Use agent default",
         "播放" to "Play",
         "播放控件" to "Playback controls",

@@ -229,6 +229,9 @@ internal data class RemoteSessionDeletionGuard(
     val version: String,
     val runId: String?,
 )
+private const val FORK_TITLE_PREFIX = "⑂·"
+private const val LITERAL_TITLE_PREFIX = "⑂="
+
 internal data class RemoteSessionSummary(
     val id: String,
     val deviceId: String,
@@ -260,7 +263,11 @@ internal data class RemoteSessionSummary(
     val createdAt: String? = null,
     val agentState: String? = null,
     val agentKind: String? = null,
+    val isForked: Boolean = false,
 ) {
+    val displayTitle: String
+        get() = title.ifBlank { L10n.source("未命名会话") }
+
     val statusPresentation: RemoteSessionStatusPresentation?
         get() = RemoteSessionStatusPresentation.forSession(this)
 
@@ -1652,11 +1659,14 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
 
     private fun parseSession(item: JSONObject): RemoteSessionSummary {
         val runPresence = RemoteRunPresence.parse(item)
+        val wireTitle = item.nullableString("title") ?: "未命名会话"
+        val isForked = wireTitle.startsWith(FORK_TITLE_PREFIX)
         return RemoteSessionSummary(
             id = item.requiredString("sessionId"),
             deviceId = item.requiredString("deviceId"),
             deviceName = item.nullableString("deviceName") ?: item.nullableString("deviceHostName") ?: "未命名电脑",
-            title = item.nullableString("title") ?: "未命名会话",
+            title = wireTitle.removePrefix(if (isForked) FORK_TITLE_PREFIX else LITERAL_TITLE_PREFIX),
+            isForked = isForked,
             preview = item.nullableString("preview").orEmpty(),
             updatedAt = item.nullableString("updatedAt").orEmpty(),
             createdAt = item.nullableString("createdAt"),
