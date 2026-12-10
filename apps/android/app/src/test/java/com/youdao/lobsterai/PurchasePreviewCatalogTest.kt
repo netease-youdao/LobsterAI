@@ -57,7 +57,8 @@ class PurchasePreviewCatalogTest {
         assertEquals("新年首月加赠25%", plan.bonusBadge)
         assertEquals("10,000积分每月", plan.monthlyPresentation!!.mainCreditsText)
         assertEquals("新年首月加赠 2,500 积分，2027-01-10 00:00 前有效", plan.monthlyPresentation!!.bonusCreditsText)
-        assertEquals("每日在客户端签到可领 100 积分，签到 30 天共 3,000 积分", plan.monthlyPresentation!!.checkInText)
+        assertEquals("有效期1个月", plan.monthlyPresentation!!.compactValidityText)
+        assertEquals("签到得3,000积分每月", plan.monthlyPresentation!!.checkInText)
         assertEquals(listOf("member_model_discount", "holiday_priority"), plan.benefits.map { it.code })
         assertEquals(1799510400000L, plan.monthlyPresentation!!.nextChangeAtEpochMs)
     }

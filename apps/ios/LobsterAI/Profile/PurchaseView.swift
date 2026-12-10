@@ -558,8 +558,8 @@ import os.log
                         Text(plan.title)
                             .lobsterFont(size: 15, weight: .semibold)
                             .foregroundColor(titleInk)
-                        if !presentation.credits.validityText.isEmpty {
-                            Text(presentation.credits.validityText)
+                        if !presentation.displayValidityText.isEmpty {
+                            Text(presentation.displayValidityText)
                                 .lobsterFont(size: 11, weight: .medium)
                                 .foregroundColor(muted)
                                 .padding(.horizontal, 8)
@@ -589,6 +589,13 @@ import os.log
                             .foregroundColor(muted)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+
+                    if let checkIn = presentation.displayCheckInText, !checkIn.isEmpty {
+                        Text(checkIn)
+                            .lobsterFont(.secondaryBody)
+                            .foregroundColor(muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
 
                 Rectangle()
@@ -596,7 +603,7 @@ import os.log
                     .frame(height: 0.5)
 
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(presentation.benefits.enumerated()), id: \.offset) { index, benefit in
+                    ForEach(Array(presentation.displayBenefits.enumerated()), id: \.offset) { index, benefit in
                         HStack(alignment: .firstTextBaseline, spacing: 10) {
                             Image(systemName: "checkmark")
                                 .font(.system(size: 13, weight: .semibold))
