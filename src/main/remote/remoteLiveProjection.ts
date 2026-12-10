@@ -41,6 +41,8 @@ const OVERSIZED_METADATA_SELECT_SQL = [
   `CASE WHEN json_valid(metadata) AND json_type(metadata,'$.toolInput') IN ('object','array','text','integer','real','true','false') AND octet_length(json_extract(metadata,'$.toolInput'))<=${SCALAR_PUBLIC_FIELD_BYTES} THEN json_extract(metadata,'$.toolInput') END AS toolInput_val`,
   "CASE WHEN json_valid(metadata) THEN json_type(metadata,'$.toolResult') END AS toolResult_type",
   `CASE WHEN json_valid(metadata) AND json_type(metadata,'$.toolResult')='text' AND octet_length(json_extract(metadata,'$.toolResult'))<=${SCALAR_PUBLIC_FIELD_BYTES} THEN json_extract(metadata,'$.toolResult') END AS toolResult_val`,
+  "CASE WHEN json_valid(metadata) THEN json_type(metadata,'$.selectedTextSnippets') END AS snippets_type",
+  `CASE WHEN json_valid(metadata) AND json_type(metadata,'$.selectedTextSnippets')='array' AND octet_length(json_extract(metadata,'$.selectedTextSnippets'))<=${RemoteLiveEncodingLimits.RawMetadataBytes} THEN json_extract(metadata,'$.selectedTextSnippets') END AS snippets_json`,
   "CASE WHEN json_valid(metadata) THEN json_type(metadata,'$.browserAnnotations') END AS browserAnnotations_type",
   "CASE WHEN json_valid(metadata) THEN json_type(metadata,'$.imageEdits') END AS imageEdits_type",
   "CASE WHEN json_valid(metadata) THEN json_type(metadata,'$.errorDetail') END AS errorDetail_type",
@@ -114,6 +116,8 @@ function readOversizedMetadataScalars(
       else publicFieldsOmitted = true;
     }
     if (messageType === 'user') {
+      if (typeof row.snippets_json === 'string') source.selectedTextSnippets = JSON.parse(row.snippets_json);
+      else if (row.snippets_type === 'array') publicFieldsOmitted = true;
       if ((row.browserAnnotations_type && row.browserAnnotations_type !== 'null')
         || (row.imageEdits_type && row.imageEdits_type !== 'null')) {
         publicFieldsOmitted = true;
@@ -203,7 +207,7 @@ export function projectLiveMessage(db: Database.Database, input: LiveProjectionI
     }
     const effectiveContentOversized = contentOversized && !contentOverridden;
     const blocks: Record<string, any>[] = effectiveContentOversized ? [] : normalized.blocks({ ...row, content });
-    if (row.type === 'user' && !effectiveContentOversized) content = blocks[0]?.text || content;
+    if (row.type === 'user' && !effectiveContentOversized) content = blocks.map(block => block.text).filter(Boolean).join('\n\n') || content;
     if (!effectiveContentOversized && row.type === 'user' && prepared) for (const asset of prepared.input.attachments || []) blocks.push({ type: 'attachment',
       assetId: asset.assetId, version: asset.version, name: asset.fileName, mimeType: asset.mimeType, sizeBytes: asset.sizeBytes, availability: 'ready', intent: asset.intent });
     if (!effectiveContentOversized && row.type === 'user' && desktop && sameOwner(desktop.owner, input.owner)) for (const [index, source] of (desktop.attachments || []).entries()) {

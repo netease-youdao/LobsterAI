@@ -438,6 +438,23 @@ struct ConversationUserMessageText: View {
     }
 }
 
+/// The projection reserves quote_ block IDs for selected text. Ordinary messages stay verbatim.
+struct ConversationDesktopQuote: View {
+    let source: String
+
+    var body: some View {
+        Text(verbatim: source.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).last.map(String.init) ?? source)
+            .lobsterFont(.secondaryBody)
+            .foregroundColor(LobsterTheme.Colors.secondaryText)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.leading, 9)
+            .overlay(alignment: .leading) {
+                Capsule().fill(LobsterTheme.Colors.secondaryText.opacity(0.5)).frame(width: 2)
+            }
+            .accessibilityLabel(Text(verbatim: source))
+    }
+}
+
 struct ConversationUserBubble<Content: View>: View {
     let onCopy: (() -> Void)?
     @ViewBuilder let content: () -> Content

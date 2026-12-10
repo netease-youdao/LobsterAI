@@ -38,6 +38,18 @@ function fixture(filename = ':memory:') {
 }
 
 describe('live projections with bounded metadata', () => {
+  it.each([0, Limits.RawMetadataBytes])('projects desktop quotes with %i bytes of unrelated metadata', size => {
+    const f = fixture();
+    f.message({ privateField: 'x'.repeat(size), selectedTextSnippets: [
+      { text: 'winget.exe', sourcePath: '/private/report.txt' }, { text: 'PowerShell 7' },
+    ] }, 'user', '这个是什么');
+    const result = projectLiveMessage(f.db, { ...f.input, annotationLanguage: 'zh' })!;
+    expect(result.hasAnnotationText).toBe(true);
+    expect(result.payload.blocks).toMatchObject([{ text: '这个是什么' },
+      { blockId: expect.stringMatching(/^quote_/u), text: '引用原文\nwinget.exe\n\nPowerShell 7' }]);
+    expect(JSON.stringify(result.payload)).not.toContain('/private/report.txt');
+  });
+
   it('publishes annotation text after a desktop input overrides the raw prompt with empty text', () => {
     const f = fixture(); f.message({ remoteRunId: 'run', browserAnnotations: [{ pageTitle: 'index.html',
       annotations: [{ comment: 'Make the button blue' }] }], imageEdits: [{ operation: 'comment',

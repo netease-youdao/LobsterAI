@@ -7975,9 +7975,19 @@ class MainActivity : ComponentActivity() {
     private fun conversationPageSurface() = if (isLobsterInDarkTheme()) LobsterColors.DarkSurface else Color.White
 
     @Composable
+    private fun DesktopQuoteText(text: String) {
+        val secondary = if (isLobsterInDarkTheme()) LobsterColors.DarkSecondaryText else LobsterColors.SecondaryText
+        Row(Modifier.height(IntrinsicSize.Min).clearAndSetSemantics { contentDescription = text },
+            horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            Spacer(Modifier.width(2.dp).fillMaxHeight().background(secondary.copy(alpha = 0.5f), CircleShape))
+            androidx.compose.material3.Text(text.substringAfter('\n'), style = LobsterTypography.SecondaryBody, color = secondary)
+        }
+    }
+
+    @Composable
     private fun ConversationUserBubble(
         text: String, messageId: String,
-        modifier: Modifier = Modifier, content: @Composable () -> Unit,
+        modifier: Modifier = Modifier, textBlocks: List<RemoteContentBlock> = emptyList(), content: @Composable () -> Unit,
     ) {
         var menu by remember(messageId) { mutableStateOf(false) }
         val bubble = if (isLobsterInDarkTheme()) Color(0xFF222635) else Color(0xFFF2F3F8)
@@ -7992,7 +8002,14 @@ class MainActivity : ComponentActivity() {
             Box {
                 Column(actions.background(bubble, RoundedCornerShape(20.dp)).padding(horizontal = 15.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (text.isNotEmpty()) androidx.compose.material3.Text(text, style = LobsterTypography.Body,
+                    if (textBlocks.any { it.isDesktopQuote }) {
+                        textBlocks.forEach { block ->
+                            block.text?.takeIf(String::isNotBlank)?.let { body ->
+                                if (block.isDesktopQuote) DesktopQuoteText(body)
+                                else androidx.compose.material3.Text(body, style = LobsterTypography.Body, color = conversationTextColor())
+                            }
+                        }
+                    } else if (text.isNotEmpty()) androidx.compose.material3.Text(text, style = LobsterTypography.Body,
                         color = conversationTextColor())
                     content()
                 }
@@ -8022,10 +8039,11 @@ class MainActivity : ComponentActivity() {
     ) {
         if (message.role == "user" && !message.isReference) {
             val attachments = message.blocks.filter { it.type == "attachment" || it.type == "artifact" }
-            val visibleText = message.blocks.filter { it.type == "text" || it.type == "markdown" }
-                .mapNotNull { it.text?.takeIf(String::isNotBlank) }.joinToString("\n")
+            val textBlocks = message.blocks.filter { it.type == "text" || it.type == "markdown" }
+            val separator = if (textBlocks.any { it.isDesktopQuote }) "\n\n" else "\n"
+            val visibleText = textBlocks.mapNotNull { it.text?.takeIf(String::isNotBlank) }.joinToString(separator)
                 .ifBlank { if (attachments.isEmpty()) message.body else "" }.trim()
-            ConversationUserBubble(visibleText, message.id, Modifier.padding(vertical = 4.dp)) {
+            ConversationUserBubble(visibleText, message.id, Modifier.padding(vertical = 4.dp), textBlocks = if (desktopActions) textBlocks else emptyList()) {
                 userAttachments?.invoke()
                 attachments.forEach { attachment -> RemoteUserAttachment(attachment, sessionId, message.id) }
                 if (activityAvailable && responseIsActive && message.status == "streaming") RemoteGeneratingLabel()

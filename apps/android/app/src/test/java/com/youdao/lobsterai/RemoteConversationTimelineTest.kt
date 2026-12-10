@@ -6,6 +6,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RemoteConversationTimelineTest {
+    @Test fun quoteStylingRequiresAnExplicitTextBlock() {
+        for (heading in listOf("引用原文", "Quoted text")) {
+            val text = "$heading\nLine one\nLine two"
+            val plain = RemoteContentBlock("text", text, null)
+            assertEquals(false, plain.isDesktopQuote)
+            val quote = plain.copy(blockId = "quote_example")
+            assertTrue(quote.isDesktopQuote)
+            assertEquals(text, quote.text)
+            assertEquals(false, quote.copy(type = "attachment").isDesktopQuote)
+        }
+    }
+
     @Test fun processNoticeDisappearsFromBodyWithoutHidingIdenticalTrailingNotice() {
         val notice = RemoteContentBlock("notice", "本次生成超时，积分已退回。", null)
         val middle = message("middle", "1", "notice").copy(blocks = listOf(notice))

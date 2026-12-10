@@ -1904,7 +1904,7 @@ export class RemoteStore {
       const toolName = shortName(metadata.toolName || knownTool?.name || 'tool');
       const blocks: any[] = this.replyProjectionSupported ? replyBlocks({ ...m, content }, metadata, isTool ? toolName : undefined)
         : isTool ? [{ type: 'tool', toolCallId: toolId }] : [{ type: m.type === 'user' ? 'text' : 'markdown', text: content }];
-      if (m.type === 'user' && this.replyProjectionSupported) content = blocks[0]?.text || content;
+      if (m.type === 'user' && this.replyProjectionSupported) content = blocks.map(block => block.text).filter(Boolean).join('\n\n') || content;
       if (m.type === 'user' && inputRun) {
         for (const [index, asset] of inputRun.input.attachments.entries()) {
           if (foreignHistory && ownDesktopInput?.attachments.some(source => source.preparedSource?.attachmentIndex === index)) continue;

@@ -2712,7 +2712,14 @@ private struct RemoteConversationDetail: View {
             } else if value.role == "user" {
                 let text = visibleText(value).trimmingCharacters(in: .whitespacesAndNewlines)
                 ConversationUserBubble(onCopy: text.isEmpty ? nil : { copyUserMessageText(text) }) {
-                    if !text.isEmpty {
+                    if value.blocks.contains(where: { $0.isDesktopQuote }) {
+                        ForEach(value.blocks.filter { $0.type == "text" || $0.type == "markdown" }) { block in
+                            if let value = visibleBlockText(block), !value.isEmpty {
+                                if block.isDesktopQuote { ConversationDesktopQuote(source: value) }
+                                else { ConversationUserMessageText(source: value) }
+                            }
+                        }
+                    } else if !text.isEmpty {
                         ConversationUserMessageText(source: text)
                     }
                     ForEach(userAttachments(value)) { attachment in
@@ -4277,18 +4284,17 @@ private struct RemoteConversationDetail: View {
         let text = message.blocks.filter {
             ($0.type == "text" || $0.type == "markdown") && !isLegacyUpgradePlaceholder($0)
         }
-            .compactMap { block -> String? in
-                if let text = block.text { return text }
-                guard let reference = block.contentRef else { return nil }
-                switch viewModel.replyContentState(
-                    for: reference, sessionId: currentSession.sessionId
-                ) {
-                case .loaded(let text): return text
-                default: return nil
-                }
-            }.joined(separator: "\n\n")
+            .compactMap(visibleBlockText).joined(separator: "\n\n")
         return text.isEmpty ? message.preview : text
     }
+    private func visibleBlockText(_ block: RemoteContentBlock) -> String? {
+        if let text = block.text { return text }
+        guard let reference = block.contentRef,
+              case .loaded(let text) = viewModel.replyContentState(for: reference, sessionId: currentSession.sessionId)
+        else { return nil }
+        return text
+    }
+
     private func cacheContainsUserMessage(_ cache: RemoteSessionCache) -> Bool {
         cache.messages.contains { item in
             guard case .message(let message) = item else { return false }

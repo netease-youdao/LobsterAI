@@ -1,10 +1,12 @@
 export const remoteAnnotationTranslations = {
   zh: {
+    remoteSelectedText: '引用原文',
     remoteAnnotationBrowser: '文件注释', remoteAnnotationImage: '图片标注', remoteAnnotationUnnamed: '未命名文件',
     remoteAnnotationEmpty: '（空）', remoteAnnotationVisual: '标注画面请在电脑端查看。',
     remoteAnnotationTruncated: '注释较长，仅展示部分内容；请在电脑端查看完整注释。',
   },
   en: {
+    remoteSelectedText: 'Quoted text',
     remoteAnnotationBrowser: 'File annotations', remoteAnnotationImage: 'Image annotations', remoteAnnotationUnnamed: 'Untitled file',
     remoteAnnotationEmpty: '(empty)', remoteAnnotationVisual: 'View the annotated image on the desktop.',
     remoteAnnotationTruncated: 'Only part of the annotations is shown. View the full annotations on the desktop.',

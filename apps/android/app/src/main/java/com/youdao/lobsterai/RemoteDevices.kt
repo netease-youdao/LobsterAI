@@ -368,7 +368,9 @@ internal data class RemoteContentBlock(
     val displayMode: String? = null,
     // Set only on UI placeholders resolved from a live manifest.
     val artifactReplyMessageIds: Set<String>? = null,
-)
+) {
+    val isDesktopQuote: Boolean get() = type == "text" && blockId?.startsWith("quote_") == true
+}
 
 internal object RemoteProjectionPolicy {
     fun negotiate(serverVersions: List<Int>, capabilities: Set<String>): Int? = when {

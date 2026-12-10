@@ -2,6 +2,19 @@ import AVFoundation
 import XCTest
 
 final class RemoteSessionModelsTests: XCTestCase {
+    func testDesktopQuoteRequiresAnExplicitTextBlock() throws {
+        for heading in ["引用原文", "Quoted text"] {
+            for (id, type, expected) in [("text0", "text", false), ("quote_example", "text", true),
+                                         ("quote_example", "attachment", false)] {
+                let text = heading + "\nLine one\nLine two"
+                let json = try JSONSerialization.data(withJSONObject: ["blockId": id, "type": type, "text": text])
+                let block = try JSONDecoder().decode(RemoteContentBlock.self, from: json)
+                XCTAssertEqual(block.isDesktopQuote, expected)
+                XCTAssertEqual(block.text, text)
+            }
+        }
+    }
+
     func testMessageCardShowsEmbeddedVideoNameBeforeOpening() {
         let key = UUID().uuidString
         defer { UserDefaults.standard.removeObject(forKey: key) }

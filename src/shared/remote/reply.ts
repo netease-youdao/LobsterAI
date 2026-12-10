@@ -2,6 +2,7 @@ export const RemoteReplyModelLabelCapability = 'reply_model_label_v1';
 
 /** Versioned public conversation content, shared by the desktop transport and App contract. */
 export const RemoteReply = {
+  QuoteBlockPrefix: 'quote_',
   Capability: 'reply_content_v1', ProjectionVersion: 4, DeltaEvent: 'message.delta',
   InlineBytes: 16 * 1024, ChunkBytes: 32 * 1024, MaximumContentBytes: 16 * 1024 * 1024,
 } as const;

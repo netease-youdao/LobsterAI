@@ -595,6 +595,8 @@ struct RemoteContentBlock: Codable, Equatable, Identifiable {
     let availability: String?
     let reason: String?
 
+    var isDesktopQuote: Bool { type == "text" && blockId?.hasPrefix("quote_") == true }
+
     var id: String {
         blockId ?? [type, toolCallId, artifactId, name, text].compactMap { $0 }.joined(separator: ":")
     }
