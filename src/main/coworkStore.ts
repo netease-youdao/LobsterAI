@@ -1883,6 +1883,7 @@ export class CoworkStore {
       delete sanitized.requestId;
       delete sanitized.runId;
       delete sanitized.remoteRunId;
+      if (messageType === 'user' && metadata.remoteCommandId) sanitized.isForkedRemoteUserMessage = true;
       delete sanitized.remoteCommandId;
       delete sanitized.turnToken;
       delete sanitized.openClawRunId;
