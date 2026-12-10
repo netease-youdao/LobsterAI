@@ -1270,6 +1270,7 @@ struct ConversationArtifactPreviewItem: Identifiable, Equatable {
     let mimeType: String?
     let sizeBytes: Int64?
 
+    var videoHistoryKey: String?
     var previewKind: String?
     var isPreviewOnly = false
     var representationName: String?
@@ -1302,7 +1303,8 @@ struct ConversationArtifactPreviewItem: Identifiable, Equatable {
         }
     }
 
-    init(url: URL, name: String, mimeType: String? = nil, sizeBytes: Int64? = nil) {
+    init(url: URL, name: String, mimeType: String? = nil, sizeBytes: Int64? = nil, videoHistoryKey: String? = nil) {
+        self.videoHistoryKey = videoHistoryKey
         self.url = url
         self.name = name
         self.mimeType = mimeType
@@ -1391,6 +1393,45 @@ struct ConversationArtifactPreviewPush: View {
 /// Routes Markdown, Code/Text, HTML, Images, Office/PDF (QuickLook), and unsupported
 /// binary archives to the best mobile reader or direct export sheet.
 struct ConversationArtifactPreviewPage: View {
+    let item: ConversationArtifactPreviewItem
+    let back: () -> Void
+
+    @State private var checkedURL: URL?
+    @State private var verified: WrappedVideoFile?
+
+    var body: some View {
+        Group {
+            if WrappedVideoFile.candidate(item.name) == nil || item.representationName != nil {
+                ConversationArtifactReader(item: item, back: back)
+            } else if checkedURL == item.url {
+                ConversationArtifactReader(item: resolvedItem, back: back)
+            } else {
+                VStack { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+                    .lobsterTopBar { HStack { LobsterNavigationBackButton(action: back); Spacer() } }
+            }
+        }
+        .task(id: item.url) {
+            guard WrappedVideoFile.candidate(item.name) != nil, item.representationName == nil else { return }
+            let file = await WrappedVideoFile.resolve(item.url, name: item.name)
+            guard !Task.isCancelled else { return }
+            verified = file
+            if let key = item.videoHistoryKey { UserDefaults.standard.set(file != nil, forKey: key) }
+            checkedURL = item.url
+        }
+    }
+
+    private var resolvedItem: ConversationArtifactPreviewItem {
+        guard let verified else { return item }
+        var result = ConversationArtifactPreviewItem(url: verified.url, name: verified.url.lastPathComponent,
+                                                    mimeType: verified.mimeType, sizeBytes: item.sizeBytes)
+        result.previewKind = "video"
+        result.loadOriginal = item.loadOriginal
+        result.isPreviewOnly = item.isPreviewOnly
+        return result
+    }
+}
+
+private struct ConversationArtifactReader: View {
     let item: ConversationArtifactPreviewItem
     let back: () -> Void
 
@@ -1582,7 +1623,7 @@ struct ConversationArtifactPreviewPage: View {
             ArtifactZoomableImageView(fileURL: item.url)
 
         case .quickLook:
-            if item.previewKind == "video" {
+            if item.previewKind == "video" || descriptor.iconStyle == .video {
                 ArtifactVideoReader(url: item.url) { unsupportedExportView }
             } else if QLPreviewController.canPreview(item.url as NSURL) {
                 RemoteQuickLookPreview(url: item.url)

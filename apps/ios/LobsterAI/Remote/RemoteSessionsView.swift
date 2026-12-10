@@ -2932,6 +2932,7 @@ private struct RemoteConversationDetail: View {
     @ViewBuilder private func userAttachmentRow(
         _ attachment: RemoteContentBlock, messageId: String
     ) -> some View {
+        let name = attachment.name.map { WrappedVideoFile.messageCardName($0, key: videoHistoryKey(attachment, messageId)) }
         if attachment.mimeType?.hasPrefix("image/") == true,
            let image = viewModel.attachmentImage(for: attachment) {
             Button(action: { previewImage = image }) {
@@ -2948,7 +2949,7 @@ private struct RemoteConversationDetail: View {
                 HStack(spacing: 8) {
                     LobsterIcon(attachment.mimeType?.hasPrefix("image/") == true ? .photo : .document, size: 14)
                         .foregroundColor(LobsterTheme.Colors.secondaryText)
-                    Text(attachment.name ?? (attachment.mimeType?.hasPrefix("image/") == true
+                    Text(name ?? (attachment.mimeType?.hasPrefix("image/") == true
                         ? L10n.source("图片")
                         : L10n.source("文件")))
                         .lobsterFont(.secondaryBody)
@@ -2984,7 +2985,7 @@ private struct RemoteConversationDetail: View {
                         label
                     }
                     .buttonStyle(PlainButtonStyle())
-                    .accessibility(label: Text(attachment.name ?? L10n.source("文件")))
+                    .accessibility(label: Text(name ?? L10n.source("文件")))
                 } else {
                     label
                 }
@@ -3318,6 +3319,11 @@ private struct RemoteConversationDetail: View {
         }
     }
 
+    private func videoHistoryKey(_ attachment: RemoteContentBlock, _ messageId: String) -> String? {
+        WrappedVideoFile.historyKey(["computer", currentSession.deviceId, currentSession.sessionId, messageId, attachment.assetId,
+                                     attachment.assetVersion ?? attachment.version])
+    }
+
     private func presentInputAttachment(
         _ attachment: RemoteContentBlock, messageId: String
     ) {
@@ -3336,7 +3342,7 @@ private struct RemoteConversationDetail: View {
                     name: attachment.name,
                     mimeType: attachment.mimeType,
                     sizeBytes: attachment.sizeBytes.flatMap(Int64.init),
-                    source: "input_attachment"
+                    videoHistoryKey: videoHistoryKey(attachment, messageId), source: "input_attachment"
                 )
             case .failure(let error): showCommandToast(error.localizedDescription)
             }
@@ -3348,10 +3354,10 @@ private struct RemoteConversationDetail: View {
         name: String?,
         mimeType: String? = nil,
         sizeBytes: Int64? = nil,
-        source: String
+        videoHistoryKey: String? = nil, source: String
     ) {
         let resolvedName = RemoteHTMLPreview.isBundleEntry(url) ? url.lastPathComponent : (name ?? url.lastPathComponent)
-        presentPreview(.init(url: url, name: resolvedName, mimeType: mimeType, sizeBytes: sizeBytes), source: source)
+        presentPreview(.init(url: url, name: resolvedName, mimeType: mimeType, sizeBytes: sizeBytes, videoHistoryKey: videoHistoryKey), source: source)
     }
 
     private func presentPreview(_ item: ConversationArtifactPreviewItem, source: String) {

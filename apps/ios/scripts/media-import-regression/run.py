@@ -15,6 +15,7 @@ repo = Path(__file__).resolve().parents[2]
 root = Path(tempfile.mkdtemp(prefix='media-import-regression-'))
 prepare_core(repo, root)
 shutil.copy(repo / "LobsterAI/App/StorageMaintenance.swift", root)
+shutil.copy(repo / "LobsterAI/Remote/WrappedVideoFile.swift", root)
 source = (repo / 'LobsterAI/Home/HomeView.swift').read_text()
 prefix = source[:source.index('struct HomeView:')].replace('import Toaster', '')
 media = source[source.index('/// Owns the copy'):source.index('private enum ComposerTextStyle')]

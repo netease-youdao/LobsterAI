@@ -314,9 +314,9 @@ internal fun cloudStatus(status: String?): RemoteSessionStatusPresentation? {
 }
 
 @Composable
-internal fun CloudArtifactButton(item: JSONObject, busy: Boolean = false, percent: Int? = null, onShare: (() -> Unit)? = null, onDownload: () -> Unit) {
-    val name = item.field("fileName") ?: L10n.source("文件")
-    ConversationFileCard(name, item.field("sizeBytes")?.toLongOrNull(), busy = busy, percent = percent, mimeType = item.field("mimeType"), onShare = onShare, onOpen = onDownload)
+internal fun CloudArtifactButton(item: JSONObject, videoName: String? = null, busy: Boolean = false, percent: Int? = null, onShare: (() -> Unit)? = null, onDownload: () -> Unit) {
+    val name = videoName ?: item.field("fileName") ?: L10n.source("文件")
+    ConversationFileCard(name, item.field("sizeBytes")?.toLongOrNull(), busy = busy, percent = percent, mimeType = videoName?.let(DownloadedVideo::mime) ?: item.field("mimeType"), onShare = onShare, onOpen = onDownload)
 }
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)

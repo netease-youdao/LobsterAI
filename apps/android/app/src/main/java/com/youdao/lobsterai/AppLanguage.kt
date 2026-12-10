@@ -199,6 +199,8 @@ internal object L10n {
 
     private val englishSource = mapOf(
         "跟随 Agent 默认配置" to "Use agent default",
+        "播放" to "Play",
+        "播放控件" to "Playback controls",
         "可正常发任务，最新记录可能稍后同步" to "Ready for new tasks; recent history may take a moment to sync.",
         "电脑端最新记录可能稍后同步" to "Recent desktop history may take a moment to sync.",
         "刷新" to "Refresh",

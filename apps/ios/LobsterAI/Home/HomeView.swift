@@ -29,7 +29,7 @@ enum HomeAttachmentPolicy {
 
 enum HomeAttachment: Identifiable {
     case image(id: UUID, image: UIImage)
-    case file(id: UUID, url: URL, name: String? = nil, mimeType: String? = nil, ownedFile: PhotoVideoFile? = nil)
+    case file(id: UUID, url: URL, name: String? = nil, mimeType: String? = nil, ownedFile: OwnedAttachmentFile? = nil)
 
     var id: UUID {
         switch self {
@@ -42,6 +42,11 @@ enum HomeAttachment: Identifiable {
         case .image: return L10n.source("图片")
         case .file(_, let url, let name, _, _): return name ?? url.lastPathComponent
         }
+    }
+
+    static func verifiedVideo(from url: URL) async -> HomeAttachment? {
+        guard let file = await WrappedVideoFile.resolve(url, name: url.lastPathComponent) else { return nil }
+        return .file(id: UUID(), url: file.url, name: file.url.lastPathComponent, mimeType: file.mimeType, ownedFile: file)
     }
 
     func cloudFileMetadata() throws -> (name: String, bytes: Int64) {
@@ -4999,7 +5004,7 @@ private struct AttachmentPreviewStrip: View {
 
 /// Owns the copy made before NSItemProvider removes its temporary representation.
 /// Attachment snapshots retain this owner until staging finishes, even after removal from the UI.
-final class PhotoVideoFile {
+final class PhotoVideoFile: OwnedAttachmentFile {
     let url: URL
     private let directory: URL
 
@@ -5030,7 +5035,7 @@ final class PhotoVideoFile {
 final class PhotoLibraryImport {
     enum Item {
         case image(UIImage)
-        case video(PhotoVideoFile)
+        case video(OwnedAttachmentFile)
     }
     private var generation = UUID()
     private var progress: Progress?
@@ -5101,7 +5106,17 @@ final class PhotoLibraryImport {
                     receive(nil)
                     return
                 }
-                receive(.video(file))
+                if WrappedVideoFile.candidate(file.url.lastPathComponent) != nil {
+                    Task {
+                        if let verified = await WrappedVideoFile.resolve(file.url, name: file.url.lastPathComponent) {
+                            receive(.video(verified))
+                        } else {
+                            receive(nil)
+                        }
+                    }
+                } else {
+                    receive(.video(file))
+                }
             }
         } else if provider.canLoadObject(ofClass: UIImage.self) {
             progress = provider.loadObject(ofClass: UIImage.self) { object, _ in
@@ -5348,6 +5363,20 @@ struct AttachmentPickerPresenter: UIViewControllerRepresentable {
             guard isCurrent(controller) else { return }
             if let url = urls.first {
                 let analytics = beginImport()
+                if WrappedVideoFile.candidate(url.lastPathComponent) != nil {
+                    Task { @MainActor in
+                        let verified = await HomeAttachment.verifiedVideo(from: url)
+                        guard self.isCurrent(controller) else { return }
+                        if let verified {
+                            self.parent.addVideo(verified)
+                        } else {
+                            self.parent.addFile(url)
+                        }
+                        analytics.finish(outcome: "success", fields: [.attachmentCount: "1"])
+                        self.finish(controller, outcome: "selected")
+                    }
+                    return
+                }
                 parent.addFile(url)
                 analytics.finish(outcome: "success", fields: [.attachmentCount: "1"])
             }

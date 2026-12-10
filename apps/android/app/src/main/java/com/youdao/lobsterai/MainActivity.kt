@@ -3543,8 +3543,9 @@ class MainActivity : ComponentActivity() {
             name to size
         } }.getOrNull()
         cancellation.throwIfCanceled()
-        val name = metadata?.first.orEmpty()
-        val mime = AlbumMediaPolicy.mimeType(runCatching { contentResolver.getType(uri) }.getOrNull(), name)
+        val video = DownloadedVideo.verify(this, uri, metadata?.first.orEmpty())
+        val name = video ?: metadata?.first.orEmpty()
+        val mime = video?.let(DownloadedVideo::mime) ?: AlbumMediaPolicy.mimeType(runCatching { contentResolver.getType(uri) }.getOrNull(), name)
         return when (AlbumMediaPolicy.kind(mime)) {
             AlbumMediaPolicy.Kind.IMAGE -> {
                 // A provider may support image decoding but not thumbnails. Keep the original
@@ -3644,6 +3645,9 @@ class MainActivity : ComponentActivity() {
                 name to size
             }
         }.getOrNull()
+        val video = metadata?.first?.let { DownloadedVideo.verify(this, uri, it) }
+        if (video != null) return HomeAttachment(UUID.randomUUID().toString(), video, false, uri,
+            originalMimeType = DownloadedVideo.mime(video), cloudMetadata = metadata.second?.let { video to it })
         return HomeAttachment(UUID.randomUUID().toString(), metadata?.first?.take(80) ?: "文件", false, uri,
             cloudMetadata = metadata?.first?.take(180)?.let { name -> metadata.second?.takeIf { it > 0 }?.let { name to it } })
     }
@@ -4252,6 +4256,11 @@ class MainActivity : ComponentActivity() {
         val hash = item.getString("sha256")
         val file = if (cacheArtifact) ws.api.cachedArtifact(directory, path, name, size, hash, progress)
             else ws.api.download(path, size, hash, File(directory, name))
+        val video = withContext(Dispatchers.IO) { DownloadedVideo.verify(this@MainActivity, Uri.fromFile(file), name) }
+        if (DownloadedVideo.candidate(name) != null) ws.recordVideo(hash, video != null)
+        if (video != null) {
+            return RemoteDownloadedFile(file, DownloadedVideo.mime(video), video)
+        }
         return RemoteDownloadedFile(file, item.field("mimeType") ?: mimeTypeForName(name), name)
     }
 
@@ -4636,16 +4645,17 @@ class MainActivity : ComponentActivity() {
                             if (ws.inputHistory && row.cloudRows("assets").isNotEmpty() && ws.originalFiles[mid] == null) {
                                 val failure = attachmentErrors[mid]
                                 if (failure != null) CloudInlineRetry(failure, enabled = loadingAttachments[mid] != true) { cloudHistoryAction("retry", "cloud_detail"); readAttachments(mid) }
-                                else Surface(enabled = loadingAttachments[mid] != true, onClick = { readAttachments(mid) }, shape = CircleShape, color = MaterialTheme.colorScheme.primary.copy(alpha = .09f),
-                                    contentColor = MaterialTheme.colorScheme.primary) {
-                                    Row(Modifier.padding(horizontal = 12.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        LobsterIcon(LobsterIconName.DocumentFilled, 15.dp)
-                                        Text(t("查看原始附件"), style = LobsterTypography.Caption)
-                                    }
+                                else {
+                                    LaunchedEffect(ws, id, mid) { readAttachments(mid) }
+                                    LobsterActivityIndicator()
                                 }
                             }
-                            ws.originalFiles[mid].orEmpty().forEach { asset -> CloudArtifactButton(asset) { download(asset, false, mid) } }
+                            ws.originalFiles[mid].orEmpty().forEach { asset ->
+                                val busy = busyFile != null && busyFile == asset.field("assetId")
+                                CloudArtifactButton(asset, videoName = ws.attachmentVideoName(asset), busy = busy,
+                                    percent = if (busy) fileProgress.collectAsState().value else null,
+                                    onShare = { download(asset, true, mid) }) { download(asset, false, mid) }
+                            }
                         }
                         if (row.optJSONObject("contentRef") != null) {
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {

@@ -1,6 +1,77 @@
+import AVFoundation
 import XCTest
 
 final class RemoteSessionModelsTests: XCTestCase {
+    func testMessageCardShowsEmbeddedVideoNameBeforeOpening() {
+        let key = UUID().uuidString
+        defer { UserDefaults.standard.removeObject(forKey: key) }
+        let name = "IMG_0016.MOV.download.txt"
+        XCTAssertEqual(WrappedVideoFile.messageCardName(name, key: key), "IMG_0016.MOV")
+        XCTAssertEqual(WrappedVideoFile.messageCardName(name, key: nil), "IMG_0016.MOV")
+        XCTAssertEqual(WrappedVideoFile.messageCardName("notes.txt", key: key), "notes.txt")
+        XCTAssertEqual(WrappedVideoFile.messageCardName("clip.mov.txt", key: key), "clip.mov.txt")
+        XCTAssertEqual(WrappedVideoFile.displayName(name, key: key), name)
+        UserDefaults.standard.set(false, forKey: key)
+        XCTAssertEqual(WrappedVideoFile.messageCardName(name, key: key), name)
+    }
+
+    func testWrappedVideoRequiresAnActualVideoTrack() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("transcript, not media".utf8).write(to: url)
+        let text = await WrappedVideoFile.resolve(url, name: "clip.mov.download.txt")
+        XCTAssertNil(text)
+        XCTAssertNil(WrappedVideoFile.candidate("notes.txt"))
+        XCTAssertEqual(WrappedVideoFile.candidate("IMG_0016.MOV.DOWNLOAD.TXT"), "IMG_0016.MOV")
+    }
+
+    func testWrappedMOVPlaysFromVerifiedURLAndPreservesOriginal() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let movie = root.appendingPathComponent("clip.mov")
+        let writer = try AVAssetWriter(outputURL: movie, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 32, AVVideoHeightKey: 64
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        let pool = try XCTUnwrap(adaptor.pixelBufferPool)
+        var buffer: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer), kCVReturnSuccess)
+        let frame = try XCTUnwrap(buffer)
+        for i in 0..<3 {
+            XCTAssertTrue(adaptor.append(frame, withPresentationTime: CMTime(value: Int64(i), timescale: 2)))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+        let wrapped = root.appendingPathComponent("clip.mov.download.txt")
+        try FileManager.default.moveItem(at: movie, to: wrapped)
+        let result = await WrappedVideoFile.resolve(wrapped, name: wrapped.lastPathComponent)
+        let file = try XCTUnwrap(result)
+        XCTAssertEqual(file.url.lastPathComponent, "clip.mov")
+        XCTAssertEqual(file.mimeType, "video/quicktime")
+        XCTAssertEqual(try Data(contentsOf: wrapped), try Data(contentsOf: file.url))
+        let player = AVPlayer(url: file.url)
+        defer {
+            player.pause()
+            withExtendedLifetime(file) {}
+        }
+        player.play()
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        while !(player.currentTime().seconds >= 0.25), player.status != .failed,
+              ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertGreaterThanOrEqual(player.currentTime().seconds, 0.25,
+                                    player.currentItem?.error?.localizedDescription ?? "System player did not advance")
+    }
+
     func testLockedPlanModelsAreVisibleButCannotBeSelectedOrPrepared() throws {
         let allowed = integrationModel()
         func model(source: RemoteModelSource = .subscription, reason: String? = "PERMISSION_DENIED") -> RemoteModelCatalogItem {

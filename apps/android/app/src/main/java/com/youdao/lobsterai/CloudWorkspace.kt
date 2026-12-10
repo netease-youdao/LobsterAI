@@ -181,6 +181,22 @@ internal class CloudWorkspace(val api: CloudApi, private val prefs: SharedPrefer
 
     val followupFileLimit get() = fileLimit(true)
     val uploadAllowed get() = caps?.optJSONObject("features")?.optBoolean("fileUpload") == true
+    private val verifiedVideos = mutableStateMapOf<String, Boolean>()
+
+    fun recordVideo(hash: String, verified: Boolean) {
+        val key = "video.$prefKey.$hash"
+        verifiedVideos[key] = verified
+        prefs.edit().putBoolean(key, verified).apply()
+    }
+
+    fun attachmentVideoName(item: JSONObject): String? {
+        val name = item.field("fileName") ?: return null
+        val candidate = DownloadedVideo.candidate(name) ?: return null
+        val wrapped = name.endsWith(".download.txt", ignoreCase = true)
+        val key = item.field("sha256")?.let { "video.$prefKey.$it" }
+        return candidate.takeIf { key?.let { verifiedVideos[it] ?: prefs.getBoolean(it, wrapped) } ?: wrapped }
+    }
+
     val originalFiles = mutableStateMapOf<String, List<JSONObject>>()
     val runs = mutableStateMapOf<String, JSONObject>()
     val turnUsages = mutableStateMapOf<String, CloudTurnUsage>()

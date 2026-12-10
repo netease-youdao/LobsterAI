@@ -254,14 +254,16 @@ extension CloudWorkspace {
         next(0)
     }
 
-    func loadOriginals(message: String, completion: (([CloudTaskSnapshot.Item]?) -> Void)? = nil) {
+    func loadOriginals(message: String, reportError: Bool = true, completion: (([CloudTaskSnapshot.Item]?) -> Void)? = nil) {
         struct List: Decodable { let items: [CloudTaskSnapshot.Item] }
         guard capabilities?.features.inputAttachmentHistory == true, Self.validID(message), let task = openedTask else { completion?(nil); return }
         read("tasks/" + task.id + "/messages/" + message + "/attachments") { (result: Result<List, RemoteAPIError>) in
             guard self.openedTask?.id == task.id else { return }
             switch result {
             case .success(let list): self.originalFiles[message] = list.items; completion?(list.items)
-            case .failure(let error): self.writeError = cloudUserMessage(error); completion?(nil)
+            case .failure(let error):
+                if reportError { self.writeError = cloudUserMessage(error) }
+                completion?(nil)
             }
         }
     }
@@ -288,6 +290,7 @@ extension CloudWorkspace {
             case .success(let url):
                 self.previewFile = url
                 self.previewTarget = CloudPreviewTarget(
+                    videoHistoryKey: WrappedVideoFile.historyKey(["cloud", self.preferenceKey, item.sha256]),
                     url: url,
                     name: name,
                     mimeType: item.mimeType,
