@@ -2286,7 +2286,7 @@ class MainActivity : ComponentActivity() {
                 }
                 lifecycleScope.launch {
                     val analytics = AppAnalytics.begin(RLogAction.FILE, "operation" to "add", "page" to "new_task", "resource_source" to "file")
-                    val accepted = acceptPickedFiles(listOf(fileAttachment(uri)), inputDestination)
+                    val accepted = acceptPickedFiles(listOf(withContext(Dispatchers.IO) { fileAttachment(uri) }), inputDestination)
                     analytics.record("end", if (accepted > 0) "success" else "failed", "attachment_count" to accepted)
                 }
             }
@@ -7322,9 +7322,25 @@ class MainActivity : ComponentActivity() {
             if (uri != null) {
                 runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
                 val analytics = AppAnalytics.begin(RLogAction.FILE, "operation" to "add", "page" to "conversation", "resource_source" to "file")
-                runCatching { fileAttachment(uri) }
-                    .onSuccess { remoteDetailAttachments.add(it); analytics.success("attachment_count" to 1) }
-                    .onFailure { analytics.record("end", "failed", "attachment_count" to 0); attachmentFailure("所选文件无法读取，请重新选择。") }
+                lifecycleScope.launch {
+                    runCatching { withContext(Dispatchers.IO) { fileAttachment(uri) } }
+                        .onSuccess { attachment ->
+                            if (screen == Screen.SESSION_DETAIL && selectedSession?.id == session.id) {
+                                remoteDetailAttachments.add(attachment)
+                                analytics.success("attachment_count" to 1)
+                            } else {
+                                analytics.record("end", "cancelled", "attachment_count" to 0)
+                            }
+                        }
+                        .onFailure { error ->
+                            if (error is java.util.concurrent.CancellationException) {
+                                analytics.failure(error)
+                                throw error
+                            }
+                            analytics.record("end", "failed", "attachment_count" to 0)
+                            attachmentFailure("所选文件无法读取，请重新选择。")
+                        }
+                }
             }
         }
         val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
