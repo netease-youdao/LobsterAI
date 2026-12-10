@@ -2614,6 +2614,7 @@ const getDshBootstrap = (): DshBootstrap => {
         updateMessageContent: (sessionId, messageId, content, metadata) => {
           storeInstance.updateMessage(sessionId, messageId, { content, ...(metadata ? { metadata } : {}) });
         },
+        finalizeStreamingMessages: storeInstance.finalizeStreamingMessages.bind(storeInstance),
         deleteMessage: (sessionId, messageId) => storeInstance.deleteMessage(sessionId, messageId),
         updateSession: (sessionId, updates) => {
           storeInstance.updateSession(sessionId, updates);
@@ -6292,7 +6293,7 @@ if (!gotTheLock) {
         }
       }
       if (cleanupFailed) throw new Error('Session runtime cleanup is pending');
-    }, getCurrentRemoteOwner, () => getRemoteAccountEpoch());
+    }, getCurrentRemoteOwner, () => getRemoteAccountEpoch(), id => remoteSessionCommands?.reconcileSession(id) ?? Promise.resolve(false));
     return sessionDeletionService;
   };
 
@@ -6671,6 +6672,7 @@ if (!gotTheLock) {
         if (bootstrap) {
           bootstrap.scheduler.stop();
           bootstrap.runtimeAdapter.stopAllSessions();
+          await bootstrap.runtimeAdapter.waitForPendingStops(1_500).catch((): void => undefined);
           await bootstrapEngineFlight.getInFlight()?.catch((): void => undefined);
           await bootstrap.hostManager.stop();
           bootstrap.hostManager.clearAccountReplayState();
@@ -11568,7 +11570,7 @@ if (!gotTheLock) {
           `Elapsed ${Date.now() - ipcStartedAtMs}ms.`,
         );
         assertRemoteExecutionPermit();
-        const submission = reservation.prepare(getCurrentRemoteOwner, options.submissionId ? desktopRequestId(options.submissionId) : undefined, runtime.supportsRemoteTurns());
+        const submission = reservation.prepare(getCurrentRemoteOwner, options.submissionId ? desktopRequestId(options.submissionId) : undefined, runtime.supportsLocalTurnEvidence());
         const errorEpochBeforeStart = coworkTurnErrorFallback.captureEpoch(session.id);
         const completion = runtime
           .startSession(session.id, prompt, {
@@ -11861,7 +11863,7 @@ if (!gotTheLock) {
           if ([...pendingMediaTasks.values()].some(task => task.sessionId === options.sessionId)) {
             throw new Error(t('coworkEditBusy'));
           }
-          const submission = reservation.prepare(getCurrentRemoteOwner, undefined, runtime.supportsRemoteTurns());
+          const submission = reservation.prepare(getCurrentRemoteOwner, undefined, runtime.supportsLocalTurnEvidence());
           await runtime.editMessage(options.editRequest, {
             ...submission.options,
             submissionOwner: submissionOwner(requestAccountScope),
@@ -11895,7 +11897,7 @@ if (!gotTheLock) {
           getRetryableUserMessage(coworkStoreInstance, options.sessionId, options.retryMessageId, submissionOwner(requestAccountScope));
         }
         assertRemoteExecutionPermit();
-        const submission = reservation.prepare(getCurrentRemoteOwner, retryRequestId ?? (options.submissionId ? desktopRequestId(options.submissionId) : undefined), runtime.supportsRemoteTurns());
+        const submission = reservation.prepare(getCurrentRemoteOwner, retryRequestId ?? (options.submissionId ? desktopRequestId(options.submissionId) : undefined), runtime.supportsLocalTurnEvidence());
         const errorEpochBeforeContinue = coworkTurnErrorFallback.captureEpoch(options.sessionId);
         const completion = runtime
           .continueSession(options.sessionId, options.prompt, {
@@ -17053,6 +17055,30 @@ if (!gotTheLock) {
       getAppMetrics: () => app.getAppMetrics(),
       getDshMemoryStats: () => dshBootstrap?.hostManager.getRuntimeMemoryStats() ?? Promise.resolve(null),
       getDshTreeMemory: readProcessTreeMemory,
+      getMainDiagnostics: () => {
+        const adapterCounts = dshBootstrap?.runtimeAdapter.getDiagnosticCounts() ?? {};
+        let dshStreams = 0;
+        let dshQueuedFrames = 0;
+        try {
+          if (dshBootstrap?.hostManager.isReady()) {
+            const clientCounts = dshBootstrap.hostManager.getClient().getDiagnosticCounts();
+            dshStreams = clientCounts.activeStreams;
+            dshQueuedFrames = clientCounts.queuedFrames;
+          }
+        } catch {
+          // Host client may have closed concurrently.
+        }
+        return {
+          ...adapterCounts,
+          dshStreams,
+          dshQueuedFrames,
+          pendingMediaTasks: pendingMediaTasks.size,
+          windows: BrowserWindow.getAllWindows().length,
+        };
+      },
+      onHighWatermark: () => {
+        dshBootstrap?.hostManager.invalidatePluginModelsCache();
+      },
       getSampleKey: () => getStore().get<string>(LogReporterStoreKey.InstallationUuid) ?? null,
       report: event => getMainLogReporter().report(event),
     });

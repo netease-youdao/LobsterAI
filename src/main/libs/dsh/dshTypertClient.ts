@@ -118,11 +118,16 @@ interface PendingStreamFrame {
 }
 
 class AsyncFrameQueue<T> {
-  private readonly items: T[] = [];
+  private items: T[] = [];
+  private head = 0;
   private waiter: ((value: IteratorResult<T>) => void) | null = null;
   private rejecter: ((reason: unknown) => void) | null = null;
   private ended = false;
   private failure: unknown = undefined;
+
+  get size(): number {
+    return this.items.length - this.head;
+  }
 
   push(item: T): void {
     if (this.ended || this.failure !== undefined) return;
@@ -159,8 +164,18 @@ class AsyncFrameQueue<T> {
   }
 
   next(): Promise<IteratorResult<T>> {
-    if (this.items.length > 0) {
-      return Promise.resolve({ value: this.items.shift() as T, done: false });
+    if (this.head < this.items.length) {
+      const value = this.items[this.head] as T;
+      this.items[this.head] = undefined as unknown as T;
+      this.head += 1;
+      if (this.head === this.items.length) {
+        this.items = [];
+        this.head = 0;
+      } else if (this.head >= 64 && this.head * 2 >= this.items.length) {
+        this.items = this.items.slice(this.head);
+        this.head = 0;
+      }
+      return Promise.resolve({ value, done: false });
     }
     if (this.failure !== undefined) {
       return Promise.reject(this.failure);
@@ -663,6 +678,17 @@ export class DshTypertClient extends EventEmitter {
 
   isConnected(): boolean {
     return !this.disposed && this.muxReady && this.socket?.readyState === 1;
+  }
+
+  getDiagnosticCounts(): { activeStreams: number; queuedFrames: number } {
+    let queuedFrames = 0;
+    for (const queue of this.activeStreams.values()) {
+      queuedFrames += queue.size;
+    }
+    return {
+      activeStreams: this.activeStreams.size,
+      queuedFrames,
+    };
   }
 
   waitUntilConnected(): Promise<void> {

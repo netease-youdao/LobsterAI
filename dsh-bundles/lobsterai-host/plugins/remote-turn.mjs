@@ -825,6 +825,233 @@ export async function repairInterruptedRemoteTurn(ctx, payload, interruptedTurnC
   }
 }
 
+export const SESSION_IDLE_REASON = {
+  InvalidPayload: 'invalid_payload',
+  AgentActive: 'agent_active',
+  PersistenceUnavailable: 'persistence_unavailable',
+  SessionMissing: 'session_missing',
+  OwnedElsewhere: 'owned_elsewhere',
+  JournalInvalid: 'journal_invalid',
+  InboxPending: 'inbox_pending',
+  JobPending: 'job_pending',
+  ExternalChild: 'external_child',
+  ChildrenActive: 'children_active',
+  OpenTurn: 'open_turn',
+  ColdOrphanedTurn: 'cold_orphaned_turn',
+  SessionEmpty: 'session_empty',
+  JournalIdle: 'journal_idle',
+};
+
+export function analyzeSessionEventsIdle(events, inheritedCount = 0) {
+  if (!Array.isArray(events)) return { valid: false, reason: SESSION_IDLE_REASON.JournalInvalid };
+  const queues = { 'next-turn': [], 'next-step': [] };
+  const jobs = new Set();
+  const catalogById = new Map();
+  const catalogByName = new Map();
+  const activeChildren = new Set();
+  const externalChildren = new Set();
+  const pendingSendMessages = new Map();
+  const queuedSettlements = new Map();
+  let openTurn = null;
+  let lastTurnEndAt = null;
+  let ambiguousChildren = false;
+  let previous;
+  for (let index = 0; index < events.length; index++) {
+    const event = events[index];
+    if (!event || typeof event !== 'object' || event.seq !== index) {
+      return { valid: false, reason: SESSION_IDLE_REASON.JournalInvalid };
+    }
+    const { type, seq, data } = event;
+    const inherited = seq < inheritedCount;
+    const replacement = isCompactionReplacement(event, previous);
+    previous = inherited ? undefined : event;
+    if (replacement) continue;
+    if (type === 'agent/inbox/spliced') {
+      const queue = queues[data?.target];
+      const count = data?.removedCount ?? 0;
+      if (!queue || !Array.isArray(data.inserted) || !Number.isSafeInteger(data.start)
+        || !Number.isSafeInteger(count) || count < 0 || data.start < 0
+        || data.start + count > queue.length) {
+        return { valid: false, reason: SESSION_IDLE_REASON.JournalInvalid };
+      }
+      const removed = queue.splice(data.start, count, ...data.inserted);
+      if (inherited) continue;
+      for (const message of removed) {
+        if (typeof message?.id === 'string') {
+          const settledChild = queuedSettlements.get(message.id);
+          queuedSettlements.delete(message.id);
+          if (!data.outcome && settledChild) activeChildren.delete(settledChild);
+        }
+        if (!data.outcome && message?.source?.kind === 'subagent-settled' && message.source.rpcId === undefined) {
+          activeChildren.delete(message.source.senderSessionId);
+        }
+      }
+      for (const message of data.inserted) {
+        if (message?.source?.kind === 'subagent-settled' && message.source.rpcId === undefined
+          && typeof message.id === 'string' && activeChildren.has(message.source.senderSessionId)) {
+          activeChildren.delete(message.source.senderSessionId);
+          queuedSettlements.set(message.id, message.source.senderSessionId);
+        }
+      }
+      continue;
+    }
+    if (inherited) continue;
+    if (type === 'turn/start') {
+      if (!Number.isSafeInteger(data?.turn) || openTurn !== null) {
+        return { valid: false, reason: SESSION_IDLE_REASON.JournalInvalid };
+      }
+      openTurn = data.turn;
+      pendingSendMessages.clear();
+    } else if (type === 'turn/end') {
+      if (openTurn === null || data?.turn !== openTurn) {
+        return { valid: false, reason: SESSION_IDLE_REASON.JournalInvalid };
+      }
+      openTurn = null;
+      const endedAt = typeof event.time === 'number' && Number.isFinite(event.time)
+        ? event.time
+        : typeof event.timestamp === 'number' && Number.isFinite(event.timestamp)
+          ? event.timestamp
+          : null;
+      if (endedAt !== null) lastTurnEndAt = endedAt;
+    } else if (type === 'job/registered' && typeof data?.jobId === 'string' && data.jobId.length > 0) {
+      jobs.add(data.jobId);
+    } else if (type === 'job/settled' && typeof data?.jobId === 'string') {
+      jobs.delete(data.jobId);
+    } else if (type === 'subagent/catalog' && typeof data?.childId === 'string' && data.childId) {
+      catalogById.set(data.childId, { mode: data.mode });
+      if (typeof data.name === 'string' && data.name) {
+        const previousId = catalogByName.get(data.name);
+        catalogByName.set(data.name, previousId === undefined || previousId === data.childId ? data.childId : null);
+      }
+      activeChildren.add(data.childId);
+      if (data.mode === 'external') externalChildren.add(data.childId);
+    } else if (type === 'tool/call' && data?.name === 'send_message' && typeof data.callId === 'string' && data.callId) {
+      const target = parseSendMessageTarget(data.arguments);
+      if (target) pendingSendMessages.set(data.callId, target);
+    } else if (type === 'tool/result') {
+      const resultCallId = data?.callId ?? data?.message?.toolCallId ?? data?.message?.callId;
+      const sendTarget = pendingSendMessages.get(resultCallId);
+      if (sendTarget !== undefined) {
+        pendingSendMessages.delete(resultCallId);
+        const isError = Boolean(data.isError || data.message?.isError || data.error || data.meta?.lobsterToolResult?.isError);
+        if (!isError) {
+          const childId = catalogByName.has(sendTarget)
+            ? catalogByName.get(sendTarget)
+            : (catalogById.has(sendTarget) ? sendTarget : undefined);
+          if (childId === null) {
+            ambiguousChildren = true;
+          } else if (typeof childId === 'string' && childId) {
+            activeChildren.add(childId);
+            if (catalogById.get(childId)?.mode === 'external') externalChildren.add(childId);
+          }
+        }
+      }
+    } else if (type === 'user/message' && data?.source?.kind === 'subagent-settled' && data.source.rpcId === undefined) {
+      activeChildren.delete(data.source.senderSessionId);
+    }
+  }
+  const hasQueued = queues['next-turn'].length > 0 || queues['next-step'].length > 0;
+  const activeInternalChildren = [];
+  let hasActiveExternalChildren = false;
+  for (const childId of activeChildren) {
+    if (externalChildren.has(childId)) hasActiveExternalChildren = true;
+    else activeInternalChildren.push(childId);
+  }
+  return {
+    valid: true,
+    empty: events.length === 0,
+    openTurn,
+    hasQueued,
+    hasUnsettledJobs: jobs.size > 0,
+    ambiguousChildren,
+    hasActiveExternalChildren,
+    activeInternalChildren,
+    lastTurnEndAt,
+  };
+}
+
+// Read-only / exclusive-lock idle proof for unbound reconciling runs without a requestId.
+// Never activates an agent or mutates the session journal.
+export async function inspectSessionIdle(ctx, payload) {
+  const { sessionId, allowOrphanedOpenTurn = false } = payload ?? {};
+  if (typeof sessionId !== 'string' || !sessionId) {
+    return { idle: false, reason: SESSION_IDLE_REASON.InvalidPayload, lastTurnEndAt: null };
+  }
+  const agents = ctx.get('agents');
+  const liveAgent = agents?.get(sessionId);
+  if (liveAgent) {
+    if (liveAgent.status === 'running' || liveAgent.inbox?.hasPending) {
+      return { idle: false, reason: SESSION_IDLE_REASON.AgentActive, lastTurnEndAt: null };
+    }
+    const events = liveAgent.session.snapshotEvents(0);
+    const summary = analyzeSessionEventsIdle(events, liveAgent.session.inheritedEventCount);
+    if (!summary.valid) return { idle: false, reason: summary.reason, lastTurnEndAt: null };
+    if (summary.hasQueued) return { idle: false, reason: SESSION_IDLE_REASON.InboxPending, lastTurnEndAt: summary.lastTurnEndAt };
+    if (summary.hasUnsettledJobs) return { idle: false, reason: SESSION_IDLE_REASON.JobPending, lastTurnEndAt: summary.lastTurnEndAt };
+    if (summary.hasActiveExternalChildren) return { idle: false, reason: SESSION_IDLE_REASON.ExternalChild, lastTurnEndAt: summary.lastTurnEndAt };
+    if (summary.ambiguousChildren) return { idle: false, reason: SESSION_IDLE_REASON.ChildrenActive, lastTurnEndAt: summary.lastTurnEndAt };
+    if (summary.openTurn !== null) return { idle: false, reason: SESSION_IDLE_REASON.OpenTurn, lastTurnEndAt: summary.lastTurnEndAt };
+    if (summary.activeInternalChildren.length > 0 && !await allChildrenEnded(ctx, sessionId, summary.activeInternalChildren)) {
+      return { idle: false, reason: SESSION_IDLE_REASON.ChildrenActive, lastTurnEndAt: summary.lastTurnEndAt };
+    }
+    const rechecked = agents?.get(sessionId);
+    if (rechecked && (rechecked.status === 'running' || rechecked.inbox?.hasPending)) {
+      return { idle: false, reason: SESSION_IDLE_REASON.AgentActive, lastTurnEndAt: summary.lastTurnEndAt };
+    }
+    return {
+      idle: true,
+      reason: summary.empty ? SESSION_IDLE_REASON.SessionEmpty : SESSION_IDLE_REASON.JournalIdle,
+      lastTurnEndAt: summary.lastTurnEndAt,
+    };
+  }
+  const persistence = ctx.get('sessionPersistence');
+  if (!persistence) {
+    return { idle: false, reason: SESSION_IDLE_REASON.PersistenceUnavailable, lastTurnEndAt: null };
+  }
+  let writer;
+  try {
+    writer = await persistence.open(sessionId, 'write');
+  } catch (error) {
+    if (error?.name === 'SessionPersistenceNotFoundError') {
+      return { idle: true, reason: SESSION_IDLE_REASON.SessionMissing, lastTurnEndAt: null };
+    }
+    if (error?.name === 'SessionAlreadyOwnedError') {
+      return { idle: false, reason: SESSION_IDLE_REASON.OwnedElsewhere, lastTurnEndAt: null };
+    }
+    throw error;
+  }
+  try {
+    if (agents?.get(sessionId) || writer.id !== sessionId || writer.access !== 'write') {
+      return { idle: false, reason: SESSION_IDLE_REASON.AgentActive, lastTurnEndAt: null };
+    }
+    const { events } = await writer.read(0);
+    const summary = analyzeSessionEventsIdle(events, writer.inheritedEventCount);
+    if (!summary.valid) return { idle: false, reason: summary.reason, lastTurnEndAt: null };
+    if (summary.hasQueued) return { idle: false, reason: SESSION_IDLE_REASON.InboxPending, lastTurnEndAt: summary.lastTurnEndAt };
+    if (summary.hasUnsettledJobs) return { idle: false, reason: SESSION_IDLE_REASON.JobPending, lastTurnEndAt: summary.lastTurnEndAt };
+    if (summary.hasActiveExternalChildren) return { idle: false, reason: SESSION_IDLE_REASON.ExternalChild, lastTurnEndAt: summary.lastTurnEndAt };
+    if (summary.ambiguousChildren) return { idle: false, reason: SESSION_IDLE_REASON.ChildrenActive, lastTurnEndAt: summary.lastTurnEndAt };
+    if (summary.activeInternalChildren.length > 0 && !await allChildrenEnded(ctx, sessionId, summary.activeInternalChildren)) {
+      return { idle: false, reason: SESSION_IDLE_REASON.ChildrenActive, lastTurnEndAt: summary.lastTurnEndAt };
+    }
+    if (agents?.get(sessionId)) {
+      return { idle: false, reason: SESSION_IDLE_REASON.AgentActive, lastTurnEndAt: summary.lastTurnEndAt };
+    }
+    if (summary.openTurn !== null) {
+      return allowOrphanedOpenTurn === true
+        ? { idle: true, reason: SESSION_IDLE_REASON.ColdOrphanedTurn, lastTurnEndAt: summary.lastTurnEndAt }
+        : { idle: false, reason: SESSION_IDLE_REASON.OpenTurn, lastTurnEndAt: summary.lastTurnEndAt };
+    }
+    return {
+      idle: true,
+      reason: summary.empty ? SESSION_IDLE_REASON.SessionEmpty : SESSION_IDLE_REASON.JournalIdle,
+      lastTurnEndAt: summary.lastTurnEndAt,
+    };
+  } finally {
+    await writer.close();
+  }
+}
+
 export async function inspectDecisionReceipt(ctx, payload) {
   const { sessionId, eventId, outcomeHash } = payload ?? {};
   if (!sessionId || !eventId || !/^[0-9a-f]{64}$/u.test(outcomeHash)) return { matched: false };

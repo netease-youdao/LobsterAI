@@ -14,6 +14,7 @@ import { getLanguage, t } from '../i18n';
 import { inLocalGoalCommand } from '../libs/dsh/dshGoalPrompt';
 import { payloadHash, remoteError, sameOwner, stableJson } from './canonical';
 import type { DesktopInputRun } from './desktopInputMetadata';
+import { classifyPersistedRunBinding, LegacyRunClassification, type PersistedGatewayRunBinding } from './legacyRunEvidence';
 import { type RemoteArtifactProjection,remoteArtifactReasons } from './remoteArtifactProjection';
 import { initializeAvailabilityProjectionSources, initializeAvailabilitySource, markAvailabilityControl, touchAvailabilityControl } from './remoteAvailabilitySource';
 import type { InboxEntry } from './remoteBridge';
@@ -978,6 +979,28 @@ export class RemoteStore {
     ).get(sessionId, runId, LocalDispatchOrigin.Local, payloadHash(this.owner(sessionId)), LocalDispatchPhase.Dispatching, this.dispatchBootId);
   }
 
+  isPriorBootRun(sessionId: string, runId: string): boolean {
+    const row = this.db.prepare(
+      'SELECT run_id, boot_id, owner_hash FROM local_execution_dispatch WHERE session_id=?',
+    ).get(sessionId) as { run_id: string; boot_id: string; owner_hash: string } | undefined;
+    if (!row) return true;
+    return row.run_id === runId
+      && row.owner_hash === payloadHash(this.owner(sessionId))
+      && row.boot_id !== this.dispatchBootId;
+  }
+
+  getDispatchSummary(sessionId: string, runId: string): { origin: string; phase: string; isPriorBoot: boolean } | null {
+    const row = this.db.prepare(
+      'SELECT run_id, origin, phase, boot_id, owner_hash FROM local_execution_dispatch WHERE session_id=?',
+    ).get(sessionId) as { run_id: string; origin: string; phase: string; boot_id: string; owner_hash: string } | undefined;
+    if (!row || row.run_id !== runId || row.owner_hash !== payloadHash(this.owner(sessionId))) return null;
+    return {
+      origin: row.origin,
+      phase: row.phase,
+      isPriorBoot: row.boot_id !== this.dispatchBootId,
+    };
+  }
+
   refreshApprovalRunState(sessionId: string, engineRunning = false): void {
     const run = this.run(sessionId);
     if (!run || terminal.has(run.status)) return;
@@ -1580,6 +1603,41 @@ export class RemoteStore {
           LocalDispatchPhase.Prepared, payloadHash(this.owner(sessionId))).changes;
       if (changed !== 1) return false;
       this.updateRun(sessionId, 'interrupted');
+      return true;
+    });
+  }
+  /** Settles a local desktop reservation from a prior boot that provably never crossed beforeDispatch. */
+  settlePriorUndispatchedLocalRun(sessionId: string, runId: string): boolean {
+    return this.transaction(() => {
+      if (!this.hasCompleteExecutionHistory()) return false;
+      const run = this.run(sessionId);
+      if (!run || run.runId !== runId || run.status !== RemoteRunStatus.Reconciling) return false;
+      if (
+        this.get(`runCommand:${sessionId}`) !== null
+        || this.get(`inputFence:${sessionId}`) !== null
+        || this.get(`pendingRunStop:${sessionId}`) !== null
+        || this.get(`desktopStop:${sessionId}`) !== null
+      ) {
+        return false;
+      }
+      const binding = this.get<PersistedGatewayRunBinding>(`gatewayRun:${sessionId}`);
+      if (classifyPersistedRunBinding(binding, runId) !== LegacyRunClassification.MissingGatewayBinding) {
+        return false;
+      }
+      const changed = this.db.prepare(
+        `UPDATE local_execution_dispatch SET phase=?,version=version+1
+          WHERE session_id=? AND run_id=? AND boot_id<>? AND origin=? AND phase=? AND version=1 AND owner_hash=?`,
+      ).run(
+        LocalDispatchPhase.NotDispatched,
+        sessionId,
+        runId,
+        this.dispatchBootId,
+        LocalDispatchOrigin.Local,
+        LocalDispatchPhase.Prepared,
+        payloadHash(this.owner(sessionId)),
+      ).changes;
+      if (changed !== 1) return false;
+      this.updateRun(sessionId, RemoteRunStatus.Interrupted);
       return true;
     });
   }

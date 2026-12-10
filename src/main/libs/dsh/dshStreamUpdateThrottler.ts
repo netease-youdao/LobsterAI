@@ -61,6 +61,21 @@ class ThrottleLane<TEntry extends DshStreamUpdateEntry> {
     this.pending.set(entry.messageId, state);
   }
 
+  flush(messageId: string): void {
+    const existing = this.pending.get(messageId);
+    if (!existing) return;
+    clearTimeout(existing.timer);
+    this.pending.delete(messageId);
+    this.lastRunAt.set(messageId, Date.now());
+    this.deliver(existing.entry);
+  }
+
+  flushAll(): void {
+    for (const messageId of [...this.pending.keys()]) {
+      this.flush(messageId);
+    }
+  }
+
   clear(messageId: string): void {
     this.cancelPending(messageId);
     this.lastRunAt.delete(messageId);
@@ -113,6 +128,24 @@ export class DshStreamUpdateThrottler<TEntry extends DshStreamUpdateEntry> {
     this.messageSessions.set(entry.messageId, entry.sessionId);
     this.persistLane.schedule(entry);
     this.emitLane.schedule(entry);
+  }
+
+  flushMessage(messageId: string): void {
+    this.persistLane.flush(messageId);
+    this.emitLane.flush(messageId);
+  }
+
+  flushSession(sessionId: string): void {
+    for (const [messageId, ownerSessionId] of [...this.messageSessions.entries()]) {
+      if (ownerSessionId === sessionId) {
+        this.flushMessage(messageId);
+      }
+    }
+  }
+
+  flushAll(): void {
+    this.persistLane.flushAll();
+    this.emitLane.flushAll();
   }
 
   clearMessage(messageId: string): void {
