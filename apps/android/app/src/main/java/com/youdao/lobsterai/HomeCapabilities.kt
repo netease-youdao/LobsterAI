@@ -101,8 +101,7 @@ internal fun HomeCaseSheet(category: HomeCapability, changeCategory: (HomeCapabi
     val ratio by animateFloatAsState(if (largeOnly || expanded) 1f else .70f, label = "caseSheetHeight")
     val threshold = with(LocalDensity.current) { 28.dp.toPx() }
     val dark = isLobsterInDarkTheme()
-    val panel = if (dark) Color(0xFF0B0C10) else Color(0xFFF5F6FA)
-    LobsterBottomSheet(onDismissRequest = close, dragHandle = null, containerColor = panel,
+    LobsterBottomSheet(onDismissRequest = close, dragHandle = null,
         modifier = Modifier.padding(start = 8.dp, end = 8.dp, bottom = 6.dp),
         shape = HomePanelShape(36.dp),
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {

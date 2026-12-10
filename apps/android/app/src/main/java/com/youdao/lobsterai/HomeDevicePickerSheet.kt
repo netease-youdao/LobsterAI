@@ -142,7 +142,6 @@ internal fun HomeDevicePickerSheet(
     LobsterBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = landscape || configuration.fontScale >= 1.5f),
-        containerColor = if (dark) LobsterColors.DarkSurface else LobsterColors.Surface,
         modifier = Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
         shape = HomePanelShape(36.dp),
         dragHandle = {

@@ -44,7 +44,6 @@ internal fun DrawerAgentDirectorySheet(
     val (history, active) = remaining.partition { it.restriction?.historyOnly == true }
     val sections = listOf("已置顶" to pinned, (if (pinned.isEmpty()) null else "其他 Agent") to active, "仅历史记录" to history)
     LobsterBottomSheet(onDismissRequest = close,
-        containerColor = profileCanvas(),
         dragHandle = {
             Box(Modifier.fillMaxWidth().height(12.dp), contentAlignment = Alignment.Center) {
                 Box(Modifier.size(36.dp, 4.dp).background(colors.tertiary, CircleShape))
