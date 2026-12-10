@@ -6,6 +6,7 @@ import { i18nService } from '../../services/i18n';
 import Modal from '../common/Modal';
 import { formatAppUpdateError } from './appUpdateErrorText';
 import { formatTransferProgress } from './appUpdateProgressText';
+import ReleaseNoteText from './ReleaseNoteText';
 
 interface AppUpdateModalProps {
   updateState: AppUpdateRuntimeState;
@@ -132,7 +133,9 @@ const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
                   {releaseNotes.map((item, index) => (
                     <li key={index} className="flex items-start gap-2 text-sm leading-relaxed text-secondary">
                       <span className="mt-[9px] h-1 w-1 shrink-0 rounded-full bg-muted" aria-hidden="true" />
-                      <span className="min-w-0 break-words">{item}</span>
+                      <span className="min-w-0 break-words">
+                        <ReleaseNoteText text={item} />
+                      </span>
                     </li>
                   ))}
                 </ul>
