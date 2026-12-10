@@ -1640,6 +1640,7 @@ export class DshBootstrap {
     this.externalSessionSync?.detachClient();
     this.runtimeAdapter.stopAllSessions();
     try {
+      await this.runtimeAdapter.waitForPendingStops(1_500);
       await this.hostManager.stop();
       if (typeof writeDshCleanShutdownMarker === 'function') {
         writeDshCleanShutdownMarker(this.cleanShutdownMarkerPath, this.executablePath);
@@ -1661,6 +1662,11 @@ export class DshBootstrap {
     this.closeEcosystemWindow();
     this.externalSessionSync?.dispose();
     this.runtimeAdapter.stopAllSessions();
+    try {
+      await this.runtimeAdapter.waitForPendingStops(1_500);
+    } catch {
+      // Best-effort bounded grace window before tearing down host and bridge.
+    }
     this.bridgeWiring.dispose();
     try {
       await this.hostManager.stop();

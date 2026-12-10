@@ -25,6 +25,7 @@ export class DshDesktopStop {
     route(): string;
     client(): DshTypertClient | null;
     evidence: DshRemoteTurnEvidence;
+    beforeOfflineSettle?: (sessionId: string, requestId: string, check: () => void) => Promise<void>;
     settle(sessionId: string, requestId: string, status: End): void;
   }) {}
 
@@ -98,6 +99,23 @@ export class DshDesktopStop {
     const intent = this.deps.store()?.get<Intent>(prefix + id);
     return !!intent && this.deps.evidence.binding(id, intent.requestId)?.remoteRunId === intent.runId
       && !terminal.includes(this.deps.store()?.run(id)?.status as End);
+  }
+
+  async waitForPending(timeoutMs: number): Promise<void> {
+    const works = [...this.pending.values()].map(entry => entry.work);
+    if (!works.length || timeoutMs <= 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled(works),
+        new Promise<void>(resolve => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   private scheduleRecovery(attempt: number): void {
@@ -186,6 +204,9 @@ export class DshDesktopStop {
       if (terminal.includes(observation.status as End)) {
         // A successor visible in the native session owns its own status and controls.
         if (observation.hasActiveRun === true) return false;
+        if (this.deps.beforeOfflineSettle) {
+          await this.deps.beforeOfflineSettle(id, intent.requestId, check);
+        }
         this.deps.runSessionTransaction(() => {
           check();
           this.deps.settle(id, intent.requestId, observation.status as End);

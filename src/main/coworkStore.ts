@@ -3317,6 +3317,40 @@ export class CoworkStore {
     }
   }
 
+  /**
+   * Finalizes any assistant/thinking messages still marked `isStreaming: true`
+   * after a session's run reaches a terminal state via recovery/reconciliation.
+   * Uses the partial `idx_cowork_replay_stream` index so normal sessions incur
+   * a single empty index lookup.
+   */
+  finalizeStreamingMessages(sessionId: string): CoworkMessage[] {
+    return this.remote.transaction(() => {
+      const rows = this.getAll<CoworkMessageRow>(
+        `
+          SELECT id, type, content, metadata, created_at, sequence
+          FROM cowork_messages
+          WHERE session_id = ?
+            AND type = 'assistant'
+            AND CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.isStreaming') END = 1
+          ORDER BY COALESCE(sequence, created_at) ASC, created_at ASC, ROWID ASC
+        `,
+        [sessionId],
+      );
+      if (rows.length === 0) return [];
+      const updated: CoworkMessage[] = [];
+      for (const row of rows) {
+        const parsed = this.parseStoredMessage(sessionId, row);
+        const nextMetadata: CoworkMessageMetadata = {
+          ...(parsed.metadata ?? {}),
+          isStreaming: false,
+        };
+        this.updateMessage(sessionId, row.id, { metadata: nextMetadata });
+        updated.push({ ...parsed, metadata: nextMetadata });
+      }
+      return updated;
+    });
+  }
+
   // Config operations
   getConfig(): CoworkConfig {
     const configKeys = [

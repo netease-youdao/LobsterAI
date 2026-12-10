@@ -5,8 +5,10 @@ import { pathToFileURL } from 'node:url';
 
 import { expect, test, vi } from 'vitest';
 
+import { DshSessionIdleReason } from '../src/shared/dshEngine/hostConstants';
+
 const plugin = pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/remote-turn.mjs')).href;
-const { inspectRemoteTurn, remoteTurnOperation, repairInterruptedRemoteTurn } = await import(plugin);
+const { inspectRemoteTurn, inspectSessionIdle, remoteTurnOperation, repairInterruptedRemoteTurn } = await import(plugin);
 const input = (id: string) => ({ id, source: { kind: 'user', rpcId: id } });
 const row = (seq: number, type: string, data: object) => ({ seq, type, data });
 const inbox = (seq: number, inserted: object[], removedCount = 0) =>
@@ -1296,4 +1298,138 @@ test('17-continue-truncated-step patch attests passive-context before injecting 
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('inspectSessionIdle proves idle sessions across live, cold, empty, missing, and child-settled states while failing closed on active work', async () => {
+  const closedEvents = [
+    inbox(0, [input('r1')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('r1')),
+    { ...end(4, 1), time: 1_700_000_000_000 },
+  ];
+
+  // 1. Live agent active or queued -> not idle.
+  const liveAgents = new Map<string, any>();
+  const ctxLive = { get: (k: string) => (k === 'agents' ? liveAgents : undefined) };
+  liveAgents.set('s-live', { status: 'running', inbox: { hasPending: false }, session: { inheritedEventCount: 0, snapshotEvents: () => closedEvents } });
+  expect(await inspectSessionIdle(ctxLive, { sessionId: 's-live' })).toMatchObject({ idle: false, reason: DshSessionIdleReason.AgentActive });
+
+  liveAgents.set('s-live', { status: 'idle', inbox: { hasPending: true }, session: { inheritedEventCount: 0, snapshotEvents: () => closedEvents } });
+  expect(await inspectSessionIdle(ctxLive, { sessionId: 's-live' })).toMatchObject({ idle: false, reason: DshSessionIdleReason.AgentActive });
+
+  // 2. Live idle agent with closed journal -> idle.
+  liveAgents.set('s-live', { status: 'idle', inbox: { hasPending: false }, session: { inheritedEventCount: 0, snapshotEvents: () => closedEvents } });
+  expect(await inspectSessionIdle(ctxLive, { sessionId: 's-live' })).toEqual({
+    idle: true,
+    reason: DshSessionIdleReason.JournalIdle,
+    lastTurnEndAt: 1_700_000_000_000,
+  });
+
+  // 3. Cold sessions: closed journal, empty session, missing file, write-lock contention.
+  const sessions = new Map<string, { events: any[]; header?: any; error?: Error }>();
+  const persistence = {
+    open: vi.fn(async (id: string, mode: string) => {
+      const entry = sessions.get(id);
+      if (entry?.error) throw entry.error;
+      if (!entry) throw Object.assign(new Error('not found'), { name: 'SessionPersistenceNotFoundError' });
+      return {
+        id,
+        access: mode,
+        inheritedEventCount: 0,
+        header: entry.header,
+        read: async () => ({ events: entry.events }),
+        close: async () => undefined,
+      };
+    }),
+  };
+  const ctxCold = { get: (k: string) => (k === 'sessionPersistence' ? persistence : undefined) };
+
+  sessions.set('s-closed', { events: closedEvents });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-closed' })).toEqual({
+    idle: true,
+    reason: DshSessionIdleReason.JournalIdle,
+    lastTurnEndAt: 1_700_000_000_000,
+  });
+  expect(persistence.open).toHaveBeenCalledWith('s-closed', 'write');
+
+  sessions.set('s-empty', { events: [] });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-empty' })).toEqual({
+    idle: true,
+    reason: DshSessionIdleReason.SessionEmpty,
+    lastTurnEndAt: null,
+  });
+
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-missing' })).toEqual({
+    idle: true,
+    reason: DshSessionIdleReason.SessionMissing,
+    lastTurnEndAt: null,
+  });
+
+  sessions.set('s-owned', { events: [], error: Object.assign(new Error('owned'), { name: 'SessionAlreadyOwnedError' }) });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-owned' })).toEqual({
+    idle: false,
+    reason: DshSessionIdleReason.OwnedElsewhere,
+    lastTurnEndAt: null,
+  });
+
+  // 4. Cold open turn: denied for same-boot, allowed only when caller confirms prior-boot orphan.
+  sessions.set('s-open', { events: closedEvents.slice(0, 4) });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-open', allowOrphanedOpenTurn: false })).toMatchObject({
+    idle: false,
+    reason: DshSessionIdleReason.OpenTurn,
+  });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-open', allowOrphanedOpenTurn: true })).toMatchObject({
+    idle: true,
+    reason: DshSessionIdleReason.ColdOrphanedTurn,
+  });
+
+  // 5. Pending inbox, unsettled background job, corrupted seq, active/external child fail closed.
+  sessions.set('s-queued', { events: [...closedEvents, inbox(5, [input('r2')])] });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-queued' })).toMatchObject({
+    idle: false,
+    reason: DshSessionIdleReason.InboxPending,
+  });
+
+  sessions.set('s-job', { events: [...closedEvents.slice(0, 4), row(4, 'job/registered', { jobId: 'bash-1' }), end(5, 1)] });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-job' })).toMatchObject({
+    idle: false,
+    reason: DshSessionIdleReason.JobPending,
+  });
+
+  sessions.set('s-corrupt', { events: [closedEvents[1], closedEvents[2]] });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-corrupt' })).toMatchObject({
+    idle: false,
+    reason: DshSessionIdleReason.JournalInvalid,
+  });
+
+  sessions.set('s-ext-child', {
+    events: [...closedEvents.slice(0, 4), row(4, 'subagent/catalog', { name: 'ext', childId: 'c-ext', mode: 'external' }), end(5, 1)],
+  });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-ext-child' })).toMatchObject({
+    idle: false,
+    reason: DshSessionIdleReason.ExternalChild,
+  });
+
+  // 6. Internal child: active child fails closed, ended child allows idle settlement.
+  sessions.set('s-parent', {
+    events: [...closedEvents.slice(0, 4), row(4, 'subagent/catalog', { name: 'w', childId: 'c-1' }), end(5, 1)],
+  });
+  sessions.set('c-1', {
+    header: { origin: 'subagent', parentSession: 's-parent' },
+    events: [inbox(0, [{ id: 'a1', source: { kind: 'user' } }]), start(1, 1), inbox(2, [], 1), row(3, 'user/message', { id: 'a1', source: { kind: 'user' } })],
+  });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-parent' })).toMatchObject({
+    idle: false,
+    reason: DshSessionIdleReason.ChildrenActive,
+  });
+
+  sessions.set('c-1', {
+    header: { origin: 'subagent', parentSession: 's-parent' },
+    events: [inbox(0, [{ id: 'a1', source: { kind: 'user' } }]), start(1, 1), inbox(2, [], 1), row(3, 'user/message', { id: 'a1', source: { kind: 'user' } }), end(4, 1)],
+  });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-parent' })).toMatchObject({
+    idle: true,
+    reason: DshSessionIdleReason.JournalIdle,
+  });
 });
