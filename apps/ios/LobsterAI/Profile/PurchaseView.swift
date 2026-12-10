@@ -10,6 +10,7 @@ import os.log
     @Environment(\.sizeCategory) private var sizeCategory
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @ScaledMetric(relativeTo: .subheadline) private var planMinimumWidth: CGFloat = 132
     @ScaledMetric(relativeTo: .subheadline) private var planSelectorHeight: CGFloat = 122
 
@@ -126,6 +127,12 @@ import os.log
         .onChange(of: languageStore.resolvedLanguage) { _ in
             os_log("Purchase language changed; refreshing catalog", log: AppLog.renderer, type: .info)
             model.refresh()
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                os_log("Purchase scene became active; refreshing catalog", log: AppLog.renderer, type: .info)
+                model.refresh()
+            }
         }
         .onChange(of: model.offers.map(\.id)) { _ in reconcileSelection() }
         .onChange(of: checkoutDiagnosticState) { _ in
