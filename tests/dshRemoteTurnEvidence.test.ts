@@ -787,3 +787,257 @@ test('send_message fails closed on error results, inherited/unknown children, sh
   }, false);
   expect(interactionCheck.interactionOwned).toBe(false);
 });
+
+test('send_message waking a child while its prior subagent-settled is still queued preserves both settlements', () => {
+  const step = (seq: number, inserted: object[], removedCount = 0) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted });
+  const settled1 = { id: 'settled-1', source: { kind: 'subagent-settled', senderSessionId: 'child-1' } };
+  const settled2 = { id: 'settled-2', source: { kind: 'subagent-settled', senderSessionId: 'child-1' } };
+
+  // 1. Same-turn: settled-1 queued in next-step before send_message starts activation #2,
+  // then settled-1 is claimed, then settled-2 arrives and is claimed in the same turn.
+  const spawnAndWake = [
+    inbox(0, [input('req-1')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-1')),
+    row(4, 'subagent/catalog', { version: 3, mode: 'continuable', name: 'worker', childId: 'child-1' }),
+    row(5, 'tool/result', { callId: 'spawn-1', meta: { kind: 'activation', name: 'worker', childId: 'child-1' } }),
+    step(6, [settled1]),
+    row(7, 'tool/call', { callId: 'sm-1', name: 'send_message', arguments: JSON.stringify({ agent: 'worker', message: 'follow-up' }) }),
+    row(8, 'tool/result', { callId: 'sm-1', message: { callId: 'sm-1', content: [{ type: 'text', text: 'message delivered to agent worker' }] } }),
+    step(9, [], 1),
+    row(10, 'user/message', settled1),
+  ];
+  const finalReply = row(14, 'assistant/message', { content: 'done' });
+  const sameTurn = [
+    ...spawnAndWake,
+    step(11, [settled2]),
+    step(12, [], 1),
+    row(13, 'user/message', settled2),
+    finalReply,
+    end(15, 1),
+  ];
+  expect(inspectRemoteTurn(sameTurn, 0, 'req-1', -1)).toMatchObject({
+    status: 'succeeded',
+    accepted: true,
+    hasActiveRun: false,
+    turn: 1,
+  });
+  expect(inspectRemoteTurn(sameTurn, 0, 'req-1', 13).records).toEqual([finalReply]);
+
+  // 2. Cross-turn: Turn 1 ends after claiming settled-1 while activation #2 is still running;
+  // stays running until Turn 2 receives settled-2.
+  const beforeSecondSettle = [...spawnAndWake, end(11, 1)];
+  expect(inspectRemoteTurn(beforeSecondSettle, 0, 'req-1')).toMatchObject({
+    status: 'running',
+    accepted: true,
+    hasActiveRun: true,
+    turn: 1,
+  });
+  const afterSecondSettle = [
+    ...beforeSecondSettle,
+    inbox(12, [settled2]),
+    start(13, 2),
+    inbox(14, [], 1),
+    row(15, 'user/message', settled2),
+    end(16, 2),
+  ];
+  expect(inspectRemoteTurn(afterSecondSettle, 0, 'req-1')).toMatchObject({
+    status: 'succeeded',
+    accepted: true,
+    hasActiveRun: false,
+    turn: 2,
+  });
+
+  // 3. Closing-wait race: settled-1 enters next-step between tool/call(send_message) and tool/result(send_message).
+  const closingWaitRace = [
+    inbox(0, [input('req-race')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-race')),
+    row(4, 'subagent/catalog', { version: 3, mode: 'continuable', name: 'worker', childId: 'child-1' }),
+    row(5, 'tool/result', { callId: 'spawn-1', meta: { kind: 'activation', name: 'worker', childId: 'child-1' } }),
+    row(6, 'tool/call', { callId: 'sm-race', name: 'send_message', arguments: JSON.stringify({ agent: 'worker', message: 'follow-up' }) }),
+    step(7, [settled1]),
+    row(8, 'tool/result', { callId: 'sm-race', message: { callId: 'sm-race' } }),
+    step(9, [], 1),
+    row(10, 'user/message', settled1),
+    step(11, [settled2]),
+    step(12, [], 1),
+    row(13, 'user/message', settled2),
+    end(14, 1),
+  ];
+  expect(inspectRemoteTurn(closingWaitRace, 0, 'req-race')).toMatchObject({
+    status: 'succeeded',
+    accepted: true,
+    hasActiveRun: false,
+    turn: 1,
+  });
+});
+
+test('steering an active child, fast concurrent activation settlement, and batched relay+settlement stay exact', () => {
+  const step = (seq: number, inserted: object[], removedCount = 0) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted });
+  const relay1 = { id: 'relay-1', source: { kind: 'agent-message', senderSessionId: 'child-1' } };
+  const settled1 = { id: 'settled-1', source: { kind: 'subagent-settled', senderSessionId: 'child-1' } };
+
+  // 1. Steering a still-running child (no prior settlement queued) still completes on a single subagent-settled.
+  const steerActive = [
+    inbox(0, [input('req-steer')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-steer')),
+    row(4, 'subagent/catalog', { version: 3, mode: 'continuable', name: 'worker', childId: 'child-1' }),
+    row(5, 'tool/result', { callId: 'spawn-1', meta: { kind: 'activation', name: 'worker', childId: 'child-1' } }),
+    row(6, 'tool/call', { callId: 'sm-steer', name: 'send_message', arguments: JSON.stringify({ agent: 'worker', message: 'steer' }) }),
+    row(7, 'tool/result', { callId: 'sm-steer', message: { callId: 'sm-steer' } }),
+    step(8, [settled1]),
+    step(9, [], 1),
+    row(10, 'user/message', settled1),
+    end(11, 1),
+  ];
+  expect(inspectRemoteTurn(steerActive, 0, 'req-steer')).toMatchObject({
+    status: 'succeeded',
+    accepted: true,
+    hasActiveRun: false,
+    turn: 1,
+  });
+
+  // 2. Fast child settles between subagent/catalog and its matching activation tool/result in a concurrent batch.
+  const fastSettleBeforeToolResult = [
+    inbox(0, [input('req-fast')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-fast')),
+    row(4, 'subagent/catalog', { version: 3, mode: 'continuable', name: 'worker', childId: 'child-1' }),
+    step(5, [settled1]),
+    row(6, 'tool/result', { callId: 'spawn-1', meta: { kind: 'activation', name: 'worker', childId: 'child-1' } }),
+    step(7, [], 1),
+    row(8, 'user/message', settled1),
+    end(9, 1),
+  ];
+  expect(inspectRemoteTurn(fastSettleBeforeToolResult, 0, 'req-fast')).toMatchObject({
+    status: 'succeeded',
+    accepted: true,
+    hasActiveRun: false,
+    turn: 1,
+  });
+
+  // 3. Child sends a closing agent-message relay right before subagent-settled while both wait in next-step.
+  const batchedRelayAndSettled = [
+    inbox(0, [input('req-batch')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-batch')),
+    row(4, 'subagent/catalog', { version: 3, mode: 'continuable', name: 'worker', childId: 'child-1' }),
+    step(5, [relay1]),
+    step(6, [settled1]),
+    step(7, [], 2),
+    row(8, 'user/message', relay1),
+    row(9, 'user/message', settled1),
+    end(10, 1),
+  ];
+  expect(inspectRemoteTurn(batchedRelayAndSettled, 0, 'req-batch')).toMatchObject({
+    status: 'succeeded',
+    accepted: true,
+    hasActiveRun: false,
+    turn: 1,
+  });
+
+  // 4. Turn ending while subagent-settled is still queued unclaimed stays running until the next turn claims it.
+  const queuedAtTurnEnd = [
+    inbox(0, [input('req-queued')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-queued')),
+    row(4, 'subagent/catalog', { version: 3, mode: 'continuable', name: 'worker', childId: 'child-1' }),
+    inbox(5, [settled1]),
+    end(6, 1),
+  ];
+  expect(inspectRemoteTurn(queuedAtTurnEnd, 0, 'req-queued')).toMatchObject({
+    status: 'running',
+    accepted: true,
+    hasActiveRun: true,
+    turn: 1,
+  });
+  const claimedInNextTurn = [
+    ...queuedAtTurnEnd,
+    start(7, 2),
+    inbox(8, [], 1),
+    row(9, 'user/message', settled1),
+    end(10, 2),
+  ];
+  expect(inspectRemoteTurn(claimedInNextTurn, 0, 'req-queued')).toMatchObject({
+    status: 'succeeded',
+    accepted: true,
+    hasActiveRun: false,
+    turn: 2,
+  });
+});
+
+test('unauthorized post-settlement relays, rpcId settlements, failed re-wakes, and canceled settlements fail closed', () => {
+  const step = (seq: number, inserted: object[], removedCount = 0, outcome?: string) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted, ...(outcome ? { outcome } : {}) });
+  const settled1 = { id: 'settled-1', source: { kind: 'subagent-settled', senderSessionId: 'child-1' } };
+  const settled2 = { id: 'settled-2', source: { kind: 'subagent-settled', senderSessionId: 'child-1' } };
+  const lateRelay = { id: 'relay-late', source: { kind: 'agent-message', senderSessionId: 'child-1' } };
+
+  const base = [
+    inbox(0, [input('req-sec')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-sec')),
+    row(4, 'subagent/catalog', { version: 3, mode: 'continuable', name: 'worker', childId: 'child-1' }),
+  ];
+
+  // 1. Relay inserted after subagent-settled while child is no longer active must fail closed.
+  const relayAfterSettlement = [
+    ...base,
+    step(5, [settled1]),
+    step(6, [lateRelay]),
+    step(7, [], 2),
+    row(8, 'user/message', settled1),
+    row(9, 'user/message', lateRelay),
+    end(10, 1),
+  ];
+  expect(inspectRemoteTurn(relayAfterSettlement, 0, 'req-sec')).toMatchObject({ status: 'unknown', hasActiveRun: false });
+
+  // 2. subagent-settled carrying an rpcId must not settle the child and must fail closed.
+  const rpcSettled = { id: 'settled-rpc', source: { kind: 'subagent-settled', senderSessionId: 'child-1', rpcId: 'external' } };
+  const withRpcSettled = [
+    ...base,
+    step(5, [rpcSettled]),
+    step(6, [], 1),
+    row(7, 'user/message', rpcSettled),
+    end(8, 1),
+  ];
+  expect(inspectRemoteTurn(withRpcSettled, 0, 'req-sec')).toMatchObject({ status: 'unknown', hasActiveRun: true, canCancel: false });
+
+  // 3. Failed send_message after settled-1 is queued does not authorize a second settlement.
+  const failedRewake = [
+    ...base,
+    step(5, [settled1]),
+    row(6, 'tool/call', { callId: 'sm-err', name: 'send_message', arguments: JSON.stringify({ agent: 'worker', message: 'hi' }) }),
+    row(7, 'tool/result', { callId: 'sm-err', isError: true, message: { callId: 'sm-err', isError: true } }),
+    step(8, [], 1),
+    row(9, 'user/message', settled1),
+    step(10, [settled2]),
+    step(11, [], 1),
+    row(12, 'user/message', settled2),
+    end(13, 1),
+  ];
+  expect(inspectRemoteTurn(failedRewake, 0, 'req-sec')).toMatchObject({ status: 'unknown', hasActiveRun: false });
+
+  // 4. Canceled queued settlement is removed from queuedSettlements so a later replayed settlement fails closed.
+  const canceledThenReplayed = [
+    ...base,
+    step(5, [settled1]),
+    step(6, [], 1, 'canceled'),
+    step(7, [settled2]),
+    step(8, [], 1),
+    row(9, 'user/message', settled2),
+    end(10, 1),
+  ];
+  expect(inspectRemoteTurn(canceledThenReplayed, 0, 'req-sec')).toMatchObject({ status: 'unknown', hasActiveRun: false });
+});
