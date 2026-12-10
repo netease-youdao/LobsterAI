@@ -2156,6 +2156,33 @@ import Combine
         XCTAssertTrue(IAPOffer.intersect(.init(environment: "sandbox", products: []), [IAPFixture.storeProduct]).isEmpty)
     }
 
+    func testPresentationBoundaryRefreshesCatalogWhenCheckoutRemainsVisible() async throws {
+        let boundaryMs = Int64((Date().timeIntervalSince1970 + 0.15) * 1000.0)
+        var initialPresentation = IAPFixture.presentation(order: 1)
+        initialPresentation["bonusBadgeText"] = "新年首月加赠25%"
+        initialPresentation["nextChangeAtEpochMs"] = boundaryMs
+        var nextPresentation = IAPFixture.presentation(order: 1)
+        nextPresentation["bonusBadgeText"] = "加赠10%"
+        nextPresentation["nextChangeAtEpochMs"] = NSNull()
+
+        let api = IAPAPIStub()
+        api.catalogProduct = try availabilityProduct(true, overrides: ["presentation": initialPresentation])
+        let model = AppleIAPCoordinator(api: api, store: IAPStoreStub(), recovery: try makeStore(), readInterval: 0)
+        model.configure(user: user); try await idle(model)
+        XCTAssertEqual(model.offers.first?.presentation?.bonusBadgeText, "新年首月加赠25%")
+        XCTAssertEqual(model.offers.first?.presentation?.nextChangeAtEpochMs, boundaryMs)
+
+        api.catalogProduct = try availabilityProduct(true, overrides: ["presentation": nextPresentation])
+        model.setCheckoutVisible(true)
+        try await Task.sleep(nanoseconds: 450_000_000)
+        try await idle(model)
+
+        XCTAssertEqual(model.offers.first?.presentation?.bonusBadgeText, "加赠10%")
+        XCTAssertNil(model.offers.first?.presentation?.nextChangeAtEpochMs)
+        model.setCheckoutVisible(false)
+        model.configure(user: nil)
+    }
+
     /// Real HTTP decoding + coordinator + StoreKit spy: a stale purchasable catalog cannot bypass prepare.
     func testWebSubscriptionBlocksCatalogAndPurchaseContextWithoutApplePayment() async throws {
         for catalogAllowed in [false, true] {
