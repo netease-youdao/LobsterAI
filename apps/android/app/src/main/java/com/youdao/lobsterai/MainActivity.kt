@@ -1136,6 +1136,7 @@ class MainActivity : ComponentActivity() {
             remoteClient = null
             invalidateRemoteRecentSessions(clear = true)
             remoteControlStateStale = true
+            retryDesktopId = null
             remoteLoading = false
             remoteHomeLoading = false
             remoteSessionsLoading = false
@@ -2070,7 +2071,7 @@ class MainActivity : ComponentActivity() {
         if (!networkAvailable) { toast(t("网络不可用，请检查网络连接。")); return }
         if (retryDesktopId != null || user == null) return
         retryDesktopId = device?.id ?: ""
-        refreshRemoteDevices()
+        if (!remoteLoading) refreshRemoteDevices()
     }
 
     private val homeExecutionDevice: RemoteDesktop?
@@ -11995,7 +11996,6 @@ class MainActivity : ComponentActivity() {
         }
         val expectedConnectivityRevision = connectivityRevision
         val generation = ++remoteGeneration
-        val requestedStatusId = retryDesktopId
         remoteDevicesLoadingGeneration = generation
         val loadingStartedAt = SystemClock.elapsedRealtime()
         remoteLoading = true
@@ -12029,13 +12029,16 @@ class MainActivity : ComponentActivity() {
             }
             // Keep loading visible through the page entry animation, even with a fast response.
             delay(maxOf(0L, 400L - (SystemClock.elapsedRealtime() - loadingStartedAt)))
+            if (remoteDevicesLoadingGeneration != generation) return@launch
+            // A banner retry may have joined this device refresh while it was in flight.
+            val requestedStatusId = retryDesktopId
+            retryDesktopId = null
             if (generation != remoteGeneration || user?.userId != owner.userId ||
                 connectivityRevision != expectedConnectivityRevision) {
-                if (remoteDevicesLoadingGeneration == generation && showHomeDevicePicker &&
+                if (showHomeDevicePicker &&
                     networkAvailable && user?.userId == owner.userId) {
                     remoteDevicesRefreshPending = true
                 }
-                if (remoteDevicesLoadingGeneration == generation && requestedStatusId != null) retryDesktopId = null
                 finishRemoteDevicesRefresh(generation)
                 return@launch
             }
@@ -12062,7 +12065,6 @@ class MainActivity : ComponentActivity() {
                         target?.connectionStatus == "offline" -> "电脑仍处于离线状态"
                         else -> "电脑暂未就绪，请稍后重试"
                     }))
-                    retryDesktopId = null
                 }
                 selectedSession?.takeIf { screen == Screen.SESSION_DETAIL && !it.id.startsWith("pending:") }?.let { session ->
                     val updated = snapshot.items.firstOrNull { it.id == session.deviceId && it.hasReadAccess }
@@ -12134,7 +12136,7 @@ class MainActivity : ComponentActivity() {
                     savePreferredRemoteDevice(owner.userId, id, name)
                 }
             }.onFailure {
-                if (requestedStatusId != null) { retryDesktopId = null; toast(t(RemoteCommandMessages.forError(it))) }
+                if (requestedStatusId != null) toast(t(RemoteCommandMessages.forError(it)))
                 remoteSyncDisplay = remoteSyncDisplay.confirmationFailed()
                 remotePresenceDisplay = remotePresenceDisplay.confirmationFailed()
                 scheduleRemotePresenceConfirmation()
