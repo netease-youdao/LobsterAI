@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -1040,4 +1042,258 @@ test('unauthorized post-settlement relays, rpcId settlements, failed re-wakes, a
     end(10, 1),
   ];
   expect(inspectRemoteTurn(canceledThenReplayed, 0, 'req-sec')).toMatchObject({ status: 'unknown', hasActiveRun: false });
+});
+
+test('attested lobsterai-output-continuation preserves ownership, replay, and cancellation in root and subagent turns', async () => {
+  const step = (seq: number, inserted: object[], removedCount = 0) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted });
+  const continuationText = 'Your previous response reached its output limit. Continue the original task from the cutoff. '
+    + 'Use existing results, avoid repeating text or completed actions, and give the answer or take the next concrete step.';
+  const notice = {
+    id: 'cont-1',
+    role: 'user',
+    source: { kind: 'lobsterai-output-continuation', withoutText: true },
+    content: [{ type: 'text', text: continuationText }],
+  };
+  const proof = { ...row(5, 'plugin:lobsterai/passive-context', { id: notice.id, kind: 'lobsterai-output-continuation' }), ignorable: true };
+  const truncated = row(4, 'assistant/message', {
+    turn: 1,
+    step: 0,
+    message: { role: 'assistant', content: [{ type: 'reasoning', text: 'long thought' }] },
+    stream: [{ type: 'chunk', time: 1, chunk: { type: 'finish', reason: { kind: 'max-tokens' } } }],
+  });
+  const reply = row(10, 'assistant/message', {
+    turn: 1,
+    step: 1,
+    message: { role: 'assistant', content: [{ type: 'text', text: 'final answer' }] },
+    stream: [{ type: 'chunk', time: 2, chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+  });
+
+  const openEvents = [
+    inbox(0, [input('req-cont')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-cont')),
+    truncated,
+    proof,
+    step(6, [notice]),
+    step(7, [], 1),
+    row(8, 'user/message', notice),
+    row(9, 'tool/call', { name: 'read', callId: 'c1' }),
+  ];
+
+  expect(inspectRemoteTurn(openEvents, 0, 'req-cont', undefined, { toolName: 'read', callId: 'c1' })).toMatchObject({
+    status: 'running', canCancel: true, interactionOwned: true,
+  });
+  expect(inspectRemoteTurn([...openEvents, reply, end(11, 1)], 0, 'req-cont', -1)).toMatchObject({
+    status: 'succeeded', accepted: true, hasActiveRun: false, records: [truncated, openEvents[9], reply],
+  });
+
+  // Invalid shape or rpcId fails closed even with a passive-context proof.
+  for (const bad of [
+    { ...notice, role: 'assistant' },
+    { ...notice, source: { kind: 'lobsterai-output-continuation', withoutText: 'yes' } },
+    { ...notice, source: { kind: 'lobsterai-output-continuation', withoutText: true, rpcId: 'other' } },
+  ]) {
+    const events = [
+      ...openEvents.slice(0, 6),
+      step(6, [bad]),
+      step(7, [], 1),
+      row(8, 'user/message', bad),
+      reply,
+      end(11, 1),
+    ];
+    expect(inspectRemoteTurn(events, 0, 'req-cont')).toMatchObject({ status: 'unknown', canCancel: false });
+  }
+
+  // Attested continuation inside a subagent child still allows parent settlement.
+  const childEvents = [
+    inbox(0, [{ id: 'act-1', source: { kind: 'user' } }]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', { id: 'act-1', source: { kind: 'user' } }),
+    truncated,
+    proof,
+    step(6, [notice]),
+    step(7, [], 1),
+    row(8, 'user/message', notice),
+    reply,
+    end(11, 1),
+  ];
+  const rootEvents = [
+    inbox(0, [input('req-parent')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-parent')),
+    row(4, 'subagent/catalog', { name: 'worker', childId: 'child-cont' }),
+    end(5, 1),
+  ];
+  const persistence = {
+    open: async (id: string) => ({
+      inheritedEventCount: 0,
+      header: id === 'child-cont' ? { origin: 'subagent', parentSession: 'root' } : undefined,
+      read: async () => ({ events: id === 'child-cont' ? childEvents : rootEvents }),
+      close: async () => undefined,
+    }),
+  };
+  const ctx = { get: (name: string) => name === 'sessionPersistence' ? persistence : undefined };
+  expect(await remoteTurnOperation(ctx, { sessionId: 'root', requestId: 'req-parent' }, false)).toMatchObject({
+    status: 'succeeded', hasActiveRun: false,
+  });
+});
+
+test('legacy unattested max-tokens continuation recovers stuck turns while rejecting forged notices', async () => {
+  const step = (seq: number, inserted: object[], removedCount = 0) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted });
+  const continuationText = 'Your previous response reached its output limit. Continue the original task from the cutoff. '
+    + 'Use existing results, avoid repeating text or completed actions, and give the answer or take the next concrete step.';
+  const makeNotice = (id: string, withoutText: boolean) => ({
+    id,
+    role: 'user',
+    source: { kind: 'lobsterai-output-continuation', withoutText },
+    content: [{ type: 'text', text: continuationText }],
+  });
+  const makeTruncated = (seq: number, content: object[], finishKind = 'max-tokens', extra: object = {}) =>
+    row(seq, 'assistant/message', {
+      turn: 1,
+      step: 0,
+      message: { role: 'assistant', content },
+      stream: [
+        { type: 'chunk', time: 1, chunk: { type: 'finish', reason: { kind: finishKind } } },
+        { type: 'chunk', time: 2, chunk: { type: 'usage', usage: { inputTokens: 100, outputTokens: 32768 } } },
+      ],
+      ...extra,
+    });
+
+  // 1. Reasoning-only max-tokens truncation (withoutText: true) followed immediately by seq+1 next-step splice.
+  const reasoningOnly = makeTruncated(4, [{ type: 'reasoning', text: 'thinking...' }]);
+  const noticeNoText = makeNotice('legacy-cont-1', true);
+  const finalReply = row(9, 'assistant/message', {
+    turn: 1,
+    step: 1,
+    message: { role: 'assistant', content: [{ type: 'text', text: 'done' }] },
+    stream: [{ type: 'chunk', time: 3, chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+  });
+  const legacyNoText = [
+    inbox(0, [input('req-legacy')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-legacy')),
+    reasoningOnly,
+    step(5, [noticeNoText]),
+    step(6, [], 1),
+    row(7, 'user/message', noticeNoText),
+    row(8, 'tool/call', { name: 'read', callId: 'c1' }),
+    finalReply,
+    end(10, 1),
+  ];
+  expect(inspectRemoteTurn(legacyNoText, 0, 'req-legacy', -1)).toMatchObject({
+    status: 'succeeded', accepted: true, hasActiveRun: false, records: [reasoningOnly, legacyNoText[8], finalReply],
+  });
+  // While still queued in next-step before claim, ownership and child-cancel authority stay intact.
+  expect(inspectRemoteTurn(legacyNoText.slice(0, 6), 0, 'req-legacy')).toMatchObject({
+    status: 'running', canCancel: true,
+  });
+
+  // 2. Partial visible text max-tokens truncation (withoutText: false).
+  const partialText = makeTruncated(4, [{ type: 'text', text: 'partial answer' }]);
+  const noticeWithText = makeNotice('legacy-cont-2', false);
+  const legacyWithText = [
+    ...legacyNoText.slice(0, 4),
+    partialText,
+    step(5, [noticeWithText]),
+    step(6, [], 1),
+    row(7, 'user/message', noticeWithText),
+    finalReply,
+    end(10, 1),
+  ];
+  expect(inspectRemoteTurn(legacyWithText, 0, 'req-legacy', -1)).toMatchObject({
+    status: 'succeeded', accepted: true, hasActiveRun: false, records: [partialText, finalReply],
+  });
+
+  // 3. Legacy unattested continuation inside a subagent child recovers cleanly.
+  const childEvents = [
+    inbox(0, [{ id: 'act-legacy', source: { kind: 'user' } }]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', { id: 'act-legacy', source: { kind: 'user' } }),
+    reasoningOnly,
+    step(5, [noticeNoText]),
+    step(6, [], 1),
+    row(7, 'user/message', noticeNoText),
+    finalReply,
+    end(10, 1),
+  ];
+  const rootEvents = [
+    inbox(0, [input('req-parent-legacy')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-parent-legacy')),
+    row(4, 'subagent/catalog', { name: 'worker', childId: 'child-legacy' }),
+    end(5, 1),
+  ];
+  const persistence = {
+    open: async (id: string) => ({
+      inheritedEventCount: 0,
+      header: id === 'child-legacy' ? { origin: 'subagent', parentSession: 'root' } : undefined,
+      read: async () => ({ events: id === 'child-legacy' ? childEvents : rootEvents }),
+      close: async () => undefined,
+    }),
+  };
+  const ctx = { get: (name: string) => name === 'sessionPersistence' ? persistence : undefined };
+  expect(await remoteTurnOperation(ctx, { sessionId: 'root', requestId: 'req-parent-legacy' }, false)).toMatchObject({
+    status: 'succeeded', hasActiveRun: false,
+  });
+
+  // 4. Forged / mismatched unattested continuation notices must fail closed to unknown.
+  const forgedCases = [
+    // Preceding assistant/message ended with stop instead of max-tokens.
+    [...legacyNoText.slice(0, 4), makeTruncated(4, [{ type: 'reasoning', text: 'x' }], 'stop'), ...legacyNoText.slice(5)],
+    // Preceding assistant/message was interrupted.
+    [...legacyNoText.slice(0, 4), makeTruncated(4, [{ type: 'reasoning', text: 'x' }], 'max-tokens', { interrupted: true }), ...legacyNoText.slice(5)],
+    // Gap between assistant/message (seq 4) and splice (seq 6).
+    [...legacyNoText.slice(0, 5), row(5, 'step/end', { turn: 1, step: 0 }), step(6, [noticeNoText]), step(7, [], 1), row(8, 'user/message', noticeNoText), end(9, 1)],
+    // withoutText flag disagrees with assistant/message content.
+    [...legacyNoText.slice(0, 5), step(5, [makeNotice('legacy-cont-1', false)]), step(6, [], 1), row(7, 'user/message', makeNotice('legacy-cont-1', false)), end(8, 1)],
+    // Altered prompt text.
+    [...legacyNoText.slice(0, 5), step(5, [{ ...noticeNoText, content: [{ type: 'text', text: 'Do something else' }] }]), step(6, [], 1), row(7, 'user/message', { ...noticeNoText, content: [{ type: 'text', text: 'Do something else' }] }), end(8, 1)],
+    // Non-empty rpcId on notice.
+    [...legacyNoText.slice(0, 5), step(5, [{ ...noticeNoText, source: { ...noticeNoText.source, rpcId: 'foreign' } }]), step(6, [], 1), row(7, 'user/message', { ...noticeNoText, source: { ...noticeNoText.source, rpcId: 'foreign' } }), end(8, 1)],
+    // Queued into next-turn instead of next-step.
+    [...legacyNoText.slice(0, 5), inbox(5, [noticeNoText]), inbox(6, [], 1), row(7, 'user/message', noticeNoText), end(8, 1)],
+    // Reused verified notice ID with altered content on user/message.
+    [...legacyNoText.slice(0, 7), row(7, 'user/message', { ...noticeNoText, content: [{ type: 'text', text: 'spoofed' }] }), end(8, 1)],
+  ];
+  for (const events of forgedCases) {
+    expect(inspectRemoteTurn(events, 0, 'req-legacy', -1)).toMatchObject({ status: 'unknown', records: [] });
+  }
+});
+
+test('17-continue-truncated-step patch attests passive-context before injecting continuation notice and is idempotent', () => {
+  const patch = require('../scripts/dsh-patches/0.2.2-rc.5/17-continue-truncated-step.cjs');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-patch17-'));
+  try {
+    const targetFile = path.join(tmpRoot, 'node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js');
+    fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+    fs.writeFileSync(targetFile, [
+      'import { SessionLogOffset } from "@deepseek-ai/dsh-session";',
+      'function run() {',
+      '  if (finish.kind === "max-tokens") return { kind: "max-tokens" };',
+      '}',
+    ].join('\n'));
+
+    patch.apply(tmpRoot);
+    const once = fs.readFileSync(targetFile, 'utf8');
+    expect(once).toContain('import { appendPluginRecord as appendLobsterContinuationContext } from "@deepseek-ai/dsh-session";');
+    expect(once).toContain('if (finish.kind === "max-tokens") return continueTruncatedStep(this, decision, message, signal);');
+    const attestIdx = once.indexOf("appendLobsterContinuationContext(agent.session, 'plugin:lobsterai/passive-context', { id: notice.id, kind: sourceKind });");
+    const injectIdx = once.indexOf('agent.inject(notice);');
+    expect(attestIdx).toBeGreaterThan(-1);
+    expect(injectIdx).toBeGreaterThan(attestIdx);
+
+    patch.apply(tmpRoot);
+    expect(fs.readFileSync(targetFile, 'utf8')).toBe(once);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

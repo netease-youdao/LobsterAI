@@ -18,7 +18,7 @@ import {
   BrowserAnnotationScreenshotStatus,
   type CoworkBrowserAnnotationMessageBatch,
 } from '../../../shared/cowork/browserAnnotations';
-import { desktopRequestId } from '../../../shared/cowork/constants';
+import { CoworkSessionStatusValue, desktopRequestId } from '../../../shared/cowork/constants';
 import { type CoworkGoal, CoworkGoalStatus } from '../../../shared/cowork/goal';
 import { CoworkImageAttachmentRole } from '../../../shared/cowork/imageAttachments';
 import { getCoworkLlmTrace, isValidLlmTraceId } from '../../../shared/cowork/llmTurnUsage';
@@ -5245,5 +5245,135 @@ describe('DshRuntimeAdapter', () => {
     } finally {
       db.close();
     }
+  });
+
+  test('stopDesktopSession re-emits persisted non-running status when no active or starting turn exists', async () => {
+    const { store, session } = createInMemoryStore({
+      id: 'stuck-error-ui',
+      cwd: '/tmp/work',
+      agentId: 'main',
+      status: CoworkSessionStatusValue.Error,
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}native`,
+    });
+    const client = { onWaterfall: vi.fn(() => () => undefined) };
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(),
+        isReady: () => true,
+        getClient: () => client as unknown as DshTypertClient,
+        bindSessionContext: vi.fn(),
+        deleteSessionFiles: vi.fn(),
+      },
+      store,
+    });
+    const statuses: string[] = [];
+    const updateSpy = vi.spyOn(store, 'updateSession');
+    adapter.on('sessionStatus', (_sid, status) => statuses.push(status));
+
+    expect(await adapter.stopDesktopSession(session.id)).toBe(true);
+    expect(statuses).toEqual([CoworkSessionStatusValue.Error]);
+    expect(updateSpy).not.toHaveBeenCalled();
+  });
+
+  test('stopDesktopSession resets an orphaned running status to idle when no local turn or active remote run exists', async () => {
+    const { store, session } = createInMemoryStore({
+      id: 'orphan-running',
+      cwd: '/tmp/work',
+      agentId: 'main',
+      status: CoworkSessionStatusValue.Running,
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}native`,
+    });
+    const client = { onWaterfall: vi.fn(() => () => undefined) };
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(),
+        isReady: () => true,
+        getClient: () => client as unknown as DshTypertClient,
+        bindSessionContext: vi.fn(),
+        deleteSessionFiles: vi.fn(),
+      },
+      store,
+    });
+    const statuses: string[] = [];
+    const updateSpy = vi.spyOn(store, 'updateSession');
+    adapter.on('sessionStatus', (_sid, status) => statuses.push(status));
+
+    expect(await adapter.stopDesktopSession(session.id)).toBe(true);
+    expect(updateSpy).toHaveBeenCalledWith(session.id, { status: CoworkSessionStatusValue.Idle });
+    expect(statuses).toEqual([CoworkSessionStatusValue.Idle]);
+  });
+
+  test('stopDesktopSession stays pending when an unresolved remote run is still running without a local turn', async () => {
+    const { store, session } = createInMemoryStore({
+      id: 'unresolved-remote-run',
+      cwd: '/tmp/work',
+      agentId: 'main',
+      status: CoworkSessionStatusValue.Running,
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}native`,
+    });
+    const db = new Database(':memory:');
+    try {
+      db.exec(`CREATE TABLE cowork_sessions (id TEXT PRIMARY KEY, title TEXT, created_at INTEGER, updated_at INTEGER, status TEXT, agent_id TEXT);
+        CREATE TABLE cowork_messages (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, content TEXT, metadata TEXT, created_at INTEGER, sequence INTEGER)`);
+      const remote = new RemoteStore(db);
+      remote.transaction(() => {
+        db.prepare('INSERT INTO cowork_sessions VALUES (?, ?, 1, 1, ?, ?)').run(session.id, 'Running', 'running', 'main');
+        remote.beginRun(session.id, 'run-unresolved-1');
+      });
+      store.remote = remote;
+      const client = { onWaterfall: vi.fn(() => () => undefined) };
+      const adapter = new DshRuntimeAdapter({
+        hostManager: {
+          start: vi.fn(),
+          isReady: () => true,
+          getClient: () => client as unknown as DshTypertClient,
+          bindSessionContext: vi.fn(),
+          deleteSessionFiles: vi.fn(),
+        },
+        store,
+      });
+      const statuses: string[] = [];
+      const updateSpy = vi.spyOn(store, 'updateSession');
+      adapter.on('sessionStatus', (_sid, status) => statuses.push(status));
+
+      expect(await adapter.stopDesktopSession(session.id)).toBe(false);
+      expect(updateSpy).not.toHaveBeenCalled();
+      expect(statuses).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('resets status to error when waitingForOwner marks running before a pre-dispatch failure', async () => {
+    const { store, session } = createInMemoryStore({
+      id: 'wait-owner-pre-dispatch-fail',
+      cwd: '/tmp/work',
+      agentId: 'main',
+      status: CoworkSessionStatusValue.Idle,
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}native`,
+    });
+    let ready = false;
+    const client = { onWaterfall: vi.fn(() => () => undefined) };
+    const eacces = Object.assign(new Error('connect EACCES 127.0.0.1:52027 - Local (undefined:undefined)'), {
+      code: 'EACCES',
+      syscall: 'connect',
+    });
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => { ready = true; }),
+        isReady: () => ready,
+        getClient: () => client as unknown as DshTypertClient,
+        bindSessionContext: vi.fn(async () => { throw eacces; }),
+        deleteSessionFiles: vi.fn(),
+      },
+      store,
+    });
+    const statuses: string[] = [];
+    const updateSpy = vi.spyOn(store, 'updateSession');
+    adapter.on('sessionStatus', (_sid, status) => statuses.push(status));
+
+    await expect(adapter.continueSession(session.id, 'hello')).rejects.toBe(eacces);
+    expect(updateSpy).toHaveBeenLastCalledWith(session.id, { status: CoworkSessionStatusValue.Error });
+    expect(statuses).toEqual([CoworkSessionStatusValue.Running, CoworkSessionStatusValue.Error]);
   });
 });

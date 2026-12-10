@@ -71,6 +71,7 @@ function attestedContext(message, ids, originalInputs) {
     case 'working-directory': return true;
     case 'model-selection':
     case 'repeat-tool-reminder': return source.form === 'notice' && typeof source.summary === 'string';
+    case 'lobsterai-output-continuation': return message.role === 'user' && typeof source.withoutText === 'boolean';
     default: return false;
   }
 }
@@ -117,6 +118,40 @@ function matchesJobNotice(message, jobId) {
     && typeof message.content[0].text === 'string' && message.content[0].text.includes(jobId);
 }
 
+// 17-continue-truncated-step.cjs synchronously injects one next-step notice
+// immediately after a max-tokens assistant/message. Older journals wrote it
+// before plugin:lobsterai/passive-context attestation was added.
+const OUTPUT_CONTINUATION_TEXT = 'Your previous response reached its output limit. Continue the original task from the cutoff. '
+  + 'Use existing results, avoid repeating text or completed actions, and give the answer or take the next concrete step.';
+
+function hasMaxTokensFinish(data) {
+  if (data?.interrupted || !Array.isArray(data?.stream)) return false;
+  let lastFinish;
+  for (const record of data.stream) {
+    if (record?.type === 'chunk' && record.chunk?.type === 'finish') lastFinish = record.chunk.reason?.kind;
+  }
+  return lastFinish === 'max-tokens';
+}
+
+function assistantMessageWithoutText(data) {
+  const content = data?.message?.content;
+  if (!Array.isArray(content)) return undefined;
+  return !content.some(block => block?.type === 'text' && typeof block.text === 'string' && block.text.trim().length > 0);
+}
+
+function matchesContinuationNotice(message, withoutText) {
+  return typeof withoutText === 'boolean' && typeof message?.id === 'string' && message.id.length > 0
+    && message.role === 'user' && message.source?.kind === 'lobsterai-output-continuation'
+    && message.source.rpcId === undefined && message.source.withoutText === withoutText
+    && message.content?.length === 1 && message.content[0]?.type === 'text'
+    && message.content[0].text === OUTPUT_CONTINUATION_TEXT;
+}
+
+function isVerifiedContinuation(message, continuationNotices) {
+  return typeof message?.id === 'string' && continuationNotices.has(message.id)
+    && matchesContinuationNotice(message, continuationNotices.get(message.id));
+}
+
 function parseSendMessageTarget(raw) {
   let args = raw;
   if (typeof raw === 'string') {
@@ -137,7 +172,8 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   const policyNotices = new Map();
   const registeredJobs = new Set();
   const jobNotices = new Map();
-  let policyName, expectedNotice, expectedJobNotice;
+  const continuationNotices = new Map();
+  let policyName, expectedNotice, expectedJobNotice, expectedContinuation;
   let policyNoticeInTurn = false;
   const activeChildren = new Set();
   const queuedSettlements = new Map();
@@ -193,6 +229,11 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       sharedTurn = true;
       foreignInput = true;
     }
+    if (continuationNotices.has(message.id)) {
+      if (matchesContinuationNotice(message, continuationNotices.get(message.id))) return;
+      sharedTurn = true;
+      foreignInput = true;
+    }
     if (claimedMessages.has(message.id)) return;
     claimedMessages.add(message.id);
     if (owns(message)) {
@@ -231,6 +272,12 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       jobNotices.set(data.inserted[0].id, expectedJobNotice.jobId);
     }
     expectedJobNotice = undefined;
+    if (!inherited && expectedContinuation && expectedContinuation.seq === seq && type === 'agent/inbox/spliced'
+      && data.target === 'next-step' && !data.removedCount && data.inserted?.length === 1
+      && matchesContinuationNotice(data.inserted[0], expectedContinuation.withoutText)) {
+      continuationNotices.set(data.inserted[0].id, expectedContinuation.withoutText);
+    }
+    expectedContinuation = undefined;
     if (type === 'approval/policy') {
       const next = approvalPolicyNames.get(data.policy);
       if (!inherited && policyName && next && next !== policyName) {
@@ -242,6 +289,9 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
     } else if (type === 'job/settled' && typeof data?.jobId === 'string' && registeredJobs.has(data.jobId)) {
       registeredJobs.delete(data.jobId);
       if (!inherited) expectedJobNotice = { seq: seq + 1, jobId: data.jobId };
+    } else if (!inherited && openTurn !== null && type === 'assistant/message' && data?.turn === openTurn && hasMaxTokensFinish(data)) {
+      const withoutText = assistantMessageWithoutText(data);
+      if (typeof withoutText === 'boolean') expectedContinuation = { seq: seq + 1, withoutText };
     }
     const replacement = isCompactionReplacement(event, previous);
     previous = inherited ? undefined : event;
@@ -395,7 +445,9 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   const localTurn = desktopStop && accepted && openTurn !== null && !ambiguousChildren && !foreignInput
     && (ownedTurn === openTurn || consumedLocalSteer) && (!sharedTurn || !turnChildren.size);
   const mayCancelChildren = (!policyNoticeInTurn || localTurn) && !ambiguousChildren && !sharedTurn && (openTurn === null || openTurn === ownedTurn)
-    && !queued.some(message => !attestedContext(message, passiveIds, originalInputs) && !owns(message)
+    && !queued.some(message => !attestedContext(message, passiveIds, originalInputs)
+      && !isVerifiedContinuation(message, continuationNotices)
+      && !owns(message)
       && !isAuthorizedSettlement(message, true)
       && !isAuthorizedRelay(message, true));
   const unsettledChildren = !localTurn && openTurn === null && queued.length === 0 && !ambiguousChildren && !sharedTurn
@@ -423,7 +475,9 @@ function inspectChildJournal(events, header, parentId, interaction, inheritedCou
   let pendingCall = false;
   const children = new Set();
   const contextIds = new Map();
+  const continuationNotices = new Map();
   const queues = { 'next-turn': [], 'next-step': [] };
+  let expectedContinuation;
   for (const event of events) {
     if (trackQueues && event.type === 'agent/inbox/spliced') {
       const queue = queues[event.data.target];
@@ -434,6 +488,12 @@ function inspectChildJournal(events, header, parentId, interaction, inheritedCou
       queue.splice(event.data.start, count, ...event.data.inserted);
     }
     if (typeof event.seq === 'number' && event.seq < inheritedCount) continue;
+    if (expectedContinuation && event.seq === expectedContinuation.seq && event.type === 'agent/inbox/spliced'
+      && event.data.target === 'next-step' && !event.data.removedCount && event.data.inserted?.length === 1
+      && matchesContinuationNotice(event.data.inserted[0], expectedContinuation.withoutText)) {
+      continuationNotices.set(event.data.inserted[0].id, expectedContinuation.withoutText);
+    }
+    expectedContinuation = undefined;
     rememberContext(event, contextIds);
     if (event.type === 'turn/start') {
       if (open || continuation && !receivedSettlement) return null;
@@ -441,6 +501,10 @@ function inspectChildJournal(events, header, parentId, interaction, inheritedCou
       open = true; started = true; receivedSettlement = false; pendingCall = false;
     }
     if (event.type === 'turn/end') open = false;
+    if (open && event.type === 'assistant/message' && typeof event.seq === 'number' && hasMaxTokensFinish(event.data)) {
+      const withoutText = assistantMessageWithoutText(event.data);
+      if (typeof withoutText === 'boolean') expectedContinuation = { seq: event.seq + 1, withoutText };
+    }
     if (event.type === 'subagent/catalog') {
       if (!open || event.data.mode === 'external' || typeof event.data.childId !== 'string') return null;
       children.add(event.data.childId);
@@ -452,7 +516,8 @@ function inspectChildJournal(events, header, parentId, interaction, inheritedCou
       && (event.data.callId ?? event.data.message?.toolCallId ?? event.data.message?.callId) === interaction.callId) pendingCall = false;
     const messages = event.type === 'agent/inbox/spliced' ? event.data.inserted : event.type === 'user/message' ? [event.data] : [];
     for (const message of messages) {
-      if (attestedContext(message, contextIds) || event.type === 'user/message' && isStepContext(message.source)) continue;
+      if (attestedContext(message, contextIds) || isVerifiedContinuation(message, continuationNotices)
+        || event.type === 'user/message' && isStepContext(message.source)) continue;
       if (message.source?.kind === 'subagent-settled' && children.has(message.source.senderSessionId)) {
         if (open && event.type === 'user/message') receivedSettlement = true;
         continue;
