@@ -50,6 +50,7 @@ export const RemoteConnectionReason = {
   Connecting: 'connecting', Reconnecting: 'reconnecting', Disabled: 'disabled', SignedOut: 'signed_out',
   ServerUpgradeRequired: 'server_upgrade_required', ServerUnavailable: 'server_unavailable',
   DeviceUnavailable: 'device_unavailable', WorkspaceUnavailable: 'workspace_unavailable',
+  LocalRecovery: 'local_recovery',
 } as const;
 export type RemoteConnectionReasonValue = typeof RemoteConnectionReason[keyof typeof RemoteConnectionReason];
 export const RemoteInitializationFailure = {

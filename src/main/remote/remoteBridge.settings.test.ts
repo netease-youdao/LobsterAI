@@ -14,6 +14,7 @@ import { RemoteApiError, RemoteBridge } from './remoteBridge';
 import { disableIntentKey, disableRemoteBeforeInitialization, readRemoteDisableIntent } from './remoteDisableIntent';
 import { collectRemoteDisplayHealth, RemoteDisplayHealthStatus } from './remoteDisplayHealth';
 import { RemotePublicationKind } from './remotePublicationOrigins';
+import { RemoteSecurityJournalError } from './remoteSecurityJournal';
 import { readRemoteStartupPreference } from './remoteStartupPreference';
 import { RemoteStore } from './remoteStore';
 import { RemoteSyncTargetStore } from './remoteSyncTargetStore';
@@ -948,5 +949,36 @@ describe('remote error recovery', () => {
 
     const filtered = bridge.listPublishableSettingsAgents(() => rawAgents);
     expect(filtered.map((item: { agentId: string }) => item.agentId)).toEqual([AgentId.Main, 'synced-custom']);
+  });
+
+  it('reports local recovery instead of server unavailable on RemoteSecurityJournalError and retries security recovery on reconnect', async () => {
+    const { bridge, store, deps } = fixture();
+    store.setSecurityRecoveryRequired(true);
+    let recovered = false;
+    const recover = vi.fn(async () => {
+      recovered = true;
+      store.setSecurityRecoveryRequired(false);
+    });
+    (deps as any).security = {
+      available: vi.fn(async () => {
+        if (!recovered) throw new RemoteSecurityJournalError('Missing current security anchor');
+      }),
+      recover,
+      commit: vi.fn(),
+    };
+
+    await bridge.tick();
+    expect(bridge.state()).toMatchObject({
+      connected: false,
+      error: undefined,
+      errorCode: undefined,
+      connectionReason: RemoteConnectionReason.LocalRecovery,
+    });
+
+    await bridge.configure({ retry: true });
+    expect(recover).toHaveBeenCalledTimes(1);
+    await bridge.tick();
+    expect(bridge.state().connectionReason).not.toBe(RemoteConnectionReason.LocalRecovery);
+    expect(bridge.state().connectionReason).not.toBe(RemoteConnectionReason.ServerUnavailable);
   });
 });

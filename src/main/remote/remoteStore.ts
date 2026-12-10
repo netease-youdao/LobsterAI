@@ -18,7 +18,7 @@ import { type RemoteArtifactProjection,remoteArtifactReasons } from './remoteArt
 import { initializeAvailabilityProjectionSources, initializeAvailabilitySource, markAvailabilityControl, touchAvailabilityControl } from './remoteAvailabilitySource';
 import type { InboxEntry } from './remoteBridge';
 import { replaceCoreTrigger } from './remoteCoreTriggers';
-import { RemoteDatabaseHealth } from './remoteDatabaseHealth';
+import { REMOTE_EXECUTION_HEALTH_TABLES, RemoteDatabaseHealth } from './remoteDatabaseHealth';
 import { RemoteDeletionSyncKind } from './remoteDeletionSyncPolicy';
 import { hasRemoteDeletionAdoption, initializeRemoteDeletionSync, isRemoteDeletionSettled, reconcileRemoteDeletionSync, type RemoteDeletionSyncContext } from './remoteDeletionSyncState';
 import { ensureRecentDesktopInputJobs } from './remoteDesktopInputJobs';
@@ -254,7 +254,8 @@ export class RemoteStore {
   constructor(readonly db: Database.Database, private readonly options: { deferredProjection?: boolean; restoreRuns?: boolean; projectionWorkerPath?: string; deferSynchronization?: boolean; canReadAnonymousSession?(id: string, actor: RemoteOwner | null): boolean } = {}) {
     this.publicationOrigins = new RemotePublicationOrigins(db);
     this.history = new RemoteHistoryStore(this);
-    this.databaseHealth = options.deferredProjection && db.name !== ':memory:' && options.restoreRuns !== false ? new RemoteDatabaseHealth(db.name) : null;
+    this.databaseHealth = options.deferredProjection && db.name !== ':memory:' && options.restoreRuns !== false
+      ? new RemoteDatabaseHealth(db.name, { tables: REMOTE_EXECUTION_HEALTH_TABLES }) : null;
     // Core ownership, execution, ACK/identity and source revisions migrate atomically.
     // A failed core migration must never leave an apparently usable half-upgraded store.
     db.transaction(() => {

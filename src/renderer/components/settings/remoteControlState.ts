@@ -54,6 +54,7 @@ export function remoteConnectionDescription(state: RemoteSettingsState | null): 
     [RemoteConnectionReason.ServerUnavailable]: 'remoteUnavailable',
     [RemoteConnectionReason.DeviceUnavailable]: 'remoteDeviceUnavailable',
     [RemoteConnectionReason.WorkspaceUnavailable]: 'remoteWorkspaceUnavailable',
+    [RemoteConnectionReason.LocalRecovery]: 'remoteLocalRecoveryPending',
   };
   return reasons[state.connectionReason ?? ''] ?? 'remoteOffline';
 }
@@ -86,6 +87,7 @@ export function remoteConnectionFailure(state: RemoteSettingsState | null): stri
   if (state.errorCode === 47021) return 'remoteRegistrationLimit';
   if (state.connectionReason === RemoteConnectionReason.ServerUpgradeRequired) return 'remoteServerUpgradeRequired';
   if (state.connectionReason === RemoteConnectionReason.DeviceUnavailable) return 'remoteDeviceUnavailable';
+  if (state.connectionReason === RemoteConnectionReason.LocalRecovery) return 'remoteLocalRecoveryPending';
   if (state.error || state.errorCode || state.connectionReason === RemoteConnectionReason.ServerUnavailable) return 'remoteUnavailable';
   if (state.agentCatalogSyncStatus === RemoteSyncStatus.Error) return 'remoteAgentCatalogSyncFailed';
   if (state.syncHealth?.lanes?.control === RemoteSyncLaneStatus.Backoff

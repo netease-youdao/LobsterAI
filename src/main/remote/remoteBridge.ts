@@ -75,6 +75,7 @@ import { isRecoveryDependencyFailure, RemoteRecoveryDependency } from './remoteR
 import type { RegistrationIdentities, RemoteRegistrationIdentity } from './remoteRegistrationIdentity';
 import { RemoteReplyTransport } from './remoteReplyTransport';
 import { RemoteSyncStateError, retentionSequence } from './remoteRetention';
+import { RemoteSecurityJournalError } from './remoteSecurityJournal';
 import { RemoteSessionDeletionClient, type SessionDeletionDependencies } from './remoteSessionDeletionClient';
 import { hasExplicitCloudSyncStartupPreference, readCloudSyncStartupPreference, saveCloudSyncStartupPreference } from './remoteStartupPreference';
 import { type ProjectionRecord, RemoteStore, type SyncRow } from './remoteStore';
@@ -133,7 +134,7 @@ export interface BridgeDependencies {
   registrationIdentities?: RegistrationIdentities;
   createSocket?(url: string): RemoteSocket;
   deletion?: Pick<SessionDeletionDependencies, 'service' | 'runtime' | 'reconcileStop'>;
-  security?: { available(): Promise<void>; commit<T>(operationId: string, operation: unknown, apply: () => T): Promise<T> };
+  security?: { available(): Promise<void>; recover?(): Promise<void>; commit<T>(operationId: string, operation: unknown, apply: () => T): Promise<T> };
   input?: { models: RemoteModelCatalog; preparations: InputPreparationService; refreshSessionModel?(sessionId: string): void };
   files?: Pick<RemoteFileSyncDependencies, 'cacheRoot' | 'access' | 'recordArtifact'>;
   getAgentDefaultInput?(owner: RemoteOwner, deviceId: string, agentId: string): RemoteAgentCatalogItem['defaultInput'];
@@ -468,6 +469,7 @@ export class RemoteBridge {
       ensure: async () => {
         this.ensureAccount();
         if (!this.owner) throw new Error('Sign in before managing connections');
+        if (this.deps.security) await this.deps.security.available();
         await this.ensureRegistration();
         if (Date.now() - this.lastCapabilityCheck > 45000) await this.refreshCapabilities();
         return this.connectionManagement || this.connectionManagementKnown;
@@ -645,18 +647,20 @@ export class RemoteBridge {
       if (this.stopped || !this.owner || !sameOwner(this.owner, this.displayOwner()) || this.accountRoute !== this.deps.getApiBaseUrl()
         || this.accountRouteEpoch !== (this.deps.getRouteEpoch?.() ?? 0)) return null;
     } catch { return null; }
-    return JSON.stringify([this.accountGeneration, this.accountRoute, this.owner, this.targetId, this.registration?.deviceId,
-      this.remoteEnvironment(), this.syncPaused(), this.deps.store.needsSecurityRecovery(),
+    const activeTargetId = this.admissionDeferred ? null : this.targetId;
+    return JSON.stringify([this.accountGeneration, this.accountRoute, this.owner, activeTargetId, this.registration?.deviceId,
+      this.remoteEnvironment(), this.syncPaused(), this.deps.store.needsSecurityRecovery(), this.admissionDeferred,
       this.displaySettings?.key === this.displaySettingsKey() ? this.displaySettings.value.enabled : null,
       this.capabilitySnapshot?.capabilities?.includes('sync_recovery_v3') === true]);
   }
   private displayInput(): RemoteDisplayHealthInput | null {
     if (!this.displayKey() || !this.owner) return null;
     const enabled = this.displaySettings?.key === this.displaySettingsKey() ? this.displaySettings.value.enabled : true;
-    return { database: this.deps.store.db.name, owner: this.owner, target: this.remoteEnvironment(), targetId: this.targetId,
+    const activeTargetId = this.admissionDeferred ? null : this.targetId;
+    return { database: this.deps.store.db.name, owner: this.owner, target: this.remoteEnvironment(), targetId: activeTargetId,
       deviceId: this.registration?.deviceId ?? null,
-      availabilityScope: this.targetId && this.registration && enabled && !this.syncPaused() && !this.deps.store.needsSecurityRecovery()
-        ? `${this.targetId}:${this.owner.userId}:${this.owner.scopeKey}:${this.registration.deviceId}` : null,
+      availabilityScope: activeTargetId && this.registration && enabled && !this.syncPaused() && !this.deps.store.needsSecurityRecovery()
+        ? `${activeTargetId}:${this.owner.userId}:${this.owner.scopeKey}:${this.registration.deviceId}` : null,
       historySupported: this.capabilitySnapshot?.capabilities?.includes('sync_recovery_v3') === true,
       settingsKey: this.settingsKey(), controlsKey: this.controlKey(), nameKey: this.nameKey(), catalogFailureKey: this.catalogFailureKey() };
   }
@@ -963,6 +967,12 @@ export class RemoteBridge {
         });
         this.publishedCatalogRevision = -1; this.lastAgentCatalogCheck = 0; this.lastCapabilityCheck = 0;
         if (this.admissionDeferred) this.registration = null;
+        if (this.deps.store.needsSecurityRecovery() && this.deps.security?.recover) {
+          void this.deps.security.recover().then(
+            () => { if (!this.stopped) { this.retryAfter = 0; this.transportRetryAt = 0; this.schedule(0); } },
+            (): void => undefined,
+          );
+        }
         this.disconnect();
       }
     }
@@ -1223,6 +1233,7 @@ export class RemoteBridge {
         if (!this.controls().length && !readRemoteDisableIntent(this.deps.store, owner, this.accountRoute)) return;
         if (this.deps.security) await this.deps.security.available();
         if (signal.aborted) return;
+        if (this.connectionReason === RemoteConnectionReason.LocalRecovery) this.connectionReason = RemoteConnectionReason.Connecting;
         await this.ensureRegistration();
         if (signal.aborted) return;
         if (this.admissionDeferred) {
@@ -1243,6 +1254,7 @@ export class RemoteBridge {
       if (this.isRemoteControlActive()) this.agentSettings?.tick();
       if (this.deps.security) await this.deps.security.available();
       if (signal.aborted) return;
+      if (this.connectionReason === RemoteConnectionReason.LocalRecovery) this.connectionReason = RemoteConnectionReason.Connecting;
       if (!owner || this.suspended && !this.connectionRemoved) { this.backoff = 5000; return; }
       if (Date.now() < this.retryAfter) { if (this.syncPaused()) await this.reconcilePaused(); this.backoff = this.retryAfter - Date.now(); return; }
       if (this.targetId && !this.settings().enabled && !this.controls().length && !this.deps.store.get(this.nameKey())) { this.backoff = 30000; return; }
@@ -1512,6 +1524,14 @@ export class RemoteBridge {
     }
   }
   private recordConnectionFailure(error: unknown): void {
+    if (error instanceof RemoteSecurityJournalError) {
+      this.errorRequestKey = undefined;
+      this.errorCode = undefined;
+      this.error = undefined;
+      if (this.connectionRemoved) this.connectionReason = RemoteConnectionReason.Removed;
+      else if (this.connectionReason !== RemoteConnectionReason.ServerUpgradeRequired) this.connectionReason = RemoteConnectionReason.LocalRecovery;
+      return;
+    }
     this.errorRequestKey = error !== null && typeof error === 'object' ? this.requestErrorKeys.get(error) : undefined;
     this.errorCode = error instanceof RemoteApiError ? error.code : undefined;
     this.error = error instanceof RemoteApiError ? `${error.code}: ${error.message}` : 'Remote connection is temporarily unavailable';

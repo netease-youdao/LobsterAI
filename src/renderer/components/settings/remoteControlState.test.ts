@@ -162,6 +162,8 @@ describe('connection failure feedback', () => {
     expect(remoteConnectionFailure({ ...failed, errorCode: 47013 })).toBe('remoteCredentialInvalid');
     expect(remoteConnectionFailure({ ...failed, error: 'private network details' })).toBe('remoteUnavailable');
     expect(remoteConnectionFailure({ ...failed, connectionReason: RemoteConnectionReason.ServerUnavailable })).toBe('remoteUnavailable');
+    expect(remoteConnectionFailure({ ...failed, connectionReason: RemoteConnectionReason.LocalRecovery })).toBe('remoteLocalRecoveryPending');
+    expect(remoteConnectionDescription({ ...failed, connectionReason: RemoteConnectionReason.LocalRecovery })).toBe('remoteLocalRecoveryPending');
   });
 
   test('credential failure wins over a reconnecting label and never exposes raw server data', () => {

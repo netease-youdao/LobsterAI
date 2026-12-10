@@ -756,6 +756,11 @@ describe('hasCloudSyncAttention', () => {
     expect(hasCloudSyncAttention(connectedState({
       connected: false,
       connectionStatus: RemoteConnectionStatus.Offline,
+      connectionReason: RemoteConnectionReason.LocalRecovery,
+    }), null)).toBe(false);
+    expect(hasCloudSyncAttention(connectedState({
+      connected: false,
+      connectionStatus: RemoteConnectionStatus.Offline,
       connectionReason: RemoteConnectionReason.Reconnecting,
     }), null)).toBe(false);
     expect(hasCloudSyncAttention(connectedState({
