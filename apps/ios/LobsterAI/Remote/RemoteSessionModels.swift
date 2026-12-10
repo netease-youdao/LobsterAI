@@ -3220,6 +3220,8 @@ struct RemoteConversationStatusNotice: Equatable {
     var isInformational = false
     var terminalRunID: String? = nil
 
+    var stoppedTurnUsage: RemoteTurnUsage? = nil
+
     /// Only the response immediately before this notice can use it as its result.
     func concludes(_ response: [RemoteMessageItem], latestUser: RemoteMessage?) -> Bool {
         guard let terminalRunID else { return false }
@@ -4005,6 +4007,11 @@ enum RemoteActivityPresentation {
         )
     }
 
+    private static func stoppedTurnUsage(_ run: RemoteSessionRun?, messages: [RemoteMessageItem]) -> RemoteTurnUsage? {
+        guard let run, let user = latestUserMessage(in: messages), user.runId == run.runId else { return nil }
+        return user.turnUsage
+    }
+
     private static func hasVisibleRunError(run: RemoteSessionRun, messages: [RemoteMessageItem]) -> Bool {
         messages.contains { item in
             guard case .message(let message) = item,
@@ -4033,7 +4040,7 @@ enum RemoteActivityPresentation {
         case "已停止":
             if let run = session.run, hasVisibleRunError(run: run, messages: messages) { return nil }
             return .init(title: "本次任务已停止", detail: "已生成的内容已保留。", isInformational: true,
-                         terminalRunID: session.run?.runId)
+                         terminalRunID: session.run?.runId, stoppedTurnUsage: stoppedTurnUsage(session.run, messages: messages))
         case "待确认", "待回答":
             guard let run = session.run else { return nil }
             let hasAction = approvals.contains { $0.runId == run.runId && $0.isPendingForDisplay }

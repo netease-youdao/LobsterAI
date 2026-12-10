@@ -16,6 +16,22 @@ class RemoteActivityLayoutTest {
         RemoteContentBlock(type, text, null, id, if (type.startsWith("tool_")) id else null, name)
     private fun message(id: String, blocks: List<RemoteContentBlock>) =
         RemoteMessageItem(id, "1", "1", "assistant", "", false, blocks, "complete")
+    @Test fun stoppedTurnUsesOneFooterEvenWithoutAnAnswer() {
+        val user = message("user", emptyList()).copy(role = "user", runId = "run")
+        val thought = message("thinking", listOf(block("thinking", "work"))).copy(runId = "run")
+        val answer = message("answer", listOf(block("markdown", "text", text = "Done"))).copy(runId = "run")
+        val notice = RemoteRunFailureNotice("", null, terminalRunId = "run")
+        fun anchor(vararg replies: RemoteMessageItem, owner: RemoteMessageItem = user): RemoteMessageItem? {
+            val entries = listOf(RemoteConversationEntry.Message(owner)) + if (replies.isEmpty()) emptyList()
+                else listOf(RemoteConversationEntry.Response(replies.toList()))
+            return RemoteActivityLayout.stoppedFooterAnchor(entries, notice, owner, emptyList())
+        }
+        assertSame(thought, anchor(thought))
+        assertSame(user, anchor())
+        assertNull(anchor(thought, answer))
+        assertNull(anchor(thought, owner = user.copy(runId = "other")))
+    }
+
     @Test fun weatherOrderPairsOutOfOrderOutputsAndDoesNotSplitOnEmptyText() {
         val command = block("tool_input", "command", "exec")
         val automation = block("tool_input", "automation", "automations")

@@ -7269,6 +7269,11 @@ class MainActivity : ComponentActivity() {
                 remoteClient?.controlCapabilities, remotePendingSend, currentRun?.status)
                 ?: if (remoteClient?.hasServerClock != true) "正在同步服务器时间" else null
         val isStoppingRun = hasStopRequest || currentRun?.status == "cancelling"
+        val stoppedNotice = statusNotice?.takeIf { session.runStatus == "cancelled" && !isStoppingRun }
+        val stoppedAnchor = remember(entries, stoppedNotice, latestActivityUser, remoteTools) {
+            stoppedNotice?.let { RemoteActivityLayout.stoppedFooterAnchor(entries, it, latestActivityUser, remoteTools) }
+        }
+        val lastTranscriptEntry = entries.lastOrNull { it.messageIds.isNotEmpty() }
         val hasConnectionIssue = !networkAvailable || detailDevice?.isOnline != true
         val hasActiveRun = currentRun != null && currentRun.status !in setOf("succeeded", "failed", "cancelled", "interrupted")
         val showUnavailableControlNotice = !isOptimisticCreate && (statusNotice == null || detailDevice?.isSyncOnly != true) && activityInterruption == null &&
@@ -7723,7 +7728,7 @@ class MainActivity : ComponentActivity() {
                         )
                         is RemoteConversationEntry.Response -> Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             val responseBlocks = entry.values.flatMap { owner -> owner.blocks.map { RemoteResponseBlock(owner.id, it) } }
-                            val terminalNotice = entry == entries.lastOrNull { it.messageIds.isNotEmpty() } &&
+                            val terminalNotice = entry == lastTranscriptEntry &&
                                 statusNotice?.concludes(entry.values, latestActivityUser) == true
                             val inProgress = !terminalNotice && RemoteActivityPresentation.isActive(entry.values, session, latestActivityUser, continuation)
                             val live = allowsLiveActivity && inProgress
@@ -7761,7 +7766,9 @@ class MainActivity : ComponentActivity() {
                             RemoteActivityLayout.footerMessage(partition.visible, inProgress)?.let { last ->
                                 RemoteConversationMessage(last, session.id, responseBlocks = responseBlocks,
                                     suppressedBlocks = last.blocks.map { RemoteResponseBlock(last.id, it) }.toSet(),
-                                    responseIsActive = inProgress, activityAvailable = false)
+                                    responseIsActive = inProgress, activityAvailable = false,
+                                    remoteUsage = if (stoppedNotice?.concludes(entry.values, latestActivityUser) == true)
+                                        RemoteTaskCredits.responseUsage(entry.values, remoteTurnCredits) else null)
                             }
                             if (live) {
                                 val tail = sections.lastOrNull()
@@ -7782,6 +7789,12 @@ class MainActivity : ComponentActivity() {
 
                         }
                         is RemoteConversationEntry.Tools -> RemoteToolGroup(entry)
+                    }
+                    if (stoppedAnchor != null && entry == lastTranscriptEntry) {
+                        val copyText = if (stoppedAnchor.role == "assistant") RemoteConversationTimeline.copyText(stoppedAnchor) else ""
+                        ConversationMessageFooter(stoppedAnchor, copyText, timestamp = session.runFinishedAt ?: stoppedAnchor.createdAt,
+                            model = stoppedAnchor.modelDisplayName ?: latestActivityUser?.modelDisplayName,
+                            usage = latestActivityUser?.turnUsage)
                     }
                 }
                 optimistic?.let { pending ->
@@ -7806,7 +7819,7 @@ class MainActivity : ComponentActivity() {
                 }
                 // Keep control feedback below the current turn, including local
                 // placeholders that have not reached the server message list yet.
-                if (statusNotice != null && currentRun?.status != "reconciling" && !isStoppingRun) {
+                if (statusNotice != null && stoppedNotice == null && currentRun?.status != "reconciling" && !isStoppingRun) {
                     item(key = "run-status-notice") {
                         RemoteConversationStatusNotice(L10n.source(statusNotice.title),
                             L10n.source(statusNotice.detail.orEmpty()), informational = statusNotice.informational)
@@ -8042,6 +8055,7 @@ class MainActivity : ComponentActivity() {
         userAttachments: (@Composable () -> Unit)? = null,
         onCloudShare: (() -> Unit)? = null,
         cloudCredits: TurnCreditsDisplay? = null,
+        remoteUsage: RemoteTurnUsage? = null,
     ) {
         if (message.role == "user" && !message.isReference) {
             val attachments = message.blocks.filter { it.type == "attachment" || it.type == "artifact" }
@@ -8106,43 +8120,53 @@ class MainActivity : ComponentActivity() {
             if (showFooter && !responseIsActive && message.role == "assistant" && !message.isReference) {
                 val copyText = RemoteConversationTimeline.copyText(message)
                 if (copyText.isNotEmpty()) {
-                    Row(Modifier.fillMaxWidth().padding(top = MessageFooterLayout.TopPadding), verticalAlignment = Alignment.CenterVertically) {
-                        if (RemoteSessionReadState.instant(message.createdAt) != null) {
-                            Text(RemoteConversationTimeline.messageTime(message.createdAt),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant, style = LobsterTypography.Caption, maxLines = 1)
-                            Spacer(Modifier.width(9.dp))
-                        }
-                        val creditsEnabled = desktopActions && remoteClient?.controlCapabilities?.let {
-                            it.projectionVersion == 6 && "task_credits_v1" in it.capabilities
-                        } == true && remoteSnapshot?.items.orEmpty().any { it.id == selectedSession?.deviceId && it.hasReadAccess && "task_credits_v1" in it.capabilities }
-                        val copied = copiedRemoteMessageId == message.id
-                        IconButton(onClick = { copyConversationMessage(message.id, copyText) },
-                            modifier = Modifier.size(width = MessageFooterLayout.ButtonWidth, height = MessageFooterLayout.ButtonHeight)) {
-                            LobsterIcon(if (copied) LobsterIconName.Check else LobsterIconName.Copy, MessageFooterLayout.IconSize,
-                                contentDescription = if (copied) "已复制" else "复制回复",
-                                tint = if (copied) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        val shareRows = if (desktopActions) conversationShareRows else emptyList()
-                        if (onCloudShare != null || (desktopActions && shareRows.any { it.eligible && it.messages.any { owner -> owner.id == message.id } })) {
-                            IconButton(onClick = onCloudShare ?: {
-                                selectedSession?.let { session ->
-                                    recordNavigation("conversation_share", "conversation")
-                                    conversationShareRequest = ConversationShareRequest(session, shareRows,
-                                        ConversationShareSelection.defaults(shareRows, message.id))
-                                }
-                                Unit
-                            }, modifier = Modifier.size(width = MessageFooterLayout.ButtonWidth, height = MessageFooterLayout.ButtonHeight)) {
-                                LobsterIcon(LobsterIconName.ShareForward, MessageFooterLayout.IconSize,
-                                    contentDescription = t("分享"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-                        ConversationFooterDetails(message.id, message.modelDisplayName,
-                            usage = remoteTurnCredits[message.id].takeIf { creditsEnabled },
-                            credits = cloudCredits)
-                    }
+                    ConversationMessageFooter(message, copyText, desktopActions = desktopActions,
+                        onCloudShare = onCloudShare, cloudCredits = cloudCredits, usage = remoteUsage ?: remoteTurnCredits[message.id])
                 }
             }
+        }
+    }
+
+    @Composable
+    private fun ConversationMessageFooter(
+        message: RemoteMessageItem, copyText: String, usage: RemoteTurnUsage?,
+        timestamp: String = message.createdAt, model: String? = message.modelDisplayName,
+        desktopActions: Boolean = true, onCloudShare: (() -> Unit)? = null, cloudCredits: TurnCreditsDisplay? = null,
+    ) {
+        Row(Modifier.fillMaxWidth().padding(top = MessageFooterLayout.TopPadding), verticalAlignment = Alignment.CenterVertically) {
+            if (RemoteSessionReadState.instant(timestamp) != null) {
+                Text(RemoteConversationTimeline.messageTime(timestamp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = LobsterTypography.Caption, maxLines = 1)
+                Spacer(Modifier.width(9.dp))
+            }
+            val creditsEnabled = desktopActions && remoteClient?.controlCapabilities?.let {
+                it.projectionVersion == 6 && "task_credits_v1" in it.capabilities
+            } == true && remoteSnapshot?.items.orEmpty().any { it.id == selectedSession?.deviceId && it.hasReadAccess && "task_credits_v1" in it.capabilities }
+            val copied = copiedRemoteMessageId == message.id
+            IconButton(onClick = { copyConversationMessage(message.id, copyText) }, enabled = copyText.isNotEmpty(),
+                modifier = Modifier.size(width = MessageFooterLayout.ButtonWidth, height = MessageFooterLayout.ButtonHeight)) {
+                LobsterIcon(if (copied) LobsterIconName.Check else LobsterIconName.Copy, MessageFooterLayout.IconSize,
+                    contentDescription = if (copied) "已复制" else "复制回复",
+                    tint = if (copied) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            val shareRows = if (desktopActions) conversationShareRows else emptyList()
+            if (onCloudShare != null || (desktopActions && shareRows.any { it.eligible && it.messages.any { owner -> owner.id == message.id } })) {
+                IconButton(onClick = onCloudShare ?: {
+                    selectedSession?.let { session ->
+                        recordNavigation("conversation_share", "conversation")
+                        conversationShareRequest = ConversationShareRequest(session, shareRows,
+                            ConversationShareSelection.defaults(shareRows, message.id))
+                    }
+                    Unit
+                }, modifier = Modifier.size(width = MessageFooterLayout.ButtonWidth, height = MessageFooterLayout.ButtonHeight)) {
+                    LobsterIcon(LobsterIconName.ShareForward, MessageFooterLayout.IconSize,
+                        contentDescription = t("分享"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            ConversationFooterDetails(message.id, model,
+                usage = usage.takeIf { creditsEnabled },
+                credits = cloudCredits)
         }
     }
 

@@ -181,6 +181,23 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertTrue(RemoteTurnUsagePlacement.byAssistantID([.message(user), reference, .message(message("c", "3", "assistant"))]).isEmpty)
     }
 
+    func testStoppedNoticeReadsOnlyItsOwnUserMessageUsage() throws {
+        var user = try activityFixture(id: "u", ordinal: "1", role: "user", runId: "r1")
+        user.turnUsage = RemoteTurnUsage(schemaVersion: 1, source: "desktop_ledger_snapshot", status: "settled",
+            billingScope: "personal", displayCreditsUsed: "0.74", requestCount: 1, failedRequestCount: 0,
+            mediaPending: false, updatedAt: "2026-12-10T06:41:40Z")
+        let stopped = try noticeSession("cancelled")
+        func notice(_ messages: [RemoteMessageItem]) -> RemoteConversationStatusNotice? {
+            RemoteActivityPresentation.conversationStatusNotice(session: stopped, messages: messages, approvals: [], questions: [])
+        }
+        XCTAssertEqual(notice([.message(user)])?.stoppedTurnUsage?.displayCreditsUsed, "0.74")
+        var other = try activityFixture(id: "next", ordinal: "2", role: "user", runId: "other")
+        other.turnUsage = user.turnUsage
+        XCTAssertNil(notice([.message(user), .message(other)])?.stoppedTurnUsage)
+        user.turnUsage = nil
+        XCTAssertNil(notice([.message(user)])?.stoppedTurnUsage)
+    }
+
     func testModelDisplayIDIsOptionalAndSurvivesCatalogCacheWithoutChangingExecution() throws {
         let legacy = #"{"modelRef":"opaque-ref","version":"3","source":"custom","displayName":"快速","providerLabel":"custom","available":true,"inputCapabilities":{"text":true,"image":true,"toolCalling":true},"thinking":{"options":["off","high"],"default":"off"}}"#
         let decoder = JSONDecoder()
