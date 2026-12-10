@@ -58,7 +58,6 @@ import {
 } from './dsh/pluginViewModel';
 import Cog6ToothIcon from './icons/Cog6ToothIcon';
 import ComposeIcon from './icons/ComposeIcon';
-import RemoteControlIcon from './icons/RemoteControlIcon';
 import SidebarAutomationIcon from './icons/SidebarAutomationIcon';
 import SidebarExpertIcon from './icons/SidebarExpertIcon';
 import SidebarLibraryIcon from './icons/SidebarLibraryIcon';
@@ -67,10 +66,17 @@ import TrashIcon from './icons/TrashIcon';
 import LoginButton from './LoginButton';
 import LowCreditPurchaseOfferCard from './LowCreditPurchaseOfferCard';
 import { RemoteControlPopover } from './remote/RemoteControlPopover';
+import SidebarRemoteControlButton from './remote/SidebarRemoteControlButton';
 import type { SettingsOpenOptions } from './Settings';
 import { SettingsTabId } from './settings/settingsTabs';
 import SidebarCapabilitiesMenu from './SidebarCapabilitiesMenu';
 import SidebarExperienceSlot from './SidebarExperienceSlot';
+import {
+  isSidebarFeatureBadgeUnseen,
+  resolveRemoteControlTooltipKeys,
+  shouldShowRemoteControlNewBadge,
+  SidebarNewFeatureBadge,
+} from './sidebarNewFeatureBadge';
 import SidebarPluginOverflowMenu from './SidebarPluginOverflowMenu';
 import Tooltip, { TooltipAlign, TooltipPosition } from './ui/Tooltip';
 import { useSidebarPurchaseGuide } from './useSidebarPurchaseGuide';
@@ -114,11 +120,6 @@ const SIDEBAR_COLLAPSE_TRANSITION_MS = 200;
 const SIDEBAR_LOGIN_PROMO_TIP_DURATION_MS = 5000;
 
 const normalizeAgentId = (agentId?: string | null) => agentId?.trim() || AgentId.Main;
-const SidebarNewFeatureBadge = {
-  ExpertsDismissedVersionKey: 'sidebar.expertsNewFeatureBadge.dismissedVersion',
-  // Bump this value in a release when the experts entry should show the badge again.
-  ExpertsVersion: '2026-10-12',
-} as const;
 const sidebarNavItemBaseClassName =
   'group w-full inline-flex min-h-[34px] py-1 items-center gap-2.5 rounded-[10px] px-2.5 text-left text-[length:var(--lobster-text-sidebarCompact)] transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35';
 const sidebarNavItemClassName =
@@ -271,9 +272,11 @@ const Sidebar: React.FC<SidebarProps> = ({
   const [hasAgentBottomScrollEdge, setHasAgentBottomScrollEdge] = useState(false);
   const [isSidebarBannerVisible, setIsSidebarBannerVisible] = useState(false);
   const [showExpertsNewBadge, setShowExpertsNewBadge] = useState(false);
+  const [showRemoteControlNewBadge, setShowRemoteControlNewBadge] = useState(false);
   const [showLoginPromoTip, setShowLoginPromoTip] = useState(true);
   const [installedDshPlugins, setInstalledDshPlugins] = useState<DshPluginEntry[]>([]);
   const [dshPluginOrder, setDshPluginOrder] = useState<string[]>([]);
+  const remoteControlBadgeDismissedRef = useRef(false);
   const isResizingRef = useRef(false);
   const resizeStartXRef = useRef(0);
   const resizeStartWidthRef = useRef(DEFAULT_SIDEBAR_WIDTH);
@@ -334,13 +337,45 @@ const Sidebar: React.FC<SidebarProps> = ({
           SidebarNewFeatureBadge.ExpertsDismissedVersionKey,
         );
         if (!isCurrent) return;
-        setShowExpertsNewBadge(dismissedVersion !== SidebarNewFeatureBadge.ExpertsVersion);
+        setShowExpertsNewBadge(
+          isSidebarFeatureBadgeUnseen(dismissedVersion, SidebarNewFeatureBadge.ExpertsVersion),
+        );
       } catch (error) {
         console.warn('[Sidebar] failed to load experts new feature badge state:', error);
       }
     };
 
     void loadExpertsNewBadgeState();
+
+    return () => {
+      isCurrent = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC) return undefined;
+    let isCurrent = true;
+
+    const loadRemoteControlNewBadgeState = async () => {
+      try {
+        const dismissedVersion = await window.electron.store.get(
+          SidebarNewFeatureBadge.RemoteControlDismissedVersionKey,
+        );
+        if (!isCurrent || remoteControlBadgeDismissedRef.current) return;
+        const isUnseen = isSidebarFeatureBadgeUnseen(
+          dismissedVersion,
+          SidebarNewFeatureBadge.RemoteControlVersion,
+        );
+        if (!isUnseen) {
+          remoteControlBadgeDismissedRef.current = true;
+        }
+        setShowRemoteControlNewBadge(isUnseen);
+      } catch (error) {
+        console.warn('[Sidebar] failed to load remote control new feature badge state:', error);
+      }
+    };
+
+    void loadRemoteControlNewBadgeState();
 
     return () => {
       isCurrent = false;
@@ -481,6 +516,33 @@ const Sidebar: React.FC<SidebarProps> = ({
         console.warn('[Sidebar] failed to save experts new feature badge state:', error);
       });
   }, [showExpertsNewBadge]);
+
+  const dismissRemoteControlNewBadge = useCallback(() => {
+    if (remoteControlBadgeDismissedRef.current) return;
+    remoteControlBadgeDismissedRef.current = true;
+    setShowRemoteControlNewBadge(false);
+    void window.electron.store
+      .set(
+        SidebarNewFeatureBadge.RemoteControlDismissedVersionKey,
+        SidebarNewFeatureBadge.RemoteControlVersion,
+      )
+      .catch((error) => {
+        console.warn('[Sidebar] failed to save remote control new feature badge state:', error);
+      });
+  }, []);
+
+  useEffect(() => {
+    if (remoteOpen && !hideLogin) {
+      dismissRemoteControlNewBadge();
+    }
+  }, [remoteOpen, hideLogin, dismissRemoteControlNewBadge]);
+
+  const showRemoteControlDot = shouldShowRemoteControlNewBadge({
+    featureEnabled: ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC,
+    hideLogin,
+    hasUnseenBadge: showRemoteControlNewBadge,
+  });
+  const remoteControlTooltipKeys = resolveRemoteControlTooltipKeys(showRemoteControlDot);
 
   const openTaskSearch = useCallback((source: CoworkTaskSearchRequestSource) => {
     logTaskSearchRequest(source, activeView);
@@ -1098,18 +1160,24 @@ const Sidebar: React.FC<SidebarProps> = ({
               </div>
             )}
             <div className="ml-auto flex shrink-0 items-center justify-end gap-1">
-              {ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC && <button
-                type="button"
-                ref={remoteControlButton}
-                onClick={() => onRemoteControlOpenChange(!remoteOpen)}
-                className={`${sidebarBottomIconButtonClassName} ${remoteOpen ? 'bg-primary-muted text-primary' : ''}`}
-                title={i18nService.t('remoteTitle')}
-                aria-label={i18nService.t('remoteTitle')}
-                aria-haspopup="dialog"
-                aria-expanded={remoteOpen}
-              >
-                <RemoteControlIcon className="h-[18px] w-[18px]" />
-              </button>}
+              {ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC && (
+                <SidebarRemoteControlButton
+                  ref={remoteControlButton}
+                  isOpen={remoteOpen}
+                  showNewBadge={showRemoteControlDot}
+                  title={i18nService.t(remoteControlTooltipKeys.titleKey)}
+                  guideHint={remoteControlTooltipKeys.hintKey
+                    ? i18nService.t(remoteControlTooltipKeys.hintKey)
+                    : undefined}
+                  className={sidebarBottomIconButtonClassName}
+                  onClick={() => {
+                    if (!hideLogin) {
+                      dismissRemoteControlNewBadge();
+                    }
+                    onRemoteControlOpenChange(!remoteOpen);
+                  }}
+                />
+              )}
               <Tooltip
                 className="shrink-0"
                 position={TooltipPosition.Top}

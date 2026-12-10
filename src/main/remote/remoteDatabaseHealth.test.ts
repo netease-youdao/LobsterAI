@@ -4,7 +4,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, expect, it, vi } from 'vitest';
 
-import { RemoteDatabaseHealth, type RemoteDatabaseHealthOptions } from './remoteDatabaseHealth';
+import { REMOTE_EXECUTION_HEALTH_TABLES, RemoteDatabaseHealth, type RemoteDatabaseHealthOptions } from './remoteDatabaseHealth';
 
 const folders: string[] = [];
 afterEach(() => {
@@ -39,4 +39,32 @@ it('returns unknown after invalidation and fails closed on actual corrupted SQLi
   expect(f.health.current()).toBe(false);
   fs.writeFileSync(f.file, 'not a SQLite database');
   await expect(f.health.verify()).resolves.toBe(false); expect(f.health.current()).toBe(false);
+});
+
+it('verifies targeted execution tables without scanning unrelated payload tables and fails closed when targeted data corrupts', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-db-health-targeted-')); folders.push(directory);
+  const file = path.join(directory, 'core.sqlite');
+  const db = new Database(file);
+  db.exec(`CREATE TABLE remote_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    INSERT INTO remote_state VALUES ('databaseInstance', '"db-1"');
+    CREATE TABLE cowork_messages(id INTEGER PRIMARY KEY, content TEXT);`);
+  const insert = db.prepare('INSERT INTO cowork_messages VALUES (?, ?)');
+  db.transaction(() => { for (let i = 0; i < 200; i++) insert.run(i, 'x'.repeat(2000)); })();
+  db.close();
+
+  const health = new RemoteDatabaseHealth(file, { tables: REMOTE_EXECUTION_HEALTH_TABLES });
+  await expect(health.verify()).resolves.toBe(true);
+  expect(health.current()).toBe(true);
+
+  health.invalidate();
+  const bytes = fs.readFileSync(file);
+  // Corrupt page 2 (root page of remote_state).
+  bytes.fill(0xff, 4096, 4096 + 128);
+  fs.writeFileSync(file, bytes);
+  await expect(health.verify()).resolves.toBe(false);
+  expect(health.current()).toBe(false);
+});
+
+it('rejects invalid table identifiers in targeted health options', () => {
+  expect(() => new RemoteDatabaseHealth('/tmp/unused.sqlite', { tables: ['remote_state; DROP TABLE remote_state'] })).toThrow('Invalid database health table name');
 });

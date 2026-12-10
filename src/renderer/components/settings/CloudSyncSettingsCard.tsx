@@ -69,6 +69,7 @@ const CONNECTION_SETTLE_MS = 15000;
 
 const CloudSyncFailureKey = {
   Unavailable: 'remoteUnavailable',
+  LocalRecovery: 'remoteLocalRecoveryPending',
   AgentCatalogSyncFailed: 'remoteAgentCatalogSyncFailed',
   ControlSyncFailed: 'remoteControlSyncFailed',
   LoginExpired: 'remoteLoginExpired',
@@ -76,6 +77,7 @@ const CloudSyncFailureKey = {
 
 const SILENT_BACKGROUND_FAILURES = new Set<string>([
   CloudSyncFailureKey.Unavailable,
+  CloudSyncFailureKey.LocalRecovery,
   CloudSyncFailureKey.AgentCatalogSyncFailed,
   CloudSyncFailureKey.ControlSyncFailed,
 ]);

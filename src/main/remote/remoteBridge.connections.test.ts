@@ -6,6 +6,7 @@ import { RemoteCapability, RemoteConnectionReason, type RemoteOwner } from '../.
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteSyncTarget } from '../../shared/remote/syncTarget';
 import { type InboxEntry, RemoteApiError, RemoteBridge } from './remoteBridge';
+import { RemoteSecurityJournalError } from './remoteSecurityJournal';
 import { RemoteStore } from './remoteStore';
 
 const owner: RemoteOwner = { userId: '10001', scopeKey: 'personal' };
@@ -319,4 +320,15 @@ it('retains settings when the old registration is rejected before the target is 
     await restarted.configure({ reregister: true }); await restarted.ensureRegistration();
     expect(restarted.state()).toMatchObject({ name: settings.name, enabled: false, workspaces: [{ workspaceId: 'work' }] });
   } finally { restarted.stop(); }
+});
+
+it('does not register or activate a target from queryConnections before local security evidence is available', async () => {
+  const f = fixture();
+  (f.deps as any).security = {
+    available: vi.fn().mockRejectedValue(new RemoteSecurityJournalError('Core database health is unknown')),
+    commit: vi.fn(),
+  };
+  await expect(f.bridge.queryConnections()).rejects.toThrow('Core database health is unknown');
+  expect(f.request).not.toHaveBeenCalled();
+  expect(f.bridge.targetId).toBeNull();
 });
