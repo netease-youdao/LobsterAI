@@ -155,7 +155,9 @@ internal fun LobsterDialog(
 internal fun LobsterFullScreenDialog(onDismissRequest: () -> Unit, revealBehind: Boolean = false,
     backgroundColor: Color = MaterialTheme.colorScheme.background, dimAmount: Float = 0f, content: @Composable () -> Unit) {
     val dark = isLobsterInDarkTheme()
-    LobsterDialog(onDismissRequest, DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false), dimAmount = dimAmount) {
+    // Measure against the MATCH_PARENT window below. Compose 1.7's non-default width
+    // path caps height at screenHeightDp, which excludes system bars on older Android.
+    LobsterDialog(onDismissRequest, DialogProperties(decorFitsSystemWindows = false), dimAmount = dimAmount) {
         val dialogView = LocalView.current
         val surfaceColor = if (revealBehind) android.graphics.Color.TRANSPARENT else backgroundColor.toArgb()
         DisposableEffect(dialogView, dark, surfaceColor, dimAmount) {
