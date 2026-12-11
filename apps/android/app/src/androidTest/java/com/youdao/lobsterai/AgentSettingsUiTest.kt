@@ -112,9 +112,14 @@ class AgentSettingsUiTest {
         fun nodes(node: AccessibilityNodeInfo?): List<AccessibilityNodeInfo> =
             if (node == null) emptyList() else listOf(node) + (0 until node.childCount).flatMap { nodes(node.getChild(it)) }
         fun button(label: String): AccessibilityNodeInfo {
-            ui.clearCache()
-            val text = nodes(ui.rootInActiveWindow).first { it.text?.toString() == label || it.contentDescription?.toString() == label }
-            return generateSequence(text) { it.parent }.first { it.isClickable || it.isCheckable }
+            val deadline = SystemClock.uptimeMillis() + 8_000
+            do {
+                if (android.os.Build.VERSION.SDK_INT >= 33) ui.clearCache()
+                val text = nodes(ui.rootInActiveWindow).firstOrNull { it.text?.toString() == label || it.contentDescription?.toString() == label }
+                generateSequence(text) { it.parent }.firstOrNull { it.isClickable || it.isCheckable }?.let { return it }
+                SystemClock.sleep(100)
+            } while (SystemClock.uptimeMillis() < deadline)
+            throw AssertionError("Editor control did not appear: $label")
         }
         fun click(label: String) {
             assertTrue(button(label).performAction(AccessibilityNodeInfo.ACTION_CLICK))

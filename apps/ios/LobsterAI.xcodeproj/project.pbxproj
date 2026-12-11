@@ -70,6 +70,7 @@
 		A91000000000000000000003 /* LobsterIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000013 /* LobsterIcon.swift */; };
 		A91000000000000000000004 /* ProfileContentProviderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A91000000000000000000011 /* ProfileContentProviderTests.swift */; };
 		A91000000000000000000005 /* ProfileViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A60000000000000000000013 /* ProfileViewModel.swift */; };
+		A91000000000000000000006 /* LobsterTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000012 /* LobsterTheme.swift */; };
 		A91213160000000000000001 /* RemoteSessionListMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = A91213160000000000000002 /* RemoteSessionListMenu.swift */; };
 		AA000000000000000000CE01 /* CloudTaskStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000CE02 /* CloudTaskStream.swift */; };
 		AA000000000000000000CE03 /* CloudTaskStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000CE02 /* CloudTaskStream.swift */; };
@@ -1043,6 +1044,7 @@
 				A91000000000000000000001 /* ProfileContentProvider.swift in Sources */,
 				A91000000000000000000002 /* ProfileModels.swift in Sources */,
 				A91000000000000000000003 /* LobsterIcon.swift in Sources */,
+				A91000000000000000000006 /* LobsterTheme.swift in Sources */,
 				A91000000000000000000004 /* ProfileContentProviderTests.swift in Sources */,
 				A91000000000000000000005 /* ProfileViewModel.swift in Sources */,
 				B10000000000000000000001 /* RemoteTestSupport.swift in Sources */,

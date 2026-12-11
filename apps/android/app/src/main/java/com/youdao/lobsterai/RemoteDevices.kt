@@ -661,6 +661,10 @@ internal object RemoteLogPath {
         return "/" + result.joinToString("/")
     }
 }
+// A gateway timeout with no API envelope is still an unconfirmed response to a command.
+internal class RemoteTimeoutResponseException(status: Int, cause: Throwable) :
+    IllegalStateException("远程服务响应格式错误（HTTP $status）", cause)
+
 internal class RemoteApiException(
     val httpStatus: Int,
     val code: Int,
@@ -2915,6 +2919,9 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
                 )
                 if (status == 429) throw RemoteApiException(429, -1, "请求频繁，请稍后重试",
                     retryAfterMs = RemoteRetryAfter.millis(connection.getHeaderField("Retry-After")))
+                if (status == 408 || status == 504) {
+                    throw RemoteTimeoutResponseException(status, error)
+                }
                 throw IllegalStateException("远程服务响应格式错误（HTTP $status）", error)
             }
             val code = envelope.optInt("code", -1)
