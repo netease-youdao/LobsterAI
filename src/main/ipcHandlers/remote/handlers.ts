@@ -29,6 +29,7 @@ export function registerRemoteHandlers(deps: {
   recoverForEnable(): Promise<RemoteBridge>;
   hasBridge?(): boolean;
   retryAccount(): Promise<void>;
+  onCloudSyncEnabled?(owner: RemoteOwner): void;
 }): void {
   const { owner: getCurrentRemoteOwner, epoch: getRemoteAccountEpoch, state: readRemoteState, bridge: initializeRemoteBridge } = deps;
   let disableRevision = 0;
@@ -93,7 +94,10 @@ export function registerRemoteHandlers(deps: {
           if (enabling && revision !== disableRevision) throw new Error('Remote enable superseded');
         }
         const configureEpoch = getRemoteAccountEpoch();
-        const currentFailure = (deps.controller()?.state() ?? deps.state?.())?.initializationFailure;
+        const configureOwner = getCurrentRemoteOwner();
+        const previousState = deps.controller()?.state() ?? deps.state?.();
+        const wasCloudSyncEnabled = Boolean(previousState?.cloudSyncEnabled ?? previousState?.enabled);
+        const currentFailure = previousState?.initializationFailure;
         const manualInitialize = changes.retry === true || (enabling && (
           currentFailure === RemoteInitializationFailure.DependencyUnavailable
           || currentFailure === RemoteInitializationFailure.SecureStorageUnavailable
@@ -108,7 +112,21 @@ export function registerRemoteHandlers(deps: {
           if (configureEpoch !== getRemoteAccountEpoch()) throw new Error(RemoteSettingsError.AccountChanged);
         }
         if (enabling && revision !== disableRevision) throw new Error('Remote enable superseded');
-        return remotePerformance.async(RemotePerformanceStage.RemoteConfigure, () => bridge.configure(changes));
+        const configured = await remotePerformance.async(RemotePerformanceStage.RemoteConfigure, () => bridge.configure(changes));
+        const nextState = deps.controller()?.state() ?? readRemoteState();
+        const isNowCloudSyncEnabled = Boolean(nextState?.cloudSyncEnabled ?? nextState?.enabled);
+        if (
+          !wasCloudSyncEnabled
+          && isNowCloudSyncEnabled
+          && !nextState?.recoveryNewTasksOnly
+          && configureOwner
+          && configureEpoch === getRemoteAccountEpoch()
+          && sameOwner(configureOwner, getCurrentRemoteOwner())
+        ) {
+          try { deps.onCloudSyncEnabled?.(configureOwner); }
+          catch (error) { console.warn('[CloudSync] Post-enable agent restoration failed:', error); }
+        }
+        return configured;
       } catch (error) {
         // A failed pure recheck returns the precise offline state, never a successful reconnect.
         if (error instanceof RemoteInitializationError && changes.retry && changes.enabled === undefined

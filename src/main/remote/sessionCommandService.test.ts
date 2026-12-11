@@ -703,3 +703,24 @@ it('ignores an external terminal while a desktop or mobile submission is waiting
   runtime.emit('runTermination', 'local', '', RemoteRunStatus.Succeeded);
   expect(remote.run('local')?.status).toBe(RemoteRunStatus.Starting);
 });
+
+it('refreshes local execution agent version snapshot after in-turn cloud-sync opt-in', async () => {
+  let version = '1';
+  const gate = new OwnershipOperationGate();
+  const runtime = new EventEmitter() as CoworkRuntime;
+  const store = {
+    remote: { setApprovalLifecycle: vi.fn(), assertNoDeletionEffect: vi.fn(), assertActor: vi.fn(), get: () => null, run: () => null },
+    getSession: () => ({ id: 's-local', agentId: 'writer' }),
+    assertAgentAccess: vi.fn(),
+    getAgent: () => ({ enabled: true, subagentAllowAgentIds: [] }),
+    agentOwnership: { get: () => ({ version }), canView: () => true },
+  } as unknown as CoworkStore;
+  const service = new SessionCommandService(store, runtime, () => owner, { gate });
+
+  await expect(service.submit({ sessionId: 's-local' }, false, async () => {
+    version = '2';
+    currentRemoteExecution()?.refreshAgentVersions?.(['writer']);
+    assertRemoteExecutionPermit();
+    return { success: true };
+  })).resolves.toEqual({ success: true });
+});

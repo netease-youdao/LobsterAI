@@ -69,6 +69,8 @@ export interface LegacyOwnershipSummary {
   unassociatedAgentCount: number;
   syncableSessionCount?: number;
   syncableAgentCount?: number;
+  syncableLocalOnlyOwnedAgentCount?: number;
+  syncableAnonymousAgentCount?: number;
   ineligibleSessionCount?: number;
   ineligibleAgentCount?: number;
   localOnlyOwnedSessionCount?: number;
@@ -83,6 +85,7 @@ export interface OwnershipBatchPreviewRequest {
   sessionIds?: string[];
   agentIds?: string[];
   includeItems?: boolean;
+  includeAnonymousAgents?: boolean;
 }
 export interface OwnershipBatchPreviewItem {
   id: string;
