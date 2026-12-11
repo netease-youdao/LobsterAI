@@ -113,3 +113,36 @@ it.each(['ready', 'switched again', 'failed', 'disabled'] as const)(
     } finally { finish(); fence.dispose(); }
   },
 );
+
+it.each([
+  [RemoteInitializationFailure.DependencyUnavailable, true],
+  [RemoteInitializationFailure.SecureStorageUnavailable, true],
+  [RemoteInitializationFailure.LocalStorageUnavailable, true],
+  [RemoteInitializationFailure.IdentityUnreadable, false],
+  [RemoteInitializationFailure.IdentityInvalid, false],
+] as const)('passes manual=%s when enabling after %s', async (initializationFailure, expectedManual) => {
+  handle.mockClear();
+  const frame = {};
+  const sender = { isDestroyed: () => false, mainFrame: frame };
+  const event = { sender, senderFrame: frame };
+  const epoch = 'epoch-1';
+  const configure = vi.fn(async () => {});
+  const bridge = vi.fn((_manual?: boolean) => ({ configure }));
+  const state = { enabled: false, initializationFailure };
+  registerRemoteHandlers({
+    sender: () => sender,
+    owner: () => ({ userId: 'A', scopeKey: 'personal' }),
+    epoch: () => epoch,
+    bridge,
+    recoverForEnable: vi.fn(),
+    state: () => state,
+    controller: () => ({ state: () => state, notify: vi.fn(), restoreKeepAwake: vi.fn() }),
+    sampleDisplay: vi.fn(),
+    disable: vi.fn(),
+    retryAccount: vi.fn(async () => {}),
+  } as unknown as Parameters<typeof registerRemoteHandlers>[0]);
+  const submit = handle.mock.calls.find(([name]) => name === RemoteIpc.Configure)![1];
+  await submit(event, { cloudSyncEnabled: true, remoteControlEnabled: true, expectedAccountEpoch: epoch });
+  expect(bridge).toHaveBeenCalledExactlyOnceWith(expectedManual);
+  expect(configure).toHaveBeenCalledOnce();
+});

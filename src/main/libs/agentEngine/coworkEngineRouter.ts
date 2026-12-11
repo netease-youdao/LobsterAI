@@ -24,6 +24,7 @@ import type {
   CoworkForkCompactionSummary,
   CoworkRuntime,
   CoworkRuntimeEvents,
+  CoworkSessionIdleProof,
   CoworkSessionPatchResult,
   CoworkSessionRecoverySnapshot,
   CoworkStartOptions,
@@ -220,6 +221,17 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     }) ?? null;
   }
 
+  async querySessionIdle(
+    sessionId: string,
+    options?: { allowOrphanedOpenTurn?: boolean },
+    beforeApply?: () => void,
+  ): Promise<CoworkSessionIdleProof | null> {
+    this.assertSessionAccess(sessionId);
+    return this.runtime.querySessionIdle?.(sessionId, options, () => {
+      this.assertSessionAccess(sessionId); beforeApply?.();
+    }) ?? null;
+  }
+
   restoreSessionObservation(sessionId: string, remoteRunId: string, snapshot: CoworkSessionRecoverySnapshot, beforeApply?: () => void): boolean {
     this.assertSessionAccess(sessionId);
     return this.runtime.restoreSessionObservation?.(sessionId, remoteRunId, snapshot, () => {
@@ -316,6 +328,7 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
   reconcileApprovalSubmission(id: string, options?: ApprovalReconcileOptions): Promise<ApprovalDecisionOutcome | null> { return this.runtime.reconcileApprovalSubmission?.(id, options) ?? Promise.resolve(null); }
   configureDualApproval(configuration: RemoteInteractionConfiguration): void { this.runtime.configureDualApproval?.(configuration); }
   supportsRemoteTurns(): boolean { return this.runtime.supportsRemoteTurns?.() ?? false; }
+  supportsLocalTurnEvidence(): boolean { return this.runtime.supportsLocalTurnEvidence?.() ?? this.supportsRemoteTurns(); }
   supportsRemoteQuestions(): boolean { return this.runtime.supportsRemoteQuestions?.() ?? false; }
   probeRemoteDecisions(): Promise<boolean> { return this.runtime.probeRemoteDecisions?.() ?? Promise.resolve(false); }
   supportsDualApproval(): boolean { return this.runtime.supportsDualApproval?.() ?? false; }

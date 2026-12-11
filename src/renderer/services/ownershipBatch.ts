@@ -62,6 +62,10 @@ export interface BatchOwnershipPanelState {
   /** True while switching scope or loading custom selection items inline without blanking the dialog. */
   loadingItems?: boolean;
   committing: boolean;
+  /** True when the last enable/recheck attempt failed due to local remote module initialization. */
+  remoteInitializationFailed?: boolean;
+  /** True while manually rechecking local remote module initialization. */
+  recheckingRemote?: boolean;
   preview?: OwnershipBatchPreview;
   progress?: OwnershipBatchProgressEvent;
   result?: OwnershipBatchCommitResult;
@@ -99,8 +103,28 @@ const clearPreviewCache = (): void => {
 const cacheKey = (scope: OwnershipBatchScope, withItems: boolean): string =>
   `${scope}:${withItems ? 'items' : 'summary'}`;
 
+const isCacheableScope = (scope: OwnershipBatchScope): boolean =>
+  scope === OwnershipBatchScope.AllLegacy
+  || scope === OwnershipBatchScope.Recent7Days
+  || scope === OwnershipBatchScope.Recent30Days;
+
+export function resolveDefaultBatchScope(summary: LegacyOwnershipSummary | null | undefined): {
+  scope: OwnershipBatchScope;
+  customizing: boolean;
+} {
+  if (!summary) return { scope: OwnershipBatchScope.Recent7Days, customizing: false };
+  const recent7d = summary.recent7DaysSessionCount;
+  if (recent7d === undefined || recent7d > 0) {
+    return { scope: OwnershipBatchScope.Recent7Days, customizing: false };
+  }
+  if (summary.recent30DaysSessionCount > 0) {
+    return { scope: OwnershipBatchScope.Recent30Days, customizing: false };
+  }
+  return { scope: OwnershipBatchScope.AllLegacy, customizing: true };
+}
+
 const storePreviewInCache = (preview: OwnershipBatchPreview): void => {
-  if (preview.scope !== OwnershipBatchScope.AllLegacy && preview.scope !== OwnershipBatchScope.Recent30Days) {
+  if (!isCacheableScope(preview.scope)) {
     return;
   }
   const hasItems = Array.isArray(preview.groups);
@@ -114,7 +138,7 @@ const readPreviewFromCache = (
   scope: OwnershipBatchScope,
   requireItems: boolean,
 ): OwnershipBatchPreview | null => {
-  if (scope !== OwnershipBatchScope.AllLegacy && scope !== OwnershipBatchScope.Recent30Days) {
+  if (!isCacheableScope(scope)) {
     return null;
   }
   const minExpiry = Date.now() + PREVIEW_CACHE_MIN_TTL_MS;
@@ -136,6 +160,11 @@ function toErrorCode(error: unknown): string {
     return error.message;
   }
   return OwnershipErrorCode.NotAvailable;
+}
+
+function isRemoteInitializationFailed(): boolean {
+  const { state, error } = remoteSettingsService.getSnapshot();
+  return error !== RemoteSettingsError.AccountNotReady && Boolean(state?.initializationFailure);
 }
 
 function enableError(): BatchOwnershipPanelState['error'] {
@@ -246,8 +275,11 @@ export const ownershipBatchService = {
     customizing?: boolean;
     alsoEnableRemoteControl?: boolean;
   }): Promise<void> {
-    const scope = options.scope ?? OwnershipBatchScope.AllLegacy;
-    const customizing = Boolean(options.customizing);
+    const resolvedDefault = options.scope === undefined
+      ? resolveDefaultBatchScope(summarySnapshot.summary)
+      : { scope: options.scope, customizing: Boolean(options.customizing) };
+    const scope = resolvedDefault.scope;
+    const customizing = options.customizing !== undefined ? Boolean(options.customizing) : resolvedDefault.customizing;
     const reqSeq = ++sequence;
     const gen = currentGeneration();
     clearPreviewCache();
@@ -328,12 +360,13 @@ export const ownershipBatchService = {
     }
 
     clearPreviewCache();
+    const initialSelection = resolveDefaultBatchScope(summary);
     let preview: OwnershipBatchPreview | undefined;
     let error: string | undefined;
     try {
       preview = unwrap(await window.electron.ownership.previewBatch({
-        scope: OwnershipBatchScope.AllLegacy,
-        includeItems: false,
+        scope: initialSelection.scope,
+        includeItems: initialSelection.customizing,
       }));
       storePreviewInCache(preview);
       if (!preview.eligible) error = preview.reason;
@@ -348,11 +381,11 @@ export const ownershipBatchService = {
     options.onBeforeOpenModal?.();
     panel = {
       mode: LegacyBatchModalMode.EnableCloudSync,
-      scope: OwnershipBatchScope.AllLegacy,
+      scope: initialSelection.scope,
       alsoEnableRemoteControl: true,
       openedAfterIdentityRecovery: remoteSettingsService.getSnapshot().state?.recoveryNewTasksOnly,
       summary,
-      customizing: false,
+      customizing: initialSelection.customizing,
       selectedSessionIds: [],
       selectedAgentIds: [],
       loading: false,
@@ -382,16 +415,18 @@ export const ownershipBatchService = {
       const summary = await this.refreshSummary({ force: true });
       if (reqSeq !== sequence || gen !== currentGeneration()) return false;
       if (hasUndecidedLegacyHistory(summary)) {
+        const initialSelection = resolveDefaultBatchScope(summary);
         await this.openBatch({
           mode: LegacyBatchModalMode.EnableCloudSync,
-          scope: OwnershipBatchScope.AllLegacy,
+          scope: initialSelection.scope,
+          customizing: initialSelection.customizing,
           alsoEnableRemoteControl: options.alsoEnableRemoteControl,
         });
         return false;
       }
       panel = {
         mode: LegacyBatchModalMode.ConfirmEnableBoth,
-        scope: OwnershipBatchScope.AllLegacy,
+        scope: OwnershipBatchScope.Recent7Days,
         alsoEnableRemoteControl: Boolean(options.alsoEnableRemoteControl),
         summary,
         customizing: false,
@@ -408,9 +443,11 @@ export const ownershipBatchService = {
     const summary = await this.refreshSummary({ force: true });
     if (gen !== currentGeneration()) return false;
     if (hasUndecidedLegacyHistory(summary)) {
+      const initialSelection = resolveDefaultBatchScope(summary);
       await this.openBatch({
         mode: LegacyBatchModalMode.EnableCloudSync,
-        scope: OwnershipBatchScope.AllLegacy,
+        scope: initialSelection.scope,
+        customizing: initialSelection.customizing,
         alsoEnableRemoteControl: options.alsoEnableRemoteControl,
       });
       return false;
@@ -433,20 +470,26 @@ export const ownershipBatchService = {
       || current.mode !== LegacyBatchModalMode.ConfirmEnableBoth
       || current.committing
       || current.loading
+      || current.recheckingRemote
     ) {
       return false;
     }
     const gen = currentGeneration();
     const reqSeq = sequence;
 
-    panel = { ...current, committing: true, error: undefined };
+    panel = { ...current, committing: true, error: undefined, remoteInitializationFailed: false };
     notifyPanel();
 
     try {
       const saved = await submitEnableSettings(gen, current.alsoEnableRemoteControl);
       if (reqSeq !== sequence || gen !== currentGeneration()) return false;
       if (!saved) {
-        panel = { ...current, committing: false, error: enableError() };
+        panel = {
+          ...current,
+          committing: false,
+          error: enableError(),
+          remoteInitializationFailed: isRemoteInitializationFailed(),
+        };
         notifyPanel();
         return false;
       }
@@ -466,7 +509,7 @@ export const ownershipBatchService = {
 
   async switchScope(scope: OwnershipBatchScope, customizing = false): Promise<void> {
     const current = panel;
-    if (!current || current.committing) return;
+    if (!current || current.committing || current.recheckingRemote) return;
     const needsItems = customizing;
     if (
       !current.loading
@@ -486,6 +529,7 @@ export const ownershipBatchService = {
         customizing,
         loading: false,
         loadingItems: false,
+        remoteInitializationFailed: false,
         preview: cached,
         error: cached.eligible ? undefined : cached.reason,
       };
@@ -502,6 +546,7 @@ export const ownershipBatchService = {
       customizing,
       loading: !keepVisible,
       loadingItems: keepVisible,
+      remoteInitializationFailed: false,
       error: undefined,
     };
     notifyPanel();
@@ -534,7 +579,7 @@ export const ownershipBatchService = {
 
   async recheckPreview(): Promise<void> {
     const current = panel;
-    if (!current || current.committing || current.loading || current.loadingItems) return;
+    if (!current || current.committing || current.loading || current.loadingItems || current.recheckingRemote) return;
     if (current.mode === LegacyBatchModalMode.ConfirmEnableBoth) return;
     const reqSeq = ++sequence;
     const gen = currentGeneration();
@@ -544,6 +589,7 @@ export const ownershipBatchService = {
       ...current,
       loading: !keepVisible,
       loadingItems: keepVisible,
+      remoteInitializationFailed: false,
       error: undefined,
     };
     notifyPanel();
@@ -572,6 +618,56 @@ export const ownershipBatchService = {
       panel = { ...panel, loading: false, loadingItems: false, error: toErrorCode(error) };
     }
     notifyPanel();
+  },
+
+  async recheckRemoteInitialization(): Promise<boolean> {
+    const current = panel;
+    if (!current || current.committing || current.loading || current.loadingItems || current.recheckingRemote) {
+      return false;
+    }
+    const gen = currentGeneration();
+    const reqSeq = sequence;
+    panel = { ...current, recheckingRemote: true };
+    notifyPanel();
+
+    try {
+      const snapshot = remoteSettingsService.getSnapshot();
+      if (!snapshot.state?.accountEpoch || !snapshot.state.owner) {
+        await remoteSettingsService.refresh?.();
+      }
+      if (reqSeq !== sequence || gen !== currentGeneration() || !panel) return false;
+      const submitted = await remoteSettingsService.submit({ retry: true });
+      if (reqSeq !== sequence || gen !== currentGeneration() || !panel) return false;
+      const stillFailed = isRemoteInitializationFailed();
+      if (submitted && !stillFailed) {
+        panel = {
+          ...panel,
+          recheckingRemote: false,
+          remoteInitializationFailed: false,
+          error: undefined,
+        };
+        notifyPanel();
+        return true;
+      }
+      panel = {
+        ...panel,
+        recheckingRemote: false,
+        remoteInitializationFailed: stillFailed,
+        error: enableError(),
+      };
+      notifyPanel();
+      return false;
+    } catch {
+      if (reqSeq !== sequence || gen !== currentGeneration() || !panel) return false;
+      panel = {
+        ...panel,
+        recheckingRemote: false,
+        remoteInitializationFailed: isRemoteInitializationFailed(),
+        error: enableError(),
+      };
+      notifyPanel();
+      return false;
+    }
   },
 
   setCustomizing(customizing: boolean): void {
@@ -652,12 +748,12 @@ export const ownershipBatchService = {
 
   async enableWithoutHistory(): Promise<void> {
     const current = panel;
-    if (!current || current.committing || current.loading) return;
+    if (!current || current.committing || current.loading || current.recheckingRemote) return;
     const gen = currentGeneration();
     const reqSeq = sequence;
     const accountGeneration = current.preview?.accountGeneration ?? summarySnapshot.summary?.accountGeneration;
 
-    panel = { ...current, committing: true, error: undefined };
+    panel = { ...current, committing: true, error: undefined, remoteInitializationFailed: false };
     notifyPanel();
 
     try {
@@ -665,7 +761,12 @@ export const ownershipBatchService = {
         const saved = await submitEnableSettings(gen, current.alsoEnableRemoteControl);
         if (reqSeq !== sequence || gen !== currentGeneration()) return;
         if (!saved) {
-          panel = { ...current, committing: false, error: enableError() };
+          panel = {
+            ...current,
+            committing: false,
+            error: enableError(),
+            remoteInitializationFailed: isRemoteInitializationFailed(),
+          };
           notifyPanel();
           return;
         }
@@ -693,11 +794,11 @@ export const ownershipBatchService = {
 
   async commit(): Promise<OwnershipBatchCommitResult | null> {
     const current = panel;
-    if (!current || current.committing || current.loading || current.loadingItems) return null;
+    if (!current || current.committing || current.loading || current.loadingItems || current.recheckingRemote) return null;
     const gen = currentGeneration();
     const reqSeq = sequence;
 
-    panel = { ...current, committing: true, error: undefined };
+    panel = { ...current, committing: true, error: undefined, remoteInitializationFailed: false };
     notifyPanel();
 
     try {
@@ -727,7 +828,12 @@ export const ownershipBatchService = {
         const saved = await submitEnableSettings(gen, current.alsoEnableRemoteControl);
         if (reqSeq !== sequence || gen !== currentGeneration()) return null;
         if (!saved) {
-          panel = { ...current, committing: false, error: enableError() };
+          panel = {
+            ...current,
+            committing: false,
+            error: enableError(),
+            remoteInitializationFailed: isRemoteInitializationFailed(),
+          };
           notifyPanel();
           return null;
         }
@@ -790,7 +896,7 @@ export const ownershipBatchService = {
 
   async dismissOrClose(): Promise<void> {
     const current = panel;
-    if (!current || current.committing) return;
+    if (!current || current.committing || current.recheckingRemote) return;
     if (current.mode === LegacyBatchModalMode.AutoPrompt && !current.result) {
       await this.enableWithoutHistory();
       return;

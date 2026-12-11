@@ -1,8 +1,11 @@
+import { EventEmitter } from 'events';
+import type * as http from 'http';
 import { describe, expect, test, vi } from 'vitest';
 
 import { DshImageMediaType } from '../../../shared/attachments/constants';
 import { DshOpsAction } from '../../../shared/dshEngine/hostConstants';
 import {
+  defaultHttpRequester,
   type DshHttpRequester,
   DshRemoteError,
   type DshSessionControlFrame,
@@ -961,5 +964,148 @@ describe('DshTypertClient', () => {
 
     await expect(client.listSessions()).resolves.toEqual(sessions);
     expect(call).toHaveBeenCalledWith('session/list', { _request: {} });
+  });
+});
+
+function createFakeHttpRequest(
+  outcomes: Array<
+    | { kind: 'error'; error: NodeJS.ErrnoException }
+    | { kind: 'response'; status: number; body: string }
+  >,
+) {
+  let attempt = 0;
+  const request = vi.fn((_options: unknown, onResponse?: (res: http.IncomingMessage) => void) => {
+    const current = outcomes[Math.min(attempt, outcomes.length - 1)];
+    attempt += 1;
+    const req = Object.assign(new EventEmitter(), {
+      write: vi.fn(),
+      end: vi.fn(() => {
+        queueMicrotask(() => {
+          if (current.kind === 'error') {
+            req.emit('error', current.error);
+            return;
+          }
+          const res = Object.assign(new EventEmitter(), {
+            statusCode: current.status,
+            headers: {},
+          }) as unknown as http.IncomingMessage;
+          onResponse?.(res);
+          res.emit('data', Buffer.from(current.body, 'utf8'));
+          res.emit('end');
+        });
+      }),
+      destroy: vi.fn(),
+    });
+    return req as unknown as http.ClientRequest;
+  });
+  return request as unknown as typeof http.request;
+}
+
+describe('defaultHttpRequester loopback EACCES retry', () => {
+  const makeConnectEacces = () => Object.assign(
+    new Error('connect EACCES 127.0.0.1:52027 - Local (undefined:undefined)'),
+    { code: DshSocketErrorCode.AccessDenied, syscall: 'connect' },
+  ) as NodeJS.ErrnoException;
+
+  test('retries transient loopback connect EACCES and succeeds when a later attempt connects', async () => {
+    const request = createFakeHttpRequest([
+      { kind: 'error', error: makeConnectEacces() },
+      { kind: 'error', error: makeConnectEacces() },
+      { kind: 'response', status: 200, body: '{"ok":true}' },
+    ]);
+
+    const response = await defaultHttpRequester(
+      'http://127.0.0.1:52027/api/lobsterai/ops',
+      { method: 'POST', body: '{"action":"ping"}' },
+      { request, retryDelaysMs: [0, 0] },
+    );
+
+    expect(response).toEqual({ status: 200, headers: {}, body: '{"ok":true}' });
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  test('fails fast after exhausting bounded retries on persistent loopback connect EACCES', async () => {
+    const persistent = makeConnectEacces();
+    const request = createFakeHttpRequest([{ kind: 'error', error: persistent }]);
+
+    await expect(
+      defaultHttpRequester(
+        'http://127.0.0.1:52027/api/session/prompt',
+        { method: 'POST', body: '{}' },
+        { request, retryDelaysMs: [0, 0] },
+      ),
+    ).rejects.toBe(persistent);
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  test('does not retry non-loopback EACCES, non-connect EACCES, or other socket errors', async () => {
+    const remoteRequest = createFakeHttpRequest([{ kind: 'error', error: makeConnectEacces() }]);
+    await expect(
+      defaultHttpRequester(
+        'https://example.com/api/test',
+        { method: 'GET' },
+        { request: remoteRequest, retryDelaysMs: [0, 0] },
+      ),
+    ).rejects.toMatchObject({ code: DshSocketErrorCode.AccessDenied });
+    expect(remoteRequest).toHaveBeenCalledTimes(1);
+
+    const writeEacces = Object.assign(new Error('write EACCES'), {
+      code: DshSocketErrorCode.AccessDenied,
+      syscall: 'write',
+    }) as NodeJS.ErrnoException;
+    const writeRequest = createFakeHttpRequest([{ kind: 'error', error: writeEacces }]);
+    await expect(
+      defaultHttpRequester(
+        'http://127.0.0.1:52027/api/test',
+        { method: 'POST', body: '{}' },
+        { request: writeRequest, retryDelaysMs: [0, 0] },
+      ),
+    ).rejects.toBe(writeEacces);
+    expect(writeRequest).toHaveBeenCalledTimes(1);
+
+    const refused = Object.assign(new Error('connect ECONNREFUSED'), {
+      code: 'ECONNREFUSED',
+      syscall: 'connect',
+    }) as NodeJS.ErrnoException;
+    const refusedRequest = createFakeHttpRequest([{ kind: 'error', error: refused }]);
+    await expect(
+      defaultHttpRequester(
+        'http://127.0.0.1:52027/api/test',
+        { method: 'GET' },
+        { request: refusedRequest, retryDelaysMs: [0, 0] },
+      ),
+    ).rejects.toBe(refused);
+    expect(refusedRequest).toHaveBeenCalledTimes(1);
+  });
+
+  test('aborts immediately during loopback connect EACCES backoff when the signal aborts', async () => {
+    const controller = new AbortController();
+    let firstErrorEmitted!: () => void;
+    const failedOnce = new Promise<void>(resolve => { firstErrorEmitted = resolve; });
+    const request = vi.fn(() => {
+      const req = Object.assign(new EventEmitter(), {
+        write: vi.fn(),
+        end: vi.fn(() => {
+          queueMicrotask(() => {
+            req.emit('error', makeConnectEacces());
+            firstErrorEmitted();
+          });
+        }),
+        destroy: vi.fn(),
+      });
+      return req as unknown as http.ClientRequest;
+    }) as unknown as typeof http.request;
+
+    const pending = defaultHttpRequester(
+      'http://127.0.0.1:52027/api/test',
+      { method: 'GET', signal: controller.signal },
+      { request, retryDelaysMs: [5_000] },
+    );
+
+    await failedOnce;
+    await Promise.resolve();
+    controller.abort(new Error('cancelled by user'));
+    await expect(pending).rejects.toThrow('cancelled by user');
+    expect(request).toHaveBeenCalledTimes(1);
   });
 });

@@ -31,7 +31,14 @@ const DSH_RECEIPT_ENDPOINT = '$events/lobster-result';
 const DSH_RECEIPT_CAPABILITIES_ENDPOINT = '$events/lobster-capabilities';
 export const DshWaterfallReceipt = { Applied: 'applied', Stale: 'stale', Unknown: 'unknown' } as const;
 export type DshWaterfallReceipt = typeof DshWaterfallReceipt[keyof typeof DshWaterfallReceipt];
-export const DshSocketErrorCode = { ConnectionReset: 'ECONNRESET' } as const;
+export const DshSocketErrorCode = {
+  ConnectionReset: 'ECONNRESET',
+  AccessDenied: 'EACCES',
+} as const;
+export type DshSocketErrorCode = typeof DshSocketErrorCode[keyof typeof DshSocketErrorCode];
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost']);
+const LOOPBACK_CONNECT_SYSCALL = 'connect';
+const LOOPBACK_CONNECT_RETRY_DELAYS_MS = [50, 150] as const;
 const INITIAL_HANDSHAKE_TIMEOUT_MS = 90_000;
 const RECONNECT_HANDSHAKE_TIMEOUT_MS = 12_000;
 
@@ -111,11 +118,16 @@ interface PendingStreamFrame {
 }
 
 class AsyncFrameQueue<T> {
-  private readonly items: T[] = [];
+  private items: T[] = [];
+  private head = 0;
   private waiter: ((value: IteratorResult<T>) => void) | null = null;
   private rejecter: ((reason: unknown) => void) | null = null;
   private ended = false;
   private failure: unknown = undefined;
+
+  get size(): number {
+    return this.items.length - this.head;
+  }
 
   push(item: T): void {
     if (this.ended || this.failure !== undefined) return;
@@ -152,8 +164,18 @@ class AsyncFrameQueue<T> {
   }
 
   next(): Promise<IteratorResult<T>> {
-    if (this.items.length > 0) {
-      return Promise.resolve({ value: this.items.shift() as T, done: false });
+    if (this.head < this.items.length) {
+      const value = this.items[this.head] as T;
+      this.items[this.head] = undefined as unknown as T;
+      this.head += 1;
+      if (this.head === this.items.length) {
+        this.items = [];
+        this.head = 0;
+      } else if (this.head >= 64 && this.head * 2 >= this.items.length) {
+        this.items = this.items.slice(this.head);
+        this.head = 0;
+      }
+      return Promise.resolve({ value, done: false });
     }
     if (this.failure !== undefined) {
       return Promise.reject(this.failure);
@@ -168,23 +190,47 @@ class AsyncFrameQueue<T> {
   }
 }
 
-export function defaultHttpRequester(
-  urlString: string,
+function isRetryableLoopbackConnectError(url: URL, error: unknown): boolean {
+  if (!LOOPBACK_HOSTS.has(url.hostname.toLowerCase())) return false;
+  if (!error || typeof error !== 'object') return false;
+  const errno = error as NodeJS.ErrnoException;
+  return errno.code === DshSocketErrorCode.AccessDenied && errno.syscall === LOOPBACK_CONNECT_SYSCALL;
+}
+
+function waitForRetryDelay(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new Error('Request aborted'));
+  }
+  if (delayMs <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error('Request aborted'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function executeSingleHttpRequest(
+  url: URL,
   options: {
     method: 'GET' | 'POST';
     headers?: Record<string, string>;
     body?: string | Buffer;
     signal?: AbortSignal;
   },
+  requestFn: typeof http.request,
 ): Promise<DshHttpResponse> {
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) {
       reject(options.signal.reason ?? new Error('Request aborted'));
       return;
     }
-    const url = new URL(urlString);
-    const transport = url.protocol === 'https:' ? https : http;
-    const req = transport.request(
+    const req = requestFn(
       {
         hostname: url.hostname,
         port: url.port || (url.protocol === 'https:' ? 443 : 80),
@@ -227,6 +273,42 @@ export function defaultHttpRequester(
     }
     req.end();
   });
+}
+
+export async function defaultHttpRequester(
+  urlString: string,
+  options: {
+    method: 'GET' | 'POST';
+    headers?: Record<string, string>;
+    body?: string | Buffer;
+    signal?: AbortSignal;
+  },
+  internals?: {
+    request?: typeof http.request;
+    retryDelaysMs?: readonly number[];
+  },
+): Promise<DshHttpResponse> {
+  const url = new URL(urlString);
+  const requestFn = internals?.request ?? (url.protocol === 'https:' ? https.request : http.request);
+  const retryDelaysMs = internals?.retryDelaysMs ?? LOOPBACK_CONNECT_RETRY_DELAYS_MS;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await executeSingleHttpRequest(url, options, requestFn);
+    } catch (error) {
+      // On Windows, outbound loopback TCP connects can transiently fail with
+      // `connect EACCES` before any bytes leave the host (e.g. ephemeral port
+      // collision with a reserved range). Retry briefly so single-port
+      // collisions recover without looping forever when EACCES is persistent.
+      if (
+        attempt >= retryDelaysMs.length
+        || options.signal?.aborted
+        || !isRetryableLoopbackConnectError(url, error)
+      ) {
+        throw error;
+      }
+      await waitForRetryDelay(retryDelaysMs[attempt], options.signal);
+    }
+  }
 }
 
 function defaultWebSocketFactory(url: string, headers: Record<string, string>): DshWebSocketLike {
@@ -596,6 +678,17 @@ export class DshTypertClient extends EventEmitter {
 
   isConnected(): boolean {
     return !this.disposed && this.muxReady && this.socket?.readyState === 1;
+  }
+
+  getDiagnosticCounts(): { activeStreams: number; queuedFrames: number } {
+    let queuedFrames = 0;
+    for (const queue of this.activeStreams.values()) {
+      queuedFrames += queue.size;
+    }
+    return {
+      activeStreams: this.activeStreams.size,
+      queuedFrames,
+    };
   }
 
   waitUntilConnected(): Promise<void> {

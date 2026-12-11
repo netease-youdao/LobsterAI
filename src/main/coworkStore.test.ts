@@ -2986,3 +2986,43 @@ test('reconcileStaleTurnUsages settles stopped partial snapshots and clears zero
   // Second run is a clean no-op.
   expect(store.reconcileStaleTurnUsages(200_000)).toEqual({ settled: 0, cleared: 0 });
 });
+
+test('finalizeStreamingMessages clears isStreaming only on target session assistant rows while preserving content and metadata', () => {
+  const sidA = 'finalize-stream-a';
+  const sidB = 'finalize-stream-b';
+  insertSession(sidA);
+  insertSession(sidB);
+
+  insertMessage('a-user', sidA, 'user', 'hello', JSON.stringify({ requestId: 'req-1' }), 1);
+  insertMessage('a-partial', sidA, 'assistant', 'Partial reply before host stop', JSON.stringify({
+    isStreaming: true,
+    remoteRunId: 'run-a',
+  }), 2);
+  insertMessage('a-thinking', sidA, 'assistant', 'Thought process', JSON.stringify({
+    isThinking: true,
+    isStreaming: true,
+  }), 3);
+  insertMessage('a-done', sidA, 'assistant', 'Already committed', JSON.stringify({
+    isStreaming: false,
+    seq: 9,
+  }), 4);
+  insertMessage('b-partial', sidB, 'assistant', 'Other session streaming', JSON.stringify({
+    isStreaming: true,
+  }), 1);
+
+  const finalized = store.finalizeStreamingMessages(sidA);
+  expect(finalized.map(m => m.id)).toEqual(['a-partial', 'a-thinking']);
+  expect(store.getMessage(sidA, 'a-partial')).toMatchObject({
+    content: 'Partial reply before host stop',
+    metadata: expect.objectContaining({ isStreaming: false, remoteRunId: 'run-a' }),
+  });
+  expect(store.getMessage(sidA, 'a-thinking')).toMatchObject({
+    content: 'Thought process',
+    metadata: expect.objectContaining({ isThinking: true, isStreaming: false }),
+  });
+  expect(store.getMessage(sidA, 'a-done')?.metadata).toMatchObject({ isStreaming: false, seq: 9 });
+  expect(store.getMessage(sidB, 'b-partial')?.metadata).toMatchObject({ isStreaming: true });
+
+  // Second call is an empty no-op.
+  expect(store.finalizeStreamingMessages(sidA)).toEqual([]);
+});

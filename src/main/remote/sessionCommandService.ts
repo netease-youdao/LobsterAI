@@ -22,7 +22,7 @@ import { DSH_REMOTE_BINDING_VERSION } from '../libs/dsh/dshRemoteTurnEvidence';
 import { type OwnershipOperationGate, ownershipOperationGate } from '../ownershipOperationGate';
 import { payloadHash, sameOwner } from './canonical';
 import { inputOperationKey, type InputPreparationService, type LocalPreparedInput, preparedThinkingLevel } from './inputPreparationService';
-import { classifyPersistedRunBinding, type PersistedGatewayRunBinding } from './legacyRunEvidence';
+import { classifyPersistedRunBinding, LegacyRunClassification, type PersistedGatewayRunBinding } from './legacyRunEvidence';
 import { RemoteAgentError, remoteAgentFailure } from './remoteAgentCatalog';
 import { RemoteApprovalError } from './remoteApproval';
 import type { InboxEntry, RemoteCommand } from './remoteBridge';
@@ -165,7 +165,9 @@ export class SessionCommandService {
       return !run || terminal.has(run.status);
     }
     if (this.submitting.has(sessionId) || this.configurationLane.has(sessionId)) return false;
-    if (fence?.gatewayBootId === DSH_REMOTE_BINDING_VERSION ? !this.runtime.queryModelOperation : !this.runtime.querySessionRecovery) return false;
+    if (fence?.gatewayBootId === DSH_REMOTE_BINDING_VERSION
+      ? !this.runtime.queryModelOperation
+      : !this.runtime.querySessionRecovery && !this.runtime.querySessionIdle) return false;
     const mapping = this.store.remote.get<{ runId: string; remoteRunId: string; gatewayBootId?: string }>(`gatewayRun:${sessionId}`);
     const gatewayRunId = mapping?.remoteRunId === run?.runId ? mapping?.runId : undefined;
     const isDsh = mapping?.gatewayBootId === DSH_REMOTE_BINDING_VERSION;
@@ -226,23 +228,58 @@ export class SessionCommandService {
         const current = this.store.remote.run(sessionId);
         return !current || terminal.has(current.status);
       }
+      // Tier 1: Settle a prior-boot desktop reservation that provably never crossed beforeDispatch.
+      if (!fence && run?.status === RemoteRunStatus.Reconciling && !gatewayRunId && this.runtime.isSessionActive?.(sessionId) !== true) {
+        let settledPriorPrepared = false;
+        this.store.runSessionTransaction(() => {
+          assertQueryCurrent();
+          if (this.runtime.isSessionActive?.(sessionId) === true) return;
+          settledPriorPrepared = this.store.remote.settlePriorUndispatchedLocalRun(sessionId, run.runId);
+          if (settledPriorPrepared) {
+            this.store.finalizeStreamingMessages?.(sessionId);
+            if (this.store.getSession(sessionId, 0)?.status === CoworkSessionStatusValue.Running) {
+              this.store.updateSession(sessionId, { status: CoworkSessionStatusValue.Idle }, { touchUpdatedAt: false });
+            }
+          }
+        });
+        if (settledPriorPrepared) {
+          remoteLogMessage('info', '[SessionCommand] Settled prior-boot undispatched desktop run', {
+            sessionId,
+            runId: run.runId,
+          });
+          remoteDiagnosticLog('desktop.run.terminal', {
+            localSessionId: sessionId,
+            runId: run.runId,
+            status: RemoteRunStatus.Interrupted,
+            result: 'success',
+          }, 'info');
+          try { this.ownershipOptions.onRecovered?.(sessionId); } catch { /* UI notification follows commit. */ }
+          return true;
+        }
+      }
       // The desktop already consumed the completed stream. Only DSH recovery needs transcript replay.
       let queryFailed = false;
       let timedOut = false;
-      const snapshot = await Promise.race([
-        (isDsh && !confirmingCompletion
-          ? this.runtime.querySessionRecovery(sessionId, gatewayRunId, fence?.gatewayProcessPid, assertQueryCurrent)
-          : this.runtime.querySessionRecovery(sessionId, gatewayRunId, fence?.gatewayProcessPid)).catch((): null => {
-          queryFailed = true;
-          return null;
-        }),
-        new Promise<null>(resolve => {
-          timeout = setTimeout(() => {
-            timedOut = true;
-            resolve(null);
-          }, 4500);
-        }),
-      ]);
+      const snapshot = this.runtime.querySessionRecovery
+        ? await Promise.race([
+          (isDsh && !confirmingCompletion
+            ? this.runtime.querySessionRecovery(sessionId, gatewayRunId, fence?.gatewayProcessPid, assertQueryCurrent)
+            : this.runtime.querySessionRecovery(sessionId, gatewayRunId, fence?.gatewayProcessPid)).catch((): null => {
+            queryFailed = true;
+            return null;
+          }),
+          new Promise<null>(resolve => {
+            timeout = setTimeout(() => {
+              timedOut = true;
+              resolve(null);
+            }, 4500);
+          }),
+        ])
+        : null;
+      if (timeout) {
+        clearTimeout(timeout);
+        timeout = undefined;
+      }
       if (!snapshot) {
         // Retired OpenClaw local model-switch fences have no tool side effects and cannot be queried on DSH.
         if (fence && this.runtime.queryModelOperation && fence.gatewayBootId !== DSH_REMOTE_BINDING_VERSION
@@ -269,18 +306,120 @@ export class SessionCommandService {
           return !this.store.remote.get(`inputFence:${sessionId}`) && (!current || terminal.has(current.status));
         }
         const sessionNativeId = this.store.getSession(sessionId, 0)?.claudeSessionId;
+        const bindingKind = run
+          ? classifyPersistedRunBinding(
+            mapping as PersistedGatewayRunBinding | null,
+            run.runId,
+            sessionNativeId,
+            typeof sessionNativeId === 'string',
+          )
+          : null;
+        // Tier 2: Settle a non-mobile unbound reconciling run once the DSH Host proves the native session is idle.
+        if (
+          !fence
+          && run?.status === RemoteRunStatus.Reconciling
+          && bindingKind === LegacyRunClassification.MissingGatewayBinding
+          && this.runtime.querySessionIdle
+          && this.runtime.isSessionActive?.(sessionId) !== true
+          && this.store.remote.get(`runCommand:${sessionId}`) === null
+          && this.store.remote.get(`pendingRunStop:${sessionId}`) === null
+          && this.store.remote.get(`desktopStop:${sessionId}`) === null
+          && this.store.remote.hasCompleteExecutionHistory()
+        ) {
+          const isPriorBoot = this.store.remote.isPriorBootRun(sessionId, run.runId);
+          let idleQueryFailed = false;
+          let idleTimedOut = false;
+          const idleProof = await Promise.race([
+            this.runtime.querySessionIdle(sessionId, { allowOrphanedOpenTurn: isPriorBoot }, assertQueryCurrent).catch((): null => {
+              idleQueryFailed = true;
+              return null;
+            }),
+            new Promise<null>(resolve => {
+              timeout = setTimeout(() => {
+                idleTimedOut = true;
+                resolve(null);
+              }, 4500);
+            }),
+          ]);
+          if (timeout) {
+            clearTimeout(timeout);
+            timeout = undefined;
+          }
+          if (idleProof?.idle === true) {
+            if (generation !== this.ownershipOptions.getGeneration?.()
+              || (actor ? !sameOwner(actor, this.getOwner()) : this.getOwner() !== null)) return false;
+            this.store.remote.assertActor(sessionId, actor);
+            if (
+              this.runtime.isSessionActive?.(sessionId) !== true
+              && payloadHash(this.store.remote.run(sessionId)) === payloadHash(run)
+              && payloadHash(this.store.remote.get(`gatewayRun:${sessionId}`)) === payloadHash(mapping)
+              && this.store.remote.get(`inputFence:${sessionId}`) === null
+              && this.store.remote.get(`runCommand:${sessionId}`) === null
+              && this.store.remote.get(`pendingRunStop:${sessionId}`) === null
+              && this.store.remote.get(`desktopStop:${sessionId}`) === null
+            ) {
+              this.store.runSessionTransaction(() => {
+                assertQueryCurrent();
+                const latestNativeId = this.store.getSession(sessionId, 0)?.claudeSessionId;
+                const latestBindingKind = classifyPersistedRunBinding(
+                  this.store.remote.get<PersistedGatewayRunBinding>(`gatewayRun:${sessionId}`),
+                  run.runId,
+                  latestNativeId,
+                  typeof latestNativeId === 'string',
+                );
+                if (
+                  this.runtime.isSessionActive?.(sessionId) === true
+                  || payloadHash(this.store.remote.run(sessionId)) !== payloadHash(run)
+                  || latestBindingKind !== LegacyRunClassification.MissingGatewayBinding
+                  || this.store.remote.get(`inputFence:${sessionId}`) !== null
+                  || this.store.remote.get(`runCommand:${sessionId}`) !== null
+                  || this.store.remote.get(`pendingRunStop:${sessionId}`) !== null
+                  || this.store.remote.get(`desktopStop:${sessionId}`) !== null
+                ) {
+                  throw new Error('Recovery authority changed');
+                }
+                this.store.remote.updateRun(sessionId, RemoteRunStatus.Interrupted);
+                this.store.finalizeStreamingMessages?.(sessionId);
+                if (this.store.getSession(sessionId, 0)?.status === CoworkSessionStatusValue.Running) {
+                  this.store.updateSession(sessionId, { status: CoworkSessionStatusValue.Idle }, { touchUpdatedAt: false });
+                }
+                changed = true;
+              });
+              if (changed) {
+                remoteLogMessage('info', '[SessionCommand] Settled unbound reconciling run via host idle proof', {
+                  sessionId,
+                  runId: run.runId,
+                  reason: idleProof.reason ?? null,
+                  lastTurnEndAt: idleProof.lastTurnEndAt ?? null,
+                  isPriorBoot,
+                });
+                remoteDiagnosticLog('desktop.run.terminal', {
+                  localSessionId: sessionId,
+                  runId: run.runId,
+                  status: RemoteRunStatus.Interrupted,
+                  result: 'success',
+                }, 'info');
+                try { this.ownershipOptions.onRecovered?.(sessionId); } catch { /* UI notification follows commit. */ }
+                return true;
+              }
+            }
+          } else {
+            remoteLogMessage('debug', '[SessionCommand] Unbound reconciling run not proven idle', {
+              sessionId,
+              runId: run.runId,
+              reason: idleProof?.reason ?? null,
+              lastTurnEndAt: idleProof?.lastTurnEndAt ?? null,
+              isPriorBoot,
+              idleQueryFailed,
+              idleTimedOut,
+            });
+          }
+        }
         remoteLogMessage('debug', '[SessionCommand] Recovery query returned no snapshot', {
           sessionId,
           runId: run?.runId ?? null,
           runStatus: run?.status ?? null,
-          bindingKind: run
-            ? classifyPersistedRunBinding(
-              mapping as PersistedGatewayRunBinding | null,
-              run.runId,
-              sessionNativeId,
-              typeof sessionNativeId === 'string',
-            )
-            : null,
+          bindingKind,
           hasInputFence: Boolean(fence),
           queryFailed,
           timedOut,
@@ -338,7 +477,7 @@ export class SessionCommandService {
               changed = true;
             }
           }
-          if (!changed && this.runtime.isSessionActive?.(sessionId) !== true) {
+          if (!changed && !locallyActive && this.runtime.isSessionActive?.(sessionId) !== true) {
             try {
               assertQueryCurrent();
             } catch {
@@ -347,6 +486,7 @@ export class SessionCommandService {
             if (payloadHash(this.store.remote.run(sessionId)) === payloadHash(run)) {
               this.store.runSessionTransaction(() => {
                 this.store.remote.updateRun(sessionId, terminalStatus);
+                this.store.finalizeStreamingMessages?.(sessionId);
                 this.store.updateSession(sessionId, { status: terminalStatus === 'succeeded' ? 'completed' : terminalStatus === 'failed' ? 'error' : 'idle' }, { touchUpdatedAt: false });
                 changed = true;
               });
@@ -381,6 +521,16 @@ export class SessionCommandService {
     const fence = this.store.remote.get<InputFence>(`inputFence:${sessionId}`);
     const run = this.store.remote.run(sessionId);
     const mapping = this.store.remote.get<{ gatewayBootId?: string; remoteRunId?: string }>(`gatewayRun:${sessionId}`);
+    const sessionNativeId = this.store.getSession(sessionId, 0)?.claudeSessionId;
+    const bindingKind = run
+      ? classifyPersistedRunBinding(
+        mapping as PersistedGatewayRunBinding | null,
+        run.runId,
+        sessionNativeId,
+        typeof sessionNativeId === 'string',
+      )
+      : null;
+    const dispatch = run ? this.store.remote.getDispatchSummary(sessionId, run.runId) : null;
     console.warn('[SessionCommand] Blocked by pending recovery', {
       sessionId,
       action,
@@ -388,8 +538,14 @@ export class SessionCommandService {
       fenceBootId: fence?.gatewayBootId ?? null,
       fencePhase: fence?.phase ?? null,
       hasSyncTarget: Boolean(fence?.syncTargetId || fence?.remoteRunId),
+      runId: run?.runId ?? null,
       runStatus: run?.status ?? null,
+      runStartedAt: run?.startedAt ?? null,
       gatewayBootId: mapping?.gatewayBootId ?? null,
+      bindingKind,
+      hasRunCommand: this.store.remote.get(`runCommand:${sessionId}`) !== null,
+      dispatchOrigin: dispatch?.origin ?? null,
+      dispatchPhase: dispatch?.phase ?? null,
     });
   }
 

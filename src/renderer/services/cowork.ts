@@ -2307,6 +2307,8 @@ class CoworkService {
             if (pageResult?.success && pageResult.messages && pageResult.messages.length > 0) {
               const returnedOffset = pageResult.offset ?? preservedWindow.offset;
               const returnedEnd = returnedOffset + pageResult.messages.length;
+              const previouslyLoadedEnd =
+                previouslyLoadedSession.messagesOffset + previouslyLoadedSession.messages.length;
               const latestLoadedSession = store.getState().cowork.currentSession;
               const latestLoadedEnd = latestLoadedSession
                 ? latestLoadedSession.messagesOffset + latestLoadedSession.messages.length
@@ -2323,7 +2325,21 @@ class CoworkService {
                   'debug',
                   `kept a newer in-memory history window for session ${sessionId}; loaded offset=${latestLoadedSession.messagesOffset}, count=${latestLoadedSession.messages.length}; refresh offset=${returnedOffset}, count=${pageResult.messages.length}.`,
                 );
-                return latestLoadedSession;
+                const sessionAdvancedInFlight =
+                  latestLoadedSession.messagesOffset !== previouslyLoadedSession.messagesOffset
+                  || latestLoadedEnd !== previouslyLoadedEnd
+                  || latestLoadedSession.status !== previouslyLoadedSession.status;
+                if (!sessionAdvancedInFlight) {
+                  if (latestLoadedSession.status !== session.status) {
+                    store.dispatch(updateSessionStatus({ sessionId, status: session.status }));
+                  }
+                  this.setCurrentSessionStreaming(
+                    sessionId,
+                    session.status === CoworkSessionStatusValue.Running,
+                    'load_session_preserved_status_sync',
+                  );
+                }
+                return store.getState().cowork.currentSession ?? latestLoadedSession;
               }
               session = {
                 ...session,

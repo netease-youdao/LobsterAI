@@ -174,7 +174,7 @@ export class RemoteSecurityJournal {
     if (this.active || !this.singleWriterVerified || !this.io.restart) throw new RemoteSecurityJournalError('Journal cannot safely restart');
     await this.io.restart();
     this.anchor = null; this.encoded = null; this.poisoned = false;
-    return this.initialize({ ...evidence, legacyCheckpointVerified: false });
+    return this.initialize({ ...evidence, legacyCheckpointVerified: evidence.legacyCheckpointVerified === true });
   }
   async prepare(operation: { operationId: string; operationDigest: string }): Promise<RemoteSecurityCommit> {
     return this.exclusive(async () => {

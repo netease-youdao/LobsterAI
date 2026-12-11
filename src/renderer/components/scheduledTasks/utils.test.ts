@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
-import { DeliveryMode } from '../../../scheduledTask/constants';
+import { DeliveryMode, ScheduleKind } from '../../../scheduledTask/constants';
 import type { ScheduledTask, ScheduledTaskConversationOption } from '../../../scheduledTask/types';
 import { i18nService } from '../../services/i18n';
 import {
@@ -9,6 +9,7 @@ import {
   formatDateTimeMinute,
   formatDeliveryLabel,
   formatElapsedDuration,
+  formatScheduleLabel,
   getTaskDisplayStatus,
   stripCronMetadataPrefix,
   TaskDisplayStatus,
@@ -229,5 +230,31 @@ describe('stripCronMetadataPrefix', () => {
 
   test('only strips the leading tag, not later brackets', () => {
     expect(stripCronMetadataPrefix('[cron:id name] keep [this]')).toBe('keep [this]');
+  });
+});
+
+describe('formatScheduleLabel', () => {
+  test.each([
+    '0 9 * * *',
+    '0 9 * * 1-5',
+    '15 * * * *',
+    '0 9 15 * *',
+    '0 9 * 1 *',
+  ])('includes explicit timezone suffix for %s', expr => {
+    const label = formatScheduleLabel({
+      kind: ScheduleKind.Cron,
+      expr,
+      tz: 'America/New_York',
+    });
+
+    expect(label).toContain('(America/New_York)');
+  });
+
+  test('omits timezone suffix when tz is absent or whitespace-only', () => {
+    const withoutTz = formatScheduleLabel({ kind: ScheduleKind.Cron, expr: '0 9 * * *' });
+    const blankTz = formatScheduleLabel({ kind: ScheduleKind.Cron, expr: '0 9 * * *', tz: '   ' });
+
+    expect(blankTz).toBe(withoutTz);
+    expect(blankTz).not.toContain('()');
   });
 });

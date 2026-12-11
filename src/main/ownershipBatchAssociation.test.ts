@@ -1057,9 +1057,11 @@ it.each([RetainedImPlatform.Feishu, RetainedImPlatform.WeCom, RetainedImPlatform
     expect(sendReply).toHaveBeenCalledTimes(1);
 
     const plan = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
-    const result = await f.service.commitBatch({ planId: plan.planId, planVersion: plan.planVersion,
-      accountGeneration: plan.accountGeneration, requestId: 'claim-im-history' });
-    expect(result.committedSessionIds).toContain(sessionId);
+    expect(plan.eligibleSessionCount).toBe(0);
+    f.remote.transaction(() => {
+      f.remote.associateHistorical(sessionId, alicePersonal, Date.now(), OWNERSHIP_BATCH_SOURCE);
+    });
+    expect(f.remote.sync(sessionId)).toBeNull();
     for (actor of [bobPersonal, aliceEnterprise, null]) await handler.enqueue(event);
     expect(runtime.continueSession).toHaveBeenCalledTimes(1);
     actor = alicePersonal;
@@ -1113,13 +1115,11 @@ it.each([
     };
 
     const plan = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
-    const result = await f.service.commitBatch({
-      planId: plan.planId,
-      planVersion: plan.planVersion,
-      accountGeneration: plan.accountGeneration,
-      requestId: `claim-im-command-${platform}`,
+    expect(plan.eligibleSessionCount).toBe(0);
+    f.remote.transaction(() => {
+      f.remote.associateHistorical(sessionId, alicePersonal, Date.now(), OWNERSHIP_BATCH_SOURCE);
     });
-    expect(result.committedSessionIds).toContain(sessionId);
+    expect(f.remote.sync(sessionId)).toBeNull();
     expect(f.remote.sourceOwner(imAutomationSourceId(platform, 'bot'))).toBeNull();
 
     let actor: RemoteOwner | null = alicePersonal;
@@ -1303,5 +1303,47 @@ describe('legacy reconciling runs and delegation-source idle attribution', () =>
         blockingAgentId: AgentId.Main,
       }),
     ]));
+  });
+
+  it('supports Recent7Days scope, computes recent7DaysSessionCount, and excludes scheduled and IM sessions', async () => {
+    const day = 24 * 60 * 60 * 1000;
+    const now = 1_800_000_000_000;
+    const f = createFixture();
+    f.db.exec(`CREATE TABLE IF NOT EXISTS im_session_mappings(
+      im_conversation_id TEXT NOT NULL, platform TEXT NOT NULL, cowork_session_id TEXT NOT NULL, agent_id TEXT NOT NULL DEFAULT 'main',
+      PRIMARY KEY(im_conversation_id, platform, agent_id)
+    )`);
+    f.createSession('recent-3d', { updatedAt: now - 3 * day });
+    f.createSession('recent-15d', { updatedAt: now - 15 * day });
+    f.createSession('old-45d', { updatedAt: now - 45 * day });
+    f.createSession('cron-session', { updatedAt: now - 1 * day });
+    f.createSession('im-session', { updatedAt: now - 1 * day });
+    f.db.exec('ALTER TABLE cowork_sessions ADD COLUMN scheduled_task_id TEXT');
+    f.remote.transaction(() => {
+      f.db.prepare("UPDATE cowork_sessions SET scheduled_task_id='daily-job' WHERE id='cron-session'").run();
+    });
+    f.db.prepare("INSERT INTO im_session_mappings VALUES ('c','popo:b','im-session','main')").run();
+
+    const summary = await f.service.getLegacySummary();
+    expect(summary.unassociatedSessionCount).toBe(3);
+    expect(summary.recent7DaysSessionCount).toBe(1);
+    expect(summary.recent30DaysSessionCount).toBe(2);
+
+    const preview7d = await f.service.previewBatch({ scope: OwnershipBatchScope.Recent7Days, includeItems: true });
+    expect(preview7d.eligible).toBe(true);
+    expect(preview7d.eligibleSessionCount).toBe(1);
+    expect(preview7d.groups?.[0]?.tasks.map(t => t.id)).toEqual(['recent-3d']);
+
+    const committed = await f.service.commitBatch({
+      planId: preview7d.planId,
+      planVersion: preview7d.planVersion,
+      accountGeneration: preview7d.accountGeneration,
+      requestId: 'commit-recent-7d',
+    });
+    expect(committed.committedSessionIds).toEqual(['recent-3d']);
+    expect(f.remote.sync('recent-3d')).not.toBeNull();
+    expect(f.remote.sync('recent-15d')).toBeNull();
+    expect(f.remote.sync('cron-session')).toBeNull();
+    expect(f.remote.sync('im-session')).toBeNull();
   });
 });

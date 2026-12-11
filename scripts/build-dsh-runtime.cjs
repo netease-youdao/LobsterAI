@@ -90,6 +90,12 @@ const PATCH_SENTINELS = [
     occurrences: 1,
   },
   {
+    patch: '17-continue-truncated-step.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js',
+    expect: 'plugin:lobsterai/passive-context',
+    occurrences: 1,
+  },
+  {
     patch: '17-file-reference-dispose-guard.cjs',
     file: 'node_modules/@deepseek-ai/dsh-file-reference-local/lib/index.js',
     expect: 'const task = Promise.resolve(fiber.dispose()).catch((error) => {',

@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from 'crypto';
 import { isAbsolute } from 'path';
 
-import type { RemoteOwner } from '../../shared/remote/constants';
+import type { RemoteAdmissionProgress, RemoteOwner } from '../../shared/remote/constants';
 import type { RetentionState } from '../../shared/remote/retention';
 import { parseRemoteSyncTarget, type RemoteSyncTargetIdentity } from '../../shared/remote/syncTarget';
 import { payloadHash, sameOwner, stableJson } from './canonical';
+import { prunePristineExcludedRemoteSyncRows } from './remoteCloudSyncPolicy';
 import { RemoteDeletionSyncKind } from './remoteDeletionSyncPolicy';
+import { type AdmissionStateRow, hasPristineSyncRowHeader, stateIdentitySql } from './remoteDisplayHealthAdmission';
 import { migrateVerifiedRemoteTargetCatalogRouting, migrateVerifiedRemoteTargetFileRouting } from './remoteEnvironmentMigration';
 import { materializeRemotePreparedInputSources } from './remotePreparedInputSnapshots';
 import { remotePublicationAllowed,RemotePublicationKind, RemotePublicationOrigins } from './remotePublicationOrigins';
@@ -39,6 +41,8 @@ const sessionKeys = ['import', 'syncFailure', 'snapshotEpoch', 'snapshotReason',
 const sessionPrefixes = ['replyContentVersion:', 'fileTerminalBoundary:'];
 const accountKeys = ['settings', 'controlQueue', 'namePending', 'agentCatalogFailure', 'questionCapability', 'agentCapabilities', 'dualApprovalCapability'];
 const ownSessions = "SELECT session_id FROM cowork_session_ownership WHERE owner_user_id=? AND owner_scope_key=? AND ownership_status='confirmed'";
+const VALIDATING_BATCH_LIMIT = 25;
+const VALIDATING_BATCH_BUDGET_MS = 15;
 const hasArchives = (store: Store): boolean => !!store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='remote_sync_target_archives'").get();
 
 export function remoteSyncTargetId(target: RemoteSyncTargetIdentity, owner: RemoteOwner, registrationScope?: string): string {
@@ -138,8 +142,24 @@ export class RemoteSyncTargetStore {
     if (input.targetId && input.targetId !== targetId) throw new RemoteSyncStateError('Synchronization target identity mismatch');
     return this.activateInternal({ ...input, targetId, syncTarget: target });
   }
-  private rows(owner: RemoteOwner): SyncRow[] {
+  private rows(owner: RemoteOwner, selected?: ReadonlySet<string>): SyncRow[] {
+    if (selected) {
+      if (!selected.size) return [];
+      return this.store.db.prepare(
+        `SELECT * FROM remote_sync WHERE local_id IN (SELECT value FROM json_each(?)) AND local_id IN (${ownSessions})`,
+      ).all(JSON.stringify([...selected]), owner.userId, owner.scopeKey) as SyncRow[];
+    }
     return this.store.db.prepare(`SELECT * FROM remote_sync WHERE local_id IN (${ownSessions})`).all(owner.userId, owner.scopeKey) as SyncRow[];
+  }
+  private readSessionRunValues(localId: string): string[] {
+    const values: string[] = [];
+    const direct = this.store.db.prepare('SELECT value FROM remote_state WHERE key=?').get(`run:${localId}`) as { value: string } | undefined;
+    if (direct) values.push(direct.value);
+    for (const fact of this.store.db.prepare('SELECT value FROM remote_state WHERE key>=? AND key<?')
+      .iterate(`runHistory:${localId}:`, `runHistory:${localId};`) as Iterable<{ value: string }>) {
+      values.push(fact.value);
+    }
+    return values;
   }
   private state(): StateRow[] { return this.store.db.prepare('SELECT key,value FROM remote_state').all() as StateRow[]; }
   private canClaim(rows: SyncRow[], deviceId: string, states: RetentionState[]): boolean {
@@ -169,30 +189,48 @@ export class RemoteSyncTargetStore {
       target.owner.scopeKey, target.deviceId, target.syncTarget ? stableJson(target.syncTarget) : null);
   }
   private tagExecution(owner: RemoteOwner, targetId: string, verifiedSessions = new Set<string>(), selected?: Set<string>): void {
-    const sessions = new Map(this.rows(owner).filter(row => !selected || selected.has(row.local_id)).map(row => [row.local_id, row]));
+    if (selected && !selected.size) return;
+    const sessions = new Map(this.rows(owner, selected).map(row => [row.local_id, row]));
     const ids = new Set(sessions.keys());
-    for (const row of this.state()) {
-      if (row.key.startsWith('inbox:')) {
-        let value: any;
-        try { value = JSON.parse(row.value); } catch (error) { if (selected) continue; throw error; }
-        if (!value || typeof value !== 'object' || selected && !selected.has(value.localSessionId)) continue;
-        const session = sessions.get(value.localSessionId);
-        const remoteId = value.remoteSessionId || value.command?.sessionId;
-        if (value.owner && sameOwner(value.owner, owner) && !value.targetId && verifiedSessions.has(value.localSessionId)
-          && session && remoteId === session.session_id) {
-          value.targetId = targetId;
-          this.store.db.prepare('UPDATE remote_state SET value=? WHERE key=?').run(stableJson(value), row.key);
-        }
-      } else if ([...ids].some(id => row.key === `run:${id}` || row.key.startsWith(`runHistory:${id}:`))) {
-        const run = JSON.parse(row.value);
-        if (typeof run.runId === 'string') this.store.db.prepare('INSERT OR IGNORE INTO remote_state VALUES (?,?)')
-          .run(`syncRunTarget:${run.runId}`, JSON.stringify(targetId));
+    const insertRunTarget = this.store.db.prepare('INSERT OR IGNORE INTO remote_state VALUES (?,?)');
+    const updateState = this.store.db.prepare('UPDATE remote_state SET value=? WHERE key=?');
+    const selectedJson = selected ? JSON.stringify([...selected]) : null;
+    const inboxRows = selectedJson
+      ? (this.store.db.prepare(
+        `SELECT key,value FROM remote_state WHERE ${stateIdentitySql('localSessionId')} IN (SELECT value FROM json_each(?)) AND key>='inbox:' AND key<'inbox;'`,
+      ).all(selectedJson) as StateRow[])
+      : (this.store.db.prepare("SELECT key,value FROM remote_state WHERE key>='inbox:' AND key<'inbox;'").all() as StateRow[]);
+    for (const row of inboxRows) {
+      let value: any;
+      try { value = JSON.parse(row.value); } catch (error) { if (selected) continue; throw error; }
+      if (!value || typeof value !== 'object' || selected && !selected.has(value.localSessionId)) continue;
+      const session = sessions.get(value.localSessionId);
+      const remoteId = value.remoteSessionId || value.command?.sessionId;
+      if (value.owner && sameOwner(value.owner, owner) && !value.targetId && verifiedSessions.has(value.localSessionId)
+        && session && remoteId === session.session_id) {
+        value.targetId = targetId;
+        updateState.run(stableJson(value), row.key);
       }
     }
-    for (const row of this.store.db.prepare(`SELECT DISTINCT session_id,json_extract(metadata,'$.remoteRunId') AS run_id FROM cowork_messages
-      WHERE session_id IN (${ownSessions}) AND json_valid(metadata) AND json_type(metadata,'$.remoteRunId')='text'`).all(owner.userId, owner.scopeKey) as Array<{ session_id: string; run_id: string }>) {
-      if (selected && !selected.has(row.session_id)) continue;
-      this.store.db.prepare('INSERT OR IGNORE INTO remote_state VALUES (?,?)').run(`syncRunTarget:${row.run_id}`, JSON.stringify(targetId));
+    for (const id of ids) {
+      for (const raw of this.readSessionRunValues(id)) {
+        const run = JSON.parse(raw);
+        if (typeof run.runId === 'string') insertRunTarget.run(`syncRunTarget:${run.runId}`, JSON.stringify(targetId));
+      }
+    }
+    const messageRuns = selectedJson
+      ? (this.store.db.prepare(
+        `SELECT DISTINCT session_id,json_extract(metadata,'$.remoteRunId') AS run_id FROM cowork_messages
+         WHERE session_id IN (SELECT value FROM json_each(?)) AND session_id IN (${ownSessions})
+           AND instr(metadata,'remoteRunId')>0 AND json_valid(metadata) AND json_type(metadata,'$.remoteRunId')='text'`,
+      ).all(selectedJson, owner.userId, owner.scopeKey) as Array<{ session_id: string; run_id: string }>)
+      : (this.store.db.prepare(
+        `SELECT DISTINCT session_id,json_extract(metadata,'$.remoteRunId') AS run_id FROM cowork_messages
+         WHERE session_id IN (${ownSessions}) AND instr(metadata,'remoteRunId')>0
+           AND json_valid(metadata) AND json_type(metadata,'$.remoteRunId')='text'`,
+      ).all(owner.userId, owner.scopeKey) as Array<{ session_id: string; run_id: string }>);
+    for (const row of messageRuns) {
+      insertRunTarget.run(`syncRunTarget:${row.run_id}`, JSON.stringify(targetId));
     }
   }
   private transportState(row: StateRow, ids: Set<string>): boolean {
@@ -211,8 +249,8 @@ export class RemoteSyncTargetStore {
     for (const [table, column] of Object.entries(tables)) {
       let index = 0, cursor = 0;
       while (true) {
-        const rows = this.store.db.prepare(`SELECT rowid AS archive_cursor,* FROM ${table} WHERE ${column} IN (${ownSessions}) AND rowid>? ORDER BY rowid LIMIT 64`)
-          .all(owner.userId, owner.scopeKey, cursor) as Array<Row & { archive_cursor: number }>;
+        const rows = this.store.db.prepare(`SELECT rowid AS archive_cursor,* FROM ${table} WHERE rowid>? AND +${column} IN (${ownSessions}) ORDER BY rowid LIMIT 64`)
+          .all(cursor, owner.userId, owner.scopeKey) as Array<Row & { archive_cursor: number }>;
         if (!rows.length) break;
         for (const { archive_cursor, ...row } of rows) { insert.run(targetId, table, index++, stableJson(row)); cursor = archive_cursor; }
       }
@@ -265,26 +303,30 @@ export class RemoteSyncTargetStore {
     this.store.db.prepare('DELETE FROM remote_sync_target_archive_manifests WHERE target_id=?').run(targetId);
   }
   private history(owner: RemoteOwner, targetId: string, selected?: Set<string>): void {
-    for (const row of this.rows(owner)) {
-      if (selected && !selected.has(row.local_id)) continue;
+    if (selected && !selected.size) return;
+    const readOrigin = this.store.db.prepare('SELECT value FROM remote_state WHERE key=?');
+    const readMessageRuns = this.store.db.prepare(
+      `SELECT DISTINCT json_extract(metadata,'$.remoteRunId') AS run_id FROM cowork_messages
+       WHERE session_id=? AND instr(metadata,'remoteRunId')>0 AND json_valid(metadata) AND json_type(metadata,'$.remoteRunId')='text'`,
+    );
+    const upsertHistory = this.store.db.prepare('INSERT OR REPLACE INTO remote_state VALUES (?,?)');
+    for (const row of this.rows(owner, selected)) {
       const runIds: string[] = [];
-      for (const fact of this.store.db.prepare('SELECT value FROM remote_state WHERE key=? OR key LIKE ?').iterate(`run:${row.local_id}`, `runHistory:${row.local_id}:%`) as Iterable<{ value: string }>) {
-        const run = JSON.parse(fact.value);
-        const origin = this.store.db.prepare('SELECT value FROM remote_state WHERE key=?').get(`syncRunTarget:${run.runId}`) as { value: string } | undefined;
+      for (const raw of this.readSessionRunValues(row.local_id)) {
+        const run = JSON.parse(raw);
+        const origin = readOrigin.get(`syncRunTarget:${run.runId}`) as { value: string } | undefined;
         if (origin && JSON.parse(origin.value) !== targetId) runIds.push(run.runId);
       }
-      for (const message of this.store.db.prepare('SELECT metadata FROM cowork_messages WHERE session_id=?').iterate(row.local_id) as Iterable<{ metadata: string | null }>) {
-        let metadata: { remoteRunId?: string };
-        try { metadata = JSON.parse(message.metadata || '{}'); } catch { continue; }
-        if (!metadata.remoteRunId) continue;
-        const origin = this.store.db.prepare('SELECT value FROM remote_state WHERE key=?').get(`syncRunTarget:${metadata.remoteRunId}`) as { value: string } | undefined;
-        if (origin && JSON.parse(origin.value) !== targetId) runIds.push(metadata.remoteRunId);
+      for (const message of readMessageRuns.iterate(row.local_id) as Iterable<{ run_id: string }>) {
+        if (!message.run_id) continue;
+        const origin = readOrigin.get(`syncRunTarget:${message.run_id}`) as { value: string } | undefined;
+        if (origin && JSON.parse(origin.value) !== targetId) runIds.push(message.run_id);
       }
-      this.store.db.prepare('INSERT OR REPLACE INTO remote_state VALUES (?,?)').run(`syncTargetHistory:${row.local_id}`, stableJson({ targetId, runIds: [...new Set(runIds)] }));
+      upsertHistory.run(`syncTargetHistory:${row.local_id}`, stableJson({ targetId, runIds: [...new Set(runIds)] }));
     }
   }
   private claim(owner: RemoteOwner, targetId: string, verifiedStates: RetentionState[], previousId?: string, selected?: Set<string>): void {
-    const claimedRows = this.rows(owner).filter(row => !selected || selected.has(row.local_id));
+    const claimedRows = this.rows(owner, selected);
     for (const row of claimedRows) if (!this.origins.claimSession(row.local_id, owner, targetId, verifiedStates.some(state => state.localSessionId === row.local_id)))
       throw new RemoteSyncStateError('Session publication origin does not match the service');
     const environments = new Set(claimedRows.map(row => row.sync_environment).filter((value): value is string => value !== null));
@@ -300,7 +342,9 @@ export class RemoteSyncTargetStore {
     }
     if (previousId) for (const row of this.store.db.prepare('SELECT environment FROM remote_sync_target_aliases WHERE target_id=?').all(previousId) as Array<{ environment: string }>) environments.add(row.environment);
     for (const environment of environments) this.store.db.prepare('INSERT OR IGNORE INTO remote_sync_target_aliases VALUES (?,?)').run(targetId, environment);
-    migrateVerifiedRemoteTargetFileRouting(this.store, { owner, deviceId: device.device_id, targetId, legacyEnvironments: [...environments], localSessionIds: selected });
+    if (!selected || selected.size > 0) {
+      migrateVerifiedRemoteTargetFileRouting(this.store, { owner, deviceId: device.device_id, targetId, legacyEnvironments: [...environments], localSessionIds: selected });
+    }
     for (const row of claimedRows) this.store.db.prepare('UPDATE remote_sync SET sync_environment=? WHERE local_id=?').run(targetId, row.local_id);
     for (const environment of environments) for (const prefix of (selected ? ['projectionMode:', 'questionProjectionMode:projectionMode:'] : ['projectionMode:', 'questionProjectionMode:projectionMode:', 'retentionFence:'])) {
       const sourceKey = `${prefix}${JSON.stringify([environment, owner.userId, owner.scopeKey, device.device_id])}`;
@@ -321,36 +365,69 @@ export class RemoteSyncTargetStore {
       this.store.db.prepare('INSERT OR IGNORE INTO remote_state SELECT ?,value FROM remote_state WHERE key=?')
         .run(`${prefix}:${targetId}:${suffix}${end}`, `${prefix}:${environment}:${suffix}${end}`);
     }
-    if (previousId) {
+    if (previousId && (!selected || selected.size > 0)) {
       const selectedCommands = new Set<string>();
       const selectedRuns = new Set<string>();
       if (selected) for (const localId of selected) {
-        for (const fact of this.store.db.prepare('SELECT value FROM remote_state WHERE key=? OR key LIKE ?').iterate(`run:${localId}`, `runHistory:${localId}:%`) as Iterable<{ value: string }>) {
-          const value = JSON.parse(fact.value); if (typeof value.runId === 'string') selectedRuns.add(value.runId);
+        for (const raw of this.readSessionRunValues(localId)) {
+          const value = JSON.parse(raw); if (typeof value.runId === 'string') selectedRuns.add(value.runId);
         }
       }
+      const readState = this.store.db.prepare('SELECT value FROM remote_state WHERE key=?');
+      const upsertState = this.store.db.prepare('INSERT OR REPLACE INTO remote_state VALUES (?,?)');
+      const deleteState = this.store.db.prepare('DELETE FROM remote_state WHERE key=?');
       const move = (source: StateRow, key: string, value: string): void => {
-        const existing = this.store.db.prepare('SELECT value FROM remote_state WHERE key=?').get(key) as { value: string } | undefined;
+        const existing = readState.get(key) as { value: string } | undefined;
         if (key !== source.key && existing && existing.value !== value) throw new RemoteSyncStateError('Conflicting synchronization operation routing');
-        this.store.db.prepare('INSERT OR REPLACE INTO remote_state VALUES (?,?)').run(key, value);
-        if (key !== source.key) this.store.db.prepare('DELETE FROM remote_state WHERE key=?').run(source.key);
+        upsertState.run(key, value);
+        if (key !== source.key) deleteState.run(source.key);
       };
-      for (const row of this.state()) if (row.key.startsWith('inbox:') || row.key.startsWith('syncRunTarget:')) {
+      const inboxRows = selected
+        ? (this.store.db.prepare(
+          `SELECT key,value FROM remote_state WHERE ${stateIdentitySql('localSessionId')} IN (SELECT value FROM json_each(?)) AND key>='inbox:' AND key<'inbox;'`,
+        ).all(JSON.stringify([...selected])) as StateRow[])
+        : (this.store.db.prepare("SELECT key,value FROM remote_state WHERE key>='inbox:' AND key<'inbox;'").all() as StateRow[]);
+      for (const row of inboxRows) {
         let value: any;
         try { value = JSON.parse(row.value); } catch (error) { if (selected) continue; throw error; }
-        if (selected && (row.key.startsWith('inbox:') ? !value || !selected.has(value.localSessionId) : !selectedRuns.has(row.key.slice('syncRunTarget:'.length)))) continue;
-        if (row.key.startsWith('inbox:') && typeof value.command?.commandId === 'string') selectedCommands.add(value.command.commandId);
-        if (row.key.startsWith('inbox:') ? value.targetId === previousId && sameOwner(value.owner, owner) : value === previousId) {
-          if (typeof value === 'object') value.targetId = targetId;
+        if (selected && (!value || !selected.has(value.localSessionId))) continue;
+        if (typeof value.command?.commandId === 'string') selectedCommands.add(value.command.commandId);
+        if (value.targetId === previousId && sameOwner(value.owner, owner)) {
+          value.targetId = targetId;
           const key = row.key.startsWith(`inbox:${previousId}:`) ? `inbox:${targetId}:${row.key.slice(`inbox:${previousId}:`.length)}` : row.key;
-          move(row, key, stableJson(typeof value === 'object' ? value : targetId));
+          move(row, key, stableJson(value));
         }
       }
-      for (const row of this.state()) if (row.key.startsWith(`inputOperation:${previousId}:`) && (!selected || selectedCommands.has(row.key.slice(`inputOperation:${previousId}:`.length)))) {
-        move(row, `inputOperation:${targetId}:${row.key.slice(`inputOperation:${previousId}:`.length)}`, row.value);
-      } else if (row.key.startsWith('inputFence:') && claimedRows.some(session => row.key === `inputFence:${session.local_id}`)) {
-        const value = JSON.parse(row.value);
-        if (value.syncTargetId === previousId) move(row, row.key, stableJson({ ...value, syncTargetId: targetId }));
+      const runTargetRows: StateRow[] = selected
+        ? [...selectedRuns].flatMap(runId => {
+          const key = `syncRunTarget:${runId}`;
+          const row = readState.get(key) as { value: string } | undefined;
+          return row ? [{ key, value: row.value }] : [];
+        })
+        : (this.store.db.prepare("SELECT key,value FROM remote_state WHERE key>='syncRunTarget:' AND key<'syncRunTarget;'").all() as StateRow[]);
+      for (const row of runTargetRows) {
+        let value: any;
+        try { value = JSON.parse(row.value); } catch (error) { if (selected) continue; throw error; }
+        if (value === previousId) move(row, row.key, stableJson(targetId));
+      }
+      const opPrefix = `inputOperation:${previousId}:`;
+      const inputOpRows: StateRow[] = selected
+        ? [...selectedCommands].flatMap(commandId => {
+          const key = `${opPrefix}${commandId}`;
+          const row = readState.get(key) as { value: string } | undefined;
+          return row ? [{ key, value: row.value }] : [];
+        })
+        : (this.store.db.prepare('SELECT key,value FROM remote_state WHERE key>=? AND key<?')
+          .all(opPrefix, `inputOperation:${previousId};`) as StateRow[]);
+      for (const row of inputOpRows) {
+        move(row, `inputOperation:${targetId}:${row.key.slice(opPrefix.length)}`, row.value);
+      }
+      for (const session of claimedRows) {
+        const key = `inputFence:${session.local_id}`;
+        const fence = readState.get(key) as { value: string } | undefined;
+        if (!fence) continue;
+        const value = JSON.parse(fence.value);
+        if (value.syncTargetId === previousId) move({ key, value: fence.value }, key, stableJson({ ...value, syncTargetId: targetId }));
       }
     }
     this.tagExecution(owner, targetId, new Set(verifiedStates.map(state => state.localSessionId)), selected);
@@ -368,7 +445,28 @@ export class RemoteSyncTargetStore {
   controlAdmissionBlocked(owner: RemoteOwner, targetId: string): boolean {
     return this.admissions.ownerBlocked(owner) || this.active(owner)?.targetId !== targetId || this.admissions.controlBlocked(targetId);
   }
-  /** One resume step; the owner gate forbids remote writers until the final pointer commit. */
+  admissionProgress(owner: RemoteOwner, targetId: string): RemoteAdmissionProgress | null {
+    const job = this.admissions.job(targetId);
+    if (!job || job.owner_user_id !== owner.userId || job.owner_scope_key !== owner.scopeKey || job.phase === AdmissionJobPhase.Complete) {
+      return null;
+    }
+    if (job.phase === AdmissionJobPhase.Archiving) {
+      const total = Object.keys(tables).length + 1;
+      return { phase: job.phase, processed: Math.min(job.table_index, total), total };
+    }
+    const totalRow = this.store.db.prepare(`SELECT count(*) AS n FROM remote_sync WHERE local_id IN (${ownSessions})`)
+      .get(owner.userId, owner.scopeKey) as { n: number };
+    const processedRow = this.store.db.prepare(
+      `SELECT count(*) AS n FROM remote_sync_session_admissions
+       WHERE target_id=? AND owner_user_id=? AND owner_scope_key=? AND local_session_id<=?`,
+    ).get(targetId, owner.userId, owner.scopeKey, job.task_cursor) as { n: number };
+    return {
+      phase: job.phase,
+      processed: Math.min(processedRow.n, totalRow.n),
+      total: totalRow.n,
+    };
+  }
+  /** One time-sliced resume step; the owner gate forbids remote writers until the final pointer commit. */
   resumeAdmission(input: { owner: RemoteOwner; deviceId: string; syncTarget: RemoteSyncTargetIdentity | null; registrationScope?: string }): RemoteSyncTargetActivationResult | null {
     const targetId = input.syncTarget ? remoteSyncTargetId(input.syncTarget, input.owner, input.registrationScope) : `legacy:${payloadHash([input.owner.userId, input.owner.scopeKey, input.deviceId])}`;
     const previous = this.active(input.owner);
@@ -378,36 +476,74 @@ export class RemoteSyncTargetStore {
     if (job.phase === AdmissionJobPhase.Archiving) { this.admissions.archivePage(job, tables); return null; }
     if (job.phase === AdmissionJobPhase.Complete) return { ...this.active(input.owner)!, kind: RemoteSyncTargetActivationKind.Claimed };
     return this.store.db.transaction(() => {
-      const row = this.store.db.prepare(`SELECT * FROM remote_sync s WHERE local_id IN (${ownSessions})
+      const started = performance.now();
+      const batch = this.store.db.prepare(`SELECT * FROM remote_sync s WHERE local_id IN (${ownSessions})
         AND (local_id>? OR NOT EXISTS(SELECT 1 FROM remote_sync_session_admissions a WHERE a.target_id=? AND a.local_session_id=s.local_id))
-        ORDER BY local_id LIMIT 1`).get(input.owner.userId, input.owner.scopeKey, job.task_cursor, targetId) as SyncRow | undefined;
-      if (row) {
-        this.store.db.prepare('INSERT OR IGNORE INTO remote_sync_session_admissions VALUES(?,?,?,?,?,?,?,?,?)')
-          .run(targetId, input.owner.userId, input.owner.scopeKey, input.deviceId, row.local_id, row.session_id,
+        ORDER BY local_id LIMIT ?`).all(input.owner.userId, input.owner.scopeKey, job.task_cursor, targetId, VALIDATING_BATCH_LIMIT) as SyncRow[];
+      if (batch.length) {
+        const insertUnverified = this.store.db.prepare('INSERT OR IGNORE INTO remote_sync_session_admissions VALUES(?,?,?,?,?,?,?,?,?)');
+        const readAdmission = this.store.db.prepare('SELECT admission FROM remote_sync_session_admissions WHERE target_id=? AND local_session_id=?');
+        const advanceCursor = this.store.db.prepare('UPDATE remote_sync_admission_jobs SET task_cursor=MAX(task_cursor,?) WHERE target_id=?');
+        let processed = 0;
+        for (const row of batch) {
+          if (processed > 0 && performance.now() - started >= VALIDATING_BATCH_BUDGET_MS) break;
+          insertUnverified.run(targetId, input.owner.userId, input.owner.scopeKey, input.deviceId, row.local_id, row.session_id,
             RemoteSessionAdmission.Unverified, row.sync_environment, `admission:${targetId}`);
-        const admission = this.store.db.prepare('SELECT admission FROM remote_sync_session_admissions WHERE target_id=? AND local_session_id=?').get(targetId, row.local_id) as { admission: string };
-        try {
-          this.store.db.transaction(() => {
-            if (admission.admission !== RemoteSessionAdmission.Quarantined && this.admissions.isPristine(row, targetId)) {
-              this.admissions.validateAssociated(input.owner, input.deviceId, targetId, row, job.previous_target || undefined);
-              const selected = new Set([row.local_id]);
-              this.claim(input.owner, targetId, [], job.previous_target || undefined, selected);
-              this.history(input.owner, targetId, selected);
-              this.admissions.set(input.owner, targetId, input.deviceId, row, RemoteSessionAdmission.Verified);
-            }
-          })();
-        } catch (error) {
-          if (!(error instanceof RemoteSyncStateError) && !(error instanceof SyntaxError)) throw error;
-          this.admissions.set(input.owner, targetId, input.deviceId, row, RemoteSessionAdmission.Quarantined);
+          const admission = readAdmission.get(targetId, row.local_id) as { admission: string };
+          try {
+            this.store.db.transaction(() => {
+              if (admission.admission !== RemoteSessionAdmission.Quarantined && hasPristineSyncRowHeader(row, targetId)) {
+                const associated = this.admissions.collectAssociated(row, targetId);
+                if (this.admissions.isPristine(row, targetId, associated)) {
+                  this.admissions.validateAssociated(input.owner, input.deviceId, targetId, row, job.previous_target || undefined, associated);
+                  const selected = new Set([row.local_id]);
+                  this.claim(input.owner, targetId, [], job.previous_target || undefined, selected);
+                  this.history(input.owner, targetId, selected);
+                  this.admissions.set(input.owner, targetId, input.deviceId, row, RemoteSessionAdmission.Verified);
+                }
+              }
+            })();
+          } catch (error) {
+            if (!(error instanceof RemoteSyncStateError) && !(error instanceof SyntaxError)) throw error;
+            this.admissions.set(input.owner, targetId, input.deviceId, row, RemoteSessionAdmission.Quarantined);
+          }
+          advanceCursor.run(row.local_id, targetId);
+          processed++;
         }
-        this.store.db.prepare('UPDATE remote_sync_admission_jobs SET task_cursor=MAX(task_cursor,?) WHERE target_id=?').run(row.local_id, targetId);
         return null;
       }
       this.claim(input.owner, targetId, [], job.previous_target || undefined, new Set());
+      const rows = this.rows(input.owner);
+      const verifiedIds = new Set((this.store.db.prepare(
+        `SELECT local_session_id FROM remote_sync_session_admissions
+         WHERE target_id=? AND owner_user_id=? AND owner_scope_key=? AND device_id=? AND admission=?`,
+      ).all(targetId, input.owner.userId, input.owner.scopeKey, input.deviceId, RemoteSessionAdmission.Verified) as Array<{ local_session_id: string }>).map(item => item.local_session_id));
+      for (const row of rows) {
+        if (verifiedIds.has(row.local_id)) {
+          this.restoreScheduling(row.local_id, { owner: input.owner, targetId, deviceId: input.deviceId });
+        }
+      }
+      if (rows.every(row => verifiedIds.has(row.local_id)) && !this.admissions.controlBlocked(targetId)) {
+        this.finalizeFullyVerifiedTarget({ owner: input.owner, deviceId: input.deviceId, targetId });
+      }
       this.store.db.prepare('INSERT OR REPLACE INTO remote_sync_target_active VALUES(?,?,?,?)').run(input.owner.userId, input.owner.scopeKey, targetId, job.epoch);
       this.store.db.prepare("UPDATE remote_sync_admission_jobs SET phase='complete' WHERE target_id=? AND phase='validating'").run(targetId);
       return { ...input, targetId, epoch: job.epoch, kind: RemoteSyncTargetActivationKind.Claimed };
     })();
+  }
+  private finalizeFullyVerifiedTarget(input: { owner: RemoteOwner; deviceId: string; targetId: string }): void {
+    // Account-wide protocol state can move only after every task and unscoped execution dependency is verified.
+    const environments = this.store.db.prepare('SELECT environment FROM remote_sync_target_aliases WHERE target_id=?').all(input.targetId) as Array<{ environment: string }>;
+    for (const { environment } of environments) {
+      const sourceKey = `retentionFence:${JSON.stringify([environment, input.owner.userId, input.owner.scopeKey, input.deviceId])}`;
+      const targetKey = `retentionFence:${JSON.stringify([input.targetId, input.owner.userId, input.owner.scopeKey, input.deviceId])}`;
+      const source = this.store.db.prepare('SELECT value FROM remote_state WHERE key=?').get(sourceKey) as { value: string } | undefined;
+      const target = this.store.db.prepare('SELECT value FROM remote_state WHERE key=?').get(targetKey) as { value: string } | undefined;
+      if (source && target && source.value !== target.value) throw new RemoteSyncStateError('Conflicting synchronization protocol state');
+      if (source) this.store.db.prepare('INSERT OR IGNORE INTO remote_state VALUES (?,?)').run(targetKey, source.value);
+    }
+    migrateVerifiedRemoteTargetCatalogRouting(this.store, { owner: input.owner, deviceId: input.deviceId, targetId: input.targetId, legacyEnvironments: environments.map(row => row.environment) });
+    materializeRemotePreparedInputSources(this.store, input.owner, input.deviceId);
   }
   admitLegacySession(owner: RemoteOwner, deviceId: string, targetId: string, state: RetentionState): void {
     this.store.db.transaction(() => {
@@ -433,11 +569,16 @@ export class RemoteSyncTargetStore {
     for (const row of rows) {
       checkBudget();
       const proof = (input.legacyStates || []).filter(state => state.localSessionId === row.local_id);
-      if (!proof.length && !this.admissions.isPristine(row)) continue;
+      let associated: AdmissionStateRow[] | undefined;
+      if (!proof.length) {
+        if (!hasPristineSyncRowHeader(row)) continue;
+        associated = this.admissions.collectAssociated(row, '');
+        if (!this.admissions.isPristine(row, undefined, associated)) continue;
+      }
       try {
         this.store.db.transaction(() => {
           if (!this.canClaim([row], input.deviceId, proof)) throw new RemoteSyncStateError('Task synchronization requires verified state before binding');
-          this.admissions.validateAssociated(input.owner, input.deviceId, input.targetId, row, previous?.targetId);
+          this.admissions.validateAssociated(input.owner, input.deviceId, input.targetId, row, previous?.targetId, associated);
           const selected = new Set([row.local_id]);
           this.claim(input.owner, input.targetId, proof, previous?.targetId, selected);
           this.history(input.owner, input.targetId, selected);
@@ -452,18 +593,7 @@ export class RemoteSyncTargetStore {
     const verified = rows.filter(row => this.admissions.admitted(input.owner, input.deviceId, input.targetId, row.local_id));
     for (const row of verified) this.restoreScheduling(row.local_id, input);
     if (verified.length === rows.length && !this.admissions.controlBlocked(input.targetId)) {
-      // Account-wide protocol state can move only after every task and unscoped execution dependency is verified.
-      const environments = this.store.db.prepare('SELECT environment FROM remote_sync_target_aliases WHERE target_id=?').all(input.targetId) as Array<{ environment: string }>;
-      for (const { environment } of environments) {
-        const sourceKey = `retentionFence:${JSON.stringify([environment, input.owner.userId, input.owner.scopeKey, input.deviceId])}`;
-        const targetKey = `retentionFence:${JSON.stringify([input.targetId, input.owner.userId, input.owner.scopeKey, input.deviceId])}`;
-        const source = this.store.db.prepare('SELECT value FROM remote_state WHERE key=?').get(sourceKey) as { value: string } | undefined;
-        const target = this.store.db.prepare('SELECT value FROM remote_state WHERE key=?').get(targetKey) as { value: string } | undefined;
-        if (source && target && source.value !== target.value) throw new RemoteSyncStateError('Conflicting synchronization protocol state');
-        if (source) this.store.db.prepare('INSERT OR IGNORE INTO remote_state VALUES (?,?)').run(targetKey, source.value);
-      }
-      migrateVerifiedRemoteTargetCatalogRouting(this.store, { owner: input.owner, deviceId: input.deviceId, targetId: input.targetId, legacyEnvironments: environments.map(row => row.environment) });
-      materializeRemotePreparedInputSources(this.store, input.owner, input.deviceId);
+      this.finalizeFullyVerifiedTarget(input);
     }
     const epoch = (previous?.epoch || 0) + 1;
     this.store.db.prepare('INSERT OR REPLACE INTO remote_sync_target_active VALUES (?,?,?,?)')
@@ -483,6 +613,7 @@ export class RemoteSyncTargetStore {
         return { ...active, kind: RemoteSyncTargetActivationKind.Unchanged };
       }
       const known = this.store.db.prepare('SELECT * FROM remote_sync_targets WHERE target_id=?').get(input.targetId) as Row | undefined;
+      if (!known && !active?.syncTarget) prunePristineExcludedRemoteSyncRows(this.store.db);
       const checkBudget = !known && !active?.syncTarget ? this.admissions.budget(input.owner, input.targetId, tables) : null;
       const rows = this.rows(input.owner);
       if (active && this.admissions.pending(input.owner, active.targetId)) throw new RemoteSyncStateError('Unverified synchronization history prevents changing the service target');

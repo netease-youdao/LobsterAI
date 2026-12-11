@@ -418,6 +418,7 @@ describe('remote synchronization follows the effective service', () => {
     await f.bridge.ensureRegistration();
     expect(f.bridge.registration).toMatchObject({ ...owner, deviceId: 'desktop' });
     expect(f.bridge.getSyncTargetId()).toBe(candidate);
+    expect(f.bridge.displayInput()).toMatchObject({ targetId: null, availabilityScope: null });
     expect(f.bridge.state().syncHealth).toMatchObject({ admissionDeferred: true, status: 'degraded' });
     expect(f.bridge.syncContext()()).toBe(false); expect(f.store.areControlsAdmitted()).toBe(false);
     expect(f.store.isTaskAdmitted('local')).toBe(false);
