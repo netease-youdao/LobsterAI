@@ -188,6 +188,54 @@ internal class RemoteSessionCache(context: Context, databaseName: String = "remo
         } finally { db.endTransaction() }
     }
 
+    fun deleteAgentSessions(scope: String, deviceId: String, agentIds: Set<String>) {
+        if (agentIds.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val staleIds = db.rawQuery(
+                "SELECT session_id, body FROM search_sessions WHERE scope=? AND device_id=?",
+                arrayOf(scope, deviceId),
+            ).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) {
+                        val sessionId = cursor.getString(0)
+                        val body = runCatching { JSONObject(cursor.getString(1)) }.getOrNull() ?: continue
+                        val agentId = body.optJSONObject("agent")?.optString("agentId")?.takeIf { it.isNotBlank() }
+                        if (agentId != null && agentId in agentIds) add(sessionId)
+                    }
+                }
+            }
+            for (sessionId in staleIds) {
+                db.delete("search_sessions", "scope=? AND session_id=?", arrayOf(scope, sessionId))
+                db.delete("snapshots", "scope=? AND session_id=?", arrayOf(scope, sessionId))
+            }
+            val prefix = "${scope.length}:$scope|"
+            val catalogs = db.rawQuery(
+                "SELECT scope, body FROM catalogs WHERE substr(scope,1,?)=?",
+                arrayOf(prefix.length.toString(), prefix),
+            ).use { cursor ->
+                buildList { while (cursor.moveToNext()) add(cursor.getString(0) to JSONObject(cursor.getString(1))) }
+            }
+            catalogs.forEach { (key, body) ->
+                if (key.endsWith("|agents")) return@forEach
+                val items = body.optJSONArray("items") ?: return@forEach
+                val remaining = org.json.JSONArray()
+                for (index in 0 until items.length()) {
+                    val item = items.optJSONObject(index)
+                    val itemDevice = item?.optString("deviceId")
+                    val itemAgent = item?.optJSONObject("agent")?.optString("agentId")?.takeIf { it.isNotBlank() }
+                    val itemSessionId = item?.optString("sessionId")
+                    val remove = (itemDevice == deviceId && itemAgent != null && itemAgent in agentIds) ||
+                        (itemSessionId != null && itemSessionId in staleIds)
+                    if (!remove) remaining.put(items.get(index))
+                }
+                if (remaining.length() != items.length()) saveCatalog(key, body.put("items", remaining))
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
+
     fun deleteDevice(scope: String, deviceId: String) {
         writableDatabase.delete("search_sessions", "scope=? AND device_id=?", arrayOf(scope, deviceId))
         writableDatabase.delete("snapshots", "scope=? AND device_id=?", arrayOf(scope, deviceId))

@@ -20,4 +20,21 @@ internal data class RemoteHistoryAgentFilters(
 
     fun retainDevices(readableIds: Set<String>): RemoteHistoryAgentFilters =
         RemoteHistoryAgentFilters(namesByDevice.filterKeys { it in readableIds })
+
+    fun removeAgents(deviceId: String, agentIds: Set<String>): RemoteHistoryAgentFilters {
+        if (agentIds.isEmpty()) return this
+        val existing = namesByDevice[deviceId] ?: return this
+        val remaining = existing.filterKeys { it !in agentIds }
+        val updated = namesByDevice.toMutableMap()
+        if (remaining.isEmpty()) updated.remove(deviceId) else updated[deviceId] = remaining
+        return RemoteHistoryAgentFilters(updated)
+    }
+
+    fun retainAgents(deviceId: String, allowedAgentIds: Set<String>): RemoteHistoryAgentFilters {
+        val existing = namesByDevice[deviceId] ?: return this
+        val remaining = existing.filterKeys { it in allowedAgentIds }
+        val updated = namesByDevice.toMutableMap()
+        if (remaining.isEmpty()) updated.remove(deviceId) else updated[deviceId] = remaining
+        return RemoteHistoryAgentFilters(updated)
+    }
 }

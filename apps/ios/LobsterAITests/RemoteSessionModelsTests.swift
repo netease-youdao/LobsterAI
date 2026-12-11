@@ -1147,6 +1147,26 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertEqual(filters.names(on: "first"), ["app": "app"])
     }
 
+    func testHistoryAgentsRemoveAndRetainPruneDeletedAgentsPerDevice() throws {
+        var filters = RemoteHistoryAgentFilters()
+        filters.observe(try [
+            historySession(device: "first", agent: "main"),
+            historySession(device: "first", agent: "deleted"),
+            historySession(device: "second", agent: "deleted"),
+        ])
+        filters.removeAgents(["deleted"], on: "first")
+        XCTAssertEqual(filters.names(on: "first"), ["main": "main"])
+        XCTAssertEqual(filters.names(on: "second"), ["deleted": "deleted"])
+
+        filters.observe(try [historySession(device: "first", agent: "stale")])
+        filters.retainAgents(["main"], on: "first")
+        XCTAssertEqual(filters.names(on: "first"), ["main": "main"])
+        XCTAssertEqual(filters.names(on: "second"), ["deleted": "deleted"])
+
+        filters.retainAgents([], on: "second")
+        XCTAssertTrue(filters.names(on: "second").isEmpty)
+    }
+
     func testSlowPreparationUsesServerValidityBeyondThirtySeconds() throws {
         var lifecycle = RemoteInputPreparationLifecycle()
         let generation = lifecycle.begin("preparation", now: 100)

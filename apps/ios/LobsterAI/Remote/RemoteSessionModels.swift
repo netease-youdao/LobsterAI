@@ -64,6 +64,28 @@ struct RemoteHistoryAgentFilters {
     mutating func removeDevice(_ deviceId: String) {
         namesByDevice.removeValue(forKey: deviceId)
     }
+
+    mutating func removeAgents(_ agentIds: Set<String>, on deviceId: String) {
+        guard !agentIds.isEmpty, var deviceNames = namesByDevice[deviceId] else { return }
+        for agentId in agentIds {
+            deviceNames.removeValue(forKey: agentId)
+        }
+        if deviceNames.isEmpty {
+            namesByDevice.removeValue(forKey: deviceId)
+        } else {
+            namesByDevice[deviceId] = deviceNames
+        }
+    }
+
+    mutating func retainAgents(_ allowedAgentIds: Set<String>, on deviceId: String) {
+        guard var deviceNames = namesByDevice[deviceId] else { return }
+        deviceNames = deviceNames.filter { allowedAgentIds.contains($0.key) }
+        if deviceNames.isEmpty {
+            namesByDevice.removeValue(forKey: deviceId)
+        } else {
+            namesByDevice[deviceId] = deviceNames
+        }
+    }
 }
 
 /// Aligns built-in main Agent display naming with the desktop client while

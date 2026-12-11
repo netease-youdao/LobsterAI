@@ -2011,6 +2011,13 @@ class MainActivity : AdaptiveOrientationActivity() {
                     } },
                     text = ::t,
                     onCatalog = { updated ->
+                        drawerDevice?.id?.let { deviceId ->
+                            reconcileRemovedAgents(
+                                deviceId = deviceId,
+                                previous = remoteHomeMetadata?.agents.takeIf { selectedRemoteDeviceId == deviceId },
+                                updated = updated,
+                            )
+                        }
                         if (drawerContextIsCurrent() && selectedRemoteDeviceId == drawerDevice?.id) {
                             remoteHomeMetadata = remoteHomeMetadata?.copy(agents = updated)
                                 ?: RemoteHomeMetadata(updated, null, emptyList())
@@ -10250,6 +10257,15 @@ class MainActivity : AdaptiveOrientationActivity() {
                         if (applyAgents) next.agents else old?.agents,
                         if (applyModels) next.input ?: old?.input else old?.input,
                         if (applyModels && next.input != null) next.models else old?.models.orEmpty())
+                    if (applyAgents) {
+                        val previousCatalog = when {
+                            selectedRemoteDeviceId == device.id -> remoteHomeMetadata?.agents
+                            fallbackHomeOptions?.deviceId == device.id -> fallbackHomeOptions?.metadata?.value?.agents
+                            remoteSessionDeviceFilterId == device.id -> remoteSessionAgentCatalog
+                            else -> null
+                        }
+                        reconcileRemovedAgents(device.id, previousCatalog, next.agents)
+                    }
                     if (selectedRemoteDeviceId == device.id) remoteHomeMetadata = merge(remoteHomeMetadata)
                     if (device.id != selectedRemoteDeviceId && homeExecutionDevice?.id == device.id) {
                         fallbackHomeOptions?.takeIf { it.deviceId == device.id }?.let { options ->
@@ -11815,9 +11831,31 @@ class MainActivity : AdaptiveOrientationActivity() {
                 remoteSessionAgentCatalog = catalog
                 // Empty results are loaded too; background refreshes keep the empty state visible.
                 remoteSessionsLoaded = true
+                val previousSessions = remoteSessions
                 remoteHistoryAgentFilters = remoteHistoryAgentFilters.observe(page.items).retainDevices(
                     devices.items.filter { it.hasReadAccess }.map { it.id }.toSet(),
                 )
+                if (requestedAgentId == null) {
+                    val currentIds = page.items.mapTo(mutableSetOf()) { it.id }
+                    val remainingAgentsByDevice = page.items.groupBy { it.deviceId }
+                        .mapValues { (_, rows) -> rows.mapNotNull { it.agentId }.toSet() }
+                    val disappeared = previousSessions.filter { it.id !in currentIds && it.agentId != null }
+                    for ((devId, rows) in disappeared.groupBy { it.deviceId }) {
+                        val readyCatalog = when {
+                            selectedRemoteDeviceId == devId -> remoteHomeMetadata?.agents
+                            remoteSessionDeviceFilterId == devId -> catalog
+                            else -> null
+                        }?.takeIf { it.syncStatus == "ready" } ?: continue
+                        val catalogIds = readyCatalog.items.mapTo(mutableSetOf()) { it.id }
+                        val remainingIds = remainingAgentsByDevice[devId].orEmpty()
+                        val staleAgents = rows.mapNotNull { it.agentId }
+                            .filter { it !in catalogIds && it !in remainingIds }
+                            .toSet()
+                        if (staleAgents.isNotEmpty()) {
+                            remoteHistoryAgentFilters = remoteHistoryAgentFilters.removeAgents(devId, staleAgents)
+                        }
+                    }
+                }
                 remoteSessions = page.items.distinctBy { it.id }
                 remoteSessionsCursor = page.nextCursor
                 Log.i("LobsterRenderer", "History sessions refreshed count=${remoteSessions.size}")
@@ -11896,6 +11934,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         remoteClient === client && client.connectionEpoch == epoch && connectivityRevision == connectivity &&
                         selectedHomeDevice?.hasReadAccess == true },
                     publish = { result -> result.onSuccess { metadata ->
+                        reconcileRemovedAgents(device.id, remoteHomeMetadata?.agents, metadata.agents)
                         remoteHomeMetadata = metadata
                         restoreHomeSelections(ownerId, device.id, metadata)
                     }.onFailure { remoteHomeError = RemoteCommandMessages.forError(it) } },
@@ -11983,6 +12022,26 @@ class MainActivity : AdaptiveOrientationActivity() {
     private fun resetRemoteHistoryAgentFilters() {
         remoteHistoryFilterGeneration++
         remoteHistoryAgentFilters = RemoteHistoryAgentFilters()
+    }
+
+    private fun reconcileRemovedAgents(
+        deviceId: String,
+        previous: RemoteAgentCatalog?,
+        updated: RemoteAgentCatalog?,
+    ) {
+        if (updated == null || updated.syncStatus != "ready") return
+        val currentIds = updated.items.mapTo(mutableSetOf()) { it.id }
+        val removedIds = previous?.items?.map { it.id }?.filter { it !in currentIds }?.toSet().orEmpty()
+        if (removedIds.isNotEmpty()) {
+            remoteHistoryAgentFilters = remoteHistoryAgentFilters.removeAgents(deviceId, removedIds)
+            if (remoteSessionDeviceFilterId == deviceId && remoteSessionAgentFilterId in removedIds) {
+                remoteSessionAgentFilterId = null
+            }
+            if (selectedRemoteDeviceId == deviceId && selectedHomeAgentId in removedIds) {
+                selectedHomeAgentId = updated.defaultAgentId
+                saveHomeSelections(deviceId)
+            }
+        }
     }
 
     private fun remoteSessionAgentOptions(): List<Pair<String, String>> {

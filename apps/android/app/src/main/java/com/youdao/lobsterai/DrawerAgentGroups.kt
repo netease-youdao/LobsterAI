@@ -54,7 +54,11 @@ internal fun RemoteDrawerAgentGroups(
             if (catalog == null && fetched == null) fetched = withContext(Dispatchers.IO) { client.cachedAgentCatalog(device.id) }
             if (networkAvailable && client.isReady) {
                 try {
-                    withContext(Dispatchers.IO) { client.agentCatalog(device) }?.let { fetched = it; publish(it) }
+                    withContext(Dispatchers.IO) { client.agentCatalog(device) }?.let {
+                        fetched = it
+                        publish(it)
+                        history = withContext(Dispatchers.IO) { client.cachedDrawerSessions(ownerId, device.id) }
+                    }
                     denied = false
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
