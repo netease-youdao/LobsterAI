@@ -38,6 +38,7 @@ internal enum class LobsterIconName(@DrawableRes val drawable: Int, val mirrorsI
     StorageDrive(R.drawable.storage_drive),
     ArrowDownLeft(R.drawable.tabler_arrow_down_left, true),
     ArrowUp(R.drawable.tabler_arrow_up),
+    ArrowUpCircle(R.drawable.profile_version_circle),
     ArrowRight(R.drawable.device_action_arrow, true),
     BillingReceipt(R.drawable.billing_receipt),
     Brain(R.drawable.tabler_brain),

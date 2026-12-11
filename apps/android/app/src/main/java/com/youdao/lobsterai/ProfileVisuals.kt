@@ -202,7 +202,7 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
                 ProfileMenuRow(L10n.text("profile.about.title", languageCode), LobsterIconName.InfoCircle, onClick = onAbout)
                 HorizontalDivider(Modifier.padding(start = 52.dp, end = 18.dp), thickness = 0.5.dp, color = colors.separator)
                 ProfileMenuRow(L10n.text("profile.version.format", languageCode).format(BuildConfig.VERSION_NAME),
-                    LobsterIconName.ArrowUp, onClick = onVersion)
+                    LobsterIconName.ArrowUpCircle, onClick = onVersion)
             }
             Spacer(Modifier.height(ProfileVisuals.sectionSpacing))
             Column(Modifier.fillMaxWidth().profileCard()) {
