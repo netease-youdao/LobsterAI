@@ -263,6 +263,7 @@ const App: React.FC = () => {
     errorMessage: null,
   });
   const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [currentAppVersion, setCurrentAppVersion] = useState<string | null>(null);
   const [showUpdateInstallConfirm, setShowUpdateInstallConfirm] = useState(false);
   const [isUpdateCardExpanded, setIsUpdateCardExpanded] = useState(false);
   const [isUserInitiatedUpdateFlowActive, setIsUserInitiatedUpdateFlowActive] = useState(false);
@@ -1147,6 +1148,15 @@ const App: React.FC = () => {
     let mounted = true;
 
     const loadInitialUpdateState = async () => {
+      try {
+        const version = await window.electron.appInfo?.getVersion?.();
+        if (mounted && typeof version === 'string' && version.trim()) {
+          setCurrentAppVersion(version.trim());
+        }
+      } catch (error) {
+        console.warn('[App] failed to read current app version:', error);
+      }
+
       try {
         const state = await window.electron.appUpdate.getState();
         if (mounted) {
@@ -2224,7 +2234,10 @@ const App: React.FC = () => {
         >
           {isUpdateInteractionBlocked ? (
             <AppUpdateInteractionOverlay>
-              <AppUpdateBlockingPanel updateState={appUpdateState} />
+              <AppUpdateBlockingPanel
+                updateState={appUpdateState}
+                currentVersion={currentAppVersion}
+              />
             </AppUpdateInteractionOverlay>
           ) : (
             <FirstRunLoginIntroduction
@@ -2236,6 +2249,7 @@ const App: React.FC = () => {
         {showUpdateModal && updateInfo && (
           <AppUpdateModal
             updateState={appUpdateState}
+            currentVersion={currentAppVersion}
             onCancel={() => {
               if (appUpdateState.status !== AppUpdateStatus.Installing) {
                 setShowUpdateModal(false);
@@ -2399,7 +2413,10 @@ const App: React.FC = () => {
         </div>
         {isUpdateInteractionBlocked && (
           <AppUpdateInteractionOverlay>
-            <AppUpdateBlockingPanel updateState={appUpdateState} />
+            <AppUpdateBlockingPanel
+              updateState={appUpdateState}
+              currentVersion={currentAppVersion}
+            />
           </AppUpdateInteractionOverlay>
         )}
         {shouldShowNewUserOnboarding && (
@@ -2432,6 +2449,7 @@ const App: React.FC = () => {
       {showUpdateModal && updateInfo && (
         <AppUpdateModal
           updateState={appUpdateState}
+          currentVersion={currentAppVersion}
           onCancel={() => {
             if (appUpdateState.status !== AppUpdateStatus.Installing) {
               setShowUpdateModal(false);

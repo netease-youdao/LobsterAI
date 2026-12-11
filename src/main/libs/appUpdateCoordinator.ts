@@ -10,6 +10,7 @@ import {
   APP_UPDATE_URL_UNTRUSTED_ERROR,
   type AppUpdateCheckResult,
   type AppUpdateInfo,
+  AppUpdateInstallStage,
   AppUpdateIpc,
   type AppUpdateRuntimeState,
   AppUpdateSource,
@@ -494,6 +495,7 @@ export class AppUpdateCoordinator {
     this.setState({
       ...this.state,
       status: AppUpdateStatus.Installing,
+      installStage: AppUpdateInstallStage.Installing,
       errorMessage: null,
     });
 
@@ -514,6 +516,14 @@ export class AppUpdateCoordinator {
     try {
       await installUpdate(filePath, {
         noDefenderExclusion: this.isDefenderExclusionDisabled(),
+        onStageChange: (stage) => {
+          if (this.state.status !== AppUpdateStatus.Installing) return;
+          if (this.state.installStage === stage) return;
+          this.setState({
+            ...this.state,
+            installStage: stage,
+          });
+        },
       });
       return { success: true, state: this.getState() };
     } catch (error) {
@@ -531,6 +541,7 @@ export class AppUpdateCoordinator {
         const state = this.setState({
           ...this.state,
           status: AppUpdateStatus.Ready,
+          installStage: null,
           errorMessage: message,
         });
         return { success: false, state, error: message };
@@ -544,6 +555,7 @@ export class AppUpdateCoordinator {
         progress: null,
         readyFilePath: null,
         readyFileHash: null,
+        installStage: null,
         errorMessage: message,
       });
       return { success: false, state, error: message };

@@ -10,6 +10,7 @@ import {
   APP_UPDATE_URL_UNTRUSTED_ERROR,
   AppUpdateChannel,
   type AppUpdateInfo,
+  AppUpdateInstallStage,
   AppUpdateSource,
   AppUpdateStatus,
 } from '../../shared/appUpdate/constants';
@@ -850,7 +851,10 @@ describe('AppUpdateCoordinator', () => {
 
     expect(mocks.installUpdate).toHaveBeenCalledWith(
       expect.any(String),
-      { noDefenderExclusion: true },
+      expect.objectContaining({
+        noDefenderExclusion: true,
+        onStageChange: expect.any(Function),
+      }),
     );
   });
 
@@ -864,8 +868,41 @@ describe('AppUpdateCoordinator', () => {
 
     expect(mocks.installUpdate).toHaveBeenCalledWith(
       expect.any(String),
-      { noDefenderExclusion: false },
+      expect.objectContaining({
+        noDefenderExclusion: false,
+        onStageChange: expect.any(Function),
+      }),
     );
+  });
+
+  test('tracks real-time installStage updates during install and clears installStage on failure', async () => {
+    const store = createStoreStub();
+    seedReadyFile(store, updatesDir, AppUpdateSource.Auto);
+    const coordinator = new AppUpdateCoordinator(store);
+    const observedStages: Array<AppUpdateInstallStage | null | undefined> = [];
+
+    mocks.installUpdate.mockImplementationOnce(async (_filePath, options) => {
+      observedStages.push(coordinator.getState().installStage);
+      options?.onStageChange?.(AppUpdateInstallStage.Relaunching);
+      observedStages.push(coordinator.getState().installStage);
+    });
+
+    const ok = await coordinator.installReadyUpdate();
+    expect(ok.success).toBe(true);
+    expect(observedStages).toEqual([
+      AppUpdateInstallStage.Installing,
+      AppUpdateInstallStage.Relaunching,
+    ]);
+
+    const failureStore = createStoreStub();
+    seedReadyFile(failureStore, updatesDir, AppUpdateSource.Auto);
+    const failingCoordinator = new AppUpdateCoordinator(failureStore);
+    mocks.installUpdate.mockRejectedValueOnce(new Error('install aborted'));
+
+    const failed = await failingCoordinator.installReadyUpdate();
+    expect(failed.success).toBe(false);
+    expect(failed.state.status).toBe(AppUpdateStatus.Ready);
+    expect(failed.state.installStage).toBeNull();
   });
 
   test('times out and aborts stalled ready-file SHA256 verification instead of hanging forever', async () => {
