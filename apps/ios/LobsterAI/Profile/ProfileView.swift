@@ -20,6 +20,7 @@ enum ProfileEntry: Equatable {
 }
 
 struct ProfileView: View {
+    @Environment(\.openURL) private var openURL
     @Environment(\.lobsterDuoEnabled) private var duo
     @Environment(\.sizeCategory) private var sizeCategory
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -304,12 +305,19 @@ struct ProfileView: View {
                                 menuRow(title: L10n.text("profile.privacy.title"), symbol: "lock", action: { navigate(to: .privacy) })
                                 profileDivider()
                                 menuRow(title: L10n.text("help.title"), symbol: "questionmark.circle", action: { navigate(to: .help) })
-                                profileDivider()
+                            }
+
+                            profileCard {
                                 menuRow(
                                     title: L10n.text("profile.about.title"),
                                     symbol: "info.circle",
-                                    detail: appVersionLabel,
                                     action: { navigate(to: .about) }
+                                )
+                                profileDivider()
+                                menuRow(
+                                    title: L10n.text("profile.current_version", appVersionLabel),
+                                    symbol: "arrow.up.circle",
+                                    action: { openURL(URL(string: "https://apps.apple.com/cn/app/lobsterai/id6812988856")!) }
                                 )
                             }
 
@@ -1135,10 +1143,7 @@ struct ProfileView: View {
                         )
                         .padding(.top, 32)
 
-                    Text(L10n.text(
-                        "profile.about.version_format",
-                        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
-                    ))
+                    Text(L10n.text("profile.about.version_format", appVersionLabel))
                     .foregroundColor(LobsterTheme.Colors.secondaryText)
                     .lobsterFont(.secondaryBody)
                     .padding(.top, 12)
