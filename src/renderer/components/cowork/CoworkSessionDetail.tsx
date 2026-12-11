@@ -334,6 +334,11 @@ import {
   extractDshSessionId,
   resolveEffectiveSessionViewMode,
 } from './sessionObservability';
+import SessionRecoveryNotice from './SessionRecoveryNotice';
+import {
+  resolveSessionRecoveryPresentation,
+  SESSION_RECOVERY_NOTICE_HIGHLIGHT_EVENT,
+} from './sessionRecoveryPresentation';
 import {
   getOpenSideChatTabTitle,
   isDefaultSideChatTitle,
@@ -2147,6 +2152,59 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     );
     await onContinue(i18nService.t('coworkModelReconnectContinuePrompt'));
   }, [currentSession?.id, currentSession?.status, isSessionBusy, onContinue]);
+
+  const [isRunningSessionRecovery, setIsRunningSessionRecovery] = useState(false);
+  const runningSessionRecoveryRef = useRef(false);
+  const [isRecoveryNoticeHighlighted, setIsRecoveryNoticeHighlighted] = useState(false);
+
+  useEffect(() => {
+    setIsRecoveryNoticeHighlighted(false);
+    if (!currentSession?.id) return;
+    let clearTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleHighlight = (event: Event) => {
+      const detail = (event as CustomEvent<{ sessionId?: string }>).detail;
+      if (detail?.sessionId !== currentSession.id) return;
+      setIsRecoveryNoticeHighlighted(true);
+      if (clearTimer) clearTimeout(clearTimer);
+      clearTimer = setTimeout(() => {
+        setIsRecoveryNoticeHighlighted(false);
+        clearTimer = null;
+      }, 900);
+    };
+    window.addEventListener(SESSION_RECOVERY_NOTICE_HIGHLIGHT_EVENT, handleHighlight);
+    return () => {
+      window.removeEventListener(SESSION_RECOVERY_NOTICE_HIGHLIGHT_EVENT, handleHighlight);
+      if (clearTimer) clearTimeout(clearTimer);
+    };
+  }, [currentSession?.id]);
+
+  const handleContinueLegacySession = useCallback(async () => {
+    const sessionId = currentSession?.id;
+    const token = currentSession?.legacyContinuationToken;
+    if (!sessionId || !token || runningSessionRecoveryRef.current) return;
+    runningSessionRecoveryRef.current = true;
+    setIsRunningSessionRecovery(true);
+    try {
+      await coworkService.continueLegacySession(sessionId, token);
+    } finally {
+      runningSessionRecoveryRef.current = false;
+      setIsRunningSessionRecovery(false);
+    }
+  }, [currentSession?.id, currentSession?.legacyContinuationToken]);
+
+  const handleCreateFromHistory = useCallback(async () => {
+    const sessionId = currentSession?.id;
+    const token = currentSession?.historyRecoveryToken;
+    if (!sessionId || !token || runningSessionRecoveryRef.current) return;
+    runningSessionRecoveryRef.current = true;
+    setIsRunningSessionRecovery(true);
+    try {
+      await coworkService.createFromHistory(sessionId, token);
+    } finally {
+      runningSessionRecoveryRef.current = false;
+      setIsRunningSessionRecovery(false);
+    }
+  }, [currentSession?.id, currentSession?.historyRecoveryToken]);
 
   const handleAdjustPlan = useCallback((messageId: string) => {
     if (!currentSession?.id || !latestProposedPlan || latestProposedPlan.messageId !== messageId) return;
@@ -7109,6 +7167,21 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   )
     ? lastSessionMessage.id
     : null;
+  const recoveryPresentation = resolveSessionRecoveryPresentation({
+    legacyContinuationToken: currentSession.legacyContinuationToken,
+    historyRecoveryToken: currentSession.historyRecoveryToken,
+  });
+  const recoveryActions = recoveryPresentation.hasAnyRecovery
+    ? {
+      onContinueLegacy: recoveryPresentation.hasLegacyContinuation
+        ? () => { void handleContinueLegacySession(); }
+        : undefined,
+      onCreateFromHistory: recoveryPresentation.hasHistoryRecovery
+        ? () => { void handleCreateFromHistory(); }
+        : undefined,
+      busy: isRunningSessionRecovery,
+    }
+    : null;
 
   const renderConversationTurns = () => {
     // Guard the no-edit case explicitly: turns without a user message (e.g. the
@@ -7301,6 +7374,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 hasRunningSubagents={turnHasRunningSubagents}
                 streamInterruptedErrorMessageId={streamInterruptedErrorMessageId}
                 onContinueAfterStreamInterruption={handleContinueAfterStreamInterruption}
+                hideRecoveryErrorMessages={recoveryPresentation.hasAnyRecovery}
               />
             </div>
           )}
@@ -7894,22 +7968,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       >
       {!remoteManaged && !currentSession.historyRecoveryToken && !currentSession.legacyContinuationToken && <WecomRecoveryNotice key={currentSession.id}
         sessionId={currentSession.id} taskBusy={isSessionBusy} onContinue={handlePromptSubmit} />}
-      {currentSession.legacyContinuationToken && (
-        <div className="flex flex-wrap items-center gap-3 px-4 py-2 text-sm text-secondary">
-          <span>{i18nService.t('coworkLegacyContinuationNotice')}</span>
-          <button type="button" className="text-primary underline" onClick={() => {
-            if (currentSession.legacyContinuationToken) void coworkService.continueLegacySession(currentSession.id, currentSession.legacyContinuationToken);
-          }}>{i18nService.t('coworkLegacyContinuationButton')}</button>
-        </div>
-      )}
-      {currentSession.historyRecoveryToken && (
-        <div className="flex flex-wrap items-center gap-3 px-4 py-2 text-sm text-secondary">
-          <span>{i18nService.t('coworkHistoryRecoveryNotice')}</span>
-          <button type="button" className="text-primary underline" onClick={() => {
-            if (currentSession.historyRecoveryToken) void coworkService.createFromHistory(currentSession.id, currentSession.historyRecoveryToken);
-          }}>{i18nService.t('coworkHistoryRecoveryButton')}</button>
-        </div>
-      )}
       <div className="relative z-10 flex-1 min-h-0">
         {developerModeEnabled && dshSessionId && hasActivatedObservabilityView && (
           <DshSessionObservabilityView
@@ -8042,6 +8100,17 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           <ApprovalDock sessionId={currentSession.id} permissions={pendingPermissions} />
           <QuestionDock sessionId={currentSession.id} permissions={pendingPermissions} />
         </div>
+        {recoveryPresentation.primaryNoticeKey && recoveryActions && (
+          <div className={`${COWORK_DETAIL_CONTENT_CLASS} mb-2`}>
+            <SessionRecoveryNotice
+              noticeKey={recoveryPresentation.primaryNoticeKey}
+              onContinueLegacy={recoveryActions.onContinueLegacy}
+              onCreateFromHistory={recoveryActions.onCreateFromHistory}
+              busy={recoveryActions.busy}
+              highlighted={isRecoveryNoticeHighlighted}
+            />
+          </div>
+        )}
         {minimizedPermission && (
           <div className={`${COWORK_DETAIL_CONTENT_CLASS} mb-2`}>
             <div

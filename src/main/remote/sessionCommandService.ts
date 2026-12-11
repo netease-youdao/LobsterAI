@@ -7,6 +7,7 @@ import { AgentId, AgentOwnerKind } from '../../shared/agent/constants';
 import { explicitAgentModelSelection } from '../../shared/agent/modelSelection';
 import type { ApprovalDecisionOutcome, ApprovalState } from '../../shared/cowork/approval';
 import { CoworkSessionStatusValue, desktopRequestId } from '../../shared/cowork/constants';
+import type { DshRemoteTurnUnknownReason } from '../../shared/dshEngine/hostConstants';
 import { modelPresetModelId, parseModelPresetId, parseModelPresetModelId } from '../../shared/modelPresets/constants';
 import { OpenClawProviderId } from '../../shared/providers/constants';
 import { parseModelThinkingLevel } from '../../shared/providers/modelThinking';
@@ -72,6 +73,13 @@ interface InputFence extends CoworkModelProjection {
   syncTargetId?: string;
 }
 
+interface RecoverySnapshotDiagnostic {
+  runId: string | null;
+  snapshotStatus: string;
+  unknownReason: DshRemoteTurnUnknownReason | null;
+  foreignSourceKinds: string[] | null;
+}
+
 
 
 /** All local/mobile submissions pass this account fence and per-session control lane. */
@@ -94,6 +102,14 @@ export class SessionCommandService {
   private readonly configurationLane = new Map<string, string>();
   private readonly recovering = new Map<string, Promise<boolean>>();
   private readonly observedRuns = new Map<string, { runId: string; status: 'succeeded' | 'failed' | 'cancelled' | 'interrupted' | 'reconciling'; error?: string; gatewayRunId?: string }>();
+  private readonly lastRecoveryDiagnostics = new Map<string, RecoverySnapshotDiagnostic>();
+
+  private recordRecoveryDiagnostic(sessionId: string, entry: RecoverySnapshotDiagnostic): void {
+    if (!this.lastRecoveryDiagnostics.has(sessionId) && this.lastRecoveryDiagnostics.size >= 128) {
+      this.lastRecoveryDiagnostics.delete(this.lastRecoveryDiagnostics.keys().next().value!);
+    }
+    this.lastRecoveryDiagnostics.set(sessionId, entry);
+  }
 
   private observeRun(sessionId: string, status: 'succeeded' | 'failed' | 'cancelled' | 'interrupted' | 'reconciling', error?: string, gatewayRunId?: string): void {
     if (inLocalGoalCommand(sessionId)) return;
@@ -122,6 +138,7 @@ export class SessionCommandService {
       this.observedRuns.set(sessionId, { runId: run.runId, status, error, gatewayRunId });
       this.store.remote.updateRun(sessionId, status, error);
       this.observedRuns.delete(sessionId);
+      if (terminal.has(status)) this.lastRecoveryDiagnostics.delete(sessionId);
       if (run.status !== status) this.store.remote.afterCommit(() => telemetry?.emit(terminal.has(status) ? RemoteTelemetryEvent.Terminal : RemoteTelemetryEvent.OutcomeUnknown, {
         phase: 'terminal', businessStatus: status, persistOutcome: 'committed',
       }));
@@ -142,9 +159,14 @@ export class SessionCommandService {
     }
     const existing = this.recovering.get(sessionId);
     if (existing) return existing;
-    const operation = this.reconcileSessionOnce(sessionId).finally(() => {
-      if (this.recovering.get(sessionId) === operation) this.recovering.delete(sessionId);
-    });
+    const operation = this.reconcileSessionOnce(sessionId)
+      .then((settled) => {
+        if (settled) this.lastRecoveryDiagnostics.delete(sessionId);
+        return settled;
+      })
+      .finally(() => {
+        if (this.recovering.get(sessionId) === operation) this.recovering.delete(sessionId);
+      });
     this.recovering.set(sessionId, operation);
     return operation;
   }
@@ -415,6 +437,7 @@ export class SessionCommandService {
             });
           }
         }
+        this.lastRecoveryDiagnostics.delete(sessionId);
         remoteLogMessage('debug', '[SessionCommand] Recovery query returned no snapshot', {
           sessionId,
           runId: run?.runId ?? null,
@@ -500,12 +523,21 @@ export class SessionCommandService {
       const current = this.store.remote.run(sessionId);
       const settled = !this.store.remote.get(`inputFence:${sessionId}`) && (!current || terminal.has(current.status));
       if (!settled) {
+        const foreignSourceKinds = snapshot.foreignSourceKinds?.length ? [...snapshot.foreignSourceKinds] : null;
+        this.recordRecoveryDiagnostic(sessionId, {
+          runId: current?.runId ?? null,
+          snapshotStatus: snapshot.status,
+          unknownReason: snapshot.unknownReason ?? null,
+          foreignSourceKinds,
+        });
         remoteLogMessage('debug', '[SessionCommand] Recovery snapshot remained unsettled', {
           sessionId,
           runId: current?.runId ?? null,
           runStatus: current?.status ?? null,
           snapshotStatus: snapshot.status,
           snapshotHasActiveRun: snapshot.hasActiveRun ?? null,
+          snapshotUnknownReason: snapshot.unknownReason ?? null,
+          snapshotForeignSourceKinds: foreignSourceKinds,
           gatewayRunIdMatched: Boolean(gatewayRunId && snapshot.runId === gatewayRunId),
           hasInputFence: Boolean(this.store.remote.get(`inputFence:${sessionId}`)),
         });
@@ -531,6 +563,8 @@ export class SessionCommandService {
       )
       : null;
     const dispatch = run ? this.store.remote.getDispatchSummary(sessionId, run.runId) : null;
+    const diagnostic = this.lastRecoveryDiagnostics.get(sessionId);
+    const matchedDiagnostic = diagnostic && diagnostic.runId === (run?.runId ?? null) ? diagnostic : null;
     console.warn('[SessionCommand] Blocked by pending recovery', {
       sessionId,
       action,
@@ -546,6 +580,9 @@ export class SessionCommandService {
       hasRunCommand: this.store.remote.get(`runCommand:${sessionId}`) !== null,
       dispatchOrigin: dispatch?.origin ?? null,
       dispatchPhase: dispatch?.phase ?? null,
+      snapshotStatus: matchedDiagnostic?.snapshotStatus ?? null,
+      snapshotUnknownReason: matchedDiagnostic?.unknownReason ?? null,
+      snapshotForeignSourceKinds: matchedDiagnostic?.foreignSourceKinds ?? null,
     });
   }
 
