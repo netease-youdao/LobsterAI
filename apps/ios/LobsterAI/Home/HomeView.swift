@@ -5723,7 +5723,7 @@ private struct ComposerTextEditor: UIViewRepresentable {
         view.textColor = ComposerTextStyle.color
         view.typingAttributes = ComposerTextStyle.attributes
         view.tintColor = LobsterTheme.Colors.accentUI
-        view.returnKeyType = .send
+        view.returnKeyType = .default
         view.textContainerInset = UIEdgeInsets(top: 12, left: 0, bottom: 12, right: 0)
         view.textContainer.lineFragmentPadding = 0
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -5971,14 +5971,8 @@ private struct ComposerTextEditor: UIViewRepresentable {
 
         func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange,
                       replacementText text: String) -> Bool {
-            // A menu-inserted newline edits the draft; the keyboard retains Send.
-            if text == "\n", textView.markedTextRange == nil,
-               (textView as? ComposerUIKitTextView)?.isInsertingNewline != true {
-                os_log("Composer keyboard send requested", log: AppLog.renderer, type: .debug)
-                parent.onSubmit()
-                return false
-            }
-            return true
+            // Keyboard Return inserts a newline; sending uses the explicit send button.
+            true
         }
 
         func textViewDidChange(_ textView: UITextView) {

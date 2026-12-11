@@ -70,18 +70,20 @@ class ComposerImeSubmissionTest {
             settle()
             return connection()
         }
-        fun connection(): InputConnection {
-            fun input(view: View): InputConnection? {
+        fun connectionWithInfo(): Pair<InputConnection, EditorInfo> {
+            fun input(view: View): Pair<InputConnection, EditorInfo>? {
                 if (view.hasFocus() && view.onCheckIsTextEditor()) {
-                    view.onCreateInputConnection(EditorInfo())?.let { return it }
+                    val info = EditorInfo()
+                    view.onCreateInputConnection(info)?.let { return it to info }
                 }
                 if (view is ViewGroup) for (i in 0 until view.childCount) input(view.getChildAt(i))?.let { return it }
                 return null
             }
-            var connection: InputConnection? = null
-            main { connection = input(activity.window.decorView) }
-            return checkNotNull(connection) { "Focused Compose InputConnection not found" }
+            var result: Pair<InputConnection, EditorInfo>? = null
+            main { result = input(activity.window.decorView) }
+            return checkNotNull(result) { "Focused Compose InputConnection not found" }
         }
+        fun connection(): InputConnection = connectionWithInfo().first
         fun compose(connection: InputConnection, text: String) {
             main {
                 connection.beginBatchEdit()
@@ -152,13 +154,16 @@ class ComposerImeSubmissionTest {
         f.assertEmpty()
     }
 
-    @Test fun keyboardSendCommitsAndClearsComposition() = Fixture().use { f ->
-        val input = f.focus()
-        f.compose(input, "buhaokan")
-        f.main { input.performEditorAction(EditorInfo.IME_ACTION_SEND) }
+    @Test fun keyboardUsesMultilineEnterActionInsteadOfSend() = Fixture().use { f ->
+        f.focus()
+        val (input, info) = f.connectionWithInfo()
+        assertNotEquals(0, info.inputType and android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE)
+        assertNotEquals(0, info.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION)
+        assertEquals(EditorInfo.IME_ACTION_UNSPECIFIED, info.imeOptions and EditorInfo.IME_MASK_ACTION)
+        f.main { input.commitText("第一行\n第二行", 1) }
         f.settle()
-        assertEquals(listOf("buhaokan"), f.sends)
-        f.assertEmpty()
+        assertTrue(f.sends.isEmpty())
+        assertEquals("第一行\n第二行", f.draft.value)
     }
 
     @Test fun unavailableSendDoesNotInterruptComposition() = Fixture().use { f ->
@@ -166,7 +171,6 @@ class ComposerImeSubmissionTest {
         f.compose(input, "buhao")
         f.main { f.canSend.value = false }
         f.settle()
-        // Changing IME Send to Done restarts the platform input connection.
         val active = f.connection()
         f.main { active.performEditorAction(EditorInfo.IME_ACTION_SEND) }
         f.settle()
