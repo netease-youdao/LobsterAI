@@ -16,10 +16,16 @@ import type { LibraryIndexService } from '../library/libraryIndexService';
 import { sameOwner } from '../remote/canonical';
 import { prepareDefaultWorkspace } from '../remote/defaultWorkspace';
 import { InputPreparationService } from '../remote/inputPreparationService';
-import { createRemoteDatabaseFence,identityDirectory, loadRemoteIdentity, remoteIdentityRoot } from '../remote/installationIdentity';
+import { createRemoteDatabaseFence, identityDirectory, loadRemoteIdentity, RemoteIdentityError, remoteIdentityRoot } from '../remote/installationIdentity';
 import { RemoteBridge } from '../remote/remoteBridge';
 import { hasIdentityEvidence } from '../remote/remoteIdentityRecovery';
 import { RemoteImageDecoder } from '../remote/remoteImageDecoder';
+import {
+  classifyRemoteInitializationDiagnostic,
+  RemoteInitializationError,
+  RemoteInitializationStage,
+  RemoteInitializationStageError,
+} from '../remote/remoteInitialization';
 import { listRemoteInputModels } from '../remote/remoteInputModels';
 import { RemoteModelCatalog } from '../remote/remoteModelCatalog';
 import { remoteNetworkTransport } from '../remote/remoteNetworkTransport';
@@ -27,6 +33,7 @@ import { profileCipher } from '../remote/remoteProfileCipher';
 import { RemoteRegistrationIdentityStore } from '../remote/remoteRegistrationIdentity';
 import { RemoteSecurityCoordinator } from '../remote/remoteSecurityCoordinator';
 import { RemoteSecurityJournal, RemoteSecurityJournalWorkerIo } from '../remote/remoteSecurityJournal';
+import { remoteLogMessage } from '../remote/remoteSyncLog';
 import type { SessionCommandService } from '../remote/sessionCommandService';
 import type { SessionDeletionService } from '../remote/sessionDeletionService';
 import type { CoworkEngineRouter } from './agentEngine';
@@ -67,21 +74,37 @@ interface MobileRemoteDependencies {
   changed(): void;
 }
 
+function canonicalizeUnderRoot(targetPath: string, rawRoot: string, canonicalRoot: string): string {
+  const resolvedTarget = path.resolve(targetPath);
+  const resolvedRawRoot = path.resolve(rawRoot);
+  const relative = path.relative(resolvedRawRoot, resolvedTarget);
+  if (relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))) {
+    return relative ? path.join(canonicalRoot, relative) : canonicalRoot;
+  }
+  return targetPath;
+}
+
 export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteBridge {
   const { store: getCoworkStore, owner: getCurrentRemoteOwner, endpoint: getServerApiBaseUrl, defaultModel: resolveDefaultAgentModelRef } = deps;
   const commands = deps.commands();
   let remoteBridge: RemoteBridge | undefined;
   const cleanup: Array<() => void> = [];
+  let stage: RemoteInitializationStage = RemoteInitializationStage.SyncSchema;
   try {
     getCoworkStore().remote.initializeSynchronization();
     // Missing ciphertext is not a fresh installation when the database already has security evidence.
+    stage = RemoteInitializationStage.Identity;
     const remoteStore = getCoworkStore().remote;
     const namespace = remoteStore.get<string>(RemoteHistoryRestore.NamespaceKey);
+    const rawUserData = app.getPath('userData');
     const identityRoot = remoteIdentityRoot(app.getPath('appData'), namespace);
-    const cipher = profileCipher(identityDirectory(identityRoot, app.getPath('userData')), safeStorage);
-    const identity = loadRemoteIdentity(identityRoot, app.getPath('userData'), cipher, !hasIdentityEvidence(remoteStore));
-    const fence = createRemoteDatabaseFence(identityRoot, app.getPath('userData'), cipher, identity);
-    const profile = crypto.createHash('sha256').update(fs.realpathSync(app.getPath('userData'))).digest('hex');
+    const cipher = profileCipher(identityDirectory(identityRoot, rawUserData), safeStorage);
+    const identity = loadRemoteIdentity(identityRoot, rawUserData, cipher, !hasIdentityEvidence(remoteStore));
+    stage = RemoteInitializationStage.Fence;
+    const fence = createRemoteDatabaseFence(identityRoot, rawUserData, cipher, identity);
+    const canonicalUserData = fs.realpathSync(rawUserData);
+    stage = RemoteInitializationStage.SecurityJournal;
+    const profile = crypto.createHash('sha256').update(canonicalUserData).digest('hex');
     const journal = new RemoteSecurityJournal(identity, new RemoteSecurityJournalWorkerIo(path.join(identityRoot, 'LobsterAI-remote-identity', profile, 'security-v1')), deps.hasLock);
     cleanup.push(() => journal.close());
     const security = new RemoteSecurityCoordinator(getCoworkStore().remote, journal, identity, fence.checkpoint);
@@ -89,17 +112,29 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
     const models = new RemoteModelCatalog(getCoworkStore().remote, () => listRemoteInputModels({
       token: deps.token(), baseURL: getServerApiBaseUrl(),
     }), () => remoteBridge?.getSyncTargetId() ?? null);
-    const agentSettings = createAgentSettingsService({
-      stateDir: app.getPath('userData'), getWorkspaceDir: deps.agentWorkspace,
-      journalDir: path.join(app.getPath('userData'), 'agent-settings'), protection: safeStorage,
-      agents: deps.agents(), store: getCoworkStore(), models, runtime: deps.settingsRuntime,
-      getDefaultModel: resolveDefaultAgentModelRef, access: () => remoteBridge?.agentSettingsProtocol() ?? null,
-      onAgentUpdated: deps.notifyAgents, syncAndConfirmConfig: deps.syncSettings,
-      authorizeConversation: () => { throw new Error('CONVERSATION_CHANGE_UNAVAILABLE'); },
-    });
+    stage = RemoteInitializationStage.AgentSettings;
+    let agentSettings: ReturnType<typeof createAgentSettingsService> | undefined;
+    try {
+      agentSettings = createAgentSettingsService({
+        stateDir: canonicalUserData,
+        trustedRoot: canonicalUserData,
+        getWorkspaceDir: id => canonicalizeUnderRoot(deps.agentWorkspace(id), rawUserData, canonicalUserData),
+        journalDir: path.join(canonicalUserData, 'agent-settings'),
+        protection: safeStorage,
+        agents: deps.agents(), store: getCoworkStore(), models, runtime: deps.settingsRuntime,
+        getDefaultModel: resolveDefaultAgentModelRef, access: () => remoteBridge?.agentSettingsProtocol() ?? null,
+        onAgentUpdated: deps.notifyAgents, syncAndConfirmConfig: deps.syncSettings,
+        authorizeConversation: () => { throw new Error('CONVERSATION_CHANGE_UNAVAILABLE'); },
+      });
+    } catch (error) {
+      const diagnostic = classifyRemoteInitializationDiagnostic(error, RemoteInitializationStage.AgentSettings);
+      const fields = { event: 'desktop.remote_agent_settings_disabled', ...diagnostic };
+      remoteLogMessage('warn', '[RemoteAgentSettings]', fields);
+      console.warn('[RemoteAgentSettings] Disabled remote agent settings after local initialization failed', fields);
+    }
     const imageDecoder = new RemoteImageDecoder();
     const preparations = new InputPreparationService({
-      store: getCoworkStore(), models, cacheRoot: path.join(app.getPath('userData'), 'remote-inputs'),
+      store: getCoworkStore(), models, cacheRoot: path.join(rawUserData, 'remote-inputs'),
       getOwner: getCurrentRemoteOwner, getDefaultModel: resolveDefaultAgentModelRef,
       getTargetId: () => remoteBridge?.getSyncTargetId() ?? null,
       getAgentCatalog: () => remoteBridge?.getInputAgentCatalog() || null,
@@ -108,18 +143,21 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
     });
     commands.configureInput({ models, preparations, getDefaultModel: resolveDefaultAgentModelRef, getDeviceId: () => remoteBridge?.state().deviceId,
       getTargetId: () => remoteBridge?.getSyncTargetId() ?? null });
+    stage = RemoteInitializationStage.RegistrationStore;
+    const registrationIdentities = new RemoteRegistrationIdentityStore(identityRoot, rawUserData, cipher, identity);
+    stage = RemoteInitializationStage.BridgeConstruct;
     remoteBridge = new RemoteBridge({
       security, requiresExplicitEnable: !!namespace,
       recoveredStartupHistory: !!namespace && remoteStore.get(RemoteHistoryRestore.StartupHistoryRecovered) === true,
       getAuthAccessPolicy: deps.getAuthAccessPolicy,
       getCloudSyncDefaultPolicy: deps.getCloudSyncDefaultPolicy,
       defaultRemoteControlEnabled: false,
-      agentSettings: { ...agentSettings, conversationReady: () => false },
+      ...(agentSettings ? { agentSettings: { ...agentSettings, conversationReady: () => false } } : {}),
       createSocket: url => remoteNetworkTransport.socket(url),
       deletion: { service: deps.deletion(), runtime: deps.runtime(), reconcileStop: id => commands.reconcileSession(id) },
       input: { models, preparations, refreshSessionModel: sessionId => { commands.recordCurrentInputModel(sessionId); } },
       files: {
-        cacheRoot: path.join(app.getPath('userData'), 'remote-file-uploads'), access: filePath => deps.captureFile(filePath),
+        cacheRoot: path.join(rawUserData, 'remote-file-uploads'), access: filePath => deps.captureFile(filePath),
         recordArtifact: async (candidate, owner, assertCurrent, validateIndexed) => {
           assertCurrent();
           const libraryIndexService = deps.library();
@@ -144,10 +182,10 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
         getEndpoint: deps.expertEndpoint,
         resolveIcon: url => deps.expertAvatar(url),
       },
-      registrationIdentities: new RemoteRegistrationIdentityStore(identityRoot, app.getPath('userData'), cipher, identity),
+      registrationIdentities,
       store: getCoworkStore().remote, identity, getOwner: getCurrentRemoteOwner, getDisplayOwner: deps.displayOwner, getApiBaseUrl: getServerApiBaseUrl,
       getRouteEpoch: deps.routeEpoch,
-      metadata: { name: os.hostname(), hostName: os.hostname(), instanceLabel: path.basename(app.getPath('userData')),
+      metadata: { name: os.hostname(), hostName: os.hostname(), instanceLabel: path.basename(rawUserData),
         platform: process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : 'linux', appVersion: app.getVersion() },
       request: async (owner, pathname, init) => {
         if (!sameOwner(owner, getCurrentRemoteOwner())) throw new Error('Account changed');
@@ -188,7 +226,9 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
       onAccountChange: (previous, current) => commands.accountChanged(previous, current),
     });
     cleanup.push(() => remoteBridge?.stop());
+    stage = RemoteInitializationStage.BridgeStart;
     remoteBridge.start();
+    stage = RemoteInitializationStage.SettingsReader;
     const detachSettingsReader = attachDshRemoteAgentSettingsReader({
       store: getCoworkStore(), owner: getCurrentRemoteOwner, routeEpoch: deps.routeEpoch,
       protocol: () => remoteBridge?.agentSettingsProtocol() ?? null, assertActiveTurn: deps.assertSettingsTurn,
@@ -200,6 +240,9 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
     for (const close of cleanup.reverse()) {
       try { close(); } catch { /* Preserve the initialization failure. */ }
     }
-    throw error;
+    if (error instanceof RemoteIdentityError || error instanceof RemoteInitializationError || error instanceof RemoteInitializationStageError) {
+      throw error;
+    }
+    throw new RemoteInitializationStageError(stage, error);
   }
 }

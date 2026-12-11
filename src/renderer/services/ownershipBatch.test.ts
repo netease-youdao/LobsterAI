@@ -51,6 +51,7 @@ import {
   EnableRemoteCloudSyncOutcome,
   LegacyBatchModalMode,
   ownershipBatchService,
+  resolveDefaultBatchScope,
 } from './ownershipBatch';
 
 const makeSummary = (overrides: Partial<LegacyOwnershipSummary> = {}): LegacyOwnershipSummary => ({
@@ -167,7 +168,7 @@ describe('ownershipBatchService', () => {
     expect(ownershipBatchService.getPanelSnapshot()).toMatchObject({
       mode: LegacyBatchModalMode.EnableCloudSync,
       alsoEnableRemoteControl: true,
-      scope: OwnershipBatchScope.AllLegacy,
+      scope: OwnershipBatchScope.Recent7Days,
     });
 
     // Cancelling EnableCloudSync closes without dismissing prompt or enabling cloud sync
@@ -426,7 +427,7 @@ describe('ownershipBatchService', () => {
       expect(ownershipBatchService.getPanelSnapshot()).toMatchObject({
         mode: LegacyBatchModalMode.EnableCloudSync,
         alsoEnableRemoteControl: true,
-        scope: OwnershipBatchScope.AllLegacy,
+        scope: OwnershipBatchScope.Recent7Days,
         loading: false,
       });
     } finally {
@@ -510,7 +511,7 @@ describe('ownershipBatchService', () => {
     previewBatch
       .mockResolvedValueOnce({
         success: true,
-        data: makePreview({ scope: OwnershipBatchScope.AllLegacy, planId: 'plan-all-summary', groups: undefined }),
+        data: makePreview({ scope: OwnershipBatchScope.Recent7Days, planId: 'plan-7d-summary', groups: undefined }),
       })
       .mockResolvedValueOnce({
         success: true,
@@ -524,12 +525,12 @@ describe('ownershipBatchService', () => {
     await ownershipBatchService.openBatch({ mode: LegacyBatchModalMode.Manual });
     expect(previewBatch).toHaveBeenCalledTimes(1);
     expect(previewBatch).toHaveBeenLastCalledWith({
-      scope: OwnershipBatchScope.AllLegacy,
+      scope: OwnershipBatchScope.Recent7Days,
       includeItems: false,
     });
 
     // Clicking the already active scope is a no-op
-    await ownershipBatchService.switchScope(OwnershipBatchScope.AllLegacy, false);
+    await ownershipBatchService.switchScope(OwnershipBatchScope.Recent7Days, false);
     expect(previewBatch).toHaveBeenCalledTimes(1);
 
     // Switching to Recent30Days fetches once
@@ -540,10 +541,10 @@ describe('ownershipBatchService', () => {
       includeItems: false,
     });
 
-    // Switching back to AllLegacy hits cache (no extra IPC!)
-    await ownershipBatchService.switchScope(OwnershipBatchScope.AllLegacy, false);
+    // Switching back to Recent7Days hits cache (no extra IPC!)
+    await ownershipBatchService.switchScope(OwnershipBatchScope.Recent7Days, false);
     expect(previewBatch).toHaveBeenCalledTimes(2);
-    expect(ownershipBatchService.getPanelSnapshot()?.preview?.planId).toBe('plan-all-summary');
+    expect(ownershipBatchService.getPanelSnapshot()?.preview?.planId).toBe('plan-7d-summary');
 
     // Entering custom selection loads items once with nothing pre-selected, then switching Recent30d -> Custom hits cache!
     await ownershipBatchService.switchScope(OwnershipBatchScope.AllLegacy, true);
@@ -759,6 +760,62 @@ describe('ownershipBatchService', () => {
       loading: false,
       loadingItems: false,
       preview: expect.objectContaining({ eligible: true, planId: 'plan-fresh', eligibleAgentCount: 2 }),
+    });
+  });
+
+  it('tracks remoteInitializationFailed and clears it when recheckRemoteInitialization recovers', async () => {
+    await ownershipBatchService.requestEnableCloudSync({ alsoEnableRemoteControl: true });
+    harness.submitRemote.mockResolvedValueOnce(false);
+    harness.getSnapshot.mockReturnValue({
+      state: { owner: { userId: 'A', scopeKey: 'personal' }, accountEpoch: 'epoch-1', initializationFailure: RemoteInitializationFailure.DependencyUnavailable },
+    });
+
+    await ownershipBatchService.commit();
+    expect(ownershipBatchService.getPanelSnapshot()).toMatchObject({
+      error: { messageKey: 'remoteLocalInitializationFailed' },
+      remoteInitializationFailed: true,
+    });
+    expect(ownershipBatchService.getPanelSnapshot()?.recheckingRemote).toBeFalsy();
+
+    // Recheck while still failing keeps the error and retryable flag visible.
+    harness.submitRemote.mockResolvedValueOnce(true);
+    const stillBroken = await ownershipBatchService.recheckRemoteInitialization();
+    expect(stillBroken).toBe(false);
+    expect(harness.submitRemote).toHaveBeenLastCalledWith({ retry: true });
+    expect(ownershipBatchService.getPanelSnapshot()).toMatchObject({
+      error: { messageKey: 'remoteLocalInitializationFailed' },
+      remoteInitializationFailed: true,
+      recheckingRemote: false,
+    });
+
+    // Recheck after recovery clears the initialization error so the user can proceed.
+    harness.submitRemote.mockImplementationOnce(async () => {
+      harness.getSnapshot.mockReturnValue({
+        state: { owner: { userId: 'A', scopeKey: 'personal' }, accountEpoch: 'epoch-1' },
+      });
+      return true;
+    });
+    const recovered = await ownershipBatchService.recheckRemoteInitialization();
+    expect(recovered).toBe(true);
+    expect(ownershipBatchService.getPanelSnapshot()).toMatchObject({
+      error: undefined,
+      remoteInitializationFailed: false,
+      recheckingRemote: false,
+    });
+  });
+
+  it('resolveDefaultBatchScope picks Recent7Days, falls back to Recent30Days, then custom selection when both are empty', () => {
+    expect(resolveDefaultBatchScope(makeSummary({ recent7DaysSessionCount: 4, recent30DaysSessionCount: 10 }))).toEqual({
+      scope: OwnershipBatchScope.Recent7Days,
+      customizing: false,
+    });
+    expect(resolveDefaultBatchScope(makeSummary({ recent7DaysSessionCount: 0, recent30DaysSessionCount: 5 }))).toEqual({
+      scope: OwnershipBatchScope.Recent30Days,
+      customizing: false,
+    });
+    expect(resolveDefaultBatchScope(makeSummary({ recent7DaysSessionCount: 0, recent30DaysSessionCount: 0 }))).toEqual({
+      scope: OwnershipBatchScope.AllLegacy,
+      customizing: true,
     });
   });
 });

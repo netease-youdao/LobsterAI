@@ -12,6 +12,7 @@ import { availabilitySourceHealth, recordAvailabilityObjectHealth } from './remo
 import { type ControlReconciliationPage,RemoteAvailabilityReconcile } from './remoteAvailabilityReconcile';
 import { availabilityControlSnapshot, type ControlSnapshot, markAvailabilityControl, touchAvailabilityControl } from './remoteAvailabilitySource';
 import { AvailabilityReadState, type AvailabilityRequest, type AvailabilitySession, RemoteAvailabilityStore, ReplyModelDisplayVersion } from './remoteAvailabilityStore';
+import { shouldSuppressRemoteUpload } from './remoteCloudSyncPolicy';
 import { RemoteDeletionProtocol, RemoteDeletionSyncKind } from './remoteDeletionSyncPolicy';
 import { hasRemoteDeletionAdoption, matchesRemoteDeletionAdoption, readRemoteDeletionSync, reconcileRemoteDeletionSync, rememberRemoteDeletionAdoption, type RemoteDeletionSyncContext } from './remoteDeletionSyncState';
 import { ensureDesktopInputJobs } from './remoteDesktopInputJobs';
@@ -668,7 +669,7 @@ export class RemoteAvailabilityPublisher {
     const recent = lane === 'history' ? [] : this.deps.store.controlBindings(context.owner,8,0,'recent');
     const priority = lane !== 'history' ? recent.slice(turn % Math.max(1,recent.length), turn % Math.max(1,recent.length) + 1) : recent;
     return [...new Map([...priority,...ordered].map(row => [row.local_id,row])).values()].filter(row => {
-      try { return !row.migration_frozen && this.deps.admitted(row.local_id)
+      try { return !row.migration_frozen && !shouldSuppressRemoteUpload(this.deps.store.db, row.local_id) && this.deps.admitted(row.local_id)
         && (!row.device_id || row.device_id === context.deviceId) && this.deletionCandidate(context, row, lane); }
       catch (error) { this.fail(`${context.scope}:${lane}:${row.local_id}`, error, context, row.local_id, undefined, 'local_classification'); return false; }
     });

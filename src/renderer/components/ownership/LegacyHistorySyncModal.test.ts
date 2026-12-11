@@ -20,6 +20,8 @@ const harness = vi.hoisted(() => ({
   commit: vi.fn(async () => null),
   enableWithoutHistory: vi.fn(async () => undefined),
   recheckPreview: vi.fn(async () => undefined),
+  recheckRemoteInitialization: vi.fn(async () => true),
+  switchScope: vi.fn(async () => undefined),
   buttons: [] as React.ButtonHTMLAttributes<HTMLButtonElement>[],
 }));
 
@@ -41,7 +43,8 @@ vi.mock('../../services/ownershipBatch', () => ({
     commit: harness.commit,
     enableWithoutHistory: harness.enableWithoutHistory,
     recheckPreview: harness.recheckPreview,
-    switchScope: vi.fn(),
+    recheckRemoteInitialization: harness.recheckRemoteInitialization,
+    switchScope: harness.switchScope,
     setCustomizing: vi.fn(),
     toggleAgentGroupSelection: vi.fn(),
     toggleAgentOnlySelection: vi.fn(),
@@ -579,5 +582,92 @@ describe('LegacyHistorySyncModal unified enable-both flow', () => {
     expect(recheckBtn).toBeDefined();
     recheckBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
     expect(harness.recheckPreview).toHaveBeenCalledOnce();
+  });
+
+  test('renders a clickable local recheck action when remote initialization fails in EnableCloudSync and ConfirmEnableBoth modes', () => {
+    harness.panel = {
+      mode: LegacyBatchModalMode.EnableCloudSync,
+      scope: OwnershipBatchScope.AllLegacy,
+      alsoEnableRemoteControl: true,
+      customizing: false,
+      selectedSessionIds: [],
+      selectedAgentIds: [],
+      loading: false,
+      committing: false,
+      remoteInitializationFailed: true,
+      error: { messageKey: 'remoteLocalInitializationFailed' },
+      preview: {
+        scope: OwnershipBatchScope.AllLegacy,
+        planId: 'plan-1',
+        planVersion: 'v1',
+        accountGeneration: '1',
+        expiresAt: Date.now() + 60_000,
+        account: { partition: 'p-1', label: '156****1756', scopeLabel: '个人空间' },
+        isEnterpriseScope: false,
+        eligible: true,
+        eligibleSessionCount: 77,
+        eligibleSubtaskCount: 0,
+        eligibleAgentCount: 0,
+        deferredAgentCount: 0,
+        skippedBusyCount: 0,
+        skippedIneligibleCount: 0,
+      },
+    };
+    const { html, button } = renderModal();
+    expect(html).toContain(i18nService.t('remoteLocalInitializationFailed'));
+    const recheckBtn = button('remoteLocalRecheck');
+    expect(recheckBtn).toBeDefined();
+    expect(recheckBtn?.disabled).toBe(false);
+    recheckBtn?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+    expect(harness.recheckRemoteInitialization).toHaveBeenCalledOnce();
+
+    harness.panel = {
+      ...harness.panel,
+      mode: LegacyBatchModalMode.ConfirmEnableBoth,
+      recheckingRemote: true,
+    };
+    const busyRender = renderModal();
+    const busyBtn = busyRender.button('remoteLocalRechecking');
+    expect(busyBtn?.disabled).toBe(true);
+    expect(busyRender.button('remoteEnableBoth')?.disabled).toBe(true);
+    expect(busyRender.button('cancel')?.disabled).toBe(true);
+  });
+
+  test('renders Recent7Days, Recent30Days, and Custom scope radios without an All Legacy radio option', () => {
+    harness.panel = {
+      mode: LegacyBatchModalMode.Manual,
+      scope: OwnershipBatchScope.Recent7Days,
+      customizing: false,
+      selectedSessionIds: [],
+      selectedAgentIds: [],
+      loading: false,
+      committing: false,
+      preview: {
+        scope: OwnershipBatchScope.Recent7Days,
+        planId: 'plan-7d',
+        planVersion: 'v1',
+        accountGeneration: '1',
+        expiresAt: Date.now() + 60_000,
+        account: { partition: 'p-1', label: 'Alice', scopeLabel: '个人空间' },
+        isEnterpriseScope: false,
+        eligible: true,
+        eligibleSessionCount: 5,
+        eligibleSubtaskCount: 0,
+        eligibleAgentCount: 0,
+        deferredAgentCount: 0,
+        skippedBusyCount: 0,
+        skippedIneligibleCount: 0,
+      },
+    };
+    const { html, button } = renderModal();
+    expect(html).toContain(i18nService.t('cloudSyncBatchScopeRecent7d'));
+    expect(html).toContain(i18nService.t('cloudSyncBatchScopeRecent30d'));
+    expect(html).toContain(i18nService.t('cloudSyncBatchScopeCustom'));
+    expect(html).not.toContain(i18nService.t('cloudSyncBatchScopeAll'));
+
+    const btn30d = button('cloudSyncBatchScopeRecent30d');
+    expect(btn30d).toBeDefined();
+    btn30d?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+    expect(harness.switchScope).toHaveBeenCalledWith(OwnershipBatchScope.Recent30Days, false);
   });
 });

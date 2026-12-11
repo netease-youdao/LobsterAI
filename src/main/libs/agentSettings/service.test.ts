@@ -6,7 +6,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { AgentSettingsService } from './service';
-import { AgentSettingsFileStore, readSettingsDocument } from './storage';
+import { AgentSettingsFileStore, readSettingsDocument, writeSettingsFile } from './storage';
 import {
   type AgentSettingsAgent, type AgentSettingsContext, type AgentSettingsDependencies, AgentSettingsError,
   AgentSettingsReason, AgentSettingsSection,
@@ -226,5 +226,35 @@ describe('safe settings storage', () => {
     expect(fs.readFileSync(file).includes(Buffer.from('sensitive memory'))).toBe(false);
     expect(new AgentSettingsFileStore(root, protection).get('journal')).toEqual({ text: 'sensitive memory' });
     fs.writeFileSync(file, 'corrupt'); expect(() => new AgentSettingsFileStore(root, protection).get('journal')).toThrow(AgentSettingsError);
+  });
+  test('allows symlinked ancestors above trustedRoot while still rejecting links inside trustedRoot', () => {
+    const base = temporary();
+    const realRoot = path.join(base, 'real-user-data');
+    fs.mkdirSync(realRoot, { recursive: true });
+    const linkedRoot = path.join(base, 'linked-user-data');
+    fs.symlinkSync(realRoot, linkedRoot);
+    const key = randomBytes(32);
+    const protection = {
+      encryptString: (text: string) => { const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', key, iv); const body = Buffer.concat([cipher.update(text, 'utf8'), cipher.final()]); return Buffer.concat([iv, cipher.getAuthTag(), body]); },
+      decryptString: (data: Buffer) => { const decipher = createDecipheriv('aes-256-gcm', key, data.subarray(0, 12)); decipher.setAuthTag(data.subarray(12, 28)); return Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString('utf8'); },
+    };
+
+    const journalDir = path.join(linkedRoot, 'agent-settings');
+    // Without trustedRoot, the symlinked ancestor is rejected.
+    expect(() => new AgentSettingsFileStore(journalDir, protection)).toThrow(AgentSettingsError);
+    // With trustedRoot, symlinked ancestors above trustedRoot succeed.
+    const store = new AgentSettingsFileStore(journalDir, protection, linkedRoot);
+    store.set('access', { epoch: '1' });
+    expect(store.get('access')).toEqual({ epoch: '1' });
+
+    const docPath = path.join(linkedRoot, 'workspaces', 'main', 'MEMORY.md');
+    writeSettingsFile(docPath, 'hello', linkedRoot);
+    expect(readSettingsDocument(docPath, 100, linkedRoot).text).toBe('hello');
+
+    // Links inside trustedRoot must still be rejected.
+    const linkedSubdir = path.join(realRoot, 'linked-sub');
+    fs.symlinkSync(journalDir, linkedSubdir);
+    expect(() => new AgentSettingsFileStore(path.join(linkedRoot, 'linked-sub'), protection, linkedRoot)).toThrow(AgentSettingsError);
+    expect(() => readSettingsDocument(path.join(linkedRoot, 'linked-sub', 'MEMORY.md'), 100, linkedRoot)).toThrow(AgentSettingsError);
   });
 });

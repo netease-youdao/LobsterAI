@@ -4,6 +4,7 @@ import { createHash } from 'crypto';
 import { RemoteInputReason } from '../../shared/remote/input';
 import { RemoteSyncRecoveryState } from '../../shared/remote/recovery';
 import { RemoteImportValidation } from '../../shared/remote/retention';
+import { shouldSuppressRemoteUpload } from './remoteCloudSyncPolicy';
 import { displayTaskCanRetry, readRemoteDisplayTaskHealth, type TaskSyncContext, TaskSyncFailureReason, type TaskSyncHealth, TaskSyncPhase, type TaskSyncRecord } from './remoteDisplayHealthTask';
 import { projectionFault, projectionProbeEligible } from './remoteProjectionFaults';
 import type { SyncRow } from './remoteStore';
@@ -447,16 +448,14 @@ export class RemoteTaskSyncState {
           OR t.phase='reconciling' ${needsAdmission})
       ORDER BY ${priority}${orderClause}`;
     const args = [context.target, context.deviceId, context.owner.userId, context.owner.scopeKey, this.now(), future ? NEVER : this.now(), ...admissionArgs, ...(preferred.length ? [JSON.stringify(preferred)] : [])];
-    if (!include) {
-      return this.db.prepare(`${baseSql} LIMIT ?`).all(...args, bounded) as Array<SyncRow & { retry_at: number }>;
-    }
     const pageSize = future ? 64 : Math.max(bounded, 100);
     const statement = this.db.prepare(`${baseSql} LIMIT ? OFFSET ?`);
     const results: Array<SyncRow & { retry_at: number }> = [];
     for (let offset = 0; results.length < bounded; offset += pageSize) {
       const page = statement.all(...args, pageSize, offset) as Array<SyncRow & { retry_at: number }>;
       for (const row of page) {
-        if (!include(row.local_id)) continue;
+        if (shouldSuppressRemoteUpload(this.db, row.local_id)) continue;
+        if (include && !include(row.local_id)) continue;
         results.push(row);
         if (results.length >= bounded) break;
       }

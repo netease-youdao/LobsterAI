@@ -106,6 +106,7 @@ export function migrateVerifiedRemoteTargetFileRouting(store: Pick<RemoteStore, 
       .filter(row => (!context.localSessionIds || context.localSessionIds.has(row.local_id))
         && (row.sync_environment === context.targetId || row.sync_environment !== null && aliases.has(row.sync_environment)));
     const byId = new Map(sessions.map(row => [row.local_id, row]));
+    if (!byId.size) return;
     const filePrefix = `${StatePrefix.FileOutput}${createHash('sha256')
       .update(JSON.stringify([context.targetId, context.owner, context.deviceId])).digest('hex')}:`;
     for (const prefix of [StatePrefix.FileOutput, StatePrefix.DesktopAsset, StatePrefix.FileBoundary]) {
@@ -260,7 +261,7 @@ export function migrateRemoteEnvironment(store: Pick<RemoteStore, 'db'>, context
 
     const filePrefix = `${StatePrefix.FileOutput}${createHash('sha256')
       .update(JSON.stringify([context.environment, context.owner, context.deviceId])).digest('hex')}:`;
-    for (const prefix of [StatePrefix.FileOutput, StatePrefix.DesktopAsset, StatePrefix.FileBoundary, StatePrefix.LocalDeletion, StatePrefix.Import]) {
+    if (byId.size) for (const prefix of [StatePrefix.FileOutput, StatePrefix.DesktopAsset, StatePrefix.FileBoundary, StatePrefix.LocalDeletion, StatePrefix.Import]) {
       const rows = db.prepare('SELECT key,value FROM remote_state WHERE key>=? AND key<?').all(prefix, `${prefix}\uffff`) as StateRow[];
       for (const row of rows) {
         const value = parse(row.value);

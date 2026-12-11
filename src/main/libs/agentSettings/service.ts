@@ -135,7 +135,7 @@ export class AgentSettingsService {
       return { value, contentHash, fingerprint: digest({ value, contentHash, updatedAt: agent.updatedAt }) };
     }
     const projectionNewline = section === AgentSettingsSection.Identity && context.agentId !== 'main' ? 1 : 0;
-    const document = readSettingsDocument(this.file(context, section), textLimits[section]! + projectionNewline);
+    const document = readSettingsDocument(this.file(context, section), textLimits[section]! + projectionNewline, this.deps.trustedRoot);
     const text = section === AgentSettingsSection.Identity && context.agentId !== 'main' ? agent.identity : document.text;
     this.validateText(text, section);
     const contentHash = digest({ text });
@@ -311,8 +311,8 @@ export class AgentSettingsService {
           const text = journal.patch.text as string;
           if (section === AgentSettingsSection.Identity && context.agentId !== 'main') {
             this.deps.updateAgent(context, { identity: text });
-            writeSettingsFile(this.file(context, section), text ? `${text}\n` : '');
-          } else writeSettingsFile(this.file(context, section), text);
+            writeSettingsFile(this.file(context, section), text ? `${text}\n` : '', this.deps.trustedRoot);
+          } else writeSettingsFile(this.file(context, section), text, this.deps.trustedRoot);
         } else this.deps.updateAgent(context, journal.patch);
         journal.phase = AgentSettingsPhase.Persisted; journal.persisted = true; this.save(context, section, state);
         await this.deps.confirmApplied(context, section);

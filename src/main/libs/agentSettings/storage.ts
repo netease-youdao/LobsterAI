@@ -8,12 +8,35 @@ import { AgentSettingsError, type AgentSettingsPersistence, AgentSettingsReason 
 const fail = (): never => { throw new AgentSettingsError(AgentSettingsReason.LocalAction); };
 const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
 
-/** Refuse links in every existing path component, including the supplied root. */
-export function assertSettingsDirectory(directory: string, create = false): boolean {
+function relativeWithinRoot(root: string, candidate: string): string | null {
+  const relative = path.relative(root, candidate);
+  if (relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))) {
+    return relative;
+  }
+  return null;
+}
+
+/** Refuse links in every checked path component; when trustedRoot is given, verify segments under it. */
+export function assertSettingsDirectory(directory: string, create = false, trustedRoot?: string): boolean {
   const resolved = path.resolve(directory);
-  const root = path.parse(resolved).root;
-  let current = root;
-  for (const part of resolved.slice(root.length).split(path.sep).filter(Boolean)) {
+  let current = path.parse(resolved).root;
+  let relative = resolved.slice(current.length);
+  if (trustedRoot) {
+    const resolvedRoot = path.resolve(trustedRoot);
+    const underRoot = relativeWithinRoot(resolvedRoot, resolved);
+    if (underRoot !== null) {
+      let rootStat: fs.Stats;
+      try { rootStat = fs.statSync(resolvedRoot); }
+      catch (error) {
+        if (missing(error) && !create) return false;
+        return fail();
+      }
+      if (!rootStat.isDirectory()) return fail();
+      current = resolvedRoot;
+      relative = underRoot;
+    }
+  }
+  for (const part of relative.split(path.sep).filter(Boolean)) {
     current = path.join(current, part);
     let stat: fs.Stats;
     try { stat = fs.lstatSync(current); }
@@ -28,8 +51,8 @@ export function assertSettingsDirectory(directory: string, create = false): bool
 }
 
 export interface AgentSettingsDocument { text: string; state: 'missing' | 'empty' | 'present'; modifiedAt: string | null }
-export function readSettingsDocument(file: string, maxBytes: number): AgentSettingsDocument {
-  if (!assertSettingsDirectory(path.dirname(file))) return { text: '', state: 'missing', modifiedAt: null };
+export function readSettingsDocument(file: string, maxBytes: number, trustedRoot?: string): AgentSettingsDocument {
+  if (!assertSettingsDirectory(path.dirname(file), false, trustedRoot)) return { text: '', state: 'missing', modifiedAt: null };
   let descriptor: number | undefined;
   try {
     const before = fs.lstatSync(file);
@@ -61,8 +84,8 @@ export function readSettingsDocument(file: string, maxBytes: number): AgentSetti
 }
 
 /** Caller holds its writer lease and rechecks content immediately before this synchronous write. */
-export function writeSettingsFile(file: string, data: string | Buffer): void {
-  assertSettingsDirectory(path.dirname(file), true);
+export function writeSettingsFile(file: string, data: string | Buffer, trustedRoot?: string): void {
+  assertSettingsDirectory(path.dirname(file), true, trustedRoot);
   try { const stat = fs.lstatSync(file); if (!stat.isFile() || stat.isSymbolicLink()) return fail(); }
   catch (error) { if (!missing(error)) throw error; }
   const temporary = path.join(path.dirname(file), `.agent-settings-${randomUUID()}.tmp`);
@@ -72,7 +95,7 @@ export function writeSettingsFile(file: string, data: string | Buffer): void {
     fs.writeFileSync(descriptor, data);
     fs.fsyncSync(descriptor);
     fs.closeSync(descriptor); descriptor = undefined;
-    assertSettingsDirectory(path.dirname(file));
+    assertSettingsDirectory(path.dirname(file), false, trustedRoot);
     fs.renameSync(temporary, file);
     // Directory fsync is supported on Unix, but not on all Windows filesystems.
     if (process.platform !== 'win32') {
@@ -100,11 +123,11 @@ export function isSettingsEncryptionAvailable(protection: { isEncryptionAvailabl
 export class AgentSettingsFileStore implements AgentSettingsPersistence {
   constructor(private readonly directory: string, private readonly protection: {
     encryptString(plaintext: string): Buffer; decryptString(ciphertext: Buffer): string;
-  }) { assertSettingsDirectory(directory, true); }
+  }, private readonly trustedRoot?: string) { assertSettingsDirectory(directory, true, trustedRoot); }
   private filename(key: string): string { return path.join(this.directory, `${createHash('sha256').update(key).digest('hex')}.sealed`); }
   get<T>(key: string): T | null {
     const file = this.filename(key);
-    assertSettingsDirectory(this.directory);
+    assertSettingsDirectory(this.directory, false, this.trustedRoot);
     let descriptor: number | undefined;
     try {
       const stat = fs.lstatSync(file);
@@ -117,7 +140,7 @@ export class AgentSettingsFileStore implements AgentSettingsPersistence {
     finally { if (descriptor !== undefined) fs.closeSync(descriptor); }
   }
   set(key: string, value: unknown): void {
-    try { writeSettingsFile(this.filename(key), this.protection.encryptString(JSON.stringify(value))); }
+    try { writeSettingsFile(this.filename(key), this.protection.encryptString(JSON.stringify(value)), this.trustedRoot); }
     catch { throw new AgentSettingsError(AgentSettingsReason.Unavailable); }
   }
 }

@@ -981,4 +981,39 @@ describe('remote error recovery', () => {
     expect(bridge.state().connectionReason).not.toBe(RemoteConnectionReason.LocalRecovery);
     expect(bridge.state().connectionReason).not.toBe(RemoteConnectionReason.ServerUnavailable);
   });
+
+  it('disables optional agentSettings fail-closed instead of failing RemoteBridge construction when access store init throws', () => {
+    const { deps } = fixture();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const brokenStoreError = Object.assign(new Error('C:/Users/Administrator/secret.sealed'), {
+        name: 'AgentSettingsError',
+        reason: 'LOCAL_ACTION_REQUIRED',
+      });
+      const agentSettingsDeps = {
+        service: { read: vi.fn(), prepare: vi.fn(), apply: vi.fn(), recover: vi.fn() },
+        store: {
+          get: vi.fn(() => { throw brokenStoreError; }),
+          set: vi.fn(),
+        },
+        available: () => true,
+        conversationReady: () => true,
+        listAgents: () => [],
+      };
+      const bridge = new RemoteBridge({ ...deps, agentSettings: agentSettingsDeps as any });
+      disposables.push(() => bridge.stop());
+      expect(bridge.agentSettingsProtocol()).toBeNull();
+      const warning = warn.mock.calls.find(([message]) =>
+        typeof message === 'string' && message.includes('[RemoteAgentSettings]'));
+      expect(warning?.[1]).toEqual({
+        event: 'desktop.remote_agent_settings_disabled',
+        stage: 'agent_settings_access',
+        errorType: 'AgentSettingsError',
+        errorCode: 'LOCAL_ACTION_REQUIRED',
+      });
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('Administrator');
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });

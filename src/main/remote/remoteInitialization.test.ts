@@ -1,8 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { RemoteInitializationFailure as Failure } from '../../shared/remote/constants';
+import { AgentSettingsError, AgentSettingsReason } from '../libs/agentSettings/types';
 import { RemoteIdentityError } from './installationIdentity';
-import { RemoteInitializationRecovery } from './remoteInitialization';
+import {
+  classifyRemoteInitializationDiagnostic,
+  RemoteInitializationRecovery,
+  RemoteInitializationStage,
+  RemoteInitializationStageError,
+} from './remoteInitialization';
 
 afterEach(() => { vi.useRealTimers(); });
 
@@ -71,6 +77,38 @@ describe('remote initialization recovery', () => {
     expect(JSON.stringify(f.report.mock.calls)).not.toContain('secret-value');
     vi.advanceTimersByTime(120_000); expect(f.initialize).toHaveBeenCalledOnce();
     f.recovery.dispose();
+  });
+
+  it('reports sanitized stage, errorType and errorCode for unexpected initialization failures without leaking raw details', () => {
+    vi.useFakeTimers(); const f = fixture();
+    const cause = Object.assign(new AgentSettingsError(AgentSettingsReason.LocalAction), { message: 'C:/Users/Administrator/secret-path' });
+    f.initialize.mockImplementation(() => { throw new RemoteInitializationStageError(RemoteInitializationStage.AgentSettings, cause); });
+    expect(() => f.recovery.ensure()).toThrow(Failure.DependencyUnavailable);
+    expect(f.report).toHaveBeenCalledExactlyOnceWith(Failure.DependencyUnavailable, 1, {
+      stage: RemoteInitializationStage.AgentSettings,
+      errorType: 'AgentSettingsError',
+      errorCode: AgentSettingsReason.LocalAction,
+    });
+    expect(JSON.stringify(f.report.mock.calls)).not.toContain('Administrator');
+    expect(JSON.stringify(f.report.mock.calls)).not.toContain('secret-path');
+    f.recovery.dispose();
+
+    const errno = Object.assign(new Error('EPERM: C:/private/file'), { code: 'EPERM' });
+    expect(classifyRemoteInitializationDiagnostic(errno, RemoteInitializationStage.BridgeConstruct)).toEqual({
+      stage: RemoteInitializationStage.BridgeConstruct,
+      errorType: 'Error',
+      errorCode: 'EPERM',
+    });
+
+    const sqliteError = Object.assign(new Error('database disk image is malformed'), { name: 'SqliteError', code: 'SQLITE_CORRUPT' });
+    expect(classifyRemoteInitializationDiagnostic(sqliteError, RemoteInitializationStage.SyncSchema)).toEqual({
+      stage: RemoteInitializationStage.SyncSchema,
+      errorType: 'SqliteError',
+      errorCode: 'SQLITE_CORRUPT',
+    });
+
+    const customError = Object.assign(new Error('raw secret'), { name: 'SecretCipherError', code: 'C:/private/token' });
+    expect(classifyRemoteInitializationDiagnostic(customError)).toEqual({ errorType: 'Error' });
   });
 
   it('ignores diagnostic and state listener exceptions during failure and successful recovery', () => {

@@ -111,6 +111,7 @@ import { parseStoredMessageMetadata } from './libs/storedMessageMetadata';
 import { ownershipOperationGate } from './ownershipOperationGate';
 import { automationSessionOptions, scheduledAutomationSourceId } from './remote/automationOwnership';
 import { sameOwner } from './remote/canonical';
+import { isCloudSyncExcludedOwnershipSource } from './remote/remoteCloudSyncPolicy';
 import { recordRemoteSessionDeletion } from './remote/remoteLocalGc';
 import type { AutomationSessionFilter } from './remote/remotePublicationOrigins';
 import { RemoteStore } from './remote/remoteStore';
@@ -1228,7 +1229,11 @@ export class CoworkStore {
         this.db.prepare('UPDATE cowork_sessions SET dsh_agent_preset = ? WHERE id = ?').run(dshAgentPreset, id);
       }
       const owner = options.owner ?? null;
-      const syncEnabled = options.syncEnabled ?? (owner ? this.remoteCloudSyncEnabled(owner) : false);
+      const excludedFromCloudSync = Boolean(scheduledTaskId)
+        || isCloudSyncExcludedOwnershipSource(options.ownershipSource);
+      const syncEnabled = excludedFromCloudSync
+        ? false
+        : (options.syncEnabled ?? (owner ? this.remoteCloudSyncEnabled(owner) : false));
       this.remote.assignNew(id, owner, options.ownershipSource || 'local_create', undefined, options.publicationSourceId, syncEnabled);
     });
 

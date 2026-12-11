@@ -281,3 +281,21 @@ it('does not trigger background recovery timer while initial startup verificatio
   await security.available();
   expect(security.recoveryState()).toMatchObject({ required: false, attempts: 0, recovering: false });
 });
+
+it('does not log a misleading local recovery warning when closed during initialization rollback', async () => {
+  const f = fixture();
+  let releaseHealth: ((healthy: boolean) => void) | undefined;
+  vi.spyOn(f.store(), 'verifyExecutionDatabaseHealth').mockImplementation(() => new Promise<boolean>(resolve => { releaseHealth = resolve; }));
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const security = f.security();
+    await vi.waitFor(() => expect(releaseHealth).toBeTypeOf('function'));
+    security.close();
+    releaseHealth!(true);
+    await expect(security.available()).rejects.toThrow('closed');
+    const failures = warn.mock.calls.filter(([message]) => message === '[RemoteSecurity] Mobile execution requires local recovery');
+    expect(failures).toEqual([]);
+  } finally {
+    warn.mockRestore();
+  }
+});

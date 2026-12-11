@@ -64,6 +64,7 @@ export interface LegacyOwnershipSummary {
   accountGeneration: string;
   isEnterpriseScope: boolean;
   unassociatedSessionCount: number;
+  recent7DaysSessionCount?: number;
   recent30DaysSessionCount: number;
   unassociatedAgentCount: number;
   syncableSessionCount?: number;

@@ -29,6 +29,7 @@ import {
   resolveSubagentExecutionAgentId,
 } from './ownershipScopeResolver';
 import { payloadHash, sameOwner, stableJson } from './remote/canonical';
+import { cloudSyncExcludedSessionSql, isCloudSyncExcludedSession } from './remote/remoteCloudSyncPolicy';
 import { RemotePublicationKind } from './remote/remotePublicationOrigins';
 import type { RemoteStore, SessionOwnershipRecord } from './remote/remoteStore';
 
@@ -170,9 +171,11 @@ export class OwnershipAssociationService {
       const visibility = sessionVisibilitySql(actor.owner);
       const filter = `FROM cowork_sessions s WHERE COALESCE(NULLIF(s.agent_id,''),'main')=? AND ${visibility.sql}`;
       const visibleTaskCount = (this.remote.db.prepare(`SELECT COUNT(*) AS total ${filter}`).get(target.id, ...visibility.parameters) as { total: number }).total;
+      const excludedClause = cloudSyncExcludedSessionSql(this.remote.db, 's.id');
       const unassociatedTaskCount = actor.owner
         ? (this.remote.db.prepare(
           `SELECT COUNT(*) AS total FROM cowork_sessions s WHERE COALESCE(NULLIF(s.agent_id,''),'main')=?
+            AND NOT (${excludedClause})
             AND (
               NOT EXISTS (SELECT 1 FROM cowork_session_ownership o WHERE o.session_id=s.id)
               OR (
@@ -183,6 +186,7 @@ export class OwnershipAssociationService {
         ).get(target.id, actor.owner.userId, actor.owner.scopeKey) as { total: number }).total
         : (this.remote.db.prepare(
           `SELECT COUNT(*) AS total FROM cowork_sessions s WHERE COALESCE(NULLIF(s.agent_id,''),'main')=?
+            AND NOT (${excludedClause})
             AND NOT EXISTS (SELECT 1 FROM cowork_session_ownership o WHERE o.session_id=s.id)`,
         ).get(target.id) as { total: number }).total;
       const latest = this.remote.db.prepare(`SELECT s.title ${filter} ORDER BY s.updated_at DESC,s.id DESC LIMIT 1`).get(target.id, ...visibility.parameters) as { title: string } | undefined;
@@ -206,7 +210,8 @@ export class OwnershipAssociationService {
     if (hasCloudSync) {
       try { taskSync = this.deps.taskSync?.(target) ?? taskSync; } catch { /* Optional display failure never hides a readable task. */ }
     }
-    const canAssociate = !owner || this.remote.isLocalOnlyOwned(task.id, actor.owner);
+    const canAssociate = !isCloudSyncExcludedSession(this.remote.db, task.id)
+      && (!owner || this.remote.isLocalOnlyOwned(task.id, actor.owner));
     return { ...common, ...taskSync, title: task.title, ownership, agent: { id: agentId, name: this.agentName(agentId), ownership: this.displayAgent(agentId, actor) },
       canAssociate, canConfirmPublication: hasCloudSync && this.canConfirmPublication(target, actor.owner), status: task.status, updatedAt: task.updated_at };
   }
@@ -268,6 +273,9 @@ export class OwnershipAssociationService {
       && this.agents.get(agentId)?.ownerKind !== AgentOwnerKind.Anonymous
       && !this.agents.isLocalOnlyOwned(agentId, actor)
     ) {
+      return blocked(OwnershipAssociationBlockReason.TargetNotAnonymous);
+    }
+    if (task && !confirming && isCloudSyncExcludedSession(this.remote.db, task.id)) {
       return blocked(OwnershipAssociationBlockReason.TargetNotAnonymous);
     }
     if (task && !confirming && this.remote.ownershipRecord(task.id) && !this.remote.isLocalOnlyOwned(task.id, actor)) {
@@ -374,8 +382,10 @@ export class OwnershipAssociationService {
     }
     const sessions = [...selected.values()].sort((a, b) => a.id.localeCompare(b.id));
     const resources = { agentIds: sorted(agentIds), sessionIds: sorted(references.keys()) };
-    const associated = sessions.filter(session => !this.remote.ownershipRecord(session.id) || this.remote.isLocalOnlyOwned(session.id, actor));
-    const retained = sessions.filter(session => Boolean(this.remote.ownershipRecord(session.id) && !this.remote.isLocalOnlyOwned(session.id, actor)));
+    const associated = sessions.filter(session => !isCloudSyncExcludedSession(this.remote.db, session.id)
+      && (!this.remote.ownershipRecord(session.id) || this.remote.isLocalOnlyOwned(session.id, actor)));
+    const retained = sessions.filter(session => isCloudSyncExcludedSession(this.remote.db, session.id)
+      || Boolean(this.remote.ownershipRecord(session.id) && !this.remote.isLocalOnlyOwned(session.id, actor)));
     const publication = confirming ? readPublicationConfirmation(this.remote, this.receipts, sessions.map(session => session.id), actor,
       this.deps.publicationTarget?.() ?? null) : null;
     if (confirming && !publication) return fail(OwnershipErrorCode.NotAssociable);
