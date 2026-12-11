@@ -40,6 +40,18 @@ class BusinessSessionServiceTest {
         } finally { release.countDown(); executor.shutdownNow() }
     }
 
+    @Test fun confirmedBrowserSessionReplacesPhoneCacheAndSurvivesRestart() {
+        val store = Store()
+        val auth = service(store)
+        val phone = LoginUser("42", "employee", null, null)
+        val employee = phone.copy(browserOrigin = "https://example.com")
+        auth.accessToken(phone.ownerId) { tokens("phone") }
+        auth.install(employee.ownerId, tokens("employee"))
+        assertNotEquals(phone.ownerId, employee.ownerId)
+        assertNull(store.load(phone.ownerId))
+        assertEquals("access-employee", service(store).accessToken(employee.ownerId) { error("Unexpected phone exchange") })
+    }
+
     @Test fun oldInstallExchangesOnceAndPersistsBothTokens() {
         val store = Store(); val auth = service(store); var exchanges = 0
         assertEquals("access-one", auth.accessToken("owner") { exchanges++; tokens("one") })

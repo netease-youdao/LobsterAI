@@ -814,7 +814,8 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         session: AuthSession,
         mayRetrySyncTarget: Boolean,
     ) {
-        require(session.sessionCookie.isNotBlank() && session.loginCookie.isNotBlank()) {
+        require(if (owner.browserOrigin != null) session.identity.browserOrigin == owner.browserOrigin
+            else session.sessionCookie.isNotBlank() && session.loginCookie.isNotBlank()) {
             "登录票据不可用，请重新登录"
         }
         if (activeOwner != owner.ownerId) clearSession()

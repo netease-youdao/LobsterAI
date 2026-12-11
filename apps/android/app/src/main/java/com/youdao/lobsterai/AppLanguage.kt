@@ -156,6 +156,11 @@ internal object L10n {
     private val placeholder = Regex("%(?:lld|@)")
 
     private val chinese = mapOf(
+        "login.method.other" to "其他登录方式",
+        "login.method.employee" to "网易员工登录",
+        "login.employee.cancel" to "取消等待登录",
+        "login.employee.confirm" to "使用员工账号 %s 登录 LobsterAI？",
+        "login.employee.failed" to "未能完成员工认证，请重试。",
         "modelPicker.params.thinkingToggle" to "深度思考",
         "modelPicker.params.effort" to "思考深度",
         "profile.about.title" to "关于LobsterAI",
@@ -179,6 +184,11 @@ internal object L10n {
     )
 
     private val english = mapOf(
+        "login.method.other" to "Other sign-in options",
+        "login.method.employee" to "NetEase Employee Sign In",
+        "login.employee.cancel" to "Cancel Pending Sign-In",
+        "login.employee.confirm" to "Sign in to LobsterAI with employee account %s?",
+        "login.employee.failed" to "Employee sign-in could not be completed. Please try again.",
         "modelPicker.params.thinkingToggle" to "Thinking",
         "modelPicker.params.effort" to "Effort",
         "profile.about.title" to "About LobsterAI",

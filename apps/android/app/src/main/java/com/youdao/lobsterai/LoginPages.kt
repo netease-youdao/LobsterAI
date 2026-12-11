@@ -38,6 +38,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -53,6 +54,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -71,14 +73,24 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun LoginMethodPage(agreed: Boolean, available: Boolean, policyConfigured: Boolean,
     configurationError: String?, onConsent: () -> Unit, onPrivacy: () -> Unit, onTerms: () -> Unit,
     onContinue: () -> Unit, onClose: () -> Unit,
     consentPrompt: MutableState<Boolean> = rememberSaveable { mutableStateOf(false) },
-    language: AppLanguage = AppLanguage.SIMPLIFIED_CHINESE, allowsDismissal: Boolean = true) {
+    language: AppLanguage = AppLanguage.SIMPLIFIED_CHINESE, allowsDismissal: Boolean = true,
+    employeeLogo: Int? = null, waiting: Boolean = false, onEmployee: () -> Unit = {},
+    onCancelEmployee: () -> Unit = {},
+    employeeConsentTarget: MutableState<Boolean> = rememberSaveable { mutableStateOf(false) }) {
     fun t(value: String) = L10n.source(value, language)
     var showConsent by consentPrompt
+    var methodsOpen by rememberSaveable { mutableStateOf(false) }
+    fun select(employee: Boolean) {
+        employeeConsentTarget.value = employee
+        if (!agreed || !policyConfigured) showConsent = true
+        else if (employee) onEmployee() else onContinue()
+    }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val lifecycleState by lifecycle.currentStateFlow.collectAsState()
     val motionScale = rememberCoroutineScope().coroutineContext[MotionDurationScale]
@@ -89,7 +101,7 @@ internal fun LoginMethodPage(agreed: Boolean, available: Boolean, policyConfigur
         accessibility?.addTouchExplorationStateChangeListener(listener)
         onDispose { accessibility?.removeTouchExplorationStateChangeListener(listener) }
     }
-    val motionPaused = showConsent || touchExploration || !lifecycleState.isAtLeast(Lifecycle.State.RESUMED) || motionScale?.scaleFactor == 0f
+    val motionPaused = methodsOpen || showConsent || touchExploration || !lifecycleState.isAtLeast(Lifecycle.State.RESUMED) || motionScale?.scaleFactor == 0f
     var playedEntrance by rememberSaveable { mutableStateOf(false) }
     val playEntrance = remember { !playedEntrance && motionScale?.scaleFactor != 0f }
     LaunchedEffect(Unit) { playedEntrance = true }
@@ -120,7 +132,7 @@ internal fun LoginMethodPage(agreed: Boolean, available: Boolean, policyConfigur
                 }
                 Column(Modifier.fillMaxWidth().loginEntrance(playEntrance, 14, 140), horizontalAlignment = Alignment.CenterHorizontally) {
                     Button(
-                        onClick = { if (!agreed || !policyConfigured) showConsent = true else onContinue() },
+                        onClick = { select(false) },
                         enabled = available,
                         shape = CircleShape,
                         modifier = Modifier.padding(horizontal = 24.dp).widthIn(max = 360.dp)
@@ -129,11 +141,19 @@ internal fun LoginMethodPage(agreed: Boolean, available: Boolean, policyConfigur
                     ) {
                         Text(t("手机号登录"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                     }
+                    if (employeeLogo != null) {
+                        Spacer(Modifier.height(6.dp))
+                        TextButton(onClick = { methodsOpen = true }, enabled = available,
+                            modifier = Modifier.padding(horizontal = 24.dp).widthIn(max = 360.dp)
+                                .fillMaxWidth().heightIn(min = 48.dp)) {
+                            Text(L10n.text("login.method.other", language), fontSize = 13.sp, color = LoginSecondary)
+                        }
+                    }
                     configurationError?.let {
                         Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(24.dp),
                             style = LobsterTypography.SecondaryBody)
                     }
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(if (employeeLogo == null) 14.dp else 4.dp))
                     Row(
                         Modifier.padding(horizontal = 16.dp).widthIn(max = 392.dp).padding(end = 20.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -207,6 +227,41 @@ internal fun LoginMethodPage(agreed: Boolean, available: Boolean, policyConfigur
         if (allowsDismissal) LoginCloseButton(t("关闭"), onClose, modifier = Modifier.align(Alignment.TopEnd)
             .padding(top = 8.dp, end = 16.dp))
     }
+    if (methodsOpen && employeeLogo != null) {
+        val dark = isLobsterInDarkTheme()
+        val panel = if (dark) Color(0xFF161923) else Color.White
+        LobsterBottomSheet(onDismissRequest = { methodsOpen = false }, containerColor = panel,
+            modifier = Modifier.widthIn(max = 520.dp),
+            dragHandle = null, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp), scrimColor = Color.Black.copy(alpha = .36f)) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(start = 20.dp, top = 24.dp, end = 20.dp, bottom = 32.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(L10n.text("login.method.other", language), Modifier.weight(1f).semantics { heading() }, color = LoginInk,
+                        fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                    TextButton(onClick = { methodsOpen = false }) { Text(t("取消"), fontSize = 15.sp, color = LoginSecondary) }
+                }
+                Spacer(Modifier.height(12.dp))
+                val shape = RoundedCornerShape(18.dp)
+                Row(Modifier.fillMaxWidth().clip(shape)
+                    .background(if (dark) Color(0xFF1C202E) else Color(0xFFF6F7FA))
+                    .clickable(role = Role.Button) {
+                        methodsOpen = false
+                        if (waiting) onCancelEmployee() else select(true)
+                    }.heightIn(min = 56.dp).padding(horizontal = 14.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (!waiting) Box(Modifier.size(40.dp).background(panel, RoundedCornerShape(12.dp)),
+                        contentAlignment = Alignment.Center) {
+                        androidx.compose.foundation.Image(androidx.compose.ui.res.painterResource(employeeLogo),
+                            contentDescription = null, modifier = Modifier.size(22.dp))
+                    }
+                    Text(L10n.text(if (waiting) "login.employee.cancel" else "login.method.employee", language),
+                        Modifier.weight(1f), color = LoginInk, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                    LobsterIcon(LobsterIconName.ChevronRight, 16.dp, tint = LoginSecondary)
+                }
+            }
+        }
+    }
     if (showConsent) {
         if (policyConfigured) LoginConsentDialog(
             available = available,
@@ -219,7 +274,7 @@ internal fun LoginMethodPage(agreed: Boolean, available: Boolean, policyConfigur
                 if (showConsent && available) {
                     showConsent = false
                     if (!agreed) onConsent()
-                    onContinue()
+                    if (employeeConsentTarget.value && employeeLogo != null) onEmployee() else onContinue()
                 }
             },
         ) else LobsterAlertDialog(onDismissRequest = { showConsent = false },
