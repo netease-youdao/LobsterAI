@@ -48,54 +48,59 @@ const renderModal = (
 );
 
 describe('AppUpdateModal', () => {
-  test('renders the wide split stage shell, version transition, highlight banner, and action buttons when ready', () => {
+  test('renders a single-column dialog with header meta, highlight, notes, and a sticky footer when ready', () => {
     const html = renderModal(createState(AppUpdateStatus.Ready));
 
     expect(html).toContain('role="dialog"');
     expect(html).toContain('aria-modal="true"');
     expect(html).toContain('app-update-frosted-overlay');
-    expect(html).toContain('app-update-stage-card');
-    expect(html).toContain('max-w-[752px]');
+    expect(html).toContain('app-update-dialog');
+    expect(html).toContain('data-has-notes="true"');
     expect(html).toContain('更新已就绪');
+    expect(html).toContain('LobsterAI 2026.11.25');
     expect(html).toContain('v2026.11.18');
     expect(html).toContain('v2026.11.25');
-    expect(html).toContain('2026-11-25');
+    expect(html).toContain('发布于 2026-11-25');
+    expect(html).toContain('2 项更新');
+    expect(html).toContain('重点更新');
     expect(html).toContain('本次更新');
+    expect(html).toContain('全部更新');
     expect(html).toContain('优化卡片视觉体系');
-    expect(html).toContain('app-update-notes-surface');
-    expect(html).toContain('app-update-notes-scroll');
+    expect(html).toContain('<footer');
+    expect(html).toContain('安装包已下载并校验，重启后生效');
     expect(html).toContain('稍后');
     expect(html).toContain('重启完成更新');
     expect(html).toContain('bg-action');
     expect(html).toContain('aria-label="关闭"');
+    expect(html).not.toContain('data-stage-layout');
   });
 
-  test('renders live install steps and hides the close button while installing', () => {
+  test('shows the active install step in the footer and hides the close button while installing', () => {
     const html = renderModal(
       createState(AppUpdateStatus.Installing, {
         installStage: AppUpdateInstallStage.Installing,
       }),
     );
 
-    expect(html).toContain('正在升级 LobsterAI');
-    expect(html).toContain('应用即将退出并在后台完成更新');
+    expect(html).toContain('正在安装更新');
     expect(html).toContain('正在替换应用文件…');
-    expect(html).toContain('app-update-progress');
+    expect(html).toContain('aria-busy="true"');
     expect(html).not.toContain('aria-label="关闭"');
+    expect(html).not.toContain('重启完成更新');
   });
 
-  test('renders formatted error callout and retry button on failure', () => {
+  test('renders an error tone, formatted error callout, and retry on download failure', () => {
     const html = renderModal(createState(AppUpdateStatus.Error, {
       errorMessage: APP_UPDATE_FILE_INVALID_ERROR,
     }));
 
     expect(html).toContain('下载失败');
+    expect(html).toContain('data-dialog-tone="error"');
     expect(html).toContain('更新包文件校验失败');
     expect(html).toContain('重试');
-    expect(html).toContain('data-stage-tone="error"');
   });
 
-  test('renders download progress bar and dismiss button while downloading', () => {
+  test('renders inline download progress and a dismiss action while downloading', () => {
     const html = renderModal(createState(AppUpdateStatus.Downloading, {
       progress: {
         received: 40 * 1024 * 1024,
@@ -106,8 +111,28 @@ describe('AppUpdateModal', () => {
     }));
 
     expect(html).toContain('正在后台下载更新');
+    expect(html).toContain('role="progressbar"');
     expect(html).toContain('40%');
     expect(html).toContain('知道了');
+  });
+
+  test('offers background download from the available state', () => {
+    const html = renderModal(createState(AppUpdateStatus.Available));
+
+    expect(html).toContain('检测到新版本');
+    expect(html).toContain('确认后在后台下载，完成后提醒你重启');
+    expect(html).toContain('立即更新');
+  });
+
+  test('collapses to a compact dialog when there are no release notes', () => {
+    const state = createState(AppUpdateStatus.Ready);
+    state.info!.changeLog.zh = { title: ' ', content: [' '] };
+
+    const html = renderModal(state);
+
+    expect(html).toContain('data-has-notes="false"');
+    expect(html).not.toContain('全部更新');
+    expect(html).toContain('重启完成更新');
   });
 
   test('renders inline backtick code snippets inside release notes', () => {

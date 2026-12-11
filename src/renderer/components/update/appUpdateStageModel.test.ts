@@ -9,6 +9,7 @@ import {
   InstallStepId,
   InstallStepState,
   resolveInstallSteps,
+  resolveWhatsNewInfo,
   splitReleaseNotes,
 } from './appUpdateStageModel';
 
@@ -113,5 +114,29 @@ describe('resolveInstallSteps', () => {
       { id: InstallStepId.Replace, state: InstallStepState.Done, labelKey: 'updateInstallStepReplaced' },
       { id: InstallStepId.Relaunch, state: InstallStepState.Active, labelKey: 'updateInstallStepRelaunching' },
     ]);
+  });
+});
+
+describe('resolveWhatsNewInfo', () => {
+  const info = {
+    latestVersion: '2026.12.10',
+    date: '2026-12-10',
+    changeLog: {
+      zh: { title: '全新上线手机 APP 并开源', content: ['上线云端同步'] },
+      en: { title: '', content: [] },
+    },
+    url: 'https://updates.example.com/lobsterai-2026.12.10.dmg',
+  };
+
+  test('returns the stored notes when the completed version matches and has notes in the language', () => {
+    expect(resolveWhatsNewInfo({ version: '2026.12.10', info }, 'zh')).toBe(info);
+  });
+
+  test('returns null without a completed version, without notes in the language, or on version mismatch', () => {
+    expect(resolveWhatsNewInfo(null, 'zh')).toBeNull();
+    expect(resolveWhatsNewInfo({ version: null, info }, 'zh')).toBeNull();
+    expect(resolveWhatsNewInfo({ version: '2026.12.10', info: null }, 'zh')).toBeNull();
+    expect(resolveWhatsNewInfo({ version: '2026.12.10', info }, 'en')).toBeNull();
+    expect(resolveWhatsNewInfo({ version: '2026.12.11', info }, 'zh')).toBeNull();
   });
 });

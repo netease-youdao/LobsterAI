@@ -1226,7 +1226,8 @@ select::-ms-expand {
   animation: context-compaction-slide 1.1s ease-in-out infinite;
 }
 
-/* Frosted glass backdrop, wide split-stage card, and editorial changelog styling for app updates */
+/* App update: frosted dialog backdrop, single-column release-notes dialog,
+   and the full-window install scene. */
 .app-update-frosted-overlay {
   background-color: color-mix(in srgb, var(--lobster-background) 74%, transparent);
   backdrop-filter: blur(18px) saturate(1.16);
@@ -1237,41 +1238,56 @@ select::-ms-expand {
   backdrop-filter: blur(20px) saturate(1.15);
 }
 
-.app-update-stage-card {
-  background-color: color-mix(in srgb, var(--lobster-surface) 96%, transparent);
+/* The install scene is a focused full-window state, not a floating card, so
+   the workspace behind it is almost fully hidden. */
+.app-update-install-backdrop {
+  background-color: color-mix(in srgb, var(--lobster-background) 92%, transparent);
+  backdrop-filter: blur(24px) saturate(1.1);
+}
+
+/* Single readable column (~36-40 CJK chars per line). Height follows the
+   changelog up to the window minus the drag strip and breathing room. */
+.app-update-dialog {
+  --app-update-dialog-bg: var(--lobster-surface);
+  max-width: min(680px, calc(100vw - 64px));
+  max-height: min(820px, calc(100vh - 96px));
+  background-color: var(--app-update-dialog-bg);
   box-shadow:
     0 28px 64px -16px rgba(15, 23, 42, 0.16),
     0 4px 16px -4px rgba(15, 23, 42, 0.06),
     inset 0 1px 0 rgba(255, 255, 255, 0.85);
 }
 
-.dark .app-update-stage-card {
-  background-color: color-mix(in srgb, var(--lobster-surface) 95%, transparent);
+.app-update-dialog[data-has-notes='false'] {
+  max-width: min(520px, calc(100vw - 64px));
+}
+
+.dark .app-update-dialog {
   box-shadow:
     0 32px 80px -16px rgba(0, 0, 0, 0.72),
     0 6px 20px -6px rgba(0, 0, 0, 0.45),
     inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 
-.app-update-brand-ambient {
+.app-update-dialog-header {
   background-image: radial-gradient(
-    circle at 28% 18%,
-    rgba(255, 79, 54, 0.095),
+    90% 140% at 12% 0%,
+    rgba(255, 79, 54, 0.09),
     transparent 62%
   );
 }
 
-.dark .app-update-brand-ambient {
+.dark .app-update-dialog-header {
   background-image: radial-gradient(
-    circle at 28% 18%,
+    90% 140% at 12% 0%,
     rgba(255, 86, 56, 0.14),
     transparent 60%
   );
 }
 
-[data-stage-tone='error'] .app-update-brand-ambient {
+.app-update-dialog[data-dialog-tone='error'] .app-update-dialog-header {
   background-image: radial-gradient(
-    circle at 28% 18%,
+    90% 140% at 12% 0%,
     color-mix(in srgb, var(--lobster-destructive) 12%, transparent),
     transparent 60%
   );
@@ -1325,24 +1341,6 @@ select::-ms-expand {
   animation: app-update-progress-slide 1.85s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
-.app-update-notes-surface {
-  --app-update-notes-bg: color-mix(
-    in srgb,
-    var(--lobster-surface-raised) 56%,
-    var(--lobster-surface)
-  );
-  background-color: var(--app-update-notes-bg);
-}
-
-.dark .app-update-notes-surface {
-  --app-update-notes-bg: color-mix(
-    in srgb,
-    var(--lobster-background) 42%,
-    var(--lobster-surface)
-  );
-  background-color: var(--app-update-notes-bg);
-}
-
 .app-update-highlight-card {
   border: 1px solid rgba(255, 79, 54, 0.18);
   background-color: rgba(255, 79, 54, 0.055);
@@ -1386,11 +1384,11 @@ select::-ms-expand {
 }
 
 .app-update-notes-fade-top {
-  background: linear-gradient(to bottom, var(--app-update-notes-bg), transparent);
+  background: linear-gradient(to bottom, var(--app-update-dialog-bg), transparent);
 }
 
 .app-update-notes-fade {
-  background: linear-gradient(to bottom, transparent, var(--app-update-notes-bg));
+  background: linear-gradient(to bottom, transparent, var(--app-update-dialog-bg));
 }
 
 /* Search hits use a fixed blue (matching the task search modal), not the theme primary. */

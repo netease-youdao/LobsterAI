@@ -80,6 +80,8 @@ import {
 } from './components/update/appUpdateInteractionState';
 import AppUpdateModal from './components/update/AppUpdateModal';
 import { shouldShowAppUpdateNotice } from './components/update/appUpdateNoticeState';
+import { resolveWhatsNewInfo } from './components/update/appUpdateStageModel';
+import AppUpdateWhatsNewDialog from './components/update/AppUpdateWhatsNewDialog';
 import WindowsAppTitleBar from './components/window/WindowsAppTitleBar';
 import { defaultConfig, getProviderDisplayName, ShortcutAction } from './config';
 import { selectIsEnterpriseAccount } from './features/enterpriseAccount/selectors';
@@ -264,6 +266,7 @@ const App: React.FC = () => {
   });
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [currentAppVersion, setCurrentAppVersion] = useState<string | null>(null);
+  const [whatsNewInfo, setWhatsNewInfo] = useState<AppUpdateInfo | null>(null);
   const [showUpdateInstallConfirm, setShowUpdateInstallConfirm] = useState(false);
   const [isUpdateCardExpanded, setIsUpdateCardExpanded] = useState(false);
   const [isUserInitiatedUpdateFlowActive, setIsUserInitiatedUpdateFlowActive] = useState(false);
@@ -1168,10 +1171,16 @@ const App: React.FC = () => {
           }
         }
         // Silent installs relaunch the app with no visible install step, so
-        // this toast is the only confirmation the update actually happened.
+        // confirm the update happened: a one-time "what's new" dialog when the
+        // installed version carried release notes, otherwise a toast.
         const completed = await window.electron.appUpdate.getCompletedUpdate?.();
         if (mounted && completed?.version) {
-          showToast(`${i18nService.t('updateInstalledToast')} v${completed.version}`);
+          const notesInfo = resolveWhatsNewInfo(completed, i18nService.getLanguage());
+          if (notesInfo) {
+            setWhatsNewInfo(notesInfo);
+          } else {
+            showToast(`${i18nService.t('updateInstalledToast')} v${completed.version}`);
+          }
         }
       } catch (error) {
         console.error('[App] failed to load initial app update state:', error);
@@ -2045,6 +2054,19 @@ const App: React.FC = () => {
     );
   }, [pendingPermission, handlePermissionResponse, handleMinimizePermission, isPendingPermissionMinimized]);
 
+  // The post-restart notes wait for the launch ad check and any other blocking
+  // surface so they never stack on top of another dialog.
+  const isWhatsNewVisible = whatsNewInfo !== null
+    && privacyAgreed === true
+    && !isLaunchAdBlocking
+    && !showSettings
+    && !showFeedback
+    && !showUpdateModal
+    && !showUpdateInstallConfirm
+    && !isPermissionModalOpen
+    && !isUpdateInteractionBlocked
+    && !shouldShowNewUserOnboarding
+    && !isAuthGateRestricted;
   const isOverlayActive = showSettings
     || showFeedback
     || showUpdateModal
@@ -2052,7 +2074,8 @@ const App: React.FC = () => {
     || isPermissionModalOpen
     || isUpdateInteractionBlocked
     || shouldShowNewUserOnboarding
-    || isAuthGateRestricted;
+    || isAuthGateRestricted
+    || isWhatsNewVisible;
   const legacySummarySnapshot = useSyncExternalStore(
     ownershipBatchService.subscribeSummary,
     ownershipBatchService.getSummarySnapshot,
@@ -2234,10 +2257,7 @@ const App: React.FC = () => {
         >
           {isUpdateInteractionBlocked ? (
             <AppUpdateInteractionOverlay>
-              <AppUpdateBlockingPanel
-                updateState={appUpdateState}
-                currentVersion={currentAppVersion}
-              />
+              <AppUpdateBlockingPanel updateState={appUpdateState} />
             </AppUpdateInteractionOverlay>
           ) : (
             <FirstRunLoginIntroduction
@@ -2413,10 +2433,7 @@ const App: React.FC = () => {
         </div>
         {isUpdateInteractionBlocked && (
           <AppUpdateInteractionOverlay>
-            <AppUpdateBlockingPanel
-              updateState={appUpdateState}
-              currentVersion={currentAppVersion}
-            />
+            <AppUpdateBlockingPanel updateState={appUpdateState} />
           </AppUpdateInteractionOverlay>
         )}
         {shouldShowNewUserOnboarding && (
@@ -2426,7 +2443,7 @@ const App: React.FC = () => {
 
       <EngineFailureOverlay
         onRequestAppSettings={handleShowSettings}
-        suspended={showSettings || showFeedback || showUpdateModal || showUpdateInstallConfirm || isPermissionModalOpen || isAuthGateRestricted}
+        suspended={showSettings || showFeedback || showUpdateModal || showUpdateInstallConfirm || isPermissionModalOpen || isAuthGateRestricted || isWhatsNewVisible}
       />
 
       <MigrationReportModal />
@@ -2463,6 +2480,12 @@ const App: React.FC = () => {
         <AppUpdateInstallConfirmDialog
           onCancel={() => setShowUpdateInstallConfirm(false)}
           onConfirm={() => void installReadyUpdate()}
+        />
+      )}
+      {isWhatsNewVisible && whatsNewInfo && (
+        <AppUpdateWhatsNewDialog
+          updateInfo={whatsNewInfo}
+          onClose={() => setWhatsNewInfo(null)}
         />
       )}
       {permissionModal}

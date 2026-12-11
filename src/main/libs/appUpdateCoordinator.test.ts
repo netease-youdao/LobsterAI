@@ -823,8 +823,11 @@ describe('AppUpdateCoordinator', () => {
     const relaunched = new AppUpdateCoordinator(store);
 
     expect(relaunched.getState().status).toBe(AppUpdateStatus.Idle);
-    expect(relaunched.consumeCompletedUpdateVersion()).toBe(READY_VERSION);
-    expect(relaunched.consumeCompletedUpdateVersion()).toBeNull();
+    const completed = relaunched.consumeCompletedUpdate();
+    expect(completed.version).toBe(READY_VERSION);
+    expect(completed.info?.latestVersion).toBe(READY_VERSION);
+    expect(completed.info?.date).toBe('2026-06-10');
+    expect(relaunched.consumeCompletedUpdate()).toEqual({ version: null, info: null });
     expect(store.get(readyFileStoreKey(AppUpdateSource.Auto))).toBeUndefined();
   });
 
@@ -837,7 +840,7 @@ describe('AppUpdateCoordinator', () => {
     mocks.getVersion.mockReturnValue(READY_VERSION);
     const coordinator = new AppUpdateCoordinator(store);
 
-    expect(coordinator.consumeCompletedUpdateVersion()).toBeNull();
+    expect(coordinator.consumeCompletedUpdate()).toEqual({ version: null, info: null });
   });
 
   test('forwards the enterprise Defender-exclusion opt-out to the installer', async () => {

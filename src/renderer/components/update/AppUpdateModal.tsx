@@ -7,11 +7,16 @@ import {
 } from '../../../shared/appUpdate/constants';
 import { i18nService } from '../../services/i18n';
 import Modal from '../common/Modal';
+import AppUpdateDialog, {
+  APP_UPDATE_PRIMARY_BUTTON_CLASS_NAME,
+  APP_UPDATE_SECONDARY_BUTTON_CLASS_NAME,
+  AppUpdateDialogStatus,
+  AppUpdateDialogStatusTone,
+  AppUpdateDialogTone,
+} from './AppUpdateDialog';
 import { formatAppUpdateError } from './appUpdateErrorText';
-import AppUpdateInstallSteps from './AppUpdateInstallSteps';
 import { formatTransferProgress } from './appUpdateProgressText';
-import AppUpdateStageCard, { AppUpdateStageTone } from './AppUpdateStageCard';
-import { splitReleaseNotes } from './appUpdateStageModel';
+import { InstallStepState, resolveInstallSteps } from './appUpdateStageModel';
 
 interface AppUpdateModalProps {
   updateState: AppUpdateRuntimeState;
@@ -21,15 +26,10 @@ interface AppUpdateModalProps {
   onRetry: () => void;
 }
 
-const PRIMARY_BUTTON_CLASS_NAME =
-  'inline-flex h-10 w-full items-center justify-center rounded-xl bg-action px-4 text-[13px] font-medium text-action-foreground transition-all hover:bg-action-hover active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-1 focus-visible:ring-offset-surface';
-const SECONDARY_BUTTON_CLASS_NAME =
-  'inline-flex h-9 w-full items-center justify-center rounded-xl border border-foreground/12 bg-surface px-4 text-[12.5px] font-medium text-secondary transition-colors hover:bg-surface-raised hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-1 focus-visible:ring-offset-surface';
-
 /**
- * Wide split-stage release-notes dialog. Confirming from "available" starts a
- * silent background download; confirming from "ready" morphs seamlessly into
- * AppUpdateBlockingPanel on the same stage shell to install and restart.
+ * Release-notes dialog for a pending update. Confirming from "available"
+ * starts a silent background download; confirming from "ready" installs and
+ * restarts through the full-window install scene.
  */
 const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
   updateState,
@@ -42,8 +42,7 @@ const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
   const updateInfo = updateState.info;
   if (!updateInfo) return null;
 
-  const { url } = updateInfo;
-  const isManualUrl = isManualDownloadUrl(url);
+  const isManualUrl = isManualDownloadUrl(updateInfo.url);
   const isInstalling = updateState.status === AppUpdateStatus.Installing;
   const canDismiss = !isInstalling;
   const canInstall = updateState.status === AppUpdateStatus.Ready && updateState.readyFilePath != null;
@@ -55,51 +54,24 @@ const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
   const isDownloading =
     updateState.status === AppUpdateStatus.Downloading
     || updateState.status === AppUpdateStatus.Checking;
-  const showInfoFooter = updateState.status === AppUpdateStatus.Available;
+  const isAvailable = updateState.status === AppUpdateStatus.Available;
   const rawPercent = updateState.progress?.percent;
   const percent = typeof rawPercent === 'number' && Number.isFinite(rawPercent)
     ? Math.min(100, Math.max(0, Math.round(rawPercent * 100)))
     : null;
 
-  const title = isError
+  const eyebrow = isError
     ? i18nService.t('updateDownloadFailed')
     : isInstallError
       ? i18nService.t('updateInstallFailed')
       : isInstalling
-        ? i18nService.t('updateInstallingStageTitle')
+        ? i18nService.t('updateInstallingTitle')
         : canInstall
           ? i18nService.t('updateReadyTitle')
           : isDownloading
             ? i18nService.t('updateDownloadingBackground')
             : i18nService.t('updateAvailableTitle');
-
-  const subtitle = isInstalling
-    ? i18nService.t('updateInstallingHint')
-    : canInstall
-      ? i18nService.t('updateReadySubtitle')
-      : isDownloading
-        ? i18nService.t('updateDownloadingSubtitle')
-        : isError
-          ? i18nService.t('updateErrorSubtitle')
-          : isManualUrl
-            ? i18nService.t('updateAvailableMessage')
-            : i18nService.t('updateAvailableSubtitle');
-
-  const confirmLabel = canInstall
-    ? i18nService.t(isInstallError ? 'updateRetry' : 'updateRestartNow')
-    : isError
-      ? i18nService.t('updateRetry')
-      : i18nService.t('updateAvailableConfirm');
-
-  const tone = hasFailure
-    ? AppUpdateStageTone.Error
-    : isInstalling
-      ? AppUpdateStageTone.Installing
-      : AppUpdateStageTone.Default;
-
-  const hasSplitLayout = splitReleaseNotes(
-    updateInfo.changeLog?.[i18nService.getLanguage()],
-  ).hasReleaseNotes;
+  const title = i18nService.t('updateDialogTitle').replace('{version}', updateInfo.latestVersion);
 
   const callout = (updateState.installIncomplete && canInstall) || updateState.errorMessage ? (
     <>
@@ -116,112 +88,92 @@ const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
     </>
   ) : null;
 
-  let footer: React.ReactNode = null;
+  let footerStatus: React.ReactNode = null;
+  let footerActions: React.ReactNode = null;
 
   if (isInstalling) {
-    footer = (
-      <AppUpdateInstallSteps
-        status={updateState.status}
-        installStage={updateState.installStage}
-        progressLabel={title}
-      />
+    const activeStep = resolveInstallSteps(updateState.status, updateState.installStage)
+      .find((step) => step.state === InstallStepState.Active);
+    footerStatus = (
+      <AppUpdateDialogStatus tone={AppUpdateDialogStatusTone.Busy}>
+        {activeStep ? i18nService.t(activeStep.labelKey) : i18nService.t('updateInstallingShort')}
+      </AppUpdateDialogStatus>
     );
   } else if (isDownloading) {
-    footer = (
-      <div className="space-y-4">
-        <div>
-          <div
-            className="h-1.5 overflow-hidden rounded-full bg-foreground/[0.08]"
-            role="progressbar"
-            aria-label={title}
-            aria-valuenow={percent ?? undefined}
-            aria-valuemin={percent != null ? 0 : undefined}
-            aria-valuemax={percent != null ? 100 : undefined}
-          >
-            {percent != null ? (
-              <div
-                className="h-full rounded-full bg-foreground transition-all duration-300"
-                style={{ width: `${percent}%` }}
-              />
-            ) : (
-              <div
-                className="h-full rounded-full bg-foreground/60 animate-pulse motion-reduce:animate-none"
-                style={{ width: '100%' }}
-              />
-            )}
-          </div>
-          <div className="mt-2 flex items-center justify-between gap-3 text-xs tabular-nums text-secondary">
-            <span className="min-w-0 truncate">
-              {formatTransferProgress(updateState.progress) ?? i18nService.t('updateDownloadingPill')}
-            </span>
-            {percent != null && <span className="shrink-0">{percent}%</span>}
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={onCancel}
-          className={SECONDARY_BUTTON_CLASS_NAME}
+    footerStatus = (
+      <div className="flex min-w-0 items-center gap-3">
+        <div
+          className="h-1.5 w-32 shrink-0 overflow-hidden rounded-full bg-foreground/[0.08]"
+          role="progressbar"
+          aria-label={eyebrow}
+          aria-valuenow={percent ?? undefined}
+          aria-valuemin={percent != null ? 0 : undefined}
+          aria-valuemax={percent != null ? 100 : undefined}
         >
-          {i18nService.t('updateDownloadingDismiss')}
-        </button>
+          {percent != null ? (
+            <div
+              className="h-full rounded-full bg-foreground transition-all duration-300"
+              style={{ width: `${percent}%` }}
+            />
+          ) : (
+            <div className="h-full w-full rounded-full bg-foreground/60 animate-pulse motion-reduce:animate-none" />
+          )}
+        </div>
+        <span className="min-w-0 truncate text-xs tabular-nums text-secondary">
+          {formatTransferProgress(updateState.progress) ?? i18nService.t('updateDownloadingPill')}
+          {percent != null && ` · ${percent}%`}
+        </span>
       </div>
     );
-  } else if (showInfoFooter) {
-    footer = (
-      <div className="space-y-2">
-        <button
-          type="button"
-          onClick={onConfirm}
-          className={PRIMARY_BUTTON_CLASS_NAME}
-        >
-          {confirmLabel}
-        </button>
-        <button
-          type="button"
-          onClick={onCancel}
-          className={SECONDARY_BUTTON_CLASS_NAME}
-        >
-          {i18nService.t('updateAvailableCancel')}
-        </button>
-      </div>
+    footerActions = (
+      <button type="button" onClick={onCancel} className={APP_UPDATE_SECONDARY_BUTTON_CLASS_NAME}>
+        {i18nService.t('updateDownloadingDismiss')}
+      </button>
     );
   } else if (canInstall) {
-    footer = (
-      <div className="space-y-2">
-        <button
-          type="button"
-          onClick={onConfirm}
-          className={PRIMARY_BUTTON_CLASS_NAME}
-        >
-          {confirmLabel}
-        </button>
-        <button
-          type="button"
-          onClick={onCancel}
-          className={SECONDARY_BUTTON_CLASS_NAME}
-        >
+    if (!isInstallError) {
+      footerStatus = (
+        <AppUpdateDialogStatus tone={AppUpdateDialogStatusTone.Success}>
+          {i18nService.t('updateReadyStatus')}
+        </AppUpdateDialogStatus>
+      );
+    }
+    footerActions = (
+      <>
+        <button type="button" onClick={onCancel} className={APP_UPDATE_SECONDARY_BUTTON_CLASS_NAME}>
           {i18nService.t('updateReadyLater')}
         </button>
-      </div>
+        <button type="button" onClick={onConfirm} className={APP_UPDATE_PRIMARY_BUTTON_CLASS_NAME}>
+          {i18nService.t(isInstallError ? 'updateRetry' : 'updateRestartNow')}
+        </button>
+      </>
     );
   } else if (isError) {
-    footer = (
-      <div className="space-y-2">
-        <button
-          type="button"
-          onClick={onRetry}
-          className={PRIMARY_BUTTON_CLASS_NAME}
-        >
-          {confirmLabel}
-        </button>
-        <button
-          type="button"
-          onClick={onCancel}
-          className={SECONDARY_BUTTON_CLASS_NAME}
-        >
+    footerActions = (
+      <>
+        <button type="button" onClick={onCancel} className={APP_UPDATE_SECONDARY_BUTTON_CLASS_NAME}>
           {i18nService.t('updateAvailableCancel')}
         </button>
-      </div>
+        <button type="button" onClick={onRetry} className={APP_UPDATE_PRIMARY_BUTTON_CLASS_NAME}>
+          {i18nService.t('updateRetry')}
+        </button>
+      </>
+    );
+  } else if (isAvailable) {
+    footerStatus = (
+      <AppUpdateDialogStatus tone={AppUpdateDialogStatusTone.Info}>
+        {isManualUrl ? i18nService.t('updateAvailableMessage') : i18nService.t('updateAvailableStatus')}
+      </AppUpdateDialogStatus>
+    );
+    footerActions = (
+      <>
+        <button type="button" onClick={onCancel} className={APP_UPDATE_SECONDARY_BUTTON_CLASS_NAME}>
+          {i18nService.t('updateReadyLater')}
+        </button>
+        <button type="button" onClick={onConfirm} className={APP_UPDATE_PRIMARY_BUTTON_CLASS_NAME}>
+          {i18nService.t('updateAvailableConfirm')}
+        </button>
+      </>
     );
   }
 
@@ -230,20 +182,21 @@ const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
       onClose={canDismiss ? onCancel : () => {}}
       onEscape={canDismiss ? onCancel : undefined}
       overlayClassName="app-update-frosted-overlay fixed inset-0 z-50 flex items-center justify-center px-5 pb-8 pt-11 animate-fade-in motion-reduce:animate-none"
-      className={hasSplitLayout ? 'w-full max-w-[752px]' : 'w-full max-w-[440px]'}
+      className="flex w-full justify-center"
     >
-      <AppUpdateStageCard
+      <AppUpdateDialog
         titleId={titleId}
+        eyebrow={eyebrow}
         title={title}
-        subtitle={subtitle}
-        ariaBusy={isInstalling}
-        currentVersion={currentVersion}
         updateInfo={updateInfo}
-        tone={tone}
+        currentVersion={currentVersion}
+        tone={hasFailure ? AppUpdateDialogTone.Error : AppUpdateDialogTone.Default}
+        ariaBusy={isInstalling}
         canDismiss={canDismiss}
         onDismiss={onCancel}
         callout={callout}
-        footer={footer}
+        footerStatus={footerStatus}
+        footerActions={footerActions}
       />
     </Modal>
   );
