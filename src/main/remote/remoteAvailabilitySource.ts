@@ -21,7 +21,8 @@ export function initializeAvailabilitySource(db: Database.Database): void {
     CREATE TABLE IF NOT EXISTS remote_control_pending(session_id TEXT NOT NULL,object_key TEXT NOT NULL,revision INTEGER NOT NULL,PRIMARY KEY(session_id,object_key));
     CREATE INDEX IF NOT EXISTS idx_remote_live_revision_session ON remote_live_revisions(session_id,revision,object_id);
     CREATE INDEX IF NOT EXISTS idx_remote_live_deleted ON remote_live_revisions(session_id,object_id) WHERE deleted=1;
-    CREATE INDEX IF NOT EXISTS idx_remote_message_model_turn ON cowork_messages(session_id,type,sequence);`);
+    CREATE INDEX IF NOT EXISTS idx_remote_message_model_turn ON cowork_messages(session_id,type,sequence);
+    CREATE INDEX IF NOT EXISTS idx_cowork_messages_session_sequence ON cowork_messages(session_id,sequence DESC);`);
   for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
     const ref = operation === 'DELETE' ? 'OLD' : 'NEW';
     const refs = operation === 'UPDATE' ? ['OLD', 'NEW'] : [ref];

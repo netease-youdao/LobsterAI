@@ -1,3 +1,4 @@
+import type Database from 'better-sqlite3';
 import { createHash, randomUUID } from 'crypto';
 import { promises as fs } from 'fs';
 import { resolve } from 'path';
@@ -253,6 +254,9 @@ export class RemoteBridge {
   private readonly contentJob = new RemoteHistoryJob();
   private readonly contentSnapshot: RemoteOwnershipContentCache<OwnershipContentSyncSnapshot>;
   private displaySettings: { key: string; value: LocalSettings } | null = null;
+  private readonly totalChangesStmt: Database.Statement;
+  private readonly dataVersionStmt: Database.Statement;
+  private savedSettingsCache: { key: string; totalChanges: number; dataVersion: number; saved: LocalSettings | null } | null = null;
   private sessionSyncFailed = false;
   private historyWork: Promise<void> | null = null;
   private historyRetryAt = 0;
@@ -417,12 +421,14 @@ export class RemoteBridge {
       },
       onChanged: () => this.changed(),
     });
+    this.totalChangesStmt = deps.store.db.prepare('SELECT total_changes()').pluck();
+    this.dataVersionStmt = deps.store.db.prepare('PRAGMA data_version').pluck();
     this.targets = new RemoteSyncTargetStore(deps.store);
     this.taskSync = new RemoteTaskSyncState(deps.store.db, undefined, undefined, observer => deps.store.afterCommit(observer));
     this.recoveryDependency = new RemoteRecoveryDependency(deps.store.db);
     this.availability = new RemoteAvailabilityPublisher({
       store: deps.store, recoveryLimiter: this.recoveryLimiter,
-      context: () => Date.now() >= this.transportRetryAt && this.owner && this.targetId && this.registration && this.settings().enabled && !this.stopped
+      context: () => Date.now() >= this.transportRetryAt && this.owner && this.targetId && this.registration && this.isCloudSyncEnabled() && !this.stopped
         && !this.admissionDeferred && !this.syncPaused() && !deps.store.needsSecurityRecovery() ? {
         environment: this.remoteEnvironment(), targetId: this.targetId, scope: `${this.targetId}:${this.owner.userId}:${this.owner.scopeKey}:${this.registration.deviceId}`,
         owner: this.owner, deviceId: this.registration.deviceId, generation: this.generation || '', routeEpoch: this.accountGeneration,
@@ -469,7 +475,7 @@ export class RemoteBridge {
       controlsAdmitted: () => deps.store.areControlsAdmitted(),
       context: () => this.owner && this.registration && this.targetId && sameOwner(this.owner, deps.getOwner()) ? {
         owner: this.owner, environment: this.remoteEnvironment(), deviceId: this.registration.deviceId, generation: this.generation, routeEpoch: this.accountGeneration,
-        enabled: this.settings().enabled && !this.stopped && !this.syncPaused(),
+        enabled: this.isCloudSyncEnabled() && !this.stopped && !this.syncPaused(),
       } : null,
       request: (path, method, body) => this.api(path, method, body),
     }) : null;
@@ -497,13 +503,13 @@ export class RemoteBridge {
     });
     this.files = deps.files ? new RemoteFileSync({ store: deps.store, ...deps.files, owner: deps.getOwner,
       environment: () => this.remoteEnvironment(), enabled: () => this.accountRoute === deps.getApiBaseUrl()
-        && this.settings().enabled && !this.stopped && !this.syncPaused(),
+        && this.isCloudSyncEnabled() && !this.stopped && !this.syncPaused(),
       isMessageContextSynced: (sessionId, messageId) => this.availability.isMessageContextSynced(sessionId, messageId),
       wakeAvailability: () => this.availability.wake(),
       request: async (connection, pathname, init) => {
         const epoch = this.accountGeneration, route = deps.getApiBaseUrl();
         if (route !== this.accountRoute || !this.registration || connection.deviceId !== this.registration.deviceId || connection.generation !== this.generation
-          || this.syncPaused() || !sameOwner(connection.owner, deps.getOwner()) || connection.environment !== this.remoteEnvironment() || !this.settings().enabled || this.stopped) throw new Error('FILE_WRITER_STALE');
+          || this.syncPaused() || !sameOwner(connection.owner, deps.getOwner()) || connection.environment !== this.remoteEnvironment() || !this.isCloudSyncEnabled() || this.stopped) throw new Error('FILE_WRITER_STALE');
         const response = await deps.request(connection.owner, `/api/remote/v1${pathname}`, { ...init, headers: { ...init.headers,
           ...remoteSyncTargetHeaders(this.registration.syncTarget ?? null),
           'X-Remote-Device-Credential': `${connection.deviceId}.${this.registrationIdentity().deviceKey}`, 'X-Remote-Connection-Generation': connection.generation,
@@ -554,7 +560,7 @@ export class RemoteBridge {
     const epoch = this.accountGeneration;
     await this.files?.prepareRun(sessionId, roots, () => epoch === this.accountGeneration && !this.deps.store.needsSecurityRecovery());
   }
-  canCaptureRemoteFiles(): boolean { return !this.deps.store.needsSecurityRecovery() && this.files?.canCaptureInput() === true && this.settings().enabled; }
+  canCaptureRemoteFiles(): boolean { return !this.deps.store.needsSecurityRecovery() && this.files?.canCaptureInput() === true && this.isCloudSyncEnabled(); }
   getInputAgentCatalog(): RemoteAgentCatalog | null { return this.agentCatalog; }
   /** Keep publishers alive, but revoke admission even for commands already awaiting I/O. */
   beginShutdown(): void { this.shuttingDown = true; }
@@ -635,13 +641,41 @@ export class RemoteBridge {
     return !this.targetId || (!defaultCloud && !this.hasExplicitStartupConsent)
       || (this.deps.recoveredStartupHistory === true && !hasSavedSettings && this.hasExplicitStartupConsent);
   }
+  private readSavedSettings(): LocalSettings | null {
+    if (!this.owner) return null;
+    const key = this.settingsKey();
+    const inTransaction = this.deps.store.db.inTransaction;
+    const totalChanges = inTransaction ? -1 : this.totalChangesStmt.get() as number;
+    const dataVersion = inTransaction ? -1 : this.dataVersionStmt.get() as number;
+    if (!inTransaction && this.savedSettingsCache
+      && this.savedSettingsCache.key === key
+      && this.savedSettingsCache.totalChanges === totalChanges
+      && this.savedSettingsCache.dataVersion === dataVersion) {
+      return this.savedSettingsCache.saved;
+    }
+    const saved = remotePerformance.sync(RemotePerformanceStage.SettingsPreferenceRead, () => this.deps.store.get<LocalSettings>(key));
+    if (!inTransaction) {
+      this.savedSettingsCache = { key, totalChanges, dataVersion, saved };
+    }
+    return saved;
+  }
+  private isCloudSyncEnabled(): boolean {
+    if (this.revocationOnly() || this.disablingLocally) return false;
+    const saved = this.readSavedSettings();
+    const defaultCloud = this.defaultCloudSyncEnabled(this.owner);
+    if (this.useStartupPreference(defaultCloud, !!saved) && this.accountStartupPreference !== null) {
+      return this.accountStartupPreference.cloudSyncEnabled;
+    }
+    return saved && Object.prototype.hasOwnProperty.call(saved, 'enabled') ? Boolean(saved.enabled) : defaultCloud;
+  }
   private settings(): LocalSettings {
-    const saved = remotePerformance.sync(RemotePerformanceStage.SettingsPreferenceRead, () => this.owner ? this.deps.store.get<LocalSettings>(this.settingsKey()) : null);
+    const saved = this.readSavedSettings();
     const defaultCloud = this.defaultCloudSyncEnabled(this.owner);
     const value: LocalSettings = {
       enabled: defaultCloud,
       remoteControlEnabled: defaultCloud ? this.defaultRemoteControlEnabled() : false,
-      name: this.deps.metadata.hostName, workspaces: [], settingsVersion: '0', ...saved,
+      name: this.deps.metadata.hostName, settingsVersion: '0', ...saved,
+      workspaces: (saved?.workspaces ?? []).map(workspace => ({ ...workspace })),
     };
     if (this.useStartupPreference(defaultCloud, !!saved) && this.accountStartupPreference !== null) {
       value.enabled = this.accountStartupPreference.cloudSyncEnabled;
@@ -1044,7 +1078,7 @@ export class RemoteBridge {
       this.historyTransportFailures = []; this.historyCircuitProbe = false; this.historyCircuitDelay = 30000; this.historyRetryAt = 0;
       this.accountRoute = route; this.targetId = null; this.discoveredTarget = null;
       this.agentCatalog?.reset(); this.deps.input?.preparations.reset?.();
-      this.connections.reset(); this.displaySettings = null; this.lastInputPublish = 0;
+      this.connections.reset(); this.displaySettings = null; this.savedSettingsCache = null; this.lastInputPublish = 0;
       this.owner = current; this.registration = null; this.registrationPending = null;
       this.disablingLocally = false;
       this.hasExplicitStartupConsent = hasExplicitCloudSyncStartupPreference(this.deps.store, current, route);
@@ -2415,7 +2449,7 @@ export class RemoteBridge {
       if (!context) return;
       const now = Date.now();
       const { importsFull } = this.historyPriority(context);
-      const legacyAllowed = (id: string): boolean => this.availability.legacyHistoryAllowed(id);
+      const legacyAllowed = this.availability.createLegacyHistoryFilter();
       const deadline = this.taskSync.candidates(context, 1, [], importsFull, legacyAllowed).length
         ? now
         : this.taskSync.nextRetryAt(context, importsFull, legacyAllowed);
@@ -2431,8 +2465,9 @@ export class RemoteBridge {
     return this.owner && this.registration ? { owner: this.owner, target: this.remoteEnvironment(), deviceId: this.registration.deviceId } : null;
   }
   private historyPriority(context: TaskSyncContext): { preferred: string[]; importsFull: boolean } {
+    const historyOwnership = this.availability.createHistoryOwnershipChecker();
     const preferred = this.deps.store.interactivePrioritySessionIds(context.owner).filter(id =>
-      !this.taskMemoryBlocks.has(id) && this.availability.historyOwnership(id).state === HistoryOwnership.Unowned);
+      !this.taskMemoryBlocks.has(id) && historyOwnership(id).state === HistoryOwnership.Unowned);
     return { preferred, importsFull: preferred.length > 0 && this.activeImportCount(context) >= MAX_ACTIVE_IMPORTS };
   }
   private sessionAdmitted(id: string): boolean {
@@ -2468,10 +2503,11 @@ export class RemoteBridge {
       }
       break; // One persistence probe per turn, before any task resumes.
     }
-    remotePerformance.sync(RemotePerformanceStage.HistoryPrepare, () => this.taskSync.reconcileProjectionFailures(context, id => this.sessionAdmitted(id) && this.availability.legacyHistoryAllowed(id)));
+    const reconcileLegacyAllowed = this.availability.createLegacyHistoryFilter();
+    remotePerformance.sync(RemotePerformanceStage.HistoryPrepare, () => this.taskSync.reconcileProjectionFailures(context, id => this.sessionAdmitted(id) && reconcileLegacyAllowed(id)));
     // Older clients classified wrapped transport errors as permanent task failures.
     // A one-time probe reuses the original mapping/receipt checks; it grants no ACK or execution permission.
-    const recovered = remotePerformance.sync(RemotePerformanceStage.HistoryPrepare, () => this.taskSync.reconcileLegacyFailures(context, (row, reason) => this.availability.legacyHistoryAllowed(row.local_id)
+    const recovered = remotePerformance.sync(RemotePerformanceStage.HistoryPrepare, () => this.taskSync.reconcileLegacyFailures(context, (row, reason) => reconcileLegacyAllowed(row.local_id)
       && !this.deps.store.isSyncClosed(row.local_id)
       && (!row.sync_environment || this.targets.matchesEnvironment(context.target, row.sync_environment))
       && (reason !== RemoteImportValidation.Reason || this.emptyInitialImport(row, this.deps.store.get<SavedImport>(`import:${row.local_id}`)))
@@ -2495,8 +2531,9 @@ export class RemoteBridge {
       this.projectionWork = work;
     }
     const { preferred, importsFull } = stepwise && !this.shuttingDown ? this.historyPriority(context) : { preferred: [], importsFull: false };
+    const candidateLegacyAllowed = this.availability.createLegacyHistoryFilter();
     const rows = remotePerformance.sync(RemotePerformanceStage.HistoryPrepare, () => this.shuttingDown ? this.quittingSyncRows(context)
-      : stepwise ? this.prioritizeExpiringImports(this.taskSync.candidates(context, 50, preferred, importsFull, id => this.availability.legacyHistoryAllowed(id)))
+      : stepwise ? this.prioritizeExpiringImports(this.taskSync.candidates(context, 50, preferred, importsFull, candidateLegacyAllowed))
         : this.deps.store.sessions(context.owner));
     let cursor = 0, sharedFailure = false;
     const worker = async (): Promise<void> => {
@@ -2539,7 +2576,10 @@ export class RemoteBridge {
   }
   private async syncSession(row: SyncRow, current: () => boolean, context: TaskSyncContext, stepwise: boolean, preferred = false): Promise<void> {
     const id = row.local_id;
-    if (remotePublicationForeign(this.deps.store.db, id, context.owner, context.target)) return;
+    if (remotePublicationForeign(this.deps.store.db, id, context.owner, context.target)) {
+      this.taskSync.defer(context, id, 60_000);
+      return;
+    }
     const telemetry = captureRemoteTelemetry({ localSessionId: id, sessionId: row.session_id, deviceId: context.deviceId,
       remoteOwnerId: context.owner.userId, ownerScopeId: context.owner.scopeKey, lane: 'history', publicationKind: 'legacy_batch', operationKind: 'legacy_batch' });
     if (!this.availability.legacyHistoryAllowed(id)) return;
@@ -2904,7 +2944,7 @@ export class RemoteBridge {
     return () => !this.admissionDeferred && !this.deps.store.needsSecurityRecovery() && !this.stopped && generation === this.accountGeneration && sameOwner(owner, this.owner)
       && sameOwner(owner, this.deps.getOwner()) && routeEpoch === (this.deps.getRouteEpoch?.() ?? 0) && route === this.deps.getApiBaseUrl() && deviceId === this.registration?.deviceId
       && environment === this.remoteEnvironment() && projection === this.projectionVersion && replyProjection === this.replySupported
-      && questionProjection === this.questionProjectionSupported && modelLabel === this.replyModelLabelSupported && this.settings().enabled && !this.syncPaused()
+      && questionProjection === this.questionProjectionSupported && modelLabel === this.replyModelLabelSupported && this.isCloudSyncEnabled() && !this.syncPaused()
       && (!this.connectionManagementKnown || this.generation !== null);
   }
   /** A renderer preview can show the route, but never supplies the destination authority. */

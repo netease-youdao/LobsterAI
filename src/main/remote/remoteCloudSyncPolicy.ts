@@ -8,6 +8,24 @@ export function isCloudSyncExcludedOwnershipSource(source: string | null | undef
   return source === AUTOMATION_OWNERSHIP_SOURCE;
 }
 
+interface PolicySchemaCache {
+  schemaVersionStmt: Database.Statement;
+  version: number;
+  hasScheduledTaskColumn: boolean;
+  hasImMappingsTable: boolean;
+  hasOwnershipSourceColumn: boolean;
+  hasRemoteStateTable: boolean;
+  hasCoworkSessionsTable: boolean;
+  scheduledTaskStmt: Database.Statement | null;
+  imMappingStmt: Database.Statement | null;
+  ownershipSourceStmt: Database.Statement | null;
+  executionSourceStmt: Database.Statement | null;
+  localGcDeletedStmt: Database.Statement | null;
+  coworkSessionExistsStmt: Database.Statement | null;
+}
+
+const policyCacheByDb = new WeakMap<Database.Database, PolicySchemaCache>();
+
 function tableExists(db: Database.Database, name: string): boolean {
   return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
 }
@@ -18,53 +36,115 @@ function tableHasColumn(db: Database.Database, table: string, column: string): b
     .some(field => field.name === column);
 }
 
+function buildPolicySchemaCache(db: Database.Database, schemaVersionStmt: Database.Statement, version: number): PolicySchemaCache {
+  const hasCoworkSessionsTable = tableExists(db, 'cowork_sessions');
+  const hasScheduledTaskColumn = hasCoworkSessionsTable && tableHasColumn(db, 'cowork_sessions', 'scheduled_task_id');
+  const hasImMappingsTable = tableExists(db, 'im_session_mappings');
+  const hasOwnershipSourceColumn = tableHasColumn(db, 'cowork_session_ownership', 'source');
+  const hasRemoteStateTable = tableExists(db, 'remote_state');
+  return {
+    schemaVersionStmt,
+    version,
+    hasScheduledTaskColumn,
+    hasImMappingsTable,
+    hasOwnershipSourceColumn,
+    hasRemoteStateTable,
+    hasCoworkSessionsTable,
+    scheduledTaskStmt: hasScheduledTaskColumn ? db.prepare('SELECT scheduled_task_id FROM cowork_sessions WHERE id=?') : null,
+    imMappingStmt: hasImMappingsTable ? db.prepare('SELECT 1 FROM im_session_mappings WHERE cowork_session_id=? LIMIT 1') : null,
+    ownershipSourceStmt: hasOwnershipSourceColumn ? db.prepare('SELECT source FROM cowork_session_ownership WHERE session_id=?') : null,
+    executionSourceStmt: hasRemoteStateTable ? db.prepare('SELECT 1 FROM remote_state WHERE key=?') : null,
+    localGcDeletedStmt: hasRemoteStateTable ? db.prepare('SELECT 1 FROM remote_state WHERE key=?') : null,
+    coworkSessionExistsStmt: hasCoworkSessionsTable ? db.prepare('SELECT 1 FROM cowork_sessions WHERE id=?') : null,
+  };
+}
+
+function getPolicySchemaCache(db: Database.Database): PolicySchemaCache {
+  let saved = policyCacheByDb.get(db);
+  if (!saved) {
+    const schemaVersionStmt = db.prepare('PRAGMA schema_version');
+    const version = (schemaVersionStmt.get() as { schema_version: number }).schema_version;
+    saved = buildPolicySchemaCache(db, schemaVersionStmt, version);
+    policyCacheByDb.set(db, saved);
+    return saved;
+  }
+  const currentVersion = (saved.schemaVersionStmt.get() as { schema_version: number }).schema_version;
+  if (currentVersion !== saved.version) {
+    saved = buildPolicySchemaCache(db, saved.schemaVersionStmt, currentVersion);
+    policyCacheByDb.set(db, saved);
+  }
+  return saved;
+}
+
 /**
  * Returns a SQL boolean expression that evaluates to true when the session identified by
  * `sessionIdExpr` is excluded from cloud sync (scheduled tasks and IM bot conversations).
  * Probes table/column presence so minimal unit-test schemas degrade cleanly.
  */
 export function cloudSyncExcludedSessionSql(db: Database.Database, sessionIdExpr: string): string {
+  const cache = getPolicySchemaCache(db);
   const clauses: string[] = [];
-  if (tableHasColumn(db, 'cowork_sessions', 'scheduled_task_id')) {
+  if (cache.hasScheduledTaskColumn) {
     clauses.push(`EXISTS(SELECT 1 FROM cowork_sessions cs_excl WHERE cs_excl.id=${sessionIdExpr} AND cs_excl.scheduled_task_id IS NOT NULL AND TRIM(cs_excl.scheduled_task_id)<>'')`);
   }
-  if (tableExists(db, 'im_session_mappings')) {
+  if (cache.hasImMappingsTable) {
     clauses.push(`EXISTS(SELECT 1 FROM im_session_mappings im_excl WHERE im_excl.cowork_session_id=${sessionIdExpr})`);
   }
-  if (tableHasColumn(db, 'cowork_session_ownership', 'source')) {
+  if (cache.hasOwnershipSourceColumn) {
     clauses.push(`EXISTS(SELECT 1 FROM cowork_session_ownership own_excl WHERE own_excl.session_id=${sessionIdExpr} AND own_excl.source='${AUTOMATION_OWNERSHIP_SOURCE}')`);
   }
-  if (tableExists(db, 'remote_state')) {
+  if (cache.hasRemoteStateTable) {
     clauses.push(`EXISTS(SELECT 1 FROM remote_state st_excl WHERE st_excl.key='executionSource:'||${sessionIdExpr})`);
   }
   return clauses.length ? `(${clauses.join(' OR ')})` : '0';
 }
 
+/**
+ * SQL equivalent of `shouldSuppressRemoteUpload(db, sessionId)`: true when a session is excluded
+ * from cloud sync AND does not have a pending local deletion tombstone to reconcile remotely.
+ */
+export function cloudSyncUploadSuppressedSessionSql(db: Database.Database, sessionIdExpr: string): string {
+  const excludedSql = cloudSyncExcludedSessionSql(db, sessionIdExpr);
+  if (excludedSql === '0') return '0';
+  const cache = getPolicySchemaCache(db);
+  const pendingDeletionClauses: string[] = [];
+  if (cache.hasRemoteStateTable) {
+    pendingDeletionClauses.push(`EXISTS(SELECT 1 FROM remote_state del_excl WHERE del_excl.key='localGcDeleted:'||${sessionIdExpr})`);
+  }
+  if (cache.hasCoworkSessionsTable) {
+    pendingDeletionClauses.push(`NOT EXISTS(SELECT 1 FROM cowork_sessions cs_del_excl WHERE cs_del_excl.id=${sessionIdExpr})`);
+  }
+  if (!pendingDeletionClauses.length) return excludedSql;
+  return `(${excludedSql} AND NOT (${pendingDeletionClauses.join(' OR ')}))`;
+}
+
 export function isCloudSyncExcludedSession(db: Database.Database, sessionId: string): boolean {
   if (!sessionId) return false;
-  if (tableHasColumn(db, 'cowork_sessions', 'scheduled_task_id')) {
-    const row = db.prepare('SELECT scheduled_task_id FROM cowork_sessions WHERE id=?').get(sessionId) as { scheduled_task_id: string | null } | undefined;
+  const cache = getPolicySchemaCache(db);
+  if (cache.scheduledTaskStmt) {
+    const row = cache.scheduledTaskStmt.get(sessionId) as { scheduled_task_id: string | null } | undefined;
     if (row?.scheduled_task_id && row.scheduled_task_id.trim().length > 0) return true;
   }
-  if (tableExists(db, 'im_session_mappings')) {
-    if (db.prepare('SELECT 1 FROM im_session_mappings WHERE cowork_session_id=? LIMIT 1').get(sessionId)) return true;
+  if (cache.imMappingStmt) {
+    if (cache.imMappingStmt.get(sessionId)) return true;
   }
-  if (tableHasColumn(db, 'cowork_session_ownership', 'source')) {
-    const row = db.prepare('SELECT source FROM cowork_session_ownership WHERE session_id=?').get(sessionId) as { source: string } | undefined;
+  if (cache.ownershipSourceStmt) {
+    const row = cache.ownershipSourceStmt.get(sessionId) as { source: string } | undefined;
     if (row && isCloudSyncExcludedOwnershipSource(row.source)) return true;
   }
-  if (tableExists(db, 'remote_state')) {
-    if (db.prepare('SELECT 1 FROM remote_state WHERE key=?').get(`executionSource:${sessionId}`)) return true;
+  if (cache.executionSourceStmt) {
+    if (cache.executionSourceStmt.get(`executionSource:${sessionId}`)) return true;
   }
   return false;
 }
 
 /** True when a local session deletion still needs to reconcile with the remote service. */
 export function hasPendingLocalDeletion(db: Database.Database, sessionId: string): boolean {
-  if (tableExists(db, 'remote_state') && db.prepare('SELECT 1 FROM remote_state WHERE key=?').get(`localGcDeleted:${sessionId}`)) {
+  const cache = getPolicySchemaCache(db);
+  if (cache.localGcDeletedStmt && cache.localGcDeletedStmt.get(`localGcDeleted:${sessionId}`)) {
     return true;
   }
-  if (tableExists(db, 'cowork_sessions') && !db.prepare('SELECT 1 FROM cowork_sessions WHERE id=?').get(sessionId)) {
+  if (cache.coworkSessionExistsStmt && !cache.coworkSessionExistsStmt.get(sessionId)) {
     return true;
   }
   return false;

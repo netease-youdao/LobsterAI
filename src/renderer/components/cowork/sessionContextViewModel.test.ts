@@ -78,29 +78,6 @@ describe('buildSessionContextViewModel', () => {
     expect(vm.sourceLabel).toBe(i18nService.t('myAgentSidebarExternalDshTask'));
     expect(vm.tooltipSummary).toBe('知识库助手 · workspace');
   });
-
-  test('formats forked lineage title and clears parent title when not forked', () => {
-    i18nService.setLanguage('zh', { persist: false });
-    const forkedVm = buildSessionContextViewModel({
-      agent: customAgent,
-      cwd: '/tmp/workspace',
-      isForkedTask: true,
-      parentSessionTitle: '  [定时] 每日复盘  ',
-    });
-
-    expect(forkedVm.isForkedTask).toBe(true);
-    expect(forkedVm.parentSessionTitle).toBe('每日复盘');
-
-    const regularVm = buildSessionContextViewModel({
-      agent: customAgent,
-      cwd: '/tmp/workspace',
-      isForkedTask: false,
-      parentSessionTitle: 'Ignored',
-    });
-
-    expect(regularVm.isForkedTask).toBe(false);
-    expect(regularVm.parentSessionTitle).toBeNull();
-  });
 });
 
 const sampleUsage: CoworkContextUsage = {

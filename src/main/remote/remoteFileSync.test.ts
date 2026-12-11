@@ -816,7 +816,11 @@ describe('artifact sync durable boundaries and protocol', () => {
     const f = fixture(false, true);
     f.hook(route => route.startsWith('/file-policy') ? ok({ ...policy, features: { ...policy.features, htmlPreviewBundle: true } }) : undefined);
     f.db.prepare("UPDATE library_artifact_sessions SET relation_kind='referenced'").run();
-    await f.tick(); await f.prepareDelivery();
+    await f.tick();
+    // Capture the baseline ahead of Linux CLOCK_REALTIME_COARSE file birthtimes so a
+    // website directory created immediately afterward never falls behind scannedAt.
+    const beforeDelivery = vi.spyOn(Date, 'now').mockReturnValue(Date.now() - 50);
+    try { await f.prepareDelivery(); } finally { beforeDelivery.mockRestore(); }
     const site = path.join(path.dirname(f.source), 'resume-site'), entry = path.join(site, 'index.html');
     fs.mkdirSync(path.join(site, 'assets'), { recursive: true });
     const html = '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="assets/theme.css"><button id="open" onclick="document.title=\'已展开\'">展开</button><img src="assets/logo.png"><script src="assets/chart.js"></script>';
@@ -831,8 +835,10 @@ describe('artifact sync durable boundaries and protocol', () => {
       f.db.prepare("INSERT INTO cowork_messages VALUES('tool','s','tool_use','',?,1,1)").run(JSON.stringify({ remoteRunId: 'run1', toolName: 'exec', toolUseId: 't' }));
       f.db.prepare("INSERT INTO cowork_messages VALUES('result','s','tool_result','',?,1,2)").run(JSON.stringify({ remoteRunId: 'run1', toolUseId: 't', isFinal: true, toolResultDetails: { exitCode: 0 } }));
     });
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2);
-    f.store.updateRun('s', 'succeeded'); clock.mockRestore();
+    const entryStat = fs.statSync(entry);
+    const finishAt = Math.max(Date.now(), Math.ceil(entryStat.mtimeMs), Math.ceil(entryStat.ctimeMs), Math.ceil(entryStat.birthtimeMs)) + 5;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(finishAt);
+    try { f.store.updateRun('s', 'succeeded'); } finally { clock.mockRestore(); }
     await f.tick(); await f.tick();
     expect(f.bytes.get('asset1')?.toString()).toBe(html);
     const bundle = f.bytes.get('asset1-preview')!;
@@ -1179,7 +1185,9 @@ describe('artifact delivery across transport reconnections', () => {
   async function prepared(fileName = 'report.pptx') {
     const f = fixture(false, true, fileName);
     f.db.prepare("UPDATE library_artifact_sessions SET relation_kind='referenced'").run();
-    await f.tick(); await f.prepareDelivery();
+    await f.tick();
+    const beforeDelivery = vi.spyOn(Date, 'now').mockReturnValue(Date.now() - 50);
+    try { await f.prepareDelivery(); } finally { beforeDelivery.mockRestore(); }
     return f;
   }
   function complete(f: ReturnType<typeof fixture>) {
@@ -1219,7 +1227,9 @@ describe('artifact delivery across transport reconnections', () => {
       const details = isImage ? { status: 'succeeded', deliveryStatus: 'saved', assets: [{ type: 'image', filePath: file }] } : { exitCode: 0 };
       insert.run('result', 'tool_result', JSON.stringify({ remoteRunId: 'run1', toolUseId: 't', isFinal: true, toolResultDetails: details }), 2);
     });
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2);
+    const fileStat = fs.statSync(file);
+    const finishAt = Math.max(Date.now(), Math.ceil(fileStat.mtimeMs), Math.ceil(fileStat.ctimeMs), Math.ceil(fileStat.birthtimeMs)) + 5;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(finishAt);
     try { f.store.updateRun('s', 'succeeded'); } finally { clock.mockRestore(); }
     await f.tick(); await f.tick();
     expect(f.bytes.get('asset1')).toEqual(bytes);
@@ -1856,4 +1866,18 @@ describe('file sync health stability and direct retry', () => {
       expect(f.jobs()[0].queue[0].previewRecoveryAttempted).toBeUndefined();
     },
   );
+
+  it('keeps fileScheduleCursor in memory so idle ticks perform no SQLite writes', async () => {
+    const f = fixture();
+    await f.tick();
+    f.store.updateRun('s', 'succeeded');
+    await f.tick();
+    expect(f.health()).toEqual({ degraded: false, pending: 0 });
+
+    const changesStmt = f.db.prepare('SELECT total_changes()').pluck();
+    const before = changesStmt.get() as number;
+    for (let i = 0; i < 5; i++) await f.tickUnacknowledged();
+    expect(changesStmt.get()).toBe(before);
+    expect(f.db.prepare("SELECT key FROM remote_state WHERE key LIKE 'fileScheduleCursor:%'").all()).toEqual([]);
+  });
 });

@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 import { i18nService } from '../../services/i18n';
-import { formatForkParentDisplayTitle, isForkedSession } from '../cowork/forkDisplay';
+import { isForkedSession, splitForkTitleSuffix } from '../cowork/forkDisplay';
 import {
   getIMSessionDisplayTitle,
   getIMSessionPlatformIconClassName,
@@ -14,7 +14,6 @@ import {
 import ClockIcon from '../icons/ClockIcon';
 import EditIcon from '../icons/EditIcon';
 import EllipsisHorizontalIcon from '../icons/EllipsisHorizontalIcon';
-import ForkBranchIcon from '../icons/ForkBranchIcon';
 import ListChecksIcon from '../icons/ListChecksIcon';
 import LoadingIcon from '../icons/LoadingIcon';
 import PushPinIcon from '../icons/PushPinIcon';
@@ -107,17 +106,10 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
   const imPlatformLabel = task.isScheduledTask ? null : getIMSessionPlatformLabel(task.imPlatform);
   const imPlatformIconClassName = task.isScheduledTask ? null : getIMSessionPlatformIconClassName(task.imPlatform);
   const isForkedTask = Boolean(task.isForkedTask ?? isForkedSession(task.parentSessionId));
-  const forkParentTitle = formatForkParentDisplayTitle(task.parentSessionTitle);
-  const showForkIcon = isForkedTask && !task.isScheduledTask && !imPlatformLogo;
-  const forkTaskLabel = showForkIcon
-    ? (forkParentTitle
-      ? i18nService.t('coworkForkedFromSource').replace('{title}', forkParentTitle)
-      : i18nService.t('myAgentSidebarForkedTask'))
-    : null;
+  const forkTitleParts = splitForkTitleSuffix(displayTitle, isForkedTask);
   const showExternalDshIcon = Boolean(task.isExternalDshSession)
     && !task.isScheduledTask
-    && !imPlatformLogo
-    && !showForkIcon;
+    && !imPlatformLogo;
   const externalDshTaskLabel = showExternalDshIcon ? i18nService.t('myAgentSidebarExternalDshTask') : null;
   // Keep a legacy prefix visible while editing so users can deliberately retain
   // or remove the heuristic marker. Persisted markers do not depend on the title.
@@ -589,18 +581,6 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
               />
             </span>
           )}
-          {showForkIcon && forkTaskLabel && (
-            <span
-              className={`inline-flex h-4 w-4 shrink-0 items-center justify-center ${
-                isSelectionDisabled ? 'text-foreground/30' : 'text-secondary'
-              }`}
-              role="img"
-              title={forkTaskLabel}
-              aria-label={forkTaskLabel}
-            >
-              <ForkBranchIcon className="h-3.5 w-3.5" />
-            </span>
-          )}
           {showExternalDshIcon && externalDshTaskLabel && (
             <span
               className={`inline-flex h-4 w-4 shrink-0 items-center justify-center ${
@@ -614,10 +594,17 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
             </span>
           )}
           <span
-            className={`min-w-0 flex-1 ${isActivityRow ? 'flex flex-col gap-0.5' : 'truncate'}`}
+            className={`min-w-0 flex-1 ${isActivityRow ? 'flex flex-col gap-0.5' : ''}`}
             onDoubleClick={handleTitleDoubleClick}
           >
-            <span className="truncate">{displayTitle}</span>
+            {forkTitleParts.forkSuffix ? (
+              <span className="flex min-w-0 items-baseline">
+                <span className="min-w-0 truncate">{forkTitleParts.baseTitle}</span>
+                <span className="shrink-0 whitespace-pre">{forkTitleParts.forkSuffix}</span>
+              </span>
+            ) : (
+              <span className="block truncate">{displayTitle}</span>
+            )}
             {contextLabel && (
               <span className="flex min-w-0 items-center gap-1.5 text-[length:var(--lobster-text-sidebarMeta)] font-normal leading-4 text-secondary">
                 {contextIcon && (
@@ -742,8 +729,6 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
           title={displayTitle}
           timestamp={taskTimestamp}
           cwd={task.cwd}
-          isForkedTask={isForkedTask}
-          parentSessionTitle={forkParentTitle}
           forkGitBranch={task.forkGitBranch}
           indicator={task.indicator}
           isScheduledTask={task.isScheduledTask}

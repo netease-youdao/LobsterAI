@@ -1,3 +1,4 @@
+import type Database from 'better-sqlite3';
 import { createHash, randomUUID } from 'crypto';
 import fs from 'fs';
 import path from 'path';
@@ -188,6 +189,8 @@ export class RemoteFileSync {
   private readonly staleDirtyChecked = new Map<string, string>();
   private readonly pendingArtifactKeys = new Set<string>();
   private readonly contextWaitStartedAt = new Map<string, number>();
+  private readonly scheduleCursors = new Map<string, string>();
+  private fileEntryStatements: { db: Database.Database; paged: Database.Statement; full: Database.Statement } | null = null;
   health(): { degraded: boolean; pending: number | null } { return { ...this.fileHealth }; }
   hasPendingForSession(sessionId: string): boolean {
     const connection = this.connection;
@@ -418,6 +421,7 @@ export class RemoteFileSync {
     this.staleDirtyChecked.clear();
     this.pendingArtifactKeys.clear();
     this.contextWaitStartedAt.clear();
+    this.scheduleCursors.clear();
     this.fileHealth = { degraded: false, pending: null };
     this.fileIssueSummary = { issues: [], total: 0, truncated: false };
     this.connection = null; this.policy = null; this.policyAt = 0; this.policyRetryAt = 0; this.observationCursor = 0; this.coldObservationAt.clear();
@@ -724,20 +728,25 @@ export class RemoteFileSync {
   }
   private fileEntriesPage<T>(prefix: string, page = false, strict = false, onDegraded?: () => void): { entries: Array<{ key: string; value: T }>; keys: Set<string>; complete: boolean } {
     const cursorKey = `fileScheduleCursor:${prefix}`;
-    let cursor = '';
-    if (page) {
-      try {
-        const value = this.deps.store.get<string>(cursorKey);
-        if (typeof value === 'string' && value.startsWith(prefix)) cursor = value;
-      } catch { if (onDegraded) onDegraded(); else this.fileHealth.degraded = true; /* The cursor is a reconstructible scheduling hint, never an upload receipt. */ }
+    const storedCursor = page ? this.scheduleCursors.get(cursorKey) : undefined;
+    const cursor = storedCursor && storedCursor.startsWith(prefix) ? storedCursor : '';
+    const db = this.deps.store.db;
+    if (this.fileEntryStatements?.db !== db) {
+      this.fileEntryStatements = {
+        db,
+        paged: db.prepare('SELECT key,value FROM remote_state WHERE key>=? AND key<? AND key>? ORDER BY key LIMIT 50'),
+        full: db.prepare('SELECT key,value FROM remote_state WHERE key>=? AND key<? AND key>? ORDER BY key'),
+      };
     }
-    const read = (after: string): Array<{ key: string; value: string }> => this.deps.store.db.prepare(
-      `SELECT key,value FROM remote_state WHERE key>=? AND key<? AND key>? ORDER BY key${page ? ' LIMIT 50' : ''}`,
-    ).all(prefix, `${prefix}\uffff`, after) as Array<{ key: string; value: string }>;
+    const stmt = page ? this.fileEntryStatements.paged : this.fileEntryStatements.full;
+    const read = (after: string): Array<{ key: string; value: string }> => stmt.all(prefix, `${prefix}\uffff`, after) as Array<{ key: string; value: string }>;
     let rows = read(cursor);
     let wrapped = !cursor;
     if (page && !rows.length && cursor) { rows = read(''); wrapped = true; }
-    if (page && rows.length) this.deps.store.put(cursorKey, rows[rows.length - 1].key);
+    if (page) {
+      if (rows.length) this.scheduleCursors.set(cursorKey, rows[rows.length - 1].key);
+      else this.scheduleCursors.delete(cursorKey);
+    }
     const parsed: Array<{ key: string; value: T }> = [];
     const keys = new Set<string>();
     for (const row of rows) {

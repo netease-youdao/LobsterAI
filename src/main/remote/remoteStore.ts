@@ -168,7 +168,7 @@ export class RemoteStore {
     return false;
   }
   isRunIsolated(sessionId: string): boolean {
-    return !!this.db.prepare('SELECT 1 FROM remote_run_isolation WHERE session_id=?').get(sessionId);
+    return !!this.isRunIsolatedStmt.get(sessionId);
   }
   /** Only called after physical health, external journal and ownership signatures were verified. */
   classifyRunCorruption(verifyOwner: (sessionId: string, owner: RemoteOwner) => boolean, after = '', verifyCommit?: (record: RemoteSecurityCommit) => boolean): string | null {
@@ -253,6 +253,12 @@ export class RemoteStore {
   private readonly databaseHealth: RemoteDatabaseHealth | null;
   private projector: RemoteProjectionCoordinator | null = null;
   private readonly projectionTargetContexts = new WeakMap<ProjectionWork, string>();
+  private readonly getStmt: Database.Statement;
+  private readonly hasStateKeyStmt: Database.Statement;
+  private readonly ownerStmt: Database.Statement;
+  private readonly controlBindingStmt: Database.Statement;
+  private readonly syncStmt: Database.Statement;
+  private readonly isRunIsolatedStmt: Database.Statement;
   constructor(readonly db: Database.Database, private readonly options: { deferredProjection?: boolean; restoreRuns?: boolean; projectionWorkerPath?: string; deferSynchronization?: boolean; canReadAnonymousSession?(id: string, actor: RemoteOwner | null): boolean } = {}) {
     this.publicationOrigins = new RemotePublicationOrigins(db);
     this.history = new RemoteHistoryStore(this);
@@ -280,6 +286,8 @@ export class RemoteStore {
       CREATE TABLE IF NOT EXISTS cowork_session_ownership (
         session_id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL, owner_scope_key TEXT NOT NULL,
         ownership_status TEXT NOT NULL, source TEXT NOT NULL, created_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_cowork_session_ownership_owner
+        ON cowork_session_ownership(owner_user_id, owner_scope_key, ownership_status, session_id);
 
       CREATE TABLE IF NOT EXISTS remote_sync (
         local_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, device_id TEXT NOT NULL DEFAULT '',
@@ -353,6 +361,12 @@ export class RemoteStore {
     })();
     db.prepare('UPDATE remote_write_context SET trusted=0 WHERE id=1').run();
     })();
+    this.getStmt = db.prepare('SELECT value FROM remote_state WHERE key=?');
+    this.hasStateKeyStmt = db.prepare('SELECT 1 FROM remote_state WHERE key=?');
+    this.ownerStmt = db.prepare("SELECT owner_user_id,owner_scope_key FROM cowork_session_ownership WHERE session_id=? AND ownership_status='confirmed'");
+    this.controlBindingStmt = db.prepare('SELECT local_id,session_id,device_id,sync_environment,migration_frozen FROM remote_sync WHERE local_id=?');
+    this.syncStmt = db.prepare('SELECT * FROM remote_sync WHERE local_id=?');
+    this.isRunIsolatedStmt = db.prepare('SELECT 1 FROM remote_run_isolation WHERE session_id=?');
     this.questionEvidence = new RemoteQuestionEvidence(this);
     try { prunePristineExcludedRemoteSyncRows(db); }
     catch (error) { console.warn('[RemoteSync] Pristine automation sync pruning deferred', error); }
@@ -1075,8 +1089,11 @@ export class RemoteStore {
       return version;
     });
   }
+  hasStateKey(key: string): boolean {
+    return !!this.hasStateKeyStmt.get(key);
+  }
   get<T>(key: string): T | null {
-    const row = this.db.prepare('SELECT value FROM remote_state WHERE key=?').get(key) as { value: string } | undefined;
+    const row = this.getStmt.get(key) as { value: string } | undefined;
     if (!row) return null;
     try { return JSON.parse(row.value) as T; }
     catch (error) {
@@ -1202,7 +1219,7 @@ export class RemoteStore {
     });
   }
   owner(sessionId: string): RemoteOwner | null {
-    const row = this.db.prepare("SELECT owner_user_id,owner_scope_key FROM cowork_session_ownership WHERE session_id=? AND ownership_status='confirmed'").get(sessionId) as any;
+    const row = this.ownerStmt.get(sessionId) as any;
     return row ? { userId: row.owner_user_id, scopeKey: row.owner_scope_key } : null;
   }
   /** Absence is anonymous; quarantined rows must never be treated as anonymous. */
@@ -1393,8 +1410,7 @@ export class RemoteStore {
   }
   /** Atomic execution identity; this accessor never opens or decodes a history projection. */
   controlBinding(sessionId: string): CoreRemoteBinding | null {
-    return this.db.prepare('SELECT local_id,session_id,device_id,sync_environment,migration_frozen FROM remote_sync WHERE local_id=?')
-      .get(sessionId) as CoreRemoteBinding || null;
+    return this.controlBindingStmt.get(sessionId) as CoreRemoteBinding || null;
   }
   controlBindings(owner: RemoteOwner, limit?: number, offset = 0, order: 'identity' | 'recent' = 'identity'): CoreRemoteBinding[] {
     const bounded = limit !== undefined;
@@ -1406,7 +1422,7 @@ export class RemoteStore {
       WHERE o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed' ORDER BY ${useRecent ? 'CASE WHEN c.id IS NULL THEN 1 ELSE 0 END DESC, COALESCE(c.updated_at,0) DESC,' : ''} s.local_id ${bounded ? 'LIMIT ? OFFSET ?' : ''}`)
       .all(owner.userId, owner.scopeKey,...(bounded ? [size,skip] : [])) as CoreRemoteBinding[];
   }
-  sync(sessionId: string): SyncRow | null { return this.db.prepare('SELECT * FROM remote_sync WHERE local_id=?').get(sessionId) as SyncRow || null; }
+  sync(sessionId: string): SyncRow | null { return this.syncStmt.get(sessionId) as SyncRow || null; }
   sessions(owner: RemoteOwner): SyncRow[] {
     return this.db.prepare(`SELECT s.* FROM remote_sync s JOIN cowork_session_ownership o ON o.session_id=s.local_id
       WHERE o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed'`).all(owner.userId, owner.scopeKey) as SyncRow[];
@@ -1457,7 +1473,7 @@ export class RemoteStore {
         || samePersistedRemoteEnvironment(this, { owner, deviceId: row.device_id }, row.sync_environment, deleted.environment));
   }
   isSyncClosed(sessionId: string): boolean {
-    if (this.db.prepare("SELECT 1 FROM remote_state WHERE key='localGcDeleted:'||?").get(sessionId)
+    if (this.hasStateKey(`localGcDeleted:${sessionId}`)
       && isRemoteDeletionSettled(this, sessionId)) return true;
     return this.isExecutionDeletionClosed(sessionId);
   }
