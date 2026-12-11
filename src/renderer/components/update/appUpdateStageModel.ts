@@ -1,4 +1,6 @@
 import {
+  type AppUpdateCompletedUpdate,
+  type AppUpdateInfo,
   AppUpdateInstallStage,
   AppUpdateStatus,
   type ChangeLogEntry,
@@ -151,4 +153,22 @@ export const resolveInstallSteps = (
       labelKey: 'updateInstallStepRelaunchingIdle',
     },
   ];
+};
+
+/**
+ * Release notes worth showing in the post-restart "what's new" dialog, or null
+ * when the completed update carried no notes for the given language (the app
+ * then falls back to a plain "updated" toast).
+ */
+export const resolveWhatsNewInfo = (
+  completed: AppUpdateCompletedUpdate | null | undefined,
+  language: keyof AppUpdateInfo['changeLog'],
+): AppUpdateInfo | null => {
+  if (!completed?.version || !completed.info) return null;
+  if (normalizeVersion(completed.info.latestVersion) !== normalizeVersion(completed.version)) {
+    return null;
+  }
+  return splitReleaseNotes(completed.info.changeLog?.[language]).hasReleaseNotes
+    ? completed.info
+    : null;
 };

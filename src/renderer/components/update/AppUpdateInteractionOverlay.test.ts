@@ -5,7 +5,7 @@ import { describe, expect, test } from 'vitest';
 import AppUpdateInteractionOverlay from './AppUpdateInteractionOverlay';
 
 describe('AppUpdateInteractionOverlay', () => {
-  test('renders a frosted glass full-screen overlay with draggable top safe area and viewport-safe bounds', () => {
+  test('renders a near-opaque full-window install backdrop with draggable top safe area', () => {
     const html = renderToStaticMarkup(
       React.createElement(
         AppUpdateInteractionOverlay,
@@ -18,7 +18,7 @@ describe('AppUpdateInteractionOverlay', () => {
     expect(html).toContain('inset-0');
     expect(html).toContain('z-[100]');
     expect(html).toContain('data-skin-update-overlay="true"');
-    expect(html).toContain('app-update-frosted-overlay');
+    expect(html).toContain('app-update-install-backdrop');
     expect(html).toContain('draggable h-9');
     expect(html).toContain('non-draggable');
     expect(html).toContain('items-center');

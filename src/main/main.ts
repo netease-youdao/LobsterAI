@@ -15939,7 +15939,7 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(AppUpdateIpc.GetCompletedUpdate, async () => {
-    return { version: getAppUpdateCoordinator().consumeCompletedUpdateVersion() };
+    return getAppUpdateCoordinator().consumeCompletedUpdate();
   });
 
   // Installing quits the app, so the renderer asks before interrupting a

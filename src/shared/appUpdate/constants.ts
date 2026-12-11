@@ -106,6 +106,15 @@ export interface AppUpdateCheckResult {
 }
 
 /**
+ * An update that finished installing right before this launch. `info` carries
+ * the release notes captured when the package was downloaded, when available.
+ */
+export interface AppUpdateCompletedUpdate {
+  version: string | null;
+  info: AppUpdateInfo | null;
+}
+
+/**
  * Whether the runtime still has work that installing an update would cut
  * short: an agent turn streaming in any session (IM-driven ones included) or a
  * scheduled task run in progress.
