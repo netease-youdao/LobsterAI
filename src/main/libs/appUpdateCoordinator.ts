@@ -9,7 +9,9 @@ import {
   APP_UPDATE_GRAY_UNAVAILABLE_ERROR,
   APP_UPDATE_URL_UNTRUSTED_ERROR,
   type AppUpdateCheckResult,
+  type AppUpdateCompletedUpdate,
   type AppUpdateInfo,
+  AppUpdateInstallStage,
   AppUpdateIpc,
   type AppUpdateRuntimeState,
   AppUpdateSource,
@@ -123,6 +125,7 @@ export class AppUpdateCoordinator {
   private readyWindowsInstallerTrust: ReadyWindowsInstallerTrust | null = null;
   private autoOpenReadyModal = false;
   private completedUpdateVersion: string | null = null;
+  private completedUpdateInfo: AppUpdateInfo | null = null;
   private flowSequence = 0;
   private activeFlowId = 0;
   private activeFlowSource: AppUpdateSource | null = null;
@@ -159,14 +162,18 @@ export class AppUpdateCoordinator {
   }
 
   /**
-   * Version of an update that finished installing right before this launch
-   * (the app is now running that version), or null. Consumed once so the
-   * renderer shows its "updated" notice a single time.
+   * Update that finished installing right before this launch (the app is now
+   * running that version), with the release notes captured at download time.
+   * Consumed once so the renderer shows its "updated" notice a single time.
    */
-  consumeCompletedUpdateVersion(): string | null {
-    const version = this.completedUpdateVersion;
+  consumeCompletedUpdate(): AppUpdateCompletedUpdate {
+    const completed: AppUpdateCompletedUpdate = {
+      version: this.completedUpdateVersion,
+      info: this.completedUpdateVersion ? this.completedUpdateInfo : null,
+    };
     this.completedUpdateVersion = null;
-    return version;
+    this.completedUpdateInfo = null;
+    return completed;
   }
 
   async checkNow(options?: { manual?: boolean; userId?: string | null }): Promise<AppUpdateCheckResult> {
@@ -494,6 +501,7 @@ export class AppUpdateCoordinator {
     this.setState({
       ...this.state,
       status: AppUpdateStatus.Installing,
+      installStage: AppUpdateInstallStage.Installing,
       errorMessage: null,
     });
 
@@ -514,6 +522,14 @@ export class AppUpdateCoordinator {
     try {
       await installUpdate(filePath, {
         noDefenderExclusion: this.isDefenderExclusionDisabled(),
+        onStageChange: (stage) => {
+          if (this.state.status !== AppUpdateStatus.Installing) return;
+          if (this.state.installStage === stage) return;
+          this.setState({
+            ...this.state,
+            installStage: stage,
+          });
+        },
       });
       return { success: true, state: this.getState() };
     } catch (error) {
@@ -531,6 +547,7 @@ export class AppUpdateCoordinator {
         const state = this.setState({
           ...this.state,
           status: AppUpdateStatus.Ready,
+          installStage: null,
           errorMessage: message,
         });
         return { success: false, state, error: message };
@@ -544,6 +561,7 @@ export class AppUpdateCoordinator {
         progress: null,
         readyFilePath: null,
         readyFileHash: null,
+        installStage: null,
         errorMessage: message,
       });
       return { success: false, state, error: message };
@@ -1222,6 +1240,9 @@ export class AppUpdateCoordinator {
             `[AppUpdate] detected completed update to version ${storedReadyFile.version}`,
           );
           this.completedUpdateVersion = storedReadyFile.version;
+          this.completedUpdateInfo = storedReadyFile.info?.latestVersion === storedReadyFile.version
+            ? storedReadyFile.info
+            : null;
         }
         this.clearStoredReadyFile(source);
         void this.pruneCachedInstallerFiles(source);

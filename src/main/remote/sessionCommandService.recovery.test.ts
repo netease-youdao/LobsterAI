@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { EventEmitter } from 'events';
 import { afterEach, expect, it, vi } from 'vitest';
 
-import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshSessionIdleReason } from '../../shared/dshEngine/hostConstants';
+import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshRemoteTurnUnknownReason, DshSessionIdleReason } from '../../shared/dshEngine/hostConstants';
 import { type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteInputOperationPhase } from '../../shared/remote/input';
 import type { CoworkStore } from '../coworkStore';
@@ -796,4 +796,82 @@ it('Tier 2 preserves fail-closed barriers for mobile commands, non-idle hosts, i
   resolveIdle({ idle: true, reason: DshSessionIdleReason.JournalIdle });
   await expect(pending).resolves.toBe(false);
   expect(fSwitch.remote.run('task')?.status).toBe(RemoteRunStatus.Reconciling);
+});
+
+it('forwards unknownReason diagnostics through DshRemoteTurnEvidence into blocked recovery warnings and clears them on settlement', async () => {
+  const f = fixture();
+  const run = f.remote.beginRun('task', 'diag-run');
+  f.remote.put('gatewayRun:task', {
+    runId: 'req-diag',
+    remoteRunId: run.runId,
+    sessionKey: 'native-diag',
+    gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+  });
+  f.remote.updateRun('task', RemoteRunStatus.Reconciling);
+
+  const callOps = vi.fn()
+    .mockResolvedValueOnce({
+      status: DshRemoteTurnStatus.Unknown,
+      hasActiveRun: false,
+      unknownReason: DshRemoteTurnUnknownReason.ForeignInput,
+      foreignSourceKinds: ['plugin:other/unattested', 'plugin:other/extra'],
+    })
+    .mockResolvedValueOnce({
+      status: DshRemoteTurnStatus.Succeeded,
+      hasActiveRun: false,
+      unknownReason: DshRemoteTurnUnknownReason.ForeignInput,
+      foreignSourceKinds: ['plugin:other/should-be-omitted'],
+    });
+
+  const evidence = new DshRemoteTurnEvidence(
+    () => ({
+      remote: f.remote,
+      getSession: () => ({ claudeSessionId: DSH_SESSION_ID_PREFIX + 'native-diag' }),
+      runSessionTransaction: operation => f.remote.transaction(operation),
+    }),
+    () => ({ callOps }) as unknown as DshTypertClient,
+  );
+  f.runtime.querySessionRecovery.mockImplementation(() => evidence.query('task', 'req-diag', () => {}));
+
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const blocked = await f.service.submit({ sessionId: 'task' }, false, async () => ({ success: true }));
+    expect(blocked).toMatchObject({ recoveryRequired: true });
+    expect(warnSpy).toHaveBeenCalledWith(
+      '[SessionCommand] Blocked by pending recovery',
+      expect.objectContaining({
+        sessionId: 'task',
+        action: 'submit',
+        runId: 'diag-run',
+        snapshotStatus: DshRemoteTurnStatus.Unknown,
+        snapshotUnknownReason: DshRemoteTurnUnknownReason.ForeignInput,
+        snapshotForeignSourceKinds: ['plugin:other/unattested', 'plugin:other/extra'],
+      }),
+    );
+
+    // Settled snapshot omits unknownReason/foreignSourceKinds and clears cached diagnostics.
+    const nextSend = vi.fn(async () => ({ success: true }));
+    await expect(f.service.submit({ sessionId: 'task' }, false, nextSend)).resolves.toEqual({ success: true });
+    expect(nextSend).toHaveBeenCalledTimes(1);
+
+    // A later unrelated reconciling block without a snapshot must not log stale diagnostics.
+    warnSpy.mockClear();
+    f.remote.beginRun('task', 'next-run');
+    f.remote.updateRun('task', RemoteRunStatus.Reconciling);
+    f.runtime.querySessionRecovery.mockResolvedValueOnce(null);
+    await expect(f.service.submit({ sessionId: 'task' }, false, async () => ({ success: true })))
+      .resolves.toMatchObject({ recoveryRequired: true });
+    expect(warnSpy).toHaveBeenCalledWith(
+      '[SessionCommand] Blocked by pending recovery',
+      expect.objectContaining({
+        sessionId: 'task',
+        runId: 'next-run',
+        snapshotStatus: null,
+        snapshotUnknownReason: null,
+        snapshotForeignSourceKinds: null,
+      }),
+    );
+  } finally {
+    warnSpy.mockRestore();
+  }
 });

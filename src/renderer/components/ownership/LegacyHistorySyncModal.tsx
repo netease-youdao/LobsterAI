@@ -26,6 +26,7 @@ import { i18nService } from '../../services/i18n';
 import {
   LegacyBatchModalMode,
   ownershipBatchService,
+  resolveDefaultSyncAgentCount,
 } from '../../services/ownershipBatch';
 import { remoteSettingsService } from '../../services/remoteSettings';
 import Modal from '../common/Modal';
@@ -295,12 +296,39 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
   const primaryLabel = panel.mode === LegacyBatchModalMode.EnableCloudSync
     ? (panel.customizing
       ? selectedPrimaryLabel
-      : t('cloudSyncBatchActionEnableAndSync'))
+      : (preview && preview.eligibleSessionCount === 0 && preview.eligibleAgentCount > 0
+        ? t('cloudSyncBatchActionEnableAndSyncAgents')
+        : t('cloudSyncBatchActionEnableAndSync')))
     : (panel.customizing || panel.scope === OwnershipBatchScope.Selected
       ? selectedPrimaryLabel
       : (preview && preview.eligibleSessionCount > 0
         ? formatCount('cloudSyncBatchActionSyncAllCount', { count: formatCountNumber(preview.eligibleSessionCount) })
         : t('cloudSyncBatchActionSyncAll')));
+
+  const summary = panel.summary ?? null;
+  const isEnterpriseScope = Boolean(preview?.isEnterpriseScope ?? summary?.isEnterpriseScope);
+  const includeAnonymousAgents = panel.includeAnonymousAgents ?? !isEnterpriseScope;
+  const syncableAnonymousAgents = summary?.syncableAnonymousAgentCount
+    ?? Math.max(
+      0,
+      (summary?.syncableAgentCount ?? summary?.unassociatedAgentCount ?? 0)
+        - (summary?.syncableLocalOnlyOwnedAgentCount ?? summary?.localOnlyOwnedAgentCount ?? 0),
+    );
+  const defaultAgentsOnEnableOnly = resolveDefaultSyncAgentCount(summary, includeAnonymousAgents);
+  const showEnterpriseAnonymousAgentsToggle = isEnterpriseScope
+    && !panel.customizing
+    && (panel.scope === OwnershipBatchScope.Recent7Days || panel.scope === OwnershipBatchScope.Recent30Days)
+    && syncableAnonymousAgents > 0;
+
+  const secondaryActionKey = panel.mode === LegacyBatchModalMode.EnableCloudSync
+    ? (defaultAgentsOnEnableOnly > 0
+      ? (isEnterpriseScope && !includeAnonymousAgents
+        ? 'cloudSyncBatchActionEnableWithOwnedAgentsOnly'
+        : 'cloudSyncBatchActionEnableWithAgentsOnly')
+      : 'cloudSyncBatchActionEnableOnlyNew')
+    : (defaultAgentsOnEnableOnly > 0
+      ? 'cloudSyncBatchActionKeepLocalSyncAgents'
+      : 'cloudSyncBatchActionKeepLocal');
 
   const progressPercent = progress && progress.totalSessions > 0
     ? Math.min(100, Math.round((progress.processedSessions / progress.totalSessions) * 100))
@@ -594,6 +622,23 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
                       <ExclamationTriangleIcon className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                       <span>{t('cloudSyncBatchEnterpriseWarning')}</span>
                     </div>
+                  )}
+
+                  {showEnterpriseAnonymousAgentsToggle && (
+                    <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-border bg-surface-raised/60 p-3 text-xs leading-5 text-foreground">
+                      <input
+                        type="checkbox"
+                        checked={includeAnonymousAgents}
+                        disabled={Boolean(panel.loading || loadingItems || panel.committing || panel.recheckingRemote)}
+                        onChange={event => void ownershipBatchService.setIncludeAnonymousAgents(event.target.checked)}
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 cursor-pointer rounded border-border accent-primary"
+                      />
+                      <span>
+                        {formatCount('cloudSyncBatchEnterpriseIncludeAnonymousAgents', {
+                          count: formatCountNumber(syncableAnonymousAgents),
+                        })}
+                      </span>
+                    </label>
                   )}
 
                   {canSwitchScope && (
@@ -949,11 +994,7 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
                   onClick={() => void ownershipBatchService.enableWithoutHistory()}
                   className="rounded-lg border border-border px-4 py-2 text-sm text-foreground disabled:opacity-40"
                 >
-                  {t(
-                    panel.mode === LegacyBatchModalMode.EnableCloudSync
-                      ? 'cloudSyncBatchActionEnableOnlyNew'
-                      : 'cloudSyncBatchActionKeepLocal',
-                  )}
+                  {t(secondaryActionKey)}
                 </button>
               )}
 

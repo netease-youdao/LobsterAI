@@ -22,6 +22,7 @@ const harness = vi.hoisted(() => ({
   recheckPreview: vi.fn(async () => undefined),
   recheckRemoteInitialization: vi.fn(async () => true),
   switchScope: vi.fn(async () => undefined),
+  setIncludeAnonymousAgents: vi.fn(async () => undefined),
   buttons: [] as React.ButtonHTMLAttributes<HTMLButtonElement>[],
 }));
 
@@ -32,6 +33,21 @@ vi.mock('../../services/ownershipBatch', () => ({
     ConfirmEnableBoth: 'confirm_enable_both',
     AutoPrompt: 'auto_prompt',
     Manual: 'manual',
+  },
+  resolveDefaultSyncAgentCount: (
+    summary: {
+      isEnterpriseScope?: boolean;
+      syncableAgentCount?: number;
+      unassociatedAgentCount?: number;
+      syncableLocalOnlyOwnedAgentCount?: number;
+      localOnlyOwnedAgentCount?: number;
+    } | null | undefined,
+    includeAnonymousAgents?: boolean,
+  ) => {
+    if (!summary) return 0;
+    const includeAnon = includeAnonymousAgents ?? !summary.isEnterpriseScope;
+    if (includeAnon) return summary.syncableAgentCount ?? summary.unassociatedAgentCount ?? 0;
+    return summary.syncableLocalOnlyOwnedAgentCount ?? summary.localOnlyOwnedAgentCount ?? 0;
   },
   ownershipBatchService: {
     getSequence: () => 1,
@@ -45,6 +61,7 @@ vi.mock('../../services/ownershipBatch', () => ({
     recheckPreview: harness.recheckPreview,
     recheckRemoteInitialization: harness.recheckRemoteInitialization,
     switchScope: harness.switchScope,
+    setIncludeAnonymousAgents: harness.setIncludeAnonymousAgents,
     setCustomizing: vi.fn(),
     toggleAgentGroupSelection: vi.fn(),
     toggleAgentOnlySelection: vi.fn(),
@@ -669,5 +686,79 @@ describe('LegacyHistorySyncModal unified enable-both flow', () => {
     expect(btn30d).toBeDefined();
     btn30d?.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
     expect(harness.switchScope).toHaveBeenCalledWith(OwnershipBatchScope.Recent30Days, false);
+  });
+
+  test('renders agent-aware enable-only copy in personal space and explicit anonymous-agent opt-in checkbox in enterprise space', () => {
+    // Personal space with unsynced custom agents -> secondary action explicitly mentions Agents
+    harness.panel = {
+      mode: LegacyBatchModalMode.EnableCloudSync,
+      scope: OwnershipBatchScope.Recent7Days,
+      customizing: false,
+      includeAnonymousAgents: true,
+      selectedSessionIds: [],
+      selectedAgentIds: [],
+      loading: false,
+      committing: false,
+      summary: {
+        account: { partition: 'p-1', label: 'Alice', scopeLabel: '个人空间' },
+        accountGeneration: '1',
+        isEnterpriseScope: false,
+        unassociatedSessionCount: 5,
+        recent7DaysSessionCount: 2,
+        recent30DaysSessionCount: 5,
+        unassociatedAgentCount: 2,
+        syncableSessionCount: 5,
+        syncableAgentCount: 2,
+        syncableLocalOnlyOwnedAgentCount: 0,
+        syncableAnonymousAgentCount: 2,
+        decision: null,
+        shouldPrompt: false,
+      },
+      preview: {
+        scope: OwnershipBatchScope.Recent7Days,
+        planId: 'plan-pers',
+        planVersion: 'v1',
+        accountGeneration: '1',
+        expiresAt: Date.now() + 60_000,
+        account: { partition: 'p-1', label: 'Alice', scopeLabel: '个人空间' },
+        isEnterpriseScope: false,
+        eligible: true,
+        eligibleSessionCount: 2,
+        eligibleSubtaskCount: 0,
+        eligibleAgentCount: 2,
+        deferredAgentCount: 0,
+        skippedBusyCount: 0,
+        skippedIneligibleCount: 0,
+      },
+    };
+    const personal = renderModal();
+    expect(personal.html).toContain(i18nService.t('cloudSyncBatchActionEnableWithAgentsOnly'));
+    expect(personal.html).not.toContain('未归属自定义助手');
+
+    // Enterprise space with 1 enterprise-owned agent and 2 anonymous agents (unchecked by default)
+    harness.panel = {
+      ...harness.panel,
+      includeAnonymousAgents: false,
+      summary: {
+        ...harness.panel.summary!,
+        account: { partition: 'e-1', label: 'Alice', scopeLabel: 'ACME Corp' },
+        isEnterpriseScope: true,
+        unassociatedAgentCount: 3,
+        syncableAgentCount: 3,
+        syncableLocalOnlyOwnedAgentCount: 1,
+        syncableAnonymousAgentCount: 2,
+      },
+      preview: {
+        ...harness.panel.preview!,
+        account: { partition: 'e-1', label: 'Alice', scopeLabel: 'ACME Corp' },
+        isEnterpriseScope: true,
+        eligibleAgentCount: 1,
+      },
+    };
+    const enterprise = renderModal();
+    expect(enterprise.html).toContain(i18nService.t('cloudSyncBatchActionEnableWithOwnedAgentsOnly'));
+    expect(enterprise.html).toContain(
+      i18nService.t('cloudSyncBatchEnterpriseIncludeAnonymousAgents').replace('{count}', '2'),
+    );
   });
 });

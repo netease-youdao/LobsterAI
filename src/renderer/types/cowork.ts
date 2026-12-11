@@ -109,6 +109,7 @@ export interface CoworkMessageMetadata {
   error?: string;
   errorDetail?: CoworkErrorDetail;
   isError?: boolean;
+  recoveryRequired?: boolean;
   isStreaming?: boolean;
   isFinal?: boolean;
   isThinking?: boolean;

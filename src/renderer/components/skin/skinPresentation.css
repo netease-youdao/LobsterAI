@@ -54,6 +54,8 @@
 
 [data-skin-presentation="immersive_shell"] [data-skin-update-overlay="true"] {
   --lobster-sidebar-bg: var(--lobster-skin-canvas);
+  background-color: color-mix(in srgb, var(--lobster-skin-canvas) 92%, transparent);
+  backdrop-filter: blur(24px) saturate(1.1);
 }
 
 [data-skin-presentation="immersive_shell"][data-skin-task-search="true"] {

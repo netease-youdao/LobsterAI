@@ -35,11 +35,11 @@ const AppUpdateInteractionOverlay: React.FC<AppUpdateInteractionOverlayProps> = 
     <div
       ref={overlayRef}
       data-skin-update-overlay="true"
-      className="fixed inset-0 z-[100] flex cursor-wait flex-col bg-[var(--lobster-sidebar-bg)] outline-none dark:bg-background"
+      className="app-update-install-backdrop fixed inset-0 z-[100] flex cursor-wait flex-col outline-none"
       tabIndex={-1}
     >
       <div className="draggable h-9 w-full shrink-0" aria-hidden="true" />
-      <div className="non-draggable flex min-h-0 w-full flex-1 cursor-default items-center justify-center px-5 pb-8 pt-2">
+      <div className="non-draggable flex min-h-0 w-full flex-1 cursor-default items-center justify-center px-6 pb-16 pt-2">
         {children}
       </div>
     </div>

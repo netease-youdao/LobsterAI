@@ -189,10 +189,127 @@ describe('ownershipBatchService', () => {
     });
   });
 
-  it('enables cloud sync and dismisses prompt when choosing enableWithoutHistory', async () => {
+  it('enables cloud sync, syncs custom agent configs via AgentsOnly, and dismisses prompt when choosing enableWithoutHistory', async () => {
     await ownershipBatchService.requestEnableCloudSync();
+    previewBatch.mockResolvedValueOnce({
+      success: true,
+      data: makePreview({
+        scope: OwnershipBatchScope.AgentsOnly,
+        planId: 'plan-agents-only',
+        eligibleSessionCount: 0,
+        eligibleAgentCount: 1,
+      }),
+    });
+    commitBatch.mockResolvedValueOnce({
+      success: true,
+      data: makeCommitResult({
+        committedSessionIds: [],
+        committedAgentIds: ['writer'],
+      }),
+    });
     await ownershipBatchService.enableWithoutHistory();
     expect(harness.submitRemote).toHaveBeenCalledWith({ cloudSyncEnabled: true });
+    expect(previewBatch).toHaveBeenLastCalledWith({
+      scope: OwnershipBatchScope.AgentsOnly,
+      includeAnonymousAgents: true,
+      includeItems: false,
+    });
+    expect(commitBatch).toHaveBeenCalledWith(expect.objectContaining({ planId: 'plan-agents-only' }));
+    expect(dismissLegacyPrompt).toHaveBeenCalledWith({ accountGeneration: '1' });
+    expect(ownershipBatchService.getPanelSnapshot()).toBeNull();
+  });
+
+  it('in enterprise space, does not claim anonymous agents by default in enableWithoutHistory unless opted in', async () => {
+    getLegacySummary.mockResolvedValueOnce({
+      success: true,
+      data: makeSummary({
+        isEnterpriseScope: true,
+        unassociatedAgentCount: 2,
+        syncableAgentCount: 2,
+        syncableLocalOnlyOwnedAgentCount: 0,
+        syncableAnonymousAgentCount: 2,
+      }),
+    });
+    previewBatch.mockResolvedValueOnce({
+      success: true,
+      data: makePreview({ isEnterpriseScope: true, eligibleAgentCount: 0 }),
+    });
+    await ownershipBatchService.requestEnableCloudSync();
+    expect(ownershipBatchService.getPanelSnapshot()?.includeAnonymousAgents).toBe(false);
+
+    await ownershipBatchService.enableWithoutHistory();
+    expect(harness.submitRemote).toHaveBeenCalledWith({ cloudSyncEnabled: true });
+    expect(commitBatch).not.toHaveBeenCalled();
+    expect(dismissLegacyPrompt).toHaveBeenCalledWith({ accountGeneration: '1' });
+
+    // Opting into anonymous agents in enterprise space refreshes preview and commits AgentsOnly with includeAnonymousAgents=true
+    getLegacySummary.mockResolvedValueOnce({
+      success: true,
+      data: makeSummary({
+        isEnterpriseScope: true,
+        unassociatedAgentCount: 2,
+        syncableAgentCount: 2,
+        syncableLocalOnlyOwnedAgentCount: 0,
+        syncableAnonymousAgentCount: 2,
+      }),
+    });
+    previewBatch
+      .mockResolvedValueOnce({
+        success: true,
+        data: makePreview({ isEnterpriseScope: true, eligibleAgentCount: 0 }),
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        data: makePreview({ isEnterpriseScope: true, planId: 'plan-ent-anon', eligibleAgentCount: 2 }),
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        data: makePreview({
+          scope: OwnershipBatchScope.AgentsOnly,
+          isEnterpriseScope: true,
+          planId: 'plan-ent-agents-only',
+          eligibleSessionCount: 0,
+          eligibleAgentCount: 2,
+        }),
+      });
+    commitBatch.mockResolvedValueOnce({
+      success: true,
+      data: makeCommitResult({ committedSessionIds: [], committedAgentIds: ['writer', 'designer'] }),
+    });
+
+    await ownershipBatchService.requestEnableCloudSync();
+    await ownershipBatchService.setIncludeAnonymousAgents(true);
+    expect(previewBatch).toHaveBeenCalledWith({
+      scope: OwnershipBatchScope.Recent7Days,
+      includeAnonymousAgents: true,
+      includeItems: false,
+    });
+    await ownershipBatchService.enableWithoutHistory();
+    expect(previewBatch).toHaveBeenLastCalledWith({
+      scope: OwnershipBatchScope.AgentsOnly,
+      includeAnonymousAgents: true,
+      includeItems: false,
+    });
+    expect(commitBatch).toHaveBeenCalledWith(expect.objectContaining({ planId: 'plan-ent-agents-only' }));
+  });
+
+  it('keeps cloud sync enabled and dismisses prompt when AgentsOnly finds all agents busy or deferred', async () => {
+    await ownershipBatchService.requestEnableCloudSync();
+    previewBatch.mockResolvedValueOnce({
+      success: true,
+      data: makePreview({
+        scope: OwnershipBatchScope.AgentsOnly,
+        planId: '',
+        eligible: false,
+        eligibleSessionCount: 0,
+        eligibleAgentCount: 0,
+        skippedBusyCount: 1,
+        reason: OwnershipErrorCode.ResourceBusy,
+      }),
+    });
+    await ownershipBatchService.enableWithoutHistory();
+    expect(harness.submitRemote).toHaveBeenCalledWith({ cloudSyncEnabled: true });
+    expect(commitBatch).not.toHaveBeenCalled();
     expect(dismissLegacyPrompt).toHaveBeenCalledWith({ accountGeneration: '1' });
     expect(ownershipBatchService.getPanelSnapshot()).toBeNull();
   });
@@ -804,7 +921,7 @@ describe('ownershipBatchService', () => {
     });
   });
 
-  it('resolveDefaultBatchScope picks Recent7Days, falls back to Recent30Days, then custom selection when both are empty', () => {
+  it('resolveDefaultBatchScope picks Recent7Days, falls back to Recent30Days, keeps Recent7Days for default-syncable agents, and falls back to custom when empty', () => {
     expect(resolveDefaultBatchScope(makeSummary({ recent7DaysSessionCount: 4, recent30DaysSessionCount: 10 }))).toEqual({
       scope: OwnershipBatchScope.Recent7Days,
       customizing: false,
@@ -813,7 +930,33 @@ describe('ownershipBatchService', () => {
       scope: OwnershipBatchScope.Recent30Days,
       customizing: false,
     });
-    expect(resolveDefaultBatchScope(makeSummary({ recent7DaysSessionCount: 0, recent30DaysSessionCount: 0 }))).toEqual({
+    expect(resolveDefaultBatchScope(makeSummary({
+      recent7DaysSessionCount: 0,
+      recent30DaysSessionCount: 0,
+      unassociatedAgentCount: 2,
+      syncableAgentCount: 2,
+    }))).toEqual({
+      scope: OwnershipBatchScope.Recent7Days,
+      customizing: false,
+    });
+    expect(resolveDefaultBatchScope(makeSummary({
+      recent7DaysSessionCount: 0,
+      recent30DaysSessionCount: 0,
+      unassociatedAgentCount: 0,
+      syncableAgentCount: 0,
+    }))).toEqual({
+      scope: OwnershipBatchScope.AllLegacy,
+      customizing: true,
+    });
+    expect(resolveDefaultBatchScope(makeSummary({
+      isEnterpriseScope: true,
+      recent7DaysSessionCount: 0,
+      recent30DaysSessionCount: 0,
+      unassociatedAgentCount: 2,
+      syncableAgentCount: 2,
+      syncableLocalOnlyOwnedAgentCount: 0,
+      syncableAnonymousAgentCount: 2,
+    }))).toEqual({
       scope: OwnershipBatchScope.AllLegacy,
       customizing: true,
     });

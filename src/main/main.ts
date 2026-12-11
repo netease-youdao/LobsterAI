@@ -499,6 +499,10 @@ import {
   refreshCopilotTokenNow,
   setCopilotTokenState,
 } from './libs/copilotTokenManager';
+import {
+  enableLocalOnlyOwnedAgentsForCloudSync,
+  ensureNewSessionAgentCloudSync,
+} from './libs/cowork/agentCloudSyncOptIn';
 import { ensureContinuedSessionCloudSync } from './libs/cowork/continueCloudSyncOptIn';
 import { reserveCoworkInput } from './libs/cowork/coworkSubmissionService';
 import { historyRecoveryToken } from './libs/cowork/historyRecovery';
@@ -5846,6 +5850,31 @@ if (!gotTheLock) {
   let remoteLocalGc: RemoteLocalGc | null = null;
   let ownershipAssociations: OwnershipAssociationService | null = null;
   let ownershipBatchAssociations: OwnershipBatchAssociationService | null = null;
+  let isOwnershipClaimSupportedSync: () => boolean = () => true;
+  const notifyAgentCloudSyncCommitted = (): void => {
+    remoteBridge?.notifyAssociationChanged([]);
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+        window.webContents.send(OwnershipIpc.Changed);
+      }
+    }
+  };
+  const buildAgentCloudSyncOptInDeps = () => ({
+    store: getCoworkStore(),
+    gate: ownershipOperationGate,
+    isBusy: (resources: { sessionIds: string[] }) =>
+      resources.sessionIds.some(id => getCoworkEngineRouter().isSessionActive(id))
+      || getCoworkEngineRouter().listPendingPermissions().some(item => item.sessionId === SESSION_AGNOSTIC_PERMISSION_SESSION_ID),
+    waitingApprovalSessionIds: () => new Set(
+      getCoworkEngineRouter()
+        .listPendingPermissions()
+        .map(item => item.sessionId)
+        .filter(id => id !== SESSION_AGNOSTIC_PERMISSION_SESSION_ID),
+    ),
+    isEnterpriseScope: () => Boolean(getPersistedEnterpriseAccountContext(getStore())),
+    isOwnershipClaimSupported: () => isOwnershipClaimSupportedSync(),
+    onCommitted: () => notifyAgentCloudSyncCommitted(),
+  });
   const ownershipBootId = crypto.randomUUID();
   let ownershipAccountEpoch = 0;
   let authAccountGeneration = 0;
@@ -6498,7 +6527,15 @@ if (!gotTheLock) {
       disableRemoteBeforeInitialization(getCoworkStore().remote, owner, getServerApiBaseUrl());
       unsavedRemoteDisableKey = null;
       if (refreshRemoteIntent()) startRemoteForCurrentAccount();
-    }, controller: () => remoteSettingsController, bridge: initializeRemoteBridge, hasBridge: () => Boolean(remoteBridge), retryAccount: () => mobileAccountFence.retry() });
+    },
+    controller: () => remoteSettingsController,
+    bridge: initializeRemoteBridge,
+    hasBridge: () => Boolean(remoteBridge),
+    retryAccount: () => mobileAccountFence.retry(),
+    onCloudSyncEnabled: owner => {
+      enableLocalOnlyOwnedAgentsForCloudSync(buildAgentCloudSyncOptInDeps(), owner);
+    },
+  });
   const initializeSessionExecutionCore = (): void => {
     // Store-backed services and listeners must wait for initApp's database initialization.
     getCoworkStore().remoteCreationOwner = getCurrentRemoteOwner;
@@ -6581,6 +6618,7 @@ if (!gotTheLock) {
         );
       },
     });
+    isOwnershipClaimSupportedSync = () => ownershipClaimProbe.isSupportedSync();
     ownershipBatchAssociations = new OwnershipBatchAssociationService({
       store: getCoworkStore(),
       kv: getStore(),
@@ -11784,14 +11822,19 @@ if (!gotTheLock) {
           ensureContinuedSessionCloudSync(
             {
               store: coworkStoreInstance,
-              onCommitted: (committedSessionIds) => {
-                if (committedSessionIds.length > 0) {
+              onCommitted: (committedSessionIds, committedAgentIds) => {
+                if (committedAgentIds.length > 0) {
+                  execution?.refreshAgentVersions?.(committedAgentIds);
+                }
+                if (committedSessionIds.length > 0 || committedAgentIds.length > 0) {
                   remoteBridge?.notifyAssociationChanged(committedSessionIds);
-                  libraryIndexService?.notifySessionProjectionChanges({
-                    changedSessionIds: committedSessionIds,
-                    deletedSessionIds: [],
-                    affectedArtifactIds: [],
-                  });
+                  if (committedSessionIds.length > 0) {
+                    libraryIndexService?.notifySessionProjectionChanges({
+                      changedSessionIds: committedSessionIds,
+                      deletedSessionIds: [],
+                      affectedArtifactIds: [],
+                    });
+                  }
                 }
                 for (const window of BrowserWindow.getAllWindows()) {
                   if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
@@ -12011,7 +12054,16 @@ if (!gotTheLock) {
       }
     };
 
-  const submitStart = (options: Parameters<typeof startCoworkSession>[0], senderId?: number) => remoteSessionCommands!.submit(options, true, input => startCoworkSession(input, senderId));
+  const submitStart = (options: Parameters<typeof startCoworkSession>[0], senderId?: number) => {
+    if (!currentRemoteExecution()?.commandId && !isAuthGateBlocked()) {
+      ensureNewSessionAgentCloudSync(
+        buildAgentCloudSyncOptInDeps(),
+        options.agentId,
+        getCurrentRemoteOwner(),
+      );
+    }
+    return remoteSessionCommands!.submit(options, true, input => startCoworkSession(input, senderId));
+  };
   const submitContinue = (options: Parameters<typeof continueCoworkSession>[0], senderId?: number) => remoteSessionCommands!.submit(options, false, input => continueCoworkSession(input, senderId));
   ipcMain.handle(CoworkIpcChannel.SessionStart, (event, options) => submitStart(options, event.sender.id));
   ipcMain.handle(CoworkIpcChannel.SessionContinue, (event, options) => submitContinue({ ...options, editRequest: undefined }, event.sender.id));
@@ -15894,7 +15946,7 @@ if (!gotTheLock) {
   });
 
   ipcMain.handle(AppUpdateIpc.GetCompletedUpdate, async () => {
-    return { version: getAppUpdateCoordinator().consumeCompletedUpdateVersion() };
+    return getAppUpdateCoordinator().consumeCompletedUpdate();
   });
 
   // Installing quits the app, so the renderer asks before interrupting a

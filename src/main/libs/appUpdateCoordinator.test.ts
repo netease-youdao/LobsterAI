@@ -10,6 +10,7 @@ import {
   APP_UPDATE_URL_UNTRUSTED_ERROR,
   AppUpdateChannel,
   type AppUpdateInfo,
+  AppUpdateInstallStage,
   AppUpdateSource,
   AppUpdateStatus,
 } from '../../shared/appUpdate/constants';
@@ -822,8 +823,11 @@ describe('AppUpdateCoordinator', () => {
     const relaunched = new AppUpdateCoordinator(store);
 
     expect(relaunched.getState().status).toBe(AppUpdateStatus.Idle);
-    expect(relaunched.consumeCompletedUpdateVersion()).toBe(READY_VERSION);
-    expect(relaunched.consumeCompletedUpdateVersion()).toBeNull();
+    const completed = relaunched.consumeCompletedUpdate();
+    expect(completed.version).toBe(READY_VERSION);
+    expect(completed.info?.latestVersion).toBe(READY_VERSION);
+    expect(completed.info?.date).toBe('2026-06-10');
+    expect(relaunched.consumeCompletedUpdate()).toEqual({ version: null, info: null });
     expect(store.get(readyFileStoreKey(AppUpdateSource.Auto))).toBeUndefined();
   });
 
@@ -836,7 +840,7 @@ describe('AppUpdateCoordinator', () => {
     mocks.getVersion.mockReturnValue(READY_VERSION);
     const coordinator = new AppUpdateCoordinator(store);
 
-    expect(coordinator.consumeCompletedUpdateVersion()).toBeNull();
+    expect(coordinator.consumeCompletedUpdate()).toEqual({ version: null, info: null });
   });
 
   test('forwards the enterprise Defender-exclusion opt-out to the installer', async () => {
@@ -850,7 +854,10 @@ describe('AppUpdateCoordinator', () => {
 
     expect(mocks.installUpdate).toHaveBeenCalledWith(
       expect.any(String),
-      { noDefenderExclusion: true },
+      expect.objectContaining({
+        noDefenderExclusion: true,
+        onStageChange: expect.any(Function),
+      }),
     );
   });
 
@@ -864,8 +871,41 @@ describe('AppUpdateCoordinator', () => {
 
     expect(mocks.installUpdate).toHaveBeenCalledWith(
       expect.any(String),
-      { noDefenderExclusion: false },
+      expect.objectContaining({
+        noDefenderExclusion: false,
+        onStageChange: expect.any(Function),
+      }),
     );
+  });
+
+  test('tracks real-time installStage updates during install and clears installStage on failure', async () => {
+    const store = createStoreStub();
+    seedReadyFile(store, updatesDir, AppUpdateSource.Auto);
+    const coordinator = new AppUpdateCoordinator(store);
+    const observedStages: Array<AppUpdateInstallStage | null | undefined> = [];
+
+    mocks.installUpdate.mockImplementationOnce(async (_filePath, options) => {
+      observedStages.push(coordinator.getState().installStage);
+      options?.onStageChange?.(AppUpdateInstallStage.Relaunching);
+      observedStages.push(coordinator.getState().installStage);
+    });
+
+    const ok = await coordinator.installReadyUpdate();
+    expect(ok.success).toBe(true);
+    expect(observedStages).toEqual([
+      AppUpdateInstallStage.Installing,
+      AppUpdateInstallStage.Relaunching,
+    ]);
+
+    const failureStore = createStoreStub();
+    seedReadyFile(failureStore, updatesDir, AppUpdateSource.Auto);
+    const failingCoordinator = new AppUpdateCoordinator(failureStore);
+    mocks.installUpdate.mockRejectedValueOnce(new Error('install aborted'));
+
+    const failed = await failingCoordinator.installReadyUpdate();
+    expect(failed.success).toBe(false);
+    expect(failed.state.status).toBe(AppUpdateStatus.Ready);
+    expect(failed.state.installStage).toBeNull();
   });
 
   test('times out and aborts stalled ready-file SHA256 verification instead of hanging forever', async () => {

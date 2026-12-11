@@ -14,7 +14,7 @@ import type { CoworkImageAttachmentPayload } from '../../../shared/cowork/imageA
 import type { CoworkMessageEditRequest, CoworkMessageVersionSwitchRequest } from '../../../shared/cowork/messageEdit';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import type { CoworkSteerResponse } from '../../../shared/cowork/steer';
-import type { DshSessionIdleReason, RetainedImPlatform } from '../../../shared/dshEngine/hostConstants';
+import type { DshRemoteTurnUnknownReason, DshSessionIdleReason, RetainedImPlatform } from '../../../shared/dshEngine/hostConstants';
 import type {
   KitReference,
   ResolvedKitCapabilities,
@@ -267,6 +267,8 @@ export interface CoworkSessionRecoverySnapshot {
   runId?: string;
   hasActiveRun?: boolean;
   status: 'unknown' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
+  unknownReason?: DshRemoteTurnUnknownReason;
+  foreignSourceKinds?: string[];
   configuration?: { modelOverride: string; thinkingLevel: string };
 }
 

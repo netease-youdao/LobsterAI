@@ -43,6 +43,7 @@ export const OwnershipBatchScope = {
   AllLegacy: 'all_legacy',
   Recent7Days: 'recent_7d',
   Recent30Days: 'recent_30d',
+  AgentsOnly: 'agents_only',
   AgentTasks: 'agent_tasks',
   Selected: 'selected',
 } as const;
