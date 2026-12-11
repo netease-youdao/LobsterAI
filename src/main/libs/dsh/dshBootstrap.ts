@@ -145,7 +145,10 @@ import { executeDshScheduledTask } from './dshScheduledTurn';
 import { DshSideChatManager, type DshSideChatTurnFinishedEvent } from './dshSideChatManager';
 import { DshSubagentSessions } from './dshSubagentSessions';
 import { LocalDshSessionBindingStore } from './localDshSessionBindingStore';
-import { LocalDshSessionDeletions } from './localDshSessionDeletions';
+import {
+  isPendingMessageEditDshSession,
+  LocalDshSessionDeletions,
+} from './localDshSessionDeletions';
 
 export interface DshCompatEngineStatus {
   phase: OpenClawEnginePhase;
@@ -874,6 +877,7 @@ export class DshBootstrap {
             this.runtimeAdapter.isInternalDshSession(dshSessionId)
             || deletions.has(dshSessionId)
             || this.isArchivedMessageVersionDshSession(dshSessionId)
+            || isPendingMessageEditDshSession(this.options.db, dshSessionId)
           ),
           registerDshSessionMapping: (dshSessionId, coworkSessionId) => {
             this.runtimeAdapter.registerDshSessionMapping(dshSessionId, coworkSessionId);

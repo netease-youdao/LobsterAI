@@ -22,6 +22,7 @@ import { CoworkSessionStatusValue, desktopRequestId } from '../../../shared/cowo
 import { type CoworkGoal, CoworkGoalStatus } from '../../../shared/cowork/goal';
 import { CoworkImageAttachmentRole } from '../../../shared/cowork/imageAttachments';
 import { getCoworkLlmTrace, isValidLlmTraceId } from '../../../shared/cowork/llmTurnUsage';
+import { CoworkMessageEditPhase } from '../../../shared/cowork/messageEdit';
 import {
   type CoworkSelectedTextSnippet,
   CoworkSelectedTextSource,
@@ -44,6 +45,8 @@ import type { CoworkMessage } from '../../coworkStore';
 import { t } from '../../i18n';
 import { MediaAttachmentKind } from '../../mediaGenerationReferences';
 import { RemoteStore } from '../../remote/remoteStore';
+import { CoworkMessageEditStore } from '../coworkMessageEditStore';
+import { CoworkMessageVersionStore } from '../coworkMessageVersionStore';
 import { inLocalGoalCommand } from '../dsh/dshGoalPrompt';
 import { DshHostStoppingError } from '../dsh/dshHostManager';
 import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence, DshRemoteTurnStatus } from '../dsh/dshRemoteTurnEvidence';
@@ -6076,6 +6079,108 @@ describe('DshRuntimeAdapter', () => {
       expect(assistants[0].id).toBe(partial.id);
       expect(assistants[0].content).toBe('Full committed answer');
       expect(assistants[0].metadata).toMatchObject({ seq: 7, isStreaming: false });
+    } finally {
+      db.close();
+    }
+  });
+
+  test('recoverMessageEdit excludes and cleans up the abandoned edit fork DSH session', async () => {
+    const db = new Database(':memory:');
+    try {
+      db.exec(`
+        CREATE TABLE cowork_sessions (
+          id TEXT PRIMARY KEY,
+          claude_session_id TEXT,
+          status TEXT NOT NULL DEFAULT 'completed',
+          updated_at INTEGER NOT NULL DEFAULT 1000
+        );
+        CREATE TABLE cowork_messages (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          type TEXT NOT NULL,
+          content TEXT NOT NULL,
+          metadata TEXT,
+          created_at INTEGER NOT NULL DEFAULT 1000,
+          sequence INTEGER
+        );
+        CREATE TABLE cowork_session_capsules (
+          session_id TEXT PRIMARY KEY,
+          version INTEGER NOT NULL DEFAULT 1,
+          revision INTEGER NOT NULL DEFAULT 1,
+          capsule_json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL DEFAULT 1000,
+          last_source TEXT NOT NULL DEFAULT 'post_run',
+          last_compacted_at INTEGER
+        );
+      `);
+      const write = <T>(_sid: string, op: () => T): T => db.transaction(op)();
+      const messageEdits = new CoworkMessageEditStore(db, write);
+      const messageVersions = new CoworkMessageVersionStore(db, write);
+      db.prepare('INSERT INTO cowork_sessions (id, claude_session_id, status, updated_at) VALUES (?, ?, ?, ?)')
+        .run('cw-edit-recover', 'dsh:orig-live', 'completed', 1000);
+      db.prepare('INSERT INTO cowork_messages (id, session_id, type, content, metadata, created_at, sequence) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run('u1', 'cw-edit-recover', 'user', 'hello', null, 1001, 1);
+
+      const op = {
+        operationId: 'op-recover-1',
+        sessionId: 'cw-edit-recover',
+        sessionKey: '',
+        messageId: 'u1',
+        prompt: 'edited',
+        phase: CoworkMessageEditPhase.Prepared,
+        runId: 'run-edit-1',
+        prefixEntryIds: [],
+        dsh: { originalSessionId: 'dsh:orig-live', forkedSessionId: 'dsh:fork-abandoned' },
+      };
+      messageEdits.prepare(op);
+      messageEdits.truncate(op);
+
+      const deleteSessionFiles = vi.fn(async () => ({ ok: true }));
+      const excludeDshSession = vi.fn();
+      const markExcludedFileCleanupCompleted = vi.fn();
+      const recordLocalBinding = vi.fn();
+      const adapter = new DshRuntimeAdapter({
+        hostManager: {
+          start: vi.fn(async () => undefined),
+          isReady: vi.fn(() => true),
+          getClient: vi.fn(() => ({ onWaterfall: vi.fn(() => () => undefined) }) as unknown as DshTypertClient),
+          bindSessionContext: vi.fn(async () => ({ ok: true })),
+          deleteSessionFiles,
+        },
+        store: {
+          runSessionTransaction: <T>(fn: () => T) => fn(),
+          getSession: (id) => {
+            const row = db.prepare('SELECT id, claude_session_id, status FROM cowork_sessions WHERE id = ?')
+              .get(id) as { id: string; claude_session_id: string | null; status: 'completed' | 'idle' | 'running' | 'error' } | undefined;
+            return row
+              ? { id: row.id, title: 'Edit', cwd: '/tmp', claudeSessionId: row.claude_session_id, status: row.status, agentId: 'main' }
+              : null;
+          },
+          addMessage: vi.fn(),
+          updateMessageContent: vi.fn(),
+          updateSession: vi.fn(),
+          messageEdits,
+          messageVersions,
+        },
+      });
+      adapter.setExternalSessionSync({
+        attachClient: vi.fn(),
+        stopPassiveFollow: vi.fn(),
+        recordLocalBinding,
+        excludeDshSession,
+        markExcludedFileCleanupCompleted,
+        isDshHistoryStillReferenced: vi.fn(() => false),
+      } as unknown as Parameters<DshRuntimeAdapter['setExternalSessionSync']>[0]);
+
+      await adapter.recoverMessageEdit('cw-edit-recover', 'op-recover-1');
+
+      expect(adapter.isInternalDshSession('fork-abandoned')).toBe(true);
+      expect(recordLocalBinding).toHaveBeenCalledWith('cw-edit-recover', 'orig-live');
+      expect(excludeDshSession).toHaveBeenCalledWith('fork-abandoned', LocalDshExcludedReason.SessionDeleted, {
+        coworkSessionId: 'cw-edit-recover',
+      });
+      await vi.waitFor(() => expect(deleteSessionFiles).toHaveBeenCalledWith('fork-abandoned'));
+      expect(markExcludedFileCleanupCompleted).toHaveBeenCalledWith('fork-abandoned');
     } finally {
       db.close();
     }
