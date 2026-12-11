@@ -36,7 +36,7 @@ import { RemoteRunRecovery } from './remoteRunRecovery';
 import { remoteDiagnosticLog, remoteLogMessage } from './remoteSyncLog';
 import { captureRemoteTelemetry } from './remoteTelemetry';
 
-interface ExecutionContext { owner: RemoteOwner | null; preparedSessionId?: string; runId?: string; commandId?: string; commandType?: string; stillPermitted?: () => boolean; assertAgentBinding?: () => void; verifyFilesBeforeDispatch?: () => Promise<void> }
+interface ExecutionContext { owner: RemoteOwner | null; preparedSessionId?: string; runId?: string; commandId?: string; commandType?: string; stillPermitted?: () => boolean; assertAgentBinding?: () => void; refreshAgentVersions?: (agentIds: string[]) => void; verifyFilesBeforeDispatch?: () => Promise<void> }
 const context = new AsyncLocalStorage<ExecutionContext>();
 const inputPreparationProcessId = randomUUID();
 export const currentRemoteExecution = (): ExecutionContext | undefined => context.getStore();
@@ -804,7 +804,16 @@ export class SessionCommandService {
       if (!this.store.getAgent(agentId)?.enabled) throw remoteAgentFailure('DISABLED');
       const versions = new Map(agentIds.map(target => [target, this.store.agentOwnership.get(target)?.version]));
       const inheritedBinding = inherited?.assertAgentBinding;
-      return await context.run({ ...inherited, owner: actor, assertAgentBinding: () => {
+      const refreshAgentVersions = !inherited?.commandId
+        ? (promotedAgentIds: string[]) => {
+          for (const target of promotedAgentIds) {
+            if (versions.has(target)) {
+              versions.set(target, this.store.agentOwnership.get(target)?.version);
+            }
+          }
+        }
+        : undefined;
+      return await context.run({ ...inherited, owner: actor, ...(refreshAgentVersions ? { refreshAgentVersions } : {}), assertAgentBinding: () => {
         inheritedBinding?.();
         if (generation !== this.ownershipOptions.getGeneration?.()
           || (actor === null ? this.getOwner() !== null : !sameOwner(actor, this.getOwner()))) throw new Error('Account changed');

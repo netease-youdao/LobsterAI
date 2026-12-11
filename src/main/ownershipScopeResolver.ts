@@ -834,6 +834,7 @@ export function resolveOwnershipComponent(
   actor: RemoteOwner,
   options: {
     allowOwnedTask?: boolean;
+    allowSyncedOwnedAgent?: boolean;
     snapshot?: OwnershipEvaluationSnapshot;
     assumeOwnedSessionIds?: ReadonlySet<string>;
     scopedSessionIds?: ReadonlySet<string>;
@@ -887,10 +888,20 @@ export function resolveOwnershipComponent(
   if (!canViewAgent(agentId)) {
     throw new OwnershipAssociationError(OwnershipErrorCode.NotAvailable);
   }
+  const agentRecord = getAgent(agentId);
+  const isSyncedSameOwnerAgent = Boolean(
+    options.allowSyncedOwnedAgent
+    && agentRecord
+    && agentRecord.deletedAt === null
+    && agentRecord.ownerKind === AgentOwnerKind.Owned
+    && sameOwnerValues(agentRecord.owner, actor)
+    && agentRecord.cloudSyncEnabled,
+  );
   if (
     target.kind === OwnershipTargetKind.Agent
-    && getAgent(agentId)?.ownerKind !== AgentOwnerKind.Anonymous
+    && agentRecord?.ownerKind !== AgentOwnerKind.Anonymous
     && !isLocalOnlyAgent(agentId)
+    && !isSyncedSameOwnerAgent
   ) {
     blocked(OwnershipAssociationBlockReason.TargetNotAnonymous, suppressWarn);
   }
@@ -1098,6 +1109,14 @@ export function resolveOwnershipComponent(
     relevantRuns,
     children,
   };
+}
+
+/** Returns Agent sessions that are checked for live activity but are not being associated in this unit. */
+export function nonAssociatedAgentSessionIds(
+  resolved: Pick<ResolvedComponent, 'resources' | 'associated'>,
+): Set<string> {
+  const associatedIds = new Set(resolved.associated.map(session => session.id));
+  return new Set(resolved.resources.sessionIds.filter(id => !associatedIds.has(id)));
 }
 
 export function assertOwnershipResourcesIdle(
