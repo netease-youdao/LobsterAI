@@ -33,14 +33,17 @@ const toExcerptText = (value: string): string => collapseWhitespace(stripMarkdow
 
 const isLowSurrogate = (code: number): boolean => code >= 0xdc00 && code <= 0xdfff;
 
-/** Case-insensitive search that falls back to an exact search when lowercasing changes string length. */
+const lowerAscii = (value: string): string => value.replace(/[A-Z]/g, char => char.toLowerCase());
+
+/** Case-insensitive search with an ASCII fallback when Unicode lowercasing changes length. */
 const findHit = (text: string, query: string): number => {
   const lowerText = text.toLowerCase();
   const lowerQuery = query.toLowerCase();
   if (lowerText.length === text.length && lowerQuery.length === query.length) {
     return lowerText.indexOf(lowerQuery);
   }
-  return text.indexOf(query);
+  // SQLite LIKE folds ASCII case; doing the same keeps UTF-16 offsets stable.
+  return lowerAscii(text).indexOf(lowerAscii(query));
 };
 
 /**

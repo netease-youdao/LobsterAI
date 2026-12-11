@@ -59,4 +59,44 @@ describe('buildSearchSnippet', () => {
     expect(result.snippet).not.toMatch(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
     expect(result.snippet.slice(result.highlightStart, result.highlightStart + 6)).toBe('target');
   });
+
+  test.each([
+    { name: 'keeps the first ASCII hit after an expanding Unicode prefix', content: 'İ ABC abc', query: 'abc', hit: 'ABC', start: 2 },
+    { name: 'keeps the first ASCII hit before an expanding Unicode suffix', content: 'ABC İ abc', query: 'abc', hit: 'ABC', start: 0 },
+    { name: 'centres a long excerpt on an ASCII hit after expanding Unicode', content: `İ ${'padding '.repeat(50)}NEEDLE`, query: 'needle', hit: 'NEEDLE', start: 25 },
+    { name: 'matches ASCII after cleaning Markdown containing expanding Unicode', content: '## İ note\n\n**RESULT** value', query: '`result`', hit: 'RESULT', start: 7 },
+    { name: 'keeps UTF-16 highlight offsets after emoji and expanding Unicode', content: '😀 İ ABC', query: 'abc', hit: 'ABC', start: 5 },
+    { name: 'matches ASCII within a query that contains expanding Unicode', content: 'İ REPORT', query: 'İ report', hit: 'İ REPORT', start: 0 },
+    { name: 'keeps query punctuation literal after expanding Unicode', content: 'İ A.B+? Axbb', query: 'a.b+?', hit: 'A.B+?', start: 2 },
+  ])('$name', ({ content, query, hit, start }) => {
+    const result = buildSearchSnippet(content, query);
+    expect(result.highlightStart).toBe(start);
+    expect(result.highlightLength).toBe(hit.length);
+    expect(result.snippet.slice(result.highlightStart, result.highlightStart + result.highlightLength))
+      .toBe(hit);
+  });
+
+  test.each([
+    { name: 'keeps a missing query missing after expanding Unicode', content: 'İ unrelated', query: 'needle' },
+    { name: 'does not match only part of an expanded Unicode character', content: 'İ', query: 'i' },
+    { name: 'does not substitute an expanded spelling for a Unicode character', content: 'İ', query: 'i\u0307' },
+    { name: 'does not substitute a Unicode character for its expanded spelling', content: 'i\u0307', query: 'İ' },
+    { name: 'does not interpret literal query punctuation as a pattern', content: 'İ AxB', query: 'a.b' },
+  ])('$name', ({ content, query }) => {
+    const result = buildSearchSnippet(content, query);
+    expect(result.highlightStart).toBe(-1);
+    expect(result.highlightLength).toBe(0);
+  });
+
+  test.each([
+    { name: 'preserves exact non-ASCII matching in the length-changing fallback', content: 'İ ÉCOLE école', query: 'école', hit: 'école', start: 8 },
+    { name: 'preserves non-ASCII case matching on the length-preserving path', content: 'ÉCOLE', query: 'école', hit: 'ÉCOLE', start: 0 },
+    { name: 'preserves an exact expanding Unicode query', content: 'İ ABC', query: 'İ', hit: 'İ', start: 0 },
+  ])('$name', ({ content, query, hit, start }) => {
+    const result = buildSearchSnippet(content, query);
+    expect(result.highlightStart).toBe(start);
+    expect(result.highlightLength).toBe(hit.length);
+    expect(result.snippet.slice(result.highlightStart, result.highlightStart + result.highlightLength))
+      .toBe(hit);
+  });
 });
