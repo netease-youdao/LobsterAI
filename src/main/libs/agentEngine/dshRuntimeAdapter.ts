@@ -1212,6 +1212,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         beginPendingBinding: sourceDshSessionId => (
           this.externalSessionSync?.beginPendingBinding(sourceDshSessionId) ?? (() => undefined)
         ),
+        discardFork: (sessionId, forkedSessionId) => (
+          this.discardRetiredForkDshSession(sessionId, forkedSessionId)
+        ),
       });
     }
   }
@@ -1460,6 +1463,20 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       if (typeof oldest === 'string') this.internalDshSessionIds.delete(oldest);
       else break;
     }
+  }
+
+  private discardRetiredForkDshSession(coworkSessionId: string, dshSessionId: string): void {
+    const sid = stripDshSessionPrefix(dshSessionId).trim();
+    if (!sid) return;
+    this.trackInternalDshSessionId(sid);
+    this.externalSessionSync?.excludeDshSession(
+      sid,
+      LocalDshExcludedReason.SessionDeleted,
+      { coworkSessionId },
+    );
+    this.dshToCoworkSession.delete(sid);
+    this.liveProjectionsByDshSession.delete(sid);
+    void this.deleteRetiredDshSessionFiles(sid);
   }
 
   private async deleteRetiredDshSessionFiles(dshSessionId: string): Promise<void> {
@@ -4787,6 +4804,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       const client = this.hostManager.getClient();
 
       let replacementDshId: string | null = null;
+      let boundReplacement = false;
       const finishBinding = this.externalSessionSync?.beginRollbackBinding(dshSessionId);
       try {
         if (boundary < 0) {
@@ -4807,9 +4825,15 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           replacementDshId = forked.dshSessionId;
         }
         bindReplacement(replacementDshId);
+        boundReplacement = true;
         this.externalSessionSync?.stopPassiveFollow(dshSessionId);
         if (replacementDshId) this.externalSessionSync?.stopPassiveFollow(replacementDshId);
-      } finally { finishBinding?.(); }
+      } finally {
+        if (replacementDshId && !boundReplacement) {
+          this.discardRetiredForkDshSession(coworkSessionId, replacementDshId);
+        }
+        finishBinding?.();
+      }
 
       this.liveProjectionsByDshSession.delete(dshSessionId);
 
