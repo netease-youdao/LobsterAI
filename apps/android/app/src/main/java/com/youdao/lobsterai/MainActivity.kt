@@ -5432,7 +5432,7 @@ class MainActivity : ComponentActivity() {
                 balanceLabel = t("可用积分"), planName = profilePlanName(),
                 isFreeUser = profileContent?.subscription?.isTrial == true,
                 languageLabel = L10n.text("profile.language.title", languageStore.language),
-                privacyLabel = t("隐私与权限"), aboutLabel = t("关于我们"), logoutLabel = t("退出登录"),
+                privacyLabel = t("隐私与权限"), logoutLabel = t("退出登录"),
                 onPurchase = if (BuildConfig.SUBSCRIPTIONS_ENABLED) ({
                     purchaseReturnScreen = Screen.PROFILE
                     requireLogin(Screen.PROFILE_PURCHASE)
@@ -5446,6 +5446,7 @@ class MainActivity : ComponentActivity() {
                 onPrivacy = { recordNavigation(RLogContract.page(Screen.PROFILE_PRIVACY.name), "profile"); screen = Screen.PROFILE_PRIVACY },
                 onFeedback = { requireLogin(Screen.PROFILE_HELP) },
                 onAbout = { recordNavigation(RLogContract.page(Screen.PROFILE_ABOUT.name), "profile"); screen = Screen.PROFILE_ABOUT },
+                onVersion = { if (!openAppUpdatePage(this@MainActivity)) toast("无法打开链接") },
                 onLogout = { showLogoutConfirmation = true },
                 onAccountClosure = account?.let { current -> {
                     accountClosure.start(current)
@@ -5773,7 +5774,7 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun ProfileAboutScreen() {
-        PageScaffold(t("关于我们"), onBack = { screen = Screen.PROFILE }, centered = true, compactProfileHeader = true) { modifier ->
+        PageScaffold(L10n.text("profile.about.title", languageStore.language), onBack = { screen = Screen.PROFILE }, centered = true, compactProfileHeader = true) { modifier ->
             Column(modifier.background(profileCanvas()), horizontalAlignment = Alignment.CenterHorizontally) {
                 Column(
                     Modifier.weight(1f).verticalScroll(rememberScrollState()).navigationContentInset().padding(horizontal = 16.dp),
