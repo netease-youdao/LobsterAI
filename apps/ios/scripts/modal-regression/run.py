@@ -25,6 +25,8 @@ for name in ['Harness.swift', 'ModalUITests.swift']:
     shutil.copy(Path(__file__).with_name(name), root)
 for folder in ['zh-Hans.lproj', 'en.lproj', 'Assets.xcassets']:
     shutil.copytree(repo / 'LobsterAI' / folder, root / folder)
+shutil.copytree(args.internal_root / 'Resources/LoginAssets.xcassets/NetEaseEmployee.imageset',
+                root / 'Assets.xcassets/NetEaseEmployee.imageset')
 native = args.internal_root / 'Sources/NativeLogin'
 shutil.copy(native / 'NativeLoginViewController.swift', root)
 account = (native / 'LobsterNativeAccount.swift').read_text()

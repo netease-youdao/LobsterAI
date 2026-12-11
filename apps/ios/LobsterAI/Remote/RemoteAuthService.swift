@@ -94,6 +94,19 @@ final class RemoteAuthService: RemoteAuthenticating {
     }
 
     private func createSession(for user: LoginUser, stamp: Int, mayRefreshAccount: Bool) {
+        if user.usesBrowserSession {
+            guard let accountRefresh else { finish(.failure(AccountSessionRefreshError.expired), stamp: stamp); return }
+            // The refresh token was rejected or is missing. Return to the app login gate.
+            accountRefresh.refreshAccountSession(for: user) { [weak self] result in
+                self?.onMain {
+                    switch result {
+                    case .failure(let error): self?.finish(.failure(error), stamp: stamp)
+                    case .success: self?.finish(.failure(AccountSessionRefreshError.expired), stamp: stamp)
+                    }
+                }
+            }
+            return
+        }
         api.post(path: "/api/auth/callback", body: RemoteAuthCallbackRequest(username: String(user.displayName.prefix(100)))) {
             [weak self] (result: Result<RemoteAuthCallbackData, RemoteAPIError>) in
             guard let self, self.generation == stamp else { return }
@@ -165,7 +178,10 @@ final class RemoteAuthService: RemoteAuthenticating {
     private func onMain(_ block: @escaping () -> Void) {
         if Thread.isMainThread { block() } else { DispatchQueue.main.async(execute: block) }
     }
+    static func browserOwnerKey(_ id: String) -> String { "browser:" + id }
+
     static func ownerKey(for user: LoginUser) -> String {
-        user.ydUserID.flatMap { $0.isEmpty ? nil : $0 } ?? user.userID
+        if user.usesBrowserSession { return browserOwnerKey(user.userID) }
+        return user.ydUserID.flatMap { $0.isEmpty ? nil : $0 } ?? user.userID
     }
 }

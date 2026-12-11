@@ -73,9 +73,16 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         open url: URL,
         options: [UIApplication.OpenURLOptionsKey: Any] = [:]
     ) -> Bool {
+        Self.handleIncomingURL(url)
+    }
+
+    @discardableResult
+    static func handleIncomingURL(_ url: URL) -> Bool {
         guard UserDefaults.standard.bool(forKey: InstallationConsent.key) else { return false }
         #if canImport(LobsterNativeLogin)
-        return LobsterNativeTelemetry.handleURL(url)
+        // Also initializes the host's session storage bridge on a cold launch.
+        _ = LoginClient.shared
+        return LobsterNativeAccount.shared.handleBrowserCallback(url) || LobsterNativeTelemetry.handleURL(url)
         #else
         return false
         #endif
@@ -144,12 +151,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     private func handleURLs(_ contexts: Set<UIOpenURLContext>) {
-        guard UserDefaults.standard.bool(forKey: InstallationConsent.key) else { return }
-        #if canImport(LobsterNativeLogin)
-        for context in contexts {
-            _ = LobsterNativeTelemetry.handleURL(context.url)
-        }
-        #endif
+        for context in contexts { AppDelegate.handleIncomingURL(context.url) }
     }
 }
 

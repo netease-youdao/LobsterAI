@@ -26,6 +26,11 @@
 "login.error.code" = "请输入正确的验证码。";
 "login.error.phone" = "请输入正确的手机号。";
 "login.method.subtitle" = "百万用户都喜欢的办公 Agent";
+"login.method.other" = "其他登录方式";
+"login.method.employee" = "网易员工登录";
+"login.employee.cancel" = "取消等待登录";
+"login.employee.confirmAccount" = "使用员工账号 %@ 登录 LobsterAI？";
+"login.employee.failed" = "未能完成员工认证，请重试。";
 "login.method.phone" = "手机号登录";
 "login.capability.app.title" = "应用开发";
 "login.capability.app.summary" = "一句需求，做出能用的应用";
