@@ -4259,7 +4259,6 @@ class MainActivity : AdaptiveOrientationActivity() {
                     },
                 state = state,
                 contentPadding = PaddingValues(top = topInset + 12.dp, bottom = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
                 content = content,
             )
             if (settling) Box(Modifier.matchParentSize().background(conversationPageSurface())
@@ -4655,7 +4654,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                             retry = { cloudHistoryAction("retry", "cloud_detail"); error = null; retry++ })
                     }
                 }
-                items(timeline, key = { it.key }) { timelineEntry ->
+                itemsIndexed(timeline, key = { _, it -> it.key }) { index, timelineEntry ->
+                    val (rowTop, rowBottom) = ConversationMessageSpacing.cloudRowSpacing(timeline, index)
                     val render: @Composable (CloudTimelineRow) -> Unit = { entry ->
                         val row = entry.item
                         when (entry.section) {
@@ -4722,16 +4722,18 @@ class MainActivity : AdaptiveOrientationActivity() {
                         "artifacts" -> GeneratedFiles(listOf(row), "")
                         }
                     }
-                    if (timelineEntry.section == "process") {
-                        var expanded by rememberSaveable(id, timelineEntry.key) { mutableStateOf(false) }
-                        ActivityGroupContent(RemoteActivityPresentation.completedProcessTitle(timelineEntry.timestamps, languageStore.language), false, null, expanded, { expanded = !expanded }) {
-                            timelineEntry.folded.forEach { child -> androidx.compose.runtime.key(child.key) { render(child) } }
-                        }
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            render(timelineEntry)
-                            if (timelineEntry == statusRow && currentRun != null) {
-                                CloudRunStatus(currentRun, rows, ws)
+                    Box(Modifier.fillMaxWidth().padding(top = rowTop, bottom = rowBottom)) {
+                        if (timelineEntry.section == "process") {
+                            var expanded by rememberSaveable(id, timelineEntry.key) { mutableStateOf(false) }
+                            ActivityGroupContent(RemoteActivityPresentation.completedProcessTitle(timelineEntry.timestamps, languageStore.language), false, null, expanded, { expanded = !expanded }) {
+                                timelineEntry.folded.forEach { child -> androidx.compose.runtime.key(child.key) { render(child) } }
+                            }
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(ConversationMessageSpacing.ResponseSectionGap)) {
+                                render(timelineEntry)
+                                if (timelineEntry == statusRow && currentRun != null) {
+                                    CloudRunStatus(currentRun, rows, ws)
+                                }
                             }
                         }
                     }
@@ -4744,7 +4746,13 @@ class MainActivity : AdaptiveOrientationActivity() {
                             } else null
                             val failure = older.runFailure()
                             if (failure != null || fallbackCredits != null) {
-                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Column(
+                                    Modifier.fillMaxWidth().padding(
+                                        top = ConversationMessageSpacing.DefaultTop,
+                                        bottom = ConversationMessageSpacing.DefaultBottom,
+                                    ),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
                                     failure?.let { CloudFailureNotice(it, listOf(id, older.field("id"), older.field("attemptId")), historical = true) }
                                     fallbackCredits?.let { CloudTurnCreditsLabel(it) }
                                 }
@@ -4758,7 +4766,13 @@ class MainActivity : AdaptiveOrientationActivity() {
                 val showCurrentRunStatus = currentRun != null && currentRun.field("status") != "succeeded" && statusRow == null
                 if (showCurrentRunStatus || currentRunFallbackCredits != null) {
                     item {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(
+                                top = ConversationMessageSpacing.DefaultTop,
+                                bottom = ConversationMessageSpacing.DefaultBottom,
+                            ),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
                             if (showCurrentRunStatus) {
                                 currentRun?.let { CloudRunStatus(it, rows, ws) }
                             }
@@ -4779,9 +4793,15 @@ class MainActivity : AdaptiveOrientationActivity() {
                     }
                 }
                 if (activeRunId in imagePanels) item(key = "image/" + activeRunId) { activeRunId?.let { imagePanel(it) } }
-                if (unassignedFiles.isNotEmpty()) item(key = "unassignedFiles") { GeneratedFiles(unassignedFiles, "") }
+                if (unassignedFiles.isNotEmpty()) item(key = "unassignedFiles") {
+                    Box(Modifier.padding(top = ConversationMessageSpacing.DefaultTop, bottom = ConversationMessageSpacing.DefaultBottom)) {
+                        GeneratedFiles(unassignedFiles, "")
+                    }
+                }
                 if (ws.snapshot != null) error?.let { text -> item {
-                    CloudInlineRetry(text) { cloudHistoryAction("retry", "cloud_detail"); retryRead?.invoke() ?: run { retry++ } }
+                    Box(Modifier.padding(top = ConversationMessageSpacing.DefaultTop, bottom = ConversationMessageSpacing.DefaultBottom)) {
+                        CloudInlineRetry(text) { cloudHistoryAction("retry", "cloud_detail"); retryRead?.invoke() ?: run { retry++ } }
+                    }
                 } }
                 item(key = "cloud.timeline.bottom") { Spacer(Modifier.height(1.dp)) }
             }
@@ -7738,9 +7758,9 @@ class MainActivity : AdaptiveOrientationActivity() {
                         remoteProjectionWaitReason != RemoteDetailReadWait.VERIFYING_STATE)
                 }
                 if (networkAvailable && activityInterruption == null) remoteMessagesError?.let { message -> item {
-                    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Column(Modifier.fillMaxWidth().padding(bottom = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         RemoteConnectivityBanner(message)
-                        RemoteReloadButton(Modifier.padding(vertical = 12.dp),
+                        RemoteReloadButton(Modifier.padding(top = 12.dp),
                             enabled = !remoteMessagesLoading, action = ::refreshRemoteMessages)
                     }
                 } }
@@ -7754,9 +7774,13 @@ class MainActivity : AdaptiveOrientationActivity() {
                         style = LobsterTypography.Body)
                 }
                 items(entries, key = { it.key }) { entry ->
+                    val followedByFooter = stoppedAnchor != null && entry == lastTranscriptEntry
                     when (entry) {
                         is RemoteConversationEntry.PendingUser -> ConversationUserBubble(entry.text, entry.sessionId,
-                            modifier = Modifier.padding(top = 18.dp, bottom = 14.dp)) {
+                            modifier = Modifier.padding(
+                                top = ConversationMessageSpacing.UserTop,
+                                bottom = if (followedByFooter) MessageFooterLayout.ContentSpacing else ConversationMessageSpacing.UserBottom,
+                            )) {
                             if (entry.attachmentCount > 0) {
                                 if (entry.text.isEmpty()) Text("已添加 ${entry.attachmentCount} 个附件", style = LobsterTypography.Body)
                                 else RemoteIconText(LobsterIconName.Paperclip, "${entry.attachmentCount} 个附件", catalogSecondaryText())
@@ -7766,17 +7790,27 @@ class MainActivity : AdaptiveOrientationActivity() {
                             entry.notice.previous.name, entry.notice.next.name,
                             modelChangeTipId == entry.notice.id,
                             onDismiss = { modelChangeTipId = null },
-                            modifier = Modifier.padding(top = 10.dp, bottom = 14.dp),
+                            modifier = Modifier.padding(
+                                top = ConversationMessageSpacing.ModelChangeTop,
+                                bottom = ConversationMessageSpacing.ModelChangeBottom,
+                            ),
                         )
-                        is RemoteConversationEntry.Message -> RemoteConversationMessage(
-                            entry.value,
-                            session.id,
-                            responseIsActive = allowsLiveActivity && RemoteActivityPresentation.isActive(
-                                listOf(entry.value), session, latestActivityUser, continuation),
-                            activityAvailable = allowsLiveActivity,
-                            artifacts = RemoteConversationArtifacts.blocks(listOf(entry.value)),
-                        )
-                        is RemoteConversationEntry.Response -> Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        is RemoteConversationEntry.Message -> {
+                            val role = if (entry.value.isReference) null else entry.value.role
+                            RemoteConversationMessage(
+                                entry.value,
+                                session.id,
+                                modifier = Modifier.padding(
+                                    top = ConversationMessageSpacing.top(role),
+                                    bottom = if (followedByFooter) MessageFooterLayout.ContentSpacing else ConversationMessageSpacing.bottom(role),
+                                ),
+                                responseIsActive = allowsLiveActivity && RemoteActivityPresentation.isActive(
+                                    listOf(entry.value), session, latestActivityUser, continuation),
+                                activityAvailable = allowsLiveActivity,
+                                artifacts = RemoteConversationArtifacts.blocks(listOf(entry.value)),
+                            )
+                        }
+                        is RemoteConversationEntry.Response -> {
                             val responseBlocks = entry.values.flatMap { owner -> owner.blocks.map { RemoteResponseBlock(owner.id, it) } }
                             val terminalNotice = entry == lastTranscriptEntry &&
                                 statusNotice?.concludes(entry.values, latestActivityUser) == true
@@ -7784,75 +7818,109 @@ class MainActivity : AdaptiveOrientationActivity() {
                             val live = allowsLiveActivity && inProgress
                             val sections = RemoteActivityLayout.sections(entry.values)
                             val partition = RemoteActivityLayout.partition(sections, inProgress, remoteTools, terminalNotice)
-                            val render: @Composable (List<RemoteResponseSection>) -> Unit = { displayed ->
-                                displayed.forEach { section ->
-                                    androidx.compose.runtime.key(section.key) {
-                                        if (section.activity) {
-                                            RemoteActivityWindow(section, responseBlocks, entry.values, session.id,
-                                                inProgress && section.key == sections.lastOrNull()?.key, live)
-                                        } else if (section.blocks.isEmpty()) {
-                                            section.message?.let { RemoteConversationMessage(it, session.id, showFooter = false,
-                                                responseIsActive = live, activityAvailable = allowsLiveActivity) }
-                                        } else section.blocks.forEach { row ->
-                                            val owner = entry.values.first { it.id == row.messageId }
-                                            RemoteReplyBlock(owner, row.block, session.id, responseBlocks = responseBlocks)
+                            val artifacts = RemoteConversationArtifacts.blocks(entry.values)
+                            val footerMessage = RemoteActivityLayout.footerMessage(partition.visible, inProgress)
+                            val footerCopyText = footerMessage?.let(RemoteConversationTimeline::copyText).orEmpty()
+                            val showsTrailingFooter = footerMessage != null && footerCopyText.isNotEmpty()
+                            val trailingNonActivityKey = partition.visible.lastOrNull { !it.activity }?.key
+                            Column(
+                                Modifier.fillMaxWidth().padding(
+                                    top = ConversationMessageSpacing.AssistantTop,
+                                    bottom = if (followedByFooter) MessageFooterLayout.ContentSpacing else ConversationMessageSpacing.AssistantBottom,
+                                ),
+                                verticalArrangement = Arrangement.spacedBy(ConversationMessageSpacing.ResponseSectionGap),
+                            ) {
+                                val render: @Composable (List<RemoteResponseSection>, Boolean) -> Unit = { displayed, folded ->
+                                    displayed.forEach { section ->
+                                        androidx.compose.runtime.key(section.key) {
+                                            if (section.activity) {
+                                                RemoteActivityWindow(section, responseBlocks, entry.values, session.id,
+                                                    inProgress && section.key == sections.lastOrNull()?.key, live)
+                                            } else if (section.blocks.isEmpty()) {
+                                                section.message?.let { RemoteConversationMessage(it, session.id, showFooter = false,
+                                                    responseIsActive = live, activityAvailable = allowsLiveActivity) }
+                                            } else {
+                                                val hasImmediateFooter = !folded && showsTrailingFooter && artifacts.isEmpty() && section.key == trailingNonActivityKey
+                                                Column(
+                                                    Modifier.fillMaxWidth().padding(
+                                                        top = ConversationMessageSpacing.AssistantContentVertical,
+                                                        bottom = if (hasImmediateFooter) 0.dp else ConversationMessageSpacing.AssistantContentVertical,
+                                                    ),
+                                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                                ) {
+                                                    section.blocks.forEach { row ->
+                                                        val owner = entry.values.first { it.id == row.messageId }
+                                                        RemoteReplyBlock(owner, row.block, session.id, responseBlocks = responseBlocks)
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            if (partition.folded.isNotEmpty()) RemoteCompletedProcess(
-                                "activity:${entry.key}:completed",
-                                title = RemoteActivityPresentation.completedProcessTitle(
-                                    RemoteActivityPresentation.turnDates(entry.values, remoteTools, remoteMessages), languageStore.language, terminalNotice),
-                                onExpansionChanged = { expanded ->
-                                    preservesProcessExpansionPosition = expanded
-                                    processLayoutGeneration++
-                                },
-                            ) { render(partition.folded) }
-                            render(partition.visible)
-                            val artifacts = RemoteConversationArtifacts.blocks(entry.values)
-                            // Reuse the original message for full-answer copy/model metadata and file actions.
-                            if (artifacts.isNotEmpty()) RemoteArtifactBlockCards(session.id, artifacts, entry.values.last().body, entry.values.map { it.id }.toSet())
-                            RemoteActivityLayout.footerMessage(partition.visible, inProgress)?.let { last ->
-                                RemoteConversationMessage(last, session.id, responseBlocks = responseBlocks,
-                                    suppressedBlocks = last.blocks.map { RemoteResponseBlock(last.id, it) }.toSet(),
-                                    responseIsActive = inProgress, activityAvailable = false,
-                                    remoteUsage = if (stoppedNotice?.concludes(entry.values, latestActivityUser) == true)
-                                        RemoteTaskCredits.responseUsage(entry.values, remoteTurnCredits) else null)
-                            }
-                            if (live) {
-                                val tail = sections.lastOrNull()
-                                val lastBlock = tail?.blocks?.lastOrNull()?.block
-                                val tool = lastBlock?.toolCallId?.let { id -> remoteTools.firstOrNull { it.id == id } }
-                                val liveLabel = when {
-                                    tail == null || tail.blocks.lastOrNull()?.block?.type == "thinking" -> "正在思考"
-                                    !tail.activity && tail.blocks.any { it.block.type in setOf("text", "markdown") } -> "正在生成回复"
-                                    lastBlock?.type == "tool_input" && (lastBlock.toolName ?: tool?.name) == "ask_user_question" &&
-                                        RemoteActivityPresentation.isToolActive(lastBlock, responseBlocks.firstOrNull {
-                                            it.block.type == "tool_output" && it.block.toolCallId == lastBlock.toolCallId
-                                        }?.block, tool, true) -> "正在准备提问"
-                                    else -> RemoteActivityPresentation.header(responseBlocks.map { it.block }, entry.values,
-                                        remoteTools, true, "正在处理")
+                                if (partition.folded.isNotEmpty()) RemoteCompletedProcess(
+                                    "activity:${entry.key}:completed",
+                                    title = RemoteActivityPresentation.completedProcessTitle(
+                                        RemoteActivityPresentation.turnDates(entry.values, remoteTools, remoteMessages), languageStore.language, terminalNotice),
+                                    onExpansionChanged = { expanded ->
+                                        preservesProcessExpansionPosition = expanded
+                                        processLayoutGeneration++
+                                    },
+                                ) { render(partition.folded, true) }
+                                render(partition.visible, false)
+                                // Reuse the original message for full-answer copy/model metadata and file actions.
+                                if (artifacts.isNotEmpty()) RemoteArtifactBlockCards(session.id, artifacts, entry.values.last().body, entry.values.map { it.id }.toSet())
+                                if (showsTrailingFooter) {
+                                    ConversationMessageFooter(
+                                        checkNotNull(footerMessage),
+                                        footerCopyText,
+                                        usage = (if (stoppedNotice?.concludes(entry.values, latestActivityUser) == true)
+                                            RemoteTaskCredits.responseUsage(entry.values, remoteTurnCredits) else null)
+                                            ?: remoteTurnCredits[footerMessage.id],
+                                        modifier = Modifier.padding(bottom = ConversationMessageSpacing.AssistantContentVertical),
+                                    )
                                 }
-                                RemoteActiveProcessIndicator(liveLabel)
+                                if (live) {
+                                    val tail = sections.lastOrNull()
+                                    val lastBlock = tail?.blocks?.lastOrNull()?.block
+                                    val tool = lastBlock?.toolCallId?.let { id -> remoteTools.firstOrNull { it.id == id } }
+                                    val liveLabel = when {
+                                        tail == null || tail.blocks.lastOrNull()?.block?.type == "thinking" -> "正在思考"
+                                        !tail.activity && tail.blocks.any { it.block.type in setOf("text", "markdown") } -> "正在生成回复"
+                                        lastBlock?.type == "tool_input" && (lastBlock.toolName ?: tool?.name) == "ask_user_question" &&
+                                            RemoteActivityPresentation.isToolActive(lastBlock, responseBlocks.firstOrNull {
+                                                it.block.type == "tool_output" && it.block.toolCallId == lastBlock.toolCallId
+                                            }?.block, tool, true) -> "正在准备提问"
+                                        else -> RemoteActivityPresentation.header(responseBlocks.map { it.block }, entry.values,
+                                            remoteTools, true, "正在处理")
+                                    }
+                                    RemoteActiveProcessIndicator(liveLabel)
+                                }
                             }
-
                         }
-                        is RemoteConversationEntry.Tools -> RemoteToolGroup(entry)
+                        is RemoteConversationEntry.Tools -> Box(
+                            Modifier.padding(
+                                top = ConversationMessageSpacing.DefaultTop,
+                                bottom = ConversationMessageSpacing.DefaultBottom,
+                            ),
+                        ) { RemoteToolGroup(entry) }
                     }
-                    if (stoppedAnchor != null && entry == lastTranscriptEntry) {
-                        val copyText = if (stoppedAnchor.role == "assistant") RemoteConversationTimeline.copyText(stoppedAnchor) else ""
-                        ConversationMessageFooter(stoppedAnchor, copyText, timestamp = session.runFinishedAt ?: stoppedAnchor.createdAt,
-                            model = stoppedAnchor.modelDisplayName ?: latestActivityUser?.modelDisplayName,
-                            usage = latestActivityUser?.turnUsage)
+                    if (followedByFooter) {
+                        val anchor = checkNotNull(stoppedAnchor)
+                        val copyText = if (anchor.role == "assistant") RemoteConversationTimeline.copyText(anchor) else ""
+                        ConversationMessageFooter(anchor, copyText, timestamp = session.runFinishedAt ?: anchor.createdAt,
+                            model = anchor.modelDisplayName ?: latestActivityUser?.modelDisplayName,
+                            usage = latestActivityUser?.turnUsage,
+                            modifier = Modifier.padding(bottom = ConversationMessageSpacing.NoticeVertical))
                     }
                 }
                 optimistic?.let { pending ->
                     if (pendingCreate && !activityPaused && remoteMessages.none { !it.isReference && it.role == "assistant" }) {
                         item(key = "optimistic-loading-${pending.sessionId}") {
-                            RemoteActiveProcessIndicator(waitingForFirstOutput = true, awaitingRunStart = pending.commandId == null,
-                                awaitingRunStartLabel = "正在创建会话…", progress = activitySignature, animating = allowsLiveActivity,
-                                statusOverride = remoteHomeSubmissionStatus?.takeIf { '%' in it } ?: deliveryLabel)
+                            Box(Modifier.padding(top = ConversationMessageSpacing.LoadingTop, bottom = ConversationMessageSpacing.LoadingBottom)) {
+                                RemoteActiveProcessIndicator(waitingForFirstOutput = true, awaitingRunStart = pending.commandId == null,
+                                    awaitingRunStartLabel = "正在创建会话…", progress = activitySignature, animating = allowsLiveActivity,
+                                    statusOverride = remoteHomeSubmissionStatus?.takeIf { '%' in it } ?: deliveryLabel)
+                            }
                         }
                     }
                 }
@@ -7865,14 +7933,17 @@ class MainActivity : AdaptiveOrientationActivity() {
                     }
                 }
                 if (showContinuationProgress) item(key = "optimistic-continuation-loading-${session.id}") {
-                    RemoteActiveProcessIndicator(waitingForFirstOutput = true, progress = activitySignature, animating = allowsLiveActivity)
+                    Box(Modifier.padding(top = ConversationMessageSpacing.LoadingTop, bottom = ConversationMessageSpacing.LoadingBottom)) {
+                        RemoteActiveProcessIndicator(waitingForFirstOutput = true, progress = activitySignature, animating = allowsLiveActivity)
+                    }
                 }
                 // Keep control feedback below the current turn, including local
                 // placeholders that have not reached the server message list yet.
                 if (statusNotice != null && stoppedNotice == null && currentRun?.status != "reconciling" && !isStoppingRun) {
                     item(key = "run-status-notice") {
                         RemoteConversationStatusNotice(L10n.source(statusNotice.title),
-                            L10n.source(statusNotice.detail.orEmpty()), informational = statusNotice.informational)
+                            L10n.source(statusNotice.detail.orEmpty()), informational = statusNotice.informational,
+                            modifier = Modifier.padding(vertical = ConversationMessageSpacing.NoticeVertical))
                     }
                 }
                 if (!isOptimisticCreate) {
@@ -7883,11 +7954,13 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 detail = L10n.source("可重试停止，输入内容已保留。"),
                                 actionTitle = L10n.source("重试停止"),
                                 action = if (canStopRun) ::cancelRemoteCurrentRun else null,
+                                modifier = Modifier.padding(vertical = ConversationMessageSpacing.NoticeVertical),
                             )
                         }
                         isStoppingRun -> item(key = "task-control-notice") {
                             RemoteConversationStatusNotice(L10n.source("正在停止当前任务"),
-                                L10n.source("草稿已保留，请稍候。"), informational = true)
+                                L10n.source("草稿已保留，请稍候。"), informational = true,
+                                modifier = Modifier.padding(vertical = ConversationMessageSpacing.NoticeVertical))
                         }
                         // Sending and receipt reconciliation temporarily disable input; they are not failures.
                         showUnavailableControlNotice -> item(key = "task-control-notice") {
@@ -7895,9 +7968,11 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 RemoteConversationStatusNotice(t("电脑未开启手机远程控制"),
                                     t("当前仅开启云端同步，草稿已保留。请在电脑端 LobsterAI 点击左下角“连接手机”并开启“允许手机连接此电脑”，或在“设置 → 设备管理”中开启。"),
                                     actionTitle = t(if (remoteLoading) "刷新中…" else "刷新状态"),
-                                    action = if (remoteLoading) null else ({ refreshRemoteDevices() }))
+                                    action = if (remoteLoading) null else ({ refreshRemoteDevices() }),
+                                    modifier = Modifier.padding(vertical = ConversationMessageSpacing.NoticeVertical))
                             } else {
-                                RemoteConversationStatusNotice(t("当前会话暂不可控制"), t("草稿已保留，请稍后重试。"))
+                                RemoteConversationStatusNotice(t("当前会话暂不可控制"), t("草稿已保留，请稍后重试。"),
+                                    modifier = Modifier.padding(vertical = ConversationMessageSpacing.NoticeVertical))
                             }
                         }
                     }
@@ -7907,7 +7982,9 @@ class MainActivity : AdaptiveOrientationActivity() {
                     RemotePendingSendNotice(pending, remotePendingLabel(pending))
                 } }
                 if (desktopWait && waitDeferred) item(key = "reopen-wait") {
-                    PromptReopenRow(t("任务正在等待确认"), LobsterIconName.Shield) { waitDeferred = false }
+                    Box(Modifier.padding(vertical = ConversationMessageSpacing.NoticeVertical)) {
+                        PromptReopenRow(t("任务正在等待确认"), LobsterIconName.Shield) { waitDeferred = false }
+                    }
                 }
                 // Match iOS: tool history belongs to each response's process disclosure.
                 // A tools pagination cursor must not add a separate conversation footer.
@@ -8095,6 +8172,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     @Composable
     private fun RemoteConversationMessage(
         message: RemoteMessageItem, sessionId: String, showFooter: Boolean = true,
+        modifier: Modifier = Modifier,
         responseHasTerminalContent: Boolean = RemoteConversationTimeline.hasTerminalResponseContent(message),
         responseBlocks: List<RemoteResponseBlock> = message.blocks.map { RemoteResponseBlock(message.id, it) },
         suppressedBlocks: Set<RemoteResponseBlock> = emptySet(),
@@ -8113,14 +8191,14 @@ class MainActivity : AdaptiveOrientationActivity() {
             val separator = if (textBlocks.any { it.isDesktopQuote }) "\n\n" else "\n"
             val visibleText = textBlocks.mapNotNull { it.text?.takeIf(String::isNotBlank) }.joinToString(separator)
                 .ifBlank { if (attachments.isEmpty()) message.body else "" }.trim()
-            ConversationUserBubble(visibleText, message.id, Modifier.padding(vertical = 4.dp), textBlocks = if (desktopActions) textBlocks else emptyList()) {
+            ConversationUserBubble(visibleText, message.id, modifier, textBlocks = if (desktopActions) textBlocks else emptyList()) {
                 userAttachments?.invoke()
                 attachments.forEach { attachment -> RemoteUserAttachment(attachment, sessionId, message.id) }
                 if (activityAvailable && responseIsActive && message.status == "streaming") RemoteGeneratingLabel()
             }
             return
         }
-        Column(Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        Column(modifier.fillMaxWidth().padding(vertical = ConversationMessageSpacing.AssistantContentVertical),
             verticalArrangement = Arrangement.spacedBy(MessageFooterLayout.ContentSpacing)) {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (message.isReference) {
@@ -8182,8 +8260,9 @@ class MainActivity : AdaptiveOrientationActivity() {
         message: RemoteMessageItem, copyText: String, usage: RemoteTurnUsage?,
         timestamp: String = message.createdAt, model: String? = message.modelDisplayName,
         desktopActions: Boolean = true, onCloudShare: (() -> Unit)? = null, cloudCredits: TurnCreditsDisplay? = null,
+        modifier: Modifier = Modifier,
     ) {
-        Row(Modifier.fillMaxWidth().padding(top = MessageFooterLayout.TopPadding), verticalAlignment = Alignment.CenterVertically) {
+        Row(modifier.fillMaxWidth().padding(top = MessageFooterLayout.TopPadding), verticalAlignment = Alignment.CenterVertically) {
             if (RemoteSessionReadState.instant(timestamp) != null) {
                 Text(RemoteConversationTimeline.messageTime(timestamp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant, style = LobsterTypography.Caption, maxLines = 1)
