@@ -157,4 +157,25 @@ describe('historical phone input snapshots for another target', () => {
     expect(f.store.get<any>('desktopAsset:message:0')).toMatchObject({ availability: 'ready', uploadedAsset: { assetId: 'new-asset' } });
     expect(fs.existsSync(f.source)).toBe(true); expect(f.store.get(f.key)).toEqual(f.prepared);
   });
+
+  it('skips scanning cowork_messages when no inputPreparation records exist and ignores local-only user messages', () => {
+    const f = fixture();
+    f.store.transaction(() => {
+      const insert = f.db.prepare('INSERT INTO cowork_messages VALUES (?,?,?,?,?,?,?)');
+      for (let i = 0; i < 300; i++) {
+        insert.run(`local-${i}`, 'session', 'user', 'local prompt', '{}', i + 2, i + 2);
+      }
+    });
+    expect(materializeRemotePreparedInputSources(f.store, owner, 'device-b')).toBe(1);
+
+    f.db.prepare("DELETE FROM remote_state WHERE key LIKE 'inputPreparation:%' OR key LIKE 'desktopInputRun:%'").run();
+    const prepare = f.db.prepare.bind(f.db);
+    let scannedMessages = false;
+    f.db.prepare = ((sql: string) => {
+      if (sql.includes('cowork_messages')) scannedMessages = true;
+      return prepare(sql);
+    }) as typeof f.db.prepare;
+    expect(materializeRemotePreparedInputSources(f.store, owner, 'device-b')).toBe(0);
+    expect(scannedMessages).toBe(false);
+  });
 });

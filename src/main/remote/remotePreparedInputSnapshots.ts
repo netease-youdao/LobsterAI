@@ -73,12 +73,19 @@ function resolve(store: Store, owner: RemoteOwner, localSessionId: string, messa
 
 /** Supply worker projections with target-independent, proven local sources. No filesystem or network access occurs here. */
 export function materializeRemotePreparedInputSources(store: Store, owner: RemoteOwner, fallbackDeviceId: string): number {
+  // Every valid proof requires an inputPreparation:* record in remote_state.
+  if (!store.db.prepare("SELECT 1 FROM remote_state WHERE key>='inputPreparation:' AND key<'inputPreparation;' LIMIT 1").get()) {
+    return 0;
+  }
   let count = 0;
   let cursor = '';
+  const selectMessages = store.db.prepare(`SELECT m.id,m.session_id FROM cowork_messages m JOIN cowork_session_ownership o ON o.session_id=m.session_id
+    WHERE m.type='user' AND o.ownership_status='confirmed' AND o.owner_user_id=? AND o.owner_scope_key=?
+      AND instr(m.metadata,'remoteRunId')>0 AND m.id>?
+    ORDER BY m.id LIMIT 200`);
+  const upsertState = store.db.prepare('INSERT OR REPLACE INTO remote_state(key,value) VALUES (?,?)');
   while (true) {
-    const messages = store.db.prepare(`SELECT m.id,m.session_id FROM cowork_messages m JOIN cowork_session_ownership o ON o.session_id=m.session_id
-      WHERE m.type='user' AND o.ownership_status='confirmed' AND o.owner_user_id=? AND o.owner_scope_key=? AND m.id>?
-      ORDER BY m.id LIMIT 200`).all(owner.userId, owner.scopeKey, cursor) as Array<{ id: string; session_id: string }>;
+    const messages = selectMessages.all(owner.userId, owner.scopeKey, cursor) as Array<{ id: string; session_id: string }>;
     if (!messages.length) break;
     for (const message of messages) {
       const proof = resolve(store, owner, message.session_id, message.id, fallbackDeviceId);
@@ -94,7 +101,7 @@ export function materializeRemotePreparedInputSources(store: Store, owner: Remot
           preparedSource: { preparationKey: proof.key, attachmentIndex, runId: proof.runId } });
       }
       if (!attachments.length) continue;
-      store.db.prepare('INSERT OR REPLACE INTO remote_state(key,value) VALUES (?,?)').run(key,
+      upsertState.run(key,
         JSON.stringify({ owner, localSessionId: message.session_id, text: proof.prepared.resolvedInput.text, attachments }));
       count++;
     }
