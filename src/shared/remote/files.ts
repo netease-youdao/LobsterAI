@@ -39,6 +39,7 @@ export function remoteFileLocalLimit(fileName: string, output: boolean): number 
   return limit ? limit[1] * 1024 * 1024 : null;
 }
 export const REMOTE_ARTIFACT_MAX_BYTES = 100 * 1024 * 1024;
+export const REMOTE_DIRECTORY_MIME_TYPE = 'inode/directory';
 
 function outputExtension(name: string): string {
   const dot = name.lastIndexOf('.');

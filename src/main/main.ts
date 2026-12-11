@@ -809,7 +809,7 @@ import {
   imAutomationSourceId,
 } from './remote/automationOwnership';
 import { payloadHash, sameOwner } from './remote/canonical';
-import { captureDesktopInput, desktopInputCaptureEnabled } from './remote/desktopInputMetadata';
+import { captureDesktopInput, desktopInputCaptureEnabled, resolveStagedDesktopImages } from './remote/desktopInputMetadata';
 import { RemoteIdentityError } from './remote/installationIdentity';
 import { RemoteAccountTransition } from './remote/remoteAccountTransition';
 import { RemoteBridge } from './remote/remoteBridge';
@@ -11259,7 +11259,7 @@ if (!gotTheLock) {
     },
   });
 
-  const recordDesktopInput = async (sessionId: string, options: { prompt: string; localInput?: CoworkLocalInput; imageAttachments?: CoworkImageAttachmentMain[] }, selectedFileCaptureDeadline: number): Promise<void> => {
+  const recordDesktopInput = async (sessionId: string, options: { prompt: string; localInput?: CoworkLocalInput; imageAttachments?: CoworkImageAttachmentMain[]; stagedAttachments?: CoworkStagedAttachmentInput[] }, selectedFileCaptureDeadline: number): Promise<void> => {
     if (currentRemoteExecution()?.commandId) return;
     const owner = getCurrentRemoteOwner();
     const runId = getCoworkStore().remote.run(sessionId)?.runId;
@@ -11273,7 +11273,14 @@ if (!gotTheLock) {
           && getCoworkStore().remote.run(sessionId)?.runId === runId;
       } catch { return false; }
     };
-    const captured = await captureDesktopInput(options.localInput, options.imageAttachments, {
+    const effectiveImages = await resolveStagedDesktopImages(
+      options.stagedAttachments,
+      options.localInput,
+      options.imageAttachments,
+      stageId => getAttachmentStageService().readStaged(stageId),
+      current,
+    );
+    const captured = await captureDesktopInput(options.localInput, effectiveImages, {
       owner, fallbackText: options.prompt, cacheRoot: path.join(app.getPath('userData'), 'remote-file-uploads'), current,
       captureSnapshot: desktopInputCaptureEnabled(() => remoteBridge?.canCaptureRemoteFiles() === true), selectedFileCaptureDeadline,
       access: filePath => captureLibraryFileAccess(filePath),

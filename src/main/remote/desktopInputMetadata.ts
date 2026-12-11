@@ -1,10 +1,12 @@
 import { promises as fs } from 'fs';
 import path from 'path';
 
+import { StagedAttachmentKind } from '../../shared/attachments/constants';
+import type { CoworkStagedAttachmentInput } from '../../shared/attachments/types';
 import type { CoworkImageAttachmentPayload } from '../../shared/cowork/imageAttachments';
 import type { CoworkLocalInput } from '../../shared/cowork/inputAttachments';
 import { type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
-import { remoteFileLocalLimit, RemoteFileReason } from '../../shared/remote/files';
+import { REMOTE_DIRECTORY_MIME_TYPE, remoteFileLocalLimit, RemoteFileReason } from '../../shared/remote/files';
 import { RemoteInputIntent } from '../../shared/remote/input';
 import { captureRemoteFileSnapshot, type RemoteFileSnapshot, writeRemoteTemporaryInput } from './remoteFileSnapshots';
 import type { RemotePreparedInputSource } from './remotePreparedInputSnapshots';
@@ -61,6 +63,32 @@ const mimeTypes: Record<string, string> = { '.pdf': 'application/pdf', '.txt': '
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation' };
 
+export async function resolveStagedDesktopImages(
+  stagedAttachments: readonly CoworkStagedAttachmentInput[] | undefined,
+  localInput: CoworkLocalInput | undefined,
+  images: CoworkImageAttachmentPayload[] | undefined,
+  readStaged: (stageId: string) => Promise<{ meta: { name: string; mimeType: string }; bytes: Buffer } | null>,
+  current: () => boolean,
+): Promise<CoworkImageAttachmentPayload[] | undefined> {
+  if (!stagedAttachments?.length) return images;
+  const localPaths = new Set((localInput?.attachments ?? []).map(item => item.path));
+  const merged: CoworkImageAttachmentPayload[] = images ? [...images] : [];
+  for (const staged of stagedAttachments) {
+    if (!current()) break;
+    if (staged.kind !== StagedAttachmentKind.Image) continue;
+    if (staged.sourceLocalPath && localPaths.has(staged.sourceLocalPath)) continue;
+    const loaded = await readStaged(staged.stageId).catch((): null => null);
+    if (!loaded || loaded.bytes.byteLength === 0) continue;
+    merged.push({
+      name: loaded.meta.name || staged.name,
+      mimeType: loaded.meta.mimeType || staged.mimeType || 'image/png',
+      base64Data: loaded.bytes.toString('base64'),
+      sizeBytes: loaded.bytes.byteLength,
+    });
+  }
+  return merged.length > 0 ? merged : undefined;
+}
+
 /** Captures selected files only. Network upload runs independently after message synchronization. */
 export async function captureDesktopInput(input: CoworkLocalInput | undefined, images: CoworkImageAttachmentPayload[] | undefined,
   deps: { owner: RemoteOwner; fallbackText: string; cacheRoot: string; captureSnapshot?: boolean; selectedFileCaptureDeadline?: number; current(): boolean; access(filePath: string): { assertAllowed(): void } }): Promise<DesktopInputRun | null> {
@@ -100,6 +128,18 @@ export async function captureDesktopInput(input: CoworkLocalInput | undefined, i
       const lease = deps.access(candidate.path);
       const file = await fs.lstat(candidate.path); lease.assertAllowed();
       if (!deps.current()) return null;
+      if (file.isDirectory()) {
+        attachments.push({
+          path: candidate.path,
+          fileName: path.basename(candidate.name.replace(/\\/gu, '/')).slice(0, 255),
+          captureReason: RemoteFileReason.Type,
+          mimeType: REMOTE_DIRECTORY_MIME_TYPE,
+          intent: RemoteInputIntent.File,
+          sizeBytes: '0',
+          fileIdentity: { dev: String(file.dev), ino: String(file.ino), sizeBytes: '0', mtimeMs: file.mtimeMs },
+        });
+        continue;
+      }
       if (!file.isFile() || file.size > 100 * 1024 * 1024) continue;
       const image = imageSources.get(candidate.path) || images?.find(value => value.localPath === candidate.path);
       const localLimit = remoteFileLocalLimit(candidate.name, false);

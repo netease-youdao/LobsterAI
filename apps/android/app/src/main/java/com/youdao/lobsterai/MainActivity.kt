@@ -8747,7 +8747,13 @@ class MainActivity : AdaptiveOrientationActivity() {
         sessionId: String,
         messageId: String,
     ) {
-        val imageAttachment = attachment.mimeType?.startsWith("image/") == true
+        val directoryAttachment = isDirectoryAttachmentMimeType(attachment.mimeType)
+        val imageAttachment = !directoryAttachment && attachment.mimeType?.startsWith("image/") == true
+        val fallbackLabel = when {
+            directoryAttachment -> "文件夹"
+            imageAttachment -> "图片"
+            else -> "文件"
+        }
         val key = remoteAttachmentImageKey(attachment)
         val fileKey = listOf(sessionId, messageId, attachment.assetId, attachment.version).joinToString(":")
         val bitmap = key?.let(remoteAttachmentImages::get)
@@ -8769,8 +8775,8 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
         if (attachment.availability == "desktop_only") {
             RemoteDesktopAttachmentLabel(
-                name = attachment.name ?: t(if (imageAttachment) "图片" else "文件"),
-                imageAttachment = imageAttachment,
+                name = attachment.name ?: t(fallbackLabel),
+                mimeType = attachment.mimeType,
                 desktopHint = t("电脑查看"),
                 modifier = Modifier.padding(vertical = 2.dp),
             )
@@ -8787,9 +8793,8 @@ class MainActivity : AdaptiveOrientationActivity() {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            LobsterIcon(if (imageAttachment) LobsterIconName.Photo else LobsterIconName.Document, 14.dp,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(attachment.name ?: if (imageAttachment) "图片" else "文件",
+            RemoteUserAttachmentIcon(attachment.name.orEmpty(), attachment.mimeType)
+            Text(attachment.name ?: t(fallbackLabel),
                 modifier = Modifier.weight(1f, fill = false),
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,

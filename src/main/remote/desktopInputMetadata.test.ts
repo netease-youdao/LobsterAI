@@ -1,12 +1,13 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
 import { afterEach, expect, it, vi } from 'vitest';
 
+import { StagedAttachmentKind } from '../../shared/attachments/constants';
 import { RemoteRunStatus } from '../../shared/remote/constants';
-import { RemoteFileReason } from '../../shared/remote/files';
+import { REMOTE_DIRECTORY_MIME_TYPE, RemoteFileReason } from '../../shared/remote/files';
 import { RemoteInputIntent } from '../../shared/remote/input';
-import { assertDesktopInputDispatchCurrent, captureDesktopInput, desktopInputCaptureEnabled, waitForDesktopInputCapture } from './desktopInputMetadata';
+import { assertDesktopInputDispatchCurrent, captureDesktopInput, desktopInputCaptureEnabled, resolveStagedDesktopImages, waitForDesktopInputCapture } from './desktopInputMetadata';
 import * as snapshots from './remoteFileSnapshots';
 
 const folders: string[] = [];
@@ -49,6 +50,7 @@ it('does not freeze a mutable picker path later and misrepresent it as the engin
   expect(result?.attachments[0].snapshot).toBeUndefined();
 });
 
+
 it('retains metadata for inline images when file sync is unavailable without manufacturing a source', async () => {
   const { deps } = fixture();
   const result = await captureDesktopInput(undefined, [{ name: 'pasted.png', mimeType: 'image/png', base64Data: 'aGk=' }], deps);
@@ -65,6 +67,7 @@ it('retains image metadata when immutable snapshot storage fails and cleans its 
   expect(result?.attachments).toMatchObject([{ fileName: 'pasted.png', mimeType: 'image/png', sizeBytes: '2', captureReason: RemoteFileReason.Final }]);
   expect(result?.attachments[0].snapshot).toBeUndefined();
 });
+
 it('does not retain a snapshot result after the account changes during capture', async () => {
   const { deps } = fixture(); let current = true;
   vi.spyOn(snapshots, 'captureRemoteFileSnapshot').mockImplementation(async () => { current = false; throw new Error('ACCESS_DENIED'); });
@@ -103,6 +106,7 @@ it('never starts a source capture after the fixed dispatch deadline', async () =
   expect(result?.attachments[0]).toMatchObject({ captureReason: RemoteFileReason.Transfer });
   expect(result?.attachments[0].snapshot).toBeUndefined();
 });
+
 
 it('rejects and removes a source version changed after the send-time stat', async () => {
   const { filePath, deps } = fixture();
@@ -234,3 +238,66 @@ it('keeps the original validation error if undispatched-run cleanup also fails',
   expect(() => assertDesktopInputDispatchCurrent(store, 'session', expected, true, () => { throw new Error('account changed'); })).toThrow('account changed');
   expect(warn).toHaveBeenCalledOnce();
 });
+
+it('retains desktop-only folder metadata without capturing a snapshot or following folder symlinks', async () => {
+  const { filePath, deps } = fixture();
+  const dirPath = path.join(path.dirname(filePath), 'notes.txt');
+  const linkedDir = path.join(path.dirname(filePath), 'linked-dir');
+  mkdirSync(dirPath);
+  symlinkSync(dirPath, linkedDir);
+  const capture = vi.spyOn(snapshots, 'captureRemoteFileSnapshot');
+  const result = await captureDesktopInput({
+    text: 'Stitch images',
+    attachments: [
+      { path: dirPath, name: 'notes.txt', intent: RemoteInputIntent.File },
+      { path: linkedDir, name: 'linked-dir', intent: RemoteInputIntent.File },
+    ],
+  }, undefined, { ...deps, captureSnapshot: true, selectedFileCaptureDeadline: performance.now() + 5000 });
+  expect(capture).not.toHaveBeenCalled();
+  expect(result?.attachments).toHaveLength(1);
+  expect(result?.attachments[0]).toMatchObject({
+    path: dirPath,
+    fileName: 'notes.txt',
+    mimeType: REMOTE_DIRECTORY_MIME_TYPE,
+    intent: RemoteInputIntent.File,
+    sizeBytes: '0',
+    captureReason: RemoteFileReason.Type,
+  });
+  expect(result?.attachments[0].snapshot).toBeUndefined();
+});
+
+it('resolves staged desktop images without sourceLocalPath so remote sync captures and uploads them', async () => {
+  const { filePath, deps } = fixture();
+  const readStaged = vi.fn(async (stageId: string) => (
+    stageId === 'stage-clipboard'
+      ? { meta: { name: '小狗.jpg', mimeType: 'image/jpeg' }, bytes: Buffer.from('jpeg-bytes') }
+      : null
+  ));
+  const resolved = await resolveStagedDesktopImages(
+    [
+      { stageId: 'stage-clipboard', name: '小狗.jpg', kind: StagedAttachmentKind.Image, mimeType: 'image/jpeg' },
+      { stageId: 'stage-local', name: 'already.png', kind: StagedAttachmentKind.Image, sourceLocalPath: filePath },
+      { stageId: 'stage-file', name: 'doc.pdf', kind: StagedAttachmentKind.File },
+    ],
+    { text: '这是什么', attachments: [{ path: filePath, name: 'already.png', intent: RemoteInputIntent.Image }] },
+    undefined,
+    readStaged,
+    () => true,
+  );
+  expect(readStaged).toHaveBeenCalledExactlyOnceWith('stage-clipboard');
+  expect(resolved).toHaveLength(1);
+  const captured = await captureDesktopInput(
+    { text: '这是什么', attachments: [] },
+    resolved,
+    { ...deps, captureSnapshot: true, selectedFileCaptureDeadline: performance.now() + 5000 },
+  );
+  expect(captured?.attachments).toHaveLength(1);
+  expect(captured?.attachments[0]).toMatchObject({
+    fileName: '小狗.jpg',
+    mimeType: 'image/jpeg',
+    intent: RemoteInputIntent.Image,
+    sizeBytes: String(Buffer.from('jpeg-bytes').byteLength),
+  });
+  expect(captured?.attachments[0].snapshot).toBeDefined();
+});
+

@@ -10,7 +10,7 @@ import {
   RemoteSyncFileIssueReason,
   RemoteSyncFileIssueStatus,
 } from '../../shared/remote/constants';
-import { type RemoteFilePolicy, RemoteFileReason } from '../../shared/remote/files';
+import { REMOTE_DIRECTORY_MIME_TYPE, type RemoteFilePolicy, RemoteFileReason } from '../../shared/remote/files';
 import { captureDesktopInput } from './desktopInputMetadata';
 import { RemoteFileSync } from './remoteFileSync';
 import { RemoteStore } from './remoteStore';
@@ -334,4 +334,27 @@ it('does not recreate an existing damaged upload identity during independent pro
   f.store.db.prepare("UPDATE remote_state SET value='{' WHERE key='desktopAsset:m:0'").run();
   expect(() => f.store.markFilesDirty('s')).not.toThrow();
   expect(f.store.db.prepare("SELECT value FROM remote_state WHERE key='desktopAsset:m:0'").get()).toEqual({ value: '{' });
+});
+
+it('keeps directory inputs desktop-only with FILE_TYPE_NOT_ALLOWED even when named like an allowed file', async () => {
+  const f = fixture();
+  const dirPath = path.join(path.dirname(f.sourcePath), 'notes.md');
+  fs.mkdirSync(dirPath);
+  const input = await captureDesktopInput({ text: 'Inspect folder', attachments: [{ path: dirPath, name: 'notes.md', intent: 'file' }] }, undefined, {
+    owner, fallbackText: '', cacheRoot: path.join(path.dirname(f.sourcePath), 'cache'), captureSnapshot: f.sync.canCaptureInput(),
+    selectedFileCaptureDeadline: performance.now() + 5000, current: () => true, access: () => ({ assertAllowed: () => undefined }),
+  });
+  f.store.put('desktopInputRun:run', input);
+  f.store.transaction(() => f.store.db.prepare("INSERT INTO cowork_messages VALUES('m','s','user','',?,1,1)").run(JSON.stringify({ remoteRunId: 'run' })));
+  f.store.snapshot('s');
+  f.store.db.prepare("UPDATE remote_sync SET device_id='pc',ack_seq=source_seq,needs_snapshot=0 WHERE local_id='s'").run();
+  await f.tick();
+  expect(f.uploads).toEqual([]);
+  expect(f.job()).toMatchObject({
+    fileName: 'notes.md',
+    mimeType: REMOTE_DIRECTORY_MIME_TYPE,
+    sizeBytes: '0',
+    availability: 'desktop_only',
+    reason: RemoteFileReason.Type,
+  });
 });

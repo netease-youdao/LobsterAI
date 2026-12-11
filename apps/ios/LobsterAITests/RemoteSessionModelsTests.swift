@@ -6924,4 +6924,28 @@ enum RemoteWeatherProjectionFixture {
         XCTAssertEqual(map["run_1"], "m3")
         XCTAssertNil(map["run_2"])
     }
+
+    func testUserAttachmentIconStyleMapsFoldersAndFileTypes() throws {
+        let blocks = try JSONDecoder().decode([RemoteContentBlock].self, from: Data("""
+        [
+          {"type":"artifact","artifactId":"d1","name":"新建文件夹","mimeType":"inode/directory","sizeBytes":"0","availability":"desktop_only","reason":"FILE_TYPE_NOT_ALLOWED"},
+          {"type":"artifact","artifactId":"d2","name":"notes.pdf","mimeType":"inode/directory","sizeBytes":"0","availability":"desktop_only","reason":"FILE_TYPE_NOT_ALLOWED"},
+          {"type":"artifact","artifactId":"a1","name":"bundle.zip","mimeType":"application/octet-stream","sizeBytes":"1024","availability":"desktop_only","reason":"FILE_TYPE_NOT_ALLOWED"},
+          {"type":"artifact","artifactId":"a2","name":"report.pdf","mimeType":"application/pdf","sizeBytes":"2048","availability":"desktop_only"},
+          {"type":"artifact","artifactId":"a3","name":"sheet.xlsx","mimeType":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet","sizeBytes":"2048","availability":"desktop_only"},
+          {"type":"artifact","artifactId":"a4","name":"clip.mp4","mimeType":"video/mp4","sizeBytes":"2048","availability":"desktop_only"},
+          {"type":"artifact","artifactId":"a5","name":"photo.png","mimeType":"image/png","sizeBytes":"2048","availability":"desktop_only"}
+        ]
+        """.utf8))
+        XCTAssertTrue(blocks[0].isDirectoryAttachment)
+        XCTAssertNil(blocks[0].userAttachmentIconStyle)
+        XCTAssertTrue(blocks[1].isDirectoryAttachment)
+        XCTAssertNil(blocks[1].userAttachmentIconStyle)
+        XCTAssertFalse(blocks[2].isDirectoryAttachment)
+        XCTAssertEqual(blocks[2].userAttachmentIconStyle, .archive)
+        XCTAssertEqual(blocks[3].userAttachmentIconStyle, .pdf)
+        XCTAssertEqual(blocks[4].userAttachmentIconStyle, .excel)
+        XCTAssertEqual(blocks[5].userAttachmentIconStyle, .video)
+        XCTAssertEqual(blocks[6].userAttachmentIconStyle, .image)
+    }
 }

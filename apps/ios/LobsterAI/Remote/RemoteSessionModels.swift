@@ -636,7 +636,18 @@ struct RemoteContentBlock: Codable, Equatable, Identifiable {
     let availability: String?
     let reason: String?
 
+    static let directoryMIMEType = "inode/directory"
+
     var isDesktopQuote: Bool { type == "text" && blockId?.hasPrefix("quote_") == true }
+
+    var isDirectoryAttachment: Bool {
+        mimeType?.lowercased() == Self.directoryMIMEType
+    }
+
+    var userAttachmentIconStyle: ConversationArtifactIconStyle? {
+        if isDirectoryAttachment { return nil }
+        return ConversationArtifactDescriptor.describe(fileName: name ?? "", mimeType: mimeType).iconStyle
+    }
 
     var id: String {
         blockId ?? [type, toolCallId, artifactId, name, text].compactMap { $0 }.joined(separator: ":")

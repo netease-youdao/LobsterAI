@@ -123,6 +123,11 @@ internal data class RemoteInputAssetMetadata(
     val hasValidDigest: Boolean get() = sha256.matches(Regex("^[0-9a-f]{64}$"))
 }
 
+internal const val REMOTE_DIRECTORY_MIME_TYPE = "inode/directory"
+
+internal fun isDirectoryAttachmentMimeType(mimeType: String?): Boolean =
+    mimeType?.equals(REMOTE_DIRECTORY_MIME_TYPE, ignoreCase = true) == true
+
 internal object RemoteInputAttachmentPolicy {
     fun downloadable(
         block: RemoteContentBlock, metadata: RemoteInputAssetMetadata,

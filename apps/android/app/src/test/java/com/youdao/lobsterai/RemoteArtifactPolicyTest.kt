@@ -167,4 +167,12 @@ class RemoteArtifactPolicyTest {
         assertNull(RemoteArtifactPresentation.requestedVersion("2", "latest"))
         assertEquals("2", RemoteArtifactPresentation.requestedVersion("2", "pinned"))
     }
+
+    @Test fun directoryAttachmentMimeTypeMatchesDesktopAndIos() {
+        assertTrue(isDirectoryAttachmentMimeType("inode/directory"))
+        assertTrue(isDirectoryAttachmentMimeType("INODE/DIRECTORY"))
+        assertFalse(isDirectoryAttachmentMimeType("application/octet-stream"))
+        assertFalse(isDirectoryAttachmentMimeType("image/png"))
+        assertFalse(isDirectoryAttachmentMimeType(null))
+    }
 }
