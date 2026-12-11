@@ -664,10 +664,11 @@ class MainActivity : AdaptiveOrientationActivity() {
                 remoteRecentSessions = remoteRecentSessions.filterNot { it.id == sessionId }
                 invalidateRemoteRecentSessions(clear = false)
                 sessionId?.let { remoteClient?.deleteCachedSession(it, deviceId) }
+                if (sessionId != null && searchReturnSession?.id == sessionId) searchReturnSession = null
                 if (sessionId != null && selectedSession?.id == sessionId) {
                     remoteRealtime.watchSession(null, null)
                     selectedSession = null
-                    if (screen == Screen.SESSION_DETAIL) screen = Screen.SESSIONS
+                    closeUnavailableRemoteSessionDetail()
                 }
                 scheduleRemoteRealtimeRefresh(sessions = true)
             }
@@ -3947,6 +3948,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             try {
                 ws.deleteFromList(row)
                 if (!current()) return@launch
+                if (searchReturnCloudTask == id) searchReturnCloudTask = null
                 if (screen == Screen.CLOUD_DETAIL && ws.taskId == id) back()
                 ws.retire(id)
                 ws.list()
@@ -3969,7 +3971,11 @@ class MainActivity : AdaptiveOrientationActivity() {
             try {
                 ws.command(kind, target, answer)
                 if (workspace !== ws || ws.taskId != id) return@launch
-                if (kind == "delete") { if (screen == Screen.CLOUD_DETAIL) back(); ws.retire(id) } else ws.refresh(id)
+                if (kind == "delete") {
+                    if (searchReturnCloudTask == id) searchReturnCloudTask = null
+                    if (screen == Screen.CLOUD_DETAIL) back()
+                    ws.retire(id)
+                } else ws.refresh(id)
                 ws.list()
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (e: Exception) { if (workspace === ws && ws.taskId == id) toast(cloudError(e)) }
@@ -5320,6 +5326,16 @@ class MainActivity : AdaptiveOrientationActivity() {
             // Navigating back does not cancel a command that may already be accepted.
         }
         screen = sessionDetailBackScreen
+    }
+
+    private fun closeUnavailableRemoteSessionDetail() {
+        remoteConversationAlert = null
+        showRemoteSessionMenu = false
+        showRemoteDeleteConfirmation = false
+        val target = Screen.valueOf(
+            AppDrawerNavigation.sessionDetailClosedRoute(screen.name, sessionDetailBackScreen.name)
+        )
+        if (screen != target) screen = target
     }
 
     private fun stageCloudAttachment(file: HomeAttachment, limit: Long): CloudUploadFile {
@@ -10169,10 +10185,11 @@ class MainActivity : AdaptiveOrientationActivity() {
                     invalidateRemoteRecentSessions(clear = false)
                     remoteSessions = remoteSessions.filterNot { it.id == session.id }
                     client.deleteCachedSession(session.id, session.deviceId, forgetReadState = true)
+                    if (searchReturnSession?.id == session.id) searchReturnSession = null
                     if (selectedSession?.id == session.id) {
                         remoteRealtime.watchSession(null, null)
                         selectedSession = null
-                        screen = Screen.SESSIONS
+                        closeUnavailableRemoteSessionDetail()
                     }
                     toast("任务已删除")
                 }.onFailure { error ->
@@ -11321,7 +11338,12 @@ class MainActivity : AdaptiveOrientationActivity() {
                     remoteApprovals = emptyList()
                     remoteQuestions = emptyList()
                     selectedSession = null
-                    screen = if (RemoteCachePolicy.accessRevoked(it)) Screen.DEVICES else Screen.SESSIONS
+                    if (searchReturnSession?.id == session.id) searchReturnSession = null
+                    if (RemoteCachePolicy.accessRevoked(it)) {
+                        if (screen == Screen.SESSION_DETAIL) screen = Screen.DEVICES
+                    } else {
+                        closeUnavailableRemoteSessionDetail()
+                    }
                     return@onFailure
                 }
                 if (RemoteCachePolicy.mayShowAfter(it) && remoteMessages.isEmpty()) client.cachedSnapshot(session.id)?.let { cached ->
@@ -11784,7 +11806,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         client.deleteCachedDevice(selected.deviceId)
                         remoteRealtime.watchSession(null, null)
                         selectedSession = null
-                        if (screen == Screen.SESSION_DETAIL) screen = Screen.SESSIONS
+                        closeUnavailableRemoteSessionDetail()
                     }
                 }
                 remoteSessionDeviceFilterId = deviceId
@@ -12168,7 +12190,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         client.deleteCachedDevice(selected.deviceId)
                         remoteRealtime.watchSession(null, null)
                         selectedSession = null
-                        if (screen == Screen.SESSION_DETAIL) screen = Screen.SESSIONS
+                        closeUnavailableRemoteSessionDetail()
                     }
                 }
                 val resolved = RemoteDeviceSelection.resolvedDeviceId(selectedRemoteDeviceId, snapshot.items)
@@ -12929,7 +12951,9 @@ class MainActivity : AdaptiveOrientationActivity() {
                     openCloudTask(checkNotNull(searchReturnCloudTask), searchReturnCloudOrigin)
                 else if (searchReturnScreen == Screen.SESSION_DETAIL && previous != null)
                     openRemoteSession(previous, searchReturnDetailOrigin, userInitiated = false)
-                else screen = searchReturnScreen.takeUnless { it == Screen.TASK_SEARCH || it == Screen.SESSION_DETAIL } ?: Screen.HOME
+                else screen = searchReturnScreen.takeUnless {
+                    it == Screen.TASK_SEARCH || it == Screen.SESSION_DETAIL || it == Screen.CLOUD_DETAIL
+                } ?: Screen.HOME
             }
             Screen.CLOUD_DETAIL -> { resetCloudInput(); screen = cloudOrigin }
             Screen.SESSION_DETAIL -> leaveRemoteSessionDetail()

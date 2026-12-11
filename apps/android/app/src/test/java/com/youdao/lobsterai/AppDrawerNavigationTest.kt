@@ -22,4 +22,13 @@ class AppDrawerNavigationTest {
             assertNull(AppDrawerNavigation.selectedMenu(it))
         }
     }
+    @Test fun closingUnavailableSessionDetailReturnsToOriginOrStaysPut() {
+        assertEquals("HOME", AppDrawerNavigation.sessionDetailClosedRoute("SESSION_DETAIL", "HOME"))
+        assertEquals("SESSIONS", AppDrawerNavigation.sessionDetailClosedRoute("SESSION_DETAIL", "SESSIONS"))
+        assertEquals("TASK_SEARCH", AppDrawerNavigation.sessionDetailClosedRoute("SESSION_DETAIL", "TASK_SEARCH"))
+        assertEquals("HOME", AppDrawerNavigation.sessionDetailClosedRoute("SESSION_DETAIL", "SESSION_DETAIL"))
+        assertEquals("HOME", AppDrawerNavigation.sessionDetailClosedRoute("HOME", "SESSIONS"))
+        assertEquals("SESSIONS", AppDrawerNavigation.sessionDetailClosedRoute("SESSIONS", "HOME"))
+        assertEquals("TASK_SEARCH", AppDrawerNavigation.sessionDetailClosedRoute("TASK_SEARCH", "HOME"))
+    }
 }

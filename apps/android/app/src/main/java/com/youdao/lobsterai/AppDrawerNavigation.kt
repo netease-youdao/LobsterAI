@@ -11,4 +11,9 @@ internal object AppDrawerNavigation {
         "SESSION_DETAIL" -> if (detailFromHistory) "SESSIONS" else null
         else -> null
     }
+
+    /** Matches iOS conversationClosed(): only leave when viewing detail, returning to its origin. */
+    fun sessionDetailClosedRoute(currentRoute: String, detailBackRoute: String): String =
+        if (currentRoute != "SESSION_DETAIL") currentRoute
+        else detailBackRoute.takeUnless { it == "SESSION_DETAIL" } ?: "HOME"
 }
