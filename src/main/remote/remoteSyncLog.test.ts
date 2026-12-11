@@ -7,6 +7,7 @@ import { AuthSessionRequestError } from '../libs/authSessionManager';
 import { RemoteLiveEncodingError } from './remoteLiveMetadata';
 import { RemoteNetworkError } from './remoteNetworkError';
 import { RemoteNetworkFailure, RemoteSocketCloseReason, RemoteSocketStage } from './remoteNetworkProtocol';
+import { RemoteSecurityJournalError } from './remoteSecurityJournal';
 import {
   RemoteAvailabilityDiagnosticError,
   RemoteConnectionDiagnostic,
@@ -280,5 +281,11 @@ describe('safe websocket connection diagnostics', () => {
       expect(remoteSyncErrorMetadata(new Error(code))).toMatchObject({ validation: code });
       expect(remoteSyncErrorMetadata(new Error(`${code}: ${privateText}`))).toMatchObject({ validation: null });
     }
+  });
+
+  it('preserves RemoteSecurityJournalError class name without leaking private messages', () => {
+    const metadata = remoteSyncErrorMetadata(new RemoteSecurityJournalError(privateText));
+    expect(metadata).toMatchObject({ errorType: 'RemoteSecurityJournalError' });
+    expect(JSON.stringify(metadata)).not.toContain(privateText);
   });
 });

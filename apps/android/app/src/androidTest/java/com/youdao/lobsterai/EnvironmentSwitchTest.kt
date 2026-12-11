@@ -34,6 +34,12 @@ class EnvironmentSwitchTest {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
         try {
             SystemClock.sleep(1000)
+            // Internal builds require a signed-in user to navigate to Settings.
+            instrumentation.runOnMainSync {
+                val setUser = MainActivity::class.java.getDeclaredMethod("setUser", LoginUser::class.java)
+                setUser.isAccessible = true
+                setUser.invoke(activity, LoginUser("environment-switch-test", null, null, null))
+            }
             route(activity, "PROFILE_ABOUT")
             awaitNode("LobsterAI")
             block(activity)

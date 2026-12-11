@@ -35,11 +35,11 @@ class RemoteFilePreviewActivityTest {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val activity = instrumentation.startActivitySync(intent)
         instrumentation.waitForIdleSync()
-        assertPagesVisible(instrumentation)
+        assertPagesReachable(instrumentation)
         assertFalse(activity.isFinishing)
         instrumentation.runOnMainSync { activity.recreate() }
         instrumentation.waitForIdleSync()
-        assertPagesVisible(instrumentation)
+        assertPagesReachable(instrumentation)
         instrumentation.runOnMainSync { activity.finish() }
     }
 
@@ -178,6 +178,143 @@ class RemoteFilePreviewActivityTest {
                 org.junit.Assert.assertArrayEquals(bytes, resolver.openInputStream(photo)!!.use { it.readBytes() })
             }
         } finally { saved()?.let { resolver.delete(it, null, null) } }
+    }
+
+    @Test fun textWithWrappedVideoNameStillOpensAsText() {
+        val text = "This is a transcript, not video data."
+        checkArtifactPreview("meeting.mov.download.txt", "text/plain", "text", false,
+            text.toByteArray(), listOf(text), "wrapped-name-text")
+    }
+
+    @Test fun wavAttachmentStillPlaysInTheAudioPreview() {
+        val samples = 16000
+        val wav = java.nio.ByteBuffer.allocate(44 + samples * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray()); putInt(capacity() - 8); put("WAVEfmt ".toByteArray()); putInt(16)
+            putShort(1); putShort(1); putInt(8000); putInt(16000); putShort(2); putShort(16)
+            put("data".toByteArray()); putInt(samples * 2)
+        }.array()
+        val runner = InstrumentationRegistry.getInstrumentation()
+        val ctx = runner.targetContext
+        val dir = File(ctx.cacheDir, "remote-downloads").apply { mkdirs() }
+        val file = File.createTempFile("audio-", ".wav", dir)
+        file.writeBytes(wav)
+        val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+        val activity = runner.startActivitySync(RemoteFilePreviewActivity.intent(ctx, uri, file.name, "audio/wav")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        try {
+            val label = if (L10n.languageTag == AppLanguage.ENGLISH.languageTag) "Play" else "点击播放"
+            val deadline = android.os.SystemClock.elapsedRealtime() + 8000
+            var button = findLabel(label)
+            while (button == null && android.os.SystemClock.elapsedRealtime() < deadline) {
+                android.os.SystemClock.sleep(100)
+                button = findLabel(label)
+            }
+            while (button != null && !button.isClickable) button = button.parent
+            assertTrue(button?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true)
+            fun findPlayer(view: android.view.View): android.widget.VideoView? {
+                if (view is android.widget.VideoView) return view
+                if (view is android.view.ViewGroup) for (i in 0 until view.childCount) {
+                    findPlayer(view.getChildAt(i))?.let { return it }
+                }
+                return null
+            }
+            var played = false
+            val playDeadline = android.os.SystemClock.elapsedRealtime() + 6000
+            while (!played && android.os.SystemClock.elapsedRealtime() < playDeadline) {
+                runner.runOnMainSync { played = (findPlayer(activity.window.decorView)?.currentPosition ?: 0) > 0 }
+                android.os.SystemClock.sleep(80)
+            }
+            assertTrue("Audio playhead should advance", played)
+        } finally {
+            runner.runOnMainSync { activity.finish() }
+            file.delete()
+        }
+    }
+
+    @Test fun portraitVideoFitsThePageAndPlaysInsideOpaqueMargins() = checkPortraitVideo("portrait.mp4", "video/mp4")
+
+    @Test fun downloadedVideoWithTextSuffixPlaysFromItsVideoTrack() =
+        checkPortraitVideo("portrait.mov.download.txt", "text/plain")
+
+    private fun checkPortraitVideo(displayName: String, mime: String) {
+        val runner = InstrumentationRegistry.getInstrumentation()
+        val context = runner.targetContext
+        val dir = File(context.cacheDir, "remote-downloads").apply { mkdirs() }
+        val file = File.createTempFile("portrait-", ".mp4", dir)
+        runner.context.assets.open("portrait-preview.mp4").use { input -> file.outputStream().use(input::copyTo) }
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val activity = runner.startActivitySync(RemoteFilePreviewActivity.intent(context, uri, displayName, mime)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        try {
+            val label = L10n.source("播放")
+            val deadline = android.os.SystemClock.elapsedRealtime() + 8000
+            while (findLabel(label) == null && android.os.SystemClock.elapsedRealtime() < deadline) android.os.SystemClock.sleep(100)
+            val button = requireNotNull(findLabel(label))
+            fun find(view: android.view.View): VideoAttachmentPlayer? {
+                if (view is VideoAttachmentPlayer) return view
+                if (view is android.view.ViewGroup) for (i in 0 until view.childCount) find(view.getChildAt(i))?.let { return it }
+                return null
+            }
+            lateinit var player: VideoAttachmentPlayer
+            val origin = IntArray(2)
+            val picture = android.graphics.Rect()
+            runner.runOnMainSync {
+                player = requireNotNull(find(activity.window.decorView))
+                player.getLocationOnScreen(origin)
+                val texture = player.getChildAt(0)
+                texture.getHitRect(picture)
+                org.junit.Assert.assertEquals(90.0 / 220, picture.width().toDouble() / picture.height(), 0.002)
+                assertTrue("Video should fit the full available height", picture.height() == player.height)
+                assertTrue("Portrait video should be centered", kotlin.math.abs(picture.centerX() - player.width / 2) <= 1)
+            }
+            // Decoder preparation can finish before the first frame reaches the window.
+            val frameDeadline = android.os.SystemClock.elapsedRealtime() + 5000
+            var frameVisible = false
+            while (!frameVisible && android.os.SystemClock.elapsedRealtime() < frameDeadline) {
+                val frame = runner.uiAutomation.takeScreenshot()
+                try {
+                    frameVisible = (picture.left + 10 until picture.right - 10 step 19).any { x ->
+                        (picture.top + 10 until picture.centerY() - 100 step 19).any { y ->
+                            val pixel = frame.getPixel(origin[0] + x, origin[1] + y)
+                            Color.red(pixel) + Color.green(pixel) + Color.blue(pixel) > 120
+                        }
+                    }
+                } finally { frame.recycle() }
+                if (!frameVisible) android.os.SystemClock.sleep(100)
+            }
+            assertTrue("Poster frame should be visible before playback", frameVisible)
+            capturePreview("portrait-video")
+            val screen = runner.uiAutomation.takeScreenshot()
+            try {
+                for (y in picture.top + 8 until picture.bottom - 8 step 23) {
+                    for (x in 1 until picture.left step 3) {
+                        org.junit.Assert.assertEquals(Color.BLACK, screen.getPixel(origin[0] + x, origin[1] + y))
+                    }
+                }
+            } finally { screen.recycle() }
+            assertTrue(button.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
+            android.os.SystemClock.sleep(650)
+            runner.runOnMainSync {
+                assertTrue(player.isPlaying())
+                assertTrue(player.getCurrentPosition() > 0)
+                player.pause()
+                assertFalse(player.isPlaying())
+                player.seekTo(2400)
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                runner.waitForIdleSync()
+                val seekDeadline = android.os.SystemClock.elapsedRealtime() + 3000
+                var position = 0
+                while (position < 2200 && android.os.SystemClock.elapsedRealtime() < seekDeadline) {
+                    runner.runOnMainSync { position = player.getCurrentPosition() }
+                    android.os.SystemClock.sleep(50)
+                }
+                assertTrue("Seek should move the paused playhead", position in 2200..2600)
+            }
+        } finally {
+            runner.runOnMainSync { activity.finish() }
+            file.delete()
+        }
     }
 
     @Test fun unsupportedVideoOffersSaveAndExternalViewer() {
@@ -446,19 +583,34 @@ class RemoteFilePreviewActivityTest {
         return pdf.toString().toByteArray(Charsets.US_ASCII)
     }
 
-    private fun assertPagesVisible(instrumentation: android.app.Instrumentation) {
-        repeat(20) {
-            Thread.sleep(150)
-            val screenshot = instrumentation.uiAutomation.takeScreenshot()
-            val first = screenshot.getPixel(screenshot.width / 2, screenshot.height / 2)
-            val second = screenshot.getPixel(screenshot.width / 2, screenshot.height * 85 / 100)
-            screenshot.recycle()
-            val green = Color.green(first) > Color.red(first) + 70 &&
-                Color.green(first) > Color.blue(first) + 70
-            val blue = Color.blue(second) > Color.red(second) + 70 &&
-                Color.blue(second) > Color.green(second) + 70
-            if (green && blue) return
+    private fun assertPagesReachable(instrumentation: android.app.Instrumentation) {
+        val automation = instrumentation.uiAutomation
+        for (targetPage in 0..1) {
+            var visible = false
+            for (attempt in 0 until 20) {
+                Thread.sleep(150)
+                val screenshot = automation.takeScreenshot()
+                val x = screenshot.width / 2
+                val top = screenshot.height / 4
+                val bottom = screenshot.height * 85 / 100
+                val colors = (top..bottom step 16).map { screenshot.getPixel(x, it) }
+                screenshot.recycle()
+                val green = colors.any { Color.green(it) > maxOf(Color.red(it), Color.blue(it)) + 70 }
+                val blue = colors.any { Color.blue(it) > maxOf(Color.red(it), Color.green(it)) + 70 }
+                if (if (targetPage == 0) green else blue) {
+                    visible = true
+                    break
+                }
+                // Landscape may show only part of one page. Also handle a restored scroll position.
+                if (green || blue) {
+                    val from = if (targetPage == 0) top else bottom
+                    val to = if (targetPage == 0) bottom else top
+                    android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                        automation.executeShellCommand("input swipe $x $from $x $to 250"),
+                    ).use { it.readBytes() }
+                }
+            }
+            assertTrue("PDF page ${targetPage + 1} should be reachable after rendering", visible)
         }
-        assertTrue("Both PDF pages should be visible after rendering", false)
     }
 }

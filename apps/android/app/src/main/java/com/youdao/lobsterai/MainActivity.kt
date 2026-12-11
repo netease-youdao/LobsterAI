@@ -5,6 +5,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.lifecycle.withResumed
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.ui.semantics.disabled
+import android.icu.text.RelativeDateTimeFormatter
+import android.icu.text.RelativeDateTimeFormatter.RelativeUnit
 import android.Manifest
 import android.content.Intent
 import android.content.ClipData
@@ -32,7 +34,6 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import androidx.activity.viewModels
-import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -212,7 +213,7 @@ import java.util.concurrent.atomic.AtomicReference
 private val LocalCompactActivityRows = androidx.compose.runtime.staticCompositionLocalOf { false }
 
 /** Compose UI follows the iOS content hierarchy; navigation and input keep Android conventions. */
-class MainActivity : ComponentActivity() {
+class MainActivity : AdaptiveOrientationActivity() {
     private val accountClosureModel: AccountClosureModel by viewModels()
     private val accountClosure get() = accountClosureModel.state
     private enum class Screen { AGENT_SETTINGS, ACCOUNT_CLOSURE, HOME, PROFILE, PROFILE_PRICING, PROFILE_USAGE, PROFILE_USAGE_ACTIVITY, PROFILE_BILLING, PROFILE_PURCHASE, PROFILE_LANGUAGE, PROFILE_FONT_SIZE, PROFILE_STORAGE, PROFILE_PRIVACY, PROFILE_HELP, PROFILE_FEEDBACK, PROFILE_ABOUT, LEGAL_DOCUMENT, LOGIN_METHOD, LOGIN_PHONE, LOGIN_CODE, DEVICES, SESSIONS, TASK_SEARCH, SESSION_DETAIL, CLOUD_DETAIL }
@@ -265,7 +266,7 @@ class MainActivity : ComponentActivity() {
     private val feedbackState: FeedbackState by viewModels()
     private fun createProfileHttp() = HttpProfileService(tokenProvider = { owner, credentials, force, rejected ->
         val accountSession = com.youdao.lobsterai.auth.AuthSession(
-            com.youdao.lobsterai.auth.AuthIdentity(owner.accountId, owner.ydUserId, owner.phone, owner.nickname),
+            owner.authIdentity(),
             credentials.sessionCookie, credentials.loginCookie)
         LoginGateway.businessAccessToken(applicationContext, owner, accountSession, force, rejected)
     })
@@ -344,6 +345,8 @@ class MainActivity : ComponentActivity() {
     private var upstreamSmsError by mutableStateOf<String?>(null)
     private var secondsRemaining by mutableIntStateOf(0)
     private var agreed by mutableStateOf(false)
+    private val browserLogin by lazy { BrowserLoginFlow(this, lifecycleScope) }
+    private val employeeConsentTarget = mutableStateOf(false)
     private val loginConsentPrompt = mutableStateOf(false)
     private var lastCodeSentPhone: String? = null
     private var legalDocument by mutableStateOf<LegalDocument?>(null)
@@ -854,7 +857,8 @@ class MainActivity : ComponentActivity() {
         accounts = AccountStore(this)
         remoteCommandStore = RemoteCommandStore(this)
         user = accounts.read()?.let {
-            if (LoginGateway.configurationError(this) != null) null
+            if (it.browserOrigin != null) it.takeIf { LoginGateway.browserLogin != null }
+            else if (LoginGateway.configurationError(this) != null) null
             else runCatching {
                 val session = LoginGateway.currentSession(this)
                 // Refresh nickname/phone on every restore; the encrypted store may predate these fields.
@@ -905,6 +909,7 @@ class MainActivity : ComponentActivity() {
             pendingCameraUri = state.getString("pendingCameraUri")?.let(Uri::parse)
             pendingCameraDestination = state.getString("pendingCameraDestination")
                 ?: pendingCameraUri?.let { composerDestination() } // Existing computer-only saved state.
+            employeeConsentTarget.value = state.getBoolean("employeeConsentTarget")
             loginConsentPrompt.value = state.getBoolean("loginConsentPrompt")
             if (screen == Screen.LEGAL_DOCUMENT) {
                 val url = state.getString("legalDocumentUrl").orEmpty()
@@ -943,14 +948,22 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        handleUmengIntegrationTestIntent(intent, "onCreate")
+        if (!receiveBrowserLogin(intent)) handleUmengIntegrationTestIntent(intent, "onCreate")
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         if (!consentedStartup) return
-        handleUmengIntegrationTestIntent(intent, "onNewIntent")
+        if (!receiveBrowserLogin(intent)) handleUmengIntegrationTestIntent(intent, "onNewIntent")
+    }
+
+    private fun receiveBrowserLogin(incoming: Intent): Boolean {
+        val uri = incoming.data ?: return false
+        if (incoming.action != Intent.ACTION_VIEW || !browserLogin.receive(uri, user == null)) return false
+        setIntent(Intent(incoming).setData(null))
+        if (user == null && (browserLogin.waiting || browserLogin.failed)) screen = Screen.LOGIN_METHOD
+        return true
     }
 
     private fun handleUmengIntegrationTestIntent(intent: Intent?, source: String) {
@@ -1015,6 +1028,7 @@ class MainActivity : ComponentActivity() {
         outState.putString("pendingCameraUri", pendingCameraUri?.toString())
         outState.putString("pendingCameraDestination", pendingCameraDestination)
         outState.putBoolean("agreed", agreed)
+        outState.putBoolean("employeeConsentTarget", employeeConsentTarget.value)
         outState.putBoolean("loginConsentPrompt", loginConsentPrompt.value)
         legalDocument?.let { document ->
             outState.putString("legalDocumentTitle", document.title)
@@ -1136,6 +1150,7 @@ class MainActivity : ComponentActivity() {
             remoteClient = null
             invalidateRemoteRecentSessions(clear = true)
             remoteControlStateStale = true
+            retryDesktopId = null
             remoteLoading = false
             remoteHomeLoading = false
             remoteSessionsLoading = false
@@ -2070,7 +2085,7 @@ class MainActivity : ComponentActivity() {
         if (!networkAvailable) { toast(t("网络不可用，请检查网络连接。")); return }
         if (retryDesktopId != null || user == null) return
         retryDesktopId = device?.id ?: ""
-        refreshRemoteDevices()
+        if (!remoteLoading) refreshRemoteDevices()
     }
 
     private val homeExecutionDevice: RemoteDesktop?
@@ -2135,6 +2150,7 @@ class MainActivity : ComponentActivity() {
         val requestAgentPicker = remember(user?.ownerId, device?.id) { mutableStateOf(false) }
         val customAgent = desktopAgent.takeIf { !inCloud && !it.isMain }
         NavigationGlassScaffold(
+            constrainReadingWidth = true,
             containerColor = if (isLobsterInDarkTheme()) LobsterColors.DarkCanvas else LobsterColors.Canvas,
             topBar = {
                 val activity = remoteClient?.backgroundActivity?.drawerActivity?.collectAsState()?.value.orEmpty()
@@ -2285,7 +2301,7 @@ class MainActivity : ComponentActivity() {
                 }
                 lifecycleScope.launch {
                     val analytics = AppAnalytics.begin(RLogAction.FILE, "operation" to "add", "page" to "new_task", "resource_source" to "file")
-                    val accepted = acceptPickedFiles(listOf(fileAttachment(uri)), inputDestination)
+                    val accepted = acceptPickedFiles(listOf(withContext(Dispatchers.IO) { fileAttachment(uri) }), inputDestination)
                     analytics.record("end", if (accepted > 0) "success" else "failed", "attachment_count" to accepted)
                 }
             }
@@ -2637,12 +2653,15 @@ class MainActivity : ComponentActivity() {
             ModelPickerSheet(
                 models = metadata?.models.orEmpty().filter { it.isVisibleInPicker },
                 initialModelKey = modelKey,
-                initialThinking = options.thinking.value,
+                initialThinking = if (modelKey == "__inherit_agent__") {
+                    selectedAgent?.defaultThinking?.takeIf { it in defaultModel?.thinkingOptions.orEmpty() }
+                } else options.thinking.value,
                 aliasKey = "__inherit_agent__",
-                aliasTitle = "跟随 Agent 默认配置",
+                aliasTitle = if (modelKey == "__inherit_agent__") null else "跟随 Agent 默认配置",
                 aliasAvailable = defaultModel != null,
                 aliasUnavailableMessage = "当前 Agent 没有可用的默认模型，请选择一个模型。",
                 resolvedAliasModel = defaultModel,
+                aliasSelectsResolvedModel = true,
                 onDismiss = { showHomeModelPicker = false },
                 onCommit = commit@{ modelKey, thinking ->
                     if (modelKey == "__inherit_agent__") {
@@ -2927,7 +2946,7 @@ class MainActivity : ComponentActivity() {
         val initialModel = (if (initialModelKey == aliasKey) resolvedAliasModel
             else models.firstOrNull { it.key == initialModelKey })?.takeIf { it.available }
         var restrictedModelKey by remember { mutableStateOf<String?>(null) }
-        var selectedSource by remember(initialModelKey, models) {
+        var selectedSource by remember(initialModelKey, models, initialModel?.source) {
             mutableStateOf(initialModel?.source ?: if (agentSettings) {
                 models.firstOrNull { it.source == RemoteModelSource.SUBSCRIPTION }?.source
                     ?: RemoteModelSource.CUSTOM
@@ -2940,7 +2959,7 @@ class MainActivity : ComponentActivity() {
         } else {
             initialModelKey
         }
-        val draftThinkingLevels = remember(initialModelKey, initialThinking) {
+        val draftThinkingLevels = remember(initialModelKey, initialThinking, thinkingKey) {
             mutableStateMapOf<String, String>().apply {
                 initialThinking?.let { this[thinkingKey] = it }
             }
@@ -2969,14 +2988,14 @@ class MainActivity : ComponentActivity() {
                 "selection_mode" to if (key == "__keep_session__") "keep" else if (key == aliasKey) "inherit" else "selected")
             onCommit(key, level)
         }
-        val pickerAuxiliarySurface = if (isLobsterInDarkTheme()) {
-            LobsterColors.DarkHomeAuxiliarySurface
-        } else {
-            LobsterColors.HomeAuxiliarySurface
-        }
+        val tabTrack = if (isLobsterInDarkTheme()) Color(0xFF151821) else Color(0xFFF1F2F7)
 
         LobsterBottomSheet(onDismissRequest = onDismiss,
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), dragHandle = null) {
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), dragHandle = {
+                Box(Modifier.fillMaxWidth().height(14.dp), contentAlignment = Alignment.Center) {
+                    Spacer(Modifier.size(40.dp, 4.dp).background(modalBorderColor(), CircleShape))
+                }
+            }) {
             Column(Modifier.fillMaxWidth().fillMaxHeight(.94f)) {
                 if (agentSettings) {
                     val changed = draftModelKey != initialModelKey ||
@@ -2996,8 +3015,8 @@ class MainActivity : ComponentActivity() {
                 if (hasCustomModels) {
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)
-                            .background(pickerAuxiliarySurface, RoundedCornerShape(11.dp))
-                            .padding(4.dp),
+                            .background(tabTrack, CircleShape)
+                            .padding(horizontal = 3.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         ModelSourceTab("套餐模型", RemoteModelSource.SUBSCRIPTION, selectedSource,
@@ -3008,15 +3027,14 @@ class MainActivity : ComponentActivity() {
                 }
                 Column(
                     Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
-                        .padding(start = 16.dp, end = 16.dp, top = if (hasCustomModels) 4.dp else 16.dp,
+                        .padding(top = if (hasCustomModels) 4.dp else 16.dp,
                             bottom = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     if (largeModelText && (visibleModels.size >= 4 || search.isNotEmpty())) ModelSearchField(search, { search = it })
                     if (tokens.isNotEmpty() && displayedModels.isEmpty()) ModelSearchEmpty { search = "" }
-                    else if (tokens.isNotEmpty()) Text(t("搜索结果"),
+                    else if (tokens.isNotEmpty()) Text(t("搜索结果"), Modifier.padding(horizontal = 20.dp).semantics { heading() },
                         color = MaterialTheme.colorScheme.onSurfaceVariant, style = LobsterTypography.Emphasis)
-                    if (models.isEmpty()) Text(t("暂无可用模型，请连接电脑并刷新模型列表。"), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (models.isEmpty()) Text(t("暂无可用模型，请连接电脑并刷新模型列表。"), Modifier.padding(horizontal = 20.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (tokens.isEmpty() && selectedSource == RemoteModelSource.SUBSCRIPTION && aliasKey != null) {
                         if (aliasTitle != null && aliasAvailable) {
                             ModelPickerChoice(
@@ -3025,20 +3043,21 @@ class MainActivity : ComponentActivity() {
                                 onSelect = { draftModelKey = aliasKey; if (!agentSettings) commit(aliasKey, null) },
                             )
                         } else if (!aliasAvailable && aliasUnavailableMessage != null) {
-                            Text(aliasUnavailableMessage,
+                            Text(aliasUnavailableMessage, Modifier.padding(horizontal = 20.dp),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 style = LobsterTypography.SecondaryBody)
                         }
                     }
                     displayedModels.forEachIndexed { index, model ->
                         val selected = model.available && model.key == activeKey
-                        if (tokens.isEmpty() && (index == 0 || displayedModels[index - 1].key == activeKey)) {
-                            Text(t(if (selected) "当前使用" else if (index == 0) "全部模型" else if (agentSettings) "更多" else "更多模型"),
+                        val followsSelected = index == 1 && displayedModels.first().let { it.available && it.key == activeKey }
+                        if (tokens.isEmpty() && (index == 0 || followsSelected)) {
+                            Text(t(if (selected) "当前使用" else if (index != 0) "更多" else if (model.source == RemoteModelSource.CUSTOM) "自定义模型" else "全部模型"),
+                                modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = if (index == 0) 0.dp else 18.dp, bottom = 4.dp).semantics { heading() },
                                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = LobsterTypography.Emphasis)
                         }
                         ModelPickerChoice(
                             title = model.displayName,
-                            subtitle = model.providerLabel,
                             model = model,
                             pricing = pricing.metadata(model),
                             onConfigure = if (showsThinkingControls && model.available && model.enabledThinkingOptions.isNotEmpty()) ({ parameterKey = model.key }) else null,
@@ -3054,6 +3073,13 @@ class MainActivity : ComponentActivity() {
                                 if (!agentSettings) commit(model.key, model.effectiveThinkingLevel(draftThinkingLevels[model.key]))
                             },
                         )
+                        if (index < displayedModels.lastIndex && (!selected || tokens.isNotEmpty())) {
+                            HorizontalDivider(
+                                Modifier.padding(horizontal = 20.dp),
+                                thickness = 1.dp,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = .16f),
+                            )
+                        }
                     }
                 }
             }
@@ -3061,51 +3087,78 @@ class MainActivity : ComponentActivity() {
         models.firstOrNull { it.key == parameterKey && it.available }?.let { model ->
             var level by remember(model.key, model.thinkingOptions) { mutableStateOf(model.effectiveThinkingLevel(draftThinkingLevels[model.key])) }
             var lastEnabled by remember(model.key) { mutableStateOf(level?.takeUnless { it == "off" } ?: model.preferredEnabledThinkingLevel) }
-            LobsterBottomSheet(onDismissRequest = { parameterKey = null }) {
-                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        LobsterSheetCloseButton(t("取消"), { parameterKey = null })
-                        Text(model.displayName, Modifier.weight(1f), style = LobsterTypography.NavigationTitle)
-                        RemotePickerDoneButton(enabled = true, onClick = {
-                            val applied = level
-                            if (applied == null) draftThinkingLevels.remove(model.key)
-                            else draftThinkingLevels[model.key] = applied
-                            draftModelKey = model.key
-                            confirmedModel = true
-                            parameterKey = null
-                            if (!agentSettings) commit(model.key, level)
-                        })
-                    }
+            LobsterBottomSheet(
+                onDismissRequest = { parameterKey = null },
+                shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp),
+                dragHandle = null,
+            ) {
+                Box(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 10.dp), contentAlignment = Alignment.Center) {
+                    LobsterSheetCloseButton(t("关闭"), { parameterKey = null }, Modifier.align(Alignment.CenterStart))
+                    androidx.compose.material3.Text(model.displayName, Modifier.fillMaxWidth().padding(horizontal = 72.dp).semantics { heading() }, textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis, style = LobsterTypography.NavigationTitle)
+                    RemotePickerDoneButton(modifier = Modifier.align(Alignment.CenterEnd), enabled = true, onClick = {
+                        val applied = level
+                        if (applied == null) draftThinkingLevels.remove(model.key)
+                        else draftThinkingLevels[model.key] = applied
+                        draftModelKey = model.key
+                        confirmedModel = true
+                        parameterKey = null
+                        if (!agentSettings) commit(model.key, level)
+                    })
+                }
+                Column(
+                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                        .padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 64.dp),
+                ) {
                     if (model.supportsThinkingToggle) {
                         val enabled = model.effectiveThinkingLevel(level) != "off"
-                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(enabled, role = Role.Switch) {
+                        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).toggleable(enabled, role = Role.Switch) {
                             level = if (it) lastEnabled ?: model.preferredEnabledThinkingLevel else "off"
                         }, verticalAlignment = Alignment.CenterVertically) {
-                            Text(t("思考模式"), Modifier.weight(1f))
-                            LobsterSwitchTrack(enabled, compact = true)
+                            Text(L10n.text("modelPicker.params.thinkingToggle", languageStore.language), Modifier.weight(1f), style = LobsterTypography.Body)
+                            LobsterSwitchTrack(enabled)
                         }
                     }
                     if (model.enabledThinkingOptions.isNotEmpty() &&
                         (model.enabledThinkingOptions.size > 1 || !model.supportsThinkingToggle)) {
+                        if (model.supportsThinkingToggle) HorizontalDivider(thickness = .5.dp, color = MaterialTheme.colorScheme.outlineVariant)
                         ThinkingLevelControl(model, model.effectiveThinkingLevel(level)) {
                             level = it
                             lastEnabled = it
                         }
                     }
-                    if (agentSettings && model.key in draftThinkingLevels) TextButton(onClick = { level = null }) { Text(t("恢复默认")) }
+                    if (agentSettings && model.key == activeKey) {
+                        HorizontalDivider(thickness = .5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                        Box(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(role = Role.Button) {
+                            level = null
+                            lastEnabled = model.preferredEnabledThinkingLevel
+                        }, contentAlignment = Alignment.CenterStart) { Text(t("恢复默认")) }
+                    }
                 }
             }
         }
         models.firstOrNull { it.key == restrictedModelKey && it.isSubscriptionLocked }?.let { model ->
             val subscriptionOnly = pricing.metadata(model)?.priority == true
-            LobsterNoticeDialog(
-                title = t(if (subscriptionOnly) "订阅解锁此模型" else "模型暂不可用"),
-                message = if (subscriptionOnly) t("此模型仅限有效订阅用户使用，也可以切换其他可用模型继续。")
-                    else t("当前账号暂时无法使用「%s」。请选择其他可用模型。").format(model.displayName),
-                confirmTitle = t("确定"),
-                dismiss = { restrictedModelKey = null },
-            )
+            val title = t(if (subscriptionOnly) "订阅解锁此模型" else "模型暂不可用")
+            val message = when {
+                subscriptionOnly -> t("此模型仅限有效订阅用户使用，也可以切换其他可用模型继续。")
+                BuildConfig.SUBSCRIPTIONS_ENABLED -> t("当前账号暂时无法使用「%s」。你可以查看订阅套餐，或选择其他可用模型。").format(model.displayName)
+                else -> t("当前账号暂时无法使用「%s」。请选择其他可用模型。").format(model.displayName)
+            }
+            if (BuildConfig.SUBSCRIPTIONS_ENABLED) {
+                LobsterConfirmationDialog(
+                    title = title, message = message,
+                    cancelTitle = t("换个模型"), confirmTitle = t("查看订阅"),
+                    onCancel = { restrictedModelKey = null },
+                    onConfirm = {
+                        purchaseReturnScreen = screen
+                        restrictedModelKey = null
+                        onDismiss()
+                        requireLogin(Screen.PROFILE_PURCHASE)
+                    },
+                )
+            } else {
+                LobsterNoticeDialog(title, message, t("确定"), dismiss = { restrictedModelKey = null })
+            }
         }
     }
 
@@ -3120,7 +3173,7 @@ class MainActivity : ComponentActivity() {
         val hapticView = androidx.compose.ui.platform.LocalView.current
         val selected = source == selectedSource
         val dark = isLobsterInDarkTheme()
-        val accent = if (dark) LobsterColors.DarkCatalogAccent else LobsterColors.CatalogAccent
+        val activeSurface = if (dark) Color(0xFF262B38) else Color.White
         Surface(
             modifier = modifier.clickable(
                 interactionSource = remember { MutableInteractionSource() },
@@ -3129,29 +3182,30 @@ class MainActivity : ComponentActivity() {
             ) {
                 if (!selected) LobsterHaptics.play(hapticView, LobsterHaptics.Event.SelectionChanged)
                 onSelect(source)
-            }.semantics { this.selected = selected },
-            shape = RoundedCornerShape(8.dp),
-            color = if (selected) MaterialTheme.colorScheme.surface else Color.Transparent,
+            }.semantics { this.selected = selected }.padding(vertical = 6.dp),
+            shape = CircleShape,
+            border = if (selected) BorderStroke(.5.dp, modalBorderColor()) else null,
+            color = if (selected) activeSurface else Color.Transparent,
         ) {
             Box(
-                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(vertical = 10.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 32.dp).padding(horizontal = 6.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(title,
                     textAlign = TextAlign.Center,
                     color = if (selected) MaterialTheme.colorScheme.onSurface
                         else MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = LobsterTypography.SecondaryBody)
+                    style = if (selected) LobsterTypography.Emphasis else LobsterTypography.SecondaryBody)
             }
         }
     }
 
     @Composable
+    @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
     private fun ModelPickerChoice(
         title: String,
         selected: Boolean,
         onSelect: () -> Unit,
-        subtitle: String? = null,
         model: RemoteModelCatalogItem? = null,
         pricing: ModelPickerPrice? = null,
         onConfigure: (() -> Unit)? = null,
@@ -3166,40 +3220,49 @@ class MainActivity : ComponentActivity() {
         val darkTheme = isLobsterInDarkTheme()
         val secondaryText = if (darkTheme) LobsterColors.DarkCatalogSecondaryText else LobsterColors.CatalogSecondaryText
         val lockedDescription = t("已锁定")
-        val iconBaselineOffset = with(LocalDensity.current) { 3.dp.roundToPx() }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f).clickable(role = Role.Button, onClick = selectWithFeedback)
-                .semantics(mergeDescendants = true) {
-                    this.selected = selected
-                    if (locked) stateDescription = lockedDescription
-                }, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
-                            model?.let {
-                                ModelBrandIcon(ModelIconIdentity(it.displayName, it.providerLabel, it.modelId),
-                                    modifier = Modifier.alignBy { measured -> measured.measuredHeight - iconBaselineOffset })
+        val largeText = LocalDensity.current.fontScale >= 1.5f
+        val focus = LocalFocusManager.current
+        Row(Modifier.fillMaxWidth().alpha(if (locked) .62f else 1f)
+            .clickable(role = Role.Button) {
+                focus.clearFocus()
+                selectWithFeedback()
+            }.semantics {
+                this.selected = selected
+                if (locked) stateDescription = lockedDescription
+            }, verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f).heightIn(min = 54.dp)
+                .padding(start = 20.dp, end = if (onConfigure == null) 18.dp else 4.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(11.dp)) {
+                model?.let { ModelBrandIcon(ModelIconIdentity(it.displayName, it.providerLabel, it.modelId), 20.dp) }
+                Column(Modifier.weight(1f)) {
+                    androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        androidx.compose.material3.Text(if (model == null) t(title) else title,
+                            Modifier.align(Alignment.CenterVertically),
+                            style = LobsterTypography.Body, color = if (locked) secondaryText else MaterialTheme.colorScheme.onSurface,
+                            maxLines = if (largeText) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis)
+                        if (!largeText && pricing?.hasBadges == true) {
+                            Box(Modifier.align(Alignment.CenterVertically)) {
+                                ModelPickerPriceLabel(pricing, languageStore.language, badgesOnly = true)
                             }
-                            androidx.compose.material3.Text(if (model == null) t(title) else title,
-                                modifier = Modifier.alignByBaseline(), color = if (locked) secondaryText else MaterialTheme.colorScheme.onSurface,
-                                style = LobsterTypography.CardTitle)
-                        }
-                        subtitle?.takeIf { it.isNotBlank() && !it.trim().equals("LobsterAI", ignoreCase = true) }?.let {
-                            Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = LobsterTypography.Caption)
                         }
                     }
-                    pricing?.let { ModelPickerPriceLabel(it, languageStore.language, priceOnly = true) }
-                    if (locked) LobsterIcon(LobsterIconName.ModelLock, 15.dp, tint = secondaryText)
-                    else RemotePickerSelectionIndicator(selected)
+                    if (largeText && pricing != null) ModelPickerPriceLabel(pricing, languageStore.language)
                 }
-                pricing?.takeIf { it.free || it.priority }?.let {
-                    ModelPickerPriceLabel(it, languageStore.language, badgesOnly = true)
-                }
+                if (!largeText && pricing?.label != null) ModelPickerPriceLabel(pricing, languageStore.language, priceOnly = true)
+                if (locked) LobsterIcon(LobsterIconName.ModelLock, 15.dp, tint = secondaryText)
+                else if (selected && onConfigure == null) LobsterIcon(LobsterIconName.Check, 18.dp)
             }
-            if (onConfigure != null) IconButton(onClick = onConfigure) {
-                LobsterIcon(LobsterIconName.MoreHorizontal, 16.dp, contentDescription = t("配置参数") + " · " + title, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (onConfigure != null) {
+                IconButton(onClick = {
+                    focus.clearFocus()
+                    LobsterHaptics.play(hapticView, LobsterHaptics.Event.SelectionChanged)
+                    onConfigure()
+                }) {
+                    LobsterIcon(LobsterIconName.MoreHorizontal, 16.dp, contentDescription = t("配置参数") + " · " + title, tint = secondaryText)
+                }
+                if (selected) LobsterIcon(LobsterIconName.Check, 18.dp)
+                Spacer(Modifier.width(if (selected) 18.dp else 8.dp))
             }
         }
     }
@@ -3217,7 +3280,7 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun ThinkingLevelControl(model: RemoteModelCatalogItem, current: String?, onSelect: (String) -> Unit) {
         var expanded by remember(model.key) { mutableStateOf(false) }
-        val title = t("思考强度")
+        val title = L10n.text("modelPicker.params.effort", languageStore.language)
         val value = t(remoteThinkingLevelLabel(current ?: "off"))
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
             Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(role = Role.Button) { expanded = true }
@@ -3496,8 +3559,9 @@ class MainActivity : ComponentActivity() {
             name to size
         } }.getOrNull()
         cancellation.throwIfCanceled()
-        val name = metadata?.first.orEmpty()
-        val mime = AlbumMediaPolicy.mimeType(runCatching { contentResolver.getType(uri) }.getOrNull(), name)
+        val video = DownloadedVideo.verify(this, uri, metadata?.first.orEmpty())
+        val name = video ?: metadata?.first.orEmpty()
+        val mime = video?.let(DownloadedVideo::mime) ?: AlbumMediaPolicy.mimeType(runCatching { contentResolver.getType(uri) }.getOrNull(), name)
         return when (AlbumMediaPolicy.kind(mime)) {
             AlbumMediaPolicy.Kind.IMAGE -> {
                 // A provider may support image decoding but not thumbnails. Keep the original
@@ -3597,6 +3661,9 @@ class MainActivity : ComponentActivity() {
                 name to size
             }
         }.getOrNull()
+        val video = metadata?.first?.let { DownloadedVideo.verify(this, uri, it) }
+        if (video != null) return HomeAttachment(UUID.randomUUID().toString(), video, false, uri,
+            originalMimeType = DownloadedVideo.mime(video), cloudMetadata = metadata.second?.let { video to it })
         return HomeAttachment(UUID.randomUUID().toString(), metadata?.first?.take(80) ?: "文件", false, uri,
             cloudMetadata = metadata?.first?.take(180)?.let { name -> metadata.second?.takeIf { it > 0 }?.let { name to it } })
     }
@@ -3676,12 +3743,7 @@ class MainActivity : ComponentActivity() {
             result.onSuccess { (loaded, deviceId) ->
                 remoteControlStateStale = false
                 val (snapshot, metadata, client) = loaded
-                if (remoteClient !== client) {
-                    remoteMessageGeneration++
-                    remoteClient?.clearSession()
-                    remoteClient = client
-                    activateRemoteRealtime(client)
-                }
+                if (installRemoteClient(client)) activateRemoteRealtime(client)
                 remoteSnapshot = snapshot
                 resetHomeAgentForComputerSwitch(owner.userId, selectedRemoteDeviceId, deviceId)
                 selectedRemoteDeviceId = deviceId
@@ -4205,6 +4267,11 @@ class MainActivity : ComponentActivity() {
         val hash = item.getString("sha256")
         val file = if (cacheArtifact) ws.api.cachedArtifact(directory, path, name, size, hash, progress)
             else ws.api.download(path, size, hash, File(directory, name))
+        val video = withContext(Dispatchers.IO) { DownloadedVideo.verify(this@MainActivity, Uri.fromFile(file), name) }
+        if (DownloadedVideo.candidate(name) != null) ws.recordVideo(hash, video != null)
+        if (video != null) {
+            return RemoteDownloadedFile(file, DownloadedVideo.mime(video), video)
+        }
         return RemoteDownloadedFile(file, item.field("mimeType") ?: mimeTypeForName(name), name)
     }
 
@@ -4477,7 +4544,7 @@ class MainActivity : ComponentActivity() {
                 workspace === ws && ws.taskId == id && chosen.all { selected -> current.any { it.eligible && it == selected } }
             }, onDismiss = { shareRequest = null })
         }
-        NavigationGlassScaffold(containerColor = conversationPageSurface(), floatingControls = true, topBar = {
+        NavigationGlassScaffold(constrainReadingWidth = true, containerColor = conversationPageSurface(), floatingControls = true, topBar = {
             val showsMenu = cloudOrigin == Screen.HOME
             ConversationNavigationBar(showsMenu, if (showsMenu) openDrawer else ::back,
                 title = {
@@ -4589,16 +4656,17 @@ class MainActivity : ComponentActivity() {
                             if (ws.inputHistory && row.cloudRows("assets").isNotEmpty() && ws.originalFiles[mid] == null) {
                                 val failure = attachmentErrors[mid]
                                 if (failure != null) CloudInlineRetry(failure, enabled = loadingAttachments[mid] != true) { cloudHistoryAction("retry", "cloud_detail"); readAttachments(mid) }
-                                else Surface(enabled = loadingAttachments[mid] != true, onClick = { readAttachments(mid) }, shape = CircleShape, color = MaterialTheme.colorScheme.primary.copy(alpha = .09f),
-                                    contentColor = MaterialTheme.colorScheme.primary) {
-                                    Row(Modifier.padding(horizontal = 12.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        LobsterIcon(LobsterIconName.DocumentFilled, 15.dp)
-                                        Text(t("查看原始附件"), style = LobsterTypography.Caption)
-                                    }
+                                else {
+                                    LaunchedEffect(ws, id, mid) { readAttachments(mid) }
+                                    LobsterActivityIndicator()
                                 }
                             }
-                            ws.originalFiles[mid].orEmpty().forEach { asset -> CloudArtifactButton(asset) { download(asset, false, mid) } }
+                            ws.originalFiles[mid].orEmpty().forEach { asset ->
+                                val busy = busyFile != null && busyFile == asset.field("assetId")
+                                CloudArtifactButton(asset, videoName = ws.attachmentVideoName(asset), busy = busy,
+                                    percent = if (busy) fileProgress.collectAsState().value else null,
+                                    onShare = { download(asset, true, mid) }) { download(asset, false, mid) }
+                            }
                         }
                         if (row.optJSONObject("contentRef") != null) {
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -5377,7 +5445,7 @@ class MainActivity : ComponentActivity() {
                 balanceLabel = t("可用积分"), planName = profilePlanName(),
                 isFreeUser = profileContent?.subscription?.isTrial == true,
                 languageLabel = L10n.text("profile.language.title", languageStore.language),
-                privacyLabel = t("隐私与权限"), aboutLabel = t("关于我们"), logoutLabel = t("退出登录"),
+                privacyLabel = t("隐私与权限"), logoutLabel = t("退出登录"),
                 onPurchase = if (BuildConfig.SUBSCRIPTIONS_ENABLED) ({
                     purchaseReturnScreen = Screen.PROFILE
                     requireLogin(Screen.PROFILE_PURCHASE)
@@ -5391,8 +5459,9 @@ class MainActivity : ComponentActivity() {
                 onPrivacy = { recordNavigation(RLogContract.page(Screen.PROFILE_PRIVACY.name), "profile"); screen = Screen.PROFILE_PRIVACY },
                 onFeedback = { requireLogin(Screen.PROFILE_HELP) },
                 onAbout = { recordNavigation(RLogContract.page(Screen.PROFILE_ABOUT.name), "profile"); screen = Screen.PROFILE_ABOUT },
+                onVersion = { if (!openAppUpdatePage(this@MainActivity)) toast("无法打开链接") },
                 onLogout = { showLogoutConfirmation = true },
-                onAccountClosure = account?.let { current -> {
+                onAccountClosure = account?.takeIf { it.browserOrigin == null }?.let { current -> {
                     accountClosure.start(current)
                     recordNavigation("accountClosure", "profile")
                     screen = Screen.ACCOUNT_CLOSURE
@@ -5685,7 +5754,13 @@ class MainActivity : ComponentActivity() {
         val next = if (enabled) AppEnvironment.TEST else AppEnvironment.PRODUCTION
         try { if (!AppConfiguration.select(next)) return }
         catch (error: Exception) { toast(error.message ?: "保存服务环境失败"); return }
+        browserLogin.cancel()
         LoginGateway.environmentChanged()
+        user?.browserOrigin?.let { previousOrigin ->
+            BusinessSessionStore(this, previousOrigin).clear()
+            clearSignedInState(logoutProvider = false)
+            screen = Screen.LOGIN_METHOD
+        }
         AndroidAttribution.observe(this, user?.ownerId)
         checkInLoginEnvironment = null
         resetTestModeUnlock()
@@ -5718,7 +5793,7 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun ProfileAboutScreen() {
-        PageScaffold(t("关于我们"), onBack = { screen = Screen.PROFILE }, centered = true, compactProfileHeader = true) { modifier ->
+        PageScaffold(L10n.text("profile.about.title", languageStore.language), onBack = { screen = Screen.PROFILE }, centered = true, compactProfileHeader = true) { modifier ->
             Column(modifier.background(profileCanvas()), horizontalAlignment = Alignment.CenterHorizontally) {
                 Column(
                     Modifier.weight(1f).verticalScroll(rememberScrollState()).navigationContentInset().padding(horizontal = 16.dp),
@@ -5838,9 +5913,20 @@ class MainActivity : ComponentActivity() {
             onConsent = { agreed = !agreed },
             onPrivacy = { openPolicy("个人信息处理规则", BuildConfig.PRIVACY_URL) },
             onTerms = { openPolicy("服务协议", BuildConfig.TERMS_URL) },
-            onContinue = { loginCodeError = null; screen = Screen.LOGIN_PHONE },
-            onClose = { loginConsentPrompt.value = false; profileLoginReturn = null; checkInLoginEnvironment = null; screen = Screen.HOME },
-            consentPrompt = loginConsentPrompt, language = languageStore.language, allowsDismissal = !requiresLogin)
+            onContinue = { browserLogin.cancel(); loginCodeError = null; screen = Screen.LOGIN_PHONE },
+            onClose = { browserLogin.cancel(); loginConsentPrompt.value = false; profileLoginReturn = null; checkInLoginEnvironment = null; screen = Screen.HOME },
+            consentPrompt = loginConsentPrompt, language = languageStore.language, allowsDismissal = !requiresLogin,
+            employeeLogo = LoginGateway.browserLogin?.logoResource, waiting = browserLogin.waiting,
+            employeeConsentTarget = employeeConsentTarget, onEmployee = browserLogin::start, onCancelEmployee = browserLogin::cancel)
+        browserLogin.confirmation?.let { account ->
+            LobsterConfirmationDialog(title = L10n.text("login.method.employee"),
+                message = L10n.text("login.employee.confirm").format(account),
+                cancelTitle = t("取消"), confirmTitle = t("登录"), onCancel = browserLogin::cancel,
+                onConfirm = { browserLogin.confirm()?.let { completeLogin(it, AppAnalytics.begin(RLogAction.AUTH, "operation" to "login")) } })
+        }
+        if (browserLogin.failed) LobsterAlertDialog(onDismissRequest = browserLogin::cancel,
+            title = { Text(L10n.text("login.method.employee")) }, text = { Text(L10n.text("login.employee.failed")) },
+            confirmButton = { LobsterPrimaryButton(onClick = browserLogin::cancel) { Text(t("知道了")) } })
     }
 
     @Composable
@@ -5947,6 +6033,7 @@ class MainActivity : ComponentActivity() {
         retry: (() -> Unit)? = null,
         scrollable: Boolean = true,
         icon: LobsterIconName = LobsterIconName.WifiOff,
+        retryEnabled: Boolean = true,
     ) {
         LaunchedEffect(screen, retry != null) {
             Log.i("LobsterRenderer", "Remote empty state displayed page=${screen.name} " +
@@ -5955,7 +6042,7 @@ class MainActivity : ComponentActivity() {
         Box(modifier, contentAlignment = Alignment.Center) {
             RemoteReadStateContent(title, message, icon,
                 modifier = if (scrollable) Modifier.verticalScroll(rememberScrollState()) else Modifier,
-                retry = retry)
+                retry = retry, retryEnabled = retryEnabled)
         }
     }
 
@@ -5993,7 +6080,20 @@ class MainActivity : ComponentActivity() {
         DisposableEffect(Unit) {
             onDispose { resetRemotePresenceDisplay() }
         }
-        // Preserve help and rows during background refresh.
+        var pullRequested by remember { mutableStateOf(false) }
+        var refreshThrottled by remember { mutableStateOf(false) }
+        LaunchedEffect(remoteLoading) { if (!remoteLoading) pullRequested = false }
+        LaunchedEffect(refreshThrottled) {
+            if (refreshThrottled) { delay(3_000); refreshThrottled = false }
+        }
+        val canRefresh = networkAvailable && !remoteLoading && !refreshThrottled
+        fun refreshManually(entry: String) {
+            if (!networkAvailable || remoteLoading || refreshThrottled) return
+            refreshThrottled = true
+            pullRequested = entry == "devices_pull"
+            AppAnalytics.record(RLogAction.DEVICE, "operation" to "refresh", "entry" to entry)
+            refreshRemoteDevices()
+        }
         var recoveryMessage by remember { mutableStateOf<String?>(null) }
         var syncHelp by remember { mutableStateOf(false) }
         recoveryMessage?.let { message ->
@@ -6009,13 +6109,13 @@ class MainActivity : ComponentActivity() {
                     navigationIcon = { Box(Modifier.padding(start = 8.dp)) { IconButton(onClick = openDrawer, modifier = Modifier.size(48.dp)) {
                         DrawerMenuIcon(t("打开菜单"))
                     } } },
-                    actions = { IconButton(onClick = { AppAnalytics.record(RLogAction.DEVICE, "operation" to "refresh", "entry" to "devices"); refreshRemoteDevices() }, enabled = networkAvailable && !remoteLoading,
+                    actions = { IconButton(onClick = { refreshManually("devices") }, enabled = canRefresh,
                         modifier = Modifier.size(44.dp)) {
                         if (remoteLoading) {
                             LobsterActivityIndicator()
                         } else {
                             LobsterIcon(LobsterIconName.Refresh, 18.dp, contentDescription = t("刷新电脑列表"),
-                                tint = MaterialTheme.colorScheme.onSurface.copy(alpha = if (networkAvailable) 1f else 0.38f))
+                                tint = MaterialTheme.colorScheme.onSurface.copy(alpha = if (canRefresh) 1f else 0.45f))
                         }
                     } },
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
@@ -6025,20 +6125,15 @@ class MainActivity : ComponentActivity() {
             val devices = remoteSnapshot?.items.orEmpty()
             LobsterPullToRefresh(
                 headerHeight = padding.calculateTopPadding(),
-                enabled = networkAvailable && !remoteLoading,
-                isRefreshing = remoteLoading && remoteDevicesSnapshotLoaded,
-                onRefresh = {
-                    if (networkAvailable && !remoteLoading) {
-                        AppAnalytics.record(RLogAction.DEVICE, "operation" to "refresh", "entry" to "devices_pull")
-                        refreshRemoteDevices()
-                    }
-                },
+                enabled = canRefresh,
+                isRefreshing = pullRequested && remoteLoading,
+                onRefresh = { refreshManually("devices_pull") },
                 modifier = Modifier.fillMaxSize().padding(bottom = padding.calculateBottomPadding()),
             ) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                     Column(Modifier.widthIn(max = 720.dp).fillMaxSize().verticalScroll(rememberScrollState())
                         .padding(start = 16.dp, end = 16.dp, top = padding.calculateTopPadding() + 8.dp, bottom = 32.dp),
-                        verticalArrangement = Arrangement.spacedBy(20.dp)) {
+                        verticalArrangement = Arrangement.spacedBy(16.dp)) {
                         if (!networkAvailable && devices.isEmpty()) RemoteReadState(
                             "暂时无法加载电脑", "网络不可用，请检查网络连接。",
                             Modifier.fillMaxWidth(), scrollable = false,
@@ -6063,26 +6158,23 @@ class MainActivity : ComponentActivity() {
                                 RemoteReadState(
                                     "暂时无法加载电脑", checkNotNull(remoteError),
                                     Modifier.fillMaxWidth(),
-                                    retry = {
-                                        AppAnalytics.record(RLogAction.DEVICE, "operation" to "refresh", "entry" to "devices")
-                                        refreshRemoteDevices()
-                                    },
+                                    retry = { refreshManually("devices") }, retryEnabled = canRefresh,
                                     scrollable = false,
                                     icon = LobsterIconName.WifiOff,
                                 )
                             }
                             if (devices.isEmpty() && remoteError == null && remoteDevicesSnapshotLoaded) {
                                 RemoteDeviceDownloadCard(languageStore.language, loading = remoteLoading,
-                                    onCheck = { refreshRemoteDevices() })
+                                    checkEnabled = canRefresh, onCheck = { refreshManually("devices_empty_check") })
                             }
                             if (devices.isNotEmpty()) {
-                                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                                     val connections = remoteConnectionSnapshot
                                     val onlineSlotUsed = when {
                                         connections != null && connections.presenceAvailable -> connections.onlineSlotsUsed
                                         else -> remoteSnapshot?.onlineSlotsUsed
                                     }
-                                    val onlineSlotMax = connections?.maxOnlineDesktops ?: remoteSnapshot?.maxOnlineDesktops
+                                    val onlineSlotMax = connections?.takeIf { it.presenceAvailable }?.maxOnlineDesktops ?: remoteSnapshot?.maxOnlineDesktops
                                     val onlineSlotCount = onlineSlotUsed ?: devices.count { it.isOnline }
                                     Row(
                                         modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
@@ -6137,13 +6229,16 @@ class MainActivity : ComponentActivity() {
                                             presentation == RemoteDesktopVisualState.OFFLINE ||
                                                 presentation == RemoteDesktopVisualState.OFFLINE_AUTHORIZED -> {
                                                 val base = t(presentation.title)
-                                                val lastSeen = formatDeviceLastSeen(device.lastSeenAt, languageStore.language)
+                                                val lastSeen = formatDeviceLastSeen(device.lastSeenAt, languageStore.language, useCalendarUnits = true)
                                                 if (lastSeen != null) "$base · $lastSeen" else base
                                             }
-                                            device.isSyncOnly && isOnlineConnected -> t("在线 · 仅云端同步（未开远控）")
+                                            presentation == RemoteDesktopVisualState.AVAILABLE || presentation == RemoteDesktopVisualState.STALE ->
+                                                t(if (device.isSyncOnly) "在线 · 仅云端同步（未开远控）" else "在线可用")
+                                            presentation == RemoteDesktopVisualState.SYNC_ERROR -> t("在线 · 记录同步异常")
                                             else -> t(presentation.title)
                                         }
                                         fun useDevice() {
+                                            LobsterHaptics.play(window.decorView, LobsterHaptics.Event.SelectionChanged)
                                             cancelVoiceInput()
                                             if (workspace?.cloud == true) discardCloudUploads()
                                             workspace?.select(false)
@@ -6163,7 +6258,7 @@ class MainActivity : ComponentActivity() {
                                                 else -> "请确认电脑已联网，并在 LobsterAI 中检查“手机控制电脑”相关设置。如果此前断开过电脑连接，请先在电脑端恢复；若提示需要更新，请先更新电脑版。完成后回到 App，点击右上角刷新。"
                                             }
                                         }
-                                        val cardShape = RoundedCornerShape(16.dp)
+                                        val cardShape = RoundedCornerShape(18.dp)
                                         Surface(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -6171,8 +6266,8 @@ class MainActivity : ComponentActivity() {
                                             shape = cardShape,
                                             color = MaterialTheme.colorScheme.surface,
                                             border = BorderStroke(
-                                                if (isCurrentSelected) 1.dp else 0.75.dp,
-                                                if (isCurrentSelected) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.18f)
+                                                if (isCurrentSelected) .75.dp else .5.dp,
+                                                if (isCurrentSelected) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)
                                                 else MaterialTheme.colorScheme.outline,
                                             ),
                                         ) {
@@ -6184,17 +6279,19 @@ class MainActivity : ComponentActivity() {
                                                             status = statusText,
                                                             statusColor = if (waitingForApproval) RemoteDevicePalette.waiting else presentationColor,
                                                             icon = if (device.platformLabel == "macOS") LobsterIconName.Laptop else LobsterIconName.Computer,
-                                                            busy = remoteBusyDeviceId == device.id, selected = false,
+                                                            dotColor = if (isOnlineConnected && presentation != RemoteDesktopVisualState.SYNC_ERROR) RemoteDevicePalette.online
+                                                                else if (waitingForApproval || presentation == RemoteDesktopVisualState.SYNC_ERROR) RemoteDevicePalette.waiting else RemoteDevicePalette.supporting,
+                                                            busy = waitingForApproval || remoteBusyDeviceId == device.id, selected = false,
                                                             selectedLabel = t("已选择"),
                                                             onSelect = null,
                                                             isOnline = isOnlineConnected,
                                                             badgeLabel = if (isCurrentSelected) t("当前使用") else null,
                                                         )
                                                     }
-                                                    if (remoteBusyDeviceId != device.id) Box {
+                                                    if (!waitingForApproval && remoteBusyDeviceId != device.id) Box {
                                                         IconButton(modifier = Modifier.size(44.dp), enabled = networkAvailable && remoteBusyDeviceId == null,
                                                             onClick = { managementExpanded = true }) {
-                                                            Box(Modifier.size(34.dp).background(RemoteDevicePalette.homeAuxiliarySurface, CircleShape),
+                                                            Box(Modifier.size(34.dp).background(RemoteDevicePalette.secondarySurface, CircleShape),
                                                                 contentAlignment = Alignment.Center) {
                                                                 LobsterIcon(LobsterIconName.MoreHorizontal, 16.dp, tint = RemoteDevicePalette.secondary,
                                                                     contentDescription = t("管理此电脑"))
@@ -6210,8 +6307,7 @@ class MainActivity : ComponentActivity() {
                                                                 if (index > 0 && action.destructive != ordered[index - 1].destructive)
                                                                     LobsterActionMenuDivider()
                                                                 val opensWorkspace = action == RemoteDeviceMenuAction.SWITCH || action == RemoteDeviceMenuAction.OPEN
-                                                                val label = if (opensWorkspace && device.isSyncOnly) "查看同步任务" else action.label
-                                                                LobsterActionMenuItem(t(label), action.icon,
+                                                                LobsterActionMenuItem(t(action.label), action.icon,
                                                                     enabled = !opensWorkspace || (!cloudSubmitting && !remoteHomeSubmitting),
                                                                     destructive = action.destructive) {
                                                                     if (!managementExpanded) return@LobsterActionMenuItem
@@ -6231,22 +6327,14 @@ class MainActivity : ComponentActivity() {
                                                 if (presentation == RemoteDesktopVisualState.STALE || presentation == RemoteDesktopVisualState.SYNC_ERROR) {
                                                     val stale = presentation == RemoteDesktopVisualState.STALE
                                                     val canSend = device.availableForHomeTask
-                                                    Text(t(when {
+                                                    RemoteDeviceNotice(t(when {
                                                         stale && canSend -> "可正常发任务，最新记录可能稍后同步"
                                                         stale -> "电脑端最新记录可能稍后同步"
                                                         canSend -> "仍可发任务，但电脑端最近记录未更新"
                                                         else -> "电脑端最近记录暂未更新"
-                                                    }), style = LobsterTypography.Caption)
-                                                    TextButton(onClick = {
-                                                        if (stale) refreshRemoteDevices() else openSyncErrorHelp()
-                                                    }) {
-                                                        if (stale) LobsterIcon(LobsterIconName.Refresh, 12.dp)
-                                                        if (stale) Spacer(Modifier.width(3.dp))
-                                                        Text(t(if (stale) "刷新" else "查看原因"))
-                                                        if (!stale) {
-                                                            Spacer(Modifier.width(3.dp))
-                                                            LobsterIcon(LobsterIconName.ChevronRight, 10.dp)
-                                                        }
+                                                    }), t(if (stale) "刷新" else "查看原因"), refresh = stale,
+                                                        enabled = !stale || canRefresh) {
+                                                        if (stale) refreshManually("devices_sync_stale") else openSyncErrorHelp()
                                                     }
                                                 }
                                                 if (waitingForApproval) {
@@ -6258,41 +6346,8 @@ class MainActivity : ComponentActivity() {
                                                 } else if (needsHelp || presentation == RemoteDesktopVisualState.NEEDS_ACCESS || !device.hasReadAccess) {
                                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                                         if (needsHelp) {
-                                                            val summary: @Composable (Modifier) -> Unit = { modifier ->
-                                                                Text(t(if (removed) "远程同步与控制已暂停。请在电脑端恢复后刷新此列表。"
-                                                                    else "请检查电脑网络与远程连接"),
-                                                                    modifier = modifier,
-                                                                    color = RemoteDevicePalette.secondary,
-                                                                    style = LobsterTypography.SecondaryBody)
-                                                            }
-                                                            val helpButton: @Composable () -> Unit = {
-                                                                TextButton(onClick = {
-                                                                    openRecoveryHelp()
-                                                                }, modifier = Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp),
-                                                                    contentPadding = PaddingValues(horizontal = 4.dp)) {
-                                                                    Text(t("恢复帮助"),
-                                                                        color = RemoteDevicePalette.helpLink,
-                                                                        style = LobsterTypography.SecondaryBody)
-                                                                    Spacer(Modifier.width(4.dp))
-                                                                    LobsterIcon(LobsterIconName.ChevronRight, 12.dp,
-                                                                        tint = RemoteDevicePalette.helpLink)
-                                                                }
-                                                            }
-                                                            val helpModifier = Modifier.fillMaxWidth()
-                                                                .background(MaterialTheme.colorScheme.background, RoundedCornerShape(8.dp))
-                                                                .padding(horizontal = 12.dp, vertical = 4.dp)
-                                                            if (LocalDensity.current.fontScale >= 1.5f) {
-                                                                Column(helpModifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                                                    summary(Modifier.fillMaxWidth())
-                                                                    helpButton()
-                                                                }
-                                                            } else {
-                                                                Row(helpModifier, verticalAlignment = Alignment.CenterVertically,
-                                                                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                                                    summary(Modifier.weight(1f))
-                                                                    helpButton()
-                                                                }
-                                                            }
+                                                            RemoteDeviceNotice(t(if (removed) "远程同步与控制已暂停。请在电脑端恢复后刷新此列表。"
+                                                                else "请检查电脑网络与远程连接"), t("恢复帮助")) { openRecoveryHelp() }
                                                         }
                                                         if (presentation == RemoteDesktopVisualState.NEEDS_ACCESS) {
                                                             RemoteDeviceActionButton(if (remoteBusyDeviceId == device.id) "连接中…" else "连接",
@@ -6303,7 +6358,7 @@ class MainActivity : ComponentActivity() {
                                                 }
                                                 if (!waitingForApproval && device.hasReadAccess && (needsHelp || isOnlineConnected)) {
                                                     if (!needsHelp && device.isSyncOnly) Text(t("若要发送任务，请在电脑端开启“允许手机连接此电脑”。"), style = LobsterTypography.Caption)
-                                                    RemoteDeviceButton(t(if (!device.availableForHomeTask && !isCurrentSelected) "切换到此电脑 · 查看历史" else if (!device.availableForHomeTask) "查看历史任务" else if (isCurrentSelected) "向此电脑发任务" else "切换到此电脑"),
+                                                    RemoteDeviceButton(t(device.cardActionLabel(isCurrentSelected, needsHelp)),
                                                         if (isCurrentSelected && !needsHelp) RemoteDeviceButtonStyle.PRIMARY else RemoteDeviceButtonStyle.SECONDARY, Modifier.fillMaxWidth(),
                                                         trailingArrow = true, enabled = remoteBusyDeviceId == null && !cloudSubmitting && !remoteHomeSubmitting) {
                                                         useDevice()
@@ -6337,7 +6392,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun formatDeviceLastSeen(raw: String?, language: AppLanguage): String? {
+    private fun formatDeviceLastSeen(raw: String?, language: AppLanguage, useCalendarUnits: Boolean = false): String? {
         if (raw.isNullOrBlank()) return null
         val instant = runCatching { java.time.Instant.parse(raw) }.getOrNull() ?: return null
         val now = java.time.Instant.now()
@@ -6355,8 +6410,17 @@ class MainActivity : ComponentActivity() {
                 if (zh) "${h}小时前" else "${h}h ago"
             }
             else -> {
-                val d = seconds / 86400
-                if (zh) "${d}天前" else "${d}d ago"
+                val days = seconds / 86400
+                if (!useCalendarUnits) return if (zh) "${days}天前" else "${days}d ago"
+                val (count, unit) = when {
+                    days >= 365 -> days / 365 to RelativeUnit.YEARS
+                    days >= 30 -> days / 30 to RelativeUnit.MONTHS
+                    days >= 7 -> days / 7 to RelativeUnit.WEEKS
+                    else -> days to RelativeUnit.DAYS
+                }
+                RelativeDateTimeFormatter.getInstance(
+                    if (zh) java.util.Locale.SIMPLIFIED_CHINESE else java.util.Locale.ENGLISH
+                ).format(count.toDouble(), RelativeDateTimeFormatter.Direction.LAST, unit)
             }
         }
     }
@@ -6534,8 +6598,8 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun remoteDeviceStatusColor(state: RemoteDesktopVisualState): Color = when (state) {
-        RemoteDesktopVisualState.AVAILABLE, RemoteDesktopVisualState.SYNCING -> RemoteDevicePalette.online
-        RemoteDesktopVisualState.STALE, RemoteDesktopVisualState.SYNC_ERROR -> RemoteDevicePalette.waiting
+        RemoteDesktopVisualState.AVAILABLE, RemoteDesktopVisualState.SYNCING, RemoteDesktopVisualState.STALE -> RemoteDevicePalette.success
+        RemoteDesktopVisualState.SYNC_ERROR -> RemoteDevicePalette.waiting
         RemoteDesktopVisualState.NEEDS_ACCESS -> RemoteDevicePalette.unconnected
         RemoteDesktopVisualState.OFFLINE, RemoteDesktopVisualState.OFFLINE_AUTHORIZED,
         RemoteDesktopVisualState.REMOTE_DISABLED, RemoteDesktopVisualState.ONLINE_LIMIT,
@@ -6777,7 +6841,8 @@ class MainActivity : ComponentActivity() {
             border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outline)) {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(session.title.ifBlank { "未命名会话" },
+                    if (session.isForked) SessionForkIcon()
+                    Text(session.displayTitle,
                         modifier = Modifier.weight(1f),
                         maxLines = if (largeText) Int.MAX_VALUE else 2,
                         overflow = TextOverflow.Ellipsis,
@@ -6902,6 +6967,9 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(session.id, remotePendingSend?.id) {
             if (remotePendingSend?.sessionId == session.id) localModelChanges = localModelChanges.seal()
         }
+        val displayedTurnMessages = remember(continuation, remoteMessages) {
+            continuation?.messagesForDisplay(remoteMessages) ?: remoteMessages
+        }
         val placementResponseId = remember(continuation, remoteMessages) { continuation?.placementResponseId(remoteMessages) }
         val entries = remember(remoteMessages, remoteTools, localModelChanges.notices, optimistic, continuation) {
             val pendingUser = when {
@@ -6912,10 +6980,11 @@ class MainActivity : ComponentActivity() {
                         continuation.text.trim(), continuation.attachmentCount, isCreate = false)
                 else -> null
             }
-            RemoteConversationTimeline.entries(remoteMessages, remoteTools, localModelChanges.notices, pendingUser, placementResponseId)
+            RemoteConversationTimeline.entries(displayedTurnMessages, remoteTools, localModelChanges.notices, pendingUser, placementResponseId)
         }
         val awaitingUserProjection = continuation != null && continuation.projectedUser(remoteMessages) == null &&
-            (placementResponseId != null || continuation.hasResponse(remoteMessages) || continuation.hasTerminalRun(session, remoteMessages))
+            (displayedTurnMessages.size != remoteMessages.size || placementResponseId != null ||
+                continuation.hasResponse(remoteMessages) || continuation.hasTerminalRun(session, remoteMessages))
         var refreshedProjectionSeq by remember(continuation?.submissionId) { mutableStateOf<Pair<String, String?>?>(null) }
         LaunchedEffect(session.id, continuation?.submissionId, displayedReadSeq, awaitingUserProjection,
             networkAvailable, remoteSyncEnabled, remoteMessagesLoading) {
@@ -7211,6 +7280,11 @@ class MainActivity : ComponentActivity() {
                 remoteClient?.controlCapabilities, remotePendingSend, currentRun?.status)
                 ?: if (remoteClient?.hasServerClock != true) "正在同步服务器时间" else null
         val isStoppingRun = hasStopRequest || currentRun?.status == "cancelling"
+        val stoppedNotice = statusNotice?.takeIf { session.runStatus == "cancelled" && !isStoppingRun }
+        val stoppedAnchor = remember(entries, stoppedNotice, latestActivityUser, remoteTools) {
+            stoppedNotice?.let { RemoteActivityLayout.stoppedFooterAnchor(entries, it, latestActivityUser, remoteTools) }
+        }
+        val lastTranscriptEntry = entries.lastOrNull { it.messageIds.isNotEmpty() }
         val hasConnectionIssue = !networkAvailable || detailDevice?.isOnline != true
         val hasActiveRun = currentRun != null && currentRun.status !in setOf("succeeded", "failed", "cancelled", "interrupted")
         val showUnavailableControlNotice = !isOptimisticCreate && (statusNotice == null || detailDevice?.isSyncOnly != true) && activityInterruption == null &&
@@ -7259,9 +7333,25 @@ class MainActivity : ComponentActivity() {
             if (uri != null) {
                 runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
                 val analytics = AppAnalytics.begin(RLogAction.FILE, "operation" to "add", "page" to "conversation", "resource_source" to "file")
-                runCatching { fileAttachment(uri) }
-                    .onSuccess { remoteDetailAttachments.add(it); analytics.success("attachment_count" to 1) }
-                    .onFailure { analytics.record("end", "failed", "attachment_count" to 0); attachmentFailure("所选文件无法读取，请重新选择。") }
+                lifecycleScope.launch {
+                    runCatching { withContext(Dispatchers.IO) { fileAttachment(uri) } }
+                        .onSuccess { attachment ->
+                            if (screen == Screen.SESSION_DETAIL && selectedSession?.id == session.id) {
+                                remoteDetailAttachments.add(attachment)
+                                analytics.success("attachment_count" to 1)
+                            } else {
+                                analytics.record("end", "cancelled", "attachment_count" to 0)
+                            }
+                        }
+                        .onFailure { error ->
+                            if (error is java.util.concurrent.CancellationException) {
+                                analytics.failure(error)
+                                throw error
+                            }
+                            analytics.record("end", "failed", "attachment_count" to 0)
+                            attachmentFailure("所选文件无法读取，请重新选择。")
+                        }
+                }
             }
         }
         val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
@@ -7356,7 +7446,7 @@ class MainActivity : ComponentActivity() {
         }
         BoxWithConstraints(Modifier.fillMaxSize()) {
         val bottomBarLimit = (maxHeight - 96.dp).coerceAtLeast(maxHeight / 2)
-        NavigationGlassScaffold(containerColor = conversationPageSurface(), floatingControls = true, topBar = {
+        NavigationGlassScaffold(constrainReadingWidth = true, containerColor = conversationPageSurface(), floatingControls = true, topBar = {
             val showsMenu = AppDrawerNavigation.showsMenu(Screen.SESSION_DETAIL.name, sessionDetailBackScreen in setOf(Screen.SESSIONS, Screen.TASK_SEARCH))
             ConversationNavigationBar(showsMenu, if (showsMenu) openDrawer else ::leaveRemoteSessionDetail,
                 title = {
@@ -7366,9 +7456,9 @@ class MainActivity : ComponentActivity() {
                     val headerAgent = agentCatalog?.items?.firstOrNull { it.id == headerId }
                     val headerIcon = if (session.agentId == null && session.agentIcon != null) session.agentIcon else
                         AgentAvatarSelection.icon(session.deviceId, headerId, headerAgent, listOf(session), supportsMultiAgent = agentCatalog != null)
-                    ConversationAgentTitle(session.title.ifBlank { t("未命名会话") },
+                    ConversationAgentTitle(session.displayTitle,
                         headerIcon, headerId == defaultId || headerId == "main" || headerAgent?.isMainAgent == true,
-                        sessionId = session.id,
+                        sessionId = session.id, isForked = session.isForked,
                         activity = remoteAgentActivitySnapshot(session, remoteMessages, remoteTools, continuation,
                             pendingProjection = awaitingInputRun || optimistic != null && (optimistic.commandId == null || deliveryLabel != null),
                             interrupted = !networkAvailable || detailDevice?.connectionStatus == "offline" ||
@@ -7665,7 +7755,7 @@ class MainActivity : ComponentActivity() {
                         )
                         is RemoteConversationEntry.Response -> Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             val responseBlocks = entry.values.flatMap { owner -> owner.blocks.map { RemoteResponseBlock(owner.id, it) } }
-                            val terminalNotice = entry == entries.lastOrNull { it.messageIds.isNotEmpty() } &&
+                            val terminalNotice = entry == lastTranscriptEntry &&
                                 statusNotice?.concludes(entry.values, latestActivityUser) == true
                             val inProgress = !terminalNotice && RemoteActivityPresentation.isActive(entry.values, session, latestActivityUser, continuation)
                             val live = allowsLiveActivity && inProgress
@@ -7703,7 +7793,9 @@ class MainActivity : ComponentActivity() {
                             RemoteActivityLayout.footerMessage(partition.visible, inProgress)?.let { last ->
                                 RemoteConversationMessage(last, session.id, responseBlocks = responseBlocks,
                                     suppressedBlocks = last.blocks.map { RemoteResponseBlock(last.id, it) }.toSet(),
-                                    responseIsActive = inProgress, activityAvailable = false)
+                                    responseIsActive = inProgress, activityAvailable = false,
+                                    remoteUsage = if (stoppedNotice?.concludes(entry.values, latestActivityUser) == true)
+                                        RemoteTaskCredits.responseUsage(entry.values, remoteTurnCredits) else null)
                             }
                             if (live) {
                                 val tail = sections.lastOrNull()
@@ -7724,6 +7816,12 @@ class MainActivity : ComponentActivity() {
 
                         }
                         is RemoteConversationEntry.Tools -> RemoteToolGroup(entry)
+                    }
+                    if (stoppedAnchor != null && entry == lastTranscriptEntry) {
+                        val copyText = if (stoppedAnchor.role == "assistant") RemoteConversationTimeline.copyText(stoppedAnchor) else ""
+                        ConversationMessageFooter(stoppedAnchor, copyText, timestamp = session.runFinishedAt ?: stoppedAnchor.createdAt,
+                            model = stoppedAnchor.modelDisplayName ?: latestActivityUser?.modelDisplayName,
+                            usage = latestActivityUser?.turnUsage)
                     }
                 }
                 optimistic?.let { pending ->
@@ -7748,7 +7846,7 @@ class MainActivity : ComponentActivity() {
                 }
                 // Keep control feedback below the current turn, including local
                 // placeholders that have not reached the server message list yet.
-                if (statusNotice != null && currentRun?.status != "reconciling" && !isStoppingRun) {
+                if (statusNotice != null && stoppedNotice == null && currentRun?.status != "reconciling" && !isStoppingRun) {
                     item(key = "run-status-notice") {
                         RemoteConversationStatusNotice(L10n.source(statusNotice.title),
                             L10n.source(statusNotice.detail.orEmpty()), informational = statusNotice.informational)
@@ -7923,9 +8021,19 @@ class MainActivity : ComponentActivity() {
     private fun conversationPageSurface() = if (isLobsterInDarkTheme()) LobsterColors.DarkSurface else Color.White
 
     @Composable
+    private fun DesktopQuoteText(text: String) {
+        val secondary = if (isLobsterInDarkTheme()) LobsterColors.DarkSecondaryText else LobsterColors.SecondaryText
+        Row(Modifier.height(IntrinsicSize.Min).clearAndSetSemantics { contentDescription = text },
+            horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            Spacer(Modifier.width(2.dp).fillMaxHeight().background(secondary.copy(alpha = 0.5f), CircleShape))
+            androidx.compose.material3.Text(text.substringAfter('\n'), style = LobsterTypography.SecondaryBody, color = secondary)
+        }
+    }
+
+    @Composable
     private fun ConversationUserBubble(
         text: String, messageId: String,
-        modifier: Modifier = Modifier, content: @Composable () -> Unit,
+        modifier: Modifier = Modifier, textBlocks: List<RemoteContentBlock> = emptyList(), content: @Composable () -> Unit,
     ) {
         var menu by remember(messageId) { mutableStateOf(false) }
         val bubble = if (isLobsterInDarkTheme()) Color(0xFF222635) else Color(0xFFF2F3F8)
@@ -7940,7 +8048,14 @@ class MainActivity : ComponentActivity() {
             Box {
                 Column(actions.background(bubble, RoundedCornerShape(20.dp)).padding(horizontal = 15.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (text.isNotEmpty()) androidx.compose.material3.Text(text, style = LobsterTypography.Body,
+                    if (textBlocks.any { it.isDesktopQuote }) {
+                        textBlocks.forEach { block ->
+                            block.text?.takeIf(String::isNotBlank)?.let { body ->
+                                if (block.isDesktopQuote) DesktopQuoteText(body)
+                                else androidx.compose.material3.Text(body, style = LobsterTypography.Body, color = conversationTextColor())
+                            }
+                        }
+                    } else if (text.isNotEmpty()) androidx.compose.material3.Text(text, style = LobsterTypography.Body,
                         color = conversationTextColor())
                     content()
                 }
@@ -7967,13 +8082,15 @@ class MainActivity : ComponentActivity() {
         userAttachments: (@Composable () -> Unit)? = null,
         onCloudShare: (() -> Unit)? = null,
         cloudCredits: TurnCreditsDisplay? = null,
+        remoteUsage: RemoteTurnUsage? = null,
     ) {
         if (message.role == "user" && !message.isReference) {
             val attachments = message.blocks.filter { it.type == "attachment" || it.type == "artifact" }
-            val visibleText = message.blocks.filter { it.type == "text" || it.type == "markdown" }
-                .mapNotNull { it.text?.takeIf(String::isNotBlank) }.joinToString("\n")
+            val textBlocks = message.blocks.filter { it.type == "text" || it.type == "markdown" }
+            val separator = if (textBlocks.any { it.isDesktopQuote }) "\n\n" else "\n"
+            val visibleText = textBlocks.mapNotNull { it.text?.takeIf(String::isNotBlank) }.joinToString(separator)
                 .ifBlank { if (attachments.isEmpty()) message.body else "" }.trim()
-            ConversationUserBubble(visibleText, message.id, Modifier.padding(vertical = 4.dp)) {
+            ConversationUserBubble(visibleText, message.id, Modifier.padding(vertical = 4.dp), textBlocks = if (desktopActions) textBlocks else emptyList()) {
                 userAttachments?.invoke()
                 attachments.forEach { attachment -> RemoteUserAttachment(attachment, sessionId, message.id) }
                 if (activityAvailable && responseIsActive && message.status == "streaming") RemoteGeneratingLabel()
@@ -8030,43 +8147,53 @@ class MainActivity : ComponentActivity() {
             if (showFooter && !responseIsActive && message.role == "assistant" && !message.isReference) {
                 val copyText = RemoteConversationTimeline.copyText(message)
                 if (copyText.isNotEmpty()) {
-                    Row(Modifier.fillMaxWidth().padding(top = MessageFooterLayout.TopPadding), verticalAlignment = Alignment.CenterVertically) {
-                        if (RemoteSessionReadState.instant(message.createdAt) != null) {
-                            Text(RemoteConversationTimeline.messageTime(message.createdAt),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant, style = LobsterTypography.Caption, maxLines = 1)
-                            Spacer(Modifier.width(9.dp))
-                        }
-                        val creditsEnabled = desktopActions && remoteClient?.controlCapabilities?.let {
-                            it.projectionVersion == 6 && "task_credits_v1" in it.capabilities
-                        } == true && remoteSnapshot?.items.orEmpty().any { it.id == selectedSession?.deviceId && it.hasReadAccess && "task_credits_v1" in it.capabilities }
-                        val copied = copiedRemoteMessageId == message.id
-                        IconButton(onClick = { copyConversationMessage(message.id, copyText) },
-                            modifier = Modifier.size(width = MessageFooterLayout.ButtonWidth, height = MessageFooterLayout.ButtonHeight)) {
-                            LobsterIcon(if (copied) LobsterIconName.Check else LobsterIconName.Copy, MessageFooterLayout.IconSize,
-                                contentDescription = if (copied) "已复制" else "复制回复",
-                                tint = if (copied) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        val shareRows = if (desktopActions) conversationShareRows else emptyList()
-                        if (onCloudShare != null || (desktopActions && shareRows.any { it.eligible && it.messages.any { owner -> owner.id == message.id } })) {
-                            IconButton(onClick = onCloudShare ?: {
-                                selectedSession?.let { session ->
-                                    recordNavigation("conversation_share", "conversation")
-                                    conversationShareRequest = ConversationShareRequest(session, shareRows,
-                                        ConversationShareSelection.defaults(shareRows, message.id))
-                                }
-                                Unit
-                            }, modifier = Modifier.size(width = MessageFooterLayout.ButtonWidth, height = MessageFooterLayout.ButtonHeight)) {
-                                LobsterIcon(LobsterIconName.ShareForward, MessageFooterLayout.IconSize,
-                                    contentDescription = t("分享"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-                        ConversationFooterDetails(message.id, message.modelDisplayName,
-                            usage = remoteTurnCredits[message.id].takeIf { creditsEnabled },
-                            credits = cloudCredits)
-                    }
+                    ConversationMessageFooter(message, copyText, desktopActions = desktopActions,
+                        onCloudShare = onCloudShare, cloudCredits = cloudCredits, usage = remoteUsage ?: remoteTurnCredits[message.id])
                 }
             }
+        }
+    }
+
+    @Composable
+    private fun ConversationMessageFooter(
+        message: RemoteMessageItem, copyText: String, usage: RemoteTurnUsage?,
+        timestamp: String = message.createdAt, model: String? = message.modelDisplayName,
+        desktopActions: Boolean = true, onCloudShare: (() -> Unit)? = null, cloudCredits: TurnCreditsDisplay? = null,
+    ) {
+        Row(Modifier.fillMaxWidth().padding(top = MessageFooterLayout.TopPadding), verticalAlignment = Alignment.CenterVertically) {
+            if (RemoteSessionReadState.instant(timestamp) != null) {
+                Text(RemoteConversationTimeline.messageTime(timestamp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = LobsterTypography.Caption, maxLines = 1)
+                Spacer(Modifier.width(9.dp))
+            }
+            val creditsEnabled = desktopActions && remoteClient?.controlCapabilities?.let {
+                it.projectionVersion == 6 && "task_credits_v1" in it.capabilities
+            } == true && remoteSnapshot?.items.orEmpty().any { it.id == selectedSession?.deviceId && it.hasReadAccess && "task_credits_v1" in it.capabilities }
+            val copied = copiedRemoteMessageId == message.id
+            IconButton(onClick = { copyConversationMessage(message.id, copyText) }, enabled = copyText.isNotEmpty(),
+                modifier = Modifier.size(width = MessageFooterLayout.ButtonWidth, height = MessageFooterLayout.ButtonHeight)) {
+                LobsterIcon(if (copied) LobsterIconName.Check else LobsterIconName.Copy, MessageFooterLayout.IconSize,
+                    contentDescription = if (copied) "已复制" else "复制回复",
+                    tint = if (copied) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            val shareRows = if (desktopActions) conversationShareRows else emptyList()
+            if (onCloudShare != null || (desktopActions && shareRows.any { it.eligible && it.messages.any { owner -> owner.id == message.id } })) {
+                IconButton(onClick = onCloudShare ?: {
+                    selectedSession?.let { session ->
+                        recordNavigation("conversation_share", "conversation")
+                        conversationShareRequest = ConversationShareRequest(session, shareRows,
+                            ConversationShareSelection.defaults(shareRows, message.id))
+                    }
+                    Unit
+                }, modifier = Modifier.size(width = MessageFooterLayout.ButtonWidth, height = MessageFooterLayout.ButtonHeight)) {
+                    LobsterIcon(LobsterIconName.ShareForward, MessageFooterLayout.IconSize,
+                        contentDescription = t("分享"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            ConversationFooterDetails(message.id, model,
+                usage = usage.takeIf { creditsEnabled },
+                credits = cloudCredits)
         }
     }
 
@@ -10975,6 +11102,26 @@ class MainActivity : ComponentActivity() {
                 val readView = client.readView(session.id, session.deviceId)
                 var page = readView.page
                 if (readView.state.decisionsReady) {
+                    if (readView.approvalsNextCursor != null || page.questionsNextCursor != null) {
+                        // Publish the verified messages without committing incomplete decisions or advancing the cursor.
+                        withContext(Dispatchers.Main.immediate) {
+                            if (generation == remoteMessageGeneration && user?.userId == ownerId &&
+                                screen == Screen.SESSION_DETAIL && selectedSession?.id == session.id &&
+                                remoteClient === client && client.connectionEpoch == connectionEpoch &&
+                                client.readRouteGeneration == readView.routeGeneration &&
+                                connectivityRevision == expectedConnectivityRevision) {
+                                decisionReadySessionId = null
+                                remoteDetailStaleSessionId = session.id
+                                remotePartialReadSessionId = session.id
+                                displayedReadSeq = null
+                                partialReadReply = null
+                                // Check overlap before provisional rows can make a gap appear continuous.
+                                remoteHistoryLoaded = !readView.isPartial && hasCurrentRemoteReadBaseline() &&
+                                    RemoteMessageMerge.hasContinuousHistory(remoteMessages, readView.page, remoteHistoryLoaded)
+                                remoteMessages = RemoteMessageMerge.readView(remoteMessages, readView.page)
+                            }
+                        }
+                    }
                     var approvalsCursor = readView.approvalsNextCursor
                     val seenApprovalCursors = mutableSetOf<String>()
                     var pages = 0
@@ -10982,7 +11129,7 @@ class MainActivity : ComponentActivity() {
                         val cursor = checkNotNull(approvalsCursor)
                         check(seenApprovalCursors.add(cursor)) { "审批分页游标重复" }
                         val next = client.readView(session.id, session.deviceId, approvalsCursor = cursor, expectedReadGeneration = readView.routeGeneration)
-                        check(readView.acceptsApprovalPage(next)) { "审批状态正在同步，请稍后重试" }
+                        check(readView.acceptsDecisionPage(next)) { "审批状态正在同步，请稍后重试" }
                         page = page.copy(approvals = RemoteApprovalPolicy.merge(page.approvals, next.page.approvals))
                         approvalsCursor = next.approvalsNextCursor
                         pages++
@@ -10996,7 +11143,7 @@ class MainActivity : ComponentActivity() {
                         val cursor = checkNotNull(questionsCursor)
                         check(seenQuestionCursors.add(cursor)) { "问题分页游标重复" }
                         val next = client.readView(session.id, session.deviceId, questionsCursor = cursor, expectedReadGeneration = readView.routeGeneration)
-                        check(next.state.decisionsReady) { "问题状态正在同步，请稍后重试" }
+                        check(readView.acceptsDecisionPage(next)) { "问题状态正在同步，请稍后重试" }
                         page = page.copy(questions = RemoteQuestionPolicy.merge(page.questions, next.page.questions))
                         questionsCursor = next.page.questionsNextCursor
                         pages++
@@ -11248,8 +11395,24 @@ class MainActivity : ComponentActivity() {
     private fun hasCurrentRemoteReadBaseline(): Boolean = remoteReadBaselineGeneration != null &&
         remoteReadBaselineGeneration == remoteClient?.readRouteGeneration
 
+    private fun installRemoteClient(client: RemoteDevicesClient): Boolean {
+        if (remoteClient === client) return false
+        remoteClient?.clearSession()
+        remoteClient = client
+        // Retry keys and read-route generations are local to a client instance.
+        snapshotRetry.cancel()
+        invalidateRemoteReadBaseline()
+        if (screen == Screen.SESSION_DETAIL && selectedSession != null) fetchRemoteMessages(silent = true)
+        return true
+    }
+
     private fun rebuildRemoteReadBaseline() {
         if (selectedSession?.id?.startsWith("pending:") == true) return
+        invalidateRemoteReadBaseline()
+        fetchRemoteMessages(silent = true)
+    }
+
+    private fun invalidateRemoteReadBaseline() {
         decisionReadySessionId = null
         remoteReadBaselineGeneration = null
         partialReadReply = null
@@ -11268,8 +11431,7 @@ class MainActivity : ComponentActivity() {
         remoteToolsLoading = false
         remoteMessagesResolvingShortHistory = false
         remoteHistoryLoading = false
-        Log.i("LobsterRenderer", "Read endpoint changed; rebuilding baseline and discarding cursors")
-        fetchRemoteMessages(silent = true)
+        backgroundMessageGeneration = null
     }
 
     private fun scheduleRemoteHistoryContinuation() {
@@ -11612,12 +11774,7 @@ class MainActivity : ComponentActivity() {
                 if (!onlyCatalog) remoteControlStateStale = false
                 val (devices, page, client) = loaded
                 val (deviceId, catalog, agentFilterAvailable) = filter
-                val clientChanged = remoteClient !== client
-                if (clientChanged) {
-                    remoteMessageGeneration++
-                    remoteClient?.clearSession()
-                }
-                remoteClient = client
+                val clientChanged = installRemoteClient(client)
                 if (!onlyCatalog) activateRemoteRealtime(client)
                 remoteSnapshot = devices
                 val globalDeviceId = RemoteDeviceSelection.resolvedDeviceId(selectedRemoteDeviceId, devices.items)
@@ -11645,8 +11802,7 @@ class MainActivity : ComponentActivity() {
                 refreshRemoteRecentSessions(refreshAgentGroups = refreshAgentGroups)
                 if (!onlyCatalog && screen == Screen.SESSION_DETAIL && selectedSession != null) {
                     remoteMessagesNeedAuthentication = false
-                    remoteMessagesLoading = false
-                    rebuildRemoteReadBaseline()
+                    if (!clientChanged) rebuildRemoteReadBaseline()
                     refreshRemoteDetailMetadata()
                 }
             }.onFailure {
@@ -11896,7 +12052,6 @@ class MainActivity : ComponentActivity() {
         }
         val expectedConnectivityRevision = connectivityRevision
         val generation = ++remoteGeneration
-        val requestedStatusId = retryDesktopId
         remoteDevicesLoadingGeneration = generation
         val loadingStartedAt = SystemClock.elapsedRealtime()
         remoteLoading = true
@@ -11930,25 +12085,23 @@ class MainActivity : ComponentActivity() {
             }
             // Keep loading visible through the page entry animation, even with a fast response.
             delay(maxOf(0L, 400L - (SystemClock.elapsedRealtime() - loadingStartedAt)))
+            if (remoteDevicesLoadingGeneration != generation) return@launch
+            // A banner retry may have joined this device refresh while it was in flight.
+            val requestedStatusId = retryDesktopId
+            retryDesktopId = null
             if (generation != remoteGeneration || user?.userId != owner.userId ||
                 connectivityRevision != expectedConnectivityRevision) {
-                if (remoteDevicesLoadingGeneration == generation && showHomeDevicePicker &&
+                if (showHomeDevicePicker &&
                     networkAvailable && user?.userId == owner.userId) {
                     remoteDevicesRefreshPending = true
                 }
-                if (remoteDevicesLoadingGeneration == generation && requestedStatusId != null) retryDesktopId = null
                 finishRemoteDevicesRefresh(generation)
                 return@launch
             }
             result.onSuccess { (snapshot, client, connectionResults) ->
                 val (connections, mobileConnections) = connectionResults
                 remoteControlStateStale = false
-                val clientChanged = remoteClient !== client
-                if (clientChanged) {
-                    remoteMessageGeneration++
-                    remoteClient?.clearSession()
-                }
-                remoteClient = client
+                val clientChanged = installRemoteClient(client)
                 activateRemoteRealtime(client)
                 if ((screen == Screen.DEVICES || showHomeDevicePicker) &&
                     lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
@@ -11968,7 +12121,6 @@ class MainActivity : ComponentActivity() {
                         target?.connectionStatus == "offline" -> "电脑仍处于离线状态"
                         else -> "电脑暂未就绪，请稍后重试"
                     }))
-                    retryDesktopId = null
                 }
                 selectedSession?.takeIf { screen == Screen.SESSION_DETAIL && !it.id.startsWith("pending:") }?.let { session ->
                     val updated = snapshot.items.firstOrNull { it.id == session.deviceId && it.hasReadAccess }
@@ -11977,8 +12129,8 @@ class MainActivity : ComponentActivity() {
                     if (controlsRestored) refreshRemoteDetailMetadata()
                     val readError = detailReadErrorCode?.takeIf { remoteMessagesError != null && it.first == session.id }?.second
                     val needsSnapshot = !hasCurrentRemoteReadBaseline() || remoteDetailStaleSessionId == session.id || remoteMessagesError != null
-                    if (shouldRecoverDesktopRead(previousDetailDevice, updated, readError, needsSnapshot) ||
-                        controlsRestored && previousDetailDevice?.isSyncOnly == true) {
+                    if (!clientChanged && (shouldRecoverDesktopRead(previousDetailDevice, updated, readError, needsSnapshot) ||
+                        controlsRestored && previousDetailDevice?.isSyncOnly == true)) {
                         refreshRemoteMessages()
                     }
                 }
@@ -12040,7 +12192,7 @@ class MainActivity : ComponentActivity() {
                     savePreferredRemoteDevice(owner.userId, id, name)
                 }
             }.onFailure {
-                if (requestedStatusId != null) { retryDesktopId = null; toast(t(RemoteCommandMessages.forError(it))) }
+                if (requestedStatusId != null) toast(t(RemoteCommandMessages.forError(it)))
                 remoteSyncDisplay = remoteSyncDisplay.confirmationFailed()
                 remotePresenceDisplay = remotePresenceDisplay.confirmationFailed()
                 scheduleRemotePresenceConfirmation()
@@ -12474,22 +12626,25 @@ class MainActivity : ComponentActivity() {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     result.onSuccess { session ->
                         runCatching { accounts.save(session.identity) }
-                            .onSuccess {
-                                user = it; busy = false
-                                AndroidAttribution.loggedIn(this@MainActivity, it.ownerId)
-                                analytics.loginSucceeded()
-                                feedbackState.configure(it.ownerId)
-                                FeedbackDiagnostics.configure(applicationContext, it.ownerId)
-                                screen = profileLoginReturn?.takeIf { target -> target.first == it.ownerId }?.second ?: Screen.HOME
-                                profileLoginReturn = null
-                                if (checkInLoginEnvironment === AppConfiguration.capture()) checkInLoginReturnRevision++
-                                checkInLoginEnvironment = null
-                            }
+                            .onSuccess { completeLogin(it, analytics) }
                             .onFailure { analytics.failure(it); busy = false; code = ""; toast(it.message ?: "账号票据不完整") }
                     }.onFailure { analytics.failure(it); busy = false; code = ""; toast(it.message ?: "登录失败") }
                 }
             }
         }.onFailure { analytics.failure(it); busy = false; code = ""; toast(it.message ?: "登录失败") }
+    }
+
+    private fun completeLogin(account: LoginUser, analytics: AnalyticsOperation) {
+        user = account
+        busy = false
+        AndroidAttribution.loggedIn(this@MainActivity, account.ownerId)
+        analytics.loginSucceeded()
+        feedbackState.configure(account.ownerId)
+        FeedbackDiagnostics.configure(applicationContext, account.ownerId)
+        screen = profileLoginReturn?.takeIf { target -> target.first == account.ownerId }?.second ?: Screen.HOME
+        profileLoginReturn = null
+        if (checkInLoginEnvironment === AppConfiguration.capture()) checkInLoginReturnRevision++
+        checkInLoginEnvironment = null
     }
 
     private fun clearSignedInState(logoutProvider: Boolean = true) {
@@ -12789,7 +12944,7 @@ class MainActivity : ComponentActivity() {
                 else { feedbackState.reset(); screen = Screen.PROFILE_HELP }
             }
             Screen.LEGAL_DOCUMENT -> closeLegalDocument()
-            Screen.LOGIN_METHOD -> if (requiresLogin) finish() else { loginConsentPrompt.value = false; profileLoginReturn = null; checkInLoginEnvironment = null; screen = Screen.HOME }
+            Screen.LOGIN_METHOD -> { browserLogin.cancel(); if (requiresLogin) finish() else { loginConsentPrompt.value = false; profileLoginReturn = null; checkInLoginEnvironment = null; screen = Screen.HOME } }
             Screen.LOGIN_PHONE -> screen = Screen.LOGIN_METHOD
             Screen.LOGIN_CODE -> confirmLeaveCode()
         }

@@ -59,8 +59,6 @@ export interface SessionContextPopoverProps {
   sessionId?: string;
   agent: SessionContextAgent;
   cwd?: string | null;
-  isForkedTask?: boolean;
-  parentSessionTitle?: string | null;
   forkGitBranch?: string | null;
   isScheduledTask?: boolean;
   imPlatformLabel?: string | null;
@@ -68,7 +66,6 @@ export interface SessionContextPopoverProps {
   usage?: CoworkContextUsage;
   isPerformancePinned?: boolean;
   onTogglePerformancePin?: () => void;
-  onOpenParentSession?: () => void;
   onOpenWorkingDirectory?: () => void;
   onOpenWorkspaceFiles?: () => void;
   className?: string;
@@ -96,8 +93,6 @@ const SessionContextPopover: React.FC<SessionContextPopoverProps> = ({
   sessionId,
   agent,
   cwd,
-  isForkedTask = false,
-  parentSessionTitle,
   forkGitBranch,
   isScheduledTask = false,
   imPlatformLabel,
@@ -105,7 +100,6 @@ const SessionContextPopover: React.FC<SessionContextPopoverProps> = ({
   usage,
   isPerformancePinned = false,
   onTogglePerformancePin,
-  onOpenParentSession,
   onOpenWorkingDirectory,
   onOpenWorkspaceFiles,
   className = '',
@@ -120,13 +114,11 @@ const SessionContextPopover: React.FC<SessionContextPopoverProps> = ({
   const viewModel = useMemo(() => buildSessionContextViewModel({
     agent,
     cwd,
-    isForkedTask,
-    parentSessionTitle,
     forkGitBranch,
     isScheduledTask,
     imPlatformLabel,
     isExternalDshSession,
-  }), [agent, cwd, forkGitBranch, imPlatformLabel, isExternalDshSession, isForkedTask, isScheduledTask, parentSessionTitle]);
+  }), [agent, cwd, forkGitBranch, imPlatformLabel, isExternalDshSession, isScheduledTask]);
 
   const telemetryViewModel = useMemo(() => buildSessionTelemetryViewModel(usage), [usage]);
   const hasPerformanceMetrics = Boolean(telemetryViewModel.speed || telemetryViewModel.cacheHit);
@@ -242,12 +234,6 @@ const SessionContextPopover: React.FC<SessionContextPopoverProps> = ({
     setOpen(false);
   }, [onOpenWorkspaceFiles]);
 
-  const handleOpenParent = useCallback(() => {
-    if (!onOpenParentSession) return;
-    onOpenParentSession();
-    setOpen(false);
-  }, [onOpenParentSession]);
-
   const popoverStyle: React.CSSProperties | undefined = placement
     ? {
         position: 'fixed',
@@ -319,44 +305,8 @@ const SessionContextPopover: React.FC<SessionContextPopoverProps> = ({
                   {viewModel.sourceLabel}
                 </span>
               )}
-              {viewModel.isForkedTask && (
-                <span className="shrink-0 rounded bg-surface-raised px-1.5 py-0.5 text-[10.5px] leading-3 text-secondary">
-                  {i18nService.t('coworkForkBadge')}
-                </span>
-              )}
             </div>
           </div>
-
-          {viewModel.isForkedTask && (
-            <div className="mt-3 border-t border-border pt-3">
-              <div className="text-[11px] font-medium leading-4 text-muted">
-                {i18nService.t('coworkForkSourceSection')}
-              </div>
-              {viewModel.parentSessionTitle ? (
-                onOpenParentSession ? (
-                  <button
-                    type="button"
-                    onClick={handleOpenParent}
-                    title={i18nService.t('coworkForkOpenSourceTooltip').replace('{title}', viewModel.parentSessionTitle)}
-                    className="-mx-1.5 mt-1 flex w-[calc(100%+0.75rem)] items-center gap-2 rounded-lg px-1.5 py-1.5 text-left text-[12.5px] leading-4 text-foreground transition-colors hover:bg-surface-raised/80"
-                  >
-                    <ForkBranchIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
-                    <span className="min-w-0 flex-1 truncate">{viewModel.parentSessionTitle}</span>
-                    <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
-                  </button>
-                ) : (
-                  <div className="mt-1.5 flex min-w-0 items-center gap-2 text-[12.5px] leading-4 text-foreground">
-                    <ForkBranchIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
-                    <span className="min-w-0 flex-1 truncate">{viewModel.parentSessionTitle}</span>
-                  </div>
-                )
-              ) : (
-                <div className="mt-1.5 text-[12px] leading-4 text-muted">
-                  {i18nService.t('coworkForkSourceDeleted')}
-                </div>
-              )}
-            </div>
-          )}
 
           <div className="mt-3 border-t border-border pt-3">
             <div className="text-[11px] font-medium leading-4 text-muted">

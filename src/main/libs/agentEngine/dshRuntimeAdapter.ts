@@ -36,6 +36,7 @@ import { CoworkBtwStatus } from '../../../shared/cowork/btw';
 import {
   ASK_USER_QUESTION_TOOL_NAME,
   CoworkSessionSource,
+  CoworkSessionStatusValue,
   desktopSubmissionMessageId,
 } from '../../../shared/cowork/constants';
 import type { CoworkGoal } from '../../../shared/cowork/goal';
@@ -66,6 +67,7 @@ import {
   DshPermissionPreset,
   DshProgressiveCapability,
   DshRecoveryPhase,
+  DshSessionIdleReason,
   type DshSessionRecovery,
   parseDshPermissionPreset,
 } from '../../../shared/dshEngine/hostConstants';
@@ -87,6 +89,7 @@ import {
   parseModelThinkingLevel,
 } from '../../../shared/providers';
 import { USER_CONTEXT_WINDOW_SELECTION_PREFIX } from '../../../shared/providers/modelContextWindow';
+import { RemoteRunStatus } from '../../../shared/remote/constants';
 import { RemoteInputOperationPhase } from '../../../shared/remote/input';
 import type { QuestionAnswers, QuestionDecisionOptions, QuestionStatus } from '../../../shared/remote/questions';
 import { SkinToolName } from '../../../shared/skin/constants';
@@ -113,10 +116,12 @@ import {
   buildApprovalScopeKey,
   extractShellCommandFromArgs,
 } from '../dsh/dshHostBridgeWiring';
-import type {
-  DshApprovalCallContext,
-  DshHostManager,
-  DshHostSessionContext,
+import {
+  type DshApprovalCallContext,
+  type DshHostManager,
+  type DshHostSessionContext,
+  DshHostStoppingError,
+  isDshHostStoppingError,
 } from '../dsh/dshHostManager';
 import { buildDshMediaTurnInstruction } from '../dsh/dshMediaGenerationTool';
 import { pendingModelBinding } from '../dsh/dshPendingModelBinding';
@@ -175,6 +180,7 @@ import type {
   CoworkContinueOptions,
   CoworkRuntime,
   CoworkRuntimeEvents,
+  CoworkSessionIdleProof,
   CoworkSessionPatchResult,
   CoworkSessionRecoverySnapshot,
   CoworkSessionStats,
@@ -238,6 +244,7 @@ export interface DshCoworkStorePort {
     content: string,
     metadata?: Record<string, unknown>,
   ): void;
+  finalizeStreamingMessages?(sessionId: string): CoworkMessage[];
   deleteMessage?(sessionId: string, messageId: string): boolean;
   updateSession(
     sessionId: string,
@@ -281,7 +288,7 @@ export interface DshRuntimeAdapterDeps {
   hostManager: Pick<
     DshHostManager,
     'start' | 'isReady' | 'getClient' | 'bindSessionContext' | 'deleteSessionFiles'
-  > & Partial<Pick<DshHostManager, 'setPermissionPreset' | 'consumeApprovalCallContext' | 'hasLiveHost'>>;
+  > & Partial<Pick<DshHostManager, 'setPermissionPreset' | 'consumeApprovalCallContext' | 'hasLiveHost' | 'isStopping'>>;
   store: DshCoworkStorePort;
   resolveModelSelection?: (
     sessionId: string,
@@ -395,8 +402,10 @@ interface ActiveTurnState {
   lastCommittedAssistantSeq: number | null;
   followInterrupted?: boolean;
   replyInterrupted?: boolean;
+  detachedForHostStop?: boolean;
   admission?: Promise<{ accepted: boolean }>;
   hasSubmissionEvidence?: boolean;
+  notDispatched?: () => void;
   toolCallMessageIds: Map<string, string>;
   currentDshTurnNumber: number | null;
   cancelledDshTurnNumber: number | null;
@@ -1040,6 +1049,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   }>;
 
   private readonly activeTurns = new Map<string, ActiveTurnState>();
+  private readonly settlingTurns = new Map<string, ActiveTurnState>();
   private readonly startingTurns = new Map<string, { controller: AbortController; since: number; messageId?: string; notDispatched?: () => void }>();
   private readonly pendingCancels = new Map<string, Promise<void>>();
   private readonly lastCancelledTurnBySession = new Map<string, CancelledTurnRecord>();
@@ -1054,7 +1064,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   private readonly sessionUnlockedCapabilities = new Map<string, Set<DshProgressiveCapability>>();
   private readonly sessionThinkingLevels = new Map<string, string>();
   private receiptCapable: boolean | undefined;
-  private turnEvidenceCapable = false;
+  private turnEvidenceCapable: boolean | undefined;
   private capabilityProbe?: Promise<boolean>;
   private capabilityRetry?: ReturnType<typeof setTimeout>;
   private decisions?: DshRemoteInteractions;
@@ -1065,8 +1075,16 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       if (this.activeTurns.has(id)) throw new Error('DSH session already has a live observer');
       applyDshTranscriptPage(this.store, id, formatStoredDshSessionId(nativeId), requestId, events, (message, replaced) => {
         this.store.remote?.afterCommit(() => {
-          if (replaced) this.emit('messageUpdate', id, message.id, message.content, message.metadata);
-          else this.emit('message', id, message);
+          if (replaced) {
+            const settling = this.settlingTurns.get(id);
+            if (settling && settling.currentAssistantMessageId === message.id) {
+              settling.currentAssistantMessageId = null;
+              settling.currentAssistantText = '';
+            }
+            this.emit('messageUpdate', id, message.id, message.content, message.metadata);
+          } else {
+            this.emit('message', id, message);
+          }
         });
       });
     },
@@ -1077,6 +1095,32 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     client: () => this.hostManager.isReady() || this.hostManager.hasLiveHost?.() ? this.hostManager.getClient() : null,
     route: () => this.store.desktopStopRoute?.() ?? '',
     evidence: this.remoteEvidence,
+    beforeOfflineSettle: async (id, requestId, check) => {
+      if (this.activeTurns.has(id) || this.settlingTurns.has(id)) return;
+      if (!this.remoteEvidence.binding(id, requestId)) return;
+      let authorityChanged = false;
+      const guardedCheck = () => {
+        try {
+          check();
+        } catch (error) {
+          authorityChanged = true;
+          throw error;
+        }
+      };
+      try {
+        await this.remoteEvidence.query(id, requestId, guardedCheck, false);
+      } catch (replayError) {
+        if (authorityChanged) throw replayError;
+        const transient = isDshTransportError(replayError)
+          || (replayError instanceof Error && (
+            replayError.name === 'AbortError'
+            || replayError.name === 'TimeoutError'
+            || /^http\/5\d\d$/u.test(String((replayError as { code?: unknown }).code ?? ''))
+          ));
+        if (transient) throw replayError;
+        console.warn(`[DshRuntime] Proceeding with desktop stop settlement after non-transient replay error for session ${id}:`, replayError);
+      }
+    },
     settle: (id, requestId, status) => {
       const local = status === DshRemoteTurnStatus.Succeeded ? 'completed' : status === DshRemoteTurnStatus.Failed ? 'error' : 'idle';
       const turn = this.activeTurns.get(id);
@@ -1095,6 +1139,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         });
         return;
       }
+      const finalizedOrphans = !turn ? (this.store.finalizeStreamingMessages?.(id) ?? []) : [];
       this.store.updateSession(id, { status: local });
       this.store.remote!.afterCommit(() => {
         if (turn && this.activeTurns.get(id) === turn) {
@@ -1110,6 +1155,10 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           this.decisions?.closeTurn(id, requestId);
           if (local === 'idle') this.emit('sessionStopped', id, { runIds: [turn.dshSessionId], startedAt: turn.startedAt,
             userMessageId: turn.userMessageId, traceId: turn.traceId });
+        } else {
+          for (const msg of finalizedOrphans) {
+            this.emit('messageUpdate', id, msg.id, msg.content, msg.metadata);
+          }
         }
         this.emit('sessionStatus', id, local);
         this.emit('runTermination', id, requestId, status);
@@ -1162,6 +1211,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         bindingChanged: id => this.refreshMessageVersionBinding(id),
         beginPendingBinding: sourceDshSessionId => (
           this.externalSessionSync?.beginPendingBinding(sourceDshSessionId) ?? (() => undefined)
+        ),
+        discardFork: (sessionId, forkedSessionId) => (
+          this.discardRetiredForkDshSession(sessionId, forkedSessionId)
         ),
       });
     }
@@ -1411,6 +1463,20 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       if (typeof oldest === 'string') this.internalDshSessionIds.delete(oldest);
       else break;
     }
+  }
+
+  private discardRetiredForkDshSession(coworkSessionId: string, dshSessionId: string): void {
+    const sid = stripDshSessionPrefix(dshSessionId).trim();
+    if (!sid) return;
+    this.trackInternalDshSessionId(sid);
+    this.externalSessionSync?.excludeDshSession(
+      sid,
+      LocalDshExcludedReason.SessionDeleted,
+      { coworkSessionId },
+    );
+    this.dshToCoworkSession.delete(sid);
+    this.liveProjectionsByDshSession.delete(sid);
+    void this.deleteRetiredDshSessionFiles(sid);
   }
 
   private async deleteRetiredDshSessionFiles(dshSessionId: string): Promise<void> {
@@ -2386,7 +2452,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     turn.assertDelegate(targetAgentId, parent?.targetAgentId);
   }
 
-  supportsRemoteTurns(): boolean { return this.turnEvidenceCapable && this.hostManager.isReady(); }
+  supportsRemoteTurns(): boolean { return this.turnEvidenceCapable === true && this.hostManager.isReady(); }
+  supportsLocalTurnEvidence(): boolean { return this.turnEvidenceCapable !== false; }
   async probeRemoteDecisions(): Promise<boolean> {
     if (!this.hostManager.isReady()) return false;
     const client = await this.ensureReadyClient();
@@ -2401,7 +2468,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       Promise.resolve().then(() => client.supportsWaterfallReceipts()),
     ]).then(([health, receipt]) => {
       if (this.wiredClient !== client) return false;
-      const turns = health.status === 'fulfilled' && health.value?.remoteTurnEvidenceVersion === 1;
+      const turns = health.status === 'fulfilled'
+        ? health.value?.remoteTurnEvidenceVersion === 1
+        : this.turnEvidenceCapable;
       const decisions = receipt.status === 'fulfilled' ? receipt.value : undefined;
       const changed = this.turnEvidenceCapable !== turns || this.receiptCapable !== decisions;
       this.turnEvidenceCapable = turns;
@@ -2410,7 +2479,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         this.decisions?.configure(this.dualConfiguration);
         this.emit(CoworkRuntimeLifecycleEvent.GatewayReady);
       }
-      if (turns) this.desktopStops.recover();
+      if (turns === true) this.desktopStops.recover();
       if (attempt < 3 && (health.status === 'rejected' || receipt.status === 'rejected')) {
         this.capabilityRetry = setTimeout(() => {
           if (this.wiredClient === client && this.hostManager.isReady()) void this.probeClientCapabilities(client, attempt + 1);
@@ -2493,8 +2562,12 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         if (!this.store.remote || this.remoteEvidence.binding(sessionId, snapshot.runId)?.remoteRunId !== remoteRunId) throw new Error('Original DSH run changed');
         this.store.remote.updateRun(sessionId, status);
         if (this.store.remote.run(sessionId)?.status !== status) return;
+        const finalizedOrphans = this.store.finalizeStreamingMessages?.(sessionId) ?? [];
         this.store.updateSession(sessionId, { status: local });
         this.store.remote.afterCommit(() => {
+          for (const msg of finalizedOrphans) {
+            this.emit('messageUpdate', sessionId, msg.id, msg.content, msg.metadata);
+          }
           this.emit('sessionStatus', sessionId, local);
           this.emit('runTermination', sessionId, snapshot.runId!, status);
         });
@@ -2566,12 +2639,63 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       };
       runChecks();
       if (this.activeTurns.get(sessionId) !== turn) return false;
-      this.settleStalledActiveTurn(turn, status, {
-        beforeCommit: runChecks,
-        removeDesktopStop: pending.removeDesktopStop,
-        emitRunTermination: pending.emitRunTermination,
-      });
-      return true;
+      // Stop live stream observers before replaying missed journal records so
+      // applyDshTranscriptPage can safely upgrade partial bubbles without racing.
+      this.activeTurns.delete(sessionId);
+      this.settlingTurns.set(sessionId, turn);
+      turn.disarmedBetweenRounds = false;
+      turn.abortController.abort(new Error('Turn settled from durable host state'));
+      turn.resolveStreamFinished();
+      this.streamUpdateThrottler.clearSession(sessionId);
+      try {
+        if (turn.hasSubmissionEvidence && turn.requestId && this.remoteEvidence.binding(sessionId, turn.requestId)) {
+          let authorityChanged = false;
+          const guardedCheck = () => {
+            try {
+              runChecks();
+            } catch (error) {
+              authorityChanged = true;
+              throw error;
+            }
+          };
+          try {
+            await this.remoteEvidence.query(sessionId, turn.requestId, guardedCheck, false);
+          } catch (replayError) {
+            if (authorityChanged) {
+              this.discardReusableMessages(turn);
+              this.cancelPendingInteractionsForSession(sessionId);
+              this.decisions?.closeTurn(sessionId, turn.requestId);
+              throw replayError;
+            }
+            const transient = isDshTransportError(replayError)
+              || (replayError instanceof Error && (
+                replayError.name === 'AbortError'
+                || replayError.name === 'TimeoutError'
+                || /^http\/5\d\d$/u.test(String((replayError as { code?: unknown }).code ?? ''))
+              ));
+            if (transient && this.store.remote?.run(sessionId)?.status === RemoteRunStatus.Reconciling) {
+              console.warn(`[DshRuntime] Deferred stalled turn settlement until transcript replay succeeds for session ${sessionId}:`, replayError);
+              this.discardReusableMessages(turn);
+              this.cancelPendingInteractionsForSession(sessionId);
+              this.decisions?.closeTurn(sessionId, turn.requestId);
+              return false;
+            }
+            console.warn(`[DshRuntime] Proceeding with stalled turn settlement after non-transient replay error for session ${sessionId}:`, replayError);
+          }
+        }
+        runChecks();
+        if (this.settlingTurns.get(sessionId) !== turn) return false;
+        this.settleStalledActiveTurn(turn, status, {
+          beforeCommit: runChecks,
+          removeDesktopStop: pending.removeDesktopStop,
+          emitRunTermination: pending.emitRunTermination,
+        });
+        return true;
+      } finally {
+        if (this.settlingTurns.get(sessionId) === turn) {
+          this.settlingTurns.delete(sessionId);
+        }
+      }
     })().finally(() => {
       if (turn.releasingSettlement === pending) {
         turn.releasingSettlement = undefined;
@@ -2597,8 +2721,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         ? 'error'
         : 'idle';
     const finalize = () => {
-      if (this.activeTurns.get(sessionId) === turn) {
-        this.activeTurns.delete(sessionId);
+      const ownedLive = this.activeTurns.get(sessionId) === turn;
+      const ownedSettling = this.settlingTurns.get(sessionId) === turn;
+      if (ownedLive || ownedSettling) {
+        if (ownedLive) this.activeTurns.delete(sessionId);
+        if (ownedSettling) this.settlingTurns.delete(sessionId);
         turn.disarmedBetweenRounds = false;
         turn.abortController.abort(new Error('Turn settled from durable host state'));
         turn.resolveStreamFinished();
@@ -2631,7 +2758,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     };
     this.store.runSessionTransaction(() => {
       options?.beforeCommit?.();
-      if (this.activeTurns.get(sessionId) !== turn) throw new Error('Active turn already settled');
+      if (this.activeTurns.get(sessionId) !== turn && this.settlingTurns.get(sessionId) !== turn) throw new Error('Active turn already settled');
       if (this.store.remote) {
         this.store.remote.updateRun(sessionId, status);
         if (options?.removeDesktopStop && turn.requestId) {
@@ -2653,6 +2780,45 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
   querySessionRecovery(sessionId: string, requestId?: string, _writerPid?: number, beforeApply?: () => void) {
     return this.remoteEvidence.query(sessionId, requestId, this.activeTurns.has(sessionId) ? undefined : beforeApply, true);
+  }
+
+  async querySessionIdle(
+    sessionId: string,
+    options?: { allowOrphanedOpenTurn?: boolean },
+    beforeApply?: () => void,
+  ): Promise<CoworkSessionIdleProof | null> {
+    if (this.isSessionActive(sessionId) || this.startingTurns.has(sessionId) || this.pendingCancels.has(sessionId)) {
+      return { idle: false, reason: DshSessionIdleReason.LocalActive, lastTurnEndAt: null };
+    }
+    const session = this.store.getSession(sessionId, 0);
+    if (!session) return null;
+    const nativeId = this.resolveExistingDshSessionId(sessionId);
+    if (!nativeId) {
+      if (!this.hostManager.isReady()) return null;
+      if (session.status === CoworkSessionStatusValue.Running && !options?.allowOrphanedOpenTurn) {
+        return { idle: false, reason: DshSessionIdleReason.LocalActive, lastTurnEndAt: null };
+      }
+      beforeApply?.();
+      return { idle: true, reason: DshSessionIdleReason.NoNativeSession, lastTurnEndAt: null };
+    }
+    if (!this.hostManager.isReady() && !this.hostManager.hasLiveHost?.()) return null;
+    let client: DshTypertClient;
+    try {
+      client = this.hostManager.getClient();
+    } catch {
+      return null;
+    }
+    const proof = await client.callOps<CoworkSessionIdleProof>(
+      DshOpsAction.InspectSessionIdle,
+      { sessionId: nativeId, allowOrphanedOpenTurn: options?.allowOrphanedOpenTurn === true },
+      AbortSignal.timeout(4_000),
+    );
+    beforeApply?.();
+    if (!proof || typeof proof.idle !== 'boolean') return null;
+    if (this.isSessionActive(sessionId) || this.startingTurns.has(sessionId) || this.pendingCancels.has(sessionId)) {
+      return { idle: false, reason: DshSessionIdleReason.LocalActive, lastTurnEndAt: proof.lastTurnEndAt ?? null };
+    }
+    return proof;
   }
 
   cancelSessionConfirmed(sessionId: string, timeoutMs?: number, checkAccess?: () => void): Promise<boolean> {
@@ -2691,8 +2857,28 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       }
       return result !== null && !this.isSessionActive(sessionId);
     }
-    if (run && !this.startingTurns.has(sessionId) && this.store.getSession(sessionId, 0)?.status === 'running') return false;
+    if (
+      run
+      && !isDshTerminalTurnStatus(run.status)
+      && !this.startingTurns.has(sessionId)
+      && this.store.getSession(sessionId, 0)?.status === CoworkSessionStatusValue.Running
+    ) {
+      return false;
+    }
+    const hadStarting = this.startingTurns.has(sessionId);
     this.stopSession(sessionId);
+    if (!hadStarting && !this.isSessionActive(sessionId)) {
+      const persisted = this.store.getSession(sessionId, 0);
+      if (persisted) {
+        if (persisted.status === CoworkSessionStatusValue.Running) {
+          checkAccess?.();
+          this.store.updateSession(sessionId, { status: CoworkSessionStatusValue.Idle });
+          this.emit('sessionStatus', sessionId, CoworkSessionStatusValue.Idle);
+        } else {
+          this.emit('sessionStatus', sessionId, persisted.status);
+        }
+      }
+    }
     return !this.isSessionActive(sessionId);
   }
 
@@ -2726,6 +2912,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   private finishStoppedTurn(turn: ActiveTurnState, confirmed?: typeof DshRemoteTurnStatus.Cancelled | typeof DshRemoteTurnStatus.Interrupted): void {
     const sessionId = turn.coworkSessionId;
     this.activeTurns.delete(sessionId);
+    turn.notDispatched?.();
     turn.disarmedBetweenRounds = false;
     turn.abortController.abort(new Error('Session stopped by user'));
     turn.resolveStreamFinished();
@@ -2778,7 +2965,32 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     for (const sessionId of ids) {
       this.stopSession(sessionId);
     }
+    this.streamUpdateThrottler.flushAll();
     this.streamUpdateThrottler.clearAll();
+  }
+
+  async waitForPendingStops(timeoutMs = 1_500): Promise<void> {
+    if (timeoutMs <= 0) return;
+    const settlingPromises = [...this.settlingTurns.values()]
+      .map(turn => turn.releasingSettlement?.promise)
+      .filter((promise): promise is Promise<boolean> => Boolean(promise));
+    const pendingWork: Promise<unknown>[] = [
+      this.desktopStops.waitForPending(timeoutMs),
+      ...this.pendingCancels.values(),
+      ...settlingPromises,
+    ];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled(pendingWork),
+        new Promise<void>(resolve => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   private async cancelDshTurn(turn: ActiveTurnState): Promise<void> {
@@ -2893,7 +3105,17 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   }
 
   isSessionActive(sessionId: string): boolean {
-    return this.activeTurns.has(sessionId);
+    return this.activeTurns.has(sessionId) || this.settlingTurns.has(sessionId);
+  }
+
+  getDiagnosticCounts(): Record<string, number> {
+    return {
+      activeTurns: this.activeTurns.size,
+      settlingTurns: this.settlingTurns.size,
+      startingTurns: this.startingTurns.size,
+      pendingInteractions: this.pendingInteractions.size,
+      liveProjections: this.liveProjectionsByDshSession.size,
+    };
   }
 
   getActiveTurnSignal(sessionId: string): AbortSignal | undefined {
@@ -3163,7 +3385,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     this.unwireClientHandlers = [];
     this.stopProjectionControlStream();
     this.wiredClient = client;
-    this.turnEvidenceCapable = false;
+    this.turnEvidenceCapable = undefined;
     this.receiptCapable = undefined;
     this.emit(CoworkRuntimeLifecycleEvent.GatewayReady);
     clearTimeout(this.capabilityRetry);
@@ -3643,6 +3865,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     const starting = { controller: abortController, since: Date.now(), notDispatched: params.localTurnEvidence?.notDispatched, messageId: undefined as string | undefined };
     this.startingTurns.set(sessionId, starting);
     let waitingForOwner = false;
+    let markedRunningBeforeTurn = false;
     const clearStartingAbort = () => {
       if (this.startingTurns.get(sessionId) === starting) {
         this.startingTurns.delete(sessionId);
@@ -3745,8 +3968,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       starting.messageId = turnUserMessage?.id;
       waitingForOwner = !this.hostManager.isReady();
       if (waitingForOwner) {
-        this.store.updateSession(sessionId, { status: 'running' });
-        this.emit('sessionStatus', sessionId, 'running');
+        this.store.updateSession(sessionId, { status: CoworkSessionStatusValue.Running });
+        this.emit('sessionStatus', sessionId, CoworkSessionStatusValue.Running);
+        markedRunningBeforeTurn = true;
       }
       const client = await this.ensureReadyClient(abortController.signal).catch((error): null => {
         if (!abortController.signal.aborted) throw error;
@@ -4219,6 +4443,20 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       turn.assertDelegate = params.remoteTurn?.assertDelegate;
       const submissionEvidence = params.remoteTurn ?? params.localTurnEvidence;
       turn.hasSubmissionEvidence = Boolean(submissionEvidence);
+      turn.notDispatched = params.localTurnEvidence?.notDispatched;
+
+      if (submissionEvidence && this.turnEvidenceCapable === undefined && this.capabilityProbe) {
+        let probeTimer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          this.capabilityProbe.catch(() => false),
+          new Promise<void>(resolve => {
+            probeTimer = setTimeout(resolve, 1_500);
+            probeTimer.unref?.();
+          }),
+        ]);
+        if (probeTimer) clearTimeout(probeTimer);
+        if (abortController.signal.aborted) return;
+      }
 
       const clientTimeZone = resolveLocalTimeZone();
       const modelSupportsImage = modelSelection?.supportsImage !== false;
@@ -4295,8 +4533,24 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         if (abortController.signal.aborted) return;
         abortController.abort(error);
         this.activeTurns.delete(sessionId);
+        turn.notDispatched?.();
         if (submissionEvidence && this.remoteEvidence.binding(sessionId, requestId)) {
           this.emit(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, sessionId, requestId);
+        }
+        const hostStopping = isDshHostStoppingError(error)
+          || (this.hostManager.isStopping?.() === true && isDshTransportError(error));
+        if (hostStopping) {
+          const hasBoundEvidence = Boolean(submissionEvidence && this.remoteEvidence.binding(sessionId, requestId));
+          if (desktopMessageId && !accepted) {
+            this.setDeliveryOutcome(sessionId, turn.userMessageId, hasBoundEvidence ? DshDeliveryOutcome.Unconfirmed : DshDeliveryOutcome.Unsent);
+          }
+          console.info(`[DSH] Detached pending turn for session ${sessionId} while DSH host is stopping (bound=${hasBoundEvidence})`);
+          this.store.updateSession(sessionId, { status: 'idle' });
+          this.emit('sessionStatus', sessionId, 'idle');
+          if (!hasBoundEvidence) {
+            this.emit('sessionStopped', sessionId, { runIds: [], startedAt: turn.startedAt });
+          }
+          return;
         }
         if (error instanceof DshAdmissionUnconfirmedError
           && this.setDeliveryOutcome(sessionId, turn.userMessageId, DshDeliveryOutcome.Unconfirmed)) {
@@ -4317,7 +4571,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       }
 
       await streamTask;
-      if (submissionEvidence) {
+      if (submissionEvidence && !turn.detachedForHostStop) {
         const evidence = await this.remoteEvidence.query(sessionId, requestId).catch((): null => null);
         if (evidence?.status === DshRemoteTurnStatus.Succeeded || evidence?.status === DshRemoteTurnStatus.Failed
           || evidence?.status === DshRemoteTurnStatus.Cancelled || evidence?.status === DshRemoteTurnStatus.Interrupted) {
@@ -4330,7 +4584,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       }
     } catch (error) {
       starting.notDispatched?.();
-      if (this.startingTurns.get(sessionId) === starting && (waitingForOwner || isDshTransportError(error))
+      if (this.startingTurns.get(sessionId) === starting && (waitingForOwner || isDshTransportError(error) || isDshHostStoppingError(error))
         && this.setDeliveryOutcome(sessionId, starting.messageId, DshDeliveryOutcome.Unsent)) {
         console.warn('[DSH] Could not prepare the pending message:', error);
         this.store.updateSession(sessionId, { status: 'idle' });
@@ -4338,8 +4592,14 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         this.emit('sessionStopped', sessionId, { runIds: [], startedAt: starting.since });
         return;
       }
-      if (desktopMessageId && this.startingTurns.get(sessionId) === starting && !abortController.signal.aborted) {
-        this.setDeliveryOutcome(sessionId, starting.messageId, DshDeliveryOutcome.Unsent);
+      if (this.startingTurns.get(sessionId) === starting && !abortController.signal.aborted) {
+        if (desktopMessageId) {
+          this.setDeliveryOutcome(sessionId, starting.messageId, DshDeliveryOutcome.Unsent);
+        }
+        if (markedRunningBeforeTurn) {
+          this.store.updateSession(sessionId, { status: CoworkSessionStatusValue.Error });
+          this.emit('sessionStatus', sessionId, CoworkSessionStatusValue.Error);
+        }
       }
       throw error;
     } finally {
@@ -4544,6 +4804,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       const client = this.hostManager.getClient();
 
       let replacementDshId: string | null = null;
+      let boundReplacement = false;
       const finishBinding = this.externalSessionSync?.beginRollbackBinding(dshSessionId);
       try {
         if (boundary < 0) {
@@ -4564,9 +4825,15 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           replacementDshId = forked.dshSessionId;
         }
         bindReplacement(replacementDshId);
+        boundReplacement = true;
         this.externalSessionSync?.stopPassiveFollow(dshSessionId);
         if (replacementDshId) this.externalSessionSync?.stopPassiveFollow(replacementDshId);
-      } finally { finishBinding?.(); }
+      } finally {
+        if (replacementDshId && !boundReplacement) {
+          this.discardRetiredForkDshSession(coworkSessionId, replacementDshId);
+        }
+        finishBinding?.();
+      }
 
       this.liveProjectionsByDshSession.delete(dshSessionId);
 
@@ -4609,6 +4876,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       const signal = turn.abortController.signal;
       const frames = followDshTurn(stream, dshSessionId, turn.requestId, async () => {
         turn.checkAccess?.();
+        if (this.hostManager.isStopping?.()) {
+          throw new DshHostStoppingError();
+        }
         const client = await this.ensureReadyClient(signal);
         turn.checkAccess?.();
         return client;
@@ -4690,6 +4960,12 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         this.emit('complete', coworkSessionId, formatStoredDshSessionId(dshSessionId));
         return;
       }
+      const hostStopping = isDshHostStoppingError(error)
+        || (this.hostManager.isStopping?.() === true && isDshTransportError(error));
+      if (hostStopping) {
+        this.detachTurnForHostStop(turn);
+        return;
+      }
       this.discardReusableMessages(turn);
       this.streamUpdateThrottler.clearSession(coworkSessionId);
       if (this.activeTurns.get(coworkSessionId) === turn) {
@@ -4704,6 +4980,64 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     } finally {
       turn.resolveStreamFinished();
     }
+  }
+
+  private detachTurnForHostStop(turn: ActiveTurnState): void {
+    const { coworkSessionId, dshSessionId } = turn;
+    turn.detachedForHostStop = true;
+    this.settleModelReconnect(turn, ModelReconnectStatus.Stopped);
+    this.streamUpdateThrottler.flushSession(coworkSessionId);
+    this.discardReusableMessages(turn);
+    this.streamUpdateThrottler.clearSession(coworkSessionId);
+    if (this.activeTurns.get(coworkSessionId) === turn) {
+      this.activeTurns.delete(coworkSessionId);
+    }
+    this.cancelPendingInteractionsForSession(coworkSessionId);
+    this.decisions?.closeTurn(coworkSessionId, turn.requestId);
+
+    const hasBoundEvidence = Boolean(
+      turn.hasSubmissionEvidence
+      && turn.requestId
+      && this.remoteEvidence.binding(coworkSessionId, turn.requestId),
+    );
+    if (hasBoundEvidence) {
+      // Thinking bubbles are never replayed by applyDshTranscriptPage, so finalize them now.
+      this.finalizeActiveThinkingMessage(turn);
+      // Persist any un-flushed assistant text while keeping `isStreaming: true` (no seq)
+      // so next-boot transcript replay can upgrade the bubble in-place without duplication;
+      // if no committed journal message exists, terminal recovery finalizes the orphan.
+      if (turn.currentAssistantMessageId) {
+        const msgId = turn.currentAssistantMessageId;
+        const meta = { isStreaming: true };
+        this.store.updateMessageContent(coworkSessionId, msgId, turn.currentAssistantText, meta);
+        this.emit('messageUpdate', coworkSessionId, msgId, turn.currentAssistantText, meta);
+        turn.currentAssistantMessageId = null;
+        turn.currentAssistantText = '';
+      }
+      console.info(
+        `[DSH] Detached active turn for session ${coworkSessionId} while DSH host is stopping `
+        + `(requestId=${turn.requestId}; awaiting recovery)`,
+      );
+      this.emit(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, coworkSessionId, turn.requestId!);
+      this.store.updateSession(coworkSessionId, { status: 'idle' });
+      this.emit('sessionStatus', coworkSessionId, 'idle');
+      return;
+    }
+
+    turn.notDispatched?.();
+    this.finalizeActiveThinkingMessage(turn);
+    this.finalizeActiveAssistantMessage(turn);
+    this.setDeliveryOutcome(coworkSessionId, turn.userMessageId, DshDeliveryOutcome.Interrupted);
+    console.info(`[DSH] Interrupted active turn for session ${coworkSessionId} while DSH host is stopping (no durable host binding)`);
+    this.emit('runTermination', coworkSessionId, '', DshRemoteTurnStatus.Interrupted);
+    this.store.updateSession(coworkSessionId, { status: 'idle' });
+    this.emit('sessionStatus', coworkSessionId, 'idle');
+    this.emit('sessionStopped', coworkSessionId, {
+      runIds: [dshSessionId],
+      startedAt: turn.startedAt,
+      ...(turn.userMessageId ? { userMessageId: turn.userMessageId } : {}),
+      traceId: turn.traceId,
+    });
   }
 
   private handleDshLlmRetry(

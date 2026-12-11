@@ -640,6 +640,7 @@ final class CloudWorkspace: ObservableObject {
     private var detailGeneration = UUID()
 
     struct CloudPreviewTarget: Equatable {
+        var videoHistoryKey: String? = nil
         let url: URL
         let name: String
         let mimeType: String?

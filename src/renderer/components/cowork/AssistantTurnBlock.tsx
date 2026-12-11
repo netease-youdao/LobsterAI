@@ -551,6 +551,8 @@ const AssistantTurnBlock: React.FC<{
   /** Error message whose card offers to continue a turn cut short by a dropped model stream. */
   streamInterruptedErrorMessageId?: string | null;
   onContinueAfterStreamInterruption?: () => void;
+  /** Hide transient recoveryRequired system cards when the docked SessionRecoveryNotice is shown. */
+  hideRecoveryErrorMessages?: boolean;
 }> = ({
   turn,
   mediaTaskPresentations,
@@ -581,6 +583,7 @@ const AssistantTurnBlock: React.FC<{
   hasRunningSubagents = false,
   streamInterruptedErrorMessageId,
   onContinueAfterStreamInterruption,
+  hideRecoveryErrorMessages = false,
 }) => {
   const creditQuotaSnapshot = useSelector((state: RootState) => state.auth.creditQuotaSnapshot);
   const hideCreditQuotaBanner = !creditQuotaSnapshot || creditQuotaSnapshot.creditsRemaining > 0;
@@ -590,10 +593,12 @@ const AssistantTurnBlock: React.FC<{
   const visibleAssistantItems = useMemo(
     () => getVisibleAssistantItems(turn.assistantItems).filter(item => {
       if (!isStreamingTurn && isAbandonedToolPlaceholder(item)) return false;
-      if (!hideCreditQuotaBanner || item.type !== 'system') return true;
+      if (item.type !== 'system') return true;
+      if (hideRecoveryErrorMessages && item.message.metadata?.recoveryRequired === true) return false;
+      if (!hideCreditQuotaBanner) return true;
       return !isCreditQuotaExhaustedKey(getSystemMessageErrorKey(item.message, item.message.content));
     }),
-    [turn.assistantItems, hideCreditQuotaBanner, isStreamingTurn],
+    [turn.assistantItems, hideCreditQuotaBanner, hideRecoveryErrorMessages, isStreamingTurn],
   );
   const taskPresentations = useMemo(
     () => mediaTaskPresentations ?? buildMediaTaskPresentations([turn]),
@@ -823,8 +828,16 @@ const AssistantTurnBlock: React.FC<{
     return (
       <div className="rounded-lg border border-border bg-background px-3 py-2">
         <div className="flex items-center gap-2">
-          {isError
-            ? <ExclamationTriangleIcon className="h-4 w-4 text-secondary flex-shrink-0" />
+          {isError || message.metadata?.recoveryRequired
+            ? (
+              <ExclamationTriangleIcon
+                className={`h-4 w-4 flex-shrink-0 ${
+                  message.metadata?.recoveryRequired
+                    ? 'text-amber-600 dark:text-amber-300'
+                    : 'text-secondary'
+                }`}
+              />
+            )
             : <InformationCircleIcon className="h-4 w-4 text-secondary flex-shrink-0" />
           }
           <div className="min-w-0 text-xs text-secondary">

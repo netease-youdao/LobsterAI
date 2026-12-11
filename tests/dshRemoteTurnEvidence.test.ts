@@ -1,10 +1,14 @@
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { expect, test, vi } from 'vitest';
 
+import { DshRemoteTurnUnknownReason, DshSessionIdleReason } from '../src/shared/dshEngine/hostConstants';
+
 const plugin = pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/remote-turn.mjs')).href;
-const { inspectRemoteTurn, remoteTurnOperation, repairInterruptedRemoteTurn } = await import(plugin);
+const { inspectRemoteTurn, inspectSessionIdle, remoteTurnOperation, repairInterruptedRemoteTurn } = await import(plugin);
 const input = (id: string) => ({ id, source: { kind: 'user', rpcId: id } });
 const row = (seq: number, type: string, data: object) => ({ seq, type, data });
 const inbox = (seq: number, inserted: object[], removedCount = 0) =>
@@ -169,7 +173,8 @@ test('an absent cold native history yields unknown while I/O errors remain visib
   const open = vi.fn().mockRejectedValueOnce(Object.assign(new Error('gone'), { name: 'SessionPersistenceNotFoundError' }))
     .mockRejectedValueOnce(new Error('read failed'));
   const ctx = { get: (key: string) => key === 'sessionPersistence' ? { open } : undefined };
-  await expect(remoteTurnOperation(ctx, { sessionId: 'missing', requestId: 'a' }, false)).resolves.toEqual({ status: 'unknown' });
+  await expect(remoteTurnOperation(ctx, { sessionId: 'missing', requestId: 'a' }, false))
+    .resolves.toEqual({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.SessionMissing });
   await expect(remoteTurnOperation(ctx, { sessionId: 'missing', requestId: 'a' }, false)).rejects.toThrow('read failed');
 });
 
@@ -533,7 +538,8 @@ test('name-only activation requires a unique catalog entry from the current turn
   const activation = row(5, 'tool/result', { callId: 'spawn', meta: { kind: 'activation', name: 'worker' } });
   const catalog = (seq: number, childId: string) => row(seq, 'subagent/catalog', { name: 'worker', childId });
   for (const entries of [[], [catalog(3, 'first'), catalog(4, 'second')]]) {
-    expect(inspectRemoteTurn([...base, ...entries, activation, end(6, 1)], 0, 'request')).toEqual({ status: 'unknown' });
+    expect(inspectRemoteTurn([...base, ...entries, activation, end(6, 1)], 0, 'request'))
+      .toEqual({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.SubagentActivationAmbiguous });
   }
 });
 
@@ -786,4 +792,740 @@ test('send_message fails closed on error results, inherited/unknown children, sh
     sessionId: 'parent', requestId: 'req-mob', interaction: { childId: 'child-1', toolName: 'bash', callId: 'child-bash' },
   }, false);
   expect(interactionCheck.interactionOwned).toBe(false);
+});
+
+test('send_message waking a child while its prior subagent-settled is still queued preserves both settlements', () => {
+  const step = (seq: number, inserted: object[], removedCount = 0) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted });
+  const settled1 = { id: 'settled-1', source: { kind: 'subagent-settled', senderSessionId: 'child-1' } };
+  const settled2 = { id: 'settled-2', source: { kind: 'subagent-settled', senderSessionId: 'child-1' } };
+
+  // 1. Same-turn: settled-1 queued in next-step before send_message starts activation #2,
+  // then settled-1 is claimed, then settled-2 arrives and is claimed in the same turn.
+  const spawnAndWake = [
+    inbox(0, [input('req-1')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-1')),
+    row(4, 'subagent/catalog', { version: 3, mode: 'continuable', name: 'worker', childId: 'child-1' }),
+    row(5, 'tool/result', { callId: 'spawn-1', meta: { kind: 'activation', name: 'worker', childId: 'child-1' } }),
+    step(6, [settled1]),
+    row(7, 'tool/call', { callId: 'sm-1', name: 'send_message', arguments: JSON.stringify({ agent: 'worker', message: 'follow-up' }) }),
+    row(8, 'tool/result', { callId: 'sm-1', message: { callId: 'sm-1', content: [{ type: 'text', text: 'message delivered to agent worker' }] } }),
+    step(9, [], 1),
+    row(10, 'user/message', settled1),
+  ];
+  const finalReply = row(14, 'assistant/message', { content: 'done' });
+  const sameTurn = [
+    ...spawnAndWake,
+    step(11, [settled2]),
+    step(12, [], 1),
+    row(13, 'user/message', settled2),
+    finalReply,
+    end(15, 1),
+  ];
+  expect(inspectRemoteTurn(sameTurn, 0, 'req-1', -1)).toMatchObject({
+    status: 'succeeded',
+    accepted: true,
+    hasActiveRun: false,
+    turn: 1,
+  });
+  expect(inspectRemoteTurn(sameTurn, 0, 'req-1', 13).records).toEqual([finalReply]);
+
+  // 2. Cross-turn: Turn 1 ends after claiming settled-1 while activation #2 is still running;
+  // stays running until Turn 2 receives settled-2.
+  const beforeSecondSettle = [...spawnAndWake, end(11, 1)];
+  expect(inspectRemoteTurn(beforeSecondSettle, 0, 'req-1')).toMatchObject({
+    status: 'running',
+    accepted: true,
+    hasActiveRun: true,
+    turn: 1,
+  });
+  const afterSecondSettle = [
+    ...beforeSecondSettle,
+    inbox(12, [settled2]),
+    start(13, 2),
+    inbox(14, [], 1),
+    row(15, 'user/message', settled2),
+    end(16, 2),
+  ];
+  expect(inspectRemoteTurn(afterSecondSettle, 0, 'req-1')).toMatchObject({
+    status: 'succeeded',
+    accepted: true,
+    hasActiveRun: false,
+    turn: 2,
+  });
+
+  // 3. Closing-wait race: settled-1 enters next-step between tool/call(send_message) and tool/result(send_message).
+  const closingWaitRace = [
+    inbox(0, [input('req-race')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-race')),
+    row(4, 'subagent/catalog', { version: 3, mode: 'continuable', name: 'worker', childId: 'child-1' }),
+    row(5, 'tool/result', { callId: 'spawn-1', meta: { kind: 'activation', name: 'worker', childId: 'child-1' } }),
+    row(6, 'tool/call', { callId: 'sm-race', name: 'send_message', arguments: JSON.stringify({ agent: 'worker', message: 'follow-up' }) }),
+    step(7, [settled1]),
+    row(8, 'tool/result', { callId: 'sm-race', message: { callId: 'sm-race' } }),
+    step(9, [], 1),
+    row(10, 'user/message', settled1),
+    step(11, [settled2]),
+    step(12, [], 1),
+    row(13, 'user/message', settled2),
+    end(14, 1),
+  ];
+  expect(inspectRemoteTurn(closingWaitRace, 0, 'req-race')).toMatchObject({
+    status: 'succeeded',
+    accepted: true,
+    hasActiveRun: false,
+    turn: 1,
+  });
+});
+
+test('steering an active child, fast concurrent activation settlement, and batched relay+settlement stay exact', () => {
+  const step = (seq: number, inserted: object[], removedCount = 0) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted });
+  const relay1 = { id: 'relay-1', source: { kind: 'agent-message', senderSessionId: 'child-1' } };
+  const settled1 = { id: 'settled-1', source: { kind: 'subagent-settled', senderSessionId: 'child-1' } };
+
+  // 1. Steering a still-running child (no prior settlement queued) still completes on a single subagent-settled.
+  const steerActive = [
+    inbox(0, [input('req-steer')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-steer')),
+    row(4, 'subagent/catalog', { version: 3, mode: 'continuable', name: 'worker', childId: 'child-1' }),
+    row(5, 'tool/result', { callId: 'spawn-1', meta: { kind: 'activation', name: 'worker', childId: 'child-1' } }),
+    row(6, 'tool/call', { callId: 'sm-steer', name: 'send_message', arguments: JSON.stringify({ agent: 'worker', message: 'steer' }) }),
+    row(7, 'tool/result', { callId: 'sm-steer', message: { callId: 'sm-steer' } }),
+    step(8, [settled1]),
+    step(9, [], 1),
+    row(10, 'user/message', settled1),
+    end(11, 1),
+  ];
+  expect(inspectRemoteTurn(steerActive, 0, 'req-steer')).toMatchObject({
+    status: 'succeeded',
+    accepted: true,
+    hasActiveRun: false,
+    turn: 1,
+  });
+
+  // 2. Fast child settles between subagent/catalog and its matching activation tool/result in a concurrent batch.
+  const fastSettleBeforeToolResult = [
+    inbox(0, [input('req-fast')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-fast')),
+    row(4, 'subagent/catalog', { version: 3, mode: 'continuable', name: 'worker', childId: 'child-1' }),
+    step(5, [settled1]),
+    row(6, 'tool/result', { callId: 'spawn-1', meta: { kind: 'activation', name: 'worker', childId: 'child-1' } }),
+    step(7, [], 1),
+    row(8, 'user/message', settled1),
+    end(9, 1),
+  ];
+  expect(inspectRemoteTurn(fastSettleBeforeToolResult, 0, 'req-fast')).toMatchObject({
+    status: 'succeeded',
+    accepted: true,
+    hasActiveRun: false,
+    turn: 1,
+  });
+
+  // 3. Child sends a closing agent-message relay right before subagent-settled while both wait in next-step.
+  const batchedRelayAndSettled = [
+    inbox(0, [input('req-batch')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-batch')),
+    row(4, 'subagent/catalog', { version: 3, mode: 'continuable', name: 'worker', childId: 'child-1' }),
+    step(5, [relay1]),
+    step(6, [settled1]),
+    step(7, [], 2),
+    row(8, 'user/message', relay1),
+    row(9, 'user/message', settled1),
+    end(10, 1),
+  ];
+  expect(inspectRemoteTurn(batchedRelayAndSettled, 0, 'req-batch')).toMatchObject({
+    status: 'succeeded',
+    accepted: true,
+    hasActiveRun: false,
+    turn: 1,
+  });
+
+  // 4. Turn ending while subagent-settled is still queued unclaimed stays running until the next turn claims it.
+  const queuedAtTurnEnd = [
+    inbox(0, [input('req-queued')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-queued')),
+    row(4, 'subagent/catalog', { version: 3, mode: 'continuable', name: 'worker', childId: 'child-1' }),
+    inbox(5, [settled1]),
+    end(6, 1),
+  ];
+  expect(inspectRemoteTurn(queuedAtTurnEnd, 0, 'req-queued')).toMatchObject({
+    status: 'running',
+    accepted: true,
+    hasActiveRun: true,
+    turn: 1,
+  });
+  const claimedInNextTurn = [
+    ...queuedAtTurnEnd,
+    start(7, 2),
+    inbox(8, [], 1),
+    row(9, 'user/message', settled1),
+    end(10, 2),
+  ];
+  expect(inspectRemoteTurn(claimedInNextTurn, 0, 'req-queued')).toMatchObject({
+    status: 'succeeded',
+    accepted: true,
+    hasActiveRun: false,
+    turn: 2,
+  });
+});
+
+test('unauthorized post-settlement relays, rpcId settlements, failed re-wakes, and canceled settlements fail closed', () => {
+  const step = (seq: number, inserted: object[], removedCount = 0, outcome?: string) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted, ...(outcome ? { outcome } : {}) });
+  const settled1 = { id: 'settled-1', source: { kind: 'subagent-settled', senderSessionId: 'child-1' } };
+  const settled2 = { id: 'settled-2', source: { kind: 'subagent-settled', senderSessionId: 'child-1' } };
+  const lateRelay = { id: 'relay-late', source: { kind: 'agent-message', senderSessionId: 'child-1' } };
+
+  const base = [
+    inbox(0, [input('req-sec')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-sec')),
+    row(4, 'subagent/catalog', { version: 3, mode: 'continuable', name: 'worker', childId: 'child-1' }),
+  ];
+
+  // 1. Relay inserted after subagent-settled while child is no longer active must fail closed.
+  const relayAfterSettlement = [
+    ...base,
+    step(5, [settled1]),
+    step(6, [lateRelay]),
+    step(7, [], 2),
+    row(8, 'user/message', settled1),
+    row(9, 'user/message', lateRelay),
+    end(10, 1),
+  ];
+  expect(inspectRemoteTurn(relayAfterSettlement, 0, 'req-sec')).toMatchObject({ status: 'unknown', hasActiveRun: false });
+
+  // 2. subagent-settled carrying an rpcId must not settle the child and must fail closed.
+  const rpcSettled = { id: 'settled-rpc', source: { kind: 'subagent-settled', senderSessionId: 'child-1', rpcId: 'external' } };
+  const withRpcSettled = [
+    ...base,
+    step(5, [rpcSettled]),
+    step(6, [], 1),
+    row(7, 'user/message', rpcSettled),
+    end(8, 1),
+  ];
+  expect(inspectRemoteTurn(withRpcSettled, 0, 'req-sec')).toMatchObject({ status: 'unknown', hasActiveRun: true, canCancel: false });
+
+  // 3. Failed send_message after settled-1 is queued does not authorize a second settlement.
+  const failedRewake = [
+    ...base,
+    step(5, [settled1]),
+    row(6, 'tool/call', { callId: 'sm-err', name: 'send_message', arguments: JSON.stringify({ agent: 'worker', message: 'hi' }) }),
+    row(7, 'tool/result', { callId: 'sm-err', isError: true, message: { callId: 'sm-err', isError: true } }),
+    step(8, [], 1),
+    row(9, 'user/message', settled1),
+    step(10, [settled2]),
+    step(11, [], 1),
+    row(12, 'user/message', settled2),
+    end(13, 1),
+  ];
+  expect(inspectRemoteTurn(failedRewake, 0, 'req-sec')).toMatchObject({ status: 'unknown', hasActiveRun: false });
+
+  // 4. Canceled queued settlement is removed from queuedSettlements so a later replayed settlement fails closed.
+  const canceledThenReplayed = [
+    ...base,
+    step(5, [settled1]),
+    step(6, [], 1, 'canceled'),
+    step(7, [settled2]),
+    step(8, [], 1),
+    row(9, 'user/message', settled2),
+    end(10, 1),
+  ];
+  expect(inspectRemoteTurn(canceledThenReplayed, 0, 'req-sec')).toMatchObject({ status: 'unknown', hasActiveRun: false });
+});
+
+test('attested lobsterai-output-continuation preserves ownership, replay, and cancellation in root and subagent turns', async () => {
+  const step = (seq: number, inserted: object[], removedCount = 0) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted });
+  const continuationText = 'Your previous response reached its output limit. Continue the original task from the cutoff. '
+    + 'Use existing results, avoid repeating text or completed actions, and give the answer or take the next concrete step.';
+  const notice = {
+    id: 'cont-1',
+    role: 'user',
+    source: { kind: 'lobsterai-output-continuation', withoutText: true },
+    content: [{ type: 'text', text: continuationText }],
+  };
+  const proof = { ...row(5, 'plugin:lobsterai/passive-context', { id: notice.id, kind: 'lobsterai-output-continuation' }), ignorable: true };
+  const truncated = row(4, 'assistant/message', {
+    turn: 1,
+    step: 0,
+    message: { role: 'assistant', content: [{ type: 'reasoning', text: 'long thought' }] },
+    stream: [{ type: 'chunk', time: 1, chunk: { type: 'finish', reason: { kind: 'max-tokens' } } }],
+  });
+  const reply = row(10, 'assistant/message', {
+    turn: 1,
+    step: 1,
+    message: { role: 'assistant', content: [{ type: 'text', text: 'final answer' }] },
+    stream: [{ type: 'chunk', time: 2, chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+  });
+
+  const openEvents = [
+    inbox(0, [input('req-cont')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-cont')),
+    truncated,
+    proof,
+    step(6, [notice]),
+    step(7, [], 1),
+    row(8, 'user/message', notice),
+    row(9, 'tool/call', { name: 'read', callId: 'c1' }),
+  ];
+
+  expect(inspectRemoteTurn(openEvents, 0, 'req-cont', undefined, { toolName: 'read', callId: 'c1' })).toMatchObject({
+    status: 'running', canCancel: true, interactionOwned: true,
+  });
+  expect(inspectRemoteTurn([...openEvents, reply, end(11, 1)], 0, 'req-cont', -1)).toMatchObject({
+    status: 'succeeded', accepted: true, hasActiveRun: false, records: [truncated, openEvents[9], reply],
+  });
+
+  // Invalid shape or rpcId fails closed even with a passive-context proof.
+  for (const bad of [
+    { ...notice, role: 'assistant' },
+    { ...notice, source: { kind: 'lobsterai-output-continuation', withoutText: 'yes' } },
+    { ...notice, source: { kind: 'lobsterai-output-continuation', withoutText: true, rpcId: 'other' } },
+  ]) {
+    const events = [
+      ...openEvents.slice(0, 6),
+      step(6, [bad]),
+      step(7, [], 1),
+      row(8, 'user/message', bad),
+      reply,
+      end(11, 1),
+    ];
+    expect(inspectRemoteTurn(events, 0, 'req-cont')).toMatchObject({ status: 'unknown', canCancel: false });
+  }
+
+  // Attested continuation inside a subagent child still allows parent settlement.
+  const childEvents = [
+    inbox(0, [{ id: 'act-1', source: { kind: 'user' } }]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', { id: 'act-1', source: { kind: 'user' } }),
+    truncated,
+    proof,
+    step(6, [notice]),
+    step(7, [], 1),
+    row(8, 'user/message', notice),
+    reply,
+    end(11, 1),
+  ];
+  const rootEvents = [
+    inbox(0, [input('req-parent')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-parent')),
+    row(4, 'subagent/catalog', { name: 'worker', childId: 'child-cont' }),
+    end(5, 1),
+  ];
+  const persistence = {
+    open: async (id: string) => ({
+      inheritedEventCount: 0,
+      header: id === 'child-cont' ? { origin: 'subagent', parentSession: 'root' } : undefined,
+      read: async () => ({ events: id === 'child-cont' ? childEvents : rootEvents }),
+      close: async () => undefined,
+    }),
+  };
+  const ctx = { get: (name: string) => name === 'sessionPersistence' ? persistence : undefined };
+  expect(await remoteTurnOperation(ctx, { sessionId: 'root', requestId: 'req-parent' }, false)).toMatchObject({
+    status: 'succeeded', hasActiveRun: false,
+  });
+});
+
+test('legacy unattested max-tokens continuation recovers stuck turns while rejecting forged notices', async () => {
+  const step = (seq: number, inserted: object[], removedCount = 0) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted });
+  const continuationText = 'Your previous response reached its output limit. Continue the original task from the cutoff. '
+    + 'Use existing results, avoid repeating text or completed actions, and give the answer or take the next concrete step.';
+  const makeNotice = (id: string, withoutText: boolean) => ({
+    id,
+    role: 'user',
+    source: { kind: 'lobsterai-output-continuation', withoutText },
+    content: [{ type: 'text', text: continuationText }],
+  });
+  const makeTruncated = (seq: number, content: object[], finishKind = 'max-tokens', extra: object = {}) =>
+    row(seq, 'assistant/message', {
+      turn: 1,
+      step: 0,
+      message: { role: 'assistant', content },
+      stream: [
+        { type: 'chunk', time: 1, chunk: { type: 'finish', reason: { kind: finishKind } } },
+        { type: 'chunk', time: 2, chunk: { type: 'usage', usage: { inputTokens: 100, outputTokens: 32768 } } },
+      ],
+      ...extra,
+    });
+
+  // 1. Reasoning-only max-tokens truncation (withoutText: true) followed immediately by seq+1 next-step splice.
+  const reasoningOnly = makeTruncated(4, [{ type: 'reasoning', text: 'thinking...' }]);
+  const noticeNoText = makeNotice('legacy-cont-1', true);
+  const finalReply = row(9, 'assistant/message', {
+    turn: 1,
+    step: 1,
+    message: { role: 'assistant', content: [{ type: 'text', text: 'done' }] },
+    stream: [{ type: 'chunk', time: 3, chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+  });
+  const legacyNoText = [
+    inbox(0, [input('req-legacy')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-legacy')),
+    reasoningOnly,
+    step(5, [noticeNoText]),
+    step(6, [], 1),
+    row(7, 'user/message', noticeNoText),
+    row(8, 'tool/call', { name: 'read', callId: 'c1' }),
+    finalReply,
+    end(10, 1),
+  ];
+  expect(inspectRemoteTurn(legacyNoText, 0, 'req-legacy', -1)).toMatchObject({
+    status: 'succeeded', accepted: true, hasActiveRun: false, records: [reasoningOnly, legacyNoText[8], finalReply],
+  });
+  // While still queued in next-step before claim, ownership and child-cancel authority stay intact.
+  expect(inspectRemoteTurn(legacyNoText.slice(0, 6), 0, 'req-legacy')).toMatchObject({
+    status: 'running', canCancel: true,
+  });
+
+  // 2. Partial visible text max-tokens truncation (withoutText: false).
+  const partialText = makeTruncated(4, [{ type: 'text', text: 'partial answer' }]);
+  const noticeWithText = makeNotice('legacy-cont-2', false);
+  const legacyWithText = [
+    ...legacyNoText.slice(0, 4),
+    partialText,
+    step(5, [noticeWithText]),
+    step(6, [], 1),
+    row(7, 'user/message', noticeWithText),
+    finalReply,
+    end(10, 1),
+  ];
+  expect(inspectRemoteTurn(legacyWithText, 0, 'req-legacy', -1)).toMatchObject({
+    status: 'succeeded', accepted: true, hasActiveRun: false, records: [partialText, finalReply],
+  });
+
+  // 3. Legacy unattested continuation inside a subagent child recovers cleanly.
+  const childEvents = [
+    inbox(0, [{ id: 'act-legacy', source: { kind: 'user' } }]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', { id: 'act-legacy', source: { kind: 'user' } }),
+    reasoningOnly,
+    step(5, [noticeNoText]),
+    step(6, [], 1),
+    row(7, 'user/message', noticeNoText),
+    finalReply,
+    end(10, 1),
+  ];
+  const rootEvents = [
+    inbox(0, [input('req-parent-legacy')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req-parent-legacy')),
+    row(4, 'subagent/catalog', { name: 'worker', childId: 'child-legacy' }),
+    end(5, 1),
+  ];
+  const persistence = {
+    open: async (id: string) => ({
+      inheritedEventCount: 0,
+      header: id === 'child-legacy' ? { origin: 'subagent', parentSession: 'root' } : undefined,
+      read: async () => ({ events: id === 'child-legacy' ? childEvents : rootEvents }),
+      close: async () => undefined,
+    }),
+  };
+  const ctx = { get: (name: string) => name === 'sessionPersistence' ? persistence : undefined };
+  expect(await remoteTurnOperation(ctx, { sessionId: 'root', requestId: 'req-parent-legacy' }, false)).toMatchObject({
+    status: 'succeeded', hasActiveRun: false,
+  });
+
+  // 4. Forged / mismatched unattested continuation notices must fail closed to unknown.
+  const forgedCases = [
+    // Preceding assistant/message ended with stop instead of max-tokens.
+    [...legacyNoText.slice(0, 4), makeTruncated(4, [{ type: 'reasoning', text: 'x' }], 'stop'), ...legacyNoText.slice(5)],
+    // Preceding assistant/message was interrupted.
+    [...legacyNoText.slice(0, 4), makeTruncated(4, [{ type: 'reasoning', text: 'x' }], 'max-tokens', { interrupted: true }), ...legacyNoText.slice(5)],
+    // Gap between assistant/message (seq 4) and splice (seq 6).
+    [...legacyNoText.slice(0, 5), row(5, 'step/end', { turn: 1, step: 0 }), step(6, [noticeNoText]), step(7, [], 1), row(8, 'user/message', noticeNoText), end(9, 1)],
+    // withoutText flag disagrees with assistant/message content.
+    [...legacyNoText.slice(0, 5), step(5, [makeNotice('legacy-cont-1', false)]), step(6, [], 1), row(7, 'user/message', makeNotice('legacy-cont-1', false)), end(8, 1)],
+    // Altered prompt text.
+    [...legacyNoText.slice(0, 5), step(5, [{ ...noticeNoText, content: [{ type: 'text', text: 'Do something else' }] }]), step(6, [], 1), row(7, 'user/message', { ...noticeNoText, content: [{ type: 'text', text: 'Do something else' }] }), end(8, 1)],
+    // Non-empty rpcId on notice.
+    [...legacyNoText.slice(0, 5), step(5, [{ ...noticeNoText, source: { ...noticeNoText.source, rpcId: 'foreign' } }]), step(6, [], 1), row(7, 'user/message', { ...noticeNoText, source: { ...noticeNoText.source, rpcId: 'foreign' } }), end(8, 1)],
+    // Queued into next-turn instead of next-step.
+    [...legacyNoText.slice(0, 5), inbox(5, [noticeNoText]), inbox(6, [], 1), row(7, 'user/message', noticeNoText), end(8, 1)],
+    // Reused verified notice ID with altered content on user/message.
+    [...legacyNoText.slice(0, 7), row(7, 'user/message', { ...noticeNoText, content: [{ type: 'text', text: 'spoofed' }] }), end(8, 1)],
+  ];
+  for (const events of forgedCases) {
+    expect(inspectRemoteTurn(events, 0, 'req-legacy', -1)).toMatchObject({ status: 'unknown', records: [] });
+  }
+});
+
+test('17-continue-truncated-step patch attests passive-context before injecting continuation notice and is idempotent', () => {
+  const patch = require('../scripts/dsh-patches/0.2.2-rc.5/17-continue-truncated-step.cjs');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-patch17-'));
+  try {
+    const targetFile = path.join(tmpRoot, 'node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js');
+    fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+    fs.writeFileSync(targetFile, [
+      'import { SessionLogOffset } from "@deepseek-ai/dsh-session";',
+      'function run() {',
+      '  if (finish.kind === "max-tokens") return { kind: "max-tokens" };',
+      '}',
+    ].join('\n'));
+
+    patch.apply(tmpRoot);
+    const once = fs.readFileSync(targetFile, 'utf8');
+    expect(once).toContain('import { appendPluginRecord as appendLobsterContinuationContext } from "@deepseek-ai/dsh-session";');
+    expect(once).toContain('if (finish.kind === "max-tokens") return continueTruncatedStep(this, decision, message, signal);');
+    const attestIdx = once.indexOf("appendLobsterContinuationContext(agent.session, 'plugin:lobsterai/passive-context', { id: notice.id, kind: sourceKind });");
+    const injectIdx = once.indexOf('agent.inject(notice);');
+    expect(attestIdx).toBeGreaterThan(-1);
+    expect(injectIdx).toBeGreaterThan(attestIdx);
+
+    patch.apply(tmpRoot);
+    expect(fs.readFileSync(targetFile, 'utf8')).toBe(once);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('inspectSessionIdle proves idle sessions across live, cold, empty, missing, and child-settled states while failing closed on active work', async () => {
+  const closedEvents = [
+    inbox(0, [input('r1')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('r1')),
+    { ...end(4, 1), time: 1_700_000_000_000 },
+  ];
+
+  // 1. Live agent active or queued -> not idle.
+  const liveAgents = new Map<string, any>();
+  const ctxLive = { get: (k: string) => (k === 'agents' ? liveAgents : undefined) };
+  liveAgents.set('s-live', { status: 'running', inbox: { hasPending: false }, session: { inheritedEventCount: 0, snapshotEvents: () => closedEvents } });
+  expect(await inspectSessionIdle(ctxLive, { sessionId: 's-live' })).toMatchObject({ idle: false, reason: DshSessionIdleReason.AgentActive });
+
+  liveAgents.set('s-live', { status: 'idle', inbox: { hasPending: true }, session: { inheritedEventCount: 0, snapshotEvents: () => closedEvents } });
+  expect(await inspectSessionIdle(ctxLive, { sessionId: 's-live' })).toMatchObject({ idle: false, reason: DshSessionIdleReason.AgentActive });
+
+  // 2. Live idle agent with closed journal -> idle.
+  liveAgents.set('s-live', { status: 'idle', inbox: { hasPending: false }, session: { inheritedEventCount: 0, snapshotEvents: () => closedEvents } });
+  expect(await inspectSessionIdle(ctxLive, { sessionId: 's-live' })).toEqual({
+    idle: true,
+    reason: DshSessionIdleReason.JournalIdle,
+    lastTurnEndAt: 1_700_000_000_000,
+  });
+
+  // 3. Cold sessions: closed journal, empty session, missing file, write-lock contention.
+  const sessions = new Map<string, { events: any[]; header?: any; error?: Error }>();
+  const persistence = {
+    open: vi.fn(async (id: string, mode: string) => {
+      const entry = sessions.get(id);
+      if (entry?.error) throw entry.error;
+      if (!entry) throw Object.assign(new Error('not found'), { name: 'SessionPersistenceNotFoundError' });
+      return {
+        id,
+        access: mode,
+        inheritedEventCount: 0,
+        header: entry.header,
+        read: async () => ({ events: entry.events }),
+        close: async () => undefined,
+      };
+    }),
+  };
+  const ctxCold = { get: (k: string) => (k === 'sessionPersistence' ? persistence : undefined) };
+
+  sessions.set('s-closed', { events: closedEvents });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-closed' })).toEqual({
+    idle: true,
+    reason: DshSessionIdleReason.JournalIdle,
+    lastTurnEndAt: 1_700_000_000_000,
+  });
+  expect(persistence.open).toHaveBeenCalledWith('s-closed', 'write');
+
+  sessions.set('s-empty', { events: [] });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-empty' })).toEqual({
+    idle: true,
+    reason: DshSessionIdleReason.SessionEmpty,
+    lastTurnEndAt: null,
+  });
+
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-missing' })).toEqual({
+    idle: true,
+    reason: DshSessionIdleReason.SessionMissing,
+    lastTurnEndAt: null,
+  });
+
+  sessions.set('s-owned', { events: [], error: Object.assign(new Error('owned'), { name: 'SessionAlreadyOwnedError' }) });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-owned' })).toEqual({
+    idle: false,
+    reason: DshSessionIdleReason.OwnedElsewhere,
+    lastTurnEndAt: null,
+  });
+
+  // 4. Cold open turn: denied for same-boot, allowed only when caller confirms prior-boot orphan.
+  sessions.set('s-open', { events: closedEvents.slice(0, 4) });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-open', allowOrphanedOpenTurn: false })).toMatchObject({
+    idle: false,
+    reason: DshSessionIdleReason.OpenTurn,
+  });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-open', allowOrphanedOpenTurn: true })).toMatchObject({
+    idle: true,
+    reason: DshSessionIdleReason.ColdOrphanedTurn,
+  });
+
+  // 5. Pending inbox, unsettled background job, corrupted seq, active/external child fail closed.
+  sessions.set('s-queued', { events: [...closedEvents, inbox(5, [input('r2')])] });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-queued' })).toMatchObject({
+    idle: false,
+    reason: DshSessionIdleReason.InboxPending,
+  });
+
+  sessions.set('s-job', { events: [...closedEvents.slice(0, 4), row(4, 'job/registered', { jobId: 'bash-1' }), end(5, 1)] });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-job' })).toMatchObject({
+    idle: false,
+    reason: DshSessionIdleReason.JobPending,
+  });
+
+  sessions.set('s-corrupt', { events: [closedEvents[1], closedEvents[2]] });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-corrupt' })).toMatchObject({
+    idle: false,
+    reason: DshSessionIdleReason.JournalInvalid,
+  });
+
+  sessions.set('s-ext-child', {
+    events: [...closedEvents.slice(0, 4), row(4, 'subagent/catalog', { name: 'ext', childId: 'c-ext', mode: 'external' }), end(5, 1)],
+  });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-ext-child' })).toMatchObject({
+    idle: false,
+    reason: DshSessionIdleReason.ExternalChild,
+  });
+
+  // 6. Internal child: active child fails closed, ended child allows idle settlement.
+  sessions.set('s-parent', {
+    events: [...closedEvents.slice(0, 4), row(4, 'subagent/catalog', { name: 'w', childId: 'c-1' }), end(5, 1)],
+  });
+  sessions.set('c-1', {
+    header: { origin: 'subagent', parentSession: 's-parent' },
+    events: [inbox(0, [{ id: 'a1', source: { kind: 'user' } }]), start(1, 1), inbox(2, [], 1), row(3, 'user/message', { id: 'a1', source: { kind: 'user' } })],
+  });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-parent' })).toMatchObject({
+    idle: false,
+    reason: DshSessionIdleReason.ChildrenActive,
+  });
+
+  sessions.set('c-1', {
+    header: { origin: 'subagent', parentSession: 's-parent' },
+    events: [inbox(0, [{ id: 'a1', source: { kind: 'user' } }]), start(1, 1), inbox(2, [], 1), row(3, 'user/message', { id: 'a1', source: { kind: 'user' } }), end(4, 1)],
+  });
+  expect(await inspectSessionIdle(ctxCold, { sessionId: 's-parent' })).toMatchObject({
+    idle: true,
+    reason: DshSessionIdleReason.JournalIdle,
+  });
+});
+
+test('inspectRemoteTurn and remoteTurnOperation attach diagnostic unknownReason and bounded foreignSourceKinds only on unknown outcomes', async () => {
+  const step = (seq: number, inserted: object[], removedCount = 0) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted });
+
+  // 1. Unattested foreign step message reports foreign_input with sanitized, bounded foreignSourceKinds.
+  const foreignEvents = [
+    inbox(0, [input('req')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req')),
+    step(4, [
+      { id: 'f1', source: { kind: 'plugin:other/unattested' } },
+      { id: 'f2', source: { kind: 'invalid source with spaces & !@#' } },
+      ...Array.from({ length: 10 }, (_, idx) => ({ id: `extra-${idx}`, source: { kind: `plugin:extra/k${idx}` } })),
+    ]),
+    step(5, [], 12),
+    row(6, 'user/message', { id: 'f1', source: { kind: 'plugin:other/unattested' } }),
+    end(7, 1),
+  ];
+  const foreignResult = inspectRemoteTurn(foreignEvents, 0, 'req');
+  expect(foreignResult).toMatchObject({
+    status: 'unknown',
+    unknownReason: DshRemoteTurnUnknownReason.ForeignInput,
+  });
+  expect(foreignResult.foreignSourceKinds).toHaveLength(8);
+  expect(foreignResult.foreignSourceKinds).toContain('plugin:other/unattested');
+  expect(foreignResult.foreignSourceKinds).toContain('unspecified');
+
+  // 2. Request absent from journal -> not_accepted.
+  expect(inspectRemoteTurn([inbox(0, [input('other')]), start(1, 1), inbox(2, [], 1), end(3, 1)], 0, 'req'))
+    .toMatchObject({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.NotAccepted });
+
+  // 3. Malformed inbox splice or turn number -> journal_invalid.
+  expect(inspectRemoteTurn([inbox(0, [], 2)], 0, 'req'))
+    .toMatchObject({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.JournalInvalid });
+  expect(inspectRemoteTurn([row(0, 'turn/start', { turn: 'bad' })], 0, 'req'))
+    .toMatchObject({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.JournalInvalid });
+
+  // 4. Unrecognized turn/end reason -> unrecognized_end_reason.
+  expect(inspectRemoteTurn([
+    inbox(0, [input('req')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req')),
+    row(4, 'turn/end', { turn: 1, reason: { kind: 'mystery_reason' } }),
+  ], 0, 'req')).toMatchObject({
+    status: 'unknown',
+    unknownReason: DshRemoteTurnUnknownReason.UnrecognizedEndReason,
+  });
+
+  // 5. Child spawned during a shared turn -> ambiguous_children.
+  expect(inspectRemoteTurn([
+    inbox(0, [input('req'), input('steer-1')]),
+    start(1, 1),
+    inbox(2, [], 2),
+    row(3, 'user/message', input('req')),
+    row(4, 'user/message', input('steer-1')),
+    row(5, 'subagent/catalog', { name: 'worker', childId: 'c-1' }),
+    end(6, 1),
+  ], 0, 'req', undefined, undefined, ['steer-1'])).toMatchObject({
+    status: 'unknown',
+    unknownReason: DshRemoteTurnUnknownReason.AmbiguousChildren,
+  });
+
+  // 6. Settled turns omit unknownReason and foreignSourceKinds.
+  const settled = inspectRemoteTurn([
+    inbox(0, [input('req')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req')),
+    end(4, 1),
+  ], 0, 'req');
+  expect(settled.status).toBe('succeeded');
+  expect(settled.unknownReason).toBeUndefined();
+  expect(settled.foreignSourceKinds).toBeUndefined();
+
+  // 7. remoteTurnOperation reports invalid_payload, persistence_unavailable, cold_queued, and cold_running.
+  const emptyCtx = { get: () => undefined };
+  expect(await remoteTurnOperation(emptyCtx, { sessionId: '', requestId: 'req' }, false))
+    .toMatchObject({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.InvalidPayload });
+  expect(await remoteTurnOperation(emptyCtx, { sessionId: 's', requestId: 'req' }, false))
+    .toMatchObject({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.PersistenceUnavailable });
+
+  const makeColdCtx = (events: object[]) => ({
+    get: (key: string) => key === 'sessionPersistence'
+      ? { open: async () => ({ inheritedEventCount: 0, read: async () => ({ events }), close: async () => undefined }) }
+      : undefined,
+  });
+  expect(await remoteTurnOperation(makeColdCtx([inbox(0, [input('req')])]), { sessionId: 's', requestId: 'req' }, false))
+    .toMatchObject({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.ColdQueued });
+  expect(await remoteTurnOperation(makeColdCtx([inbox(0, [input('req')]), start(1, 1), inbox(2, [], 1)]), { sessionId: 's', requestId: 'req' }, false))
+    .toMatchObject({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.ColdRunning });
 });

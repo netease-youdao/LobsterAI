@@ -30,7 +30,8 @@ class ProfileAppearanceTest {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val automation = instrumentation.uiAutomation
         val activity = foregroundUiTestActivity()
-        val clicks = AtomicIntegerArray(6)
+        val clicks = AtomicIntegerArray(7)
+        val versionLabel = "当前版本 ${BuildConfig.VERSION_NAME}"
         try {
             listOf(false, true).forEachIndexed { iteration, dark ->
                 instrumentation.runOnMainSync {
@@ -47,10 +48,10 @@ class ProfileAppearanceTest {
                                     ProfileOverview(modifier = Modifier.width(320.dp).height(700.dp).padding(top = 48.dp),
                                         name = "测试用户名称用于验证窄屏显示", language = "跟随系统",
                                         balanceLabel = "可用积分", planName = "体验版", languageLabel = "语言",
-                                        privacyLabel = "隐私与权限", aboutLabel = "关于我们", logoutLabel = "退出登录",
+                                        privacyLabel = "隐私与权限", logoutLabel = "退出登录",
                                         onLanguage = { clicks.incrementAndGet(0) },
                                         onPrivacy = { clicks.incrementAndGet(1) }, onAbout = { clicks.incrementAndGet(2) },
-                                        onLogout = { clicks.incrementAndGet(3) }, onUsage = { clicks.incrementAndGet(4) },
+                                        onVersion = { clicks.incrementAndGet(6) }, onLogout = { clicks.incrementAndGet(3) }, onUsage = { clicks.incrementAndGet(4) },
                                         beforeClearCache = { throw AssertionError("Dismissing the dialog cleared the cache") },
                                         languageCode = AppLanguage.SIMPLIFIED_CHINESE, onAccountClosure = { clicks.incrementAndGet(5) }) {
                                         androidx.compose.material3.Text("12345", style = ProfileVisuals.balance)
@@ -83,7 +84,7 @@ class ProfileAppearanceTest {
                         if (android.os.Build.VERSION.SDK_INT >= 33) automation.clearCache()
                         val root = automation.rootInActiveWindow
                         find(root, label, clickable)?.let { return it }
-                        if (label in listOf("隐私与权限", "关于我们", "退出登录", "账号注销")) scrollForward(root)
+                        if (label in listOf("隐私与权限", "关于LobsterAI", versionLabel, "退出登录", "账号注销")) scrollForward(root)
                         SystemClock.sleep(50)
                     }
                     throw AssertionError("Missing profile entry: $label")
@@ -127,7 +128,7 @@ class ProfileAppearanceTest {
                     matchesScrim(actual))
                 instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
                 instrumentation.waitForIdleSync()
-                listOf("可用积分", "语言", "隐私与权限", "关于我们", "退出登录", "账号注销").forEach { label ->
+                listOf("可用积分", "语言", "隐私与权限", "关于LobsterAI", versionLabel, "退出登录", "账号注销").forEach { label ->
                     assertTrue(awaitNode(label).performAction(AccessibilityNodeInfo.ACTION_CLICK))
                 }
                 instrumentation.waitForIdleSync()
@@ -139,7 +140,7 @@ class ProfileAppearanceTest {
                 for (hidden in listOf("触感反馈", "模型与计费", "会话历史", "存储空间")) {
                     org.junit.Assert.assertNull(hidden, find(automation.rootInActiveWindow, hidden, clickable = false))
                 }
-                repeat(6) { assertEquals(iteration + 1, clicks.get(it)) }
+                repeat(clicks.length()) { assertEquals(iteration + 1, clicks.get(it)) }
                 if (InstrumentationRegistry.getArguments().getString("captureProfile") == "true") {
                     val screenshot = automation.takeScreenshot()
                     try {

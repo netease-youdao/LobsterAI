@@ -3,7 +3,6 @@ package com.youdao.lobsterai
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
@@ -18,7 +17,6 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.MediaController
 import android.widget.VideoView
-import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.widthIn
@@ -113,7 +111,7 @@ internal enum class RemoteFilePreviewKind {
     }
 }
 
-internal class RemoteFilePreviewActivity : ComponentActivity() {
+internal class RemoteFilePreviewActivity : AdaptiveOrientationActivity() {
     private var activePdfDocument: PdfDocument? = null
 
     override fun onDestroy() {
@@ -248,9 +246,6 @@ internal class RemoteFilePreviewActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        if (Build.VERSION.SDK_INT != Build.VERSION_CODES.O) {
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        }
         super.onCreate(savedInstanceState)
         pendingSave = savedInstanceState?.getString("pending_save_uri")?.let(Uri::parse)
         enableEdgeToEdge(
@@ -291,7 +286,19 @@ internal class RemoteFilePreviewActivity : ComponentActivity() {
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     private fun PreviewPage(uri: Uri, name: String, mime: String, website: WebsiteEntry?) {
-        val kind = RemoteFilePreviewKind.resolve(name, mime, previewKind)
+        val declaredKind = RemoteFilePreviewKind.resolve(name, mime, previewKind)
+        val checkVideoTracks = website == null &&
+            (declaredKind == RemoteFilePreviewKind.TEXT || declaredKind == RemoteFilePreviewKind.EXTERNAL) &&
+            DownloadedVideo.candidate(name) != null
+        val resolved = produceState<RemoteFilePreviewKind?>(if (checkVideoTracks) null else declaredKind, uri, name, mime) {
+            if (checkVideoTracks) value = withContext(Dispatchers.IO) {
+                if (DownloadedVideo.verify(this@RemoteFilePreviewActivity, uri, name) != null) RemoteFilePreviewKind.MEDIA else declaredKind
+            }
+        }
+        val kind = resolved.value
+        val isAudio = kind == RemoteFilePreviewKind.MEDIA && (mime.startsWith("audio/") ||
+            name.substringAfterLast('.', "").lowercase() in setOf("mp3", "m4a", "aac", "wav", "ogg", "opus"))
+        val isVideo = kind == RemoteFilePreviewKind.MEDIA && !isAudio
         var canRenderMarkdown by remember(uri, kind) { mutableStateOf(false) }
         var source by androidx.compose.runtime.saveable.rememberSaveable(uri) { mutableStateOf(false) }
         val isHtml = website != null || kind == RemoteFilePreviewKind.HTML
@@ -313,7 +320,7 @@ internal class RemoteFilePreviewActivity : ComponentActivity() {
                     isLobsterInDarkTheme() -> LobsterColors.DarkSurface
                     else -> androidx.compose.ui.graphics.Color.White
                 },
-                glassEnabled = !isHtml,
+                glassEnabled = !isHtml && !isVideo,
                 topBar = {
                     Column {
                         Box(Modifier.fillMaxWidth().statusBarsPadding().height(54.dp).padding(horizontal = 8.dp)) {
@@ -369,10 +376,11 @@ internal class RemoteFilePreviewActivity : ComponentActivity() {
                             Text(wording("网页资源包校验失败", "Unable to verify the website package"), style = LobsterTypography.Body)
                         }
                     } else when (kind) {
+                        null -> LoadingPreview()
                         RemoteFilePreviewKind.PDF -> PdfPreview(uri, mime)
                         RemoteFilePreviewKind.IMAGE -> ImagePreview(uri, mime)
                         RemoteFilePreviewKind.MARKDOWN, RemoteFilePreviewKind.TEXT, RemoteFilePreviewKind.HTML -> TextPreview(uri, name, mime, kind, source) { canRenderMarkdown = it }
-                        RemoteFilePreviewKind.MEDIA -> MediaPreview(uri, name, mime)
+                        RemoteFilePreviewKind.MEDIA -> MediaPreview(uri, mime, isAudio)
                         RemoteFilePreviewKind.EXTERNAL -> PreviewError(uri, mime)
                     }
                 }
@@ -527,19 +535,26 @@ internal class RemoteFilePreviewActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun MediaPreview(uri: Uri, name: String, mime: String) {
+    private fun MediaPreview(uri: Uri, mime: String, isAudio: Boolean) {
         var player by remember(uri) { mutableStateOf<VideoView?>(null) }
         var failed by remember(uri) { mutableStateOf(false) }
-        val isAudio = mime.startsWith("audio/") || name.substringAfterLast('.', "").lowercase() in
-            setOf("mp3", "m4a", "aac", "wav", "ogg", "opus")
+        if (failed) {
+            if (isAudio) PreviewError(uri, mime) else CompatibleVideoPreview(uri, mime)
+            return
+        }
+        if (!isAudio) {
+            AndroidView(
+                factory = { VideoAttachmentPlayer(it, uri) { failed = true } },
+                modifier = Modifier.fillMaxSize(),
+                onRelease = { it.release() },
+            )
+            return
+        }
         DisposableEffect(uri) { onDispose { player?.stopPlayback(); player = null } }
-        if (failed) { PreviewError(uri, mime); return }
         Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center) {
-            if (isAudio) {
-                LobsterIcon(LobsterIconName.Waveform, 48.dp)
-                Spacer(Modifier.height(24.dp))
-            }
+            LobsterIcon(LobsterIconName.Waveform, 48.dp)
+            Spacer(Modifier.height(24.dp))
             AndroidView(factory = { context ->
                 VideoView(context).apply {
                     setVideoURI(uri)
@@ -547,11 +562,39 @@ internal class RemoteFilePreviewActivity : ComponentActivity() {
                     setMediaController(MediaController(context).also { it.setAnchorView(this) })
                     player = this
                 }
-            }, modifier = Modifier.fillMaxWidth().height(if (isAudio) 80.dp else 300.dp))
+            }, modifier = Modifier.fillMaxWidth().height(80.dp))
             Text(wording("点击播放", "Play"),
                 Modifier.clickable { player?.start() }.padding(16.dp),
                 color = MaterialTheme.colorScheme.primary,
                 style = LobsterTypography.Body)
+        }
+    }
+
+    @Composable
+    private fun CompatibleVideoPreview(uri: Uri, mime: String) {
+        var rejected by remember(uri) { mutableStateOf(false) }
+        val compatible by produceState<Uri?>(null, uri) {
+            var temp: java.io.File? = null
+            try {
+                value = withContext(Dispatchers.IO) {
+                    val file = java.io.File.createTempFile("hlg-preview-", ".mp4", cacheDir).also { temp = it }
+                    if (writeHlgVideoPreview(this@RemoteFilePreviewActivity, uri, file)) Uri.fromFile(file) else null
+                }
+                rejected = value == null
+                awaitDispose { }
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                Log.w("LobsterPreview", "Compatible video preview failed", e)
+                rejected = true
+            } finally { temp?.delete() }
+        }
+        val playable = compatible
+        when {
+            rejected -> PreviewError(uri, mime, video = true)
+            playable == null -> LoadingPreview()
+            else -> AndroidView(factory = { VideoAttachmentPlayer(it, playable) { rejected = true } },
+                onRelease = { it.release() }, modifier = Modifier.fillMaxSize())
         }
     }
 
@@ -561,8 +604,7 @@ internal class RemoteFilePreviewActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun PreviewError(uri: Uri, mime: String) {
-        val video = previewKind == "video"
+    private fun PreviewError(uri: Uri, mime: String, video: Boolean = previewKind == "video") {
         val name = intent.getStringExtra(EXTRA_NAME).orEmpty()
         val size = intent.getLongExtra("size_bytes", 0).takeIf { it > 0 }
         val kind = L10n.source(deliverableKind(name, original?.mime ?: mime))

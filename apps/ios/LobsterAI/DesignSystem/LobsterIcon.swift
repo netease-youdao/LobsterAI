@@ -31,6 +31,7 @@ enum LobsterIconName: String {
     case close = "tabler-close"
     case closeCircleFilled = "tabler-close-circle-filled"
     case circlePlus = "tabler-circle-plus"
+    case forkBranch = "fork-branch"
     case computer = "tabler-computer"
     case composerAdd = "composer-add"
     case composerExpand = "tabler-composer-expand"
@@ -138,6 +139,33 @@ struct LobsterIcon: View {
                 y: Self.opticalScale
             )
             .accessibility(hidden: true)
+    }
+}
+
+struct SessionForkIcon: View {
+    var tint = LobsterTheme.Colors.secondaryText
+
+    var body: some View {
+        Image(LobsterIconName.forkBranch.rawValue)
+            .renderingMode(.template)
+            .resizable()
+            .frame(width: 16, height: 16)
+            .foregroundColor(tint)
+            .accessibilityLabel(Text(L10n.source("分叉")))
+    }
+}
+
+extension View {
+    @ViewBuilder func sessionForkIndicator(_ isForked: Bool, tint: Color = LobsterTheme.Colors.secondaryText) -> some View {
+        if isForked {
+            HStack(spacing: 4) {
+                SessionForkIcon(tint: tint)
+                self
+            }
+            .accessibilityElement(children: .combine)
+        } else {
+            self
+        }
     }
 }
 

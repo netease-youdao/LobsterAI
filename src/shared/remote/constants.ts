@@ -50,6 +50,7 @@ export const RemoteConnectionReason = {
   Connecting: 'connecting', Reconnecting: 'reconnecting', Disabled: 'disabled', SignedOut: 'signed_out',
   ServerUpgradeRequired: 'server_upgrade_required', ServerUnavailable: 'server_unavailable',
   DeviceUnavailable: 'device_unavailable', WorkspaceUnavailable: 'workspace_unavailable',
+  LocalRecovery: 'local_recovery',
 } as const;
 export type RemoteConnectionReasonValue = typeof RemoteConnectionReason[keyof typeof RemoteConnectionReason];
 export const RemoteInitializationFailure = {
@@ -112,6 +113,13 @@ export interface RemoteSyncFileIssue {
   nextRetryAt?: number | null;
   retryable: boolean;
 }
+export const RemoteAdmissionStatus = { Idle: 'idle', InProgress: 'in_progress', Paused: 'paused' } as const;
+export type RemoteAdmissionStatus = typeof RemoteAdmissionStatus[keyof typeof RemoteAdmissionStatus];
+export interface RemoteAdmissionProgress {
+  phase: string;
+  processed: number;
+  total: number | null;
+}
 export const RemoteSyncLaneStatus = { Idle: 'idle', Pending: 'pending', InFlight: 'in_flight', Backoff: 'backoff', Degraded: 'degraded', Unknown: 'unknown' } as const;
 export type RemoteSyncLanes = Partial<Record<'control' | 'live' | 'history' | 'deletion' | 'recovery', typeof RemoteSyncLaneStatus[keyof typeof RemoteSyncLaneStatus]>>;
 export interface RemoteSyncHealth {
@@ -119,6 +127,8 @@ export interface RemoteSyncHealth {
   statisticsUnavailable?: boolean;
   lanes?: RemoteSyncLanes;
   admissionDeferred?: boolean;
+  admissionStatus?: RemoteAdmissionStatus;
+  admissionProgress?: RemoteAdmissionProgress;
   /** Counts are lower bounds when the bounded health scan is incomplete. */
   countsTruncated?: boolean;
   failedSessions?: number;

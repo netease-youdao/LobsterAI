@@ -1226,6 +1226,171 @@ select::-ms-expand {
   animation: context-compaction-slide 1.1s ease-in-out infinite;
 }
 
+/* App update: frosted dialog backdrop, single-column release-notes dialog,
+   and the full-window install scene. */
+.app-update-frosted-overlay {
+  background-color: color-mix(in srgb, var(--lobster-background) 74%, transparent);
+  backdrop-filter: blur(18px) saturate(1.16);
+}
+
+.dark .app-update-frosted-overlay {
+  background-color: color-mix(in srgb, var(--lobster-background) 72%, transparent);
+  backdrop-filter: blur(20px) saturate(1.15);
+}
+
+/* The install scene is a focused full-window state, not a floating card, so
+   the workspace behind it is almost fully hidden. */
+.app-update-install-backdrop {
+  background-color: color-mix(in srgb, var(--lobster-background) 92%, transparent);
+  backdrop-filter: blur(24px) saturate(1.1);
+}
+
+/* Single readable column (~36-40 CJK chars per line). Height follows the
+   changelog up to the window minus the drag strip and breathing room. */
+.app-update-dialog {
+  --app-update-dialog-bg: var(--lobster-surface);
+  max-width: min(680px, calc(100vw - 64px));
+  max-height: min(820px, calc(100vh - 96px));
+  background-color: var(--app-update-dialog-bg);
+  box-shadow:
+    0 28px 64px -16px rgba(15, 23, 42, 0.16),
+    0 4px 16px -4px rgba(15, 23, 42, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+.app-update-dialog[data-has-notes='false'] {
+  max-width: min(520px, calc(100vw - 64px));
+}
+
+.dark .app-update-dialog {
+  box-shadow:
+    0 32px 80px -16px rgba(0, 0, 0, 0.72),
+    0 6px 20px -6px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+.app-update-dialog-header {
+  background-image: radial-gradient(
+    90% 140% at 12% 0%,
+    rgba(255, 79, 54, 0.09),
+    transparent 62%
+  );
+}
+
+.dark .app-update-dialog-header {
+  background-image: radial-gradient(
+    90% 140% at 12% 0%,
+    rgba(255, 86, 56, 0.14),
+    transparent 60%
+  );
+}
+
+.app-update-dialog[data-dialog-tone='error'] .app-update-dialog-header {
+  background-image: radial-gradient(
+    90% 140% at 12% 0%,
+    color-mix(in srgb, var(--lobster-destructive) 12%, transparent),
+    transparent 60%
+  );
+}
+
+.app-update-editorial-title {
+  font-family:
+    'Lobster Home Serif',
+    'Noto Serif CJK SC',
+    'Noto Serif SC',
+    'Source Han Serif SC',
+    Georgia,
+    Cambria,
+    'Times New Roman',
+    'Songti SC',
+    'STSong',
+    serif;
+}
+
+.app-update-logo-aura {
+  background: rgba(255, 79, 54, 0.24);
+  filter: blur(16px);
+  animation: app-update-ambient-breathe 3.2s ease-in-out infinite;
+}
+
+.app-update-step-ping {
+  animation: app-update-step-ping 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+.app-update-progress {
+  position: relative;
+  height: 2.5px;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--lobster-foreground) 8%, transparent);
+}
+
+.app-update-progress::before {
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  width: 38%;
+  border-radius: inherit;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--lobster-foreground) 88%, transparent),
+    transparent
+  );
+  animation: app-update-progress-slide 1.85s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.app-update-highlight-card {
+  border: 1px solid rgba(255, 79, 54, 0.18);
+  background-color: rgba(255, 79, 54, 0.055);
+}
+
+.dark .app-update-highlight-card {
+  border-color: rgba(255, 90, 61, 0.24);
+  background-color: rgba(255, 90, 61, 0.09);
+}
+
+.app-update-highlight-tag {
+  background-color: rgba(255, 79, 54, 0.12);
+  color: #d93822;
+}
+
+.dark .app-update-highlight-tag {
+  background-color: rgba(255, 90, 61, 0.18);
+  color: #ff8a75;
+}
+
+.app-update-notes-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--lobster-foreground) 18%, transparent) transparent;
+}
+
+.app-update-notes-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+
+.app-update-notes-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.app-update-notes-scroll::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--lobster-foreground) 18%, transparent);
+  border-radius: 9999px;
+}
+
+.app-update-notes-scroll:hover::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--lobster-foreground) 34%, transparent);
+}
+
+.app-update-notes-fade-top {
+  background: linear-gradient(to bottom, var(--app-update-dialog-bg), transparent);
+}
+
+.app-update-notes-fade {
+  background: linear-gradient(to bottom, transparent, var(--app-update-dialog-bg));
+}
+
 /* Search hits use a fixed blue (matching the task search modal), not the theme primary. */
 ::highlight(cowork-conversation-search-match) {
   color: inherit;
@@ -1261,12 +1426,56 @@ select::-ms-expand {
   100% { left: 100%; }
 }
 
+@keyframes app-update-progress-slide {
+  0% { transform: translateX(-115%); }
+  58% { transform: translateX(175%); }
+  100% { transform: translateX(290%); }
+}
+
+@keyframes app-update-ambient-breathe {
+  0%, 100% {
+    opacity: 0.45;
+    transform: scale(0.96);
+  }
+  50% {
+    opacity: 0.88;
+    transform: scale(1.04);
+  }
+}
+
+@keyframes app-update-step-ping {
+  0% {
+    transform: scale(1);
+    opacity: 0.65;
+  }
+  75%, 100% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .persistence-operation-progress::before {
     left: 0;
     width: 100%;
     animation: none;
     opacity: 0.65;
+  }
+
+  .app-update-progress::before {
+    width: 100%;
+    transform: none;
+    animation: none;
+    opacity: 0.45;
+  }
+
+  .app-update-logo-aura,
+  .app-update-step-ping {
+    animation: none;
+  }
+
+  .app-update-step-ping {
+    opacity: 0;
   }
 }
 

@@ -4,6 +4,7 @@ import { afterEach, describe, expect, test } from 'vitest';
 import { RemoteExpertAvatar } from '../../shared/agent/avatar';
 import { RemoteAgentState } from '../../shared/remote/constants';
 import { availabilityControlSnapshot } from './remoteAvailabilitySource';
+import { SessionTitlePrefix, syncedSessionTitle } from './remoteSessionPreview';
 import { RemoteStore } from './remoteStore';
 
 const databases: Database.Database[] = [];
@@ -21,6 +22,33 @@ function fixture() {
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 
 describe('target-scoped control facts', () => {
+  test('encodes fork titles in both summaries and resyncs existing forks once', () => {
+    const { db, store } = fixture();
+    db.exec('ALTER TABLE cowork_sessions ADD COLUMN parent_session_id TEXT');
+    const summaries = () => {
+      store.project('task');
+      return [availabilityControlSnapshot(store, 'task').records[0].payload.session,
+        store.pending('task').filter(event => event.eventType === 'session.upsert').at(-1)!.payload.session];
+    };
+    store.transaction(() => db.exec("UPDATE cowork_sessions SET parent_session_id='private-parent'"));
+    const version = BigInt(store.controlVersion('task'));
+    const owner = { userId: 'owner', scopeKey: 'personal' };
+    store.setProjectionIdentity('test', owner, 'device');
+    store.setProjectionIdentity('test', owner, 'device');
+    expect(BigInt(store.controlVersion('task'))).toBe(version + 1n);
+    for (const summary of summaries()) {
+      expect(summary.title).toBe(SessionTitlePrefix.Fork + 'Task');
+      expect(summary.isForked).toBeUndefined();
+      expect(JSON.stringify(summary)).not.toContain('private-parent');
+    }
+    store.transaction(() => db.exec("UPDATE cowork_sessions SET parent_session_id=NULL, title='Task (1)'"));
+    for (const summary of summaries()) expect(summary.title).toBe('Task (1)');
+    for (const prefix of Object.values(SessionTitlePrefix)) {
+      expect(syncedSessionTitle(prefix + 'text', false)).toBe(SessionTitlePrefix.Literal + prefix + 'text');
+    }
+    expect(syncedSessionTitle('a'.repeat(125) + '🦞', true)).toBe(SessionTitlePrefix.Fork + 'a'.repeat(125));
+  });
+
   test('bounds the escaped preview for expert session snapshots and preserves sealed and legacy facts', () => {
     const { db, store } = fixture();
     // A protocol-valid error at the 1000-byte desktop limit expands to 6000 bytes as JSON.

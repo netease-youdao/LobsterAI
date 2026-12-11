@@ -56,6 +56,7 @@
 		A7000000000000000000000A /* RemoteRealtimeModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001A /* RemoteRealtimeModels.swift */; };
 		A7000000000000000000000B /* RemoteRealtimeCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001B /* RemoteRealtimeCoordinator.swift */; };
 		A7000000000000000000000C /* RemoteSessionModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001D /* RemoteSessionModels.swift */; };
+		B02612100000000000000001 /* WrappedVideoFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = B02612100000000000000002 /* WrappedVideoFile.swift */; };
 		A7000000000000000000000D /* RemoteSessionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001E /* RemoteSessionService.swift */; };
 		A7000000000000000000000E /* RemoteSessionsViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001F /* RemoteSessionsViewModel.swift */; };
 		A7000000000000000000000F /* RemoteSessionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A70000000000000000000021 /* RemoteSessionsView.swift */; };
@@ -69,6 +70,7 @@
 		A91000000000000000000003 /* LobsterIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000013 /* LobsterIcon.swift */; };
 		A91000000000000000000004 /* ProfileContentProviderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A91000000000000000000011 /* ProfileContentProviderTests.swift */; };
 		A91000000000000000000005 /* ProfileViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A60000000000000000000013 /* ProfileViewModel.swift */; };
+		A91000000000000000000006 /* LobsterTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000012 /* LobsterTheme.swift */; };
 		A91213160000000000000001 /* RemoteSessionListMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = A91213160000000000000002 /* RemoteSessionListMenu.swift */; };
 		AA000000000000000000CE01 /* CloudTaskStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000CE02 /* CloudTaskStream.swift */; };
 		AA000000000000000000CE03 /* CloudTaskStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000CE02 /* CloudTaskStream.swift */; };
@@ -156,6 +158,7 @@
 		C20000000000000000000010 /* RemoteRealtimeCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001B /* RemoteRealtimeCoordinator.swift */; };
 		C20000000000000000000011 /* libsqlite3.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001C /* libsqlite3.tbd */; };
 		C20000000000000000000012 /* RemoteSessionModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001D /* RemoteSessionModels.swift */; };
+		B02612100000000000000003 /* WrappedVideoFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = B02612100000000000000002 /* WrappedVideoFile.swift */; };
 		C20000000000000000000013 /* RemoteSessionModelsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000019 /* RemoteSessionModelsTests.swift */; };
 		C3B95A3599C5DFEC452B89CB /* RemoteAgentActivityAvatar.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4548421675696A9E119E58F /* RemoteAgentActivityAvatar.swift */; };
 		C5E1BEC63A850F1F216F7BC1 /* AccountClosureModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 030A5128F0229728ABD134B8 /* AccountClosureModel.swift */; };
@@ -273,6 +276,7 @@
 		A7000000000000000000001B /* RemoteRealtimeCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteRealtimeCoordinator.swift; sourceTree = "<group>"; };
 		A7000000000000000000001C /* libsqlite3.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libsqlite3.tbd; path = usr/lib/libsqlite3.tbd; sourceTree = SDKROOT; };
 		A7000000000000000000001D /* RemoteSessionModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionModels.swift; sourceTree = "<group>"; };
+		B02612100000000000000002 /* WrappedVideoFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WrappedVideoFile.swift; sourceTree = "<group>"; };
 		A7000000000000000000001E /* RemoteSessionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionService.swift; sourceTree = "<group>"; };
 		A7000000000000000000001F /* RemoteSessionsViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionsViewModel.swift; sourceTree = "<group>"; };
 		A70000000000000000000021 /* RemoteSessionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionsView.swift; sourceTree = "<group>"; };
@@ -572,6 +576,7 @@
 				F63000000000000000000001 /* RemoteTaskCredits.swift */,
 				F63000000000000000000004 /* RemoteCreditsView.swift */,
 				A7000000000000000000001D /* RemoteSessionModels.swift */,
+				B02612100000000000000002 /* WrappedVideoFile.swift */,
 				F62000000000000000000003 /* RemoteAgentSettings.swift */,
 				AE1711000000000000000003 /* RemoteSettingsConversation.swift */,
 				AF2710000000000000000011 /* RemoteSessionReadState.swift */,
@@ -966,6 +971,7 @@
 				F63000000000000000000002 /* RemoteTaskCredits.swift in Sources */,
 				F63000000000000000000005 /* RemoteCreditsView.swift in Sources */,
 				A7000000000000000000000C /* RemoteSessionModels.swift in Sources */,
+				B02612100000000000000001 /* WrappedVideoFile.swift in Sources */,
 				F62000000000000000000001 /* RemoteAgentSettings.swift in Sources */,
 				AE1711000000000000000001 /* RemoteSettingsConversation.swift in Sources */,
 				AF2710000000000000000001 /* RemoteSessionReadState.swift in Sources */,
@@ -1038,6 +1044,7 @@
 				A91000000000000000000001 /* ProfileContentProvider.swift in Sources */,
 				A91000000000000000000002 /* ProfileModels.swift in Sources */,
 				A91000000000000000000003 /* LobsterIcon.swift in Sources */,
+				A91000000000000000000006 /* LobsterTheme.swift in Sources */,
 				A91000000000000000000004 /* ProfileContentProviderTests.swift in Sources */,
 				A91000000000000000000005 /* ProfileViewModel.swift in Sources */,
 				B10000000000000000000001 /* RemoteTestSupport.swift in Sources */,
@@ -1078,6 +1085,7 @@
 				C20000000000000000000010 /* RemoteRealtimeCoordinator.swift in Sources */,
 				F63000000000000000000003 /* RemoteTaskCredits.swift in Sources */,
 				C20000000000000000000012 /* RemoteSessionModels.swift in Sources */,
+				B02612100000000000000003 /* WrappedVideoFile.swift in Sources */,
 				F62000000000000000000002 /* RemoteAgentSettings.swift in Sources */,
 				AE1711000000000000000002 /* RemoteSettingsConversation.swift in Sources */,
 				AF2710000000000000000002 /* RemoteSessionReadState.swift in Sources */,
@@ -1257,7 +1265,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = "$(LOBSTER_CODE_SIGN_ENTITLEMENTS)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 20;
 				DEVELOPMENT_ASSET_PATHS = "";
 				DEVELOPMENT_TEAM = "$(LOBSTER_DEVELOPMENT_TEAM)";
 				GENERATE_INFOPLIST_FILE = YES;
@@ -1271,15 +1279,13 @@
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "用于将你说的话转换为任务文字。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchStoryboardName = LaunchScreen;
-				INFOPLIST_KEY_UIRequiresFullScreen = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
-				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationPortrait;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
 				LOBSTER_API_ENVIRONMENT = production;
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.0.2;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(LOBSTER_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -1298,7 +1304,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = "$(LOBSTER_CODE_SIGN_ENTITLEMENTS)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 20;
 				DEVELOPMENT_ASSET_PATHS = "";
 				DEVELOPMENT_TEAM = "$(LOBSTER_DEVELOPMENT_TEAM)";
 				GENERATE_INFOPLIST_FILE = YES;
@@ -1312,15 +1318,13 @@
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "用于将你说的话转换为任务文字。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchStoryboardName = LaunchScreen;
-				INFOPLIST_KEY_UIRequiresFullScreen = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
-				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationPortrait;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
 				LOBSTER_API_ENVIRONMENT = production;
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.0.2;
 				PRODUCT_BUNDLE_IDENTIFIER = "$(LOBSTER_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;

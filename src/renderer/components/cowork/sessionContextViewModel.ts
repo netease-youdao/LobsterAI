@@ -6,7 +6,6 @@ import {
   formatTaskWorkspaceDisplay,
   type TaskWorkspaceDisplay,
 } from '../agentSidebar/taskHoverCard';
-import { formatForkParentDisplayTitle } from './forkDisplay';
 import { buildSessionTelemetryViewModel } from './sessionTelemetry';
 
 const LIVE_TELEMETRY_VISIBLE_STORAGE_KEY = 'lobsterai:sessionLiveTelemetryVisible';
@@ -76,8 +75,6 @@ export interface SessionContextAgent {
 export interface SessionContextViewModelInput {
   agent: SessionContextAgent;
   cwd?: string | null;
-  isForkedTask?: boolean;
-  parentSessionTitle?: string | null;
   forkGitBranch?: string | null;
   isScheduledTask?: boolean;
   imPlatformLabel?: string | null;
@@ -87,8 +84,6 @@ export interface SessionContextViewModelInput {
 export interface SessionContextViewModel {
   agentName: string;
   sourceLabel: string | null;
-  isForkedTask: boolean;
-  parentSessionTitle: string | null;
   workspace: TaskWorkspaceDisplay | null;
   forkGitBranch: string | null;
   tooltipSummary: string;
@@ -99,10 +94,6 @@ export function buildSessionContextViewModel(
 ): SessionContextViewModel {
   const agentName = getAgentDisplayName(input.agent);
   const workspace = formatTaskWorkspaceDisplay(input.cwd);
-  const isForkedTask = Boolean(input.isForkedTask);
-  const parentSessionTitle = isForkedTask
-    ? formatForkParentDisplayTitle(input.parentSessionTitle)
-    : null;
   const forkGitBranch = input.forkGitBranch?.trim() || null;
 
   const sourceLabel = input.isScheduledTask
@@ -117,8 +108,6 @@ export function buildSessionContextViewModel(
   return {
     agentName,
     sourceLabel,
-    isForkedTask,
-    parentSessionTitle,
     workspace,
     forkGitBranch,
     tooltipSummary,

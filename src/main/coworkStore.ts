@@ -111,6 +111,7 @@ import { parseStoredMessageMetadata } from './libs/storedMessageMetadata';
 import { ownershipOperationGate } from './ownershipOperationGate';
 import { automationSessionOptions, scheduledAutomationSourceId } from './remote/automationOwnership';
 import { sameOwner } from './remote/canonical';
+import { isCloudSyncExcludedOwnershipSource } from './remote/remoteCloudSyncPolicy';
 import { recordRemoteSessionDeletion } from './remote/remoteLocalGc';
 import type { AutomationSessionFilter } from './remote/remotePublicationOrigins';
 import { RemoteStore } from './remote/remoteStore';
@@ -1228,7 +1229,11 @@ export class CoworkStore {
         this.db.prepare('UPDATE cowork_sessions SET dsh_agent_preset = ? WHERE id = ?').run(dshAgentPreset, id);
       }
       const owner = options.owner ?? null;
-      const syncEnabled = options.syncEnabled ?? (owner ? this.remoteCloudSyncEnabled(owner) : false);
+      const excludedFromCloudSync = Boolean(scheduledTaskId)
+        || isCloudSyncExcludedOwnershipSource(options.ownershipSource);
+      const syncEnabled = excludedFromCloudSync
+        ? false
+        : (options.syncEnabled ?? (owner ? this.remoteCloudSyncEnabled(owner) : false));
       this.remote.assignNew(id, owner, options.ownershipSource || 'local_create', undefined, options.publicationSourceId, syncEnabled);
     });
 
@@ -1883,6 +1888,7 @@ export class CoworkStore {
       delete sanitized.requestId;
       delete sanitized.runId;
       delete sanitized.remoteRunId;
+      if (messageType === 'user' && metadata.remoteCommandId) sanitized.isForkedRemoteUserMessage = true;
       delete sanitized.remoteCommandId;
       delete sanitized.turnToken;
       delete sanitized.openClawRunId;
@@ -3314,6 +3320,40 @@ export class CoworkStore {
       telemetry?.emit(RemoteTelemetryEvent.PersistFailed, { writeKind: 'update', persistOutcome: 'failed', reason: 'STORAGE_UNAVAILABLE' });
       throw error;
     }
+  }
+
+  /**
+   * Finalizes any assistant/thinking messages still marked `isStreaming: true`
+   * after a session's run reaches a terminal state via recovery/reconciliation.
+   * Uses the partial `idx_cowork_replay_stream` index so normal sessions incur
+   * a single empty index lookup.
+   */
+  finalizeStreamingMessages(sessionId: string): CoworkMessage[] {
+    return this.remote.transaction(() => {
+      const rows = this.getAll<CoworkMessageRow>(
+        `
+          SELECT id, type, content, metadata, created_at, sequence
+          FROM cowork_messages
+          WHERE session_id = ?
+            AND type = 'assistant'
+            AND CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.isStreaming') END = 1
+          ORDER BY COALESCE(sequence, created_at) ASC, created_at ASC, ROWID ASC
+        `,
+        [sessionId],
+      );
+      if (rows.length === 0) return [];
+      const updated: CoworkMessage[] = [];
+      for (const row of rows) {
+        const parsed = this.parseStoredMessage(sessionId, row);
+        const nextMetadata: CoworkMessageMetadata = {
+          ...(parsed.metadata ?? {}),
+          isStreaming: false,
+        };
+        this.updateMessage(sessionId, row.id, { metadata: nextMetadata });
+        updated.push({ ...parsed, metadata: nextMetadata });
+      }
+      return updated;
+    });
   }
 
   // Config operations

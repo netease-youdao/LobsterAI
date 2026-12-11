@@ -2014,7 +2014,8 @@ struct AppDrawer: View {
         let isFailedUnread = failedUnreadSessionIDs.contains(session.sessionId)
         let needsAttention = isSessionNeedsAttention(session)
         return DrawerTimelineRowLabel(
-            title: session.title,
+            title: session.displayTitle,
+            isForked: session.isForked,
             selected: selectedSessionID == session.sessionId,
             sourceIsCloud: showsSourceIcon ? false : nil
         ) {
@@ -2822,6 +2823,7 @@ private struct DrawerAgentDockCard: View {
 /// compact inline status indicator on the trailing edge.
 struct DrawerTimelineRowLabel<StatusIcon: View>: View {
     let title: String
+    var isForked = false
     let selected: Bool
     var sourceIsCloud: Bool? = nil
     @ViewBuilder let statusIcon: () -> StatusIcon
@@ -2829,10 +2831,11 @@ struct DrawerTimelineRowLabel<StatusIcon: View>: View {
     @Environment(\.isSessionListMenuPreview) private var isPreview
 
     var body: some View {
+        let iconTint = selected || sourceIsCloud == nil ? LobsterTheme.Colors.secondaryText : LobsterTheme.Colors.tertiaryText
         HStack(alignment: .center, spacing: 0) {
             if let sourceIsCloud {
                 ExecutionLocationIcon(isCloud: sourceIsCloud, size: 12.5)
-                    .foregroundColor(selected ? LobsterTheme.Colors.secondaryText : LobsterTheme.Colors.tertiaryText)
+                    .foregroundColor(iconTint)
                     .frame(width: 16, alignment: .center)
                     .padding(.trailing, 8)
                     .accessibilityHidden(true)
@@ -2846,6 +2849,7 @@ struct DrawerTimelineRowLabel<StatusIcon: View>: View {
                 .truncationMode(.tail)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .sessionForkIndicator(isForked, tint: iconTint)
             statusIcon()
                 .fixedSize()
                 .layoutPriority(1)

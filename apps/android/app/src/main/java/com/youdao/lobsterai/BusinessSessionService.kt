@@ -37,6 +37,14 @@ internal class BusinessSessionService(
     private var flight: Flight? = null
     init { require(waitMillis > 0) }
 
+    fun install(owner: String, tokens: BusinessTokens) = synchronized(lock) {
+        reset(clearStored = false)
+        store.save(owner, tokens)
+        activeOwner = owner
+        cached = tokens
+        loaded = true
+    }
+
     fun invalidate() = reset(clearStored = false)
     fun clear() = reset(clearStored = true)
 

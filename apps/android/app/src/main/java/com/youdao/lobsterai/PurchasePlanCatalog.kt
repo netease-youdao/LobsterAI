@@ -10,6 +10,59 @@ import java.text.NumberFormat
 import java.util.Currency
 import java.util.Locale
 
+internal data class ServerMonthlyPresentation(
+    val version: Int,
+    val locale: String,
+    val title: String,
+    val sortOrder: Int,
+    val recommended: Boolean,
+    val recommendationText: String?,
+    val bonusBadgeText: String?,
+    val subscriptionText: String,
+    val mainCreditsText: String,
+    val bonusCreditsText: String?,
+    val validityText: String,
+    val benefits: List<PurchasePlanBenefit>,
+    val nextChangeAtEpochMs: Long?,
+) {
+    val compactValidityText: String
+        get() = when (validityText) {
+            "当前订阅周期内有效" -> "有效期1个月"
+            "Valid for the current subscription period" -> "Valid for 1 month"
+            else -> validityText
+        }
+
+    val checkInText: String?
+        get() = benefits.firstOrNull { it.code == "daily_check_in" }?.text?.let { formatCompactCheckIn(it, locale) }
+
+    val displayBenefits: List<PurchasePlanBenefit>
+        get() = benefits.filterNot { it.code == "daily_check_in" }
+}
+
+private val ZH_MONTHLY_CHECKIN_REGEX = Regex("签到\\s*30\\s*天共\\s*([0-9,]+)\\s*积分")
+private val ZH_DAILY_CHECKIN_REGEX = Regex("每日在客户端签到可领\\s*([0-9,]+)\\s*积分")
+private val EN_MONTHLY_CHECKIN_REGEX = Regex("([0-9,]+)\\s+credits\\s+for\\s+30\\s+check-ins", RegexOption.IGNORE_CASE)
+private val EN_DAILY_CHECKIN_REGEX = Regex("Check in daily in the app to claim\\s+([0-9,]+)\\s+credits", RegexOption.IGNORE_CASE)
+
+private fun formatCompactCheckIn(raw: String, locale: String): String {
+    if (locale.startsWith("en", ignoreCase = true)) {
+        EN_MONTHLY_CHECKIN_REGEX.find(raw)?.groupValues?.getOrNull(1)?.let {
+            return "Check in for $it credits per month"
+        }
+        EN_DAILY_CHECKIN_REGEX.find(raw)?.groupValues?.getOrNull(1)?.let {
+            return "Check in daily for $it credits"
+        }
+        return raw
+    }
+    ZH_MONTHLY_CHECKIN_REGEX.find(raw)?.groupValues?.getOrNull(1)?.let {
+        return "签到得${it}积分每月"
+    }
+    ZH_DAILY_CHECKIN_REGEX.find(raw)?.groupValues?.getOrNull(1)?.let {
+        return "每日签到得${it}积分"
+    }
+    return raw
+}
+
 internal data class PurchasePlan(
     val id: String, val name: String, val displayPrice: String, val points: String,
     val bonus: String?, val tag: String?, val sortOrder: Int, val benefits: List<PurchasePlanBenefit>,
@@ -18,6 +71,8 @@ internal data class PurchasePlan(
     val planCode: String? = null,
     val monthlyPrice: BigDecimal = BigDecimal.ZERO,
     val monthlyCredits: BigDecimal = BigDecimal.ZERO,
+    val hasMonthlyPresentation: Boolean = false,
+    val monthlyPresentation: ServerMonthlyPresentation? = null,
 )
 
 internal data class SubscriptionBonusCampaign(val rate: BigDecimal, val endsAtElapsedMs: Long) {
@@ -87,8 +142,9 @@ internal object HttpPurchasePlanCatalog : PurchasePlanLoading {
     const val renewalUrl = "https://c.youdao.com/dict/hardware/law/auto_penewal.html"
     const val agreementUrl = "https://c.youdao.com/dict/hardware/law/service_terms.html"
     override fun load(language: String): List<PurchasePlan> {
-        val response = request(AppConfiguration.capture(), "/api/plans", language)
-        return parse(response.getJSONArray("data"), language)
+        val normalized = if (language.startsWith("en", ignoreCase = true)) "en" else "zh-CN"
+        val response = request(AppConfiguration.capture(), "/api/plans?includeMonthlyPresentation=true&channel=android", normalized)
+        return parse(response.getJSONArray("data"), normalized)
     }
 
     override fun loadCampaign(language: String, scope: EnvironmentScope): SubscriptionBonusCampaign? {
@@ -165,6 +221,31 @@ internal object HttpPurchasePlanCatalog : PurchasePlanLoading {
             val numbers = NumberFormat.getNumberInstance(locale).apply { maximumFractionDigits = 6 }
             val code = text("name")
             val features = runCatching { JSONObject(item.getString("features")) }.getOrNull()
+            val hasPresentation = item.has("monthlyPresentation")
+            if (hasPresentation) {
+                val expectedLocale = if (english) "en" else "zh-CN"
+                val parsed = parsePresentation(item.optJSONObject("monthlyPresentation"), expectedLocale)
+                val resolvedName = parsed?.title ?: name
+                val resolvedTag = if (parsed?.recommended == true) parsed.recommendationText else null
+                val resolvedOrder = parsed?.sortOrder ?: item.optInt("sortOrder", 0)
+                return@mapNotNull PurchasePlan(
+                    id = id,
+                    name = resolvedName,
+                    displayPrice = formatter.format(price),
+                    points = numbers.format(credits),
+                    bonus = null,
+                    tag = resolvedTag,
+                    sortOrder = resolvedOrder,
+                    benefits = parsed?.displayBenefits ?: emptyList(),
+                    bonusBadge = parsed?.bonusBadgeText,
+                    firstMonthBonus = false,
+                    planCode = code,
+                    monthlyPrice = price,
+                    monthlyCredits = credits,
+                    hasMonthlyPresentation = true,
+                    monthlyPresentation = parsed,
+                )
+            }
             val firstMonth = amount("firstMonthBonusCredits")
             val bonus = (firstMonth ?: amount("bonusCredits")
                 ?: features?.optString("bonusCredits")?.toBigDecimalOrNull()?.takeIf { it.signum() > 0 }
@@ -177,6 +258,46 @@ internal object HttpPurchasePlanCatalog : PurchasePlanLoading {
         }.sortedBy { it.sortOrder }
         // Portal offers the replacement Standard plan when both versions are listed.
         return if (plans.any { it.planCode == "standard_v2" }) plans.filterNot { it.planCode == "standard" } else plans
+    }
+
+    private fun parsePresentation(node: JSONObject?, expectedLocale: String): ServerMonthlyPresentation? {
+        if (node == null) return null
+        if (node.optInt("version", -1) != 1) return null
+        fun optText(obj: JSONObject, key: String): String? =
+            if (obj.isNull(key)) null else obj.optString(key).trim().takeIf { it.isNotEmpty() }
+        val locale = optText(node, "locale") ?: return null
+        if (!locale.equals(expectedLocale, ignoreCase = true)) return null
+        val title = optText(node, "title") ?: return null
+        val subscriptionText = optText(node, "subscriptionText") ?: return null
+        val creditsObj = node.optJSONObject("credits") ?: return null
+        val mainText = optText(creditsObj, "mainText") ?: return null
+        val validityText = optText(creditsObj, "validityText") ?: return null
+        val benefitsArray = node.optJSONArray("benefits") ?: return null
+        val benefits = (0 until benefitsArray.length()).mapNotNull { i ->
+            val row = benefitsArray.optJSONObject(i) ?: return@mapNotNull null
+            val bCode = optText(row, "code") ?: return@mapNotNull null
+            val bText = optText(row, "text") ?: return@mapNotNull null
+            PurchasePlanBenefit(bCode, bText, optText(row, "tooltip"))
+        }
+        val nextChange = if (node.isNull("nextChangeAtEpochMs")) null
+        else node.optLong("nextChangeAtEpochMs", -1L).takeIf { it > 0L }
+        return ServerMonthlyPresentation(
+            version = 1,
+            locale = locale,
+            title = title,
+            sortOrder = node.optInt("sortOrder", 0),
+            recommended = node.optBoolean("recommended", false),
+            recommendationText = optText(node, "recommendationText"),
+            bonusBadgeText = optText(node, "bonusBadgeText"),
+            subscriptionText = if (subscriptionText.removeSuffix("。") == "自动续订，可随时取消") {
+                "每月${subscriptionText}"
+            } else subscriptionText,
+            mainCreditsText = mainText,
+            bonusCreditsText = optText(creditsObj, "bonusText"),
+            validityText = validityText,
+            benefits = benefits,
+            nextChangeAtEpochMs = nextChange,
+        )
     }
 
     // The published Portal monthly cards key these display quotas by plan.name.

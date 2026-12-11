@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { EventEmitter } from 'events';
 import { afterEach, expect, it, vi } from 'vitest';
 
-import { DSH_SESSION_ID_PREFIX, DshOpsAction } from '../../shared/dshEngine/hostConstants';
+import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshRemoteTurnUnknownReason, DshSessionIdleReason } from '../../shared/dshEngine/hostConstants';
 import { type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteInputOperationPhase } from '../../shared/remote/input';
 import type { CoworkStore } from '../coworkStore';
@@ -656,4 +656,222 @@ it('keeps a reconciling run unsettled when reconcileTerminalActiveTurn declines 
   await expect(f.service.reconcileSession('task')).resolves.toBe(false);
   expect(f.remote.run('task')?.status).toBe(RemoteRunStatus.Reconciling);
   expect(f.onRecovered).not.toHaveBeenCalled();
+});
+
+it('does not commit terminal without transcript replay when reconcileTerminalActiveTurn releases a stalled turn after a transient replay failure', async () => {
+  const f = fixture();
+  f.pendingRun();
+  let active = true;
+  Object.assign(f.runtime, {
+    isSessionActive: () => active,
+    reconcileTerminalActiveTurn: vi.fn(async () => {
+      active = false;
+      return false;
+    }),
+  });
+  f.runtime.querySessionRecovery.mockResolvedValue(f.snapshot({ status: 'succeeded', hasActiveRun: false }));
+
+  // First pass aborted the wedged live stream and returned false -> must NOT commit succeeded yet.
+  await expect(f.service.reconcileSession('task')).resolves.toBe(false);
+  expect(f.remote.run('task')?.status).toBe(RemoteRunStatus.Reconciling);
+
+  // Second pass sees locallyActive=false -> runs full recovery and settles cleanly.
+  await expect(f.service.reconcileSession('task')).resolves.toBe(true);
+  expect(f.remote.run('task')?.status).toBe(RemoteRunStatus.Succeeded);
+});
+
+it('Tier 1 settles a prior-boot undispatched desktop reservation without needing a host idle query', async () => {
+  const f = fixture();
+  f.store.updateSession('task', { status: 'running' });
+  const run = f.remote.beginRun('task', 'prepared-run');
+  f.remote.prepareLocalDispatch('task', { prompt: 'hello' });
+  // Simulate crash before beforeDispatch followed by process restart (new RemoteStore bootId).
+  const restartedRemote = new RemoteStore(f.db);
+  expect(restartedRemote.run('task')?.status).toBe(RemoteRunStatus.Reconciling);
+  expect(restartedRemote.get('gatewayRun:task')).toBeNull();
+
+  const querySessionIdle = vi.fn(async () => ({ idle: true, reason: DshSessionIdleReason.JournalIdle }));
+  Object.assign(f.runtime, { querySessionIdle });
+  const restartedStore = {
+    ...f.store,
+    remote: restartedRemote,
+    runSessionTransaction: <T>(operation: () => T) => restartedRemote.transaction(operation),
+    updateSession: (id: string, patch: Record<string, unknown>) => {
+      restartedRemote.transaction(() => {
+        for (const [key, column] of [['modelOverride', 'model_override'], ['thinkingLevel', 'thinking_level'], ['status', 'status']]) {
+          if (patch[key] !== undefined) f.db.prepare(`UPDATE cowork_sessions SET ${column}=? WHERE id=?`).run(patch[key], id);
+        }
+      });
+    },
+  } as unknown as CoworkStore;
+  const restartedService = new SessionCommandService(restartedStore, f.runtime as unknown as CoworkRuntime, () => owner, {
+    onRecovered: f.onRecovered,
+  });
+
+  const send = vi.fn(async () => ({ success: true }));
+  await expect(restartedService.submit({ sessionId: 'task' }, false, send)).resolves.toEqual({ success: true });
+  expect(restartedRemote.run('task')).toMatchObject({ runId: run.runId, status: RemoteRunStatus.Interrupted });
+  expect(f.store.getSession('task')?.status).toBe('idle');
+  expect(querySessionIdle).not.toHaveBeenCalled();
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(f.onRecovered).toHaveBeenCalledWith('task');
+  restartedService.recovery.dispose();
+});
+
+it('Tier 2 settles an unbound desktop reconciling run (#3358 state) once the host proves the session idle', async () => {
+  const f = fixture();
+  const run = f.remote.beginRun('task', 'unbound-run');
+  f.remote.prepareLocalDispatch('task', { prompt: 'follow up' });
+  f.remote.markExecutionDispatch('task', run.runId);
+  f.remote.updateRun('task', RemoteRunStatus.Running);
+  f.remote.updateRun('task', RemoteRunStatus.Reconciling);
+  expect(f.remote.run('task')).toMatchObject({ status: RemoteRunStatus.Reconciling, statusVersion: '3' });
+  expect(f.remote.get('gatewayRun:task')).toBeNull();
+
+  const querySessionIdle = vi.fn(async () => ({
+    idle: true,
+    reason: DshSessionIdleReason.JournalIdle,
+    lastTurnEndAt: 1_700_000_000_000,
+  }));
+  Object.assign(f.runtime, { querySessionIdle });
+  f.runtime.querySessionRecovery.mockResolvedValue(null);
+
+  const send = vi.fn(async () => ({ success: true }));
+  await expect(f.service.submit({ sessionId: 'task' }, false, send)).resolves.toEqual({ success: true });
+  expect(querySessionIdle).toHaveBeenCalledWith('task', { allowOrphanedOpenTurn: false }, expect.any(Function));
+  expect(f.remote.run('task')).toMatchObject({ runId: run.runId, status: RemoteRunStatus.Interrupted });
+  expect(f.store.getSession('task')?.status).toBe('idle');
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(f.onRecovered).toHaveBeenCalledWith('task');
+});
+
+it('Tier 2 preserves fail-closed barriers for mobile commands, non-idle hosts, input fences, retired OpenClaw bindings, and account switches', async () => {
+  // 1. Mobile command with missing gatewayRun -> never calls querySessionIdle.
+  const fMobile = fixture();
+  fMobile.remote.beginRun('task', 'mobile-unbound', 'mobile-cmd-1');
+  fMobile.remote.updateRun('task', RemoteRunStatus.Reconciling);
+  const idleMobile = vi.fn(async () => ({ idle: true, reason: DshSessionIdleReason.JournalIdle }));
+  Object.assign(fMobile.runtime, { querySessionIdle: idleMobile });
+  await expect(fMobile.service.reconcileSession('task')).resolves.toBe(false);
+  expect(idleMobile).not.toHaveBeenCalled();
+  expect(fMobile.remote.run('task')?.status).toBe(RemoteRunStatus.Reconciling);
+
+  // 2. Desktop unbound run where host reports not idle -> stays reconciling.
+  const fBusy = fixture();
+  fBusy.remote.beginRun('task', 'desktop-busy');
+  fBusy.remote.updateRun('task', RemoteRunStatus.Reconciling);
+  const idleBusy = vi.fn(async () => ({ idle: false, reason: DshSessionIdleReason.AgentActive }));
+  Object.assign(fBusy.runtime, { querySessionIdle: idleBusy });
+  await expect(fBusy.service.reconcileSession('task')).resolves.toBe(false);
+  expect(idleBusy).toHaveBeenCalledTimes(1);
+  expect(fBusy.remote.run('task')?.status).toBe(RemoteRunStatus.Reconciling);
+
+  // 3. Retired OpenClaw binding -> never calls querySessionIdle.
+  const fLegacy = fixture();
+  fLegacy.remote.beginRun('task', 'openclaw-run');
+  fLegacy.remote.put('gatewayRun:task', {
+    runId: 'gw-old',
+    remoteRunId: 'openclaw-run',
+    sessionKey: 'agent:main:lobsterai:task',
+    gatewayBootId: 'openclaw-uuid-123',
+  });
+  fLegacy.remote.updateRun('task', RemoteRunStatus.Reconciling);
+  const idleLegacy = vi.fn(async () => ({ idle: true, reason: DshSessionIdleReason.JournalIdle }));
+  Object.assign(fLegacy.runtime, { querySessionIdle: idleLegacy });
+  await expect(fLegacy.service.reconcileSession('task')).resolves.toBe(false);
+  expect(idleLegacy).not.toHaveBeenCalled();
+  expect(fLegacy.remote.run('task')?.status).toBe(RemoteRunStatus.Reconciling);
+
+  // 4. Account switch mid-idle-query -> discards result and keeps reconciling.
+  const fSwitch = fixture();
+  fSwitch.remote.beginRun('task', 'switch-run');
+  fSwitch.remote.updateRun('task', RemoteRunStatus.Reconciling);
+  let resolveIdle!: (v: { idle: boolean; reason: typeof DshSessionIdleReason.JournalIdle }) => void;
+  Object.assign(fSwitch.runtime, {
+    querySessionIdle: vi.fn(() => new Promise(resolve => { resolveIdle = resolve; })),
+  });
+  const pending = fSwitch.service.reconcileSession('task');
+  await vi.waitFor(() => expect(resolveIdle).toBeTypeOf('function'));
+  fSwitch.switchAccount({ userId: 'B', scopeKey: 'personal' });
+  resolveIdle({ idle: true, reason: DshSessionIdleReason.JournalIdle });
+  await expect(pending).resolves.toBe(false);
+  expect(fSwitch.remote.run('task')?.status).toBe(RemoteRunStatus.Reconciling);
+});
+
+it('forwards unknownReason diagnostics through DshRemoteTurnEvidence into blocked recovery warnings and clears them on settlement', async () => {
+  const f = fixture();
+  const run = f.remote.beginRun('task', 'diag-run');
+  f.remote.put('gatewayRun:task', {
+    runId: 'req-diag',
+    remoteRunId: run.runId,
+    sessionKey: 'native-diag',
+    gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+  });
+  f.remote.updateRun('task', RemoteRunStatus.Reconciling);
+
+  const callOps = vi.fn()
+    .mockResolvedValueOnce({
+      status: DshRemoteTurnStatus.Unknown,
+      hasActiveRun: false,
+      unknownReason: DshRemoteTurnUnknownReason.ForeignInput,
+      foreignSourceKinds: ['plugin:other/unattested', 'plugin:other/extra'],
+    })
+    .mockResolvedValueOnce({
+      status: DshRemoteTurnStatus.Succeeded,
+      hasActiveRun: false,
+      unknownReason: DshRemoteTurnUnknownReason.ForeignInput,
+      foreignSourceKinds: ['plugin:other/should-be-omitted'],
+    });
+
+  const evidence = new DshRemoteTurnEvidence(
+    () => ({
+      remote: f.remote,
+      getSession: () => ({ claudeSessionId: DSH_SESSION_ID_PREFIX + 'native-diag' }),
+      runSessionTransaction: operation => f.remote.transaction(operation),
+    }),
+    () => ({ callOps }) as unknown as DshTypertClient,
+  );
+  f.runtime.querySessionRecovery.mockImplementation(() => evidence.query('task', 'req-diag', () => {}));
+
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const blocked = await f.service.submit({ sessionId: 'task' }, false, async () => ({ success: true }));
+    expect(blocked).toMatchObject({ recoveryRequired: true });
+    expect(warnSpy).toHaveBeenCalledWith(
+      '[SessionCommand] Blocked by pending recovery',
+      expect.objectContaining({
+        sessionId: 'task',
+        action: 'submit',
+        runId: 'diag-run',
+        snapshotStatus: DshRemoteTurnStatus.Unknown,
+        snapshotUnknownReason: DshRemoteTurnUnknownReason.ForeignInput,
+        snapshotForeignSourceKinds: ['plugin:other/unattested', 'plugin:other/extra'],
+      }),
+    );
+
+    // Settled snapshot omits unknownReason/foreignSourceKinds and clears cached diagnostics.
+    const nextSend = vi.fn(async () => ({ success: true }));
+    await expect(f.service.submit({ sessionId: 'task' }, false, nextSend)).resolves.toEqual({ success: true });
+    expect(nextSend).toHaveBeenCalledTimes(1);
+
+    // A later unrelated reconciling block without a snapshot must not log stale diagnostics.
+    warnSpy.mockClear();
+    f.remote.beginRun('task', 'next-run');
+    f.remote.updateRun('task', RemoteRunStatus.Reconciling);
+    f.runtime.querySessionRecovery.mockResolvedValueOnce(null);
+    await expect(f.service.submit({ sessionId: 'task' }, false, async () => ({ success: true })))
+      .resolves.toMatchObject({ recoveryRequired: true });
+    expect(warnSpy).toHaveBeenCalledWith(
+      '[SessionCommand] Blocked by pending recovery',
+      expect.objectContaining({
+        sessionId: 'task',
+        runId: 'next-run',
+        snapshotStatus: null,
+        snapshotUnknownReason: null,
+        snapshotForeignSourceKinds: null,
+      }),
+    );
+  } finally {
+    warnSpy.mockRestore();
+  }
 });

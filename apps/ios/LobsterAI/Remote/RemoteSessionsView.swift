@@ -712,6 +712,7 @@ struct HistoryPageFooter<Indicator: View>: View {
 
 struct TaskHistoryCard<Content: View>: View {
     let title: String
+    var isForked = false
     var preview = ""
     var isCompletedUnread = false
     var isFailedUnread = false
@@ -728,6 +729,7 @@ struct TaskHistoryCard<Content: View>: View {
                     .lineLimit(sizeCategory.isAccessibilityCategory ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .sessionForkIndicator(isForked)
                 // Center the accessories in the first title line, including wrapped titles.
                 HStack(spacing: 12) {
                     if isFailedUnread { LobsterStatusErrorBadge(size: 13) }
@@ -772,7 +774,7 @@ private struct RemoteSessionRow: View {
     let connectionStatus: String?
     @Environment(\.sizeCategory) private var sizeCategory
     var body: some View {
-        TaskHistoryCard(title: session.title, preview: session.preview, isCompletedUnread: isCompletedUnread, isFailedUnread: isFailedUnread) {
+        TaskHistoryCard(title: session.displayTitle, isForked: session.isForked, preview: session.preview, isCompletedUnread: isCompletedUnread, isFailedUnread: isFailedUnread) {
             // Stack source labels at accessibility sizes rather than splitting long names into narrow columns.
             if sizeCategory.isAccessibilityCategory {
                 VStack(alignment: .leading, spacing: 8) {
@@ -1350,6 +1352,7 @@ private struct RemoteConversationDetail: View {
                         .layoutPriority(2)
                 }
             }
+            .lobsterReadingWidth()
             .lobsterDuoPageInset()
             .background(LobsterTheme.Colors.surface.edgesIgnoringSafeArea(.all))
             .overlay(self.commandToastView)
@@ -2280,7 +2283,7 @@ private struct RemoteConversationDetail: View {
         let device = viewModel.devices.first { $0.deviceId == currentSession.deviceId }
         let deviceName = (device?.displayName ?? currentSession.deviceName)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let titleText = currentSession.title.isEmpty ? L10n.source("未命名会话") : currentSession.title
+        let titleText = currentSession.displayTitle
         let agent = headerAgentIdentity
         let idleFallback = deviceName.isEmpty ? agent.name : deviceName
         let headerStatus = activity.phase.headerStatus(completedHighlight: headerCompletionHighlighted)
@@ -2300,6 +2303,7 @@ private struct RemoteConversationDetail: View {
 
             ConversationHeaderPill(
                 title: titleText,
+                isForked: currentSession.isForked,
                 subtitle: subtitleText,
                 status: headerStatus,
                 isVisible: isActive
@@ -2315,7 +2319,7 @@ private struct RemoteConversationDetail: View {
             }
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)
-            .accessibilityLabel(Text(titleText))
+            .accessibilityLabel(Text(currentSession.isForked ? L10n.source("分叉") + "，" + titleText : titleText))
             .accessibilityValue(Text(activity.detailLabel ?? activity.phase.label))
             .accessibilityIdentifier("conversation.currentAgent")
 
@@ -2533,10 +2537,13 @@ private struct RemoteConversationDetail: View {
 
     private func conversationList(_ cache: RemoteSessionCache) -> some View {
         let latestUser = RemoteActivityPresentation.latestUserMessage(in: cache.messages)
-        let credits = viewModel.supportsTaskCredits(on: cache.session.deviceId) ? RemoteTurnUsagePlacement.byAssistantID(cache.messages) : [:]
+        let supportsCredits = viewModel.supportsTaskCredits(on: cache.session.deviceId)
+        let credits = supportsCredits ? RemoteTurnUsagePlacement.byAssistantID(cache.messages) : [:]
         let entries = conversationEntries(cache)
-        let lastTranscriptEntryID = entries.last(where: { $0.firstOrdinal != nil })?.id
+        let lastTranscriptEntry = entries.last(where: { $0.firstOrdinal != nil })
         let statusNotice = conversationStatusNotice
+        let stoppedMessage = viewModel.isStoppingCurrentRun ? nil : stoppedFooterMessage(statusNotice, entries: entries,
+            lastTranscriptEntry: lastTranscriptEntry, latestUser: latestUser)
         let showsContinuationProgress = !activityPaused && shouldShowContinuationLoading(in: cache)
         let waitsForInitialReveal = !isOptimisticCreate && !entries.isEmpty
         return ConversationTranscript(
@@ -2569,7 +2576,8 @@ private struct RemoteConversationDetail: View {
             }
             ForEach(entries) { entry in
                 conversationEntry(entry, latestUser: latestUser, credits: credits,
-                                  followingNotice: entry.id == lastTranscriptEntryID ? statusNotice : nil)
+                                  followingNotice: entry.id == lastTranscriptEntry?.id ? statusNotice : nil,
+                                  followedByFooter: stoppedMessage != nil && entry.id == lastTranscriptEntry?.id)
             }
             if entries.isEmpty, cache.messages.isEmpty, cache.tools.isEmpty,
                pendingQuestion == nil, pendingApprovals.isEmpty,
@@ -2605,8 +2613,9 @@ private struct RemoteConversationDetail: View {
             }
             // Keep control feedback below the current turn, including local
             // placeholders that have not reached the server message list yet.
-            taskControlNotice(statusNotice)
-                .remoteConversationRow(top: 8, bottom: 8)
+            taskControlNotice(statusNotice, stoppedMessage: stoppedMessage, latestUser: latestUser,
+                usage: supportsCredits ? statusNotice?.stoppedTurnUsage : nil)
+                .remoteConversationRow(top: stoppedMessage == nil ? 8 : 0, bottom: 8)
             ForEach(displayedPendingCommands(for: cache.session.sessionId), id: \.commandId) { command in
                 pendingCommand(command)
                     .remoteConversationRow(top: 8, bottom: 8)
@@ -2653,7 +2662,7 @@ private struct RemoteConversationDetail: View {
 
     @ViewBuilder private func conversationEntry(
         _ entry: RemoteConversationEntry, latestUser: RemoteMessage?, credits: [String: RemoteTurnUsage],
-        followingNotice: RemoteConversationStatusNotice?
+        followingNotice: RemoteConversationStatusNotice?, followedByFooter: Bool
     ) -> some View {
         switch entry {
         case .modelChange(let notice):
@@ -2664,13 +2673,13 @@ private struct RemoteConversationDetail: View {
         case .message(let item, let artifacts):
             message(item, artifacts: artifacts, latestUser: latestUser, usage: credits[item.id]).remoteConversationRow(
                 top: messageTopSpacing(item),
-                bottom: messageBottomSpacing(item)
+                bottom: followedByFooter ? MessageFooterLayout.contentSpacing : messageBottomSpacing(item)
             )
         case .response(let items, let artifacts):
             groupedResponse(items, artifacts: artifacts, latestUser: latestUser, credits: credits,
                             hasTerminalNotice: followingNotice?.concludes(items, latestUser: latestUser) == true).remoteConversationRow(
                 top: items.first.map(messageTopSpacing) ?? 12,
-                bottom: items.last.map(messageBottomSpacing) ?? 24
+                bottom: followedByFooter ? MessageFooterLayout.contentSpacing : (items.last.map(messageBottomSpacing) ?? 24)
             )
         case .optimisticCreate(let optimistic):
             optimisticUserMessage(optimistic)
@@ -2712,7 +2721,14 @@ private struct RemoteConversationDetail: View {
             } else if value.role == "user" {
                 let text = visibleText(value).trimmingCharacters(in: .whitespacesAndNewlines)
                 ConversationUserBubble(onCopy: text.isEmpty ? nil : { copyUserMessageText(text) }) {
-                    if !text.isEmpty {
+                    if value.blocks.contains(where: { $0.isDesktopQuote }) {
+                        ForEach(value.blocks.filter { $0.type == "text" || $0.type == "markdown" }) { block in
+                            if let value = visibleBlockText(block), !value.isEmpty {
+                                if block.isDesktopQuote { ConversationDesktopQuote(source: value) }
+                                else { ConversationUserMessageText(source: value) }
+                            }
+                        }
+                    } else if !text.isEmpty {
                         ConversationUserMessageText(source: text)
                     }
                     ForEach(userAttachments(value)) { attachment in
@@ -2782,7 +2798,7 @@ private struct RemoteConversationDetail: View {
                         }
                         if showsStreamingIndicator && !suppressStreamingIndicator { streamingLabel }
                     }
-                    if showsFooter && value.role == "assistant" && !assistantCopyText(value).isEmpty {
+                    if showsFooter && hasAssistantFooter(value) {
                         assistantMessageFooter(value, usage: usage)
                     }
                 }
@@ -2932,6 +2948,7 @@ private struct RemoteConversationDetail: View {
     @ViewBuilder private func userAttachmentRow(
         _ attachment: RemoteContentBlock, messageId: String
     ) -> some View {
+        let name = attachment.name.map { WrappedVideoFile.messageCardName($0, key: videoHistoryKey(attachment, messageId)) }
         if attachment.mimeType?.hasPrefix("image/") == true,
            let image = viewModel.attachmentImage(for: attachment) {
             Button(action: { previewImage = image }) {
@@ -2948,7 +2965,7 @@ private struct RemoteConversationDetail: View {
                 HStack(spacing: 8) {
                     LobsterIcon(attachment.mimeType?.hasPrefix("image/") == true ? .photo : .document, size: 14)
                         .foregroundColor(LobsterTheme.Colors.secondaryText)
-                    Text(attachment.name ?? (attachment.mimeType?.hasPrefix("image/") == true
+                    Text(name ?? (attachment.mimeType?.hasPrefix("image/") == true
                         ? L10n.source("图片")
                         : L10n.source("文件")))
                         .lobsterFont(.secondaryBody)
@@ -2984,7 +3001,7 @@ private struct RemoteConversationDetail: View {
                         label
                     }
                     .buttonStyle(PlainButtonStyle())
-                    .accessibility(label: Text(attachment.name ?? L10n.source("文件")))
+                    .accessibility(label: Text(name ?? L10n.source("文件")))
                 } else {
                     label
                 }
@@ -3318,6 +3335,11 @@ private struct RemoteConversationDetail: View {
         }
     }
 
+    private func videoHistoryKey(_ attachment: RemoteContentBlock, _ messageId: String) -> String? {
+        WrappedVideoFile.historyKey(["computer", currentSession.deviceId, currentSession.sessionId, messageId, attachment.assetId,
+                                     attachment.assetVersion ?? attachment.version])
+    }
+
     private func presentInputAttachment(
         _ attachment: RemoteContentBlock, messageId: String
     ) {
@@ -3336,7 +3358,7 @@ private struct RemoteConversationDetail: View {
                     name: attachment.name,
                     mimeType: attachment.mimeType,
                     sizeBytes: attachment.sizeBytes.flatMap(Int64.init),
-                    source: "input_attachment"
+                    videoHistoryKey: videoHistoryKey(attachment, messageId), source: "input_attachment"
                 )
             case .failure(let error): showCommandToast(error.localizedDescription)
             }
@@ -3348,10 +3370,10 @@ private struct RemoteConversationDetail: View {
         name: String?,
         mimeType: String? = nil,
         sizeBytes: Int64? = nil,
-        source: String
+        videoHistoryKey: String? = nil, source: String
     ) {
         let resolvedName = RemoteHTMLPreview.isBundleEntry(url) ? url.lastPathComponent : (name ?? url.lastPathComponent)
-        presentPreview(.init(url: url, name: resolvedName, mimeType: mimeType, sizeBytes: sizeBytes), source: source)
+        presentPreview(.init(url: url, name: resolvedName, mimeType: mimeType, sizeBytes: sizeBytes, videoHistoryKey: videoHistoryKey), source: source)
     }
 
     private func presentPreview(_ item: ConversationArtifactPreviewItem, source: String) {
@@ -3794,7 +3816,40 @@ private struct RemoteConversationDetail: View {
         showsUnavailableControlNotice && currentDevice?.isSyncOnly == true
     }
 
-    @ViewBuilder private func taskControlNotice(_ statusNotice: RemoteConversationStatusNotice?) -> some View {
+    private func stoppedFooterMessage(
+        _ notice: RemoteConversationStatusNotice?, entries: [RemoteConversationEntry],
+        lastTranscriptEntry: RemoteConversationEntry?, latestUser: RemoteMessage?
+    ) -> RemoteMessage? {
+        guard currentSession.run?.status == "cancelled", let notice, let runID = notice.terminalRunID,
+              let latestUser, latestUser.runId == runID else { return nil }
+        var lastAssistant: RemoteMessage?
+        // The normal footer can be on an earlier response group if history contains a reference boundary.
+        for entry in entries.reversed() {
+            if entry.messageIDs.contains(latestUser.messageId) { break }
+            guard case .response(let items, _) = entry, notice.concludes(items, latestUser: latestUser) else { continue }
+            if lastAssistant == nil {
+                lastAssistant = items.reversed().compactMap { item -> RemoteMessage? in
+                    guard case .message(let message) = item, message.role == "assistant" else { return nil }
+                    return message
+                }.first
+            }
+            let terminal = entry.id == lastTranscriptEntry?.id && notice.concludes(items, latestUser: latestUser)
+            let active = !terminal && isResponseActive(items, latestUser: latestUser, respectsConnection: false)
+            guard !active else { continue }
+            let layout = RemoteResponseLayout.processPresentation(in: RemoteResponseLayout.sections(items),
+                isInProgress: false, tools: matchingDetail?.tools ?? [], hasTerminalNotice: terminal)
+            if let id = layout.trailingAnswerID, let section = layout.visible.first(where: { $0.id == id }),
+               case .message(let message) = section.message, hasAssistantFooter(message) { return nil }
+        }
+        return lastAssistant ?? latestUser
+    }
+
+    private func hasAssistantFooter(_ message: RemoteMessage) -> Bool {
+        message.role == "assistant" && !isToolOnly(message) && !assistantCopyText(message).isEmpty
+    }
+
+    @ViewBuilder private func taskControlNotice(_ statusNotice: RemoteConversationStatusNotice?, stoppedMessage: RemoteMessage?,
+                                              latestUser: RemoteMessage?, usage: RemoteTurnUsage?) -> some View {
         if currentSession.run?.status == "reconciling" && !viewModel.isStoppingCurrentRun {
             RemoteConversationNotice(
                 title: L10n.source("停止结果尚未确认"),
@@ -3806,8 +3861,15 @@ private struct RemoteConversationDetail: View {
             RemoteConversationNotice(title: L10n.source("正在停止当前任务"),
                                      detail: L10n.source("草稿已保留，请稍候。"), isInformational: true)
         } else if let notice = statusNotice {
-            RemoteConversationNotice(title: L10n.source(notice.title), detail: notice.detail.map { L10n.source($0) } ?? "",
-                                     isInformational: notice.isInformational)
+            if currentSession.run?.status == "cancelled" {
+                if let stoppedMessage {
+                    assistantMessageFooter(stoppedMessage, usage: usage, fallbackModel: latestUser?.inputModel?.displayName,
+                                           finishedAt: currentSession.run?.finishedAt)
+                }
+            } else {
+                RemoteConversationNotice(title: L10n.source(notice.title), detail: notice.detail.map { L10n.source($0) } ?? "",
+                                         isInformational: notice.isInformational)
+            }
         } else if showsUnavailableControlNotice {
             if currentDevice?.isSyncOnly == true {
                 RemoteConversationNotice(
@@ -4108,15 +4170,16 @@ private struct RemoteConversationDetail: View {
         showCommandToast(L10n.source("已复制"))
     }
 
-    private func assistantMessageFooter(_ message: RemoteMessage, usage: RemoteTurnUsage?) -> some View {
+    private func assistantMessageFooter(_ message: RemoteMessage, usage: RemoteTurnUsage?,
+                                        fallbackModel: String? = nil, finishedAt: String? = nil) -> some View {
         let copied = copiedMessageId == message.messageId
-        let modelName = message.inputModel?.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let modelName = message.inputModel?.displayName ?? fallbackModel
         return ConversationAssistantFooter(
-            timestamp: RemoteSessionLabels.messageTime(message.createdAt),
+            timestamp: RemoteSessionLabels.messageTime(finishedAt ?? message.createdAt),
             modelName: modelName,
             usage: usage,
             copied: copied,
-            canCopy: !assistantCopyText(message).isEmpty,
+            canCopy: message.role == "assistant" && !assistantCopyText(message).isEmpty,
             copy: { copyAssistantMessage(message) }
         ) {
             ConversationShareButton {
@@ -4271,18 +4334,17 @@ private struct RemoteConversationDetail: View {
         let text = message.blocks.filter {
             ($0.type == "text" || $0.type == "markdown") && !isLegacyUpgradePlaceholder($0)
         }
-            .compactMap { block -> String? in
-                if let text = block.text { return text }
-                guard let reference = block.contentRef else { return nil }
-                switch viewModel.replyContentState(
-                    for: reference, sessionId: currentSession.sessionId
-                ) {
-                case .loaded(let text): return text
-                default: return nil
-                }
-            }.joined(separator: "\n\n")
+            .compactMap(visibleBlockText).joined(separator: "\n\n")
         return text.isEmpty ? message.preview : text
     }
+    private func visibleBlockText(_ block: RemoteContentBlock) -> String? {
+        if let text = block.text { return text }
+        guard let reference = block.contentRef,
+              case .loaded(let text) = viewModel.replyContentState(for: reference, sessionId: currentSession.sessionId)
+        else { return nil }
+        return text
+    }
+
     private func cacheContainsUserMessage(_ cache: RemoteSessionCache) -> Bool {
         cache.messages.contains { item in
             guard case .message(let message) = item else { return false }
@@ -4376,7 +4438,7 @@ private struct RemoteConversationDetail: View {
         let hasMatchedOrOrphanResponse = continuation.hasResponse(in: cache.messages)
             || continuation.placementResponseMessageID(in: cache.messages) != nil
         if continuation.projectedUser(in: cache.messages) == nil,
-           hasMatchedOrOrphanResponse || terminal {
+           hasMatchedOrOrphanResponse || terminal || cache.messages.contains(where: continuation.deferredUntilUser) {
             let key = "\(continuation.id.uuidString):\(cache.lastAppliedSeq)"
             if continuationRefreshKey != key {
                 continuationRefreshKey = key
@@ -4493,7 +4555,9 @@ private struct RemoteConversationDetail: View {
         !message.blocks.isEmpty && message.blocks.allSatisfy { $0.type == "tool" }
     }
     private func conversationEntries(_ cache: RemoteSessionCache) -> [RemoteConversationEntry] {
-        let groupedMessages = RemoteActivityTimingStore.groups(cache.messages)
+        let responseID = matchingOptimisticContinuation?.placementResponseMessageID(in: cache.messages)
+        let displayedMessages = matchingOptimisticContinuation?.messagesForDisplay(cache.messages) ?? cache.messages
+        let groupedMessages = RemoteActivityTimingStore.groups(displayedMessages, startingResponseAt: responseID)
         let entries = groupedMessages.map { items -> RemoteConversationEntry in
             let artifacts = RemoteConversationArtifacts.blocks(in: items)
             // Keep the response row and its expansion state stable as thinking
@@ -4529,7 +4593,7 @@ private struct RemoteConversationDetail: View {
         }
         if let continuation = matchingOptimisticContinuation,
            !cacheContainsOptimisticUserMessage(cache, continuation: continuation) {
-            if let responseID = continuation.placementResponseMessageID(in: cache.messages),
+            if let responseID,
                let responseIndex = result.firstIndex(where: { $0.messageIDs.contains(responseID) }) {
                 result.insert(.optimisticContinuation(continuation), at: responseIndex)
             } else {

@@ -53,6 +53,11 @@ import {
 } from '../components/cowork/conversationSessionScrollState';
 import { clearHeightCache } from '../components/cowork/LazyRenderTurn';
 import { hasPendingConversationSearch } from '../components/cowork/pendingConversationSearch';
+import {
+  hasTrailingRecoveryRequiredMessage,
+  resolveSessionRecoveryPresentation,
+  SESSION_RECOVERY_NOTICE_HIGHLIGHT_EVENT,
+} from '../components/cowork/sessionRecoveryPresentation';
 import { store } from '../store';
 import { sameAccountContext } from '../store/accountSessionBoundary';
 import { clearSessionArtifacts } from '../store/slices/artifactSlice';
@@ -92,6 +97,7 @@ import {
   setStreaming,
   settleBtwEntry,
   updateCurrentSessionModelOverride,
+  updateCurrentSessionRecoveryTokens,
   updateMessageContent,
   updatePendingPermissionState,
   updateSessionGoal,
@@ -1486,16 +1492,49 @@ class CoworkService {
       if (result.code !== 'ENGINE_NOT_READY') {
         store.dispatch(updateSessionStatus({ sessionId: options.sessionId, status: 'error' }));
         if (result.error) {
-          store.dispatch(addMessage({
-            sessionId: options.sessionId,
-            message: {
-              id: `error-${Date.now()}`,
-              type: 'system',
-              content: i18nService.t('coworkErrorSessionContinueFailed').replace('{error}', result.error),
-              timestamp: Date.now(),
-            },
-          }));
+          if (result.recoveryRequired) {
+            const activeSession = store.getState().cowork.currentSession;
+            const currentMatches = activeSession?.id === options.sessionId ? activeSession : null;
+            const recovery = currentMatches
+              ? resolveSessionRecoveryPresentation({
+                legacyContinuationToken: currentMatches.legacyContinuationToken,
+                historyRecoveryToken: currentMatches.historyRecoveryToken,
+              })
+              : null;
+            if (recovery?.hasAnyRecovery && recovery.primaryNoticeKey) {
+              window.dispatchEvent(new CustomEvent(SESSION_RECOVERY_NOTICE_HIGHLIGHT_EVENT, {
+                detail: { sessionId: options.sessionId },
+              }));
+              window.dispatchEvent(new CustomEvent('app:showToast', {
+                detail: i18nService.t(recovery.primaryNoticeKey),
+              }));
+            } else if (!currentMatches || !hasTrailingRecoveryRequiredMessage(currentMatches.messages)) {
+              store.dispatch(addMessage({
+                sessionId: options.sessionId,
+                message: {
+                  id: `error-${Date.now()}`,
+                  type: 'system',
+                  content: i18nService.t('coworkErrorSessionContinueFailed').replace('{error}', result.error),
+                  timestamp: Date.now(),
+                  metadata: { isError: true, recoveryRequired: true },
+                },
+              }));
+            }
+          } else {
+            store.dispatch(addMessage({
+              sessionId: options.sessionId,
+              message: {
+                id: `error-${Date.now()}`,
+                type: 'system',
+                content: i18nService.t('coworkErrorSessionContinueFailed').replace('{error}', result.error),
+                timestamp: Date.now(),
+              },
+            }));
+          }
         }
+      }
+      if (result.recoveryRequired) {
+        void this.refreshSessionRecoveryTokens(options.sessionId);
       }
       // Show a user-visible error message in the session
       const errorContent = result.error
@@ -2109,6 +2148,23 @@ class CoworkService {
     return result;
   }
 
+  private async refreshSessionRecoveryTokens(sessionId: string): Promise<void> {
+    const cowork = window.electron?.cowork;
+    if (!cowork?.getSession) return;
+    try {
+      const result = await accountBoundRequest(() => cowork.getSession(sessionId));
+      if (!result.success || !result.session) return;
+      if (store.getState().cowork.currentSession?.id !== sessionId) return;
+      store.dispatch(updateCurrentSessionRecoveryTokens({
+        sessionId,
+        legacyContinuationToken: result.session.legacyContinuationToken,
+        historyRecoveryToken: result.session.historyRecoveryToken,
+      }));
+    } catch (error) {
+      console.debug('[CoworkService] Failed to refresh session recovery tokens:', error);
+    }
+  }
+
   async continueLegacySession(id: string, token: string): Promise<void> {
     try {
       const result = await accountBoundRequest(() => window.electron.cowork.continueLegacySession(id, token));
@@ -2117,6 +2173,9 @@ class CoworkService {
         await this.loadSession(id, { historyReplaced: true, isCurrent: () => store.getState().cowork.currentSession?.id === id });
       }
     } catch (error) {
+      if (store.getState().cowork.currentSession?.id === id) {
+        void this.refreshSessionRecoveryTokens(id);
+      }
       window.dispatchEvent(new CustomEvent('app:showToast', { detail: error instanceof Error ? error.message : i18nService.t('coworkForkFailed') }));
     }
   }
@@ -2127,6 +2186,9 @@ class CoworkService {
       if (!result.success || !result.session) throw new Error(result.error || i18nService.t('coworkForkFailed'));
       store.dispatch(addSession(result.session));
     } catch (error) {
+      if (store.getState().cowork.currentSession?.id === id) {
+        void this.refreshSessionRecoveryTokens(id);
+      }
       window.dispatchEvent(new CustomEvent('app:showToast', {
         detail: error instanceof Error ? error.message : i18nService.t('coworkForkFailed'),
       }));
@@ -2307,6 +2369,8 @@ class CoworkService {
             if (pageResult?.success && pageResult.messages && pageResult.messages.length > 0) {
               const returnedOffset = pageResult.offset ?? preservedWindow.offset;
               const returnedEnd = returnedOffset + pageResult.messages.length;
+              const previouslyLoadedEnd =
+                previouslyLoadedSession.messagesOffset + previouslyLoadedSession.messages.length;
               const latestLoadedSession = store.getState().cowork.currentSession;
               const latestLoadedEnd = latestLoadedSession
                 ? latestLoadedSession.messagesOffset + latestLoadedSession.messages.length
@@ -2323,7 +2387,21 @@ class CoworkService {
                   'debug',
                   `kept a newer in-memory history window for session ${sessionId}; loaded offset=${latestLoadedSession.messagesOffset}, count=${latestLoadedSession.messages.length}; refresh offset=${returnedOffset}, count=${pageResult.messages.length}.`,
                 );
-                return latestLoadedSession;
+                const sessionAdvancedInFlight =
+                  latestLoadedSession.messagesOffset !== previouslyLoadedSession.messagesOffset
+                  || latestLoadedEnd !== previouslyLoadedEnd
+                  || latestLoadedSession.status !== previouslyLoadedSession.status;
+                if (!sessionAdvancedInFlight) {
+                  if (latestLoadedSession.status !== session.status) {
+                    store.dispatch(updateSessionStatus({ sessionId, status: session.status }));
+                  }
+                  this.setCurrentSessionStreaming(
+                    sessionId,
+                    session.status === CoworkSessionStatusValue.Running,
+                    'load_session_preserved_status_sync',
+                  );
+                }
+                return store.getState().cowork.currentSession ?? latestLoadedSession;
               }
               session = {
                 ...session,
@@ -2776,7 +2854,12 @@ class CoworkService {
 
   async selectSessionModelPreset(sessionId: string, presetId: ModelPresetId, thinkingLevel?: ModelThinkingLevel): Promise<CoworkSession> {
     const result = await window.electron.modelPresets.selectSession(sessionId, presetId, thinkingLevel);
-    if (!result.success || !result.data) throw new Error(result.error || i18nService.t('coworkModelSwitchFailed'));
+    if (!result.success || !result.data) {
+      if (store.getState().cowork.currentSessionId === sessionId) {
+        void this.refreshSessionRecoveryTokens(sessionId);
+      }
+      throw new Error(result.error || i18nService.t('coworkModelSwitchFailed'));
+    }
     if (store.getState().cowork.currentSessionId === sessionId) {
       store.dispatch(setCurrentSession(result.data));
     }
@@ -2801,6 +2884,9 @@ class CoworkService {
       return result.session;
     }
 
+    if (store.getState().cowork.currentSessionId === sessionId) {
+      void this.refreshSessionRecoveryTokens(sessionId);
+    }
     console.error('Failed to patch session:', result.error);
     return null;
   }

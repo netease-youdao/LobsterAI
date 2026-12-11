@@ -14,7 +14,7 @@ import type { CoworkImageAttachmentPayload } from '../../../shared/cowork/imageA
 import type { CoworkMessageEditRequest, CoworkMessageVersionSwitchRequest } from '../../../shared/cowork/messageEdit';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import type { CoworkSteerResponse } from '../../../shared/cowork/steer';
-import type { RetainedImPlatform } from '../../../shared/dshEngine/hostConstants';
+import type { DshRemoteTurnUnknownReason, DshSessionIdleReason, RetainedImPlatform } from '../../../shared/dshEngine/hostConstants';
 import type {
   KitReference,
   ResolvedKitCapabilities,
@@ -62,6 +62,12 @@ export type CoworkStoppedTurn = {
   runIds: string[];
   startedAt?: number;
 };
+
+export interface CoworkSessionIdleProof {
+  idle: boolean;
+  reason?: DshSessionIdleReason;
+  lastTurnEndAt?: number | null;
+}
 
 export interface CoworkRuntimeEvents {
   [CoworkRuntimeLifecycleEvent.GatewayReady]: () => void;
@@ -261,6 +267,8 @@ export interface CoworkSessionRecoverySnapshot {
   runId?: string;
   hasActiveRun?: boolean;
   status: 'unknown' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
+  unknownReason?: DshRemoteTurnUnknownReason;
+  foreignSourceKinds?: string[];
   configuration?: { modelOverride: string; thinkingLevel: string };
 }
 
@@ -302,6 +310,7 @@ export interface CoworkRuntime {
   getRecoveryGatewayBootId?(): string;
   getRecoveryGatewayProcessPid?(): number | undefined;
   querySessionRecovery?(sessionId: string, gatewayRunId?: string, writerPid?: number, beforeApply?: () => void): Promise<CoworkSessionRecoverySnapshot | null>;
+  querySessionIdle?(sessionId: string, options?: { allowOrphanedOpenTurn?: boolean }, beforeApply?: () => void): Promise<CoworkSessionIdleProof | null>;
   restoreSessionObservation?(sessionId: string, remoteRunId: string, snapshot: CoworkSessionRecoverySnapshot, beforeApply?: () => void): boolean;
   reconcileTerminalActiveTurn?(
     sessionId: string,
@@ -330,6 +339,7 @@ export interface CoworkRuntime {
   configureDualApproval?(configuration: RemoteInteractionConfiguration): void;
   supportsDualApproval?(): boolean;
   supportsRemoteTurns?(): boolean;
+  supportsLocalTurnEvidence?(): boolean;
   supportsRemoteQuestions?(): boolean;
   probeRemoteDecisions?(): Promise<boolean>;
   expirePermissions?(now?: number): void;

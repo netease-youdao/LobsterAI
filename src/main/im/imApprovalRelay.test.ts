@@ -37,6 +37,8 @@ describe('imApprovalRelay helpers', () => {
     expect(parseImApprovalReply('Yes.')).toBe(ImApprovalDecision.AllowOnce);
     expect(parseImApprovalReply('2')).toBe(ImApprovalDecision.AllowSession);
     expect(parseImApprovalReply('总是允许')).toBe(ImApprovalDecision.AllowSession);
+    expect(parseImApprovalReply('本会话允许此类操作')).toBe(ImApprovalDecision.AllowSession);
+    expect(parseImApprovalReply('Allow similar actions in this session')).toBe(ImApprovalDecision.AllowSession);
     expect(parseImApprovalReply('always')).toBe(ImApprovalDecision.AllowSession);
     expect(parseImApprovalReply('0')).toBe(ImApprovalDecision.Deny);
     expect(parseImApprovalReply('拒绝')).toBe(ImApprovalDecision.Deny);
@@ -64,6 +66,7 @@ describe('imApprovalRelay helpers', () => {
     expect(prompt).toContain('bash: rm -rf ./tmp-cache');
     expect(prompt).toContain('300');
     expect(prompt).toContain('1（本次允许）');
+    expect(prompt).toContain('/permission（/权限）');
   });
 });
 
@@ -98,7 +101,7 @@ describe('ImApprovalRelay', () => {
 
     expect(relay.hasPendingApproval(queueKey)).toBe(true);
     expect(sendReply).toHaveBeenCalledTimes(1);
-    expect(sendReply).toHaveBeenCalledWith(expect.objectContaining({ text: expect.stringContaining('2 或 总是允许') }));
+    expect(sendReply).toHaveBeenCalledWith(expect.objectContaining({ text: expect.stringContaining('2 — 本会话允许此类操作') }));
     expect(sendReply).toHaveBeenCalledWith(expect.objectContaining({
       platform: 'weixin',
       chatId: 'o9cq@im.wechat',
@@ -178,9 +181,9 @@ describe('ImApprovalRelay', () => {
       instanceId: 'bot', chatId: 'peer', chatType: 'direct' });
     const requestId = DSH_APPROVAL_REQUEST_ID_PREFIX + 'once';
     runtime.emit('permissionRequest', 'session-1', { requestId, toolName: 'write', toolInput });
-    for (const reply of ['2', '总是允许']) {
+    for (const reply of ['2', '总是允许', '本会话允许此类操作']) {
       expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({ text: expect.stringContaining('需逐次确认') }));
-      expect(sendReply).not.toHaveBeenLastCalledWith(expect.objectContaining({ text: expect.stringContaining('2 或') }));
+      expect(sendReply).not.toHaveBeenLastCalledWith(expect.objectContaining({ text: expect.stringContaining('本会话允许此类操作') }));
       await relay.tryHandleInboundReply('queue', { text: reply });
       expect(relay.hasPendingApproval('queue')).toBe(true);
       expect(runtime.respondToPermission).not.toHaveBeenCalled();

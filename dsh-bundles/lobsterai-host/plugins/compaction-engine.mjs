@@ -56,7 +56,7 @@ import {
   shouldRetryAfterOverflowCompaction,
 } from './compaction-helpers.mjs';
 import { expandLegacyCheckpoints } from './legacy-context-messages.mjs';
-import { restoreLegacyContext } from './legacy-context-repair.mjs';
+import { limitFirstLegacyTurn, restoreLegacyContext } from './legacy-context-repair.mjs';
 import {
   estimateAssembledRequestTokens,
   evaluatePreflightContextBudget,
@@ -637,6 +637,12 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
 
     let { measurement, pressure } = measurePressure();
     if (!pressure.shouldCompact) return null;
+
+    if (extra.isSyntheticHeader && !signal.aborted && pressure.surfaceTokens >= budgets.thresholdTokens
+      && await limitFirstLegacyTurn(this.ctx, agent.session, budgets.retainTokens, target.model)) {
+      ({ measurement, pressure } = measurePressure());
+      if (!pressure.shouldCompact) return null;
+    }
 
     const prune = this.ctx.get('toolResultPruner');
     if (prune !== undefined) {

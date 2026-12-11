@@ -8,7 +8,7 @@ import {
   type CoworkImageAttachmentPreview,
   isBrowserAnnotationTransportImage,
 } from '../../../shared/cowork/imageAttachments';
-import { expandPastedTextBlocks, extractPastedTextBlocks } from '../../../shared/cowork/pastedText';
+import { expandPastedTextBlocks } from '../../../shared/cowork/pastedText';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import type { InstalledKitRecord, KitReference } from '../../../shared/kit/constants';
 import { getImConnectorChatChip, matchesBundledConnectorExample } from '../../data/mcpRegistry';
@@ -23,8 +23,7 @@ import type { MarketplaceKit } from '../../types/kit';
 import type { Skill } from '../../types/skill';
 import { fitImageSize, readBase64ImageSize } from '../../utils/imageDisplaySize';
 import { formatMessageDateTime } from '../../utils/tokenFormat';
-import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
-import { extractUserMessageFileAttachments } from '../../utils/userMessageFileAttachments';
+import { getUserMessageDisplayParts } from '../../utils/userMessageFileAttachments';
 import { ImageEditMessageCard } from '../artifacts/imageEditor/ImageEditMessageCard';
 import EditIcon from '../icons/EditIcon';
 import GoalIcon from '../icons/GoalIcon';
@@ -314,19 +313,10 @@ const UserMessageItem: React.FC<{
   const metadata = message.metadata as CoworkMessageMetadata | undefined;
   const imageEdits = useImageEditSnapshots(message, sessionId);
   const isGoalSettingMessage = hasGoalSettingMessageMetadata(metadata);
-  const { text: displayContent, attachments: extractedFileAttachments, pastedTexts } = useMemo(() => {
-    // Pasted-text blocks are kept verbatim, so split them out before the
-    // display parser normalizes IM metadata and blank lines.
-    const { text, blocks } = extractPastedTextBlocks(message.content || '');
-    return {
-      ...extractUserMessageFileAttachments(parseUserMessageForDisplay(text, {
-        localMediaAttachments: Array.isArray(metadata?.localMediaAttachments)
-          ? metadata.localMediaAttachments
-          : [],
-      })),
-      pastedTexts: blocks,
-    };
-  }, [message.content, metadata?.localMediaAttachments]);
+  const { text: displayContent, attachments: extractedFileAttachments, pastedTexts } = useMemo(
+    () => getUserMessageDisplayParts(message.content || '', metadata),
+    [message.content, metadata],
+  );
   const copyContent = useMemo(() => expandPastedTextBlocks(message.content || ''), [message.content]);
 
   const messageSkillIds = Array.isArray(metadata?.skillIds) ? metadata.skillIds : [];

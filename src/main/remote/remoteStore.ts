@@ -14,11 +14,13 @@ import { getLanguage, t } from '../i18n';
 import { inLocalGoalCommand } from '../libs/dsh/dshGoalPrompt';
 import { payloadHash, remoteError, sameOwner, stableJson } from './canonical';
 import type { DesktopInputRun } from './desktopInputMetadata';
+import { classifyPersistedRunBinding, LegacyRunClassification, type PersistedGatewayRunBinding } from './legacyRunEvidence';
 import { type RemoteArtifactProjection,remoteArtifactReasons } from './remoteArtifactProjection';
 import { initializeAvailabilityProjectionSources, initializeAvailabilitySource, markAvailabilityControl, touchAvailabilityControl } from './remoteAvailabilitySource';
 import type { InboxEntry } from './remoteBridge';
+import { isCloudSyncExcludedSession, prunePristineExcludedRemoteSyncRows, shouldSuppressRemoteUpload } from './remoteCloudSyncPolicy';
 import { replaceCoreTrigger } from './remoteCoreTriggers';
-import { RemoteDatabaseHealth } from './remoteDatabaseHealth';
+import { REMOTE_EXECUTION_HEALTH_TABLES, RemoteDatabaseHealth } from './remoteDatabaseHealth';
 import { RemoteDeletionSyncKind } from './remoteDeletionSyncPolicy';
 import { hasRemoteDeletionAdoption, initializeRemoteDeletionSync, isRemoteDeletionSettled, reconcileRemoteDeletionSync, type RemoteDeletionSyncContext } from './remoteDeletionSyncState';
 import { ensureRecentDesktopInputJobs } from './remoteDesktopInputJobs';
@@ -37,7 +39,7 @@ import { replyInputModel, replyMessageModelLabel, type ReplyModelPresetNames,rep
 import { isPublicReplyMessage, redactReplyText, replyAppendDelta, replyBlockId, replyBlocks, replyChunks, replyToolCallId, replyToolState, replyUserText, trimTrailingUnsafeReplyText } from './remoteReplyProjection';
 import { RemoteSyncStateError, retentionEventId, retentionSequence, safeSourceSequence } from './remoteRetention';
 import type { RemoteSecurityCommit } from './remoteSecurityJournal';
-import { fitExpertSessionPreview } from './remoteSessionPreview';
+import { fitExpertSessionPreview, SessionTitlePrefix, syncedSessionTitle } from './remoteSessionPreview';
 import { remoteDiagnosticLog, remoteLogMessage, remoteSyncErrorMetadata } from './remoteSyncLog';
 import { activeRemoteSyncTargetContext } from './remoteSyncTargetStore';
 import { hasTaskUsageRunOrigin, isInheritedTaskUsage, readTaskUsageState, remoteTaskUsage, remoteTurnUsage, taskUsageVisible } from './remoteTaskCredits';
@@ -150,7 +152,7 @@ export class RemoteStore {
   isTaskAdmitted(id: string): boolean { try { return !this.isRunIsolated(id) && (this.taskAdmission?.(id) ?? true); } catch { return false; } }
   setTaskProjectionEligibility(check: (id: string) => boolean): void { this.taskProjectionEligibility = check; }
   private canProjectTask(id: string): boolean {
-    try { return !this.hasIndependentHistoryFence(id) && this.isTaskAdmitted(id) && (this.taskProjectionEligibility?.(id) ?? true); } catch { return false; }
+    try { return !this.hasIndependentHistoryFence(id) && !shouldSuppressRemoteUpload(this.db, id) && this.isTaskAdmitted(id) && (this.taskProjectionEligibility?.(id) ?? true); } catch { return false; }
   }
   private securityRecoveryRequired = false;
   private ownershipSigner: ((sessionId: string, userId: string, scopeKey: string, operationId: string) => string) | null = null;
@@ -166,7 +168,7 @@ export class RemoteStore {
     return false;
   }
   isRunIsolated(sessionId: string): boolean {
-    return !!this.db.prepare('SELECT 1 FROM remote_run_isolation WHERE session_id=?').get(sessionId);
+    return !!this.isRunIsolatedStmt.get(sessionId);
   }
   /** Only called after physical health, external journal and ownership signatures were verified. */
   classifyRunCorruption(verifyOwner: (sessionId: string, owner: RemoteOwner) => boolean, after = '', verifyCommit?: (record: RemoteSecurityCommit) => boolean): string | null {
@@ -251,10 +253,17 @@ export class RemoteStore {
   private readonly databaseHealth: RemoteDatabaseHealth | null;
   private projector: RemoteProjectionCoordinator | null = null;
   private readonly projectionTargetContexts = new WeakMap<ProjectionWork, string>();
+  private readonly getStmt: Database.Statement;
+  private readonly hasStateKeyStmt: Database.Statement;
+  private readonly ownerStmt: Database.Statement;
+  private readonly controlBindingStmt: Database.Statement;
+  private readonly syncStmt: Database.Statement;
+  private readonly isRunIsolatedStmt: Database.Statement;
   constructor(readonly db: Database.Database, private readonly options: { deferredProjection?: boolean; restoreRuns?: boolean; projectionWorkerPath?: string; deferSynchronization?: boolean; canReadAnonymousSession?(id: string, actor: RemoteOwner | null): boolean } = {}) {
     this.publicationOrigins = new RemotePublicationOrigins(db);
     this.history = new RemoteHistoryStore(this);
-    this.databaseHealth = options.deferredProjection && db.name !== ':memory:' && options.restoreRuns !== false ? new RemoteDatabaseHealth(db.name) : null;
+    this.databaseHealth = options.deferredProjection && db.name !== ':memory:' && options.restoreRuns !== false
+      ? new RemoteDatabaseHealth(db.name, { tables: REMOTE_EXECUTION_HEALTH_TABLES }) : null;
     // Core ownership, execution, ACK/identity and source revisions migrate atomically.
     // A failed core migration must never leave an apparently usable half-upgraded store.
     db.transaction(() => {
@@ -277,6 +286,8 @@ export class RemoteStore {
       CREATE TABLE IF NOT EXISTS cowork_session_ownership (
         session_id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL, owner_scope_key TEXT NOT NULL,
         ownership_status TEXT NOT NULL, source TEXT NOT NULL, created_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_cowork_session_ownership_owner
+        ON cowork_session_ownership(owner_user_id, owner_scope_key, ownership_status, session_id);
 
       CREATE TABLE IF NOT EXISTS remote_sync (
         local_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, device_id TEXT NOT NULL DEFAULT '',
@@ -350,7 +361,15 @@ export class RemoteStore {
     })();
     db.prepare('UPDATE remote_write_context SET trusted=0 WHERE id=1').run();
     })();
+    this.getStmt = db.prepare('SELECT value FROM remote_state WHERE key=?');
+    this.hasStateKeyStmt = db.prepare('SELECT 1 FROM remote_state WHERE key=?');
+    this.ownerStmt = db.prepare("SELECT owner_user_id,owner_scope_key FROM cowork_session_ownership WHERE session_id=? AND ownership_status='confirmed'");
+    this.controlBindingStmt = db.prepare('SELECT local_id,session_id,device_id,sync_environment,migration_frozen FROM remote_sync WHERE local_id=?');
+    this.syncStmt = db.prepare('SELECT * FROM remote_sync WHERE local_id=?');
+    this.isRunIsolatedStmt = db.prepare('SELECT 1 FROM remote_run_isolation WHERE session_id=?');
     this.questionEvidence = new RemoteQuestionEvidence(this);
+    try { prunePristineExcludedRemoteSyncRows(db); }
+    catch (error) { console.warn('[RemoteSync] Pristine automation sync pruning deferred', error); }
     if (!options.deferSynchronization) {
       try { this.initializeSynchronization(); }
       catch (error) { console.warn('[RemoteSync] Optional synchronization initialization deferred', error); }
@@ -560,6 +579,12 @@ export class RemoteStore {
     const candidates = [...priorityHead, ...page];
     let skipped = 0;
     for (const { session_id: id } of candidates) {
+      if (shouldSuppressRemoteUpload(this.db, id)) {
+        this.db.prepare('DELETE FROM remote_dirty WHERE session_id=?').run(id);
+        this.db.prepare('DELETE FROM remote_content_dirty WHERE session_id=?').run(id);
+        skipped++;
+        continue;
+      }
       if (this.initialProjectionHeld(id) || !this.canProjectTask(id)) { skipped++; continue; }
       const publication = this.db.prepare('SELECT * FROM remote_projection_publications WHERE session_id=?').get(id) as
         { path: string; source_seq: number; revision: number; digest: string } | undefined;
@@ -701,6 +726,24 @@ export class RemoteStore {
     this.replyProjectionSupported = this.get<boolean>(key) ?? this.get<boolean>('replyProjectionMode') ?? false;
     this.questionProjectionSupported = this.get<boolean>(`questionProjectionMode:${key}`) ?? false;
     this.taskCreditsProjectionSupported = this.get<boolean>(`taskCreditsProjectionMode:${key}`) ?? false;
+    this.refreshForkTitles(key);
+  }
+  private forkParentColumn?: boolean;
+  get hasForkParentColumn(): boolean {
+    return this.forkParentColumn ??= (this.db.prepare('PRAGMA table_info(cowork_sessions)').all() as Array<{ name: string }>)
+      .some(column => column.name === 'parent_session_id');
+  }
+  private refreshForkTitles(key: string): void {
+    const migrationKey = `forkTitleV1:${key}`;
+    if (!this.hasForkParentColumn || this.get<boolean>(migrationKey)) return;
+    this.transaction(() => {
+      const affected = this.db.prepare(`SELECT 1 FROM cowork_sessions WHERE id=?
+        AND (trim(parent_session_id)<>'' OR substr(title,1,2) IN (?,?))`);
+      for (const { session_id } of this.projectionSessions()) {
+        if (affected.get(session_id, SessionTitlePrefix.Fork, SessionTitlePrefix.Literal)) this.bumpControl(session_id);
+      }
+      this.put(migrationKey, true);
+    });
   }
   private projectionSessions(): Array<{ session_id: string }> {
     const owner = this.projectionIdentity?.owner || this.enabledOwner;
@@ -960,6 +1003,28 @@ export class RemoteStore {
     ).get(sessionId, runId, LocalDispatchOrigin.Local, payloadHash(this.owner(sessionId)), LocalDispatchPhase.Dispatching, this.dispatchBootId);
   }
 
+  isPriorBootRun(sessionId: string, runId: string): boolean {
+    const row = this.db.prepare(
+      'SELECT run_id, boot_id, owner_hash FROM local_execution_dispatch WHERE session_id=?',
+    ).get(sessionId) as { run_id: string; boot_id: string; owner_hash: string } | undefined;
+    if (!row) return true;
+    return row.run_id === runId
+      && row.owner_hash === payloadHash(this.owner(sessionId))
+      && row.boot_id !== this.dispatchBootId;
+  }
+
+  getDispatchSummary(sessionId: string, runId: string): { origin: string; phase: string; isPriorBoot: boolean } | null {
+    const row = this.db.prepare(
+      'SELECT run_id, origin, phase, boot_id, owner_hash FROM local_execution_dispatch WHERE session_id=?',
+    ).get(sessionId) as { run_id: string; origin: string; phase: string; boot_id: string; owner_hash: string } | undefined;
+    if (!row || row.run_id !== runId || row.owner_hash !== payloadHash(this.owner(sessionId))) return null;
+    return {
+      origin: row.origin,
+      phase: row.phase,
+      isPriorBoot: row.boot_id !== this.dispatchBootId,
+    };
+  }
+
   refreshApprovalRunState(sessionId: string, engineRunning = false): void {
     const run = this.run(sessionId);
     if (!run || terminal.has(run.status)) return;
@@ -1024,8 +1089,11 @@ export class RemoteStore {
       return version;
     });
   }
+  hasStateKey(key: string): boolean {
+    return !!this.hasStateKeyStmt.get(key);
+  }
   get<T>(key: string): T | null {
-    const row = this.db.prepare('SELECT value FROM remote_state WHERE key=?').get(key) as { value: string } | undefined;
+    const row = this.getStmt.get(key) as { value: string } | undefined;
     if (!row) return null;
     try { return JSON.parse(row.value) as T; }
     catch (error) {
@@ -1151,7 +1219,7 @@ export class RemoteStore {
     });
   }
   owner(sessionId: string): RemoteOwner | null {
-    const row = this.db.prepare("SELECT owner_user_id,owner_scope_key FROM cowork_session_ownership WHERE session_id=? AND ownership_status='confirmed'").get(sessionId) as any;
+    const row = this.ownerStmt.get(sessionId) as any;
     return row ? { userId: row.owner_user_id, scopeKey: row.owner_scope_key } : null;
   }
   /** Absence is anonymous; quarantined rows must never be treated as anonymous. */
@@ -1168,9 +1236,11 @@ export class RemoteStore {
     this.db.prepare('INSERT INTO cowork_session_ownership VALUES (?,?,?,?,?,?)')
       .run(sessionId, owner.userId, owner.scopeKey, 'confirmed', source, associatedAt);
     this.signOwnership(sessionId, owner);
-    this.publicationOrigins.associate(RemotePublicationKind.Session, sessionId, owner, hasNoRemotePublicationAuthority(this.db, sessionId));
-    this.db.prepare('INSERT INTO remote_sync(local_id,session_id) VALUES (?,?)').run(sessionId, randomUUID());
-    this.markProjectionDirty(sessionId);
+    if (!isCloudSyncExcludedSession(this.db, sessionId)) {
+      this.publicationOrigins.associate(RemotePublicationKind.Session, sessionId, owner, hasNoRemotePublicationAuthority(this.db, sessionId));
+      this.db.prepare('INSERT INTO remote_sync(local_id,session_id) VALUES (?,?)').run(sessionId, randomUUID());
+      this.markProjectionDirty(sessionId);
+    }
   }
   /** True when a session is locally isolated to `actor` (created while cloud sync was off) and not opted into cloud sync. */
   isLocalOnlyOwned(sessionId: string, actor: RemoteOwner | null): boolean {
@@ -1181,12 +1251,16 @@ export class RemoteStore {
       && record.ownership_status === 'confirmed'
       && record.owner_user_id === actor.userId
       && record.owner_scope_key === actor.scopeKey
-      && !this.sync(sessionId),
+      && !this.sync(sessionId)
+      && !isCloudSyncExcludedSession(this.db, sessionId),
     );
   }
   /** Opt an already-owned local-only session into cloud sync without altering its account ownership record. */
   enableCloudSyncForOwned(sessionId: string, owner: RemoteOwner): void {
     if (!this.db.inTransaction || this.depth === 0) throw new Error('Cloud sync opt-in requires a trusted session transaction');
+    if (isCloudSyncExcludedSession(this.db, sessionId)) {
+      throw new Error('Automation sessions are excluded from cloud sync');
+    }
     if (!this.db.prepare('SELECT 1 FROM cowork_sessions WHERE id=?').get(sessionId)
       || !this.isLocalOnlyOwned(sessionId, owner)) {
       throw new Error('Only local-only sessions owned by the current account can enable cloud sync');
@@ -1234,7 +1308,9 @@ export class RemoteStore {
   assignNew(sessionId: string, owner: RemoteOwner | null, source: string, parentId?: string, publicationSourceId?: string, syncEnabled = true): void {
     if (owner && (!this.db.inTransaction || this.depth === 0)) throw new Error('Ownership must be recorded in the creation transaction');
     if (source === 'bound_automation') this.publicationOrigins.inheritAutomationSession(sessionId, publicationSourceId, owner);
-    else if (!owner || syncEnabled) this.publicationOrigins.capture(RemotePublicationKind.Session, sessionId, owner, parentId);
+    else if (!owner || syncEnabled || isCloudSyncExcludedSession(this.db, sessionId)) {
+      this.publicationOrigins.capture(RemotePublicationKind.Session, sessionId, owner, parentId);
+    }
     if (!owner) return;
     this.db.prepare('INSERT INTO cowork_session_ownership VALUES (?,?,?,?,?,?)').run(sessionId, owner.userId, owner.scopeKey, 'confirmed', source, Date.now());
     this.signOwnership(sessionId, owner);
@@ -1334,8 +1410,7 @@ export class RemoteStore {
   }
   /** Atomic execution identity; this accessor never opens or decodes a history projection. */
   controlBinding(sessionId: string): CoreRemoteBinding | null {
-    return this.db.prepare('SELECT local_id,session_id,device_id,sync_environment,migration_frozen FROM remote_sync WHERE local_id=?')
-      .get(sessionId) as CoreRemoteBinding || null;
+    return this.controlBindingStmt.get(sessionId) as CoreRemoteBinding || null;
   }
   controlBindings(owner: RemoteOwner, limit?: number, offset = 0, order: 'identity' | 'recent' = 'identity'): CoreRemoteBinding[] {
     const bounded = limit !== undefined;
@@ -1347,7 +1422,7 @@ export class RemoteStore {
       WHERE o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed' ORDER BY ${useRecent ? 'CASE WHEN c.id IS NULL THEN 1 ELSE 0 END DESC, COALESCE(c.updated_at,0) DESC,' : ''} s.local_id ${bounded ? 'LIMIT ? OFFSET ?' : ''}`)
       .all(owner.userId, owner.scopeKey,...(bounded ? [size,skip] : [])) as CoreRemoteBinding[];
   }
-  sync(sessionId: string): SyncRow | null { return this.db.prepare('SELECT * FROM remote_sync WHERE local_id=?').get(sessionId) as SyncRow || null; }
+  sync(sessionId: string): SyncRow | null { return this.syncStmt.get(sessionId) as SyncRow || null; }
   sessions(owner: RemoteOwner): SyncRow[] {
     return this.db.prepare(`SELECT s.* FROM remote_sync s JOIN cowork_session_ownership o ON o.session_id=s.local_id
       WHERE o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed'`).all(owner.userId, owner.scopeKey) as SyncRow[];
@@ -1398,7 +1473,7 @@ export class RemoteStore {
         || samePersistedRemoteEnvironment(this, { owner, deviceId: row.device_id }, row.sync_environment, deleted.environment));
   }
   isSyncClosed(sessionId: string): boolean {
-    if (this.db.prepare("SELECT 1 FROM remote_state WHERE key='localGcDeleted:'||?").get(sessionId)
+    if (this.hasStateKey(`localGcDeleted:${sessionId}`)
       && isRemoteDeletionSettled(this, sessionId)) return true;
     return this.isExecutionDeletionClosed(sessionId);
   }
@@ -1562,6 +1637,41 @@ export class RemoteStore {
           LocalDispatchPhase.Prepared, payloadHash(this.owner(sessionId))).changes;
       if (changed !== 1) return false;
       this.updateRun(sessionId, 'interrupted');
+      return true;
+    });
+  }
+  /** Settles a local desktop reservation from a prior boot that provably never crossed beforeDispatch. */
+  settlePriorUndispatchedLocalRun(sessionId: string, runId: string): boolean {
+    return this.transaction(() => {
+      if (!this.hasCompleteExecutionHistory()) return false;
+      const run = this.run(sessionId);
+      if (!run || run.runId !== runId || run.status !== RemoteRunStatus.Reconciling) return false;
+      if (
+        this.get(`runCommand:${sessionId}`) !== null
+        || this.get(`inputFence:${sessionId}`) !== null
+        || this.get(`pendingRunStop:${sessionId}`) !== null
+        || this.get(`desktopStop:${sessionId}`) !== null
+      ) {
+        return false;
+      }
+      const binding = this.get<PersistedGatewayRunBinding>(`gatewayRun:${sessionId}`);
+      if (classifyPersistedRunBinding(binding, runId) !== LegacyRunClassification.MissingGatewayBinding) {
+        return false;
+      }
+      const changed = this.db.prepare(
+        `UPDATE local_execution_dispatch SET phase=?,version=version+1
+          WHERE session_id=? AND run_id=? AND boot_id<>? AND origin=? AND phase=? AND version=1 AND owner_hash=?`,
+      ).run(
+        LocalDispatchPhase.NotDispatched,
+        sessionId,
+        runId,
+        this.dispatchBootId,
+        LocalDispatchOrigin.Local,
+        LocalDispatchPhase.Prepared,
+        payloadHash(this.owner(sessionId)),
+      ).changes;
+      if (changed !== 1) return false;
+      this.updateRun(sessionId, RemoteRunStatus.Interrupted);
       return true;
     });
   }
@@ -1849,7 +1959,7 @@ export class RemoteStore {
     const deferred: Array<{ key: string; record: ProjectionRecord }> = [];
     const recordState = (key: string, record: ProjectionRecord): void => { if (deferTerminal) deferred.push({ key, record }); else this.record(sessionId, key, record); };
     const summary = fitExpertSessionPreview({
-      sessionId: this.sync(sessionId)?.session_id, title: shortName(publicText(s.title)), origin: this.get(`origin:${sessionId}`) || 'desktop',
+      sessionId: this.sync(sessionId)?.session_id, title: syncedSessionTitle(publicText(s.title), Boolean(s.parent_session_id?.trim())), origin: this.get(`origin:${sessionId}`) || 'desktop',
       workspaceId: this.get(`workspace:${sessionId}`), preview: summaryOnly ? redactReplyText(JSON.parse(previous!.record_json).payload.session.preview || '') : preview(publicText(latestText)), createdAt: iso(s.created_at), updatedAt: iso(s.updated_at),
       ...(this.deletionProjectionSupported ? { deletionGuard: this.deletionGuard(sessionId) } : {}),
       localStatus: s.status, controlVersion: this.controlVersion(sessionId), run,
@@ -1904,7 +2014,7 @@ export class RemoteStore {
       const toolName = shortName(metadata.toolName || knownTool?.name || 'tool');
       const blocks: any[] = this.replyProjectionSupported ? replyBlocks({ ...m, content }, metadata, isTool ? toolName : undefined)
         : isTool ? [{ type: 'tool', toolCallId: toolId }] : [{ type: m.type === 'user' ? 'text' : 'markdown', text: content }];
-      if (m.type === 'user' && this.replyProjectionSupported) content = blocks[0]?.text || content;
+      if (m.type === 'user' && this.replyProjectionSupported) content = blocks.map(block => block.text).filter(Boolean).join('\n\n') || content;
       if (m.type === 'user' && inputRun) {
         for (const [index, asset] of inputRun.input.attachments.entries()) {
           if (foreignHistory && ownDesktopInput?.attachments.some(source => source.preparedSource?.attachmentIndex === index)) continue;

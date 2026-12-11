@@ -113,3 +113,87 @@ it.each(['ready', 'switched again', 'failed', 'disabled'] as const)(
     } finally { finish(); fence.dispose(); }
   },
 );
+
+it.each([
+  [RemoteInitializationFailure.DependencyUnavailable, true],
+  [RemoteInitializationFailure.SecureStorageUnavailable, true],
+  [RemoteInitializationFailure.LocalStorageUnavailable, true],
+  [RemoteInitializationFailure.IdentityUnreadable, false],
+  [RemoteInitializationFailure.IdentityInvalid, false],
+] as const)('passes manual=%s when enabling after %s', async (initializationFailure, expectedManual) => {
+  handle.mockClear();
+  const frame = {};
+  const sender = { isDestroyed: () => false, mainFrame: frame };
+  const event = { sender, senderFrame: frame };
+  const epoch = 'epoch-1';
+  const configure = vi.fn(async () => {});
+  const bridge = vi.fn((_manual?: boolean) => ({ configure }));
+  const state = { enabled: false, initializationFailure };
+  registerRemoteHandlers({
+    sender: () => sender,
+    owner: () => ({ userId: 'A', scopeKey: 'personal' }),
+    epoch: () => epoch,
+    bridge,
+    recoverForEnable: vi.fn(),
+    state: () => state,
+    controller: () => ({ state: () => state, notify: vi.fn(), restoreKeepAwake: vi.fn() }),
+    sampleDisplay: vi.fn(),
+    disable: vi.fn(),
+    retryAccount: vi.fn(async () => {}),
+  } as unknown as Parameters<typeof registerRemoteHandlers>[0]);
+  const submit = handle.mock.calls.find(([name]) => name === RemoteIpc.Configure)![1];
+  await submit(event, { cloudSyncEnabled: true, remoteControlEnabled: true, expectedAccountEpoch: epoch });
+  expect(bridge).toHaveBeenCalledExactlyOnceWith(expectedManual);
+  expect(configure).toHaveBeenCalledOnce();
+});
+
+it('invokes onCloudSyncEnabled only on false->true cloud sync transition when not in recoveryNewTasksOnly', async () => {
+  handle.mockClear();
+  const frame = {};
+  const sender = { isDestroyed: () => false, mainFrame: frame };
+  const event = { sender, senderFrame: frame };
+  const epoch = 'epoch-1';
+  const owner = { userId: 'A', scopeKey: 'personal' };
+  let currentState: Record<string, unknown> = {
+    accountEpoch: epoch,
+    enabled: false,
+    cloudSyncEnabled: false,
+    remoteControlEnabled: false,
+    recoveryNewTasksOnly: false,
+  };
+  const onCloudSyncEnabled = vi.fn();
+  const configure = vi.fn(async (changes: { cloudSyncEnabled?: boolean; enabled?: boolean; retry?: boolean }) => {
+    if (changes.cloudSyncEnabled !== undefined || changes.enabled !== undefined) {
+      const next = Boolean(changes.cloudSyncEnabled ?? changes.enabled);
+      currentState = { ...currentState, enabled: next, cloudSyncEnabled: next };
+    }
+    return currentState;
+  });
+  registerRemoteHandlers({
+    sender: () => sender,
+    owner: () => owner,
+    epoch: () => epoch,
+    state: () => currentState,
+    controller: () => ({ state: () => currentState, notify: vi.fn(), restoreKeepAwake: vi.fn() }),
+    bridge: () => ({ configure }),
+    recoverForEnable: vi.fn(),
+    sampleDisplay: vi.fn(),
+    disable: vi.fn(),
+    retryAccount: vi.fn(async () => {}),
+    onCloudSyncEnabled,
+  } as unknown as Parameters<typeof registerRemoteHandlers>[0]);
+  const submit = handle.mock.calls.find(([name]) => name === RemoteIpc.Configure)![1];
+
+  // false -> true fires onCloudSyncEnabled once
+  await submit(event, { cloudSyncEnabled: true, expectedAccountEpoch: epoch });
+  expect(onCloudSyncEnabled).toHaveBeenCalledExactlyOnceWith(owner);
+
+  // retry while already enabled does not re-fire
+  await submit(event, { retry: true, expectedAccountEpoch: epoch });
+  expect(onCloudSyncEnabled).toHaveBeenCalledTimes(1);
+
+  // recoveryNewTasksOnly suppresses auto-restore
+  currentState = { ...currentState, enabled: false, cloudSyncEnabled: false, recoveryNewTasksOnly: true };
+  await submit(event, { cloudSyncEnabled: true, expectedAccountEpoch: epoch });
+  expect(onCloudSyncEnabled).toHaveBeenCalledTimes(1);
+});

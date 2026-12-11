@@ -29,7 +29,7 @@ enum HomeAttachmentPolicy {
 
 enum HomeAttachment: Identifiable {
     case image(id: UUID, image: UIImage)
-    case file(id: UUID, url: URL, name: String? = nil, mimeType: String? = nil, ownedFile: PhotoVideoFile? = nil)
+    case file(id: UUID, url: URL, name: String? = nil, mimeType: String? = nil, ownedFile: OwnedAttachmentFile? = nil)
 
     var id: UUID {
         switch self {
@@ -42,6 +42,11 @@ enum HomeAttachment: Identifiable {
         case .image: return L10n.source("图片")
         case .file(_, let url, let name, _, _): return name ?? url.lastPathComponent
         }
+    }
+
+    static func verifiedVideo(from url: URL) async -> HomeAttachment? {
+        guard let file = await WrappedVideoFile.resolve(url, name: url.lastPathComponent) else { return nil }
+        return .file(id: UUID(), url: file.url, name: file.url.lastPathComponent, mimeType: file.mimeType, ownedFile: file)
     }
 
     func cloudFileMetadata() throws -> (name: String, bytes: Int64) {
@@ -202,6 +207,7 @@ private struct HomeMainContent: View {
     @State private var preparingDesktopAttachments = false
     @State private var preparingCloudIdentity: UUID?
     @State private var statusBannerHighlightToken = 0
+    @State private var retryBannerAvailability: RemoteDesktopHomeAvailability?
 
     private var isPreparingAttachments: Bool {
         preparingDesktopAttachments || preparingCloudIdentity == cloud.identityGeneration
@@ -215,9 +221,10 @@ private struct HomeMainContent: View {
         remoteSessionsViewModel.homeDesktopAvailability
     }
 
-    private var showsDesktopStatusBanner: Bool {
-        guard isLoggedIn, !cloud.isCloud, !awaitingCloudInitialTarget else { return false }
-        return desktopAvailability.showsStatusBanner
+    private var desktopBannerAvailability: RemoteDesktopHomeAvailability? {
+        guard isLoggedIn, !cloud.isCloud, !awaitingCloudInitialTarget else { return nil }
+        if desktopAvailability == .loading { return retryBannerAvailability }
+        return desktopAvailability.showsStatusBanner ? desktopAvailability : nil
     }
 
     private var desktopInputLockedPlaceholder: String? {
@@ -320,12 +327,12 @@ private struct HomeMainContent: View {
                     let canSwitchAgent = selectedDevice.map {
                         remoteSessionsViewModel.supportsAgentSelection(on: $0)
                     } ?? false
-                    if self.showsDesktopStatusBanner {
+                    if let bannerAvailability = self.desktopBannerAvailability {
                         HomeDesktopStatusBanner(
-                            availability: self.desktopAvailability,
+                            availability: bannerAvailability,
                             hasCloudOption: self.hasCloudSwitchOption,
                             hasOtherOnlineDesktop: self.remoteSessionsViewModel.hasOtherAvailableDesktop,
-                            isRetrying: self.remoteSessionsViewModel.isRefreshingDesktopStatus,
+                            isRetrying: self.remoteSessionsViewModel.isRefreshingDesktopStatus || self.desktopAvailability == .loading,
                             highlightToken: self.statusBannerHighlightToken,
                             onSwitch: self.hasAnySwitchOption ? self.openDevices : nil,
                             onConnect: self.openConnectComputer ?? self.openDevices,
@@ -390,6 +397,7 @@ private struct HomeMainContent: View {
                         .modifier(HomeKeyboardDismissArea())
                 }
             }
+            .lobsterReadingWidth()
             .lobsterTopBar { self.header }
             .lobsterDuoPageInset()
             .allowsHitTesting(!isAttachmentMenuPresented)
@@ -505,7 +513,10 @@ private struct HomeMainContent: View {
             os_log("Home new task composer reset", log: AppLog.renderer, type: .info)
         }
         .onChange(of: isLoggedIn) { loggedIn in
-            if !loggedIn { activeConfigurationPicker = nil }
+            if !loggedIn {
+                activeConfigurationPicker = nil
+                retryBannerAvailability = nil
+            }
         }
         .onAppear { refreshHomeFallbackMetadata() }
         .onChange(of: remoteSessionsViewModel.selectedCreateDevice?.deviceId) { _ in
@@ -515,6 +526,7 @@ private struct HomeMainContent: View {
             }
         }
         .onChange(of: desktopAvailability) { next in
+            if next != .loading { retryBannerAvailability = nil }
             if !next.canSendTask,
                activeConfigurationPicker == .agent || activeConfigurationPicker == .model {
                 activeConfigurationPicker = nil
@@ -996,6 +1008,7 @@ private struct HomeMainContent: View {
     }
 
     private func retryDesktopStatus() {
+        let previousAvailability = desktopAvailability
         LobsterHaptics.play(.selectionChanged)
         let targetDeviceId = remoteSessionsViewModel.selectedCreateDevice?.deviceId
         remoteSessionsViewModel.refreshDesktopStatus(for: targetDeviceId) { outcome in
@@ -1015,6 +1028,8 @@ private struct HomeMainContent: View {
                 Toast(text: message ?? L10n.text("home.desktopStatus.toast.stillUnavailable"), duration: 2.0).show()
             }
         }
+        // A retry without a session context restarts bootstrap synchronously.
+        if desktopAvailability == .loading { retryBannerAvailability = previousAvailability }
     }
 
     private var headerAgent: HomeActiveAgentInfo {
@@ -1454,7 +1469,7 @@ private struct HomeDesktopStatusBanner: View {
                     .padding(.vertical, 6)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(LobsterScalePressStyle())
+                .buttonStyle(LobsterScalePressStyle(scale: 1))
                 .disabled(isRetrying)
                 .accessibilityLabel(Text(isRetrying
                     ? L10n.source("检查中…")
@@ -4999,7 +5014,7 @@ private struct AttachmentPreviewStrip: View {
 
 /// Owns the copy made before NSItemProvider removes its temporary representation.
 /// Attachment snapshots retain this owner until staging finishes, even after removal from the UI.
-final class PhotoVideoFile {
+final class PhotoVideoFile: OwnedAttachmentFile {
     let url: URL
     private let directory: URL
 
@@ -5030,7 +5045,7 @@ final class PhotoVideoFile {
 final class PhotoLibraryImport {
     enum Item {
         case image(UIImage)
-        case video(PhotoVideoFile)
+        case video(OwnedAttachmentFile)
     }
     private var generation = UUID()
     private var progress: Progress?
@@ -5101,7 +5116,17 @@ final class PhotoLibraryImport {
                     receive(nil)
                     return
                 }
-                receive(.video(file))
+                if WrappedVideoFile.candidate(file.url.lastPathComponent) != nil {
+                    Task {
+                        if let verified = await WrappedVideoFile.resolve(file.url, name: file.url.lastPathComponent) {
+                            receive(.video(verified))
+                        } else {
+                            receive(nil)
+                        }
+                    }
+                } else {
+                    receive(.video(file))
+                }
             }
         } else if provider.canLoadObject(ofClass: UIImage.self) {
             progress = provider.loadObject(ofClass: UIImage.self) { object, _ in
@@ -5348,6 +5373,20 @@ struct AttachmentPickerPresenter: UIViewControllerRepresentable {
             guard isCurrent(controller) else { return }
             if let url = urls.first {
                 let analytics = beginImport()
+                if WrappedVideoFile.candidate(url.lastPathComponent) != nil {
+                    Task { @MainActor in
+                        let verified = await HomeAttachment.verifiedVideo(from: url)
+                        guard self.isCurrent(controller) else { return }
+                        if let verified {
+                            self.parent.addVideo(verified)
+                        } else {
+                            self.parent.addFile(url)
+                        }
+                        analytics.finish(outcome: "success", fields: [.attachmentCount: "1"])
+                        self.finish(controller, outcome: "selected")
+                    }
+                    return
+                }
                 parent.addFile(url)
                 analytics.finish(outcome: "success", fields: [.attachmentCount: "1"])
             }
@@ -6371,6 +6410,7 @@ struct AgentSpaceView: View {
                         .allowsHitTesting(false)
                 }
             }
+            .lobsterReadingWidth()
             .lobsterTopBar { topHeader }
             .lobsterDuoPageInset()
             .allowsHitTesting(!isAttachmentMenuPresented)
@@ -6785,11 +6825,12 @@ struct AgentSpaceView: View {
         let previewText = cleanPreview(session.preview, title: session.title)
         return HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(session.title.isEmpty ? L10n.source("未命名会话") : session.title)
+                Text(session.displayTitle)
                     .lobsterFont(size: 15, weight: .medium)
                     .foregroundColor(LobsterTheme.Colors.titleText)
                     .lineLimit(sizeCategory.isAccessibilityCategory ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
+                    .sessionForkIndicator(session.isForked)
                 if !previewText.isEmpty {
                     Text(previewText)
                         .lobsterFont(size: 13, weight: .regular)

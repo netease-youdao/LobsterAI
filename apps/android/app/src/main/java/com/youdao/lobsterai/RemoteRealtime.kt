@@ -418,7 +418,7 @@ internal class RemoteRealtime(context: Context,
             if (!active || !ready || generation != expected) return@postDelayed
             emit("reconcile", sessionId, null)
             scheduleReconcile(expected)
-        }, ((client?.controlCapabilities?.reconcileIntervalSeconds ?: 45).coerceIn(30, 60) *
+        }, (remoteReconcileIntervalSeconds(client?.controlCapabilities?.reconcileIntervalSeconds) *
             1000L * (0.9 + Random.nextDouble() * 0.2)).toLong())
     }
 

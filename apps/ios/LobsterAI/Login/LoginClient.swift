@@ -4,6 +4,7 @@ import UIKit
 import os.log
 
 struct LoginUser {
+    var usesBrowserSession = false
     let userID: String
     let ydUserID: String?
     let phone: String?
@@ -71,6 +72,10 @@ final class UnavailableLoginProvider: LoginProviding {
         completion(true)
     }
 }
+
+#if LOBSTER_REQUIRE_ACCOUNT_LOGIN && (!canImport(LobsterNativeLogin) || REMOTE_UNIT_TESTS)
+#error("This build requires the native account provider. Install the account extension and build the app workspace.")
+#endif
 
 enum LoginProviderFactory {
     static func makeProvider() -> LoginProviding {

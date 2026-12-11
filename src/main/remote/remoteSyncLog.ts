@@ -151,7 +151,7 @@ export function remoteSyncErrorMetadata(error: unknown): Record<string, any> {
   return { code: count(value.code), httpStatus: count(value.httpStatus), reason: reason(details.reason), reasonDetail: reason(details.reasonDetail),
     requestId: remoteSyncRequestId(value.requestId) ?? remoteSyncRequestId(details.requestId),
     validation: validationMessages.has(value.message) ? value.message : null,
-    errorType: ['Error', 'RemoteApiError', 'AbortError', 'TimeoutError', 'TypeError', 'SyntaxError', 'SqliteError', 'AuthSessionRequestError', 'RemoteNetworkError'].includes(value.name) ? value.name : 'Error',
+    errorType: ['Error', 'RemoteApiError', 'AbortError', 'TimeoutError', 'TypeError', 'SyntaxError', 'SqliteError', 'AuthSessionRequestError', 'RemoteNetworkError', 'RemoteSecurityJournalError'].includes(value.name) ? value.name : 'Error',
     expectedSourceSeq: sequence(details.expectedSourceSeq), currentSourceSeq: sequence(details.currentSourceSeq),
     currentServerSeq: sequence(details.currentServerSeq), activeImportId: id(details.activeImportId), ...remoteTransportErrorMetadata(error) };
 }

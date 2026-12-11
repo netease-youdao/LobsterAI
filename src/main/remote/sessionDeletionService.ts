@@ -21,7 +21,8 @@ export class SessionDeletionService {
   private cleanupCursor = '';
   constructor(private readonly store: CoworkStore, private readonly runtime: CoworkRuntime,
     private readonly cleanup: (sessionId: string) => void, private readonly getOwner: () => RemoteOwner | null,
-    private readonly getAccountEpoch?: () => string | number) {
+    private readonly getAccountEpoch?: () => string | number,
+    private readonly reconcileSession?: (sessionId: string) => Promise<boolean>) {
     const timer = setInterval(() => {
       try {
         const rows = this.store.remote.entries<{ sessionId: string }>(CleanupPrefix, this.cleanupCursor, 10);
@@ -65,16 +66,33 @@ export class SessionDeletionService {
           // A retired pre-DSH OpenClaw reconciling run cannot be queried or stopped on DSH.
           // When not active in this runtime, allow user-initiated deletion without forging a
           // synthetic Cancelled status on the historical run record.
+          const bindingKind = currentRun
+            ? classifyPersistedRunBinding(
+              this.store.remote.get<PersistedGatewayRunBinding>(`gatewayRun:${sessionId}`),
+              currentRun.runId,
+            )
+            : null;
           const retiredOpenClaw = Boolean(
             this.runtime.isSessionActive?.(sessionId) !== true
             && currentRun?.status === RemoteRunStatus.Reconciling
-            && classifyPersistedRunBinding(
-              this.store.remote.get<PersistedGatewayRunBinding>(`gatewayRun:${sessionId}`),
-              currentRun.runId,
-            ) === LegacyRunClassification.RetiredOpenClawBinding,
+            && bindingKind === LegacyRunClassification.RetiredOpenClawBinding,
           );
-          if (!retiredOpenClaw) throw new Error(t('sessionDeletionStopUnconfirmed'));
-          continue;
+          if (retiredOpenClaw) continue;
+          if (
+            this.reconcileSession
+            && this.runtime.isSessionActive?.(sessionId) !== true
+            && currentRun?.status === RemoteRunStatus.Reconciling
+            && bindingKind === LegacyRunClassification.MissingGatewayBinding
+            && this.store.remote.get(`runCommand:${sessionId}`) === null
+          ) {
+            await this.reconcileSession(sessionId).catch(() => false);
+            assertCurrentTargets();
+            const settledRun = this.store.remote.run(sessionId);
+            if (this.runtime.isSessionActive?.(sessionId) !== true && (!settledRun || terminal.has(settledRun.status))) {
+              continue;
+            }
+          }
+          throw new Error(t('sessionDeletionStopUnconfirmed'));
         }
         if (currentRun && !terminal.has(currentRun.status)) this.store.remote.updateRun(sessionId, RemoteRunStatus.Cancelled);
       }

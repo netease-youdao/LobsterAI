@@ -61,6 +61,26 @@ import {
 } from './dshProfileManager';
 import { DshTypertClient } from './dshTypertClient';
 
+export const DshHostErrorCode = {
+  HostStopping: 'host/stopping',
+} as const;
+export type DshHostErrorCode = typeof DshHostErrorCode[keyof typeof DshHostErrorCode];
+
+export class DshHostStoppingError extends Error {
+  readonly code = DshHostErrorCode.HostStopping;
+
+  constructor(message = 'DSH host is stopping') {
+    super(message);
+    this.name = 'DshHostStoppingError';
+  }
+}
+
+export function isDshHostStoppingError(error: unknown): boolean {
+  if (error instanceof DshHostStoppingError) return true;
+  if (!error || typeof error !== 'object') return false;
+  return (error as { code?: unknown }).code === DshHostErrorCode.HostStopping;
+}
+
 export interface DshHostProviderModelSpec {
   id: string;
   name?: string;
@@ -728,6 +748,10 @@ export class DshHostManager extends EventEmitter {
     return this.phase === DshHostPhase.Ready && this.client !== null && this.child !== null;
   }
 
+  isStopping(): boolean {
+    return this.stopping || this.stopPromise !== null;
+  }
+
   getDisconnectedAt(): number | null {
     return this.disconnectedAt;
   }
@@ -796,7 +820,7 @@ export class DshHostManager extends EventEmitter {
    * callers share a single in-flight boot promise.
    */
   async start(): Promise<void> {
-    if (this.stopPromise) throw new Error('DSH host is stopping');
+    if (this.stopPromise) throw new DshHostStoppingError();
     if (this.restartPromise) return this.restartPromise;
     if (this.isReady()) return;
     if (this.startPromise) return this.startPromise;
@@ -819,7 +843,7 @@ export class DshHostManager extends EventEmitter {
   }
 
   async restart(): Promise<void> {
-    if (this.stopPromise) throw new Error('DSH host is stopping');
+    if (this.stopPromise) throw new DshHostStoppingError();
     if (this.restartPromise) return this.restartPromise;
     this.stopping = false;
     this.restartPromise = (async () => {

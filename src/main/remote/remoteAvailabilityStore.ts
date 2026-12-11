@@ -61,7 +61,42 @@ export class RemoteAvailabilityStore {
   private database: Database.Database | null = null;
   private disposed = false;
   private telemetryStorageBlocked = false;
+  private cachedStatements: {
+    db: Database.Database;
+    session: Database.Statement;
+    hasSession: Database.Statement;
+    request: Database.Statement;
+    scanPending: Database.Statement;
+    hasPendingObject: Database.Statement;
+    pendingAll: Database.Statement;
+    pendingSession: Database.Statement;
+    objectRetryAllowed: Database.Statement;
+    hasObjectFault: Database.Statement;
+    object: Database.Statement;
+  } | null = null;
   constructor(private readonly coreDatabase: string | Database.Database) {}
+  private statements() {
+    const db = this.db;
+    if (this.cachedStatements?.db === db) return this.cachedStatements;
+    this.cachedStatements = {
+      db,
+      session: db.prepare(`SELECT CASE WHEN octet_length(body)<=? THEN body
+      WHEN octet_length(body)<=? THEN CASE WHEN json_valid(body) THEN
+        CASE WHEN json_type(body,'$.records')='object' THEN json_set(body,'$.records',json('{}')) END END
+      END AS body,octet_length(body)>? AS compacted FROM availability_sessions WHERE scope=? AND local_id=?`),
+      hasSession: db.prepare('SELECT 1 FROM availability_sessions WHERE scope=? AND local_id=?'),
+      request: db.prepare('SELECT * FROM availability_requests WHERE key=?'),
+      scanPending: db.prepare('SELECT key,lane,scope,local_id,object_id,object_kind,request_hash,CASE WHEN octet_length(body)<=1048576 THEN body ELSE NULL END AS body FROM availability_requests WHERE scope=? AND lane=? AND local_id=? AND resolution_receipt IS NULL AND key>? ORDER BY key LIMIT ?'),
+      hasPendingObject: db.prepare(`SELECT 1 FROM availability_requests WHERE scope=? AND lane='live' AND local_id=?
+      AND resolution_receipt IS NULL AND (object_id IS NULL OR object_kind IS NULL OR (object_kind=? AND object_id=?)) LIMIT 1`),
+      pendingAll: db.prepare('SELECT * FROM availability_requests WHERE scope=? AND lane=? AND resolution_receipt IS NULL ORDER BY key LIMIT 32'),
+      pendingSession: db.prepare('SELECT * FROM availability_requests WHERE scope=? AND lane=? AND resolution_receipt IS NULL AND local_id=? ORDER BY key LIMIT 32'),
+      objectRetryAllowed: db.prepare('SELECT next_retry,fingerprint FROM availability_faults WHERE scope=? AND local_id=? AND object_key=?'),
+      hasObjectFault: db.prepare('SELECT 1 FROM availability_faults WHERE scope=? AND local_id=? AND object_key=?'),
+      object: db.prepare('SELECT source_revision,result FROM availability_objects WHERE scope=? AND local_id=? AND object_id=?'),
+    };
+    return this.cachedStatements;
+  }
   private migrationReady = false;
   private migrationResume: ReturnType<typeof setImmediate> | null = null;
   private ready(database: Database.Database): Database.Database {
@@ -154,15 +189,13 @@ export class RemoteAvailabilityStore {
   dispose(): void { this.disposed = true; this.close(); }
   close(): void {
     if (this.migrationResume) clearImmediate(this.migrationResume); this.migrationResume = null;
+    this.cachedStatements = null;
     this.database?.close(); this.database = null; this.migrationReady = false;
   }
   session(scope: string, localId: string): AvailabilitySession | null {
     // Recover old oversized hash caches without materializing the original JSON in JavaScript.
     // All authoritative fields and immutable requests/receipts remain untouched.
-    const row = this.db.prepare(`SELECT CASE WHEN octet_length(body)<=? THEN body
-      WHEN octet_length(body)<=? THEN CASE WHEN json_valid(body) THEN
-        CASE WHEN json_type(body,'$.records')='object' THEN json_set(body,'$.records',json('{}')) END END
-      END AS body,octet_length(body)>? AS compacted FROM availability_sessions WHERE scope=? AND local_id=?`)
+    const row = this.statements().session
       .get(RECORD_BYTES, SESSION_RECOVERY_BYTES, RECORD_BYTES, scope, localId) as { body: string | null; compacted: number } | undefined;
     if (!row) return null;
     if (row.body === null) throw new AvailabilityRecordError();
@@ -178,7 +211,7 @@ export class RemoteAvailabilityStore {
     return value as AvailabilitySession;
   }
   hasSession(scope: string, localId: string): boolean {
-    return !!this.db.prepare('SELECT 1 FROM availability_sessions WHERE scope=? AND local_id=?').get(scope, localId);
+    return !!this.statements().hasSession.get(scope, localId);
   }
   saveSession(value: AvailabilitySession): void {
     const body = stableJson({ ...value, records: boundedRecordHashes(value.records) });
@@ -201,12 +234,12 @@ export class RemoteAvailabilityStore {
     return value as AvailabilityRequest;
   }
   request(key: string): AvailabilityRequest | null {
-    const row = this.db.prepare('SELECT * FROM availability_requests WHERE key=?').get(key) as any;
+    const row = this.statements().request.get(key) as any;
     return row ? this.decodeRequest(row) : null;
   }
   scanPending(scope: string, lane: 'control' | 'live', localId: string, after = '', limit = 32): { rows: AvailabilityRequestRow[]; nextCursor: string | null } {
     const size = Math.max(1, Math.min(100, limit));
-    const raw = this.db.prepare('SELECT key,lane,scope,local_id,object_id,object_kind,request_hash,CASE WHEN octet_length(body)<=1048576 THEN body ELSE NULL END AS body FROM availability_requests WHERE scope=? AND lane=? AND local_id=? AND resolution_receipt IS NULL AND key>? ORDER BY key LIMIT ?')
+    const raw = this.statements().scanPending
       .all(scope, lane, localId, after, size) as any[];
     const rows: AvailabilityRequestRow[] = raw.map(row => {
       const identity = { key: row.key, localId: row.local_id, objectId: row.object_id, objectKind: row.object_kind };
@@ -220,8 +253,7 @@ export class RemoteAvailabilityStore {
   }
   hasPendingObject(scope: string, localId: string, objectKind: string, objectId: string): boolean {
     // Unknown identity protects this task, never every task or a falsely inferred single object.
-    return !!this.db.prepare(`SELECT 1 FROM availability_requests WHERE scope=? AND lane='live' AND local_id=?
-      AND resolution_receipt IS NULL AND (object_id IS NULL OR object_kind IS NULL OR (object_kind=? AND object_id=?)) LIMIT 1`).get(scope, localId, objectKind, objectId);
+    return !!this.statements().hasPendingObject.get(scope, localId, objectKind, objectId);
   }
   sealResolution(scope: string, localId: string, key: string, body: Record<string, unknown>): Record<string, any> {
     if (!identifier(key)) throw new AvailabilityRecordError();
@@ -252,8 +284,10 @@ export class RemoteAvailabilityStore {
   }
 
   pending(scope: string, lane: 'control' | 'live', localId?: string): AvailabilityRequest[] {
-    return (this.db.prepare(`SELECT * FROM availability_requests WHERE scope=? AND lane=? AND resolution_receipt IS NULL ${localId ? 'AND local_id=?' : ''} ORDER BY key LIMIT 32`)
-      .all(scope, lane, ...(localId ? [localId] : [])) as any[]).map(row => this.decodeRequest(row));
+    const rows = localId
+      ? this.statements().pendingSession.all(scope, lane, localId) as any[]
+      : this.statements().pendingAll.all(scope, lane) as any[];
+    return rows.map(row => this.decodeRequest(row));
   }
   saveRequest(value: AvailabilityRequest): AvailabilityRequest {
     const previous = this.request(value.key);
@@ -340,8 +374,11 @@ export class RemoteAvailabilityStore {
     })();
   }
   objectRetryAllowed(scope: string, localId: string, objectKey: string, now = Date.now(), fingerprint?: string): boolean {
-    const row = this.db.prepare('SELECT next_retry,fingerprint FROM availability_faults WHERE scope=? AND local_id=? AND object_key=?').get(scope, localId, objectKey) as { next_retry: number; fingerprint: string } | undefined;
+    const row = this.statements().objectRetryAllowed.get(scope, localId, objectKey) as { next_retry: number; fingerprint: string } | undefined;
     return !row || row.next_retry <= now || fingerprint !== undefined && row.fingerprint !== fingerprint;
+  }
+  hasObjectFault(scope: string, localId: string, objectKey: string): boolean {
+    return !!this.statements().hasObjectFault.get(scope, localId, objectKey);
   }
   objectFault(scope: string, localId: string, objectKey: string, fingerprint: string, now = Date.now()): void {
     const previous = this.db.prepare('SELECT * FROM availability_faults WHERE scope=? AND local_id=? AND object_key=?').get(scope, localId, objectKey) as any;
@@ -380,7 +417,7 @@ export class RemoteAvailabilityStore {
     return true;
   }
   object(scope: string, localId: string, objectId: string): { sourceRevision: string; result: Record<string, any> } | null {
-    const row = this.db.prepare('SELECT source_revision,result FROM availability_objects WHERE scope=? AND local_id=? AND object_id=?').get(scope, localId, objectId) as { source_revision: string; result: string } | undefined;
+    const row = this.statements().object.get(scope, localId, objectId) as { source_revision: string; result: string } | undefined;
     return row ? { sourceRevision: row.source_revision, result: JSON.parse(row.result) } : null;
   }
   /** Local inspection evidence never changes a sealed publication or a source revision. */

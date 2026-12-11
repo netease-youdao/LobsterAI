@@ -22,7 +22,7 @@ import kotlinx.coroutines.delay
 
 @Composable
 internal fun RemoteDeviceDownloadCard(language: AppLanguage, compact: Boolean = false, loading: Boolean = false,
-    onCheck: (() -> Unit)? = null) {
+    checkEnabled: Boolean = true, onCheck: (() -> Unit)? = null) {
     fun t(value: String) = L10n.source(value, language)
     val context = LocalContext.current
     val view = LocalView.current
@@ -103,7 +103,7 @@ internal fun RemoteDeviceDownloadCard(language: AppLanguage, compact: Boolean = 
                 }
             }
             if (onCheck != null) RemoteDeviceButton(t(if (loading) "正在检测电脑…" else "我已开启，检查连接"),
-                RemoteDeviceButtonStyle.SECONDARY, Modifier.fillMaxWidth(), enabled = !loading, onClick = onCheck)
+                RemoteDeviceButtonStyle.SECONDARY, Modifier.fillMaxWidth(), enabled = !loading && checkEnabled, onClick = onCheck)
         }
     }
     BoxWithConstraints(Modifier.fillMaxWidth()) {

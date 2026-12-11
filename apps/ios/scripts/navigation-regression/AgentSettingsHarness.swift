@@ -18,6 +18,9 @@ enum RemoteSyncDiagnostics {
 /// Uses the production settings view and asynchronous reader with deterministic wire data.
 struct AgentSettingsBackHarness: View {
     @State private var presented = false
+    @State private var savedValues: [RemoteAgentSettingsSection: [String: Any]] = [:]
+    @State private var pendingReceipt: (() -> Void)?
+    @State private var readbackTimeouts = 0
     @State private var capabilityChecks = 0
     @StateObject private var conversation = RemoteSettingsConversation()
     @State private var defaultsRevision = 0
@@ -79,6 +82,15 @@ struct AgentSettingsBackHarness: View {
             """
             reply(Result { try JSONDecoder().decode(RemoteAgentSettingsCapabilities.self, from: Data(payload.utf8)) })
         }, read: { request, reply in
+            if savedValues[request.section] != nil, readbackTimeouts > 0 {
+                readbackTimeouts -= 1
+                if let status = ProcessInfo.processInfo.environment["SETTINGS_READBACK_HTTP"].flatMap(Int.init) {
+                    reply(.failure(RemoteAgentSettingsFailure(reason: "UNKNOWN", httpStatus: status)))
+                } else {
+                    reply(.failure(RemoteAgentSettingsFailure(reason: "TIMEOUT")))
+                }
+                return
+            }
             var value: [String: Any]
             switch request.section {
             case .model:
@@ -125,8 +137,11 @@ struct AgentSettingsBackHarness: View {
                     value.removeValue(forKey: "requiresLocalCleanup")
                 }
             }
-            let revision = conversation.revision(for: request.section) ?? "r1"
-            if revision == "r2" { value = ["text": "这是本次对话修改后保存的助手身份。"] }
+            var revision = conversation.revision(for: request.section) ?? "r1"
+            if let saved = savedValues[request.section] {
+                value.merge(saved) { _, new in new }
+                revision = "r2"
+            } else if revision == "r2" { value = ["text": "这是本次对话修改后保存的助手身份。"] }
             var result: [String: Any] = ["revision": revision, "value": value, "documentState": "present", "readAt": "2026-11-06T09:00:00Z"]
             if ProcessInfo.processInfo.arguments.contains("--settings-expired-result") {
                 result["expiresAt"] = "2026-11-06T08:59:59Z"
@@ -155,10 +170,22 @@ struct AgentSettingsBackHarness: View {
                     reply(.failure(RemoteAgentSettingsFailure(reason: "SETTINGS_REVISION_CONFLICT", httpStatus: 409)))
                     return
                 }
+                switch request.value {
+                case let .model(ref, version, thinking):
+                    savedValues[.model] = ["modelRef": ref, "modelVersion": version, "thinkingLevel": thinking as Any? ?? NSNull()]
+                case let .collaboration(selected):
+                    savedValues[.collaboration] = ["selected": selected.map { ["agentId": $0.agentId, "agentVersion": $0.agentVersion] }]
+                }
+                readbackTimeouts = Int(ProcessInfo.processInfo.environment["SETTINGS_READBACK_TIMEOUTS"] ?? "") ?? 0
                 let operation: [String: Any] = ["operationId": request.operationId, "type": "update",
                     "section": request.section.rawValue, "status": "applied",
                     "result": ["revision": "r2", "effect": "future_safe_boundary"]]
-                reply(Result { try JSONDecoder().decode(RemoteAgentSettingsOperation.self, from: JSONSerialization.data(withJSONObject: operation)) })
+                let receipt = { reply(Result { try JSONDecoder().decode(RemoteAgentSettingsOperation.self, from: JSONSerialization.data(withJSONObject: operation)) }) }
+                if ProcessInfo.processInfo.arguments.contains("--settings-receipt-after-navigation") {
+                    pendingReceipt = receipt
+                } else {
+                    receipt()
+                }
             }
         }
         return reader
@@ -179,7 +206,12 @@ struct AgentSettingsBackHarness: View {
                                   owner: "navigation-regression", candidates: catalog, models: models,
                                   deviceName: "MacBook Pro", deviceOnline: true,
                                   reader: reader, conversation: conversation,
-                                  observeConversation: { _ in }) { withAnimation(.easeOut(duration: 0.22)) { presented = false } }
+                                  observeConversation: { _ in }, onDetailPresentationChanged: { visible in
+                                      if visible, let receipt = pendingReceipt {
+                                          pendingReceipt = nil
+                                          receipt()
+                                      }
+                                  }) { withAnimation(.easeOut(duration: 0.22)) { presented = false } }
                     // Reproduce the stale SwiftUI phase seen under the production UIKit host.
                     .environment(\.scenePhase, .background)
                     .transition(.lobsterPage)

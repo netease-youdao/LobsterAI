@@ -770,7 +770,7 @@ describe('OwnershipBatchAssociationService', () => {
     expect(recentPreview).toMatchObject({
       eligible: true,
       eligibleSessionCount: 1,
-      eligibleAgentCount: 1, // writer elevated without pulling w-old!
+      eligibleAgentCount: 2, // writer + empty-agent elevated in personal space without pulling w-old!
     });
     const recentResult = await f.service.commitBatch({
       planId: recentPreview.planId,
@@ -779,10 +779,11 @@ describe('OwnershipBatchAssociationService', () => {
       requestId: 'req-recent-scoped-agent',
     });
     expect(recentResult.committedSessionIds).toEqual(['w-recent']);
-    expect(recentResult.committedAgentIds).toEqual(['writer']);
+    expect(recentResult.committedAgentIds.sort()).toEqual(['empty-agent', 'writer']);
     expect(f.remote.owner('w-recent')).toEqual(alicePersonal);
     expect(f.remote.owner('w-old')).toBeNull();
     expect(f.agentOwnership.get('writer')?.ownerKind).toBe(AgentOwnerKind.Owned);
+    expect(f.agentOwnership.get('empty-agent')?.ownerKind).toBe(AgentOwnerKind.Owned);
 
     // Partial Selected scope with a second custom agent: selecting 1 of 2 tasks elevates the agent without pulling the 2nd task
     f.agentOwnership.transaction(() => {
@@ -1057,9 +1058,11 @@ it.each([RetainedImPlatform.Feishu, RetainedImPlatform.WeCom, RetainedImPlatform
     expect(sendReply).toHaveBeenCalledTimes(1);
 
     const plan = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
-    const result = await f.service.commitBatch({ planId: plan.planId, planVersion: plan.planVersion,
-      accountGeneration: plan.accountGeneration, requestId: 'claim-im-history' });
-    expect(result.committedSessionIds).toContain(sessionId);
+    expect(plan.eligibleSessionCount).toBe(0);
+    f.remote.transaction(() => {
+      f.remote.associateHistorical(sessionId, alicePersonal, Date.now(), OWNERSHIP_BATCH_SOURCE);
+    });
+    expect(f.remote.sync(sessionId)).toBeNull();
     for (actor of [bobPersonal, aliceEnterprise, null]) await handler.enqueue(event);
     expect(runtime.continueSession).toHaveBeenCalledTimes(1);
     actor = alicePersonal;
@@ -1113,13 +1116,11 @@ it.each([
     };
 
     const plan = await f.service.previewBatch({ scope: OwnershipBatchScope.AllLegacy });
-    const result = await f.service.commitBatch({
-      planId: plan.planId,
-      planVersion: plan.planVersion,
-      accountGeneration: plan.accountGeneration,
-      requestId: `claim-im-command-${platform}`,
+    expect(plan.eligibleSessionCount).toBe(0);
+    f.remote.transaction(() => {
+      f.remote.associateHistorical(sessionId, alicePersonal, Date.now(), OWNERSHIP_BATCH_SOURCE);
     });
-    expect(result.committedSessionIds).toContain(sessionId);
+    expect(f.remote.sync(sessionId)).toBeNull();
     expect(f.remote.sourceOwner(imAutomationSourceId(platform, 'bot'))).toBeNull();
 
     let actor: RemoteOwner | null = alicePersonal;
@@ -1303,5 +1304,185 @@ describe('legacy reconciling runs and delegation-source idle attribution', () =>
         blockingAgentId: AgentId.Main,
       }),
     ]));
+  });
+
+  it('supports Recent7Days scope, computes recent7DaysSessionCount, and excludes scheduled and IM sessions', async () => {
+    const day = 24 * 60 * 60 * 1000;
+    const now = 1_800_000_000_000;
+    const f = createFixture();
+    f.db.exec(`CREATE TABLE IF NOT EXISTS im_session_mappings(
+      im_conversation_id TEXT NOT NULL, platform TEXT NOT NULL, cowork_session_id TEXT NOT NULL, agent_id TEXT NOT NULL DEFAULT 'main',
+      PRIMARY KEY(im_conversation_id, platform, agent_id)
+    )`);
+    f.createSession('recent-3d', { updatedAt: now - 3 * day });
+    f.createSession('recent-15d', { updatedAt: now - 15 * day });
+    f.createSession('old-45d', { updatedAt: now - 45 * day });
+    f.createSession('cron-session', { updatedAt: now - 1 * day });
+    f.createSession('im-session', { updatedAt: now - 1 * day });
+    f.db.exec('ALTER TABLE cowork_sessions ADD COLUMN scheduled_task_id TEXT');
+    f.remote.transaction(() => {
+      f.db.prepare("UPDATE cowork_sessions SET scheduled_task_id='daily-job' WHERE id='cron-session'").run();
+    });
+    f.db.prepare("INSERT INTO im_session_mappings VALUES ('c','popo:b','im-session','main')").run();
+
+    const summary = await f.service.getLegacySummary();
+    expect(summary.unassociatedSessionCount).toBe(3);
+    expect(summary.recent7DaysSessionCount).toBe(1);
+    expect(summary.recent30DaysSessionCount).toBe(2);
+
+    const preview7d = await f.service.previewBatch({ scope: OwnershipBatchScope.Recent7Days, includeItems: true });
+    expect(preview7d.eligible).toBe(true);
+    expect(preview7d.eligibleSessionCount).toBe(1);
+    expect(preview7d.groups?.[0]?.tasks.map(t => t.id)).toEqual(['recent-3d']);
+
+    const committed = await f.service.commitBatch({
+      planId: preview7d.planId,
+      planVersion: preview7d.planVersion,
+      accountGeneration: preview7d.accountGeneration,
+      requestId: 'commit-recent-7d',
+    });
+    expect(committed.committedSessionIds).toEqual(['recent-3d']);
+    expect(f.remote.sync('recent-3d')).not.toBeNull();
+    expect(f.remote.sync('recent-15d')).toBeNull();
+    expect(f.remote.sync('cron-session')).toBeNull();
+    expect(f.remote.sync('im-session')).toBeNull();
+  });
+
+  it('supports AgentsOnly scope in personal and enterprise spaces without pulling legacy tasks', async () => {
+    const f = createFixture();
+    f.agentOwnership.transaction(() => {
+      f.db.prepare("INSERT INTO agents VALUES('corp-owned', 'Corp Owned', 1, 1, '[]')").run();
+      f.agentOwnership.assignNew('corp-owned', aliceEnterprise, { syncEnabled: false });
+      f.db.prepare("INSERT INTO agents VALUES('personal-owned', 'Personal Owned', 1, 1, '[]')").run();
+      f.agentOwnership.assignNew('personal-owned', alicePersonal, { syncEnabled: false });
+    });
+    f.createSession('w-old', { agentId: 'writer', updatedAt: f.getNow() - 60 * 86_400_000 });
+    f.createSession('corp-old', { agentId: 'corp-owned', updatedAt: f.getNow() - 60 * 86_400_000 });
+
+    // Enterprise space: default AgentsOnly syncs ONLY enterprise-owned agents, leaving anonymous agents untouched
+    f.setActor({ owner: aliceEnterprise, generation: 'gen-ent', scopeLabel: 'Enterprise', isEnterpriseScope: true });
+    const entSummary = await f.service.getLegacySummary();
+    expect(entSummary).toMatchObject({
+      isEnterpriseScope: true,
+      syncableLocalOnlyOwnedAgentCount: 1,
+      syncableAnonymousAgentCount: 2,
+      syncableAgentCount: 3,
+    });
+
+    const entAgentsOnly = await f.service.previewBatch({ scope: OwnershipBatchScope.AgentsOnly, includeItems: false });
+    expect(entAgentsOnly).toMatchObject({
+      eligible: true,
+      eligibleSessionCount: 0,
+      eligibleAgentCount: 1,
+    });
+    const entCommit = await f.service.commitBatch({
+      planId: entAgentsOnly.planId,
+      planVersion: entAgentsOnly.planVersion,
+      accountGeneration: entAgentsOnly.accountGeneration,
+      requestId: 'req-ent-agents-only',
+    });
+    expect(entCommit.committedAgentIds).toEqual(['corp-owned']);
+    expect(entCommit.committedSessionIds).toEqual([]);
+    expect(f.agentOwnership.get('corp-owned')?.cloudSyncEnabled).toBe(true);
+    expect(f.agentOwnership.get('writer')?.ownerKind).toBe(AgentOwnerKind.Anonymous);
+    expect(f.agentOwnership.get('empty-agent')?.ownerKind).toBe(AgentOwnerKind.Anonymous);
+    expect(f.remote.owner('corp-old')).toBeNull();
+
+    // Enterprise space Recent7Days does NOT swallow unrelated anonymous agents when includeAnonymousAgents is not set
+    const entRecent7d = await f.service.previewBatch({ scope: OwnershipBatchScope.Recent7Days, includeItems: false });
+    expect(entRecent7d.eligible).toBe(false);
+    expect(entRecent7d.eligibleAgentCount).toBe(0);
+
+    // Enterprise space explicit includeAnonymousAgents=true opts anonymous agents in without pulling their old tasks
+    const entWithAnon = await f.service.previewBatch({
+      scope: OwnershipBatchScope.AgentsOnly,
+      includeAnonymousAgents: true,
+      includeItems: false,
+    });
+    expect(entWithAnon).toMatchObject({
+      eligible: true,
+      eligibleSessionCount: 0,
+      eligibleAgentCount: 2,
+    });
+
+    // Switch to personal space: default AgentsOnly syncs both personal-owned and anonymous agents, 0 sessions
+    f.setActor({ owner: alicePersonal, generation: 'gen-pers', scopeLabel: 'Personal', isEnterpriseScope: false });
+    const persSummary = await f.service.getLegacySummary();
+    expect(persSummary).toMatchObject({
+      isEnterpriseScope: false,
+      syncableLocalOnlyOwnedAgentCount: 1,
+      syncableAnonymousAgentCount: 2,
+      syncableAgentCount: 3,
+    });
+    const persAgentsOnly = await f.service.previewBatch({ scope: OwnershipBatchScope.AgentsOnly, includeItems: false });
+    expect(persAgentsOnly).toMatchObject({
+      eligible: true,
+      eligibleSessionCount: 0,
+      eligibleAgentCount: 3,
+    });
+    const persCommit = await f.service.commitBatch({
+      planId: persAgentsOnly.planId,
+      planVersion: persAgentsOnly.planVersion,
+      accountGeneration: persAgentsOnly.accountGeneration,
+      requestId: 'req-pers-agents-only',
+    });
+    expect(persCommit.committedAgentIds.sort()).toEqual(['empty-agent', 'personal-owned', 'writer']);
+    expect(persCommit.committedSessionIds).toEqual([]);
+    expect(f.remote.owner('w-old')).toBeNull();
+    expect(f.agentOwnership.get('writer')?.ownerKind).toBe(AgentOwnerKind.Owned);
+    expect(f.agentOwnership.get('empty-agent')?.ownerKind).toBe(AgentOwnerKind.Owned);
+    expect(f.agentOwnership.get('personal-owned')?.cloudSyncEnabled).toBe(true);
+  });
+
+  it('commits sessions idempotently when a planned local-only owned agent was already enabled before commitBatch', async () => {
+    const f = createFixture();
+    f.agentOwnership.transaction(() => {
+      f.db.prepare("INSERT INTO agents VALUES('local-writer', 'Local Writer', 1, 1, '[]')").run();
+      f.agentOwnership.assignNew('local-writer', alicePersonal, { syncEnabled: false });
+    });
+    f.remote.transaction(() => {
+      f.db.prepare("INSERT INTO cowork_sessions(id,title,agent_id,status,created_at,updated_at) VALUES ('lw-1','LW 1','local-writer','idle',?,?)")
+        .run(f.getNow(), f.getNow());
+      f.remote.assignNew('lw-1', alicePersonal, 'local_create', undefined, undefined, false);
+    });
+
+    const preview = await f.service.previewBatch({
+      scope: OwnershipBatchScope.Selected,
+      sessionIds: ['lw-1'],
+      agentIds: ['local-writer'],
+      includeItems: false,
+    });
+    expect(preview).toMatchObject({ eligible: true, eligibleSessionCount: 1, eligibleAgentCount: 1 });
+
+    // Simulate enableLocalOnlyOwnedAgentsForCloudSync running right after submitEnableSettings
+    f.agentOwnership.transaction(() => {
+      f.agentOwnership.enableCloudSyncForOwned('local-writer', alicePersonal, f.getNow());
+    });
+
+    const result = await f.service.commitBatch({
+      planId: preview.planId,
+      planVersion: preview.planVersion,
+      accountGeneration: preview.accountGeneration,
+      requestId: 'req-idempotent-local-agent',
+    });
+    expect(result.status).toBe(OwnershipBatchStatus.Completed);
+    expect(result.committedSessionIds).toEqual(['lw-1']);
+    expect(result.committedAgentIds).toEqual(['local-writer']);
+    expect(f.remote.sync('lw-1')).not.toBeNull();
+  });
+
+  it('exempts non-live legacy reconciling runs on unselected old sessions during AgentsOnly sync', async () => {
+    const f = createFixture();
+    f.createSession('w-zombie', { agentId: 'writer', updatedAt: f.getNow() - 60 * 86_400_000 });
+    f.db.exec('ALTER TABLE cowork_sessions ADD COLUMN claude_session_id TEXT');
+    f.remote.put('run:w-zombie', { runId: 'legacy-run-1', status: 'reconciling', statusVersion: '1' });
+
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.AgentsOnly, includeItems: false });
+    expect(preview).toMatchObject({
+      eligible: true,
+      eligibleSessionCount: 0,
+      eligibleAgentCount: 2,
+      skippedBusyCount: 0,
+    });
   });
 });

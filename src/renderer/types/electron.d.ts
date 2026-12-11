@@ -19,7 +19,7 @@ import type { AgentDraftStreamChunk, GenerateAgentDraftRequest, GenerateAgentDra
 import type { AgentModelSelection } from '../../shared/agent/modelSelection';
 import type { ExpertCatalog, ExpertUpgradeStatus } from '../../shared/agent/presets';
 import type { UsageContext } from '../../shared/analytics/usage';
-import type { AppUpdateActiveWorkloads, AppUpdateCheckResult, AppUpdateRuntimeState } from '../../shared/appUpdate/constants';
+import type { AppUpdateActiveWorkloads, AppUpdateCheckResult, AppUpdateCompletedUpdate, AppUpdateRuntimeState } from '../../shared/appUpdate/constants';
 import type {
   CreateBlankDocumentRequest,
   CreateBlankDocumentResponse,
@@ -1234,6 +1234,7 @@ interface IElectronAPI {
       error?: string;
       code?: string;
       cancelled?: boolean;
+      recoveryRequired?: boolean;
       engineStatus?: OpenClawEngineStatus;
     }>;
     submitBtw: (options: CoworkBtwSubmitRequest) => Promise<CoworkBtwSubmitResponse>;
@@ -1982,7 +1983,7 @@ interface IElectronAPI {
     }) => Promise<AppUpdateCheckResult>;
     retryDownload: () => Promise<{ success: boolean; state: AppUpdateRuntimeState }>;
     installReady: () => Promise<{ success: boolean; state: AppUpdateRuntimeState; error?: string }>;
-    getCompletedUpdate: () => Promise<{ version: string | null }>;
+    getCompletedUpdate: () => Promise<AppUpdateCompletedUpdate>;
     getActiveWorkloads: () => Promise<AppUpdateActiveWorkloads>;
     onStateChanged: (callback: (data: AppUpdateRuntimeState) => void) => () => void;
   };

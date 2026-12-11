@@ -48,8 +48,8 @@ android {
         buildConfigField 'String', 'TEST_API_ORIGIN', quoted(testApiOrigin)
         minSdk 24
         targetSdk 36
-        versionCode 5
-        versionName '1.0.1'
+        versionCode 8
+        versionName '1.0.2'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
         buildConfigField 'String', 'TERMS_URL', quoted(setting('LOBSTER_TERMS_URL') ?: 'https://c.youdao.com/dict/hardware/law/service_agreement.html')
         buildConfigField 'String', 'PRIVACY_URL', quoted(setting('LOBSTER_PRIVACY_URL') ?: 'https://c.youdao.com/dict/hardware/law/personal_information_processing.html')
@@ -106,6 +106,20 @@ android.applicationVariants.all { variant ->
                     throw new GradleException('Channel packages require an internal build with release signing configured')
                 }
                 def destination = layout.buildDirectory.dir("distributions/${releaseChannel}").get().asFile
+                def expectedSigner = project.ext.has('lobsterReleaseSignerSha256') ?
+                    project.ext.lobsterReleaseSignerSha256 : ''
+                if (!(expectedSigner ==~ /[a-f0-9]{64}/)) {
+                    throw new GradleException('Internal extension must provide the official release certificate SHA-256')
+                }
+                variant.outputs.each { output ->
+                    def verification = new com.android.apksig.ApkVerifier.Builder(output.outputFile).build().verify()
+                    def signers = verification.signerCertificates.collect { certificate ->
+                        java.security.MessageDigest.getInstance('SHA-256').digest(certificate.encoded).encodeHex().toString()
+                    }
+                    if (!verification.verified || signers != [expectedSigner]) {
+                        throw new GradleException("Release APK signature verification failed for ${output.outputFile.name}: expected ${expectedSigner}, got ${signers}")
+                    }
+                }
                 variant.outputs.each { output ->
                     copy {
                         from output.outputFile

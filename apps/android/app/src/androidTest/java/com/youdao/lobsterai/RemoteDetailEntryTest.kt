@@ -51,7 +51,7 @@ class RemoteDetailEntryTest {
             screen.javaClass).apply { isAccessible = true }.invoke(a, session(id), screen)
     }
 
-    private class Reply(val id: String, val failure: Boolean = false) {
+    private class Reply(val id: String, val failure: Boolean = false, val nextCursorField: String? = null, val historyCursor: String? = null) {
         val started = CountDownLatch(1)
         val release = CountDownLatch(1)
         val finished = CountDownLatch(1)
@@ -68,6 +68,12 @@ class RemoteDetailEntryTest {
                     .put("messages", JSONObject().put("items", JSONArray().put(JSONObject()
                         .put("messageId", "message-$id").put("ordinal", "1").put("revision", "1")
                         .put("role", "assistant").put("preview", "Reply $id").put("status", "complete"))))
+                historyCursor?.let { data.getJSONObject("messages").put("beforeCursor", it) }
+                nextCursorField?.let {
+                    data.put(it, "next")
+                    data.getJSONObject("messages").getJSONArray("items").getJSONObject(0)
+                        .put("blocks", JSONArray().put(JSONObject().put("type", "text").put("text", "First page reply")))
+                }
                 return JSONObject().put("code", 0).put("data", data).toString().toByteArray()
             } finally { finished.countDown() }
         }
@@ -75,6 +81,7 @@ class RemoteDetailEntryTest {
 
     private class Transport : URLStreamHandler() {
         val replies = ConcurrentHashMap<String, Reply>()
+        val decisionPages = ConcurrentHashMap<String, Reply>()
         val unexpected = java.util.concurrent.CopyOnWriteArrayList<String>()
         override fun openConnection(url: URL): URLConnection = object : HttpURLConnection(url) {
             override fun connect() = Unit
@@ -84,6 +91,7 @@ class RemoteDetailEntryTest {
             override fun getInputStream(): ByteArrayInputStream {
                 val id = Regex("/api/remote/v1/sessions/([^/]+)/snapshot").matchEntire(url.path)?.groupValues?.get(1)
                 if (id != null) return ByteArrayInputStream(checkNotNull(replies[id]).body())
+                decisionPages[url.path]?.let { return ByteArrayInputStream(it.body()) }
                 if (url.path == "/api/remote/v1/devices") return ByteArrayInputStream(
                     """{"code":0,"data":{"items":[]}}""".toByteArray())
                 unexpected.add(url.path)
@@ -92,9 +100,7 @@ class RemoteDetailEntryTest {
         }
     }
 
-    private fun fixture(block: (MainActivity, Transport) -> Unit) {
-        val a = foregroundUiTestActivity()
-        val transport = Transport()
+    private fun fixtureClient(transport: Transport): RemoteDevicesClient {
         val client = RemoteDevicesClient(inst.targetContext)
         fun clientField(name: String, value: Any) = RemoteDevicesClient::class.java.getDeclaredField(name)
             .apply { isAccessible = true }.set(client, value)
@@ -102,6 +108,13 @@ class RemoteDetailEntryTest {
         clientField("accessToken", "fixture-token")
         clientField("deviceCredential", "fixture-credential")
         clientField("syncTarget", RemoteSyncTarget(1, "fixture-space", "1"))
+        return client
+    }
+
+    private fun fixture(block: (MainActivity, Transport) -> Unit) {
+        val a = foregroundUiTestActivity()
+        val transport = Transport()
+        val client = fixtureClient(transport)
         try {
             SystemClock.sleep(400)
             main {
@@ -162,6 +175,105 @@ class RemoteDetailEntryTest {
         }
         assertEquals(1, first.calls.get())
         assertEquals(1, second.calls.get())
+    }
+
+    @Test fun replacingClientDuringInitialReadReloadsTheSameSession() = fixture { a, http ->
+        val old = Reply("a").also { http.replies["a"] = it }
+        main { open(a, "a") }
+        assertTrue(old.started.await(2, TimeUnit.SECONDS))
+        val next = Reply("a").also { http.replies["a"] = it }
+        try {
+            val replacement = fixtureClient(http)
+            main {
+                val install = MainActivity::class.java.getDeclaredMethod("installRemoteClient", RemoteDevicesClient::class.java)
+                    .apply { isAccessible = true }
+                assertEquals(true, install.invoke(a, replacement))
+                assertEquals(false, install.invoke(a, replacement))
+            }
+            assertTrue("Replacement must start a read while the old request is blocked",
+                next.started.await(2, TimeUnit.SECONDS))
+            old.release.countDown()
+            assertTrue(old.finished.await(2, TimeUnit.SECONDS))
+            SystemClock.sleep(200)
+            main {
+                assertTrue(state(a, "remoteMessagesLoading") as Boolean)
+                assertTrue(messages(a).isEmpty())
+            }
+            next.release.countDown()
+            awaitMain {
+                assertEquals(listOf("message-a"), messages(a).map { it.id })
+                assertFalse(state(a, "remoteMessagesLoading") as Boolean)
+            }
+            assertEquals(1, next.calls.get())
+        } finally {
+            old.release.countDown()
+            next.release.countDown()
+        }
+    }
+
+    @Test fun approvalPageFailureKeepsFirstPageMessages() = verifyDecisionPageFailure("approvals")
+
+    @Test fun decisionPaginationKeepsAlreadyLoadedHistory() = fixture { a, http ->
+        http.replies["a"] = Reply("a").also { it.release.countDown() }
+        main { open(a, "a") }
+        awaitMain { assertEquals(listOf("message-a"), messages(a).map { it.id }) }
+        http.replies["a"] = Reply("a", nextCursorField = "approvalsNextCursor", historyCursor = "older")
+            .also { it.release.countDown() }
+        val extra = Reply("a")
+        http.decisionPages["/api/remote/v1/sessions/a/approvals"] = extra
+        try {
+            main {
+                field("remoteHistoryLoaded").setBoolean(a, true)
+                MainActivity::class.java.getDeclaredMethod("refreshRemoteMessages")
+                    .apply { isAccessible = true }.invoke(a)
+            }
+            assertTrue(extra.started.await(2, TimeUnit.SECONDS))
+            main { assertTrue(field("remoteHistoryLoaded").getBoolean(a)) }
+            extra.release.countDown()
+            awaitMain {
+                assertFalse(state(a, "remoteMessagesLoading") as Boolean)
+                assertEquals("a", state(a, "decisionReadySessionId"))
+                assertNull(state(a, "remoteMessagesCursor"))
+                assertTrue(field("remoteHistoryLoaded").getBoolean(a))
+            }
+        } finally {
+            extra.release.countDown()
+        }
+    }
+
+    @Test fun questionPageFailureKeepsFirstPageMessages() = verifyDecisionPageFailure("questions")
+
+    private fun verifyDecisionPageFailure(section: String) = fixture { a, http ->
+        http.replies["a"] = Reply("a", nextCursorField = "${section}NextCursor").also { it.release.countDown() }
+        val extra = Reply("a", failure = true)
+        http.decisionPages["/api/remote/v1/sessions/a/$section"] = extra
+        try {
+            main { open(a, "a") }
+            assertTrue(extra.started.await(2, TimeUnit.SECONDS))
+            awaitMain {
+                assertEquals(listOf("message-a"), messages(a).map { it.id })
+                assertNull(state(a, "decisionReadySessionId"))
+                assertTrue(texts(a).contains("First page reply"))
+            }
+            extra.release.countDown()
+            awaitMain {
+                assertFalse(state(a, "remoteMessagesLoading") as Boolean)
+                assertEquals(listOf("message-a"), messages(a).map { it.id })
+                assertNull(state(a, "decisionReadySessionId"))
+                assertTrue(texts(a).contains("First page reply"))
+            }
+            http.replies["a"] = Reply("a").also { it.release.countDown() }
+            main {
+                MainActivity::class.java.getDeclaredMethod("refreshRemoteMessages")
+                    .apply { isAccessible = true }.invoke(a)
+            }
+            awaitMain {
+                assertEquals("a", state(a, "decisionReadySessionId"))
+                assertEquals(listOf("message-a"), messages(a).map { it.id })
+            }
+        } finally {
+            extra.release.countDown()
+        }
     }
 
     @Test fun returningToSameSessionKeepsContentAndPendingCreationDoesNotRead() = fixture { a, http ->

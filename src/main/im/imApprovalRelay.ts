@@ -53,10 +53,12 @@ const ALLOW_SESSION_REPLIES = new Set([
   'always',
   'allow always',
   'allow session',
+  'allow similar actions in this session',
   'always allow',
   '总是允许',
   '始终允许',
   '本次会话允许',
+  '本会话允许此类操作',
   '会话允许',
   '不再询问',
   '本会话不再询问',
@@ -236,6 +238,7 @@ export function formatImApprovalPrompt(
   lines.push(
     '',
     t(canAllowImApprovalForSession(request) ? 'imApprovalReplyHint' : 'imApprovalOnceOnlyHint'),
+    t('imCommandHelpPermission'),
     '',
     t('imApprovalTimeoutFooter', { seconds }),
   );

@@ -27,6 +27,19 @@ class RemoteTaskCreditsTest {
         assertTrue(RemoteTaskCredits.byAssistantID(listOf(user,a,message("ref","3","assistant",true),message("c","4","assistant"))).isEmpty())
         assertTrue(RemoteTaskCredits.byAssistantID(listOf(a,b)).isEmpty())
     }
+    @Test fun stoppedAnswerKeepsItsCreditsWhenAnArtifactFollows() {
+        val user = message("user", "1", "user")
+        val answer = message("answer", "2", "assistant").copy(preview = "Answer")
+        val artifact = message("artifact", "3", "assistant").copy(blocks = listOf(
+            RemoteContentBlock("artifact", null, null, "file", null, null)))
+        val response = listOf(answer, artifact)
+        val credits = RemoteTaskCredits.byAssistantID(listOf(user) + response)
+        assertEquals(answer, RemoteActivityLayout.footerMessage(RemoteActivityLayout.sections(response), false))
+        assertNull(credits[answer.id])
+        assertEquals(user.turnUsage, RemoteTaskCredits.responseUsage(response, credits))
+        assertNull(RemoteTaskCredits.responseUsage(listOf(message("other", "4", "assistant")), credits))
+    }
+
     @Test fun v6RequiresAllCapabilitiesAndFallsBackSafely() {
         val caps = setOf("reply_content_v1","question_response_v1","task_credits_v1")
         assertEquals(6,RemoteProjectionPolicy.negotiate(listOf(4,5,6),caps))

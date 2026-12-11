@@ -106,6 +106,23 @@ internal object RemoteActivityLayout {
         }?.message
     }
 
+    fun stoppedFooterAnchor(entries: List<RemoteConversationEntry>, notice: RemoteRunFailureNotice,
+                            user: RemoteMessageItem?, tools: List<RemoteToolState>): RemoteMessageItem? {
+        val runId = notice.terminalRunId ?: return null
+        if (user == null || user.runId != runId) return null
+        val lastEntry = entries.lastOrNull { it.messageIds.isNotEmpty() }
+        var assistant: RemoteMessageItem? = null
+        for (entry in entries.asReversed()) {
+            if (user.id in entry.messageIds) break
+            if (entry !is RemoteConversationEntry.Response || !notice.concludes(entry.values, user)) continue
+            if (assistant == null) assistant = entry.values.lastOrNull { it.role == "assistant" && !it.isReference }
+            val layout = partition(sections(entry.values), false, tools, entry == lastEntry)
+            val answer = footerMessage(layout.visible, false)
+            if (answer != null && RemoteConversationTimeline.copyText(answer).isNotEmpty()) return null
+        }
+        return assistant ?: user
+    }
+
     fun header(blocks: List<RemoteContentBlock>, tools: List<RemoteToolState>): String {
         val all = blocks.filter { it.type in setOf("tool_input", "tool_output") }.distinctBy { it.toolCallId ?: it.blockId }
         val work = all.filterNot(::transient).ifEmpty { all.takeLast(1) }

@@ -137,6 +137,7 @@ export const DshOpsAction = {
   ApplyModelOperation: 'applyModelOperation',
   InspectModelOperation: 'inspectModelOperation',
   InspectRemoteTurn: 'inspectRemoteTurn',
+  InspectSessionIdle: 'inspectSessionIdle',
   RepairInterruptedRemoteTurn: 'repairInterruptedRemoteTurn',
   CancelRemoteTurn: 'cancelRemoteTurn',
   CancelDesktopTurn: 'cancelDesktopTurn',
@@ -153,6 +154,43 @@ export const DshOpsAction = {
   ReapIdleSessions: 'reapIdleSessions',
 } as const;
 export type DshOpsAction = typeof DshOpsAction[keyof typeof DshOpsAction];
+
+export const DshSessionIdleReason = {
+  InvalidPayload: 'invalid_payload',
+  LocalActive: 'local_active',
+  NoNativeSession: 'no_native_session',
+  AgentActive: 'agent_active',
+  PersistenceUnavailable: 'persistence_unavailable',
+  SessionMissing: 'session_missing',
+  OwnedElsewhere: 'owned_elsewhere',
+  JournalInvalid: 'journal_invalid',
+  InboxPending: 'inbox_pending',
+  JobPending: 'job_pending',
+  ExternalChild: 'external_child',
+  ChildrenActive: 'children_active',
+  OpenTurn: 'open_turn',
+  ColdOrphanedTurn: 'cold_orphaned_turn',
+  SessionEmpty: 'session_empty',
+  JournalIdle: 'journal_idle',
+} as const;
+export type DshSessionIdleReason = typeof DshSessionIdleReason[keyof typeof DshSessionIdleReason];
+
+export const DshRemoteTurnUnknownReason = {
+  InvalidPayload: 'invalid_payload',
+  PersistenceUnavailable: 'persistence_unavailable',
+  SessionMissing: 'session_missing',
+  RevisionChanged: 'revision_changed',
+  JournalInvalid: 'journal_invalid',
+  SubagentActivationAmbiguous: 'subagent_activation_ambiguous',
+  NotAccepted: 'not_accepted',
+  ForeignInput: 'foreign_input',
+  AmbiguousChildren: 'ambiguous_children',
+  SharedTurnUnowned: 'shared_turn_unowned',
+  UnrecognizedEndReason: 'unrecognized_end_reason',
+  ColdRunning: 'cold_running',
+  ColdQueued: 'cold_queued',
+} as const;
+export type DshRemoteTurnUnknownReason = typeof DshRemoteTurnUnknownReason[keyof typeof DshRemoteTurnUnknownReason];
 
 export const DshChannelsAction = {
   ListStatus: 'listStatus',

@@ -46,7 +46,6 @@ import {
   resolveActiveEnterpriseQuotaSignal,
 } from '../../features/enterpriseAccount/quotaPromptState';
 import { selectEnterpriseAccountContext } from '../../features/enterpriseAccount/selectors';
-import { agentService } from '../../services/agent';
 import {
   collectSessionArtifacts,
   DEFAULT_ARTIFACT_LOAD_CONCURRENCY,
@@ -278,8 +277,7 @@ import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInpu
 import { DshMessageDelivery, useDshMessageRecovery } from './DshMessageDelivery';
 import DshSessionObservabilityView from './DshSessionObservabilityView';
 import { FollowUpDelivery } from './FollowUpDelivery';
-import ForkBoundaryDivider from './ForkBoundaryDivider';
-import { findForkBoundaryTurnIndex, isForkedSession } from './forkDisplay';
+import { isForkedSession, splitForkTitleSuffix } from './forkDisplay';
 import {
   getIMSessionDisplayTitle,
   getIMSessionPlatformIconClassName,
@@ -329,7 +327,6 @@ import {
   type CoworkTextExportFormat as CoworkTextExportFormatValue,
   mergeCoworkTextExportMessages,
 } from './sessionExport';
-import SessionForkBadge from './SessionForkBadge';
 import SessionLiveTelemetryPill from './SessionLiveTelemetryPill';
 import {
   CoworkSessionViewMode,
@@ -337,6 +334,11 @@ import {
   extractDshSessionId,
   resolveEffectiveSessionViewMode,
 } from './sessionObservability';
+import SessionRecoveryNotice from './SessionRecoveryNotice';
+import {
+  resolveSessionRecoveryPresentation,
+  SESSION_RECOVERY_NOTICE_HIGHLIGHT_EVENT,
+} from './sessionRecoveryPresentation';
 import {
   getOpenSideChatTabTitle,
   isDefaultSideChatTitle,
@@ -2096,34 +2098,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     });
   }, [currentSession?.id, currentSession?.status, isStreaming]);
 
-  const handleOpenParentSession = useCallback(() => {
-    const parentId = currentSession?.parentSessionId?.trim();
-    if (!parentId) return;
-    const targetAgentId = currentSession?.parentSessionAgentId?.trim() || null;
-    void (async () => {
-      try {
-        if (targetAgentId && targetAgentId !== currentAgentId) {
-          agentService.switchAgent(targetAgentId, { targetSessionId: parentId });
-          await coworkService.loadSessions(targetAgentId);
-        }
-        window.dispatchEvent(new CustomEvent(CoworkUiEvent.SelectSubagent, { detail: null }));
-        const loaded = await coworkService.loadSession(parentId);
-        if (!loaded) {
-          window.dispatchEvent(new CustomEvent('app:showToast', {
-            detail: i18nService.t('coworkForkOpenSourceFailed'),
-          }));
-        }
-      } catch (error) {
-        console.warn('[CoworkFork] failed to navigate to parent session:', error);
-        window.dispatchEvent(new CustomEvent('app:showToast', {
-          detail: i18nService.t('coworkForkOpenSourceFailed'),
-        }));
-      } finally {
-        coworkService.finishSessionNavigation(parentId);
-      }
-    })();
-  }, [currentAgentId, currentSession?.parentSessionAgentId, currentSession?.parentSessionId]);
-
   const handleConfirmPlan = useCallback(async (messageId: string) => {
     if (!currentSession?.id || !latestProposedPlan || latestProposedPlan.messageId !== messageId) return;
     if (isSessionBusy || currentSession.status === CoworkSessionStatusValue.Running) {
@@ -2178,6 +2152,59 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     );
     await onContinue(i18nService.t('coworkModelReconnectContinuePrompt'));
   }, [currentSession?.id, currentSession?.status, isSessionBusy, onContinue]);
+
+  const [isRunningSessionRecovery, setIsRunningSessionRecovery] = useState(false);
+  const runningSessionRecoveryRef = useRef(false);
+  const [isRecoveryNoticeHighlighted, setIsRecoveryNoticeHighlighted] = useState(false);
+
+  useEffect(() => {
+    setIsRecoveryNoticeHighlighted(false);
+    if (!currentSession?.id) return;
+    let clearTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleHighlight = (event: Event) => {
+      const detail = (event as CustomEvent<{ sessionId?: string }>).detail;
+      if (detail?.sessionId !== currentSession.id) return;
+      setIsRecoveryNoticeHighlighted(true);
+      if (clearTimer) clearTimeout(clearTimer);
+      clearTimer = setTimeout(() => {
+        setIsRecoveryNoticeHighlighted(false);
+        clearTimer = null;
+      }, 900);
+    };
+    window.addEventListener(SESSION_RECOVERY_NOTICE_HIGHLIGHT_EVENT, handleHighlight);
+    return () => {
+      window.removeEventListener(SESSION_RECOVERY_NOTICE_HIGHLIGHT_EVENT, handleHighlight);
+      if (clearTimer) clearTimeout(clearTimer);
+    };
+  }, [currentSession?.id]);
+
+  const handleContinueLegacySession = useCallback(async () => {
+    const sessionId = currentSession?.id;
+    const token = currentSession?.legacyContinuationToken;
+    if (!sessionId || !token || runningSessionRecoveryRef.current) return;
+    runningSessionRecoveryRef.current = true;
+    setIsRunningSessionRecovery(true);
+    try {
+      await coworkService.continueLegacySession(sessionId, token);
+    } finally {
+      runningSessionRecoveryRef.current = false;
+      setIsRunningSessionRecovery(false);
+    }
+  }, [currentSession?.id, currentSession?.legacyContinuationToken]);
+
+  const handleCreateFromHistory = useCallback(async () => {
+    const sessionId = currentSession?.id;
+    const token = currentSession?.historyRecoveryToken;
+    if (!sessionId || !token || runningSessionRecoveryRef.current) return;
+    runningSessionRecoveryRef.current = true;
+    setIsRunningSessionRecovery(true);
+    try {
+      await coworkService.createFromHistory(sessionId, token);
+    } finally {
+      runningSessionRecoveryRef.current = false;
+      setIsRunningSessionRecovery(false);
+    }
+  }, [currentSession?.id, currentSession?.historyRecoveryToken]);
 
   const handleAdjustPlan = useCallback((messageId: string) => {
     if (!currentSession?.id || !latestProposedPlan || latestProposedPlan.messageId !== messageId) return;
@@ -7140,6 +7167,21 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   )
     ? lastSessionMessage.id
     : null;
+  const recoveryPresentation = resolveSessionRecoveryPresentation({
+    legacyContinuationToken: currentSession.legacyContinuationToken,
+    historyRecoveryToken: currentSession.historyRecoveryToken,
+  });
+  const recoveryActions = recoveryPresentation.hasAnyRecovery
+    ? {
+      onContinueLegacy: recoveryPresentation.hasLegacyContinuation
+        ? () => { void handleContinueLegacySession(); }
+        : undefined,
+      onCreateFromHistory: recoveryPresentation.hasHistoryRecovery
+        ? () => { void handleCreateFromHistory(); }
+        : undefined,
+      busy: isRunningSessionRecovery,
+    }
+    : null;
 
   const renderConversationTurns = () => {
     // Guard the no-edit case explicitly: turns without a user message (e.g. the
@@ -7181,14 +7223,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     }
 
     const lastMessageSpeechTurnIndex = getLastMessageSpeechTurnIndex(turns);
-    const hasNewerMessages =
-      (currentSession.messagesOffset ?? 0) + currentSession.messages.length
-      < (currentSession.totalMessages ?? currentSession.messages.length);
-    const forkBoundaryTurnIndex = findForkBoundaryTurnIndex(turns, {
-      parentSessionId: currentSession.parentSessionId,
-      forkedAt: currentSession.forkedAt,
-      hasNewerMessages,
-    });
     return turns.map((turn, index) => {
       const isLastTurn = index === turns.length - 1;
       const turnMessageIds = getTurnMessageIds(turn);
@@ -7206,7 +7240,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       // While exporting the conversation image, force-render every turn:
       // lazy placeholders have no export anchors and capture as blank blocks.
       const alwaysRender = index >= turns.length - 3
-        || index === forkBoundaryTurnIndex
         || index === forcedRailTurnIndex
         || index === editingTurnIndex
         || index === messageVersionSwitch?.turnIndex
@@ -7341,17 +7374,12 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 hasRunningSubagents={turnHasRunningSubagents}
                 streamInterruptedErrorMessageId={streamInterruptedErrorMessageId}
                 onContinueAfterStreamInterruption={handleContinueAfterStreamInterruption}
+                hideRecoveryErrorMessages={recoveryPresentation.hasAnyRecovery}
               />
             </div>
           )}
           {(outcome || phase) && <DshMessageDelivery reply outcome={outcome} phase={phase}
             onContinue={canAct ? () => promptInputRef.current?.focus() : undefined} />}
-          {index === forkBoundaryTurnIndex && (
-            <ForkBoundaryDivider
-              parentSessionTitle={currentSession.parentSessionTitle}
-              onOpenParentSession={currentSession.parentSessionTitle ? handleOpenParentSession : undefined}
-            />
-          )}
         </LazyRenderTurn>
       );
     });
@@ -7418,13 +7446,13 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
               icon: '',
             };
             const sessionWorkingDirectory = currentSession.cwd?.trim() || '';
-            const isForkedCurrentSession = isForkedSession(currentSession.parentSessionId);
-            const openParentHandler = isForkedCurrentSession && currentSession.parentSessionTitle
-              ? handleOpenParentSession
-              : undefined;
+            const headerTitleParts = splitForkTitleSuffix(
+              headerTitle,
+              isForkedSession(currentSession.parentSessionId),
+            );
             return (
               <>
-                <div className="flex min-w-0 items-center gap-1.5 max-w-[520px]">
+                <div className="flex min-w-0 items-center gap-1.5 max-w-[360px]">
                   {headerLogo && headerLabel && (
                     <span
                       className="inline-flex h-4 w-4 shrink-0 items-center justify-center"
@@ -7440,14 +7468,16 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                       />
                     </span>
                   )}
-                  <h1 className="min-w-0 max-w-[360px] text-sm leading-5 font-medium text-foreground truncate">
-                    {headerTitle}
+                  <h1 className="flex min-w-0 items-baseline text-sm leading-5 font-medium text-foreground">
+                    {headerTitleParts.forkSuffix ? (
+                      <>
+                        <span className="min-w-0 truncate">{headerTitleParts.baseTitle}</span>
+                        <span className="shrink-0 whitespace-pre">{headerTitleParts.forkSuffix}</span>
+                      </>
+                    ) : (
+                      <span className="min-w-0 truncate">{headerTitle}</span>
+                    )}
                   </h1>
-                  <SessionForkBadge
-                    parentSessionId={currentSession.parentSessionId}
-                    parentSessionTitle={currentSession.parentSessionTitle}
-                    onOpenParentSession={openParentHandler}
-                  />
                 </div>
                 {!isArtifactPanelExpanded && (
                   <div className={`ml-auto flex shrink-0 items-center gap-2 ${isArtifactPanelVisible ? 'pr-2' : 'pr-1'}`}>
@@ -7486,8 +7516,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                       sessionId={currentSession.id}
                       agent={sessionContextAgent}
                       cwd={sessionWorkingDirectory || null}
-                      isForkedTask={isForkedCurrentSession}
-                      parentSessionTitle={currentSession.parentSessionTitle}
                       forkGitBranch={currentSession.forkGitBranch}
                       isScheduledTask={isScheduledSession}
                       imPlatformLabel={headerLabel}
@@ -7495,7 +7523,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                       usage={contextUsage}
                       isPerformancePinned={isLiveTelemetryVisible}
                       onTogglePerformancePin={handleToggleLiveTelemetryVisible}
-                      onOpenParentSession={openParentHandler}
                       onOpenWorkingDirectory={sessionWorkingDirectory
                         ? () => { void openWorkspaceDirectoryInSystem(sessionWorkingDirectory); }
                         : undefined}
@@ -7941,22 +7968,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       >
       {!remoteManaged && !currentSession.historyRecoveryToken && !currentSession.legacyContinuationToken && <WecomRecoveryNotice key={currentSession.id}
         sessionId={currentSession.id} taskBusy={isSessionBusy} onContinue={handlePromptSubmit} />}
-      {currentSession.legacyContinuationToken && (
-        <div className="flex flex-wrap items-center gap-3 px-4 py-2 text-sm text-secondary">
-          <span>{i18nService.t('coworkLegacyContinuationNotice')}</span>
-          <button type="button" className="text-primary underline" onClick={() => {
-            if (currentSession.legacyContinuationToken) void coworkService.continueLegacySession(currentSession.id, currentSession.legacyContinuationToken);
-          }}>{i18nService.t('coworkLegacyContinuationButton')}</button>
-        </div>
-      )}
-      {currentSession.historyRecoveryToken && (
-        <div className="flex flex-wrap items-center gap-3 px-4 py-2 text-sm text-secondary">
-          <span>{i18nService.t('coworkHistoryRecoveryNotice')}</span>
-          <button type="button" className="text-primary underline" onClick={() => {
-            if (currentSession.historyRecoveryToken) void coworkService.createFromHistory(currentSession.id, currentSession.historyRecoveryToken);
-          }}>{i18nService.t('coworkHistoryRecoveryButton')}</button>
-        </div>
-      )}
       <div className="relative z-10 flex-1 min-h-0">
         {developerModeEnabled && dshSessionId && hasActivatedObservabilityView && (
           <DshSessionObservabilityView
@@ -8089,6 +8100,17 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           <ApprovalDock sessionId={currentSession.id} permissions={pendingPermissions} />
           <QuestionDock sessionId={currentSession.id} permissions={pendingPermissions} />
         </div>
+        {recoveryPresentation.primaryNoticeKey && recoveryActions && (
+          <div className={`${COWORK_DETAIL_CONTENT_CLASS} mb-2`}>
+            <SessionRecoveryNotice
+              noticeKey={recoveryPresentation.primaryNoticeKey}
+              onContinueLegacy={recoveryActions.onContinueLegacy}
+              onCreateFromHistory={recoveryActions.onCreateFromHistory}
+              busy={recoveryActions.busy}
+              highlighted={isRecoveryNoticeHighlighted}
+            />
+          </div>
+        )}
         {minimizedPermission && (
           <div className={`${COWORK_DETAIL_CONTENT_CLASS} mb-2`}>
             <div

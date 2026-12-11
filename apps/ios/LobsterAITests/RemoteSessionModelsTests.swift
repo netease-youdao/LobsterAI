@@ -1,6 +1,90 @@
+import AVFoundation
 import XCTest
 
 final class RemoteSessionModelsTests: XCTestCase {
+    func testDesktopQuoteRequiresAnExplicitTextBlock() throws {
+        for heading in ["引用原文", "Quoted text"] {
+            for (id, type, expected) in [("text0", "text", false), ("quote_example", "text", true),
+                                         ("quote_example", "attachment", false)] {
+                let text = heading + "\nLine one\nLine two"
+                let json = try JSONSerialization.data(withJSONObject: ["blockId": id, "type": type, "text": text])
+                let block = try JSONDecoder().decode(RemoteContentBlock.self, from: json)
+                XCTAssertEqual(block.isDesktopQuote, expected)
+                XCTAssertEqual(block.text, text)
+            }
+        }
+    }
+
+    func testMessageCardShowsEmbeddedVideoNameBeforeOpening() {
+        let key = UUID().uuidString
+        defer { UserDefaults.standard.removeObject(forKey: key) }
+        let name = "IMG_0016.MOV.download.txt"
+        XCTAssertEqual(WrappedVideoFile.messageCardName(name, key: key), "IMG_0016.MOV")
+        XCTAssertEqual(WrappedVideoFile.messageCardName(name, key: nil), "IMG_0016.MOV")
+        XCTAssertEqual(WrappedVideoFile.messageCardName("notes.txt", key: key), "notes.txt")
+        XCTAssertEqual(WrappedVideoFile.messageCardName("clip.mov.txt", key: key), "clip.mov.txt")
+        XCTAssertEqual(WrappedVideoFile.displayName(name, key: key), name)
+        UserDefaults.standard.set(false, forKey: key)
+        XCTAssertEqual(WrappedVideoFile.messageCardName(name, key: key), name)
+    }
+
+    func testWrappedVideoRequiresAnActualVideoTrack() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("transcript, not media".utf8).write(to: url)
+        let text = await WrappedVideoFile.resolve(url, name: "clip.mov.download.txt")
+        XCTAssertNil(text)
+        XCTAssertNil(WrappedVideoFile.candidate("notes.txt"))
+        XCTAssertEqual(WrappedVideoFile.candidate("IMG_0016.MOV.DOWNLOAD.TXT"), "IMG_0016.MOV")
+    }
+
+    func testWrappedMOVPlaysFromVerifiedURLAndPreservesOriginal() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let movie = root.appendingPathComponent("clip.mov")
+        let writer = try AVAssetWriter(outputURL: movie, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 32, AVVideoHeightKey: 64
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        let pool = try XCTUnwrap(adaptor.pixelBufferPool)
+        var buffer: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer), kCVReturnSuccess)
+        let frame = try XCTUnwrap(buffer)
+        for i in 0..<3 {
+            XCTAssertTrue(adaptor.append(frame, withPresentationTime: CMTime(value: Int64(i), timescale: 2)))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+        let wrapped = root.appendingPathComponent("clip.mov.download.txt")
+        try FileManager.default.moveItem(at: movie, to: wrapped)
+        let result = await WrappedVideoFile.resolve(wrapped, name: wrapped.lastPathComponent)
+        let file = try XCTUnwrap(result)
+        XCTAssertEqual(file.url.lastPathComponent, "clip.mov")
+        XCTAssertEqual(file.mimeType, "video/quicktime")
+        XCTAssertEqual(try Data(contentsOf: wrapped), try Data(contentsOf: file.url))
+        let player = AVPlayer(url: file.url)
+        defer {
+            player.pause()
+            withExtendedLifetime(file) {}
+        }
+        player.play()
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        while !(player.currentTime().seconds >= 0.25), player.status != .failed,
+              ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertGreaterThanOrEqual(player.currentTime().seconds, 0.25,
+                                    player.currentItem?.error?.localizedDescription ?? "System player did not advance")
+    }
+
     func testLockedPlanModelsAreVisibleButCannotBeSelectedOrPrepared() throws {
         let allowed = integrationModel()
         func model(source: RemoteModelSource = .subscription, reason: String? = "PERMISSION_DENIED") -> RemoteModelCatalogItem {
@@ -95,6 +179,23 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertEqual(Set(RemoteTurnUsagePlacement.byAssistantID(items).keys), ["b"])
         let reference = try JSONDecoder().decode(RemoteMessageItem.self, from: Data(#"{"type":"reference","messageId":"gap","ordinal":"2","revision":"1","preview":""}"#.utf8))
         XCTAssertTrue(RemoteTurnUsagePlacement.byAssistantID([.message(user), reference, .message(message("c", "3", "assistant"))]).isEmpty)
+    }
+
+    func testStoppedNoticeReadsOnlyItsOwnUserMessageUsage() throws {
+        var user = try activityFixture(id: "u", ordinal: "1", role: "user", runId: "r1")
+        user.turnUsage = RemoteTurnUsage(schemaVersion: 1, source: "desktop_ledger_snapshot", status: "settled",
+            billingScope: "personal", displayCreditsUsed: "0.74", requestCount: 1, failedRequestCount: 0,
+            mediaPending: false, updatedAt: "2026-12-10T06:41:40Z")
+        let stopped = try noticeSession("cancelled")
+        func notice(_ messages: [RemoteMessageItem]) -> RemoteConversationStatusNotice? {
+            RemoteActivityPresentation.conversationStatusNotice(session: stopped, messages: messages, approvals: [], questions: [])
+        }
+        XCTAssertEqual(notice([.message(user)])?.stoppedTurnUsage?.displayCreditsUsed, "0.74")
+        var other = try activityFixture(id: "next", ordinal: "2", role: "user", runId: "other")
+        other.turnUsage = user.turnUsage
+        XCTAssertNil(notice([.message(user), .message(other)])?.stoppedTurnUsage)
+        user.turnUsage = nil
+        XCTAssertNil(notice([.message(user)])?.stoppedTurnUsage)
     }
 
     func testModelDisplayIDIsOptionalAndSurvivesCatalogCacheWithoutChangingExecution() throws {
@@ -4601,6 +4702,49 @@ final class RemoteSessionModelsTests: XCTestCase {
             "aqi-reply"
         )
         XCTAssertNil(continuation.placementResponseMessageID(in: [.message(user), .message(hiddenTool), .message(reply)]))
+    }
+
+    func testContinuationDefersAnonymousLateAndCurrentFragmentsUntilUserProjection() throws {
+        var turn = continuationFixture()
+        turn.baselineDisplayOrdinal = "2"
+        let baseline = try activityFixture(id: "weather", ordinal: "2", role: "assistant", runId: nil)
+        let late = try activityFixture(id: "backfilled", ordinal: "3", role: "assistant", runId: nil)
+        let current = try activityFixture(id: "fragment", ordinal: "5", role: "assistant", runId: nil)
+        let linked = try activityFixture(id: "linked", ordinal: "6", role: "assistant", runId: "aqi-run")
+        let user = try activityFixture(id: "question", ordinal: "4", role: "user", runId: "aqi-run",
+                                       commandId: "send-aqi")
+        let unowned: [RemoteMessageItem] = [.message(baseline), .message(late), .message(current)]
+        for runID: String? in [nil, "aqi-run"] {
+            turn.runId = runID
+            XCTAssertEqual(turn.messagesForDisplay(unowned).map(\.id), ["weather"])
+            XCTAssertNil(turn.placementResponseMessageID(in: unowned))
+            XCTAssertFalse(turn.hasResponse(in: unowned))
+            let messages = unowned + [.message(linked)]
+            let boundary = turn.placementResponseMessageID(in: messages)
+            XCTAssertEqual(boundary, "linked")
+            XCTAssertEqual(RemoteActivityTimingStore.groups(turn.messagesForDisplay(messages),
+                startingResponseAt: boundary).map { $0.map(\.id) }, [["weather"], ["linked"]])
+            let projected: [RemoteMessageItem] = [.message(baseline), .message(late), .message(user),
+                                                  .message(current), .message(linked)]
+            XCTAssertNil(turn.placementResponseMessageID(in: projected))
+            XCTAssertEqual(RemoteActivityTimingStore.groups(turn.messagesForDisplay(projected)).map { $0.map(\.id) },
+                           [["weather", "backfilled"], ["question"], ["fragment", "linked"]])
+        }
+        let foreign = try activityFixture(id: "other", ordinal: "5", role: "assistant", runId: "foreign")
+        XCTAssertNil(turn.placementResponseMessageID(in: [.message(foreign)]))
+    }
+
+    func testContinuationPlacesBubbleAtCommandMatchedReplyDespiteEarlierUnownedRun() throws {
+        var turn = continuationFixture()
+        turn.runId = nil
+        let foreign = try activityFixture(id: "other-reply", ordinal: "3", role: "assistant", runId: "other-run")
+        let own = try activityFixture(id: "own-reply", ordinal: "5", role: "assistant",
+                                      runId: nil, commandId: turn.commandId)
+        let messages: [RemoteMessageItem] = [.message(foreign), .message(own)]
+        let boundary = turn.placementResponseMessageID(in: messages)
+        XCTAssertEqual(boundary, own.messageId)
+        XCTAssertEqual(RemoteActivityTimingStore.groups(turn.messagesForDisplay(messages),
+            startingResponseAt: boundary).map { $0.map(\.id) }, [["other-reply"], ["own-reply"]])
     }
 
     func testContinuationPlacesBubbleBeforeOrphanResponseBeforeReceiptRunId() throws {

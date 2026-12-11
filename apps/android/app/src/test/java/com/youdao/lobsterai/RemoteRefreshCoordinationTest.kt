@@ -4,6 +4,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RemoteRefreshCoordinationTest {
+    @Test fun reconciliationUsesIosDefaultAndClampsServerInterval() {
+        assertEquals(30, RemoteControlCapabilities(false, 0).reconcileIntervalSeconds)
+        assertEquals(30, remoteReconcileIntervalSeconds(null))
+        assertEquals(30, remoteReconcileIntervalSeconds(10))
+        assertEquals(45, remoteReconcileIntervalSeconds(45))
+        assertEquals(60, remoteReconcileIntervalSeconds(90))
+    }
+
     private val key = RemoteSnapshotRetryCoordinator.Key("owner", "session", 1, 2)
     private class Clock {
         var now = 0L

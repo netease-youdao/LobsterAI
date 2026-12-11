@@ -277,7 +277,7 @@ internal fun TaskSearchScreen(owner: String, language: AppLanguage, client: Remo
                     }.heightIn(min = 72.dp)
                         .padding(vertical = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                        val title = session.title.ifEmpty { t("未命名会话") }
+                        val title = session.displayTitle
                         val highlighted = remember(title, displayedTokens, accent) { buildAnnotatedString {
                             append(title)
                             for (token in displayedTokens) {
@@ -288,7 +288,12 @@ internal fun TaskSearchScreen(owner: String, language: AppLanguage, client: Remo
                                 }
                             }
                         } }
+                        val showSource = both && state.scope == TaskSource.ALL
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (session.isForked && !showSource) {
+                                SessionForkIcon()
+                                Spacer(Modifier.width(4.dp))
+                            }
                             Text(highlighted, Modifier.weight(1f), style = LobsterTypography.CardTitle, color = colors.primary,
                                 maxLines = if (isLargeFont) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
                             if (state.opening == item.key) LobsterActivityIndicator(color = accent)
@@ -301,9 +306,10 @@ internal fun TaskSearchScreen(owner: String, language: AppLanguage, client: Remo
                         val time = remember(session.updatedAt) { runCatching { RemoteSessionTimeFormatter.format(Instant.parse(session.updatedAt)) }.getOrNull() }
                         val subtitleLabel: @Composable (Modifier) -> Unit = { modifier ->
                             Row(modifier, horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                                if (both && state.scope == TaskSource.ALL) LobsterIcon(
+                                if (showSource) LobsterIcon(
                                     if (item.cloud) LobsterIconName.Cloud else LobsterIconName.Computer, 11.5.dp,
                                     tint = colors.tertiary, contentDescription = t(if (item.cloud) "云端" else "电脑"))
+                                if (session.isForked && showSource) SessionForkIcon(tint = colors.tertiary)
                                 Text(subtitle, style = LobsterTypography.Caption, color = colors.secondary,
                                     maxLines = if (isLargeFont) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
                             }

@@ -17,6 +17,7 @@ import androidx.compose.ui.unit.dp
 /** Semantic names generated from the same Tabler 3.46 manifest used by iOS. */
 internal enum class LobsterIconName(@DrawableRes val drawable: Int, val mirrorsInRtl: Boolean = false) {
     // Same vector paths as iOS and desktop execution steps.
+    ForkBranch(R.drawable.fork_branch),
     ActivityCommand(R.drawable.activity_command),
     ActivityRead(R.drawable.activity_read),
     ActivityEdit(R.drawable.activity_edit),
@@ -37,6 +38,7 @@ internal enum class LobsterIconName(@DrawableRes val drawable: Int, val mirrorsI
     StorageDrive(R.drawable.storage_drive),
     ArrowDownLeft(R.drawable.tabler_arrow_down_left, true),
     ArrowUp(R.drawable.tabler_arrow_up),
+    ArrowUpCircle(R.drawable.profile_version_circle),
     ArrowRight(R.drawable.device_action_arrow, true),
     BillingReceipt(R.drawable.billing_receipt),
     Brain(R.drawable.tabler_brain),
@@ -142,6 +144,7 @@ internal enum class LobsterIconName(@DrawableRes val drawable: Int, val mirrorsI
     Clock(R.drawable.tabler_clock),
     Tool(R.drawable.tabler_tool),
     UserFilled(R.drawable.tabler_user_filled),
+    Film(R.drawable.film),
     Video(R.drawable.tabler_video),
     HapticFeedback(R.drawable.haptic_feedback),
     Waveform(R.drawable.tabler_waveform),
@@ -166,6 +169,12 @@ internal fun LobsterIcon(
         ),
         tint = tint,
     )
+}
+
+@Composable
+internal fun SessionForkIcon(tint: Color = MaterialTheme.colorScheme.onSurfaceVariant) {
+    LobsterIcon(LobsterIconName.ForkBranch, 16.dp,
+        tint = tint, contentDescription = L10n.source("分叉"))
 }
 
 @Composable

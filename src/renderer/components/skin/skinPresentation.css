@@ -12,7 +12,8 @@
     [data-skin-prompt-input],
     [data-skin-quick-actions],
     [data-skin-prompt-panel],
-    [data-skin-management-page]
+    [data-skin-management-page],
+    [data-skin-update-overlay]
   ) {
   --lobster-primary: var(--lobster-skin-accent);
   --lobster-primary-foreground: var(--lobster-skin-accent-foreground);
@@ -49,6 +50,12 @@
 
 [data-skin-presentation="immersive_shell"][data-skin-settings="true"] {
   --lobster-sidebar-item-hover: color-mix(in srgb, var(--lobster-skin-accent) 10%, transparent);
+}
+
+[data-skin-presentation="immersive_shell"] [data-skin-update-overlay="true"] {
+  --lobster-sidebar-bg: var(--lobster-skin-canvas);
+  background-color: color-mix(in srgb, var(--lobster-skin-canvas) 92%, transparent);
+  backdrop-filter: blur(24px) saturate(1.1);
 }
 
 [data-skin-presentation="immersive_shell"][data-skin-task-search="true"] {

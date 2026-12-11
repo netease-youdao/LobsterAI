@@ -229,6 +229,9 @@ internal data class RemoteSessionDeletionGuard(
     val version: String,
     val runId: String?,
 )
+private const val FORK_TITLE_PREFIX = "⑂·"
+private const val LITERAL_TITLE_PREFIX = "⑂="
+
 internal data class RemoteSessionSummary(
     val id: String,
     val deviceId: String,
@@ -260,7 +263,11 @@ internal data class RemoteSessionSummary(
     val createdAt: String? = null,
     val agentState: String? = null,
     val agentKind: String? = null,
+    val isForked: Boolean = false,
 ) {
+    val displayTitle: String
+        get() = title.ifBlank { L10n.source("未命名会话") }
+
     val statusPresentation: RemoteSessionStatusPresentation?
         get() = RemoteSessionStatusPresentation.forSession(this)
 
@@ -368,7 +375,9 @@ internal data class RemoteContentBlock(
     val displayMode: String? = null,
     // Set only on UI placeholders resolved from a live manifest.
     val artifactReplyMessageIds: Set<String>? = null,
-)
+) {
+    val isDesktopQuote: Boolean get() = type == "text" && blockId?.startsWith("quote_") == true
+}
 
 internal object RemoteProjectionPolicy {
     fun negotiate(serverVersions: List<Int>, capabilities: Set<String>): Int? = when {
@@ -449,7 +458,7 @@ internal data class RemoteReadViewResult(
 ) {
     val isPartial get() = !state.complete
 
-    fun acceptsApprovalPage(next: RemoteReadViewResult): Boolean =
+    fun acceptsDecisionPage(next: RemoteReadViewResult): Boolean =
         next.state.decisionsReady && routeGeneration == next.routeGeneration && version == next.version
 }
 
@@ -465,6 +474,8 @@ internal data class RemoteReadViewState(
 }
 internal data class RemoteMessageDetail(val message: RemoteMessageItem?, val tools: List<RemoteToolState>, val toolsNextCursor: String?)
 internal data class RemoteToolPage(val items: List<RemoteToolState>, val nextCursor: String?)
+internal fun remoteReconcileIntervalSeconds(configured: Int?): Int = (configured ?: 30).coerceIn(30, 60)
+
 internal data class RemoteControlCapabilities(
     val canSendText: Boolean,
     val maxTextBytes: Int,
@@ -476,7 +487,7 @@ internal data class RemoteControlCapabilities(
     val sessionControl: Boolean = false,
     val remoteApproval: Boolean = false,
     val artifactDownload: Boolean = false,
-    val reconcileIntervalSeconds: Int = 45,
+    val reconcileIntervalSeconds: Int = remoteReconcileIntervalSeconds(null),
     val deviceConnectionPolicy: RemoteDeviceConnectionPolicy? = null,
     val mobileConnectionPolicy: RemoteMobileConnectionPolicy? = null,
     val sessionDeletion: RemoteSessionDeletionAvailability? = null,
@@ -650,6 +661,10 @@ internal object RemoteLogPath {
         return "/" + result.joinToString("/")
     }
 }
+// A gateway timeout with no API envelope is still an unconfirmed response to a command.
+internal class RemoteTimeoutResponseException(status: Int, cause: Throwable) :
+    IllegalStateException("远程服务响应格式错误（HTTP $status）", cause)
+
 internal class RemoteApiException(
     val httpStatus: Int,
     val code: Int,
@@ -799,7 +814,8 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         session: AuthSession,
         mayRetrySyncTarget: Boolean,
     ) {
-        require(session.sessionCookie.isNotBlank() && session.loginCookie.isNotBlank()) {
+        require(if (owner.browserOrigin != null) session.identity.browserOrigin == owner.browserOrigin
+            else session.sessionCookie.isNotBlank() && session.loginCookie.isNotBlank()) {
             "登录票据不可用，请重新登录"
         }
         if (activeOwner != owner.ownerId) clearSession()
@@ -865,7 +881,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             features?.optBoolean("sessionControl") == true,
             features?.optBoolean("remoteApproval") == true,
             features?.optBoolean("artifactDownload") == true,
-            capability.optJSONObject("limits")?.optInt("reconcileIntervalSeconds")?.takeIf { it in 30..60 } ?: 45,
+            remoteReconcileIntervalSeconds(capability.optJSONObject("limits")?.optInt("reconcileIntervalSeconds")),
             connectionPolicy,
             mobileConnectionPolicy,
             sessionDeletion,
@@ -1650,11 +1666,14 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
 
     private fun parseSession(item: JSONObject): RemoteSessionSummary {
         val runPresence = RemoteRunPresence.parse(item)
+        val wireTitle = item.nullableString("title") ?: "未命名会话"
+        val isForked = wireTitle.startsWith(FORK_TITLE_PREFIX)
         return RemoteSessionSummary(
             id = item.requiredString("sessionId"),
             deviceId = item.requiredString("deviceId"),
             deviceName = item.nullableString("deviceName") ?: item.nullableString("deviceHostName") ?: "未命名电脑",
-            title = item.nullableString("title") ?: "未命名会话",
+            title = wireTitle.removePrefix(if (isForked) FORK_TITLE_PREFIX else LITERAL_TITLE_PREFIX),
+            isForked = isForked,
             preview = item.nullableString("preview").orEmpty(),
             updatedAt = item.nullableString("updatedAt").orEmpty(),
             createdAt = item.nullableString("createdAt"),
@@ -2901,6 +2920,9 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
                 )
                 if (status == 429) throw RemoteApiException(429, -1, "请求频繁，请稍后重试",
                     retryAfterMs = RemoteRetryAfter.millis(connection.getHeaderField("Retry-After")))
+                if (status == 408 || status == 504) {
+                    throw RemoteTimeoutResponseException(status, error)
+                }
                 throw IllegalStateException("远程服务响应格式错误（HTTP $status）", error)
             }
             val code = envelope.optInt("code", -1)

@@ -1,18 +1,19 @@
 import { BrowserAnnotationElementChangeProperty } from '../../shared/cowork/browserAnnotations';
+import { COWORK_SELECTED_TEXT_MAX_CHARS_PER_SNIPPET, COWORK_SELECTED_TEXT_MAX_SNIPPETS } from '../../shared/cowork/selectedText';
 import { ImageEditOperation } from '../../shared/imageEditing/types';
 import { remoteAnnotationPropertyLabels, remoteAnnotationTranslations } from '../../shared/remote/annotationCopy';
 import { getLanguage, type LanguageType } from '../i18n';
 import { redactReplyText, trimTrailingUnsafeReplyText } from './remoteTextRedaction';
 
 /** Local display policy only; the public text-block protocol is unchanged. */
-export const RemoteAnnotationDisplayVersion = 1;
+export const RemoteAnnotationDisplayVersion = 3;
 export const RemoteAnnotationTextLimits = { Bytes: 16 * 1024, Items: 20, Comment: 2000 } as const;
 const record = (value: unknown): Record<string, unknown> | undefined =>
   value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 const entries = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 
-/** Reads user-authored comments/edits only. DOM, paths, URLs and screenshot identifiers stay local. */
-export function buildRemoteAnnotationText(metadata: Record<string, unknown>, language: LanguageType = getLanguage()): string {
+/** Reads selected excerpts and user-authored comments/edits. DOM, paths, URLs and screenshot identifiers stay local. */
+export function buildRemoteAnnotationParts(metadata: Record<string, unknown>, language: LanguageType = getLanguage()) {
   const copy = remoteAnnotationTranslations[language], labels = remoteAnnotationPropertyLabels[language];
   const sections: string[] = [];
   let count = 0, truncated = false, visual = false;
@@ -33,6 +34,10 @@ export function buildRemoteAnnotationText(metadata: Record<string, unknown>, lan
     }
     return clean(title.split(/[\\/]/u).at(-1), 128) || copy.remoteAnnotationUnnamed;
   };
+  const snippets = entries(metadata.selectedTextSnippets);
+  const excerpts = snippets.slice(0, COWORK_SELECTED_TEXT_MAX_SNIPPETS)
+    .map(snippet => clean(record(snippet)?.text, COWORK_SELECTED_TEXT_MAX_CHARS_PER_SNIPPET))
+    .filter(Boolean);
   for (const raw of entries(metadata.browserAnnotations).slice(0, RemoteAnnotationTextLimits.Items)) {
     const batch = record(raw); if (!batch) continue;
     const lines: string[] = [];
@@ -74,9 +79,15 @@ export function buildRemoteAnnotationText(metadata: Record<string, unknown>, lan
     visual = true;
     sections.push(`${copy.remoteAnnotationImage}（${name(record(edit.source)?.title)}）\n${lines.join('\n')}`.trim());
   }
-  if (!sections.length) return '';
+
   truncated ||= entries(metadata.browserAnnotations).length > RemoteAnnotationTextLimits.Items || entries(metadata.imageEdits).length > RemoteAnnotationTextLimits.Items;
   if (visual) sections.push(copy.remoteAnnotationVisual);
+  const quoteStart = sections.join('\n\n').length + (sections.length ? 2 : 0);
+  if (excerpts.length) {
+    sections.push(`${copy.remoteSelectedText}\n${excerpts.join('\n\n')}`);
+    truncated ||= snippets.length > COWORK_SELECTED_TEXT_MAX_SNIPPETS;
+  }
+  if (!sections.length) return { text: '', quote: '' };
   let text = sections.join('\n\n');
   const suffix = `\n\n${copy.remoteAnnotationTruncated}`;
   if (Buffer.byteLength(text) > RemoteAnnotationTextLimits.Bytes - Buffer.byteLength(suffix)) {
@@ -85,5 +96,11 @@ export function buildRemoteAnnotationText(metadata: Record<string, unknown>, lan
     while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
     text = trimTrailingUnsafeReplyText(bytes.subarray(0, end).toString('utf8').trimEnd()).trimEnd(); truncated = true;
   }
-  return text + (truncated ? suffix : '');
+  const quoteVisible = excerpts.length > 0 && text.length > quoteStart + copy.remoteSelectedText.length + 1;
+  text += truncated ? suffix : '';
+  return { text, quote: quoteVisible ? text.slice(quoteStart) : '' };
+}
+
+export function buildRemoteAnnotationText(metadata: Record<string, unknown>, language?: LanguageType): string {
+  return buildRemoteAnnotationParts(metadata, language).text;
 }

@@ -4,7 +4,7 @@ import { CoworkSystemMessageKind, isInternalCompactionSystemText } from '../../c
 import { formatCoworkErrorDetailText, parseCoworkErrorDetail } from '../../shared/cowork/errorDetail';
 import { RemoteReply, type RemoteReplyBlock,RemoteReplyBlockType } from '../../shared/remote/reply';
 import { stableJson } from './canonical';
-import { buildRemoteAnnotationText } from './remoteAnnotationText';
+import { buildRemoteAnnotationParts, buildRemoteAnnotationText } from './remoteAnnotationText';
 import { redactReplyText, redactReplyValue, truncateRedactedChars } from './remoteTextRedaction';
 
 export { redactReplyText, redactReplyValue, trimTrailingUnsafeReplyText, truncateRedactedBytes, truncateRedactedChars } from './remoteTextRedaction';
@@ -43,7 +43,7 @@ export function replyUserText(content: string, metadata: Record<string, unknown>
   const annotations = redactReplyText(annotationText);
   return annotations && !text.includes(annotations) ? [text, annotations].filter(Boolean).join('\n\n') : text;
 }
-export function replyBlocks(row: { id: string; type: string; content: string }, metadata: Record<string, any>, toolName?: string, annotationText?: string): RemoteReplyBlock[] {
+export function replyBlocks(row: { id: string; type: string; content: string }, metadata: Record<string, any>, toolName?: string, annotationParts?: ReturnType<typeof buildRemoteAnnotationParts>): RemoteReplyBlock[] {
   const id = (part: string): string => replyBlockId(row.id, part);
   const text = redactReplyText(row.content || '');
   const toolCallId = replyToolCallId(String(metadata.toolUseId || metadata.toolCallId || row.id));
@@ -64,7 +64,15 @@ export function replyBlocks(row: { id: string; type: string; content: string }, 
       text: [text, typeof metadata.error === 'string' && metadata.error !== text ? redactReplyText(metadata.error) : '', redactReplyText(detailText)].filter(Boolean).join('\n\n'), ...(display ? { display } : {}) }];
   }
   if (metadata.isThinking === true) return [{ blockId: id('thinking:0'), type: RemoteReplyBlockType.Thinking, text }];
-  if (row.type === 'user') return [{ blockId: id('text:0'), type: RemoteReplyBlockType.Text, text: replyUserText(text, metadata, annotationText) }];
+  if (row.type === 'user') {
+    const parts = annotationParts ?? buildRemoteAnnotationParts(metadata);
+    const notes = parts.quote ? parts.text.slice(0, -parts.quote.length).trimEnd() : parts.text;
+    const body = replyUserText(text, metadata, notes);
+    const blocks: RemoteReplyBlock[] = [];
+    if (body || !parts.quote) blocks.push({ blockId: id('text:0'), type: RemoteReplyBlockType.Text, text: body });
+    if (parts.quote) blocks.push({ blockId: RemoteReply.QuoteBlockPrefix + id('quote:0'), type: RemoteReplyBlockType.Text, text: parts.quote });
+    return blocks;
+  }
   const blocks: RemoteReplyBlock[] = [];
   const expression = /<think(?:ing)?>([\s\S]*?)(?:<\/think(?:ing)?>|$)/gi;
   const fenced: Array<{ start: number; end: number }> = [];

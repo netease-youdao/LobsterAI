@@ -492,6 +492,7 @@ struct CloudTaskDetailView: View {
                     }
                 }
             }
+            .lobsterReadingWidth()
             .lobsterDuoPageInset()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(LobsterTheme.Colors.surface.ignoresSafeArea())
@@ -608,7 +609,7 @@ struct CloudTaskDetailView: View {
                         url: file,
                         name: target?.name ?? file.lastPathComponent,
                         mimeType: target?.mimeType,
-                        sizeBytes: target?.sizeBytes
+                        sizeBytes: target?.sizeBytes, videoHistoryKey: target?.videoHistoryKey
                     ),
                     back: cloud.clearPreview
                 )
@@ -1683,7 +1684,8 @@ struct CloudTaskDetailView: View {
                 exportingArtifactID = nil
                 showComposerFeedback(cloudUserMessage(error))
             case .success(let url):
-                ConversationArtifactFileExporter.prepare(url: url, name: name) { exportResult in
+                let displayName = WrappedVideoFile.displayName(name, key: WrappedVideoFile.historyKey(["cloud", cloud.preferenceKey, file.sha256]))
+                ConversationArtifactFileExporter.prepare(url: url, name: displayName) { exportResult in
                     analytics.finish(exportResult, success: "ready")
                     exportingArtifactID = nil
                     switch exportResult {
@@ -1789,7 +1791,8 @@ struct CloudTaskDetailView: View {
                             return false
                         }()
                         ConversationArtifactCard(
-                            fileName: file.fileName ?? L10n.text("cloud.files.originals"),
+                            fileName: WrappedVideoFile.messageCardName(file.fileName ?? L10n.text("cloud.files.originals"),
+                                key: WrappedVideoFile.historyKey(["cloud", cloud.preferenceKey, file.sha256])),
                             sizeBytes: file.sizeBytes.flatMap(Int64.init),
                             disabled: cloud.transferring && !isDownloading,
                             isDownloading: isDownloading,
@@ -1814,6 +1817,7 @@ struct CloudTaskDetailView: View {
                 }
                 .buttonStyle(LobsterScalePressStyle())
                 .frame(minHeight: 40)
+                .task(id: id) { cloud.loadOriginals(message: id, reportError: false) }
             }
         }
     }

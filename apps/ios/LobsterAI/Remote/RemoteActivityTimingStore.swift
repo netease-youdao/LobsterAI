@@ -74,7 +74,7 @@ final class RemoteActivityTimingStore {
 
     /// Same boundaries used by the conversation rows. References are boundaries;
     /// adjacent fragments without a run ID stay with their response.
-    static func groups(_ messages: [RemoteMessageItem]) -> [[RemoteMessageItem]] {
+    static func groups(_ messages: [RemoteMessageItem], startingResponseAt boundary: String? = nil) -> [[RemoteMessageItem]] {
         var groups = [[RemoteMessageItem]]()
         var previousWasReply = false
         var groupRun: String?
@@ -85,7 +85,7 @@ final class RemoteActivityTimingStore {
                 groupRun = nil
                 continue
             }
-            if previousWasReply && (groupRun == nil || message.runId == nil || groupRun == message.runId) {
+            if message.messageId != boundary && previousWasReply && (groupRun == nil || message.runId == nil || groupRun == message.runId) {
                 groups[groups.count - 1].append(item)
                 if groupRun == nil { groupRun = message.runId }
             } else {

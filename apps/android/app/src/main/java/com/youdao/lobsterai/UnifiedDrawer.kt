@@ -36,13 +36,14 @@ internal data class DrawerSourceFilter(val source: TaskSource = TaskSource.ALL, 
 internal fun DrawerFilterHeader(filter: DrawerSourceFilter, devices: List<RemoteDesktop>, hasCloud: Boolean,
     agent: String?, agentDevice: RemoteDesktop?, directory: (() -> Unit)?, selectAgentDevice: (String) -> Unit, change: (DrawerSourceFilter) -> Unit) {
     var menu by remember { mutableStateOf(false) }
-    val filtered = filter.source != TaskSource.ALL || agent != null
+    val standaloneAgent = agent.takeIf { directory == null }
+    val filtered = filter.source != TaskSource.ALL || standaloneAgent != null
     val colors = drawerPalette()
     val view = LocalView.current
     val deviceName = devices.find { it.id == filter.deviceId }?.displayName?.compactDrawerDeviceName()
     val showsFilter = (devices.isNotEmpty() && hasCloud) || devices.size > 1
     val label = when {
-        agent != null -> agent
+        standaloneAgent != null -> standaloneAgent
         filter.source != TaskSource.DESKTOP -> L10n.source(filter.source.label)
         devices.size == 1 -> L10n.source("电脑")
         deviceName != null -> deviceName
@@ -176,7 +177,7 @@ internal fun UnifiedDrawerTasks(owner: String, filter: DrawerSourceFilter, reada
         var denied by remember { mutableStateOf(false) }
         var loading by remember { mutableStateOf(false) }
         var retry by remember { mutableIntStateOf(0) }
-        var limit by remember { mutableIntStateOf(limitsByDevice[deviceId] ?: RemoteRecentSessionPolicy.LIMIT) }
+        var limit by remember { mutableIntStateOf(limitsByDevice[deviceId] ?: drawerPageSize) }
         var loadedLimit by remember { mutableIntStateOf(0) }
         var lastRevision by remember { mutableStateOf<Any?>(null) }
         LaunchedEffect(active, online, revision, retry, limit) {
@@ -229,11 +230,19 @@ internal fun UnifiedDrawerTasks(owner: String, filter: DrawerSourceFilter, reada
             .sortedByDescending { RemoteSessionReadState.instant(it.updatedAt) }.distinctBy { it.id }
         val visible = remoteRows.take(limit)
         val cloudRecords = ws?.tasks.orEmpty().associateBy { it.getString("id") }
-        val rows = mergeTaskSources(cloudRecords.values.map { it.cloudSummary() }, visible)
+        val merged = mergeTaskSources(cloudRecords.values.map { it.cloudSummary() }, visible)
         val now by drawerTimelineClock(active, visible, activities, pending)
         val cloudFailed = ws?.listError == true
         val desktopFailed = desktop && failed
-        val partial = filter.source == TaskSource.ALL && rows.isNotEmpty()
+        val cloudMore = ws?.cursor != null
+        val desktopMore = desktop && (remoteRows.size > limit || page.nextCursor != null)
+        val cloudTail = merged.lastOrNull { it.cloud && it.date != null }?.date
+        val desktopTail = merged.lastOrNull { !it.cloud && it.date != null }?.date
+        val partial = filter.source == TaskSource.ALL && merged.isNotEmpty()
+        val pages = nextTaskPages(cloudMore && !(partial && cloudFailed), cloudTail,
+            remoteRows.size > limit || (desktopMore && !(partial && desktopFailed)), desktopTail)
+        val rows = chronologicalDrawerRows(merged, cloudTail.takeIf { cloudMore && !cloudFailed },
+            desktopTail.takeIf { remoteRows.size > limit || (desktopMore && !desktopFailed) })
         if (partial && ws?.listError == true) TaskSyncNotice("云端任务暂未同步", ws.listBusy) { coroutine.launch { ws.retryList() } }
         if (partial && desktopFailed) TaskSyncNotice("电脑任务暂未同步", loading) { retry++ }
         DrawerDatedRows(rows, now, { it.session }, rowKey = { it.key }) { item ->
@@ -249,14 +258,12 @@ internal fun UnifiedDrawerTasks(owner: String, filter: DrawerSourceFilter, reada
             } else {
                 val loadingTask = RemoteDrawerActivity.isPendingLoading(pending[session.id], now.toEpochMilli()) ||
                     (activities[session.id] ?: RemoteDrawerActivity.initial(session)).isLoading(now.toEpochMilli())
-                DrawerRecentTaskRow(session.title.ifBlank { L10n.source("未命名会话") }, session.id == selectedRemote,
+                DrawerRecentTaskRow(session.displayTitle, session.id == selectedRemote,
                     completedUnread = session.id in unread, failedUnread = session.id in failedUnread,
                     loading = loadingTask, needsAttention = session.needsDrawerAttention, session = session, active = active,
                     source = TaskSource.DESKTOP.takeIf { showSource }) { openRemote(session) }
             }
         }
-        val pages = nextTaskPages(ws?.cursor != null, rows.lastOrNull { it.cloud }?.date,
-            desktop && (remoteRows.size > limit || page.nextCursor != null), rows.lastOrNull { !it.cloud }?.date)
         if (rows.isEmpty() && !pages.first && !pages.second) {
             when {
                 (loading && loadedLimit == 0) || (ws?.listBusy == true && !ws.tasksLoaded) -> Column(Modifier.fillMaxWidth().semantics {
@@ -298,7 +305,7 @@ internal fun UnifiedDrawerTasks(owner: String, filter: DrawerSourceFilter, reada
         }
         if (pages.first || pages.second) DrawerPageButton("显示更多", loading || ws?.listBusy == true) {
             if (pages.first) coroutine.launch { ws?.list(more = true) }
-            if (pages.second) limit += RemoteRecentSessionPolicy.LIMIT
+            if (pages.second) limit += drawerPageSize
         }
     }
 }

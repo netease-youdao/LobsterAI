@@ -1424,6 +1424,28 @@ const coworkSlice = createSlice({
       }
     },
 
+    updateCurrentSessionRecoveryTokens(state, action: PayloadAction<{
+      sessionId: string;
+      legacyContinuationToken?: string;
+      historyRecoveryToken?: string;
+    }>) {
+      const { sessionId, legacyContinuationToken, historyRecoveryToken } = action.payload;
+      if (state.currentSession?.id !== sessionId) return;
+      const hadTokens = Boolean(
+        state.currentSession.legacyContinuationToken || state.currentSession.historyRecoveryToken,
+      );
+      const hasTokens = Boolean(legacyContinuationToken || historyRecoveryToken);
+      state.currentSession.legacyContinuationToken = legacyContinuationToken;
+      state.currentSession.historyRecoveryToken = historyRecoveryToken;
+      // When previously-present recovery tokens clear, drop transient client-only
+      // recoveryRequired cards so stale errors do not reappear after recovery.
+      if (hadTokens && !hasTokens) {
+        state.currentSession.messages = state.currentSession.messages.filter(
+          message => !(message.type === 'system' && message.metadata?.recoveryRequired === true),
+        );
+      }
+    },
+
     enqueuePendingPermission(state, action: PayloadAction<CoworkPermissionRequest>) {
       if (action.payload.approval) mergePermissionState(state, action.payload.approval);
       const latest = state.permissionStates[action.payload.requestId];
@@ -1771,6 +1793,7 @@ export const {
   updateSessionPinned,
   updateSessionTitle,
   updateCurrentSessionModelOverride,
+  updateCurrentSessionRecoveryTokens,
   enqueuePendingPermission,
   updatePendingPermissionState,
   setPermissionSubmissionState,

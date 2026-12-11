@@ -26,6 +26,11 @@
 "login.error.code" = "Enter a valid verification code.";
 "login.error.phone" = "Enter a valid phone number.";
 "login.method.subtitle" = "The Work Agent Loved by Millions";
+"login.method.other" = "Other sign-in options";
+"login.method.employee" = "NetEase Employee Sign In";
+"login.employee.cancel" = "Cancel Pending Sign-In";
+"login.employee.confirmAccount" = "Sign in to LobsterAI with employee account %@?";
+"login.employee.failed" = "Employee sign-in could not be completed. Please try again.";
 "login.method.phone" = "Sign In with Phone";
 "login.capability.app.title" = "App Development";
 "login.capability.app.summary" = "Turn one request into a working app.";
@@ -70,7 +75,8 @@
 "profile.privacy.usage_analytics.title" = "Help improve LobsterAI";
 "profile.privacy.usage_analytics.description" = "Allow basic usage analytics to help improve the product. Chat content, file content, and API keys are not uploaded.";
 "profile.about.test_mode" = "Test Mode";
-"profile.about.title" = "About Us";
+"profile.about.title" = "About LobsterAI";
+"profile.current_version" = "Current Version %@";
 "profile.avatar.default" = "Default\nAvatar";
 "profile.logout.action" = "Log Out";
 "profile.logout.progress" = "Logging Out...";
@@ -334,6 +340,7 @@
 "voice.input.cancel" = "Cancel recording";
 "voice.input.finish" = "Finish recording";
 "voice.input.listening" = "Listening";
+"分叉" = "Fork";
 "未命名会话" = "Untitled Conversation";
 "正在同步任务…" = "Syncing Tasks…";
 "任务同步失败" = "Task sync failed";

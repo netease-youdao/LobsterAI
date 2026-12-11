@@ -35,13 +35,22 @@ internal data class RemoteOptimisticContinuation(
     private fun afterBaseline(message: RemoteMessageItem) =
         baselineDisplayOrdinal == null || numericOrder(ordinal(message), baselineDisplayOrdinal) == 1
 
+    // The server's user row supplies the turn boundary for anonymous fragments.
+    // Only defer new fragments for display; the sync cache retains every revision.
+    private fun deferredUntilUser(message: RemoteMessageItem): Boolean =
+        !message.isReference && message.role != "user" && message.runId == null && message.commandId == null &&
+            message.id !in baselineResponseMessageIds && afterBaseline(message)
+
+    fun messagesForDisplay(messages: List<RemoteMessageItem>): List<RemoteMessageItem> =
+        if (projectedUser(messages) == null) messages.filterNot(::deferredUntilUser) else messages
+
     fun placementResponseId(messages: List<RemoteMessageItem>): String? {
         if (projectedUser(messages) != null) return null
         authoritativeResponse(messages, visibleOnly = true)?.let { return it.id }
         if (effectiveRunId(messages) != null) return null
         val users = messages.filter { !it.isReference && it.role == "user" && it.id !in baselineUserMessageIds }
         return messages.filter { reply ->
-            !reply.isReference && reply.role != "user" && !isPreviousResponse(reply) &&
+            !reply.isReference && reply.role != "user" && !isPreviousResponse(reply) && !deferredUntilUser(reply) &&
                 RemoteConversationTimeline.isVisible(reply) && afterBaseline(reply) &&
                 (commandId == null || reply.commandId == null || reply.commandId == commandId) &&
                 users.none { user ->

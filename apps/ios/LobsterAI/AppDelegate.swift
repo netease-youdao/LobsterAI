@@ -16,7 +16,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         _ application: UIApplication,
         supportedInterfaceOrientationsFor window: UIWindow?
     ) -> UIInterfaceOrientationMask {
-        let sceneDelegate = (window ?? self.window)?.windowScene?.delegate as? SceneDelegate
+        let sceneWindow = window ?? self.window
+        if (sceneWindow?.traitCollection.userInterfaceIdiom ?? UIDevice.current.userInterfaceIdiom) == .pad { return .all }
+        let sceneDelegate = sceneWindow?.windowScene?.delegate as? SceneDelegate
         return sceneDelegate?.supportsHingeRotation == true ? .all : .portrait
     }
 
@@ -71,9 +73,16 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         open url: URL,
         options: [UIApplication.OpenURLOptionsKey: Any] = [:]
     ) -> Bool {
+        Self.handleIncomingURL(url)
+    }
+
+    @discardableResult
+    static func handleIncomingURL(_ url: URL) -> Bool {
         guard UserDefaults.standard.bool(forKey: InstallationConsent.key) else { return false }
         #if canImport(LobsterNativeLogin)
-        return LobsterNativeTelemetry.handleURL(url)
+        // Also initializes the host's session storage bridge on a cold launch.
+        _ = LoginClient.shared
+        return LobsterNativeAccount.shared.handleBrowserCallback(url) || LobsterNativeTelemetry.handleURL(url)
         #else
         return false
         #endif
@@ -99,8 +108,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             guard let contentView = window.rootViewController?.view else { return }
             contentView.addInteraction(UIHingeInteraction { [weak self, weak window] _, update in
                 guard let self, let window else { return }
-                // Keep the existing iPad policy, even if future iPads have hinges.
-                // Hinge capability, not screen size or a model identifier, enables rotation.
+                // A hinge also enables rotation for phone scenes.
                 guard window.traitCollection.userInterfaceIdiom == .phone,
                       update.hinge != nil,
                       !self.supportsHingeRotation else { return }
@@ -143,12 +151,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     private func handleURLs(_ contexts: Set<UIOpenURLContext>) {
-        guard UserDefaults.standard.bool(forKey: InstallationConsent.key) else { return }
-        #if canImport(LobsterNativeLogin)
-        for context in contexts {
-            _ = LobsterNativeTelemetry.handleURL(context.url)
-        }
-        #endif
+        for context in contexts { AppDelegate.handleIncomingURL(context.url) }
     }
 }
 

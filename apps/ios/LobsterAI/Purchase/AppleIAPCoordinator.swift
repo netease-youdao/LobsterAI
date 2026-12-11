@@ -153,6 +153,8 @@ import os.log
     private var catalogRecheckTask: Task<Void, Never>?
     private var catalogRecheckTaskID: UUID?
     private var catalogRecheckAttempts = 0
+    private var presentationRefreshTask: Task<Void, Never>?
+    private var presentationRefreshTaskID: UUID?
     private let catalogRecheckDelays: [TimeInterval]
     private let expiryRecheckDelays: [TimeInterval]
     private var expiryRecheckTask: Task<Void, Never>?
@@ -217,6 +219,7 @@ import os.log
         generation += 1
         updateRenewalCheck(nil)
         stopCatalogRecheck()
+        stopPresentationRefresh()
         catalogRecheckAttempts = 0
         stopEntitlementRefresh()
         stopMembershipChecks()
@@ -288,9 +291,10 @@ import os.log
         if value {
             refresh(); scheduleEntitlementRefresh()
             scheduleExpiryRecheck()
+            schedulePresentationRefresh()
             if Date() < requestNotBefore { scheduleNetworkRecovery() }
         }
-        else { stopCatalogRecheck(); stopEntitlementRefresh(); stopMembershipChecks(); stopNetworkRecovery(); polls.values.forEach { $0.cancel() }; polls.removeAll(); receiptlessPolls.removeAll(); resultReadQueue.removeAll() }
+        else { stopCatalogRecheck(); stopPresentationRefresh(); stopEntitlementRefresh(); stopMembershipChecks(); stopNetworkRecovery(); polls.values.forEach { $0.cancel() }; polls.removeAll(); receiptlessPolls.removeAll(); resultReadQueue.removeAll() }
     }
     private func startListener() {
         listener = Task { [weak self, store] in
@@ -391,6 +395,7 @@ import os.log
         let epoch = generation
         refreshRequested = false
         stopCatalogRecheck()
+        stopPresentationRefresh()
         refreshing = true
         trace("refresh_started cached=\(checkoutReady)")
         refreshOperation = Task { [weak self] in
@@ -597,6 +602,7 @@ import os.log
     private func loadCatalog(_ user: LoginUser, _ owner: String, _ epoch: Int) async {
         guard await admitForegroundRead(owner, epoch, route: "products") else { return }
         stopCatalogRecheck()
+        stopPresentationRefresh()
         catalogRevision += 1
         let revision = catalogRevision
         do {
@@ -607,6 +613,7 @@ import os.log
             guard current(epoch, owner), catalogRevision == revision else { return }
             environment = catalog.environment
             offers = IAPOffer.intersect(catalog, products)
+            schedulePresentationRefresh()
             let blocked = offers.filter { !$0.purchasable }
             let unavailable = blocked.filter { $0.unavailableReason == "product_unavailable" }.count
             let conflicts = blocked.filter { $0.unavailableReason == "subscription_overlap" }.count
@@ -625,10 +632,12 @@ import os.log
         if visible {
             catalogRecheckAttempts = 0
             scheduleCatalogRecheck()
+            schedulePresentationRefresh()
             scheduleExpiryRecheck()
         } else {
             invalidateCheckoutPreparation()
             stopCatalogRecheck()
+            stopPresentationRefresh()
             stopMembershipChecks()
         }
     }
@@ -645,6 +654,37 @@ import os.log
 
     private func stopCatalogRecheck() {
         catalogRecheckTask?.cancel(); catalogRecheckTask = nil; catalogRecheckTaskID = nil
+    }
+
+    private func stopPresentationRefresh() {
+        presentationRefreshTask?.cancel(); presentationRefreshTask = nil; presentationRefreshTaskID = nil
+    }
+
+    private func schedulePresentationRefresh() {
+        stopPresentationRefresh()
+        guard checkoutVisible, active, networkAvailable != false, !busy, !refreshing,
+              checkoutStage == .idle, purchaseTransactionID == nil,
+              let user, let owner else { return }
+        let boundaries = offers.compactMap { $0.presentation?.nextChangeAtEpochMs }.filter { $0 > 0 }
+        guard let earliest = boundaries.min() else { return }
+        let target = Date(timeIntervalSince1970: TimeInterval(earliest) / 1000.0)
+        let remaining = target.timeIntervalSinceNow
+        let baseDelay = remaining <= 0 ? 5.0 : min(86400.0, remaining + 0.025)
+        let delay = max(baseDelay, requestNotBefore.timeIntervalSinceNow, nextReadAt - ProcessInfo.processInfo.systemUptime)
+        let epoch = generation
+        let id = UUID()
+        presentationRefreshTaskID = id
+        presentationRefreshTask = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: UInt64(max(0.025, min(86400.0, delay)) * 1_000_000_000)) }
+            catch { return }
+            guard let self, self.current(epoch, owner), self.presentationRefreshTaskID == id else { return }
+            self.presentationRefreshTask = nil
+            self.presentationRefreshTaskID = nil
+            guard self.checkoutVisible, self.active, !self.busy, !self.refreshing,
+                  self.checkoutStage == .idle, self.purchaseTransactionID == nil else { return }
+            self.trace("presentation_boundary_refresh_started boundary_ms=\(earliest)")
+            await self.loadCatalog(user, owner, epoch)
+        }
     }
 
     private func scheduleCatalogRecheck() {
@@ -2130,7 +2170,7 @@ import os.log
     func connectivityChanged(_ available: Bool) {
         let previous = networkAvailable
         networkAvailable = available
-        if !available { stopCatalogRecheck(); stopNetworkRecovery(); stopEntitlementRefresh(); return }
+        if !available { stopCatalogRecheck(); stopPresentationRefresh(); stopNetworkRecovery(); stopEntitlementRefresh(); return }
         guard previous == false else { return }
         scheduleNetworkRecovery()
     }

@@ -24,28 +24,54 @@ class ModelPickerParityTest {
   fun matches(node: AccessibilityNodeInfo, label: String) =
    node.text?.lines()?.any { it.trim() == label } == true || node.contentDescription?.toString() == label
   fun click(label: String) {
-   var node = all().first { matches(it, label) }
+   val deadline = SystemClock.uptimeMillis() + 5000
+   var match = all().firstOrNull { matches(it, label) }
+   while (match == null && SystemClock.uptimeMillis() < deadline) {
+    SystemClock.sleep(50)
+    match = all().firstOrNull { matches(it, label) }
+   }
+   var node = requireNotNull(match) { "Missing '$label' in: " + all().mapNotNull { it.contentDescription ?: it.text } }
    while (!node.isClickable) node = node.parent ?: error(label)
    assertTrue(node.performAction(AccessibilityNodeInfo.ACTION_CLICK))
    inst.waitForIdleSync()
    SystemClock.sleep(350)
   }
   try {
-   inst.runOnMainSync {activity.setContent {LobsterTheme {activity.ModelPickerSheet(models,models.first().key,null,null,null,onDismiss={},onCommit={key, level -> committed=key; committedThinking=level})}}}
+   inst.runOnMainSync { activity.setContent { LobsterTheme {
+    activity.ModelPickerSheet(
+     models = models.reversed(), initialModelKey = "__inherit_agent__", initialThinking = "off",
+     aliasKey = "__inherit_agent__", aliasTitle = null, resolvedAliasModel = models.first(),
+     aliasSelectsResolvedModel = true, onDismiss = {},
+     onCommit = { key, level -> committed = key; committedThinking = level },
+    )
+   } } }
    inst.waitForIdleSync();SystemClock.sleep(700)
    val deadline=SystemClock.uptimeMillis()+5000
-   val switchLabel = L10n.source("思考模式")
+   val switchLabel = L10n.text("modelPicker.params.thinkingToggle")
    fun switches() = all().filter { it.text?.toString() == switchLabel || it.contentDescription?.toString() == switchLabel }.map { label ->
     generateSequence(label) { it.parent }.first { it.refresh() && it.isCheckable && it.isClickable }
    }
    while(all().none { it.text?.toString() == "旗舰" } && SystemClock.uptimeMillis()<deadline) SystemClock.sleep(100)
+   assertTrue(all().any { matches(it, L10n.source("更多")) })
    val initialImage=automation.takeScreenshot()
    File(context.cacheDir,"model-picker-initial.png").outputStream().use {initialImage.compress(Bitmap.CompressFormat.PNG,100,it)};initialImage.recycle()
    assertTrue(switches().isEmpty())
+   assertNull(committed)
+   assertTrue(all().none { matches(it, "跟随 Agent 默认配置") })
+   assertTrue(all().any { matches(it, L10n.source("当前使用")) })
+   val current = all().first { matches(it, "快速") }
+   assertTrue(generateSequence(current) { it.parent }.any { it.isSelected || it.isChecked })
+   click("快速")
+   assertEquals(models.first().key, committed)
+   assertEquals("off", committedThinking)
+   click(L10n.source("配置参数") + " · 旗舰")
+   click(L10n.source("关闭"))
+   assertEquals(models.first().key, committed)
+   assertEquals("off", committedThinking)
    click("旗舰")
    assertEquals(models.last().key, committed)
    click(L10n.source("配置参数") + " · 旗舰")
-   val strength = L10n.source("思考强度")
+   val strength = L10n.text("modelPicker.params.effort")
    val high = L10n.source("高")
    val off = L10n.source("关闭")
    val maximum = L10n.source("最大")
