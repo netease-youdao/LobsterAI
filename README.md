@@ -59,7 +59,7 @@ Built by [NetEase Youdao](https://www.youdao.com/), LobsterAI is the first open-
 LobsterAI includes production-grade native mobile clients right in this repository — [`apps/ios`](apps/ios) in **SwiftUI** and [`apps/android`](apps/android) in **Jetpack Compose** — turning your Mac or Windows machine into a mobile AI workstation.
 
 <div align="center">
-  <img src="docs/res/screenshots/mobile-showcase.png" alt="LobsterAI mobile app: Home screen, live remote desktop session with interactive tables, and multi-agent session drawer" width="100%" />
+  <img src="docs/res/screenshots/mobile-showcase-en.png" alt="LobsterAI mobile app: Home screen, live remote desktop session with interactive tables, and multi-agent session drawer" width="100%" />
   <p><sub>Home &amp; quick task dispatch · Live remote desktop session with interactive deliverables · Multi-agent &amp; synced session drawer</sub></p>
 </div>
 

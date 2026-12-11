@@ -59,7 +59,7 @@ LobsterAI 由[网易有道](https://www.youdao.com/)出品，是国内大厂首�
 LobsterAI 已在本仓库完整开源原生移动端客户端——基于 **SwiftUI** 的 [`apps/ios`](apps/ios) 与基于 **Jetpack Compose** 的 [`apps/android`](apps/android)，把你的 Mac 或 Windows 电脑变成随身 AI 工作站。
 
 <div align="center">
-  <img src="docs/res/screenshots/mobile-showcase.png" alt="LobsterAI 移动端 App：首页快捷派活、远程控制电脑执行并实时查看交互式数据表、多 Agent 切换与跨端任务同步" width="100%" />
+  <img src="docs/res/screenshots/mobile-showcase-zh.png" alt="LobsterAI 移动端 App：首页快捷派活、远程控制电脑执行并实时查看交互式数据表、多 Agent 切换与跨端任务同步" width="100%" />
   <p><sub>首页快捷派活与连接电脑 · 远程控制电脑执行并实时查看交互式表格 · 多 Agent 切换与跨端任务同步</sub></p>
 </div>
 
