@@ -70,7 +70,8 @@
 "profile.privacy.usage_analytics.title" = "Help improve LobsterAI";
 "profile.privacy.usage_analytics.description" = "Allow basic usage analytics to help improve the product. Chat content, file content, and API keys are not uploaded.";
 "profile.about.test_mode" = "Test Mode";
-"profile.about.title" = "About Us";
+"profile.about.title" = "About LobsterAI";
+"profile.current_version" = "Current Version %@";
 "profile.avatar.default" = "Default\nAvatar";
 "profile.logout.action" = "Log Out";
 "profile.logout.progress" = "Logging Out...";

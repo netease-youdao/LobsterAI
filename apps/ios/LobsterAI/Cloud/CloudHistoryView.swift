@@ -492,6 +492,7 @@ struct CloudTaskDetailView: View {
                     }
                 }
             }
+            .lobsterReadingWidth()
             .lobsterDuoPageInset()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(LobsterTheme.Colors.surface.ignoresSafeArea())

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
@@ -154,6 +155,37 @@ class LoginConsentInteractionTest {
                 assertEquals(button, Rect().also { requireNotNull(find(root, "手机号登录")).getBoundsInScreen(it) })
                 assertEquals(consent, Rect().also { requireNotNull(find(root, "同意协议")).getBoundsInScreen(it) })
             }
+        } finally {
+            instrumentation.runOnMainSync { activity.finish() }
+        }
+    }
+
+    @Test fun shortLoginWindowCanScrollToTheVerificationButton() {
+        val activity = foregroundUiTestActivity()
+        val submitted = AtomicInteger()
+        try {
+            instrumentation.runOnMainSync {
+                activity.setContent {
+                    // Available space above the keyboard on a short landscape window.
+                    LobsterTheme {
+                        Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+                            Box(Modifier.fillMaxWidth().height(300.dp)) {
+                                LoginPhonePage("13800000000", false, null, {}, { submitted.incrementAndGet() }, {})
+                            }
+                        }
+                    }
+                }
+            }
+            val field = node(L10n.source("手机号"))
+            var form = field.parent
+            while (form != null && !form.isScrollable) form = form.parent
+            // Some keyboards already scroll the focused form to the end.
+            form?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+            val label = L10n.source("获取验证码")
+            val button = node(label)
+            assertTrue(button.isVisibleToUser)
+            click(label)
+            assertEquals(1, submitted.get())
         } finally {
             instrumentation.runOnMainSync { activity.finish() }
         }

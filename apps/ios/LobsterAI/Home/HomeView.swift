@@ -397,6 +397,7 @@ private struct HomeMainContent: View {
                         .modifier(HomeKeyboardDismissArea())
                 }
             }
+            .lobsterReadingWidth()
             .lobsterTopBar { self.header }
             .lobsterDuoPageInset()
             .allowsHitTesting(!isAttachmentMenuPresented)
@@ -6409,6 +6410,7 @@ struct AgentSpaceView: View {
                         .allowsHitTesting(false)
                 }
             }
+            .lobsterReadingWidth()
             .lobsterTopBar { topHeader }
             .lobsterDuoPageInset()
             .allowsHitTesting(!isAttachmentMenuPresented)

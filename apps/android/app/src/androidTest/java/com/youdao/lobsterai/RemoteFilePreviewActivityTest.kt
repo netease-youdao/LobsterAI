@@ -35,11 +35,11 @@ class RemoteFilePreviewActivityTest {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val activity = instrumentation.startActivitySync(intent)
         instrumentation.waitForIdleSync()
-        assertPagesVisible(instrumentation)
+        assertPagesReachable(instrumentation)
         assertFalse(activity.isFinishing)
         instrumentation.runOnMainSync { activity.recreate() }
         instrumentation.waitForIdleSync()
-        assertPagesVisible(instrumentation)
+        assertPagesReachable(instrumentation)
         instrumentation.runOnMainSync { activity.finish() }
     }
 
@@ -583,19 +583,34 @@ class RemoteFilePreviewActivityTest {
         return pdf.toString().toByteArray(Charsets.US_ASCII)
     }
 
-    private fun assertPagesVisible(instrumentation: android.app.Instrumentation) {
-        repeat(20) {
-            Thread.sleep(150)
-            val screenshot = instrumentation.uiAutomation.takeScreenshot()
-            val first = screenshot.getPixel(screenshot.width / 2, screenshot.height / 2)
-            val second = screenshot.getPixel(screenshot.width / 2, screenshot.height * 85 / 100)
-            screenshot.recycle()
-            val green = Color.green(first) > Color.red(first) + 70 &&
-                Color.green(first) > Color.blue(first) + 70
-            val blue = Color.blue(second) > Color.red(second) + 70 &&
-                Color.blue(second) > Color.green(second) + 70
-            if (green && blue) return
+    private fun assertPagesReachable(instrumentation: android.app.Instrumentation) {
+        val automation = instrumentation.uiAutomation
+        for (targetPage in 0..1) {
+            var visible = false
+            for (attempt in 0 until 20) {
+                Thread.sleep(150)
+                val screenshot = automation.takeScreenshot()
+                val x = screenshot.width / 2
+                val top = screenshot.height / 4
+                val bottom = screenshot.height * 85 / 100
+                val colors = (top..bottom step 16).map { screenshot.getPixel(x, it) }
+                screenshot.recycle()
+                val green = colors.any { Color.green(it) > maxOf(Color.red(it), Color.blue(it)) + 70 }
+                val blue = colors.any { Color.blue(it) > maxOf(Color.red(it), Color.green(it)) + 70 }
+                if (if (targetPage == 0) green else blue) {
+                    visible = true
+                    break
+                }
+                // Landscape may show only part of one page. Also handle a restored scroll position.
+                if (green || blue) {
+                    val from = if (targetPage == 0) top else bottom
+                    val to = if (targetPage == 0) bottom else top
+                    android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                        automation.executeShellCommand("input swipe $x $from $x $to 250"),
+                    ).use { it.readBytes() }
+                }
+            }
+            assertTrue("PDF page ${targetPage + 1} should be reachable after rendering", visible)
         }
-        assertTrue("Both PDF pages should be visible after rendering", false)
     }
 }

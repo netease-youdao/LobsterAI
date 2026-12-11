@@ -55,6 +55,7 @@ class PurchasePreviewCatalogTest {
         assertEquals("进阶版", plan.name)
         assertEquals("稳定使用推荐", plan.tag)
         assertEquals("新年首月加赠25%", plan.bonusBadge)
+        assertEquals("每月自动续订，可随时取消", plan.monthlyPresentation!!.subscriptionText)
         assertEquals("10,000积分每月", plan.monthlyPresentation!!.mainCreditsText)
         assertEquals("新年首月加赠 2,500 积分，2027-01-10 00:00 前有效", plan.monthlyPresentation!!.bonusCreditsText)
         assertEquals("有效期1个月", plan.monthlyPresentation!!.compactValidityText)

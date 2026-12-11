@@ -289,7 +289,9 @@ internal object HttpPurchasePlanCatalog : PurchasePlanLoading {
             recommended = node.optBoolean("recommended", false),
             recommendationText = optText(node, "recommendationText"),
             bonusBadgeText = optText(node, "bonusBadgeText"),
-            subscriptionText = subscriptionText,
+            subscriptionText = if (subscriptionText.removeSuffix("。") == "自动续订，可随时取消") {
+                "每月${subscriptionText}"
+            } else subscriptionText,
             mainCreditsText = mainText,
             bonusCreditsText = optText(creditsObj, "bonusText"),
             validityText = validityText,

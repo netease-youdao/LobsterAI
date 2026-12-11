@@ -814,6 +814,14 @@ struct ComposerGenerationNotice: View {
 }
 
 extension View {
+    @ViewBuilder func lobsterReadingWidth() -> some View {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            frame(maxWidth: LobsterTheme.Metrics.contentWidth).frame(maxWidth: .infinity)
+        } else {
+            self
+        }
+    }
+
     /// Floating Liquid Glass chrome on iOS 26+, with crisp frosted fallback on iOS 15-25.
     @ViewBuilder
     func lobsterGlassControl<S: Shape>(in shape: S, interactive: Bool = true) -> some View {

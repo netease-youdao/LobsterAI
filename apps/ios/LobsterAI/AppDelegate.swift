@@ -16,7 +16,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         _ application: UIApplication,
         supportedInterfaceOrientationsFor window: UIWindow?
     ) -> UIInterfaceOrientationMask {
-        let sceneDelegate = (window ?? self.window)?.windowScene?.delegate as? SceneDelegate
+        let sceneWindow = window ?? self.window
+        if (sceneWindow?.traitCollection.userInterfaceIdiom ?? UIDevice.current.userInterfaceIdiom) == .pad { return .all }
+        let sceneDelegate = sceneWindow?.windowScene?.delegate as? SceneDelegate
         return sceneDelegate?.supportsHingeRotation == true ? .all : .portrait
     }
 
@@ -99,8 +101,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             guard let contentView = window.rootViewController?.view else { return }
             contentView.addInteraction(UIHingeInteraction { [weak self, weak window] _, update in
                 guard let self, let window else { return }
-                // Keep the existing iPad policy, even if future iPads have hinges.
-                // Hinge capability, not screen size or a model identifier, enables rotation.
+                // A hinge also enables rotation for phone scenes.
                 guard window.traitCollection.userInterfaceIdiom == .phone,
                       update.hinge != nil,
                       !self.supportsHingeRotation else { return }

@@ -158,6 +158,8 @@ internal object L10n {
     private val chinese = mapOf(
         "modelPicker.params.thinkingToggle" to "深度思考",
         "modelPicker.params.effort" to "思考深度",
+        "profile.about.title" to "关于LobsterAI",
+        "profile.version.format" to "当前版本 %s",
         "profile.theme.title" to "主题",
         "profile.font_size.title" to "字体大小",
         "appearance.theme.system" to "跟随系统",
@@ -179,6 +181,8 @@ internal object L10n {
     private val english = mapOf(
         "modelPicker.params.thinkingToggle" to "Thinking",
         "modelPicker.params.effort" to "Effort",
+        "profile.about.title" to "About LobsterAI",
+        "profile.version.format" to "Current Version %s",
         "profile.theme.title" to "Theme",
         "profile.font_size.title" to "Font Size",
         "appearance.theme.system" to "System",

@@ -113,8 +113,8 @@ internal fun ProfileDisclosure(tint: Color, size: Dp = 12.dp) {
 @Composable
 internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, language: String,
     balanceLabel: String, planName: String, languageLabel: String, privacyLabel: String,
-    aboutLabel: String, logoutLabel: String, onLanguage: () -> Unit,
-    onPrivacy: () -> Unit, onAbout: () -> Unit, onLogout: () -> Unit,
+    logoutLabel: String, onLanguage: () -> Unit,
+    onPrivacy: () -> Unit, onAbout: () -> Unit, onVersion: () -> Unit, onLogout: () -> Unit,
     appearance: AppAppearanceStore? = null, languageCode: AppLanguage = AppLanguage.ENGLISH,
     onFeedback: (() -> Unit)? = null, onFontSize: () -> Unit = {}, onAccountClosure: (() -> Unit)? = null, onUsage: (() -> Unit)? = null,
     onPurchase: (() -> Unit)? = null, onBilling: (() -> Unit)? = null, isFreeUser: Boolean = false,
@@ -192,12 +192,17 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
                     HorizontalDivider(Modifier.padding(start = 52.dp, end = 18.dp), thickness = 0.5.dp, color = colors.separator)
                 }
                 ProfileMenuRow(privacyLabel, LobsterIconName.Lock, onClick = onPrivacy)
-                HorizontalDivider(Modifier.padding(start = 52.dp, end = 18.dp), thickness = 0.5.dp, color = colors.separator)
                 if (onFeedback != null) {
-                    ProfileMenuRow(feedbackText("帮助与反馈", "Help & Feedback", languageCode), LobsterIconName.FeedbackCircle, onClick = onFeedback)
                     HorizontalDivider(Modifier.padding(start = 52.dp, end = 18.dp), thickness = 0.5.dp, color = colors.separator)
+                    ProfileMenuRow(feedbackText("帮助与反馈", "Help & Feedback", languageCode), LobsterIconName.FeedbackCircle, onClick = onFeedback)
                 }
-                ProfileMenuRow(aboutLabel, LobsterIconName.InfoCircle, value = BuildConfig.VERSION_NAME, onClick = onAbout)
+            }
+            Spacer(Modifier.height(ProfileVisuals.sectionSpacing))
+            Column(Modifier.profileCard()) {
+                ProfileMenuRow(L10n.text("profile.about.title", languageCode), LobsterIconName.InfoCircle, onClick = onAbout)
+                HorizontalDivider(Modifier.padding(start = 52.dp, end = 18.dp), thickness = 0.5.dp, color = colors.separator)
+                ProfileMenuRow(L10n.text("profile.version.format", languageCode).format(BuildConfig.VERSION_NAME),
+                    LobsterIconName.ArrowUpCircle, onClick = onVersion)
             }
             Spacer(Modifier.height(ProfileVisuals.sectionSpacing))
             Column(Modifier.fillMaxWidth().profileCard()) {

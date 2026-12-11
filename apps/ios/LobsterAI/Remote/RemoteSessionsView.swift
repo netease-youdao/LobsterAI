@@ -1352,6 +1352,7 @@ private struct RemoteConversationDetail: View {
                         .layoutPriority(2)
                 }
             }
+            .lobsterReadingWidth()
             .lobsterDuoPageInset()
             .background(LobsterTheme.Colors.surface.edgesIgnoringSafeArea(.all))
             .overlay(self.commandToastView)
