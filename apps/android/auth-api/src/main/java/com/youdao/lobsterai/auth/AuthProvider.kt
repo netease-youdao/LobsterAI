@@ -10,7 +10,11 @@ data class AuthIdentity(
     val phone: String?,
     val nickname: String?,
     val avatarUrl: String? = null,
+    val browserOrigin: String? = null,
 )
+
+fun accountOwnerId(accountId: String, ydUserId: String?, browserOrigin: String?): String =
+    if (browserOrigin != null) "browser:$accountId" else ydUserId?.trim()?.takeIf(String::isNotEmpty) ?: accountId
 
 data class AuthSession(
     val identity: AuthIdentity,
@@ -18,7 +22,18 @@ data class AuthSession(
     val loginCookie: String,
 )
 
+class BrowserAccountGrant(val identity: AuthIdentity, val accessToken: String, val refreshToken: String)
+
+interface BrowserAccountLogin {
+    val logoResource: Int
+    fun entryUri(origin: String): android.net.Uri
+    fun callbackCode(uri: android.net.Uri): String?
+    /** Blocking exchange and account verification, called on a worker thread. */
+    fun exchange(origin: String, code: String): BrowserAccountGrant
+}
+
 interface AuthProvider {
+    val browserLogin: BrowserAccountLogin? get() = null
     val isAvailable: Boolean
     fun configurationError(context: Context): String?
     fun initialize(context: Context)

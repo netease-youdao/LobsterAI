@@ -266,7 +266,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     private val feedbackState: FeedbackState by viewModels()
     private fun createProfileHttp() = HttpProfileService(tokenProvider = { owner, credentials, force, rejected ->
         val accountSession = com.youdao.lobsterai.auth.AuthSession(
-            com.youdao.lobsterai.auth.AuthIdentity(owner.accountId, owner.ydUserId, owner.phone, owner.nickname),
+            owner.authIdentity(),
             credentials.sessionCookie, credentials.loginCookie)
         LoginGateway.businessAccessToken(applicationContext, owner, accountSession, force, rejected)
     })
@@ -345,6 +345,8 @@ class MainActivity : AdaptiveOrientationActivity() {
     private var upstreamSmsError by mutableStateOf<String?>(null)
     private var secondsRemaining by mutableIntStateOf(0)
     private var agreed by mutableStateOf(false)
+    private val browserLogin by lazy { BrowserLoginFlow(this, lifecycleScope) }
+    private val employeeConsentTarget = mutableStateOf(false)
     private val loginConsentPrompt = mutableStateOf(false)
     private var lastCodeSentPhone: String? = null
     private var legalDocument by mutableStateOf<LegalDocument?>(null)
@@ -855,7 +857,8 @@ class MainActivity : AdaptiveOrientationActivity() {
         accounts = AccountStore(this)
         remoteCommandStore = RemoteCommandStore(this)
         user = accounts.read()?.let {
-            if (LoginGateway.configurationError(this) != null) null
+            if (it.browserOrigin != null) it.takeIf { LoginGateway.browserLogin != null }
+            else if (LoginGateway.configurationError(this) != null) null
             else runCatching {
                 val session = LoginGateway.currentSession(this)
                 // Refresh nickname/phone on every restore; the encrypted store may predate these fields.
@@ -906,6 +909,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             pendingCameraUri = state.getString("pendingCameraUri")?.let(Uri::parse)
             pendingCameraDestination = state.getString("pendingCameraDestination")
                 ?: pendingCameraUri?.let { composerDestination() } // Existing computer-only saved state.
+            employeeConsentTarget.value = state.getBoolean("employeeConsentTarget")
             loginConsentPrompt.value = state.getBoolean("loginConsentPrompt")
             if (screen == Screen.LEGAL_DOCUMENT) {
                 val url = state.getString("legalDocumentUrl").orEmpty()
@@ -944,14 +948,22 @@ class MainActivity : AdaptiveOrientationActivity() {
                 }
             }
         }
-        handleUmengIntegrationTestIntent(intent, "onCreate")
+        if (!receiveBrowserLogin(intent)) handleUmengIntegrationTestIntent(intent, "onCreate")
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         if (!consentedStartup) return
-        handleUmengIntegrationTestIntent(intent, "onNewIntent")
+        if (!receiveBrowserLogin(intent)) handleUmengIntegrationTestIntent(intent, "onNewIntent")
+    }
+
+    private fun receiveBrowserLogin(incoming: Intent): Boolean {
+        val uri = incoming.data ?: return false
+        if (incoming.action != Intent.ACTION_VIEW || !browserLogin.receive(uri, user == null)) return false
+        setIntent(Intent(incoming).setData(null))
+        if (user == null && (browserLogin.waiting || browserLogin.failed)) screen = Screen.LOGIN_METHOD
+        return true
     }
 
     private fun handleUmengIntegrationTestIntent(intent: Intent?, source: String) {
@@ -1016,6 +1028,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         outState.putString("pendingCameraUri", pendingCameraUri?.toString())
         outState.putString("pendingCameraDestination", pendingCameraDestination)
         outState.putBoolean("agreed", agreed)
+        outState.putBoolean("employeeConsentTarget", employeeConsentTarget.value)
         outState.putBoolean("loginConsentPrompt", loginConsentPrompt.value)
         legalDocument?.let { document ->
             outState.putString("legalDocumentTitle", document.title)
@@ -5448,7 +5461,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 onAbout = { recordNavigation(RLogContract.page(Screen.PROFILE_ABOUT.name), "profile"); screen = Screen.PROFILE_ABOUT },
                 onVersion = { if (!openAppUpdatePage(this@MainActivity)) toast("无法打开链接") },
                 onLogout = { showLogoutConfirmation = true },
-                onAccountClosure = account?.let { current -> {
+                onAccountClosure = account?.takeIf { it.browserOrigin == null }?.let { current -> {
                     accountClosure.start(current)
                     recordNavigation("accountClosure", "profile")
                     screen = Screen.ACCOUNT_CLOSURE
@@ -5741,7 +5754,13 @@ class MainActivity : AdaptiveOrientationActivity() {
         val next = if (enabled) AppEnvironment.TEST else AppEnvironment.PRODUCTION
         try { if (!AppConfiguration.select(next)) return }
         catch (error: Exception) { toast(error.message ?: "保存服务环境失败"); return }
+        browserLogin.cancel()
         LoginGateway.environmentChanged()
+        user?.browserOrigin?.let { previousOrigin ->
+            BusinessSessionStore(this, previousOrigin).clear()
+            clearSignedInState(logoutProvider = false)
+            screen = Screen.LOGIN_METHOD
+        }
         AndroidAttribution.observe(this, user?.ownerId)
         checkInLoginEnvironment = null
         resetTestModeUnlock()
@@ -5894,9 +5913,20 @@ class MainActivity : AdaptiveOrientationActivity() {
             onConsent = { agreed = !agreed },
             onPrivacy = { openPolicy("个人信息处理规则", BuildConfig.PRIVACY_URL) },
             onTerms = { openPolicy("服务协议", BuildConfig.TERMS_URL) },
-            onContinue = { loginCodeError = null; screen = Screen.LOGIN_PHONE },
-            onClose = { loginConsentPrompt.value = false; profileLoginReturn = null; checkInLoginEnvironment = null; screen = Screen.HOME },
-            consentPrompt = loginConsentPrompt, language = languageStore.language, allowsDismissal = !requiresLogin)
+            onContinue = { browserLogin.cancel(); loginCodeError = null; screen = Screen.LOGIN_PHONE },
+            onClose = { browserLogin.cancel(); loginConsentPrompt.value = false; profileLoginReturn = null; checkInLoginEnvironment = null; screen = Screen.HOME },
+            consentPrompt = loginConsentPrompt, language = languageStore.language, allowsDismissal = !requiresLogin,
+            employeeLogo = LoginGateway.browserLogin?.logoResource, waiting = browserLogin.waiting,
+            employeeConsentTarget = employeeConsentTarget, onEmployee = browserLogin::start, onCancelEmployee = browserLogin::cancel)
+        browserLogin.confirmation?.let { account ->
+            LobsterConfirmationDialog(title = L10n.text("login.method.employee"),
+                message = L10n.text("login.employee.confirm").format(account),
+                cancelTitle = t("取消"), confirmTitle = t("登录"), onCancel = browserLogin::cancel,
+                onConfirm = { browserLogin.confirm()?.let { completeLogin(it, AppAnalytics.begin(RLogAction.AUTH, "operation" to "login")) } })
+        }
+        if (browserLogin.failed) LobsterAlertDialog(onDismissRequest = browserLogin::cancel,
+            title = { Text(L10n.text("login.method.employee")) }, text = { Text(L10n.text("login.employee.failed")) },
+            confirmButton = { LobsterPrimaryButton(onClick = browserLogin::cancel) { Text(t("知道了")) } })
     }
 
     @Composable
@@ -12596,22 +12626,25 @@ class MainActivity : AdaptiveOrientationActivity() {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     result.onSuccess { session ->
                         runCatching { accounts.save(session.identity) }
-                            .onSuccess {
-                                user = it; busy = false
-                                AndroidAttribution.loggedIn(this@MainActivity, it.ownerId)
-                                analytics.loginSucceeded()
-                                feedbackState.configure(it.ownerId)
-                                FeedbackDiagnostics.configure(applicationContext, it.ownerId)
-                                screen = profileLoginReturn?.takeIf { target -> target.first == it.ownerId }?.second ?: Screen.HOME
-                                profileLoginReturn = null
-                                if (checkInLoginEnvironment === AppConfiguration.capture()) checkInLoginReturnRevision++
-                                checkInLoginEnvironment = null
-                            }
+                            .onSuccess { completeLogin(it, analytics) }
                             .onFailure { analytics.failure(it); busy = false; code = ""; toast(it.message ?: "账号票据不完整") }
                     }.onFailure { analytics.failure(it); busy = false; code = ""; toast(it.message ?: "登录失败") }
                 }
             }
         }.onFailure { analytics.failure(it); busy = false; code = ""; toast(it.message ?: "登录失败") }
+    }
+
+    private fun completeLogin(account: LoginUser, analytics: AnalyticsOperation) {
+        user = account
+        busy = false
+        AndroidAttribution.loggedIn(this@MainActivity, account.ownerId)
+        analytics.loginSucceeded()
+        feedbackState.configure(account.ownerId)
+        FeedbackDiagnostics.configure(applicationContext, account.ownerId)
+        screen = profileLoginReturn?.takeIf { target -> target.first == account.ownerId }?.second ?: Screen.HOME
+        profileLoginReturn = null
+        if (checkInLoginEnvironment === AppConfiguration.capture()) checkInLoginReturnRevision++
+        checkInLoginEnvironment = null
     }
 
     private fun clearSignedInState(logoutProvider: Boolean = true) {
@@ -12911,7 +12944,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 else { feedbackState.reset(); screen = Screen.PROFILE_HELP }
             }
             Screen.LEGAL_DOCUMENT -> closeLegalDocument()
-            Screen.LOGIN_METHOD -> if (requiresLogin) finish() else { loginConsentPrompt.value = false; profileLoginReturn = null; checkInLoginEnvironment = null; screen = Screen.HOME }
+            Screen.LOGIN_METHOD -> { browserLogin.cancel(); if (requiresLogin) finish() else { loginConsentPrompt.value = false; profileLoginReturn = null; checkInLoginEnvironment = null; screen = Screen.HOME } }
             Screen.LOGIN_PHONE -> screen = Screen.LOGIN_METHOD
             Screen.LOGIN_CODE -> confirmLeaveCode()
         }

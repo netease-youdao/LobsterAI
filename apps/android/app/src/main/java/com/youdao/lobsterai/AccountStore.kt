@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.youdao.lobsterai.auth.accountOwnerId
 import com.youdao.lobsterai.auth.AuthIdentity
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -18,10 +19,12 @@ internal data class LoginUser(
     val nickname: String?,
     val profileNickname: String? = null,
     val avatarUrl: String? = null,
+    val browserOrigin: String? = null,
 ) {
-    val ownerId: String get() = ydUserId?.trim()?.takeIf(String::isNotEmpty) ?: accountId
+    val ownerId: String get() = accountOwnerId(accountId, ydUserId, browserOrigin)
     // Existing persistence call sites use userId as the owner namespace. Keep that contract explicit.
     val userId: String get() = ownerId
+    fun authIdentity() = AuthIdentity(accountId, ydUserId, phone, nickname, avatarUrl, browserOrigin)
     val baseDisplayName: String get() = nickname?.trim()?.takeIf(String::isNotEmpty)
         ?: phone?.trim()?.takeIf(String::isNotEmpty)
         ?: accountId
@@ -40,9 +43,13 @@ internal fun maskPhoneNumber(name: String): String = phoneDisplayPattern.replace
 internal class AccountStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("lobster_account", Context.MODE_PRIVATE)
 
+    fun browserUser(): LoginUser? = if (prefs.contains("browser_origin")) read() else null
+
     fun read(): LoginUser? {
         return try {
             val id = prefs.getString("id", null)?.let(::decrypt)?.takeIf(String::isNotBlank) ?: return null
+            val origin = prefs.getString("browser_origin", null)?.let(::decrypt)
+            if (origin != null && origin != AppConfiguration.apiBaseUrl.toExternalForm()) return null
             val ydId = prefs.getString("yd_id", null)?.let(::decrypt)?.takeIf(String::isNotBlank)
             val phone = prefs.getString("phone", null)?.let(::decrypt)?.takeIf(String::isNotBlank)
             val nickname = prefs.getString("nickname", null)?.let(::decrypt)?.takeIf(String::isNotBlank)
@@ -55,7 +62,7 @@ internal class AccountStore(context: Context) {
                 // An unreadable optional image must not invalidate the account identity.
                 null
             }
-            LoginUser(id, ydId, phone, nickname, profileNickname, avatarUrl)
+            LoginUser(id, ydId, phone, nickname, profileNickname, avatarUrl, origin)
         } catch (_: Exception) {
             clear()
             null
@@ -70,7 +77,7 @@ internal class AccountStore(context: Context) {
         // Android's account SDK returns the phone username from getNickname() for SMS login.
         // It is not equivalent to iOS's real nickname and must not outrank the phone fallback.
         val sdkNickname = user.nickname?.trim()?.takeIf(String::isNotEmpty)
-        val storedProfileNickname = read()?.takeIf { it.accountId == id }?.profileNickname
+        val storedProfileNickname = read()?.takeIf { it.accountId == id && it.browserOrigin == user.browserOrigin }?.profileNickname
         val identity = LoginUser(
             accountId = id,
             ydUserId = ydId,
@@ -78,8 +85,10 @@ internal class AccountStore(context: Context) {
             nickname = sdkNickname,
             profileNickname = storedProfileNickname,
             avatarUrl = validatedAvatarUrl(user.avatarUrl),
+            browserOrigin = user.browserOrigin,
         )
         check(prefs.edit().putString("id", encrypt(identity.accountId))
+            .putEncryptedOrRemove("browser_origin", identity.browserOrigin)
             .putEncryptedOrRemove("yd_id", identity.ydUserId)
             .putEncryptedOrRemove("phone", identity.phone)
             .putEncryptedOrRemove("nickname", identity.nickname)

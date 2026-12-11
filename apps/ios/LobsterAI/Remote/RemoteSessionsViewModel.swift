@@ -449,6 +449,9 @@ final class RemoteSessionsViewModel: ObservableObject {
         }
         func sanitized<T>(_ result: Result<T, Error>) -> Result<T, Error> {
             result.mapError { error in
+                if case let RemoteAPIError.transport(urlError) = error, urlError.code == .timedOut {
+                    return RemoteAgentSettingsFailure(reason: "TIMEOUT")
+                }
                 if case let RemoteAPIError.server(status, _, _, details) = error {
                     let reason = details?.reason ?? "UNKNOWN"
                     return RemoteAgentSettingsFailure(reason: reason == "CAPABILITY_UNSUPPORTED" ? "DESKTOP_SETTINGS_UNSUPPORTED" : reason,

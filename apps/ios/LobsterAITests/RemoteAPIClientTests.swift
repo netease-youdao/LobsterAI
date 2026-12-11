@@ -3596,6 +3596,25 @@ final class RemoteAgentSettingsReadTests: XCTestCase {
         wait(for: [completed], timeout: 2)
     }
 
+    func testLateCapabilityTimeoutCannotCancelNewSettingsRead() throws {
+        let caps = try capabilities()
+        var replies: [(Result<RemoteAgentSettingsCapabilities, Error>) -> Void] = []
+        let read = expectation(description: "read after fresh capability check")
+        let reader = RemoteAgentSettingsReader(capabilities: { replies.append($0) }, read: { _, _ in
+            read.fulfill()
+        }, operation: { _, _ in XCTFail("No read was accepted for polling") })
+        let store = RemoteAgentSettingsStore(deviceID: "desktop", agentID: "main", reader: reader)
+        defer { store.clear() }
+
+        store.load(.identity)
+        store.load(.identity, bypassCache: true)
+        guard replies.count == 2 else { return XCTFail("Expected two capability checks") }
+        replies[0](.failure(RemoteAgentSettingsFailure(reason: "TIMEOUT")))
+        replies[1](.success(caps))
+        wait(for: [read], timeout: 2)
+        XCTAssertNil(store.message)
+    }
+
     func testAcceptedReadPollsSameOperationAndEmptyIsNotFailure() throws {
         let caps = try capabilities()
         var operationID = ""

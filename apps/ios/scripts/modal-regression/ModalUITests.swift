@@ -51,6 +51,7 @@ final class ModalUITests: XCTestCase {
             app.buttons["同意并登录"].tap()
             XCTAssertTrue(app.textFields["login.phone"].waitForExistence(timeout: 3))
             app.buttons["login.back.phone"].tap()
+            XCTAssertTrue(app.buttons["login.consent"].waitForExistence(timeout: 4))
             XCTAssertEqual(app.buttons["login.consent"].value as? String, "● 我已阅读并同意服务协议和个人信息处理规则")
             phone.tap()
             XCTAssertTrue(app.textFields["login.phone"].waitForExistence(timeout: 3))
@@ -58,6 +59,66 @@ final class ModalUITests: XCTestCase {
             app.terminate()
         }
     }
+    func testEmployeeLoginConsentCancelAndSuccess() {
+        for dark in [false, true] {
+            launch(dark ? ["--dark", "--employee-success"] : [])
+            app.buttons["登录提示"].tap()
+            let other = app.buttons["login.otherMethods"]
+            let employee = app.buttons["login.employeeMethod"]
+            let cancel = app.buttons["login.dismissMethods"]
+            XCTAssertTrue(other.waitForExistence(timeout: 4))
+            XCTAssertLessThan(app.buttons["login.phoneMethod"].frame.maxY, other.frame.minY)
+            XCTAssertGreaterThanOrEqual(other.frame.height, 44)
+            XCTAssertFalse(employee.exists)
+            screenshot(dark ? "other-methods-home-dark" : "other-methods-home-light")
+            other.tap()
+            XCTAssertTrue(employee.isHittable)
+            XCTAssertGreaterThanOrEqual(employee.frame.height, 44)
+            XCTAssertGreaterThanOrEqual(cancel.frame.height, 44)
+            XCTAssertLessThan(cancel.frame.maxY, employee.frame.minY)
+            screenshot(dark ? "other-methods-sheet-dark" : "other-methods-sheet-light")
+            cancel.tap()
+            XCTAssertFalse(employee.exists)
+            XCTAssertTrue(other.isHittable)
+            other.tap()
+            employee.tap()
+            app.buttons["不同意"].tap()
+            XCTAssertTrue(other.isHittable)
+            other.tap()
+            employee.tap()
+            app.buttons["同意并登录"].tap()
+            if dark {
+                XCTAssertTrue(app.buttons["登录提示"].waitForExistence(timeout: 3))
+            } else {
+                XCTAssertTrue(other.waitForExistence(timeout: 3))
+                app.buttons["login.phoneMethod"].tap()
+                XCTAssertTrue(app.textFields["login.phone"].waitForExistence(timeout: 3))
+            }
+            app.terminate()
+        }
+    }
+
+    func testOtherMethodsAtLargeTextInLandscape() {
+        launch(["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
+        app.buttons["登录提示"].tap()
+        app.buttons["login.otherMethods"].tap()
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let employee = app.buttons["login.employeeMethod"]
+        let cancel = app.buttons["login.dismissMethods"]
+        let layout = NSPredicate { _, _ in
+            let window = self.app.windows.firstMatch.frame
+            return window.width > window.height
+                && window.contains(employee.frame)
+                && employee.frame.minY >= cancel.frame.maxY + 8
+        }
+        let rotated = XCTNSPredicateExpectation(predicate: layout, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [rotated], timeout: 5), .completed)
+        XCTAssertTrue(employee.isHittable)
+        XCTAssertTrue(cancel.isHittable)
+        cancel.tap()
+        XCTAssertFalse(employee.exists)
+    }
+
     func testSMSActionsLightAndDark() {
         for dark in [false, true] {
             launch(["--sms"] + (dark ? ["--dark"] : []))

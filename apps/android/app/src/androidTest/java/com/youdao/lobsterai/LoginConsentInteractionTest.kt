@@ -41,10 +41,19 @@ class LoginConsentInteractionTest {
         error("Missing control: $label")
     }
     private fun click(label: String) {
-        var control = node(label)
-        while (!control.isClickable) control = control.parent ?: error("Not clickable: $label")
-        assertTrue(control.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-        instrumentation.waitForIdleSync()
+        // A dismissing sheet can still expose its non-clickable title for a frame.
+        val deadline = SystemClock.uptimeMillis() + 5000
+        do {
+            if (Build.VERSION.SDK_INT >= 33) instrumentation.uiAutomation.clearCache()
+            var control = find(instrumentation.uiAutomation.rootInActiveWindow, label)
+            while (control != null && !control.isClickable) control = control.parent
+            if (control?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) {
+                instrumentation.waitForIdleSync()
+                return
+            }
+            SystemClock.sleep(50)
+        } while (SystemClock.uptimeMillis() < deadline)
+        error("Missing clickable control: $label")
     }
     private fun clickLink(label: String, activity: MainActivity) {
         fun linkedSpan(root: AccessibilityNodeInfo?): android.text.style.ClickableSpan? {
@@ -115,6 +124,43 @@ class LoginConsentInteractionTest {
             assertEquals(2, continued.get())
         } finally { instrumentation.runOnMainSync { activity.finish() } }
     }
+    @Test fun employeeSheetCancelsAndSharesConsentWithoutOpeningPhoneLogin() {
+        val activity = foregroundUiTestActivity()
+        val started = AtomicInteger()
+        val phone = AtomicInteger()
+        try {
+            instrumentation.runOnMainSync {
+                activity.setContent {
+                    var agreed by remember { mutableStateOf(false) }
+                    LobsterTheme {
+                        LoginMethodPage(agreed, true, true, null, { agreed = true }, {}, {},
+                            { phone.incrementAndGet() }, {}, employeeLogo = LoginGateway.browserLogin?.logoResource
+                                ?: R.drawable.tabler_chevron_right, onEmployee = { started.incrementAndGet() })
+                    }
+                }
+            }
+            click("其他登录方式")
+            node("网易员工登录")
+            val screenshot = instrumentation.uiAutomation.takeScreenshot()
+            try {
+                File(instrumentation.targetContext.cacheDir, "employee-login-sheet.png").outputStream().use {
+                    screenshot.compress(Bitmap.CompressFormat.PNG, 100, it)
+                }
+            } finally { screenshot.recycle() }
+            click("取消")
+            assertEquals(0, started.get())
+            click("其他登录方式")
+            click("网易员工登录")
+            click("不同意")
+            assertEquals(0, started.get())
+            click("其他登录方式")
+            click("网易员工登录")
+            click("同意并登录")
+            assertEquals(1, started.get())
+            assertEquals(0, phone.get())
+        } finally { instrumentation.runOnMainSync { activity.finish() } }
+    }
+
     @Test fun capabilityCarouselWrapsWithoutMovingLoginControls() {
         val activity = instrumentation.startActivitySync(Intent(instrumentation.targetContext, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity

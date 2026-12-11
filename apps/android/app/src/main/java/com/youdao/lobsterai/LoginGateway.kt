@@ -45,8 +45,15 @@ internal object LoginGateway {
         val stamp = epoch.get()
         val current = businessContext(context)
         current.scope.requireCurrent()
+        require(user.browserOrigin == null || user.browserOrigin == current.scope.apiBaseUrl.toExternalForm())
         val service = current.service
         val token = service.accessToken(user.ownerId, forceRefresh, rejectedToken) {
+            if (user.browserOrigin != null) {
+                current.scope.requireCurrent()
+                if (epoch.get() == stamp && AccountStore(context).read()?.ownerId == user.ownerId)
+                    expiry.value = SessionExpiry(user.ownerId, stamp)
+                throw AuthSessionExpired()
+            }
             check(epoch.get() == stamp && provider.currentSession(context).identity.ownerIdForSession() == user.ownerId) {
                 "账号已变化，请重新操作"
             }
@@ -64,9 +71,30 @@ internal object LoginGateway {
         businessContext(context).service.clear()
     }
 
+    val browserLogin get() = provider.browserLogin
+
+    fun acceptBrowserLogin(context: Context, grant: com.youdao.lobsterai.auth.BrowserAccountGrant,
+                           scope: EnvironmentScope): LoginUser {
+        scope.requireCurrent()
+        require(grant.identity.browserOrigin == scope.apiBaseUrl.toExternalForm())
+        val tokens = BusinessTokens(grant.accessToken, grant.refreshToken)
+        epoch.incrementAndGet()
+        refreshes.invalidate()
+        AndroidAttribution.forgetBearer()
+        expiry.value = null
+        val service = businessContext(context).service
+        service.install(grant.identity.ownerIdForSession(), tokens)
+        return try { AccountStore(context).save(grant.identity) }
+        catch (failure: Exception) { service.clear(); throw failure }
+    }
+
     val isAvailable: Boolean get() = provider.isAvailable
     fun configurationError(context: Context): String? = provider.configurationError(context)
-    fun currentSession(context: Context): AuthSession = provider.currentSession(context)
+    fun currentSession(context: Context): AuthSession {
+        val user = AccountStore(context).browserUser()
+        return if (user != null) AuthSession(user.authIdentity(), "", "")
+        else provider.currentSession(context)
+    }
     fun sendCode(activity: Activity, phone: String, callback: (Result<Unit>) -> Unit) =
         provider.sendCode(activity, phone, callback)
     fun verifyCode(context: Context, phone: String, code: String, callback: (Result<Unit>) -> Unit) =
@@ -139,7 +167,7 @@ internal object LoginGateway {
         refreshes.invalidate()
         clearBusinessSession(context)
         expiry.value = null
-        provider.logout(context)
+        if (AccountStore(context).browserUser() == null) provider.logout(context)
     }
 
     /** Called only around authentication exchanges, never around payments or remote commands. */
@@ -201,6 +229,6 @@ internal fun isBusinessAuthenticationRejected(error: Throwable): Boolean = when 
 }
 
 private fun com.youdao.lobsterai.auth.AuthIdentity.ownerIdForSession(): String =
-    ydUserId?.trim()?.takeIf(String::isNotEmpty) ?: accountId
+    com.youdao.lobsterai.auth.accountOwnerId(accountId, ydUserId, browserOrigin)
 
 internal class AccountClosureChanged : Exception()

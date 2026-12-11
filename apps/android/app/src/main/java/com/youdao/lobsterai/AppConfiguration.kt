@@ -30,6 +30,7 @@ internal class EnvironmentChangedException : java.io.IOException("服务环境�
 internal object AppConfiguration {
     @Volatile private var current = EnvironmentScope(AppEnvironment.resolve(BuildConfig.API_ENVIRONMENT))
     private var preferences: SharedPreferences? = null
+    val revision: String get() = preferences?.getString("revision", null) ?: "initial"
     val environment: AppEnvironment get() = current.environment
     val apiBaseUrl: URL get() = current.apiBaseUrl
     fun capture(): EnvironmentScope = current
@@ -43,7 +44,8 @@ internal object AppConfiguration {
 
     @Synchronized fun select(environment: AppEnvironment): Boolean {
         if (current.environment == environment) return false
-        check(checkNotNull(preferences).edit().putString("environment", environment.name).commit()) {
+        check(checkNotNull(preferences).edit().putString("environment", environment.name)
+            .putString("revision", java.util.UUID.randomUUID().toString()).commit()) {
             "保存服务环境失败"
         }
         current = EnvironmentScope(environment)

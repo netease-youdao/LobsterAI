@@ -22,6 +22,41 @@ import XCTest
         auth.accessToken(for: user) { XCTAssertEqual(try? $0.get(), "cached") }
         XCTAssertEqual(refresh.calls, 0)
     }
+    func testBrowserIdentityRestoresOnlyItsOwnBusinessSession() {
+        let employee = LoginUser(usesBrowserSession: true, userID: "72", ydUserID: user.ydUserID,
+                                 phone: nil, nickname: nil, avatarURL: nil)
+        let owner = RemoteAuthService.ownerKey(for: employee)
+        XCTAssertNotEqual(owner, RemoteAuthService.ownerKey(for: user))
+        let store = RecoveryCredentials()
+        store.value = .init(ownerKey: owner, accessToken: "employee-access", refreshToken: "employee-refresh")
+        let auth = service(store)
+        auth.accessToken(for: employee) { XCTAssertEqual(try? $0.get(), "employee-access") }
+    }
+
+    func testMissingBrowserTokensReturnToLoginWithoutTryingPhoneCookies() async {
+        let employee = LoginUser(usesBrowserSession: true, userID: "72", ydUserID: user.ydUserID,
+                                 phone: nil, nickname: nil, avatarURL: nil)
+        let provider = RecoveryLoginProvider(user: employee)
+        provider.result = .failure(AccountSessionRefreshError.expired)
+        let login = LoginClient(provider: provider)
+        session = RemoteURLProtocolStub.session()
+        let auth = RemoteAuthService(api: RemoteAPIClient(baseURL: URL(string: "https://example.test")!, session: session),
+                                     credentials: RecoveryCredentials(), accountRefresh: login)
+        RemoteURLProtocolStub.install { _ in
+            XCTFail("A browser identity without tokens must return to sign-in")
+            return .init(statusCode: 401, data: Data())
+        }
+        let expired = expectation(description: "session expired")
+        auth.accessToken(for: employee) { result in
+            if case .failure(let error) = result { XCTAssertEqual(error as? AccountSessionRefreshError, .expired) }
+            else { XCTFail("Expected session expiry") }
+            expired.fulfill()
+        }
+        await fulfillment(of: [expired], timeout: 2)
+        XCTAssertTrue(login.requiresMandatoryLogin)
+        XCTAssertEqual(provider.invalidations, 1)
+    }
+
     func testNormalJWTRefreshDoesNotRefreshAccount() async {
         let store = RecoveryCredentials(); store.value = .init(ownerKey: "yid-a", accessToken: "old", refreshToken: "refresh")
         let refresh = RecoveryRefresher(); let auth = service(store, refresh: refresh)

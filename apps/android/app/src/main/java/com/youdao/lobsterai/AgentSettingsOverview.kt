@@ -23,19 +23,20 @@ import org.json.JSONObject
 internal fun AgentSettingsOverview(
     request: AgentSettingsRequest, language: AppLanguage, wide: Boolean,
     agents: Map<String, RemoteAgentCatalogItem>, models: List<RemoteModelCatalogItem>,
-    previews: Map<String, JSONObject>, busy: RemoteAgentSettingsSection?, saving: Boolean,
+    previews: Map<String, JSONObject>, busy: RemoteAgentSettingsSection?, refreshingSavedModel: Boolean, saving: Boolean,
     status: @Composable () -> Unit, open: (RemoteAgentSettingsSection) -> Unit,
 ) {
     fun t(s: String) = L10n.source(s, language)
     val colors = drawerPalette()
     val large = LocalDensity.current.fontScale >= 1.5f
     val selected = agents[request.agentId]
+    val modelDefaults = selected.takeUnless { refreshingSavedModel }
     val model = previews["model"]?.optJSONObject("value")
     val remoteModel = models.firstOrNull { it.ref == model?.optString("modelRef") && it.version == model?.optString("modelVersion") }
-    val choice = remoteModel ?: models.firstOrNull { it.ref == selected?.defaultModelRef && it.version == selected?.defaultModelVersion }
+    val choice = remoteModel ?: models.firstOrNull { it.ref == modelDefaults?.defaultModelRef && it.version == modelDefaults?.defaultModelVersion }
     val rawIdentity = previews["identity"]?.takeIf { it.optString("documentState") == "present" }?.optJSONObject("value")?.optString("text")
     val identityExcerpt = remember(rawIdentity) { rawIdentity?.let(::agentSettingsExcerpt) }
-    val level = if (remoteModel == null) selected?.defaultThinking else model?.optString("thinkingLevel")?.takeUnless { it.isBlank() || it == "null" }
+    val level = if (remoteModel == null) modelDefaults?.defaultThinking else model?.optString("thinkingLevel")?.takeUnless { it.isBlank() || it == "null" }
     val unconfigured = model?.optString("selectionState") == "unconfigured"
     val members = previews["collaboration"]?.optJSONObject("value")?.takeUnless { it.optBoolean("requiresLocalCleanup") }?.optJSONArray("selected")
     val identity: @Composable () -> Unit = {
@@ -92,12 +93,12 @@ internal fun AgentSettingsOverview(
                             val trailing: @Composable () -> Unit = {
                                 if (item == RemoteAgentSettingsSection.MODEL && unconfigured || item == RemoteAgentSettingsSection.COLLABORATION && members?.length() == 0)
                                     Text(t("未配置"), color = colors.tertiary, fontSize = 13.sp, lineHeight = 17.sp)
-                                else if (item == RemoteAgentSettingsSection.MODEL && (choice != null || !selected?.defaultModelLabel.isNullOrBlank()))
+                                else if (item == RemoteAgentSettingsSection.MODEL && (choice != null || !modelDefaults?.defaultModelLabel.isNullOrBlank()))
                                     Row(Modifier.widthIn(max = 130.dp).background(MaterialTheme.colorScheme.background, CircleShape)
                                         .padding(horizontal = 9.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                         if (choice != null) ModelBrandIcon(ModelIconIdentity(choice.displayName, choice.providerLabel, choice.modelId), 14.dp)
-                                        Text(choice?.displayName ?: selected?.defaultModelLabel.orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        Text(choice?.displayName ?: modelDefaults?.defaultModelLabel.orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis,
                                             fontSize = 13.sp, lineHeight = 17.sp, fontWeight = FontWeight.Medium, color = colors.primary)
                                     }
                                 else if (item == RemoteAgentSettingsSection.COLLABORATION && members != null && members.length() > 0)

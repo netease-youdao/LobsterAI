@@ -26,6 +26,11 @@
 "login.error.code" = "Enter a valid verification code.";
 "login.error.phone" = "Enter a valid phone number.";
 "login.method.subtitle" = "The Work Agent Loved by Millions";
+"login.method.other" = "Other sign-in options";
+"login.method.employee" = "NetEase Employee Sign In";
+"login.employee.cancel" = "Cancel Pending Sign-In";
+"login.employee.confirmAccount" = "Sign in to LobsterAI with employee account %@?";
+"login.employee.failed" = "Employee sign-in could not be completed. Please try again.";
 "login.method.phone" = "Sign In with Phone";
 "login.capability.app.title" = "App Development";
 "login.capability.app.summary" = "Turn one request into a working app.";

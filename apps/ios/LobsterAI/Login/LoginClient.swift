@@ -4,6 +4,7 @@ import UIKit
 import os.log
 
 struct LoginUser {
+    var usesBrowserSession = false
     let userID: String
     let ydUserID: String?
     let phone: String?
