@@ -4,6 +4,34 @@ import { PAGE_SIZE, replayPage, WINDOW_SIZE } from './remote-transcript-cache.mj
 // Session-local durable evidence. Inherited input belongs to the original request's session.
 const UNKNOWN = 'unknown';
 const CANCELLED = 'cancelled';
+const MAX_DIAGNOSTIC_FOREIGN_SOURCE_KINDS = 8;
+
+export const REMOTE_TURN_UNKNOWN_REASON = {
+  InvalidPayload: 'invalid_payload',
+  PersistenceUnavailable: 'persistence_unavailable',
+  SessionMissing: 'session_missing',
+  RevisionChanged: 'revision_changed',
+  JournalInvalid: 'journal_invalid',
+  SubagentActivationAmbiguous: 'subagent_activation_ambiguous',
+  NotAccepted: 'not_accepted',
+  ForeignInput: 'foreign_input',
+  AmbiguousChildren: 'ambiguous_children',
+  SharedTurnUnowned: 'shared_turn_unowned',
+  UnrecognizedEndReason: 'unrecognized_end_reason',
+  ColdRunning: 'cold_running',
+  ColdQueued: 'cold_queued',
+};
+
+function diagnosticSourceKind(message) {
+  const kind = message?.source?.kind;
+  return typeof kind === 'string' && /^[A-Za-z0-9._:/-]{1,64}$/u.test(kind) ? kind : 'unspecified';
+}
+
+function recordForeignSource(kinds, message) {
+  if (kinds.size < MAX_DIAGNOSTIC_FOREIGN_SOURCE_KINDS) {
+    kinds.add(diagnosticSourceKind(message));
+  }
+}
 
 // DSH writes each compaction replacement immediately after its pricing record.
 // These update earlier history, even when written inside the turn being inspected.
@@ -198,6 +226,9 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   const sessionCatalogByName = new Map();
   let status = UNKNOWN;
   let parentTerminal = null;
+  let turnForeignSources = new Set();
+  let unknownReason;
+  let unknownForeignSources;
   const sourceId = message => ['user', 'retry'].includes(message?.source?.kind) ? message.source.rpcId : undefined;
   const owns = message => !inheritedIds.has(message.id) && sourceId(message) === requestId;
   const hasMessageId = message => typeof message?.id === 'string' && message.id.length > 0;
@@ -220,6 +251,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       }
       sharedTurn = true;
       foreignInput = true;
+      recordForeignSource(turnForeignSources, message);
     }
     if (jobNotices.has(message.id)) {
       if (matchesJobNotice(message, jobNotices.get(message.id))) {
@@ -228,11 +260,13 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       }
       sharedTurn = true;
       foreignInput = true;
+      recordForeignSource(turnForeignSources, message);
     }
     if (continuationNotices.has(message.id)) {
       if (matchesContinuationNotice(message, continuationNotices.get(message.id))) return;
       sharedTurn = true;
       foreignInput = true;
+      recordForeignSource(turnForeignSources, message);
     }
     if (claimedMessages.has(message.id)) return;
     claimedMessages.add(message.id);
@@ -241,20 +275,29 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       ownedTurn = openTurn;
       status = 'running';
       parentTerminal = null;
+      unknownReason = undefined;
+      unknownForeignSources = undefined;
     } else if (!ambiguousChildren && isAuthorizedSettlement(message, fromInbox)) {
       ownedTurn = openTurn;
       status = 'running';
       parentTerminal = null;
+      unknownReason = undefined;
+      unknownForeignSources = undefined;
       if (fromInbox) queuedSettlements.delete(message.id);
       else activeChildren.delete(message.source.senderSessionId);
     } else if (!ambiguousChildren && !sharedTurn && isAuthorizedRelay(message, fromInbox)) {
       ownedTurn = openTurn;
       status = 'running';
       parentTerminal = null;
+      unknownReason = undefined;
+      unknownForeignSources = undefined;
       if (fromInbox) queuedRelays.delete(message.id);
     } else {
       sharedTurn = true;
-      if (inheritedIds.has(message.id) || message.source?.kind !== 'user' || !linkedSteers.has(sourceId(message))) foreignInput = true;
+      if (inheritedIds.has(message.id) || message.source?.kind !== 'user' || !linkedSteers.has(sourceId(message))) {
+        foreignInput = true;
+        recordForeignSource(turnForeignSources, message);
+      }
     }
   };
   let previous;
@@ -311,9 +354,9 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       if (type === 'tool/result' && childId === undefined) {
         // Native DSH reports only the child's name in the tool result. Its earlier
         // catalog event already registered the child and owns its lifecycle.
-        if (!catalogByName.get(data.meta.name)) return { status: UNKNOWN };
+        if (!catalogByName.get(data.meta.name)) return { status: UNKNOWN, unknownReason: REMOTE_TURN_UNKNOWN_REASON.SubagentActivationAmbiguous };
       } else {
-        if (typeof childId !== 'string' || !childId) return { status: UNKNOWN };
+        if (typeof childId !== 'string' || !childId) return { status: UNKNOWN, unknownReason: REMOTE_TURN_UNKNOWN_REASON.SubagentActivationAmbiguous };
         if (type === 'subagent/catalog') {
           if (typeof data.name === 'string' && data.name) {
             const previousId = catalogByName.get(data.name);
@@ -360,10 +403,10 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       const count = data.removedCount ?? 0;
       if (!queue || !Array.isArray(data.inserted) || !Number.isSafeInteger(data.start)
         || !Number.isSafeInteger(count) || count < 0 || data.start < 0
-        || data.start + count > queue.length) return { status: UNKNOWN };
+        || data.start + count > queue.length) return { status: UNKNOWN, unknownReason: REMOTE_TURN_UNKNOWN_REASON.JournalInvalid };
       const removed = queue.splice(data.start, count, ...data.inserted);
       if (inherited) { for (const message of data.inserted) inheritedIds.add(message.id); continue; }
-      if (data.outcome === 'canceled' && removed.some(owns)) status = CANCELLED;
+      if (data.outcome === 'canceled' && removed.some(owns)) { status = CANCELLED; unknownReason = undefined; unknownForeignSources = undefined; }
       else if (!data.outcome) for (const message of removed) claim(message, true);
       for (const message of removed) {
         if (typeof message?.id === 'string') {
@@ -384,7 +427,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
           }
         }
       }
-      if (data.inserted.some(owns)) { accepted = true; status = 'queued'; }
+      if (data.inserted.some(owns)) { accepted = true; status = 'queued'; unknownReason = undefined; unknownForeignSources = undefined; }
     } else if (type === 'user/message') {
       if (isStepContext(data.source) || attestedContext(data, passiveIds, originalInputs)) continue;
       if (inherited) inheritedIds.add(data.id);
@@ -396,7 +439,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
           && data.source?.kind === 'user' && linkedSteers.has(sourceId(data))) turnRecords.push(event);
       }
     } else if (!inherited && type === 'turn/start') {
-      if (!Number.isSafeInteger(data.turn)) return { status: UNKNOWN };
+      if (!Number.isSafeInteger(data.turn)) return { status: UNKNOWN, unknownReason: REMOTE_TURN_UNKNOWN_REASON.JournalInvalid };
       turnRecords = [];
       originalInputs.clear();
       openTurn = data.turn;
@@ -405,6 +448,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       foreignInput = false;
       consumedOwnMessage = false;
       consumedLocalSteer = false;
+      turnForeignSources = new Set();
       turnChildren = new Set();
       turnCatalogChildren.clear();
       catalogByName.clear();
@@ -412,7 +456,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       && seq > afterSeq && ['assistant/message', 'tool/call', 'tool/result'].includes(type)) {
       if (turnRecords.length <= recordLimit) turnRecords.push(event);
     } else if (!inherited && type === 'turn/end' && openTurn !== null) {
-      if (data.turn !== openTurn) return { status: UNKNOWN };
+      if (data.turn !== openTurn) return { status: UNKNOWN, unknownReason: REMOTE_TURN_UNKNOWN_REASON.JournalInvalid };
       if (replay && (ownedTurn === openTurn || consumedLocalSteer)
         && (!sharedTurn || !foreignInput && (ownedTurn === openTurn ? consumedOwnMessage : consumedLocalSteer) && !turnChildren.size && !ambiguousChildren)) {
         for (const row of turnRecords) {
@@ -424,12 +468,36 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
         const reason = data.reason?.kind;
         const hasPendingChildren = activeChildren.size > 0 || queuedSettlements.size > 0 || queuedRelays.size > 0;
         if (sharedTurn && turnChildren.size) ambiguousChildren = true;
-        if (ambiguousChildren || sharedTurn && (foreignInput || !consumedOwnMessage && !(desktopStop && consumedLocalSteer))) { status = UNKNOWN; parentTerminal = null; }
-        else if (reason === 'completed' || reason === 'max-tokens') { parentTerminal = 'succeeded'; status = hasPendingChildren ? 'running' : 'succeeded'; }
-        else if (reason === 'error' || reason === 'blocked') { parentTerminal = null; status = 'failed'; }
-        else if (reason === 'aborted' && data.reason?.reason?.kind === 'user') { parentTerminal = CANCELLED; status = hasPendingChildren ? 'running' : CANCELLED; }
-        else if (reason === 'interrupted' || reason === 'aborted') { parentTerminal = null; status = 'interrupted'; }
-        else { parentTerminal = null; status = UNKNOWN; }
+        if (ambiguousChildren || sharedTurn && (foreignInput || !consumedOwnMessage && !(desktopStop && consumedLocalSteer))) {
+          status = UNKNOWN;
+          parentTerminal = null;
+          if (ambiguousChildren) {
+            unknownReason = REMOTE_TURN_UNKNOWN_REASON.AmbiguousChildren;
+            unknownForeignSources = turnForeignSources.size ? [...turnForeignSources] : undefined;
+          } else if (foreignInput) {
+            unknownReason = REMOTE_TURN_UNKNOWN_REASON.ForeignInput;
+            unknownForeignSources = turnForeignSources.size ? [...turnForeignSources] : undefined;
+          } else {
+            unknownReason = REMOTE_TURN_UNKNOWN_REASON.SharedTurnUnowned;
+            unknownForeignSources = undefined;
+          }
+        } else if (reason === 'completed' || reason === 'max-tokens') {
+          parentTerminal = 'succeeded'; status = hasPendingChildren ? 'running' : 'succeeded';
+          unknownReason = undefined; unknownForeignSources = undefined;
+        } else if (reason === 'error' || reason === 'blocked') {
+          parentTerminal = null; status = 'failed';
+          unknownReason = undefined; unknownForeignSources = undefined;
+        } else if (reason === 'aborted' && data.reason?.reason?.kind === 'user') {
+          parentTerminal = CANCELLED; status = hasPendingChildren ? 'running' : CANCELLED;
+          unknownReason = undefined; unknownForeignSources = undefined;
+        } else if (reason === 'interrupted' || reason === 'aborted') {
+          parentTerminal = null; status = 'interrupted';
+          unknownReason = undefined; unknownForeignSources = undefined;
+        } else {
+          parentTerminal = null; status = UNKNOWN;
+          unknownReason = REMOTE_TURN_UNKNOWN_REASON.UnrecognizedEndReason;
+          unknownForeignSources = undefined;
+        }
       }
       openTurn = null;
     }
@@ -455,7 +523,14 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
     ? [...activeChildren] : undefined;
   const mayRepair = accepted && status === 'running' && !ambiguousChildren && !sharedTurn
     && ownedTurn !== null && ownedTurn === openTurn && !activeChildren.size && queued.length === 0;
-  return { status: localTurn ? 'running' : status, accepted, ...(interaction ? { interactionOwned } : {}), ...(replay ? { records, hasMore } : {}), pendingItem: pending.length === 1 ? pending[0].id : undefined, turn: ownedTurn,
+  const finalStatus = localTurn ? 'running' : status;
+  const resolvedUnknownReason = finalStatus === UNKNOWN
+    ? (unknownReason ?? (!accepted ? REMOTE_TURN_UNKNOWN_REASON.NotAccepted : undefined))
+    : undefined;
+  const resolvedForeignSources = finalStatus === UNKNOWN && unknownForeignSources?.length
+    ? unknownForeignSources
+    : undefined;
+  return { status: finalStatus, accepted, ...(resolvedUnknownReason ? { unknownReason: resolvedUnknownReason } : {}), ...(resolvedForeignSources ? { foreignSourceKinds: resolvedForeignSources } : {}), ...(interaction ? { interactionOwned } : {}), ...(replay ? { records, hasMore } : {}), pendingItem: pending.length === 1 ? pending[0].id : undefined, turn: ownedTurn,
     hasActiveRun: openTurn !== null || queued.length > 0 || activeChildren.size > 0,
     canCancel: (localTurn || !policyNoticeInTurn && !ambiguousChildren && ownedTurn !== null && ownedTurn === openTurn && !sharedTurn)
       && (!activeChildren.size || mayCancelChildren && ![...activeChildren].some(id => externalChildren.has(id))),
@@ -658,7 +733,7 @@ async function inspectOverflowRollback(ctx, sessionId, successorId, requestId) {
 
 export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = false) {
   const { sessionId, requestId } = payload ?? {};
-  if (typeof sessionId !== 'string' || !sessionId || typeof requestId !== 'string' || !requestId) return { status: UNKNOWN };
+  if (typeof sessionId !== 'string' || !sessionId || typeof requestId !== 'string' || !requestId) return { status: UNKNOWN, unknownReason: REMOTE_TURN_UNKNOWN_REASON.InvalidPayload };
   if ((payload.confirmNotReceived === true || payload.confirmContinuation === true) && !cancel && !desktopStop) {
     // A normal read may race another Host's writer or reuse a replay window.
     // Only attest absence in the complete log while holding the sole writer.
@@ -761,7 +836,7 @@ export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = fa
     return stripInternal(result);
   }
   const persistence = ctx.get('sessionPersistence');
-  if (!persistence) return { status: UNKNOWN };
+  if (!persistence) return { status: UNKNOWN, unknownReason: REMOTE_TURN_UNKNOWN_REASON.PersistenceUnavailable };
   // Read durable data directly. The standard cold presentation adds synthetic interruption events.
   const revision = replay && persistence.stat ? (await persistence.stat(sessionId))?.revision : undefined;
   if (revision !== undefined) {
@@ -769,7 +844,7 @@ export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = fa
     if (cached) return stripInternal(cached);
   }
   const handle = await openForInspection(persistence, sessionId);
-  if (!handle) return { status: UNKNOWN };
+  if (!handle) return { status: UNKNOWN, unknownReason: REMOTE_TURN_UNKNOWN_REASON.SessionMissing };
   try {
     const { events } = await handle.read(0);
     let evidence = inspectRemoteTurn(events, handle.inheritedEventCount, requestId, cancel ? undefined : payload.afterSeq,
@@ -784,9 +859,15 @@ export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = fa
     // A cold log cannot attest current ownership of a live tool/turn.
     const cold = stripInternal({ ...evidence, canCancel: false });
     if (evidence._mayRepair) cold.mayRepairInterruptedTurn = true;
-    if (cold.status === 'running' || cold.status === 'queued') { cold.status = UNKNOWN; cold.interactionOwned = false; }
+    if (cold.status === 'running' || cold.status === 'queued') {
+      cold.unknownReason = cold.status === 'queued'
+        ? REMOTE_TURN_UNKNOWN_REASON.ColdQueued
+        : REMOTE_TURN_UNKNOWN_REASON.ColdRunning;
+      cold.status = UNKNOWN;
+      cold.interactionOwned = false;
+    }
     if (revision === undefined) return cold;
-    if ((await persistence.stat(sessionId))?.revision !== revision) return { status: UNKNOWN };
+    if ((await persistence.stat(sessionId))?.revision !== revision) return { status: UNKNOWN, unknownReason: REMOTE_TURN_UNKNOWN_REASON.RevisionChanged };
     return stripInternal(replayPage(persistence, key, revision, payload.afterSeq, cold));
   } finally {
     await handle.close();

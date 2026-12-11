@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { TaskStatus } from '../../../scheduledTask/constants';
-import { DSH_SESSION_ID_PREFIX, DshOpsAction } from '../../../shared/dshEngine/hostConstants';
+import { DSH_SESSION_ID_PREFIX, DshOpsAction, type DshRemoteTurnUnknownReason } from '../../../shared/dshEngine/hostConstants';
 import { RemoteRunStatus } from '../../../shared/remote/constants';
 import type { CoworkStore } from '../../coworkStore';
 import type { RemoteStore } from '../../remote/remoteStore';
@@ -17,7 +17,7 @@ export const DshRemoteTurnStatus = {
   Succeeded: 'succeeded', Failed: 'failed', Cancelled: 'cancelled', Interrupted: 'interrupted',
 } as const;
 type DshRemoteTurnStatus = typeof DshRemoteTurnStatus[keyof typeof DshRemoteTurnStatus];
-type Evidence = { status: DshRemoteTurnStatus; accepted?: boolean; turn?: number | null; canCancel?: boolean; hasActiveRun?: boolean; records?: Record<string, unknown>[]; hasMore?: boolean; mayRepairInterruptedTurn?: boolean; overflowRollbackSession?: string };
+type Evidence = { status: DshRemoteTurnStatus; accepted?: boolean; turn?: number | null; canCancel?: boolean; hasActiveRun?: boolean; records?: Record<string, unknown>[]; hasMore?: boolean; mayRepairInterruptedTurn?: boolean; overflowRollbackSession?: string; unknownReason?: DshRemoteTurnUnknownReason; foreignSourceKinds?: string[] };
 interface Binding {
   gatewayBootId: string;
   sessionKey: string;
@@ -265,11 +265,22 @@ export class DshRemoteTurnEvidence {
       beforeApply();
       requestNotReceived = proof.requestNotReceived === true;
     }
+    const finalStatus = requestNotReceived ? DshRemoteTurnStatus.Failed : status;
+    const unknownReason = finalStatus === DshRemoteTurnStatus.Unknown && typeof evidence.unknownReason === 'string'
+      ? evidence.unknownReason
+      : undefined;
+    const foreignSourceKinds = finalStatus === DshRemoteTurnStatus.Unknown
+      && Array.isArray(evidence.foreignSourceKinds)
+      && evidence.foreignSourceKinds.length > 0
+      ? evidence.foreignSourceKinds.filter((kind): kind is string => typeof kind === 'string' && kind.length > 0).slice(0, 8)
+      : undefined;
     return {
       sessionKey: binding.sessionKey, gatewayBootId: DSH_REMOTE_BINDING_VERSION, runId: binding.runId,
       // A proven admission failure ends only the desktop dispatch. No native turn exists to replay.
-      status: requestNotReceived ? DshRemoteTurnStatus.Failed : status,
+      status: finalStatus,
       ...(typeof evidence.hasActiveRun === 'boolean' ? { hasActiveRun: evidence.hasActiveRun } : {}),
+      ...(unknownReason ? { unknownReason } : {}),
+      ...(foreignSourceKinds?.length ? { foreignSourceKinds } : {}),
     };
   }
 

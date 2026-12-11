@@ -42,6 +42,7 @@ import coworkReducer, {
   setSessions,
   settleBtwEntry,
   updateCurrentSessionModelOverride,
+  updateCurrentSessionRecoveryTokens,
   updateMessageContent,
   updateSessionGoal,
   updateSessionStatus,
@@ -239,6 +240,71 @@ test('updateCurrentSessionModelOverride only patches the active session', () => 
   );
 
   expect(ignoredState.currentSession?.modelOverride).toBe('lobsterai-server/qwen3.6-plus-YoudaoInner');
+});
+
+test('updateCurrentSessionRecoveryTokens refreshes tokens without wiping messages and drops stale recovery errors on clear', () => {
+  const normalMessage = {
+    id: 'a-1',
+    type: 'assistant' as const,
+    content: 'Normal reply',
+    timestamp: 90,
+  };
+  const recoveryErrorMessage = {
+    id: 'err-1',
+    type: 'system' as const,
+    content: 'Recovery required',
+    timestamp: 100,
+    metadata: { isError: true, recoveryRequired: true },
+  };
+  const session = makeSession({ messages: [normalMessage, recoveryErrorMessage] });
+
+  // When no tokens existed before and still none exist, keep the fallback recovery error card.
+  const stillNoTokens = coworkReducer(
+    coworkReducer(undefined, addSession(session)),
+    updateCurrentSessionRecoveryTokens({
+      sessionId: 'session-1',
+      legacyContinuationToken: undefined,
+      historyRecoveryToken: undefined,
+    }),
+  );
+  expect(stillNoTokens.currentSession?.messages).toEqual([normalMessage, recoveryErrorMessage]);
+
+  const withTokens = coworkReducer(
+    stillNoTokens,
+    updateCurrentSessionRecoveryTokens({
+      sessionId: 'session-1',
+      legacyContinuationToken: 'legacy-tok',
+      historyRecoveryToken: 'history-tok',
+    }),
+  );
+
+  expect(withTokens.currentSession?.legacyContinuationToken).toBe('legacy-tok');
+  expect(withTokens.currentSession?.historyRecoveryToken).toBe('history-tok');
+  expect(withTokens.currentSession?.messages).toEqual([normalMessage, recoveryErrorMessage]);
+
+  const ignored = coworkReducer(
+    withTokens,
+    updateCurrentSessionRecoveryTokens({
+      sessionId: 'other-session',
+      legacyContinuationToken: undefined,
+      historyRecoveryToken: undefined,
+    }),
+  );
+  expect(ignored.currentSession?.legacyContinuationToken).toBe('legacy-tok');
+  expect(ignored.currentSession?.historyRecoveryToken).toBe('history-tok');
+
+  // Once previously-present recovery tokens clear, drop transient client-only recoveryRequired cards.
+  const cleared = coworkReducer(
+    withTokens,
+    updateCurrentSessionRecoveryTokens({
+      sessionId: 'session-1',
+      legacyContinuationToken: undefined,
+      historyRecoveryToken: undefined,
+    }),
+  );
+  expect(cleared.currentSession?.legacyContinuationToken).toBeUndefined();
+  expect(cleared.currentSession?.historyRecoveryToken).toBeUndefined();
+  expect(cleared.currentSession?.messages).toEqual([normalMessage]);
 });
 
 test('updateSessionTitle preserves the session updated time', () => {

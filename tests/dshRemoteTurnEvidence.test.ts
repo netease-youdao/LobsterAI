@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 
 import { expect, test, vi } from 'vitest';
 
-import { DshSessionIdleReason } from '../src/shared/dshEngine/hostConstants';
+import { DshRemoteTurnUnknownReason, DshSessionIdleReason } from '../src/shared/dshEngine/hostConstants';
 
 const plugin = pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/remote-turn.mjs')).href;
 const { inspectRemoteTurn, inspectSessionIdle, remoteTurnOperation, repairInterruptedRemoteTurn } = await import(plugin);
@@ -173,7 +173,8 @@ test('an absent cold native history yields unknown while I/O errors remain visib
   const open = vi.fn().mockRejectedValueOnce(Object.assign(new Error('gone'), { name: 'SessionPersistenceNotFoundError' }))
     .mockRejectedValueOnce(new Error('read failed'));
   const ctx = { get: (key: string) => key === 'sessionPersistence' ? { open } : undefined };
-  await expect(remoteTurnOperation(ctx, { sessionId: 'missing', requestId: 'a' }, false)).resolves.toEqual({ status: 'unknown' });
+  await expect(remoteTurnOperation(ctx, { sessionId: 'missing', requestId: 'a' }, false))
+    .resolves.toEqual({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.SessionMissing });
   await expect(remoteTurnOperation(ctx, { sessionId: 'missing', requestId: 'a' }, false)).rejects.toThrow('read failed');
 });
 
@@ -537,7 +538,8 @@ test('name-only activation requires a unique catalog entry from the current turn
   const activation = row(5, 'tool/result', { callId: 'spawn', meta: { kind: 'activation', name: 'worker' } });
   const catalog = (seq: number, childId: string) => row(seq, 'subagent/catalog', { name: 'worker', childId });
   for (const entries of [[], [catalog(3, 'first'), catalog(4, 'second')]]) {
-    expect(inspectRemoteTurn([...base, ...entries, activation, end(6, 1)], 0, 'request')).toEqual({ status: 'unknown' });
+    expect(inspectRemoteTurn([...base, ...entries, activation, end(6, 1)], 0, 'request'))
+      .toEqual({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.SubagentActivationAmbiguous });
   }
 });
 
@@ -1432,4 +1434,98 @@ test('inspectSessionIdle proves idle sessions across live, cold, empty, missing,
     idle: true,
     reason: DshSessionIdleReason.JournalIdle,
   });
+});
+
+test('inspectRemoteTurn and remoteTurnOperation attach diagnostic unknownReason and bounded foreignSourceKinds only on unknown outcomes', async () => {
+  const step = (seq: number, inserted: object[], removedCount = 0) =>
+    row(seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount, inserted });
+
+  // 1. Unattested foreign step message reports foreign_input with sanitized, bounded foreignSourceKinds.
+  const foreignEvents = [
+    inbox(0, [input('req')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req')),
+    step(4, [
+      { id: 'f1', source: { kind: 'plugin:other/unattested' } },
+      { id: 'f2', source: { kind: 'invalid source with spaces & !@#' } },
+      ...Array.from({ length: 10 }, (_, idx) => ({ id: `extra-${idx}`, source: { kind: `plugin:extra/k${idx}` } })),
+    ]),
+    step(5, [], 12),
+    row(6, 'user/message', { id: 'f1', source: { kind: 'plugin:other/unattested' } }),
+    end(7, 1),
+  ];
+  const foreignResult = inspectRemoteTurn(foreignEvents, 0, 'req');
+  expect(foreignResult).toMatchObject({
+    status: 'unknown',
+    unknownReason: DshRemoteTurnUnknownReason.ForeignInput,
+  });
+  expect(foreignResult.foreignSourceKinds).toHaveLength(8);
+  expect(foreignResult.foreignSourceKinds).toContain('plugin:other/unattested');
+  expect(foreignResult.foreignSourceKinds).toContain('unspecified');
+
+  // 2. Request absent from journal -> not_accepted.
+  expect(inspectRemoteTurn([inbox(0, [input('other')]), start(1, 1), inbox(2, [], 1), end(3, 1)], 0, 'req'))
+    .toMatchObject({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.NotAccepted });
+
+  // 3. Malformed inbox splice or turn number -> journal_invalid.
+  expect(inspectRemoteTurn([inbox(0, [], 2)], 0, 'req'))
+    .toMatchObject({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.JournalInvalid });
+  expect(inspectRemoteTurn([row(0, 'turn/start', { turn: 'bad' })], 0, 'req'))
+    .toMatchObject({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.JournalInvalid });
+
+  // 4. Unrecognized turn/end reason -> unrecognized_end_reason.
+  expect(inspectRemoteTurn([
+    inbox(0, [input('req')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req')),
+    row(4, 'turn/end', { turn: 1, reason: { kind: 'mystery_reason' } }),
+  ], 0, 'req')).toMatchObject({
+    status: 'unknown',
+    unknownReason: DshRemoteTurnUnknownReason.UnrecognizedEndReason,
+  });
+
+  // 5. Child spawned during a shared turn -> ambiguous_children.
+  expect(inspectRemoteTurn([
+    inbox(0, [input('req'), input('steer-1')]),
+    start(1, 1),
+    inbox(2, [], 2),
+    row(3, 'user/message', input('req')),
+    row(4, 'user/message', input('steer-1')),
+    row(5, 'subagent/catalog', { name: 'worker', childId: 'c-1' }),
+    end(6, 1),
+  ], 0, 'req', undefined, undefined, ['steer-1'])).toMatchObject({
+    status: 'unknown',
+    unknownReason: DshRemoteTurnUnknownReason.AmbiguousChildren,
+  });
+
+  // 6. Settled turns omit unknownReason and foreignSourceKinds.
+  const settled = inspectRemoteTurn([
+    inbox(0, [input('req')]),
+    start(1, 1),
+    inbox(2, [], 1),
+    row(3, 'user/message', input('req')),
+    end(4, 1),
+  ], 0, 'req');
+  expect(settled.status).toBe('succeeded');
+  expect(settled.unknownReason).toBeUndefined();
+  expect(settled.foreignSourceKinds).toBeUndefined();
+
+  // 7. remoteTurnOperation reports invalid_payload, persistence_unavailable, cold_queued, and cold_running.
+  const emptyCtx = { get: () => undefined };
+  expect(await remoteTurnOperation(emptyCtx, { sessionId: '', requestId: 'req' }, false))
+    .toMatchObject({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.InvalidPayload });
+  expect(await remoteTurnOperation(emptyCtx, { sessionId: 's', requestId: 'req' }, false))
+    .toMatchObject({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.PersistenceUnavailable });
+
+  const makeColdCtx = (events: object[]) => ({
+    get: (key: string) => key === 'sessionPersistence'
+      ? { open: async () => ({ inheritedEventCount: 0, read: async () => ({ events }), close: async () => undefined }) }
+      : undefined,
+  });
+  expect(await remoteTurnOperation(makeColdCtx([inbox(0, [input('req')])]), { sessionId: 's', requestId: 'req' }, false))
+    .toMatchObject({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.ColdQueued });
+  expect(await remoteTurnOperation(makeColdCtx([inbox(0, [input('req')]), start(1, 1), inbox(2, [], 1)]), { sessionId: 's', requestId: 'req' }, false))
+    .toMatchObject({ status: 'unknown', unknownReason: DshRemoteTurnUnknownReason.ColdRunning });
 });

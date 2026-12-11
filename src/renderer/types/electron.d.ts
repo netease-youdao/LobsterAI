@@ -1234,6 +1234,7 @@ interface IElectronAPI {
       error?: string;
       code?: string;
       cancelled?: boolean;
+      recoveryRequired?: boolean;
       engineStatus?: OpenClawEngineStatus;
     }>;
     submitBtw: (options: CoworkBtwSubmitRequest) => Promise<CoworkBtwSubmitResponse>;

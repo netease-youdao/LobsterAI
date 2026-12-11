@@ -175,6 +175,23 @@ export const DshSessionIdleReason = {
 } as const;
 export type DshSessionIdleReason = typeof DshSessionIdleReason[keyof typeof DshSessionIdleReason];
 
+export const DshRemoteTurnUnknownReason = {
+  InvalidPayload: 'invalid_payload',
+  PersistenceUnavailable: 'persistence_unavailable',
+  SessionMissing: 'session_missing',
+  RevisionChanged: 'revision_changed',
+  JournalInvalid: 'journal_invalid',
+  SubagentActivationAmbiguous: 'subagent_activation_ambiguous',
+  NotAccepted: 'not_accepted',
+  ForeignInput: 'foreign_input',
+  AmbiguousChildren: 'ambiguous_children',
+  SharedTurnUnowned: 'shared_turn_unowned',
+  UnrecognizedEndReason: 'unrecognized_end_reason',
+  ColdRunning: 'cold_running',
+  ColdQueued: 'cold_queued',
+} as const;
+export type DshRemoteTurnUnknownReason = typeof DshRemoteTurnUnknownReason[keyof typeof DshRemoteTurnUnknownReason];
+
 export const DshChannelsAction = {
   ListStatus: 'listStatus',
   SyncInstances: 'syncInstances',
