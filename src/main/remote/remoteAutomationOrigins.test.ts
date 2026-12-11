@@ -77,7 +77,7 @@ it.each([
   expect(id).toBeTruthy();
   expect(f.remote.owner(id!)).toEqual(owner);
   expect(f.allowed(id!)).toBe(false);
-  expect(f.remote.sync(id!)?.ack_seq).toBe(0);
+  expect(f.remote.sync(id!)).toBeNull();
 });
 
 it('inherits the source captured before an asynchronous binding finishes in another environment', () => {
@@ -94,7 +94,7 @@ it('allows a newly bound production automation while retaining normal local owne
   const id = f.materialize('cron:production-job');
   expect(f.remote.owner(id)).toEqual(owner);
   expect(f.allowed(id)).toBe(true);
-  expect(f.remote.sync(id)?.ack_seq).toBe(0);
+  expect(f.remote.sync(id)).toBeNull();
 });
 
 it('does not assign the current environment to a legacy owner-only binding when it is saved again', () => {

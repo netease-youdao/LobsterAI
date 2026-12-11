@@ -15,6 +15,7 @@ import {
   type PersistedGatewayRunBinding,
   type PersistedInboxSummary,
 } from './remote/legacyRunEvidence';
+import { cloudSyncExcludedSessionSql, isCloudSyncExcludedSession } from './remote/remoteCloudSyncPolicy';
 import type { RemoteStore, SessionOwnershipRecord } from './remote/remoteStore';
 
 /** Internal diagnostics only. Never attach account, task, Agent or execution identifiers. */
@@ -127,6 +128,7 @@ export interface OwnershipEvaluationSnapshot {
   runningSessionIds: Set<string>;
   ownershipBySession: Map<string, SessionOwnershipRecord>;
   syncedSessionIds: Set<string>;
+  cloudSyncExcludedSessionIds: Set<string>;
   agentRecords: Map<string, AgentOwnershipRecord>;
   agentNames: Map<string, string>;
   delegationSourcesByTargetAgent: Map<string, Set<string>>;
@@ -386,6 +388,15 @@ export function buildOwnershipEvaluationSnapshot(
     const syncRows = db.prepare('SELECT local_id FROM remote_sync').all() as Array<{ local_id: string }>;
     for (const row of syncRows) {
       syncedSessionIds.add(row.local_id);
+    }
+  }
+
+  const cloudSyncExcludedSessionIds = new Set<string>();
+  const excludedSql = cloudSyncExcludedSessionSql(db, 's.id');
+  if (excludedSql !== '0') {
+    const excludedRows = db.prepare(`SELECT s.id FROM cowork_sessions s WHERE ${excludedSql}`).all() as Array<{ id: string }>;
+    for (const row of excludedRows) {
+      cloudSyncExcludedSessionIds.add(row.id);
     }
   }
 
@@ -652,6 +663,7 @@ export function buildOwnershipEvaluationSnapshot(
     runningSessionIds,
     ownershipBySession,
     syncedSessionIds,
+    cloudSyncExcludedSessionIds,
     agentRecords,
     agentNames,
     delegationSourcesByTargetAgent,
@@ -837,7 +849,10 @@ export function resolveOwnershipComponent(
     snapshot ? (snapshot.ownershipBySession.get(id) ?? null) : remote.ownershipRecord(id);
   const hasSync = (id: string): boolean =>
     snapshot ? snapshot.syncedSessionIds.has(id) : Boolean(remote.sync(id));
+  const isExcludedFromCloudSync = (id: string): boolean =>
+    snapshot ? snapshot.cloudSyncExcludedSessionIds.has(id) : isCloudSyncExcludedSession(remote.db, id);
   const isLocalOnlySession = (id: string): boolean => {
+    if (isExcludedFromCloudSync(id)) return false;
     const record = getOwnership(id);
     return Boolean(
       record
@@ -860,6 +875,9 @@ export function resolveOwnershipComponent(
       || !ownershipRecordMatchesActor(getOwnership(task.id), actor)
       || !canViewAgent(task.agent_id || AgentId.Main)) {
       throw new OwnershipAssociationError(OwnershipErrorCode.NotAvailable);
+    }
+    if (isExcludedFromCloudSync(task.id)) {
+      blocked(OwnershipAssociationBlockReason.TargetNotAnonymous, suppressWarn);
     }
     if (!options.allowOwnedTask && getOwnership(task.id) && !isLocalOnlySession(task.id)) {
       blocked(OwnershipAssociationBlockReason.TaskAlreadyOwned, suppressWarn);
@@ -1058,10 +1076,14 @@ export function resolveOwnershipComponent(
   };
   const alreadyCoveredInBatch = (id: string): boolean => Boolean(options.assumeOwnedSessionIds?.has(id));
   const associated = sessions.filter(
-    session => !alreadyCoveredInBatch(session.id) && (!getOwnership(session.id) || isLocalOnlySession(session.id)),
+    session => !isExcludedFromCloudSync(session.id)
+      && !alreadyCoveredInBatch(session.id)
+      && (!getOwnership(session.id) || isLocalOnlySession(session.id)),
   );
   const retained = sessions.filter(
-    session => alreadyCoveredInBatch(session.id) || Boolean(getOwnership(session.id) && !isLocalOnlySession(session.id)),
+    session => isExcludedFromCloudSync(session.id)
+      || alreadyCoveredInBatch(session.id)
+      || Boolean(getOwnership(session.id) && !isLocalOnlySession(session.id)),
   );
 
   return {

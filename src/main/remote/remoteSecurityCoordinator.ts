@@ -51,6 +51,7 @@ export class RemoteSecurityCoordinator {
     }));
     store.configureQuestionEvidence({ sign: fact => journal.signQuestionBinding(fact), verify: (fact, proof) => journal.verifyQuestionBinding(fact, proof) });
     this.ready = this.initialize().catch(error => {
+      if (this.closed) return;
       this.failure = error instanceof Error ? error : new RemoteSecurityJournalError('Security initialization failed');
       store.setSecurityRecoveryRequired(true); remoteDiagnostics.record('security.unknown');
       telemetry.emit(SyncTelemetry.Event.Admission, { fromState: 'initializing', toState: 'blocked', reason: SyncTelemetry.Reason.EvidenceUnknown });
@@ -222,6 +223,7 @@ export class RemoteSecurityCoordinator {
         remoteDiagnostics.gauge('security.recoveryAttempts', 0); remoteDiagnostics.gauge('security.nextRecoveryAt', 0);
         remoteDiagnostics.record('security.recovered');
       } catch (error) {
+        if (this.closed) return;
         this.logEvidenceFailure(error, true);
         this.failure = error instanceof Error ? error : new RemoteSecurityJournalError('Execution durability is unknown');
         this.store.setSecurityRecoveryRequired(true);

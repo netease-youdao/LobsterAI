@@ -622,3 +622,95 @@ test('explicit registration replacement archives old transport state without inh
   expect(f.db.prepare("SELECT row_json FROM remote_sync_target_archives WHERE target_id=? AND table_name='remote_sync'").get(old.targetId)).toBeTruthy();
   expect(new RemoteSyncTargetStore(f.store).activate(request).targetId).toBe(next.targetId);
 });
+
+describe('admission query plans, budget model, and time-sliced batching', () => {
+  test('archivePage uses INTEGER PRIMARY KEY rowid scans without TEMP B-TREE and history/tagExecution avoid full table scans', () => {
+    const f = fixture();
+    f.db.exec('CREATE INDEX IF NOT EXISTS idx_cowork_messages_session_id ON cowork_messages(session_id)');
+    f.add('s1');
+    f.db.prepare("INSERT INTO remote_outbox VALUES ('s1', 1, '{}')").run();
+    const owned = "SELECT session_id FROM cowork_session_ownership WHERE owner_user_id=? AND owner_scope_key=? AND ownership_status='confirmed'";
+    const archivePlan = f.db.prepare(
+      `EXPLAIN QUERY PLAN SELECT rowid AS evidence_rowid, COALESCE(octet_length("event_json"),0) AS bytes, session_id AS source_key
+       FROM remote_outbox WHERE rowid>? AND +session_id IN (${owned}) ORDER BY rowid LIMIT 256`,
+    ).all(0, owner.userId, owner.scopeKey) as Array<{ detail: string }>;
+    expect(archivePlan.some(step => step.detail.includes('INTEGER PRIMARY KEY'))).toBe(true);
+    expect(archivePlan.some(step => step.detail.includes('TEMP B-TREE'))).toBe(false);
+
+    const historyPlan = f.db.prepare(
+      'EXPLAIN QUERY PLAN SELECT value FROM remote_state WHERE key>=? AND key<?',
+    ).all('runHistory:s1:', 'runHistory:s1;') as Array<{ detail: string }>;
+    expect(historyPlan.some(step => step.detail.includes('SEARCH remote_state USING INDEX'))).toBe(true);
+    expect(historyPlan.some(step => step.detail.includes('SCAN remote_state'))).toBe(false);
+
+    const messagePlan = f.db.prepare(
+      `EXPLAIN QUERY PLAN SELECT DISTINCT session_id, json_extract(metadata,'$.remoteRunId') AS run_id
+       FROM cowork_messages
+       WHERE session_id IN (SELECT value FROM json_each(?)) AND session_id IN (${owned})
+         AND instr(metadata,'remoteRunId')>0 AND json_valid(metadata) AND json_type(metadata,'$.remoteRunId')='text'`,
+    ).all(JSON.stringify(['s1']), owner.userId, owner.scopeKey) as Array<{ detail: string }>;
+    expect(messagePlan.some(step => step.detail.includes('idx_cowork_messages_session_id'))).toBe(true);
+  });
+
+  test('ordinary local cowork_messages without remoteRunId do not trigger false budget deferral within the covering cap', () => {
+    const f = fixture();
+    f.db.exec('CREATE INDEX IF NOT EXISTS idx_cowork_messages_session_id ON cowork_messages(session_id)');
+    f.add('s1');
+    f.store.transaction(() => {
+      const insert = f.db.prepare('INSERT INTO cowork_messages VALUES (?,?,?,?,?,?,?)');
+      for (let i = 0; i < 3000; i++) {
+        insert.run(`m-${i}`, 's1', 'user', 'hello', '{"local":true}', i, i);
+      }
+    });
+    const result = f.activate(spaceA, { allowPartialLegacy: true });
+    expect(result.kind).toBe(RemoteSyncTargetActivationKind.Claimed);
+    expect(f.targets.isAdmitted(owner, result.deviceId, result.targetId, 's1')).toBe(true);
+  });
+
+  test('completes time-sliced incremental admission rapidly on 250 sessions and 25,000 messages with progress and scheduling parity', () => {
+    const f = fixture();
+    f.db.exec('CREATE INDEX IF NOT EXISTS idx_cowork_messages_session_id ON cowork_messages(session_id)');
+    f.store.transaction(() => {
+      const insertSession = f.db.prepare("INSERT INTO cowork_sessions(id,title,created_at,updated_at,status) VALUES (?,?,1,1,'idle')");
+      const insertMessage = f.db.prepare('INSERT INTO cowork_messages VALUES (?,?,?,?,?,?,?)');
+      for (let s = 0; s < 250; s++) {
+        const id = `sess-${String(s).padStart(3, '0')}`;
+        insertSession.run(id, id);
+        f.store.assignNew(id, owner, 'local_create');
+        for (let m = 0; m < 100; m++) {
+          insertMessage.run(`${id}-m-${m}`, id, 'user', 'msg', '{}', m, m);
+        }
+      }
+      for (let i = 0; i < 2500; i++) {
+        f.db.prepare('INSERT INTO remote_state VALUES (?,?)').run(`unrelated:${i}`, '{"ok":true}');
+      }
+    });
+
+    // Exceeds 2,000 remote_state rows -> defers cleanly to incremental admission
+    expect(() => f.activate(spaceA, { allowPartialLegacy: true })).toThrow(RemoteSyncAdmissionBudgetError);
+    const targetId = remoteSyncTargetId(spaceA, owner);
+
+    const started = performance.now();
+    let result = null;
+    let steps = 0;
+    let sawValidatingProgress = false;
+    while (!result && steps < 200) {
+      result = f.targets.resumeAdmission(input());
+      steps++;
+      const progress = f.targets.admissionProgress(owner, targetId);
+      if (progress && progress.phase === 'validating' && progress.total === 250) {
+        sawValidatingProgress = true;
+      }
+    }
+    const elapsedMs = performance.now() - started;
+
+    expect(result?.targetId).toBe(targetId);
+    expect(sawValidatingProgress).toBe(true);
+    expect(elapsedMs).toBeLessThan(3000);
+    expect(f.targets.admissionProgress(owner, targetId)).toBeNull();
+    expect(f.targets.isAdmitted(owner, 'device-a', targetId, 'sess-000')).toBe(true);
+    expect(f.targets.isAdmitted(owner, 'device-a', targetId, 'sess-249')).toBe(true);
+    // Completion path restored scheduling into remote_dirty just like activatePartial
+    expect(f.db.prepare("SELECT 1 FROM remote_dirty WHERE session_id='sess-000'").get()).toBeTruthy();
+  });
+});

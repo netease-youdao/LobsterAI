@@ -55,9 +55,11 @@ import {
   sortedIds,
 } from './ownershipScopeResolver';
 import { payloadHash, sameOwner, stableJson } from './remote/canonical';
+import { cloudSyncExcludedSessionSql } from './remote/remoteCloudSyncPolicy';
 import type { RemoteStore } from './remote/remoteStore';
 
 export const OWNERSHIP_LEGACY_PROMPT_STORE_KEY = 'ownership_legacy_prompt_state';
+const RECENT_7_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const RECENT_30_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const BATCH_CHUNK_SESSION_LIMIT = 25;
 const MAX_PREVIEW_ITEMS = 50_000;
@@ -276,6 +278,10 @@ export class OwnershipBatchAssociationService {
     } else {
       conditions.push('NOT EXISTS (SELECT 1 FROM cowork_session_ownership o WHERE o.session_id=s.id)');
     }
+    const excludedClause = cloudSyncExcludedSessionSql(this.remote.db, 's.id');
+    if (excludedClause !== '0') {
+      conditions.push(`NOT (${excludedClause})`);
+    }
 
     const hasAgentOwnership = Boolean(
       this.remote.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_ownership'").get(),
@@ -335,11 +341,13 @@ export class OwnershipBatchAssociationService {
     if (injected) {
       return { ...injected, batchActive: injected.batchActive || this.activeBatchCount > 0 };
     }
+    const excludedClause = cloudSyncExcludedSessionSql(this.remote.db, 'o.session_id');
+    const excludedGuard = excludedClause === '0' ? '' : `AND NOT (${excludedClause})`;
     const totalOwned = (this.remote.db.prepare(
       `SELECT COUNT(*) AS total FROM cowork_session_ownership o
        JOIN cowork_sessions s ON s.id=o.session_id
        JOIN remote_sync rs ON rs.local_id=o.session_id
-       WHERE o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed'`,
+       WHERE o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed' ${excludedGuard}`,
     ).get(owner.userId, owner.scopeKey) as { total: number }).total;
     if (totalOwned === 0) {
       return { totalOwned: 0, syncedCount: 0, pendingCount: 0, failedCount: 0, batchActive: this.activeBatchCount > 0 };
@@ -352,12 +360,12 @@ export class OwnershipBatchAssociationService {
       `SELECT COUNT(*) AS total FROM cowork_session_ownership o
        JOIN remote_sync rs ON rs.local_id=o.session_id
        JOIN remote_state f ON f.key='syncFailure:'||o.session_id
-       WHERE o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed'`,
+       WHERE o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed' ${excludedGuard}`,
     ).get(owner.userId, owner.scopeKey) as { total: number }).total;
     const pendingCount = (this.remote.db.prepare(
       `SELECT COUNT(*) AS total FROM cowork_session_ownership o
        JOIN remote_sync s ON s.local_id=o.session_id
-       WHERE o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed'
+       WHERE o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed' ${excludedGuard}
          AND NOT EXISTS (SELECT 1 FROM remote_state f WHERE f.key='syncFailure:'||o.session_id)
          AND (s.needs_snapshot=1 OR s.ack_seq<s.source_seq ${dirtyClause})`,
     ).get(owner.userId, owner.scopeKey) as { total: number }).total;
@@ -881,10 +889,14 @@ export class OwnershipBatchAssociationService {
     const account = this.account(actor);
     const isEnterpriseScope = this.isEnterprise(actor);
     const unowned = this.listVisibleUnownedSessions(actor.owner);
-    const cutoff = this.now() - RECENT_30_DAYS_MS;
+    const now = this.now();
+    const cutoff7d = now - RECENT_7_DAYS_MS;
+    const cutoff30d = now - RECENT_30_DAYS_MS;
+    let recent7DaysSessionCount = 0;
     let recent30DaysSessionCount = 0;
     for (const row of unowned) {
-      if (row.updated_at >= cutoff) recent30DaysSessionCount += 1;
+      if (row.updated_at >= cutoff7d) recent7DaysSessionCount += 1;
+      if (row.updated_at >= cutoff30d) recent30DaysSessionCount += 1;
     }
     const candidateAgentIds = this.listUnsyncedCustomAgentIds(actor.owner);
     const unassociatedAgentCount = candidateAgentIds.length;
@@ -953,6 +965,7 @@ export class OwnershipBatchAssociationService {
       accountGeneration: actor.generation,
       isEnterpriseScope,
       unassociatedSessionCount: unowned.length,
+      recent7DaysSessionCount,
       recent30DaysSessionCount,
       unassociatedAgentCount,
       syncableSessionCount,
@@ -1038,6 +1051,11 @@ export class OwnershipBatchAssociationService {
     if (request.scope === OwnershipBatchScope.AllLegacy) {
       candidateAgentIds = this.listUnsyncedCustomAgentIds(owner);
       candidateSessions = this.listVisibleUnownedSessions(owner);
+    } else if (request.scope === OwnershipBatchScope.Recent7Days) {
+      candidateSessions = this.listVisibleUnownedSessions(owner, { minUpdatedAt: this.now() - RECENT_7_DAYS_MS });
+      scopedSessionIds = new Set(candidateSessions.map(item => item.id));
+      candidateAgentIds = deriveUnsyncedCustomAgentIds(candidateSessions);
+      requirePlannedSessionForPartialFallback = true;
     } else if (request.scope === OwnershipBatchScope.Recent30Days) {
       candidateSessions = this.listVisibleUnownedSessions(owner, { minUpdatedAt: this.now() - RECENT_30_DAYS_MS });
       scopedSessionIds = new Set(candidateSessions.map(item => item.id));
@@ -1703,6 +1721,7 @@ export class OwnershipBatchAssociationService {
       if (!abortedByAccountChange) {
         const remainingUnowned = this.listVisibleUnownedSessions(owner).length;
         if (plan.preview.scope === OwnershipBatchScope.AllLegacy
+          || plan.preview.scope === OwnershipBatchScope.Recent7Days
           || plan.preview.scope === OwnershipBatchScope.Recent30Days
           || remainingUnowned === 0) {
           this.savePromptDecision(partition, OwnershipLegacyPromptDecision.Completed);

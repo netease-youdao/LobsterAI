@@ -62,7 +62,7 @@ export interface AgentSettingsWriteLease { assertCurrent(): void; release(): voi
 export interface AgentSettingsPersistence { get<T>(key: string): T | null; set(key: string, value: unknown): void }
 export interface AgentSettingsDependencies {
   getWorkspaceDir?(id: string): string;
-  stateDir: string; store: AgentSettingsPersistence;
+  stateDir: string; trustedRoot?: string; store: AgentSettingsPersistence;
   assertAccess(context: AgentSettingsContext, section: AgentSettingsSection, action: AgentSettingsAction): void;
   /** Original authenticated owner/data/device only; permits receipt lookup after binding revocation. */
   assertRecoveryAccess?(context: AgentSettingsContext): void;

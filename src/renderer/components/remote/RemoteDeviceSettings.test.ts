@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { type RemoteConnectionsSnapshot, RemoteDeviceAdmissionState, RemoteDeviceConnectionState } from '../../../shared/remote/connections';
-import { REMOTE_DEVICE_RETIRED_CODE, RemoteConnectionReason, RemoteConnectionStatus, RemoteInitializationFailure, type RemoteSettingsState, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus, RemoteSyncTaskIssueStatus } from '../../../shared/remote/constants';
+import { REMOTE_DEVICE_RETIRED_CODE, RemoteAdmissionStatus, RemoteConnectionReason, RemoteConnectionStatus, RemoteInitializationFailure, type RemoteSettingsState, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus, RemoteSyncTaskIssueStatus } from '../../../shared/remote/constants';
 import { i18nService } from '../../services/i18n';
 import ComposeIcon from '../icons/ComposeIcon';
 import RemoteDeviceSettings from './RemoteDeviceSettings';
@@ -226,6 +226,28 @@ describe('current remote device settings', () => {
     harness.snapshot.state = { ...connected, accountEpoch: 'epoch-b', owner: { userId: 'user-b', scopeKey: 'personal' } };
     click(recheck);
     expect(harness.submit).not.toHaveBeenCalled();
+  });
+
+  test('shows in-progress admission status without a reconnect button while incremental admission is running', () => {
+    harness.snapshot.state = {
+      ...connected,
+      syncHealth: {
+        status: RemoteSyncHealthStatus.Idle,
+        admissionDeferred: true,
+        admissionStatus: RemoteAdmissionStatus.InProgress,
+        admissionProgress: { phase: 'validating', processed: 120, total: 500 },
+        pendingSessions: 0,
+        oldestPendingAt: null,
+        lastSuccessfulSyncAt: null,
+        observedAt: '2026-12-11T00:00:00Z',
+      },
+    };
+    const { html, button } = render();
+    expect(html).toContain(i18nService.t('remoteOnline'));
+    expect(html).toContain('120 / 500');
+    expect(html).not.toContain(i18nService.t('remoteHistoryAdmissionDeferred'));
+    expect(button('remoteReconnect')).toBeUndefined();
+    expect(button('retry')).toBeUndefined();
   });
 
   test('explains deferred history admission while preserving online status and a reconnect action', () => {

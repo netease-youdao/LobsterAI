@@ -93,8 +93,14 @@ export function registerRemoteHandlers(deps: {
           if (enabling && revision !== disableRevision) throw new Error('Remote enable superseded');
         }
         const configureEpoch = getRemoteAccountEpoch();
+        const currentFailure = (deps.controller()?.state() ?? deps.state?.())?.initializationFailure;
+        const manualInitialize = changes.retry === true || (enabling && (
+          currentFailure === RemoteInitializationFailure.DependencyUnavailable
+          || currentFailure === RemoteInitializationFailure.SecureStorageUnavailable
+          || currentFailure === RemoteInitializationFailure.LocalStorageUnavailable
+        ));
         let bridge: RemoteBridge;
-        try { bridge = remotePerformance.sync(RemotePerformanceStage.RemoteInitialize, () => initializeRemoteBridge(changes.retry === true)); }
+        try { bridge = remotePerformance.sync(RemotePerformanceStage.RemoteInitialize, () => initializeRemoteBridge(manualInitialize)); }
         catch (error) {
           if (!(error instanceof RemoteInitializationError) || error.failure !== RemoteInitializationFailure.IdentityUnreadable
             || !(changes.cloudSyncEnabled === true || changes.enabled === true)) throw error;

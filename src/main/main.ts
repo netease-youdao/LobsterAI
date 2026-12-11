@@ -499,6 +499,7 @@ import {
   refreshCopilotTokenNow,
   setCopilotTokenState,
 } from './libs/copilotTokenManager';
+import { ensureContinuedSessionCloudSync } from './libs/cowork/continueCloudSyncOptIn';
 import { reserveCoworkInput } from './libs/cowork/coworkSubmissionService';
 import { historyRecoveryToken } from './libs/cowork/historyRecovery';
 import { legacyContinuationToken } from './libs/cowork/legacySessionContinuation';
@@ -6400,9 +6401,16 @@ if (!gotTheLock) {
     canRetry: () => Boolean(getCurrentRemoteOwner()) && (readRemoteState().enabled
       || (remoteInitializationIntent?.key === remoteIntentKey() && remoteInitializationIntent.revoke)),
     changed: () => remoteSettingsController?.notify(),
-    report: (failure, attempt) => {
-      const fields = { event: 'desktop.remote_initialization', result: failure ? 'failed' : 'success',
-        failure: failure ?? undefined, retryAttempt: attempt };
+    report: (failure, attempt, diagnostic) => {
+      const fields = {
+        event: 'desktop.remote_initialization',
+        result: failure ? 'failed' : 'success',
+        failure: failure ?? undefined,
+        retryAttempt: attempt,
+        ...(diagnostic?.stage ? { stage: diagnostic.stage } : {}),
+        ...(diagnostic?.errorType ? { errorType: diagnostic.errorType } : {}),
+        ...(diagnostic?.errorCode ? { errorCode: diagnostic.errorCode } : {}),
+      };
       remoteLogMessage(failure ? 'warn' : 'info', '[RemoteInitialization]', fields);
       if (failure) console.warn('[RemoteInitialization] Local initialization failed', fields);
       else console.info('[RemoteInitialization] Original credentials readable; bridge initialized', fields);
@@ -11765,6 +11773,30 @@ if (!gotTheLock) {
         assertRemoteExecutionPermit();
         coworkStoreInstance.remote.assertActor(options.sessionId, execution?.owner ?? null);
         if (execution?.owner && !sameOwner(execution.owner, getCurrentRemoteOwner())) throw new Error('Account changed');
+        if (!execution?.commandId) {
+          ensureContinuedSessionCloudSync(
+            {
+              store: coworkStoreInstance,
+              onCommitted: (committedSessionIds) => {
+                if (committedSessionIds.length > 0) {
+                  remoteBridge?.notifyAssociationChanged(committedSessionIds);
+                  libraryIndexService?.notifySessionProjectionChanges({
+                    changedSessionIds: committedSessionIds,
+                    deletedSessionIds: [],
+                    affectedArtifactIds: [],
+                  });
+                }
+                for (const window of BrowserWindow.getAllWindows()) {
+                  if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+                    window.webContents.send(OwnershipIpc.Changed);
+                  }
+                }
+              },
+            },
+            options.sessionId,
+            getCurrentRemoteOwner(),
+          );
+        }
         const reservation = reserveCoworkInput(coworkStoreInstance, options.sessionId, options.prompt);
         localReservation = reservation.localReservation;
         const captureEpoch = getRemoteAccountEpoch();
