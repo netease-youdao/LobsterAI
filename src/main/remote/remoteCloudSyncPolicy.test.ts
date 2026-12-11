@@ -1,9 +1,10 @@
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import type { RemoteOwner } from '../../shared/remote/constants';
 import {
   cloudSyncExcludedSessionSql,
+  cloudSyncUploadSuppressedSessionSql,
   isCloudSyncExcludedSession,
   prunePristineExcludedRemoteSyncRows,
   shouldSuppressRemoteUpload,
@@ -137,5 +138,65 @@ describe('remoteCloudSyncPolicy', () => {
     f.store.transaction(() => f.db.prepare("DELETE FROM cowork_sessions WHERE id='im-pub'").run());
     expect(shouldSuppressRemoteUpload(f.db, 'im-pub')).toBe(false);
     expect(taskSync.candidates(context, 10).map(row => row.local_id)).toEqual(['desktop', 'im-pub']);
+  });
+
+  test('reuses cached schema metadata and prepared statements after warmup and invalidates on DDL', () => {
+    const f = fixture();
+    f.db.prepare("INSERT INTO cowork_sessions VALUES ('desktop','Desktop',NULL,1,1,'idle')").run();
+    f.db.prepare("INSERT INTO cowork_sessions VALUES ('im-1','POPO',NULL,1,1,'idle')").run();
+    f.db.prepare("INSERT INTO im_session_mappings VALUES ('c1','popo:b','im-1','main')").run();
+    f.store.transaction(() => {
+      f.store.assignNew('desktop', owner, 'local_create', undefined, undefined, true);
+      f.store.assignNew('im-1', owner, 'local_create', undefined, undefined, true);
+    });
+
+    // Warm up schema and statement caches
+    expect(shouldSuppressRemoteUpload(f.db, 'desktop')).toBe(false);
+    expect(shouldSuppressRemoteUpload(f.db, 'im-1')).toBe(true);
+    expect(isCloudSyncExcludedSession(f.db, 'desktop')).toBe(false);
+    expect(isCloudSyncExcludedSession(f.db, 'im-1')).toBe(true);
+
+    const prepare = vi.spyOn(f.db, 'prepare');
+    try {
+      for (let i = 0; i < 100; i++) {
+        expect(shouldSuppressRemoteUpload(f.db, 'desktop')).toBe(false);
+        expect(shouldSuppressRemoteUpload(f.db, 'im-1')).toBe(true);
+        expect(isCloudSyncExcludedSession(f.db, 'desktop')).toBe(false);
+        expect(isCloudSyncExcludedSession(f.db, 'im-1')).toBe(true);
+      }
+      expect(prepare).not.toHaveBeenCalled();
+    } finally {
+      prepare.mockRestore();
+    }
+
+    // Schema changes invalidate the cache cleanly
+    f.db.exec('DROP TABLE im_session_mappings');
+    expect(isCloudSyncExcludedSession(f.db, 'im-1')).toBe(false);
+    expect(shouldSuppressRemoteUpload(f.db, 'im-1')).toBe(false);
+  });
+
+  test('cloudSyncUploadSuppressedSessionSql matches shouldSuppressRemoteUpload before and after deletion tombstone', () => {
+    const f = fixture();
+    f.db.prepare("INSERT INTO cowork_sessions VALUES ('desktop','Desktop',NULL,1,1,'idle')").run();
+    f.db.prepare("INSERT INTO cowork_sessions VALUES ('cron-1','Daily','job-1',1,1,'idle')").run();
+    f.db.prepare("INSERT INTO cowork_sessions VALUES ('im-1','POPO',NULL,1,1,'idle')").run();
+    f.db.prepare("INSERT INTO im_session_mappings VALUES ('c1','popo:b','im-1','main')").run();
+    f.store.transaction(() => {
+      f.store.assignNew('desktop', owner, 'local_create', undefined, undefined, true);
+      f.store.assignNew('cron-1', owner, 'local_create', undefined, undefined, true);
+      f.store.assignNew('im-1', owner, 'local_create', undefined, undefined, true);
+    });
+
+    const querySuppressed = () => (f.db.prepare(
+      `SELECT s.local_id FROM remote_sync s WHERE ${cloudSyncUploadSuppressedSessionSql(f.db, 's.local_id')} ORDER BY s.local_id`,
+    ).all() as Array<{ local_id: string }>).map(row => row.local_id);
+
+    const ids = ['desktop', 'cron-1', 'im-1'];
+    expect(querySuppressed()).toEqual(ids.filter(id => shouldSuppressRemoteUpload(f.db, id)).sort());
+
+    f.store.put('localGcDeleted:im-1', { owner, localSessionId: 'im-1', deletedAt: 100 });
+    f.store.transaction(() => f.db.prepare("DELETE FROM cowork_sessions WHERE id='im-1'").run());
+    expect(querySuppressed()).toEqual(ids.filter(id => shouldSuppressRemoteUpload(f.db, id)).sort());
+    expect(querySuppressed()).toEqual(['cron-1']);
   });
 });

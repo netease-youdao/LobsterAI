@@ -1856,4 +1856,18 @@ describe('file sync health stability and direct retry', () => {
       expect(f.jobs()[0].queue[0].previewRecoveryAttempted).toBeUndefined();
     },
   );
+
+  it('keeps fileScheduleCursor in memory so idle ticks perform no SQLite writes', async () => {
+    const f = fixture();
+    await f.tick();
+    f.store.updateRun('s', 'succeeded');
+    await f.tick();
+    expect(f.health()).toEqual({ degraded: false, pending: 0 });
+
+    const changesStmt = f.db.prepare('SELECT total_changes()').pluck();
+    const before = changesStmt.get() as number;
+    for (let i = 0; i < 5; i++) await f.tickUnacknowledged();
+    expect(changesStmt.get()).toBe(before);
+    expect(f.db.prepare("SELECT key FROM remote_state WHERE key LIKE 'fileScheduleCursor:%'").all()).toEqual([]);
+  });
 });

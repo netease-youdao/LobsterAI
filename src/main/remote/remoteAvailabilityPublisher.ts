@@ -234,8 +234,7 @@ export class RemoteAvailabilityPublisher {
       return false;
     }
   }
-  historyOwnership(localId: string): HistoryOwnershipResult {
-    const context = this.deps.context();
+  private historyOwnershipWithContext(context: AvailabilityContext | null, localId: string): HistoryOwnershipResult {
     if (!context) return { state: HistoryOwnership.Unavailable, dependency: 'context', error: new Error('REMOTE_AVAILABILITY_CONTEXT_CHANGED') };
     try {
       if (this.ledger.hasSession(context.scope, localId)) return { state: HistoryOwnership.Owned };
@@ -246,11 +245,28 @@ export class RemoteAvailabilityPublisher {
     }
     catch (error) { return { state: HistoryOwnership.Unavailable, dependency: 'control_ledger', error }; }
   }
-  legacyHistoryAllowed(localId: string): boolean {
-    if (this.historyOwnership(localId).state !== HistoryOwnership.Unowned) return false;
+  historyOwnership(localId: string): HistoryOwnershipResult {
+    return this.historyOwnershipWithContext(this.deps.context(), localId);
+  }
+  /** Capture availability context once for a synchronous scan pass so per-row checks avoid repeated context/settings reads. */
+  createHistoryOwnershipChecker(): (localId: string) => HistoryOwnershipResult {
+    const context = this.deps.context();
+    return (localId: string): HistoryOwnershipResult => this.historyOwnershipWithContext(context, localId);
+  }
+  private legacyHistoryAllowedWithContext(context: AvailabilityContext | null, localId: string): boolean {
+    if (!context || this.historyOwnershipWithContext(context, localId).state !== HistoryOwnership.Unowned) return false;
     if (!this.deps.store.get(`${AvailabilityDeletion.Prefix}${localId}`)) return true;
-    const context = this.deps.context(), row = this.deps.store.controlBinding(localId);
-    return !!context && !!row && readRemoteDeletionSync(this.deps.store, localId, this.deletionContext(context, row, null)).kind === RemoteDeletionSyncKind.LegacyDelete;
+    const row = this.deps.store.controlBinding(localId);
+    return !!row && readRemoteDeletionSync(this.deps.store, localId, this.deletionContext(context, row, null)).kind === RemoteDeletionSyncKind.LegacyDelete;
+  }
+  legacyHistoryAllowed(localId: string): boolean {
+    return this.legacyHistoryAllowedWithContext(this.deps.context(), localId);
+  }
+  /** Capture availability context once for a synchronous candidate scan so per-row filtering avoids repeated context/settings reads. */
+  createLegacyHistoryFilter(): (localId: string) => boolean {
+    const context = this.deps.context();
+    if (!context) return () => false;
+    return (localId: string): boolean => this.legacyHistoryAllowedWithContext(context, localId);
   }
   /** Recovery may inspect a frozen legacy import, but may not create or replace its independent writer. */
   legacyImportTakeover(localId: string): { scope: string; sessionId: string; writerGeneration: string; controlEpoch: string } | null {
@@ -1234,7 +1250,7 @@ export class RemoteAvailabilityPublisher {
       if (pause) await pause;
       if (!this.current(context)) return;
       scanned++;
-      if (this.deps.store.db.prepare('SELECT 1 FROM remote_state WHERE key=?').get(`${AvailabilityDeletion.Prefix}${row.local_id}`)) continue;
+      if (this.deps.store.hasStateKey(`${AvailabilityDeletion.Prefix}${row.local_id}`)) continue;
       if (!this.current(context)) return;
       const key = `${context.scope}:${row.local_id}`;
       let operation: HistoryOperation | undefined;
@@ -1573,7 +1589,7 @@ export class RemoteAvailabilityPublisher {
       const pause = yieldIfNeeded();
       if (pause) await pause;
       if (!current()) return;
-      if (this.deps.store.db.prepare('SELECT 1 FROM remote_state WHERE key=?').get(`${AvailabilityDeletion.Prefix}${row.local_id}`)) continue;
+      if (this.deps.store.hasStateKey(`${AvailabilityDeletion.Prefix}${row.local_id}`)) continue;
       if (!current()) return;
       if (sent >= LIVE_MAX_SENT_PER_TURN || encoded >= LIVE_MAX_ENCODED_PER_TURN) { hasBacklog = true; break; }
       const taskKey = `${context.scope}:live:${row.local_id}`;
@@ -1709,9 +1725,8 @@ export class RemoteAvailabilityPublisher {
               && context.publicationResolutionSupported === true
               && (acknowledged.result.state === 'accepted' || acknowledged.result.state === 'superseded' && acknowledged.result.reason === 'ALREADY_REPRESENTED')
               && /^[1-9][0-9]*$/u.test(String(acknowledged.result.projectionRevision));
-            const fault = this.ledger.db.prepare('SELECT 1 FROM availability_faults WHERE scope=? AND local_id=? AND object_key=?')
-              .get(context.scope, row.local_id, objectKey);
-            const retryRejected = sameSource && acknowledged.result.state === 'rejected' && !!fault;
+            const fault = this.ledger.hasObjectFault(context.scope, row.local_id, objectKey);
+            const retryRejected = sameSource && acknowledged.result.state === 'rejected' && fault;
             if (sameSource && !repairModelLabel && !repairAnnotation && !repairTool && !retryRejected) {
               const representation = acknowledged.result.representation
                 || (acknowledged.result.state === 'local_only' ? 'local_only' : 'unknown');

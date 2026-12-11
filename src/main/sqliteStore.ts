@@ -590,6 +590,8 @@ export class SqliteStore {
       this.db.exec(`
         CREATE INDEX IF NOT EXISTS idx_cowork_messages_session_order
         ON cowork_messages(session_id, COALESCE(sequence, created_at), created_at);
+        CREATE INDEX IF NOT EXISTS idx_cowork_messages_session_sequence
+        ON cowork_messages(session_id, sequence DESC);
       `);
       ensureTranscriptPageIndexes(this.db);
       if (!existingIndex) {
