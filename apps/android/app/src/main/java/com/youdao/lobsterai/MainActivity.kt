@@ -34,7 +34,6 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import androidx.activity.viewModels
-import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -214,7 +213,7 @@ import java.util.concurrent.atomic.AtomicReference
 private val LocalCompactActivityRows = androidx.compose.runtime.staticCompositionLocalOf { false }
 
 /** Compose UI follows the iOS content hierarchy; navigation and input keep Android conventions. */
-class MainActivity : ComponentActivity() {
+class MainActivity : AdaptiveOrientationActivity() {
     private val accountClosureModel: AccountClosureModel by viewModels()
     private val accountClosure get() = accountClosureModel.state
     private enum class Screen { AGENT_SETTINGS, ACCOUNT_CLOSURE, HOME, PROFILE, PROFILE_PRICING, PROFILE_USAGE, PROFILE_USAGE_ACTIVITY, PROFILE_BILLING, PROFILE_PURCHASE, PROFILE_LANGUAGE, PROFILE_FONT_SIZE, PROFILE_STORAGE, PROFILE_PRIVACY, PROFILE_HELP, PROFILE_FEEDBACK, PROFILE_ABOUT, LEGAL_DOCUMENT, LOGIN_METHOD, LOGIN_PHONE, LOGIN_CODE, DEVICES, SESSIONS, TASK_SEARCH, SESSION_DETAIL, CLOUD_DETAIL }
@@ -2138,6 +2137,7 @@ class MainActivity : ComponentActivity() {
         val requestAgentPicker = remember(user?.ownerId, device?.id) { mutableStateOf(false) }
         val customAgent = desktopAgent.takeIf { !inCloud && !it.isMain }
         NavigationGlassScaffold(
+            constrainReadingWidth = true,
             containerColor = if (isLobsterInDarkTheme()) LobsterColors.DarkCanvas else LobsterColors.Canvas,
             topBar = {
                 val activity = remoteClient?.backgroundActivity?.drawerActivity?.collectAsState()?.value.orEmpty()
@@ -4531,7 +4531,7 @@ class MainActivity : ComponentActivity() {
                 workspace === ws && ws.taskId == id && chosen.all { selected -> current.any { it.eligible && it == selected } }
             }, onDismiss = { shareRequest = null })
         }
-        NavigationGlassScaffold(containerColor = conversationPageSurface(), floatingControls = true, topBar = {
+        NavigationGlassScaffold(constrainReadingWidth = true, containerColor = conversationPageSurface(), floatingControls = true, topBar = {
             val showsMenu = cloudOrigin == Screen.HOME
             ConversationNavigationBar(showsMenu, if (showsMenu) openDrawer else ::back,
                 title = {
@@ -7416,7 +7416,7 @@ class MainActivity : ComponentActivity() {
         }
         BoxWithConstraints(Modifier.fillMaxSize()) {
         val bottomBarLimit = (maxHeight - 96.dp).coerceAtLeast(maxHeight / 2)
-        NavigationGlassScaffold(containerColor = conversationPageSurface(), floatingControls = true, topBar = {
+        NavigationGlassScaffold(constrainReadingWidth = true, containerColor = conversationPageSurface(), floatingControls = true, topBar = {
             val showsMenu = AppDrawerNavigation.showsMenu(Screen.SESSION_DETAIL.name, sessionDetailBackScreen in setOf(Screen.SESSIONS, Screen.TASK_SEARCH))
             ConversationNavigationBar(showsMenu, if (showsMenu) openDrawer else ::leaveRemoteSessionDetail,
                 title = {

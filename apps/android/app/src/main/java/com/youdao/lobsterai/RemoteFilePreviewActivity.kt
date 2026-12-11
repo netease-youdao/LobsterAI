@@ -3,7 +3,6 @@ package com.youdao.lobsterai
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
@@ -18,7 +17,6 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.MediaController
 import android.widget.VideoView
-import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.widthIn
@@ -113,7 +111,7 @@ internal enum class RemoteFilePreviewKind {
     }
 }
 
-internal class RemoteFilePreviewActivity : ComponentActivity() {
+internal class RemoteFilePreviewActivity : AdaptiveOrientationActivity() {
     private var activePdfDocument: PdfDocument? = null
 
     override fun onDestroy() {
@@ -248,9 +246,6 @@ internal class RemoteFilePreviewActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        if (Build.VERSION.SDK_INT != Build.VERSION_CODES.O) {
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        }
         super.onCreate(savedInstanceState)
         pendingSave = savedInstanceState?.getString("pending_save_uri")?.let(Uri::parse)
         enableEdgeToEdge(

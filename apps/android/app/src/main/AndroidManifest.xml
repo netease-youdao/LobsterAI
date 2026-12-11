@@ -48,13 +48,14 @@
                 android:resource="@xml/file_paths" />
         </provider>
         <activity android:name=".ConversationShareSaveActivity" android:exported="false"
-            android:screenOrientation="portrait" android:theme="@style/LobsterTheme" />
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden|keyboard" android:theme="@style/LobsterTheme" />
         <activity android:name=".RemoteFilePreviewActivity" android:exported="false"
             android:enableOnBackInvokedCallback="true"
             android:theme="@style/LobsterTranslucentTheme" />
         <activity android:name=".ConsentActivity" android:exported="false"
             android:theme="@style/LobsterTheme" />
-        <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait"
+        <activity android:name=".MainActivity" android:exported="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden|keyboard"
             android:enableOnBackInvokedCallback="true"
             android:theme="@style/LobsterLaunchTheme"
             android:windowSoftInputMode="adjustResize">
