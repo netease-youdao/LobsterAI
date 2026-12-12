@@ -1054,7 +1054,7 @@ struct CloudTaskDetailView: View {
                 submitRemoteTask: { text, _, attempt in sendFollowup(task, text: text, analytics: attempt) },
                 stopControl: running ? TaskComposerStopControl(isEnabled: available && !cloud.detailLoading && snapshot.run?.status != "cancelling",
                     isStopping: snapshot.run?.status == "cancelling", action: { cloud.control(.cancel) }) : nil,
-                analyticsPage: "cloud_followup", showsAttachmentButton: limit > 0,
+                authorizeSend: cloud.authorizeSharing, analyticsPage: "cloud_followup", showsAttachmentButton: limit > 0,
                 progressLabel: uploadStatus ?? (cloud.sending && cloud.hasPendingTurn ? L10n.text("cloud.turn.sending") : nil),
                 inlineModelChip: modelChip
             )
@@ -2235,7 +2235,7 @@ private struct CloudAnswerView: View {
                     isInputFocused = false
                     if let answer {
                         LobsterHaptics.play(.primaryAction)
-                        cloud.control(.answer, question: question, answer: answer)
+                        cloud.authorizeSharing { cloud.control(.answer, question: question, answer: answer) }
                     }
                 }
                 let laterAction = {
@@ -2506,28 +2506,33 @@ private struct CloudImageOperationPanel: View {
         return conversationQuestionAction(title: L10n.text(key), primary: primary,
                                           enabled: active && !submission.isSending && !needsRefresh,
                                           fullWidth: action == "approve" || action == "decline") {
-            guard !needsRefresh, active, let command = submission.begin(item, action: action) else { return }
-            LobsterHaptics.play(primary ? .primaryAction : .selectionChanged)
-            readID = nil
-            error = nil
-            cloud.submitImageCommand(run: run, operation: item, command: command) { result in
-                submission.finish()
-                needsRefresh = true
-                if case .failure(let failure) = result {
-                    switch failure {
-                    case .server(_, _, _, let details) where details?.reason == "IMAGE_CREDITS_INSUFFICIENT":
-                        error = L10n.text("cloud.image.insufficient")
-                    case .server(_, _, _, let details) where details?.reason == "BILLING_CONTEXT_CHANGED":
-                        error = L10n.text("cloud.image.accountChanged")
-                    case .server(409, 48014, _, _): error = L10n.text("cloud.image.changed")
-                    default: error = cloudUserMessage(failure)
-                    }
-                }
-                refresh()
-                cloud.refreshRunningTask()
-            }
+            let perform = { performImageAction(action, item, primary: primary) }
+            if action == "approve" { cloud.authorizeSharing(perform) } else { perform() }
         }
         .padding(.top, 4)
         .accessibilityIdentifier("cloud.image." + action)
+    }
+
+    private func performImageAction(_ action: String, _ item: CloudImageOperation, primary: Bool) {
+        guard !needsRefresh, active, let command = submission.begin(item, action: action) else { return }
+        LobsterHaptics.play(primary ? .primaryAction : .selectionChanged)
+        readID = nil
+        error = nil
+        cloud.submitImageCommand(run: run, operation: item, command: command) { result in
+            submission.finish()
+            needsRefresh = true
+            if case .failure(let failure) = result {
+                switch failure {
+                case .server(_, _, _, let details) where details?.reason == "IMAGE_CREDITS_INSUFFICIENT":
+                    error = L10n.text("cloud.image.insufficient")
+                case .server(_, _, _, let details) where details?.reason == "BILLING_CONTEXT_CHANGED":
+                    error = L10n.text("cloud.image.accountChanged")
+                case .server(409, 48014, _, _): error = L10n.text("cloud.image.changed")
+                default: error = cloudUserMessage(failure)
+                }
+            }
+            refresh()
+            cloud.refreshRunningTask()
+        }
     }
 }

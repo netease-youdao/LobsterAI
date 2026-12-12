@@ -558,11 +558,48 @@ struct CloudPendingTurn: Codable {
     }
 }
 
+struct CloudSharingRequest: Identifiable {
+    let id = UUID()
+    let scope: String
+    let onAllow: (() -> Void)?
+}
+
 /// Main-thread state owned by the application root. Cloud requests never register a desktop.
 final class CloudWorkspace: ObservableObject {
     @Published private(set) var capabilities: CloudCapabilities?
     @Published private(set) var catalog: CloudCatalog?
     @Published private(set) var isCloud = false
+    // Update the revision when the disclosed data categories or purposes change.
+    static let sharingProviders = ["cloud.sharing.provider.deepseek", "cloud.sharing.provider.qwen", "cloud.sharing.provider.glm",
+                                   "cloud.sharing.provider.kimi", "cloud.sharing.provider.minimax", "cloud.sharing.provider.doubao"]
+    private var sharingKey: String? {
+        preferenceKey.map { $0 + ".aiSharing.v1." + Self.sharingProviders.joined(separator: "|") }
+    }
+    @Published private(set) var sharingRequest: CloudSharingRequest?
+    var permitsAISharing: Bool {
+        sharingKey.map { UserDefaults.standard.object(forKey: $0) as? Bool == true } ?? false
+    }
+
+    func offerSharingOnEntry() {
+        guard let key = sharingKey, sharingRequest == nil,
+              UserDefaults.standard.object(forKey: key) == nil else { return }
+        sharingRequest = CloudSharingRequest(scope: key, onAllow: nil)
+    }
+
+    func authorizeSharing(_ action: @escaping () -> Void) {
+        guard let key = sharingKey else { return }
+        if permitsAISharing { action(); return }
+        guard sharingRequest == nil else { return }
+        sharingRequest = CloudSharingRequest(scope: key, onAllow: action)
+    }
+
+    func resolveSharing(_ request: CloudSharingRequest, allow: Bool) {
+        guard sharingRequest?.id == request.id, request.scope == sharingKey else { return }
+        UserDefaults.standard.set(allow, forKey: request.scope)
+        sharingRequest = nil
+        if allow { request.onAllow?() }
+    }
+
     enum Discovery { case loading, ready, offline, unavailable, unsupported, signIn }
     @Published private(set) var discovery = Discovery.loading
 
@@ -608,9 +645,20 @@ final class CloudWorkspace: ObservableObject {
     @Published private(set) var hasLoadedTasks = false
     @Published private(set) var listLoading = false
     @Published var openedTask: CloudTaskSummary? {
-        didSet { if openedTask?.id != oldValue?.id { stopTaskStream() } }
+        didSet {
+            if openedTask?.id != oldValue?.id {
+                stopTaskStream()
+                cancelPendingSharingAction()
+            }
+        }
     }
-    @Published var showsTaskDetail = false
+    @Published var showsTaskDetail = false {
+        didSet { if showsTaskDetail != oldValue { cancelPendingSharingAction() } }
+    }
+
+    private func cancelPendingSharingAction() {
+        if sharingRequest?.onAllow != nil { sharingRequest = nil }
+    }
     @Published private(set) var snapshot: CloudTaskSnapshot? {
         didSet {
             if let snapshot {
@@ -736,6 +784,7 @@ final class CloudWorkspace: ObservableObject {
     }
 
     private func clearIdentity() {
+        sharingRequest = nil
         identityGeneration = UUID()
         clearHistory()
         manualDesktop = false
@@ -915,6 +964,7 @@ final class CloudWorkspace: ObservableObject {
         if isCloud != cloud {
             AppAnalytics.record(.device, [.operation: "switch_location", .outcome: cloud ? "cloud" : "computer"])
         }
+        if !cloud { sharingRequest = nil }
         manualDesktop = !cloud
         isCloud = cloud
         if let preferenceKey { UserDefaults.standard.set(cloud ? "cloud" : "computer", forKey: preferenceKey) }
@@ -1560,6 +1610,7 @@ final class CloudWorkspace: ObservableObject {
     }
 
     func submit(_ turn: CloudPendingTurn, analytics: AnalyticsOperation? = nil) -> Bool {
+        guard permitsAISharing else { return false }
         do {
             let url = try journalURL()
             guard !sending, !FileManager.default.fileExists(atPath: url.path) else { return false }
@@ -1590,7 +1641,7 @@ final class CloudWorkspace: ObservableObject {
     }
 
     func replayPending(automatically: Bool = false, analytics: AnalyticsOperation? = nil) {
-        guard !sending else { return }
+        guard !sending, permitsAISharing else { return }
         do {
             let url = try journalURL()
             let turn = try JSONDecoder().decode(CloudPendingTurn.self, from: Data(contentsOf: url))

@@ -2562,3 +2562,18 @@
 "drawer.filter.clear" = "Clear filter";
 "drawer.filter.clearShort" = "Clear";
 "drawer.filter.accessibilityLabel" = "Filter tasks";
+
+"cloud.sharing.title" = "Allow cloud AI to process task content?";
+"cloud.sharing.message" = "To carry out your tasks, LobsterAI sends your messages, relevant chat history, and the contents of attached images or files to the AI provider handling the request.\n\nChoose a specific model, or let LobsterAI select one in Fast or Flagship mode.\n\nYou allow %@ to process this and future cloud tasks.";
+"cloud.sharing.allow" = "Allow";
+"cloud.sharing.send" = "Allow and send";
+"cloud.sharing.decline" = "Not now";
+"cloud.sharing.required" = "Permission is required to send a cloud task.";
+"cloud.sharing.resume" = "Authorize and resume pending task";
+"cloud.sharing.separator" = ", ";
+"cloud.sharing.provider.deepseek" = "DeepSeek";
+"cloud.sharing.provider.qwen" = "Alibaba Cloud (Qwen)";
+"cloud.sharing.provider.glm" = "Zhipu AI (GLM)";
+"cloud.sharing.provider.kimi" = "Moonshot AI (Kimi)";
+"cloud.sharing.provider.minimax" = "MiniMax";
+"cloud.sharing.provider.doubao" = "Volcengine (Doubao)";

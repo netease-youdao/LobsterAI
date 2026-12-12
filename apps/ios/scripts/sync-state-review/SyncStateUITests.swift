@@ -3,6 +3,35 @@ import XCTest
 final class SyncStateUITests: XCTestCase {
     private let notice = "任务状态暂未更新，请稍后查看。"
 
+    func testCloudSharingRefusalRetryAndRememberedChoice() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--cloud-sharing", UUID().uuidString, "-AppleLanguages", "(zh-Hans)"]
+        app.launch()
+        XCTAssertTrue(app.buttons["允许使用"].waitForExistence(timeout: 8))
+        capture(app, name: "cloud-sharing-first-entry")
+        app.buttons["暂不允许"].tap()
+        app.terminate()
+        app.launch()
+        let draft = app.textViews.firstMatch
+        XCTAssertTrue(draft.waitForExistence(timeout: 8))
+        draft.tap()
+        draft.typeText("Hello LobsterAI")
+        app.buttons["发送"].tap()
+        XCTAssertTrue(app.buttons["允许并发送"].waitForExistence(timeout: 4))
+        capture(app, name: "cloud-sharing-confirm-send")
+        app.buttons["暂不允许"].tap()
+        XCTAssertEqual(draft.value as? String, "Hello LobsterAI")
+        XCTAssertFalse(app.staticTexts["review.submitted"].exists)
+        app.buttons["发送"].tap()
+        app.buttons["允许并发送"].tap()
+        XCTAssertTrue(app.staticTexts["review.submitted"].waitForExistence(timeout: 4))
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(draft.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["允许使用"].exists)
+        XCTAssertTrue(app.buttons["发送"].isHittable)
+    }
+
     func testHistoryListLongPressDoesNotOpenConversation() {
         let app = XCUIApplication()
         app.launchArguments = ["--catalog", "--catalog-menu", "-AppleLanguages", "(zh-Hans)"]

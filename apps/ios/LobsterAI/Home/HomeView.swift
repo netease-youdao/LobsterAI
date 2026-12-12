@@ -384,6 +384,7 @@ private struct HomeMainContent: View {
                         toggleAttachmentMenu: self.toggleAttachmentMenu,
                         submitRemoteTask: self.submitHomeTask,
                         stopControl: nil,
+                        authorizeSend: cloud.isCloud ? cloud.authorizeSharing : nil,
                         analyticsPage: cloud.isCloud ? "cloud_new" : "new_task",
                         progressLabel: cloud.isCloud && (isPreparingAttachments || cloud.hasPendingTurn) ? L10n.text("cloud.turn.sending") : nil,
                         contextHeader: AnyView(self.composerContextHeader(desktopAgent: desktopAgent)),
@@ -3626,6 +3627,7 @@ struct TaskComposer: View {
     let toggleAttachmentMenu: () -> Void
     let submitRemoteTask: (String, Bool, AnalyticsOperation) -> Bool
     let stopControl: TaskComposerStopControl?
+    var authorizeSend: ((@escaping () -> Void) -> Void)?
     var analyticsPage: String = "new_task"
     var showsAttachmentButton = true
     var skillSelection: ComposerSkillSelection? = nil
@@ -4462,6 +4464,12 @@ struct TaskComposer: View {
             }
             return
         }
+        if let authorizeSend { authorizeSend(submitAuthorized) }
+        else { submitAuthorized() }
+    }
+
+    private func submitAuthorized() {
+        guard canSend else { return }
         let attachmentCount = attachments.count
         os_log(
             "Home composer submission requested; has_content=%{public}@ attachment_count=%{public}ld",

@@ -2562,3 +2562,18 @@
 "drawer.filter.clear" = "清除筛选";
 "drawer.filter.clearShort" = "清除";
 "drawer.filter.accessibilityLabel" = "筛选任务";
+
+"cloud.sharing.title" = "允许云端 AI 处理任务内容吗？";
+"cloud.sharing.message" = "为完成你的任务，LobsterAI 会把消息、相关对话记录和你添加的图片或文件内容发送给对应的 AI 服务商。\n\n你可以指定模型，也可以选择「快速」或「旗舰」，由系统自动选择模型。\n\n本次及今后的云端任务可由以下服务商处理：%@。";
+"cloud.sharing.allow" = "允许使用";
+"cloud.sharing.send" = "允许并发送";
+"cloud.sharing.decline" = "暂不允许";
+"cloud.sharing.required" = "需要你的授权才能发送云端任务。";
+"cloud.sharing.resume" = "授权并恢复待发送任务";
+"cloud.sharing.separator" = "、";
+"cloud.sharing.provider.deepseek" = "DeepSeek（深度求索）";
+"cloud.sharing.provider.qwen" = "阿里云（通义千问）";
+"cloud.sharing.provider.glm" = "智谱（GLM）";
+"cloud.sharing.provider.kimi" = "月之暗面（Kimi）";
+"cloud.sharing.provider.minimax" = "MiniMax";
+"cloud.sharing.provider.doubao" = "火山引擎（豆包）";
