@@ -131,7 +131,7 @@ function createEmbedShellHarness(initialHash: string) {
     removeEventListener: (event: string, listener: () => void) => {
       if (event === 'hashchange') hashListeners.delete(listener);
     },
-    setTimeout: vi.fn(() => 1),
+    setTimeout: vi.fn((_callback: () => void) => 1),
     clearTimeout: vi.fn(),
   };
 
@@ -215,12 +215,40 @@ function createEmbedShellHarness(initialHash: string) {
       effectCleanup?.();
     },
     dataset,
+    expire: () => mockWindow.setTimeout.mock.calls.forEach(([callback]) => callback()),
     selectPanel,
     getStyleText: () => styleNodes.get('lobsterai-dsh-embed-shell-style')?.textContent ?? '',
   };
 }
 
 describe('lobster-embed-shell client.js', () => {
+  test('reports a missing target and accepts a late registration', () => {
+    const harness = createEmbedShellHarness('#lobster-embed=1&panel=late');
+    harness.apply();
+    harness.expire();
+    expect(harness.dataset.lobsterEmbedReady).toBe('missing');
+    expect(harness.dataset.lobsterEmbedTarget).toBeUndefined();
+    harness.setSlotEntries('main', [{ options: { key: 'late' } }]);
+    expect(harness.dataset.lobsterEmbedTarget).toBe('main:late');
+    expect(harness.dataset.lobsterEmbedReady).toBe('true');
+    harness.cleanup();
+  });
+
+  test('expands without reselecting a panel or reloading its draft', () => {
+    const hash = '#lobster-embed=1&panel=gallery';
+    const harness = createEmbedShellHarness(hash);
+    harness.setSlotEntries('main', [{ options: { key: 'gallery' } }]);
+    harness.apply();
+    harness.setHash(hash + '&full=1');
+    expect(harness.dataset.lobsterEmbed).toBeUndefined();
+    harness.setSlotEntries('main', [{ options: { key: 'gallery' } }]);
+    expect(harness.selectPanel).toHaveBeenCalledTimes(1);
+    harness.setHash(hash);
+    expect(harness.dataset.lobsterEmbedReady).toBe('true');
+    expect(harness.dataset.lobsterEmbed).toBe('true');
+    harness.cleanup();
+  });
+
   test('opens a settings.section plugin once sidebar.settings and settings.section register and keeps it open', () => {
     const harness = createEmbedShellHarness(
       '#lobster-embed=1&panel=pocket&panelKind=settings-section&theme=light&lang=zh',

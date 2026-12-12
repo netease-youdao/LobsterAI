@@ -473,6 +473,18 @@ export interface DshPluginBundleRowInfo {
   entryId?: string;
 }
 
+export interface DshPluginRuntimeRow {
+  entryId: string | null;
+  moduleName: string;
+  enabled?: boolean;
+  fiberPhase: string | null;
+}
+
+export interface DshPluginInventory {
+  entries: DshPluginRuntimeRow[];
+  agentPresets?: Array<{ rows: DshPluginRuntimeRow[] }>;
+}
+
 export interface DshPluginBundleInfo {
   name: string;
   official: boolean;
@@ -1033,6 +1045,10 @@ export class DshTypertClient extends EventEmitter {
     return this.call('session/updateQueue', { request: params });
   }
 
+  listCommands(agentId: string, signal?: AbortSignal): Promise<unknown> {
+    return this.call('commands/list', { agentId }, signal);
+  }
+
   executeCommand(
     params: DshExecuteCommandParams,
     signal?: AbortSignal,
@@ -1168,6 +1184,10 @@ export class DshTypertClient extends EventEmitter {
   }
 
   // ── Plugin Manager RPCs (HMR-backed live profile management) ───────────────
+
+  listPluginInventory(): Promise<DshPluginInventory> {
+    return this.call<DshPluginInventory>('pluginInventory/list', {});
+  }
 
   listPluginBundles(): Promise<DshPluginBundleInfo[]> {
     return this.call<DshPluginBundleInfo[]>('pluginManager/listBundles', {});

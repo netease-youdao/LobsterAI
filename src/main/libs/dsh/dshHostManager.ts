@@ -60,6 +60,7 @@ import {
   writeDshCliShim,
 } from './dshProfileManager';
 import { DshTypertClient } from './dshTypertClient';
+import { PluginRecovery } from './pluginRecovery';
 
 export const DshHostErrorCode = {
   HostStopping: 'host/stopping',
@@ -103,6 +104,8 @@ export interface DshHostProviderModelSpec {
 }
 
 export interface DshHostProviderSpec {
+  /** Set only by the desktop for its own plan proxy. Never read from a model override. */
+  planProxyOrigin?: string;
   id: string;
   displayName?: string;
   catalogProvider?: string;
@@ -273,6 +276,7 @@ interface DshBridgeTool {
 }
 
 export interface DshBridgeApprovalEvaluateRequest {
+  requiresPluginApproval?: boolean;
   pwshArgumentsAttested?: boolean;
   remoteRequestId?: string;
   toolName: string;
@@ -296,6 +300,7 @@ function parseWorkspaceDeletion(value: unknown): DshApprovalCallContext['workspa
 }
 
 export interface DshApprovalCallContext {
+  requiresPluginApproval?: boolean;
   pwshArgumentsAttested?: boolean;
   bashArgumentsAttested?: boolean;
   fsArgumentsAttested?: boolean;
@@ -703,14 +708,35 @@ export class DshHostManager extends EventEmitter {
   private readonly lastSessionPermissionPresets = new Map<string, DshPermissionPreset>();
   private readonly approvalCallContexts = new Map<string, DshApprovalCallContext>();
 
+  readonly pluginRecovery: PluginRecovery;
+  private launchProfile: string = DSH_PROFILE_NAME;
+
   constructor(options: DshHostManagerOptions) {
     super();
     this.options = options;
     this.dshHomeDir = path.join(options.userDataDir, DSH_PROFILE_DIR_NAME);
     this.profileDir = resolveLobsterDshProfileDir(this.dshHomeDir);
+    this.pluginRecovery = new PluginRecovery(this.profileDir);
     this.workspacesDir = path.join(options.userDataDir, WORKSPACES_DIR_NAME);
     this.emailConfigDir = options.emailConfigDir ?? path.join(options.userDataDir, EMAIL_SKILL_CONFIG_DIR_NAME);
     this.bridgeSecret = randomBytes(32).toString('hex');
+  }
+
+  isBaseProfile(): boolean {
+    return this.launchProfile !== DSH_PROFILE_NAME;
+  }
+
+  createStagingHost(userDataDir: string): DshHostManager {
+    const { runtimeDir, executablePath, hostBundleDir, channelsBundleDir, skipElectronRunAsNode } = this.options;
+    return new DshHostManager({
+      userDataDir, runtimeDir, executablePath, hostBundleDir, channelsBundleDir, skipElectronRunAsNode,
+      skillsDir: path.join(userDataDir, 'skills'), maxAutoRestarts: 0,
+      baseEnv: {
+        HOME: userDataDir, USERPROFILE: userDataDir, TMPDIR: userDataDir, TEMP: userDataDir, TMP: userDataDir,
+        PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LANG: process.env.LANG,
+        npm_config_ignore_scripts: 'true', pnpm_config_ignore_scripts: 'true',
+      },
+    });
   }
 
   getStatus(): DshHostStatus {
@@ -769,7 +795,7 @@ export class DshHostManager extends EventEmitter {
    */
   ensureProfileIntegrity(): EnsureAppOwnedProfileResult {
     return ensureAppOwnedProfile({
-      profileDir: this.profileDir,
+      profileDir: path.join(this.dshHomeDir, 'profiles', this.launchProfile),
       hostBundleDir: this.options.hostBundleDir,
       channelsBundleDir: this.options.channelsBundleDir,
     });
@@ -842,7 +868,7 @@ export class DshHostManager extends EventEmitter {
     return this.startPromise;
   }
 
-  async restart(): Promise<void> {
+  async restart(restorePlugins = false): Promise<void> {
     if (this.stopPromise) throw new DshHostStoppingError();
     if (this.restartPromise) return this.restartPromise;
     this.stopping = false;
@@ -851,7 +877,7 @@ export class DshHostManager extends EventEmitter {
       this.setPhase(DshHostPhase.Restarting);
       await this.stopProcessOnly();
       this.restartCount = 0;
-      if (!this.stopping) await this.doStart();
+      if (!this.stopping) await this.doStart(restorePlugins);
     })().finally(() => { this.restartPromise = null; });
     return this.restartPromise;
   }
@@ -1180,7 +1206,7 @@ export class DshHostManager extends EventEmitter {
 
   // ── Internal Boot & Supervision ────────────────────────────────────────────
 
-  private async doStart(): Promise<void> {
+  private async doStart(restorePlugins = false): Promise<void> {
     const startRequestedAt = performance.now();
     this.lastError = null;
     this.setPhase(DshHostPhase.Starting);
@@ -1194,6 +1220,8 @@ export class DshHostManager extends EventEmitter {
 
       fs.mkdirSync(this.dshHomeDir, { recursive: true, mode: 0o700 });
       fs.mkdirSync(this.workspacesDir, { recursive: true });
+      this.launchProfile = await this.pluginRecovery.beforeBoot(restorePlugins)
+        ? `lobsterai-base-${randomBytes(8).toString('hex')}` : DSH_PROFILE_NAME;
       this.ensureProfileIntegrity();
 
       await this.ensureBridgeServer();
@@ -1267,6 +1295,7 @@ export class DshHostManager extends EventEmitter {
       if (health && 'ok' in health && health.ok === false) {
         throw new Error(`DSH host health check failed: ${JSON.stringify(health)}`);
       }
+      await this.pluginRecovery.verify(client);
       const healthyAt = performance.now();
       const startupTag = `[DshStartup] pid=${owner?.pid ?? 'unknown'}`;
       console.log(`${startupTag} stage=health-ok phaseMs=${Math.round(healthyAt - readyUrlAt)}`);
@@ -1279,6 +1308,7 @@ export class DshHostManager extends EventEmitter {
       // subagent bindings, permission preset) BEFORE transitioning to Ready so
       // callers waiting on host readiness never race against replay.
       await this.replayCachedSyncs(client);
+      await this.pluginRecovery.commit(() => !this.stopping && this.child === owner && client.isConnected());
       if (this.child !== owner) throw new Error('DSH host exited during startup');
       this.setDisconnectedAt(null);
       const readyAt = performance.now();
@@ -1289,6 +1319,14 @@ export class DshHostManager extends EventEmitter {
       const message = error instanceof Error ? error.message : String(error);
       this.lastError = message;
       await this.stopProcessOnly();
+      const recovered = await this.pluginRecovery.recoverFailure().catch(() => {
+        console.error('[DSH Host] Failed to verify the plugin restore point. Keeping recovery data');
+        return false;
+      });
+      if (recovered && !this.stopping) {
+        console.warn('[DSH Host] Reverted a failed staged plugin update before retrying startup');
+        return this.doStart();
+      }
       this.setPhase(DshHostPhase.Failed);
       this.emit('error', error instanceof Error ? error : new Error(message));
       throw error;
@@ -1424,7 +1462,7 @@ export class DshHostManager extends EventEmitter {
       ...DSH_NODE_EXEC_ARGV,
       launchEntryPath,
       '--profile',
-      DSH_PROFILE_NAME,
+      this.launchProfile,
       '--no-open',
       '--host',
       '127.0.0.1',
@@ -1710,6 +1748,7 @@ export class DshHostManager extends EventEmitter {
         }
         if (callId) {
           this.recordApprovalCallContext(callId, {
+            ...(body.requiresPluginApproval === true ? { requiresPluginApproval: true } : {}),
             pwshArgumentsAttested: body.pwshArgumentsAttested === true,
             bashArgumentsAttested: body.bashArgumentsAttested === true,
             fsArgumentsAttested: body.fsArgumentsAttested === true,
@@ -1731,6 +1770,7 @@ export class DshHostManager extends EventEmitter {
           return;
         }
         const decision = await this.approvalEvaluator({
+          ...(body.requiresPluginApproval === true ? { requiresPluginApproval: true } : {}),
           pwshArgumentsAttested: body.pwshArgumentsAttested === true,
           remoteRequestId: typeof body.remoteRequestId === 'string' ? body.remoteRequestId : undefined,
           toolName,

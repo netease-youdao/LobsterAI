@@ -14,6 +14,7 @@
  */
 
 import { evaluateOfficeGuiGuard } from './office-gui-guard-helpers.mjs';
+import { pluginApprovalProof, requiresPluginApproval } from './plugin-tool-groups.mjs';
 import { remoteToolDenied } from './remote-tool-scope.mjs';
 import { callLobsterBridge, getHostState, resolveSessionContext, resolveSessionId } from './shared-state.mjs';
 import { evaluateWebAccessGuard } from './web-access-guard-helpers.mjs';
@@ -58,6 +59,7 @@ export function apply(ctx) {
     );
   });
 
+  const pluginProofs = new WeakMap();
   const deletionProofs = new WeakMap();
   const fsArgsProofs = new WeakMap();
   const localRelays = new WeakMap();
@@ -93,6 +95,14 @@ export function apply(ctx) {
   const disposeRemoteGuard = ctx.tools.guard(exec => {
     const sessionId = resolveSessionId(exec);
     const bound = resolveSessionContext(ctx, state, sessionId);
+    const proof = pluginProofs.get(exec);
+    if (proof || requiresPluginApproval(exec.name)) {
+      pluginProofs.delete(exec);
+      if (!proof || proof !== pluginApprovalProof(exec, bound, state.defaultPermissionPreset)
+        || preflightPolicy.get(exec) !== policyOwner(exec)) {
+        return 'Plugin authorization is missing or the request changed after approval.';
+      }
+    }
     const deletion = deletionProofs.get(exec);
     if (deletion && (exec.arguments.workdir !== deletion.explicitWorkdir
       || workspaceDeletion(exec.arguments.command, deletion.workdir)?.fingerprint !== deletion.fingerprint)) {
@@ -124,6 +134,11 @@ export function apply(ctx) {
     const remote = Array.isArray(bound?.remoteAllowedAgentIds);
     if (remote && (remoteToolDenied(bound, exec.name, exec.arguments, state.remoteBrowserInApp) || !bound.remoteRequestId || !state.bridgeUrl)) {
       return { kind: 'deny', reason: 'This tool requires a locally authorized session.' };
+    }
+    const sensitive = requiresPluginApproval(exec.name);
+    const proof = sensitive && pluginApprovalProof(exec, bound, state.defaultPermissionPreset);
+    if (sensitive && (!state.bridgeUrl || !proof)) {
+      return { kind: 'deny', reason: 'This plugin operation requires a local interactive session.' };
     }
     if (!state.bridgeUrl) return next();
     let effectiveWorkdir;
@@ -164,6 +179,7 @@ export function apply(ctx) {
       '/dsh-bridge/approval-evaluate',
       {
         toolName: exec.name,
+        ...(sensitive ? { requiresPluginApproval: true } : {}),
         ...(deletion ? { workspaceDeletion: deletion } : {}),
         ...(effectiveWorkdir ? { effectiveWorkdir } : {}),
         ...(exec.name === 'pwsh' && effectiveWorkdir ? { pwshArgumentsAttested: true } : {}),
@@ -182,10 +198,13 @@ export function apply(ctx) {
     );
 
     if (!response.available || !response.ok || !response.data || typeof response.data !== 'object') {
-      return remote ? { kind: 'deny', reason: 'Remote authorization unavailable.' } : next();
+      return remote || sensitive ? { kind: 'deny', reason: 'Remote authorization unavailable.' } : next();
     }
 
     const decision = /** @type {Record<string, unknown>} */ (response.data);
+    if (sensitive && decision.kind !== 'ask' && decision.kind !== 'deny' && decision.kind !== 'cancel') {
+      return { kind: 'deny', reason: 'Plugin confirmation unavailable.' };
+    }
     switch (decision.kind) {
       case 'allow':
         if (exec.agent?.session?.header?.origin === 'subagent') return next();
@@ -198,6 +217,7 @@ export function apply(ctx) {
             : `Tool "${exec.name}" was blocked by LobsterAI safety policy.`,
         };
       case 'ask':
+        if (proof) pluginProofs.set(exec, proof);
         return {
           kind: 'ask',
           reason: typeof decision.reason === 'string' && decision.reason.length > 0

@@ -2,6 +2,7 @@
 // DSH plugin installation dialog. Kept React- and DOM-free so Vitest can verify
 // every behavior under Node.
 
+import { DESKTOP_PLUGIN_CHANGED, type DesktopPlugin, DesktopPluginSource } from '../../../shared/dshEngine/desktopPlugins';
 import type {
   DshPluginInspectResult,
   DshPluginInstallLogChunk,
@@ -318,6 +319,16 @@ export function settleInstallRuns(
   return runs.map((run) => (run.exitCode === undefined ? { ...run, exitCode } : run));
 }
 
+export function matchesDesktopInspection(plugin: DesktopPlugin, inspection: DshPluginInspectResult): boolean {
+  if (plugin.installed || !inspection.ok || inspection.status !== 'accepted') return false;
+  // Git inspect only knows the host. DSH checks bundle compatibility after download.
+  if (plugin.source === DesktopPluginSource.GitHub) return inspection.kind === 'git' && inspection.host === 'github.com';
+  if (!inspection.bundle || inspection.name !== plugin.name) return false;
+  if (plugin.source === DesktopPluginSource.Directory) return inspection.kind === 'path';
+  return plugin.source === DesktopPluginSource.Registry && inspection.kind === 'registry'
+    && !!plugin.version && inspection.version === plugin.version;
+}
+
 export function resolveInstallInputProblem(
   result: DshPluginInspectResult,
   resolvedRegistry: string | null | undefined,
@@ -393,6 +404,8 @@ function resolveManagementErrorCodeText(
   t: (key: string) => string,
 ): string | null {
   switch (code) {
+    case DESKTOP_PLUGIN_CHANGED:
+      return t('dshDesktopChanged');
     case 'already-installed':
       return t('dshPluginsProblemAlreadyInstalled');
     case 'not-bundle':

@@ -51,6 +51,7 @@ window.__ModuleLoader__.load({
       if (flag === '1' || flag === 'true') {
         const state = {
           active: true,
+          full: params.get('full') === '1',
           panel: (params.get('panel') || '').trim(),
           panelKind: normalizePanelKind(params.get('panelKind')),
           sessionId: (params.get('sessionId') || '').trim(),
@@ -81,6 +82,7 @@ window.__ModuleLoader__.load({
         if (parsed && parsed.active === true) {
           return {
             active: true,
+            full: parsed.full === true,
             panel: typeof parsed.panel === 'string' ? parsed.panel : '',
             panelKind: normalizePanelKind(parsed.panelKind),
             sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId : '',
@@ -213,6 +215,7 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
       return () => {
         delete document.documentElement.dataset.lobsterEmbed;
         delete document.documentElement.dataset.lobsterEmbedReady;
+        delete document.documentElement.dataset.lobsterEmbedTarget;
         delete document.documentElement.dataset.lobsterEmbedMode;
         const existing = document.getElementById(STYLE_ELEMENT_ID);
         if (existing && existing.parentNode) {
@@ -434,7 +437,8 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
       let lastOpenSessionCallAt = 0;
       let activePluginsTabTarget = '';
 
-      const removeStyles = installEmbedStyles();
+      let removeStyles = installEmbedStyles();
+      if (state.full) removeStyles();
       syncEmbedModeAttribute(state);
       document.documentElement.dataset.lobsterEmbedReady = hasPendingEmbedTarget(state) ? 'false' : 'true';
 
@@ -467,6 +471,7 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
           window.clearTimeout(readyTimer);
           readyTimer = null;
         }
+        if (state) document.documentElement.dataset.lobsterEmbedTarget = state.panelKind + ':' + state.panel;
         document.documentElement.dataset.lobsterEmbedReady = 'true';
       };
 
@@ -476,7 +481,10 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
         }
         readyTimer = window.setTimeout(() => {
           readyTimer = null;
-          document.documentElement.dataset.lobsterEmbedReady = 'true';
+          if (state?.full) return;
+          // A visible document alone cannot confirm the requested panel.
+          document.documentElement.dataset.lobsterEmbedReady =
+            state?.panelKind === PANEL_KIND_SESSION_VIEW ? 'true' : 'missing';
         }, FALLBACK_READY_TIMEOUT_MS);
       };
 
@@ -737,6 +745,8 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
           if (typeof document !== 'undefined') {
             document.documentElement.dataset.lobsterEmbedMode = 'plugins-tab';
           }
+          if (ctx.layout.panelInfo?.getSnapshot?.()?.activePanelId !== 'plugins'
+            || (navStore.getSnapshot().tab !== matchedTabId && !viewingDetailFromTab)) return false;
           activePluginsTabTarget = targetPanelId;
           markReady();
           return true;
@@ -756,6 +766,8 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
           }
           attachSettingsGuard(settingsStore);
           ensureSettingsSectionOpen(settingsStore, matchedSectionId);
+          const selected = settingsStore.getSnapshot();
+          if (!selected.open || selected.activeId !== matchedSectionId) return false;
           markReady();
           return true;
         } catch {
@@ -776,6 +788,7 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
           if (activeId !== matchedKey) {
             ctx.layout.selectPanel(matchedKey);
           }
+          if (ctx.layout.panelInfo?.getSnapshot?.()?.activePanelId !== matchedKey) return false;
           markReady();
           return true;
         } catch {
@@ -784,6 +797,7 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
       };
 
       const trySelectTargetPanel = (options) => {
+        if (state?.full) return true;
         const forceResetView = Boolean(options && options.forceResetView);
         syncEmbedModeAttribute(state);
         if (!state) {
@@ -893,8 +907,19 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
       const handleHashChange = () => {
         const next = readEmbedState();
         if (!next) return;
+        // Preserve the current DSH page, including a draft started by the plugin.
+        if (next.full) {
+          state = next;
+          clearSessionViewSyncTimer();
+          detachSettingsGuard();
+          removeStyles();
+          syncThemeAndLocale(state);
+          return;
+        }
+        if (state?.full) removeStyles = installEmbedStyles();
         const targetChanged =
           !state
+          || state.full
           || next.panel !== state.panel
           || next.panelKind !== state.panelKind
           || next.sessionId !== state.sessionId
