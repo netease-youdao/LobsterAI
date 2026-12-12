@@ -317,6 +317,11 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkErrorServerError: '服务端出现错误，请稍后重试。',
     coworkErrorEngineNotReady: 'AI 引擎正在启动中，请稍等几秒后重试。',
     serverModelMetadataUnavailable: '套餐模型信息暂不可用，请刷新后重试。',
+    dshPluginLocalApprovalRequired: '此插件操作需要在桌面端使用工作区写入权限并单独确认。',
+    dshPluginConfirmOperation: '该插件可能发送项目数据或调用外部模型并产生费用。请核对本次操作和参数。',
+    dshPluginTasksRunning: '请等待任务结束后再重启并应用更新。',
+    dshPluginStageFailed: '无法验证当前版本或准备候选版本。请确认插件已启用并正常运行，检查网络和磁盘空间后重试。',
+    dshPluginChangeUnavailable: '当前无法修改插件，请先处理待生效的更新或退出基础模式。',
     dshPluginModelUnavailable: '所选插件模型（{model}）当前不可用，请检查对应插件状态或在模型选择器中切换其他模型。',
     serverModelRuntimeProfileUnsupported: '该套餐模型的任务兼容配置不受当前版本支持。',
     serverModelToolCallingUnavailable: '该模型尚未开放任务工具调用。',
@@ -953,6 +958,11 @@ const translations: Record<LanguageType, Record<string, string>> = {
       'Agent tool calling is not enabled for this model yet.',
     serverModelAgenticNotReady:
       'This model is still undergoing agent capability validation. Please try again later.',
+    dshPluginLocalApprovalRequired: 'Use a desktop session with workspace write access and confirm this plugin action.',
+    dshPluginConfirmOperation: 'This plugin may send project data or incur additional model charges. Review the action and arguments.',
+    dshPluginTasksRunning: 'Wait for active tasks to finish before restarting to apply updates.',
+    dshPluginStageFailed: 'Could not verify or stage this update. Check plugin health, disk space and network connectivity.',
+    dshPluginChangeUnavailable: 'Cannot change plugins. Resolve staged updates or exit base mode first.',
     dshPluginModelUnavailable:
       'The selected plugin model ({model}) is currently unavailable. Check the plugin status or choose another model.',
     coworkErrorModelStreamEmptySseData:

@@ -42,6 +42,7 @@ const REQUIRED_DISABLED_IDS = [
   'harness-dev-context',
   'deliverable-file-references',
   'schedule',
+  'ui-schedule',
   'session-title-llm',
   'mcp-resources',
   'web-search-deepseek',
@@ -57,6 +58,8 @@ const REQUIRED_LOBSTER_PLUGIN_IDS = [
   'lobster-agent-delegation',
   'lobster-approval-guard',
   'lobster-ops-rpc',
+  'lobster-embed-shell',
+  'lobster-workbench',
 ];
 
 const REQUIRED_ECOSYSTEM_PACKAGES = [
@@ -110,7 +113,17 @@ function checkRuntimePackages() {
       fail(`Heavy pruned package unexpectedly present: ${full}`);
     }
   }
-  log('Runtime package inventory & pruning checks passed.');
+  for (const [pkg, markers] of Object.entries({
+    'dsh-host-plugin-inventory': ['"pluginInventory"', 'readPluginInventory'],
+    'dsh-tools': ['lobsterOwner: this.ctx.fiber?.entry?.options?.name'],
+    'dsh-api-session-controller': ['LOBSTER_REQUEST_ID_CONFLICT', 'source.lobsterIntent'],
+  })) {
+    const code = fs.readFileSync(path.join(deepseekDir, pkg, 'lib', 'index.js'), 'utf8');
+    for (const marker of markers) {
+      if (!code.includes(marker)) fail(`Missing desktop plugin capability in ${pkg}: ${marker}`);
+    }
+  }
+  log('Runtime package inventory, plugin compatibility & pruning checks passed.');
 }
 
 function createTempProfile() {

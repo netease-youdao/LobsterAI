@@ -1615,6 +1615,28 @@ export function dispatchProviderStream({
 }
 
 /**
+ * Remove untrusted correlation metadata before deriving any of our own.
+ * Match the resolved model endpoint, including the Anthropic origin-only route.
+ */
+export function prepareLobsterRouteHeaders(profile, request, headers) {
+  for (const name of [...headers.keys()]) {
+    if (/^x-lobster(?:ai)?-|^traceparent$|^tracestate$/i.test(name)) headers.delete(name);
+  }
+  const origin = profile?.planProxyOrigin;
+  if (!origin) return false;
+  const target = request?.baseURL;
+  if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)
+    || profile.provider !== request.provider
+    || !profile.baseURL?.startsWith(origin + '/')
+    || !/^\/v1(?:\/[^/?#]+)?$/.test(profile.baseURL.slice(origin.length))
+    || (target !== profile.baseURL && target !== origin)
+    || new URL(target).origin !== origin) {
+    throw new Error('LobsterAI plan proxy route changed before dispatch');
+  }
+  return true;
+}
+
+/**
  * Resolve the Cowork turn `traceId` to propagate via W3C `traceparent`, or
  * `undefined` when the request is an unbilled auxiliary purpose (such as
  * `session-title`) or no valid turn trace is bound.

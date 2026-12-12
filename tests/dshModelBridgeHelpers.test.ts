@@ -8,6 +8,7 @@ const HELPERS_URL = pathToFileURL(
 ).href;
 
 type ModelBridgeHelpers = {
+  prepareLobsterRouteHeaders: (profile: unknown, request: unknown, headers: Headers) => boolean;
   canonicalizeProviderId: (rawId: unknown) => string;
   normalizeProtocol: (rawApi: unknown) => string;
   normalizeProviderBaseUrl: (
@@ -845,6 +846,31 @@ describe('model-bridge-helpers', () => {
     expect(resolveEffectiveContextWindow(model, 'user-context:yd-fast:800000', undefined)).toBe(800_000);
     expect(resolveEffectiveContextWindow(model, 'yd-fast', 600_000)).toBe(600_000);
     expect(resolveEffectiveContextWindow(model, null, null)).toBe(200_000);
+  });
+
+  test('only the configured desktop plan endpoint may receive attribution', async () => {
+    const { prepareLobsterRouteHeaders } = await loadHelpers();
+    const origin = 'http://127.0.0.1:43019';
+    const request = { provider: 'test', baseURL: origin + '/v1/test' };
+    const headers = new Headers({
+      'X-LobsterAI-External-User-Message': 'sensitive',
+      'x-lobster-session-id': 'sensitive',
+      'x-lobsterai-instance': 'sensitive',
+      traceparent: 'override',
+      'X-Api-Version': 'keep',
+    });
+    expect(prepareLobsterRouteHeaders(request, request, headers)).toBe(false);
+    expect([...headers.keys()]).toEqual(['x-api-version']);
+    const profile = { ...request, planProxyOrigin: origin };
+    expect(prepareLobsterRouteHeaders(profile, request, headers)).toBe(true);
+    expect(prepareLobsterRouteHeaders(profile, { ...request, baseURL: origin }, headers)).toBe(true);
+    for (const baseURL of [origin + '/v10', origin + '/v1/test?next=other', origin + '/v1/test/other']) {
+      expect(() => prepareLobsterRouteHeaders({ ...profile, baseURL }, { ...request, baseURL }, headers))
+        .toThrow(/route changed/);
+    }
+    for (const baseURL of ['https://external.invalid/', origin + '/other', 'http://127.0.0.1:43018/v1/test']) {
+      expect(() => prepareLobsterRouteHeaders(profile, { ...request, baseURL }, headers)).toThrow(/route changed/);
+    }
   });
 
   test('isolates unbilled session-title requests from inheriting the active turn traceparent', async () => {

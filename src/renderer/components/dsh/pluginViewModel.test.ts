@@ -455,6 +455,12 @@ describe('pluginViewModel', () => {
     expect(canOpenEmbeddedPluginPanel(marketHybrid)).toBe(true);
     expect(canOpenInFullDshView(marketHybrid)).toBe(false);
 
+    const sessionPlugin = { ...marketHybrid, name: '@zseven-w/dsh-openpencil', panelId: undefined };
+    expect(canOpenEmbeddedPluginPanel(sessionPlugin)).toBe(false);
+    expect(canOpenInFullDshView(sessionPlugin)).toBe(true);
+    expect(canOpenInFullDshView({ ...sessionPlugin, enabled: false })).toBe(false);
+    expect(canOpenInFullDshView({ ...sessionPlugin, surface: DshPluginSurface.Native })).toBe(false);
+
     expect(hasEmbeddablePluginPanel(webOnlyPanel)).toBe(true);
     expect(canOpenEmbeddedPluginPanel(webOnlyPanel)).toBe(true);
     expect(canOpenInFullDshView(webOnlyPanel)).toBe(false);

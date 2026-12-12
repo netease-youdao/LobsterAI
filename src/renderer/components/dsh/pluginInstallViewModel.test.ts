@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
+import { DESKTOP_PLUGIN_CHANGED, DesktopPluginSource } from '../../../shared/dshEngine/desktopPlugins';
 import {
   appendInstallLogChunk,
   buildOfferedRegistries,
@@ -9,6 +10,7 @@ import {
   InstallModalPhase,
   isInstallPendingPhase,
   isValidCustomRegistryUrl,
+  matchesDesktopInspection,
   normalizeRegistryUrl,
   resolveGithubMirrorRecovery,
   resolveInitialRegistryChoice,
@@ -22,6 +24,24 @@ import {
 import { NPMMIRROR_REGISTRY, OFFICIAL_NPM_REGISTRY } from './pluginViewModel';
 
 const identityT = (key: string) => key;
+
+test('desktop imports require a fresh inspection for the selected source and package', () => {
+  const plugin = { name: 'example', version: '2.0.0', installed: false, source: DesktopPluginSource.Registry };
+  const result = { ok: true, status: 'accepted' as const, kind: 'registry' as const, name: plugin.name, version: plugin.version, bundle: true };
+  expect(matchesDesktopInspection(plugin, result)).toBe(true);
+  expect(matchesDesktopInspection(plugin, { ...result, version: '2.0.1' })).toBe(false);
+  expect(matchesDesktopInspection({ ...plugin, installed: true }, result)).toBe(false);
+  const folder = { ...plugin, source: DesktopPluginSource.Directory };
+  expect(matchesDesktopInspection(folder, { ...result, kind: 'path' })).toBe(true);
+  expect(matchesDesktopInspection(folder, { ...result, kind: 'path', name: 'other' })).toBe(false);
+  expect(matchesDesktopInspection(folder, { ...result, kind: 'path', bundle: null })).toBe(false);
+  const github = { ...plugin, source: DesktopPluginSource.GitHub };
+  const git = { ok: true, status: 'accepted' as const, kind: 'git' as const, host: 'github.com', bundle: null };
+  expect(matchesDesktopInspection(github, git)).toBe(true);
+  expect(matchesDesktopInspection(github, { ...git, host: 'example.org' })).toBe(false);
+  expect(matchesDesktopInspection(github, { ...git, status: 'refused' })).toBe(false);
+  expect(resolveInstallFailureText({ ok: false, errorCode: DESKTOP_PLUGIN_CHANGED }, {}, identityT)).toBe('dshDesktopChanged');
+});
 
 describe('pluginInstallViewModel', () => {
   test('normalizes and validates custom registry URLs', () => {

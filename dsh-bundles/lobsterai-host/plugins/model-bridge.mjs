@@ -6,7 +6,7 @@
  * of API keys to the user's `cordis.patch.yml` or `.credentials.yaml`.
  *
  * Also hooks:
- * - `llm-pi-ai/request-headers`: injects LobsterAI instance header & W3C traceparent
+ * - `llm-pi-ai/request-headers`: keeps LobsterAI attribution on the desktop plan proxy
  * - `llm/stream`: resolves virtual model aliases & compatibility adjustments
  */
 
@@ -22,6 +22,7 @@ import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai';
 import { DEFAULT_LOBSTER_RETRY_POLICY, guardEmptyStopStream } from './empty-stop-guard.mjs';
 import {
   applyLobsterRequestHeaders,
+  prepareLobsterRouteHeaders,
   canonicalizeProviderId,
   CONTEXT_WINDOW_EXCEEDED_CODE,
   createFallbackImageRequestPricing,
@@ -406,6 +407,7 @@ function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestConte
     api,
     ...(baseURL ? { baseURL } : {}),
     ...(headers ? { headers } : {}),
+    planProxyOrigin: entry.planProxyOrigin,
     ...(entry.reasoning ? { reasoning: entry.reasoning } : {}),
     ...(entry.thinkingBudgets ? { thinkingBudgets: entry.thinkingBudgets } : {}),
     ...(entry.cacheRetention ? { cacheRetention: entry.cacheRetention } : {}),
@@ -455,6 +457,16 @@ export function apply(ctx) {
   /** @type {AsyncLocalStorage<{ provider?: string; model?: string; reasoningEffort?: string; purpose?: string; sessionId?: string }>} */
   const requestContextStorage = new AsyncLocalStorage();
   const getRequestContext = () => requestContextStorage.getStore();
+  // A queued turn can replace the live binding before a lazy provider stream
+  // prepares its headers. Keep attribution tied to the original stream.
+  const captureBinding = sid => {
+    const bound = sid ? resolveSessionContext(ctx, state, sid) : undefined;
+    return bound && {
+      coworkSessionId: bound.coworkSessionId, dshSessionId: bound.dshSessionId, traceId: bound.traceId,
+      externalTurnActive: bound.externalTurnActive, externalTurnUserText: bound.externalTurnUserText,
+      externalTurnTraceId: bound.externalTurnTraceId,
+    };
+  };
   /** @type {Map<string, ReturnType<typeof buildResolvedProfile>>} */
   let currentProfiles = new Map();
   /** @type {Map<string, string>} */
@@ -495,8 +507,23 @@ export function apply(ctx) {
       );
     },
     auth: emptyAuth,
-    prepareHeaders: (request, headers) =>
-      ctx.waterfall('llm-pi-ai/request-headers', request, headers, () => headers),
+    prepareHeaders: (request, headers) => {
+      const prepared = ctx.waterfall('llm-pi-ai/request-headers', request, headers, () => headers);
+      // Only this adapter owns the desktop routing table. Other plugins also fire the waterfall.
+      if (prepareLobsterRouteHeaders(currentProfiles.get(request.provider), request, prepared)) {
+        const sid = resolveSessionId(request);
+        const owner = getRequestContext();
+        applyLobsterRequestHeaders({
+          request,
+          headers: prepared,
+          instanceId: state.instanceId,
+          sessionId: sid,
+          bound: sid && owner?.sessionId === sid ? owner.bound : captureBinding(sid),
+          buildTraceParent,
+        });
+      }
+      return prepared;
+    },
     resolveAttachments: () => ctx.get('attachments'),
     resolveImageAccess: (attachments, ref) =>
       resolveImageAttachmentAccess(
@@ -527,6 +554,7 @@ export function apply(ctx) {
       reasoningEffort: options?.reasoningEffort,
       purpose: options?.purpose,
       sessionId: options?.sessionId,
+      bound: captureBinding(options?.sessionId),
     };
     return runIterableInRequestContext(requestContextStorage, reqCtx, () => rawAdapterStream(options));
   };
@@ -639,6 +667,7 @@ export function apply(ctx) {
           reasoningEffort: options?.reasoningEffort,
           purpose: options?.purpose,
           sessionId: options?.sessionId,
+          bound: captureBinding(options?.sessionId),
         };
         return runIterableInRequestContext(requestContextStorage, reqCtx, () => prepared.stream(options));
       },
@@ -684,21 +713,6 @@ export function apply(ctx) {
       externalTurnTraceId,
       externalTurnUserText,
     });
-  });
-
-  // Inject LobsterAI observability, turn credit traceparent & instance correlation headers on every LLM call.
-  ctx.on('llm-pi-ai/request-headers', (request, headers, next) => {
-    const sid = resolveSessionId(request);
-    const bound = resolveSessionContext(ctx, state, sid);
-    applyLobsterRequestHeaders({
-      request,
-      headers,
-      instanceId: state.instanceId,
-      sessionId: sid,
-      bound,
-      buildTraceParent,
-    });
-    return next();
   });
 
   // Support virtual model alias resolution (e.g. yd-fast / yd-ultra), enforce
@@ -827,6 +841,19 @@ export function apply(ctx) {
     };
   };
 
+  // Return a category only. Never expose a provider URL, key or arbitrary
+  // plugin text through the workbench's desktop IPC.
+  state.workbenchModelSource = (selection) => {
+    if (!selection?.provider || !selection.model) return;
+    const alias = virtualAliases.get(`${selection.provider}/${selection.model}`) ?? virtualAliases.get(selection.model);
+    const { provider, model } = alias ?? selection;
+    const route = canonicalizeProviderId(provider);
+    const profile = currentProfiles.get(route);
+    if (!profile) return ctx.llm.listProviders().some(item => item.id === provider) ? 'independent' : undefined;
+    if (!profile.modelDefaultContextWindows.has(model)) return;
+    return profile.planProxyOrigin ? 'plan' : 'configured';
+  };
+
   state.getProviderAuth = (providerId) => {
     if (typeof providerId !== 'string' || providerId.trim().length === 0) return null;
     const canonical = canonicalizeProviderId(providerId);
@@ -848,6 +875,7 @@ export function apply(ctx) {
     }
     state.syncProviders = null;
     state.getProviderAuth = null;
+    state.workbenchModelSource = null;
     state.resolveSessionModelWindow = null;
     state.pluginsReady.modelBridge = false;
   }, 'lobster-model-bridge cleanup');

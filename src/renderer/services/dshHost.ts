@@ -16,6 +16,7 @@ import {
   type DshPermissionPreset,
   type DshPluginApplicationStatus,
   type DshPluginAvailability,
+  type DshPluginHealth,
   type DshPluginInstallPhase,
   type DshPluginPanelKind,
   type DshPluginSurface,
@@ -304,6 +305,7 @@ export interface DshPluginEntry {
   errorMessage?: string;
   rowCount?: number;
   activeRowCount?: number;
+  health?: DshPluginHealth;
 }
 
 export interface DshPluginInspectRequest {
@@ -332,6 +334,7 @@ export interface DshPluginInspectResult {
 
 export interface DshPluginInstallRequest {
   spec: string;
+  desktopPluginName?: string;
   registry?: string | null;
   approvedBuilds?: string[];
   enabled?: boolean;
@@ -604,6 +607,7 @@ export function mapDshPluginModelsToStoreModels(
 }
 
 export const dshHostService = {
+  get workbench() { return window.electron.dshHost.workbench; },
   getStatus(): Promise<DshHostStatusSnapshot | null> {
     return window.electron.dshHost.getStatus();
   },
@@ -628,13 +632,19 @@ export const dshHostService = {
     return window.electron.dshHost.getWebUrl();
   },
 
-  openEcosystemView(routeHash?: string): Promise<{ ok: boolean; url?: string; error?: string }> {
-    return window.electron.dshHost.openEcosystemView(routeHash);
+  openEcosystemView(): Promise<{ ok: boolean; error?: string }> {
+    return window.electron.dshHost.openEcosystemView();
   },
 
   closeEcosystemView(): Promise<{ ok: boolean }> {
     return window.electron.dshHost.closeEcosystemView();
   },
+
+  pluginRecovery(action: import('../../shared/dshEngine/pluginRecovery').RecoveryAction) {
+    return window.electron.dshHost.pluginRecovery(action);
+  },
+
+  listDesktopPlugins() { return window.electron.dshHost.listDesktopPlugins(); },
 
   listPlugins(): Promise<{
     ok: boolean;

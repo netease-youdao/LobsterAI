@@ -315,6 +315,7 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
     /** @type {Map<string, string>} */
     this._activeTriggers = new Map();
     this._truncatedPreSteps = new WeakSet();
+    this._summaryEfforts = new WeakMap();
     ctx.on('llm/stream', (options, next) => {
       const messages = expandLegacyCheckpoints(options.messages);
       if (messages === options.messages) return next();
@@ -1136,6 +1137,15 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
       Math.max(512, Math.floor(contextWindow * 0.25)),
     );
     let reasoningEffort = resolveSummaryReasoningEffort(modelInfo);
+    // Pressure checks can summarize more than one region of the same turn.
+    // Reuse only a successful negotiation for this precise session and route.
+    const { openTurnStartSeq } = this.ctx.agents.turnBoundaryOf(agent.session);
+    const prior = this._summaryEfforts.get(agent.session);
+    if (reasoningEffort === 'off' && prior && prior.start === openTurnStartSeq
+      && prior.provider === target.provider && prior.model === target.model
+      && modelInfo?.reasoning?.efforts?.some(effort => effort.id === prior.level)) {
+      reasoningEffort = prior.level;
+    }
     const runSummaryCall = async (messages, toolOptions) => {
       const call = () => this._runSummaryCall({
         target, messages, ...toolOptions, maxTokens: summaryMaxTokens, reasoningEffort, sessionId, signal,
@@ -1151,7 +1161,13 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
           : undefined;
         if (!fallbackEffort) throw error;
         reasoningEffort = fallbackEffort;
-        return call();
+        const summary = await call();
+        if (Number.isInteger(openTurnStartSeq)) {
+          this._summaryEfforts.set(agent.session, {
+            start: openTurnStartSeq, provider: target.provider, model: target.model, level: fallbackEffort,
+          });
+        }
+        return summary;
       }
     };
 
