@@ -16,7 +16,7 @@ export type NormalizedMcpUrlResult =
   | { ok: true; url: string; extracted: boolean }
   | { ok: false; error: McpUrlValidationError };
 
-const URL_CANDIDATE_RE = /https?:\/\/[^\s"'<>\uFF0C\u3002\uFF1B]+/gi;
+const URL_CANDIDATE_RE = /https?:\/\/[^\s"'`<>\uFF0C\u3002\uFF1B]+/gi;
 const TRAILING_PUNCTUATION_RE = /[),.;:!?\uFF0C\u3002\uFF1B\uFF1A\uFF01\uFF1F\u3001]+$/;
 
 function parseHttpUrl(value: string): string | null {
