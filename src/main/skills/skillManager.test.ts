@@ -30,6 +30,7 @@ const {
   resolveInstallTarget,
   deriveNpmPackageBaseName,
   deriveZipUrlBaseName,
+  isPathWithinRoot,
 } = __skillManagerTestUtils;
 
 afterEach(() => {
@@ -624,5 +625,23 @@ describe('install source names', () => {
     ['not a url', ''],
   ])('deriveZipUrlBaseName(%s) → %s', (url, expected) => {
     expect(deriveZipUrlBaseName(url)).toBe(expected);
+  });
+});
+
+describe('isPathWithinRoot', () => {
+  test('sibling directory sharing a name prefix is not within the root', () => {
+    expect(isPathWithinRoot('/path/to/skills-extra/demo', '/path/to/skills')).toBe(false);
+  });
+
+  test('child directory is within the root', () => {
+    expect(isPathWithinRoot('/path/to/skills/demo', '/path/to/skills')).toBe(true);
+  });
+
+  test('the root itself is within the root', () => {
+    expect(isPathWithinRoot('/path/to/skills', '/path/to/skills')).toBe(true);
+  });
+
+  test('unrelated directory is not within the root', () => {
+    expect(isPathWithinRoot('/other/demo', '/path/to/skills')).toBe(false);
   });
 });

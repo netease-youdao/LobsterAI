@@ -1862,7 +1862,7 @@ export class SkillManager {
         if (entry.bundled || entry.source === 'openclaw-extra') return false;
         const normalizedBaseDir = path.resolve(entry.baseDir);
         const normalizedRoot = path.resolve(skillsRoot);
-        if (normalizedBaseDir.startsWith(normalizedRoot)) return false;
+        if (isPathWithinRoot(normalizedBaseDir, normalizedRoot)) return false;
         const id = entry.skillKey || path.basename(entry.baseDir);
         if (existingIds.has(id)) return false;
         return true;
@@ -3537,6 +3537,11 @@ export class SkillManager {
   }
 }
 
+const isPathWithinRoot = (candidatePath: string, rootPath: string): boolean => {
+  const relative = path.relative(path.resolve(rootPath), path.resolve(candidatePath));
+  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+};
+
 export const __skillManagerTestUtils = {
   parseFrontmatter,
   resolveSkillLoadIssue,
@@ -3550,4 +3555,5 @@ export const __skillManagerTestUtils = {
   resolveInstallTarget,
   deriveNpmPackageBaseName,
   deriveZipUrlBaseName,
+  isPathWithinRoot,
 };
