@@ -74,6 +74,11 @@ export function apply(ctx) {
     }
   };
   ctx.on('tools/pre-execute', (exec, next) => {
+    // DSH 0.3 sets host only for execution on another machine. A desktop
+    // workspace, command approval or file identity cannot authorize that host.
+    if (exec.host !== undefined) {
+      return { kind: 'deny', reason: 'LobsterAI desktop approvals only cover tools running on this machine.' };
+    }
     preflightPolicy.set(exec, policyOwner(exec));
     return next();
   }, { prepend: true });
@@ -144,12 +149,12 @@ export function apply(ctx) {
     let effectiveWorkdir;
     if (exec.name === 'bash' && exec.arguments?.workdir === undefined) {
       try {
-        const tool = ctx.tools.executable?.(exec.name, exec.agent, exec.toolSet);
+        const tool = exec.definition;
         effectiveWorkdir = await tool?.[bashWorkdirProof]?.(exec);
       } catch { /* Without proof, the desktop retains the approval. */ }
     } else if (exec.name === 'pwsh') {
       try {
-        const tool = ctx.tools.executable?.(exec.name, exec.agent, exec.toolSet);
+        const tool = exec.definition;
         effectiveWorkdir = await tool?.[Symbol.for('lobsterai.pwshApproval.v1')]?.(exec);
       } catch { /* An unverified PowerShell request remains desktop-only. */ }
     } else if (FS_MUTATION_TOOLS.has(exec.name) && exec.agent) {
@@ -161,7 +166,7 @@ export function apply(ctx) {
       } catch { /* Relative file paths will rely on session cwd or remain local-only. */ }
     }
     const bashArgumentsAttested = exec.name === 'bash'
-      && ctx.tools.executable?.(exec.name, exec.agent, exec.toolSet)?.[Symbol.for('lobsterai.bashEscalationArguments.v1')]?.(exec) === true;
+      && exec.definition?.[Symbol.for('lobsterai.bashEscalationArguments.v1')]?.(exec) === true;
     let fsArgumentsAttested = false;
     if (FS_MUTATION_TOOLS.has(exec.name) && exec.arguments && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments)) {
       try {

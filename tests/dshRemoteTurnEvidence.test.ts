@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 
 import { expect, test, vi } from 'vitest';
 
+import { dsh } from '../package.json';
 import { DshRemoteTurnUnknownReason, DshSessionIdleReason } from '../src/shared/dshEngine/hostConstants';
 
 const plugin = pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/remote-turn.mjs')).href;
@@ -372,7 +373,7 @@ test('an authenticated status-only idle job receipt can precede a new mobile app
 });
 
 test('keep normal job output unless this job belonged to the last user-aborted turn', () => {
-  const { isAbandonedShellJob } = require('../scripts/dsh-patches/0.2.2-rc.5/09-attest-quiet-job-receipt.cjs');
+  const { isAbandonedShellJob } = require(`../scripts/dsh-patches/${dsh.version}/09-attest-quiet-job-receipt.cjs`);
   const registered = row(1, 'job/registered', { jobId: 'our-job' });
   const aborted = row(2, 'turn/end', { reason: { kind: 'aborted', reason: { kind: 'user' } } });
   const normal = row(2, 'turn/end', { reason: { kind: 'completed' } });
@@ -1274,7 +1275,7 @@ test('legacy unattested max-tokens continuation recovers stuck turns while rejec
 });
 
 test('17-continue-truncated-step patch attests passive-context before injecting continuation notice and is idempotent', () => {
-  const patch = require('../scripts/dsh-patches/0.2.2-rc.5/17-continue-truncated-step.cjs');
+  const patch = require(`../scripts/dsh-patches/${dsh.version}/17-continue-truncated-step.cjs`);
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-patch17-'));
   try {
     const targetFile = path.join(tmpRoot, 'node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js');
@@ -1288,7 +1289,7 @@ test('17-continue-truncated-step patch attests passive-context before injecting 
 
     patch.apply(tmpRoot);
     const once = fs.readFileSync(targetFile, 'utf8');
-    expect(once).toContain('import { appendPluginRecord as appendLobsterContinuationContext } from "@deepseek-ai/dsh-session";');
+    expect(once).toContain('import { appendPluginRecord as appendLobsterContinuationContext } from "@deepseek-ai/dsh-session-store";');
     expect(once).toContain('if (finish.kind === "max-tokens") return continueTruncatedStep(this, decision, message, signal);');
     const attestIdx = once.indexOf("appendLobsterContinuationContext(agent.session, 'plugin:lobsterai/passive-context', { id: notice.id, kind: sourceKind });");
     const injectIdx = once.indexOf('agent.inject(notice);');

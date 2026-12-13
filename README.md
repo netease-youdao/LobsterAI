@@ -226,7 +226,7 @@ LobsterAI/
 
 ### Desktop (macOS & Windows)
 
-**Prerequisites:** Node.js `>=24.15.0 <25`, npm `>=11.17.0 <12`, Git, and `tar`. (`better-sqlite3@13.0.3` ships prebuilt N-API binaries, so Windows does not require Visual Studio C++ Build Tools.)
+**Prerequisites:** Node.js `>=24.22.3 <25`, npm `>=11.17.0 <12`, Git, and `tar`. (`better-sqlite3@13.0.3` ships prebuilt N-API binaries, so Windows does not require Visual Studio C++ Build Tools.)
 
 ```bash
 git clone https://github.com/netease-youdao/LobsterAI.git

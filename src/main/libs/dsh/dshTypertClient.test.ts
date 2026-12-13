@@ -86,6 +86,14 @@ describe('DshTypertClient', () => {
     } finally { await client.close(); }
   });
 
+  test('loads the global model catalog through the DSH 0.3 models service', async () => {
+    const client = new DshTypertClient();
+    const catalog = { groups: [], failures: [], routableProviders: ['custom'] };
+    const call = vi.spyOn(client, 'call').mockResolvedValue(catalog);
+    await expect(client.getModelCatalog()).resolves.toEqual(catalog);
+    expect(call).toHaveBeenCalledWith('models/catalog', {});
+  });
+
   test('recovers a reset projection read once and propagates a second reset', async () => {
     const client = new DshTypertClient();
     const reset = Object.assign(new Error('socket hang up'), { code: DshSocketErrorCode.ConnectionReset });

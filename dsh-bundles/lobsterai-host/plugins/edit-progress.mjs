@@ -1,5 +1,5 @@
 import { createUserMessage, LlmError } from '@deepseek-ai/dsh-llm';
-import { appendPluginRecord } from '@deepseek-ai/dsh-session';
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
 
 import { EditProgress, REPEATED_FAILURE, REPEATED_STATE } from './edit-progress-policy.mjs';
 

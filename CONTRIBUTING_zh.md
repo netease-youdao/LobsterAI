@@ -16,7 +16,7 @@
 
 环境要求：
 
-- Node.js `>=24.15.0 <25`
+- Node.js `>=24.22.3 <25`
 - npm `>=11.17.0 <12`（旧版本可运行 `npm install -g npm@11.17.0` 升级）
 - Git 和 `tar`
 
@@ -113,9 +113,9 @@ npm run dsh:e2e
 
 1. 更新 `package.json` 的 `dsh.version`，并确认 `dsh.pnpm` 与上游
    `packageManager` 字段指定的 pnpm 大版本一致。
-2. 将仍然需要的补丁移植到 `scripts/dsh-patches/<新版本>/`。构建按版本查找补丁，
-   目录缺失时会按空补丁集处理。按需更新补丁目标和
+2. 将仍然需要的补丁移植到 `scripts/dsh-patches/<新版本>/`。同步更新
    `scripts/build-dsh-runtime.cjs` 中的 `PATCH_SENTINELS`。
+   每个补丁至少有一项检查，缺少对应脚本或检查时构建会失败。
 3. 在各安装包目标对应的机器上构建运行时，执行上面的运行时检查，再构建包含新版运行时的安装包。
 
 </details>

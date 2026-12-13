@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, expect, test, vi } from 'vitest';
 
 const helper = pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/agent-workspace-sync.mjs')).href;
+const cacheModule = path.resolve('vendor/dsh-runtime/current/node_modules/@deepseek-ai/dsh-session-projection-cache/lib/index.js');
 const scratch: string[] = [];
 
 async function fixture() {
@@ -207,55 +209,28 @@ test('warms DSH sessionProjectionCache for uncached cold historical sessions new
     ['cached-blank', { asOfSeq: 0, values: { title: null, sessionListMetadata: { blank: true, lastPromptAt: null } } }],
   ]);
 
-  const closeSpies: Record<string, ReturnType<typeof vi.fn>> = {};
-  const openOrder: string[] = [];
   const persistence = {
     list: vi.fn(async () => [...headers.values()].map(header => ({ header }))),
-    open: vi.fn(async (sessionId: string) => {
-      openOrder.push(sessionId);
-      const close = vi.fn(async () => {});
-      closeSpies[sessionId] = close;
-      if (sessionId === 'broken-sess') {
-        return {
-          header: headers.get(sessionId),
-          inheritedEventCount: 0,
-          read: vi.fn(async () => {
-            throw new Error('corrupt zstd');
-          }),
-          close,
-        };
-      }
-      return {
-        header: { ...headers.get(sessionId), openedTag: true },
-        inheritedEventCount: sessionId === 'cold-newer' ? 4 : 0,
-        read: vi.fn(async () => ({
-          events: [{ seq: 0, type: 'session/title', data: { title: `Title for ${sessionId}` } }],
-        })),
-        close,
-      };
-    }),
   };
-
-  const coldSnapshot = vi.fn((header: Record<string, unknown>, _inherited: number, events: unknown[]) => {
-    const titleEvent = events[0] as { data?: { title?: string } } | undefined;
-    cachedMap.set(String(header.id), {
-      asOfSeq: events.length - 1,
-      values: {
-        title: titleEvent?.data?.title ?? null,
-        sessionListMetadata: { blank: false, lastPromptAt: Number(header.createdAt) || 0 },
-      },
-    });
-    return cachedMap.get(String(header.id));
-  });
-
+  const close = vi.fn();
+  const sessionData = {
+    open: vi.fn(async (id: string) => ({
+      header: { ...headers.get(id), id },
+      inheritedEventCount: id === 'cold-newer' ? 4 : 0,
+      close: async () => close(id),
+    })),
+  };
   const cache = {
-    cachedSnapshot: vi.fn((header: Record<string, unknown>) => cachedMap.get(String(header.id))),
-    coldSnapshot,
+    warmColdListProjections: vi.fn(async (data: { header: { id: string } }) => {
+      if (data.header.id === 'broken-sess') throw new Error('projection unavailable');
+      return true;
+    }),
   };
   const sessions = {
     get: vi.fn((sessionId: string) => (sessionId === 'live-sess' ? { id: 'live-sess' } : undefined)),
   };
   const sessionProjections = {
+    getProjectionsFromCache: vi.fn((header: Record<string, unknown>) => cachedMap.get(String(header.id))),
     summaryKeys: () => new Set(['title', 'sessionListMetadata']),
   };
 
@@ -264,6 +239,7 @@ test('warms DSH sessionProjectionCache for uncached cold historical sessions new
       if (name === 'workspaceRegistry') return registry;
       if (name === 'sessionPersistence') return persistence;
       if (name === 'sessionProjectionCache') return cache;
+      if (name === 'sessionData') return sessionData;
       if (name === 'sessions') return sessions;
       if (name === 'sessionProjections') return sessionProjections;
       return undefined;
@@ -283,27 +259,19 @@ test('warms DSH sessionProjectionCache for uncached cold historical sessions new
 
   expect(result.warmedProjectionsCount).toBe(2);
   // Newest-first order from knownSessions; cached/live/subagent are never opened.
-  expect(openOrder).toEqual(['cold-newer', 'broken-sess', 'cold-older']);
-  // Failed read still closes its handle cleanly.
-  expect(closeSpies['broken-sess']).toHaveBeenCalledTimes(1);
-  expect(closeSpies['cold-newer']).toHaveBeenCalledTimes(1);
-  expect(closeSpies['cold-older']).toHaveBeenCalledTimes(1);
-  // coldSnapshot receives handle.header and handle.inheritedEventCount captured before close.
-  expect(coldSnapshot).toHaveBeenCalledWith(
-    expect.objectContaining({ id: 'cold-newer', openedTag: true }),
-    4,
-    expect.arrayContaining([expect.objectContaining({ type: 'session/title' })]),
-  );
-  expect(coldSnapshot).toHaveBeenCalledWith(
-    expect.objectContaining({ id: 'cold-older', openedTag: true }),
-    0,
-    expect.arrayContaining([expect.objectContaining({ type: 'session/title' })]),
+  const openOrder = () => sessionData.open.mock.calls.map(([id]) => id);
+  expect(openOrder()).toEqual(['cold-newer', 'broken-sess', 'cold-older']);
+  expect(sessionData.open).toHaveBeenCalledWith('cold-newer', { mode: 'read' });
+  expect(close.mock.calls.flat()).toEqual(openOrder());
+  expect(cache.warmColdListProjections).toHaveBeenCalledWith(
+    expect.objectContaining({ header: expect.objectContaining({ id: 'cold-newer' }), inheritedEventCount: 4 }),
+    ['title', 'sessionListMetadata'],
   );
 
   // Subsequent sync does not re-open already-warmed sessions.
   const second = await sync([history]);
   expect(second.warmedProjectionsCount).toBe(0);
-  expect(openOrder).toEqual(['cold-newer', 'broken-sess', 'cold-older', 'broken-sess']);
+  expect(openOrder()).toEqual(['cold-newer', 'broken-sess', 'cold-older', 'broken-sess']);
 });
 
 test('waits until title and sessionListMetadata projection units are registered before warming via deferred inject', async () => {
@@ -316,32 +284,26 @@ test('waits until title and sessionListMetadata projection units are registered 
   const deferredCallbacks: Array<() => void> = [];
   const header = { id: 'hist-1', cwd: history, createdAt: 500 };
 
-  const persistence = {
-    list: vi.fn(async () => [{ header }]),
-    open: vi.fn(async () => ({
-      header,
-      inheritedEventCount: 0,
-      read: vi.fn(async () => ({
-        events: [{ seq: 0, type: 'session/title', data: { title: 'Deferred Title' } }],
-      })),
-      close: vi.fn(async () => {}),
-    })),
+  const persistence = { list: vi.fn(async () => [{ header }]) };
+  const data = { header, close: vi.fn(async () => {}) };
+  const sessionData = { open: vi.fn(async () => data) };
+  const projections = {
+    summaryKeys: () => registeredSummaryKeys,
+    getProjectionsFromCache: vi.fn(() => undefined),
   };
-  const cache = {
-    cachedSnapshot: vi.fn(() => undefined),
-    coldSnapshot: vi.fn(),
-  };
+  const cache = { warmColdListProjections: vi.fn(async () => true) };
 
   const ctx = {
     get(name: string) {
       if (name === 'workspaceRegistry') return registry;
       if (name === 'sessionPersistence') return persistence;
       if (name === 'sessionProjectionCache') return cache;
-      if (name === 'sessionProjections') return { summaryKeys: () => registeredSummaryKeys };
+      if (name === 'sessionData') return sessionData;
+      if (name === 'sessionProjections') return projections;
       return undefined;
     },
     inject(services: string[], callback: () => void) {
-      if (services.includes('sessionTitle') && services.includes('sessionController')) {
+      if (services.includes('sessionTitle') && services.includes('sessionQuery')) {
         deferredCallbacks.push(callback);
       }
     },
@@ -349,19 +311,46 @@ test('waits until title and sessionListMetadata projection units are registered 
   };
 
   const sync = createAgentWorkspaceSync(ctx, statePath);
-  // Before sessionTitle & sessionController register their projection units, warm-up skips cleanly.
+  // Before sessionTitle & sessionQuery register their projection units, warm-up skips cleanly.
   const first = await sync([history], [{ sessionId: 'hist-1', cwd: history, updatedAt: 500 }]);
   expect(first.warmedProjectionsCount).toBe(0);
-  expect(cache.coldSnapshot).not.toHaveBeenCalled();
+  expect(cache.warmColdListProjections).not.toHaveBeenCalled();
 
   // Once both projection units register and the deferred inject fires, warm-up runs.
   registeredSummaryKeys.add('title');
   registeredSummaryKeys.add('sessionListMetadata');
   for (const cb of deferredCallbacks) cb();
   await vi.waitFor(() => {
-    expect(cache.coldSnapshot).toHaveBeenCalledTimes(1);
+    expect(cache.warmColdListProjections).toHaveBeenCalledTimes(1);
   });
-  expect(cache.coldSnapshot).toHaveBeenCalledWith(header, 0, [
-    { seq: 0, type: 'session/title', data: { title: 'Deferred Title' } },
-  ]);
+  expect(cache.warmColdListProjections).toHaveBeenCalledWith(data, ['title', 'sessionListMetadata']);
+  expect(data.close).toHaveBeenCalledOnce();
+});
+
+test.skipIf(!existsSync(cacheModule))('cold checkpoints preserve other rows and never promote synthetic or stale events', async () => {
+  const { SessionProjectionCache } = await import(pathToFileURL(cacheModule).href);
+  const put = vi.fn();
+  const live = vi.fn(() => false);
+  const existing = { ver: 1, seq: 6, val: 'unchanged' };
+  const cache = {
+    ctx: { sessions: { get: live } },
+    checkpointRowsFor: vi.fn((): Record<string, typeof existing> => ({ other: existing })),
+    put,
+  };
+  const data = {
+    header: { id: 'history', version: 4, createdAt: 1, isSeeded: false },
+    seq: 8, persistedEventCount: 8, inheritedEventCount: 0,
+    getStates: () => ({ states: { title: 'Restored' }, meta: { title: { stateVersion: 1, seq: 7 } } }),
+  };
+  const warm = (source: typeof data) => SessionProjectionCache.prototype.warmColdListProjections.call(cache, source, ['title']);
+  expect(await warm({ ...data, persistedEventCount: 7 })).toBe(false);
+  live.mockReturnValueOnce(true);
+  expect(await warm(data)).toBe(false);
+  cache.checkpointRowsFor.mockReturnValueOnce({ other: existing, title: { ...existing, seq: 9 } });
+  expect(await warm(data)).toBe(false);
+  expect(put).not.toHaveBeenCalled();
+  expect(await warm(data)).toBe(true);
+  expect(put).toHaveBeenCalledWith('history', expect.objectContaining({ inheritedEventCount: 0 }), {
+    other: existing, title: { ver: 1, seq: 7, val: 'Restored' },
+  });
 });

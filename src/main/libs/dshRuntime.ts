@@ -4,15 +4,9 @@
 
 import { DshEngineErrorCode, type DshInstallProgressState } from '../../shared/dshEngine/constants';
 
-export const DSH_RUNTIME_ENTRY_RELPATH = 'lib/bin.js';
+export { DSH_NODE_EXEC_ARGV } from './dsh/dshNodeArgs';
 
-// The Cordis loader needs Node internals for its HMR/entry machinery. Its
-// preferred supply (the node-addon-require-builtin native addon) loads but
-// fails under Electron's Node build ("no compatible
-// GetAlignedPointerFromEmbedderData symbol"), so every dsh child we spawn must
-// carry this flag. dshProcessLauncher inserts it before the entry script while
-// running Electron in Node mode on every platform.
-export const DSH_NODE_EXEC_ARGV = ['--expose-internals', '--max-old-space-size=2048'];
+export const DSH_RUNTIME_ENTRY_RELPATH = 'lib/bin.js';
 
 // The runtime build unpacks the pinned pnpm npm package here, outside dsh's own
 // node_modules so it never joins dsh's dependency graph. Runtimes built before

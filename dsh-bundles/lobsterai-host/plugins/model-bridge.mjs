@@ -57,6 +57,7 @@ const DEFAULT_MAX_TOKENS = 16_384;
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000;
 const DEFAULT_MAX_REQUEST_IMAGE_BYTES = 20 * 1024 * 1024;
 const DEFAULT_MAX_REQUEST_IMAGES = 50;
+const DEFAULT_REQUEST_IMAGE_BUDGET_COUNT = 20;
 const DEFAULT_REQUEST_IMAGE_PIXEL_BUDGET = 2048 * 2048;
 const DEFAULT_REQUEST_IMAGE_MAX_BYTES = 1024 * 1024;
 
@@ -419,7 +420,9 @@ function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestConte
     maxRequestImages,
     imageOffloadCountQuantum: Math.min(10, maxRequestImages),
     requestImagePixelBudget: DEFAULT_REQUEST_IMAGE_PIXEL_BUDGET,
-    requestImageMaxBytes: DEFAULT_REQUEST_IMAGE_MAX_BYTES,
+    // This is pi-ai's resolved profile, after requestImageMaxBytes is normalized.
+    maxImageBytes: DEFAULT_REQUEST_IMAGE_MAX_BYTES,
+    requestImageBudgetCount: DEFAULT_REQUEST_IMAGE_BUDGET_COUNT,
     retryPolicy: resolveRetryPolicy(
       entry.retryPolicy ?? DEFAULT_LOBSTER_RETRY_POLICY,
       `lobster-model-bridge: "${provider}"`,
@@ -818,6 +821,7 @@ export function apply(ctx) {
     apiKeys.clear();
     for (const [k, v] of nextKeys) apiKeys.set(k, v);
     state.resetWebSearchCooldown?.();
+    ctx.emit('web/providers-changed');
 
     const routes = [...currentProfiles.keys()];
     if (routes.length === 0) {

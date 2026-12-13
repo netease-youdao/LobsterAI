@@ -20,14 +20,14 @@ test.skipIf(!existsSync(entry))('a resumed read finishes during a pending snapsh
   const next = vi.fn();
   const emit = (name: string, ...args: unknown[]) => hooks.get(name)!(...args);
   const start = (turn: number) => emit('session/event', session, { type: 'turn/start', data: { turn } });
-  const runTool = (toolSignal: AbortSignal) => emit('tools/pre-execute', { agent, name: 'read', signal: toolSignal }, next);
+  const runTool = (toolSignal: AbortSignal) => emit('tools/pre-execute', { agent, name: 'read', definition, signal: toolSignal }, next);
   let dispose: (() => Promise<void>) | undefined;
   apply({
     on: (name: string, hook: (...args: unknown[]) => unknown) => hooks.set(name, hook),
     effect: (setup: () => () => Promise<void>) => { dispose = setup(); },
     provide: vi.fn(),
     logger: { info: vi.fn(), warn: vi.fn() },
-    get: () => ({ executable: () => definition }),
+    get: vi.fn(),
     subprocess: { resolveExecutable: () => git.promise },
   }, { timeoutMs: 1000, outputMaxBytes: 1000, maxFiles: 20, maxFileBytes: 2048, diffTimeoutMs: 100 });
 

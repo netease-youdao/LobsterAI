@@ -185,13 +185,22 @@ async function loadLegacyRuntime() {
   cpSync(path.resolve('dsh-bundles/lobsterai-host/plugins'), path.join(dir, 'plugins'), { recursive: true });
   symlinkSync(runtimeModules, path.join(dir, 'node_modules'), 'junction');
   const repair = await import(pathToFileURL(path.join(dir, 'plugins/legacy-context-repair.mjs')).href);
-  const { Session } = await import(pathToFileURL(path.join(runtimeModules, '@deepseek-ai/dsh-session/lib/index.js')).href);
+  const loadModule = (name: string) => import(pathToFileURL(path.join(runtimeModules, '@deepseek-ai', name, 'lib/index.js')).href);
+  const { checkSessionLog } = await loadModule('dsh-session');
+  const { ArraySessionData } = await loadModule('dsh-session-data');
+  const { Session } = await loadModule('dsh-session-store');
+  const createSession = (id: string, events?: readonly unknown[], header?: unknown) => {
+    const log = checkSessionLog(id, header, events, undefined, 'snapshot');
+    // An offline seed has no live request header or routed model state yet.
+    const data = new ArraySessionData(log, { getState: () => undefined });
+    return Session.fromData(data, { mode: events ? 'restore' : 'create' });
+  };
   const { LobsterCompactionEngine } = await import(pathToFileURL(path.join(dir, 'plugins/compaction-engine.mjs')).href);
-  return { dir, Session, LobsterCompactionEngine, ...repair };
+  return { dir, createSession, LobsterCompactionEngine, ...repair };
 }
 
 test.skipIf(!existsSync(runtimeModules))('first native turn windows an uncompressed seed once and keeps tool exchanges intact', async () => {
-  const { Session, LobsterCompactionEngine, limitFirstLegacyTurn } = await loadLegacyRuntime();
+  const { createSession, LobsterCompactionEngine, limitFirstLegacyTurn } = await loadLegacyRuntime();
   const built = buildLegacySessionSeedLog({
     dshSessionId: 'old', title: 'history', createdAt: 1,
     messages: [
@@ -202,7 +211,7 @@ test.skipIf(!existsSync(runtimeModules))('first native turn windows an uncompres
       { id: '5', type: 'tool_result', content: 'tool output', metadata: { toolUseId: 'x' }, createdAt: 5 },
     ],
   })!;
-  const session = Session.create('old', built.events, built.header);
+  const session = createSession('old', built.events, built.header);
   let openTurnStartSeq = session.append('turn/start', { turn: 3 }).seq;
   const ctx = {
     agents: { turnBoundaryOf: () => ({ openTurnStartSeq }) },
@@ -225,7 +234,7 @@ test.skipIf(!existsSync(runtimeModules))('first native turn windows an uncompres
   expect(await limitFirstLegacyTurn(ctx, session, 1, '')).toBe(false);
   expect(ctx.sessions.flush).toHaveBeenCalledTimes(1);
 
-  const singleLargeTurn = Session.create('old', built.events, built.header);
+  const singleLargeTurn = createSession('old', built.events, built.header);
   openTurnStartSeq = singleLargeTurn.append('turn/start', { turn: 3 }).seq;
   expect(await limitFirstLegacyTurn(ctx, singleLargeTurn, 20, '')).toBe(true);
   const [checkpoint] = singleLargeTurn.deriveMessages();
@@ -233,7 +242,7 @@ test.skipIf(!existsSync(runtimeModules))('first native turn windows an uncompres
   expect(replay.map(message => message.role)).toEqual(['user', 'user']);
   expect(replay[1].content[0].text).toBe('latest request');
 
-  const resumed = Session.create('old', built.events, built.header);
+  const resumed = createSession('old', built.events, built.header);
   resumed.append('turn/start', { turn: 3 });
   resumed.append('turn/end', { turn: 3, reason: { kind: 'completed' } });
   openTurnStartSeq = resumed.append('turn/start', { turn: 4 }).seq;
@@ -241,7 +250,7 @@ test.skipIf(!existsSync(runtimeModules))('first native turn windows an uncompres
 });
 
 test.skipIf(!existsSync(runtimeModules))('ordinary sessions, forks and sessions with a verified summary bypass the fallback', async () => {
-  const { dir, Session, restoreLegacyContext, limitFirstLegacyTurn } = await loadLegacyRuntime();
+  const { dir, createSession, restoreLegacyContext, limitFirstLegacyTurn } = await loadLegacyRuntime();
   const built = buildLegacySessionSeedLog({
     dshSessionId: 'native', title: 'history', createdAt: 1,
     messages: [
@@ -257,7 +266,7 @@ test.skipIf(!existsSync(runtimeModules))('ordinary sessions, forks and sessions 
     tokenMeter: { measure: () => ({ nodes: [] }) },
     sessions: { flush: vi.fn() }, logger: { info: vi.fn() },
   };
-  const ordinary = Session.create('session-native');
+  const ordinary = createSession('session-native');
   ordinary.append('turn/start', { turn: 1 });
   expect(await limitFirstLegacyTurn(ctx, ordinary, 1, '')).toBe(false);
   expect(await limitFirstLegacyTurn(ctx, {
@@ -266,7 +275,7 @@ test.skipIf(!existsSync(runtimeModules))('ordinary sessions, forks and sessions 
   expect(await limitFirstLegacyTurn(ctx, { requestHeader: () => ({ config: { model: 'previous-model' } }) }, 1, '')).toBe(false);
   expect(ctx.sessions.flush).not.toHaveBeenCalled();
 
-  const session = Session.create('native', built.events, built.header);
+  const session = createSession('native', built.events, built.header);
   jsonl(dir, [archived, retained, boundary, after]);
   openTurnStartSeq = null;
   vi.stubEnv('DSH_HOME', path.join(dir, 'dsh-profile'));
@@ -276,7 +285,7 @@ test.skipIf(!existsSync(runtimeModules))('ordinary sessions, forks and sessions 
     vi.unstubAllEnvs();
   }
   expect(ctx.sessions.flush).toHaveBeenCalledTimes(1);
-  const reloaded = Session.create('native', session.log, built.header);
+  const reloaded = createSession('native', await session.readEvents(), built.header);
   openTurnStartSeq = reloaded.append('turn/start', { turn: 3 }).seq;
   expect(await limitFirstLegacyTurn(ctx, reloaded, 1, '')).toBe(false);
   const visible = expandLegacyCheckpoints(reloaded.deriveMessages());
@@ -285,7 +294,7 @@ test.skipIf(!existsSync(runtimeModules))('ordinary sessions, forks and sessions 
 });
 
 test.skipIf(!existsSync(runtimeModules))('an oversized last user request retains a marked excerpt across reload', async () => {
-  const { Session, limitFirstLegacyTurn } = await loadLegacyRuntime();
+  const { createSession, limitFirstLegacyTurn } = await loadLegacyRuntime();
   const original = '修复登录问题。' + '📋'.repeat(5000) + '只改前端。';
   const built = buildLegacySessionSeedLog({
     dshSessionId: 'long-request', createdAt: 1, title: 'history',
@@ -294,7 +303,7 @@ test.skipIf(!existsSync(runtimeModules))('an oversized last user request retains
       { id: '2', type: 'assistant', content: 'OK', createdAt: 2 },
     ],
   })!;
-  const session = Session.create('long-request', built.events, built.header);
+  const session = createSession('long-request', built.events, built.header);
   const openTurnStartSeq = session.append('turn/start', { turn: 2 }).seq;
   const ctx = {
     agents: { turnBoundaryOf: () => ({ openTurnStartSeq }) },
@@ -302,7 +311,7 @@ test.skipIf(!existsSync(runtimeModules))('an oversized last user request retains
     sessions: { flush: vi.fn() }, logger: { info: vi.fn() },
   };
   expect(await limitFirstLegacyTurn(ctx, session, 100, '')).toBe(true);
-  const reloaded = Session.create('long-request', session.log, built.header);
+  const reloaded = createSession('long-request', await session.readEvents(), built.header);
   const [, excerpt] = expandLegacyCheckpoints(reloaded.deriveMessages());
   const text = excerpt.content[0].text;
   expect(text).toMatch(/^修复登录问题。.*middle omitted.*只改前端。$/s);

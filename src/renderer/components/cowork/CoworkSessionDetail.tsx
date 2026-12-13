@@ -334,6 +334,7 @@ import {
   type DshSessionObservabilityViewId,
   extractDshSessionId,
   resolveEffectiveSessionViewMode,
+  resolveObservabilitySessionId,
 } from './sessionObservability';
 import SessionRecoveryNotice from './SessionRecoveryNotice';
 import {
@@ -2566,8 +2567,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   );
   const [hasActivatedObservabilityView, setHasActivatedObservabilityView] = useState(false);
   const dshSessionId = useMemo(
-    () => extractDshSessionId(currentSession?.claudeSessionId),
-    [currentSession?.claudeSessionId],
+    () => developerModeEnabled ? resolveObservabilitySessionId(currentSession) : null,
+    [currentSession, developerModeEnabled],
   );
   const effectiveSessionViewMode = resolveEffectiveSessionViewMode({
     requestedMode: sessionViewMode,
@@ -7147,7 +7148,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const hasDockedInteraction = pendingPermissions.some((permission) => (
     permission.sessionId === currentSession.id && isInlineDockedPermission(permission)
   ));
-  const showWorkbench = dshSessionId && !remoteManaged && !isExportingImage
+  // The workbench requires a stored binding and is available outside developer mode.
+  const showWorkbench = extractDshSessionId(currentSession.claudeSessionId) && !remoteManaged && !isExportingImage
     && !currentSession.historyRecoveryToken && !currentSession.legacyContinuationToken
     && !pendingPermissions.some(permission => permission.sessionId === currentSession.id);
   const expandedConversationPreview = getExpandedConversationPreview(currentSession.messages);

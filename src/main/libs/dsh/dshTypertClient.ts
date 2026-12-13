@@ -1109,7 +1109,7 @@ export class DshTypertClient extends EventEmitter {
     failures?: Array<{ id: string; name?: string; message?: string }>;
     routableProviders?: string[];
   }> {
-    return this.call('session/modelCatalog', {});
+    return this.call('models/catalog', {});
   }
 
   listAgentPresets(): Promise<{

@@ -558,6 +558,41 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
     expect(compactionCalls).toHaveLength(0);
   }, 40_000);
 
+  test('preflight uses the replacement persona and compaction rebuilds only the active instructions', async () => {
+    const coworkSessionId = 'cw-prompt-sections';
+    const sessionId = await createBoundSession({
+      coworkSessionId, provider: 'lobsterai-server', model: 'deepseek-small-20k',
+      responder: (call, res) => sendSse(res, {
+        model: call.model, text: call.isCompaction ? 'Prior conversation summary.' : 'Done.', promptTokens: 2_000,
+      }),
+    });
+    const setPersona = (customSystemPrompt: string) => manager!.bindSessionContext({
+      sessionId, coworkSessionId, agentId: 'main', customSystemPrompt,
+    });
+    const calls = callsByCoworkSession.get(coworkSessionId)!;
+    await setPersona('Original persona A.');
+    await runPromptTurn(manager!, sessionId, 'Begin', 'req-sections-1');
+    expect(JSON.stringify(calls[0].messages)).toContain('Original persona A.');
+
+    await setPersona('过长的角色说明'.repeat(8_000));
+    const rejected = await runPromptTurn(manager!, sessionId, 'Do not enqueue this again', 'req-sections-2', 2);
+    expect(rejected.turnEndReason?.error).toMatchObject({ code: ContextOverflowFailureCode.ContextWindowExceeded });
+    expect(calls).toHaveLength(1);
+    expect(rejected.compactionEvents).toHaveLength(0);
+
+    await setPersona('Replacement persona B.');
+    const resumed = await runPromptTurn(manager!, sessionId, 'Resume', 'req-sections-3', 3);
+    expect(resumed.turnEndReason?.kind).toBe('completed');
+    expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain('Do not enqueue this again');
+    const compact = await manager!.getClient().executeCommand({ agentId: sessionId, line: '/compact' });
+    expect(compact?.result).toMatchObject({ kind: 'success' });
+    await runPromptTurn(manager!, sessionId, 'Continue', 'req-sections-4', 4);
+    const final = JSON.stringify(calls.at(-1)?.messages);
+    expect(final).toContain('Replacement persona B.');
+    expect(final).not.toContain('Original persona A.');
+    expect(final).not.toContain('过长的角色说明');
+  }, 40_000);
+
   test('Scenario 3: multi-turn overflow triggers Map-Reduce chunked summarization with downgraded compaction thinking level and completes turn', async () => {
     const cwId = 'cw-s3';
     let mainCallsOnTurn3 = 0;
@@ -1403,6 +1438,44 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
     expect(calls).toHaveLength(previousRequests + 1);
     const lastInput = calls.at(-1)!.messages.filter(message => message.role === 'user').at(-1);
     expect(extractMessageText(lastInput?.content)).toContain(nextPrompt);
+  }, 40_000);
+
+  test('malformed tool arguments retry at most three times without executing or blocking the next turn', async () => {
+    const coworkSessionId = 'cw-invalid-tool-arguments';
+    let attempts = 0;
+    let failuresRemaining = 1;
+    const sid = await createBoundSession({
+      coworkSessionId, provider: 'lobsterai-server', model: 'deepseek-flash',
+      responder: (call, res) => {
+        attempts++;
+        if (failuresRemaining > 0) {
+          failuresRemaining--;
+          sendSse(res, {
+            model: call.model, text: '', promptTokens: 500, finishReason: 'tool_calls',
+            toolCall: { id: `call_invalid_${attempts}`, name: 'read', arguments: '{"file_path":bad' },
+          });
+          return;
+        }
+        sendSse(res, { model: call.model, text: 'Recovered.', promptTokens: 500 });
+      },
+    });
+    const first = await runPromptTurn(manager!, sid, 'Retry once', 'invalid-once');
+    expect(first.turnEndReason?.kind).toBe('completed');
+    expect(first.toolCallCount).toBe(0);
+    expect(attempts).toBe(2);
+
+    attempts = 0;
+    failuresRemaining = 5;
+    const exhausted = await runPromptTurn(manager!, sid, 'Stop at the limit', 'invalid-repeated', 2);
+    expect(exhausted.turnEndReason).toMatchObject({ kind: 'error', error: { code: 'INVALID_TOOL_ARGUMENTS' } });
+    expect(exhausted.toolCallCount).toBe(0);
+    expect(attempts).toBe(4);
+
+    attempts = 0;
+    failuresRemaining = 0;
+    const next = await runPromptTurn(manager!, sid, 'A fresh question', 'valid-next', 3);
+    expect(next.turnEndReason?.kind).toBe('completed');
+    expect(attempts).toBe(1);
   }, 40_000);
 
   test('a truncated tool call is never executed or replayed without a tool result', async () => {
