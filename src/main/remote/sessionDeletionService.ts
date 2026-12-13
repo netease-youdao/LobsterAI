@@ -63,6 +63,9 @@ export class SessionDeletionService {
         assertCurrentTargets();
         const currentRun = this.store.remote.run(sessionId);
         if (!confirmed) {
+          if (currentRun && terminal.has(currentRun.status) && this.runtime.isSessionActive?.(sessionId) === false) {
+            continue;
+          }
           // A retired pre-DSH OpenClaw reconciling run cannot be queried or stopped on DSH.
           // When not active in this runtime, allow user-initiated deletion without forging a
           // synthetic Cancelled status on the historical run record.
