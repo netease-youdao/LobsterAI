@@ -1,7 +1,14 @@
 import { describe, expect, test } from 'vitest';
 
 import { DEFAULT_DESKTOP_COMPANION_PREFERENCES } from '../../shared/desktopCompanion/constants';
-import { formatShortcutForDisplay, formatShortcutHint, isTextEditingSafeShortcut, matchesShortcut } from './shortcuts';
+import {
+  formatShortcutForDisplay,
+  formatShortcutHint,
+  getShortcutConflictSignature,
+  isTextEditingSafeShortcut,
+  matchesShortcut,
+  parseShortcut,
+} from './shortcuts';
 
 describe('quick panel shortcut display', () => {
   test.each([
@@ -72,5 +79,99 @@ describe('formatShortcutHint', () => {
   test('keeps the readable form elsewhere', () => {
     expect(formatShortcutHint('CommandOrControl+K', { isMac: false })).toBe('Ctrl+K');
     expect(formatShortcutHint('', { isMac: true })).toBe('');
+  });
+});
+
+describe('plus key shortcuts', () => {
+  const plusEvent = {
+    key: '+', code: 'Equal', ctrlKey: true, altKey: false, metaKey: false, shiftKey: true,
+  } as KeyboardEvent;
+
+  test.each([
+    'Ctrl+Shift++',
+    'Ctrl+Shift+Plus',
+    'control+shift+pLuS',
+    ' Ctrl + Shift + + ',
+  ])('parses the plus key in %s', (shortcut) => {
+    expect(parseShortcut(shortcut)).toEqual({
+      key: '+', alt: false, ctrl: true, shift: true, meta: false, commandOrControl: false,
+    });
+  });
+
+  test('supports a bare or modified numpad plus without adding Shift', () => {
+    const event = {
+      key: '+', code: 'NumpadAdd', ctrlKey: false, altKey: false, metaKey: false, shiftKey: false,
+    } as KeyboardEvent;
+    expect(parseShortcut('+')?.key).toBe('+');
+    expect(matchesShortcut(event, '+')).toBe(true);
+    expect(parseShortcut('Ctrl++')?.shift).toBe(false);
+    expect(matchesShortcut({ ...event, ctrlKey: true } as KeyboardEvent, 'Ctrl++')).toBe(true);
+  });
+
+  // Settings records Ctrl+Shift++ when the key is '+' and code is 'Equal'.
+  test.each(['Ctrl+Shift++', 'Ctrl+Shift+Plus'])('matches the recorded event with %s', (shortcut) => {
+    expect(matchesShortcut(plusEvent, shortcut)).toBe(true);
+  });
+
+  test('matches a recorded macOS Command plus combination', () => {
+    const event = { ...plusEvent, ctrlKey: false, metaKey: true } as KeyboardEvent;
+    expect(matchesShortcut(event, 'Cmd+Shift++')).toBe(true);
+  });
+
+  test('preserves the logical key and exact modifier checks', () => {
+    expect(matchesShortcut({ ...plusEvent, key: '=' } as KeyboardEvent, 'Ctrl+Shift++')).toBe(false);
+    expect(matchesShortcut({ ...plusEvent, ctrlKey: false } as KeyboardEvent, 'Ctrl+Shift++')).toBe(false);
+    expect(matchesShortcut({ ...plusEvent, shiftKey: false } as KeyboardEvent, 'Ctrl+Shift++')).toBe(false);
+    expect(matchesShortcut({ ...plusEvent, altKey: true } as KeyboardEvent, 'Ctrl+Shift++')).toBe(false);
+  });
+
+  test('preserves the AltGraph exclusion for plus combinations', () => {
+    const event = {
+      ...plusEvent,
+      altKey: true,
+      getModifierState: (modifier: string) => modifier === 'AltGraph',
+    } as KeyboardEvent;
+    expect(matchesShortcut(event, 'Ctrl+Alt+Shift++')).toBe(false);
+  });
+
+  test.each([undefined, '', '   ', 'Ctrl+', 'Shift+'])('rejects a missing key in %s', (shortcut) => {
+    expect(parseShortcut(shortcut)).toBeNull();
+    expect(isTextEditingSafeShortcut(shortcut)).toBe(false);
+  });
+
+  test('keeps text editing safety tied to a Cmd or Ctrl modifier', () => {
+    expect(isTextEditingSafeShortcut('Ctrl+Shift++')).toBe(true);
+    expect(isTextEditingSafeShortcut('Cmd++')).toBe(true);
+    expect(isTextEditingSafeShortcut('+')).toBe(false);
+    expect(isTextEditingSafeShortcut('Shift++')).toBe(false);
+    expect(isTextEditingSafeShortcut('Option++')).toBe(false);
+  });
+
+  test.each([
+    { isMac: false, expected: '+||shift|ctrl|' },
+    { isMac: true, expected: '+||shift||meta' },
+  ])('detects the same conflict for recorded and named plus on isMac=$isMac', ({ isMac, expected }) => {
+    expect(getShortcutConflictSignature('CommandOrControl+Shift++', { isMac })).toBe(expected);
+    expect(getShortcutConflictSignature('CommandOrControl+Shift+Plus', { isMac })).toBe(expected);
+  });
+
+  test.each([
+    { shortcut: 'Ctrl+Shift++', isMac: false, expected: 'Ctrl+Shift++' },
+    { shortcut: 'Ctrl+Shift+Plus', isMac: false, expected: 'Ctrl+Shift++' },
+    { shortcut: 'Cmd+Shift++', isMac: true, expected: 'Cmd+Shift++' },
+    { shortcut: 'Cmd+Shift+Plus', isMac: true, expected: 'Cmd+Shift++' },
+    { shortcut: '+', isMac: false, expected: '+' },
+  ])('displays the plus key in $shortcut on isMac=$isMac', ({ shortcut, isMac, expected }) => {
+    expect(formatShortcutForDisplay(shortcut, { isMac })).toBe(expected);
+  });
+
+  test.each([
+    { shortcut: 'CommandOrControl+Shift++', isMac: false, expected: 'Ctrl+Shift++' },
+    { shortcut: 'CommandOrControl+Shift+Plus', isMac: false, expected: 'Ctrl+Shift++' },
+    { shortcut: 'CommandOrControl+Shift++', isMac: true, expected: '⌘⇧+' },
+    { shortcut: 'CommandOrControl+Shift+Plus', isMac: true, expected: '⌘⇧+' },
+    { shortcut: 'Ctrl+Shift++', isMac: true, expected: '⌃⇧+' },
+  ])('keeps the plus key in the hint for $shortcut on isMac=$isMac', ({ shortcut, isMac, expected }) => {
+    expect(formatShortcutHint(shortcut, { isMac })).toBe(expected);
   });
 });

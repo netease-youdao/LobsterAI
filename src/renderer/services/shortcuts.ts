@@ -41,6 +41,7 @@ const keyAliases: Record<string, string> = {
   enter: 'enter',
   space: ' ',
   spacebar: ' ',
+  plus: '+',
   comma: ',',
   period: '.',
   dot: '.',
@@ -67,6 +68,14 @@ const keyAliases: Record<string, string> = {
 
 const normalizeToken = (token: string) => token.trim().toLowerCase();
 
+const tokenizeShortcut = (shortcut: string): string[] => {
+  const value = shortcut.trim();
+  const tokens = value.split('+').map(token => token.trim()).filter(Boolean);
+  // The recorder joins modifiers and a literal '+' with the same separator.
+  if (value === '+' || /\+\s*\+$/.test(value)) tokens.push('+');
+  return tokens;
+};
+
 const normalizeKey = (key: string) => {
   if (key === ' ') return ' ';
   const normalized = normalizeToken(key);
@@ -75,10 +84,7 @@ const normalizeKey = (key: string) => {
 
 export const parseShortcut = (shortcut?: string): ParsedShortcut | null => {
   if (!shortcut) return null;
-  const tokens = shortcut
-    .split('+')
-    .map(token => token.trim())
-    .filter(Boolean);
+  const tokens = tokenizeShortcut(shortcut);
 
   if (tokens.length === 0) return null;
 
@@ -171,10 +177,7 @@ export const formatShortcutForDisplay = (
 ): string => {
   if (!shortcut) return '';
 
-  const tokens = shortcut
-    .split('+')
-    .map(token => token.trim())
-    .filter(Boolean);
+  const tokens = tokenizeShortcut(shortcut);
 
   const displayTokens = tokens.map((token) => {
     const normalized = normalizeToken(token);
@@ -224,8 +227,7 @@ export const formatShortcutHint = (
 ): string => {
   const display = formatShortcutForDisplay(shortcut, options);
   if (!options.isMac || !display) return display;
-  return display
-    .split('+')
+  return tokenizeShortcut(display)
     .map(token => MAC_MODIFIER_GLYPHS[token] ?? token)
     .join('');
 };
