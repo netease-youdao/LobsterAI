@@ -1619,10 +1619,12 @@ interface IElectronAPI {
     selectFile: (options?: {
       title?: string;
       filters?: { name: string; extensions: string[] }[];
+      defaultPath?: string;
     }) => Promise<{ success: boolean; path: string | null }>;
     selectFiles: (options?: {
       title?: string;
       filters?: { name: string; extensions: string[] }[];
+      defaultPath?: string;
     }) => Promise<{ success: boolean; paths: string[] }>;
     getPathForFile?: (file: File) => string;
     saveInlineFile: (options: {

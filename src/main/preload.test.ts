@@ -61,3 +61,13 @@ test('a failed preset response without details still rejects instead of returnin
   vi.mocked(ipcRenderer.invoke).mockResolvedValue({ success: false });
   await expect(agents.addPreset(ExpertFixtureId.Data)).rejects.toThrow('Failed to add preset agent');
 });
+
+for (const method of ['selectFile', 'selectFiles'] as const) {
+  test(`${method} forwards the workspace directory through the actual preload bridge`, async () => {
+    const dialog = vi.mocked(contextBridge.exposeInMainWorld).mock.calls
+      .find(([key]) => key === 'electron')![1].dialog;
+    const options = { title: 'Select file', defaultPath: '/workspace/project' };
+    await dialog[method](options);
+    expect(ipcRenderer.invoke).toHaveBeenCalledExactlyOnceWith(`dialog:${method}`, options);
+  });
+}
