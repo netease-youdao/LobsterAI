@@ -429,7 +429,8 @@ final class RemoteDeviceService {
         seenCursors: Set<String>,
         completion: @escaping (Result<RemoteDesktopList, Error>) -> Void
     ) {
-        var queryItems = [URLQueryItem(name: "kind", value: "desktop"), URLQueryItem(name: "limit", value: "100")]
+        var queryItems = [URLQueryItem(name: "kind", value: "desktop"), URLQueryItem(name: "limit", value: "100"),
+                          RemoteHistoryQuery.coverage]
         if let cursor = cursor {
             queryItems.append(URLQueryItem(name: "cursor", value: cursor))
         }

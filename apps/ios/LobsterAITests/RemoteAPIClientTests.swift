@@ -23,12 +23,40 @@ final class RemoteAPIClientTests: XCTestCase {
         }
     }
 
+    func testHistoryPagingOptsIntoAnchorsAndSendsPriorityOnlyOnExplicitRead() {
+        let service = RemoteSessionService(api: makeClient(), auth: RemoteAuthStub())
+        service.configureProjection(.v5)
+        for explicit in [false, true] {
+            let finished = expectation(description: "read message page")
+            RemoteURLProtocolStub.install { request in
+                XCTAssertEqual(request.httpMethod, "GET")
+                let components = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
+                let fields = components?.queryItems ?? []
+                XCTAssertEqual(fields.first { $0.name == "historyAnchor" }?.value, "1")
+                XCTAssertEqual(fields.first { $0.name == "historyPriority" }?.value, explicit ? "1" : nil)
+                XCTAssertEqual(fields.first { $0.name == "beforeCursor" }?.value, "opaque")
+                let json = #"{"code":0,"data":{"items":[],"beforeCursor":"next","readSeq":"9","tools":[],"toolsNextCursor":null,"orderChanged":true}}"#
+                return .init(statusCode: 200, data: Data(json.utf8))
+            }
+            service.fetchMessages(sessionId: "s1", beforeCursor: "opaque", prioritizeHistory: explicit,
+                                  user: RemoteTestFixture.user, localDevice: RemoteTestFixture.localDevice) { result in
+                let page = try? result.get()
+                XCTAssertEqual(page?.orderChanged, true)
+                XCTAssertEqual(page?.beforeCursor, "next")
+                finished.fulfill()
+            }
+            wait(for: [finished], timeout: 3)
+        }
+    }
+
     func testCatalogServicePausesOtherAgentsDuringRateLimitAndRetriesReadOnly() {
         let finished = expectation(description: "both lists complete")
         finished.expectedFulfillmentCount = 2
         var paths: [String] = []
         var times: [TimeInterval] = []
         RemoteURLProtocolStub.install { request in
+            let fields = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            XCTAssertTrue(fields.contains(URLQueryItem(name: "historyCoverage", value: "1")))
             paths.append(URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
                 .queryItems!.first(where: { $0.name == "agentId" })!.value!)
             times.append(ProcessInfo.processInfo.systemUptime)
@@ -199,6 +227,8 @@ final class RemoteAPIClientTests: XCTestCase {
             let path = try XCTUnwrap(request.url).path
             paths.append(path)
             XCTAssertEqual(request.httpMethod, "GET")
+            let fields = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            XCTAssertTrue(fields.contains(URLQueryItem(name: "historyAnchor", value: "1")))
             XCTAssertEqual(request.value(forHTTPHeaderField: "X-Remote-Projection-Version"), "5")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer access-token")
             XCTAssertEqual(request.value(forHTTPHeaderField: "X-Remote-Device-Credential"),

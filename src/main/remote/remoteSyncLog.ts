@@ -6,6 +6,7 @@ import { RemoteQuestion } from '../../shared/remote/questions';
 import { RemoteReply } from '../../shared/remote/reply';
 import { RemoteImportValidation } from '../../shared/remote/retention';
 import { RemoteDeletionReason } from './remoteDeletionSyncPolicy';
+import { HistoryProtocol, HistoryRoute } from './remoteHistoryProtocol';
 import { RemoteLiveEncodingError } from './remoteLiveMetadata';
 import { enqueueRemoteLog } from './remoteLogSink';
 import { remoteTransportErrorMetadata } from './remoteNetworkError';
@@ -157,6 +158,8 @@ export function remoteSyncErrorMetadata(error: unknown): Record<string, any> {
 }
 
 const operationRoutes: Array<[RegExp, string]> = [
+  [HistoryRoute.Check, 'sync_state'],
+  [HistoryRoute.Batch, 'history_batch'],
   [/^\/sync\/mode-activations(?:\/[A-Za-z0-9_-]{1,64})?$/u, 'mode_activation'],
   [/^\/sync\/live-projections(?:\/[A-Za-z0-9_-]{1,64})?$/u, 'live_projection'],
   [/^\/sync\/recoveries(?:\/[A-Za-z0-9_-]{1,64}(?:\/(?:parts\/\d+|commit|abort))?)?$/u, 'history_recovery'],
@@ -183,7 +186,7 @@ const diagnosticRoutes: Array<[RegExp, string]> = [
   [/^\/sync\/mode-activations\/[^/]+$/u, '/sync/mode-activations/:operationId'],
   [/^\/sync\/live-projections\/[^/]+$/u, '/sync/live-projections/:publicationId'],
 ];
-const diagnosticExactRoutes = new Set(['/capabilities', '/devices/register', '/connection-tickets', '/sync/state', '/sync/batches',
+const diagnosticExactRoutes = new Set([HistoryProtocol.Check, HistoryProtocol.Batch, '/capabilities', '/devices/register', '/connection-tickets', '/sync/state', '/sync/batches',
   '/sync/imports', '/sync/mode-activations', '/sync/live-projections', '/sync/recoveries', '/control/bootstrap', '/control/facts/batches']);
 const diagnosticRouteTemplates = new Set([...diagnosticExactRoutes, ...diagnosticRoutes.map(([, template]) => template)]);
 /** Fixed route templates only: URL queries and identifiers never enter this field. */
@@ -196,7 +199,7 @@ function remoteOperationMetadata(pathname: string, raw: unknown): Record<string,
   if (!operation) return null;
   const body = object(raw), command = /^\/commands\/([A-Za-z0-9_-]{1,64})/u.exec(route);
   const operationPath = /^\/(?:sync\/(?:mode-activations|live-projections|recoveries)|control\/(?:bootstrap|operations))\/([A-Za-z0-9_-]{1,64})/u.exec(route);
-  return { operation, commandId: id(body.commandId ?? command?.[1]), operationId: id(body.operationId ?? body.publicationId ?? body.recoveryId ?? body.batchId ?? operationPath?.[1]),
+  return { operation, commandId: id(body.commandId ?? command?.[1]), operationId: id(body.operationId ?? body.publicationId ?? body.coverageId ?? body.recoveryId ?? body.batchId ?? operationPath?.[1]),
     localSessionId: id(body.localSessionId), sessionId: id(body.sessionId), runId: id(body.runId), deviceId: id(body.deviceId),
     writerGeneration: id(body.writerGeneration), connectionGeneration: sequence(body.connectionGeneration),
     sourceObjectRevision: sequence(body.sourceObjectRevision), objectId: id(body.objectId),

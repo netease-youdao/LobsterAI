@@ -794,6 +794,12 @@ private struct RemoteSessionRow: View {
                 .foregroundColor(LobsterTheme.Colors.catalogSecondaryText)
             }
 
+            if let progress = session.historyCoverage?.status(offline: connectionStatus == "offline") {
+                Text(progress)
+                    .lobsterFont(.caption)
+                    .foregroundColor(LobsterTheme.Colors.catalogSecondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             TaskHistoryMetadata(status: session.statusPresentation, time: RemoteSessionLabels.time(session.updatedAt))
         }
     }
@@ -2535,6 +2541,33 @@ private struct RemoteConversationDetail: View {
         )
     }
 
+    @ViewBuilder
+    private func earlierHistoryNotice(_ cache: RemoteSessionCache) -> some View {
+        let online = viewModel.connectionStatus(for: cache.session.deviceId)
+        let current = viewModel.isNetworkAvailable && !viewModel.isShowingCachedData && !viewModel.isShowingPartialData
+        let earlier = cache.messagesBeforeCursor?.isEmpty == false
+        if let coverage = cache.session.historyCoverage,
+           let label = coverage.readingLabel(hasEarlierPage: earlier, loading: viewModel.isLoadingHistory,
+                                             offline: online == "offline", currentRead: current,
+                                             appliedSeq: cache.lastAppliedSeq, loaded: cache.messages.count) {
+            VStack(spacing: 6) {
+                Text(label)
+                    .lobsterFont(.caption)
+                    .foregroundColor(LobsterTheme.Colors.catalogSecondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !earlier && current && online == "online" && coverage.state == .syncing && !viewModel.isLoadingHistory {
+                    Button(L10n.text("history.progress.request"), action: viewModel.requestEarlierHistory)
+                        .lobsterFont(.caption)
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("remote.history.prioritize")
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .multilineTextAlignment(.center)
+            .remoteConversationRow(top: 0, bottom: 12)
+        }
+    }
+
     private func conversationList(_ cache: RemoteSessionCache) -> some View {
         let latestUser = RemoteActivityPresentation.latestUserMessage(in: cache.messages)
         let supportsCredits = viewModel.supportsTaskCredits(on: cache.session.deviceId)
@@ -2560,6 +2593,7 @@ private struct RemoteConversationDetail: View {
             loadingMessage: projectionWaitingMessage.map { L10n.source($0) },
             onInitialReveal: { isTranscriptRevealed = true }
         ) {
+            earlierHistoryNotice(cache)
             if let message = activityInterruptionMessage {
                 RemoteConnectivityBanner(message: L10n.source(message),
                     isInformational: projectionWaitingMessage != nil && viewModel.detailSynchronizationState != .verifyingState)

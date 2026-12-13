@@ -6,6 +6,7 @@ import { payloadHash, stableJson } from './canonical';
 import { RemoteAnnotationDisplayVersion } from './remoteAnnotationText';
 import { AvailabilityRecoveryLane, completeAvailabilityRecovery } from './remoteAvailabilityAutoRecovery';
 import { advanceAvailabilityMigration, AvailabilityMigration } from './remoteAvailabilityMigration';
+import { receivedRepresentation } from './remoteLiveReceipt';
 import { assertRemoteSidecarHeadroom } from './remoteSidecarHeadroom';
 import { emitCommittedTelemetry, observeSyncCommit, SyncTelemetry } from './remoteSyncTelemetry';
 import { captureRemoteTelemetry, remoteTelemetryEvent } from './remoteTelemetry';
@@ -27,6 +28,7 @@ export interface AvailabilityRequest {
   replyModelLabelChecked?: boolean;
   annotationDisplayVersion?: number;
   annotationRepair?: boolean;
+  historyRepair?: boolean;
   liveEncoderVersion?: number;
 }
 export const ReplyModelDisplayVersion = 1;
@@ -399,7 +401,10 @@ export class RemoteAvailabilityStore {
   retireDeletedSession(scope: string, localId: string): boolean {
     const rows = this.db.prepare('SELECT key,lane FROM availability_requests WHERE scope=? AND local_id=? AND resolution_receipt IS NULL')
       .all(scope, localId) as Array<{ key: string; lane: string }>;
-    const hasExtras = !!this.db.prepare('SELECT 1 FROM availability_faults WHERE scope=? AND local_id=? LIMIT 1').get(scope, localId)
+    const hasHistory = !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='availability_history_queue'").get()
+      && (!!this.db.prepare('SELECT 1 FROM availability_history_queue WHERE scope=? AND local_id=?').get(scope, localId)
+        || !!this.db.prepare('SELECT 1 FROM availability_history_scans WHERE scope=? AND local_id=?').get(scope, localId));
+    const hasExtras = hasHistory || !!this.db.prepare('SELECT 1 FROM availability_faults WHERE scope=? AND local_id=? LIMIT 1').get(scope, localId)
       || !!this.db.prepare('SELECT 1 FROM availability_encoding_probes WHERE scope=? AND local_id=? LIMIT 1').get(scope, localId)
       || !!this.db.prepare('SELECT 1 FROM availability_tool_refresh WHERE scope=? AND local_id=? LIMIT 1').get(scope, localId);
     if (!rows.length && !hasExtras) return false;
@@ -413,6 +418,12 @@ export class RemoteAvailabilityStore {
       this.db.prepare('DELETE FROM availability_faults WHERE scope=? AND local_id=?').run(scope, localId);
       this.db.prepare('DELETE FROM availability_encoding_probes WHERE scope=? AND local_id=?').run(scope, localId);
       this.db.prepare('DELETE FROM availability_tool_refresh WHERE scope=? AND local_id=?').run(scope, localId);
+      if (hasHistory) {
+        this.db.prepare('DELETE FROM availability_history_queue WHERE scope=? AND local_id=?').run(scope, localId);
+        this.db.prepare('DELETE FROM availability_history_items WHERE scope=? AND local_id=?').run(scope, localId);
+        this.db.prepare('DELETE FROM availability_history_scans WHERE scope=? AND local_id=?').run(scope, localId);
+        this.db.prepare('DELETE FROM availability_history_checks WHERE scope=? AND local_id=?').run(scope, localId);
+      }
     })();
     return true;
   }
@@ -457,7 +468,8 @@ export class RemoteAvailabilityStore {
       this.db.prepare(`INSERT INTO availability_objects VALUES(?,?,?,?,?) ON CONFLICT(scope,local_id,object_id)
         DO UPDATE SET source_revision=excluded.source_revision,result=excluded.result`).run(request.scope, request.localId,
           `${request.body.objectKind}:${request.body.objectId}`, request.body.sourceObjectRevision, stableJson({ ...result,
-            representation: request.body.representation === 'repair' ? request.body.objectKind === 'tool' ? 'complete' : request.body.payload?.contentState || 'unknown' : request.body.representation,
+            ...(typeof request.body.payloadHash === 'string' ? { payloadHash: request.body.payloadHash } : {}),
+            representation: receivedRepresentation(request.body, result),
             ...(request.replyModelDisplayVersion === ReplyModelDisplayVersion && ['accepted', 'superseded'].includes(result.state)
               ? { replyModelDisplayVersion: ReplyModelDisplayVersion } : {}),
             ...(request.replyModelLabelChecked === true && (result.state === 'accepted' || result.state === 'superseded' && result.reason === 'ALREADY_REPRESENTED')

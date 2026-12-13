@@ -1,4 +1,5 @@
 import { RemoteTelemetryEvent, RemoteTelemetryResult } from '../../shared/remote/telemetry';
+import { HistoryRoute } from './remoteHistoryProtocol';
 import { remoteSyncErrorMetadata, remoteSyncRequestMetadata } from './remoteSyncLog';
 
 export const RemoteBridgeTelemetry = {
@@ -9,6 +10,8 @@ export const RemoteBridgeTelemetry = {
 } as const;
 
 const routes: Array<[RegExp, string, string]> = [
+  [HistoryRoute.Check, 'sync_state', 'history'],
+  [HistoryRoute.Batch, 'history_batch', 'history'],
   [/^\/control\//u, 'control_operation', 'control'],
   [/^\/sync\/live-projections/u, 'live_projection', 'live'],
   [/^\/sync\//u, 'unknown', 'history'],
