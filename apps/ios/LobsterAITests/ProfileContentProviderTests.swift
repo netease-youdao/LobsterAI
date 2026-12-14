@@ -6,6 +6,47 @@ final class ProfileContentProviderTests: XCTestCase {
         super.tearDown()
     }
 
+    func testInternationalNumbersAreMaskedInProfileAndDrawer() {
+        for (phone, expected) in [
+            ("13800138000", "138****8000"), ("+86 13800138000", "+86 138****8000"),
+            ("852-51234567", "852-51****67"), ("+85361234567", "+85361****67"),
+            ("65-81234567", "65-81****67"), ("886-912345678", "886-91****78"),
+            ("+60 123456789", "+60 12****89"), ("60-1123456789", "60-11****89"),
+            ("81234567", "81****67")
+        ] {
+            let user = LoginUser(userID: "test", ydUserID: nil, phone: phone, nickname: nil, avatarURL: nil)
+            XCTAssertEqual(user.maskedDisplayName, expected)
+            let content = APIProfileContentProvider.makeContent(
+                from: ProfileSummaryResponse(nickname: phone, totalCreditsRemaining: nil), user: user
+            )
+            XCTAssertEqual(content.identity.displayName, expected)
+        }
+        XCTAssertEqual(LoginUser.maskPhoneNumber(in: "Tester"), "Tester")
+        XCTAssertEqual(LoginUser.maskPhoneNumber(in: "12345678"), "12345678")
+    }
+
+    func testProfileKeepsServerNamePrecedenceAndDoesNotTreatNumericIDsAsPhones() {
+        let user = LoginUser(userID: "test", ydUserID: nil, phone: "13800138000", nickname: "Cached", avatarURL: nil)
+        func displayed(_ nickname: String?) -> String {
+            APIProfileContentProvider.makeContent(
+                from: ProfileSummaryResponse(nickname: nickname, totalCreditsRemaining: nil), user: user
+            ).identity.displayName
+        }
+        XCTAssertEqual(displayed("13800138000"), "138****8000")
+        XCTAssertEqual(displayed("  "), "Cached")
+        XCTAssertEqual(displayed("  New  "), "New")
+        XCTAssertEqual(displayed("6512345678"), "6512345678")
+        XCTAssertEqual(displayed("852123456789"), "852123456789")
+    }
+
+    func testInternationalLocalNumberIsMaskedWhenServerOmitsDialingCode() {
+        let user = LoginUser(userID: "test", ydUserID: nil, phone: "852-51234567", nickname: nil, avatarURL: nil)
+        let content = APIProfileContentProvider.makeContent(
+            from: ProfileSummaryResponse(nickname: "51234567", totalCreditsRemaining: nil), user: user
+        )
+        XCTAssertEqual(content.identity.displayName, "51****67")
+    }
+
     func testProfileLoadErrorDoesNotShowServerMessage() {
         let error = RemoteAPIError.server(
             status: 503,

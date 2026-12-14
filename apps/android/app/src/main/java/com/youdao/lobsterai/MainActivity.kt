@@ -337,6 +337,9 @@ class MainActivity : AdaptiveOrientationActivity() {
     private val testModeTimeout = Runnable { resetTestModeUnlock() }
     private var purchaseReturnScreen = Screen.PROFILE
     private var phone by mutableStateOf("")
+    private var phoneRegion by mutableStateOf(LoginPhoneRegion.MAINLAND)
+    private val loginNumber: String? get() = phoneRegion.loginNumber(phone)
+    private val codeCooldowns = LoginCodeCooldowns(SystemClock::elapsedRealtime)
     private var code by mutableStateOf("")
     private var busy by mutableStateOf(false)
     private var loginCodeError by mutableStateOf<String?>(null)
@@ -348,7 +351,6 @@ class MainActivity : AdaptiveOrientationActivity() {
     private val browserLogin by lazy { BrowserLoginFlow(this, lifecycleScope) }
     private val employeeConsentTarget = mutableStateOf(false)
     private val loginConsentPrompt = mutableStateOf(false)
-    private var lastCodeSentPhone: String? = null
     private var legalDocument by mutableStateOf<LegalDocument?>(null)
     private var workspace by mutableStateOf<CloudWorkspace?>(null)
     private val inCloud get() = screen == Screen.CLOUD_DETAIL || screen == Screen.HOME && workspace?.cloud == true
@@ -418,7 +420,6 @@ class MainActivity : AdaptiveOrientationActivity() {
     private var pendingCameraDestination: String? = null
     private var selectedRecommendation by mutableStateOf<HomeCapability?>(null)
     private var timer: CountDownTimer? = null
-    private var resendDeadlineMs = 0L
     private var showLogoutConfirmation by mutableStateOf(false)
     private var showLeaveConfirmation by mutableStateOf(false)
     // Login enables same-account synchronization, matching the iOS bootstrap.
@@ -903,7 +904,14 @@ class MainActivity : AdaptiveOrientationActivity() {
             if (screen == Screen.ACCOUNT_CLOSURE && accountClosure.owner == null) screen = if (user == null) Screen.HOME else Screen.PROFILE
             if (screen in setOf(Screen.DEVICES, Screen.SESSIONS, Screen.SESSION_DETAIL, Screen.CLOUD_DETAIL)) screen = Screen.HOME
             phone = state.getString("phone").orEmpty()
-            lastCodeSentPhone = state.getString("lastCodeSentPhone")
+            phoneRegion = LoginPhoneRegion.fromPrefix(state.getString("phoneRegion"))
+            val numbers = state.getStringArray("codeDestinations").orEmpty()
+            val deadlines = state.getLongArray("codeDeadlines")
+            numbers.forEachIndexed { index, number ->
+                deadlines?.getOrNull(index)?.let { codeCooldowns.record(number, it) }
+            }
+            // Restore the single mainland deadline saved by earlier versions.
+            state.getString("lastCodeSentPhone")?.let { codeCooldowns.record(it, state.getLong("resendDeadlineMs")) }
             draft = state.getString("draft").orEmpty()
             pendingCameraUri = state.getString("pendingCameraUri")?.let(Uri::parse)
             pendingCameraDestination = state.getString("pendingCameraDestination")
@@ -931,7 +939,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 } else null
                 if (legalDocument == null) screen = Screen.HOME
             }
-            val remaining = state.getLong("resendDeadlineMs") - SystemClock.elapsedRealtime()
+            val remaining = codeCooldowns.remaining(loginNumber)
             if (remaining > 0) startCountdown(remaining)
         }
         setContent {
@@ -1027,7 +1035,10 @@ class MainActivity : AdaptiveOrientationActivity() {
         outState.putString("usageReturnScreen", usageReturnScreen.name)
         outState.putString("purchaseReturnScreen", purchaseReturnScreen.name)
         outState.putString("phone", phone)
-        outState.putString("lastCodeSentPhone", lastCodeSentPhone)
+        outState.putString("phoneRegion", phoneRegion.prefix)
+        val activeCodes = codeCooldowns.active()
+        outState.putStringArray("codeDestinations", activeCodes.keys.toTypedArray())
+        outState.putLongArray("codeDeadlines", activeCodes.values.toLongArray())
         outState.putString("draft", draft)
         outState.putString("pendingCameraUri", pendingCameraUri?.toString())
         outState.putString("pendingCameraDestination", pendingCameraDestination)
@@ -1039,7 +1050,6 @@ class MainActivity : AdaptiveOrientationActivity() {
             outState.putString("legalDocumentUrl", document.url)
             outState.putString("legalDocumentReturnScreen", document.returnScreen.name)
         }
-        outState.putLong("resendDeadlineMs", resendDeadlineMs)
         super.onSaveInstanceState(outState)
     }
 
@@ -1783,7 +1793,6 @@ class MainActivity : AdaptiveOrientationActivity() {
                     showLeaveConfirmation = false
                     timer?.cancel()
                     secondsRemaining = 0
-                    resendDeadlineMs = 0
                     code = ""
                     screen = Screen.LOGIN_PHONE
                 })
@@ -6010,7 +6019,9 @@ class MainActivity : AdaptiveOrientationActivity() {
     @Composable
     private fun LoginPhoneScreen() {
         LoginPhonePage(phone, busy, loginCodeError,
-            onPhone = { phone = it; loginCodeError = null },
+            region = phoneRegion,
+            onRegion = { phoneRegion = it; code = ""; loginCodeError = null },
+            onPhone = { phone = it; code = ""; loginCodeError = null },
             onSend = { requestCode(openCodePage = true) },
             onBack = { if (!busy) { loginCodeError = null; screen = Screen.LOGIN_METHOD } })
     }
@@ -6018,7 +6029,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     @Composable
     private fun LoginCodeScreen() {
         var showHelp by remember { mutableStateOf(false) }
-        LoginCodePage(phone, code, busy, secondsRemaining, loginCodeError,
+        LoginCodePage(loginNumber.orEmpty(), code, busy, secondsRemaining, loginCodeError,
             onCode = { code = it; loginCodeError = null; if (code.length == 6 && !busy) verify(code) },
             onResend = { requestCode(openCodePage = false) }, onBack = ::confirmLeaveCode,
             onHelp = { showHelp = true })
@@ -12745,8 +12756,14 @@ class MainActivity : AdaptiveOrientationActivity() {
     private fun requestCode(openCodePage: Boolean) {
         if (busy) return
         if (!agreed) { loginCodeError = "请先阅读并同意服务协议和个人信息处理规则。"; return }
-        if (openCodePage && lastCodeSentPhone == phone && secondsRemaining > 0) {
-            screen = Screen.LOGIN_CODE
+        val requestedPhone = loginNumber ?: return
+        val remaining = codeCooldowns.remaining(requestedPhone)
+        if (remaining > 0) {
+            if (openCodePage) {
+                loginCodeError = null
+                startCountdown(remaining)
+                screen = Screen.LOGIN_CODE
+            }
             return
         }
         busy = true
@@ -12755,7 +12772,6 @@ class MainActivity : AdaptiveOrientationActivity() {
         upstreamSmsPhone = null
         upstreamSmsError = null
         val analytics = AppAnalytics.begin(RLogAction.AUTH, "operation" to "send_code")
-        val requestedPhone = phone
         val requestedScreen = screen
         Log.i("LobsterRenderer", "SMS request invoked")
         runCatching {
@@ -12765,12 +12781,12 @@ class MainActivity : AdaptiveOrientationActivity() {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     busy = false
                     Log.i("LobsterRenderer", "SMS request completed success=${result.isSuccess}")
-                    if (screen != requestedScreen || phone != requestedPhone) return@runOnUiThread
+                    if (screen != requestedScreen || loginNumber != requestedPhone) return@runOnUiThread
                     result.onSuccess {
-                        lastCodeSentPhone = requestedPhone
+                        codeCooldowns.record(requestedPhone)
                         code = ""
                         if (openCodePage) screen = Screen.LOGIN_CODE
-                        startCountdown()
+                        startCountdown(codeCooldowns.remaining(requestedPhone))
                     }.onFailure {
                         if (it is com.youdao.lobsterai.auth.AuthSmsRequired) {
                             upstreamSmsPhone = requestedPhone
@@ -12792,7 +12808,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         if (busy) return
         val challenge = upstreamSms ?: return
         val requestedPhone = upstreamSmsPhone ?: return
-        if (phone != requestedPhone) { upstreamSms = null; upstreamSmsPhone = null; return }
+        if (loginNumber != requestedPhone) { upstreamSms = null; upstreamSmsPhone = null; return }
         val analytics = AppAnalytics.begin(RLogAction.AUTH, "operation" to "verify_sent_sms")
         busy = true
         upstreamSmsError = null
@@ -12802,7 +12818,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 analytics.result(result)
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
-                    if (upstreamSms !== challenge || phone != requestedPhone ||
+                    if (upstreamSms !== challenge || loginNumber != requestedPhone ||
                         screen !in setOf(Screen.LOGIN_PHONE, Screen.LOGIN_CODE)) {
                         busy = false
                         return@runOnUiThread
@@ -12826,10 +12842,11 @@ class MainActivity : AdaptiveOrientationActivity() {
     }
 
     private fun verify(value: String) {
+        val requestedPhone = loginNumber ?: return
         val analytics = AppAnalytics.begin(RLogAction.AUTH, "operation" to "verify_code")
         busy = true
         runCatching {
-            LoginGateway.verifyCode(this, phone, value) { result ->
+            LoginGateway.verifyCode(this, requestedPhone, value) { result ->
                 analytics.result(result)
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
@@ -12857,6 +12874,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     }
 
     private fun completeLogin(account: LoginUser, analytics: AnalyticsOperation) {
+        code = ""
         agreed = false
         user = account
         busy = false
@@ -12871,6 +12889,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     }
 
     private fun clearSignedInState(logoutProvider: Boolean = true) {
+        code = ""
         agreed = false
         searchReturnSession = null
         searchReturnScreen = Screen.HOME
@@ -12972,13 +12991,12 @@ class MainActivity : AdaptiveOrientationActivity() {
         profileError = null
     }
 
-    private fun startCountdown(durationMs: Long = 60_000) {
+    private fun startCountdown(durationMs: Long) {
         timer?.cancel()
-        resendDeadlineMs = SystemClock.elapsedRealtime() + durationMs
         secondsRemaining = ((durationMs + 999) / 1000).toInt()
         timer = object : CountDownTimer(durationMs, 1_000) {
             override fun onTick(millisUntilFinished: Long) { secondsRemaining = ((millisUntilFinished + 999) / 1000).toInt() }
-            override fun onFinish() { secondsRemaining = 0; resendDeadlineMs = 0 }
+            override fun onFinish() { secondsRemaining = 0 }
         }.start()
     }
 
