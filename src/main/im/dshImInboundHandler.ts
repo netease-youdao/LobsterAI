@@ -442,7 +442,11 @@ export class DshImInboundHandler {
     const instanceId = inboundBot(event);
     const agentId = event.agentId?.trim() || 'main';
 
-    if (!canUseAutomationSource(this.deps.coworkStore, imAutomationSourceId(platform, instanceId))) return Promise.resolve();
+    const sourceId = imAutomationSourceId(platform, instanceId);
+    if (!canUseAutomationSource(this.deps.coworkStore, sourceId)) {
+      console.warn(`[DshImInbound] Source access denied platform=${platform} agent=${agentId}`);
+      return Promise.resolve();
+    }
     if (event.messageId) {
       const dedupeKey = `${platform}:${instanceId}:${event.messageId}`;
       if (this.seenMessageIds.has(dedupeKey)) {
@@ -463,7 +467,8 @@ export class DshImInboundHandler {
     const parsedCommand = parseInboundSlashCommand(event);
     if (parsedCommand) {
       const store = this.deps.coworkStore;
-      if (store.agentOwnership?.canView(agentId, store.remote?.sourceOwner(imAutomationSourceId(platform, instanceId)) ?? null) === false) {
+      if (store.agentOwnership?.canView(agentId, store.remote?.sourceOwner(sourceId) ?? null) === false) {
+        console.warn(`[DshImInbound] Command agent access denied platform=${platform} agent=${agentId}`);
         return Promise.resolve();
       }
       if (parsedCommand.command === ImSlashCommand.New) {
