@@ -49,6 +49,7 @@ import { AttachmentIpcChannel } from '../shared/attachments/constants';
 import type {
   CoworkStagedAttachmentInput,
   DiscardStagedRequest,
+  DshFileAttachmentRef,
   OpenAttachmentPermissionSettingsRequest,
   PickAccessibleFileRequest,
   ReadDurableImageRequest,
@@ -84,6 +85,7 @@ import {
   BrowserIpc,
 } from '../shared/browserWebAccess/constants';
 import type { BrowserPasskeyRequest } from '../shared/browserWebAccess/passkeys';
+import type { XLoginRequest, XPageFrame, XPageInput } from '../shared/browserWebAccess/xLogin';
 import { ClipboardIpc } from '../shared/clipboard/constants';
 import { ContextCleanupIpcChannel } from '../shared/contextCleanup/constants';
 import type { ContextCleanupTargetItem } from '../shared/contextCleanup/types';
@@ -105,7 +107,7 @@ import {
 import type { ContextMaintenanceEvent } from '../shared/cowork/contextMaintenance';
 import type { CoworkTurnUsage } from '../shared/cowork/llmTurnUsage';
 import type { CoworkSearchMessageCursor } from '../shared/cowork/search';
-import type { CoworkSessionFilterQuery } from '../shared/cowork/sessionFilter';
+import type { CoworkSessionFilterQuery, CoworkSessionListOptions } from '../shared/cowork/sessionFilter';
 import {
   type CoworkSideChatActionResponse,
   type CoworkSideChatCreateRequest,
@@ -719,6 +721,13 @@ contextBridge.exposeInMainWorld('electron', {
         request: AgentBrowserCredentialSavePromptRequest,
       ): Promise<AgentBrowserHostResponse> =>
         ipcRenderer.invoke(BrowserIpc.ResolveCredentialSavePrompt, request),
+      xLogin: (request: XLoginRequest): Promise<boolean> => ipcRenderer.invoke(BrowserIpc.XLogin, request),
+      sendXInput: (input: XPageInput) => ipcRenderer.send(BrowserIpc.XInput, input),
+      onXFrame: (callback: (frame: XPageFrame) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, frame: XPageFrame) => callback(frame);
+        ipcRenderer.on(BrowserIpc.XFrame, handler);
+        return () => ipcRenderer.removeListener(BrowserIpc.XFrame, handler);
+      },
       resolvePasskey: (request: BrowserPasskeyRequest): Promise<AgentBrowserHostResponse> =>
         ipcRenderer.invoke(BrowserIpc.ResolvePasskey, request),
       onHostState: (callback: (event: AgentBrowserHostStateEvent) => void) => {
@@ -1066,13 +1075,7 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.OpenSessionFromNotificationReady),
     remoteManaged: (sessionId: string) =>
       ipcRenderer.invoke('cowork:session:remoteManaged', sessionId),
-    listSessions: (options?: {
-      limit?: number;
-      offset?: number;
-      agentId?: string;
-      searchQuery?: string;
-      pinnedFirst?: boolean;
-    }) => ipcRenderer.invoke(CoworkIpcChannel.ListSessions, options),
+    listSessions: (options?: CoworkSessionListOptions) => ipcRenderer.invoke(CoworkIpcChannel.ListSessions, options),
     getSessionMessages: (options: { sessionId: string; limit?: number; offset?: number }) =>
       ipcRenderer.invoke('cowork:session:getMessages', options),
     getSessionSearchMessages: (options: {
@@ -1400,6 +1403,8 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(AttachmentIpcChannel.DiscardStaged, request),
     readDurableImage: (request: ReadDurableImageRequest) =>
       ipcRenderer.invoke(AttachmentIpcChannel.ReadDurableImage, request),
+    resolveDurableFilePath: (ref: DshFileAttachmentRef) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.ResolveDurableFilePath, ref),
     openPermissionSettings: (request: OpenAttachmentPermissionSettingsRequest) =>
       ipcRenderer.invoke(AttachmentIpcChannel.OpenPermissionSettings, request),
     pickAccessibleFile: (request?: PickAccessibleFileRequest) =>
@@ -1948,6 +1953,8 @@ contextBridge.exposeInMainWorld('electron', {
     getReference: (exampleId: string) => ipcRenderer.invoke(ImageCreationIpc.GetReference, exampleId) as Promise<ImageExampleReference>,
   },
   pptCreation: {
+    library: (request: import('../shared/pptCreation/library').TemplateRequest) =>
+      ipcRenderer.invoke(PptCreationIpc.Library, request) as Promise<import('../shared/pptCreation/library').TemplateSnapshot>,
     getCatalog: () => ipcRenderer.invoke(PptCreationIpc.GetCatalog) as Promise<PptCatalog>,
     getAsset: (request: PptAssetRequest) => ipcRenderer.invoke(PptCreationIpc.GetAsset, request) as Promise<PptPreparedFile>,
     getCoverTemplate: (request: PptCoverRequest) => ipcRenderer.invoke(PptCoverIpc.Template, request) as Promise<{ imageBase64: string }>,

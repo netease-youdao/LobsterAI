@@ -1,17 +1,11 @@
 import type { BrowserWindow, Input, Point } from 'electron';
 
-import { WindowIpcChannel, type WindowZoomChangedPayload } from '../../shared/app/constants';
+import { getWindowZoomAction } from '../../common/windowZoomShortcut';
+import { MainWindowZoomAction, WindowIpcChannel, type WindowZoomChangedPayload, WindowZoomSource } from '../../shared/app/constants';
 
 /** Zoom steps of the main window, as in Chromium's page zoom. */
 export const MAIN_WINDOW_ZOOM_FACTORS = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2] as const;
 export const DEFAULT_MAIN_WINDOW_ZOOM_FACTOR = 1;
-
-export const MainWindowZoomAction = {
-  In: 'in',
-  Out: 'out',
-  Reset: 'reset',
-} as const;
-export type MainWindowZoomAction = typeof MainWindowZoomAction[keyof typeof MainWindowZoomAction];
 
 /** Where the macOS traffic lights sit at 100%. */
 export const MAC_TRAFFIC_LIGHT_POSITION: Point = { x: 12, y: 20 };
@@ -23,24 +17,10 @@ const ZOOM_FACTOR_EPSILON = 0.005;
 // Some wheels and touchpads fire several zoom requests per notch; one step per interval keeps zooming controllable.
 const WHEEL_ZOOM_INTERVAL_MS = 80;
 
-const ZOOM_IN_KEYS = new Set(['=', '+']);
-const ZOOM_OUT_KEYS = new Set(['-', '_']);
-const ZOOM_RESET_KEYS = new Set(['0']);
-const NUMPAD_ZOOM_IN_CODE = 'NumpadAdd';
-const NUMPAD_ZOOM_OUT_CODE = 'NumpadSubtract';
-
 export type ZoomShortcutInput = Pick<Input, 'type' | 'key' | 'code' | 'control' | 'meta' | 'alt'>;
 
-/** Cmd (macOS) or Ctrl (elsewhere) with =/+, -/_ or 0, the same keys as browser zoom. AltGr (Ctrl+Alt) never zooms. */
-export const resolveZoomShortcut = (input: ZoomShortcutInput, isMac: boolean): MainWindowZoomAction | null => {
-  if (input.type !== 'keyDown' || input.alt) return null;
-  const hasModifier = isMac ? input.meta && !input.control : input.control && !input.meta;
-  if (!hasModifier) return null;
-  if (ZOOM_IN_KEYS.has(input.key) || input.code === NUMPAD_ZOOM_IN_CODE) return MainWindowZoomAction.In;
-  if (ZOOM_OUT_KEYS.has(input.key) || input.code === NUMPAD_ZOOM_OUT_CODE) return MainWindowZoomAction.Out;
-  if (ZOOM_RESET_KEYS.has(input.key)) return MainWindowZoomAction.Reset;
-  return null;
-};
+export const resolveZoomShortcut = (input: ZoomShortcutInput, isMac: boolean): MainWindowZoomAction | null =>
+  input.type === 'keyDown' ? getWindowZoomAction(input, isMac) : null;
 
 export const getNextZoomFactor = (current: number, action: MainWindowZoomAction): number => {
   if (action === MainWindowZoomAction.Reset || !Number.isFinite(current) || current <= 0) {
@@ -114,7 +94,7 @@ export const installMainWindowZoom = (window: BrowserWindow, { isMac }: { isMac:
     }
   };
 
-  const applyZoom = (action: MainWindowZoomAction): void => {
+  const applyZoom = (action: MainWindowZoomAction, source: WindowZoomSource): void => {
     if (window.isDestroyed() || webContents.isDestroyed()) return;
     canApplyZoom = true;
     const current = currentZoomFactor;
@@ -127,7 +107,7 @@ export const installMainWindowZoom = (window: BrowserWindow, { isMac }: { isMac:
       console.debug(`[WindowZoom] zoom factor ${current.toFixed(2)} -> ${next}`);
     }
     // Sent at the limits too, so the key press visibly answers.
-    const payload: WindowZoomChangedPayload = { zoomFactor: next };
+    const payload: WindowZoomChangedPayload = { zoomFactor: next, source };
     webContents.send(WindowIpcChannel.ZoomChanged, payload);
   };
 
@@ -139,14 +119,14 @@ export const installMainWindowZoom = (window: BrowserWindow, { isMac }: { isMac:
     const action = resolveZoomShortcut(input, isMac);
     if (!action) return;
     event.preventDefault();
-    applyZoom(action);
+    applyZoom(action, WindowZoomSource.Shortcut);
   });
 
   webContents.on('zoom-changed', (_event, direction) => {
     const now = Date.now();
     if (now - lastWheelZoomAt < WHEEL_ZOOM_INTERVAL_MS) return;
     lastWheelZoomAt = now;
-    applyZoom(direction === 'in' ? MainWindowZoomAction.In : MainWindowZoomAction.Out);
+    applyZoom(direction, WindowZoomSource.Wheel);
   });
 
   // A reload starts the page at 100% again, so re-isolate zoom and move the traffic lights back.

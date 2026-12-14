@@ -33,6 +33,8 @@ export type DshPersistedAttachmentRef =
     } & DshImageAttachmentRef)
   | ({
       kind: typeof DshPersistedAttachmentKind.File;
+      /** Original desktop path for copying the message. Not part of the DSH upload. */
+      sourceLocalPath?: string;
       /** Marks an image uploaded verbatim as a file (e.g. for text-only models or SVG). */
       originalIsImage?: boolean;
     } & DshFileAttachmentRef);

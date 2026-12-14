@@ -111,6 +111,7 @@ import { parseStoredMessageMetadata } from './libs/storedMessageMetadata';
 import { ownershipOperationGate } from './ownershipOperationGate';
 import { automationSessionOptions, scheduledAutomationSourceId } from './remote/automationOwnership';
 import { sameOwner } from './remote/canonical';
+import { retryLegacyAutomationOwnership } from './remote/legacyAutomationOwnership';
 import { isCloudSyncExcludedOwnershipSource } from './remote/remoteCloudSyncPolicy';
 import { recordRemoteSessionDeletion } from './remote/remoteLocalGc';
 import type { AutomationSessionFilter } from './remote/remotePublicationOrigins';
@@ -925,6 +926,7 @@ interface CoworkSessionSummaryRow {
 
 interface CoworkSessionSearchOptions {
   query: string;
+  agentSidebar?: boolean;
   limit?: number;
   offset?: number;
   agentId?: string;
@@ -997,7 +999,10 @@ export class CoworkStore {
     });
     this.ensurePermissionPresetColumn();
     this.ensureContinuityCapsuleTable();
-    this.runSessionTransaction(() => foldScheduledSessions(db));
+    this.runSessionTransaction(() => {
+      foldScheduledSessions(db);
+      retryLegacyAutomationOwnership(this.remote);
+    });
     this.messageEdits = new CoworkMessageEditStore(db, (sessionId, operation) => this.writeSessionProjections([sessionId], operation));
     this.messageVersions = new CoworkMessageVersionStore(db, (sessionId, operation) => this.writeSessionProjections([sessionId], operation));
   }
@@ -2196,11 +2201,16 @@ export class CoworkStore {
     }, actor);
   }
 
-  private sessionListFilter(agentId: string | undefined, actor: RemoteOwner | null | undefined, query?: string): {
+  private sessionListFilter(agentId: string | undefined, actor: RemoteOwner | null | undefined, query?: string, agentSidebar = false): {
     sql: string; parameters: string[];
   } {
     const access = scopedSessionVisibilitySql(this.db, actor, 's', true);
     const clauses = [access.sql, VISIBLE_COWORK_SESSION_SQL];
+    // Keep in sync with isAgentSidebarSessionVisible for live renderer updates.
+    if (agentSidebar) {
+      clauses.push(`(NULLIF(TRIM(s.scheduled_task_id), '') IS NULL OR NULLIF(TRIM(s.parent_session_id), '') IS NOT NULL
+        OR s.pinned = 1 OR s.status = '${CoworkSessionStatusValue.Running}')`);
+    }
     const parameters = [...access.parameters];
     if (agentId) {
       clauses.push("COALESCE(NULLIF(TRIM(s.agent_id), ''), 'main') = ?");
@@ -2240,13 +2250,13 @@ export class CoworkStore {
   }
 
   countSearchSessions(options: CoworkSessionSearchOptions, actor?: RemoteOwner | null): number {
-    const filter = this.sessionListFilter(options.agentId, actor, options.query.trim());
+    const filter = this.sessionListFilter(options.agentId, actor, options.query.trim(), options.agentSidebar);
     return (this.db.prepare(`SELECT COUNT(*) AS count FROM cowork_sessions s WHERE ${filter.sql}`)
       .get(...filter.parameters) as { count: number }).count;
   }
 
   searchSessions(options: CoworkSessionSearchOptions, actor?: RemoteOwner | null, pinnedFirst = true): CoworkSessionSummary[] {
-    const filter = this.sessionListFilter(options.agentId, actor, options.query.trim());
+    const filter = this.sessionListFilter(options.agentId, actor, options.query.trim(), options.agentSidebar);
     const rows = this.getAll<CoworkSessionSummaryRow>(`
       SELECT ${this.getSessionSummaryColumns()} FROM cowork_sessions s
       WHERE ${filter.sql}
@@ -2344,7 +2354,7 @@ export class CoworkStore {
     const limit = Number.isFinite(requestedLimit)
       ? Math.max(1, Math.min(COWORK_SESSION_FILTER_MAX_LIMIT, Math.floor(requestedLimit)))
       : COWORK_SESSION_FILTER_DEFAULT_LIMIT;
-    const filter = this.sessionListFilter(undefined, actor);
+    const filter = this.sessionListFilter(undefined, actor, undefined, true);
     const conditions: string[] = [filter.sql];
     const params: (string | number)[] = [...filter.parameters];
 

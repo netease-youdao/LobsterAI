@@ -35,7 +35,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -106,6 +105,7 @@ internal fun TaskComposerField(
     onVoiceInvalidated: () -> Unit = {},
     textFocusRequest: Int = 0,
     onTextFocusRequestConsumed: (Int) -> Unit = {},
+    onEditingChanged: ((Boolean) -> Unit)? = null,
     onSend: () -> Unit,
     attachmentPreview: (@Composable () -> Unit)? = null,
     stopControl: TaskComposerStopControl? = null,
@@ -149,6 +149,9 @@ internal fun TaskComposerField(
     var editorLayoutExpanded by remember(showsVoiceInput) { mutableStateOf(false) }
     var expanded by remember { mutableStateOf(false) }
     var restoreFocusRequest by remember { mutableStateOf(0) }
+    if (onEditingChanged != null) LaunchedEffect(textFocused, expanded, restoreFocusRequest) {
+        onEditingChanged(textFocused || expanded || restoreFocusRequest > 0)
+    }
     var contentHeightPx by remember { mutableStateOf(0) }
     val localDensity = LocalDensity.current
     val imeBottom = WindowInsets.ime.getBottom(localDensity)
@@ -340,8 +343,6 @@ internal fun TaskComposerField(
     }
     @Composable fun editor(requester: FocusRequester, fullscreen: Boolean = false) {
         val editorToolbar = if (fullscreen) LocalTextToolbar.current else toolbar
-        val editorFocusManager = LocalFocusManager.current
-        val editorKeyboardController = LocalSoftwareKeyboardController.current
         CompositionLocalProvider(LocalTextToolbar provides editorToolbar) {
             if (inputLocked) {
                 Box(Modifier.fillMaxWidth().heightIn(min = minimumEditorHeight)
@@ -378,19 +379,7 @@ internal fun TaskComposerField(
                 readOnly = expanded && !fullscreen,
                 singleLine = false,
                 textStyle = inputTextStyle, cursorBrush = SolidColor(LobsterColors.Accent),
-                keyboardOptions = KeyboardOptions(imeAction = if (canSend) ImeAction.Send else ImeAction.Done),
-                keyboardActions = KeyboardActions(
-                    onSend = {
-                        if (hasContent && canSend) {
-                            Log.d("LobsterRenderer", "Composer keyboard send requested expanded=$fullscreen")
-                            submit {
-                                editorFocusManager.clearFocus()
-                                editorKeyboardController?.hide()
-                            }
-                        }
-                    },
-                    onDone = { editorFocusManager.clearFocus(); editorKeyboardController?.hide() },
-                ),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
                 onTextLayout = { layout ->
                     if (!fullscreen) {
                         val height = layout.size.height + with(localDensity) { editorVerticalPadding.roundToPx() }

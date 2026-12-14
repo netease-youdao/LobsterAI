@@ -152,7 +152,7 @@ import {
   type CoworkSelectedTextSnippet,
   normalizeCoworkSelectedTextSnippets,
 } from '../shared/cowork/selectedText';
-import type { CoworkSessionFilterQuery } from '../shared/cowork/sessionFilter';
+import type { CoworkSessionFilterQuery, CoworkSessionListOptions } from '../shared/cowork/sessionFilter';
 import {
   CoworkSteerRejectReason,
   CoworkSteerStatus,
@@ -291,6 +291,7 @@ import { authQuotaGateStateFromQuota, AuthSubscriptionStatus, createDefaultAuthQ
 import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, setAutoLaunchEnabled } from './autoLaunchManager';
 import { BrowserCredentialApprovalService } from './browserCredentials/browserCredentialApprovalService';
 import { BrowserCredentialService } from './browserCredentials/browserCredentialService';
+import { XLoginSession } from './browserXLogin/xLoginSession';
 import { CapabilityUsageStore } from './contextCleanup/capabilityUsageStore';
 import { ContextCleanupService } from './contextCleanup/contextCleanupService';
 import { readEnvironmentSnapshot } from './conversation/environmentSnapshot';
@@ -368,6 +369,7 @@ import {
 import { registerAttachmentHandlers } from './ipcHandlers/attachments';
 import { registerAuthGateHandlers } from './ipcHandlers/authGate';
 import { registerBrowserCredentialHandlers } from './ipcHandlers/browserCredentials/handlers';
+import { registerXLoginHandlers } from './ipcHandlers/browserXLogin/handlers';
 import { registerContextCleanupHandlers } from './ipcHandlers/contextCleanup';
 import { registerCoworkHistoryRecoveryHandler } from './ipcHandlers/cowork/historyRecovery';
 import { registerCoworkMemoryHandlers } from './ipcHandlers/cowork/memory';
@@ -415,7 +417,7 @@ import { LibraryFileAccessError, LibraryFileAccessPolicy } from './library/libra
 import { LibraryIndexService } from './library/libraryIndexService';
 import { registerLibraryIpcHandlers } from './library/libraryIpc';
 import { LibraryLocalStore } from './library/libraryLocalStore';
-import { AgentBrowserHost, getDshBrowserToolStart } from './libs/agentBrowserHost';
+import { AgentBrowserHost, forwardDshBrowserToolStart } from './libs/agentBrowserHost';
 import { showAgentBrowserHostMenu } from './libs/agentBrowserHostMenu';
 import { generateAgentDraft } from './libs/agentDraftGenerator';
 import {
@@ -814,7 +816,7 @@ import {
   imAutomationSourceId,
 } from './remote/automationOwnership';
 import { payloadHash, sameOwner } from './remote/canonical';
-import { captureDesktopInput, desktopInputCaptureEnabled } from './remote/desktopInputMetadata';
+import { captureDesktopInput, desktopInputCaptureEnabled, resolveStagedDesktopImages } from './remote/desktopInputMetadata';
 import { RemoteIdentityError } from './remote/installationIdentity';
 import { RemoteAccountTransition } from './remote/remoteAccountTransition';
 import { RemoteBridge } from './remote/remoteBridge';
@@ -2929,6 +2931,9 @@ const getAgentBrowserHost = (): AgentBrowserHost => {
   if (!agentBrowserHost) {
     agentBrowserHost = new AgentBrowserHost({
       partition: `${AgentBrowserPartition.Default}-${getBrowserAccountScope()}`,
+      createXLogin: process.platform === 'darwin'
+        ? deps => new XLoginSession(path.join(app.getPath('userData'), 'browser-x', getBrowserAccountScope()), deps)
+        : undefined,
       getMainWindow: () => mainWindow,
       getBrowserConfig: () => getStore().get<AppConfigSettings>('app_config')?.browserWebAccess,
       useSystemProxy: () => getUseSystemProxyFromConfig(getStore().get<AppConfigSettings>('app_config')),
@@ -3645,10 +3650,7 @@ const bindCoworkRuntimeForwarder = (): void => {
       console.error('[WecomRecovery] Failed to record task authorization state', error);
     }
     if (message.type === 'tool_use') {
-      const event = getDshBrowserToolStart(sessionId, message.metadata?.toolName, message.metadata?.toolInput);
-      if (event && normalizeBrowserWebAccessConfig(getStore().get<AppConfigSettings>('app_config')?.browserWebAccess).displayMode === BrowserDisplayMode.InApp) {
-        getAgentBrowserHost().handleToolEvent(event);
-      }
+      forwardDshBrowserToolStart(sessionId, message.metadata, getBrowserWebAccessConfig, getAgentBrowserHost);
     }
     const safeMessage = sanitizeCoworkMessageForIpc(message);
     const windows = BrowserWindow.getAllWindows();
@@ -10848,6 +10850,7 @@ if (!gotTheLock) {
   // DSH-aligned attachment intake & staging IPC handlers
   registerAttachmentHandlers(ipcMain, {
     stageService: getAttachmentStageService(),
+    dshHomeDir: path.join(app.getPath('userData'), DSH_PROFILE_DIR_NAME),
     clipboard,
     resolvePreUploadTarget: (sessionId) => (
       getDshBootstrap().runtimeAdapter.resolveAttachmentPreUploadTarget(sessionId)
@@ -11012,6 +11015,7 @@ if (!gotTheLock) {
     getDshNodeToolchain: () => getDshBootstrap().resolveNodeToolchain(),
   });
 
+  registerXLoginHandlers({ ipcMain, getMainWindow: () => mainWindow, getHost: getAgentBrowserHost });
   registerBrowserCredentialHandlers({
     ipcMain,
     getService: getBrowserCredentialService,
@@ -11307,7 +11311,7 @@ if (!gotTheLock) {
     },
   });
 
-  const recordDesktopInput = async (sessionId: string, options: { prompt: string; localInput?: CoworkLocalInput; imageAttachments?: CoworkImageAttachmentMain[] }, selectedFileCaptureDeadline: number): Promise<void> => {
+  const recordDesktopInput = async (sessionId: string, options: { prompt: string; localInput?: CoworkLocalInput; imageAttachments?: CoworkImageAttachmentMain[]; stagedAttachments?: CoworkStagedAttachmentInput[] }, selectedFileCaptureDeadline: number): Promise<void> => {
     if (currentRemoteExecution()?.commandId) return;
     const owner = getCurrentRemoteOwner();
     const runId = getCoworkStore().remote.run(sessionId)?.runId;
@@ -11321,7 +11325,14 @@ if (!gotTheLock) {
           && getCoworkStore().remote.run(sessionId)?.runId === runId;
       } catch { return false; }
     };
-    const captured = await captureDesktopInput(options.localInput, options.imageAttachments, {
+    const effectiveImages = await resolveStagedDesktopImages(
+      options.stagedAttachments,
+      options.localInput,
+      options.imageAttachments,
+      stageId => getAttachmentStageService().readStaged(stageId),
+      current,
+    );
+    const captured = await captureDesktopInput(options.localInput, effectiveImages, {
       owner, fallbackText: options.prompt, cacheRoot: path.join(app.getPath('userData'), 'remote-file-uploads'), current,
       captureSnapshot: desktopInputCaptureEnabled(() => remoteBridge?.canCaptureRemoteFiles() === true), selectedFileCaptureDeadline,
       access: filePath => captureLibraryFileAccess(filePath),
@@ -12869,7 +12880,7 @@ if (!gotTheLock) {
     CoworkIpcChannel.ListSessions,
     async (
       _event,
-      options?: { limit?: number; offset?: number; agentId?: string; searchQuery?: string; pinnedFirst?: boolean },
+      options?: CoworkSessionListOptions,
     ) => {
       try {
         const limit = options?.limit ?? COWORK_SESSION_PAGE_SIZE;
@@ -12880,7 +12891,8 @@ if (!gotTheLock) {
         const store = getCoworkStore();
         const startedAt = searchQuery ? Date.now() : 0;
         const { sessions, total } = store.listVisibleSessionPage(
-          { query: searchQuery, limit, offset, agentId }, getCurrentRemoteOwner(), searchQuery ? true : pinnedFirst,
+          { query: searchQuery, limit, offset, agentId, agentSidebar: options?.agentSidebar === true },
+          getCurrentRemoteOwner(), searchQuery ? true : pinnedFirst,
         );
         if (searchQuery) {
           console.debug(
@@ -13107,7 +13119,10 @@ if (!gotTheLock) {
     getEndpoint: getPptCreationExamplesUrl,
     cacheDirectory: path.join(app.getPath('userData'), 'ppt-creation'),
   });
-  registerPptCreationHandlers(pptCreationStore);
+  registerPptCreationHandlers(pptCreationStore, {
+    directory: path.join(app.getPath('userData'), 'ppt-templates'), teamRoot: process.env.LOBSTERAI_PPT_TEAM_ROOT,
+    account: getCurrentMediaAccountScope, enterprise: () => getPersistedEnterpriseAccountContext(getStore()), realm: getServerApiBaseUrl,
+  });
   registerCoworkPinnedHandlers({ getCoworkStore });
   registerAgentHandlers({
     clearLegacyModelPreference: modelPresetSelection.clearLegacyPreference,

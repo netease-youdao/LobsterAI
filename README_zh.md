@@ -233,10 +233,7 @@ git clone https://github.com/netease-youdao/LobsterAI.git
 cd LobsterAI
 npm install
 
-# 首次运行：为当前平台构建锁定版本的 DSH 运行时并启动 Electron
-npm run electron:dev:dsh
-
-# vendor/dsh-runtime/current 准备好后，日常开发直接使用
+# 自动校验 DSH 运行时，缺失或不匹配时先重建，再启动 Electron
 npm run electron:dev
 ```
 

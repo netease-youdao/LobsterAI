@@ -53,7 +53,7 @@ internal data class ProfileContent(
     companion object {
         fun from(summary: ProfileSummary, user: LoginUser): ProfileContent {
             val nickname = summary.nickname?.trim()?.takeIf(String::isNotEmpty)
-            val name = maskPhoneNumber(nickname ?: user.baseDisplayName)
+            val name = maskPhoneNumber(nickname ?: user.baseDisplayName, user.phone)
             val nonNegative = summary.totalCreditsRemaining?.max(BigDecimal.ZERO)
                 ?.setScale(2, RoundingMode.HALF_UP)
                 ?.stripTrailingZeros()

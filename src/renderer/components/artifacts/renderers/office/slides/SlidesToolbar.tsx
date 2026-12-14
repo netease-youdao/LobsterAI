@@ -5,12 +5,14 @@ import {
   ArrowUturnRightIcon,
   ChatBubbleBottomCenterTextIcon,
   CheckIcon,
+  ClipboardDocumentCheckIcon,
   EllipsisHorizontalIcon,
   FolderIcon,
   PlayIcon,
   Squares2X2Icon,
 } from '@heroicons/react/24/outline';
-import React, { useSyncExternalStore } from 'react';
+import { PptPath, pptPathEnabled } from '@shared/pptCreation/authoring';
+import React, { useState, useSyncExternalStore } from 'react';
 
 import { i18nService } from '@/services/i18n';
 import { type SlidesEditorSession, SlidesZoomMode } from '@/services/office/slides/slidesEditorSession';
@@ -27,6 +29,8 @@ import type { OfficePreviewDocumentActions } from '../common/OfficePreviewAction
 import { OfficeZoom } from '../common/OfficeZoomControls';
 import { ToolbarPopoverPanel, useToolbarPopover } from '../common/toolbar/OfficePopover';
 import { OfficeToolbar, OfficeToolbarButton, OfficeToolbarDivider } from '../common/toolbar/OfficeToolbar';
+import { SlidesFeedbackDialog } from './SlidesFeedbackDialog';
+import { SlidesReviewDialog } from './SlidesReviewDialog';
 
 const t = (key: string) => i18nService.t(key);
 const keepFocus = (event: React.MouseEvent) => event.preventDefault();
@@ -110,6 +114,8 @@ export function SlidesToolbar({
   const zoomPopover = useToolbarPopover(ZOOM_MENU_WIDTH);
   const presentPopover = useToolbarPopover(PRESENT_MENU_WIDTH);
   const morePopover = useToolbarPopover(MORE_MENU_WIDTH);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [reviewOpen, setReviewOpen] = useState(false);
 
   const editable = !disabled && !readOnly && session.editable;
   const hasSlides = session.slideCount > 0;
@@ -372,6 +378,31 @@ export function SlidesToolbar({
           <ToolbarPopoverPanel popover={morePopover} label={t('artifactActionsMenu')} width={MORE_MENU_WIDTH}>
             {morePopover.open && (
               <>
+                <button
+                  type="button"
+                  className="lobster-office-menu-item lobster-slides-popover-item"
+                  disabled={disabled || !hasSlides}
+                  onMouseDown={keepFocus}
+                  onClick={() => {
+                    morePopover.setOpen(false);
+                    setReviewOpen(true);
+                  }}
+                >
+                  <ClipboardDocumentCheckIcon className="h-3.5 w-3.5 shrink-0" />
+                  <span>{t('slidesReviewTitle')}</span>
+                </button>
+                {pptPathEnabled[PptPath.Revision] && !readOnly && (
+                  <button
+                    type="button"
+                    className="lobster-office-menu-item lobster-slides-popover-item"
+                    disabled={!editable || !hasSlides}
+                    onMouseDown={keepFocus}
+                    onClick={() => { morePopover.setOpen(false); setFeedbackOpen(true); }}
+                  >
+                    <Squares2X2Icon className="h-3.5 w-3.5 shrink-0" />
+                    <span>{t('slidesFeedbackTitle')}</span>
+                  </button>
+                )}
                 {!isFull && !readOnly && (
                   <>
                     <button
@@ -506,6 +537,8 @@ export function SlidesToolbar({
           )}
         </div>
       </div>
+      {pptPathEnabled[PptPath.Revision] && !readOnly && <SlidesFeedbackDialog session={session} open={feedbackOpen} onClose={() => setFeedbackOpen(false)} />}
+      {reviewOpen && <SlidesReviewDialog session={session} readOnly={readOnly} onClose={() => setReviewOpen(false)} />}
     </OfficeToolbar>
   );
 }

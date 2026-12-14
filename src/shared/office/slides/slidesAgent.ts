@@ -14,6 +14,7 @@ export const SlidesEditType = {
   FormatText: 'format_text',
   FormatParagraph: 'format_paragraph',
   SetChartValue: 'set_chart_value',
+  SetMetric: 'set_metric',
   ConfirmNumericReview: 'confirm_numeric_review',
   SetTableCell: 'set_table_cell',
   SetBounds: 'set_bounds',
@@ -58,6 +59,7 @@ export const SLIDES_AGENT_TOOL_DEFINITIONS = [
       'Open a local .pptx in LobsterAI\'s PowerPoint editor (right-side panel) and read its slides.',
       'The default content view returns the revision, slide text, tables, notes, chart series and numbered points. textShapeIdsToRight identifies text boxes already to the right of an ungrouped chart; use their text to check a requested left-chart/right-conclusion arrangement.',
       'If a chart point has an old value being changed elsewhere and clearly refers to a different period or metric, pass its reviewKey in keepReferences with the first edit. Update all related points.',
+      'With review:true, check the whole document for structural, layout and data issues. On linked decks, use previewMetric to inspect all changes to a named input before updating it. Only update links within the scope the user requested.',
       'For geometry, style or slide structure, pass preserveLayout:false to get dimensions, layout names, shape names, kinds, groups and coordinates.',
       'Use this before ppt_edit. Prefer these tools over rewriting the .pptx file when the user wants to change an existing presentation:',
       'edits appear live, keep the theme, layouts, animations and everything the tools do not touch, and can be undone in one step.',
@@ -67,6 +69,11 @@ export const SLIDES_AGENT_TOOL_DEFINITIONS = [
       properties: {
         path: { type: 'string', description: 'Absolute path of the .pptx file.' },
         preserveLayout: { type: 'boolean', description: 'Defaults to true. Set false for full shape geometry.' },
+        review: { type: 'boolean', description: 'Run document checks and list linked metrics when available.' },
+        previewMetric: {
+          type: 'object', additionalProperties: false, required: ['metricKey', 'expectedValue', 'value'],
+          properties: { metricKey: { type: 'string' }, expectedValue: { type: 'number' }, value: { type: 'number' } },
+        },
         slides: { type: 'string', description: 'Slides to read, e.g. "3" or "1-5,8" (default: all).' },
       },
       required: ['path'],
@@ -86,6 +93,7 @@ export const SLIDES_AGENT_TOOL_DEFINITIONS = [
       'format_paragraph {slide, shape, paragraph?, alignment? (left|center|right|justify), level?};',
       'set_chart_value {slide, shape (required unless the slide has exactly one chart), series, point, value, coordinate?, expectedValue?} sets an existing numeric point and its embedded workbook cell together; use series and point numbers from ppt_read; coordinate selects x, y (default) or size (bubble charts); expectedValue checks both stored values;',
       'If ppt_edit returns a reviewId and every remaining old value is unrelated, send only path, reviewId, expectedRevision and the exact keepReferences keys. Omit edits. If data was missed, send a corrected full batch instead.',
+      'set_metric {metricKey, expectedValue, value} updates one linked input across charts, table cells, text and notes. First use ppt_read with previewMetric, check all targets, then send it alone with the same expectedRevision. Never use this for a change restricted to a single object.',
       'set_table_cell {slide, shape, row, column, text} with rows and columns from 1;',
       'set_bounds {slide, shape, x?, y?, width?, height?, wrapText?}; use wrapText:true for conclusions that must wrap within a column. delete_shape {slide, shape};',
       'add_text_box {slide, text, x?, y?, width?, height?, size?, bold?, color?, alignment?};',
@@ -132,6 +140,7 @@ export const SLIDES_AGENT_TOOL_DEFINITIONS = [
               font: { type: 'string', description: 'Font family, e.g. 微软雅黑 or Arial.' },
               alignment: { type: 'string', enum: Object.values(SlidesAlignment) },
               level: { type: 'number', description: 'Bullet level from 0.' },
+              metricKey: { type: 'string' },
               series: { type: 'integer', minimum: 1 },
               point: { type: 'integer', minimum: 1 },
               value: { type: 'number' },
@@ -152,6 +161,9 @@ export const SLIDES_AGENT_TOOL_DEFINITIONS = [
             allOf: [{
               if: { properties: { type: { const: SlidesEditType.SetChartValue } } },
               then: { required: ['slide', 'series', 'point', 'value'] },
+            }, {
+              if: { properties: { type: { const: SlidesEditType.SetMetric } } },
+              then: { required: ['metricKey', 'expectedValue', 'value'], maxProperties: 4 },
             }],
             required: ['type'],
             additionalProperties: false,
@@ -159,6 +171,12 @@ export const SLIDES_AGENT_TOOL_DEFINITIONS = [
         },
       },
       required: ['path'],
+      allOf: [{
+        if: { required: ['edits'], properties: { edits: {
+          contains: { required: ['type'], properties: { type: { const: SlidesEditType.SetMetric } } },
+        } } },
+        then: { required: ['expectedRevision'], properties: { edits: { maxItems: 1 } }, not: { required: ['reviewId'] } },
+      }],
       oneOf: [
         { required: ['edits'], not: { required: ['reviewId'] } },
         { required: ['reviewId', 'expectedRevision', 'keepReferences'] },

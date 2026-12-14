@@ -55,8 +55,8 @@ Beyond `src/main/`, `src/renderer/`, and `scripts/`:
 ## Commands
 
 ```bash
-npm run electron:dev:dsh       # build the pinned DSH runtime and start Electron
-npm run electron:dev           # daily: Vite on port 5175 + Electron
+npm run electron:dev           # check DSH, rebuild if needed, then start Vite on port 5175 + Electron
+npm run electron:dev:dsh       # alias for electron:dev
 npm run compile:electron       # type-check and compile src/main with tsc
 npx tsc                        # type-check renderer, common, and shared; no output
 npm run build                  # npx tsc, then Vite bundles for renderer, main, preload

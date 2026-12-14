@@ -1210,6 +1210,7 @@ class CoworkService {
         offset,
         agentId,
         pinnedFirst: false,
+        agentSidebar: true,
       }));
       const resolved = result ?? { success: false, error: 'Cowork IPC is unavailable' };
       if (!resolved.success) {

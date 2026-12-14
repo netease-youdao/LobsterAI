@@ -672,6 +672,8 @@ internal class RemoteApiException(
     val reasonDetail: String? = null,
     val retryAfterMs: Int? = null,
     val reason: String? = null,
+    val retryable: Boolean? = null,
+    val limitKind: String? = null,
 ) : Exception(message) {
     val isSyncTargetChanged: Boolean get() = httpStatus == 409 && code == 47039
 }
@@ -1148,6 +1150,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         }
         val array = data.optJSONArray("items") ?: error("会话列表响应缺少 items")
         val items = (0 until array.length()).map { parseSession(array.getJSONObject(it)) }
+        val nextCursor = data.nullableString("nextCursor")
         if (cursor == null) {
             synchronized(cacheLock) {
                 val currentSerial = if (recent) recentCatalogRefreshSerial else catalogRefreshSerial
@@ -1155,6 +1158,22 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
                     expectedGeneration == cacheGeneration && refreshSerial == currentSerial) {
                     // Separate keys and serials keep the five-item drawer response out of history pagination.
                     val key = catalogCacheKey(expectedScope, deviceId, agentId) + if (recent) "|recent" else ""
+                    val previousItems = runCatching {
+                        sessionCache.catalog(key)?.optJSONArray("items")?.let { prev ->
+                            (0 until prev.length()).mapNotNull { prev.optJSONObject(it)?.let(::parseSession) }
+                        }
+                    }.getOrNull().orEmpty()
+                    val currentIds = items.mapTo(mutableSetOf()) { it.id }
+                    val oldestCurrentInstant = items.mapNotNull { RemoteSessionReadState.instant(it.updatedAt) }.minOrNull()
+                    for (prev in previousItems) {
+                        if (prev.id in currentIds) continue
+                        val prevInstant = RemoteSessionReadState.instant(prev.updatedAt)
+                        val removedFromWindow = nextCursor == null ||
+                            (oldestCurrentInstant != null && prevInstant != null && prevInstant.isAfter(oldestCurrentInstant))
+                        if (removedFromWindow) {
+                            runCatching { sessionCache.deleteSession(expectedScope, prev.id) }
+                        }
+                    }
                     runCatching { sessionCache.saveCatalog(key, data) }.onFailure {
                         Log.w("LobsterRenderer", "Session catalog cache write failed recent=$recent type=${it.javaClass.simpleName}")
                     }
@@ -1169,7 +1188,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
                 observeSessionReads(expectedScope, items.filter { it.deviceId !in restrictedCacheDevices }, data.nullableString("serverTime"))
             }
         }
-        return RemoteSessionPage(items, data.nullableString("nextCursor"))
+        return RemoteSessionPage(items, nextCursor)
     }
 
     fun localTaskSearchSession(ownerId: String, sessionId: String): RemoteSessionSummary? = synchronized(cacheLock) {
@@ -1982,7 +2001,16 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             synchronized(cacheLock) {
                 if (scope != null && scope == cacheScope && generation == cacheGeneration &&
                     device.id !in restrictedCacheDevices) {
-                    runCatching { sessionCache.saveCatalog(catalogCacheKey(scope, device.id, null) + "|agents", data) }
+                    val agentsKey = catalogCacheKey(scope, device.id, null) + "|agents"
+                    if (catalog.syncStatus == "ready") {
+                        val previous = runCatching { sessionCache.catalog(agentsKey)?.let(::parseAgents) }.getOrNull()
+                        val currentIds = catalog.items.mapTo(mutableSetOf()) { it.id }
+                        val removedIds = previous?.items?.map { it.id }?.filter { it !in currentIds }?.toSet().orEmpty()
+                        if (removedIds.isNotEmpty()) {
+                            runCatching { sessionCache.deleteAgentSessions(scope, device.id, removedIds) }
+                        }
+                    }
+                    runCatching { sessionCache.saveCatalog(agentsKey, data) }
                 }
             }
             catalog
@@ -2931,7 +2959,8 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
                 val failure = apiException(status, envelope, "远程服务请求失败（HTTP $status，code $code）")
                 if (status == 429) throw RemoteApiException(status, failure.code, failure.message.orEmpty(),
                     failure.reasonDetail, maxOf(failure.retryAfterMs ?: 0,
-                        RemoteRetryAfter.millis(connection.getHeaderField("Retry-After")) ?: 0), failure.reason)
+                        RemoteRetryAfter.millis(connection.getHeaderField("Retry-After")) ?: 0),
+                    failure.reason, failure.retryable, failure.limitKind)
                 throw failure
             }
             return envelope.optJSONObject("data") ?: run {
@@ -3040,6 +3069,8 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
                 details.has("retryAfterMs") && !details.isNull("retryAfterMs")
             },
             reason = details?.nullableString("reason"),
+            retryable = details?.optBoolean("retryable")?.takeUnless { details.isNull("retryable") },
+            limitKind = details?.nullableString("limitKind"),
         )
     }
 

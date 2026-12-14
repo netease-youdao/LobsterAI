@@ -1120,6 +1120,8 @@ struct LobsterAlert {
     let actions: [Action]
     var dismissesOnBackdrop = false
     var emphasizesPrimaryAction = false
+    var usesLeadingTextAlignment = false
+    var centersText: Bool { emphasizesPrimaryAction && !usesLeadingTextAlignment }
     var usesCompactLayout = false
     var openLink: ((URL) -> Void)?
     var compactMessageLines: [Text]?
@@ -1167,8 +1169,8 @@ extension View {
             .frame(width: 0, height: 0))
     }
 
-    func lobsterAlert<Item: Identifiable>(item: Binding<Item?>, content: @escaping (Item) -> LobsterAlert) -> some View {
-        background(LobsterAlertPresenter(alert: item.wrappedValue.map(content),
+    func lobsterAlert<Item: Identifiable>(item: Binding<Item?>, abovePresentedSheet: Bool = false, content: @escaping (Item) -> LobsterAlert) -> some View {
+        background(LobsterAlertPresenter(alert: item.wrappedValue.map(content), abovePresentedSheet: abovePresentedSheet,
                                          dismiss: { item.wrappedValue = nil })
             .frame(width: 0, height: 0))
     }
@@ -1263,6 +1265,7 @@ private struct LobsterAlertView: View {
     @Environment(\.lobsterDuoEnabled) private var duo
     @State private var contentHeight: CGFloat = 0
     let alert: LobsterAlert
+    var headerImage: Image?
     let select: (LobsterAlert.Action) -> Void
 
     var body: some View {
@@ -1276,19 +1279,25 @@ private struct LobsterAlertView: View {
                     .accessibilityHidden(true)
                 ScrollView {
                     VStack(alignment: .leading, spacing: alert.usesCompactLayout ? 16 : 20) {
+                        if let image = headerImage {
+                            image.resizable().scaledToFit()
+                                .frame(width: 64, height: 64)
+                                .frame(maxWidth: .infinity)
+                                .accessibilityHidden(true)
+                        }
                         if let title = alert.title {
                             title.lobsterFont(alert.usesCompactLayout ? .navigationTitle : .sectionTitle)
                                 .foregroundColor(LobsterTheme.Colors.titleText)
-                                .frame(maxWidth: .infinity, alignment: alert.emphasizesPrimaryAction ? .center : .leading)
+                                .frame(maxWidth: .infinity, alignment: alert.centersText ? .center : .leading)
                                 .accessibilityAddTraits(.isHeader)
                         }
                         if let message = alert.message {
                             messageContent(message)
-                                .frame(maxWidth: .infinity, alignment: alert.emphasizesPrimaryAction ? .center : .leading)
+                                .frame(maxWidth: .infinity, alignment: alert.centersText ? .center : .leading)
                                 .tint(LobsterTheme.Colors.catalogAccent)
                                 .foregroundColor(alert.usesCompactLayout ? LobsterTheme.Colors.secondaryText : LobsterTheme.Colors.primaryText)
                                 .fixedSize(horizontal: false, vertical: true)
-                                .multilineTextAlignment(alert.emphasizesPrimaryAction ? .center : .leading)
+                                .multilineTextAlignment(alert.centersText ? .center : .leading)
                                 .environment(\.openURL, OpenURLAction { url in
                                     if let openLink = alert.openLink { openLink(url) }
                                     else { inheritedOpenURL(url) }
@@ -1383,6 +1392,16 @@ private struct LobsterAlertView: View {
 
 }
 
+extension LobsterAlert {
+    /// A non-urgent prompt stays behind system sheets, including during their dismissal.
+    func inlineView(headerImage: Image, dismiss: @escaping () -> Void) -> some View {
+        LobsterAlertView(alert: self, headerImage: headerImage) { action in
+            dismiss()
+            action.perform()
+        }
+    }
+}
+
 private struct LobsterAlertButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.opacity(configuration.isPressed ? 0.65 : 1)
@@ -1441,6 +1460,7 @@ final class LobsterAlertController: UIHostingController<AnyView> {
 
 private struct LobsterAlertPresenter: UIViewControllerRepresentable {
     let alert: LobsterAlert?
+    var abovePresentedSheet = false
     let dismiss: () -> Void
 
     func makeUIViewController(context: Context) -> Presenter { Presenter() }
@@ -1461,6 +1481,15 @@ private struct LobsterAlertPresenter: UIViewControllerRepresentable {
                 controller.overrideUserInterfaceStyle = colorScheme == .dark ? .dark : .light
                 controller.update(alert: alert, sizeCategory: sizeCategory)
             } else if presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil {
+                var host: UIViewController = presenter
+                if abovePresentedSheet, let root = presenter.view.window?.rootViewController {
+                    host = root
+                    while let sheet = host.presentedViewController { host = sheet }
+                    if (host.isBeingPresented || host.isBeingDismissed), let transition = host.transitionCoordinator,
+                       transition.animate(alongsideTransition: nil, completion: { [weak presenter] _ in
+                           presenter?.scheduleAlertUpdate()
+                       }) { return }
+                }
                 let controller = LobsterAlertController(alert: alert)
                 controller.overrideUserInterfaceStyle = colorScheme == .dark ? .dark : .light
                 controller.update(alert: alert, sizeCategory: sizeCategory)
@@ -1470,10 +1499,13 @@ private struct LobsterAlertPresenter: UIViewControllerRepresentable {
                 }
                 presenter.alertController = controller
                 presenter.view.window?.endEditing(true)
-                presenter.present(controller, animated: false)
+                host.present(controller, animated: false)
             }
         }
-        presenter.updateAlert?()
+        // Ending text input can update the composer's bindings. Present the cloud
+        // prompt after SwiftUI finishes its current view update.
+        if abovePresentedSheet { presenter.scheduleAlertUpdate() }
+        else { presenter.updateAlert?() }
     }
 
     static func dismantleUIViewController(_ presenter: Presenter, coordinator: ()) {
@@ -1485,6 +1517,16 @@ private struct LobsterAlertPresenter: UIViewControllerRepresentable {
     final class Presenter: UIViewController {
         var alertController: LobsterAlertController?
         var updateAlert: (() -> Void)?
+        private var updateScheduled = false
+        func scheduleAlertUpdate() {
+            guard !updateScheduled else { return }
+            updateScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.updateScheduled = false
+                self.updateAlert?()
+            }
+        }
         override func viewDidLoad() { super.viewDidLoad(); view.backgroundColor = .clear }
         override func viewDidAppear(_ animated: Bool) { super.viewDidAppear(animated); updateAlert?() }
     }

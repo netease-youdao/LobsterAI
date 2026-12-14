@@ -7,6 +7,7 @@ import { mediaTranslations } from '../../shared/media/copy';
 import { neteaseMailTranslations } from '../../shared/neteaseMail/copy';
 import { pptCreationTranslations } from '../../shared/pptCreation/copy';
 import { pptCoverTranslations } from '../../shared/pptCreation/coverCopy';
+import { pptReviewTranslations } from '../../shared/pptCreation/reviewCopy';
 import { modelContextWindowTranslations } from '../../shared/providers/contextWindowCopy';
 import { remoteAgentSettingsTranslations } from '../../shared/remote/agentSettingsCopy';
 import { remoteAnnotationTranslations } from '../../shared/remote/annotationCopy';
@@ -530,6 +531,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     ...imageCreationTranslations.zh,
     ...pptCreationTranslations.zh,
     ...pptCoverTranslations.zh,
+    ...pptReviewTranslations.zh,
     officeSaved: '已自动保存',
     officePending: '等待保存…',
     officeSaving: '正在保存…',
@@ -1338,6 +1340,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     restartApp: '重新启动',
     sendMessageShortcut: '发送消息',
     shortcutConflict: '快捷键 "{0}" 已被 "{1}" 使用',
+    shortcutReservedForZoom: '此快捷键用于窗口缩放，请换一个组合。',
     shortcutSearchPlaceholder: '搜索快捷键',
     shortcutScopeHint:
       '快捷面板快捷键全局生效；其他快捷键仅在 LobsterAI 窗口获得焦点时生效。快捷键可留空或清除。',
@@ -2573,8 +2576,11 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkOpenClawRunning: 'AI 引擎已就绪',
     coworkOpenClawError: 'AI 引擎启动失败。',
     coworkOpenClawQuickRepair: '一键修复',
+    dshCredentialLockHint: 'AI 引擎暂时无法取得本地凭据的写入锁。请退出其他使用同一目录的引擎进程，再点击“一键修复”。请保留凭据文件。',
+    dshCredentialAccessHint: '本地凭据文件或所在目录的权限不符合要求。请检查当前账户的访问权限，并确保只有当前账户能读取凭据文件，然后重试。',
+    dshCredentialInvalidHint: 'AI 引擎无法读取本地凭据的内容。原文件已保留，请联系支持人员排查。请勿发送凭据文件或密钥。',
     coworkOpenClawErrorRepairHint:
-      '一键修复会先备份引擎数据，再修复升级后的配置、数据库和内置插件问题，并重启 AI 引擎。聊天记录、记忆内容、模型配置和工作区文件会保留。数据较多时可能需要几分钟。',
+      '一键修复会尝试重启 AI 引擎并检查它能否正常运行。修复期间请保持应用打开。聊天记录、记忆、模型配置和工作区文件会保留。',
     coworkOpenClawRuntimeMissingError: 'AI 引擎运行时文件缺失，安装未完成。',
     coworkOpenClawRuntimeDamagedError: 'AI 引擎运行文件损坏，无法启动。',
     coworkOpenClawRuntimeDamagedRepairHint:
@@ -5742,6 +5748,17 @@ const translations: Record<LanguageType, Record<string, string>> = {
     useSystemProxy: '使用系统代理',
     useSystemProxyDescription: '开启后网络请求将跟随系统代理（保存后生效）',
     browserWebAccessTab: '浏览器',
+    xLoginOpen: '用 Google 登录 X',
+    xLoginRequested: '请在专用 Chrome 窗口中完成 Google 验证。登录后可以回到这里继续使用 X。',
+    xLoginHelp: 'Google 可能拒绝内置浏览器。可在专用 Chrome 窗口中使用通行密钥，登录后回到此标签页。',
+    xLoginWaiting: '在专用 Chrome 窗口选择“使用 Google 继续”。看到 X 首页后，点“已登录”关闭专用窗口并允许助手操作此 X 标签页。',
+    xLoginContinue: '已登录，关闭窗口并继续',
+    xLoginConnecting: '正在确认 X 登录状态…',
+    xLoginConnected: '已连接 X · 登录状态保存在专用 Chrome 中',
+    xLoginDisconnect: '断开连接',
+    xLoginChromeMissing: '请先将 Google Chrome 安装到“应用程序”文件夹，再重新登录。',
+    xLoginFailed: '未能确认 X 登录。请重新打开专用窗口，确认已进入 X 首页并检查网络连接。',
+    xLoginKeyboard: '在 X 页面输入文字',
     agentBrowserPasskeyWaiting: '正在等待通行密钥验证',
     agentBrowserPasskeyIncomplete: '通行密钥验证未完成',
     agentBrowserPasskeyHelp: '请在系统弹窗中完成验证。如果没有弹窗或找不到通行密钥，可取消验证，并在网页中选择“试试其他方式”，使用密码或手机确认。',
@@ -6897,6 +6914,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     ...imageCreationTranslations.en,
     ...pptCreationTranslations.en,
     ...pptCoverTranslations.en,
+    ...pptReviewTranslations.en,
     officeSaved: 'All changes saved',
     officePending: 'Waiting to save…',
     officeSaving: 'Saving…',
@@ -7742,6 +7760,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     restartApp: 'Restart',
     sendMessageShortcut: 'Send Message',
     shortcutConflict: 'Shortcut "{0}" is already used by "{1}"',
+    shortcutReservedForZoom: 'This shortcut controls window zoom. Choose another shortcut.',
     shortcutSearchPlaceholder: 'Search shortcuts',
     shortcutScopeHint:
       'The quick panel shortcut works globally; other shortcuts require a focused LobsterAI window. Shortcuts can be left unset or cleared.',
@@ -9019,8 +9038,11 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkOpenClawRunning: 'AI engine is ready',
     coworkOpenClawError: 'The AI engine failed to start.',
     coworkOpenClawQuickRepair: 'Quick Repair',
+    dshCredentialLockHint: 'The AI engine could not lock local credentials for writing. Close other engine processes using the same folder, then choose Quick Repair. Keep the credentials file in place.',
+    dshCredentialAccessHint: 'Check your account’s access to the local credentials file and its folder. Make sure only your account can read the file, then try again.',
+    dshCredentialInvalidHint: 'The AI engine could not read the local credentials. The original file was preserved. Contact support without sharing the credentials file or any keys.',
     coworkOpenClawErrorRepairHint:
-      'Quick Repair backs up engine data, repairs configuration, databases, and bundled plugins after an upgrade, then restarts the AI engine. Chats, memory content, model settings, and workspace files are retained. Large backups may take a few minutes.',
+      'Quick Repair tries to restart the AI engine and checks that it is working. Keep the app open until the check finishes. Your chats, memories, model settings, and workspace files are preserved.',
     coworkOpenClawRuntimeMissingError:
       'AI engine runtime files are missing — the installation did not complete.',
     coworkOpenClawRuntimeDamagedError: 'AI engine runtime files are damaged. Startup has stopped.',
@@ -12329,6 +12351,17 @@ const translations: Record<LanguageType, Record<string, string>> = {
     useSystemProxyDescription:
       'When enabled, network requests follow system proxy settings (applies after Save)',
     browserWebAccessTab: 'Browser',
+    xLoginOpen: 'Sign in to X with Google',
+    xLoginRequested: 'Use a dedicated Chrome window for Google verification, then return to X in this tab.',
+    xLoginHelp: 'Google may block embedded sign-in. Use a passkey in a dedicated Chrome window, then return to this tab.',
+    xLoginWaiting: 'Choose “Continue with Google” in the dedicated Chrome window. Once you see your X home feed, close that window with the button here to let the assistant use this X tab.',
+    xLoginContinue: 'Close window and continue',
+    xLoginConnecting: 'Checking X sign-in…',
+    xLoginConnected: 'X connected · Signed in on dedicated Chrome',
+    xLoginDisconnect: 'Disconnect',
+    xLoginChromeMissing: 'Install Google Chrome in Applications, then try again.',
+    xLoginFailed: 'Could not confirm X sign-in. Reopen the dedicated window, check your connection and make sure your home feed loads.',
+    xLoginKeyboard: 'Type on the X page',
     agentBrowserPasskeyWaiting: 'Waiting for passkey verification',
     agentBrowserPasskeyIncomplete: 'Passkey verification was not completed',
     agentBrowserPasskeyHelp: 'Complete verification in the system prompt. If no prompt appears or your passkey is missing, cancel and choose “Try another way” on the page to use a password or phone confirmation.',

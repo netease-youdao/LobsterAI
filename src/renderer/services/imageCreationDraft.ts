@@ -3,7 +3,7 @@ import { store } from '../store';
 import { sameAccountContext } from '../store/accountSessionBoundary';
 import {
   setDraftAttachments, setDraftBrowserAnnotationBatches, setDraftCollaborationMode, setDraftKitIds,
-  setDraftPrompt, setDraftSelectedTextSnippets, setDraftSkillIds,
+  setDraftPrompt, setDraftSelectedTextSnippets, setDraftSkillIds, setHomeDraftDirectory,
 } from '../store/slices/coworkSlice';
 import { setActiveKitIds } from '../store/slices/kitSlice';
 import { setActiveSkillIds } from '../store/slices/skillSlice';
@@ -16,7 +16,7 @@ export function captureImageCreationDraft() {
   const key = ImageCreation.HomeDraft;
   return {
     owner: state.auth.ownerAccountKey, generation: state.auth.accountGeneration,
-    agentId: state.agent.currentAgentId,
+    agentId: state.agent.currentAgentId, homeDirectory: state.cowork.homeDraftDirectory,
     prompt: state.cowork.draftPrompts[key] ?? '',
     attachments: state.cowork.draftAttachments[key] ?? [],
     snippets: state.cowork.draftSelectedTextSnippets[key] ?? [],
@@ -94,6 +94,7 @@ export function restoreImageCreationDraft(backup: ImageCreationDraftBackup): boo
   agentService.switchAgent(backup.agentId);
   store.dispatch(setDraftPrompt({ sessionId: draftKey, draft: backup.prompt }));
   store.dispatch(setDraftAttachments({ draftKey, attachments: backup.attachments }));
+  store.dispatch(setHomeDraftDirectory(backup.homeDirectory));
   store.dispatch(setDraftSelectedTextSnippets({ draftKey, snippets: backup.snippets }));
   store.dispatch(setDraftBrowserAnnotationBatches({ draftKey, batches: backup.annotations }));
   store.dispatch(setDraftKitIds({ draftKey, kitIds: backup.kitIds }));

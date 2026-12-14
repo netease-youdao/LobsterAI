@@ -49,7 +49,7 @@ import {
   selectIsStreaming,
   selectSessionNavigationTargetId,
 } from '../../store/selectors/coworkSelectors';
-import { addMessage, setCurrentSession, setDraftCollaborationMode, setDraftKitIds, setDraftSkillIds, setStreaming, updateSessionGoal, updateSessionStatus } from '../../store/slices/coworkSlice';
+import { addMessage, setCurrentSession, setDraftCollaborationMode, setDraftKitIds, setDraftSkillIds, setHomeDraftDirectory, setStreaming, updateSessionGoal, updateSessionStatus } from '../../store/slices/coworkSlice';
 import { clearActiveKits } from '../../store/slices/kitSlice';
 import { clearSelection, selectAction, setActions } from '../../store/slices/quickActionSlice';
 import { clearActiveSkills, setActiveSkillIds } from '../../store/slices/skillSlice';
@@ -1258,7 +1258,11 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                       size={homePanel.isArtifactPanelExpanded ? 'compact' : 'large'}
                       workingDirectory={currentAgentWorkingDirectory}
                       onWorkingDirectoryChange={async (dir: string) => {
-                        await agentService.updateAgent(currentAgentId, { workingDirectory: dir });
+                        if (store.getState().cowork.homeDraftDirectory?.agentId === currentAgentId) {
+                          dispatch(setHomeDraftDirectory({ agentId: currentAgentId, cwd: dir }));
+                        } else {
+                          await agentService.updateAgent(currentAgentId, { workingDirectory: dir });
+                        }
                       }}
                       showFolderSelector={true}
                       showModelSelector={true}

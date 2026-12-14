@@ -27,6 +27,7 @@
 
 const launchHeadlessBrowser = require('./launchHeadlessBrowser');
 const path = require('path');
+const { fileURLToPath, pathToFileURL } = require('node:url');
 const sharp = require('sharp');
 
 const PT_PER_PX = 0.75;
@@ -120,8 +121,8 @@ function validateTextBoxPosition(slideData, bodyDimensions) {
 // Helper: Add background to slide
 async function addBackground(slideData, targetSlide, tmpDir) {
   if (slideData.background.type === 'image' && slideData.background.path) {
-    let imagePath = slideData.background.path.startsWith('file://')
-      ? slideData.background.path.replace('file://', '')
+    const imagePath = slideData.background.path.startsWith('file://')
+      ? fileURLToPath(slideData.background.path)
       : slideData.background.path;
     targetSlide.background = { path: imagePath };
   } else if (slideData.background.type === 'color' && slideData.background.value) {
@@ -133,9 +134,11 @@ async function addBackground(slideData, targetSlide, tmpDir) {
 function addElements(slideData, targetSlide, pres) {
   for (const el of slideData.elements) {
     if (el.type === 'image') {
-      let imagePath = el.src.startsWith('file://') ? el.src.replace('file://', '') : el.src;
+      const imagePath = el.src.startsWith('file://') ? fileURLToPath(el.src) : el.src;
       targetSlide.addImage({
         path: imagePath,
+        // The writer otherwise uses the absolute source path as the picture description.
+        altText: el.alt || 'Illustration',
         x: el.position.x,
         y: el.position.y,
         w: el.position.w,
@@ -581,6 +584,7 @@ async function extractSlideData(page) {
           elements.push({
             type: 'image',
             src: el.src,
+            alt: el.alt.trim(),
             position: {
               x: pxToInch(rect.left),
               y: pxToInch(rect.top),
@@ -915,7 +919,7 @@ async function html2pptx(htmlFile, pres, options = {}) {
         console.log(`Browser console: ${msg.text()}`);
       });
 
-      await page.goto(`file://${filePath}`);
+      await page.goto(pathToFileURL(filePath).href);
 
       bodyDimensions = await getBodyDimensions(page);
 

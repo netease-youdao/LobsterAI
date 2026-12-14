@@ -24,6 +24,21 @@ for f in (root/'LobsterAI').rglob('*.swift'):
   s=s.replace('@Environment(\\.accessibilityReduceMotion) private var reduceMotion',
       'private var reduceMotion: Bool { ProcessInfo.processInfo.arguments.contains("--reduced-motion") || UIAccessibility.isReduceMotionEnabled }')
  f.write_text(s)
+f=root/'LobsterAI/Cloud/CloudWorkspace.swift'
+f.write_text(f.read_text()+"""
+extension CloudWorkspace {
+    func seedCloudSharingReview(key: String) {
+        preferenceKey = "review.cloudSharing." + key
+        isCloud = true
+        capabilities = try! JSONDecoder().decode(CloudCapabilities.self, from: Data(
+            #"{"environmentId":"fixture","protocolVersions":[1],"admission":{"available":true},"features":{"mainAgent":true}}"#.utf8))
+        let catalog = try! JSONDecoder().decode(CloudCatalog.self, from: Data(
+            #"{"catalogVersion":"1","executionModes":[{"executionMode":"standard","models":[{"modelRef":"ds","version":"1","displayName":"DeepSeek-V4.1-Flash"}]}]}"#.utf8))
+        apply(catalog)
+        discovery = .ready
+    }
+}
+""")
 f=root/'LobsterAI/Remote/RemoteSessionsViewModel.swift'
 f.write_text(f.read_text()+Path(__file__).with_name('Fixture.swift').read_text())
 shutil.copy(Path(__file__).with_name('Harness.swift'),root)

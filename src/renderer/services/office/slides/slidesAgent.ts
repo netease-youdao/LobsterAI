@@ -1,3 +1,7 @@
+// The agent can edit in the background before the lazy file editor mounts.
+// Load its layout rules before measuring the transaction's offscreen slides.
+import '../../../components/artifacts/renderers/office/slides/slidesEditor.css';
+
 import { OfficeFileError } from '../../../../shared/office/core/officeFile';
 import { SLIDES_EDITOR } from '../../../../shared/office/editors';
 import { SlidesAgentTool } from '../../../../shared/office/slides/slidesAgent';

@@ -443,6 +443,34 @@ final class RemoteDeviceModelsTests: XCTestCase {
         }
     }
 
+    func testDeviceHistoryCountsNeverGrantAccessOrBlockAnOtherwiseReadyTask() throws {
+        let summary = RemoteHistorySummary(syncing: 3, partial: 1, blocked: 1)
+        var device = Self.device(id: "ready", readable: true, control: true, syncStatus: "error",
+                                 capabilities: ["session.create"])
+        XCTAssertNil(device.historyStatusLabel)
+        device.historySummary = summary
+        let roundTrip = try JSONDecoder().decode(RemoteDesktopDevice.self, from: JSONEncoder().encode(device))
+        XCTAssertEqual(roundTrip.historyStatusLabel, L10n.text("history.progress.both", 3, 2))
+        XCTAssertTrue(roundTrip.isAvailableForHomeTask)
+        var revoked = Self.device(id: "revoked", readable: false)
+        revoked.historySummary = summary
+        XCTAssertNil(revoked.historyStatusLabel)
+        XCTAssertFalse(revoked.isAvailableForHomeTask)
+        XCTAssertFalse(revoked.hasHistoryStatus)
+        var dto = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(device)) as? [String: Any])
+        for invalid: Any in [["partial": 1], "future", ["partial": -1, "blocked": 0, "syncing": 0]] {
+            dto["historySummary"] = invalid
+            let fallback = try JSONDecoder().decode(RemoteDesktopDevice.self, from: JSONSerialization.data(withJSONObject: dto))
+            XCTAssertFalse(fallback.hasHistoryStatus)
+            XCTAssertNil(fallback.historyStatusLabel)
+            XCTAssertTrue(fallback.isAvailableForHomeTask)
+            XCTAssertEqual(fallback.syncStatus, "error")
+        }
+        XCTAssertEqual(RemoteHistorySummary(syncing: 1, partial: 0, blocked: 0).label, L10n.text("history.progress.syncingOne"))
+        XCTAssertNil(RemoteHistorySummary(syncing: -1, partial: 1, blocked: 0).label)
+        XCTAssertNil(RemoteHistorySummary(syncing: 0, partial: 0, blocked: 0).label)
+    }
+
     private static func device(id: String, readable: Bool,
                                connectionStatus: String = "online", remoteEnabled: Bool = true,
                                blockReason: String? = nil, control: Bool = false,

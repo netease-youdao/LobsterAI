@@ -114,17 +114,24 @@ import {
   AgentBrowserPartition,
   AgentBrowserToolPhase,
   BrowserDisplayMode,
+  defaultBrowserWebAccessConfig,
 } from '../../shared/browserWebAccess/constants';
+import { XLoginAction, XLoginPhase } from '../../shared/browserWebAccess/xLogin';
+import { XSite } from '../browserXLogin/chromeLoginWindow';
+import { XLoginSession } from '../browserXLogin/xLoginSession';
 import {
   AgentBrowserHost,
   BrowserCdpCommand,
   BrowserMcpTool,
   BrowserWindowOpenAction,
   CHROME_USER_AGENT_URL_PATTERNS,
+  forwardDshBrowserToolStart,
   getDshBrowserToolStart,
   toChromeUserAgent,
 } from './agentBrowserHost';
 import {
+  AGENT_BROWSER_HIBERNATE_MIN_IDLE_MS,
+  AGENT_BROWSER_HIBERNATE_SWEEP_INTERVAL_MS,
   AGENT_BROWSER_MAX_PAGES,
   AGENT_BROWSER_RECLAIM_MIN_IDLE_MS,
 } from './agentBrowserPageRetention';
@@ -398,6 +405,24 @@ describe('AgentBrowserHost popup navigation', () => {
     expect(host.getState().tabs).toEqual([]);
   });
 
+  test('offers an explicit Chrome sign-in for X without launching Chrome from a popup or replaying its URL', async () => {
+    const host = createHost({ createXLogin: deps => new XLoginSession('/fixture/isolated', deps) });
+    await host.navigate('https://x.com/i/jf/onboarding/web?mode=login');
+    const page = electronMocks.webContentsInstances[0];
+    const popup = getPopupResponse(page, { url: XSite.Google + '/gsi/select?state=private' });
+    expect(popup.action).toBe(BrowserWindowOpenAction.Deny);
+    expect(host.getState().xLogin).toEqual({ pageId: 1, phase: XLoginPhase.Requested });
+    expect(JSON.stringify(host.getState())).not.toContain('private');
+    expect(await host.handleXLogin({ pageId: 1, action: XLoginAction.Open })).toBe(false);
+    await host.newPage();
+    expect(host.getState().xLogin).toBeUndefined();
+    expect(await host.handleXLogin({ pageId: 1, action: XLoginAction.Continue })).toBe(false);
+    await host.navigate('https://example.com/');
+    expect(getPopupResponse(electronMocks.webContentsInstances[1], { url: XSite.Google }).action)
+      .toBe(BrowserWindowOpenAction.Allow);
+    await host.dispose();
+  });
+
   test('adopts the native popup without replaying its navigation', async () => {
     const host = createHost();
     await host.newPage();
@@ -496,7 +521,7 @@ describe('AgentBrowserHost popup navigation', () => {
     );
   });
 
-  test('removes a closed popup view and returns to its opener instead of an unrelated tab', async () => {
+  test.each([true, false])('returns to the opener when a popup closes (contents cleared first: %s)', async cleared => {
     const mainWindow = {
       isVisible: () => true,
       isDestroyed: () => false,
@@ -511,11 +536,36 @@ describe('AgentBrowserHost popup navigation', () => {
     const popup = adoptPopup(getPopupResponse(electronMocks.webContentsInstances[0]));
     const popupView = mainWindow.contentView.addChildView.mock.calls.at(-1)?.[0];
 
+    if (cleared) Object.defineProperty(popupView, 'webContents', { value: undefined });
     popup.emit('destroyed');
 
     expect(mainWindow.contentView.removeChildView).toHaveBeenCalledWith(popupView);
     expect(host.getState().tabs.map(tab => tab.pageId)).toEqual([1, 2]);
     expect(host.getState().selectedPageId).toBe(1);
+    expect(popup.close).not.toHaveBeenCalled();
+    await host.dispose();
+  });
+
+  test('keeps an idle opener alive until its younger popup can hibernate', async () => {
+    vi.useFakeTimers();
+    const host = createHost();
+    try {
+      await host.newPage();
+      const [opener] = electronMocks.webContentsInstances;
+      vi.advanceTimersByTime(AGENT_BROWSER_HIBERNATE_SWEEP_INTERVAL_MS);
+      const popup = adoptPopup(getPopupResponse(opener));
+      vi.advanceTimersByTime(AGENT_BROWSER_HIBERNATE_MIN_IDLE_MS - AGENT_BROWSER_HIBERNATE_SWEEP_INTERVAL_MS);
+      expect(opener.close).not.toHaveBeenCalled();
+      expect(popup.close).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(2 * AGENT_BROWSER_HIBERNATE_SWEEP_INTERVAL_MS);
+      expect(popup.close).toHaveBeenCalledOnce();
+      expect(opener.close).toHaveBeenCalledOnce();
+      expect(popup.close.mock.invocationCallOrder[0]).toBeLessThan(opener.close.mock.invocationCallOrder[0]);
+      expect(host.getState().tabs).toHaveLength(2);
+    } finally {
+      await host.dispose();
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -550,6 +600,38 @@ describe('AgentBrowserHost OpenClaw browser baseline', () => {
     expect(getDshBrowserToolStart('task-b', 'mcp__another-browser__take_snapshot')).toBeUndefined();
     expect(getDshBrowserToolStart('task-b', AgentBrowserMcpToolPrefix + BrowserMcpTool.TakeScreenshot, { pageId: 7 }))
       .toMatchObject({ action: BrowserMcpTool.TakeScreenshot, targetId: undefined });
+  });
+
+  test('isolates panel failures from message delivery and ignores replayed browser calls', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const handleToolEvent = vi.fn(() => { throw new Error('view disappeared'); });
+    const host = vi.fn(() => ({ handleToolEvent }));
+    const metadata = { toolName: AgentBrowserMcpToolPrefix + BrowserMcpTool.ListPages };
+    const config = () => defaultBrowserWebAccessConfig;
+    forwardDshBrowserToolStart('task', metadata, config, host);
+    expect(handleToolEvent).toHaveBeenCalledOnce();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('browser panel'), expect.any(Error));
+    forwardDshBrowserToolStart('task', metadata, config, () => { throw new Error('host unavailable'); });
+    forwardDshBrowserToolStart('task', metadata, () => { throw new Error('config unavailable'); }, host);
+    expect(warn).toHaveBeenCalledTimes(3);
+
+    for (const dshSessionId of ['session-a', 'dsh:session-a']) {
+      forwardDshBrowserToolStart('task', { ...metadata, dshSessionId, isDshReplay: true }, config, host);
+    }
+    forwardDshBrowserToolStart('task', metadata, () => ({ ...config(), displayMode: BrowserDisplayMode.External }), host);
+    forwardDshBrowserToolStart('task', { toolName: 'other' }, config, host);
+    expect(host).toHaveBeenCalledOnce();
+    forwardDshBrowserToolStart('task', { ...metadata, dshSessionId: 'session-a' }, config, host);
+    expect(handleToolEvent).toHaveBeenCalledTimes(2);
+  });
+
+  test('a failed panel notification never converts successful navigation into a tool failure', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const host = createHost({ emitState: () => { throw new Error('window closed'); } });
+    const result = await host.handleToolRequest({ tool: BrowserMcpTool.NewPage, args: { url: 'https://example.com' } });
+    expect(result.isError).not.toBe(true);
+    expect(electronMocks.webContentsInstances[0].loadURL).toHaveBeenCalledOnce();
+    await host.dispose();
   });
 
   test('navigates the selected tab back and waits for the main frame', async () => {
@@ -1325,6 +1407,68 @@ describe('AgentBrowserHost background page limit', () => {
 });
 
 describe('AgentBrowserHost idle tab hibernation', () => {
+  test('one page failing to snapshot does not block the rest of the sweep or the next sweep', async () => {
+    vi.useFakeTimers();
+    const host = createHost();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await host.newPage();
+      await host.newPage();
+      const [first, second] = electronMocks.webContentsInstances;
+      first.getTitle.mockImplementationOnce(() => { throw new Error('view unavailable'); });
+      vi.advanceTimersByTime(AGENT_BROWSER_HIBERNATE_MIN_IDLE_MS);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('hibernate'), 1, expect.any(Error));
+      expect(first.close).not.toHaveBeenCalled();
+      expect(second.close).toHaveBeenCalledOnce();
+      vi.advanceTimersByTime(AGENT_BROWSER_HIBERNATE_MIN_IDLE_MS);
+      expect(first.close).toHaveBeenCalledOnce();
+      expect(second.close).toHaveBeenCalledOnce();
+    } finally {
+      await host.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  test('sweeps a missing WebContents without losing a healthy tab or blocking subsequent tools', async () => {
+    vi.useFakeTimers();
+    const host = createHost();
+    try {
+      await host.newPage();
+      await host.navigate('https://example.com/keep');
+      await host.newPage();
+      const [healthy, lost] = electronMocks.webContentsInstances;
+      Object.defineProperty(electronMocks.viewInstances[1], 'webContents', { value: undefined });
+      vi.advanceTimersByTime(AGENT_BROWSER_HIBERNATE_MIN_IDLE_MS);
+      expect(healthy.close).toHaveBeenCalledOnce();
+      expect(lost.close).not.toHaveBeenCalled();
+      expect(host.getState()).toMatchObject({ selectedPageId: 1, tabs: [{ url: 'https://example.com/keep' }] });
+      const list = await host.handleToolRequest({ tool: BrowserMcpTool.ListPages, args: {} });
+      expect(list.structuredContent).toEqual({ pages: [{ id: 1, url: 'https://example.com/keep', selected: true }] });
+      const created = await host.handleToolRequest({ tool: BrowserMcpTool.NewPage, args: { url: 'https://example.com/new' } });
+      expect(created.isError).not.toBe(true);
+      lost.emit('destroyed');
+      expect(host.getState().tabs.map(tab => tab.pageId)).toEqual([1, 3]);
+    } finally {
+      await host.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  test('removes stale pages on read and shutdown even without a destroyed event', async () => {
+    const host = createHost();
+    await host.newPage();
+    electronMocks.webContentsInstances[0].isDestroyed.mockReturnValue(true);
+    expect(host.getState().tabs).toEqual([]);
+    await host.handleToolRequest({ tool: BrowserMcpTool.ListPages, args: {} });
+    Object.defineProperty(electronMocks.viewInstances[1], 'webContents', { value: undefined });
+    const list = await host.handleToolRequest({ tool: BrowserMcpTool.ListPages, args: {} });
+    expect(list.structuredContent).toMatchObject({ pages: [{ id: 3 }] });
+    expect(() => host.selectPage(2)).toThrow(/does not exist/);
+    Object.defineProperty(electronMocks.viewInstances[2], 'webContents', { value: undefined });
+    await host.dispose();
+    expect(electronMocks.flushStore).toHaveBeenCalledOnce();
+  });
+
   test('hibernates detached idle tabs (including retained tabs) and transparently wakes on re-attach or tool call', async () => {
     vi.useFakeTimers();
     try {
@@ -1372,6 +1516,8 @@ describe('AgentBrowserHost idle tab hibernation', () => {
       await Promise.resolve();
       await Promise.resolve();
       expect(electronMocks.webContentsInstances).toHaveLength(2);
+      initialWebContents.emit('destroyed');
+      expect(host.getState().selectedPageId).toBe(1);
       expect(electronMocks.webContentsInstances[1].navigationHistory.restore).toHaveBeenCalledWith({
         entries: [
           { url: 'https://example.com/previous', title: 'Previous' },

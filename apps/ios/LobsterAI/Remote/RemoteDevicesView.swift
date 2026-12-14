@@ -1004,6 +1004,7 @@ final class RemoteDevicesViewModel: ObservableObject {
         case "offline": return .offline
         case "online":
             if device.hasReadAccess {
+                if device.hasHistoryStatus { return .available }
                 switch syncDisplay.status(for: device) {
                 case "syncing": return .syncing
                 case "stale": return .stale
@@ -2145,6 +2146,12 @@ private struct RemoteDeviceRow: View {
                         .lobsterFont(.caption)
                         .foregroundColor(statusTextColor)
                         .fixedSize(horizontal: false, vertical: true)
+                    if state == .available, let progress = device.historyStatusLabel {
+                        Text(progress)
+                            .lobsterFont(.caption)
+                            .foregroundColor(LobsterTheme.Colors.catalogSecondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityElement(children: .combine)
@@ -2518,6 +2525,9 @@ private struct RemoteDeviceRow: View {
         }
         switch state {
         case .available, .stale:
+            if device.hasHistoryStatus, device.isAvailableForHomeTask {
+                return L10n.text("devices.history.ready")
+            }
             return L10n.text(device.isSyncOnly ? "devices.status.syncOnly" : "devices.status.ready")
         case .syncing:
             return L10n.text("devices.status.syncing")

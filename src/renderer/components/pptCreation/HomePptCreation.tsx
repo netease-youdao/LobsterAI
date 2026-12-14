@@ -2,9 +2,11 @@ import { ArrowRightIcon, ChevronUpIcon, XMarkIcon } from '@heroicons/react/24/ou
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
-import { PptCreation, type PptExample } from '../../../shared/pptCreation/constants';
+import { PptCreation, type PptExample, PptExampleMode, PptWorkflow } from '../../../shared/pptCreation/constants';
+import { libraryCopy } from '../../../shared/pptCreation/libraryCopy';
 import { i18nService } from '../../services/i18n';
 import { type PptDraftOptions, preparePptCreationDraft } from '../../services/pptCreationDraft';
+import { TemplateSelection } from '../../services/pptTemplateSelection';
 import type { RootState } from '../../store';
 import Modal from '../common/Modal';
 import { CoworkUiEvent } from '../cowork/constants';
@@ -68,10 +70,24 @@ export default function HomePptCreation({ active, embedded = false, browseAllTri
     } finally { if (mounted.current && preparation.current === request) setBusy(false); }
   };
   const openExample = (example: PptExample) => { setExampleState(undefined); setCoverSession(undefined); setCoverSeed(undefined); setSelected(example); };
+  const libraryEntry = () => {
+    const { zh, en } = libraryCopy;
+    openExample({
+      id: TemplateSelection.Entry, defaultMode: PptExampleMode.Guided, defaultWorkflow: PptWorkflow.Generate,
+      title: { zh: zh.pptTemplates, en: en.pptTemplates }, description: { zh: zh.pptScenarioHint, en: en.pptScenarioHint },
+      prompt: { zh: zh.pptLibraryPrompt, en: en.pptLibraryPrompt }, customPrompt: { zh: zh.pptLibraryPrompt, en: en.pptLibraryPrompt },
+      materials: [], previews: [], slideCount: 10, modelName: '', requiresMaterial: true,
+    });
+  };
+  const libraryButton = <button type="button" disabled={busy} onClick={libraryEntry}
+    className="mb-3 inline-flex rounded-lg bg-primary-muted px-3 py-2 text-xs font-medium text-primary hover:underline">
+    {t('pptTemplates')}
+  </button>;
   const gallery = (full = false) => catalog && <PptExampleGallery examples={catalog.examples} full={full} busy={busy} onSelect={openExample} />;
   return <>
     {active && catalog?.enabled ? (
       embedded ? <div data-ppt-creation-home className="w-full">
+        {libraryButton}
         {gallery()}
         {busy && <p role="status" className="mt-3 text-xs text-secondary">{t('pptCreationPreparing')}</p>}
       </div> : <section data-ppt-creation-home className="mt-6 w-full animate-fade-in-up pb-4 motion-reduce:animate-none" aria-labelledby="ppt-home-title">
@@ -79,6 +95,7 @@ export default function HomePptCreation({ active, embedded = false, browseAllTri
           <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1"><h2 id="ppt-home-title" className="text-sm font-semibold text-foreground">{t('pptCreationHeading')}</h2><p className="text-xs leading-5 text-foreground/65">{t('pptCreationGalleryHint')}</p></div>
           <button type="button" className="flex min-h-9 shrink-0 items-center gap-1.5 rounded-lg px-2 text-xs text-foreground/70 transition-colors hover:bg-surface-raised hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary" onClick={() => setShowAll(true)}>{t('pptCreationMore')}<ArrowRightIcon aria-hidden="true" className="h-3.5 w-3.5" /></button>
         </div>
+        {libraryButton}
         {gallery()}
         {busy && <p role="status" className="mt-3 text-xs text-secondary">{t('pptCreationPreparing')}</p>}
         <div className="mt-1 flex justify-end text-xs leading-5 text-secondary">

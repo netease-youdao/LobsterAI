@@ -576,7 +576,8 @@ final class RemoteSessionsViewModel: ObservableObject {
         RemoteSyncDiagnostics.record("snapshot_retry_fired")
         self.rebuildSnapshot(
             sessionId: key.sessionId, generation: key.generation,
-            resubscribe: intent.resubscribe, preservingHistory: intent.preservingHistory
+            resubscribe: intent.resubscribe, preservingHistory: intent.preservingHistory,
+            silent: intent.silent
         )
     }
     // In-memory only: cached cursors may have been produced by read-view.
@@ -625,6 +626,7 @@ final class RemoteSessionsViewModel: ObservableObject {
     private var historyPageIsCommitting = false
     private var pendingHistoryPage: (() -> Void)?
     private var historyPageInFlight = false
+    private var lastHistoryHint: (session: String, time: Date)?
     private var historyPagination = RemoteHistoryPagination()
     private var historyContinuation: DispatchWorkItem?
     private var isApplyingEvent = false
@@ -1553,6 +1555,13 @@ final class RemoteSessionsViewModel: ObservableObject {
                 self.observeReadState(fetched, serverTime: page.lastPage.serverTime)
                 self.historyAgentFilters.observe(fetched)
                 self.drawerAgentFilters.observe(fetched)
+                if !more && page.nextCursor == nil {
+                    self.pruneDeletedHistoricalAgents(
+                        usingCompleteSessions: page.items,
+                        scope: targetScope,
+                        readableDeviceIds: Set(self.devices.filter(\.hasReadAccess).map(\.deviceId))
+                    )
+                }
                 if !more { self.refreshActiveAgentSpaceIfNeeded() }
                 self.refreshDetailIfCatalogIsAhead(fetched)
                 self.recentNetworkPublishedGeneration = generation
@@ -1859,8 +1868,24 @@ final class RemoteSessionsViewModel: ObservableObject {
                 self.store.saveSessionSummaries(fetched, scope: context.scope, completion: nil)
                 self.observeReadState(fetched, serverTime: page.lastPage.serverTime)
                 self.locallyCreatedSessionIDs.subtract(fetched.map(\.sessionId))
-                self.drawerAgentSessions[agentId] = page.items
-                self.drawerAgentCursors[agentId] = page.nextCursor
+                if replacesPage, page.items.isEmpty, page.nextCursor == nil,
+                   let catalog = self.agentCatalogs[device.deviceId],
+                   catalog.syncStatus == "ready",
+                   !catalog.items.contains(where: { $0.agentId == agentId }),
+                   self.pendingDrawerSessions(for: agentId, on: device, defaultAgentId: defaultID).isEmpty {
+                    self.drawerAgentFilters.removeAgents([agentId], on: device.deviceId)
+                    self.historyAgentFilters.removeAgents([agentId], on: device.deviceId)
+                    self.drawerAgentSessions.removeValue(forKey: agentId)
+                    self.drawerAgentCursors.removeValue(forKey: agentId)
+                    self.drawerAgentErrors.removeValue(forKey: agentId)
+                    self.drawerAgentRefreshNeeded.remove(agentId)
+                    if self.activeAgentSpaceID == agentId {
+                        self.activeAgentSpaceID = nil
+                    }
+                } else {
+                    self.drawerAgentSessions[agentId] = page.items
+                    self.drawerAgentCursors[agentId] = page.nextCursor
+                }
             case .failure(let error):
                 self.drawerAgentErrors[agentId] = Self.message(for: error)
             }
@@ -1968,7 +1993,11 @@ final class RemoteSessionsViewModel: ObservableObject {
             drawerAgentCursors = drawerAgentCursors.filter { validIDs.contains($0.key) }
             drawerAgentErrors = drawerAgentErrors.filter { validIDs.contains($0.key) }
         }
-        guard let activeAgentSpaceID, validIDs.contains(activeAgentSpaceID) else { return }
+        guard let activeAgentSpaceID else { return }
+        guard validIDs.contains(activeAgentSpaceID) else {
+            self.activeAgentSpaceID = nil
+            return
+        }
         if drawerAgentDeviceID != device.deviceId {
             drawerAgentGeneration += 1
             loadingDrawerAgentIDs = []
@@ -2784,6 +2813,13 @@ final class RemoteSessionsViewModel: ObservableObject {
                 if changed {
                     self.agentCatalogs[device.deviceId] = catalog
                 }
+                if catalog.syncStatus == "ready", let previousAgentIDs {
+                    let catalogIDs = Set(catalog.items.map(\.agentId))
+                    let removedIDs = Set(previousAgentIDs).subtracting(catalogIDs)
+                    if !removedIDs.isEmpty {
+                        self.pruneRemovedAgents(removedIDs, on: device, catalog: catalog, scope: scope)
+                    }
+                }
                 if self.selectedCreateDevice?.deviceId == device.deviceId,
                    previousAgentIDs != catalog.items.map(\.agentId) || self.activeAgentSpaceID != nil {
                     self.refreshActiveAgentSpaceIfNeeded()
@@ -2794,6 +2830,67 @@ final class RemoteSessionsViewModel: ObservableObject {
                 if changed {
                     self.agentStore.saveAgentCatalog(catalog, scope: scope)
                 }
+            }
+        }
+    }
+
+    private func pruneRemovedAgents(
+        _ removedIDs: Set<String>,
+        on device: RemoteDesktopDevice,
+        catalog: RemoteAgentCatalog,
+        scope: RemoteOwnerScope
+    ) {
+        guard !removedIDs.isEmpty else { return }
+        drawerAgentFilters.removeAgents(removedIDs, on: device.deviceId)
+        historyAgentFilters.removeAgents(removedIDs, on: device.deviceId)
+        if drawerAgentDeviceID == device.deviceId {
+            for id in removedIDs {
+                drawerAgentSessions.removeValue(forKey: id)
+                drawerAgentCursors.removeValue(forKey: id)
+                drawerAgentErrors.removeValue(forKey: id)
+                drawerAgentRefreshNeeded.remove(id)
+            }
+        }
+        if let selectedId = selectedAgentIds[device.deviceId], removedIDs.contains(selectedId) {
+            selectedAgentIds.removeValue(forKey: device.deviceId)
+            agentStore.saveSelectedAgentId(catalog.defaultAgentId, deviceId: device.deviceId, scope: scope)
+        }
+        if selectedDeviceId == device.deviceId,
+           let filterId = selectedAgentFilterId,
+           removedIDs.contains(filterId) {
+            selectedAgentFilterId = nil
+        }
+    }
+
+    /// When a complete, unfiltered session list is loaded for a computer whose Agent catalog
+    /// is ready, any retained historical Agent with zero remaining sessions is gone and can be pruned.
+    private func pruneDeletedHistoricalAgents(
+        usingCompleteSessions items: [RemoteSessionSummary],
+        scope: RecentSessionsScope,
+        readableDeviceIds: Set<String>
+    ) {
+        let coveredDeviceIds: [String]
+        switch scope {
+        case .device(let deviceId):
+            coveredDeviceIds = readableDeviceIds.contains(deviceId) ? [deviceId] : []
+        case .allReadable:
+            coveredDeviceIds = Array(readableDeviceIds)
+        }
+        for deviceId in coveredDeviceIds {
+            guard let catalog = agentCatalogs[deviceId], catalog.syncStatus == "ready" else { continue }
+            var allowedIDs = Set(catalog.items.map(\.agentId))
+            for session in items where session.deviceId == deviceId {
+                if let agentId = session.agent?.agentId {
+                    allowedIDs.insert(agentId)
+                }
+            }
+            drawerAgentFilters.retainAgents(allowedIDs, on: deviceId)
+            historyAgentFilters.retainAgents(allowedIDs, on: deviceId)
+            if drawerAgentDeviceID == deviceId {
+                drawerAgentSessions = drawerAgentSessions.filter { allowedIDs.contains($0.key) }
+                drawerAgentCursors = drawerAgentCursors.filter { allowedIDs.contains($0.key) }
+                drawerAgentErrors = drawerAgentErrors.filter { allowedIDs.contains($0.key) }
+                drawerAgentRefreshNeeded = drawerAgentRefreshNeeded.intersection(allowedIDs)
             }
         }
     }
@@ -3115,6 +3212,7 @@ final class RemoteSessionsViewModel: ObservableObject {
     func retryDetail() {
         partialReadBackoff = RemotePartialReadBackoff()
         guard let sessionId = activeSessionId else { return }
+        snapshotRetry.resetRateLimitBudget()
         if isActive, context != nil, isNetworkAvailable {
             errorMessage = nil
             detailErrorCode = nil
@@ -3687,6 +3785,25 @@ final class RemoteSessionsViewModel: ObservableObject {
         return status == 403 || details?.reason == "FILE_ACCESS_DENIED"
     }
 
+    /// A best-effort priority hint never advances the event cursor or replaces the visible transcript.
+    func requestEarlierHistory() {
+        guard isActive, isReadForeground, isNetworkAvailable, !isShowingCachedData, !historyPageInFlight,
+              let context, let cache = detail, activeSessionId == cache.session.sessionId,
+              cache.session.historyCoverage?.state == .syncing,
+              connectionStatus(for: cache.session.deviceId) == "online" else { return }
+        let sessionId = cache.session.sessionId
+        if let last = lastHistoryHint, last.session == sessionId, Date().timeIntervalSince(last.time) < 15 { return }
+        lastHistoryHint = (sessionId, Date())
+        let token = sessionReadRequestGate.token
+        let generation = detailGeneration
+        service.fetchMessages(sessionId: sessionId, beforeCursor: nil, limit: 1, prioritizeHistory: true,
+                              user: context.user, localDevice: context.localDevice) { [weak self] _ in
+            guard let self, self.detailGeneration == generation, self.sessionReadRequestGate.isCurrent(token),
+                  self.activeSessionId == sessionId else { return }
+            self.scheduleDetailRefresh(after: 1.5)
+        }
+    }
+
     @discardableResult
     func loadEarlierMessages() -> Bool {
         startEarlierMessageLoad(automatically: false)
@@ -3713,7 +3830,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         os_log("Remote message history request started; automatic=%{public}@ messages=%{public}ld",
                log: AppLog.renderer, type: .info, automatically ? "true" : "false", cache.messages.count)
         service.fetchMessages(
-            sessionId: sessionId, beforeCursor: cursor,
+            sessionId: sessionId, beforeCursor: cursor, prioritizeHistory: !automatically,
             user: context.user, localDevice: context.localDevice
         ) { [weak self] result in
             guard let self, self.detailGeneration == generation,
@@ -3769,6 +3886,10 @@ final class RemoteSessionsViewModel: ObservableObject {
             guard let self else { return }
             let delay: TimeInterval?
             if published {
+                if page.orderChanged == true {
+                    // Continue before the signed anchor. Reconcile insertions above it without discarding loaded pages.
+                    self.scheduleDetailRefresh(after: 1.5)
+                }
                 let more = self.historyPagination.didLoad(cursor: cursor, next: page.beforeCursor)
                 delay = more ? 0.05 : nil
                 if self.historyPagination.isBlocked {
@@ -7109,7 +7230,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         }
         if snapshotRetry.coalesceIfWaiting(
             for: .init(sessionId: sessionId, generation: generation),
-            intent: .init(resubscribe: resubscribe, preservingHistory: preservingHistory)
+            intent: .init(resubscribe: resubscribe, preservingHistory: preservingHistory, silent: silent)
         ) {
             clearManualRecheckIfNeeded(sessionId: sessionId, notifyIfStillUnavailable: false)
             RemoteSyncDiagnostics.record("snapshot_retry_coalesced")
@@ -7149,12 +7270,14 @@ final class RemoteSessionsViewModel: ObservableObject {
                 self.finishSnapshotRefresh(sessionId: sessionId, generation: generation, didApplySnapshot: false)
                 return
             }
+            if case .success = result { self.snapshotRetry.resetRateLimitBudget() }
             switch result {
             case .failure(let error):
                 if self.approvalReadySessionId != nil { self.approvalReadySessionId = nil }
                 if self.isLoadingDetail { self.isLoadingDetail = false }
                 self.handleDetailFailure(
-                    error, sessionId: sessionId, preservingHistory: preservingHistory
+                    error, sessionId: sessionId, preservingHistory: preservingHistory,
+                    resubscribe: resubscribe || self.snapshotRefreshQueued
                 )
                 self.finishSnapshotRefresh(
                     sessionId: sessionId, generation: generation, didApplySnapshot: false
@@ -7531,6 +7654,9 @@ final class RemoteSessionsViewModel: ObservableObject {
         } else {
             if didApplySnapshot {
                 areSnapshotDependentReadsSuspended = false
+                if let detail, RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: detail) {
+                    detailRefresh.cancelRoutinePoll()
+                }
                 resumeConversationHistoryIfNeeded()
             }
             if didApplySnapshot, refreshArtifactsAfterSnapshot,
@@ -7595,7 +7721,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         let interval = delay ?? runInterval ?? 6
         detailRefresh.request(
             for: .init(sessionId: sessionId, generation: detailGeneration), after: interval,
-            replacingDeadline: replacingDeadline
+            replacingDeadline: replacingDeadline, routine: delay == nil
         )
     }
 
@@ -8219,8 +8345,25 @@ final class RemoteSessionsViewModel: ObservableObject {
     }
 
     private func handleDetailFailure(
-        _ error: Error, sessionId: String, preservingHistory: Bool
+        _ error: Error, sessionId: String, preservingHistory: Bool, resubscribe: Bool = true
     ) {
+        // A throttled refresh does not invalidate an already displayed conversation.
+        // Keep accepting live events and retry only the read, never the command.
+        if case let RemoteAPIError.server(429, code, _, details) = error,
+           code == 47011 || code == -1,
+           details?.retryable != false,
+           !["mobile_connections", "device_reconnect_cooldown", "device_connection_closing"].contains(details?.limitKind ?? ""),
+           let detail, detail.session.sessionId == sessionId, !detail.messages.isEmpty,
+           !isShowingCachedData, detailSynchronizationState == .ready || detailSynchronizationState == .syncing,
+           snapshotRetry.waitForRateLimit(
+               for: .init(sessionId: sessionId, generation: detailGeneration),
+               retryAfterMs: details?.retryAfterMs,
+               intent: .init(resubscribe: resubscribe, preservingHistory: preservingHistory, silent: true)
+           ) {
+            detailRefresh.cancel()
+            RemoteSyncDiagnostics.record("snapshot_rate_limited retry_after_ms=\(details?.retryAfterMs ?? 0)")
+            return
+        }
         let code: Int?
         let details: RemoteErrorDetails?
         if case let RemoteAPIError.server(_, value, _, context) = error {
@@ -8294,7 +8437,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         // The full refresh covers the selected creation computer after revalidating
         // devices. Other currently used computers still need their targeted hints.
         let followedIds = Set([selectedCreateDevice?.deviceId, selectedDeviceId,
-                               detail?.session.deviceId].compactMap { $0 })
+                               drawerAgentDeviceID, detail?.session.deviceId].compactMap { $0 })
         for device in devices where device.hasReadAccess && followedIds.contains(device.deviceId) {
             if plan.fullRefresh && device.deviceId == selectedCreateDevice?.deviceId { continue }
             if plan.agentDeviceIds.contains(device.deviceId) { refreshAgents(on: device) }

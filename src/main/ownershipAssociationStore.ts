@@ -1,7 +1,8 @@
-import type { OwnershipAction, OwnershipBatchScope, OwnershipBatchStatus, OwnershipTargetKind } from '../shared/ownership/constants';
+import { type OwnershipAction, type OwnershipBatchScope, type OwnershipBatchStatus, OwnershipTargetKind } from '../shared/ownership/constants';
 import { RemoteCapability, type RemoteOwner } from '../shared/remote/constants';
 import type { PublicationTarget } from './ownershipPublication';
 import { payloadHash, stableJson } from './remote/canonical';
+import { repairLegacyAutomationOwnership } from './remote/legacyAutomationOwnership';
 import type { RemoteStore } from './remote/remoteStore';
 
 export interface OwnershipManifest {
@@ -82,6 +83,9 @@ export class OwnershipAssociationStore {
        manifest_json,associated_at,remote_admissions_json)
       VALUES (@operation_id,@owner_user_id,@owner_scope_key,@request_id,@commit_request_hash,@manifest_hash,@target_kind,
               @target_id,@manifest_json,@associated_at,@remote_admissions_json)`).run(receipt);
+    if (receipt.target_kind === OwnershipTargetKind.Agent) {
+      repairLegacyAutomationOwnership(this.remote, receipt.target_id);
+    }
   }
 
   findBatch(owner: RemoteOwner, requestId: string): OwnershipBatchReceipt | null {

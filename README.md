@@ -233,10 +233,7 @@ git clone https://github.com/netease-youdao/LobsterAI.git
 cd LobsterAI
 npm install
 
-# First run: build the pinned DSH runtime for the current platform and start Electron
-npm run electron:dev:dsh
-
-# Daily development once vendor/dsh-runtime/current is prepared
+# Check the pinned DSH runtime, rebuild if needed, then start Electron
 npm run electron:dev
 ```
 

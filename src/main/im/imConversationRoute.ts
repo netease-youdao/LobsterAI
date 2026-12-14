@@ -366,7 +366,10 @@ export function resolveImConversationRoute(
   } : undefined;
   if (canResumeClaim && !canResumeClaim()) return null;
   const actor = canResumeClaim ? currentOwner : sourceOwner;
-  if (deps.coworkStore.agentOwnership?.canView(agentId, actor) === false) return null;
+  if (deps.coworkStore.agentOwnership?.canView(agentId, actor) === false) {
+    console.warn(`[ImConversationRoute] Agent access denied platform=${platform} agent=${agentId} sourceBound=${!!sourceOwner}`);
+    return null;
+  }
   if (mappedId) remote?.assertActor(mappedId, actor);
   const differentQQGroup = Boolean(
     existingMapping && groupId && platform === RetainedImPlatform.QQ

@@ -29,6 +29,10 @@ if (!fs.existsSync(targetRuntimeDir)) {
 try {
   const stat = fs.lstatSync(currentRuntimeDir);
   if (stat.isSymbolicLink()) {
+    // Daily development starts should leave an already selected runtime in place.
+    if (path.resolve(runtimeBaseDir, fs.readlinkSync(currentRuntimeDir)) === targetRuntimeDir) {
+      process.exit(0);
+    }
     fs.unlinkSync(currentRuntimeDir);
   } else {
     fs.rmSync(currentRuntimeDir, { recursive: true, force: true });

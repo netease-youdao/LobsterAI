@@ -822,6 +822,50 @@ final class RemoteSessionModelsTests: XCTestCase {
         )
     }
 
+    func testRateLimitedSnapshotHonorsServerWaitAndBoundsSilentRetries() {
+        let key = RemoteSnapshotRetryCoordinator.Key(sessionId: "s", generation: 1)
+        let intent = RemoteSnapshotRetryCoordinator.Intent(resubscribe: false, silent: true)
+        var scheduled: [(TimeInterval, () -> Void)] = []
+        var retries: [RemoteSnapshotRetryCoordinator.Intent] = []
+        let coordinator = RemoteSnapshotRetryCoordinator(
+            schedule: { scheduled.append(($0, $1)) }, retry: { _, intent in retries.append(intent) }
+        )
+        for wait in [nil, 12_000, 0] as [Int?] {
+            XCTAssertTrue(coordinator.waitForRateLimit(for: key, retryAfterMs: wait, intent: intent))
+            XCTAssertTrue(coordinator.coalesceIfWaiting(for: key, intent: intent))
+            scheduled.last?.1()
+        }
+        XCTAssertFalse(coordinator.waitForRateLimit(for: key, retryAfterMs: nil, intent: intent))
+        XCTAssertEqual(scheduled.map { $0.0 }, [2, 12, 8])
+        XCTAssertEqual(retries, [intent, intent, intent])
+        coordinator.resetRateLimitBudget()
+        XCTAssertTrue(coordinator.waitForRateLimit(for: key, retryAfterMs: nil, intent: intent))
+        XCTAssertEqual(scheduled.last?.0, 2)
+        XCTAssertTrue(coordinator.coalesceIfWaiting(for: key, intent: .init(preservingHistory: false)))
+        scheduled.last?.1()
+        XCTAssertEqual(retries.last, .init(preservingHistory: false))
+    }
+
+    func testRateLimitedSnapshotDoesNotCarryRetriesIntoNextSession() {
+        var scheduled: [(TimeInterval, () -> Void)] = []
+        var fired: [RemoteSnapshotRetryCoordinator.Key] = []
+        let coordinator = RemoteSnapshotRetryCoordinator(
+            schedule: { scheduled.append(($0, $1)) }, retry: { key, _ in fired.append(key) }
+        )
+        let first = RemoteSnapshotRetryCoordinator.Key(sessionId: "first", generation: 1)
+        let next = RemoteSnapshotRetryCoordinator.Key(sessionId: "second", generation: 2)
+        XCTAssertTrue(coordinator.waitForRateLimit(for: first, retryAfterMs: nil, intent: .init()))
+        scheduled[0].1()
+        XCTAssertTrue(coordinator.waitForRateLimit(for: first, retryAfterMs: nil, intent: .init()))
+        coordinator.cancel()
+        XCTAssertTrue(coordinator.waitForRateLimit(for: next, retryAfterMs: nil, intent: .init()))
+        XCTAssertEqual(scheduled.map { $0.0 }, [2, 4, 2])
+        scheduled[1].1()
+        XCTAssertTrue(coordinator.isWaiting(for: next))
+        scheduled[2].1()
+        XCTAssertEqual(fired, [first, next])
+    }
+
     func testSnapshotSyncingBurstSharesOneServerRetryDeadline() {
         let key = RemoteSnapshotRetryCoordinator.Key(sessionId: "new-session", generation: 1)
         var scheduled: [(TimeInterval, () -> Void)] = []
@@ -1145,6 +1189,26 @@ final class RemoteSessionModelsTests: XCTestCase {
         )
         filters.observe([legacy])
         XCTAssertEqual(filters.names(on: "first"), ["app": "app"])
+    }
+
+    func testHistoryAgentsRemoveAndRetainPruneDeletedAgentsPerDevice() throws {
+        var filters = RemoteHistoryAgentFilters()
+        filters.observe(try [
+            historySession(device: "first", agent: "main"),
+            historySession(device: "first", agent: "deleted"),
+            historySession(device: "second", agent: "deleted"),
+        ])
+        filters.removeAgents(["deleted"], on: "first")
+        XCTAssertEqual(filters.names(on: "first"), ["main": "main"])
+        XCTAssertEqual(filters.names(on: "second"), ["deleted": "deleted"])
+
+        filters.observe(try [historySession(device: "first", agent: "stale")])
+        filters.retainAgents(["main"], on: "first")
+        XCTAssertEqual(filters.names(on: "first"), ["main": "main"])
+        XCTAssertEqual(filters.names(on: "second"), ["deleted": "deleted"])
+
+        filters.retainAgents([], on: "second")
+        XCTAssertTrue(filters.names(on: "second").isEmpty)
     }
 
     func testSlowPreparationUsesServerValidityBeyondThirtySeconds() throws {
@@ -1570,6 +1634,75 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertTrue(RemoteActivityPresentation.awaitsUpdate(hasPendingInput: false, runStatus: "running", hasStreaming: false))
     }
 
+    func testHistoryCoverageIsAdvisoryAndDoesNotAdvanceReadOrControlState() throws {
+        let original = try Self.snapshot().session
+        var dto = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
+        var proof: [String: Any] = [
+            "state": "verified", "readSeq": original.latestSeq, "verifiedThrough": "9007199254740993",
+            "manifestVersion": String(repeating: "a", count: 64), "inventoryComplete": true,
+            "messages": "120", "tools": "2", "confirmedMessages": "120", "confirmedTools": "2",
+            "gapCount": "0", "desktopOnlyCount": "0"
+        ]
+        func decode() throws -> RemoteSessionSummary {
+            dto["historyCoverage"] = proof
+            return try JSONDecoder().decode(RemoteSessionSummary.self, from: JSONSerialization.data(withJSONObject: dto))
+        }
+        let verified = try decode()
+        XCTAssertEqual(verified.latestSeq, original.latestSeq)
+        XCTAssertEqual(verified.controlVersion, original.controlVersion)
+        XCTAssertNotEqual(original, verified)
+        XCTAssertFalse(original.hasSameContent(as: verified))
+        let coverage = try XCTUnwrap(verified.historyCoverage)
+        XCTAssertTrue(coverage.isVerified)
+        let stored = try JSONDecoder().decode(RemoteSessionSummary.self, from: JSONEncoder().encode(verified))
+        XCTAssertEqual(stored.historyCoverage, coverage)
+        XCTAssertEqual(original.merged(with: verified).historyCoverage, coverage)
+        func label(_ count: Int, seq: String, current: Bool = true, earlier: Bool = false) -> String? {
+            coverage.readingLabel(hasEarlierPage: earlier, loading: false, offline: false,
+                                  currentRead: current, appliedSeq: seq, loaded: count)
+        }
+        XCTAssertEqual(label(120, seq: verified.latestSeq), L10n.text("history.progress.beginning"))
+        XCTAssertNil(label(120, seq: verified.latestSeq, earlier: true))
+        XCTAssertEqual(label(119, seq: verified.latestSeq), L10n.text("history.progress.available"))
+        XCTAssertEqual(label(120, seq: "newer"), L10n.text("history.progress.available"))
+        XCTAssertEqual(label(120, seq: verified.latestSeq, current: false), L10n.text("history.progress.available"))
+        XCTAssertEqual(label(121, seq: verified.latestSeq), L10n.text("history.progress.available"))
+        proof["readSeq"] = "not-a-version"
+        XCTAssertFalse(try XCTUnwrap(decode().historyCoverage).isVerified)
+        proof["readSeq"] = original.latestSeq
+        proof["lastProgressAt"] = "2026-12-12T10:02:00Z"
+        let latest = try decode()
+        proof["lastProgressAt"] = "2026-12-12T10:01:00Z"
+        proof["state"] = "syncing"
+        XCTAssertEqual(try latest.merged(with: decode()).historyCoverage, latest.historyCoverage)
+        proof["state"] = "verified"
+        proof["confirmedMessages"] = "119"
+        XCTAssertFalse(try XCTUnwrap(decode().historyCoverage).isVerified)
+        proof["confirmedMessages"] = "120"
+        proof["desktopOnlyCount"] = "1"
+        XCTAssertFalse(try XCTUnwrap(decode().historyCoverage).isVerified)
+        proof["state"] = "future"
+        XCTAssertNil(try decode().historyCoverage)
+        proof["state"] = "partial"
+        proof["messages"] = [1]
+        XCTAssertNil(try decode().historyCoverage)
+    }
+
+    func testHistoryStatusOnlyReportsRatiosForClosedInventories() throws {
+        var dto: [String: Any] = ["state": "syncing", "messages": "120", "confirmedMessages": "92"]
+        func coverage() throws -> RemoteHistoryCoverage {
+            try JSONDecoder().decode(RemoteHistoryCoverage.self, from: JSONSerialization.data(withJSONObject: dto))
+        }
+        XCTAssertEqual(try coverage().status(offline: false), L10n.text("history.progress.preparing"))
+        dto["inventoryComplete"] = true
+        XCTAssertEqual(try coverage().status(offline: false), L10n.text("history.progress.messages", 92, 120))
+        XCTAssertEqual(try coverage().status(offline: true), L10n.text("history.progress.paused"))
+        dto["confirmedMessages"] = "121"
+        XCTAssertEqual(try coverage().status(offline: false), L10n.text("history.progress.preparing"))
+        dto["state"] = "blocked"
+        XCTAssertEqual(try coverage().status(offline: false), L10n.text("history.progress.blocked"))
+    }
+
     private func statusSummary(localStatus: String? = "completed", run: Any? = NSNull(),
                                controlVersion: String = "1") throws -> RemoteSessionSummary {
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(Self.snapshot().session)) as? [String: Any])
@@ -1720,6 +1853,8 @@ final class RemoteSessionModelsTests: XCTestCase {
         let encoded = try JSONEncoder().encode(summary)
         let original = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         var expected = original
+        // The cache keeps this marker even for a non-fork, so literal title prefixes survive a round trip.
+        expected["isForked"] = false
         // Existing synthesized Run encoding omits nil optionals.
         var run = try XCTUnwrap(expected["run"] as? [String: Any])
         run.removeValue(forKey: "finishedAt"); run.removeValue(forKey: "error")
@@ -3456,6 +3591,57 @@ final class RemoteSessionModelsTests: XCTestCase {
         clock.jobs[1].fire()
         clock.jobs[1].fire()
         XCTAssertEqual(fired, [key])
+    }
+
+    func testDetailRefreshKeepsFallbackUntilCurrentTurnHasAVisibleAnswer() throws {
+        let snapshot = try Self.snapshot()
+        var cache = RemoteSessionCache.projectedSnapshot(snapshot, preservingHistoryFrom: nil, storageEpoch: 0)
+        let run = RemoteSessionRun(runId: "second", status: "succeeded", statusVersion: "2",
+                                   startedAt: nil, finishedAt: nil, error: nil)
+        cache.session = cache.session.replacing(run: run, controlVersion: "2")
+        func item(_ id: String, runId: String = "second", role: String = "assistant",
+                  type: String = "markdown") throws -> RemoteMessageItem {
+            try JSONDecoder().decode(RemoteMessageItem.self, from: Data("""
+            {"messageId":"\(id)","ordinal":"\(id)","revision":"1","runId":"\(runId)",
+             "role":"\(role)","status":"complete","createdAt":"","contentState":"complete",
+             "blocks":[{"type":"\(type)","text":"Done"}],"preview":""}
+            """.utf8))
+        }
+        cache.messages = [try item("1", runId: "first")]
+        XCTAssertFalse(RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: cache))
+        cache.messages.append(try item("2", role: "user"))
+        XCTAssertFalse(RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: cache))
+        cache.messages.append(try item("3", type: "tool_input"))
+        XCTAssertFalse(RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: cache))
+        cache.messages.append(try item("4", role: "tool", type: "tool_output"))
+        XCTAssertFalse(RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: cache))
+        cache.messages.append(try item("5"))
+        XCTAssertTrue(RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: cache))
+        cache.lastAppliedSeq = "9"
+        XCTAssertFalse(RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: cache))
+    }
+
+    func testCompletedTurnCancelsOnlyRoutineRefreshAndKeepsCoalescedHints() {
+        let clock = DetailRefreshClock()
+        let key = RemoteDetailRefreshScheduler.Key(sessionId: "s", generation: 1)
+        var fired = 0
+        let scheduler = clock.scheduler { _ in fired += 1 }
+        scheduler.request(for: key, after: 6, routine: true)
+        scheduler.cancelRoutinePoll()
+        clock.jobs[0].fire()
+        XCTAssertEqual(fired, 0)
+
+        scheduler.request(for: key, after: 6, routine: true)
+        scheduler.request(for: key, after: 10)
+        scheduler.cancelRoutinePoll()
+        clock.jobs.last?.fire()
+        XCTAssertEqual(fired, 1)
+
+        scheduler.request(for: key, after: 10)
+        scheduler.request(for: key, after: 6, routine: true)
+        scheduler.cancelRoutinePoll()
+        clock.jobs.last?.fire()
+        XCTAssertEqual(fired, 2)
     }
 
     func testPartialReadRetryReplacesEarlierRoutineDeadline() {
@@ -6903,5 +7089,79 @@ enum RemoteWeatherProjectionFixture {
         )
         XCTAssertEqual(map["run_1"], "m3")
         XCTAssertNil(map["run_2"])
+    }
+
+    func testUserAttachmentIconStyleMapsFoldersAndFileTypes() throws {
+        let blocks = try JSONDecoder().decode([RemoteContentBlock].self, from: Data("""
+        [
+          {"type":"artifact","artifactId":"d1","name":"新建文件夹","mimeType":"inode/directory","sizeBytes":"0","availability":"desktop_only","reason":"FILE_TYPE_NOT_ALLOWED"},
+          {"type":"artifact","artifactId":"d2","name":"notes.pdf","mimeType":"inode/directory","sizeBytes":"0","availability":"desktop_only","reason":"FILE_TYPE_NOT_ALLOWED"},
+          {"type":"artifact","artifactId":"a1","name":"bundle.zip","mimeType":"application/octet-stream","sizeBytes":"1024","availability":"desktop_only","reason":"FILE_TYPE_NOT_ALLOWED"},
+          {"type":"artifact","artifactId":"a2","name":"report.pdf","mimeType":"application/pdf","sizeBytes":"2048","availability":"desktop_only"},
+          {"type":"artifact","artifactId":"a3","name":"sheet.xlsx","mimeType":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet","sizeBytes":"2048","availability":"desktop_only"},
+          {"type":"artifact","artifactId":"a4","name":"clip.mp4","mimeType":"video/mp4","sizeBytes":"2048","availability":"desktop_only"},
+          {"type":"artifact","artifactId":"a5","name":"photo.png","mimeType":"image/png","sizeBytes":"2048","availability":"desktop_only"}
+        ]
+        """.utf8))
+        XCTAssertTrue(blocks[0].isDirectoryAttachment)
+        XCTAssertNil(blocks[0].userAttachmentIconStyle)
+        XCTAssertTrue(blocks[1].isDirectoryAttachment)
+        XCTAssertNil(blocks[1].userAttachmentIconStyle)
+        XCTAssertFalse(blocks[2].isDirectoryAttachment)
+        XCTAssertEqual(blocks[2].userAttachmentIconStyle, .archive)
+        XCTAssertEqual(blocks[3].userAttachmentIconStyle, .pdf)
+        XCTAssertEqual(blocks[4].userAttachmentIconStyle, .excel)
+        XCTAssertEqual(blocks[5].userAttachmentIconStyle, .video)
+        XCTAssertEqual(blocks[6].userAttachmentIconStyle, .image)
+    }
+}
+
+extension RemoteSessionModelsTests {
+    func testTextPreviewPreservesFullReaderAtLimitAndPagesLargerFiles() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        var data = Data(repeating: 65, count: TextPreviewPage.fullLimit)
+        try data.write(to: url)
+        let full = try TextPreviewPage.read(url, index: 0)
+        XCTAssertEqual(full.count, 1)
+        XCTAssertEqual(full.text.utf8.count, data.count)
+        data.append(66)
+        try data.write(to: url)
+        let first = try TextPreviewPage.read(url, index: 0)
+        XCTAssertGreaterThan(first.count, 1)
+        XCTAssertEqual(try TextPreviewPage.read(url, index: first.count - 1).text, "B")
+        XCTAssertThrowsError(try TextPreviewPage.read(url, index: first.count))
+    }
+
+    func testTextPreviewReassemblesUnicodeAndLineBreaksOutOfOrder() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let chunk = TextPreviewPage.pageBytes
+        let original = String(repeating: "a", count: chunk - 1) + "🦞"
+            + String(repeating: "b", count: chunk - 10) + "\r\n" + String(repeating: "中文🦞", count: 210_000)
+        try Data(original.utf8).write(to: url)
+        let first = try TextPreviewPage.read(url, index: 0)
+        XCTAssertEqual(first.text.utf8.count, chunk - 1)
+        XCTAssertTrue(try TextPreviewPage.read(url, index: 1).text.hasSuffix("\r\n"))
+        let pages = try (0..<first.count).reversed().map { try TextPreviewPage.read(url, index: $0) }
+        XCTAssertTrue(pages.allSatisfy { $0.text.utf8.count <= chunk + 1024 })
+        XCTAssertEqual(pages.reversed().map(\.text).joined(), original)
+    }
+
+    func testTextPreviewHandlesUTF16SurrogatesAndSeeksToEndOfLargeFiles() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let prefix = String(repeating: "x", count: TextPreviewPage.pageBytes / 2 - 2)
+        var data = Data([0xff, 0xfe])
+        data.append(try XCTUnwrap((prefix + "🦞").data(using: .utf16LittleEndian)))
+        try data.write(to: url)
+        let file = try FileHandle(forWritingTo: url)
+        try file.seek(toOffset: 12 * 1024 * 1024)
+        try file.write(contentsOf: XCTUnwrap("尾".data(using: .utf16LittleEndian)))
+        try file.close()
+        let first = try TextPreviewPage.read(url, index: 0)
+        XCTAssertEqual(first.text, prefix)
+        XCTAssertEqual(try TextPreviewPage.read(url, index: first.count - 1).text, "尾")
+        XCTAssertTrue(try TextPreviewPage.read(url, index: 1).text.hasPrefix("🦞"))
     }
 }

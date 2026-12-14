@@ -44,7 +44,10 @@ import {
 } from '../../types/cowork';
 import type { MediaGenerationSelection, MediaModel } from '../../types/mediaGeneration';
 import { resetAccountSessionData } from '../accountSessionBoundary';
+import { setCurrentAgentId } from './agentSlice';
 import { removeSessionFromState, removeSessionsFromState } from './coworkDeleteState';
+
+const HOME_DRAFT_KEY = '__home__';
 
 export interface DraftAttachment {
   imageEdit?: import('../../../shared/imageEditing/types').ImageEditRequest;
@@ -86,6 +89,8 @@ interface CoworkState {
   /** Target session selected during cross-agent navigation, used only to stabilize presentation. */
   sessionNavigationTargetId: string | null;
   draftPrompts: Record<string, string>;
+  /** One composer handoff, never persisted as an agent preference. */
+  homeDraftDirectory?: { agentId: string; cwd: string };
   /** Keyed by draftKey (sessionId or '__home__'), stores pending attachments */
   draftAttachments: Record<string, DraftAttachment[]>;
   /** Keyed by draftKey, stores selected assistant text excerpts for the next user turn. */
@@ -643,12 +648,16 @@ const coworkSlice = createSlice({
       }
     },
 
+    setHomeDraftDirectory(state, action: PayloadAction<CoworkState['homeDraftDirectory']>) {
+      state.homeDraftDirectory = action.payload;
+    },
     setDraftPrompt(state, action: PayloadAction<{ sessionId: string; draft: string }>) {
       const { sessionId, draft } = action.payload;
       if (draft) {
         state.draftPrompts[sessionId] = draft;
       } else {
         delete state.draftPrompts[sessionId];
+        if (sessionId === HOME_DRAFT_KEY && !state.draftAttachments[sessionId]?.length) delete state.homeDraftDirectory;
       }
     },
 
@@ -1589,6 +1598,7 @@ const coworkSlice = createSlice({
 
     clearDraftAttachments(state, action: PayloadAction<string>) {
       delete state.draftAttachments[action.payload];
+      if (action.payload === HOME_DRAFT_KEY) delete state.homeDraftDirectory;
     },
 
     setDraftSelectedTextSnippets(state, action: PayloadAction<{ draftKey: string; snippets: CoworkSelectedTextSnippet[] }>) {
@@ -1728,6 +1738,9 @@ const coworkSlice = createSlice({
     },
   },
   extraReducers: builder => {
+    builder.addCase(setCurrentAgentId, (state, action) => {
+      if (state.homeDraftDirectory?.agentId !== action.payload) delete state.homeDraftDirectory;
+    });
     builder.addCase(resetAccountSessionData, state => ({ ...initialState, config: state.config, isCoworkActive: state.isCoworkActive }));
   },
 });
@@ -1743,6 +1756,7 @@ export const {
   setCurrentSession,
   finishSessionNavigation,
   setDraftPrompt,
+  setHomeDraftDirectory,
   setSteerDraft,
   addPendingSteer,
   updateSteerStatus,

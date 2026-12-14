@@ -30,13 +30,29 @@ internal data class LoginUser(
         ?: accountId
     val displayName: String get() = profileNickname?.trim()?.takeIf(String::isNotEmpty)
         ?: baseDisplayName
-    val maskedDisplayName: String get() = maskPhoneNumber(displayName)
+    val maskedDisplayName: String get() = maskPhoneNumber(displayName, phone)
 }
 
 private val phoneDisplayPattern = Regex("""^(\+?86[- ]?)?([0-9]{3})[0-9]{4}([0-9]{4})$""")
 
-internal fun maskPhoneNumber(name: String): String = phoneDisplayPattern.replace(name) { match ->
-    "${match.groupValues[1]}${match.groupValues[2]}****${match.groupValues[3]}"
+private val internationalPhonePattern = Regex("""^(\+?(?:852|853|65|886|60)[- ]?)([0-9]{2})[0-9]{4,6}([0-9]{2})$""")
+
+internal fun maskPhoneNumber(name: String, knownPhone: String? = null): String {
+    val digits = knownPhone?.filter { it in '0'..'9' }
+    val numeric = name.all { it in '0'..'9' }
+    // Bare numeric nicknames may be account IDs. Only mask local numbers tied to the account.
+    if (numeric && name.length in 8..10 && (digits == name ||
+            LoginPhoneRegion.entries.any { it != LoginPhoneRegion.MAINLAND && digits == it.prefix + name })) {
+        return name.take(2) + "****" + name.takeLast(2)
+    }
+    if (!numeric || name == digits) {
+        internationalPhonePattern.matchEntire(name)?.let {
+            return it.groupValues[1] + it.groupValues[2] + "****" + it.groupValues[3]
+        }
+    }
+    return phoneDisplayPattern.replace(name) { match ->
+        "${match.groupValues[1]}${match.groupValues[2]}****${match.groupValues[3]}"
+    }
 }
 
 /** Saves only the account identity required by the current UI, encrypted with Android Keystore. */

@@ -140,6 +140,27 @@ describe('CoworkAttachmentStageService', () => {
     expect(await service.readStaged(staged.staged.stageId)).toBeNull();
   });
 
+  test('keeps the original file path in message metadata across pre-upload without sending it to DSH', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lobsterai-stage-file-'));
+    tempDirs.push(dir);
+    const service = new CoworkAttachmentStageService(dir);
+    const { uploader, uploadSessionFile } = createMockUploader();
+    const sourceLocalPath = '/Users/alice/Downloads/产品 介绍.docx';
+    const staged = await service.stageBytes({
+      bytes: Buffer.from('report'), fileName: '产品 介绍.docx', sourceLocalPath,
+    });
+    if (!staged.ok) throw new Error(staged.error);
+    const params = { dshSessionId: 'dsh-file', uploader };
+    await service.preUploadForSession({ ...params, stageId: staged.staged.stageId });
+    const resolved = await service.resolveForDshPrompt([staged.staged.stageId], { ...params, useImageInput: true });
+    expect(uploadSessionFile).toHaveBeenCalledTimes(1);
+    expect(uploadSessionFile.mock.calls[0][0]).not.toHaveProperty('sourceLocalPath');
+    expect(resolved.parts).toEqual([{ type: 'file', receiptId: 'file-rcpt-1' }]);
+    expect(resolved.persistedRefs).toEqual([
+      expect.objectContaining({ kind: DshPersistedAttachmentKind.File, sourceLocalPath }),
+    ]);
+  });
+
   test('caches image receipts and re-uploads verbatim when a host requires file input', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lobsterai-stage-dsh-'));
     tempDirs.push(dir);

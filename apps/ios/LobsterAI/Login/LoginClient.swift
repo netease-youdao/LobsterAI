@@ -22,11 +22,24 @@ struct LoginUser {
     }
 
     var maskedDisplayName: String {
-        Self.maskPhoneNumber(in: displayName)
+        Self.maskPhoneNumber(in: displayName, knownPhone: phone)
     }
 
-    static func maskPhoneNumber(in name: String) -> String {
-        name.replacingOccurrences(
+    static func maskPhoneNumber(in name: String, knownPhone: String? = nil) -> String {
+        // Bare numeric nicknames can also be account IDs. Only apply the new
+        // international rules to them when they match the account phone.
+        let digits = knownPhone?.filter { $0.isNumber }
+        let isNumeric = name.utf8.allSatisfy { $0 >= 48 && $0 <= 57 }
+        if isNumeric, let digits, (8...10).contains(name.count),
+           digits == name || ["852", "853", "65", "886", "60"].contains(where: { digits == $0 + name }) {
+            return "\(name.prefix(2))****\(name.suffix(2))"
+        }
+        let masked = isNumeric && name != digits ? name : name.replacingOccurrences(
+            of: #"^(\+?(?:852|853|65|886|60)[- ]?)([0-9]{2})[0-9]{4,6}([0-9]{2})$"#,
+            with: "$1$2****$3",
+            options: .regularExpression
+        )
+        return masked.replacingOccurrences(
             of: #"^(\+?86[- ]?)?([0-9]{3})[0-9]{4}([0-9]{4})$"#,
             with: "$1$2****$3",
             options: .regularExpression

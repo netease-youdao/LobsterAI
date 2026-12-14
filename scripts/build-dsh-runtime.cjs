@@ -83,6 +83,22 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // declares a string that must exist afterwards, so a silent no-op fails the
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
+  ...[
+    ['dsh-atomic-write/lib/credential-lock.mjs', 'async function recoverCredentialLock('],
+    ['dsh-atomic-write/lib/index.js', 'if (managed) await publishCredentialLock(lockPath);'],
+    ['dsh-credentials-local/lib/index.js', 'await recoverCredentialLock(this.spec.filename);'],
+    ['dsh-credentials-local/lib/index.js', 'async lobsterReadCommittedRecord(key)'],
+    ['dsh-credentials-local/lib/index.js', 'lobsterHasManagedCredentials()'],
+    ['dsh-host-authentication-token/lib/index.js', 'await credentials.lobsterReadCommittedRecord(AUTH_RECORD_KEY)'],
+    ['dsh-host-authentication-token/lib/index.js', 'ctx.credentials.lobsterHasManagedCredentials()'],
+    ['dsh-client-remote-connection/lib/index.js', 'await credentials.lobsterReadCommittedRecord(RECORD_KEY)'],
+    ['dsh-client-remote-connection/lib/index.js', 'ctx.credentials.lobsterHasManagedCredentials()'],
+  ].map(([file, expect]) => ({
+    patch: '19-credential-lock.cjs',
+    file: `node_modules/@deepseek-ai/${file}`,
+    expect,
+    occurrences: 1,
+  })),
   {
     patch: '18-plugin-runtime.cjs',
     file: 'node_modules/@deepseek-ai/dsh-tools/lib/index.js',
@@ -283,6 +299,11 @@ const TARGETS = {
   'linux-x64': { platform: 'linux', arch: 'x64' },
 };
 
+module.exports = { BUILDER_VERSION, PATCH_SENTINELS };
+if (require.main !== module) {
+  return;
+}
+
 const targetId = (process.argv[2] || '').trim();
 if (!targetId || !TARGETS[targetId]) {
   fail(`Usage: node scripts/build-dsh-runtime.cjs <${Object.keys(TARGETS).join('|')}>`);
@@ -349,8 +370,12 @@ function computePatchHash() {
   for (const patch of patchFiles) {
     if (!required.has(patch)) fail(`Missing PATCH_SENTINELS check for ${patch}`);
   }
+  // Include runtime modules copied by patches as well as the transforms.
+  const hashedFiles = fs.existsSync(patchesDir)
+    ? fs.readdirSync(patchesDir).filter((name) => /\.[cm]js$/.test(name)).sort()
+    : [];
   const hash = crypto.createHash('sha256');
-  for (const name of patchFiles) {
+  for (const name of hashedFiles) {
     hash.update(name);
     hash.update(fs.readFileSync(path.join(patchesDir, name)));
   }
@@ -385,8 +410,13 @@ function missingCrossPrebuild() {
   });
 }
 
+function isPinnedDshPackage(manifest) {
+  return manifest.name === dshPackage && manifest.version === dshVersion;
+}
+
 function isRuntimeComplete() {
   return (
+    isPinnedDshPackage(JSON.parse(fs.readFileSync(path.join(outDir, 'package.json'), 'utf8'))) &&
     fs.existsSync(path.join(outDir, 'lib', 'bin.js')) &&
     fs.existsSync(path.join(outDir, 'node_modules')) &&
     fs.existsSync(path.join(outDir, 'node_modules', 'zod', 'package.json')) &&
@@ -416,7 +446,7 @@ if (process.env.DSH_FORCE_BUILD !== '1' && fs.existsSync(buildInfoPath)) {
       process.exit(0);
     }
   } catch (_e) {
-    // Corrupt build info — rebuild.
+    // Missing or corrupt build info or runtime manifest — rebuild.
   }
 }
 
@@ -458,6 +488,10 @@ const extractedDir = path.join(stagingDir, 'package');
 if (!fs.existsSync(path.join(extractedDir, 'package.json'))) {
   fail(`Extracted tarball has no package.json at ${extractedDir}`);
 }
+const runtimePkg = JSON.parse(fs.readFileSync(path.join(extractedDir, 'package.json'), 'utf8'));
+if (!isPinnedDshPackage(runtimePkg)) {
+  fail(`Packed ${runtimePkg.name}@${runtimePkg.version}, expected ${dshPackage}@${dshVersion}`);
+}
 
 // [3/7] Lay down the runtime root and neutralize the manifest: devDependencies
 // must not resolve and the CLI package's own lifecycle scripts must never run.
@@ -466,7 +500,6 @@ fs.mkdirSync(runtimeBaseDir, { recursive: true });
 fs.cpSync(extractedDir, outDir, { recursive: true });
 
 const runtimePkgPath = path.join(outDir, 'package.json');
-const runtimePkg = JSON.parse(fs.readFileSync(runtimePkgPath, 'utf8'));
 delete runtimePkg.devDependencies;
 delete runtimePkg.scripts;
 runtimePkg.dependencies.zod = sharedZodVersion;

@@ -17,7 +17,7 @@ import androidx.compose.ui.unit.dp
 @Composable
 internal fun RemoteDesktopAttachmentLabel(
     name: String,
-    imageAttachment: Boolean,
+    mimeType: String?,
     desktopHint: String,
     modifier: Modifier = Modifier,
 ) {
@@ -26,8 +26,7 @@ internal fun RemoteDesktopAttachmentLabel(
     Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            LobsterIcon(if (imageAttachment) LobsterIconName.Photo else LobsterIconName.Document,
-                14.dp, tint = secondary)
+            RemoteUserAttachmentIcon(name = name, mimeType = mimeType)
             Text(name,
                 modifier = Modifier.weight(1f, fill = false),
                 color = MaterialTheme.colorScheme.onSurface,

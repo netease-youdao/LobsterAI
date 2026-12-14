@@ -24,6 +24,7 @@ import {
 } from './constants';
 import {
   hasLegacyScheduledTaskTitle,
+  isAgentSidebarSessionVisible,
   isScheduledTaskSession,
 } from './scheduledTaskSession';
 import {
@@ -121,7 +122,7 @@ export const deriveAgentSidebarIndicator = (
 export const sortAgentSidebarTasks = (
   tasks: CoworkSessionSummary[],
 ): CoworkSessionSummary[] => {
-  return [...tasks].sort((a, b) => {
+  return tasks.filter(isAgentSidebarSessionVisible).sort((a, b) => {
     const aUpdatedAt = a.updatedAt || a.createdAt;
     const bUpdatedAt = b.updatedAt || b.createdAt;
     if (bUpdatedAt !== aUpdatedAt) return bUpdatedAt - aUpdatedAt;
@@ -726,7 +727,7 @@ export const useAgentSidebarState = () => {
   }, []);
 
   const loadMoreTasks = useCallback((agentId: string) => {
-    const loadedTasks = taskPreviewsByAgentId[agentId] ?? [];
+    const loadedTasks = (taskPreviewsByAgentId[agentId] ?? []).filter(isAgentSidebarSessionVisible);
     const currentVisibleLimit =
       visibleTaskLimitByAgentId[agentId]
       ?? (expandedTaskListAgentIdSet.has(agentId)
