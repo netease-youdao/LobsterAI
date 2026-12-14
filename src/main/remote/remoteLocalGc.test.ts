@@ -186,6 +186,21 @@ describe('deleted remote session local GC', () => {
     expect(f.store.get(key)).not.toBeNull(); expect(fs.readFileSync(snapshot, 'utf8')).toBe('keep');
     expect(f.store.get(`localGcReceipt:${payloadHash(key)}`)).toBeNull();
   });
+  it('retains a JSON-escaped path until another session releases its nested snapshot', async () => {
+    const f = fixture(); f.ack();
+    const folder = remoteFileCacheDirectory(f.root, owner); fs.mkdirSync(folder, { recursive: true });
+    // Exercise an escaped backslash even on systems where it is a legal filename character.
+    const snapshot = path.join(folder, path.sep === '\\' ? '共享快照' : '共享\\快照');
+    fs.writeFileSync(snapshot, 'retained');
+    f.store.put('desktopAsset:finished', { owner, localSessionId: 's', availability: 'ready', snapshot: { path: snapshot } });
+    f.store.put('desktopInputRun:active', { owner, localSessionId: 'other', attachments: [{ snapshot: { path: snapshot } }] });
+    await finish(f.gc);
+    expect(f.store.get('desktopAsset:finished')).toBeNull();
+    expect(fs.readFileSync(snapshot, 'utf8')).toBe('retained');
+    f.store.remove('desktopInputRun:active');
+    await finish(f.gc);
+    expect(fs.existsSync(snapshot)).toBe(false);
+  });
   it('keeps input snapshots until deletion is acknowledged and pending uploads settle', async () => {
     const f = fixture();
     const folder = remoteFileCacheDirectory(f.root, owner); fs.mkdirSync(folder, { recursive: true });

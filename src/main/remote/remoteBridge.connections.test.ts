@@ -1,12 +1,13 @@
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { REMOTE_CONNECTION_MANAGEMENT_CAPABILITY, RemoteConnectionReleaseState, RemoteDeviceAdmissionState, RemoteDeviceConnectionState } from '../../shared/remote/connections';
-import { RemoteCapability, RemoteConnectionReason, type RemoteOwner } from '../../shared/remote/constants';
+import { REMOTE_CONNECTION_MANAGEMENT_CAPABILITY, RemoteConnectionReleaseState, RemoteDeviceAdmissionState, type RemoteDeviceConnection, RemoteDeviceConnectionState } from '../../shared/remote/connections';
+import { REMOTE_PROTOCOL_VERSION, RemoteCapability, RemoteConnectionReason, type RemoteOwner, RemoteSyncHealthStatus } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteSyncTarget } from '../../shared/remote/syncTarget';
 import { type InboxEntry, RemoteApiError, RemoteBridge } from './remoteBridge';
 import { HistoryProtocol } from './remoteHistoryProtocol';
+import { RemoteNetworkFailure, RemoteSocketCloseCode, RemoteSocketCloseReason, remoteSocketPeerCloseReason } from './remoteNetworkProtocol';
 import { RemoteSecurityJournalError } from './remoteSecurityJournal';
 import { RemoteStore } from './remoteStore';
 
@@ -59,7 +60,400 @@ function fixture(managed = true, identified = false) {
     removeAtServer() { connectionState = RemoteDeviceConnectionState.Removed; connectionVersion = '2'; },
     switchAccount(next: RemoteOwner | null) { currentOwner = next; bridge.accountChanged(); } };
 }
-afterEach(() => { for (const clean of dispose.splice(0).reverse()) clean(); vi.unstubAllGlobals(); });
+afterEach(() => { for (const clean of dispose.splice(0).reverse()) clean(); vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+const policyPath = '/api/remote/v2/device-connections';
+const ticketPath = '/api/remote/v1/connection-tickets';
+const reply = (data: unknown) => Response.json({ code: 0, data });
+const policy = (device: Partial<RemoteDeviceConnection> = {}, presenceAvailable = true) => reply({
+  connections: [], quota: { onlineSlotsUsed: 0, maxOnlineDesktops: 5, scope: 'account_scope' }, presenceAvailable,
+  currentDevice: { deviceId: 'desktop', isCurrent: true, connectionVersion: '1', connectionState: RemoteDeviceConnectionState.Allowed,
+    admissionState: RemoteDeviceAdmissionState.Offline, slotOccupied: false, ...device },
+});
+
+class TestConnection extends EventTarget {
+  readonly readyState = 1;
+  close = vi.fn();
+  send = vi.fn();
+  hello(generation: number) {
+    this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({
+      type: 'hello', protocolVersion: REMOTE_PROTOCOL_VERSION, connectionGeneration: String(generation),
+    }) }));
+  }
+  drop(code: number, reason = '') {
+    this.dispatchEvent(Object.assign(new Event('close'), { code, reason, wasClean: true }));
+  }
+}
+
+async function onlineFixture(managed = true) {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const f = fixture(managed);
+  const { bridge, request } = f;
+  const original = request.getMockImplementation()!;
+  const socket = (): TestConnection => bridge.socket;
+  Object.assign(f.deps, { createSocket: () => new TestConnection() });
+  request.mockImplementation(async (actor, path, init) => {
+    if (path === ticketPath) return reply({ wsUrl: 'wss://example.com/api/remote/v1/ws?ticket=new' });
+    if (path === policyPath) return policy();
+    if (path.includes('/commands') || path.includes('/access-requests')) return reply({ items: [] });
+    return original(actor, path, init);
+  });
+  await bridge.tick();
+  socket().hello(1);
+  request.mockClear();
+  const paths = () => request.mock.calls.map(([, path]) => path);
+  const retry = async () => {
+    vi.setSystemTime(Math.max(Date.now(), bridge.retryAfter, bridge.transportRetryAt) + 1);
+    await bridge.tick();
+  };
+  return { ...f, paths, retry, socket };
+}
+
+describe('recovering an interrupted desktop connection', () => {
+  it('recovers a legacy 4403 followed by 500 and 429 without relogin, settings writes or a manual retry', async () => {
+    const { bridge, request, paths, socket, retry } = await onlineFixture();
+    const claim = vi.spyOn(bridge, 'claim');
+    const sync = vi.spyOn(bridge, 'syncSessions');
+    socket().drop(RemoteSocketCloseCode.AuthorizationChanged, 'Authorization changed');
+    expect(bridge.state()).toMatchObject({ enabled: true, connected: false, connectionReason: RemoteConnectionReason.VerifyingDevice,
+      syncHealth: { status: RemoteSyncHealthStatus.Recovering } });
+    expect(bridge.transportRetryAt - Date.now()).toBeGreaterThanOrEqual(10_000);
+    await expect(bridge.api('/sync/batches', 'POST', {})).rejects.toMatchObject({ code: RemoteNetworkFailure.Cancelled });
+    await bridge.tick();
+    expect(paths()).toEqual([]);
+    request.mockResolvedValueOnce(new Response('proxy unavailable', { status: 500 }));
+    await retry();
+    expect(paths()).toEqual([policyPath]);
+    expect(bridge.transportRetryAt - Date.now()).toBeGreaterThanOrEqual(20_000);
+    request.mockResolvedValueOnce(Response.json({ code: 47011, data: { retryAfterMs: 95_000 } },
+      { status: 429, headers: { 'Retry-After': '80' } }));
+    await retry();
+    expect(bridge.transportRetryAt - Date.now()).toBeGreaterThanOrEqual(95_000);
+    vi.setSystemTime(Date.now() + 94_999);
+    await bridge.tick();
+    expect(paths()).toEqual([policyPath, policyPath]);
+    await retry();
+    expect(paths()).toEqual([policyPath, policyPath, policyPath, ticketPath]);
+    expect(bridge.state().connected).toBe(false);
+    expect(bridge.syncPaused()).toBe(true);
+    await bridge.tick();
+    expect(paths()).toHaveLength(4);
+    expect(claim).not.toHaveBeenCalled();
+    expect(sync).not.toHaveBeenCalled();
+    socket().hello(2);
+    expect(bridge.state()).toMatchObject({ connected: true, errorCode: undefined });
+    expect(bridge.syncPaused()).toBe(false);
+    expect(bridge.suspended).toBe(false);
+  });
+
+  it('rechecks after a rejected ticket and honors the longest supported service wait', async () => {
+    const { bridge, request, paths, socket, retry } = await onlineFixture();
+    socket().drop(RemoteSocketCloseCode.AuthorizationChanged);
+    request.mockResolvedValueOnce(policy()).mockResolvedValueOnce(Response.json({ code: 47011,
+      data: { retryAfterMs: 'invalid', syncDiagnostic: { version: 1, retryAfterMs: 100_000 } } },
+    { status: 429, headers: { 'Retry-After': '80' } }));
+    await retry();
+    expect(paths()).toEqual([policyPath, ticketPath]);
+    expect(bridge.state().connectionReason).toBe(RemoteConnectionReason.VerifyingDevice);
+    await bridge.configure({ retry: true });
+    vi.setSystemTime(Date.now() + 99_999);
+    await bridge.tick();
+    expect(paths()).toHaveLength(2);
+    await retry();
+    expect(paths()).toEqual([policyPath, ticketPath, policyPath, ticketPath]);
+    socket().hello(2);
+    expect(bridge.state().connected).toBe(true);
+  });
+
+  it('does not mask an authoritative disable behind an earlier full quota', async () => {
+    const { bridge, request, paths, socket, retry } = await onlineFixture();
+    socket().drop(RemoteSocketCloseCode.AuthorizationChanged);
+    request.mockResolvedValueOnce(policy({ admissionState: RemoteDeviceAdmissionState.QuotaBlocked }))
+      .mockResolvedValueOnce(policy({ remoteEnabled: false, connectionVersion: '2' }));
+    await retry();
+    expect(bridge.state().connectionReason).toBe(RemoteConnectionReason.QuotaBlocked);
+    await retry();
+    expect(bridge.state().connectionReason).toBe(RemoteConnectionReason.DeviceDisabled);
+    expect(bridge.suspended).toBe(true);
+    expect(paths()).toEqual([policyPath, policyPath]);
+  });
+
+  it('keeps backing off through short-lived hellos until a heartbeat succeeds', async () => {
+    const { bridge, socket, retry } = await onlineFixture();
+    let generation = 1;
+    for (const minimum of [10_000, 20_000, 40_000, 60_000, 60_000]) {
+      socket().drop(RemoteSocketCloseCode.TryAgainLater);
+      expect(bridge.transportRetryAt - Date.now()).toBeGreaterThanOrEqual(minimum);
+      expect(bridge.transportRetryAt - Date.now()).toBeLessThan(minimum + 10_000);
+      await retry();
+      socket().hello(++generation);
+      await bridge.tick();
+    }
+    socket().dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'pong' }) }));
+    socket().drop(RemoteSocketCloseCode.TryAgainLater);
+    expect(bridge.transportRetryAt - Date.now()).toBeGreaterThanOrEqual(10_000);
+    expect(bridge.transportRetryAt - Date.now()).toBeLessThan(20_000);
+  });
+
+  it.each([RemoteSocketCloseCode.TryAgainLater, RemoteSocketCloseCode.ServiceRestart])(
+    'spreads reconnects after a shared %i outage and a subsequent ticket throttle', async code => {
+      const { bridge, socket, retry, paths, request } = await onlineFixture();
+      const random = vi.spyOn(Math, 'random').mockReturnValue(0.75);
+      try {
+        socket().drop(code);
+        expect(bridge.transportRetryAt - Date.now()).toBe(17_500);
+        expect(bridge.state().connectionReason).toBe(RemoteConnectionReason.Reconnecting);
+        vi.setSystemTime(Date.now() + 17_499);
+        await bridge.tick();
+        expect(paths()).toEqual([]);
+        request.mockResolvedValueOnce(Response.json({ code: 47011 }, { status: 429, headers: { 'Retry-After': '35' } }));
+        await retry();
+        expect(paths()).toEqual([ticketPath]);
+        expect(bridge.transportRetryAt - Date.now()).toBe(42_500);
+      } finally { random.mockRestore(); }
+    },
+  );
+
+  it('does not add the shared outage delay to an ordinary local socket failure', async () => {
+    const { bridge, socket } = await onlineFixture();
+    socket().drop(1006);
+    expect(bridge.transportRetryAt - Date.now()).toBeGreaterThanOrEqual(10_000);
+    expect(bridge.transportRetryAt - Date.now()).toBeLessThan(11_000);
+  });
+
+  it('runs the optional capability read after hello without delaying an explicit disable', async () => {
+    const { bridge, socket, paths, retry, request } = await onlineFixture();
+    const settingsPath = '/api/remote/v1/devices/desktop/settings';
+    bridge.capabilityReconcileAt = 0;
+    socket().drop(RemoteSocketCloseCode.TryAgainLater);
+    await retry();
+    expect(paths()).toEqual([ticketPath]);
+    socket().hello(2);
+    await bridge.writeSettings();
+    expect(paths()).toEqual([ticketPath, settingsPath]);
+    socket().drop(RemoteSocketCloseCode.TryAgainLater);
+    await bridge.configure({ enabled: false });
+    await bridge.writeSettings();
+    expect(paths().slice(-2)).toEqual([settingsPath, settingsPath]);
+    expect(request.mock.calls.at(-1)?.[2].method).toBe('PATCH');
+    expect(JSON.parse(String(request.mock.calls.at(-1)?.[2].body))).toMatchObject({ remoteEnabled: false });
+    expect(bridge.settings().enabled).toBe(false);
+  });
+
+  it.each([RemoteDeviceAdmissionState.Offline, RemoteDeviceAdmissionState.Reconnecting])(
+    'accepts a fresh %s decision including versions without remoteEnabled', async admissionState => {
+      const { bridge, request, paths, socket, retry } = await onlineFixture();
+      socket().drop(RemoteSocketCloseCode.AuthorizationChanged);
+      request.mockResolvedValueOnce(policy({ admissionState, connectionVersion: '2' }));
+      await retry();
+      expect(paths()).toEqual([policyPath, ticketPath]);
+      socket().hello(2);
+      expect(bridge.state().connected).toBe(true);
+      expect(bridge.connectionVersion).toBe('2');
+    });
+
+  it('rejects stale, missing, mismatched, already online and inconclusive authority reads', async () => {
+    const { bridge, request, paths, socket, retry } = await onlineFixture();
+    bridge.connectionVersion = '4';
+    socket().drop(RemoteSocketCloseCode.AuthorizationChanged);
+    for (const response of [
+      policy({ connectionVersion: '3' }), policy({ deviceId: 'other', connectionVersion: '6' }),
+      reply({ connections: [], quota: {}, currentDevice: null, presenceAvailable: true }),
+      policy({ isCurrent: false, connectionVersion: '4' }), policy({ connectionVersion: '4' }, false),
+      policy({ connectionVersion: '4', admissionState: RemoteDeviceAdmissionState.Unknown }),
+      policy({ connectionVersion: '4', admissionState: RemoteDeviceAdmissionState.Online }),
+    ]) {
+      request.mockResolvedValueOnce(response);
+      await retry();
+      expect(bridge.connectionVersion).toBe('4');
+      expect(paths()).not.toContain(ticketPath);
+      expect(bridge.syncPaused()).toBe(true);
+    }
+    request.mockResolvedValueOnce(policy({ connectionVersion: '5', remoteEnabled: true }));
+    await retry();
+    expect(paths().filter(path => path === ticketPath)).toHaveLength(1);
+  });
+
+  it('persists a removed connection, even if the control read also reports unavailable presence', async () => {
+    const { bridge, request, paths, socket, retry, store } = await onlineFixture();
+    socket().drop(RemoteSocketCloseCode.AuthorizationChanged, 'Device revoked');
+    request.mockResolvedValueOnce(policy({ connectionState: RemoteDeviceConnectionState.Removed, connectionVersion: '2',
+      admissionState: RemoteDeviceAdmissionState.Removed }, false));
+    await retry();
+    await retry();
+    expect(bridge.state().connectionReason).toBe(RemoteConnectionReason.Removed);
+    expect(store.get(bridge.connectionStateKey())).toEqual({ state: RemoteDeviceConnectionState.Removed, version: '2' });
+    expect(paths()).not.toContain(ticketPath);
+    expect(paths().some(path => path.endsWith('/connection/resume'))).toBe(false);
+  });
+
+  it.each([
+    () => policy({ remoteEnabled: false }), () => policy({ admissionState: RemoteDeviceAdmissionState.Disabled }),
+    () => Response.json({ code: 47013 }, { status: 403 }), () => Response.json({ code: 47023 }, { status: 403 }),
+    () => Response.json({ code: 40100 }, { status: 401 }), () => Response.json({ code: 47002 }, { status: 403 }),
+    () => Response.json({ code: 47121, data: { connectionVersion: '7' } }, { status: 409 }),
+  ])('leaves disabled, removed, retired and unauthorized devices stopped (%#)', async response => {
+    const { bridge, request, paths, socket, retry } = await onlineFixture();
+    socket().drop(RemoteSocketCloseCode.AuthorizationChanged);
+    request.mockResolvedValueOnce(response());
+    await retry();
+    vi.setSystemTime(Date.now() + 3600_000);
+    await bridge.tick();
+    expect(bridge.state().connected).toBe(false);
+    expect(bridge.suspended || bridge.connectionRemoved).toBe(true);
+    expect(paths()[0]).toBe(policyPath);
+    expect(paths()).not.toContain(ticketPath);
+    expect(request.mock.calls.every(([, , init]) => init.method === 'GET')).toBe(true);
+  });
+
+  it.each(['Device revoked', 'Authorization denied'])('cannot revive an explicit %s close with an allowed read', async reason => {
+    const { bridge, paths, socket, retry } = await onlineFixture();
+    expect(remoteSocketPeerCloseReason(4403, reason)).toBe(RemoteSocketCloseReason.AuthorizationDenied);
+    expect(remoteSocketPeerCloseReason(4403, 'private details')).toBe(RemoteSocketCloseReason.Closed);
+    socket().drop(RemoteSocketCloseCode.AuthorizationChanged, reason);
+    await retry();
+    await retry();
+    expect(bridge.suspended).toBe(true);
+    expect(paths()).toEqual([policyPath]);
+  });
+
+  it.each([[false, 4403], [true, 4409], [true, 4410]] as const)('keeps manual recovery for managed=%s and code=%s', async (managed, code) => {
+    const { bridge, paths, socket, retry } = await onlineFixture(managed);
+    socket().drop(code);
+    await retry();
+    expect(bridge.suspended).toBe(true);
+    expect(paths()).toEqual([]);
+    await bridge.configure({ retry: true });
+    await retry();
+    expect(paths()).toContain(ticketPath);
+  });
+
+  it('does not bypass desktop quota or server hints via an automatic or explicit retry', async () => {
+    const { bridge, request, paths, socket, retry } = await onlineFixture();
+    socket().drop(RemoteSocketCloseCode.AuthorizationChanged);
+    request.mockResolvedValueOnce(policy({ admissionState: RemoteDeviceAdmissionState.QuotaBlocked, retryAfterMs: 75_000 }));
+    await retry();
+    expect(bridge.state().connectionReason).toBe(RemoteConnectionReason.QuotaBlocked);
+    await bridge.configure({ retry: true });
+    vi.setSystemTime(Date.now() + 74_999);
+    await bridge.tick();
+    expect(paths()).toEqual([policyPath]);
+    await retry();
+    expect(paths()).toEqual([policyPath, policyPath, ticketPath]);
+    socket().hello(2);
+    expect(bridge.state().connected).toBe(true);
+  });
+
+  it('a stale tick cannot create a socket after suspension or poison the next ordinary reconnect', async () => {
+    const { bridge, paths, socket, retry } = await onlineFixture();
+    let release!: () => void, started!: () => void;
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    vi.spyOn(bridge, 'writeSettings').mockImplementationOnce(async () => { started(); await barrier; });
+    const old = socket();
+    const stale = bridge.tick();
+    await ready;
+    old.drop(RemoteSocketCloseCode.AuthorizationChanged);
+    release();
+    await stale;
+    expect(socket()).toBeNull();
+    expect(paths()).not.toContain(ticketPath);
+    await retry();
+    socket().hello(2);
+    old.drop(RemoteSocketCloseCode.Replaced);
+    expect(bridge.state().connected).toBe(true);
+    socket().drop(1006);
+    await retry();
+    socket().hello(3);
+    expect(bridge.state().connected).toBe(true);
+    expect(paths().filter(path => path === ticketPath)).toHaveLength(2);
+  });
+
+  it('a close during a pending tick cannot bypass the service cooldown', async () => {
+    const { bridge, paths, socket, retry } = await onlineFixture();
+    vi.spyOn(bridge, 'writeSettings').mockImplementationOnce(async () => {
+      socket().drop(RemoteSocketCloseCode.TryAgainLater);
+    });
+    await bridge.tick();
+    expect(paths()).toEqual([]);
+    await retry();
+    expect(paths().filter(path => path === ticketPath)).toHaveLength(1);
+  });
+
+  it.each(['stop', 'disable', 'switch', 'retry', 'remove'])('discards an in-flight policy read on %s', async action => {
+    const { bridge, request, paths, socket, retry, switchAccount } = await onlineFixture();
+    socket().drop(RemoteSocketCloseCode.AuthorizationChanged);
+    let finish!: (result: Response) => void, started!: () => void;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    request.mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; started(); }));
+    const pending = retry();
+    await ready;
+    await bridge.tick();
+    expect(paths()).toEqual([policyPath]);
+    if (action === 'stop') bridge.stop();
+    if (action === 'switch') switchAccount(null);
+    if (action === 'disable') await bridge.configure({ enabled: false });
+    if (action === 'retry') await bridge.configure({ retry: true });
+    if (action === 'remove') bridge.observeConnection({ deviceId: 'desktop', connectionVersion: '2', connectionState: RemoteDeviceConnectionState.Removed });
+    finish(policy({ connectionVersion: '3' }));
+    await pending;
+    expect(paths()).not.toContain(ticketPath);
+    expect(bridge.connectionVersion).not.toBe('3');
+    expect(socket()).toBeNull();
+  });
+
+  it('backs off 1013 and honors a rate-limited fresh ticket even with a malformed Retry-After', async () => {
+    const { bridge, request, paths, socket, retry } = await onlineFixture();
+    bridge.capabilityReconcileAt = Date.now();
+    socket().drop(RemoteSocketCloseCode.TryAgainLater);
+    expect(bridge.suspended).toBe(false);
+    expect(bridge.state().connectionReason).toBe(RemoteConnectionReason.Reconnecting);
+    expect(bridge.deviceCheck).toBeNull();
+    request.mockResolvedValueOnce(Response.json({ code: 47011, data: { retryAfterMs: 90_000 } },
+      { status: 429, headers: { 'Retry-After': 'bogus' } }));
+    await retry();
+    expect(paths()).toEqual([ticketPath]);
+    expect(bridge.transportRetryAt - Date.now()).toBeGreaterThanOrEqual(90_000);
+    vi.setSystemTime(Date.now() + 89_999);
+    await bridge.tick();
+    expect(paths()).toEqual([ticketPath]);
+    await retry();
+    expect(paths().filter(path => path === ticketPath)).toHaveLength(2);
+    socket().hello(2);
+    expect(bridge.state().connected).toBe(true);
+  });
+
+  it('respects a rejected WebSocket upgrade deadline even after local writes and manual retry', async () => {
+    const { bridge, request, paths, socket, retry } = await onlineFixture();
+    socket().drop(RemoteSocketCloseCode.TryAgainLater);
+    await retry();
+    Object.assign(socket(), { closeDiagnostic: { httpStatus: 429, retryAfterMs: 120_000, reason: RemoteSocketCloseReason.UpgradeRejected } });
+    socket().drop(1006);
+    request.mockClear();
+    await bridge.configure({ retry: true });
+    vi.setSystemTime(Date.now() + 119_999);
+    await bridge.tick();
+    expect(paths()).toEqual([]);
+    await retry();
+    expect(paths().filter(path => path === ticketPath)).toHaveLength(1);
+  });
+
+  it('stops a settings write between its version read and PATCH when authorization is invalidated', async () => {
+    const { bridge, request, paths, socket } = await onlineFixture();
+    bridge.queueControl(bridge.settings());
+    let finish!: (result: Response) => void, started!: () => void;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    request.mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; started(); }));
+    const pending = bridge.tick();
+    await ready;
+    expect(paths()[0]).toMatch(/\/settings$/u);
+    socket().drop(RemoteSocketCloseCode.AuthorizationChanged);
+    finish(reply({ settingsVersion: '2' }));
+    await pending;
+    expect(request.mock.calls.map(([, , init]) => init.method)).toEqual(['GET']);
+    expect(bridge.controls()).toHaveLength(1);
+  });
+});
 
 describe('device connection management bridge', () => {
   it.each([false, true])('opts the socket into history hints only when negotiated (%s)', async (supported) => {

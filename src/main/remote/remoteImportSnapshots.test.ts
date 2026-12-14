@@ -29,12 +29,15 @@ beforeAll(async () => {
 });
 afterAll(() => fs.rmSync(workerDirectory, { recursive: true, force: true }));
 const owner = { userId: 'A', scopeKey: 'personal' }, environment = RemoteEnvironment.Test;
-const disposals: Array<() => void> = [];
-afterEach(() => { for (const dispose of disposals.splice(0).reverse()) dispose(); vi.restoreAllMocks(); });
+const disposals: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  try { for (const dispose of disposals.splice(0).reverse()) await dispose(); }
+  finally { vi.restoreAllMocks(); }
+});
 function fixture(count = 10, size = 10) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-import-'));
   disposals.push(() => fs.rmSync(directory, { recursive: true, force: true }));
-  const db = new Database(path.join(directory, 'core.sqlite')); disposals.push(() => db.close());
+  const db = new Database(path.join(directory, 'core.sqlite')); disposals.push(() => { db.close(); });
   db.exec(`CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,title TEXT,created_at INTEGER,updated_at INTEGER,status TEXT);
     CREATE TABLE cowork_messages(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,content TEXT,metadata TEXT,created_at INTEGER,sequence INTEGER);`);
   const store = new RemoteStore(db); store.setEnabledOwner(owner);
@@ -59,7 +62,7 @@ function bridgeFixture(f = fixture()) {
   });
   bridge.importSnapshots = f.snapshots;
   bridge.owner = owner; bridge.registration = { deviceId: 'desktop', ...owner, metadataVersion: '1' }; bridge.generation = '1';
-  disposals.push(() => bridge.stop()); f.store.setWake(() => {});
+  disposals.push(() => bridge.dispose()); f.store.setWake(() => {});
   f.store.publicationOrigins.confirm(owner, 'https://example.com', null, `legacy:${payloadHash([owner.userId, owner.scopeKey, 'desktop'])}`);
   return { ...f, bridge, request };
 }

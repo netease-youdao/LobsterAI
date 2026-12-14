@@ -27,6 +27,19 @@ describe('remote settings state boundaries', () => {
     }
   });
 
+  test('device revalidation is recoverable and does not imply a sign-in failure', () => {
+    for (const errorCode of [4403, 47011, 500]) {
+      const state = { ...connected, connectionReason: RemoteConnectionReason.VerifyingDevice, errorCode };
+      expect(isRemoteOnline(state)).toBe(false);
+      expect(needsRemoteSignIn(state)).toBe(false);
+      expect(remoteConnectionFailure(state)).toBeNull();
+      expect(remoteConnectionDescription(state)).toBe('remoteVerifyingDevice');
+    }
+    expect(remoteConnectionFailure({ ...connected, connectionReason: RemoteConnectionReason.DeviceDisabled })).toBe('remoteDeviceDisabled');
+    expect(remoteConnectionFailure({ ...connected, connectionReason: RemoteConnectionReason.ConnectionReplaced })).toBe('remoteConnectionReplaced');
+    expect(remoteConnectionFailure({ ...connected, connectionReason: RemoteConnectionReason.VerifyingDevice, errorCode: 401 })).toBe('remoteLoginExpired');
+  });
+
   test('a delayed initial read cannot restore an old account after a newer sign-out event', () => {
     const signedOut = { ...connected, owner: null, connected: false, stateRevision: 11 };
     expect(isNewRemoteState(signedOut, connected)).toBe(false);

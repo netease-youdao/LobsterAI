@@ -1,5 +1,6 @@
 /** Device management is HTTP v2; the WebSocket wire protocol remains v1. */
 export const REMOTE_CONNECTION_MANAGEMENT_CAPABILITY = 'device_connection_management_v2';
+export const REMOTE_DEVICE_CONNECTIONS_PATH = '/device-connections';
 export const RemoteDeviceConnectionState = { Allowed: 'allowed', Removed: 'removed' } as const;
 export const RemoteDeviceAdmissionState = {
   Online: 'online', Offline: 'offline', Connecting: 'connecting', Reconnecting: 'reconnecting', QuotaBlocked: 'quota_blocked',
@@ -10,7 +11,7 @@ export const RemoteConnectionSyncState = { Active: 'active', PausedQuota: 'pause
 export const RemoteConnectionAction = { Remove: 'remove', Resume: 'resume' } as const;
 export const RemoteConnectionReasonCode = { Removed: 'DEVICE_CONNECTION_REMOVED', VersionConflict: 'CONNECTION_VERSION_CONFLICT', OperationConflict: 'OPERATION_ID_CONFLICT' } as const;
 export interface RemoteDeviceConnection {
-  deviceId: string; name: string; platform?: string; instanceLabel?: string; hostName?: string; isCurrent?: boolean;
+  deviceId: string; name: string; platform?: string; instanceLabel?: string; hostName?: string; isCurrent?: boolean; remoteEnabled?: boolean;
   connectionState: typeof RemoteDeviceConnectionState[keyof typeof RemoteDeviceConnectionState];
   connectionVersion: string;
   admissionState: typeof RemoteDeviceAdmissionState[keyof typeof RemoteDeviceAdmissionState];

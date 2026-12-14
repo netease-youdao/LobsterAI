@@ -34,10 +34,20 @@ const owner = { userId: '10001', scopeKey: 'personal' };
 const databases: Database.Database[] = [];
 const bridges: RemoteBridge[] = [];
 
-afterEach(() => {
-  for (const bridge of bridges.splice(0)) bridge.stop();
-  vi.restoreAllMocks();
+async function closeFixtures(): Promise<void> {
+  for (const bridge of bridges.splice(0)) await bridge.dispose();
   for (const db of databases.splice(0)) if (db.open) db.close();
+}
+
+async function removeFixtureDirectory(dir: string): Promise<void> {
+  // Windows cannot remove the SQLite files while either database is still open.
+  await closeFixtures();
+  rmSync(dir, { recursive: true, force: true });
+}
+
+afterEach(async () => {
+  try { await closeFixtures(); }
+  finally { vi.restoreAllMocks(); }
 });
 
 function fixture(file = ':memory:') {
@@ -330,7 +340,7 @@ it('rolls back a failed transcript page and recovers it once after reopening the
     expect(next.start).not.toHaveBeenCalled();
     next.bridge.stop();
     next.db.close();
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { await removeFixtureDirectory(dir); }
 });
 
 it('isolates local goal messages and lifecycle from the previous run and preserves the next real prompt after reopening', async () => {
@@ -365,7 +375,7 @@ it('isolates local goal messages and lifecycle from the previous run and preserv
     expect(real.localReservation?.runId).toBeTruthy();
     expect(real.localReservation?.runId).not.toBe(old?.runId);
     expect(() => next.service.assertLocalGoalAvailable(id)).toThrow();
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { await removeFixtureDirectory(dir); }
 });
 
 it('keeps a local steer attached to its original request across SQLite reopen and excludes it from control RPCs', async () => {
@@ -424,7 +434,7 @@ it('keeps a local steer attached to its original request across SQLite reopen an
     expect(callOps).toHaveBeenLastCalledWith(expect.anything(), expect.not.objectContaining({ localSteerIds: expect.anything() }), expect.anything());
     await recovered.cancel(id);
     expect(callOps).toHaveBeenLastCalledWith(expect.anything(), expect.not.objectContaining({ localSteerIds: expect.anything() }), expect.anything());
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { await removeFixtureDirectory(dir); }
 });
 
 it.each([DshRemoteTurnStatus.Succeeded, DshRemoteTurnStatus.Interrupted])('admits a desktop follow-up after the completed stream has a matching %s outcome', async status => {
@@ -667,7 +677,7 @@ it('persists a desktop stop while the Host is offline and rechecks the original 
   } finally {
     open?.bridge.stop();
     if (open?.db.open) open.db.close();
-    rmSync(dir, { recursive: true, force: true });
+    await removeFixtureDirectory(dir);
   }
 });
 
@@ -718,7 +728,7 @@ it('isolates search, totals, detail and history recovery across accounts in a fi
     expect(remote.run(copy.id)).toBeNull();
     expect(remote.get(`inputFence:${a.id}`)).toMatchObject({ operationId: 'old-change' });
     expect(fixtureOwner.start).not.toHaveBeenCalled();
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { await removeFixtureDirectory(dir); }
 });
 
 it.each([true, false])('recovers Turn 3 after failed follow-ups only when its own transcript is complete (complete=%s)', async complete => {
@@ -810,7 +820,7 @@ it.each([true, false])('recovers Turn 3 after failed follow-ups only when its ow
 
     f.bridge.stop();
     f.db.close();
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { await removeFixtureDirectory(dir); }
 });
 
 it('continues an old desktop run in place only after the native boundary is revalidated', async () => {
@@ -861,5 +871,5 @@ it('continues an old desktop run in place only after the native boundary is reva
     await expect(continueLegacySession(f.store, id, token, deps)).rejects.toThrow();
     expect(deps.fork).toHaveBeenCalledTimes(3);
     f.bridge.stop(); f.db.close();
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally { await removeFixtureDirectory(dir); }
 });
