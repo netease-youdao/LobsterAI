@@ -13,6 +13,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
@@ -71,6 +72,32 @@ class LoginConsentInteractionTest {
         instrumentation.runOnMainSync { span.onClick(activity.window.decorView) }
         instrumentation.waitForIdleSync()
     }
+    @Test fun installationAndLogoutLeaveLoginUncheckedButRecreationPreservesTheChoice() {
+        org.junit.Assume.assumeTrue(AccountStore(instrumentation.targetContext).read() == null)
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            // The public build starts on Home. Open the real login page without replacing its state.
+            if (!LoginGateway.isAvailable) scenario.onActivity { activity ->
+                val screen = MainActivity::class.java.declaredClasses.first { it.simpleName == "Screen" }
+                val login = screen.enumConstants!!.first { (it as Enum<*>).name == "LOGIN_METHOD" }
+                MainActivity::class.java.getDeclaredMethod("setScreen", screen)
+                    .apply { isAccessible = true }.invoke(activity, login)
+            }
+            val unchecked = L10n.source("同意协议")
+            val checked = L10n.source("已同意协议")
+            assertFalse(node(unchecked).isChecked)
+            click(unchecked)
+            assertTrue(node(checked).isChecked)
+            scenario.recreate()
+            assertTrue(node(checked).isChecked)
+            scenario.onActivity { activity ->
+                MainActivity::class.java.getDeclaredMethod("clearSignedInState", Boolean::class.javaPrimitiveType)
+                    .apply { isAccessible = true }.invoke(activity, false)
+            }
+            assertFalse(node(unchecked).isChecked)
+            assertTrue(InstallationConsent.create(instrumentation.targetContext).accepted)
+        }
+    }
+
     @Test fun declineReadReturnAcceptAndPrecheckedContinue() {
         val target = instrumentation.targetContext
         val activity = instrumentation.startActivitySync(Intent(target, MainActivity::class.java)
