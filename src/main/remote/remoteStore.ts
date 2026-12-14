@@ -1025,16 +1025,20 @@ export class RemoteStore {
     };
   }
 
+  pendingDecisionStatus(sessionId: string, runId: string): RemoteRunStatusValue | null {
+    const pending = [...this.currentDecisionValues<any>(`approval:${sessionId}:`, sessionId, runId), ...this.currentDecisionValues<any>(`localApprovalBlocker:${sessionId}:`, sessionId, runId)]
+      .filter(approval => approval.runId === runId && approval.status === 'pending');
+    const questions = this.questionStates(sessionId, runId).filter(question => question.status === 'pending');
+    return pending.some(approval => approval.resolution?.phase === 'unknown') || questions.some(question => question.resolution.phase === 'unknown') ? RemoteRunStatus.Reconciling
+      : pending.some(approval => approval.requiresLocalAction && (!approval.resolution || approval.resolution.phase === 'idle')) ? RemoteRunStatus.WaitingLocal
+      : questions.length ? RemoteRunStatus.WaitingLocal : pending.length ? RemoteRunStatus.WaitingApproval : null;
+  }
+
   refreshApprovalRunState(sessionId: string, engineRunning = false): void {
     const run = this.run(sessionId);
     if (!run || terminal.has(run.status)) return;
-    const pending = [...this.currentDecisionValues<any>(`approval:${sessionId}:`, sessionId, run.runId), ...this.currentDecisionValues<any>(`localApprovalBlocker:${sessionId}:`, sessionId, run.runId)]
-      .filter(approval => approval.runId === run.runId && approval.status === 'pending');
-    const questions = this.questionStates(sessionId, run.runId).filter(question => question.status === 'pending');
     const canMarkRunning = engineRunning && run.status !== RemoteRunStatus.Reconciling;
-    const status = pending.some(approval => approval.resolution?.phase === 'unknown') || questions.some(question => question.resolution.phase === 'unknown') ? RemoteRunStatus.Reconciling
-      : pending.some(approval => approval.requiresLocalAction && (!approval.resolution || approval.resolution.phase === 'idle')) ? RemoteRunStatus.WaitingLocal
-      : questions.length ? RemoteRunStatus.WaitingLocal : pending.length ? RemoteRunStatus.WaitingApproval : canMarkRunning ? RemoteRunStatus.Running : null;
+    const status = this.pendingDecisionStatus(sessionId, run.runId) ?? (canMarkRunning ? RemoteRunStatus.Running : null);
     if (status) this.updateRun(sessionId, status);
   }
   setAgentSummaryResolver(resolver: ((sessionId: string, owner: RemoteOwner) => RemoteAgentSummary | null) | null): void {

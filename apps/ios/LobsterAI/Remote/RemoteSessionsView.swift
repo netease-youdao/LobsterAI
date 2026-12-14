@@ -794,6 +794,12 @@ private struct RemoteSessionRow: View {
                 .foregroundColor(LobsterTheme.Colors.catalogSecondaryText)
             }
 
+            if let progress = session.historyCoverage?.status(offline: connectionStatus == "offline") {
+                Text(progress)
+                    .lobsterFont(.caption)
+                    .foregroundColor(LobsterTheme.Colors.catalogSecondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             TaskHistoryMetadata(status: session.statusPresentation, time: RemoteSessionLabels.time(session.updatedAt))
         }
     }
@@ -2535,6 +2541,33 @@ private struct RemoteConversationDetail: View {
         )
     }
 
+    @ViewBuilder
+    private func earlierHistoryNotice(_ cache: RemoteSessionCache) -> some View {
+        let online = viewModel.connectionStatus(for: cache.session.deviceId)
+        let current = viewModel.isNetworkAvailable && !viewModel.isShowingCachedData && !viewModel.isShowingPartialData
+        let earlier = cache.messagesBeforeCursor?.isEmpty == false
+        if let coverage = cache.session.historyCoverage,
+           let label = coverage.readingLabel(hasEarlierPage: earlier, loading: viewModel.isLoadingHistory,
+                                             offline: online == "offline", currentRead: current,
+                                             appliedSeq: cache.lastAppliedSeq, loaded: cache.messages.count) {
+            VStack(spacing: 6) {
+                Text(label)
+                    .lobsterFont(.caption)
+                    .foregroundColor(LobsterTheme.Colors.catalogSecondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !earlier && current && online == "online" && coverage.state == .syncing && !viewModel.isLoadingHistory {
+                    Button(L10n.text("history.progress.request"), action: viewModel.requestEarlierHistory)
+                        .lobsterFont(.caption)
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("remote.history.prioritize")
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .multilineTextAlignment(.center)
+            .remoteConversationRow(top: 0, bottom: 12)
+        }
+    }
+
     private func conversationList(_ cache: RemoteSessionCache) -> some View {
         let latestUser = RemoteActivityPresentation.latestUserMessage(in: cache.messages)
         let supportsCredits = viewModel.supportsTaskCredits(on: cache.session.deviceId)
@@ -2560,19 +2593,11 @@ private struct RemoteConversationDetail: View {
             loadingMessage: projectionWaitingMessage.map { L10n.source($0) },
             onInitialReveal: { isTranscriptRevealed = true }
         ) {
+            earlierHistoryNotice(cache)
             if let message = activityInterruptionMessage {
                 RemoteConnectivityBanner(message: L10n.source(message),
                     isInformational: projectionWaitingMessage != nil && viewModel.detailSynchronizationState != .verifyingState)
                     .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
-            } else if viewModel.isNetworkAvailable, viewModel.detailSynchronizationState == .interrupted,
-                      let error = viewModel.errorMessage {
-                VStack(spacing: 12) {
-                    RemoteConnectivityBanner(message: error)
-                    RemoteDeviceActionButton(title: L10n.source("重新加载"), style: .primary, action: viewModel.retryDetail)
-                        .frame(maxWidth: sizeCategory.isAccessibilityCategory ? .infinity : 180)
-                        .disabled(viewModel.isLoadingDetail)
-                }
-                .remoteConversationRow(top: 0, bottom: 12)
             }
             ForEach(entries) { entry in
                 conversationEntry(entry, latestUser: latestUser, credits: credits,
@@ -2619,6 +2644,27 @@ private struct RemoteConversationDetail: View {
             ForEach(displayedPendingCommands(for: cache.session.sessionId), id: \.commandId) { command in
                 pendingCommand(command)
                     .remoteConversationRow(top: 8, bottom: 8)
+            }
+            if activityInterruptionMessage == nil, viewModel.isNetworkAvailable,
+               viewModel.detailSynchronizationState == .interrupted,
+               let error = viewModel.errorMessage {
+                HStack(spacing: 2) {
+                    RemoteProcessNoticeLabel(text: error, icon: .alertCircle)
+                        .padding(.vertical, 8)
+                    Button(action: viewModel.retryDetail) {
+                        LobsterIcon(.refresh, size: 16)
+                            .foregroundColor(LobsterTheme.Colors.primaryText)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(RemoteNoticeActionStyle())
+                    .accessibilityLabel(L10n.source("重新加载"))
+                    .disabled(viewModel.isLoadingDetail)
+                }
+                .padding(.leading, 10)
+                .background(LobsterTheme.Colors.secondarySurface, in: RoundedRectangle(cornerRadius: 12))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .remoteConversationRow(top: 0, bottom: 8)
             }
         }
         .onAppear { logConversationListSnapshot(cache, phase: "appear") }
@@ -2963,11 +3009,17 @@ private struct RemoteConversationDetail: View {
         } else {
             let label = VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
-                    LobsterIcon(attachment.mimeType?.hasPrefix("image/") == true ? .photo : .document, size: 14)
-                        .foregroundColor(LobsterTheme.Colors.secondaryText)
-                    Text(name ?? (attachment.mimeType?.hasPrefix("image/") == true
-                        ? L10n.source("图片")
-                        : L10n.source("文件")))
+                    if let iconStyle = attachment.userAttachmentIconStyle {
+                        ArtifactFoldedSheetIcon(style: iconStyle, size: 18)
+                    } else {
+                        LobsterIcon(.folderFilled, size: 16)
+                            .foregroundColor(Color(dynamicLight: 0xE5A93B, dark: 0xF2B94B))
+                    }
+                    Text(name ?? (attachment.isDirectoryAttachment
+                        ? L10n.source("文件夹")
+                        : attachment.mimeType?.hasPrefix("image/") == true
+                            ? L10n.source("图片")
+                            : L10n.source("文件")))
                         .lobsterFont(.secondaryBody)
                         .foregroundColor(LobsterTheme.Colors.primaryText)
                         .lineLimit(attachment.availability == "desktop_only" && !sizeCategory.isAccessibilityCategory ? 1 : 2)

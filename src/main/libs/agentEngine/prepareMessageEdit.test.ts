@@ -90,7 +90,9 @@ describe('prepareMessageEdit DSH durable attachment restoration', () => {
 
     const fileRef1 = { attachmentId: `sha256:${'1'.repeat(64)}`, name: 'first.png', bytes: 100 };
     const fileRef2 = { attachmentId: `sha256:${'2'.repeat(64)}`, name: 'second.png', bytes: 200 };
-    const docRef = { attachmentId: `sha256:${'3'.repeat(64)}`, name: 'spec.csv', bytes: 50 };
+    const docRef = {
+      attachmentId: `sha256:${'3'.repeat(64)}`, name: 'spec.csv', bytes: 50, sourceLocalPath: '/Downloads/spec.csv',
+    };
 
     const message = makeUserMessage({
       imageAttachmentPreviews: [
@@ -134,6 +136,7 @@ describe('prepareMessageEdit DSH durable attachment restoration', () => {
     expect(readDurableFile).toHaveBeenCalledTimes(2);
     expect(readDurableFile).toHaveBeenNthCalledWith(1, fileRef2);
     expect(readDurableFile).toHaveBeenNthCalledWith(2, expect.objectContaining(docRef));
+    expect(stageRestoredBytes).toHaveBeenCalledWith(expect.objectContaining({ sourceLocalPath: docRef.sourceLocalPath }));
     expect(prepared.stagedAttachments).toEqual([
       expect.objectContaining({ name: 'second.png', kind: StagedAttachmentKind.Image }),
       expect.objectContaining({ name: 'spec.csv', kind: StagedAttachmentKind.File }),

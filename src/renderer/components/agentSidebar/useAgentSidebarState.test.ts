@@ -111,6 +111,19 @@ test('sortAgentSidebarTasks keeps per-agent list ordered chronologically even wh
   ]);
 });
 
+test('live sidebar previews drop scheduled runs on completion and keep pins, forks and regular chats', () => {
+  const running = makeSession('job', 5, 5, CoworkSessionStatusValue.Running, false, null, 'task-id');
+  const finished = { ...running, status: CoworkSessionStatusValue.Completed };
+  expect(sortAgentSidebarTasks([running])).toEqual([running]);
+  expect(sortAgentSidebarTasks([
+    finished,
+    { ...finished, id: 'failed', status: CoworkSessionStatusValue.Error },
+    { ...finished, id: 'pinned', pinned: true, updatedAt: 4 },
+    { ...finished, id: 'fork', parentSessionId: 'job', updatedAt: 3 },
+    makeSession('[定时] My notes', 2),
+  ]).map(session => session.id)).toEqual(['pinned', 'fork', '[定时] My notes']);
+});
+
 test('sortPinnedSidebarTasks supports both manual order and last-updated order', () => {
   const input = [
     makeSession('unpinned', 100, 900, CoworkSessionStatusValue.Completed, false, null),

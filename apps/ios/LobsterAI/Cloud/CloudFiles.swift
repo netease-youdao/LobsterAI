@@ -2,11 +2,12 @@ import CryptoKit
 import Foundation
 
 enum CloudFileError: LocalizedError {
-    case limitExceeded, unusable, taskChanged
+    case limitExceeded, unusable, taskChanged, sharingPermissionRequired
     case fileTooLarge(String, Int64), totalTooLarge(Int64)
 
     var errorDescription: String? {
         switch self {
+        case .sharingPermissionRequired: return L10n.text("cloud.sharing.required")
         case .limitExceeded: return L10n.source("附件数量、大小或上传额度超过当前限制。")
         case .unusable: return L10n.text("cloud.files.unusable")
         case .taskChanged: return L10n.text("cloud.turn.changed")
@@ -93,6 +94,7 @@ extension CloudWorkspace {
                 progress: @escaping (Int, Int) -> Void = { _, _ in },
                 completion: @escaping (Result<[CloudInput.Asset], Error>) -> Void) {
         let files = CloudStagedFiles(staged)
+        guard permitsAISharing else { completion(.failure(CloudFileError.sharingPermissionRequired)); return }
         func recordValidation(_ reason: String? = nil) {
             var fields: [RLogField: String] = [.operation: "validate", .page: taskID == nil ? "cloud_new" : "cloud_followup",
                 .attachmentCount: String(staged.count), .outcome: reason == nil ? "accepted" : "blocked"]

@@ -51,6 +51,7 @@ class ProfileAppearanceTest {
                                         privacyLabel = "隐私与权限", logoutLabel = "退出登录",
                                         onLanguage = { clicks.incrementAndGet(0) },
                                         onPrivacy = { clicks.incrementAndGet(1) }, onAbout = { clicks.incrementAndGet(2) },
+                                        availableAppVersion = if (dark) "1.10.0" else null,
                                         onVersion = { clicks.incrementAndGet(6) }, onLogout = { clicks.incrementAndGet(3) }, onUsage = { clicks.incrementAndGet(4) },
                                         beforeClearCache = { throw AssertionError("Dismissing the dialog cleared the cache") },
                                         languageCode = AppLanguage.SIMPLIFIED_CHINESE, onAccountClosure = { clicks.incrementAndGet(5) }) {
@@ -129,7 +130,11 @@ class ProfileAppearanceTest {
                 instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
                 instrumentation.waitForIdleSync()
                 listOf("可用积分", "语言", "隐私与权限", "关于LobsterAI", versionLabel, "退出登录", "账号注销").forEach { label ->
-                    assertTrue(awaitNode(label).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                    val node = awaitNode(label)
+                    if (label == versionLabel && android.os.Build.VERSION.SDK_INT >= 30) {
+                        assertEquals(dark, node.stateDescription?.contains("1.10.0") == true)
+                    }
+                    assertTrue(node.performAction(AccessibilityNodeInfo.ACTION_CLICK))
                 }
                 instrumentation.waitForIdleSync()
                 while (scrollForward(automation.rootInActiveWindow)) {

@@ -113,6 +113,13 @@ extension RemoteSessionsViewModel {
         if args.contains("--reply-footer") {
             setReplyFooterReview(completed: args.contains("--footer-completed"))
         }
+        if args.contains("--refresh-limited") || args.contains("--refresh-failed") {
+            setReplyFooterReview(completed: true)
+            let error: RemoteAPIError = args.contains("--refresh-limited")
+                ? .server(status: 429, code: 47011, message: "busy", details: nil)
+                : .server(status: 503, code: 47003, message: "读取失败，请重试", details: nil)
+            handleDetailFailure(error, sessionId: session.sessionId, preservingHistory: true, resubscribe: false)
+        }
         // No user/context/bootstrap is set. Network requests and task execution remain unavailable.
     }
 }

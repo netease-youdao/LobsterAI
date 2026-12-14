@@ -3,6 +3,7 @@ import type Database from 'better-sqlite3';
 import { OpenClawCronRunMetadataKey } from '../../shared/cowork/openclawCronSessionKey';
 import { stableJson } from './canonical';
 import { replaceCoreTrigger } from './remoteCoreTriggers';
+import { initializeHistoryDiscovery } from './remoteHistoryDiscovery';
 import { questionSessionSql, questionStatusSql } from './remoteQuestionEvidence';
 import { ReplyModelMetadataBytes } from './remoteReplyModel';
 import { truncateRedactedChars } from './remoteReplyProjection';
@@ -23,6 +24,7 @@ export function initializeAvailabilitySource(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_remote_live_deleted ON remote_live_revisions(session_id,object_id) WHERE deleted=1;
     CREATE INDEX IF NOT EXISTS idx_remote_message_model_turn ON cowork_messages(session_id,type,sequence);
     CREATE INDEX IF NOT EXISTS idx_cowork_messages_session_sequence ON cowork_messages(session_id,sequence DESC);`);
+  initializeHistoryDiscovery(db);
   for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
     const ref = operation === 'DELETE' ? 'OLD' : 'NEW';
     const refs = operation === 'UPDATE' ? ['OLD', 'NEW'] : [ref];

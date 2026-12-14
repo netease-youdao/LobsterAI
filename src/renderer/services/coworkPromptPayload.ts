@@ -320,8 +320,7 @@ export async function prepareCoworkPromptPayload(
         text: basePrompt,
         attachments: options.attachments.flatMap(attachment => {
           if (
-            attachment.isDirectory
-            || attachment.path.startsWith('inline:')
+            attachment.path.startsWith('inline:')
             || isPastedTextAttachment(attachment)
           ) {
             return [];

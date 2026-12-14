@@ -562,7 +562,9 @@ export class CoworkAttachmentStageService {
     const persistedRef: DshPersistedAttachmentRef = {
       kind: DshPersistedAttachmentKind.File,
       ...uploaded.file,
-      ...(meta.kind === StagedAttachmentKind.Image ? { originalIsImage: true } : {}),
+      ...(meta.kind === StagedAttachmentKind.Image
+        ? { originalIsImage: true }
+        : { sourceLocalPath: meta.sourceLocalPath }),
     };
     record.cachedUpload = {
       dshSessionId: params.dshSessionId,

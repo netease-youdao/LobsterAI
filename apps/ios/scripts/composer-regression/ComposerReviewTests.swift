@@ -198,15 +198,14 @@ struct EditorHost: View {
         XCTAssertEqual(view.text, composingText)
         view.unmarkText()
     }
-    func testKeyboardReturnSubmitsButDoesNotInsertNewline() {
+    func testKeyboardReturnInsertsNewlineInsteadOfSubmitting() {
         let view = mount(); defer { clean() }
         model.focused = true; drain()
-        let before = view.text
+        XCTAssertEqual(view.returnKeyType, .default)
         let coordinator = view.delegate as! ComposerTextEditor.Coordinator
-        XCTAssertFalse(coordinator.textView(view,
+        XCTAssertTrue(coordinator.textView(view,
             shouldChangeTextIn: NSRange(location: 0, length: 0), replacementText: "\n"))
-        XCTAssertEqual(model.submissions, 1)
-        XCTAssertEqual(view.text, before)
+        XCTAssertEqual(model.submissions, 0)
     }
     func testObserverWaitsForAllTouchesAndRecoversFromReset() {
         let observer = ComposerTouchObserver(target: nil, action: nil)

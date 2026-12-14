@@ -48,4 +48,23 @@ class RemoteHistoryAgentFiltersTest {
             .observe(listOf(session(agent = null), session(agent = "unknown", name = null)))
         assertEquals(mapOf("app" to "app", "unknown" to "当前 Agent"), filters.names("d1"))
     }
+
+    @Test fun removeAndRetainAgentsPruneDeletedAgentsPerDevice() {
+        var filters = RemoteHistoryAgentFilters().observe(listOf(
+            session(device = "d1", agent = "main"),
+            session(device = "d1", agent = "deleted"),
+            session(device = "d2", agent = "deleted"),
+        ))
+        filters = filters.removeAgents("d1", setOf("deleted"))
+        assertEquals(mapOf("main" to "main"), filters.names("d1"))
+        assertEquals(mapOf("deleted" to "deleted"), filters.names("d2"))
+
+        filters = filters.observe(listOf(session(device = "d1", agent = "stale")))
+            .retainAgents("d1", setOf("main"))
+        assertEquals(mapOf("main" to "main"), filters.names("d1"))
+        assertEquals(mapOf("deleted" to "deleted"), filters.names("d2"))
+
+        filters = filters.retainAgents("d2", emptySet())
+        assertTrue(filters.names("d2").isEmpty())
+    }
 }

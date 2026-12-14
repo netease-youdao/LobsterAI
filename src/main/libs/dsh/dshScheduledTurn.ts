@@ -266,8 +266,10 @@ export async function executeDshScheduledTask(
 
   const store = deps.coworkStore;
   const sourceId = scheduledAutomationSourceId(task.id);
+  const agentId = task.agentId || DefaultAgentId;
   const creationOptions = automationSessionOptions(store, sourceId);
-  if (store.agentOwnership?.canView(task.agentId || 'main', creationOptions.owner) === false) {
+  if (store.agentOwnership?.canView(agentId, creationOptions.owner) === false) {
+    console.warn(`[DshScheduledTurn] Agent access denied task=${task.id} agent=${agentId} sourceBound=${!!creationOptions.owner}`);
     throw new Error('Scheduled task agent is unavailable');
   }
   const { payload } = task;
@@ -287,7 +289,6 @@ export async function executeDshScheduledTask(
       ? payload.timeoutSeconds
       : undefined;
 
-  const agentId = task.agentId || DefaultAgentId;
   const workingDirectory =
     payload.kind === PayloadKind.AgentTurn ? payload.workingDirectory?.trim() : undefined;
   if (workingDirectory) {

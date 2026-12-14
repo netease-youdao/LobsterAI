@@ -43,6 +43,7 @@ import type {
   AttachmentStageOutcome,
   CoworkStagedAttachmentInput,
   DiscardStagedRequest,
+  DshFileAttachmentRef,
   OpenAttachmentPermissionSettingsRequest,
   OpenAttachmentPermissionSettingsResponse,
   PickAccessibleFileRequest,
@@ -80,6 +81,7 @@ import type {
   AgentBrowserHostZoomRequest,
 } from '../../shared/browserWebAccess/constants';
 import type { BrowserPasskeyRequest } from '../../shared/browserWebAccess/passkeys';
+import type { XLoginRequest, XPageFrame, XPageInput } from '../../shared/browserWebAccess/xLogin';
 import type {
   ContextCleanupApplyResult,
   ContextCleanupDismissResult,
@@ -119,7 +121,7 @@ import type {
   CoworkSearchMessageCursor,
   CoworkSessionContentMatch,
 } from '../../shared/cowork/search';
-import type { CoworkSessionFilterQuery } from '../../shared/cowork/sessionFilter';
+import type { CoworkSessionFilterQuery, CoworkSessionListOptions } from '../../shared/cowork/sessionFilter';
 import type {
   CoworkSideChatActionResponse,
   CoworkSideChatCreateRequest,
@@ -1133,6 +1135,9 @@ interface IElectronAPI {
         request: AgentBrowserCredentialSavePromptRequest,
       ) => Promise<AgentBrowserHostResponse>;
       onHostState: (callback: (event: AgentBrowserHostStateEvent) => void) => () => void;
+      xLogin: (request: XLoginRequest) => Promise<boolean>;
+      sendXInput: (input: XPageInput) => void;
+      onXFrame: (callback: (frame: XPageFrame) => void) => () => void;
       resolvePasskey: (request: BrowserPasskeyRequest) => Promise<AgentBrowserHostResponse>;
       credentials: {
         getAvailability: () => Promise<BrowserCredentialAvailabilityResponse>;
@@ -1318,13 +1323,7 @@ interface IElectronAPI {
     remoteManaged: (
       sessionId: string,
     ) => Promise<{ success: boolean; remoteManaged: boolean; error?: string }>;
-    listSessions: (options?: {
-      limit?: number;
-      offset?: number;
-      agentId?: string;
-      searchQuery?: string;
-      pinnedFirst?: boolean;
-    }) => Promise<{
+    listSessions: (options?: CoworkSessionListOptions) => Promise<{
       success: boolean;
       sessions?: CoworkSessionSummary[];
       hasMore?: boolean;
@@ -1702,6 +1701,7 @@ interface IElectronAPI {
     stageFromBytes: (request: StageFromBytesRequest) => Promise<AttachmentStageOutcome>;
     discardStaged: (request: DiscardStagedRequest) => Promise<{ success: boolean }>;
     readDurableImage: (request: ReadDurableImageRequest) => Promise<ReadDurableImageResponse>;
+    resolveDurableFilePath: (ref: DshFileAttachmentRef) => Promise<string | null>;
     openPermissionSettings: (
       request: OpenAttachmentPermissionSettingsRequest,
     ) => Promise<OpenAttachmentPermissionSettingsResponse>;

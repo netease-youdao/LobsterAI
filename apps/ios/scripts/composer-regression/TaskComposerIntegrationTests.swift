@@ -536,20 +536,21 @@ private struct RecommendationComposerHost: View {
         XCTAssertEqual(editor.text, "")
     }
 
-    func testCommittedTextKeyboardSendStillClearsWithoutAddingNewline() {
+    func testCommittedTextKeyboardReturnAllowsNewlineInsteadOfSending() {
         model.draft = "已确认中文 English 🙂"
         model.acceptsSubmission = true
         drain()
         let editor = find(ComposerUIKitTextView.self)!
         editor.becomeFirstResponder()
         drain()
+        XCTAssertEqual(editor.returnKeyType, .default)
         let coordinator = editor.delegate as! ComposerTextEditor.Coordinator
-        XCTAssertFalse(coordinator.textView(editor, shouldChangeTextIn: editor.selectedRange,
-                                            replacementText: "\n"))
+        XCTAssertTrue(coordinator.textView(editor, shouldChangeTextIn: editor.selectedRange,
+                                           replacementText: "\n"))
         drain()
-        XCTAssertEqual(model.submissions.map { $0.0 }, ["已确认中文 English 🙂"])
-        XCTAssertEqual(model.draft, "")
-        XCTAssertEqual(editor.text, "")
+        XCTAssertTrue(model.submissions.isEmpty)
+        XCTAssertEqual(model.draft, "已确认中文 English 🙂")
+        XCTAssertEqual(editor.text, "已确认中文 English 🙂")
     }
 
     func testRejectedCompositionCanBeEditedAndRetried() {

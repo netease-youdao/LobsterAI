@@ -62,7 +62,13 @@ describe('prepareCoworkPromptPayload', () => {
       success: true,
       payload: {
         finalPrompt: 'continue\n\nFile: /tmp/file.txt\nFolder: /tmp/folder',
-        localInput: { text: 'continue', attachments: [{ path: '/tmp/file.txt', name: 'file.txt', intent: 'file' }] },
+        localInput: {
+          text: 'continue',
+          attachments: [
+            { path: '/tmp/file.txt', name: 'file.txt', intent: 'file' },
+            { path: '/tmp/folder', name: 'folder', intent: 'file' },
+          ],
+        },
       },
     });
   });
@@ -84,7 +90,13 @@ describe('prepareCoworkPromptPayload', () => {
       success: true,
       payload: {
         finalPrompt: 'continue\n\nFile: C:\\Users\\tester\\notes.txt\nFolder: D:\\workspace\\assets',
-        localInput: { text: 'continue', attachments: [{ path: 'C:\\Users\\tester\\notes.txt', name: 'notes.txt', intent: 'file' }] },
+        localInput: {
+          text: 'continue',
+          attachments: [
+            { path: 'C:\\Users\\tester\\notes.txt', name: 'notes.txt', intent: 'file' },
+            { path: 'D:\\workspace\\assets', name: 'assets', intent: 'file' },
+          ],
+        },
       },
     });
   });

@@ -1,3 +1,8 @@
+import { DshPersistedAttachmentKind } from '../../shared/attachments/constants';
+import type { DshFileAttachmentRef } from '../../shared/attachments/types';
+import { expandPastedTextBlocks } from '../../shared/cowork/pastedText';
+import type { CoworkMessage } from '../types/cowork';
+import { appendCopiedMessageFiles } from '../utils/userMessageFileAttachments';
 import { copyTextAndHtmlToClipboard, copyTextToClipboard } from './clipboard';
 
 /**
@@ -147,6 +152,34 @@ export const resolveMessageImagesForCopy = async (
   }
   return resolved;
 };
+
+/** Path references already live in the prompt. Staged files only live in metadata. */
+export async function resolveMessageCopyText(
+  message: Pick<CoworkMessage, 'content' | 'metadata'>,
+  fileLabel: string,
+  resolveDurablePath: (ref: DshFileAttachmentRef) => Promise<string | null> =
+    ref => window.electron.attachments.resolveDurableFilePath(ref),
+): Promise<string> {
+  const text = expandPastedTextBlocks(message.content || '');
+  const refs = message.metadata?.dshAttachments;
+  if (!Array.isArray(refs) || !refs.length) return text;
+
+  const files: { path?: string; name: string }[] = [];
+  for (const ref of refs) {
+    if (ref.kind !== DshPersistedAttachmentKind.File || ref.originalIsImage) continue;
+    let path = ref.sourceLocalPath;
+    // A macOS filename may contain line breaks, which cannot fit a single path line.
+    if (!path || /[\r\n]/.test(path)) {
+      try {
+        path = await resolveDurablePath(ref) ?? undefined;
+      } catch {
+        path = undefined;
+      }
+    }
+    files.push({ path, name: ref.name });
+  }
+  return appendCopiedMessageFiles(text, files, fileLabel);
+}
 
 /** Copies a message's text, plus its images when it has any. */
 export const copyMessageToClipboard = async (

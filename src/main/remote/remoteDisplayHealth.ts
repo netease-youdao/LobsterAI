@@ -8,6 +8,7 @@ import { availabilityRecoveryMetadataValid, liveAutoRecoveryRetryable, readAvail
 import { readRemoteDisplayDeletionHealth, type RemoteDisplayDeletionHealth } from './remoteDisplayDeletionHealth';
 import { readRemoteDisplayAdmission, RemoteSyncAdmissionBudgetError } from './remoteDisplayHealthAdmission';
 import { displayTaskRecoveryBusy, readRemoteDisplayTaskHealth, type TaskSyncHealth } from './remoteDisplayHealthTask';
+import { inventoryHealth } from './remoteHistoryInventory';
 import { RemotePerformanceDetail } from './remotePerformanceLog';
 
 export const RemoteDisplayHealthStatus = { Known: 'known', Unknown: 'unknown' } as const;
@@ -26,6 +27,7 @@ export interface RemoteDisplayHealthInput {
   /** Null preserves the bridge's absence of an active availability context. */
   availabilityScope: string | null;
   historySupported: boolean;
+  coverageSupported?: boolean;
   settingsKey: string; controlsKey: string; nameKey: string; catalogFailureKey: string;
 }
 export interface RemoteDisplayAvailabilityHealth {
@@ -269,7 +271,9 @@ export function collectRemoteDisplayHealth(input: RemoteDisplayHealthInput): Rem
             UNION ALL SELECT a.representation,a.revision,r.revision FROM remote_live_tools r
             JOIN remote_availability_health_acks a ON a.scope=? AND a.session_id=r.session_id AND a.object_key='tool:'||r.tool_id
             WHERE r.session_id=? AND a.revision>=r.revision)`, scope, row.local_id, scope, row.local_id);
-        if (representations && count(representations.desktopOnly) > 0) desktopOnlySessions++;
+        const inventory = input.coverageSupported && !deletion && saved.phase === 'active'
+          ? inventoryHealth(control, scope, row.local_id, saved.sessionId as string, saved.writerGeneration as string, saved.controlEpoch, saved.factSeq) : null;
+        if (inventory?.desktopOnly || representations && count(representations.desktopOnly) > 0) desktopOnlySessions++;
         const unavailable = !!representations && count(representations.unavailable) > 0;
         const faultRow = scalar<{ total: number; nextRetryAt: number | null; liveObjects: number }>(control,
           `SELECT COUNT(*) AS total,MIN(next_retry) AS nextRetryAt,
@@ -313,9 +317,13 @@ export function collectRemoteDisplayHealth(input: RemoteDisplayHealthInput): Rem
           const operation = scalar(historyDb, "SELECT 1 FROM history_operations WHERE scope=? AND local_id=? AND writer_generation=? AND state='pending' LIMIT 1", scope, row.local_id, saved.writerGeneration);
           taskLanes.history = operation || BigInt(String(historySession.resolvedSourceSeq)) < BigInt(legacySource) ? Lane.Pending : Lane.Idle;
         }
-        if (fault || recovery) {
+        if (inventory?.gap) taskLanes.history = Lane.Degraded;
+        else if (inventory?.pending && (!taskLanes.history || taskLanes.history === Lane.Idle)) taskLanes.history = Lane.Pending;
+        const unreadyControl = input.coverageSupported && !deletion && saved.phase !== 'active' && !!recovery;
+        if (fault || recovery || inventory?.gap) {
           availabilityFailedSessions++;
-          const nextRetryAt = fault ? count(faultRow.nextRetryAt) : 0, hasLiveFault = count(faultRow.liveObjects) > 0;
+          const nextRetryAt = fault ? count(faultRow.nextRetryAt) : 0;
+          const hasLiveFault = count(faultRow.liveObjects) > 0 || !!inventory?.gap || !!unreadyControl;
           const hasLiveAutoRetry = !hasLiveFault && !hasHistoryRecovery && !deletion && saved.phase === 'active'
             && liveAutoRecoveryRetryable(control, scope, row.local_id);
           if (availabilityTaskIssues.length < 20) availabilityTaskIssues.push({ localSessionId: row.local_id,
@@ -325,7 +333,7 @@ export function collectRemoteDisplayHealth(input: RemoteDisplayHealthInput): Rem
         }
         if (recovery) taskLanes.recovery = recovery.state === RemoteSyncRecoveryState.Blocked ? Lane.Degraded : Lane.Pending;
         if (Object.values(taskLanes).some(lane => lane !== Lane.Idle)) pending++;
-        degraded ||= unavailable || fault || !!recovery || Object.values(taskLanes).includes(Lane.Unknown);
+        degraded ||= unavailable || fault || !!inventory?.gap || !!recovery || Object.values(taskLanes).includes(Lane.Unknown);
         oldest = minTime([oldest, timestamp(messages.oldest), ...requests.map(request => timestamp(request.oldest)), deletionPending ? timestamp(deletion!.deletedAt) : null]);
         for (const [name, status] of Object.entries(taskLanes)) {
           const lane = name as keyof RemoteSyncLanes;

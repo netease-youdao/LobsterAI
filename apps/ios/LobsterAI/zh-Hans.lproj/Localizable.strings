@@ -60,6 +60,10 @@
 
 "app.protocol_block.title" = "远控环境版本未就绪";
 "app.protocol_block.later" = "稍后";
+"app.update.title" = "发现新版本";
+"app.update.message" = "LobsterAI %@ 已发布，可前往 App Store 更新。";
+"app.update.later" = "暂不更新";
+"app.update.now" = "立即更新";
 "app.launch.headline" = "我是 LobsterAI";
 "app.launch.subtitle" = "全场景办公助手 Agent";
 "app.launch_ad.badge" = "广告";
@@ -288,6 +292,7 @@
 "添加技能或套件" = "添加技能或套件";
 "添加附件" = "添加附件";
 "电脑查看" = "电脑查看";
+"文件夹" = "文件夹";
 "登录" = "登录";
 "知道了" = "知道了";
 "继续" = "继续";
@@ -1141,6 +1146,22 @@
 "devices.onlineSlot.summary" = "在线 %lld / %lld";
 "devices.onlineSlot.count" = "在线 %lld 台";
 "devices.quota.normal" = "最多支持 %lld 台电脑同时在线";
+"devices.history.ready" = "在线 · 可发任务";
+"history.progress.both" = "%ld 个会话正在补齐历史，%ld 个需要处理";
+"history.progress.syncingOne" = "正在补齐 1 个会话的历史记录";
+"history.progress.attentionOne" = "1 个会话的历史记录需要处理";
+"history.progress.syncing" = "正在补齐 %ld 个会话的历史记录";
+"history.progress.attention" = "%ld 个会话的历史记录需要处理";
+"history.progress.paused" = "历史记录暂停同步，等待电脑上线";
+"history.progress.blocked" = "历史同步受阻，请在电脑上检查";
+"history.progress.desktopOnly" = "%ld 条记录仅可在电脑查看";
+"history.progress.partial" = "部分历史记录暂不可用";
+"history.progress.messages" = "已核对 %ld/%ld 条消息";
+"history.progress.preparing" = "正在补齐历史记录";
+"history.progress.loading" = "正在获取更早的记录…";
+"history.progress.beginning" = "已到开头 · 截至上次核对";
+"history.progress.available" = "已显示当前可用的记录";
+"history.progress.request" = "优先同步此会话";
 "devices.status.ready" = "在线可用";
 "devices.status.syncing" = "在线 · 同步中…";
 "devices.status.syncError" = "在线 · 记录同步异常";
@@ -2561,3 +2582,18 @@
 "drawer.filter.clear" = "清除筛选";
 "drawer.filter.clearShort" = "清除";
 "drawer.filter.accessibilityLabel" = "筛选任务";
+
+"cloud.sharing.title" = "允许云端 AI 处理任务内容吗？";
+"cloud.sharing.message" = "为完成你的任务，LobsterAI 会把消息、相关对话记录和你添加的图片或文件内容发送给对应的 AI 服务商。\n\n你可以指定模型，也可以选择「快速」或「旗舰」，由系统自动选择模型。\n\n本次及今后的云端任务可由以下服务商处理：%@。";
+"cloud.sharing.allow" = "允许使用";
+"cloud.sharing.send" = "允许并发送";
+"cloud.sharing.decline" = "暂不允许";
+"cloud.sharing.required" = "需要你的授权才能发送云端任务。";
+"cloud.sharing.resume" = "授权并恢复待发送任务";
+"cloud.sharing.separator" = "、";
+"cloud.sharing.provider.deepseek" = "DeepSeek（深度求索）";
+"cloud.sharing.provider.qwen" = "阿里云（通义千问）";
+"cloud.sharing.provider.glm" = "智谱（GLM）";
+"cloud.sharing.provider.kimi" = "月之暗面（Kimi）";
+"cloud.sharing.provider.minimax" = "MiniMax";
+"cloud.sharing.provider.doubao" = "火山引擎（豆包）";
