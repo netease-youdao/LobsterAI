@@ -168,7 +168,7 @@ extension CloudWorkspace {
             guard base.run?.isTerminal != false else { return }
             target = base.task.id; version = base.task.version
         case .answer:
-            guard !detailLoading, let question, base.canAnswer(question),
+            guard permitsAISharing, !detailLoading, let question, base.canAnswer(question),
                   let id = question.questionId, let revision = question.version, let answer,
                   !((answer.text ?? "").isEmpty && (answer.optionIds ?? []).isEmpty) else { return }
             target = id; version = revision
@@ -274,6 +274,7 @@ extension CloudWorkspace {
 
     func resolveControl(recover: Bool = true, replayIfMissing: Bool = true, automatically: Bool = false, analytics: AnalyticsUserAction? = nil) {
         guard !sending, let control = pendingControl, let url = try? journalURL().appendingPathExtension("command") else { return }
+        guard control.kind != .answer || permitsAISharing else { return }
         sending = true
         if !automatically { writeError = nil }
         func clear() {
@@ -413,6 +414,7 @@ extension CloudWorkspace {
 
     func submitImageCommand(run: String, operation: CloudImageOperation, command: CloudImageOperation.Command,
                             completion: @escaping (Result<CloudImageOperation.Receipt, RemoteAPIError>) -> Void) {
+        guard command.decision != "approve" || permitsAISharing else { completion(.failure(.invalidConfiguration)); return }
         guard Self.validID(run), Self.validID(operation.id), command.expectedVersion == operation.version,
               operation.permits(command.decision ?? "claim") else {
             completion(.failure(.invalidResponse)); return

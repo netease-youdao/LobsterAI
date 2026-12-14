@@ -339,6 +339,7 @@ internal object L10n {
         "电脑已离线" to "Computer offline",
         "该任务记录暂未同步。在电脑上打开 LobsterAI 并保持联网，上线后将自动加载。" to "This task has not synced. Open LobsterAI on your computer and keep it online to load it automatically.",
         "文件" to "File",
+        "文件夹" to "Folder",
         "电子表格" to "Spreadsheet",
         "文档" to "Document",
         "幻灯片" to "Presentation",

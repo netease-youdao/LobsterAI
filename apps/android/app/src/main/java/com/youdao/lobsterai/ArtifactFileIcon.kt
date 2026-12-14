@@ -16,6 +16,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.PathParser
@@ -66,39 +67,59 @@ private val sheetPath = PathParser.createPathFromPathData("M7.5,2H17.1Q18.2,2 19
 private val foldPath = PathParser.createPathFromPathData("M23.8,8.2L17.8,2.2V5.7Q17.8,8.2 20.3,8.2Z")
 
 @Composable
-internal fun ArtifactFileIcon(name: String, compact: Boolean, mimeType: String?, large: Boolean = false) {
+internal fun ArtifactFoldedSheetIcon(name: String, mimeType: String?, size: Dp = 18.dp) {
     val mark = fileMark(name, mimeType)
     val tint = Color((if (isLobsterInDarkTheme()) mark.dark else mark.light) or 0xff000000.toInt())
     val glyph = remember(mark) { mark.glyph.takeIf { it.isNotEmpty() }?.let(PathParser::createPathFromPathData) }
+    Canvas(Modifier.size(size)) {
+        drawIntoCanvas {
+            val canvas = it.nativeCanvas
+            canvas.save()
+            canvas.scale(this.size.width / 28f, this.size.height / 28f)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = tint.toArgb() }
+            canvas.drawPath(sheetPath, paint)
+            paint.color = if (mark == FileMark.Text || mark == FileMark.Generic) 0x29000000 else 0xadffffff.toInt()
+            canvas.drawPath(foldPath, paint)
+            paint.color = if (mark == FileMark.JavaScript) 0xff1f2937.toInt() else -1
+            if (glyph != null) {
+                paint.style = if (mark.filled) Paint.Style.FILL else Paint.Style.STROKE
+                paint.strokeWidth = 1.4f
+                paint.strokeCap = Paint.Cap.ROUND
+                paint.strokeJoin = Paint.Join.ROUND
+                canvas.drawPath(glyph, paint)
+            } else {
+                paint.typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
+                paint.textAlign = Paint.Align.CENTER
+                paint.textSize = when (mark) { FileMark.Pdf -> 6.02f; FileMark.Markdown -> 7.14f
+                    FileMark.Word, FileMark.Slides -> 9.52f; else -> 7.9f }
+                canvas.drawText(mark.label, 14f, 16.38f - (paint.ascent() + paint.descent()) / 2, paint)
+            }
+            canvas.restore()
+        }
+    }
+}
+
+@Composable
+internal fun RemoteUserAttachmentIcon(name: String, mimeType: String?) {
+    if (isDirectoryAttachmentMimeType(mimeType)) {
+        LobsterIcon(
+            LobsterIconName.FolderFilled,
+            16.dp,
+            tint = Color(if (isLobsterInDarkTheme()) 0xFFF2B94BL else 0xFFE5A93BL),
+        )
+    } else {
+        ArtifactFoldedSheetIcon(name = name, mimeType = mimeType, size = 18.dp)
+    }
+}
+
+@Composable
+internal fun ArtifactFileIcon(name: String, compact: Boolean, mimeType: String?, large: Boolean = false) {
+    val mark = fileMark(name, mimeType)
+    val tint = Color((if (isLobsterInDarkTheme()) mark.dark else mark.light) or 0xff000000.toInt())
     val shape = RoundedCornerShape(if (large) 22.dp else if (compact) 9.dp else 12.dp)
     Box(Modifier.size(if (large) 84.dp else if (compact) 32.dp else 42.dp).background(tint.copy(alpha = .1f), shape)
         .border(.5.dp, tint.copy(alpha = .14f), shape), contentAlignment = Alignment.Center) {
-        Canvas(Modifier.size(if (large) 48.dp else if (compact) 20.dp else 25.dp)) {
-            drawIntoCanvas {
-                val canvas = it.nativeCanvas
-                canvas.save()
-                canvas.scale(size.width / 28f, size.height / 28f)
-                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = tint.toArgb() }
-                canvas.drawPath(sheetPath, paint)
-                paint.color = if (mark == FileMark.Text || mark == FileMark.Generic) 0x29000000 else 0xadffffff.toInt()
-                canvas.drawPath(foldPath, paint)
-                paint.color = if (mark == FileMark.JavaScript) 0xff1f2937.toInt() else -1
-                if (glyph != null) {
-                    paint.style = if (mark.filled) Paint.Style.FILL else Paint.Style.STROKE
-                    paint.strokeWidth = 1.4f
-                    paint.strokeCap = Paint.Cap.ROUND
-                    paint.strokeJoin = Paint.Join.ROUND
-                    canvas.drawPath(glyph, paint)
-                } else {
-                    paint.typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
-                    paint.textAlign = Paint.Align.CENTER
-                    paint.textSize = when (mark) { FileMark.Pdf -> 6.02f; FileMark.Markdown -> 7.14f
-                        FileMark.Word, FileMark.Slides -> 9.52f; else -> 7.9f }
-                    canvas.drawText(mark.label, 14f, 16.38f - (paint.ascent() + paint.descent()) / 2, paint)
-                }
-                canvas.restore()
-            }
-        }
+        ArtifactFoldedSheetIcon(name = name, mimeType = mimeType, size = if (large) 48.dp else if (compact) 20.dp else 25.dp)
     }
 }
 

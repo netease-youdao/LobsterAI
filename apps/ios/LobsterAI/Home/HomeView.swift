@@ -384,6 +384,7 @@ private struct HomeMainContent: View {
                         toggleAttachmentMenu: self.toggleAttachmentMenu,
                         submitRemoteTask: self.submitHomeTask,
                         stopControl: nil,
+                        authorizeSend: cloud.isCloud ? cloud.authorizeSharing : nil,
                         analyticsPage: cloud.isCloud ? "cloud_new" : "new_task",
                         progressLabel: cloud.isCloud && (isPreparingAttachments || cloud.hasPendingTurn) ? L10n.text("cloud.turn.sending") : nil,
                         contextHeader: AnyView(self.composerContextHeader(desktopAgent: desktopAgent)),
@@ -3626,6 +3627,7 @@ struct TaskComposer: View {
     let toggleAttachmentMenu: () -> Void
     let submitRemoteTask: (String, Bool, AnalyticsOperation) -> Bool
     let stopControl: TaskComposerStopControl?
+    var authorizeSend: ((@escaping () -> Void) -> Void)?
     var analyticsPage: String = "new_task"
     var showsAttachmentButton = true
     var skillSelection: ComposerSkillSelection? = nil
@@ -4462,6 +4464,12 @@ struct TaskComposer: View {
             }
             return
         }
+        if let authorizeSend { authorizeSend(submitAuthorized) }
+        else { submitAuthorized() }
+    }
+
+    private func submitAuthorized() {
+        guard canSend else { return }
         let attachmentCount = attachments.count
         os_log(
             "Home composer submission requested; has_content=%{public}@ attachment_count=%{public}ld",
@@ -5723,7 +5731,7 @@ private struct ComposerTextEditor: UIViewRepresentable {
         view.textColor = ComposerTextStyle.color
         view.typingAttributes = ComposerTextStyle.attributes
         view.tintColor = LobsterTheme.Colors.accentUI
-        view.returnKeyType = .send
+        view.returnKeyType = .default
         view.textContainerInset = UIEdgeInsets(top: 12, left: 0, bottom: 12, right: 0)
         view.textContainer.lineFragmentPadding = 0
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -5971,14 +5979,8 @@ private struct ComposerTextEditor: UIViewRepresentable {
 
         func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange,
                       replacementText text: String) -> Bool {
-            // A menu-inserted newline edits the draft; the keyboard retains Send.
-            if text == "\n", textView.markedTextRange == nil,
-               (textView as? ComposerUIKitTextView)?.isInsertingNewline != true {
-                os_log("Composer keyboard send requested", log: AppLog.renderer, type: .debug)
-                parent.onSubmit()
-                return false
-            }
-            return true
+            // Keyboard Return inserts a newline; sending uses the explicit send button.
+            true
         }
 
         func textViewDidChange(_ textView: UITextView) {

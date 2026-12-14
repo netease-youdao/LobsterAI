@@ -64,6 +64,28 @@ struct RemoteHistoryAgentFilters {
     mutating func removeDevice(_ deviceId: String) {
         namesByDevice.removeValue(forKey: deviceId)
     }
+
+    mutating func removeAgents(_ agentIds: Set<String>, on deviceId: String) {
+        guard !agentIds.isEmpty, var deviceNames = namesByDevice[deviceId] else { return }
+        for agentId in agentIds {
+            deviceNames.removeValue(forKey: agentId)
+        }
+        if deviceNames.isEmpty {
+            namesByDevice.removeValue(forKey: deviceId)
+        } else {
+            namesByDevice[deviceId] = deviceNames
+        }
+    }
+
+    mutating func retainAgents(_ allowedAgentIds: Set<String>, on deviceId: String) {
+        guard var deviceNames = namesByDevice[deviceId] else { return }
+        deviceNames = deviceNames.filter { allowedAgentIds.contains($0.key) }
+        if deviceNames.isEmpty {
+            namesByDevice.removeValue(forKey: deviceId)
+        } else {
+            namesByDevice[deviceId] = deviceNames
+        }
+    }
 }
 
 /// Aligns built-in main Agent display naming with the desktop client while
@@ -614,7 +636,18 @@ struct RemoteContentBlock: Codable, Equatable, Identifiable {
     let availability: String?
     let reason: String?
 
+    static let directoryMIMEType = "inode/directory"
+
     var isDesktopQuote: Bool { type == "text" && blockId?.hasPrefix("quote_") == true }
+
+    var isDirectoryAttachment: Bool {
+        mimeType?.lowercased() == Self.directoryMIMEType
+    }
+
+    var userAttachmentIconStyle: ConversationArtifactIconStyle? {
+        if isDirectoryAttachment { return nil }
+        return ConversationArtifactDescriptor.describe(fileName: name ?? "", mimeType: mimeType).iconStyle
+    }
 
     var id: String {
         blockId ?? [type, toolCallId, artifactId, name, text].compactMap { $0 }.joined(separator: ":")

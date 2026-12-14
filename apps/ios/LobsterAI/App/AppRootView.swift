@@ -357,6 +357,7 @@ struct AppRootView: View {
                 .lobsterAlert(isPresented: Binding(get: { loginClient.isSessionExpired }, set: { if !$0 { loginClient.dismissSessionExpired() } })) {
                     LobsterAlert(title: Text(L10n.text("login.session.expired")), dismissButton: .default(Text(L10n.text("common.done"))))
                 }
+            CloudSharingPresenter(cloud: cloud, entryVisible: cloudEntryVisible)
             protocolBlockAlertPresenter
             manualDisconnectAlertPresenter
             sessionListActionLayer.zIndex(9)
@@ -677,6 +678,11 @@ struct AppRootView: View {
             // The session model owns the bounded background lease. Transient
             // interruptions (including badge permission) must not close the socket.
         }
+    }
+
+    private var cloudEntryVisible: Bool {
+        loginClient.isLoggedIn && appIsActive && !isPresentingOverlay && !isDrawerPresented &&
+            ((cloud.isCloud && navigation.destination == .home) || (cloud.showsTaskDetail && navigation.showsConversation))
     }
 
     private var protocolBlockAlertPresenter: some View {
@@ -2000,6 +2006,37 @@ private struct ColdLaunchAdSlotView: View {
     }
 }
 
+
+struct CloudSharingPresenter: View {
+    @ObservedObject var cloud: CloudWorkspace
+    let entryVisible: Bool
+
+    var body: some View {
+        VStack {
+            if entryVisible && !cloud.permitsAISharing && (cloud.hasPendingTurn || cloud.pendingControl?.kind == .answer) {
+                Button(L10n.text("cloud.sharing.resume")) {
+                    cloud.authorizeSharing { cloud.recoverPendingOperation() }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .task(id: entryVisible ? cloud.preferenceKey : nil) {
+            if entryVisible { cloud.offerSharingOnEntry() }
+        }
+        .lobsterAlert(item: Binding(get: { cloud.sharingRequest }, set: { _ in }), abovePresentedSheet: true) { request in
+            var alert = LobsterAlert(title: Text(L10n.text("cloud.sharing.title")),
+                message: Text(L10n.text("cloud.sharing.message", CloudWorkspace.sharingProviders.map { L10n.text($0) }.joined(separator: L10n.text("cloud.sharing.separator")))),
+                primaryButton: .default(Text(request.onAllow == nil ? L10n.text("cloud.sharing.allow") : L10n.text("cloud.sharing.send"))) {
+                    cloud.resolveSharing(request, allow: true)
+                },
+                secondaryButton: .cancel(Text(L10n.text("cloud.sharing.decline"))) {
+                    cloud.resolveSharing(request, allow: false)
+                })
+            alert.usesLeadingTextAlignment = true
+            return alert
+        }
+    }
+}
 
 // UserDefaults is scoped to this installation, unlike credentials stored in Keychain.
 enum InstallationConsent {

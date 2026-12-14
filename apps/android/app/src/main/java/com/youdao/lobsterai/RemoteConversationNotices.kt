@@ -70,6 +70,7 @@ internal fun RemoteConversationStatusNotice(
     actionTitle: String? = null,
     action: (() -> Unit)? = null,
     informational: Boolean = false,
+    modifier: Modifier = Modifier,
 ) {
     val dark = isLobsterInDarkTheme()
     val warning = if (dark) LobsterColors.DarkCatalogWarning else LobsterColors.CatalogWarning
@@ -88,7 +89,7 @@ internal fun RemoteConversationStatusNotice(
             }
         }
     }
-    Row(Modifier.fillMaxWidth().background(tint.copy(alpha = 0.035f), shape)
+    Row(modifier.fillMaxWidth().background(tint.copy(alpha = 0.035f), shape)
         .border(0.5.dp, tint.copy(alpha = 0.12f), shape)
         .padding(horizontal = 12.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {

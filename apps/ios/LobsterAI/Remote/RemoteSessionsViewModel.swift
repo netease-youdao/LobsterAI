@@ -1553,6 +1553,13 @@ final class RemoteSessionsViewModel: ObservableObject {
                 self.observeReadState(fetched, serverTime: page.lastPage.serverTime)
                 self.historyAgentFilters.observe(fetched)
                 self.drawerAgentFilters.observe(fetched)
+                if !more && page.nextCursor == nil {
+                    self.pruneDeletedHistoricalAgents(
+                        usingCompleteSessions: page.items,
+                        scope: targetScope,
+                        readableDeviceIds: Set(self.devices.filter(\.hasReadAccess).map(\.deviceId))
+                    )
+                }
                 if !more { self.refreshActiveAgentSpaceIfNeeded() }
                 self.refreshDetailIfCatalogIsAhead(fetched)
                 self.recentNetworkPublishedGeneration = generation
@@ -1859,8 +1866,24 @@ final class RemoteSessionsViewModel: ObservableObject {
                 self.store.saveSessionSummaries(fetched, scope: context.scope, completion: nil)
                 self.observeReadState(fetched, serverTime: page.lastPage.serverTime)
                 self.locallyCreatedSessionIDs.subtract(fetched.map(\.sessionId))
-                self.drawerAgentSessions[agentId] = page.items
-                self.drawerAgentCursors[agentId] = page.nextCursor
+                if replacesPage, page.items.isEmpty, page.nextCursor == nil,
+                   let catalog = self.agentCatalogs[device.deviceId],
+                   catalog.syncStatus == "ready",
+                   !catalog.items.contains(where: { $0.agentId == agentId }),
+                   self.pendingDrawerSessions(for: agentId, on: device, defaultAgentId: defaultID).isEmpty {
+                    self.drawerAgentFilters.removeAgents([agentId], on: device.deviceId)
+                    self.historyAgentFilters.removeAgents([agentId], on: device.deviceId)
+                    self.drawerAgentSessions.removeValue(forKey: agentId)
+                    self.drawerAgentCursors.removeValue(forKey: agentId)
+                    self.drawerAgentErrors.removeValue(forKey: agentId)
+                    self.drawerAgentRefreshNeeded.remove(agentId)
+                    if self.activeAgentSpaceID == agentId {
+                        self.activeAgentSpaceID = nil
+                    }
+                } else {
+                    self.drawerAgentSessions[agentId] = page.items
+                    self.drawerAgentCursors[agentId] = page.nextCursor
+                }
             case .failure(let error):
                 self.drawerAgentErrors[agentId] = Self.message(for: error)
             }
@@ -1968,7 +1991,11 @@ final class RemoteSessionsViewModel: ObservableObject {
             drawerAgentCursors = drawerAgentCursors.filter { validIDs.contains($0.key) }
             drawerAgentErrors = drawerAgentErrors.filter { validIDs.contains($0.key) }
         }
-        guard let activeAgentSpaceID, validIDs.contains(activeAgentSpaceID) else { return }
+        guard let activeAgentSpaceID else { return }
+        guard validIDs.contains(activeAgentSpaceID) else {
+            self.activeAgentSpaceID = nil
+            return
+        }
         if drawerAgentDeviceID != device.deviceId {
             drawerAgentGeneration += 1
             loadingDrawerAgentIDs = []
@@ -2784,6 +2811,13 @@ final class RemoteSessionsViewModel: ObservableObject {
                 if changed {
                     self.agentCatalogs[device.deviceId] = catalog
                 }
+                if catalog.syncStatus == "ready", let previousAgentIDs {
+                    let catalogIDs = Set(catalog.items.map(\.agentId))
+                    let removedIDs = Set(previousAgentIDs).subtracting(catalogIDs)
+                    if !removedIDs.isEmpty {
+                        self.pruneRemovedAgents(removedIDs, on: device, catalog: catalog, scope: scope)
+                    }
+                }
                 if self.selectedCreateDevice?.deviceId == device.deviceId,
                    previousAgentIDs != catalog.items.map(\.agentId) || self.activeAgentSpaceID != nil {
                     self.refreshActiveAgentSpaceIfNeeded()
@@ -2794,6 +2828,67 @@ final class RemoteSessionsViewModel: ObservableObject {
                 if changed {
                     self.agentStore.saveAgentCatalog(catalog, scope: scope)
                 }
+            }
+        }
+    }
+
+    private func pruneRemovedAgents(
+        _ removedIDs: Set<String>,
+        on device: RemoteDesktopDevice,
+        catalog: RemoteAgentCatalog,
+        scope: RemoteOwnerScope
+    ) {
+        guard !removedIDs.isEmpty else { return }
+        drawerAgentFilters.removeAgents(removedIDs, on: device.deviceId)
+        historyAgentFilters.removeAgents(removedIDs, on: device.deviceId)
+        if drawerAgentDeviceID == device.deviceId {
+            for id in removedIDs {
+                drawerAgentSessions.removeValue(forKey: id)
+                drawerAgentCursors.removeValue(forKey: id)
+                drawerAgentErrors.removeValue(forKey: id)
+                drawerAgentRefreshNeeded.remove(id)
+            }
+        }
+        if let selectedId = selectedAgentIds[device.deviceId], removedIDs.contains(selectedId) {
+            selectedAgentIds.removeValue(forKey: device.deviceId)
+            agentStore.saveSelectedAgentId(catalog.defaultAgentId, deviceId: device.deviceId, scope: scope)
+        }
+        if selectedDeviceId == device.deviceId,
+           let filterId = selectedAgentFilterId,
+           removedIDs.contains(filterId) {
+            selectedAgentFilterId = nil
+        }
+    }
+
+    /// When a complete, unfiltered session list is loaded for a computer whose Agent catalog
+    /// is ready, any retained historical Agent with zero remaining sessions is gone and can be pruned.
+    private func pruneDeletedHistoricalAgents(
+        usingCompleteSessions items: [RemoteSessionSummary],
+        scope: RecentSessionsScope,
+        readableDeviceIds: Set<String>
+    ) {
+        let coveredDeviceIds: [String]
+        switch scope {
+        case .device(let deviceId):
+            coveredDeviceIds = readableDeviceIds.contains(deviceId) ? [deviceId] : []
+        case .allReadable:
+            coveredDeviceIds = Array(readableDeviceIds)
+        }
+        for deviceId in coveredDeviceIds {
+            guard let catalog = agentCatalogs[deviceId], catalog.syncStatus == "ready" else { continue }
+            var allowedIDs = Set(catalog.items.map(\.agentId))
+            for session in items where session.deviceId == deviceId {
+                if let agentId = session.agent?.agentId {
+                    allowedIDs.insert(agentId)
+                }
+            }
+            drawerAgentFilters.retainAgents(allowedIDs, on: deviceId)
+            historyAgentFilters.retainAgents(allowedIDs, on: deviceId)
+            if drawerAgentDeviceID == deviceId {
+                drawerAgentSessions = drawerAgentSessions.filter { allowedIDs.contains($0.key) }
+                drawerAgentCursors = drawerAgentCursors.filter { allowedIDs.contains($0.key) }
+                drawerAgentErrors = drawerAgentErrors.filter { allowedIDs.contains($0.key) }
+                drawerAgentRefreshNeeded = drawerAgentRefreshNeeded.intersection(allowedIDs)
             }
         }
     }
@@ -8294,7 +8389,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         // The full refresh covers the selected creation computer after revalidating
         // devices. Other currently used computers still need their targeted hints.
         let followedIds = Set([selectedCreateDevice?.deviceId, selectedDeviceId,
-                               detail?.session.deviceId].compactMap { $0 })
+                               drawerAgentDeviceID, detail?.session.deviceId].compactMap { $0 })
         for device in devices where device.hasReadAccess && followedIds.contains(device.deviceId) {
             if plan.fullRefresh && device.deviceId == selectedCreateDevice?.deviceId { continue }
             if plan.agentDeviceIds.contains(device.deviceId) { refreshAgents(on: device) }

@@ -2963,11 +2963,17 @@ private struct RemoteConversationDetail: View {
         } else {
             let label = VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
-                    LobsterIcon(attachment.mimeType?.hasPrefix("image/") == true ? .photo : .document, size: 14)
-                        .foregroundColor(LobsterTheme.Colors.secondaryText)
-                    Text(name ?? (attachment.mimeType?.hasPrefix("image/") == true
-                        ? L10n.source("图片")
-                        : L10n.source("文件")))
+                    if let iconStyle = attachment.userAttachmentIconStyle {
+                        ArtifactFoldedSheetIcon(style: iconStyle, size: 18)
+                    } else {
+                        LobsterIcon(.folderFilled, size: 16)
+                            .foregroundColor(Color(dynamicLight: 0xE5A93B, dark: 0xF2B94B))
+                    }
+                    Text(name ?? (attachment.isDirectoryAttachment
+                        ? L10n.source("文件夹")
+                        : attachment.mimeType?.hasPrefix("image/") == true
+                            ? L10n.source("图片")
+                            : L10n.source("文件")))
                         .lobsterFont(.secondaryBody)
                         .foregroundColor(LobsterTheme.Colors.primaryText)
                         .lineLimit(attachment.availability == "desktop_only" && !sizeCategory.isAccessibilityCategory ? 1 : 2)

@@ -12,7 +12,7 @@ import {
   RemoteSyncFileIssueStatus,
 } from '../../shared/remote/constants';
 import { RemoteDeletion } from '../../shared/remote/deletions';
-import { negotiatedArtifactRule, previewRequiresUtf8, type RemoteArtifactManifest, type RemoteFilePolicy, RemoteFileReason, remoteFileRule } from '../../shared/remote/files';
+import { negotiatedArtifactRule, previewRequiresUtf8, REMOTE_DIRECTORY_MIME_TYPE, type RemoteArtifactManifest, type RemoteFilePolicy, RemoteFileReason, remoteFileRule } from '../../shared/remote/files';
 import type { RemoteInputAsset } from '../../shared/remote/input';
 import { sameOwner, stableJson } from './canonical';
 import type { DesktopInputSource } from './desktopInputMetadata';
@@ -1152,7 +1152,9 @@ export class RemoteFileSync {
         if (!session || session.device_id !== connection.deviceId || session.session_id !== job.sessionId) continue;
         if (!this.deps.store.isIndependentControlReady(job.localSessionId) && (session.needs_snapshot || session.source_seq !== session.ack_seq)) continue;
         try {
-          const reason = remoteFileRule(this.policy, job.fileName, job.sizeBytes || '0', false);
+          const reason = job.mimeType === REMOTE_DIRECTORY_MIME_TYPE
+            ? RemoteFileReason.Type
+            : remoteFileRule(this.policy, job.fileName, job.sizeBytes || '0', false);
           if (reason) throw new Error(reason);
           // The quota boundary must include every sibling, even outside this scheduler page. Corrupt siblings block only this message.
           const siblings = this.deps.store.entries<InputJob>(`desktopAsset:${job.messageId}:`).map(row => row.value);
