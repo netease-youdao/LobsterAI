@@ -8,7 +8,7 @@
   "license": "MIT",
   "version": "2026.12.11",
   "dsh": {
-    "version": "0.3.0-rc.1",
+    "version": "0.3.0-rc.2",
     "npm": "@deepseek-ai/dsh",
     "pnpm": "11.28.5",
     "runtimes": {
