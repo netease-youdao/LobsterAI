@@ -80,6 +80,7 @@ import type {
   AgentBrowserHostZoomRequest,
 } from '../../shared/browserWebAccess/constants';
 import type { BrowserPasskeyRequest } from '../../shared/browserWebAccess/passkeys';
+import type { XLoginRequest, XPageFrame, XPageInput } from '../../shared/browserWebAccess/xLogin';
 import type {
   ContextCleanupApplyResult,
   ContextCleanupDismissResult,
@@ -1133,6 +1134,9 @@ interface IElectronAPI {
         request: AgentBrowserCredentialSavePromptRequest,
       ) => Promise<AgentBrowserHostResponse>;
       onHostState: (callback: (event: AgentBrowserHostStateEvent) => void) => () => void;
+      xLogin: (request: XLoginRequest) => Promise<boolean>;
+      sendXInput: (input: XPageInput) => void;
+      onXFrame: (callback: (frame: XPageFrame) => void) => () => void;
       resolvePasskey: (request: BrowserPasskeyRequest) => Promise<AgentBrowserHostResponse>;
       credentials: {
         getAvailability: () => Promise<BrowserCredentialAvailabilityResponse>;

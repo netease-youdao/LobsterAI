@@ -291,6 +291,7 @@ import { authQuotaGateStateFromQuota, AuthSubscriptionStatus, createDefaultAuthQ
 import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, setAutoLaunchEnabled } from './autoLaunchManager';
 import { BrowserCredentialApprovalService } from './browserCredentials/browserCredentialApprovalService';
 import { BrowserCredentialService } from './browserCredentials/browserCredentialService';
+import { XLoginSession } from './browserXLogin/xLoginSession';
 import { CapabilityUsageStore } from './contextCleanup/capabilityUsageStore';
 import { ContextCleanupService } from './contextCleanup/contextCleanupService';
 import { readEnvironmentSnapshot } from './conversation/environmentSnapshot';
@@ -368,6 +369,7 @@ import {
 import { registerAttachmentHandlers } from './ipcHandlers/attachments';
 import { registerAuthGateHandlers } from './ipcHandlers/authGate';
 import { registerBrowserCredentialHandlers } from './ipcHandlers/browserCredentials/handlers';
+import { registerXLoginHandlers } from './ipcHandlers/browserXLogin/handlers';
 import { registerContextCleanupHandlers } from './ipcHandlers/contextCleanup';
 import { registerCoworkHistoryRecoveryHandler } from './ipcHandlers/cowork/historyRecovery';
 import { registerCoworkMemoryHandlers } from './ipcHandlers/cowork/memory';
@@ -2929,6 +2931,9 @@ const getAgentBrowserHost = (): AgentBrowserHost => {
   if (!agentBrowserHost) {
     agentBrowserHost = new AgentBrowserHost({
       partition: `${AgentBrowserPartition.Default}-${getBrowserAccountScope()}`,
+      createXLogin: process.platform === 'darwin'
+        ? deps => new XLoginSession(path.join(app.getPath('userData'), 'browser-x', getBrowserAccountScope()), deps)
+        : undefined,
       getMainWindow: () => mainWindow,
       getBrowserConfig: () => getStore().get<AppConfigSettings>('app_config')?.browserWebAccess,
       useSystemProxy: () => getUseSystemProxyFromConfig(getStore().get<AppConfigSettings>('app_config')),
@@ -11012,6 +11017,7 @@ if (!gotTheLock) {
     getDshNodeToolchain: () => getDshBootstrap().resolveNodeToolchain(),
   });
 
+  registerXLoginHandlers({ ipcMain, getMainWindow: () => mainWindow, getHost: getAgentBrowserHost });
   registerBrowserCredentialHandlers({
     ipcMain,
     getService: getBrowserCredentialService,

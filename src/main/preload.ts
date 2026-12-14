@@ -84,6 +84,7 @@ import {
   BrowserIpc,
 } from '../shared/browserWebAccess/constants';
 import type { BrowserPasskeyRequest } from '../shared/browserWebAccess/passkeys';
+import type { XLoginRequest, XPageFrame, XPageInput } from '../shared/browserWebAccess/xLogin';
 import { ClipboardIpc } from '../shared/clipboard/constants';
 import { ContextCleanupIpcChannel } from '../shared/contextCleanup/constants';
 import type { ContextCleanupTargetItem } from '../shared/contextCleanup/types';
@@ -719,6 +720,13 @@ contextBridge.exposeInMainWorld('electron', {
         request: AgentBrowserCredentialSavePromptRequest,
       ): Promise<AgentBrowserHostResponse> =>
         ipcRenderer.invoke(BrowserIpc.ResolveCredentialSavePrompt, request),
+      xLogin: (request: XLoginRequest): Promise<boolean> => ipcRenderer.invoke(BrowserIpc.XLogin, request),
+      sendXInput: (input: XPageInput) => ipcRenderer.send(BrowserIpc.XInput, input),
+      onXFrame: (callback: (frame: XPageFrame) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, frame: XPageFrame) => callback(frame);
+        ipcRenderer.on(BrowserIpc.XFrame, handler);
+        return () => ipcRenderer.removeListener(BrowserIpc.XFrame, handler);
+      },
       resolvePasskey: (request: BrowserPasskeyRequest): Promise<AgentBrowserHostResponse> =>
         ipcRenderer.invoke(BrowserIpc.ResolvePasskey, request),
       onHostState: (callback: (event: AgentBrowserHostStateEvent) => void) => {

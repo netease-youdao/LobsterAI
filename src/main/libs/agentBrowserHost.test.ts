@@ -115,6 +115,9 @@ import {
   AgentBrowserToolPhase,
   BrowserDisplayMode,
 } from '../../shared/browserWebAccess/constants';
+import { XLoginAction, XLoginPhase } from '../../shared/browserWebAccess/xLogin';
+import { XSite } from '../browserXLogin/chromeLoginWindow';
+import { XLoginSession } from '../browserXLogin/xLoginSession';
 import {
   AgentBrowserHost,
   BrowserCdpCommand,
@@ -396,6 +399,24 @@ describe('AgentBrowserHost popup navigation', () => {
     const result = await host.handleToolRequest({ tool: BrowserMcpTool.ListPages, args: {} });
     expect(result.isError).toBe(true);
     expect(host.getState().tabs).toEqual([]);
+  });
+
+  test('offers an explicit Chrome sign-in for X without launching Chrome from a popup or replaying its URL', async () => {
+    const host = createHost({ createXLogin: deps => new XLoginSession('/fixture/isolated', deps) });
+    await host.navigate('https://x.com/i/jf/onboarding/web?mode=login');
+    const page = electronMocks.webContentsInstances[0];
+    const popup = getPopupResponse(page, { url: XSite.Google + '/gsi/select?state=private' });
+    expect(popup.action).toBe(BrowserWindowOpenAction.Deny);
+    expect(host.getState().xLogin).toEqual({ pageId: 1, phase: XLoginPhase.Requested });
+    expect(JSON.stringify(host.getState())).not.toContain('private');
+    expect(await host.handleXLogin({ pageId: 1, action: XLoginAction.Open })).toBe(false);
+    await host.newPage();
+    expect(host.getState().xLogin).toBeUndefined();
+    expect(await host.handleXLogin({ pageId: 1, action: XLoginAction.Continue })).toBe(false);
+    await host.navigate('https://example.com/');
+    expect(getPopupResponse(electronMocks.webContentsInstances[1], { url: XSite.Google }).action)
+      .toBe(BrowserWindowOpenAction.Allow);
+    await host.dispose();
   });
 
   test('adopts the native popup without replaying its navigation', async () => {
