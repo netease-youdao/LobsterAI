@@ -111,6 +111,7 @@ import { parseStoredMessageMetadata } from './libs/storedMessageMetadata';
 import { ownershipOperationGate } from './ownershipOperationGate';
 import { automationSessionOptions, scheduledAutomationSourceId } from './remote/automationOwnership';
 import { sameOwner } from './remote/canonical';
+import { retryLegacyAutomationOwnership } from './remote/legacyAutomationOwnership';
 import { isCloudSyncExcludedOwnershipSource } from './remote/remoteCloudSyncPolicy';
 import { recordRemoteSessionDeletion } from './remote/remoteLocalGc';
 import type { AutomationSessionFilter } from './remote/remotePublicationOrigins';
@@ -997,7 +998,10 @@ export class CoworkStore {
     });
     this.ensurePermissionPresetColumn();
     this.ensureContinuityCapsuleTable();
-    this.runSessionTransaction(() => foldScheduledSessions(db));
+    this.runSessionTransaction(() => {
+      foldScheduledSessions(db);
+      retryLegacyAutomationOwnership(this.remote);
+    });
     this.messageEdits = new CoworkMessageEditStore(db, (sessionId, operation) => this.writeSessionProjections([sessionId], operation));
     this.messageVersions = new CoworkMessageVersionStore(db, (sessionId, operation) => this.writeSessionProjections([sessionId], operation));
   }
