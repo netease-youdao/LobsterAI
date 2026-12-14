@@ -463,8 +463,10 @@ private fun LoginCloseButton(label: String, onClick: () -> Unit, modifier: Modif
 private fun LoginEntryFrame(onBack: () -> Unit, overlay: @Composable () -> Unit = {},
     content: @Composable ColumnScope.() -> Unit) {
     val focus = LocalFocusManager.current
-    Box(Modifier.fillMaxSize().loginBackground(welcome = false).safeDrawingPadding()) {
-        Column(Modifier.fillMaxSize().pointerInput(focus) { detectTapGestures { focus.clearFocus() } }) {
+    // Only the form tracks the IME. The menu needs a stable viewport throughout the animation.
+    Box(Modifier.fillMaxSize().loginBackground(welcome = false)
+        .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))) {
+        Column(Modifier.fillMaxSize().imePadding().pointerInput(focus) { detectTapGestures { focus.clearFocus() } }) {
             Row(Modifier.fillMaxWidth().padding(start = 16.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) { LobsterBackIcon() }
                 Spacer(Modifier.weight(1f))
@@ -493,12 +495,12 @@ private fun LoginRegionPicker(region: LoginPhoneRegion, enabled: Boolean, onOpen
     }
 }
 
-/** Keep the list in the keyboard-safe viewport without moving or refocusing the phone row. */
 @Composable
 private fun LoginRegionMenu(anchor: Rect, open: Boolean, region: LoginPhoneRegion,
     onDismiss: () -> Unit, onSelect: (LoginPhoneRegion) -> Unit) {
     var viewport by remember { mutableStateOf(Rect.Zero) }
     BackHandler(enabled = open, onBack = onDismiss)
+    if (open) Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { onDismiss() } })
     BoxWithConstraints(Modifier.fillMaxSize().padding(8.dp).onGloballyPositioned { viewport = it.boundsInRoot() }) {
         if (viewport.isEmpty || anchor.isEmpty) return@BoxWithConstraints
         val density = LocalDensity.current
@@ -509,7 +511,6 @@ private fun LoginRegionMenu(anchor: Rect, open: Boolean, region: LoginPhoneRegio
         val width = minOf(230.dp, maxWidth)
         val left = with(density) { (anchor.left - viewport.left).toDp().coerceIn(0.dp, maxWidth - width) }
         val origin = TransformOrigin(0.2f, if (down) 0f else 1f)
-        if (open) Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { onDismiss() } })
         androidx.compose.animation.AnimatedVisibility(visible = open,
             modifier = Modifier.align(if (down) Alignment.TopStart else Alignment.BottomStart)
                 .offset(x = left, y = if (down) maxHeight - available else available - maxHeight)
@@ -521,10 +522,8 @@ private fun LoginRegionMenu(anchor: Rect, open: Boolean, region: LoginPhoneRegio
                 Column(Modifier.verticalScroll(rememberScrollState(start))) {
                     LoginPhoneRegion.entries.forEach { choice ->
                         Row(Modifier.fillMaxWidth().heightIn(min = 44.dp)
-                            .clickable(enabled = open, role = Role.Button) {
-                                onDismiss()
-                                if (choice != region) onSelect(choice)
-                            }.padding(horizontal = 14.dp, vertical = 8.dp),
+                            .clickable(enabled = open, role = Role.Button) { onSelect(choice) }
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             if (choice == region) LobsterIcon(LobsterIconName.Check, 18.dp, tint = LoginInk)
                             else Spacer(Modifier.size(18.dp))
@@ -544,11 +543,20 @@ internal fun LoginPhonePage(phone: String, busy: Boolean, error: String?, onPhon
     onRegion: (LoginPhoneRegion) -> Unit = {}) {
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    LaunchedEffect(Unit) { focus.requestFocus(); keyboard?.show() }
+    val focusManager = LocalFocusManager.current
+    fun focusPhone() {
+        focus.requestFocus()
+        keyboard?.show()
+    }
+    LaunchedEffect(Unit) { focusPhone() }
     var anchor by remember { mutableStateOf(Rect.Zero) }
     var menuOpen by remember { mutableStateOf(false) }
     LoginEntryFrame(onBack, overlay = {
-        LoginRegionMenu(anchor, menuOpen && !busy, region, { menuOpen = false }, onRegion)
+        LoginRegionMenu(anchor, menuOpen && !busy, region, onDismiss = { menuOpen = false }) { choice ->
+            menuOpen = false
+            if (choice != region) onRegion(choice)
+            focusPhone()
+        }
     }) {
         LoginBrandLogo(Modifier.size(38.dp))
         Spacer(Modifier.height(16.dp))
@@ -560,30 +568,36 @@ internal fun LoginPhonePage(phone: String, busy: Boolean, error: String?, onPhon
         Spacer(Modifier.height(28.dp))
         var focused by remember { mutableStateOf(false) }
         val dark = isLobsterInDarkTheme()
-        val showClear = focused && phone.isNotEmpty() && !busy
+        val reserveClear = phone.isNotEmpty() && !busy
         val divider = loginDivider
         val shape = RoundedCornerShape(16.dp)
         Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).onGloballyPositioned { anchor = it.boundsInRoot() }
             .background(loginFieldSurface(focused), shape)
             .border(if (focused) 1.5.dp else 1.dp, if (focused) LoginInk else divider, shape)
-            .clickable(interactionSource = null, indication = null, enabled = !busy) { focus.requestFocus(); keyboard?.show() }
-            .padding(start = 16.dp, end = if (showClear) 8.dp else 14.dp), verticalAlignment = Alignment.CenterVertically,
+            .clickable(interactionSource = null, indication = null, enabled = !busy) { focusPhone() }
+            .padding(start = 16.dp, end = if (reserveClear) 8.dp else 14.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            LoginRegionPicker(region, !busy) { menuOpen = true }
+            LoginRegionPicker(region, !busy) {
+                focusManager.clearFocus()
+                keyboard?.hide()
+                menuOpen = true
+            }
             Spacer(Modifier.size(.5.dp, 20.dp).background(divider))
             BasicTextField(phone, onValueChange = { region.editedNumber(phone, it)?.let(onPhone) },
-                modifier = Modifier.weight(1f).focusRequester(focus).onFocusChanged { focused = it.isFocused }
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp).focusRequester(focus).onFocusChanged { focused = it.isFocused }
                     .semantics { contentDescription = L10n.source("手机号") },
                 enabled = !busy, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 textStyle = TextStyle(color = LoginInk, fontSize = 20.sp, fontWeight = FontWeight.Medium,
                     fontFeatureSettings = "tnum"), cursorBrush = SolidColor(LoginInk), decorationBox = { inner ->
-                    Box {
+                    Box(contentAlignment = Alignment.CenterStart) {
                         if (phone.isEmpty()) Text(L10n.source("请输入手机号"), fontSize = 17.sp,
                             color = if (dark) Color(0xFF687085) else Color(0xFF8A8F9E))
                         inner()
                     }
                 })
-            if (showClear) {
+            if (reserveClear && !focused) {
+                Spacer(Modifier.size(44.dp))
+            } else if (reserveClear) {
                 val clearLabel = L10n.source("清除")
                 val fieldColor = loginFieldSurface(focused)
                 IconButton(onClick = { onPhone(""); focus.requestFocus() },
