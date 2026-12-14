@@ -369,6 +369,34 @@ final class SyncStateUITests: XCTestCase {
         }
     }
 
+    func testCompletedReplySurvivesRateLimitAndPrecedesReadFailure() {
+        let app = XCUIApplication()
+        for flag in ["--refresh-limited", "--refresh-failed"] {
+            app.launchArguments = ["--history", "--dark", flag]
+            app.launch()
+            let replyFooter = app.buttons["conversation.assistant.more"]
+            XCTAssertTrue(replyFooter.waitForExistence(timeout: 10))
+            XCTAssertTrue(app.textViews["最终报告已整理完成。"].exists)
+            let reload = app.buttons["重新加载"]
+            if flag == "--refresh-limited" {
+                XCTAssertFalse(app.staticTexts["请求过于频繁，请稍后重试。"].exists)
+                XCTAssertFalse(reload.exists)
+            } else {
+                let error = app.staticTexts["读取失败，请重试"]
+                XCTAssertTrue(error.exists)
+                XCTAssertTrue(reload.isHittable)
+                XCTAssertGreaterThan(error.frame.minY, replyFooter.frame.maxY)
+                XCTAssertGreaterThan(reload.frame.minX, error.frame.maxX)
+                XCTAssertLessThanOrEqual(reload.frame.minX - error.frame.maxX, 4)
+                XCTAssertEqual(reload.frame.midY, error.frame.midY, accuracy: 2)
+                XCTAssertGreaterThanOrEqual(reload.frame.width, 44)
+                XCTAssertGreaterThanOrEqual(reload.frame.height, 44)
+            }
+            capture(app, name: "completed" + flag)
+            app.terminate()
+        }
+    }
+
     func testCachedContentSurvivesRepairPartialReadAndFailure() {
         let app = XCUIApplication()
         for flag in ["--repair", "--partial", "--read-error"] {
