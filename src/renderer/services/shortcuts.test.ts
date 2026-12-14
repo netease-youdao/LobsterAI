@@ -3,9 +3,11 @@ import { describe, expect, test } from 'vitest';
 import { DEFAULT_DESKTOP_COMPANION_PREFERENCES } from '../../shared/desktopCompanion/constants';
 import {
   formatShortcutForDisplay,
+  formatShortcutFromEvent,
   formatShortcutHint,
   getShortcutConflictSignature,
   isTextEditingSafeShortcut,
+  isWindowZoomShortcut,
   matchesShortcut,
   parseShortcut,
 } from './shortcuts';
@@ -108,7 +110,33 @@ describe('plus key shortcuts', () => {
     expect(matchesShortcut({ ...event, ctrlKey: true } as KeyboardEvent, 'Ctrl++')).toBe(true);
   });
 
-  // Settings records Ctrl+Shift++ when the key is '+' and code is 'Equal'.
+  test('records Plus, matches the original event and conflicts with older literal bindings', () => {
+    const platform = { isMac: true };
+    const recorded = formatShortcutFromEvent(plusEvent, platform) ?? '';
+    expect(recorded).toBe('Ctrl+Shift+Plus');
+    expect(matchesShortcut(plusEvent, recorded)).toBe(true);
+    expect(getShortcutConflictSignature(recorded, platform)).toBe(getShortcutConflictSignature('Ctrl+Shift++', platform));
+    expect(formatShortcutForDisplay(recorded, platform)).toBe('Ctrl+Shift++');
+    expect(formatShortcutHint(recorded, platform)).toBe('⌃⇧+');
+  });
+
+  test('records the numpad plus with no implicit Shift or platform modifier', () => {
+    const event = { ...plusEvent, code: 'NumpadAdd', ctrlKey: false, altKey: true, shiftKey: false } as KeyboardEvent;
+    expect(formatShortcutFromEvent(event, { isMac: true })).toBe('Option+Plus');
+    expect(formatShortcutFromEvent(event, { isMac: false })).toBe('Alt+Plus');
+    expect(matchesShortcut(event, 'Alt+Plus')).toBe(true);
+  });
+
+  test('keeps Option letters, system shortcuts and modifier-only keys consistent with recording rules', () => {
+    const platform = { isMac: true };
+    const option = { ...plusEvent, ctrlKey: false, shiftKey: false, altKey: true } as KeyboardEvent;
+    expect(formatShortcutFromEvent({ ...option, key: '√', code: 'KeyV' } as KeyboardEvent, platform)).toBe('Option+V');
+    expect(formatShortcutFromEvent({ ...plusEvent, key: 'c' } as KeyboardEvent, platform)).toBeNull();
+    expect(formatShortcutFromEvent({ ...plusEvent, key: 'Shift' } as KeyboardEvent, platform)).toBeNull();
+    expect(formatShortcutFromEvent({ ...plusEvent, ctrlKey: false } as KeyboardEvent, platform)).toBeNull();
+    expect(formatShortcutFromEvent({ ...plusEvent, key: '=' } as KeyboardEvent, platform)).toBe('Ctrl+Shift+=');
+  });
+
   test.each(['Ctrl+Shift++', 'Ctrl+Shift+Plus'])('matches the recorded event with %s', (shortcut) => {
     expect(matchesShortcut(plusEvent, shortcut)).toBe(true);
   });
@@ -131,6 +159,7 @@ describe('plus key shortcuts', () => {
       altKey: true,
       getModifierState: (modifier: string) => modifier === 'AltGraph',
     } as KeyboardEvent;
+    expect(formatShortcutFromEvent(event, { isMac: false })).toBeNull();
     expect(matchesShortcut(event, 'Ctrl+Alt+Shift++')).toBe(false);
   });
 
@@ -173,5 +202,25 @@ describe('plus key shortcuts', () => {
     { shortcut: 'Ctrl+Shift++', isMac: true, expected: '⌃⇧+' },
   ])('keeps the plus key in the hint for $shortcut on isMac=$isMac', ({ shortcut, isMac, expected }) => {
     expect(formatShortcutHint(shortcut, { isMac })).toBe(expected);
+  });
+});
+
+describe('window zoom conflicts in Settings', () => {
+  test.each([
+    ['Cmd+Shift++', true, false],
+    ['Ctrl+Shift+Plus', false, true],
+    ['CommandOrControl++', true, true],
+    ['CommandOrControl+Shift+Plus', true, true],
+    ['Ctrl+=', false, true],
+    ['Cmd+Minus', true, false],
+    ['CommandOrControl+0', true, true],
+    ['Ctrl+Alt+Shift++', false, false],
+    ['Cmd+Ctrl+Plus', false, false],
+    ['Option++', false, false],
+    ['Ctrl+', false, false],
+    ['', false, false],
+  ] as const)('checks %s against the platform zoom bindings', (shortcut, mac, other) => {
+    expect(isWindowZoomShortcut(shortcut, { isMac: true })).toBe(mac);
+    expect(isWindowZoomShortcut(shortcut, { isMac: false })).toBe(other);
   });
 });
