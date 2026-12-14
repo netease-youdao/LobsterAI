@@ -152,7 +152,7 @@ import {
   type CoworkSelectedTextSnippet,
   normalizeCoworkSelectedTextSnippets,
 } from '../shared/cowork/selectedText';
-import type { CoworkSessionFilterQuery } from '../shared/cowork/sessionFilter';
+import type { CoworkSessionFilterQuery, CoworkSessionListOptions } from '../shared/cowork/sessionFilter';
 import {
   CoworkSteerRejectReason,
   CoworkSteerStatus,
@@ -12877,7 +12877,7 @@ if (!gotTheLock) {
     CoworkIpcChannel.ListSessions,
     async (
       _event,
-      options?: { limit?: number; offset?: number; agentId?: string; searchQuery?: string; pinnedFirst?: boolean },
+      options?: CoworkSessionListOptions,
     ) => {
       try {
         const limit = options?.limit ?? COWORK_SESSION_PAGE_SIZE;
@@ -12888,7 +12888,8 @@ if (!gotTheLock) {
         const store = getCoworkStore();
         const startedAt = searchQuery ? Date.now() : 0;
         const { sessions, total } = store.listVisibleSessionPage(
-          { query: searchQuery, limit, offset, agentId }, getCurrentRemoteOwner(), searchQuery ? true : pinnedFirst,
+          { query: searchQuery, limit, offset, agentId, agentSidebar: options?.agentSidebar === true },
+          getCurrentRemoteOwner(), searchQuery ? true : pinnedFirst,
         );
         if (searchQuery) {
           console.debug(

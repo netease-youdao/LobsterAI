@@ -106,7 +106,7 @@ import {
 import type { ContextMaintenanceEvent } from '../shared/cowork/contextMaintenance';
 import type { CoworkTurnUsage } from '../shared/cowork/llmTurnUsage';
 import type { CoworkSearchMessageCursor } from '../shared/cowork/search';
-import type { CoworkSessionFilterQuery } from '../shared/cowork/sessionFilter';
+import type { CoworkSessionFilterQuery, CoworkSessionListOptions } from '../shared/cowork/sessionFilter';
 import {
   type CoworkSideChatActionResponse,
   type CoworkSideChatCreateRequest,
@@ -1067,13 +1067,7 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.OpenSessionFromNotificationReady),
     remoteManaged: (sessionId: string) =>
       ipcRenderer.invoke('cowork:session:remoteManaged', sessionId),
-    listSessions: (options?: {
-      limit?: number;
-      offset?: number;
-      agentId?: string;
-      searchQuery?: string;
-      pinnedFirst?: boolean;
-    }) => ipcRenderer.invoke(CoworkIpcChannel.ListSessions, options),
+    listSessions: (options?: CoworkSessionListOptions) => ipcRenderer.invoke(CoworkIpcChannel.ListSessions, options),
     getSessionMessages: (options: { sessionId: string; limit?: number; offset?: number }) =>
       ipcRenderer.invoke('cowork:session:getMessages', options),
     getSessionSearchMessages: (options: {
