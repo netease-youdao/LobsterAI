@@ -1379,6 +1379,8 @@ class MainActivity : AdaptiveOrientationActivity() {
         val account = user
         val environment = remember(testModeEnabled) { AppConfiguration.capture() }
         val sessionGeneration = LoginGateway.sessionGeneration()
+        val availableVersion = rememberAvailableAppVersion(environment)
+        var updateDismissed by rememberSaveable(environment) { mutableStateOf(false) }
         val cloudWorkspace = remember(account?.ownerId, environment, sessionGeneration) {
             account?.let { owner ->
                 val api = CloudApi(environment, { user?.ownerId == owner.ownerId &&
@@ -1628,7 +1630,9 @@ class MainActivity : AdaptiveOrientationActivity() {
                                         }
                                     } else LaunchedEffect(Unit) { agentSettingsRequest = null; screen = Screen.HOME }
                                 }
-                                Screen.HOME -> HomeScreen(openDrawer, !drawerState.isOpen)
+                                Screen.HOME -> HomeScreen(openDrawer, !drawerState.isOpen,
+                                    availableVersion?.takeIf { !updateDismissed && drawerState.isClosedAndSettled &&
+                                        !openHistoryDrawer && !drawerNavigationPending }) { updateDismissed = true }
                                 Screen.ACCOUNT_CLOSURE -> {
                                     LaunchedEffect(accountClosure.phase) {
                                         if (accountClosure.phase == ClosurePhase.SUCCESS && user?.ownerId == accountClosure.owner)
@@ -1641,7 +1645,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                             onFailed = { if (screen == Screen.ACCOUNT_CLOSURE) screen = if (user == null) Screen.HOME else Screen.PROFILE })
                                     }
                                 }
-                                Screen.PROFILE -> ProfileScreen()
+                                Screen.PROFILE -> ProfileScreen(availableVersion)
                                 Screen.PROFILE_PRICING -> ProfilePricingScreen()
                                 Screen.PROFILE_BILLING -> ProfileBillingScreen()
                                 Screen.PROFILE_USAGE -> ProfileUsageScreen()
@@ -2144,7 +2148,8 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    private fun HomeScreen(openDrawer: () -> Unit, isActive: Boolean) {
+    private fun HomeScreen(openDrawer: () -> Unit, isActive: Boolean, pendingUpdate: String?, dismissUpdate: () -> Unit) {
+        var editing by remember { mutableStateOf(false) }
         val homeDensity = LocalDensity.current
         val homeImeInsets = WindowInsets.ime
         val keyboardVisible by remember(homeImeInsets, homeDensity) { derivedStateOf { homeImeInsets.getBottom(homeDensity) > 0 } }
@@ -2205,7 +2210,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     }
                 }
             },
-            bottomBar = { Composer(requestAgentPicker) },
+            bottomBar = { Composer(requestAgentPicker, onEditingChanged = { editing = it }) },
         ) { padding ->
             HomeWorkspaceLayout(modifier = Modifier.padding(bottom = padding.calculateBottomPadding()),
                 navigationInset = padding.calculateTopPadding(), showsRecommendations = !keyboardVisible,
@@ -2223,6 +2228,13 @@ class MainActivity : AdaptiveOrientationActivity() {
                 }
 
             }
+        }
+        if (pendingUpdate != null && readForeground && LocalPageTransitionReady.current &&
+            !editing && !keyboardVisible && homeVoiceEditFocusRequest == 0 && voicePhase == VoiceInputPhase.IDLE &&
+            selectedRecommendation == null && !showAttachmentMenu && !showHomeDevicePicker && !showHomeModelPicker &&
+            homeAlertMessage == null && mediaPermissionNotice == null && voiceErrorMessage == null &&
+            !showLogoutConfirmation && !remoteSessionDeleting && !busy && !requiresLogin) {
+            AppUpdatePrompt(pendingUpdate, languageStore.language, readWindowFocused, dismissUpdate, ::openUpdatePage)
         }
         selectedRecommendation?.let { category ->
             HomeCaseSheet(category, changeCategory = { selectedRecommendation = it }, choose = { item ->
@@ -2245,7 +2257,8 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    private fun Composer(requestAgentPicker: androidx.compose.runtime.MutableState<Boolean>? = null) {
+    private fun Composer(requestAgentPicker: androidx.compose.runtime.MutableState<Boolean>? = null,
+        onEditingChanged: ((Boolean) -> Unit)? = null) {
         val focusManager = LocalFocusManager.current
         val keyboardController = LocalSoftwareKeyboardController.current
         val cloudDetail = screen == Screen.CLOUD_DETAIL
@@ -2490,6 +2503,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 Spacer(Modifier.height(if (cloudDetail) 8.dp else 4.dp))
                 TaskComposerField(
                         compactHomeLayout = !cloudDetail,
+                        onEditingChanged = onEditingChanged,
                         attachmentEnabled = fileLimit > 0,
                         inputLocked = homeLocked != null && composerDraft.isEmpty() && composerFiles.isEmpty(),
                         onLockedTap = { LobsterHaptics.play(window.decorView, LobsterHaptics.Event.SelectionChanged); statusHighlightToken++ },
@@ -5474,8 +5488,12 @@ class MainActivity : AdaptiveOrientationActivity() {
         return output.toByteArray()
     }
 
+    private fun openUpdatePage() {
+        if (!openAppUpdatePage(this)) toast("无法打开链接")
+    }
+
     @Composable
-    private fun ProfileScreen() {
+    private fun ProfileScreen(availableVersion: String?) {
         val account = user
         LaunchedEffect(account?.userId) {
             if (account == null) resetProfile() else reloadProfile(account)
@@ -5502,7 +5520,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                 onPrivacy = { recordNavigation(RLogContract.page(Screen.PROFILE_PRIVACY.name), "profile"); screen = Screen.PROFILE_PRIVACY },
                 onFeedback = { requireLogin(Screen.PROFILE_HELP) },
                 onAbout = { recordNavigation(RLogContract.page(Screen.PROFILE_ABOUT.name), "profile"); screen = Screen.PROFILE_ABOUT },
-                onVersion = { if (!openAppUpdatePage(this@MainActivity)) toast("无法打开链接") },
+                onVersion = ::openUpdatePage,
+                availableAppVersion = availableVersion,
                 onLogout = { showLogoutConfirmation = true },
                 onAccountClosure = account?.takeIf { it.browserOrigin == null }?.let { current -> {
                     accountClosure.start(current)

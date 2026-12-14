@@ -118,7 +118,7 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
     appearance: AppAppearanceStore? = null, languageCode: AppLanguage = AppLanguage.ENGLISH,
     onFeedback: (() -> Unit)? = null, onFontSize: () -> Unit = {}, onAccountClosure: (() -> Unit)? = null, onUsage: (() -> Unit)? = null,
     onPurchase: (() -> Unit)? = null, onBilling: (() -> Unit)? = null, isFreeUser: Boolean = false,
-    beforeClearCache: (() -> Unit)? = null,
+    beforeClearCache: (() -> Unit)? = null, availableAppVersion: String? = null,
     balance: @Composable () -> Unit) {
     val colors = drawerPalette()
     val secondaryText = if (isLobsterInDarkTheme()) LobsterColors.DarkSecondaryText else LobsterColors.SecondaryText
@@ -202,7 +202,8 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
                 ProfileMenuRow(L10n.text("profile.about.title", languageCode), LobsterIconName.InfoCircle, onClick = onAbout)
                 HorizontalDivider(Modifier.padding(start = 52.dp, end = 18.dp), thickness = 0.5.dp, color = colors.separator)
                 ProfileMenuRow(L10n.text("profile.version.format", languageCode).format(BuildConfig.VERSION_NAME),
-                    LobsterIconName.ArrowUpCircle, onClick = onVersion)
+                    LobsterIconName.ArrowUpCircle, onClick = onVersion,
+                    badgeDescription = availableAppVersion?.let { L10n.text("app.update.message", languageCode).format(it) })
             }
             Spacer(Modifier.height(ProfileVisuals.sectionSpacing))
             Column(Modifier.fillMaxWidth().profileCard()) {
@@ -227,12 +228,13 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
 internal fun ProfileMenuRow(label: String, icon: LobsterIconName, value: String? = null,
     onClick: (() -> Unit)? = null, showChevron: Boolean = true, iconTint: Color? = null,
     trailingIcon: LobsterIconName = LobsterIconName.ChevronRight,
-    symbolLanguage: AppLanguage = AppLanguage.ENGLISH) {
+    symbolLanguage: AppLanguage = AppLanguage.ENGLISH, badgeDescription: String? = null) {
     val colors = drawerPalette()
     val compact = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 400 &&
         LocalDensity.current.fontScale <= 1f
     Row(Modifier.fillMaxWidth().heightIn(min = if (compact) 48.dp else 54.dp)
         .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
+        .then(if (badgeDescription != null) Modifier.semantics { stateDescription = badgeDescription } else Modifier)
         .padding(horizontal = 18.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp)) {
         ProfileRowSymbol(icon, (iconTint ?: colors.primary).copy(alpha = .86f), symbolLanguage)
@@ -249,6 +251,9 @@ internal fun ProfileMenuRow(label: String, icon: LobsterIconName, value: String?
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.widthIn(max = 140.dp),
                 style = LobsterTypography.SecondaryBody.copy(fontSize = 14.5.sp))
+        }
+        if (badgeDescription != null) {
+            Spacer(Modifier.size(7.dp).background(loginCoral, CircleShape))
         }
         if (showChevron && onClick != null) {
             val tint = if (isLobsterInDarkTheme()) LobsterColors.DarkTertiaryText else LobsterColors.TertiaryText
