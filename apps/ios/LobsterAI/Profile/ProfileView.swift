@@ -28,6 +28,7 @@ struct ProfileView: View {
     @ObservedObject private var appearance = AppAppearanceStore.shared
     @ObservedObject var viewModel: ProfileViewModel
     @ObservedObject var loginClient: LoginClient
+    let availableAppVersion: String?
     @ObservedObject private var subscription = AppleIAPCoordinator.shared
     let close: () -> Void
     let openSessionHistory: () -> Void
@@ -62,11 +63,13 @@ struct ProfileView: View {
 
     init(viewModel: ProfileViewModel,
          loginClient: LoginClient,
+         availableAppVersion: String?,
          close: @escaping () -> Void,
          openSessionHistory: @escaping () -> Void,
          entry: ProfileEntry = .settings) {
         _viewModel = ObservedObject(wrappedValue: viewModel)
         _loginClient = ObservedObject(wrappedValue: loginClient)
+        self.availableAppVersion = availableAppVersion
         self.close = close
         self.openSessionHistory = openSessionHistory
         self.entry = entry
@@ -317,8 +320,11 @@ struct ProfileView: View {
                                 menuRow(
                                     title: L10n.text("profile.current_version", appVersionLabel),
                                     symbol: "arrow.up.circle",
-                                    action: { openURL(URL(string: "https://apps.apple.com/cn/app/lobsterai/id6812988856")!) }
+                                    showsDot: availableAppVersion != nil,
+                                    action: { openURL(AppConfiguration.appStoreURL) }
                                 )
+                                .accessibilityValue(Text(availableAppVersion.map { L10n.text("app.update.message", $0) } ?? ""))
+                                .accessibilityIdentifier("profile.currentVersion")
                             }
 
                             logoutButton
@@ -585,7 +591,8 @@ struct ProfileView: View {
             .accessibilityHidden(true)
     }
 
-    private func menuRow(title: String, symbol: String, detail: String? = nil, action: @escaping () -> Void) -> some View {
+    private func menuRow(title: String, symbol: String, detail: String? = nil,
+                         showsDot: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 14) {
                 monochromeSymbolIcon(symbol)
@@ -598,6 +605,12 @@ struct ProfileView: View {
                         .lobsterFont(size: 14.5, weight: .regular)
                         .foregroundColor(LobsterTheme.Colors.secondaryText)
                         .lineLimit(1)
+                }
+                if showsDot {
+                    Circle()
+                        .fill(LobsterTheme.Colors.lobsterWarm)
+                        .frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
                 }
                 Image(systemName: "chevron.right")
                     .font(.system(size: 12, weight: .semibold))

@@ -40,6 +40,8 @@ struct AppRootView: View {
     @State private var dailyCheckInStore: DailyCheckInStore?
     @State private var dailyCheckInOwner: String?
     @StateObject private var launchAdCoordinator: ColdLaunchAdCoordinator
+    @State private var appUpdate = AppUpdateState()
+    @State private var homeInteractionActive = false
     @State private var isShowingProfile = false
     @State private var profileEntry: ProfileEntry = .settings
     @State private var isShowingPurchase = false
@@ -220,7 +222,9 @@ struct AppRootView: View {
             } else {
                 AppDrawerShell(isPresented: $isDrawerPresented,
                                allowsOpening: !isShowingProfile && navigation.allowsDrawerOpening && !conversationBlocksDrawerOpening,
-                               isActive: !isPresentingOverlay && !hasSessionListAction && !isSessionDeletionLoading && protocolBlockAlert == nil && !isShowingManualDisconnectAlert, resetToken: navigationGeneration,
+                               isActive: !isPresentingOverlay && !showsAppUpdate &&
+                                   !hasSessionListAction && !isSessionDeletionLoading && protocolBlockAlert == nil && !isShowingManualDisconnectAlert,
+                               resetToken: navigationGeneration,
                                onSettled: drawerSettled) {
                     businessPages
                 } drawer: {
@@ -370,6 +374,16 @@ struct AppRootView: View {
 
     var body: some View {
         rootContentStack
+            .modifier(AppUpdatePresenter(state: $appUpdate, isPresented: showsAppUpdate))
+            .task(id: canPresentAppUpdate) {
+                // A sheet can finish dismissing one render before the composer takes focus.
+                // Wait for an uninterrupted idle interval without delaying input or navigation.
+                appUpdate.readyToPresent = false
+                guard canPresentAppUpdate else { return }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled else { return }
+                appUpdate.readyToPresent = true
+            }
             .drawerDailyCheckInFeedback(ownerID: dailyCheckInOwner)
         .environment(\.agentSettingsOwner, navigationOwner ?? "local")
         .sheet(isPresented: $isDeviceSwitcherPresented, onDismiss: {
@@ -680,6 +694,16 @@ struct AppRootView: View {
         }
     }
 
+    private var showsAppUpdate: Bool { canPresentAppUpdate && appUpdate.readyToPresent }
+
+    private var canPresentAppUpdate: Bool {
+        appUpdate.version != nil && !appUpdate.dismissed && appIsActive &&
+            navigation.destination == .home && !overlaysCoverReadContent &&
+            !homeInteractionActive && !isDrawerPresented && !hasSessionListAction && !isSessionDeletionLoading &&
+            !loginClient.requiresMandatoryLogin && !loginClient.isSessionExpired && !loginClient.isLoginInProgress &&
+            !loginClient.isAccountClosurePresented && cloud.sharingRequest == nil
+    }
+
     private var cloudEntryVisible: Bool {
         loginClient.isLoggedIn && appIsActive && !isPresentingOverlay && !isDrawerPresented &&
             ((cloud.isCloud && navigation.destination == .home) || (cloud.showsTaskDetail && navigation.showsConversation))
@@ -761,6 +785,7 @@ struct AppRootView: View {
                     .disabled(profileCoversRoot || navigation.destination != .home)
                     .allowsHitTesting(!profileCoversRoot && navigation.destination == .home)
                     .accessibilityHidden(isShowingProfile || navigation.destination != .home)
+                    .onPreferenceChange(HomeInteractionActiveKey.self) { homeInteractionActive = $0 }
 
                 if loginClient.isLoggedIn && !cloud.isCloud, let agentID = navigation.activeAgentSpaceID {
                     AgentSpaceView(
@@ -786,6 +811,7 @@ struct AppRootView: View {
                     ProfileView(
                         viewModel: profileViewModel,
                         loginClient: loginClient,
+                        availableAppVersion: appUpdate.version,
                         close: { isShowingProfile = false },
                         openSessionHistory: openSessions,
                         entry: profileEntry
@@ -2035,6 +2061,55 @@ struct CloudSharingPresenter: View {
             alert.usesLeadingTextAlignment = true
             return alert
         }
+    }
+}
+
+private struct AppUpdateState {
+    let revision = AppConfiguration.requestRevision
+    var checked = false
+    var version: String?
+    var dismissed = false
+    var readyToPresent = false
+}
+
+private struct AppUpdatePresenter: ViewModifier {
+    @Environment(\.openURL) private var openURL
+    @Binding var state: AppUpdateState
+    let isPresented: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .allowsHitTesting(!isPresented)
+            .accessibilityHidden(isPresented)
+            .overlay {
+                if isPresented, let version = state.version {
+                    updateAlert(version).inlineView(headerImage: Image("LaunchLogo")) { state.dismissed = true }
+                }
+            }
+            .task(id: state.revision) {
+                guard !state.checked else { return }
+                let revision = state.revision
+                let available = await AppUpdateChecker.availableVersion()
+                guard !Task.isCancelled, revision == state.revision else { return }
+                state.checked = true
+                state.version = available
+            }
+            .onReceive(NotificationCenter.default.publisher(for: AppConfiguration.environmentDidChange)) { _ in
+                state = AppUpdateState()
+            }
+    }
+
+    private func updateAlert(_ version: String) -> LobsterAlert {
+        LobsterAlert(
+            title: Text(L10n.text("app.update.title")),
+            message: Text(L10n.text("app.update.message", version)),
+            primaryButton: .default(Text(L10n.text("app.update.now"))) {
+                openURL(AppConfiguration.appStoreURL) { accepted in
+                    if !accepted { Toast(text: L10n.text("help.open_failed"), duration: 2).show() }
+                }
+            },
+            secondaryButton: .cancel(Text(L10n.text("app.update.later")))
+        )
     }
 }
 
