@@ -3315,7 +3315,7 @@ final class RemoteDetailRefreshScheduler {
     private let now: () -> TimeInterval
     private let schedule: Schedule
     private let refresh: (Key) -> Void
-    private var pending: (key: Key, deadline: TimeInterval)?
+    private var pending: (key: Key, deadline: TimeInterval, routineOnly: Bool)?
     private var cancelWork: (() -> Void)?
     private var revision = 0
 
@@ -3335,11 +3335,18 @@ final class RemoteDetailRefreshScheduler {
 
     deinit { cancelWork?() }
 
-    func request(for key: Key, after delay: TimeInterval, replacingDeadline: Bool = false) {
+    func request(for key: Key, after delay: TimeInterval, replacingDeadline: Bool = false,
+                 routine: Bool = false) {
         let deadline = now() + delay
-        if !replacingDeadline, let pending, pending.key == key, pending.deadline <= deadline { return }
+        // A catalog change or partial read still needs a snapshot after the run ends,
+        // even when it shares an earlier timer with the running-task poll.
+        let routineOnly = routine && (pending?.key != key || pending?.routineOnly == true)
+        if !replacingDeadline, let pending, pending.key == key, pending.deadline <= deadline {
+            self.pending?.routineOnly = routineOnly
+            return
+        }
         cancel()
-        pending = (key, deadline)
+        pending = (key, deadline, routineOnly)
         let expectedRevision = revision
         cancelWork = schedule(delay) { [weak self] in
             guard let self, self.revision == expectedRevision, self.pending?.key == key else { return }
@@ -3347,6 +3354,10 @@ final class RemoteDetailRefreshScheduler {
             self.cancelWork = nil
             self.refresh(key)
         }
+    }
+
+    func cancelRoutinePoll() {
+        if pending?.routineOnly == true { cancel() }
     }
 
     func cancel() {
@@ -3358,6 +3369,20 @@ final class RemoteDetailRefreshScheduler {
 }
 
 enum RemoteDetailRefreshPolicy {
+    /// A completed tool step can precede the answer, even after a terminal run event.
+    /// Only a current full snapshot ending in a visible reply can retire the fallback.
+    static func canCancelRoutinePoll(after snapshot: RemoteSessionCache) -> Bool {
+        guard let run = snapshot.session.run, run.status == "succeeded",
+              snapshot.lastAppliedSeq == snapshot.session.latestSeq,
+              case .message(let reply)? = snapshot.messages.last,
+              reply.role == "assistant", reply.runId == run.runId,
+              reply.status == "complete", reply.contentState == "complete",
+              let last = reply.blocks.last, ["text", "markdown"].contains(last.type),
+              last.contentRef == nil, last.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        else { return false }
+        return RemoteConversationVisibility.isVisible(.message(reply))
+    }
+
     /// Keep recovery aligned with the activity the user can still see, including
     /// newly created tasks awaiting first projection and desktop-originated streams.
     static func interval(
@@ -5625,7 +5650,7 @@ enum RemoteReplyContentLoadState: Equatable {
     case failed(String)
 }
 
-// Main-thread coordinator for HTTP 47014. Only snapshot reads wait; socket events,
+// Main-thread coordinator for sync-in-progress (47014) and HTTP 429. Only snapshot reads wait; socket events,
 // command polling and access/deletion handling continue on their existing paths.
 final class RemoteSnapshotRetryCoordinator {
     struct Key: Equatable {
@@ -5636,10 +5661,12 @@ final class RemoteSnapshotRetryCoordinator {
     struct Intent: Equatable {
         var resubscribe = true
         var preservingHistory = true
+        var silent = false
 
         mutating func merge(_ other: Self) {
             resubscribe = resubscribe || other.resubscribe
             preservingHistory = preservingHistory && other.preservingHistory
+            silent = silent && other.silent
         }
     }
 
@@ -5651,6 +5678,7 @@ final class RemoteSnapshotRetryCoordinator {
     private let schedule: Schedule
     private let retry: (Key, Intent) -> Void
     private var pending: Pending?
+    private var rateLimitAttempts: (key: Key, count: Int)?
     private var revision = 0
 
     init(
@@ -5669,6 +5697,21 @@ final class RemoteSnapshotRetryCoordinator {
     func coalesceIfWaiting(for key: Key, intent: Intent) -> Bool {
         guard pending?.key == key else { return false }
         pending?.intent.merge(intent)
+        return true
+    }
+
+    func resetRateLimitBudget() {
+        rateLimitAttempts = nil
+    }
+
+    func waitForRateLimit(for key: Key, retryAfterMs: Int?, intent: Intent) -> Bool {
+        if coalesceIfWaiting(for: key, intent: intent) { return true }
+        let attempt = rateLimitAttempts.flatMap { $0.key == key ? $0.count : nil } ?? 0
+        let delays = [2_000, 4_000, 8_000]
+        guard attempt < delays.count else { return false }
+        let delay = max(retryAfterMs ?? 0, delays[attempt])
+        wait(for: key, retryAfterMs: delay, intent: intent)
+        rateLimitAttempts = (key, attempt + 1)
         return true
     }
 
@@ -5691,6 +5734,7 @@ final class RemoteSnapshotRetryCoordinator {
     func cancel() {
         revision &+= 1
         pending = nil
+        resetRateLimitBudget()
     }
 }
 

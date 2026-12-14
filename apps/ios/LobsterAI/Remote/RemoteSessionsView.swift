@@ -2564,15 +2564,6 @@ private struct RemoteConversationDetail: View {
                 RemoteConnectivityBanner(message: L10n.source(message),
                     isInformational: projectionWaitingMessage != nil && viewModel.detailSynchronizationState != .verifyingState)
                     .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
-            } else if viewModel.isNetworkAvailable, viewModel.detailSynchronizationState == .interrupted,
-                      let error = viewModel.errorMessage {
-                VStack(spacing: 12) {
-                    RemoteConnectivityBanner(message: error)
-                    RemoteDeviceActionButton(title: L10n.source("重新加载"), style: .primary, action: viewModel.retryDetail)
-                        .frame(maxWidth: sizeCategory.isAccessibilityCategory ? .infinity : 180)
-                        .disabled(viewModel.isLoadingDetail)
-                }
-                .remoteConversationRow(top: 0, bottom: 12)
             }
             ForEach(entries) { entry in
                 conversationEntry(entry, latestUser: latestUser, credits: credits,
@@ -2619,6 +2610,27 @@ private struct RemoteConversationDetail: View {
             ForEach(displayedPendingCommands(for: cache.session.sessionId), id: \.commandId) { command in
                 pendingCommand(command)
                     .remoteConversationRow(top: 8, bottom: 8)
+            }
+            if activityInterruptionMessage == nil, viewModel.isNetworkAvailable,
+               viewModel.detailSynchronizationState == .interrupted,
+               let error = viewModel.errorMessage {
+                HStack(spacing: 2) {
+                    RemoteProcessNoticeLabel(text: error, icon: .alertCircle)
+                        .padding(.vertical, 8)
+                    Button(action: viewModel.retryDetail) {
+                        LobsterIcon(.refresh, size: 16)
+                            .foregroundColor(LobsterTheme.Colors.primaryText)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(RemoteNoticeActionStyle())
+                    .accessibilityLabel(L10n.source("重新加载"))
+                    .disabled(viewModel.isLoadingDetail)
+                }
+                .padding(.leading, 10)
+                .background(LobsterTheme.Colors.secondarySurface, in: RoundedRectangle(cornerRadius: 12))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .remoteConversationRow(top: 0, bottom: 8)
             }
         }
         .onAppear { logConversationListSnapshot(cache, phase: "appear") }
