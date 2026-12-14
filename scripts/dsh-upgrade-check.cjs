@@ -114,16 +114,19 @@ function checkRuntimePackages() {
     }
   }
   for (const [pkg, markers] of Object.entries({
+    'dsh-atomic-write': ['await publishCredentialLock(lockPath)', 'canProbeCredentialOwner(lockPath)'],
+    'dsh-credentials-local': ['await recoverCredentialLock(this.spec.filename)', 'async lobsterReadCommittedRecord(key)'],
+    'dsh-client-connection': ['await credentials.lobsterReadCommittedRecord(AUTH_RECORD_KEY)'],
     'dsh-host-plugin-inventory': ['"pluginInventory"', 'readPluginInventory'],
     'dsh-tools': ['lobsterOwner: this.ctx.fiber?.entry?.options?.name'],
     'dsh-api-session-controller': ['LOBSTER_REQUEST_ID_CONFLICT', 'source.lobsterIntent'],
   })) {
     const code = fs.readFileSync(path.join(deepseekDir, pkg, 'lib', 'index.js'), 'utf8');
     for (const marker of markers) {
-      if (!code.includes(marker)) fail(`Missing desktop plugin capability in ${pkg}: ${marker}`);
+      if (!code.includes(marker)) fail(`Missing desktop runtime patch in ${pkg}: ${marker}`);
     }
   }
-  log('Runtime package inventory, plugin compatibility & pruning checks passed.');
+  log('Runtime package inventory, credential locks, plugin compatibility & pruning checks passed.');
 }
 
 function createTempProfile() {
@@ -566,6 +569,7 @@ async function main() {
   const env = {
     ...process.env,
     DSH_HOME: dshHome,
+    DSH_AGENTS_HOME: path.join(dshHome, 'agents-home'),
     DSH_TELEMETRY_DISABLED: '1',
     LOBSTERAI_WORKSPACES_DIR: workspacesDir,
     LOBSTERAI_SKILLS_DIR: skillsDir,

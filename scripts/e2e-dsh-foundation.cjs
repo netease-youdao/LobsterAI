@@ -75,6 +75,39 @@ function countFiles(dir) {
   return total;
 }
 
+// Use only the throwaway home. Never print a document or launch credential
+// in an assertion diff. This also runs against packaged Windows resources.
+async function verifyCredentialRecovery(host) {
+  const home = host.getStatus().dshHomeDir;
+  const doc = path.join(home, '.credentials.yaml');
+  const lock = doc + '.lock';
+  const bytes = fs.readFileSync(doc);
+  const originalTime = fs.statSync(doc).mtimeMs;
+  const old = new Date(Date.now() - 60_000);
+  const owner = String(process.pid) + '\n';
+  fs.writeFileSync(lock, owner, { flag: 'wx', mode: 0o600 });
+  fs.utimesSync(lock, old, old);
+  await host.restart();
+  assert(host.isReady() && fs.readFileSync(lock, 'utf8') === owner, 'Read-only boot disturbed a live writer');
+  await host.stop();
+  fs.unlinkSync(lock);
+
+  const writer = fs.openSync(lock, 'wx', 0o600);
+  try {
+    fs.utimesSync(lock, old, old);
+    await host.restart();
+    assert(host.isReady() && fs.statSync(lock).size === 0, 'An open empty lock was taken over');
+  } finally {
+    fs.closeSync(writer);
+    await host.stop();
+  }
+  await host.restart();
+  assert(host.isReady() && !fs.existsSync(lock), 'An abandoned empty credential lock survived restart');
+  assert(fs.readFileSync(doc).equals(bytes) && fs.statSync(doc).mtimeMs === originalTime, 'Restart rewrote credentials');
+  await host.stop();
+  log('Read-only browser auth, live writer protection and empty credential lock recovery passed.');
+}
+
 const E2E_EXTERNAL_PLUGIN_NAME = '@dsh-external/dsh-e2e-loader-probe';
 
 // Build the smallest realistic out-of-tree profile plugin: it is ESM, lives
@@ -247,7 +280,18 @@ async function main() {
       const host = new DshHostManager({ ...layout, userDataDir, skillsDir, executablePath: electron, instanceId: name });
       hosts.push(host);
       const marker = prepareExternalPluginProfile(host.getStatus().dshHomeDir);
+      const credentials = path.join(host.getStatus().dshHomeDir, '.credentials.yaml');
+      if (name === 'second') {
+        fs.writeFileSync(credentials, 'E2E_REFERENCE: preserved\n', { mode: 0o600 });
+        fs.writeFileSync(credentials + '.lock', '', { flag: 'wx', mode: 0o600 });
+        const old = new Date(Date.now() - 60_000);
+        fs.utimesSync(credentials + '.lock', old, old);
+      }
       await host.start();
+      if (name === 'second') {
+        assert(fs.readFileSync(credentials, 'utf8').includes('E2E_REFERENCE: preserved'), 'Legacy reference lost');
+        assert(!fs.existsSync(credentials + '.lock'), 'Credential migration left its lock');
+      }
       assertExternalPluginMarker(marker, name);
       const client = host.getClient();
       const health = await client.callOps(DshOpsAction.Health);
@@ -293,6 +337,7 @@ async function main() {
       assert.equal(findOrphanedDshRuntimes(table, electron).length, 0, 'An owned embedded host was selected for termination');
     }
     await hosts[1].stop();
+    await verifyCredentialRecovery(hosts[1]);
     assert.equal((await hosts[0].getClient().callOps(DshOpsAction.Health)).ok, true);
     if (process.platform === 'win32') {
       await step('bundled Git with no system Git', electron, [path.join(__dirname, 'verify-dsh-git-install.cjs'), layout.runtimeDir], { env: childEnv });

@@ -15,6 +15,20 @@ vi.mock('../../services/i18n', () => ({ i18nService: { t: (key: string) => key }
 vi.mock('../../services/logReporter', () => ({ LogReporterAction: {}, reportYdAnalyzer: vi.fn() }));
 
 describe('EngineFailureOverlay', () => {
+  test('explains a credential lock failure without displaying a private profile path', () => {
+    snapshot.status = {
+      phase: OpenClawEnginePhase.Error,
+      version: '0.2.2-rc.5',
+      message: 'DSH host exited before ready\nError: atomic-write: timed out waiting for the writer lock at C:\\private\\.credentials.yaml.lock',
+      canRetry: true,
+    };
+    const html = renderToStaticMarkup(React.createElement(EngineFailureOverlay));
+    expect(html).toContain('dshCredentialLockHint');
+    expect(html).toContain('coworkOpenClawQuickRepair');
+    expect(html).not.toContain('coworkOpenClawErrorRepairHint');
+    expect(html).not.toContain('private');
+  });
+
   test('shows the initial startup cause without requiring a repair attempt', () => {
     snapshot.status = {
       phase: OpenClawEnginePhase.Error,
