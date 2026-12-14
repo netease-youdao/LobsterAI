@@ -88,6 +88,8 @@ export async function submitDshPromptWithStagedAttachments<TAdmission>(
     return { admission, resolved: null };
   }
 
+  // A staged image can be explicitly attached as a file for local use. Keep that choice across retries.
+  const fileOnlyStageIds = new Set(params.stagedAttachments?.filter(item => item.kind === StagedAttachmentKind.File).map(item => item.stageId));
   // Ordinary sessions keep an image receipt in history. DSH projects it for
   // the current model on each request. Subagents only accept inline inputs.
   let useImageInput = !params.isSubagent || params.modelSupportsImage;
@@ -98,6 +100,7 @@ export async function submitDshPromptWithStagedAttachments<TAdmission>(
     const resolved = await params.stageService.resolveForDshPrompt(stageIds, {
       dshSessionId: params.dshSessionId,
       useImageInput,
+      fileOnlyStageIds,
       isSubagent: params.isSubagent,
       forceReupload,
       uploader: params.uploader,

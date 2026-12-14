@@ -1953,6 +1953,8 @@ contextBridge.exposeInMainWorld('electron', {
     getReference: (exampleId: string) => ipcRenderer.invoke(ImageCreationIpc.GetReference, exampleId) as Promise<ImageExampleReference>,
   },
   pptCreation: {
+    library: (request: import('../shared/pptCreation/library').TemplateRequest) =>
+      ipcRenderer.invoke(PptCreationIpc.Library, request) as Promise<import('../shared/pptCreation/library').TemplateSnapshot>,
     getCatalog: () => ipcRenderer.invoke(PptCreationIpc.GetCatalog) as Promise<PptCatalog>,
     getAsset: (request: PptAssetRequest) => ipcRenderer.invoke(PptCreationIpc.GetAsset, request) as Promise<PptPreparedFile>,
     getCoverTemplate: (request: PptCoverRequest) => ipcRenderer.invoke(PptCoverIpc.Template, request) as Promise<{ imageBase64: string }>,

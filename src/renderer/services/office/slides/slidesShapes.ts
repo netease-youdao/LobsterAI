@@ -1,6 +1,8 @@
 import { SlidesEditError, SlidesRefusal } from './slidesDeck';
+import { moveFlowEndpoints } from './slidesFlow';
 import { shapeBoxEmu } from './slidesModel';
 import type { SlidesPackage } from './slidesPackage';
+import { nvProps, shapeHandles, shapesIn, storedShapeId } from './slidesShapeIdentity';
 import {
   bodyText, formatLines, formatRange, linesOf, paragraphsOf, setAlignment, setBodyText, type SlidesAlign, type TextStyleChange,
 } from './slidesText';
@@ -11,10 +13,7 @@ import { create, descendants, el, elements, named, remove } from './slidesXml';
  * members of groups, and the edits both make to them.
  */
 
-const SHAPE_NAMES = new Set(['sp', 'pic', 'graphicFrame', 'grpSp', 'cxnSp']);
-
-const nvProps = (shape: Element): Element | undefined => elements(shape).find(child => child.localName.startsWith('nv'));
-export const shapeIdOf = (shape: Element): string => named(nvProps(shape), 'cNvPr')?.getAttribute('id') ?? '';
+export { storedShapeId as shapeIdOf, shapesIn } from './slidesShapeIdentity';
 export const shapeNameOf = (shape: Element): string => named(nvProps(shape), 'cNvPr')?.getAttribute('name') ?? '';
 export const placeholderOf = (shape: Element): Element | undefined => el(named(nvProps(shape), 'nvPr'), 'p:ph');
 export const tableOf = (shape: Element): Element | undefined => (shape.localName === 'graphicFrame' ? el(named(shape, 'graphic'), 'a:graphicData', 'a:tbl') : undefined);
@@ -25,22 +24,12 @@ export function slideTree(doc: Document): Element {
   return tree;
 }
 
-/** Shapes of a tree in drawing order, each group followed by its members. */
-export function shapesIn(tree: Element, group?: Element): { shape: Element; group?: Element }[] {
-  const out: { shape: Element; group?: Element }[] = [];
-  for (const raw of elements(tree)) {
-    const shape = raw.localName === 'AlternateContent' ? elements(named(raw, 'Choice') ?? named(raw, 'Fallback'))[0] : raw;
-    if (!shape || !SHAPE_NAMES.has(shape.localName)) continue;
-    out.push({ shape, group });
-    if (shape.localName === 'grpSp') out.push(...shapesIn(shape, shape));
-  }
-  return out;
-}
-
 export function findShape(tree: Element, id: unknown): Element {
   const wanted = String(id ?? '');
   if (!wanted) throw new SlidesEditError('"shape" is required.');
-  const found = shapesIn(tree).find(({ shape }) => shapeIdOf(shape) === wanted)?.shape;
+  const matches = [...shapeHandles(tree)].filter(([shape, handle]) => handle === wanted || storedShapeId(shape) === wanted);
+  if (matches.length > 1) throw new SlidesEditError(`Shape ${wanted} is ambiguous. Read the slide again and use its exact shapeId.`);
+  const found = matches[0]?.[0];
   if (!found) throw new SlidesEditError(`There is no shape ${wanted} on that slide; read the slide again for the ids.`);
   return found;
 }
@@ -115,6 +104,7 @@ export function setShapeBounds(pkg: SlidesPackage, slidePart: string, shape: Ele
   if (bounds.y !== undefined) off.setAttribute('y', String(Math.round(bounds.y)));
   if (bounds.w !== undefined) ext.setAttribute('cx', String(Math.max(0, Math.round(bounds.w))));
   if (bounds.h !== undefined) ext.setAttribute('cy', String(Math.max(0, Math.round(bounds.h))));
+  moveFlowEndpoints(shape);
 }
 
 /**
@@ -122,7 +112,12 @@ export function setShapeBounds(pkg: SlidesPackage, slidePart: string, shape: Ele
  * PowerPoint reports as damage. Connectors attached to it are left in place, unattached.
  */
 export function deleteShape(doc: Document, shape: Element): void {
-  const ids = new Set([shapeIdOf(shape), ...(shape.localName === 'grpSp' ? shapesIn(shape).map(({ shape: member }) => shapeIdOf(member)) : [])]);
+  const members = [shape, ...(shape.localName === 'grpSp' ? shapesIn(shape).map(item => item.shape) : [])];
+  const handles = shapeHandles(slideTree(doc));
+  if (members.some(member => handles.get(member) !== storedShapeId(member))) {
+    throw new SlidesEditError('Cannot delete a shape with a shared id. Its animation and connector references are ambiguous.');
+  }
+  const ids = new Set(members.map(storedShapeId));
   if (descendants(doc, 'p:spTgt').some(target => ids.has(target.getAttribute('spid') ?? ''))) {
     throw new SlidesEditError('This shape is animated; remove its animation in PowerPoint first.', SlidesRefusal.Animated);
   }
@@ -134,7 +129,7 @@ export function deleteShape(doc: Document, shape: Element): void {
 }
 
 function nextShapeId(tree: Element): number {
-  const ids = shapesIn(tree).map(({ shape }) => Number(shapeIdOf(shape)) || 0);
+  const ids = descendants(tree, 'p:cNvPr').map(props => Number(props.getAttribute('id')) || 0);
   return Math.max(1, Number(el(tree, 'p:nvGrpSpPr', 'p:cNvPr')?.getAttribute('id')) || 1, ...ids) + 1;
 }
 

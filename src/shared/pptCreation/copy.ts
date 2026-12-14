@@ -1,5 +1,8 @@
+import { libraryCopy } from './libraryCopy';
+
 export const pptCreationTranslations = {
   zh: {
+    ...libraryCopy.zh,
     pptCreationHeading: '从一份好演示开始', pptCreationMore: '查看全部示例', pptCreationBackToAll: '返回全部示例', pptCreationPreview: '预览与定制',
     pptCreationGalleryHint: '选一份喜欢的示例，直接试做，或换成你的内容。',
     pptCreationExamplePreview: '示例预览', pptCreationDirectHint: '体验这份示例', pptCreationGuidedHint: '替换为你的主题和资料',
@@ -8,7 +11,9 @@ export const pptCreationTranslations = {
     pptCreationPage: '第 {page} 页', pptCreationPages: '{count} 页', pptCreationModel: '推荐模型：',
     pptCreationPrompt: '完整提示词', pptCreationTopic: '主题与内容要点', pptCreationTopicPlaceholder: '介绍给谁看、希望讲清什么？可以粘贴大纲或上传资料。',
     pptCreationAudience: '受众（选填）', pptCreationSlideCount: '页数', pptCreationMaterials: '参考材料',
-    pptCreationAddFiles: '添加材料', pptCreationFilesHint: 'PPTX、DOCX、XLSX、PDF、TXT、CSV 或 Markdown；连同原附件、示例资料和模板最多 5 个，每个 20 MB。',
+    pptCreationAddFiles: '添加材料', pptCreationFilesHint: '支持 PPTX、DOCX、XLSX、PDF、TXT、CSV、Markdown、PNG、JPG 和样式文件。含原附件、示例与模板最多 5 个，每个 20 MB。样式限 64 KB。',
+    pptCreationDelivery: '使用场景', pptCreationAuto: '按内容决定', pptCreationTalk: '现场讲解', pptCreationRead: '会后阅读',
+    pptCreationPilotHint: '试用原生创作。支持联动更新已关联的数字、图表和讲稿。',
     pptCreationExistingFiles: '输入框中已有的 {count} 个附件也会保留。', pptCreationRemoveFile: '移除 {name}',
     pptCreationDemo: '使用示例内容与资料', pptCreationDemoHint: '示例仅供参考，虚构案例会明确标注；引用的公开资料请核对来源与日期。',
     pptCreationTemplate: '演示模板', pptCreationNoTemplate: '按内容设计', pptCreationOwnTemplate: '沿用我上传的 PPT',
@@ -27,6 +32,7 @@ export const pptCreationTranslations = {
     pptCreationImageFailed: '预览暂不可用，仍可查看提示词',
   },
   en: {
+    ...libraryCopy.en,
     pptCreationHeading: 'Start with a great presentation', pptCreationMore: 'Browse all examples', pptCreationBackToAll: 'Back to all examples', pptCreationPreview: 'Preview and customize',
     pptCreationGalleryHint: 'Choose an example to try, or make it your own.',
     pptCreationExamplePreview: 'Example preview', pptCreationDirectHint: 'Explore this ready-made example', pptCreationGuidedHint: 'Add your own topic and materials',
@@ -35,7 +41,9 @@ export const pptCreationTranslations = {
     pptCreationPage: 'Slide {page}', pptCreationPages: '{count} slides', pptCreationModel: 'Recommended model: ',
     pptCreationPrompt: 'Complete prompt', pptCreationTopic: 'Topic and key points', pptCreationTopicPlaceholder: 'Who is this for, and what should it explain? Paste an outline or add materials.',
     pptCreationAudience: 'Audience (optional)', pptCreationSlideCount: 'Slide count', pptCreationMaterials: 'Source materials',
-    pptCreationAddFiles: 'Add materials', pptCreationFilesHint: 'PPTX, DOCX, XLSX, PDF, TXT, CSV or Markdown; up to 5 files including existing attachments, example materials and templates, 20 MB each.',
+    pptCreationAddFiles: 'Add materials', pptCreationFilesHint: 'PPTX, DOCX, XLSX, PDF, TXT, CSV, Markdown, PNG, JPG or saved style. Up to 5 files including existing attachments, examples and templates. 20 MB each, 64 KB for styles.',
+    pptCreationDelivery: 'Use case', pptCreationAuto: 'Automatic', pptCreationTalk: 'Live talk', pptCreationRead: 'Read later',
+    pptCreationPilotHint: 'Try native authoring with linked updates across numbers, charts and notes.',
     pptCreationExistingFiles: 'The {count} attachments already in your draft will also be kept.', pptCreationRemoveFile: 'Remove {name}',
     pptCreationDemo: 'Use example content and materials', pptCreationDemoHint: 'Examples are for reference. Fictional cases are labelled; check the sources and dates of cited public information.',
     pptCreationTemplate: 'Presentation template', pptCreationNoTemplate: 'Design for my content', pptCreationOwnTemplate: 'Follow my uploaded PPT',

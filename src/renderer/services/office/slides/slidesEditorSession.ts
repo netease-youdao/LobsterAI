@@ -1,4 +1,5 @@
 import type { OfficeOpenResult } from '../../../../shared/office/core/officeFile';
+import { SlidesEditType } from '../../../../shared/office/slides/slidesAgent';
 import type { SlidesPackageInfo } from '../../../../shared/office/slides/slidesFile';
 import { i18nService } from '../../i18n';
 import { themeColorGrid } from '../core/officeColors';
@@ -10,13 +11,18 @@ import {
   addSlide, deleteSlide, duplicateSlide, layoutAfter, layoutOf, masterOf, moveSlide, notesText, setNotes, type SlideRef, slideRefs, SlidesEditError,
   slideSize, SlidesRefusal, themeOf,
 } from './slidesDeck';
+import { feedbackSnapshot, verifyFeedback } from './slidesFeedback';
 import { type HistoryEntry, SlidesHistory } from './slidesHistory';
 import {
   resolveFitZoom, resolveSlidesThumbLayout, resolveStagePadding, SLIDES_ZOOM_LIMITS, SlidesThumbLayout,
 } from './slidesLayout';
+import { checkLinkedLayout } from './slidesMeasurement';
+import type { MetricChange } from './slidesMetricBindings';
 import { type Box, buildSlideView, fontsOf, type ShapeView, ShapeViewKind, type SlideView, type TextView } from './slidesModel';
 import { type PackageChange, SlidesPackage } from './slidesPackage';
 import { innerShapeElement, ownShapeElement, renderParagraphs, renderSlide, SlideElement, type SlideRenderLabels } from './slidesRender';
+import { blocksLinkedUpdate, reviewSlides, type SlidesReview } from './slidesReview';
+import { recordMetricPreview } from './slidesReviewedBatch';
 import {
   addTextBox, cellBody, deleteShape, ensureTextBody, findShape, setShapeBounds, shapeNameOf, shapeText, slideTree, textBodies,
 } from './slidesShapes';
@@ -1348,6 +1354,20 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
 
   // ---- Agent ----------------------------------------------------------------------------------
 
+  feedbackSnapshot() {
+    if (!this.pkg) throw new SlidesEditError('The presentation is still opening.');
+    this.syncTextEditing();
+    this.syncNotes();
+    return feedbackSnapshot(this.pkg, this.document.currentRevision);
+  }
+
+  presentationReview(update?: MetricChange): SlidesReview {
+    if (!this.pkg) throw new SlidesEditError('The presentation is still opening.');
+    this.syncTextEditing();
+    this.syncNotes();
+    return reviewSlides(this.pkg, update);
+  }
+
   /** ppt_read: the slides, with what the user has selected. */
   agentRead(args: Record<string, unknown>): Record<string, unknown> {
     const pkg = this.pkg;
@@ -1356,7 +1376,15 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
     this.syncNotes();
     const ref = this.currentRef();
     const summary = readSlides(pkg, { slides: args.slides });
+    const update = args.previewMetric as { metricKey: string; expectedValue: number; value: number } | undefined;
+    const change = update ? { key: update.metricKey, expectedValue: update.expectedValue, value: update.value } : undefined;
+    const review = args.review === true || update ? reviewSlides(pkg, change, args.slides ? undefined : summary) : undefined;
+    if (change) {
+      recordMetricPreview(this, this.document.currentRevision,
+        review?.metrics?.changes.length && !blocksLinkedUpdate(review) ? change : undefined);
+    }
     return {
+      ...(review ? { review } : {}),
       preserveLayout: args.preserveLayout !== false,
       ...(args.preserveLayout !== false ? slidesContent(summary) : summary),
       ...(ref ? { selection: { slide: ref.index + 1, ...(this.editing?.shapeId ?? this.selectedShapeId ? { shape: this.editing?.shapeId ?? this.selectedShapeId } : {}) } } : {}),
@@ -1364,14 +1392,27 @@ export class SlidesEditorSession extends OfficeEditorSession<SlidesPackageInfo> 
   }
 
   /** ppt_edit: all edits as one undoable step, shown when done; nothing changes when one is refused. */
-  applyAgentEdits(edits: unknown, revision: number, keepReferences?: unknown, preserveLayout = false): SlidesEditResult {
+  applyAgentEdits(edits: unknown, revision: number, keepReferences?: unknown, preserveLayout = false, checkFeedback = false): SlidesEditResult {
     const pkg = this.pkg;
     if (!pkg) throw new SlidesEditError('The PowerPoint editor is still opening this presentation; try again.');
     this.endTextEditing();
     this.syncNotes();
+    if (this.readOnly || this.document.locked) throw new SlidesEditError('This presentation is read-only.');
     if (this.document.currentRevision !== revision) throw new SlidesEditError('The user edited the presentation while the change was prepared. Call ppt_read again.');
     const before = this.viewState();
-    const { result, change } = pkg.transaction(() => applySlidesEdits(pkg, edits, keepReferences, preserveLayout));
+    const { result, change } = pkg.transaction(() => {
+      const original = checkFeedback && reviewSlides(pkg);
+      const outcome = applySlidesEdits(pkg, edits, keepReferences, preserveLayout);
+      if (original) {
+        verifyFeedback(original, reviewSlides(pkg));
+        checkLinkedLayout(pkg, outcome.changed, { image: this.imageUrl, editing: false, labels: this.labels() });
+      }
+      if (Array.isArray(edits) && edits[0]?.type === SlidesEditType.SetMetric) {
+        if (blocksLinkedUpdate(reviewSlides(pkg))) throw new SlidesEditError('The updated slides did not pass review. Nothing changed.');
+        checkLinkedLayout(pkg, outcome.changed, { image: this.imageUrl, editing: false, labels: this.labels() });
+      }
+      return outcome;
+    });
     const refs = slideRefs(pkg);
     const focus = result.focus ? refs[result.focus.slide - 1] : undefined;
     if (focus) this.currentSlideId = focus.id;

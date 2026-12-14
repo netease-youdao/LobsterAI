@@ -2,6 +2,7 @@ import { expect, test } from 'vitest';
 
 import { pptCatalogFixture } from '../../../tests/fixtures/pptCreation';
 import { containsPlanModePrompt } from '../../shared/cowork/planMode';
+import { NATIVE_SLIDE_LIMIT, PptDelivery } from '../../shared/pptCreation/authoring';
 import { PptCreation, PptWorkflow } from '../../shared/pptCreation/constants';
 import { buildPptOutlineSystemPrompt, shouldUsePptOutlinePrompt } from '../../shared/pptCreation/outline';
 import { buildCoverContinuationPrompt, buildPptCreationPrompt, buildPptDirectPrompt } from './pptCreationPrompt';
@@ -66,4 +67,21 @@ test('PPT expert outline adjustments remain presentations after transient skill 
   expect(shouldUsePptOutlinePrompt([PptCreation.ActionId], [], '')).toBe(true);
   expect(shouldUsePptOutlinePrompt([], [], buildPptOutlineSystemPrompt())).toBe(true);
   expect(shouldUsePptOutlinePrompt([], [], 'Base agent instructions')).toBe(false);
+});
+
+test('native creation is opt-in and retains outline approval, originals, templates and the supported page limit', () => {
+  const example = pptCatalogFixture().examples[0];
+  const base = { language: 'zh' as const, useDemo: false, topic: '订单复盘', audience: '门店', slideCount: 8,
+    workflow: PptWorkflow.Outline, delivery: PptDelivery.Talk };
+  const prompt = buildPptCreationPrompt(example, base);
+  expect(prompt).toContain('现场讲解');
+  expect(prompt).toContain('原生创作试用');
+  expect(prompt).toContain('等待我确认');
+  expect(buildPptCreationPrompt(example, { ...base, delivery: PptDelivery.Read, language: 'en' })).toContain('reading after the meeting');
+  for (const change of [{ delivery: PptDelivery.Auto }, { sourceDeck: true }, { templateName: 'template.pptx' },
+    { workflow: PptWorkflow.Strict }, { slideCount: NATIVE_SLIDE_LIMIT + 1 }]) {
+    expect(buildPptCreationPrompt(example, { ...base, ...change })).not.toContain('原生创作试用');
+  }
+  expect(buildPptDirectPrompt('新建', 'zh', undefined, PptDelivery.Read)).toContain('会后阅读');
+  expect(buildPptDirectPrompt('新建', 'zh', 'theme.pptx', PptDelivery.Read)).not.toContain('原生创作试用');
 });

@@ -83,6 +83,23 @@ describe.each(OFFICE_EDITORS.map(editor => [editor.editorName, editor] as const)
     const result = await rpc('tools/call', { name: toolNames[0], arguments: { path: target } });
     expect(result).toEqual({ content: [{ type: 'text', text: `handled ${toolNames[0]}` }] });
     expect(calls).toEqual([{ tool: toolNames[0], args: { path: target } }]);
+    if (editor.id === OfficeEditorId.Slides) {
+      const change = { metricKey: 'actual3', expectedValue: 128, value: 112 };
+      const preview = { path: target, review: true, previewMetric: change };
+      const linked = { type: SlidesEditType.SetMetric, ...change };
+      const commit = { path: target, expectedRevision: 7, edits: [linked] };
+      const read = new AjvJsonSchemaValidator().getValidator(tools[0].inputSchema);
+      const edit = new AjvJsonSchemaValidator().getValidator(tools[1].inputSchema);
+      expect(read(preview).valid).toBe(true);
+      expect(read({ ...preview, previewMetric: { metricKey: change.metricKey, value: 112 } }).valid).toBe(false);
+      expect(edit(commit).valid).toBe(true);
+      expect(edit({ path: target, edits: [linked] }).valid).toBe(false);
+      expect(edit({ ...commit, edits: [linked, linked] }).valid).toBe(false);
+      expect(edit({ ...commit, edits: [{ ...linked, slide: 3 }] }).valid).toBe(false);
+      await rpc('tools/call', { name: toolNames[0], arguments: preview });
+      await rpc('tools/call', { name: toolNames[1], arguments: commit });
+      expect(calls.slice(1)).toEqual([{ tool: toolNames[0], args: preview }, { tool: toolNames[1], args: commit }]);
+    }
     expect((await rpc('tools/call', { name: 'rm_rf', arguments: {} })).isError).toBe(true);
   });
 

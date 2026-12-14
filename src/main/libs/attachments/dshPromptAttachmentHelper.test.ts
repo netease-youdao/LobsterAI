@@ -60,6 +60,44 @@ describe('dshPromptAttachmentHelper', () => {
     });
   });
 
+  test('staged artwork stays a file alongside a vision reference, even across a cached image and a missing receipt', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lobsterai-file-art-'));
+    tempDirs.push(dir);
+    const service = new CoworkAttachmentStageService(dir);
+    const staged = async (fileName: string) => {
+      const result = await service.stageBytes({ bytes: PNG_1X1, fileName, isImage: true });
+      if (!result.ok) throw new Error('Failed to stage the fixture.');
+      return result.staged.stageId;
+    };
+    const art = await staged('art.png'), ref = await staged('ref.png');
+    const uploaded: string[] = [];
+    const uploader: DshAttachmentUploader = {
+      uploadSessionImage: async ({ name }) => {
+        uploaded.push('image-' + name);
+        return { receiptId: 'image-' + name, image: { attachmentId: 'image-id', mediaType: DshImageMediaType.Png,
+          bytes: PNG_1X1.byteLength, width: 1, height: 1 } };
+      },
+      uploadSessionFile: async ({ name, bytes }) => {
+        uploaded.push('file-' + name);
+        expect(Buffer.from(bytes)).toEqual(PNG_1X1);
+        return { receiptId: 'file-' + name, file: { attachmentId: 'file-id', name, bytes: PNG_1X1.byteLength } };
+      },
+    };
+    const dshSessionId = 'mixed';
+    await service.resolveForDshPrompt([art], { dshSessionId, uploader, useImageInput: true });
+    expect(uploaded.splice(0)).toEqual(['image-art.png']);
+    const submit = vi.fn().mockRejectedValueOnce(new DshRemoteError('session/attachment-invalid', 'receipt missing', {
+      reason: 'FILE_NOT_STAGED',
+    })).mockResolvedValueOnce({ accepted: true });
+    const result = await submitDshPromptWithStagedAttachments({
+      dshSessionId, stageService: service, modelSupportsImage: true, uploader, baseParts: [], submit,
+      stagedAttachments: [{ stageId: art, name: 'art.png', kind: StagedAttachmentKind.File },
+        { stageId: ref, name: 'ref.png', kind: StagedAttachmentKind.Image }],
+    });
+    expect(uploaded).toEqual(['file-art.png', 'image-ref.png', 'file-art.png', 'image-ref.png']);
+    expect(result.resolved?.persistedRefs.map(r => r.kind)).toEqual([DshPersistedAttachmentKind.File, DshPersistedAttachmentKind.Image]);
+  });
+
   test.each([false, true])('retains an image receipt after FILE_NOT_STAGED (modelSupportsImage=%s)', async (modelSupportsImage) => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lobsterai-helper-retry-'));
     tempDirs.push(dir);

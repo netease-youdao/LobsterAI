@@ -1,9 +1,10 @@
 import { ChartCoordinate } from '../../../../shared/office/slides/slidesAgent';
+import { syncColumnScale } from './slidesColumnScale';
 import { SlidesEditError } from './slidesDeck';
 import { RelType, SlidesPackage } from './slidesPackage';
 import { descendants, el, elements, relationshipId } from './slidesXml';
 
-function chartPart(pkg: SlidesPackage, slide: string, shape: Element) {
+export function chartPart(pkg: SlidesPackage, slide: string, shape: Element) {
   return pkg.target(slide, relationshipId(el(shape, 'a:graphic', 'a:graphicData', 'c:chart'), 'id'));
 }
 
@@ -51,7 +52,7 @@ function columnName(n: number): string {
 }
 
 /** Resolve one point of a contiguous vertical or horizontal A1 reference. */
-function sourceRange(formula: string) {
+export function sourceRange(formula: string) {
   const m = /^(?:'((?:[^']|'')+)'|([^'!\[\]]+))!\$?([A-Z]{1,3})\$?([1-9]\d*)(?::\$?([A-Z]{1,3})\$?([1-9]\d*))?$/.exec(formula);
   if (!m) return undefined;
   const col = columnNumber(m[3]), row = Number(m[4]);
@@ -59,7 +60,7 @@ function sourceRange(formula: string) {
   return { sheet: (m[1] ?? m[2]).replace(/''/g, "'"), col, row, dx, dy };
 }
 
-function sourceCell(formula: string, point: number) {
+export function sourceCell(formula: string, point: number) {
   const range = sourceRange(formula);
   if (!range) throw new SlidesEditError('The series needs a local A1 cell range.');
   const { sheet, col, row, dx, dy } = range;
@@ -68,9 +69,27 @@ function sourceCell(formula: string, point: number) {
 }
 
 export function setChartValue(pkg: SlidesPackage, slide: string, shape: Element, series: number, point: number, value: number, expectedValue?: number, coordinate: unknown = ChartCoordinate.Y) {
+  editChartPoint(pkg, slide, shape, series, point, value, expectedValue, coordinate);
+}
+
+/** Only the separate, source-backed repair flow may acknowledge two different previous values. */
+export function inspectChartPoint(pkg: SlidesPackage, slide: string, shape: Element, series: number, point: number) {
+  return editChartPoint(pkg, slide, shape, series, point, undefined, undefined, ChartCoordinate.Y);
+}
+
+export function repairChartPoint(pkg: SlidesPackage, slide: string, shape: Element, series: number, point: number,
+  value: number, previous: { cache: number; worksheet: number }) {
+  if (!Number.isFinite(previous.cache) || !Number.isFinite(previous.worksheet) || previous.cache === previous.worksheet) {
+    throw new SlidesEditError('A repair needs two confirmed, different values.');
+  }
+  editChartPoint(pkg, slide, shape, series, point, value, previous.cache, ChartCoordinate.Y, previous.worksheet);
+}
+
+function editChartPoint(pkg: SlidesPackage, slide: string, shape: Element, series: number, point: number,
+  value: number | undefined, expectedValue: number | undefined, coordinate: unknown, expectedCell = expectedValue) {
   const part = chartPart(pkg, slide, shape);
   if (!part) throw new SlidesEditError('The shape has no local chart.');
-  const chart = pkg.edit(part);
+  const chart = value === undefined ? pkg.xml(part) : pkg.edit(part);
   const selected = descendants(chart, 'c:ser')[series - 1];
   const axes = { [ChartCoordinate.X]: 'c:xVal', [ChartCoordinate.Y]: el(selected, 'c:val') ? 'c:val' : 'c:yVal', [ChartCoordinate.Size]: 'c:bubbleSize' };
   if (typeof coordinate !== 'string' || !Object.prototype.hasOwnProperty.call(axes, coordinate)) throw new SlidesEditError('Unknown chart coordinate.');
@@ -105,15 +124,28 @@ export function setChartValue(pkg: SlidesPackage, slide: string, shape: Element,
   const sheet = descendants(book.xml(workbook), 's:sheet').find(node => node.getAttribute('name') === cell.sheet);
   const sheetPart = book.target(workbook, relationshipId(sheet, 'id'));
   if (!sheetPart) throw new SlidesEditError('The series worksheet is missing.');
-  const entry = descendants(book.edit(sheetPart), 's:c').find(node => node.getAttribute('r') === cell.address);
+  const matches = descendants(value === undefined ? book.xml(sheetPart) : book.edit(sheetPart), 's:c')
+    .filter(node => node.getAttribute('r') === cell.address);
+  if (matches.length !== 1) throw new SlidesEditError('The chart source needs a unique worksheet cell.');
+  const [entry] = matches;
   const number = el(entry, 's:v');
-  if (!number || el(entry, 's:f') || (entry?.getAttribute('t') && entry.getAttribute('t') !== 'n')) {
+  if (!number?.textContent?.trim() || !Number.isFinite(Number(number.textContent)) || el(entry, 's:f') || (entry?.getAttribute('t') && entry.getAttribute('t') !== 'n')) {
     throw new SlidesEditError('The chart source must be an existing numeric worksheet cell without a formula.');
   }
-  if (expectedValue !== undefined && (Number(cache.textContent) !== expectedValue || Number(number.textContent) !== expectedValue)) {
+  if (!cache.textContent?.trim() || !Number.isFinite(Number(cache.textContent))) {
+    throw new SlidesEditError('The chart needs a numeric cached value.');
+  }
+  const current = { cache: Number(cache.textContent), worksheet: Number(number.textContent), address: cell.address };
+  if (value === undefined) return current;
+  if (!Number.isFinite(value) || (expectedCell === expectedValue && current.cache !== current.worksheet)) {
+    throw new SlidesEditError('The chart and its worksheet disagree on the expected numeric value.');
+  }
+  if (expectedValue !== undefined && (Number(cache.textContent) !== expectedValue || current.worksheet !== expectedCell)) {
     throw new SlidesEditError('The chart or its worksheet no longer contains the expected numeric value.');
   }
   number.textContent = String(value);
   pkg.put(embedded, book.toBytes());
   cache.textContent = String(value);
+  syncColumnScale(chart);
+  return current;
 }
