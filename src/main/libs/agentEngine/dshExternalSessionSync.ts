@@ -32,6 +32,7 @@ import {
   type LocalDshSessionBindingStore,
 } from '../dsh/localDshSessionBindingStore';
 import {
+  asDshReplayMessage,
   buildExternalDshMessageId,
   deriveExternalSessionTitle,
   DshExternalMessagePartKind,
@@ -881,7 +882,7 @@ export class DshExternalSessionSync {
         if (persisted) {
           ingestedMessage = true;
           ingestedAny = true;
-          this.runtimeBridge.emitMessage(coworkSessionId, persisted);
+          this.runtimeBridge.emitMessage(coworkSessionId, asDshReplayMessage(persisted));
         }
       }
     }
@@ -1455,7 +1456,7 @@ export class DshExternalSessionSync {
         const persisted = await this.persistExternalMessage(client, state.dshSessionId, state.coworkSessionId, msg);
         if (persisted) {
           ingestedAny = true;
-          this.runtimeBridge.emitMessage(state.coworkSessionId, persisted);
+          this.runtimeBridge.emitMessage(state.coworkSessionId, asDshReplayMessage(persisted));
         }
       }
     }

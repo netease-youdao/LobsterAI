@@ -417,7 +417,7 @@ import { LibraryFileAccessError, LibraryFileAccessPolicy } from './library/libra
 import { LibraryIndexService } from './library/libraryIndexService';
 import { registerLibraryIpcHandlers } from './library/libraryIpc';
 import { LibraryLocalStore } from './library/libraryLocalStore';
-import { AgentBrowserHost, getDshBrowserToolStart } from './libs/agentBrowserHost';
+import { AgentBrowserHost, forwardDshBrowserToolStart } from './libs/agentBrowserHost';
 import { showAgentBrowserHostMenu } from './libs/agentBrowserHostMenu';
 import { generateAgentDraft } from './libs/agentDraftGenerator';
 import {
@@ -3650,10 +3650,7 @@ const bindCoworkRuntimeForwarder = (): void => {
       console.error('[WecomRecovery] Failed to record task authorization state', error);
     }
     if (message.type === 'tool_use') {
-      const event = getDshBrowserToolStart(sessionId, message.metadata?.toolName, message.metadata?.toolInput);
-      if (event && normalizeBrowserWebAccessConfig(getStore().get<AppConfigSettings>('app_config')?.browserWebAccess).displayMode === BrowserDisplayMode.InApp) {
-        getAgentBrowserHost().handleToolEvent(event);
-      }
+      forwardDshBrowserToolStart(sessionId, message.metadata, getBrowserWebAccessConfig, getAgentBrowserHost);
     }
     const safeMessage = sanitizeCoworkMessageForIpc(message);
     const windows = BrowserWindow.getAllWindows();
