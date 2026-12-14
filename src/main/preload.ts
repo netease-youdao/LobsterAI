@@ -149,6 +149,7 @@ import { CompanionResultIpc } from '../shared/desktopCompanion/results';
 import { CompanionScreenshotIpc } from '../shared/desktopCompanion/screenshot';
 import { DialogIpc } from '../shared/dialog/constants';
 import { DshHostIpc } from '../shared/dshEngine/hostConstants';
+import { type WorkbenchApi, WorkbenchIpc } from '../shared/dshEngine/workbench';
 import {
   EnterpriseAccountIpcChannel,
   type EnterpriseQuotaRequestType,
@@ -2096,6 +2097,20 @@ contextBridge.exposeInMainWorld('electron', {
     },
   },
   dshHost: {
+    workbench: {
+      open: request => ipcRenderer.invoke(WorkbenchIpc.Open, request),
+      resize: (id, top) => ipcRenderer.send(WorkbenchIpc.Resize, id, top),
+      hide: id => ipcRenderer.send(WorkbenchIpc.Hide, id),
+      detach: id => ipcRenderer.invoke(WorkbenchIpc.Detach, id),
+      commands: id => ipcRenderer.invoke(WorkbenchIpc.Commands, id),
+      modelSource: viewId => ipcRenderer.invoke(WorkbenchIpc.ModelSource, viewId),
+      toolGroups: (viewId, id, mode) => ipcRenderer.invoke(WorkbenchIpc.ToolGroups, viewId, id, mode),
+      onClosed: listener => {
+        const handler = (_event: Electron.IpcRendererEvent, id: string) => listener(id);
+        ipcRenderer.on(WorkbenchIpc.Closed, handler);
+        return () => { ipcRenderer.removeListener(WorkbenchIpc.Closed, handler); };
+      },
+    } satisfies WorkbenchApi,
     getStatus: () => ipcRenderer.invoke(DshHostIpc.GetStatus),
     getSessionRecovery: (sessionId: string) => ipcRenderer.invoke(DshHostIpc.GetSessionRecovery, sessionId),
     onConnectionChanged: (listener: () => void) => {
@@ -2105,9 +2120,12 @@ contextBridge.exposeInMainWorld('electron', {
     },
     restart: () => ipcRenderer.invoke(DshHostIpc.Restart),
     getWebUrl: () => ipcRenderer.invoke(DshHostIpc.GetWebUrl),
-    openEcosystemView: (routeHash?: string) => ipcRenderer.invoke(DshHostIpc.OpenEcosystemView, routeHash),
+    openEcosystemView: () => ipcRenderer.invoke(DshHostIpc.OpenEcosystemView),
     closeEcosystemView: () => ipcRenderer.invoke(DshHostIpc.CloseEcosystemView),
+    pluginRecovery: (action: import('../shared/dshEngine/pluginRecovery').RecoveryAction) =>
+      ipcRenderer.invoke(DshHostIpc.PluginRecovery, action),
     listPlugins: () => ipcRenderer.invoke(DshHostIpc.ListPlugins),
+    listDesktopPlugins: () => ipcRenderer.invoke(DshHostIpc.ListDesktopPlugins),
     listPluginModels: (options?: { forceRefresh?: boolean }) =>
       ipcRenderer.invoke(DshHostIpc.ListPluginModels, options),
     listAgentPresets: () => ipcRenderer.invoke(DshHostIpc.ListAgentPresets),
@@ -2120,6 +2138,7 @@ contextBridge.exposeInMainWorld('electron', {
         spec: string;
         registry?: string | null;
         approvedBuilds?: string[];
+        desktopPluginName?: string;
         enabled?: boolean;
         requestId?: string;
       },

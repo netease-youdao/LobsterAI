@@ -2630,6 +2630,7 @@ interface IElectronAPI {
     ) => () => void;
   };
   dshHost: {
+    workbench: import('../../shared/dshEngine/workbench').WorkbenchApi;
     getSessionRecovery: (sessionId: string) => Promise<import('../../shared/dshEngine/hostConstants').DshSessionRecovery | null>;
     onConnectionChanged: (listener: () => void) => () => void;
     getStatus: () => Promise<{
@@ -2647,8 +2648,11 @@ interface IElectronAPI {
     } | null>;
     restart: () => Promise<{ ok: boolean; error?: string }>;
     getWebUrl: () => Promise<{ ok: boolean; url?: string | null; error?: string }>;
-    openEcosystemView: (routeHash?: string) => Promise<{ ok: boolean; url?: string; error?: string }>;
+    openEcosystemView: () => Promise<{ ok: boolean; error?: string }>;
     closeEcosystemView: () => Promise<{ ok: boolean }>;
+    pluginRecovery: (action: import('../../shared/dshEngine/pluginRecovery').RecoveryAction) =>
+      Promise<import('../../shared/dshEngine/pluginRecovery').PluginRecoveryStatus>;
+    listDesktopPlugins: () => Promise<import('../../shared/dshEngine/desktopPlugins').DesktopPluginList>;
     listPlugins: () => Promise<{
       ok: boolean;
       profileDir?: string;
@@ -2729,6 +2733,7 @@ interface IElectronAPI {
         spec: string;
         registry?: string | null;
         approvedBuilds?: string[];
+        desktopPluginName?: string;
         enabled?: boolean;
         requestId?: string;
       },
@@ -2826,6 +2831,7 @@ interface DshHostPluginEntry {
   errorMessage?: string;
   rowCount?: number;
   activeRowCount?: number;
+  health?: import('../../shared/dshEngine/hostConstants').DshPluginHealth;
 }
 
 interface DshHostPluginInspectResult {

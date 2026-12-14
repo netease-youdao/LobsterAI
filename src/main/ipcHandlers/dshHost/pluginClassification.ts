@@ -10,6 +10,7 @@ import * as path from 'path';
 import {
   DshPluginApplicationStatus,
   DshPluginAvailability,
+  DshPluginHealth,
   DshPluginPanelKind,
   DshPluginSurface,
   DshPluginUpdateKind,
@@ -20,8 +21,10 @@ import type {
   DshPluginBundleInfo,
   DshPluginChangeResult,
   DshPluginIncompatibleInfo,
+  DshPluginInventory,
   DshPluginUpdateResult,
 } from '../../libs/dsh/dshTypertClient';
+import { pluginHealth } from '../../libs/dsh/pluginHealth';
 import {
   type DshProfilePluginInfo,
   isManagedDshBundle,
@@ -51,6 +54,7 @@ export interface DshEnrichedPluginEntry extends DshProfilePluginInfo {
   errorMessage?: string;
   rowCount?: number;
   activeRowCount?: number;
+  health?: DshPluginHealth;
 }
 
 export interface DshPluginPanelMetadata {
@@ -850,6 +854,7 @@ function readLocalPackageLocaleMeta(pkgDir: string): {
  */
 export function buildEnrichedPluginEntries(options: {
   liveBundles?: readonly DshPluginBundleInfo[] | null;
+  inventory?: DshPluginInventory;
   fallbackPlugins: readonly DshProfilePluginInfo[];
   profileDir: string;
   runtimeDir?: string;
@@ -911,7 +916,7 @@ export function buildEnrichedPluginEntries(options: {
         ...(bundle.error?.code ? { errorCode: bundle.error.code } : {}),
         ...(bundle.error?.diagnostic ? { errorMessage: bundle.error.diagnostic } : {}),
         rowCount: bundle.rows.length,
-        activeRowCount: bundle.rows.filter((row) => Boolean(row.entryId)).length,
+        ...pluginHealth(bundle, options.inventory),
       });
     }
 
@@ -954,6 +959,7 @@ function enrichFallbackEntry(
 
   return {
     ...entry,
+    health: entry.enabled ? DshPluginHealth.Unverified : DshPluginHealth.Disabled,
     ...localMeta,
     removable: true,
     surface: surfaceInfo.surface,

@@ -9,7 +9,7 @@
 // - `LobsterScheduler` (SQLite-backed scheduled tasks -> DSH turns + IM delivery)
 // - `McpOAuthManager` (encrypted Remote MCP OAuth 2.1 PKCE token manager)
 // - `DshChannelsBridge` (retained IM platforms via `@lobsterai/dsh-channels`)
-// - Isolated Dual-Track DSH Ecosystem Web View (`BrowserWindow`)
+// - Shared DSH plugin workbench (embedded and standalone)
 import type Database from 'better-sqlite3';
 import { app, BrowserWindow, safeStorage, session } from 'electron';
 import * as fs from 'fs';
@@ -30,7 +30,6 @@ import {
   CoworkSessionStatusValue,
 } from '../../../shared/cowork/constants';
 import {
-  DSH_ECOSYSTEM_PARTITION,
   DSH_PERMISSION_PRESET_KV_KEY,
   DSH_PROFILE_DIR_NAME,
   DSH_SESSION_ID_PREFIX,
@@ -144,6 +143,7 @@ import {
 import { executeDshScheduledTask } from './dshScheduledTurn';
 import { DshSideChatManager, type DshSideChatTurnFinishedEvent } from './dshSideChatManager';
 import { DshSubagentSessions } from './dshSubagentSessions';
+import { DshWorkbench } from './dshWorkbench';
 import { LocalDshSessionBindingStore } from './localDshSessionBindingStore';
 import {
   isPendingMessageEditDshSession,
@@ -522,14 +522,6 @@ function createProxyAwareOAuthFetcher(): McpOAuthFetch {
   };
 }
 
-function webOrigin(url: string): string | null {
-  try {
-    return new URL(url).origin;
-  } catch {
-    return null;
-  }
-}
-
 function resolveDshNodeToolchain(electronPath: string): DshNodeToolchain {
   const npmBinDir = app.isPackaged
     ? path.join(process.resourcesPath, 'app.asar.unpacked', 'node_modules', 'npm', 'bin')
@@ -586,7 +578,7 @@ export class DshBootstrap {
     syncDynamicHostTools: () => Promise<Record<string, unknown>>;
     dispose: () => void;
   };
-  private ecosystemWindow: BrowserWindow | null = null;
+  readonly workbench: DshWorkbench;
   private lastImInstances: DshChannelInstanceConfig[] | null = null;
   private startPromise: Promise<DshCompatEngineStatus> | null = null;
   private started = false;
@@ -605,6 +597,7 @@ export class DshBootstrap {
 
   constructor(options: DshBootstrapOptions) {
     this.options = options;
+    this.workbench = new DshWorkbench(options.ecosystemWindowTitle ?? 'DeepSeek Harness');
     const bundled = options.runtimePaths ?? resolveBundledDshPaths({
       isPackaged: app.isPackaged,
       appRootDir: app.getAppPath(),
@@ -961,6 +954,7 @@ export class DshBootstrap {
     }
 
     this.hostManager.on('phaseChange', (_phase, hostStatus: DshHostStatus) => {
+      if (hostStatus.phase !== DshHostPhase.Ready) this.workbench.dispose();
       options.onStatusChange?.(this.mapEffectiveEngineStatus(hostStatus), hostStatus);
       if (hostStatus.phase === DshHostPhase.Ready) {
         this.runtimeAdapter.syncHostConnection();
@@ -1850,49 +1844,12 @@ export class DshBootstrap {
     }
   }
 
-  openEcosystemWindow(authenticatedUrl: string, routeHash?: string): void {
-    const targetUrl = routeHash
-      ? `${authenticatedUrl.split('#')[0]}#${routeHash.replace(/^#/, '')}`
-      : authenticatedUrl;
-
-    if (this.ecosystemWindow && !this.ecosystemWindow.isDestroyed()) {
-      const currentOrigin = webOrigin(this.ecosystemWindow.webContents.getURL());
-      const nextOrigin = webOrigin(targetUrl);
-      if (currentOrigin !== nextOrigin || routeHash) {
-        void this.ecosystemWindow.loadURL(targetUrl);
-      }
-      if (this.ecosystemWindow.isMinimized()) {
-        this.ecosystemWindow.restore();
-      }
-      this.ecosystemWindow.focus();
-      return;
-    }
-
-    this.ecosystemWindow = new BrowserWindow({
-      width: 1320,
-      height: 880,
-      title: this.options.ecosystemWindowTitle ?? 'DeepSeek Harness Ecosystem',
-      autoHideMenuBar: true,
-      webPreferences: {
-        partition: DSH_ECOSYSTEM_PARTITION,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-      },
-    });
-
-    this.ecosystemWindow.on('closed', () => {
-      this.ecosystemWindow = null;
-    });
-
-    void this.ecosystemWindow.loadURL(targetUrl);
+  openEcosystemWindow(authenticatedUrl: string): void {
+    this.workbench.openWindow(authenticatedUrl);
   }
 
   closeEcosystemWindow(): void {
-    if (this.ecosystemWindow && !this.ecosystemWindow.isDestroyed()) {
-      this.ecosystemWindow.close();
-    }
-    this.ecosystemWindow = null;
+    this.workbench.dispose();
   }
 
   private async executeScheduledTask(

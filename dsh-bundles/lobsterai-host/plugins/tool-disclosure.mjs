@@ -22,6 +22,7 @@
 
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { isUserMcpToolDenied } from './mcp-tool-filter-helpers.mjs';
+import { pluginToolDisclosure } from './plugin-tool-disclosure.mjs';
 import { remoteToolDenied } from './remote-tool-scope.mjs';
 import { getHostState, resolveSessionContext } from './shared-state.mjs';
 import {
@@ -57,6 +58,7 @@ export function apply(ctx) {
   /** @type {Map<string, { agent: any, unlocked: Set<string>, disposeRestriction: (() => void) | null, lastDenyKey: string }>} */
   const tracked = new Map();
   let reconciling = false;
+  const plugins = pluginToolDisclosure(ctx, state, reconcileAgent);
 
   function collectInitialUnlocked(agent) {
     const unlocked = new Set();
@@ -167,6 +169,7 @@ export function apply(ctx) {
         }
       }
     }
+    denyList.push(...plugins.denied(agent));
     denyList.sort();
     const denyKey = denyList.join('\0');
     if (denyKey === record.lastDenyKey) return;
@@ -327,6 +330,8 @@ export function apply(ctx) {
   const disposeToolGuard = ctx.tools.guard((exec) => {
     const toolName = exec?.name;
     const bound = resolveSessionContext(ctx, state, exec.agent?.id);
+    const pluginBlock = plugins.guard(exec);
+    if (pluginBlock) return pluginBlock;
     const sideChatBlock = evaluateSideChatToolGuard(toolName, bound?.sideChat === true);
     if (sideChatBlock) {
       return sideChatBlock;
@@ -402,6 +407,7 @@ export function apply(ctx) {
   reconcileAllAgents();
 
   ctx.effect(() => () => {
+    plugins.dispose();
     disposeToolGuard();
     enableToolsDisposer();
     for (const record of tracked.values()) {

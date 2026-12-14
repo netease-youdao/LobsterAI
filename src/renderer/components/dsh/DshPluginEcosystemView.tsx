@@ -48,7 +48,8 @@ import {
 } from '@/services/dshHost';
 import { i18nService } from '@/services/i18n';
 
-import { DshHostPhase, DshPluginSurface } from '../../../shared/dshEngine/hostConstants';
+import { DshHostPhase, DshPluginHealth, DshPluginSurface } from '../../../shared/dshEngine/hostConstants';
+import { type PluginRecoveryStatus, RecoveryAction, RecoveryPhase } from '../../../shared/dshEngine/pluginRecovery';
 import Modal from '../common/Modal';
 import AgentPresetIcon from '../icons/AgentPresetIcon';
 import {
@@ -71,6 +72,7 @@ import {
   type DshPluginUpdateTarget,
 } from './DshPluginUpdateModal';
 import { DshPluginVersionDrawer } from './DshPluginVersionDrawer';
+import { PluginRecoveryPanel } from './PluginRecoveryPanel';
 import {
   BatchUpdateCheckSummaryTone,
   dropStaleVersionChecks,
@@ -103,6 +105,8 @@ export const DshPluginEcosystemView: React.FC = () => {
   const language = i18nService.getLanguage() === 'en' ? 'en' : 'zh';
 
   const [status, setStatus] = useState<DshHostStatusSnapshot | null>(null);
+  const [recovery, setRecovery] = useState<PluginRecoveryStatus>({ safe: false });
+  const [showRecovery, setShowRecovery] = useState(false);
   const [plugins, setPlugins] = useState<DshPluginEntry[]>([]);
   const [pluginOrder, setPluginOrder] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
@@ -158,13 +162,15 @@ export const DshPluginEcosystemView: React.FC = () => {
 
   const refresh = useCallback(async (): Promise<DshPluginEntry[]> => {
     try {
-      const [nextStatus, pluginRes] = await Promise.all([
+      const [nextStatus, pluginRes, recoveryStatus] = await Promise.all([
         dshHostService.getStatus(),
         dshHostService.listPlugins(),
+        dshHostService.pluginRecovery(RecoveryAction.Status),
       ]);
       if (!mountedRef.current) return [];
       const nextPlugins = pluginRes.plugins ?? [];
       setStatus(nextStatus);
+      setRecovery(recoveryStatus);
       setPlugins(nextPlugins);
       setVersionChecks((prev) => dropStaleVersionChecks(nextPlugins, prev));
       return nextPlugins;
@@ -413,7 +419,7 @@ export const DshPluginEcosystemView: React.FC = () => {
 
   const handleInstalled = (res: DshPluginMutationResult) => {
     setErrorMessage(null);
-    applyMutationFeedback(res, 'dshPluginsInstalledHot');
+    applyMutationFeedback(res, res.enabled === false ? 'dshDesktopDisabled' : 'dshPluginsInstalledHot');
     if (res.bundle) {
       setHighlightedPlugin(res.bundle);
     }
@@ -502,6 +508,9 @@ export const DshPluginEcosystemView: React.FC = () => {
   };
 
   const hostHealthy = isHostPhaseHealthy(status?.phase);
+  const changingVersion = recovery.phase === RecoveryPhase.Pending || recovery.phase === RecoveryPhase.Switching;
+  const changesBlocked = changingVersion || !!recovery.error || busyPlugin !== null || restarting || updateTarget !== null;
+  const updatesBlocked = changesBlocked || recovery.safe || !hostHealthy;
   const statusDotClass =
     status?.phase === DshHostPhase.Ready
       ? 'bg-emerald-500'
@@ -522,7 +531,7 @@ export const DshPluginEcosystemView: React.FC = () => {
             <button
               type="button"
               onClick={() => void handleCheckAllUpdates()}
-              disabled={!hostHealthy || restarting || checkingAllUpdates || updateTarget !== null}
+              disabled={updatesBlocked || checkingAllUpdates}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-surface px-3 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-50"
             >
               <ArrowPathIcon
@@ -537,7 +546,7 @@ export const DshPluginEcosystemView: React.FC = () => {
           <button
             type="button"
             onClick={() => setInstallModalOpen(true)}
-            disabled={restarting || updateTarget !== null}
+            disabled={changesBlocked || recovery.safe}
             className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-action px-3 text-xs font-medium text-action-foreground transition-colors hover:bg-action-hover active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
           >
             {installTaskActive ? (
@@ -592,6 +601,16 @@ export const DshPluginEcosystemView: React.FC = () => {
                 <button
                   type="button"
                   role="menuitem"
+                  disabled={restarting}
+                  onClick={() => { setShowRecovery(true); setMoreMenuOpen(false); }}
+                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-foreground hover:bg-surface-raised"
+                >
+                  <PuzzlePieceIcon className="h-3.5 w-3.5 text-secondary" />
+                  {t('dshPluginRecovery')}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
                   onClick={handleOpenProfileDir}
                   className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-colors hover:bg-surface-raised"
                 >
@@ -625,6 +644,14 @@ export const DshPluginEcosystemView: React.FC = () => {
         </div>
       </div>
 
+      <PluginRecoveryPanel status={recovery} opened={showRecovery || (!!status && !hostHealthy)}
+        close={() => setShowRecovery(false)} blocked={busyPlugin !== null || restarting || updateTarget !== null || installTaskActive}
+        refresh={async () => {
+          setRestartRequired(false);
+          setNoticeMessage(null);
+          await refresh();
+        }} />
+
       {/* Conditional Engine Unhealthy Banner */}
       {status && !hostHealthy && (
         <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-400/50 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/30 dark:text-amber-200">
@@ -651,7 +678,7 @@ export const DshPluginEcosystemView: React.FC = () => {
       )}
 
       {/* Conditional Restart-Required Banner (only shown when HMR cannot hot-apply) */}
-      {restartRequired && (
+      {(restartRequired || recovery.phase === RecoveryPhase.Pending) && !recovery.safe && (
         <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-400/50 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/30 dark:text-amber-200">
           <div className="flex min-w-0 items-center gap-2">
             <ExclamationTriangleIcon className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
@@ -842,10 +869,19 @@ export const DshPluginEcosystemView: React.FC = () => {
                                       {versionLabel}
                                     </span>
                                   )}
+                                  {plugin.health && (
+                                    <span className={`rounded px-1.5 py-0.5 text-[11px] ${
+                                      plugin.health === DshPluginHealth.Failed || plugin.health === DshPluginHealth.Partial
+                                        ? 'bg-red-500/10 text-red-600 dark:text-red-400'
+                                        : 'bg-surface-raised text-secondary'
+                                    }`}>
+                                      {t(`dshPluginHealth_${plugin.health}`)}
+                                    </span>
+                                  )}
                                   {recommendedVersion && recommendedVersionLabel && (
                                     <button
                                       type="button"
-                                      disabled={!hostHealthy || busyPlugin !== null || restarting || updateTarget !== null}
+                                      disabled={updatesBlocked}
                                       onClick={() =>
                                         handleOpenUpdateModal(plugin, recommendedVersion, checkedRegistry)
                                       }
@@ -975,6 +1011,9 @@ export const DshPluginEcosystemView: React.FC = () => {
                                   )}
                                 </div>
 
+                                {showOpenFullDshView && isHybrid && hostHealthy && (
+                                  <p className={`mt-1 ${SETTINGS_META_TEXT} text-secondary`}>{t('dshWorkbenchHint')}</p>
+                                )}
                                 {plugin.errorMessage && (
                                   <p className="mt-1 text-xs text-red-600 dark:text-red-400">
                                     {plugin.errorMessage}
@@ -988,9 +1027,7 @@ export const DshPluginEcosystemView: React.FC = () => {
                               {recommendedVersion && (
                                 <button
                                   type="button"
-                                  disabled={
-                                    !hostHealthy || busyPlugin !== null || restarting || updateTarget !== null
-                                  }
+                                  disabled={updatesBlocked}
                                   onClick={() =>
                                     handleOpenUpdateModal(plugin, recommendedVersion, checkedRegistry)
                                   }
@@ -1006,13 +1043,13 @@ export const DshPluginEcosystemView: React.FC = () => {
                               <SettingsSwitch
                                 checked={plugin.enabled}
                                 label={plugin.enabled ? t('dshEcosystemDisableLabel') : t('dshEcosystemEnableLabel')}
-                                disabled={busyPlugin !== null || restarting || updateTarget !== null}
+                                disabled={changesBlocked || (recovery.safe && !plugin.enabled)}
                                 onClick={() => handleToggleEnabled(plugin, !plugin.enabled)}
                               />
                               {plugin.removable !== false && (
                                 <button
                                   type="button"
-                                  disabled={busyPlugin !== null || restarting || updateTarget !== null}
+                                  disabled={changesBlocked || recovery.safe}
                                   onClick={() => setRemoveTarget(plugin)}
                                   title={t('dshEcosystemRemoveBtn')}
                                   aria-label={t('dshEcosystemRemoveBtn')}
@@ -1029,7 +1066,7 @@ export const DshPluginEcosystemView: React.FC = () => {
                               <DshPluginVersionDrawer
                                 installedVersion={plugin.version}
                                 check={versionCheck}
-                                disabled={!hostHealthy || busyPlugin !== null || restarting || updateTarget !== null}
+                                disabled={updatesBlocked}
                                 onRecheck={() => void checkSinglePluginVersions(plugin.name)}
                                 onSelectUpdate={(version, registry) =>
                                   handleOpenUpdateModal(plugin, version, registry)

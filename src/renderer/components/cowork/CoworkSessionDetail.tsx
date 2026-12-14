@@ -184,6 +184,7 @@ import {
 } from '../artifacts/browserPreviewTabs';
 import ImageStudioHost from '../artifacts/imageEditor/ImageStudioHost';
 import { preloadInlineImages } from '../artifacts/imageEditor/InlineImageGallery';
+import { DshWorkbenchButton, DshWorkbenchHistoryButton } from '../dsh/DshWorkbenchButton';
 import ComposeIcon from '../icons/ComposeIcon';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
@@ -7146,6 +7147,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const hasDockedInteraction = pendingPermissions.some((permission) => (
     permission.sessionId === currentSession.id && isInlineDockedPermission(permission)
   ));
+  const showWorkbench = dshSessionId && !remoteManaged && !isExportingImage
+    && !currentSession.historyRecoveryToken && !currentSession.legacyContinuationToken
+    && !pendingPermissions.some(permission => permission.sessionId === currentSession.id);
   const expandedConversationPreview = getExpandedConversationPreview(currentSession.messages);
   const planConfirmationMessageId = (
     latestProposedPlan
@@ -7376,6 +7380,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 onContinueAfterStreamInterruption={handleContinueAfterStreamInterruption}
                 hideRecoveryErrorMessages={recoveryPresentation.hasAnyRecovery}
               />
+              {showWorkbench && (
+                <DshWorkbenchHistoryButton key={currentSession.id} sessionId={currentSession.id} items={turn.assistantItems} />
+              )}
             </div>
           )}
           {(outcome || phase) && <DshMessageDelivery reply outcome={outcome} phase={phase}
@@ -7481,6 +7488,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 </div>
                 {!isArtifactPanelExpanded && (
                   <div className={`ml-auto flex shrink-0 items-center gap-2 ${isArtifactPanelVisible ? 'pr-2' : 'pr-1'}`}>
+                    {showWorkbench && <DshWorkbenchButton key={currentSession.id} sessionId={currentSession.id} />}
                     {developerModeEnabled && dshSessionId && (
                       <div
                         role="tablist"

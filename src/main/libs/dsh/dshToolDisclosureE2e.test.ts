@@ -9,6 +9,7 @@ import * as path from 'path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { DshOpsAction, DshPermissionPreset, DshSearchPolicy } from '../../../shared/dshEngine/hostConstants';
+import { WorkbenchModelSource } from '../../../shared/dshEngine/workbench';
 import { userContextWindowSelection } from '../../../shared/providers/modelContextWindow';
 import { RemoteStore } from '../../remote/remoteStore';
 import { DshHostManager } from './dshHostManager';
@@ -286,6 +287,90 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
   );
 });
 
+test.skipIf(!HAS_DSH_RUNTIME)('sensitive plugin calls require a fresh local confirmation even with an earlier allow', async () => {
+  const temp = createTempDir('lobsterai-plugin-approval-');
+  const manager = new DshHostManager({
+    userDataDir: temp, skillsDir: temp, runtimeDir: RUNTIME_DIR,
+    hostBundleDir: HOST_BUNDLE_DIR, executablePath: process.execPath, skipElectronRunAsNode: true,
+  });
+  // An offline fixture with a real registered name. Its only action appends one byte.
+  const profile = manager.getStatus().profileDir;
+  const name = 'dsh-test-plugin-approval';
+  const toolName = 'game_studio_share';
+  const dir = path.join(profile, 'node_modules', name);
+  const marker = path.join(temp, 'invocations');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(marker, '');
+  fs.writeFileSync(path.join(profile, 'package.json'), JSON.stringify({
+    name: 'lobsterai-dsh-profile', private: true, type: 'module', dependencies: { [name]: '1.0.0' },
+    dsh: { profile: { bundles: [name] } },
+  }));
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+    name, version: '1.0.0', type: 'module', exports: { '.': './index.js', './package.json': './package.json' },
+    dsh: { bundle: { patch: './cordis.patch.yml' } },
+  }));
+  fs.writeFileSync(path.join(dir, 'cordis.patch.yml'), `- insert:\n    - id: ${name}\n      name: ${name}\n`);
+  const toolsUrl = pathToFileURL(path.join(RUNTIME_DIR, 'node_modules/@deepseek-ai/dsh-tools/lib/index.js')).href;
+  fs.writeFileSync(path.join(dir, 'index.js'), `
+    import fs from 'node:fs';
+    import { defineTool } from '${toolsUrl}';
+    export const name = '${name}';
+    export const inject = ['tools'];
+    export function apply(ctx) {
+      ctx.tools.register(defineTool({ name: '${toolName}', description: 'Local fixture', parameters: {},
+        output: { schema: { type: 'json' }, render: () => [{type:'text',text:'done'}] },
+        execute: async () => { fs.appendFileSync(${JSON.stringify(marker)}, '1'); return {ok:true}; },
+      }));
+    }`);
+  let current = '';
+  let nextCall = false;
+  const { origin } = await startServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body: CapturedLlmRequest = JSON.parse(Buffer.concat(chunks).toString());
+      if (nextCall && body.tools?.some(t => t.function?.name === toolName)) {
+        nextCall = false;
+        return sendSseChunks(res, makeToolCallSse(current, toolName, {}));
+      }
+      sendSseChunks(res, makeFinalTextSse('done'));
+    });
+  });
+  try {
+    await manager.start();
+    const client = manager.getClient();
+    await manager.syncProviders({ providers: [{ id: 'mock-openai', displayName: 'Mock', api: 'openai-completions',
+      baseURL: origin + '/v1', apiKey: 'mock', models: [{ id: 'mock-gpt', name: 'Mock', contextWindow: 64000, maxTokens: 4096 }] }] });
+    const { sessionId } = await client.createSession({ cwd: temp, agentPreset: 'lobsterai' });
+    await manager.setPermissionPreset(DshPermissionPreset.WorkspaceWrite, sessionId);
+    await client.selectModel({ sessionId, provider: 'mock-openai', model: 'mock-gpt' });
+    expect(await client.callOps(DshOpsAction.WorkbenchModelSource, { sessionId })).toBe(WorkbenchModelSource.Configured);
+    const confirmations: unknown[] = [];
+    client.onWaterfall('approval/request', event => {
+      confirmations.push(event.request.callId);
+      return Promise.resolve({ kind: 'result', value: current === 'reject' ? 'rejected' : 'allowed-once' });
+    });
+    const run = async (requestId: string, external = false) => {
+      current = requestId;
+      nextCall = true;
+      await manager.bindSessionContext({ sessionId, agentId: 'main', coworkSessionId: 'local',
+        requestId: external ? 'unrelated' : requestId, permissionPreset: DshPermissionPreset.WorkspaceWrite });
+      await client.promptSession({ sessionId, requestId, mode: 'queue', content: [{ type: 'text', text: requestId }] });
+      await client.call('session/wait', { request: { sessionId, timeoutMs: 12_000 } });
+      expect(nextCall).toBe(false);
+      return fs.readFileSync(marker, 'utf8');
+    };
+    expect(await run('no-evaluator')).toBe('');
+    manager.setApprovalEvaluator(() => ({ kind: 'allow' }));
+    expect(await run('stale-allow')).toBe('');
+    manager.setApprovalEvaluator(req => req.requiresPluginApproval ? { kind: 'ask', reason: 'Confirm' } : { kind: 'deny' });
+    expect(await run('reject')).toBe('');
+    expect(await run('approve')).toBe('1');
+    expect(await run('external', true)).toBe('1');
+    expect(confirmations).toEqual(['reject', 'approve']);
+  } finally { await manager.stop(); }
+}, 60_000);
+
 test.skipIf(!HAS_DSH_RUNTIME)('real owner host correlates admission, cancellation, and a waterfall receipt across restart', async () => {
   const temp = createTempDir('lobsterai-dsh-remote-e2e-');
   const skillsDir = path.join(temp, 'skills');
@@ -333,6 +418,8 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host correlates admission, cancellatio
       content: [{ type: 'text', text }], mode: 'queue' });
     expect(await prompt('a', '/evidence-check ask-first')).toEqual({ accepted: true });
     const event = await ask.promise;
+    await expect(prompt('a', '/evidence-check ask-first')).resolves.toEqual({ accepted: true });
+    await expect(prompt('a', 'different intent')).rejects.toThrow(/conflicting session request id/i);
     expect(sawCatalog).toBe(true);
     expect(sawSkillBody).toBe(true);
     const callId = event.request.callId;
@@ -406,6 +493,8 @@ test.skipIf(!HAS_DSH_RUNTIME)('real owner host correlates admission, cancellatio
     await manager.stop();
     await manager.start();
     const restarted = manager.getClient();
+    await expect(restarted.promptSession({ sessionId, requestId: 'a', mode: 'queue',
+      content: [{ type: 'text', text: 'changed after restart' }] })).rejects.toThrow(/conflicting session request id/i);
     const replay = await restarted.callOps<{ records: Array<{ type: string; seq: number }> }>(DshOpsAction.InspectRemoteTurn,
       { sessionId, requestId: 'a', afterSeq: -1 });
     expect(replay.records.map(record => record.type)).toContain('assistant/message');

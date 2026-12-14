@@ -3600,20 +3600,15 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       return Promise.resolve({ kind: 'next' });
     }
 
-    if (kind === 'approval' && this.activeTurns.get(coworkSessionId)?.autoApprove) {
-      const callId = typeof evt.request.callId === 'string' ? evt.request.callId : null;
-      if (callId) {
-        this.hostManager.consumeApprovalCallContext?.(callId);
-      }
-      return Promise.resolve({ kind: 'result', value: 'allowed-once' });
-    }
-
     const requestId = `${kind === 'approval' ? DSH_APPROVAL_REQUEST_ID_PREFIX : DSH_QUESTION_REQUEST_ID_PREFIX}${evt.eventId}`;
     const toolName = kind === 'approval'
       ? String(evt.request.toolName ?? 'tool')
       : ASK_USER_QUESTION_TOOL_NAME;
     const callId = typeof evt.request.callId === 'string' ? evt.request.callId : null;
     const nativeApproval = kind === 'approval' && callId ? this.hostManager.consumeApprovalCallContext?.(callId) : undefined;
+    if (kind === 'approval' && !nativeApproval?.requiresPluginApproval && this.activeTurns.get(coworkSessionId)?.autoApprove) {
+      return Promise.resolve({ kind: 'result', value: 'allowed-once' });
+    }
     const toolInput = kind === 'approval'
       ? this.enrichApprovalToolInput(
           toolName,

@@ -129,6 +129,14 @@ export function evaluateDshToolApproval(
   const danger = command ? getCommandDangerLevel(command) : { level: 'safe' as const, reason: '' };
   const scopeKey = buildApprovalScopeKey(toolName, request.args, danger.reason);
 
+  if (request.requiresPluginApproval) {
+    if (request.remoteRequestId || !request.coworkSessionId || !request.sessionId || !request.callId
+      || request.permissionPreset !== DshPermissionPreset.WorkspaceWrite) {
+      return { kind: 'deny', reason: t('dshPluginLocalApprovalRequired') };
+    }
+    return { kind: 'ask', reason: t('dshPluginConfirmOperation') };
+  }
+
   if (request.remoteRequestId && toolName === BUILTIN_SCHEDULE_TOOL_NAME
     && (!request.args || typeof request.args !== 'object' || !('action' in request.args) || request.args.action !== LobsterScheduleAction.List)) {
     return { kind: 'deny', reason: t('remoteScheduleReadOnly') };

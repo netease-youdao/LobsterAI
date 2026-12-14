@@ -64,6 +64,10 @@
 - id: schedule
   disabled: true
 
+# Its Web UI would keep polling the absent schedule/catalog endpoint.
+- id: ui-schedule
+  disabled: true
+
 # Desktop sessions already generate their title through /api/desktop-tools/session-title.
 - id: session-title-llm
   disabled: true
@@ -247,6 +251,9 @@
 
     - id: lobster-embed-shell
       name: './plugins/embed-shell/host.mjs'
+
+    - id: lobster-workbench
+      name: './plugins/workbench/host.mjs'
 
     - id: client-ui-stats
       name: '@deepseek-ai/dsh-experimental-client-ui-stats'

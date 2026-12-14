@@ -2,9 +2,12 @@
 // management (`pluginManager/*` Typert RPC with CLI fallback), and on-demand
 // DSH Web View.
 
-import { clipboard, dialog, ipcMain, shell } from 'electron';
+import { homedir } from 'node:os';
+
+import { type BrowserWindow, clipboard, dialog, ipcMain, type IpcMainInvokeEvent, shell } from 'electron';
 import * as fs from 'fs';
 
+import { DESKTOP_PLUGIN_CHANGED, type DesktopPluginList } from '../../../shared/dshEngine/desktopPlugins';
 import {
   DEFAULT_DSH_AGENT_PRESET_ID,
   DEFAULT_DSH_PERMISSION_PRESET,
@@ -15,6 +18,8 @@ import {
   DshPluginUpdateOutcomeKind,
   type DshSessionRecovery,
 } from '../../../shared/dshEngine/hostConstants';
+import { RECOVERABLE_PLUGINS } from '../../../shared/dshEngine/pluginRecovery';
+import { t } from '../../i18n';
 import type { DshHostManager } from '../../libs/dsh/dshHostManager';
 import type { DshNodeToolchain } from '../../libs/dsh/dshProfileManager';
 import type {
@@ -24,6 +29,8 @@ import type {
   DshPluginVersionList,
   DshTypertClient,
 } from '../../libs/dsh/dshTypertClient';
+import { stagePluginUpdate } from '../../libs/dsh/pluginStaging';
+import { matchesDesktopPlugin, readDesktopPlugins } from './desktopPlugins';
 import {
   buildEnrichedPluginEntries,
   classifyBundleSurface,
@@ -42,6 +49,7 @@ import {
   validatePluginInstallSpecifier,
   validatePluginPackageName,
 } from './pluginOperations';
+import { registerPluginRecovery } from './pluginRecoveryHandlers';
 
 export {
   buildEnrichedPluginEntries,
@@ -73,6 +81,7 @@ export {
 
 export interface InstallPluginPayload {
   spec: string;
+  desktopPluginName?: string;
   registry?: string | null;
   approvedBuilds?: string[];
   enabled?: boolean;
@@ -105,13 +114,14 @@ export interface CheckPluginVersionsResponse {
 }
 
 export interface DshHostIpcDeps {
+  getMainWindow?: () => BrowserWindow | null;
   getHostManager: () => DshHostManager | null;
   getRecoveryTask?: (sessionId: string) => DshSessionRecovery | null;
   getRuntimeDir: () => string;
   getExecutablePath: () => string;
   getNodeToolchain?: () => DshNodeToolchain | null;
   isAuthGateBlocked?: () => boolean;
-  openEcosystemWindow?: (authenticatedUrl: string, routeHash?: string) => Promise<void> | void;
+  openEcosystemWindow?: (authenticatedUrl: string) => Promise<void> | void;
   closeEcosystemWindow?: () => void;
   syncAgentWorkspaces?: () => Promise<unknown> | void;
   getPermissionPreset?: (sessionId?: string) => {
@@ -125,6 +135,7 @@ export interface DshHostIpcDeps {
 }
 
 function getLivePluginClient(manager: DshHostManager): DshTypertClient | null {
+  if (manager.isBaseProfile?.()) return null;
   if (typeof manager.isReady !== 'function' || !manager.isReady()) return null;
   if (typeof manager.getClient !== 'function') return null;
   try {
@@ -156,6 +167,7 @@ async function listEnrichedPlugins(
     };
   }
 
+  const inventory = client.listPluginInventory?.().catch((): undefined => undefined);
   let liveBundles: DshPluginBundleInfo[] | null = null;
   try {
     liveBundles = await client.listPluginBundles();
@@ -166,6 +178,7 @@ async function listEnrichedPlugins(
   return {
     plugins: buildEnrichedPluginEntries({
       liveBundles,
+      inventory: await inventory,
       fallbackPlugins,
       profileDir,
       runtimeDir,
@@ -189,6 +202,7 @@ function parseInstallRequest(raw: unknown): InstallPluginPayload | null {
       ...(record.registry !== undefined ? { registry: record.registry as string | null } : {}),
       ...(approvedBuilds && approvedBuilds.length > 0 ? { approvedBuilds } : {}),
       ...(typeof record.enabled === 'boolean' ? { enabled: record.enabled } : {}),
+      ...(typeof record.desktopPluginName === 'string' ? { desktopPluginName: record.desktopPluginName } : {}),
       ...(typeof record.requestId === 'string' && record.requestId.trim()
         ? { requestId: record.requestId.trim() }
         : {}),
@@ -265,18 +279,6 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
   });
 
 
-  ipcMain.handle(DshHostIpc.Restart, async () => {
-    if (deps.isAuthGateBlocked?.()) return { ok: false, error: 'Authentication is required.' };
-    const manager = deps.getHostManager();
-    if (!manager) return { ok: false, error: 'DSH host manager not initialized' };
-    try {
-      await manager.restart();
-      return { ok: true, status: manager.getStatus() };
-    } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) };
-    }
-  });
-
   ipcMain.handle(DshHostIpc.GetWebUrl, async () => {
     if (deps.isAuthGateBlocked?.()) return { ok: false, error: 'Authentication is required.' };
     const manager = deps.getHostManager();
@@ -287,7 +289,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
     return { ok: true, url: manager.getAuthenticatedWebUrl() };
   });
 
-  ipcMain.handle(DshHostIpc.OpenEcosystemView, async (_event, routeHash?: string) => {
+  ipcMain.handle(DshHostIpc.OpenEcosystemView, async () => {
     if (deps.isAuthGateBlocked?.()) return { ok: false, error: 'Authentication is required.' };
     const manager = deps.getHostManager();
     if (!manager) return { ok: false, error: 'DSH host manager not initialized' };
@@ -303,17 +305,32 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
         console.warn('[DSH Host] Failed to refresh agent workspaces before opening ecosystem view:', error);
       }
     }
-    if (deps.openEcosystemWindow) {
-      await deps.openEcosystemWindow(url, typeof routeHash === 'string' ? routeHash : undefined);
-      return { ok: true, url };
+    if (!deps.openEcosystemWindow || deps.isAuthGateBlocked?.() || manager.getAuthenticatedWebUrl() !== url) {
+      return { ok: false, error: 'DSH view unavailable' };
     }
-    await shell.openExternal(url);
-    return { ok: true, url };
+    await deps.openEcosystemWindow(url);
+    return { ok: true };
   });
 
   ipcMain.handle(DshHostIpc.CloseEcosystemView, () => {
     deps.closeEcosystemWindow?.();
     return { ok: true };
+  });
+
+  const canReadDesktop = (event: IpcMainInvokeEvent) => {
+    const win = deps.getMainWindow?.();
+    return win && !win.isDestroyed() && event.sender === win.webContents
+      && event.senderFrame === win.webContents.mainFrame && !deps.isAuthGateBlocked?.();
+  };
+  const registerChange = registerPluginRecovery(deps.getHostManager, event =>
+    !deps.isAuthGateBlocked?.() && (!deps.getMainWindow || !!canReadDesktop(event)));
+  ipcMain.handle(DshHostIpc.ListDesktopPlugins, async event => {
+    const unavailable: DesktopPluginList = { ok: false, plugins: [] };
+    if (!canReadDesktop(event)) return unavailable;
+    const manager = deps.getHostManager();
+    if (!manager) return unavailable;
+    const list = await readDesktopPlugins(homedir(), manager.getStatus().profileDir);
+    return canReadDesktop(event) && manager === deps.getHostManager() ? list : unavailable;
   });
 
   ipcMain.handle(DshHostIpc.ListPlugins, async () => {
@@ -545,7 +562,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
     },
   );
 
-  ipcMain.handle(DshHostIpc.InstallPlugin, async (_event, rawRequest: unknown) => {
+  registerChange(DshHostIpc.InstallPlugin, async (event, rawRequest: unknown) => {
     if (deps.isAuthGateBlocked?.()) return { ok: false, error: 'Authentication is required.' };
     const manager = deps.getHostManager();
     if (!manager) return { ok: false, error: 'DSH host manager not initialized' };
@@ -561,6 +578,15 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
 
     const status = manager.getStatus();
     const client = getLivePluginClient(manager);
+
+    if (parsed.desktopPluginName !== undefined) {
+      // A disabled import must never degrade to the CLI, which runs "add" with activation.
+      if (!canReadDesktop(event) || parsed.enabled !== false || !client?.installPluginBundle
+        || !await matchesDesktopPlugin(homedir(), status.profileDir, parsed.desktopPluginName, spec)
+        || !canReadDesktop(event) || manager !== deps.getHostManager() || client !== getLivePluginClient(manager)) {
+        return { ok: false, errorCode: DESKTOP_PLUGIN_CHANGED };
+      }
+    }
 
     // Primary path: live DSH pluginManager RPC with HMR hot-apply (no forced restart).
     if (client && typeof client.installPluginBundle === 'function') {
@@ -648,7 +674,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
     }
   });
 
-  ipcMain.handle(DshHostIpc.RemovePlugin, async (_event, packageName: string) => {
+  registerChange(DshHostIpc.RemovePlugin, async (_event, packageName: string) => {
     if (deps.isAuthGateBlocked?.()) return { ok: false, error: 'Authentication is required.' };
     const manager = deps.getHostManager();
     if (!manager) return { ok: false, error: 'DSH host manager not initialized' };
@@ -719,7 +745,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
     };
   });
 
-  ipcMain.handle(
+  registerChange(
     DshHostIpc.SetPluginEnabled,
     async (_event, packageName: string, enabled: boolean) => {
       const manager = deps.getHostManager();
@@ -779,7 +805,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
       if (!res.ok) {
         return res;
       }
-      if (res.changed) {
+      if (res.changed && !manager.isBaseProfile?.()) {
         try {
           manager.ensureProfileIntegrity?.();
         } catch (error) {
@@ -845,7 +871,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
     },
   );
 
-  ipcMain.handle(
+  registerChange(
     DshHostIpc.UpdatePlugin,
     async (_event, rawRequest: unknown): Promise<DshPluginUpdateOutcome> => {
       const manager = deps.getHostManager();
@@ -938,7 +964,9 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
           ...(validatedSpec ? { spec: validatedSpec } : {}),
           ...(parsed.requestId ? { requestId: parsed.requestId } : {}),
         };
-        const rawOutcome = await client.updatePluginBundle(name, version, updateOptions);
+        const rawOutcome = RECOVERABLE_PLUGINS.includes(name)
+          ? await stagePluginUpdate(manager, name, version, updateOptions)
+          : await client.updatePluginBundle(name, version, updateOptions);
         try {
           manager.ensureProfileIntegrity?.();
         } catch (error) {
@@ -951,6 +979,13 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
         );
         return normalizePluginUpdateOutcome(rawOutcome, plugins);
       } catch (error) {
+        if (RECOVERABLE_PLUGINS.includes(name)) {
+          const { plugins } = await listEnrichedPlugins(manager, status.profileDir, deps.getRuntimeDir());
+          return {
+            ok: false, outcome: DshPluginUpdateOutcomeKind.CheckRefused,
+            from: '', to: version, error: t('dshPluginStageFailed'), plugins,
+          };
+        }
         try {
           manager.ensureProfileIntegrity?.();
         } catch (integrityError) {

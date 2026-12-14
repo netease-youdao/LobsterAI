@@ -666,6 +666,19 @@ export function apply(ctx) {
           case 'inspectRemoteTurn':
           case 'cancelRemoteTurn':
             return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, action === 'cancelRemoteTurn') });
+          case 'pluginRecoveryIdle': {
+            const agents = ctx.get('agents');
+            const idle = !!agents && [...agents.list()].every(agent => agent.status === 'idle'
+              && !agent.inbox?.nextTurn?.length && !agent.inbox?.nextStep?.length);
+            return jsonResponse({ ok: true, result: { idle } });
+          }
+          case 'workbenchModelSource': {
+            const agent = ctx.get('agents')?.get(payload.sessionId);
+            const selection = agent?.model?.current?.();
+            return jsonResponse({ ok: true, result: state.workbenchModelSource?.(selection) ?? 'unknown' });
+          }
+          case 'pluginToolChoices':
+            return jsonResponse({ ok: true, result: await state.pluginToolChoices?.(payload) ?? [] });
           case 'bindSessionContext': {
             const p = payload && typeof payload === 'object' ? payload : {};
             const sessionId = typeof p.sessionId === 'string' ? p.sessionId.trim() : '';

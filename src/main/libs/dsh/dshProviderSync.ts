@@ -443,8 +443,9 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
         const modelApi = m.apiFormat ? mapApiFormat(providerId, m.apiFormat) : api;
         const rawModelBaseUrl = (m.baseURL ?? m.baseUrl)?.trim().replace(/\/+$/, '') || undefined;
         let modelBaseURL: string | undefined;
-        if (rawModelBaseUrl) {
-          if (!usesProxy && modelApi === OpenClawApi.AnthropicMessages) {
+        // A provider-level proxy key must never follow a per-model endpoint override.
+        if (rawModelBaseUrl && !usesProxy) {
+          if (modelApi === OpenClawApi.AnthropicMessages) {
             modelBaseURL = stripTrailingV1Segment(rawModelBaseUrl);
           } else if (modelApi === OpenClawApi.OpenAICompletions || modelApi === OpenClawApi.OpenAIResponses) {
             modelBaseURL = stripOpenAIEndpointSuffix(rawModelBaseUrl);
@@ -569,6 +570,8 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
 
     const existingSpec = specsById.get(routeId);
     if (existingSpec) {
+      if (existingSpec.baseURL !== baseURL || existingSpec.apiKey !== apiKey
+        || Boolean(existingSpec.planProxyOrigin) !== isLobsterPlanProxy) continue;
       for (const model of models) {
         if (!existingSpec.models.some((candidate) => candidate.id === model.id)) {
           existingSpec.models.push(model);
@@ -601,6 +604,7 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
     }
 
     const providerSpec: DshHostProviderSpec = {
+      ...(isLobsterPlanProxy ? { planProxyOrigin: proxyUrl } : {}),
       id: routeId,
       displayName: routeId,
       ...(isCodexOAuth ? { catalogProvider: OpenClawProviderId.OpenAICodex } : {}),

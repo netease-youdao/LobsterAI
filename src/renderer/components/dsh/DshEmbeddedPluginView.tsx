@@ -1,5 +1,7 @@
 import {
   ArrowPathIcon,
+  ArrowsPointingInIcon,
+  ArrowsPointingOutIcon,
   ArrowTopRightOnSquareIcon,
   Cog6ToothIcon,
   ExclamationTriangleIcon,
@@ -21,6 +23,7 @@ import { MAC_TRAFFIC_LIGHT_INSET_CLASS } from '../window/windowZoom';
 import {
   buildDshEmbeddedPluginHash,
   buildDshEmbeddedPluginUrl,
+  getDshPluginPanelKey,
 } from './pluginViewModel';
 
 interface DshPluginWebviewElement extends HTMLElement {
@@ -69,18 +72,26 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
   const [isWebviewReady, setIsWebviewReady] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
+  const panelKey = getDshPluginPanelKey(plugin);
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  const [confirmedKey, setConfirmedKey] = useState<string | null>(null);
+  const [missingKey, setMissingKey] = useState<string | null>(null);
+  const expanded = expandedKey === panelKey;
+
   const webviewRef = useRef<DshPluginWebviewElement | null>(null);
   const [webviewNode, setWebviewNode] = useState<DshPluginWebviewElement | null>(null);
   const latestOriginRef = useRef<string | null>(null);
   const latestTargetRef = useRef({
     panelId: plugin.panelId,
     panelKind: plugin.panelKind,
+    expanded,
     theme: effectiveTheme,
     language,
   });
   latestTargetRef.current = {
     panelId: plugin.panelId,
     panelKind: plugin.panelKind,
+    expanded,
     theme: effectiveTheme,
     language,
   };
@@ -148,7 +159,8 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
   const syncEmbedHash = useCallback((node: DshPluginWebviewElement | null) => {
     if (!node?.executeJavaScript) return;
     const { panelId, panelKind, theme, language: lang } = latestTargetRef.current;
-    const nextHash = `#${buildDshEmbeddedPluginHash({ panelId, panelKind, theme, language: lang })}`;
+    const hash = buildDshEmbeddedPluginHash({ panelId, panelKind, theme, language: lang });
+    const nextHash = `#${hash}${latestTargetRef.current.expanded ? '&full=1' : ''}`;
     void node
       .executeJavaScript(
         `if (window.location.hash !== ${JSON.stringify(nextHash)}) { window.location.hash = ${JSON.stringify(nextHash)}; }`,
@@ -189,7 +201,35 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
   useEffect(() => {
     if (!isWebviewReady || !webviewNode) return;
     syncEmbedHash(webviewNode);
-  }, [effectiveTheme, isWebviewReady, language, plugin.panelId, plugin.panelKind, syncEmbedHash, webviewNode]);
+    setMissingKey(null);
+    setConfirmedKey(null);
+    if (expanded) return;
+    let disposed = false;
+    let timer: number;
+    const deadline = Date.now() + 10_000;
+    const checkTarget = async () => {
+      const state = await webviewNode.executeJavaScript?.(
+        '({ready:document.documentElement.dataset.lobsterEmbedReady,target:document.documentElement.dataset.lobsterEmbedTarget})',
+      ).catch(() => undefined) as { ready?: string; target?: string } | undefined;
+      if (disposed) return;
+      if (state?.ready === 'true' && state.target === panelKey) {
+        setConfirmedKey(panelKey);
+        setMissingKey(null);
+        return;
+      }
+      if (state?.ready === 'missing' || Date.now() >= deadline) setMissingKey(panelKey);
+      if (Date.now() < deadline) timer = window.setTimeout(checkTarget, 500);
+    };
+    timer = window.setTimeout(checkTarget, 80);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+    };
+  }, [effectiveTheme, expanded, isWebviewReady, language, panelKey, syncEmbedHash, webviewNode]);
+
+  useEffect(() => {
+    setExpandedKey(null);
+  }, [panelKey]);
 
   const handleReload = () => {
     setLoadError(null);
@@ -201,7 +241,9 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
     void fetchAuthenticatedUrl(true);
   };
 
-  const showLoadingOverlay = (isLoadingUrl || (Boolean(initialWebviewUrl) && !isWebviewReady)) && !loadError;
+  const unconfirmed = !expanded && confirmedKey !== panelKey;
+  const showLoadingOverlay = (isLoadingUrl || (Boolean(initialWebviewUrl)
+    && (!isWebviewReady || (unconfirmed && missingKey !== panelKey)))) && !loadError;
 
   return (
     <div
@@ -262,6 +304,16 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
 
           <button
             type="button"
+            onClick={() => setExpandedKey(expanded ? null : panelKey)}
+            title={t(expanded ? 'dshPanelRestore' : 'dshPanelExpand')}
+            className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-xs text-secondary hover:bg-surface-raised hover:text-foreground"
+          >
+            {expanded ? <ArrowsPointingInIcon className="h-4 w-4" /> : <ArrowsPointingOutIcon className="h-4 w-4" />}
+            {t(expanded ? 'dshPanelRestore' : 'dshPanelExpand')}
+          </button>
+
+          <button
+            type="button"
             onClick={() => void dshHostService.openEcosystemView()}
             title={t('dshPluginsEmbeddedOpenFullView')}
             aria-label={t('dshPluginsEmbeddedOpenFullView')}
@@ -293,9 +345,20 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
             ref: handleWebviewRef,
             src: initialWebviewUrl,
             partition: DSH_ECOSYSTEM_PARTITION,
-            className: 'h-full w-full',
+            className: unconfirmed ? 'invisible h-full w-full' : 'h-full w-full',
             allowpopups: 'true',
           })
+        )}
+
+        {unconfirmed && missingKey === panelKey && !showLoadingOverlay && !loadError && (
+          <div role="status" className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-4 text-center text-sm text-secondary">
+            <ExclamationTriangleIcon className="h-6 w-6 text-amber-500" />
+            {t('dshPanelUnavailable')}
+            <div className="flex items-center gap-4">
+              <button type="button" className="text-action underline" onClick={() => setExpandedKey(panelKey)}>{t('dshPanelExpand')}</button>
+              <button type="button" className="text-action underline" onClick={handleReload}>{t('dshPluginsEmbeddedRetry')}</button>
+            </div>
+          </div>
         )}
 
         {showLoadingOverlay && (

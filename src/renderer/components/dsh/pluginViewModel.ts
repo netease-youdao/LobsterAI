@@ -325,7 +325,7 @@ export function canOpenInFullDshView(
 ): boolean {
   return Boolean(
     plugin?.enabled
-    && plugin.surface === DshPluginSurface.WebOnly
+    && (plugin.surface === DshPluginSurface.WebOnly || plugin.surface === DshPluginSurface.Hybrid)
     && !hasEmbeddablePluginPanel(plugin),
   );
 }

@@ -144,6 +144,9 @@ export const DshOpsAction = {
   CancelBoundDesktopTurn: 'cancelBoundDesktopTurn',
   InspectBoundDesktopTurn: 'inspectBoundDesktopTurn',
   InspectDesktopTurn: 'inspectDesktopTurn',
+  PluginToolChoices: 'pluginToolChoices',
+  WorkbenchModelSource: 'workbenchModelSource',
+  PluginRecoveryIdle: 'pluginRecoveryIdle',
   BindSessionContext: 'bindSessionContext',
   DeleteSessionFiles: 'deleteSessionFiles',
   SyncHostTools: 'syncHostTools',
@@ -327,6 +330,16 @@ export const DshPluginUpdateKind = {
 export type DshPluginUpdateKind =
   typeof DshPluginUpdateKind[keyof typeof DshPluginUpdateKind];
 
+export const DshPluginHealth = {
+  Running: 'running',
+  Starting: 'starting',
+  Partial: 'partial',
+  Failed: 'failed',
+  Unverified: 'unverified',
+  Disabled: 'disabled',
+} as const;
+export type DshPluginHealth = typeof DshPluginHealth[keyof typeof DshPluginHealth];
+
 export const DshPluginAvailability = {
   Installation: 'installation',
   Profile: 'profile',
@@ -365,7 +378,9 @@ export const DshHostIpc = {
   GetWebUrl: 'dshHost:getWebUrl',
   OpenEcosystemView: 'dshHost:openEcosystemView',
   CloseEcosystemView: 'dshHost:closeEcosystemView',
+  PluginRecovery: 'dshHost:pluginRecovery',
   ListPlugins: 'dshHost:listPlugins',
+  ListDesktopPlugins: 'dshHost:listDesktopPlugins',
   ListPluginModels: 'dshHost:listPluginModels',
   ListAgentPresets: 'dshHost:listAgentPresets',
   ListPluginSkills: 'dshHost:listPluginSkills',

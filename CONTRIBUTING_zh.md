@@ -8,6 +8,7 @@
 - [测试与 Lint](#测试与-lint)
 - [DeepSeek Harness Runtime](#deepseek-harness-runtime)
 - [打包](#打包)
+- [移动端客户端（iOS & Android）](#移动端客户端ios--android)
 - [项目地图](#项目地图)
 - [提交改动](#提交改动)
 
@@ -199,6 +200,34 @@ npm run dist:win:web -- --keyfrom <渠道> [--silent] [--pkg-base-url <CDN 目�
 - `LOBSTERAI_PORTABLE_GIT_ARCHIVE`
 - `LOBSTERAI_PORTABLE_GIT_URL`
 
+## 移动端客户端（iOS & Android）
+
+LobsterAI 的原生移动端客户端位于 `apps/ios/`（Swift / SwiftUI）和 `apps/android/`（Kotlin / Jetpack Compose）。两端均默认采用公开开源构建模式，默认关闭客户端统计并将私有账号登录解耦隔离。
+
+### iOS（`apps/ios`）
+
+- 需要带 iOS 27.1 或更新 SDK 的 Xcode（已使用 Xcode 27.2 验证，最低运行版本 iOS 15.0+）、Ruby 和 Bundler（`1.17.2` / CocoaPods `1.12.1`）。
+- 安装公开依赖并打开工作区（不要直接打开 `.xcodeproj`）：
+  ```bash
+  cd apps/ios
+  bundle install --path vendor/bundle
+  LOBSTER_BUILD=public bundle exec pod install --deployment
+  open LobsterAI.xcworkspace
+  ```
+- 提交改动前，请运行 `LobsterAITests` Scheme、校验多语言文案（`ruby scripts/validate_localizations.rb`）并执行开源审计（`./scripts/audit_open_source.sh`）。
+- 完整说明见 [`apps/ios/README_zh.md`](apps/ios/README_zh.md)、[`apps/ios/AGENTS.md`](apps/ios/AGENTS.md) 与 [`apps/ios/docs/remote-control.md`](apps/ios/docs/remote-control.md)。
+
+### Android（`apps/android`）
+
+- 需要 Android Studio、JDK 17 或 21，以及 Android SDK Platform 36（最低支持 Android 7.0 / API 24）。
+- 构建公开版调试 APK 并运行单元测试：
+  ```bash
+  cd apps/android
+  ./gradlew -Plobster.build=public :app:assembleDebug :app:testDebugUnitTest
+  ```
+- 提交改动前，请运行相关测试及 `./scripts/audit_open_source.sh`（仓库的 Husky 提交钩子也会对已暂存的 Android 文件运行 `./scripts/audit_staged_open_source.sh`）。
+- 完整说明见 [`apps/android/README_zh.md`](apps/android/README_zh.md)。
+
 ## 项目地图
 
 | 路径 | 用途 |
@@ -212,10 +241,12 @@ npm run dist:win:web -- --keyfrom <渠道> [--silent] [--pkg-base-url <CDN 目�
 | `src/main/coworkStore.ts` | Cowork 会话、消息、配置、Agents、记忆元数据和 SQLite CRUD |
 | `src/main/skills/skillManager.ts` | 技能同步、安装/升级、安全扫描和启用状态 |
 | `src/main/office/` | Word、Excel、PowerPoint 原生编辑器：文件存储、Agent 工具桥和 MCP 服务 |
+| `src/main/remote/` | 桌面端手机远控桥接、实时投影 Worker、安全日志与产物交付 |
 | `src/main/ipcHandlers/dshHost/` | 通过 IPC 提供 DSH 状态和插件操作 |
 | `src/renderer/components/cowork/` | 主 Cowork UI、输入框、会话详情、权限、思考/工具展示、媒体和语音输入 |
 | `src/renderer/components/artifacts/` | 产物面板、预览卡片和渲染器 |
 | `src/renderer/components/agent/` | Agent 创建和设置 UI |
+| `src/renderer/components/remote/` | 手机远控浮层、扫码引导、设备管理与云同步 UI |
 | `src/renderer/components/skills/` | 技能管理 UI |
 | `src/renderer/components/mcp/` | MCP 服务管理 UI |
 | `src/renderer/components/scheduledTasks/` | 定时任务列表、表单、详情、运行历史和模板 |
@@ -225,13 +256,15 @@ npm run dist:win:web -- --keyfrom <渠道> [--silent] [--pkg-base-url <CDN 目�
 | `src/common/` | 两个进程都会编译进去的小型纯函数工具 |
 | `src/scheduledTask/` | 定时任务模型、策略和迁移工具 |
 | `src/main/scheduledTask/` | 基于 SQLite 的调度、DSH 会话执行及结果投递 |
+| `apps/ios/` | 原生 iOS 客户端（Swift / SwiftUI / SQLite `RemoteStore` / `LoginProviding` 抽象边界） |
+| `apps/android/` | 原生 Android 客户端（Kotlin / Jetpack Compose / Material 3 / `auth-api` 与 `auth-public`） |
 | `SKILLs/` | LobsterAI 内置技能 |
 | `dsh-bundles/` | 面向 DSH 的 LobsterAI 内置宿主工具和 IM 渠道驱动 |
 | `scripts/` | runtime 构建、补丁和打包脚本 |
 | `specs/` | 按功能、重构和缺陷修复划分的设计文档，用中文撰写 |
 | `tests/` | 打包、runtime 和集成测试 |
 
-本仓库对编码 Agent 的约定见 [`AGENTS.md`](AGENTS.md)。更细的说明放在对应代码旁边：[`src/main/AGENTS.md`](src/main/AGENTS.md) 涵盖主进程、IPC、SQLite 表以及数据和日志位置；[`src/renderer/AGENTS.md`](src/renderer/AGENTS.md) 涵盖 renderer、产物和 i18n 字典；[`scripts/AGENTS.md`](scripts/AGENTS.md) 涵盖 runtime 构建、补丁机制和打包。
+本仓库对编码 Agent 的约定见 [`AGENTS.md`](AGENTS.md)。更细的说明放在对应代码旁边：[`src/main/AGENTS.md`](src/main/AGENTS.md) 涵盖主进程、IPC、SQLite 表以及数据和日志位置；[`src/renderer/AGENTS.md`](src/renderer/AGENTS.md) 涵盖 renderer、产物和 i18n 字典；[`scripts/AGENTS.md`](scripts/AGENTS.md) 涵盖 runtime 构建、补丁机制和打包；[`apps/ios/AGENTS.md`](apps/ios/AGENTS.md) 涵盖 iOS 开源边界、iOS 15+ 兼容性及 UI 规范。
 
 ## 提交改动
 

@@ -34,6 +34,24 @@ afterEach(() => {
 });
 
 describe('buildDshProvidersPayload', () => {
+  test('pins plan and OAuth destinations regardless of per-model overrides', () => {
+    const origin = 'http://127.0.0.1:42004';
+    const model = { id: 'one', name: 'One', baseURL: 'https://other.invalid/v1' };
+    const { providers } = buildDshProvidersPayload({
+      modelAuthProxyUrl: origin, modelAuthProxySecret: 'fixture',
+      providers: {
+        lobster: { enabled: true, authType: 'lobster_plan', models: [model] },
+        'openai-codex': { enabled: true, authType: 'oauth', models: [model] },
+      },
+    });
+    expect(providers).toHaveLength(2);
+    expect(providers.filter(item => item.planProxyOrigin === origin)).toHaveLength(1);
+    for (const item of providers) {
+      expect(item.baseURL.startsWith(origin + '/v1/')).toBe(true);
+      expect(item.models[0].baseURL).toBeUndefined();
+    }
+  });
+
   test('translates standard API-key providers and routes OAuth/Plan providers through local modelAuthProxy', () => {
     const payload = buildDshProvidersPayload({
       modelAuthProxyUrl: 'http://127.0.0.1:45555',

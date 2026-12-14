@@ -166,6 +166,11 @@ export default defineConfig(({ command }) => {
         onstart() {},
       },
       {
+        entry: 'src/main/dshWorkbenchPreload.ts',
+        vite: { build: { sourcemap: true, outDir: 'dist-electron', minify: productionMinify } },
+        onstart() {},
+      },
+      {
         // Sandboxed webview preload used only for browser annotations.
         entry: 'src/main/browserAnnotationPreload.ts',
         vite: {

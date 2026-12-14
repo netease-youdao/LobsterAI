@@ -84,6 +84,18 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
   {
+    patch: '18-plugin-runtime.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tools/lib/index.js',
+    expect: 'lobsterOwner: this.ctx.fiber?.entry?.options?.name',
+    occurrences: 1,
+  },
+  {
+    patch: '18-plugin-runtime.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js',
+    expect: 'LOBSTER_REQUEST_ID_CONFLICT',
+    occurrences: 1,
+  },
+  {
     patch: '17-continue-truncated-step.cjs',
     file: 'node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js',
     expect: 'return continueTruncatedStep(this, decision, message, signal);',

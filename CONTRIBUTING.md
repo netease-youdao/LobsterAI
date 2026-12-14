@@ -8,6 +8,7 @@ Thanks for helping improve LobsterAI. This guide covers setting up a development
 - [Tests and lint](#tests-and-lint)
 - [DeepSeek Harness runtime](#deepseek-harness-runtime)
 - [Packaging](#packaging)
+- [Mobile clients (iOS & Android)](#mobile-clients-ios--android)
 - [Project map](#project-map)
 - [Submitting changes](#submitting-changes)
 
@@ -213,6 +214,34 @@ Offline or private-source packaging can use:
 - `LOBSTERAI_PORTABLE_GIT_ARCHIVE`
 - `LOBSTERAI_PORTABLE_GIT_URL`
 
+## Mobile clients (iOS & Android)
+
+LobsterAI's native mobile companion apps live under `apps/ios/` (Swift / SwiftUI) and `apps/android/` (Kotlin / Jetpack Compose). Both default to public open-source builds with telemetry disabled and private auth cleanly decoupled.
+
+### iOS (`apps/ios`)
+
+- Requires Xcode with iOS 27.1+ SDK (verified on Xcode 27.2; deployment target iOS 15.0+), Ruby, and Bundler (`1.17.2` / CocoaPods `1.12.1`).
+- Install public dependencies and open the workspace (never `.xcodeproj` directly):
+  ```bash
+  cd apps/ios
+  bundle install --path vendor/bundle
+  LOBSTER_BUILD=public bundle exec pod install --deployment
+  open LobsterAI.xcworkspace
+  ```
+- Before submitting changes, run the `LobsterAITests` scheme, validate localization keys (`ruby scripts/validate_localizations.rb`), and run the open-source audit (`./scripts/audit_open_source.sh`).
+- Full details: [`apps/ios/README.md`](apps/ios/README.md), [`apps/ios/AGENTS.md`](apps/ios/AGENTS.md), and [`apps/ios/docs/remote-control.md`](apps/ios/docs/remote-control.md).
+
+### Android (`apps/android`)
+
+- Requires Android Studio, JDK 17 or 21, and Android SDK Platform 36 (minimum target Android 7.0 / API 24).
+- Build the public debug APK and run unit tests:
+  ```bash
+  cd apps/android
+  ./gradlew -Plobster.build=public :app:assembleDebug :app:testDebugUnitTest
+  ```
+- Before submitting changes, run the relevant tests and `./scripts/audit_open_source.sh` (the repository Husky pre-commit hook also runs `./scripts/audit_staged_open_source.sh` on staged Android files).
+- Full details: [`apps/android/README.md`](apps/android/README.md).
+
 ## Project map
 
 | Path | Purpose |
@@ -226,10 +255,12 @@ Offline or private-source packaging can use:
 | `src/main/coworkStore.ts` | Cowork sessions, messages, config, agents, memory metadata, and SQLite CRUD |
 | `src/main/skills/skillManager.ts` | Skill sync, install/upgrade, security scan, and enable state |
 | `src/main/office/` | In-place Word, Excel, and PowerPoint editors: file store, agent tool bridge, and MCP servers |
+| `src/main/remote/` | Desktop-side mobile remote control, live projection workers, security journal, and artifact delivery |
 | `src/main/ipcHandlers/dshHost/` | DSH status and plugin operations exposed over IPC |
 | `src/renderer/components/cowork/` | Main Cowork UI, prompt input, session detail, permissions, thinking/tool display, media, and voice input |
 | `src/renderer/components/artifacts/` | Artifact panel, previews, and renderers |
 | `src/renderer/components/agent/` | Agent creation and settings UI |
+| `src/renderer/components/remote/` | Mobile remote-control popover, QR pairing, device management, and cloud sync UI |
 | `src/renderer/components/skills/` | Skill management UI |
 | `src/renderer/components/mcp/` | MCP server management UI |
 | `src/renderer/components/scheduledTasks/` | Scheduled task list, form, detail, run history, and templates |
@@ -239,13 +270,15 @@ Offline or private-source packaging can use:
 | `src/common/` | Small pure helpers compiled into both processes |
 | `src/scheduledTask/` | Scheduled task model, policies, and migration helpers |
 | `src/main/scheduledTask/` | SQLite scheduler, DSH turn execution, and result delivery |
+| `apps/ios/` | Native iOS companion app (Swift / SwiftUI / SQLite `RemoteStore` / `LoginProviding` boundary) |
+| `apps/android/` | Native Android companion app (Kotlin / Jetpack Compose / Material 3 / `auth-api` & `auth-public`) |
 | `SKILLs/` | Bundled LobsterAI skills |
 | `dsh-bundles/` | Bundled LobsterAI host tools and IM channel drivers for DSH |
 | `scripts/` | Runtime build, patch, and packaging scripts |
 | `specs/` | Design docs per feature, refactor, and bugfix, written in Chinese |
 | `tests/` | Packaging, runtime, and integration tests |
 
-[`AGENTS.md`](AGENTS.md) has the conventions coding agents follow in this repository. Deeper maps live beside the code: [`src/main/AGENTS.md`](src/main/AGENTS.md) covers the main process, IPC, SQLite tables, and data and log locations; [`src/renderer/AGENTS.md`](src/renderer/AGENTS.md) covers the renderer, artifacts, and the i18n dictionary; [`scripts/AGENTS.md`](scripts/AGENTS.md) covers runtime builds, patch mechanisms, and packaging.
+[`AGENTS.md`](AGENTS.md) has the conventions coding agents follow in this repository. Deeper maps live beside the code: [`src/main/AGENTS.md`](src/main/AGENTS.md) covers the main process, IPC, SQLite tables, and data and log locations; [`src/renderer/AGENTS.md`](src/renderer/AGENTS.md) covers the renderer, artifacts, and the i18n dictionary; [`scripts/AGENTS.md`](scripts/AGENTS.md) covers runtime builds, patch mechanisms, and packaging; [`apps/ios/AGENTS.md`](apps/ios/AGENTS.md) covers iOS open-source boundaries, iOS 15+ compatibility, and UI conventions.
 
 ## Submitting changes
 

@@ -386,6 +386,7 @@ import {
   isAllowedDshEmbedWebviewUrl,
   registerDshHostHandlers,
 } from './ipcHandlers/dshHost/handlers';
+import { registerWorkbenchHandlers } from './ipcHandlers/dshHost/workbenchHandlers';
 import { registerEnterpriseAccountHandlers } from './ipcHandlers/enterpriseAccount';
 import { registerImageCreationHandlers } from './ipcHandlers/imageCreation';
 import { registerImageEditingHandlers } from './ipcHandlers/imageEditing';
@@ -6707,6 +6708,7 @@ if (!gotTheLock) {
       }
       remoteCredentialsAllowed = false;
       accountRuntimeReady = false;
+      dshBootstrap?.closeEcosystemWindow();
       dshBootstrap?.sideChatManager.stopAll();
       const identity = payloadHash([actor, route]);
       resumeHost ||= Boolean(dshBootstrap?.hostManager.hasLiveHost() || bootstrapEngineFlight.getInFlight() || dshBootstrap?.isReadyForTurns());
@@ -11229,15 +11231,23 @@ if (!gotTheLock) {
 
   registerProviderModelDiscoveryHandlers();
 
+  registerWorkbenchHandlers({
+    getWindow: () => mainWindow,
+    getBootstrap: () => dshBootstrap,
+    captureAccount: () => captureCoworkPermissionAccount(),
+    canView: id => accountRuntimeReady && remoteCredentialsAllowed && !isAuthGateBlocked() && canViewCoworkSession(id),
+  });
+
   registerDshHostHandlers({
+    getMainWindow: () => mainWindow,
     getHostManager: () => getDshBootstrap().hostManager,
     getRecoveryTask: id => accountRuntimeReady && remoteCredentialsAllowed && canViewCoworkSession(id) ? getDshBootstrap().runtimeAdapter.getRecoveryTask(id) : null,
     getRuntimeDir: () => getDshBootstrap().runtimeDir,
     getExecutablePath: () => getDshBootstrap().executablePath,
     getNodeToolchain: () => getDshBootstrap().resolveNodeToolchain(),
     isAuthGateBlocked,
-    openEcosystemWindow: (authenticatedUrl, routeHash) => {
-      getDshBootstrap().openEcosystemWindow(authenticatedUrl, routeHash);
+    openEcosystemWindow: authenticatedUrl => {
+      getDshBootstrap().openEcosystemWindow(authenticatedUrl);
     },
     syncAgentWorkspaces: async () => {
       const workspaceDirectories = [...new Set(
