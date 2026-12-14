@@ -31,18 +31,14 @@ cd LobsterAI
 npm install
 ```
 
-为当前平台构建锁定版本的 DSH 运行时并启动 Electron。
-
-```bash
-npm run electron:dev:dsh
-```
-
-运行时准备好后，日常开发可直接启动。
+首次运行、切换分支和日常开发都使用同一条启动命令。
 
 ```bash
 npm run electron:dev
 ```
 
+每次启动都会校验当前平台的 DSH 运行时。运行时缺失、不完整或与锁定版本、补丁不匹配时，
+脚本会自动重建。重建失败会在编译 Electron 前停止。`npm run electron:dev:dsh` 仍可作为同一命令的别名。
 Renderer 开发服务器默认运行在 `http://localhost:5175`。
 
 ## 测试与 Lint

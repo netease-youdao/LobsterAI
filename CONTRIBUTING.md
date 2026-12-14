@@ -32,19 +32,16 @@ cd LobsterAI
 npm install
 ```
 
-Build the pinned DSH runtime for your host and start Electron.
-
-```bash
-npm run electron:dev:dsh
-```
-
-Use the prepared runtime for daily development.
+Start Electron with the same command on the first run and after switching branches.
 
 ```bash
 npm run electron:dev
 ```
 
-The renderer dev server runs at `http://localhost:5175`.
+Each launch checks the host's DSH runtime and rebuilds it if missing, incomplete,
+or out of sync with the pinned versions or patches. If the build fails, startup
+stops before compiling Electron. `npm run electron:dev:dsh` is an alias for this
+command. The renderer dev server runs at `http://localhost:5175`.
 
 ## Tests and lint
 
