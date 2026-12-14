@@ -369,8 +369,13 @@ function listPatchFiles() {
   return listPatchFileNames().map((name) => path.join(patchesDir, name));
 }
 
+function isPinnedDshPackage(manifest) {
+  return manifest.name === dshPackage && manifest.version === dshVersion;
+}
+
 function isRuntimeComplete() {
   return (
+    isPinnedDshPackage(JSON.parse(fs.readFileSync(path.join(outDir, 'package.json'), 'utf8'))) &&
     fs.existsSync(path.join(outDir, 'lib', 'bin.js')) &&
     fs.existsSync(path.join(outDir, 'node_modules')) &&
     (!sharedZodVersion || fs.existsSync(path.join(outDir, 'node_modules', 'zod', 'package.json'))) &&
@@ -398,7 +403,7 @@ if (process.env.DSH_FORCE_BUILD !== '1' && fs.existsSync(buildInfoPath)) {
       process.exit(0);
     }
   } catch (_e) {
-    // Corrupt build info — rebuild.
+    // Missing or corrupt build info or runtime manifest — rebuild.
   }
 }
 
@@ -440,6 +445,10 @@ const extractedDir = path.join(stagingDir, 'package');
 if (!fs.existsSync(path.join(extractedDir, 'package.json'))) {
   fail(`Extracted tarball has no package.json at ${extractedDir}`);
 }
+const runtimePkg = JSON.parse(fs.readFileSync(path.join(extractedDir, 'package.json'), 'utf8'));
+if (!isPinnedDshPackage(runtimePkg)) {
+  fail(`Packed ${runtimePkg.name}@${runtimePkg.version}, expected ${dshPackage}@${dshVersion}`);
+}
 
 // [3/7] Lay down the runtime root and neutralize the manifest: devDependencies
 // must not resolve and the CLI package's own lifecycle scripts must never run.
@@ -448,7 +457,6 @@ fs.mkdirSync(runtimeBaseDir, { recursive: true });
 fs.cpSync(extractedDir, outDir, { recursive: true });
 
 const runtimePkgPath = path.join(outDir, 'package.json');
-const runtimePkg = JSON.parse(fs.readFileSync(runtimePkgPath, 'utf8'));
 delete runtimePkg.devDependencies;
 delete runtimePkg.scripts;
 if (sharedZodVersion) runtimePkg.dependencies.zod = sharedZodVersion;
