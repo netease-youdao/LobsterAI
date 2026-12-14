@@ -51,6 +51,7 @@ import {
 import { BrowserPasskeyService } from '../browserPasskeys/browserPasskeyService';
 import { isSite, XSite } from '../browserXLogin/chromeLoginWindow';
 import type { XLoginDeps, XLoginSession } from '../browserXLogin/xLoginSession';
+import type { CoworkMessageMetadata } from '../coworkStore';
 import {
   resolveAgentBrowserHibernateTiming,
   selectAgentBrowserPagesToHibernate,
@@ -164,6 +165,12 @@ type BrowserPage = {
 type LiveBrowserPage = BrowserPage & {
   view: WebContentsView;
 };
+
+// Electron clears the native reference on destruction, even while the view is still reachable.
+function liveWebContents(view: WebContentsView | null | undefined): Electron.WebContents | undefined {
+  const contents = view?.webContents;
+  return contents && !contents.isDestroyed?.() ? contents : undefined;
+}
 
 type AgentBrowserHostDeps = {
   partition: string;
@@ -356,6 +363,23 @@ export function getDshBrowserToolStart(
   return { sessionId, phase: AgentBrowserToolPhase.Start, action, targetId };
 }
 
+/** Panel updates are optional. A failure here must not abort synchronous Cowork message delivery. */
+export function forwardDshBrowserToolStart(
+  sessionId: string,
+  metadata: CoworkMessageMetadata | undefined,
+  getConfig: () => BrowserWebAccessConfig,
+  getHost: () => Pick<AgentBrowserHost, 'handleToolEvent'>,
+): void {
+  // Replaying a tool must not change the current tab. Live external calls also have a native ID.
+  if (!metadata || metadata.isDshReplay) return;
+  try {
+    const event = getDshBrowserToolStart(sessionId, metadata.toolName, metadata.toolInput);
+    if (event && getConfig().displayMode === BrowserDisplayMode.InApp) getHost().handleToolEvent(event);
+  } catch (error) {
+    console.warn('[AgentBrowserHost] Failed to update browser panel for tool event', error);
+  }
+}
+
 export class AgentBrowserHost {
   private readonly lifetime = new AbortController();
   private readonly pages = new Map<number, BrowserPage>();
@@ -456,11 +480,12 @@ export class AgentBrowserHost {
   }
 
   getState(): AgentBrowserHostState {
+    if (this.pruneDestroyedPages()) this.syncAttachment();
     const tabs = Array.from(this.pages.values()).map(page => {
       const xTab = this.xLogin?.tab(page.pageId, page.pageId === this.selectedPageId);
       if (xTab) return xTab;
-      const view = page.view;
-      if (!view || view.webContents.isDestroyed?.()) {
+      const webContents = liveWebContents(page.view);
+      if (!webContents) {
         const snapshot = page.hibernatedSnapshot;
         const url = snapshot?.url || DEFAULT_PAGE_URL;
         return {
@@ -474,7 +499,6 @@ export class AgentBrowserHost {
           zoomFactor: snapshot?.zoomFactor ?? 1,
         };
       }
-      const webContents = view.webContents;
       const navigationHistory = webContents.navigationHistory;
       return {
         pageId: page.pageId,
@@ -636,11 +660,9 @@ export class AgentBrowserHost {
     this.clearCredentialLoginStatus();
     const selected = this.getSelectedPage();
     if (!selected) throw new Error('No LobsterAI browser page is open.');
-    if (!selected.view || selected.view.webContents.isDestroyed?.()) {
-      this.ensurePageAwake(selected);
-    } else {
-      selected.view.webContents.reload();
-    }
+    const contents = liveWebContents(selected.view);
+    if (contents) contents.reload();
+    else this.ensurePageAwake(selected);
     return this.getState();
   }
 
@@ -648,9 +670,7 @@ export class AgentBrowserHost {
     this.assertCredentialLoginInactive();
     const selected = this.getSelectedPage();
     if (!selected) throw new Error('No LobsterAI browser page is open.');
-    if (selected.view && !selected.view.webContents.isDestroyed?.()) {
-      selected.view.webContents.stop();
-    }
+    liveWebContents(selected.view)?.stop();
     return this.getState();
   }
 
@@ -712,10 +732,7 @@ export class AgentBrowserHost {
 
   selectPage(pageId: number, sessionId?: string): AgentBrowserHostState {
     this.assertCredentialLoginInactive();
-    const page = this.pages.get(pageId);
-    if (!page) {
-      throw new Error(`Browser page ${pageId} does not exist.`);
-    }
+    const page = this.requireExistingPage(pageId);
     if (sessionId?.trim()) this.activeSessionId = sessionId.trim();
     if (pageId !== this.selectedPageId) this.clearCredentialLoginStatus();
     this.selectedPageId = pageId;
@@ -810,12 +827,11 @@ export class AgentBrowserHost {
     this.pendingScreenshots.clear();
     this.detachPage(this.attachedPageId);
     for (const page of this.pages.values()) {
-      const view = page.view;
-      if (!view || view.webContents.isDestroyed()) continue;
-      if (view.webContents.debugger.isAttached()) {
-        view.webContents.debugger.detach();
-      }
-      view.webContents.close();
+      const contents = liveWebContents(page.view);
+      page.view = null;
+      if (!contents) continue;
+      if (contents.debugger.isAttached()) contents.debugger.detach();
+      contents.close();
     }
     this.pages.clear();
     this.debuggerActiveCounts.clear();
@@ -1023,8 +1039,9 @@ export class AgentBrowserHost {
   }
 
   private installPageHandlers(page: LiveBrowserPage): void {
-    const webContents = page.view.webContents;
-    const isCurrentWebContents = () => page.view?.webContents === webContents;
+    const view = page.view;
+    const webContents = view.webContents;
+    const isCurrentWebContents = () => page.view === view && view.webContents === webContents;
     const emit = () => {
       if (isCurrentWebContents()) this.emitState();
     };
@@ -1096,18 +1113,11 @@ export class AgentBrowserHost {
       });
     });
     webContents.on('destroyed', () => {
-      if (!isCurrentWebContents()) return;
+      // The getter may already be empty. A delayed event from a hibernated view
+      // must never remove its snapshot or the replacement created on wake.
+      if (page.view !== view || this.lifetime.signal.aborted) return;
       console.debug('[AgentBrowserHost] Browser page destroyed:', page.pageId);
-      this.markBrowserToolBootstrapPageUsed(page.pageId);
-      this.manualCredentialCapture.clearPage(page.pageId);
-      const fallbackPageId = this.getPageCloseFallbackId(page.pageId);
-      this.detachPage(page.pageId);
-      this.pages.delete(page.pageId);
-      this.debuggerActiveCounts.delete(page.pageId);
-      if (this.selectedPageId === page.pageId) {
-        this.selectedPageId = fallbackPageId;
-      }
-      if (this.xLogin?.pageId === page.pageId) void this.xLogin.close();
+      this.forgetPage(page);
       this.syncAttachment();
       this.emitState();
     });
@@ -1196,9 +1206,11 @@ export class AgentBrowserHost {
     }
     this.clearCredentialLoginStatus();
     this.lastError = undefined;
+    const view = page.view;
     await this.proxyReady;
     await this.passkeys.ready;
-    const webContents = page.view.webContents;
+    const webContents = page.view === view && liveWebContents(view);
+    if (!webContents) throw new Error(`Browser page ${page.pageId} does not exist.`);
     const history = webContents.navigationHistory;
     const previousUrl = webContents.getURL();
     let sameDocument = false;
@@ -1310,16 +1322,18 @@ export class AgentBrowserHost {
       await this.browserToolBootstrapPagePromise;
       return;
     }
+    if (this.pruneDestroyedPages()) this.syncAttachment();
     if (this.pages.size > 0) return;
 
     const pendingPage = this.createPage(DEFAULT_PAGE_URL);
     this.browserToolBootstrapPagePromise = pendingPage;
     try {
       const page = await pendingPage;
+      const contents = liveWebContents(page.view);
       if (
         this.pages.get(page.pageId) === page
-        && !page.view.webContents.isDestroyed()
-        && (page.view.webContents.getURL() || DEFAULT_PAGE_URL) === DEFAULT_PAGE_URL
+        && contents
+        && (contents.getURL() || DEFAULT_PAGE_URL) === DEFAULT_PAGE_URL
       ) {
         this.reusableBrowserToolBootstrapPageId = page.pageId;
       }
@@ -1336,11 +1350,11 @@ export class AgentBrowserHost {
     if (!pageId) return undefined;
 
     const page = this.pages.get(pageId);
+    const contents = liveWebContents(page?.view);
     if (
       !page
-      || !page.view
-      || page.view.webContents.isDestroyed()
-      || (page.view.webContents.getURL() || DEFAULT_PAGE_URL) !== DEFAULT_PAGE_URL
+      || !contents
+      || (contents.getURL() || DEFAULT_PAGE_URL) !== DEFAULT_PAGE_URL
     ) {
       return undefined;
     }
@@ -1354,11 +1368,11 @@ export class AgentBrowserHost {
   }
 
   private pagesResult(message?: string): BrowserToolResponse {
+    if (this.pruneDestroyedPages()) this.syncAttachment();
     const pages = Array.from(this.pages.values()).map(page => ({
       id: page.pageId,
-      url: this.xLogin?.tab(page.pageId, false)?.url || (page.view && !page.view.webContents.isDestroyed()
-        ? page.view.webContents.getURL()
-        : page.hibernatedSnapshot?.url) || DEFAULT_PAGE_URL,
+      url: this.xLogin?.tab(page.pageId, false)?.url || liveWebContents(page.view)?.getURL()
+        || page.hibernatedSnapshot?.url || DEFAULT_PAGE_URL,
       selected: page.pageId === this.selectedPageId,
     }));
     const result = message ? { pages, message } : { pages };
@@ -1773,17 +1787,16 @@ export class AgentBrowserHost {
     const page = this.requireExistingPage(pageId);
     const livePage = this.ensurePageAwake(page, options);
     if (livePage.restorePromise) {
+      const view = livePage.view;
       await livePage.restorePromise;
+      if (livePage.view !== view || !liveWebContents(view)) throw new Error(`Browser page ${pageId} does not exist.`);
     }
     return livePage;
   }
 
   private requireExistingPage(pageId: number): BrowserPage {
     const page = this.pages.get(pageId);
-    if (!page) {
-      throw new Error(`Browser page ${pageId} does not exist.`);
-    }
-    if (page.view && page.view.webContents.isDestroyed?.() && !page.hibernatedSnapshot) {
+    if (!page || (!page.hibernatedSnapshot && !liveWebContents(page.view))) {
       throw new Error(`Browser page ${pageId} does not exist.`);
     }
     return page;
@@ -1793,9 +1806,10 @@ export class AgentBrowserHost {
     page: BrowserPage,
     options?: { skipRestoreLoad?: boolean },
   ): LiveBrowserPage {
-    if (page.view && !page.view.webContents.isDestroyed?.()) {
+    if (liveWebContents(page.view)) {
       return page as LiveBrowserPage;
     }
+    if (!page.hibernatedSnapshot) throw new Error(`Browser page ${page.pageId} does not exist.`);
     this.lifetime.signal.throwIfAborted();
     const snapshot = page.hibernatedSnapshot;
     const view = new WebContentsView({ webPreferences: this.getPageWebPreferences() });
@@ -1807,29 +1821,26 @@ export class AgentBrowserHost {
     const livePage = page as LiveBrowserPage;
     this.installPageHandlers(livePage);
     this.passkeys.watch(view.webContents, page.pageId);
-    if (snapshot) {
-      if (Number.isFinite(snapshot.zoomFactor) && snapshot.zoomFactor > 0) {
-        view.webContents.setZoomFactor(snapshot.zoomFactor);
-      }
-      if (!options?.skipRestoreLoad || snapshot.history) {
-        const targetUrl = snapshot.url || DEFAULT_PAGE_URL;
-        if (this.isAllowedUrl(targetUrl)) {
-          void this.restoreHibernatedPageUrl(livePage, targetUrl, snapshot.history);
-        }
-      }
+    if (Number.isFinite(snapshot.zoomFactor) && snapshot.zoomFactor > 0) {
+      view.webContents.setZoomFactor(snapshot.zoomFactor);
+    }
+    const targetUrl = snapshot.url || DEFAULT_PAGE_URL;
+    if ((!options?.skipRestoreLoad || snapshot.history) && this.isAllowedUrl(targetUrl)) {
+      void this.restoreHibernatedPageUrl(livePage, targetUrl, snapshot.history);
     }
     console.log('[AgentBrowserHost] Woke hibernated browser page:', {
       pageId: page.pageId,
-      url: snapshot?.url || DEFAULT_PAGE_URL,
+      url: targetUrl,
     });
     return livePage;
   }
 
   private restoreHibernatedPageUrl(page: LiveBrowserPage, url: string, history?: HibernatedPageSnapshot['history']): Promise<void> {
+    const view = page.view;
     const loadUrl = () => this.navigatePage(page, url, DEFAULT_OPERATION_TIMEOUT_MS);
     const navigation = history && history.entries.every(entry => this.isAllowedUrl(entry.url))
-      ? page.view.webContents.navigationHistory.restore(history).catch(() => {
-          if (page.view && !page.view.webContents.isDestroyed() && !this.lifetime.signal.aborted) return loadUrl();
+      ? view.webContents.navigationHistory.restore(history).catch(() => {
+          if (page.view === view && liveWebContents(view) && !this.lifetime.signal.aborted) return loadUrl();
         })
       : loadUrl();
     const restore = navigation
@@ -1888,6 +1899,7 @@ export class AgentBrowserHost {
   }
 
   private syncAttachment(): void {
+    this.pruneDestroyedPages();
     const mainWindow = this.deps.getMainWindow();
     const shouldAttach = this.desiredVisible
       && this.windowVisible
@@ -1993,25 +2005,45 @@ export class AgentBrowserHost {
   }
 
   private destroyPage(page: BrowserPage): void {
+    const contents = liveWebContents(page.view);
+    this.forgetPage(page);
+    if (!contents) return;
+    if (contents.debugger.isAttached()) contents.debugger.detach();
+    contents.close();
+  }
+
+  private pruneDestroyedPages(): boolean {
+    let removed = false;
+    for (const page of this.pages.values()) {
+      if (page.view && !liveWebContents(page.view)) {
+        this.forgetPage(page);
+        removed = true;
+      }
+    }
+    return removed;
+  }
+
+  private forgetPage(page: BrowserPage): void {
     const { pageId } = page;
     const fallbackPageId = this.getPageCloseFallbackId(pageId);
     this.markBrowserToolBootstrapPageUsed(pageId);
-    this.manualCredentialCapture.clearPage(pageId);
     this.pendingScreenshots.delete(pageId);
     this.detachPage(pageId);
     this.debuggerActiveCounts.delete(pageId);
-    const view = page.view;
     page.view = null;
     this.pages.delete(pageId);
     if (this.selectedPageId === pageId) {
       this.selectedPageId = fallbackPageId;
     }
+    // Clearing a credential prompt can synchronously publish a new tab snapshot.
+    this.manualCredentialCapture.clearPage(pageId);
     if (this.xLogin?.pageId === pageId) void this.xLogin.close();
-    if (view && !view.webContents.isDestroyed()) {
-      if (view.webContents.debugger.isAttached()) {
-        view.webContents.debugger.detach();
-      }
-      view.webContents.close();
+  }
+
+  // Electron may destroy native popups with their opener. Let children hibernate first.
+  private protectPopupOpeners(protectedPageIds: Set<number>): void {
+    for (const page of this.pages.values()) {
+      if (page.openerPageId && page.view) protectedPageIds.add(page.openerPageId);
     }
   }
 
@@ -2025,6 +2057,11 @@ export class AgentBrowserHost {
       return;
     }
     const protectedPageIds = new Set<number>();
+    if (this.pruneDestroyedPages()) {
+      this.syncAttachment();
+      this.emitState(null);
+    }
+    this.protectPopupOpeners(protectedPageIds);
     if (this.attachedPageId) protectedPageIds.add(this.attachedPageId);
     if (this.desiredVisible && this.windowVisible && this.selectedPageId) {
       protectedPageIds.add(this.selectedPageId);
@@ -2053,8 +2090,10 @@ export class AgentBrowserHost {
     const hibernatedIds: number[] = [];
     for (const pageId of pageIds) {
       const page = this.pages.get(pageId);
-      if (page && this.hibernatePage(page)) {
-        hibernatedIds.push(pageId);
+      try {
+        if (page && this.hibernatePage(page)) hibernatedIds.push(pageId);
+      } catch (error) {
+        console.warn('[AgentBrowserHost] Failed to hibernate browser page', pageId, error);
       }
     }
     if (hibernatedIds.length > 0) {
@@ -2065,16 +2104,10 @@ export class AgentBrowserHost {
   }
 
   private hibernatePage(page: BrowserPage): boolean {
-    const view = page.view;
-    if (!view) return false;
-    const webContents = view.webContents;
+    const webContents = liveWebContents(page.view);
+    if (!webContents) return false;
     if (this.xLogin?.pageId === page.pageId || this.passkeys.hasPendingRequest(webContents)
       || this.credentialSavePrompt?.pageId === page.pageId) return false;
-    if (webContents.isDestroyed()) {
-      page.view = null;
-      page.loading = false;
-      return false;
-    }
     const url = webContents.getURL() || DEFAULT_PAGE_URL;
     const title = webContents.getTitle() || url || 'New tab';
     const zoomFactor = webContents.getZoomFactor();
@@ -2099,6 +2132,7 @@ export class AgentBrowserHost {
   private reclaimIdleBackgroundPages(newPageId: number): void {
     if (this.credentialLogin.isActive) return;
     const keepPageIds = new Set<number>([newPageId]);
+    this.protectPopupOpeners(keepPageIds);
     if (this.selectedPageId) keepPageIds.add(this.selectedPageId);
     if (this.attachedPageId) keepPageIds.add(this.attachedPageId);
     const pageIds = selectAgentBrowserPagesToReclaim(
@@ -2132,9 +2166,13 @@ export class AgentBrowserHost {
 
   private emitState(sessionId: string | null | undefined = this.activeSessionId): void {
     if (this.lifetime.signal.aborted) return;
-    this.deps.emitState({
-      ...(sessionId ? { sessionId } : {}),
-      state: this.getState(),
-    });
+    try {
+      this.deps.emitState({
+        ...(sessionId ? { sessionId } : {}),
+        state: this.getState(),
+      });
+    } catch (error) {
+      console.warn('[AgentBrowserHost] Failed to publish browser state', error);
+    }
   }
 }

@@ -261,6 +261,27 @@ describe('DshExternalSessionSync', () => {
     h.sync.dispose();
   });
 
+  test('distinguishes replayed browser tools from live external calls without changing persisted metadata', async () => {
+    const h = createHarness();
+    const session = h.seedSession({ id: 'cw-1', claudeSessionId: 'dsh:dsh-1' });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'cw-1', dshSessionId: 'dsh-1', syncedSeq: 5 });
+    const client = new FakeDshClient();
+    const tool = (seq: number) => ({ seq, type: DshDurableEventType.ToolCall, time: 1000 + seq,
+      data: { name: 'mcp__lobster-browser__list_pages', callId: String(seq) } });
+    client.followSession.mockImplementation(async function* () {
+      yield { type: 'snapshot', header: { cwd: '/work' }, records: [{ event: tool(6) }] };
+      yield { type: 'event', event: tool(7) };
+      yield { type: 'event', event: { seq: 8, type: DshDurableEventType.TurnEnd, data: { reason: { kind: 'completed' } } } };
+    });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+    client.emit('remote:api-session/status', 'dsh-1', true);
+    await vi.waitFor(() => expect(h.emitted.messages).toHaveLength(2));
+    expect(h.emitted.messages.map(row => row.message.metadata?.isDshReplay)).toEqual([true, undefined]);
+    expect(session.messages.map(row => row.metadata?.isDshReplay)).toEqual([undefined, undefined]);
+    h.sync.dispose();
+  });
+
   test('streams an external turn on an existing desktop session and advances synced_seq idempotently', async () => {
     const h = createHarness();
     h.seedSession({ id: 'cw-1', claudeSessionId: 'dsh:dsh-1', title: 'My Desktop Task' });

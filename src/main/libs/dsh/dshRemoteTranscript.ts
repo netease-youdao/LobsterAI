@@ -1,5 +1,7 @@
 import { agentSettingsToolCallIds } from '../../../shared/cowork/agentSettingsPrivacy';
+import { DSH_SESSION_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
 import type { CoworkMessage } from '../../coworkStore';
+import { asDshReplayMessage, buildExternalDshMessageId, DshExternalMessagePartKind } from '../agentEngine/dshExternalEventTranslator';
 import type { DshCoworkStorePort } from '../agentEngine/dshRuntimeAdapter';
 import { dshCommittedReplyMetadata, dshToolResultMetadata } from './dshRemoteResultMetadata';
 import { dshResultCallId, publicDshEventData } from './dshSettingsToolPrivacy';
@@ -11,6 +13,8 @@ type Changed = (message: CoworkMessage, replaced: boolean) => void;
 export function applyDshTranscriptPage(store: DshCoworkStorePort, sessionId: string, storedNativeId: string,
   requestId: string, events: Record<string, unknown>[], changed: Changed): void {
   const binding = store.remote?.get<{ runId: string; localSteerIds?: string[] }>(`gatewayRun:${sessionId}`);
+  // External catch-up and request recovery can see the same event in either order.
+  const nativeId = storedNativeId.startsWith(DSH_SESSION_ID_PREFIX) ? storedNativeId.slice(DSH_SESSION_ID_PREFIX.length) : storedNativeId;
   const seqs = events.map(event => event.seq).filter((seq): seq is number => typeof seq === 'number' && Number.isSafeInteger(seq));
   const resultCallIds = events.filter(event => event.type === DshChildEvent.ToolResult).map(event => dshResultCallId(event.data))
     .filter((id): id is string => typeof id === 'string');
@@ -53,7 +57,7 @@ export function applyDshTranscriptPage(store: DshCoworkStorePort, sessionId: str
     if (event.type === DshChildEvent.Assistant) Object.assign(metadata, dshCommittedReplyMetadata(record(event.data)));
     if (tail.some(existing => existing.type === msg.type && existing.metadata?.seq === seq && !existing.metadata?.isThinking
       && (!metadata.toolUseId || !existing.metadata.toolUseId || existing.metadata.toolUseId === metadata.toolUseId)
-      && (!existing.metadata.dshSessionId || existing.metadata.dshSessionId === storedNativeId))) continue;
+      && (!existing.metadata.dshSessionId || existing.metadata.dshSessionId === storedNativeId || existing.metadata.dshSessionId === nativeId))) continue;
     if (nextInput >= 0) throw new Error('Cannot locate the original Cowork prompt for journal replay');
     // An interrupted stream may have a partial assistant bubble with no committed journal seq yet.
     const partial = msg.type === 'assistant' && tail.find(existing => existing.type === msg.type
@@ -64,9 +68,12 @@ export function applyDshTranscriptPage(store: DshCoworkStorePort, sessionId: str
       tail[tail.indexOf(partial)] = updated;
       changed(updated, true);
     } else {
-      const added = store.addMessage(sessionId, { type: msg.type, content: msg.content, metadata }, timestamp);
+      const part = msg.type === DshExternalMessagePartKind.Assistant || msg.type === DshExternalMessagePartKind.ToolUse
+        || msg.type === DshExternalMessagePartKind.ToolResult ? msg.type : undefined;
+      const added = store.addMessage(sessionId, { type: msg.type, content: msg.content, metadata }, timestamp,
+        part ? { id: buildExternalDshMessageId(nativeId, seq, part) } : undefined);
       tail.push(added);
-      changed(added, false);
+      changed(asDshReplayMessage(added), false);
     }
   }
 }

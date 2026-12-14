@@ -118,7 +118,17 @@ export class SessionCommandService {
       if (!run || terminal.has(run.status)) return;
       // A passive DSH terminal has no native request ID. A reserved desktop or mobile
       // run may already own this session before its gateway binding has been created.
-      if (gatewayRunId === '' && !this.store.remote.isPassiveRun(sessionId, run.runId)) return;
+      if (gatewayRunId === '' && !this.store.remote.isPassiveRun(sessionId, run.runId)) {
+        // A catch-up event is only a hint. Never apply its unbound outcome to a desktop request.
+        if ((run.status === RemoteRunStatus.WaitingLocal || run.status === RemoteRunStatus.Running)
+          && !this.store.remote.get(`inputFence:${sessionId}`) && this.store.remote.get(`runCommand:${sessionId}`) === null
+          && this.runtime.isSessionActive?.(sessionId) === false) {
+          void this.reconcileSession(sessionId).catch(error => {
+            console.warn('[SessionCommand] Deferred desktop turn recovery after external end', error);
+          });
+        }
+        return;
+      }
       const mapping = this.store.remote.get<{ runId: string; remoteRunId: string; gatewayBootId?: string }>(`gatewayRun:${sessionId}`);
       if (gatewayRunId) {
         if (mapping?.runId !== gatewayRunId || mapping.remoteRunId !== run.runId) return;
@@ -181,19 +191,35 @@ export class SessionCommandService {
       return !run || terminal.has(run.status);
     }
     // A completed desktop stream can request its next turn before the native receipt arrives.
-    const confirmingCompletion = !fence && run?.status === RemoteRunStatus.Running
-      && this.store.getSession(sessionId, 0)?.status === CoworkSessionStatusValue.Completed;
-    if (!fence && run?.status !== RemoteRunStatus.Reconciling && !confirmingCompletion) {
+    const session = !fence && (run?.status === RemoteRunStatus.Running || run?.status === RemoteRunStatus.WaitingLocal)
+      ? this.store.getSession(sessionId, 0) : null;
+    const confirmingCompletion = run?.status === RemoteRunStatus.Running && session?.status === CoworkSessionStatusValue.Completed;
+    // After the live stream is lost, resolving a local question removes its blocker
+    // but cannot establish that the original DSH request has finished.
+    const recoveringDetached = !!session && (session.status === CoworkSessionStatusValue.Error || run?.status === RemoteRunStatus.WaitingLocal);
+    if (!fence && run?.status !== RemoteRunStatus.Reconciling && !confirmingCompletion && !recoveringDetached) {
       return !run || terminal.has(run.status);
     }
     if (this.submitting.has(sessionId) || this.configurationLane.has(sessionId)) return false;
     if (fence?.gatewayBootId === DSH_REMOTE_BINDING_VERSION
       ? !this.runtime.queryModelOperation
       : !this.runtime.querySessionRecovery && !this.runtime.querySessionIdle) return false;
-    const mapping = this.store.remote.get<{ runId: string; remoteRunId: string; gatewayBootId?: string }>(`gatewayRun:${sessionId}`);
+    const mapping = this.store.remote.get<{ runId: string; remoteRunId: string; gatewayBootId?: string; sessionKey?: string }>(`gatewayRun:${sessionId}`);
     const gatewayRunId = mapping?.remoteRunId === run?.runId ? mapping?.runId : undefined;
     const isDsh = mapping?.gatewayBootId === DSH_REMOTE_BINDING_VERSION;
     if (confirmingCompletion && (!isDsh || !gatewayRunId)) return false;
+    const canRecoverDetached = () => !!run && !!gatewayRunId && isDsh
+      && this.runtime.isSessionActive?.(sessionId) === false
+      && !this.runtime.getPendingQuestions?.().some(item => item.sessionId === sessionId)
+      && !this.runtime.listPendingPermissions?.().some(item => item.sessionId === sessionId)
+      && this.store.remote.get(`runCommand:${sessionId}`) === null
+      && !this.store.remote.isPassiveRun(sessionId, run.runId)
+      && this.store.remote.get(`desktopStop:${sessionId}`) === null
+      && this.store.remote.get(`pendingRunStop:${sessionId}`) === null
+      && classifyPersistedRunBinding(mapping, run.runId, this.store.getSession(sessionId, 0)?.claudeSessionId, true)
+        === LegacyRunClassification.ActiveDshBinding
+      && !this.store.remote.pendingDecisionStatus(sessionId, run.runId);
+    if (recoveringDetached && !canRecoverDetached()) return false;
     const lane = randomUUID(); this.configurationLane.set(sessionId, lane);
     const assertCurrent = (): void => {
       if (generation !== this.ownershipOptions.getGeneration?.() || (actor ? !sameOwner(actor, this.getOwner()) : this.getOwner() !== null)
@@ -204,6 +230,9 @@ export class SessionCommandService {
     };
     const assertQueryCurrent = (): void => {
       assertCurrent();
+      if (recoveringDetached && (!canRecoverDetached() || this.store.remote.run(sessionId)?.statusVersion !== run?.statusVersion)) {
+        throw new Error('Detached turn changed during recovery');
+      }
       if (this.configurationLane.get(sessionId) !== lane ||
         this.store.remote.get<InputFence>(`inputFence:${sessionId}`)?.operationId !== fence?.operationId) throw new Error('Recovery attempt expired');
     };
@@ -475,7 +504,8 @@ export class SessionCommandService {
           });
         }
       }
-      const confirmedCompletion = confirmingCompletion && terminal.has(snapshot.status);
+      const confirmedCompletion = terminal.has(snapshot.status) && (confirmingCompletion
+        || (recoveringDetached && snapshot.gatewayBootId === DSH_REMOTE_BINDING_VERSION && snapshot.sessionKey === mapping?.sessionKey));
       if (run && gatewayRunId && snapshot.runId === gatewayRunId
         && (run.status === RemoteRunStatus.Reconciling || confirmedCompletion)) {
         if (snapshot.status === 'running') {
