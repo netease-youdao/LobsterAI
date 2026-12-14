@@ -826,8 +826,6 @@ class MainActivity : AdaptiveOrientationActivity() {
             finish()
             return
         }
-        // Passing the installation gate covers the same agreements shown at login.
-        agreed = savedInstanceState?.getBoolean("agreed", true) ?: true
         consentedStartup = true
         (application as LobsterApplication).startConsentedServices()
         updateNetworkAvailability("create")
@@ -910,6 +908,11 @@ class MainActivity : AdaptiveOrientationActivity() {
             pendingCameraUri = state.getString("pendingCameraUri")?.let(Uri::parse)
             pendingCameraDestination = state.getString("pendingCameraDestination")
                 ?: pendingCameraUri?.let { composerDestination() } // Existing computer-only saved state.
+            // The legacy "agreed" flag also included automatic consent from the installation gate.
+            agreed = state.getBoolean(STATE_LOGIN_CONSENT, false)
+            if (!agreed && (screen == Screen.LOGIN_PHONE || screen == Screen.LOGIN_CODE)) {
+                screen = Screen.LOGIN_METHOD
+            }
             employeeConsentTarget.value = state.getBoolean("employeeConsentTarget")
             loginConsentPrompt.value = state.getBoolean("loginConsentPrompt")
             if (screen == Screen.LEGAL_DOCUMENT) {
@@ -1028,7 +1031,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         outState.putString("draft", draft)
         outState.putString("pendingCameraUri", pendingCameraUri?.toString())
         outState.putString("pendingCameraDestination", pendingCameraDestination)
-        outState.putBoolean("agreed", agreed)
+        outState.putBoolean(STATE_LOGIN_CONSENT, agreed)
         outState.putBoolean("employeeConsentTarget", employeeConsentTarget.value)
         outState.putBoolean("loginConsentPrompt", loginConsentPrompt.value)
         legalDocument?.let { document ->
@@ -5976,7 +5979,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             onPrivacy = { openPolicy("个人信息处理规则", BuildConfig.PRIVACY_URL) },
             onTerms = { openPolicy("服务协议", BuildConfig.TERMS_URL) },
             onContinue = { browserLogin.cancel(); loginCodeError = null; screen = Screen.LOGIN_PHONE },
-            onClose = { browserLogin.cancel(); loginConsentPrompt.value = false; profileLoginReturn = null; checkInLoginEnvironment = null; screen = Screen.HOME },
+            onClose = ::closeLogin,
             consentPrompt = loginConsentPrompt, language = languageStore.language, allowsDismissal = !requiresLogin,
             employeeLogo = LoginGateway.browserLogin?.logoResource, waiting = browserLogin.waiting,
             employeeConsentTarget = employeeConsentTarget, onEmployee = browserLogin::start, onCancelEmployee = browserLogin::cancel)
@@ -5989,6 +5992,19 @@ class MainActivity : AdaptiveOrientationActivity() {
         if (browserLogin.failed) LobsterAlertDialog(onDismissRequest = browserLogin::cancel,
             title = { Text(L10n.text("login.method.employee")) }, text = { Text(L10n.text("login.employee.failed")) },
             confirmButton = { LobsterPrimaryButton(onClick = browserLogin::cancel) { Text(t("知道了")) } })
+    }
+
+    private fun closeLogin() {
+        browserLogin.cancel()
+        if (requiresLogin) {
+            finish()
+            return
+        }
+        agreed = false
+        loginConsentPrompt.value = false
+        profileLoginReturn = null
+        checkInLoginEnvironment = null
+        screen = Screen.HOME
     }
 
     @Composable
@@ -10629,6 +10645,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     }
 
     private companion object {
+        const val STATE_LOGIN_CONSENT = "explicitLoginConsent"
         const val VOICE_TRANSCRIBING_MINIMUM_MILLIS = 500L
         const val VOICE_RECOGNITION_TIMEOUT_MILLIS = 60_000L
     }
@@ -12840,6 +12857,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     }
 
     private fun completeLogin(account: LoginUser, analytics: AnalyticsOperation) {
+        agreed = false
         user = account
         busy = false
         AndroidAttribution.loggedIn(this@MainActivity, account.ownerId)
@@ -12853,6 +12871,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     }
 
     private fun clearSignedInState(logoutProvider: Boolean = true) {
+        agreed = false
         searchReturnSession = null
         searchReturnScreen = Screen.HOME
         taskSearchState = TaskSearchState()
@@ -13151,7 +13170,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 else { feedbackState.reset(); screen = Screen.PROFILE_HELP }
             }
             Screen.LEGAL_DOCUMENT -> closeLegalDocument()
-            Screen.LOGIN_METHOD -> { browserLogin.cancel(); if (requiresLogin) finish() else { loginConsentPrompt.value = false; profileLoginReturn = null; checkInLoginEnvironment = null; screen = Screen.HOME } }
+            Screen.LOGIN_METHOD -> closeLogin()
             Screen.LOGIN_PHONE -> screen = Screen.LOGIN_METHOD
             Screen.LOGIN_CODE -> confirmLeaveCode()
         }
