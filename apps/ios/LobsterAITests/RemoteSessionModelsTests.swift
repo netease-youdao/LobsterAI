@@ -7115,3 +7115,53 @@ enum RemoteWeatherProjectionFixture {
         XCTAssertEqual(blocks[6].userAttachmentIconStyle, .image)
     }
 }
+
+extension RemoteSessionModelsTests {
+    func testTextPreviewPreservesFullReaderAtLimitAndPagesLargerFiles() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        var data = Data(repeating: 65, count: TextPreviewPage.fullLimit)
+        try data.write(to: url)
+        let full = try TextPreviewPage.read(url, index: 0)
+        XCTAssertEqual(full.count, 1)
+        XCTAssertEqual(full.text.utf8.count, data.count)
+        data.append(66)
+        try data.write(to: url)
+        let first = try TextPreviewPage.read(url, index: 0)
+        XCTAssertGreaterThan(first.count, 1)
+        XCTAssertEqual(try TextPreviewPage.read(url, index: first.count - 1).text, "B")
+        XCTAssertThrowsError(try TextPreviewPage.read(url, index: first.count))
+    }
+
+    func testTextPreviewReassemblesUnicodeAndLineBreaksOutOfOrder() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let chunk = TextPreviewPage.pageBytes
+        let original = String(repeating: "a", count: chunk - 1) + "🦞"
+            + String(repeating: "b", count: chunk - 10) + "\r\n" + String(repeating: "中文🦞", count: 210_000)
+        try Data(original.utf8).write(to: url)
+        let first = try TextPreviewPage.read(url, index: 0)
+        XCTAssertEqual(first.text.utf8.count, chunk - 1)
+        XCTAssertTrue(try TextPreviewPage.read(url, index: 1).text.hasSuffix("\r\n"))
+        let pages = try (0..<first.count).reversed().map { try TextPreviewPage.read(url, index: $0) }
+        XCTAssertTrue(pages.allSatisfy { $0.text.utf8.count <= chunk + 1024 })
+        XCTAssertEqual(pages.reversed().map(\.text).joined(), original)
+    }
+
+    func testTextPreviewHandlesUTF16SurrogatesAndSeeksToEndOfLargeFiles() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let prefix = String(repeating: "x", count: TextPreviewPage.pageBytes / 2 - 2)
+        var data = Data([0xff, 0xfe])
+        data.append(try XCTUnwrap((prefix + "🦞").data(using: .utf16LittleEndian)))
+        try data.write(to: url)
+        let file = try FileHandle(forWritingTo: url)
+        try file.seek(toOffset: 12 * 1024 * 1024)
+        try file.write(contentsOf: XCTUnwrap("尾".data(using: .utf16LittleEndian)))
+        try file.close()
+        let first = try TextPreviewPage.read(url, index: 0)
+        XCTAssertEqual(first.text, prefix)
+        XCTAssertEqual(try TextPreviewPage.read(url, index: first.count - 1).text, "尾")
+        XCTAssertTrue(try TextPreviewPage.read(url, index: 1).text.hasPrefix("🦞"))
+    }
+}

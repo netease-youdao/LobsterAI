@@ -2452,6 +2452,9 @@
 "artifact.link.syncing" = "File is syncing. Try again shortly.";
 "artifact.link.unavailable" = "This file is currently unavailable";
 "artifact.preview.rendered" = "Rendered";
+"artifact.preview.previousSection" = "Previous section";
+"artifact.preview.nextSection" = "Next section";
+"artifact.preview.section" = "Plain text · %d / %d";
 "artifact.preview.source" = "Source";
 "artifact.preview.unsupportedTitle" = "In-app preview unavailable";
 "artifact.preview.unsupportedMessage" = "You can save this file to Files or open it in another app.";

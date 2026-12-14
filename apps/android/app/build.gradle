@@ -145,6 +145,7 @@ dependencies {
     implementation 'androidx.core:core-ktx:1.15.0'
     implementation 'androidx.activity:activity-ktx:1.10.1'
     implementation 'androidx.lifecycle:lifecycle-process:2.8.3'
+    implementation 'io.github.donglua.office:viewer:0.20.0'
     implementation 'io.noties.markwon:core:4.6.2'
     implementation('io.noties.markwon:syntax-highlight:4.6.2') {
         exclude group: 'org.jetbrains', module: 'annotations-java5'

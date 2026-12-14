@@ -1419,9 +1419,9 @@ struct ConversationArtifactPreviewPage: View {
     var body: some View {
         Group {
             if WrappedVideoFile.candidate(item.name) == nil || item.representationName != nil {
-                ConversationArtifactReader(item: item, back: back)
+                ConversationArtifactReader(item: item, back: back).id(item.url)
             } else if checkedURL == item.url {
-                ConversationArtifactReader(item: resolvedItem, back: back)
+                ConversationArtifactReader(item: resolvedItem, back: back).id(item.url)
             } else {
                 VStack { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
                     .lobsterTopBar { HStack { LobsterNavigationBackButton(action: back); Spacer() } }
@@ -1453,7 +1453,8 @@ private struct ConversationArtifactReader: View {
     let back: () -> Void
 
     @State private var markdownShowsSource = false
-    @State private var loadedText: String?
+    @State private var textPage: TextPreviewPage?
+    @State private var pageIndex = 0
     @State private var textLoadFailed = false
     @State private var htmlDocumentTitle: String?
     @State private var htmlLoadFailed = false
@@ -1515,7 +1516,7 @@ private struct ConversationArtifactReader: View {
                 }
             }
         }
-        .onAppear { loadTextIfNeeded() }
+        .task(id: pageIndex) { await loadTextIfNeeded() }
     }
 
     private var navigationBar: some View {
@@ -1533,7 +1534,7 @@ private struct ConversationArtifactReader: View {
 
                 Spacer(minLength: 4)
 
-                if case .markdown = descriptor.previewMode, loadedText != nil {
+                if case .markdown = descriptor.previewMode, textPage?.count == 1 {
                     Button {
                         LobsterHaptics.play(.selectionChanged)
                         markdownShowsSource.toggle()
@@ -1592,36 +1593,31 @@ private struct ConversationArtifactReader: View {
 
     private var showsSecondaryTopControl: Bool {
         switch descriptor.previewMode {
-        case .markdown, .image: return true
+        case .markdown: return textPage?.count == 1
+        case .image: return true
         default: return false
         }
     }
 
     @ViewBuilder private var previewBody: some View {
         switch descriptor.previewMode {
-        case .markdown:
-            if let text = loadedText {
-                if markdownShowsSource {
-                    RemoteCodeReaderWebView(code: text, language: "markdown", showsCloseButton: false)
+        case .markdown, .code:
+            if textLoadFailed {
+                unsupportedExportView
+            } else if let page = textPage {
+                if page.count > 1 {
+                    pagedText(page)
+                } else if case .code(let language) = descriptor.previewMode {
+                    RemoteCodeReaderWebView(code: page.text, language: language, showsCloseButton: false)
+                } else if markdownShowsSource {
+                    RemoteCodeReaderWebView(code: page.text, language: "markdown", showsCloseButton: false)
                 } else {
                     ScrollView {
-                        RemoteMarkdownView(source: text, tone: .primary)
+                        RemoteMarkdownView(source: page.text, tone: .primary)
                             .padding(.horizontal, 20)
                             .padding(.vertical, 16)
                     }
                 }
-            } else if textLoadFailed {
-                unsupportedExportView
-            } else {
-                ProgressView()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-
-        case .code(let language):
-            if let text = loadedText {
-                RemoteCodeReaderWebView(code: text, language: language, showsCloseButton: false)
-            } else if textLoadFailed {
-                unsupportedExportView
             } else {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1723,29 +1719,51 @@ private struct ConversationArtifactReader: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func loadTextIfNeeded() {
+    private func pagedText(_ page: TextPreviewPage) -> some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                Text(verbatim: page.text)
+                    .font(.system(.footnote, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+            }
+            .id(page.index)
+            Divider()
+            HStack {
+                Button { pageIndex = page.index - 1 } label: {
+                    Image(systemName: "chevron.left").frame(width: 44, height: 44)
+                }
+                .disabled(page.index == 0)
+                .accessibilityLabel(Text(L10n.text("artifact.preview.previousSection")))
+                Spacer()
+                Text(L10n.text("artifact.preview.section", page.index + 1, page.count))
+                    .lobsterFont(.caption)
+                    .foregroundColor(LobsterTheme.Colors.secondaryText)
+                Spacer()
+                Button { pageIndex = page.index + 1 } label: {
+                    Image(systemName: "chevron.right").frame(width: 44, height: 44)
+                }
+                .disabled(page.index + 1 == page.count)
+                .accessibilityLabel(Text(L10n.text("artifact.preview.nextSection")))
+            }
+            .padding(.horizontal, 8)
+        }
+    }
+
+    private func loadTextIfNeeded() async {
         switch descriptor.previewMode {
         case .markdown, .code:
-            guard loadedText == nil, !textLoadFailed else { return }
+            guard textPage?.index != pageIndex else { return }
             let url = item.url
-            DispatchQueue.global(qos: .userInitiated).async {
-                // Guard against loading massive multi-megabyte text blobs directly into DOM.
-                let maxReadableBytes = 2 * 1_024 * 1_024
-                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                guard size <= maxReadableBytes, let data = try? Data(contentsOf: url) else {
-                    DispatchQueue.main.async { textLoadFailed = true }
-                    return
-                }
-                let decoded = String(data: data, encoding: .utf8)
-                    ?? String(data: data, encoding: .utf16)
-                    ?? String(data: data, encoding: .isoLatin1)
-                DispatchQueue.main.async {
-                    if let decoded { loadedText = decoded }
-                    else { textLoadFailed = true }
-                }
-            }
-        default:
-            break
+            let index = pageIndex
+            let result = await Task.detached(priority: .userInitiated) {
+                try? TextPreviewPage.read(url, index: index)
+            }.value
+            guard !Task.isCancelled else { return }
+            textPage = result
+            textLoadFailed = result == nil
+        default: break
         }
     }
 
