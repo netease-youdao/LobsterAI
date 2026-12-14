@@ -226,7 +226,7 @@ LobsterAI/
 
 ### 桌面端（macOS & Windows）
 
-**环境要求：** Node.js `>=24.15.0 <25`、npm `>=11.17.0 <12`、Git 和 `tar`。（`better-sqlite3@13.0.3` 已自带预编译 N-API 二进制文件，Windows 下不需要 Visual Studio C++ Build Tools。）
+**环境要求：** Node.js `>=24.22.3 <25`、npm `>=11.17.0 <12`、Git 和 `tar`。（`better-sqlite3@13.0.3` 已自带预编译 N-API 二进制文件，Windows 下不需要 Visual Studio C++ Build Tools。）
 
 ```bash
 git clone https://github.com/netease-youdao/LobsterAI.git

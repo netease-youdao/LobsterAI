@@ -67,7 +67,7 @@ npm run lint                   # ESLint over src; fails on legacy debt
 npx eslint --ext ts,tsx --report-unused-disable-directives --max-warnings 0 --no-warn-ignored <files>
 ```
 
-- Node.js `>=24.15.0 <25` and npm `>=11.17.0 <12`. `.npmrc` sets
+- Node.js `>=24.22.3 <25` and npm `>=11.17.0 <12`. `.npmrc` sets
   `engine-strict`, so other versions fail at install. `better-sqlite3@13.0.3`
   ships prebuilt N-API binaries, and `allowScripts` in `package.json` skips
   implicit rebuilds on Windows.

@@ -271,6 +271,7 @@ async function main() {
 
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'lobster-embedded-e2e-'));
   const hosts = [];
+  let renamedSessionId;
   const before = countFiles(layout.runtimeDir);
   try {
     for (const name of ['first', 'second']) {
@@ -316,6 +317,7 @@ async function main() {
         assert.equal(nativeTitle, '测'.repeat(26));
         assert.equal(nativeTitle, dshSessionTitle(desktopTitle));
         const receipt = await client.renameSession(created.sessionId, '改'.repeat(40));
+        renamedSessionId = created.sessionId;
         const history = await client.getSessionEvents(created.sessionId, { maxMessages: 5 });
         const renameEvent = history.records.map(record => record.event).find(event => event.seq === receipt.seq);
         assert.equal(renameEvent?.type, 'session/title');
@@ -339,6 +341,20 @@ async function main() {
     await hosts[1].stop();
     await verifyCredentialRecovery(hosts[1]);
     assert.equal((await hosts[0].getClient().callOps(DshOpsAction.Health)).ok, true);
+    // Simulate an upgrade with only the durable history and no projection
+    // cache. Reading the list must recover the title without opening an agent.
+    const first = hosts[0];
+    const cacheDir = path.join(first.getStatus().dshHomeDir, 'storages', 'session_projcache', 'sessions');
+    await first.stop();
+    fs.renameSync(cacheDir, path.join(temp, 'old-projections'));
+    await first.start();
+    const cwd = path.join(temp, 'first');
+    await first.syncAgents([{ id: 'main', name: 'main', enabled: true }], [cwd], [{ sessionId: renamedSessionId, cwd }]);
+    const cold = (await first.getClient().listSessions()).items.find(row => row.sessionId === renamedSessionId);
+    assert.equal(cold?.agentAvailable, false);
+    assert.equal(cold?.projections?.values?.title, '改'.repeat(26));
+    assert.equal(cold?.projections?.values?.sessionListMetadata?.blank, false);
+    log('Recovered cold session title and list metadata without activating an agent.');
     if (process.platform === 'win32') {
       await step('bundled Git with no system Git', electron, [path.join(__dirname, 'verify-dsh-git-install.cjs'), layout.runtimeDir], { env: childEnv });
       await step('native picker paths', electron, [path.join(__dirname, 'verify-dsh-picker-path-read.cjs'), layout.runtimeDir], { env: childEnv });

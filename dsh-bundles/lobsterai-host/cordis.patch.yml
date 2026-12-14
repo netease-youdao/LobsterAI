@@ -82,7 +82,7 @@
   config:
     websocketHeartbeatIntervalMs: 10000
 
-# ── Search policy guard (0.2.2-rc.5) ─────────────────────────────────────────
+# ── Search policy guard ─────────────────────────────────────────────────────
 # Disable both stock DSH search providers (`web-search-deepseek` and
 # `web-deepseek-api`) so LobsterAI's single `lobster-web-search-bridge` owns
 # `ctx.web` search routing unconditionally:

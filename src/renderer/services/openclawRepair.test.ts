@@ -19,6 +19,8 @@ test.each([
   ['DSH credential lock publication failed: EPERM (Win32 5)', 'dshCredentialAccessHint'],
   ['credentials-local: invalid document at /test/.credentials.yaml: BAD_INDENT', 'dshCredentialInvalidHint'],
   ['client-connection: browser-session credential record has an invalid secret', 'dshCredentialInvalidHint'],
+  ['host-authentication-token: browser-session credential record has an invalid secret', 'dshCredentialInvalidHint'],
+  ['Token device credential record host-authentication-token/device-credentials-abc has an unsupported format.', 'dshCredentialInvalidHint'],
 ])('identifies the same credential failure during startup and repair (%s)', (error, hint) => {
   vi.spyOn(i18nService, 't').mockImplementation(key => key);
   expect(credentialStartupHintKey(error)).toBe(hint);

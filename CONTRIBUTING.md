@@ -16,7 +16,7 @@ Thanks for helping improve LobsterAI. This guide covers setting up a development
 
 Requirements:
 
-- Node.js `>=24.15.0 <25`
+- Node.js `>=24.22.3 <25`
 - npm `>=11.17.0 <12` (older versions: `npm install -g npm@11.17.0`)
 - Git and `tar`
 
@@ -115,9 +115,8 @@ npm run dsh:e2e
 1. Bump `dsh.version` in `package.json`. Keep `dsh.pnpm` on the major version
    specified by upstream's `packageManager` field.
 2. Carry forward the patches still needed into `scripts/dsh-patches/<new-version>/`.
-   The build looks up patches by version and treats a missing directory as
-   an empty patch set. Update the patch targets and `PATCH_SENTINELS` in
-   `scripts/build-dsh-runtime.cjs` as needed.
+   Update the patch targets and `PATCH_SENTINELS` in `scripts/build-dsh-runtime.cjs`.
+   The build requires one or more checks per patch and a script for every checked patch.
 3. Build the runtime on a host matching each installer target and run the
    runtime checks above. Build the installer to pick up the new runtime.
 

@@ -1,11 +1,35 @@
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 
 import { describe, expect, test } from 'vitest';
 
 import { dsh, scripts } from '../package.json';
+
+const require = createRequire(import.meta.url);
+const { BUILDER_VERSION, PATCH_SENTINELS } = require('../scripts/build-dsh-runtime.cjs') as {
+  BUILDER_VERSION: number;
+  PATCH_SENTINELS: Array<{ patch: string; file: string; expect: string; occurrences?: number; minOccurrences?: number }>;
+};
+
+function hostTargetId(): string {
+  if (process.platform === 'darwin') return process.arch === 'arm64' ? 'mac-arm64' : 'mac-x64';
+  if (process.platform === 'win32') return 'win-x64';
+  return 'linux-x64';
+}
+
+function hashPatchDir(dir: string): string {
+  const hash = crypto.createHash('sha256');
+  const files = fs.readdirSync(dir).filter((name) => /\.[cm]js$/.test(name)).sort();
+  for (const name of files) {
+    hash.update(name);
+    hash.update(fs.readFileSync(path.join(dir, name)));
+  }
+  return hash.digest('hex');
+}
 
 describe('DSH development startup', () => {
   test('checks the host runtime before cleaning or compiling and keeps one check across aliases', () => {
@@ -17,7 +41,7 @@ describe('DSH development startup', () => {
 
   test('reuses a complete build only when the installed DSH matches its build record', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-dev-startup-'));
-    const target = 'mac-arm64';
+    const target = hostTargetId();
     const runtime = path.join(root, 'vendor', 'dsh-runtime', target);
     const builder = path.join(root, 'scripts', 'build-dsh-runtime.cjs');
     // Keep npm off PATH so a cache miss stops at npm pack without downloading anything.
@@ -31,6 +55,9 @@ describe('DSH development startup', () => {
       for (const file of ['build-dsh-runtime.cjs', 'dsh-tar.cjs']) {
         fs.copyFileSync(path.resolve('scripts', file), path.join(root, 'scripts', file));
       }
+      const sourcePatches = path.resolve('scripts', 'dsh-patches', dsh.version);
+      const copiedPatches = path.join(root, 'scripts', 'dsh-patches', dsh.version);
+      fs.cpSync(sourcePatches, copiedPatches, { recursive: true });
       fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ dsh }));
       for (const file of [
         'lib/bin.js', 'node_modules/zod/package.json', 'package-manager/pnpm/package.json',
@@ -39,8 +66,24 @@ describe('DSH development startup', () => {
         fs.mkdirSync(path.dirname(path.join(runtime, file)), { recursive: true });
         fs.writeFileSync(path.join(runtime, file), '{}');
       }
+      const sentinelContents = new Map<string, string[]>();
+      for (const sentinel of PATCH_SENTINELS) {
+        const count = sentinel.occurrences ?? sentinel.minOccurrences ?? 1;
+        const lines = sentinelContents.get(sentinel.file) ?? [];
+        for (let i = 0; i < count; i += 1) lines.push(sentinel.expect);
+        sentinelContents.set(sentinel.file, lines);
+      }
+      for (const [relFile, lines] of sentinelContents) {
+        const fullPath = path.join(runtime, ...relFile.split('/'));
+        fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+        fs.writeFileSync(fullPath, `${lines.join('\n')}\n`);
+      }
       fs.writeFileSync(path.join(runtime, 'runtime-build-info.json'), JSON.stringify({
-        target, dshVersion: dsh.version, pnpmVersion: dsh.pnpm, patchHash: 'none', builderVersion: 4,
+        target,
+        dshVersion: dsh.version,
+        pnpmVersion: dsh.pnpm,
+        patchHash: hashPatchDir(copiedPatches),
+        builderVersion: BUILDER_VERSION,
       }));
       const manifest = path.join(runtime, 'package.json');
       fs.writeFileSync(manifest, JSON.stringify({ name: dsh.npm, version: dsh.version }));

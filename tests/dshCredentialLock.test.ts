@@ -10,7 +10,8 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { DSH_PROFILE_DIR_NAME } from '../src/shared/dshEngine/hostConstants';
 
 const fromTest = createRequire(import.meta.url);
-const helper = fromTest.resolve('../scripts/dsh-patches/0.2.2-rc.5/credential-lock.mjs');
+const { dsh } = fromTest('../package.json') as { dsh: { version: string } };
+const helper = fromTest.resolve(`../scripts/dsh-patches/${dsh.version}/credential-lock.mjs`);
 const {
   isLobsterCredentialFile,
   publishCredentialLock,

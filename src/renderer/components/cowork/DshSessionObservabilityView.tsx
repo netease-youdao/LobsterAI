@@ -1,10 +1,10 @@
 import { ArrowPathIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 
-import { dshHostService } from '@/services/dshHost';
 import { i18nService } from '@/services/i18n';
 
 import { DSH_ECOSYSTEM_PARTITION } from '../../../shared/dshEngine/hostConstants';
+import { useDshEmbedUrl } from '../dsh/useDshEmbedUrl';
 import {
   buildDshSessionViewHash,
   buildDshSessionViewUrl,
@@ -47,16 +47,11 @@ export const DshSessionObservabilityView: React.FC<DshSessionObservabilityViewPr
   const language: 'zh' | 'en' = i18nService.getLanguage() === 'en' ? 'en' : 'zh';
 
   const [effectiveTheme, setEffectiveTheme] = useState<'light' | 'dark'>(readDocumentTheme);
-  const [initialWebviewUrl, setInitialWebviewUrl] = useState<string | null>(null);
-  const [webviewMountKey, setWebviewMountKey] = useState(0);
-  const [isLoadingUrl, setIsLoadingUrl] = useState(true);
   const [isWebviewReady, setIsWebviewReady] = useState(false);
   const [isEmbedReady, setIsEmbedReady] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
 
   const webviewRef = useRef<DshSessionWebviewElement | null>(null);
   const [webviewNode, setWebviewNode] = useState<DshSessionWebviewElement | null>(null);
-  const latestOriginRef = useRef<string | null>(null);
   const latestTargetRef = useRef({
     sessionId: dshSessionId,
     view,
@@ -83,51 +78,8 @@ export const DshSessionObservabilityView: React.FC<DshSessionObservabilityViewPr
     return () => observer.disconnect();
   }, []);
 
-  const fetchAuthenticatedUrl = useCallback(async (forceRemount = false) => {
-    setIsLoadingUrl(true);
-    setLoadError(null);
-    try {
-      const res = await dshHostService.getWebUrl();
-      if (!res?.ok || !res.url) {
-        setLoadError(res?.error || t('dshPluginsEmbeddedHostUnavailable'));
-        setInitialWebviewUrl(null);
-        return;
-      }
-      let nextOrigin: string | null = null;
-      try {
-        nextOrigin = new URL(res.url).origin;
-      } catch {
-        nextOrigin = null;
-      }
-      const originChanged = !latestOriginRef.current || latestOriginRef.current !== nextOrigin;
-      if (originChanged || forceRemount || !initialWebviewUrl) {
-        latestOriginRef.current = nextOrigin;
-        setIsWebviewReady(false);
-        setIsEmbedReady(false);
-        const { sessionId, view: targetView, theme, language: lang } = latestTargetRef.current;
-        setInitialWebviewUrl(
-          buildDshSessionViewUrl(res.url, {
-            sessionId,
-            view: targetView,
-            theme,
-            language: lang,
-          }),
-        );
-        setWebviewMountKey((prev) => prev + 1);
-      }
-    } catch (error) {
-      setLoadError(error instanceof Error ? error.message : String(error));
-      setInitialWebviewUrl(null);
-    } finally {
-      setIsLoadingUrl(false);
-    }
-  }, [initialWebviewUrl]);
-
-  useEffect(() => {
-    void fetchAuthenticatedUrl(false);
-    // Run on initial mount; subsequent view/session/theme/lang changes update hash in-place.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const { initialWebviewUrl, webviewMountKey, isLoadingUrl, loadError, setLoadError, fetchAuthenticatedUrl } =
+    useDshEmbedUrl(base => buildDshSessionViewUrl(base, latestTargetRef.current));
 
   const handleWebviewRef = useCallback((node: DshSessionWebviewElement | null) => {
     if (webviewRef.current === node) return;
@@ -225,7 +177,7 @@ export const DshSessionObservabilityView: React.FC<DshSessionObservabilityViewPr
       webviewNode.removeEventListener('dom-ready', handleDomReady);
       webviewNode.removeEventListener('did-fail-load', handleFailLoad);
     };
-  }, [syncEmbedHash, webviewNode]);
+  }, [setLoadError, syncEmbedHash, webviewNode]);
 
   // Switch between Trajectory / Stats / sessions / theme / language without reloading the webview.
   useEffect(() => {

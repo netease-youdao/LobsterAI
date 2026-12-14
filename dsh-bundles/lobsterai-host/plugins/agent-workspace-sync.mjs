@@ -79,7 +79,7 @@ export function createAgentWorkspaceSync(ctx, statePath) {
    * `session/list` in DSH Web / `dsh-pocket` serves real titles and accurate
    * timestamps instead of "Untitled" (`未命名`).
    */
-  async function warmColdSessionBatch(ids, { headerById, cache, persistence, sessions }) {
+  async function warmColdSessionBatch(ids, { headerById, cache, sessionData, projections, sessions }) {
     let warmed = 0;
     let failed = 0;
     for (const sessionId of ids) {
@@ -88,29 +88,22 @@ export function createAgentWorkspaceSync(ctx, statePath) {
       if (sessions?.get?.(sessionId) !== undefined) continue;
       const header = headerById.get(sessionId);
       if (!header || header.cwd === undefined || header.origin === 'subagent' || header.parentSession) continue;
-      const existing = cache.cachedSnapshot(header, REQUIRED_LIST_PROJECTION_KEYS);
+      const existing = projections.getProjectionsFromCache(header, REQUIRED_LIST_PROJECTION_KEYS);
       if (hasWarmedListProjections(existing)) {
         warmedSessionIds.add(sessionId);
         continue;
       }
-      let handle;
+      let data;
       try {
-        handle = await persistence.open(sessionId, 'read');
-        const openedHeader = handle.header ?? header;
-        const inheritedEventCount = typeof handle.inheritedEventCount === 'number'
-          ? handle.inheritedEventCount
-          : 0;
-        const read = await handle.read(0);
-        await handle.close();
-        handle = undefined;
-        cache.coldSnapshot(openedHeader, inheritedEventCount, read?.events ?? []);
+        data = await sessionData.open(sessionId, { mode: 'read' });
+        if (disposed || sessions?.get?.(sessionId) !== undefined) continue;
+        if (!await cache.warmColdListProjections(data, REQUIRED_LIST_PROJECTION_KEYS)) continue;
         warmedSessionIds.add(sessionId);
         warmed += 1;
       } catch {
         failed += 1;
-        if (handle) {
-          await handle.close().catch(() => {});
-        }
+      } finally {
+        await data?.close?.().catch(() => {});
       }
     }
     return { warmed, failed };
@@ -118,27 +111,21 @@ export function createAgentWorkspaceSync(ctx, statePath) {
 
   async function collectUncachedWorkspaceSessionIds(registry, knownSessions) {
     const cache = ctx.get('sessionProjectionCache');
+    const sessionData = ctx.get('sessionData');
     const persistence = ctx.get('sessionPersistence');
     const sessions = ctx.get('sessions');
     const projections = ctx.get('sessionProjections');
     if (
-      !cache
-      || typeof cache.cachedSnapshot !== 'function'
-      || typeof cache.coldSnapshot !== 'function'
-      || !persistence
-      || typeof persistence.list !== 'function'
-      || typeof persistence.open !== 'function'
+      typeof cache?.warmColdListProjections !== 'function'
+      || typeof sessionData?.open !== 'function'
+      || typeof persistence?.list !== 'function'
+      || typeof projections?.getProjectionsFromCache !== 'function'
     ) {
       return null;
     }
 
-    if (projections && typeof projections.summaryKeys === 'function') {
-      const registeredKeys = projections.summaryKeys();
-      const ready = REQUIRED_LIST_PROJECTION_KEYS.every((key) => registeredKeys?.has?.(key));
-      if (!ready) {
-        return null;
-      }
-    }
+    const registeredKeys = projections.summaryKeys();
+    if (!REQUIRED_LIST_PROJECTION_KEYS.every((key) => registeredKeys.has(key))) return null;
 
     let snapshots;
     try {
@@ -191,7 +178,7 @@ export function createAgentWorkspaceSync(ctx, statePath) {
       if (sessions?.get?.(id) !== undefined) continue;
       const header = headerById.get(id);
       if (!header || header.cwd === undefined || header.origin === 'subagent' || header.parentSession) continue;
-      const existing = cache.cachedSnapshot(header, REQUIRED_LIST_PROJECTION_KEYS);
+      const existing = projections.getProjectionsFromCache(header, REQUIRED_LIST_PROJECTION_KEYS);
       if (hasWarmedListProjections(existing)) {
         warmedSessionIds.add(id);
         continue;
@@ -199,7 +186,7 @@ export function createAgentWorkspaceSync(ctx, statePath) {
       uncached.push(id);
     }
 
-    return { uncached, headerById, cache, persistence, sessions };
+    return { uncached, headerById, cache, sessionData, projections, sessions };
   }
 
   async function warmColdSessionProjections(registry, knownSessions) {
@@ -453,7 +440,7 @@ export function createAgentWorkspaceSync(ctx, statePath) {
         ctx.logger.warn('[LobsterAgentWorkspaces] Deferred Agent workspace sync failed:', error);
       });
     });
-    ctx.inject(['workspaceRegistry', 'sessionPersistence', 'sessionProjectionCache', 'sessionTitle', 'sessionController'], () => {
+    ctx.inject(['workspaceRegistry', 'sessionPersistence', 'sessionProjectionCache', 'sessionData', 'sessionProjections', 'sessionTitle', 'sessionQuery'], () => {
       const registry = ctx.get('workspaceRegistry');
       if (!registry) return;
       void warmColdSessionProjections(registry, latestKnownSessions).catch(error => {

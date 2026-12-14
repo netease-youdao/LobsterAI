@@ -31,7 +31,8 @@ export function credentialStartupHintKey(message?: string): string | undefined {
     || /credentials-local: [^\r\n]*\.credentials\.yaml is readable beyond its owner/i.test(message)) {
     return 'dshCredentialAccessHint';
   }
-  if (/client-connection: browser-session credential record has an (?:invalid secret|unsupported format)/i.test(message)
+  if (/(?:client-connection|host-authentication-token): browser-session credential record has an (?:invalid secret|unsupported format)/i.test(message)
+    || /Token device credential record [^\r\n]* has an unsupported format/i.test(message)
     || /credentials-local: (?!migrated |ignoring |watcher |reload failed )[^\r\n]*[\\/]\.credentials\.yaml\b/i.test(message)) {
     return 'dshCredentialInvalidHint';
   }

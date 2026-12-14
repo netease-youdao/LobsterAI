@@ -25,6 +25,7 @@ import {
   buildDshEmbeddedPluginUrl,
   getDshPluginPanelKey,
 } from './pluginViewModel';
+import { useDshEmbedUrl } from './useDshEmbedUrl';
 
 interface DshPluginWebviewElement extends HTMLElement {
   reload?: () => void;
@@ -66,11 +67,7 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
   const isWindows = window.electron.platform === 'win32';
 
   const [effectiveTheme, setEffectiveTheme] = useState<'light' | 'dark'>(readDocumentTheme);
-  const [initialWebviewUrl, setInitialWebviewUrl] = useState<string | null>(null);
-  const [webviewMountKey, setWebviewMountKey] = useState(0);
-  const [isLoadingUrl, setIsLoadingUrl] = useState(true);
   const [isWebviewReady, setIsWebviewReady] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
 
   const panelKey = getDshPluginPanelKey(plugin);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
@@ -80,7 +77,6 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
 
   const webviewRef = useRef<DshPluginWebviewElement | null>(null);
   const [webviewNode, setWebviewNode] = useState<DshPluginWebviewElement | null>(null);
-  const latestOriginRef = useRef<string | null>(null);
   const latestTargetRef = useRef({
     panelId: plugin.panelId,
     panelKind: plugin.panelKind,
@@ -109,45 +105,8 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
     return () => observer.disconnect();
   }, []);
 
-  const fetchAuthenticatedUrl = useCallback(async (forceRemount = false) => {
-    setIsLoadingUrl(true);
-    setLoadError(null);
-    try {
-      const res = await dshHostService.getWebUrl();
-      if (!res?.ok || !res.url) {
-        setLoadError(res?.error || t('dshPluginsEmbeddedHostUnavailable'));
-        setInitialWebviewUrl(null);
-        return;
-      }
-      let nextOrigin: string | null = null;
-      try {
-        nextOrigin = new URL(res.url).origin;
-      } catch {
-        nextOrigin = null;
-      }
-      const originChanged = !latestOriginRef.current || latestOriginRef.current !== nextOrigin;
-      if (originChanged || forceRemount || !initialWebviewUrl) {
-        latestOriginRef.current = nextOrigin;
-        setIsWebviewReady(false);
-        const { panelId, panelKind, theme, language: lang } = latestTargetRef.current;
-        setInitialWebviewUrl(
-          buildDshEmbeddedPluginUrl(res.url, { panelId, panelKind, theme, language: lang }),
-        );
-        setWebviewMountKey((prev) => prev + 1);
-      }
-    } catch (error) {
-      setLoadError(error instanceof Error ? error.message : String(error));
-      setInitialWebviewUrl(null);
-    } finally {
-      setIsLoadingUrl(false);
-    }
-  }, [initialWebviewUrl]);
-
-  useEffect(() => {
-    void fetchAuthenticatedUrl(false);
-    // Run on initial mount; subsequent panel/theme/lang changes update hash in-place.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const { initialWebviewUrl, webviewMountKey, isLoadingUrl, loadError, setLoadError, fetchAuthenticatedUrl } =
+    useDshEmbedUrl(base => buildDshEmbeddedPluginUrl(base, latestTargetRef.current));
 
   const handleWebviewRef = useCallback((node: DshPluginWebviewElement | null) => {
     if (webviewRef.current === node) return;
@@ -195,7 +154,7 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
       webviewNode.removeEventListener('dom-ready', handleDomReady);
       webviewNode.removeEventListener('did-fail-load', handleFailLoad);
     };
-  }, [syncEmbedHash, webviewNode]);
+  }, [setLoadError, syncEmbedHash, webviewNode]);
 
   // Switch plugin panel / theme / language instantaneously without reloading the webview.
   useEffect(() => {
