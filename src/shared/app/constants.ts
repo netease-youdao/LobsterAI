@@ -21,8 +21,22 @@ export const WindowIpcChannel = {
 
 export type WindowIpcChannel = (typeof WindowIpcChannel)[keyof typeof WindowIpcChannel];
 
+export const MainWindowZoomAction = {
+  In: 'in',
+  Out: 'out',
+  Reset: 'reset',
+} as const;
+export type MainWindowZoomAction = typeof MainWindowZoomAction[keyof typeof MainWindowZoomAction];
+
+export const WindowZoomSource = {
+  Shortcut: 'shortcut',
+  Wheel: 'wheel',
+} as const;
+export type WindowZoomSource = typeof WindowZoomSource[keyof typeof WindowZoomSource];
+
 export interface WindowZoomChangedPayload {
   zoomFactor: number;
+  source: WindowZoomSource;
 }
 
 /** Settings tabs the main process can open through AppIpcChannel.OpenSettings. */

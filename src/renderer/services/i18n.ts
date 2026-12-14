@@ -1338,6 +1338,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     restartApp: '重新启动',
     sendMessageShortcut: '发送消息',
     shortcutConflict: '快捷键 "{0}" 已被 "{1}" 使用',
+    shortcutReservedForZoom: '此快捷键用于窗口缩放，请换一个组合。',
     shortcutSearchPlaceholder: '搜索快捷键',
     shortcutScopeHint:
       '快捷面板快捷键全局生效；其他快捷键仅在 LobsterAI 窗口获得焦点时生效。快捷键可留空或清除。',
@@ -7753,6 +7754,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     restartApp: 'Restart',
     sendMessageShortcut: 'Send Message',
     shortcutConflict: 'Shortcut "{0}" is already used by "{1}"',
+    shortcutReservedForZoom: 'This shortcut controls window zoom. Choose another shortcut.',
     shortcutSearchPlaceholder: 'Search shortcuts',
     shortcutScopeHint:
       'The quick panel shortcut works globally; other shortcuts require a focused LobsterAI window. Shortcuts can be left unset or cleared.',

@@ -1,3 +1,5 @@
+import { getWindowZoomAction } from '../../common/windowZoomShortcut';
+
 type ParsedShortcut = {
   key: string;
   alt: boolean;
@@ -41,6 +43,7 @@ const keyAliases: Record<string, string> = {
   enter: 'enter',
   space: ' ',
   spacebar: ' ',
+  plus: '+',
   comma: ',',
   period: '.',
   dot: '.',
@@ -67,18 +70,58 @@ const keyAliases: Record<string, string> = {
 
 const normalizeToken = (token: string) => token.trim().toLowerCase();
 
+const tokenizeShortcut = (shortcut: string): string[] => {
+  const value = shortcut.trim();
+  const tokens = value.split('+').map(token => token.trim()).filter(Boolean);
+  // Older recordings used '+' as both the last key and the separator.
+  if (value === '+' || /\+\s*\+$/.test(value)) tokens.push('+');
+  return tokens;
+};
+
 const normalizeKey = (key: string) => {
   if (key === ' ') return ' ';
   const normalized = normalizeToken(key);
   return keyAliases[normalized] ?? normalized;
 };
 
+const shortcutEventKey = (event: KeyboardEvent): string | null => {
+  if (event.getModifierState?.('AltGraph')) return null;
+  // Option+letter can produce a symbol. Record and match the same physical letter in that case.
+  return event.altKey && /^Key[A-Z]$/.test(event.code) ? event.code.slice(3) : event.key;
+};
+
+const recordedKeyNames: Record<string, string> = {
+  ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right',
+  ' ': 'Space', '+': 'Plus', Escape: 'Esc', Enter: 'Enter', Backspace: 'Backspace',
+  Delete: 'Delete', Tab: 'Tab',
+};
+
+export const formatShortcutFromEvent = (
+  event: KeyboardEvent,
+  options: ShortcutPlatformOptions,
+): string | null => {
+  if (['Meta', 'Control', 'Alt', 'Shift'].includes(event.key)) return null;
+  if (!event.metaKey && !event.ctrlKey && !event.altKey) return null;
+  const mainKey = shortcutEventKey(event);
+  if (!mainKey) return null;
+
+  // Keep clipboard, undo, select-all, quit and close shortcuts available to the system.
+  const key = event.key.toLowerCase();
+  if (event.metaKey && ['c', 'v', 'x', 'z', 'y', 'a', 'q', 'w'].includes(key)) return null;
+  if (event.ctrlKey && ['c', 'v', 'x', 'z', 'y', 'a', 'w'].includes(key)) return null;
+
+  const parts: string[] = [];
+  if (event.metaKey) parts.push('Cmd');
+  if (event.ctrlKey) parts.push('Ctrl');
+  if (event.altKey) parts.push(options.isMac ? 'Option' : 'Alt');
+  if (event.shiftKey) parts.push('Shift');
+  parts.push(recordedKeyNames[mainKey] ?? (mainKey.length === 1 ? mainKey.toUpperCase() : mainKey));
+  return parts.join('+');
+};
+
 export const parseShortcut = (shortcut?: string): ParsedShortcut | null => {
   if (!shortcut) return null;
-  const tokens = shortcut
-    .split('+')
-    .map(token => token.trim())
-    .filter(Boolean);
+  const tokens = tokenizeShortcut(shortcut);
 
   if (tokens.length === 0) return null;
 
@@ -121,11 +164,8 @@ export const isTextEditingSafeShortcut = (shortcut?: string): boolean => {
 export const matchesShortcut = (event: KeyboardEvent, shortcut?: string): boolean => {
   const parsed = parseShortcut(shortcut);
   if (!parsed) return false;
-  if (event.getModifierState?.('AltGraph')) return false;
-
-  // Option+letter produces a symbol on macOS; bindings refer to the physical letter.
-  const key = normalizeKey(event.altKey && /^Key[A-Z]$/.test(event.code) ? event.code.slice(3) : event.key);
-  if (key !== parsed.key) return false;
+  const key = shortcutEventKey(event);
+  if (!key || normalizeKey(key) !== parsed.key) return false;
 
   if (event.altKey !== parsed.alt) return false;
   if (event.shiftKey !== parsed.shift) return false;
@@ -165,18 +205,9 @@ const formatKeyForDisplay = (key: string): string => {
   return displayKeyMap[normalized] ?? (normalized.length === 1 ? normalized.toUpperCase() : key);
 };
 
-export const formatShortcutForDisplay = (
-  shortcut?: string,
-  options: ShortcutPlatformOptions = {},
-): string => {
-  if (!shortcut) return '';
-
-  const tokens = shortcut
-    .split('+')
-    .map(token => token.trim())
-    .filter(Boolean);
-
-  const displayTokens = tokens.map((token) => {
+const shortcutDisplayTokens = (shortcut: string | undefined, options: ShortcutPlatformOptions): string[] => {
+  if (!shortcut) return [];
+  return tokenizeShortcut(shortcut).map((token) => {
     const normalized = normalizeToken(token);
     if (commandOrControlAliases.has(normalized)) {
       return options.isMac ? 'Cmd' : 'Ctrl';
@@ -188,25 +219,44 @@ export const formatShortcutForDisplay = (
     if (modifier === 'shift') return 'Shift';
     return formatKeyForDisplay(token);
   });
+};
 
-  return displayTokens.join('+');
+export const formatShortcutForDisplay = (
+  shortcut?: string,
+  options: ShortcutPlatformOptions = {},
+): string => shortcutDisplayTokens(shortcut, options).join('+');
+
+const parsePlatformShortcut = (shortcut: string | undefined, options: ShortcutPlatformOptions) => {
+  const parsed = parseShortcut(shortcut);
+  if (parsed?.commandOrControl) {
+    parsed.ctrl = !options.isMac;
+    parsed.meta = Boolean(options.isMac);
+  }
+  return parsed;
+};
+
+// A saved binding may predate window zoom or come from a different platform.
+export const isWindowZoomShortcut = (shortcut: string, options: ShortcutPlatformOptions): boolean => {
+  const parsed = parsePlatformShortcut(shortcut, options);
+  if (!parsed) return false;
+  return getWindowZoomAction({
+    key: parsed.key, control: parsed.ctrl, meta: parsed.meta, alt: parsed.alt,
+  }, Boolean(options.isMac)) !== null;
 };
 
 export const getShortcutConflictSignature = (
   shortcut?: string,
   options: ShortcutPlatformOptions = {},
 ): string | null => {
-  const parsed = parseShortcut(shortcut);
+  const parsed = parsePlatformShortcut(shortcut, options);
   if (!parsed) return null;
 
-  const ctrl = parsed.commandOrControl ? !options.isMac : parsed.ctrl;
-  const meta = parsed.commandOrControl ? Boolean(options.isMac) : parsed.meta;
   return [
     parsed.key,
     parsed.alt ? 'alt' : '',
     parsed.shift ? 'shift' : '',
-    ctrl ? 'ctrl' : '',
-    meta ? 'meta' : '',
+    parsed.ctrl ? 'ctrl' : '',
+    parsed.meta ? 'meta' : '',
   ].join('|');
 };
 
@@ -222,10 +272,7 @@ export const formatShortcutHint = (
   shortcut?: string,
   options: ShortcutPlatformOptions = {},
 ): string => {
-  const display = formatShortcutForDisplay(shortcut, options);
-  if (!options.isMac || !display) return display;
-  return display
-    .split('+')
-    .map(token => MAC_MODIFIER_GLYPHS[token] ?? token)
-    .join('');
+  const tokens = shortcutDisplayTokens(shortcut, options);
+  if (!options.isMac) return tokens.join('+');
+  return tokens.map(token => MAC_MODIFIER_GLYPHS[token] ?? token).join('');
 };
