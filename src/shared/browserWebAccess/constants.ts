@@ -8,6 +8,7 @@ import {
   type BrowserCredentialUseMode as BrowserCredentialUseModeValue,
 } from '../browserCredentials/constants';
 import type { BrowserPasskeyNotice } from './passkeys';
+import type { XLoginState } from './xLogin';
 
 export const AgentBrowserMcpBindingEnv = 'LOBSTERAI_DESKTOP_BROWSER_BINDING';
 export const AgentBrowserMcpServerName = 'lobster-browser';
@@ -93,6 +94,9 @@ export const BrowserIpc = {
   DismissCredentialLoginStatus: 'openclaw:browser:dismissCredentialLoginStatus',
   ResolveCredentialSavePrompt: 'openclaw:browser:resolveCredentialSavePrompt',
   ResolvePasskey: 'openclaw:browser:resolvePasskey',
+  XLogin: 'openclaw:browser:xLogin',
+  XInput: 'openclaw:browser:xInput',
+  XFrame: 'openclaw:browser:xFrame',
   HostState: 'openclaw:browser:hostState',
 } as const;
 
@@ -144,6 +148,7 @@ export interface AgentBrowserHostState {
   credentialLogin?: BrowserCredentialLoginState;
   credentialSavePrompt?: BrowserCredentialSavePrompt;
   passkey?: BrowserPasskeyNotice;
+  xLogin?: XLoginState;
   error?: string;
 }
 
