@@ -464,6 +464,9 @@ private struct HomeMainContent: View {
                 self.keyboardOverlap(in: geometry) > 0 ? 0 : geometry.safeAreaInsets.bottom
             )
         }
+        .background(Color.clear.preference(key: HomeInteractionActiveKey.self, value:
+            isRecommendationSheetPresented || pendingRecommendationFocus || activeConfigurationPicker != nil ||
+            isAttachmentMenuPresented || activeAttachmentPicker != nil || attachmentErrorMessage != nil))
         .sheet(isPresented: self.$isRecommendationSheetPresented, onDismiss: self.handleRecommendationSheetDismiss) {
             self.recommendationExamplesSheet
         }
@@ -3615,6 +3618,15 @@ private struct VoiceDictationTimer: View {
     }
 }
 
+/// Defer optional launch prompts while a sheet, picker or editor owns the user's attention.
+struct HomeInteractionActiveKey: PreferenceKey {
+    static let defaultValue = false
+
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
 struct TaskComposer: View {
     @Binding var draft: String
     let placeholder: String
@@ -3917,6 +3929,8 @@ struct TaskComposer: View {
         .onDisappear {
             cancelVoiceDictation(reason: "composer_disappeared")
         }
+        .preference(key: HomeInteractionActiveKey.self, value:
+            isTextFocused || isExpanded || isVoiceDictating || isPreparingVoiceInput || voiceInput.userMessage != nil)
         .lobsterAlert(isPresented: voiceErrorPresented) {
             LobsterAlert(
                 title: Text(L10n.source("语音输入不可用")),

@@ -822,6 +822,50 @@ final class RemoteSessionModelsTests: XCTestCase {
         )
     }
 
+    func testRateLimitedSnapshotHonorsServerWaitAndBoundsSilentRetries() {
+        let key = RemoteSnapshotRetryCoordinator.Key(sessionId: "s", generation: 1)
+        let intent = RemoteSnapshotRetryCoordinator.Intent(resubscribe: false, silent: true)
+        var scheduled: [(TimeInterval, () -> Void)] = []
+        var retries: [RemoteSnapshotRetryCoordinator.Intent] = []
+        let coordinator = RemoteSnapshotRetryCoordinator(
+            schedule: { scheduled.append(($0, $1)) }, retry: { _, intent in retries.append(intent) }
+        )
+        for wait in [nil, 12_000, 0] as [Int?] {
+            XCTAssertTrue(coordinator.waitForRateLimit(for: key, retryAfterMs: wait, intent: intent))
+            XCTAssertTrue(coordinator.coalesceIfWaiting(for: key, intent: intent))
+            scheduled.last?.1()
+        }
+        XCTAssertFalse(coordinator.waitForRateLimit(for: key, retryAfterMs: nil, intent: intent))
+        XCTAssertEqual(scheduled.map { $0.0 }, [2, 12, 8])
+        XCTAssertEqual(retries, [intent, intent, intent])
+        coordinator.resetRateLimitBudget()
+        XCTAssertTrue(coordinator.waitForRateLimit(for: key, retryAfterMs: nil, intent: intent))
+        XCTAssertEqual(scheduled.last?.0, 2)
+        XCTAssertTrue(coordinator.coalesceIfWaiting(for: key, intent: .init(preservingHistory: false)))
+        scheduled.last?.1()
+        XCTAssertEqual(retries.last, .init(preservingHistory: false))
+    }
+
+    func testRateLimitedSnapshotDoesNotCarryRetriesIntoNextSession() {
+        var scheduled: [(TimeInterval, () -> Void)] = []
+        var fired: [RemoteSnapshotRetryCoordinator.Key] = []
+        let coordinator = RemoteSnapshotRetryCoordinator(
+            schedule: { scheduled.append(($0, $1)) }, retry: { key, _ in fired.append(key) }
+        )
+        let first = RemoteSnapshotRetryCoordinator.Key(sessionId: "first", generation: 1)
+        let next = RemoteSnapshotRetryCoordinator.Key(sessionId: "second", generation: 2)
+        XCTAssertTrue(coordinator.waitForRateLimit(for: first, retryAfterMs: nil, intent: .init()))
+        scheduled[0].1()
+        XCTAssertTrue(coordinator.waitForRateLimit(for: first, retryAfterMs: nil, intent: .init()))
+        coordinator.cancel()
+        XCTAssertTrue(coordinator.waitForRateLimit(for: next, retryAfterMs: nil, intent: .init()))
+        XCTAssertEqual(scheduled.map { $0.0 }, [2, 4, 2])
+        scheduled[1].1()
+        XCTAssertTrue(coordinator.isWaiting(for: next))
+        scheduled[2].1()
+        XCTAssertEqual(fired, [first, next])
+    }
+
     func testSnapshotSyncingBurstSharesOneServerRetryDeadline() {
         let key = RemoteSnapshotRetryCoordinator.Key(sessionId: "new-session", generation: 1)
         var scheduled: [(TimeInterval, () -> Void)] = []
@@ -3476,6 +3520,57 @@ final class RemoteSessionModelsTests: XCTestCase {
         clock.jobs[1].fire()
         clock.jobs[1].fire()
         XCTAssertEqual(fired, [key])
+    }
+
+    func testDetailRefreshKeepsFallbackUntilCurrentTurnHasAVisibleAnswer() throws {
+        let snapshot = try Self.snapshot()
+        var cache = RemoteSessionCache.projectedSnapshot(snapshot, preservingHistoryFrom: nil, storageEpoch: 0)
+        let run = RemoteSessionRun(runId: "second", status: "succeeded", statusVersion: "2",
+                                   startedAt: nil, finishedAt: nil, error: nil)
+        cache.session = cache.session.replacing(run: run, controlVersion: "2")
+        func item(_ id: String, runId: String = "second", role: String = "assistant",
+                  type: String = "markdown") throws -> RemoteMessageItem {
+            try JSONDecoder().decode(RemoteMessageItem.self, from: Data("""
+            {"messageId":"\(id)","ordinal":"\(id)","revision":"1","runId":"\(runId)",
+             "role":"\(role)","status":"complete","createdAt":"","contentState":"complete",
+             "blocks":[{"type":"\(type)","text":"Done"}],"preview":""}
+            """.utf8))
+        }
+        cache.messages = [try item("1", runId: "first")]
+        XCTAssertFalse(RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: cache))
+        cache.messages.append(try item("2", role: "user"))
+        XCTAssertFalse(RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: cache))
+        cache.messages.append(try item("3", type: "tool_input"))
+        XCTAssertFalse(RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: cache))
+        cache.messages.append(try item("4", role: "tool", type: "tool_output"))
+        XCTAssertFalse(RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: cache))
+        cache.messages.append(try item("5"))
+        XCTAssertTrue(RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: cache))
+        cache.lastAppliedSeq = "9"
+        XCTAssertFalse(RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: cache))
+    }
+
+    func testCompletedTurnCancelsOnlyRoutineRefreshAndKeepsCoalescedHints() {
+        let clock = DetailRefreshClock()
+        let key = RemoteDetailRefreshScheduler.Key(sessionId: "s", generation: 1)
+        var fired = 0
+        let scheduler = clock.scheduler { _ in fired += 1 }
+        scheduler.request(for: key, after: 6, routine: true)
+        scheduler.cancelRoutinePoll()
+        clock.jobs[0].fire()
+        XCTAssertEqual(fired, 0)
+
+        scheduler.request(for: key, after: 6, routine: true)
+        scheduler.request(for: key, after: 10)
+        scheduler.cancelRoutinePoll()
+        clock.jobs.last?.fire()
+        XCTAssertEqual(fired, 1)
+
+        scheduler.request(for: key, after: 10)
+        scheduler.request(for: key, after: 6, routine: true)
+        scheduler.cancelRoutinePoll()
+        clock.jobs.last?.fire()
+        XCTAssertEqual(fired, 2)
     }
 
     func testPartialReadRetryReplacesEarlierRoutineDeadline() {

@@ -1265,6 +1265,7 @@ private struct LobsterAlertView: View {
     @Environment(\.lobsterDuoEnabled) private var duo
     @State private var contentHeight: CGFloat = 0
     let alert: LobsterAlert
+    var headerImage: Image?
     let select: (LobsterAlert.Action) -> Void
 
     var body: some View {
@@ -1278,6 +1279,12 @@ private struct LobsterAlertView: View {
                     .accessibilityHidden(true)
                 ScrollView {
                     VStack(alignment: .leading, spacing: alert.usesCompactLayout ? 16 : 20) {
+                        if let image = headerImage {
+                            image.resizable().scaledToFit()
+                                .frame(width: 64, height: 64)
+                                .frame(maxWidth: .infinity)
+                                .accessibilityHidden(true)
+                        }
                         if let title = alert.title {
                             title.lobsterFont(alert.usesCompactLayout ? .navigationTitle : .sectionTitle)
                                 .foregroundColor(LobsterTheme.Colors.titleText)
@@ -1383,6 +1390,16 @@ private struct LobsterAlertView: View {
         }
     }
 
+}
+
+extension LobsterAlert {
+    /// A non-urgent prompt stays behind system sheets, including during their dismissal.
+    func inlineView(headerImage: Image, dismiss: @escaping () -> Void) -> some View {
+        LobsterAlertView(alert: self, headerImage: headerImage) { action in
+            dismiss()
+            action.perform()
+        }
+    }
 }
 
 private struct LobsterAlertButtonStyle: ButtonStyle {

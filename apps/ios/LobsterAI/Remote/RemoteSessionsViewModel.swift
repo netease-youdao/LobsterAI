@@ -576,7 +576,8 @@ final class RemoteSessionsViewModel: ObservableObject {
         RemoteSyncDiagnostics.record("snapshot_retry_fired")
         self.rebuildSnapshot(
             sessionId: key.sessionId, generation: key.generation,
-            resubscribe: intent.resubscribe, preservingHistory: intent.preservingHistory
+            resubscribe: intent.resubscribe, preservingHistory: intent.preservingHistory,
+            silent: intent.silent
         )
     }
     // In-memory only: cached cursors may have been produced by read-view.
@@ -3210,6 +3211,7 @@ final class RemoteSessionsViewModel: ObservableObject {
     func retryDetail() {
         partialReadBackoff = RemotePartialReadBackoff()
         guard let sessionId = activeSessionId else { return }
+        snapshotRetry.resetRateLimitBudget()
         if isActive, context != nil, isNetworkAvailable {
             errorMessage = nil
             detailErrorCode = nil
@@ -7204,7 +7206,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         }
         if snapshotRetry.coalesceIfWaiting(
             for: .init(sessionId: sessionId, generation: generation),
-            intent: .init(resubscribe: resubscribe, preservingHistory: preservingHistory)
+            intent: .init(resubscribe: resubscribe, preservingHistory: preservingHistory, silent: silent)
         ) {
             clearManualRecheckIfNeeded(sessionId: sessionId, notifyIfStillUnavailable: false)
             RemoteSyncDiagnostics.record("snapshot_retry_coalesced")
@@ -7244,12 +7246,14 @@ final class RemoteSessionsViewModel: ObservableObject {
                 self.finishSnapshotRefresh(sessionId: sessionId, generation: generation, didApplySnapshot: false)
                 return
             }
+            if case .success = result { self.snapshotRetry.resetRateLimitBudget() }
             switch result {
             case .failure(let error):
                 if self.approvalReadySessionId != nil { self.approvalReadySessionId = nil }
                 if self.isLoadingDetail { self.isLoadingDetail = false }
                 self.handleDetailFailure(
-                    error, sessionId: sessionId, preservingHistory: preservingHistory
+                    error, sessionId: sessionId, preservingHistory: preservingHistory,
+                    resubscribe: resubscribe || self.snapshotRefreshQueued
                 )
                 self.finishSnapshotRefresh(
                     sessionId: sessionId, generation: generation, didApplySnapshot: false
@@ -7626,6 +7630,9 @@ final class RemoteSessionsViewModel: ObservableObject {
         } else {
             if didApplySnapshot {
                 areSnapshotDependentReadsSuspended = false
+                if let detail, RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: detail) {
+                    detailRefresh.cancelRoutinePoll()
+                }
                 resumeConversationHistoryIfNeeded()
             }
             if didApplySnapshot, refreshArtifactsAfterSnapshot,
@@ -7690,7 +7697,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         let interval = delay ?? runInterval ?? 6
         detailRefresh.request(
             for: .init(sessionId: sessionId, generation: detailGeneration), after: interval,
-            replacingDeadline: replacingDeadline
+            replacingDeadline: replacingDeadline, routine: delay == nil
         )
     }
 
@@ -8314,8 +8321,25 @@ final class RemoteSessionsViewModel: ObservableObject {
     }
 
     private func handleDetailFailure(
-        _ error: Error, sessionId: String, preservingHistory: Bool
+        _ error: Error, sessionId: String, preservingHistory: Bool, resubscribe: Bool = true
     ) {
+        // A throttled refresh does not invalidate an already displayed conversation.
+        // Keep accepting live events and retry only the read, never the command.
+        if case let RemoteAPIError.server(429, code, _, details) = error,
+           code == 47011 || code == -1,
+           details?.retryable != false,
+           !["mobile_connections", "device_reconnect_cooldown", "device_connection_closing"].contains(details?.limitKind ?? ""),
+           let detail, detail.session.sessionId == sessionId, !detail.messages.isEmpty,
+           !isShowingCachedData, detailSynchronizationState == .ready || detailSynchronizationState == .syncing,
+           snapshotRetry.waitForRateLimit(
+               for: .init(sessionId: sessionId, generation: detailGeneration),
+               retryAfterMs: details?.retryAfterMs,
+               intent: .init(resubscribe: resubscribe, preservingHistory: preservingHistory, silent: true)
+           ) {
+            detailRefresh.cancel()
+            RemoteSyncDiagnostics.record("snapshot_rate_limited retry_after_ms=\(details?.retryAfterMs ?? 0)")
+            return
+        }
         let code: Int?
         let details: RemoteErrorDetails?
         if case let RemoteAPIError.server(_, value, _, context) = error {
