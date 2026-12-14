@@ -1,6 +1,11 @@
 import Foundation
 import os.log
 
+enum RemoteHistoryQuery {
+    static let coverage = URLQueryItem(name: "historyCoverage", value: "1")
+    static let anchor = URLQueryItem(name: "historyAnchor", value: "1")
+}
+
 enum RemoteSessionServiceError: LocalizedError {
     case bootstrapIncomplete
     case invalidIdentifier
@@ -279,7 +284,7 @@ final class RemoteSessionService {
             catalogRequests.cancel()
             catalogIdentity = identity
         }
-        var query = [URLQueryItem(name: "limit", value: String(max(1, min(limit, 100))))]
+        var query = [URLQueryItem(name: "limit", value: String(max(1, min(limit, 100)))), RemoteHistoryQuery.coverage]
         if let deviceId = deviceId, !deviceId.isEmpty { query.append(.init(name: "deviceId", value: deviceId)) }
         if let agentId = agentId, deviceId != nil, !agentId.isEmpty {
             query.append(.init(name: "agentId", value: agentId))
@@ -385,7 +390,7 @@ final class RemoteSessionService {
     ) {
         get(
             path: "/api/remote/v1/devices",
-            query: [.init(name: "kind", value: "desktop"), .init(name: "limit", value: "100")],
+            query: [.init(name: "kind", value: "desktop"), .init(name: "limit", value: "100"), RemoteHistoryQuery.coverage],
             user: user, localDevice: localDevice, completion: completion
         )
     }
@@ -1209,7 +1214,7 @@ final class RemoteSessionService {
         }
         get(
             path: path,
-            query: [.init(name: "messageLimit", value: String(max(1, min(messageLimit, 100))))],
+            query: [.init(name: "messageLimit", value: String(max(1, min(messageLimit, 100)))), RemoteHistoryQuery.anchor],
             user: user, localDevice: localDevice, completion: completion
         )
     }
@@ -1224,7 +1229,8 @@ final class RemoteSessionService {
         guard let encodedId = encoded(sessionId) else {
             completion(.failure(RemoteSessionServiceError.invalidIdentifier)); return
         }
-        var query = [URLQueryItem(name: "messageLimit", value: String(max(1, min(messageLimit, 100))))]
+        var query = [URLQueryItem(name: "messageLimit", value: String(max(1, min(messageLimit, 100)))),
+                     RemoteHistoryQuery.anchor]
         for (name, cursor) in [
             ("beforeCursor", beforeCursor), ("toolsCursor", toolsCursor),
             ("approvalsCursor", approvalsCursor), ("questionsCursor", questionsCursor)
@@ -1247,7 +1253,7 @@ final class RemoteSessionService {
     }
 
     func fetchMessages(
-        sessionId: String, beforeCursor: String?, limit: Int = 50,
+        sessionId: String, beforeCursor: String?, limit: Int = 50, prioritizeHistory: Bool = false,
         user: LoginUser, localDevice: RemoteLocalDeviceIdentity,
         completion: @escaping (Result<RemoteMessagePage, Error>) -> Void
     ) {
@@ -1255,6 +1261,8 @@ final class RemoteSessionService {
             completion(.failure(RemoteSessionServiceError.invalidIdentifier)); return
         }
         var query = [URLQueryItem(name: "limit", value: String(max(1, min(limit, 100))))]
+        query.append(RemoteHistoryQuery.anchor)
+        if prioritizeHistory { query.append(.init(name: "historyPriority", value: "1")) }
         if let cursor = beforeCursor, !cursor.isEmpty { query.append(.init(name: "beforeCursor", value: cursor)) }
         get(path: path, query: query, user: user, localDevice: localDevice, completion: completion)
     }

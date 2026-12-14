@@ -626,6 +626,7 @@ final class RemoteSessionsViewModel: ObservableObject {
     private var historyPageIsCommitting = false
     private var pendingHistoryPage: (() -> Void)?
     private var historyPageInFlight = false
+    private var lastHistoryHint: (session: String, time: Date)?
     private var historyPagination = RemoteHistoryPagination()
     private var historyContinuation: DispatchWorkItem?
     private var isApplyingEvent = false
@@ -3784,6 +3785,25 @@ final class RemoteSessionsViewModel: ObservableObject {
         return status == 403 || details?.reason == "FILE_ACCESS_DENIED"
     }
 
+    /// A best-effort priority hint never advances the event cursor or replaces the visible transcript.
+    func requestEarlierHistory() {
+        guard isActive, isReadForeground, isNetworkAvailable, !isShowingCachedData, !historyPageInFlight,
+              let context, let cache = detail, activeSessionId == cache.session.sessionId,
+              cache.session.historyCoverage?.state == .syncing,
+              connectionStatus(for: cache.session.deviceId) == "online" else { return }
+        let sessionId = cache.session.sessionId
+        if let last = lastHistoryHint, last.session == sessionId, Date().timeIntervalSince(last.time) < 15 { return }
+        lastHistoryHint = (sessionId, Date())
+        let token = sessionReadRequestGate.token
+        let generation = detailGeneration
+        service.fetchMessages(sessionId: sessionId, beforeCursor: nil, limit: 1, prioritizeHistory: true,
+                              user: context.user, localDevice: context.localDevice) { [weak self] _ in
+            guard let self, self.detailGeneration == generation, self.sessionReadRequestGate.isCurrent(token),
+                  self.activeSessionId == sessionId else { return }
+            self.scheduleDetailRefresh(after: 1.5)
+        }
+    }
+
     @discardableResult
     func loadEarlierMessages() -> Bool {
         startEarlierMessageLoad(automatically: false)
@@ -3810,7 +3830,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         os_log("Remote message history request started; automatic=%{public}@ messages=%{public}ld",
                log: AppLog.renderer, type: .info, automatically ? "true" : "false", cache.messages.count)
         service.fetchMessages(
-            sessionId: sessionId, beforeCursor: cursor,
+            sessionId: sessionId, beforeCursor: cursor, prioritizeHistory: !automatically,
             user: context.user, localDevice: context.localDevice
         ) { [weak self] result in
             guard let self, self.detailGeneration == generation,
@@ -3866,6 +3886,10 @@ final class RemoteSessionsViewModel: ObservableObject {
             guard let self else { return }
             let delay: TimeInterval?
             if published {
+                if page.orderChanged == true {
+                    // Continue before the signed anchor. Reconcile insertions above it without discarding loaded pages.
+                    self.scheduleDetailRefresh(after: 1.5)
+                }
                 let more = self.historyPagination.didLoad(cursor: cursor, next: page.beforeCursor)
                 delay = more ? 0.05 : nil
                 if self.historyPagination.isBlocked {

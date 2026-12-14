@@ -54,6 +54,7 @@ import { RemoteDisplaySnapshot } from './remoteDisplaySnapshot';
 import { remoteFileDiagnostic } from './remoteFileDiagnostics';
 import { RemoteFileSync, type RemoteFileSyncDependencies } from './remoteFileSync';
 import { RemoteHistoryJob } from './remoteHistoryJob';
+import { HistoryProtocol } from './remoteHistoryProtocol';
 import { ImportPartEncodingVersion, importSnapshotJson } from './remoteImportPartEncoding';
 import { LEGACY_IMPORT_TAKEOVER_ARCHIVE_PREFIX, RemoteImportSnapshotError, RemoteImportSnapshots } from './remoteImportSnapshots';
 import type { ImportPartIndex } from './remoteImportSnapshotWorker';
@@ -712,6 +713,7 @@ export class RemoteBridge {
       availabilityScope: activeTargetId && this.registration && enabled && !this.syncPaused() && !this.deps.store.needsSecurityRecovery()
         ? `${activeTargetId}:${this.owner.userId}:${this.owner.scopeKey}:${this.registration.deviceId}` : null,
       historySupported: this.capabilitySnapshot?.capabilities?.includes('sync_recovery_v3') === true,
+      coverageSupported: this.capabilitySnapshot?.capabilities?.includes(HistoryProtocol.Capability) === true,
       settingsKey: this.settingsKey(), controlsKey: this.controlKey(), nameKey: this.nameKey(), catalogFailureKey: this.catalogFailureKey() };
   }
   requestDisplaySnapshot(): void {
@@ -1694,6 +1696,7 @@ export class RemoteBridge {
       headers[REMOTE_SYNC_REQUEST_ID_HEADER] = requestId;
       if (this.capabilitySnapshot?.capabilities?.includes('sync_diagnostics_v1')) headers['X-Remote-Sync-Diagnostics'] = '1';
       // Capability discovery always uses v1 so an older server can negotiate safely.
+      if (pathname === '/capabilities') headers[HistoryProtocol.Header] = HistoryProtocol.Capability;
       if (pathname !== '/capabilities' && this.projectionVersion > 1) headers['X-Remote-Projection-Version'] = String(this.projectionVersion);
       if ((version === 2 && /\/devices\/[^/]+\/input-preparations(?:\?|$)/u.test(pathname)
         || version === 4 && /\/devices\/[^/]+\/commands\/unresolved(?:\?|$)/u.test(pathname)) && this.generation)
@@ -2217,6 +2220,9 @@ export class RemoteBridge {
     const url = new URL(ticket.wsUrl);
     const apiBase = new URL(this.deps.getApiBaseUrl());
     if (url.protocol !== 'wss:' || url.host !== apiBase.host || !url.pathname.startsWith('/api/remote/v1/')) throw new Error('Remote ticket URL origin is not trusted');
+    if (this.capabilitySnapshot?.capabilities?.includes(HistoryProtocol.Capability)) {
+      url.searchParams.set(HistoryProtocol.CoverageParam, HistoryProtocol.Version);
+    }
     const connectStartedAt = performance.now();
     let socketOpened = false;
     let connectedAt: number | null = null;
@@ -2331,6 +2337,7 @@ export class RemoteBridge {
           void this.connections.query().catch((): void => undefined);
         }
         else if (frame.type === RemoteDeletion.Available || frame.type === RemoteDeletion.Changed) { this.deletions?.wake(); this.startDeletionSync(); }
+        else if (frame.type === HistoryProtocol.Priority) this.availability.prioritizeHistory(frame.sessionId);
         else if (frame.type === 'commands.available' || frame.type === 'access.requested') { this.commandPollAt = 0; this.schedule(0); }
         else if (frame.type === 'input.preparations.available') { this.inputPollAt = 0; this.inputRetryAt = 0; this.schedule(0); }
         else if (frame.type === 'input.preparation.updated') { this.inputPollAt = 0; this.schedule(0); }

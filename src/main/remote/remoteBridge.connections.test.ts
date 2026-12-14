@@ -6,6 +6,7 @@ import { RemoteCapability, RemoteConnectionReason, type RemoteOwner } from '../.
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteSyncTarget } from '../../shared/remote/syncTarget';
 import { type InboxEntry, RemoteApiError, RemoteBridge } from './remoteBridge';
+import { HistoryProtocol } from './remoteHistoryProtocol';
 import { RemoteSecurityJournalError } from './remoteSecurityJournal';
 import { RemoteStore } from './remoteStore';
 
@@ -61,6 +62,20 @@ function fixture(managed = true, identified = false) {
 afterEach(() => { for (const clean of dispose.splice(0).reverse()) clean(); vi.unstubAllGlobals(); });
 
 describe('device connection management bridge', () => {
+  it.each([false, true])('opts the socket into history hints only when negotiated (%s)', async (supported) => {
+    const { bridge, store, deps } = fixture();
+    store.put('settings:10001:personal', { enabled: true, name: 'Desktop', workspaces: [], settingsVersion: '1' });
+    bridge.capabilitySnapshot = { capabilities: supported ? [HistoryProtocol.Capability] : [] };
+    const createSocket = vi.fn((_url: string) => ({ addEventListener: vi.fn(), close: vi.fn() }));
+    Object.assign(deps, { createSocket });
+    vi.spyOn(bridge, 'api').mockResolvedValue({ wsUrl: 'wss://example.com/api/remote/v1/socket?ticket=abc' });
+    await bridge.connect();
+    expect(createSocket).toHaveBeenCalledOnce();
+    const url = new URL(createSocket.mock.calls[0][0]);
+    expect(url.searchParams.get('ticket')).toBe('abc');
+    expect(url.searchParams.get(HistoryProtocol.CoverageParam)).toBe(supported ? HistoryProtocol.Version : null);
+  });
+
   it('discovers v2 and lists other connections with the local switch off, without opening a socket', async () => {
     const { bridge, store, request } = fixture();
     store.put('settings:10001:personal', { enabled: false, name: 'Desktop', workspaces: [], settingsVersion: '1' });
@@ -69,6 +84,8 @@ describe('device connection management bridge', () => {
     expect(request.mock.calls.map(([, path]) => path)).toEqual([
       '/api/remote/v1/capabilities', '/api/remote/v2/devices/register', '/api/remote/v2/device-connections',
     ]);
+    expect(request.mock.calls[0][2].headers).toMatchObject({ [HistoryProtocol.Header]: HistoryProtocol.Capability });
+    expect(request.mock.calls[1][2].headers).not.toHaveProperty(HistoryProtocol.Header);
     expect(request.mock.calls[2][2].headers).toMatchObject({ 'X-Remote-Device-Credential': 'desktop.private-key' });
     expect(bridge.state()).toMatchObject({ enabled: false, connected: false, deviceConnectionManagementSupported: true });
     expect(JSON.stringify(result)).not.toContain('private-key');

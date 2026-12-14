@@ -241,6 +241,78 @@ struct RemoteInputModel: Codable, Equatable {
     let thinkingLevel: String?
 }
 
+/// Evidence belongs to the server snapshot it describes, independently of control readiness and pagination.
+struct RemoteHistoryCoverage: Codable, Equatable {
+    enum State: String, Codable { case unknown, syncing, paused, partial, blocked, verified }
+    let state: State
+    let readSeq: String?
+    let verifiedThrough: String?
+    let manifestVersion: String?
+    let messages: String?
+    let tools: String?
+    let confirmedMessages: String?
+    let confirmedTools: String?
+    let desktopOnlyCount: String?
+    let gapCount: String?
+    let lastProgressAt: String?
+    let reasonCode: String?
+    let inventoryComplete: Bool?
+
+    private func number(_ raw: String?) -> Int? {
+        guard let raw, raw.utf8.count <= 10, let n = Int(raw),
+              n >= 0, n <= Int(Int32.max), String(n) == raw else { return nil }
+        return n
+    }
+
+    var isVerified: Bool {
+        guard state == .verified, inventoryComplete == true,
+              let sequence = readSeq, let read = Int64(sequence), read >= 0, String(read) == sequence,
+              let version = manifestVersion, version.utf8.count == 64,
+              version.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              let through = verifiedThrough, let cutoff = Int64(through), cutoff >= 0, String(cutoff) == through,
+              let total = number(messages), let toolTotal = number(tools),
+              number(confirmedMessages) == total, number(confirmedTools) == toolTotal,
+              number(gapCount) == 0, number(desktopOnlyCount) == 0 else { return false }
+        return true
+    }
+
+    func requiresEarlierRead(appliedSeq: String, loaded: Int) -> Bool {
+        guard isVerified, readSeq == appliedSeq, let total = number(messages) else { return false }
+        return loaded < total
+    }
+
+    func status(offline: Bool) -> String? {
+        switch state {
+        case .unknown, .verified: return nil
+        case .paused: return L10n.text("history.progress.paused")
+        case .blocked: return L10n.text("history.progress.blocked")
+        case .partial:
+            if let count = number(desktopOnlyCount), count > 0, number(gapCount) == 0 {
+                return L10n.text("history.progress.desktopOnly", count)
+            }
+            return L10n.text("history.progress.partial")
+        case .syncing:
+            if offline { return L10n.text("history.progress.paused") }
+            if inventoryComplete == true, let done = number(confirmedMessages), let total = number(messages),
+               total > 0, done <= total {
+                return L10n.text("history.progress.messages", done, total)
+            }
+            return L10n.text("history.progress.preparing")
+        }
+    }
+
+    func readingLabel(hasEarlierPage: Bool, loading: Bool, offline: Bool, currentRead: Bool,
+                      appliedSeq: String, loaded: Int) -> String? {
+        if loading { return L10n.text("history.progress.loading") }
+        if let text = status(offline: offline) { return text }
+        if hasEarlierPage { return nil }
+        if currentRead, isVerified, readSeq == appliedSeq, let count = number(messages), loaded == count {
+            return L10n.text("history.progress.beginning")
+        }
+        return L10n.text("history.progress.available")
+    }
+}
+
 struct RemoteSessionSummary: Codable, Equatable, Identifiable {
     let sessionId: String
     let deviceId: String
@@ -278,6 +350,7 @@ struct RemoteSessionSummary: Codable, Equatable, Identifiable {
         title.isEmpty ? L10n.source("未命名会话") : title
     }
     var taskUsage: RemoteTaskUsage? = nil
+    var historyCoverage: RemoteHistoryCoverage? = nil
 
     var id: String { sessionId }
     var statusPresentation: RemoteSessionStatusPresentation? {
@@ -295,7 +368,7 @@ struct RemoteSessionSummary: Codable, Equatable, Identifiable {
 // caches omitted nil fields; they remain unknown until an authoritative refresh.
 extension RemoteSessionSummary {
     private enum CodingKeys: String, CodingKey {
-        case sessionId, deviceId, deviceName, deviceHostName, deviceInstanceLabel, devicePlatform, deviceAppVersion, deviceMetadataVersion, title, origin, workspaceId, preview, createdAt, updatedAt, localStatus, controlVersion, inputVersion, inputModel, latestSeq, syncStatus, syncedAt, run, summaryTruncated, agent, deletionGuard, taskUsage, isForked
+        case sessionId, deviceId, deviceName, deviceHostName, deviceInstanceLabel, devicePlatform, deviceAppVersion, deviceMetadataVersion, title, origin, workspaceId, preview, createdAt, updatedAt, localStatus, controlVersion, inputVersion, inputModel, latestSeq, syncStatus, syncedAt, run, summaryTruncated, agent, deletionGuard, taskUsage, isForked, historyCoverage
     }
 
     init(from decoder: Decoder) throws {
@@ -338,6 +411,7 @@ extension RemoteSessionSummary {
         agent = try values.decodeIfPresent(RemoteAgentSummary.self, forKey: .agent)
         deletionGuard = try values.decodeIfPresent(RemoteSessionDeletionGuard.self, forKey: .deletionGuard)
         taskUsage = (try? values.decodeIfPresent(RemoteTaskUsage.self, forKey: .taskUsage))?.validated
+        historyCoverage = try? values.decodeIfPresent(RemoteHistoryCoverage.self, forKey: .historyCoverage)
         hasExplicitNullRun = try values.contains(.run) && values.decodeNil(forKey: .run)
     }
 
@@ -370,6 +444,7 @@ extension RemoteSessionSummary {
         try values.encodeIfPresent(deletionGuard, forKey: .deletionGuard)
         try values.encode(isForked, forKey: .isForked)
         try values.encodeIfPresent(taskUsage, forKey: .taskUsage)
+        try values.encodeIfPresent(historyCoverage, forKey: .historyCoverage)
         if run == nil, hasExplicitNullRun { try values.encodeNil(forKey: .run) }
     }
 }
@@ -3409,6 +3484,8 @@ enum RemoteDetailRefreshPolicy {
             || RemoteDecimalString.compare(summary.controlVersion, cache.session.controlVersion) == .orderedDescending {
             return true
         }
+        if summary.latestSeq == cache.lastAppliedSeq, summary.historyCoverage != cache.session.historyCoverage,
+           summary.historyCoverage != nil { return true }
         guard RemoteDecimalString.compare(summary.controlVersion, cache.session.controlVersion) == .orderedSame,
               let run = summary.run else { return false }
         guard let current = cache.session.run else {
@@ -5597,6 +5674,7 @@ enum RemoteApprovalControlPolicy {
 }
 
 struct RemoteMessagePage: Decodable, Equatable {
+    var orderChanged: Bool? = nil
     let items: [RemoteMessageItem]
     let beforeCursor: String?
     let readSeq: String
@@ -6294,9 +6372,12 @@ extension RemoteSessionCache {
               session.deviceId == previous.session.deviceId,
               messagesBeforeCursor?.isEmpty == false,
               RemoteDecimalString.compare(lastAppliedSeq, previous.lastAppliedSeq) != .orderedAscending else { return }
-        guard let boundary = messages.min(by: {
-            RemoteDecimalString.compare($0.displayOrdinal, $1.displayOrdinal) == .orderedAscending
-        }) else {
+        // The signed page cursor orders ties by ID, independently of the conversation's visual role order.
+        func precedes(_ left: RemoteMessageItem, _ right: RemoteMessageItem) -> Bool {
+            let order = RemoteDecimalString.compare(left.displayOrdinal, right.displayOrdinal)
+            return order == .orderedAscending || (order == .orderedSame && left.id < right.id)
+        }
+        guard let boundary = messages.min(by: precedes) else {
             // An empty sparse page with a cursor is not an authoritative empty
             // conversation. Keep displaying history while traversing that cursor.
             messages = previous.messages
@@ -6307,8 +6388,7 @@ extension RemoteSessionCache {
         let overlaps = previous.messages.contains(where: { $0.id == boundary.id })
         let incomingIDs = Set(messages.map(\.id))
         let retained = previous.messages.filter {
-            incomingIDs.contains($0.id) ||
-                RemoteDecimalString.compare($0.displayOrdinal, boundary.displayOrdinal) == .orderedAscending
+            incomingIDs.contains($0.id) || precedes($0, boundary)
         }
         messageTombstones = previous.messageTombstones
         let incoming = messages.filter { item in
@@ -6324,8 +6404,13 @@ extension RemoteSessionCache {
             preferIncomingOnSameRevision: true
         )
         tools = RemoteSessionMerge.tools(previous.tools, incoming: tools)
-        // nil also carries information: the user already reached the beginning.
-        if overlaps { messagesBeforeCursor = previous.messagesBeforeCursor }
+        // A nil cursor only described what was available at the time. Once new history is confirmed,
+        // walk from the fresh window to fill holes between previously loaded pages.
+        let missingEarlier = session.historyCoverage?.requiresEarlierRead(appliedSeq: lastAppliedSeq, loaded: messages.count) == true
+        let changed = previous.session.historyCoverage?.manifestVersion != session.historyCoverage?.manifestVersion
+        if overlaps && !(missingEarlier && (changed || previous.messagesBeforeCursor == nil)) {
+            messagesBeforeCursor = previous.messagesBeforeCursor
+        }
     }
 }
 
@@ -6659,6 +6744,12 @@ extension RemoteSessionSummary {
         }
         let latestSeq = RemoteDecimalString.compare(self.latestSeq, incoming.latestSeq) == .orderedDescending
             ? self.latestSeq : incoming.latestSeq
+        var history = latestSeq == incoming.latestSeq ? incoming.historyCoverage : historyCoverage
+        if self.latestSeq == incoming.latestSeq, let current = historyCoverage, let next = incoming.historyCoverage,
+           let before = current.lastProgressAt.flatMap(RemoteCommandDate.date),
+           let after = next.lastProgressAt.flatMap(RemoteCommandDate.date), before > after {
+            history = current
+        }
         return RemoteSessionSummary(
             sessionId: content.sessionId, deviceId: content.deviceId, deviceName: device.deviceName,
             deviceHostName: device.deviceHostName, deviceInstanceLabel: device.deviceInstanceLabel,
@@ -6672,7 +6763,8 @@ extension RemoteSessionSummary {
             summaryTruncated: content.summaryTruncated,
             agent: RemoteAgentSummary.newer(agent, incoming: incoming.agent),
             deletionGuard: content.deletionGuard, hasExplicitNullRun: content.hasExplicitNullRun,
-            isForked: content.isForked, taskUsage: RemoteTaskUsage.newer(taskUsage, incoming.taskUsage)
+            isForked: content.isForked, taskUsage: RemoteTaskUsage.newer(taskUsage, incoming.taskUsage),
+            historyCoverage: history
         )
     }
 
@@ -6686,7 +6778,8 @@ extension RemoteSessionSummary {
             localStatus: localStatus, controlVersion: controlVersion, inputVersion: inputVersion,
             inputModel: inputModel, latestSeq: latestSeq,
             syncStatus: syncStatus, syncedAt: syncedAt, run: run, summaryTruncated: summaryTruncated,
-            agent: agent, deletionGuard: deletionGuard, isForked: isForked, taskUsage: taskUsage
+            agent: agent, deletionGuard: deletionGuard, hasExplicitNullRun: false, isForked: isForked,
+            taskUsage: taskUsage, historyCoverage: historyCoverage
         )
     }
 
@@ -6719,6 +6812,7 @@ extension RemoteSessionSummary {
             && deletionGuard == other.deletionGuard
             && hasExplicitNullRun == other.hasExplicitNullRun
             && taskUsage == other.taskUsage
+            && historyCoverage == other.historyCoverage
     }
 }
 

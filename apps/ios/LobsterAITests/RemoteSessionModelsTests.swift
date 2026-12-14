@@ -1634,6 +1634,75 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertTrue(RemoteActivityPresentation.awaitsUpdate(hasPendingInput: false, runStatus: "running", hasStreaming: false))
     }
 
+    func testHistoryCoverageIsAdvisoryAndDoesNotAdvanceReadOrControlState() throws {
+        let original = try Self.snapshot().session
+        var dto = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
+        var proof: [String: Any] = [
+            "state": "verified", "readSeq": original.latestSeq, "verifiedThrough": "9007199254740993",
+            "manifestVersion": String(repeating: "a", count: 64), "inventoryComplete": true,
+            "messages": "120", "tools": "2", "confirmedMessages": "120", "confirmedTools": "2",
+            "gapCount": "0", "desktopOnlyCount": "0"
+        ]
+        func decode() throws -> RemoteSessionSummary {
+            dto["historyCoverage"] = proof
+            return try JSONDecoder().decode(RemoteSessionSummary.self, from: JSONSerialization.data(withJSONObject: dto))
+        }
+        let verified = try decode()
+        XCTAssertEqual(verified.latestSeq, original.latestSeq)
+        XCTAssertEqual(verified.controlVersion, original.controlVersion)
+        XCTAssertNotEqual(original, verified)
+        XCTAssertFalse(original.hasSameContent(as: verified))
+        let coverage = try XCTUnwrap(verified.historyCoverage)
+        XCTAssertTrue(coverage.isVerified)
+        let stored = try JSONDecoder().decode(RemoteSessionSummary.self, from: JSONEncoder().encode(verified))
+        XCTAssertEqual(stored.historyCoverage, coverage)
+        XCTAssertEqual(original.merged(with: verified).historyCoverage, coverage)
+        func label(_ count: Int, seq: String, current: Bool = true, earlier: Bool = false) -> String? {
+            coverage.readingLabel(hasEarlierPage: earlier, loading: false, offline: false,
+                                  currentRead: current, appliedSeq: seq, loaded: count)
+        }
+        XCTAssertEqual(label(120, seq: verified.latestSeq), L10n.text("history.progress.beginning"))
+        XCTAssertNil(label(120, seq: verified.latestSeq, earlier: true))
+        XCTAssertEqual(label(119, seq: verified.latestSeq), L10n.text("history.progress.available"))
+        XCTAssertEqual(label(120, seq: "newer"), L10n.text("history.progress.available"))
+        XCTAssertEqual(label(120, seq: verified.latestSeq, current: false), L10n.text("history.progress.available"))
+        XCTAssertEqual(label(121, seq: verified.latestSeq), L10n.text("history.progress.available"))
+        proof["readSeq"] = "not-a-version"
+        XCTAssertFalse(try XCTUnwrap(decode().historyCoverage).isVerified)
+        proof["readSeq"] = original.latestSeq
+        proof["lastProgressAt"] = "2026-12-12T10:02:00Z"
+        let latest = try decode()
+        proof["lastProgressAt"] = "2026-12-12T10:01:00Z"
+        proof["state"] = "syncing"
+        XCTAssertEqual(try latest.merged(with: decode()).historyCoverage, latest.historyCoverage)
+        proof["state"] = "verified"
+        proof["confirmedMessages"] = "119"
+        XCTAssertFalse(try XCTUnwrap(decode().historyCoverage).isVerified)
+        proof["confirmedMessages"] = "120"
+        proof["desktopOnlyCount"] = "1"
+        XCTAssertFalse(try XCTUnwrap(decode().historyCoverage).isVerified)
+        proof["state"] = "future"
+        XCTAssertNil(try decode().historyCoverage)
+        proof["state"] = "partial"
+        proof["messages"] = [1]
+        XCTAssertNil(try decode().historyCoverage)
+    }
+
+    func testHistoryStatusOnlyReportsRatiosForClosedInventories() throws {
+        var dto: [String: Any] = ["state": "syncing", "messages": "120", "confirmedMessages": "92"]
+        func coverage() throws -> RemoteHistoryCoverage {
+            try JSONDecoder().decode(RemoteHistoryCoverage.self, from: JSONSerialization.data(withJSONObject: dto))
+        }
+        XCTAssertEqual(try coverage().status(offline: false), L10n.text("history.progress.preparing"))
+        dto["inventoryComplete"] = true
+        XCTAssertEqual(try coverage().status(offline: false), L10n.text("history.progress.messages", 92, 120))
+        XCTAssertEqual(try coverage().status(offline: true), L10n.text("history.progress.paused"))
+        dto["confirmedMessages"] = "121"
+        XCTAssertEqual(try coverage().status(offline: false), L10n.text("history.progress.preparing"))
+        dto["state"] = "blocked"
+        XCTAssertEqual(try coverage().status(offline: false), L10n.text("history.progress.blocked"))
+    }
+
     private func statusSummary(localStatus: String? = "completed", run: Any? = NSNull(),
                                controlVersion: String = "1") throws -> RemoteSessionSummary {
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(Self.snapshot().session)) as? [String: Any])
@@ -1784,6 +1853,8 @@ final class RemoteSessionModelsTests: XCTestCase {
         let encoded = try JSONEncoder().encode(summary)
         let original = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         var expected = original
+        // The cache keeps this marker even for a non-fork, so literal title prefixes survive a round trip.
+        expected["isForked"] = false
         // Existing synthesized Run encoding omits nil optionals.
         var run = try XCTUnwrap(expected["run"] as? [String: Any])
         run.removeValue(forKey: "finishedAt"); run.removeValue(forKey: "error")

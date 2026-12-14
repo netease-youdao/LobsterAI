@@ -11,8 +11,9 @@ final class RemoteDeviceServiceTests: XCTestCase {
         var requestCount = 0
         RemoteURLProtocolStub.install { request in
             requestCount += 1
-            let cursor = URLComponents(url: try XCTUnwrap(request.url), resolvingAgainstBaseURL: false)?
-                .queryItems?.first(where: { $0.name == "cursor" })?.value
+            let fields = URLComponents(url: try XCTUnwrap(request.url), resolvingAgainstBaseURL: false)?.queryItems ?? []
+            XCTAssertTrue(fields.contains(URLQueryItem(name: "historyCoverage", value: "1")))
+            let cursor = fields.first(where: { $0.name == "cursor" })?.value
             if cursor == nil {
                 return .init(statusCode: 200, data: RemoteTestFixture.listJSON(
                     items: [RemoteTestFixture.deviceJSON(id: "desktop-1")],
