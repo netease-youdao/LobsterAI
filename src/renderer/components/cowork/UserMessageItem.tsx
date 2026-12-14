@@ -8,7 +8,6 @@ import {
   type CoworkImageAttachmentPreview,
   isBrowserAnnotationTransportImage,
 } from '../../../shared/cowork/imageAttachments';
-import { expandPastedTextBlocks } from '../../../shared/cowork/pastedText';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import type { InstalledKitRecord, KitReference } from '../../../shared/kit/constants';
 import { getImConnectorChatChip, matchesBundledConnectorExample } from '../../data/mcpRegistry';
@@ -16,7 +15,7 @@ import { readDurableImageDataUrl } from '../../services/attachmentIntake';
 import { i18nService } from '../../services/i18n';
 import { useImageEditSnapshots } from '../../services/imageEditSnapshots';
 import { buildKitReferences } from '../../services/kitCapability';
-import { copyMessageToClipboard, type MessageImageSource } from '../../services/messageClipboard';
+import { copyMessageToClipboard, type MessageImageSource, resolveMessageCopyText } from '../../services/messageClipboard';
 import { resolveLocalizedText, skillService } from '../../services/skill';
 import type { CoworkImageAttachment, CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
 import type { MarketplaceKit } from '../../types/kit';
@@ -62,23 +61,24 @@ import { resolveUserMessageImagePreviewSource } from './userMessageImagePreview'
 // ── CopyButton (local) ──────────────────────────────────────────────────────
 
 const CopyButton: React.FC<{
-  content: string;
+  message: CoworkMessage;
   images: MessageImageSource[];
-  onCopy?: (result: 'success' | 'failed') => void;
+  onCopy?: (result: 'success' | 'failed', copiedLength: number) => void;
   visible: boolean;
-}> = ({ content, images, onCopy, visible }) => {
+}> = ({ message, images, onCopy, visible }) => {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async (e: React.MouseEvent) => {
     e.stopPropagation();
+    const content = await resolveMessageCopyText(message, i18nService.t('inputFileLabel'));
     const copiedToClipboard = await copyMessageToClipboard(content, images);
     if (copiedToClipboard) {
-      onCopy?.('success');
+      onCopy?.('success', content.length);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
       return;
     }
-    onCopy?.('failed');
+    onCopy?.('failed', content.length);
     window.electron?.log?.fromRenderer?.(
       'warn',
       'UserMessageItem',
@@ -317,7 +317,6 @@ const UserMessageItem: React.FC<{
     () => getUserMessageDisplayParts(message.content || '', metadata),
     [message.content, metadata],
   );
-  const copyContent = useMemo(() => expandPastedTextBlocks(message.content || ''), [message.content]);
 
   const messageSkillIds = Array.isArray(metadata?.skillIds) ? metadata.skillIds : [];
   const messageSkills = messageSkillIds.flatMap((id): { id: string; detail: ContextChipDetail }[] => {
@@ -599,15 +598,15 @@ const UserMessageItem: React.FC<{
                 <div className={messageMetaClassName(isHovered, 'right')} aria-hidden={!isHovered}>
                   <span>{formatMessageDateTime(message.timestamp)}</span>
                   <CopyButton
-                    content={copyContent}
+                    message={message}
                     images={copyImages}
-                    onCopy={(result) => reportConversationMessageAction({
+                    onCopy={(result, copiedLength) => reportConversationMessageAction({
                       actionType: 'copy_message',
                       message,
                       params: {
                         result,
                         copySource: 'user_message',
-                        copiedLength: copyContent.length,
+                        copiedLength,
                         copiedImageCount: copyImages.length,
                       },
                     })}

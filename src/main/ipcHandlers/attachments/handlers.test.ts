@@ -170,6 +170,28 @@ describe('registerAttachmentHandlers', () => {
     });
   });
 
+  test('resolves only existing managed files for messages without original paths', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lobsterai-ipc-file-'));
+    tempDirs.push(dir);
+    const ipc = createMockIpc();
+    registerAttachmentHandlers(ipc as never, {
+      stageService: new CoworkAttachmentStageService(dir),
+      dshHomeDir: dir,
+      clipboard: createClipboard(),
+    });
+    const digest = 'a'.repeat(64);
+    const ref = { attachmentId: `sha256:${digest}`, name: '产品 介绍.docx', bytes: 6 };
+    const fileDir = path.join(dir, 'attachments', 'v1', 'files', 'aa', digest);
+    const filePath = path.join(fileDir, ref.name);
+    await fs.mkdir(fileDir, { recursive: true });
+    await fs.writeFile(filePath, 'report');
+    const channel = AttachmentIpcChannel.ResolveDurableFilePath;
+    expect(await ipc.invoke(channel, ref)).toBe(filePath);
+    expect(await ipc.invoke(channel, { ...ref, name: '../report.docx' })).toBeNull();
+    await fs.unlink(filePath);
+    expect(await ipc.invoke(channel, ref)).toBeNull();
+  });
+
   test('supports StageFromBytes, DiscardStaged, and LRU-cached ReadDurableImage', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lobsterai-ipc-bytes-'));
     tempDirs.push(dir);

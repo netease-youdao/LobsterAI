@@ -49,6 +49,7 @@ import { AttachmentIpcChannel } from '../shared/attachments/constants';
 import type {
   CoworkStagedAttachmentInput,
   DiscardStagedRequest,
+  DshFileAttachmentRef,
   OpenAttachmentPermissionSettingsRequest,
   PickAccessibleFileRequest,
   ReadDurableImageRequest,
@@ -1408,6 +1409,8 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(AttachmentIpcChannel.DiscardStaged, request),
     readDurableImage: (request: ReadDurableImageRequest) =>
       ipcRenderer.invoke(AttachmentIpcChannel.ReadDurableImage, request),
+    resolveDurableFilePath: (ref: DshFileAttachmentRef) =>
+      ipcRenderer.invoke(AttachmentIpcChannel.ResolveDurableFilePath, ref),
     openPermissionSettings: (request: OpenAttachmentPermissionSettingsRequest) =>
       ipcRenderer.invoke(AttachmentIpcChannel.OpenPermissionSettings, request),
     pickAccessibleFile: (request?: PickAccessibleFileRequest) =>

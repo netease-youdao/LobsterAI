@@ -43,6 +43,7 @@ import type {
   AttachmentStageOutcome,
   CoworkStagedAttachmentInput,
   DiscardStagedRequest,
+  DshFileAttachmentRef,
   OpenAttachmentPermissionSettingsRequest,
   OpenAttachmentPermissionSettingsResponse,
   PickAccessibleFileRequest,
@@ -1706,6 +1707,7 @@ interface IElectronAPI {
     stageFromBytes: (request: StageFromBytesRequest) => Promise<AttachmentStageOutcome>;
     discardStaged: (request: DiscardStagedRequest) => Promise<{ success: boolean }>;
     readDurableImage: (request: ReadDurableImageRequest) => Promise<ReadDurableImageResponse>;
+    resolveDurableFilePath: (ref: DshFileAttachmentRef) => Promise<string | null>;
     openPermissionSettings: (
       request: OpenAttachmentPermissionSettingsRequest,
     ) => Promise<OpenAttachmentPermissionSettingsResponse>;
