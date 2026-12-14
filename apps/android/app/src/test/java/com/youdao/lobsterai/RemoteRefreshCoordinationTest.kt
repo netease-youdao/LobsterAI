@@ -31,6 +31,68 @@ class RemoteRefreshCoordinationTest {
         }
     }
 
+    @Test fun throttledRefreshRespectsServerDelayAndStopsAfterThreeRetries() {
+        val clock = Clock()
+        var reads = 0
+        val limited = RemoteApiException(429, 47011, "busy")
+        for ((error, delay) in listOf(limited to 2_000, RemoteApiException(429, -1, "busy",
+                retryAfterMs = 12_000) to 12_000, limited to 8_000)) {
+            assertEquals(delay, clock.gate.rateLimitDelay(key, error, hasLiveContent = true))
+            clock.gate.wait(key, delay) { reads++ }
+            clock.gate.resetPartial()
+            repeat(10) { clock.gate.wait(key, 500) { fail("Hint bypassed deadline") } }
+            clock.advance(delay.toLong() - 1)
+            assertTrue(clock.gate.isWaiting(key))
+            clock.advance(1)
+            assertFalse(clock.gate.requiresManualRetry(key))
+        }
+        assertEquals(3, reads)
+        assertNull(clock.gate.rateLimitDelay(key, limited, hasLiveContent = true))
+        assertTrue(clock.gate.requiresManualRetry(key))
+        clock.gate.resetRateLimit()
+        assertFalse(clock.gate.requiresManualRetry(key))
+        assertEquals(2_000, clock.gate.rateLimitDelay(key, limited, hasLiveContent = true))
+    }
+
+    @Test fun rateLimitBudgetIsScopedAndCancelledWithDetail() {
+        val clock = Clock()
+        val limited = RemoteApiException(429, 47011, "busy")
+        assertEquals(2_000, clock.gate.rateLimitDelay(key, limited, hasLiveContent = true))
+        assertEquals(4_000, clock.gate.rateLimitDelay(key, limited, hasLiveContent = true))
+        clock.gate.wait(key, 4_000) { fail("Stale retry") }
+        clock.gate.cancel()
+        clock.advance(4_000)
+        assertEquals(2_000, clock.gate.rateLimitDelay(key, limited, hasLiveContent = true))
+        assertEquals(2_000, clock.gate.rateLimitDelay(key.copy(sessionId = "next"), limited, hasLiveContent = true))
+    }
+
+    @Test fun cacheOnlyThrottleKeepsVisibleRetryWithoutUsingLiveRefreshBudget() {
+        val gate = Clock().gate
+        val limited = RemoteApiException(429, 47011, "busy")
+        assertNull(gate.rateLimitDelay(key, limited, hasLiveContent = false))
+        assertFalse(gate.requiresManualRetry(key))
+        assertEquals(2_000, gate.rateLimitDelay(key, limited, hasLiveContent = true))
+        val rejected = RemoteApiException(429, 47011, "busy", retryable = false)
+        assertNull(gate.rateLimitDelay(key, rejected, hasLiveContent = false))
+        assertTrue(gate.requiresManualRetry(key))
+        assertFalse(gate.requiresManualRetry(key.copy(connectionEpoch = 3)))
+    }
+
+    @Test fun connectionAndNonRetryableErrorsAreNotBackgroundSnapshotRetries() {
+        val gate = Clock().gate
+        for (failure in listOf(
+            RemoteApiException(429, 47011, "busy", retryable = false),
+            RemoteApiException(429, 47011, "busy", limitKind = "mobile_connections"),
+            RemoteApiException(429, 47011, "busy", limitKind = "device_reconnect_cooldown"),
+            RemoteApiException(429, 47011, "busy", limitKind = "device_connection_closing"),
+            RemoteApiException(429, 47002, "revoked"),
+            RemoteApiException(409, 47014, "syncing"),
+        )) {
+            assertNull(gate.rateLimitDelay(key, failure, hasLiveContent = true))
+            gate.resetRateLimit()
+        }
+    }
+
     @Test fun unchangedPartialViewsBackOffAndNewVersionsReset() {
         val gate = Clock().gate
         val version = RemoteReadViewVersion("10", "1", "2", "3")

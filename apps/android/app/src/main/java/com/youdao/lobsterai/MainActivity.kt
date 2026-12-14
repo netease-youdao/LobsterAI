@@ -7772,17 +7772,15 @@ class MainActivity : AdaptiveOrientationActivity() {
                 },
             )) {
             ConversationMessageList(session.id, conversationListState, padding.calculateTopPadding(), hasHistory = !isOptimisticCreate && entries.isNotEmpty()) {
-                if (activityInterruption != null) item {
+                // Keep retry reachable even when a long-running task also has a generic sync warning.
+                val inlineReadError = remoteMessagesError?.takeIf {
+                    networkAvailable && (activityInterruption == null ||
+                        (projectionWaitingMessage == null && detailDevice?.connectionStatus != "offline"))
+                }
+                if (activityInterruption != null && inlineReadError == null) item {
                     RemoteConnectivityBanner(activityInterruption, isInformational = projectionWaitingMessage != null &&
                         remoteProjectionWaitReason != RemoteDetailReadWait.VERIFYING_STATE)
                 }
-                if (networkAvailable && activityInterruption == null) remoteMessagesError?.let { message -> item {
-                    Column(Modifier.fillMaxWidth().padding(bottom = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        RemoteConnectivityBanner(message)
-                        RemoteReloadButton(Modifier.padding(top = 12.dp),
-                            enabled = !remoteMessagesLoading, action = ::refreshRemoteMessages)
-                    }
-                } }
                 if (!isOptimisticCreate && emptyConversation && !readingConversation && !hasActiveRun &&
                     !awaitsActivityUpdate && remoteMessages.isEmpty() && remoteMessagesCursor.isNullOrBlank() &&
                     statusNotice == null && activityInterruption == null && remoteMessagesError == null) item {
@@ -8003,6 +8001,11 @@ class MainActivity : AdaptiveOrientationActivity() {
                 if (desktopWait && waitDeferred) item(key = "reopen-wait") {
                     Box(Modifier.padding(vertical = ConversationMessageSpacing.NoticeVertical)) {
                         PromptReopenRow(t("任务正在等待确认"), LobsterIconName.Shield) { waitDeferred = false }
+                    }
+                }
+                inlineReadError?.let { message ->
+                    item(key = "detail-read-retry") {
+                        RemoteReadRetryNotice(message, enabled = !remoteMessagesLoading, retry = ::refreshRemoteMessages)
                     }
                 }
                 // Match iOS: tool history belongs to each response's process disclosure.
@@ -11223,6 +11226,8 @@ class MainActivity : AdaptiveOrientationActivity() {
             return
         }
         if (messageReadInFlight) return
+        if (silent && remoteMessagesError != null && snapshotRetry.requiresManualRetry(retryKey)) return
+        if (!silent) snapshotRetry.resetRateLimit()
         val generation = ++remoteMessageGeneration
         val subscriptionToken = remoteRealtime.snapshotToken()
         val expectedConnectivityRevision = connectivityRevision
@@ -11329,6 +11334,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 if (readView.routeGeneration != client.readRouteGeneration) {
                     rebuildRemoteReadBaseline(); return@onSuccess
                 }
+                snapshotRetry.resetRateLimit()
                 val baselineChanged = remoteReadBaselineGeneration != readView.routeGeneration
                 if (baselineChanged) {
                     remoteHistoryLoaded = false
@@ -11437,9 +11443,24 @@ class MainActivity : AdaptiveOrientationActivity() {
                 if (!readView.isPartial) scheduleRemoteHistoryContinuation()
             }.onFailure {
                 if (it is RemoteReadBaselineRequired) { rebuildRemoteReadBaseline(); return@onFailure }
+                // A throttled read does not invalidate a live conversation or resubmit a task.
+                val rateLimited = it is RemoteApiException && it.httpStatus == 429
+                if (rateLimited && (remoteClient !== client || client.connectionEpoch != connectionEpoch)) return@onFailure
+                // A failed read cannot confirm that a pending approval or question is still actionable.
+                decisionReadySessionId = null
+                if (rateLimited) {
+                    val hasLiveContent = client.isReady && hasCurrentRemoteReadBaseline() &&
+                        remoteMessages.isNotEmpty() && remoteMessagesError == null &&
+                        (remoteDetailStaleSessionId != session.id || remotePartialReadSessionId == session.id)
+                    val delay = snapshotRetry.rateLimitDelay(retryKey, it, hasLiveContent)
+                    if (delay != null) {
+                        Log.i("LobsterRenderer", "Snapshot rate limited retry_after_ms=$delay")
+                        scheduleRemoteSnapshotRetry(client, retryKey, delay)
+                        return@onFailure
+                    }
+                }
                 remoteMessagesNeedAuthentication = !client.isReady || it is RemoteApiException && it.httpStatus == 401
                 Log.w("LobsterRenderer", "Message sync failed type=${it.javaClass.simpleName} http=${it.httpStatusForDiagnostics} code=${it.serviceCodeForDiagnostics} ready=${client.isReady}")
-                decisionReadySessionId = null
                 remoteDetailStaleSessionId = session.id
                 // A failed refresh leaves the displayed messages (and their completeness) intact.
                 remoteProjectionWaitingSessionId = null
@@ -11488,7 +11509,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     remoteMessagesError = null
                     Log.i("LobsterRenderer", "Snapshot retry waiting retry_after_ms=${it.retryAfterMs ?: 1000}")
                     scheduleRemoteSnapshotRetry(client, retryKey, it.retryAfterMs)
-                } else if (!silent || remoteMessages.isEmpty()) {
+                } else if (rateLimited || !silent || remoteMessages.isEmpty()) {
                     detailReadErrorCode = (it as? RemoteApiException)?.let { error -> session.id to error.code }
                     remoteMessagesError = RemoteCommandMessages.forError(it)
                 }
