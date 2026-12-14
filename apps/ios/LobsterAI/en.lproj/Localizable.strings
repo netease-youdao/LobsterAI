@@ -13,6 +13,13 @@
 "login.title" = "Phone Sign-In";
 "login.headline" = "Welcome to LobsterAI";
 "login.phone.placeholder" = "Phone number";
+"login.region.choose" = "Choose country or region";
+"login.region.mainland" = "Mainland China";
+"login.region.taiwan" = "Taiwan, China";
+"login.region.hong_kong" = "Hong Kong, China";
+"login.region.macao" = "Macao, China";
+"login.region.malaysia" = "Malaysia";
+"login.region.singapore" = "Singapore";
 "login.code.placeholder" = "Verification code";
 "login.code.send" = "Send code";
 "login.code.resend" = "Resend code";

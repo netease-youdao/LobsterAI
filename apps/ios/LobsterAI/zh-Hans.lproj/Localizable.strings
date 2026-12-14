@@ -13,6 +13,13 @@
 "login.title" = "手机号登录";
 "login.headline" = "欢迎登录 LobsterAI";
 "login.phone.placeholder" = "请输入手机号";
+"login.region.choose" = "选择国家或地区";
+"login.region.mainland" = "中国大陆";
+"login.region.taiwan" = "中国台湾";
+"login.region.hong_kong" = "中国香港";
+"login.region.macao" = "中国澳门";
+"login.region.malaysia" = "马来西亚";
+"login.region.singapore" = "新加坡";
 "login.code.placeholder" = "请输入验证码";
 "login.code.send" = "获取验证码";
 "login.code.resend" = "重新获取";
