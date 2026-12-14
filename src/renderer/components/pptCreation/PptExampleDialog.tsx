@@ -10,6 +10,7 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
+import { isPptStyleFile, matchesPptImage, NATIVE_SLIDE_LIMIT, PptDelivery, pptImageType, PptPath, pptPathEnabled, PptStyleFile } from '../../../shared/pptCreation/authoring';
 import {
   PptAssetKind,
   type PptCatalog,
@@ -20,6 +21,11 @@ import {
   type PptPreparedFile,
   PptWorkflow,
 } from '../../../shared/pptCreation/constants';
+import { TemplateAction } from '../../../shared/pptCreation/library';
+import {
+  defaultMaterialRole, materialInstructions, MaterialRole, type MaterialUse, type PresentationPreferences, rolesForFile, validMaterialUses,
+} from '../../../shared/pptCreation/materials';
+import { scenarioInstructions } from '../../../shared/pptCreation/scenarios';
 import { i18nService } from '../../services/i18n';
 import { modelPresetName } from '../../services/modelPresets';
 import type { PptDraftOptions } from '../../services/pptCreationDraft';
@@ -28,19 +34,36 @@ import {
   buildPptCreationPrompt,
   buildPptDirectPrompt,
 } from '../../services/pptCreationPrompt';
+import { requestedSlideCount } from '../../services/pptSlideCount';
+import { oneTimeUpload, resolveTemplate, TemplateSelection } from '../../services/pptTemplateSelection';
 import type { RootState } from '../../store';
 import Modal from '../common/Modal';
 import type { PptCoverSeed } from './PptCoverWizard';
 import { PptPreviewImage } from './PptExampleGallery';
+import { DesignPreview, PptTemplatePicker, ScenarioPicker, type TemplateChoice, VersionPreview } from './PptTemplatePicker';
+import { useRevisionFile, useTemplateLibrary } from './useTemplateLibrary';
 
-const OWN_TEMPLATE = 'uploaded';
 const SLIDE_COUNT_PRESETS = [8, 10, 14] as const;
 
 const inputClass = 'scrollbar-hidden min-h-10 w-full resize-none rounded-xl border border-border-input bg-background px-3 py-2 text-sm text-foreground placeholder:text-foreground/45 focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/15 disabled:cursor-not-allowed disabled:opacity-50';
 
+class InvalidStyle extends Error {}
+
 async function readMaterial(file: File): Promise<PptPreparedFile> {
+  if (isPptStyleFile(file.name)) {
+    if (!pptPathEnabled[PptPath.Template] || !file.size || file.size > PptStyleFile.maxBytes) throw new InvalidStyle();
+    try {
+      const { parsePptStyle } = await import('../../../shared/pptCreation/style');
+      const style = parsePptStyle(await file.text());
+      // Only enums, colors, flags and geometry survive validation. Never forward arbitrary JSON.
+      return { name: file.name, mimeType: PptStyleFile.mime, base64Data: btoa(JSON.stringify(style)) };
+    } catch { throw new InvalidStyle(); }
+  }
   const extension = file.name.split('.').pop()?.toLowerCase();
-  if (!file.size || file.size > PptCreation.MaxAssetBytes || !Object.values(PptAssetKind).includes(extension as PptAssetKind)) {
+  const imageType = pptImageType(file.name);
+  if (!file.size || file.size > PptCreation.MaxAssetBytes || (imageType
+    ? !matchesPptImage(file.name, new Uint8Array(await file.slice(0, 8).arrayBuffer()))
+    : !Object.values(PptAssetKind).includes(extension as PptAssetKind))) {
     throw new Error('Invalid PPT material');
   }
   const data = await new Promise<string>((resolve, reject) => {
@@ -49,7 +72,7 @@ async function readMaterial(file: File): Promise<PptPreparedFile> {
     reader.onerror = () => reject(reader.error);
     reader.readAsDataURL(file);
   });
-  return { name: file.name, mimeType: file.type || 'application/octet-stream', base64Data: data };
+  return { name: file.name, mimeType: imageType || file.type || 'application/octet-stream', base64Data: data };
 }
 
 export interface PptExampleDialogState {
@@ -59,10 +82,14 @@ export interface PptExampleDialogState {
   topic: string;
   audience: string;
   slideCount: number;
+  delivery: PptDelivery;
   useDemo: boolean;
   templateId: string;
   workflow: PptWorkflow;
-  files: PptPreparedFile[];
+  files: (PptPreparedFile & MaterialUse)[];
+  existingRoles?: Record<string, MaterialRole>;
+  preferences?: PresentationPreferences;
+  choice?: TemplateChoice;
 }
 
 export default function PptExampleDialog({ catalog, example, onClose, onUse, onCover, onBack, backLabel, coverSeed, initialState }: {
@@ -78,10 +105,16 @@ export default function PptExampleDialog({ catalog, example, onClose, onUse, onC
   const [showFullPrompt, setShowFullPrompt] = useState(false);
   const [topic, setTopic] = useState(coverSeed ? `${coverSeed.fields.title}\n${coverSeed.fields.subtitle}` : (initialState?.topic ?? ''));
   const [audience, setAudience] = useState(coverSeed ? '' : (initialState?.audience ?? ''));
-  const [slideCount, setSlideCount] = useState(coverSeed ? example.slideCount : (initialState?.slideCount ?? example.slideCount));
-  const [templateId, setTemplateId] = useState(coverSeed ? '' : (initialState?.templateId ?? example.templateId ?? ''));
+  const [preferredCount, setSlideCount] = useState(coverSeed ? example.slideCount : (initialState?.slideCount ?? example.slideCount));
+  const [delivery, setDelivery] = useState<PptDelivery>(initialState?.delivery ?? PptDelivery.Auto);
+  const entry = example.id === TemplateSelection.Entry;
+  const [choice, setChoice] = useState<TemplateChoice>(initialState?.choice ?? {});
   const [workflow, setWorkflow] = useState<PptWorkflow>(coverSeed ? PptWorkflow.Generate : (initialState?.workflow ?? example.defaultWorkflow));
-  const [files, setFiles] = useState<PptPreparedFile[]>(coverSeed ? [coverSeed.file] : (initialState?.files ?? []));
+  const requested = workflow === PptWorkflow.Strict ? null : requestedSlideCount(topic);
+  const slideCount = requested ?? preferredCount;
+  const [preferences, setPreferences] = useState<PresentationPreferences>(initialState?.preferences ?? {});
+  const [existingRoles, setExistingRoles] = useState<Record<string, MaterialRole>>(initialState?.existingRoles ?? {});
+  const [files, setFiles] = useState<PptExampleDialogState['files']>(coverSeed ? [coverSeed.file] : (initialState?.files ?? []));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const mounted = useRef(true);
@@ -89,8 +122,21 @@ export default function PptExampleDialog({ catalog, example, onClose, onUse, onC
   const close = useRef<HTMLButtonElement>(null);
   const draftAttachments = useSelector((state: RootState) => state.cowork.draftAttachments[PptCreation.HomeDraft]);
   const existing = draftAttachments ?? [];
+  const materials = [...existing.map(file => ({ name: file.name, role: existingRoles[file.path] })), ...files];
+  const editable = !coverSeed && workflow !== PptWorkflow.Strict && pptPathEnabled[PptPath.Template];
+  const library = useTemplateLibrary(editable);
+  const templateId = editable ? resolveTemplate(library.selection ?? initialState?.templateId, library.snapshot,
+    workflow, materials, example.templateId ?? '') : '';
+  const { revision, file: saved } = useRevisionFile(library, templateId);
   const selectedTemplate = catalog.templates.find(template => template.id === templateId);
-  const hasCustomInput = Boolean(topic.trim() || files.length > 0 || existing.length > 0 || coverSeed);
+  const locked = !!templateId || materials.some(f => f.role === MaterialRole.Template || f.role === MaterialRole.Original ||
+    f.role === MaterialRole.Cover || f.role === MaterialRole.Current || isPptStyleFile(f.name));
+  const picker = editable && <PptTemplatePicker key={library.key} library={library} catalog={catalog} id={templateId}
+    selected={revision} read={readMaterial} expanded={entry && !revision} />;
+  const showDelivery = pptPathEnabled[PptPath.New] && !coverSeed && !templateId && workflow !== PptWorkflow.Strict
+    && slideCount <= NATIVE_SLIDE_LIMIT && ![...files, ...existing].some(file => file.name.toLowerCase().endsWith('.pptx'));
+  const hasCustomInput = Boolean(entry || choice.role || templateId || topic.trim() || files.length > 0 || existing.length > 0 || coverSeed);
+  const canSaveStyle = showDelivery && pptPathEnabled[PptPath.Template] && !materials.some(f => isPptStyleFile(f.name));
 
   useEffect(() => {
     mounted.current = true;
@@ -105,7 +151,7 @@ export default function PptExampleDialog({ catalog, example, onClose, onUse, onC
     try {
       const prepared = await Promise.all(selected.map(readMaterial));
       if (mounted.current) setFiles(previous => [...previous, ...prepared]);
-    } catch { if (mounted.current) setError(t('pptCreationInvalidFile')); }
+    } catch (e) { if (mounted.current) setError(t(e instanceof InvalidStyle ? 'pptStyleInvalid' : 'pptCreationInvalidFile')); }
     finally { if (mounted.current) setBusy(false); }
   };
 
@@ -113,41 +159,81 @@ export default function PptExampleDialog({ catalog, example, onClose, onUse, onC
     if (busy) return;
     const direct = submitMode === PptExampleMode.Direct;
     const useDemo = direct;
-    const attachmentCount = existing.length + (direct ? 0 : files.length)
+    if (!direct && templateId.startsWith(TemplateSelection.Library) && !saved) {
+      setError(t('pptPinMissing'));
+      return;
+    }
+    const activeFiles = saved ? [...files, { ...saved, role: MaterialRole.Template }] : files;
+    const attachmentCount = existing.length + (direct ? 0 : activeFiles.length)
       + (useDemo ? example.materials.length : 0) + ((direct ? example.templateId : selectedTemplate?.id) ? 1 : 0);
     if (attachmentCount > PptCreation.MaxAttachments) { setError(t('pptCreationInvalidFile')); return; }
     if (!direct && !topic.trim() && !files.length && !existing.length) { setError(t('pptCreationNeedContent')); return; }
-    const hasPpt = [...files, ...existing].some(file => file.name.toLowerCase().endsWith('.pptx'))
-      || (useDemo && example.materials.some(file => file.kind === PptAssetKind.Pptx));
-    if (!direct && (workflow === PptWorkflow.Strict || templateId === OWN_TEMPLATE) && !hasPpt) { setError(t('pptCreationNeedPpt')); return; }
-
+    const hasPpt = [...files, ...existing].some(file => file.name.toLowerCase().endsWith('.pptx'));
+    const useUpload = templateId === TemplateSelection.Upload;
+    if (!direct && (workflow === PptWorkflow.Strict || useUpload) && !hasPpt) {
+      setError(t('pptCreationNeedPpt'));
+      return;
+    }
+    const chosen = useUpload ? oneTimeUpload(materials) : saved ? [...materials, { name: saved.name, role: MaterialRole.Template }] : materials;
+    if (!direct && (!chosen || !validMaterialUses(chosen, workflow, !!selectedTemplate, !!coverSeed, useUpload))) {
+      setError(t('pptRoleConflict'));
+      return;
+    }
+    if (!direct && !topic.trim() && chosen?.length && chosen.every(f => f.role === MaterialRole.Template || isPptStyleFile(f.name))) {
+      setError(t('pptNoSlideData'));
+      return;
+    }
     let text = direct
-      ? buildPptDirectPrompt(prompt, language, catalog.templates.find(template => template.id === example.templateId)?.file.name)
+      ? buildPptDirectPrompt(prompt, language, catalog.templates.find(template => template.id === example.templateId)?.file.name,
+        showDelivery && !hasPpt && example.slideCount <= NATIVE_SLIDE_LIMIT ? delivery : undefined)
       : buildPptCreationPrompt(example, {
         language,
         useDemo: false,
         topic,
         audience,
         slideCount,
+        delivery: showDelivery ? delivery : undefined,
         workflow,
-        templateName: selectedTemplate?.file.name ?? (templateId === OWN_TEMPLATE ? t('pptCreationOwnTemplate') : undefined),
-        sourceDeck: templateId === OWN_TEMPLATE,
+        templateName: selectedTemplate?.file.name ?? saved?.name,
+        sourceDeck: false,
       });
     if (coverSeed && files.includes(coverSeed.file)) {
       text = buildCoverContinuationPrompt(text, coverSeed.file.name, language);
     }
     if (!text) return;
+    const instructions = direct
+      ? materialInstructions([], { pdf: preferences.pdf, web: preferences.web,
+        saveStyle: canSaveStyle && !example.templateId && example.slideCount <= NATIVE_SLIDE_LIMIT && preferences.saveStyle }, language, PptWorkflow.Generate)
+      : materialInstructions(chosen!, {
+        ...preferences, flexible: requested === undefined && preferences.flexible, saveStyle: canSaveStyle && preferences.saveStyle,
+      }, language, workflow);
+    if (instructions) text += '\n\n' + instructions;
 
+    if (!direct && editable) {
+      const guide = scenarioInstructions(choice.role, choice.theme, locked, language);
+      if (guide) text += '\n\n' + guide;
+    }
     setBusy(true); setError('');
     try {
+      if (!direct && saved && revision) {
+        const fresh = await library.run({ action: TemplateAction.Read, scope: revision.scope, id: revision.id });
+        if (!mounted.current) return;
+        if (!fresh?.file || fresh.file.base64Data !== saved.base64Data) {
+          setError(t('pptPinMissing'));
+          return;
+        }
+      }
       const applied = await onUse(example, {
         prompt: text,
+        project: library.project,
         mode: submitMode,
         workflow: direct ? PptWorkflow.Generate : workflow,
         useDemo,
         templateId: direct ? example.templateId : selectedTemplate?.id,
-        files: direct ? [] : files,
+        files: direct ? [] : activeFiles,
+        illustrationPaths: existing.filter(file => existingRoles[file.path] === MaterialRole.Illustration).map(file => file.path),
       });
+      if (applied && !direct && revision) void library.run({ action: TemplateAction.Use, id: revision.id });
       if (mounted.current) {
         if (applied) onClose();
         else setError(t('pptCreationDraftChanged'));
@@ -215,6 +301,10 @@ export default function PptExampleDialog({ catalog, example, onClose, onUse, onC
 
         <div className="scrollbar-hidden flex min-h-0 flex-1 flex-col overflow-y-auto md:grid md:grid-cols-[1.1fr_1fr] md:overflow-hidden">
           <div className="scrollbar-hidden min-h-0 min-w-0 shrink-0 bg-surface-raised/60 p-5 md:overflow-y-auto md:overscroll-contain md:p-6">
+            {entry && <fieldset disabled={busy} className="mb-4">{picker}</fieldset>}
+            {editable && !locked && <DesignPreview value={choice} />}
+            {saved && revision ? <VersionPreview key={revision.id} library={library} selected={revision} data={saved.base64Data} /> : selectedTemplate ? <PptPreviewImage url={selectedTemplate.previewUrl}
+              alt={selectedTemplate.title[language]} className="w-full rounded-lg border border-border" /> : !entry && (locked || !editable || !choice.role || !choice.theme) && <>
             <div data-ppt-example-preview className={coverSeed ? '' : 'md:flex md:h-full md:max-h-[calc(32vh+12rem)] md:flex-col'}>
               <div className="mb-3 flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-2">
                 <p className="text-xs font-medium text-foreground/70">
@@ -231,9 +321,13 @@ export default function PptExampleDialog({ catalog, example, onClose, onUse, onC
                       topic,
                       audience,
                       slideCount,
+                      delivery,
                       useDemo: false,
                       templateId,
+                      choice,
                       workflow,
+                      preferences,
+                      existingRoles,
                       files,
                     })}
                     className="flex min-h-8 items-center gap-1.5 rounded-lg border border-border bg-surface px-3 text-xs font-medium text-foreground transition-colors hover:border-primary/40 hover:text-primary disabled:opacity-50"
@@ -282,10 +376,12 @@ export default function PptExampleDialog({ catalog, example, onClose, onUse, onC
               </span>
             </div>
             <p className="mt-3 text-[11px] leading-5 text-foreground/60">{t('pptCreationDemoHint')}</p>
+            </>}
           </div>
 
           <div className="flex min-h-[24rem] min-w-0 shrink-0 flex-col border-t border-border p-5 md:min-h-0 md:border-l md:border-t-0 md:p-6">
             <div data-ppt-example-content className="scrollbar-hidden min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-0.5 pb-1">
+              {editable && <fieldset disabled={busy}><ScenarioPicker value={choice} change={setChoice} constrained={locked} /></fieldset>}
               <label className="block text-xs font-semibold text-foreground">
                 {t('pptCreationTopic')}
                 <textarea
@@ -314,7 +410,7 @@ export default function PptExampleDialog({ catalog, example, onClose, onUse, onC
                     ref={upload}
                     type="file"
                     multiple
-                    accept=".pptx,.docx,.xlsx,.pdf,.txt,.csv,.md"
+                    accept={'.pptx,.docx,.xlsx,.pdf,.txt,.csv,.md,.jpg,.jpeg,.png' + (pptPathEnabled[PptPath.Template] ? ',' + PptStyleFile.suffix : '')}
                     className="hidden"
                     aria-label={t('pptCreationAddFiles')}
                     onChange={event => { void addFiles(Array.from(event.target.files ?? [])); event.target.value = ''; }}
@@ -325,15 +421,33 @@ export default function PptExampleDialog({ catalog, example, onClose, onUse, onC
                     {t('pptCreationExistingFiles').replace('{count}', String(existing.length))}
                   </p>
                 )}
-                {files.map((file, index) => (
+                {materials.map((file, index) => (
                   <div key={`${file.name}-${index}`} className="mt-1.5 flex items-center justify-between gap-2 rounded-lg bg-surface pl-2.5 text-xs text-foreground/80">
                     <span className="min-w-0 truncate py-1.5">{file.name}</span>
                     {file !== coverSeed?.file && (
+                      <select
+                        className="ml-auto max-w-[48%] shrink-0 rounded-md border border-border bg-surface px-1.5 py-1"
+                        disabled={busy || isPptStyleFile(file.name)}
+                        aria-label={t('pptMaterialRole').replace('{name}', file.name)}
+                        value={file.role ?? defaultMaterialRole(file.name)}
+                        onChange={event => {
+                          const role = event.target.value as MaterialRole;
+                          if (index < existing.length) setExistingRoles(prev => ({ ...prev, [existing[index].path]: role }));
+                          else setFiles(items => items.map((item, i) => i === index - existing.length ? { ...item, role } : item));
+                          setError('');
+                        }}
+                      >
+                        {rolesForFile(file.name).filter(role => role !== MaterialRole.Illustration
+                          || (!existing[index]?.imageEdit && !existing[index]?.path.startsWith('inline:')))
+                          .map(role => <option key={role} value={role}>{t('pptMaterialRole_' + role)}</option>)}
+                      </select>
+                    )}
+                    {index >= existing.length && file !== coverSeed?.file && (
                       <button
                         type="button"
                         disabled={busy}
                         aria-label={t('pptCreationRemoveFile').replace('{name}', file.name)}
-                        onClick={() => setFiles(items => items.filter((_, position) => position !== index))}
+                        onClick={() => setFiles(items => items.filter((_, position) => position !== index - existing.length))}
                         className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg hover:bg-destructive/10 hover:text-destructive"
                       >
                         <XMarkIcon aria-hidden="true" className="h-3.5 w-3.5" />
@@ -342,17 +456,21 @@ export default function PptExampleDialog({ catalog, example, onClose, onUse, onC
                   </div>
                 ))}
                 <p className="mt-1.5 text-[11px] leading-4 text-foreground/60">{t('pptCreationFilesHint')}</p>
+                {materials.some(file => pptImageType(file.name)) && (
+                  <p className="mt-1 text-[11px] leading-4 text-foreground/70">{t('pptIllustrationHint')}</p>
+                )}
               </div>
 
               <div className="space-y-3">
                 <div>
                   <p className="mb-1.5 text-xs font-medium text-secondary">{t('pptCreationSlideCount')}</p>
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  {requested !== undefined && <p className="text-xs text-secondary">{t('pptCountFromBrief')}</p>}
+                  {requested !== null && <div className="flex flex-wrap items-center gap-1.5">
                     {SLIDE_COUNT_PRESETS.map(preset => (
                       <button
                         key={preset}
                         type="button"
-                        disabled={busy}
+                        disabled={busy || requested !== undefined}
                         aria-pressed={slideCount === preset}
                         onClick={() => setSlideCount(preset)}
                         className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
@@ -370,11 +488,11 @@ export default function PptExampleDialog({ catalog, example, onClose, onUse, onC
                       max={40}
                       aria-label={t('pptCreationSlideCount')}
                       value={slideCount}
-                      disabled={busy}
+                      disabled={busy || requested !== undefined}
                       onChange={event => setSlideCount(Number(event.target.value))}
                       className="h-7 w-16 rounded-lg border border-border-input bg-background px-2 text-center text-xs text-foreground focus:border-primary focus:outline-none"
                     />
-                  </div>
+                  </div>}
                 </div>
 
                 <div>
@@ -406,23 +524,60 @@ export default function PptExampleDialog({ catalog, example, onClose, onUse, onC
                   </div>
                 </div>
 
-                {!coverSeed && catalog.templates.length > 0 && (
-                  <label className="block text-xs font-medium text-secondary">
-                    {t('pptStreamlinedStyleLabel')}
-                    <select
-                      value={templateId}
-                      disabled={busy}
-                      onChange={event => setTemplateId(event.target.value)}
-                      className={`${inputClass} mt-1.5 h-9 py-1 text-xs`}
-                    >
-                      <option value="">{t('pptCreationNoTemplate')}</option>
-                      <option value={OWN_TEMPLATE}>{t('pptCreationOwnTemplate')}</option>
-                      {catalog.templates.map(template => (
-                        <option key={template.id} value={template.id}>{template.title[language]}</option>
+                {showDelivery && (
+                  <fieldset>
+                    <legend className="mb-1.5 text-xs font-medium text-secondary">{t('pptCreationDelivery')}</legend>
+                    <div className="flex flex-wrap gap-1.5">
+                      {Object.values(PptDelivery).map(item => (
+                        <button
+                          key={item}
+                          type="button"
+                          disabled={busy}
+                          aria-pressed={delivery === item}
+                          onClick={() => setDelivery(item)}
+                          className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${delivery === item
+                            ? 'border-primary/45 bg-primary-muted/75 text-primary'
+                            : 'border-border/80 bg-background text-foreground/80 hover:bg-surface-raised'}`}
+                        >
+                          {t(item === PptDelivery.Auto ? 'pptCreationAuto' : item === PptDelivery.Talk ? 'pptCreationTalk' : 'pptCreationRead')}
+                        </button>
                       ))}
-                    </select>
-                  </label>
+                    </div>
+                    {delivery !== PptDelivery.Auto && (
+                      <p className="mt-1.5 text-[11px] leading-4 text-foreground/65">{t('pptCreationPilotHint')}</p>
+                    )}
+                  </fieldset>
                 )}
+
+                <details className="rounded-xl border border-border px-3 py-2.5 text-xs">
+                  <summary className="cursor-pointer font-medium text-foreground/85">{t('pptMaterialMore')}</summary>
+                  <fieldset className="mt-3 space-y-2.5" disabled={busy}>
+                    <label className="block">{t('pptMaterialDecision')}
+                      <input className={inputClass + ' mt-1 text-xs'} maxLength={240} value={preferences.decision ?? ''}
+                        onChange={e => setPreferences({ ...preferences, decision: e.target.value })} />
+                    </label>
+                    <label className="block">{t('pptMaterialRequired')}
+                      <textarea rows={3} className={inputClass + ' mt-1 text-xs'} maxLength={1500} value={preferences.required ?? ''}
+                        onChange={e => setPreferences({ ...preferences, required: e.target.value })} />
+                    </label>
+                    {workflow !== PptWorkflow.Strict && <label className="flex items-center gap-2">
+                      <input type="checkbox" checked={requested === undefined && !!preferences.flexible} disabled={requested !== undefined}
+                        onChange={e => setPreferences({ ...preferences, flexible: e.target.checked })} />{t('pptMaterialFlexible')}
+                    </label>}
+                    <label className="flex items-center gap-2">
+                      <input type="checkbox" checked={!!preferences.pdf} onChange={e => setPreferences({ ...preferences, pdf: e.target.checked })} />{t('pptMaterialPdf')}
+                    </label>
+                    <label className="flex items-center gap-2">
+                      <input type="checkbox" checked={!!preferences.web} onChange={e => setPreferences({ ...preferences, web: e.target.checked })} />{t('pptMaterialWeb')}
+                    </label>
+                    {canSaveStyle && <label className="flex items-center gap-2">
+                      <input type="checkbox" checked={!!preferences.saveStyle}
+                        onChange={e => setPreferences({ ...preferences, saveStyle: e.target.checked })} />{t('pptStyleExport')}
+                    </label>}
+                    <p className="text-[11px] leading-4 text-foreground/60">{t('pptMaterialHint')}</p>
+                  </fieldset>
+                </details>
+                {!entry && <fieldset disabled={busy}>{picker}</fieldset>}
 
                 <div>
                   <button
@@ -465,14 +620,14 @@ export default function PptExampleDialog({ catalog, example, onClose, onUse, onC
                   <>
                     <button
                       type="button"
-                      disabled={busy || !Number.isInteger(slideCount) || slideCount < 3 || slideCount > 40}
+                      disabled={busy || library.busy || (requested === undefined && (!Number.isInteger(slideCount) || slideCount < 3 || slideCount > 40))}
                       onClick={() => void runSubmit(PptExampleMode.Guided)}
                       className="flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-action px-4 py-2.5 text-sm font-medium text-action-foreground transition-colors hover:bg-action-hover disabled:opacity-50"
                     >
-                      {busy ? t('pptCreationPreparing') : t(coverSeed ? 'pptCreationContinue' : 'pptCreationFill')}
+                      {busy ? t('pptCreationPreparing') : t(coverSeed ? 'pptCreationContinue' : entry ? 'pptPrepareDraft' : 'pptCreationFill')}
                       <ArrowRightIcon aria-hidden="true" className="h-4 w-4 shrink-0" />
                     </button>
-                    {!coverSeed && (
+                    {!coverSeed && !entry && (
                       <button
                         type="button"
                         disabled={busy || !prompt.trim()}

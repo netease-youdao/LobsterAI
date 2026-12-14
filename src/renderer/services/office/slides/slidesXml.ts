@@ -97,8 +97,11 @@ export function flag(element: Element | undefined, name: string): boolean | unde
 }
 
 export function create(document: Document, qualified: string, attributes: Record<string, string | number> = {}): Element {
-  const [ns] = split(qualified);
-  const element = document.createElementNS(ns, qualified);
+  const [ns, local] = split(qualified);
+  // Some office readers reject a prefixed Override in an otherwise default-namespace OPC manifest.
+  const root = document.documentElement;
+  const inherit = (ns === NS.ct || ns === NS.rel) && root?.namespaceURI === ns && !root.prefix;
+  const element = document.createElementNS(ns, inherit ? local : qualified);
   for (const [name, value] of Object.entries(attributes)) {
     if (name.startsWith('r:')) element.setAttributeNS(NS.r, name, String(value));
     else element.setAttribute(name, String(value));

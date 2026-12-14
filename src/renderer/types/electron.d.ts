@@ -2483,6 +2483,7 @@ interface IElectronAPI {
     getReference: (exampleId: string) => Promise<ImageExampleReference>;
   };
   pptCreation: {
+    library: import('../../shared/pptCreation/library').TemplateBridge;
     getCoverTemplate: (request: PptCoverRequest) => Promise<{ imageBase64: string }>;
     exportCover: (request: PptCoverExportRequest) => Promise<PptPreparedFile>;
     getCatalog: () => Promise<PptCatalog>;

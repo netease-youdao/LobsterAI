@@ -13119,7 +13119,10 @@ if (!gotTheLock) {
     getEndpoint: getPptCreationExamplesUrl,
     cacheDirectory: path.join(app.getPath('userData'), 'ppt-creation'),
   });
-  registerPptCreationHandlers(pptCreationStore);
+  registerPptCreationHandlers(pptCreationStore, {
+    directory: path.join(app.getPath('userData'), 'ppt-templates'), teamRoot: process.env.LOBSTERAI_PPT_TEAM_ROOT,
+    account: getCurrentMediaAccountScope, enterprise: () => getPersistedEnterpriseAccountContext(getStore()), realm: getServerApiBaseUrl,
+  });
   registerCoworkPinnedHandlers({ getCoworkStore });
   registerAgentHandlers({
     clearLegacyModelPreference: modelPresetSelection.clearLegacyPreference,

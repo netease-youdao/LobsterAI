@@ -1,6 +1,7 @@
 import { SlidesEditType } from '../../../../shared/office/slides/slidesAgent';
 import { SlidesEditError } from './slidesDeck';
 import type { SlidesEditorSession } from './slidesEditorSession';
+import type { MetricChange } from './slidesMetricBindings';
 import { SlidesNumericReviewError } from './slidesNumericReview';
 
 type Session = Pick<SlidesEditorSession, 'applyAgentEdits'>;
@@ -15,6 +16,12 @@ interface PendingReview {
 
 // A newer refusal replaces the previous token. Closing the editor releases its batch.
 const pendingReviews = new WeakMap<Session, PendingReview>();
+const previews = new WeakMap<Session, MetricChange & { revision: number }>();
+
+export function recordMetricPreview(session: Session, revision: number, change?: MetricChange) {
+  if (change) previews.set(session, { revision, key: change.key, expectedValue: change.expectedValue, value: change.value });
+  else previews.delete(session);
+}
 
 // Tool arguments are JSON; edit properties are scalars. Key order may change on a retry.
 function sameEditBatch(original: unknown, supplied: unknown): boolean {
@@ -45,9 +52,18 @@ export function applyReviewedBatch(session: Session, args: Record<string, unknow
     preserveLayout = pending.preserveLayout;
     keep = [...new Set([...pending.keep, ...keep])];
   }
+  if (Array.isArray(edits) && edits.some(edit => edit?.type === SlidesEditType.SetMetric)) {
+    const preview = previews.get(session);
+    const [edit] = edits;
+    if (edits.length !== 1 || !preview || preview.revision !== revision || args.expectedRevision !== revision
+      || preview.key !== edit.metricKey || preview.expectedValue !== edit.expectedValue || preview.value !== edit.value) {
+      throw new SlidesEditError('Call ppt_read with previewMetric for this exact update. Check the changes and supply the same expectedRevision.');
+    }
+  }
   try {
     const result = session.applyAgentEdits(edits, revision, keep, preserveLayout);
     pendingReviews.delete(session);
+    previews.delete(session);
     return result;
   } catch (error) {
     if (!(error instanceof SlidesNumericReviewError)) throw error;

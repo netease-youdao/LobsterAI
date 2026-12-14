@@ -9,6 +9,7 @@ import { selectEnterpriseAccountContext } from '../../features/enterpriseAccount
 import { resolveNewTaskModelSelection } from '../../services/newTaskModelSelection';
 import type { RootState } from '../../store';
 import { selectCoworkConfig } from '../../store/selectors/coworkSelectors';
+import { selectHomeDirectory } from '../../store/selectors/homeDirectory';
 
 /**
  * What a new session started from a home composer runs with: the current
@@ -17,6 +18,7 @@ import { selectCoworkConfig } from '../../store/selectors/coworkSelectors';
  */
 export function useHomeStartContext() {
   const config = useSelector(selectCoworkConfig);
+  const workingDirectory = useSelector(selectHomeDirectory);
   const enterpriseAccountContext = useSelector(selectEnterpriseAccountContext);
   const currentAgentId = useSelector((state: RootState) => state.agent.currentAgentId);
   const agents = useSelector((state: RootState) => state.agent.agents);
@@ -32,7 +34,7 @@ export function useHomeStartContext() {
     config,
     currentAgentId,
     currentAgent,
-    workingDirectory: currentAgent?.workingDirectory?.trim() || config.workingDirectory || '',
+    workingDirectory,
     ...modelSelection,
     usesServerQuota: usesLobsterAIServerQuota(selectedModel),
     quotaReason,

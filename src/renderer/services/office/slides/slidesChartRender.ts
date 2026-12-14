@@ -325,7 +325,7 @@ function outerCategoryAxis(
 
 interface TitledSides {
   bottom?: boolean;
-  left?: boolean;
+  left?: ChartAxisView;
   right?: boolean;
 }
 
@@ -333,15 +333,23 @@ function gridOption(
   spec: SlideChartView,
   hasTitle: boolean,
   titleHeight: number,
-  hasTopLabels: boolean,
+  labelHeight: number,
   titled: TitledSides = {},
 ): Record<string, unknown> {
-  const legendPos = spec.legend && !spec.legend.overlay ? spec.legend.position : undefined;
+  // The grid approximates a manual legend at its named edge. Reserve that
+  // space even for an overlay, since the source plot coordinates are not used.
+  const legendPos = spec.legend && (!spec.legend.overlay || spec.legend.manualLayout) ? spec.legend.position : undefined;
   const topTitle = hasTitle && !spec.title?.overlay ? titleHeight + 16 : 0;
-  const topBase = Math.max(topTitle, hasTopLabels ? 24 : 12);
+  // A point may land exactly at the axis maximum after a data edit. Leave room
+  // for the label, its distance from the point, and the chart title if present.
+  const topBase = Math.max(topTitle, 12) + Math.ceil(labelHeight * 1.35);
   const top = topBase + (legendPos === 't' ? 26 : 0);
   const bottom = (legendPos === 'b' ? 34 : 10) + (titled.bottom ? AXIS_TITLE_SPACE : 0);
-  const left = (legendPos === 'l' ? 96 : 10) + (titled.left ? AXIS_TITLE_SPACE : 0);
+  // containLabel reserves tick labels only. A rotated label needs its own line box
+  // outside them, including when the actual ticks have fewer digits than the estimate.
+  const leftTitle = titled.left?.title;
+  const sideTitleSpace = leftTitle ? AXIS_TITLE_SPACE + Math.ceil(1.25 * ptToPx(leftTitle.style?.sizePt ?? 10)) : 0;
+  const left = (legendPos === 'l' ? 96 : 10) + sideTitleSpace;
   const right = (legendPos === 'r' || legendPos === 'tr' ? 110 : 14) + (titled.right ? AXIS_TITLE_SPACE : 0);
   const showFrame = Boolean(spec.plotBackground || (spec.plotBorder?.color && !spec.plotBorder.none));
   return {
@@ -560,9 +568,9 @@ export function buildSlideChartOption(
     const yFormat = spec.plots[0].series[0]?.valueFormatCode;
     return {
       ...base,
-      grid: gridOption(spec, hasTitle, titleHeight, false, {
+      grid: gridOption(spec, hasTitle, titleHeight, 0, {
         bottom: Boolean(spec.categoryAxis?.title),
-        left: Boolean(spec.valueAxis?.title),
+        left: spec.valueAxis,
       }),
       xAxis: buildAxisOption(spec.categoryAxis, 'value', defaults, date1904, xFormat, {
         axisLine: {
@@ -585,7 +593,7 @@ export function buildSlideChartOption(
 
   const series: SeriesOption[] = [];
   let percentStacked = false;
-  let hasTopLabels = false;
+  let labelHeight = 0;
   let hasNegativeValues = false;
   const primaryValues: (number | null)[] = [];
   const secondaryValues: (number | null)[] = [];
@@ -614,12 +622,11 @@ export function buildSlideChartOption(
 
       const color = item.color ?? item.line?.color ?? seriesColor(palette, seriesIndex);
       const seriesLabel = buildLabelConfig(item.labels, plot, defaults, item.valueFormatCode, date1904, isPercent ? raw : undefined);
-      if (seriesLabel?.position === 'top') hasTopLabels = true;
-      if (!hasTopLabels && item.pointLabels) {
+      if (seriesLabel?.position === 'top') labelHeight = Math.max(labelHeight, ptToPx(item.labels?.style?.sizePt ?? 9));
+      if (item.pointLabels) {
         for (const pointSpec of Object.values(item.pointLabels)) {
           if (hasVisibleChartLabel(pointSpec) && resolveLabelPosition(pointSpec, plot) === 'top') {
-            hasTopLabels = true;
-            break;
+            labelHeight = Math.max(labelHeight, ptToPx(pointSpec.style?.sizePt ?? 9));
           }
         }
       }
@@ -766,7 +773,7 @@ export function buildSlideChartOption(
   const keepAxisAtBottom = hasNegativeValues && spec.categoryAxis?.tickLabelPos === 'low';
   const categoryAxis = buildAxisOption(spec.categoryAxis, 'category', defaults, date1904, undefined, {
     data: categoryNames,
-    boundaryGap: spec.plots.some(plot => plot.type === SlideChartPlotType.Bar),
+    boundaryGap: spec.valueAxis?.betweenCategories === true || spec.plots.some(plot => plot.type === SlideChartPlotType.Bar),
     ...(keepAxisAtBottom ? {
       axisLine: {
         show: !spec.categoryAxis?.axisLine?.none,
@@ -797,9 +804,9 @@ export function buildSlideChartOption(
 
   return {
     ...base,
-    grid: gridOption(spec, hasTitle, titleHeight, hasTopLabels, {
+    grid: gridOption(spec, hasTitle, titleHeight, labelHeight, {
       bottom: Boolean(bottomAxis?.title),
-      left: Boolean(leftAxis?.title),
+      left: leftAxis,
       right: Boolean(secondaryAxis && !horizontal && spec.secondaryValueAxis?.title),
     }),
     ...(horizontal

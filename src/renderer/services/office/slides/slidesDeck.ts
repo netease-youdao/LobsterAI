@@ -1,5 +1,5 @@
 import { ContentType, RelType, type SlidesPackage } from './slidesPackage';
-import { bodyText, formatLines, linesOf, setBodyText } from './slidesText';
+import { bodyText, formatLines, linesOf, replaceBodyRanges, setBodyText, type TextReplacement } from './slidesText';
 import { create, descendants, el, elements, elementsNamed, flag, named, NS, num, relationshipId, remove } from './slidesXml';
 
 /**
@@ -293,7 +293,7 @@ export function notesText(pkg: SlidesPackage, slide: string): string {
   return formatLines(bodyText(named(notesBody(pkg.xml(notes)), 'txBody')));
 }
 
-export function setNotes(pkg: SlidesPackage, slide: string, text: string): void {
+export function setNotes(pkg: SlidesPackage, slide: string, text: string, ranges?: TextReplacement[]): void {
   let notes = notesOf(pkg, slide);
   if (!notes) {
     const presentation = presentationPart(pkg);
@@ -311,5 +311,6 @@ export function setNotes(pkg: SlidesPackage, slide: string, text: string): void 
   const doc = pkg.edit(notes);
   const body = named(notesBody(doc), 'txBody');
   if (!body) throw new SlidesEditError('The speaker notes of this slide have no text area.');
-  setBodyText(body, linesOf(text));
+  if (ranges) replaceBodyRanges(body, ranges);
+  else setBodyText(body, linesOf(text));
 }

@@ -8,6 +8,7 @@ export const PptCreation = {
 export const PptCreationError = { ModelUnavailable: 'ppt-model-unavailable' } as const;
 
 export const PptCreationIpc = {
+  Library: 'ppt-creation:library',
   GetCatalog: 'ppt-creation:get-catalog', GetAsset: 'ppt-creation:get-asset',
 } as const;
 export const PptExampleMode = { Direct: 'direct', Guided: 'guided' } as const;

@@ -283,6 +283,8 @@ export default defineConfig(({ command }) => {
     },
   },
   optimizeDeps: {
+    // Lazy style validation must not restart the dev renderer mid-draft on first upload.
+    include: ['zod'],
     exclude: ['electron'],
     esbuildOptions: {
       target: rendererTarget,

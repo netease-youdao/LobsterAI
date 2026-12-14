@@ -584,6 +584,7 @@ export class CoworkAttachmentStageService {
     options: {
       dshSessionId: string;
       useImageInput: boolean;
+      fileOnlyStageIds?: ReadonlySet<string>;
       isSubagent?: boolean;
       forceReupload?: boolean;
       uploader: DshAttachmentUploader;
@@ -599,7 +600,7 @@ export class CoworkAttachmentStageService {
       const resolved = await this.resolveSingleForSession({
         stageId,
         dshSessionId: options.dshSessionId,
-        useImageInput: options.useImageInput,
+        useImageInput: options.useImageInput && !options.fileOnlyStageIds?.has(stageId),
         isSubagent: Boolean(options.isSubagent),
         forceReupload: Boolean(options.forceReupload),
         uploader: options.uploader,

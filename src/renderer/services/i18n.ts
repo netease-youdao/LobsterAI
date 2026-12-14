@@ -7,6 +7,7 @@ import { mediaTranslations } from '../../shared/media/copy';
 import { neteaseMailTranslations } from '../../shared/neteaseMail/copy';
 import { pptCreationTranslations } from '../../shared/pptCreation/copy';
 import { pptCoverTranslations } from '../../shared/pptCreation/coverCopy';
+import { pptReviewTranslations } from '../../shared/pptCreation/reviewCopy';
 import { modelContextWindowTranslations } from '../../shared/providers/contextWindowCopy';
 import { remoteAgentSettingsTranslations } from '../../shared/remote/agentSettingsCopy';
 import { remoteAnnotationTranslations } from '../../shared/remote/annotationCopy';
@@ -530,6 +531,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     ...imageCreationTranslations.zh,
     ...pptCreationTranslations.zh,
     ...pptCoverTranslations.zh,
+    ...pptReviewTranslations.zh,
     officeSaved: '已自动保存',
     officePending: '等待保存…',
     officeSaving: '正在保存…',
@@ -6909,6 +6911,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     ...imageCreationTranslations.en,
     ...pptCreationTranslations.en,
     ...pptCoverTranslations.en,
+    ...pptReviewTranslations.en,
     officeSaved: 'All changes saved',
     officePending: 'Waiting to save…',
     officeSaving: 'Saving…',
