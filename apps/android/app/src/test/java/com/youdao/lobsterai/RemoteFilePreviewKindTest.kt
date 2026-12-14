@@ -8,7 +8,7 @@ class RemoteFilePreviewKindTest {
         assertEquals(RemoteFilePreviewKind.MARKDOWN, RemoteFilePreviewKind.resolve("天气报告.md", "text/plain"))
         assertEquals(RemoteFilePreviewKind.PDF, RemoteFilePreviewKind.resolve("report.pdf", "application/octet-stream"))
         assertEquals(RemoteFilePreviewKind.IMAGE, RemoteFilePreviewKind.resolve("photo.png", "image/png"))
-        assertEquals(RemoteFilePreviewKind.TEXT, RemoteFilePreviewKind.resolve("data.csv", "text/csv"))
+        assertEquals(RemoteFilePreviewKind.CSV, RemoteFilePreviewKind.resolve("data.csv", "text/csv"))
         assertEquals(RemoteFilePreviewKind.TEXT, RemoteFilePreviewKind.resolve("data.json", "application/json"))
         assertEquals(RemoteFilePreviewKind.HTML, RemoteFilePreviewKind.resolve("index.html", "text/html"))
         assertEquals(RemoteFilePreviewKind.MEDIA, RemoteFilePreviewKind.resolve("recording.m4a", "audio/mp4"))
@@ -31,10 +31,35 @@ class RemoteFilePreviewKindTest {
         assertEquals("photo (Preview copy only).png", previewExportName("photo.png", "Preview copy only"))
     }
 
-    @Test fun officeFilesKeepTheExistingExternalViewerPath() {
-        assertEquals(RemoteFilePreviewKind.EXTERNAL,
-            RemoteFilePreviewKind.resolve("slides.pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"))
-        assertEquals(RemoteFilePreviewKind.EXTERNAL,
-            RemoteFilePreviewKind.resolve("sheet.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
+    @Test fun modernOfficeAndCsvRecognizeFileNamesAndMimeTypes() {
+        val office = mapOf(
+            "docx" to "wordprocessingml.document",
+            "xlsx" to "spreadsheetml.sheet",
+            "pptx" to "presentationml.presentation",
+        )
+        office.forEach { (extension, subtype) ->
+            val mime = "application/vnd.openxmlformats-officedocument.$subtype"
+            assertEquals(RemoteFilePreviewKind.OFFICE,
+                RemoteFilePreviewKind.resolve("报告.${extension.uppercase()}", "application/octet-stream", "document"))
+            assertEquals(RemoteFilePreviewKind.OFFICE, RemoteFilePreviewKind.resolve("report", mime, "text"))
+        }
+        assertEquals(RemoteFilePreviewKind.CSV, RemoteFilePreviewKind.resolve("report.CSV", "text/plain", "text"))
+        assertEquals(RemoteFilePreviewKind.CSV, RemoteFilePreviewKind.resolve("report", "text/csv; charset=utf-8"))
+    }
+
+    @Test fun officeAndCsvDoNotOverrideExistingPreviewsWhenMetadataDisagrees() {
+        val docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        assertEquals(RemoteFilePreviewKind.PDF, RemoteFilePreviewKind.resolve("report.pdf", "text/csv"))
+        assertEquals(RemoteFilePreviewKind.IMAGE, RemoteFilePreviewKind.resolve("report.png", docx))
+        assertEquals(RemoteFilePreviewKind.MEDIA, RemoteFilePreviewKind.resolve("report.mp4", docx))
+        assertEquals(RemoteFilePreviewKind.MARKDOWN, RemoteFilePreviewKind.resolve("report.md", docx))
+        assertEquals(RemoteFilePreviewKind.TEXT, RemoteFilePreviewKind.resolve("report.docx", "text/plain", "text"))
+        assertEquals(RemoteFilePreviewKind.TEXT, RemoteFilePreviewKind.resolve("report.json", docx))
+    }
+
+    @Test fun legacyOfficeFilesRemainExternal() {
+        listOf("doc" to "msword", "xls" to "vnd.ms-excel", "ppt" to "vnd.ms-powerpoint").forEach { (extension, subtype) ->
+            assertEquals(RemoteFilePreviewKind.EXTERNAL, RemoteFilePreviewKind.resolve("report.$extension", "application/$subtype"))
+        }
     }
 }

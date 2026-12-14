@@ -2452,6 +2452,9 @@
 "artifact.link.syncing" = "文件正在同步，请稍后重试";
 "artifact.link.unavailable" = "该文件当前不可打开";
 "artifact.preview.rendered" = "排版";
+"artifact.preview.previousSection" = "上一段";
+"artifact.preview.nextSection" = "下一段";
+"artifact.preview.section" = "纯文本 · %d / %d";
 "artifact.preview.source" = "源码";
 "artifact.preview.unsupportedTitle" = "暂不支持应用内直接预览";
 "artifact.preview.unsupportedMessage" = "你可以将此文件保存到“文件”或使用其他 App 打开。";
