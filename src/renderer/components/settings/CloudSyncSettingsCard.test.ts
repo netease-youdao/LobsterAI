@@ -278,6 +278,16 @@ describe('resolveCloudSyncCardStatus', () => {
     });
   });
 
+  test('shows device verification instead of a blocking login notice after an ambiguous disconnect', () => {
+    const status = resolveCloudSyncCardStatus(connectedState({
+      connected: false, connectionStatus: RemoteConnectionStatus.Offline, errorCode: 4403,
+      connectionReason: RemoteConnectionReason.VerifyingDevice,
+    }), null, { settling: false });
+    expect(status).toEqual({
+      badgeTone: SettingsStatusTone.Progress, badgeLabel: i18nService.t('remoteVerifyingDevice'), syncNotice: null,
+    });
+  });
+
   test('keeps transient server-unavailable quiet in the badge without a red notice, while still surfacing blocking failures', () => {
     const settling = resolveCloudSyncCardStatus(
       connectedState({
@@ -660,6 +670,14 @@ describe('CloudSyncSettingsCard', () => {
     });
     const stabilized = stabilizeTransientSyncStatus(initial, resolveCloudSyncCardStatus(refreshingState, null), refreshingState, null);
     expect(stabilized?.status).toEqual(initial?.status);
+
+    // The first online snapshot can still be waiting for statistics after a successful hello.
+    for (const connectionReason of [RemoteConnectionReason.VerifyingDevice, RemoteConnectionReason.Reconnecting]) {
+      const offline = connectedState({ connected: false, connectionReason });
+      const pending = stabilizeTransientSyncStatus(initial, resolveCloudSyncCardStatus(offline, null), offline, null);
+      const online = resolveCloudSyncCardStatus(refreshingState, null);
+      expect(stabilizeTransientSyncStatus(pending, online, refreshingState, null)?.status).toEqual(online);
+    }
 
     // Settled idle or account epoch change immediately replaces previous progress.
     const idleState = connectedState({

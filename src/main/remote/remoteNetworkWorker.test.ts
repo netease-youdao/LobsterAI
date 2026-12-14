@@ -17,6 +17,15 @@ beforeAll(() => {
   buildSync({ entryPoints: [path.join(__dirname, 'remoteNetworkWorker.ts')], outfile: worker, bundle: true, platform: 'node', format: 'cjs' });
   fs.writeFileSync(bootstrap, `
     const dc = require('diagnostics_channel');
+    // On Windows the parent's wall clock can lag this child even after IPC delivery.
+    const startedAt = Date.now();
+    const send = process.send.bind(process);
+    process.send = (message, ...args) => {
+      if (message.sentAtEpochMs !== undefined) {
+        message = { ...message, testClock: { startedAt, observedAt: Date.now() } };
+      }
+      return send(message, ...args);
+    };
     global.fetch = async (url, init) => {
       if (String(url).endsWith('?fail=true')) throw new Error('private-fetch-error');
       if (String(url).includes('/input-assets/')) return new Response(new Uint8Array([1,2,3,4]));
@@ -30,15 +39,17 @@ beforeAll(() => {
         if (parsed.hostname !== 'mock-ws.invalid') return new RealWebSocket(url);
         this.readyState = 0;
         const mode = parsed.searchParams.get('mode') || 'clean';
+        // Real Node and Electron publish request:create synchronously in the constructor.
+        const req = { path: parsed.pathname + parsed.search, headers: ['sec-websocket-key', 'dGVzdA=='] };
+        dc.channel('undici:request:create').publish({ request: req });
         queueMicrotask(() => {
-          const req = { path: parsed.pathname + parsed.search, headers: ['sec-websocket-key', 'dGVzdA=='] };
-          dc.channel('undici:request:create').publish({ request: req });
-          if (mode === 'upgrade502') {
+          if (mode === 'upgrade502' || mode === 'upgrade429') {
             dc.channel('undici:request:headers').publish({
               request: req,
               response: {
-                statusCode: 502,
-                headers: [Buffer.from('X-Remote-Request-Id'), Buffer.from('11111111-2222-4333-8444-555555555555')],
+                statusCode: mode === 'upgrade429' ? 429 : 502,
+                headers: [Buffer.from('X-Remote-Request-Id'), Buffer.from('11111111-2222-4333-8444-555555555555'),
+                  Buffer.from('Retry-After'), Buffer.from(mode === 'upgrade429' ? '95' : 'private-header')],
               },
             });
             this.dispatchEvent(new Event('error'));
@@ -59,7 +70,8 @@ beforeAll(() => {
             this.dispatchEvent(new Event('error'));
           } else {
             const close = new Event('close');
-            close.code = 1001; close.wasClean = true;
+            close.code = mode === 'clean' ? 1001 : 4403; close.wasClean = true;
+            close.reason = mode === 'revoked' ? 'Device revoked' : 'private-peer-reason';
             this.dispatchEvent(close);
           }
         });
@@ -128,7 +140,8 @@ function expectWorkerTiming(value: any): void {
   expect(Number.isFinite(value.transportMs)).toBe(true); expect(value.transportMs).toBeGreaterThanOrEqual(0);
   expect(value.transportMs).toBeLessThan(24 * 60 * 60 * 1000);
   expect(Number.isSafeInteger(value.sentAtEpochMs)).toBe(true); expect(value.sentAtEpochMs).toBeGreaterThan(0);
-  expect(value.sentAtEpochMs).toBeLessThanOrEqual(Date.now());
+  expect(value.sentAtEpochMs).toBeGreaterThanOrEqual(value.testClock.startedAt);
+  expect(value.sentAtEpochMs).toBeLessThanOrEqual(value.testClock.observedAt);
 }
 it('adds finite child timings to success and fetch errors without changing their response fields', async () => {
   const successful = await request(base + '/v1/capabilities'); expectWorkerTiming(successful.result);
@@ -190,6 +203,18 @@ it('reports sanitized websocket close diagnostics for invalid URL, upgrade rejec
     diagnostic: { opened: true, wasClean: true, reason: RemoteSocketCloseReason.Closed } });
 
   expect(JSON.stringify([invalid, upgrade, refused, rst, clean])).not.toMatch(/private-ticket|private-connect-error|private-rst/);
+});
+
+it('forwards only a valid upgrade cooldown and finite denial classifications', async () => {
+  const upgrade = await openSocket('wss://mock-ws.invalid/api/remote/v1/ws?mode=upgrade429');
+  expect(upgrade.diagnostic).toMatchObject({ httpStatus: 429, retryAfterMs: 95_000 });
+  const invalid = await openSocket('wss://mock-ws.invalid/api/remote/v1/ws?mode=upgrade502');
+  expect(invalid.diagnostic).not.toHaveProperty('retryAfterMs');
+  const revoked = await openSocket('wss://mock-ws.invalid/api/remote/v1/ws?mode=revoked');
+  const legacy = await openSocket('wss://mock-ws.invalid/api/remote/v1/ws?mode=legacy');
+  expect(revoked).toMatchObject({ code: 4403, diagnostic: { reason: RemoteSocketCloseReason.AuthorizationDenied } });
+  expect(legacy).toMatchObject({ code: 4403, diagnostic: { reason: RemoteSocketCloseReason.Closed } });
+  expect(JSON.stringify([upgrade, invalid, revoked, legacy])).not.toMatch(/private-header|private-peer-reason|Device revoked/);
 });
 
 it('validates canonical base64 upload bodies without re-encoding allocations and preserves budget errors', async () => {

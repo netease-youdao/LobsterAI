@@ -640,14 +640,14 @@ describe('sanitized websocket close diagnostics', () => {
       type: Message.SocketClosed, id, code: 1006,
       diagnostic: {
         opened: true, wasClean: false, reason: RemoteSocketCloseReason.TransportError,
-        httpStatus: 502, requestId, systemCode: 'ECONNRESET',
+        httpStatus: 502, requestId, systemCode: 'ECONNRESET', retryAfterMs: 75_000,
         extra: 'private-secret',
       },
     });
     expect(closed).toHaveBeenCalledWith({ code: 1006 });
     expect(socket.closeDiagnostic).toEqual({
       opened: true, wasClean: false, reason: RemoteSocketCloseReason.TransportError,
-      httpStatus: 502, requestId, systemCode: 'ECONNRESET',
+      httpStatus: 502, requestId, systemCode: 'ECONNRESET', retryAfterMs: 75_000,
     });
 
     const bad = transport.socket('wss://example.com/api/remote/v1/ws');
@@ -657,7 +657,7 @@ describe('sanitized websocket close diagnostics', () => {
       type: Message.SocketClosed, id: badId, code: 1006,
       diagnostic: {
         opened: 'yes', wasClean: 1, reason: 'PRIVATE_REASON',
-        httpStatus: 999, requestId: 'not-a-uuid', systemCode: 'PRIVATE_CODE',
+        httpStatus: 999, requestId: 'not-a-uuid', systemCode: 'PRIVATE_CODE', retryAfterMs: -50,
       },
     });
     expect(bad.closeDiagnostic).toBeUndefined();

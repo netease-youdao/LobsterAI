@@ -398,8 +398,10 @@ export class RemoteLocalGc {
   private async referenced(filePath: string): Promise<boolean> {
     const version = this.databaseVersion();
     if (archivedRemoteSyncReferences(this.deps.store).paths.has(filePath)) return true;
+    // Compare equally escaped strings, keeping the conservative substring check for active jobs.
+    const escapedPath = stableJson(filePath).slice(1, -1);
     for (const prefix of ['desktopAsset:', DESKTOP_INPUT_RUN_PREFIX, 'fileOutput:', 'inputPreparation:'])
-      if (await this.scanReferences(prefix, value => stableJson(value).includes(filePath))) return true;
+      if (await this.scanReferences(prefix, value => stableJson(value).includes(escapedPath))) return true;
     return version !== this.databaseVersion();
   }
   private fileDirectories(value: CacheFile): string[] | null {

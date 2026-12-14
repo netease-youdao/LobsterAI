@@ -1,7 +1,8 @@
 import {
-  RemoteConnectionAction, type RemoteConnectionOperation, RemoteConnectionReleaseState, type RemoteConnectionRemoveRequest,
+  REMOTE_DEVICE_CONNECTIONS_PATH, RemoteConnectionAction, type RemoteConnectionOperation, RemoteConnectionReleaseState, type RemoteConnectionRemoveRequest,
   type RemoteConnectionResumeRequest, type RemoteConnectionsSnapshot, type RemoteDeviceConnection,
 } from '../../shared/remote/connections';
+import { checkDeviceAdmission, DeviceCheckAction, type RemoteDeviceCheck } from './remoteConnectionRecovery';
 
 interface ConnectionClientDependencies {
   guard(): () => void;
@@ -25,14 +26,33 @@ export class RemoteConnectionClient {
     const supported = await this.deps.ensure(); assertCurrent();
     if (!supported) return { supported: false, observedAt: new Date().toISOString(), presenceAvailable: false,
       quota: { maxOnlineDesktops: 5, onlineSlotsUsed: null, scope: 'account_scope' }, currentDevice: null, connections: [] };
-    const result: RemoteConnectionsSnapshot = await this.deps.request('/device-connections');
+    const result = await this.readSnapshot();
+    assertCurrent();
+    if (result.currentDevice) this.deps.observe(result.currentDevice);
+    return result;
+  }
+
+  /** Recovery must neither register a device nor apply a late read before its caller checks the epoch. */
+  async verify(check: RemoteDeviceCheck, currentVersion: () => string | null) {
+    const snapshot = await this.readSnapshot();
+    const version = currentVersion();
+    if (version === null) return null;
+    const decision = checkDeviceAdmission(check, snapshot, version);
+    if (snapshot.currentDevice && decision.action !== DeviceCheckAction.Retry && decision.action !== DeviceCheckAction.Pause) {
+      this.deps.observe(snapshot.currentDevice);
+    }
+    return decision;
+  }
+
+  private async readSnapshot(): Promise<RemoteConnectionsSnapshot> {
+    const assertCurrent = this.deps.guard();
+    const result: RemoteConnectionsSnapshot = await this.deps.request(REMOTE_DEVICE_CONNECTIONS_PATH);
     assertCurrent();
     if (!result || !Array.isArray(result.connections) || !result.quota || typeof result.presenceAvailable !== 'boolean') throw new Error('Invalid connection management response');
     if (result.currentDevice) {
       if (result.currentDevice.deviceId !== this.deps.deviceId() || !validVersion(result.currentDevice.connectionVersion)) throw new Error('Invalid current device identity');
-      this.deps.observe(result.currentDevice);
     }
-    return { ...result, supported: true };
+    return { ...result, supported: result.supported !== false };
   }
 
   async remove(input: RemoteConnectionRemoveRequest): Promise<RemoteConnectionOperation> {

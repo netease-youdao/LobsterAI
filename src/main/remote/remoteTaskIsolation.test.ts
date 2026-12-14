@@ -16,13 +16,16 @@ import { RemoteNetworkFailure } from './remoteNetworkProtocol';
 import { RemoteStore, type SyncRow } from './remoteStore';
 
 const owner = { userId: 'isolation-owner', scopeKey: 'personal' };
-const dispose: Array<() => void> = [];
-afterEach(() => { dispose.splice(0).reverse().forEach(fn => fn()); vi.restoreAllMocks(); vi.useRealTimers(); });
+const dispose: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  try { for (const clean of dispose.splice(0).reverse()) await clean(); }
+  finally { vi.restoreAllMocks(); vi.useRealTimers(); }
+});
 const ok = (data: unknown): Response => new Response(JSON.stringify({ code: 0, data }));
 function fixture() {
   const directory = mkdtempSync(join(tmpdir(), 'remote-task-isolation-'));
   dispose.push(() => rmSync(directory, { recursive: true, force: true }));
-  const db = new Database(join(directory, 'core.sqlite')); dispose.push(() => db.close());
+  const db = new Database(join(directory, 'core.sqlite')); dispose.push(() => { db.close(); });
   db.exec(`CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,title TEXT,created_at INTEGER,updated_at INTEGER,status TEXT);
     CREATE TABLE cowork_messages(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,content TEXT,metadata TEXT,created_at INTEGER,sequence INTEGER);`);
   const store = new RemoteStore(db);
@@ -38,7 +41,7 @@ function fixture() {
     metadata: { name: 'Desktop', hostName: 'host', platform: 'macos', appVersion: '1', instanceLabel: 'default' },
     execute: vi.fn(), prepare: vi.fn(), onAccountChange: vi.fn(),
   });
-  dispose.push(() => bridge.stop());
+  dispose.push(() => bridge.dispose());
   vi.spyOn(bridge.displaySnapshot, 'read').mockReturnValue(null);
   bridge.owner = owner; bridge.registration = { deviceId: 'desktop', ...owner, metadataVersion: '1' };
   bridge.generation = '1'; bridge.sameAccountAccess = true;

@@ -38,6 +38,10 @@ describe('remote sync diagnostic metadata', () => {
   it('separates endpoint, route epoch and local classification failures without logging URLs', () => {
     const route = remoteDiagnosticRoute('/devices/private-host/commands/unresolved?cursor=secret');
     expect(route).toBe('/devices/:deviceId/commands/unresolved');
+    expect(remoteDiagnosticRoute('/device-connections?secret=hidden')).toBe('/device-connections');
+    expect(remoteSyncRequestMetadata('/device-connections', {})).toMatchObject({ operation: 'connection' });
+    expect(remoteSyncErrorMetadata({ data: { limitKind: 'database_admission' } })).toMatchObject({ limitKind: 'database_admission' });
+    expect(remoteSyncErrorMetadata({ data: { limitKind: privateText } })).not.toHaveProperty('limitKind');
     expect(remoteSyncRequestMetadata('/devices/desktop/commands/unresolved?cursor=secret', {})).toMatchObject({ operation: 'command_poll' });
     expect(remoteDiagnosticRoute('/private/secret')).toBeNull();
     const fields = { routeEpoch: 1234, targetId: 'target-a', lane: 'control', method: 'GET', apiVersion: 4,
@@ -274,6 +278,19 @@ describe('safe websocket connection diagnostics', () => {
     remoteDiagnosticLog(RemoteConnectionDiagnostic.Event, { ...base, reason: RemoteSocketCloseReason.UpgradeRejected, httpStatus: 503 }, 'warn');
     remoteDiagnosticLog(RemoteConnectionDiagnostic.Event, { ...base, stage: RemoteSocketStage.Online, closeCode: 4408, reason: RemoteSocketCloseReason.HeartbeatTimeout }, 'warn');
     expect(logged).toHaveLength(5);
+  });
+
+  it('retains distinct known rate limits for one route while dropping arbitrary details', () => {
+    const report = (limitKind: unknown) => remoteDiagnosticLog('remote.request.completed', {
+      deviceId: 'desktop-limited', routeTemplate: '/connection-tickets', httpStatus: 429,
+      error: { code: 47011, httpStatus: 429, data: { reason: 'RATE_LIMITED', limitKind, privateText } },
+    }, 'warn');
+    const kinds = ['database_admission', 'device_request', 'http', 'ticket', 'credential-validation', 'history_recovery'];
+    for (const kind of kinds) { report(kind); report(kind); }
+    report(privateText);
+    report({ name: privateText });
+    expect(logged.map(row => (row.error as Record<string, unknown>).limitKind)).toEqual([...kinds, undefined]);
+    expect(JSON.stringify(logged)).not.toContain(privateText);
   });
 
   it('retains fixed availability and control diagnostic error codes while rejecting appended private text', () => {
