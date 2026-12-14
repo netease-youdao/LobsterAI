@@ -1,5 +1,6 @@
 package com.youdao.lobsterai
 
+import android.content.res.Configuration
 import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
@@ -52,7 +53,7 @@ class LoginPhoneRegionInteractionTest {
         instrumentation.waitForIdleSync()
     }
 
-    @Test fun switchingRegionsKeepsFieldPositionAndRevalidatesWithoutLosingFocus() {
+    @Test fun switchingRegionsKeepsFieldPositionRevalidatesAndResumesEditing() {
         val activity = foregroundUiTestActivity()
         val region = mutableStateOf(LoginPhoneRegion.MAINLAND)
         val input = mutableStateOf("81234567")
@@ -66,11 +67,25 @@ class LoginPhoneRegionInteractionTest {
             }
             return visible
         }
-        fun select(choice: LoginPhoneRegion) {
+        fun awaitKeyboard(expected: Boolean) {
+            val deadline = SystemClock.uptimeMillis() + 3000
+            while (keyboardVisible() != expected && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(50)
+            assertEquals("Keyboard visibility", expected, keyboardVisible())
+        }
+        val phone = L10n.source("手机号")
+        fun openMenu() {
+            val anchor = bounds(prefix())
+            val field = bounds(phone)
             click(prefix())
             SystemClock.sleep(400)
+            awaitKeyboard(false)
+            assertEquals(anchor, bounds(prefix()))
+            assertEquals(field, bounds(phone))
+        }
+        fun select(choice: LoginPhoneRegion) {
+            openMenu()
             val target = L10n.source(choice.label) + " +" + choice.prefix
-            // Small screens scroll the list instead of covering the anchor or keyboard.
+            // Small screens scroll the list instead of covering the anchor.
             val selected = node(L10n.source(region.value.label) + " +" + region.value.prefix)
             if (find(automation.rootInActiveWindow, target) == null) {
                 val list = generateSequence(selected) { it.parent }.firstOrNull { it.isScrollable }
@@ -93,10 +108,10 @@ class LoginPhoneRegionInteractionTest {
                     }
                 }
             }
-            val phone = L10n.source("手机号")
             val send = L10n.source("获取验证码")
             node(L10n.source("清除"))
             SystemClock.sleep(500)
+            if (activity.resources.configuration.keyboard == Configuration.KEYBOARD_NOKEYS) awaitKeyboard(true)
             val keyboardWasVisible = keyboardVisible()
             val initial = bounds(phone)
             val anchor = bounds(prefix())
@@ -104,20 +119,27 @@ class LoginPhoneRegionInteractionTest {
             assertNull(submitted.value)
             for (choice in LoginPhoneRegion.entries.drop(1) + LoginPhoneRegion.MAINLAND + LoginPhoneRegion.SINGAPORE) {
                 select(choice)
-                assertEquals(keyboardWasVisible, keyboardVisible())
+                awaitKeyboard(keyboardWasVisible)
                 assertEquals(anchor, bounds(prefix()))
                 assertEquals(initial, bounds(phone))
                 // The clear button exists only for a non-empty, focused phone field.
                 node(L10n.source("清除"))
             }
+            openMenu()
             click(L10n.source("手机号登录"))
-            SystemClock.sleep(500)
+            SystemClock.sleep(400)
             assertFalse(keyboardVisible())
+            assertEquals(LoginPhoneRegion.SINGAPORE, region.value)
+            // Reselecting the same entry also resumes typing, even after cancellation.
+            select(LoginPhoneRegion.SINGAPORE)
+            awaitKeyboard(keyboardWasVisible)
+            node(L10n.source("清除"))
+            click(L10n.source("手机号登录"))
+            awaitKeyboard(false)
             select(LoginPhoneRegion.HONG_KONG)
-            assertFalse(keyboardVisible())
-            click(phone)
-            SystemClock.sleep(500)
-            assertEquals(keyboardWasVisible, keyboardVisible())
+            awaitKeyboard(keyboardWasVisible)
+            assertEquals(anchor, bounds(prefix()))
+            assertEquals(initial, bounds(phone))
             click(send)
             assertEquals("852-81234567", submitted.value)
         } finally {
