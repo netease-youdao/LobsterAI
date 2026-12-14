@@ -672,6 +672,8 @@ internal class RemoteApiException(
     val reasonDetail: String? = null,
     val retryAfterMs: Int? = null,
     val reason: String? = null,
+    val retryable: Boolean? = null,
+    val limitKind: String? = null,
 ) : Exception(message) {
     val isSyncTargetChanged: Boolean get() = httpStatus == 409 && code == 47039
 }
@@ -2957,7 +2959,8 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
                 val failure = apiException(status, envelope, "远程服务请求失败（HTTP $status，code $code）")
                 if (status == 429) throw RemoteApiException(status, failure.code, failure.message.orEmpty(),
                     failure.reasonDetail, maxOf(failure.retryAfterMs ?: 0,
-                        RemoteRetryAfter.millis(connection.getHeaderField("Retry-After")) ?: 0), failure.reason)
+                        RemoteRetryAfter.millis(connection.getHeaderField("Retry-After")) ?: 0),
+                    failure.reason, failure.retryable, failure.limitKind)
                 throw failure
             }
             return envelope.optJSONObject("data") ?: run {
@@ -3066,6 +3069,8 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
                 details.has("retryAfterMs") && !details.isNull("retryAfterMs")
             },
             reason = details?.nullableString("reason"),
+            retryable = details?.optBoolean("retryable")?.takeUnless { details.isNull("retryable") },
+            limitKind = details?.nullableString("limitKind"),
         )
     }
 

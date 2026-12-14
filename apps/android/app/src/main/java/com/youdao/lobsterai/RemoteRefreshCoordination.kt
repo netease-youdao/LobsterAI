@@ -41,9 +41,12 @@ internal object RemoteCatalogTargets {
     }
 }
 
-/** Shared HTTP backoff for partial reads and 47014. Commands, history and WebSocket stay independent. */
+/** Shared HTTP backoff for partial reads, 47014 and rate-limited snapshots. Commands, history and WebSocket stay independent. */
 internal class RemoteSnapshotRetryCoordinator(private val schedule: (Long, () -> Unit) -> (() -> Unit)) {
     data class Key(val ownerId: String, val sessionId: String, val detailEpoch: Int, val connectionEpoch: Int)
+    private var rateLimitKey: Key? = null
+    private var rateLimitAttempts = 0
+    private var manualRetryKey: Key? = null
     private var partialVersion: Triple<Key, RemoteReadViewVersion?, RemoteReadViewState>? = null
     private var multiplier = 1
     private var partialWait = false
@@ -51,6 +54,35 @@ internal class RemoteSnapshotRetryCoordinator(private val schedule: (Long, () ->
     private var revision = 0L
     private var cancelScheduled: (() -> Unit)? = null
     fun isWaiting(key: Key) = pending == key
+    fun requiresManualRetry(key: Key) = manualRetryKey == key
+
+    fun resetRateLimit() {
+        manualRetryKey = null
+        rateLimitKey = null
+        rateLimitAttempts = 0
+    }
+
+    // Only a failed read consumes the budget. Polls and socket hints share its timer.
+    fun rateLimitDelay(key: Key, error: RemoteApiException, hasLiveContent: Boolean): Int? {
+        if (error.httpStatus != 429) return null
+        if (rateLimitKey != key) {
+            resetRateLimit()
+            rateLimitKey = key
+        }
+        if (rateLimitAttempts >= 3 || (error.code != 47011 && error.code != -1) ||
+            error.retryable == false || error.limitKind in setOf(
+                "mobile_connections", "device_reconnect_cooldown", "device_connection_closing")) {
+            // Marking the detail stale normally starts a six-second poll. Do not restart it here.
+            manualRetryKey = key
+            return null
+        }
+        // Initial loads and cache-only views keep their visible recovery UI.
+        if (!hasLiveContent) return null
+        val delay = 2_000 shl rateLimitAttempts
+        rateLimitAttempts++
+        return maxOf(delay, error.retryAfterMs ?: 0)
+    }
+
     fun partialDelay(key: Key, view: RemoteReadViewResult): Int {
         val version = Triple(key, view.version, view.state)
         multiplier = if (partialVersion == version) (multiplier * 2).coerceAtMost(64) else 1
@@ -83,6 +115,7 @@ internal class RemoteSnapshotRetryCoordinator(private val schedule: (Long, () ->
         }
     }
     fun cancel() {
+        resetRateLimit()
         partialVersion = null
         clearTimer()
     }
