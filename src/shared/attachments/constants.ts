@@ -4,6 +4,7 @@ export const AttachmentIpcChannel = {
   StageFromBytes: 'attachment:stageFromBytes',
   DiscardStaged: 'attachment:discardStaged',
   ReadDurableImage: 'attachment:readDurableImage',
+  ResolveDurableFilePath: 'attachment:resolveDurableFilePath',
   OpenPermissionSettings: 'attachment:openPermissionSettings',
   PickAccessibleFile: 'attachment:pickAccessibleFile',
 } as const;

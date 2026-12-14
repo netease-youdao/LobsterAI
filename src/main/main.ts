@@ -10848,6 +10848,7 @@ if (!gotTheLock) {
   // DSH-aligned attachment intake & staging IPC handlers
   registerAttachmentHandlers(ipcMain, {
     stageService: getAttachmentStageService(),
+    dshHomeDir: path.join(app.getPath('userData'), DSH_PROFILE_DIR_NAME),
     clipboard,
     resolvePreUploadTarget: (sessionId) => (
       getDshBootstrap().runtimeAdapter.resolveAttachmentPreUploadTarget(sessionId)

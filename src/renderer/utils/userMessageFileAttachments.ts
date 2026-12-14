@@ -5,7 +5,7 @@
  * appends machine-generated lines like "输入文件: /abs/path" to the prompt text.
  * This module parses those lines back out at render time so the UI can show
  * clickable attachment cards instead of raw path text.
- * DISPLAY ONLY — does not affect what was sent to the AI model.
+ * Copying a message also uses this format to keep paths together at the end.
  */
 
 import { extractPastedTextBlocks } from '../../shared/cowork/pastedText';
@@ -53,17 +53,7 @@ function normalizePathKey(rawPath: string): string {
     : normalized;
 }
 
-/**
- * Splits the machine-generated trailing attachment block out of a user
- * message. Attachment-looking text in the body is intentionally preserved.
- */
-export function extractUserMessageFileAttachments(
-  content: string,
-): ExtractedUserMessageFileAttachments {
-  if (!content) {
-    return { text: content, attachments: [] };
-  }
-
+function parseTrailingAttachmentLines(content: string) {
   const parsedLines: Array<{ label: string; path: string }> = [];
   const lines = content.split('\n');
   let attachmentStart = lines.length;
@@ -73,6 +63,45 @@ export function extractUserMessageFileAttachments(
     parsedLines.push({ label: match[1], path: match[2].trim() });
     attachmentStart = index;
   }
+  return { lines, attachmentStart, parsedLines };
+}
+
+/** Keep filename-only fallbacks before the path block, so all valid paths still parse on resend. */
+export function appendCopiedMessageFiles(
+  content: string,
+  files: { path?: string; name: string }[],
+  fileLabel: string,
+): string {
+  if (!files.length) return content;
+  const { lines, attachmentStart, parsedLines } = parseTrailingAttachmentLines(content);
+  const seen = new Set(parsedLines.map(item => normalizePathKey(item.path)));
+  const names: string[] = [];
+  const paths: string[] = [];
+  for (const { path, name } of files) {
+    if (!path) {
+      if (name) names.push(`${fileLabel}: ${name}`);
+      continue;
+    }
+    const key = normalizePathKey(path);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    paths.push(`${fileLabel}: ${path}`);
+  }
+  if (parsedLines.length) {
+    lines.splice(attachmentStart, 0, ...names);
+    return [...lines, ...paths].join('\n');
+  }
+  return [content, names.join('\n'), paths.join('\n')].filter(Boolean).join('\n\n');
+}
+
+/**
+ * Splits the machine-generated trailing attachment block out of a user
+ * message. Attachment-looking text in the body is intentionally preserved.
+ */
+export function extractUserMessageFileAttachments(
+  content: string,
+): ExtractedUserMessageFileAttachments {
+  const { lines, attachmentStart, parsedLines } = parseTrailingAttachmentLines(content);
   if (parsedLines.length === 0) {
     return { text: content, attachments: [] };
   }
