@@ -105,6 +105,7 @@ internal fun TaskComposerField(
     onVoiceInvalidated: () -> Unit = {},
     textFocusRequest: Int = 0,
     onTextFocusRequestConsumed: (Int) -> Unit = {},
+    onEditingChanged: ((Boolean) -> Unit)? = null,
     onSend: () -> Unit,
     attachmentPreview: (@Composable () -> Unit)? = null,
     stopControl: TaskComposerStopControl? = null,
@@ -148,6 +149,9 @@ internal fun TaskComposerField(
     var editorLayoutExpanded by remember(showsVoiceInput) { mutableStateOf(false) }
     var expanded by remember { mutableStateOf(false) }
     var restoreFocusRequest by remember { mutableStateOf(0) }
+    if (onEditingChanged != null) LaunchedEffect(textFocused, expanded, restoreFocusRequest) {
+        onEditingChanged(textFocused || expanded || restoreFocusRequest > 0)
+    }
     var contentHeightPx by remember { mutableStateOf(0) }
     val localDensity = LocalDensity.current
     val imeBottom = WindowInsets.ime.getBottom(localDensity)

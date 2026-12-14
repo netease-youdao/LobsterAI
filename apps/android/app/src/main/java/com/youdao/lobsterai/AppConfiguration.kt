@@ -8,9 +8,10 @@ internal enum class AppEnvironment(val apiBaseUrl: URL) {
     TEST(URL(BuildConfig.TEST_API_ORIGIN)),
     PRODUCTION(URL("https://lobsterai-server.youdao.com"));
 
-    val expertAvatarCatalogUrl: String get() = "https://api-overmind.youdao.com/openapi/get/luna/hardware/lobsterai/${if (this == TEST) "test" else "prod"}/expert-store"
-
-    val modelIconCatalogUrl: String get() = "https://api-overmind.youdao.com/openapi/get/luna/hardware/lobsterai/${if (this == TEST) "test" else "prod"}/models-by-id"
+    private val catalogBaseUrl: String get() = "https://api-overmind.youdao.com/openapi/get/luna/hardware/lobsterai/${if (this == TEST) "test" else "prod"}"
+    val expertAvatarCatalogUrl: String get() = "$catalogBaseUrl/expert-store"
+    val modelIconCatalogUrl: String get() = "$catalogBaseUrl/models-by-id"
+    val mobileVersionUrl: String get() = "$catalogBaseUrl/mobile-version"
 
     companion object {
         fun resolve(value: String?): AppEnvironment =
