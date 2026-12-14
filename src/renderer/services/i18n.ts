@@ -2576,8 +2576,11 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkOpenClawRunning: 'AI 引擎已就绪',
     coworkOpenClawError: 'AI 引擎启动失败。',
     coworkOpenClawQuickRepair: '一键修复',
+    dshCredentialLockHint: 'AI 引擎暂时无法取得本地凭据的写入锁。请退出其他使用同一目录的引擎进程，再点击“一键修复”。请保留凭据文件。',
+    dshCredentialAccessHint: '本地凭据文件或所在目录的权限不符合要求。请检查当前账户的访问权限，并确保只有当前账户能读取凭据文件，然后重试。',
+    dshCredentialInvalidHint: 'AI 引擎无法读取本地凭据的内容。原文件已保留，请联系支持人员排查。请勿发送凭据文件或密钥。',
     coworkOpenClawErrorRepairHint:
-      '一键修复会先备份引擎数据，再修复升级后的配置、数据库和内置插件问题，并重启 AI 引擎。聊天记录、记忆内容、模型配置和工作区文件会保留。数据较多时可能需要几分钟。',
+      '一键修复会尝试重启 AI 引擎并检查它能否正常运行。修复期间请保持应用打开。聊天记录、记忆、模型配置和工作区文件会保留。',
     coworkOpenClawRuntimeMissingError: 'AI 引擎运行时文件缺失，安装未完成。',
     coworkOpenClawRuntimeDamagedError: 'AI 引擎运行文件损坏，无法启动。',
     coworkOpenClawRuntimeDamagedRepairHint:
@@ -9035,8 +9038,11 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkOpenClawRunning: 'AI engine is ready',
     coworkOpenClawError: 'The AI engine failed to start.',
     coworkOpenClawQuickRepair: 'Quick Repair',
+    dshCredentialLockHint: 'The AI engine could not lock local credentials for writing. Close other engine processes using the same folder, then choose Quick Repair. Keep the credentials file in place.',
+    dshCredentialAccessHint: 'Check your account’s access to the local credentials file and its folder. Make sure only your account can read the file, then try again.',
+    dshCredentialInvalidHint: 'The AI engine could not read the local credentials. The original file was preserved. Contact support without sharing the credentials file or any keys.',
     coworkOpenClawErrorRepairHint:
-      'Quick Repair backs up engine data, repairs configuration, databases, and bundled plugins after an upgrade, then restarts the AI engine. Chats, memory content, model settings, and workspace files are retained. Large backups may take a few minutes.',
+      'Quick Repair tries to restart the AI engine and checks that it is working. Keep the app open until the check finishes. Your chats, memories, model settings, and workspace files are preserved.',
     coworkOpenClawRuntimeMissingError:
       'AI engine runtime files are missing — the installation did not complete.',
     coworkOpenClawRuntimeDamagedError: 'AI engine runtime files are damaged. Startup has stopped.',

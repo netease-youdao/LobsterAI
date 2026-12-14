@@ -83,6 +83,18 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // declares a string that must exist afterwards, so a silent no-op fails the
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
+  ...[
+    ['dsh-atomic-write/lib/credential-lock.mjs', 'async function recoverCredentialLock('],
+    ['dsh-atomic-write/lib/index.js', 'if (managed) await publishCredentialLock(lockPath);'],
+    ['dsh-credentials-local/lib/index.js', 'await recoverCredentialLock(this.spec.filename);'],
+    ['dsh-credentials-local/lib/index.js', 'async lobsterReadCommittedRecord(key)'],
+    ['dsh-client-connection/lib/index.js', 'await credentials.lobsterReadCommittedRecord(AUTH_RECORD_KEY)'],
+  ].map(([file, expect]) => ({
+    patch: '19-credential-lock.cjs',
+    file: `node_modules/@deepseek-ai/${file}`,
+    expect,
+    occurrences: 1,
+  })),
   {
     patch: '18-plugin-runtime.cjs',
     file: 'node_modules/@deepseek-ai/dsh-tools/lib/index.js',
@@ -347,7 +359,8 @@ function runOrFail(command, args, options, description) {
 
 function computePatchHash() {
   if (!fs.existsSync(patchesDir)) return 'none';
-  const patchFiles = listPatchFileNames();
+  // Include runtime modules copied by patches as well as the transforms.
+  const patchFiles = fs.readdirSync(patchesDir).filter(name => /\.[cm]js$/.test(name)).sort();
   if (patchFiles.length === 0) return 'none';
   const hash = crypto.createHash('sha256');
   for (const name of patchFiles) {
