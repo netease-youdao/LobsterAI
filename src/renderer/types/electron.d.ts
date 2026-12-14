@@ -121,7 +121,7 @@ import type {
   CoworkSearchMessageCursor,
   CoworkSessionContentMatch,
 } from '../../shared/cowork/search';
-import type { CoworkSessionFilterQuery } from '../../shared/cowork/sessionFilter';
+import type { CoworkSessionFilterQuery, CoworkSessionListOptions } from '../../shared/cowork/sessionFilter';
 import type {
   CoworkSideChatActionResponse,
   CoworkSideChatCreateRequest,
@@ -1323,13 +1323,7 @@ interface IElectronAPI {
     remoteManaged: (
       sessionId: string,
     ) => Promise<{ success: boolean; remoteManaged: boolean; error?: string }>;
-    listSessions: (options?: {
-      limit?: number;
-      offset?: number;
-      agentId?: string;
-      searchQuery?: string;
-      pinnedFirst?: boolean;
-    }) => Promise<{
+    listSessions: (options?: CoworkSessionListOptions) => Promise<{
       success: boolean;
       sessions?: CoworkSessionSummary[];
       hasMore?: boolean;

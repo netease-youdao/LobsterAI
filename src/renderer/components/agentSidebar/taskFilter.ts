@@ -1,5 +1,6 @@
 import type { CoworkSessionFilterQuery } from '../../../shared/cowork/sessionFilter';
 import { CoworkSessionStatusValue, type CoworkSessionSummary } from '../../types/cowork';
+import { isAgentSidebarSessionVisible } from './scheduledTaskSession';
 import type { AgentSidebarAgentNode, AgentSidebarTaskNode } from './types';
 
 export const SidebarTaskStatusFilter = {
@@ -204,7 +205,7 @@ export const reconcileSidebarTaskFilterResults = (
   const liveById = new Map(live.map(session => [session.id, session]));
   return queried
     .map(session => liveById.get(session.id) ?? session)
-    .filter(session => matchesSidebarTaskFilter(session, filter, runtime, now))
+    .filter(session => isAgentSidebarSessionVisible(session) && matchesSidebarTaskFilter(session, filter, runtime, now))
     .sort((left, right) => (
       (right.updatedAt || right.createdAt) - (left.updatedAt || left.createdAt)
     ));

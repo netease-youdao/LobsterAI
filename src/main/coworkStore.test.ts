@@ -33,6 +33,7 @@ import {
   COWORK_SEARCH_HISTORY_MAX_MESSAGE_CONTENT_CODE_UNITS,
   COWORK_SEARCH_MESSAGE_PAGE_MAX_CONTENT_BYTES,
   CoworkForkMode,
+  CoworkSessionStatusValue,
 } from '../shared/cowork/constants';
 import { buildCoworkTurnUsage, CoworkTurnUsageStatus } from '../shared/cowork/llmTurnUsage';
 import { getMessageModelLabel } from '../shared/cowork/messageModelLabel';
@@ -908,6 +909,32 @@ test('scheduled task session lookup uses a stable newest-created top-level sessi
 
   expect(store.getSessionIdByScheduledTaskId('job-daily-summary', 'main'))
     .toBe('newer-session');
+});
+
+test('agent sidebar excludes finished scheduled conversations before counting and paging', () => {
+  insertSession('chat', AgentId.Main, '[Cron] My notes', 1);
+  for (const [id, status, time] of [
+    ['pinned', CoworkSessionStatusValue.Completed, 2],
+    ['fork', CoworkSessionStatusValue.Completed, 3],
+    ['active', CoworkSessionStatusValue.Running, 4],
+    ['failed', CoworkSessionStatusValue.Error, 5],
+    ['finished', CoworkSessionStatusValue.Completed, 6],
+  ] as const) {
+    insertSession(id, AgentId.Main, id, time, id === 'pinned' ? 1 : 0);
+    db.prepare('UPDATE cowork_sessions SET scheduled_task_id = ?, status = ?, parent_session_id = ? WHERE id = ?')
+      .run('job-' + id, status, id === 'fork' ? 'finished' : null, id);
+  }
+  const options = { query: '', agentId: AgentId.Main, agentSidebar: true, limit: 2 };
+  const first = store.listVisibleSessionPage(options, null, false);
+  expect(first.total).toBe(4);
+  expect(first.sessions.map(session => session.id)).toEqual(['active', 'fork']);
+  expect(store.listVisibleSessionPage({ ...options, offset: 2 }, null, false).sessions.map(session => session.id))
+    .toEqual(['pinned', 'chat']);
+  expect(store.listFilteredSessions({ sessionIds: ['finished', 'active'] }).map(session => session.id))
+    .toEqual(['active']);
+  expect(store.countSessions()).toBe(6);
+  expect(store.searchSessions({ query: 'finished' })[0]?.id).toBe('finished');
+  expect(store.getSessionIdByScheduledTaskId('job-finished', AgentId.Main)).toBe('finished');
 });
 
 test('folds prior runs once by task and agent, retaining original transcripts and pinning', () => {
