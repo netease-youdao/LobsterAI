@@ -160,6 +160,31 @@ final class RemoteDeviceModelsTests: XCTestCase {
         XCTAssertEqual(ordered.map(\.deviceId), ["ready-b", "ready-a", "sync-only", "offline-a", "offline-b", "unreadable"])
     }
 
+    func testDeviceListShowsOnlineBeforeOfflineAndPreservesOrderWithinGroups() {
+        let items: [RemoteDeviceListItem] = [
+            .init(device: Self.device(id: "locked", readable: false, connectionStatus: "offline"), state: .offline),
+            .init(device: Self.device(id: "offline", readable: true, connectionStatus: "offline"), state: .offline),
+            .init(device: Self.device(id: "waiting", readable: false), state: .waitingForApproval),
+            .init(device: Self.device(id: "ready-b", readable: true, control: true, capabilities: ["session.create"]), state: .syncing),
+            .init(device: Self.device(id: "viewer", readable: true, capabilities: ["session.read"]), state: .available),
+            .init(device: Self.device(id: "new", readable: false), state: .needsAccess),
+            .init(device: Self.device(id: "ready-a", readable: true, control: true, capabilities: ["session.create"]), state: .available)
+        ]
+
+        XCTAssertEqual(RemoteDeviceListItem.ordered(items).map(\.id),
+                       ["ready-b", "ready-a", "viewer", "waiting", "new", "offline", "locked"])
+    }
+
+    func testDeviceListUsesDisplayedPresenceUntilOfflineIsConfirmed() {
+        let pending = Self.device(id: "pending", readable: true, connectionStatus: "offline")
+        let newDevice = RemoteDeviceListItem(device: Self.device(id: "new", readable: false), state: .needsAccess)
+        let held = RemoteDeviceListItem(device: pending, state: .available)
+        let confirmed = RemoteDeviceListItem(device: pending, state: .offline)
+
+        XCTAssertEqual(RemoteDeviceListItem.ordered([newDevice, held]).map(\.id), ["pending", "new"])
+        XCTAssertEqual(RemoteDeviceListItem.ordered([confirmed, newDevice]).map(\.id), ["new", "pending"])
+    }
+
     func testHomeDesktopAvailabilityResolvesPriorityAndReadinessStates() {
         let ready = Self.device(id: "ready", readable: true, control: true, capabilities: ["session.create"])
         let offline = Self.device(id: "offline", readable: true, connectionStatus: "offline", control: true, capabilities: ["session.create"])
