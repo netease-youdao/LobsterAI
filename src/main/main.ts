@@ -12504,6 +12504,7 @@ if (!gotTheLock) {
         if (getRemoteAccountEpoch() !== epoch) throw new Error(t('authAccountChanged'));
       });
       preparingContinuations.get(sessionId)?.abort();
+      remoteSessionCommands?.cancelPendingFollowUp(sessionId);
       return { success: true, pending: (await stopping) === false };
     } catch (error) {
       return {

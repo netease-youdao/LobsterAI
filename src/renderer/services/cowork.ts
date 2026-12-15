@@ -1484,8 +1484,13 @@ class CoworkService {
       throw error;
     });
     finishTaskSubmission(analytics, result.success ? options.sessionId : undefined, result.code ?? result.error);
-    if (result.cancelled && options.submissionId) {
-      store.dispatch(setFollowUpPhase({ sessionId: options.sessionId, submissionId: options.submissionId, phase: FollowUpPhase.Cancelled }));
+    if (result.cancelled) {
+      if (options.submissionId) {
+        store.dispatch(setFollowUpPhase({ sessionId: options.sessionId, submissionId: options.submissionId, phase: FollowUpPhase.Cancelled }));
+      } else {
+        // Stop publishes the authoritative outcome. Do not turn it into a send error.
+        this.setCurrentSessionStreaming(options.sessionId, false, 'continue_session_cancelled');
+      }
       return false;
     }
     if (!result.success) {

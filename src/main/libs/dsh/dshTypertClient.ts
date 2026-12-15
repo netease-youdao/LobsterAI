@@ -397,7 +397,7 @@ export type DshSessionControlFrame =
 export interface DshSessionFollowParams {
   address: DshSessionAddress;
   maxMessages?: number;
-  assistantStream?: boolean;
+  assistantStream?: true;
   activate?: boolean;
 }
 
