@@ -9,7 +9,7 @@ import {
   remoteNetworkCapacities as capacities,
   RemoteNetworkFailure as Failure,
   remoteNetworkFailureValue,
-  type RemoteNetworkLane as Lane,
+  RemoteNetworkLane as Lane,
   RemoteNetworkLimit as Limit,
   RemoteNetworkMessage as Message,
   type RemoteNetworkRequestBody,
@@ -44,7 +44,16 @@ function admitBody(url: string, options: RequestInit): BodyAdmission {
   return { bytes: 4 * Math.ceil(length / 3), snapshot: () => ({ bodyEncoding: RemoteNetworkBodyEncoding.Base64,
     body: Buffer.from(buffer, offset, length).toString('base64') }) };
 }
-interface QueuedRequest { lane: Lane; bytes: number; start(): void; cancel(): void }
+const MAX_QUEUE = 64;
+const RESERVED_REQUESTS = capacities[Lane.Control];
+const RESERVED_BYTES = 128 * 1024;
+interface QueuedRequest { lane: Lane; bytes: number; urgent: boolean; start(): void; cancel(): void }
+
+/** Use the existing control permits. A backlog of sync receipts must not block ticket renewal or command polling. */
+function isConnectionControl(url: string): boolean {
+  return /^\/api\/remote\/v[124]\/(?:capabilities|device-connections|connection-tickets|devices\/[^/]+\/commands\/(?:claim|unresolved))$/u
+    .test(new URL(url).pathname);
+}
 interface Pending {
   lane: Lane; resolve(response: Response): void; reject(error: Error): void;
   cancel(error?: RemoteNetworkError): void; binary: boolean;
@@ -414,10 +423,12 @@ export class RemoteNetworkTransport {
     const headerBytes = Buffer.byteLength(JSON.stringify(headers)), urlBytes = Buffer.byteLength(JSON.stringify(url));
     if (headerBytes > Limit.HeaderBytes || urlBytes > Limit.HeaderBytes) return Promise.reject(new RemoteNetworkError(Failure.RequestBudget));
     // Include JSON/base64 IPC expansion before allocating the immutable body snapshot.
-    const bytes = body.bytes + headerBytes + urlBytes + 256, background = lane === 'background';
-    const queued = this.queue.filter(item => (item.lane === 'background') === background);
-    if (this.queue.length >= 64 || background && queued.length >= Limit.BackgroundQueueRequests
-      || queued.reduce((sum, item) => sum + item.bytes, bytes) > (background ? Limit.BackgroundQueueBytes : Limit.QueueBytes))
+    const bytes = body.bytes + headerBytes + urlBytes + 256, background = lane === Lane.Background;
+    const urgent = lane === Lane.Control && isConnectionControl(url);
+    const capacity = background ? Limit.BackgroundQueueBytes : Limit.QueueBytes - (urgent ? 0 : RESERVED_BYTES);
+    const queued = this.queue.filter(item => (item.lane === Lane.Background) === background);
+    if (this.queue.length >= MAX_QUEUE - (urgent ? 0 : RESERVED_REQUESTS) || background && queued.length >= Limit.BackgroundQueueRequests
+      || queued.reduce((sum, item) => sum + item.bytes, bytes) > capacity)
       return Promise.reject(new RemoteNetworkError(Failure.AdmissionBusy));
     let snapshot: RemoteNetworkRequestBody;
     try { snapshot = body.snapshot(); } catch { return Promise.reject(new RemoteNetworkError(Failure.RequestInvalid)); }
@@ -427,7 +438,7 @@ export class RemoteNetworkTransport {
     const queuedAt = performance.now(), finishQueue = remotePerformance.begin(PerformanceStage.NetworkQueue);
     return new Promise((resolve, reject) => {
       const remove = (): void => { const index = this.queue.indexOf(item); if (index >= 0) this.queue.splice(index, 1); options.signal?.removeEventListener('abort', item.cancel); };
-      const item: QueuedRequest = { lane, bytes,
+      const item: QueuedRequest = { lane, bytes, urgent,
         cancel: () => { remove(); finishQueue(PerformanceOutcome.Cancelled, { reason: PerformanceReason.Aborted, queueWaitMs: performance.now() - queuedAt, activeCount: this.pending.size, queuedCount: this.queue.length }); reject(new RemoteNetworkError(Failure.Cancelled)); },
         start: () => {
           remove();
@@ -445,9 +456,12 @@ export class RemoteNetworkTransport {
     if (this.draining) return;
     this.draining = true;
     try {
-      for (const lane of ['control', 'live', 'background'] as const) {
+      for (const lane of [Lane.Control, Lane.Live, Lane.Background]) {
         while (this.pending.size < Limit.Requests && [...this.pending.values()].filter(item => item.lane === lane).length < capacities[lane]) {
-          const next = this.queue.find(item => item.lane === lane); if (!next) break; next.start();
+          const next = (lane === Lane.Control ? this.queue.find(item => item.urgent) : undefined)
+            ?? this.queue.find(item => item.lane === lane);
+          if (!next) break;
+          next.start();
         }
       }
     } finally { this.draining = false; }

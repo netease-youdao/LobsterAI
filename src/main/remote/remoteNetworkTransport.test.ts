@@ -43,6 +43,31 @@ beforeEach(() => { vi.spyOn(process, 'kill').mockReturnValue(true); vi.spyOn(con
 afterEach(async () => { transports.splice(0).forEach(transport => transport.dispose()); await settle(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe('supervised remote network transport', () => {
+  it('admits recovery and command traffic ahead of a full queue of sync receipts without extra workers', async () => {
+    const { transport, children } = fixture();
+    const receipt = 'https://example.com/api/remote/v3/sync/state';
+    const receipts = Array.from({ length: 64 }, () => transport.queuedFetch(receipt));
+    const settled = Promise.allSettled(receipts);
+    await expect(transport.queuedFetch(receipt)).rejects.toThrow(RemoteNetworkFailure.AdmissionBusy);
+    const urls = ['https://example.com/api/remote/v2/device-connections', base + '/connection-tickets',
+      base + '/devices/desktop/commands/claim'];
+    const urgent = urls.map(url => transport.queuedFetch(url));
+    await settle();
+    const child = children[0];
+    const sent = () => child.messages.filter(message => message.type === Message.Fetch);
+    expect(sent()).toHaveLength(3);
+    for (const message of sent()) success(child, message.id);
+    await settle();
+    expect(sent().slice(3).map(message => message.url)).toEqual(urls);
+    for (const message of sent().slice(3)) success(child, message.id);
+    await Promise.all(urgent);
+    await settle();
+    expect(sent()[6].url).toBe(receipt);
+    expect(children).toHaveLength(1);
+    transport.dispose();
+    await settled;
+  });
+
   it.each([
     ['/v3/sync/state', 'GET'], ['/v3/sync/recoveries/original', 'GET'], ['/v3/sync/recoveries/original/abort', 'POST'],
     ['/v1/sync/imports/original', 'GET'], ['/v1/sync/imports/original/abort', 'POST'], ['/v3/sync/live-projections/original', 'GET'],

@@ -205,6 +205,7 @@ import { MigrationV2Ipc } from '../shared/migration/constants';
 import { type ModelPresetId, ModelPresetIpc } from '../shared/modelPresets/constants';
 import { NeteaseMailIpc } from '../shared/neteaseMail/constants';
 import type { NeteaseMailAuthorizationOptions, NeteaseMailBridge, NeteaseMailConfirmationReference, NeteaseMailConfirmationRequest } from '../shared/neteaseMail/types';
+import { NetworkIpcChannel, type NetworkStatus } from '../shared/network/constants';
 import { OpenClawEngineIpc } from '../shared/openclawEngine/constants';
 import { OpenClawUserConfigIpc } from '../shared/openclawUserConfig/constants';
 import { OwnershipIpc } from '../shared/ownership/constants';
@@ -1885,7 +1886,7 @@ contextBridge.exposeInMainWorld('electron', {
     },
   },
   networkStatus: {
-    send: (status: 'online' | 'offline') => ipcRenderer.send('network:status-change', status),
+    send: (status: NetworkStatus) => ipcRenderer.send(NetworkIpcChannel.StatusChange, status),
   },
   modelContextWindows: {
     get: (request: ModelContextWindowRequest) => ipcRenderer.invoke(ModelContextWindowIpc.Get, request),

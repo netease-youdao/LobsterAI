@@ -396,6 +396,7 @@ import { registerKitHandlers } from './ipcHandlers/kits';
 import { hasUnsafeMarkdownEdits, registerMarkdownEditingHandlers } from './ipcHandlers/markdownEditing';
 import { cancelAllMcpOAuthLogins, registerMcpHandlers, syncPkulawEnvironment } from './ipcHandlers/mcp';
 import { registerMigrationV2Handlers } from './ipcHandlers/migrationV2/handlers';
+import { registerNetworkStatusHandler } from './ipcHandlers/network/handlers';
 import { registerOwnershipHandlers } from './ipcHandlers/ownership';
 import { registerPermissionIpcHandlers } from './ipcHandlers/permissions/handlers';
 import { registerPptCreationHandlers } from './ipcHandlers/pptCreation';
@@ -5620,16 +5621,11 @@ if (!gotTheLock) {
     }
   });
 
-  // Network status change handler
-  // Remove any existing listener first to avoid duplicate registrations
-  ipcMain.removeAllListeners('network:status-change');
-  ipcMain.on('network:status-change', (_event, status: 'online' | 'offline') => {
-    console.log(`[Main] Network status changed: ${status}`);
-
-    if (status === 'online' && imGatewayManager && !isAuthGateBlocked()) {
-      console.log('[Main] Network restored, reconnecting IM gateways...');
-      imGatewayManager.reconnectAllDisconnected();
-    }
+  registerNetworkStatusHandler({
+    sender: () => mainWindow?.webContents,
+    blocked: () => isQuitting || isAuthGateBlocked(),
+    reconnectRemote: () => remoteBridge?.networkRestored(),
+    reconnectIm: () => imGatewayManager?.reconnectAllDisconnected(),
   });
 
   // Log IPC handlers

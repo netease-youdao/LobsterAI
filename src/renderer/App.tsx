@@ -26,6 +26,7 @@ import {
 } from '../shared/library/constants';
 import type { LibrarySessionRef } from '../shared/library/types';
 import { isCliConnectorId } from '../shared/mcp/cliConnector';
+import { NetworkStatus } from '../shared/network/constants';
 import { ProviderName, ProviderRegistry } from '../shared/providers';
 import { CoreSkillId } from '../shared/skills/constants';
 import { DEFAULT_SIDEBAR_TASK_FILTER, type SidebarTaskFilter } from './components/agentSidebar/taskFilter';
@@ -716,13 +717,13 @@ const App: React.FC = () => {
   useEffect(() => {
     const handleOnline = () => {
       console.log('[Renderer] Network online');
-      window.electron.networkStatus.send('online');
+      window.electron.networkStatus.send(NetworkStatus.Online);
       void authService.recoverAccount();
     };
 
     const handleOffline = () => {
       console.log('[Renderer] Network offline');
-      window.electron.networkStatus.send('offline');
+      window.electron.networkStatus.send(NetworkStatus.Offline);
     };
 
     window.addEventListener('online', handleOnline);
