@@ -2558,7 +2558,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   isLocalOnlyInteraction(id: string): boolean { return this.pendingInteractions.get(id)?.localOnly === true; }
   listPendingPermissions() { return this.remoteDecisions()?.approvals.listPending() ?? []; }
 
-  restoreSessionObservation(sessionId: string, remoteRunId: string, snapshot: CoworkSessionRecoverySnapshot, beforeApply?: () => void): boolean {
+  restoreSessionObservation(sessionId: string, remoteRunId: string, snapshot: CoworkSessionRecoverySnapshot, beforeApply?: () => void): boolean | Promise<boolean> {
     const active = this.activeTurns.get(sessionId);
     if (active) return !!snapshot.runId && active.requestId === snapshot.runId && active.dshSessionId === snapshot.sessionKey;
     return this.remoteEvidence.observe(sessionId, remoteRunId, snapshot, status => {
@@ -2784,7 +2784,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     }
   }
 
-  querySessionRecovery(sessionId: string, requestId?: string, _writerPid?: number, beforeApply?: () => void) {
+  async querySessionRecovery(sessionId: string, requestId?: string, _writerPid?: number, beforeApply?: () => void) {
+    if (requestId && beforeApply && !this.isSessionActive(sessionId)) {
+      const pending = this.desktopStops.resumePending(sessionId, requestId, beforeApply);
+      if (pending) await pending;
+    }
     return this.remoteEvidence.query(sessionId, requestId, this.activeTurns.has(sessionId) ? undefined : beforeApply, true);
   }
 
@@ -4574,8 +4578,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       await streamTask;
       if (submissionEvidence && !turn.detachedForHostStop) {
         const evidence = await this.remoteEvidence.query(sessionId, requestId).catch((): null => null);
-        if (evidence?.status === DshRemoteTurnStatus.Succeeded || evidence?.status === DshRemoteTurnStatus.Failed
-          || evidence?.status === DshRemoteTurnStatus.Cancelled || evidence?.status === DshRemoteTurnStatus.Interrupted) {
+        if (evidence && evidence.hasActiveRun !== true && isDshTerminalTurnStatus(evidence.status)) {
           if (evidence.status === DshRemoteTurnStatus.Failed && turn.turnError) {
             this.emit('runTermination', sessionId, requestId, evidence.status, turn.turnError);
           } else {

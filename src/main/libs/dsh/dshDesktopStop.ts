@@ -11,7 +11,7 @@ const prefix = 'desktopStop:';
 const terminal = [DshRemoteTurnStatus.Cancelled, DshRemoteTurnStatus.Succeeded, DshRemoteTurnStatus.Failed, DshRemoteTurnStatus.Interrupted] as const;
 type End = typeof terminal[number];
 type Intent = { requestId: string; runId: string; nativeId: string; owner: RemoteOwner | null; route: string };
-type Status = { status?: string; turn?: number; hasActiveRun?: boolean; canCancel?: boolean };
+type Status = { status?: string; turn?: number; hasActiveRun?: boolean; canCancel?: boolean; canFinalizeStop?: boolean };
 
 export class DshDesktopStop {
   private readonly pending = new Map<string, { requestId: string; work: Promise<boolean> }>();
@@ -83,10 +83,15 @@ export class DshDesktopStop {
           observed = await client.callOps<Status>(DshOpsAction.InspectBoundDesktopTurn, target, signal);
         } while (observed.status === DshRemoteTurnStatus.Running);
       } else {
+        let attemptedFinalization = false;
         while (observed.status === DshRemoteTurnStatus.Running || observed.status === DshRemoteTurnStatus.Queued) {
           await delay(100, undefined, { signal });
           check();
           observed = await client.callOps<Status>(DshOpsAction.InspectDesktopTurn, params, signal);
+          if (observed.canFinalizeStop && !attemptedFinalization) {
+            attemptedFinalization = true;
+            observed = await client.callOps<Status>(DshOpsAction.CancelDesktopTurn, params, signal, guard);
+          }
         }
       }
       check();
@@ -99,6 +104,11 @@ export class DshDesktopStop {
     const intent = this.deps.store()?.get<Intent>(prefix + id);
     return !!intent && this.deps.evidence.binding(id, intent.requestId)?.remoteRunId === intent.runId
       && !terminal.includes(this.deps.store()?.run(id)?.status as End);
+  }
+
+  resumePending(id: string, requestId: string, checkAccess: () => void): Promise<boolean> | undefined {
+    const intent = this.deps.store()?.get<Intent>(prefix + id);
+    if (intent?.requestId === requestId && this.isPending(id)) return this.resume(id, intent, checkAccess);
   }
 
   async waitForPending(timeoutMs: number): Promise<void> {
@@ -199,6 +209,7 @@ export class DshDesktopStop {
       ...(store.get('runCommand:' + id) === null ? { localSteerIds: binding.localSteerIds } : {}) };
     let observation = await client.callOps<Status>(DshOpsAction.CancelDesktopTurn, params, signal, check);
     let attemptedTurn = observation.turn;
+    let attemptedFinalization = false;
     for (;;) {
       check();
       if (terminal.includes(observation.status as End)) {
@@ -217,7 +228,8 @@ export class DshDesktopStop {
       if (observation.status !== DshRemoteTurnStatus.Running && observation.status !== DshRemoteTurnStatus.Queued) return false;
       await delay(200, undefined, { signal });
       observation = await client.callOps<Status>(DshOpsAction.InspectDesktopTurn, params, signal, check);
-      if (observation.canCancel && observation.turn !== attemptedTurn) {
+      if ((observation.canCancel && observation.turn !== attemptedTurn) || (observation.canFinalizeStop && !attemptedFinalization)) {
+        attemptedFinalization = observation.canFinalizeStop === true;
         attemptedTurn = observation.turn;
         observation = await client.callOps<Status>(DshOpsAction.CancelDesktopTurn, params, signal, check);
       }

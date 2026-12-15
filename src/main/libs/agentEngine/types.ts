@@ -313,7 +313,7 @@ export interface CoworkRuntime {
   getRecoveryGatewayProcessPid?(): number | undefined;
   querySessionRecovery?(sessionId: string, gatewayRunId?: string, writerPid?: number, beforeApply?: () => void): Promise<CoworkSessionRecoverySnapshot | null>;
   querySessionIdle?(sessionId: string, options?: { allowOrphanedOpenTurn?: boolean }, beforeApply?: () => void): Promise<CoworkSessionIdleProof | null>;
-  restoreSessionObservation?(sessionId: string, remoteRunId: string, snapshot: CoworkSessionRecoverySnapshot, beforeApply?: () => void): boolean;
+  restoreSessionObservation?(sessionId: string, remoteRunId: string, snapshot: CoworkSessionRecoverySnapshot, beforeApply?: () => void): boolean | Promise<boolean>;
   reconcileTerminalActiveTurn?(
     sessionId: string,
     gatewayRunId: string,

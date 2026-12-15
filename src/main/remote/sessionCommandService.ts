@@ -22,6 +22,7 @@ import { inLocalGoalCommand, isGoalCommandPrompt, preparingLocalGoalCommand } fr
 import { DSH_REMOTE_BINDING_VERSION } from '../libs/dsh/dshRemoteTurnEvidence';
 import { type OwnershipOperationGate, ownershipOperationGate } from '../ownershipOperationGate';
 import { payloadHash, sameOwner } from './canonical';
+import { closingDesktopTurn } from './desktopFollowUp';
 import { inputOperationKey, type InputPreparationService, type LocalPreparedInput, preparedThinkingLevel } from './inputPreparationService';
 import { classifyPersistedRunBinding, LegacyRunClassification, type PersistedGatewayRunBinding } from './legacyRunEvidence';
 import { RemoteAgentError, remoteAgentFailure } from './remoteAgentCatalog';
@@ -98,6 +99,7 @@ function remoteRunFailureMessage(failure?: string): string {
 export class SessionCommandService {
   readonly recovery: RemoteRunRecovery;
   private readonly submitting = new Set<string>();
+  private readonly pendingFollowUps = new Map<string, AbortController>();
   private readonly telemetryAcceptedRuns = new Set<string>();
   private readonly configurationLane = new Map<string, string>();
   private readonly recovering = new Map<string, Promise<boolean>>();
@@ -194,10 +196,12 @@ export class SessionCommandService {
     const session = !fence && (run?.status === RemoteRunStatus.Running || run?.status === RemoteRunStatus.WaitingLocal)
       ? this.store.getSession(sessionId, 0) : null;
     const confirmingCompletion = run?.status === RemoteRunStatus.Running && session?.status === CoworkSessionStatusValue.Completed;
+    const confirmingStop = run?.status === RemoteRunStatus.Running && session?.status === CoworkSessionStatusValue.Idle
+      && this.store.remote.get<{ runId: string }>(`desktopStop:${sessionId}`)?.runId === run.runId;
     // After the live stream is lost, resolving a local question removes its blocker
     // but cannot establish that the original DSH request has finished.
     const recoveringDetached = !!session && (session.status === CoworkSessionStatusValue.Error || run?.status === RemoteRunStatus.WaitingLocal);
-    if (!fence && run?.status !== RemoteRunStatus.Reconciling && !confirmingCompletion && !recoveringDetached) {
+    if (!fence && run?.status !== RemoteRunStatus.Reconciling && !confirmingCompletion && !confirmingStop && !recoveringDetached) {
       return !run || terminal.has(run.status);
     }
     if (this.submitting.has(sessionId) || this.configurationLane.has(sessionId)) return false;
@@ -207,7 +211,7 @@ export class SessionCommandService {
     const mapping = this.store.remote.get<{ runId: string; remoteRunId: string; gatewayBootId?: string; sessionKey?: string }>(`gatewayRun:${sessionId}`);
     const gatewayRunId = mapping?.remoteRunId === run?.runId ? mapping?.runId : undefined;
     const isDsh = mapping?.gatewayBootId === DSH_REMOTE_BINDING_VERSION;
-    if (confirmingCompletion && (!isDsh || !gatewayRunId)) return false;
+    if ((confirmingCompletion || confirmingStop) && (!isDsh || !gatewayRunId)) return false;
     const canRecoverDetached = () => !!run && !!gatewayRunId && isDsh
       && this.runtime.isSessionActive?.(sessionId) === false
       && !this.runtime.getPendingQuestions?.().some(item => item.sessionId === sessionId)
@@ -504,14 +508,21 @@ export class SessionCommandService {
           });
         }
       }
-      const confirmedCompletion = terminal.has(snapshot.status) && (confirmingCompletion
-        || (recoveringDetached && snapshot.gatewayBootId === DSH_REMOTE_BINDING_VERSION && snapshot.sessionKey === mapping?.sessionKey));
+      const confirmedCompletion = terminal.has(snapshot.status) && (confirmingCompletion || recoveringDetached);
       if (run && gatewayRunId && snapshot.runId === gatewayRunId
+        && (!isDsh || snapshot.gatewayBootId === DSH_REMOTE_BINDING_VERSION && snapshot.sessionKey === mapping?.sessionKey)
         && (run.status === RemoteRunStatus.Reconciling || confirmedCompletion)) {
-        if (snapshot.status === 'running') {
-          const observing = isDsh ? this.runtime.restoreSessionObservation?.(sessionId, run.runId, snapshot, assertCurrent)
-            : this.runtime.restoreSessionObservation?.(sessionId, run.runId, snapshot);
-          if (observing) this.store.remote.updateRun(sessionId, 'running');
+        if (snapshot.status === RemoteRunStatus.Running) {
+          // The stop worker owns cancellation. A late observation must not turn it back into a live run.
+          const stopping = () => this.store.remote.get<{ runId: string }>(`desktopStop:${sessionId}`)?.runId === run.runId;
+          if (!stopping()) {
+            const observing = await (isDsh ? this.runtime.restoreSessionObservation?.(sessionId, run.runId, snapshot, assertCurrent)
+              : this.runtime.restoreSessionObservation?.(sessionId, run.runId, snapshot));
+            if (observing && !stopping() && payloadHash(this.store.remote.run(sessionId)) === payloadHash(run)) {
+              assertQueryCurrent();
+              this.store.remote.updateRun(sessionId, RemoteRunStatus.Running);
+            }
+          }
         } else if (snapshot.hasActiveRun === false && terminal.has(snapshot.status)) {
           const terminalStatus = snapshot.status as 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
           if (locallyActive && run.status === RemoteRunStatus.Reconciling && this.runtime.reconcileTerminalActiveTurn) {
@@ -771,7 +782,10 @@ export class SessionCommandService {
     runtime.on('complete', id => this.observeRun(id, 'succeeded'));
     runtime.on('error', (id, error) => this.observeRun(id, /disconnect|gateway|connection|socket/i.test(error) ? 'reconciling' : 'failed', t('remoteExecutionFailed')));
     // The legacy stop event means local cleanup, not proven gateway termination.
-    runtime.on('sessionStopped', id => this.observeRun(id, 'reconciling'));
+    runtime.on('sessionStopped', id => {
+      this.cancelPendingFollowUp(id);
+      this.observeRun(id, 'reconciling');
+    });
     runtime.on('runTermination', (id, gatewayRunId, status, failure) =>
       this.observeRun(id, status, status === 'failed' ? remoteRunFailureMessage(failure) : undefined, gatewayRunId));
     runtime.on(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, (id, requestId) => {
@@ -794,32 +808,55 @@ export class SessionCommandService {
     for (const pending of runtime.listPendingPermissions?.() || []) this.observeControl(pending.sessionId, () => this.permission(pending.sessionId, pending.request));
   }
   configure(start: (options: any) => Promise<any>, resume: (options: any) => Promise<any>): void { this.startHandler = start; this.continueHandler = resume; }
-  isSubmitting(id: string): boolean { return this.submitting.has(id) || this.recovering.has(id); }
+  isSubmitting(id: string): boolean { return this.submitting.has(id) || this.recovering.has(id) || this.pendingFollowUps.has(id); }
+  cancelPendingFollowUp(id: string): void { this.pendingFollowUps.get(id)?.abort(); }
   async submit(options: any, create: boolean, handler: (options: any) => Promise<any>): Promise<any> {
     const inherited = currentRemoteExecution();
     const actor = inherited ? inherited.owner : this.getOwner();
     const generation = this.ownershipOptions.getGeneration?.();
     const id = create ? inherited?.preparedSessionId : options.sessionId;
+    const busy = () => ({ success: false, error: inherited ? 'REMOTE_SESSION_BUSY' : t('coworkSessionCommandBusy') });
     if (id) {
       this.store.remote.assertNoDeletionEffect(id);
       this.store.remote.assertActor(id, actor);
       if (!inherited) {
-        if (!create && !options.retryMessageId && !options.editRequest && typeof options.submissionId === 'string') {
+        const followUp = !create && !options.retryMessageId && !options.editRequest && typeof options.submissionId === 'string';
+        if (followUp) {
           const prior = this.store.getMessage(id, options.submissionId);
           if (prior?.type === 'user' && prior.metadata?.requestId === desktopRequestId(options.submissionId)) return { success: true };
         }
-        if (this.submitting.has(id) || this.configurationLane.has(id) || preparingLocalGoalCommand(id) || this.runtime.isSessionActive?.(id)) return { success: false, error: 'REMOTE_SESSION_BUSY' };
-        await this.reconcileSession(id);
-        if (generation !== this.ownershipOptions.getGeneration?.() || (actor ? !sameOwner(actor, this.getOwner()) : this.getOwner() !== null)) throw new RemoteInputError(RemoteInputReason.Account);
-        this.store.remote.assertActor(id, actor);
-        if (this.store.remote.get(`inputFence:${id}`) || this.store.remote.run(id)?.status === 'reconciling') {
+        if (this.submitting.has(id) || this.pendingFollowUps.has(id) || preparingLocalGoalCommand(id)) return busy();
+        const closing = followUp && closingDesktopTurn(this.store, this.runtime, id);
+        if ((this.configurationLane.has(id) && !this.recovering.has(id)) || (!closing && this.runtime.isSessionActive?.(id))) return busy();
+        const checkAccess = () => {
+          if (generation !== this.ownershipOptions.getGeneration?.() || (actor ? !sameOwner(actor, this.getOwner()) : this.getOwner() !== null)) throw new RemoteInputError(RemoteInputReason.Account);
+          this.store.remote.assertActor(id, actor);
+          this.store.remote.assertNoDeletionEffect(id);
+        };
+        const pending = new AbortController();
+        this.pendingFollowUps.set(id, pending);
+        try {
+          if (closing) await closing.wait(pending.signal, () => this.reconcileSession(id), checkAccess);
+          else await this.reconcileSession(id);
+          checkAccess();
+          if (pending.signal.aborted) return { success: false, cancelled: true };
+        } finally {
+          this.pendingFollowUps.delete(id);
+        }
+        const status = this.store.remote.run(id)?.status;
+        if (this.store.remote.get(`desktopStop:${id}`) && status && !terminal.has(status)) {
+          return { success: false, error: t('dshStopAwaitingConfirmation'), recoveryRequired: true };
+        }
+        if (this.store.remote.get(`inputFence:${id}`) || status === RemoteRunStatus.Reconciling) {
           this.logRecoveryBlocked(id, 'submit');
           return { success: false, error: t('remoteSessionRecoveryRequired'), recoveryRequired: true };
         }
+        if (closing && (!closing.current() || status !== RemoteRunStatus.Succeeded)) return busy();
+        if (preparingLocalGoalCommand(id) || this.runtime.isSessionActive?.(id)) return busy();
       }
-      if (this.submitting.has(id) || this.configurationLane.has(id) && this.configurationLane.get(id) !== inherited?.commandId || this.store.remote.get(`inputFence:${id}`)) return { success: false, error: 'REMOTE_SESSION_BUSY' };
+      if (this.submitting.has(id) || this.configurationLane.has(id) && this.configurationLane.get(id) !== inherited?.commandId || this.store.remote.get(`inputFence:${id}`)) return busy();
       const run = this.store.remote.run(id);
-      if (run && !terminal.has(run.status) && run.runId !== inherited?.runId) return { success: false, error: 'REMOTE_SESSION_BUSY' };
+      if (run && !terminal.has(run.status) && run.runId !== inherited?.runId) return busy();
     }
     const agentId = create ? (options.agentId || AgentId.Main) : this.store.getSession(options.sessionId, 0)?.agentId;
     if (!agentId) throw remoteAgentFailure('NOT_SELECTABLE');
@@ -827,7 +864,7 @@ export class SessionCommandService {
       .filter(target => this.store.agentOwnership.canView(target, actor));
     const agentIds = [...new Set([agentId, ...targetIds])];
     const release = (this.ownershipOptions.gate || ownershipOperationGate).beginOperation({ agentIds, sessionIds: id ? [id] : [] });
-    if (!release) return { success: false, error: 'REMOTE_SESSION_BUSY' };
+    if (!release) return busy();
     if (id) this.submitting.add(id);
     try {
       this.store.assertAgentAccess(agentId, actor);
