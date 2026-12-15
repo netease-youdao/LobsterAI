@@ -2462,6 +2462,7 @@
 "artifact.preview.previousSection" = "上一段";
 "artifact.preview.nextSection" = "下一段";
 "artifact.preview.section" = "纯文本 · %d / %d";
+"artifact.preview.rawText" = "原文";
 "artifact.preview.source" = "源码";
 "artifact.preview.unsupportedTitle" = "暂不支持应用内直接预览";
 "artifact.preview.unsupportedMessage" = "你可以将此文件保存到“文件”或使用其他 App 打开。";

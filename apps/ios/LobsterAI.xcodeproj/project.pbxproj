@@ -181,8 +181,10 @@
 		EA1212000000000000000005 /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = EA1212000000000000000003 /* ZIPFoundation */; };
 		EA1212000000000000000006 /* RemoteHTMLPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1212000000000000000008 /* RemoteHTMLPreview.swift */; };
 		EA1214000000000000000006 /* TextPreviewPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1214000000000000000008 /* TextPreviewPage.swift */; };
+		EA1215000000000000000006 /* SpreadsheetPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1215000000000000000008 /* SpreadsheetPreview.swift */; };
 		EA1212000000000000000007 /* RemoteHTMLPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1212000000000000000008 /* RemoteHTMLPreview.swift */; };
 		EA1214000000000000000007 /* TextPreviewPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1214000000000000000008 /* TextPreviewPage.swift */; };
+		EA1215000000000000000007 /* SpreadsheetPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1215000000000000000008 /* SpreadsheetPreview.swift */; };
 		EA1212000000000000000009 /* AgentSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F51000000000000000000002 /* AgentSettingsView.swift */; };
 		EA945EE9441197C2234A6C2D /* ExpertAvatarHTTPClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACE30AD97E295377B72A3728 /* ExpertAvatarHTTPClient.swift */; };
 		F10000000000000000000001 /* RemoteSessionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001E /* RemoteSessionService.swift */; };
@@ -364,6 +366,7 @@
 		E8FA165AAB18B3BF105F627E /* AccountClosureView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AccountClosureView.swift; sourceTree = "<group>"; };
 		EA1212000000000000000008 /* RemoteHTMLPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteHTMLPreview.swift; sourceTree = "<group>"; };
 		EA1214000000000000000008 /* TextPreviewPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextPreviewPage.swift; sourceTree = "<group>"; };
+		EA1215000000000000000008 /* SpreadsheetPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpreadsheetPreview.swift; sourceTree = "<group>"; };
 		F10000000000000000000101 /* AppleIAPModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LobsterAI/Purchase/AppleIAPModels.swift; sourceTree = SOURCE_ROOT; };
 		F10000000000000000000102 /* AppleIAPAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LobsterAI/Purchase/AppleIAPAPI.swift; sourceTree = SOURCE_ROOT; };
 		F10000000000000000000103 /* AppleIAPStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LobsterAI/Purchase/AppleIAPStore.swift; sourceTree = SOURCE_ROOT; };
@@ -587,6 +590,7 @@
 				AC7100000000000000000012 /* RemoteActiveProcessIndicator.swift */,
 				EA1212000000000000000008 /* RemoteHTMLPreview.swift */,
 				EA1214000000000000000008 /* TextPreviewPage.swift */,
+				EA1215000000000000000008 /* SpreadsheetPreview.swift */,
 				A7000000000000000000001E /* RemoteSessionService.swift */,
 				A7000000000000000000001F /* RemoteSessionsViewModel.swift */,
 				A70000000000000000000021 /* RemoteSessionsView.swift */,
@@ -983,6 +987,7 @@
 				AC7100000000000000000003 /* RemoteActiveProcessIndicator.swift in Sources */,
 				EA1212000000000000000006 /* RemoteHTMLPreview.swift in Sources */,
 				EA1214000000000000000006 /* TextPreviewPage.swift in Sources */,
+				EA1215000000000000000006 /* SpreadsheetPreview.swift in Sources */,
 				A7000000000000000000000D /* RemoteSessionService.swift in Sources */,
 				A7000000000000000000000E /* RemoteSessionsViewModel.swift in Sources */,
 				A7000000000000000000000F /* RemoteSessionsView.swift in Sources */,
@@ -1110,6 +1115,7 @@
 				EA1212000000000000000009 /* AgentSettingsView.swift in Sources */,
 				EA1212000000000000000007 /* RemoteHTMLPreview.swift in Sources */,
 				EA1214000000000000000007 /* TextPreviewPage.swift in Sources */,
+				EA1215000000000000000007 /* SpreadsheetPreview.swift in Sources */,
 				F10000000000000000000001 /* RemoteSessionService.swift in Sources */,
 				D10000000000000000000002 /* RemoteMathPlaceholderProcessor.swift in Sources */,
 				D10000000000000000000003 /* RemoteMathPlaceholderProcessorTests.swift in Sources */,

@@ -373,11 +373,17 @@ class RemoteFilePreviewActivityTest {
                 <w:body><w:p><w:r><w:t>Preview sample</w:t></w:r></w:p></w:body></w:document>""")
         }
         checkFileActions("sample.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "document", bytes.toByteArray(), "office-actions", inMenu = true)
+            "document", bytes.toByteArray(), "office-actions", inMenu = true, waitForOffice = true)
+    }
+
+    @Test fun jsonPreviewKeepsOriginalForSaveOpenAndShare() {
+        val bytes = """{"title":"周报","count":12}""".toByteArray()
+        checkFileActions("report.json", "application/json", "text", bytes, "json-actions",
+            expected = "report.json", inMenu = true)
     }
 
     private fun checkFileActions(name: String, mime: String, kind: String, bytes: ByteArray,
-        screenshot: String, expected: String? = null, inMenu: Boolean = false) {
+        screenshot: String, expected: String? = null, inMenu: Boolean = false, waitForOffice: Boolean = false) {
         val english = L10n.languageTag == AppLanguage.ENGLISH.languageTag
         val save = if (english) "Save to Files" else "保存到“文件”"
         val open = if (english) "Open in another app" else "用其他 App 打开"
@@ -396,17 +402,21 @@ class RemoteFilePreviewActivityTest {
         }
         runner.addMonitor(monitor)
         try {
-            checkArtifactPreview(name, mime, kind, false, bytes, listOfNotNull(expected), screenshot, waitForOffice = inMenu) {
-                fun click(label: String) {
+            checkArtifactPreview(name, mime, kind, false, bytes, listOfNotNull(expected), screenshot, waitForOffice = waitForOffice) {
+                fun click(label: String, toolbar: Boolean = false) {
                     val deadline = android.os.SystemClock.elapsedRealtime() + 5000
-                    while (findLabel(label) == null && android.os.SystemClock.elapsedRealtime() < deadline)
+                    // The closing popup can still expose "Share file" when looking for the Share icon.
+                    while (android.os.SystemClock.elapsedRealtime() < deadline) {
+                        var button = findLabel(label, descriptionOnly = toolbar)
+                        while (button != null && !button.isClickable) button = button.parent
+                        if (button?.isEnabled == true &&
+                            button.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)) return
                         android.os.SystemClock.sleep(50)
-                    var button = findLabel(label)
-                    while (button != null && !button.isClickable) button = button.parent
-                    assertTrue("Could not tap $label", button?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true)
+                    }
+                    org.junit.Assert.fail("Could not tap $label")
                 }
                 fun tap(label: String): Intent {
-                    if (inMenu) click(if (english) "More" else "更多")
+                    if (inMenu) click(if (english) "Share" else "分享", toolbar = true)
                     click(label)
                     return requireNotNull(actions.poll(5, java.util.concurrent.TimeUnit.SECONDS))
                 }
@@ -424,13 +434,15 @@ class RemoteFilePreviewActivityTest {
                 assertTrue(viewer.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
                 org.junit.Assert.assertArrayEquals(bytes, context.contentResolver.openInputStream(requireNotNull(viewer.data))!!.use { it.readBytes() })
                 if (inMenu) {
-                    click(if (english) "Share" else "分享")
-                    val chooser = requireNotNull(actions.poll(5, java.util.concurrent.TimeUnit.SECONDS))
+                    org.junit.Assert.assertNull(findLabel(if (english) "More" else "更多"))
+                    val chooser = tap(if (english) "Share file" else "分享文件")
                     @Suppress("DEPRECATION")
                     val share = requireNotNull(chooser.getParcelableExtra<Intent>(Intent.EXTRA_INTENT))
                     org.junit.Assert.assertEquals(Intent.ACTION_SEND, share.action)
                     org.junit.Assert.assertEquals(mime, share.type)
                     org.junit.Assert.assertEquals(viewer.data, share.clipData?.getItemAt(0)?.uri)
+                    @Suppress("DEPRECATION")
+                    org.junit.Assert.assertEquals(viewer.data, share.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM))
                     assertTrue(share.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
                 }
             }
@@ -489,11 +501,12 @@ class RemoteFilePreviewActivityTest {
         } finally { bitmap.recycle() }
     }
 
-    private fun findLabel(value: String): android.view.accessibility.AccessibilityNodeInfo? {
+    private fun findLabel(value: String, descriptionOnly: Boolean = false): android.view.accessibility.AccessibilityNodeInfo? {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         if (android.os.Build.VERSION.SDK_INT >= 33) instrumentation.uiAutomation.clearCache()
         fun find(node: android.view.accessibility.AccessibilityNodeInfo?): android.view.accessibility.AccessibilityNodeInfo? {
-            if (node == null || node.text?.toString()?.contains(value) == true || node.contentDescription?.toString() == value) return node
+            if (node == null || node.contentDescription?.toString() == value ||
+                (!descriptionOnly && node.text?.toString()?.contains(value) == true)) return node
             for (i in 0 until node.childCount) find(node.getChild(i))?.let { return it }
             return null
         }
