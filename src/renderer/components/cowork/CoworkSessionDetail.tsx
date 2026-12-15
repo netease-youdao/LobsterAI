@@ -353,6 +353,7 @@ import { useConversationSessionRestore } from './useConversationSessionRestore';
 import { useCoworkConversationSearch } from './useCoworkConversationSearch';
 import { useCoworkMarkdownLinkOpener } from './useCoworkMarkdownLinkOpener';
 import { useCoworkSideChats } from './useCoworkSideChats';
+import { useNewerMessagePage } from './useNewerMessagePage';
 import { useOlderMessagePrefetch } from './useOlderMessagePrefetch';
 import { expandCollapsedUserMessage } from './userMessageCollapse';
 import UserMessageContent from './UserMessageContent';
@@ -1513,8 +1514,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     left: number;
     top: number;
   } | null>(null);
-  const isLoadingNewerMessagesRef = useRef(false);
-  const newerMessagesLoadRequestRef = useRef(0);
+  const nextMessageOffset = (currentSession?.messagesOffset ?? 0) + messagesLength;
+  const { pendingNewerPageRef, loadNewerMessages } = useNewerMessagePage(sessionId, nextMessageOffset);
   const scrollToBottomIntentRef = useRef(false);
   const scrollToBottomSettleTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
   const suppressSelectedTextActionUntilRef = useRef(0);
@@ -1807,8 +1808,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
     userDetachedFromBottomRef.current = restoringReading;
     previousScrollPositionRef.current = null;
-    isLoadingNewerMessagesRef.current = false;
-    newerMessagesLoadRequestRef.current += 1;
     scrollToBottomRequestRef.current += 1;
     conversationSearchManualViewportMatchKeyRef.current = null;
     setIsViewportAtSessionBottom(!restoringReading);
@@ -1849,6 +1848,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       && !isNavigatingRef.current
       && !isExportingImageRef.current
       && !conversationSearchViewportLockedRef.current,
+    onPaginationUnlocked: nextMessageOffset < (currentSession?.totalMessages ?? 0)
+      ? () => handleMessagesScroll()
+      : undefined,
     onRestored: (snapshot) => {
       const container = scrollContainerRef.current;
       if (!container) return;
@@ -5495,24 +5497,16 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       loadedMessageCount,
       totalMessageCount,
       distanceToBottom,
-      isLoadingNewerMessagesRef.current || isLoadingMoreMessagesRef.current,
+      pendingNewerPageRef.current !== null || isLoadingMoreMessagesRef.current,
     )) {
       const sessionId = currentSession?.id;
       if (sessionId) {
         requestedNewerMessages = true;
-        isLoadingNewerMessagesRef.current = true;
-        const loadRequestId = ++newerMessagesLoadRequestRef.current;
         logDetailDiagnostic(
           `loading newer messages after scrolling near the bottom for session ${sessionId}; `
           + `current offset is ${loadedMessageOffset}; loaded=${loadedMessageCount}; total=${totalMessageCount}.`,
         );
-        void coworkService.loadNewerMessages(sessionId).catch((error: unknown) => {
-          console.warn(`[CoworkSessionDetail] failed to load newer messages for session ${sessionId}.`, error);
-        }).finally(() => {
-          if (loadRequestId === newerMessagesLoadRequestRef.current) {
-            isLoadingNewerMessagesRef.current = false;
-          }
-        });
+        void loadNewerMessages();
       }
     }
 
@@ -5520,7 +5514,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     if (
       !isPaginationLocked
       && !requestedNewerMessages
-      && !isLoadingNewerMessagesRef.current
+      && !pendingNewerPageRef.current
       && container.scrollTop <= Math.max(80, container.clientHeight * 2)
       && !isLoadingMoreMessagesRef.current
     ) {
@@ -5594,7 +5588,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     currentSession?.totalMessages,
     isLoadingMoreMessagesRef,
     isRestoringSessionScrollRef,
+    loadNewerMessages,
     loadOlderMessages,
+    pendingNewerPageRef,
     prefetchOlderMessages,
     scheduleViewportSnapshotSave,
     updateShouldAutoScroll,
@@ -5780,7 +5776,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     const offset = currentSession?.messagesOffset ?? 0;
     const loadedCount = currentSession?.messages.length ?? 0;
     const totalMessages = currentSession?.totalMessages ?? loadedCount;
-    if (!sessionId || container.scrollHeight > container.clientHeight) return;
+    if (!sessionId || container.clientHeight <= 0 || container.scrollHeight > container.clientHeight) return;
     if (offset > 0 && !isLoadingMoreMessagesRef.current) {
       logDetailDiagnostic(
         `auto-loading older messages because session ${sessionId} content height ${container.scrollHeight} does not exceed viewport height ${container.clientHeight}; current offset is ${offset}.`,
@@ -5788,29 +5784,24 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       void loadOlderMessages({ automatic: true });
       return;
     }
-    if (offset + loadedCount < totalMessages && !isLoadingNewerMessagesRef.current) {
-      isLoadingNewerMessagesRef.current = true;
-      const loadRequestId = ++newerMessagesLoadRequestRef.current;
+    if (offset + loadedCount < totalMessages && !pendingNewerPageRef.current) {
       logDetailDiagnostic(
         `auto-loading newer messages because session ${sessionId} content height ${container.scrollHeight} `
         + `does not exceed viewport height ${container.clientHeight}; current offset is ${offset}.`,
       );
-      void coworkService.loadNewerMessages(sessionId).catch((error: unknown) => {
-        console.warn(`[CoworkSessionDetail] failed to auto-load newer messages for session ${sessionId}.`, error);
-      }).finally(() => {
-        if (loadRequestId === newerMessagesLoadRequestRef.current) {
-          isLoadingNewerMessagesRef.current = false;
-        }
-      });
+      void loadNewerMessages();
     }
   }, [
     currentSession?.id,
     currentSession?.messages.length,
     currentSession?.messagesOffset,
     currentSession?.totalMessages,
+    effectiveSessionViewMode,
     isLoadingMoreMessages,
     isLoadingMoreMessagesRef,
+    loadNewerMessages,
     loadOlderMessages,
+    pendingNewerPageRef,
   ]);
 
   const navigateToRailItem = useCallback((
@@ -6255,8 +6246,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const entryAnimation = useTurnEntryAnimation(
     currentSession?.id,
     lastTurnId,
-    // Keep entry transforms from moving the reading anchor during pagination.
+    // Keep entry transforms from moving the reading anchor during pagination or restore.
     Boolean(messageVersionSwitch || messageEdit.editing || isLoadingMoreMessagesRef.current
+      || pinnedRestoreAnchorMessageIds.length > 0
       || submittingFollowUp && submittingFollowUp.submissionId === lastTurnId),
   );
 
