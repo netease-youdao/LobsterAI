@@ -226,7 +226,7 @@ LobsterAI/
 
 ### Desktop (macOS & Windows)
 
-**Prerequisites:** Node.js `>=24.22.3 <25`, npm `>=11.17.0 <12`, Git, and `tar`. (`better-sqlite3@13.0.3` ships prebuilt N-API binaries, so Windows does not require Visual Studio C++ Build Tools.)
+**Prerequisites:** Node.js `>=24.22.3 <25`, npm `>=11.17.0 <12`, Git, and `tar`. (`.npmrc` sets `engine-strict=true`, so other Node.js or npm versions fail at install; upgrade older npm with `npm install -g npm@11.17.0`.)
 
 ```bash
 git clone https://github.com/netease-youdao/LobsterAI.git
@@ -237,6 +237,8 @@ npm install
 npm run electron:dev
 ```
 
+- No global `pnpm` install is needed (the DSH runtime build bundles the pinned `pnpm` from `package.json`). `better-sqlite3` ships prebuilt N-API binaries, so Windows does not require Visual Studio C++ Build Tools for `npm install` or `electron:dev`.
+- When updating an existing checkout after a DSH upgrade, ensure Node.js is `>=24.22.3 <25` and re-run `npm install` (or `npm ci`) so `electron` matches the pinned version in `package.json` (which provides the embedded Node.js runtime DSH runs on); `npm run electron:dev` then rebuilds `vendor/dsh-runtime/current` automatically.
 - Set `DSH_NPM_REGISTRY=<url>` to override the npm registry when fetching `@deepseek-ai/dsh`, or `DSH_FORCE_BUILD=1` to force a runtime rebuild.
 - Verify the runtime and privacy guard after runtime or patch changes: `npm run dsh:runtime:verify` · `npm run dsh:upgrade-check` · `npm run dsh:e2e`.
 
@@ -266,7 +268,7 @@ The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`. You can
 
 ### Package desktop installers
 
-Build on a host matching the target OS and architecture so native dependencies match. Outputs go to `release/`.
+Build on a host matching the target OS and architecture so native dependencies match. Outputs go to `release/`. On Windows, `dist:win` also compiles the patched `selection-hook` addon (`build:selection-hook`), which requires Visual Studio C++ Build Tools ("Desktop development with C++").
 
 ```bash
 npm ci
