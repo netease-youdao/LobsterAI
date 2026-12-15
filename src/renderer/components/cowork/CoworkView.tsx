@@ -18,6 +18,7 @@ import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedT
 import { DEFAULT_DSH_AGENT_PRESET_ID } from '../../../shared/dshEngine/hostConstants';
 import {
   HOME_SHOWCASE_EXPLORE_MORE_ID,
+  HomeShowcaseCategoryId,
   type HomeShowcasePrimaryEntryId,
 } from '../../../shared/homeShowcase/constants';
 import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
@@ -42,6 +43,11 @@ import {
   loadDshAgentPresetSettings,
 } from '../../services/dshHost';
 import { i18nService } from '../../services/i18n';
+import {
+  type PptHomeDraft,
+  type PptStarterPrompt,
+  preparePptHomeSubmission,
+} from '../../services/pptHomeDraft';
 import { quickActionService } from '../../services/quickAction';
 import { RootState, store } from '../../store';
 import {
@@ -77,6 +83,7 @@ import HomeShowcaseHub from '../homeShowcase/HomeShowcaseHub';
 import ComposeIcon from '../icons/ComposeIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import { ModelAccessPromptKind, ModelAccessPromptModal } from '../ModelSelector';
+import PptDraftChip from '../pptCreation/PptDraftChip';
 import type { SettingsOpenOptions } from '../Settings';
 import HomeSkinEmblem from '../skin/HomeSkinEmblem';
 import SkinAmbientEffects from '../skin/SkinAmbientEffects';
@@ -284,6 +291,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const marketplaceKits = useSelector((state: RootState) => state.kit.marketplaceKits);
   const quickActions = useSelector((state: RootState) => state.quickAction.actions);
   const selectedActionId = useSelector((state: RootState) => state.quickAction.selectedActionId);
+  const authOwnerAccountKey = useSelector((state: RootState) => state.auth.ownerAccountKey);
+  const authAccountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
+  const [pptHomeDraft, setPptHomeDraft] = useState<PptHomeDraft | null>(null);
+  const [pptAdvancedTrigger, setPptAdvancedTrigger] = useState(0);
   const startupCreditEntry = useStartupCreditCampaignEntry();
   const shouldPresentConversation = Boolean(currentSession || sessionNavigationTargetId);
   const homeDraftCollaborationMode = useSelector((state: RootState) => (
@@ -509,14 +520,42 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         }
       }
 
+      // Prepare deferred PPT style / library template submission right before starting the session.
+      let effectivePrompt = prompt;
+      let effectiveLocalInput = localInput;
+      let effectiveTitleInput = titleInput;
+      const activePptDraft = pptHomeDraft;
+      if (activePptDraft) {
+        try {
+          const prepared = await preparePptHomeSubmission({
+            prompt,
+            draft: activePptDraft,
+            language: i18nService.getLanguage(),
+            fileLabel: i18nService.t('inputFileLabel'),
+            ownerAccountKey: authOwnerAccountKey || undefined,
+            cwd: currentAgentWorkingDirectory,
+            localInput,
+          });
+          effectivePrompt = prepared.prompt;
+          effectiveLocalInput = prepared.localInput;
+          effectiveTitleInput = prepared.titleInput || titleInput;
+        } catch (error) {
+          const key = error instanceof Error && error.message === 'pptPinMissing'
+            ? 'pptPinMissing'
+            : 'pptCreationPrepareFailed';
+          window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t(key) }));
+          return false;
+        }
+      }
+
       // Create a temporary session with user message to show immediately
       const tempSessionId = `${COWORK_TEMP_SESSION_ID_PREFIX}${Date.now()}`;
       const fallbackTitle = buildSessionTitleFromInput(
-        prompt,
+        effectiveTitleInput || effectivePrompt,
         i18nService.t('coworkDefaultSessionTitle')
       );
       const now = Date.now();
-      const optimisticGoal = applyOptimisticGoalCommand(prompt, null, tempSessionId, now);
+      const optimisticGoal = applyOptimisticGoalCommand(effectivePrompt, null, tempSessionId, now);
 
       // Capture active skill IDs and kit IDs before clearing them
       const sessionSkillIds = [...activeSkillIds];
@@ -525,7 +564,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       const capabilities = buildCapabilitySelection(sessionSkillIds, sessionKitIds);
       const { kitReferences, resolvedKitCapabilities } = capabilities;
       const startPlan = buildCoworkStartPlan({
-        prompt,
+        prompt: effectivePrompt,
         title: fallbackTitle,
         skillPrompt,
         configSystemPrompt: config.systemPrompt,
@@ -539,7 +578,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         modelPresetId: currentAgentSelectedModel?.presetId,
         thinkingLevel: currentAgentThinkingLevel,
         imageAttachments,
-        localInput,
+        localInput: effectiveLocalInput,
         stagedAttachments,
         mediaSelection,
         mediaReferences,
@@ -547,7 +586,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         browserAnnotations,
       });
       const isPlanMode = startPlan.isPlanMode;
-      const goalSettingMetadata = buildGoalSettingMessageMetadata(prompt);
+      const goalSettingMetadata = buildGoalSettingMessageMetadata(effectivePrompt);
       const displayDirectSkillIds = startPlan.displaySkillIds;
       const exampleConnectorId = draftExampleConnectorId && displayDirectSkillIds.includes(draftExampleConnectorId)
         ? draftExampleConnectorId : undefined;
@@ -606,7 +645,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           {
             id: `msg-${now}`,
             type: 'user',
-            content: prompt,
+            content: effectivePrompt,
             timestamp: now,
             metadata: (displayDirectSkillIds.length > 0 || displayKitIds.length > 0 || imageAttachmentPreviews?.length || (selectedTextSnippets && selectedTextSnippets.length > 0) || (browserAnnotations && browserAnnotations.length > 0) || goalSettingMetadata)
               ? {
@@ -646,6 +685,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       dispatch(setDraftKitIds({ draftKey: '__home__', kitIds: [] }));
       dispatch(setDraftSkillIds({ draftKey: '__home__', skillIds: [] }));
       dispatch(clearSelection());
+      setPptHomeDraft(null);
       setDraftDshAgentPresetOverride(null);
 
       // Start the actual session immediately with fallback title
@@ -711,7 +751,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           await coworkService.deleteSession(startedSession.id);
         }
       } else {
-        void coworkService.generateSessionTitle(startedSession.id, titleInput, startedSession.title);
+        void coworkService.generateSessionTitle(startedSession.id, effectiveTitleInput, startedSession.title);
       }
     } finally {
       if (pendingStartRef.current?.requestId === requestId) {
@@ -887,12 +927,49 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     }
   }, [activeSkillIds, dispatch, quickActions, selectedActionId, skills]);
 
+  const handleSelectPptDraft = useCallback((draft: PptHomeDraft, starter: PptStarterPrompt) => {
+    setPptHomeDraft(draft);
+    const pptSkill = skills.find(skill => skill.id === 'pptx');
+    if (pptSkill) {
+      dispatch(setActiveSkillIds([pptSkill.id]));
+      dispatch(setDraftSkillIds({ draftKey: '__home__', skillIds: [pptSkill.id] }));
+    }
+    dispatch(setDraftCollaborationMode({
+      draftKey: '__home__',
+      mode: draft.confirmOutline ? CoworkCollaborationMode.Plan : CoworkCollaborationMode.Default,
+    }));
+    promptInputRef.current?.setValue(starter.text, 'template', {
+      start: starter.selectStart,
+      end: starter.selectEnd,
+    });
+    promptInputRef.current?.focus();
+  }, [dispatch, skills]);
+
+  useEffect(() => {
+    setPptHomeDraft(null);
+  }, [authOwnerAccountKey, authAccountGeneration]);
+
+  useEffect(() => {
+    const handleFocusClear = (event: Event) => {
+      if ((event as CustomEvent<{ clear?: boolean }>).detail?.clear) {
+        setPptHomeDraft(null);
+      }
+    };
+    window.addEventListener(CoworkUiEvent.FocusInput, handleFocusClear);
+    return () => {
+      window.removeEventListener(CoworkUiEvent.FocusInput, handleFocusClear);
+    };
+  }, []);
+
   useEffect(() => {
     const handleNewSession = () => {
       // Only clear when already on home (no session) — preserve __home__ draft when returning from a session
       const shouldClear = !currentSession;
       coworkService.clearSession({ restoreAgentSkills: true });
       dispatch(clearSelection());
+      if (shouldClear) {
+        setPptHomeDraft(null);
+      }
       dispatch(setDraftCollaborationMode({
         draftKey: '__home__',
         mode: CoworkCollaborationMode.Default,
@@ -1202,11 +1279,15 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                         >
                           <HomeShowcaseHub
                             selectedCategoryId={selectedActionId}
+                            selectedPptDraftId={pptHomeDraft?.id ?? null}
+                            pptAdvancedTrigger={pptAdvancedTrigger}
                             onCategorySelect={handleHomeCategorySelect}
                             onDraftReady={prompt => {
+                              setPptHomeDraft(null);
                               promptInputRef.current?.setValue(prompt, 'template');
                               promptInputRef.current?.focus();
                             }}
+                            onSelectPptDraft={handleSelectPptDraft}
                           />
                           <CreditsResetCampaignFloat />
                         </div>
@@ -1256,6 +1337,39 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                       submitDisabled={Boolean(blockingHomeQuotaReason)}
                       placeholder={i18nService.t('coworkPlaceholder')}
                       size={homePanel.isArtifactPanelExpanded ? 'compact' : 'large'}
+                      topSlot={pptHomeDraft ? (
+                        <PptDraftChip
+                          draft={pptHomeDraft}
+                          onChange={next => {
+                            setPptHomeDraft(next);
+                            dispatch(setDraftCollaborationMode({
+                              draftKey: '__home__',
+                              mode: next.confirmOutline ? CoworkCollaborationMode.Plan : CoworkCollaborationMode.Default,
+                            }));
+                          }}
+                          onRemove={() => {
+                            const hadOutline = pptHomeDraft.confirmOutline;
+                            setPptHomeDraft(null);
+                            if (hadOutline) {
+                              dispatch(setDraftCollaborationMode({
+                                draftKey: '__home__',
+                                mode: CoworkCollaborationMode.Default,
+                              }));
+                            }
+                          }}
+                          onSwapStyle={() => {
+                            if (selectedActionId !== HomeShowcaseCategoryId.Pptx) {
+                              handleHomeCategorySelect(HomeShowcaseCategoryId.Pptx);
+                            }
+                          }}
+                          onOpenAdvanced={() => {
+                            if (selectedActionId !== HomeShowcaseCategoryId.Pptx) {
+                              handleHomeCategorySelect(HomeShowcaseCategoryId.Pptx);
+                            }
+                            setPptAdvancedTrigger(count => count + 1);
+                          }}
+                        />
+                      ) : undefined}
                       workingDirectory={currentAgentWorkingDirectory}
                       onWorkingDirectoryChange={async (dir: string) => {
                         if (store.getState().cowork.homeDraftDirectory?.agentId === currentAgentId) {

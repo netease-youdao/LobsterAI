@@ -135,6 +135,11 @@ export const pptReviewTranslations = {
     slidesReviewField_set_table_cell: '表格',
     slidesReviewField_set_chart_value: '图表',
     slidesReviewField_set_notes: '备注',
+    slidesInlineMetricPrompt: '「{label}」已改为 {value}{unit}，还关联其他 {count} 处内容（涉及 {slides} 页），要一起更新吗？',
+    slidesInlineMetricOnlyHere: '只改这里',
+    slidesInlineMetricUpdateAll: '一起更新',
+    slidesInlineMetricUpdated: '已同步更新 {n} 处，可一次撤销。',
+    slidesInlineMetricBlocked: '检测到联动冲突或版面限制，已保留当前修改。可在「文稿检查与更新」中核对。',
   },
   en: {
     pptMaterialRole: 'Role of {name}',
@@ -272,5 +277,10 @@ export const pptReviewTranslations = {
     slidesReviewField_set_table_cell: 'Table',
     slidesReviewField_set_chart_value: 'Chart',
     slidesReviewField_set_notes: 'Notes',
+    slidesInlineMetricPrompt: '"{label}" changed to {value}{unit}. Update {count} other linked locations across {slides} slides?',
+    slidesInlineMetricOnlyHere: 'Only here',
+    slidesInlineMetricUpdateAll: 'Update all',
+    slidesInlineMetricUpdated: 'Updated {n} linked locations. Undo to revert the batch.',
+    slidesInlineMetricBlocked: 'Linked update paused due to a conflict or layout limit. Kept your edit—inspect in Review & Update.',
   },
 } as const;
