@@ -1,6 +1,28 @@
+export const SIDEBAR_CAROUSEL_DRAG_THRESHOLD_PX = 32;
+export const SIDEBAR_CAROUSEL_WHEEL_THRESHOLD_PX = 36;
+
 export const shouldShowSidebarCarouselControls = (
   itemCount: number,
 ): boolean => itemCount > 1;
+
+export const resolveSidebarCarouselSwipeOffset = (
+  deltaX: number,
+  deltaY: number,
+  threshold = SIDEBAR_CAROUSEL_DRAG_THRESHOLD_PX,
+): -1 | 0 | 1 => {
+  if (Math.abs(deltaX) < threshold || Math.abs(deltaX) <= Math.abs(deltaY)) {
+    return 0;
+  }
+  return deltaX < 0 ? 1 : -1;
+};
+
+export const resolveSidebarCarouselWheelOffset = (
+  accumulatedDeltaX: number,
+  threshold = SIDEBAR_CAROUSEL_WHEEL_THRESHOLD_PX,
+): -1 | 0 | 1 => {
+  if (Math.abs(accumulatedDeltaX) < threshold) return 0;
+  return accumulatedDeltaX > 0 ? 1 : -1;
+};
 
 export const resolveSidebarCarouselIndex = (
   itemKeys: string[],
