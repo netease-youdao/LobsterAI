@@ -37,8 +37,10 @@ class DrawerContentLayoutTest {
         return null
     }
     private fun root(): AccessibilityNodeInfo? {
+        // Older Android versions cache pre-scroll bounds until the service info is reset.
         if (android.os.Build.VERSION.SDK_INT >= 33) automation.clearCache()
-        return automation.rootInActiveWindow
+        else automation.serviceInfo = automation.serviceInfo
+        return automation.rootInActiveWindow?.takeIf { it.refresh() }
     }
     private fun node(label: String) = find(root()) { it.text?.toString() == label || it.contentDescription?.toString() == label }
     private fun bounds(label: String): Rect = Rect().also { node(label)?.getBoundsInScreen(it) ?: error("Missing $label") }

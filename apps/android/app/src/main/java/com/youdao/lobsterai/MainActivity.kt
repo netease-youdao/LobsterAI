@@ -1975,16 +1975,16 @@ class MainActivity : AdaptiveOrientationActivity() {
                 var showsAgentDock by remember(drawerDevice?.id, filter.source) { mutableStateOf(false) }
                 val filterHeader: @Composable ((() -> Unit)?) -> Unit = { directory ->
                     SideEffect { showsAgentDock = directory != null }
-                    DrawerFilterHeader(filter, readable, cloudHistory != null, browsingAgent?.let { id ->
-                    remoteHistoryAgentFilters.names(drawerDevice?.id)[id] ?: remoteHomeMetadata?.agents?.items
-                        ?.firstOrNull { it.id == id && drawerDevice?.id == selectedRemoteDeviceId }?.name ?: id
-                }, drawerDevice, directory, { id ->
-                    browsingAgent = null
-                    agentDeviceId = id
-                }) { next ->
-                    browsingAgent = null
-                    filter = next
-                }
+                    val agentName = browsingAgent?.let { id ->
+                        remoteHistoryAgentFilters.names(drawerDevice?.id)[id] ?: remoteHomeMetadata?.agents?.items
+                            ?.firstOrNull { it.id == id && drawerDevice?.id == selectedRemoteDeviceId }?.name ?: id
+                    }
+                    DrawerFilterHeader(filter, readable, cloudHistory != null, agentName, directory) { next ->
+                        browsingAgent = null
+                        // Keep the chosen computer's Agents when returning to the combined timeline.
+                        next.deviceId?.let { agentDeviceId = it }
+                        filter = next
+                    }
                 }
                 if (filter.source == TaskSource.CLOUD || drawerDevice == null || drawerClient?.hasDrawerOwner(account.userId) != true) filterHeader(null)
                 else RemoteDrawerAgentGroups(
