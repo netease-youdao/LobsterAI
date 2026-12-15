@@ -4,6 +4,7 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { RemoteRunStatus } from '../../shared/remote/constants';
 import { filterOwnedInstances } from './automationOwnership';
 import { payloadHash, stableJson } from './canonical';
 import { createRemoteDatabaseFence, loadRemoteIdentity } from './installationIdentity';
@@ -504,6 +505,48 @@ describe('reply content v4 durable projection', () => {
     expect(() => store.replyContentUploads('s', [firstRecord])).toThrow('no matching durable');
     const retained = store.replyContentUploads('s', store.snapshot('s').records)[0];
     expect(retained.chunks.map(chunk => chunk.text).join('')).toBe(first + 'changed');
+  });
+  it.each([true, false])('coalesces large streaming content before assigning immutable versions (thinking=%s)', isThinking => {
+    const store = enabled();
+    store.setTaskCreditsProjectionSupported(true);
+    store.beginRun('s', 'run');
+    const meta = { remoteRunId: 'run', isStreaming: true, isThinking };
+    const text = '中文😀'.repeat(1700);
+    insert(store, 'm', 'assistant', text, meta, 1);
+    const first = projected(store).blocks[0];
+    expect(first.contentRef).toBeUndefined();
+    expect(text.startsWith(first.text)).toBe(true);
+    const boundary = store.sync('s')!.source_seq;
+    for (let n = 1; n <= 139; n++) {
+      store.transaction(() => {
+        store.db.prepare("UPDATE cowork_messages SET content=? WHERE id='m'").run(text + 'a'.repeat(n * 256));
+        store.db.prepare("UPDATE cowork_sessions SET updated_at=? WHERE id='s'").run(100 + n);
+      });
+    }
+    expect(store.db.prepare('SELECT count(*) AS n FROM remote_reply_contents').get()).toEqual({ n: 0 });
+    expect(store.sync('s')!.source_seq - boundary).toBeLessThan(4);
+    store.transaction(() => {
+      store.db.prepare("UPDATE cowork_messages SET metadata=? WHERE id='m'").run(JSON.stringify({ ...meta, isStreaming: false }));
+      store.updateRun('s', 'succeeded');
+    });
+    const result = store.pending('s').find(event => event.payload.message?.blocks[0]?.contentRef);
+    expect(result?.payload.message.blocks[0].contentRef.version).toBe('1');
+    expect(store.replyContentUploads('s', [result!])[0].chunks.map(part => part.text).join('')).toBe(text + 'a'.repeat(139 * 256));
+    const events = store.pending('s');
+    expect(events.map(e => e.sourceSeq)).toEqual(events.map((_, i) => String(Number(events[0].sourceSeq) + i)));
+    expect(events.map(e => e.eventType).lastIndexOf('run.updated')).toBeGreaterThan(events.findIndex(e => e.payload.message?.blocks[0]?.contentRef));
+  });
+  it.each([RemoteRunStatus.Cancelled, RemoteRunStatus.Failed, RemoteRunStatus.Interrupted])('flushes a stale streaming flag at %s', status => {
+    const store = enabled();
+    store.beginRun('s', 'run');
+    const text = '内容😀'.repeat(4100);
+    insert(store, 'm', 'assistant', text, { remoteRunId: 'run', isStreaming: true }, 1);
+    expect(projected(store).blocks[0].text.length).toBeLessThan(text.length);
+    store.updateRun('s', status);
+    expect(projected(store).status).toBe('complete');
+    const published = store.replyContentUploads('s', store.snapshot('s').records);
+    expect(published).toHaveLength(1);
+    expect(published[0].chunks.map(part => part.text).join('')).toBe(text);
   });
   it('requires a new snapshot when changing reply capability without rewriting pending events', () => {
     const store = fixture(); store.setEnabledOwner(owner); create(store, 's'); message(store, 'body');

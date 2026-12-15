@@ -1,6 +1,8 @@
 import { createHash, type Hash } from 'crypto';
 
 import type { RemoteReplyUpload as ReplyContentUpload } from '../../shared/remote/reply';
+import { payloadHash } from './canonical';
+import type { RemoteEvent } from './remoteStore';
 import { SyncTelemetry } from './remoteSyncTelemetry';
 import { RemoteTaskDataError } from './remoteTaskSyncState';
 import { captureRemoteTelemetry } from './remoteTelemetry';
@@ -27,7 +29,24 @@ const publicationFingerprint = (uploads: ReplyContentUpload[]): string => create
 export class RemoteReplyTransport {
   private readonly chunks = new Map<string, number>();
   private readonly progress = new Map<string, ReplyProgress>();
-  clear(): void { this.chunks.clear(); this.progress.clear(); }
+  private readonly batches = new Map<string, { first: string; count: number; hash: string }>();
+  clear(): void { this.chunks.clear(); this.progress.clear(); this.batches.clear(); }
+
+  // A stepwise upload can span many scheduler turns. Newly appended events must
+  // not invalidate the publication cursor for an immutable, unacknowledged prefix.
+  batch(sessionId: string, pending: RemoteEvent[]): RemoteEvent[] {
+    const saved = this.batches.get(sessionId);
+    if (saved && pending[0]?.eventId === saved.first) {
+      const prefix = pending.slice(0, saved.count);
+      if (prefix.length === saved.count && payloadHash(prefix) === saved.hash) return prefix;
+    }
+    this.batches.delete(sessionId);
+    if (pending.some(event => event.payload.message?.blocks?.some((block: { contentRef?: unknown }) => block.contentRef))) {
+      if (this.batches.size >= 256) this.batches.delete(this.batches.keys().next().value!);
+      this.batches.set(sessionId, { first: pending[0].eventId, count: pending.length, hash: payloadHash(pending) });
+    }
+    return pending;
+  }
   async upload(options: ReplyUploadOptions, maxRequests = Number.POSITIVE_INFINITY): Promise<boolean> {
     const telemetry = captureRemoteTelemetry({ sessionId: options.sessionId, deviceId: options.deviceId,
       operationId: options.publicationId?.split(':')[0], operationKind: SyncTelemetry.Kind.Reply, lane: 'history' });

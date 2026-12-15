@@ -1339,7 +1339,26 @@ describe('artifact delivery across transport reconnections', () => {
     fs.writeFileSync(f.source, 'replaced after completion'); fs.utimesSync(f.source, later, later);
     f.rotateConnection(); await f.tick();
     expect(f.uploads.size).toBe(0);
-    expect(card(f)?.availability).toBe('desktop_only');
+    expect(card(f)).toMatchObject({ availability: 'desktop_only', reason: RemoteFileReason.Final });
+  });
+
+  it.each(['unchanged', 'next run', 'edited', 'revoked', 'changed reply', 'missing boundary'] as const)('recovers a committed delivery before initial capture (%s)', async change => {
+    const f = await prepared('report.md');
+    complete(f);
+    expect(f.store.entries('fileDelivery:')).toHaveLength(1);
+    if (change === 'revoked') f.pause();
+    if (change === 'next run') f.store.beginRun('s', 'run2');
+    f.reconnect();
+    if (change === 'edited') {
+      fs.writeFileSync(f.source, 'new content');
+      const later = new Date(Date.now() + 50_000);
+      fs.utimesSync(f.source, later, later);
+    }
+    if (change === 'changed reply') f.db.prepare("UPDATE cowork_messages SET content=content||' changed' WHERE id='m1'").run();
+    if (change === 'missing boundary') f.store.remove('fileTerminalBoundary:s:run1');
+    await f.tick(); await f.tick();
+    expect(f.uploads.size).toBe(change === 'unchanged' || change === 'next run' ? 1 : 0);
+    expect(f.store.entries('fileDelivery:')).toHaveLength(0);
   });
 
   it('clears discovery across an explicit pause even if the same scope reconnects', async () => {
