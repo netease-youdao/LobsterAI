@@ -47,6 +47,7 @@ import {
   stripDataUrlPrefix,
 } from '../../../shared/cowork/imageAttachments';
 import type { CoworkMessageEditRequest, CoworkMessageVersionSwitchRequest } from '../../../shared/cowork/messageEdit';
+import { getGatewayHttpCode, MODEL_SERVER_ERROR } from '../../../shared/cowork/modelGateway';
 import {
   buildSelectedTextPromptSection,
   CoworkSelectedTextSource,
@@ -163,6 +164,8 @@ import {
   DSH_CONTEXT_OVERFLOW_MESSAGE_PATTERN,
   formatDshTurnFailure,
   type FormattedDshTurnFailure,
+  logGatewayRetry,
+  normalizedGatewayMessage,
   parseDshLlmRetryEvent,
   shouldSettleDshReconnectAsFailed,
   TurnAutoCompactionOutcome,
@@ -421,6 +424,7 @@ interface ActiveTurnState {
   provider?: string;
   model?: string;
   modelReconnect?: ModelReconnectState;
+  modelRequestStartedAt?: number;
   autoCompactionOutcome: TurnAutoCompactionOutcome;
   autoCompactionError: string | null;
   /** Earliest durable seq where this turn's prompt entered DSH (`agent/inbox/spliced`). */
@@ -5043,9 +5047,14 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     seq?: number,
   ): void {
     const retryEvent = parseDshLlmRetryEvent(data);
-    if (!retryEvent) return;
+    if (!retryEvent) {
+      if (turn.modelReconnect?.httpCode) this.settleModelReconnect(turn, ModelReconnectStatus.Stopped);
+      return;
+    }
     const now = Date.now();
     const nextState = applyModelRetryEvent(turn.modelReconnect, retryEvent, now);
+    logGatewayRetry(turn, nextState, now, retryEvent.delayMs);
+    turn.modelRequestStartedAt = undefined;
     const metadata = {
       ...buildModelReconnectMetadata(nextState, turn.dshSessionId, now),
       ...(seq !== undefined ? { seq } : {}),
@@ -5069,11 +5078,16 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   private settleModelReconnect(
     turn: ActiveTurnState,
     status: Exclude<ModelReconnectStatus, typeof ModelReconnectStatus.Retrying>,
+    finalHttpCode?: string,
   ): void {
     const state = turn.modelReconnect;
     if (!state || state.status !== ModelReconnectStatus.Retrying) return;
     const now = Date.now();
-    const settled: ModelReconnectState = { ...state, status };
+    const settled: ModelReconnectState = {
+      ...state, status,
+      ...(finalHttpCode ? { httpCode: finalHttpCode, errorCode: MODEL_SERVER_ERROR } : {}),
+    };
+    logGatewayRetry(turn, settled, now);
     turn.modelReconnect = settled;
     if (!settled.messageId) return;
     const content = getModelReconnectContent(settled);
@@ -5093,6 +5107,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         shouldSettleDshReconnectAsFailed(turn.modelReconnect, errorCode, rawMessage)
           ? ModelReconnectStatus.Failed
           : ModelReconnectStatus.Stopped,
+        getGatewayHttpCode(errorCode, undefined, rawMessage),
       );
     }
     const formatted = formatDshTurnFailure({
@@ -5194,6 +5209,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       turn.waitingForNextGoalRound = false;
 
       if (inner.type === 'start') {
+        turn.modelRequestStartedAt = Date.now();
         this.emitResumedRunningStatus(turn);
         turn.suppressedPreSteerAssistantText = null;
         // Lazily create thinking/assistant rows when actual deltas arrive so
@@ -6096,7 +6112,7 @@ function extractTurnEndError(reason: unknown): ExtractedTurnEndError | null {
   if (!reason || typeof reason !== 'object') return null;
   const record = reason as {
     kind?: unknown;
-    error?: { message?: unknown; code?: unknown } | string;
+    error?: { message?: unknown; code?: unknown; status?: unknown } | string;
   };
   if (record.kind !== 'error') return null;
   if (typeof record.error === 'string' && record.error.trim()) {
@@ -6106,6 +6122,8 @@ function extractTurnEndError(reason: unknown): ExtractedTurnEndError | null {
     const code = typeof record.error.code === 'string' && record.error.code.trim()
       ? record.error.code.trim()
       : undefined;
+    const gatewayMessage = normalizedGatewayMessage(code, record.error.status, record.error.message);
+    if (gatewayMessage) return { message: gatewayMessage, code };
     if (code === 'LOBSTER_EDIT_REPEATED_FAILURE') return { message: t('coworkEditRepeatedFailure'), code };
     if (code === 'LOBSTER_EDIT_NO_PROGRESS') return { message: t('coworkEditNoProgress'), code };
     if (code === 'LOBSTER_OUTPUT_NO_PROGRESS') return { message: t('coworkOutputNoProgress'), code };

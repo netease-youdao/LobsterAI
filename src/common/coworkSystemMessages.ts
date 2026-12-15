@@ -36,6 +36,26 @@ export const ModelReconnectStatus = {
 export type ModelReconnectStatus =
   typeof ModelReconnectStatus[keyof typeof ModelReconnectStatus];
 
+export function gatewayRetryLabel(
+  status: unknown,
+  httpCode: string,
+  attempt: string,
+  max: string,
+  translate: (key: string) => string,
+): string {
+  switch (status) {
+    case ModelReconnectStatus.Recovered:
+      return translate('coworkGatewayRecovered');
+    case ModelReconnectStatus.Failed:
+      return translate('coworkGatewayFailed').replace('{attempt}', attempt);
+    case ModelReconnectStatus.Stopped:
+      return translate('coworkGatewayStopped');
+    default:
+      return translate('coworkGatewayRetrying')
+        .replace('{code}', httpCode).replace('{attempt}', attempt).replace('{max}', max);
+  }
+}
+
 /** Error-message metadata flag: the turn ended because reconnecting a dropped model stream failed. */
 export const MODEL_STREAM_INTERRUPTED_ERROR_METADATA_KEY = 'modelStreamInterrupted';
 

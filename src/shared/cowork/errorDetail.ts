@@ -38,6 +38,7 @@ export interface CoworkErrorDetail {
   /** User-visible provider name from Settings (e.g. a custom provider's displayName). */
   providerDisplayName?: string;
   httpCode?: string;
+  retryAttempts?: string;
   providerErrorType?: string;
   providerErrorMessagePreview?: string;
   rawErrorPreview?: string;
@@ -51,6 +52,7 @@ const COWORK_ERROR_DETAIL_METADATA_KEYS = [
   'provider',
   'model',
   'httpCode',
+  'retryAttempts',
   'providerErrorType',
   'providerErrorMessagePreview',
   'rawErrorPreview',
@@ -112,6 +114,7 @@ const COWORK_ERROR_DETAIL_DISPLAY_ORDER: Array<keyof CoworkErrorDetail> = [
   'model',
   'modelSource',
   'httpCode',
+  'retryAttempts',
   'providerErrorType',
   'failoverReason',
   'providerRuntimeFailureKind',

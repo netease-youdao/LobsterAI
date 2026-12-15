@@ -152,6 +152,13 @@ describe('formatCoworkErrorDetailText', () => {
 });
 
 describe('parseCoworkErrorDetail', () => {
+  test('preserves the HTTP status and retry count in saved and copied gateway details', () => {
+    const detail = buildCoworkErrorDetail({ metadata: { httpCode: '502', retryAttempts: '5' } });
+    const parsed = parseCoworkErrorDetail(JSON.parse(JSON.stringify(detail)));
+    expect(parsed).toEqual({ httpCode: '502', retryAttempts: '5' });
+    expect(formatCoworkErrorDetailText(parsed!)).toBe('httpCode: 502\nretryAttempts: 5');
+  });
+
   test('round-trips a detail restored from persisted JSON metadata', () => {
     const persisted = JSON.parse(JSON.stringify({
       provider: 'openai',

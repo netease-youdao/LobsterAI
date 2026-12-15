@@ -6,11 +6,13 @@ import {
   ContextCompactionMode,
   ContextCompactionStatus,
   CoworkSystemMessageKind,
+  gatewayRetryLabel,
   isInternalCompactionSystemText,
   isModelStreamInterruptedError,
   ModelReconnectStatus,
 } from '../../../common/coworkSystemMessages';
 import { type CoworkTurnUsage, type CoworkTurnUsageAnchor, CoworkTurnUsageStatus, TurnUsageModelType } from '../../../shared/cowork/llmTurnUsage';
+import { getGatewayErrorCode, getGatewayHttpCode } from '../../../shared/cowork/modelGateway';
 import { isDshSubagentSpawn, SubagentToolName } from '../../../shared/cowork/subagent';
 import { MediaTaskStatus, TERMINAL_MEDIA_TASK_STATUSES } from '../../../shared/media/constants';
 import { parseModelPresetId, parseModelPresetModelId } from '../../../shared/modelPresets/constants';
@@ -697,12 +699,17 @@ export const getTurnContinuationMessageId = (session: {
   messagesOffset?: number;
   totalMessages?: number;
 }): string | null => {
-  const last = session.messages[session.messages.length - 1];
-  if (last?.type !== 'system') return null;
-  if (isModelStreamInterruptedError(last.metadata)) return last.id;
-  if (last.metadata?.kind !== CoworkSystemMessageKind.OutputLimit) return null;
   const end = (session.messagesOffset ?? 0) + session.messages.length;
-  return end < (session.totalMessages ?? end) ? null : last.id;
+  if (end < (session.totalMessages ?? end)) return null;
+  let index = session.messages.length - 1;
+  // Switching models appends a divider, but does not resume the failed turn.
+  while (index >= 0 && isModelChangeMessage(session.messages[index])) index--;
+  const last = session.messages[index];
+  if (last?.type !== 'system') return null;
+  if (getGatewayErrorCode(last.metadata)) return last.id;
+  if (index !== session.messages.length - 1) return null;
+  return isModelStreamInterruptedError(last.metadata) || last.metadata?.kind === CoworkSystemMessageKind.OutputLimit
+    ? last.id : null;
 };
 
 export const isContextCompactionMessage = (message: CoworkMessage): boolean => (
@@ -1138,6 +1145,8 @@ const readReconnectCount = (value: unknown): string => (
 export const getModelReconnectMessageLabel = (message: CoworkMessage): string => {
   const attempt = readReconnectCount(message.metadata?.attempt);
   const max = readReconnectCount(message.metadata?.maxAttempts);
+  const code = getGatewayHttpCode(message.metadata?.errorCode, message.metadata?.httpCode);
+  if (code) return gatewayRetryLabel(message.metadata?.status, code, attempt, max, key => i18nService.t(key));
   switch (message.metadata?.status) {
     case ModelReconnectStatus.Recovered:
       return i18nService.t('coworkModelReconnectRecovered');
