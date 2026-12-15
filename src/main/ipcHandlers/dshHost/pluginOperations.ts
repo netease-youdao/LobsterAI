@@ -14,6 +14,7 @@ import {
   DSH_PROFILE_NAME,
   DSH_WEB_APP_BUNDLE_NAME,
 } from '../../../shared/dshEngine/hostConstants';
+import { assertProfileDirectory, profileFileStat, withProfileWriterLocks, writeProfileFile } from '../../libs/dsh/dshProfileFiles';
 import {
   buildIsolatedDshBaseEnv,
   type DshNodeToolchain,
@@ -208,7 +209,11 @@ export function setProfilePluginEnabled(
   }
 
   let parsed: Record<string, unknown>;
+  let original: fs.BigIntStats | undefined;
   try {
+    assertProfileDirectory(path.dirname(profileDir));
+    assertProfileDirectory(profileDir);
+    original = profileFileStat(pkgPath);
     const raw: unknown = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
     if (!isRecord(raw)) {
       return {
@@ -271,9 +276,11 @@ export function setProfilePluginEnabled(
       },
     };
     const nextText = `${JSON.stringify(nextManifest, null, 2)}\n`;
-    const tmpPath = path.join(profileDir, `.package.json.${process.pid}.${Date.now()}.tmp`);
-    fs.writeFileSync(tmpPath, nextText, { mode: 0o600 });
-    fs.renameSync(tmpPath, pkgPath);
+    try {
+      withProfileWriterLocks([pkgPath], () => writeProfileFile(pkgPath, nextText, original ?? null));
+    } catch {
+      return { ok: false, plugins: readInstalledProfilePlugins(profileDir) };
+    }
   }
 
   return {

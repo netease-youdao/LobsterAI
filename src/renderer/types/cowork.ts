@@ -31,6 +31,7 @@ import type { CoworkSessionContentMatch } from '../../shared/cowork/search';
 import type { CoworkSelectedTextSnippet } from '../../shared/cowork/selectedText';
 import type { CoworkTurnOutcome } from '../../shared/cowork/turnOutcome';
 import type { DshPermissionPreset } from '../../shared/dshEngine/hostConstants';
+import type { DshProfileRecoveryState } from '../../shared/dshEngine/pluginRecovery';
 import type {
   KitReference,
   ResolvedKitCapabilities,
@@ -339,6 +340,7 @@ export type CoworkConfigUpdate = Partial<Pick<
 export type OpenClawEnginePhase = SharedOpenClawEnginePhase;
 
 export interface OpenClawEngineStatus {
+  profileRecovery?: DshProfileRecoveryState;
   phase: OpenClawEnginePhase;
   version: string | null;
   progressPercent?: number;

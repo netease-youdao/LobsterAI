@@ -10959,8 +10959,7 @@ if (!gotTheLock) {
   ipcMain.handle(OpenClawEngineIpc.RepairGatewayState, async () => {
     if (isAuthGateBlocked()) return createAuthRequiredIpcError();
     try {
-      const status = await getDshBootstrap().restart();
-      return { success: status.phase === 'running', status };
+      return await getDshBootstrap().repair(hasActiveGatewayWorkloads);
     } catch (error) {
       return {
         success: false,

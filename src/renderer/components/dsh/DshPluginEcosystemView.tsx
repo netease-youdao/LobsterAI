@@ -19,6 +19,7 @@ import {
 } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
+import { coworkService } from '@/services/cowork';
 import {
   DEFAULT_DSH_AGENT_PRESET_SETTINGS,
   dispatchOpenEmbeddedPlugin,
@@ -46,9 +47,11 @@ import {
   subscribeDshSessionExtensionSettings,
 } from '@/services/dshSessionExtensions';
 import { i18nService } from '@/services/i18n';
+import { resolveOpenClawRepairError } from '@/services/openclawRepair';
 
 import { DshPluginHealth, DshPluginSurface } from '../../../shared/dshEngine/hostConstants';
 import {
+  isAutomaticBaseMode,
   type PluginRecoveryStatus,
   RecoveryAction,
   RecoveryError,
@@ -78,6 +81,7 @@ import { DshSessionExtensionsModal } from './DshSessionExtensionsModal';
 import { PluginCard } from './PluginCard';
 import {
   type ConfirmableRecoveryAction,
+  PluginProfileRecoveryBanner,
   PluginRecoveryBanner,
   PluginRecoveryConfirmModal,
 } from './PluginRecoveryPanel';
@@ -88,6 +92,7 @@ import {
   resolvePluginRecoveryBanner,
   resolveRecoveryPluginTitle,
   shouldShowPluginRollback,
+  shouldShowProfileBackupAction,
   shouldShowSafeModeAction,
 } from './pluginRecoveryViewModel';
 import {
@@ -135,6 +140,7 @@ export const DshPluginEcosystemView: React.FC = () => {
   const [dismissedRecoveryKey, setDismissedRecoveryKey] = useState<string | null | undefined>(undefined);
   const [confirmRecoveryAction, setConfirmRecoveryAction] = useState<ConfirmableRecoveryAction | null>(null);
   const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const [profileRepairing, setProfileRepairing] = useState(false);
   const [plugins, setPlugins] = useState<DshPluginEntry[]>([]);
   const [pluginOrder, setPluginOrder] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
@@ -738,11 +744,48 @@ export const DshPluginEcosystemView: React.FC = () => {
     void saveDismissedDshRecoveryId(noticeKey);
   };
 
+  const handleRepairProfile = async () => {
+    if (recoveryBlocked) return;
+    setRecoveryBusy(true);
+    setProfileRepairing(true);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      const result = await coworkService.repairOpenClawGatewayState();
+      if (!result.success && mountedRef.current) {
+        setErrorMessage(resolveOpenClawRepairError(result, false));
+      }
+      await refresh();
+    } catch {
+      if (mountedRef.current) {
+        setErrorMessage(i18nService.t('openClawRepairFailed'));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setProfileRepairing(false);
+        setRecoveryBusy(false);
+      }
+    }
+  };
+
+  const handleRevealProfileBackup = async () => {
+    const backupPath = recovery.backupPath;
+    setMoreMenuOpen(false);
+    if (!backupPath) return;
+    setErrorMessage(null);
+    const result = await window.electron.shell.showItemInFolder(backupPath).catch(() => null);
+    if (!result?.success && mountedRef.current) {
+      setErrorMessage(i18nService.t('showInFolderFailed'));
+    }
+  };
+
   const handleOpenProfileDir = () => {
     setMoreMenuOpen(false);
     void dshHostService.openProfileDir();
   };
 
+  const automaticBaseMode = isAutomaticBaseMode(recovery.profileRecovery);
+  const showProfileBackupAction = shouldShowProfileBackupAction(recovery);
   const showSafeModeAction = shouldShowSafeModeAction({
     recovery,
     hostPhase: status?.phase,
@@ -1008,6 +1051,18 @@ export const DshPluginEcosystemView: React.FC = () => {
                   </span>
                 </button>
 
+                {showProfileBackupAction && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => void handleRevealProfileBackup()}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-colors hover:bg-surface-raised"
+                  >
+                    <FolderOpenIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
+                    <span className="min-w-0 flex-1 truncate">{t('openClawRepairViewBackup')}</span>
+                  </button>
+                )}
+
                 {showSafeModeAction && (
                   <button
                     type="button"
@@ -1032,11 +1087,20 @@ export const DshPluginEcosystemView: React.FC = () => {
         </ManagementSearchHeader>
       </div>
 
-      {/* Single Unified Engine & Recovery Banner */}
+      {/* Profile Recovery & Unified Engine Banner */}
+      <PluginProfileRecoveryBanner
+        state={recovery.profileRecovery}
+        hasBackup={showProfileBackupAction}
+        blocked={recoveryBlocked}
+        repairing={profileRepairing}
+        onRepair={() => void handleRepairProfile()}
+        onRevealBackup={() => void handleRevealProfileBackup()}
+      />
       <PluginRecoveryBanner
         banner={recoveryBanner}
         pluginTitle={recoveryPluginTitle}
         isSafeMode={recovery.safe}
+        hideSafeModeToggle={automaticBaseMode}
         restarting={restarting}
         blocked={recoveryBlocked}
         onRestart={() => void handleRestart()}

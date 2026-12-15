@@ -511,6 +511,7 @@ interface CoworkPermissionRequest {
 type OpenClawEnginePhase = SharedOpenClawEnginePhase;
 
 interface OpenClawEngineStatus {
+  profileRecovery?: import('../../shared/dshEngine/pluginRecovery').DshProfileRecoveryState;
   phase: OpenClawEnginePhase;
   version: string | null;
   progressPercent?: number;

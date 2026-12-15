@@ -8,12 +8,15 @@ import {
 import React from 'react';
 
 import {
+  type DshProfileRecoveryState,
+  isAutomaticBaseMode,
   RecoveryAction,
   RestoreReason,
 } from '../../../shared/dshEngine/pluginRecovery';
 import { i18nService } from '../../services/i18n';
 import Modal from '../common/Modal';
 import { SETTINGS_DESCRIPTION_TEXT } from '../settings/settingsTypography';
+import { DshRecoveryDetails } from './DshRecoveryNotice';
 import {
   PluginRecoveryBannerKind,
   type PluginRecoveryBannerState,
@@ -49,10 +52,68 @@ const SECONDARY_BTN =
 const PRIMARY_AMBER_BTN =
   'shrink-0 rounded-lg bg-amber-600 px-2.5 py-1 text-xs font-medium text-white transition-colors hover:bg-amber-700 disabled:cursor-not-allowed disabled:opacity-50';
 
+const PROFILE_BASE_BANNER =
+  'border-amber-400/50 bg-amber-50/80 text-foreground dark:border-amber-500/40 dark:bg-amber-950/30';
+const BACKUP_BTN =
+  'shrink-0 rounded-lg border border-border bg-surface px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised';
+
+interface PluginProfileRecoveryBannerProps {
+  state?: DshProfileRecoveryState;
+  hasBackup: boolean;
+  blocked: boolean;
+  repairing: boolean;
+  onRepair: () => void;
+  onRevealBackup: () => void;
+}
+
+export const PluginProfileRecoveryBanner: React.FC<PluginProfileRecoveryBannerProps> = ({
+  state,
+  hasBackup,
+  blocked,
+  repairing,
+  onRepair,
+  onRevealBackup,
+}) => {
+  if (!state) return null;
+
+  const automatic = isAutomaticBaseMode(state);
+  return (
+    <div
+      role="status"
+      className={`flex flex-wrap items-start justify-between gap-3 rounded-xl border px-3.5 py-3 text-xs ${
+        automatic ? PROFILE_BASE_BANNER : NEUTRAL_BANNER
+      }`}
+    >
+      <div className="flex min-w-0 flex-1 items-start gap-2.5">
+        {automatic ? (
+          <ShieldExclamationIcon className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+        ) : (
+          <CheckCircleIcon className="mt-0.5 h-4 w-4 shrink-0 text-secondary" />
+        )}
+        <div className="min-w-0 flex-1">
+          <DshRecoveryDetails
+            state={state}
+            blocked={blocked}
+            repairing={repairing}
+            error={null}
+            onRepair={onRepair}
+          />
+        </div>
+      </div>
+      {hasBackup && (
+        <button type="button" onClick={onRevealBackup} className={BACKUP_BTN}>
+          {t('openClawRepairViewBackup')}
+        </button>
+      )}
+    </div>
+  );
+};
+
 interface PluginRecoveryBannerProps {
   banner: PluginRecoveryBannerState | null;
   pluginTitle: string;
   isSafeMode: boolean;
+  hideSafeModeToggle?: boolean;
   restarting: boolean;
   blocked: boolean;
   onRestart: () => void;
@@ -66,6 +127,7 @@ export const PluginRecoveryBanner: React.FC<PluginRecoveryBannerProps> = ({
   banner,
   pluginTitle,
   isSafeMode,
+  hideSafeModeToggle = false,
   restarting,
   blocked,
   onRestart,
@@ -98,14 +160,16 @@ export const PluginRecoveryBanner: React.FC<PluginRecoveryBannerProps> = ({
             >
               {t('dshRecoveryRefreshAction')}
             </button>
-            <button
-              type="button"
-              disabled={blocked}
-              onClick={() => onRequestAction(isSafeMode ? RecoveryAction.Normal : RecoveryAction.Safe)}
-              className={SECONDARY_BTN}
-            >
-              {t(isSafeMode ? 'dshRecoveryAction_normal' : 'dshRecoveryAction_safe')}
-            </button>
+            {!hideSafeModeToggle && (
+              <button
+                type="button"
+                disabled={blocked}
+                onClick={() => onRequestAction(isSafeMode ? RecoveryAction.Normal : RecoveryAction.Safe)}
+                className={SECONDARY_BTN}
+              >
+                {t(isSafeMode ? 'dshRecoveryAction_normal' : 'dshRecoveryAction_safe')}
+              </button>
+            )}
           </div>
         </div>
       );

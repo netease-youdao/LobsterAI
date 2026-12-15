@@ -83,6 +83,18 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // declares a string that must exist afterwards, so a silent no-op fails the
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
+  ...[
+    ['dsh-app-boot', '/^lobsterai-base-[0-9a-f]{16}$/.test(context.name)'],
+    ['dsh-config-editor', '/^lobsterai-base-[0-9a-f]{16}$/.test(context.name)'],
+    ['dsh-api-session-controller', 'if (!process.env.LOBSTERAI_DSH_BRIDGE_URL) this.ctx.agentDefaultModel.saveSelection(selected)'],
+    ['dsh-app-boot', 'writeFileSync(tmp, JSON.stringify(manifest, void 0, 2)'],
+    ['dsh-atomic-write', 'flush: !!lobsterProfile'],
+  ].map(([pkg, expect]) => ({
+    patch: '21-profile-recovery.cjs',
+    file: `node_modules/@deepseek-ai/${pkg}/lib/index.js`,
+    expect,
+    occurrences: 1,
+  })),
   {
     patch: '20-gateway-retry.cjs',
     file: 'node_modules/@deepseek-ai/dsh-llm-retry/lib/index.js',

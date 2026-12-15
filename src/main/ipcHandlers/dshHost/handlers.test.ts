@@ -12,6 +12,7 @@ import {
   DSH_PROFILE_NAME,
   DSH_WEB_APP_BUNDLE_NAME,
   DshHostIpc,
+  DshHostPhase,
   DshPermissionPreset,
   DshPluginApplicationStatus,
   DshPluginAvailability,
@@ -20,7 +21,7 @@ import {
   DshPluginUpdateKind,
   DshPluginUpdateOutcomeKind,
 } from '../../../shared/dshEngine/hostConstants';
-import { RecoveryAction, RecoveryError, RecoveryPhase } from '../../../shared/dshEngine/pluginRecovery';
+import { DshProfileRecoveryState, RecoveryAction, RecoveryError, RecoveryPhase } from '../../../shared/dshEngine/pluginRecovery';
 import type { DshHostManager } from '../../libs/dsh/dshHostManager';
 import type {
   DshPluginBundleInfo,
@@ -259,6 +260,19 @@ describe('readInstalledProfilePlugins', () => {
 });
 
 describe('setProfilePluginEnabled', () => {
+  test('does not overwrite a plugin manifest locked by the runtime', () => {
+    const profileDir = createTempDir();
+    writeProfileManifest(profileDir, {
+      dependencies: { 'demo-plugin': '1' }, dsh: { profile: { bundles: ['demo-plugin'] } },
+    });
+    const file = path.join(profileDir, 'package.json');
+    const before = fs.readFileSync(file);
+    fs.writeFileSync(file + '.lock', process.pid + '\n');
+    expect(setProfilePluginEnabled(profileDir, 'demo-plugin', false).ok).toBe(false);
+    expect(fs.readFileSync(file)).toEqual(before);
+    expect(fs.readFileSync(file + '.lock', 'utf8')).toBe(process.pid + '\n');
+  });
+
   test('toggles a user plugin off and back on without dropping its dependency entry', () => {
     const profileDir = createTempDir();
     writeProfileManifest(profileDir, {
@@ -394,6 +408,30 @@ describe('registerDshHostHandlers plugin IPC', () => {
     expect(getPermissionPreset).toHaveBeenCalledTimes(1);
     expect(setPermissionPreset).toHaveBeenCalledTimes(1);
   });
+  test('only exposes active recovery once ready and keeps real backups accessible on subsequent starts', async () => {
+    const temp = createTempDir();
+    const profileDir = path.join(temp, 'profiles', 'lobsterai');
+    const dir = path.join(profileDir, '.lobsterai-recovery');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'last-good.json'), '{}');
+    const status: { phase: DshHostPhase; profileRecovery?: DshProfileRecoveryState } = {
+      phase: DshHostPhase.Failed, profileRecovery: DshProfileRecoveryState.BaseConfig,
+    };
+    const manager = {
+      pluginRecovery: { status: async () => ({ safe: !!status.profileRecovery }) },
+      getStatus: () => ({ ...status, profileDir }),
+    };
+    registerDshHostHandlers({ getHostManager: () => manager as unknown as DshHostManager,
+      getRuntimeDir: () => '', getExecutablePath: () => process.execPath });
+    const recover = registeredHandlers.get(DshHostIpc.PluginRecovery)!;
+    expect(await recover({}, RecoveryAction.Status)).toEqual({ safe: true });
+    status.phase = DshHostPhase.Ready;
+    expect(await recover({}, RecoveryAction.Status)).toEqual({ safe: true, profileRecovery: DshProfileRecoveryState.BaseConfig });
+    fs.writeFileSync(path.join(dir, 'profile-1234-dc1a.bak'), Buffer.alloc(3));
+    status.profileRecovery = undefined;
+    expect(await recover({}, RecoveryAction.Status)).toEqual({ safe: false, backupPath: dir });
+  });
+
   test('refuses a plugin restart while tasks run and rejects stale restore points before stopping', async () => {
     const callOps = vi.fn().mockResolvedValue({ idle: false });
     const restart = vi.fn();
