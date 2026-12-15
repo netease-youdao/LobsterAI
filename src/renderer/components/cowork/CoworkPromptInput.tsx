@@ -456,6 +456,8 @@ const AgentContextAvatar: React.FC<{ agent: AgentPickerOption; className?: strin
 };
 
 export interface CoworkPromptInputRef {
+  openModelSelector: () => void;
+  isModelChangePending: () => boolean;
   /** 设置输入框值 */
   setValue: (value: string, inputSource?: 'template', selectRange?: { start: number; end: number }) => void;
   /** 设置图片附件（用于重新编辑消息时还原图片） */
@@ -721,6 +723,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const dragDepthRef = useRef(0);
     const warningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const modelPatchRequestIdRef = useRef(0);
+    const openModelMenuRef = useRef<() => boolean>(null);
     const skillSubmenuCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const goalInputBaselineRef = useRef<string | null>(null);
     const goalInputReturnDraftRef = useRef<string | null>(null);
@@ -733,6 +736,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
 
   // 暴露方法给父组件
   React.useImperativeHandle(ref, () => ({
+    isModelChangePending: () => modelChangePending || !!pendingModelSwitch,
+    openModelSelector: () => {
+      if (!openModelMenuRef.current?.()) {
+        window.dispatchEvent(new CustomEvent('app:showToast', {
+          detail: i18nService.t(availableModels.length ? 'coworkGatewayModelBusy' : 'modelSelectorNoModels'),
+        }));
+      }
+    },
     setValue: (newValue: string, inputSource?: 'template', selectRange?: { start: number; end: number }) => {
       setValue(newValue);
       if (inputSource) {
@@ -3164,6 +3175,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       title={sessionModelBusy ? i18nService.t('modelPresetSessionBusy') : undefined}
     >
       <ModelSelector
+        openMenuRef={openModelMenuRef}
         allowPresets
         allowContextWindowSelection={!sessionId || !!currentSession && isManualContextWindowSession(currentSession)}
         contextWindowSessionId={sessionId ?? undefined}

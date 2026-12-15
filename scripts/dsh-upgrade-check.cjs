@@ -125,6 +125,7 @@ function checkRuntimePackages() {
     }
   }
   for (const [pkg, markers] of Object.entries({
+    'dsh-llm-retry': ['ctx.bail("lobsterai/gateway-retry-policy", policy, failure)'],
     'dsh-atomic-write': ['await publishCredentialLock(lockPath)', 'canProbeCredentialOwner(lockPath)'],
     'dsh-credentials-local': ['await recoverCredentialLock(this.spec.filename)', 'async lobsterReadCommittedRecord(key)', 'lobsterHasManagedCredentials()'],
     'dsh-host-authentication-token': ['await credentials.lobsterReadCommittedRecord(AUTH_RECORD_KEY)', 'ctx.credentials.lobsterHasManagedCredentials()'],

@@ -1,4 +1,5 @@
 import { messageEditTranslations } from '../../shared/cowork/messageEdit';
+import { modelGatewayTranslations } from '../../shared/cowork/modelGateway';
 import { desktopCompanionTranslations } from '../../shared/desktopCompanion/copy';
 import { homeShowcaseTranslations } from '../../shared/homeShowcase/copy';
 import { imageCreationTranslations } from '../../shared/imageCreation/copy';
@@ -512,6 +513,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     remoteRetryOnSave: '保存时重试',
     remoteStateUnavailable: '暂时无法读取设备状态，请稍后重试。',
     ...messageEditTranslations.zh,
+    ...modelGatewayTranslations.zh,
     modelPresetBalanced: '快速',
     modelPresetUltimate: '旗舰',
     modelPresetBalancedDescription: '快速响应，高效胜任日常工作',
@@ -6899,6 +6901,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     remoteRetryOnSave: 'Retry on save',
     remoteStateUnavailable: 'Device status is temporarily unavailable. Please try again.',
     ...messageEditTranslations.en,
+    ...modelGatewayTranslations.en,
     modelPresetBalanced: 'Fast',
     modelPresetUltimate: 'Flagship',
     modelPresetBalancedDescription: 'Fast responses for efficient everyday work',

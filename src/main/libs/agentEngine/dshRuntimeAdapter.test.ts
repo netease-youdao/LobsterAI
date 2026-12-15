@@ -12,6 +12,7 @@ import {
   ContextCompactionMode,
   ContextCompactionStatus,
   CoworkSystemMessageKind,
+  ModelReconnectStatus,
 } from '../../../common/coworkSystemMessages';
 import {
   BrowserAnnotationAnchorKind,
@@ -23,6 +24,7 @@ import { type CoworkGoal, CoworkGoalStatus } from '../../../shared/cowork/goal';
 import { CoworkImageAttachmentRole } from '../../../shared/cowork/imageAttachments';
 import { getCoworkLlmTrace, isValidLlmTraceId } from '../../../shared/cowork/llmTurnUsage';
 import { CoworkMessageEditPhase } from '../../../shared/cowork/messageEdit';
+import { MODEL_SERVER_ERROR } from '../../../shared/cowork/modelGateway';
 import {
   type CoworkSelectedTextSnippet,
   CoworkSelectedTextSource,
@@ -921,6 +923,61 @@ describe('DshRuntimeAdapter', () => {
         },
       },
     });
+  });
+
+  test('updates one gateway row and preserves status and retry count without resubmitting the turn', async () => {
+    const { store, messages, session } = createInMemoryStore({
+      id: 'cw-gateway',
+      cwd: '/tmp/work',
+      claudeSessionId: `${DSH_SESSION_ID_PREFIX}dsh-gateway`,
+      modelOverride: 'custom_5/deepseek-v4.1-flash',
+    });
+    const failure = { code: MODEL_SERVER_ERROR, status: 502, message: '<html>internal gateway body</html>' };
+    const client = {
+      selectModel: vi.fn(async () => ({ selected: {} })),
+      promptSession: vi.fn(async () => ({ accepted: true })),
+      onWaterfall: vi.fn(() => () => undefined),
+      followSession: vi.fn(async function* () {
+        for (let retry = 1; retry <= 5; retry++) {
+          yield { type: 'assistant-stream', frame: { type: 'start' } };
+          yield {
+            type: 'event',
+            event: { type: 'llm/retry', seq: retry, data: { retry, maxRetries: 5, delayMs: 1000, failure } },
+          };
+        }
+        yield { type: 'assistant-stream', frame: { type: 'start' } };
+        yield {
+          type: 'event',
+          event: { type: 'turn/end', seq: 6, data: { reason: { kind: 'error', error: { ...failure, status: 504 } } } },
+        };
+      }),
+    };
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(async () => undefined),
+        isReady: vi.fn(() => true),
+        getClient: vi.fn(() => client as unknown as DshTypertClient),
+        bindSessionContext: vi.fn(async () => ({ ok: true })),
+        deleteSessionFiles: vi.fn(async () => ({ ok: true })),
+      },
+      store,
+    });
+    const errors: string[] = [];
+    adapter.on('error', (_id, error) => errors.push(error));
+    await adapter.continueSession(session.id, 'Run remaining steps');
+    expect(client.promptSession).toHaveBeenCalledTimes(1);
+    expect(errors).toEqual([t('coworkGatewayExhausted', { code: '504', attempt: 5 })]);
+    const rows = messages.filter(m => m.metadata?.kind === CoworkSystemMessageKind.ModelReconnect);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].metadata).toMatchObject({ status: ModelReconnectStatus.Failed, attempt: 5, maxAttempts: 5, httpCode: '504' });
+    expect(messages.filter(m => m.metadata?.error).map(m => m.metadata)).toMatchObject([{
+      error: errors[0],
+      errorDetail: {
+        provider: 'custom_5', model: 'deepseek-v4.1-flash', providerErrorType: MODEL_SERVER_ERROR,
+        httpCode: '504', retryAttempts: '5',
+      },
+    }]);
+    expect(JSON.stringify(messages)).not.toContain('internal gateway body');
   });
 
   test('tracks transport llm/retry progress and persists stream-interrupted error when retries exhaust', async () => {

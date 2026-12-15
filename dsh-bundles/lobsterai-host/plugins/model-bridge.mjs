@@ -19,7 +19,8 @@ import {
   resolveRetryPolicy,
 } from '@deepseek-ai/dsh-llm';
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai';
-import { DEFAULT_LOBSTER_RETRY_POLICY, guardEmptyStopStream } from './empty-stop-guard.mjs';
+import { guardEmptyStopStream } from './empty-stop-guard.mjs';
+import { createGatewayRetryPolicy } from './gateway-retry.mjs';
 import {
   applyLobsterRequestHeaders,
   prepareLobsterRouteHeaders,
@@ -56,6 +57,7 @@ const NO_COST = Object.freeze({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 const DEFAULT_MAX_TOKENS = 16_384;
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000;
+const retryPolicies = createGatewayRetryPolicy(resolveRetryPolicy);
 const DEFAULT_MAX_REQUEST_IMAGE_BYTES = 20 * 1024 * 1024;
 const DEFAULT_MAX_REQUEST_IMAGES = 50;
 const DEFAULT_REQUEST_IMAGE_BUDGET_COUNT = 20;
@@ -428,10 +430,9 @@ function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestConte
     // This is pi-ai's resolved profile, after requestImageMaxBytes is normalized.
     maxImageBytes: DEFAULT_REQUEST_IMAGE_MAX_BYTES,
     requestImageBudgetCount: DEFAULT_REQUEST_IMAGE_BUDGET_COUNT,
-    retryPolicy: resolveRetryPolicy(
-      entry.retryPolicy ?? DEFAULT_LOBSTER_RETRY_POLICY,
-      `lobster-model-bridge: "${provider}"`,
-    ),
+    retryPolicy: entry.retryPolicy == null
+      ? retryPolicies.defaultPolicy
+      : resolveRetryPolicy(entry.retryPolicy, `lobster-model-bridge: "${provider}"`),
     configuredMaxTokens,
     nativeOutputLimitModels,
     verifiedThinkingModels,
@@ -463,6 +464,7 @@ async function* runIterableInRequestContext(requestContextStorage, reqCtx, creat
 
 export function apply(ctx) {
   const state = getHostState(ctx);
+  ctx.on('lobsterai/gateway-retry-policy', retryPolicies.forFailure);
   /** @type {AsyncLocalStorage<{ provider?: string; model?: string; reasoningEffort?: string; purpose?: string; sessionId?: string; outputBudget?: number }>} */
   const requestContextStorage = new AsyncLocalStorage();
   const getRequestContext = () => requestContextStorage.getStore();

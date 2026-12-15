@@ -13,6 +13,7 @@
  */
 
 import { messageEditTranslations } from '../shared/cowork/messageEdit';
+import { modelGatewayTranslations } from '../shared/cowork/modelGateway';
 import { desktopCompanionTranslations } from '../shared/desktopCompanion/copy';
 import { imCommandTranslations } from '../shared/im/commandCopy';
 import { imageEditingTranslations } from '../shared/imageEditing/copy';
@@ -102,6 +103,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     remoteLocalStorageUnavailable: '无法访问本机远程凭据文件，请检查文件权限和磁盘后重新检查。',
     remoteInitializationUnavailable: '本机远程模块未能初始化，请重新检查或联系技术支持。',
     ...messageEditTranslations.zh,
+    ...modelGatewayTranslations.zh,
     mcpOAuthPageBrand: 'LobsterAI',
     mcpOAuthPageContext: '连接器授权',
     mcpQichachaTitle: '连接企查查',
@@ -724,6 +726,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     remoteLocalStorageUnavailable: 'Local remote credential files cannot be accessed. Check file permissions and disk access, then check again.',
     remoteInitializationUnavailable: 'The local remote module could not initialize. Check again or contact support.',
     ...messageEditTranslations.en,
+    ...modelGatewayTranslations.en,
     mcpOAuthPageBrand: 'LobsterAI',
     mcpOAuthPageContext: 'Connector authorization',
     mcpQichachaTitle: 'Connect Qichacha',

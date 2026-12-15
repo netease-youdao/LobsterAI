@@ -2142,8 +2142,13 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   }, [confirmExecutionSkillPrompt, currentSession?.id, currentSession?.status, dispatch, isSessionBusy, latestProposedPlan, onContinue]);
 
   const continuingMessageRef = useRef<string | null>(null);
-  const handleContinueGeneration = useCallback(async (messageId: string) => {
+  const handleSwitchModel = useCallback(() => promptInputRef.current?.openModelSelector(), []);
+  const handleContinueGeneration = useCallback(async (messageId: string, prompt: string) => {
     if (!currentSession?.id || continuingMessageRef.current === messageId) return;
+    if (promptInputRef.current?.isModelChangePending()) {
+      window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('coworkGatewayModelBusy') }));
+      return;
+    }
     if (isSessionBusy || currentSession.status === CoworkSessionStatusValue.Running) {
       window.dispatchEvent(new CustomEvent('app:showToast', {
         detail: i18nService.t('coworkSessionStillRunning'),
@@ -2157,7 +2162,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         'CoworkSessionDetail',
         `Continuing session ${currentSession.id} after an interrupted response.`,
       );
-      await onContinue(i18nService.t('coworkModelReconnectContinuePrompt'));
+      await onContinue(prompt);
     } finally {
       if (continuingMessageRef.current === messageId) continuingMessageRef.current = null;
     }
@@ -7161,7 +7166,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   )
     ? latestProposedPlan.messageId
     : null;
-  const continuationMessageId = !isSessionBusy && !remoteManaged
+  const continuationMessageId = !isSessionBusy && !remoteManaged && !activeEnterpriseQuotaSignal
+    && !messageEdit.editing && !messageEdit.pending && !messageEdit.busy
     ? getTurnContinuationMessageId(currentSession)
     : null;
   const recoveryPresentation = resolveSessionRecoveryPresentation({
@@ -7371,6 +7377,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 hasRunningSubagents={turnHasRunningSubagents}
                 continuationMessageId={continuationMessageId}
                 onContinueGeneration={handleContinueGeneration}
+                onSwitchModel={handleSwitchModel}
                 hideRecoveryErrorMessages={recoveryPresentation.hasAnyRecovery}
               />
               {showWorkbench && (
