@@ -277,7 +277,6 @@ struct AppRootView: View {
                     filter: resolvedDrawerTaskFilter,
                     funnelSourceFilter: resolvedFunnelSourceFilter,
                     onSelectFilter: selectDrawerTaskFilter,
-                    onSelectAgentDevice: selectDrawerAgentDevice,
                     cloudTasks: cloud.tasks,
                     selectedCloudTaskID: navigation.showsConversation && cloud.showsTaskDetail ? cloud.openedTask?.id : nil,
                     hasMoreCloudTasks: cloud.listCursor != nil,
@@ -1064,16 +1063,6 @@ struct AppRootView: View {
         ) {
             remoteSessionsViewModel.refreshAgents(on: agentDevice)
         }
-    }
-
-    private func selectDrawerAgentDevice(_ deviceId: String) {
-        guard let device = readableDesktopDevices.first(where: { $0.deviceId == deviceId }) else { return }
-        drawerPreferredAgentDeviceID = device.deviceId
-        if case .agent = resolvedDrawerTaskFilter {
-            drawerTaskFilter = .all
-            remoteSessionsViewModel.clearActiveAgentSpace()
-        }
-        remoteSessionsViewModel.refreshAgents(on: device)
     }
 
     private func drawerSettled(_ presented: Bool) {
