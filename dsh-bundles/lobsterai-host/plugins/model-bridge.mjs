@@ -28,6 +28,7 @@ import {
   createFallbackImageRequestPricing,
   dispatchProviderStream,
   evaluatePreflightContextBudget,
+  fitRequestMaxTokens,
   hasVerifiedModelThinkingLevels,
   lookupBuiltinCatalogModel,
   normalizeProtocol,
@@ -240,6 +241,7 @@ function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestConte
 
   const catalogProviderCandidates = resolveCatalogProviderCandidates(provider, entry.catalogProvider);
   const configuredMaxTokens = new Map();
+  const nativeOutputLimitModels = new Set();
   const modelRuntimeMeta = new Map();
   /** @type {Set<string>} */
   const verifiedThinkingModels = new Set();
@@ -286,6 +288,9 @@ function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestConte
     );
     if (defaultRequestMaxTokens !== undefined) {
       configuredMaxTokens.set(modelId, defaultRequestMaxTokens);
+      if (entry.planProxyOrigin && rawModel.nativeOutputLimit === true) {
+        nativeOutputLimitModels.add(modelId);
+      }
     }
 
     let customParams;
@@ -428,6 +433,7 @@ function buildResolvedProfile(entry, protocols, getBuiltinModel, getRequestConte
       `lobster-model-bridge: "${provider}"`,
     ),
     configuredMaxTokens,
+    nativeOutputLimitModels,
     verifiedThinkingModels,
     modelContextWindows,
     modelDefaultContextWindows,
@@ -457,7 +463,7 @@ async function* runIterableInRequestContext(requestContextStorage, reqCtx, creat
 
 export function apply(ctx) {
   const state = getHostState(ctx);
-  /** @type {AsyncLocalStorage<{ provider?: string; model?: string; reasoningEffort?: string; purpose?: string; sessionId?: string }>} */
+  /** @type {AsyncLocalStorage<{ provider?: string; model?: string; reasoningEffort?: string; purpose?: string; sessionId?: string; outputBudget?: number }>} */
   const requestContextStorage = new AsyncLocalStorage();
   const getRequestContext = () => requestContextStorage.getStore();
   // A queued turn can replace the live binding before a lazy provider stream
@@ -546,6 +552,15 @@ export function apply(ctx) {
     },
   });
 
+  // A prepared call freezes the request config. Only narrow a copy after DSH
+  // has validated that config, and only for this stream's resolved route.
+  const fitAdapterOptions = (options) => {
+    const budget = getRequestContext();
+    if (budget?.outputBudget === undefined || budget.provider !== options.provider
+      || budget.model !== options.model || budget.sessionId !== options.sessionId) return options;
+    return { ...options, maxTokens: Math.min(options.maxTokens ?? budget.outputBudget, budget.outputBudget) };
+  };
+
   // Preserve the raw DSH `GenerateOptions.reasoningEffort` (including `'off'` vs
   // `undefined`) across `PiAiAdapter` into the provider stream wrapper so
   // `lobsterai_options.thinking.level` reflects explicit `'off'` choices accurately.
@@ -559,7 +574,8 @@ export function apply(ctx) {
       sessionId: options?.sessionId,
       bound: captureBinding(options?.sessionId),
     };
-    return runIterableInRequestContext(requestContextStorage, reqCtx, () => rawAdapterStream(options));
+    const fitted = fitAdapterOptions(options);
+    return runIterableInRequestContext(requestContextStorage, reqCtx, () => rawAdapterStream(fitted));
   };
 
   // Provide fallback image token pricing so `dsh-spill-policy` can prune and
@@ -672,7 +688,8 @@ export function apply(ctx) {
           sessionId: options?.sessionId,
           bound: captureBinding(options?.sessionId),
         };
-        return runIterableInRequestContext(requestContextStorage, reqCtx, () => prepared.stream(options));
+        const fitted = fitAdapterOptions(options);
+        return runIterableInRequestContext(requestContextStorage, reqCtx, () => prepared.stream(fitted));
       },
     };
   };
@@ -718,6 +735,14 @@ export function apply(ctx) {
     });
   });
 
+  // Patch 17 asks only on a committed max-tokens step. No opinion leaves
+  // automatic continuation in place for every other provider and model.
+  ctx.on('lobsterai/native-output-limit', ({ provider, model }) => {
+    const target = virtualAliases.get(`${provider}/${model}`) ?? virtualAliases.get(model);
+    const profile = currentProfiles.get(canonicalizeProviderId(target?.provider ?? provider));
+    if (profile?.nativeOutputLimitModels.has(target?.model ?? model)) return true;
+  });
+
   // Support virtual model alias resolution (e.g. yd-fast / yd-ultra), enforce
   // assembled preflight context-window budgets before upstream dispatch,
   // reconcile explicit session window overrides against static adapter catalog
@@ -748,8 +773,17 @@ export function apply(ctx) {
         );
         return createPreflightOverflowStream(preflight.message);
       }
+      const nativeLimit = currentProfiles.get(win.provider)?.nativeOutputLimitModels.has(win.model);
+      const outputBudget = nativeLimit && options.purpose !== 'compaction'
+        ? fitRequestMaxTokens(preflight, win.defaultMaxTokens, options.maxTokens)
+        : undefined;
+      const source = outputBudget !== undefined && outputBudget !== options.maxTokens
+        ? runIterableInRequestContext(requestContextStorage, {
+            provider: options.provider, model: options.model, sessionId: options.sessionId, outputBudget,
+          }, next)
+        : next();
       const reconciled = reconcileSessionWindowOverflowStream(
-        next(),
+        source,
         {
           sessionWindow: win.sessionWindow,
           adapterCatalogWindow: win.authorizedCeiling,

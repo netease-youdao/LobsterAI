@@ -3,7 +3,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
 import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
-import { ContextCompactionStatus } from '../../../common/coworkSystemMessages';
+import { ContextCompactionStatus, CoworkSystemMessageKind } from '../../../common/coworkSystemMessages';
 import { getScheduledReminderDisplayText } from '../../../scheduledTask/reminderText';
 import {
   type CoworkErrorDetail,
@@ -548,9 +548,9 @@ const AssistantTurnBlock: React.FC<{
   isStreamingTurn?: boolean;
   /** True while subagents spawned in this turn are still running; keeps the process unfolded. */
   hasRunningSubagents?: boolean;
-  /** Error message whose card offers to continue a turn cut short by a dropped model stream. */
-  streamInterruptedErrorMessageId?: string | null;
-  onContinueAfterStreamInterruption?: () => void;
+  /** Only the latest interrupted turn can offer a manual continuation. */
+  continuationMessageId?: string | null;
+  onContinueGeneration?: (messageId: string) => void;
   /** Hide transient recoveryRequired system cards when the docked SessionRecoveryNotice is shown. */
   hideRecoveryErrorMessages?: boolean;
 }> = ({
@@ -581,8 +581,8 @@ const AssistantTurnBlock: React.FC<{
   searchTargetMessageId,
   isStreamingTurn = false,
   hasRunningSubagents = false,
-  streamInterruptedErrorMessageId,
-  onContinueAfterStreamInterruption,
+  continuationMessageId,
+  onContinueGeneration,
   hideRecoveryErrorMessages = false,
 }) => {
   const creditQuotaSnapshot = useSelector((state: RootState) => state.auth.creditQuotaSnapshot);
@@ -851,14 +851,16 @@ const AssistantTurnBlock: React.FC<{
           <div className="mt-1 pl-6 text-xs text-muted">{errorModelLine}</div>
         )}
         {errorDetail && <SystemErrorTechnicalDetail detail={errorDetail} />}
-        {onContinueAfterStreamInterruption && message.id === streamInterruptedErrorMessageId && (
+        {onContinueGeneration && message.id === continuationMessageId && (
           <div className="mt-2 pl-6">
             <button
               type="button"
-              onClick={onContinueAfterStreamInterruption}
+              onClick={() => onContinueGeneration(message.id)}
               className="inline-flex h-7 items-center justify-center rounded-lg border border-border bg-background px-3 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/30 active:scale-[0.98]"
             >
-              {i18nService.t('coworkModelReconnectContinueAction')}
+              {message.metadata?.kind === CoworkSystemMessageKind.OutputLimit
+                ? i18nService.t('coworkOutputLimitContinueAction')
+                : i18nService.t('coworkModelReconnectContinueAction')}
             </button>
           </div>
         )}

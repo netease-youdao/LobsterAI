@@ -92,6 +92,8 @@ export interface DshHostProviderModelSpec {
   contextWindowDefault?: string;
   maxTokens?: number;
   defaultMaxTokens?: number;
+  /** Let DSH end the turn on truncation and fit the output budget to the available context. */
+  nativeOutputLimit?: boolean;
   input?: Array<'text' | 'image'>;
   supportsImage?: boolean;
   reasoning?: boolean;

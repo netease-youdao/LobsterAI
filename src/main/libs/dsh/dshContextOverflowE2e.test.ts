@@ -11,8 +11,15 @@ import {
   CoworkErrorI18nKey,
 } from '../../../common/coworkErrorClassify';
 import { DshPermissionPreset, DshSearchPolicy } from '../../../shared/dshEngine/hostConstants';
+import {
+  LobsterAIRequestCapability,
+  ModelThinkingLevel,
+  OpenClawProviderId,
+  OpenClawThinkingLevel,
+} from '../../../shared/providers';
 import { DshRuntimeAdapter } from '../agentEngine/dshRuntimeAdapter';
 import { DshHostManager } from './dshHostManager';
+import { buildDshProvidersPayload } from './dshProviderSync';
 
 const ROOT_DIR = process.cwd();
 const RUNTIME_DIR = path.join(ROOT_DIR, 'vendor', 'dsh-runtime', 'current');
@@ -28,6 +35,7 @@ interface CapturedGatewayCall {
   messages: Array<{ role?: string; content?: unknown }>;
   tools?: unknown[];
   maxTokens?: number;
+  maxTokensField?: string;
   lobsteraiOptions?: { version?: number; thinking?: { level?: string } };
   isCompaction: boolean;
 }
@@ -372,7 +380,7 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
           max_completion_tokens?: number;
           lobsterai_options?: { version?: number; thinking?: { level?: string } };
         };
-        const sessionHeader = String(req.headers['x-lobsterai-session'] ?? '');
+        const sessionHeader = String(req.headers['x-lobsterai-session'] ?? req.headers['x-test-session'] ?? '');
         const messages = Array.isArray(body.messages) ? body.messages : [];
         const call: CapturedGatewayCall = {
           sessionHeader,
@@ -380,6 +388,9 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
           messages,
           tools: Array.isArray(body.tools) ? body.tools : undefined,
           maxTokens: body.max_tokens ?? body.max_completion_tokens,
+          maxTokensField: body.max_completion_tokens !== undefined
+            ? 'max_completion_tokens'
+            : body.max_tokens !== undefined ? 'max_tokens' : undefined,
           lobsteraiOptions: body.lobsterai_options,
           isCompaction: isCompactionRequest(messages),
         };
@@ -1384,9 +1395,159 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
     expect(tPartial.assistantTexts.join('')).toContain('Partial output');
   }, 40_000);
 
+  const customSession = 'cw-output-custom';
+  async function syncOutputModels(model: string, maxTokens?: number) {
+    onTestFinished(async () => { await manager!.syncProviders(buildProvidersPayload()); });
+    await manager!.syncProviders(buildDshProvidersPayload({
+      modelAuthProxyUrl: origin,
+      providers: {
+        // Same ID on a direct API-key route. Only plan requests get a LobsterAI session header.
+        'custom-proxy': {
+          apiFormat: 'openai', baseUrl: `${origin}/v1`, apiKey: 'mock-proxy-key',
+          headers: { 'x-test-session': customSession },
+          models: [{ id: model, contextWindow: 400_000, maxTokens: 256_000 }],
+        },
+        [OpenClawProviderId.LobsteraiServer]: {
+          authType: 'lobster_plan', apiFormat: 'openai',
+          models: [{
+            id: model, maxTokens, contextWindow: 400_000, supportsThinking: true,
+            contextWindows: [{ id: '1m', contextWindow: 1_000_000 }],
+            requestCapabilities: [LobsterAIRequestCapability.OptionsV1],
+            thinkingConfig: {
+              defaultLevel: ModelThinkingLevel.High,
+              options: [
+                { level: ModelThinkingLevel.Off, openclawLevel: OpenClawThinkingLevel.Off },
+                { level: ModelThinkingLevel.High, openclawLevel: OpenClawThinkingLevel.High },
+                { level: ModelThinkingLevel.Max, openclawLevel: OpenClawThinkingLevel.XHigh },
+              ],
+            },
+          }],
+        },
+      },
+    }));
+  }
+
+  test.each([
+    ['deepseek-flash', ModelThinkingLevel.High, 'reasoning', undefined],
+    ['deepseek-v4-pro', ModelThinkingLevel.Max, 'partial', undefined],
+    ['deepseek-v4-flash', ModelThinkingLevel.Off, 'empty', undefined],
+    ['deepseek-v4-flash-vision-exp', ModelThinkingLevel.High, 'tool', undefined],
+    ['deepseek-flash', ModelThinkingLevel.High, 'partial', 16_384],
+  ] as const)('plan %s keeps %s thinking, ends on one %s truncation and resumes only on user input (cap %s)', async (model, effort, variant, cap) => {
+    await syncOutputModels(model, cap);
+    const coworkSessionId = `cw-native-${model}-${variant}`;
+    let requests = 0;
+    const sid = await createBoundSession({
+      coworkSessionId, provider: OpenClawProviderId.LobsteraiServer, model, reasoningEffort: effort,
+      responder: (call, res) => {
+        requests++;
+        sendSse(res, requests === 1 ? {
+          model, promptTokens: 500, finishReason: 'length',
+          completionTokens: variant === 'empty' ? 0 : call.maxTokens,
+          text: variant === 'partial' ? 'Partial answer' : '',
+          reasoning: variant === 'reasoning' ? 'Thinking about the task' : undefined,
+          toolCall: variant === 'tool' ? { id: 'cutoff', name: 'read_file', arguments: '{"path":' } : undefined,
+        } : { model, text: 'Finished', promptTokens: 600 });
+      },
+    });
+    const first = await runPromptTurn(manager!, sid, 'Complete the task', coworkSessionId);
+    const calls = callsByCoworkSession.get(coworkSessionId)!;
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      model, maxTokensField: 'max_tokens', maxTokens: cap ?? 256_000,
+      lobsteraiOptions: { thinking: { level: effort } },
+    });
+    expect(first.turnEndReason).toEqual({ kind: 'max-tokens' });
+    expect(first.toolCallCount).toBe(0);
+    if (variant === 'partial') expect(first.assistantTexts).toContain('Partial answer');
+    const next = await runPromptTurn(manager!, sid, '继续', coworkSessionId + '-manual', 2);
+    expect(next.turnEndReason?.kind).toBe('completed');
+    expect(calls).toHaveLength(2);
+    const history = calls[1].messages;
+    expect(extractMessageText(history.filter(m => m.role === 'user').at(-1)?.content)).toContain('继续');
+    expect(JSON.stringify(history)).not.toContain('Your previous response reached its output limit');
+    if (variant === 'partial') expect(JSON.stringify(history)).toContain('Partial answer');
+    if (variant === 'tool') expect(JSON.stringify(history)).not.toContain('"id":"cutoff"');
+  }, 40_000);
+
+  test('a steer accepted before a plan cutoff can finish the turn without a stale limit notice', async () => {
+    const model = 'deepseek-flash';
+    const coworkSessionId = 'cw-native-steer';
+    await syncOutputModels(model);
+    const first = Promise.withResolvers<http.ServerResponse>();
+    let requests = 0;
+    const sid = await createBoundSession({
+      coworkSessionId, provider: OpenClawProviderId.LobsteraiServer, model,
+      responder: (_call, res) => {
+        if (++requests === 1) first.resolve(res);
+        else sendSse(res, { model, text: 'Short answer', promptTokens: 600 });
+      },
+    });
+    const pending = runPromptTurn(manager!, sid, 'Write a report', coworkSessionId);
+    const response = await Promise.race([
+      first.promise,
+      pending.then(() => { throw new Error('Initial request never reached the gateway'); }),
+    ]);
+    const steer = await manager!.getClient().promptSession({
+      sessionId: sid, requestId: 'cw-native-steer-update', mode: 'steer',
+      content: [{ type: 'text', text: 'Give a short answer instead' }],
+    });
+    sendSse(response, { model, text: '', reasoning: 'Thinking', promptTokens: 500, finishReason: 'length' });
+    const turn = await pending;
+    expect(steer.accepted).toBe(true);
+    const calls = callsByCoworkSession.get(coworkSessionId)!;
+    expect(calls).toHaveLength(2);
+    expect(JSON.stringify(calls[1].messages)).toContain('Give a short answer instead');
+    expect(JSON.stringify(calls[1].messages)).not.toContain('Your previous response reached its output limit');
+    expect(turn.assistantTexts).toContain('Short answer');
+    expect(turn.turnEndReason?.kind).toBe('completed');
+  }, 40_000);
+
+  test('a long 400K plan request fits its output to available context without shrinking a simultaneous 1M call', async () => {
+    const model = 'deepseek-flash';
+    await syncOutputModels(model);
+    const prompt = Array.from({ length: 24_000 }, (_, i) => `编号 ${String(i).padStart(6, '0')} 状态为正常。`).join('\n');
+    const run = async (selection: string) => {
+      const coworkSessionId = 'cw-plan-window-' + selection;
+      const sid = await createBoundSession({
+        coworkSessionId, provider: OpenClawProviderId.LobsteraiServer, model, contextWindowSelection: selection,
+        responder: (call, res) => sendSse(res, { model: call.model, text: 'OK', promptTokens: 225_000 }),
+      });
+      const turn = await runPromptTurn(manager!, sid, prompt, coworkSessionId);
+      expect(turn.turnEndReason?.kind).toBe('completed');
+      expect(turn.compactionEvents).toHaveLength(0);
+      const calls = callsByCoworkSession.get(coworkSessionId)!;
+      expect(calls).toHaveLength(1);
+      return calls[0].maxTokens;
+    };
+    const [small, large] = await Promise.all([run('400k'), run('1m')]);
+    expect(small).toBeGreaterThan(32_768);
+    expect(small).toBeLessThan(200_000);
+    expect(large).toBe(256_000);
+  }, 40_000);
+
+  test('the same DeepSeek ID on a custom provider keeps its capped default and automatic continuation', async () => {
+    const model = 'deepseek-flash';
+    await syncOutputModels(model);
+    let requests = 0;
+    const sid = await createBoundSession({
+      coworkSessionId: customSession, provider: 'custom-proxy', model,
+      responder: (call, res) => sendSse(res, {
+        model: call.model, promptTokens: 500, text: 'Answer', finishReason: ++requests === 1 ? 'length' : 'stop',
+      }),
+    });
+    const result = await runPromptTurn(manager!, sid, 'Complete the task', customSession);
+    expect(result.turnEndReason?.kind).toBe('completed');
+    const calls = callsByCoworkSession.get(customSession)!;
+    expect(calls.map(call => call.maxTokens)).toEqual([131_072, 131_072]);
+    expect(calls.every(call => !call.lobsteraiOptions)).toBe(true);
+    expect(JSON.stringify(calls[1].messages)).toContain('Your previous response reached its output limit');
+  }, 40_000);
+
   test.each(['finish', 'cancel', 'no-progress'] as const)('continues a truncated response in the same turn: %s', async (outcome) => {
     const coworkSessionId = 'cw-output-continuation-' + outcome;
-    const model = 'deepseek-flash';
+    const model = 'qwen4-max';
+    await syncOutputModels(model);
     const streaming = Promise.withResolvers<void>();
     const closed = Promise.withResolvers<void>();
     let requests = 0;
@@ -1430,6 +1591,7 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
     const calls = callsByCoworkSession.get(coworkSessionId)!;
     expect(calls).toHaveLength(outcome === 'finish' ? 3 : 2);
     expect(calls.every(call => call.model === model)).toBe(true);
+    expect(calls.every(call => call.maxTokens === 32_768)).toBe(true);
 
     const previousRequests = calls.length;
     const nextPrompt = 'Answer this new question.';

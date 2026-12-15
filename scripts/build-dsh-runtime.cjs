@@ -132,6 +132,12 @@ const PATCH_SENTINELS = [
   {
     patch: '17-continue-truncated-step.cjs',
     file: 'node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js',
+    expect: 'lobsterai/native-output-limit',
+    occurrences: 1,
+  },
+  {
+    patch: '17-continue-truncated-step.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js',
     expect: 'plugin:lobsterai/passive-context',
     occurrences: 1,
   },

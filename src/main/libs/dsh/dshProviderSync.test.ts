@@ -34,6 +34,60 @@ afterEach(() => {
 });
 
 describe('buildDshProvidersPayload', () => {
+  test('matches the DSH output budget only for verified Chat Completions models on the plan proxy', () => {
+    const verified = ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp'];
+    const untouched = ['qwen4-max', 'deepseek-flash-YoudaoInner', 'deepseek-v4-pro-thinking', 'deepseek-v4.1-flash'];
+    const provider = OpenClawProviderId.LobsteraiServer;
+    const { providers } = buildDshProvidersPayload({
+      modelAuthProxyUrl: 'http://127.0.0.1:42004',
+      providers: {
+        [provider]: {
+          authType: 'lobster_plan', apiFormat: 'openai',
+          models: [...verified, ...untouched].map(id => ({ id, contextWindow: 400_000 })),
+        },
+        custom: {
+          baseUrl: 'https://example.invalid/v1', apiKey: 'fixture', apiFormat: 'openai',
+          models: [{ id: verified[0], contextWindow: 400_000, maxTokens: 256_000 }],
+        },
+      },
+    });
+    const byId = Object.fromEntries(providers.find(p => p.id === provider)!.models.map(m => [m.id, m]));
+    for (const id of verified) {
+      expect(byId[id]).toMatchObject({
+        maxTokens: 256_000, defaultMaxTokens: 256_000, nativeOutputLimit: true, compat: { maxTokensField: 'max_tokens' },
+      });
+    }
+    for (const id of untouched) {
+      expect(byId[id].maxTokens).toBe(32_768);
+      expect(byId[id].defaultMaxTokens).toBeUndefined();
+      expect(byId[id].nativeOutputLimit).toBeUndefined();
+    }
+    const custom = providers.find(p => p.id === 'custom')!.models[0];
+    expect(custom.maxTokens).toBe(256_000);
+    expect(custom.defaultMaxTokens).toBeUndefined();
+    expect(custom.nativeOutputLimit).toBeUndefined();
+    expect(custom.compat?.maxTokensField).toBeUndefined();
+  });
+
+  test('keeps lower plan limits and excludes other protocols and direct connections', () => {
+    const model = (apiFormat: string, maxTokens?: number, proxy = true) => buildDshProvidersPayload({
+      modelAuthProxyUrl: proxy ? 'http://127.0.0.1:42004' : undefined,
+      providers: {
+        [OpenClawProviderId.LobsteraiServer]: {
+          baseUrl: 'https://example.invalid/v1', apiKey: 'fixture', apiFormat: 'openai',
+          models: [{ id: 'deepseek-flash', contextWindow: 400_000, maxTokens, apiFormat }],
+        },
+      },
+    }).providers[0].models[0];
+    expect(model('openai', 16_384)).toMatchObject({ maxTokens: 16_384, defaultMaxTokens: 16_384 });
+    expect(model('openai', 393_216)).toMatchObject({ maxTokens: 393_216, defaultMaxTokens: 256_000 });
+    for (const other of [model('anthropic'), model('openai-responses'), model('openai', undefined, false)]) {
+      expect(other.maxTokens).toBe(32_768);
+      expect(other.nativeOutputLimit).toBeUndefined();
+      expect(other.compat?.maxTokensField).toBeUndefined();
+    }
+  });
+
   test('pins plan and OAuth destinations regardless of per-model overrides', () => {
     const origin = 'http://127.0.0.1:42004';
     const model = { id: 'one', name: 'One', baseURL: 'https://other.invalid/v1' };

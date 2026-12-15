@@ -59,6 +59,11 @@ type ModelBridgeHelpers = {
     rawMaxTokens: unknown,
     contextWindow: number,
   ) => number | undefined;
+  fitRequestMaxTokens: (
+    preflight: { contextWindow: number; estimatedInputTokens: number; reservedOutputTokens: number },
+    defaultMaxTokens: number,
+    requestedMaxTokens?: number,
+  ) => number;
   resolveEffectiveContextWindow: (
     model: { contextWindow: number; contextWindows?: Array<{ id: string; contextWindow: number }> },
     selectionId?: unknown,
@@ -499,6 +504,19 @@ describe('model-bridge-helpers', () => {
     expect(resolveDefaultRequestMaxTokens(undefined, 64_000, 64_000)).toBe(32_000);
     expect(resolveDefaultRequestMaxTokens(undefined, 8_192, 8_192)).toBe(4_096);
     expect(resolveDefaultRequestMaxTokens(undefined, undefined, 1_000_000)).toBeUndefined();
+  });
+
+  test('fits a native output budget to admitted input without increasing smaller requests', async () => {
+    const { fitRequestMaxTokens, resolveDefaultRequestMaxTokens } = await loadHelpers();
+    expect(resolveDefaultRequestMaxTokens(256_000, 256_000, 400_000)).toBe(256_000);
+    const fit = (estimatedInputTokens: number, requested?: number) => fitRequestMaxTokens(
+      { contextWindow: 400_000, estimatedInputTokens, reservedOutputTokens: 8_192 }, 256_000, requested,
+    );
+    expect(fit(10_000)).toBe(256_000);
+    expect(fit(10_000, 390_000)).toBe(256_000);
+    expect(fit(300_000)).toBe(91_808);
+    expect(fit(300_000, 4_096)).toBe(4_096);
+    expect(fit(391_808)).toBe(8_192);
   });
 
   test('dispatches mixed-protocol models under one provider by model.api', async () => {

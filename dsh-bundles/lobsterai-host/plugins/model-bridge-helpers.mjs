@@ -1018,6 +1018,16 @@ export function resolvePreflightOutputReserve({
   return Math.min(desired, maxReserveCap);
 }
 
+// The model's output ceiling is not an input reservation. Leave one preflight
+// reserve for estimation error when possible, but keep the admitted minimum
+// usable near the window boundary. A smaller explicit request always wins.
+export function fitRequestMaxTokens(preflight, defaultMaxTokens, requestedMaxTokens) {
+  const { contextWindow, estimatedInputTokens, reservedOutputTokens } = preflight;
+  const remaining = contextWindow - estimatedInputTokens;
+  const available = Math.max(reservedOutputTokens, remaining - reservedOutputTokens);
+  return Math.min(defaultMaxTokens, requestedMaxTokens ?? defaultMaxTokens, available);
+}
+
 /**
  * Evaluate whether an assembled LLM request fits within the session's active
  * context window before dispatching an upstream HTTP request.
