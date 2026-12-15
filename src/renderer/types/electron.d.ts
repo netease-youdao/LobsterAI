@@ -2517,7 +2517,7 @@ interface IElectronAPI {
     onContextInvalidated: (callback: () => void) => () => void;
   };
   networkStatus: {
-    send: (status: 'online' | 'offline') => void;
+    send: (status: import('../../shared/network/constants').NetworkStatus) => void;
   };
   qwen: Record<string, never>;
   feishu: {

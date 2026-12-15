@@ -718,7 +718,7 @@ describe('truthful remote connection state', () => {
     expect(bridge.state().connected).toBe(true);
     expect(changed).toHaveBeenCalledTimes(1);
   });
-  it('honors thirty-second heartbeats and ninety-second online expiry from hello', async () => {
+  it('honors thirty-second heartbeats and ninety-second expiry even with other inbound activity', async () => {
     vi.useFakeTimers(); vi.stubGlobal('WebSocket', FakeSocket);
     const { bridge } = fixture(); await bridge.connect();
     const socket = FakeSocket.instances.at(-1)!;
@@ -730,7 +730,10 @@ describe('truthful remote connection state', () => {
     vi.advanceTimersByTime(1); expect(socket.send).toHaveBeenCalledTimes(1);
     expect(JSON.parse(socket.send.mock.calls[0][0])).toMatchObject({ type: 'ping', id: expect.any(String) });
     socket.frame({ type: 'pong' });
-    vi.advanceTimersByTime(89999);
+    // Business frames rule out complete silence, but cannot renew the heartbeat lease.
+    vi.advanceTimersByTime(30_100); socket.frame({ type: 'commands.available' });
+    vi.advanceTimersByTime(30_000); socket.frame({ type: 'commands.available' });
+    vi.advanceTimersByTime(29_899);
     expect(socket.send).toHaveBeenCalledTimes(3);
     expect(bridge.state().connected).toBe(true);
     vi.advanceTimersByTime(1);
@@ -744,7 +747,9 @@ describe('truthful remote connection state', () => {
     socket.frame({ type: 'hello', protocolVersion: REMOTE_PROTOCOL_VERSION, connectionGeneration: '1' });
     vi.advanceTimersByTime(24999); expect(socket.send).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1); expect(socket.send).toHaveBeenCalledTimes(1);
-    vi.advanceTimersByTime(49999); expect(bridge.state().connected).toBe(true);
+    socket.frame({ type: 'commands.available' });
+    vi.advanceTimersByTime(25_000); socket.frame({ type: 'commands.available' });
+    vi.advanceTimersByTime(24_999); expect(bridge.state().connected).toBe(true);
     vi.advanceTimersByTime(1);
     expect(bridge.state()).toMatchObject({ connected: false, errorCode: 4408 });
   });
