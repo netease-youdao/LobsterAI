@@ -51,10 +51,10 @@ import { registrationLabels } from './remoteDeviceMetadata';
 import { remoteDiagnostics } from './remoteDiagnostics';
 import { disableIntentKey, disableRemoteBeforeInitialization, readRemoteDisableIntent, type RemoteDisableIntent } from './remoteDisableIntent';
 import { RemoteDisplayHealthFailure, type RemoteDisplayHealthInput, type RemoteDisplayHealthResult, RemoteDisplayHealthStatus } from './remoteDisplayHealth';
+import { RemoteDisplayJob } from './remoteDisplayJob';
 import { RemoteDisplaySnapshot } from './remoteDisplaySnapshot';
 import { remoteFileDiagnostic } from './remoteFileDiagnostics';
 import { RemoteFileSync, type RemoteFileSyncDependencies } from './remoteFileSync';
-import { RemoteHistoryJob } from './remoteHistoryJob';
 import { HistoryProtocol } from './remoteHistoryProtocol';
 import { ImportPartEncodingVersion, importSnapshotJson } from './remoteImportPartEncoding';
 import { LEGACY_IMPORT_TAKEOVER_ARCHIVE_PREFIX, RemoteImportSnapshotError, RemoteImportSnapshots } from './remoteImportSnapshots';
@@ -95,7 +95,6 @@ import { RemoteTaskDataError, RemoteTaskSyncState, TaskRepairReason, type TaskSy
 import { captureRemoteTelemetry } from './remoteTelemetry';
 import { RemoteBridgeTelemetry, remoteRequestTelemetryFailureStage, remoteRequestTelemetryFields, remoteRequestTelemetryOutcome } from './remoteTelemetryBridge';
 import { withRemoteTelemetryRequest } from './remoteTelemetryTransport';
-import { RemoteWorkerFile, remoteWorkerPath } from './remoteWorkerPath';
 
 export interface RemoteCommand {
   commandId: string; type: string; sessionId?: string; runId?: string; status: string; statusVersion: string;
@@ -253,9 +252,9 @@ export class RemoteBridge {
   private errorCode: number | undefined;
   private errorRequestKey: string | undefined;
   private readonly requestErrorKeys = new WeakMap<object, string>();
-  private readonly displayJob = new RemoteHistoryJob();
+  private readonly displayJob = new RemoteDisplayJob();
   private readonly displaySnapshot: RemoteDisplaySnapshot<RemoteDisplayHealthResult>;
-  private readonly contentJob = new RemoteHistoryJob();
+  private readonly contentJob = new RemoteDisplayJob();
   private readonly contentSnapshot: RemoteOwnershipContentCache<OwnershipContentSyncSnapshot>;
   private displaySettings: { key: string; value: LocalSettings } | null = null;
   private readonly totalChangesStmt: Database.Statement;
@@ -386,27 +385,20 @@ export class RemoteBridge {
       produce: async (key, signal) => {
         const input = this.displayInput();
         if (!input || key !== this.displayKey() || signal.aborted || input.database === ':memory:') return null;
-        const cancel = (): void => this.displayJob.cancel();
-        signal.addEventListener('abort', cancel, { once: true });
-        try {
-          const result = await this.displayJob.run<RemoteDisplayHealthResult>(remoteWorkerPath(RemoteWorkerFile.DisplayHealth), input, {
-            timeoutMs: 5000, memoryMb: 96, resultLimitBytes: 64 * 1024, prefix: 'REMOTE_DISPLAY_HEALTH',
-            current: () => !signal.aborted && key === this.displayKey(),
+        const result = await this.displayJob.run(input, signal, () => key === this.displayKey());
+        if (result?.status === RemoteDisplayHealthStatus.Unknown) {
+          const reason = result.reason === RemoteDisplayHealthFailure.Budget
+            ? RemotePerformanceReason.Budget
+            : result.reason === RemoteDisplayHealthFailure.Inconsistent
+              ? RemotePerformanceReason.Inconsistent
+              : RemotePerformanceReason.Unavailable;
+          remotePerformance.event(RemotePerformanceStage.DisplaySnapshot, RemotePerformanceEvent.Instant, {
+            outcome: RemotePerformanceOutcome.Unknown,
+            reason,
+            ...(result.detail ? { detail: result.detail } : {}),
           });
-          if (result.status === RemoteDisplayHealthStatus.Unknown) {
-            const reason = result.reason === RemoteDisplayHealthFailure.Budget
-              ? RemotePerformanceReason.Budget
-              : result.reason === RemoteDisplayHealthFailure.Inconsistent
-                ? RemotePerformanceReason.Inconsistent
-                : RemotePerformanceReason.Unavailable;
-            remotePerformance.event(RemotePerformanceStage.DisplaySnapshot, RemotePerformanceEvent.Instant, {
-              outcome: RemotePerformanceOutcome.Unknown,
-              reason,
-              ...(result.detail ? { detail: result.detail } : {}),
-            });
-          }
-          return result;
-        } finally { signal.removeEventListener('abort', cancel); }
+        }
+        return result;
       },
       onChanged: () => this.changed(),
     });
@@ -414,15 +406,8 @@ export class RemoteBridge {
       produce: async (key, contentTaskId, signal) => {
         const input = this.displayInput();
         if (!input || !contentTaskId || key !== this.displayKey() || signal.aborted || input.database === ':memory:') return null;
-        const cancel = (): void => this.contentJob.cancel();
-        signal.addEventListener('abort', cancel, { once: true });
-        try {
-          const value = await this.contentJob.run<OwnershipContentSyncSnapshot>(remoteWorkerPath(RemoteWorkerFile.DisplayHealth), { ...input, contentTaskId }, {
-            timeoutMs: 5000, memoryMb: 96, resultLimitBytes: 4096, prefix: 'REMOTE_DISPLAY_HEALTH',
-            current: () => !signal.aborted && key === this.displayKey(),
-          });
-          return value?.contentSync ? value : null;
-        } finally { signal.removeEventListener('abort', cancel); }
+        const value = await this.contentJob.run({ ...input, contentTaskId }, signal, () => key === this.displayKey());
+        return value?.contentSync ? value : null;
       },
       onChanged: () => this.changed(),
     });
@@ -607,6 +592,7 @@ export class RemoteBridge {
     this.running = false;
     this.tickRequested = false;
     if (this.registrationPending) { this.registration = null; this.registrationPending = null; }
+    this.displayJob.reset(); this.contentJob.reset();
     this.quittingSessionIds.clear(); this.unknownReconcileCooldowns.clear(); this.deps.store.prioritizeProjections([]); this.contentSnapshot.stop(); this.displaySnapshot.stop(); this.availability.stop(); this.importSnapshots.cancel(); remoteDiagnostics.stop(); this.deps.input?.preparations.stopCleanup?.(); if (this.timer) clearTimeout(this.timer); this.timer = null;
     if (this.fileTimer) clearInterval(this.fileTimer); this.fileTimer = null; this.files?.pause(); this.disconnect(); }
   async dispose(): Promise<void> {
@@ -1080,6 +1066,7 @@ export class RemoteBridge {
       if (previous || this.accountGeneration > 0) this.agentSettings?.fence();
       this.agentSettings?.configure(false); this.agentSettingsCapability = false;
       this.accountRouteEpoch = routeEpoch;
+      this.displayJob.reset(); this.contentJob.reset();
       this.availability.invalidateContext();
       this.accountGeneration++; this.commandTaskRetryAt.clear(); this.reconcileRetryAt = 0; this.runEvidenceScans.clear(); this.unknownReconcileCooldowns.clear(); this.unresolvedCursor = null; this.receiptCursor = undefined; this.activityCursor = undefined; this.activityOffset = 0; this.importSnapshots.cancel(); this.verifiedImports.clear(); this.sessionChecks.clear(); this.taskMemoryBlocks.clear();
       this.admissionDeferred = false;

@@ -13,6 +13,7 @@ import * as XLSX from 'xlsx';
 
 import { remoteWorkerBuilds } from '../../../remote-workers.config';
 import { type RemoteDisplayHealthInput, RemoteDisplayHealthStatus } from './remoteDisplayHealth';
+import { RemoteDisplayJob } from './remoteDisplayJob';
 import { RemoteHistoryJob } from './remoteHistoryJob';
 import { RemoteLiveProjectionJob } from './remoteLiveProjectionJob';
 import { RemoteNetworkBodyEncoding, RemoteNetworkFailure, RemoteNetworkLimit as NetworkLimit,RemoteNetworkMessage } from './remoteNetworkProtocol';
@@ -138,6 +139,8 @@ describe('independent packaged remote workers', () => {
   });
   it('reads display health through the real Vite-built child at the unpacked path without creating or changing databases', async () => {
     const database = path.join(root, 'display-core.sqlite'), db = new Database(database);
+    const job = new RemoteDisplayJob(remoteWorkerPath(RemoteWorkerFile.DisplaySupervisor, archived));
+    const { signal } = new AbortController();
     const input: RemoteDisplayHealthInput = { database, owner, target: 'test', targetId: null, deviceId: null,
       availabilityScope: null, historySupported: false, settingsKey: 'settings:packaged', controlsKey: 'controls:packaged',
       nameKey: 'name:packaged', catalogFailureKey: 'catalog:packaged' };
@@ -151,6 +154,7 @@ describe('independent packaged remote workers', () => {
       expect(known.result).toMatchObject({ status: RemoteDisplayHealthStatus.Known,
         settings: { enabled: true, name: 'Packaged desktop', settingsVersion: '4', workspaces: [] },
         legacy: { pendingSessions: 0 }, availability: null, pendingSettings: false, pendingName: false });
+      expect(await job.run(input, signal, () => true)).toMatchObject({ ...known.result, observedAt: expect.any(Number) });
       expect(fs.readFileSync(database)).toEqual(before);
       expect(db.prepare('SELECT type,name,sql FROM sqlite_master ORDER BY name').all()).toEqual(schema);
       const missing = path.join(root, 'missing-display.sqlite');
@@ -158,8 +162,18 @@ describe('independent packaged remote workers', () => {
       expect(unknown.result.status).toBe(RemoteDisplayHealthStatus.Unknown);
       expect(Object.keys(unknown.result).sort()).toEqual(['observedAt', 'reason', 'status']);
       expect(JSON.stringify(unknown.result)).not.toContain(missing);
+      expect(await job.run({ ...input, database: missing }, signal, () => true)).toMatchObject({
+        status: RemoteDisplayHealthStatus.Unknown,
+      });
       expect(fs.existsSync(missing)).toBe(false);
-    } finally { db.close(); }
+      store.put(input.settingsKey, { enabled: false, name: 'Updated desktop', settingsVersion: '5', workspaces: [] });
+      expect(await job.run(input, signal, () => true)).toMatchObject({
+        status: RemoteDisplayHealthStatus.Known, settings: { enabled: false, name: 'Updated desktop' },
+      });
+    } finally {
+      await job.dispose();
+      db.close();
+    }
   });
   it('runs bounded HTTP parsing and WS admission in the packaged child without core access', async () => {
     const fixture = path.join(root, 'network-fixture.cjs');

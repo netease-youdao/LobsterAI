@@ -1,6 +1,7 @@
-import { type ChildProcess, fork } from 'child_process';
+import type { ChildProcess } from 'child_process';
 import { randomUUID } from 'crypto';
 
+import { forkRemoteHistoryChild, RemoteHistoryCommand } from './remoteHistoryChild';
 import { remotePerformance, RemotePerformanceEvent as PerformanceEvent, RemotePerformanceOutcome as PerformanceOutcome, RemotePerformanceReason as PerformanceReason, RemotePerformanceStage as PerformanceStage } from './remotePerformanceLog';
 import { RemoteWorkerFile, remoteWorkerPath } from './remoteWorkerPath';
 
@@ -71,12 +72,8 @@ export class RemoteHistoryJob {
         jobs = pooled.jobs + 1;
       } else {
         if (pooled) void this.retireIdle();
-        try { child = fork(workerPath, [], {
-          env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-          execArgv: [`--max-old-space-size=${options.memoryMb}`, '--require', this.guardPath],
-          // fd 4 belongs to this exact parent lifetime, avoiding PID reuse and orphan writers.
-          stdio: ['ignore', 'ignore', 'ignore', 'ipc', 'overlapped'], serialization: 'json',
-        }); } catch (error) { finishDiagnostic(PerformanceOutcome.Failed, { reason: PerformanceReason.Spawn }); throw error; }
+        try { child = forkRemoteHistoryChild(workerPath, this.guardPath, options.memoryMb); }
+        catch (error) { finishDiagnostic(PerformanceOutcome.Failed, { reason: PerformanceReason.Spawn }); throw error; }
         remotePerformance.event(stage, PerformanceEvent.Spawn, { workerPid: child.pid, reason: PerformanceReason.Spawn });
       }
       this.child = child;
@@ -142,7 +139,7 @@ export class RemoteHistoryJob {
       child.once('message', onMessage);
       child.once('error', onError);
       child.once('exit', onExit);
-      child.send({ type: 'remote.history.job', jobId, input }, error => { if (error) finish(error, undefined, PerformanceReason.IpcError); });
+      child.send({ type: RemoteHistoryCommand.Job, jobId, input }, error => { if (error) finish(error, undefined, PerformanceReason.IpcError); });
     });
   }
 }

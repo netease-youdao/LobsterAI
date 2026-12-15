@@ -1095,7 +1095,7 @@ const Settings: React.FC<SettingsProps> = ({
   const dispatch = useDispatch();
   const showCloudSync = ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC && enterpriseConfig?.ui?.['settings.cloudSync'] !== 'hide';
   const remoteSyncSnapshot = useSyncExternalStore(
-    showCloudSync ? remoteSettingsService.subscribe : skipCloudSyncSubscription,
+    showCloudSync ? remoteSettingsService.subscribeSummary : skipCloudSyncSubscription,
     remoteSettingsService.getSnapshot,
     remoteSettingsService.getSnapshot,
   );

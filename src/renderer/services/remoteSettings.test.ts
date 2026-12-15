@@ -38,6 +38,31 @@ describe('RemoteSettingsService', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
 
+  test('polls memory only for the settings badge and samples while any detail view is open', async () => {
+    const f = fixture();
+    const offBadge = f.service.subscribeSummary(vi.fn());
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(f.api.state.mock.calls).toEqual([[false], [false], [false]]);
+    f.emit(state({ stateRevision: 2, connected: true }));
+    expect(f.service.getSnapshot().state?.connected).toBe(true);
+
+    const offCard = f.service.subscribe(vi.fn());
+    const offPopover = f.service.subscribe(vi.fn());
+    expect(f.api.state).toHaveBeenCalledTimes(4);
+    expect(f.api.state).toHaveBeenLastCalledWith(true);
+    offCard();
+    offCard();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(f.api.state).toHaveBeenLastCalledWith(true);
+    offPopover();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(f.api.state).toHaveBeenLastCalledWith(false);
+    expect(f.api.onChanged).toHaveBeenCalledOnce();
+    offBadge();
+    expect(f.unsubscribeRemote).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   test('keeps the snapshot stable and starts one subscription before reading and polling', async () => {
     const f = fixture();
     const initial = f.service.getSnapshot();
