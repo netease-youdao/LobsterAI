@@ -87,10 +87,14 @@ export class PluginRecovery {
   private active?: Journal;
   private busy = false;
 
-  constructor(private readonly profile: string) {
+  constructor(private readonly profile: string, private readonly automaticBase = () => false) {
     this.root = path.join(path.dirname(profile), '.lobsterai-recovery');
     this.marker = path.join(this.root, 'change.json');
     this.safeMarker = path.join(this.root, 'base-only');
+  }
+
+  get switching(): boolean {
+    return !!this.active;
   }
 
   private async checkRoot(create = false) {
@@ -115,7 +119,7 @@ export class PluginRecovery {
   }
 
   async status(): Promise<PluginRecoveryStatus> {
-    const safe = !!await stat(this.safeMarker);
+    const safe = this.automaticBase() || !!await stat(this.safeMarker);
     const item = await this.read().catch((): null => null);
     if (item === null) return { safe, error: RecoveryError.Failed };
     if (!item) return { safe };

@@ -126,13 +126,18 @@ function checkRuntimePackages() {
   }
   for (const [pkg, markers] of Object.entries({
     'dsh-llm-retry': ['ctx.bail("lobsterai/gateway-retry-policy", policy, failure)'],
-    'dsh-atomic-write': ['await publishCredentialLock(lockPath)', 'canProbeCredentialOwner(lockPath)'],
+    'dsh-app-boot': ['/^lobsterai-base-[0-9a-f]{16}$/.test(context.name)', 'writeFileSync(tmp, JSON.stringify(manifest, void 0, 2)'],
+    'dsh-config-editor': ['/^lobsterai-base-[0-9a-f]{16}$/.test(context.name)'],
+    'dsh-atomic-write': ['await publishCredentialLock(lockPath)', 'canProbeCredentialOwner(lockPath)', 'flush: !!lobsterProfile'],
     'dsh-credentials-local': ['await recoverCredentialLock(this.spec.filename)', 'async lobsterReadCommittedRecord(key)', 'lobsterHasManagedCredentials()'],
     'dsh-host-authentication-token': ['await credentials.lobsterReadCommittedRecord(AUTH_RECORD_KEY)', 'ctx.credentials.lobsterHasManagedCredentials()'],
     'dsh-client-remote-connection': ['await credentials.lobsterReadCommittedRecord(RECORD_KEY)', 'ctx.credentials.lobsterHasManagedCredentials()'],
     'dsh-host-plugin-inventory': ['"pluginInventory"', 'readPluginInventory'],
     'dsh-tools': ['lobsterOwner: this.ctx.fiber?.entry?.options?.name', 'lobsterRegistration(name, scope) {'],
-    'dsh-api-session-controller': ['LOBSTER_REQUEST_ID_CONFLICT', 'source.lobsterIntent'],
+    'dsh-api-session-controller': [
+      'LOBSTER_REQUEST_ID_CONFLICT', 'source.lobsterIntent',
+      'if (!process.env.LOBSTERAI_DSH_BRIDGE_URL) this.ctx.agentDefaultModel.saveSelection(selected)',
+    ],
   })) {
     const code = fs.readFileSync(path.join(deepseekDir, pkg, 'lib', 'index.js'), 'utf8');
     for (const marker of markers) {

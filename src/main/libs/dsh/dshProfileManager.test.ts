@@ -105,6 +105,19 @@ describe('mergeAppOwnedProfileManifest', () => {
 });
 
 describe('ensureAppOwnedProfile', () => {
+  test('avoids unnecessary writes and does not race an active DSH manifest writer', () => {
+    const root = createTempDir();
+    const profileDir = path.join(root, 'profile');
+    const hostBundleDir = path.join(root, 'host');
+    const { manifestPath } = ensureAppOwnedProfile({ profileDir, hostBundleDir });
+    const before = fs.readFileSync(manifestPath);
+    fs.writeFileSync(manifestPath + '.lock', process.pid + '\n');
+    expect(() => ensureAppOwnedProfile({ profileDir, hostBundleDir })).not.toThrow();
+    expect(() => ensureAppOwnedProfile({ profileDir, hostBundleDir: path.join(root, 'new') })).toThrow();
+    expect(fs.readFileSync(manifestPath)).toEqual(before);
+    expect(fs.readFileSync(manifestPath + '.lock', 'utf8')).toBe(process.pid + '\n');
+  });
+
   test('switches both managed bundles to a new app directory and detaches optional channels', () => {
     const root = createTempDir();
     const profileDir = path.join(root, 'profile');
@@ -144,14 +157,14 @@ describe('ensureAppOwnedProfile', () => {
     }
   });
 
-  test('creates valid manifest and empty cordis.patch.yml without clobbering user edits', () => {
+  test('creates the manifest without an unused patch and preserves the first user edit', () => {
     const root = createTempDir();
     const profileDir = path.join(root, 'dsh-profile');
     const hostBundleDir = path.join(root, 'host-bundle');
 
     const first = ensureAppOwnedProfile({ profileDir, hostBundleDir });
     expect(fs.existsSync(first.manifestPath)).toBe(true);
-    expect(fs.readFileSync(first.patchPath, 'utf8')).toBe('[]\n');
+    expect(fs.existsSync(first.patchPath)).toBe(false);
 
     const userPatch = '- id: custom-user-row\n  config:\n    foo: bar\n';
     fs.writeFileSync(first.patchPath, userPatch, 'utf8');

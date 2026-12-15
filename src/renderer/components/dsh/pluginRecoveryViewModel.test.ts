@@ -4,6 +4,7 @@ import type { DshPluginEntry } from '@/services/dshHost';
 
 import { DshHostPhase } from '../../../shared/dshEngine/hostConstants';
 import {
+  DshProfileRecoveryState,
   RecoveryError,
   RecoveryPhase,
   RestoreReason,
@@ -18,6 +19,7 @@ import {
   resolvePluginRecoveryBanner,
   resolveRecoveryPluginTitle,
   shouldShowPluginRollback,
+  shouldShowProfileBackupAction,
   shouldShowSafeModeAction,
 } from './pluginRecoveryViewModel';
 
@@ -225,6 +227,49 @@ describe('pluginRecoveryViewModel', () => {
     expect(
       shouldShowSafeModeAction({ recovery: { safe: false }, hostPhase: DshHostPhase.Failed, userPluginCount: 0 }),
     ).toBe(true);
+    expect(
+      shouldShowSafeModeAction({
+        recovery: { safe: true, profileRecovery: DshProfileRecoveryState.BaseConfig },
+        hostPhase: DshHostPhase.Ready,
+        userPluginCount: 2,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowSafeModeAction({
+        recovery: { safe: false, profileRecovery: DshProfileRecoveryState.Defaults },
+        hostPhase: DshHostPhase.Ready,
+        userPluginCount: 1,
+      }),
+    ).toBe(true);
+  });
+
+  test('suppresses manual safe-mode banner during automatic base mode and exposes backup visibility', () => {
+    expect(
+      resolvePluginRecoveryBanner({
+        hostPhase: DshHostPhase.Ready,
+        recovery: {
+          safe: true,
+          profileRecovery: DshProfileRecoveryState.BasePlugin,
+          phase: RecoveryPhase.Pending,
+        },
+        restartRequired: true,
+        dismissedRecoveryKey: null,
+      }),
+    ).toBeNull();
+    expect(
+      resolvePluginRecoveryBanner({
+        hostPhase: DshHostPhase.Ready,
+        recovery: {
+          safe: true,
+          profileRecovery: DshProfileRecoveryState.BaseConfig,
+          error: RecoveryError.Failed,
+        },
+        restartRequired: false,
+        dismissedRecoveryKey: null,
+      }),
+    ).toEqual({ kind: PluginRecoveryBannerKind.Error, error: RecoveryError.Failed });
+    expect(shouldShowProfileBackupAction({ safe: false })).toBe(false);
+    expect(shouldShowProfileBackupAction({ safe: false, backupPath: '/tmp/recovery' })).toBe(true);
   });
 
   test('shows rollback button only for the matching applied plugin with verified restore point', () => {

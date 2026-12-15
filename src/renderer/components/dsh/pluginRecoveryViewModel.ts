@@ -2,6 +2,7 @@ import type { DshPluginEntry } from '@/services/dshHost';
 
 import { DshHostPhase } from '../../../shared/dshEngine/hostConstants';
 import {
+  isAutomaticBaseMode,
   type PluginRecoveryStatus,
   type RecoveryError,
   RecoveryPhase,
@@ -70,10 +71,17 @@ export function shouldShowSafeModeAction(input: {
   hostPhase: string | undefined;
   userPluginCount: number;
 }): boolean {
+  if (isAutomaticBaseMode(input.recovery.profileRecovery)) {
+    return false;
+  }
   if (input.recovery.safe || Boolean(input.recovery.error) || isHostPhaseAbnormal(input.hostPhase)) {
     return true;
   }
   return input.userPluginCount > 0;
+}
+
+export function shouldShowProfileBackupAction(recovery: PluginRecoveryStatus): boolean {
+  return Boolean(recovery.backupPath);
 }
 
 export function getRestoredNoticeKey(recovery: PluginRecoveryStatus): string {
@@ -90,7 +98,9 @@ export function resolvePluginRecoveryBanner(
     return { kind: PluginRecoveryBannerKind.Error, error: recovery.error };
   }
   if (recovery.safe) {
-    return { kind: PluginRecoveryBannerKind.SafeMode };
+    return isAutomaticBaseMode(recovery.profileRecovery)
+      ? null
+      : { kind: PluginRecoveryBannerKind.SafeMode };
   }
   if (recovery.phase === RecoveryPhase.Switching) {
     return { kind: PluginRecoveryBannerKind.Switching, pluginName: recovery.name };

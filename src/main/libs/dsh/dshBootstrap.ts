@@ -40,6 +40,7 @@ import {
   parseDshPermissionPreset,
   WORKSPACES_DIR_NAME,
 } from '../../../shared/dshEngine/hostConstants';
+import { DshProfileRecoveryState, isAutomaticBaseMode } from '../../../shared/dshEngine/pluginRecovery';
 import {
   type SessionExtensionCatalogSnapshot,
   SessionExtensionIpc,
@@ -48,6 +49,7 @@ import { McpIpcChannel, McpToolStatus } from '../../../shared/mcp/constants';
 import {
   OpenClawEngineErrorCode,
   OpenClawEnginePhase,
+  OpenClawGatewayRepairErrorCode,
 } from '../../../shared/openclawEngine/constants';
 import { CoworkSideChatStore } from '../../coworkSideChatStore';
 import type { CoworkForkSessionOptions, CoworkSession, CoworkStore } from '../../coworkStore';
@@ -139,6 +141,7 @@ import {
 import { classifyMcpTools, type DshMcpToolHealth } from './dshMcpToolStatus';
 import { resolveInitialDshPermissionPreset } from './dshPermissionPresetStorage';
 import type { DshNodeToolchain } from './dshProfileManager';
+import { profileRecoveryDirectory } from './dshProfileRecovery';
 import {
   buildDshMcpServerSpecs,
   buildDshProvidersPayload,
@@ -159,6 +162,7 @@ import { SessionExtensionRegistry } from './sessionExtensionRegistry';
 export interface DshCompatEngineStatus {
   phase: OpenClawEnginePhase;
   version: string;
+  profileRecovery?: DshProfileRecoveryState;
   message?: string;
   progress?: number;
   errorCode?: OpenClawEngineErrorCode;
@@ -387,9 +391,10 @@ export function runPreBootLegacyOpenClawMigration(options: {
 
 export function mapDshHostStatusToEngineStatus(hostStatus: DshHostStatus): DshCompatEngineStatus {
   const version = hostStatus.runtimeVersion ?? '';
+  const recovery = hostStatus.profileRecovery ? { profileRecovery: hostStatus.profileRecovery } : {};
   switch (hostStatus.phase) {
     case DshHostPhase.Ready:
-      return { phase: OpenClawEnginePhase.Running, version };
+      return { phase: OpenClawEnginePhase.Running, version, ...recovery };
     case DshHostPhase.Starting:
     case DshHostPhase.Restarting:
       return {
@@ -401,6 +406,7 @@ export function mapDshHostStatusToEngineStatus(hostStatus: DshHostStatus): DshCo
       return {
         phase: OpenClawEnginePhase.Error,
         version,
+        ...recovery,
         message: hostStatus.lastError ?? 'DeepSeek Harness host failed to start',
       };
     case DshHostPhase.Stopped:
@@ -1528,7 +1534,8 @@ export class DshBootstrap {
       try {
         await this.hostManager.start();
       } catch (error) {
-        if (!(error instanceof DshHostBootTimeoutError) || !this.startingInProgress) throw error;
+        if (!(error instanceof DshHostBootTimeoutError) || !this.startingInProgress
+          || isAutomaticBaseMode(this.hostManager.getStatus().profileRecovery)) throw error;
         // A later host-only start cannot restore initial IM configuration or
         // activate the scheduler. Keep the retry inside this bootstrap.
         console.warn('[DshBootstrap] Host launch timed out, retrying startup with the saved configuration');
@@ -1636,7 +1643,40 @@ export class DshBootstrap {
     return run;
   }
 
-  async restart(options?: DshBootstrapStartOptions): Promise<DshCompatEngineStatus> {
+  /** Quick Repair may be invoked while the user is working in base mode. */
+  async repair(desktopBusy: () => boolean) {
+    const manager = this.hostManager;
+    const generation = this.lifecycleGeneration;
+    const busy = () => ({
+      success: false, errorCode: OpenClawGatewayRepairErrorCode.Busy, status: this.getEngineStatus(),
+    });
+    return manager.pluginRecovery.exclusive(async () => {
+      const { phase, profileRecovery } = manager.getStatus();
+      if (desktopBusy() || this.isBootstrapInProgress()
+        || phase === DshHostPhase.Starting || phase === DshHostPhase.Restarting) return busy();
+      if (phase === DshHostPhase.Ready) {
+        if (!manager.isReady()) return busy();
+        const client = manager.getClient();
+        const check = await client.callOps<{ idle: boolean }>(
+          DshOpsAction.PluginRecoveryIdle, {}, AbortSignal.timeout(3_000),
+        ).catch((): null => null);
+        if (check?.idle !== true || !manager.isReady() || client !== manager.getClient()) return busy();
+      }
+      if (desktopBusy() || generation !== this.lifecycleGeneration || this.isBootstrapInProgress() || manager.isStopping()) return busy();
+      // A plain retry from a plugin failure or a busy reader must not reset
+      // files that may have changed while the notice was on screen.
+      const repairProfile = !isAutomaticBaseMode(profileRecovery) || profileRecovery === DshProfileRecoveryState.BaseConfig;
+      const status = await this.restart({ repairProfile });
+      return {
+        success: status.phase === OpenClawEnginePhase.Running && !isAutomaticBaseMode(status.profileRecovery),
+        status,
+        ...(status.profileRecovery === DshProfileRecoveryState.Restored || status.profileRecovery === DshProfileRecoveryState.Defaults
+          ? { backupPath: profileRecoveryDirectory(manager.getStatus().profileDir) } : {}),
+      };
+    });
+  }
+
+  async restart(options?: DshBootstrapStartOptions & { repairProfile?: boolean }): Promise<DshCompatEngineStatus> {
     if (options?.syncInitialConfig) {
       this.lastInitialConfigSyncFn = options.syncInitialConfig;
     }
@@ -1647,7 +1687,7 @@ export class DshBootstrap {
       if (loopbackBlockedStatus) {
         return loopbackBlockedStatus;
       }
-      await this.hostManager.restart();
+      await this.hostManager.restart({ repairProfile: options?.repairProfile });
       await this.bridgeWiring.syncDynamicHostTools().catch((error) => {
         console.warn('[DshBootstrap] Failed to sync dynamic host tools after restart:', error);
       });

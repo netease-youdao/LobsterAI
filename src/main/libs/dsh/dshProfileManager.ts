@@ -24,6 +24,7 @@ import {
   parseDshPnpmBinRelPath,
 } from '../dshRuntime';
 import { removeTreeNoFollowSync } from '../removeTreeNoFollow';
+import { assertProfileDirectory, ProfileFile, profileFileStat, withProfileWriterLocks, writeProfileFile } from './dshProfileFiles';
 
 /** Tools the host supplies for bundled pnpm lifecycle scripts and Git-sourced plugins. */
 export interface DshNodeToolchain {
@@ -187,7 +188,7 @@ export function prepareDshLaunchEntry(options: PrepareDshLaunchEntryOptions): Pr
   const launcherPath = path.join(launcherDir, DSH_LAUNCHER_FILENAME);
   try {
     fs.mkdirSync(launcherDir, { recursive: true, mode: 0o700 });
-    writeIfChanged(
+    writeProfileFile(
       launcherPath,
       buildDshLauncherSource(pathToFileURL(canonicalEntryPath).href, packageManager),
     );
@@ -323,7 +324,7 @@ export function ensureDshLauncher(options: EnsureDshLauncherOptions): string {
 
   const launcherPath = resolveDshLauncherPath(options.dshHomeDir);
   fs.mkdirSync(path.dirname(launcherPath), { recursive: true });
-  writeIfChanged(
+  writeProfileFile(
     launcherPath,
     buildDshLauncherSource(pathToFileURL(runtimeEntryPath).href, packageManager),
   );
@@ -425,23 +426,28 @@ export function mergeAppOwnedProfileManifest(
 }
 
 /**
- * Ensures `<profileDir>/package.json` and `<profileDir>/cordis.patch.yml` exist
- * and are valid for `dsh-app-boot`. Never overwrites an existing user
- * `cordis.patch.yml`.
+ * Ensure the app-owned manifest and links. Recovery runs with the Host stopped,
+ * so callers refreshing links on a live profile must never replace broken JSON.
+ * DSH treats an absent user patch as an empty list, including on first edit.
  */
 export function ensureAppOwnedProfile(options: EnsureAppOwnedProfileOptions): EnsureAppOwnedProfileResult {
   const { profileDir, hostBundleDir, channelsBundleDir } = options;
+  assertProfileDirectory(path.dirname(profileDir));
+  assertProfileDirectory(profileDir);
+  assertProfileDirectory(path.join(profileDir, 'node_modules'));
+  assertProfileDirectory(path.join(profileDir, 'node_modules', '@lobsterai'));
+  // DSH writes this generated loader root on every boot.
+  profileFileStat(path.join(profileDir, ProfileFile.Root));
   fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
 
-  const manifestPath = path.join(profileDir, 'package.json');
+  const manifestPath = path.join(profileDir, ProfileFile.Manifest);
   let existing: Record<string, unknown> | null = null;
-  if (fs.existsSync(manifestPath)) {
-    try {
-      const parsed: unknown = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-      if (isRecord(parsed)) existing = parsed;
-    } catch (error) {
-      console.warn(`[DSH Profile] Existing manifest at ${manifestPath} is unreadable; regenerating`, error);
-    }
+  const original = profileFileStat(manifestPath);
+  const existingText = original ? fs.readFileSync(manifestPath, 'utf8') : null;
+  if (existingText !== null) {
+    const parsed: unknown = JSON.parse(existingText);
+    if (!isRecord(parsed)) throw new Error('Expected a DSH profile manifest object');
+    existing = parsed;
   }
 
   const { manifest, bundles, preservedUserBundles } = mergeAppOwnedProfileManifest(existing, {
@@ -450,23 +456,20 @@ export function ensureAppOwnedProfile(options: EnsureAppOwnedProfileOptions): En
   });
 
   const nextManifestText = `${JSON.stringify(manifest, null, 2)}\n`;
-  writeIfChanged(manifestPath, nextManifestText);
-
-  // dsh-app-boot rejects an empty or comment-only cordis.patch.yml; initialize
-  // with `[]` only when missing so user customizations always survive upgrades.
-  const patchPath = path.join(profileDir, 'cordis.patch.yml');
-  if (!fs.existsSync(patchPath)) {
-    fs.writeFileSync(patchPath, '[]\n', { mode: 0o600 });
+  if (existingText !== nextManifestText) {
+    withProfileWriterLocks([manifestPath], () => writeProfileFile(manifestPath, nextManifestText, original ?? null));
   }
+
+  const patchPath = path.join(profileDir, ProfileFile.Patch);
 
   // Matches dsh-app-boot's `initProfile`: pnpm >= 10 reads `nodeLinker` and
   // `autoInstallPeers` from `pnpm-workspace.yaml` (not `.npmrc`). Without
   // `autoInstallPeers: false`, `pnpm add` tries to fetch `@deepseek-ai/*`
   // runtime peers from the public npm registry and fails with 404. Never
   // overwrite an existing file so user `allowBuilds` approvals survive upgrades.
-  const pnpmWorkspacePath = path.join(profileDir, 'pnpm-workspace.yaml');
+  const pnpmWorkspacePath = path.join(profileDir, ProfileFile.Workspace);
   if (!fs.existsSync(pnpmWorkspacePath)) {
-    fs.writeFileSync(pnpmWorkspacePath, PROFILE_PNPM_WORKSPACE, { mode: 0o600 });
+    writeProfileFile(pnpmWorkspacePath, PROFILE_PNPM_WORKSPACE, null);
   }
 
   // Link LobsterAI-managed local bundles into `<profileDir>/node_modules/` so
@@ -475,6 +478,20 @@ export function ensureAppOwnedProfile(options: EnsureAppOwnedProfileOptions): En
   ensureScopedBundleLink(profileDir, DSH_CHANNELS_BUNDLE_NAME, channelsBundleDir);
 
   return { manifestPath, patchPath, bundles, preservedUserBundles };
+}
+
+/** DSH also creates cordis.yml (the empty loader root) on first boot.
+ * Keep any profile containing a user patch, a new module or other data. */
+export function isDisposableBaseProfile(dir: string): boolean {
+  const generated = new Set<string>([ProfileFile.Manifest, ProfileFile.Workspace, ProfileFile.Root, 'node_modules']);
+  if (fs.readdirSync(dir).some(name => !generated.has(name))) return false;
+  const modules = path.join(dir, 'node_modules');
+  const scope = path.join(modules, '@lobsterai');
+  assertProfileDirectory(modules);
+  assertProfileDirectory(scope);
+  if (fs.existsSync(modules) && fs.readdirSync(modules).some(name => name !== path.basename(scope))) return false;
+  return !fs.existsSync(scope) || fs.readdirSync(scope).every(name =>
+    ALL_MANAGED_BUNDLE_NAMES.has('@lobsterai/' + name) && fs.lstatSync(path.join(scope, name)).isSymbolicLink());
 }
 
 /**
@@ -582,7 +599,7 @@ export function writeDshCliShim(options: WriteDshCliShimOptions): string {
       'goto :scan_args',
       '',
     ].join('\r\n');
-    writeIfChanged(shimPath, content);
+    writeProfileFile(shimPath, content);
     return shimPath;
   }
 
@@ -664,7 +681,7 @@ export function writeDshCliShim(options: WriteDshCliShimOptions): string {
     'fi',
     '',
   ].join('\n');
-  writeIfChanged(shimPath, content);
+  writeProfileFile(shimPath, content);
   try {
     fs.chmodSync(shimPath, 0o755);
   } catch {
@@ -701,15 +718,6 @@ function ensureScopedBundleLink(profileDir: string, packageName: string, targetD
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
-function writeIfChanged(filePath: string, content: string): void {
-  try {
-    if (fs.readFileSync(filePath, 'utf8') === content) return;
-  } catch {
-    // Missing or unreadable.
-  }
-  fs.writeFileSync(filePath, content, { mode: 0o600 });
 }
 
 function shellQuotePosix(value: string): string {

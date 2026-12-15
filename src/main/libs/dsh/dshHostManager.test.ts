@@ -11,6 +11,7 @@ import {
   DshPermissionPreset,
   DshSearchPolicy,
 } from '../../../shared/dshEngine/hostConstants';
+import { DshProfileRecoveryState as State, RECOVERABLE_PLUGINS, RecoveryPhase } from '../../../shared/dshEngine/pluginRecovery';
 import { isDshWebCommand } from '../dshOrphanReaper';
 import {
   buildIsolatedDshChildEnv,
@@ -18,6 +19,8 @@ import {
   resolveBundledDshPaths,
   resolveDefaultDshBootTimeoutMs,
 } from './dshHostManager';
+import { ProfileFile } from './dshProfileFiles';
+import { DshExtensionBootError } from './dshProfileRecovery';
 import type { DshTypertClient } from './dshTypertClient';
 
 const tempDirs: string[] = [];
@@ -33,6 +36,190 @@ afterEach(() => {
     const dir = tempDirs.pop()!;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe('profile recovery through the host lifecycle', () => {
+  function fixture() {
+    const temp = createTempDir();
+    const runtimeDir = path.join(temp, 'runtime');
+    const hostBundleDir = path.join(temp, 'host-bundle');
+    fs.mkdirSync(path.join(runtimeDir, 'lib'), { recursive: true });
+    fs.mkdirSync(hostBundleDir);
+    fs.writeFileSync(path.join(runtimeDir, 'lib', 'bin.js'), '// stub\n');
+    fs.writeFileSync(path.join(runtimeDir, 'package.json'), '{"version":"1"}');
+    const health = { ok: true, pluginsReady: { approvalGuard: true } };
+    const callOps = vi.fn(async (action: string, payload?: { preset?: string }) =>
+      action === DshOpsAction.Health ? health : { preset: payload?.preset, defaultPermissionPreset: payload?.preset });
+    const client = { connect: vi.fn(), isConnected: () => true, callOps, close: async () => undefined };
+    const manager = new DshHostManager({
+      runtimeDir, hostBundleDir, userDataDir: temp, executablePath: process.execPath,
+      skillsDir: path.join(temp, 'skills'), clientFactory: () => client as unknown as DshTypertClient,
+    });
+    const phases: DshHostPhase[] = [];
+    manager.on('phaseChange', next => phases.push(next));
+    manager.on('error', vi.fn());
+    const stub = manager as unknown as { spawnAndWaitForLaunchUrl(): Promise<string>; ensureBridgeServer(): Promise<void> };
+    vi.spyOn(stub, 'ensureBridgeServer').mockResolvedValue();
+    const launch = vi.spyOn(stub, 'spawnAndWaitForLaunchUrl').mockResolvedValue('http://127.0.0.1:1234/');
+    const { profileDir } = manager.getStatus();
+    fs.mkdirSync(profileDir, { recursive: true });
+    const patch = path.join(profileDir, ProfileFile.Patch);
+    const snapshot = path.join(profileDir, '.lobsterai-recovery', 'last-good.json');
+    const bases = () => fs.readdirSync(path.dirname(profileDir)).filter(name => name.startsWith('lobsterai-base-'));
+    return { manager, health, callOps, phases, launch, profileDir, patch, snapshot, bases };
+  }
+
+  test('replays permissions and restores normal mode after explicit repair without an intermediate failure', async () => {
+    const { manager, patch, launch, phases, callOps, bases, snapshot } = fixture();
+    fs.writeFileSync(patch, '- id: [broken');
+    await manager.setPermissionPreset(DshPermissionPreset.ReadOnly);
+    await manager.setPermissionPreset(DshPermissionPreset.ReadOnly, 'session');
+    try {
+      await manager.start();
+      expect(manager.getStatus().profileRecovery).toBe(State.BaseConfig);
+      expect((await manager.pluginRecovery.status()).safe).toBe(true);
+      expect(bases()).toHaveLength(1);
+      expect(launch).toHaveBeenCalledOnce();
+      expect(callOps).toHaveBeenCalledWith(DshOpsAction.SetPermissionPreset, { preset: DshPermissionPreset.ReadOnly });
+      expect(callOps).toHaveBeenCalledWith(DshOpsAction.SetPermissionPreset, { preset: DshPermissionPreset.ReadOnly, sessionId: 'session' });
+      expect(fs.existsSync(snapshot)).toBe(false);
+      expect(fs.readFileSync(patch, 'utf8')).toBe('- id: [broken');
+      await manager.restart({ repairProfile: true });
+      expect(manager.getStatus().profileRecovery).toBe(State.Defaults);
+      expect(manager.isBaseProfile()).toBe(false);
+      expect((await manager.pluginRecovery.status()).safe).toBe(false);
+      expect(phases).not.toContain(DshHostPhase.Failed);
+      expect(fs.existsSync(patch)).toBe(false);
+      expect(fs.existsSync(snapshot)).toBe(true);
+      expect(bases()).toHaveLength(0);
+    } finally {
+      await manager.stop();
+    }
+  });
+
+  test('never reports a successful fallback if the approval guard is missing or the permission preset differs', async () => {
+    const { manager, health, callOps, patch, snapshot } = fixture();
+    fs.writeFileSync(patch, '- bad');
+    try {
+      health.pluginsReady.approvalGuard = false;
+      await expect(manager.start()).rejects.toThrow(/health/);
+      health.pluginsReady.approvalGuard = true;
+      await manager.setPermissionPreset(DshPermissionPreset.ReadOnly);
+      callOps.mockResolvedValueOnce(health).mockResolvedValueOnce({
+        preset: DshPermissionPreset.FullAccess, defaultPermissionPreset: DshPermissionPreset.FullAccess,
+      });
+      await expect(manager.start()).rejects.toThrow(/permission replay/);
+      expect(manager.isReady()).toBe(false);
+      expect(fs.existsSync(snapshot)).toBe(false);
+    } finally {
+      await manager.stop();
+    }
+  });
+
+  test('falls back only once for proven extension failures and never for an unrelated startup error', async () => {
+    const { manager, launch, snapshot, patch, phases, bases } = fixture();
+    fs.writeFileSync(patch, '- id: example\n');
+    try {
+      launch.mockRejectedValueOnce(new DshExtensionBootError('bad plugin'));
+      await manager.start();
+      expect(phases).toEqual([DshHostPhase.Starting, DshHostPhase.Ready]);
+      expect(manager.getStatus().profileRecovery).toBe(State.BasePlugin);
+      expect(fs.existsSync(snapshot)).toBe(false);
+      expect(launch).toHaveBeenCalledTimes(2);
+      launch.mockClear().mockRejectedValueOnce(new Error('credentials invalid'));
+      await expect(manager.restart()).rejects.toThrow('credentials invalid');
+      expect(launch).toHaveBeenCalledOnce();
+      launch.mockClear().mockRejectedValue(new DshExtensionBootError('bad plugin'));
+      await expect(manager.restart()).rejects.toThrow('bad plugin');
+      expect(launch).toHaveBeenCalledTimes(2);
+      expect(bases()).toHaveLength(0);
+      expect(fs.readFileSync(patch, 'utf8')).toBe('- id: example\n');
+    } finally {
+      await manager.stop();
+    }
+    expect(manager.isBaseProfile()).toBe(false);
+  });
+
+  test('requires a positive approval guard health check even on the normal profile', async () => {
+    const { manager, callOps, patch, launch, snapshot } = fixture();
+    fs.writeFileSync(patch, '- id: example\n');
+    callOps.mockResolvedValueOnce({ ok: true, pluginsReady: { approvalGuard: false } });
+    try {
+      await manager.start();
+      expect(manager.getStatus().profileRecovery).toBe(State.BasePlugin);
+      expect(launch).toHaveBeenCalledTimes(2);
+      expect(fs.existsSync(snapshot)).toBe(false);
+    } finally {
+      await manager.stop();
+    }
+  });
+
+  test('rolls back a corrupt staged plugin manifest before attempting profile repair', async () => {
+    const { manager, profileDir, launch, phases, snapshot } = fixture();
+    fs.writeFileSync(path.join(profileDir, ProfileFile.Manifest), '{}');
+    await manager.pluginRecovery.stage(
+      { name: RECOVERABLE_PLUGINS[0], from: '1.0.0', to: '1.0.1' },
+      async candidate => fs.writeFileSync(path.join(candidate, ProfileFile.Manifest), Buffer.alloc(2)),
+    );
+    try {
+      await manager.start();
+      expect((await manager.pluginRecovery.status()).phase).toBe(RecoveryPhase.Restored);
+      expect(manager.getStatus().profileRecovery).toBeUndefined();
+      expect(fs.readdirSync(path.dirname(snapshot))).toEqual([path.basename(snapshot)]);
+      expect(launch).toHaveBeenCalledOnce();
+      expect(phases).not.toContain(DshHostPhase.Failed);
+    } finally {
+      await manager.stop();
+    }
+  });
+
+  test('keeps an unreadable plugin update journal intact and isolates the profile', async () => {
+    const { manager, launch, patch, snapshot } = fixture();
+    const marker = path.join(manager.pluginRecovery.root, 'change.json');
+    fs.mkdirSync(manager.pluginRecovery.root);
+    fs.writeFileSync(marker, '{');
+    fs.writeFileSync(patch, Buffer.alloc(3));
+    try {
+      await manager.start();
+      expect(manager.getStatus().profileRecovery).toBe(State.BaseBlocked);
+      expect(launch).toHaveBeenCalledOnce();
+      expect(fs.readFileSync(marker, 'utf8')).toBe('{');
+      expect(fs.readFileSync(patch)).toEqual(Buffer.alloc(3));
+      expect(fs.existsSync(snapshot)).toBe(false);
+    } finally {
+      await manager.stop();
+    }
+  });
+
+  test('does not promote a new configuration until permission replay succeeds', async () => {
+    const { manager, patch, callOps, snapshot, health } = fixture();
+    fs.writeFileSync(patch, '- id: example\n');
+    try {
+      await manager.start();
+      const saved = fs.readFileSync(snapshot);
+      fs.writeFileSync(patch, '- id: recently-edited\n');
+      callOps.mockResolvedValueOnce(health).mockRejectedValueOnce(new Error('permission replay'));
+      await expect(manager.restart()).rejects.toThrow(/permission replay/);
+      expect(fs.readFileSync(snapshot)).toEqual(saved);
+    } finally {
+      await manager.stop();
+    }
+  });
+
+  test('respects an explicit base-only selection and retains files added while it runs', async () => {
+    const { manager, bases, profileDir, patch } = fixture();
+    fs.writeFileSync(patch, Buffer.alloc(3));
+    await manager.pluginRecovery.setSafe(true);
+    await manager.start();
+    expect(manager.isBaseProfile()).toBe(true);
+    expect(manager.getStatus().profileRecovery).toBeUndefined();
+    const added = path.join(path.dirname(profileDir), bases()[0], ProfileFile.Patch);
+    fs.writeFileSync(added, '# user edit\n[]\n');
+    await manager.stop();
+    expect(fs.existsSync(added)).toBe(true);
+    expect(fs.readFileSync(patch)).toEqual(Buffer.alloc(3));
+    expect((await manager.pluginRecovery.status()).safe).toBe(true);
+  });
 });
 
 describe('resolveBundledDshPaths', () => {
@@ -240,7 +427,7 @@ describe('DshHostManager', () => {
       isConnected: vi.fn(() => true),
       callOps: vi.fn(async (action: string) => {
         order.push(`ops:${action}`);
-        return { ok: true };
+        return { ok: true, pluginsReady: { approvalGuard: true } };
       }),
       close: vi.fn(async () => undefined),
     };
@@ -344,7 +531,7 @@ describe('DshHostManager', () => {
     const fakeClient = {
       waitUntilConnected: () => transport.promise,
       connect: vi.fn(async () => undefined),
-      callOps: vi.fn(async () => ({ ok: true })),
+      callOps: vi.fn(async () => ({ ok: true, pluginsReady: { approvalGuard: true } })),
       isConnected: vi.fn(() => true),
       close: vi.fn(async () => undefined),
     } as unknown as DshTypertClient;
