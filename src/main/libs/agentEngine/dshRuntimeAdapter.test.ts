@@ -334,6 +334,48 @@ describe('DshRuntimeAdapter', () => {
     expect(messages[0].metadata?.dshDelivery).toBe(reachedNative ? DshDeliveryOutcome.Unconfirmed : DshDeliveryOutcome.Unsent);
   });
 
+  test.each([
+    ['lobsterai-server', 'deepseek-flash', 'lobsterai-server', '', true],
+    ['lobsterai-server', 'deepseek-v4-pro', 'lobsterai-server', 'Partial answer', true],
+    ['lobsterai-server', 'qwen4-max', 'lobsterai-server', 'Unchanged', false],
+    ['custom', 'deepseek-flash', 'custom', 'Unchanged', false],
+    ['lobsterai-server', 'deepseek-flash', null, '', true],
+    ['custom', 'deepseek-flash', 'lobsterai-server', 'Unchanged', false],
+  ] as const)('handles the native limit on %s/%s with initial provider %s', async (provider, model, initialProvider, text, showNotice) => {
+    const { store, messages } = createInMemoryStore({ id: 'limit', cwd: '/tmp/work', messages: [] });
+    const content = text ? [{ type: 'text', text }] : [{ type: 'reasoning', text: 'Thinking' }];
+    const promptSession = vi.fn(async () => ({ accepted: true }));
+    const client = {
+      createSession: async () => ({ sessionId: 'native-limit' }),
+      selectModel: async () => ({}),
+      promptSession,
+      onWaterfall: () => () => {},
+      followSession: async function* () {
+        yield { type: 'event', event: { type: 'assistant/message', seq: 2, data: { message: { content, source: { provider, model } } } } };
+        yield { type: 'event', event: { type: 'turn/end', seq: 3, data: { reason: { kind: 'max-tokens' } } } };
+      },
+    } as unknown as DshTypertClient;
+    const adapter = new DshRuntimeAdapter({
+      store, resolveModelSelection: () => initialProvider ? { provider: initialProvider, model } : null,
+      hostManager: {
+        start: async () => {}, isReady: () => true, getClient: () => client,
+        bindSessionContext: async () => ({}), deleteSessionFiles: async () => ({}),
+      },
+    });
+    const complete = vi.fn();
+    const error = vi.fn();
+    adapter.on('complete', complete);
+    adapter.on('error', error);
+    await adapter.startSession('limit', 'Write an answer');
+    expect(complete).toHaveBeenCalledOnce();
+    expect(error).not.toHaveBeenCalled();
+    expect(promptSession).toHaveBeenCalledOnce();
+    expect(messages.filter(m => m.type === 'assistant').map(m => m.content)).toEqual([text || 'Thinking']);
+    const notices = messages.filter(m => m.metadata?.kind === CoworkSystemMessageKind.OutputLimit);
+    expect(notices).toHaveLength(showNotice ? 1 : 0);
+    if (showNotice) expect(messages.at(-1)).toMatchObject({ type: 'system', content: expect.stringMatching(/\S/), metadata: { seq: 3 } });
+  });
+
   test('keeps the parent stream open across a native yield until the child result has been summarized', async () => {
     const { store, messages } = createInMemoryStore({ id: 'parent', cwd: '/tmp/work', messages: [] });
     const childId = DSH_SESSION_ID_PREFIX + 'child';

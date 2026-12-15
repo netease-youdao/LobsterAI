@@ -125,6 +125,7 @@ import {
 } from '../dsh/dshHostManager';
 import { buildDshMediaTurnInstruction } from '../dsh/dshMediaGenerationTool';
 import { pendingModelBinding } from '../dsh/dshPendingModelBinding';
+import { isDshPlanDeepSeek } from '../dsh/dshPlanDeepSeek';
 import { canRegisterDshInteraction, DshRemoteInteractions } from '../dsh/dshRemoteInteractions';
 import { dshCommittedReplyMetadata, dshToolResultMetadata } from '../dsh/dshRemoteResultMetadata';
 import { applyDshTranscriptPage } from '../dsh/dshRemoteTranscript';
@@ -400,6 +401,7 @@ interface ActiveTurnState {
   lastFinalizedAssistantText: string;
   suppressedPreSteerAssistantText: string | null;
   lastCommittedAssistantSeq: number | null;
+  lastReplyFromPlanDeepSeek?: boolean;
   followInterrupted?: boolean;
   replyInterrupted?: boolean;
   detachedForHostStop?: boolean;
@@ -5396,6 +5398,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         turn.lastFinalizedAssistantMessageId = null;
         turn.lastFinalizedAssistantText = '';
         turn.lastCommittedAssistantSeq = null;
+        turn.lastReplyFromPlanDeepSeek = undefined;
         return false;
       }
 
@@ -5531,6 +5534,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         this.emitResumedRunningStatus(turn);
         turn.producedTurnProgress = true;
         const messageObj = data.message as Record<string, unknown> | undefined;
+        // A resumed turn can have a missing or stale initial model selection.
+        const source = record(messageObj?.source);
+        turn.lastReplyFromPlanDeepSeek = typeof source.provider === 'string' && typeof source.model === 'string'
+          ? isDshPlanDeepSeek(source.provider, source.model)
+          : undefined;
         const rawContent = messageObj?.content ?? data.content;
         const text = extractTextFromContentBlocks(rawContent);
         const thinking = extractReasoningFromContentBlocks(rawContent);
@@ -5703,6 +5711,14 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           // DSH goal-round-driver disarms on max-tokens; do not wait for another round.
           turn.ignoreStaleAbortedTurnEnd = false;
           turn.goalArmed = false;
+          if (turn.lastReplyFromPlanDeepSeek ?? isDshPlanDeepSeek(turn.provider, turn.model)) {
+            const notice = this.store.addMessage(coworkSessionId, {
+              type: 'system',
+              content: t('coworkOutputLimitReached'),
+              metadata: { kind: CoworkSystemMessageKind.OutputLimit, seq: ev.seq },
+            });
+            this.emit('message', coworkSessionId, notice);
+          }
         } else {
           turn.ignoreStaleAbortedTurnEnd = false;
           // A model can yield the native turn after delegating. Each child's settlement

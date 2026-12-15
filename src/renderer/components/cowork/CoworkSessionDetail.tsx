@@ -13,7 +13,6 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 
-import { isModelStreamInterruptedError } from '../../../common/coworkSystemMessages';
 import { stripGoalCommandPrefixForDisplay } from '../../../common/sessionTitle';
 import { BlankDocumentKind } from '../../../shared/artifactPreview/blankDocument';
 import {
@@ -299,6 +298,7 @@ import {
   type ConversationTurn,
   COWORK_DETAIL_CONTENT_CLASS,
   COWORK_DETAIL_GUTTER_CLASS,
+  getTurnContinuationMessageId,
   getTurnMessageIds,
   getTurnReplyMessageIds,
   MEDIA_TOKEN_DISPLAY_RE,
@@ -2139,20 +2139,26 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     }));
   }, [confirmExecutionSkillPrompt, currentSession?.id, currentSession?.status, dispatch, isSessionBusy, latestProposedPlan, onContinue]);
 
-  const handleContinueAfterStreamInterruption = useCallback(async () => {
-    if (!currentSession?.id) return;
+  const continuingMessageRef = useRef<string | null>(null);
+  const handleContinueGeneration = useCallback(async (messageId: string) => {
+    if (!currentSession?.id || continuingMessageRef.current === messageId) return;
     if (isSessionBusy || currentSession.status === CoworkSessionStatusValue.Running) {
       window.dispatchEvent(new CustomEvent('app:showToast', {
         detail: i18nService.t('coworkSessionStillRunning'),
       }));
       return;
     }
-    window.electron?.log?.fromRenderer?.(
-      'debug',
-      'CoworkSessionDetail',
-      `Continuing session ${currentSession.id} after a dropped model stream.`,
-    );
-    await onContinue(i18nService.t('coworkModelReconnectContinuePrompt'));
+    continuingMessageRef.current = messageId;
+    try {
+      window.electron?.log?.fromRenderer?.(
+        'debug',
+        'CoworkSessionDetail',
+        `Continuing session ${currentSession.id} after an interrupted response.`,
+      );
+      await onContinue(i18nService.t('coworkModelReconnectContinuePrompt'));
+    } finally {
+      if (continuingMessageRef.current === messageId) continuingMessageRef.current = null;
+    }
   }, [currentSession?.id, currentSession?.status, isSessionBusy, onContinue]);
 
   const [isRunningSessionRecovery, setIsRunningSessionRecovery] = useState(false);
@@ -7163,15 +7169,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   )
     ? latestProposedPlan.messageId
     : null;
-  // Continuing only makes sense right after the failed turn, while nothing runs.
-  const lastSessionMessage = currentSession.messages[currentSession.messages.length - 1];
-  const streamInterruptedErrorMessageId = (
-    !isSessionBusy
-    && !remoteManaged
-    && lastSessionMessage?.type === 'system'
-    && isModelStreamInterruptedError(lastSessionMessage.metadata)
-  )
-    ? lastSessionMessage.id
+  const continuationMessageId = !isSessionBusy && !remoteManaged
+    ? getTurnContinuationMessageId(currentSession)
     : null;
   const recoveryPresentation = resolveSessionRecoveryPresentation({
     legacyContinuationToken: currentSession.legacyContinuationToken,
@@ -7378,8 +7377,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 searchTargetMessageId={activeConversationSearchMatch?.messageId}
                 isStreamingTurn={isStreaming && isLastTurn}
                 hasRunningSubagents={turnHasRunningSubagents}
-                streamInterruptedErrorMessageId={streamInterruptedErrorMessageId}
-                onContinueAfterStreamInterruption={handleContinueAfterStreamInterruption}
+                continuationMessageId={continuationMessageId}
+                onContinueGeneration={handleContinueGeneration}
                 hideRecoveryErrorMessages={recoveryPresentation.hasAnyRecovery}
               />
               {showWorkbench && (

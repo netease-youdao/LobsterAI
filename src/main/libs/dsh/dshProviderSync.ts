@@ -37,8 +37,9 @@ import type {
   DshHostProviderModelSpec,
   DshHostProviderSpec,
 } from './dshHostManager';
+import { DSH_DEEPSEEK_DEFAULT_MAX_TOKENS, isDshPlanDeepSeek } from './dshPlanDeepSeek';
 
-// Output cap for LobsterAI plan models whose server metadata carries no maxTokens.
+// Fallback for plan models without a route-specific default or server cap.
 // Plan models are reasoning-capable, so thinking counts against this budget.
 const LOBSTERAI_SERVER_DEFAULT_MODEL_MAX_TOKENS = 32_768;
 // Safe single-turn default output cap for Kimi K3 (matches K3 official API default
@@ -485,21 +486,27 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
         const rawMaxTokens = isPositiveModelLimit(m.maxTokens)
           ? m.maxTokens
           : profileDef?.maxTokens;
-        const fallbackPlanMaxTokens = isLobsterPlanProvider && rawMaxTokens === undefined
-          ? (contextWindow && contextWindow > 0
-            ? Math.min(LOBSTERAI_SERVER_DEFAULT_MODEL_MAX_TOKENS, contextWindow)
-            : LOBSTERAI_SERVER_DEFAULT_MODEL_MAX_TOKENS)
-          : undefined;
-        const maxTokens = clampModelMaxTokens(rawMaxTokens ?? fallbackPlanMaxTokens, contextWindow);
-        const defaultMaxTokens = runtimeProfile === ModelRuntimeProfile.MoonshotKimiK3
-          ? Math.min(
+        const nativeOutputLimit = isLobsterPlanProxy && !runtimeProfile
+          && modelApi === OpenClawApi.OpenAICompletions && isDshPlanDeepSeek(providerId, modelId);
+        const planDefault = nativeOutputLimit
+          ? DSH_DEEPSEEK_DEFAULT_MAX_TOKENS
+          : LOBSTERAI_SERVER_DEFAULT_MODEL_MAX_TOKENS;
+        const maxTokens = clampModelMaxTokens(
+          rawMaxTokens ?? (isLobsterPlanProvider ? planDefault : undefined), contextWindow,
+        );
+        let defaultMaxTokens: number | undefined;
+        if (nativeOutputLimit && maxTokens !== undefined) {
+          // Explicit defaults bypass the bridge's generic 131,072 safety cap.
+          defaultMaxTokens = Math.min(maxTokens, planDefault);
+        } else if (runtimeProfile === ModelRuntimeProfile.MoonshotKimiK3) {
+          defaultMaxTokens = Math.min(
             KIMI_K3_DEFAULT_REQUEST_MAX_TOKENS,
             ...(maxTokens !== undefined ? [maxTokens] : []),
             contextWindow && contextWindow > 0
               ? Math.max(1, Math.floor(contextWindow / 2))
               : KIMI_K3_DEFAULT_REQUEST_MAX_TOKENS,
-          )
-          : undefined;
+          );
+        }
 
         const baseThinkingLevelMap = profileDef
           ? { ...profileDef.thinkingLevelMap }
@@ -512,6 +519,7 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
         const customParams = sanitizeModelCustomParams(m.customParams, runtimeProfile);
 
         const modelCompat: Record<string, unknown> = {
+          ...(nativeOutputLimit ? { maxTokensField: 'max_tokens' } : {}),
           ...(m.compat ?? {}),
         };
         if (profileDef) {
@@ -550,6 +558,7 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
           ...(m.contextWindowDefault ? { contextWindowDefault: m.contextWindowDefault } : {}),
           ...(maxTokens !== undefined ? { maxTokens } : {}),
           ...(defaultMaxTokens !== undefined ? { defaultMaxTokens } : {}),
+          ...(nativeOutputLimit ? { nativeOutputLimit } : {}),
           input: supportsImage ? ['text', 'image'] : ['text'],
           reasoning,
           ...(thinkingLevelMap ? { thinkingLevelMap } : {}),

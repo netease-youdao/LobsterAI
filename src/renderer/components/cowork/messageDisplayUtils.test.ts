@@ -4,6 +4,7 @@ import {
   ContextCompactionMode,
   ContextCompactionStatus,
   CoworkSystemMessageKind,
+  MODEL_STREAM_INTERRUPTED_ERROR_METADATA_KEY,
   ModelReconnectStatus,
 } from '../../../common/coworkSystemMessages';
 import { CoworkTurnUsageStatus, TurnUsageModelType } from '../../../shared/cowork/llmTurnUsage';
@@ -46,6 +47,7 @@ import {
   getToolResultDisplay,
   getTurnActivityFingerprint,
   getTurnAnswerStartIndex,
+  getTurnContinuationMessageId,
   getTurnEndTimestamp,
   getTurnMessageIds,
   getTurnReplyMessageIds,
@@ -501,6 +503,25 @@ const reconnectMessage = (status: ModelReconnectStatus, attempt = 2): CoworkMess
   content: 'Reconnecting',
   timestamp: 0,
   metadata: { kind: CoworkSystemMessageKind.ModelReconnect, status, attempt, maxAttempts: 5 },
+});
+
+test('an output limit remains visible after thinking and only offers continuation at the session tail', () => {
+  const notice: CoworkMessage = {
+    id: 'limit', type: 'system', content: 'Output limit reached', timestamp: 1,
+    metadata: { kind: CoworkSystemMessageKind.OutputLimit },
+  };
+  const chunks = chunkConsolidatedItemsForDisplay([
+    activityThinkingItem('thinking'), { type: 'system', message: notice },
+  ]);
+  expect(chunks[getTurnAnswerStartIndex(chunks)]).toMatchObject({ kind: 'item', index: 1 });
+  expect(getTurnContinuationMessageId({ messages: [notice] })).toBe(notice.id);
+  expect(getTurnContinuationMessageId({ messages: [notice], totalMessages: 2 })).toBeNull();
+  expect(getTurnContinuationMessageId({ messages: [notice], messagesOffset: 1, totalMessages: 2 })).toBe(notice.id);
+  expect(getTurnContinuationMessageId({ messages: [notice, { ...notice, id: 'next', type: 'user' }] })).toBeNull();
+  expect(getTurnContinuationMessageId({ messages: [reconnectMessage(ModelReconnectStatus.Failed)] })).toBeNull();
+  expect(getTurnContinuationMessageId({ messages: [
+    { ...notice, id: 'dropped', metadata: { [MODEL_STREAM_INTERRUPTED_ERROR_METADATA_KEY]: true } },
+  ] })).toBe('dropped');
 });
 
 test('a reconnect row folds into the process instead of the answer', () => {

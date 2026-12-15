@@ -7,6 +7,7 @@ import {
   ContextCompactionStatus,
   CoworkSystemMessageKind,
   isInternalCompactionSystemText,
+  isModelStreamInterruptedError,
   ModelReconnectStatus,
 } from '../../../common/coworkSystemMessages';
 import { type CoworkTurnUsage, type CoworkTurnUsageAnchor, CoworkTurnUsageStatus, TurnUsageModelType } from '../../../shared/cowork/llmTurnUsage';
@@ -689,6 +690,20 @@ export const isSilentAssistantMessage = (message: CoworkMessage): boolean => (
 export const isModelReconnectMessage = (message: CoworkMessage): boolean => (
   message.type === 'system' && message.metadata?.kind === CoworkSystemMessageKind.ModelReconnect
 );
+
+/** Only a notice at the end of this session can resume generation. */
+export const getTurnContinuationMessageId = (session: {
+  messages: readonly CoworkMessage[];
+  messagesOffset?: number;
+  totalMessages?: number;
+}): string | null => {
+  const last = session.messages[session.messages.length - 1];
+  if (last?.type !== 'system') return null;
+  if (isModelStreamInterruptedError(last.metadata)) return last.id;
+  if (last.metadata?.kind !== CoworkSystemMessageKind.OutputLimit) return null;
+  const end = (session.messagesOffset ?? 0) + session.messages.length;
+  return end < (session.totalMessages ?? end) ? null : last.id;
+};
 
 export const isContextCompactionMessage = (message: CoworkMessage): boolean => (
   message.type === 'system' && message.metadata?.kind === CoworkSystemMessageKind.ContextCompaction
