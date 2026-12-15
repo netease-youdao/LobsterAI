@@ -1,6 +1,6 @@
-import { Audience, designId, Theme } from './designIds';
+import { Audience, designId, Theme, VisualStyle } from './designIds';
 
-export { Audience, designId };
+export { Audience, designId, VisualStyle };
 
 function scene(zh: string, en: string, story: string, guide: string, accent: string, example: string) {
   return { title: { zh, en }, guide: { zh: story, en: guide }, accent, example };
@@ -20,40 +20,178 @@ export const scenarios = {
   [Audience.Public]: scene('政务与正式汇报', 'Public sector', '交代政策依据、执行范围、阶段进展、问题和责任分工，注明文件出处与有效期。', 'Cite the basis and dates, scope, progress, open issues and responsibilities.', '852937', '专项工作汇报'),
   [Audience.Personal]: scene('述职与职业发展', 'Career review', '区分个人贡献与团队成果，用前后对比、案例、复盘和下一阶段目标说明成长。', 'Separate personal contributions from team results. Show outcomes, a case, learning and next goals.', '005D78', '年度述职'),
 } as const;
-export const directions = {
-  [Theme.Brief]: { zh: '简明数据', en: 'Data brief' },
-  [Theme.Story]: { zh: '现场叙事', en: 'Live story' },
-  [Theme.Lesson]: { zh: '图解说明', en: 'Illustrated guide' },
+
+export const scenarioThemes: Record<Audience, Theme> = {
+  [Audience.Management]: Theme.Brief,
+  [Audience.Product]: Theme.Brief,
+  [Audience.Sales]: Theme.Story,
+  [Audience.Engineering]: Theme.Brief,
+  [Audience.Finance]: Theme.Brief,
+  [Audience.Teaching]: Theme.Lesson,
+  [Audience.Training]: Theme.Lesson,
+  [Audience.Research]: Theme.Brief,
+  [Audience.Conference]: Theme.Story,
+  [Audience.Marketing]: Theme.Story,
+  [Audience.Public]: Theme.Brief,
+  [Audience.Personal]: Theme.Brief,
+};
+
+export const scenarioDefaultStyle: Record<Audience, VisualStyle> = {
+  [Audience.Management]: VisualStyle.Professional,
+  [Audience.Product]: VisualStyle.Minimal,
+  [Audience.Sales]: VisualStyle.Creative,
+  [Audience.Engineering]: VisualStyle.Professional,
+  [Audience.Finance]: VisualStyle.Professional,
+  [Audience.Teaching]: VisualStyle.Playful,
+  [Audience.Training]: VisualStyle.Playful,
+  [Audience.Research]: VisualStyle.Professional,
+  [Audience.Conference]: VisualStyle.Creative,
+  [Audience.Marketing]: VisualStyle.Creative,
+  [Audience.Public]: VisualStyle.Professional,
+  [Audience.Personal]: VisualStyle.Professional,
+};
+
+export const visualStyles: Record<VisualStyle, { zh: string; en: string; guide: { zh: string; en: string } }> = {
+  [VisualStyle.Professional]: {
+    zh: '专业稳重', en: 'Professional',
+    guide: {
+      zh: '深色稳重封面配浅色正页，层次清晰、克制严谨，突出核心结论与数据图表。',
+      en: 'Authoritative dark cover with crisp light slides, disciplined hierarchy, and clear data takeaways.',
+    },
+  },
+  [VisualStyle.Creative]: {
+    zh: '创意表现', en: 'Creative',
+    guide: {
+      zh: '强对比舞台感与暖调高表现力配色，每页聚焦单一视觉焦点，善用大图与版面节奏。',
+      en: 'Bold high-contrast stage presence, warm editorial palette, expressive imagery, and one focal point per slide.',
+    },
+  },
+  [VisualStyle.Minimal]: {
+    zh: '极简留白', en: 'Minimal',
+    guide: {
+      zh: '纯白浅底、大量留白与克制单强调色，少装饰、重排版呼吸感，精简每页文字。',
+      en: 'Crisp white canvas, generous whitespace, restrained single-accent palette, minimal ornament, and concise copy.',
+    },
+  },
+  [VisualStyle.Playful]: {
+    zh: '活泼亲和', en: 'Playful',
+    guide: {
+      zh: '明快轻盈的浅色调与多彩点缀，亲和易读、结构直观，适合互动演示与轻松分享。',
+      en: 'Bright, approachable light palette with lively multi-tone accents and easy-to-scan visual cues.',
+    },
+  },
 };
 
 const blend = (color: string, base: string, amount: number) => [0, 2, 4].map(i =>
   Math.round(parseInt(color.slice(i, i + 2), 16) * amount + parseInt(base.slice(i, i + 2), 16) * (1 - amount))
     .toString(16).padStart(2, '0')).join('').toUpperCase();
 
-export const designs = Object.values(Audience).flatMap(role => Object.values(Theme).map(theme => ({
-  id: designId(role, theme), role, theme,
-  appearance: {
-    ink: blend(scenarios[role].accent, theme === Theme.Story ? '1C1016' : '051523', theme === Theme.Story ? 0.57 : 0.37),
-    muted: '445569', accent: scenarios[role].accent, highlight: 'EABF64',
-    paper: theme === Theme.Story ? 'FFF9EE' : blend(scenarios[role].accent, 'FFFFFF', theme === Theme.Lesson ? 0.04 : 0.02),
-    tint: theme === Theme.Story ? 'F6E5CC' : blend(scenarios[role].accent, 'FFFFFF', 0.11),
-    darkOpeners: theme !== Theme.Lesson, darkPhotos: theme === Theme.Story,
-    series: [scenarios[role].accent, '317296', '95570C'],
-  },
+function styleAppearance(accent: string, style: VisualStyle) {
+  if (style === VisualStyle.Professional) {
+    return {
+      ink: blend(accent, '0B1829', 0.16),
+      muted: '475569',
+      accent,
+      highlight: 'E8C46A',
+      paper: blend(accent, 'FFFFFF', 0.02),
+      tint: blend(accent, 'EEF2F6', 0.10),
+      darkOpeners: true,
+      darkPhotos: false,
+      series: [accent, '2B608A', '8F5B14'],
+    };
+  }
+  if (style === VisualStyle.Creative) {
+    return {
+      ink: blend(accent, '1E0E1F', 0.62),
+      muted: '574842',
+      accent,
+      highlight: 'FFCB5B',
+      paper: 'FFF8EE',
+      tint: 'F6E4C8',
+      darkOpeners: true,
+      darkPhotos: true,
+      series: [accent, 'C04A2B', '5E4994'],
+    };
+  }
+  if (style === VisualStyle.Minimal) {
+    return {
+      ink: blend(accent, '111827', 0.06),
+      muted: '525B68',
+      accent,
+      highlight: 'E2C26B',
+      paper: 'FFFFFF',
+      tint: 'F1F5F9',
+      darkOpeners: false,
+      darkPhotos: false,
+      series: [accent, '475569', '7B6542'],
+    };
+  }
+  return {
+    ink: blend(accent, '1E1B4B', 0.28),
+    muted: '4B5563',
+    accent,
+    highlight: 'F6C945',
+    paper: 'FFFDF7',
+    tint: 'FDEFD2',
+    darkOpeners: false,
+    darkPhotos: false,
+    series: [accent, '0F766E', 'C2590A'],
+  };
+}
+
+export const designs = Object.values(Audience).flatMap(role => Object.values(VisualStyle).map(style => ({
+  id: designId(role, style),
+  role,
+  style,
+  theme: scenarioThemes[role],
+  appearance: styleAppearance(scenarios[role].accent, style),
 })));
 
-export function scenarioInstructions(role: Audience | undefined, theme: Theme | undefined, constrained: boolean, locale: 'zh' | 'en') {
-  if (!role) return '';
+export type DesignPreset = typeof designs[number];
+
+const legacyThemeStyle: Record<Theme, VisualStyle> = {
+  [Theme.Brief]: VisualStyle.Professional,
+  [Theme.Story]: VisualStyle.Creative,
+  [Theme.Lesson]: VisualStyle.Playful,
+};
+
+const legacyDesigns: DesignPreset[] = Object.values(Audience).flatMap(role => Object.values(Theme).map(theme => {
+  const style = legacyThemeStyle[theme];
+  return {
+    id: designId(role, theme),
+    role,
+    style,
+    theme,
+    appearance: styleAppearance(scenarios[role].accent, style),
+  };
+}));
+
+const designsById = new Map<string, DesignPreset>([...designs, ...legacyDesigns].map(item => [item.id, item]));
+
+export function findDesign(id: string | undefined): DesignPreset | undefined {
+  return id ? designsById.get(id) : undefined;
+}
+
+export function scenarioInstructions(role: Audience | undefined, style: VisualStyle | undefined, constrained: boolean, locale: 'zh' | 'en') {
+  if (!role) {
+    if (!style || constrained) return '';
+    const roles = Object.values(Audience).join(', ');
+    const spec = visualStyles[style];
+    return locale === 'zh'
+      ? '采用「' + spec.zh + '」风格（' + spec.guide.zh + '），原生计划使用 design="<场景>.' + style + '"，<场景> 按本次材料从 ' + roles + ' 中选择。根据本次材料选页，不引入示例事实。'
+      : 'Use the ' + spec.en + ' style (' + spec.guide.en + ') with design="<scenario>.' + style + '" in the native plan, choosing the scenario from ' + roles + ' that fits this brief. Select slides from this brief only.';
+  }
   const s = scenarios[role];
   const lines = [s.guide[locale]];
   if (constrained) lines.push(locale === 'zh'
     ? '只在允许编辑的内容区组织表达，保留本次模板的固定对象、母版、页序和必要署名。无法兼容时说明冲突。'
     : 'Use editable regions only. Keep required artwork, masters, order and credits. Explain conflicts.');
-  else if (theme) {
-    const id = designId(role, theme);
+  else if (style) {
+    const id = designId(role, style);
+    const spec = visualStyles[style];
     lines.push(locale === 'zh'
-      ? '采用「' + s.title.zh + ' · ' + directions[theme].zh + '」设计，原生计划使用 design="' + id + '"。根据本次材料选页，不引入示例事实。'
-      : 'Use ' + s.title.en + ' · ' + directions[theme].en + ' with design="' + id + '" in the native plan. Select slides from this brief only.');
+      ? '采用「' + s.title.zh + ' · ' + spec.zh + '」风格（' + spec.guide.zh + '），原生计划使用 design="' + id + '"。根据本次材料选页，不引入示例事实。'
+      : 'Use ' + s.title.en + ' · ' + spec.en + ' (' + spec.guide.en + ') with design="' + id + '" in the native plan. Select slides from this brief only.');
   }
   return lines.join('\n');
 }

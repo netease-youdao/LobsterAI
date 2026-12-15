@@ -13,7 +13,7 @@ import { digest, inspectTemplate, requireTemplateCanvas } from '../scripts/pptx/
 import { testNativeEdits } from '../scripts/pptx/verify';
 import { slideRefs } from '../src/renderer/services/office/slides/slidesDeck';
 import { create, descendants, el, remove } from '../src/renderer/services/office/slides/slidesXml';
-import { designs } from '../src/shared/pptCreation/scenarios';
+import { designs, findDesign } from '../src/shared/pptCreation/scenarios';
 
 const title = '新展览';
 const old = '旧客户编号XZ-007';
@@ -94,8 +94,8 @@ test('unsupported canvases and external sources require review', async () => {
   expect(() => requireTemplateCanvas(input)).toThrow(/External/);
 });
 
-test('all 36 choices support explicit sample creation, content-free style reuse and independent real plans', () => {
-  expect(new Set(designs.map(d => d.id)).size).toBe(36);
+test('all 48 style choices and legacy design ids support explicit sample creation, content-free style reuse and independent real plans', () => {
+  expect(new Set(designs.map(d => d.id)).size).toBe(48);
   for (const d of designs) {
     const recipe = { recipe: CollectionRecipe, design: d.id };
     const plan = preparePlan(expandRecipe(recipe));
@@ -111,6 +111,13 @@ test('all 36 choices support explicit sample creation, content-free style reuse 
     expect(JSON.stringify(style)).not.toContain(title);
     expect(() => applyStyle(real, style)).toThrow(/design/);
     expect(() => preparePlan({ ...real, appearance: d.appearance })).toThrow(/design/);
+  }
+  for (const legacyId of ['management.brief', 'conference.story', 'training.lesson']) {
+    const legacy = findDesign(legacyId);
+    expect(legacy).toBeDefined();
+    const real = { title, design: legacyId, pages: [cover] };
+    const style = exportStyle(real);
+    expect(preparePlan(applyStyle({ title, pages: [cover] }, style)).design).toBe(legacyId);
   }
   expect(() => collectionPlan({ recipe: CollectionRecipe, design: 'fake' })).toThrow();
 });

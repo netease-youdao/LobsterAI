@@ -4,7 +4,7 @@ import { NATIVE_SLIDE_LIMIT, PptDelivery } from '../../src/shared/pptCreation/au
 import {
   directMetric, evaluateMetricSet, formatMetrics, type MetricCatalog, MetricLanguage, MetricOp, metricTokens, validMetricKey, validMetricNumber,
 } from '../../src/shared/pptCreation/metrics';
-import { designs } from '../../src/shared/pptCreation/scenarios';
+import { findDesign } from '../../src/shared/pptCreation/scenarios';
 import { appearance, Arrangement, ChartType, ColumnRole, Kind, Theme } from '../../src/shared/pptCreation/style';
 import { brief, checklist, claims, evidence, rights, verifyCoverage } from './evidence';
 import { PageRole, reviewNarrative, validateFlow, validateOrder } from './narrative';
@@ -120,7 +120,7 @@ function paginate(plan: Plan, capacity?: TableCapacity) {
 
 export function resolveDesign(plan: Plan, template = false): Plan {
   if (plan.design === undefined) return plan;
-  const design = designs.find(d => d.id === plan.design);
+  const design = findDesign(plan.design);
   if (!design || template || plan.appearance) throw new Error('Choose one valid design, appearance or template.');
   return { ...plan, theme: design.theme, appearance: appearance.parse(design.appearance) };
 }

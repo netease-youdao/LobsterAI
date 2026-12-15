@@ -2,8 +2,7 @@ import { expect, test } from 'vitest';
 
 import { PptWorkflow as W } from '../../shared/pptCreation/constants';
 import { MaterialRole as R, validMaterialUses } from '../../shared/pptCreation/materials';
-import { Audience, scenarioInstructions } from '../../shared/pptCreation/scenarios';
-import { Theme } from '../../shared/pptCreation/style';
+import { Audience, scenarioInstructions, VisualStyle } from '../../shared/pptCreation/scenarios';
 import { oneTimeUpload, resolveTemplate, TemplateSelection as T } from './pptTemplateSelection';
 
 const library = { pinned: 'v1', revisions: [], team: false, canPublish: false };
@@ -30,8 +29,17 @@ test('one-off template use never turns an original or content file into a templa
 });
 
 test('a conference template locks its own design while retaining the speaking brief', () => {
-  const guided = scenarioInstructions(Audience.Conference, Theme.Story, true, 'zh');
+  const guided = scenarioInstructions(Audience.Conference, VisualStyle.Creative, true, 'zh');
   expect(guided).toContain('署名');
   expect(guided).not.toContain('design=');
-  expect(scenarioInstructions(Audience.Training, Theme.Lesson, false, 'en')).toContain('training.lesson');
+  expect(scenarioInstructions(Audience.Training, VisualStyle.Playful, false, 'en')).toContain('training.playful');
+});
+
+test('a style without a scenario lets the model pick a valid scenario for that style', () => {
+  const zh = scenarioInstructions(undefined, VisualStyle.Minimal, false, 'zh');
+  expect(zh).toContain('design="<场景>.minimal"');
+  expect(zh).toContain(Audience.Engineering);
+  expect(scenarioInstructions(undefined, VisualStyle.Creative, false, 'en')).toContain('design="<scenario>.creative"');
+  expect(scenarioInstructions(undefined, VisualStyle.Creative, true, 'zh')).toBe('');
+  expect(scenarioInstructions(undefined, undefined, false, 'zh')).toBe('');
 });

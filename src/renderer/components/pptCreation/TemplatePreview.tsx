@@ -1,6 +1,7 @@
 import '../artifacts/renderers/office/slides/slidesEditor.css';
 
-import { useEffect, useRef, useState } from 'react';
+import { ChevronLeftIcon, ChevronRightIcon } from '@heroicons/react/24/outline';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 
 import { SLIDES_PACKAGE_LIMITS } from '../../../shared/office/slides/slidesFile';
 import { i18nService } from '../../services/i18n';
@@ -10,11 +11,22 @@ import { SlidesPackage } from '../../services/office/slides/slidesPackage';
 import { renderSlide } from '../../services/office/slides/slidesRender';
 import { browserXmlCodec } from '../../services/office/slides/slidesXml';
 
-export default function TemplatePreview({ data }: { data: string }) {
+export default function TemplatePreview({
+  data,
+  toolbarRight,
+}: {
+  data: string;
+  toolbarRight?: ReactNode;
+}) {
   const ref = useRef<HTMLDivElement>(null);
   const [page, move] = useState(0);
   const [count, setCount] = useState(0);
   const t = (key: string) => i18nService.t(key);
+
+  useEffect(() => {
+    move(0);
+  }, [data]);
+
   useEffect(() => {
     const node = ref.current;
     if (!node) return;
@@ -23,15 +35,18 @@ export default function TemplatePreview({ data }: { data: string }) {
     try {
       const pkg = SlidesPackage.open(Uint8Array.from(atob(data), c => c.charCodeAt(0)), browserXmlCodec, SLIDES_PACKAGE_LIMITS.maxExpandedBytes);
       const refs = slideRefs(pkg).filter(r => !r.hidden);
-      const view = buildSlideView(pkg, refs[page].part);
+      const safePage = Math.min(page, Math.max(refs.length - 1, 0));
+      const view = buildSlideView(pkg, refs[safePage].part);
       const slide = renderSlide(view, {
-        editing: false, image(part) {
+        editing: false,
+        image(part) {
           if (!/\.(png|jpe?g|gif|webp)$/i.test(part)) return;
           const bytes = pkg.bytes(part);
           if (!bytes) return;
           if (!urls.has(part)) urls.set(part, URL.createObjectURL(new Blob([new Uint8Array(bytes)])));
           return urls.get(part);
-        }, labels: { titlePrompt: '', subtitlePrompt: '', diagram: '', chart: '', textPrompt: '', object: '', picture: '', series: '' },
+        },
+        labels: { titlePrompt: '', subtitlePrompt: '', diagram: '', chart: '', textPrompt: '', object: '', picture: '', series: '' },
       });
       slide.style.transformOrigin = 'top left';
       slide.style.pointerEvents = 'none';
@@ -49,12 +64,79 @@ export default function TemplatePreview({ data }: { data: string }) {
       urls.forEach(url => URL.revokeObjectURL(url));
     };
   }, [data, page]);
-  return <div>
-    <div ref={ref} className="relative isolate w-full overflow-hidden rounded-lg border border-border bg-white" aria-label={t('pptFilePreview')} />
-    {count < 0 ? <p role="alert">{t('pptFileError')}</p> : <div className="mt-1 flex items-center justify-between text-xs">
-      <button type="button" disabled={!page} className="p-1 text-primary disabled:opacity-40" onClick={() => move(page - 1)}>{t('pptPreviousPage')}</button>
-      <span>{page + 1} / {count}</span>
-      <button type="button" disabled={page + 1 >= count} className="p-1 text-primary disabled:opacity-40" onClick={() => move(page + 1)}>{t('pptNextPage')}</button>
-    </div>}
-  </div>;
+
+  const canPrev = page > 0;
+  const canNext = count > 0 && page + 1 < count;
+
+  return (
+    <div>
+      <div className="group/preview relative">
+        <div
+          ref={ref}
+          className="relative isolate w-full overflow-hidden rounded-xl border border-border/80 bg-white shadow-card"
+          aria-label={t('pptFilePreview')}
+        />
+        {count > 1 && (
+          <>
+            <button
+              type="button"
+              disabled={!canPrev}
+              aria-label={t('pptPreviousPage')}
+              onClick={() => move(prev => Math.max(prev - 1, 0))}
+              className="absolute left-2 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full border border-border/80 bg-surface/90 text-foreground/80 shadow-card backdrop-blur-sm transition-all hover:bg-surface hover:text-primary disabled:pointer-events-none disabled:opacity-0"
+            >
+              <ChevronLeftIcon aria-hidden="true" className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              disabled={!canNext}
+              aria-label={t('pptNextPage')}
+              onClick={() => move(prev => Math.min(prev + 1, count - 1))}
+              className="absolute right-2 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full border border-border/80 bg-surface/90 text-foreground/80 shadow-card backdrop-blur-sm transition-all hover:bg-surface hover:text-primary disabled:pointer-events-none disabled:opacity-0"
+            >
+              <ChevronRightIcon aria-hidden="true" className="h-4 w-4" />
+            </button>
+          </>
+        )}
+      </div>
+      {count < 0 ? (
+        <p role="alert" className="mt-2 rounded-lg bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
+          {t('pptFileError')}
+        </p>
+      ) : (
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+          {toolbarRight ? (
+            <>
+              <span className="tabular-nums text-secondary">
+                {count > 0 ? `${page + 1} / ${t('pptCreationPages').replace('{count}', String(count))}` : '—'}
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">{toolbarRight}</div>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                disabled={!canPrev}
+                className="rounded-md px-1.5 py-0.5 text-primary transition-colors hover:bg-primary-muted/60 disabled:opacity-40"
+                onClick={() => move(prev => Math.max(prev - 1, 0))}
+              >
+                {t('pptPreviousPage')}
+              </button>
+              <span className="tabular-nums text-secondary">
+                {count > 0 ? `${page + 1} / ${count}` : '—'}
+              </span>
+              <button
+                type="button"
+                disabled={!canNext}
+                className="rounded-md px-1.5 py-0.5 text-primary transition-colors hover:bg-primary-muted/60 disabled:opacity-40"
+                onClick={() => move(prev => Math.min(prev + 1, count - 1))}
+              >
+                {t('pptNextPage')}
+              </button>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }

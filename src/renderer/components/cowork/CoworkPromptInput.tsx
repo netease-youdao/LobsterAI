@@ -457,7 +457,7 @@ const AgentContextAvatar: React.FC<{ agent: AgentPickerOption; className?: strin
 
 export interface CoworkPromptInputRef {
   /** 设置输入框值 */
-  setValue: (value: string, inputSource?: 'template') => void;
+  setValue: (value: string, inputSource?: 'template', selectRange?: { start: number; end: number }) => void;
   /** 设置图片附件（用于重新编辑消息时还原图片） */
   setImageAttachments: (images: CoworkImageAttachment[]) => void;
   /** 设置选中的 assistant 文本片段（用于重新编辑消息时还原上下文） */
@@ -531,6 +531,8 @@ interface CoworkPromptInputProps {
    * to the input box.
    */
   enablePageFileDrop?: boolean;
+  /** Optional compact header slot rendered above attachments inside the composer box. */
+  topSlot?: React.ReactNode;
 }
 
 const EMPTY_ATTACHMENTS: CoworkAttachment[] = [];
@@ -575,6 +577,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       onLoginPromptVisibilityChange,
       narrow = false,
       enablePageFileDrop = false,
+      topSlot,
       analyticsSurface,
     } = props;
     const dispatch = useDispatch<AppDispatch>();
@@ -730,7 +733,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
 
   // 暴露方法给父组件
   React.useImperativeHandle(ref, () => ({
-    setValue: (newValue: string, inputSource?: 'template') => {
+    setValue: (newValue: string, inputSource?: 'template', selectRange?: { start: number; end: number }) => {
       setValue(newValue);
       if (inputSource) {
         inputSourceOverrideRef.current = inputSource;
@@ -739,12 +742,15 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       }
       // Height sync happens in the auto-resize effect after re-render.
       if (inputSource === 'template') {
-        // Anchor the filled template at its start so it reads top-down — the
-        // controlled value swap otherwise leaves the caret/scroll at the end.
+        // Anchor the filled template at its start (or select a placeholder range).
         requestAnimationFrame(() => {
           const textarea = textareaRef.current;
           if (!textarea) return;
-          textarea.setSelectionRange(0, 0);
+          if (selectRange) {
+            textarea.setSelectionRange(selectRange.start, selectRange.end);
+          } else {
+            textarea.setSelectionRange(0, 0);
+          }
           textarea.scrollTop = 0;
         });
       }
@@ -4185,6 +4191,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                   ? 'relative z-10 rounded-t-2xl'
                   : 'relative z-10 -mx-px -mb-px rounded-[23px] border border-border bg-surface'}
               >
+              {topSlot && <div className={isCompact ? 'px-3 pt-2' : 'px-4 pt-2.5'}>{topSlot}</div>}
               {largeAttachmentPreview}
               {selectedTextSnippetPreview}
               {browserAnnotationPreview}
@@ -4252,6 +4259,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
             </>
           ) : (
             <>
+              {topSlot && <div className={isCompact ? 'px-3 pt-2' : 'px-4 pt-2.5'}>{topSlot}</div>}
               {largeAttachmentPreview}
               {selectedTextSnippetPreview}
               {browserAnnotationPreview}
