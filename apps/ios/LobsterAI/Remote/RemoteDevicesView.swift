@@ -987,6 +987,12 @@ final class RemoteDevicesViewModel: ObservableObject {
             || confirmedDisconnections[device.deviceId] != nil
     }
 
+    var deviceListItems: [RemoteDeviceListItem] {
+        RemoteDeviceListItem.ordered(devices.map { device in
+            RemoteDeviceListItem(device: device, state: presentationState(for: device))
+        })
+    }
+
     func presentationState(for device: RemoteDesktopDevice) -> RemoteDesktopPresentationState {
         if isConnectionRemoved(for: device) {
             return .blocked(L10n.text("devices.connection.removed"))
@@ -1400,10 +1406,11 @@ struct RemoteDevicesView: View {
             }
             .padding(.horizontal, 2)
 
-            ForEach(viewModel.devices) { device in
+            ForEach(viewModel.deviceListItems) { item in
+                let device = item.device
                 RemoteDeviceRow(
                     device: device,
-                    state: viewModel.presentationState(for: device),
+                    state: item.state,
                     connection: viewModel.connection(for: device),
                     isConnectionRemoved: viewModel.isConnectionRemoved(for: device),
                     isSelected: isActiveDevice(device),
