@@ -9,6 +9,7 @@ export const RemoteWorkerFile = {
   Network: 'remoteNetworkWorker.js',
   DisplayHealth: 'remoteDisplayHealthWorker.js',
   DisplaySupervisor: 'remoteDisplaySupervisorWorker.js',
+  ProcessSupervisor: 'remoteProcessSupervisorWorker.cjs',
   SecurityJournal: 'remoteSecurityJournalWorker.js',
   ImportSnapshot: 'remoteImportSnapshotWorker.js',
   HistoryGuard: 'remoteHistoryGuardWorker.cjs',

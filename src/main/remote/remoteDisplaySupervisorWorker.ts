@@ -15,6 +15,7 @@ export type DisplayResponse = { workerPid: number } | { jobId: string; result: u
 // Windows can block synchronously in fork or kill. Only this thread owns the OS
 // process. It starts with no account, database or task input and never opens SQLite.
 const port = parentPort!;
+const PIPE_DRAIN_MS = 250;
 const child = forkRemoteHistoryChild(remoteWorkerPath(RemoteWorkerFile.DisplayHealth),
   remoteWorkerPath(RemoteWorkerFile.HistoryGuard), 96);
 let active: DisplayRequest | undefined;
@@ -29,6 +30,13 @@ function stop(): void {
 }
 
 child.on('error', stop);
+child.once('exit', () => {
+  stopping = true;
+  clearTimeout(deadlineTimer);
+  // A sibling process can hold an inherited pipe open on Windows. Only
+  // after confirmed child exit may the dedicated thread abandon the pipe.
+  setTimeout(() => process.exit(0), PIPE_DRAIN_MS).unref();
+});
 child.once('close', () => {
   clearTimeout(deadlineTimer);
   port.close();

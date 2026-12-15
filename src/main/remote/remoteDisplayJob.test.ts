@@ -20,7 +20,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function fixture(delayMs = 0, timeoutMs = 1500) {
+async function fixture(delayMs = 0, timeoutMs = 1500, holdPipe = false) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'display-job-'));
   const supervisor = path.join(dir, RemoteWorkerFile.DisplaySupervisor);
   const job = new RemoteDisplayJob(supervisor, timeoutMs);
@@ -35,7 +35,19 @@ async function fixture(delayMs = 0, timeoutMs = 1500) {
       cp.fork = (...args) => {
         require('fs').appendFileSync(__dirname + '/starts', '1');
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${delayMs});
-        return original(...args);
+        const child = original(...args);
+        if (${holdPipe}) {
+          const emit = child.emit.bind(child);
+          child.emit = (event, ...args) => {
+            if (event !== 'close') return emit(event, ...args);
+            setTimeout(() => {
+              require('fs').appendFileSync(__dirname + '/starts', 'late');
+              emit(event, ...args);
+            }, 3000);
+            return true;
+          };
+        }
+        return child;
       };
     ` },
   });
@@ -59,6 +71,15 @@ async function fixture(delayMs = 0, timeoutMs = 1500) {
 }
 
 describe('remote display process supervision', () => {
+  it('releases an exited display worker without waiting for a sibling to close its pipe', async () => {
+    const f = await fixture(0, 5000, true);
+    const result = await f.run('first') as unknown as { pid: number };
+    expect(result.pid).toBeGreaterThan(0);
+    await f.job.dispose();
+    expect(() => process.kill(result.pid, 0)).toThrow();
+    expect(f.starts()).toBe(1);
+  });
+
   it('times out during fork without blocking timers or submitting stale input, then reuses the warm child', async () => {
     const f = await fixture(1200, 450);
     let ticks = 0;

@@ -43,6 +43,8 @@ const SkinPresentationScope: React.FC<SkinPresentationScopeProps> = ({
     <div
       {...props}
       data-skin-presentation={presentation?.mode}
+      data-skin-software-compositing={presentation ? activeSkin?.softwareCompositing : undefined}
+      data-skin-static-particles={presentation ? activeSkin?.staticParticles : undefined}
       data-skin-backdrop-visibility={presentation ? resolveSkinBackdropVisibility(presentation) : undefined}
       style={presentation ? { ...style, ...buildSkinPresentationStyle(presentation) } : style}
     >

@@ -297,5 +297,7 @@ process.on('message', (message: any) => {
     } catch { closeSocket(1006, RemoteSocketCloseReason.SendFailed, false); }
   }
 });
-const alive = setInterval(() => { emit({ type: Message.Alive, rss: process.memoryUsage().rss }); }, 1000);
+const heartbeat = (): void => { emit({ type: Message.Alive, rss: process.memoryUsage().rss }); };
+const alive = setInterval(heartbeat, 1000);
+heartbeat();
 process.on('disconnect', () => { clearInterval(alive); for (const request of requests.values()) request.controller.abort(); closeSocket(); process.exit(0); });

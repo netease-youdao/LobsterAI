@@ -1,8 +1,9 @@
 import Database from 'better-sqlite3';
 import { randomUUID } from 'crypto';
+import { build } from 'esbuild';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { activateLegacyTestTarget } from '../../../tests/helpers/remoteLegacyRegistration';
@@ -12,7 +13,7 @@ import { payloadHash, stableJson } from './canonical';
 import { RemoteApiError, RemoteBridge } from './remoteBridge';
 import { rememberRemoteDeletionAdoption } from './remoteDeletionSyncState';
 import { LEGACY_IMPORT_TAKEOVER_ARCHIVE_PREFIX } from './remoteImportSnapshots';
-import { projectLiveMessage } from './remoteLiveProjection';
+import { RemoteLiveProjectionJob } from './remoteLiveProjectionJob';
 import { RemoteStore } from './remoteStore';
 
 vi.mock('./remoteLogSink', () => ({ enqueueRemoteLog: vi.fn() }));
@@ -315,9 +316,23 @@ describe('persisted unallocated legacy import recovery', () => {
         sourceObjectRevision: body.sourceObjectRevision, state: 'accepted', projectionRevision: '1', committedSeq: '1' };
       return ordinary(...args);
     });
-    vi.spyOn(f.publisher.encoder, 'project').mockImplementation(async (db: any, input: any) => projectLiveMessage(db, input));
+    const worker = join(dirname(f.db.name), 'live-worker.cjs');
+    await build({ entryPoints: [join(__dirname, 'remoteLiveProjectionWorker.ts')], outfile: worker, bundle: true,
+      platform: 'node', format: 'cjs', logLevel: 'silent', plugins: [{ name: 'native-sqlite', setup(builder) {
+        builder.onResolve({ filter: /^better-sqlite3$/u }, () => ({ path: require.resolve('better-sqlite3'), external: true }));
+      } }] });
+    const encoder = new RemoteLiveProjectionJob(worker);
+    f.publisher.encoder = encoder;
+    const ready = deferred<void>();
+    vi.spyOn(f.publisher, 'rescheduleSoon').mockImplementation(delay => { if (delay === 0) ready.resolve(); });
     await f.recover();
-    await f.publisher.controls(f.context); await f.publisher.live(f.context);
+    await f.publisher.controls(f.context);
+    try {
+      await f.publisher.live(f.context);
+      expect(f.api.mock.calls.some(call => call[0] === '/sync/live-projections')).toBe(false);
+      await ready.promise;
+      await f.publisher.live(f.context);
+    } finally { await encoder.dispose(); }
     expect(f.publisher.ledger.session(f.context.scope, 'local')?.phase).toBe('active');
     const records = f.api.mock.calls.filter(call => /\/parts\/\d+$/u.test(String(call[0]))).flatMap(call => (call[2] as any).records);
     expect(records.some(record => record.eventType === 'run.updated' && record.payload.run.runId === 'completed-run'

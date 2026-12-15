@@ -19,6 +19,8 @@ import path from 'path';
 
 import { configureRemoteLogSink } from './remote/remoteLogSink';
 
+declare const __LOBSTERAI_BUILD_REVISION__: string;
+
 const LOG_RETENTION_DAYS = 7;
 const LOG_MAX_SIZE = 80 * 1024 * 1024; // 80 MB
 
@@ -97,6 +99,7 @@ export function initLogger(): void {
   // Log startup marker
   log.info('='.repeat(60));
   log.info(`LobsterAI started (${process.platform} ${process.arch})`);
+  log.info(`[Main] build revision=${typeof __LOBSTERAI_BUILD_REVISION__ === 'string' ? __LOBSTERAI_BUILD_REVISION__ : 'unknown'} electron=${process.versions.electron ?? 'unknown'}`);
   log.info('='.repeat(60));
 }
 

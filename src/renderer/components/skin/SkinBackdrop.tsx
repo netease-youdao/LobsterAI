@@ -34,6 +34,7 @@ const SkinBackdrop: React.FC<SkinBackdropProps> = ({ variant }) => {
     >
       <img
         src={assetUrl}
+        decoding="async"
         alt=""
         draggable={false}
         onError={() => setFailedUrl(assetUrl)}

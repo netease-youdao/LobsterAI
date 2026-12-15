@@ -7,6 +7,7 @@ import { payloadHash, stableJson } from './canonical';
 import { remoteDiagnostics } from './remoteDiagnostics';
 import { RemoteHistoryJob } from './remoteHistoryJob';
 import type { ProjectionWork } from './remoteProjectionWorker';
+import { startupHistoryDeferred } from './remoteStartup';
 import type { RemoteStore } from './remoteStore';
 import { archivedRemoteSyncReferences } from './remoteSyncTargetStore';
 import { SyncTelemetry } from './remoteSyncTelemetry';
@@ -45,7 +46,7 @@ export class RemoteProjectionCoordinator {
     await this.encoder.dispose();
   }
   flush(): Promise<void> {
-    if (this.closed) return Promise.resolve();
+    if (this.closed || startupHistoryDeferred()) return Promise.resolve();
     if (this.running) return this.running;
     const operation = this.once().finally(() => { if (this.running === operation) this.running = null; });
     this.running = operation; return operation;

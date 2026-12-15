@@ -2,6 +2,12 @@
   background-color: var(--lobster-skin-panel) !important;
 }
 
+/* Software compositing re-blurs the backdrop on each frame of interaction.
+   Keep the artwork, tint, shadows and particles. */
+[data-skin-presentation="immersive_shell"][data-skin-software-compositing="true"] {
+  --lobster-skin-backdrop-filter: none;
+}
+
 [data-skin-presentation="immersive_shell"][data-skin-settings="true"],
 [data-skin-presentation="immersive_shell"][data-skin-task-search="true"],
 [data-skin-presentation="immersive_shell"]
@@ -55,7 +61,7 @@
 [data-skin-presentation="immersive_shell"] [data-skin-update-overlay="true"] {
   --lobster-sidebar-bg: var(--lobster-skin-canvas);
   background-color: color-mix(in srgb, var(--lobster-skin-canvas) 92%, transparent);
-  backdrop-filter: blur(24px) saturate(1.1);
+  backdrop-filter: var(--lobster-skin-backdrop-filter, blur(24px) saturate(1.1));
 }
 
 [data-skin-presentation="immersive_shell"][data-skin-task-search="true"] {
@@ -107,7 +113,7 @@
     color-mix(in srgb, var(--lobster-skin-canvas) 10%, transparent) 76%,
     transparent 100%
   ) !important;
-  backdrop-filter: blur(14px) saturate(0.82);
+  backdrop-filter: var(--lobster-skin-backdrop-filter, blur(14px) saturate(0.82));
 }
 
 [data-skin-presentation="immersive_shell"] [data-skin-sidebar] {
@@ -169,7 +175,7 @@
   padding: 0.25rem 0.9rem;
   border-radius: 999px;
   background-color: color-mix(in srgb, var(--lobster-skin-canvas) 58%, transparent);
-  backdrop-filter: blur(10px) saturate(1.08);
+  backdrop-filter: var(--lobster-skin-backdrop-filter, blur(10px) saturate(1.08));
   text-shadow: 0 1px 12px color-mix(in srgb, var(--lobster-skin-canvas) 82%, transparent);
 }
 
@@ -180,7 +186,7 @@
 [data-skin-presentation="immersive_shell"] [data-skin-quick-actions] button,
 [data-skin-presentation="immersive_shell"] [data-skin-prompt-panel] button {
   box-shadow: 0 8px 22px color-mix(in srgb, var(--lobster-skin-canvas) 28%, transparent);
-  backdrop-filter: blur(8px) saturate(1.04);
+  backdrop-filter: var(--lobster-skin-backdrop-filter, blur(8px) saturate(1.04));
 }
 
 .skin-ambient-effects span {
@@ -206,6 +212,10 @@
 @keyframes lobster-skin-particle-pulse {
   0%, 100% { opacity: 0.24; transform: scale(0.85); }
   50% { opacity: 0.62; transform: scale(1.12); }
+}
+
+[data-skin-static-particles="true"] .skin-ambient-effects span {
+  animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
