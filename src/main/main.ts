@@ -155,6 +155,7 @@ import {
 import type { CoworkSessionFilterQuery, CoworkSessionListOptions } from '../shared/cowork/sessionFilter';
 import {
   CoworkSteerRejectReason,
+  type CoworkSteerRequest,
   CoworkSteerStatus,
 } from '../shared/cowork/steer';
 import { stripNullChars } from '../shared/cowork/text';
@@ -12255,7 +12256,7 @@ if (!gotTheLock) {
 
   ipcMain.handle(CoworkIpcChannel.SubmitSteer, async (
     _event,
-    options: { sessionId: string; text: string; clientSteerId: string },
+    options: CoworkSteerRequest,
   ) => {
     const clientSteerId = typeof options?.clientSteerId === 'string' && options.clientSteerId.trim()
       ? options.clientSteerId.trim()
@@ -12264,7 +12265,12 @@ if (!gotTheLock) {
       const requestAccountScope = getCurrentMediaAccountScope();
       const sessionId = typeof options?.sessionId === 'string' ? options.sessionId.trim() : '';
       const text = typeof options?.text === 'string' ? options.text.trim() : '';
-      if (!sessionId || !text) {
+      const selectedTextSnippets = normalizeSelectedTextSnippetsForIpc(options?.selectedTextSnippets);
+      const browserAnnotations = normalizeBrowserAnnotationBatches(options?.browserAnnotations);
+      const images = validateCoworkImageAttachmentsForRuntime(options?.imageAttachments);
+      if (images.ok === false) throw new Error(images.error);
+      if (!sessionId || !(text || options.imageAttachments?.length || options.stagedAttachments?.length
+        || selectedTextSnippets.length || browserAnnotations.length)) {
         return {
           success: false,
           status: CoworkSteerStatus.Rejected,
@@ -12339,10 +12345,18 @@ if (!gotTheLock) {
       }
 
       checkAccess();
+      const content = {
+        imageAttachments: getCoworkImageOriginals().retain(sessionId, options.imageAttachments),
+        stagedAttachments: options.stagedAttachments,
+        selectedTextSnippets,
+        browserAnnotations,
+      };
       const result = await runtime.submitSteer(sessionId, text, clientSteerId, {
+        content,
+        activeOnly: options.activeOnly,
         checkAccess,
         submitContinuation: async () => {
-          const submission = await submitContinue({ sessionId, prompt: text, submissionId: clientSteerId }, _event.sender.id);
+          const submission = await submitContinue({ ...content, sessionId, prompt: text, submissionId: clientSteerId }, _event.sender.id);
           if (!submission.success) throw new Error(submission.error || t('remoteExecutionFailed'));
         },
       });

@@ -13,7 +13,7 @@ import type { CoworkGoal } from '../../../shared/cowork/goal';
 import type { CoworkImageAttachmentPayload } from '../../../shared/cowork/imageAttachments';
 import type { CoworkMessageEditRequest, CoworkMessageVersionSwitchRequest } from '../../../shared/cowork/messageEdit';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
-import type { CoworkSteerResponse } from '../../../shared/cowork/steer';
+import type { CoworkSteerContent, CoworkSteerResponse } from '../../../shared/cowork/steer';
 import type { DshRemoteTurnUnknownReason, DshSessionIdleReason, RetainedImPlatform } from '../../../shared/dshEngine/hostConstants';
 import type {
   KitReference,
@@ -168,6 +168,8 @@ export type CoworkMediaAttachmentRef = {
 export type CoworkMediaSelection = MediaSelection;
 
 export interface CoworkSteerDispatch {
+  content?: CoworkSteerContent;
+  activeOnly?: boolean;
   checkAccess(): void;
   submitContinuation(): Promise<void>;
 }

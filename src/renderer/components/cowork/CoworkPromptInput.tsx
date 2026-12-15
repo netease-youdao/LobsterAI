@@ -50,6 +50,7 @@ import { isPlanImplementationApproval } from '../../../shared/cowork/planMode';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import {
   type CoworkPendingSteer,
+  CoworkSteerDelivery,
   CoworkSteerStatus,
 } from '../../../shared/cowork/steer';
 import { DEFAULT_DSH_AGENT_PRESET_ID } from '../../../shared/dshEngine/hostConstants';
@@ -101,6 +102,7 @@ import {
 import { setMediaPreference } from '../../services/mediaPreferences';
 import { modelPresetName } from '../../services/modelPresets';
 import { getOnboardingErrorCode, reportOnboardingAction } from '../../services/onboardingAnalytics';
+import { requiresNewTurn } from '../../services/queuedFollowUpSelection';
 import { resolveLocalizedText, skillService } from '../../services/skill';
 import { getDraftAnalytics } from '../../services/usageAnalytics';
 import { useMediaPreferences } from '../../services/useMediaPreferences';
@@ -1837,6 +1839,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           ? queuedCapabilities.resolvedKitCapabilities
           : undefined,
         mediaSelection: queuedMediaSelection,
+        hasMediaReferences: queuedReferenceCount > 0,
         status: CoworkSteerStatus.Pending,
         createdAt: now,
         updatedAt: now,
@@ -3598,23 +3601,21 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     }
   };
 
+  const queueSending = pendingSteers.some(item => item.delivery === CoworkSteerDelivery.Sending);
   const handleSteerQueuedInput = (steer: CoworkPendingSteer) => {
-    if (!sessionId || remoteManaged || disabled) return;
-    if (!isStreaming) {
-      logCoworkSteer(
-        'debug',
-        `submitting queued follow-up from idle click; `
-        + `session=${sessionId}; id=${steer.id}; chars=${steer.text.length}.`,
-      );
-      void coworkService.submitQueuedFollowUp(sessionId, steer.id);
+    if (!sessionId || remoteManaged || disabled || queueSending || modelChangePending) return;
+    if (isStreaming && (!canSteer || requiresNewTurn(steer))) return;
+    if (steer.status === CoworkSteerStatus.Rejected && pendingSteers.length >= COWORK_STEER_QUEUE_LIMIT) {
+      showToast(i18nService.t('coworkSteerQueueFull'));
       return;
     }
-    logCoworkSteer(
-      'debug',
-      `interrupting active turn for queued steer follow-up; `
-      + `session=${sessionId}; id=${steer.id}; chars=${steer.text.length}.`,
-    );
-    void coworkService.interruptForQueuedFollowUp(sessionId, steer.id);
+    void coworkService.submitQueuedFollowUp(sessionId, steer.id).then(sent => {
+      const { currentSession, pendingSteers: queue } = store.getState().cowork;
+      if (!sent && currentSession?.id === sessionId && currentSession.status === CoworkSessionStatusValue.Running
+        && queue[sessionId]?.some(item => item.id === steer.id && !item.delivery)) {
+        showToast(i18nService.t('coworkSteerBusy'));
+      }
+    });
   };
 
   const shouldUseExternalSteerPreview = steerPreviewPortalTarget !== undefined;
@@ -3624,10 +3625,16 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     options: { external?: boolean; separated?: boolean } = {},
   ) => {
     const isRejected = source === 'rejected';
-    const displayText = steer.text || steer.attachments?.map(attachment => attachment.imageEdit ? imageEditUserPrompt(attachment.imageEdit) : attachment.name).join(', ') || '';
-    const title = isRejected && steer.error
-      ? `${i18nService.t('coworkSteerRejected')}: ${steer.error}`
-      : `${i18nService.t('coworkSteerQueued')}: ${displayText}`;
+    const sending = steer.delivery === CoworkSteerDelivery.Sending;
+    const needsNewTurn = isStreaming && requiresNewTurn(steer);
+    const actionLabel = i18nService.t(isRejected ? 'retry' : isStreaming ? 'coworkSteer' : 'coworkSteerSendNow');
+    const tooltip = i18nService.t(!isStreaming ? 'coworkSteerSendNow' : needsNewTurn ? 'coworkSteerNextTurn'
+      : canSteer ? 'coworkSteerTooltip' : 'coworkSteerBusy');
+    const statusLabel = i18nService.t(isRejected ? 'coworkSteerRejected' : sending ? 'coworkDeliverySending' : 'coworkSteerQueued');
+    const displayText = steer.text
+      || steer.attachments?.map(attachment => attachment.imageEdit ? imageEditUserPrompt(attachment.imageEdit) : attachment.name).join(', ')
+      || steer.browserAnnotations?.[0]?.pageTitle || i18nService.t('browserAnnotationsTitle');
+    const title = `${statusLabel}: ${isRejected && steer.error ? steer.error : displayText}`;
     const shapeClass = options.external
       ? ''
       : 'rounded-lg';
@@ -3647,27 +3654,26 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           ? <ExclamationTriangleIcon className="h-4 w-4 shrink-0 text-warning" />
           : <SteerQueueStatusIcon className="h-4 w-4 shrink-0" />}
         <span className={`shrink-0 font-medium ${isRejected ? 'text-warning' : 'text-foreground'}`}>
-          {isRejected ? i18nService.t('coworkSteerRejected') : i18nService.t('coworkSteerQueued')}
+          {statusLabel}
         </span>
         <span className="min-w-0 flex-1 truncate">
           {displayText}
         </span>
         <div className="ml-auto flex shrink-0 items-center gap-1">
-          {!isRejected && (
-            <button
-              type="button"
-              onClick={() => handleSteerQueuedInput(steer)}
-              disabled={remoteManaged}
-              className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[13px] font-medium text-secondary transition-colors hover:bg-surface hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
-              title={i18nService.t('coworkSteerInterruptTooltip')}
-              aria-label={i18nService.t('coworkSteerInterruptTooltip')}
-            >
-              <SteerQueueIcon className="h-3.5 w-3.5" />
-              <span>{i18nService.t('coworkSteer')}</span>
-            </button>
-          )}
           <button
             type="button"
+            onClick={() => handleSteerQueuedInput(steer)}
+            disabled={remoteManaged || disabled || queueSending || modelChangePending || needsNewTurn || (isStreaming && !canSteer)}
+            className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[13px] font-medium text-secondary transition-colors hover:bg-surface hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
+            title={tooltip}
+            aria-label={actionLabel}
+          >
+            <SteerQueueIcon className="h-3.5 w-3.5" />
+            <span>{actionLabel}</span>
+          </button>
+          <button
+            type="button"
+            disabled={sending}
             onClick={() => handleEditQueuedSteer(steer, source)}
             className="rounded-md p-1 text-secondary transition-colors hover:bg-surface hover:text-foreground"
             title={i18nService.t('edit')}
@@ -3677,6 +3683,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           </button>
           <button
             type="button"
+            disabled={sending}
             onClick={() => handleDeleteQueuedSteer(steer, source)}
             className="rounded-md p-1 text-secondary transition-colors hover:bg-surface hover:text-foreground"
             title={i18nService.t('delete')}
@@ -3690,7 +3697,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   };
 
   const steerPreviewItems = [
-    ...pendingSteers.map(steer => ({ steer, source: 'pending' as const })),
+    ...pendingSteers.filter(steer => steer.delivery !== CoworkSteerDelivery.Waiting)
+      .map(steer => ({ steer, source: 'pending' as const })),
     ...rejectedSteers.map(steer => ({ steer, source: 'rejected' as const })),
   ];
   const externalSteerPreviewClass = `${isCompact ? 'mx-3' : 'mx-5'} max-h-[156px] overflow-y-auto rounded-t-2xl rounded-b-none border border-b-0 border-border bg-surface-raised/60`;

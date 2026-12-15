@@ -25,6 +25,7 @@ import {
 } from '../../../shared/cowork/selectedText';
 import {
   type CoworkPendingSteer,
+  type CoworkSteerDelivery,
   CoworkSteerStatus,
   type CoworkSteerStatus as CoworkSteerStatusType,
 } from '../../../shared/cowork/steer';
@@ -685,6 +686,16 @@ const coworkSlice = createSlice({
       state.pendingSteers[steer.sessionId] = pending;
     },
 
+    setSteerDelivery(state, action: PayloadAction<{
+      sessionId: string;
+      steerId: string;
+      delivery?: CoworkSteerDelivery;
+    }>) {
+      const { sessionId, steerId, delivery } = action.payload;
+      const item = state.pendingSteers[sessionId]?.find(candidate => candidate.id === steerId);
+      if (item) item.delivery = delivery;
+    },
+
     updateSteerStatus(
       state,
       action: PayloadAction<{
@@ -706,9 +717,10 @@ const coworkSlice = createSlice({
       const next: CoworkPendingSteer = {
         ...existing,
         status,
+        delivery: undefined,
         updatedAt: Date.now(),
-        ...(error ? { error } : {}),
-        ...(reason ? { reason } : {}),
+        error,
+        reason,
       };
 
       if (pendingIndex >= 0) {
@@ -732,12 +744,15 @@ const coworkSlice = createSlice({
         return;
       }
 
-      if (status !== CoworkSteerStatus.Pending) {
-        const rejected = state.rejectedSteers[sessionId] ?? [];
-        state.rejectedSteers[sessionId] = rejected.filter(item => item.id !== steerId);
-        if (state.rejectedSteers[sessionId].length === 0) {
-          delete state.rejectedSteers[sessionId];
-        }
+      if (status === CoworkSteerStatus.Pending) {
+        if (pending.length >= COWORK_STEER_QUEUE_LIMIT) return;
+        pending.push(next);
+        state.pendingSteers[sessionId] = pending;
+      }
+      const rejected = state.rejectedSteers[sessionId] ?? [];
+      state.rejectedSteers[sessionId] = rejected.filter(item => item.id !== steerId);
+      if (state.rejectedSteers[sessionId].length === 0) {
+        delete state.rejectedSteers[sessionId];
       }
     },
 
@@ -1162,6 +1177,13 @@ const coworkSlice = createSlice({
 
     addMessage(state, action: PayloadAction<{ sessionId: string; message: CoworkMessage; beforeMessageId?: string }>) {
       const { sessionId, message, beforeMessageId } = action.payload;
+      const steerId = message.type === 'user' && message.metadata?.steer === true
+        ? message.metadata.clientSteerId : undefined;
+      if (typeof steerId === 'string' && state.pendingSteers[sessionId]) {
+        const pending = state.pendingSteers[sessionId].filter(item => item.id !== steerId);
+        if (pending.length) state.pendingSteers[sessionId] = pending;
+        else delete state.pendingSteers[sessionId];
+      }
 
       if (state.currentSession?.id === sessionId) {
         const existsInWindow = state.currentSession.messages.some((item) => item.id === message.id);
@@ -1758,6 +1780,7 @@ export const {
   setDraftPrompt,
   setHomeDraftDirectory,
   setSteerDraft,
+  setSteerDelivery,
   addPendingSteer,
   updateSteerStatus,
   removePendingSteer,

@@ -170,6 +170,7 @@ import {
   shouldSettleDshReconnectAsFailed,
   TurnAutoCompactionOutcome,
 } from './dshTurnFailure';
+import { DshTurnSteers, noActiveSteer } from './dshTurnSteers';
 import { toPersistedMediaReferences } from './messageEditMedia';
 import {
   applyModelRetryEvent,
@@ -402,7 +403,7 @@ interface ActiveTurnState {
   reusableAssistantMessageId: string | null;
   lastFinalizedAssistantMessageId: string | null;
   lastFinalizedAssistantText: string;
-  suppressedPreSteerAssistantText: string | null;
+  steers: DshTurnSteers;
   lastCommittedAssistantSeq: number | null;
   lastReplyFromPlanDeepSeek?: boolean;
   followInterrupted?: boolean;
@@ -1506,12 +1507,17 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     dispatch?: CoworkSteerDispatch,
   ): Promise<CoworkSteerResponse> {
     const trimmed = text.trim();
-    if (!trimmed) {
+    const content = dispatch?.content;
+    if (!trimmed && !content?.imageAttachments?.length && !content?.stagedAttachments?.length
+      && !content?.selectedTextSnippets?.length && !content?.browserAnnotations?.length) {
       throw new Error('Steer text cannot be empty');
     }
     const requestId = clientSteerId || randomUUID();
 
     const fallbackToContinuation = async (): Promise<CoworkSteerResponse> => {
+      if (dispatch?.activeOnly || this.desktopStops.isPending(sessionId) || this.pendingCancels.has(sessionId)) {
+        return noActiveSteer(clientSteerId);
+      }
       if (dispatch) {
         dispatch.checkAccess();
         await dispatch.submitContinuation();
@@ -1544,30 +1550,27 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       };
     };
 
-    // Check active turn BEFORE issuing promptSession(mode:'steer'). If the prior
-    // turn finished milliseconds earlier, fall back cleanly to a followed
-    // continuation turn so DSH never runs an unfollowed turn that hangs in `running`.
-    if (!this.activeTurns.has(sessionId)) {
-      return fallbackToContinuation();
-    }
-
+    const activeTurn = this.activeTurns.get(sessionId);
+    if (!activeTurn) return fallbackToContinuation();
     const client = await this.ensureReadyClient();
     dispatch?.checkAccess();
-    const activeTurn = this.activeTurns.get(sessionId);
-    if (!activeTurn) {
-      return fallbackToContinuation();
-    }
+    const isCurrent = () => this.activeTurns.get(sessionId) === activeTurn && !activeTurn.turnCompleted
+      && !activeTurn.turnAborted && !activeTurn.abortController.signal.aborted
+      && !this.desktopStops.isPending(sessionId) && !this.pendingCancels.has(sessionId);
+    const canSubmit = () => isCurrent() && !activeTurn.awaitingInteractionResume
+      && !this.hasPendingInteractionForSession(sessionId);
+    if (!canSubmit()) return noActiveSteer(clientSteerId);
     const dshSessionId = activeTurn.dshSessionId;
     const remote = this.store.remote;
     remote?.assertNoDeletionEffect(sessionId);
     if (remote?.activeDecisionRun(sessionId) && remote.get(`runCommand:${sessionId}`) !== null) throw new Error(t('coworkSessionCommandBusy'));
     assertAgentSettingsLocalWriteAllowed(this.store.getSession(sessionId, 0)?.agentId || 'main');
 
-    // Finalize pre-steer thinking/assistant buffers before steering so pre-steer
-    // text remains above the steer bubble and post-steer output opens a fresh bubble below it.
-    this.flushTurnBuffersForSteer(activeTurn);
-
-    const clientTimeZone = resolveLocalTimeZone();
+    const prepared = prepareBrowserAnnotationsForPrompt(
+      sessionId, content?.browserAnnotations, content?.imageAttachments, this.readBrowserAnnotationAsset,
+    );
+    const prefix = [buildSelectedTextPromptSection(content?.selectedTextSnippets), prepared.browserAnnotationSection]
+      .filter(Boolean).join('\n\n');
     const originalRun = this.store.remote?.run(sessionId)?.runId;
     const localSteerId = this.remoteEvidence.bindDesktopSteer(sessionId, dshSessionId, activeTurn.requestId, requestId);
     const effectiveSteerRequestId = localSteerId ?? requestId;
@@ -1578,56 +1581,53 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       sessionId: dshSessionId,
       requestId: effectiveSteerRequestId,
     }).catch((): void => undefined);
-    const admission = await client.promptSession({
+    return activeTurn.steers.submit({
+      client,
+      ready: () => this.ensureReadyClient(activeTurn.abortController.signal),
       sessionId: dshSessionId,
       requestId: effectiveSteerRequestId,
-      content: [{ type: 'text', text: trimmed }],
-      mode: 'steer',
-      ...(clientTimeZone ? { clientTimeZone } : {}),
-    });
-
-    dispatch?.checkAccess();
-    if (!admission.accepted) throw new Error('DSH did not accept the steer input.');
-    const liveTurn = this.activeTurns.get(sessionId);
-    if ((liveTurn && liveTurn !== activeTurn) || originalRun !== this.store.remote?.run(sessionId)?.runId) {
-      return { success: true, status: CoworkSteerStatus.Accepted, clientSteerId };
-    }
-    if (liveTurn) {
-      this.flushTurnBuffersForSteer(liveTurn);
-    }
-
-    const message = this.store.addMessage(sessionId, {
-      type: 'user',
-      content: trimmed,
-      metadata: { steer: true, clientSteerId, ...(localSteerId ? { parentRequestId: activeTurn.requestId, nativeSteerId: localSteerId } : {}) },
-    });
-    this.emit('message', sessionId, message);
-
-    if (!liveTurn && localSteerId && activeTurn.requestId) {
-      const parentId = activeTurn.requestId;
-      const check = () => {
-        dispatch?.checkAccess();
-        if (this.activeTurns.has(sessionId) || this.remoteEvidence.binding(sessionId, parentId)?.remoteRunId !== originalRun) {
-          throw new Error('Original DSH run changed');
-        }
-      };
-      await this.remoteEvidence.reconcileDesktopSteer(sessionId, parentId, localSteerId, check,
-        (id, snapshot) => this.restoreSessionObservation(sessionId, id, snapshot, check)).catch(() => {
-        this.emit(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, sessionId, parentId);
-      });
-    } else if (!liveTurn) {
-      // A host without remote turn evidence uses the existing live continuation observer.
-      // Turn completed during the brief in-flight window of promptSession(mode:'steer'),
-      // causing DSH to wake a new turn. Attach a follow stream immediately so the reply
-      // streams cleanly and transitions back to `completed`.
-      this.attachFollowWatcherForWokenTurn(client, sessionId, dshSessionId, message.id, localSteerId ?? requestId);
-    }
-
-    return {
-      success: true,
-      status: CoworkSteerStatus.Accepted,
       clientSteerId,
-    };
+      clientTimeZone: resolveLocalTimeZone(),
+      content,
+      parts: buildPromptContentParts(trimmed, prefix, prepared.imageAttachments),
+      stageService: this.attachmentStageService,
+      signal: activeTurn.abortController.signal,
+      checkAccess: dispatch?.checkAccess,
+      canSubmit,
+      isCurrent,
+      commit: metadata => {
+        const live = this.activeTurns.get(sessionId);
+        if ((live && live !== activeTurn) || originalRun !== this.store.remote?.run(sessionId)?.runId
+          || activeTurn.turnAborted || activeTurn.abortController.signal.aborted || this.desktopStops.isPending(sessionId)) return '';
+        if (live) this.flushTurnBuffersForSteer(live);
+        const message = this.store.addMessage(sessionId, {
+          type: 'user',
+          content: trimmed,
+          metadata: { ...metadata, steer: true, clientSteerId,
+            ...(localSteerId ? { parentRequestId: activeTurn.requestId, nativeSteerId: localSteerId } : {}) },
+        });
+        this.emit('message', sessionId, message);
+        return message.id;
+      },
+      followWake: async messageId => {
+        if (this.activeTurns.has(sessionId) || this.desktopStops.isPending(sessionId)) return;
+        if (!localSteerId || !activeTurn.requestId) {
+          this.attachFollowWatcherForWokenTurn(client, sessionId, dshSessionId, messageId, effectiveSteerRequestId);
+          return;
+        }
+        const parentId = activeTurn.requestId;
+        const check = () => {
+          dispatch?.checkAccess();
+          if (this.activeTurns.has(sessionId) || this.remoteEvidence.binding(sessionId, parentId)?.remoteRunId !== originalRun) {
+            throw new Error('Original DSH run changed');
+          }
+        };
+        await this.remoteEvidence.reconcileDesktopSteer(sessionId, parentId, localSteerId, check,
+          (id, snapshot) => this.restoreSessionObservation(sessionId, id, snapshot, check)).catch(() => {
+          this.emit(CoworkRuntimeDiagnosticEvent.RunReconciliationRequired, sessionId, parentId);
+        });
+      },
+    });
   }
 
   /**
@@ -4649,7 +4649,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       reusableAssistantMessageId: null,
       lastFinalizedAssistantMessageId: null,
       lastFinalizedAssistantText: '',
-      suppressedPreSteerAssistantText: null,
+      steers: new DshTurnSteers(),
       lastCommittedAssistantSeq: null,
       toolCallMessageIds: new Map(),
       subagentIdsByName: new Map(),
@@ -4702,7 +4702,6 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   }
 
   private flushTurnBuffersForSteer(turn: ActiveTurnState): void {
-    const flushedAssistantText = turn.currentAssistantMessageId ? turn.currentAssistantText : '';
     this.finalizeActiveThinkingMessage(turn);
     this.finalizeActiveAssistantMessage(turn);
     this.discardReusableMessages(turn);
@@ -4713,9 +4712,6 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     turn.lastFinalizedAssistantMessageId = null;
     turn.lastFinalizedAssistantText = '';
     turn.lastCommittedAssistantSeq = null;
-    if (flushedAssistantText) {
-      turn.suppressedPreSteerAssistantText = flushedAssistantText;
-    }
   }
 
   private attachFollowWatcherForWokenTurn(
@@ -5211,7 +5207,6 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       if (inner.type === 'start') {
         turn.modelRequestStartedAt = Date.now();
         this.emitResumedRunningStatus(turn);
-        turn.suppressedPreSteerAssistantText = null;
         // Lazily create thinking/assistant rows when actual deltas arrive so
         // tool-only steps and failed retry attempts never leave empty rows.
         return false;
@@ -5219,7 +5214,6 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
       if (inner.type === 'chunk') {
         this.emitResumedRunningStatus(turn);
-        turn.suppressedPreSteerAssistantText = null;
         const chunk = inner.chunk as Record<string, unknown> | undefined;
         if (!chunk) return false;
         const deltaText = extractStreamChunkDelta(chunk);
@@ -5314,8 +5308,10 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         return false;
       }
       if (evType === DshChildEvent.User) {
-        turn.suppressedPreSteerAssistantText = null;
         const source = record(data.source);
+        if (source.kind === 'user' && (ev.surfaceOp === undefined || ev.surfaceOp === 'append')) {
+          turn.steers.consume(source.rpcId);
+        }
         if (source.kind === 'goal') {
           turn.waitingForNextGoalRound = false;
           turn.ignoreStaleAbortedTurnEnd = false;
@@ -5432,7 +5428,6 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         this.settleModelReconnect(turn, ModelReconnectStatus.Recovered);
         this.emitResumedRunningStatus(turn);
         turn.producedTurnProgress = true;
-        turn.suppressedPreSteerAssistantText = null;
         this.finalizeActiveThinkingMessage(turn);
         this.finalizeActiveAssistantMessage(turn);
         this.discardReusableMessages(turn);
@@ -5621,9 +5616,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
             this.emit('messageUpdate', coworkSessionId, msgId, finalText, meta);
           }
         } else if (text) {
-          if (turn.suppressedPreSteerAssistantText !== null && text === turn.suppressedPreSteerAssistantText) {
-            turn.suppressedPreSteerAssistantText = null;
-          } else if (turn.reusableAssistantMessageId) {
+          if (turn.reusableAssistantMessageId) {
             const msgId = turn.reusableAssistantMessageId;
             turn.reusableAssistantMessageId = null;
             const meta: Record<string, unknown> = {
@@ -5650,7 +5643,6 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         turn.lastFinalizedThinkingText = '';
         turn.lastFinalizedAssistantMessageId = null;
         turn.lastFinalizedAssistantText = '';
-        turn.suppressedPreSteerAssistantText = null;
         turn.lastCommittedAssistantSeq = null;
         if (!this.controlStreamRunning) {
           turn.pendingContextUsageRefresh = this.refreshAndEmitContextUsage(coworkSessionId, turn.checkAccess);

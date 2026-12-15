@@ -36,6 +36,7 @@ import {
   CoworkSelectedTextSource,
   normalizeCoworkSelectedTextSnippets,
 } from '../../../shared/cowork/selectedText';
+import { CoworkSteerDelivery } from '../../../shared/cowork/steer';
 import { classifyWaitingNotificationKind, WaitingNotificationKind } from '../../../shared/notifications/constants';
 import { ShareDeploymentCandidateSource } from '../../../shared/shareDeployment/constants';
 import { resolveArtifactAutoPreviewEnabled, ShortcutAction } from '../../config';
@@ -1458,13 +1459,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const planConfirmation = useSelector((state: RootState) =>
     currentSession?.id ? state.cowork.planConfirmations[currentSession.id] : undefined
   );
-  const queuedSteerCount = useSelector((state: RootState) => {
-    if (!currentSession?.id) return 0;
-    return (
-      (state.cowork.pendingSteers[currentSession.id]?.length ?? 0)
-      + (state.cowork.rejectedSteers[currentSession.id]?.length ?? 0)
-    );
-  });
+  const steerQueue = useSelector((state: RootState) => sessionId ? state.cowork.pendingSteers[sessionId] : undefined);
+  const waitingSteers = steerQueue?.filter(item => item.delivery === CoworkSteerDelivery.Waiting);
+  const rejectedSteerCount = useSelector((state: RootState) => sessionId ? state.cowork.rejectedSteers[sessionId]?.length ?? 0 : 0);
+  const queuedSteerCount = (steerQueue?.length ?? 0) - (waitingSteers?.length ?? 0) + rejectedSteerCount;
   const messageRailIndex = useSelector((state: RootState) =>
     currentSession?.id ? state.cowork.messageRailIndexBySessionId[currentSession.id] ?? [] : []
   );
@@ -7076,7 +7074,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       currentRailIndexRef.current = lastRail;
       setCurrentRailIndex(lastRail);
     }
-  }, [messagesLength, lastMessageContent, isContextCompacting, isStreaming, shouldAutoScroll, turns.length]);
+  }, [messagesLength, lastMessageContent, isContextCompacting, isStreaming, shouldAutoScroll, turns.length, waitingSteers?.length]);
 
   // A shorter viewport (the question dock or a taller prompt input taking room
   // below it) fires no scroll event of its own, so keep a reader who follows the
@@ -8024,6 +8022,21 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
               </div>
             )}
             {renderConversationTurns()}
+            {isStreaming && !isExportingImage && currentSession.messagesOffset + messagesLength >= currentSession.totalMessages
+              && waitingSteers?.map(item => (
+                <div key={item.id} className={COWORK_DETAIL_GUTTER_CLASS}>
+                  <div className={`${COWORK_DETAIL_CONTENT_CLASS} flex flex-col items-end gap-1 py-2`} role="status">
+                    <div className="max-w-[85%] rounded-2xl bg-chat-user px-4 py-2.5 text-chat-user-foreground shadow-subtle">
+                      {item.attachments?.map((attachment, index) => (
+                        <div key={index} className="truncate text-sm">{attachment.name}</div>
+                      ))}
+                      {Boolean(item.browserAnnotations?.length) && <div className="text-sm">{i18nService.t('browserAnnotationsTitle')}</div>}
+                      <div className="line-clamp-4 whitespace-pre-wrap break-words">{item.text}</div>
+                    </div>
+                    <span className="text-xs text-secondary">{i18nService.t('coworkSteerWaiting')}</span>
+                  </div>
+                </div>
+              ))}
             {isContextCompacting && (
               <div className={`${COWORK_DETAIL_GUTTER_CLASS} animate-message-in`}>
                 <div className={COWORK_DETAIL_CONTENT_CLASS}>
@@ -8303,7 +8316,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
               }
             }}
             isStreaming={isSessionBusy}
-            canSteer={isStreaming && !isContextBusy}
+            canSteer={isStreaming && !isContextBusy && !submittingFollowUp
+              && !pendingPermissions.some(permission => permission.sessionId === currentSession.id)}
             placeholder={i18nService.t(remoteManaged ? 'coworkRemoteManagedPlaceholder' : 'coworkContinuePlaceholder')}
             disabled={remoteManaged || Boolean(messageEdit.editing) || Boolean(messageEdit.pending) || messageEdit.busy}
             permissionDisabled={Boolean(messageEdit.editing) || Boolean(messageEdit.pending) || messageEdit.busy}
