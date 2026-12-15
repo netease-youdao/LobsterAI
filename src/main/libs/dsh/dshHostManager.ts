@@ -12,7 +12,6 @@
 // Zero Electron imports — paths and executable are injected via options so this
 // module stays directly testable under Node Vitest.
 
-import { type ChildProcess, spawn } from 'child_process';
 import { randomBytes, timingSafeEqual } from 'crypto';
 import { EventEmitter } from 'events';
 import * as fs from 'fs';
@@ -45,6 +44,7 @@ import type {
 } from '../../../shared/providers/modelThinking';
 import { EMAIL_SKILL_CONFIG_DIR_NAME } from '../../../shared/skills/constants';
 import { DSH_NODE_EXEC_ARGV, DSH_RUNTIME_ENTRY_RELPATH } from '../dshRuntime';
+import { PROCESS_START_TIMEOUT_MS, SupervisedProcess } from '../supervisedProcess';
 import {
   type DshPluginModelCatalogSnapshot,
   extractDshPluginModels,
@@ -659,7 +659,7 @@ export class DshHostManager extends EventEmitter {
   private readonly bridgeSecret: string;
 
   private phase: DshHostPhase = DshHostPhase.Stopped;
-  private child: ChildProcess | null = null;
+  private child: SupervisedProcess | null = null;
   private client: DshTypertClient | null = null;
   private bridgeServer: http.Server | null = null;
   private bridgeUrl = '';
@@ -674,7 +674,7 @@ export class DshHostManager extends EventEmitter {
   private startPromise: Promise<void> | null = null;
   private restartPromise: Promise<void> | null = null;
   private stopPromise: Promise<void> | null = null;
-  private terminatingChild: ChildProcess | null = null;
+  private terminatingChild: SupervisedProcess | null = null;
   private disconnectedAt: number | null = null;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1472,43 +1472,57 @@ export class DshHostManager extends EventEmitter {
       '0',
     ];
     fs.mkdirSync(this.dshHomeDir, { recursive: true, mode: 0o700 });
-    const child = spawn(this.options.executablePath, args, {
-      cwd: this.dshHomeDir,
-      env: childEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
+    if (this.child && !this.child.closed) throw new Error('Previous DSH host is still terminating');
+    const requestedAt = performance.now();
+    const child = new SupervisedProcess({
+      executable: this.options.executablePath, args,
+      options: { cwd: this.dshHomeDir, env: childEnv, windowsHide: true },
     });
     this.child = child;
-    const spawnStartedAt = performance.now();
-
     const bootTimeoutMs = this.options.bootTimeoutMs ?? resolveDefaultDshBootTimeoutMs();
-    const startupTag = `[DshStartup] pid=${child.pid ?? 'unknown'}`;
     const layout = path.normalize(this.options.runtimeDir).split(path.sep).includes('app.asar') ? 'asar' : 'directory';
-    console.log(`${startupTag} stage=spawn prepareMs=${Math.round(spawnStartedAt - startRequestedAt)}`
-      + ` runtime=${this.runtimeVersion ?? 'unknown'} layout=${layout} target=${process.platform}-${process.arch}`);
 
     return new Promise<string>((resolve, reject) => {
       let stderrBuf = '';
       let settled = false;
 
-      const timer = setTimeout(() => {
+      const timeout = (budget: number): void => {
         if (settled) return;
         settled = true;
-        reject(new DshHostBootTimeoutError(bootTimeoutMs, stderrBuf));
-      }, bootTimeoutMs);
+        reject(new DshHostBootTimeoutError(budget, stderrBuf));
+      };
+      let timer = setTimeout(timeout, PROCESS_START_TIMEOUT_MS, PROCESS_START_TIMEOUT_MS);
+      let spawnStartedAt: number | undefined;
+      let launchUrl: string | undefined;
+      const startupTag = (): string => `[DshStartup] pid=${child.pid ?? 'unknown'}`;
+      // Worker stdout and the spawn acknowledgement use different channels.
+      // Bind the client only after we know the PID belonging to this URL.
+      const ready = (): void => {
+        if (settled || spawnStartedAt === undefined || !launchUrl) return;
+        settled = true;
+        clearTimeout(timer);
+        const spawnToUrlMs = Math.round(performance.now() - spawnStartedAt);
+        console.log(`[DSH Host] ready URL received in ${spawnToUrlMs}ms ${startupTag()} stage=ready-url spawnToUrlMs=${spawnToUrlMs}`);
+        resolve(launchUrl);
+        launchUrl = undefined;
+      };
+      child.once('spawn', (createMs: number) => {
+        if (settled) return;
+        clearTimeout(timer);
+        spawnStartedAt = performance.now();
+        timer = setTimeout(timeout, bootTimeoutMs, bootTimeoutMs);
+        console.log(`${startupTag()} stage=spawn prepareMs=${Math.round(requestedAt - startRequestedAt)}`
+          + ` runtime=${this.runtimeVersion ?? 'unknown'} layout=${layout} target=${process.platform}-${process.arch}`
+          + ` createMs=${Math.round(createMs)} launchMs=${Math.round(spawnStartedAt - requestedAt)}`);
+        ready();
+      });
 
       createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', (line) => {
         // Keep the launch credential for the handshake only.
         this.emit('log', { stream: 'stdout', text: line.replace(/([?&]token=)[^&#\s]+/gi, '$1[redacted]') });
-        if (!settled) {
-          const match = LAUNCH_URL_PATTERN.exec(line);
-          if (match) {
-            settled = true;
-            clearTimeout(timer);
-            const spawnToUrlMs = Math.round(performance.now() - spawnStartedAt);
-            console.log(`[DSH Host] ready URL received in ${spawnToUrlMs}ms ${startupTag} stage=ready-url spawnToUrlMs=${spawnToUrlMs}`);
-            resolve(match[1]);
-          }
+        if (!settled && !launchUrl) {
+          launchUrl = LAUNCH_URL_PATTERN.exec(line)?.[1];
+          ready();
         }
       });
 
@@ -1519,8 +1533,7 @@ export class DshHostManager extends EventEmitter {
         }
       });
 
-      child.once('error', (error) => {
-        if (!child.pid && this.child === child) this.child = null;
+      child.once('error', (error: Error) => {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
@@ -1528,7 +1541,7 @@ export class DshHostManager extends EventEmitter {
         }
       });
 
-      child.once('exit', (code, signal) => {
+      child.once('exit', (code: number | null, signal: NodeJS.Signals | null) => {
         if (this.child !== child) return;
         this.child = null;
         if (!settled) {
@@ -1588,7 +1601,10 @@ export class DshHostManager extends EventEmitter {
       await client.close().catch((): void => undefined);
     }
 
-    if (!child || child.exitCode !== null || child.signalCode != null) return;
+    if (!child || child.closed || child.exitCode !== null || child.signalCode != null) {
+      this.terminatingChild = null;
+      return;
+    }
     await new Promise<void>((resolve, reject) => {
       const exited = () => {
         clearTimeout(escalate);

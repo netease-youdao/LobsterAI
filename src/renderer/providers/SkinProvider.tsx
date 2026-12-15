@@ -12,6 +12,7 @@ import type { SkinAssetSlot, SkinBackdropVisibility } from '../../shared/skin/co
 import {
   type ActiveSkin,
   buildSkinAssetUrl,
+  observeSkinFrameDelays,
   skinService,
 } from '../services/skin';
 import { synchronizeSkinTheme } from '../services/skinThemeAppearance';
@@ -49,6 +50,9 @@ export const SkinProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
   const loadSequenceRef = useRef(0);
   const mutationQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingMutationCountRef = useRef(0);
+
+  const hasCustomSkin = Boolean(activeSkin);
+  useEffect(() => observeSkinFrameDelays(hasCustomSkin), [hasCustomSkin]);
 
   const refresh = useCallback(async () => {
     const loadSequence = loadSequenceRef.current + 1;

@@ -227,7 +227,7 @@ describe('readonly ownership task content status', () => {
     const f = fixture(); f.activate(); const revision = f.message();
     recordAvailabilityObjectHealth(f.store, f.input.availabilityScope!, 'task-99', 'message:message', String(revision), 'desktop_only');
     const directory = path.dirname(f.input.database);
-    symlinkSync(path.join(process.cwd(), 'node_modules'), path.join(directory, 'node_modules'), 'dir');
+    symlinkSync(path.join(process.cwd(), 'node_modules'), path.join(directory, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
     await build({ entryPoints: ['remoteDisplayHealthWorker.ts', 'remoteDisplaySupervisorWorker.ts'].map(name => path.join(__dirname, name)),
       outdir: directory, bundle: true, platform: 'node', format: 'cjs', external: ['better-sqlite3'], logLevel: 'silent' });
     copyFileSync(path.join(__dirname, RemoteWorkerFile.HistoryGuard), path.join(directory, RemoteWorkerFile.HistoryGuard));
@@ -236,7 +236,7 @@ describe('readonly ownership task content status', () => {
     const result = await job.run<OwnershipContentSyncSnapshot>(path.join(directory, RemoteWorkerFile.DisplayHealth), f.input,
       { timeoutMs: 5000, memoryMb: 96, resultLimitBytes: 4096, prefix: 'REMOTE_DISPLAY_HEALTH', current: () => true });
     expect(result.contentSync).toEqual({ state: State.Partial, retryable: false });
-    expect((job as any).child).toBeNull();
+    expect(job).toHaveProperty('session', null);
     const supervised = new RemoteDisplayJob(path.join(directory, RemoteWorkerFile.DisplaySupervisor));
     try {
       const { signal } = new AbortController();

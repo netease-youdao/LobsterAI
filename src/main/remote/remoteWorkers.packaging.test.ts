@@ -39,7 +39,8 @@ afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 async function invoke(filename: typeof RemoteWorkerFile[keyof typeof RemoteWorkerFile], workerData?: unknown, message?: unknown): Promise<any> {
   if (filename === RemoteWorkerFile.Projection || filename === RemoteWorkerFile.ImportSnapshot || filename === RemoteWorkerFile.DisplayHealth) {
     const display = filename === RemoteWorkerFile.DisplayHealth;
-    const result = await new RemoteHistoryJob(remoteWorkerPath(RemoteWorkerFile.HistoryGuard, archived)).run(remoteWorkerPath(filename, archived), workerData,
+    const result = await new RemoteHistoryJob(remoteWorkerPath(RemoteWorkerFile.HistoryGuard, archived),
+      remoteWorkerPath(RemoteWorkerFile.ProcessSupervisor, archived)).run(remoteWorkerPath(filename, archived), workerData,
       { timeoutMs: display ? 5000 : 10000, memoryMb: display ? 96 : 256, resultLimitBytes: display ? 64 * 1024 : undefined, current: () => true, prefix: 'REMOTE_PROJECTION' });
     return { result };
   }
@@ -175,6 +176,45 @@ describe('independent packaged remote workers', () => {
       db.close();
     }
   });
+  it('discards aborted requests and disposed sessions before the first network heartbeat', async () => {
+    const url = 'https://example.com/api/remote/v1/capabilities';
+    for (const dispose of [false, true]) {
+      const fixture = path.join(root, `cold-network-${dispose}.cjs`);
+      fs.writeFileSync(fixture, `
+        const fs = require('node:fs');
+        process.on('message', message => fs.appendFileSync(__filename + '.sent', message.type + '\\n'));
+        fs.writeFileSync(__filename + '.pid', String(process.pid));
+        const wait = setInterval(() => {
+          if (!fs.existsSync(__filename + '.ready')) return;
+          clearInterval(wait);
+          global.fetch = async () => new Response(JSON.stringify({ pid: process.pid }));
+          require(${JSON.stringify(path.join(output, RemoteWorkerFile.Network))});
+        }, 10);
+      `);
+      const transport = new RemoteNetworkTransport(undefined, fixture);
+      const controller = new AbortController();
+      const pending = transport.queuedFetch(url, { signal: controller.signal });
+      const rejected = expect(pending).rejects.toThrow(dispose ? RemoteNetworkFailure.WorkerExit : RemoteNetworkFailure.Cancelled);
+      let pid: number | undefined;
+      try {
+        await vi.waitFor(() => expect(fs.existsSync(fixture + '.pid')).toBe(true), { timeout: 5000 });
+        pid = Number(fs.readFileSync(fixture + '.pid', 'utf8'));
+        if (dispose) transport.dispose();
+        else controller.abort();
+        await rejected;
+        if (!dispose) {
+          const healthy = transport.fetch(url);
+          fs.writeFileSync(fixture + '.ready', '');
+          expect(await (await healthy).json()).toEqual({ pid });
+        }
+      } finally {
+        transport.dispose();
+        if (pid) await vi.waitFor(() => expect(() => process.kill(pid!, 0)).toThrow(), { timeout: 5000 });
+      }
+      if (dispose) expect(fs.existsSync(fixture + '.sent')).toBe(false);
+      else expect(fs.readFileSync(fixture + '.sent', 'utf8')).toBe(`${RemoteNetworkMessage.Fetch}\n`);
+    }
+  }, 20000);
   it('runs bounded HTTP parsing and WS admission in the packaged child without core access', async () => {
     const fixture = path.join(root, 'network-fixture.cjs');
     fs.writeFileSync(fixture, `
@@ -201,7 +241,7 @@ describe('independent packaged remote workers', () => {
       };
       require(${JSON.stringify(path.join(output, RemoteWorkerFile.Network))});
     `);
-    const transport = new RemoteNetworkTransport(fork, fixture);
+    const transport = new RemoteNetworkTransport(undefined, fixture);
     try {
       const prefix = 'https://example.com/api/remote/v1/capabilities/';
       const response = await transport.fetch(prefix + 'ok');
@@ -234,7 +274,7 @@ describe('independent packaged remote workers', () => {
       };
       require(${JSON.stringify(path.join(output, RemoteWorkerFile.Network))});
     `);
-    const transport = new RemoteNetworkTransport(fork, fixture);
+    const transport = new RemoteNetworkTransport(undefined, fixture);
     const base = 'https://example.com/api/remote/v1';
     try {
       const metadata = await (await transport.fetch(base + '/capabilities')).json();
@@ -300,7 +340,7 @@ describe('independent packaged remote workers', () => {
       global.fetch = async () => new Response(Buffer.from([137,80,78,71,13,10,26,10]), {headers:{'content-type':'image/png'}});
       require(${JSON.stringify(path.join(output, RemoteWorkerFile.Network))});
     `);
-    const transport = new RemoteNetworkTransport(fork, fixture);
+    const transport = new RemoteNetworkTransport(undefined, fixture);
     try {
       const response = await transport.fetch('https://example.com/api/remote/v1/input-assets/asset-1/content?preparationId=prep-1');
       expect(Buffer.from(await response.arrayBuffer())).toEqual(Buffer.from([137,80,78,71,13,10,26,10]));
@@ -336,7 +376,7 @@ describe('independent packaged remote workers', () => {
       };
       require(${JSON.stringify(path.join(output, RemoteWorkerFile.Network))});
     `);
-    const transport = new RemoteNetworkTransport(fork, fixture);
+    const transport = new RemoteNetworkTransport(undefined, fixture);
     const prefix = 'https://example.com/api/remote/v1';
     const asset = (mode: string) => `${prefix}/input-assets/asset-1/content?preparationId=prep-1&mode=${mode}`;
     const stats = async () => (await (await transport.fetch(`${prefix}/capabilities`)).json()).data;

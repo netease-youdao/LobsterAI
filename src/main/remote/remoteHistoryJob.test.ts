@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { RemoteHistoryJob } from './remoteHistoryJob';
 import { remotePerformance, RemotePerformanceEvent as PerformanceEvent, RemotePerformanceOutcome as PerformanceOutcome, RemotePerformanceReason as PerformanceReason, RemotePerformanceStage as PerformanceStage } from './remotePerformanceLog';
+import { RemoteWorkerFile, remoteWorkerPath } from './remoteWorkerPath';
 
 const directories: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true }); });
@@ -18,6 +19,129 @@ const options = { timeoutMs: 2000, memoryMb: 64, current: () => true, prefix: 'R
 const stopped = (pid: number): void => { expect(() => process.kill(pid, 0)).toThrow(); };
 
 describe('independent history encoding process', () => {
+  it('rotates a completed writer after confirmed exit even if another process holds its IPC pipe', async () => {
+    const supervisor = script(`
+      const cp = require('node:child_process'), original = cp.fork;
+      cp.fork = (...args) => {
+        const child = original(...args), emit = child.emit.bind(child);
+        child.emit = (name, ...args) => {
+          if (name !== 'close') return emit(name, ...args);
+          setTimeout(() => {
+            require('node:fs').writeFileSync(__filename + '.late', '');
+            emit(name, ...args);
+          }, 3000);
+          return true;
+        };
+        return child;
+      };
+      require(${JSON.stringify(remoteWorkerPath(RemoteWorkerFile.ProcessSupervisor))});
+    `);
+    const filename = script("process.on('message', r => process.send({ jobId:r.jobId, result:process.pid }));");
+    const job = new RemoteHistoryJob(undefined, supervisor);
+    const opts = { ...options, keepAliveMs: 30_000, maxJobs: 2 };
+    try {
+      const pid = await job.run<number>(filename, {}, opts);
+      expect(await job.run(filename, {}, opts)).toBe(pid);
+      stopped(pid);
+      expect(fs.existsSync(supervisor + '.late')).toBe(false);
+      const next = await job.run<number>(filename, {}, opts);
+      expect(next).not.toBe(pid);
+      await job.dispose();
+      stopped(next);
+      expect(fs.existsSync(supervisor + '.late')).toBe(false);
+    } finally { await job.dispose(); }
+  });
+
+  it('separates slow OS creation and delayed listener registration from the dispatch budget', async () => {
+    const events = capturePerformanceDiagnostics();
+    const supervisor = script(`
+      const cp = require('node:child_process'), original = cp.fork;
+      cp.fork = (...args) => {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 450);
+        return original(...args);
+      };
+      require(${JSON.stringify(remoteWorkerPath(RemoteWorkerFile.ProcessSupervisor))});
+    `);
+    const filename = script(`
+      const timer = setTimeout(() => {
+        process.on('message', r => process.send({ jobId: r.jobId, result: process.pid }));
+      }, 400);
+    `);
+    const job = new RemoteHistoryJob(undefined, supervisor);
+    const opts = { ...options, timeoutMs: 250, keepAliveMs: 5000 };
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 25);
+    try {
+      await job.warm(filename, opts);
+      expect(ticks).toBeGreaterThan(15);
+      expect(job.isReady(filename, opts.memoryMb)).toBe(true);
+      const pid = await job.run<number>(filename, {}, opts);
+      const spawned = events.find(event => event.event === PerformanceEvent.Spawn);
+      expect(spawned?.fields.workerPid).toBe(pid);
+      expect(spawned?.fields.syncMs).toBeGreaterThan(400);
+      expect(events.find(event => event.event === PerformanceEvent.Ready)?.fields.elapsedMs).toBeGreaterThan(800);
+    } finally { clearInterval(timer); await job.dispose(); }
+  });
+
+  it('fences a revoked context while fork is still blocked and never sends the input', async () => {
+    const supervisor = script(`
+      const cp = require('node:child_process'), original = cp.fork;
+      cp.fork = (...args) => {
+        require('node:fs').writeFileSync(__filename + '.forking', '');
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 450);
+        return original(...args);
+      };
+      require(${JSON.stringify(remoteWorkerPath(RemoteWorkerFile.ProcessSupervisor))});
+    `);
+    const filename = script("process.on('message', () => require('fs').writeFileSync(__filename + '.sent', ''));");
+    const job = new RemoteHistoryJob(undefined, supervisor);
+    let current = true;
+    const attempt = job.run(filename, { value: 1 }, { ...options, current: () => current });
+    await vi.waitFor(() => expect(fs.existsSync(supervisor + '.forking')).toBe(true), { timeout: 3000 });
+    current = false;
+    await expect(attempt).rejects.toThrow('REMOTE_IMPORT_CONTEXT_CHANGED');
+    await job.dispose();
+    expect(fs.existsSync(filename + '.sent')).toBe(false);
+  });
+
+  it('bounds startup without classifying a missing ready signal as corrupt input', async () => {
+    const filename = script('setInterval(() => {}, 1000);');
+    const job = new RemoteHistoryJob(undefined, undefined, 300);
+    await expect(job.run(filename, {}, options)).rejects.toThrow('REMOTE_IMPORT_WORKER_EXIT');
+    await job.dispose();
+  });
+
+  it('does not queue another caller behind a timed out OS launch or reuse a late PID', async () => {
+    const supervisor = script(`
+      const fs = require('node:fs'), cp = require('node:child_process'), original = cp.fork;
+      cp.fork = (...args) => {
+        fs.appendFileSync(__filename + '.attempts', '1');
+        const pause = new Int32Array(new SharedArrayBuffer(4));
+        while (!fs.existsSync(__filename + '.release')) Atomics.wait(pause, 0, 0, 10);
+        const child = original(...args);
+        fs.writeFileSync(__filename + '.pid', String(child.pid));
+        return child;
+      };
+      require(${JSON.stringify(remoteWorkerPath(RemoteWorkerFile.ProcessSupervisor))});
+    `);
+    const filename = script("process.on('message', () => require('fs').writeFileSync(__filename + '.sent', ''));");
+    const job = new RemoteHistoryJob(undefined, supervisor, 1000);
+    const release = () => fs.writeFileSync(supervisor + '.release', '');
+    const fallback = setTimeout(release, 5000);
+    try {
+      await expect(job.run(filename, {}, options)).rejects.toThrow('REMOTE_IMPORT_WORKER_EXIT');
+      await expect(job.run(filename, {}, options)).rejects.toThrow('REMOTE_IMPORT_WORKER_EXIT');
+      expect(fs.existsSync(supervisor + '.release')).toBe(false);
+    } finally {
+      clearTimeout(fallback);
+      release();
+      await job.dispose();
+    }
+    expect(fs.readFileSync(supervisor + '.attempts', 'utf8')).toBe('1');
+    stopped(Number(fs.readFileSync(supervisor + '.pid', 'utf8')));
+    expect(fs.existsSync(filename + '.sent')).toBe(false);
+  }, 10000);
+
   it('stops a synchronous spool writer after its supervising parent is killed', async () => {
     const filename = script(`
       const fs = require('fs'), path = require('path');
@@ -29,6 +153,7 @@ describe('independent history encoding process', () => {
       });
     `);
     const directory = path.dirname(filename), compiled = path.join(directory, 'history.cjs');
+    fs.copyFileSync(remoteWorkerPath(RemoteWorkerFile.ProcessSupervisor), path.join(directory, RemoteWorkerFile.ProcessSupervisor));
     buildSync({ entryPoints: [path.join(__dirname, 'remoteHistoryJob.ts')], outfile: compiled, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
     const parentFile = path.join(directory, 'parent.cjs');
     fs.writeFileSync(parentFile, `
@@ -102,7 +227,10 @@ describe('content-free history worker performance diagnostics', () => {
     const filename = script("process.once('message', request => { setInterval(()=>{},1000); process.send({jobId:request.jobId,result:{pid:process.pid,secret:'private-output'}}); });");
     const result = await new RemoteHistoryJob().run<{ pid: number }>(filename, { secret: 'private-input' }, { ...options, prefix: 'REMOTE_DISPLAY_HEALTH' });
     stopped(result.pid);
-    expect(events).toContainEqual(expect.objectContaining({ stage: PerformanceStage.DisplayWorker, event: PerformanceEvent.Spawn, fields: { workerPid: result.pid, reason: PerformanceReason.Spawn } }));
+    expect(events).toContainEqual(expect.objectContaining({ stage: PerformanceStage.DisplayWorker, event: PerformanceEvent.Spawn,
+      fields: expect.objectContaining({ workerPid: result.pid, syncMs: expect.any(Number), reason: PerformanceReason.Spawn }) }));
+    expect(events).toContainEqual(expect.objectContaining({ event: PerformanceEvent.Ready,
+      fields: expect.objectContaining({ workerPid: result.pid, elapsedMs: expect.any(Number) }) }));
     expect(events).toContainEqual(expect.objectContaining({ event: PerformanceEvent.Exit,
       fields: expect.objectContaining({ workerPid: result.pid, killToExitMs: expect.any(Number) }) }));
     expect(events).toContainEqual(expect.objectContaining({ outcome: PerformanceOutcome.Succeeded,
@@ -113,7 +241,9 @@ describe('content-free history worker performance diagnostics', () => {
     const events = capturePerformanceDiagnostics();
     const filename = script("process.once('message',()=>{while(true){}});");
     await expect(new RemoteHistoryJob().run(filename, {}, { ...options, timeoutMs: 100 })).rejects.toThrow('REMOTE_IMPORT_BUDGET');
-    const job = new RemoteHistoryJob(), cancelled = job.run(filename, {}, options); job.cancel();
+    const job = new RemoteHistoryJob(), cancelled = job.run(filename, {}, options);
+    await vi.waitFor(() => expect(events.filter(event => event.event === PerformanceEvent.Ready)).toHaveLength(2));
+    job.cancel();
     await expect(cancelled).rejects.toThrow('REMOTE_IMPORT_CONTEXT_CHANGED');
     const invalid = script("process.once('message',()=>process.send({jobId:'private-wrong-id',error:'private-error'}));");
     await expect(new RemoteHistoryJob().run(invalid, {}, options)).rejects.toThrow('REMOTE_IMPORT_INVALID_RESULT');
