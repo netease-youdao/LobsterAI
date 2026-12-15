@@ -397,9 +397,16 @@ describe('registerDshHostHandlers plugin IPC', () => {
   test('refuses a plugin restart while tasks run and rejects stale restore points before stopping', async () => {
     const callOps = vi.fn().mockResolvedValue({ idle: false });
     const restart = vi.fn();
+    let currentStatus: { id?: string; phase: RecoveryPhase; safe: boolean } = {
+      id: 'rev-1',
+      phase: RecoveryPhase.Pending,
+      safe: false,
+    };
+    const canRestore = vi.fn().mockResolvedValue(false);
     const pluginRecovery = {
-      status: async () => ({ phase: RecoveryPhase.Pending, safe: false }),
-      exclusive: (run: () => Promise<unknown>) => run(), canRestore: async () => false,
+      status: async () => currentStatus,
+      exclusive: (run: () => Promise<unknown>) => run(),
+      canRestore,
     };
     const manager = { pluginRecovery, restart, isReady: () => true, getClient: () => ({ callOps }), getStatus: () => ({}) };
     registerDshHostHandlers({ getHostManager: () => manager as unknown as DshHostManager,
@@ -411,6 +418,10 @@ describe('registerDshHostHandlers plugin IPC', () => {
     callOps.mockResolvedValue({ idle: true });
     expect(await recover({}, RecoveryAction.Restore)).toMatchObject({ error: RecoveryError.Failed });
     expect(restart).not.toHaveBeenCalled();
+    currentStatus = { id: 'rev-1', phase: RecoveryPhase.Applied, safe: false };
+    expect(await recover({}, RecoveryAction.VerifyRestore)).toMatchObject({ id: 'rev-1', canRestore: false });
+    canRestore.mockResolvedValue(true);
+    expect(await recover({}, RecoveryAction.VerifyRestore)).toMatchObject({ id: 'rev-1', canRestore: true });
     expect(await reboot({})).toMatchObject({ ok: true });
     expect(restart).toHaveBeenCalledOnce();
   });
@@ -1944,7 +1955,8 @@ describe('registerDshHostHandlers live HMR Typert RPC path', () => {
     listAgentPresets.mockResolvedValueOnce([
       { id: 'lobsterai', name: 'LobsterAI', order: 0, isDefault: true },
       { id: 'standard', name: 'standard', order: 1, isDefault: false },
-      { id: 'ptc', name: 'ptc', order: 2, isDefault: false },
+      { id: 'chat', order: 2, isDefault: false },
+      { id: 'ptc', name: 'ptc', order: 3, isDefault: false },
     ]);
     expect(await registeredHandlers.get(DshHostIpc.ListAgentPresets)!({})).toMatchObject({
       ok: true,

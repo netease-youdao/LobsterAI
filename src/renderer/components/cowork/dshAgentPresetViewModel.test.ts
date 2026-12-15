@@ -20,16 +20,17 @@ import {
 const BUILTIN_ONLY_PRESETS: DshAgentPresetInfo[] = [
   { id: 'lobsterai', name: 'LobsterAI', order: 0, isDefault: true },
   { id: 'standard', name: 'standard', order: 1, isDefault: false },
-  { id: 'ptc', name: 'ptc', order: 2, isDefault: false },
-  { id: 'minimal', name: 'minimal', order: 3, isDefault: false },
-  { id: 'cordis', name: 'cordis', order: 4, isDefault: false },
+  { id: 'chat', order: 2, isDefault: false },
+  { id: 'ptc', name: 'ptc', order: 3, isDefault: false },
+  { id: 'minimal', name: 'minimal', order: 4, isDefault: false },
+  { id: 'cordis', name: 'cordis', order: 5, isDefault: false },
 ];
 
 const SAMPLE_PRESETS: DshAgentPresetInfo[] = [
   ...BUILTIN_ONLY_PRESETS,
-  { id: 'pi-plus', name: 'Pi+模式', description: 'Code Mode', order: 6, isDefault: false },
+  { id: 'pi-plus', name: 'Pi+模式', description: 'Code Mode', order: 7, isDefault: false },
   { id: 'broken-preset', name: 'Broken', order: 2, broken: 'missing dep', isDefault: false },
-  { id: 'pi', name: 'Pi 模式', description: 'Minimal', order: 5, isDefault: false },
+  { id: 'pi', name: 'Pi 模式', description: 'Minimal', order: 6, isDefault: false },
 ];
 
 describe('dshAgentPresetViewModel', () => {
@@ -37,6 +38,7 @@ describe('dshAgentPresetViewModel', () => {
     expect(getUsableDshAgentPresets(SAMPLE_PRESETS).map((p) => p.id)).toEqual([
       'lobsterai',
       'standard',
+      'chat',
       'ptc',
       'minimal',
       'cordis',
@@ -47,6 +49,7 @@ describe('dshAgentPresetViewModel', () => {
 
   test('includes DSH native modes by default and distinguishes third-party presets', () => {
     expect(isBuiltinDeveloperDshAgentPreset('standard')).toBe(true);
+    expect(isBuiltinDeveloperDshAgentPreset('chat')).toBe(true);
     expect(isBuiltinDeveloperDshAgentPreset('cordis')).toBe(true);
     expect(isBuiltinDeveloperDshAgentPreset('pi')).toBe(false);
     expect(isBuiltinDeveloperDshAgentPreset('lobsterai')).toBe(false);
@@ -54,6 +57,7 @@ describe('dshAgentPresetViewModel', () => {
     expect(filterVisibleDshAgentPresets(SAMPLE_PRESETS).map((p) => p.id)).toEqual([
       'lobsterai',
       'standard',
+      'chat',
       'ptc',
       'minimal',
       'cordis',
@@ -136,6 +140,8 @@ describe('dshAgentPresetViewModel', () => {
       dshAgentPresetDefaultDesc: 'Default LobsterAI mode',
       dshAgentPresetStandardName: '标准模式',
       dshAgentPresetStandardDesc: '处理代码、文件和资料',
+      dshAgentPresetChatName: '聊天模式',
+      dshAgentPresetChatDesc: '接近 DeepSeek 网页端的对话体验',
       dshAgentPresetPtcName: 'PTC 模式',
       dshAgentPresetPtcDesc: '适合批量调用工具',
       dshAgentPresetMinimalName: '极简模式',
@@ -152,6 +158,10 @@ describe('dshAgentPresetViewModel', () => {
     expect(resolveDshAgentPresetCopy('standard', SAMPLE_PRESETS, t)).toEqual({
       name: '标准模式',
       description: '处理代码、文件和资料',
+    });
+    expect(resolveDshAgentPresetCopy('chat', SAMPLE_PRESETS, t)).toEqual({
+      name: '聊天模式',
+      description: '接近 DeepSeek 网页端的对话体验',
     });
     expect(resolveDshAgentPresetCopy('cordis', SAMPLE_PRESETS, t)).toEqual({
       name: '创造模式',

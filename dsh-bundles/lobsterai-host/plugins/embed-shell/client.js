@@ -12,7 +12,15 @@ window.__ModuleLoader__.load({
     const PANEL_KIND_PLUGINS_TAB = 'plugins-tab';
     const PANEL_KIND_SESSION_VIEW = 'session-view';
     const CONVERSATION_STORE_KEY = 'dsh.conversation';
-    const ALLOWED_SESSION_VIEWS = new Set(['trajectory', 'stats']);
+    const SESSION_VIEW_ID_PATTERN = /^[\w@][\w@./-]{0,159}$/;
+    const RUNTIME_CATALOG_CHANNEL = 'dshHost:sessionExtensions:runtimeCatalog';
+    const RUNTIME_CATALOG_DEBOUNCE_MS = 50;
+    const BUILTIN_HEADER_ACTION_IDS = new Set([
+      'agent-preset',
+      'agent-terminals',
+      'schedule-catalog',
+      'session-panel',
+    ]);
 
     function normalizePanelKind(value) {
       const normalized = String(value || '').trim().toLowerCase();
@@ -23,8 +31,63 @@ window.__ModuleLoader__.load({
     }
 
     function normalizeSessionView(value) {
-      const normalized = String(value || '').trim().toLowerCase();
-      return ALLOWED_SESSION_VIEWS.has(normalized) ? normalized : '';
+      const trimmed = String(value || '').trim();
+      if (!trimmed || trimmed === 'chat') return '';
+      return SESSION_VIEW_ID_PATTERN.test(trimmed) ? trimmed : '';
+    }
+
+    function resolveSlotEntryLabel(rawLabel, fallback) {
+      try {
+        const value = typeof rawLabel === 'function' ? rawLabel() : rawLabel;
+        if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 80);
+        if (value && typeof value === 'object') {
+          if (typeof value.zh === 'string' && value.zh.trim()) return value.zh.trim().slice(0, 80);
+          if (typeof value.en === 'string' && value.en.trim()) return value.en.trim().slice(0, 80);
+        }
+      } catch {
+        // Isolate broken third-party label getters.
+      }
+      return fallback;
+    }
+
+    function collectRuntimeCatalog(ctx, activeLocale) {
+      const views = [];
+      const seen = new Set();
+      for (const entry of readSlotEntries(ctx, 'conversation.view')) {
+        const id = entry && entry.options && typeof entry.options.id === 'string'
+          ? entry.options.id.trim()
+          : '';
+        if (!id || id === 'chat' || seen.has(id) || !SESSION_VIEW_ID_PATTERN.test(id)) continue;
+        seen.add(id);
+        const order = typeof entry.options.order === 'number' && Number.isFinite(entry.options.order)
+          ? entry.options.order
+          : 100;
+        views.push({
+          id,
+          label: resolveSlotEntryLabel(entry.options.label, id),
+          order,
+        });
+      }
+      let headerActionCount = 0;
+      for (const slotName of ['conversation.session.header.actions', 'conversation.session.header.utilities']) {
+        for (const entry of readSlotEntries(ctx, slotName)) {
+          const id = entry && entry.options && typeof entry.options.id === 'string'
+            ? entry.options.id.trim()
+            : '';
+          if (BUILTIN_HEADER_ACTION_IDS.has(id) || id.startsWith('@lobsterai/')) continue;
+          const pkg = typeof entry?.plugin === 'string' ? entry.plugin : '';
+          if (pkg.startsWith('@lobsterai/')) continue;
+          headerActionCount += 1;
+        }
+      }
+      return {
+        type: RUNTIME_CATALOG_CHANNEL,
+        locale: activeLocale || undefined,
+        views,
+        tabs: [],
+        headerActionCount,
+        hasTabsInfo: false,
+      };
     }
 
     function parseEmbedParamsFromHash(rawHash) {
@@ -471,7 +534,12 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
           window.clearTimeout(readyTimer);
           readyTimer = null;
         }
-        if (state) document.documentElement.dataset.lobsterEmbedTarget = state.panelKind + ':' + state.panel;
+        if (state) {
+          document.documentElement.dataset.lobsterEmbedTarget =
+            state.panelKind === PANEL_KIND_SESSION_VIEW
+              ? `${PANEL_KIND_SESSION_VIEW}:${state.sessionId}:${state.view}`
+              : `${state.panelKind}:${state.panel}`;
+        }
         document.documentElement.dataset.lobsterEmbedReady = 'true';
       };
 
@@ -482,9 +550,8 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
         readyTimer = window.setTimeout(() => {
           readyTimer = null;
           if (state?.full) return;
-          // A visible document alone cannot confirm the requested panel.
-          document.documentElement.dataset.lobsterEmbedReady =
-            state?.panelKind === PANEL_KIND_SESSION_VIEW ? 'true' : 'missing';
+          // A visible document alone cannot confirm the requested panel or session view.
+          document.documentElement.dataset.lobsterEmbedReady = 'missing';
         }, FALLBACK_READY_TIMEOUT_MS);
       };
 
@@ -621,7 +688,9 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
           sessionViewSyncTimer = null;
         }
         if (sessionViewSyncAttempts >= 40) {
-          markReady();
+          if (!state?.full) {
+            document.documentElement.dataset.lobsterEmbedReady = 'missing';
+          }
           return;
         }
         sessionViewSyncAttempts += 1;
@@ -838,6 +907,46 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
         return activatePluginsTab(state.panel, forceResetView);
       };
 
+      let catalogTimer = null;
+      let lastCatalogSignature = '';
+      const clearCatalogTimer = () => {
+        if (catalogTimer !== null) {
+          window.clearTimeout(catalogTimer);
+          catalogTimer = null;
+        }
+      };
+      const flushRuntimeCatalog = () => {
+        if (typeof window.postMessage !== 'function' || !window.location?.origin) return;
+        let activeLocale = state?.lang || '';
+        try {
+          const snap = localeService && typeof localeService.getLocale === 'function'
+            ? localeService.getLocale()
+            : null;
+          if (snap && typeof snap.active === 'string' && snap.active.trim()) {
+            activeLocale = snap.active.trim().toLowerCase();
+          }
+        } catch {
+          // Best-effort locale read.
+        }
+        const payload = collectRuntimeCatalog(ctx, activeLocale);
+        const signature = JSON.stringify(payload);
+        if (signature === lastCatalogSignature) return;
+        lastCatalogSignature = signature;
+        try {
+          window.postMessage(payload, window.location.origin);
+        } catch {
+          // Ignore posting errors during teardown.
+        }
+      };
+      const scheduleRuntimeCatalog = () => {
+        if (typeof window.postMessage !== 'function' || !window.location?.origin) return;
+        clearCatalogTimer();
+        catalogTimer = window.setTimeout(() => {
+          catalogTimer = null;
+          flushRuntimeCatalog();
+        }, RUNTIME_CATALOG_DEBOUNCE_MS);
+      };
+
       // Optional service injections for theme, locale, and session-view navigation.
       if (typeof ctx.inject === 'function') {
         ctx.inject(['theme'], (themeCtx) => {
@@ -850,7 +959,14 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
         ctx.inject(['locale'], (localeCtx) => {
           localeService = localeCtx.locale;
           syncThemeAndLocale(state);
+          const offLocale = typeof localeService?.subscribe === 'function'
+            ? localeService.subscribe(() => {
+                scheduleRuntimeCatalog();
+              })
+            : null;
+          scheduleRuntimeCatalog();
           return () => {
+            if (typeof offLocale === 'function') offLocale();
             localeService = null;
           };
         });
@@ -928,10 +1044,6 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
           openSessionRequestedForId = '';
           lastOpenSessionCallAt = 0;
         }
-        const stayingInSessionView =
-          state
-          && state.panelKind === PANEL_KIND_SESSION_VIEW
-          && next.panelKind === PANEL_KIND_SESSION_VIEW;
         clearSessionViewSyncTimer();
         state = next;
         syncEmbedModeAttribute(state);
@@ -939,7 +1051,7 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
         if (targetChanged && hasPendingEmbedTarget(state)) {
           activePluginsTabTarget = '';
           const alreadyMatched = trySelectTargetPanel({ forceResetView: true });
-          if (!alreadyMatched && !stayingInSessionView) {
+          if (!alreadyMatched) {
             document.documentElement.dataset.lobsterEmbedReady = 'false';
             armReadyFallback();
           }
@@ -966,11 +1078,19 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
         });
         const offConversationView = ctx.slots.subscribe('conversation.view', () => {
           trySelectTargetPanel();
+          scheduleRuntimeCatalog();
+        });
+        const offHeaderActions = ctx.slots.subscribe('conversation.session.header.actions', () => {
+          scheduleRuntimeCatalog();
+        });
+        const offHeaderUtilities = ctx.slots.subscribe('conversation.session.header.utilities', () => {
+          scheduleRuntimeCatalog();
         });
         const offConversationSession = ctx.slots.subscribe('conversation.session', () => {
           trySelectTargetPanel();
         });
         window.addEventListener('hashchange', handleHashChange);
+        scheduleRuntimeCatalog();
 
         if (!trySelectTargetPanel()) {
           armReadyFallback();
@@ -981,10 +1101,13 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
             window.clearTimeout(readyTimer);
             readyTimer = null;
           }
+          clearCatalogTimer();
           clearSessionViewSyncTimer();
           detachSettingsGuard();
           window.removeEventListener('hashchange', handleHashChange);
           offConversationSession();
+          offHeaderUtilities();
+          offHeaderActions();
           offConversationView();
           offPluginsTab();
           offSettingsSection();

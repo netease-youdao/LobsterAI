@@ -226,6 +226,7 @@ export const DEFAULT_DSH_PERMISSION_PRESET: DshPermissionPreset = DshPermissionP
 export const DEFAULT_DSH_AGENT_PRESET_ID = 'lobsterai';
 export const DSH_BUILTIN_DEVELOPER_AGENT_PRESET_IDS = [
   'standard',
+  'chat',
   'ptc',
   'minimal',
   'cordis',

@@ -1,14 +1,15 @@
-import { ArrowPathIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline';
+import { ArrowPathIcon, ArrowTopRightOnSquareIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 
 import { i18nService } from '@/services/i18n';
 
 import { DSH_ECOSYSTEM_PARTITION } from '../../../shared/dshEngine/hostConstants';
+import { SessionViewReadyState } from '../../../shared/dshEngine/sessionExtensions';
 import { useDshEmbedUrl } from '../dsh/useDshEmbedUrl';
 import {
   buildDshSessionViewHash,
+  buildDshSessionViewTargetKey,
   buildDshSessionViewUrl,
-  type DshSessionObservabilityViewId,
 } from './sessionObservability';
 
 interface DshSessionWebviewElement extends HTMLElement {
@@ -22,12 +23,15 @@ interface DshWebviewFailLoadEvent extends Event {
   isMainFrame?: boolean;
 }
 
-export interface DshSessionObservabilityViewProps {
+export interface DshSessionViewHostProps {
   dshSessionId: string;
-  view: DshSessionObservabilityViewId;
+  view: string;
   visible: boolean;
   onReturnToChat: () => void;
+  onOpenWorkbench?: () => void;
 }
+
+export type DshSessionObservabilityViewProps = DshSessionViewHostProps;
 
 const EMBED_READY_POLL_INTERVAL_MS = 120;
 const EMBED_READY_TIMEOUT_MS = 4500;
@@ -37,18 +41,19 @@ const readDocumentTheme = (): 'light' | 'dark' =>
     ? 'dark'
     : 'light';
 
-export const DshSessionObservabilityView: React.FC<DshSessionObservabilityViewProps> = ({
+export const DshSessionViewHost: React.FC<DshSessionViewHostProps> = ({
   dshSessionId,
   view,
   visible,
   onReturnToChat,
+  onOpenWorkbench,
 }) => {
   const t = (key: string) => i18nService.t(key);
   const language: 'zh' | 'en' = i18nService.getLanguage() === 'en' ? 'en' : 'zh';
 
   const [effectiveTheme, setEffectiveTheme] = useState<'light' | 'dark'>(readDocumentTheme);
   const [isWebviewReady, setIsWebviewReady] = useState(false);
-  const [isEmbedReady, setIsEmbedReady] = useState(false);
+  const [embedStatus, setEmbedStatus] = useState<SessionViewReadyState>(SessionViewReadyState.Loading);
 
   const webviewRef = useRef<DshSessionWebviewElement | null>(null);
   const [webviewNode, setWebviewNode] = useState<DshSessionWebviewElement | null>(null);
@@ -85,7 +90,7 @@ export const DshSessionObservabilityView: React.FC<DshSessionObservabilityViewPr
     if (webviewRef.current === node) return;
     webviewRef.current = node;
     setIsWebviewReady(false);
-    setIsEmbedReady(false);
+    setEmbedStatus(SessionViewReadyState.Loading);
     setWebviewNode(node);
   }, []);
 
@@ -110,51 +115,9 @@ export const DshSessionObservabilityView: React.FC<DshSessionObservabilityViewPr
   useEffect(() => {
     if (!webviewNode) return undefined;
 
-    let cancelled = false;
-    let pollTimer: number | null = null;
-
-    const clearPoll = () => {
-      if (pollTimer !== null) {
-        window.clearTimeout(pollTimer);
-        pollTimer = null;
-      }
-    };
-
-    const waitForEmbedReady = (startedAt: number) => {
-      if (cancelled || !webviewNode.executeJavaScript) {
-        setIsEmbedReady(true);
-        return;
-      }
-      void webviewNode
-        .executeJavaScript('document.documentElement.dataset.lobsterEmbedReady === "true"')
-        .then((ready) => {
-          if (cancelled) return;
-          if (ready === true || Date.now() - startedAt >= EMBED_READY_TIMEOUT_MS) {
-            setIsEmbedReady(true);
-            return;
-          }
-          pollTimer = window.setTimeout(() => {
-            waitForEmbedReady(startedAt);
-          }, EMBED_READY_POLL_INTERVAL_MS);
-        })
-        .catch(() => {
-          if (cancelled) return;
-          if (Date.now() - startedAt >= EMBED_READY_TIMEOUT_MS) {
-            setIsEmbedReady(true);
-            return;
-          }
-          pollTimer = window.setTimeout(() => {
-            waitForEmbedReady(startedAt);
-          }, EMBED_READY_POLL_INTERVAL_MS);
-        });
-    };
-
     const handleDomReady = () => {
       setLoadError(null);
       setIsWebviewReady(true);
-      syncEmbedHash(webviewNode);
-      clearPoll();
-      waitForEmbedReady(Date.now());
     };
 
     const handleFailLoad = (event: Event) => {
@@ -163,30 +126,89 @@ export const DshSessionObservabilityView: React.FC<DshSessionObservabilityViewPr
       if (failEvent.errorCode === -3 || failEvent.isMainFrame === false) {
         return;
       }
-      clearPoll();
       setLoadError(failEvent.errorDescription || t('dshPluginsEmbeddedLoadFailed'));
       setIsWebviewReady(true);
-      setIsEmbedReady(true);
+      setEmbedStatus(SessionViewReadyState.Error);
     };
 
     webviewNode.addEventListener('dom-ready', handleDomReady);
     webviewNode.addEventListener('did-fail-load', handleFailLoad);
     return () => {
-      cancelled = true;
-      clearPoll();
       webviewNode.removeEventListener('dom-ready', handleDomReady);
       webviewNode.removeEventListener('did-fail-load', handleFailLoad);
     };
-  }, [setLoadError, syncEmbedHash, webviewNode]);
+  }, [setLoadError, webviewNode]);
 
-  // Switch between Trajectory / Stats / sessions / theme / language without reloading the webview.
+  // Switch between views / sessions / theme / language without reloading the webview,
+  // and wait for `embed-shell` to confirm the exact `session-view:<sessionId>:<view>` target.
   useEffect(() => {
-    if (!isWebviewReady || !webviewNode) return;
+    if (!isWebviewReady || !webviewNode || loadError) return undefined;
     syncEmbedHash(webviewNode);
-  }, [dshSessionId, effectiveTheme, isWebviewReady, language, syncEmbedHash, view, webviewNode]);
+    const expectedTarget = buildDshSessionViewTargetKey(dshSessionId, view);
+    setEmbedStatus(SessionViewReadyState.Loading);
 
+    let cancelled = false;
+    let pollTimer: number | null = null;
+    const startedAt = Date.now();
+
+    const clearPoll = () => {
+      if (pollTimer !== null) {
+        window.clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+    };
+
+    const pollReady = () => {
+      if (cancelled || !webviewNode.executeJavaScript) return;
+      void webviewNode
+        .executeJavaScript(
+          '({ready:document.documentElement.dataset.lobsterEmbedReady,target:document.documentElement.dataset.lobsterEmbedTarget})',
+        )
+        .then((raw) => {
+          if (cancelled) return;
+          const state = raw as { ready?: string; target?: string } | undefined;
+          if (state?.ready === 'true' && state.target === expectedTarget) {
+            setEmbedStatus(SessionViewReadyState.Ready);
+            return;
+          }
+          if (state?.ready === 'missing' || Date.now() - startedAt >= EMBED_READY_TIMEOUT_MS) {
+            setEmbedStatus(SessionViewReadyState.Missing);
+            return;
+          }
+          pollTimer = window.setTimeout(pollReady, EMBED_READY_POLL_INTERVAL_MS);
+        })
+        .catch(() => {
+          if (cancelled) return;
+          if (Date.now() - startedAt >= EMBED_READY_TIMEOUT_MS) {
+            setEmbedStatus(SessionViewReadyState.Missing);
+            return;
+          }
+          pollTimer = window.setTimeout(pollReady, EMBED_READY_POLL_INTERVAL_MS);
+        });
+    };
+
+    pollTimer = window.setTimeout(pollReady, 40);
+    return () => {
+      cancelled = true;
+      clearPoll();
+    };
+  }, [dshSessionId, effectiveTheme, isWebviewReady, language, loadError, syncEmbedHash, view, webviewNode]);
+
+  const handleRetry = () => {
+    setLoadError(null);
+    setEmbedStatus(SessionViewReadyState.Loading);
+    if (webviewRef.current && initialWebviewUrl && isWebviewReady) {
+      setIsWebviewReady(false);
+      webviewRef.current.reload?.();
+      return;
+    }
+    void fetchAuthenticatedUrl(true);
+  };
+
+  const isMissing = !loadError && embedStatus === SessionViewReadyState.Missing;
+  const isConfirmedReady = !loadError && isWebviewReady && embedStatus === SessionViewReadyState.Ready;
   const showLoadingOverlay =
-    visible && (isLoadingUrl || (Boolean(initialWebviewUrl) && (!isWebviewReady || !isEmbedReady))) && !loadError;
+    visible && !loadError && !isMissing && (isLoadingUrl || (Boolean(initialWebviewUrl) && !isConfirmedReady));
 
   return (
     <div
@@ -202,7 +224,7 @@ export const DshSessionObservabilityView: React.FC<DshSessionObservabilityViewPr
           ref: handleWebviewRef,
           src: initialWebviewUrl,
           partition: DSH_ECOSYSTEM_PARTITION,
-          className: 'h-full w-full',
+          className: isConfirmedReady ? 'h-full w-full' : 'invisible h-full w-full',
           allowpopups: 'true',
         })
       )}
@@ -214,24 +236,36 @@ export const DshSessionObservabilityView: React.FC<DshSessionObservabilityViewPr
         </div>
       )}
 
-      {loadError && (
-        <div className="flex h-full flex-col items-center justify-center px-6 text-center">
+      {(loadError || isMissing) && (
+        <div className="absolute inset-0 z-10 flex h-full flex-col items-center justify-center bg-background px-6 text-center">
           <span className="inline-flex h-11 w-11 items-center justify-center rounded-xl bg-amber-400/15 text-amber-600 dark:text-amber-400">
             <ExclamationTriangleIcon className="h-5 w-5" />
           </span>
           <h2 className="mt-3 text-sm font-medium text-foreground">
-            {t('dshPluginsEmbeddedLoadFailed')}
+            {t(loadError ? 'dshPluginsEmbeddedLoadFailed' : 'coworkSessionViewMissingTitle')}
           </h2>
-          <p className="mt-1 max-w-md text-xs text-secondary">{loadError}</p>
-          <div className="mt-4 flex items-center gap-2">
+          <p className="mt-1 max-w-md text-xs text-secondary">
+            {loadError || t('coworkSessionViewMissingDesc')}
+          </p>
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
             <button
               type="button"
-              onClick={() => void fetchAuthenticatedUrl(true)}
+              onClick={handleRetry}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-action px-3.5 text-xs font-medium text-action-foreground transition-colors hover:bg-action-hover"
             >
               <ArrowPathIcon className="h-3.5 w-3.5" />
               {t('dshPluginsEmbeddedRetry')}
             </button>
+            {onOpenWorkbench && (
+              <button
+                type="button"
+                onClick={onOpenWorkbench}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-surface px-3.5 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised"
+              >
+                <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" />
+                {t('coworkSessionExtensionOpenWorkbench')}
+              </button>
+            )}
             <button
               type="button"
               onClick={onReturnToChat}
@@ -246,4 +280,5 @@ export const DshSessionObservabilityView: React.FC<DshSessionObservabilityViewPr
   );
 };
 
-export default DshSessionObservabilityView;
+export const DshSessionObservabilityView = DshSessionViewHost;
+export default DshSessionViewHost;

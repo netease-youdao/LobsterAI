@@ -39,6 +39,18 @@ export function registerPluginRecovery(
     const recovery = manager.pluginRecovery;
     try {
       if (action === RecoveryAction.Status) return await recovery.status();
+      if (action === RecoveryAction.VerifyRestore) {
+        const current = await recovery.status();
+        if (current.phase !== RecoveryPhase.Applied || current.safe || current.error || current.canRestore === false) {
+          return current;
+        }
+        const canRestore = await recovery.canRestore().catch(() => false);
+        const latest = await recovery.status();
+        if (latest.id !== current.id || latest.phase !== RecoveryPhase.Applied || latest.safe || latest.error) {
+          return latest;
+        }
+        return { ...latest, canRestore };
+      }
       return await recovery.exclusive(async () => {
         if (!allowed(event) || manager !== getManager()) return failed;
         if (action === RecoveryAction.Discard) {

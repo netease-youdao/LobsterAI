@@ -40,6 +40,10 @@ import {
   parseDshPermissionPreset,
   WORKSPACES_DIR_NAME,
 } from '../../../shared/dshEngine/hostConstants';
+import {
+  type SessionExtensionCatalogSnapshot,
+  SessionExtensionIpc,
+} from '../../../shared/dshEngine/sessionExtensions';
 import { McpIpcChannel, McpToolStatus } from '../../../shared/mcp/constants';
 import {
   OpenClawEngineErrorCode,
@@ -54,6 +58,7 @@ import {
   filterRetainedChannelInstances,
 } from '../../im/dshChannelsBridge';
 import type { ResolvePopoScheduleGroup } from '../../im/popoScheduledDelivery';
+import { listEnrichedPlugins } from '../../ipcHandlers/dshHost/handlers';
 import {
   decodePlainOrBase64McpOAuthToken,
   type McpOAuthFetch,
@@ -149,6 +154,7 @@ import {
   isPendingMessageEditDshSession,
   LocalDshSessionDeletions,
 } from './localDshSessionDeletions';
+import { SessionExtensionRegistry } from './sessionExtensionRegistry';
 
 export interface DshCompatEngineStatus {
   phase: OpenClawEnginePhase;
@@ -579,6 +585,7 @@ export class DshBootstrap {
     dispose: () => void;
   };
   readonly workbench: DshWorkbench;
+  readonly sessionExtensionRegistry: SessionExtensionRegistry;
   private lastImInstances: DshChannelInstanceConfig[] | null = null;
   private startPromise: Promise<DshCompatEngineStatus> | null = null;
   private started = false;
@@ -597,7 +604,12 @@ export class DshBootstrap {
 
   constructor(options: DshBootstrapOptions) {
     this.options = options;
-    this.workbench = new DshWorkbench(options.ecosystemWindowTitle ?? 'DeepSeek Harness');
+    this.workbench = new DshWorkbench(
+      options.ecosystemWindowTitle ?? 'DeepSeek Harness',
+      (payload) => {
+        this.sessionExtensionRegistry.updateRuntimeCatalog(payload);
+      },
+    );
     const bundled = options.runtimePaths ?? resolveBundledDshPaths({
       isPackaged: app.isPackaged,
       appRootDir: app.getAppPath(),
@@ -613,6 +625,12 @@ export class DshBootstrap {
     fs.mkdirSync(this.workspacesDir, { recursive: true });
 
     this.kvStorage = createSqliteKvStoragePort(options.db);
+    this.sessionExtensionRegistry = new SessionExtensionRegistry({
+      kvStorage: this.kvStorage,
+      onChanged: (snapshot) => {
+        this.broadcastSessionExtensionsChanged(snapshot);
+      },
+    });
     this.defaultPermissionPreset = resolveInitialDshPermissionPreset(options.db, this.kvStorage);
     this.cleanShutdownMarkerPath = path.join(
       options.userDataDir,
@@ -954,16 +972,30 @@ export class DshBootstrap {
     }
 
     this.hostManager.on('phaseChange', (_phase, hostStatus: DshHostStatus) => {
-      if (hostStatus.phase !== DshHostPhase.Ready) this.workbench.dispose();
+      if (hostStatus.phase !== DshHostPhase.Ready) {
+        this.workbench.dispose();
+        if (this.hostManager.isBaseProfile?.()) {
+          this.sessionExtensionRegistry.syncPlugins({
+            runtimeVersion: hostStatus.runtimeVersion,
+            plugins: [],
+            safeMode: true,
+          });
+        }
+      }
       options.onStatusChange?.(this.mapEffectiveEngineStatus(hostStatus), hostStatus);
       if (hostStatus.phase === DshHostPhase.Ready) {
         this.runtimeAdapter.syncHostConnection();
+        void this.refreshSessionExtensions();
       }
       if (hostStatus.phase === DshHostPhase.Ready && this.lastImInstances) {
         void this.channelsBridge.syncInstances(this.lastImInstances).catch((error) => {
           console.warn('[DshBootstrap] Failed to replay IM channels after host ready:', error);
         });
       }
+    });
+
+    this.hostManager.on('pluginsChanged', () => {
+      void this.refreshSessionExtensions();
     });
 
     this.hostManager.on('log', (entry: { stream: string; text: string }) => {
@@ -1116,6 +1148,25 @@ export class DshBootstrap {
     }
     await this.runtimeAdapter.setSessionPermissionPreset(validated, normalizedSessionId, checkAccess);
     return this.getPermissionPreset(normalizedSessionId);
+  }
+
+  async refreshSessionExtensions(): Promise<SessionExtensionCatalogSnapshot> {
+    try {
+      const status = this.hostManager.getStatus();
+      const { plugins } = await listEnrichedPlugins(this.hostManager, status.profileDir, this.runtimeDir);
+      return this.sessionExtensionRegistry.syncPlugins({
+        runtimeVersion: status.runtimeVersion,
+        plugins,
+        safeMode: Boolean(this.hostManager.isBaseProfile?.()),
+      });
+    } catch (error) {
+      console.warn('[DshBootstrap] Failed to refresh session extensions:', error);
+      return this.sessionExtensionRegistry.getSnapshot();
+    }
+  }
+
+  private broadcastSessionExtensionsChanged(snapshot: SessionExtensionCatalogSnapshot): void {
+    this.broadcastScheduledTaskEvent(SessionExtensionIpc.Changed, snapshot);
   }
 
   private broadcastScheduledTaskEvent(channel: string, payload?: unknown): void {

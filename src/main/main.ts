@@ -174,6 +174,7 @@ import {
   DshOpsAction,
   isDshApprovalRequestId,
 } from '../shared/dshEngine/hostConstants';
+import { SessionExtensionIpc } from '../shared/dshEngine/sessionExtensions';
 import {
   EnterpriseAccountIpcChannel,
   EnterpriseAccountMode,
@@ -570,6 +571,7 @@ import {
 import { type LobsterMcpServerRecord, type LobsterProviderConfig, usesLobsterPlanAuth } from './libs/dsh/dshProviderSync';
 import { createDshRemoteAgentSettingsProvider } from './libs/dsh/dshRemoteAgentSettingsTool';
 import { createDshSkillInstallProvider } from './libs/dsh/dshSkillInstallTool';
+import { workbenchOriginMatches } from './libs/dsh/workbenchPolicy';
 import { DshUsageTelemetry } from './libs/dshUsageTelemetry';
 import {
   getExpertStoreUrl,
@@ -4557,6 +4559,10 @@ const PRELOAD_PATH = app.isPackaged
 const BROWSER_ANNOTATION_PRELOAD_PATH = app.isPackaged
   ? path.join(__dirname, 'browserAnnotationPreload.js')
   : path.join(__dirname, '../dist-electron/browserAnnotationPreload.js');
+
+const DSH_EMBED_CATALOG_PRELOAD_PATH = app.isPackaged
+  ? path.join(__dirname, 'dshEmbedCatalogPreload.js')
+  : path.join(__dirname, '../dist-electron/dshEmbedCatalogPreload.js');
 
 // 获取应用图标路径（Windows 使用 .ico，其他平台使用 .png）
 const getAppIconPath = (): string | undefined => {
@@ -11244,6 +11250,7 @@ if (!gotTheLock) {
   registerDshHostHandlers({
     getMainWindow: () => mainWindow,
     getHostManager: () => getDshBootstrap().hostManager,
+    getSessionExtensionRegistry: () => getDshBootstrap().sessionExtensionRegistry,
     getRecoveryTask: id => accountRuntimeReady && remoteCredentialsAllowed && canViewCoworkSession(id) ? getDshBootstrap().runtimeAdapter.getRecoveryTask(id) : null,
     getRuntimeDir: () => getDshBootstrap().runtimeDir,
     getExecutablePath: () => getDshBootstrap().executablePath,
@@ -16452,6 +16459,7 @@ if (!gotTheLock) {
 
       if (isDshEmbedWebview) {
         webPreferences.partition = DSH_ECOSYSTEM_PARTITION;
+        webPreferences.preload = DSH_EMBED_CATALOG_PRELOAD_PATH;
         params.partition = DSH_ECOSYSTEM_PARTITION;
         params.allowpopups = 'true';
       } else {
@@ -16472,6 +16480,18 @@ if (!gotTheLock) {
 
     mainWindow.webContents.on('did-attach-webview', (_event, guestWebContents) => {
       if (guestWebContents.session === session.fromPartition(DSH_ECOSYSTEM_PARTITION)) {
+        guestWebContents.ipc.on(SessionExtensionIpc.RuntimeCatalog, (ipcEvent, payload) => {
+          const dshOrigin = dshBootstrap?.hostManager?.getStatus().origin ?? null;
+          if (
+            !dshOrigin
+            || ipcEvent.sender !== guestWebContents
+            || ipcEvent.senderFrame !== guestWebContents.mainFrame
+            || !workbenchOriginMatches(guestWebContents.getURL(), dshOrigin)
+          ) {
+            return;
+          }
+          dshBootstrap?.sessionExtensionRegistry.updateRuntimeCatalog(payload);
+        });
         guestWebContents.setWindowOpenHandler(({ url }) => {
           if (/^https?:\/\//i.test(url)) {
             void shell.openExternal(url);

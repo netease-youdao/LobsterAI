@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { DSH_CHANNELS_BUNDLE_NAME, DSH_HOST_BUNDLE_NAME, DshPluginHealth } from '../../../shared/dshEngine/hostConstants';
 import {
-  type PluginRecoveryStatus, RECOVERABLE_PLUGINS, RecoveryError, RecoveryPhase,
+  type PluginRecoveryStatus, RECOVERABLE_PLUGINS, RecoveryError, RecoveryPhase, RestoreReason,
 } from '../../../shared/dshEngine/pluginRecovery';
 import type { DshTypertClient } from './dshTypertClient';
 import { pluginHealth } from './pluginHealth';
@@ -24,6 +24,7 @@ interface Journal extends Change {
   source: string;
   candidate: string;
   installed?: string;
+  reason?: RestoreReason;
 }
 
 async function stat(file: string) {
@@ -117,7 +118,25 @@ export class PluginRecovery {
     const safe = !!await stat(this.safeMarker);
     const item = await this.read().catch((): null => null);
     if (item === null) return { safe, error: RecoveryError.Failed };
-    return item ? { safe, phase: item.phase, name: item.name, from: item.from, to: item.to } : { safe };
+    if (!item) return { safe };
+    const result: PluginRecoveryStatus = {
+      safe,
+      id: item.id,
+      phase: item.phase,
+      name: item.name,
+      from: item.from,
+      to: item.to,
+    };
+    if (item.phase === RecoveryPhase.Applied) {
+      const original = path.join(this.root, item.id, 'old');
+      if (safe || typeof item.installed !== 'string' || (await stat(original))?.isDirectory() !== true) {
+        result.canRestore = false;
+      }
+    }
+    if (item.reason === RestoreReason.Auto || item.reason === RestoreReason.Manual) {
+      result.restoreReason = item.reason;
+    }
+    return result;
   }
 
   async setSafe(enabled: boolean): Promise<void> {
@@ -218,11 +237,11 @@ export class PluginRecovery {
     const item = await this.read();
     if (!item) return false;
     if (item.phase === RecoveryPhase.Switching) {
-      await this.reverse(item);
+      await this.reverse(item, RestoreReason.Auto);
     } else if (restore) {
       if (!await this.canRestore()) return false;
       await writeAtomically(this.marker, { ...item, phase: RecoveryPhase.Switching });
-      await this.reverse(item);
+      await this.reverse(item, RestoreReason.Manual);
     } else if (item.phase === RecoveryPhase.Pending) {
       const root = path.join(this.root, item.id);
       const candidate = path.join(root, 'new');
@@ -275,12 +294,12 @@ export class PluginRecovery {
 
   async recoverFailure(): Promise<boolean> {
     if (!this.active) return false;
-    await this.reverse(this.active);
+    await this.reverse(this.active, RestoreReason.Auto);
     this.active = undefined;
     return true;
   }
 
-  private async reverse(item: Journal) {
+  private async reverse(item: Journal, reason: RestoreReason) {
     const root = path.join(this.root, item.id);
     const quarantine = path.join(root, 'rejected');
     if (!(await stat(path.join(root, 'old')))?.isDirectory()) throw new Error('Backup is missing');
@@ -297,6 +316,6 @@ export class PluginRecovery {
     if (await fingerprint(this.profile, parts) !== item.source.slice(0, 64)) {
       throw new Error('Could not verify the previous plugin installation');
     }
-    await writeAtomically(this.marker, { ...item, phase: RecoveryPhase.Restored });
+    await writeAtomically(this.marker, { ...item, phase: RecoveryPhase.Restored, reason });
   }
 }

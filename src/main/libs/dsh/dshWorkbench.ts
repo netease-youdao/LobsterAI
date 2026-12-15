@@ -4,6 +4,7 @@ import path from 'node:path';
 import { BaseWindow, type BrowserWindow, type IpcMainEvent, WebContentsView } from 'electron';
 
 import { DSH_ECOSYSTEM_PARTITION } from '../../../shared/dshEngine/hostConstants';
+import { SessionExtensionIpc } from '../../../shared/dshEngine/sessionExtensions';
 import {
   WorkbenchIpc,
   type WorkbenchNavigation,
@@ -39,7 +40,10 @@ export class DshWorkbench {
   private tabs: WorkbenchTab[] = [];
   private origin = '';
 
-  constructor(private readonly title: string) {}
+  constructor(
+    private readonly title: string,
+    private readonly onRuntimeCatalog?: (payload: unknown) => void,
+  ) {}
 
   private ensureView(url: string): WebContentsView {
     const origin = new URL(url).origin;
@@ -99,6 +103,10 @@ export class DshWorkbench {
       wc.focus();
       nav.finish({ ok: true, tabMissing, tabs: this.tabs });
     });
+    wc.ipc.on(SessionExtensionIpc.RuntimeCatalog, (event, payload) => {
+      if (!valid(event)) return;
+      this.onRuntimeCatalog?.(payload);
+    });
     void wc.loadURL(url).catch(lost);
     return view;
   }
@@ -122,7 +130,12 @@ export class DshWorkbench {
   }
 
   open(
-    owner: BrowserWindow, url: string, target: WorkbenchRequest, sessionId: string, current: () => boolean,
+    owner: BrowserWindow,
+    url: string,
+    target: WorkbenchRequest,
+    sessionId: string,
+    current: () => boolean,
+    options?: { allowInitialTab?: boolean },
   ): Promise<WorkbenchResult> {
     const { viewId, top, tabId } = target;
     const reject = () => {
@@ -133,7 +146,10 @@ export class DshWorkbench {
     const view = this.ensureView(url);
     const attached = this.mount?.id === viewId;
     if (attached && (this.mount?.sessionId !== sessionId || this.mount.owner !== owner)) return reject();
-    if (tabId && (!attached || !this.mount?.confirmed || !this.tabs.some(tab => tab.id === tabId))) return reject();
+    const tabAllowed = !tabId
+      || (attached && this.mount?.confirmed && this.tabs.some(tab => tab.id === tabId))
+      || (!attached && options?.allowInitialTab === true);
+    if (!tabAllowed) return reject();
     this.cancel();
     if (attached) {
       this.mount.confirmed = false;

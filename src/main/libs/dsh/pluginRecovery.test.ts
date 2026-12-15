@@ -4,7 +4,7 @@ import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { RECOVERABLE_PLUGINS, RecoveryError, RecoveryPhase } from '../../../shared/dshEngine/pluginRecovery';
+import { RECOVERABLE_PLUGINS, RecoveryError, RecoveryPhase, RestoreReason } from '../../../shared/dshEngine/pluginRecovery';
 import type { DshPluginBundleInfo } from './dshTypertClient';
 import { FiberPhase } from './pluginHealth';
 import { PluginRecovery } from './pluginRecovery';
@@ -51,9 +51,17 @@ describe('plugin recovery', () => {
     await recovery.beforeBoot();
     await verifyContents(change.to);
     await recovery.commit(() => true);
+    const appliedStatus = await recovery.status();
+    expect(appliedStatus.phase).toBe(RecoveryPhase.Applied);
+    expect(appliedStatus.id).toBeTruthy();
+    expect(appliedStatus.canRestore).toBeUndefined();
     expect(await recovery.canRestore()).toBe(true);
     await recovery.beforeBoot(true);
-    expect((await recovery.status()).phase).toBe(RecoveryPhase.Restored);
+    expect(await recovery.status()).toMatchObject({
+      id: appliedStatus.id,
+      phase: RecoveryPhase.Restored,
+      restoreReason: RestoreReason.Manual,
+    });
     await verifyContents(change.from);
   });
 
@@ -64,7 +72,10 @@ describe('plugin recovery', () => {
     const next = new PluginRecovery(profile);
     await next.beforeBoot();
     await next.beforeBoot();
-    expect((await next.status()).phase).toBe(RecoveryPhase.Restored);
+    expect(await next.status()).toMatchObject({
+      phase: RecoveryPhase.Restored,
+      restoreReason: RestoreReason.Auto,
+    });
     await verifyContents(change.from);
   });
 
@@ -98,6 +109,9 @@ describe('plugin recovery', () => {
     await recovery.commit(() => true);
     await fs.writeFile(path.join(profile, moduleFile), 'custom-module');
     expect(await recovery.canRestore()).toBe(false);
+    const appliedWithBackup = await recovery.status();
+    await fs.rm(path.join(recovery.root, appliedWithBackup.id!, 'old'), { recursive: true, force: true });
+    expect((await recovery.status()).canRestore).toBe(false);
     await recovery.beforeBoot(true);
     expect((await recovery.status()).phase).toBe(RecoveryPhase.Applied);
     expect(await fs.readFile(path.join(profile, moduleFile), 'utf8')).toBe('custom-module');

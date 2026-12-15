@@ -158,7 +158,7 @@ export interface AppConfig {
   artifactAutoPreviewEnabled?: boolean;
   // 已应用的自动打开文件预览默认值迁移版本(见 ARTIFACT_AUTO_PREVIEW_MIGRATION_VERSION)
   artifactAutoPreviewMigrationVersion?: number;
-  // 是否开启开发者模式（在对话页顶部显示 DSH 轨迹与统计视图）
+  // @deprecated 已迁移至 dsh.plugins.sessionExtensionSettings，仅保留只读兼容以完成一次性迁移
   developerModeEnabled?: boolean;
   // 是否允许发送基础产品使用统计
   usageAnalyticsEnabled?: boolean;

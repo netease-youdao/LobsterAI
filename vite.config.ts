@@ -182,6 +182,12 @@ export default defineConfig(({ command }) => {
         onstart() {},
       },
       {
+        // Minimal read-only sandboxed preload used by the embedded DSH `<webview>` to report live slot catalogs.
+        entry: 'src/main/dshEmbedCatalogPreload.ts',
+        vite: { build: { sourcemap: true, outDir: 'dist-electron', minify: productionMinify } },
+        onstart() {},
+      },
+      {
         // Sandboxed webview preload used only for browser annotations.
         entry: 'src/main/browserAnnotationPreload.ts',
         vite: {

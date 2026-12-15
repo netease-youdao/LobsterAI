@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import type { BrowserWindow } from 'electron';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
+import { SessionExtensionIpc } from '../../../shared/dshEngine/sessionExtensions';
 import { WorkbenchIpc, type WorkbenchRequest } from '../../../shared/dshEngine/workbench';
 import { DshWorkbench } from './dshWorkbench';
 
@@ -143,7 +144,45 @@ describe('DSH view lifecycle', () => {
     f.wc.emit('will-redirect', blocked, 'https://example.org/', false, true);
     expect(blocked.preventDefault).toHaveBeenCalledTimes(2);
     expect(f.wc.setWindowOpenHandler.mock.calls[0][0]()).toEqual({ action: 'deny' });
-    f.detached.emit('closed');
+    expect(f.detached.emit('closed')).toBe(true);
     expect(f.wc.close).toHaveBeenCalledOnce();
+  });
+
+  test('allows an authorized initial tabId on cold open and forwards verified runtime catalogs', async () => {
+    const onCatalog = vi.fn();
+    const owner = fakeWindow();
+    const wc = Object.assign(new EventEmitter(), {
+      mainFrame: {}, ipc: new EventEmitter(), getURL: () => url,
+      setWindowOpenHandler: vi.fn(), isDestroyed: () => false, focus: vi.fn(), send: vi.fn(),
+      loadURL: vi.fn(async () => undefined), close: vi.fn(),
+    });
+    const view = { webContents: wc, setVisible: vi.fn(), setBounds: vi.fn() };
+    createView.mockReturnValue(view);
+    const bench = new DshWorkbench('Test', onCatalog);
+
+    // Unauthorized cold tab is still rejected.
+    expect(await bench.open(
+      owner as unknown as BrowserWindow, url, { ...target, tabId: tab.id }, 'orig', () => true,
+    )).toEqual({ ok: false });
+
+    // Authorized cold tab proceeds and reports reply.
+    const cold = bench.open(
+      owner as unknown as BrowserWindow, url, { ...target, tabId: tab.id }, 'orig', () => true,
+      { allowInitialTab: true },
+    );
+    const event = { sender: wc, senderFrame: wc.mainFrame };
+    wc.ipc.emit(WorkbenchIpc.Ready, event);
+    const req = wc.send.mock.lastCall?.[1];
+    expect(req.tabId).toBe(tab.id);
+    wc.ipc.emit(WorkbenchIpc.Reply, event, { id: req.id, matched: true, tabMatched: true, tabs: [tab] });
+    expect(await cold).toEqual({ ok: true, tabMissing: false, tabs: [tab] });
+
+    // RuntimeCatalog is accepted only from the main frame.
+    const payload = { locale: 'en', views: [{ id: 'ctx', label: 'Ctx', order: 50 }], tabs: [], headerActionCount: 0, hasTabsInfo: true };
+    wc.ipc.emit(SessionExtensionIpc.RuntimeCatalog, { ...event, senderFrame: {} }, payload);
+    expect(onCatalog).not.toHaveBeenCalled();
+    wc.ipc.emit(SessionExtensionIpc.RuntimeCatalog, event, payload);
+    expect(onCatalog).toHaveBeenCalledWith(payload);
+    bench.dispose();
   });
 });
