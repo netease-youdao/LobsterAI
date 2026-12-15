@@ -34,6 +34,10 @@ export const isHtmlSidebarBanner = (banner: ClientBanner): boolean => (
   && typeof banner.htmlContent === 'string'
   && banner.htmlContent.trim().length > 0
 );
+
+export const hasClientBannerLink = (banner: Pick<ClientBanner, 'linkUrl'>): boolean => (
+  typeof banner.linkUrl === 'string' && banner.linkUrl.trim().length > 0
+);
 const SIDEBAR_BANNER_DISMISS_STATE_VERSION = 'dismissed_versions_v2';
 
 export const getSidebarBannerVersion = (banner: ClientBanner): string => (
