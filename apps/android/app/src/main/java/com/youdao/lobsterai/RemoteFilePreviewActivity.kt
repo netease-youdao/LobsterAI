@@ -310,6 +310,7 @@ internal class RemoteFilePreviewActivity : AdaptiveOrientationActivity() {
         var canRenderMarkdown by remember(uri, kind) { mutableStateOf(false) }
         var source by androidx.compose.runtime.saveable.rememberSaveable(uri) { mutableStateOf(false) }
         var officeFailed by remember(uri) { mutableStateOf(false) }
+        var officeWarning by remember(uri) { mutableStateOf(false) }
         val isCsv = kind == RemoteFilePreviewKind.CSV
         val canSwitchSource = canRenderMarkdown || (isCsv && !officeFailed)
         val isHtml = website != null || kind == RemoteFilePreviewKind.HTML
@@ -335,8 +336,7 @@ internal class RemoteFilePreviewActivity : AdaptiveOrientationActivity() {
                 topBar = {
                     Column {
                         Box(Modifier.fillMaxWidth().statusBarsPadding().height(54.dp).padding(horizontal = 8.dp)) {
-                            val officeActions = kind == RemoteFilePreviewKind.OFFICE && !officeFailed && website == null
-                            val secondary = canSwitchSource || kind == RemoteFilePreviewKind.IMAGE || officeActions
+                            val secondary = canSwitchSource || kind == RemoteFilePreviewKind.IMAGE
                             ArtifactTitle(website?.name ?: name, Modifier.align(Alignment.Center).fillMaxWidth()
                                 .padding(horizontal = if (secondary) 96.dp else 64.dp), 15.5f, centered = true)
                             IconButton(onClick = requestBack, modifier = Modifier.align(Alignment.CenterStart).size(44.dp)) {
@@ -361,15 +361,13 @@ internal class RemoteFilePreviewActivity : AdaptiveOrientationActivity() {
                                         }
                                     }
                                 }
-                                if (officeActions) OfficeActions(uri)
                                 if (kind == RemoteFilePreviewKind.IMAGE) IconButton(onClick = {
                                     if (Build.VERSION.SDK_INT >= 29) withExportUri(uri, "prepare_save") { saveImage(it, exportName, exportMime) } else saveToFiles(uri)
                                 }, modifier = Modifier.size(40.dp)) {
                                     LobsterIcon(LobsterIconName.Download, 17.dp, contentDescription = wording("保存到相册", "Save to photos"))
                                 }
-                                IconButton(enabled = !preparingOriginal && (website == null || loaded?.isSuccess == true), onClick = { withExportUri(uri, "prepare_share") { share(it, exportMime) } }, modifier = Modifier.size(44.dp)) {
-                                    LobsterIcon(LobsterIconName.Share, 18.dp, contentDescription = wording("分享", "Share"))
-                                }
+                                FileActions(uri, warning = officeWarning && !officeFailed && !source,
+                                    website = website != null, ready = website == null || loaded?.isSuccess == true)
                             }
                         }
                         if (copyOnly) Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant)
@@ -400,7 +398,7 @@ internal class RemoteFilePreviewActivity : AdaptiveOrientationActivity() {
                         RemoteFilePreviewKind.OFFICE, RemoteFilePreviewKind.CSV -> when {
                             isCsv && (source || officeFailed) -> TextPreview(uri, name, mime, RemoteFilePreviewKind.TEXT, true) {}
                             officeFailed -> PreviewError(uri, mime)
-                            else -> OfficeFilePreview(officeViewerUri(uri, isCsv)) { officeFailed = true }
+                            else -> OfficeFilePreview(officeViewerUri(uri, isCsv), onWarning = { officeWarning = true }) { officeFailed = true }
                         }
                         RemoteFilePreviewKind.IMAGE -> ImagePreview(uri, mime)
                         RemoteFilePreviewKind.MARKDOWN, RemoteFilePreviewKind.TEXT, RemoteFilePreviewKind.HTML -> TextPreview(uri, name, mime, kind, source) { canRenderMarkdown = it }
@@ -622,13 +620,19 @@ internal class RemoteFilePreviewActivity : AdaptiveOrientationActivity() {
     }
 
     @Composable
-    private fun OfficeActions(uri: Uri) {
+    private fun FileActions(uri: Uri, warning: Boolean, website: Boolean, ready: Boolean) {
+        fun shareFile() = withExportUri(uri, "prepare_share") { share(it, exportMime) }
         var expanded by remember(uri) { mutableStateOf(false) }
         Box {
-            IconButton(onClick = { expanded = true }, enabled = !preparingOriginal, modifier = Modifier.size(40.dp)) {
-                LobsterIcon(LobsterIconName.MoreHorizontal, 18.dp, contentDescription = wording("更多", "More"))
+            IconButton(onClick = { if (website) shareFile() else expanded = true },
+                enabled = ready && !preparingOriginal, modifier = Modifier.size(44.dp)) {
+                LobsterIcon(LobsterIconName.Share, 18.dp, contentDescription = wording("分享", "Share"))
             }
             LobsterActionMenu(expanded, { expanded = false }) {
+                LobsterActionMenuItem(wording("分享文件", "Share file"), LobsterIconName.Share) {
+                    expanded = false
+                    shareFile()
+                }
                 LobsterActionMenuItem(wording("保存到“文件”", "Save to Files"), LobsterIconName.FolderFilled) {
                     expanded = false
                     saveToFiles(uri)
@@ -636,6 +640,12 @@ internal class RemoteFilePreviewActivity : AdaptiveOrientationActivity() {
                 LobsterActionMenuItem(wording("用其他 App 打开", "Open in another app"), LobsterIconName.ShareForward) {
                     expanded = false
                     withExportUri(uri) { openExternally(it, exportMime) }
+                }
+                if (warning) {
+                    LobsterActionMenuDivider()
+                    Text(L10n.source("部分内容或格式可能与原文件不同。"),
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                        style = LobsterTypography.SecondaryBody, color = drawerPalette().secondary)
                 }
             }
         }

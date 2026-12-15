@@ -6,9 +6,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -17,7 +15,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import cn.jingzhuan.lib.office.OfficePreviewView
 import cn.jingzhuan.lib.office.widget.OfficeSheetTabs
@@ -31,19 +28,10 @@ internal fun officeViewerUri(uri: Uri, isCsv: Boolean): Uri {
 }
 
 @Composable
-internal fun OfficeFilePreview(uri: Uri, onFailure: () -> Unit) = key(uri) {
+internal fun OfficeFilePreview(uri: Uri, onWarning: () -> Unit, onFailure: () -> Unit) = key(uri) {
     var loaded by remember { mutableStateOf(false) }
-    var warning by remember { mutableStateOf(false) }
     var workbook by remember { mutableStateOf<OfficePreviewView?>(null) }
     Column(Modifier.fillMaxSize()) {
-        if (warning) {
-            Text(
-                L10n.source("部分内容或格式可能与原文件不同。"),
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                style = LobsterTypography.Caption,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
@@ -52,13 +40,13 @@ internal fun OfficeFilePreview(uri: Uri, onFailure: () -> Unit) = key(uri) {
                     viewer.open(uri, object : OfficePreviewView.Listener {
                         override fun onLoaded(info: OfficePreviewView.Info) {
                             loaded = true
-                            warning = info.warnings.isNotEmpty()
+                            if (info.warnings.isNotEmpty()) onWarning()
                             if (info.sheetNames.size > 1) workbook = viewer
                         }
 
                         override fun onError(error: Exception) {
                             // Image decoding can fail after the document has opened.
-                            if (loaded) warning = true else onFailure()
+                            if (loaded) onWarning() else onFailure()
                         }
                     })
                     viewer

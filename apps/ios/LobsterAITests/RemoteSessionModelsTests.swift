@@ -5725,6 +5725,17 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertEqual(split.turnInterval(forResponseAt: 3, in: splitEntries)?.duration, 12)
     }
 
+    func testSpreadsheetPreviewOnlyUsesMatchingLocalRepresentations() {
+        typealias Format = SpreadsheetPreview.Format
+        let file = URL(fileURLWithPath: "/tmp/content.XLSX")
+        XCTAssertEqual(Format(url: file, fileExtension: "xlsx"), .xlsx)
+        XCTAssertEqual(Format(url: URL(fileURLWithPath: "/tmp/data.csv"), fileExtension: "CSV"), .csv)
+        XCTAssertNil(Format(url: file, fileExtension: "csv"))
+        XCTAssertNil(Format(url: URL(fileURLWithPath: "/tmp/data.pdf"), fileExtension: "xlsx"))
+        XCTAssertNil(Format(url: URL(fileURLWithPath: "/tmp/data.docx"), fileExtension: "docx"))
+        XCTAssertNil(Format(url: URL(string: "https://example.org/data.csv")!, fileExtension: "csv"))
+    }
+
     func testArtifactDescriptorClassifiesFormatsAndPreviewModes() {
         let xlsx = ConversationArtifactDescriptor.describe(fileName: "采购清单示例.xlsx")
         XCTAssertEqual(xlsx.iconStyle, .excel)
