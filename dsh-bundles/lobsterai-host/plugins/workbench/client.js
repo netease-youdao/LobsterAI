@@ -1,12 +1,21 @@
 window.__ModuleLoader__.load({
   id: '@lobsterai/dsh-workbench',
   factory: () => {
-    // Mirrored by src/shared/dshEngine/workbench.ts. This bundle runs uncompiled in DSH.
+    // Mirrored by src/shared/dshEngine/workbench.ts and sessionExtensions.ts.
+    // This bundle runs uncompiled in DSH.
     const channel = {
       ready: 'dshHost:workbench:ready',
       navigate: 'dshHost:workbench:navigate',
       reply: 'dshHost:workbench:reply',
+      runtimeCatalog: 'dshHost:sessionExtensions:runtimeCatalog',
     };
+    const VIEW_ID_PATTERN = /^[\w@][\w@./-]{0,159}$/;
+    const BUILTIN_HEADER_ACTION_IDS = new Set([
+      'agent-preset',
+      'agent-terminals',
+      'schedule-catalog',
+      'session-panel',
+    ]);
 
     // Only expose active page types that advertise a guide action. Resource tabs
     // need the plugin's own address and authorization, and stay in the native DSH UI.
@@ -26,10 +35,102 @@ window.__ModuleLoader__.load({
       return tabs;
     }
 
+    function readSlotEntries(ctx, slotName) {
+      if (!ctx?.slots) return [];
+      const entries = typeof ctx.slots.entriesOfSlot === 'function'
+        ? ctx.slots.entriesOfSlot(slotName)
+        : (typeof ctx.slots.entries === 'function' ? ctx.slots.entries(slotName) : []);
+      return Array.isArray(entries) ? entries : [];
+    }
+
+    function resolveLabel(raw, fallback) {
+      try {
+        const value = typeof raw === 'function' ? raw() : raw;
+        if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 80);
+      } catch { /* Isolate failing third-party label getters. */ }
+      return fallback;
+    }
+
+    function collectCatalog(ctx, activeLocale) {
+      const views = [];
+      const seen = new Set();
+      if (typeof ctx.slots?.entries === 'function') {
+        const rawViews = ctx.slots.entries('conversation.view');
+        if (Array.isArray(rawViews)) {
+          for (const entry of rawViews) {
+            const id = typeof entry?.options?.id === 'string' ? entry.options.id.trim() : '';
+            if (!id || id === 'chat' || seen.has(id) || !VIEW_ID_PATTERN.test(id)) continue;
+            seen.add(id);
+            const order = typeof entry.options.order === 'number' && Number.isFinite(entry.options.order)
+              ? entry.options.order
+              : 100;
+            views.push({ id, label: resolveLabel(entry.options.label, id), order });
+          }
+        }
+      }
+      let tabs = [];
+      try { tabs = pages(ctx).map(({ id, kind, title }) => ({ id, kind, title })); } catch { /* Optional UI. */ }
+      let headerActionCount = 0;
+      for (const slotName of ['conversation.session.header.actions', 'conversation.session.header.utilities']) {
+        for (const entry of readSlotEntries(ctx, slotName)) {
+          const id = typeof entry?.options?.id === 'string' ? entry.options.id.trim() : '';
+          if (!id || BUILTIN_HEADER_ACTION_IDS.has(id) || id.startsWith('@lobsterai/')) continue;
+          const pkg = typeof entry?.plugin === 'string' ? entry.plugin : '';
+          if (pkg.startsWith('@lobsterai/')) continue;
+          headerActionCount += 1;
+        }
+      }
+      return {
+        type: channel.runtimeCatalog,
+        locale: activeLocale || undefined,
+        views,
+        tabs,
+        headerActionCount,
+        hasTabsInfo: true,
+      };
+    }
+
     function apply(ctx) {
       const post = data => window.postMessage(data, window.location.origin);
       const mounted = () => ctx.sidebarRight.mounted.getSnapshot();
       let generation = 0;
+      let localeService = null;
+      let lastCatalogSignature = '';
+      let catalogTimer = null;
+
+      function readLocale() {
+        try {
+          const snap = localeService && typeof localeService.getLocale === 'function'
+            ? localeService.getLocale()
+            : null;
+          return snap && typeof snap.active === 'string' ? snap.active.trim().toLowerCase() : '';
+        } catch {
+          return '';
+        }
+      }
+
+      function publishCatalog() {
+        if (typeof ctx.slots?.entries !== 'function') return;
+        try {
+          const payload = collectCatalog(ctx, readLocale());
+          const signature = JSON.stringify(payload);
+          if (signature === lastCatalogSignature) return;
+          lastCatalogSignature = signature;
+          post(payload);
+        } catch { /* Optional UI catalog reporting. */ }
+      }
+
+      function scheduleCatalog() {
+        if (typeof ctx.slots?.subscribe !== 'function') return;
+        if (catalogTimer !== null && typeof window.clearTimeout === 'function') {
+          window.clearTimeout(catalogTimer);
+          catalogTimer = null;
+        }
+        catalogTimer = window.setTimeout(() => {
+          catalogTimer = null;
+          publishCatalog();
+        }, 50);
+      }
 
       async function navigate(request, current) {
         const { id, sessionId, tabId } = request;
@@ -77,6 +178,7 @@ window.__ModuleLoader__.load({
             let confirmed = false;
             try { confirmed = matched(); } catch { /* Session services may be restarting. */ }
             post({ type: channel.reply, id, matched: confirmed, tabMatched: confirmed && tabMatched, tabs });
+            publishCatalog();
           }
         }
       }
@@ -90,10 +192,42 @@ window.__ModuleLoader__.load({
             void navigate(request, generation);
           }
         };
+        const unsubs = [];
+        if (typeof ctx.slots?.subscribe === 'function') {
+          for (const slotName of [
+            'conversation.view',
+            'sidebar.right.pane.tab',
+            'conversation.session.header.actions',
+            'conversation.session.header.utilities',
+          ]) {
+            const off = ctx.slots.subscribe(slotName, scheduleCatalog);
+            if (typeof off === 'function') unsubs.push(off);
+          }
+        }
+        if (typeof ctx.inject === 'function') {
+          const offInject = ctx.inject(['locale'], localeCtx => {
+            localeService = localeCtx.locale;
+            const offLocale = typeof localeService?.subscribe === 'function'
+              ? localeService.subscribe(scheduleCatalog)
+              : null;
+            publishCatalog();
+            return () => {
+              if (typeof offLocale === 'function') offLocale();
+              localeService = null;
+            };
+          });
+          if (typeof offInject === 'function') unsubs.push(offInject);
+        }
         window.addEventListener('message', receive);
         post({ type: channel.ready });
+        publishCatalog();
         return () => {
           generation++;
+          if (catalogTimer !== null && typeof window.clearTimeout === 'function') {
+            window.clearTimeout(catalogTimer);
+            catalogTimer = null;
+          }
+          for (const off of unsubs) off();
           window.removeEventListener('message', receive);
         };
       });

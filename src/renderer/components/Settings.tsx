@@ -1116,7 +1116,6 @@ const Settings: React.FC<SettingsProps> = ({
   const [codeFontSize, setCodeFontSize] = useState<number>(FontPreferences.CodeFontSizeDefault);
   const [language, setLanguage] = useState<LanguageType>('zh');
   const [artifactAutoPreviewEnabled, setArtifactAutoPreviewEnabled] = useState(false);
-  const [developerModeEnabled, setDeveloperModeEnabled] = useState(false);
   const [autoLaunch, setAutoLaunchState] = useState(false);
   const [useSystemProxy, setUseSystemProxy] = useState(false);
   const [usageAnalyticsEnabled, setUsageAnalyticsEnabled] = useState(true);
@@ -1749,7 +1748,6 @@ const Settings: React.FC<SettingsProps> = ({
       setArtifactAutoPreviewEnabled(
         resolveArtifactAutoPreviewEnabled(config.artifactAutoPreviewEnabled),
       );
-      setDeveloperModeEnabled(Boolean(config.developerModeEnabled));
       setUseSystemProxy(config.useSystemProxy ?? false);
       setUsageAnalyticsEnabled(config.usageAnalyticsEnabled !== false);
       {
@@ -3128,24 +3126,6 @@ const Settings: React.FC<SettingsProps> = ({
     }
   }, [artifactAutoPreviewEnabled, usageAnalyticsEnabled]);
 
-  const handleToggleDeveloperMode = useCallback(async () => {
-    const previous = developerModeEnabled;
-    const next = !previous;
-    setError(null);
-    setDeveloperModeEnabled(next);
-    try {
-      await configService.updateConfig({ developerModeEnabled: next });
-      console.log(`[Settings] developer mode preference updated: enabled=${next}`);
-      if (usageAnalyticsEnabled) {
-        reportGeneralSettingChanged('developerModeEnabled', next, previous);
-      }
-    } catch (saveErr) {
-      console.error('[Settings] failed to update developer mode:', saveErr);
-      setDeveloperModeEnabled(previous);
-      setError(saveErr instanceof Error ? saveErr.message : i18nService.t('failedToSaveSettings'));
-    }
-  }, [developerModeEnabled, usageAnalyticsEnabled]);
-
   const handleTaskCompletionNotificationModeChange = useCallback(async (nextMode: TaskCompletionNotificationMode) => {
     const previousMode = taskCompletionNotificationMode;
     if (nextMode === previousMode) return;
@@ -4520,10 +4500,6 @@ const Settings: React.FC<SettingsProps> = ({
             artifactAutoPreviewEnabled={artifactAutoPreviewEnabled}
             onToggleArtifactAutoPreview={() => {
               void handleToggleArtifactAutoPreview();
-            }}
-            developerModeEnabled={developerModeEnabled}
-            onToggleDeveloperMode={() => {
-              void handleToggleDeveloperMode();
             }}
             taskCompletionNotificationMode={taskCompletionNotificationMode}
             onTaskCompletionNotificationModeChange={(nextMode) => {

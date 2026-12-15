@@ -152,6 +152,10 @@ import { CompanionResultIpc } from '../shared/desktopCompanion/results';
 import { CompanionScreenshotIpc } from '../shared/desktopCompanion/screenshot';
 import { DialogIpc } from '../shared/dialog/constants';
 import { DshHostIpc } from '../shared/dshEngine/hostConstants';
+import {
+  type SessionExtensionCatalogSnapshot,
+  SessionExtensionIpc,
+} from '../shared/dshEngine/sessionExtensions';
 import { type WorkbenchApi, WorkbenchIpc } from '../shared/dshEngine/workbench';
 import {
   EnterpriseAccountIpcChannel,
@@ -2230,6 +2234,15 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on(DshHostIpc.PluginsChanged, handler);
       return () => {
         ipcRenderer.removeListener(DshHostIpc.PluginsChanged, handler);
+      };
+    },
+    listSessionExtensions: () => ipcRenderer.invoke(SessionExtensionIpc.List),
+    onSessionExtensionsChanged: (listener: (catalog: SessionExtensionCatalogSnapshot) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, catalog: SessionExtensionCatalogSnapshot) =>
+        listener(catalog);
+      ipcRenderer.on(SessionExtensionIpc.Changed, handler);
+      return () => {
+        ipcRenderer.removeListener(SessionExtensionIpc.Changed, handler);
       };
     },
     getPluginRegistries: () => ipcRenderer.invoke(DshHostIpc.GetPluginRegistries),

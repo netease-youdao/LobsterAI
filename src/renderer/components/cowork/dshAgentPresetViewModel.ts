@@ -23,6 +23,10 @@ const KNOWN_PRESET_I18N_KEYS: Record<string, { nameKey: string; descriptionKey: 
     nameKey: 'dshAgentPresetStandardName',
     descriptionKey: 'dshAgentPresetStandardDesc',
   },
+  chat: {
+    nameKey: 'dshAgentPresetChatName',
+    descriptionKey: 'dshAgentPresetChatDesc',
+  },
   ptc: {
     nameKey: 'dshAgentPresetPtcName',
     descriptionKey: 'dshAgentPresetPtcDesc',

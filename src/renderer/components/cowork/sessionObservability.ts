@@ -1,21 +1,20 @@
 import { CoworkSystemMessageKind } from '../../../common/coworkSystemMessages';
 import { DSH_SESSION_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
+import { BuiltinSessionViewId } from '../../../shared/dshEngine/sessionExtensions';
 import type { CoworkSession } from '../../types/cowork';
 
-export const CoworkSessionViewMode = {
-  Chat: 'chat',
-  Trajectory: 'trajectory',
-  Stats: 'stats',
-} as const;
+export const CoworkSessionViewMode = BuiltinSessionViewId;
 export type CoworkSessionViewMode =
   typeof CoworkSessionViewMode[keyof typeof CoworkSessionViewMode];
 
-export type DshSessionObservabilityViewId =
-  | typeof CoworkSessionViewMode.Trajectory
-  | typeof CoworkSessionViewMode.Stats;
+export type DshSessionObservabilityViewId = string;
 
-const DSH_SESSION_VIEW_PANEL_KIND = 'session-view';
+export const DSH_SESSION_VIEW_PANEL_KIND = 'session-view';
 const SessionMessageType = { Assistant: 'assistant', System: 'system' } as const;
+
+export function buildDshSessionViewTargetKey(sessionId: string, viewId: string): string {
+  return `${DSH_SESSION_VIEW_PANEL_KIND}:${sessionId}:${viewId}`;
+}
 
 /**
  * Extract the native DSH session ID from a stored Cowork `claudeSessionId`.

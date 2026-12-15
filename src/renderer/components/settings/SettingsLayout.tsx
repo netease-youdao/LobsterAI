@@ -117,14 +117,16 @@ export const SettingsCardMessage: React.FC<{ children: React.ReactNode }> = ({ c
 export const SettingsSwitch: React.FC<{
   checked: boolean;
   label: string;
+  title?: string;
   disabled?: boolean;
   onClick: () => void | Promise<void>;
-}> = ({ checked, label, disabled, onClick }) => (
+}> = ({ checked, label, title, disabled, onClick }) => (
   <button
     type="button"
     role="switch"
     aria-checked={checked}
     aria-label={label}
+    title={title}
     onClick={() => {
       void onClick();
     }}

@@ -3,6 +3,7 @@ import { runInNewContext } from 'node:vm';
 
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
+import { SessionExtensionIpc } from '../src/shared/dshEngine/sessionExtensions';
 import { WorkbenchIpc } from '../src/shared/dshEngine/workbench';
 
 const client = readFileSync('dsh-bundles/lobsterai-host/plugins/workbench/client.js', 'utf8');
@@ -146,5 +147,61 @@ describe('DSH workbench client', () => {
     await vi.runAllTimersAsync();
     expect(f.post).toHaveBeenLastCalledWith(expect.objectContaining({ matched: true, tabMatched: false }), origin);
     expect(f.openTab).not.toHaveBeenCalled();
+  });
+
+  test('publishes deduplicated runtime slot catalogs when slots.entries is available', () => {
+    const post = vi.fn();
+    let dispose: (() => void) | undefined;
+    const slotListeners = new Map<string, () => void>();
+    const views = [
+      { options: { id: 'chat', label: 'Chat', order: 0 } },
+      { options: { id: 'context', label: () => '上下文', order: 50 } },
+    ];
+    const headerActions = [
+      { options: { id: 'agent-preset' } },
+      { options: { id: 'third-party-review' } },
+    ];
+    const services = {
+      uiWorkspace: { openSession: vi.fn() },
+      sidebarRight: { mounted: { getSnapshot: () => '' }, openTab: vi.fn(), isExpanded: () => false, active: () => null },
+      slots: {
+        entries: (name: string) => (name === 'conversation.view' ? views : []),
+        entriesOfSlot: (name: string) => {
+          if (name === 'sidebar.right.pane.tab') return [{ options: { key: shelf.id } }];
+          if (name === 'conversation.session.header.actions') return headerActions;
+          return [];
+        },
+        subscribe: (name: string, fn: () => void) => {
+          slotListeners.set(name, fn);
+          return () => { slotListeners.delete(name); };
+        },
+      },
+      sidebarRightTabs: {
+        entries: () => [shelf],
+        guide: () => [{ providerId: shelf.id, kind: shelf.kind, title: () => shelf.title }],
+      },
+      sessions: { list: { getSnapshot: () => ({ phase: 'ready', byId: {} }) } },
+      workspaces: { list: { getSnapshot: () => ({ phase: 'ready', archivedSessionIds: [] }) } },
+      effect: (start: () => () => void) => { dispose = start(); },
+    };
+    const mockWin = {
+      __ModuleLoader__: { load: (spec: { factory(): { apply(ctx: unknown): void } }) => spec.factory().apply(services) },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      setTimeout,
+      clearTimeout,
+      location: { origin },
+      postMessage: post,
+    };
+    runInNewContext(client, { window: mockWin });
+    expect(post).toHaveBeenCalledWith({
+      type: SessionExtensionIpc.RuntimeCatalog,
+      locale: undefined,
+      views: [{ id: 'context', label: '上下文', order: 50 }],
+      tabs: [{ id: shelf.id, kind: shelf.kind, title: shelf.title }],
+      headerActionCount: 1,
+      hasTabsInfo: true,
+    }, origin);
+    dispose?.();
   });
 });

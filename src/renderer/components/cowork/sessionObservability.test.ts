@@ -5,6 +5,7 @@ import { DSH_SESSION_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
 import type { CoworkMessage } from '../../types/cowork';
 import {
   buildDshSessionViewHash,
+  buildDshSessionViewTargetKey,
   buildDshSessionViewUrl,
   CoworkSessionViewMode,
   extractDshSessionId,
@@ -108,5 +109,14 @@ describe('sessionObservability', () => {
     expect(urlHashParams.get('panelKind')).toBe('session-view');
     expect(urlHashParams.get('sessionId')).toBe('sess-42');
     expect(urlHashParams.get('view')).toBe('stats');
+
+    const customHash = buildDshSessionViewHash({
+      sessionId: 'sess-42',
+      view: 'CustomPluginView',
+      theme: 'dark',
+      language: 'zh',
+    });
+    expect(new URLSearchParams(customHash).get('view')).toBe('CustomPluginView');
+    expect(buildDshSessionViewTargetKey('sess-42', 'CustomPluginView')).toBe('session-view:sess-42:CustomPluginView');
   });
 });

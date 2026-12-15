@@ -2748,6 +2748,13 @@ interface IElectronAPI {
     }) => Promise<DshHostPluginUpdateOutcome>;
     onPluginUpdateState: (listener: (progress: DshHostPluginUpdateProgress) => void) => () => void;
     onPluginsChanged: (listener: (change: { reason?: string }) => void) => () => void;
+    listSessionExtensions: () => Promise<{
+      ok: boolean;
+      catalog: import('../../shared/dshEngine/sessionExtensions').SessionExtensionCatalogSnapshot;
+    }>;
+    onSessionExtensionsChanged: (
+      listener: (catalog: import('../../shared/dshEngine/sessionExtensions').SessionExtensionCatalogSnapshot) => void,
+    ) => () => void;
     getPluginRegistries: () => Promise<{
       ok: boolean;
       registry?: string | null;

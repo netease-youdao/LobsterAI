@@ -353,6 +353,19 @@ describe('lobster-embed-shell client.js', () => {
     harness.cleanup();
   });
 
+  test('reports missing for an unregistered custom session view and accepts arbitrary registered view ids', () => {
+    const harness = createEmbedShellHarness(
+      '#lobster-embed=1&panelKind=session-view&sessionId=sess-1&view=CustomView&theme=light&lang=zh',
+    );
+    harness.apply();
+    expect(harness.dataset.lobsterEmbedMode).toBe('session-view');
+    expect(harness.dataset.lobsterEmbedReady).toBe('false');
+    harness.expire();
+    expect(harness.dataset.lobsterEmbedReady).toBe('missing');
+    expect(harness.dataset.lobsterEmbedTarget).toBeUndefined();
+    harness.cleanup();
+  });
+
   test('falls back from main panel to plugins.tab when main slot is gated off (dshmarket default)', () => {
     const harness = createEmbedShellHarness(
       '#lobster-embed=1&panel=dsh-market&theme=dark&lang=zh',
