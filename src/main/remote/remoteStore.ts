@@ -36,7 +36,7 @@ import { hasNoRemotePublicationAuthority } from './remotePublicationEvidence';
 import { RemotePublicationKind, RemotePublicationOrigins } from './remotePublicationOrigins';
 import { type QuestionEvidenceAuthenticator,questionIdSql,questionSessionSql, RemoteQuestionEvidence, remoteQuestionEvidenceDigest } from './remoteQuestionEvidence';
 import { replyInputModel, replyMessageModelLabel, type ReplyModelPresetNames,replyModelPresetNames } from './remoteReplyModel';
-import { isPublicReplyMessage, redactReplyText, replyAppendDelta, replyBlockId, replyBlocks, replyChunks, replyToolCallId, replyToolState, replyUserText, trimTrailingUnsafeReplyText } from './remoteReplyProjection';
+import { isPublicReplyMessage, redactReplyText, replyAppendDelta, replyBlockId, replyBlocks, replyChunks, replyToolCallId, replyToolState, replyUserText, streamingReplyPrefix, trimTrailingUnsafeReplyText } from './remoteReplyProjection';
 import { RemoteSyncStateError, retentionEventId, retentionSequence, safeSourceSequence } from './remoteRetention';
 import type { RemoteSecurityCommit } from './remoteSecurityJournal';
 import { fitExpertSessionPreview, SessionTitlePrefix, syncedSessionTitle } from './remoteSessionPreview';
@@ -1860,6 +1860,15 @@ export class RemoteStore {
         record.payload.message.ordinal = previous.ordinal;
         record.payload.message.runId = previous.runId;
         record.payload.message.commandId = previous.commandId;
+        const next = record.payload.message;
+        // Backpressure only for growing body checkpoints. Final, rewritten, tool
+        // and control records must always be projected, even without an ACK.
+        if (this.replyProjectionSupported && next.role === 'assistant' && next.status === 'streaming'
+          && previous.status === next.status && previous.blocks.length === 1 && next.blocks.length === 1
+          && next.blocks[0].type === RemoteReplyBlockType.Markdown && typeof previous.blocks[0].text === 'string'
+          && typeof next.blocks[0].text === 'string' && Buffer.byteLength(next.blocks[0].text) > RemoteReply.InlineBytes
+          && next.blocks[0].text.length > previous.blocks[0].text.length && next.blocks[0].text.startsWith(previous.blocks[0].text)
+          && this.db.prepare('SELECT 1 FROM remote_outbox WHERE session_id=? LIMIT 1').get(sessionId)) return;
       }
     }
     if (old && record.payload.tool) {
@@ -1929,7 +1938,8 @@ export class RemoteStore {
     const foreignRuns = new Set(targetHistory?.runIds || []);
     const storedRun = this.run(sessionId);
     const run = storedRun && !foreignRuns.has(storedRun.runId) && this.get<boolean>(`runPublished:${storedRun.runId}`) !== false ? storedRun : null;
-    const previous = summaryOnly ? this.db.prepare("SELECT record_json FROM remote_projection WHERE session_id=? AND object_key='session'").get(sessionId) as { record_json: string } | undefined : undefined;
+    const previous = summaryOnly || this.replyProjectionSupported && run && !terminal.has(run.status)
+      ? this.db.prepare("SELECT record_json FROM remote_projection WHERE session_id=? AND object_key='session'").get(sessionId) as { record_json: string } | undefined : undefined;
     summaryOnly = summaryOnly && Boolean(previous);
     const messages = summaryOnly ? [] : this.db.prepare('SELECT * FROM cowork_messages WHERE session_id=? ORDER BY sequence,created_at,id').all(sessionId) as any[];
     const visible = messages.filter(row => this.replyProjectionSupported ? isPublicReplyMessage(row) : publicMessage(row));
@@ -1962,15 +1972,31 @@ export class RemoteStore {
     const deferTerminal = this.replyProjectionSupported && !summaryOnly && run && terminal.has(run.status) && publishedRunIds.has(run.runId);
     const deferred: Array<{ key: string; record: ProjectionRecord }> = [];
     const recordState = (key: string, record: ProjectionRecord): void => { if (deferTerminal) deferred.push({ key, record }); else this.record(sessionId, key, record); };
+    const taskUsage = this.currentTaskUsage(sessionId);
     const summary = fitExpertSessionPreview({
       sessionId: this.sync(sessionId)?.session_id, title: syncedSessionTitle(publicText(s.title), Boolean(s.parent_session_id?.trim())), origin: this.get(`origin:${sessionId}`) || 'desktop',
       workspaceId: this.get(`workspace:${sessionId}`), preview: summaryOnly ? redactReplyText(JSON.parse(previous!.record_json).payload.session.preview || '') : preview(publicText(latestText)), createdAt: iso(s.created_at), updatedAt: iso(s.updated_at),
       ...(this.deletionProjectionSupported ? { deletionGuard: this.deletionGuard(sessionId) } : {}),
       localStatus: s.status, controlVersion: this.controlVersion(sessionId), run,
-      ...(this.currentTaskUsage(sessionId) ? { taskUsage: this.currentTaskUsage(sessionId) } : {}),
+      ...(taskUsage ? { taskUsage } : {}),
       ...(this.inputProjectionSupported ? { inputVersion: this.inputVersion(sessionId), inputModel: this.get(`inputModel:${sessionId}`) } : {}),
       ...(this.agentSummary && this.owner(sessionId) ? { agent: this.agentSummary(sessionId, this.owner(sessionId)!) } : {}),
     });
+    // A streaming write also bumps the session clock. Do not duplicate every
+    // append with a timestamp-only summary. Terminal and semantic updates always flow.
+    if (this.replyProjectionSupported && run && !terminal.has(run.status) && !summaryOnly) {
+      const previousSummary = previous && JSON.parse(previous.record_json).payload.session;
+      if (previousSummary) {
+        const priorUsage = previousSummary.taskUsage;
+        // The ledger source revision also advances on assistant deltas. Reuse
+        // the whole previous snapshot only when every business field matches.
+        if (taskUsage && priorUsage && stableJson({ ...taskUsage, updatedAt: priorUsage.updatedAt,
+          sourceVersion: priorUsage.sourceVersion }) === stableJson(priorUsage)) summary.taskUsage = priorUsage;
+        if (stableJson({ ...summary, updatedAt: previousSummary.updatedAt }) === stableJson(previousSummary)) {
+          summary.updatedAt = previousSummary.updatedAt;
+        }
+      }
+    }
     recordState('session', { eventType: 'session.upsert', payload: { session: summary } });
     for (const { value: historicalRun } of this.entries<RemoteRun>(`runHistory:${sessionId}:`)) {
       if (foreignRuns.has(historicalRun.runId)) continue;
@@ -2065,15 +2091,19 @@ export class RemoteStore {
       }
       const modelLabel = this.replyModelLabelSupported && !foreignHistory && (!desktopInput || sameOwner(desktopInput.owner, this.owner(sessionId)))
         ? replyMessageModelLabel(this.db, sessionId, m, metadata, this.modelPresetNames, inputRun?.modelPresetId, foreignRuns) : null;
+      const activeRun = run && run.runId === metadata.remoteRunId;
+      const streaming = metadata.isStreaming && !(activeRun && terminal.has(run.status));
       const message: any = { ...(modelLabel ? { modelLabel } : {}), ...(turnUsage ? { turnUsage } : {}), messageId: m.id, ordinal: String(Math.max(1, m.sequence || 1)), revision: '0',
         runId: foreignHistory ? null : metadata.remoteRunId || null, commandId: foreignHistory ? null : metadata.remoteCommandId || null,
-        role: isTool ? 'tool' : this.replyProjectionSupported && m.type === 'system' ? 'notice' : m.type, status: metadata.isStreaming ? 'streaming' : 'complete', createdAt: iso(m.created_at),
+        role: isTool ? 'tool' : this.replyProjectionSupported && m.type === 'system' ? 'notice' : m.type, status: streaming ? 'streaming' : 'complete', createdAt: iso(m.created_at),
         ...(this.replyProjectionSupported ? { projectionVersion: RemoteReply.ProjectionVersion, displayOrdinal: String(displayIndex + 1) } : {}),
         contentState: 'complete', preview: isTool ? '' : preview(content), originalContentBytes: String(Buffer.byteLength(stableJson(blocks))), blocks,
         ...(this.inputProjectionSupported && !foreignHistory && (inputRun || ownDesktopInput?.inputModel) ? { inputModel: replyInputModel(m.type, metadata, inputRun?.inputModel ?? ownDesktopInput?.inputModel ?? null, this.modelPresetNames, inputRun?.modelPresetId) } : {}) };
       if (this.replyProjectionSupported) {
         for (const block of blocks) if (typeof block.text === 'string' && Buffer.byteLength(block.text) > RemoteReply.InlineBytes) {
-          if (Buffer.byteLength(block.text) > RemoteReply.MaximumContentBytes) {
+          if (streaming && activeRun && m.type === 'assistant') {
+            block.text = streamingReplyPrefix(block.text, block.type);
+          } else if (Buffer.byteLength(block.text) > RemoteReply.MaximumContentBytes) {
             // Keep the full source locally. The App receives an explicit overflow notice, never a silent truncation.
             message.contentState = 'desktop_only';
             message.contentUnavailableReason = 'CONTENT_LIMIT_EXCEEDED';

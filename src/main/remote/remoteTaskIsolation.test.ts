@@ -8,6 +8,7 @@ import { activateLegacyTestTarget } from '../../../tests/helpers/remoteLegacyReg
 import { AuthRefreshFailureKind, AuthSessionStatus } from '../../shared/auth/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteInputReason } from '../../shared/remote/input';
+import { REMOTE_REPLY_SYNC_DELAY_MS } from '../../shared/remote/reply';
 import { AuthSessionRequestError } from '../libs/authSessionManager';
 import { RemoteApiError, RemoteBridge } from './remoteBridge';
 import { collectRemoteDisplayHealth, RemoteDisplayHealthStatus } from './remoteDisplayHealth';
@@ -129,13 +130,13 @@ describe('history wake deadlines', () => {
     expect(started).toEqual([waiting]);
   });
 
-  it('publishes after a five-second projection deferral without waiting for the idle command poll', async () => {
+  it('rechecks an in-progress projection on the next history tick without a five-second stall', async () => {
     const f = scheduledFixture(); f.add('tail');
     vi.spyOn(f.store, 'projectionPublishing').mockReturnValueOnce(true).mockReturnValue(false);
     f.bridge.schedule(30000); f.bridge.startHistorySync(); await f.bridge.historyWork;
-    expect(f.bridge.taskSync.get(f.bridge.taskContext(), 'tail').next_retry_at).toBe(Date.now() + 5000);
+    expect(f.bridge.taskSync.get(f.bridge.taskContext(), 'tail').next_retry_at).toBe(Date.now() + REMOTE_REPLY_SYNC_DELAY_MS);
     expect(f.request).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(4999); expect(f.request).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(499); expect(f.request).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1); await f.bridge.historyWork;
     expect(f.acknowledged('tail')).toBe(true); expect(f.request).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(60000);

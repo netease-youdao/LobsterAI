@@ -392,8 +392,9 @@ export class RemoteFileSync {
   private observationCursor = 0;
   private coldObservationAt = new Map<string, number>();
   private readonly delivered: RemoteDeliveredFileSync;
+  private restoreDeliveries = true;
   constructor(private readonly deps: RemoteFileSyncDependencies) {
-    this.delivered = new RemoteDeliveredFileSync(deps);
+    this.delivered = new RemoteDeliveredFileSync(deps, (sessionId, runId) => this.captureTerminal(sessionId, runId));
     deps.store.setArtifactProjectionResolver((sessionId, messageId) => this.projection(sessionId, messageId));
     deps.store.setFileTerminalBoundary((sessionId, runId) => this.captureTerminal(sessionId, runId));
   }
@@ -414,9 +415,10 @@ export class RemoteFileSync {
       this.delivered.startPreparation(sessionId, roots, connection.owner, deliveryCurrent);
     } else await this.delivered.prepare(sessionId, roots, connection.owner, deliveryCurrent);
   }
-  pause(): void {
+  pause(preserveDeliveries = false): void {
     this.rerunRequested = false;
-    this.delivered.clear();
+    this.delivered.clear(preserveDeliveries);
+    this.restoreDeliveries = true;
     this.jobHealth.clear();
     this.staleDirtyChecked.clear();
     this.pendingArtifactKeys.clear();
@@ -570,6 +572,11 @@ export class RemoteFileSync {
       this.commitHealth(connection, cycleDegraded);
       return;
     }
+    if (this.restoreDeliveries) {
+      this.delivered.restore(connection, id => !!this.connection && this.sameDeliveryScope(connection, this.connection)
+        && this.current(this.connection, id));
+      this.restoreDeliveries = false;
+    }
     await this.delivered.collect(connection.owner, this.policy, sessionId => this.current(connection, sessionId),
       async (sessionId, messageId, runId, filePath, snapshot, assert) => {
         if (!this.current(connection, sessionId)) return false;
@@ -578,12 +585,32 @@ export class RemoteFileSync {
         const source = this.sources(sessionId, runId, { messageId, filePath })[0];
         if (!source) return false;
         const { key, job } = this.getJob(connection, source);
+        // Recovery can follow a crash between committing this job and removing
+        // the delivery checkpoint. The existing version owns its own snapshot.
+        if (job.queue.some(item => item.messageId === messageId && item.runId === runId && item.snapshot.sha256 === snapshot.sha256)
+          || job.references[messageId]?.runId === runId && job.references[messageId].latest.sha256 === snapshot.sha256) {
+          await fs.promises.rm(snapshot.path, { force: true });
+          return true;
+        }
         // The immutable bytes were sealed after completion: publish current/latest, never fabricate a terminal version.
         await this.enqueueCurrentSnapshot(connection, source, job, snapshot, assert, true);
         job.signature = `${source.message_id}:${snapshot.identity}`;
-        job.reason = undefined; job.terminalRuns.push(runId);
+        job.reason = undefined;
+        if (!job.terminalRuns.includes(runId)) job.terminalRuns.push(runId);
         this.save(connection, key, job);
         return true;
+      }, (sessionId, messageId, runId, filePath, reason) => {
+        // A rejection can annotate an existing card only. It never creates a
+        // library relation, authorizes a new file or replaces a published version.
+        const source = this.sources(sessionId, runId, { messageId, filePath })[0];
+        if (!source || this.deps.store.sync(sessionId)?.device_id !== connection.deviceId) return;
+        const { key, job } = this.getJob(connection, source);
+        if (job.references[messageId] || job.queue.some(item => item.messageId === messageId)) return;
+        const file = this.deps.store.db.prepare('SELECT size_bytes FROM library_local_artifacts WHERE id=?')
+          .get(source.id) as { size_bytes: number };
+        if (!Number.isSafeInteger(file.size_bytes) || file.size_bytes < 0 || !remoteArtifactReasons.has(reason)) return;
+        job.rejectedMessages = { ...job.rejectedMessages, [messageId]: { name: source.file_name, sizeBytes: String(file.size_bytes), reason } };
+        this.save(connection, key, job);
       }).catch(error => { if (!this.current(connection)) return; cycleDegraded = true; telemetry.emit(Telemetry.Stage, { stage: Telemetry.Discovery, outcome: Telemetry.Failed, reason: remoteFileTelemetryReason(error) }); });
     this.assert(connection);
     await this.observe(connection, markDegraded).catch(error => { if (!this.current(connection)) return; cycleDegraded = true; telemetry.emit(Telemetry.Stage, { stage: Telemetry.Discovery, outcome: Telemetry.Failed, reason: remoteFileTelemetryReason(error) }); });
@@ -608,13 +635,15 @@ export class RemoteFileSync {
       seenArtifactKeys.add(entry.key);
       orderedArtifacts.push(entry);
     }
-    for (const { key, value: job } of orderedArtifacts) {
+    // The page and hot set above are deduplicated by job key. Each iterator
+    // item owns a distinct artifact and advances only its oldest version.
+    const publishOne = async ({ key, value: job }: typeof orderedArtifacts[number]): Promise<void> => {
       const telemetry = captureRemoteFileTelemetry(connection.owner, { device_id: connection.deviceId, direction: Telemetry.Artifact,
         local_session_id: job.localSessionId, session_id: job.sessionId, operation_id: job.queue?.[0]?.publicationId ?? job.rename?.operationId, operation_kind: 'file_publication' });
       try {
-        if (this.deps.store.get(`${RemoteDeletion.Closed}${job.localSessionId}`)) { this.jobHealth.delete(key); continue; }
+        if (this.deps.store.get(`${RemoteDeletion.Closed}${job.localSessionId}`)) { this.jobHealth.delete(key); return; }
         if (!this.current(connection)) return;
-        if (!this.current(connection, job.localSessionId)) { this.jobHealth.delete(key); continue; }
+        if (!this.current(connection, job.localSessionId)) { this.jobHealth.delete(key); return; }
         // Older clients permanently isolated registration before its message reached the server.
         // Restore only that exact failure; publish still verifies ownership, binding and sealed bytes.
         if (job.queue.length && !job.artifactId && job.reason === RemoteFileContextRequired
@@ -656,7 +685,7 @@ export class RemoteFileSync {
         }
         this.recordJobHealth(key, this.artifactJobHealth(job));
         this.commitHealth(connection, cycleDegraded);
-        if ((!job.queue.length && !job.rename) || !this.retryAllowed(job)) continue;
+        if ((!job.queue.length && !job.rename) || !this.retryAllowed(job)) return;
         try {
           if (job.rename && job.artifactId) {
             const rename = job.rename;
@@ -674,9 +703,9 @@ export class RemoteFileSync {
           }
         }
         catch (error) {
-          if (this.deps.store.get(`${RemoteDeletion.Closed}${job.localSessionId}`)) { this.jobHealth.delete(key); continue; }
+          if (this.deps.store.get(`${RemoteDeletion.Closed}${job.localSessionId}`)) { this.jobHealth.delete(key); return; }
           if (!this.current(connection)) return;
-          if (!this.current(connection, job.localSessionId)) { this.jobHealth.delete(key); continue; }
+          if (!this.current(connection, job.localSessionId)) { this.jobHealth.delete(key); return; }
           job.reason = error instanceof Error ? error.message : RemoteFileReason.Transfer;
           job.retry = nextFileRetry(job.retry, error, Date.now(), this.policy?.policyVersion || ''); job.retryAt = job.retry.nextRetryAt;
           this.save(connection, key, job);
@@ -699,7 +728,15 @@ export class RemoteFileSync {
           }, 'PUT').catch((): void => undefined);
         }
       } catch (error) { if (!this.current(connection)) return; cycleDegraded = true; telemetry.emit(Telemetry.Stage, { stage: Telemetry.LocalCommit, outcome: Telemetry.Failed, reason: remoteFileTelemetryReason(error) }); /* Preserve the resource and continue even if its failure record is malformed. */ }
-    }
+    };
+    const pendingJobs = orderedArtifacts.values();
+    const publishNext = async (): Promise<void> => {
+      for (const item of pendingJobs) {
+        if (!this.current(connection)) return;
+        await publishOne(item);
+      }
+    };
+    await Promise.all([publishNext(), publishNext()]);
     this.commitHealth(connection, cycleDegraded);
   }
   private retryAllowed(job: { retry?: RemoteFileRetryState; retryAt?: number }): boolean {
@@ -1119,6 +1156,9 @@ export class RemoteFileSync {
     if (!ordinal || run?.runId !== runId || !run.finishedAt || !terminal.has(run.status)) return;
     this.deps.store.put(`fileTerminalBoundary:${sessionId}:${runId}`, { owner: connection.owner, environment: connection.environment,
       deviceId: connection.deviceId, ordinal, finishedAt: run.finishedAt } satisfies TerminalBoundary);
+    if (this.delivered.checkpoint(sessionId, runId, connection)) {
+      queueMicrotask(() => { if (this.connection === connection) this.wake(); });
+    }
     // In the independent protocol, the control commit records only the trustworthy boundary.
     // Optional producer snapshots are observed later; old clients retain their original final-capture behavior.
     if (this.deps.store.isIndependentControlReady(sessionId) || this.deps.store.hasIndependentHistoryFence(sessionId)) return;

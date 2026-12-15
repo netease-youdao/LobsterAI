@@ -594,7 +594,7 @@ export class RemoteBridge {
     if (this.registrationPending) { this.registration = null; this.registrationPending = null; }
     this.displayJob.reset(); this.contentJob.reset();
     this.quittingSessionIds.clear(); this.unknownReconcileCooldowns.clear(); this.deps.store.prioritizeProjections([]); this.contentSnapshot.stop(); this.displaySnapshot.stop(); this.availability.stop(); this.importSnapshots.cancel(); remoteDiagnostics.stop(); this.deps.input?.preparations.stopCleanup?.(); if (this.timer) clearTimeout(this.timer); this.timer = null;
-    if (this.fileTimer) clearInterval(this.fileTimer); this.fileTimer = null; this.files?.pause(); this.disconnect(); }
+    if (this.fileTimer) clearInterval(this.fileTimer); this.fileTimer = null; this.files?.pause(this.shuttingDown); this.disconnect(); }
   async dispose(): Promise<void> {
     this.disposed = true;
     this.stop();
@@ -2715,7 +2715,7 @@ export class RemoteBridge {
     }
     const publishing = this.deps.store.projectionPublishing(id);
     if (publishing) {
-      this.taskSync.defer(context, id, this.quittingSessionIds.has(id) ? 500 : 5000);
+      this.taskSync.defer(context, id, REMOTE_REPLY_SYNC_DELAY_MS);
       this.logSyncSkipped(row, 'projection_publishing', this.taskSync.get(context, id)?.next_retry_at ?? null);
       return;
     }
@@ -2767,7 +2767,8 @@ export class RemoteBridge {
       finally { this.importLaneBusy = false; }
       return;
     }
-    const events = this.deps.store.pending(id);
+    const pending = this.deps.store.pending(id);
+    const events = stepwise && this.replySupported ? this.replies.batch(row.session_id, pending) : pending;
     if (!events.length) {
       if (row.source_seq === row.ack_seq && !this.deps.store.db.prepare('SELECT 1 FROM remote_dirty WHERE session_id=?').get(id)) {
         this.deps.store.remove(`syncFailure:${id}`); this.taskSync.progress(context, id, true);
@@ -2781,7 +2782,10 @@ export class RemoteBridge {
     const batchId = payloadHash(events);
     telemetry.emit(RemoteTelemetryEvent.Sealed, { operationId: batchId, phase: 'sealed', businessStatus: 'prepared',
       sourceSeq: events.at(-1)!.sourceSeq, recordCount: events.length, syncProtocolVersion: row.sync_protocol_version, streamEpoch: row.stream_epoch });
-    if (!await this.uploadReplyContents(id, row.session_id, events, stepwise ? batchId : undefined)) return;
+    if (!await this.uploadReplyContents(id, row.session_id, events, stepwise ? batchId : undefined)) {
+      if (current()) this.schedule(0);
+      return;
+    }
     if (!current()) return;
     let result: any;
     try {
@@ -2811,6 +2815,7 @@ export class RemoteBridge {
     }
     this.recordSuccessfulSync();
     this.syncSkipReasons.delete(id);
+    if (this.files?.hasPendingForSession(id)) this.files.wake();
     this.deps.store.afterCommit(() => telemetry.emit(RemoteTelemetryEvent.Acknowledged, { operationId: batchId, phase: 'acknowledged', businessStatus: 'committed',
       ackSourceSeq: result.committedSourceSeq, streamEpoch: row.stream_epoch, syncProtocolVersion: row.sync_protocol_version }));
     remoteLogMessage('debug', '[RemoteSync] Batch acknowledged locally', { localSessionId: id, batchId,
