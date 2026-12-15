@@ -104,7 +104,6 @@ import {
   updateSessionPinned,
   updateSessionStatus,
   updateSessionTitle,
-  updateSteerStatus,
   updateToolUseMediaStatus,
 } from '../store/slices/coworkSlice';
 import { FollowUpPhase, markFollowUpUnsent, setFollowUpPhase } from '../store/slices/followUpSlice';
@@ -251,7 +250,11 @@ class CoworkService {
     getState: () => store.getState(),
     dispatch: store.dispatch,
     continueSession: options => this.continueSession(options),
-    stopSession: sessionId => this.stopSessionRuntime(sessionId),
+    submitSteer: options => accountBoundRequest(() => {
+      const cowork = window.electron?.cowork;
+      if (!cowork?.submitSteer) throw new Error(i18nService.t('coworkSteerUnavailable'));
+      return cowork.submitSteer(options);
+    }),
     log: (level, message, error) => {
       this.logDiagnostic(level, `[CoworkSteer] ${message}`, error);
     },
@@ -486,7 +489,7 @@ class CoworkService {
       // (especially important for IM-triggered turns that do not call continueSession from renderer).
       if (message.type === 'user' || message.type === 'assistant' || message.type === 'tool_use' || message.type === 'tool_result') {
         store.dispatch(updateSessionStatus({ sessionId, status: 'running' }));
-        this.queuedFollowUpCoordinator.handleSessionRunning(sessionId);
+        this.queuedFollowUpCoordinator.handleSessionRunning(sessionId, message.type === 'user' && !message.metadata?.steer);
       }
       if (beforeMessageId) {
         console.log('[ThinkingOrder] renderer received message with beforeMessageId=', beforeMessageId, 'messageId=', message.id, 'isThinking=', !!(message.metadata as any)?.isThinking);
@@ -545,7 +548,7 @@ class CoworkService {
       store.dispatch(updateSessionStatus({ sessionId, status }));
       this.setCurrentSessionStreaming(sessionId, status === 'running', `stream_status_${status}`);
       if (status === CoworkSessionStatusValue.Running) {
-        this.queuedFollowUpCoordinator.handleSessionRunning(sessionId);
+        this.queuedFollowUpCoordinator.handleSessionRunning(sessionId, previousStatus !== CoworkSessionStatusValue.Running);
       } else if (status === CoworkSessionStatusValue.Completed) {
         this.queuedFollowUpCoordinator.handleSessionCompleted(sessionId);
       } else if (status === CoworkSessionStatusValue.Error) {
@@ -1570,16 +1573,23 @@ class CoworkService {
       return false;
     }
 
-    const text = options.text.trim();
-    if (!text) {
-      return false;
+    const { sessionId, clientSteerId, imageAttachments, stagedAttachments, selectedTextSnippets, browserAnnotations } = options;
+    if (store.getState().cowork.pendingSteers[sessionId]?.some(item => item.id === clientSteerId)) {
+      return this.submitQueuedFollowUp(sessionId, clientSteerId);
     }
+    const text = options.text.trim();
+    if (!text && !imageAttachments?.length && !stagedAttachments?.length && !selectedTextSnippets?.length
+      && !browserAnnotations?.length) return false;
 
     const now = Date.now();
     const authStateAtStart = store.getState().auth;
     store.dispatch(addPendingSteer({
-      id: options.clientSteerId,
-      sessionId: options.sessionId,
+      id: clientSteerId,
+      sessionId,
+      imageAttachments,
+      stagedAttachments,
+      selectedTextSnippets,
+      browserAnnotations,
       ownerAccountKey: authStateAtStart.ownerAccountKey,
       accountGeneration: authStateAtStart.accountGeneration,
       text,
@@ -1588,77 +1598,7 @@ class CoworkService {
       updatedAt: now,
     }));
 
-    this.logDiagnostic(
-      'debug',
-      `submitting steer ${options.clientSteerId} for session ${options.sessionId}; chars=${text.length}`,
-    );
-
-    try {
-      const result = await accountBoundRequest(async () => cowork.submitSteer({
-        ...options,
-        text,
-      }));
-      const currentAuthState = store.getState().auth;
-      if (
-        currentAuthState.ownerAccountKey !== authStateAtStart.ownerAccountKey
-        || currentAuthState.accountGeneration !== authStateAtStart.accountGeneration
-      ) {
-        this.logDiagnostic(
-          'warn',
-          `discarded steer ${options.clientSteerId} response after the account changed`,
-        );
-        return false;
-      }
-      if (result?.success && result.status === CoworkSteerStatus.Accepted) {
-        store.dispatch(updateSteerStatus({
-          sessionId: options.sessionId,
-          steerId: options.clientSteerId,
-          status: CoworkSteerStatus.Accepted,
-        }));
-        this.logDiagnostic(
-          'debug',
-          `steer ${options.clientSteerId} accepted for session ${options.sessionId}`,
-        );
-        return true;
-      }
-
-      const error = result?.error || i18nService.t('coworkSteerRejected');
-      store.dispatch(updateSteerStatus({
-        sessionId: options.sessionId,
-        steerId: options.clientSteerId,
-        status: CoworkSteerStatus.Rejected,
-        error,
-        reason: result?.reason,
-      }));
-      window.dispatchEvent(new CustomEvent('app:showToast', { detail: error }));
-      this.logDiagnostic(
-        'warn',
-        `steer ${options.clientSteerId} rejected for session ${options.sessionId}; `
-        + `reason=${result?.reason ?? 'unknown'}; error=${error}`,
-      );
-      return false;
-    } catch (error) {
-      const currentAuthState = store.getState().auth;
-      if (
-        currentAuthState.ownerAccountKey !== authStateAtStart.ownerAccountKey
-        || currentAuthState.accountGeneration !== authStateAtStart.accountGeneration
-      ) {
-        return false;
-      }
-      const message = error instanceof Error ? error.message : 'Failed to submit steer input';
-      store.dispatch(updateSteerStatus({
-        sessionId: options.sessionId,
-        steerId: options.clientSteerId,
-        status: CoworkSteerStatus.Rejected,
-        error: message,
-      }));
-      window.dispatchEvent(new CustomEvent('app:showToast', { detail: message }));
-      this.logDiagnostic(
-        'error',
-        `steer ${options.clientSteerId} failed for session ${options.sessionId}; error=${message}`,
-      );
-      return false;
-    }
+    return this.submitQueuedFollowUp(options.sessionId, options.clientSteerId);
   }
 
   async submitBtw(
@@ -1947,14 +1887,11 @@ class CoworkService {
     return this.queuedFollowUpCoordinator.submitSelected(sessionId, steerId);
   }
 
-  async interruptForQueuedFollowUp(sessionId: string, steerId: string): Promise<boolean> {
-    return this.queuedFollowUpCoordinator.interruptAndSubmit(sessionId, steerId);
-  }
-
   private async stopSessionRuntime(sessionId: string): Promise<boolean> {
     const cowork = window.electron?.cowork;
     if (!cowork) return false;
 
+    this.queuedFollowUpCoordinator.handleStopRequested(sessionId);
     this.logDiagnostic('info', `stop requested for session ${sessionId}.`);
     if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
       window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('coworkStopRequested') }));

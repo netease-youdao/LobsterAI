@@ -2216,7 +2216,7 @@ describe('DshRuntimeAdapter', () => {
     }));
   });
 
-  test('submitSteer finalizes pre-steer assistant text above steer bubble and falls back cleanly when turn already ended', async () => {
+  test('submitSteer waits for user/message without splitting in-flight output and handles natural completion', async () => {
     const { store, messages } = createInMemoryStore({
       id: 'cw-steer',
       cwd: '/tmp/work',
@@ -2239,20 +2239,21 @@ describe('DshRuntimeAdapter', () => {
           yield { type: 'assistant-stream', frame: { type: 'start' } };
           yield { type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'text-delta', index: 0, text: 'Before steer' } } };
           await steerGate;
-          // Step 1's committed assistant/message matching flushed pre-steer text must NOT duplicate.
+          yield { type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'text-delta', index: 0, text: ' and tail' } } };
           yield {
             type: 'event',
             event: {
               type: 'assistant/message',
               seq: 2,
-              data: { message: { content: [{ type: 'text', text: 'Before steer' }] } },
+              data: { message: { content: [{ type: 'text', text: 'Before steer and tail' }] } },
             },
           };
+          yield { type: 'event', event: { type: 'user/message', seq: 3, data: { source: { kind: 'user', rpcId: 'steer-1' } } } };
           // Step 2 streams post-steer answer in a NEW assistant bubble below the steer message.
           yield { type: 'assistant-stream', frame: { type: 'start' } };
           yield { type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'text-delta', index: 0, text: 'After steer' } } };
-          yield { type: 'assistant-stream', frame: { type: 'end', outcome: { kind: 'committed', eventType: 'assistant/message', seq: 3 } } };
-          yield { type: 'event', event: { type: 'turn/end', seq: 4, data: {} } };
+          yield { type: 'assistant-stream', frame: { type: 'end', outcome: { kind: 'committed', eventType: 'assistant/message', seq: 4 } } };
+          yield { type: 'event', event: { type: 'turn/end', seq: 5, data: {} } };
           return;
         }
         // Second turn started by idle-turn steer fallback.
@@ -2280,15 +2281,27 @@ describe('DshRuntimeAdapter', () => {
     });
 
     store.remote = { assertNoDeletionEffect: vi.fn(), activeDecisionRun: () => ({ runId: 'mobile' }),
-      get: () => 'phone-command' } as unknown as RemoteStore;
+      get: (key: string) => key.startsWith('runCommand:') ? 'phone-command' : null } as unknown as RemoteStore;
     await expect(adapter.submitSteer('cw-steer', 'competing input', 'other')).rejects.toThrow(t('coworkSessionCommandBusy'));
     expect(promptSession).toHaveBeenCalledTimes(1);
     store.remote = undefined;
-    const midSteer = await adapter.submitSteer('cw-steer', 'Change direction', 'steer-1');
+    const content = { selectedTextSnippets: [{
+      id: 'snippet', text: 'selected text', sourceType: CoworkSelectedTextSource.ArtifactWord,
+      sourceId: 'doc', sourceTitle: 'test.docx', createdAt: 101,
+    }], imageAttachments: [{ name: 'photo.png', mimeType: 'image/png', base64Data: 'YWJj' }] };
+    const dispatch = { activeOnly: true, content, checkAccess: vi.fn(), submitContinuation: vi.fn() };
+    const midSteer = await adapter.submitSteer('cw-steer', 'Change direction', 'steer-1', dispatch);
+    expect(messages.map(row => row.type)).toEqual(['user', 'assistant']);
+    expect(promptSession).toHaveBeenLastCalledWith(expect.objectContaining({
+      mode: 'steer', requestId: 'steer-1',
+      content: [expect.objectContaining({ text: expect.stringContaining('selected text') }), expect.objectContaining({ data: 'YWJj' })],
+    }), expect.any(Function));
+    expect(dispatch.submitContinuation).not.toHaveBeenCalled();
     expect(midSteer).toEqual({
       success: true,
       status: CoworkSteerStatus.Accepted,
       clientSteerId: 'steer-1',
+      awaitingStep: true,
     });
     releaseAfterSteer();
     await turn1;
@@ -2299,11 +2312,15 @@ describe('DshRuntimeAdapter', () => {
       isStreaming: m.metadata?.isStreaming,
     }))).toEqual([
       { type: 'user', content: 'Initial question', isStreaming: undefined },
-      { type: 'assistant', content: 'Before steer', isStreaming: false },
+      { type: 'assistant', content: 'Before steer and tail', isStreaming: false },
       { type: 'user', content: 'Change direction', isStreaming: undefined },
       { type: 'assistant', content: 'After steer', isStreaming: false },
     ]);
 
+    expect(messages[2].metadata).toMatchObject({ steer: true, clientSteerId: 'steer-1',
+      selectedTextSnippets: content.selectedTextSnippets, imageAttachmentPreviews: [expect.objectContaining({ name: 'photo.png' })] });
+    expect((await adapter.submitSteer('cw-steer', 'late', 'late', dispatch)).success).toBe(false);
+    expect(dispatch.submitContinuation).not.toHaveBeenCalled();
     // Idle-turn race: turn already finished before steer arrives -> falls back cleanly to continueSession.
     expect(adapter.isSessionActive('cw-steer')).toBe(false);
     const submitContinuation = vi.fn(async () => {});

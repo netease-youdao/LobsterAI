@@ -130,6 +130,7 @@ import {
   type CoworkSideChatStreamPermissionResolvedEvent,
   type CoworkSideChatStreamStatusEvent,
 } from '../shared/cowork/sideChat';
+import type { CoworkSteerRequest } from '../shared/cowork/steer';
 import {
   DataMigrationIpc,
   type DataMigrationPreviewRequest,
@@ -1041,7 +1042,7 @@ contextBridge.exposeInMainWorld('electron', {
         return () => ipcRenderer.removeListener(CoworkSideChatIpcChannel.StreamPermissionResolved, handler);
       },
     },
-    submitSteer: (options: { sessionId: string; text: string; clientSteerId: string }) =>
+    submitSteer: (options: CoworkSteerRequest) =>
       ipcRenderer.invoke(CoworkIpcChannel.SubmitSteer, options),
     runGoalCommand: (options: { sessionId: string; command: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.GoalCommand, options),
