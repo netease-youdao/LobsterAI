@@ -16,13 +16,13 @@ extension EnvironmentValues {
 }
 
 struct AppRootView: View {
-    @Environment(\.scenePhase) private var activityScenePhase
-
     private var monitorsCloudList: Bool {
-        activityScenePhase == .active && cloud.capabilities?.features.activityNotifications == true &&
+        appIsActive && cloud.capabilities?.features.activityNotifications == true &&
             ((drawerContentActive && resolvedDrawerTaskFilter.includesCloud) || (navigation.showsHistory && historyUsesCloud) ||
-             navigation.destination == .search)
+             navigation.destination == .search || navigation.destination == .schedules)
     }
+    @StateObject private var schedules = CloudScheduleStore()
+    @State private var scheduleSeed: String?
     @StateObject private var cloud = CloudWorkspace()
     @ObservedObject private var appearance = AppAppearanceStore.shared
     @ObservedObject private var agentPinStore = DrawerAgentPinStore.shared
@@ -226,6 +226,7 @@ struct AppRootView: View {
                 } drawer: {
                 AppDrawer(
                     content: homeViewModel.content,
+                    openSchedules: showsScheduleEntry ? { openSchedules() } : nil,
                     device: drawerAgentDevice,
                     openDevices: { openDevices() },
                     currentUser: loginClient.currentUser,
@@ -431,6 +432,7 @@ struct AppRootView: View {
         .environment(\.appSystemSizeCategory, systemSize)
         .environment(\.sizeCategory, appearance.contentSize(system: systemSize))
         .onAppear {
+            appIsActive = UIApplication.shared.applicationState == .active
             AppAnalytics.start(user: loginClient.currentUser)
             AppDiagnostics.recordLaunch()
             os_log("SwiftUI home root appeared", log: AppLog.renderer, type: .info)
@@ -452,6 +454,8 @@ struct AppRootView: View {
             previous.map { RemoteAuthService.ownerKey(for: $0) }
                 == next.map { RemoteAuthService.ownerKey(for: $0) }
         }) { user in
+            schedules.reset(deleted: loginClient.isClosingAccount)
+            scheduleSeed = nil
             cloud.configure(user)
             let owner = user.map { RemoteAuthService.ownerKey(for: $0) }
             if dailyCheckInOwner != owner {
@@ -491,6 +495,8 @@ struct AppRootView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: AppConfiguration.environmentWillChange)) { _ in
+            schedules.reset()
+            scheduleSeed = nil
             cloud.configure(nil)
             remoteRealtime.stop()
             remoteCoordinator.stopAndClearAuthentication()
@@ -748,6 +754,7 @@ struct AppRootView: View {
                          openCredits: openCreditsFromHome,
                          openLogin: { loginClient.login { _ in } },
                          drawerBadgeState: homeDrawerBadgeState)
+                    .environment(\.scheduleCreation, { text in openSchedules(seed: text) })
                     .homeDailyCheckInFeedback(
                         isActive: navigation.destination == .home && !drawerContentActive && !isPresentingOverlay && !isShowingProfile,
                         ownerID: dailyCheckInOwner)
@@ -755,6 +762,18 @@ struct AppRootView: View {
                     .disabled(profileCoversRoot || navigation.destination != .home)
                     .allowsHitTesting(!profileCoversRoot && navigation.destination == .home)
                     .accessibilityHidden(isShowingProfile || navigation.destination != .home)
+
+                if loginClient.isLoggedIn && (navigation.showsSchedules || navigation.isSearchBackdrop(.schedules)) {
+                    CloudScheduleView(store: schedules, cloud: cloud,
+                                      active: navigation.destination == .schedules && appIsActive && !overlaysCoverReadContent && !isDrawerPresented,
+                                      seed: scheduleSeed, drawer: openDrawer,
+                                      home: { scheduleSeed = nil; navigation.select(.home) },
+                                      open: openScheduledResult)
+                        .id(cloud.identityGeneration)
+                        .disabled(profileCoversRoot || navigation.destination != .schedules)
+                        .allowsHitTesting(!profileCoversRoot && navigation.destination == .schedules)
+                        .accessibilityHidden(isShowingProfile || navigation.destination != .schedules)
+                }
 
                 if loginClient.isLoggedIn && !cloud.isCloud, let agentID = navigation.activeAgentSpaceID {
                     AgentSpaceView(
@@ -841,7 +860,8 @@ struct AppRootView: View {
                 // Only changing/closing the session replaces it, never opening a menu.
                 if loginClient.isLoggedIn, cloud.showsTaskDetail, let task = cloud.openedTask {
                     CloudTaskDetailView(cloud: cloud, isActive: navigation.showsConversation && !isPresentingOverlay, usesDrawer: navigation.conversationUsesDrawer,
-                                     leadingAction: navigation.conversationUsesDrawer ? openDrawer : closeCloudDetail)
+                                     leadingAction: navigation.conversationUsesDrawer ? openDrawer : closeCloudDetail,
+                                     scheduleTarget: navigation.scheduleReturn?.runID)
                         .id(task.id)
                         .opacity(navigation.showsConversation || navigation.isSearchBackdrop(.conversation(.drawer)) ? 1 : 0)
                         .disabled(profileCoversRoot || !navigation.showsConversation)
@@ -1540,6 +1560,52 @@ struct AppRootView: View {
         }
     }
 
+    private var showsScheduleEntry: Bool {
+        if let features = cloud.capabilities?.features { return features.scheduledTasks == true }
+        return cloud.discovery != .unsupported
+    }
+
+    private func openSchedules(seed: String? = nil) {
+        closeDrawer()
+        let request = UUID()
+        navigationRequest = request
+        let revision = AppConfiguration.requestRevision
+        loginClient.checkAndLogin { result in
+            guard navigationRequest == request, revision == AppConfiguration.requestRevision,
+                  case .success = result, loginClient.isLoggedIn, showsScheduleEntry else { return }
+            if navigation.destination != .schedules {
+                schedules.filter = nil
+                schedules.results = false
+                schedules.closeDetail()
+            }
+            scheduleSeed = seed
+            navigation.select(.schedules)
+        }
+    }
+
+    private func openScheduledResult(_ item: ScheduleOccurrence) {
+        guard item.canOpen, let id = item.taskId, let run = item.runId else { return }
+        let request = UUID()
+        let identity = cloud.identityGeneration
+        let revision = AppConfiguration.requestRevision
+        let origin = AppNavigationState.ScheduleReturn(occurrenceID: item.id, runID: run,
+                                                       detailID: schedules.detailID, results: schedules.results)
+        navigationRequest = request
+        func receive(_ result: Result<CloudTaskSummary, RemoteAPIError>) {
+            guard navigationRequest == request, navigation.destination == .schedules, !isDrawerPresented,
+                  cloud.identityGeneration == identity, revision == AppConfiguration.requestRevision,
+                  schedules.detailID == origin.detailID, schedules.results == origin.results else { return }
+            guard case .success(let task) = result, task.id == id else {
+                schedules.notice = L10n.text("cloud.schedule.unavailable")
+                schedules.refresh(force: true)
+                return
+            }
+            openCloudTask(task, origin: .schedule(origin))
+        }
+        if let summary = item.task { receive(.success(summary)) }
+        else { cloud.read("tasks/" + id, completion: receive) }
+    }
+
     private func openCloudTask(_ task: CloudTaskSummary, origin: AppNavigationState.ConversationOrigin) {
         guard CloudWorkspace.validID(task.id) else { return }
         if navigation.destination != .conversation(origin) || cloud.openedTask?.id != task.id {
@@ -1549,6 +1615,7 @@ struct AppRootView: View {
             case .history: entry = "history"
             case .search: entry = "search"
             case .agentSpace: entry = "agent_space"
+            case .schedule: entry = "schedules"
             }
             AppAnalytics.record(.navigation, [.page: "cloud_conversation", .entry: entry])
         }
@@ -1556,7 +1623,10 @@ struct AppRootView: View {
         if origin != .search {
             remoteSessionsViewModel.closeDetail()
         }
-        cloud.open(task)
+        if case .schedule = origin {
+            navigation.select(.conversation(origin))
+            cloud.open(task, requireFreshSnapshot: true)
+        } else { cloud.open(task) }
         withAnimation(reduceMotion || origin == .drawer ? nil : .easeInOut(duration: 0.25)) {
             navigation.select(.conversation(origin))
             cloud.showsTaskDetail = true
@@ -1755,6 +1825,7 @@ struct AppRootView: View {
         if navigation.destination != .conversation(origin) || previousSessionID != session.sessionId {
             let entry: String = {
                 switch origin {
+                case .schedule: return "schedules"
                 case .drawer: return "drawer"
                 case .agentSpace: return "agent_space"
                 case .search: return "search"

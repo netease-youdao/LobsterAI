@@ -3,6 +3,23 @@ import WebKit
 import ZIPFoundation
 
 final class RemoteAPIClientTests: XCTestCase {
+    func testScheduleRateLimitKeepsFieldAndVersion() {
+        let completed = expectation(description: "retry metadata")
+        RemoteURLProtocolStub.install { _ in
+            let body = #"{"code":48018,"message":"busy","data":{"field":"rule.date","currentVersion":"9","retryAfterMs":200}}"#
+            return .init(statusCode: 429, data: Data(body.utf8), headers: ["Retry-After":"2"])
+        }
+        makeClient().get(path: "/api/cloud/v1/schedules", accessToken: "token") {
+            (result: Result<ScheduleList, RemoteAPIError>) in
+            defer { completed.fulfill() }
+            guard case .failure(.server(_,_,_,let details)) = result else { XCTFail("Expected 429"); return }
+            XCTAssertEqual(details?.field, "rule.date")
+            XCTAssertEqual(details?.currentVersion, "9")
+            XCTAssertEqual(details?.retryAfterMs, 2000)
+        }
+        wait(for: [completed], timeout: 2)
+    }
+
     func testRateLimitPreservesLongerHeaderOrBodyWaitIncludingNonJSONResponses() {
         for (body, expected) in [
             (#"{"code":47011,"message":"busy","data":{"retryAfterMs":1000}}"#, 7_000),

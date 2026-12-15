@@ -482,6 +482,7 @@ struct AppDrawer: View {
     @Namespace private var agentDockSelectionNamespace
     @ObservedObject private var subscription = AppleIAPCoordinator.shared
     let content: HomeContent
+    var openSchedules: (() -> Void)?
     let device: RemoteDesktopDevice?
     let openDevices: () -> Void
     let currentUser: LoginUser?
@@ -724,6 +725,11 @@ struct AppDrawer: View {
         return VStack(alignment: .leading, spacing: 2) {
             ForEach(navItems) { item in
                 if item.id == "devices" {
+                    if let openSchedules {
+                        DrawerPrimaryNavRow(icon: .activitySchedule, title: L10n.text("cloud.schedule.title"),
+                                            isSelected: selectedMenuID == "schedules", action: openSchedules)
+                            .accessibilityIdentifier("drawer.menu.schedules")
+                    }
                     connectComputerNavRow(item)
                 } else {
                     // "New Task" is a quick action trigger rather than a persistent destination highlight,

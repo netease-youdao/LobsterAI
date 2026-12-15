@@ -1,0 +1,365 @@
+import Combine
+import XCTest
+
+// Delay one authenticated request without blocking the URL loading queue. Both
+// tokens carry the same claims, so the workspace keeps the same owner scope.
+private final class ScheduleTestAuth: RemoteAuthenticating {
+    var subject = UUID().uuidString
+    var holdNext = false
+    private(set) var release: (() -> Void)?
+
+    func accessToken(for user: LoginUser, completion: @escaping (Result<String, Error>) -> Void) {
+        let claims = Data(#"{"sub":"\#(subject)","accountMode":"personal"}"#.utf8).base64EncodedString()
+        if holdNext {
+            holdNext = false
+            release = { [weak self] in
+                self?.release = nil
+                completion(.success("previous." + claims + ".fixture"))
+            }
+        } else {
+            completion(.success("current." + claims + ".fixture"))
+        }
+    }
+
+    func refreshAccessToken(for user: LoginUser, completion: @escaping (Result<String, Error>) -> Void) {
+        accessToken(for: user, completion: completion)
+    }
+}
+
+private enum ScheduleHTTP {
+    typealias Stub = RemoteURLProtocolStub.Stub
+    static let plan = #"{"id":"sch","version":"4","status":"active","title":"Report","serverNow":"2026-12-15T01:00:00Z","rule":{"frequency":"daily","localTime":"12:00","timeZone":"Asia/Shanghai"}}"#
+    static let list = #"{"serverNow":"2026-12-15T01:00:00Z","items":[\#(plan)]}"#
+    static let empty = #"{"serverNow":"2026-12-15T01:00:00Z","items":[]}"#
+
+    static func ok(_ data: String) -> Stub {
+        Stub(statusCode: 200, data: Data(#"{"code":0,"data":\#(data)}"#.utf8))
+    }
+
+    static func install(canActivate: Bool = true, dispatch: Bool = true,
+                        route: @escaping (String, URLRequest) throws -> Stub? = { _, _ in nil }) {
+        RemoteURLProtocolStub.install { request in
+            let path = try XCTUnwrap(request.url?.path)
+            let method = try XCTUnwrap(request.httpMethod)
+            let prefix = "/api/cloud/v1/"
+            XCTAssertTrue(path.hasPrefix(prefix))
+            let key = method + " " + String(path.dropFirst(prefix.count))
+            if let response = try route(key, request) { return response }
+            switch key {
+            case "GET capabilities":
+                return ok(#"{"protocolVersions":[1],"environmentId":"test","features":{"mainAgent":true,"scheduledTasks":true},"admission":{"available":true},"schedulePolicy":{"version":1,"canActivate":\#(canActivate),"dispatchEnabled":\#(dispatch),"supportsResultFeed":true}}"#)
+            case "GET main-agent":
+                return ok(#"{"catalogVersion":"v2","executionModes":[{"executionMode":"standard","defaultModelRef":"m","models":[{"modelRef":"m","version":"1","displayName":"Quick"}]}]}"#)
+            case "GET schedules": return ok(list)
+            case "GET schedules/sch": return ok(plan)
+            case "GET schedules/sch/occurrences": return ok(#"{"items":[]}"#)
+            default:
+                XCTFail("Unexpected schedule request \(key)")
+                throw URLError(.badURL)
+            }
+        }
+    }
+}
+
+final class CloudScheduleStoreTests: XCTestCase {
+    private let auth = ScheduleTestAuth()
+
+    // Check after @Published has committed the change, including mutations that
+    // occur together in one response handler.
+    @MainActor private func until<T: ObservableObject>(_ object: T, _ description: String,
+                                                       _ condition: @escaping () -> Bool) {
+        if condition() { return }
+        let ready = expectation(description: description)
+        let subscription = object.objectWillChange.receive(on: DispatchQueue.main)
+            .first(where: { _ in condition() }).sink { _ in ready.fulfill() }
+        defer { subscription.cancel() }
+        wait(for: [ready], timeout: 5)
+    }
+
+    @MainActor private func open(_ store: CloudScheduleStore, canActivate: Bool = true,
+                                 dispatch: Bool = true) -> CloudWorkspace {
+        ScheduleHTTP.install(canActivate: canActivate, dispatch: dispatch)
+        let client = RemoteAPIClient(baseURL: URL(string: "https://remote.test")!, session: RemoteURLProtocolStub.session())
+        let cloud = CloudWorkspace(auth: auth, client: client)
+        cloud.configure(RemoteTestFixture.user)
+        until(cloud, "Discover cloud workspace") { cloud.discovery == .ready }
+        store.enter(cloud)
+        until(store, "Load initial schedule") { store.canManage && store.plans.count == 1 }
+        return cloud
+    }
+
+    @MainActor func testHistoryForbiddenRedactsDataAndRetryRestoresManagement() throws {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        _ = open(store)
+        ScheduleHTTP.install { key, _ in
+            guard key == "GET schedules/sch/occurrences" else { return nil }
+            return .init(statusCode: 403, data: Data(#"{"code":48011,"data":{"reason":"OWNER_UNAVAILABLE"}}"#.utf8))
+        }
+        store.showDetail("sch")
+        until(store, "Redact inaccessible history") { store.redacting && !store.loaded }
+        XCTAssertNil(store.detail)
+        XCTAssertTrue(store.plans.isEmpty)
+        XCTAssertTrue(store.history.items.isEmpty)
+        XCTAssertFalse(store.canManage)
+
+        ScheduleHTTP.install()
+        store.retry()
+        until(store, "Restore management after a successful retry") {
+            store.canManage && (store.detailID == nil || store.history.loaded)
+        }
+        XCTAssertEqual(store.plans.map(\.id), ["sch"])
+        XCTAssertFalse(store.redacting)
+        XCTAssertNil(store.failure)
+        XCTAssertNil(store.history.failure)
+        XCTAssertTrue(store.allowsActivation)
+    }
+
+    @MainActor func testDetailUnauthorizedAfterTokenRefreshClearsPreviouslyVisibleResults() throws {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        _ = open(store)
+        ScheduleHTTP.install { key, _ in
+            guard key == "GET schedules/sch/occurrences" else { return nil }
+            return ScheduleHTTP.ok(#"{"items":[{"id":"occ","scheduleId":"sch","kind":"manual","timeZone":"Asia/Shanghai","createdAt":"2026-12-15T00:30:00Z","outcome":"accepted","taskId":"task","runId":"run","runStatus":"succeeded","resultPreview":"Private report"}]}"#)
+        }
+        store.showDetail("sch", focus: "occ")
+        until(store, "Show original result") { store.history.loaded }
+        let occurrence = try XCTUnwrap(store.history.items.first)
+        XCTAssertEqual(occurrence.visibleText, "Private report")
+        XCTAssertEqual(store.detail?.id, "sch")
+        store.completed = occurrence
+        store.feed.items = [occurrence]
+        store.feed.buffered = [occurrence]
+
+        let denied = expectation(description: "Reject both original and refreshed credentials")
+        denied.expectedFulfillmentCount = 2
+        ScheduleHTTP.install { key, _ in
+            guard key == "GET schedules/sch" else { return nil }
+            denied.fulfill()
+            return .init(statusCode: 401, data: Data(#"{"code":48011}"#.utf8))
+        }
+        store.refresh(force: true)
+        wait(for: [denied], timeout: 5)
+        until(store, "Revoke access after refresh fails") { store.redacting && !store.loaded }
+        XCTAssertNil(store.detailID)
+        XCTAssertNil(store.detail)
+        XCTAssertNil(store.focusedOccurrence)
+        XCTAssertNil(store.completed)
+        XCTAssertTrue(store.history.items.isEmpty)
+        XCTAssertTrue(store.feed.items.isEmpty)
+        XCTAssertTrue(store.feed.buffered.isEmpty)
+        XCTAssertTrue(store.plans.isEmpty)
+        XCTAssertFalse(store.canManage)
+    }
+
+    @MainActor func testDelayedListCannotRestoreDeletedScheduleWhenNextReadFails() throws {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        _ = open(store)
+        let intent = ScheduleIntent(operation: .delete, target: try XCTUnwrap(store.plans.first), command: ScheduleCommand())
+        let stale = expectation(description: "Release pre-deletion list")
+        ScheduleHTTP.install { key, request in
+            switch key {
+            case "GET schedules":
+                if request.value(forHTTPHeaderField: "Authorization")?.hasPrefix("Bearer previous.") == true {
+                    stale.fulfill()
+                    return ScheduleHTTP.ok(ScheduleHTTP.list)
+                }
+                throw URLError(.notConnectedToInternet)
+            case "POST schedules/sch/delete":
+                return ScheduleHTTP.ok(#"{"scheduleId":"sch","commandId":"\#(intent.id)","resourceState":"deleted"}"#)
+            default: return nil
+            }
+        }
+        auth.holdNext = true
+        store.refresh(force: true)
+        let release = try XCTUnwrap(auth.release)
+        XCTAssertTrue(store.loading)
+        store.send(intent) { result in
+            guard case .success = result else { XCTFail("Expected a delete receipt"); return }
+            XCTAssertTrue(store.plans.isEmpty)
+            release()
+        }
+        wait(for: [stale], timeout: 5)
+        until(store, "Post-delete refresh failed") { !store.loading && store.failure != nil }
+        XCTAssertEqual(store.receipt?.resourceState, "deleted")
+        XCTAssertTrue(store.pending.isEmpty)
+        XCTAssertTrue(store.plans.isEmpty)
+    }
+
+    @MainActor private func preview(_ store: CloudScheduleStore, response: ScheduleHTTP.Stub) throws
+        -> Result<SchedulePreview, RemoteAPIError> {
+        let rule = try XCTUnwrap(store.plans.first?.rule)
+        ScheduleHTTP.install { key, request in
+            guard key == "POST schedules/preview" else { return nil }
+            let data = try RemoteURLProtocolStub.bodyData(for: request)
+            XCTAssertEqual(try JSONDecoder().decode([String: ScheduleRule].self, from: data), ["rule": rule])
+            return response
+        }
+        let done = expectation(description: "Preview response")
+        var result: Result<SchedulePreview, RemoteAPIError>?
+        store.preview(rule) { result = $0; done.fulfill() }
+        wait(for: [done], timeout: 5)
+        return try XCTUnwrap(result)
+    }
+
+    @MainActor func testInvalidAndEmptyPreviewsCanBeRetriedWithoutSubmitting() throws {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        _ = open(store)
+        let invalid = ScheduleHTTP.Stub(statusCode: 400, data: Data(#"{"code":48013,"data":{"field":"rule"}}"#.utf8))
+        guard case .failure(let error) = try preview(store, response: invalid) else {
+            return XCTFail("Invalid schedule must fail preview")
+        }
+        XCTAssertEqual(error.scheduleMessage, L10n.text("cloud.schedule.invalidTime"))
+        let empty = ScheduleHTTP.ok(#"{"serverNow":"2026-12-15T01:00:00Z","fireTimes":[],"warnings":[]}"#)
+        guard case .failure(.invalidResponse) = try preview(store, response: empty) else {
+            return XCTFail("A preview needs a first fire time")
+        }
+        let valid = ScheduleHTTP.ok(#"{"serverNow":"2026-12-15T01:00:00Z","fireTimes":["2026-12-15T04:00:00Z"],"warnings":[]}"#)
+        let value = try preview(store, response: valid).get()
+        XCTAssertEqual(value.fireTimes, ["2026-12-15T04:00:00Z"])
+        XCTAssertTrue(store.pending.isEmpty)
+        XCTAssertNil(store.receipt)
+    }
+
+    @MainActor func testMalformedPreviewTimesAreRejectedAndValidRetryRecovers() throws {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        _ = open(store)
+        let now = "2026-12-15T01:00:00Z"
+        let first = "2026-12-15T04:00:00Z"
+        let second = "2026-12-16T04:00:00.000Z"
+        let cases: [(String, String, [String])] = [
+            ("invalid clock", "unknown", [first]),
+            ("empty list", now, []),
+            ("invalid first time", now, ["unknown", second]),
+            ("invalid later time", now, [first, "unknown"]),
+            ("equal to server clock", now, [now]),
+            ("past time", now, ["2026-12-15T00:59:59Z"]),
+            ("duplicate", now, [first, first]),
+            ("same instant in another zone", now, [first, "2026-12-15T12:00:00+08:00"]),
+            ("descending", now, [second, first])
+        ]
+        for (name, clock, times) in cases {
+            let encoded = String(decoding: try JSONEncoder().encode(times), as: UTF8.self)
+            let response = ScheduleHTTP.ok(#"{"serverNow":"\#(clock)","fireTimes":\#(encoded),"warnings":[]}"#)
+            guard case .failure(.invalidResponse) = try preview(store, response: response) else {
+                XCTFail("Preview must reject \(name)")
+                continue
+            }
+        }
+        let retry = ScheduleHTTP.ok(#"{"serverNow":"\#(now)","fireTimes":["\#(first)","\#(second)"],"warnings":[]}"#)
+        let result = try preview(store, response: retry).get()
+        XCTAssertEqual(result.fireTimes, [first, second])
+        XCTAssertTrue(store.allowsActivation)
+        XCTAssertTrue(store.pending.isEmpty)
+        XCTAssertNil(store.receipt)
+    }
+
+    @MainActor func testRetryAfterSuppressesFurtherPreviewsAndCommands() throws {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        _ = open(store)
+        let limited = ScheduleHTTP.Stub(statusCode: 429, data: Data(#"{"code":48019,"data":{"retryAfterMs":60000}}"#.utf8))
+        guard case .failure(let error) = try preview(store, response: limited) else {
+            return XCTFail("Expected rate limit")
+        }
+        XCTAssertEqual(error.retryAfterMs, 60_000)
+        XCTAssertFalse(store.canManage)
+        XCTAssertEqual(store.activationMessage, L10n.text("cloud.schedule.rateLimit"))
+        ScheduleHTTP.install()
+        let item = try XCTUnwrap(store.plans.first)
+        var rejected = 0
+        store.preview(item.rule) { if case .failure = $0 { rejected += 1 } }
+        store.send(ScheduleIntent(operation: .pause, target: item, command: ScheduleCommand())) {
+            if case .failure = $0 { rejected += 1 }
+        }
+        XCTAssertEqual(rejected, 2)
+        XCTAssertTrue(store.pending.isEmpty)
+    }
+
+    @MainActor func testNetworkLossKeepsCachedListReadOnlyUntilRetry() throws {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        _ = open(store)
+        ScheduleHTTP.install { key, _ in
+            if key == "GET schedules" { throw URLError(.notConnectedToInternet) }
+            return nil
+        }
+        store.refresh(force: true)
+        until(store, "Offline read failed") { store.failure != nil }
+        XCTAssertEqual(store.failure, L10n.text("cloud.schedule.offline"))
+        XCTAssertEqual(store.plans.map(\.id), ["sch"])
+        XCTAssertFalse(store.canManage)
+        ScheduleHTTP.install()
+        store.retry()
+        until(store, "Reload after reconnect") { store.canManage }
+        XCTAssertNil(store.failure)
+        XCTAssertTrue(store.allowsActivation)
+    }
+
+    @MainActor func testActivationDisabledBlocksRunNowButStillAllowsPause() throws {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        _ = open(store, canActivate: false)
+        let item = try XCTUnwrap(store.plans.first)
+        XCTAssertFalse(store.allowsActivation)
+        XCTAssertTrue(store.canManage)
+        var rejected = false
+        store.send(ScheduleIntent(operation: .runNow, target: item, command: ScheduleCommand())) {
+            if case .failure = $0 { rejected = true }
+        }
+        XCTAssertTrue(rejected)
+        XCTAssertTrue(store.pending.isEmpty)
+        let pause = ScheduleIntent(operation: .pause, target: item, command: ScheduleCommand())
+        ScheduleHTTP.install(canActivate: false) { key, request in
+            switch key {
+            case "POST schedules/sch/pause":
+                let body = try JSONDecoder().decode(ScheduleCommand.self, from: RemoteURLProtocolStub.bodyData(for: request))
+                XCTAssertEqual(body.expectedVersion, "4")
+                XCTAssertEqual(body.commandId, pause.id)
+                return ScheduleHTTP.ok(#"{"scheduleId":"sch","commandId":"\#(pause.id)","status":"paused","version":"5"}"#)
+            case "GET schedules":
+                return ScheduleHTTP.ok(ScheduleHTTP.list.replacingOccurrences(of: "active", with: "paused")
+                    .replacingOccurrences(of: #""version":"4""#, with: #""version":"5""#))
+            default: return nil
+            }
+        }
+        store.send(pause) { if case .failure = $0 { XCTFail("Pause must still be permitted") } }
+        until(store, "Reload paused schedule") { store.plans.first?.status == .paused }
+        XCTAssertEqual(store.plans.first?.version, "5")
+        XCTAssertTrue(store.pending.isEmpty)
+    }
+
+    @MainActor func testChangingOwnerDropsHeldDetailAndPreviousPolicy() throws {
+        let store = CloudScheduleStore()
+        defer { store.reset(); RemoteURLProtocolStub.reset() }
+        let cloud = open(store, dispatch: false)
+        XCTAssertTrue(store.canManage)
+        XCTAssertFalse(store.allowsActivation)
+        XCTAssertEqual(store.activationMessage, L10n.text("cloud.schedule.dispatchOff"))
+        let oldKey = try XCTUnwrap(cloud.preferenceKey)
+        auth.holdNext = true
+        store.showDetail("sch")
+        let release = try XCTUnwrap(auth.release)
+        ScheduleHTTP.install { key, _ in
+            if key == "GET schedules" { return ScheduleHTTP.ok(ScheduleHTTP.empty) }
+            if key == "GET schedules/sch" { XCTFail("Previous identity must not issue a request") }
+            return nil
+        }
+        auth.subject = UUID().uuidString
+        cloud.configure(RemoteTestFixture.user)
+        XCTAssertFalse(store.supported)
+        until(cloud, "Discover another account") { cloud.discovery == .ready }
+        XCTAssertNotEqual(cloud.preferenceKey, oldKey)
+        store.enter(cloud)
+        release()
+        until(store, "Load new account") { store.allowsActivation }
+        XCTAssertTrue(store.plans.isEmpty)
+        XCTAssertNil(store.detailID)
+        XCTAssertNil(store.detail)
+        XCTAssertNil(store.activationMessage)
+    }
+}

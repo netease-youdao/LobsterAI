@@ -1,6 +1,19 @@
 import XCTest
 
 final class AppNavigationStateTests: XCTestCase {
+    func testScheduleReturnRestoresSourceAndBlocksConversationDrawer() {
+        var state = AppNavigationState()
+        state.select(.schedules)
+        let origin = AppNavigationState.ScheduleReturn(occurrenceID: "occ", runID: "run", detailID: nil, results: true)
+        state.select(.conversation(.schedule(origin)))
+        XCTAssertTrue(state.showsSchedules)
+        XCTAssertEqual(state.scheduleReturn, origin)
+        XCTAssertFalse(state.allowsDrawerOpening)
+        state.conversationClosed()
+        XCTAssertEqual(state.destination, .schedules)
+        XCTAssertTrue(state.allowsDrawerOpening)
+    }
+
     func testSearchKeepsOnlyItsSourceVisibleThroughDetailRoundTrip() {
         for origin: AppNavigationState.Destination in [.home, .devices, .history, .conversation(.drawer)] {
             var state = AppNavigationState()

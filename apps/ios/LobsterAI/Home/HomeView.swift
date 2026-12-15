@@ -174,6 +174,8 @@ private enum HomeConfigurationPicker: Int, Identifiable {
 }
 
 private struct HomeMainContent: View {
+    @Environment(\.scheduleCreation) private var createSchedule
+    @State private var confirmTextOnly = false
     @EnvironmentObject private var cloud: CloudWorkspace
     @Environment(\.lobsterDuoEnabled) private var duo
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -399,10 +401,20 @@ private struct HomeMainContent: View {
                 AttachmentMenuOverlay(
                     isPresented: isAttachmentMenuPresented,
                     selection: self.openAttachmentPicker,
-                    dismiss: self.dismissAttachmentMenu
+                    dismiss: self.dismissAttachmentMenu,
+                    schedule: cloud.isCloud && cloud.capabilities?.features.scheduledTasks == true ? {
+                        dismissAttachmentMenu()
+                        viewModel.voiceInput.cancel()
+                        if attachments.isEmpty { createSchedule(viewModel.draft) }
+                        else { confirmTextOnly = true }
+                    } : nil
                 ),
                 alignment: .bottomLeading
             )
+            .alert(L10n.text("cloud.schedule.textOnly"), isPresented: $confirmTextOnly) {
+                Button(L10n.text("cloud.schedule.useText")) { createSchedule(viewModel.draft) }
+                Button(L10n.text("common.cancel"), role: .cancel) {}
+            }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(
                 LobsterTheme.Colors.surface
@@ -3611,6 +3623,7 @@ struct TaskComposer: View {
     let toggleAttachmentMenu: () -> Void
     let submitRemoteTask: (String, Bool, AnalyticsOperation) -> Bool
     let stopControl: TaskComposerStopControl?
+    var draftSubmission: ((String) -> Bool)?
     var analyticsPage: String = "new_task"
     var showsAttachmentButton = true
     var skillSelection: ComposerSkillSelection? = nil
@@ -4223,7 +4236,7 @@ struct TaskComposer: View {
             }
             .buttonStyle(LobsterScalePressStyle())
             .disabled(!ready)
-            .accessibility(label: Text(L10n.source("发送")))
+            .accessibility(label: Text(draftSubmission == nil ? L10n.source("发送") : L10n.text("cloud.schedule.generate")))
         }
     }
 
@@ -4464,11 +4477,16 @@ struct TaskComposer: View {
         // A parent may synchronously clear the draft, even when marked text
         // never rendered in SwiftUI. Accept that next model value as authoritative.
         (editorInput.focusedEditor?.delegate as? ComposerTextEditor.Coordinator)?.prepareForSubmission()
-        let attempt = AppAnalytics.begin(.inputSubmit, [.page: analyticsPage,
-            .conversationState: ["conversation", "cloud_followup"].contains(analyticsPage) ? "continue" : "new",
-            .inputMode: editorInput.dictatedDraft == draft ? "voice" : "text", .attachmentCount: String(attachmentCount)])
-        let accepted = submitRemoteTask(draft, !attachments.isEmpty, attempt)
-        attempt.record(stage: "dispatch", outcome: accepted ? "started" : "blocked")
+        let accepted: Bool
+        if let draftSubmission {
+            accepted = draftSubmission(draft)
+        } else {
+            let attempt = AppAnalytics.begin(.inputSubmit, [.page: analyticsPage,
+                .conversationState: ["conversation", "cloud_followup"].contains(analyticsPage) ? "continue" : "new",
+                .inputMode: editorInput.dictatedDraft == draft ? "voice" : "text", .attachmentCount: String(attachmentCount)])
+            accepted = submitRemoteTask(draft, !attachments.isEmpty, attempt)
+            attempt.record(stage: "dispatch", outcome: accepted ? "started" : "blocked")
+        }
         os_log("Composer submission handled; accepted=%{public}@",
                log: AppLog.renderer, type: .debug, accepted ? "true" : "false")
         if accepted {
@@ -4507,6 +4525,7 @@ struct ComposerSkillSelection {
 }
 
 struct AttachmentMenu: View {
+    var schedule: (() -> Void)?
     let selection: (HomeAttachmentPicker) -> Void
     let dismiss: () -> Void
 
@@ -4526,8 +4545,10 @@ struct AttachmentMenu: View {
         skillSelection: ComposerSkillSelection? = nil,
         showsFiles: Bool = true,
         initialShowsSkills: Bool = false,
-        availableWidth: CGFloat = 340
+        availableWidth: CGFloat = 340,
+        schedule: (() -> Void)? = nil
     ) {
+        self.schedule = schedule
         self.selection = selection
         self.dismiss = dismiss
         self.skillSelection = skillSelection
@@ -4578,6 +4599,15 @@ struct AttachmentMenu: View {
                             symbol: "paperclip",
                             picker: .file
                         )
+                    }
+                    if let schedule {
+                        Button(action: schedule) {
+                            HStack(spacing: 12) {
+                                LobsterIcon(.activitySchedule, size: 18)
+                                Text(L10n.text("cloud.schedule.title")).lobsterFont(size: 16)
+                                Spacer()
+                            }.padding(.horizontal, 14).frame(minHeight: 48).contentShape(Rectangle())
+                        }.buttonStyle(AttachmentMenuButtonStyle()).accessibilityIdentifier("composer.schedule")
                     }
                     if let selection = skillSelection {
                         skillEntryRow(selection)
@@ -4803,6 +4833,7 @@ struct AttachmentMenuOverlay: View {
     let isPresented: Bool
     let selection: (HomeAttachmentPicker) -> Void
     let dismiss: () -> Void
+    var schedule: (() -> Void)?
     var skillSelection: ComposerSkillSelection? = nil
     var showsFiles = true
     var initialShowsSkills = false
@@ -4830,7 +4861,8 @@ struct AttachmentMenuOverlay: View {
                             skillSelection: skillSelection,
                             showsFiles: showsFiles,
                             initialShowsSkills: initialShowsSkills,
-                            availableWidth: maxMenuWidth
+                            availableWidth: maxMenuWidth,
+                            schedule: schedule
                         )
                         Spacer(minLength: 0)
                     }

@@ -73,7 +73,16 @@
 		AA000000000000000000CE01 /* CloudTaskStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000CE02 /* CloudTaskStream.swift */; };
 		AA000000000000000000CE03 /* CloudTaskStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000CE02 /* CloudTaskStream.swift */; };
 		AA000000000000000000CF01 /* CloudWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000CF02 /* CloudWorkspace.swift */; };
+		BADC0FFEE000000000000000 /* CloudScheduleModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000001 /* CloudScheduleModels.swift */; };
+		BADC0FFEE000000000000010 /* CloudScheduleDraft.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000011 /* CloudScheduleDraft.swift */; };
+		BADC0FFEE000000000000020 /* CloudScheduleStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000021 /* CloudScheduleStore.swift */; };
+		BADC0FFEE000000000000030 /* CloudScheduleViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000031 /* CloudScheduleViews.swift */; };
+		BADC0FFEE000000000000040 /* CloudScheduleEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000041 /* CloudScheduleEditor.swift */; };
+		BADC0FFEE000000000000050 /* CloudScheduleResultsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000051 /* CloudScheduleResultsView.swift */; };
 		AA000000000000000000CF03 /* CloudWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000CF02 /* CloudWorkspace.swift */; };
+		BADC0FFEE000000000000002 /* CloudScheduleModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000001 /* CloudScheduleModels.swift */; };
+		BADC0FFEE000000000000012 /* CloudScheduleDraft.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000011 /* CloudScheduleDraft.swift */; };
+		BADC0FFEE000000000000022 /* CloudScheduleStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000021 /* CloudScheduleStore.swift */; };
 		AA000000000000000000CF11 /* CloudHistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000CF12 /* CloudHistoryView.swift */; };
 		AA000000000000000000CF21 /* CloudInteractions.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000CF22 /* CloudInteractions.swift */; };
 		AA000000000000000000CF23 /* CloudInteractions.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000CF22 /* CloudInteractions.swift */; };
@@ -107,6 +116,8 @@
 		AD2710000000000000000002 /* AppDrawerShell.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2710000000000000000012 /* AppDrawerShell.swift */; };
 		AD2710000000000000000003 /* AppNavigationState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2710000000000000000011 /* AppNavigationState.swift */; };
 		AD2710000000000000000004 /* AppNavigationStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2710000000000000000013 /* AppNavigationStateTests.swift */; };
+		BADC0FFEE000000000000063 /* CloudScheduleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000064 /* CloudScheduleTests.swift */; };
+		BADC0FFEE000000000000065 /* CloudScheduleStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000066 /* CloudScheduleStoreTests.swift */; };
 		AE1711000000000000000001 /* RemoteSettingsConversation.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE1711000000000000000003 /* RemoteSettingsConversation.swift */; };
 		AE1711000000000000000002 /* RemoteSettingsConversation.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE1711000000000000000003 /* RemoteSettingsConversation.swift */; };
 		AF000000000000000000AD01 /* ConversationTranscript.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF000000000000000000AD02 /* ConversationTranscript.swift */; };
@@ -289,6 +300,12 @@
 		A91213160000000000000002 /* RemoteSessionListMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionListMenu.swift; sourceTree = "<group>"; };
 		AA000000000000000000CE02 /* CloudTaskStream.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudTaskStream.swift; path = ../Cloud/CloudTaskStream.swift; sourceTree = "<group>"; };
 		AA000000000000000000CF02 /* CloudWorkspace.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudWorkspace.swift; path = ../Cloud/CloudWorkspace.swift; sourceTree = "<group>"; };
+		BADC0FFEE000000000000001 /* CloudScheduleModels.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudScheduleModels.swift; path = ../Cloud/CloudScheduleModels.swift; sourceTree = "<group>"; };
+		BADC0FFEE000000000000011 /* CloudScheduleDraft.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudScheduleDraft.swift; path = ../Cloud/CloudScheduleDraft.swift; sourceTree = "<group>"; };
+		BADC0FFEE000000000000021 /* CloudScheduleStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudScheduleStore.swift; path = ../Cloud/CloudScheduleStore.swift; sourceTree = "<group>"; };
+		BADC0FFEE000000000000031 /* CloudScheduleViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudScheduleViews.swift; path = ../Cloud/CloudScheduleViews.swift; sourceTree = "<group>"; };
+		BADC0FFEE000000000000041 /* CloudScheduleEditor.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudScheduleEditor.swift; path = ../Cloud/CloudScheduleEditor.swift; sourceTree = "<group>"; };
+		BADC0FFEE000000000000051 /* CloudScheduleResultsView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudScheduleResultsView.swift; path = ../Cloud/CloudScheduleResultsView.swift; sourceTree = "<group>"; };
 		AA000000000000000000CF12 /* CloudHistoryView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudHistoryView.swift; path = ../Cloud/CloudHistoryView.swift; sourceTree = "<group>"; };
 		AA000000000000000000CF22 /* CloudInteractions.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudInteractions.swift; path = ../Cloud/CloudInteractions.swift; sourceTree = "<group>"; };
 		AA000000000000000000CF32 /* CloudFiles.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudFiles.swift; path = ../Cloud/CloudFiles.swift; sourceTree = "<group>"; };
@@ -312,6 +329,8 @@
 		AD2710000000000000000011 /* AppNavigationState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppNavigationState.swift; sourceTree = "<group>"; };
 		AD2710000000000000000012 /* AppDrawerShell.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDrawerShell.swift; sourceTree = "<group>"; };
 		AD2710000000000000000013 /* AppNavigationStateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppNavigationStateTests.swift; sourceTree = "<group>"; };
+		BADC0FFEE000000000000064 /* CloudScheduleTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudScheduleTests.swift; sourceTree = "<group>"; };
+		BADC0FFEE000000000000066 /* CloudScheduleStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudScheduleStoreTests.swift; sourceTree = "<group>"; };
 		AE1711000000000000000003 /* RemoteSettingsConversation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LobsterAI/Remote/RemoteSettingsConversation.swift; sourceTree = SOURCE_ROOT; };
 		AF000000000000000000AD02 /* ConversationTranscript.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationTranscript.swift; sourceTree = "<group>"; };
 		AF1311000000000000000100 /* ConversationShareModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationShareModels.swift; sourceTree = "<group>"; };
@@ -597,6 +616,12 @@
 				F51000000000000000000002 /* AgentSettingsView.swift */,
 				2F543C264CBAAB1A0922134E /* RemoteDeviceSwitcher.swift */,
 				AA000000000000000000CF02 /* CloudWorkspace.swift */,
+				BADC0FFEE000000000000001 /* CloudScheduleModels.swift */,
+				BADC0FFEE000000000000011 /* CloudScheduleDraft.swift */,
+				BADC0FFEE000000000000021 /* CloudScheduleStore.swift */,
+				BADC0FFEE000000000000031 /* CloudScheduleViews.swift */,
+				BADC0FFEE000000000000041 /* CloudScheduleEditor.swift */,
+				BADC0FFEE000000000000051 /* CloudScheduleResultsView.swift */,
 				AA000000000000000000CE02 /* CloudTaskStream.swift */,
 				AA000000000000000000CF32 /* CloudFiles.swift */,
 				AA000000000000000000CF22 /* CloudInteractions.swift */,
@@ -668,6 +693,8 @@
 			isa = PBXGroup;
 			children = (
 				AD2710000000000000000013 /* AppNavigationStateTests.swift */,
+				BADC0FFEE000000000000064 /* CloudScheduleTests.swift */,
+				BADC0FFEE000000000000066 /* CloudScheduleStoreTests.swift */,
 				AF2610260000000000000103 /* RLogReporterTests.swift */,
 				L20000000000000000000011 /* AppLanguageTests.swift */,
 				AD2300000000000000000202 /* UsageModelsTests.swift */,
@@ -995,6 +1022,12 @@
 				F51000000000000000000001 /* AgentSettingsView.swift in Sources */,
 				CDD3D2AE35407CDDB93C544C /* RemoteDeviceSwitcher.swift in Sources */,
 				AA000000000000000000CF01 /* CloudWorkspace.swift in Sources */,
+				BADC0FFEE000000000000000 /* CloudScheduleModels.swift in Sources */,
+				BADC0FFEE000000000000010 /* CloudScheduleDraft.swift in Sources */,
+				BADC0FFEE000000000000020 /* CloudScheduleStore.swift in Sources */,
+				BADC0FFEE000000000000030 /* CloudScheduleViews.swift in Sources */,
+				BADC0FFEE000000000000040 /* CloudScheduleEditor.swift in Sources */,
+				BADC0FFEE000000000000050 /* CloudScheduleResultsView.swift in Sources */,
 				AA000000000000000000CE01 /* CloudTaskStream.swift in Sources */,
 				AA000000000000000000CF31 /* CloudFiles.swift in Sources */,
 				AA000000000000000000CF21 /* CloudInteractions.swift in Sources */,
@@ -1020,6 +1053,8 @@
 				AF2610260000000000000302 /* AppAnalytics.swift in Sources */,
 				AD2710000000000000000003 /* AppNavigationState.swift in Sources */,
 				AD2710000000000000000004 /* AppNavigationStateTests.swift in Sources */,
+				BADC0FFEE000000000000063 /* CloudScheduleTests.swift in Sources */,
+				BADC0FFEE000000000000065 /* CloudScheduleStoreTests.swift in Sources */,
 				AF2610260000000000000303 /* RLogReporterTests.swift in Sources */,
 				L20000000000000000000001 /* AppLanguageTests.swift in Sources */,
 				AD2300000000000000000200 /* UsageModels.swift in Sources */,
@@ -1050,6 +1085,9 @@
 				D1A600000000000000000003 /* DiagnosticLogStoreTests.swift in Sources */,
 				AB1500000000000000000002 /* RemoteAuthService.swift in Sources */,
 				AA000000000000000000CF03 /* CloudWorkspace.swift in Sources */,
+				BADC0FFEE000000000000002 /* CloudScheduleModels.swift in Sources */,
+				BADC0FFEE000000000000012 /* CloudScheduleDraft.swift in Sources */,
+				BADC0FFEE000000000000022 /* CloudScheduleStore.swift in Sources */,
 				AA000000000000000000CE03 /* CloudTaskStream.swift in Sources */,
 				AA000000000000000000CF33 /* CloudFiles.swift in Sources */,
 				AA000000000000000000CF23 /* CloudInteractions.swift in Sources */,

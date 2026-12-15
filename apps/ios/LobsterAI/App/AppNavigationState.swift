@@ -4,9 +4,15 @@ import Foundation
 /// Business navigation is independent of account/purchase overlays and of the
 /// remote session's network lifecycle. Keeping a session alive is not a route.
 struct AppNavigationState: Equatable {
-    enum ConversationOrigin: Equatable { case drawer, history, search, agentSpace(String) }
+    struct ScheduleReturn: Equatable {
+        let occurrenceID: String
+        let runID: String
+        let detailID: String?
+        let results: Bool
+    }
+    enum ConversationOrigin: Equatable { case drawer, history, search, agentSpace(String), schedule(ScheduleReturn) }
     enum Destination: Equatable {
-        case home, history, devices, search
+        case home, history, devices, search, schedules
         case agentSpace(String)
         case conversation(ConversationOrigin)
     }
@@ -22,6 +28,8 @@ struct AppNavigationState: Equatable {
     var diagnosticDestination: String {
         switch destination {
         case .home: return "home"
+        case .schedules: return "schedules"
+        case .conversation(.schedule): return "conversation_schedule"
         case .history: return "history"
         case .search: return "search"
         case .agentSpace: return "agent_space"
@@ -39,6 +47,11 @@ struct AppNavigationState: Equatable {
     }
     // A pushed conversation must reveal its originating catalog during an
     // interactive back swipe. Visibility is separate from interaction/activity.
+    var scheduleReturn: ScheduleReturn? {
+        if case .conversation(.schedule(let origin)) = destination { return origin }
+        return nil
+    }
+    var showsSchedules: Bool { destination == .schedules || scheduleReturn != nil }
     var showsHistory: Bool { destination == .history || destination == .conversation(.history) }
     var activeAgentSpaceID: String? {
         switch destination {
@@ -58,13 +71,14 @@ struct AppNavigationState: Equatable {
         showsSearch && searchReturnDestination == route
     }
     var allowsDrawerOpening: Bool {
-        if showsSearch || showsHistory { return false }
+        if showsSearch || showsHistory || scheduleReturn != nil { return false }
         if case .conversation(.agentSpace) = destination { return false }
         return true
     }
     var selectedMenuID: String? {
         switch destination {
         case .home: return "new-task"
+        case .schedules, .conversation(.schedule): return "schedules"
         case .search, .conversation(.search): return "search-task"
         case .history, .conversation(.history): return "session-history"
         case .devices: return "devices"
@@ -115,6 +129,7 @@ struct AppNavigationState: Equatable {
     mutating func conversationClosed() {
         guard showsConversation else { return }
         switch destination {
+        case .conversation(.schedule): destination = .schedules
         case .conversation(.search): destination = .search
         case .conversation(.history): destination = .history
         case .conversation(.agentSpace(let agentID)): destination = .agentSpace(agentID)

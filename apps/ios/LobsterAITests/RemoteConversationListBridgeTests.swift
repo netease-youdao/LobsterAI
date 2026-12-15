@@ -61,6 +61,32 @@ final class RemoteConversationListBridgeTests: XCTestCase {
         return (list, host, coordinator)
     }
 
+    func testScheduleEntryKeepsHistoryPositionUntilExplicitReturn() {
+        let list = ControlledList(frame: CGRect(x: 0, y: 0, width: 375, height: 600))
+        list.contentInsetAdjustmentBehavior = .never
+        list.contentSize = CGSize(width: 375, height: 1600)
+        let host = UIView(frame: list.bounds)
+        list.addSubview(host)
+        let coordinator = RemoteConversationListBridge.Coordinator(reduceMotionEnabled: { true })
+        defer { coordinator.cancel(); _ = host }
+        coordinator.attach(host, token: "test", messageCount: 2, entryCount: 2, initial: true)
+        var history = configuration()
+        history.startsInHistory = true
+        coordinator.configure(history)
+        settle(0.1)
+        XCTAssertEqual(list.contentOffset.y, 0, accuracy: 0.5)
+        list.contentOffset.y = 180
+        list.contentSize.height = 2200
+        var followup = configuration(1, token: "followup")
+        followup.startsInHistory = true
+        coordinator.configure(followup)
+        settle(0.1)
+        XCTAssertEqual(list.contentOffset.y, 180, accuracy: 0.5)
+        coordinator.configure(configuration(1, force: 1, token: "followup"))
+        settle(0.2)
+        XCTAssertEqual(list.contentOffset.y, 1600, accuracy: 0.5)
+    }
+
     func testProcessExpansionPreservesShortAndOverflowReadingPositions() {
         for height: CGFloat in [300, 600, 1000] {
             let (list, host, coordinator) = fixture(content: height)
