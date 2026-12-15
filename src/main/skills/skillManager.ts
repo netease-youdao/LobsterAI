@@ -1567,6 +1567,7 @@ const parseGithubTreeOrBlobUrl = (source: string): NormalizedGitSource | null =>
 
 export class SkillManager {
   private watchers: fs.FSWatcher[] = [];
+  private watchGeneration = 0;
   private notifyTimer: NodeJS.Timeout | null = null;
   private changeListeners: Array<(batch: SkillChangeBatch) => void> = [];
   private readonly watchDiagnostics = new SkillWatchDiagnostics();
@@ -2570,6 +2571,7 @@ export class SkillManager {
    */
   private attachWatchers(baseline?: SkillWatchSnapshot): void {
     this.stopWatching();
+    const generation = this.watchGeneration;
     const primaryRoot = this.ensureSkillsRoot();
     const roots = this.getSkillRoots(primaryRoot);
 
@@ -2600,6 +2602,7 @@ export class SkillManager {
 
     // Root events are candidates; the snapshot below checks actual definition changes.
     const rootWatchHandler = (event: string, filename: string | null) => {
+      if (generation !== this.watchGeneration) return;
       if (!filename) { this.scheduleNotify(SkillWatchScope.Root, event); return; }
       // Ignore hidden files/dirs and known non-skill files
       if (filename.startsWith('.')) return;
@@ -2610,6 +2613,7 @@ export class SkillManager {
 
     // Skill-directory-level watch: only react to skill definition file changes.
     const skillDirWatchHandler = (event: string, filename: string | null) => {
+      if (generation !== this.watchGeneration) return;
       if (!filename) { this.scheduleNotify(SkillWatchScope.Definition, event); return; }
       if (filename === SKILL_FILE_NAME || filename === SKILLS_CONFIG_FILE) {
         this.scheduleNotify(SkillWatchScope.Definition, event);
@@ -2641,6 +2645,7 @@ export class SkillManager {
   }
 
   stopWatching(): void {
+    this.watchGeneration += 1;
     this.watchDiagnostics.clear();
     this.watchers.forEach(watcher => watcher.close());
     this.watchers = [];
